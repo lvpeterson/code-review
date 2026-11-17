@@ -151,6 +151,10 @@ export function lowerFile(ts, S, entry, rel) {
     return parts;
   }
 
+  // `target = default` for a binding element or parameter that has an initializer.
+  const withDefault = (el, target) =>
+    el.initializer ? { k: "assignx", line: line(el), target, value: ex(el.initializer) } : target;
+
   function lowerBinding(b) {
     if (ts.isIdentifier(b)) return { k: "name", line: line(b), id: b.text, sym: symOfNode(b), type: typeOf(b) };
     if (ts.isObjectBindingPattern(b)) {
@@ -159,14 +163,14 @@ export function lowerFile(ts, S, entry, rel) {
         props: b.elements.map((el) => ({
           key: el.dotDotDotToken ? null : el.propertyName ? propName(el.propertyName) : el.name.text,
           computed: el.propertyName && ts.isComputedPropertyName(el.propertyName) ? ex(el.propertyName.expression) : null,
-          value: lowerBinding(el.name), spread: !!el.dotDotDotToken,
+          value: withDefault(el, lowerBinding(el.name)), spread: !!el.dotDotDotToken,
         })),
       };
     }
     return {
       k: "arr", line: line(b),
       items: b.elements.map((el) => (ts.isOmittedExpression(el) ? unk(el)
-        : el.dotDotDotToken ? { k: "spread", line: line(el), e: lowerBinding(el.name) } : lowerBinding(el.name))),
+        : el.dotDotDotToken ? { k: "spread", line: line(el), e: lowerBinding(el.name) } : withDefault(el, lowerBinding(el.name)))),
     };
   }
 
@@ -306,7 +310,7 @@ export function lowerFile(ts, S, entry, rel) {
       if (ts.isIdentifier(p.name) && p.name.text === "this") continue;
       fn.params.push({
         name: ts.isIdentifier(p.name) ? p.name.text : null,
-        pattern: ts.isIdentifier(p.name) ? null : lowerBinding(p.name),
+        pattern: ts.isIdentifier(p.name) && !p.initializer ? null : withDefault(p, lowerBinding(p.name)),
         type: typeOf(p), decorators: decoratorsOf(p),
       });
     }
@@ -330,6 +334,8 @@ export function lowerFile(ts, S, entry, rel) {
       if (isFnLike(m)) c.methods.push(lowerFunction(m, key));
       else if (ts.isPropertyDeclaration(m)) {
         c.fields.push({ name: m.name.getText(sf), init: m.initializer ? ex(m.initializer) : null, decorators: decoratorsOf(m) });
+      } else if (ts.isClassStaticBlockDeclaration(m)) {
+        c.fields.push({ name: "<static>", init: unk(m), decorators: [] });
       }
     }
     return key;
@@ -410,7 +416,15 @@ export function lowerFile(ts, S, entry, rel) {
       }
       case K.Block: return [{ k: "block", line: line(n), body: stmts(n.statements) }];
       case K.LabeledStatement: return st(n.statement);
-      default: return []; // imports, type-only declarations, break/continue, empty, ...
+      case K.BreakStatement: case K.ContinueStatement: case K.EmptyStatement: case K.DebuggerStatement:
+      case K.InterfaceDeclaration: case K.TypeAliasDeclaration: case K.ImportDeclaration:
+      case K.ImportEqualsDeclaration: case K.ExportDeclaration: case K.NotEmittedStatement:
+        return []; // known to carry no runtime code
+      case K.ModuleDeclaration:
+        if (ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Ambient) return []; // `declare ...`
+        return [{ k: "expr", line: line(n), e: unk(n) }];
+      default: // namespace/enum bodies, `with`, ...: never dropped silently
+        return [{ k: "expr", line: line(n), e: unk(n) }];
     }
   }
 

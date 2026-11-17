@@ -131,3 +131,24 @@ def test_schema_mismatch_raises(monkeypatch):
     monkeypatch.setattr(helper, "_run", lambda cmd, **kw: (0, '{"schema": 99, "files": []}', ""))
     with pytest.raises(helper.JsPreflightError, match="schema"):
         helper.run_ir(Path("node"), {"root": "x", "budget": {"max_seconds": 1}})
+
+
+def test_constructs_without_schema_form_are_not_dropped(ts_helper, tmp_path):
+    src = (
+        "namespace N { exec(nsq); }\n"
+        "enum E { A = enumcall() }\n"
+        "class C { static { staticcall(); } }\n"
+        "function f(x = defparam()) {}\n"
+        "const { a = destrcall() } = o;\n"
+    )
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {"a.ts": src})
+    assert not failed
+    f = files["a.ts"]
+    import json as _j
+    top = _j.dumps(_top_stmts(f))
+    assert "exec(nsq)" in top and "enumcall()" in top
+    assert any(fl["name"] == "<static>" and "staticcall()" in fl["init"]["text"] for fl in f.classes[0].fields)
+    pat = f.function("a.ts#f1").params[0].pattern
+    assert pat["k"] == "assignx" and pat["value"]["k"] == "call" and pat["value"]["callee"]["id"] == "defparam"
+    decl = next(s for s in _top_stmts(f) if s["k"] == "var" and s["pattern"])
+    assert decl["pattern"]["props"][0]["value"]["value"]["callee"]["id"] == "destrcall"
