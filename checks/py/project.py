@@ -1,0 +1,252 @@
+"""Project model for the Python engine: file walk, source roots, module names
+and aliases, import bindings, symbol index and name resolution.
+
+Everything per-module (bindings, symbols) is computed once in the constructor
+so later resolve/binding/qualify calls are cheap. Unresolvable or external
+names resolve to None; nothing here raises on odd input.
+"""
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterator, Optional
+
+from checks.py import env
+from checks.py.parse import ParsedFile, parse_file
+from core.fsutil import iter_files, iter_named_files
+
+_EXTRA_SKIP = {"env", "site-packages", "__pypackages__", ".tox", ".nox", ".eggs"}
+_ROOT_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg", "manage.py")
+_MAX_HOPS = 10
+
+
+@dataclass
+class Module:
+    name: str
+    pf: ParsedFile
+    is_test: bool
+    is_package: bool
+    aliases: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Symbol:
+    module: str
+    qualname: str
+    kind: str  # "function" | "class" | "method" | "assign"
+    node: ast.AST = field(compare=False, hash=False)
+
+
+def _skipped(rel_parts: tuple[str, ...]) -> bool:
+    return any(p in _EXTRA_SKIP or p.endswith(".egg-info") for p in rel_parts[:-1])
+
+
+def _dotted(parts: tuple[str, ...]) -> str:
+    return ".".join(parts)
+
+
+class PyProject:
+    def __init__(self, root: Path):
+        self.root = root
+        self.modules: dict[str, Module] = {}
+        self.unparsed: list[ParsedFile] = []
+        self._aliases: dict[str, Module] = {}
+        self._by_rel: dict[str, Module] = {}
+        self._symbols: dict[str, dict[str, Symbol]] = {}
+        self._bindings: dict[str, dict[str, str]] = {}
+        self._stars: dict[str, list[str]] = {}
+        self._build()
+
+    # -- construction -------------------------------------------------
+
+    def _build(self) -> None:
+        root = self.root
+        files: list[tuple[Path, tuple[str, ...]]] = []
+        for path in iter_files(root, (".py",)):
+            parts = path.relative_to(root).parts
+            if not _skipped(parts):
+                files.append((path, parts))
+        files.sort(key=lambda t: t[1])
+
+        roots: set[tuple[str, ...]] = {()}
+        for path in iter_named_files(root, _ROOT_MARKERS):
+            parts = path.relative_to(root).parts
+            if _skipped(parts):
+                continue
+            d = parts[:-1]
+            roots.add(d)
+            if (path.parent / "src").is_dir():
+                roots.add(d + ("src",))
+
+        for path, parts in files:
+            pf = parse_file(path, root)
+            if pf.tree is None:
+                self.unparsed.append(pf)
+                continue
+            containing = sorted((r for r in roots if parts[:len(r)] == r), key=len, reverse=True)
+            names: list[str] = []
+            is_pkg = parts[-1] == "__init__.py"
+            for r in containing:
+                sub = parts[len(r):]
+                sub = sub[:-1] if is_pkg else sub[:-1] + (sub[-1][:-3],)
+                if not sub:
+                    sub = (r[-1] if r else root.name,)
+                n = _dotted(sub)
+                if n not in names:
+                    names.append(n)
+            canonical = next((n for n in names if n not in self.modules), None)
+            if canonical is None:
+                continue
+            mod = Module(canonical, pf, env.is_test_file("/".join(parts)), is_pkg,
+                         [n for n in names if n != canonical])
+            self.modules[canonical] = mod
+            self._by_rel["/".join(parts)] = mod
+        for mod in self.modules.values():
+            for a in mod.aliases:
+                self._aliases.setdefault(a, mod)
+        for mod in self.modules.values():
+            self._index(mod)
+
+    def _index(self, mod: Module) -> None:
+        tree = mod.pf.tree
+        syms: dict[str, Symbol] = {}
+        self._symbols[mod.name] = syms
+
+        def add(qual: str, kind: str, node: ast.AST) -> None:
+            syms.setdefault(qual, Symbol(mod.name, qual, kind, node))
+
+        def visit(body: list) -> None:
+            for st in body:
+                if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    add(st.name, "function", st)
+                elif isinstance(st, ast.ClassDef):
+                    add(st.name, "class", st)
+                    for sub in st.body:
+                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            add(f"{st.name}.{sub.name}", "method", sub)
+                elif isinstance(st, ast.Assign):
+                    for t in st.targets:
+                        if isinstance(t, ast.Name):
+                            add(t.id, "assign", st)
+                elif isinstance(st, ast.AnnAssign) and st.value is not None and isinstance(st.target, ast.Name):
+                    add(st.target.id, "assign", st)
+                elif isinstance(st, (ast.If, ast.With, ast.AsyncWith)):
+                    visit(st.body)
+                    if isinstance(st, ast.If):
+                        visit(st.orelse)
+                elif isinstance(st, ast.Try):
+                    visit(st.body)
+                    for h in st.handlers:
+                        visit(h.body)
+                    visit(st.orelse)
+                    visit(st.finalbody)
+
+        visit(tree.body)
+
+        binds: dict[str, str] = {}
+        stars: list[str] = []
+        self._bindings[mod.name] = binds
+        self._stars[mod.name] = stars
+        pkg = mod.name if mod.is_package else mod.name.rpartition(".")[0]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.asname:
+                        binds[a.asname] = a.name
+                    else:
+                        top_name = a.name.split(".")[0]
+                        binds[top_name] = top_name
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    parts = pkg.split(".") if pkg else []
+                    up = node.level - 1
+                    if up > len(parts):
+                        continue
+                    parts = parts[:len(parts) - up]
+                    if base:
+                        parts.append(base)
+                    base = ".".join(parts)
+                for a in node.names:
+                    if a.name == "*":
+                        if base:
+                            stars.append(base)
+                        continue
+                    binds[a.asname or a.name] = f"{base}.{a.name}" if base else a.name
+
+    # -- queries ------------------------------------------------------
+
+    def module(self, name: str) -> Optional[Module]:
+        return self.modules.get(name) or self._aliases.get(name)
+
+    def module_for_rel(self, rel: str) -> Optional[Module]:
+        return self._by_rel.get(rel.replace("\\", "/"))
+
+    def iter_modules(self, include_tests: bool = False) -> Iterator[Module]:
+        for m in self.modules.values():
+            if include_tests or not m.is_test:
+                yield m
+
+    def symbols(self, module: str) -> dict[str, Symbol]:
+        m = self.module(module)
+        return self._symbols.get(m.name, {}) if m else {}
+
+    def binding(self, module: str, local: str) -> Optional[str]:
+        m = self.module(module)
+        return self._bindings.get(m.name, {}).get(local) if m else None
+
+    def qualify(self, module: str, dotted: str) -> str:
+        first, sep, rest = dotted.partition(".")
+        target = self.binding(module, first)
+        if target is None:
+            return dotted
+        return target + sep + rest if sep else target
+
+    def resolve(self, module: str, dotted: str) -> Optional[Symbol]:
+        return self._resolve(module, tuple(dotted.split(".")), set(), 0)
+
+    def _resolve(self, module: str, parts: tuple[str, ...], seen: set, hops: int) -> Optional[Symbol]:
+        if hops > _MAX_HOPS or not parts or not all(parts):
+            return None
+        m = self.module(module)
+        if m is None:
+            return None
+        key = (m.name, parts)
+        if key in seen:
+            return None
+        seen.add(key)
+        sym = self._symbols[m.name].get(_dotted(parts))
+        if sym is not None:
+            return sym
+        target = self._bindings[m.name].get(parts[0])
+        if target is not None:
+            full = tuple(target.split(".")) + parts[1:]
+            for i in range(len(full), 0, -1):
+                name = _dotted(full[:i])
+                if self.module(name) is not None:
+                    if i == len(full):
+                        return None
+                    return self._resolve(name, full[i:], seen, hops + 1)
+            return None
+        if not parts[0].startswith("_"):
+            for src in self._stars[m.name]:
+                found = self._resolve(src, parts, seen, hops + 1)
+                if found is not None:
+                    return found
+        return None
+
+
+_CACHE: dict[Path, PyProject] = {}
+
+
+def get_project(root: Path) -> PyProject:
+    key = Path(root).resolve()
+    proj = _CACHE.get(key)
+    if proj is None:
+        proj = _CACHE[key] = PyProject(key)
+    return proj
+
+
+def clear_project_cache() -> None:
+    _CACHE.clear()
