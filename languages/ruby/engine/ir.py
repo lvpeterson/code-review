@@ -1,0 +1,110 @@
+"""Ruby-shaped IR produced by `frontend` and consumed by every later engine
+stage. Nothing here knows about tree-sitter.
+
+Conventions the frontend guarantees:
+  * `Expr.value` for `ivar` / `cvar` / `gvar` keeps the sigil (`"@a"`).
+  * Parameter names (`MethodIR.params`, `Block.params`) are plain for
+    positional and optional parameters, and carry a marker otherwise:
+    `"*rest"`, `"**opts"`, `"&blk"`, `"key:"` (keyword, required or
+    optional). Destructured block parameters are flattened.
+  * `case` is `Stmt(kind="case", expr=subject, then=[when-clauses],
+    orelse=else-body)`; each when/in clause is a `Stmt(kind="if")` whose
+    `cond` is an `Expr(kind="array", value="when" | "in")` holding the
+    patterns and whose `then` is the clause body.
+  * `loop`: `cond` is the condition (or the iterated value for `for`),
+    `negated` is True for `until`, `target` is the `for` variable.
+  * `Stmt.op` carries the operator of `opassign` (`"||="`, `"+="`).
+  * A nested `def` or block-like construct that is not a class member is an
+    `Expr(kind="lambda", value="def", name=<method name>, block=Block)`.
+  * Unknown constructs become `Expr(kind="other", value=<node type>)` with
+    their lowered sub-expressions in `args`, so nothing is silently dropped.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Expr:
+    kind: str
+    line: int
+    value: object = None
+    receiver: "Expr | None" = None
+    name: str = ""
+    args: list["Expr"] = field(default_factory=list)
+    kwargs: dict[str, "Expr"] = field(default_factory=dict)
+    block: "Block | None" = None
+    block_pass: "Expr | None" = None
+    parts: list["Expr"] = field(default_factory=list)
+    safe_nav: bool = False
+
+
+@dataclass
+class Block:
+    params: list[str]
+    body: list["Stmt"]
+    line: int
+    end_line: int
+
+
+@dataclass
+class Rescue:
+    classes: list[str]
+    var: str | None
+    body: list["Stmt"]
+    line: int
+
+
+@dataclass
+class Stmt:
+    kind: str
+    line: int
+    target: Expr | None = None
+    expr: Expr | None = None
+    cond: Expr | None = None
+    then: list["Stmt"] = field(default_factory=list)
+    orelse: list["Stmt"] = field(default_factory=list)
+    negated: bool = False
+    rescues: list[Rescue] = field(default_factory=list)
+    ensure: list["Stmt"] = field(default_factory=list)
+    op: str = ""
+
+
+@dataclass
+class MethodIR:
+    owner: str
+    name: str
+    singleton: bool
+    params: list[str]
+    body: list[Stmt]
+    file: str
+    line: int
+    end_line: int
+    visibility: str
+    partial: bool
+
+
+@dataclass
+class ClassIR:
+    name: str
+    kind: str
+    superclass: str | None
+    file: str
+    line: int
+    end_line: int
+    body: list[Stmt] = field(default_factory=list)
+    methods: list[MethodIR] = field(default_factory=list)
+    includes: list[str] = field(default_factory=list)
+    extends: list[str] = field(default_factory=list)
+    prepends: list[str] = field(default_factory=list)
+    concern_included: list[Stmt] = field(default_factory=list)
+    concern_class_methods: list[MethodIR] = field(default_factory=list)
+
+
+@dataclass
+class FileIR:
+    path: str
+    classes: list[ClassIR] = field(default_factory=list)
+    top: list[Stmt] = field(default_factory=list)
+    top_methods: list[MethodIR] = field(default_factory=list)
+    errors: list[int] = field(default_factory=list)

@@ -36,6 +36,7 @@ packages = [
     "languages.javascript",
     "languages.go",
     "languages.ruby",
+    "languages.ruby.engine",
     "languages.dotnet",
     "languages.dotnet_legacy",
     "languages.sql",
@@ -45,6 +46,7 @@ packages = [
 
 [tool.setuptools.package-data]
 "checks.dnl" = ["data/*.json"]
+"languages.ruby.engine" = ["data/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
