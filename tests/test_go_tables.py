@@ -32,7 +32,7 @@ def test_auth_vocabulary_no_substring_false_positives():
     for n in ("author", "authorsHandler", "tokenize", "oracle", "logInfo", "guardian", "sessionStore"):
         assert not t.looks_like_auth(n), n
     for n in ("requireAuth", "JWTAuth", "bearerAuth", "apiKeyAuth", "AuthzMiddleware", "checkPermissions",
-              "require_session", "login"):
+              "require_session", "login", "oauthMiddleware", "Authenticator"):
         assert t.looks_like_auth(n), n
 
 

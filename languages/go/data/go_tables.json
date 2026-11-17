@@ -1884,7 +1884,10 @@
       "rbac",
       "guard",
       "oidc",
-      "casbin"
+      "casbin",
+      "oauth",
+      "authenticator",
+      "authorizer"
     ],
     "weak_stems": [
       "session"
