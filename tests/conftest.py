@@ -31,3 +31,22 @@ def roslyn_helper() -> str:
     binary = ROSLYN_BIN_DIR / name
     assert binary.exists(), f"publish did not produce {binary}"
     return str(binary)
+
+
+GO_IR_DIR = REPO_ROOT / "tools" / "go-ir"
+
+
+@pytest.fixture(scope="session")
+def go_helper() -> str:
+    if shutil.which("go") is None:
+        pytest.skip("Go toolchain not on PATH; go-ir helper cannot be built")
+    name = "go-ir.exe" if os.name == "nt" else "go-ir"
+    binary = GO_IR_DIR / "bin" / name
+    # Vendored once x/tools is added; until then the module has no requires.
+    flags = ["-mod=vendor"] if (GO_IR_DIR / "vendor").is_dir() else []
+    subprocess.run(
+        ["go", "build", *flags, "-o", str(binary), "."],
+        check=True, cwd=GO_IR_DIR,
+    )
+    assert binary.exists(), f"go build did not produce {binary}"
+    return str(binary)

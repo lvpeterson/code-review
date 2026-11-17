@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "jsonschema"]
 
 [project.scripts]
 appsec-review = "main:main"
@@ -45,7 +45,9 @@ packages = [
 
 [tool.setuptools.package-data]
 "checks.dnl" = ["data/*.json"]
+"languages.go" = ["data/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = ["needs_go: requires the Go toolchain (skipped when go is not on PATH)"]
