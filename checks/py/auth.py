@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-from checks.py.callgraph import call_name, callees, resolve_call
+from checks.py.callgraph import call_name, callees, find_method, resolve_call
 from checks.py.project import PyProject, Symbol
 from core.models import Finding, Route
 
@@ -39,15 +39,25 @@ _AUTH_NAME = re.compile(
     r"(?i)auth|login|permission|perm_|role|admin|token|jwt|require|protect|secure|staff"
     r"|superuser|signed_in|logged_in|(?:^|_)user$|current_user|principal|identity"
 )
-_VERIFY_LEAF = re.compile(r"(?i)verify|decode|authenticate|check_password|check_auth|validate_token|require_")
-_DENY_CALLS = frozenset({
-    "abort", "redirect_to_login", "HttpResponseForbidden", "HttpResponseNotAllowed",
-    "PermissionDenied", "NotAuthenticated", "AuthenticationFailed", "Unauthorized",
-    "Forbidden",
-})
+_AUTH_EXC = re.compile(
+    r"(?i)PermissionDenied|NotAuthenticated|AuthenticationFailed|Unauthori[sz]ed|Forbidden"
+    r"|AccessDenied|InvalidToken|ExpiredSignature|LoginRequired|AuthError|AuthenticationError"
+    r"|PermissionError"
+)
+_VERIFY_LEAF = re.compile(
+    r"(?i)^(verify_(token|jwt|password|signature|session|auth|user|credentials|id_token)"
+    r"|verify_id_token|authenticate|check_password|check_auth|validate_token|decode_token"
+    r"|verify_jwt_in_request)$"
+)
+_VERIFY_PREFIXES = ("jwt.", "jose.", "itsdangerous.", "authlib.", "firebase_admin.auth.",
+                    "django.contrib.auth.")
 _REDIRECTS = frozenset({"redirect", "HttpResponseRedirect"})
 _PERMISSION_METHODS = frozenset({"has_permission", "has_object_permission"})
+_CLASS_ENTRY_METHODS = _PERMISSION_METHODS | frozenset({
+    "dispatch", "__call__", "test_func", "process_request", "process_view", "authenticate",
+})
 _DENY_CODES = (401, 403)
+_RANK = {None: 0, "weak": 1, "strong": 2}
 
 
 def is_auth_named(name: str) -> bool:
@@ -76,53 +86,116 @@ def _has_login_string(call: ast.Call) -> bool:
     return False
 
 
-def _node_denies(project: PyProject, sym: Symbol, node: ast.AST) -> bool:
+def _max(a: Optional[str], b: Optional[str]) -> Optional[str]:
+    return a if _RANK[a] >= _RANK[b] else b
+
+
+def _exc_name(expr: ast.AST) -> str:
+    target = expr.func if isinstance(expr, ast.Call) else expr
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    if isinstance(target, ast.Name):
+        return target.id
+    return ""
+
+
+def _first_arg_deny_code(call: ast.Call) -> bool:
+    return bool(call.args) and isinstance(call.args[0], ast.Constant) and _is_deny_code(call.args[0])
+
+
+def _call_strength(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[str]:
+    name = call_name(project, sym, call)
+    leaf = _leaf(name)
+    if _AUTH_EXC.search(leaf):
+        return "strong"
+    if leaf == "redirect_to_login":
+        return "strong"
+    if leaf in _REDIRECTS and _has_login_string(call):
+        return "strong"
+    for kw in call.keywords:
+        if kw.arg in ("status", "status_code") and _is_deny_code(kw.value):
+            return "strong"
+    if leaf in ("abort", "HTTPException"):
+        return "strong" if _first_arg_deny_code(call) else "weak"
+    if leaf and resolve_call(project, sym, call) is None:
+        if name.startswith(_VERIFY_PREFIXES) or _VERIFY_LEAF.match(leaf):
+            return "strong"
+    if leaf == "HttpResponseNotAllowed":
+        return "weak"
+    return None
+
+
+def _node_strength(project: PyProject, sym: Symbol, node: ast.AST) -> Optional[str]:
     if isinstance(node, ast.Raise):
-        return True
+        if node.exc is None:
+            return "weak"
+        if _AUTH_EXC.search(_exc_name(node.exc)):
+            return "strong"
+        return "weak"
     if isinstance(node, ast.Return):
         v = node.value
-        return isinstance(v, ast.Tuple) and bool(v.elts) and _is_deny_code(v.elts[-1])
+        if isinstance(v, ast.Tuple) and v.elts and _is_deny_code(v.elts[-1]):
+            return "strong"
+        return None
+    if isinstance(node, ast.Call):
+        return _call_strength(project, sym, node)
+    return None
+
+
+def _own_strength(project: PyProject, sym: Symbol) -> Optional[str]:
+    best: Optional[str] = None
+    node = sym.node
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _PERMISSION_METHODS:
         for r in ast.walk(node):
             if isinstance(r, ast.Return):
                 v = r.value
                 if not (isinstance(v, ast.Constant) and v.value is True):
-                    return True
-        return False
-    if isinstance(node, ast.Call):
-        name = call_name(project, sym, node)
-        leaf = _leaf(name)
-        if leaf in _DENY_CALLS:
-            return True
-        if leaf in _REDIRECTS and _has_login_string(node):
-            return True
-        for kw in node.keywords:
-            if kw.arg in ("status", "status_code") and _is_deny_code(kw.value):
-                return True
-        if leaf and _VERIFY_LEAF.search(leaf) and resolve_call(project, sym, node) is None:
-            return True
-    return False
+                    return "strong"
+    for n in ast.walk(node):
+        best = _max(best, _node_strength(project, sym, n))
+        if best == "strong":
+            break
+    return best
 
 
-def body_denies(project: PyProject, sym: Symbol, depth: int = 3,
-                _seen: Optional[set] = None) -> bool:
-    """True when `sym` visibly denies a request: a raise, an abort/forbidden
-    response, a login redirect, a 401/403 status, a falsy has_permission, a
-    token/credential verifier call, or a resolved callee that does (depth-limited,
-    cycle-safe)."""
+def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
+                  _seen: Optional[set] = None) -> Optional[str]:
+    """Strongest deny evidence in `sym` or its resolved callees: "strong" (401/403,
+    auth-shaped exception, login redirect, credential verifier), "weak" (any other
+    raise or abort), or None. Cycle-safe and depth-limited. For classes only the
+    request-entry methods (has_permission, dispatch, ...) are examined."""
     if depth <= 0:
-        return False
+        return None
     seen = _seen if _seen is not None else set()
     if sym in seen:
-        return False
+        return None
     seen.add(sym)
-    for node in ast.walk(sym.node):
-        if _node_denies(project, sym, node):
-            return True
+    if sym.kind == "class":
+        best: Optional[str] = None
+        for name in sorted(_CLASS_ENTRY_METHODS):
+            m = find_method(project, sym, name)
+            if m is not None:
+                best = _max(best, deny_strength(project, m, depth, seen))
+                if best == "strong":
+                    break
+        return best
+    best = _own_strength(project, sym)
+    if best == "strong":
+        return best
     for callee in callees(project, sym):
-        if callee.kind != "assign" and body_denies(project, callee, depth - 1, seen):
-            return True
-    return False
+        if callee.kind != "assign":
+            best = _max(best, deny_strength(project, callee, depth - 1, seen))
+            if best == "strong":
+                break
+    return best
+
+
+def body_denies(project: PyProject, sym: Symbol, depth: int = 3) -> bool:
+    """True when `sym` visibly denies requests: strong evidence, or weak evidence
+    (a bare raise/abort) in an auth-named symbol. A non-auth-named symbol that only
+    raises (validators, 404 helpers) is not a guard."""
+    s = deny_strength(project, sym, depth)
+    return s == "strong" or (s == "weak" and is_auth_named(_leaf(sym.qualname)))
 
 
 @dataclass

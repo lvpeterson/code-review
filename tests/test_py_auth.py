@@ -93,3 +93,24 @@ def test_never_denies_finding(tmp_path):
     g = A.classify_guard(p, "g", "auth_logged", KNOWN)
     fs = A.never_denies_findings([g, g], p)
     assert [(f.check_id, f.file, f.severity) for f in fs] == [("PY-AUTHZ-004", "g.py", "high")]
+
+def test_weak_evidence_needs_auth_name(tmp_path):
+    p = _p(tmp_path, {"w.py": (
+        "from fastapi import HTTPException\n"
+        "class NotLoggedIn(Exception):\n    pass\n"
+        "def validate_json(f):\n    def w(d):\n        if not d:\n            raise BadRequest('x')\n        return f(d)\n    return w\n"
+        "def decodes(f):\n    def w(data):\n        data.decode()\n        return f(data)\n    return w\n"
+        "def get_item_or_404(i):\n    raise HTTPException(status_code=404)\n"
+        "def require_login(f):\n    def w():\n        raise NotLoggedIn()\n    return w\n"
+        "class IsAdminPerm:\n    def helper(self):\n        raise ValueError('x')\n"
+        "    def has_permission(self, request, view):\n        return True\n"
+    )})
+    v = lambda n: A.classify_guard(p, "w", n, KNOWN).verdict
+    assert v("validate_json") == "not_guard"
+    assert v("decodes") == "not_guard"
+    assert v("get_item_or_404") == "not_guard"
+    assert v("require_login") == "protects"
+    assert v("IsAdminPerm") == "never"
+    sym = p.resolve("w", "require_login")
+    assert A.deny_strength(p, sym) == "weak"
+    assert A.deny_strength(p, p.resolve("w", "IsAdminPerm")) is None
