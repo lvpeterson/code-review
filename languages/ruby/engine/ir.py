@@ -16,6 +16,14 @@ Conventions the frontend guarantees:
   * `Stmt.op` carries the operator of `opassign` (`"||="`, `"+="`).
   * A nested `def` or block-like construct that is not a class member is an
     `Expr(kind="lambda", value="def", name=<method name>, block=Block)`.
+  * Syntax errors: `FileIR.partial_regions` holds (start_line, end_line) of
+    every ERROR/MISSING node. `ClassIR.partial` is True when a region
+    overlaps its line range or it was recovered from an ERROR token stream.
+    Consumers MUST treat a partial ClassIR as possibly missing methods and
+    class-level statements (a "not found in a partial class" result is
+    unknown plus a gap, never a negative). Recovered headers are best-effort
+    and balanced by `end` tokens; a MethodIR is partial when its own subtree
+    has an error or it was recovered from tokens (empty body, name only).
   * Unknown constructs become `Expr(kind="other", value=<node type>)` with
     their lowered sub-expressions in `args`, so nothing is silently dropped.
 """
@@ -99,6 +107,7 @@ class ClassIR:
     prepends: list[str] = field(default_factory=list)
     concern_included: list[Stmt] = field(default_factory=list)
     concern_class_methods: list[MethodIR] = field(default_factory=list)
+    partial: bool = False
 
 
 @dataclass
@@ -108,3 +117,4 @@ class FileIR:
     top: list[Stmt] = field(default_factory=list)
     top_methods: list[MethodIR] = field(default_factory=list)
     errors: list[int] = field(default_factory=list)
+    partial_regions: list[tuple[int, int]] = field(default_factory=list)

@@ -79,6 +79,7 @@ class _Lowerer:
                 continue
             if n.type == "ERROR" or n.is_missing:
                 self.out.errors.append(_line(n))
+                self.out.partial_regions.append((_line(n), _end_line(n)))
             stack.extend(n.children)
         self.out.errors.sort()
 
@@ -510,26 +511,89 @@ class _Lowerer:
             else:
                 self.out.top.append(self.stmt(c))
 
-    def salvage(self, n: Node, prefix: str) -> None:
-        """ERROR node: keep what can be recovered (a class header plus its
-        complete methods) instead of dropping the region."""
+    def salvage(self, n: Node, prefix: str, cls: ClassIR | None = None, vis: list[str] | None = None) -> None:
+        """ERROR node: tree-sitter leaves a flat token stream. Recover
+        `class X < Y` / `module X` / `def name` headers, balanced by `end`
+        tokens, as best-effort partial ClassIR / MethodIR; real sub-nodes
+        (complete methods, classes, statements) are lowered normally."""
         self.out.errors.append(_line(n))
-        kids = self.kids(n)
-        kw = n.children[0].type if n.children else ""
-        if kw in ("class", "module") and kids and kids[0].type in ("constant", "scope_resolution"):
-            cls = self.new_class(n, kw, kids[0], None, prefix)
-            self.walk_class(cls, kids[1:], False)
-        else:
-            self.walk_top(kids, prefix)
+        items = list(n.children)
+        stack: list[tuple[str, object]] = []
+        vis = vis if vis is not None else ["public"]
 
-    def new_class(self, n: Node, kind: str, name_node: Node, sup: Node | None, prefix: str) -> ClassIR:
+        def cur() -> ClassIR | None:
+            return next((o for k, o in reversed(stack) if k == "class"), cls)
+
+        def close(tok: Node) -> None:
+            if stack:
+                kind, obj = stack.pop()
+                obj.end_line = _line(tok) if kind == "def" else _end_line(tok)
+
+        def emit(st: Stmt) -> None:
+            (cur().body if cur() else self.out.top).append(st)
+
+        i = 0
+        while i < len(items):
+            c = items[i]
+            t = c.type
+            i += 1
+            nxt = items[i] if i < len(items) else None
+            if t in _SKIP or c.is_extra:
+                continue
+            owner = cur().name if cur() else prefix
+            holder = cur().methods if cur() else self.out.top_methods
+            if not c.is_named and t in ("class", "module") and nxt is not None and nxt.type in ("constant", "scope_resolution"):
+                sup = items[i + 1] if i + 1 < len(items) and items[i + 1].type == "superclass" else None
+                stack.append(("class", self.new_class(c, t, nxt, sup, owner, partial=True)))
+                vis[0] = "public"
+                i += 1 if sup is None else 2
+            elif not c.is_named and t == "def" and nxt is not None:
+                single = nxt.type == "self" and i + 2 < len(items) and items[i + 1].type == "."
+                name_node = items[i + 2] if single else nxt
+                if name_node.type in ("identifier", "constant"):
+                    m = MethodIR(owner=owner, name=self.text(name_node), singleton=single, params=[], body=[],
+                                 file=self.rel, line=_line(c), end_line=_line(c), visibility=vis[0], partial=True)
+                    holder.append(m)
+                    stack.append(("def", m))
+                    i += 3 if single else 1
+            elif self.text(c) == "end" and t in ("identifier", "end"):
+                close(c)
+            elif t in ("method", "singleton_method"):
+                holder.append(self.method(c, owner, False, vis[0]))
+            elif t in ("class", "module") and c.is_named:
+                self.klass(c, owner)
+            elif t == "call" and c.child_by_field_name("method") is not None and self.text(c.child_by_field_name("method")) == "end":
+                close(c.child_by_field_name("method"))
+                a = c.child_by_field_name("arguments")
+                items[i:i] = a.children if a is not None else []
+            elif (stack and stack[-1][0] == "def") or not c.is_named:
+                continue  # garbage inside an unparsable def, or punctuation
+            elif t == "identifier" and self.text(c) in _VIS:
+                vis[0] = self.text(c)
+            elif t == "identifier":
+                args = []
+                while i < len(items) and items[i].is_named and items[i].type != "identifier" and _line(items[i]) == _line(c):
+                    args.append(self.expr(items[i]))
+                    i += 1
+                emit(Stmt("expr", _line(c), expr=Expr("call", _line(c), name=self.text(c), args=args)))
+            elif t == "call" and c.child_by_field_name("receiver") is None and cur() and \
+                    self.class_call(cur(), c, vis, False, False):
+                continue
+            else:
+                emit(self.stmt(c))
+        for kind, obj in stack:
+            if kind == "class":
+                obj.end_line = max(obj.end_line, _end_line(n))
+
+    def new_class(self, n: Node, kind: str, name_node: Node, sup: Node | None, prefix: str,
+                  partial: bool = False) -> ClassIR:
         raw = "".join(self.text(name_node).split())
         name = raw[2:] if raw.startswith("::") else f"{prefix}::{raw}" if prefix else raw
         superclass = None
         if sup is not None:
             sk = self.kids(sup)
             superclass = self.const_path(sk[0]) if sk else None
-        cls = ClassIR(name=name, kind=kind, superclass=superclass, file=self.rel, line=_line(n), end_line=_end_line(n))
+        cls = ClassIR(name=name, kind=kind, superclass=superclass, file=self.rel, line=_line(n), end_line=_end_line(n), partial=partial)
         self.out.classes.append(cls)
         return cls
 
@@ -563,8 +627,7 @@ class _Lowerer:
             elif t in ("class", "module"):
                 self.klass(c, cls.name)
             elif t == "ERROR":
-                self.out.errors.append(_line(c))
-                self.walk_class(cls, self.kids(c), singleton)
+                self.salvage(c, cls.name, cls, vis)
             elif t == "identifier" and self.text(c) in _VIS:
                 vis[0] = self.text(c)
             elif t == "call" and c.child_by_field_name("receiver") is None and self.class_call(cls, c, vis, singleton, concern):
@@ -628,6 +691,10 @@ def parse_source(src: str, rel: str = "<mem>") -> FileIR:
     else:
         lw.walk_top(lw.kids(root), "")
     lw.out.errors = sorted(set(lw.out.errors))
+    lw.out.partial_regions = sorted(set(lw.out.partial_regions))
+    for cls in lw.out.classes:
+        if any(a <= cls.end_line and cls.line <= b for a, b in lw.out.partial_regions):
+            cls.partial = True
     return lw.out
 
 

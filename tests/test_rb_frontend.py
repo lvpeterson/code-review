@@ -53,10 +53,60 @@ def test_singleton_methods():
     assert {m.name for m in f.classes[0].methods if m.singleton} == {"a", "b"}
 
 
-def test_error_inside_method_marks_partial():
-    f = parse_source("class C\n def bad\n  x = (1 +\n end\n def good; 1; end\nend\n")
-    by = {m.name: m.partial for m in f.classes[0].methods}
-    assert f.errors and by == {"bad": True}
+ERR_A = "class C\n def bad\n  foo(\n end\n def good; 1; end\nend\n"
+ERR_B = "class C\n def ok; 1; end\n def bad\n  foo(\n end\n def good; 1; end\n before_action :x\nend\n"
+ERR_C = "class C\n before_action :auth\n def bad\n  foo(\n end\n private\n def good; end\n def other; end\nend\n"
+ERR_D = "class A\n def bad\n  foo(\n end\nend\nclass B < ApplicationController\n before_action :auth\n def show; end\nend\n"
+ERR_F = "module M\n class C\n  def bad\n   foo(\n  end\n end\n def good; end\nend\n"
+
+
+def _names(f):
+    return [m.name for c in f.classes for m in c.methods] + [m.name for m in f.top_methods]
+
+
+def test_error_case_a_following_def_recovered_and_class_partial():
+    f = parse_source(ERR_A)
+    assert f.partial_regions and all(c.partial for c in f.classes)
+    by = {m.name: m for m in f.classes[0].methods}
+    assert set(by) == {"bad", "good"} and by["bad"].partial and not by["good"].partial
+
+
+def test_error_case_b_no_method_lost_and_macro_kept():
+    f = parse_source(ERR_B)
+    c = f.classes[0]
+    assert c.partial and [m.name for m in c.methods] == ["ok", "bad", "good"]
+    assert [m.partial for m in c.methods] == [False, True, False]
+    assert [s.expr.name for s in c.body] == ["before_action"] and c.body[0].expr.args[0].value == "x"
+
+
+def test_error_case_c_no_keyword_method_names():
+    f = parse_source(ERR_C)
+    assert f.classes[0].partial and "def" not in _names(f)
+    by = {m.name: m.visibility for m in f.classes[0].methods}
+    assert by["bad"] == "public" and by["good"] == "private"
+    assert "other" in by or f.classes[0].partial
+
+
+def test_error_case_d_next_class_is_not_folded():
+    f = parse_source(ERR_D)
+    by = {c.name: c for c in f.classes}
+    assert by["A"].partial and by["B"].partial
+    assert by["B"].superclass == "ApplicationController"
+    assert [m.name for m in by["B"].methods] == ["show"]
+    assert all(s.expr.name != "before_action" for s in by["A"].body)
+
+
+def test_error_case_f_nested_class_and_following_def():
+    f = parse_source(ERR_F)
+    by = {c.name: c for c in f.classes}
+    assert set(by) == {"M", "M::C"} and all(c.partial for c in f.classes)
+    assert [m.name for m in by["M::C"].methods] == ["bad"]
+    assert [m.name for m in by["M"].methods] == ["good"]
+
+
+def test_no_error_means_not_partial():
+    f = parse_source("class C\n def a; end\nend\n")
+    assert f.partial_regions == [] and f.classes[0].partial is False
 
 
 def test_heredoc_with_interpolation():
