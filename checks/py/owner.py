@@ -9,7 +9,7 @@ from typing import Optional
 from checks.py import env
 from checks.py.parse import fallback_findings, unparsed_note
 from checks.py.project import get_project
-from core.models import Finding
+from core.models import Finding, ScanResult
 
 # Explicit precedence, not alphabetical.
 OWNER_ORDER = ("django", "flask", "fastapi", "generic", "aws_lambda")
@@ -40,3 +40,10 @@ def project_level(root: Path, framework: str, peers: Optional[list[str]]) -> tup
         findings.extend(found)
     note = unparsed_note(unparsed)
     return findings, ([note] if note else [])
+
+
+def append_project_level(analyzer, result: ScanResult) -> None:
+    """Append this analyzer's project-level findings and notes to `result`."""
+    findings, notes = project_level(analyzer.target_path, analyzer.framework, analyzer.peer_frameworks)
+    result.findings.extend(findings)
+    result.notes.extend(notes)
