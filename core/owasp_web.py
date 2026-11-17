@@ -155,6 +155,11 @@ _add(["LMB-011"], "A07", "A07", None)                        # secret in config,
 _add(["LMB-012"], "A10", "A05", "API8")                      # as DNL-ERR-002
 _add(["LMB-014"], "A07", "A07", "API2")
 _add(["LMB-015"], "A02", "A05", "API8")                      # as DNL-CFG-007
+# Python engine (checks/py/).
+_add(["PY-INJ-001"], "A05", "A03", "API8")
+_add(["PY-SSTI-001"], "A05", "A03", "API8")
+_add(["PY-XSS-001"], "A05", "A03", None)
+_add(["PY-CRY-006"], "A08", "A08", "API10", "always")
 # Oracle PL/SQL (checks/plsql.py). Stored code has no HTTP surface, so no
 # API tag is mapped.
 _add([f"INJ-{n}" for n in range(1, 7)], "A05", "A03", None)
