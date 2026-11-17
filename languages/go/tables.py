@@ -7,11 +7,19 @@ module is the Python reader.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
 TABLES_PATH = Path(__file__).parent / "data" / "go_tables.json"
+
+
+_TOKEN_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+
+
+def _tokens(name: str) -> list[str]:
+    return [t.lower() for t in _TOKEN_RE.findall(name)]
 
 
 def _matches(import_path: str, prefix: str) -> bool:
@@ -25,30 +33,45 @@ class Tables:
     middleware_catalog: list[dict]
     benign_middleware: list[dict]
     auth_names: frozenset[str]
-    auth_stems: tuple[str, ...]
+    auth_stems: frozenset[str]
+    weak_stems: frozenset[str]
+    weak_context: frozenset[str]
 
-    def catalog_behaviour(self, import_path: str | None, symbol: str | None) -> str | None:
+    def catalog_entry(self, import_path: str | None, symbol: str | None) -> dict | None:
+        """Best catalog entry (longest import-path prefix wins), or None.
+
+        Benign entries come back as ``{"behaviour": "benign", ...}``.
+        """
         if not import_path or not symbol:
             return None
-        best: tuple[int, str] | None = None
+        best: dict | None = None
         for entry in self.middleware_catalog:
             if entry["symbol"] == symbol and _matches(import_path, entry["import_path"]):
-                if best is None or len(entry["import_path"]) > best[0]:
-                    best = (len(entry["import_path"]), entry["behaviour"])
+                if best is None or len(entry["import_path"]) > len(best["import_path"]):
+                    best = entry
         if best is not None:
-            return best[1]
+            return best
         for entry in self.benign_middleware:
             if entry["symbol"] == symbol and _matches(import_path, entry["import_path"]):
-                return "benign"
+                return {"import_path": entry["import_path"], "symbol": symbol, "behaviour": "benign",
+                        "note": None, "delegates_to_arg": None, "caveat": None}
         return None
+
+    def catalog_behaviour(self, import_path: str | None, symbol: str | None) -> str | None:
+        entry = self.catalog_entry(import_path, symbol)
+        return entry["behaviour"] if entry else None
 
     def looks_like_auth(self, name: str) -> bool:
         if not name:
             return False
         if name in self.auth_names:
             return True
-        lowered = name.lower()
-        return any(stem in lowered for stem in self.auth_stems)
+        toks = _tokens(name)
+        joined = {a + b for a, b in zip(toks, toks[1:])}
+        words = set(toks) | joined
+        if words & self.auth_stems:
+            return True
+        return bool(words & self.weak_stems) and bool(set(toks) & self.weak_context)
 
     def framework_for_import(self, import_path: str) -> str | None:
         best: tuple[int, str] | None = None
@@ -68,5 +91,7 @@ def load_tables() -> Tables:
         middleware_catalog=data["middleware_catalog"],
         benign_middleware=data["benign_middleware"],
         auth_names=frozenset(vocab["names"]),
-        auth_stems=tuple(vocab["stems"]),
+        auth_stems=frozenset(vocab["stems"]),
+        weak_stems=frozenset(vocab["weak_stems"]),
+        weak_context=frozenset(vocab["weak_context"]),
     )
