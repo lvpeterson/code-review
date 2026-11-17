@@ -1,0 +1,220 @@
+// Programs, source decoding, module resolution and symbol ids for the ts-ir helper.
+//
+// A Session owns one lazily-created ts.Program per "group" (one per tsconfig plus one
+// synthetic group for the remaining files). Every request file lives in exactly one group.
+import fs from "node:fs";
+import path from "node:path";
+
+const UTF8 = new TextDecoder("utf-8", { fatal: true });
+const CP1252 = new TextDecoder("windows-1252");
+
+/** UTF-8 with the BOM stripped, falling back to windows-1252 (matches the Python side). */
+export function decodeSource(buf) {
+  let b = buf;
+  if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) b = b.subarray(3);
+  try {
+    return UTF8.decode(b);
+  } catch {
+    return CP1252.decode(b);
+  }
+}
+
+const norm = (p) => p.replace(/\\/g, "/");
+const isRelativeSpec = (s) => s.startsWith("./") || s.startsWith("../") || s === "." || s === ".." || s.startsWith("/");
+
+export function createSession(ts, request) {
+  const root = norm(request.root).replace(/\/+$/, "");
+  const win = process.platform === "win32";
+  const key = (p) => (win ? norm(p).toLowerCase() : norm(p));
+  const rootKey = key(root) + "/";
+  const abs = (rel) => `${root}/${rel}`;
+  const relByKey = new Map(request.files.map((r) => [key(abs(r)), r]));
+  const libDir = key(path.dirname(ts.getDefaultLibFilePath({}))) + "/";
+  const workspaces = Object.entries(request.workspaces || {}).sort((a, b) => b[0].length - a[0].length);
+
+  const groupOfRel = new Map();
+  const groups = [];
+  const resolveCache = new Map();
+  const bindingSyms = new Map();
+
+  const relOfFile = (f) => relByKey.get(key(f)) ?? null;
+  const insideRoot = (f) => (key(f) + "/").startsWith(rootKey);
+  const readable = (f) => {
+    const k = key(f) + "/";
+    return insideRoot(f) || k.includes("/node_modules/") || k.startsWith(libDir);
+  };
+
+  function makeHost(options) {
+    const host = ts.createCompilerHost(options, true);
+    const { fileExists, directoryExists } = host;
+    host.readFile = (f) => {
+      if (!readable(f)) return undefined;
+      try {
+        return decodeSource(fs.readFileSync(f));
+      } catch {
+        return undefined;
+      }
+    };
+    host.fileExists = (f) => readable(f) && fileExists.call(host, f);
+    host.directoryExists = directoryExists ? (d) => readable(d) && directoryExists.call(host, d) : undefined;
+    return host;
+  }
+
+  function ensure(group) {
+    if (!group.program) {
+      group.host = makeHost(group.options);
+      group.program = ts.createProgram({ rootNames: group.files.map(abs), options: group.options, host: group.host });
+      group.checker = group.program.getTypeChecker();
+    }
+    return group;
+  }
+
+  /** {group, sf, checker} for a request file, creating its program on demand. */
+  function entry(rel) {
+    const group = groupOfRel.get(rel);
+    if (!group) return null;
+    ensure(group);
+    const sf = group.program.getSourceFile(abs(rel));
+    return sf ? { group, sf, checker: group.checker } : null;
+  }
+
+  function buildGroups() {
+    const base = { allowJs: true, checkJs: false, noEmit: true, skipLibCheck: true, noResolve: false };
+    const order = new Map(request.files.map((r, i) => [r, i]));
+    const depth = (p) => p.split("/").length;
+    const claimed = new Set();
+    const configs = [...(request.tsconfigs || [])].sort((a, b) => depth(b) - depth(a) || a.localeCompare(b));
+    for (const tc of configs) {
+      const cfgPath = abs(tc);
+      let parsed;
+      try {
+        const read = ts.readConfigFile(cfgPath, ts.sys.readFile);
+        if (read.error || !read.config) continue;
+        parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, path.dirname(cfgPath), undefined, cfgPath);
+      } catch {
+        continue;
+      }
+      const files = parsed.fileNames.map(relOfFile).filter((r) => r && !claimed.has(r));
+      if (!files.length) continue;
+      files.sort((a, b) => order.get(a) - order.get(b));
+      const options = { ...parsed.options, ...base };
+      for (const k of ["composite", "incremental", "declaration", "declarationMap", "emitDeclarationOnly", "tsBuildInfoFile"]) delete options[k];
+      files.forEach((r) => claimed.add(r));
+      groups.push({ id: groups.length, options, files, program: null });
+    }
+    const rest = request.files.filter((r) => !claimed.has(r));
+    if (rest.length) {
+      const options = {
+        ...base, jsx: ts.JsxEmit.Preserve, target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.Bundler, esModuleInterop: true,
+        allowSyntheticDefaultImports: true, resolveJsonModule: true,
+      };
+      groups.push({ id: groups.length, options, files: rest, program: null });
+    }
+    for (const g of groups) g.files.forEach((r) => groupOfRel.set(r, g));
+    return groups;
+  }
+
+  function workspaceFor(spec) {
+    for (const [name, entryRel] of workspaces) {
+      if (spec === name) return { entry: entryRel, exact: true };
+      if (spec.startsWith(name + "/")) return { entry: entryRel, exact: false };
+    }
+    return null;
+  }
+
+  /** {kind: first|ws|npm|none, resolved: rel|null, exact?} -- never guesses. */
+  function resolveSpec(group, spec, fromRel) {
+    const ck = `${group.id}|${fromRel}|${spec}`;
+    if (resolveCache.has(ck)) return resolveCache.get(ck);
+    let r = null;
+    const ws = isRelativeSpec(spec) ? null : workspaceFor(spec);
+    if (ws) {
+      r = { kind: "ws", resolved: ws.entry, exact: ws.exact };
+    } else {
+      ensure(group);
+      let res;
+      try {
+        res = ts.resolveModuleName(spec, abs(fromRel), group.options, group.host);
+      } catch {
+        res = null;
+      }
+      const m = res && res.resolvedModule;
+      if (m && !m.isExternalLibraryImport && insideRoot(m.resolvedFileName) && !key(m.resolvedFileName).includes("/node_modules/")) {
+        const rel = relOfFile(m.resolvedFileName) ?? norm(m.resolvedFileName).slice(root.length + 1);
+        r = { kind: "first", resolved: rel };
+      }
+    }
+    if (!r) r = isRelativeSpec(spec) ? { kind: "none", resolved: null } : { kind: "npm", resolved: null };
+    resolveCache.set(ck, r);
+    return r;
+  }
+
+  /** "<rel>#<name>@<line>" for a declaration node, null outside the request files. */
+  function declSym(d) {
+    const sf = d.getSourceFile();
+    const rel = relOfFile(sf.fileName);
+    if (!rel) return null;
+    const nm = ts.getNameOfDeclaration(d);
+    let name;
+    let pos;
+    if (nm && (ts.isIdentifier(nm) || ts.isPrivateIdentifier(nm) || ts.isStringLiteral(nm))) {
+      name = nm.text;
+      pos = nm.getStart(sf);
+    } else if (nm) {
+      return null;
+    } else {
+      name = "default";
+      pos = d.getStart(sf);
+    }
+    return `${rel}#${name}@${sf.getLineAndCharacterOfPosition(pos).line + 1}`;
+  }
+
+  /** Follow aliases and `export default ident` / `module.exports = ident` to the declaration. */
+  function followSym(s, checker, depth = 0) {
+    if (!s || depth > 8) return null;
+    if (s.flags & ts.SymbolFlags.Alias) {
+      const t = checker.getAliasedSymbol(s);
+      return t && t.declarations && t.declarations.length ? followSym(t, checker, depth + 1) : null;
+    }
+    const d = s.valueDeclaration || (s.declarations && s.declarations[0]);
+    if (!d) return null;
+    let target = null;
+    if (ts.isExportAssignment(d)) target = d.expression;
+    else if (ts.isBinaryExpression(d) && d.operatorToken.kind === ts.SyntaxKind.EqualsToken) target = d.right;
+    if (target && ts.isIdentifier(target)) return followSym(checker.getSymbolAtLocation(target), checker, depth + 1);
+    return declSym(d);
+  }
+
+  /** Sym of export `imported` of first-party file `rel` (null when unknown). */
+  function exportSym(rel, imported) {
+    if (!groupOfRel.has(rel) || imported === "*") return null;
+    const e = entry(rel);
+    if (!e) return null;
+    const mod = e.checker.getSymbolAtLocation(e.sf);
+    if (!mod) return null;
+    const names = imported === "default" ? ["default", "export="] : [imported];
+    const exports = e.checker.getExportsOfModule(mod);
+    for (const n of names) {
+      const s = exports.find((x) => x.escapedName === n);
+      if (s) return followSym(s, e.checker);
+    }
+    return null;
+  }
+
+  /** Sym for a name bound by an import/require of `spec`. */
+  function importSym(group, fromRel, spec, imported) {
+    const ck = `${group.id}|${fromRel}|${spec}|${imported}`;
+    if (bindingSyms.has(ck)) return bindingSyms.get(ck);
+    const info = resolveSpec(group, spec, fromRel);
+    let sym = null;
+    if (info.kind === "npm") sym = `npm:${spec}#${imported}`;
+    else if (info.kind === "first") sym = exportSym(info.resolved, imported);
+    else if (info.kind === "ws" && info.exact) sym = exportSym(info.resolved, imported);
+    bindingSyms.set(ck, sym);
+    return sym;
+  }
+
+  buildGroups();
+  return { root, abs, groups, entry, relOfFile, resolveSpec, declSym, importSym };
+}

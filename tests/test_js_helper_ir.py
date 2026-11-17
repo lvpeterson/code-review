@@ -1,0 +1,133 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from checks.jsengine import helper, ir, project
+
+pytestmark = pytest.mark.requires_node
+
+
+def _w(root: Path, rel: str, text: str) -> None:
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+
+
+def _run(node, root: Path, files: dict[str, str], budget=None):
+    for rel, text in files.items():
+        _w(root, rel, text)
+    model = project.discover(root)
+    resp = helper.run_ir(node, helper.build_request(model, budget))
+    return resp, ir.load_response(resp)
+
+
+def _top_stmts(fir):
+    return fir.function(fir.top).body
+
+
+def test_express_import_sym(ts_helper, tmp_path):
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {
+        "a.js": "const express = require('express');\nconst app = express();\n"})
+    assert not failed
+    stmts = _top_stmts(files["a.js"])
+    init = stmts[1]["init"]
+    assert init["k"] == "call"
+    assert init["callee"]["sym"] == "npm:express#default"
+    imp = files["a.js"].imports[0]
+    assert imp.spec == "express" and imp.resolved is None
+    assert imp.names == [{"imported": "default", "local": "express"}]
+
+
+def test_named_esm_import_sym(ts_helper, tmp_path):
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {
+        "a.ts": "import { Router } from 'express';\nconst r = Router();\n"})
+    assert not failed
+    f = files["a.ts"]
+    assert f.imports[0].names == [{"imported": "Router", "local": "Router"}]
+    assert _top_stmts(f)[0]["init"]["callee"]["sym"] == "npm:express#Router"
+
+
+def test_relative_import_resolves_to_declaration(ts_helper, tmp_path):
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {
+        "routes.ts": "import { Router } from 'express';\nexport const api = Router();\n",
+        "server.ts": "import { api } from './routes';\nconst app: any = {};\napp.use('/api', api);\n"})
+    assert not failed
+    server = files["server.ts"]
+    assert server.imports[0].resolved == "routes.ts"
+    call = _top_stmts(server)[1]["e"]
+    assert call["args"][1]["k"] == "name" and call["args"][1]["sym"] == "routes.ts#api@2"
+    assert [e.name for e in files["routes.ts"].exports] == ["api"]
+    assert files["routes.ts"].exports[0].sym == "routes.ts#api@2"
+
+
+def test_workspace_import_resolves_to_source(ts_helper, tmp_path):
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {
+        "package.json": json.dumps({"workspaces": ["packages/*"]}),
+        "packages/api/package.json": json.dumps({"name": "@acme/api"}),
+        "packages/api/src/main.ts": "import { q } from '@acme/db';\nexport const z = q;\n",
+        "packages/db/package.json": json.dumps({"name": "@acme/db", "main": "dist/index.js"}),
+        "packages/db/src/index.ts": "export const q = 1;\n"})
+    assert not failed
+    main = files["packages/api/src/main.ts"]
+    assert main.imports[0].resolved == "packages/db/src/index.ts"
+    assert _top_stmts(main)[0]["init"]["sym"] == "packages/db/src/index.ts#q@1"
+
+
+def test_workspace_entry_outside_files_has_null_syms(ts_helper, tmp_path):
+    _w(tmp_path, "a.ts", "import { q } from '@acme/db';\nexport const z = q;\n")
+    req = helper.build_request(project.discover(tmp_path))
+    assert req["workspaces"] == {}
+    req["workspaces"] = {"@acme/db": "packages/db/src/index.ts"}
+    files, _f, _n = ir.load_response(helper.run_ir(ts_helper, req))
+    assert files["a.ts"].imports[0].resolved == "packages/db/src/index.ts"
+    assert _top_stmts(files["a.ts"])[0]["init"]["sym"] is None
+
+
+def test_tsconfig_paths_alias_resolves(ts_helper, tmp_path):
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {
+        "tsconfig.json": json.dumps({"compilerOptions": {"paths": {"@/*": ["src/*"]}}, "include": ["src"]}),
+        "src/h.ts": "export const h = 1;\n",
+        "src/main.ts": "import { h } from '@/h';\nexport const v = h;\n"})
+    assert not failed
+    assert files["src/main.ts"].imports[0].resolved == "src/h.ts"
+    assert _top_stmts(files["src/main.ts"])[0]["init"]["sym"] == "src/h.ts#h@1"
+
+
+def test_syntax_error_file_is_failed_others_kept(ts_helper, tmp_path):
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {
+        "bad.js": "function (\n", "good.js": "const a = 1;\n"})
+    assert failed[0]["file"] == "bad.js" and failed[0]["reason"]
+    assert "good.js" in files and "bad.js" not in files
+
+
+def test_budget_max_files_reports_not_done(ts_helper, tmp_path):
+    _, (files, failed, not_done) = _run(ts_helper, tmp_path, {
+        "a.js": "const a = 1;\n", "b.js": "const b = 1;\n", "c.js": "const c = 1;\n"},
+        budget={"max_files": 1, "max_seconds": 600})
+    assert len(files) == 1 and len(not_done) == 2 and not failed
+
+
+def test_function_literals_are_listed_with_fids(ts_helper, tmp_path):
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {
+        "a.js": "app.get('/x', (req, res) => res.json({}));\n"})
+    assert not failed
+    f = files["a.js"]
+    call = _top_stmts(f)[0]["e"]
+    assert call["args"][1]["k"] == "func" and call["args"][1]["ref"] == "a.js#f1"
+    fn = f.function("a.js#f1")
+    assert [p.name for p in fn.params] == ["req", "res"]
+    assert fn.body[0]["k"] == "return"
+
+
+def test_crlf_bom_lines_match_source(ts_helper, tmp_path):
+    (tmp_path / "a.js").write_bytes(b"\xef\xbb\xbfconst a = 1;\r\n\r\nfoo(a);\r\n")
+    model = project.discover(tmp_path)
+    files, _f, _n = ir.load_response(helper.run_ir(ts_helper, helper.build_request(model)))
+    assert [s["line"] for s in _top_stmts(files["a.js"])] == [1, 3]
+
+
+def test_schema_mismatch_raises(monkeypatch):
+    monkeypatch.setattr(helper, "_run", lambda cmd, **kw: (0, '{"schema": 99, "files": []}', ""))
+    with pytest.raises(helper.JsPreflightError, match="schema"):
+        helper.run_ir(Path("node"), {"root": "x", "budget": {"max_seconds": 1}})

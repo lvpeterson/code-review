@@ -168,3 +168,46 @@ def preflight(target: Path, allow_degraded: bool) -> Path | None:
         "The helper is needed for resolved symbols, types and cross-file data flow.\n"
         f"{install_instructions()}"
     )
+
+
+DEFAULT_BUDGET = {"max_files": 20000, "max_seconds": 600}
+
+
+def build_request(model, budget: dict | None = None) -> dict:
+    """The helper's `ir` request: absolute POSIX root plus root-relative file lists."""
+    root = Path(model.root).resolve()
+    tsconfigs = []
+    for p in model.tsconfigs:
+        try:
+            tsconfigs.append(Path(p).resolve().relative_to(root).as_posix())
+        except ValueError:
+            continue
+    return {
+        "root": root.as_posix(),
+        "files": list(model.files),
+        "tsconfigs": sorted(tsconfigs),
+        "workspaces": dict(model.workspace_entries),
+        "budget": dict(budget) if budget else dict(DEFAULT_BUDGET),
+    }
+
+
+def run_ir(node: Path, request: dict, helper_dir: Path = HELPER_DIR) -> dict:
+    """Run `node src/index.mjs ir` with the request on stdin; return the parsed Response.
+    JsPreflightError only when the process fails, emits no JSON, or speaks another
+    schema; per-file problems come back in the Response's `failed`."""
+    seconds = int((request.get("budget") or DEFAULT_BUDGET).get("max_seconds", 600))
+    code, out, err = _run([str(node), str(helper_dir / "src" / "index.mjs"), "ir"],
+                          cwd=helper_dir, input=json.dumps(request), timeout=seconds + 120)
+    if code != 0:
+        raise JsPreflightError(f"error: TypeScript helper failed (ir exited {code}): {err.strip()[-2000:]}")
+    try:
+        data = json.loads(out)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise JsPreflightError("error: TypeScript helper produced no valid IR response.")
+    if data.get("schema") != SCHEMA_VERSION:
+        raise JsPreflightError(
+            f"error: TypeScript helper is outdated (schema {data.get('schema')}, "
+            f"expected {SCHEMA_VERSION}). Reinstall it: cd tools/ts-ir && npm ci --omit=dev")
+    return data
