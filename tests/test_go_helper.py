@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -129,3 +130,237 @@ def test_preflight_builds_and_probes_real_helper(go_helper, tmp_path):
     outcome = helper.preflight(tmp_path, allow_degraded=False)
     assert outcome.binary is not None and outcome.binary.exists()
     assert outcome.degraded_dirs == []
+
+
+# ---- fix round 1: false-safe paths -------------------------------------
+
+
+def _repo(tmp_path, with_binary=True):
+    root = tmp_path / "repo"
+    _write(root, "tools/go-ir/go.mod", "module x\n")
+    _write(root, "tools/go-ir/main.go", "package main\n")
+    binp = root / "tools" / "go-ir" / "bin" / helper._binary_name()
+    if with_binary:
+        binp.parent.mkdir(parents=True, exist_ok=True)
+        binp.write_text("bin")
+        newer = os.path.getmtime(root / "tools/go-ir/main.go") + 100
+        os.utime(binp, (newer, newer))  # newer than sources
+    return root, binp
+
+
+def _touch_newer(path, binp):
+    t = os.path.getmtime(binp) + 1000
+    os.utime(path, (t, t))
+
+
+def _run_result(rc=0, out="", err=""):
+    return lambda cmd, **kw: subprocess.CompletedProcess(cmd, rc, out, err)
+
+
+def _raise_oserror(*a, **k):
+    raise OSError("nope")
+
+
+def test_binary_names():
+    assert helper._binary_name("win32") == "go-ir.exe"
+    assert helper._binary_name("linux") == "go-ir"
+
+
+def test_find_helper_env_var_wins(tmp_path, monkeypatch):
+    root, _ = _repo(tmp_path)
+    envbin = tmp_path / "custom-ir"
+    envbin.write_text("x")
+    monkeypatch.setenv(helper.HELPER_ENV, str(envbin))
+    assert helper.find_helper(root) == envbin
+
+
+def test_find_helper_bad_env_var_is_ignored_with_warning(tmp_path, monkeypatch, capsys):
+    root, binp = _repo(tmp_path)
+    monkeypatch.setenv(helper.HELPER_ENV, str(tmp_path / "missing"))
+    monkeypatch.setattr(helper, "find_go", lambda: "go")
+    assert helper.find_helper(root) == binp
+    assert "is not a file" in capsys.readouterr().err
+
+
+def test_find_helper_fresh_local_beats_path(tmp_path, monkeypatch):
+    root, binp = _repo(tmp_path)
+    monkeypatch.delenv(helper.HELPER_ENV, raising=False)
+    monkeypatch.setattr(helper, "find_go", lambda: "go")
+    monkeypatch.setattr(helper, "_which", lambda n: "/usr/bin/go-ir")
+    assert helper.find_helper(root) == binp
+
+
+def test_find_helper_stale_local_with_go_returns_none_not_path(tmp_path, monkeypatch):
+    root, binp = _repo(tmp_path)
+    monkeypatch.delenv(helper.HELPER_ENV, raising=False)
+    monkeypatch.setattr(helper, "find_go", lambda: "go")
+    monkeypatch.setattr(helper, "_which", lambda n: "/usr/bin/go-ir")
+    _touch_newer(root / "tools" / "go-ir" / "main.go", binp)
+    assert helper.find_helper(root) is None
+
+
+def test_find_helper_stale_local_without_go_is_still_used(tmp_path, monkeypatch):
+    root, binp = _repo(tmp_path)
+    monkeypatch.delenv(helper.HELPER_ENV, raising=False)
+    monkeypatch.setattr(helper, "find_go", lambda: None)
+    _touch_newer(root / "tools" / "go-ir" / "go.mod", binp)
+    assert helper.find_helper(root) == binp
+
+
+def test_find_helper_falls_back_to_path_only_without_local(tmp_path, monkeypatch):
+    root, _ = _repo(tmp_path, with_binary=False)
+    monkeypatch.delenv(helper.HELPER_ENV, raising=False)
+    monkeypatch.setattr(helper, "_which", lambda n: "/usr/bin/go-ir")
+    assert helper.find_helper(root) == Path("/usr/bin/go-ir")
+    monkeypatch.setattr(helper, "_which", lambda n: None)
+    assert helper.find_helper(root) is None
+
+
+def test_build_helper_failure_is_preflight_error(tmp_path, monkeypatch):
+    root, _ = _repo(tmp_path, with_binary=False)
+    monkeypatch.setattr(subprocess, "run", _run_result(1, "", "compile error"))
+    with pytest.raises(PreflightError, match="compile error"):
+        helper.build_helper("go", root)
+
+
+def test_build_helper_success_without_binary_is_error(tmp_path, monkeypatch):
+    root, _ = _repo(tmp_path, with_binary=False)
+    monkeypatch.setattr(subprocess, "run", _run_result(0))
+    with pytest.raises(PreflightError, match="building"):
+        helper.build_helper("go", root)
+
+
+def test_build_helper_oserror(tmp_path, monkeypatch):
+    root, _ = _repo(tmp_path, with_binary=False)
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    with pytest.raises(PreflightError, match="nope"):
+        helper.build_helper("go", root)
+
+
+@pytest.mark.parametrize("result,match", [
+    (_run_result(2, "", "bad"), "probe exited 2"),
+    (_run_result(0, "not json"), "no valid result"),
+    (_run_result(0, json.dumps({"ok": False, "schema_version": 1})), "no valid result"),
+    (_run_result(0, json.dumps({"ok": True, "schema_version": 99})), "outdated"),
+])
+def test_probe_bad_output(monkeypatch, result, match):
+    monkeypatch.setattr(subprocess, "run", result)
+    with pytest.raises(PreflightError, match=match):
+        helper.probe(Path("go-ir"))
+
+
+def test_probe_oserror_and_good(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    with pytest.raises(PreflightError, match="broken"):
+        helper.probe(Path("go-ir"))
+    monkeypatch.setattr(subprocess, "run", _run_result(0, json.dumps({"ok": True, "schema_version": 1})))
+    helper.probe(Path("go-ir"))
+
+
+def test_probe_rebuild_hint_uses_platform_binary_name(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", _run_result(2))
+    with pytest.raises(PreflightError, match=helper._binary_name().replace(".", r"\.")):
+        helper.probe(Path("go-ir"))
+
+
+def test_broken_helper_degrades_with_flag_and_raises_without(tmp_path, monkeypatch, capsys):
+    _fake_go(monkeypatch, (1, 26, 2))
+
+    def bad_probe(binary):
+        raise PreflightError("error: helper broken")
+
+    monkeypatch.setattr(helper, "probe", bad_probe)
+    with pytest.raises(PreflightError, match="helper broken"):
+        helper.preflight(tmp_path, allow_degraded=False)
+    out = helper.preflight(tmp_path, allow_degraded=True)
+    assert out.binary is None and out.reason == helper.DEGRADED_REASON
+    assert f"DEGRADED: {helper.DEGRADED_REASON}" in capsys.readouterr().err
+
+
+def test_missing_helper_is_built(tmp_path, monkeypatch):
+    _fake_go(monkeypatch, (1, 26, 2))
+    monkeypatch.setattr(helper, "find_helper", lambda *a, **k: None)
+    monkeypatch.setattr(helper, "build_helper", lambda go, *a, **k: Path("built-ir"))
+    assert helper.preflight(tmp_path, allow_degraded=False).binary == Path("built-ir")
+
+
+def test_go_version_failure(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", _run_result(1, "", "boom"))
+    with pytest.raises(PreflightError, match="boom"):
+        helper.go_version("go")
+    monkeypatch.setattr(subprocess, "run", _run_result(0, "garbage"))
+    with pytest.raises(PreflightError, match="Go version"):
+        helper.go_version("go")
+
+
+def test_go_version_failure_degrades_with_flag(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(helper, "find_go", lambda: "go")
+    monkeypatch.setattr(subprocess, "run", _run_result(1, "", "boom"))
+    with pytest.raises(PreflightError):
+        helper.preflight(tmp_path, allow_degraded=False)
+    out = helper.preflight(tmp_path, allow_degraded=True)
+    assert out.binary is None and out.reason == helper.DEGRADED_REASON
+    assert "DEGRADED:" in capsys.readouterr().err
+
+
+def test_go_version_probe_is_hermetic(monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, "go1.26.2\n", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("GOFLAGS", "-mod=mod")
+    assert helper.go_version("go") == (1, 26, 2)
+    assert seen["env"]["GOTOOLCHAIN"] == "local" and seen["env"]["GOFLAGS"] == ""
+    assert seen["cwd"] is not None
+
+
+def test_partial_degrade_exact_reason_and_stderr(tmp_path, monkeypatch, capsys):
+    _write(tmp_path, "svc/go.mod", "module s\n\ngo 1.99\n")
+    _write(tmp_path, "old/go.mod", "module o\n\ngo 1.98\n")
+    _write(tmp_path, "ok/go.mod", "module k\n\ngo 1.21\n")
+    _fake_go(monkeypatch, (1, 26, 2))
+    out = helper.preflight(tmp_path, allow_degraded=True)
+    expected = ("Go modules analysed without the helper (need a newer Go): old, svc; "
+                "their findings are marked REVIEW.")
+    assert out.degraded_dirs == ["old", "svc"] and out.reason == expected
+    assert out.binary is not None
+    assert f"DEGRADED: {expected}" in capsys.readouterr().err
+
+
+def test_no_go_degraded_prints_to_stderr(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(helper, "find_go", lambda: None)
+    helper.preflight(tmp_path, allow_degraded=True)
+    assert f"DEGRADED: {helper.DEGRADED_REASON}" in capsys.readouterr().err
+
+
+def test_run_facts_schema_mismatch(tmp_path, monkeypatch):
+    def fake_run(cmd, **kw):
+        if cmd[1:3] == ["env", "-json"]:
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"schema_version": 7}), "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    out = helper.PreflightOutcome(Path("go-ir"), "go", [], None)
+    with pytest.raises(PreflightError, match="schema mismatch"):
+        helper.run_facts(out, tmp_path)
+
+
+def test_run_facts_env_failure_warns_and_uses_target_cwd(tmp_path, monkeypatch, capsys):
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        if cmd[1:3] == ["env", "-json"]:
+            seen["env_kw"] = kw
+            return subprocess.CompletedProcess(cmd, 1, "", "no go env")
+        seen["facts_kw"] = kw
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"schema_version": 1}), "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    out = helper.PreflightOutcome(Path("go-ir"), "go", [], None)
+    helper.run_facts(out, tmp_path)
+    assert "go env -json" in capsys.readouterr().err
+    assert seen["facts_kw"]["cwd"] == tmp_path
+    assert seen["env_kw"]["env"]["GOTOOLCHAIN"] == "local" and seen["env_kw"]["cwd"] != tmp_path

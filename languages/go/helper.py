@@ -40,23 +40,30 @@ def _binary_name(platform: str = sys.platform) -> str:
 
 
 def _which(name: str) -> str | None:
-    """shutil.which, minus hits directly in the current directory. Windows
-    searches the cwd before PATH, so a scanned repo could plant a go / go-ir
-    that we would then execute. The repo's own tools/go-ir/bin is the exception."""
-    found = shutil.which(name)
-    if not found:
-        return None
-    p = Path(found)
-    if not p.is_absolute():
-        return None
+    """Search PATH for name, skipping hits directly in the current directory.
+    Windows searches the cwd before PATH, so a scanned repo could plant a go /
+    go-ir that we would then execute. A cwd hit is skipped and the search
+    continues; the repo's own tools/go-ir/bin is the exception."""
     try:
-        resolved, cwd = p.resolve(), Path.cwd().resolve()
-        in_cwd = os.path.normcase(str(resolved.parent)) == os.path.normcase(str(cwd))
-        if in_cwd and not resolved.is_relative_to((REPO_ROOT / "tools" / "go-ir" / "bin").resolve()):
-            return None
+        cwd = Path.cwd().resolve()
     except OSError:
         return None
-    return found
+    local_bin = (REPO_ROOT / "tools" / "go-ir" / "bin").resolve()
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d or not os.path.isabs(d):
+            continue
+        found = shutil.which(name, path=d)
+        if not found or not os.path.isabs(found):
+            continue
+        try:
+            resolved = Path(found).resolve()
+            in_cwd = os.path.normcase(str(resolved.parent)) == os.path.normcase(str(cwd))
+            if in_cwd and not resolved.is_relative_to(local_bin):
+                continue
+        except OSError:
+            continue
+        return found
+    return None
 
 
 def find_go() -> str | None:
@@ -71,9 +78,17 @@ def parse_go_version(text: str) -> tuple[int, int, int]:
     return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
 
 
+def _neutral_go_env() -> dict[str, str]:
+    """Probe environment: never switch or download toolchains, ignore GOFLAGS."""
+    return dict(os.environ, GOTOOLCHAIN="local", GOFLAGS="")
+
+
 def go_version(go: str) -> tuple[int, int, int]:
     try:
-        proc = subprocess.run([go, "env", "GOVERSION"], capture_output=True, text=True, timeout=60)
+        with tempfile.TemporaryDirectory(prefix="go-ir-probe-") as neutral:
+            proc = subprocess.run([go, "env", "GOVERSION"], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=60,
+                                  env=_neutral_go_env(), cwd=neutral)
         if proc.returncode != 0:
             raise PreflightError(f"error: `go env GOVERSION` failed: {proc.stderr.strip()}")
         return parse_go_version(proc.stdout)
@@ -104,8 +119,9 @@ def find_helper(repo_root: Path = REPO_ROOT) -> Path | None:
     local = src / "bin" / _binary_name()
     if local.is_file():
         stale = src.is_dir() and _src_newer_than(src, local)
-        if not (stale and find_go() is not None):
-            return local
+        # Stale and Go present: report missing so it is rebuilt, never fall
+        # through to an unrelated go-ir on PATH.
+        return None if stale and find_go() is not None else local
 
     on_path = _which("go-ir")
     return Path(on_path) if on_path else None
@@ -120,8 +136,9 @@ def build_helper(go: str, repo_root: Path = REPO_ROOT) -> Path:
     env = dict(os.environ, GOTOOLCHAIN="local", CGO_ENABLED="0")
     try:
         proc = subprocess.run([go, "build", *flags, "-o", str(out), "."],
-                              cwd=src, env=env, capture_output=True, text=True, timeout=900)
-    except (OSError, subprocess.SubprocessError) as ex:
+                              cwd=src, env=env, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=900)
+    except (OSError, ValueError, subprocess.SubprocessError) as ex:
         raise PreflightError(f"error: building the go-ir helper failed ({ex}).") from ex
     if proc.returncode != 0 or not out.is_file():
         raise PreflightError(
@@ -134,10 +151,11 @@ def build_helper(go: str, repo_root: Path = REPO_ROOT) -> Path:
 
 def probe(binary: Path) -> None:
     """Run `go-ir probe`; PreflightError if broken or a different schema."""
-    rebuild = "Rebuild it: cd tools/go-ir && go build -o bin/go-ir ."
+    rebuild = f"Rebuild it: cd tools/go-ir && go build -o bin/{_binary_name()} ."
     try:
-        proc = subprocess.run([str(binary), "probe"], capture_output=True, text=True, timeout=300)
-    except (OSError, subprocess.SubprocessError) as ex:
+        proc = subprocess.run([str(binary), "probe"], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=300)
+    except (OSError, ValueError, subprocess.SubprocessError) as ex:
         raise PreflightError(f"error: go-ir helper at {binary} is broken ({ex}). {rebuild}") from ex
     if proc.returncode != 0:
         raise PreflightError(
@@ -241,7 +259,13 @@ def preflight(target: Path, allow_degraded: bool) -> PreflightOutcome:
             "The go-ir helper needs Go 1.26 or newer to load packages (types, data flow).\n"
             "Install Go from https://go.dev/dl/ or rerun with --allow-degraded."
         )
-    installed = go_version(go)
+    try:
+        installed = go_version(go)
+    except PreflightError as ex:
+        if not allow_degraded:
+            raise
+        print(f"warning: {ex}", file=sys.stderr)
+        return _degrade(PreflightOutcome(None, go, [], DEGRADED_REASON))
     if installed[:2] < MIN_GO:
         msg = (f"error: Go {_fmt(installed)} found, but the go-ir helper needs Go "
                f"{MIN_GO[0]}.{MIN_GO[1]} or newer.\nInstall Go from https://go.dev/dl/ or rerun with --allow-degraded.")
@@ -281,10 +305,16 @@ def run_facts(outcome: PreflightOutcome, target: Path, timeout: int = 1800) -> d
     if outcome.binary is None or outcome.go is None:
         raise PreflightError("error: run_facts needs a probed go-ir helper (preflight was degraded).")
     try:
-        proc = subprocess.run([outcome.go, "env", "-json", "GOMODCACHE", "GOPATH"],
-                              capture_output=True, text=True, timeout=60)
-        host = json.loads(proc.stdout) if proc.returncode == 0 else {}
-    except (OSError, subprocess.SubprocessError, ValueError):
+        # Keep the user's go env (GOENV, GOMODCACHE, GOPATH) but never switch toolchains.
+        with tempfile.TemporaryDirectory(prefix="go-ir-probe-") as neutral:
+            proc = subprocess.run([outcome.go, "env", "-json", "GOMODCACHE", "GOPATH"],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  timeout=60, env=_neutral_go_env(), cwd=neutral)
+        if proc.returncode != 0:
+            raise ValueError(f"exit {proc.returncode}: {proc.stderr.strip()}")
+        host = json.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as ex:
+        print(f"warning: `go env -json` failed ({ex}); using default module cache locations.", file=sys.stderr)
         host = {}
     host = {k: v for k, v in host.items() if k in ("GOMODCACHE", "GOPATH") and isinstance(v, str) and v}
     use_workspace = (target / "go.work").is_file()
@@ -292,10 +322,10 @@ def run_facts(outcome: PreflightOutcome, target: Path, timeout: int = 1800) -> d
     try:
         with tempfile.TemporaryDirectory(prefix="go-ir-cache-") as gocache:
             env = hermetic_env(os.environ, Path(gocache), host, use_workspace, vendored)
-            cmd = [str(outcome.binary), "facts", "--root", str(target), "--tables", str(TABLES_PATH)]
+            cmd = [str(Path(outcome.binary).resolve()), "facts", "--root", str(target), "--tables", str(TABLES_PATH)]
             for d in outcome.degraded_dirs:
                 cmd += ["--skip", d]
-            proc = subprocess.run(cmd, env=env, capture_output=True, timeout=timeout)
+            proc = subprocess.run(cmd, env=env, cwd=target, capture_output=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as ex:
         raise PreflightError(f"error: go-ir facts could not run or timed out ({ex}).") from ex
     out, err = proc.stdout, proc.stderr
@@ -304,6 +334,13 @@ def run_facts(outcome: PreflightOutcome, target: Path, timeout: int = 1800) -> d
     if proc.returncode != 0:
         raise PreflightError(f"error: go-ir facts failed (exit {proc.returncode}): {stderr.strip()}")
     try:
-        return json.loads(stdout)
+        doc = json.loads(stdout)
     except ValueError as ex:
         raise PreflightError(f"error: go-ir facts produced invalid output ({ex}).") from ex
+    if not isinstance(doc, dict) or doc.get("schema_version") != SCHEMA_VERSION:
+        got = doc.get("schema_version") if isinstance(doc, dict) else None
+        raise PreflightError(
+            f"error: go-ir facts schema mismatch (got {got}, expected {SCHEMA_VERSION}); "
+            "rebuild the helper."
+        )
+    return doc
