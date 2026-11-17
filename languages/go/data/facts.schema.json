@@ -1,0 +1,510 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "go-facts-v1",
+  "title": "Go facts schema v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "producer",
+    "go_version",
+    "modules",
+    "unresolved_modules",
+    "diagnostics",
+    "functions",
+    "routers",
+    "routes",
+    "middleware_uses",
+    "root_wrappers",
+    "notes"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "producer": {
+      "enum": [
+        "go-ir",
+        "frontend_ts"
+      ]
+    },
+    "go_version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "modules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/module"
+      }
+    },
+    "unresolved_modules": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "functions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/function"
+      }
+    },
+    "routers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/router"
+      }
+    },
+    "routes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/route"
+      }
+    },
+    "middleware_uses": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/middleware_use"
+      }
+    },
+    "root_wrappers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/root_wrapper"
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "$defs": {
+    "module": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dir",
+        "path",
+        "go",
+        "toolchain",
+        "requires",
+        "producer"
+      ],
+      "properties": {
+        "dir": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "go": {
+          "type": "string"
+        },
+        "toolchain": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requires": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "items": false,
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "producer": {
+          "type": "string"
+        }
+      }
+    },
+    "function": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "receiver",
+        "file",
+        "start_line",
+        "end_line",
+        "body"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "receiver": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "type": "string"
+        },
+        "start_line": {
+          "type": "integer"
+        },
+        "end_line": {
+          "type": "integer"
+        },
+        "body": {
+          "type": "string"
+        }
+      }
+    },
+    "middleware_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "function",
+        "import_path",
+        "symbol",
+        "resolution",
+        "behaviour",
+        "reads_credentials",
+        "reason",
+        "file",
+        "line"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "function": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "import_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "symbol": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resolution": {
+          "enum": [
+            "type",
+            "name"
+          ]
+        },
+        "behaviour": {
+          "enum": [
+            "denies",
+            "never_denies",
+            "fail_open",
+            "unknown",
+            null
+          ]
+        },
+        "reads_credentials": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        }
+      }
+    },
+    "router": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "framework",
+        "kind",
+        "parent",
+        "prefix",
+        "middleware",
+        "complete",
+        "file",
+        "line",
+        "resolution"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "framework": {
+          "enum": [
+            "net_http",
+            "gin",
+            "echo",
+            "chi",
+            "gorilla_mux",
+            "fiber",
+            "grpc"
+          ]
+        },
+        "kind": {
+          "enum": [
+            "mux",
+            "engine",
+            "group",
+            "subrouter",
+            "app",
+            "grpc_server"
+          ]
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prefix": {
+          "type": "string"
+        },
+        "middleware": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/middleware_ref"
+          }
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        },
+        "resolution": {
+          "enum": [
+            "type",
+            "name"
+          ]
+        }
+      }
+    },
+    "route": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "router",
+        "framework",
+        "methods",
+        "path",
+        "handler",
+        "handler_name",
+        "middleware",
+        "seq",
+        "file",
+        "line",
+        "resolution",
+        "snippet",
+        "handler_auth",
+        "response_kind",
+        "extra_params"
+      ],
+      "properties": {
+        "router": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "framework": {
+          "enum": [
+            "net_http",
+            "gin",
+            "echo",
+            "chi",
+            "gorilla_mux",
+            "fiber",
+            "grpc"
+          ]
+        },
+        "methods": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "path": {
+          "type": "string"
+        },
+        "handler": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handler_name": {
+          "type": "string"
+        },
+        "middleware": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/middleware_ref"
+          }
+        },
+        "seq": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        },
+        "resolution": {
+          "enum": [
+            "type",
+            "name"
+          ]
+        },
+        "snippet": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "handler_auth": {
+          "enum": [
+            "denies",
+            "none",
+            "unknown"
+          ]
+        },
+        "response_kind": {
+          "enum": [
+            "json",
+            "template",
+            "mixed",
+            null
+          ]
+        },
+        "extra_params": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "middleware_use": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "router",
+        "kind",
+        "prefix",
+        "middleware",
+        "seq",
+        "conditional",
+        "file",
+        "line"
+      ],
+      "properties": {
+        "router": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "use",
+            "pre"
+          ]
+        },
+        "prefix": {
+          "type": "string"
+        },
+        "middleware": {
+          "$ref": "#/$defs/middleware_ref"
+        },
+        "seq": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "conditional": {
+          "type": "boolean"
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        }
+      }
+    },
+    "root_wrapper": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "router",
+        "middleware",
+        "conditional",
+        "file",
+        "line"
+      ],
+      "properties": {
+        "router": {
+          "type": "string"
+        },
+        "middleware": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/middleware_ref"
+          }
+        },
+        "conditional": {
+          "type": "boolean"
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        }
+      }
+    }
+  }
+}

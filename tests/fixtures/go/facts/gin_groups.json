@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "producer": "go-ir",
+  "go_version": "go1.26",
+  "modules": [
+    {"dir": ".", "path": "example.test/app", "go": "1.26", "toolchain": null,
+     "requires": [["github.com/gin-gonic/gin", "v1.10.0"]], "producer": "go-ir"}
+  ],
+  "unresolved_modules": [],
+  "diagnostics": [],
+  "functions": [
+    {"id": "h1", "name": "listUsers", "receiver": null, "file": "routes.go",
+     "start_line": 20, "end_line": 24, "body": "func listUsers(c *gin.Context) {}"},
+    {"id": "app.AuthRequired", "name": "AuthRequired", "receiver": null,
+     "file": "mw.go", "start_line": 3, "end_line": 10, "body": "func AuthRequired() gin.HandlerFunc { return nil }"}
+  ],
+  "routers": [
+    {"id": "r1", "framework": "gin", "kind": "engine", "parent": null,
+     "prefix": "", "middleware": [], "complete": true, "file": "main.go",
+     "line": 10, "resolution": "type"},
+    {"id": "r2", "framework": "gin", "kind": "group", "parent": "r1",
+     "prefix": "/api",
+     "middleware": [
+       {"name": "AuthRequired", "function": "app.AuthRequired", "import_path": null,
+        "symbol": null, "resolution": "type", "behaviour": "denies",
+        "reads_credentials": true, "reason": null, "file": "main.go", "line": 11}
+     ],
+     "complete": true, "file": "main.go", "line": 11, "resolution": "type"}
+  ],
+  "routes": [
+    {"router": "r2", "framework": "gin", "methods": ["GET"], "path": "/users",
+     "handler": "h1", "handler_name": "listUsers",
+     "middleware": [
+       {"name": "RateLimit", "function": null,
+        "import_path": "example.test/ratelimit", "symbol": "RateLimit",
+        "resolution": "name", "behaviour": null, "reads_credentials": false,
+        "reason": null, "file": "main.go", "line": 12}
+     ],
+     "seq": 1, "file": "main.go", "line": 12, "resolution": "type",
+     "snippet": "api.GET(\"/users\", RateLimit(), listUsers)",
+     "handler_auth": "none", "response_kind": "json", "extra_params": ["id"]}
+  ],
+  "middleware_uses": [],
+  "root_wrappers": [],
+  "notes": []
+}

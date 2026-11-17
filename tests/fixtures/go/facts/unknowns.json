@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "producer": "frontend_ts",
+  "go_version": null,
+  "modules": [],
+  "unresolved_modules": ["github.com/gin-gonic/gin"],
+  "diagnostics": ["module example.test/u not resolved"],
+  "functions": [],
+  "routers": [],
+  "routes": [
+    {"router": null, "framework": "gin", "methods": null, "path": "/x",
+     "handler": null, "handler_name": "x", "middleware": [], "seq": null,
+     "file": "routes.go", "line": 4, "resolution": "name",
+     "snippet": "r.GET(\"/x\", x)", "handler_auth": "unknown",
+     "response_kind": null, "extra_params": []}
+  ],
+  "middleware_uses": [
+    {"router": "r1", "kind": "use", "prefix": "",
+     "middleware": {"name": "maybeAuth", "function": null, "import_path": null,
+       "symbol": null, "resolution": "name", "behaviour": "unknown",
+       "reads_credentials": false, "reason": "body not available",
+       "file": "routes.go", "line": 3},
+     "seq": null, "conditional": true, "file": "routes.go", "line": 3}
+  ],
+  "root_wrappers": [],
+  "notes": ["router r1 incomplete"]
+}

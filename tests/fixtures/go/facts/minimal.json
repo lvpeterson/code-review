@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "producer": "frontend_ts",
+  "go_version": null,
+  "modules": [
+    {"dir": ".", "path": "example.test/min", "go": "1.26", "toolchain": null,
+     "requires": [], "producer": "frontend_ts"}
+  ],
+  "unresolved_modules": [],
+  "diagnostics": [],
+  "functions": [
+    {"id": "min.main", "name": "main", "receiver": null, "file": "main.go",
+     "start_line": 5, "end_line": 9, "body": "func main() {}"}
+  ],
+  "routers": [
+    {"id": "min.mux", "framework": "net_http", "kind": "mux", "parent": null,
+     "prefix": "", "middleware": [], "complete": true, "file": "main.go",
+     "line": 6, "resolution": "name"}
+  ],
+  "routes": [
+    {"router": "min.mux", "framework": "net_http", "methods": null,
+     "path": "/health", "handler": null, "handler_name": "health",
+     "middleware": [], "seq": 0, "file": "main.go", "line": 7,
+     "resolution": "name", "snippet": "mux.HandleFunc(\"/health\", health)",
+     "handler_auth": "unknown", "response_kind": null, "extra_params": []}
+  ],
+  "middleware_uses": [],
+  "root_wrappers": [],
+  "notes": []
+}
