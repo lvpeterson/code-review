@@ -45,7 +45,7 @@ def test_concern_bodies():
 def test_error_node_marks_only_its_method():
     f = parse_source("class C\n def ok\n  1\n end\n def bad\n  foo(\n end\nend\n")
     by = {m.name: m.partial for m in f.classes[0].methods}
-    assert by.get("ok") is False and f.errors
+    assert by.get("ok") is True and by.get("bad") is True and f.errors
 
 
 def test_singleton_methods():
@@ -68,14 +68,14 @@ def test_error_case_a_following_def_recovered_and_class_partial():
     f = parse_source(ERR_A)
     assert f.partial_regions and all(c.partial for c in f.classes)
     by = {m.name: m for m in f.classes[0].methods}
-    assert set(by) == {"bad", "good"} and by["bad"].partial and not by["good"].partial
+    assert set(by) == {"bad", "good"} and by["bad"].partial and by["good"].partial
 
 
 def test_error_case_b_no_method_lost_and_macro_kept():
     f = parse_source(ERR_B)
     c = f.classes[0]
     assert c.partial and [m.name for m in c.methods] == ["ok", "bad", "good"]
-    assert [m.partial for m in c.methods] == [False, True, False]
+    assert [m.partial for m in c.methods] == [True, True, True]
     assert [s.expr.name for s in c.body] == ["before_action"] and c.body[0].expr.args[0].value == "x"
 
 
@@ -216,3 +216,9 @@ def test_parse_file_relative_path(tmp_path):
     p.write_text("class X; end\n", encoding="utf-8")
     f = parse_file(tmp_path, p)
     assert f.path == "app/x.rb" and f.classes[0].file == "app/x.rb"
+
+
+def test_error_in_class_self_keeps_singleton():
+    f = parse_source("class C\n class << self\n  def bad\n   foo(\n  end\n  def good; end\n end\nend\n")
+    ms = [m for c in f.classes for m in c.methods]
+    assert ms and all(m.singleton for m in ms)

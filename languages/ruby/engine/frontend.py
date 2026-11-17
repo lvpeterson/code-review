@@ -511,7 +511,8 @@ class _Lowerer:
             else:
                 self.out.top.append(self.stmt(c))
 
-    def salvage(self, n: Node, prefix: str, cls: ClassIR | None = None, vis: list[str] | None = None) -> None:
+    def salvage(self, n: Node, prefix: str, cls: ClassIR | None = None, vis: list[str] | None = None,
+                singleton: bool = False) -> None:
         """ERROR node: tree-sitter leaves a flat token stream. Recover
         `class X < Y` / `module X` / `def name` headers, balanced by `end`
         tokens, as best-effort partial ClassIR / MethodIR; real sub-nodes
@@ -527,6 +528,8 @@ class _Lowerer:
         def close(tok: Node) -> None:
             if stack:
                 kind, obj = stack.pop()
+                if obj is None:
+                    return
                 obj.end_line = _line(tok) if kind == "def" else _end_line(tok)
 
         def emit(st: Stmt) -> None:
@@ -542,7 +545,11 @@ class _Lowerer:
                 continue
             owner = cur().name if cur() else prefix
             holder = cur().methods if cur() else self.out.top_methods
-            if not c.is_named and t in ("class", "module") and nxt is not None and nxt.type in ("constant", "scope_resolution"):
+            sing = singleton or any(k == "sing" for k, _ in stack)
+            if not c.is_named and t == "class" and nxt is not None and nxt.type == "<<":
+                stack.append(("sing", None))
+                i += 2
+            elif not c.is_named and t in ("class", "module") and nxt is not None and nxt.type in ("constant", "scope_resolution"):
                 sup = items[i + 1] if i + 1 < len(items) and items[i + 1].type == "superclass" else None
                 stack.append(("class", self.new_class(c, t, nxt, sup, owner, partial=True)))
                 vis[0] = "public"
@@ -551,7 +558,7 @@ class _Lowerer:
                 single = nxt.type == "self" and i + 2 < len(items) and items[i + 1].type == "."
                 name_node = items[i + 2] if single else nxt
                 if name_node.type in ("identifier", "constant"):
-                    m = MethodIR(owner=owner, name=self.text(name_node), singleton=single, params=[], body=[],
+                    m = MethodIR(owner=owner, name=self.text(name_node), singleton=single or sing, params=[], body=[],
                                  file=self.rel, line=_line(c), end_line=_line(c), visibility=vis[0], partial=True)
                     holder.append(m)
                     stack.append(("def", m))
@@ -559,7 +566,7 @@ class _Lowerer:
             elif self.text(c) == "end" and t in ("identifier", "end"):
                 close(c)
             elif t in ("method", "singleton_method"):
-                holder.append(self.method(c, owner, False, vis[0]))
+                holder.append(self.method(c, owner, sing, vis[0]))
             elif t in ("class", "module") and c.is_named:
                 self.klass(c, owner)
             elif t == "call" and c.child_by_field_name("method") is not None and self.text(c.child_by_field_name("method")) == "end":
@@ -627,7 +634,7 @@ class _Lowerer:
             elif t in ("class", "module"):
                 self.klass(c, cls.name)
             elif t == "ERROR":
-                self.salvage(c, cls.name, cls, vis)
+                self.salvage(c, cls.name, cls, vis, singleton)
             elif t == "identifier" and self.text(c) in _VIS:
                 vis[0] = self.text(c)
             elif t == "call" and c.child_by_field_name("receiver") is None and self.class_call(cls, c, vis, singleton, concern):
@@ -692,9 +699,17 @@ def parse_source(src: str, rel: str = "<mem>") -> FileIR:
         lw.walk_top(lw.kids(root), "")
     lw.out.errors = sorted(set(lw.out.errors))
     lw.out.partial_regions = sorted(set(lw.out.partial_regions))
+    def _mark(m: MethodIR) -> None:
+        if any(a <= m.end_line and m.line <= b for a, b in lw.out.partial_regions):
+            m.partial = True
+
     for cls in lw.out.classes:
         if any(a <= cls.end_line and cls.line <= b for a, b in lw.out.partial_regions):
             cls.partial = True
+        for m in cls.methods + cls.concern_class_methods:
+            _mark(m)
+    for m in lw.out.top_methods:
+        _mark(m)
     return lw.out
 
 

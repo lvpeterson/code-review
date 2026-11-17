@@ -22,8 +22,9 @@ Conventions the frontend guarantees:
     Consumers MUST treat a partial ClassIR as possibly missing methods and
     class-level statements (a "not found in a partial class" result is
     unknown plus a gap, never a negative). Recovered headers are best-effort
-    and balanced by `end` tokens; a MethodIR is partial when its own subtree
-    has an error or it was recovered from tokens (empty body, name only).
+    and balanced by `end` tokens; a MethodIR is partial when its line range
+    overlaps any region, its own subtree has an error, or it was recovered
+    from tokens (empty body, name only).
   * Unknown constructs become `Expr(kind="other", value=<node type>)` with
     their lowered sub-expressions in `args`, so nothing is silently dropped.
 """
