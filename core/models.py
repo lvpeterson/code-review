@@ -219,3 +219,7 @@ class ScanResult:
     # Reason text when this run was degraded (e.g. a parser or input was
     # unavailable and results are partial). None for a normal, complete run.
     degraded: Optional[str] = None
+
+    # Places the analyzer could not evaluate (file, line, reason); a verdict
+    # that depends on one is reported as unknown, never as safe.
+    analysis_gaps: list[tuple[str, int, str]] = field(default_factory=list)

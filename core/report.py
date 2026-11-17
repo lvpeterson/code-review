@@ -29,10 +29,19 @@ def print_console(results: list[ScanResult]) -> None:
         if result.degraded:
             print(f"DEGRADED: {result.degraded}")
         print(f"routes found: {len(result.routes)}")
+        if result.analysis_gaps:
+            print(f"ANALYSIS GAPS: {len(result.analysis_gaps)}")
+            for gfile, gline, greason in result.analysis_gaps[:10]:
+                print(f"  gap: {gfile}:{gline} -- {greason}")
+            if len(result.analysis_gaps) > 10:
+                print(f"  ... {len(result.analysis_gaps) - 10} more")
 
         for route in result.routes:
             methods = ",".join(route.methods) or "?"
             auth = ",".join(route.auth_decorators) if route.auth_decorators else "-"
+            # An analyzer that could not resolve auth (ASP.NET Core) says so: "?" is not "unprotected".
+            if not route.auth_decorators and (route.meta.get("auth") or {}).get("state") == "unknown":
+                auth = "?"
             print(f"  [{methods}] {route.path} -> {route.handler_name}  ({route.file}:{route.line})  auth={auth}")
 
         if result.entry_points:
@@ -94,6 +103,7 @@ def _scan_result_to_dict(result: ScanResult) -> dict:
         "findings": [_finding_to_dict(f) for f in result.findings],
         "notes": result.notes,
         "degraded": result.degraded,
+        "analysis_gaps": [list(g) for g in result.analysis_gaps],
         "global_auth_source": list(result.global_auth_source) if result.global_auth_source else None,
     }
 

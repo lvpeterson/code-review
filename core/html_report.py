@@ -389,6 +389,16 @@ def _render_group(result: ScanResult, target_path: Path, route_ids: itertools.co
             f'{_esc(result.framework_version_label)} {_esc(result.framework_version)}</a>'
         )
 
+    gaps_html = ""
+    if result.analysis_gaps:
+        items = "".join(
+            f"<li>{_esc(gfile)}:{gline} -- {_esc(greason)}</li>" for gfile, gline, greason in result.analysis_gaps
+        )
+        gaps_html = (
+            f'<details class="analysis-gaps"><summary>Analysis gaps ({len(result.analysis_gaps)})</summary>'
+            f"<ul>{items}</ul></details>"
+        )
+
     return f"""
     <section class="group" data-lang="{_esc(result.language)}">
       <h2 class="group-title">{_esc(result.language)} / {_esc(result.framework)}
@@ -396,6 +406,7 @@ def _render_group(result: ScanResult, target_path: Path, route_ids: itertools.co
         <span class="count">{len(result.routes)} route{"s" if len(result.routes) != 1 else ""}</span>
       </h2>
       {notes_html}
+      {gaps_html}
       {routes_html or '<p class="no-findings">No routes extracted.</p>'}
     </section>"""
 
@@ -940,6 +951,14 @@ def render_html(results: list[ScanResult], target_path: Path) -> str:
         if degraded_reasons else ""
     )
 
+    gap_total = sum(len(r.analysis_gaps) for r in results)
+    gaps_banner = (
+        '<div class="gaps-banner" role="status" style="background:#8a5a00;color:#fff;padding:10px 16px;'
+        f'font-weight:600;">Analysis gaps: {gap_total} place{"s" if gap_total != 1 else ""} could not be '
+        "evaluated -- affected verdicts are unknown, not safe</div>"
+        if gap_total else ""
+    )
+
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
     # Namespaces this report's "reviewed" checklist in localStorage so two
     # different reports opened in the same browser (file:// pages can share
@@ -970,6 +989,7 @@ def render_html(results: list[ScanResult], target_path: Path) -> str:
 </head>
 <body>
 {degraded_banner}
+{gaps_banner}
 <div class="page">
   <header class="topbar">
     <div class="brand">
