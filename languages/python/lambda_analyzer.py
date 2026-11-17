@@ -6,6 +6,7 @@ in the Entry Points tab by line range. See checks/aws_lambda.py."""
 from __future__ import annotations
 
 from checks import aws_lambda
+from checks.py.owner import project_level
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.registry import register
@@ -23,13 +24,15 @@ class LambdaAnalyzer(BaseFrameworkAnalyzer):
 
     def analyze(self) -> ScanResult:
         findings, entry_points = aws_lambda.scan_project(self.target_path)
+        notes = [
+            "Lambda handlers are listed under Entry Points. Taint tracking is intra-module only -- "
+            "check helpers imported from other modules/layers by hand."
+        ] if entry_points else []
+        pl_findings, pl_notes = project_level(self.target_path, self.framework, self.peer_frameworks)
         return ScanResult(
             language=self.language,
             framework=self.framework,
-            findings=dedupe(findings),
+            findings=dedupe(findings + pl_findings),
             entry_points=entry_points,
-            notes=[
-                "Lambda handlers are listed under Entry Points. Taint tracking is intra-module only -- "
-                "check helpers imported from other modules/layers by hand."
-            ] if entry_points else [],
+            notes=notes + pl_notes,
         )

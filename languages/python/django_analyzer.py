@@ -19,6 +19,7 @@ from core.base import BaseFrameworkAnalyzer
 from core.bodyscan import extract_request_field_names
 from core.fsutil import iter_files, read_text_safe
 from core.models import Finding, Route, ScanResult
+from checks.py.owner import project_level
 from core.registry import register
 from languages.python._ast_utils import dotted_name, literal, parse_decorators, parse_source, source_range
 
@@ -250,4 +251,11 @@ class DjangoAnalyzer(BaseFrameworkAnalyzer):
         detected = _detect_drf_default_permissions(self.target_path)
         if detected:
             auth_checks.apply_global_auth_note(result, *detected)
+        _append_project_level(self, result)
         return result
+
+
+def _append_project_level(analyzer, result: ScanResult) -> None:
+    findings, notes = project_level(analyzer.target_path, analyzer.framework, analyzer.peer_frameworks)
+    result.findings.extend(findings)
+    result.notes.extend(notes)

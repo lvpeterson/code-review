@@ -78,4 +78,5 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
             continue
 
         analyzer = analyzer_cls(target_path)
+        analyzer.peer_frameworks = list(frameworks)
         results.append(analyzer.analyze())

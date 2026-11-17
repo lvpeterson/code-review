@@ -1,0 +1,42 @@
+"""Owner framework selection -- Python project-level findings (unparsed-file
+fallback findings and the unparsed note) must be emitted exactly once per scan,
+so exactly one running Python framework analyzer owns them."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+from checks.py import env
+from checks.py.parse import fallback_findings, unparsed_note
+from checks.py.project import get_project
+from core.models import Finding
+
+# Explicit precedence, not alphabetical.
+OWNER_ORDER = ("django", "flask", "fastapi", "generic", "aws_lambda")
+
+
+def owner_framework(root: Optional[Path], running: list[str]) -> Optional[str]:
+    for name in OWNER_ORDER:
+        if name in running:
+            return name
+    return None
+
+
+def project_level(root: Path, framework: str, peers: Optional[list[str]]) -> tuple[list[Finding], list[str]]:
+    """Fallback findings + unparsed note, only when `framework` is the owner."""
+    if peers is not None:
+        running = list(peers)
+    else:
+        from languages.python.detector import detect_frameworks
+        running = detect_frameworks(root) + [framework]
+    if owner_framework(root, running) != framework:
+        return [], []
+    unparsed = get_project(root).unparsed
+    findings: list[Finding] = []
+    for pf in unparsed:
+        found = fallback_findings(pf)
+        if env.is_test_file(pf.rel):
+            found = [f for f in found if str(f.check_id).startswith("SECRET-")]
+        findings.extend(found)
+    note = unparsed_note(unparsed)
+    return findings, ([note] if note else [])

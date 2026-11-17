@@ -53,4 +53,9 @@ def detect_frameworks(target_path: Path) -> list[str]:
         if "from flask" in text or "import flask" in text:
             found.add("flask")
 
+    # Python code with no recognised web framework still gets the generic
+    # analyzer (project-level findings, unparsed-file fallback).
+    if not found & {"django", "flask", "fastapi"} and any(True for _ in iter_files(target_path, (".py",))):
+        found.add("generic")
+
     return sorted(found)

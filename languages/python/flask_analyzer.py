@@ -16,6 +16,7 @@ from core.bodyscan import extract_request_field_names
 from core.fsutil import iter_files, read_text_safe
 from core.models import Finding, Route, ScanResult
 from core.paths import join_path_segments
+from checks.py.owner import project_level
 from core.registry import register
 from languages.python._app_index import build_app_object_index
 from languages.python._ast_utils import (
@@ -236,4 +237,11 @@ class FlaskAnalyzer(BaseFrameworkAnalyzer):
         detected = _detect_global_before_request_auth(self.target_path)
         if detected:
             auth_checks.apply_global_auth_note(result, *detected)
+        _append_project_level(self, result)
         return result
+
+
+def _append_project_level(analyzer, result: ScanResult) -> None:
+    findings, notes = project_level(analyzer.target_path, analyzer.framework, analyzer.peer_frameworks)
+    result.findings.extend(findings)
+    result.notes.extend(notes)

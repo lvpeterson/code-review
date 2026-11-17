@@ -15,6 +15,7 @@ from core.base import BaseFrameworkAnalyzer
 from core.fsutil import iter_files, read_text_safe
 from core.models import Finding, Route, ScanResult
 from core.paths import extract_path_param_names, join_path_segments, resolve_mount_prefix
+from checks.py.owner import project_level
 from core.registry import register
 from languages.python._app_index import build_app_object_index
 from languages.python._ast_utils import (
@@ -229,4 +230,11 @@ class FastAPIAnalyzer(BaseFrameworkAnalyzer):
         detected = _detect_global_dependencies(self.target_path)
         if detected:
             auth_checks.apply_global_auth_note(result, *detected)
+        _append_project_level(self, result)
         return result
+
+
+def _append_project_level(analyzer, result: ScanResult) -> None:
+    findings, notes = project_level(analyzer.target_path, analyzer.framework, analyzer.peer_frameworks)
+    result.findings.extend(findings)
+    result.notes.extend(notes)
