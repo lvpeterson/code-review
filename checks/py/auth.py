@@ -39,18 +39,30 @@ _AUTH_NAME = re.compile(
     r"(?i)auth|login|permission|perm_|role|admin|token|jwt|require|protect|secure|staff"
     r"|superuser|signed_in|logged_in|(?:^|_)user$|current_user|principal|identity"
 )
+_STRICT_AUTH_NAME = re.compile(
+    r"(?i)auth|login|logged_in|signed_in|permission|perm_|role|admin|staff|superuser|jwt"
+    r"|current_user|(?:^|_)user$|principal|identity|(?:^|_)token(?:_|$)"
+)
 _AUTH_EXC = re.compile(
-    r"(?i)PermissionDenied|NotAuthenticated|AuthenticationFailed|Unauthori[sz]ed|Forbidden"
+    r"^(PermissionDenied|NotAuthenticated|AuthenticationFailed|Unauthori[sz]ed|Forbidden"
     r"|AccessDenied|InvalidToken|ExpiredSignature|LoginRequired|AuthError|AuthenticationError"
-    r"|PermissionError"
+    r"|Http401|Http403)(Error|Exception)?$"
 )
 _VERIFY_LEAF = re.compile(
     r"(?i)^(verify_(token|jwt|password|signature|session|auth|user|credentials|id_token)"
     r"|verify_id_token|authenticate|check_password|check_auth|validate_token|decode_token"
     r"|verify_jwt_in_request)$"
 )
-_VERIFY_PREFIXES = ("jwt.", "jose.", "itsdangerous.", "authlib.", "firebase_admin.auth.",
-                    "django.contrib.auth.")
+_VERIFY_QUALIFIED = frozenset({
+    "jwt.decode", "jose.jwt.decode", "jose.jws.verify", "authlib.jose.jwt.decode",
+    "firebase_admin.auth.verify_id_token", "django.contrib.auth.authenticate",
+    "django.contrib.auth.hashers.check_password",
+    "itsdangerous.URLSafeTimedSerializer.loads",
+})
+_LOGIN_PATH = re.compile(r"(^|/)(accounts/)?(login|signin|sign_in)/?(\?|$)")
+_LOGIN_ENDPOINT = re.compile(r"(^|[._:])(login|signin|sign_in)$")
+_URL_BUILDERS = frozenset({"url_for", "reverse", "reverse_lazy"})
+_CODE_NAME = re.compile(r"(?i)^(HTTP_)?(401|403)(_\w+)?$|UNAUTHORIZED|FORBIDDEN")
 _REDIRECTS = frozenset({"redirect", "HttpResponseRedirect"})
 _PERMISSION_METHODS = frozenset({"has_permission", "has_object_permission"})
 _CLASS_ENTRY_METHODS = _PERMISSION_METHODS | frozenset({
@@ -72,17 +84,25 @@ def _is_deny_code(expr: ast.AST) -> bool:
     if isinstance(expr, ast.Constant):
         return expr.value in _DENY_CODES and not isinstance(expr.value, bool)
     if isinstance(expr, ast.Attribute):
-        return any(str(c) in expr.attr for c in _DENY_CODES)
+        return bool(_CODE_NAME.search(expr.attr))
     if isinstance(expr, ast.Name):
-        return any(str(c) in expr.id for c in _DENY_CODES)
+        return bool(_CODE_NAME.search(expr.id))
     return False
 
 
 def _has_login_string(call: ast.Call) -> bool:
+    """A login redirect: a path string like /login or accounts/login/, or an
+    endpoint name passed to url_for/reverse that ends in login/signin."""
     for arg in list(call.args) + [k.value for k in call.keywords]:
         for n in ast.walk(arg):
-            if isinstance(n, ast.Constant) and isinstance(n.value, str) and "login" in n.value.lower():
-                return True
+            if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                if _LOGIN_PATH.search(n.value):
+                    return True
+            elif isinstance(n, ast.Call) and _leaf(_exc_name(n)) in _URL_BUILDERS and n.args:
+                a0 = n.args[0]
+                if (isinstance(a0, ast.Constant) and isinstance(a0.value, str)
+                        and _LOGIN_ENDPOINT.search(a0.value)):
+                    return True
     return False
 
 
@@ -104,11 +124,13 @@ def _first_arg_deny_code(call: ast.Call) -> bool:
 
 
 def _call_strength(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[str]:
+    if resolve_call(project, sym, call) is not None:
+        return None  # project code is judged by its body (callee recursion), never by name
     name = call_name(project, sym, call)
     leaf = _leaf(name)
-    if _AUTH_EXC.search(leaf):
-        return "strong"
-    if leaf == "redirect_to_login":
+    if not leaf:
+        return None
+    if _AUTH_EXC.match(leaf) or leaf == "redirect_to_login":
         return "strong"
     if leaf in _REDIRECTS and _has_login_string(call):
         return "strong"
@@ -117,9 +139,8 @@ def _call_strength(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[
             return "strong"
     if leaf in ("abort", "HTTPException"):
         return "strong" if _first_arg_deny_code(call) else "weak"
-    if leaf and resolve_call(project, sym, call) is None:
-        if name.startswith(_VERIFY_PREFIXES) or _VERIFY_LEAF.match(leaf):
-            return "strong"
+    if name in _VERIFY_QUALIFIED or _VERIFY_LEAF.match(leaf):
+        return "strong"
     if leaf == "HttpResponseNotAllowed":
         return "weak"
     return None
@@ -129,7 +150,7 @@ def _node_strength(project: PyProject, sym: Symbol, node: ast.AST) -> Optional[s
     if isinstance(node, ast.Raise):
         if node.exc is None:
             return "weak"
-        if _AUTH_EXC.search(_exc_name(node.exc)):
+        if _AUTH_EXC.match(_exc_name(node.exc)):
             return "strong"
         return "weak"
     if isinstance(node, ast.Return):
@@ -183,19 +204,19 @@ def deny_strength(project: PyProject, sym: Symbol, depth: int = 3,
     if best == "strong":
         return best
     for callee in callees(project, sym):
-        if callee.kind != "assign":
-            best = _max(best, deny_strength(project, callee, depth - 1, seen))
-            if best == "strong":
-                break
+        # Only strong evidence propagates up from callees; a callee's bare raise/abort
+        # says nothing about this symbol being a guard.
+        if callee.kind != "assign" and deny_strength(project, callee, depth - 1, seen) == "strong":
+            return "strong"
     return best
 
 
 def body_denies(project: PyProject, sym: Symbol, depth: int = 3) -> bool:
-    """True when `sym` visibly denies requests: strong evidence, or weak evidence
-    (a bare raise/abort) in an auth-named symbol. A non-auth-named symbol that only
-    raises (validators, 404 helpers) is not a guard."""
+    """True when `sym` visibly denies requests: strong evidence (here or in a callee),
+    or weak evidence (a bare raise/abort) in the symbol's own body when its name is
+    strictly auth-shaped. Validators and 404 helpers that only raise are not guards."""
     s = deny_strength(project, sym, depth)
-    return s == "strong" or (s == "weak" and is_auth_named(_leaf(sym.qualname)))
+    return s == "strong" or (s == "weak" and bool(_STRICT_AUTH_NAME.search(_leaf(sym.qualname))))
 
 
 @dataclass

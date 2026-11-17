@@ -114,3 +114,38 @@ def test_weak_evidence_needs_auth_name(tmp_path):
     sym = p.resolve("w", "require_login")
     assert A.deny_strength(p, sym) == "weak"
     assert A.deny_strength(p, p.resolve("w", "IsAdminPerm")) is None
+
+ROUND2 = (
+    "from django.contrib.auth import get_user_model, login\nimport jwt\n"
+    "from flask import abort, redirect, url_for\nfrom django.conf import settings\n"
+    "class InvalidTokenizerError(Exception):\n    pass\n"
+    "def contains_forbidden_words(t):\n    return 'x' in t\n"
+    "def n1(f):\n    def w(t):\n        contains_forbidden_words(t)\n        return f(t)\n    return w\n"
+    "def n2(f):\n    def w(r):\n        get_user_model()\n        login(r, None)\n        jwt.encode({}, 'k')\n        return f(r)\n    return w\n"
+    "def n3(f):\n    def w(r):\n        redirect('/blog/login-tips')\n        redirect(url_for('post_login_home'))\n        return f(r, status=settings.PORT_4013)\n    return w\n"
+    "def tok(f):\n    raise InvalidTokenizerError()\n"
+    "def oauth(f):\n    raise OAuthError()\n"
+    "def fad(f):\n    raise FileAccessDenied()\n"
+    "def require_json(f):\n    raise BadRequest()\n"
+    "def secure_headers(f):\n    raise ValueError()\n"
+    "def _nf():\n    abort(404)\n"
+    "def admin_item(f):\n    _nf()\n    return f\n"
+    "def require_item(f):\n    _nf()\n    return f\n"
+    "def is_login(f):\n    def w(r):\n        return redirect('/accounts/login/?next=/')\n    return w\n"
+    "def ep_login(f):\n    def w(r):\n        return redirect(url_for('auth.login'))\n    return w\n"
+    "def code_name(f):\n    def w(r):\n        return {}, 403\n    return w\n"
+    "def raises_forbidden(f):\n    def w(r):\n        raise Forbidden()\n    return w\n"
+)
+
+def test_round2_matchers(tmp_path):
+    p = _p(tmp_path, {"r.py": ROUND2})
+    v = lambda n: A.classify_guard(p, "r", n, KNOWN).verdict
+    for n in ("n1", "n2", "n3"):
+        assert v(n) == "not_guard", n
+    # broad is_auth_named still applies for the never classification; never "protects"
+    for n in ("require_json", "secure_headers", "require_item", "admin_item"):
+        assert v(n) == "never", n
+    for n in ("tok", "oauth", "fad"):
+        assert A.deny_strength(p, p.resolve("r", n)) == "weak", n
+    for n in ("is_login", "ep_login", "code_name", "raises_forbidden"):
+        assert v(n) == "protects", n
