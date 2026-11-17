@@ -15,6 +15,7 @@ dependencies = [
     "tree-sitter-go==0.25.0",
     "tree-sitter-c-sharp==0.23.5",
     "tree-sitter-ruby==0.23.1",
+    "tree-sitter-java==0.23.5",
     "pygments==2.21.0",
 ]
 
@@ -30,6 +31,7 @@ packages = [
     "core",
     "checks",
     "checks.dnl",
+    "checks.javaengine",
     "languages",
     "languages.python",
     "languages.java",

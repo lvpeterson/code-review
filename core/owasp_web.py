@@ -254,6 +254,12 @@ _grp([f"PHP-{n:03d}" for n in (1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15)], _CRYPTO)
 _grp(["PHP-011"], _AC)
 _grp(["PHP-012"], _INTEGRITY, "API10", "always")
 
+# ---------------------------------------------------------------------------
+# Java engine (checks/javaengine). Each row is added by the task that first
+# emits the id.
+# ---------------------------------------------------------------------------
+_add(["JAVA-AUTHZ-001"], "A01", "A01", "API5")
+
 _PREFIX: list[tuple[str, tuple[str, str, Optional[str], str]]] = []
 
 
