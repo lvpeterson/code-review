@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 from checks.sqlcode.dialect import ANALYZED_DIALECTS, classify_project
-from core.fsutil import read_text_safe
+from checks.sqlcode.files import read_sql_text
 from core.models import Finding
 
 _MAX_LISTED = 50
@@ -17,7 +17,10 @@ _MYSQL_RE = re.compile(r"(?im)^DELIMITER\b|\bDEFINER\s*=|\bENGINE\s*=")
 
 
 def _hint(path: Path, dialects: frozenset[str]) -> str:
-    text = read_text_safe(path)
+    try:
+        text = read_sql_text(path)
+    except OSError:
+        return "unreadable"
     if _MYSQL_RE.search(text):
         return "MySQL"
     if "tsql" in dialects:

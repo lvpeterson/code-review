@@ -176,7 +176,7 @@ checks/                    heuristics that build Finding objects from Route data
   binding.py                      MASS-001/SORT-001 -- request-binding shape checks (Spring only)
   sqli.py                          SQLI-001 -- SQL/JPQL built via string concatenation (Spring only)
   aop.py                            PROXY-001 -- AOP proxy self-invocation bypass (Spring only)
-  plsql.py                           Oracle PL/SQL rule engine (INJ/EXC/AUTHZ/CRED/NET/CRYPTO/PRIV/... -- see languages/sql/README.md)
+  sqlcode/                           SQL engine package: dialect profiles, per-file dialect classification, SQL-COV-001 coverage, Oracle PL/SQL rules (see languages/sql/README.md)
   hcl.py                             dependency-free, line-accurate HCL block parser + jsonencode()/heredoc policy loader
   terraform.py                       TF-* -- AWS Terraform misconfigurations, supply chain, state, inline policies, GitLab OIDC trust
   tf_resolve.py                      substitutes var./local./module inputs (tfvars > caller > default) before TF rules run

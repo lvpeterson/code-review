@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
+from checks.sqlcode.files import read_sql_text
+
 @dataclass
 class Rule:
     id: str
@@ -68,6 +70,9 @@ class Rule:
 
 
 DEGRADED_NOTE = "Unit structure could not be parsed; checked at file scope."
+UNTERMINATED_NOTE = (
+    "An unterminated string literal or comment was found; text after it was "
+    "treated as a literal and not scanned. Checked at file scope.")
 
 SEV_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 
@@ -115,6 +120,8 @@ class DialectProfile:
 class ScanOutcome:
     hits: list[SqlHit]
     degraded_files: list[str]
+    # Subset of degraded_files whose masking ended inside a literal or comment.
+    unterminated_files: list[str] = field(default_factory=list)
 
 
 def find_chain_start_col(rule: Rule, match: re.Match) -> int:
@@ -154,7 +161,8 @@ class FileView:
     unsound_lines:  set[int] = field(default_factory=set)
 
 
-# name -> fn(match, line_idx, view, facts) -> bool. Filled by the rule modules.
+# name -> fn(match, line_idx, view, facts) -> bool. Dialect rule modules
+# register into this on import (plsql_rules for Oracle).
 POST_CHECKS: dict[str, Callable[[re.Match, int, FileView, ProjectFacts], bool]] = {}
 
 
@@ -188,7 +196,8 @@ def apply_block_check(
         # is looked for in the whole file; a hit that survives is REVIEW.
         if rule.block_require and not re.search(rule.block_require, view.joined_cm):
             return False, None
-        note = DEGRADED_NOTE if not rule.block_note else f"{DEGRADED_NOTE} {rule.block_note}"
+        lead = UNTERMINATED_NOTE if view.degraded else DEGRADED_NOTE
+        note = lead if not rule.block_note else f"{lead} {rule.block_note}"
         return True, note
 
     if rule.block_require and not re.search(rule.block_require, block):
@@ -228,14 +237,15 @@ def scan_file(
     rules:   list[Rule],
     dialect: DialectProfile,
     facts:   ProjectFacts,
-) -> tuple[list[SqlHit], bool]:
-    """Returns (hits, degraded). degraded is True when masking ended unterminated
-    or any block/handler/post-check unit lookup was not ok."""
+) -> tuple[list[SqlHit], bool, bool]:
+    """Returns (hits, degraded, unterminated). degraded is True when masking
+    ended unterminated or any block/handler/post-check unit lookup was not ok;
+    unterminated is True when masking ended inside a literal or comment."""
     findings: list[SqlHit] = []
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = read_sql_text(path)
     except Exception:
-        return findings, False
+        return findings, False, False
 
     lines = text.splitlines()
 
@@ -311,8 +321,9 @@ def scan_file(
             confidence = rule.confidence
             if view.degraded or (i - 1) in view.unsound_lines:
                 confidence = "REVIEW"
-                if not (block_note or "").startswith(DEGRADED_NOTE):
-                    block_note = f"{DEGRADED_NOTE} {block_note}" if block_note else DEGRADED_NOTE
+                lead = UNTERMINATED_NOTE if view.degraded else DEGRADED_NOTE
+                if not (block_note or "").startswith(lead):
+                    block_note = f"{lead} {block_note}" if block_note else lead
 
             findings.append(SqlHit(
                 rule=rule,
@@ -323,7 +334,7 @@ def scan_file(
                 block_note=block_note,
             ))
 
-    return findings, file_degraded or bool(view.unsound_lines)
+    return findings, file_degraded or bool(view.unsound_lines), file_degraded
 
 
 def scan_files(
@@ -334,9 +345,13 @@ def scan_files(
     facts = ProjectFacts()
     all_findings: list[SqlHit] = []
     degraded: list[str] = []
+    unterminated: list[str] = []
     for path in paths:
-        hits, was_degraded = scan_file(path, rules, dialect, facts)
+        hits, was_degraded, was_unterminated = scan_file(path, rules, dialect, facts)
         all_findings.extend(hits)
         if was_degraded:
             degraded.append(str(path))
-    return ScanOutcome(hits=dedup(all_findings), degraded_files=degraded)
+        if was_unterminated:
+            unterminated.append(str(path))
+    return ScanOutcome(hits=dedup(all_findings), degraded_files=degraded,
+                       unterminated_files=unterminated)

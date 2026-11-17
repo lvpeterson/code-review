@@ -10,8 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from checks.sqlcode.engine import DialectProfile
-from checks.sqlcode.files import iter_sql_files, looks_like_sql
-from core.fsutil import read_text_safe
+from checks.sqlcode.files import iter_sql_files, looks_like_sql, read_sql_text
 
 # -- Comment / string masking --------------------------------------------------
 def _mask_plsql(lines: list[str], mask_strings: bool) -> tuple[list[str], bool]:
@@ -117,7 +116,38 @@ _BEGIN_RE  = re.compile(r'(?i)\bBEGIN\b')
 _HEADER_RE = re.compile(r'(?i)\b(?:PROCEDURE|FUNCTION|TRIGGER|PACKAGE(?:\s+BODY)?)\b')
 
 
-def _find_matching_end(masked_lines: list[str], start_i: int, limit: int) -> int | None:
+# First token that decides whether a header line opens a unit: IS/AS (spec or
+# body), BEGIN/DECLARE (trigger, no IS/AS) mean yes; a ';' first means a
+# forward declaration, package-spec member or call spec: no body follows.
+_HEADER_DECIDER_RE = re.compile(r'(?i)\b(?:IS|AS|BEGIN|DECLARE)\b|;')
+_HEADER_LOOKAHEAD = 100
+
+# Forward search (lines past the hit) and backward walk (lines before it) of
+# plsql_block_bounds. Beyond these a unit is treated as not found.
+FORWARD_CAP = 5000
+BACKWARD_CAP = 2500
+
+
+def _is_unit_header(masked_lines: list[str], i: int, limit: int) -> bool:
+    """True if line i holds a PROCEDURE/FUNCTION/TRIGGER/PACKAGE keyword that
+    starts a unit with a body, not a bare declaration ending in ';'."""
+    m = _HEADER_RE.search(masked_lines[i])
+    if not m:
+        return False
+    j = i
+    pos = m.end()
+    stop = min(limit, i + _HEADER_LOOKAHEAD)
+    while j < stop:
+        d = _HEADER_DECIDER_RE.search(masked_lines[j], pos)
+        if d:
+            return d.group() != ';'
+        j += 1
+        pos = 0
+    return True   # undecided: keep treating it as a header
+
+
+def _find_matching_end(masked_lines: list[str], start_i: int, limit: int,
+                       memo: dict | None = None) -> int | None:
     """
     Starting at a line containing a PROCEDURE/FUNCTION/TRIGGER/PACKAGE header,
     return the index of the line that closes that unit's own body.
@@ -130,18 +160,33 @@ def _find_matching_end(masked_lines: list[str], start_i: int, limit: int) -> int
     unit's closing END, truncating the extracted block before it ever
     reaches the real EXCEPTION section that follows.
 
+    Header lines that are only declarations (ending in ';' before IS/AS) are
+    not units. Results are memoised per (start, limit) in `memo` so repeated
+    nested walks stay polynomial.
+
     Returns None if no BEGIN is found before `limit` (e.g. a package-spec-only
     declaration with no body).
     """
+    if memo is None:
+        memo = {}
+    key = (start_i, limit)
+    if key in memo:
+        return memo[key]
     depth = 0
     in_body = False
     i = start_i
+    result: int | None = None
     while i < limit:
         line = masked_lines[i]
 
-        if i != start_i and not in_body and _HEADER_RE.search(line):
-            nested_end = _find_matching_end(masked_lines, i, limit)
+        if i != start_i and not in_body and _is_unit_header(masked_lines, i, limit):
+            nested_end = _find_matching_end(masked_lines, i, limit, memo)
             if nested_end is None:
+                if not _BEGIN_RE.search(line):
+                    # The nested walk started in the same state we are in
+                    # (depth 0, no body yet) and found nothing to the limit,
+                    # so continuing from the next line finds nothing either.
+                    break
                 i += 1
                 continue
             i = nested_end + 1
@@ -157,12 +202,13 @@ def _find_matching_end(masked_lines: list[str], start_i: int, limit: int) -> int
         if in_body:
             depth -= end_count
             if depth <= 0:
-                return i
+                result = i
+                break
 
         i += 1
 
-    return None
-
+    memo[key] = result
+    return result
 
 
 def plsql_block_bounds(masked_lines: list[str], match_line_idx: int) -> tuple[int, int, bool]:
@@ -176,9 +222,12 @@ def plsql_block_bounds(masked_lines: list[str], match_line_idx: int) -> tuple[in
     ok is False only when a header candidate was seen whose unit never closes
     (no matching END) and no unit spans the line. Headers whose units close
     before the line mean the line is outside any unit: ok stays True. A script with
-    no header at all falls back to the window with ok=True.
+    no header at all falls back to the window with ok=True. Search reach is
+    FORWARD_CAP lines past the hit and BACKWARD_CAP lines before it.
     """
     total = len(masked_lines)
+    limit = min(match_line_idx + FORWARD_CAP, total)
+    memo: dict = {}
 
     # Walk backward over candidate headers looking for the one whose own body
     # (per _find_matching_end, which skips nested subprograms as opaque units)
@@ -188,14 +237,17 @@ def plsql_block_bounds(masked_lines: list[str], match_line_idx: int) -> tuple[in
     # before match_line_idx is ever reached; in that case keep walking
     # backward for the real enclosing unit.
     unclosed_header = False
-    for i in range(match_line_idx, max(-1, match_line_idx - 250), -1):
-        if not _HEADER_RE.search(masked_lines[i]):
-            continue
-        candidate_end = _find_matching_end(masked_lines, i, min(i + 500, total))
-        if candidate_end is not None and candidate_end >= match_line_idx:
-            return i, candidate_end, True
-        if candidate_end is None:
-            unclosed_header = True
+    try:
+        for i in range(match_line_idx, max(-1, match_line_idx - BACKWARD_CAP), -1):
+            if not _is_unit_header(masked_lines, i, limit):
+                continue
+            candidate_end = _find_matching_end(masked_lines, i, limit, memo)
+            if candidate_end is not None and candidate_end >= match_line_idx:
+                return i, candidate_end, True
+            if candidate_end is None:
+                unclosed_header = True
+    except RecursionError:
+        unclosed_header = True   # pathological nesting: guess, and say so
 
     return max(0, match_line_idx - 60), min(total, match_line_idx + 60) - 1, not unclosed_header
 
@@ -341,7 +393,7 @@ _ORACLE_EXTRA_MARKERS = re.compile(
     r"(?im)(?:ALTER\s+SYSTEM\b|\bNOAUDIT\b|DBMS_NETWORK_ACL_ADMIN"
     r"|CREATE\s+(?:OR\s+REPLACE\s+)?LIBRARY\b"
     r"|CREATE\s+(?:OR\s+REPLACE\s+)?(?:AND\s+(?:RESOLVE|COMPILE)\s+)?JAVA\b"
-    r"|^\s*CREATE\b[^\n]*\bWRAPPED\b"
+    r"|^[ \t]*CREATE\b[^\n]*\bWRAPPED\b"
     r"|(?:CREATE|ALTER)\s+PROFILE\b|ACCOUNT\s+UNLOCK\b|\bIDENTIFIED\s+BY\b"
     r"|DBMS_FGA\s*\.|DBMS_RLS\s*\.)"
 )
@@ -386,7 +438,7 @@ def classify_file(path: Path) -> set[str]:
     """Dialects this file's own content or extension marks it as: a subset
     of {"plsql", "tsql"}. Empty when nothing marks it (it may still inherit
     a dialect from the rest of the repo, see classify_project)."""
-    return _markers_in(read_text_safe(path), path.suffix.lower())
+    return _markers_in(read_sql_text(path), path.suffix.lower())
 
 
 def sql_shaped(path: Path) -> bool:
@@ -396,7 +448,10 @@ def sql_shaped(path: Path) -> bool:
     comment-only files are not reported)."""
     if path.suffix.lower() == ".txt":
         return looks_like_sql(path)
-    return bool(_strip_comments(read_text_safe(path)).strip())
+    try:
+        return bool(_strip_comments(read_sql_text(path)).strip())
+    except OSError:
+        return True   # cannot tell: report it rather than drop it
 
 
 @dataclass(frozen=True)
@@ -423,9 +478,14 @@ def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozense
     """Classification keyed by paths relative to the resolved root."""
     marked: dict[Path, set[str]] = {}
     unmarked: list[Path] = []
+    unreadable: list[Path] = []
     for path in iter_sql_files(resolved_root):
-        m = classify_file(path)
         rel = path.relative_to(resolved_root)
+        try:
+            m = classify_file(path)
+        except OSError:
+            unreadable.append(rel)
+            continue
         if m:
             marked[rel] = m
         else:
@@ -444,6 +504,10 @@ def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozense
             # Recognised as SQL by its markers, but (part of) it has no
             # analyzer yet: report it. Analysed parts are still scanned.
             unknown.add(rel)
+    for rel in unreadable:
+        # Cannot be read, so cannot be scanned: list it, never drop it.
+        by_file[rel] = frozenset()
+        unknown.add(rel)
     for rel in unmarked:
         if repo_dialects:
             by_file[rel] = frozenset(repo_dialects)

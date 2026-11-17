@@ -94,8 +94,15 @@ finding; an Oracle-only repo never gets it.
   comment or literal, or a unit/handler lookup cannot find a matching END,
   the unit is a guess. `block_suppress` is then not applied, `block_require`
   is checked against the whole file's comment-masked text, and any hit that
-  survives is `REVIEW` with the note "Unit structure could not be parsed;
-  checked at file scope." The file is also listed in the scan notes.
+  survives is `REVIEW`. The note is "Unit structure could not be parsed;
+  checked at file scope." for an unclosed unit, or "An unterminated string
+  literal or comment was found; text after it was treated as a literal and
+  not scanned. Checked at file scope." when masking ended unterminated. The
+  file is also listed in the scan notes. Header lines that end in `;` before
+  `IS`/`AS` (forward declarations, package-spec members) are not units.
+  Search caps: the enclosing-unit lookup reads up to 5000 lines past the hit
+  and walks back up to 2500 lines for the unit header; a unit that starts
+  further back or ends further on counts as not found.
 - **Dedup**: when several rules fire on one line, the highest-severity one
   is kept and the rest appear in its title as `[also matched: ...]`. For
   example, `PLSQL-EXC-003` and `PLSQL-AUTHZ-002` both fire on a bare `CREATE PROCEDURE`.

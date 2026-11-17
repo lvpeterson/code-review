@@ -29,20 +29,46 @@ _SNIFF_CHUNK_CHARS = 1024 * 1024
 # that's only BEGIN/DECLARE, EXECUTE IMMEDIATE, or a GRANT ... TO ...; that
 # ends in a semicolon.
 _SQL_SNIFF_RE = re.compile(
-    r"(?im)^\s*(?:"
+    r"(?im)^[ \t]*(?:"
     r"CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
     r"(?:PROCEDURE|FUNCTION|PACKAGE(?:\s+BODY)?|TRIGGER|TYPE(?:\s+BODY)?)\s+[\w\"$#.]+"
-    r"\s*(?:\(|\b(?:IS|AS|AUTHID|RETURN|BEFORE|AFTER|INSTEAD|FOR|UNDER|ACCESSIBLE)\b|$)"
-    r"|(?:BEGIN|DECLARE)\s*$"
+    r"\s*(?:\(|\b(?:IS|AS|AUTHID|RETURN|BEFORE|AFTER|INSTEAD|FOR|UNDER|ACCESSIBLE)\b|[ \t]*\r?$)"
+    r"|(?:BEGIN|DECLARE)[ \t]*\r?$"
     r"|EXECUTE\s+IMMEDIATE\b"
     r"|GRANT\s+[^;\n]+\s+TO\s+[^;\n]+;"
     r")"
 )
 
 
+_ENCODING_PROBE_BYTES = 4096
+
+
+def _encoding_for(head: bytes) -> str:
+    """Codec for a file whose first bytes are `head`: UTF-16 when a UTF-16
+    BOM is present or over 10% of the probe is NUL (SSMS writes UTF-16 by
+    default), UTF-8 (BOM stripped) otherwise."""
+    if head.startswith(b"\xff\xfe"):
+        return "utf-16-le"
+    if head.startswith(b"\xfe\xff"):
+        return "utf-16-be"
+    if head and head.count(0) * 10 > len(head):
+        # BOM-less: ASCII text puts the NULs at even offsets in big-endian.
+        return "utf-16-be" if head[0::2].count(0) > head[1::2].count(0) else "utf-16-le"
+    return "utf-8-sig"
+
+
+def read_sql_text(path: Path) -> str:
+    """Decoded text of a SQL file. Raises OSError when it cannot be read."""
+    data = path.read_bytes()
+    enc = _encoding_for(data[:_ENCODING_PROBE_BYTES])
+    return data.decode(enc, errors="replace").lstrip("﻿")
+
+
 def looks_like_sql(path: Path) -> bool:
     try:
-        with path.open(encoding="utf-8", errors="ignore") as fh:
+        with path.open("rb") as raw:
+            enc = _encoding_for(raw.read(_ENCODING_PROBE_BYTES))
+        with path.open(encoding=enc, errors="replace") as fh:
             carry = ""
             while True:
                 chunk = fh.read(_SNIFF_CHUNK_CHARS)

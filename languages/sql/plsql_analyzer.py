@@ -38,12 +38,20 @@ def hit_to_finding(hit: engine.SqlHit, relative_file: str) -> Finding:
 
 @register("sql", "plsql")
 class PlsqlAnalyzer(BaseFrameworkAnalyzer):
+    _outcome: engine.ScanOutcome | None = None
+
+    def _scan(self) -> engine.ScanOutcome:
+        """Scan once per analyzer instance; baseline checks and analyze() share it."""
+        if self._outcome is None:
+            c = classify_project(self.target_path)
+            self._outcome = engine.scan_files(c.files_for("plsql"), plsql_rules.RULES, PLSQL)
+        return self._outcome
+
     def find_routes(self) -> list[Route]:
         return []
 
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
-        c = classify_project(self.target_path)
-        outcome = engine.scan_files(c.files_for("plsql"), plsql_rules.RULES, PLSQL)
+        outcome = self._scan()
         findings = []
         for hit in outcome.hits:
             relative_file = str(Path(hit.file).relative_to(self.target_path))
@@ -53,11 +61,19 @@ class PlsqlAnalyzer(BaseFrameworkAnalyzer):
     def analyze(self) -> ScanResult:
         result = super().analyze()
         c = classify_project(self.target_path)
-        outcome = engine.scan_files(c.files_for("plsql"), plsql_rules.RULES, PLSQL)
+        outcome = self._scan()
+        unterminated = set(outcome.unterminated_files)
         for name in sorted(outcome.degraded_files):
-            result.notes.append(
-                f"{Path(name).relative_to(self.target_path)}: unit structure could not be parsed; "
-                "unit-scoped checks ran at file scope and their hits are marked REVIEW")
+            rel = Path(name).relative_to(self.target_path)
+            if name in unterminated:
+                result.notes.append(
+                    f"{rel}: an unterminated string literal or comment was found; text after it "
+                    "was treated as a literal and not scanned, unit-scoped checks ran at file "
+                    "scope and their hits are marked REVIEW")
+            else:
+                result.notes.append(
+                    f"{rel}: unit structure could not be parsed; "
+                    "unit-scoped checks ran at file scope and their hits are marked REVIEW")
         for path in sorted(c.inferred & set(c.files_for("plsql"))):
             result.notes.append(
                 f"dialect inferred from the rest of the repo: {path.relative_to(self.target_path)}")

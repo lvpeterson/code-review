@@ -188,3 +188,124 @@ def test_anonymous_block_after_closed_unit_is_not_degraded(tmp_path):
     out = engine.scan_files([p], plsql_rules.RULES, PLSQL)
     assert out.degraded_files == []
     assert not [h for h in out.hits if h.rule.id == "PLSQL-NET-001"]
+
+
+# -- final-review fixes --------------------------------------------------------
+def test_package_spec_with_many_declarations_scans_fast_and_is_not_degraded(tmp_path):
+    import time
+    decls = "".join(f"  PROCEDURE p{n}(x NUMBER);\n" for n in range(200))
+    p = w(tmp_path, "spec.pks",
+          "CREATE OR REPLACE PACKAGE pk AUTHID CURRENT_USER AS\n" + decls
+          + "  g_pwd VARCHAR2(30) := 'secret';\nEND pk;\n/\n")
+    t0 = time.perf_counter()
+    out = engine.scan_files([p], plsql_rules.RULES, PLSQL)
+    assert time.perf_counter() - t0 < 2
+    assert str(p) not in out.degraded_files
+    assert [h for h in out.hits if h.rule.id.startswith("PLSQL-CRED")]
+
+
+def test_forward_declaration_is_not_a_unit_header():
+    lines = ["PROCEDURE p(x NUMBER);", "FUNCTION f RETURN NUMBER;", "x := 1;"]
+    assert dialect.plsql_block_bounds(lines, 2)[2] is True
+
+
+def test_many_headers_without_begin_are_polynomial():
+    import time
+    lines = [f"PROCEDURE p{n}(x NUMBER) IS" for n in range(3000)] + ["x := 1;"]
+    t0 = time.perf_counter()
+    dialect.plsql_block_bounds(lines, len(lines) - 1)
+    assert time.perf_counter() - t0 < 2
+
+
+def test_blank_lines_classify_and_sniff_in_linear_time(tmp_path):
+    import time
+    from checks.sqlcode import files
+    p = w(tmp_path, "b.sql", "\n" * 40000)
+    t = w(tmp_path, "b.txt", "\n" * 40000)
+    t0 = time.perf_counter()
+    dialect.classify_file(p)
+    assert time.perf_counter() - t0 < 2
+    t0 = time.perf_counter()
+    assert not files.looks_like_sql(t)
+    assert time.perf_counter() - t0 < 2
+
+
+def test_crlf_sniff_still_matches(tmp_path):
+    from checks.sqlcode import files
+    p = tmp_path / "c.txt"
+    p.write_bytes(b"  \r\nCREATE OR REPLACE PROCEDURE p\r\nIS\r\nBEGIN\r\n  NULL;\r\nEND;\r\n")
+    assert files.looks_like_sql(p)
+    q = tmp_path / "d.txt"
+    q.write_bytes(b"\tBEGIN\r\nNULL;\r\n")
+    assert files.looks_like_sql(q)
+
+
+def test_utf16_tsql_file_is_not_inherited_as_plsql(tmp_path):
+    w(tmp_path, "pkg.pkb", ORA)
+    (tmp_path / "t.sql").write_bytes(TSQL.encode("utf-16"))   # LE + BOM
+    c = dialect.classify_project(tmp_path)
+    assert tmp_path / "t.sql" not in c.files_for("plsql")
+    assert tmp_path / "t.sql" in c.unknown
+    assert c.by_file[tmp_path / "t.sql"] == frozenset({"tsql"})
+
+
+def test_utf16_be_and_bomless_utf16_decode(tmp_path):
+    from checks.sqlcode import files
+    a = tmp_path / "a.sql"; a.write_bytes(TSQL.encode("utf-16-be"))      # no BOM, NUL-heavy
+    b = tmp_path / "b.sql"; b.write_bytes(b"\xfe\xff" + TSQL.encode("utf-16-be"))
+    c = tmp_path / "c.sql"; c.write_bytes(b"\xef\xbb\xbf" + TSQL.encode())
+    for p in (a, b, c):
+        assert files.read_sql_text(p) == TSQL
+    assert dialect.classify_file(a) == {"tsql"}
+
+
+def test_utf16_oracle_file_is_scanned(tmp_path):
+    src = ("CREATE OR REPLACE PROCEDURE p AUTHID CURRENT_USER IS\nBEGIN\n"
+           "  EXECUTE IMMEDIATE 'SELECT 1 FROM t WHERE a = ' || v;\nEND;\n/\n")
+    p = tmp_path / "u.pkb"; p.write_bytes(src.encode("utf-16"))
+    out = engine.scan_files([p], plsql_rules.RULES, PLSQL)
+    assert [h for h in out.hits if h.rule.id.startswith("PLSQL-INJ")]
+
+
+def test_unterminated_literal_has_its_own_note(tmp_path):
+    p = w(tmp_path, "open.prc",
+          "CREATE OR REPLACE PROCEDURE p AUTHID CURRENT_USER IS\nBEGIN\n"
+          "  EXECUTE IMMEDIATE 'SELECT 1 FROM t' || v;\n  v := 'never closed;\n")
+    out = engine.scan_files([p], plsql_rules.RULES, PLSQL)
+    notes = [h.block_note or "" for h in out.hits]
+    assert notes and all(engine.UNTERMINATED_NOTE in n for n in notes)
+    assert "unterminated" in engine.UNTERMINATED_NOTE.lower()
+    assert str(p) in out.unterminated_files
+
+
+def test_unterminated_literal_scan_note(tmp_path):
+    w(tmp_path, "open.prc", "CREATE OR REPLACE PROCEDURE p IS\nBEGIN\n  v := 'never closed;\n")
+    (res,) = [r for r in enumerate_target(tmp_path) if r.framework == "plsql"]
+    assert any("unterminated" in n and "open.prc" in n for n in res.notes)
+
+
+def test_unreadable_sql_file_is_reported(tmp_path, monkeypatch):
+    w(tmp_path, "pkg.pkb", ORA)
+    bad = w(tmp_path, "bad.sql", PLAIN)
+    real = dialect.read_sql_text
+
+    def fake(path):
+        if path.name == "bad.sql":
+            raise OSError("denied")
+        return real(path)
+    monkeypatch.setattr(dialect, "read_sql_text", fake)
+    c = dialect.classify_project(tmp_path)
+    assert bad in c.unknown and bad not in c.files_for("plsql")
+    from checks.sqlcode import coverage
+    monkeypatch.setattr(coverage, "read_sql_text", fake)
+    (f,) = coverage.coverage_findings(tmp_path)
+    assert "bad.sql (unreadable)" in f.description
+
+
+def test_plsql_analyzer_scans_once_per_target(tmp_path, monkeypatch):
+    w(tmp_path, "pkg.pkb", ORA)
+    calls = []
+    real = engine.scan_files
+    monkeypatch.setattr(engine, "scan_files", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
+    enumerate_target(tmp_path)
+    assert len(calls) == 1
