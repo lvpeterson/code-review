@@ -291,12 +291,15 @@ def api_surface_for(result, finding) -> bool:
     """Whether `finding` sits on an API surface.
 
     1. The finding's route says so explicitly: Route.meta["api_surface"].
-    2. Otherwise the scan's framework is API-only (API_FRAMEWORKS).
-    3. Otherwise False -- infra, crypto and PL/SQL findings never count.
+    2. A route-less finding follows ScanResult.api_surface when it is set.
+    3. Otherwise the scan's framework is API-only (API_FRAMEWORKS).
+    4. Otherwise False -- infra, crypto and PL/SQL findings never count.
     """
     route = finding.route
     if route is not None and "api_surface" in route.meta:
         return bool(route.meta["api_surface"])
+    if route is None and result.api_surface is not None:
+        return result.api_surface
     return result.framework in API_FRAMEWORKS
 
 

@@ -219,3 +219,7 @@ class ScanResult:
     # Reason text when this run was degraded (e.g. a parser or input was
     # unavailable and results are partial). None for a normal, complete run.
     degraded: Optional[str] = None
+
+    # Result-level API surface for findings that carry no route (e.g. config
+    # findings). None means "decide from the framework", as before.
+    api_surface: Optional[bool] = None
