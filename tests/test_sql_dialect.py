@@ -1,0 +1,68 @@
+from pathlib import Path
+import pytest
+from checks.sqlcode import dialect
+from languages.sql import detector
+from enumerator import enumerate_target
+
+@pytest.fixture(autouse=True)
+def _clear():
+    dialect.classify_project.cache_clear()
+    yield
+    dialect.classify_project.cache_clear()
+
+def w(root, name, text):
+    p = root / name; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text, encoding="utf-8"); return p
+
+TSQL = "CREATE PROCEDURE dbo.p AS\nBEGIN\n  EXEC sp_executesql @sql;\nEND\nGO\n"
+ORA = "CREATE OR REPLACE PROCEDURE p AUTHID CURRENT_USER IS\nBEGIN\n  NULL;\nEXCEPTION WHEN OTHERS THEN RAISE;\nEND;\n"
+PLAIN = "GRANT SELECT ON t TO PUBLIC;\nCREATE TABLE t (id INT);\n"
+
+def test_classify_file_markers(tmp_path):
+    assert dialect.classify_file(w(tmp_path, "a.pkb", "x")) == {"plsql"}
+    assert dialect.classify_file(w(tmp_path, "b.sql", TSQL)) == {"tsql"}
+    assert dialect.classify_file(w(tmp_path, "c.sql", PLAIN)) == set()
+    assert dialect.classify_file(w(tmp_path, "d.sql", "ALTER SERVER AUDIT a WITH (STATE = OFF);\n")) == {"tsql"}
+    assert dialect.classify_file(w(tmp_path, "e.sql", "ALTER USER scott ACCOUNT UNLOCK;\n")) == {"plsql"}
+
+def test_unmarked_file_inherits_single_repo_dialect(tmp_path):
+    w(tmp_path, "pkg.pkb", ORA); plain = w(tmp_path, "grants.sql", PLAIN)
+    c = dialect.classify_project(tmp_path)
+    assert plain in c.files_for("plsql") and plain in c.inferred
+    assert c.frameworks() == ["plsql"]
+
+def test_unmarked_only_repo_is_reported_unsupported(tmp_path):
+    w(tmp_path, "grants.sql", PLAIN)
+    c = dialect.classify_project(tmp_path)
+    assert c.frameworks() == ["unsupported"]
+    (res,) = [r for r in enumerate_target(tmp_path) if r.language == "sql"]
+    (f,) = res.findings
+    assert f.check_id == "SQL-COV-001" and f.confidence == "REVIEW" and f.severity == "medium"
+    assert "grants.sql" in f.description
+
+def test_tsql_files_are_reported_until_analyzed(tmp_path):
+    w(tmp_path, "p.sql", TSQL)
+    assert detector.detect_frameworks(tmp_path) == ["unsupported"]
+    (f,) = [f for r in enumerate_target(tmp_path) for f in r.findings if f.check_id == "SQL-COV-001"]
+    assert "T-SQL" in f.description
+
+def test_empty_or_comment_only_sql_is_not_reported(tmp_path):
+    w(tmp_path, "empty.sql", ""); w(tmp_path, "notes.sql", "-- nothing here\n")
+    assert dialect.classify_project(tmp_path).frameworks() == []
+
+def test_mixed_repo_runs_oracle_on_oracle_files_only(tmp_path):
+    w(tmp_path, "pkg.pkb", ORA); t = w(tmp_path, "p.sql", TSQL)
+    c = dialect.classify_project(tmp_path)
+    assert t not in c.files_for("plsql")
+    assert c.frameworks() == ["plsql", "unsupported"]
+
+def test_wrapped_header_is_oracle_but_a_comment_word_is_not(tmp_path):
+    assert dialect.classify_file(w(tmp_path, "a.sql", "CREATE OR REPLACE PACKAGE BODY p WRAPPED\na000000\n")) == {"plsql"}
+    assert dialect.classify_file(w(tmp_path, "b.sql", "-- the file is wrapped later\nSELECT 1 FROM t;\n")) == set()
+
+def test_plsql_findings_only_come_from_oracle_files_in_a_mixed_repo(tmp_path):
+    w(tmp_path, "pkg.pkb", "CREATE OR REPLACE PROCEDURE p(x VARCHAR2) AUTHID DEFINER IS\nBEGIN\n  EXECUTE IMMEDIATE 'SELECT ' || x;\nEND;\n")
+    w(tmp_path, "t.sql", TSQL)
+    results = [r for r in enumerate_target(tmp_path) if r.language == "sql"]
+    assert sorted(r.framework for r in results) == ["plsql", "unsupported"]
+    ids = {f.check_id for r in results for f in r.findings}
+    assert "PLSQL-INJ-001" in ids and "SQL-COV-001" in ids

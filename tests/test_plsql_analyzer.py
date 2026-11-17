@@ -1,9 +1,18 @@
 from pathlib import Path
 
-from checks.sqlcode import plsql_rules as plsql, files
+import pytest
+
+from checks.sqlcode import dialect, plsql_rules as plsql, files
 from core.html_report import render_html
 from enumerator import enumerate_target
 from languages.sql import detector
+
+
+@pytest.fixture(autouse=True)
+def _clear_dialect_cache():
+    dialect.classify_project.cache_clear()
+    yield
+    dialect.classify_project.cache_clear()
 
 
 def _write(tmp_path, name, content):
@@ -120,7 +129,7 @@ def test_detector_treats_oracle_extension_as_plsql(tmp_path):
 def test_detector_does_not_claim_plain_tsql_as_plsql(tmp_path):
     _write(tmp_path, "proc.sql", "CREATE PROCEDURE dbo.p AS\nBEGIN\n  EXEC sp_executesql @sql;\nEND\n")
     assert detector.detect_language(tmp_path)
-    assert detector.detect_frameworks(tmp_path) == []
+    assert "plsql" not in detector.detect_frameworks(tmp_path)
 
 
 def test_enumerator_produces_project_wide_findings(tmp_path):

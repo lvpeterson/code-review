@@ -22,15 +22,39 @@ FUNCTION|PACKAGE|TRIGGER|TYPE <name>` followed by `(`/`IS`/`AS`/`AUTHID`/
 `EXECUTE IMMEDIATE`, or `GRANT ... TO ...;`. So `requirements.txt`,
 licenses and prose READMEs are skipped
 (`checks/sqlcode/files.py:looks_like_sql()`). Snippets from `.txt` files are still
-highlighted as SQL in the HTML report. The framework (really the
-dialect) is `plsql` if any of those files has an Oracle-only extension
-(anything but `.sql`), or a `.sql` file contains an Oracle-only construct
-(`EXECUTE IMMEDIATE`, `AUTHID`, `CREATE PACKAGE`, `DBMS_*.`, `UTL_*.`,
-`PRAGMA AUTONOMOUS_TRANSACTION`, `RAISE_APPLICATION_ERROR`). A repo of
-plain T-SQL/Postgres `.sql` files is detected as sql with **no** framework,
-so it gets no deep-dive. That's on purpose: the injection rules below
-don't know `sp_executesql`, `EXEC(@sql)`, or PL/pgSQL's `EXECUTE`, and
-running them anyway would look like a clean bill of health.
+highlighted as SQL in the HTML report.
+
+The dialect is classified **per file** (`checks/sqlcode/dialect.py`,
+`classify_project`), not per repo:
+
+- **Oracle markers**: an Oracle-only extension (`.pls .pkb .pks .pck .fnc
+  .prc .trg .typ`), or `EXECUTE IMMEDIATE`, `AUTHID`, `CREATE PACKAGE`,
+  `DBMS_*.`, `UTL_*.`, `PRAGMA AUTONOMOUS_TRANSACTION`,
+  `RAISE_APPLICATION_ERROR`, `ALTER SYSTEM`, `NOAUDIT`,
+  `DBMS_NETWORK_ACL_ADMIN`, `CREATE LIBRARY`, `CREATE JAVA`, a `WRAPPED`
+  header, `CREATE|ALTER PROFILE`, `ACCOUNT UNLOCK`, `IDENTIFIED BY`,
+  `DBMS_FGA.`, `DBMS_RLS.`.
+- **T-SQL markers**: `sp_executesql`, `DECLARE @`, `SET @`, a `GO` line,
+  `BEGIN TRY`/`BEGIN CATCH`, `[dbo].`, `sp_configure`, `WITH ENCRYPTION`,
+  `CREATE OR ALTER`, `xp_*`, `NVARCHAR(MAX)`, `CREATE|ALTER LOGIN`,
+  `SERVER AUDIT`, `SET TRUSTWORTHY`, `sp_addrolemember`/`sp_addsrvrolemember`,
+  `ADD MEMBER`, `EXECUTE AS`.
+- A file with markers of both dialects is classified as both (mixed).
+- **Inheritance**: a file with no markers takes the dialect of the rest of
+  the repo when the marked files agree on exactly one; when they disagree it
+  is treated as both (inferred and mixed). The Oracle analyzer notes every
+  inferred or mixed file it scans.
+- The Oracle rules run only on files classified as Oracle. A T-SQL file is
+  never run through them: the injection rules don't know `sp_executesql`,
+  `EXEC(@sql)` or PL/pgSQL's `EXECUTE`, and running them anyway would look
+  like a clean bill of health.
+
+Files no analyzer covers (unmarked files in a repo with no known dialect,
+and T-SQL files, which are recognised but have no analyzer yet) are reported
+as one `SQL-COV-001` finding (medium, `REVIEW`) listing up to 50 of them,
+with a hint where the content suggests T-SQL, PL/pgSQL or MySQL. Empty and
+comment-only files are not reported. The `unsupported` framework carries
+that finding; an Oracle-only repo never gets it.
 
 ## How matching works
 

@@ -5,8 +5,13 @@ extractor, the exception-handler extractor and the || chain walker.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
 from checks.sqlcode.engine import DialectProfile
+from checks.sqlcode.files import iter_sql_files, looks_like_sql
+from core.fsutil import read_text_safe
 
 # -- Comment / string masking --------------------------------------------------
 def _mask_plsql(lines: list[str], mask_strings: bool) -> tuple[list[str], bool]:
@@ -314,3 +319,139 @@ PLSQL = DialectProfile(
     chain_contains_variable=plsql_chain_contains_variable,
     concat_op="||",
 )
+
+
+# -- Per-file dialect classification -------------------------------------------
+# Dialects with an analyzer. Plan 3 adds "tsql", Plan 4 "ords".
+ANALYZED_DIALECTS: frozenset[str] = frozenset({"plsql"})
+
+# Extensions that are Oracle-specific on their own (package spec/body,
+# standalone function/procedure/trigger/type files), no content check needed.
+_ORACLE_ONLY_EXTENSIONS = {".pls", ".pkb", ".pks", ".pck", ".fnc", ".prc", ".trg", ".typ"}
+
+_PLSQL_MARKERS = re.compile(
+    r"(?i)\b(?:EXECUTE\s+IMMEDIATE|AUTHID\s+(?:DEFINER|CURRENT_USER)"
+    r"|CREATE\s+(?:OR\s+REPLACE\s+)?PACKAGE|DBMS_\w+\s*\.|UTL_\w+\s*\."
+    r"|PRAGMA\s+AUTONOMOUS_TRANSACTION|RAISE_APPLICATION_ERROR)"
+)
+
+_ORACLE_EXTRA_MARKERS = re.compile(
+    r"(?im)(?:ALTER\s+SYSTEM\b|\bNOAUDIT\b|DBMS_NETWORK_ACL_ADMIN"
+    r"|CREATE\s+(?:OR\s+REPLACE\s+)?LIBRARY\b"
+    r"|CREATE\s+(?:OR\s+REPLACE\s+)?(?:AND\s+(?:RESOLVE|COMPILE)\s+)?JAVA\b"
+    r"|^\s*CREATE\b[^\n]*\bWRAPPED\b"
+    r"|(?:CREATE|ALTER)\s+PROFILE\b|ACCOUNT\s+UNLOCK\b|\bIDENTIFIED\s+BY\b"
+    r"|DBMS_FGA\s*\.|DBMS_RLS\s*\.)"
+)
+
+_TSQL_MARKERS = re.compile(
+    r"(?im)(?:\bsp_executesql\b|\bDECLARE\s+@|\bSET\s+@|^\s*GO\s*$"
+    r"|\bBEGIN\s+TRY\b|\bBEGIN\s+CATCH\b|\[dbo\]\.|\bsp_configure\b"
+    r"|\bWITH\s+ENCRYPTION\b|\bCREATE\s+OR\s+ALTER\b|\bxp_\w+"
+    r"|NVARCHAR\s*\(\s*MAX\s*\)|(?:CREATE|ALTER)\s+LOGIN\b|\bSERVER\s+AUDIT\b"
+    r"|\bSET\s+TRUSTWORTHY\b|\bsp_add(?:srv)?rolemember\b|\bADD\s+MEMBER\b"
+    r"|\bEXECUTE\s+AS\b)"
+)
+
+_STATEMENT_RE = re.compile(
+    r"(?im)^\s*(?:CREATE|ALTER|DROP|GRANT|REVOKE|SELECT|INSERT|UPDATE|DELETE|MERGE)"
+)
+
+
+def _markers_in(text: str, suffix: str) -> set[str]:
+    found: set[str] = set()
+    if (suffix in _ORACLE_ONLY_EXTENSIONS or _PLSQL_MARKERS.search(text)
+            or _ORACLE_EXTRA_MARKERS.search(text)):
+        found.add("plsql")
+    if _TSQL_MARKERS.search(text):
+        found.add("tsql")
+    return found
+
+
+def classify_file(path: Path) -> set[str]:
+    """Dialects this file's own content or extension marks it as: a subset
+    of {"plsql", "tsql"}. Empty when nothing marks it (it may still inherit
+    a dialect from the rest of the repo, see classify_project)."""
+    return _markers_in(read_text_safe(path), path.suffix.lower())
+
+
+def sql_shaped(path: Path) -> bool:
+    """True if the file has SQL content worth reporting when no analyzer
+    covers it (empty and comment-only files are not)."""
+    return looks_like_sql(path) or bool(_STATEMENT_RE.search(read_text_safe(path)))
+
+
+@dataclass(frozen=True)
+class Classification:
+    by_file: dict[Path, frozenset[str]]
+    inferred: frozenset[Path]
+    mixed: frozenset[Path]
+    unknown: frozenset[Path]
+
+    def files_for(self, dialect: str) -> list[Path]:
+        if dialect not in ANALYZED_DIALECTS:
+            return []
+        return sorted(p for p, d in self.by_file.items() if dialect in d)
+
+    def frameworks(self) -> list[str]:
+        out = sorted({d for ds in self.by_file.values() for d in ds if d in ANALYZED_DIALECTS})
+        if self.unknown:
+            out.append("unsupported")
+        return out
+
+
+@lru_cache(maxsize=8)
+def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozenset]:
+    """Classification keyed by paths relative to the resolved root."""
+    marked: dict[Path, set[str]] = {}
+    unmarked: list[Path] = []
+    for path in iter_sql_files(resolved_root):
+        m = classify_file(path)
+        rel = path.relative_to(resolved_root)
+        if m:
+            marked[rel] = m
+        else:
+            unmarked.append(rel)
+    repo_dialects = set().union(*marked.values()) if marked else set()
+
+    by_file: dict[Path, frozenset[str]] = {}
+    inferred: set[Path] = set()
+    mixed: set[Path] = set()
+    unknown: set[Path] = set()
+    for rel, m in marked.items():
+        by_file[rel] = frozenset(m)
+        if len(m) > 1:
+            mixed.add(rel)
+        if not (m & ANALYZED_DIALECTS):
+            # Recognised as SQL by its markers, but no analyzer yet: report it.
+            unknown.add(rel)
+    for rel in unmarked:
+        if repo_dialects:
+            by_file[rel] = frozenset(repo_dialects)
+            inferred.add(rel)
+            if len(repo_dialects) > 1:
+                mixed.add(rel)
+            if not (repo_dialects & ANALYZED_DIALECTS) and sql_shaped(resolved_root / rel):
+                unknown.add(rel)
+        else:
+            by_file[rel] = frozenset()
+            if sql_shaped(resolved_root / rel):
+                unknown.add(rel)
+    return by_file, frozenset(inferred), frozenset(mixed), frozenset(unknown)
+
+
+def classify_project(root: Path) -> Classification:
+    """Per-file dialect classification of every SQL file under root, cached
+    per resolved root. Unmarked files inherit the repo's single marked
+    dialect (both, flagged mixed, if the repo has both)."""
+    resolved = Path(root).resolve()
+    by_file, inferred, mixed, unknown = _classify(resolved)
+    return Classification(
+        by_file={root / rel: d for rel, d in by_file.items()},
+        inferred=frozenset(root / p for p in inferred),
+        mixed=frozenset(root / p for p in mixed),
+        unknown=frozenset(root / p for p in unknown),
+    )
+
+
+classify_project.cache_clear = _classify.cache_clear  # type: ignore[attr-defined]

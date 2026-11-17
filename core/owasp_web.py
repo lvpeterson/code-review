@@ -182,6 +182,7 @@ _add(["PLSQL-NET-003", "PLSQL-PRIV-001", "PLSQL-PRIV-002", "PLSQL-XSS-001", "PLS
 _add(["PLSQL-NET-004", "PLSQL-DATA-002"], "A04", "A02", None)
 _add([f"PLSQL-CRYPTO-00{n}" for n in range(1, 5)], "A04", "A02", None)
 _add(["PLSQL-TXN-001", "PLSQL-DATA-001"], "A06", "A04", None)
+_add(["SQL-COV-001"], "A06", "A04", None)  # coverage gap, not a risk category; excluded from family coverage
 
 # ---------------------------------------------------------------------------
 # Infrastructure rules (Terraform, IAM policy JSON, GitLab CI, shell, repo

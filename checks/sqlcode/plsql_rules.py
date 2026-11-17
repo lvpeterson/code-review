@@ -9,11 +9,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from checks.sqlcode.dialect import PLSQL
+from checks.sqlcode.dialect import PLSQL, classify_project
 from checks.sqlcode.engine import (
     POST_CHECKS, FileView, ProjectFacts, Rule, SqlHit, scan_files,
 )
-from checks.sqlcode.files import iter_sql_files
 
 # ── User-configurable "this counts as error logging" identifiers ────────────
 # Add any project-specific error-logging procedure/package names here so PLSQL-EXC-002
@@ -497,4 +496,4 @@ POST_CHECKS.update({
 
 
 def scan_project(root: Path) -> list[SqlHit]:
-    return scan_files(iter_sql_files(root), RULES, PLSQL).hits
+    return scan_files(classify_project(root).files_for("plsql"), RULES, PLSQL).hits

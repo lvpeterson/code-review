@@ -12,8 +12,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from checks.sqlcode import engine, plsql_rules
+from checks.sqlcode.dialect import PLSQL, classify_project
 from core.base import BaseFrameworkAnalyzer
-from core.models import Finding, Route
+from core.models import Finding, Route, ScanResult
 from core.registry import register
 
 _SEVERITY = {"HIGH": "high", "MEDIUM": "medium", "LOW": "low"}
@@ -41,8 +42,21 @@ class PlsqlAnalyzer(BaseFrameworkAnalyzer):
         return []
 
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
+        c = classify_project(self.target_path)
+        outcome = engine.scan_files(c.files_for("plsql"), plsql_rules.RULES, PLSQL)
         findings = []
-        for hit in plsql_rules.scan_project(self.target_path):
+        for hit in outcome.hits:
             relative_file = str(Path(hit.file).relative_to(self.target_path))
             findings.append(hit_to_finding(hit, relative_file))
         return findings
+
+    def analyze(self) -> ScanResult:
+        result = super().analyze()
+        c = classify_project(self.target_path)
+        for path in sorted(c.inferred & set(c.files_for("plsql"))):
+            result.notes.append(
+                f"dialect inferred from the rest of the repo: {path.relative_to(self.target_path)}")
+        for path in sorted(c.mixed & set(c.files_for("plsql"))):
+            result.notes.append(
+                f"mixed dialect markers: {path.relative_to(self.target_path)}")
+        return result
