@@ -97,7 +97,16 @@ class PyProject:
                     names.append(n)
             canonical = next((n for n in names if n not in self.modules), None)
             if canonical is None:
-                continue
+                # Every candidate name is taken (e.g. foo.py beside foo/__init__.py):
+                # keep the file as a module under a unique path-derived name so it is
+                # still analyzed rather than silently dropped.
+                stem = parts[:-1] if is_pkg else parts[:-1] + (parts[-1][:-3],)
+                canonical = base = _dotted(stem) + "__dup"
+                k = 2
+                while canonical in self.modules:
+                    canonical = f"{base}{k}"
+                    k += 1
+                names = [canonical]
             mod = Module(canonical, pf, env.is_test_file("/".join(parts)), is_pkg,
                          [n for n in names if n != canonical])
             self.modules[canonical] = mod
@@ -149,21 +158,27 @@ class PyProject:
         self._bindings[mod.name] = binds
         self._stars[mod.name] = stars
         pkg = mod.name if mod.is_package else mod.name.rpartition(".")[0]
-        for node in ast.walk(tree):
+        def bind(node: ast.AST, top: bool) -> None:
+            def put(k: str, v: str) -> None:
+                if top:
+                    binds[k] = v
+                else:
+                    binds.setdefault(k, v)
+
             if isinstance(node, ast.Import):
                 for a in node.names:
                     if a.asname:
-                        binds[a.asname] = a.name
+                        put(a.asname, a.name)
                     else:
                         top_name = a.name.split(".")[0]
-                        binds[top_name] = top_name
+                        put(top_name, top_name)
             elif isinstance(node, ast.ImportFrom):
                 base = node.module or ""
                 if node.level:
                     parts = pkg.split(".") if pkg else []
                     up = node.level - 1
                     if up > len(parts):
-                        continue
+                        return
                     parts = parts[:len(parts) - up]
                     if base:
                         parts.append(base)
@@ -173,7 +188,31 @@ class PyProject:
                         if base:
                             stars.append(base)
                         continue
-                    binds[a.asname or a.name] = f"{base}.{a.name}" if base else a.name
+                    put(a.asname or a.name, f"{base}.{a.name}" if base else a.name)
+
+        # Module-body imports (including top-level if/try/with) win over nested ones.
+        top_nodes: set[int] = set()
+
+        def top_walk(body: list) -> None:
+            for st in body:
+                if isinstance(st, (ast.Import, ast.ImportFrom)):
+                    top_nodes.add(id(st))
+                    bind(st, True)
+                elif isinstance(st, (ast.If, ast.With, ast.AsyncWith)):
+                    top_walk(st.body)
+                    if isinstance(st, ast.If):
+                        top_walk(st.orelse)
+                elif isinstance(st, ast.Try):
+                    top_walk(st.body)
+                    for h in st.handlers:
+                        top_walk(h.body)
+                    top_walk(st.orelse)
+                    top_walk(st.finalbody)
+
+        top_walk(tree.body)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and id(node) not in top_nodes:
+                bind(node, False)
 
     # -- queries ------------------------------------------------------
 

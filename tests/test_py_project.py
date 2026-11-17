@@ -75,3 +75,20 @@ def test_unknown_module_and_star_import(tmp_path):
     assert p.resolve("b", "f").module == "a"
     assert p.resolve("b", "_p") is None
     assert [m.name for m in p.iter_modules(include_tests=True)] == ["a", "b"]
+
+
+def test_top_level_import_beats_function_local(tmp_path):
+    p = _proj(tmp_path, {
+        "a.py": "def helper(): pass\n", "b.py": "def helper(): pass\n",
+        "m.py": "from a import helper\n\ndef f():\n    from b import helper\n    return helper\n",
+    })
+    assert p.binding("m", "helper") == "a.helper"
+    assert p.resolve("m", "helper").module == "a"
+
+
+def test_duplicate_module_name_kept_under_fallback(tmp_path):
+    p = _proj(tmp_path, {"foo/__init__.py": "", "foo.py": "def g(): pass\n"})
+    m = p.module_for_rel("foo.py")
+    assert m is not None and m.name != "foo"
+    assert "g" in p.symbols(m.name)
+    assert p.module("foo").is_package is True
