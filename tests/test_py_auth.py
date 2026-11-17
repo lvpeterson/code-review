@@ -1,0 +1,95 @@
+from pyfix import make_tree
+from core.models import Route
+from checks.py.project import get_project, clear_project_cache
+from checks.py import auth as A
+
+KNOWN = {"login_required"}
+
+def _p(tmp_path, files):
+    clear_project_cache()
+    return get_project(make_tree(tmp_path, files))
+
+GUARDS = (
+    "from flask import abort, g, redirect, url_for\nimport jwt\n"
+    "def require_admin(f):\n    def w(*a, **k):\n        if not g.user.is_admin:\n            abort(403)\n        return f(*a, **k)\n    return w\n"
+    "def needs_token(f):\n    def w(*a, **k):\n        jwt.decode(k['t'], 'k', algorithms=['HS256'])\n        return f(*a, **k)\n    return w\n"
+    "def auth_logged(f):\n    def w(*a, **k):\n        print('call')\n        return f(*a, **k)\n    return w\n"
+    "def log_calls(f):\n    return f\n"
+    "def via_helper(f):\n    def w(*a, **k):\n        _check()\n        return f(*a, **k)\n    return w\n"
+    "def _check():\n    if not g.user:\n        return redirect(url_for('login'))\n"
+    "def loop_guard(f):\n    return loop_guard(f)\n"
+)
+
+def test_classify(tmp_path):
+    p = _p(tmp_path, {"g.py": GUARDS, "v.py": "from g import *\nfrom ext import custom_auth, cached\n"})
+    v = lambda n: A.classify_guard(p, "v", n, KNOWN).verdict
+    assert v("require_admin") == "protects"
+    assert v("needs_token") == "protects"          # verifier call counts as deny
+    assert v("via_helper") == "protects"           # deny found in a callee
+    assert v("auth_logged") == "never"             # auth-named, resolved, no deny
+    assert v("log_calls") == "not_guard"           # resolved, not auth-named, no deny
+    assert v("custom_auth") == "unknown"           # unresolved, auth-named
+    assert v("cached") == "not_guard"              # unresolved, NON_AUTH
+    assert v("login_required") == "protects"       # unresolved, known library name
+    assert v("loop_guard") == "not_guard"          # recursion terminates
+
+def test_project_definition_beats_known_name(tmp_path):
+    p = _p(tmp_path, {"d.py": "def login_required(f):\n    return f\n"})
+    assert A.classify_guard(p, "d", "login_required", KNOWN).verdict == "never"
+
+def test_rebound_known_name_is_not_trusted(tmp_path):
+    p = _p(tmp_path, {"d.py": "login_required = make_guard()\n"})
+    assert A.classify_guard(p, "d", "login_required", KNOWN).verdict == "unknown"
+
+def test_public_marker_is_not_a_guard(tmp_path):
+    p = _p(tmp_path, {"d.py": "x = 1\n"})
+    assert A.classify_guard(p, "d", "public", KNOWN).verdict == "not_guard"
+
+def test_permission_class_and_status_denials(tmp_path):
+    p = _p(tmp_path, {"d.py": (
+        "class Deny:\n    def has_permission(self, request, view):\n        return request.user.ok\n"
+        "class Allow:\n    def has_permission(self, request, view):\n        return True\n"
+        "def resp(f):\n    def w():\n        return {}, 401\n    return w\n"
+    )})
+    v = lambda n: A.classify_guard(p, "d", n, KNOWN).verdict
+    assert v("Deny") == "protects"
+    assert v("Allow") == "not_guard"
+    assert v("resp") == "protects"
+
+def test_is_auth_named():
+    assert A.is_auth_named("maybe_user")
+    assert A.is_auth_named("get_current_user")
+    assert not A.is_auth_named("list_users_page")
+
+def test_decide_precedence():
+    prot, unk, nev = A.Guard("a", "protects"), A.Guard("b", "unknown"), A.Guard("c", "never")
+    assert A.decide([unk, prot], []).state == A.PROTECTED
+    assert A.decide([unk], []).state == A.UNKNOWN and A.decide([unk], []).unresolved == "b"
+    assert A.decide([nev], []).state == A.UNPROTECTED
+    assert A.decide([], [("protects", "before_request x")]).source == "before_request x"
+    assert A.decide([], [("unknown", "middleware M")]).state == A.UNKNOWN
+
+def test_findings(tmp_path):
+    r_unp = Route("/a", ["POST"], "a", "v.py", 1)
+    r_unk = Route("/b", ["GET"], "b", "v.py", 2)
+    r_pub = Route("/c", ["GET"], "c", "v.py", 3, explicit_access="PermitAll")
+    A.apply(r_unp, A.AuthResult(A.UNPROTECTED))
+    A.apply(r_unk, A.AuthResult(A.UNKNOWN, unresolved="custom_auth"))
+    A.apply(r_pub, A.AuthResult(A.UNPROTECTED))
+    fs = A.missing_auth_findings([r_unp, r_unk, r_pub])
+    assert [(f.route.path, f.severity, f.confidence) for f in fs] == [("/a", "medium", None), ("/b", "low", "REVIEW")]
+    assert "custom_auth" in fs[1].description
+    assert r_unk.meta["auth_state"] == "unknown"
+
+def test_apply_sets_decorators_and_source():
+    r = Route("/a", ["GET"], "a", "v.py", 1)
+    A.apply(r, A.decide([A.Guard("x", "protects"), A.Guard("y", "never")], []))
+    assert r.auth_decorators == ["x"]
+    assert r.meta["auth_state"] == "protected" and r.meta["auth_source"] == "@x"
+    assert "auth_unresolved" not in r.meta
+
+def test_never_denies_finding(tmp_path):
+    p = _p(tmp_path, {"g.py": GUARDS})
+    g = A.classify_guard(p, "g", "auth_logged", KNOWN)
+    fs = A.never_denies_findings([g, g], p)
+    assert [(f.check_id, f.file, f.severity) for f in fs] == [("PY-AUTHZ-004", "g.py", "high")]
