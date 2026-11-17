@@ -77,3 +77,52 @@ def test_unrecognised_router_is_reported(tmp_path):
 def test_recognised_router_not_reported(tmp_path):
     _w(tmp_path, "a.go", 'package a\nimport "github.com/gin-gonic/gin"\nfunc f(r *gin.Engine) { r.GET("/", h) }\n')
     assert unrecognised_routers(tmp_path) == []
+
+
+def test_target_under_build_and_target_dirs_is_detected(tmp_path):
+    root = tmp_path / "build" / "target" / "proj"
+    _w(root, "main.go", 'package main\nimport "github.com/gin-gonic/gin"\n')
+    assert detect_language(root)
+    assert detect_frameworks(root) == ["gin"]
+
+
+def test_package_dir_named_build_is_scanned(tmp_path):
+    _w(tmp_path, "internal/build/a.go", 'package build\nimport "github.com/go-chi/chi/v5"\n')
+    assert detect_frameworks(tmp_path) == ["chi"]
+
+
+def test_go_mod_under_node_modules_ignored(tmp_path):
+    _w(tmp_path, "node_modules/x/go.mod", "module v\nrequire github.com/gin-gonic/gin v1\n")
+    _w(tmp_path, ".hidden/go.mod", "module v\nrequire github.com/gin-gonic/gin v1\n")
+    assert detect_frameworks(tmp_path) == []
+
+
+@pytest.mark.parametrize("mod,fw", [
+    ("github.com/labstack/echo v3.3.10+incompatible", "echo"),
+    ("github.com/labstack/echo/v3 v3.3.10", "echo"),
+    ("github.com/gofiber/fiber v1.14.6", "fiber"),
+    ("github.com/gofiber/fiber/v2 v2.52.5", "fiber"),
+])
+def test_legacy_unversioned_paths(tmp_path, mod, fw):
+    _w(tmp_path, "go.mod", f"module x\nrequire {mod}\n")
+    assert detect_frameworks(tmp_path) == [fw]
+
+
+def test_slash_star_in_string_does_not_hide_calls(tmp_path):
+    _w(tmp_path, "a.go", 'package a\nimport "net/http"\nfunc f() {\n\tp := "/static/*"\n\thttp.HandleFunc(p, nil)\n}\n// end */\n')
+    assert detect_frameworks(tmp_path) == ["net_http"]
+
+
+def test_line_comment_with_block_opener_before_imports(tmp_path):
+    _w(tmp_path, "a.go", 'package a\n// see /*\nimport (\n\t"github.com/labstack/echo/v4"\n)\n')
+    assert detect_frameworks(tmp_path) == ["echo"]
+
+
+def test_commented_import_not_counted(tmp_path):
+    _w(tmp_path, "a.go", 'package a\n/* import "github.com/gin-gonic/gin" */\n')
+    assert detect_frameworks(tmp_path) == []
+
+
+def test_dot_import_net_http_bare_call(tmp_path):
+    _w(tmp_path, "a.go", 'package a\nimport . "net/http"\nfunc f() { HandleFunc("/", nil) }\n')
+    assert detect_frameworks(tmp_path) == ["net_http"]
