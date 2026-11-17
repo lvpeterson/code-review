@@ -1,0 +1,54 @@
+# TS-IR schema, version 1
+
+Both frontends (the TypeScript-compiler helper and the tree-sitter fallback) must emit exactly this.
+
+```
+Response  {"schema": 1, "files": [File], "failed": [{"file": rel, "reason": str}], "not_done": [rel], "approx": bool}
+File      {"path": rel, "lang": "js"|"jsx"|"ts"|"tsx", "approx": bool,
+           "imports": [Import], "exports": [Export], "functions": [Function], "classes": [Class],
+           "top": fid}                                  -- fid of the synthetic module-body function
+Import    {"spec": str, "resolved": rel|null, "line": n,
+           "names": [{"imported": "default"|"*"|name, "local": name}]}   -- require() is an Import too
+Export    {"name": "default"|name, "sym": Sym|null, "line": n}            -- module.exports = x is "default"
+Function  {"id": fid, "name": str|null, "line": n, "end_line": n, "async": bool,
+           "params": [Param], "decorators": [Decorator], "body": [Stmt], "class": str|null}
+Param     {"name": str|null, "pattern": Expr|null, "type": str|null, "decorators": [Decorator]}
+Class     {"name": str|null, "sym": Sym|null, "line": n, "end_line": n, "extends": Expr|null,
+           "decorators": [Decorator], "methods": [fid], "fields": [{"name": str, "init": Expr|null, "decorators": [Decorator]}]}
+Decorator {"callee": Expr, "args": [Expr], "line": n}
+Stmt      var    {"k":"var","line","name":str|null,"pattern":Expr|null,"init":Expr|null,"sym":Sym|null}
+          assign {"k":"assign","line","target":Expr,"value":Expr,"op":"="|"+="|...}
+          expr   {"k":"expr","line","e":Expr}
+          return {"k":"return","line","e":Expr|null}
+          throw  {"k":"throw","line","e":Expr}
+          if     {"k":"if","line","cond":Expr,"then":[Stmt],"else":[Stmt]}
+          loop   {"k":"loop","line","head":[Expr],"body":[Stmt]}
+          switch {"k":"switch","line","e":Expr,"cases":[{"test":Expr|null,"body":[Stmt]}]}
+          try    {"k":"try","line","body":[Stmt],"param":str|null,"catch":[Stmt]|null,"finally":[Stmt]|null}
+          block  {"k":"block","line","body":[Stmt]}
+Expr      name   {"k":"name","line","id":str,"sym":Sym|null,"type":str|null}
+          member {"k":"member","line","obj":Expr,"prop":str|null,"computed":Expr|null,"type":str|null,"optional":bool}
+          call   {"k":"call","line","callee":Expr,"args":[Expr],"sym":Sym|null,"type":str|null}
+          new    {"k":"new","line","callee":Expr,"args":[Expr],"sym":Sym|null}
+          str    {"k":"str","line","v":str}
+          tpl    {"k":"tpl","line","parts":[str|Expr],"tag":Expr|null}
+          num | bool | null | regex  {"k":..., "line", "v": ...}
+          obj    {"k":"obj","line","props":[{"key":str|null,"computed":Expr|null,"value":Expr,"spread":bool}]}
+          arr    {"k":"arr","line","items":[Expr]}            -- spread items are {"k":"spread","e":Expr}
+          func   {"k":"func","line","ref":fid}                 -- arrow/function/method literal; body is in File.functions
+          class  {"k":"class","line","ref":str}                -- class expression; index into File.classes by name or "<anon>@line"
+          bin    {"k":"bin","line","op":str,"l":Expr,"r":Expr}  -- includes && || ?? and comparison operators
+          unary  {"k":"unary","line","op":str,"e":Expr}
+          cond   {"k":"cond","line","test":Expr,"then":Expr,"else":Expr}
+          assignx{"k":"assignx","line","target":Expr,"value":Expr}   -- assignment used as an expression
+          await  {"k":"await","line","e":Expr}
+          spread {"k":"spread","line","e":Expr}
+          seq    {"k":"seq","line","items":[Expr]}
+          unknown{"k":"unknown","line","text":str}             -- anything not lowered; text capped at 200 chars
+Sym       "<rel>#<name>@<line>"   first-party declaration (a variable, function, class, or parameter)
+          "npm:<spec>#<export>"   import from a package, e.g. "npm:express#default", "npm:express#Router",
+                                  "npm:hono/jwt#jwt"; <export> is "*" for a namespace import
+          null                    unresolved
+fid       "<rel>#f<n>"  numbered in source order per file; "<rel>#f0" is the module body
+
+Rules both frontends follow: `require('x')` and dynamic `import('x')` with a literal spec produce an `Import`; a destructured require (`const {Router} = require('express')`) produces names `Router -> Router`. Member access on an npm namespace keeps the namespace sym on the object (`express.Router` is `member(obj=name(sym="npm:express#default"), prop="Router")`). Declaration ids use the line of the declaring identifier.
