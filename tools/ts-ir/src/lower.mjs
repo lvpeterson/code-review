@@ -21,7 +21,7 @@ export function lowerFile(ts, S, entry, rel) {
   const isFnLike = (n) =>
     (n.kind === K.FunctionDeclaration || n.kind === K.FunctionExpression || n.kind === K.ArrowFunction ||
       n.kind === K.MethodDeclaration || n.kind === K.Constructor || n.kind === K.GetAccessor ||
-      n.kind === K.SetAccessor) && !!n.body;
+      n.kind === K.SetAccessor || n.kind === K.ClassStaticBlockDeclaration) && !!n.body;
 
   const propName = (nm) =>
     nm && (ts.isIdentifier(nm) || ts.isStringLiteralLike(nm) || ts.isNumericLiteral(nm) || ts.isPrivateIdentifier(nm))
@@ -289,6 +289,7 @@ export function lowerFile(ts, S, entry, rel) {
     });
 
   function inferredName(n) {
+    if (n.kind === K.ClassStaticBlockDeclaration) return "<static>";
     if (n.name && (ts.isIdentifier(n.name) || ts.isStringLiteral(n.name))) return n.name.text;
     if (n.name && n.kind !== K.FunctionExpression && n.kind !== K.ArrowFunction) return n.name.getText(sf);
     const p = n.parent;
@@ -306,7 +307,7 @@ export function lowerFile(ts, S, entry, rel) {
       params: [], decorators: decoratorsOf(n), body: [], class: className,
     };
     functions.push(fn);
-    for (const p of n.parameters) {
+    for (const p of n.parameters || []) {
       if (ts.isIdentifier(p.name) && p.name.text === "this") continue;
       fn.params.push({
         name: ts.isIdentifier(p.name) ? p.name.text : null,
@@ -334,8 +335,6 @@ export function lowerFile(ts, S, entry, rel) {
       if (isFnLike(m)) c.methods.push(lowerFunction(m, key));
       else if (ts.isPropertyDeclaration(m)) {
         c.fields.push({ name: m.name.getText(sf), init: m.initializer ? ex(m.initializer) : null, decorators: decoratorsOf(m) });
-      } else if (ts.isClassStaticBlockDeclaration(m)) {
-        c.fields.push({ name: "<static>", init: unk(m), decorators: [] });
       }
     }
     return key;
@@ -420,9 +419,20 @@ export function lowerFile(ts, S, entry, rel) {
       case K.InterfaceDeclaration: case K.TypeAliasDeclaration: case K.ImportDeclaration:
       case K.ImportEqualsDeclaration: case K.ExportDeclaration: case K.NotEmittedStatement:
         return []; // known to carry no runtime code
-      case K.ModuleDeclaration:
+      case K.ModuleDeclaration: {
         if (ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Ambient) return []; // `declare ...`
-        return [{ k: "expr", line: line(n), e: unk(n) }];
+        const b = n.body;
+        const inner = !b ? [] : ts.isModuleBlock(b) ? stmts(b.statements) : st(b); // `namespace A.B {}` nests
+        return [{ k: "block", line: line(n), body: inner }];
+      }
+      case K.EnumDeclaration:
+        if (ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Ambient) return [];
+        return [{
+          k: "block", line: line(n),
+          body: n.members.filter((m) => m.initializer).map((m) => ({ k: "expr", line: line(m), e: ex(m.initializer) })),
+        }];
+      case K.WithStatement:
+        return [{ k: "block", line: line(n), body: [{ k: "expr", line: line(n.expression), e: ex(n.expression) }, ...body(n.statement)] }];
       default: // namespace/enum bodies, `with`, ...: never dropped silently
         return [{ k: "expr", line: line(n), e: unk(n) }];
     }

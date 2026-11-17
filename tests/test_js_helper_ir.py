@@ -144,11 +144,27 @@ def test_constructs_without_schema_form_are_not_dropped(ts_helper, tmp_path):
     _, (files, failed, _nd) = _run(ts_helper, tmp_path, {"a.ts": src})
     assert not failed
     f = files["a.ts"]
-    import json as _j
-    top = _j.dumps(_top_stmts(f))
-    assert "exec(nsq)" in top and "enumcall()" in top
-    assert any(fl["name"] == "<static>" and "staticcall()" in fl["init"]["text"] for fl in f.classes[0].fields)
-    pat = f.function("a.ts#f1").params[0].pattern
+    top = json.dumps(_top_stmts(f))
+    assert "exec" in top and "enumcall" in top
+    static = next(fn for fn in f.functions if fn.name == "<static>")
+    assert static.id in f.classes[0].methods and static.class_ == "C"
+    assert any(c["callee"]["id"] == "staticcall" for c in ir.iter_calls(static))
+    pat = f.function("a.ts#f2").params[0].pattern
     assert pat["k"] == "assignx" and pat["value"]["k"] == "call" and pat["value"]["callee"]["id"] == "defparam"
     decl = next(s for s in _top_stmts(f) if s["k"] == "var" and s["pattern"])
     assert decl["pattern"]["props"][0]["value"]["value"]["callee"]["id"] == "destrcall"
+
+
+def test_long_bodies_keep_trailing_calls(ts_helper, tmp_path):
+    pad = "const padding_value = 1; " * 20  # > 300 chars
+    src = (
+        f"namespace N {{ {pad} exec(nsq); }}\n"
+        f"class C {{ static {{ {pad} exec(stq); }} }}\n"
+        f"const obj = {{}};\n"
+        f"with (obj) {{ {pad} exec(wq); }}\n"
+    )
+    _, (files, failed, _nd) = _run(ts_helper, tmp_path, {"a.ts": src})
+    assert not failed
+    f = files["a.ts"]
+    seen = {c["args"][0]["id"] for fn in f.functions for c in ir.iter_calls(fn) if c["callee"]["id"] == "exec"}
+    assert seen == {"nsq", "stq", "wq"}
