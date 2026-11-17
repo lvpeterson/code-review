@@ -1,0 +1,76 @@
+"""Framework and runtime versions read from Gemfile, Gemfile.lock,
+`.ruby-version` and `config/application.rb`. Every field is None when the
+project does not say; callers must treat None as unknown, never as old/new."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from core.fsutil import read_text_safe
+
+
+@dataclass
+class Versions:
+    rails: str | None = None
+    load_defaults: str | None = None
+    ruby: str | None = None
+    sinatra: str | None = None
+    grape: str | None = None
+
+
+_NUM = r"\d+(?:\.\d+)*"
+
+
+def _spec(lock: str, gem: str) -> str | None:
+    m = re.search(rf"^    {re.escape(gem)} \(({_NUM})[^)]*\)", lock, re.M)
+    return m.group(1) if m else None
+
+
+def _first_num(s: str) -> str | None:
+    m = re.search(_NUM, s)
+    return m.group(0) if m else None
+
+
+def read_versions(root: Path) -> Versions:
+    lock = read_text_safe(root / "Gemfile.lock")
+    gemfile = read_text_safe(root / "Gemfile")
+    v = Versions()
+    v.rails = _spec(lock, "rails") or _spec(lock, "railties")
+    if v.rails is None:
+        m = re.search(r"""^\s*gem\s+["']rails["']\s*(?:,\s*([^\n]*))?""", gemfile, re.M)
+        if m and m.group(1):
+            v.rails = _first_num(m.group(1))
+    v.sinatra = _spec(lock, "sinatra")
+    v.grape = _spec(lock, "grape")
+    m = re.search(rf"config\.load_defaults\s+({_NUM})", read_text_safe(root / "config" / "application.rb"))
+    v.load_defaults = m.group(1) if m else None
+
+    rv = read_text_safe(root / ".ruby-version").strip()
+    if rv:
+        v.ruby = _first_num(rv)
+    if v.ruby is None:
+        m = re.search(r"""^\s*ruby\s+["']([^"']+)["']""", gemfile, re.M)
+        if m:
+            v.ruby = _first_num(m.group(1))
+    if v.ruby is None:
+        m = re.search(rf"^RUBY VERSION\s*\n\s*ruby ({_NUM})", lock, re.M)
+        if m:
+            v.ruby = m.group(1)
+    return v
+
+
+def _tuple(s: str) -> tuple[int, ...] | None:
+    nums = re.match(_NUM, s.strip())
+    return tuple(int(x) for x in nums.group(0).split(".")) if nums else None
+
+
+def version_at_least(v: str | None, floor: str) -> bool | None:
+    """True/False when `v` is known, None when it is not."""
+    if v is None:
+        return None
+    a, b = _tuple(v), _tuple(floor)
+    if a is None or b is None:
+        return None
+    n = max(len(a), len(b))
+    return a + (0,) * (n - len(a)) >= b + (0,) * (n - len(b))
