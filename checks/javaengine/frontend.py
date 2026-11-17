@@ -170,6 +170,36 @@ def _type_names(node) -> list:
     return out
 
 
+def _lower_members(t: TypeDecl, members: list, src: bytes, path: str, package: str) -> None:
+    implicit = {"public", "static", "final"} if t.kind in ("interface", "annotation") else set()
+    for c in members:
+        if c.type in _TYPE_KINDS:
+            t.inner.append(_lower_type(c, src, path, package, t))
+        elif c.type in ("field_declaration", "constant_declaration"):
+            for f in _fields(c, src):
+                f.modifiers |= implicit
+                t.fields.append(f)
+        elif c.type == "enum_constant":
+            nm = c.child_by_field_name("name")
+            t.fields.append(Field(ts.text(nm, src), t.name, {"public", "static", "final"},
+                                  _modifiers(c, src)[1], None, ts.line(c)))
+            cb = c.child_by_field_name("body")
+            if cb is not None:
+                sub = TypeDecl(name=ts.text(nm, src), kind="class", package=package,
+                               qualified=f"{t.qualified}.{ts.text(nm, src)}",
+                               annotations=[], modifiers=set(), extends=[t.name],
+                               implements=[], fields=[], methods=[], inner=[], file=path,
+                               line=ts.line(c), end_line=ts.end_line(c), outer=t.qualified)
+                _lower_members(sub, list(cb.named_children), src, path, package)
+                t.inner.append(sub)
+        elif c.type in ("method_declaration", "constructor_declaration",
+                        "compact_constructor_declaration"):
+            nm = c.child_by_field_name("name")
+            if nm is None or not ts.text(nm, src).strip():
+                continue  # damaged member; covered by the file's error_regions
+            t.methods.append(_method(c, src))
+
+
 def _lower_type(node, src: bytes, path: str, package: str, outer: TypeDecl | None) -> TypeDecl:
     kind = _TYPE_KINDS[node.type]
     name = ts.text(node.child_by_field_name("name"), src)
@@ -197,14 +227,7 @@ def _lower_type(node, src: bytes, path: str, package: str, outer: TypeDecl | Non
                 members.extend(c.named_children)
             else:
                 members.append(c)
-        for c in members:
-            if c.type in _TYPE_KINDS:
-                t.inner.append(_lower_type(c, src, path, package, t))
-            elif c.type == "field_declaration":
-                t.fields.extend(_fields(c, src))
-            elif c.type in ("method_declaration", "constructor_declaration",
-                            "compact_constructor_declaration"):
-                t.methods.append(_method(c, src))
+        _lower_members(t, members, src, path, package)
     if kind == "record":
         declared = {m.name for m in t.methods if not m.is_constructor}
         for p in t.record_components:

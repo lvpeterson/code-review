@@ -73,3 +73,23 @@ class C<T> extends B<T> {
 def test_broken_source_reports_error_regions():
     f = lower_file("A.java", "class A { void m( { } \n")
     assert f.parsed and f.error_regions
+
+def test_interface_constants_are_fields():
+    f = lower_file("A.java", 'interface I { String KEY = "abc"; int X = 1; }')
+    t = f.types[0]
+    assert [x.name for x in t.fields] == ["KEY", "X"]
+    assert t.fields[0].init["v"] == "abc"
+    assert all(x.modifiers >= {"public", "static", "final"} for x in t.fields)
+
+def test_damaged_member_not_lowered():
+    f = lower_file("A.java", "class A { void ( ) {} }")
+    assert all(m.name for m in f.types[0].methods)
+    assert f.error_regions
+
+def test_enum_constants_and_bodies():
+    f = lower_file("A.java", "package p; enum E { A { void f(){} }, B; }")
+    t = f.types[0]
+    assert [x.name for x in t.fields] == ["A", "B"]
+    a = t.inner[0]
+    assert (a.name, a.kind, a.qualified, a.extends) == ("A", "class", "p.E.A", ["E"])
+    assert [m.name for m in a.methods] == ["f"]

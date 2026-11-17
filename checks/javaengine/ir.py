@@ -65,8 +65,6 @@ class TypeDecl:
     end_line: int
     outer: str | None = None
     record_components: list[Param] = field(default_factory=list)
-    # Lowered lambdas/anonymous classes (synthetic methods), appended by the frontend.
-    closures: list[Method] = field(default_factory=list)
 
 
 @dataclass
@@ -91,6 +89,5 @@ def iter_types(f: FileIR) -> Iterator[TypeDecl]:
 
 
 def iter_methods(t: TypeDecl) -> Iterator[Method]:
-    """Declared methods plus synthetic closures recorded on the type."""
+    """Declared methods plus synthetic closures (both live in `methods`)."""
     yield from t.methods
-    yield from t.closures
