@@ -1,4 +1,5 @@
-from checks.javaengine.frontend import lower_file
+from checks.javaengine import ts
+from checks.javaengine.frontend import lower_expr, lower_file
 
 
 def body_of(src, name="f"):
@@ -28,7 +29,8 @@ def test_text_block_switch_expression_and_pattern():
     # The text block spans lines 1-4, so the switch and the pattern sit on line 4.
     assert sw["line"] == 4
     assert m.body[2]["c"] == {"k": "instanceof", "e": {"k": "name", "id": "o", "line": 4},
-                              "type": "String", "bind": "str", "line": 4}
+                              "type": "String", "bind": "str", "binds": [["String", "str"]],
+                              "line": 4}
 
 
 def test_concat_try_catch_and_anonymous_class():
@@ -48,8 +50,10 @@ def test_method_reference_and_unknown_fallback():
     m, _ = body_of("void f() { list.forEach(this::handle); }")
     mref = m.body[0]["e"]["args"][0]
     assert mref == {"k": "mref", "obj": {"k": "this", "line": 1}, "type": None, "name": "handle", "line": 1}
-    m, _ = body_of("void f() { assert x : 1; }")
-    assert m.body[0]["k"] == "unknown" and "assert" in m.body[0]["text"]
+    src = b"class A { void f() { int[] a; } }"
+    blk = ts.parse(src).root_node.named_children[0]
+    assert lower_expr(blk, src) == {"k": "unknown", "line": 1, "text": src.decode()}
+    assert lower_expr(None, src)["k"] == "unknown"
 
 
 def test_switch_cases_guards_and_old_style_groups():
@@ -141,3 +145,63 @@ def test_text_block_escapes_and_indent():
 def test_damaged_body_never_raises():
     f = lower_file("A.java", "class A { void f() { int x = ; foo(( ; } }")
     assert f.types[0].methods[0].body is not None
+
+
+def test_initializer_blocks_become_synthetic_methods():
+    f = lower_file("A.java", "class A { static { run(x -> 1); } static { b(); } { init(); } "
+                             "Object o = new Object() { { in(); } }; }")
+    t = f.types[0]
+    syn = [m for m in t.methods if m.synthetic == "init"]
+    assert [m.name for m in syn] == ["<clinit>", "<clinit>", "<init>"]
+    assert syn[0].modifiers == {"static"} and syn[2].modifiers == set()
+    assert syn[2].body[0]["e"]["name"] == "init"
+    assert any(m.synthetic == "lambda" for m in t.methods)
+    assert [m.name for m in t.inner[0].methods] == ["<init>"]
+
+
+def test_enum_constant_arguments_are_lowered():
+    f = lower_file("A.java", "enum E { X(foo(a -> 1)), Y; E(Object o) {} }")
+    t = f.types[0]
+    x = next(fl for fl in t.fields if fl.name == "X")
+    y = next(fl for fl in t.fields if fl.name == "Y")
+    assert x.init["k"] == "new" and x.init["type"] == "E" and x.init["args"][0]["name"] == "foo"
+    assert y.init is None
+    assert any(m.synthetic == "lambda" for m in t.methods)
+
+
+def test_record_pattern_bindings():
+    m, _ = body_of("void f(Object o) { if (o instanceof Point(int x, Line(var a, String b)) && x > 0) { } "
+                   "if (o instanceof String) { } "
+                   "switch (o) { case Point(int p, int q) -> g(); default -> h(); } }")
+    pat = m.body[0]["c"]["l"]
+    assert pat["binds"] == [["int", "x"], ["var", "a"], ["String", "b"]] and pat["bind"] is None
+    assert m.body[1]["c"]["binds"] == []
+    assert m.body[2]["cases"][0]["labels"][0]["binds"] == [["int", "p"], ["int", "q"]]
+
+
+def test_long_concatenation_lowers_fully():
+    n = 1000
+    expr = " + ".join(f"t{i}" for i in range(n))
+    m, _ = body_of(f"String f() {{ return {expr}; }}")
+    node, depth = m.body[0]["e"], 0
+    right = node["r"]["id"]
+    while node["k"] == "bin":
+        assert node["r"]["k"] == "name"
+        node, depth = node["l"], depth + 1
+    assert depth == n - 1 and node == {"k": "name", "id": "t0", "line": 1} and right == f"t{n - 1}"
+
+
+def test_assert_outer_new_and_constructor_invocations():
+    f = lower_file("A.java", "class A { A(Outer outer) { outer.super(2); } "
+                             "void f() { assert x > 0 : \"m\"; assert y; o.new Inner(1); new Foo(x)::bar; } }")
+    t = f.types[0]
+    ctor = next(m for m in t.methods if m.is_constructor)
+    call = ctor.body[0]["e"]
+    assert call["name"] == "super" and call["obj"]["id"] == "outer" and call["args"][0]["v"] == 2
+    body = next(m for m in t.methods if m.name == "f").body
+    assert body[0]["k"] == "assert" and body[0]["c"]["k"] == "bin" and body[0]["msg"]["v"] == "m"
+    assert body[1]["msg"] is None
+    assert body[2]["e"]["outer"]["id"] == "o" and body[2]["e"]["type"] == "Inner"
+    assert body[3]["e"]["obj"]["k"] == "new" and body[3]["e"]["type"] is None
+    m, _ = body_of("void f() { new Foo(); }")
+    assert m.body[0]["e"]["outer"] is None

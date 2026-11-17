@@ -32,6 +32,8 @@ class _Ctx:
 
 
 _OCTAL = "01234567"
+_TYPE_NODES = ("type_identifier", "scoped_type_identifier", "generic_type", "array_type",
+               "integral_type", "floating_point_type", "boolean_type", "void_type")
 
 
 def _unescape(s: str) -> str:
@@ -112,6 +114,22 @@ def _args(node, src: bytes, ctx) -> list[dict]:
     return [lower_expr(c, src, ctx) for c in _kids(node)] if node is not None else []
 
 
+def _binds(node, src: bytes) -> list[list[str]]:
+    """[type, name] for every variable a pattern binds, flattened over nested record patterns."""
+    kids = [c for c in _kids(node) if c.type != "modifiers"]
+    if node.type == "record_pattern":
+        out: list[list[str]] = []
+        for body in kids[1:]:
+            for comp in _kids(body):
+                out += _binds(comp, src)
+        return out
+    if node.type in ("type_pattern", "record_pattern_component") and len(kids) > 1:
+        if kids[0].type == "record_pattern":
+            return _binds(kids[0], src)
+        return [[ts.text(kids[0], src), ts.text(kids[-1], src)]]
+    return []
+
+
 def _pattern(node, src: bytes) -> dict:
     """A type or record pattern as an `instanceof` with no subject (switch labels)."""
     kids = [c for c in _kids(node) if c.type != "modifiers"]
@@ -119,7 +137,7 @@ def _pattern(node, src: bytes) -> dict:
     if node.type != "record_pattern" and len(kids) > 1:
         bind = ts.text(kids[-1], src)
     return {"k": "instanceof", "e": None, "type": ts.text(kids[0], src), "bind": bind,
-            "line": ts.line(node)}
+            "binds": _binds(node, src), "line": ts.line(node)}
 
 
 def _lambda(node, src: bytes, ctx, ln: int) -> dict:
@@ -171,8 +189,10 @@ def _new(node, src: bytes, ctx, ln: int) -> dict:
     anon = None
     if cb is not None:
         anon = _anon_class(cb, src, ctx, _simple_type(tn, src) if tn is not None else "")
+    first = node.children[0]
+    outer = lower_expr(first, src, ctx) if first.type != "new" else None
     return {"k": "new", "type": ttext, "args": _args(node.child_by_field_name("arguments"), src, ctx),
-            "anon": anon, "line": ln}
+            "anon": anon, "outer": outer, "line": ln}
 
 
 def _newarray(node, src: bytes, ctx, ln: int) -> dict:
@@ -189,11 +209,10 @@ def _mref(node, src: bytes, ctx, ln: int) -> dict:
     name = ts.text(node.children[-1], src)
     # An identifier or field chain may be a variable or a type: keep it as an expression and
     # let name resolution decide. Syntactic type forms go to `type`.
-    if first.type in ("identifier", "field_access", "this", "super", "method_invocation",
-                      "parenthesized_expression", "string_literal", "array_access"):
-        return {"k": "mref", "obj": lower_expr(first, src, ctx), "type": None, "name": name,
-                "line": ln}
-    return {"k": "mref", "obj": None, "type": ts.text(first, src), "name": name, "line": ln}
+    if first.type in _TYPE_NODES:
+        return {"k": "mref", "obj": None, "type": ts.text(first, src), "name": name, "line": ln}
+    return {"k": "mref", "obj": lower_expr(first, src, ctx), "type": None, "name": name,
+            "line": ln}
 
 
 def _instanceof(node, src: bytes, ctx, ln: int) -> dict:
@@ -201,10 +220,13 @@ def _instanceof(node, src: bytes, ctx, ln: int) -> dict:
     pat = node.child_by_field_name("pattern")
     if pat is not None:
         p = _pattern(pat, src)
-        return {"k": "instanceof", "e": e, "type": p["type"], "bind": p["bind"], "line": ln}
+        return {"k": "instanceof", "e": e, "type": p["type"], "bind": p["bind"],
+                "binds": p["binds"], "line": ln}
     nm = node.child_by_field_name("name")
-    return {"k": "instanceof", "e": e, "type": ts.text(node.child_by_field_name("right"), src),
-            "bind": ts.text(nm, src) if nm is not None else None, "line": ln}
+    ttype = ts.text(node.child_by_field_name("right"), src)
+    bind = ts.text(nm, src) if nm is not None else None
+    return {"k": "instanceof", "e": e, "type": ttype, "bind": bind,
+            "binds": [[ttype, bind]] if bind else [], "line": ln}
 
 
 def _switch(node, src: bytes, ctx, ln: int) -> dict:
@@ -294,9 +316,15 @@ def _lower_expr(node, src: bytes, ctx) -> dict:
     if t == "array_creation_expression":
         return _newarray(node, src, ctx, ln)
     if t == "binary_expression":
-        return {"k": "bin", "op": ts.text(node.child_by_field_name("operator"), src),
-                "l": lower_expr(node.child_by_field_name("left"), src, ctx),
-                "r": lower_expr(node.child_by_field_name("right"), src, ctx), "line": ln}
+        # Walk the left spine iteratively: long concatenations would exhaust the stack.
+        chain = [node]
+        while chain[-1].child_by_field_name("left") is not None                 and chain[-1].child_by_field_name("left").type == "binary_expression":
+            chain.append(chain[-1].child_by_field_name("left"))
+        acc = lower_expr(chain[-1].child_by_field_name("left"), src, ctx)
+        for n in reversed(chain):
+            acc = {"k": "bin", "op": ts.text(n.child_by_field_name("operator"), src), "l": acc,
+                   "r": lower_expr(n.child_by_field_name("right"), src, ctx), "line": ts.line(n)}
+        return acc
     if t == "unary_expression":
         return {"k": "unary", "op": ts.text(node.child_by_field_name("operator"), src),
                 "e": lower_expr(node.child_by_field_name("operand"), src, ctx), "line": ln}
@@ -412,9 +440,14 @@ def _stmt(node, src: bytes, ctx) -> list[dict]:
         return _local(node, src, ctx)
     if t == "expression_statement":
         return [{"k": "expr", "e": _first_expr(node, src, ctx) or _unknown(node, src), "line": ln}]
+    if t == "assert_statement":
+        ek = _kids(node)
+        return [{"k": "assert", "c": lower_expr(ek[0], src, ctx) if ek else _unknown(node, src),
+                 "msg": lower_expr(ek[1], src, ctx) if len(ek) > 1 else None, "line": ln}]
     if t == "explicit_constructor_invocation":
         name = ts.text(node.child_by_field_name("constructor"), src)
-        call = {"k": "call", "obj": None, "name": name,
+        o = node.child_by_field_name("object")
+        call = {"k": "call", "obj": lower_expr(o, src, ctx) if o is not None else None, "name": name,
                 "args": _args(node.child_by_field_name("arguments"), src, ctx), "line": ln}
         return [{"k": "expr", "e": call, "line": ln}]
     if t == "return_statement":
@@ -578,10 +611,24 @@ def _lower_members(t: TypeDecl, members: list, src: bytes, path: str, package: s
             for f in _fields(c, src, ctx):
                 f.modifiers |= implicit
                 t.fields.append(f)
+        elif c.type in ("static_initializer", "block"):
+            static = c.type == "static_initializer"
+            blk = next((x for x in c.named_children if x.type == "block"), None) if static else c
+            t.methods.append(Method(
+                name="<clinit>" if static else "<init>", params=[], return_type=None,
+                annotations=[], modifiers={"static"} if static else set(),
+                body=lower_block(blk, src, ctx) if blk is not None else [],
+                line=ts.line(c), start_line=ts.line(c), end_line=ts.end_line(c),
+                synthetic="init"))
         elif c.type == "enum_constant":
             nm = c.child_by_field_name("name")
+            cargs = c.child_by_field_name("arguments")
+            cinit = None
+            if cargs is not None:
+                cinit = {"k": "new", "type": t.name, "args": _args(cargs, src, ctx), "anon": None,
+                         "line": ts.line(c)}
             t.fields.append(Field(ts.text(nm, src), t.name, {"public", "static", "final"},
-                                  _modifiers(c, src)[1], None, ts.line(c)))
+                                  _modifiers(c, src)[1], cinit, ts.line(c)))
             cb = c.child_by_field_name("body")
             if cb is not None:
                 sub = TypeDecl(name=ts.text(nm, src), kind="class", package=package,
