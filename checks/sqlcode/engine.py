@@ -1,0 +1,318 @@
+"""SQL rule engine -- dialect-neutral. Regex rules run over comment/string
+masked text; the masking, enclosing-unit extraction and ||-chain analysis are
+supplied by a DialectProfile (see dialect.py), so another dialect only has to
+provide its own profile and rule list.
+
+Run by `languages/sql/plsql_analyzer.py`, which converts each SqlHit
+into a core.models.Finding. The rule sets live next to this file
+(plsql_rules.py today).
+"""
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable
+
+@dataclass
+class Rule:
+    id: str
+    category: str
+    severity: str          # HIGH | MEDIUM | LOW
+    description: str
+    pattern: str
+    note: str = ""
+    # .txt only counts once looks_like_sql() says so -- see files.iter_sql_files.
+    file_exts: tuple = (".sql", ".pls", ".pkb", ".pks", ".pck", ".fnc", ".prc", ".trg", ".typ", ".txt")
+    # If block_suppress is set the finding is dropped when the pattern matches
+    # anywhere in the extracted enclosing program-unit body.
+    block_suppress: str | None = None
+    # If block_require is set the finding is dropped when the pattern does NOT
+    # match anywhere in the enclosing body.
+    block_require: str | None = None
+    # Human-readable reason shown when a finding survives block checking.
+    block_note: str | None = None
+    # CONFIRM → block analysis is confident enough to call it real
+    # REVIEW  → manual verification still needed
+    confidence: str = "CONFIRM"
+    # When True the initial per-line pattern match runs against the
+    # comment-only-masked text (string literal contents are visible). Use this
+    # only for rules whose pattern must see inside a string value, e.g.
+    # CRED-1 which matches password := 'literal'. For all other rules leave
+    # False so that keywords appearing inside a string literal (e.g.
+    # 'EXECUTE IMMEDIATE ...' inside a log message) cannot cause false
+    # positives. Block-check suppression patterns always run on comment-masked
+    # text regardless of this flag.
+    match_in_strings: bool = False
+    # When True: if the ||-joined operand chain (spanning wrapped lines) is built
+    # entirely from string/numeric literals the finding is suppressed -- literal-only
+    # concatenation inside EXECUTE IMMEDIATE is not injectable.
+    literal_concat_suppress: bool = False
+    # For literal_concat_suppress rules: sub-pattern that locates the point inside
+    # the match where the || operand chain actually starts. When None the chain
+    # starts at the first single-quote in the match span.
+    chain_anchor_pattern: str | None = None
+    # What block_suppress / block_require are checked against:
+    #   "unit"    → the whole enclosing PROCEDURE/FUNCTION/TRIGGER/PACKAGE BODY
+    #   "handler" → only the exception handler starting at the matched line,
+    #               up to the next sibling WHEN ... THEN or the closing END
+    block_scope: str = "unit"
+    # Name of a function in POST_CHECKS that gets the match plus the whole
+    # file (both masked views) and decides whether the finding is kept. For
+    # rules a per-line regex can't express on its own: following a variable
+    # back to its assignment, splitting a call's argument into || operands,
+    # reading a unit header that wraps onto several lines. When it keeps the
+    # finding, block_note is attached as the explanation.
+    post_check: str | None = None
+
+
+SEV_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+
+
+@dataclass
+class SqlHit:
+    rule:       Rule
+    file:       str
+    line_no:    int
+    line:       str
+    confidence: str = "CONFIRM"
+    block_note: str | None = None
+    # Other rule IDs that fired on this same line and were folded into this
+    # hit by dedup(). Lives on the hit, never on the shared Rule object.
+    also_matched: list[str] = field(default_factory=list)
+
+    @property
+    def title(self) -> str:
+        if not self.also_matched:
+            return self.rule.description
+        return f"{self.rule.description}  [also matched: {', '.join(self.also_matched)}]"
+
+
+@dataclass
+class ProjectFacts:
+    """Cross-file facts a post-check may consult. Empty for now."""
+    values: dict[str, set[str]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DialectProfile:
+    name: str
+    # (lines, mask_strings) -> (masked lines, unterminated)
+    mask: Callable[[list[str], bool], tuple[list[str], bool]]
+    # (masked_lines, match_line_idx) -> (first, last, ok)
+    block_bounds: Callable[[list[str], int], tuple[int, int, bool]]
+    # (masked_lines, text_lines, match_line_idx) -> (text, ok)
+    handler_block: Callable[[list[str], list[str], int], tuple[str, bool]]
+    # (text, start_idx) -> True when a non-literal operand is in the chain
+    chain_contains_variable: Callable[[str, int], bool]
+    concat_op: str
+
+
+@dataclass
+class ScanOutcome:
+    hits: list[SqlHit]
+    degraded_files: list[str]
+
+
+def find_chain_start_col(rule: Rule, match: re.Match) -> int:
+    """
+    Column (within the matched line) where the || operand chain starts.
+    If chain_anchor_pattern is set we start right after that anchor match;
+    otherwise we start at the first single-quote in the match span (the
+    opening of the first string literal in the SQL text being built).
+    """
+    span = match.group()
+    if rule.chain_anchor_pattern:
+        anchor = re.search(rule.chain_anchor_pattern, span)
+        if anchor:
+            return match.start() + anchor.end()
+        return match.start()
+    q = re.search(r"'", span)
+    return match.start() + (q.start() if q else 0)
+
+
+# -- Post checks (Rule.post_check) ---------------------------------------------
+@dataclass
+class FileView:
+    """Both masked views of one file, per-line and joined. Masking is
+    length-preserving, so a single offset indexes into either joined string,
+    and fully_masked keeps literal quotes (see dialect.py), so walking it
+    sees exactly where each literal starts and ends while comment_masked
+    supplies the actual operand text."""
+    fully_masked:   list[str]
+    comment_masked: list[str]
+    joined_fm:      str
+    joined_cm:      str
+    offsets:        list[int]   # offsets[i] = start of line i in either joined string
+    dialect:        DialectProfile
+    degraded:       bool = False
+
+
+# name -> fn(match, line_idx, view, facts) -> bool. Filled by the rule modules.
+POST_CHECKS: dict[str, Callable[[re.Match, int, FileView, ProjectFacts], bool]] = {}
+
+
+# -- Block check ---------------------------------------------------------------
+def apply_block_check(
+    rule:     Rule,
+    view:     "FileView",
+    line_idx: int,
+) -> tuple[bool, str | None]:
+    """
+    Returns (keep_finding, block_note).
+    keep_finding=False means the check determined it is a false positive.
+    """
+    if rule.block_suppress is None and rule.block_require is None:
+        return True, None
+
+    if rule.block_scope == "handler":
+        block, _ok = view.dialect.handler_block(
+            view.fully_masked, view.comment_masked, line_idx)
+    else:
+        first, last, _ok = view.dialect.block_bounds(view.fully_masked, line_idx)
+        # The text comes from comment-only masked lines so real string-literal
+        # arguments (e.g. the 'EXCEPTION' keyword in a RAISE_APPLICATION_ERROR
+        # call) remain visible to block_suppress / block_require patterns.
+        block = "\n".join(view.comment_masked[first:last + 1])
+
+    if rule.block_require and not re.search(rule.block_require, block):
+        return False, None   # required pattern absent -> suppress
+
+    if rule.block_suppress and re.search(rule.block_suppress, block):
+        return False, None   # suppression pattern present -> false positive
+
+    return True, rule.block_note
+
+
+# ── Deduplication ─────────────────────────────────────────────────────────────
+def dedup(findings: list[SqlHit]) -> list[SqlHit]:
+    """
+    When multiple rules fire on the exact same (file, line), keep only the
+    highest-severity one and record the extra rule IDs on that hit's
+    also_matched (shown via SqlHit.title). Never mutates the shared Rule --
+    appending to rule.description here used to leak "[also matched: ...]"
+    into every later hit of that rule and into the SARIF rule descriptors.
+    """
+    grouped: dict[tuple, list[SqlHit]] = defaultdict(list)
+    for f in findings:
+        grouped[(f.file, f.line_no)].append(f)
+
+    result = []
+    for _, group in grouped.items():
+        group.sort(key=lambda f: SEV_ORDER[f.rule.severity])
+        primary = group[0]
+        primary.also_matched = [g.rule.id for g in group[1:]]
+        result.append(primary)
+    return result
+
+
+# -- Scanner -------------------------------------------------------------------
+def scan_file(
+    path:    Path,
+    rules:   list[Rule],
+    dialect: DialectProfile,
+    facts:   ProjectFacts,
+) -> tuple[list[SqlHit], bool]:
+    """Returns (hits, degraded). `degraded` is not computed yet (always False)."""
+    findings: list[SqlHit] = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return findings, False
+
+    lines = text.splitlines()
+
+    # comment-only masked: rules fire against this (string contents preserved)
+    comment_masked, _cm_unterminated = dialect.mask(lines, False)
+    # fully masked: used for BEGIN/END depth counting only
+    fully_masked, _fm_unterminated = dialect.mask(lines, True)
+
+    # Single joined string for cross-line || chain analysis.
+    # Always built from comment_masked (strings visible) so the chain walker
+    # can identify string-literal operands correctly, even when the trigger
+    # pattern ran against fully_masked. Masking is length-preserving so
+    # per-line column offsets are valid for both masked views.
+    cm_offsets: list[int] = []
+    _off = 0
+    for cml in comment_masked:
+        cm_offsets.append(_off)
+        _off += len(cml) + 1
+    joined_cm = "\n".join(comment_masked)
+    view = FileView(
+        fully_masked=fully_masked,
+        comment_masked=comment_masked,
+        joined_fm="\n".join(fully_masked),
+        joined_cm=joined_cm,
+        offsets=cm_offsets,
+        dialect=dialect,
+    )
+
+    for rule in rules:
+        if not any(str(path).lower().endswith(ext) for ext in rule.file_exts):
+            continue
+
+        for i, raw_line in enumerate(lines, 1):
+            # Which masked view to trigger against:
+            #   comment_masked (strings visible) -- when the rule needs to see
+            #     string literal content (CRED-1 etc.) OR when it has
+            #     literal_concat_suppress (chain anchor must land on the first
+            #     quote, not on blanked-out space where the string was).
+            #   fully_masked (strings blanked) -- for all other rules, so that
+            #     keywords that happen to appear inside a string literal (e.g.
+            #     'EXECUTE IMMEDIATE...' in a log message) can't false-positive.
+            use_cm = rule.match_in_strings or rule.literal_concat_suppress
+            check_line = (comment_masked if use_cm else fully_masked)[i - 1]
+            if not check_line.strip():
+                continue
+
+            match = re.search(rule.pattern, check_line, re.IGNORECASE)
+            if not match:
+                continue
+
+            # Literal-only || chain → safe, suppress.
+            # The chain walker must always run against comment-masked text
+            # (strings visible) so it can identify 'literal' operands even
+            # when the trigger pattern matched against fully-masked text.
+            # Positions are compatible because masking is length-preserving.
+            if rule.literal_concat_suppress:
+                col         = find_chain_start_col(rule, match)
+                chain_start = cm_offsets[i - 1] + col
+                if not dialect.chain_contains_variable(joined_cm, chain_start):
+                    continue
+
+            if rule.post_check and not POST_CHECKS[rule.post_check](match, i - 1, view, facts):
+                continue
+
+            keep, block_note = apply_block_check(rule, view, i - 1)
+            if not keep:
+                continue
+            if rule.post_check:
+                block_note = block_note or rule.block_note
+
+            findings.append(SqlHit(
+                rule=rule,
+                file=str(path),
+                line_no=i,
+                line=raw_line.rstrip(),
+                confidence=rule.confidence,
+                block_note=block_note,
+            ))
+
+    return findings, False
+
+
+def scan_files(
+    paths:   Iterable[Path],
+    rules:   list[Rule],
+    dialect: DialectProfile,
+) -> ScanOutcome:
+    facts = ProjectFacts()
+    all_findings: list[SqlHit] = []
+    degraded: list[str] = []
+    for path in paths:
+        hits, was_degraded = scan_file(path, rules, dialect, facts)
+        all_findings.extend(hits)
+        if was_degraded:
+            degraded.append(str(path))
+    return ScanOutcome(hits=dedup(all_findings), degraded_files=degraded)

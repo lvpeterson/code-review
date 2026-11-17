@@ -127,6 +127,13 @@ def _lang_of(rel: str) -> str | None:
     return parts[1] if parts[0] == "languages" and len(parts) > 2 else None
 
 
+def _module_of(rel: str) -> str:
+    """checks/foo.py -> "foo"; checks/<pkg>/bar.py -> "<pkg>" (the name the
+    import parser already records for `from checks.<pkg>...` imports)."""
+    parts = rel.split("/")
+    return parts[1] if len(parts) > 2 else Path(rel).stem
+
+
 def _module_families(module: str, seen: frozenset[str] = frozenset()) -> set[str]:
     _, imports, _ = _scan()
     fams: set[str] = set()
@@ -138,7 +145,7 @@ def _module_families(module: str, seen: frozenset[str] = frozenset()) -> set[str
         elif rel == "main.py":
             fams.add("sca")
         elif rel.startswith("checks/"):
-            stem = Path(rel).stem
+            stem = _module_of(rel)
             if stem != module and stem not in seen:
                 fams |= _module_families(stem, seen | {module})
     return fams
@@ -155,7 +162,7 @@ def families_of(rid: str) -> set[str]:
         elif rel == "main.py":
             fams.add("sca")
         elif rel.startswith("checks/"):
-            module = Path(rel).stem
+            module = _module_of(rel)
             by_func = set()
             if func and not func.startswith("_"):
                 by_func = {_lang_of(r) for r, n in names.items()

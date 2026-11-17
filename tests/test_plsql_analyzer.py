@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from checks import plsql
+from checks.sqlcode import plsql_rules as plsql, files
 from core.html_report import render_html
 from enumerator import enumerate_target
 from languages.sql import detector
@@ -331,11 +331,11 @@ def test_large_sql_txt_is_scanned_not_skipped(tmp_path):
 def test_sql_sniff_across_chunk_boundaries(tmp_path, monkeypatch):
     # Tiny chunks force the matching line to straddle reads; it must still
     # be recognised, and a non-SQL file must still be rejected.
-    monkeypatch.setattr(plsql, "_SNIFF_CHUNK_CHARS", 7)
+    monkeypatch.setattr(files, "_SNIFF_CHUNK_CHARS", 7)
     _write(tmp_path, "a.txt", "notes line one\nmore notes\n  EXECUTE IMMEDIATE v_sql;")
     _write(tmp_path, "b.txt", "javalang==0.13.0\npygments>=2.17\n" * 50)
-    assert plsql.looks_like_sql(tmp_path / "a.txt")
-    assert not plsql.looks_like_sql(tmp_path / "b.txt")
+    assert files.looks_like_sql(tmp_path / "a.txt")
+    assert not files.looks_like_sql(tmp_path / "b.txt")
 
 
 def test_non_sql_txt_files_are_ignored(tmp_path):

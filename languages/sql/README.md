@@ -6,7 +6,7 @@ link, another package). Every finding is project-wide (`route=None`), so
 it all lands in the HTML report's **Findings** tab, in `--sarif`, and in
 `--fail-on`.
 
-The rules and engine live in `checks/plsql.py`. `plsql_analyzer.py` is only
+The rules and engine live in `checks/sqlcode/`. `plsql_analyzer.py` is only
 the adapter from `PlsqlHit` to `core.models.Finding`. To scan only the
 PL/SQL in a mixed repo, use `--language sql`.
 
@@ -21,7 +21,7 @@ FUNCTION|PACKAGE|TRIGGER|TYPE <name>` followed by `(`/`IS`/`AS`/`AUTHID`/
 `RETURN`/trigger timing, a line that's only `BEGIN` or `DECLARE`,
 `EXECUTE IMMEDIATE`, or `GRANT ... TO ...;`. So `requirements.txt`,
 licenses and prose READMEs are skipped
-(`checks/plsql.py:looks_like_sql()`). Snippets from `.txt` files are still
+(`checks/sqlcode/files.py:looks_like_sql()`). Snippets from `.txt` files are still
 highlighted as SQL in the HTML report. The framework (really the
 dialect) is `plsql` if any of those files has an Oracle-only extension
 (anything but `.sql`), or a `.sql` file contains an Oracle-only construct
@@ -61,7 +61,7 @@ running them anyway would look like a clean bill of health.
 - **Confidence**: `REVIEW` rules (shown with a "review" badge in the HTML
   report, `[REVIEW]` in the console, `properties.confidence` in SARIF) are
   ones the rule itself can't decide. The rest are `CONFIRM`.
-- `CUSTOM_LOG_CALLS` at the top of `checks/plsql.py`: add a project's own
+- `CUSTOM_LOG_CALLS` at the top of `checks/sqlcode/`: add a project's own
   error-logging procedure names there so EXC-2 stops flagging handlers
   that call them.
 

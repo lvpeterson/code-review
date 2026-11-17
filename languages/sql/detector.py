@@ -1,6 +1,6 @@
 """Language + dialect detection for SQL targets. Which files count (including
 .txt files whose contents look like SQL) is decided by
-checks.plsql.iter_plsql_files.
+checks.sqlcode.files.iter_sql_files.
 
 "Framework" here means SQL dialect -- the only thing that changes which
 rules apply. Only Oracle PL/SQL has an analyzer so far, so a repo of plain
@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from checks.plsql import iter_plsql_files
+from checks.sqlcode.files import iter_sql_files
 from core.fsutil import read_text_safe
 
 # Extensions that are Oracle-specific on their own (package spec/body,
@@ -28,13 +28,13 @@ _PLSQL_MARKERS = re.compile(
 
 
 def detect_language(target_path: Path) -> bool:
-    return any(True for _ in iter_plsql_files(target_path))
+    return any(True for _ in iter_sql_files(target_path))
 
 
 def detect_frameworks(target_path: Path) -> list[str]:
     """Return ["plsql"] if any file is Oracle by extension or contains an
     Oracle-only construct; otherwise []."""
-    for path in iter_plsql_files(target_path):
+    for path in iter_sql_files(target_path):
         if path.suffix.lower() in _ORACLE_ONLY_EXTENSIONS:
             return ["plsql"]
         if _PLSQL_MARKERS.search(read_text_safe(path)):

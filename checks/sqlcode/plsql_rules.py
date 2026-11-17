@@ -1,0 +1,500 @@
+"""Oracle PL/SQL rule set: the Rule list, the post-checks they name, and
+scan_project. Oracle-specific: the injection rules know EXECUTE IMMEDIATE /
+DBMS_SQL / OPEN ... FOR, not T-SQL's sp_executesql or PL/pgSQL's EXECUTE.
+The engine itself is in engine.py; the Oracle masker/extractors are in
+dialect.py.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from checks.sqlcode.dialect import PLSQL
+from checks.sqlcode.engine import (
+    POST_CHECKS, FileView, ProjectFacts, Rule, SqlHit, scan_files,
+)
+from checks.sqlcode.files import iter_sql_files
+
+# ── User-configurable "this counts as error logging" identifiers ────────────
+# Add any project-specific error-logging procedure/package names here so EXC-2
+# (WHEN OTHERS THEN without RAISE or logging) stops flagging handlers that
+# call an in-house logger it doesn't already recognise. Matched case-
+# insensitively as a whole word/qualified call -- a raw name like "msg_log"
+# matches any MSG_LOG.<anything> call; a qualified entry like "etl_log.fail"
+# only matches that specific call. Regex-special characters must be escaped.
+CUSTOM_LOG_CALLS: list[str] = [
+    r"etl_log\.fail",
+    r"msg_log",
+]
+
+_EXC2_LOG_CALLS = (
+    r"log_error|log\.error|p_log|pkg_log|log_pkg|ins_error"
+    + ("|" + "|".join(CUSTOM_LOG_CALLS) if CUSTOM_LOG_CALLS else "")
+)
+
+RULES: list[Rule] = [
+    # ── SQL Injection ──────────────────────────────────────────────────────
+    Rule("INJ-1", "SQL Injection", "HIGH",
+         "EXECUTE IMMEDIATE with string concatenation",
+         r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\|\|',
+         "Build the SQL string with bind-variable placeholders (:var) and pass values "
+         + "via the USING clause; never concatenate user-supplied input into a "
+         + "dynamic SQL string.",
+         literal_concat_suppress=True,
+         chain_anchor_pattern=r'(?i)\bEXECUTE\s+IMMEDIATE\s+'),
+
+    Rule("INJ-2", "SQL Injection", "HIGH",
+         "DBMS_SQL.PARSE with string concatenation",
+         r'(?i)\bDBMS_SQL\s*\.\s*PARSE\s*\([^;]*\|\|',
+         "Use DBMS_SQL.BIND_VARIABLE instead of concatenating input into the SQL text "
+         + "passed to DBMS_SQL.PARSE.",
+         literal_concat_suppress=True,
+         chain_anchor_pattern=r'(?i)\bDBMS_SQL\s*\.\s*PARSE\s*\('),
+
+    Rule("INJ-3", "SQL Injection", "HIGH",
+         "REF CURSOR opened FOR with string concatenation",
+         r'(?i)\bOPEN\s+\w+\s+FOR\s+[^;]*\|\|',
+         "Use OPEN cursor FOR query USING bind_var instead of concatenating user input "
+         + "into the cursor query string.",
+         literal_concat_suppress=True,
+         chain_anchor_pattern=r'(?i)\bOPEN\s+\w+\s+FOR\s+'),
+
+    Rule("INJ-4", "SQL Injection", "MEDIUM",
+         "EXECUTE IMMEDIATE with a variable first argument (verify taint)",
+         # [nNqQ]? covers N'...' and q'[...]' literals. Matched against fully
+         # masked text, which keeps a literal's quotes, so a parameterized
+         # EXECUTE IMMEDIATE '...' USING x never reaches USING as the "variable".
+         r"(?i)\bEXECUTE\s+IMMEDIATE\s+(?![nNqQ]?')[A-Za-z_]\w*",
+         "The SQL string starts with a variable, not a literal; trace every assignment "
+         + "to that variable and confirm no unsanitised input reaches it.",
+         confidence="REVIEW"),
+
+    Rule("INJ-6", "SQL Injection", "HIGH",
+         "Dynamic SQL variable built by concatenating a non-literal",
+         r"(?i)(?:\bEXECUTE\s+IMMEDIATE\s+|\bOPEN\s+\w+\s+FOR\s+"
+         r"|\bDBMS_SQL\s*\.\s*PARSE\s*\(\s*\w+\s*,\s*)"
+         r"(?![nNqQ]?')(?!(?:SELECT|WITH)\b)(?P<var>[A-Za-z_][\w$#]*)\b(?!\s*[(.])",
+         "The variable executed here is assigned, somewhere in this unit, from a || "
+         + "chain that includes a non-literal operand -- the two-statement form of "
+         + "INJ-1/2/3. Rebuild it with bind placeholders and pass the values via USING "
+         + "(or DBMS_SQL.BIND_VARIABLE); wrap any dynamic identifier in DBMS_ASSERT.",
+         post_check="var_built_by_concat",
+         block_note="Assignment found in this unit that concatenates a non-literal into "
+                    + "this variable."),
+
+    Rule("INJ-5", "SQL Injection", "HIGH",
+         "Dynamic identifier built via || without DBMS_ASSERT validation",
+         r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\b(?:FROM|INTO|UPDATE|TABLE)\b[^;]*\|\|',
+         "Table and column names inserted dynamically must be validated with "
+         + "DBMS_ASSERT.SQL_OBJECT_NAME() or DBMS_ASSERT.ENQUOTE_NAME() to prevent "
+         + "identifier injection.",
+         block_suppress=r'(?i)\bDBMS_ASSERT\b',
+         block_note="No DBMS_ASSERT call found near this EXECUTE IMMEDIATE -- "
+                    + "dynamic identifiers appear unvalidated.",
+         confidence="REVIEW"),
+
+    # ── Exception Handling ─────────────────────────────────────────────────
+    Rule("EXC-1", "Exception Handling", "HIGH",
+         "WHEN OTHERS THEN NULL -- silently swallows all exceptions",
+         r'(?i)\bWHEN\s+OTHERS\s+THEN\s+NULL\s*;',
+         "Silently discarding all exceptions hides bugs and security events; "
+         + "at minimum log the error via DBMS_OUTPUT, an audit table, or "
+         + "RAISE_APPLICATION_ERROR before continuing."),
+
+    Rule("EXC-2", "Exception Handling", "HIGH",
+         "WHEN OTHERS THEN without RAISE or error logging",
+         r'(?i)\bWHEN\s+OTHERS\s+THEN\b',
+         "Catching OTHERS without re-raising or logging hides failures; "
+         + "add RAISE, RAISE_APPLICATION_ERROR, or structured error logging "
+         + "after the THEN.",
+         block_suppress=(
+             r'(?i)\b(?:RAISE(?:_APPLICATION_ERROR)?\b'
+             r'|DBMS_OUTPUT\.PUT_LINE\b'
+             rf'|{_EXC2_LOG_CALLS})\b'
+         ),
+         block_note="No RAISE or error-logging call found in the handler block -- "
+                    + "exception may be silently swallowed.",
+         confidence="REVIEW",
+         block_scope="handler"),
+
+    Rule("EXC-3", "Exception Handling", "MEDIUM",
+         "Stored program unit without an EXCEPTION block",
+         r'(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:PROCEDURE|FUNCTION)\b',
+         "Every stored program unit that may encounter run-time errors should have "
+         + "an EXCEPTION block so failures are caught, logged, and surfaced rather "
+         + "than propagating as raw ORA- errors.",
+         block_suppress=r'(?i)\bEXCEPTION\b',
+         block_note="No EXCEPTION block found in this CREATE PROCEDURE/FUNCTION -- "
+                    + "unhandled errors will surface as uncontrolled ORA- exceptions.",
+         confidence="REVIEW"),
+
+    # ── Invoker / Definer Rights ───────────────────────────────────────────
+    Rule("AUTHZ-1", "Invoker & Definer Rights", "MEDIUM",
+         "AUTHID DEFINER -- unit runs with schema-owner privileges",
+         r'(?i)\bAUTHID\s+DEFINER\b',
+         "DEFINER rights means the unit executes as the owning schema; if "
+         + "user-controlled input influences the code path the caller effectively "
+         + "inherits the owner's privileges. Prefer AUTHID CURRENT_USER unless "
+         + "elevation is intentional and all inputs are strictly validated.",
+         confidence="REVIEW"),
+
+    Rule("AUTHZ-2", "Invoker & Definer Rights", "MEDIUM",
+         "CREATE PROCEDURE/FUNCTION/PACKAGE without explicit AUTHID clause",
+         # Not PACKAGE BODY: AUTHID is only legal in the package spec, so a body
+         # can never carry it and used to be flagged unconditionally.
+         r'(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:PROCEDURE|FUNCTION|PACKAGE\b(?!\s+BODY\b))',
+         "Without an explicit AUTHID clause the unit runs with DEFINER "
+         + "(schema-owner) rights by default; document and review whether this "
+         + "privilege elevation is intentional for each program unit.",
+         post_check="header_lacks_authid",
+         block_note="No AUTHID clause in the unit header -- "
+                    + "unit defaults to DEFINER (owner) rights.",
+         confidence="REVIEW"),
+
+    Rule("AUTHZ-3", "Invoker & Definer Rights", "HIGH",
+         "GRANT TO PUBLIC -- privilege exposed to every database user",
+         r'(?i)\bGRANT\b[^;]+\bTO\s+PUBLIC\b',
+         "Granting any privilege to PUBLIC exposes it to every current and future "
+         + "schema including untrusted application accounts; grant only to specific "
+         + "roles or named accounts that genuinely require the access."),
+
+    Rule("AUTHZ-4", "Invoker & Definer Rights", "HIGH",
+         "DBA or highly privileged system role / ANY privilege granted",
+         r'(?i)\bGRANT\s+(?:DBA|SYSDBA|SYSOPER|RESOURCE|CONNECT'
+         r'|EXECUTE\s+ANY|SELECT\s+ANY|DROP\s+ANY|CREATE\s+ANY'
+         r'|ALTER\s+ANY|INSERT\s+ANY|UPDATE\s+ANY|DELETE\s+ANY)\b',
+         "Highly privileged roles and ANY-level system privileges should almost "
+         + "never be granted to application accounts; use fine-grained object "
+         + "privileges scoped to the exact objects the account needs."),
+
+    Rule("AUTHZ-5", "Invoker & Definer Rights", "HIGH",
+         "Access decision based on a client-supplied USERENV attribute",
+         r"(?i)\bSYS_CONTEXT\s*\(\s*'USERENV'\s*,\s*'(?:CLIENT_IDENTIFIER|CLIENT_INFO"
+         r"|MODULE|ACTION|OS_USER|HOST|TERMINAL)'\s*\)",
+         "CLIENT_IDENTIFIER, CLIENT_INFO, MODULE and ACTION are set by the client "
+         + "(DBMS_SESSION / DBMS_APPLICATION_INFO, or connection attributes), and "
+         + "OS_USER/HOST/TERMINAL are whatever the client machine reports; any session "
+         + "can spoof them. Base the decision on SESSION_USER, an enabled role, or an "
+         + "application context that only a trusted package can set.",
+         match_in_strings=True,
+         post_check="in_condition",
+         block_note="Compared or tested in a condition on this line -- looks like it "
+                    + "drives a decision, not just logging.",
+         confidence="REVIEW"),
+
+    # ── Hardcoded Credentials ──────────────────────────────────────────────
+    Rule("CRED-1", "Hardcoded Credentials", "HIGH",
+         "Hardcoded password / secret in variable assignment or named parameter call",
+         r"(?i)(?:password|passwd|pwd|secret|api_key|apikey|credential|token)"
+         r"\b[^;]*(?::=|=>)\s*'[^']{4,}'",
+         "Move credentials out of source code into Oracle Wallet, a Vault, "
+         + "environment variables, or a secured config table; "
+         + "never commit plaintext secrets.",
+         match_in_strings=True),
+
+    Rule("CRED-2", "Hardcoded Credentials", "HIGH",
+         "IDENTIFIED BY in DDL -- hardcoded password for user/DB link creation",
+         r'(?i)\bIDENTIFIED\s+BY\s+\S',
+         "IDENTIFIED BY stores the password in the DDL statement itself; passwords "
+         + "set this way appear in audit trails and can be extracted from SYS.LINK$ "
+         + "(DB links) or DBA_USERS history. Use Oracle Wallet or External Password "
+         + "Store for DB links; for user creation, rotate passwords immediately via "
+         + "a privileged provisioning process rather than embedding them in scripts."),
+
+    Rule("CRED-3", "Hardcoded Credentials", "MEDIUM",
+         "UTL_HTTP / DBMS_LDAP / UTL_SMTP call with multiple string literals "
+         + "(possible inline credentials)",
+         r"(?i)\b(?:UTL_HTTP|DBMS_LDAP|UTL_SMTP)\b[^;]*'[^']{4,}'[^;]*'[^']{4,}'",
+         "Credentials passed as string literals to UTL_ packages appear in V$SQL, "
+         + "AWR snapshots, and trace files; read them from a secured configuration "
+         + "table or Oracle Wallet at runtime instead.",
+         match_in_strings=True),
+
+    # ── File & Network Access ──────────────────────────────────────────────
+    Rule("NET-1", "File & Network Access", "MEDIUM",
+         "UTL_HTTP outbound call -- verify ACL restriction and URL source",
+         r'(?i)\bUTL_HTTP\s*\.\s*(?:BEGIN_REQUEST|REQUEST|GET)\s*\(',
+         "Outbound HTTP from the database bypasses application-tier controls; "
+         + "confirm the target URL comes from a trusted config source (not user "
+         + "input) and that an ACL restricts reachable hosts.",
+         block_suppress=r'(?i)\bACL\b|DBMS_NETWORK_ACL',
+         block_note="No ACL / DBMS_NETWORK_ACL reference nearby -- "
+                    + "confirm the outbound target is allowlisted.",
+         confidence="REVIEW"),
+
+    Rule("NET-2", "File & Network Access", "MEDIUM",
+         "UTL_FILE filesystem read/write",
+         r'(?i)\bUTL_FILE\s*\.\s*(?:FOPEN|GET_LINE|PUT_LINE|FCOPY|FREMOVE|FRENAME)\s*\(',
+         "UTL_FILE can read and write OS-level files as the Oracle OS user; "
+         + "confirm the DIRECTORY object points to a restricted path and that "
+         + "EXECUTE on UTL_FILE is not granted broadly (especially not to PUBLIC).",
+         confidence="REVIEW"),
+
+    Rule("NET-3", "File & Network Access", "HIGH",
+         "DBMS_SCHEDULER EXTERNAL job -- OS command execution",
+         r'(?i)\bDBMS_SCHEDULER\s*\.\s*(?:CREATE_JOB|CREATE_PROGRAM)\b[^;]+\bEXTERNAL',
+         "DBMS_SCHEDULER EXTERNAL jobs run OS commands as the Oracle OS user; "
+         + "confirm the command path and all arguments are static constants, "
+         + "not influenced by any user-supplied input.",
+         confidence="REVIEW"),
+
+    Rule("NET-4", "File & Network Access", "LOW",
+         "DBMS_PIPE inter-session communication (unencrypted channel)",
+         r'(?i)\bDBMS_PIPE\s*\.\s*\w+\s*\(',
+         "DBMS_PIPE messages are readable by any session that has EXECUTE on "
+         + "DBMS_PIPE; do not pass sensitive data through pipes without encryption.",
+         confidence="REVIEW"),
+
+    # ── Cryptography ──────────────────────────────────────────────────────
+    Rule("CRYPTO-1", "Cryptography", "HIGH",
+         "Weak cipher used via DBMS_CRYPTO (DES, 3DES, RC4)",
+         r'(?i)\bDBMS_CRYPTO\s*\.\s*(?:ENCRYPT|DECRYPT)\b[^;]+'
+         r'DBMS_CRYPTO\s*\.\s*(?:DES_CBC_PKCS5|DES3_CBC_PKCS5|RC4)\b',
+         "DES, 3DES, and RC4 are broken algorithms; use "
+         + "DBMS_CRYPTO.ENCRYPT_AES256 with CBC or GCM padding and a randomly "
+         + "generated IV stored separately from the ciphertext."),
+
+    Rule("CRYPTO-2", "Cryptography", "HIGH",
+         "DBMS_OBFUSCATION_TOOLKIT usage (deprecated -- weak DES/MD5)",
+         r'(?i)\bDBMS_OBFUSCATION_TOOLKIT\b',
+         "DBMS_OBFUSCATION_TOOLKIT is deprecated and implements weak DES encryption "
+         + "and MD5 hashing; replace with DBMS_CRYPTO using AES-256."),
+
+    Rule("CRYPTO-3", "Cryptography", "HIGH",
+         "MD5 hash via DBMS_CRYPTO",
+         r'(?i)\bDBMS_CRYPTO\s*\.\s*(?:HASH|MAC)\b[^;]+\bDBMS_CRYPTO\s*\.\s*HASH_MD5\b',
+         "MD5 is cryptographically broken for integrity; use "
+         + "DBMS_CRYPTO.HASH_SH256 or stronger (HASH_SH384, HASH_SH512)."),
+
+    Rule("CRYPTO-4", "Cryptography", "MEDIUM",
+         "Hardcoded key or IV literal in DBMS_CRYPTO call",
+         r"(?i)\bDBMS_CRYPTO\s*\.\s*(?:ENCRYPT|DECRYPT)\b[^;]*'[^']{8,}'",
+         "A hardcoded key or IV means every ciphertext can be decrypted by anyone "
+         + "who reads the source; derive and rotate keys via Oracle Key Vault or "
+         + "a KMS.",
+         confidence="REVIEW",
+         match_in_strings=True),
+
+    # ── Transaction Control ────────────────────────────────────────────────
+    Rule("PRAGMA-1", "Transaction Control", "MEDIUM",
+         "PRAGMA AUTONOMOUS_TRANSACTION -- bypasses calling transaction",
+         r'(?i)\bPRAGMA\s+AUTONOMOUS_TRANSACTION\b',
+         "Autonomous transactions commit independently of the caller's transaction, "
+         + "which can cause data inconsistency (partial writes survive rollback) and "
+         + "makes audit trails unreliable; restrict use to genuine audit/error-log "
+         + "tables only, never for business logic.",
+         confidence="REVIEW"),
+
+    # ── Privilege Escalation ───────────────────────────────────────────────
+    Rule("PRIV-1", "Privilege Escalation", "HIGH",
+         "Dynamic GRANT statement via EXECUTE IMMEDIATE",
+         r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\bGRANT\b',
+         "Generating GRANT statements dynamically is very high risk; if any part of "
+         + "the grantee or privilege name comes from user input, an attacker can "
+         + "grant themselves DBA. Allowlist every grantee and privilege name explicitly."),
+
+    Rule("PRIV-2", "Privilege Escalation", "HIGH",
+         "Dynamic DROP or TRUNCATE via EXECUTE IMMEDIATE",
+         r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\b(?:DROP|TRUNCATE)\b',
+         "Dynamically dropping or truncating objects is destructive and irreversible; "
+         + "confirm the object name comes only from a static allowlist, not from any "
+         + "user-controlled input."),
+
+    Rule("PRIV-3", "Privilege Escalation", "MEDIUM",
+         "DBMS_SESSION.SET_CONTEXT -- application context manipulation",
+         r'(?i)\bDBMS_SESSION\s*\.\s*SET_CONTEXT\s*\(',
+         "Application contexts used for row-level security can be abused if the "
+         + "context-setter is callable with insufficient privilege; verify the "
+         + "namespace is protected and only the intended trusted package sets it.",
+         confidence="REVIEW"),
+
+    # ── Web Output (PL/SQL Web Toolkit / APEX) ─────────────────────────────
+    Rule("XSS-1", "Web Output", "HIGH",
+         "HTP output concatenating an unescaped non-literal",
+         r'(?i)\bHTP\s*\.\s*(?:P|PRINT|PRN)\s*\(',
+         "HTP.P/PRINT/PRN write straight into the HTML response. Wrap every "
+         + "non-literal operand in HTF.ESCAPE_SC() or APEX_ESCAPE.HTML() (or use "
+         + "HTP.PRINTS / HTP.PS, which escape), or it's reflected/stored XSS "
+         + "whenever that value can come from a user.",
+         post_check="htp_concat_unescaped",
+         block_note="At least one || operand is neither a literal nor wrapped in an "
+                    + "escaping function."),
+
+    Rule("XSS-2", "Web Output", "MEDIUM",
+         "HTP output of a single unescaped value (verify it's pre-escaped HTML)",
+         r'(?i)\bHTP\s*\.\s*(?:P|PRINT|PRN)\s*\(',
+         "The argument is one non-literal value passed straight through. Fine if "
+         + "it's HTML this code built and escaped itself; XSS if it holds user "
+         + "input. Trace where it's assigned.",
+         post_check="htp_single_unescaped",
+         confidence="REVIEW"),
+
+    # ── Public Synonyms ────────────────────────────────────────────────────
+    Rule("SYN-1", "Object Exposure", "MEDIUM",
+         "CREATE PUBLIC SYNONYM -- object resolvable by every database user",
+         r'(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?PUBLIC\s+SYNONYM\b',
+         "Public synonyms make the target object resolvable from any schema including "
+         + "untrusted application accounts; prefer private synonyms or schema-qualified "
+         + "references to avoid unintended access paths.",
+         confidence="REVIEW"),
+
+    # ── Data Exposure ──────────────────────────────────────────────────────
+    Rule("DATA-1", "Data Exposure", "LOW",
+         "SELECT * -- wildcard column fetch may expose sensitive or future columns",
+         r'(?i)\bSELECT\s+\*\s+FROM\b',
+         "SELECT * fetches every column including ones added by future schema changes; "
+         + "enumerate only the columns the code actually needs to minimise accidental "
+         + "data exposure.",
+         confidence="REVIEW"),
+
+    Rule("DATA-2", "Data Exposure", "MEDIUM",
+         "Sensitive PII / financial column referenced without apparent encryption",
+         r'(?i)\b(?:SSN|SOCIAL_SECURITY_NUM|CREDIT_CARD_NUM|CARD_NUMBER|CVV2?|CCV'
+         r'|DATE_OF_BIRTH|DOB|BANK_ACCOUNT|ACCOUNT_NUMBER|TAX_ID'
+         r'|NI_NUMBER|PASSPORT_NUM)\b',
+         "Sensitive PII/financial columns should be stored encrypted or tokenised; "
+         + "confirm the column has appropriate access controls and masking policies "
+         + "for non-privileged queries (e.g. Oracle Data Masking or VPD).",
+         confidence="REVIEW"),
+]
+
+
+# -- Post checks (Rule.post_check) ---------------------------------------------
+def top_level_operands(view: FileView, start: int, max_scan: int = 4000) -> list[str] | None:
+    """
+    Split the expression starting at `start` into its top-level || operands,
+    stopping at the first depth-0 ';', ',' or unmatched ')' -- i.e. the end of
+    an assignment's right-hand side or of a call's first argument. Parens
+    are depth-tracked, so `HTF.ESCAPE_SC(a || b)` stays one operand.
+    Returns None when the end isn't found within max_scan (inconclusive).
+    """
+    fm, cm = view.joined_fm, view.joined_cm
+    end = min(len(fm), start + max_scan)
+    parts: list[str] = []
+    depth = 0
+    in_str = False
+    seg = start
+    i = start
+    while i < end:
+        ch = fm[i]
+        if ch == "'":
+            in_str = not in_str
+        elif in_str:
+            pass
+        elif ch == '(':
+            depth += 1
+        elif ch == ')' and depth > 0:
+            depth -= 1
+        elif depth == 0 and (ch in ');,'):
+            parts.append(cm[seg:i])
+            return parts
+        elif depth == 0 and fm.startswith('||', i):
+            parts.append(cm[seg:i])
+            i += 2
+            seg = i
+            continue
+        i += 1
+    return None
+
+
+# A whole operand that's a literal: '...' / N'...' / q'[...]', a number,
+# CHR(n), or NULL.
+_LITERAL_OPERAND_RE = re.compile(
+    r"(?is)^\s*(?:[nN]?'.*'|[qQ]'.*'|\d+(?:\.\d+)?|CHR\s*\(\s*\d+\s*\)|NULL)\s*$"
+)
+_ASSERT_OPERAND_RE = re.compile(r"(?is)^\s*(?:SYS\s*\.\s*)?DBMS_ASSERT\s*\.\s*\w+\s*\(")
+_ESCAPED_OPERAND_RE = re.compile(
+    r"(?is)^\s*(?:SYS\s*\.\s*)?(?:HTF\s*\.\s*ESCAPE_(?:SC|URL)|APEX_ESCAPE\s*\.\s*\w+"
+    r"|UTL_URL\s*\.\s*ESCAPE)\s*\("
+)
+
+
+def _is_literal(operand: str) -> bool:
+    return bool(_LITERAL_OPERAND_RE.match(operand))
+
+
+def _post_var_built_by_concat(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """INJ-6: keep when the executed variable is assigned anywhere in the
+    enclosing unit from a || chain with at least one operand that's not a
+    literal, not the variable itself (`v := v || ' AND ...'`), and not
+    wrapped in DBMS_ASSERT."""
+    var = match.group("var")
+    first, last, _ok = view.dialect.block_bounds(view.fully_masked, line_idx)
+    unit_start = view.offsets[first]
+    unit_end = view.offsets[last] + len(view.fully_masked[last])
+    # `v :=` or a declaration `v [CONSTANT] TYPE[(n)] [NOT NULL] :=`.
+    assign_re = re.compile(
+        rf"(?i)\b{re.escape(var)}\b"
+        r"(?:\s+(?:CONSTANT\s+)?[\w.%]+(?:\s*\(\s*[\w\s,]*\))?(?:\s+NOT\s+NULL)?)?\s*:="
+    )
+    self_re = re.compile(rf"(?i)^\s*{re.escape(var)}\s*$")
+    for m in assign_re.finditer(view.joined_fm, unit_start, unit_end):
+        operands = top_level_operands(view, m.end())
+        if operands is None or len(operands) < 2:
+            continue
+        if any(
+            not (_is_literal(op) or self_re.match(op) or _ASSERT_OPERAND_RE.match(op))
+            for op in operands
+        ):
+            return True
+    return False
+
+
+def _htp_unsafe_operands(match: re.Match, line_idx: int, view: FileView) -> tuple[int, int] | None:
+    """(operand count, unsafe count) for an HTP.P(...) argument, or None."""
+    operands = top_level_operands(view, view.offsets[line_idx] + match.end())
+    if operands is None:
+        return None
+    unsafe = sum(
+        1 for op in operands
+        if op.strip() and not (_is_literal(op) or _ESCAPED_OPERAND_RE.match(op))
+    )
+    return len(operands), unsafe
+
+
+def _post_htp_concat_unescaped(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    counts = _htp_unsafe_operands(match, line_idx, view)
+    return counts is not None and counts[0] >= 2 and counts[1] > 0
+
+
+def _post_htp_single_unescaped(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    counts = _htp_unsafe_operands(match, line_idx, view)
+    return counts is not None and counts == (1, 1)
+
+
+def _post_header_lacks_authid(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """AUTHZ-2: AUTHID can only appear in the header, between CREATE and the
+    IS/AS that starts the body -- which may wrap onto later lines."""
+    start = view.offsets[line_idx] + match.start()
+    header_end = re.compile(r"(?i)\b(?:IS|AS)\b").search(view.joined_fm, start, start + 3000)
+    header = view.joined_fm[start:header_end.start() if header_end else start + 3000]
+    return not re.search(r"(?i)\bAUTHID\b", header)
+
+
+_CONDITION_BEFORE_RE = re.compile(r"(?i)\b(?:IF|ELSIF|WHEN|WHERE|AND|OR|CASE)\b")
+_COMPARISON_AFTER_RE = re.compile(r"(?i)^\s*(?:=|!=|<>|\^=|~=|\bIN\b|\bLIKE\b|\bNOT\s+IN\b)")
+
+
+def _post_in_condition(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """AUTHZ-5: keep only when the SYS_CONTEXT call sits in a condition on
+    its own line -- after IF/ELSIF/WHEN/WHERE/AND/OR/CASE, or directly
+    compared. A plain assignment (usually logging) isn't flagged. Known gap:
+    reading it into a variable and comparing that later isn't followed."""
+    line = view.fully_masked[line_idx]
+    return bool(
+        _CONDITION_BEFORE_RE.search(line[:match.start()])
+        or _COMPARISON_AFTER_RE.match(line[match.end():])
+    )
+
+
+POST_CHECKS.update({
+    "var_built_by_concat":   _post_var_built_by_concat,
+    "htp_concat_unescaped":  _post_htp_concat_unescaped,
+    "htp_single_unescaped":  _post_htp_single_unescaped,
+    "header_lacks_authid":   _post_header_lacks_authid,
+    "in_condition":          _post_in_condition,
+})
+
+
+def scan_project(root: Path) -> list[SqlHit]:
+    return scan_files(iter_sql_files(root), RULES, PLSQL).hits

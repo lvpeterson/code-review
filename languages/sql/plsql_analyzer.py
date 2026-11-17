@@ -1,4 +1,4 @@
-"""Oracle PL/SQL deep-dive: runs the checks/plsql.py rule set over every
+"""Oracle PL/SQL deep-dive: runs the checks/sqlcode/plsql_rules.py rule set over every
 PL/SQL source file in the target and converts each hit into a project-wide
 Finding (route=None), so it lands in the HTML report's Findings tab, the
 SARIF export, and --fail-on like any other check.
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from checks import plsql
+from checks.sqlcode import engine, plsql_rules
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route
 from core.registry import register
@@ -19,7 +19,7 @@ from core.registry import register
 _SEVERITY = {"HIGH": "high", "MEDIUM": "medium", "LOW": "low"}
 
 
-def hit_to_finding(hit: plsql.PlsqlHit, relative_file: str) -> Finding:
+def hit_to_finding(hit: engine.SqlHit, relative_file: str) -> Finding:
     guidance = hit.block_note or hit.rule.note
     if hit.block_note and hit.rule.note:
         guidance = f"{hit.block_note} {hit.rule.note}"
@@ -42,7 +42,7 @@ class PlsqlAnalyzer(BaseFrameworkAnalyzer):
 
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
         findings = []
-        for hit in plsql.scan_project(self.target_path):
+        for hit in plsql_rules.scan_project(self.target_path):
             relative_file = str(Path(hit.file).relative_to(self.target_path))
             findings.append(hit_to_finding(hit, relative_file))
         return findings
