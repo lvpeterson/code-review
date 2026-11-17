@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import NamedTuple
 from pathlib import Path
 
 import tree_sitter_go as tsgo
@@ -37,11 +38,18 @@ _GEN_RE = re.compile(r"^// Code generated .* DO NOT EDIT\.?$")
 _REQ_RE = re.compile(r"Header|Cookie|Query|FormValue|PostForm|Authorization|BasicAuth|"
                      r"[Bb]earer|[Tt]oken|[Ss]ession|[Jj][Ww][Tt]|[Aa]pi[_-]?[Kk]ey")
 _CRED_RE = re.compile(r"Authorization|\.Cookies?\(|BasicAuth\(")
-_ERR_RE = re.compile(r"\berr\w*\s*!=\s*nil")
+_ERR_NE_RE = re.compile(r"\berr\w*\s*!=\s*nil")
+_ERR_EQ_RE = re.compile(r"\berr\w*\s*==\s*nil")
+_CRED_FIXED_RE = re.compile(r"Authorization|\.Cookies?\(|BasicAuth\(|[Bb]earer")
+_CRED_ACCESS_RE = re.compile(
+    r'(?:Header\.(?:Get|Values)|GetHeader|Query|FormValue|PostForm|Cookie|Param)\(\s*"([^"]*)"')
+_CRED_NAME_RE = re.compile(r"(?i)auth|token|key|session|cookie|bearer|jwt")
+_AUTH_CALLEE_RE = re.compile(r"(?i)auth|token|session|jwt|permission|acl|login|credential")
 _JSON_RE = re.compile(r"\.\w*JSON\(|json\.NewEncoder")
 _TEMPLATE_RE = re.compile(r"\.HTML\(|template\.|\.Execute(?:Template)?\(")
 _VERSION_RE = re.compile(r"^v\d+$")
 _INLINE_HANDLER = "<inline handler>"
+_NONLIT = "\0nonliteral"
 _INLINE_MW = "<inline middleware>"
 
 
@@ -272,9 +280,27 @@ def _deny_value(sel: Node, spec: dict, imports: dict[str, str]) -> bool:
                for d in spec["deny_values"])
 
 
+def _cred_text(text: str) -> bool:
+    """True if the text reads an Authorization/Cookie/API-key-like request value."""
+    if _CRED_FIXED_RE.search(text):
+        return True
+    return any(_CRED_NAME_RE.search(m) for m in _CRED_ACCESS_RE.findall(text))
+
+
+class _St(NamedTuple):
+    """Path state: next reached, deny action done, a condition read request data,
+    a condition read credentials, passed through an err-non-nil path."""
+    n: bool
+    d: bool
+    g: bool
+    c: bool
+    e: bool
+
+
 @dataclass
 class _Analysis:
     deny_data: bool = False
+    deny_general: bool = False
     deny_other: bool = False
     early: str | None = None
     next_found: bool = False
@@ -353,6 +379,47 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         if len(tainted) == before:
             break
 
+    ctaint: set[str] = set()
+
+    def reads_cred(node: Node) -> bool:
+        if _cred_text(_t(node)):
+            return True
+        for n in _walk(node):
+            if n.type == "identifier" and _t(n) in ctaint:
+                return True
+            if n.type != "call_expression":
+                continue
+            func = n.child_by_field_name("function")
+            if func is None:
+                continue
+            name = _bare(func)
+            if func.type == "selector_expression":
+                op = func.child_by_field_name("operand")
+                if op is not None and op.type == "identifier" and _t(op) in imports:
+                    if tables.catalog_entry(imports[_t(op)], name) is not None or tables.looks_like_auth(_t(op)):
+                        return True
+            if tables.looks_like_auth(name):
+                return True
+            an = n.child_by_field_name("arguments")
+            if _AUTH_CALLEE_RE.search(name) and an is not None and any(
+                    c.type == "identifier" and _t(c) in ctx_names for c in an.named_children):
+                return True
+        return False
+
+    for _ in range(5):
+        before = len(ctaint)
+        for n in _walk(work):
+            if n.type in ("short_var_declaration", "assignment_statement"):
+                left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+                if left is not None and right is not None and reads_cred(right):
+                    ctaint.update(_t(c) for c in left.named_children)
+            elif n.type == "var_spec":
+                value = n.child_by_field_name("value")
+                if value is not None and reads_cred(value):
+                    ctaint.update(_t(c) for c in n.children_by_field_name("name"))
+        if len(ctaint) == before:
+            break
+
     def callee_denies(call):
         func = call.child_by_field_name("function")
         if func is None:
@@ -379,7 +446,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 dn = dn or _deny_value(n, spec, imports)
         return nx, dn
 
-    exits: list[tuple[bool, bool, bool]] = []
+    exits: list[_St] = []
 
     def run_block(stmts, states):
         for s in stmts:
@@ -396,54 +463,57 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 states = run_stmt(init, states)
             cond = s.child_by_field_name("condition")
             reads = cond is not None and reads_request(cond)
-            ins = {(n, d, dt or reads) for n, d, dt in states}
-            mark = len(exits)
-            cons = run_block(_stmts(s.child_by_field_name("consequence")), set(ins))
-            if reads and _ERR_RE.search(_t(cond)) and any(not n for n, _, _ in states):
-                new = exits[mark:]
-                if any(n and not d for n, d, _ in new) or any(n and not d for n, d, _ in cons):
-                    a.fail_open = True
+            creds = cond is not None and reads_cred(cond)
+            ctext = _t(cond)
+            has_ne, has_eq = bool(_ERR_NE_RE.search(ctext)), bool(_ERR_EQ_RE.search(ctext))
+            mixed = (has_ne and "&&" in ctext) or (has_eq and "||" in ctext)
+            err_cons = reads and (has_ne or (has_eq and mixed))
+            err_other = reads and (has_eq or (has_ne and mixed))
+            ins = {st._replace(g=st.g or reads, c=st.c or creds) for st in states}
+            cons = run_block(_stmts(s.child_by_field_name("consequence")),
+                             {st._replace(e=st.e or err_cons) for st in ins})
             alt = s.child_by_field_name("alternative")
+            ins_o = {st._replace(e=st.e or err_other) for st in ins}
             if alt is None:
-                other = set(states)
+                other = {st._replace(e=st.e or err_other) for st in states}
             elif alt.type == "if_statement":
-                other = run_stmt(alt, set(ins))
+                other = run_stmt(alt, ins_o)
             else:
-                other = run_block(_stmts(alt), set(ins))
+                other = run_block(_stmts(alt), ins_o)
             return cons | other
         if t == "block":
             return run_block(_stmts(s), states)
         if t in ("for_statement", "expression_switch_statement", "type_switch_statement", "select_statement"):
             out = set(states)
             for part in s.named_children:
-                if part.type == "block":
-                    out |= run_block(_stmts(part), set(states))
-                elif part.type.endswith("_case") or part.type == "default_case":
+                if part.type == "block" or part.type.endswith("_case") or part.type == "default_case":
                     out |= run_block(_stmts(part), set(states))
             return out
-        if t == "return_statement":
-            nx, dn = effects(s)
-            for n, d, dt in states:
-                exits.append((n or nx, d or dn, dt))
-            return set()
         nx, dn = effects(s)
+        if t == "return_statement":
+            exits.extend(st._replace(n=st.n or nx, d=st.d or dn) for st in states)
+            return set()
         if t == "expression_statement" and _t(s).startswith("panic("):
             return set()
-        return {(n or nx, d or dn, dt) for n, d, dt in states}
+        return {st._replace(n=st.n or nx, d=st.d or dn) for st in states}
 
     body = work.child_by_field_name("body")
-    ends = run_block(_stmts(body), {(False, False, False)})
-    for n, d, dt in ends:
-        exits.append((n or implicit_next, d, dt))
-        if middleware and not (n or implicit_next) and not d:
+    ends = run_block(_stmts(body), {_St(False, False, False, False, False)})
+    for st in ends:
+        exits.append(st._replace(n=st.n or implicit_next))
+        if middleware and not (st.n or implicit_next) and not st.d:
             a.early = "falls off the end without calling next"
-    for n, d, dt in exits:
-        if not n and d and dt:
+    for st in exits:
+        if not st.n and st.d and st.c:
             a.deny_data = True
-        elif not n and d:
+        elif not st.n and st.d and st.g:
+            a.deny_general = True
+        elif not st.n and st.d:
             a.deny_other = True
-        elif not n and not d and a.early is None:
+        elif not st.n and not st.d and a.early is None:
             a.early = "early return without calling next"
+    if a.deny_data and any(st.n and not st.d and st.e for st in exits):
+        a.fail_open = True
     text = _t(fn_node)
     a.reads_creds = bool(_CRED_RE.search(text))
     for c in _walk(fn_node):
@@ -470,6 +540,8 @@ def _classify_middleware(fn_node: Node, src: bytes, framework: str,
     a = _analyze(fn_node, framework, siblings, True)
     if a.deny_data:
         return ("fail_open" if a.fail_open else "denies"), a.reads_creds, None
+    if a.deny_general:
+        return "unknown", a.reads_creds, "deny not tied to credentials"
     if a.deny_other:
         return "unknown", a.reads_creds, "deny exit not conditioned on request data"
     if a.early:
@@ -483,7 +555,7 @@ def _classify_handler(fn_node: Node, framework: str, siblings: dict[str, Node] |
     a = _analyze(fn_node, framework, siblings, False)
     if a.deny_data:
         return "denies"
-    if a.deny_other or a.auth_calls:
+    if a.deny_general or a.deny_other or a.auth_calls:
         return "unknown"
     return "none"
 
@@ -780,9 +852,28 @@ class _Scan:
                     rid = self._new_router(ctx, fw, "group", base, lit or "", mws,
                                            self._router(base)["complete"] and lit is not None,
                                            node, self.scope.get(base))
+        if rid is None and func is not None and func.type in ("identifier", "selector_expression"):
+            rid = self._ctor_router(func, node, ctx)
         if rid:
             self.call_routers[key] = rid
         return rid
+
+    def _ctor_router(self, func: Node, node: Node, ctx: _Ctx) -> str | None:
+        """Router from a call of a local function declared to return a router type."""
+        fid = self._resolve_fn(func, ctx)
+        if not fid:
+            return None
+        decl, df = self.tbl.nodes[fid]
+        res = decl.child_by_field_name("result")
+        if res is None:
+            return None
+        if res.type == "parameter_list":
+            first = next((c for c in res.named_children if c.type == "parameter_declaration"), None)
+            res = first.child_by_field_name("type") if first is not None else None
+        o = _type_origin(_t(res), df.imports) if res is not None else None
+        if not o:
+            return None
+        return self._new_router(ctx, o[0], o[1], None, "", [], False, node, ctx.fid)
 
     # -- references ----------------------------------------------------------
     @staticmethod
@@ -870,6 +961,8 @@ class _Scan:
                 break
             if is_http and name == "StripPrefix":
                 strip = _str(args[0])
+                if strip is None:
+                    strip = _NONLIT
             wrappers.append(node)
             node = pick
         return node, wrappers, strip
@@ -940,7 +1033,9 @@ class _Scan:
         if child and child != rid:
             c = self._router(child)
             c["complete"] = c["complete"] and c["parent"] is None and router["complete"]
-            c["parent"], c["prefix"] = rid, strip or ""
+            c["parent"], c["prefix"] = rid, ("" if strip in (None, _NONLIT) else strip)
+            if strip == _NONLIT or _str(path_node) is None:
+                c["complete"] = False
             c["middleware"] = self._wrapper_refs(wrappers, ctx, fw) + c["middleware"]
             return
         if fw == "net_http" and spec["pattern_embeds_method"]:
@@ -955,7 +1050,7 @@ class _Scan:
             found &= set(_METHODS)
             methods = sorted(found) if found else None
         mws = [self._mw_ref(a, ctx, fw) for a in hargs[:-1]] + self._wrapper_refs(wrappers, ctx, fw)
-        if hnode is None:
+        if hnode is None or hnode.has_error:
             auth = "unknown"
         else:
             hk = (fid, fw) if fid else None
@@ -1019,6 +1114,7 @@ class _Scan:
             return
         rid = self._resolve_router(op, ctx)
         if rid is None:
+            self._maybe_route_note(n, name, args, op, ctx)
             return
         spec = self.tables.frameworks[self._router(rid)["framework"]]
         verb = spec["verbs"].get(name)
@@ -1026,6 +1122,21 @@ class _Scan:
             self._register(n, args, rid, verb, ctx)
         elif name in spec["use_methods"]:
             self._register_uses(n, name, args, rid, ctx)
+
+    def _maybe_route_note(self, n: Node, name: str, args: list[Node], op: Node | None, ctx: _Ctx) -> None:
+        """Never silent: a catalog verb call on an unresolved receiver is noted."""
+        if op is None or (op.type == "identifier" and _t(op) in ctx.f.imports):
+            return
+        for fw in _SUPPORTED:
+            verb = self.tables.frameworks[fw]["verbs"].get(name)
+            if verb is None or verb["path_arg"] is None or len(args) <= verb["path_arg"] + 1:
+                continue
+            if _str(args[verb["path_arg"]]) is None:
+                continue
+            if args[verb["path_arg"] + 1].type in ("identifier", "selector_expression", "func_literal",
+                                                    "call_expression"):
+                self.notes.append(f"possible route on unresolved router at {ctx.f.rel}:{_line(n)}")
+                return
 
     def _bind(self, n: Node, ctx: _Ctx) -> None:
         for name, value in _assign_pairs(n):
