@@ -152,13 +152,8 @@ def test_round2_matchers(tmp_path):
         assert v(n) == "protects", n
 
 def test_never_uses_strict_name_unknown_uses_broad(tmp_path):
-    p = _p(tmp_path, {"m.py": "def maybe_user(f):
-    return f
-def require_login(f):
-    return f
-"})
+    p = _p(tmp_path, {"m.py": "def maybe_user(f):\n    return f\ndef require_login(f):\n    return f\n"})
     assert A.classify_guard(p, "m", "maybe_user", KNOWN).verdict == "never"
     assert A.classify_guard(p, "m", "require_login", KNOWN).verdict == "never"
-    p2 = _p(tmp_path / "x", {"u.py": "from ext import require_json
-"})
+    p2 = _p(tmp_path / "x", {"u.py": "from ext import require_json\n"})
     assert A.classify_guard(p2, "u", "require_json", KNOWN).verdict == "unknown"
