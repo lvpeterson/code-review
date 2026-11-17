@@ -290,10 +290,13 @@ API_FRAMEWORKS = frozenset({"fastapi", "gin", "hono"})
 def api_surface_for(result, finding) -> bool:
     """Whether `finding` sits on an API surface.
 
-    1. The finding's route says so explicitly: Route.meta["api_surface"].
+    0. The finding itself says so: Finding.api_surface (not None).
+    1. Otherwise the finding's route says so explicitly: Route.meta["api_surface"].
     2. Otherwise the scan's framework is API-only (API_FRAMEWORKS).
     3. Otherwise False -- infra, crypto and PL/SQL findings never count.
     """
+    if finding.api_surface is not None:
+        return finding.api_surface
     route = finding.route
     if route is not None and "api_surface" in route.meta:
         return bool(route.meta["api_surface"])

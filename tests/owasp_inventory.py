@@ -12,7 +12,8 @@ Family membership (python, java, javascript, go, ruby, dotnet, sql, infra,
 crypto, plus "sca" for the --sca osv-scanner path in main.py):
   1. A literal inside languages/<lang>/ belongs to <lang>.
   2. A literal inside a checks/ module belongs to the languages whose code
-     reaches that module. When the literal sits in a top-level function
+     reaches that module. Package modules under checks/ are keyed
+     "pkg.module" (checks/py/parse.py -> "py.parse"), top-level ones by stem. When the literal sits in a top-level function
      that language code references by name (auth.insecure_cookie_finding
      called from the Spring analyzer), only the languages referencing that
      function count -- that keeps shared modules like checks/auth.py from
@@ -52,6 +53,19 @@ EXCLUDED_EDGES = {("aws_lambda", "tf_graph")}
 API_CAPABLE = {"python", "java", "javascript", "go", "dotnet"}
 
 FAMILIES = ["python", "java", "javascript", "go", "ruby", "dotnet", "sql", "infra", "crypto", "sca"]
+
+
+def module_key(rel: str) -> str:
+    """"checks/auth.py" -> "auth"; "checks/py/parse.py" -> "py.parse"."""
+    parts = Path(rel).with_suffix("").parts
+    return ".".join(parts[1:]) if parts and parts[0] == "checks" else parts[-1]
+
+
+def import_key(module: str) -> str | None:
+    """"checks.auth" -> "auth"; "checks.py.parse" -> "py.parse"; non-checks -> None."""
+    if module.startswith("checks."):
+        return module[len("checks."):]
+    return None
 
 
 def _sources() -> list[Path]:
@@ -99,10 +113,15 @@ def _scan() -> tuple[dict[str, set[tuple[str, str | None]]], dict[str, set[str]]
             if isinstance(node, ast.ImportFrom) and node.module:
                 if node.module == "checks":
                     imps.update(a.name for a in node.names)
-                elif node.module.startswith("checks."):
-                    imps.add(node.module.split(".")[1])
+                else:
+                    key = import_key(node.module)
+                    if key is not None:
+                        imps.add(key)
+                        if "." not in key:
+                            # from checks.py import parse -> py.parse (also py itself)
+                            imps.update(f"{key}.{a.name}" for a in node.names)
             elif isinstance(node, ast.Import):
-                imps.update(a.name.split(".")[1] for a in node.names if a.name.startswith("checks."))
+                imps.update(k for k in (import_key(a.name) for a in node.names) if k is not None)
             elif isinstance(node, ast.Attribute):
                 refs.add(node.attr)
             elif isinstance(node, ast.Name):
@@ -131,14 +150,14 @@ def _module_families(module: str, seen: frozenset[str] = frozenset()) -> set[str
     _, imports, _ = _scan()
     fams: set[str] = set()
     for rel, imps in imports.items():
-        if module not in imps or (Path(rel).stem, module) in EXCLUDED_EDGES:
+        if module not in imps or (module_key(rel), module) in EXCLUDED_EDGES:
             continue
         if _lang_of(rel):
             fams.add(_lang_of(rel))
         elif rel == "main.py":
             fams.add("sca")
         elif rel.startswith("checks/"):
-            stem = Path(rel).stem
+            stem = module_key(rel)
             if stem != module and stem not in seen:
                 fams |= _module_families(stem, seen | {module})
     return fams
@@ -155,7 +174,7 @@ def families_of(rid: str) -> set[str]:
         elif rel == "main.py":
             fams.add("sca")
         elif rel.startswith("checks/"):
-            module = Path(rel).stem
+            module = module_key(rel)
             by_func = set()
             if func and not func.startswith("_"):
                 by_func = {_lang_of(r) for r, n in names.items()

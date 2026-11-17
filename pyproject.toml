@@ -30,6 +30,7 @@ packages = [
     "core",
     "checks",
     "checks.dnl",
+    "checks.py",
     "languages",
     "languages.python",
     "languages.java",
