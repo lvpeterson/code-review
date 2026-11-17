@@ -121,3 +121,25 @@ def test_coverage_hints_mysql_before_tsql_and_pgsql(tmp_path):
     w(tmp_path, "pg.sql", "CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE plpgsql;\n")
     (f,) = [f for r in enumerate_target(tmp_path) for f in r.findings if f.check_id == "SQL-COV-001"]
     assert "m.sql (MySQL)" in f.description and "pg.sql (PL/pgSQL)" in f.description
+
+
+def test_bom_comment_only_file_is_not_reported_but_bom_statement_is(tmp_path):
+    (tmp_path / "c.sql").write_bytes(b"\xef\xbb\xbf-- comment\n")
+    assert dialect.classify_project(tmp_path).frameworks() == []
+    dialect.classify_project.cache_clear()
+    (tmp_path / "d.sql").write_bytes(b"\xef\xbb\xbfCREATE TABLE t (id INT);\n")
+    assert dialect.classify_project(tmp_path).frameworks() == ["unsupported"]
+
+
+def test_apostrophe_in_quoted_identifier_does_not_hide_a_comment(tmp_path):
+    p = w(tmp_path, "q.sql", 'SELECT "it\'s" FROM t; -- sp_executesql\n')
+    assert dialect.classify_file(p) == set()
+
+
+def test_unclosed_block_comments_classify_in_linear_time(tmp_path):
+    import time
+    p = w(tmp_path, "u.sql", "/* open\n" * 20000)
+    t0 = time.perf_counter()
+    assert dialect.classify_file(p) == set()
+    assert not dialect.sql_shaped(p)
+    assert time.perf_counter() - t0 < 2

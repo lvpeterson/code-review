@@ -355,12 +355,16 @@ _TSQL_MARKERS = re.compile(
 
 # One linear pass, string-aware (a -- or /* inside a '...' literal is kept),
 # so classifying a multi-megabyte dump stays fast.
-_COMMENT_OR_STRING_RE = re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
+_COMMENT_OR_STRING_RE = re.compile(
+    r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|/\*.*?(?:\*/|\Z)""", re.DOTALL)
 
 
 def _strip_comments(text: str) -> str:
+    """Blank comments, keep string literals and quoted identifiers; drop a
+    leading UTF-8 BOM (read_text_safe leaves U+FEFF in place)."""
+    text = text.lstrip("\ufeff")
     return _COMMENT_OR_STRING_RE.sub(
-        lambda m: m.group() if m.group().startswith("'") else " ", text)
+        lambda m: m.group() if m.group()[0] in "'\"" else " ", text)
 
 
 def _markers_in(text: str, suffix: str) -> set[str]:
