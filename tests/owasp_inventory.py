@@ -127,18 +127,30 @@ def _lang_of(rel: str) -> str | None:
     return parts[1] if parts[0] == "languages" and len(parts) > 2 else None
 
 
+def module_key(rel: str) -> str | None:
+    """`checks/<pkg>/<file>.py` -> `<pkg>`; `checks/<file>.py` -> file stem; else None."""
+    parts = rel.split("/")
+    if parts[0] != "checks" or len(parts) < 2:
+        return None
+    if len(parts) > 2:
+        return parts[1]
+    return Path(parts[1]).stem
+
+
 def _module_families(module: str, seen: frozenset[str] = frozenset()) -> set[str]:
     _, imports, _ = _scan()
     fams: set[str] = set()
     for rel, imps in imports.items():
         if module not in imps or (Path(rel).stem, module) in EXCLUDED_EDGES:
             continue
+        if module_key(rel) == module:
+            continue  # import between files of the same package
         if _lang_of(rel):
             fams.add(_lang_of(rel))
         elif rel == "main.py":
             fams.add("sca")
         elif rel.startswith("checks/"):
-            stem = Path(rel).stem
+            stem = module_key(rel)
             if stem != module and stem not in seen:
                 fams |= _module_families(stem, seen | {module})
     return fams
@@ -155,7 +167,7 @@ def families_of(rid: str) -> set[str]:
         elif rel == "main.py":
             fams.add("sca")
         elif rel.startswith("checks/"):
-            module = Path(rel).stem
+            module = module_key(rel)
             by_func = set()
             if func and not func.startswith("_"):
                 by_func = {_lang_of(r) for r, n in names.items()
