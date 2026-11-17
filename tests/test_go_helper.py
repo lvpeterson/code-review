@@ -1,6 +1,8 @@
 import json
 import os
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -314,7 +316,8 @@ def test_go_version_probe_is_hermetic(monkeypatch):
     monkeypatch.setenv("GOFLAGS", "-mod=mod")
     assert helper.go_version("go") == (1, 26, 2)
     assert seen["env"]["GOTOOLCHAIN"] == "local" and seen["env"]["GOFLAGS"] == ""
-    assert seen["cwd"] is not None
+    assert seen["cwd"] is not None and Path(seen["cwd"]).resolve() != Path.cwd().resolve()
+    assert Path(seen["cwd"]).resolve().parent == Path(tempfile.gettempdir()).resolve()
 
 
 def test_partial_degrade_exact_reason_and_stderr(tmp_path, monkeypatch, capsys):
@@ -364,3 +367,49 @@ def test_run_facts_env_failure_warns_and_uses_target_cwd(tmp_path, monkeypatch, 
     assert "go env -json" in capsys.readouterr().err
     assert seen["facts_kw"]["cwd"] == tmp_path
     assert seen["env_kw"]["env"]["GOTOOLCHAIN"] == "local" and seen["env_kw"]["cwd"] != tmp_path
+
+
+def _plant(directory, name="go-ir"):
+    directory.mkdir(parents=True, exist_ok=True)
+    p = directory / (name + (".exe" if sys.platform == "win32" else ""))
+    p.write_text("x")
+    p.chmod(0o755)
+    return p
+
+
+def test_which_skips_cwd_copy_and_finds_path_copy(tmp_path, monkeypatch):
+    cwd = tmp_path / "scanned"
+    _plant(cwd)
+    real = _plant(tmp_path / "bin")
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(cwd), str(tmp_path / "bin")]))
+    got = helper._which("go-ir")
+    assert got is not None and Path(got).resolve() == real.resolve()
+
+
+def test_which_cwd_only_copy_is_none(tmp_path, monkeypatch):
+    cwd = tmp_path / "scanned"
+    _plant(cwd)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("PATH", str(cwd))
+    assert helper._which("go-ir") is None
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert helper._which("go-ir") is None
+
+
+def test_run_facts_relative_target_is_resolved(tmp_path, monkeypatch):
+    (tmp_path / "sub" / "repo").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        if cmd[1:3] == ["env", "-json"]:
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+        seen["cmd"], seen["kw"] = cmd, kw
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"schema_version": 1}), "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    helper.run_facts(helper.PreflightOutcome(Path("go-ir"), "go", [], None), Path("sub/repo"))
+    root = seen["cmd"][seen["cmd"].index("--root") + 1]
+    assert Path(root).is_absolute() and Path(root) == Path(seen["kw"]["cwd"])
+    assert Path(root) == (tmp_path / "sub" / "repo").resolve()

@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -52,18 +51,28 @@ def _which(name: str) -> str | None:
     for d in os.environ.get("PATH", "").split(os.pathsep):
         if not d or not os.path.isabs(d):
             continue
-        found = shutil.which(name, path=d)
-        if not found or not os.path.isabs(found):
-            continue
         try:
-            resolved = Path(found).resolve()
-            in_cwd = os.path.normcase(str(resolved.parent)) == os.path.normcase(str(cwd))
-            if in_cwd and not resolved.is_relative_to(local_bin):
+            in_cwd = os.path.normcase(str(Path(d).resolve())) == os.path.normcase(str(cwd))
+            if in_cwd and not Path(d).resolve().is_relative_to(local_bin):
                 continue
         except OSError:
             continue
-        return found
+        # Test each candidate directly: shutil.which(path=...) on Windows may
+        # consult the current directory first, which would defeat the skip above.
+        for cand in _candidates(name):
+            p = os.path.join(d, cand)
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
     return None
+
+
+def _candidates(name: str) -> list[str]:
+    if sys.platform != "win32":
+        return [name]
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if e]
+    if os.path.splitext(name)[1].lower() in (e.lower() for e in exts):
+        return [name]
+    return [name + e for e in exts]
 
 
 def find_go() -> str | None:
@@ -304,6 +313,7 @@ def run_facts(outcome: PreflightOutcome, target: Path, timeout: int = 1800) -> d
     """Run `go-ir facts` hermetically on target and return the decoded fact document."""
     if outcome.binary is None or outcome.go is None:
         raise PreflightError("error: run_facts needs a probed go-ir helper (preflight was degraded).")
+    target = target.resolve()  # cwd=target below; a relative path must not resolve against itself
     try:
         # Keep the user's go env (GOENV, GOMODCACHE, GOPATH) but never switch toolchains.
         with tempfile.TemporaryDirectory(prefix="go-ir-probe-") as neutral:
