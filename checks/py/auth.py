@@ -39,14 +39,18 @@ _AUTH_NAME = re.compile(
     r"(?i)auth|login|permission|perm_|role|admin|token|jwt|require|protect|secure|staff"
     r"|superuser|signed_in|logged_in|(?:^|_)user$|current_user|principal|identity"
 )
-_STRICT_AUTH_NAME = re.compile(
-    r"(?i)auth|login|logged_in|signed_in|permission|perm_|role|admin|staff|superuser|jwt"
-    r"|current_user|(?:^|_)user$|principal|identity|(?:^|_)token(?:_|$)"
-)
+_NAME_SEGMENT = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
+_STRICT_SEGMENTS = frozenset({
+    "auth", "authn", "authz", "authenticate", "authenticated", "authorize", "authorized",
+    "authorization", "login", "logged", "signin", "signed", "permission", "permissions",
+    "perm", "perms", "role", "roles", "admin", "staff", "superuser", "jwt", "principal",
+    "identity", "token",
+})
 _AUTH_EXC = re.compile(
     r"^(PermissionDenied|NotAuthenticated|AuthenticationFailed|Unauthori[sz]ed|Forbidden"
     r"|AccessDenied|InvalidToken|ExpiredSignature|LoginRequired|AuthError|AuthenticationError"
-    r"|Http401|Http403)(Error|Exception)?$"
+    r"|Http401|Http403|HttpResponseForbidden|HttpResponseUnauthorized|HTTPForbidden"
+    r"|HTTPUnauthorized)(Error|Exception)?$"
 )
 _VERIFY_LEAF = re.compile(
     r"(?i)^(verify_(token|jwt|password|signature|session|auth|user|credentials|id_token)"
@@ -62,7 +66,10 @@ _VERIFY_QUALIFIED = frozenset({
 _LOGIN_PATH = re.compile(r"(^|/)(accounts/)?(login|signin|sign_in)/?(\?|$)")
 _LOGIN_ENDPOINT = re.compile(r"(^|[._:])(login|signin|sign_in)$")
 _URL_BUILDERS = frozenset({"url_for", "reverse", "reverse_lazy"})
-_CODE_NAME = re.compile(r"(?i)^(HTTP_)?(401|403)(_\w+)?$|UNAUTHORIZED|FORBIDDEN")
+_CODE_NAME = re.compile(
+    r"(?i)^(HTTP_)?(401|403)(_\w+)?$|^(HTTP_)?(401_)?UNAUTHORI[SZ]ED$|^(HTTP_)?(403_)?FORBIDDEN$"
+)
+_UNVERIFIED_KW = frozenset({"verify", "verify_signature"})
 _REDIRECTS = frozenset({"redirect", "HttpResponseRedirect"})
 _PERMISSION_METHODS = frozenset({"has_permission", "has_object_permission"})
 _CLASS_ENTRY_METHODS = _PERMISSION_METHODS | frozenset({
@@ -76,6 +83,16 @@ def is_auth_named(name: str) -> bool:
     return bool(_AUTH_NAME.search(name))
 
 
+def _is_strict_auth_name(name: str) -> bool:
+    """Segment-based: split on `_` and CamelCase so `validate_author` is not auth-shaped."""
+    segs = [x.lower() for x in _NAME_SEGMENT.findall(name)]
+    if not segs:
+        return False
+    if any(x in _STRICT_SEGMENTS for x in segs) or segs[-1] == "user":
+        return True
+    return any(a == "current" and b == "user" for a, b in zip(segs, segs[1:]))
+
+
 def _leaf(name: str) -> str:
     return name.rpartition(".")[2]
 
@@ -84,9 +101,9 @@ def _is_deny_code(expr: ast.AST) -> bool:
     if isinstance(expr, ast.Constant):
         return expr.value in _DENY_CODES and not isinstance(expr.value, bool)
     if isinstance(expr, ast.Attribute):
-        return bool(_CODE_NAME.search(expr.attr))
+        return bool(_CODE_NAME.match(expr.attr))
     if isinstance(expr, ast.Name):
-        return bool(_CODE_NAME.search(expr.id))
+        return bool(_CODE_NAME.match(expr.id))
     return False
 
 
@@ -120,7 +137,21 @@ def _exc_name(expr: ast.AST) -> str:
 
 
 def _first_arg_deny_code(call: ast.Call) -> bool:
-    return bool(call.args) and isinstance(call.args[0], ast.Constant) and _is_deny_code(call.args[0])
+    return bool(call.args) and _is_deny_code(call.args[0])
+
+
+def _is_unverified(call: ast.Call) -> bool:
+    """A verifier call that explicitly turns signature checking off proves nothing."""
+    for kw in call.keywords:
+        v = kw.value
+        if kw.arg in _UNVERIFIED_KW and isinstance(v, ast.Constant) and v.value is False:
+            return True
+        if kw.arg == "options" and isinstance(v, ast.Dict):
+            for k, val in zip(v.keys, v.values):
+                if (isinstance(k, ast.Constant) and k.value == "verify_signature"
+                        and isinstance(val, ast.Constant) and val.value is False):
+                    return True
+    return False
 
 
 def _call_strength(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[str]:
@@ -140,19 +171,20 @@ def _call_strength(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[
     if leaf in ("abort", "HTTPException"):
         return "strong" if _first_arg_deny_code(call) else "weak"
     if name in _VERIFY_QUALIFIED or _VERIFY_LEAF.match(leaf):
-        return "strong"
+        return None if _is_unverified(call) else "strong"
     if leaf == "HttpResponseNotAllowed":
         return "weak"
     return None
 
 
-def _node_strength(project: PyProject, sym: Symbol, node: ast.AST) -> Optional[str]:
+def _node_strength(project: PyProject, sym: Symbol, node: ast.AST,
+                   in_handler: bool = False) -> Optional[str]:
     if isinstance(node, ast.Raise):
-        if node.exc is None:
-            return "weak"
-        if _AUTH_EXC.match(_exc_name(node.exc)):
+        if node.exc is not None and _AUTH_EXC.match(_exc_name(node.exc)):
             return "strong"
-        return "weak"
+        # A bare raise or any raise inside an except handler is error propagation,
+        # not a decision to deny the request.
+        return None if node.exc is None or in_handler else "weak"
     if isinstance(node, ast.Return):
         v = node.value
         if isinstance(v, ast.Tuple) and v.elts and _is_deny_code(v.elts[-1]):
@@ -172,10 +204,12 @@ def _own_strength(project: PyProject, sym: Symbol) -> Optional[str]:
                 v = r.value
                 if not (isinstance(v, ast.Constant) and v.value is True):
                     return "strong"
-    for n in ast.walk(node):
-        best = _max(best, _node_strength(project, sym, n))
-        if best == "strong":
-            break
+    stack: list[tuple[ast.AST, bool]] = [(node, False)]
+    while stack and best != "strong":
+        n, in_handler = stack.pop()
+        best = _max(best, _node_strength(project, sym, n, in_handler))
+        child_in = in_handler or isinstance(n, ast.ExceptHandler)
+        stack.extend((c, child_in) for c in ast.iter_child_nodes(n))
     return best
 
 
@@ -216,7 +250,7 @@ def body_denies(project: PyProject, sym: Symbol, depth: int = 3) -> bool:
     or weak evidence (a bare raise/abort) in the symbol's own body when its name is
     strictly auth-shaped. Validators and 404 helpers that only raise are not guards."""
     s = deny_strength(project, sym, depth)
-    return s == "strong" or (s == "weak" and bool(_STRICT_AUTH_NAME.search(_leaf(sym.qualname))))
+    return s == "strong" or (s == "weak" and bool(_is_strict_auth_name(_leaf(sym.qualname))))
 
 
 @dataclass
@@ -234,7 +268,7 @@ def classify_guard(project: PyProject, module: str, dotted: str, known: set[str]
     if sym is not None and sym.kind != "assign":
         if body_denies(project, sym):
             return Guard(dotted, "protects", sym)
-        return Guard(dotted, "never" if _STRICT_AUTH_NAME.search(leaf) else "not_guard", sym)
+        return Guard(dotted, "never" if _is_strict_auth_name(_leaf(sym.qualname)) else "not_guard", sym)
     if sym is not None:
         # Rebound in the project (e.g. `x = factory()`): its behaviour is not visible,
         # so a known library name must not be trusted here.
