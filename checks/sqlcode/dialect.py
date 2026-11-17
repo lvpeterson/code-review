@@ -20,7 +20,7 @@ def _mask_plsql(lines: list[str], mask_strings: bool) -> tuple[list[str], bool]:
     When mask_strings=True also blanks single-quoted string contents, but
     keeps the delimiting quotes themselves -- so 'abc' becomes '   '. Rules
     still can't see keywords inside a literal, but can tell a literal was
-    there (INJ-4's "first argument isn't a literal" check depends on it), and
+    there (PLSQL-INJ-004's "first argument isn't a literal" check depends on it), and
     the operand walker can find literal boundaries without re-lexing. The ''
     in-string escape is blanked to two spaces, so in fully masked text every
     remaining quote is a real delimiter.
@@ -212,7 +212,7 @@ def extract_handler_block(
     inside the handler are depth-tracked so a CASE's WHEN, an EXIT WHEN, or
     a nested block's END doesn't end the handler early.
 
-    Scoping EXC-2 to this (instead of the whole enclosing unit) is what stops
+    Scoping PLSQL-EXC-002 to this (instead of the whole enclosing unit) is what stops
     a RAISE somewhere else in the procedure from hiding a handler that
     genuinely swallows the exception.
 

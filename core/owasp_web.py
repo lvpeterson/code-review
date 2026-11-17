@@ -157,16 +157,16 @@ _add(["LMB-014"], "A07", "A07", "API2")
 _add(["LMB-015"], "A02", "A05", "API8")                      # as DNL-CFG-007
 # Oracle PL/SQL (checks/sqlcode/plsql_rules.py). Stored code has no HTTP surface, so no
 # API tag is mapped.
-_add([f"INJ-{n}" for n in range(1, 7)], "A05", "A03", None)
-_add(["EXC-1", "EXC-2", "EXC-3"], "A10", "A04", None)        # as DNL-ERR-003
-_add([f"AUTHZ-{n}" for n in range(1, 6)], "A01", "A01", None)
-_add(["CRED-1", "CRED-2", "CRED-3"], "A07", "A07", None)
-_add(["NET-1"], "A01", "A10", None)                          # outbound UTL_HTTP: SSRF-shaped
-_add(["NET-2", "PRIV-3", "SYN-1"], "A01", "A01", None)
-_add(["NET-3", "PRIV-1", "PRIV-2", "XSS-1", "XSS-2"], "A05", "A03", None)
-_add(["NET-4", "DATA-2"], "A04", "A02", None)
-_add([f"CRYPTO-{n}" for n in range(1, 5)], "A04", "A02", None)
-_add(["PRAGMA-1", "DATA-1"], "A06", "A04", None)
+_add([f"PLSQL-INJ-00{n}" for n in range(1, 7)], "A05", "A03", None)
+_add(["PLSQL-EXC-001", "PLSQL-EXC-002", "PLSQL-EXC-003"], "A10", "A04", None)        # as DNL-ERR-003
+_add([f"PLSQL-AUTHZ-00{n}" for n in range(1, 6)], "A01", "A01", None)
+_add(["PLSQL-CRED-001", "PLSQL-CRED-002", "PLSQL-CRED-003"], "A07", "A07", None)
+_add(["PLSQL-NET-001"], "A01", "A10", None)                          # outbound UTL_HTTP: SSRF-shaped
+_add(["PLSQL-NET-002", "PLSQL-PRIV-003", "PLSQL-SYN-001"], "A01", "A01", None)
+_add(["PLSQL-NET-003", "PLSQL-PRIV-001", "PLSQL-PRIV-002", "PLSQL-XSS-001", "PLSQL-XSS-002"], "A05", "A03", None)
+_add(["PLSQL-NET-004", "PLSQL-DATA-002"], "A04", "A02", None)
+_add([f"PLSQL-CRYPTO-00{n}" for n in range(1, 5)], "A04", "A02", None)
+_add(["PLSQL-TXN-001", "PLSQL-DATA-001"], "A06", "A04", None)
 
 # ---------------------------------------------------------------------------
 # Infrastructure rules (Terraform, IAM policy JSON, GitLab CI, shell, repo

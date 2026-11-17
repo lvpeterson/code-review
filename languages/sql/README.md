@@ -7,7 +7,7 @@ it all lands in the HTML report's **Findings** tab, in `--sarif`, and in
 `--fail-on`.
 
 The rules and engine live in `checks/sqlcode/`. `plsql_analyzer.py` is only
-the adapter from `PlsqlHit` to `core.models.Finding`. To scan only the
+the adapter from `SqlHit` to `core.models.Finding`. To scan only the
 PL/SQL in a mixed repo, use `--language sql`.
 
 ## Detection
@@ -37,90 +37,110 @@ running them anyway would look like a clean bill of health.
 - **Masking**: comments are always blanked before matching. String
   contents are blanked too (the quotes themselves are kept, so `'abc'`
   becomes `'   '`), except for rules that have to see inside a literal
-  (`CRED-1`, `CRED-3`, `CRYPTO-4`, `AUTHZ-5`) and the `||`-chain rules. So
-  `'EXECUTE IMMEDIATE ...'` inside a log message can't fire `INJ-*`, but
+  (`PLSQL-CRED-001`, `PLSQL-CRED-003`, `PLSQL-CRYPTO-004`, `PLSQL-AUTHZ-005`) and the `||`-chain rules. So
+  `'EXECUTE IMMEDIATE ...'` inside a log message can't fire `PLSQL-INJ-*`, but
   rules can still tell a literal was there.
 - **Post checks** (`Rule.post_check`): for rules a one-line regex can't
   decide, a function sees the whole file. `top_level_operands()` splits an
   expression into its depth-0 `||` operands, parens and literals aware.
-  INJ-6, XSS-1/2, AUTHZ-2 and AUTHZ-5 use this.
-- **Literal-only `||` chains are suppressed** (`INJ-1/2/3`): a chain built
+  PLSQL-INJ-006, PLSQL-XSS-001/002, PLSQL-AUTHZ-002 and PLSQL-AUTHZ-005 use this.
+- **Literal-only `||` chains are suppressed** (`PLSQL-INJ-001/002/003`): a chain built
   only from string or number literals isn't injectable. The chain walker
   follows `||` across wrapped lines.
 - **Block checks**: some rules are dropped if a pattern appears in the
   surrounding code. For most rules that's the enclosing
   PROCEDURE/FUNCTION/TRIGGER/PACKAGE BODY, found by BEGIN/END depth
-  counting that skips nested local subprograms as opaque units. **EXC-2
+  counting that skips nested local subprograms as opaque units. **PLSQL-EXC-002
   only looks at its own handler**: from `WHEN OTHERS THEN` to the next
   sibling `WHEN` or the closing `END`. Nested BEGIN, CASE and LOOP blocks
   are depth-tracked, so a CASE's `WHEN` or an `EXIT WHEN` doesn't end the
   handler early.
 - **Dedup**: when several rules fire on one line, the highest-severity one
   is kept and the rest appear in its title as `[also matched: ...]`. For
-  example, `EXC-3` and `AUTHZ-2` both fire on a bare `CREATE PROCEDURE`.
+  example, `PLSQL-EXC-003` and `PLSQL-AUTHZ-002` both fire on a bare `CREATE PROCEDURE`.
 - **Confidence**: `REVIEW` rules (shown with a "review" badge in the HTML
   report, `[REVIEW]` in the console, `properties.confidence` in SARIF) are
   ones the rule itself can't decide. The rest are `CONFIRM`.
-- `CUSTOM_LOG_CALLS` at the top of `checks/sqlcode/`: add a project's own
-  error-logging procedure names there so EXC-2 stops flagging handlers
+- `CUSTOM_LOG_CALLS` at the top of `checks/sqlcode/plsql_rules.py`: add a project's own
+  error-logging procedure names there so PLSQL-EXC-002 stops flagging handlers
   that call them.
 
 ## Rules
 
 | ID | Sev | What |
 |---|---|---|
-| INJ-1 | high | `EXECUTE IMMEDIATE` with `\|\|` concatenation of a non-literal |
-| INJ-2 | high | `DBMS_SQL.PARSE` with `\|\|` concatenation |
-| INJ-3 | high | `OPEN c FOR` with `\|\|` concatenation |
-| INJ-4 | medium (review) | `EXECUTE IMMEDIATE <variable>`: trace the variable |
-| INJ-5 | high (review) | dynamic identifier (`FROM`/`INTO`/`TABLE` + `\|\|`) with no `DBMS_ASSERT` in the unit |
-| INJ-6 | high | `EXECUTE IMMEDIATE v` / `OPEN c FOR v` / `DBMS_SQL.PARSE(c, v)` where `v` is assigned in the same unit from a `\|\|` chain with an operand that isn't a literal, `v` itself, or `DBMS_ASSERT.*(...)` |
-| EXC-1 | high | `WHEN OTHERS THEN NULL;` |
-| EXC-2 | high (review) | `WHEN OTHERS` handler with no RAISE or logging call in that handler |
-| EXC-3 | medium (review) | `CREATE PROCEDURE/FUNCTION` with no `EXCEPTION` section |
-| AUTHZ-1 | medium (review) | `AUTHID DEFINER` |
-| AUTHZ-2 | medium (review) | no `AUTHID` clause in the unit header (so it defaults to definer rights). Specs and standalone units only; a `PACKAGE BODY` can't carry AUTHID |
-| AUTHZ-3 | high | `GRANT ... TO PUBLIC` |
-| AUTHZ-4 | high | DBA / SYSDBA / RESOURCE / CONNECT / `* ANY` grants |
-| AUTHZ-5 | high (review) | `SYS_CONTEXT('USERENV', 'CLIENT_IDENTIFIER'\|'CLIENT_INFO'\|'MODULE'\|'ACTION'\|'OS_USER'\|'HOST'\|'TERMINAL')` in a condition on the same line (after IF/ELSIF/WHEN/WHERE/AND/OR/CASE, or directly compared). These values are client-controlled |
-| XSS-1 | high | `HTP.P/PRINT/PRN(...)` with a `\|\|` chain containing an operand not wrapped in `HTF.ESCAPE_SC`/`ESCAPE_URL`, `APEX_ESCAPE.*` or `UTL_URL.ESCAPE` |
-| XSS-2 | medium (review) | `HTP.P/PRINT/PRN(v)` with a single unescaped non-literal value |
-| CRED-1 | high | `password := 'literal'` / `=> 'literal'` |
-| CRED-2 | high | `IDENTIFIED BY` in DDL |
-| CRED-3 | medium | `UTL_HTTP`/`DBMS_LDAP`/`UTL_SMTP` call with two or more string literals |
-| NET-1 | medium (review) | `UTL_HTTP` request with no ACL reference in the unit |
-| NET-2 | medium (review) | `UTL_FILE` read or write |
-| NET-3 | high (review) | `DBMS_SCHEDULER` EXTERNAL job (OS command) |
-| NET-4 | low (review) | `DBMS_PIPE` |
-| CRYPTO-1 | high | DES/3DES/RC4 through `DBMS_CRYPTO` |
-| CRYPTO-2 | high | `DBMS_OBFUSCATION_TOOLKIT` |
-| CRYPTO-3 | high | `HASH_MD5` |
-| CRYPTO-4 | medium (review) | hardcoded key or IV literal in `DBMS_CRYPTO.ENCRYPT/DECRYPT` |
-| PRAGMA-1 | medium (review) | `PRAGMA AUTONOMOUS_TRANSACTION` |
-| PRIV-1 | high | dynamic `GRANT` through `EXECUTE IMMEDIATE` |
-| PRIV-2 | high | dynamic `DROP`/`TRUNCATE` through `EXECUTE IMMEDIATE` |
-| PRIV-3 | medium (review) | `DBMS_SESSION.SET_CONTEXT` |
-| SYN-1 | medium (review) | `CREATE PUBLIC SYNONYM` |
-| DATA-1 | low (review) | `SELECT * FROM` |
-| DATA-2 | medium (review) | PII/financial column names (SSN, CARD_NUMBER, DOB, ...) |
+| PLSQL-INJ-001 | high | `EXECUTE IMMEDIATE` with `\|\|` concatenation of a non-literal |
+| PLSQL-INJ-002 | high | `DBMS_SQL.PARSE` with `\|\|` concatenation |
+| PLSQL-INJ-003 | high | `OPEN c FOR` with `\|\|` concatenation |
+| PLSQL-INJ-004 | medium (review) | `EXECUTE IMMEDIATE <variable>`: trace the variable |
+| PLSQL-INJ-005 | high (review) | dynamic identifier (`FROM`/`INTO`/`TABLE` + `\|\|`) with no `DBMS_ASSERT` in the unit |
+| PLSQL-INJ-006 | high | `EXECUTE IMMEDIATE v` / `OPEN c FOR v` / `DBMS_SQL.PARSE(c, v)` where `v` is assigned in the same unit from a `\|\|` chain with an operand that isn't a literal, `v` itself, or `DBMS_ASSERT.*(...)` |
+| PLSQL-EXC-001 | high | `WHEN OTHERS THEN NULL;` |
+| PLSQL-EXC-002 | high (review) | `WHEN OTHERS` handler with no RAISE or logging call in that handler |
+| PLSQL-EXC-003 | medium (review) | `CREATE PROCEDURE/FUNCTION` with no `EXCEPTION` section |
+| PLSQL-AUTHZ-001 | medium (review) | `AUTHID DEFINER` |
+| PLSQL-AUTHZ-002 | medium (review) | no `AUTHID` clause in the unit header (so it defaults to definer rights). Specs and standalone units only; a `PACKAGE BODY` can't carry AUTHID |
+| PLSQL-AUTHZ-003 | high | `GRANT ... TO PUBLIC` |
+| PLSQL-AUTHZ-004 | high | DBA / SYSDBA / RESOURCE / CONNECT / `* ANY` grants |
+| PLSQL-AUTHZ-005 | high (review) | `SYS_CONTEXT('USERENV', 'CLIENT_IDENTIFIER'\|'CLIENT_INFO'\|'MODULE'\|'ACTION'\|'OS_USER'\|'HOST'\|'TERMINAL')` in a condition on the same line (after IF/ELSIF/WHEN/WHERE/AND/OR/CASE, or directly compared). These values are client-controlled |
+| PLSQL-XSS-001 | high | `HTP.P/PRINT/PRN(...)` with a `\|\|` chain containing an operand not wrapped in `HTF.ESCAPE_SC`/`ESCAPE_URL`, `APEX_ESCAPE.*` or `UTL_URL.ESCAPE` |
+| PLSQL-XSS-002 | medium (review) | `HTP.P/PRINT/PRN(v)` with a single unescaped non-literal value |
+| PLSQL-CRED-001 | high | `password := 'literal'` / `=> 'literal'` |
+| PLSQL-CRED-002 | high | `IDENTIFIED BY` in DDL |
+| PLSQL-CRED-003 | medium | `UTL_HTTP`/`DBMS_LDAP`/`UTL_SMTP` call with two or more string literals |
+| PLSQL-NET-001 | medium (review) | `UTL_HTTP` request with no ACL reference in the unit |
+| PLSQL-NET-002 | medium (review) | `UTL_FILE` read or write |
+| PLSQL-NET-003 | high (review) | `DBMS_SCHEDULER` EXTERNAL job (OS command) |
+| PLSQL-NET-004 | low (review) | `DBMS_PIPE` |
+| PLSQL-CRYPTO-001 | high | DES/3DES/RC4 through `DBMS_CRYPTO` |
+| PLSQL-CRYPTO-002 | high | `DBMS_OBFUSCATION_TOOLKIT` |
+| PLSQL-CRYPTO-003 | high | `HASH_MD5` |
+| PLSQL-CRYPTO-004 | medium (review) | hardcoded key or IV literal in `DBMS_CRYPTO.ENCRYPT/DECRYPT` |
+| PLSQL-TXN-001 | medium (review) | `PRAGMA AUTONOMOUS_TRANSACTION` |
+| PLSQL-PRIV-001 | high | dynamic `GRANT` through `EXECUTE IMMEDIATE` |
+| PLSQL-PRIV-002 | high | dynamic `DROP`/`TRUNCATE` through `EXECUTE IMMEDIATE` |
+| PLSQL-PRIV-003 | medium (review) | `DBMS_SESSION.SET_CONTEXT` |
+| PLSQL-SYN-001 | medium (review) | `CREATE PUBLIC SYNONYM` |
+| PLSQL-DATA-001 | low (review) | `SELECT * FROM` |
+| PLSQL-DATA-002 | medium (review) | PII/financial column names (SSN, CARD_NUMBER, DOB, ...) |
 
 ## Still manual
 
-- **Taint**: every rule here only detects that a pattern is present. INJ-1
+- **Taint**: every rule here only detects that a pattern is present. PLSQL-INJ-001
   says a non-literal was concatenated in, not that the value came from a
   caller. Trace the procedure's parameters back to whoever calls it,
   including app-side code that SQLI-001 may or may not have flagged.
-- **Concatenation in an earlier statement**: INJ-6 follows `v_sql` back to
+- **Concatenation in an earlier statement**: PLSQL-INJ-006 follows `v_sql` back to
   its `:=` assignments in the same unit, but no further: a package-level
   variable, a value built in another procedure and passed in, or one
-  filled via `SELECT ... INTO` still only shows as INJ-4 (review).
-- **USERENV through a variable**: AUTHZ-5 only fires when the
+  filled via `SELECT ... INTO` still only shows as PLSQL-INJ-004 (review).
+- **USERENV through a variable**: PLSQL-AUTHZ-005 only fires when the
   `SYS_CONTEXT` call is in the condition itself. `v := SYS_CONTEXT(...)`
   then `IF v = 'admin'` isn't followed.
-- **Other HTP output**: XSS-1/2 cover `HTP.P/PRINT/PRN`. Tag helpers
+- **Other HTP output**: PLSQL-XSS-001/002 cover `HTP.P/PRINT/PRN`. Tag helpers
   (`HTP.TABLEDATA(v)`, `HTP.ANCHOR(...)`) and APEX region source
   aren't checked.
-- **Definer-rights exposure**: AUTHZ-1/2 flag the clause. Who holds
+- **Definer-rights exposure**: PLSQL-AUTHZ-001/002 flag the clause. Who holds
   `EXECUTE` on the unit, and what the owning schema can reach, comes from
   the grants (often in a separate schema/DBA repo), not from this code.
 - **Other dialects**: T-SQL and PL/pgSQL have no analyzer yet (see Detection).
+
+## Rule id migration
+
+Oracle rule ids now carry a `PLSQL-` prefix and a three-digit number.
+
+| Old | New |
+|---|---|
+| `INJ-1`..`INJ-6` | `PLSQL-INJ-001`..`PLSQL-INJ-006` |
+| `EXC-1`..`EXC-3` | `PLSQL-EXC-001`..`PLSQL-EXC-003` |
+| `AUTHZ-1`..`AUTHZ-5` | `PLSQL-AUTHZ-001`..`PLSQL-AUTHZ-005` |
+| `CRED-1`..`CRED-3` | `PLSQL-CRED-001`..`PLSQL-CRED-003` |
+| `NET-1`..`NET-4` | `PLSQL-NET-001`..`PLSQL-NET-004` |
+| `CRYPTO-1`..`CRYPTO-4` | `PLSQL-CRYPTO-001`..`PLSQL-CRYPTO-004` |
+| `PRAGMA-1` | `PLSQL-TXN-001` |
+| `PRIV-1`..`PRIV-3` | `PLSQL-PRIV-001`..`PLSQL-PRIV-003` |
+| `XSS-1`, `XSS-2` | `PLSQL-XSS-001`, `PLSQL-XSS-002` |
+| `SYN-1` | `PLSQL-SYN-001` |
+| `DATA-1`, `DATA-2` | `PLSQL-DATA-001`, `PLSQL-DATA-002` |
+
+Hard rename: update baselines, allowlists and `--fail-on` filters that name the old ids.

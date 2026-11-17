@@ -16,7 +16,7 @@ from checks.sqlcode.engine import (
 from checks.sqlcode.files import iter_sql_files
 
 # ── User-configurable "this counts as error logging" identifiers ────────────
-# Add any project-specific error-logging procedure/package names here so EXC-2
+# Add any project-specific error-logging procedure/package names here so PLSQL-EXC-002
 # (WHEN OTHERS THEN without RAISE or logging) stops flagging handlers that
 # call an in-house logger it doesn't already recognise. Matched case-
 # insensitively as a whole word/qualified call -- a raw name like "msg_log"
@@ -34,7 +34,7 @@ _EXC2_LOG_CALLS = (
 
 RULES: list[Rule] = [
     # ── SQL Injection ──────────────────────────────────────────────────────
-    Rule("INJ-1", "SQL Injection", "HIGH",
+    Rule("PLSQL-INJ-001", "SQL Injection", "HIGH",
          "EXECUTE IMMEDIATE with string concatenation",
          r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\|\|',
          "Build the SQL string with bind-variable placeholders (:var) and pass values "
@@ -43,7 +43,7 @@ RULES: list[Rule] = [
          literal_concat_suppress=True,
          chain_anchor_pattern=r'(?i)\bEXECUTE\s+IMMEDIATE\s+'),
 
-    Rule("INJ-2", "SQL Injection", "HIGH",
+    Rule("PLSQL-INJ-002", "SQL Injection", "HIGH",
          "DBMS_SQL.PARSE with string concatenation",
          r'(?i)\bDBMS_SQL\s*\.\s*PARSE\s*\([^;]*\|\|',
          "Use DBMS_SQL.BIND_VARIABLE instead of concatenating input into the SQL text "
@@ -51,7 +51,7 @@ RULES: list[Rule] = [
          literal_concat_suppress=True,
          chain_anchor_pattern=r'(?i)\bDBMS_SQL\s*\.\s*PARSE\s*\('),
 
-    Rule("INJ-3", "SQL Injection", "HIGH",
+    Rule("PLSQL-INJ-003", "SQL Injection", "HIGH",
          "REF CURSOR opened FOR with string concatenation",
          r'(?i)\bOPEN\s+\w+\s+FOR\s+[^;]*\|\|',
          "Use OPEN cursor FOR query USING bind_var instead of concatenating user input "
@@ -59,7 +59,7 @@ RULES: list[Rule] = [
          literal_concat_suppress=True,
          chain_anchor_pattern=r'(?i)\bOPEN\s+\w+\s+FOR\s+'),
 
-    Rule("INJ-4", "SQL Injection", "MEDIUM",
+    Rule("PLSQL-INJ-004", "SQL Injection", "MEDIUM",
          "EXECUTE IMMEDIATE with a variable first argument (verify taint)",
          # [nNqQ]? covers N'...' and q'[...]' literals. Matched against fully
          # masked text, which keeps a literal's quotes, so a parameterized
@@ -69,20 +69,20 @@ RULES: list[Rule] = [
          + "to that variable and confirm no unsanitised input reaches it.",
          confidence="REVIEW"),
 
-    Rule("INJ-6", "SQL Injection", "HIGH",
+    Rule("PLSQL-INJ-006", "SQL Injection", "HIGH",
          "Dynamic SQL variable built by concatenating a non-literal",
          r"(?i)(?:\bEXECUTE\s+IMMEDIATE\s+|\bOPEN\s+\w+\s+FOR\s+"
          r"|\bDBMS_SQL\s*\.\s*PARSE\s*\(\s*\w+\s*,\s*)"
          r"(?![nNqQ]?')(?!(?:SELECT|WITH)\b)(?P<var>[A-Za-z_][\w$#]*)\b(?!\s*[(.])",
          "The variable executed here is assigned, somewhere in this unit, from a || "
          + "chain that includes a non-literal operand -- the two-statement form of "
-         + "INJ-1/2/3. Rebuild it with bind placeholders and pass the values via USING "
+         + "PLSQL-INJ-001/002/003. Rebuild it with bind placeholders and pass the values via USING "
          + "(or DBMS_SQL.BIND_VARIABLE); wrap any dynamic identifier in DBMS_ASSERT.",
          post_check="var_built_by_concat",
          block_note="Assignment found in this unit that concatenates a non-literal into "
                     + "this variable."),
 
-    Rule("INJ-5", "SQL Injection", "HIGH",
+    Rule("PLSQL-INJ-005", "SQL Injection", "HIGH",
          "Dynamic identifier built via || without DBMS_ASSERT validation",
          r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\b(?:FROM|INTO|UPDATE|TABLE)\b[^;]*\|\|',
          "Table and column names inserted dynamically must be validated with "
@@ -94,14 +94,14 @@ RULES: list[Rule] = [
          confidence="REVIEW"),
 
     # ── Exception Handling ─────────────────────────────────────────────────
-    Rule("EXC-1", "Exception Handling", "HIGH",
+    Rule("PLSQL-EXC-001", "Exception Handling", "HIGH",
          "WHEN OTHERS THEN NULL -- silently swallows all exceptions",
          r'(?i)\bWHEN\s+OTHERS\s+THEN\s+NULL\s*;',
          "Silently discarding all exceptions hides bugs and security events; "
          + "at minimum log the error via DBMS_OUTPUT, an audit table, or "
          + "RAISE_APPLICATION_ERROR before continuing."),
 
-    Rule("EXC-2", "Exception Handling", "HIGH",
+    Rule("PLSQL-EXC-002", "Exception Handling", "HIGH",
          "WHEN OTHERS THEN without RAISE or error logging",
          r'(?i)\bWHEN\s+OTHERS\s+THEN\b',
          "Catching OTHERS without re-raising or logging hides failures; "
@@ -117,7 +117,7 @@ RULES: list[Rule] = [
          confidence="REVIEW",
          block_scope="handler"),
 
-    Rule("EXC-3", "Exception Handling", "MEDIUM",
+    Rule("PLSQL-EXC-003", "Exception Handling", "MEDIUM",
          "Stored program unit without an EXCEPTION block",
          r'(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:PROCEDURE|FUNCTION)\b',
          "Every stored program unit that may encounter run-time errors should have "
@@ -129,7 +129,7 @@ RULES: list[Rule] = [
          confidence="REVIEW"),
 
     # ── Invoker / Definer Rights ───────────────────────────────────────────
-    Rule("AUTHZ-1", "Invoker & Definer Rights", "MEDIUM",
+    Rule("PLSQL-AUTHZ-001", "Invoker & Definer Rights", "MEDIUM",
          "AUTHID DEFINER -- unit runs with schema-owner privileges",
          r'(?i)\bAUTHID\s+DEFINER\b',
          "DEFINER rights means the unit executes as the owning schema; if "
@@ -138,7 +138,7 @@ RULES: list[Rule] = [
          + "elevation is intentional and all inputs are strictly validated.",
          confidence="REVIEW"),
 
-    Rule("AUTHZ-2", "Invoker & Definer Rights", "MEDIUM",
+    Rule("PLSQL-AUTHZ-002", "Invoker & Definer Rights", "MEDIUM",
          "CREATE PROCEDURE/FUNCTION/PACKAGE without explicit AUTHID clause",
          # Not PACKAGE BODY: AUTHID is only legal in the package spec, so a body
          # can never carry it and used to be flagged unconditionally.
@@ -151,14 +151,14 @@ RULES: list[Rule] = [
                     + "unit defaults to DEFINER (owner) rights.",
          confidence="REVIEW"),
 
-    Rule("AUTHZ-3", "Invoker & Definer Rights", "HIGH",
+    Rule("PLSQL-AUTHZ-003", "Invoker & Definer Rights", "HIGH",
          "GRANT TO PUBLIC -- privilege exposed to every database user",
          r'(?i)\bGRANT\b[^;]+\bTO\s+PUBLIC\b',
          "Granting any privilege to PUBLIC exposes it to every current and future "
          + "schema including untrusted application accounts; grant only to specific "
          + "roles or named accounts that genuinely require the access."),
 
-    Rule("AUTHZ-4", "Invoker & Definer Rights", "HIGH",
+    Rule("PLSQL-AUTHZ-004", "Invoker & Definer Rights", "HIGH",
          "DBA or highly privileged system role / ANY privilege granted",
          r'(?i)\bGRANT\s+(?:DBA|SYSDBA|SYSOPER|RESOURCE|CONNECT'
          r'|EXECUTE\s+ANY|SELECT\s+ANY|DROP\s+ANY|CREATE\s+ANY'
@@ -167,7 +167,7 @@ RULES: list[Rule] = [
          + "never be granted to application accounts; use fine-grained object "
          + "privileges scoped to the exact objects the account needs."),
 
-    Rule("AUTHZ-5", "Invoker & Definer Rights", "HIGH",
+    Rule("PLSQL-AUTHZ-005", "Invoker & Definer Rights", "HIGH",
          "Access decision based on a client-supplied USERENV attribute",
          r"(?i)\bSYS_CONTEXT\s*\(\s*'USERENV'\s*,\s*'(?:CLIENT_IDENTIFIER|CLIENT_INFO"
          r"|MODULE|ACTION|OS_USER|HOST|TERMINAL)'\s*\)",
@@ -183,7 +183,7 @@ RULES: list[Rule] = [
          confidence="REVIEW"),
 
     # ── Hardcoded Credentials ──────────────────────────────────────────────
-    Rule("CRED-1", "Hardcoded Credentials", "HIGH",
+    Rule("PLSQL-CRED-001", "Hardcoded Credentials", "HIGH",
          "Hardcoded password / secret in variable assignment or named parameter call",
          r"(?i)(?:password|passwd|pwd|secret|api_key|apikey|credential|token)"
          r"\b[^;]*(?::=|=>)\s*'[^']{4,}'",
@@ -192,7 +192,7 @@ RULES: list[Rule] = [
          + "never commit plaintext secrets.",
          match_in_strings=True),
 
-    Rule("CRED-2", "Hardcoded Credentials", "HIGH",
+    Rule("PLSQL-CRED-002", "Hardcoded Credentials", "HIGH",
          "IDENTIFIED BY in DDL -- hardcoded password for user/DB link creation",
          r'(?i)\bIDENTIFIED\s+BY\s+\S',
          "IDENTIFIED BY stores the password in the DDL statement itself; passwords "
@@ -201,7 +201,7 @@ RULES: list[Rule] = [
          + "Store for DB links; for user creation, rotate passwords immediately via "
          + "a privileged provisioning process rather than embedding them in scripts."),
 
-    Rule("CRED-3", "Hardcoded Credentials", "MEDIUM",
+    Rule("PLSQL-CRED-003", "Hardcoded Credentials", "MEDIUM",
          "UTL_HTTP / DBMS_LDAP / UTL_SMTP call with multiple string literals "
          + "(possible inline credentials)",
          r"(?i)\b(?:UTL_HTTP|DBMS_LDAP|UTL_SMTP)\b[^;]*'[^']{4,}'[^;]*'[^']{4,}'",
@@ -211,7 +211,7 @@ RULES: list[Rule] = [
          match_in_strings=True),
 
     # ── File & Network Access ──────────────────────────────────────────────
-    Rule("NET-1", "File & Network Access", "MEDIUM",
+    Rule("PLSQL-NET-001", "File & Network Access", "MEDIUM",
          "UTL_HTTP outbound call -- verify ACL restriction and URL source",
          r'(?i)\bUTL_HTTP\s*\.\s*(?:BEGIN_REQUEST|REQUEST|GET)\s*\(',
          "Outbound HTTP from the database bypasses application-tier controls; "
@@ -222,7 +222,7 @@ RULES: list[Rule] = [
                     + "confirm the outbound target is allowlisted.",
          confidence="REVIEW"),
 
-    Rule("NET-2", "File & Network Access", "MEDIUM",
+    Rule("PLSQL-NET-002", "File & Network Access", "MEDIUM",
          "UTL_FILE filesystem read/write",
          r'(?i)\bUTL_FILE\s*\.\s*(?:FOPEN|GET_LINE|PUT_LINE|FCOPY|FREMOVE|FRENAME)\s*\(',
          "UTL_FILE can read and write OS-level files as the Oracle OS user; "
@@ -230,7 +230,7 @@ RULES: list[Rule] = [
          + "EXECUTE on UTL_FILE is not granted broadly (especially not to PUBLIC).",
          confidence="REVIEW"),
 
-    Rule("NET-3", "File & Network Access", "HIGH",
+    Rule("PLSQL-NET-003", "File & Network Access", "HIGH",
          "DBMS_SCHEDULER EXTERNAL job -- OS command execution",
          r'(?i)\bDBMS_SCHEDULER\s*\.\s*(?:CREATE_JOB|CREATE_PROGRAM)\b[^;]+\bEXTERNAL',
          "DBMS_SCHEDULER EXTERNAL jobs run OS commands as the Oracle OS user; "
@@ -238,7 +238,7 @@ RULES: list[Rule] = [
          + "not influenced by any user-supplied input.",
          confidence="REVIEW"),
 
-    Rule("NET-4", "File & Network Access", "LOW",
+    Rule("PLSQL-NET-004", "File & Network Access", "LOW",
          "DBMS_PIPE inter-session communication (unencrypted channel)",
          r'(?i)\bDBMS_PIPE\s*\.\s*\w+\s*\(',
          "DBMS_PIPE messages are readable by any session that has EXECUTE on "
@@ -246,7 +246,7 @@ RULES: list[Rule] = [
          confidence="REVIEW"),
 
     # ── Cryptography ──────────────────────────────────────────────────────
-    Rule("CRYPTO-1", "Cryptography", "HIGH",
+    Rule("PLSQL-CRYPTO-001", "Cryptography", "HIGH",
          "Weak cipher used via DBMS_CRYPTO (DES, 3DES, RC4)",
          r'(?i)\bDBMS_CRYPTO\s*\.\s*(?:ENCRYPT|DECRYPT)\b[^;]+'
          r'DBMS_CRYPTO\s*\.\s*(?:DES_CBC_PKCS5|DES3_CBC_PKCS5|RC4)\b',
@@ -254,19 +254,19 @@ RULES: list[Rule] = [
          + "DBMS_CRYPTO.ENCRYPT_AES256 with CBC or GCM padding and a randomly "
          + "generated IV stored separately from the ciphertext."),
 
-    Rule("CRYPTO-2", "Cryptography", "HIGH",
+    Rule("PLSQL-CRYPTO-002", "Cryptography", "HIGH",
          "DBMS_OBFUSCATION_TOOLKIT usage (deprecated -- weak DES/MD5)",
          r'(?i)\bDBMS_OBFUSCATION_TOOLKIT\b',
          "DBMS_OBFUSCATION_TOOLKIT is deprecated and implements weak DES encryption "
          + "and MD5 hashing; replace with DBMS_CRYPTO using AES-256."),
 
-    Rule("CRYPTO-3", "Cryptography", "HIGH",
+    Rule("PLSQL-CRYPTO-003", "Cryptography", "HIGH",
          "MD5 hash via DBMS_CRYPTO",
          r'(?i)\bDBMS_CRYPTO\s*\.\s*(?:HASH|MAC)\b[^;]+\bDBMS_CRYPTO\s*\.\s*HASH_MD5\b',
          "MD5 is cryptographically broken for integrity; use "
          + "DBMS_CRYPTO.HASH_SH256 or stronger (HASH_SH384, HASH_SH512)."),
 
-    Rule("CRYPTO-4", "Cryptography", "MEDIUM",
+    Rule("PLSQL-CRYPTO-004", "Cryptography", "MEDIUM",
          "Hardcoded key or IV literal in DBMS_CRYPTO call",
          r"(?i)\bDBMS_CRYPTO\s*\.\s*(?:ENCRYPT|DECRYPT)\b[^;]*'[^']{8,}'",
          "A hardcoded key or IV means every ciphertext can be decrypted by anyone "
@@ -276,7 +276,7 @@ RULES: list[Rule] = [
          match_in_strings=True),
 
     # ── Transaction Control ────────────────────────────────────────────────
-    Rule("PRAGMA-1", "Transaction Control", "MEDIUM",
+    Rule("PLSQL-TXN-001", "Transaction Control", "MEDIUM",
          "PRAGMA AUTONOMOUS_TRANSACTION -- bypasses calling transaction",
          r'(?i)\bPRAGMA\s+AUTONOMOUS_TRANSACTION\b',
          "Autonomous transactions commit independently of the caller's transaction, "
@@ -286,21 +286,21 @@ RULES: list[Rule] = [
          confidence="REVIEW"),
 
     # ── Privilege Escalation ───────────────────────────────────────────────
-    Rule("PRIV-1", "Privilege Escalation", "HIGH",
+    Rule("PLSQL-PRIV-001", "Privilege Escalation", "HIGH",
          "Dynamic GRANT statement via EXECUTE IMMEDIATE",
          r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\bGRANT\b',
          "Generating GRANT statements dynamically is very high risk; if any part of "
          + "the grantee or privilege name comes from user input, an attacker can "
          + "grant themselves DBA. Allowlist every grantee and privilege name explicitly."),
 
-    Rule("PRIV-2", "Privilege Escalation", "HIGH",
+    Rule("PLSQL-PRIV-002", "Privilege Escalation", "HIGH",
          "Dynamic DROP or TRUNCATE via EXECUTE IMMEDIATE",
          r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\b(?:DROP|TRUNCATE)\b',
          "Dynamically dropping or truncating objects is destructive and irreversible; "
          + "confirm the object name comes only from a static allowlist, not from any "
          + "user-controlled input."),
 
-    Rule("PRIV-3", "Privilege Escalation", "MEDIUM",
+    Rule("PLSQL-PRIV-003", "Privilege Escalation", "MEDIUM",
          "DBMS_SESSION.SET_CONTEXT -- application context manipulation",
          r'(?i)\bDBMS_SESSION\s*\.\s*SET_CONTEXT\s*\(',
          "Application contexts used for row-level security can be abused if the "
@@ -309,7 +309,7 @@ RULES: list[Rule] = [
          confidence="REVIEW"),
 
     # ── Web Output (PL/SQL Web Toolkit / APEX) ─────────────────────────────
-    Rule("XSS-1", "Web Output", "HIGH",
+    Rule("PLSQL-XSS-001", "Web Output", "HIGH",
          "HTP output concatenating an unescaped non-literal",
          r'(?i)\bHTP\s*\.\s*(?:P|PRINT|PRN)\s*\(',
          "HTP.P/PRINT/PRN write straight into the HTML response. Wrap every "
@@ -320,7 +320,7 @@ RULES: list[Rule] = [
          block_note="At least one || operand is neither a literal nor wrapped in an "
                     + "escaping function."),
 
-    Rule("XSS-2", "Web Output", "MEDIUM",
+    Rule("PLSQL-XSS-002", "Web Output", "MEDIUM",
          "HTP output of a single unescaped value (verify it's pre-escaped HTML)",
          r'(?i)\bHTP\s*\.\s*(?:P|PRINT|PRN)\s*\(',
          "The argument is one non-literal value passed straight through. Fine if "
@@ -330,7 +330,7 @@ RULES: list[Rule] = [
          confidence="REVIEW"),
 
     # ── Public Synonyms ────────────────────────────────────────────────────
-    Rule("SYN-1", "Object Exposure", "MEDIUM",
+    Rule("PLSQL-SYN-001", "Object Exposure", "MEDIUM",
          "CREATE PUBLIC SYNONYM -- object resolvable by every database user",
          r'(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?PUBLIC\s+SYNONYM\b',
          "Public synonyms make the target object resolvable from any schema including "
@@ -339,7 +339,7 @@ RULES: list[Rule] = [
          confidence="REVIEW"),
 
     # ── Data Exposure ──────────────────────────────────────────────────────
-    Rule("DATA-1", "Data Exposure", "LOW",
+    Rule("PLSQL-DATA-001", "Data Exposure", "LOW",
          "SELECT * -- wildcard column fetch may expose sensitive or future columns",
          r'(?i)\bSELECT\s+\*\s+FROM\b',
          "SELECT * fetches every column including ones added by future schema changes; "
@@ -347,7 +347,7 @@ RULES: list[Rule] = [
          + "data exposure.",
          confidence="REVIEW"),
 
-    Rule("DATA-2", "Data Exposure", "MEDIUM",
+    Rule("PLSQL-DATA-002", "Data Exposure", "MEDIUM",
          "Sensitive PII / financial column referenced without apparent encryption",
          r'(?i)\b(?:SSN|SOCIAL_SECURITY_NUM|CREDIT_CARD_NUM|CARD_NUMBER|CVV2?|CCV'
          r'|DATE_OF_BIRTH|DOB|BANK_ACCOUNT|ACCOUNT_NUMBER|TAX_ID'
@@ -414,7 +414,7 @@ def _is_literal(operand: str) -> bool:
 
 
 def _post_var_built_by_concat(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
-    """INJ-6: keep when the executed variable is assigned anywhere in the
+    """PLSQL-INJ-006: keep when the executed variable is assigned anywhere in the
     enclosing unit from a || chain with at least one operand that's not a
     literal, not the variable itself (`v := v || ' AND ...'`), and not
     wrapped in DBMS_ASSERT."""
@@ -463,7 +463,7 @@ def _post_htp_single_unescaped(match: re.Match, line_idx: int, view: FileView, f
 
 
 def _post_header_lacks_authid(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
-    """AUTHZ-2: AUTHID can only appear in the header, between CREATE and the
+    """PLSQL-AUTHZ-002: AUTHID can only appear in the header, between CREATE and the
     IS/AS that starts the body -- which may wrap onto later lines."""
     start = view.offsets[line_idx] + match.start()
     header_end = re.compile(r"(?i)\b(?:IS|AS)\b").search(view.joined_fm, start, start + 3000)
@@ -476,7 +476,7 @@ _COMPARISON_AFTER_RE = re.compile(r"(?i)^\s*(?:=|!=|<>|\^=|~=|\bIN\b|\bLIKE\b|\b
 
 
 def _post_in_condition(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
-    """AUTHZ-5: keep only when the SYS_CONTEXT call sits in a condition on
+    """PLSQL-AUTHZ-005: keep only when the SYS_CONTEXT call sits in a condition on
     its own line -- after IF/ELSIF/WHEN/WHERE/AND/OR/CASE, or directly
     compared. A plain assignment (usually logging) isn't flagged. Known gap:
     reading it into a variable and comparing that later isn't followed."""

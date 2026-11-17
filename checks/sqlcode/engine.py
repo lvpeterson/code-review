@@ -39,7 +39,7 @@ class Rule:
     # When True the initial per-line pattern match runs against the
     # comment-only-masked text (string literal contents are visible). Use this
     # only for rules whose pattern must see inside a string value, e.g.
-    # CRED-1 which matches password := 'literal'. For all other rules leave
+    # PLSQL-CRED-001 which matches password := 'literal'. For all other rules leave
     # False so that keywords appearing inside a string literal (e.g.
     # 'EXECUTE IMMEDIATE ...' inside a log message) cannot cause false
     # positives. Block-check suppression patterns always run on comment-masked
@@ -255,7 +255,7 @@ def scan_file(
         for i, raw_line in enumerate(lines, 1):
             # Which masked view to trigger against:
             #   comment_masked (strings visible) -- when the rule needs to see
-            #     string literal content (CRED-1 etc.) OR when it has
+            #     string literal content (PLSQL-CRED-001 etc.) OR when it has
             #     literal_concat_suppress (chain anchor must land on the first
             #     quote, not on blanked-out space where the string was).
             #   fully_masked (strings blanked) -- for all other rules, so that
