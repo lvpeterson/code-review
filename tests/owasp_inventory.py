@@ -183,26 +183,63 @@ def _codes(codes) -> str:
     return " ".join(sorted(codes, key=lambda c: int("".join(ch for ch in c if ch.isdigit())))) or "none"
 
 
-def coverage_rows(rules: dict) -> list[str]:
-    """One markdown row per language family: how many rules it can emit and
-    which Web 2025 / API 2023 categories at least one of them maps to.
+# Families that must cover every Web 2025 and API 2023 category, except those
+# listed for them in core.owasp_web.NOT_APPLICABLE
+# (tests/test_owasp_family_coverage.py).
+FULL_COVERAGE_FAMILIES: set[str] = {"sql"}
+
+NA_TABLE_HEADER = (
+    "| Family | List | Category | Why not applicable |\n"
+    "|---|---|---|---|"
+)
+
+
+def covered_codes(rules: dict, family: str) -> tuple[set[str], set[str]]:
+    """(Web 2025 codes, API 2023 codes) the family can emit.
 
     An API 2023 tag only reaches a finding when the rule is "always" or the
     family can mark an API surface (API_CAPABLE), so a rule that is
-    "api_surface" only counts for those families.
+    "api_surface" only counts for those families. Coverage-only ids
+    (containing -COV-) are not counted.
     """
+    ids = [r for r in rule_ids() if family in families_of(r) and r in rules and "-COV-" not in r]
+    web = {rules[i][0] for i in ids}
+    api = {rules[i][2] for i in ids if rules[i][2] and (rules[i][3] == "always" or family in API_CAPABLE)}
+    return web, api
+
+
+def na_rows(na: dict) -> list[str]:
+    """One markdown row per (family, code) in `na`, families in FAMILIES order."""
     from core.owasp_web import TITLES
 
-    by_family: dict[str, list[str]] = {f: [] for f in FAMILIES}
-    for rid in sorted(rule_ids()):
-        for fam in families_of(rid):
-            by_family[fam].append(rid)
     rows = []
     for fam in FAMILIES:
-        ids = [i for i in by_family[fam] if i in rules]
-        web = {rules[i][0] for i in ids}
-        api = {rules[i][2] for i in ids if rules[i][2] and (rules[i][3] == "always" or fam in API_CAPABLE)}
-        web_gaps = set(TITLES["2025"]) - web
-        api_gaps = set(TITLES["api2023"]) - api
-        rows.append(f"| {fam} | {len(ids)} | {_codes(web)} | {_codes(web_gaps)} | {_codes(api)} | {_codes(api_gaps)} |")
+        for code, why in na.get(fam, {}).items():
+            lst, key = ("Web 2025", "2025") if code in TITLES["2025"] else ("API 2023", "api2023")
+            rows.append(f"| {fam} | {lst} | {code} {TITLES[key][code]} | {why} |")
+    return rows
+
+
+def coverage_rows(rules: dict, na: dict | None = None) -> list[str]:
+    """One markdown row per language family: how many rules it can emit and
+    which Web 2025 / API 2023 categories at least one of them maps to.
+    Codes marked not applicable for the family (`na`, default
+    core.owasp_web.NOT_APPLICABLE) do not count as gaps.
+    """
+    from core.owasp_web import NOT_APPLICABLE, TITLES
+
+    if na is None:
+        na = NOT_APPLICABLE
+    counts: dict[str, int] = {f: 0 for f in FAMILIES}
+    for rid in rule_ids():
+        if rid in rules:
+            for fam in families_of(rid):
+                counts[fam] += 1
+    rows = []
+    for fam in FAMILIES:
+        web, api = covered_codes(rules, fam)
+        skip = set(na.get(fam, {}))
+        web_gaps = set(TITLES["2025"]) - web - skip
+        api_gaps = set(TITLES["api2023"]) - api - skip
+        rows.append(f"| {fam} | {counts[fam]} | {_codes(web)} | {_codes(web_gaps)} | {_codes(api)} | {_codes(api_gaps)} |")
     return rows

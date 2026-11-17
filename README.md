@@ -299,11 +299,25 @@ javascript/hono, go/gin, dotnet). dotnet_legacy has its own table in
 | go | 6 | A01 A05 | A02 A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
 | ruby | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 | dotnet | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | API1 API5 | API2 API3 API4 API6 API7 API8 API9 API10 |
-| sql | 34 | A01 A04 A05 A06 A07 A10 | A02 A03 A08 A09 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
+| sql | 34 | A01 A04 A05 A06 A07 A10 | A02 A03 A08 A09 | none | API1 API2 API3 API4 API5 API7 API8 API9 API10 |
 | infra | 155 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API5 API8 | API1 API2 API3 API4 API6 API7 API9 API10 |
 | crypto | 47 | A01 A03 A04 A07 A08 A09 | A02 A05 A06 A10 | API10 | API1 API2 API3 API4 API5 API6 API7 API8 API9 |
 | sca | 1 | A03 | A01 A02 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 <!-- owasp-coverage:end -->
+
+#### Not applicable
+
+Categories a family cannot meaningfully reach are listed in
+`core/owasp_web.py` (`NOT_APPLICABLE`) with the reason, and drop out of the
+gaps columns above. Families in `FULL_COVERAGE_FAMILIES`
+(`tests/owasp_inventory.py`) must cover every other category;
+`tests/test_owasp_family_coverage.py` enforces it.
+
+<!-- owasp-na:start -->
+| Family | List | Category | Why not applicable |
+|---|---|---|---|
+| sql | API 2023 | API6 Unrestricted Access to Sensitive Business Flows | Abuse of a business flow (scripted purchasing, booking, sign-up) is controlled at the application or edge; neither stored code nor an ORDS handler definition carries a signal a static rule could use without guessing which procedures are sensitive flows. |
+<!-- owasp-na:end -->
 
 ## Adding a new framework to an existing language
 

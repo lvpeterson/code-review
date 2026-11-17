@@ -56,6 +56,21 @@ TITLES: dict[str, dict[str, str]] = {
 
 _YEARS = {"2025": "2025", "2021": "2021", "api2023": "2023"}
 
+# family -> {category code (Web 2025 "A05" or API 2023 "API6"): why a static
+# rule cannot reach it}. Listed codes drop out of that family's coverage gaps;
+# families in tests/owasp_inventory.FULL_COVERAGE_FAMILIES must cover every
+# other category.
+NOT_APPLICABLE: dict[str, dict[str, str]] = {
+    "sql": {
+        "API6": (
+            "Abuse of a business flow (scripted purchasing, booking, sign-up) is "
+            "controlled at the application or edge; neither stored code nor an "
+            "ORDS handler definition carries a signal a static rule could use "
+            "without guessing which procedures are sensitive flows."
+        ),
+    },
+}
+
 # id -> (code2025, code2021, api code or None, api_mode)
 RULES: dict[str, tuple[str, str, Optional[str], str]] = {}
 
