@@ -11,3 +11,4 @@ tools/roslyn-ir/src/bin/
 tools/roslyn-ir/src/obj/
 tests/fixtures/**/bin/
 tests/fixtures/**/obj/
+tools/ts-ir/node_modules/

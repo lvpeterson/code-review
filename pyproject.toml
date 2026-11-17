@@ -30,6 +30,7 @@ packages = [
     "core",
     "checks",
     "checks.dnl",
+    "checks.jsengine",
     "languages",
     "languages.python",
     "languages.java",
@@ -45,7 +46,9 @@ packages = [
 
 [tool.setuptools.package-data]
 "checks.dnl" = ["data/*.json"]
+"checks.jsengine" = ["data/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = ["requires_node: needs Node 18+ and the installed tools/ts-ir helper"]

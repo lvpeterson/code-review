@@ -31,3 +31,20 @@ def roslyn_helper() -> str:
     binary = ROSLYN_BIN_DIR / name
     assert binary.exists(), f"publish did not produce {binary}"
     return str(binary)
+
+
+@pytest.fixture(scope="session")
+def ts_helper() -> Path:
+    """Node path with tools/ts-ir installed; skips without Node 18+. A failed
+    install is a real failure, not a skip."""
+    from checks.jsengine import helper
+
+    node = helper.find_node()
+    if node is None:
+        pytest.skip("node not on PATH; ts-ir helper cannot run")
+    major = helper.node_major(node)
+    if major is None or major < 18:
+        pytest.skip("node 18+ required for the ts-ir helper")
+    if not helper.helper_installed():
+        helper.install_helper()
+    return node
