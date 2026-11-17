@@ -7,23 +7,25 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from checks.sqlcode.dialect import classify_project
+from checks.sqlcode.dialect import ANALYZED_DIALECTS, classify_project
 from core.fsutil import read_text_safe
 from core.models import Finding
 
 _MAX_LISTED = 50
-_PGSQL_RE = re.compile(r"(?is)\$\$.*LANGUAGE\s+plpgsql|LANGUAGE\s+plpgsql.*\$\$")
-_MYSQL_RE = re.compile(r"(?im)^DELIMITER\b|DEFINER\s*=")
+_PGSQL_LANG_RE = re.compile(r"(?i)\bLANGUAGE\s+plpgsql\b")
+_MYSQL_RE = re.compile(r"(?im)^DELIMITER\b|\bDEFINER\s*=|\bENGINE\s*=")
 
 
 def _hint(path: Path, dialects: frozenset[str]) -> str:
-    if "tsql" in dialects:
-        return "T-SQL (recognised, not analyzed yet)"
     text = read_text_safe(path)
-    if _PGSQL_RE.search(text):
-        return "PL/pgSQL"
     if _MYSQL_RE.search(text):
         return "MySQL"
+    if "tsql" in dialects:
+        if dialects & ANALYZED_DIALECTS:
+            return "partially analyzed: T-SQL not analyzed yet"
+        return "T-SQL (recognised, not analyzed yet)"
+    if "$$" in text and _PGSQL_LANG_RE.search(text):
+        return "PL/pgSQL"
     return ""
 
 
@@ -44,7 +46,8 @@ def coverage_findings(root: Path) -> list[Finding]:
     return [Finding(
         check_id="SQL-COV-001",
         severity="medium",
-        title=f"SQL Coverage: {len(files)} SQL files were not analyzed",
+        title=("SQL Coverage: 1 SQL file was not analyzed" if len(files) == 1
+               else f"SQL Coverage: {len(files)} SQL files were not analyzed"),
         description=desc,
         file=str(files[0].relative_to(root)),
         line=1,

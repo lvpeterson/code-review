@@ -25,20 +25,22 @@ licenses and prose READMEs are skipped
 highlighted as SQL in the HTML report.
 
 The dialect is classified **per file** (`checks/sqlcode/dialect.py`,
-`classify_project`), not per repo:
+`classify_project`), not per repo. Markers are matched on text with `--` and
+`/* */` comments blanked, so a word in a comment never classifies a file:
 
 - **Oracle markers**: an Oracle-only extension (`.pls .pkb .pks .pck .fnc
   .prc .trg .typ`), or `EXECUTE IMMEDIATE`, `AUTHID`, `CREATE PACKAGE`,
   `DBMS_*.`, `UTL_*.`, `PRAGMA AUTONOMOUS_TRANSACTION`,
   `RAISE_APPLICATION_ERROR`, `ALTER SYSTEM`, `NOAUDIT`,
-  `DBMS_NETWORK_ACL_ADMIN`, `CREATE LIBRARY`, `CREATE JAVA`, a `WRAPPED`
-  header, `CREATE|ALTER PROFILE`, `ACCOUNT UNLOCK`, `IDENTIFIED BY`,
+  `DBMS_NETWORK_ACL_ADMIN`, `CREATE LIBRARY`, `CREATE JAVA`, a `CREATE ...
+  WRAPPED` header, `CREATE|ALTER PROFILE`, `ACCOUNT UNLOCK`, `IDENTIFIED BY`,
   `DBMS_FGA.`, `DBMS_RLS.`.
 - **T-SQL markers**: `sp_executesql`, `DECLARE @`, `SET @`, a `GO` line,
   `BEGIN TRY`/`BEGIN CATCH`, `[dbo].`, `sp_configure`, `WITH ENCRYPTION`,
   `CREATE OR ALTER`, `xp_*`, `NVARCHAR(MAX)`, `CREATE|ALTER LOGIN`,
   `SERVER AUDIT`, `SET TRUSTWORTHY`, `sp_addrolemember`/`sp_addsrvrolemember`,
-  `ADD MEMBER`, `EXECUTE AS`.
+  `ADD MEMBER` (but not Oracle's `ADD MEMBER FUNCTION|PROCEDURE|CONSTRUCTOR|
+  MAP|ORDER`), `EXECUTE AS`.
 - A file with markers of both dialects is classified as both (mixed).
 - **Inheritance**: a file with no markers takes the dialect of the rest of
   the repo when the marked files agree on exactly one; when they disagree it
@@ -49,12 +51,21 @@ The dialect is classified **per file** (`checks/sqlcode/dialect.py`,
   `EXEC(@sql)` or PL/pgSQL's `EXECUTE`, and running them anyway would look
   like a clean bill of health.
 
-Files no analyzer covers (unmarked files in a repo with no known dialect,
-and T-SQL files, which are recognised but have no analyzer yet) are reported
-as one `SQL-COV-001` finding (medium, `REVIEW`) listing up to 50 of them,
-with a hint where the content suggests T-SQL, PL/pgSQL or MySQL. Empty and
-comment-only files are not reported. The `unsupported` framework carries
-that finding; an Oracle-only repo never gets it.
+Files no analyzer fully covers are reported as one `SQL-COV-001` finding
+(medium, `REVIEW`) listing up to 50 of them, with a hint where the content
+suggests MySQL (`DELIMITER`, `DEFINER=`, `ENGINE=`), T-SQL or PL/pgSQL:
+
+- unmarked files in a repo with no known dialect;
+- T-SQL files (recognised, but no analyzer yet);
+- mixed-marker files, and inferred files in a repo with both dialects: these
+  are still scanned by the Oracle rules and listed as "partially analyzed:
+  T-SQL not analyzed yet".
+
+A `.txt` counts only if it looks like SQL; any other SQL file counts if
+anything but whitespace is left after comments are removed (so a
+`CREATE TABLE`, `TRUNCATE` or `WITH ... SELECT` script is reported, and empty
+or comment-only files are not). The `unsupported` framework carries the
+finding; an Oracle-only repo never gets it.
 
 ## How matching works
 

@@ -66,3 +66,58 @@ def test_plsql_findings_only_come_from_oracle_files_in_a_mixed_repo(tmp_path):
     assert sorted(r.framework for r in results) == ["plsql", "unsupported"]
     ids = {f.check_id for r in results for f in r.findings}
     assert "PLSQL-INJ-001" in ids and "SQL-COV-001" in ids
+
+
+def test_comments_do_not_mark_a_dialect(tmp_path):
+    t = w(tmp_path, "a.sql", "-- ported from Oracle EXECUTE IMMEDIATE\n" + TSQL)
+    assert dialect.classify_file(t) == {"tsql"}
+    o = w(tmp_path, "b.sql", "-- old: sp_executesql\n/* DECLARE @x */\n" + ORA)
+    assert dialect.classify_file(o) == {"plsql"}
+
+
+def test_comment_only_file_mentioning_a_marker_is_not_reported(tmp_path):
+    w(tmp_path, "c.sql", "-- uses sp_executesql somewhere\n/* GO */\n")
+    assert dialect.classify_project(tmp_path).frameworks() == []
+
+
+def test_oracle_add_member_is_not_tsql(tmp_path):
+    p = w(tmp_path, "t.sql", "ALTER TYPE shape ADD MEMBER FUNCTION area RETURN NUMBER CASCADE;\n")
+    assert "tsql" not in dialect.classify_file(p)
+    assert "tsql" in dialect.classify_file(w(tmp_path, "r.sql", "ALTER ROLE r ADD MEMBER u;\n"))
+
+
+@pytest.mark.parametrize("sql", [
+    "CREATE TABLE t (id INT);\n",
+    "TRUNCATE TABLE t;\n",
+    "WITH x AS (SELECT 1) SELECT * FROM x;\n",
+])
+def test_any_unmarked_statement_only_repo_is_reported(tmp_path, sql):
+    w(tmp_path, "only.sql", sql)
+    assert dialect.classify_project(tmp_path).frameworks() == ["unsupported"]
+    (f,) = [f for r in enumerate_target(tmp_path) for f in r.findings if f.check_id == "SQL-COV-001"]
+    assert "1 SQL file was" in f.title
+
+
+def test_mixed_marker_file_is_scanned_and_listed_as_partial(tmp_path):
+    m = w(tmp_path, "both.sql", ORA + "GO\nDECLARE @x INT;\n")
+    c = dialect.classify_project(tmp_path)
+    assert m in c.files_for("plsql") and m in c.mixed and m in c.unknown
+    assert c.frameworks() == ["plsql", "unsupported"]
+    (f,) = [f for r in enumerate_target(tmp_path) for f in r.findings if f.check_id == "SQL-COV-001"]
+    assert "partially analyzed: T-SQL not analyzed yet" in f.description
+
+
+def test_inferred_file_in_mixed_repo_is_listed_as_partial(tmp_path):
+    w(tmp_path, "pkg.pkb", ORA); w(tmp_path, "p.sql", TSQL)
+    plain = w(tmp_path, "grants.sql", PLAIN)
+    c = dialect.classify_project(tmp_path)
+    assert plain in c.files_for("plsql") and plain in c.inferred and plain in c.unknown
+    (f,) = [f for r in enumerate_target(tmp_path) for f in r.findings if f.check_id == "SQL-COV-001"]
+    assert "grants.sql (partially analyzed: T-SQL not analyzed yet)" in f.description
+
+
+def test_coverage_hints_mysql_before_tsql_and_pgsql(tmp_path):
+    w(tmp_path, "m.sql", "DELIMITER //\nCREATE TABLE t (id INT) ENGINE=InnoDB;\n")
+    w(tmp_path, "pg.sql", "CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE plpgsql;\n")
+    (f,) = [f for r in enumerate_target(tmp_path) for f in r.findings if f.check_id == "SQL-COV-001"]
+    assert "m.sql (MySQL)" in f.description and "pg.sql (PL/pgSQL)" in f.description

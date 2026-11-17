@@ -345,20 +345,28 @@ _ORACLE_EXTRA_MARKERS = re.compile(
 )
 
 _TSQL_MARKERS = re.compile(
-    r"(?im)(?:\bsp_executesql\b|\bDECLARE\s+@|\bSET\s+@|^\s*GO\s*$"
+    r"(?im)(?:\bsp_executesql\b|\bDECLARE\s+@|\bSET\s+@|^[ \t]*GO[ \t]*\r?$"
     r"|\bBEGIN\s+TRY\b|\bBEGIN\s+CATCH\b|\[dbo\]\.|\bsp_configure\b"
     r"|\bWITH\s+ENCRYPTION\b|\bCREATE\s+OR\s+ALTER\b|\bxp_\w+"
     r"|NVARCHAR\s*\(\s*MAX\s*\)|(?:CREATE|ALTER)\s+LOGIN\b|\bSERVER\s+AUDIT\b"
-    r"|\bSET\s+TRUSTWORTHY\b|\bsp_add(?:srv)?rolemember\b|\bADD\s+MEMBER\b"
+    r"|\bSET\s+TRUSTWORTHY\b|\bsp_add(?:srv)?rolemember\b|\bADD\s+MEMBER\b(?!\s+(?:FUNCTION|PROCEDURE|CONSTRUCTOR|MAP|ORDER)\b)"
     r"|\bEXECUTE\s+AS\b)"
 )
 
-_STATEMENT_RE = re.compile(
-    r"(?im)^\s*(?:CREATE|ALTER|DROP|GRANT|REVOKE|SELECT|INSERT|UPDATE|DELETE|MERGE)"
-)
+# One linear pass, string-aware (a -- or /* inside a '...' literal is kept),
+# so classifying a multi-megabyte dump stays fast.
+_COMMENT_OR_STRING_RE = re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
+
+
+def _strip_comments(text: str) -> str:
+    return _COMMENT_OR_STRING_RE.sub(
+        lambda m: m.group() if m.group().startswith("'") else " ", text)
 
 
 def _markers_in(text: str, suffix: str) -> set[str]:
+    """Markers are matched on comment-masked text so a word in a comment
+    ("-- ported from Oracle EXECUTE IMMEDIATE") never classifies a file."""
+    text = _strip_comments(text)
     found: set[str] = set()
     if (suffix in _ORACLE_ONLY_EXTENSIONS or _PLSQL_MARKERS.search(text)
             or _ORACLE_EXTRA_MARKERS.search(text)):
@@ -377,8 +385,12 @@ def classify_file(path: Path) -> set[str]:
 
 def sql_shaped(path: Path) -> bool:
     """True if the file has SQL content worth reporting when no analyzer
-    covers it (empty and comment-only files are not)."""
-    return looks_like_sql(path) or bool(_STATEMENT_RE.search(read_text_safe(path)))
+    covers it. A .txt must look like SQL; any other SQL file counts when it
+    has anything but whitespace left after comments are masked (empty and
+    comment-only files are not reported)."""
+    if path.suffix.lower() == ".txt":
+        return looks_like_sql(path)
+    return bool(_strip_comments(read_text_safe(path)).strip())
 
 
 @dataclass(frozen=True)
@@ -422,8 +434,9 @@ def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozense
         by_file[rel] = frozenset(m)
         if len(m) > 1:
             mixed.add(rel)
-        if not (m & ANALYZED_DIALECTS):
-            # Recognised as SQL by its markers, but no analyzer yet: report it.
+        if m - ANALYZED_DIALECTS:
+            # Recognised as SQL by its markers, but (part of) it has no
+            # analyzer yet: report it. Analysed parts are still scanned.
             unknown.add(rel)
     for rel in unmarked:
         if repo_dialects:
@@ -431,7 +444,7 @@ def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozense
             inferred.add(rel)
             if len(repo_dialects) > 1:
                 mixed.add(rel)
-            if not (repo_dialects & ANALYZED_DIALECTS) and sql_shaped(resolved_root / rel):
+            if (repo_dialects - ANALYZED_DIALECTS) and sql_shaped(resolved_root / rel):
                 unknown.add(rel)
         else:
             by_file[rel] = frozenset()
