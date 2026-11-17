@@ -178,3 +178,13 @@ def test_degraded_files_appear_in_scan_notes(tmp_path):
     w(tmp_path, "trunc.prc", "CREATE OR REPLACE PROCEDURE p IS\nBEGIN\n  BEGIN\n  WHEN OTHERS THEN NULL;\n")
     (res,) = [r for r in enumerate_target(tmp_path) if r.framework == "plsql"]
     assert any("could not be parsed" in n and "trunc.prc" in n for n in res.notes)
+
+
+def test_anonymous_block_after_closed_unit_is_not_degraded(tmp_path):
+    p = w(tmp_path, "mix.sql",
+          "CREATE OR REPLACE PROCEDURE a AUTHID CURRENT_USER IS\nBEGIN\n  NULL;\nEND a;\n/\n"
+          "DBMS_NETWORK_ACL_ADMIN.ASSIGN_ACL('acl.xml', 'host');\n"
+          "BEGIN\n  r := UTL_HTTP.REQUEST(u);\nEND;\n/\n")
+    out = engine.scan_files([p], plsql_rules.RULES, PLSQL)
+    assert out.degraded_files == []
+    assert not [h for h in out.hits if h.rule.id == "PLSQL-NET-001"]

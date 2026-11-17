@@ -173,8 +173,9 @@ def plsql_block_bounds(masked_lines: list[str], match_line_idx: int) -> tuple[in
     is found. Depth counting runs on fully masked lines so 'BEGIN' or 'END'
     inside a string literal can't corrupt the counter.
 
-    ok is False only when a header candidate was seen but none had a matching
-    END spanning the line (the window fallback after a header). A script with
+    ok is False only when a header candidate was seen whose unit never closes
+    (no matching END) and no unit spans the line. Headers whose units close
+    before the line mean the line is outside any unit: ok stays True. A script with
     no header at all falls back to the window with ok=True.
     """
     total = len(masked_lines)
@@ -186,16 +187,17 @@ def plsql_block_bounds(masked_lines: list[str], match_line_idx: int) -> tuple[in
     # subprogram declared in the same declare section whose body closes
     # before match_line_idx is ever reached; in that case keep walking
     # backward for the real enclosing unit.
-    saw_header = False
+    unclosed_header = False
     for i in range(match_line_idx, max(-1, match_line_idx - 250), -1):
         if not _HEADER_RE.search(masked_lines[i]):
             continue
-        saw_header = True
         candidate_end = _find_matching_end(masked_lines, i, min(i + 500, total))
         if candidate_end is not None and candidate_end >= match_line_idx:
             return i, candidate_end, True
+        if candidate_end is None:
+            unclosed_header = True
 
-    return max(0, match_line_idx - 60), min(total, match_line_idx + 60) - 1, not saw_header
+    return max(0, match_line_idx - 60), min(total, match_line_idx + 60) - 1, not unclosed_header
 
 
 # END LOOP / END CASE / END IF are matched as one token so their trailing
