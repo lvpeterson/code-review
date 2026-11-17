@@ -1,0 +1,1181 @@
+{
+  "$comment": "Data-only catalog shared by the Python side, the go-ir helper and the tree-sitter front end.",
+  "frameworks": {
+    "net_http": {
+      "import_paths": [
+        "net/http"
+      ],
+      "constructors": {
+        "NewServeMux": "mux"
+      },
+      "router_types": [
+        "ServeMux",
+        "Server",
+        "Handler",
+        "HandlerFunc"
+      ],
+      "verbs": {
+        "HandleFunc": null,
+        "Handle": null
+      },
+      "group_methods": {},
+      "use_methods": [],
+      "mount_methods": {
+        "StripPrefix": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "strip_prefix"
+        },
+        "TimeoutHandler": {
+          "prefix_arg": null,
+          "middleware_from": null,
+          "kind": "wrapper"
+        },
+        "MaxBytesHandler": {
+          "prefix_arg": null,
+          "middleware_from": null,
+          "kind": "wrapper"
+        }
+      },
+      "route_chain_methods": [],
+      "serve_functions": [
+        "ListenAndServe",
+        "ListenAndServeTLS",
+        "Serve",
+        "ServeTLS"
+      ],
+      "next_calls": [
+        {
+          "form": "method",
+          "name": "ServeHTTP",
+          "receiver_param": "next"
+        },
+        {
+          "form": "param_call",
+          "name": "next"
+        }
+      ],
+      "deny_calls": [
+        {
+          "name": "Error",
+          "receiver": "http",
+          "status_arg": 2,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "NotFound",
+          "receiver": "http",
+          "status_arg": null,
+          "status": 404,
+          "kind": "write_status"
+        },
+        {
+          "name": "Redirect",
+          "receiver": "http",
+          "status_arg": 3,
+          "status": null,
+          "kind": "redirect"
+        },
+        {
+          "name": "WriteHeader",
+          "receiver": null,
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "ServeFile",
+          "receiver": "http",
+          "status_arg": null,
+          "status": null,
+          "kind": "serve"
+        }
+      ]
+    },
+    "gin": {
+      "import_paths": [
+        "github.com/gin-gonic/gin"
+      ],
+      "constructors": {
+        "Default": "engine",
+        "New": "engine"
+      },
+      "router_types": [
+        "Engine",
+        "RouterGroup",
+        "IRouter",
+        "IRoutes"
+      ],
+      "verbs": {
+        "GET": [
+          "GET"
+        ],
+        "POST": [
+          "POST"
+        ],
+        "PUT": [
+          "PUT"
+        ],
+        "PATCH": [
+          "PATCH"
+        ],
+        "DELETE": [
+          "DELETE"
+        ],
+        "HEAD": [
+          "HEAD"
+        ],
+        "OPTIONS": [
+          "OPTIONS"
+        ],
+        "CONNECT": [
+          "CONNECT"
+        ],
+        "TRACE": [
+          "TRACE"
+        ],
+        "Any": null,
+        "Handle": null,
+        "Match": null
+      },
+      "group_methods": {
+        "Group": {
+          "prefix_arg": 0,
+          "middleware_from": 1,
+          "kind": "group"
+        }
+      },
+      "use_methods": [
+        "Use"
+      ],
+      "mount_methods": {
+        "Static": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "static"
+        },
+        "StaticFS": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "static"
+        },
+        "StaticFile": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "static"
+        },
+        "StaticFileFS": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "static"
+        }
+      },
+      "route_chain_methods": [],
+      "serve_functions": [
+        "Run",
+        "RunTLS",
+        "RunUnix",
+        "RunFd",
+        "RunListener"
+      ],
+      "next_calls": [
+        {
+          "form": "method",
+          "name": "Next",
+          "receiver_type": "Context"
+        }
+      ],
+      "deny_calls": [
+        {
+          "name": "Abort",
+          "receiver": "Context",
+          "status_arg": null,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "AbortWithStatus",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "AbortWithStatusJSON",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "AbortWithError",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "Status",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "JSON",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "String",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "XML",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "Redirect",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "redirect"
+        }
+      ]
+    },
+    "echo": {
+      "import_paths": [
+        "github.com/labstack/echo/v4",
+        "github.com/labstack/echo/v5"
+      ],
+      "constructors": {
+        "New": "app"
+      },
+      "router_types": [
+        "Echo",
+        "Group",
+        "Router"
+      ],
+      "verbs": {
+        "GET": [
+          "GET"
+        ],
+        "POST": [
+          "POST"
+        ],
+        "PUT": [
+          "PUT"
+        ],
+        "PATCH": [
+          "PATCH"
+        ],
+        "DELETE": [
+          "DELETE"
+        ],
+        "HEAD": [
+          "HEAD"
+        ],
+        "OPTIONS": [
+          "OPTIONS"
+        ],
+        "CONNECT": [
+          "CONNECT"
+        ],
+        "TRACE": [
+          "TRACE"
+        ],
+        "Any": null,
+        "Match": null,
+        "Add": null,
+        "RouteNotFound": null
+      },
+      "group_methods": {
+        "Group": {
+          "prefix_arg": 0,
+          "middleware_from": 1,
+          "kind": "group"
+        }
+      },
+      "use_methods": [
+        "Use",
+        "Pre"
+      ],
+      "mount_methods": {
+        "Static": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "static"
+        },
+        "File": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "static"
+        },
+        "Mount": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "mount"
+        }
+      },
+      "route_chain_methods": [],
+      "serve_functions": [
+        "Start",
+        "StartTLS",
+        "StartAutoTLS",
+        "StartServer"
+      ],
+      "next_calls": [
+        {
+          "form": "param_call",
+          "name": "next"
+        }
+      ],
+      "deny_calls": [
+        {
+          "name": "NewHTTPError",
+          "receiver": "echo",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "JSON",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "String",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "NoContent",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "JSONPretty",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "Blob",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "Redirect",
+          "receiver": "Context",
+          "status_arg": 0,
+          "status": null,
+          "kind": "redirect"
+        }
+      ]
+    },
+    "chi": {
+      "import_paths": [
+        "github.com/go-chi/chi",
+        "github.com/go-chi/chi/v5"
+      ],
+      "constructors": {
+        "NewRouter": "mux",
+        "NewMux": "mux"
+      },
+      "router_types": [
+        "Mux",
+        "Router",
+        "Routes"
+      ],
+      "verbs": {
+        "Get": [
+          "GET"
+        ],
+        "Post": [
+          "POST"
+        ],
+        "Put": [
+          "PUT"
+        ],
+        "Patch": [
+          "PATCH"
+        ],
+        "Delete": [
+          "DELETE"
+        ],
+        "Head": [
+          "HEAD"
+        ],
+        "Options": [
+          "OPTIONS"
+        ],
+        "Connect": [
+          "CONNECT"
+        ],
+        "Trace": [
+          "TRACE"
+        ],
+        "Method": null,
+        "MethodFunc": null,
+        "Handle": null,
+        "HandleFunc": null
+      },
+      "group_methods": {
+        "Group": {
+          "prefix_arg": null,
+          "middleware_from": null,
+          "kind": "inline_group"
+        },
+        "Route": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "subrouter_fn"
+        },
+        "With": {
+          "prefix_arg": null,
+          "middleware_from": 0,
+          "kind": "with"
+        }
+      },
+      "use_methods": [
+        "Use"
+      ],
+      "mount_methods": {
+        "Mount": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "mount"
+        }
+      },
+      "route_chain_methods": [],
+      "serve_functions": [],
+      "next_calls": [
+        {
+          "form": "method",
+          "name": "ServeHTTP",
+          "receiver_param": "next"
+        },
+        {
+          "form": "param_call",
+          "name": "next"
+        }
+      ],
+      "deny_calls": [
+        {
+          "name": "Error",
+          "receiver": "http",
+          "status_arg": 2,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "NotFound",
+          "receiver": "http",
+          "status_arg": null,
+          "status": 404,
+          "kind": "write_status"
+        },
+        {
+          "name": "Redirect",
+          "receiver": "http",
+          "status_arg": 3,
+          "status": null,
+          "kind": "redirect"
+        },
+        {
+          "name": "WriteHeader",
+          "receiver": null,
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        }
+      ]
+    },
+    "gorilla_mux": {
+      "import_paths": [
+        "github.com/gorilla/mux"
+      ],
+      "constructors": {
+        "NewRouter": "mux"
+      },
+      "router_types": [
+        "Router",
+        "Route"
+      ],
+      "verbs": {
+        "HandleFunc": null,
+        "Handle": null
+      },
+      "group_methods": {
+        "PathPrefix": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "path_prefix"
+        },
+        "Subrouter": {
+          "prefix_arg": null,
+          "middleware_from": null,
+          "kind": "subrouter"
+        }
+      },
+      "use_methods": [
+        "Use"
+      ],
+      "mount_methods": {},
+      "route_chain_methods": [
+        "Methods",
+        "PathPrefix",
+        "Subrouter",
+        "Handler",
+        "HandlerFunc",
+        "Path",
+        "Host",
+        "Schemes",
+        "Headers",
+        "Queries",
+        "Name",
+        "MatcherFunc"
+      ],
+      "serve_functions": [],
+      "next_calls": [
+        {
+          "form": "method",
+          "name": "ServeHTTP",
+          "receiver_param": "next"
+        },
+        {
+          "form": "param_call",
+          "name": "next"
+        }
+      ],
+      "deny_calls": [
+        {
+          "name": "Error",
+          "receiver": "http",
+          "status_arg": 2,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "NotFound",
+          "receiver": "http",
+          "status_arg": null,
+          "status": 404,
+          "kind": "write_status"
+        },
+        {
+          "name": "Redirect",
+          "receiver": "http",
+          "status_arg": 3,
+          "status": null,
+          "kind": "redirect"
+        },
+        {
+          "name": "WriteHeader",
+          "receiver": null,
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        }
+      ]
+    },
+    "fiber": {
+      "import_paths": [
+        "github.com/gofiber/fiber/v2",
+        "github.com/gofiber/fiber/v3"
+      ],
+      "constructors": {
+        "New": "app"
+      },
+      "router_types": [
+        "App",
+        "Router",
+        "Group"
+      ],
+      "verbs": {
+        "Get": [
+          "GET"
+        ],
+        "Post": [
+          "POST"
+        ],
+        "Put": [
+          "PUT"
+        ],
+        "Patch": [
+          "PATCH"
+        ],
+        "Delete": [
+          "DELETE"
+        ],
+        "Head": [
+          "HEAD"
+        ],
+        "Options": [
+          "OPTIONS"
+        ],
+        "Connect": [
+          "CONNECT"
+        ],
+        "Trace": [
+          "TRACE"
+        ],
+        "All": null,
+        "Add": null
+      },
+      "group_methods": {
+        "Group": {
+          "prefix_arg": 0,
+          "middleware_from": 1,
+          "kind": "group"
+        },
+        "Route": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "subrouter_fn"
+        }
+      },
+      "use_methods": [
+        "Use"
+      ],
+      "mount_methods": {
+        "Mount": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "mount"
+        },
+        "Static": {
+          "prefix_arg": 0,
+          "middleware_from": null,
+          "kind": "static"
+        }
+      },
+      "route_chain_methods": [],
+      "serve_functions": [
+        "Listen",
+        "ListenTLS",
+        "Listener"
+      ],
+      "next_calls": [
+        {
+          "form": "method",
+          "name": "Next",
+          "receiver_type": "Ctx"
+        }
+      ],
+      "deny_calls": [
+        {
+          "name": "SendStatus",
+          "receiver": "Ctx",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "Status",
+          "receiver": "Ctx",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "JSON",
+          "receiver": "Ctx",
+          "status_arg": null,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "SendString",
+          "receiver": "Ctx",
+          "status_arg": null,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "Redirect",
+          "receiver": "Ctx",
+          "status_arg": null,
+          "status": null,
+          "kind": "redirect"
+        },
+        {
+          "name": "NewError",
+          "receiver": "fiber",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        }
+      ]
+    },
+    "grpc": {
+      "import_paths": [
+        "google.golang.org/grpc"
+      ],
+      "constructors": {
+        "NewServer": "grpc_server"
+      },
+      "router_types": [
+        "Server",
+        "ServiceRegistrar"
+      ],
+      "verbs": {},
+      "group_methods": {},
+      "use_methods": [
+        "UnaryInterceptor",
+        "StreamInterceptor",
+        "ChainUnaryInterceptor",
+        "ChainStreamInterceptor"
+      ],
+      "mount_methods": {
+        "RegisterService": {
+          "prefix_arg": null,
+          "middleware_from": null,
+          "kind": "register"
+        }
+      },
+      "route_chain_methods": [],
+      "serve_functions": [
+        "Serve"
+      ],
+      "interceptor_options": {
+        "UnaryInterceptor": "unary",
+        "StreamInterceptor": "stream",
+        "ChainUnaryInterceptor": "unary",
+        "ChainStreamInterceptor": "stream"
+      },
+      "next_calls": [
+        {
+          "form": "param_call",
+          "name": "handler"
+        }
+      ],
+      "deny_calls": [
+        {
+          "name": "Error",
+          "receiver": "status",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "Errorf",
+          "receiver": "status",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "New",
+          "receiver": "status",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        },
+        {
+          "name": "Newf",
+          "receiver": "status",
+          "status_arg": 0,
+          "status": null,
+          "kind": "write_status"
+        }
+      ]
+    }
+  },
+  "middleware_catalog": [
+    {
+      "import_path": "github.com/go-chi/jwtauth",
+      "symbol": "Authenticator",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/go-chi/jwtauth",
+      "symbol": "Verifier",
+      "behaviour": "never_denies",
+      "note": "Verifier only parses; Authenticator denies"
+    },
+    {
+      "import_path": "github.com/go-chi/jwtauth",
+      "symbol": "VerifyRequest",
+      "behaviour": "never_denies",
+      "note": "Parses only; the caller must check the error"
+    },
+    {
+      "import_path": "github.com/appleboy/gin-jwt/v2",
+      "symbol": "MiddlewareFunc",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/gofiber/contrib/jwt",
+      "symbol": "New",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/gofiber/fiber/v2/middleware/basicauth",
+      "symbol": "New",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/gofiber/fiber/v2/middleware/keyauth",
+      "symbol": "New",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/labstack/echo-jwt/v4",
+      "symbol": "JWT",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/labstack/echo-jwt/v4",
+      "symbol": "WithConfig",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/gin-gonic/gin",
+      "symbol": "BasicAuth",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/gin-gonic/gin",
+      "symbol": "BasicAuthForRealm",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "BasicAuth",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "KeyAuth",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "JWT",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/auth",
+      "symbol": "UnaryServerInterceptor",
+      "behaviour": "denies",
+      "note": null
+    },
+    {
+      "import_path": "github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/auth",
+      "symbol": "StreamServerInterceptor",
+      "behaviour": "denies",
+      "note": null
+    }
+  ],
+  "benign_middleware": [
+    {
+      "import_path": "github.com/gin-gonic/gin",
+      "symbol": "Logger"
+    },
+    {
+      "import_path": "github.com/gin-gonic/gin",
+      "symbol": "LoggerWithConfig"
+    },
+    {
+      "import_path": "github.com/gin-gonic/gin",
+      "symbol": "LoggerWithFormatter"
+    },
+    {
+      "import_path": "github.com/gin-gonic/gin",
+      "symbol": "Recovery"
+    },
+    {
+      "import_path": "github.com/gin-gonic/gin",
+      "symbol": "RecoveryWithWriter"
+    },
+    {
+      "import_path": "github.com/gin-gonic/gin",
+      "symbol": "CustomRecovery"
+    },
+    {
+      "import_path": "github.com/gin-contrib/cors",
+      "symbol": "Default"
+    },
+    {
+      "import_path": "github.com/gin-contrib/cors",
+      "symbol": "New"
+    },
+    {
+      "import_path": "github.com/gin-contrib/gzip",
+      "symbol": "Gzip"
+    },
+    {
+      "import_path": "github.com/gin-contrib/requestid",
+      "symbol": "New"
+    },
+    {
+      "import_path": "github.com/gin-contrib/timeout",
+      "symbol": "New"
+    },
+    {
+      "import_path": "github.com/gin-contrib/secure",
+      "symbol": "New"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "Logger"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "LoggerWithConfig"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "RequestLogger"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "Recover"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "CORS"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "CORSWithConfig"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "Gzip"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "GzipWithConfig"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "RequestID"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "RequestIDWithConfig"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "Timeout"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "TimeoutWithConfig"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "Secure"
+    },
+    {
+      "import_path": "github.com/labstack/echo/v4/middleware",
+      "symbol": "SecureWithConfig"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/middleware",
+      "symbol": "Logger"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/middleware",
+      "symbol": "Recoverer"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/middleware",
+      "symbol": "RequestID"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/middleware",
+      "symbol": "RealIP"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/middleware",
+      "symbol": "Timeout"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/middleware",
+      "symbol": "Compress"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/middleware",
+      "symbol": "StripSlashes"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/v5/middleware",
+      "symbol": "Logger"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/v5/middleware",
+      "symbol": "Recoverer"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/v5/middleware",
+      "symbol": "RequestID"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/v5/middleware",
+      "symbol": "RealIP"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/v5/middleware",
+      "symbol": "Timeout"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/v5/middleware",
+      "symbol": "Compress"
+    },
+    {
+      "import_path": "github.com/go-chi/chi/v5/middleware",
+      "symbol": "StripSlashes"
+    },
+    {
+      "import_path": "github.com/go-chi/cors",
+      "symbol": "Handler"
+    },
+    {
+      "import_path": "github.com/gorilla/handlers",
+      "symbol": "LoggingHandler"
+    },
+    {
+      "import_path": "github.com/gorilla/handlers",
+      "symbol": "CombinedLoggingHandler"
+    },
+    {
+      "import_path": "github.com/gorilla/handlers",
+      "symbol": "RecoveryHandler"
+    },
+    {
+      "import_path": "github.com/gorilla/handlers",
+      "symbol": "CORS"
+    },
+    {
+      "import_path": "github.com/gorilla/handlers",
+      "symbol": "CompressHandler"
+    },
+    {
+      "import_path": "github.com/gorilla/handlers",
+      "symbol": "CompressHandlerLevel"
+    },
+    {
+      "import_path": "github.com/gofiber/fiber/v2/middleware/logger",
+      "symbol": "New"
+    },
+    {
+      "import_path": "github.com/gofiber/fiber/v2/middleware/recover",
+      "symbol": "New"
+    },
+    {
+      "import_path": "github.com/gofiber/fiber/v2/middleware/cors",
+      "symbol": "New"
+    },
+    {
+      "import_path": "github.com/gofiber/fiber/v2/middleware/compress",
+      "symbol": "New"
+    },
+    {
+      "import_path": "github.com/gofiber/fiber/v2/middleware/requestid",
+      "symbol": "New"
+    },
+    {
+      "import_path": "github.com/gofiber/fiber/v2/middleware/helmet",
+      "symbol": "New"
+    },
+    {
+      "import_path": "github.com/gofiber/fiber/v2/middleware/timeout",
+      "symbol": "New"
+    },
+    {
+      "import_path": "github.com/gofiber/fiber/v2/middleware/timeout",
+      "symbol": "NewWithContext"
+    },
+    {
+      "import_path": "github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/logging",
+      "symbol": "UnaryServerInterceptor"
+    },
+    {
+      "import_path": "github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/logging",
+      "symbol": "StreamServerInterceptor"
+    },
+    {
+      "import_path": "github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/recovery",
+      "symbol": "UnaryServerInterceptor"
+    },
+    {
+      "import_path": "github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/recovery",
+      "symbol": "StreamServerInterceptor"
+    },
+    {
+      "import_path": "github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/timeout",
+      "symbol": "UnaryClientInterceptor"
+    },
+    {
+      "import_path": "net/http",
+      "symbol": "TimeoutHandler"
+    },
+    {
+      "import_path": "github.com/unrolled/secure",
+      "symbol": "New"
+    },
+    {
+      "import_path": "github.com/rs/cors",
+      "symbol": "Default"
+    },
+    {
+      "import_path": "github.com/rs/cors",
+      "symbol": "New"
+    }
+  ],
+  "auth_name_vocabulary": {
+    "names": [
+      "authMiddleware",
+      "AuthMiddleware",
+      "requireAuth",
+      "AuthRequired",
+      "JWTAuth",
+      "requireToken",
+      "RequireToken"
+    ],
+    "stems": [
+      "auth",
+      "jwt",
+      "token",
+      "session",
+      "login",
+      "acl",
+      "permission",
+      "rbac",
+      "guard"
+    ]
+  }
+}
