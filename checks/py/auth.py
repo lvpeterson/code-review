@@ -234,7 +234,7 @@ def classify_guard(project: PyProject, module: str, dotted: str, known: set[str]
     if sym is not None and sym.kind != "assign":
         if body_denies(project, sym):
             return Guard(dotted, "protects", sym)
-        return Guard(dotted, "never" if is_auth_named(leaf) else "not_guard", sym)
+        return Guard(dotted, "never" if _STRICT_AUTH_NAME.search(leaf) else "not_guard", sym)
     if sym is not None:
         # Rebound in the project (e.g. `x = factory()`): its behaviour is not visible,
         # so a known library name must not be trusted here.

@@ -142,10 +142,23 @@ def test_round2_matchers(tmp_path):
     v = lambda n: A.classify_guard(p, "r", n, KNOWN).verdict
     for n in ("n1", "n2", "n3"):
         assert v(n) == "not_guard", n
-    # broad is_auth_named still applies for the never classification; never "protects"
-    for n in ("require_json", "secure_headers", "require_item", "admin_item"):
-        assert v(n) == "never", n
+    # resolved, no deny: "never" needs a strictly auth-shaped name
+    for n in ("require_json", "secure_headers", "require_item"):
+        assert v(n) == "not_guard", n
+    assert v("admin_item") == "never"
     for n in ("tok", "oauth", "fad"):
         assert A.deny_strength(p, p.resolve("r", n)) == "weak", n
     for n in ("is_login", "ep_login", "code_name", "raises_forbidden"):
         assert v(n) == "protects", n
+
+def test_never_uses_strict_name_unknown_uses_broad(tmp_path):
+    p = _p(tmp_path, {"m.py": "def maybe_user(f):
+    return f
+def require_login(f):
+    return f
+"})
+    assert A.classify_guard(p, "m", "maybe_user", KNOWN).verdict == "never"
+    assert A.classify_guard(p, "m", "require_login", KNOWN).verdict == "never"
+    p2 = _p(tmp_path / "x", {"u.py": "from ext import require_json
+"})
+    assert A.classify_guard(p2, "u", "require_json", KNOWN).verdict == "unknown"
