@@ -418,7 +418,12 @@ def _post_var_built_by_concat(match: re.Match, line_idx: int, view: FileView, fa
     literal, not the variable itself (`v := v || ' AND ...'`), and not
     wrapped in DBMS_ASSERT."""
     var = match.group("var")
-    first, last, _ok = view.dialect.block_bounds(view.fully_masked, line_idx)
+    first, last, ok = view.dialect.block_bounds(view.fully_masked, line_idx)
+    if not ok:
+        # Guessed unit: search the whole file instead (a superset, so nothing
+        # is dropped that the real unit would have kept) and mark the hit.
+        view.unsound_lines.add(line_idx)
+        first, last = 0, len(view.fully_masked) - 1
     unit_start = view.offsets[first]
     unit_end = view.offsets[last] + len(view.fully_masked[last])
     # `v :=` or a declaration `v [CONSTANT] TYPE[(n)] [NOT NULL] :=`.

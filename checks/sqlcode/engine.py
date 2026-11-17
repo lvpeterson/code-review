@@ -67,6 +67,8 @@ class Rule:
     post_check: str | None = None
 
 
+DEGRADED_NOTE = "Unit structure could not be parsed; checked at file scope."
+
 SEV_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 
 
@@ -146,7 +148,10 @@ class FileView:
     joined_cm:      str
     offsets:        list[int]   # offsets[i] = start of line i in either joined string
     dialect:        DialectProfile
-    degraded:       bool = False
+    degraded:       bool = False    # masking ended inside a comment or literal
+    # Line indexes whose enclosing-unit / handler lookup was not ok (a guessed
+    # unit). Filled by apply_block_check and by post-checks.
+    unsound_lines:  set[int] = field(default_factory=set)
 
 
 # name -> fn(match, line_idx, view, facts) -> bool. Filled by the rule modules.
@@ -167,14 +172,24 @@ def apply_block_check(
         return True, None
 
     if rule.block_scope == "handler":
-        block, _ok = view.dialect.handler_block(
+        block, ok = view.dialect.handler_block(
             view.fully_masked, view.comment_masked, line_idx)
     else:
-        first, last, _ok = view.dialect.block_bounds(view.fully_masked, line_idx)
+        first, last, ok = view.dialect.block_bounds(view.fully_masked, line_idx)
         # The text comes from comment-only masked lines so real string-literal
         # arguments (e.g. the 'EXCEPTION' keyword in a RAISE_APPLICATION_ERROR
         # call) remain visible to block_suppress / block_require patterns.
         block = "\n".join(view.comment_masked[first:last + 1])
+
+    if not ok:
+        view.unsound_lines.add(line_idx)
+    if view.degraded or not ok:
+        # Unit structure is a guess: never suppress on it. A required pattern
+        # is looked for in the whole file; a hit that survives is REVIEW.
+        if rule.block_require and not re.search(rule.block_require, view.joined_cm):
+            return False, None
+        note = DEGRADED_NOTE if not rule.block_note else f"{DEGRADED_NOTE} {rule.block_note}"
+        return True, note
 
     if rule.block_require and not re.search(rule.block_require, block):
         return False, None   # required pattern absent -> suppress
@@ -214,7 +229,8 @@ def scan_file(
     dialect: DialectProfile,
     facts:   ProjectFacts,
 ) -> tuple[list[SqlHit], bool]:
-    """Returns (hits, degraded). `degraded` is not computed yet (always False)."""
+    """Returns (hits, degraded). degraded is True when masking ended unterminated
+    or any block/handler/post-check unit lookup was not ok."""
     findings: list[SqlHit] = []
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -224,9 +240,9 @@ def scan_file(
     lines = text.splitlines()
 
     # comment-only masked: rules fire against this (string contents preserved)
-    comment_masked, _cm_unterminated = dialect.mask(lines, False)
+    comment_masked, cm_unterminated = dialect.mask(lines, False)
     # fully masked: used for BEGIN/END depth counting only
-    fully_masked, _fm_unterminated = dialect.mask(lines, True)
+    fully_masked, fm_unterminated = dialect.mask(lines, True)
 
     # Single joined string for cross-line || chain analysis.
     # Always built from comment_masked (strings visible) so the chain walker
@@ -246,7 +262,9 @@ def scan_file(
         joined_cm=joined_cm,
         offsets=cm_offsets,
         dialect=dialect,
+        degraded=bool(cm_unterminated or fm_unterminated),
     )
+    file_degraded = view.degraded
 
     for rule in rules:
         if not any(str(path).lower().endswith(ext) for ext in rule.file_exts):
@@ -290,16 +308,22 @@ def scan_file(
             if rule.post_check:
                 block_note = block_note or rule.block_note
 
+            confidence = rule.confidence
+            if view.degraded or (i - 1) in view.unsound_lines:
+                confidence = "REVIEW"
+                if not (block_note or "").startswith(DEGRADED_NOTE):
+                    block_note = f"{DEGRADED_NOTE} {block_note}" if block_note else DEGRADED_NOTE
+
             findings.append(SqlHit(
                 rule=rule,
                 file=str(path),
                 line_no=i,
                 line=raw_line.rstrip(),
-                confidence=rule.confidence,
+                confidence=confidence,
                 block_note=block_note,
             ))
 
-    return findings, False
+    return findings, file_degraded or bool(view.unsound_lines)
 
 
 def scan_files(

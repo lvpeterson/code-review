@@ -53,6 +53,11 @@ class PlsqlAnalyzer(BaseFrameworkAnalyzer):
     def analyze(self) -> ScanResult:
         result = super().analyze()
         c = classify_project(self.target_path)
+        outcome = engine.scan_files(c.files_for("plsql"), plsql_rules.RULES, PLSQL)
+        for name in sorted(outcome.degraded_files):
+            result.notes.append(
+                f"{Path(name).relative_to(self.target_path)}: unit structure could not be parsed; "
+                "unit-scoped checks ran at file scope and their hits are marked REVIEW")
         for path in sorted(c.inferred & set(c.files_for("plsql"))):
             result.notes.append(
                 f"dialect inferred from the rest of the repo: {path.relative_to(self.target_path)}")

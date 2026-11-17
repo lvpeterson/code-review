@@ -90,6 +90,12 @@ finding; an Oracle-only repo never gets it.
   sibling `WHEN` or the closing `END`. Nested BEGIN, CASE and LOOP blocks
   are depth-tracked, so a CASE's `WHEN` or an `EXIT WHEN` doesn't end the
   handler early.
+- **Degraded structure**: when a file's masking ends inside an unterminated
+  comment or literal, or a unit/handler lookup cannot find a matching END,
+  the unit is a guess. `block_suppress` is then not applied, `block_require`
+  is checked against the whole file's comment-masked text, and any hit that
+  survives is `REVIEW` with the note "Unit structure could not be parsed;
+  checked at file scope." The file is also listed in the scan notes.
 - **Dedup**: when several rules fire on one line, the highest-severity one
   is kept and the rest appear in its title as `[also matched: ...]`. For
   example, `PLSQL-EXC-003` and `PLSQL-AUTHZ-002` both fire on a bare `CREATE PROCEDURE`.

@@ -143,3 +143,38 @@ def test_unclosed_block_comments_classify_in_linear_time(tmp_path):
     assert dialect.classify_file(p) == set()
     assert not dialect.sql_shaped(p)
     assert time.perf_counter() - t0 < 2
+
+
+from checks.sqlcode import engine, plsql_rules
+from checks.sqlcode.dialect import PLSQL
+
+
+def test_unbalanced_unit_keeps_suppressible_hits_as_review(tmp_path):
+    p = w(tmp_path, "trunc.prc",
+          "CREATE OR REPLACE PROCEDURE p AUTHID CURRENT_USER IS\nBEGIN\n  BEGIN\n"
+          "    UPDATE t SET x = 1;\n  EXCEPTION\n    WHEN OTHERS THEN\n      v := 0;\n"
+          "  RAISE;\n")   # truncated: no closing ENDs
+    out = engine.scan_files([p], plsql_rules.RULES, PLSQL)
+    exc2 = [h for h in out.hits if h.rule.id == "PLSQL-EXC-002"]
+    assert exc2 and exc2[0].confidence == "REVIEW"
+    assert engine.DEGRADED_NOTE in (exc2[0].block_note or "")
+    assert str(p) in out.degraded_files
+
+
+def test_unterminated_literal_marks_file_degraded(tmp_path):
+    p = w(tmp_path, "open.prc",
+          "CREATE OR REPLACE PROCEDURE p AUTHID CURRENT_USER IS\nBEGIN\n"
+          "  EXECUTE IMMEDIATE 'SELECT 1 FROM t' || v;\n  v := 'never closed;\n")
+    out = engine.scan_files([p], plsql_rules.RULES, PLSQL)
+    assert str(p) in out.degraded_files
+
+
+def test_well_formed_file_is_not_degraded(tmp_path):
+    p = w(tmp_path, "ok.prc", ORA)
+    assert engine.scan_files([p], plsql_rules.RULES, PLSQL).degraded_files == []
+
+
+def test_degraded_files_appear_in_scan_notes(tmp_path):
+    w(tmp_path, "trunc.prc", "CREATE OR REPLACE PROCEDURE p IS\nBEGIN\n  BEGIN\n  WHEN OTHERS THEN NULL;\n")
+    (res,) = [r for r in enumerate_target(tmp_path) if r.framework == "plsql"]
+    assert any("could not be parsed" in n and "trunc.prc" in n for n in res.notes)
