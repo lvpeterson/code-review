@@ -574,3 +574,222 @@ func listing(c *gin.Context) {
 		t.Errorf("nil body kind %q", got)
 	}
 }
+
+func TestFactoryWithSeveralReturnPathsIsUnknown(t *testing.T) {
+	w := httpApp(t, `
+type cfg struct{ Disabled bool }
+
+func returnsNext(c cfg) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if c.Disabled {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "" {
+				http.Error(w, "no", 401)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func singlePath(c cfg) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "" {
+				http.Error(w, "no", 401)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+`)
+	want(t, w.classify(t, "returnsNext", "net_http"), "unknown", true, "factory has multiple return paths")
+	want(t, w.classify(t, "singlePath", "net_http"), "denies", true, "")
+
+	g := ginApp(t, `
+func twoLiterals(on bool) gin.HandlerFunc {
+	if !on {
+		return func(c *gin.Context) { c.Next() }
+	}
+	return func(c *gin.Context) {
+		if c.GetHeader("Authorization") == "" {
+			c.AbortWithStatus(401)
+			return
+		}
+		c.Next()
+	}
+}
+
+func earlyReturn(on bool) gin.HandlerFunc {
+	if !on {
+		return nil
+	}
+	return func(c *gin.Context) {
+		if c.GetHeader("Authorization") == "" {
+			c.AbortWithStatus(401)
+			return
+		}
+		c.Next()
+	}
+}
+`)
+	want(t, g.classify(t, "twoLiterals", "gin"), "unknown", true, "factory has multiple return paths")
+	want(t, g.classify(t, "earlyReturn", "gin"), "unknown", true, "factory has multiple return paths")
+}
+
+func TestDenyFallingThroughToNext(t *testing.T) {
+	w := httpApp(t, `
+type tok struct{ Valid bool }
+
+func parse(s string) (*tok, error) { return &tok{}, nil }
+
+func errNoReturn(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := parse(r.Header.Get("Authorization"))
+		if err != nil {
+			http.Error(w, "bad", 401)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func credNoReturn(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			http.Error(w, "no", 401)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func otherNoReturn(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "TRACE" {
+			http.Error(w, "no", 403)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func denyAfterNext(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		http.Error(w, "late", 401)
+	})
+}
+`)
+	want(t, w.classify(t, "errNoReturn", "net_http"), "fail_open", true, "")
+	want(t, w.classify(t, "credNoReturn", "net_http"), "fail_open", true, "")
+	want(t, w.classify(t, "otherNoReturn", "net_http"), "unknown", false, "deny falls through to next")
+	if got := w.classify(t, "denyAfterNext", "net_http"); got.Behaviour != "never_denies" {
+		t.Fatalf("a deny after next is not a bypass: %+v", got)
+	}
+
+	g := ginApp(t, `
+func ginAbortFallsOff(c *gin.Context) {
+	if c.GetHeader("Authorization") == "" {
+		c.AbortWithStatus(401)
+	}
+}
+`)
+	// gin: falling off the end after an abort is a deny, not an implicit next
+	want(t, g.classify(t, "ginAbortFallsOff", "gin"), "denies", true, "")
+}
+
+func TestConditionalDenyHelperIsUnknown(t *testing.T) {
+	w := httpApp(t, `
+func maybeDeny(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/x" {
+		http.Error(w, "no", 403)
+	}
+}
+
+func alwaysDeny(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Why", "auth")
+	http.Error(w, "no", 403)
+}
+
+func viaMaybe(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			maybeDeny(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func viaAlways(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			alwaysDeny(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+`)
+	want(t, w.classify(t, "viaMaybe", "net_http"), "unknown", true, "deny helper denies only conditionally")
+	want(t, w.classify(t, "viaAlways", "net_http"), "denies", true, "")
+}
+
+func TestUnmodelledConstructsAreUnknown(t *testing.T) {
+	w := httpApp(t, `
+func check(w http.ResponseWriter, r *http.Request) string {
+	http.Error(w, "no", 401)
+	return ""
+}
+
+func labelled(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	outer:
+		for _, p := range []string{"a", "b"} {
+			for range p {
+				if p == "" {
+					continue outer
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func labelledHandler(w http.ResponseWriter, r *http.Request) {
+outer:
+	for _, p := range []string{"a"} {
+		for range p {
+			continue outer
+		}
+	}
+}
+
+func switchInit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch v := check(w, r); v {
+		case "":
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func benignInit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch v := r.Header.Get("X-Mode"); v {
+		case "a":
+			println(v)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+`)
+	want(t, w.classify(t, "labelled", "net_http"), "unknown", false, "labelled control flow is not modelled")
+	want(t, w.classify(t, "switchInit", "net_http"), "unknown", false, "call in a loop or switch header is not modelled")
+	want(t, w.classify(t, "benignInit", "net_http"), "never_denies", false, "")
+	if got := w.handler(t, "labelledHandler", "net_http"); got != "unknown" {
+		t.Fatalf("handler with labelled flow = %q", got)
+	}
+}

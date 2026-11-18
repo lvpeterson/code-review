@@ -58,12 +58,18 @@ func (s *scan) classifyRef(ref *mwRef, body *ast.BlockStmt, fn *types.Func, pi *
 func (s *scan) classifyHandler(f *facts.Route, hnode ast.Node, c *fnCtx, fw string) {
 	var body *ast.BlockStmt
 	var fn *types.Func
-	pi := c.pkg
+	// the handler body is typed by its own package, which is not the
+	// registration site's when the handler lives elsewhere; when that package
+	// cannot be found the handler is not analysed (unknown)
+	var pi *pkgInfo
+	if fi := s.fileOfPos(hnode.Pos()); fi != nil {
+		pi = fi.pkg
+	}
 	switch x := hnode.(type) {
 	case *ast.FuncDecl:
 		body = x.Body
 		if fi := s.fnByDecl[x]; fi != nil {
-			fn, pi = fi.obj, fi.pkg
+			fn = fi.obj
 		}
 	case *ast.FuncLit:
 		body = x.Body

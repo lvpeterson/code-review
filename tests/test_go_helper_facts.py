@@ -195,3 +195,17 @@ def test_helper_leaves_library_middleware_unanalysed(go_helper, apps):
     refs = [u["middleware"] for u in doc["middleware_uses"]]
     assert refs and all((m["behaviour"] is None) == (m["function"] is None) for m in refs)
     assert [m["behaviour"] for m in refs] == ["denies"]
+
+
+def test_helper_and_front_end_agree_on_fix_round_one_shapes(go_helper, apps):
+    expected = {k: tuple(v) for k, v in json.loads(
+        (apps / "nethttp_shapes" / "expected.json").read_text()).items()}
+    helper_doc = _facts(go_helper, apps / "nethttp_shapes")
+    jsonschema.validate(helper_doc, SCHEMA)
+    front_doc = extract_facts(apps / "nethttp_shapes")
+
+    def got(doc):
+        return {m["name"]: (m["behaviour"], m["reason"]) for r in doc["routes"] for m in r["middleware"]}
+
+    assert got(helper_doc) == expected
+    assert got(front_doc) == expected

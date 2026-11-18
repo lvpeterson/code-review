@@ -960,3 +960,48 @@ def test_static_routes_are_noted(tmp_path):
                head + f'func main() {{\n\t{body}\n}}\n\nfunc p() string {{ return "" }}\n')
         f = _facts(tmp_path / name)
         assert any(n.startswith(f"static route {path} at main.go:") for n in f.notes), (name, f.notes)
+
+
+def _shapes():
+    from pathlib import Path
+    root = Path(__file__).resolve().parent / "fixtures" / "go" / "apps" / "nethttp_shapes"
+    return root, {k: tuple(v) for k, v in json.loads((root / "expected.json").read_text()).items()}
+
+
+def test_fix_round_one_shapes_in_the_front_end():
+    root, shapes = _shapes()
+    f = _facts(root)
+    got = {m.name: (m.behaviour, m.reason) for r in f.routes for m in r.middleware}
+    assert got == shapes
+
+
+def test_gin_factory_shapes_and_abort_without_return(tmp_path):
+    _write(tmp_path, "main.go", GIN + (
+        "func twoLiterals(on bool) gin.HandlerFunc {\n"
+        "\tif !on {\n\t\treturn func(c *gin.Context) { c.Next() }\n\t}\n"
+        "\treturn func(c *gin.Context) {\n"
+        '\t\tif c.GetHeader("Authorization") == "" {\n\t\t\tc.AbortWithStatus(401)\n\t\t\treturn\n\t\t}\n'
+        "\t\tc.Next()\n\t}\n}\n\n"
+        "func earlyReturn(on bool) gin.HandlerFunc {\n"
+        "\tif !on {\n\t\treturn nil\n\t}\n"
+        "\treturn func(c *gin.Context) {\n"
+        '\t\tif c.GetHeader("Authorization") == "" {\n\t\t\tc.AbortWithStatus(401)\n\t\t\treturn\n\t\t}\n'
+        "\t\tc.Next()\n\t}\n}\n\n"
+        "func single(on bool) gin.HandlerFunc {\n"
+        "\treturn func(c *gin.Context) {\n"
+        '\t\tif c.GetHeader("Authorization") == "" {\n\t\t\tc.AbortWithStatus(401)\n\t\t\treturn\n\t\t}\n'
+        "\t\tc.Next()\n\t}\n}\n\n"
+        "func abortFallsOff(c *gin.Context) {\n"
+        '\tif c.GetHeader("Authorization") == "" {\n\t\tc.AbortWithStatus(401)\n\t}\n}\n\n'
+        "func h(c *gin.Context) {}\n\n"
+        "func main() {\n\tr := gin.Default()\n"
+        '\tr.GET("/a", twoLiterals(true), h)\n'
+        '\tr.GET("/b", earlyReturn(true), h)\n'
+        '\tr.GET("/c", single(true), h)\n'
+        '\tr.GET("/d", abortFallsOff, h)\n}\n'))
+    f = _facts(tmp_path)
+    by = {m.name: (m.behaviour, m.reason) for r in f.routes for m in r.middleware}
+    assert by["twoLiterals"] == ("unknown", "factory has multiple return paths")
+    assert by["earlyReturn"] == ("unknown", "factory has multiple return paths")
+    assert by["single"] == ("denies", None)
+    assert by["abortFallsOff"] == ("denies", None)

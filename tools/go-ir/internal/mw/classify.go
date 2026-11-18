@@ -51,6 +51,16 @@ func Classify(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *
 	}
 	an := a.analyze(true)
 	switch {
+	case an.unmodelled != "":
+		return Result{"unknown", an.readsCreds, an.unmodelled}
+	case an.factory:
+		return Result{"unknown", an.readsCreds, "factory has multiple return paths"}
+	case an.fallOpen:
+		return Result{"fail_open", an.readsCreds, ""}
+	case an.fallThrough:
+		return Result{"unknown", an.readsCreds, "deny falls through to next"}
+	case an.uncertain:
+		return Result{"unknown", an.readsCreds, "deny helper denies only conditionally"}
 	case an.denyData:
 		if an.failOpen {
 			return Result{"fail_open", an.readsCreds, ""}
@@ -78,6 +88,8 @@ func ClassifyHandler(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package,
 	}
 	an := a.analyze(false)
 	switch {
+	case an.unmodelled != "" || an.uncertain:
+		return "unknown"
 	case an.denyData:
 		return "denies"
 	case an.denyGeneral || an.denyOther || an.authCalls:
@@ -91,6 +103,10 @@ type analysis struct {
 	early                            string
 	nextFound, failOpen              bool
 	readsCreds, authCalls            bool
+	factory                          bool   // more than one way a factory can return its handler
+	fallOpen, fallThrough            bool   // a deny call without return reaches next
+	uncertain                        bool   // a deny helper that only denies on some paths
+	unmodelled                       string // a construct the walk does not model
 }
 
 type param struct{ name, typ string }
@@ -102,7 +118,25 @@ type posVal struct {
 	v   bool
 }
 
-type state struct{ n, d, g, c, e bool }
+// state is one path through the body: next reached, deny done, a condition read
+// request data, a condition read credentials, passed an err-non-nil branch; db
+// is a deny before next with dc/de the credential/err context of that deny; u an
+// uncertain deny (a helper that denies only on some of its paths).
+type state struct{ n, d, g, c, e, db, dc, de, u bool }
+
+func (q state) apply(nx, dn, un bool) state {
+	if dn && !q.n {
+		if !q.db {
+			q.dc, q.de = q.c, q.e
+		}
+		q.db = true
+	}
+	if un && !q.d && !dn {
+		q.u = true
+	}
+	q.n, q.d = q.n || nx, q.d || dn
+	return q
+}
 
 type analyzer struct {
 	idx     *progIndex
@@ -119,8 +153,10 @@ type analyzer struct {
 	tainted  map[string]bool
 	cassign  map[string][]posVal
 	eassign  map[string][]posVal
-	denyMemo map[*unit]bool
+	denyMemo map[*unit]int
 	exits    []state
+	unmodelled string
+	byp      struct{ open, through bool }
 }
 
 func newAnalyzer(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *load.Program,
@@ -144,7 +180,7 @@ func newAnalyzer(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, pro
 		return nil
 	}
 	return &analyzer{idx: idx, t: t, fw: framework, spec: spec, u: u, fd: u.file, info: u.info(),
-		imports: u.file.imports, denyMemo: map[*unit]bool{}}
+		imports: u.file.imports, denyMemo: map[*unit]int{}}
 }
 
 // params lists every named parameter, receiver and result in the function and
@@ -214,6 +250,59 @@ func (a *analyzer) isNext(call *ast.CallExpr) bool {
 		}
 	}
 	return false
+}
+
+// levels lists the function bodies a factory runs through before target: the
+// unit itself and each literal enclosing target (target excluded).
+func (a *analyzer) levels(target ast.Node) []ast.Node {
+	var stack, found []ast.Node
+	ast.Inspect(a.u.node, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		if found != nil {
+			return false
+		}
+		if n == target {
+			found = append([]ast.Node{}, stack...)
+			return false
+		}
+		stack = append(stack, n)
+		return true
+	})
+	out := []ast.Node{a.u.node}
+	for _, n := range found {
+		if _, lit := n.(*ast.FuncLit); lit && n != a.u.node {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// returnPaths counts the returns of one level, not looking into nested
+// literals; a return of the wrapped handler itself counts as a second path.
+func (a *analyzer) returnPaths(lvl ast.Node) int {
+	n := 0
+	ast.Inspect(lvl, func(x ast.Node) bool {
+		if _, lit := x.(*ast.FuncLit); lit && x != lvl {
+			return false
+		}
+		if r, ok := x.(*ast.ReturnStmt); ok {
+			n++
+			for _, res := range r.Results {
+				if id, ok := res.(*ast.Ident); ok {
+					for _, f := range a.forms {
+						if f.pname == id.Name {
+							n++
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+	return n
 }
 
 // hasOwnNext: n calls the next function itself, not only inside a literal
@@ -504,40 +593,158 @@ func (a *analyzer) calleeTarget(call *ast.CallExpr) *unit {
 	return nil
 }
 
-func (a *analyzer) calleeDenies(call *ast.CallExpr) bool {
+// calleeDenies: 0 the callee does not deny, 1 every path of the callee denies,
+// 2 it denies only on some paths (the calling branch is then uncertain).
+func (a *analyzer) calleeDenies(call *ast.CallExpr) int {
 	target := a.calleeTarget(call)
 	if target == nil || target.decl == nil || target == a.u {
-		return false
+		return 0
 	}
 	if v, ok := a.denyMemo[target]; ok {
 		return v
 	}
 	info := target.info()
-	deny := false
+	anyDeny := false
 	ast.Inspect(target.decl, func(n ast.Node) bool {
 		if c, ok := n.(*ast.CallExpr); ok && a.isDenyCall(c, target.file, info) {
-			deny = true
+			anyDeny = true
 		}
-		return !deny
+		return !anyDeny
 	})
-	a.denyMemo[target] = deny
-	return deny
+	v := 0
+	if anyDeny {
+		v = 2
+		def, esc := a.pathBlock(target.decl.Body.List, target.file, info)
+		if def && !esc {
+			v = 1
+		}
+	}
+	a.denyMemo[target] = v
+	return v
 }
 
-func (a *analyzer) effects(s ast.Node) (nx, dn bool) {
+func (a *analyzer) hasDeny(n ast.Node, fd *fileData, info *types.Info) bool {
+	found := false
+	ast.Inspect(n, func(x ast.Node) bool {
+		switch y := x.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			if a.isDenyCall(y, fd, info) {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// pathBlock: does every path through stmts deny before it leaves (def), and
+// can some path leave (return) without having denied (esc).
+func (a *analyzer) pathBlock(stmts []ast.Stmt, fd *fileData, info *types.Info) (def, esc bool) {
+	for _, s := range stmts {
+		d, e := a.pathStmt(s, fd, info)
+		esc = esc || e
+		if d {
+			return true, esc
+		}
+	}
+	return false, esc
+}
+
+func (a *analyzer) pathStmt(s ast.Stmt, fd *fileData, info *types.Info) (def, esc bool) {
+	switch x := s.(type) {
+	case *ast.IfStmt:
+		if x.Init != nil && a.hasDeny(x.Init, fd, info) {
+			return true, false
+		}
+		cd, ce := a.pathBlock(x.Body.List, fd, info)
+		var ad, ae bool
+		switch alt := x.Else.(type) {
+		case *ast.IfStmt:
+			ad, ae = a.pathStmt(alt, fd, info)
+		case *ast.BlockStmt:
+			ad, ae = a.pathBlock(alt.List, fd, info)
+		}
+		return cd && ad, ce || ae
+	case *ast.BlockStmt:
+		return a.pathBlock(x.List, fd, info)
+	case *ast.LabeledStmt:
+		return a.pathStmt(x.Stmt, fd, info)
+	case *ast.ReturnStmt:
+		if a.hasDeny(x, fd, info) {
+			return true, false
+		}
+		return false, true
+	case *ast.ForStmt:
+		_, e := a.pathBlock(x.Body.List, fd, info)
+		return false, e
+	case *ast.RangeStmt:
+		_, e := a.pathBlock(x.Body.List, fd, info)
+		return false, e
+	case *ast.SwitchStmt:
+		return false, a.pathCases(x.Body, fd, info)
+	case *ast.TypeSwitchStmt:
+		return false, a.pathCases(x.Body, fd, info)
+	case *ast.SelectStmt:
+		return false, a.pathCases(x.Body, fd, info)
+	}
+	return a.hasDeny(s, fd, info), false
+}
+
+func (a *analyzer) pathCases(b *ast.BlockStmt, fd *fileData, info *types.Info) bool {
+	esc := false
+	for _, body := range caseBodies(b) {
+		if _, e := a.pathBlock(body, fd, info); e {
+			esc = true
+		}
+	}
+	return esc
+}
+
+func (a *analyzer) effects(s ast.Node) (nx, dn, un bool) {
 	ast.Inspect(s, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.FuncLit:
 			return false
 		case *ast.CallExpr:
 			nx = nx || a.isNext(x)
-			dn = dn || a.isDenyCall(x, a.fd, a.info) || a.calleeDenies(x)
+			dn = dn || a.isDenyCall(x, a.fd, a.info)
+			switch a.calleeDenies(x) {
+			case 1:
+				dn = true
+			case 2:
+				un = true
+			}
 		case *ast.SelectorExpr:
 			dn = dn || a.denyValue(x)
 		}
 		return true
 	})
 	return
+}
+
+// header notes a call with an effect (next, deny) in the header of a loop or
+// switch: the walk does not model it, so the verdict is unknown.
+func (a *analyzer) header(nodes ...ast.Node) {
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if nx, dn, un := a.effects(n); nx || dn || un {
+			a.unmodelled = "call in a loop or switch header is not modelled"
+		}
+	}
+}
+
+func (a *analyzer) noteExit(st state) {
+	if st.n && st.db {
+		if st.dc || st.de {
+			a.byp.open = true
+		} else {
+			a.byp.through = true
+		}
+	}
 }
 
 func addState(list []state, s state) []state {
@@ -590,27 +797,41 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 	case *ast.BlockStmt:
 		return a.block(x.List, states)
 	case *ast.ForStmt:
+		a.header(x.Init, x.Cond, x.Post)
 		return a.branches(states, x.Body.List)
 	case *ast.RangeStmt:
+		a.header(x.X)
 		return a.branches(states, x.Body.List)
 	case *ast.SwitchStmt:
+		a.header(x.Init, x.Tag)
 		return a.branches(states, caseBodies(x.Body)...)
 	case *ast.TypeSwitchStmt:
+		a.header(x.Init, x.Assign)
 		return a.branches(states, caseBodies(x.Body)...)
 	case *ast.SelectStmt:
 		return a.branches(states, caseBodies(x.Body)...)
+	case *ast.LabeledStmt:
+		switch x.Stmt.(type) {
+		case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt,
+			*ast.BlockStmt, *ast.IfStmt:
+			a.unmodelled = "labelled control flow is not modelled"
+			return states
+		}
+		return a.stmt(x.Stmt, states)
 	case *ast.ReturnStmt:
-		nx, dn := a.effects(s)
+		nx, dn, un := a.effects(s)
 		for _, q := range states {
-			a.exits = append(a.exits, state{q.n || nx, q.d || dn, q.g, q.c, q.e})
+			q = q.apply(nx, dn, un)
+			a.noteExit(q)
+			a.exits = append(a.exits, q)
 		}
 		return nil
 	}
-	nx, dn := a.effects(s)
+	nx, dn, un := a.effects(s)
 	if es, ok := s.(*ast.ExprStmt); ok && strings.HasPrefix(a.fd.text(es), "panic(") {
 		return nil
 	}
-	return mapStates(states, func(q state) state { q.n, q.d = q.n || nx, q.d || dn; return q })
+	return mapStates(states, func(q state) state { return q.apply(nx, dn, un) })
 }
 
 func caseBodies(b *ast.BlockStmt) [][]ast.Stmt {
@@ -681,19 +902,27 @@ func (a *analyzer) analyze(middleware bool) analysis {
 	var work ast.Node = a.u.node
 	body := a.u.body
 	if middleware {
-		var found *ast.FuncLit
+		var lits []*ast.FuncLit
 		ast.Inspect(a.u.node, func(n ast.Node) bool {
-			if found != nil {
-				return false
-			}
 			if lit, ok := n.(*ast.FuncLit); ok && n != a.u.node && hasOwnNext(a, lit) {
-				found = lit
-				return false
+				lits = append(lits, lit)
 			}
 			return true
 		})
-		if found != nil {
-			work, body = found, found.Body
+		if len(lits) > 0 {
+			chosen := lits[0]
+			work, body = chosen, chosen.Body
+			// a factory is analysed on the literal it returns only when that is
+			// its single way out: no second literal, no returning the wrapped
+			// handler, no early returns around the literal
+			if len(lits) > 1 || hasOwnNext(a, a.u.node) {
+				an.factory = true
+			}
+			for _, lvl := range a.levels(chosen) {
+				if a.returnPaths(lvl) != 1 {
+					an.factory = true
+				}
+			}
 		}
 	}
 	an.nextFound = hasNext(a, work)
@@ -731,9 +960,14 @@ func (a *analyzer) analyze(middleware bool) analysis {
 	})
 
 	a.exits = nil
+	a.byp.open, a.byp.through = false, false
+	a.unmodelled = ""
 	ends := a.block(body.List, []state{{}})
 	for _, st := range ends {
-		a.exits = append(a.exits, state{st.n || implicitNext, st.d, st.g, st.c, st.e})
+		a.noteExit(st) // explicit next only: an implicit next follows an abort
+		q := st
+		q.n = st.n || (implicitNext && !st.d)
+		a.exits = append(a.exits, q)
 		if middleware && !(st.n || implicitNext) && !st.d {
 			an.early = "falls off the end without calling next"
 		}
@@ -750,6 +984,13 @@ func (a *analyzer) analyze(middleware bool) analysis {
 			an.early = "early return without calling next"
 		}
 	}
+	for _, st := range a.exits {
+		if !st.n && st.u && !st.d {
+			an.uncertain = true
+		}
+	}
+	an.fallOpen, an.fallThrough = a.byp.open, a.byp.through
+	an.unmodelled = a.unmodelled
 	if an.denyData {
 		for _, st := range a.exits {
 			if st.n && !st.d && st.e {

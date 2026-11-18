@@ -108,12 +108,81 @@ def _cred_text(text: str) -> bool:
 
 class _St(NamedTuple):
     """Path state: next reached, deny action done, a condition read request data,
-    a condition read credentials, passed through an err-non-nil path."""
+    a condition read credentials, passed through an err-non-nil path; ``db`` is a
+    deny done before next with ``dc``/``de`` the credential/err context of that
+    deny; ``u`` an uncertain deny (a helper that denies only on some paths)."""
     n: bool
     d: bool
     g: bool
     c: bool
     e: bool
+    db: bool = False
+    dc: bool = False
+    de: bool = False
+    u: bool = False
+
+
+def _apply(q: _St, nx: bool, dn: bool, un: bool) -> _St:
+    if dn and not q.n:
+        if not q.db:
+            q = q._replace(dc=q.c, de=q.e)
+        q = q._replace(db=True)
+    if un and not q.d and not dn:
+        q = q._replace(u=True)
+    return q._replace(n=q.n or nx, d=q.d or dn)
+
+
+_LOOPS = ("for_statement", "expression_switch_statement", "type_switch_statement", "select_statement")
+
+
+def _is_case_or_block(part: Node) -> bool:
+    return part.type == "block" or part.type.endswith("_case") or part.type == "default_case"
+
+
+def _helper_denies_on_all_paths(target: Node, spec: dict) -> bool:
+    """True when every path of the helper denies before it leaves (one level, no callees)."""
+    timp = _imports(_root(target))
+
+    def has_deny(n: Node) -> bool:
+        return any(c.type == "call_expression" and _is_deny_call(c, spec, timp)
+                   for c in _walk(n, skip_literals=True))
+
+    def block(stmts):
+        esc = False
+        for st in stmts:
+            d, e = stmt(st)
+            esc = esc or e
+            if d:
+                return True, esc
+        return False, esc
+
+    def stmt(st):
+        t = st.type
+        if t == "if_statement":
+            init = st.child_by_field_name("initializer")
+            if init is not None and has_deny(init):
+                return True, False
+            cd, ce = block(_stmts(st.child_by_field_name("consequence")))
+            alt = st.child_by_field_name("alternative")
+            ad = ae = False
+            if alt is not None:
+                ad, ae = stmt(alt) if alt.type == "if_statement" else block(_stmts(alt))
+            return cd and ad, ce or ae
+        if t == "block":
+            return block(_stmts(st))
+        if t == "labeled_statement":
+            inner = [c for c in st.named_children if c.type != "label_name"]
+            return stmt(inner[-1]) if inner else (False, False)
+        if t == "return_statement":
+            return (True, False) if has_deny(st) else (False, True)
+        if t in _LOOPS:
+            esc = any(block(_stmts(part))[1] for part in st.named_children if _is_case_or_block(part))
+            return False, esc
+        return has_deny(st), False
+
+    body = target.child_by_field_name("body")
+    d, e = block(_stmts(body))
+    return d and not e
 
 
 @dataclass
@@ -122,6 +191,11 @@ class _Analysis:
     deny_general: bool = False
     deny_other: bool = False
     early: str | None = None
+    factory: bool = False
+    fall_open: bool = False
+    fall_through: bool = False
+    uncertain: bool = False
+    unmodelled: str | None = None
     next_found: bool = False
     fail_open: bool = False
     reads_creds: bool = False
@@ -158,12 +232,39 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
 
     work = fn_node
     forms = next_forms(fn_node)
+
+    def own_next(n):
+        return any(c.type == "call_expression" and is_next(c, forms) for c in _walk(n, skip_literals=True))
+
+    def return_paths(level):
+        """Returns of one factory level (not inside nested literals); returning the
+        wrapped handler itself counts as one more path."""
+        count = 0
+        pnames = {f[0] for f in forms}
+        for r in _walk(level, skip_literals=True):
+            if r.type == "return_statement":
+                count += 1
+                for lst in r.named_children:
+                    count += sum(1 for x in lst.named_children if x.type == "identifier" and _t(x) in pnames)
+        return count
+
     if middleware:
-        for lit in _walk(fn_node):
-            if lit.type == "func_literal" and lit is not fn_node and any(
-                    c.type == "call_expression" and is_next(c, forms) for c in _walk(lit)):
-                work = lit
-                break
+        lits = [lit for lit in _walk(fn_node)
+                if lit.type == "func_literal" and lit is not fn_node and own_next(lit)]
+        if lits:
+            chosen = lits[0]
+            work = chosen
+            # analysed on the returned literal only when that is the factory's single way out
+            if len(lits) > 1 or own_next(fn_node):
+                a.factory = True
+            levels = [fn_node]
+            p = chosen.parent
+            while p is not None and p is not fn_node:
+                if p.type == "func_literal":
+                    levels.append(p)
+                p = p.parent
+            if any(return_paths(lv) != 1 for lv in levels):
+                a.factory = True
     forms = forms or next_forms(work)
     ctx_names = {n for n, ty in _params(fn_node) if "Request" in ty or "Context" in ty}
     a.next_found = any(c.type == "call_expression" and is_next(c, forms) for c in _walk(work))
@@ -249,30 +350,48 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             record(eassign, nm, n.end_byte, cred and single_call and i == len(names) - 1)
 
     def callee_denies(call):
+        """0 no deny, 1 the helper denies on every path, 2 only on some paths."""
         func = call.child_by_field_name("function")
         if func is None:
-            return False
+            return 0
         if func.type == "selector_expression":
             op = func.child_by_field_name("operand")
             if op is not None and op.type == "identifier" and _t(op) in imports:
-                return False
+                return 0
         elif func.type != "identifier":
-            return False
+            return 0
         target = siblings.get(_bare(func))
         if target is None or target.id == fn_node.id:
-            return False
+            return 0
         timp = _imports(_root(target))
-        return any(c.type == "call_expression" and _is_deny_call(c, spec, timp) for c in _walk(target))
+        if not any(c.type == "call_expression" and _is_deny_call(c, spec, timp) for c in _walk(target)):
+            return 0
+        return 1 if _helper_denies_on_all_paths(target, spec) else 2
 
     def effects(s):
-        nx = dn = False
+        nx = dn = un = False
         for n in _walk(s, skip_literals=True):
             if n.type == "call_expression":
                 nx = nx or is_next(n, forms)
-                dn = dn or _is_deny_call(n, spec, imports) or callee_denies(n)
+                dn = dn or _is_deny_call(n, spec, imports)
+                cd = callee_denies(n)
+                dn = dn or cd == 1
+                un = un or cd == 2
             elif n.type == "selector_expression":
                 dn = dn or _deny_value(n, spec, imports)
-        return nx, dn
+        return nx, dn, un
+
+    def header(st):
+        """A call with an effect (next, deny) in a loop or switch header is not modelled."""
+        for part in st.named_children:
+            if not _is_case_or_block(part) and part.type != "comment" and any(effects(part)):
+                a.unmodelled = "call in a loop or switch header is not modelled"
+
+    byp = {"open": False, "through": False}
+
+    def note_exit(st):
+        if st.n and st.db:
+            byp["open" if (st.dc or st.de) else "through"] = True
 
     exits: list[_St] = []
 
@@ -317,24 +436,35 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             return cons | other
         if t == "block":
             return run_block(_stmts(s), states)
-        if t in ("for_statement", "expression_switch_statement", "type_switch_statement", "select_statement"):
+        if t == "labeled_statement":
+            inner = [c for c in s.named_children if c.type != "label_name"]
+            if inner and (inner[-1].type in _LOOPS or inner[-1].type in ("block", "if_statement")):
+                a.unmodelled = "labelled control flow is not modelled"
+                return states
+            return run_stmt(inner[-1], states) if inner else states
+        if t in _LOOPS:
+            header(s)
             out = set(states)
             for part in s.named_children:
                 if part.type == "block" or part.type.endswith("_case") or part.type == "default_case":
                     out |= run_block(_stmts(part), set(states))
             return out
-        nx, dn = effects(s)
+        nx, dn, un = effects(s)
         if t == "return_statement":
-            exits.extend(st._replace(n=st.n or nx, d=st.d or dn) for st in states)
+            for st in states:
+                q = _apply(st, nx, dn, un)
+                note_exit(q)
+                exits.append(q)
             return set()
         if t == "expression_statement" and _t(s).startswith("panic("):
             return set()
-        return {st._replace(n=st.n or nx, d=st.d or dn) for st in states}
+        return {_apply(st, nx, dn, un) for st in states}
 
     body = work.child_by_field_name("body")
     ends = run_block(_stmts(body), {_St(False, False, False, False, False)})
     for st in ends:
-        exits.append(st._replace(n=st.n or implicit_next))
+        note_exit(st)   # explicit next only: an implicit next follows an abort
+        exits.append(st._replace(n=st.n or (implicit_next and not st.d)))
         if middleware and not (st.n or implicit_next) and not st.d:
             a.early = "falls off the end without calling next"
     for st in exits:
@@ -346,6 +476,9 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             a.deny_other = True
         elif not st.n and not st.d and a.early is None:
             a.early = "early return without calling next"
+    if any(not st.n and st.u and not st.d for st in exits):
+        a.uncertain = True
+    a.fall_open, a.fall_through = byp["open"], byp["through"]
     if a.deny_data and any(st.n and not st.d and st.e for st in exits):
         a.fail_open = True
     text = _t(fn_node)
@@ -372,6 +505,16 @@ def _classify_middleware(fn_node: Node, src: bytes, framework: str,
                          siblings: dict[str, Node] | None = None) -> tuple[str, bool, str | None]:
     """(behaviour, reads_credentials, reason) for a middleware function body."""
     a = _analyze(fn_node, framework, siblings, True)
+    if a.unmodelled:
+        return "unknown", a.reads_creds, a.unmodelled
+    if a.factory:
+        return "unknown", a.reads_creds, "factory has multiple return paths"
+    if a.fall_open:
+        return "fail_open", a.reads_creds, None
+    if a.fall_through:
+        return "unknown", a.reads_creds, "deny falls through to next"
+    if a.uncertain:
+        return "unknown", a.reads_creds, "deny helper denies only conditionally"
     if a.deny_data:
         return ("fail_open" if a.fail_open else "denies"), a.reads_creds, None
     if a.deny_general:
@@ -387,6 +530,8 @@ def _classify_middleware(fn_node: Node, src: bytes, framework: str,
 
 def _classify_handler(fn_node: Node, framework: str, siblings: dict[str, Node] | None) -> str:
     a = _analyze(fn_node, framework, siblings, False)
+    if a.unmodelled or a.uncertain:
+        return "unknown"
     if a.deny_data:
         return "denies"
     if a.deny_general or a.deny_other or a.auth_calls:
