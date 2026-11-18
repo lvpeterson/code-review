@@ -89,7 +89,6 @@ ever treating it as a route.
   security scheme (`HTTPBearer`, `OAuth2PasswordBearer`) is `unknown`.
 - **Global auth**: `dependencies=[Depends(x), ...]` on the `FastAPI(...)`/
   `APIRouter(...)` constructor, plus middleware, under the same evidence rules.
-  `APIRouter(...)` constructor -- structural, not text-sniffed.
 - **extra_param_names**: every function parameter that isn't a path param
   and doesn't have a `Depends(...)` default -- precise, since FastAPI binds
   query/body params directly as typed parameters.
@@ -174,10 +173,10 @@ checked by `infra/terraform` (TF-LMB-xxx).
 - **No ownership-check tracing anywhere** (true for every language here) --
   IDOR-001 only flags an id-like param exists, never whether the handler/
   view actually checks the caller owns the referenced object.
-- **Django global auth is presence-only** (`DEFAULT_PERMISSION_CLASSES`) -- confirm the mechanism
-  actually covers the *specific* route you're looking at; none of these
-  three do real path-matching simulation the way Spring's matcher-chain
-  resolution does (see `languages/java/README.md`).
+- **Django global auth is presence-only** (`DEFAULT_PERMISSION_CLASSES`) --
+  confirm the mechanism actually covers the *specific* route you're looking
+  at; none of these three do real path-matching simulation the way Spring's
+  matcher-chain resolution does (see `languages/java/README.md`).
 - **Flask/FastAPI**: no CSRF check, no SQL-injection check, no command/path/
   SSRF injection checks -- none of the dangerous-sink checks built for
   Spring this session exist yet for Python. If a Flask/FastAPI/Django app

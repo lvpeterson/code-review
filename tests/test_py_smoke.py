@@ -19,7 +19,8 @@ def test_flask_fastapi_django_results_with_auth_state():
             assert route.meta.get("auth_state") in ("protected", "unprotected", "unknown"), (name, route.path)
     states = {r.path: r.meta["auth_state"] for r in results["flask"].routes}
     assert states == {"/account": "protected", "/health": "unprotected"}
-    assert results["fastapi"].routes[0].meta["auth_state"] == "protected"
+    fastapi = {r.path: r.meta["auth_state"] for r in results["fastapi"].routes}
+    assert fastapi == {"/api/profile": "protected"}
     assert any(r.path == "items/list/" for r in results["django"].routes)
 
 
