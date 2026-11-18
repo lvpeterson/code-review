@@ -52,9 +52,9 @@ def build(tmp_path, body, extra=HELPERS, header="class C < ApplicationController
     return p, p.find_method("C", name)
 
 
-def classify(tmp_path, body, **kw):
+def classify(tmp_path, body, cls="C", **kw):
     p, m = build(tmp_path, body, **kw)
-    return classify_method(p, "C", m)
+    return classify_method(p, cls, m)
 
 
 @pytest.mark.parametrize("body,verdict", [
@@ -305,9 +305,15 @@ def test_classify_block_accepts_ir_block(tmp_path):
     assert classify_block(p, "C", Block([], body, 1, 3))[0] == DENIES
 
 
-def test_cls_none_cannot_resolve_project_methods(tmp_path):
+def test_cls_none_classifies_every_project_definition(tmp_path):
     p, m = build(tmp_path, "helper_that_denies")
-    assert classify_method(p, None, m)[0] == UNKNOWN
+    assert classify_method(p, None, m)[0] == DENIES
+    reset_cache()
+    p, m = build(tmp_path, "helper_harmless")
+    assert classify_method(p, None, m)[0] == NEVER
+    reset_cache()
+    p, m = build(tmp_path, "helper_that_denies", extra=HELPERS + "  def helper_that_denies\n    @a = 1\n  end\n")
+    assert classify_method(p, None, m)[0] == UNKNOWN  # two definitions disagree
     reset_cache()
     p, m = build(tmp_path, "redirect_to root_path unless current_user")
     assert classify_method(p, None, m)[0] == DENIES
@@ -328,3 +334,137 @@ def test_tables():
     assert {"Rack::Auth::Basic", "Warden::Manager"} <= KNOWN_AUTH_MIDDLEWARE
     assert DENY_STATUSES == {401, 403, "unauthorized", "forbidden"}
     assert {"puts", "logger", "params", "session"} <= KNOWN_NON_DENYING
+
+
+# -- fix round 1: false-DENIES regressions (review findings C1-C4, I5-I7) ------
+def not_denies(tmp_path, body, **kw):
+    v, reasons = classify(tmp_path, body, **kw)
+    assert v != DENIES, (body, reasons)
+    return v, reasons
+
+
+@pytest.mark.parametrize("key", [":user_locale", ":author", ":flash_login_msg", ":uid_x", "'auth_token'",
+                                 ":username", ":user_pref"])
+def test_c1_session_key_not_identity(tmp_path, key):
+    not_denies(tmp_path, f"head 401 unless session[{key}]")
+
+
+@pytest.mark.parametrize("key", [":user_id", "'user_id'", ":uid", ":userid", ":current_user_id", ":account_id",
+                                 ":member_id", ":admin_id", ":user", "'warden.user.user.key'"])
+def test_c1_session_identity_keys_still_deny(tmp_path, key):
+    assert classify(tmp_path, f"head 401 unless session[{key}]")[0] == DENIES
+
+
+@pytest.mark.parametrize("body", [
+    "@current_user = User.guest\nhead 401 unless @current_user",
+    "@current_user ||= User.guest\nhead 401 unless @current_user",
+    "@current_user = params[:u]\nhead 401 unless @current_user",
+    "session[:user_id] = params[:u]\nhead 401 unless session[:user_id]",
+    "session[:user_id] ||= 1\nhead 401 unless session[:user_id]",
+    "session[k] = 1\nhead 401 unless session[:user_id]",
+    "login_as_guest\nhead 401 unless current_user",
+    "sign_in(User.first)\nhead 401 unless user_signed_in?",
+    "warden.set_user(User.first)\nhead 401 unless current_user",
+    "self.current_user = User.first\nhead 401 unless current_user",
+    "helper_sets_identity\nhead 401 unless current_user",
+    "helper_calls_deeper\nhead 401 unless current_user",
+    "if foo\n  @current_user = User.guest\nend\nhead 401 unless current_user",
+])
+def test_c2_identity_changed_before_guard(tmp_path, body):
+    extra = HELPERS + (
+        "  def helper_sets_identity\n    @current_user = User.guest\n  end\n"
+        "  def helper_calls_deeper\n    helper_sets_identity\n  end\n")
+    not_denies(tmp_path, body, extra=extra)
+
+
+@pytest.mark.parametrize("body", [
+    "yield\nhead 401 unless current_user",
+    "x = yield\nhead 401 unless current_user",
+    "block.call\nhead 401 unless current_user",
+    "blk.call(1)\nhead 401 unless current_user",
+    "instance_exec(&blk)\nhead 401 unless current_user",
+    "yield if foo\nhead 401 unless current_user",
+    "super\nhead 401 unless current_user",
+])
+def test_c3_i5_runs_action_or_unknown_before_guard(tmp_path, body):
+    not_denies(tmp_path, body)
+
+
+def test_unconditional_deny_after_unknown_code_still_denies(tmp_path):
+    assert classify(tmp_path, "super\nhead 401")[0] == DENIES
+    assert classify(tmp_path, "login_as_guest\nraise Foo")[0] == DENIES
+
+
+def test_clean_prefix_keeps_guard_denying(tmp_path):
+    assert classify(tmp_path, "@a = 1\nputs 'x'\nhead 401 unless current_user")[0] == DENIES
+
+
+@pytest.mark.parametrize("extra", [
+    "  alias authenticate_user! noop\n  def noop\n  end\n",
+    "  alias_method :authenticate_user!, :noop\n  def noop\n  end\n",
+    "  define_method(:authenticate_user!) { }\n",
+    "  define_method(name) { }\n",
+    "  def noop\n  end\n  alias authenticate_user! noop\n",
+])
+def test_c4_authenticator_redefined(tmp_path, extra):
+    not_denies(tmp_path, "authenticate_user!", extra=extra)
+
+
+def test_c4_class_eval_override_in_other_file(tmp_path):
+    (tmp_path / "patch.rb").write_text("C.class_eval do\n  def authenticate_user!\n  end\nend\n", encoding="utf-8")
+    not_denies(tmp_path, "authenticate_user!", extra="")
+
+
+def test_c4_alias_of_project_helper(tmp_path):
+    not_denies(tmp_path, "helper_that_denies", extra=HELPERS + "  alias helper_that_denies helper_harmless\n")
+
+
+def test_c4_cls_none_noop_project_authenticator(tmp_path):
+    p, m = build(tmp_path, "authenticate_user!", extra="  def authenticate_user!\n    nil\n  end\n")
+    assert classify_method(p, None, m)[0] != DENIES
+    reset_cache()
+    p, m = build(tmp_path, "authenticate_user!",
+                 extra="  def authenticate_user!\n    redirect_to root_path unless current_user\n  end\n")
+    assert classify_method(p, None, m)[0] == DENIES
+
+
+def test_c4_authenticator_defined_in_unrelated_class_is_unknown(tmp_path):
+    (tmp_path / "other.rb").write_text("class Other\n  def authenticate_user!\n    1\n  end\nend\n", encoding="utf-8")
+    assert classify(tmp_path, "authenticate_user!")[0] == UNKNOWN
+
+
+@pytest.mark.parametrize("ident", [
+    "def current_user\n    @u ||= Guest.new\n  end",
+    "def current_user\n    @u = User.find_by(id: session[:user_id]) || Guest.new\n  end",
+    "def current_user\n    return Guest.new if foo\n    User.find(1)\n  end",
+    "def current_user\n    if foo\n      User.find(1)\n    else\n      ANON\n    end\n  end",
+    "def current_user\n    'anon'\n  end",
+    "def current_user\n    u = User.find_by(id: 1)\n    u ||= Guest.new\n    u\n  end",
+])
+def test_i6_identity_method_with_default(tmp_path, ident):
+    v, reasons = not_denies(tmp_path, "head 401 unless current_user", extra=HELPERS + "  " + ident + "\n")
+    assert any("non-nil default" in r for r in reasons)
+
+
+def test_i6_lookup_identity_method_keeps_verdict(tmp_path):
+    ident = "  def current_user\n    @current_user ||= User.find_by(id: session[:user_id])\n  end\n"
+    assert classify(tmp_path, "head 401 unless current_user", extra=HELPERS + ident)[0] == DENIES
+    reset_cache()
+    ident = "  def logged_in?\n    !!current_user\n  end\n"
+    assert classify(tmp_path, "head 401 unless logged_in?", extra=HELPERS + ident)[0] == DENIES
+    reset_cache()
+    ident = "  def logged_in?\n    true\n  end\n"
+    not_denies(tmp_path, "head 401 unless logged_in?", extra=HELPERS + ident)
+
+
+@pytest.mark.parametrize("name", ["current_page_owner", "current_blog_owner", "current_profile",
+                                  "current_person", "current_owner", "current_api_user", "current_super_admin"])
+def test_i7_identity_nouns_exact(tmp_path, name):
+    not_denies(tmp_path, f"head 401 unless {name}")
+
+
+@pytest.mark.parametrize("name", ["current_user", "current_admin", "current_account", "current_member",
+                                  "current_customer", "current_employee", "current_staff", "current_operator",
+                                  "current_identity"])
+def test_i7_identity_nouns_accepted(tmp_path, name):
+    assert classify(tmp_path, f"head 401 unless {name}")[0] == DENIES

@@ -38,7 +38,9 @@ from languages.ruby.engine.tables import (
     KNOWN_AUTHORIZERS,
     KNOWN_NON_DENYING,
     NON_DENYING_SUFFIXES,
-    SESSION_USER_KEY_RE,
+    IDENTITY_IVARS,
+    IDENTITY_SETTERS,
+    SESSION_USER_KEYS,
     SIGNED_IN_PRED_RE,
     USER_VALUE_RE,
 )
@@ -74,6 +76,151 @@ def _status(e: Expr | None):
 
 def _is_deny_status(v) -> bool:
     return v is not None and v in DENY_STATUSES
+
+
+# -- generic walkers and the project-wide name index -----------------------
+def _expr_tree(e):
+    """e and every sub-expression (block bodies are reached by _walk_stmts)."""
+    if e is None:
+        return
+    yield e
+    yield from _expr_tree(e.receiver)
+    yield from _expr_tree(e.block_pass)
+    for x in e.args + e.parts + list(e.kwargs.values()):
+        yield from _expr_tree(x)
+
+
+def _walk_stmts(stmts):
+    """Every statement, nested ones and statements inside blocks included."""
+    for s in stmts:
+        yield s
+        for root in (s.target, s.expr, s.cond):
+            for e in _expr_tree(root):
+                if e.block is not None:
+                    yield from _walk_stmts(e.block.body)
+        yield from _walk_stmts(s.then)
+        yield from _walk_stmts(s.orelse)
+        yield from _walk_stmts(s.ensure)
+        for r in s.rescues:
+            yield from _walk_stmts(r.body)
+
+
+def _stmt_exprs(s: Stmt):
+    for root in (s.target, s.expr, s.cond):
+        yield from _expr_tree(root)
+
+
+class _Index:
+    def __init__(self) -> None:
+        self.defs: dict[str, list[MethodIR]] = {}
+        self.tricky: set[str] = set()   # alias / alias_method / define_method / class_eval def
+        self.wild = False               # a non-literal redefinition exists somewhere
+
+
+def _lit_name(e: Expr | None) -> str | None:
+    if e is None:
+        return None
+    if e.kind in ("sym", "str") and isinstance(e.value, str):
+        return e.value
+    if e.kind == "call" and e.receiver is None and not e.args:
+        return e.name  # bareword in `alias new old`
+    return None
+
+
+def _index(project: RubyProject) -> _Index:
+    idx = project.cache.get("deny_index")
+    if idx is not None:
+        return idx
+    idx = _Index()
+    for f in project.files.values():
+        methods = list(f.top_methods)
+        bodies: list[Stmt] = list(f.top)
+        for c in f.classes:
+            methods += c.methods + c.concern_class_methods
+            bodies += c.body + c.concern_included
+        for m in methods:
+            idx.defs.setdefault(m.name, []).append(m)
+            bodies += m.body
+        for s in _walk_stmts(bodies):
+            for e in _stmt_exprs(s):
+                if e.kind == "other" and e.value == "alias":
+                    n = _lit_name(e.args[0]) if e.args else None
+                    if n:
+                        idx.tricky.add(n)
+                    else:
+                        idx.wild = True
+                elif e.kind == "call" and e.name in ("alias_method", "define_method", "remove_method", "undef_method"):
+                    names = e.args[:1] if e.name in ("alias_method", "define_method") else e.args
+                    ok = bool(names)
+                    for a in names:
+                        n = _lit_name(a) if a.kind in ("sym", "str") else None
+                        if n:
+                            idx.tricky.add(n)
+                        else:
+                            ok = False
+                    if not ok:
+                        idx.wild = True
+                elif e.kind == "lambda" and e.value == "def" and e.name:
+                    idx.tricky.add(e.name)
+    project.cache["deny_index"] = idx
+    return idx
+
+
+# -- does a project method return a value built without a lookup? ---------
+def _tails(stmts: list[Stmt], out: list[Expr | None]) -> None:
+    if not stmts:
+        return
+    s = stmts[-1]
+    if s.kind in ("expr", "assign", "opassign"):
+        out.append(s.expr)
+    elif s.kind == "if":
+        _tails(s.then, out)
+        _tails(s.orelse, out)
+    elif s.kind == "case":
+        for c in s.then:
+            _tails(c.then, out)
+        _tails(s.orelse, out)
+    elif s.kind == "begin":
+        _tails(s.then, out)
+        for r in s.rescues:
+            _tails(r.body, out)
+        _tails(s.orelse, out)
+
+
+def _returns_default(m: MethodIR) -> bool:
+    exprs: list[Expr | None] = []
+    assigns: dict[str, list[Expr | None]] = {}
+    for s in _walk_stmts(m.body):
+        if s.kind == "return":
+            exprs.append(s.expr)
+        if s.kind in ("assign", "opassign") and s.target is not None and s.target.kind in ("ivar", "lvar"):
+            assigns.setdefault(str(s.target.value), []).append(s.expr)
+    _tails(m.body, exprs)
+
+    def dflt(e: Expr | None, seen: frozenset) -> bool:
+        if e is None:
+            return False
+        k = e.kind
+        if k in ("nil", "false", "gvar", "cvar", "lambda"):
+            return False
+        if k == "call":
+            if e.name in ("new", "allocate") and e.receiver is not None:
+                return True
+            if e.name in _OR | _AND and e.receiver is not None:
+                return any(dflt(a, seen) for a in e.args) or (e.name in _OR and dflt(e.receiver, seen))
+            return False
+        if k == "other":
+            if e.value == "conditional" and len(e.args) == 3:
+                return dflt(e.args[1], seen) or dflt(e.args[2], seen)
+            return False
+        if k in ("ivar", "lvar"):
+            v = str(e.value)
+            if v in seen:
+                return False
+            return any(dflt(r, seen | {v}) for r in assigns.get(v, []))
+        return True  # literals, constants, self, arrays, hashes ...
+
+    return any(dflt(e, frozenset()) for e in exprs)
 
 
 # -- exit detection ---------------------------------------------------------
@@ -120,7 +267,7 @@ def _user_value_atom(e: Expr) -> bool:
             and e.receiver.name == "session" and e.receiver.receiver is None \
             and not e.receiver.args and len(e.args) == 1:
         k = e.args[0]
-        return k.kind in ("sym", "str") and isinstance(k.value, str) and bool(SESSION_USER_KEY_RE.search(k.value))
+        return k.kind in ("sym", "str") and isinstance(k.value, str) and k.value in SESSION_USER_KEYS
     return False
 
 
@@ -176,6 +323,8 @@ class _Run:
         self.flow_reasons: list[str] = []
         self.denies: list[str] = []
         self.unknowns: list[str] = []
+        self.dirty: list[str] = []      # identity-changing / unknown code seen so far
+        self._callee_taint: dict[int, list[str]] = {}
 
     def at(self, line: int, what: str) -> str:
         return f"{self.file}:{line} {what}"
@@ -223,9 +372,20 @@ class _Run:
             return ("deny", f"error {first.value}", [])
         if name == "error!" and len(e.args) >= 2 and _is_deny_status(_status(e.args[1])):
             return ("deny", f"error! {_status(e.args[1])}", [])
+        idx = _index(self.project)
+        if name in idx.tricky:
+            return ("unknown", f"{name} is redefined by alias / define_method / class_eval in the project", [])
         callee = self.project.find_method(self.cls, name) if self.cls else None
         if callee is not None:
-            return self._project_call(name, callee)
+            return self._project_call(name, [callee])
+        defs = idx.defs.get(name)
+        if defs and self.cls is None:
+            return self._project_call(name, defs)
+        if _is_known_authenticator(name) or name in KNOWN_AUTHORIZERS:
+            if defs:
+                return ("unknown", f"{name} is defined in the project but not on this class's ancestor chain", [])
+            if idx.wild:
+                return ("unknown", f"{name}: project has a non-literal alias / define_method redefinition", [])
         if _is_known_authenticator(name):
             return ("deny", f"known authenticator {name}", [])
         if name in KNOWN_AUTHORIZERS:
@@ -253,13 +413,106 @@ class _Run:
             return ("unknown", f"receiver call {name} (may deny)", [])
         return ("ok", name, [])
 
-    def _project_call(self, name: str, callee: MethodIR) -> tuple[str, str, list[str]]:
-        v, rs = classify_method(self.project, self.cls, callee, self.depth + 1)
-        if v == DENIES:
+    def _owner_cls(self, callee: MethodIR) -> str | None:
+        if self.cls is not None:
+            return self.cls
+        return callee.owner if callee.owner in self.project.classes else None
+
+    def _project_call(self, name: str, callees: list[MethodIR]) -> tuple[str, str, list[str]]:
+        results = [classify_method(self.project, self._owner_cls(c), c, self.depth + 1) for c in callees]
+        vs = {v for v, _ in results}
+        if vs == {DENIES}:
             return ("deny", f"call to {name} (project method denies)", [])
-        if v == UNKNOWN:
-            return ("unknown", f"call to {name} (project method is unknown)", rs)
-        return ("ok", name, [])
+        if vs == {NEVER}:
+            return ("ok", name, [])
+        reasons = [r for v, rs in results if v != NEVER for r in rs]
+        return ("unknown", f"call to {name} (project method is unknown or definitions disagree)", reasons)
+
+    # -- identity taint: code that can change who the user is -----------------
+    def _targets(self, e: Expr) -> list[MethodIR]:
+        if not _selfish(e):
+            return []
+        name = e.name
+        if name in ("send", "public_send", "__send__") and e.args and e.args[0].kind in ("sym", "str"):
+            name = str(e.args[0].value)
+        callee = self.project.find_method(self.cls, name) if self.cls else None
+        if callee is not None:
+            return [callee]
+        return list(_index(self.project).defs.get(name, [])) if self.cls is None else []
+
+    def callee_taint(self, callee: MethodIR) -> list[str]:
+        r = self._callee_taint.get(id(callee))
+        if r is None:
+            if self.depth + 1 > MAX_DEPTH:
+                r = [f"{callee.file}:{callee.line} recursion cap reached in {callee.name}"]
+            else:
+                self._callee_taint[id(callee)] = []  # cycle guard
+                r = _Run(self.project, self._owner_cls(callee), self.depth + 1, callee.file).taint_stmts(callee.body)
+            self._callee_taint[id(callee)] = r
+        return r
+
+    def taint_stmts(self, stmts: list[Stmt]) -> list[str]:
+        out: list[str] = []
+        for s in _walk_stmts(stmts):
+            if s.kind == "yield":
+                out.append(self.at(s.line, "yield runs the action or caller code"))
+            t = s.target
+            if s.kind in ("assign", "opassign") and t is not None:
+                if t.kind == "ivar" and isinstance(t.value, str) and (
+                        t.value.startswith("@current_") or t.value in IDENTITY_IVARS):
+                    out.append(self.at(s.line, f"assignment to identity variable {t.value}"))
+                elif t.kind == "call" and t.name in ("[]", "[]=") and t.receiver is not None \
+                        and t.receiver.kind == "call" and t.receiver.name == "session" and t.receiver.receiver is None:
+                    k = t.args[0] if t.args else None
+                    lit = k.value if k is not None and k.kind in ("sym", "str") else None
+                    if lit is None or lit in SESSION_USER_KEYS:
+                        out.append(self.at(s.line, "assignment to a session identity key"))
+                elif t.kind == "call" and _selfish(t):
+                    out.append(self.at(s.line, f"setter call {t.name}= (may change identity)"))
+            for e in _stmt_exprs(s):
+                if e.kind == "other" and e.value in ("super", "yield"):
+                    out.append(self.at(e.line, f"{e.value} (runs the action / unknown code)"))
+                    continue
+                if e.kind != "call":
+                    continue
+                n = e.name
+                if n == "yield" or (n == "call" and e.receiver is not None) or n in IDENTITY_SETTERS:
+                    out.append(self.at(e.line, f"{n} (runs the action / sets identity)"))
+                    continue
+                if _selfish(e):
+                    kind, what, _ = self.effect(e)
+                    if kind == "unknown":
+                        out.append(self.at(e.line, what))
+                    elif kind != "deny":
+                        for c in self._targets(e):
+                            out.extend(self.callee_taint(c))
+        return out
+
+    def _guard_unsafe(self, cond: Expr | None, line: int) -> str | None:
+        if self.dirty:
+            return self.at(line, f"absence guard not trusted: identity may change earlier ({self.dirty[0]})")
+        idx = _index(self.project)
+        for e in _expr_tree(cond):
+            if e.kind != "call" or e.receiver is not None:
+                continue
+            if not (USER_VALUE_RE.match(e.name) or SIGNED_IN_PRED_RE.match(e.name)):
+                continue
+            defs = [c for c in [self.project.find_method(self.cls, e.name) if self.cls else None] if c is not None]
+            if not defs and self.cls is None:
+                defs = idx.defs.get(e.name, [])
+            if any(_returns_default(c) for c in defs):
+                return self.at(line, f"identity method {e.name} may return a non-nil default")
+        return None
+
+    def absent_branch(self, s: Stmt) -> str | None:
+        br = _absent_branch(s)
+        if br is None:
+            return None
+        why = self._guard_unsafe(s.cond, s.line)
+        if why:
+            self.unknowns.append(why)
+            return None
+        return br
 
     # -- full scan: every deny / unknown construct anywhere ---------------------
     def scan_stmts(self, stmts: list[Stmt]) -> None:
@@ -313,6 +566,10 @@ class _Run:
             return False
         tri = _tri(e.receiver)
         if (e.name in _OR and tri == "present") or (e.name in _AND and tri == "absent"):
+            why = self._guard_unsafe(e.receiver, e.line)
+            if why:
+                self.unknowns.append(why)
+                return False
             return self.top_deny(e.args[0])
         return False
 
@@ -320,6 +577,7 @@ class _Run:
         out: set[str] = set()
         for s in stmts:
             o = self.stmt(s)
+            self.dirty.extend(self.taint_stmts([s]))
             out |= o - {_THROUGH}
             if _THROUGH not in o:
                 return out
@@ -343,8 +601,10 @@ class _Run:
         if k == "yield":
             return {_THROUGH} | ({_EXIT} if _expr_exits(s.expr) else set())
         if k == "if":
+            br = self.absent_branch(s)
+            if s.cond is not None:
+                self.dirty.extend(self.taint_stmts([Stmt("expr", s.line, expr=s.cond)]))
             then_o, else_o = self.seq(s.then), self.seq(s.orelse)
-            br = _absent_branch(s)
             o = then_o if br == "then" else else_o if br == "else" else then_o | else_o
             if _expr_exits(s.cond):
                 o = o | {_EXIT}

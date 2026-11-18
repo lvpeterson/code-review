@@ -135,7 +135,13 @@ DYNAMIC_DISPATCH = {"send", "public_send", "__send__", "eval", "instance_eval",
 # "is signed in" predicates. `current_tenant` / `current_page?` and friends are
 # deliberately not identity tests.
 USER_VALUE_RE = re.compile(
-    r"^current_(?:[a-z_]+_)?(?:user|admin|administrator|account|member|customer|client|"
-    r"employee|staff|person|profile|student|teacher|owner|operator|principal|identity)$")
+    r"^current_(?:user|admin|account|member|customer|employee|staff|operator|identity)$")
 SIGNED_IN_PRED_RE = re.compile(r"^(?:[a-z_]+_)?(?:signed_in|logged_in|authenticated)\?$")
-SESSION_USER_KEY_RE = re.compile(r"user|uid|login|auth", re.IGNORECASE)
+# Exact session keys that hold the signed-in identity (string or symbol).
+SESSION_USER_KEYS = {"user_id", "uid", "userid", "current_user_id", "account_id",
+                     "member_id", "admin_id", "user", "current_user", "warden.user.user.key"}
+# Receiver-less / receiver calls that establish an identity (taint a later guard).
+IDENTITY_SETTERS = {"sign_in", "sign_in_as", "sign_in_and_redirect", "login", "log_in", "login_as",
+                    "set_user", "set_current_user", "current_user=", "user=", "bypass_sign_in"}
+# Instance variables that hold the identity.
+IDENTITY_IVARS = {"@user", "@admin", "@account", "@member", "@customer", "@employee"}
