@@ -196,3 +196,20 @@ def test_same_named_nested_defs_union(tmp_path):
            "    else:\n        def g(a):\n            return a\n    g(v)\n")
     hits, _ = _hits(tmp_path, src, {"v": R})
     assert ("CMD-001", 5, True, False) in hits
+
+
+def test_model_param_field_narrowing_by_declared_type(tmp_path):
+    src = ("from pydantic import BaseModel\nclass B(BaseModel):\n    name: str\n    age: int\n"
+           "def f(b: B, cur):\n    cur.execute('x' + b.name)\n    cur.execute('x' + b.age)\n")
+    hits, _ = _hits(tmp_path, src, {"b": R})
+    assert ("SQLI-001", 6, True, False) in hits and not any(h[1] == 7 and h[2] for h in hits)
+
+
+def test_self_request_attr_is_request_source(tmp_path):
+    src = "class V:\n    def f(self, cur):\n        cur.execute('x' + self.request.GET['q'])\n"
+    clear_project_cache()
+    make_tree(tmp_path, {"m.py": src})
+    p = get_project(tmp_path)
+    res = analyze_function(p, p.symbols("m")["V.f"], {}, lambda s: None,
+                           request_params=frozenset({"self.request"}))
+    assert any(h.labels for h in res.hits)

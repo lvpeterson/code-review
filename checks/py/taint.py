@@ -559,6 +559,76 @@ def _root_name(node: ast.AST) -> Optional[str]:
             return None
 
 
+_NARROW_LEAVES = frozenset({
+    "int", "float", "bool", "UUID", "UUID1", "UUID3", "UUID4", "UUID5", "Decimal",
+    "conint", "confloat", "condecimal", "PositiveInt", "NegativeInt", "NonNegativeInt", "NonPositiveInt",
+    "PositiveFloat", "NegativeFloat", "NonNegativeFloat", "NonPositiveFloat", "StrictInt", "StrictFloat",
+    "StrictBool",
+})
+_ENUM_BASES = frozenset({"Enum", "IntEnum", "StrEnum", "IntFlag", "Flag"})
+
+
+def _is_enum_class(project: PyProject, cls: Symbol) -> bool:
+    for c in [cls, *class_bases(project, cls)]:
+        node = c.node
+        if isinstance(node, ast.ClassDef) and any(
+                _dotted(b).rpartition(".")[2] in _ENUM_BASES for b in node.bases):
+            return True
+    return False
+
+
+def is_sanitizing_annotation(project: PyProject, module: str, ann, depth: int = 0) -> bool:
+    """True when a value validated against this annotation cannot carry an injection payload:
+    int/float/bool/UUID/Decimal/datetime types, Enum subclasses, Literal[...], conint/confloat,
+    and Optional/Union/Annotated of those. Anything unrecognised is False (stays tainted)."""
+    if ann is None or depth > 4:
+        return False
+    if isinstance(ann, ast.Constant):
+        if ann.value is None:
+            return True
+        if isinstance(ann.value, str):
+            try:
+                return is_sanitizing_annotation(project, module, ast.parse(ann.value, mode="eval").body, depth + 1)
+            except SyntaxError:
+                return False
+        return False
+    if isinstance(ann, ast.Subscript):
+        base = _dotted(ann.value).rpartition(".")[2]
+        elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+        if base == "Literal":
+            return True
+        if base == "Annotated":
+            return is_sanitizing_annotation(project, module, elts[0], depth + 1)
+        if base in ("Optional", "Union"):
+            return all(is_sanitizing_annotation(project, module, e, depth + 1) for e in elts)
+        return False
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        return (is_sanitizing_annotation(project, module, ann.left, depth + 1)
+                and is_sanitizing_annotation(project, module, ann.right, depth + 1))
+    if isinstance(ann, ast.Call):
+        return _dotted(ann.func).rpartition(".")[2] in _NARROW_LEAVES
+    d = _dotted(ann)
+    if not d:
+        return False
+    sym = project.resolve(module, d)
+    if sym is not None and sym.kind == "class":
+        return _is_enum_class(project, sym)
+    q = project.qualify(module, d)
+    return T.is_type_sanitizer(q) or q.rpartition(".")[2] in _NARROW_LEAVES
+
+
+def _model_field_sanitized(project: PyProject, cls: Symbol, attr: str) -> bool:
+    """A declared field of a model class (or its project bases) whose annotation sanitizes."""
+    for c in [cls, *class_bases(project, cls)]:
+        node = c.node
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for st in node.body:
+            if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.target.id == attr:
+                return is_sanitizing_annotation(project, c.module, st.annotation)
+    return False
+
+
 class _Solver:
     def __init__(self, project, sym, seeds, summary_of, self_taint, request_params):
         self.project = project
@@ -704,11 +774,20 @@ class _Solver:
             if v.id in self.self_names:
                 return (self.self_taint.get(n.attr, NO_TAINT) | self.self_stores.get(n.attr, NO_TAINT)
                         | self.env.get(v.id, NO_TAINT))
+            if v.id in self.seed_env and v.id not in self.self_names:
+                cands = self.var_types.get(v.id, [])
+                if (len(cands) == 1 and self.env.get(v.id, NO_TAINT) <= self.seed_env[v.id]
+                        and _model_field_sanitized(self.project, cands[0], n.attr)):
+                    return NO_TAINT  # declared field type validates the value (model parameter)
             if v.id in self.req_vars and v.id in self.local_names:
                 t = self.env.get(v.id, NO_TAINT)
                 if n.attr in T.REQUEST_OBJECT_ATTRS:
                     t = t | {Label("request", f"{v.id}.{n.attr}:{n.lineno}")}
                 return t
+        if (isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and v.value.id in self.self_names
+                and f"self.{v.attr}" in self.req_vars and n.attr in T.REQUEST_OBJECT_ATTRS):
+            # class-based view: self.request.<attr> is a request object read
+            return self.ev(v) | {Label("request", f"self.{v.attr}.{n.attr}:{n.lineno}")}
         if T.match_upstream(n):
             return self.ev(v) | {Label("upstream", f"{_dotted(n) or n.attr}:{n.lineno}")}
         return self.ev(v)
@@ -1184,6 +1263,10 @@ class _Solver:
 
     def _alias_req(self, target, value) -> None:
         if isinstance(value, ast.Name) and value.id in self.req_vars and isinstance(target, ast.Name):
+            self.req_vars.add(target.id)
+        elif (isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name)
+              and value.value.id in self.self_names and f"self.{value.attr}" in self.req_vars
+              and isinstance(target, ast.Name)):
             self.req_vars.add(target.id)
 
     def _st_Assign(self, st):
