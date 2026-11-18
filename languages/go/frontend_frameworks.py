@@ -209,7 +209,8 @@ class FrameworkOps:
         c = self._router(child)
         c["complete"] = c["complete"] and c["parent"] is None and parent["complete"] and prefix is not None
         c["parent"], c["prefix"] = rid, prefix or ""
-        c["middleware"] = self._wrapper_refs(wrappers, ctx, parent["framework"]) + c["middleware"]
+        c["middleware"] = self._merge_mw(self._wrapper_refs(wrappers, ctx, parent["framework"]),
+                                         self.with_mw.get(rid, []), c["middleware"])
 
     # -- gorilla/mux route chains -------------------------------------------------
     def _chain(self, node: Node) -> tuple[Node, list[Node]]:

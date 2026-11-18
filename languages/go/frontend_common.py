@@ -6,6 +6,7 @@ import re
 from tree_sitter import Node
 
 _VERSION_RE = re.compile(r"^v\d+$")
+_GEN_RE = re.compile(r"^// Code generated .* DO NOT EDIT\.?$")
 
 
 def _t(node: Node | None) -> str:
@@ -108,3 +109,41 @@ def _assign_pairs(n: Node):
         if value is not None:
             return list(zip(names, value.named_children))
     return []
+
+
+def _parse_gomod(text: str) -> dict:
+    mod = {"path": "", "go": "", "toolchain": None, "requires": []}
+    in_req = False
+    for raw in text.splitlines():
+        line = raw.split("//")[0].strip()
+        if not line:
+            continue
+        if in_req:
+            if line == ")":
+                in_req = False
+            elif len(line.split()) >= 2:
+                mod["requires"].append(line.split()[:2])
+            continue
+        if line.startswith("module "):
+            mod["path"] = line[7:].strip().strip('"')
+        elif line.startswith("go "):
+            mod["go"] = line[3:].strip()
+        elif line.startswith("toolchain "):
+            mod["toolchain"] = line[10:].strip()
+        elif line.startswith("require"):
+            rest = line[7:].strip()
+            if rest == "(":
+                in_req = True
+            elif len(rest.split()) >= 2:
+                mod["requires"].append(rest.split()[:2])
+    return mod
+
+
+def _is_generated(src: bytes) -> bool:
+    for line in src.decode("utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if s.startswith("package "):
+            return False
+        if _GEN_RE.match(s):
+            return True
+    return False

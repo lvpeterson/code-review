@@ -763,3 +763,200 @@ def test_sub_router_function_reference_is_noted(tmp_path):
         "func apiRoutes(r fiber.Router) {}\n"))
     f = _facts(tmp_path / "fb")
     assert any(n.startswith("sub-router function apiRoutes not followed at main.go:") for n in f.notes)
+
+
+# --------------------------------------------------------------------------
+# parity with the go-ir helper (Task 9b)
+
+def _by_name(f):
+    return {u.middleware.name: u.conditional for u in f.middleware_uses}
+
+
+def test_early_exit_makes_later_registrations_conditional(tmp_path):
+    _write(tmp_path, "main.go", GIN + (
+        "var cfg struct{ Auth bool }\n\n"
+        "func main() {\n\tr := gin.Default()\n\taddAuth(r)\n\tpanics(r)\n}\n\n"
+        "func addAuth(r *gin.Engine) {\n\tif !cfg.Auth {\n\t\treturn\n\t}\n\tr.Use(auth)\n}\n\n"
+        "func panics(r *gin.Engine) {\n\tif cfg.Auth {\n\t\tpanic(\"x\")\n\t}\n\tr.Use(mw2)\n}\n\n"
+        "func jumps(r *gin.Engine) {\n\tif cfg.Auth {\n\t\tgoto end\n\t}\n\tr.Use(mw3)\nend:\n}\n\n"
+        "func inSwitch(r *gin.Engine, n int) {\n\tswitch n {\n\tcase 1:\n\t\treturn\n\t}\n\tr.Use(mw4)\n}\n\n"
+        "func auth(c *gin.Context) {}\nfunc mw2(c *gin.Context) {}\nfunc mw3(c *gin.Context) {}\n"
+        "func mw4(c *gin.Context) {}\n"))
+    by = _by_name(_facts(tmp_path))
+    assert by["auth"] is True and by["mw3"] is True and by["mw4"] is True
+    assert by["mw2"] is False   # a branch that panics does not make the rest conditional
+
+
+def test_loop_exits_make_later_registrations_conditional(tmp_path):
+    _write(tmp_path, "main.go", GIN + (
+        "func withReturn(r *gin.Engine, xs []bool) {\n\tfor _, x := range xs {\n\t\tif x {\n\t\t\treturn\n\t\t}\n\t}\n"
+        "\tr.Use(auth)\n}\n\n"
+        "func withBreak(r *gin.Engine, xs []bool) {\n\tfor _, x := range xs {\n\t\tif x {\n\t\t\tbreak\n\t\t}\n\t}\n"
+        "\tr.Use(mw2)\n}\n\n"
+        "func nestedBreak(r *gin.Engine, xs []bool) {\n\tif len(xs) > 0 {\n\t\tfor range xs {\n\t\t\tbreak\n\t\t}\n\t}\n"
+        "\tr.Use(mw3)\n}\n\n"
+        "func switchBreak(r *gin.Engine, n int) {\n\tswitch n {\n\tcase 1:\n\t\tbreak\n\t}\n\tr.Use(bare)\n}\n\n"
+        "func labelled(r *gin.Engine, xs []bool) {\n\tfor range xs {\n\t\tfor range xs {\n\t\t\tbreak outer\n\t\t}\n\t}\n"
+        "\tr.Use(mw5)\n}\n\n"
+        "func auth(c *gin.Context) {}\nfunc mw2(c *gin.Context) {}\nfunc mw3(c *gin.Context) {}\n"
+        "func bare(c *gin.Context) {}\nfunc mw5(c *gin.Context) {}\n"))
+    by = _by_name(_facts(tmp_path))
+    assert by["auth"] is True and by["mw5"] is True   # return, labelled break leave the block
+    # break/continue only leave their own loop or switch
+    assert by["mw2"] is False and by["mw3"] is False and by["bare"] is False
+
+
+def test_route_after_conditional_use_keeps_its_order(tmp_path):
+    _write(tmp_path, "main.go", GIN + (
+        "func main() {\n\tr := gin.Default()\n\tsetup(r, []bool{true})\n}\n\n"
+        "func setup(r *gin.Engine, xs []bool) {\n\tfor _, x := range xs {\n\t\tif x {\n\t\t\treturn\n\t\t}\n\t}\n"
+        '\tr.Use(auth)\n\tr.GET("/g", h)\n}\n\n'
+        "func h(c *gin.Context) {}\nfunc auth(c *gin.Context) {}\n"))
+    f = _facts(tmp_path)
+    assert len(f.middleware_uses) == 1 and f.middleware_uses[0].conditional is True
+    assert f.routes[0].seq is None or f.middleware_uses[0].seq is None \
+        or f.routes[0].seq > f.middleware_uses[0].seq
+
+
+NETHTTP_NET = 'package main\n\nimport (\n\t"net"\n\t"net/http"\n)\n\n'
+SERVER = NETHTTP +"var cfg struct{ Auth bool }\n\n"
+SERVER_FUNCS = ("func authMW(next http.Handler) http.Handler { return next }\n"
+                "func chain(a, b http.Handler) http.Handler { return b }\n" + HTTP_H)
+
+
+def test_conditional_server_handler_write_is_conditional_wrapper(tmp_path):
+    _write(tmp_path / "a", "main.go", SERVER + (
+        "func main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"/a\", h)\n"
+        "\tsrv := &http.Server{Handler: mux}\n\tif cfg.Auth {\n\t\tsrv.Handler = authMW(mux)\n\t}\n"
+        "\t_ = srv.ListenAndServe()\n}\n\n" + SERVER_FUNCS))
+    f = _facts(tmp_path / "a")
+    assert len(f.root_wrappers) == 1 and f.root_wrappers[0].conditional is True
+    assert f.root_wrappers[0].middleware[0].name == "authMW"
+    # several unconditional writes: the last may not be the one that runs
+    _write(tmp_path / "b", "main.go", SERVER + (
+        "func main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"/a\", h)\n"
+        "\tsrv := &http.Server{Handler: authMW(mux)}\n\tsrv.Handler = authMW(mux)\n"
+        "\t_ = srv.ListenAndServe()\n}\n\n" + SERVER_FUNCS))
+    f = _facts(tmp_path / "b")
+    assert f.root_wrappers and all(w.conditional for w in f.root_wrappers)
+    # a single unconditional literal handler stays unconditional
+    _write(tmp_path / "c", "main.go", SERVER + (
+        "func main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"/a\", h)\n"
+        "\tsrv := &http.Server{Addr: \":80\", Handler: authMW(mux)}\n\t_ = srv.ListenAndServe()\n}\n\n"
+        + SERVER_FUNCS))
+    f = _facts(tmp_path / "c")
+    assert len(f.root_wrappers) == 1 and f.root_wrappers[0].conditional is False
+
+
+def test_serve_function_handler_argument_index(tmp_path):
+    for name, call in (
+            ("tls", 'http.ListenAndServeTLS(":443", "c", "k", authMW(mux))'),
+            ("serve", "http.Serve(l, authMW(mux))"),
+            ("servetls", 'http.ServeTLS(l, authMW(mux), "c", "k")')):
+        _write(tmp_path / name, "main.go", NETHTTP_NET + (
+            "func main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"/a\", h)\n\tvar l net.Listener\n"
+            f"\t{call}\n}}\n\n" + SERVER_FUNCS))
+        f = _facts(tmp_path / name)
+        assert len(f.root_wrappers) == 1, name
+        assert f.root_wrappers[0].middleware[0].name == "authMW" and f.root_wrappers[0].conditional is False
+
+
+def test_server_handler_not_followed_is_noted(tmp_path):
+    _write(tmp_path / "field", "main.go", NETHTTP + (
+        "type app struct{ srv *http.Server }\n\nfunc (a *app) run() { _ = a.srv.ListenAndServe() }\n\n"
+        "func main() {}\n"))
+    f = _facts(tmp_path / "field")
+    assert any(n.startswith("server handler not followed at main.go:") for n in f.notes)
+    _write(tmp_path / "param", "main.go", NETHTTP + (
+        "func run(srv *http.Server) {\n\t_ = srv.ListenAndServe()\n}\n\nfunc main() {}\n"))
+    f = _facts(tmp_path / "param")
+    assert any(n.startswith("server handler not followed at main.go:") for n in f.notes)
+
+
+def test_root_wrapper_with_several_handler_arguments_is_conditional(tmp_path):
+    _write(tmp_path, "main.go", NETHTTP + (
+        "func main() {\n\tmux := http.NewServeMux()\n\tother := http.NewServeMux()\n\tmux.HandleFunc(\"/a\", h)\n"
+        '\thttp.ListenAndServe(":80", chain(other, mux))\n}\n\n' + SERVER_FUNCS))
+    f = _facts(tmp_path)
+    assert len(f.root_wrappers) == 1 and f.root_wrappers[0].conditional is True
+
+
+def test_route_level_ambiguous_wrapper_is_unknown(tmp_path):
+    _write(tmp_path, "main.go", NETHTTP + (
+        "func main() {\n\tmux := http.NewServeMux()\n\tother := http.HandlerFunc(h)\n"
+        '\tmux.HandleFunc("/x", chain(other, h))\n}\n\n'
+        "func chain(a, b http.HandlerFunc) http.HandlerFunc { return b }\n" + HTTP_H))
+    f = _facts(tmp_path)
+    mws = f.routes[0].middleware
+    assert len(mws) == 1 and mws[0].behaviour == "unknown"
+    assert mws[0].reason == "ambiguous wrapper: more than one handler argument"
+    assert any(n.startswith("ambiguous wrapper chain at main.go:") for n in f.notes)
+
+
+FIBER_APP = FIBER + ("type cfg struct {\n\tPrefix string\n\tMw fiber.Handler\n}\n\n"
+                     "func main() {\n\tapp := fiber.New()\n\tconf := cfg{}\n\t_ = conf\n")
+FIBER_FUNCS = ("}\n\nfunc auth(c *fiber.Ctx) error { return c.Next() }\n"
+               "func logger(c *fiber.Ctx) error { return c.Next() }\n"
+               "func mk() fiber.Handler { return auth }\n"
+               "func mk2() string { return \"x\" }\n")
+
+
+def _fiber_uses(tmp_path, name, body):
+    _write(tmp_path / name, "main.go", FIBER_APP + body + FIBER_FUNCS)
+    return _facts(tmp_path / name).middleware_uses
+
+
+def test_fiber_lone_use_argument_shapes(tmp_path):
+    assert _fiber_uses(tmp_path, "s", '\tapp.Use("/a")\n') == []
+    assert _fiber_uses(tmp_path, "l", '\tapp.Use([]string{"/a"})\n') == []
+    for name, body, mw in (("n", "\tapp.Use(auth)\n", "auth"), ("f", "\tapp.Use(conf.Mw)\n", "Mw"),
+                           ("p", "\tapp.Use(conf.Prefix)\n", "Prefix"), ("c", "\tapp.Use(mk())\n", "mk"),
+                           ("x", "\tapp.Use(func(c *fiber.Ctx) error { return c.Next() })\n",
+                            "<inline middleware>")):
+        uses = _fiber_uses(tmp_path, name, body)
+        assert [(u.middleware.name, u.prefix, u.conditional) for u in uses] == [(mw, "", False)], name
+
+
+def test_fiber_use_with_unknown_first_argument_is_conditional(tmp_path):
+    for name, body in (("sel", "\tapp.Use(conf.Prefix, auth)\n"),
+                       ("var", '\tprefix := "/" + mk2()\n\tapp.Use(prefix, auth)\n'),
+                       ("lit", '\tapp.Use([]string{"/a", "/b"}, auth)\n')):
+        uses = _fiber_uses(tmp_path, name, body)
+        assert [(u.middleware.name, u.conditional) for u in uses] == [("auth", True)], name
+    # functions and calls stay middleware
+    uses = _fiber_uses(tmp_path, "fns", "\tapp.Use(logger, auth)\n\tapp.Use(mk(), auth)\n")
+    assert [(u.middleware.name, u.conditional) for u in uses] == [
+        ("logger", False), ("auth", False), ("mk", False), ("auth", False)]
+
+
+def test_chi_chained_with_reaches_mounted_routers_without_duplicates(tmp_path):
+    _write(tmp_path / "chain", "main.go", CHI + (
+        "func main() {\n\tr := chi.NewRouter()\n\tx := r.With(a).With(b)\n\tsetup(x)\n"
+        '\tsub := chi.NewRouter()\n\tsub.Get("/m", h)\n\tx.Mount("/mnt", sub)\n\tx.Get("/own", h)\n}\n\n'
+        'func setup(r chi.Router) {\n\tr.Get("/p", h)\n}\n\n' + HTTP_H +
+        "func a(next http.Handler) http.Handler { return next }\n"
+        "func b(next http.Handler) http.Handler { return next }\n"))
+    f = _facts(tmp_path / "chain")
+    by = {r.path: r for r in f.routes}
+    assert [m.name for m in by["/own"].middleware] == ["a", "b"]
+    sub = f.routers[by["/m"].router]
+    assert sorted(m.name for m in sub.middleware) == ["a", "b"]
+    assert f.routers[by["/p"].router].complete is False   # a parameter router is never linked
+    _write(tmp_path / "group", "main.go", CHI + (
+        "func main() {\n\tr := chi.NewRouter()\n\tx := r.With(a)\n"
+        '\tg := x.Route("/g", func(rr chi.Router) {\n\t\trr.Get("/m", h)\n\t})\n\tx.Mount("/h", g)\n}\n\n'
+        + HTTP_H + "func a(next http.Handler) http.Handler { return next }\n"))
+    f = _facts(tmp_path / "group")
+    assert [m.name for m in f.routers[f.routes[0].router].middleware] == ["a"]
+
+
+def test_static_routes_are_noted(tmp_path):
+    cases = (("gin", GIN, 'r := gin.Default()\n\tr.Static("/assets", "./public")', "/assets"),
+             ("echo", ECHO, 'r := echo.New()\n\tr.Static("/img", "i")', "/img"),
+             ("fiber", FIBER, 'r := fiber.New()\n\tr.Static("/f", "./f")', "/f"),
+             ("dyn", GIN, 'r := gin.Default()\n\tr.StaticFile(p(), "./x")', "<dynamic>"))
+    for name, head, body, path in cases:
+        _write(tmp_path / name, "main.go",
+               head + f'func main() {{\n\t{body}\n}}\n\nfunc p() string {{ return "" }}\n')
+        f = _facts(tmp_path / name)
+        assert any(n.startswith(f"static route {path} at main.go:") for n in f.notes), (name, f.notes)

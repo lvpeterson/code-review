@@ -22,21 +22,25 @@ from tree_sitter import Language, Node, Parser
 from core.bodyscan import extract_request_field_names
 from languages.go.files import is_skipped, iter_go_files, iter_go_mods
 from languages.go.frontend_classify import _classify_handler, _classify_middleware
-from languages.go.frontend_common import (_assign_pairs, _bare, _imports, _line, _params, _str, _t,
-                                          _walk)
+from languages.go.frontend_common import (_assign_pairs, _bare, _imports, _is_generated, _line,
+                                          _parse_gomod, _params, _str, _t, _walk)
+from languages.go.frontend_flow import after_early_exit
 from languages.go.frontend_frameworks import (_GROUP_KINDS, _SUPPORTED, FrameworkOps,
                                               _router_origin, _type_origin)
+from languages.go.frontend_servers import ServerOps
 from languages.go.tables import load_tables
 
 PRODUCER = "frontend_ts"
 _GO = Language(tsgo.language())
 _COND_TYPES = {"if_statement", "expression_switch_statement", "type_switch_statement",
-               "select_statement", "for_statement", "func_literal"}
+               "select_statement", "for_statement", "func_literal", "go_statement",
+               "defer_statement"}
+_HANDLER_LIKE = ("identifier", "selector_expression", "call_expression", "func_literal")
+_AMBIGUOUS_WRAPPER = "ambiguous wrapper: more than one handler argument"
 _METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT", "TRACE")
 _PATTERN_RE = re.compile(r"^(" + "|".join(_METHODS) + r")\s+(\S.*)$")
 _METHOD_EQ_RE = re.compile(r"\.Method\s*==\s*(?:\"(\w+)\"|http\.Method(\w+))")
 _METHOD_CASE_RE = re.compile(r"case\s+(?:\"(\w+)\"|http\.Method(\w+))")
-_GEN_RE = re.compile(r"^// Code generated .* DO NOT EDIT\.?$")
 _JSON_RE = re.compile(r"\.\w*JSON\(|json\.NewEncoder")
 _TEMPLATE_RE = re.compile(r"\.HTML\(|template\.|\.Execute(?:Template)?\(")
 _INLINE_HANDLER = "<inline handler>"
@@ -136,48 +140,10 @@ def _function_index(files: list[_File]) -> dict[str, dict]:
     return _index_functions(files).functions
 
 
-def _parse_gomod(text: str) -> dict:
-    mod = {"path": "", "go": "", "toolchain": None, "requires": []}
-    in_req = False
-    for raw in text.splitlines():
-        line = raw.split("//")[0].strip()
-        if not line:
-            continue
-        if in_req:
-            if line == ")":
-                in_req = False
-            elif len(line.split()) >= 2:
-                mod["requires"].append(line.split()[:2])
-            continue
-        if line.startswith("module "):
-            mod["path"] = line[7:].strip().strip('"')
-        elif line.startswith("go "):
-            mod["go"] = line[3:].strip()
-        elif line.startswith("toolchain "):
-            mod["toolchain"] = line[10:].strip()
-        elif line.startswith("require"):
-            rest = line[7:].strip()
-            if rest == "(":
-                in_req = True
-            elif len(rest.split()) >= 2:
-                mod["requires"].append(rest.split()[:2])
-    return mod
-
-
-def _is_generated(src: bytes) -> bool:
-    for line in src.decode("utf-8", errors="ignore").splitlines():
-        s = line.strip()
-        if s.startswith("package "):
-            return False
-        if _GEN_RE.match(s):
-            return True
-    return False
-
-
 # --------------------------------------------------------------------------
 # scan
 
-class _Scan(FrameworkOps):
+class _Scan(FrameworkOps, ServerOps):
     def __init__(self, root: Path, dirs: list[str] | None):
         self.root = root
         self.dirs = [d.strip("/").replace("\\", "/") for d in dirs] if dirs is not None else None
@@ -199,6 +165,7 @@ class _Scan(FrameworkOps):
         self.grpc_cover: dict[str, tuple[set, dict]] = {}
         self.grpc_kinds: dict[str, set] = {}
         self.handler_cache: dict = {}
+        self.ambig: set = set()                       # wrapper calls with several handler arguments
         self.tbl = _Table()
 
     # -- discovery ---------------------------------------------------------
@@ -445,10 +412,13 @@ class _Scan(FrameworkOps):
             if not args:
                 break
             pick = args[-1]
+            picked = False
             if is_http:
                 ms = self.tables.frameworks["net_http"]["mount_methods"].get(name)
                 if ms and ms["kind"] == "wrapper":
-                    pick = args[0]
+                    pick, picked = args[0], True
+            if not picked and sum(1 for a in args if a.type in _HANDLER_LIKE) > 1:
+                self.ambig.add(self._ambig_key(node, ctx))   # unknown which argument is wrapped
             if pick.type not in ("identifier", "selector_expression", "call_expression", "func_literal"):
                 break
             if name.startswith("New") and pick.type != "call_expression" \
@@ -462,14 +432,36 @@ class _Scan(FrameworkOps):
             node = pick
         return node, wrappers, strip
 
+    @staticmethod
+    def _ambig_key(node: Node, ctx: _Ctx) -> tuple:
+        return (ctx.f.rel, node.start_byte, node.end_byte)
+
     def _wrapper_refs(self, wrappers: list[Node], ctx: _Ctx, fw: str) -> list[dict]:
         refs = []
         for w in wrappers:
             func = w.child_by_field_name("function")
             if func is not None and _bare(func) == "StripPrefix":
                 continue
-            refs.append(self._mw_ref(w, ctx, fw))
+            ref = self._mw_ref(w, ctx, fw)
+            if self._ambig_key(w, ctx) in self.ambig:
+                ref["behaviour"], ref["reason"] = "unknown", _AMBIGUOUS_WRAPPER
+                note = f"ambiguous wrapper {ref['name']} at {ref['file']}:{ref['line']}"
+                if note not in self.notes:
+                    self.notes.append(note)
+            refs.append(ref)
         return refs
+
+    @staticmethod
+    def _merge_mw(*lists: list[dict]) -> list[dict]:
+        """Concatenate middleware refs, dropping repeats of the same written reference."""
+        out, seen = [], set()
+        for lst in lists:
+            for m in lst:
+                k = (m["name"], m["file"], m["line"])
+                if k not in seen:
+                    seen.add(k)
+                    out.append(m)
+        return out
 
     # -- registrations ---------------------------------------------------------
     def _seq(self, ctx: _Ctx, rid: str) -> int | None:
@@ -484,7 +476,7 @@ class _Scan(FrameworkOps):
             if p.type in _COND_TYPES and p.id not in ctx.inline_lits:
                 return True
             p = p.parent
-        return False
+        return after_early_exit(n, ctx.node.id)
 
     @staticmethod
     def _method_name(node: Node) -> str | None:
@@ -538,7 +530,8 @@ class _Scan(FrameworkOps):
             c["parent"], c["prefix"] = rid, ("" if strip in (None, _NONLIT) else strip)
             if strip == _NONLIT or literal is None:
                 c["complete"] = False
-            c["middleware"] = self._wrapper_refs(wrappers, ctx, fw) + c["middleware"]
+            c["middleware"] = self._merge_mw(self._wrapper_refs(wrappers, ctx, fw),
+                                             self.with_mw.get(rid, []), c["middleware"])
             return None
         if fw == "net_http" and spec["pattern_embeds_method"]:
             pm = _PATTERN_RE.match(path)
@@ -588,29 +581,40 @@ class _Scan(FrameworkOps):
         cond = self._conditional(n, ctx)
         if args and _str(args[0]) is not None:
             prefix, args = _str(args[0]), args[1:]
-        elif fw == "fiber" and args and args[0].type == "composite_literal":
-            args, cond = args[1:], True   # Use([]string{...}, mw): several prefixes, not representable
+        elif fw == "fiber" and args:
+            args, cond = self._fiber_use_args(args, cond, ctx)
         for a in args:
+            spread = a.type == "variadic_argument"   # Use(mws...): which middleware run is unknown
             self.uses.append({
                 "router": rid, "kind": "pre" if name == "Pre" else "use", "prefix": prefix,
                 "middleware": self._mw_ref(a, ctx, fw), "seq": self._seq(ctx, rid),
-                "conditional": cond, "file": ctx.f.rel, "line": _line(a),
+                "conditional": cond or spread, "file": ctx.f.rel, "line": _line(a),
             })
 
-    def _on_serve(self, n: Node, args: list[Node], ctx: _Ctx) -> None:
-        if len(args) < 2:
-            return
-        terminal, wrappers, _ = self._unwrap(args[1], ctx)
-        refs = self._wrapper_refs(wrappers, ctx, "net_http")
-        if not refs:
-            return
-        rid = self._resolve_router(terminal, ctx) if terminal.type in ("identifier", "selector_expression") else None
-        if rid is None and _t(terminal) == "nil":
-            rid = self._default_mux_id(ctx, n)
-        if rid:
-            self.wrappers.append({"router": rid, "middleware": refs,
-                                  "conditional": self._conditional(n, ctx),
-                                  "file": ctx.f.rel, "line": _line(n)})
+    def _fiber_use_args(self, args: list[Node], cond: bool, ctx: _Ctx) -> tuple[list[Node], bool]:
+        """Middleware arguments of a fiber ``Use`` whose first argument is not a string
+        literal. A lone ``[]string{...}`` is a prefix-only Use; any other lone argument is
+        middleware. With several arguments a composite literal or a value that is not a
+        known function is a prefix known only at run time: the Use becomes conditional and
+        that argument is not middleware."""
+        first = args[0]
+        if len(args) == 1:
+            return ([] if first.type == "composite_literal" else args), cond
+        if first.type == "composite_literal" or self._unknown_prefix(first, ctx):
+            return args[1:], True
+        return args, cond
+
+    def _unknown_prefix(self, node: Node, ctx: _Ctx) -> bool:
+        """Identifier or selector that is not a package function, a package-qualified
+        name, a call or a literal: with no type information it may be a prefix."""
+        if node.type == "identifier":
+            return self._resolve_fn(node, ctx) is None
+        if node.type == "selector_expression":
+            op = node.child_by_field_name("operand")
+            if op is not None and op.type == "identifier" and _t(op) in ctx.f.imports:
+                return False
+            return self._resolve_fn(node, ctx) is None
+        return False
 
     def _on_call(self, n: Node, ctx: _Ctx) -> None:
         func = n.child_by_field_name("function")
@@ -621,7 +625,9 @@ class _Scan(FrameworkOps):
         spec_nh = self.tables.frameworks["net_http"]
         if self._is_net_http(op, ctx):
             if name in spec_nh["serve_functions"]:
-                self._on_serve(n, args, ctx)
+                idx = 3 if name == "ListenAndServeTLS" else 1   # ListenAndServeTLS(addr, cert, key, h)
+                if len(args) > idx:
+                    self._on_serve(n, args[idx], ctx)
             elif name in spec_nh["verbs"] and spec_nh["verbs"][name]["path_arg"] is not None:
                 self._register(n, args, self._default_mux_id(ctx, n), spec_nh["verbs"][name], ctx)
             return
@@ -630,6 +636,8 @@ class _Scan(FrameworkOps):
                 return
         elif name in self.tables.frameworks["gorilla_mux"]["route_chain_methods"] \
                 and self._gorilla_chain_call(n, ctx):
+            return
+        if self._on_server_method(n, op, name, ctx):
             return
         rid = self._resolve_router(op, ctx)
         if rid is None:
@@ -645,6 +653,11 @@ class _Scan(FrameworkOps):
             self._register_uses(n, name, args, rid, ctx)
         elif group is not None and group["kind"] in ("inline_group", "subrouter_fn"):
             self._expr_router(n, ctx)
+        elif mount is not None and mount["kind"] == "static":
+            pa = mount["prefix_arg"]
+            lit = _str(args[pa]) if pa is not None and len(args) > pa else None
+            self.notes.append(f"static route {lit if lit is not None else '<dynamic>'} at "
+                              f"{ctx.f.rel}:{_line(n)}")
         elif mount is not None and mount["kind"] == "mount":
             self._mount(n, args, rid, mount, ctx)
         elif mount is not None and mount["kind"] == "register":
