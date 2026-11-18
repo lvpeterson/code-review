@@ -279,3 +279,37 @@ def test_safety_net_adds_nothing_for_well_formed_file(tmp_path):
     without = frontend_ts._lower_one(f, safety_net=False)
     to_json = lambda x: json.dumps([vars(fn) for fn in x.functions], default=str, sort_keys=True)
     assert to_json(with_net) == to_json(without)
+
+
+def _call_callees(fir):
+    out = []
+    for fn in fir.functions:
+        out += [c["callee"] for c in ir.iter_calls(fn)]
+    return out
+
+
+@pytest.mark.parametrize("src,name", [
+    ("const r = outer(inner1(), () => { deep(); } @@ tail());\n", "outer"),
+    ("foo(a(), (x) => { bar(); } @@ z());\n", "foo"),
+])
+def test_head_of_errored_statement_keeps_callee(tmp_path, src, name):
+    f = _lower(tmp_path, {"a.js": src})["a.js"]
+    assert name in {c.get("id") for c in _call_callees(f)}
+
+
+def test_route_registration_with_error_keeps_member_callee(tmp_path):
+    f = _lower(tmp_path, {"a.js": "app.get('/p', (req) => { h(req); } @@ zz(1));\n"})["a.js"]
+    assert any(c["k"] == "member" and c["prop"] == "get" and c["obj"].get("id") == "app" for c in _call_callees(f))
+
+
+def test_error_calls_attach_by_byte_range_not_line(tmp_path):
+    src = "const p = function () { one(); }; app.get('/x', function () { h(); } @@ zz(1));\n"
+    f = _lower(tmp_path, {"a.js": src})["a.js"]
+    p = next(fn for fn in f.functions if fn.name == "p")
+    assert "get" not in {c["callee"].get("prop") for c in ir.iter_calls(p)}
+    assert "get" in {c["callee"].get("prop") for c in ir.iter_calls(f.function(f.top))}
+
+
+def test_keywords_are_not_calls(tmp_path):
+    f = _lower(tmp_path, {"a.ts": "class D { @@@ if (q) { ok12(); } ok13(); }\n"})["a.ts"]
+    assert "if" not in {c.get("id") for c in _call_callees(f)} | set(_all_call_names(f))

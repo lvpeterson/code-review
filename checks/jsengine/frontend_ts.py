@@ -223,6 +223,7 @@ class _File:
         self.imports: list[dict] = []
         self.bindings: dict[int, tuple[str, str]] = {}
         self.fids: dict[int, str] = {}
+        self.fn_ranges: dict[str, tuple[int, int]] = {}
         self._import_syms: dict[tuple[str, str], str | None] = {}
         self._targets: dict[str, str | None] | None = None
         self._exports: list[dict] | None = None
@@ -283,6 +284,7 @@ class _File:
             if t in FN_TYPES and n.is_named:
                 count += 1
                 self.fids[n.id] = f"{self.rel}#f{count}"
+                self.fn_ranges[self.fids[n.id]] = (n.start_byte, n.end_byte)
             if t == "import_statement":
                 self._import_statement(n)
             elif t == "export_statement":
@@ -645,6 +647,9 @@ class _Lower:
             e = _first(d)
             if e is None:
                 continue
+            head = e.child_by_field_name("function") if e.type == "call_expression" else e
+            if head is not None and head.type == "identifier" and self.f.text(head) in _NOT_CALLS:
+                continue  # error recovery read `if (q)` as a decorator call
             if e.type == "call_expression" and e.child_by_field_name("arguments") is not None \
                     and e.child_by_field_name("arguments").type == "arguments":
                 out.append({"callee": self.ex(e.child_by_field_name("function")),
@@ -1397,7 +1402,7 @@ def _safety_net(f: _File, lw: _Lower, funcs: list[dict]) -> None:
     stack = [f.root]
     while stack:
         n = stack.pop()
-        if n.type in ("call_expression", "new_expression") and not (
+        if n.type in ("call_expression", "new_expression") and _tree_call_key(f, n)[1] not in _KEYWORD_CALLEES and not (
                 n.type == "call_expression" and n.child_by_field_name("arguments") is not None
                 and n.child_by_field_name("arguments").type == "template_string"):
             nodes.append(n)
@@ -1438,6 +1443,7 @@ def _safety_net(f: _File, lw: _Lower, funcs: list[dict]) -> None:
     _textual_net(f, lw, funcs, by_id, top, have)
 
 
+_KEYWORD_CALLEES = frozenset({"if", "for", "while", "switch", "catch", "function", "return", "with"})
 _CALL_TEXT = re.compile(r"([A-Za-z_$][\w$]*(?:\s*\??\.\s*[#A-Za-z_$][\w$]*)*)\s*\(")
 _NOT_CALLS = frozenset({"if", "for", "while", "switch", "catch", "function", "return", "typeof", "with", "await",
                         "delete", "void", "yield", "new", "class", "super", "import", "do", "else", "case", "throw",
@@ -1449,12 +1455,17 @@ def _textual_net(f: _File, lw: _Lower, funcs: list[dict], by_id: dict, top: dict
     (e.g. a method_signature, or a name and its parens in different ERROR nodes). In
     statements that contain an error, any `name(` with no matching call in the IR becomes a
     call whose single argument is an unknown holding the rest of the text."""
+    kids = [c for c in f.root.children if c.type != "comment"]
+    bad = [c.type == "ERROR" or c.has_error for c in kids]
+    # an erroneous statement plus its neighbours: error recovery can leave the head of a
+    # statement (`outer(a, () => {...}`) as a clean sibling just before the ERROR node
+    if f.root.type == "ERROR":  # recovery gave up on the whole file: the root's children are flat tokens
+        bad = [True] * len(kids)
+    near = [bad[i] or (i > 0 and bad[i - 1]) or (i + 1 < len(kids) and bad[i + 1]) for i in range(len(kids))]
     runs: list[list[Node]] = []
-    for n in f.root.children:  # contiguous erroneous statements: a name and its parens can land in neighbours
-        if n.type == "comment":
-            continue
-        if n.type == "ERROR" or n.has_error:
-            if runs and runs[-1][-1].next_sibling is not None and runs[-1][-1].next_sibling.id == n.id:
+    for i, n in enumerate(kids):
+        if near[i]:
+            if i > 0 and near[i - 1]:
                 runs[-1].append(n)
             else:
                 runs.append([n])
@@ -1463,11 +1474,14 @@ def _textual_net(f: _File, lw: _Lower, funcs: list[dict], by_id: dict, top: dict
         text = f.src[start:end].decode("utf-8", "replace")
         breaks = [m.end() for m in _LINE_BREAK.finditer(text)]
         base = f.line_at(start)
+        last_char, acc = 0, start  # char index -> byte offset, computed incrementally
         for m in _CALL_TEXT.finditer(text):
             parts = [x.strip() for x in re.split(r"\??\.", m.group(1))]
             if parts[-1] in _NOT_CALLS and len(parts) == 1:
                 continue
             line = base + bisect.bisect_right(breaks, m.start())
+            acc += len(text[last_char:m.start()].encode("utf-8"))
+            last_char = m.start()
             if have[(line, parts[-1])] > 0:
                 continue
             callee: dict = {"k": "name", "line": line, "id": parts[0], "sym": f.sym_of_name(f.top_scope, parts[0]),
@@ -1478,8 +1492,9 @@ def _textual_net(f: _File, lw: _Lower, funcs: list[dict], by_id: dict, top: dict
             rest = {"k": "unknown", "line": line, "text": text[m.end() - 1:m.end() + 199]}
             e = {"k": "call", "line": line, "callee": callee, "args": [rest], "sym": None, "type": None}
             have[(line, parts[-1])] += 1
-            inner = [fn for fn in by_id.values() if fn is not top and fn["line"] <= line <= fn["end_line"]]
-            target = min(inner, key=lambda fn: fn["end_line"] - fn["line"]) if inner else top
+            inner = [(r[1] - r[0], fid) for fid, r in f.fn_ranges.items()
+                     if fid in by_id and r[0] <= acc < r[1]]
+            target = by_id[min(inner)[1]] if inner else top
             target["body"].append({"k": "expr", "line": line, "e": e})
 
 
