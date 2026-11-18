@@ -36,8 +36,8 @@ from languages.ruby.engine.deny import (DENIES, NEVER, classify_block, classify_
                                         tri, walk_stmts)
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
 from languages.ruby.engine.project import RubyProject
-from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS,
-                                          SIGNED_IN_PRED_RE, USER_VALUE_RE)
+from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, IDENTITY_IVARS, IDENTITY_SETTERS, KNOWN_AUTHENTICATORS,
+                                          KNOWN_AUTHORIZERS, SESSION_USER_KEYS, SIGNED_IN_PRED_RE, USER_VALUE_RE)
 
 PROTECTED, ANONYMOUS, UNPROTECTED, UNKNOWN = "protected", "anonymous", "unprotected", "unknown"
 
@@ -250,6 +250,125 @@ def _hook_hiding(project: RubyProject, cls: str) -> list[str]:
     return out
 
 
+# -- callbacks changed from outside the class body ----------------------------
+_ALL = "*"
+_EVAL_NAMES = {"class_eval", "module_eval", "class_exec", "module_exec", "instance_eval", "instance_exec",
+               "to_prepare", "after_initialize", "before_initialize", "on_load"}
+_SEND_NAMES = {"send", "public_send", "__send__"}
+_INCLUDE_NAMES = {"include", "prepend", "extend"}
+
+
+def _callback_call(e: Expr) -> bool:
+    """A callback declaration / skip, directly or through send(:name, ...)."""
+    name, args = e.name, list(e.args)
+    if name in _SEND_NAMES and args and _sym(args[0]) is not None:
+        name, args = _sym(args[0]), args[1:]
+    if not _CALLBACKISH_RE.match(name):
+        return False
+    if name in ("set_callback", "skip_callback"):
+        first = args[0] if args else None
+        if first is not None and _sym(first) is not None and _sym(first).lstrip(":") != "process_action":
+            return False        # a model callback chain
+    return True
+
+
+def _callback_target(project: RubyProject, recv: Expr | None) -> str | None:
+    """None: no explicit receiver. Else a project class name, or _ALL when it is unresolved / a framework base."""
+    if recv is None or recv.kind == "self":
+        return None
+    if recv.kind == "const":
+        text = str(recv.value).lstrip(":")
+        if not text.startswith("ActionController::"):
+            r = project.resolve_const(text, [])
+            if r is not None and r in project.classes:
+                return r
+    return _ALL
+
+
+def _module_declares_callbacks(project: RubyProject, name: str) -> bool:
+    info = project.classes.get(name)
+    if info is None:
+        return name not in _BENIGN_OPAQUE
+    if info.partial:
+        return True
+    for d in info.defs:
+        for st in walk_stmts(d.body + d.concern_included):
+            if any(e.kind == "call" and _callback_call(e) for e in stmt_exprs(st)):
+                return True
+    for hook in _HOOKS:
+        m = info.singleton_methods.get(hook)
+        if m is not None and (m.partial or any(e.kind == "call" and _callback_call(e)
+                                               for st in walk_stmts(m.body) for e in stmt_exprs(st))):
+            return True
+    return False
+
+
+def _external_hiding(project: RubyProject) -> dict[str, list[str]]:
+    """Callback changes made outside the class body (explicit-receiver skips, class_eval / to_prepare blocks,
+    `X.include(Mod)` of a module that declares callbacks). Keyed by the affected project class (its subclasses
+    are affected too) or _ALL when the receiver is unresolved or an ActionController base."""
+    hit = project.cache.get("auth_external_hiding")
+    if hit is not None:
+        return hit
+    out: dict[str, list[str]] = {}
+
+    def add(target: str, file: str, line: int, what: str) -> None:
+        out.setdefault(target, []).append(f"{file}:{line} {what}")
+
+    for rel in sorted(project.files):
+        fir = project.files[rel]
+        roots: list[Stmt] = list(fir.top)
+        for m in fir.top_methods:
+            roots += m.body
+        for c in fir.classes:
+            roots += c.body + c.concern_included
+            for m in c.methods + c.concern_class_methods:
+                if m.singleton and m.name in _HOOKS:
+                    continue            # hooks are judged by _hook_hiding on the including class
+                roots += m.body
+        for st in walk_stmts(roots):
+            for e in stmt_exprs(st):
+                if e.kind != "call":
+                    continue
+                tgt = _callback_target(project, e.receiver)
+                if tgt is not None and _callback_call(e):
+                    add(tgt, rel, e.line, f"{e.name} called with an explicit receiver outside the class body")
+                if e.name in _EVAL_NAMES and e.block is not None:
+                    inner = any(x.kind == "call" and _callback_call(x) and _callback_target(project, x.receiver) is None
+                                for s2 in walk_stmts(e.block.body) for x in stmt_exprs(s2))
+                    if inner:
+                        add(_callback_target(project, e.receiver) or _ALL, rel, e.line,
+                            f"{e.name} block declares or skips callbacks outside the class body")
+                elif e.name in _EVAL_NAMES and any(a.kind == "str" and isinstance(a.value, str)
+                                                   and re.search(r"_action|_filter|_callback", a.value) for a in e.args):
+                    add(_callback_target(project, e.receiver) or _ALL, rel, e.line,
+                        f"{e.name} with a string body that may declare or skip callbacks")
+                name, args = e.name, list(e.args)
+                if name in _SEND_NAMES and args and _sym(args[0]) is not None:
+                    name, args = _sym(args[0]), args[1:]
+                if name in _INCLUDE_NAMES and tgt is not None:
+                    mods = [str(a.value).lstrip(":") if a.kind == "const" else None for a in args]
+                    for mod in mods:
+                        r = project.resolve_const(mod, []) if mod else None
+                        if mod is None or _module_declares_callbacks(project, r or mod):
+                            add(tgt, rel, e.line,
+                                f"{name} of a module that may declare or skip callbacks, outside the class body")
+                            break
+    project.cache["auth_external_hiding"] = out
+    return out
+
+
+def _multi_include_hiding(project: RubyProject, cls: str) -> list[str]:
+    """`include A, mod_expr`: the order of the modules cannot be established."""
+    out: list[str] = []
+    for owner, s in project.class_body(cls):
+        e = s.expr if s.kind == "expr" else None
+        if e is not None and e.kind == "call" and e.receiver is None and e.name in ("include", "prepend")                 and len(e.args) > 1 and any(a.kind != "const" for a in e.args):
+            out.append(f"{_stmt_file(project, owner, s)}:{s.line} {e.name} with several modules, not all constants: "
+                       "their callback order cannot be established")
+    return out
+
+
 def _class_events(project: RubyProject, cls: str) -> tuple[list[_Ev], list[str]]:
     """Ordered class-level callback events (root first) and the reasons the
     replay cannot be trusted to be complete."""
@@ -285,6 +404,11 @@ def _class_events(project: RubyProject, cls: str) -> tuple[list[_Ev], list[str]]
             hiding.append(f"{ev.file}:{ev.line} {ev.macro} callback with non-literal name may replace "
                           f"{ev.kind} callbacks")
     hiding += _hook_hiding(project, cls)
+    hiding += _multi_include_hiding(project, cls)
+    ext = _external_hiding(project)
+    for a in project.ancestors(cls):
+        hiding += ext.get(a, [])
+    hiding += ext.get(_ALL, [])
     project.cache[key] = (evs, hiding)
     return evs, hiding
 
@@ -361,6 +485,52 @@ def _cb_verdict(project: RubyProject, cls: str, name: str, file: str, line: int)
     out = ("auth" if v == DENIES else "none" if v == NEVER else "unknown", rs)
     project.cache[key] = out
     return out
+
+
+_IDENTITY_FAMILY_RE = re.compile(
+    r"(?:sign_?in|log_?in|login|impersonat|become|switch_user|as_user|set_user|set_current|authenticate_from|"
+    r"from_token|from_session|from_cookie|remember_me|restore_user)")
+
+
+def _session_identity_target(t: Expr | None) -> bool:
+    if t is None or t.kind != "call" or t.name != "[]" or t.receiver is None:
+        return False
+    if t.receiver.kind != "call" or t.receiver.name != "session" or t.receiver.receiver is not None:
+        return False
+    k = t.args[0] if t.args else None
+    return k is None or k.kind not in ("sym", "str") or str(k.value) in SESSION_USER_KEYS
+
+
+def _identity_taint(project: RubyProject, cls: str, name: str, depth: int = 0) -> str | None:
+    """Why callback `name` may establish an identity from client input (None when it provably does not)."""
+    meth = project.find_method(cls, name)
+    if meth is None:
+        if name in KNOWN_AUTHENTICATORS or AUTHENTICATE_SCOPE_RE.match(name):
+            return None
+        if _IDENTITY_FAMILY_RE.search(name):
+            return f"{name} is an unresolved identity-family callback"
+        return None
+    if meth.partial:
+        return f"{name} is partially analyzed"
+    for st in walk_stmts(meth.body):
+        targets = [st.target] if st.kind in ("assign", "opassign") else []
+        for t in targets:
+            if t is not None and (t.kind == "ivar" and t.value in IDENTITY_IVARS
+                                  or t.kind == "call" and (t.name in IDENTITY_SETTERS or t.name + "=" in IDENTITY_SETTERS)
+                                  or _session_identity_target(t)):
+                return f"{name} assigns the signed-in identity"
+        for e in stmt_exprs(st):
+            if e.kind != "call":
+                continue
+            if e.name in IDENTITY_SETTERS or (e.name == "[]=" and _session_identity_target(
+                    Expr("call", e.line, name="[]", receiver=e.receiver, args=e.args[:1]))):
+                return f"{name} sets the signed-in identity ({e.name})"
+            if e.receiver is None and depth < 3 and e.name != name:
+                if project.find_method(cls, e.name) is not None or _IDENTITY_FAMILY_RE.search(e.name):
+                    why = _identity_taint(project, cls, e.name, depth + 1)
+                    if why:
+                        return f"{name} -> {why}"
+    return None
 
 
 def _has_effect(s: Stmt) -> bool:
@@ -543,6 +713,7 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
         evs, hiding = _class_events(project, cls)
         active, removed, skip_unk = _replay(evs, name)
         unknowns += skip_unk
+        taint = ""
         for c in active:
             if c.name is None:
                 unknowns.append(f"{c.file}:{c.line} {c.macro} with a lambda / proc / block / non-literal callback")
@@ -550,13 +721,22 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
             desc = f"{c.macro} {c.name} ({c.file}:{c.line})"
             if c.uncertain:
                 unknowns.append(f"{desc}: {c.uncertain}")
+                if not taint:
+                    taint = _identity_taint(project, cls, c.name) or ""
+                    taint = f"{desc}: {taint}" if taint else ""
                 continue
             v, rs = _cb_verdict(project, cls, c.name, c.file, c.line)
-            if v == "auth":
+            if v == "auth" and taint:
+                unknowns.append(f"{desc}: not trusted, an earlier callback may establish identity from client "
+                                f"input ({taint})")
+            elif v == "auth":
                 cls_auth.append(desc)
                 reasons_auth += rs
             elif v == "unknown":
                 unknowns.append(f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown"))
+            if v != "auth" and not taint:
+                why = _identity_taint(project, cls, c.name)
+                taint = f"{desc}: {why}" if why else ""
         for c, sk in removed:
             if c.uncertain:
                 continue
@@ -569,7 +749,10 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
             if action.method.partial:
                 unknowns.append(f"{action.method.file}:{action.method.line} action method is partially analyzed")
             hit = _inline(project, cls, action.method)
-            if hit is not None:
+            if hit is not None and taint:
+                unknowns.append(f"inline guard {hit[0]}:{hit[1]} not trusted: an earlier callback may establish "
+                                f"identity from client input ({taint})")
+            elif hit is not None:
                 auth_src.append(f"inline {hit[0]}:{hit[1]}")
             authz += _body_authz(project, cls, action.method.body, action.method.file)
         for c in active:

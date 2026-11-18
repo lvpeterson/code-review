@@ -298,7 +298,7 @@ class RubyProject:
                 for s in d.body:
                     e = s.expr
                     if e is not None and e.kind == "call" and e.receiver is None and e.name in ("include", "prepend"):
-                        for a in e.args:
+                        for a in reversed(e.args):   # `include A, B` processes B first
                             if a.kind == "const":
                                 t = self._resolve_for(str(a.value), info.name, nest)
                                 if t in self.classes:

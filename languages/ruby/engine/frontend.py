@@ -675,7 +675,9 @@ class _Lowerer:
         blk = c.child_by_field_name("block")
         if name in ("include", "extend", "prepend"):
             tgt = {"include": cls.includes, "extend": cls.extends, "prepend": cls.prepends}[name]
-            tgt.extend(self.const_path(a) for a in args if a.type in ("constant", "scope_resolution"))
+            # `include A, B` processes its arguments right to left (B first), so the list is kept in
+            # processing order: a later entry sits earlier in the ancestors.
+            tgt.extend(reversed([self.const_path(a) for a in args if a.type in ("constant", "scope_resolution")]))
             return False  # also kept in body
         if concern and blk is not None and name == "included":
             cls.concern_included = self.stmts(blk.child_by_field_name("body"))

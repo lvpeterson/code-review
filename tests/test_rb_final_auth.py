@@ -120,3 +120,100 @@ def test_sinatra_class_use_basic_credential_blocks(tmp_path, blk, state):
 def test_rails_credential_blocks(tmp_path, call, state):
     app = f"  before_action :gate\n  def gate\n    {call}\n  end"
     assert resolve(tmp_path, app=app, ctrl=IDX).state == state
+
+
+# -- I2: multi-arg include order ----------------------------------------------
+GATE = ("module Gate\n  extend ActiveSupport::Concern\n  included do\n    before_action :authenticate_user!\n"
+        "  end\nend\n")
+OPEN = ("module Open\n  extend ActiveSupport::Concern\n  included do\n"
+        "    skip_before_action :authenticate_user!, raise: false\n  end\nend\n")
+MODS = {"app/controllers/concerns/gate.rb": GATE, "app/controllers/concerns/open.rb": OPEN}
+
+
+
+
+def test_multi_arg_include_skip_listed_first_is_anonymous(tmp_path):
+    # `include Open, Gate` runs Gate's hook first, then Open's skip.
+    a = resolve(tmp_path, app="", ctrl="  include Open, Gate\n" + IDX, extra_files=MODS)
+    assert a.state == ANONYMOUS
+
+
+def test_multi_arg_include_gate_listed_first_is_protected(tmp_path):
+    # `include Gate, Open` runs Open's skip first (nothing to skip yet), then Gate adds the authenticator.
+    a = resolve(tmp_path, app="", ctrl="  include Gate, Open\n" + IDX, extra_files=MODS)
+    assert a.state == PROTECTED
+
+
+def test_separate_includes_keep_textual_order(tmp_path):
+    a = resolve(tmp_path, app="", ctrl="  include Open\n  include Gate\n" + IDX, extra_files=MODS)
+    assert a.state == PROTECTED
+
+
+def test_multi_arg_include_with_non_constant_arg_unknown(tmp_path):
+    a = resolve(tmp_path, app="", ctrl="  include Gate, mod_for_tenant\n" + IDX, extra_files=MODS)
+    assert a.state == UNKNOWN
+
+
+# -- I3: skips applied from outside the class body ----------------------------
+AUTH_APP = "  before_action :authenticate_user!"
+
+
+@pytest.mark.parametrize("rel,text", [
+    ("config/initializers/x.rb", "ApplicationController.skip_before_action :authenticate_user!\n"),
+    ("lib/ext.rb", "ApplicationController.class_eval do\n  skip_before_action :authenticate_user!\nend\n"),
+    ("config/initializers/x.rb",
+     "ActionController::Base.class_eval do\n  skip_before_action :authenticate_user!, raise: false\nend\n"),
+    ("config/initializers/x.rb",
+     "Rails.application.config.to_prepare do\n  ApplicationController.send(:skip_before_action, :authenticate_user!)\nend\n"),
+    ("config/initializers/x.rb", "ApplicationController.include(Foo)\n"),
+    ("config/initializers/x.rb", "klass.skip_before_action :authenticate_user!\n"),
+    ("config/initializers/x.rb", "ActiveSupport.on_load(:action_controller) do\n  skip_before_action :authenticate_user!\nend\n"),
+])
+def test_external_skip_makes_route_unknown(tmp_path, rel, text):
+    foo = "module Foo\n  def self.included(b)\n    b.skip_before_action :authenticate_user!\n  end\nend\n"
+    a = resolve(tmp_path, app=AUTH_APP, ctrl=IDX, extra_files={rel: text, "lib/foo.rb": foo})
+    assert a.state == UNKNOWN
+    assert any("outside" in r or "explicit receiver" in r or "class_eval" in r or "include" in r for r in a.reasons)
+
+
+def test_external_skip_on_other_controller_does_not_hide_this_one(tmp_path):
+    other = "class AdminController < ApplicationController\nend\n"
+    text = "AdminController.skip_before_action :authenticate_user!\n"
+    a = resolve(tmp_path, app=AUTH_APP, ctrl=IDX,
+                extra_files={"config/initializers/x.rb": text, "app/controllers/admin_controller.rb": other})
+    assert a.state == PROTECTED
+
+
+def test_external_unrelated_calls_stay_protected(tmp_path):
+    text = "Rails.application.config.to_prepare do\n  Foo.setup\nend\nApplicationController.helper_method :x\n"
+    a = resolve(tmp_path, app=AUTH_APP, ctrl=IDX, extra_files={"config/initializers/x.rb": text})
+    assert a.state == PROTECTED
+
+
+# -- I4: an earlier callback that establishes identity from client input ------
+@pytest.mark.parametrize("body", [
+    "sign_in(User.find(params[:as])) if params[:as]",
+    "session[:user_id] = params[:as]",
+    "@user = User.find(params[:as])",
+    "self.current_user = User.find(params[:as])",
+])
+def test_identity_setting_callback_before_authenticator_unknown(tmp_path, body):
+    app = f"  before_action :impersonate\n  before_action :authenticate_user!\n  def impersonate\n    {body}\n  end"
+    assert resolve(tmp_path, app=app, ctrl=IDX).state == UNKNOWN
+
+
+def test_unresolved_identity_family_callback_before_authenticator_unknown(tmp_path):
+    app = "  before_action :login_from_token\n  before_action :authenticate_user!"
+    assert resolve(tmp_path, app=app, ctrl=IDX).state == UNKNOWN
+
+
+def test_benign_earlier_callback_stays_protected(tmp_path):
+    app = ("  before_action :set_locale\n  before_action :authenticate_user!\n"
+           "  def set_locale\n    I18n.locale = params[:l] || :en\n  end")
+    assert resolve(tmp_path, app=app, ctrl=IDX).state == PROTECTED
+
+
+def test_identity_callback_after_authenticator_is_fine(tmp_path):
+    app = ("  before_action :authenticate_user!\n  before_action :impersonate\n"
+           "  def impersonate\n    session[:user_id] = params[:as]\n  end")
+    assert resolve(tmp_path, app=app, ctrl=IDX).state == PROTECTED
