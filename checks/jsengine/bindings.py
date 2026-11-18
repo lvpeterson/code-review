@@ -13,7 +13,7 @@ through that record.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from checks.jsengine.ir import FileIR, FunctionIR
 
@@ -22,14 +22,21 @@ MAX_DEPTH = 12
 
 @dataclass(frozen=True)
 class Origin:
-    kind: str  # npm | call | new | func | class | obj | module | param | unknown
+    kind: str  # npm | call | new | func | class | obj | module | param | method | unknown
     key: str
     file: str = ""
     line: int = 0
+    # `method`: the result of calling method `key` on a library instance or param `base`
+    # (`new Hono().basePath('/x')`); `arg` is the first argument when a string literal.
+    base: "Origin | None" = None
+    arg: str = ""
+    site: dict | None = field(default=None, compare=False)  # the call expr
 
 
 def object_identity(origin: Origin) -> str:
     """Stable id for an app/router instance."""
+    if origin.kind == "method" and origin.base is not None:
+        return f"{object_identity(origin.base)}>{origin.file}:{origin.line}:{origin.key}({origin.arg})"
     return f"{origin.file}:{origin.line}:{origin.key}"
 
 
@@ -356,8 +363,10 @@ def _eval_call(e, rel, fn, ctx, depth):
     if callee.get("k") == "member" and _prop_name(callee) == "bind":
         return _eval(callee["obj"], rel, fn, ctx, depth)
     out = []
-    for o, _ in _eval(callee, rel, fn, ctx, depth):
-        if o.kind == "npm":
+    for o, _ in _callee_origins(e, callee, rel, fn, ctx, depth):
+        if o.kind == "method":
+            out.append((o, None))
+        elif o.kind == "npm":
             out.append((Origin("call", o.key, rel, line), None))
         elif o.kind == "func":
             out += _call_func(o, rel, line, ctx, depth)
@@ -365,6 +374,28 @@ def _eval_call(e, rel, fn, ctx, depth):
             out.append((o, None))
         else:
             out += _unk(f"call of {o.kind}", rel, line)
+    return _dedupe(out)
+
+
+def _is_instance(o: Origin) -> bool:
+    return (o.kind in ("new", "call") and o.key.startswith("npm:")) or o.kind in ("method", "param")
+
+
+def _callee_origins(e, callee, rel, fn, ctx, depth):
+    """Origins of a call's callee. A method called on a library instance yields a
+    `method` origin (so chains like `new Hono().basePath(p)` keep their receiver);
+    every other callee is evaluated as an expression."""
+    prop = _prop_name(callee) if callee.get("k") == "member" else None
+    if prop is None or _is_module_exports(callee):
+        return _eval(callee, rel, fn, ctx, depth)
+    args = e.get("args") or []
+    arg = args[0].get("v", "") if args and args[0].get("k") == "str" else ""
+    out = []
+    for o, p in _eval(callee["obj"], rel, fn, ctx, depth):
+        if _is_instance(o):
+            out.append((Origin("method", prop, rel, e.get("line", 0), o, str(arg), e), None))
+        else:
+            out += _member_of(o, p, prop, rel, callee.get("line", 0), ctx, depth)
     return _dedupe(out)
 
 

@@ -139,3 +139,15 @@ def test_reassigned_variable_collects_all_values(tmp_path, js_mode):
         "a.js": "function x() {}\nfunction y() {}\nlet m = x;\nif (f) { m = y }\napp.use(m)\n",
     }, "a.js", "use", 0)
     assert sorted(o.kind for o in got) == ["func", "func"]
+
+
+def test_method_call_on_library_instance_keeps_its_receiver(tmp_path, js_mode):
+    _, _, _, got = _origins(tmp_path, {
+        "app.js": "import { Hono } from 'hono';\nconst app = new Hono();\n"
+                  "const api = app.basePath('/api');\nsink.use(api.basePath('/v1'))\n",
+    }, "app.js", "use", 0)
+    assert [(o.kind, o.key, o.arg) for o in got] == [("method", "basePath", "/v1")]
+    inner = got[0].base
+    assert (inner.kind, inner.key, inner.arg) == ("method", "basePath", "/api")
+    assert (inner.base.kind, inner.base.key) == ("new", "npm:hono#Hono")
+    assert bindings.object_identity(got[0]) != bindings.object_identity(inner)
