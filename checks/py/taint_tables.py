@@ -243,9 +243,39 @@ _row("open io.open codecs.open os.remove os.unlink os.rmdir os.rename os.replace
      "django.http.FileResponse django.http.response.FileResponse *.extract *.extractall", _PATH)
 # pathlib I/O methods: the receiver is the path. Path(...) construction only propagates taint.
 _PATH_RECV = _S("PATH-001", "path", ("recv",), "LMB-006")
-_row("*.read_text *.read_bytes *.write_text *.write_bytes *.open *.unlink *.rmdir *.rename *.iterdir "
+_PATH_RECV_TARGET = _S("PATH-001", "path", ("recv", 0, "target"), "LMB-006")
+_PATH_SHAPE = frozenset({"Path", "PurePath", "PurePosixPath", "PureWindowsPath", "joinpath", "resolve",
+                         "absolute", "expanduser", "with_name", "with_suffix", "parent"})
+
+
+def _path_shaped(call) -> bool:
+    recv = call.func.value if isinstance(call.func, ast.Attribute) else None
+    for n in ast.walk(recv) if recv is not None else []:
+        if (isinstance(n, ast.Name) and n.id in _PATH_SHAPE) or (isinstance(n, ast.Attribute) and n.attr in _PATH_SHAPE):
+            return True
+    return False
+
+
+def _c_path_move(spec, q, call, imports):
+    """Path.rename/replace(target): the target is a path too when the receiver is path-shaped."""
+    return _PATH_RECV_TARGET if _path_shaped(call) else spec
+
+
+def _c_path_replace(spec, q, call, imports):
+    n = len(call.args) + len(call.keywords)
+    if n != 1 or (call.keywords and call.keywords[0].arg != "target"):
+        return None  # str.replace takes two arguments
+    return _c_path_move(spec, q, call, imports)
+
+
+_row("*.read_text *.read_bytes *.write_text *.write_bytes *.open *.unlink *.rmdir *.iterdir "
      "*.mkdir *.touch", _PATH_RECV)
-_row("*.replace", _PATH_RECV, lambda spec, q, call, imports: spec if len(call.args) == 1 and not call.keywords else None)
+_row("*.rename", _PATH_RECV, _c_path_move)
+_row("*.replace", _PATH_RECV, _c_path_replace)
+_row("PIL.Image.open", _S("PATH-001", "path", (0, "fp"), "LMB-006"))
+_row("tarfile.open", _S("PATH-001", "path", (0, "name"), "LMB-006"))
+_row("zipfile.ZipFile", _S("PATH-001", "path", (0, "file"), "LMB-006"))
+_row("shutil.unpack_archive", _S("PATH-001", "path", ("*",), "LMB-006"))
 # os.path.join is deliberately not a sink: the result propagates and the
 # consuming call is the sink.
 

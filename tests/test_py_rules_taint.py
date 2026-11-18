@@ -295,8 +295,8 @@ def test_pathlib_method_receiver_sinks(tmp_path):
         "from pathlib import Path\nfrom flask import Flask, request, send_file\napp = Flask(__name__)\n"
         "@app.route('/f')\ndef f():\n    return Path(request.args['f']).read_text()\n"
         "@app.route('/g')\ndef g():\n    return send_file(Path('/srv/a'))\n"}, "flask")
-    got = live(fs, "PATH-001")
-    assert [(f.line, f.severity) for f in got] == [(6, "high")]
+    got = [f for f in fs if f.check_id == "PATH-001"]  # any confidence
+    assert [(f.line, f.severity, f.confidence) for f in got] == [(6, "high", None)]
 
 
 def test_str_replace_on_tainted_value_is_not_a_path_sink(tmp_path):
@@ -338,3 +338,24 @@ def test_owner_notes_only_for_this_scan(tmp_path):
     get_summaries(get_project(tmp_path / "b")).cut_off = True  # another scan's project
     _py.postprocess([ra])
     assert not any("taint analysis stopped" in n for n in ra.notes)
+
+
+def test_const_path_expressions_are_constant(tmp_path):
+    fs = run(tmp_path, {"requirements.txt": "flask\n", "app.py":
+        "from pathlib import Path\nfrom flask import Flask, send_file\napp = Flask(__name__)\nROOT = Path('/srv')\n"
+        "@app.route('/a')\ndef a():\n    return send_file(Path('/srv') / 'a.txt')\n"
+        "@app.route('/b')\ndef b():\n    return send_file(Path('/srv').joinpath('x', 'y'))\n"}, "flask")
+    assert not [f for f in fs if f.check_id == "PATH-001"]
+
+
+def test_more_path_sinks(tmp_path):
+    fs = run(tmp_path, {"requirements.txt": "flask\n", "app.py":
+        "import tarfile, zipfile\nfrom pathlib import Path\nfrom PIL import Image\nfrom flask import Flask, request\n"
+        "app = Flask(__name__)\nBS = '/srv'\n"
+        "@app.route('/a')\ndef a():\n    Image.open(request.args['f'])\n    return ''\n"
+        "@app.route('/b')\ndef b():\n    tarfile.open(request.files['a'].filename)\n    return ''\n"
+        "@app.route('/c')\ndef c():\n    zipfile.ZipFile(request.args['z'])\n    return ''\n"
+        "@app.route('/d')\ndef d():\n    Path(BS).joinpath('x').rename(request.args['t'])\n    return ''\n"
+        "@app.route('/e')\ndef e():\n    return request.args['t'].replace('a', 'b')\n"}, "flask")
+    got = {f.line: f.severity for f in live(fs, "PATH-001")}
+    assert got == {9: "high", 13: "high", 17: "high", 21: "high"}

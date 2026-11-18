@@ -399,6 +399,9 @@ def _module_name_const(project: PyProject, module: str, name: str, seen: frozens
     return all(_is_const(v, project, module, frozenset(), frozenset(), seen) for v in values)
 
 
+_PATH_CTORS = frozenset({"Path", "PurePath", "PurePosixPath", "PureWindowsPath"})
+
+
 def _is_const(node, project: PyProject, module: str, local_consts: frozenset,
               local_names: frozenset = frozenset(), seen: frozenset = frozenset()) -> bool:
     """Provably constant: literals, f-strings/concatenations/%-formats/tuples of
@@ -412,7 +415,7 @@ def _is_const(node, project: PyProject, module: str, local_consts: frozenset,
         return all(rec(v) for v in node.values)
     if isinstance(node, ast.FormattedValue):
         return rec(node.value) and rec(node.format_spec)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod, ast.Mult)):
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod, ast.Mult, ast.Div)):
         return rec(node.left) and rec(node.right)
     if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
         return all(rec(e) for e in node.elts)
@@ -429,6 +432,10 @@ def _is_const(node, project: PyProject, module: str, local_consts: frozenset,
         return False
     if isinstance(node, ast.Call):
         f = node.func
+        leaf = f.attr if isinstance(f, ast.Attribute) else (f.id if isinstance(f, ast.Name) else "")
+        if leaf in _PATH_CTORS or (isinstance(f, ast.Attribute) and f.attr == "joinpath"):
+            recv_ok = rec(f.value) if isinstance(f, ast.Attribute) and f.attr == "joinpath" else True
+            return recv_ok and all(rec(a) for a in node.args) and not node.keywords
         if isinstance(f, ast.Attribute) and f.attr in ("format", "join"):
             return rec(f.value) and all(rec(a) for a in node.args) and all(rec(k.value) for k in node.keywords)
         if isinstance(f, ast.Name) and f.id == "str" and len(node.args) == 1 and not node.keywords:
