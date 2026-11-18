@@ -92,7 +92,7 @@ def _classify(hit: SinkHit) -> Optional[tuple]:
         return T.UPSTREAM_RULE, spec.review_only, "upstream"
     if "unknown" in kinds:
         return spec.rule, True, "unknown"
-    if hit.constant or spec.review_only or spec.kind == "redos":
+    if hit.constant or spec.review_only or spec.kind == "redos" or spec.args == ("recv",):
         return None  # untainted: review-only rows and regex compiles are too noisy to list
     return spec.rule, True, None
 

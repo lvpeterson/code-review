@@ -18,5 +18,7 @@ class GenericAnalyzer(BaseFrameworkAnalyzer):
 
     def analyze(self) -> ScanResult:
         findings, notes = project_level(self.target_path, self.framework, self.peer_frameworks)
-        return ScanResult(language=self.language, framework=self.framework,
-                          findings=findings, notes=notes)
+        result = ScanResult(language=self.language, framework=self.framework,
+                            findings=findings, notes=notes)
+        result._taint_root = self.target_path  # type: ignore[attr-defined]
+        return result

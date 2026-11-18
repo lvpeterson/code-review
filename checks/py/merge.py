@@ -16,6 +16,7 @@ keeps one finding per (check_id, file, line) for the taint rule ids:
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 
 from checks.py import taint_tables as T
 from checks.py import project as _project
@@ -114,8 +115,10 @@ def _owner_notes(py: list) -> None:
     target = next((r for r in py if r.framework == owner), None)
     if target is None:
         return
-    for proj in list(_project._CACHE.values()):
-        cache = proj.__dict__.get("_summary_cache")
+    roots = {Path(r._taint_root).resolve() for r in py if getattr(r, "_taint_root", None) is not None}
+    for root in roots:  # only the projects of this scan, never other cached ones
+        proj = _project._CACHE.get(root)
+        cache = proj.__dict__.get("_summary_cache") if proj is not None else None
         if cache is None:
             continue
         for note, marks in zip((cache.cut_off_note(), cache.failed_note()), _NOTE_MARKS):

@@ -239,8 +239,13 @@ _row("jinja2.Template jinja2.environment.Template django.template.Template *.fro
 
 _PATH = _S("PATH-001", "path", ("*",), "LMB-006")
 _row("open io.open codecs.open os.remove os.unlink os.rmdir os.rename os.replace os.makedirs os.listdir "
-     "shutil.* pathlib.Path flask.send_file flask.helpers.send_file fastapi.responses.FileResponse starlette.responses.FileResponse "
+     "shutil.* flask.send_file flask.helpers.send_file fastapi.responses.FileResponse starlette.responses.FileResponse "
      "django.http.FileResponse django.http.response.FileResponse *.extract *.extractall", _PATH)
+# pathlib I/O methods: the receiver is the path. Path(...) construction only propagates taint.
+_PATH_RECV = _S("PATH-001", "path", ("recv",), "LMB-006")
+_row("*.read_text *.read_bytes *.write_text *.write_bytes *.open *.unlink *.rmdir *.rename *.iterdir "
+     "*.mkdir *.touch", _PATH_RECV)
+_row("*.replace", _PATH_RECV, lambda spec, q, call, imports: spec if len(call.args) == 1 and not call.keywords else None)
 # os.path.join is deliberately not a sink: the result propagates and the
 # consuming call is the sink.
 

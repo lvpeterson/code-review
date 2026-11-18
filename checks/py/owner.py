@@ -52,5 +52,6 @@ def append_project_level(analyzer, result: ScanResult) -> None:
     """Append this analyzer's project-level findings and notes to `result`."""
     findings, notes = project_level(analyzer.target_path, analyzer.framework, analyzer.peer_frameworks)
     from checks.py.merge import collapse
+    result._taint_root = analyzer.target_path  # type: ignore[attr-defined]
     result.findings = collapse(result.findings + findings)
     result.notes.extend(notes)

@@ -648,7 +648,6 @@ class _Solver:
         self.hit_map: dict = {}
         self.unresolved_nodes: set = set()
         self.mut_taint: dict = {}
-        self.resolved: dict = {}  # name -> names a realpath/abspath/resolve() result was built from
         self.self_names = _self_names(sym)
         self.module_imports = _module_imports(project, sym.module)
         node = sym.node
@@ -673,6 +672,7 @@ class _Solver:
         self.var_types = _local_types(project, sym.module, self.fn) if self.fn is not None else {}
         self.enclosing = enclosing_class(project, sym)
         self.nonconst_names = frozenset(self.local_names) - self.local_consts
+        self.resolver_names = self._resolver_only_names(self.fn if self.fn is not None else node)
 
     # -- environment ------------------------------------------------------
 
@@ -987,12 +987,12 @@ class _Solver:
                 applied.append(self._apply_summary(summary, t, node, recv, prop_pos, prop_kws, ctor))
         if ctor:
             if missing or not targets:
-                self._check_sinks(node, q, pos, kws)
+                self._check_sinks(node, q, pos, kws, recv)
             return spread  # the new object may hold any argument
         if applied and not missing:
             return frozenset().union(*applied)
 
-        self._check_sinks(node, q, pos, kws)
+        self._check_sinks(node, q, pos, kws, recv)
         if callee is None and self.collecting:
             self._count_unresolved(node, q)
 
@@ -1175,7 +1175,7 @@ class _Solver:
     # -- sinks ------------------------------------------------------------
 
     @staticmethod
-    def _triggers(node, spec, pos, kws) -> list:
+    def _triggers(node, spec, pos, kws, recv=NO_TAINT) -> list:
         """(expr, taint) pairs for the arguments this sink row watches."""
         out: list = []
         seen: set = set()
@@ -1189,7 +1189,10 @@ class _Solver:
         kwn = node.keywords
         first_star = next((i for i, (s, _) in enumerate(pos) if s), None)
         for sel in spec.args:
-            if sel == "*":
+            if sel == "recv":  # pathlib-style methods: the receiver is the path
+                if isinstance(node.func, ast.Attribute):
+                    take(node.func.value, recv)
+            elif sel == "*":
                 for (_, t), e in zip(pos, args):
                     take(e, t)
                 for (_, t), kn in zip(kws, kwn):
@@ -1209,11 +1212,11 @@ class _Solver:
                         take(kn.value, t)
         return out
 
-    def _check_sinks(self, node, q, pos, kws) -> None:
+    def _check_sinks(self, node, q, pos, kws, recv=NO_TAINT) -> None:
         if not self.collecting:
             return
         for spec in T.match_sinks(q, node, self.module_imports):
-            trig = self._triggers(node, spec, pos, kws)
+            trig = self._triggers(node, spec, pos, kws, recv)
             raw = frozenset().union(*[t for _, t in trig]) if trig else NO_TAINT
             eff = effective_labels(raw, spec.kind)
             if raw and not eff:
@@ -1275,11 +1278,6 @@ class _Solver:
 
     def _st_Assign(self, st):
         t = self.ev(st.value)
-        if self._is_resolver(st.value):
-            srcs = {n.id for n in ast.walk(st.value) if isinstance(n, ast.Name)}
-            for tg in st.targets:
-                if isinstance(tg, ast.Name):
-                    self.resolved[tg.id] = self.resolved.get(tg.id, frozenset()) | srcs
         for tg in st.targets:
             self.bind(tg, t)
             self._alias_req(tg, st.value)
@@ -1335,6 +1333,31 @@ class _Solver:
             return True
         return isinstance(v.func, ast.Attribute) and v.func.attr == "resolve"
 
+    def _resolver_only_names(self, root) -> frozenset:
+        """Names whose every binding in the function is a realpath/abspath/resolve() assignment
+        (flow-insensitive on purpose: any other binding of the name disqualifies it)."""
+        ok_ids: set = set()
+        names: set = set()
+        for n in ast.walk(root):
+            if isinstance(n, ast.Assign) and self._is_resolver(n.value):
+                for tg in n.targets:
+                    if isinstance(tg, ast.Name):
+                        ok_ids.add(id(tg))
+                        names.add(tg.id)
+        bad: set = set()
+        for n in ast.walk(root):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and id(n) not in ok_ids:
+                bad.add(n.id)
+            elif isinstance(n, ast.arg):
+                bad.add(n.arg)
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bad.add(n.name)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                bad.update((a.asname or a.name).split(".")[0] for a in n.names)
+            elif isinstance(n, ast.ExceptHandler) and n.name:
+                bad.add(n.name)
+        return frozenset(names - bad)
+
     def _guard_call(self, e) -> set:
         """{(name, kind)} sanitized when expression `e` is true."""
         out: set = set()
@@ -1345,21 +1368,21 @@ class _Solver:
                 if isinstance(arg, ast.Name):
                     out.add((arg.id, "redirect"))
             elif (isinstance(e.func, ast.Attribute) and e.func.attr in ("startswith", "is_relative_to")
-                  and isinstance(e.func.value, ast.Name)):
+                  and isinstance(e.func.value, ast.Name) and len(e.args) == 1
+                  and not self.ev(e.args[0])):  # the base must be untainted
                 out |= self._path_guard(e.func.value.id)
         elif (isinstance(e, ast.Compare) and len(e.ops) == 1 and isinstance(e.ops[0], ast.Eq)
               and isinstance(e.left, ast.Call) and self._q(e.left.func) == "os.path.commonpath"
               and e.left.args and isinstance(e.left.args[0], (ast.List, ast.Tuple))
-              and len(e.left.args[0].elts) == 2 and ast.dump(e.left.args[0].elts[0]) == ast.dump(e.comparators[0])):
+              and len(e.left.args[0].elts) == 2 and ast.dump(e.left.args[0].elts[0]) == ast.dump(e.comparators[0])
+              and not self.ev(e.comparators[0])):
             v = e.left.args[0].elts[1]
             if isinstance(v, ast.Name):
                 out |= self._path_guard(v.id)
         return out
 
     def _path_guard(self, v: str) -> set:
-        if v not in self.resolved:
-            return set()
-        return {(n, "path") for n in {v} | set(self.resolved[v])}
+        return {(v, "path")} if v in self.resolver_names else set()
 
     def _guards(self, e) -> tuple:
         """(sanitized when `e` is true, sanitized when `e` is false)."""

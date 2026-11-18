@@ -280,3 +280,61 @@ def test_merge_does_not_mutate_cached_project_findings(tmp_path):
         "import os\nfrom fastapi import FastAPI\napp = FastAPI()\n@app.get('/x')\ndef x(cmd: str):\n    os.system(cmd)\n"}, "fastapi")
     cached = [f for f in project_findings(get_project(tmp_path)) if f.check_id == "CMD-001"]
     assert cached and cached[0].confidence == "REVIEW" and cached[0].route is None
+
+
+def test_path_construction_guard_idiom_suppressed(tmp_path):
+    fs = run(tmp_path, {"requirements.txt": "flask\n", "app.py":
+        "from pathlib import Path\nfrom flask import Flask, request, send_file, abort\napp = Flask(__name__)\nBS = '/srv'\n"
+        "@app.route('/f')\ndef f():\n    p = Path(BS, request.args['n']).resolve()\n"
+        "    if not p.is_relative_to(BS):\n        abort(400)\n    return send_file(p)\n"}, "flask")
+    assert not live(fs, "PATH-001")
+
+
+def test_pathlib_method_receiver_sinks(tmp_path):
+    fs = run(tmp_path, {"requirements.txt": "flask\n", "app.py":
+        "from pathlib import Path\nfrom flask import Flask, request, send_file\napp = Flask(__name__)\n"
+        "@app.route('/f')\ndef f():\n    return Path(request.args['f']).read_text()\n"
+        "@app.route('/g')\ndef g():\n    return send_file(Path('/srv/a'))\n"}, "flask")
+    got = live(fs, "PATH-001")
+    assert [(f.line, f.severity) for f in got] == [(6, "high")]
+
+
+def test_str_replace_on_tainted_value_is_not_a_path_sink(tmp_path):
+    fs = flask_body(tmp_path, "    return request.args['f'].replace('a', 'b')\n")
+    assert not [f for f in fs if f.check_id == "PATH-001"]
+
+
+def test_guard_reassigned_name_is_reported(tmp_path):
+    fs = flask_body(tmp_path, "    p = os.path.realpath(request.args['f'])\n    p = request.args['g']\n"
+                              "    if p.startswith(BASE):\n        return open(p).read()\n    return ''\n")
+    assert live(fs, "PATH-001")
+
+
+def test_guard_sanitizes_only_the_tested_value(tmp_path):
+    body = ("    n = request.args['f']\n    p = os.path.realpath(os.path.join(BASE, n))\n"
+            "    if p.startswith(BASE):\n        return open(%s).read()\n    return ''\n")
+    assert live(flask_body(tmp_path, body % "n"), "PATH-001")
+    assert not live(flask_body(tmp_path / "b", body % "p"), "PATH-001")
+
+
+def test_guard_with_tainted_base_is_reported(tmp_path):
+    fs = flask_body(tmp_path, "    p = os.path.realpath(request.args['f'])\n"
+                              "    if p.startswith(request.args['b']):\n        return open(p).read()\n    return ''\n")
+    assert live(fs, "PATH-001")
+
+
+def test_owner_notes_only_for_this_scan(tmp_path):
+    from checks.py.project import get_project
+    from checks.py.summaries import get_summaries
+    from languages import python as _py
+    from languages.python.flask_analyzer import FlaskAnalyzer
+    clear_project_cache()
+    make_tree(tmp_path / "a", {"requirements.txt": "flask\n", "a.py": "x = 1\n"})
+    make_tree(tmp_path / "b", {"requirements.txt": "flask\n", "a.py": "x = 1\n"})
+    a = FlaskAnalyzer(tmp_path / "a")
+    a.peer_frameworks = ["flask"]
+    ra = a.analyze()
+    get_project(tmp_path / "b")
+    get_summaries(get_project(tmp_path / "b")).cut_off = True  # another scan's project
+    _py.postprocess([ra])
+    assert not any("taint analysis stopped" in n for n in ra.notes)

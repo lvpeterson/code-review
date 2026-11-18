@@ -29,10 +29,12 @@ class LambdaAnalyzer(BaseFrameworkAnalyzer):
             "check helpers imported from other modules/layers by hand."
         ] if entry_points else []
         pl_findings, pl_notes = project_level(self.target_path, self.framework, self.peer_frameworks)
-        return ScanResult(
+        result = ScanResult(
             language=self.language,
             framework=self.framework,
             findings=dedupe(findings + pl_findings),
             entry_points=entry_points,
             notes=notes + pl_notes,
         )
+        result._taint_root = self.target_path  # type: ignore[attr-defined]
+        return result
