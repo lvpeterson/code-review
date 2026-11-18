@@ -33,6 +33,19 @@ _EXC2_LOG_CALLS = (
 
 RULES: list[Rule] = [
     # ── SQL Injection ──────────────────────────────────────────────────────
+    # Placed before PLSQL-INJ-001 so that, both being HIGH, dedup keeps this as
+    # the primary hit for a dynamically built CREATE of stored code.
+    Rule("PLSQL-INT-003", "Code Integrity", "HIGH",
+         "Stored code created at run time from a built string",
+         r"(?i)(?:\bEXECUTE\s+IMMEDIATE|\bDBMS_SQL\s*\.\s*PARSE\s*\([^,;]*,)\s*[^;]*'[^']*\bCREATE\s+"
+         r"(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:PROCEDURE|FUNCTION|PACKAGE|TRIGGER|TYPE|JAVA)\b",
+         "Code that creates other stored code from a concatenated string lets an "
+         + "attacker-influenced value become a new program unit, bypassing review and "
+         + "version control; create the unit from a reviewed script instead.",
+         match_in_strings=True,
+         literal_concat_suppress=True,
+         chain_anchor_pattern=r'(?i)(?:\bEXECUTE\s+IMMEDIATE\s+|\bDBMS_SQL\s*\.\s*PARSE\s*\([^,;]*,\s*)'),
+
     Rule("PLSQL-INJ-001", "SQL Injection", "HIGH",
          "EXECUTE IMMEDIATE with string concatenation",
          r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\|\|',
@@ -444,10 +457,34 @@ RULES: list[Rule] = [
     Rule("PLSQL-SC-003", "Supply Chain", "MEDIUM",
          "Deprecated or desupported Oracle package",
          r'(?i)\b(?:SYS\s*\.\s*)?(?:DBMS_JOB|DBMS_XMLQUERY|DBMS_XMLSAVE|DBMS_OBFUSCATION_TOOLKIT)\s*\.',
-         "This package is deprecated or desupported and gets no security fixes; "
+         "This package is deprecated or desupported; "
          + "move to its replacement (DBMS_JOB to DBMS_SCHEDULER, DBMS_XMLQUERY to "
          + "DBMS_XMLGEN/XMLTABLE, DBMS_XMLSAVE to DBMS_XMLSTORE, "
          + "DBMS_OBFUSCATION_TOOLKIT to DBMS_CRYPTO)."),
+
+    # ── Code and data integrity ────────────────────────────────────────────
+    Rule("PLSQL-INT-001", "Code Integrity", "MEDIUM",
+         "Wrapped (obfuscated) PL/SQL source",
+         r'(?i)^[ \t]*CREATE\b[^\n]*\bWRAPPED\b',
+         "Wrapped source cannot be reviewed or diffed and is only obfuscated, not "
+         + "encrypted; keep the readable source under version control and review that.",
+         confidence="REVIEW"),
+
+    Rule("PLSQL-INT-002", "Code Integrity", "HIGH",
+         "Source wrapped at run time with DBMS_DDL",
+         r'(?i)\bDBMS_DDL\s*\.\s*(?:CREATE_WRAPPED|WRAP)\b',
+         "Wrapping at run time hides the code that actually gets created from "
+         + "review; confirm what is being wrapped and where the text comes from.",
+         confidence="REVIEW"),
+
+    Rule("PLSQL-INT-004", "Code Integrity", "MEDIUM",
+         "Trigger or constraint disabled",
+         r'(?i)\bALTER\s+TRIGGER\s+[\w$#."]+\s+DISABLE\b'
+         r'|\bALTER\s+TABLE\s+[\w$#."]+\s+DISABLE\s+(?:ALL\s+TRIGGERS|CONSTRAINT|VALIDATE|NOVALIDATE)\b',
+         "Disabling a trigger or constraint switches off audit and integrity "
+         + "checks; confirm it is re-enabled and not part of a deployed path.",
+         match_in_strings=True,
+         confidence="REVIEW"),
 ]
 
 

@@ -37,6 +37,7 @@ EXPECTED_MAPPINGS: dict[str, tuple] = {
     "PLSQL-SC-001": ("A03", "A08", None, "api_surface"),
     "PLSQL-SC-002": ("A03", "A08", None, "api_surface"),
     "PLSQL-SC-003": ("A03", "A06", "API9", "always"),
+    **{f"PLSQL-INT-00{n}": ("A08", "A08", None, "api_surface") for n in range(1, 5)},
 }
 
 def test_expected_mappings():
@@ -77,8 +78,23 @@ CASES: list[tuple[str, str, bool]] = [    # (rule id, file text, should fire), f
     ("PLSQL-SC-002", "CREATE OR REPLACE AND COMPILE JAVA SOURCE NAMED \"Hello\" AS\npublic class Hello { }\n/\n", False),
     ("PLSQL-SC-003", unit("  DBMS_JOB.SUBMIT(v_job, 'p;', SYSDATE, 'SYSDATE+1');\n"), True),
     ("PLSQL-SC-003", unit("  DBMS_SCHEDULER.CREATE_JOB(job_name => 'J', job_type => 'PLSQL_BLOCK', job_action => 'p;');\n"), False),
+    ("PLSQL-INT-001", "CREATE OR REPLACE PACKAGE BODY secret_pkg wrapped\na000000\nb2\nabcd\n/\n", True),
+    ("PLSQL-INT-001", "CREATE OR REPLACE PACKAGE BODY p AS\n  -- the old version was wrapped\nEND;\n/\n", False),
+    ("PLSQL-INT-002", unit("  DBMS_DDL.CREATE_WRAPPED(v);\n"), True),
+    ("PLSQL-INT-003", unit("  EXECUTE IMMEDIATE 'CREATE OR REPLACE PROCEDURE ' || p_in || ' AS BEGIN NULL; END;';\n"), True),
+    ("PLSQL-INT-003", unit("  EXECUTE IMMEDIATE 'CREATE OR REPLACE VIEW v AS SELECT 1 x FROM dual';\n"), False),
+    ("PLSQL-INT-003", unit("  EXECUTE IMMEDIATE 'CREATE OR REPLACE PROCEDURE fixed AS BEGIN NULL; END;';\n"), False),
+    ("PLSQL-INT-004", "ALTER TRIGGER audit_emp DISABLE;\n", True),
+    ("PLSQL-INT-004", unit("  EXECUTE IMMEDIATE 'ALTER TABLE emp DISABLE CONSTRAINT emp_fk';\n"), True),
+    ("PLSQL-INT-004", "ALTER TRIGGER audit_emp ENABLE;\n", False),
 ]
 
 @pytest.mark.parametrize("rid,text,fires", CASES)
 def test_rule_case(tmp_path, rid, text, fires):
     assert (rid in ids(tmp_path, text)) is fires
+
+
+def test_dynamic_code_creation_wins_dedup_over_injection(tmp_path):
+    (h,) = [h for h in hits(tmp_path, unit("  EXECUTE IMMEDIATE 'CREATE OR REPLACE PROCEDURE ' || p_in || ' AS BEGIN NULL; END;';\n"))
+            if h.line_no == 5]
+    assert h.rule.id == "PLSQL-INT-003" and "PLSQL-INJ-001" in h.also_matched

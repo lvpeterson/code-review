@@ -144,9 +144,13 @@ finding; an Oracle-only repo never gets it.
 | PLSQL-CFG-001 | high | `DBMS_NETWORK_ACL_ADMIN.APPEND_HOST_ACE`/`ASSIGN_ACL`/`CREATE_ACL` with a wildcard host (`host => '*'` or a positional `'*'`) |
 | PLSQL-CFG-002 | high | `ALTER SYSTEM SET` of `remote_os_authent`/`remote_os_roles`/`O7_DICTIONARY_ACCESSIBILITY` = `TRUE`, `sec_case_sensitive_logon`/`sql92_security` = `FALSE`, `utl_file_dir = '*'` or `_trace_files_public` = `TRUE` (also inside `EXECUTE IMMEDIATE '...'`) |
 | PLSQL-CFG-003 | medium | `ALTER USER <default or sample account> ... ACCOUNT UNLOCK` (SCOTT, HR, OE, SH, OUTLN, DBSNMP, MDSYS, XDB, ...) |
-| PLSQL-SC-001 | medium (review) | `CREATE [OR REPLACE] LIBRARY ... AS|IS` -- native code run by extproc; confirm the library's origin |
-| PLSQL-SC-002 | medium (review) | `CREATE JAVA CLASS|RESOURCE|SOURCE ... USING BFILE|BLOB|CLOB` or `DBMS_JAVA.LOADJAVA` -- Java loaded from outside version control |
-| PLSQL-SC-003 | medium | `DBMS_JOB`, `DBMS_XMLQUERY`, `DBMS_XMLSAVE`, `DBMS_OBFUSCATION_TOOLKIT` -- deprecated packages (use `DBMS_SCHEDULER`, `DBMS_XMLGEN`/`XMLTABLE`, `DBMS_XMLSTORE`, `DBMS_CRYPTO`) |
+| PLSQL-SC-001 | high (review) | `CREATE [OR REPLACE] LIBRARY ... AS\|IS` -- native code run by extproc; confirm the library's origin |
+| PLSQL-SC-002 | medium (review) | `CREATE JAVA CLASS\|RESOURCE\|SOURCE ... USING BFILE\|BLOB\|CLOB` or `DBMS_JAVA.LOADJAVA` -- Java loaded from outside version control |
+| PLSQL-SC-003 | medium | `DBMS_JOB`, `DBMS_XMLQUERY`, `DBMS_XMLSAVE`, `DBMS_OBFUSCATION_TOOLKIT` -- deprecated or desupported packages (use `DBMS_SCHEDULER`, `DBMS_XMLGEN`/`XMLTABLE`, `DBMS_XMLSTORE`, `DBMS_CRYPTO`) |
+| PLSQL-INT-001 | medium (review) | `CREATE ... WRAPPED` -- obfuscated source that cannot be reviewed |
+| PLSQL-INT-002 | high (review) | `DBMS_DDL.CREATE_WRAPPED`/`WRAP` -- source wrapped at run time |
+| PLSQL-INT-003 | high | `EXECUTE IMMEDIATE` or `DBMS_SQL.PARSE` building `CREATE PROCEDURE\|FUNCTION\|PACKAGE\|TRIGGER\|TYPE\|JAVA` from a concatenated string (wins dedup over PLSQL-INJ-001) |
+| PLSQL-INT-004 | medium (review) | `ALTER TRIGGER ... DISABLE` or `ALTER TABLE ... DISABLE ALL TRIGGERS\|CONSTRAINT\|VALIDATE\|NOVALIDATE` (also inside `EXECUTE IMMEDIATE '...'`) |
 | PLSQL-NET-001 | medium (review) | `UTL_HTTP` request with no ACL reference in the unit |
 | PLSQL-NET-002 | medium (review) | `UTL_FILE` read or write |
 | PLSQL-NET-003 | high (review) | `DBMS_SCHEDULER` EXTERNAL job (OS command) |
