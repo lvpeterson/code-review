@@ -1,6 +1,7 @@
 package load
 
 import (
+	"os"
 	"errors"
 	"go/types"
 	"path/filepath"
@@ -260,5 +261,36 @@ func TestStdListFailureIsConservative(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("no std diagnostic: %v", prog.Diagnostics)
+	}
+}
+
+func TestRepeatedInitFunctionsGetUniqueIDs(t *testing.T) {
+	hermetic(t)
+	dir := t.TempDir()
+	write := func(name, src string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.test/multi\n\ngo 1.26\n")
+	write("a.go", "package main\n\nfunc init() {}\n\nfunc main() {}\n")
+	write("b.go", "package main\n\nfunc init() {}\n\nfunc _() {}\n")
+	prog, err := Load(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]bool{}
+	n := 0
+	for _, f := range prog.Functions() {
+		if f.Name == "init" || f.Name == "_" {
+			n++
+		}
+		if ids[f.ID] {
+			t.Fatalf("duplicate function id %q", f.ID)
+		}
+		ids[f.ID] = true
+	}
+	if n != 3 {
+		t.Fatalf("init and blank functions = %d, want 3 (diagnostics: %v)", n, prog.Diagnostics)
 	}
 }

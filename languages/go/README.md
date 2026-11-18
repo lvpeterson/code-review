@@ -57,6 +57,25 @@ was matched by name, or the route is flagged degraded. All three map to Web
 Every analyzer also runs the shared IDOR-001 heuristic on its routes. `_ts_utils.py`
 holds the tree-sitter helpers those scans use.
 
+## Known gaps after Plan 1
+
+- Early exits written as labelled loops or bare blocks are not modelled when
+  deciding whether a middleware denies; such a middleware is classified
+  conservatively (never counted as denying).
+- Condition polarity is not checked: a deny branch counts when its condition
+  derives from credential data, whichever way the test reads.
+- In the degraded front end, credential taint follows source order, not the
+  control-flow graph (the helper runs the same algorithm over the same
+  source order, so the two agree).
+- Routers whose parent link cannot be followed (unlinked routers) with
+  middleware in the same framework make that framework's other routes
+  unknown, so they are reported as `REVIEW`; this is broad on purpose.
+- CMD-001, PATH-001, SSRF-001, REDIRECT-001 and IDOR-001 are interim
+  presence-only checks until Plan 2 moves them onto the fact model.
+- A chi router created with `With(...)` and passed to another function is
+  incomplete (unknown) in the degraded front end; the helper may resolve it to
+  protected.
+
 ## What still needs a human
 
 - Ownership checks behind an id parameter (IDOR-001 only flags the parameter).

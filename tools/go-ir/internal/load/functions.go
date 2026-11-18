@@ -48,6 +48,10 @@ func (p *Program) Functions() []facts.Function {
 					}
 				}
 				start := p.Fset.PositionFor(fd.Pos(), false)
+				if recv == nil && (fd.Name.Name == "init" || fd.Name.Name == "_") {
+					// A package may declare many of these; ids must stay unique.
+					id += "#" + p.Rel(tf.Name()) + ":" + strconv.Itoa(start.Line)
+				}
 				end := p.Fset.PositionFor(fd.End(), false)
 				key := id + "@" + tf.Name() + ":" + strconv.Itoa(start.Line)
 				if seen[key] {
