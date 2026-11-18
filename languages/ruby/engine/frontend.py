@@ -24,6 +24,22 @@ _CONTAINERS = {
 _TEXT_PARTS = {"string_content", "heredoc_content", "escape_sequence"}
 
 
+def _compact_name(raw: str, prefix: str, scopes: list[str]) -> str:
+    """Full name of `class <raw>` declared inside `prefix`. A compact name
+    whose first segment(s) repeat an enclosing lexical scope (its full name,
+    or its last segment; innermost first) is anchored at that scope, so
+    `module Admin; class Admin::Users` is "Admin::Users", not
+    "Admin::Admin::Users"."""
+    segs = raw.split("::")
+    for scope in reversed(scopes):
+        sl = scope.split("::")
+        if len(segs) > len(sl) and segs[:len(sl)] == sl:
+            return scope + "::" + "::".join(segs[len(sl):])
+        if len(segs) > 1 and segs[0] == sl[-1]:
+            return scope + "::" + "::".join(segs[1:])
+    return f"{prefix}::{raw}" if prefix else raw
+
+
 def _line(n: Node) -> int:
     return n.start_point[0] + 1
 
@@ -597,13 +613,14 @@ class _Lowerer:
     def new_class(self, n: Node, kind: str, name_node: Node, sup: Node | None, prefix: str,
                   partial: bool = False, nesting: list[str] | None = None) -> ClassIR:
         raw = "".join(self.text(name_node).split())
-        name = raw[2:] if raw.startswith("::") else f"{prefix}::{raw}" if prefix else raw
+        scopes = list(self.cref) if nesting is None else nesting
+        name = raw[2:] if raw.startswith("::") else _compact_name(raw, prefix, scopes)
         superclass = None
         if sup is not None:
             sk = self.kids(sup)
             superclass = self.const_path(sk[0]) if sk else None
         cls = ClassIR(name=name, kind=kind, superclass=superclass, file=self.rel, line=_line(n), end_line=_end_line(n), partial=partial,
-                       nesting=list(self.cref) if nesting is None else nesting)
+                       nesting=list(scopes))
         self.out.classes.append(cls)
         return cls
 

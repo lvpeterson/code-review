@@ -230,3 +230,12 @@ def test_class_nesting_is_lexical_not_name_prefix():
     assert n["Admin"] == [] and n["Admin::Users"] == ["Admin"]
     assert n["Admin::Users::Inner"] == ["Admin", "Admin::Users"]
     assert n["Admin::X"] == [] and n["Admin::X::Y"] == ["Admin::X"]
+
+
+def test_compact_name_resolves_against_enclosing_namespace():
+    f = parse_source("module Admin\n class Admin::Users < Base; end\n module Deep\n  class Deep::Inner; end\n end\nend\nmodule Outer\n class Admin::Other; end\nend\n")
+    n = {c.name: c.nesting for c in f.classes}
+    assert n["Admin::Users"] == ["Admin"]
+    assert "Admin::Admin::Users" not in n
+    assert "Admin::Deep::Inner" in n
+    assert "Outer::Admin::Other" in n
