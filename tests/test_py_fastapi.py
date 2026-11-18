@@ -1,0 +1,275 @@
+from pyfix import make_tree
+from checks.py.project import clear_project_cache
+from languages.python.fastapi_analyzer import FastAPIAnalyzer
+
+HEAD = ("from fastapi import FastAPI, APIRouter, Depends, HTTPException, Security\n"
+        "from fastapi.responses import HTMLResponse\nfrom typing import Annotated, Optional\n")
+DEPS = ("def current_user(token: str = ''):\n    if not token:\n        raise HTTPException(status_code=401)\n    return token\n"
+        "def maybe_user(token: str = '') -> Optional[str]:\n    return token or None\n")
+
+def _scan(tmp_path, body):
+    clear_project_cache()
+    make_tree(tmp_path, {"requirements.txt": "fastapi\n", "deps.py": HEAD + DEPS, "main.py": HEAD + "from deps import *\n" + body})
+    res = FastAPIAnalyzer(tmp_path).analyze()
+    return {(r.path, r.methods[0]): r for r in res.routes}, res.findings
+
+def test_param_and_annotated_dependencies(tmp_path):
+    rs, _ = _scan(tmp_path, "app = FastAPI()\n"
+        "@app.get('/a')\ndef a(u=Depends(current_user)): pass\n"
+        "@app.get('/b')\ndef b(u: Annotated[str, Depends(current_user)]): pass\n"
+        "@app.get('/c')\ndef c(u=Depends(maybe_user)): pass\n")
+    assert rs[("/a", "GET")].meta["auth_state"] == "protected"
+    assert rs[("/b", "GET")].meta["auth_state"] == "protected"
+    assert rs[("/c", "GET")].meta["auth_state"] == "unprotected"
+
+def test_optional_user_dependency_never_denies(tmp_path):
+    _, fs = _scan(tmp_path, "app = FastAPI()\n@app.get('/c')\ndef c(u=Depends(maybe_user)): pass\n")
+    assert any(f.check_id == "PY-AUTHZ-004" for f in fs)
+
+def test_router_and_include_router_dependencies(tmp_path):
+    rs, _ = _scan(tmp_path, "app = FastAPI()\n"
+        "admin = APIRouter(prefix='/admin', dependencies=[Depends(current_user)])\n"
+        "items = APIRouter()\nopen_ = APIRouter()\n"
+        "@admin.get('/x')\ndef x(): pass\n@items.get('/i')\ndef i(): pass\n@open_.get('/o')\ndef o(): pass\n"
+        "app.include_router(admin)\napp.include_router(items, prefix='/v1', dependencies=[Security(current_user)])\napp.include_router(open_)\n")
+    assert rs[("/admin/x", "GET")].meta["auth_state"] == "protected"
+    assert rs[("/v1/i", "GET")].meta["auth_state"] == "protected"
+    assert rs[("/o", "GET")].meta["auth_state"] == "unprotected"
+
+def test_add_api_route_websocket_mount_and_html(tmp_path):
+    rs, fs = _scan(tmp_path, "from fastapi.staticfiles import StaticFiles\napp = FastAPI()\nsub = FastAPI()\n"
+        "def h(): pass\napp.add_api_route('/h', h, methods=['POST'])\n"
+        "@app.websocket('/ws')\nasync def ws(sock): pass\n"
+        "@sub.get('/s')\ndef s(): pass\napp.mount('/sub', sub)\napp.mount('/static', StaticFiles(directory='st'))\n"
+        "@app.get('/page', response_class=HTMLResponse)\ndef page(): pass\n")
+    assert ("/h", "POST") in rs and rs[("/ws", "WS")].meta["kind"] == "ws"
+    assert ("/sub/s", "GET") in rs
+    assert rs[("/page", "GET")].meta["api_surface"] is False and rs[("/h", "POST")].meta["api_surface"] is True
+    assert not any(f.route and f.route.path.startswith("/static") for f in fs)
+
+def test_middleware_gate(tmp_path):
+    rs, _ = _scan(tmp_path, "from starlette.middleware.base import BaseHTTPMiddleware\n"
+        "from starlette.responses import JSONResponse\n"
+        "class Gate(BaseHTTPMiddleware):\n    async def dispatch(self, request, call_next):\n"
+        "        if request.url.path.startswith('/public'):\n            return await call_next(request)\n"
+        "        if 'authorization' not in request.headers:\n            return JSONResponse({}, status_code=401)\n"
+        "        return await call_next(request)\n"
+        "app = FastAPI()\napp.add_middleware(Gate)\n"
+        "@app.get('/public/x')\ndef px(): pass\n@app.get('/private')\ndef pv(): pass\n")
+    assert rs[("/private", "GET")].meta["auth_state"] == "protected"
+    assert rs[("/public/x", "GET")].meta["auth_state"] == "unprotected"
+
+
+# -- soundness of global middleware: anything not provably sound is unknown --------
+
+MW_HEAD = ("from starlette.middleware.base import BaseHTTPMiddleware\n"
+           "from starlette.responses import JSONResponse\nimport os\nimport contextlib\n")
+GATE_CLS = "class Gate(BaseHTTPMiddleware):\n    async def dispatch(self, request, call_next):\n"
+DENY = ("        if 'authorization' not in request.headers:\n"
+        "            return JSONResponse({}, status_code=401)\n")
+PROCEED = "        return await call_next(request)\n"
+
+
+def _mw(dispatch_body, reg="app.add_middleware(Gate)\n", app="app = FastAPI()\n"):
+    return (MW_HEAD + GATE_CLS + dispatch_body + app + reg
+            + "@app.get('/private')\ndef pv(): pass\n")
+
+
+def _state(tmp_path, body):
+    rs, fs = _scan(tmp_path, body)
+    return rs[("/private", "GET")], fs
+
+
+def _unknown(tmp_path, body):
+    route, fs = _state(tmp_path, body)
+    assert route.meta["auth_state"] == "unknown"
+    assert any(f.check_id == "AUTH-001" and f.confidence == "REVIEW" and f.route is route for f in fs)
+
+
+def _states(tmp_path, files):
+    clear_project_cache()
+    make_tree(tmp_path, files)
+    res = FastAPIAnalyzer(tmp_path).analyze()
+    return {r.path: r.meta["auth_state"] for r in res.routes}
+
+
+def test_middleware_config_flag_early_exit_is_unknown(tmp_path):
+    _unknown(tmp_path, _mw("        if os.getenv('NOAUTH'):\n            return await call_next(request)\n" + DENY + PROCEED))
+
+
+def test_middleware_method_early_exit_is_unknown(tmp_path):
+    _unknown(tmp_path, _mw("        if request.method == 'OPTIONS':\n            return await call_next(request)\n" + DENY + PROCEED))
+
+
+def test_middleware_header_presence_early_exit_is_unknown(tmp_path):
+    _unknown(tmp_path, _mw("        if request.headers.get('x-internal'):\n            return await call_next(request)\n" + DENY + PROCEED))
+
+
+def test_middleware_deny_only_under_method_is_unknown(tmp_path):
+    body = ("        if request.method == 'POST':\n"
+            "            if 'authorization' not in request.headers:\n"
+            "                return JSONResponse({}, status_code=401)\n" + PROCEED)
+    _unknown(tmp_path, _mw(body))
+
+
+def test_middleware_swallowed_deny_is_unknown(tmp_path):
+    body = ("        try:\n            if 'authorization' not in request.headers:\n"
+            "                return JSONResponse({}, status_code=401)\n        except Exception:\n            pass\n" + PROCEED)
+    _unknown(tmp_path, _mw(body))
+
+
+def test_middleware_suppressed_deny_is_unknown(tmp_path):
+    body = ("        with contextlib.suppress(Exception):\n            if 'authorization' not in request.headers:\n"
+            "                return JSONResponse({}, status_code=401)\n" + PROCEED)
+    _unknown(tmp_path, _mw(body))
+
+
+def test_middleware_server_side_positive_exit_stays_protective(tmp_path):
+    body = "        if request.state.user:\n            return await call_next(request)\n" + DENY + PROCEED
+    route, _ = _state(tmp_path, _mw(body))
+    assert route.meta["auth_state"] == "protected"
+
+
+def test_middleware_negative_flag_exit_is_unknown(tmp_path):
+    body = "        if not request.user.is_anonymous:\n            return await call_next(request)\n" + DENY + PROCEED
+    _unknown(tmp_path, _mw(body))
+
+
+def test_conditional_middleware_registration_is_unknown(tmp_path):
+    _unknown(tmp_path, _mw(DENY + PROCEED, reg="if os.getenv('AUTH'):\n    app.add_middleware(Gate)\n"))
+    _unknown(tmp_path, _mw(DENY + PROCEED, reg="def setup():\n    app.add_middleware(Gate)\nsetup()\n"))
+
+
+def test_constructor_middleware_is_protective(tmp_path):
+    body = _mw(DENY + PROCEED, reg="", app="from starlette.middleware import Middleware\n"
+               "app = FastAPI(middleware=[Middleware(Gate)])\n")
+    route, _ = _state(tmp_path, body)
+    assert route.meta["auth_state"] == "protected"
+
+
+def test_decorator_middleware_is_protective(tmp_path):
+    body = (MW_HEAD + "app = FastAPI()\n@app.middleware('http')\nasync def gate(request, call_next):\n"
+            + DENY + PROCEED + "@app.get('/private')\ndef pv(): pass\n")
+    route, _ = _state(tmp_path, body)
+    assert route.meta["auth_state"] == "protected"
+
+
+def test_middleware_module_never_imported_is_unknown(tmp_path):
+    gate = MW_HEAD + "from main import app\n" + GATE_CLS + DENY + PROCEED + "app.add_middleware(Gate)\n"
+    states = _states(tmp_path, {"main.py": HEAD + "app = FastAPI()\n@app.get('/private')\ndef pv(): pass\n",
+                                "gate.py": gate})
+    assert states == {"/private": "unknown"}
+
+
+def test_middleware_module_imported_is_protective(tmp_path):
+    gate = MW_HEAD + GATE_CLS + DENY + PROCEED
+    states = _states(tmp_path, {"main.py": HEAD + "from gate import Gate\napp = FastAPI()\napp.add_middleware(Gate)\n"
+                                "@app.get('/private')\ndef pv(): pass\n", "gate.py": gate})
+    assert states == {"/private": "protected"}
+
+
+def test_http_middleware_does_not_protect_websockets(tmp_path):
+    rs, _ = _scan(tmp_path, MW_HEAD + GATE_CLS + DENY + PROCEED
+                  + "app = FastAPI()\napp.add_middleware(Gate)\n@app.websocket('/ws')\nasync def ws(s): pass\n")
+    assert rs[("/ws", "WS")].meta["auth_state"] == "unprotected"
+
+
+def test_outer_middleware_covers_mounted_app_but_sub_middleware_does_not_cover_outer(tmp_path):
+    rs, _ = _scan(tmp_path, MW_HEAD + GATE_CLS + DENY + PROCEED + "app = FastAPI()\nsub = FastAPI()\nsub.add_middleware(Gate)\n"
+                  "@sub.get('/s')\ndef s(): pass\n@app.get('/o')\ndef o(): pass\napp.mount('/sub', sub)\n")
+    assert rs[("/sub/s", "GET")].meta["auth_state"] == "protected"
+    assert rs[("/o", "GET")].meta["auth_state"] == "unprotected"
+
+
+def test_test_module_middleware_never_counts(tmp_path):
+    states = _states(tmp_path, {"main.py": HEAD + "app = FastAPI()\n@app.get('/private')\ndef pv(): pass\n",
+                                "tests/test_gate.py": MW_HEAD + "from main import app\n" + GATE_CLS + DENY + PROCEED
+                                + "app.add_middleware(Gate)\n"})
+    assert states == {"/private": "unprotected"}
+
+
+# -- dependencies ---------------------------------------------------------------
+
+def test_app_constructor_dependencies_cover_routes_and_routers_not_mounts(tmp_path):
+    rs, _ = _scan(tmp_path, "app = FastAPI(dependencies=[Depends(current_user)])\nr = APIRouter()\nsub = FastAPI()\n"
+                  "@app.get('/a')\ndef a(): pass\n@r.get('/r')\ndef rr(): pass\n@sub.get('/s')\ndef s(): pass\n"
+                  "app.include_router(r)\napp.mount('/sub', sub)\n")
+    assert rs[("/a", "GET")].meta["auth_state"] == "protected"
+    assert rs[("/r", "GET")].meta["auth_state"] == "protected"
+    assert rs[("/sub/s", "GET")].meta["auth_state"] == "unprotected"
+
+
+def test_decorator_dependencies_and_chained_include_router(tmp_path):
+    rs, _ = _scan(tmp_path, "app = FastAPI()\nouter = APIRouter()\ninner = APIRouter()\n"
+                  "@inner.get('/i')\ndef i(): pass\n"
+                  "@app.get('/d', dependencies=[Depends(current_user)])\ndef d(): pass\n"
+                  "outer.include_router(inner, prefix='/in')\n"
+                  "app.include_router(outer, prefix='/out', dependencies=[Depends(current_user)])\n")
+    assert rs[("/d", "GET")].meta["auth_state"] == "protected"
+    assert rs[("/out/in/i", "GET")].meta["auth_state"] == "protected"
+
+
+def test_conditional_include_router_dependencies_are_unknown(tmp_path):
+    rs, _ = _scan(tmp_path, "import os\napp = FastAPI()\nr = APIRouter()\n@r.get('/r')\ndef rr(): pass\n"
+                  "if os.getenv('AUTH'):\n    app.include_router(r, dependencies=[Depends(current_user)])\n"
+                  "else:\n    app.include_router(r)\n")
+    assert rs[("/r", "GET")].meta["auth_state"] == "unknown"
+
+
+def test_annotated_alias_class_and_sub_dependencies(tmp_path):
+    rs, _ = _scan(tmp_path, "CurrentUser = Annotated[str, Depends(current_user)]\n"
+        "class Perm:\n    def __call__(self, token: str = ''):\n        if not token:\n            raise HTTPException(status_code=403)\n"
+        "class Loose:\n    def __call__(self):\n        return 1\n"
+        "def active(u=Depends(current_user)):\n    return u\n"
+        "app = FastAPI()\n"
+        "@app.get('/alias')\ndef a(u: CurrentUser): pass\n"
+        "@app.get('/cls')\ndef c(u=Depends(Perm())): pass\n"
+        "@app.get('/sub')\ndef s(u=Depends(active)): pass\n"
+        "@app.get('/loose')\ndef l(u=Depends(Loose())): pass\n"
+        "@app.get('/nodeps')\ndef n(): pass\n")
+    states = {p: r.meta["auth_state"] for (p, _), r in rs.items()}
+    assert states == {"/alias": "protected", "/cls": "protected", "/sub": "protected",
+                      "/loose": "unprotected", "/nodeps": "unprotected"}
+
+
+def test_security_schemes_and_unresolved_dependencies(tmp_path):
+    rs, fs = _scan(tmp_path, "from fastapi.security import HTTPBearer, OAuth2PasswordBearer\n"
+        "scheme = OAuth2PasswordBearer(tokenUrl='t')\n"
+        "app = FastAPI()\n"
+        "@app.get('/bearer')\ndef a(c=Depends(HTTPBearer())): pass\n"
+        "@app.get('/oauth')\ndef b(t=Depends(scheme)): pass\n"
+        "@app.get('/lenient')\ndef c(c=Depends(HTTPBearer(auto_error=False))): pass\n"
+        "@app.get('/mystery')\ndef d(c=Depends(check_permissions)): pass\n")
+    states = {p: r.meta["auth_state"] for (p, _), r in rs.items()}
+    assert states == {"/bearer": "protected", "/oauth": "protected", "/lenient": "unprotected", "/mystery": "unknown"}
+    assert any(f.check_id == "AUTH-001" and f.confidence == "REVIEW" and f.route.path == "/mystery" for f in fs)
+
+
+def test_api_route_methods_and_surface(tmp_path):
+    rs, _ = _scan(tmp_path, "from fastapi.templating import Jinja2Templates\nt = Jinja2Templates(directory='x')\n"
+        "app = FastAPI()\nhtml = APIRouter(default_response_class=HTMLResponse)\n"
+        "@app.api_route('/m', methods=['GET', 'POST'])\ndef m(): pass\n"
+        "@app.get('/tpl')\ndef tpl(request):\n    return t.TemplateResponse('a.html', {})\n"
+        "@html.get('/h')\ndef h(): pass\n@app.get('/j')\ndef j():\n    return {'a': 1}\n"
+        "app.include_router(html)\n")
+    assert rs[("/m", "GET")].meta["api_surface"] is True
+    assert rs[("/m", "GET")].methods == ["GET", "POST"]
+    assert rs[("/tpl", "GET")].meta["api_surface"] is False
+    assert rs[("/h", "GET")].meta["api_surface"] is False
+    assert rs[("/j", "GET")].meta["api_surface"] is True
+
+
+def test_static_mount_listed_and_never_flagged(tmp_path):
+    rs, fs = _scan(tmp_path, "from fastapi.staticfiles import StaticFiles\napp = FastAPI()\n"
+                   "app.mount('/static', StaticFiles(directory='st'))\n")
+    assert rs[("/static", "GET")].meta["kind"] == "static"
+    assert not any(f.route is rs[("/static", "GET")] for f in fs)
+
+
+
+
+def test_include_router_dependencies_from_never_imported_module_are_unknown(tmp_path):
+    hooks = HEAD + "from main import app, r\napp.include_router(r, dependencies=[Depends(current_user)])\n"
+    states = _states(tmp_path, {"deps.py": HEAD + DEPS, "hooks.py": hooks,
+                                "main.py": HEAD + "app = FastAPI()\nr = APIRouter()\n@r.get(\"/r\")\ndef rr(): pass\n"})
+    assert states == {"/r": "unknown"}

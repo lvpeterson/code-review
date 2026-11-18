@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import ast
 import re
-from types import SimpleNamespace
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -20,7 +19,8 @@ from core.fsutil import iter_files, read_text_safe
 from core.models import Finding, Route, ScanResult
 from core.paths import join_path_segments
 from checks.py import auth as pyauth
-from checks.py.callgraph import callees, class_bases, find_method, resolve_call
+from checks.py import guards
+from checks.py.callgraph import class_bases, find_method
 from checks.py.owner import append_project_level
 from checks.py.project import Symbol, get_project
 from checks.py.surface import HTTP_METHODS, return_kind
@@ -268,10 +268,6 @@ _SCOPE_ATTRS = frozenset({
     "endpoint", "path", "full_path", "url", "base_url", "url_rule", "blueprint",
     "blueprints", "view_args", "script_root", "host", "host_url", "root_path", "environ",
 })
-_MUTATORS = frozenset({
-    "add", "update", "append", "extend", "insert", "remove", "discard", "pop", "clear",
-    "setdefault", "difference_update", "intersection_update", "symmetric_difference_update",
-})
 _HOOK_ATTRS = ("before_request", "before_app_request")
 
 
@@ -284,14 +280,6 @@ class _RouteInfo:
     chains: list = field(default_factory=list)
 
 
-@dataclass
-class _Exempt:
-    endpoints: set = field(default_factory=set)
-    endpoint_prefixes: set = field(default_factory=set)
-    paths: set = field(default_factory=set)
-    path_prefixes: set = field(default_factory=set)
-    unresolved: bool = False
-
 
 @dataclass
 class _Hook:
@@ -300,7 +288,7 @@ class _Hook:
     line: int
     scope: str  # "app" | "blueprint" | "unresolved"
     key: Optional[_Key]
-    exempt: _Exempt
+    exempt: guards.Exempt
     confident: bool = True  # registered unconditionally and reachable from the app
 
     @property
@@ -490,215 +478,22 @@ def _scope_attr(node: ast.AST) -> Optional[str]:
     return None
 
 
-def _mutated(project, module: str, name: str, defining: ast.AST) -> bool:
-    mod = project.module(module)
-    if mod is None:
-        return True
-    for n in ast.walk(mod.pf.tree):
-        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUTATORS
-                and dotted_name(n.func.value) == name):
-            return True
-        if isinstance(n, ast.AugAssign) and dotted_name(n.target) == name:
-            return True
-        if isinstance(n, (ast.Assign, ast.AnnAssign)) and n is not defining:
-            targets = n.targets if isinstance(n, ast.Assign) else [n.target]
-            for t in targets:
-                for x in ast.walk(t):
-                    if isinstance(x, ast.Name) and x.id == name:
-                        return True
-    return False
-
-
-def _resolve_literal(project, module: str, node: ast.AST):
-    """(module, value node) for a name bound once to a module-level literal."""
-    d = dotted_name(node)
-    sym = project.resolve(module, d) if d else None
-    if sym is None or sym.kind != "assign" or "." in sym.qualname:
-        return None
-    value = getattr(sym.node, "value", None)
-    if value is None or _mutated(project, sym.module, sym.qualname, sym.node):
-        return None
-    return sym.module, value
-
-
-def _str_set(project, module: str, node: ast.AST, depth: int = 0) -> Optional[list]:
-    """A literal list/tuple/set of strings (directly, via set()/frozenset(), or a name)."""
-    if depth > 4:
-        return None
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        vals = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
-        return vals if len(vals) == len(node.elts) else None
-    if (isinstance(node, ast.Call) and dotted_name(node.func) in ("set", "frozenset", "tuple", "list")
-            and not node.keywords):
-        if not node.args:
-            return []
-        return _str_set(project, module, node.args[0], depth + 1) if len(node.args) == 1 else None
-    if isinstance(node, (ast.Name, ast.Attribute)):
-        hit = _resolve_literal(project, module, node)
-        return _str_set(project, hit[0], hit[1], depth + 1) if hit else None
-    return None
-
-
-def _str_scalar(project, module: str, node: ast.AST, depth: int = 0) -> Optional[list]:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return [node.value]
-    if depth < 3 and isinstance(node, (ast.Name, ast.Attribute)):
-        hit = _resolve_literal(project, module, node)
-        return _str_scalar(project, hit[0], hit[1], depth + 1) if hit else None
-    return None
-
-
-def _term(project, module: str, t: ast.AST):
-    """One endpoint/path comparison -> (kind, negative, values, attr node) or None."""
-    neg = False
-    if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not):
-        neg, t = True, t.operand
-    if isinstance(t, ast.Compare) and len(t.ops) == 1:
-        attr = _scope_attr(t.left)
-        op, right = t.ops[0], t.comparators[0]
-        if attr not in ("endpoint", "path"):
-            return None
-        if isinstance(op, (ast.In, ast.NotIn)):
-            vals, op_neg = _str_set(project, module, right), isinstance(op, ast.NotIn)
-        elif isinstance(op, (ast.Eq, ast.NotEq)):
-            vals, op_neg = _str_scalar(project, module, right), isinstance(op, ast.NotEq)
-        else:
-            return None
-        return None if vals is None else (attr, op_neg != neg, vals, t.left)
-    if (isinstance(t, ast.Call) and isinstance(t.func, ast.Attribute) and t.func.attr == "startswith"
-            and _scope_attr(t.func.value) in ("endpoint", "path") and len(t.args) == 1 and not t.keywords):
-        vals = _str_scalar(project, module, t.args[0])
-        if vals is None and isinstance(t.args[0], ast.Tuple):
-            vals = _str_set(project, module, t.args[0])
-        return None if vals is None else (_scope_attr(t.func.value) + "_prefix", neg, vals, t.func.value)
-    return None
-
-
-def _exit_only(body: list) -> bool:
-    def bare(s) -> bool:
-        return isinstance(s, ast.Return) and (
-            s.value is None or (isinstance(s.value, ast.Constant) and s.value.value is None))
-    ok = all(isinstance(s, (ast.Pass, ast.Assign)) or bare(s) for s in body)
-    return ok and bool(body) and bare(body[-1])
-
-
-def _recognize_if(project, module: str, node: ast.If) -> Optional[list]:
-    """The exemption terms an `if` expresses, or None when it is not a clean exemption.
-    Positive: `if <endpoint/path match>: return`. Negative: the guarded branch only runs
-    for endpoints/paths outside the literal set."""
-    if node.orelse:
-        return None
-    t = node.test
-    if isinstance(t, ast.BoolOp):
-        terms = [_term(project, module, v) for v in t.values]
-        if isinstance(t.op, ast.Or):
-            if all(x is not None and not x[1] for x in terms) and _exit_only(node.body):
-                return terms
-            return None
-        neg = [x for x in terms if x is not None and x[1]]
-        return neg or None
-    term = _term(project, module, t)
-    if term is None:
-        return None
-    if not term[1]:
-        return [term] if _exit_only(node.body) else None
-    return [term]
-
-
-_KIND_FIELD = {"endpoint": "endpoints", "endpoint_prefix": "endpoint_prefixes",
-               "path": "paths", "path_prefix": "path_prefixes"}
-
-
 _AUTH_ROOTS = frozenset({"g", "current_user", "session"})
 _AUTH_PKGS = ("flask_login", "flask_jwt_extended", "flask.g", "flask.session")
-_AUTH_KEY = re.compile(r"(?i)auth|token|session|jwt|bearer|api[-_]?key|cookie")
 
 
 def _credential_read(node: ast.AST) -> bool:
-    """request.headers[...] / .get(...) / request.cookies... with an auth-like literal key."""
-    def src(n) -> bool:
-        return isinstance(n, ast.Attribute) and n.attr in ("headers", "cookies") and _is_request(n.value)
-    key = None
-    if isinstance(node, ast.Subscript) and src(node.value):
-        key = node.slice
-    elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
-          and src(node.func.value) and node.args):
-        key = node.args[0]
-    return isinstance(key, ast.Constant) and isinstance(key.value, str) and bool(_AUTH_KEY.search(key.value))
+    return guards.credential_read(node, _is_request)
 
 
-def _reads_auth(project, module: str, node: ast.AST, auth_vars: set, depth: int = 2) -> bool:
-    """True when `node` reads request authentication state."""
-    for n in ast.walk(node):
-        if isinstance(n, ast.Name) and n.id in auth_vars:
-            return True
-        if isinstance(n, (ast.Name, ast.Attribute)):
-            d = dotted_name(n)
-            if d:
-                q = project.qualify(module, d)
-                if d.split(".")[0] in _AUTH_ROOTS or q.startswith(_AUTH_PKGS):
-                    return True
-        if isinstance(n, ast.Attribute) and n.attr == "authorization" and _is_request(n.value):
-            return True
-        if _credential_read(n):
-            return True
-        if isinstance(n, ast.Call):
-            d = dotted_name(n.func)
-            if d:
-                q = project.qualify(module, d)
-                if pyauth._VERIFY_LEAF.match(q.rpartition(".")[2]) or q in pyauth._VERIFY_QUALIFIED:
-                    return True
-                callee = project.resolve(module, d) if depth > 0 else None
-                if callee is not None and callee.kind in ("function", "method") and any(
-                        _reads_auth(project, callee.module, st, set(), depth - 1) for st in callee.node.body):
-                    return True
-    return False
-
-
-def _auth_vars(project, module: str, fn: ast.AST) -> set:
-    names: set = set()
-    for _ in range(3):
-        for n in ast.walk(fn):
-            if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
-                targets = n.targets if isinstance(n, ast.Assign) else [n.target]
-                value = n.value
-            elif isinstance(n, ast.NamedExpr):
-                targets, value = [n.target], n.value
-            else:
-                continue
-            if _reads_auth(project, module, value, names):
-                names.update(t.id for t in targets if isinstance(t, ast.Name))
-    return names
-
-
-def _test_ok(project, module: str, test: ast.AST, auth_vars: set) -> bool:
-    """A condition made only of auth-state reads and recognized literal exemptions."""
-    if isinstance(test, ast.BoolOp):
-        return all(_test_ok(project, module, v, auth_vars) for v in test.values)
-    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-        return _test_ok(project, module, test.operand, auth_vars)
-    return _term(project, module, test) is not None or _reads_auth(project, module, test, auth_vars)
-
-
-_NEG_ATTRS = frozenset({"is_anonymous", "anonymous", "is_guest", "guest", "is_public"})
 _G_ATTRS = frozenset({"user", "current_user", "identity", "principal", "account"})
 _CU_POSITIVE = frozenset({"is_authenticated", "is_active", "id", "get_id", "is_admin", "is_staff", "is_superuser"})
 _SESSION_KEY = re.compile(r"(?i)user|uid|auth|login|token|identity|account")
-_BROAD_EXC = frozenset({"Exception", "BaseException", "HTTPException", "Unauthorized", "Forbidden"})
-
-
-def _verifier_call(project, module: str, call: ast.Call) -> bool:
-    d = dotted_name(call.func)
-    if not d:
-        return False
-    q = project.qualify(module, d)
-    return bool(pyauth._VERIFY_LEAF.match(q.rpartition(".")[2]) or q in pyauth._VERIFY_QUALIFIED
-                or q.startswith(("flask_login.", "flask_jwt_extended.")))
 
 
 def _server_leaf(project, module: str, n: ast.AST, svars: set) -> bool:
     """Server-side auth state only: never a client-supplied header/cookie, never a negative flag."""
-    if any(isinstance(x, ast.Attribute) and x.attr in _NEG_ATTRS for x in ast.walk(n)):
+    if guards.negative_attr(n):
         return False
     if isinstance(n, ast.Name):
         return n.id in svars or n.id == "current_user"
@@ -709,7 +504,7 @@ def _server_leaf(project, module: str, n: ast.AST, svars: set) -> bool:
             return bool(_SESSION_KEY.search(n.args[0].value))
         if isinstance(f, ast.Attribute) and f.attr == "get_id" and dotted_name(f.value) == "current_user":
             return True
-        return _verifier_call(project, module, n)
+        return guards.verifier_call(project, module, n, _PROFILE)
     if isinstance(n, ast.Subscript):
         key = n.slice
         return (dotted_name(n.value) == "session" and isinstance(key, ast.Constant)
@@ -727,124 +522,31 @@ def _server_leaf(project, module: str, n: ast.AST, svars: set) -> bool:
     return False
 
 
-def _server_vars(project, module: str, fn: ast.AST) -> set:
-    names: set = set()
-    for _ in range(3):
-        for n in ast.walk(fn):
-            if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
-                targets = n.targets if isinstance(n, ast.Assign) else [n.target]
-                value = n.value
-            elif isinstance(n, ast.NamedExpr):
-                targets, value = [n.target], n.value
-            else:
-                continue
-            if _server_leaf(project, module, value, names) or any(
-                    isinstance(c, ast.Call) and _verifier_call(project, module, c) for c in ast.walk(value)):
-                names.update(t.id for t in targets if isinstance(t, ast.Name))
-    return names
+def _auth_leaf(project, module: str, n: ast.AST) -> bool:
+    if isinstance(n, (ast.Name, ast.Attribute)):
+        d = dotted_name(n)
+        if d:
+            q = project.qualify(module, d)
+            if d.split(".")[0] in _AUTH_ROOTS or q.startswith(_AUTH_PKGS):
+                return True
+    if isinstance(n, ast.Attribute) and n.attr == "authorization" and _is_request(n.value):
+        return True
+    return _credential_read(n)
 
 
-def _auth_proceed(project, module: str, test: ast.AST, svars: set) -> bool:
-    """A purely positive, server-side auth-state test (`g.user`, `current_user.is_authenticated`,
-    ...): its true branch is the "authenticated, proceed" path. Negations, negative flags,
-    client-controlled values and any non-auth operand disqualify it."""
-    if isinstance(test, ast.BoolOp):
-        return all(_auth_proceed(project, module, v, svars) for v in test.values)
-    if isinstance(test, ast.UnaryOp):
-        return False
-    if isinstance(test, ast.Compare):
-        if not all(isinstance(o, (ast.IsNot, ast.NotEq)) for o in test.ops):
-            return False
-        if not all(isinstance(c, ast.Constant) and c.value is None for c in test.comparators):
-            return False
-        return _server_leaf(project, module, test.left, svars)
-    return _server_leaf(project, module, test, svars)
+def _bare_exit(s: ast.AST) -> bool:
+    return isinstance(s, ast.Return) and (
+        s.value is None or (isinstance(s.value, ast.Constant) and s.value.value is None))
 
 
-def _hook_sound(project, module: str, sym: Symbol, positive_exits: set) -> bool:
-    """Existence of a deny is not enough: a hook protects only when every non-denying early
-    exit sits under a literal exemption and every deny is unconditional or conditioned on
-    auth state (never on the method, a config flag, the client address, ...)."""
-    fn = sym.node
-    auth_vars = _auth_vars(project, module, fn)
-    svars = _server_vars(project, module, fn)
-    tail = fn.body[-1] if getattr(fn, "body", None) else None
-
-    def call_denies(call: ast.Call) -> bool:
-        if pyauth._call_strength(project, sym, call) is not None:
-            return True
-        callee = resolve_call(project, sym, call)
-        return callee is not None and callee.kind != "assign" and pyauth.deny_strength(project, callee, 2) == "strong"
-
-    def denyish(n: ast.AST, in_handler: bool) -> bool:
-        if isinstance(n, ast.Call):
-            return call_denies(n)
-        if isinstance(n, (ast.Raise, ast.Return)):
-            return pyauth._node_strength(project, sym, n, in_handler) is not None
-        return False
-
-    def swallows(h: ast.ExceptHandler) -> bool:
-        types = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
-        broad = any(t is None or (dotted_name(t) or "").rpartition(".")[2] in _BROAD_EXC for t in types)
-        return broad and not any(isinstance(x, ast.Raise) or denyish(x, True) for st in h.body for x in ast.walk(st))
-
-    def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool, exit_ok: bool = False) -> bool:
-        if denyish(n, in_handler):
-            if bad or not all(_test_ok(project, module, c.test, auth_vars) for c in conds):
-                return False
-        elif (isinstance(n, ast.Return) and n is not tail and id(n) not in positive_exits and not exit_ok
-              and not any(denyish(c, in_handler) for c in ast.walk(n))):
-            return False
-        if isinstance(n, ast.If):
-            body_ok = exit_ok or _auth_proceed(project, module, n.test, svars)
-            return (visit(n.test, conds, bad, in_handler, exit_ok)
-                    and all(visit(c, conds + [n], bad, in_handler, body_ok) for c in n.body)
-                    and all(visit(c, conds + [n], bad, in_handler, exit_ok) for c in n.orelse))
-        if isinstance(n, ast.Try):
-            swallow = any(swallows(h) for h in n.handlers)
-            return (all(visit(c, conds, bad or swallow, in_handler, exit_ok) for c in n.body)
-                    and all(visit(c, conds, bad, in_handler, exit_ok)
-                            for c in [*n.handlers, *n.orelse, *n.finalbody]))
-        if isinstance(n, ast.BoolOp):
-            return all(visit(v, conds + [SimpleNamespace(test=w) for w in n.values[:i]], bad, in_handler, exit_ok)
-                       for i, v in enumerate(n.values))
-        nb = bad or isinstance(n, (ast.While, ast.For, ast.AsyncFor, ast.FunctionDef, ast.AsyncFunctionDef,
-                                   ast.Lambda, ast.IfExp))
-        nh = in_handler or isinstance(n, ast.ExceptHandler)
-        return all(visit(c, conds, nb, nh, exit_ok) for c in ast.iter_child_nodes(n))
-
-    return all(visit(st, [], False, False) for st in fn.body)
-
-
-def _scan_hook(project, module: str, sym: Symbol) -> _Exempt:
-    ex = _Exempt()
-    consumed: set = set()
-    positive_exits: set = set()
-    for node in ast.walk(sym.node):
-        if isinstance(node, ast.If):
-            terms = _recognize_if(project, module, node) or []
-            for kind, _neg, vals, attr in terms:
-                getattr(ex, _KIND_FIELD[kind]).update(vals)
-                consumed.add(id(attr))
-            if terms and not terms[0][1]:
-                positive_exits.update(id(r) for st in node.body for r in ast.walk(st) if isinstance(r, ast.Return))
-    if not _hook_sound(project, module, sym, positive_exits):
-        ex.unresolved = True
-    if any(_scope_attr(n) and id(n) not in consumed for n in ast.walk(sym.node)):
-        ex.unresolved = True
-    # Helpers the hook calls may branch on the route in ways that are not readable.
-    stack, seen = [(sym, 3)], {sym}
-    while stack and not ex.unresolved:
-        cur, depth = stack.pop()
-        for callee in (callees(project, cur) if depth > 0 else []):
-            if callee in seen or callee.kind == "assign":
-                continue
-            seen.add(callee)
-            if any(_scope_attr(n) for n in ast.walk(callee.node)):
-                ex.unresolved = True
-                break
-            stack.append((callee, depth - 1))
-    return ex
+_PROFILE = guards.Profile(
+    scope_attr=_scope_attr,
+    scope_nodes=lambda root: (n for n in ast.walk(root) if _scope_attr(n)),
+    auth_leaf=_auth_leaf,
+    server_leaf=_server_leaf,
+    proceed=_bare_exit,
+    verifier_prefixes=("flask_login.", "flask_jwt_extended."),
+)
 
 
 def _hook_owner(project, reg, module: str, owner_dotted: str, attr: str):
@@ -860,37 +562,6 @@ def _hook_owner(project, reg, module: str, owner_dotted: str, attr: str):
     return "unresolved", None, None
 
 
-def _module_imports(project, name: str) -> set:
-    """Project modules `name` imports (each import also loads its parent packages)."""
-    mod = project.module(name)
-    if mod is None:
-        return set()
-    targets = list(project._bindings.get(mod.name, {}).values()) + list(project._stars.get(mod.name, []))
-    for n in ast.walk(mod.pf.tree):
-        if isinstance(n, ast.Import):
-            targets += [a.name for a in n.names]
-    out: set = set()
-    for t in targets:
-        parts = t.split(".")
-        for i in range(len(parts), 0, -1):
-            m = project.module(".".join(parts[:i]))
-            if m is not None:
-                out.add(m.name)
-    return out
-
-
-def _reachable(project, roots: set) -> set:
-    seen: set = set()
-    stack = [r for r in roots if r]
-    while stack:
-        m = stack.pop()
-        if m in seen:
-            continue
-        seen.add(m)
-        stack.extend(_module_imports(project, m) - seen)
-    return seen
-
-
 def _collect_hooks(project, reg, route_mods: dict) -> list:
     hooks: list = []
 
@@ -904,9 +575,9 @@ def _collect_hooks(project, reg, route_mods: dict) -> list:
         confident = unconditional
         if owner is not None:
             roots = {owner[0]} | route_mods.get(owner, set())
-            confident = confident and mod.name in _reachable(project, roots)
+            confident = confident and mod.name in guards.reachable(project, roots)
         hooks.append(_Hook(fn.name, mod.pf.rel.replace("\\", "/"), fn.lineno, scope, key,
-                           _scan_hook(project, mod.name, sym), confident))
+                           guards.scan_exempt(project, mod.name, sym, _PROFILE), confident))
 
     for mod in project.iter_modules(include_tests=True):
         top = {id(st) for st in mod.pf.tree.body}
@@ -950,43 +621,6 @@ def _scope_applies(reg, hook: _Hook, chains: list) -> str:
     return "no" if all(r is False for r in results) else "maybe"
 
 
-def _route_regex(path: str):
-    out, i = [], 0
-    for m in re.finditer(r"<([^>]*)>", path):
-        out.append(re.escape(path[i:m.start()]))
-        out.append(r".+" if m.group(1).startswith("path:") else r"[^/]+")
-        i = m.end()
-    out.append(re.escape(path[i:]))
-    return re.compile("".join(out))
-
-
-def _norm_path(p: str) -> str:
-    return p.rstrip("/") or "/"
-
-
-def _path_match(route_path: str, lit: str) -> str:
-    if route_path == "?":
-        return "maybe"
-    if _norm_path(route_path) == _norm_path(lit):
-        return "yes"
-    if "<" in route_path:
-        rx = _route_regex(_norm_path(route_path))
-        if rx.fullmatch(_norm_path(lit)) or rx.fullmatch(lit):
-            return "yes"
-    return "no"
-
-
-def _prefix_match(route_path: str, prefix: str) -> str:
-    if route_path == "?":
-        return "maybe"
-    static = route_path.split("<", 1)[0]
-    if "<" not in route_path[:len(prefix)] and route_path.startswith(prefix):
-        return "yes"
-    if "<" in route_path and prefix.startswith(static):
-        return "maybe"
-    return "no"
-
-
 def _hook_effect(reg, hook: _Hook, route: Route, info: Optional[_RouteInfo]) -> str:
     """"yes": the hook certainly runs for this route; "no": certainly not; "maybe"."""
     scope = _scope_applies(reg, hook, info.chains if info else [(None,)])
@@ -1000,8 +634,8 @@ def _hook_effect(reg, hook: _Hook, route: Route, info: Optional[_RouteInfo]) -> 
             results.append("yes")
         elif not (info and info.endpoint_certain):
             results.append("maybe")
-    results += [_path_match(route.path, p) for p in ex.paths]
-    results += [_prefix_match(route.path, p) for p in ex.path_prefixes]
+    results += [guards.path_match(route.path, p) for p in ex.paths]
+    results += [guards.prefix_match(route.path, p) for p in ex.path_prefixes]
     if "yes" in results:
         return "no"
     if ex.unresolved or "maybe" in results or scope == "maybe" or not hook.confident:
