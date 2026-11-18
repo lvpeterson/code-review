@@ -80,14 +80,13 @@ def prepare(target: Path, allow_degraded: bool) -> GoModel:
                 "Go modules analysed without the helper (load failed): "
                 f"{', '.join(failed)}; their findings are marked REVIEW.",
             )
-        merge_note = None
         if dirs:
             try:
                 facts = merge_facts(facts, load_facts(frontend_ts.extract_facts(root, dirs)))
             except FactsError as ex:
                 merge_note = f"front-end facts for {', '.join(dirs)} could not be merged: {ex}"
-                degraded = _combine(degraded, "Go modules analysed without the helper could not "
-                                    f"be merged ({', '.join(dirs)}); their findings are marked REVIEW.")
+                degraded = _combine(degraded, "Go modules not analysed (fact merge failed): "
+                                    f"{', '.join(dirs)}; their routes are missing.")
 
     notes: list[str] = []
     if merge_note:

@@ -237,7 +237,10 @@ func (s *scan) assignSeq() {
 		}
 	}
 	for _, r := range s.routers {
-		if r.cVisits == 1 && !r.cNull {
+		// a constructor-built router in another function than its tree's root (a returned
+		// router) is not ordered
+		sameFn := !r.ctor || r.root == nil || r.scope == r.root.scope
+		if r.cVisits == 1 && !r.cNull && sameFn {
 			v := r.cSeq
 			r.seq = &v
 		}

@@ -465,6 +465,7 @@ func (s *scan) callRouterN(call *ast.CallExpr, c *fnCtx, idx int) *router {
 				if supported[fw] {
 					if kind, ok := s.t.Frameworks[fw].Constructors[sel.Sel.Name]; ok {
 						r = s.newRouter(fw, kind, call.Pos(), true, s.resolutionOf(call, c), c.fn)
+						r.ctor = true
 						if c.fn == nil {
 							r.initPkg = c.pkg
 						}

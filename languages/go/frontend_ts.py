@@ -153,6 +153,7 @@ class _Scan(FrameworkOps, ServerOps):
         self.modules: list[dict] = []
         self.routers: list[dict] = []
         self.scope: dict[str, str | None] = {}
+        self.seq_owner: dict[str, str | None] = {}   # function whose counter numbers this router's tree
         self.routes: list[dict] = []
         self.uses: list[dict] = []
         self.wrappers: list[dict] = []
@@ -225,6 +226,9 @@ class _Scan(FrameworkOps, ServerOps):
             "line": _line(node), "resolution": "name",
         })
         self.scope[rid] = scope
+        # only a router built by a constructor call (complete) starts a numbering; derived
+        # routers share their base's; parameter, field and returned routers are unordered
+        self.seq_owner[rid] = self.seq_owner.get(parent) if parent is not None else (scope if complete else None)
         self._router(rid)["seq"] = self._seq(ctx, rid)
         return rid
 
@@ -466,7 +470,7 @@ class _Scan(FrameworkOps, ServerOps):
 
     # -- registrations ---------------------------------------------------------
     def _seq(self, ctx: _Ctx, rid: str) -> int | None:
-        if ctx.fid is not None and self.scope.get(rid) == ctx.fid:
+        if ctx.fid is not None and self.seq_owner.get(rid) == ctx.fid:
             ctx.seq += 1
             return ctx.seq - 1
         return None
@@ -700,6 +704,27 @@ class _Scan(FrameworkOps, ServerOps):
                 self._on_call(n, ctx)
         self._mark_escaping(ctx, body)
 
+    def _clear_cross_function_seq(self) -> None:
+        """Seq values come from one function's counter. After mounts have linked trees
+        together, anything numbered by a different function than its tree's root gets null."""
+        def root_owner(rid: str) -> str | None:
+            seen: set[str] = set()
+            while rid not in seen:
+                seen.add(rid)
+                parent = self._router(rid)["parent"]
+                if parent is None:
+                    break
+                rid = parent
+            return self.seq_owner.get(rid)
+
+        bad = {r["id"] for r in self.routers if self.seq_owner.get(r["id"]) != root_owner(r["id"])}
+        for r in self.routers:
+            if r["id"] in bad:
+                r["seq"] = None
+        for item in self.routes + self.uses:
+            if item["router"] in bad:
+                item["seq"] = None
+
     def run(self) -> dict:
         self._load_modules()
         files = self._load_files()
@@ -710,6 +735,7 @@ class _Scan(FrameworkOps, ServerOps):
             except Exception as exc:  # never raise: degrade to a diagnostic
                 self.diagnostics.append(f"{self.tbl.nodes[fid][1].rel}: analysis error in {fid} ({type(exc).__name__})")
         self._propagate_incomplete()
+        self._clear_cross_function_seq()
         self._finish_grpc()
         return {
             "schema_version": 1, "producer": PRODUCER, "go_version": None,

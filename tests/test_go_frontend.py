@@ -1028,3 +1028,22 @@ def test_router_creation_seq_shares_the_order_counter(tmp_path):
     root = f.routers[api.parent]
     use = f.middleware_uses[0]
     assert root.seq < use.seq < api.seq < route.seq
+
+
+def test_registrations_in_other_functions_have_null_seq(tmp_path):
+    _write(tmp_path, "main.go", GIN + (
+        "func main() {\n"
+        "\tr := gin.Default()\n"
+        "\tsetupA(r)\n"
+        "\tsetupB(r)\n"
+        "}\n\n"
+        "func setupA(r *gin.Engine) { r.Use(auth) }\n"
+        'func setupB(r *gin.Engine) { r.GET("/x", h) }\n'
+        "func h(c *gin.Context) {}\n"
+        "func auth(c *gin.Context) {}\n"))
+    from languages.go.auth import resolve
+    from languages.go.tables import load_tables
+    f = _facts(tmp_path)
+    assert f.middleware_uses[0].seq is None and f.routes[0].seq is None
+    v = resolve(f.routes[0], f, load_tables())
+    assert v.state == "unknown"

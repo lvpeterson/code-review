@@ -98,6 +98,7 @@ type router struct {
 	root       *router
 	order      int
 	seq        *int // creation position on the root's order counter, nil when not orderable
+	ctor       bool // built by a framework constructor call
 	cVisits    int
 	cNull      bool
 	cSeq       int

@@ -94,6 +94,20 @@ func TestChiMountReturnedRouter(t *testing.T) {
 	}
 }
 
+func TestReturnedRouterHasNoCreationSeq(t *testing.T) {
+	r := one(t, "chi", chiHead+
+		"func main() {\n\tr := chi.NewRouter()\n\tr.Mount(\"/admin\", adminRouter())\n}\n\n"+
+		"func adminRouter() chi.Router {\n\tr := chi.NewRouter()\n\tr.Get(\"/inner\", h)\n\treturn r\n}\n\n"+httpH+mwFuncs)
+	inner := routerOfRoute(t, r, "/inner")
+	if inner.Seq != nil {
+		dump(t, r)
+		t.Fatalf("returned router seq = %d, want null", *inner.Seq)
+	}
+	if routeByPath(t, r, "/inner").Seq == nil {
+		t.Fatalf("route on the returned router should still be ordered")
+	}
+}
+
 func TestRouterCreationSeqIsOnTheRegistrationCounter(t *testing.T) {
 	r := one(t, "gin", ginHead+
 		"func main() {\n\tr := gin.Default()\n\tapi := r.Group(\"/api\")\n\tr.Use(auth)\n\tapi.GET(\"/x\", h)\n}\n\n"+ginHandle)

@@ -71,14 +71,14 @@ def test_gin_use_with_null_seq_is_unknown():
 
 
 def test_echo_use_applies_regardless_of_order():
-    f = facts([router("r1", "echo")], [route(fw="echo", seq=1)],
+    f = facts([router("r1", "echo", "app")], [route(fw="echo", seq=1)],
               [use(mw=DENY, seq=5)])
     v = verdict(f)
     assert v.state == "protected" and "global use" in v.source
 
 
 def test_echo_pre_counts():
-    f = facts([router("r1", "echo")], [route(fw="echo")], [use(mw=DENY, kind="pre")])
+    f = facts([router("r1", "echo", "app")], [route(fw="echo")], [use(mw=DENY, kind="pre")])
     assert verdict(f).state == "protected"
 
 
@@ -252,7 +252,7 @@ def test_gin_null_router_seq_is_order_unknown():
 
 def test_echo_group_use_only_covers_later_routes():
     # g.GET("/a", h); g.Use(auth); g.GET("/b", h)
-    rtrs = [router("e", "echo", seq=0), router("g", "echo", "group", parent="e", seq=1)]
+    rtrs = [router("e", "echo", "app", seq=0), router("g", "echo", "group", parent="e", seq=1)]
     uses = [use(rtr="g", mw=DENY, seq=3)]
     f = facts(rtrs, [route(rtr="g", fw="echo", path="/a", seq=2),
                      route(rtr="g", fw="echo", path="/b", seq=4)], uses)
@@ -261,16 +261,30 @@ def test_echo_group_use_only_covers_later_routes():
 
 
 def test_echo_instance_use_after_routes_still_protects():
-    rtrs = [router("e", "echo", seq=0)]
+    rtrs = [router("e", "echo", "app", seq=0)]
     f = facts(rtrs, [route(rtr="e", fw="echo", seq=1)], [use(rtr="e", mw=DENY, seq=5)])
     assert verdict(f).state == "protected"
 
 
 def test_echo_group_use_with_null_seq_is_order_unknown():
-    rtrs = [router("e", "echo", seq=0), router("g", "echo", "group", parent="e", seq=1)]
+    rtrs = [router("e", "echo", "app", seq=0), router("g", "echo", "group", parent="e", seq=1)]
     f = facts(rtrs, [route(rtr="g", fw="echo", seq=2)], [use(rtr="g", mw=DENY, seq=None)])
     v = verdict(f)
     assert v.state == "unknown" and any("order unknown" in r for r in v.reasons)
+
+
+def test_echo_parentless_group_is_not_instance_level():
+    # an unlinked parameter *echo.Group: kind group, no parent, incomplete
+    rtrs = [router("g", "echo", "group", parent=None, complete=False, seq=None)]
+    f = facts(rtrs, [route(rtr="g", fw="echo", seq=None)], [use(rtr="g", mw=DENY, seq=None)])
+    assert verdict(f).state == "unknown"
+    f = facts(rtrs, [route(rtr="g", fw="echo", seq=None)], [use(rtr="g", mw=DENY, seq=1)])
+    v = verdict(f)
+    assert v.state == "unknown" and any("order unknown" in r for r in v.reasons)
+    # ordered and complete, but still a group: only covers later routes
+    rtrs = [router("g", "echo", "group", parent=None, seq=0)]
+    f = facts(rtrs, [route(rtr="g", fw="echo", seq=1)], [use(rtr="g", mw=DENY, seq=2)])
+    assert verdict(f).state == "unprotected"
 
 
 def test_producer_benign_is_not_trusted():
@@ -313,7 +327,7 @@ def test_classify_delegating_catalog_entry(monkeypatch):
 
 def test_caveat_is_reported_on_a_protected_route():
     mw = ref("JWT", None, function=None, import_path="github.com/labstack/echo-jwt/v4", symbol="JWT")
-    f = facts([router("r1", "echo")], [route(fw="echo", mw=[mw])])
+    f = facts([router("r1", "echo", "app")], [route(fw="echo", mw=[mw])])
     v = verdict(f)
     assert v.state == "protected" and any("Skipper option not analysed" in r for r in v.reasons)
 

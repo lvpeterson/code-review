@@ -187,5 +187,6 @@ def test_model_merge_conflict_degrades_instead_of_crashing(tmp_path, monkeypatch
         raise model.FactsError("duplicate router id 'r1'")
     monkeypatch.setattr(model, "merge_facts", boom)
     m = model.prepare(tmp_path, allow_degraded=False)
-    assert m.degraded and "could not be merged" in m.degraded
+    assert m.degraded and "Go modules not analysed (fact merge failed): ." in m.degraded
+    assert "their routes are missing" in m.degraded
     assert any("could not be merged" in n for n in m.notes)

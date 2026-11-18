@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 from languages.go.facts import Facts, MiddlewareRef, RouteFact
 from languages.go.routes import full_path, router_chain, router_prefix
-from languages.go.tables import Tables
+from languages.go.tables import Tables, load_tables
 
 NON_DENYING = ("benign", "never_denies")  # "benign" only ever comes from the catalog
 PRODUCER_BEHAVIOURS = ("denies", "never_denies", "fail_open", "unknown")
@@ -56,6 +56,12 @@ def classify(mw: MiddlewareRef, tables: Tables) -> str:
     return _classify_reason(mw, tables)[0]
 
 
+def _root_kinds(framework: str) -> set[str]:
+    """Router kinds the framework's constructors yield (the instance-level routers)."""
+    spec = load_tables().frameworks.get(framework, {})
+    return set(spec.get("constructors", {}).values())
+
+
 def _caveat(mw: MiddlewareRef, tables: Tables) -> str | None:
     entry = tables.catalog_entry(mw.import_path, mw.symbol)
     return entry.get("caveat") if entry else None
@@ -95,7 +101,7 @@ def _chain(route: RouteFact, facts: Facts) -> tuple[list[_Entry], list[str]]:
         elif fw == "echo":
             # instance-level (root app) Use/Pre always apply; Group.Use only
             # covers routes registered after it
-            if chain[i].parent is not None:
+            if chain[i].kind not in _root_kinds(fw):
                 if route.seq is None or u.seq is None:
                     reasons.append(f"order unknown for middleware {name}")
                     continue
