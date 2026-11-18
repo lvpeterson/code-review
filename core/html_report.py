@@ -493,6 +493,17 @@ def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_pa
         if isinstance(unresolved, (list, tuple, set)):
             unresolved = ", ".join(sorted(str(u) for u in unresolved))
         status_text = f"unresolved: {unresolved} (REVIEW)"
+    elif auth_state:
+        # Any other resolved state is never clean (only "protected" is).
+        if route.explicit_access == "PermitAll":
+            status_sev = "info"
+            status_text = "explicitly public (@PermitAll)"
+        elif auth_finding is not None:
+            status_sev = auth_finding.severity
+            status_text = auth_finding.title
+        else:
+            status_sev = "low"
+            status_text = "unprotected (no finding linked -- allowlisted?)"
     elif route.auth_decorators:
         status_sev = "clean"
         status_text = ", ".join(f"@{d}" for d in route.auth_decorators)
@@ -1426,6 +1437,10 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .finding-title { margin: 6px 0 2px; font-weight: 600; font-size: 13px; }
 .finding-confidence {
   font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em;
+  color: var(--text-muted); border: 1px solid var(--border); border-radius: 3px; padding: 0 5px;
+}
+.badge {
+  font-family: var(--mono); font-size: 10px; letter-spacing: 0.04em; margin-left: 4px;
   color: var(--text-muted); border: 1px solid var(--border); border-radius: 3px; padding: 0 5px;
 }
 .finding-snippet { margin-top: 8px; }
