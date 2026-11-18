@@ -81,4 +81,107 @@ class H { Mono<ServerResponse> go(ServerRequest r) { return null; } }
     }
     rs = _routes(tmp_path, files)
     assert [(r.path, r.meta["kind"]) for r in rs] == [("/api/x", "webflux")]
-    assert routes_spring.discover_functional(fresh_model(tmp_path)) is not None
+    model = fresh_model(tmp_path)
+    first = routes_spring.discover_functional(model)
+    assert first is model.cache["routes_functional"]
+    assert routes_spring.discover_functional(model) is first
+
+
+HEAD = '''package com.x;
+import static org.springframework.web.reactive.function.server.RequestPredicates.*;
+import static org.springframework.web.reactive.function.server.RouterFunctions.*;
+'''
+HANDLER = "class H { Mono<ServerResponse> go(ServerRequest r) { return null; } }\n"
+
+
+def _src(body):
+    return HEAD + body + HANDLER
+
+
+def _pairs(rs):
+    return sorted((r.path, tuple(r.methods)) for r in rs)
+
+
+def test_helper_in_same_class_inherits_prefix_and_is_not_standalone(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(H h) {
+    return nest(path("/api"), users(h)).andNest(path("/b"), users(h))
+        .and(route().path("/p", users(h)).build());
+  }
+  RouterFunction<ServerResponse> users(H h) { return route(GET("/users"), h::go); }
+}
+''')})
+    assert _pairs(rs) == [("/api/users", ("GET",)), ("/b/users", ("GET",)), ("/p/users", ("GET",))]
+
+
+def test_helper_in_other_class_and_top_level_helper_standalone(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(Other o, H h) {
+    return nest(path("/api"), o.users(h));
+  }
+  @Bean RouterFunction<ServerResponse> top(H h) { return route(GET("/top"), h::go); }
+}
+class Other {
+  RouterFunction<ServerResponse> users(H h) { return route(GET("/users"), h::go); }
+}
+''')})
+    assert _pairs(rs) == [("/api/users", ("GET",)), ("/top", ("GET",))]
+
+
+def test_uninlinable_nested_argument_gets_placeholder(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  RouterFunction<ServerResponse> field;
+  @Bean RouterFunction<ServerResponse> api(H h, Ext ext) {
+    return nest(path("/a"), ext.routes())
+        .andNest(path("/b"), field)
+        .and(route().path("/c", this::sub).build());
+  }
+  void sub(RouterFunctions.Builder b) { b.GET("/inner", null); }
+}
+''')})
+    assert len(rs) == 3
+    for r in rs:
+        assert r.path == "<unresolved>" and r.methods == ["GET", "POST", "PUT", "DELETE", "PATCH"]
+        assert r.meta["path_unresolved"] and r.meta["methods_unresolved"]
+        assert r.meta["handler"][0] is None and r.meta["handler"][2] is None
+    assert sorted(r.line for r in rs) == [8, 9, 10]
+
+
+def test_recursive_helper_is_placeholder_not_dropped(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(H h) {
+    return route(GET("/x"), h::go).and(nest(path("/r"), api(h)));
+  }
+}
+''')})
+    assert sorted(r.path for r in rs) == ["/x", "<unresolved>"]
+
+
+def test_predicate_and_with_unresolved_or_negated_side_is_unresolved(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(H h, RequestPredicate custom) {
+    return route(path("/a").and(custom), h::go)
+        .andRoute(path("/b").and(accept(MediaType.TEXT_PLAIN)), h::go)
+        .andRoute(GET("/n").negate(), h::go)
+        .andRoute(RequestPredicates.accept(MediaType.TEXT_PLAIN), h::go)
+        .andRoute(RequestPredicates.all(), h::go);
+  }
+}
+''')})
+    assert [(r.path, bool(r.meta.get("path_unresolved"))) for r in rs] == [
+        ("<unresolved>", True), ("/b", False), ("<unresolved>", True), ("/", False), ("/", False)]
+    assert all(r.meta["handler"] == ("com.x.H", "go", 1) for r in rs)
+
+
+def test_unresolved_handler_keeps_tuple_shape(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(H h) { return route(GET("/x"), unknownHandler()); }
+}
+''')})
+    assert rs[0].meta["handler"] == (None, "api", None)

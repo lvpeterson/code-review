@@ -523,33 +523,63 @@ class _Discovery:
 # -- WebFlux functional routes -------------------------------------------------
 
 _FN_VERBS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
-_FN_IGNORED = {"accept", "contentType", "headers", "queryParam", "param", "pathExtension",
-               "all", "negate"}
+_FN_IGNORED = {"accept", "contentType", "headers", "queryParam", "param", "pathExtension", "all"}
+_FN_JOIN = {"and", "andOther", "add"}
+
+
+def _qualified_predicates(obj) -> bool:
+    """True for a `RequestPredicates` receiver (a type, not a predicate expression)."""
+    return (_dotted(obj) or "").endswith("RequestPredicates")
 
 
 class _Functional:
     """Walks the body of every method returning `RouterFunction<...>` once, tracking the
-    accumulated `path`/`nest` prefix, and emits one route per registered handler."""
+    accumulated `path`/`nest` prefix, and emits one route per registered handler.
+
+    A helper `RouterFunction` method used as the argument of `nest`/`path`/`and`/`add` is walked
+    under the caller's prefix; it is only emitted standalone when nothing inlines it."""
 
     def __init__(self, model) -> None:
         self.model = model
         self.index = model.index
         self.helper = _Discovery(model)
-        self.out: list[Route] = []
+        self.edges: dict[int, set[int]] = {}
 
     def run(self) -> list[Route]:
+        roots = []
         for f in self.model.files:
             for t in iter_types(f):
                 for m in t.methods:
-                    if (not m.synthetic and not m.is_constructor and m.body is not None
-                            and _base_type(m.return_type) == "RouterFunction"):
-                        self._method(f, t, m)
-        return self.out
+                    if self._is_router(m):
+                        roots.append((f, t, m))
+        results = {id(m): self._root(f, t, m) for f, t, m in roots}
+        inlined = {c for cs in self.edges.values() for c in cs}
+        reach = {id(m) for _f, _t, m in roots if id(m) not in inlined}
+        todo = list(reach)
+        while todo:
+            for c in self.edges.get(todo.pop(), ()):
+                if c not in reach:
+                    reach.add(c)
+                    todo.append(c)
+        out: list[Route] = []
+        for _f, _t, m in roots:  # a method only inlined from a cycle is still emitted once
+            if id(m) not in inlined or id(m) not in reach:
+                out.extend(results[id(m)])
+        return out
 
-    def _method(self, f: FileIR, t: TypeDecl, m: Method) -> None:
+    @staticmethod
+    def _is_router(m: Method) -> bool:
+        return (not m.synthetic and not m.is_constructor and m.body is not None
+                and _base_type(m.return_type) == "RouterFunction")
+
+    def _root(self, f: FileIR, t: TypeDecl, m: Method) -> list[Route]:
         self.f, self.t, self.m = f, t, m
         self.cfg_prefix = self.helper._prefix(f.path, "webflux")
+        self.cur: list[Route] = []
+        self.stack = [id(m)]
+        self.partial = bool(m.partial or self.helper._header_partial(t))
         self._visit(m.body, [()])
+        return self.cur
 
     # -- walking -----------------------------------------------------------
 
@@ -570,7 +600,7 @@ class _Functional:
 
     def _call(self, c: dict, alts: list[tuple]) -> None:
         name, obj, args = c.get("name"), c.get("obj"), c.get("args") or []
-        builder = obj is not None and not (_dotted(obj) or "").endswith("RequestPredicates")
+        builder = obj is not None and not _qualified_predicates(obj)
         if name in _FN_VERBS and builder and args:
             self._visit(obj, alts)
             pred = args[0] if len(args) > 1 else None
@@ -581,10 +611,88 @@ class _Functional:
         elif name in ("nest", "andNest", "path") and len(args) == 2 and (name != "path" or builder):
             self._visit(obj, alts)
             inner = [a + (p,) for a in alts for _v, p in self._pred(args[0])]
-            self._visit(args[1], inner)
-        else:
+            self._router_arg(args[1], inner, c)
+        elif name in _FN_JOIN and builder and len(args) == 1:
             self._visit(obj, alts)
-            self._visit(args, alts)
+            if name == "add":
+                self._router_arg(args[0], alts, c)
+            else:
+                hits = self._hits(args[0])
+                if hits:
+                    self._use_helpers(hits, alts, c)
+                else:
+                    self._visit(args[0], alts)
+        else:
+            hits = self._hits(c)
+            if hits:
+                self._use_helpers(hits, alts, c)
+            else:
+                self._visit(obj, alts)
+                self._visit(args, alts)
+
+    # -- helper RouterFunction methods -----------------------------------------
+
+    def _hits(self, e) -> list[tuple[TypeDecl, Method]]:
+        if not isinstance(e, dict) or e.get("k") != "call":
+            return []
+        return [(o, m) for o, m in self.index.resolve_call(self.f, self.t, self.m, e)
+                if self._is_router(m)]
+
+    def _use_helpers(self, hits, alts: list[tuple], c: dict) -> None:
+        for owner, hm in hits:
+            if id(hm) in self.stack:  # recursion: the prefix cannot be applied
+                self._placeholder(c, c.get("name") or _UNRESOLVED)
+            else:
+                self._inline(owner, hm, alts)
+
+    def _inline(self, owner: TypeDecl, hm: Method, alts: list[tuple]) -> None:
+        saved = (self.f, self.t, self.m, self.partial)
+        self.edges.setdefault(self.stack[-1], set()).add(id(hm))
+        self.stack.append(id(hm))
+        self.f, self.t, self.m = self.index.file_of(owner), owner, hm
+        self.partial = bool(saved[3] or hm.partial or self.helper._header_partial(owner))
+        try:
+            self._visit(hm.body, alts)
+        finally:
+            self.f, self.t, self.m, self.partial = saved
+            self.stack.pop()
+
+    def _router_arg(self, e, alts: list[tuple], at: dict) -> None:
+        """A router function (or builder consumer) passed to nest/path/add."""
+        if isinstance(e, dict) and e.get("k") == "lambda":
+            self._visit(e.get("body"), alts)
+            return
+        hits = self._hits(e)
+        if hits:
+            self._use_helpers(hits, alts, at)
+        elif isinstance(e, dict) and e.get("k") == "call" and self._structural(e):
+            self._visit(e, alts)
+        else:
+            ref = e.get("name") if isinstance(e, dict) and e.get("k") in ("mref", "call") else None
+            self._placeholder(e if isinstance(e, dict) and "line" in e else at, ref or _UNRESOLVED)
+
+    @staticmethod
+    def _structural(e: dict) -> bool:
+        """The call chain builds a router function itself (route/nest/builder verbs)."""
+        while isinstance(e, dict) and e.get("k") == "call":
+            n = e.get("name")
+            args = e.get("args") or []
+            if n in ("route", "andRoute", "nest", "andNest", "build") or n in _FN_VERBS \
+                    or (n == "path" and len(args) == 2):
+                return True
+            e = e.get("obj")
+        return False
+
+    def _placeholder(self, at: dict, ref: str) -> None:
+        line = at.get("line", self.m.line)
+        route = Route(
+            path=_UNRESOLVED, methods=list(_HTTP), handler_name=ref, file=self.f.path,
+            line=line, raw_snippet=f"nest(...) {ref}", source_start_line=line,
+            source_end_line=line,
+            meta={"kind": "webflux", "api_surface": True, "handler": (None, ref, None),
+                  "partial": self.partial, "produces": [], "consumes": [],
+                  "path_unresolved": True, "methods_unresolved": True})
+        self.cur.append(route)
 
     # -- predicates --------------------------------------------------------
 
@@ -608,10 +716,14 @@ class _Functional:
             left, right = self._pred(obj), self._pred(args[0])
             if name == "or":
                 return left + right
-            return [(a[0] or b[0], b[1] if a[1] == "" else a[1]) for a in left for b in right]
+            return [(a[0] or b[0],
+                     None if a[1] is None or b[1] is None else (b[1] if a[1] == "" else a[1]))
+                    for a in left for b in right]
         if name in _FN_IGNORED:
-            return self._pred(obj) if obj is not None else [(None, "")]
-        return [(None, None)]
+            if obj is None or _qualified_predicates(obj):
+                return [(None, "")]
+            return self._pred(obj)
+        return [(None, None)]  # negate() and unknown predicates constrain the path unknowably
 
     # -- registration --------------------------------------------------------
 
@@ -643,13 +755,13 @@ class _Functional:
             start, end = min(hm.start_line, hm.line), hm.end_line
             name = hm.name
             meta_handler = (owner.qualified, hm.name, len(hm.params))
-            partial = self.m.partial or hm.partial
+            partial = self.partial or hm.partial
         else:
             file, line, start, end = self.f.path, hline, hline, hline
             name = handler["name"] if isinstance(handler, dict) and handler.get("k") == "mref" \
                 else self.m.name
-            meta_handler = None
-            partial = self.m.partial
+            meta_handler = (None, name, None)
+            partial = self.partial
         preds = self._pred(pred) if pred is not None else [(None, "")]
         for a in alts:
             for pverb, p in preds:
@@ -658,7 +770,7 @@ class _Functional:
                     path, unresolved = _UNRESOLVED, True
                 else:
                     segs = [*self.cfg_prefix, *a, p]
-                    unresolved = any("${" in x for x in segs)
+                    unresolved = self.helper._has_placeholder(segs)
                     path = join_path_segments(*segs)
                 route = Route(
                     path=path, methods=[v] if v else list(_HTTP), handler_name=name,
@@ -668,4 +780,4 @@ class _Functional:
                           "partial": bool(partial), "produces": [], "consumes": []})
                 if unresolved:
                     route.meta["path_unresolved"] = True
-                self.out.append(route)
+                self.cur.append(route)
