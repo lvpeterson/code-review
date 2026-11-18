@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from checks.dnl import project
+from checks.jsengine import project as jsproject
 import languages  # noqa: F401  (import triggers analyzer registration)
 from core.models import ScanResult
 from core.owasp_web import tag_results
@@ -70,6 +71,10 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
     if language_name == "dotnet_legacy":
         # Fail fast (PreflightError -> CLI exit 2) before any analyzer runs.
         project.prepare(target_path, allow_degraded)
+
+    if language_name == "javascript" and {"express", "hono"} & set(frameworks):
+        # Fail fast (JsPreflightError -> CLI exit 2); Next.js-only targets need no Node yet.
+        jsproject.prepare(target_path, allow_degraded)
 
     for framework in frameworks:
         analyzer_cls = get_analyzer(language_name, framework)

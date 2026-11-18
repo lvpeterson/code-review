@@ -321,3 +321,106 @@ def package_of(model: ProjectModel, rel: str) -> Package | None:
             if best is None or len(pkg.rel) > len(best.rel):
                 best = pkg
     return best
+
+
+# -- model preparation ----------------------------------------------------
+
+_MODELS: dict[Path, ProjectModel] = {}
+
+
+def reset_cache() -> None:
+    _MODELS.clear()
+
+
+def _key(root: Path) -> Path:
+    return Path(root).resolve()
+
+
+def _degrade(model: ProjectModel, reason: str) -> None:
+    from checks.jsengine import frontend_ts, helper
+
+    model.degraded = reason
+    model.ir = frontend_ts.lower_files(model, list(model.files))
+    if reason != helper.DEGRADED_REASON:
+        model.notes.append(reason)
+
+
+def _build(root: Path, node: Path | None, strict: bool) -> ProjectModel:
+    """Discover and lower the project. node=None means every file goes through tree-sitter.
+    strict: helper failures propagate (preflight run); otherwise they degrade with a note."""
+    from checks.jsengine import frontend_ts, helper
+    from checks.jsengine.ir import load_response
+
+    model = discover(root)
+    if node is None:
+        _degrade(model, helper.DEGRADED_REASON)
+        return model
+    try:
+        data = helper.run_ir(node, helper.build_request(model))
+        files, failed, not_done = load_response(data)
+    except helper.JsPreflightError as ex:
+        if strict:
+            raise
+        _degrade(model, f"TypeScript helper failed ({str(ex).splitlines()[0]}); "
+                        "analysed with tree-sitter, findings are REVIEW")
+        return model
+    except Exception as ex:  # a malformed response is as unusable as a failed run
+        if strict:
+            raise
+        _degrade(model, f"TypeScript helper output unusable ({type(ex).__name__}); "
+                        "analysed with tree-sitter, findings are REVIEW")
+        return model
+    model.ir = dict(files)
+    reasons = {f.get("file"): str(f.get("reason") or "unknown error") for f in failed}
+    for rel in not_done:
+        reasons.setdefault(rel, "over budget")
+    redo = [r for r in model.files if r in reasons and r not in files] + \
+           [r for r in reasons if r not in model.files and r not in files]
+    redo = list(dict.fromkeys(redo))
+    if redo:
+        model.ir.update(frontend_ts.lower_files(model, redo))
+        for rel in sorted(redo):
+            model.notes.append(
+                f"{rel}: TypeScript helper could not process this file ({reasons[rel]}); "
+                "analysed with tree-sitter, findings are REVIEW")
+    return model
+
+
+def prepare(root: Path, allow_degraded: bool) -> ProjectModel:
+    """Preflight the helper (JsPreflightError unless allow_degraded), build and cache the model."""
+    from checks.jsengine import helper
+
+    node = helper.preflight(root, allow_degraded)
+    model = _build(Path(root), node, strict=node is not None and not allow_degraded)
+    _MODELS[_key(root)] = model
+    return model
+
+
+def get_model(root: Path) -> ProjectModel:
+    """The prepared model, or one built without preflight: helper when it is installed and
+    usable (never installs, never raises), else degraded."""
+    key = _key(root)
+    if key in _MODELS:
+        return _MODELS[key]
+    from checks.jsengine import helper
+
+    node = None
+    try:
+        found = helper.find_node()
+        major = helper.node_major(found) if found is not None else None
+        if found is not None and major is not None and major >= helper.MIN_NODE_MAJOR \
+                and helper.helper_installed():
+            node = found
+    except Exception:
+        node = None
+    model = _build(Path(root), node, strict=False)
+    _MODELS[key] = model
+    return model
+
+
+def is_review(model: ProjectModel, rel: str) -> bool:
+    """True when findings in `rel` must be REVIEW: degraded model or approximate IR."""
+    if model.degraded:
+        return True
+    f = model.ir.get(rel)
+    return f is None or bool(f.approx)
