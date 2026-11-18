@@ -170,18 +170,19 @@ _add(["LMB-011"], "A07", "A07", None)                        # secret in config,
 _add(["LMB-012"], "A10", "A05", "API8")                      # as DNL-ERR-002
 _add(["LMB-014"], "A07", "A07", "API2")
 _add(["LMB-015"], "A02", "A05", "API8")                      # as DNL-CFG-007
-# Oracle PL/SQL (checks/sqlcode/plsql_rules.py). Stored code has no HTTP surface, so no
-# API tag is mapped.
-_add([f"PLSQL-INJ-00{n}" for n in range(1, 7)], "A05", "A03", None)
+# Oracle PL/SQL (checks/sqlcode/plsql_rules.py). API tags only reach findings on an API
+# surface (ORDS, Plan 4) unless marked always.
+_add([f"PLSQL-INJ-00{n}" for n in range(1, 7)], "A05", "A03", "API8")
 _add(["PLSQL-EXC-001", "PLSQL-EXC-002", "PLSQL-EXC-003"], "A10", "A04", None)        # as DNL-ERR-003
-_add([f"PLSQL-AUTHZ-00{n}" for n in range(1, 6)], "A01", "A01", None)
-_add(["PLSQL-CRED-001", "PLSQL-CRED-002", "PLSQL-CRED-003"], "A07", "A07", None)
-_add(["PLSQL-NET-001"], "A01", "A10", None)                          # outbound UTL_HTTP: SSRF-shaped
+_add([f"PLSQL-AUTHZ-00{n}" for n in range(1, 6)], "A01", "A01", "API5")
+_add(["PLSQL-CRED-001", "PLSQL-CRED-002", "PLSQL-CRED-003"], "A07", "A07", "API2")
+_add(["PLSQL-NET-001"], "A01", "A10", "API7", "always")                          # outbound UTL_HTTP: SSRF-shaped
 _add(["PLSQL-NET-002", "PLSQL-PRIV-003", "PLSQL-SYN-001"], "A01", "A01", None)
 _add(["PLSQL-NET-003", "PLSQL-PRIV-001", "PLSQL-PRIV-002", "PLSQL-XSS-001", "PLSQL-XSS-002"], "A05", "A03", None)
 _add(["PLSQL-NET-004", "PLSQL-DATA-002"], "A04", "A02", None)
 _add([f"PLSQL-CRYPTO-00{n}" for n in range(1, 5)], "A04", "A02", None)
-_add(["PLSQL-TXN-001", "PLSQL-DATA-001"], "A06", "A04", None)
+_add(["PLSQL-TXN-001"], "A06", "A04", None)
+_add(["PLSQL-DATA-001"], "A06", "A04", "API3")
 _add(["SQL-COV-001"], "A06", "A04", None)  # coverage gap, not a risk category; excluded from family coverage
 
 # ---------------------------------------------------------------------------
