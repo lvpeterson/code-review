@@ -212,6 +212,12 @@ def test_app_findings_are_tagged_end_to_end(tmp_path, language, framework, files
     assert ("api2023" in idor.owasp) is api, (framework, idor.owasp)
 
 
+def test_go_gin_authz_finding_is_tagged_a01_and_api5(tmp_path):
+    results = _run(tmp_path, {"main.go": GIN}, "go", "gin")
+    authz = next(f for f in _findings(results) if f.check_id == "GO-AUTHZ-001")
+    assert authz.owasp["2025"].startswith("A01:2025") and authz.owasp["api2023"].startswith("API5")
+
+
 def test_terraform_findings_keep_isr_and_gain_web_tags(tmp_path):
     results = _run(tmp_path, {"main.tf": 'resource "aws_s3_bucket" "b" {\n  bucket = "x"\n  acl    = "public-read"\n}\n'},
                    "infra", "terraform")

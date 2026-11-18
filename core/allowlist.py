@@ -11,8 +11,8 @@ import fnmatch
 from core.models import ScanResult
 
 # Missing-authentication check ids the allowlist may suppress: the generic
-# AUTH-001 and the .NET legacy analyzer's DNL-AUTHZ-001.
-MISSING_AUTH_IDS = {"AUTH-001", "DNL-AUTHZ-001"}
+# AUTH-001, the .NET legacy analyzer's DNL-AUTHZ-001 and Go's GO-AUTHZ-001.
+MISSING_AUTH_IDS = {"AUTH-001", "DNL-AUTHZ-001", "GO-AUTHZ-001"}
 
 
 def apply_allowlist(results: list[ScanResult], patterns: list[str]) -> None:

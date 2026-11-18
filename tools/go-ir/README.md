@@ -57,3 +57,7 @@ with Python and runs the Go tests plus pytest with the network disabled:
 
 Go-dependent pytest tests carry the `needs_go` marker and skip when `go` is
 not on PATH.
+
+The runner passes `-p 1` to `go test`: the `routes` package's tests exceeded
+10 GB of memory when several packages ran in parallel, so packages run one at a
+time.

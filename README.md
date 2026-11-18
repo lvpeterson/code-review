@@ -204,7 +204,7 @@ Currently implemented (route extraction + baseline checks):
   event-taint into sinks)
 - **java**: spring
 - **javascript**: express, nextjs, hono
-- **go**: gin, net_http
+- **go**: gin, echo, fiber, chi, gorilla_mux, net_http, grpc (facts from the `go-ir` helper when Go is installed, a degraded tree-sitter front end with `--allow-degraded`; see `languages/go/README.md`)
 - **dotnet**: aspnet
 - **dotnet_legacy**: mvc, webapi, webforms, wcf, config, deps (.NET Framework MVC 5,
   Web API 2, WebForms, WCF services and Web.config, C# and VB, via the Roslyn
@@ -286,7 +286,7 @@ and the shared secret scanner counts for python (Lambda), infra and crypto.
 `sca` is the `--sca` osv-scanner path in `main.py`. An API 2023 category
 counts only if the tag can actually be emitted for that family (an "always"
 rule, or a family with an API-surface signal: python/fastapi, java,
-javascript/hono, go/gin, dotnet). dotnet_legacy has its own table in
+javascript/hono, go (gin, echo, fiber, grpc), dotnet). dotnet_legacy has its own table in
 `languages/dotnet_legacy/README.md` (every category covered).
 `tests/test_owasp_readme.py` fails if this table drifts from `RULES`.
 
@@ -296,7 +296,7 @@ javascript/hono, go/gin, dotnet). dotnet_legacy has its own table in
 | python | 28 | A01 A02 A04 A05 A06 A07 A08 A09 A10 | A03 | API1 API2 API4 API5 API7 API8 API10 | API3 API6 API9 |
 | java | 21 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
 | javascript | 7 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
-| go | 6 | A01 A05 | A02 A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
+| go | 8 | A01 A05 | A02 A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
 | ruby | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 | dotnet | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | API1 API5 | API2 API3 API4 API6 API7 API8 API9 API10 |
 | sql | 34 | A01 A04 A05 A06 A07 A10 | A02 A03 A08 A09 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |

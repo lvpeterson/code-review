@@ -124,6 +124,8 @@ _add(["AUTH-003"], "A01", "A01", None)                      # CSRF, as DNL-CSRF-
 _add(["AUTH-004"], "A02", "A05", "API8")                    # exposed actuator endpoints = misconfig
 _add(["AUTH-006"], "A07", "A07", "API2")                    # cookie flags, as DNL-SESS-001/002
 _add(["IDOR-001"], "A01", "A01", "API1")
+# Go (languages/go): function-level authorization, as AUTH-001.
+_add(["GO-AUTHZ-001", "GO-AUTHZ-004", "GO-AUTHZ-007"], "A01", "A01", "API5")
 # Mass assignment: API3 (object property level). The web categories follow
 # DNL-AUTHZ-006/007 (over-posting) -> Insecure Design; CWE-915 is also
 # listed under A08, but the DNL precedent is kept so one risk reads the same.
@@ -284,7 +286,7 @@ def owasp_for(check_id: str, api_surface: bool = False) -> dict[str, str]:
 # MVC, ASP.NET MVC, net/http) are too vague to guess from the name; those
 # analyzers either stamp Route.meta["api_surface"] (Spring: @RestController,
 # ASP.NET Core: [ApiController] or a minimal-API route) or stay False.
-API_FRAMEWORKS = frozenset({"fastapi", "gin", "hono"})
+API_FRAMEWORKS = frozenset({"fastapi", "gin", "hono", "echo", "fiber", "grpc"})
 
 
 def api_surface_for(result, finding) -> bool:
