@@ -86,7 +86,6 @@ type router struct {
 	pos        token.Pos
 	scope      *funcInfo
 	withMW     []facts.MiddlewareRef
-	withOwn    []facts.MiddlewareRef // the With call's own middleware
 	paramOf    *funcInfo
 	paramIdx   int
 	pending    bool     // parameter router whose call sites are not linked yet
@@ -310,8 +309,10 @@ func recvTypeName(expr ast.Expr) string {
 // noteLoss: when a module package failed to list or parse, callers may be
 // missing, so no parameter router can be called complete.
 func (s *scan) noteLoss() {
-	if len(s.prog.Notes) > 0 {
-		s.lossy = true
+	for _, n := range s.prog.Notes {
+		if strings.HasPrefix(n, "load-failed ") {
+			s.lossy = true
+		}
 	}
 	for _, p := range s.prog.Packages {
 		for _, e := range p.Errors {
@@ -581,7 +582,10 @@ func (s *scan) result() Result {
 			id := r.ro.id
 			f.Router = &id
 		}
-		f.Middleware = nonNilRefs(append(append([]facts.MiddlewareRef{}, r.ro.withMW...), f.Middleware...))
+		if r.ro != nil {
+			f.Middleware = append(append([]facts.MiddlewareRef{}, r.ro.withMW...), f.Middleware...)
+		}
+		f.Middleware = nonNilRefs(f.Middleware)
 		f.Seq = r.seq
 		res.Routes = append(res.Routes, f)
 	}

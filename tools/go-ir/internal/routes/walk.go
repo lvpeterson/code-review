@@ -97,17 +97,50 @@ func (s *scan) walk(root ast.Node, st wstate, visit func(*ast.CallExpr, wstate))
 // block (return, goto, break, continue; panics and exits do not count).
 func exitsEarly(stmt ast.Stmt) bool {
 	switch stmt.(type) {
-	case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
-	default:
-		return false
+	case *ast.IfStmt:
+		return leaves(stmt, false, false)
+	case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+		return leaves(stmt, false, true)
+	case *ast.ForStmt, *ast.RangeStmt:
+		return leaves(stmt, true, true)
 	}
+	return false
+}
+
+// leaves reports whether n contains a way out of the block around it. A
+// return or goto (or a labelled break/continue) always counts. An unlabelled
+// break only leaves its own loop, switch or select and a continue its own
+// loop, so those count only when no such construct (inBrk, inLoop) encloses
+// them below the statement being looked at.
+func leaves(n ast.Node, inLoop, inBrk bool) bool {
 	found := false
-	ast.Inspect(stmt, func(n ast.Node) bool {
-		switch n.(type) {
+	ast.Inspect(n, func(c ast.Node) bool {
+		if found {
+			return false
+		}
+		if c == n {
+			return true
+		}
+		switch x := c.(type) {
 		case *ast.FuncLit:
 			return false
-		case *ast.ReturnStmt, *ast.BranchStmt:
+		case *ast.ReturnStmt:
 			found = true
+		case *ast.BranchStmt:
+			switch {
+			case x.Tok == token.GOTO || x.Label != nil:
+				found = true
+			case x.Tok == token.BREAK && !inBrk:
+				found = true
+			case x.Tok == token.CONTINUE && !inLoop:
+				found = true
+			}
+		case *ast.ForStmt, *ast.RangeStmt:
+			found = leaves(c, true, true)
+			return false
+		case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+			found = leaves(c, inLoop, true)
+			return false
 		}
 		return !found
 	})
@@ -639,7 +672,13 @@ func (s *scan) wrapperRefs(wrappers []*ast.CallExpr, c *fnCtx, res string) []mwR
 		if s.bare(w.Fun) == "StripPrefix" {
 			continue
 		}
-		refs = append(refs, s.mwRef(w, c, res))
+		ref := s.mwRef(w, c, res)
+		if s.ambig[w] {
+			unknown, reason := "unknown", "ambiguous wrapper: more than one handler argument"
+			ref.Behaviour, ref.Reason = &unknown, &reason
+			s.note("ambiguous wrapper %s at %s:%d", ref.Name, ref.File, ref.Line)
+		}
+		refs = append(refs, ref)
 	}
 	return refs
 }
@@ -767,7 +806,20 @@ func (s *scan) attach(child, parent *router, prefix string, literal bool, wrap [
 	if !literal {
 		child.own = false
 	}
-	child.mw = append(append(append([]mwRef{}, wrap...), parent.withOwn...), child.mw...)
+	child.mw = append(append(append([]mwRef{}, wrap...), parent.withMW...), child.mw...)
+}
+
+// unknownPrefix: with no type information, a variable or field (not a
+// function, not a package-qualified name, not a call or literal) given to Use
+// first is taken as a prefix rather than middleware.
+func (s *scan) unknownPrefix(e ast.Expr, c *fnCtx) bool {
+	switch x := unparen(e).(type) {
+	case *ast.Ident:
+		return s.funcOfExpr(x, c) == nil && c.pkg.info.Uses[x] != nil
+	case *ast.SelectorExpr:
+		return s.pkgPathOf(x.X, c) == "" && s.funcOfExpr(x, c) == nil
+	}
+	return false
 }
 
 // stringish: a string or a slice of strings.
@@ -889,6 +941,8 @@ func (s *scan) registerUses(n *ast.CallExpr, name string, args []ast.Expr, ro *r
 				args, cond = args[1:], true // Use([]string{...}, mw): several prefixes
 			} else if t := c.pkg.info.TypeOf(args[0]); validType(t) && stringish(t) {
 				args, cond = args[1:], true // a prefix known only at run time
+			} else if !validType(t) && s.unknownPrefix(args[0], c) {
+				args, cond = args[1:], true // unresolved type: not a function, so a prefix
 			}
 		}
 	}

@@ -672,7 +672,6 @@ func (s *scan) derived(call *ast.CallExpr, base *router, g tables.ScopedMethod, 
 		r.parent = base
 		r.mw = append([]mwRef{}, inherited...)
 		r.withMW = append(append([]mwRef{}, inherited...), refs...)
-		r.withOwn = refs
 		return r
 	}
 	rk := "group"
