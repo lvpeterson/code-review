@@ -648,7 +648,7 @@ class _Lower:
             if e is None:
                 continue
             head = e.child_by_field_name("function") if e.type == "call_expression" else e
-            if head is not None and head.type == "identifier" and self.f.text(head) in _NOT_CALLS:
+            if head is not None and head.type == "identifier" and self.f.text(head) in _KEYWORD_CALLEES:
                 continue  # error recovery read `if (q)` as a decorator call
             if e.type == "call_expression" and e.child_by_field_name("arguments") is not None \
                     and e.child_by_field_name("arguments").type == "arguments":
@@ -1382,7 +1382,8 @@ def _count_calls(node, counts: Counter) -> None:
     while stack:
         x = stack.pop()
         if isinstance(x, dict):
-            if x.get("k") in ("call", "new") and isinstance(x.get("callee"), dict):
+            if isinstance(x.get("callee"), dict) and (x.get("k") in ("call", "new") or (
+                    "k" not in x and "args" in x and "line" in x)):  # calls, and decorator entries
                 counts[_ir_call_key(x)] += 1
             stack.extend(v for v in x.values() if isinstance(v, (dict, list)))
         elif isinstance(x, list):
@@ -1450,6 +1451,10 @@ _NOT_CALLS = frozenset({"if", "for", "while", "switch", "catch", "function", "re
                         "constructor"})
 
 
+_DONE_STMTS = frozenset({"export_statement", "import_statement"})
+_DECL_HEAD = re.compile(r"(?:function\s*\*?|class|(?:get|set|async|static))\s+$")
+
+
 def _textual_net(f: _File, lw: _Lower, funcs: list[dict], by_id: dict, top: dict, have: Counter) -> None:
     """Parse errors can split `name(...)` across nodes so that no call_expression exists
     (e.g. a method_signature, or a name and its parens in different ERROR nodes). In
@@ -1469,6 +1474,10 @@ def _textual_net(f: _File, lw: _Lower, funcs: list[dict], by_id: dict, top: dict
                 runs[-1].append(n)
             else:
                 runs.append([n])
+    # byte ranges the structural lowering already handled: error-free complete declarations
+    # (a clean expression or token next to an error can be the head of an unfinished call)
+    clean = [(c.start_byte, c.end_byte) for c in kids
+             if c.type != "ERROR" and not c.has_error and (c.type.endswith("_declaration") or c.type in _DONE_STMTS)]
     for run in runs:
         start, end = run[0].start_byte, run[-1].end_byte
         text = f.src[start:end].decode("utf-8", "replace")
@@ -1482,6 +1491,10 @@ def _textual_net(f: _File, lw: _Lower, funcs: list[dict], by_id: dict, top: dict
             line = base + bisect.bisect_right(breaks, m.start())
             acc += len(text[last_char:m.start()].encode("utf-8"))
             last_char = m.start()
+            if any(a <= acc < b for a, b in clean):
+                continue  # inside an error-free node: already lowered, not a call we missed
+            if _DECL_HEAD.search(text[max(0, m.start() - 24):m.start()]):
+                continue  # `function g(`, `class K(`, `get m(`: a declaration head, not a call
             if have[(line, parts[-1])] > 0:
                 continue
             callee: dict = {"k": "name", "line": line, "id": parts[0], "sym": f.sym_of_name(f.top_scope, parts[0]),

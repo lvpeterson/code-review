@@ -313,3 +313,20 @@ def test_error_calls_attach_by_byte_range_not_line(tmp_path):
 def test_keywords_are_not_calls(tmp_path):
     f = _lower(tmp_path, {"a.ts": "class D { @@@ if (q) { ok12(); } ok13(); }\n"})["a.ts"]
     assert "if" not in {c.get("id") for c in _call_callees(f)} | set(_all_call_names(f))
+
+
+@pytest.mark.parametrize("src,name", [
+    ("function g(x) { return x; }\nbad( @@ ;\n", "g"),
+    ("class K { m() { return 1; } }\nbad( @@ ;\n", "m"),
+    ("const z = 1;\nfunction g(x) { return x; } @@ zz(1);\n", "g"),
+])
+def test_clean_declaration_next_to_error_is_not_a_call(tmp_path, src, name):
+    f = _lower(tmp_path, {"a.js": src})["a.js"]
+    assert name not in {c.get("id") for c in _call_callees(f)}
+    assert name not in {c.get("prop") for c in _call_callees(f)}
+
+
+def test_constructor_decorator_is_kept(tmp_path):
+    f = _lower(tmp_path, {"a.ts": "class A { @constructor() m() {} }\n"})["a.ts"]
+    decs = [d for fn in f.functions for d in fn.decorators]
+    assert "constructor" in {d["callee"].get("id") for d in decs}
