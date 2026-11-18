@@ -1,0 +1,62 @@
+"""A redirect / raise that does not depend on who the caller is must never make a route protected."""
+import pytest
+
+from languages.ruby.engine.auth import PROTECTED
+from tests.test_rb_auth_rails import resolve
+from tests.test_rb_auth_sinatra_grape import grp, sin
+
+
+def _state(tmp_path, ctrl, **kw):
+    return resolve(tmp_path, action="index", ctrl=ctrl, **kw).state
+
+
+@pytest.mark.parametrize("body", [
+    "redirect_to root_path",
+    "raise ActiveRecord::RecordNotFound",
+    "if params[:a]\n      redirect_to root_path\n    else\n      redirect_to posts_path\n    end",
+    "if current_user.blank?\n      redirect_to root_path\n    else\n      redirect_to posts_path\n    end",
+    "if params[:a]\n      redirect_to root_path\n    else\n      redirect_to login_path unless current_user\n    end",
+    "finish_up",
+])
+def test_rails_inline_nonidentity_deny_not_protected(tmp_path, body):
+    ctrl = f"  def index\n    {body}\n  end\n  def finish_up\n    redirect_to root_path\n  end\n"
+    assert _state(tmp_path, ctrl) != PROTECTED
+
+
+def test_rails_inline_identity_redirect_still_protected(tmp_path):
+    ctrl = "  def index\n    redirect_to login_path unless current_user\n    @x = 1\n  end\n"
+    assert _state(tmp_path, ctrl) == PROTECTED
+    ctrl = "  def index\n    if current_user\n      @x = 1\n    else\n      redirect_to login_path\n    end\n  end\n"
+    assert _state(tmp_path, ctrl) == PROTECTED
+
+
+def test_rails_project_authenticator_with_identity_test_still_protected(tmp_path):
+    ctrl = "  def index\n    require_it\n    @x = 1\n  end\n  def require_it\n    redirect_to login_path unless current_user\n  end\n"
+    assert _state(tmp_path, ctrl) == PROTECTED
+
+
+def test_rails_callback_unconditional_redirect_not_protected(tmp_path):
+    app = "  before_action :go_away\n  def go_away\n    redirect_to root_path\n  end"
+    ctrl = "  def index\n    @x = 1\n  end\n"
+    assert resolve(tmp_path, app=app, ctrl=ctrl).state != PROTECTED
+
+
+def test_sinatra_inline_unconditional_redirect_not_protected(tmp_path):
+    src = "require 'sinatra'\nget '/a' do\n  redirect '/b'\nend\nget '/c' do\n  raise 'x'\nend\n"
+    _, r = sin(tmp_path, {"app.rb": src})
+    assert r["/a"].state != PROTECTED and r["/c"].state != PROTECTED
+
+
+def test_sinatra_before_unconditional_redirect_not_protected(tmp_path):
+    src = "require 'sinatra'\nbefore do\n  redirect '/x'\nend\nget '/a' do\n  'a'\nend\n"
+    _, r = sin(tmp_path, {"app.rb": src})
+    assert r["/a"].state != PROTECTED
+
+
+def test_grape_inline_raise_not_protected(tmp_path):
+    src = ("class Api < Grape::API\n  get :a do\n    raise 'nope'\n  end\n"
+           "  get :b do\n    error!('x', 401)\n  end\nend\n")
+    _, r = grp(tmp_path, {"api.rb": src})
+    states = {p: a.state for p, a in r.items()}
+    assert states["/a"] != PROTECTED
+    assert states["/b"] == PROTECTED

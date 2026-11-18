@@ -55,6 +55,16 @@ from languages.ruby.engine.tables import (
 )
 
 DENIES, NEVER, UNKNOWN = "denies", "never", "unknown"
+
+# A DENIES verdict whose denial never depends on who the caller is (a bare redirect / raise reached on
+# every path) says nothing about authentication: the reasons list then carries `weak > 0` and the auth
+# resolvers must not treat it as an authenticator.
+_WEAK_DENIES = {"redirect_to", "redirect", "raise", "fail"}
+_WEAK_CALL = "no identity test"
+
+
+class Reasons(list):
+    weak: int = 0
 MAX_DEPTH = 4
 
 _DENY, _THROUGH, _EXIT = "deny", "through", "exit"
@@ -387,6 +397,7 @@ class _Run:
         self.file = file
         self._eff: dict[int, tuple[str, str, list[str]]] = {}
         self.flow_reasons: list[str] = []
+        self.weak: list[str] = []       # deny hits not tied to an identity test (see Reasons)
         self.denies: list[str] = []
         self.unknowns: list[str] = []
         self.dirty: list[str] = []      # identity-changing / unknown code seen so far
@@ -510,6 +521,8 @@ class _Run:
                                    helpers=self.helpers if self.hmode else None) for c in callees]
         vs = {v for v, _ in results}
         if vs == {DENIES}:
+            if any(getattr(rs, "weak", 0) for _, rs in results):
+                return ("deny", f"call to {name} (project method denies, {_WEAK_CALL})", [])
             return ("deny", f"call to {name} (project method denies)", [])
         if vs == {NEVER}:
             return ("ok", name, [])
@@ -926,6 +939,8 @@ class _Run:
         kind, what, _ = self.effect(e)
         if kind == "deny":
             self.flow_reasons.append(self.at(e.line, what))
+            if what in _WEAK_DENIES or _WEAK_CALL in what:
+                self.weak.append(what)
             return True
         return False
 
@@ -939,7 +954,11 @@ class _Run:
             if why:
                 self.unknowns.append(why)
                 return False
-            return self.top_deny(e.args[0])
+            mark = len(self.weak)
+            hit = self.top_deny(e.args[0])
+            if hit:
+                del self.weak[mark:]    # the denial is tied to the identity test written here
+            return hit
         return False
 
     def seq(self, stmts: list[Stmt]) -> set[str]:
@@ -973,7 +992,17 @@ class _Run:
             br = self.absent_branch(s)
             if s.cond is not None:
                 self.dirty.extend(self.taint_stmts([Stmt("expr", s.line, expr=s.cond)]))
-            then_o, else_o = self.seq(s.then), self.seq(s.orelse)
+            m0 = len(self.weak)
+            then_o = self.seq(s.then)
+            m1 = len(self.weak)
+            else_o = self.seq(s.orelse)
+            if br is not None:
+                abs_o, pres_o = (then_o, else_o) if br == "then" else (else_o, then_o)
+                a0, a1 = (m0, m1) if br == "then" else (m1, len(self.weak))
+                p0, p1 = (m1, len(self.weak)) if br == "then" else (m0, m1)
+                tied = abs_o == {_DENY} and pres_o != {_DENY}
+                drop = set(range(p0, p1)) | (set(range(a0, a1)) if tied else set())
+                self.weak = [w for i, w in enumerate(self.weak) if i not in drop]
             o = then_o if br == "then" else else_o if br == "else" else then_o | else_o
             if _expr_exits(s.cond):
                 o = o | {_EXIT}
@@ -1011,7 +1040,9 @@ class _Run:
             for r in self.flow_reasons:
                 if r not in seen:
                     seen.append(r)
-            return DENIES, seen
+            out = Reasons(seen)
+            out.weak = len(self.weak)
+            return DENIES, out
         if self.denies or self.unknowns:
             return UNKNOWN, list(self.denies) + list(self.unknowns)
         return NEVER, []

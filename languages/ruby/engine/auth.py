@@ -356,6 +356,8 @@ def _cb_verdict(project: RubyProject, cls: str, name: str, file: str, line: int)
         v, rs = classify_block(project, cls, [call], file=file)
     else:
         v, rs = "unknown", [f"{file}:{line} callback {name} has no project definition and is not a known authenticator"]
+    if v == DENIES and getattr(rs, "weak", 0):
+        v, rs = "unknown", [f"{file}:{line} callback {name} denies without testing who the caller is"]
     out = ("auth" if v == DENIES else "none" if v == NEVER else "unknown", rs)
     project.cache[key] = out
     return out
@@ -376,8 +378,10 @@ def _has_effect(s: Stmt) -> bool:
 def _inline(project: RubyProject, cls: str | None, m: MethodIR) -> tuple[str, int] | None:
     stmts = m.body
     for j in range(1, len(stmts) + 1):
-        v, _ = classify_block(project, cls, stmts[:j], file=m.file)
+        v, rs = classify_block(project, cls, stmts[:j], file=m.file)
         if v == DENIES:
+            if getattr(rs, "weak", 0):
+                return None     # redirect / raise on every path, not an authentication check
             return m.file, stmts[j - 1].line
         if _has_effect(stmts[j - 1]):
             return None

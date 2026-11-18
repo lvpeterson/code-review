@@ -140,8 +140,10 @@ def _prefix_guard(project: RubyProject, cls: str | None, stmts: list[Stmt], file
     """Line of the statement after which every absent-user path has denied, or None."""
     n = min(len(stmts), _MAX_PREFIX)
     for j in range(1, n + 1):
-        v, _ = classify_block(project, cls, stmts[:j], file=file, helpers=helpers)
+        v, rs = classify_block(project, cls, stmts[:j], file=file, helpers=helpers)
         if v == DENIES:
+            if getattr(rs, "weak", 0):
+                return None     # redirect / raise on every path, not an authentication check
             return stmts[j - 1].line
     return None
 
@@ -338,7 +340,9 @@ def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
             unknowns.append(f"{desc}: {gp[0]}")
             continue
         v, rs = classify_block(project, cls, blk, file=file, helpers=helpers)
-        if v == DENIES:
+        if v == DENIES and getattr(rs, "weak", 0):
+            unknowns.append(f"{desc}: denies without testing who the caller is")
+        elif v == DENIES:
             auth_src.append(desc)
             reasons_auth += rs
         elif v != NEVER:
@@ -534,7 +538,9 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
             if why:
                 unknowns.append(why)
         v, rs = classify_block(project, cls, blk, file=file, helpers=helpers)
-        if v == DENIES:
+        if v == DENIES and getattr(rs, "weak", 0):
+            unknowns.append(f"{desc}: denies without testing who the caller is")
+        elif v == DENIES:
             auth_src.append(desc)
             reasons_auth += rs
         elif v != NEVER:
