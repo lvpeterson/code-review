@@ -10,8 +10,8 @@ import enumerator
 OLD = 'print "x"\ncursor.execute("q %s" % v)\n'
 
 def test_owner_order_is_explicit_not_alphabetical():
-    assert owner_framework(None, ["aws_lambda", "flask"]) == "flask"
-    assert owner_framework(None, ["fastapi", "django"]) == "django"
+    assert owner_framework(["aws_lambda", "flask"]) == "flask"
+    assert owner_framework(["fastapi", "django"]) == "django"
 
 def test_generic_detected_without_web_framework(tmp_path):
     make_tree(tmp_path, {"tool.py": "import tornado\n"})

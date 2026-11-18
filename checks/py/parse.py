@@ -1,4 +1,4 @@
-"""Parsing for the Python engine: ast.parse with a retry, classification of
+"""Parsing for the Python engine: ast.parse, classification of
 why a file did not parse, and a regex REVIEW fallback for unparsed files.
 
 A file that cannot be parsed is never reported clean: it gets pattern checks
@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import ast
 import re
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -33,11 +32,7 @@ class ParsedFile:
 def _try_parse(text: str, rel: str) -> Optional[ast.Module]:
     try:
         return ast.parse(text, filename=rel)
-    except (SyntaxError, ValueError):
-        pass
-    try:
-        return ast.parse(text, filename=rel, feature_version=sys.version_info[:2])
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
 
 

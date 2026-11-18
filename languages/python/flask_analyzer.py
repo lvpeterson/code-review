@@ -20,7 +20,6 @@ from core.models import Finding, Route, ScanResult
 from core.paths import join_path_segments
 from checks.py import auth as pyauth
 from checks.py import guards
-from checks.py import guards as guards_mod
 from checks.py.callgraph import class_bases, find_method
 from checks.py.owner import append_project_level
 from checks.py.project import Symbol, get_project
@@ -321,14 +320,14 @@ def _expr_dotted(node: ast.AST) -> Optional[str]:
 
 
 def _classify(project, module: str, dotted_names: list) -> tuple:
-    guards: list = []
+    found: list = []
     public = False
     for d in dotted_names:
         if d.rpartition(".")[2] in _PUBLIC_LEAVES:
             public = True
             continue
-        guards.append(guards_mod.gate(project, pyauth.classify_guard(project, module, d, KNOWN_AUTH_INDICATORS), _PROFILE))
-    return guards, public
+        found.append(guards.gate(project, pyauth.classify_guard(project, module, d, KNOWN_AUTH_INDICATORS), _PROFILE))
+    return found, public
 
 
 def _exprs_guards(project, module: str, elts: list) -> tuple:
@@ -340,12 +339,12 @@ def _exprs_guards(project, module: str, elts: list) -> tuple:
             unknown.append(pyauth.Guard("<expression>", "unknown"))
         else:
             names.append(d)
-    guards, public = _classify(project, module, names)
-    return guards + unknown, public
+    found, public = _classify(project, module, names)
+    return found + unknown, public
 
 
-def _downgrade(guards: list) -> list:
-    return [pyauth.Guard(g.name, "unknown", g.symbol) if g.verdict == "protects" else g for g in guards]
+def _downgrade(gs: list) -> list:
+    return [pyauth.Guard(g.name, "unknown", g.symbol) if g.verdict == "protects" else g for g in gs]
 
 
 def _attr_guards(project, module: str, value: ast.AST, methods: list) -> tuple:
@@ -383,15 +382,15 @@ def _class_attr(project, cls, attr: str):
 
 
 def _class_guards(project, cls, methods: list) -> tuple:
-    guards: list = []
+    found: list = []
     public = False
     for attr in ("decorators", "method_decorators"):
         hit = _class_attr(project, cls, attr)
         if hit is not None:
             g, p = _attr_guards(project, hit[1].module, hit[0], methods)
-            guards += g
+            found += g
             public = public or p
-    return guards, public
+    return found, public
 
 
 def _obj_guards(project, reg, chains: list, methods: list) -> list:
@@ -432,16 +431,16 @@ def _endpoints(reg, owner_key, chains: list, base) -> tuple:
 
 
 def _make_info(project, reg, module, owner_key, guard_names, all_names, sym, methods, base) -> _RouteInfo:
-    guards, public = _classify(project, module, guard_names)
+    found, public = _classify(project, module, guard_names)
     public = public or any(n.rpartition(".")[2] in _PUBLIC_LEAVES for n in all_names)
     if sym is not None and sym.kind == "class":
         g, p = _class_guards(project, sym, methods)
-        guards += g
+        found += g
         public = public or p
     chains = _chains(reg, owner_key)
-    guards += _obj_guards(project, reg, chains, methods)
+    found += _obj_guards(project, reg, chains, methods)
     eps, certain = _endpoints(reg, owner_key, chains, base)
-    return _RouteInfo(guards, public, eps, certain, chains)
+    return _RouteInfo(found, public, eps, certain, chains)
 
 
 def _as_view_name(project, module: str, expr, depth: int = 0):
@@ -855,7 +854,7 @@ class FlaskAnalyzer(BaseFrameworkAnalyzer):
     def _resolve_auth(self, routes: list[Route]) -> list:
         """Decide and record the three-state auth result of every route; return all guards seen."""
         reg = self._ctx.get("reg")
-        guards: list = []
+        seen_guards: list = []
         for route in routes:
             info = self._infos.get(id(route))
             globals_: list = []
@@ -868,16 +867,16 @@ class FlaskAnalyzer(BaseFrameworkAnalyzer):
                         globals_.append(("unknown", f"{hook.source}; scope or exemptions not statically resolvable"))
             result = pyauth.decide(info.guards if info else [], globals_)
             pyauth.apply(route, result)
-            guards += result.guards
-        return guards
+            seen_guards += result.guards
+        return seen_guards
 
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
-        guards = self._resolve_auth(routes)
+        seen_guards = self._resolve_auth(routes)
         findings: list[Finding] = []
         findings += idor_checks.check_id_param_routes(routes)
         findings += pyauth.missing_auth_findings(routes)
         project = self._ctx.get("project") or get_project(self.target_path)
-        findings += pyauth.never_denies_findings(guards, project)
+        findings += pyauth.never_denies_findings(seen_guards, project)
         findings += _detect_debug_mode(self.target_path)
         # TODO: Flask-specific checks -- e.g. flag routes using
         # request.args/json values directly in raw SQL, or missing CSRF

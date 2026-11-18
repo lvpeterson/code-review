@@ -1,4 +1,4 @@
-# Python: flask, fastapi, django, aws_lambda
+# Python: flask, fastapi, django, generic, aws_lambda
 
 Route extraction uses the stdlib `ast` module (no dependency). Shared
 decorator/call-parsing helpers live in `_ast_utils.py`.
@@ -28,13 +28,24 @@ project-level findings when nothing else does.
 - **PY-AUTHZ-004** flags a guard that is auth-named but never denies.
 - **Unparsed files** (Python 2, syntax newer than the running interpreter) get
   `REVIEW` pattern checks and one note listing them; they are never analyzed
-  in depth.
+  in depth. The fallback reuses the id `PY-XSS-001` for `mark_safe`/`Markup`
+  matches in these files.
+- **Unanalyzable local modules**: an auth name imported from a local module the
+  engine could not analyze (an unparsed file, or a file under a skipped
+  directory inside the target) is `unknown`, even when the name looks like a
+  known library guard.
+- **Skipped directories**: virtualenv and vendored directories are not
+  scanned. `env/` and `.env/` are skipped only when they look like a
+  virtualenv (a `pyvenv.cfg` or a `lib/site-packages` inside); otherwise they
+  are ordinary application code. Skipped directories that contain `.py` files
+  are listed (count and first 10) in one note.
 - **Not yet**: taint tracing and the remaining rule families arrive in later
   plans.
 
 ## Detection
 
-`detector.py` checks `requirements.txt`/`pyproject.toml`/`setup.py`/`Pipfile`
+If none of the three web frameworks is detected, `generic` is selected (see
+Engine). `detector.py` checks `requirements.txt`/`pyproject.toml`/`setup.py`/`Pipfile`
 text (or falls back to per-file source scan) for `"django"`/`"fastapi"`/
 `"flask"` substrings, or a `manage.py` file for Django specifically. More
 than one can be detected in the same repo (a Flask app growing FastAPI
@@ -68,8 +79,10 @@ ever treating it as a route.
   `app.register_blueprint(bp, url_prefix=...)` -- the `register_blueprint`
   kwarg wins if both are present, matching real Flask precedence.
 - **Auth**: each stacked decorator is classified by reading its definition
-  (see Engine); `KNOWN_AUTH_INDICATORS` names that are not defined in the
-  project still count as auth-named, and resolve to `unknown` unless proven.
+  (see Engine). Known library names that are not defined in the project
+  (`KNOWN_AUTH_INDICATORS`, e.g. `login_required` from `flask_login`) count as
+  protecting. Project-defined guards are judged by their bodies. Names imported
+  from a local module the engine could not analyze are `unknown`.
 - **Global auth**: a `@before_request` function protects only when it passes
   the guard soundness rules in Engine (deny on auth state, literal exemptions,
   reachable, unconditionally registered). Otherwise it is `unknown`.
@@ -97,26 +110,28 @@ ever treating it as a route.
 
 ## Django
 
-- **Two-pass resolution**: pass 1 walks every `urls.py`'s `path`/`re_path`/
-  `url` calls; pass 2 resolves each view reference to its real definition in
-  whatever file actually declares it (function, class-based view, or
-  `Class.as_view()`) -- mirrors Express's cross-file handler index, but for
-  routing-file-to-view-file specifically. `source_file`/`source_start_line`/
-  `source_end_line` point at the *view's* file, not `urls.py`.
-- **Auth**: decorator names, class base-class names (e.g.
-  `LoginRequiredMixin`), and a class-level `permission_classes = [...]`
-  assignment (adds the literal token `"permission_classes"`) all merge into
-  `auth_decorators`. `KNOWN_AUTH_INDICATORS = {login_required,
-  permission_required, staff_member_required, LoginRequiredMixin,
-  IsAuthenticated, permission_classes}`.
-- **Global auth**: `REST_FRAMEWORK["DEFAULT_PERMISSION_CLASSES"]` in any
-  `settings.py`, if not `AllowAny`.
-- **CONFIG-001 (debug mode)**: `DEBUG = True` in a file named `settings.py`.
-- **extra_param_names**: `request.GET/POST/data.get(...)` via `core/bodyscan.py`.
+- **Routes**: views are resolved through imports from `ROOT_URLCONF`
+  (`path`/`re_path`/`url`, `include(...)` with prefixes, and DRF routers), to
+  the module that really defines them (function, class-based view,
+  `Class.as_view()`, or a viewset action). `urls.py` files not reached from
+  `ROOT_URLCONF` are marked `unreached`. `source_file`/`source_start_line`
+  point at the *view's* file, not `urls.py`.
 - **Methods**: derived from the view (`require_http_methods`, `api_view`,
-  `http_method_names`, class-based handler methods); when they cannot be
-  derived the route lists all five verbs and is marked `methods_unknown`.
-  `urls.py` files not reached from `ROOT_URLCONF` are marked `unreached`.
+  `http_method_names`, class-based handler methods, router actions). When they
+  cannot be derived the route lists all five verbs and is marked
+  `methods_unknown`.
+- **Auth** (three-state, see Engine): decorators (`login_required`,
+  `permission_required`, project decorators judged by their bodies),
+  mixins, `method_decorator`, wrapping in `urls.py` (`login_required(view)`),
+  and DRF `permission_classes` (including `AllowAny` as explicit public).
+  Global sources are the `REST_FRAMEWORK["DEFAULT_PERMISSION_CLASSES"]` of
+  non-dev settings modules and auth middleware (such as
+  `LoginRequiredMiddleware`) listed in `MIDDLEWARE`; dev, test and CI settings
+  modules never count. A settings or middleware value that cannot be read
+  statically is `unknown`.
+- **CONFIG-001 (debug mode)**: `DEBUG = True` assigned in a file named
+  `settings.py`.
+- **extra_param_names**: `request.GET/POST/data.get(...)` via `core/bodyscan.py`.
 
 ## AWS Lambda (`aws_lambda`)
 
@@ -173,10 +188,6 @@ checked by `infra/terraform` (TF-LMB-xxx).
 - **No ownership-check tracing anywhere** (true for every language here) --
   IDOR-001 only flags an id-like param exists, never whether the handler/
   view actually checks the caller owns the referenced object.
-- **Django global auth is presence-only** (`DEFAULT_PERMISSION_CLASSES`) --
-  confirm the mechanism actually covers the *specific* route you're looking
-  at; none of these three do real path-matching simulation the way Spring's
-  matcher-chain resolution does (see `languages/java/README.md`).
 - **Flask/FastAPI**: no CSRF check, no SQL-injection check, no command/path/
   SSRF injection checks -- none of the dangerous-sink checks built for
   Spring this session exist yet for Python. If a Flask/FastAPI/Django app
