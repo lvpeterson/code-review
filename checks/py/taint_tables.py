@@ -484,11 +484,25 @@ def _lookup(q: str) -> list:
     return []
 
 
+_ASYNCPG_FETCH = frozenset({"fetch", "fetchrow", "fetchval"})
+_ASYNCPG_SPEC = _S("SQLI-001", "sql", (0, "query"), "LMB-004")
+
+
+def _chain_in(dotted: str, names: frozenset) -> bool:
+    """`dotted` or a strict prefix of it is in `names`: `self.client.app.users` -> `self.client`."""
+    if not dotted:
+        return False
+    parts = dotted.split(".")
+    return any(".".join(parts[:i]) in names for i in range(1, len(parts) + 1))
+
+
 def match_sinks(qualified: str, call: ast.Call, module_imports: frozenset = frozenset(),
-                nosql_recvs: frozenset = frozenset()) -> list:
+                nosql_recvs: frozenset = frozenset(), asyncpg_recvs: frozenset = frozenset()) -> list:
     """Every sink row that applies to this call (`*.extra` is both SQL and sort).
     `nosql_recvs`: dotted names the solver proved are Mongo collections (assigned from an attribute or
-    subscript of a db/client object); a query method on one is a confirmed PY-INJ-002 sink."""
+    subscript of a db/client object, or a pymongo/motor client); a query method on one, or on an attribute
+    chain below one (`self.client.app.users`), is a confirmed PY-INJ-002 sink.
+    `asyncpg_recvs`: dotted names the solver proved are asyncpg connections or pools."""
     out: list = []
     if (not qualified or "." not in qualified) and isinstance(call.func, ast.Attribute):
         qualified = "*." + call.func.attr  # receiver is not a name chain (conn.cursor().execute)
@@ -497,8 +511,11 @@ def match_sinks(qualified: str, call: ast.Call, module_imports: frozenset = froz
         if s is not None:
             out.append(s)
     if (nosql_recvs and isinstance(call.func, ast.Attribute) and call.func.attr in _NOSQL_OPS
-            and _dotted(call.func.value) in nosql_recvs):
+            and _chain_in(_dotted(call.func.value), nosql_recvs)):
         out = [x for x in out if x.kind != "nosql"] + [_NOSQL_BASE]
+    if (asyncpg_recvs and isinstance(call.func, ast.Attribute) and call.func.attr in _ASYNCPG_FETCH
+            and _dotted(call.func.value) in asyncpg_recvs and not any(x.kind == "sql" for x in out)):
+        out.append(_ASYNCPG_SPEC)
     return out
 
 
@@ -569,7 +586,7 @@ _UPSTREAM_CALLS = frozenset({"get", "post", "put", "patch", "delete", "head", "o
 # Constructors whose instances are outbound HTTP clients: only calls on a receiver built from one of
 # these (in the same function or module) count as upstream, never a name guess like `session`.
 HTTP_CLIENT_CTORS = frozenset({
-    "requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient",
+    "requests.Session", "requests.session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient",
     "aiohttp.ClientSession", "aiohttp.client.ClientSession", "urllib3.PoolManager", "urllib3.ProxyManager",
     "urllib3.HTTPConnectionPool", "urllib3.HTTPSConnectionPool",
 })

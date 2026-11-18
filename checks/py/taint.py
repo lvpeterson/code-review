@@ -744,6 +744,7 @@ class _Solver:
         self.resolver_names = self._resolver_only_names(self.fn if self.fn is not None else node)
         self.http_clients = self._find_http_clients()
         self.mongo_colls = self._find_mongo_colls()
+        self.asyncpg_recvs = self._find_asyncpg_recvs()
 
     def _qualify(self, name: str) -> str:
         return self.project.qualify(self.sym.module, name)
@@ -791,6 +792,11 @@ class _Solver:
                 if d:
                     out.add(d)
 
+        if n is self.fn:  # parameters annotated as an HTTP client (never another method's parameters)
+            a = n.args
+            for p in a.posonlyargs + a.args + a.kwonlyargs:
+                if p.annotation is not None and self._is_client_annotation(p.annotation):
+                    out.add(p.arg)
         for c in ast.walk(n) if descend else _shallow_walk(n):
             if isinstance(c, ast.Assign):
                 for t in c.targets:
@@ -803,25 +809,81 @@ class _Solver:
                         note(it.optional_vars, it.context_expr)
         return out
 
+    def _is_client_annotation(self, ann) -> bool:
+        """`httpx.Client`, `Optional[requests.Session]`, `'aiohttp.ClientSession'`, `httpx.Client | None`."""
+        if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+            try:
+                ann = ast.parse(ann.value.strip(), mode="eval").body
+            except SyntaxError:
+                return False
+        if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+            return self._is_client_annotation(ann.left) or self._is_client_annotation(ann.right)
+        if isinstance(ann, ast.Subscript):
+            base = _dotted(ann.value).rsplit(".", 1)[-1]
+            if base not in ("Optional", "Union", "Annotated"):
+                return False
+            sl = ann.slice
+            elts = sl.elts if isinstance(sl, ast.Tuple) else [sl]
+            if base == "Annotated":
+                elts = elts[:1]
+            return any(self._is_client_annotation(e) for e in elts)
+        d = _dotted(ann)
+        return bool(d) and self._qualify(d) in T.HTTP_CLIENT_CTORS
+
+    def _find_asyncpg_recvs(self) -> frozenset:
+        """Dotted names bound to an asyncpg connection or pool (`asyncpg.connect`, `asyncpg.create_pool`,
+        `<pool>.acquire()`), in this function, at module level, or (`self.x`) anywhere in the enclosing class."""
+        return self._scan_scopes("asyncpg", self._scan_asyncpg)
+
+    def _scan_asyncpg(self, n, descend) -> set:
+        out: set = set()
+        binds = []  # (target, value) pairs
+        for c in ast.walk(n) if descend else _shallow_walk(n):
+            if isinstance(c, ast.Assign):
+                binds.extend((t, c.value) for t in c.targets)
+            elif isinstance(c, ast.AnnAssign) and c.value is not None:
+                binds.append((c.target, c.value))
+            elif isinstance(c, (ast.With, ast.AsyncWith)):
+                binds.extend((it.optional_vars, it.context_expr) for it in c.items
+                             if it.optional_vars is not None)
+
+        def is_asyncpg(value) -> bool:
+            while isinstance(value, ast.Await):
+                value = value.value
+            if not isinstance(value, ast.Call):
+                return False
+            d = _dotted(value.func)
+            if not d:
+                return False
+            q = self._qualify(d)
+            if q.startswith("asyncpg.") and q.rsplit(".", 1)[-1] in ("connect", "create_pool"):
+                return True
+            return (isinstance(value.func, ast.Attribute) and value.func.attr == "acquire"
+                    and _dotted(value.func.value) in out)
+
+        changed = True
+        while changed:  # `cx = p.acquire()` may precede `p = create_pool()` across methods
+            changed = False
+            for t, value in binds:
+                d = _dotted(t)
+                if d and d not in out and is_asyncpg(value):
+                    out.add(d)
+                    if d.startswith(("self.", "cls.")):
+                        out.update(f"{r}.{d.split('.', 1)[1]}" for r in ("self", "cls"))
+                    changed = True
+        return out
+
     def _find_mongo_colls(self) -> frozenset:
         """Dotted names assigned from an attribute or subscript of a db/client object
         (`users = db.users`, `db['users']`, `client.app.users`): Mongo collections."""
         return self._scan_scopes("mongo", self._scan_mongo)
 
     def _scan_mongo(self, n, descend) -> set:
+        """Mongo objects: pymongo/motor clients, and anything assigned from an attribute, subscript or
+        `get_collection` of one (`self.db = MongoClient().app`, `self.users = self.db.users`). Dotted
+        targets work too (`self.client`), so a class or module attribute is seen from every method."""
         out: set = set()
         mongo_ctor = ("pymongo.", "motor.")
-        clients: set = set()
-
-        def root_of(e):
-            while True:
-                if isinstance(e, (ast.Attribute, ast.Subscript, ast.Await)):
-                    e = e.value
-                elif isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr in (
-                        "get_collection", "get_database"):
-                    e = e.func.value
-                else:
-                    return e
 
         def is_ctor(e) -> bool:
             if not isinstance(e, ast.Call):
@@ -829,24 +891,42 @@ class _Solver:
             d = _dotted(e.func)
             return bool(d) and self._qualify(d).startswith(mongo_ctor)
 
+        def is_mongo(e) -> bool:
+            while isinstance(e, ast.Await):
+                e = e.value
+            if is_ctor(e):
+                return True
+            d = _dotted(e)
+            if d and d in out:
+                return True
+            if isinstance(e, ast.Name):
+                return bool(T.MONGO_ROOT.search(e.id))
+            if isinstance(e, (ast.Attribute, ast.Subscript)):
+                return is_mongo(e.value)
+            if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr in (
+                    "get_collection", "get_database"):
+                return is_mongo(e.func.value)
+            return False
+
         assigns = []
         for c in ast.walk(n) if descend else _shallow_walk(n):
             if isinstance(c, ast.Assign):
                 assigns.append((c.targets, c.value))
             elif isinstance(c, ast.AnnAssign) and c.value is not None:
                 assigns.append(([c.target], c.value))
-        for targets, value in assigns:
-            if is_ctor(value):
-                clients.update(filter(None, (_dotted(t) for t in targets)))
-        for targets, value in assigns:
-            if is_ctor(value) or not isinstance(value, (ast.Attribute, ast.Subscript, ast.Call)):
-                continue
-            if isinstance(value, ast.Call) and not (isinstance(value.func, ast.Attribute)
-                                                    and value.func.attr == "get_collection"):
-                continue
-            r = root_of(value)
-            if is_ctor(r) or (isinstance(r, ast.Name) and (r.id in clients or T.MONGO_ROOT.search(r.id))):
-                out.update(filter(None, (_dotted(t) for t in targets)))
+        changed = True
+        while changed:  # an alias may be assigned in a method that precedes the client's
+            changed = False
+            for targets, value in assigns:
+                if not isinstance(value, (ast.Attribute, ast.Subscript, ast.Call, ast.Await)) or not is_mongo(value):
+                    continue
+                for t in targets:
+                    d = _dotted(t)
+                    if d and d not in out:
+                        out.add(d)
+                        if d.startswith(("self.", "cls.")):
+                            out.update(f"{r}.{d.split('.', 1)[1]}" for r in ("self", "cls"))
+                        changed = True
         return out
 
     # -- environment ------------------------------------------------------
@@ -1489,7 +1569,7 @@ class _Solver:
             return
         matcher = T.match_sinks_exact if exact else T.match_sinks
         for spec in (matcher(q, node, self.module_imports) if exact
-                     else matcher(q, node, self.module_imports, self.mongo_colls)):
+                     else matcher(q, node, self.module_imports, self.mongo_colls, self.asyncpg_recvs)):
             trig = self._triggers(node, spec, pos, kws, recv)
             raw = frozenset().union(*[t for _, t in trig]) if trig else NO_TAINT
             eff = effective_labels(raw, spec.kind)
