@@ -120,6 +120,31 @@ def _class_attr(project: PyProject, cls: Symbol, attr: str):
     return False, None
 
 
+_PLAIN_BASES = {
+    "object", "View", "APIView", "GenericAPIView", "ViewSet", "GenericViewSet", "ViewSetMixin",
+    "PermissionRequiredMixin", "UserPassesTestMixin", "AccessMixin",
+} | KNOWN_AUTH_INDICATORS
+
+
+def _fully_known(project: PyProject, cls: Symbol, extra: set) -> bool:
+    """True when every base of the class (transitively) is a project class or a
+    recognised framework base, so its method surface is fully derivable."""
+    known = _PLAIN_BASES | extra
+    for c in [cls, *class_bases(project, cls)]:
+        if not isinstance(c.node, ast.ClassDef):
+            return False
+        for b in c.node.bases:
+            n = dotted_name(b)
+            if not n:
+                return False
+            r = project.resolve(c.module, n)
+            if r is not None and r.kind == "class":
+                continue
+            if _last(n) not in known:
+                return False
+    return True
+
+
 def _auth_tokens(project: PyProject, sym: Symbol) -> list[str]:
     tokens: list[str] = []
 
@@ -149,24 +174,26 @@ def _auth_tokens(project: PyProject, sym: Symbol) -> list[str]:
     return tokens
 
 
-def _function_methods(project: PyProject, sym: Symbol) -> tuple[Optional[list[str]], Optional[bool]]:
-    """(methods or None when unknown, api surface True when @api_view)."""
+def _function_methods(project: PyProject, sym: Symbol):
+    """(methods or None when unknown, api surface True when @api_view, methods seen).
+    Only a bounding decorator bounds the methods; request.method comparisons are
+    recorded as "seen" but never narrow the verbs."""
     node = sym.node
     for d in parse_decorators(node):
         name = _last(project.qualify(sym.module, d.dotted))
         if name == "api_view":
             call = d.node if isinstance(d.node, ast.Call) else None
             if call is None or not (call.args or call.keywords):
-                return ["GET"], True
+                return ["GET"], True, []
             arg = d.args[0] if d.args else d.kwargs.get("http_method_names")
-            return _upper(arg), True
+            return _upper(arg), True, []
         if name == "require_http_methods":
             arg = d.args[0] if d.args else d.kwargs.get("request_method_list")
-            return _upper(arg), None
+            return _upper(arg), None, []
         if name in ("require_GET", "require_safe"):
-            return ["GET"], None
+            return ["GET"], None, []
         if name == "require_POST":
-            return ["POST"], None
+            return ["POST"], None, []
     found: set[str] = set()
     for cmp_ in ast.walk(node):
         if not (isinstance(cmp_, ast.Compare) and isinstance(cmp_.left, ast.Attribute)
@@ -178,10 +205,10 @@ def _function_methods(project: PyProject, sym: Symbol) -> tuple[Optional[list[st
             elif isinstance(op, ast.In) and isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
                 found.update(e.value.upper() for e in comp.elts
                              if isinstance(e, ast.Constant) and isinstance(e.value, str))
-    return (sorted(found) or None), None
+    return None, None, sorted(found)
 
 
-def _class_methods(project: PyProject, cls: Symbol) -> tuple[Optional[list[str]], Optional[bool]]:
+def _class_methods(project: PyProject, cls: Symbol):
     names = _ancestor_names(project, cls)
     methods = {m.upper() for m in _HANDLERS if find_method(project, cls, m) is not None}
     for n in names:
@@ -190,10 +217,19 @@ def _class_methods(project: PyProject, cls: Symbol) -> tuple[Optional[list[str]]
         methods.discard("HEAD")
     found, listed = _class_attr(project, cls, "http_method_names")
     allowed = _upper(listed) if found else None
+    drf = any(n.endswith("APIView") or n.endswith("ViewSet") for n in names)
+    surface = True if drf else None
+    if not _fully_known(project, cls, set(_GENERIC_METHODS)):
+        # An unrecognised base may add handlers: err high, record what is defined.
+        return (list(allowed) if allowed else None), surface, sorted(methods)
     if allowed is not None:
         methods = (methods & set(allowed)) if methods else set(allowed)
-    drf = any(n.endswith("APIView") or n.endswith("ViewSet") for n in names)
-    return (sorted(methods) or None), (True if drf else None)
+    return (sorted(methods) or None), surface, sorted(methods)
+
+
+def _cat(prefix: str, path: str) -> str:
+    """Join URL pieces; an unknown ("?") piece makes the whole path unknown."""
+    return "?" if "?" in (prefix, path) else prefix + path
 
 
 def _entry_parts(call: ast.Call):
@@ -206,7 +242,7 @@ def _entry_parts(call: ast.Call):
         return None
     path = literal(route)
     if not isinstance(path, str):
-        return None
+        return "?", view
     if _last(func) != "path":
         path = path[1:] if path.startswith("^") else path
         path = path[:-1] if path.endswith("$") else path
@@ -336,9 +372,9 @@ class _Walker:
         path, view = got
         if isinstance(view, ast.Call) and _last(dotted_name(view.func) or "") == "include":
             if view.args:
-                self.walk(mod, view.args[0], prefix + path)
+                self.walk(mod, view.args[0], _cat(prefix, path))
             return
-        self._emit_view(mod, call, prefix + path, view)
+        self._emit_view(mod, call, _cat(prefix, path), view)
 
     # -- views --------------------------------------------------------
 
@@ -368,15 +404,16 @@ class _Walker:
             sym = None
         methods: Optional[list[str]] = None
         surface: Optional[bool] = None
+        seen: list[str] = []
         if sym is not None:
             if sym.kind == "class":
-                methods, surface = _class_methods(project, sym)
+                methods, surface, seen = _class_methods(project, sym)
                 if as_view is not None and as_view.args and isinstance(as_view.args[0], ast.Dict):
                     mapped = _upper([literal(k) for k in as_view.args[0].keys if k is not None])
                     if mapped:
                         methods, surface = mapped, True
             else:
-                methods, surface = _function_methods(project, sym)
+                methods, surface, seen = _function_methods(project, sym)
             if surface is None:
                 surface = {"json": True, "html": False}.get(return_kind(project, sym))
             for t in _auth_tokens(project, sym):
@@ -385,16 +422,18 @@ class _Walker:
         handler = _describe_view(view)
         func = dotted_name(call.func) or "path"
         self._add(mod, call.lineno, path, handler, methods, surface, sym, tokens,
-                  f"{func}({path!r}, {handler})")
+                  f"{func}({path!r}, {handler})", seen)
 
     def _add(self, mod, line: int, path: str, handler: str, methods, surface,
-             sym: Optional[Symbol], tokens: list[str], snippet: str) -> None:
+             sym: Optional[Symbol], tokens: list[str], snippet: str, seen: Optional[list[str]] = None) -> None:
         meta: dict = {}
         unknown = not methods
         route = Route(path=path, methods=list(_FIVE) if unknown else list(methods), handler_name=handler,
                       file=mod.pf.rel, line=line, auth_decorators=list(tokens), raw_snippet=snippet, meta=meta)
         if unknown:
             meta["methods_unknown"] = True
+            if seen:
+                meta["methods_seen"] = sorted(seen)
         if surface is not None:
             meta["api_surface"] = surface
         if self.unreached:
@@ -439,7 +478,7 @@ class _Walker:
                 continue
             reg = literal(node.args[0])
             if not isinstance(reg, str):
-                continue
+                reg = "?"
             reg = reg[1:] if reg.startswith("^") else reg
             reg = reg[:-1] if reg.endswith("$") else reg
             vname = dotted_name(node.args[1]) or ""
@@ -465,10 +504,13 @@ class _Walker:
             tokens = _auth_tokens(project, cls)
         head = f"{prefix}{reg}/" if reg else prefix
         list_path = f"{prefix}{reg}{sl}" if reg else prefix
+        known = cls is not None and _fully_known(project, cls, set(_VIEWSET_CAPS))
         for kind, path in (("list", list_path), ("detail", f"{head}<{lookup}>{sl}")):
             methods = sorted(m for a, (k, m) in _ACTION_ROUTE.items() if k == kind and a in caps)
-            if cls is not None and not methods:
-                continue
+            if known and not methods:
+                continue  # fully resolved and exposes nothing here
+            if "?" in (prefix, reg):
+                path = "?"
             self._add(rmod, line, path, vname, methods or None, True, cls, tokens,
                       f"router.register({reg!r}, {vname})")
         if cls is None:
@@ -486,7 +528,7 @@ class _Walker:
                     url_path = d.kwargs.get("url_path")
                     url_path = url_path if isinstance(url_path, str) else st.name
                     mid = f"<{lookup}>/" if d.kwargs.get("detail") else ""
-                    path = f"{head}{mid}{url_path}{sl}"
+                    path = "?" if "?" in (prefix, reg) else f"{head}{mid}{url_path}{sl}"
                     msym = project.symbols(c.module).get(f"{c.qualname}.{st.name}")
                     atokens = list(tokens)
                     if (isinstance(d.node, ast.Call) and any(k.arg == "permission_classes" for k in d.node.keywords)

@@ -79,7 +79,8 @@ def test_router_urls_forms_and_function_view_derivation(tmp_path):
     assert ("items/<pk>/", ("DELETE",)) in rs
     assert ("x/", ("POST", "PUT")) in rs
     assert ("y/", ("GET",)) in rs
-    assert ("z/", ("POST",)) in rs
+    z = rs[("z/", tuple(["GET", "POST", "PUT", "PATCH", "DELETE"]))]
+    assert z.meta["methods_unknown"] is True and z.meta["methods_seen"] == ["POST"]
 
 def test_without_root_urlconf_included_urls_are_not_roots(tmp_path):
     clear_project_cache()
@@ -91,3 +92,52 @@ def test_without_root_urlconf_included_urls_are_not_roots(tmp_path):
     })
     paths = [r.path for r in DjangoAnalyzer(tmp_path).find_routes()]
     assert paths == ["a/v/"]
+
+FIVE = ("GET", "POST", "PUT", "PATCH", "DELETE")
+
+def test_non_literal_path_still_emitted_as_unknown(tmp_path):
+    rs = _routes(tmp_path, {
+        "proj/urls.py": "from django.urls import path\nfrom app import views\nP = 'x/'\n"
+                        "urlpatterns = [path(P + 'a', views.v)]\n",
+        "app/__init__.py": "", "app/views.py": "from django.views.decorators.http import require_POST\n@require_POST\ndef v(request): pass\n",
+    })
+    r = rs[("?", ("POST",))]
+    assert r.source_file.replace("\\", "/") == "app/views.py"
+
+def test_viewset_with_unresolved_base_is_emitted_unknown(tmp_path):
+    rs = _routes(tmp_path, {
+        "proj/urls.py": "from django.urls import path, include\nfrom rest_framework.routers import DefaultRouter\n"
+                        "from app.views import V\nrouter = DefaultRouter()\nrouter.register('v', V)\n"
+                        "urlpatterns = [path('', include(router.urls))]\n",
+        "app/__init__.py": "", "app/views.py": "from ext import BaseVS\nclass V(BaseVS):\n    pass\n",
+    })
+    assert rs[("v/", FIVE)].meta["methods_unknown"] is True
+    assert rs[("v/<pk>/", FIVE)].meta["methods_unknown"] is True
+
+def test_method_comparison_does_not_bound_function_view(tmp_path):
+    rs = _routes(tmp_path, {
+        "proj/urls.py": "from django.urls import path\nfrom app import views\nurlpatterns = [path('b/', views.b)]\n",
+        "app/__init__.py": "",
+        "app/views.py": "def b(request):\n    if request.method == 'GET':\n        return 1\n    do_write()\n",
+    })
+    r = rs[("b/", FIVE)]
+    assert r.meta["methods_unknown"] is True and r.meta["methods_seen"] == ["GET"]
+
+def test_class_view_with_external_base_is_unknown(tmp_path):
+    rs = _routes(tmp_path, {
+        "proj/urls.py": "from django.urls import path\nfrom app import views\nurlpatterns = [path('d/', views.D.as_view())]\n",
+        "app/__init__.py": "",
+        "app/views.py": "from ext import Base\nclass D(Base):\n    def get(self, r): pass\n",
+    })
+    r = rs[("d/", FIVE)]
+    assert r.meta["methods_unknown"] is True and r.meta["methods_seen"] == ["GET"]
+
+def test_urls_included_only_from_non_urls_module_is_a_root(tmp_path):
+    clear_project_cache()
+    make_tree(tmp_path, {
+        "app/__init__.py": "", "routing.py": "urlpatterns = [path('a/', include('app.urls'))]\n",
+        "app/urls.py": "from django.urls import path\nfrom . import views\nurlpatterns = [path('v/', views.v)]\n",
+        "app/views.py": "def v(request): pass\n",
+    })
+    paths = [r.path for r in DjangoAnalyzer(tmp_path).find_routes()]
+    assert paths == ["v/"]
