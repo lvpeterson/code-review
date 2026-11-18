@@ -424,3 +424,25 @@ def test_settings_item_stores_and_deletes_are_unknown(tmp_path):
     assert drf("REST_FRAMEWORK[key()] = 1\n") == "unknown"
     assert drf("del REST_FRAMEWORK['DEFAULT_RENDERER_CLASSES']\n") == "protected"
     assert drf("REST_FRAMEWORK['PAGE_SIZE'] = 10\n") == "protected"
+
+
+def test_r3_django_decorator_and_predicate_compositional_evidence(tmp_path):
+    def deco(body):
+        src = ("def d(view):\n    def w(request, *a, **k):\n" + body + "        return view(request, *a, **k)\n    return w\n"
+               "@d\ndef x(r): pass\n")
+        return _one(tmp_path, src)[0]
+    ok = "        if not request.user.is_authenticated:\n            raise PermissionDenied\n"
+    assert deco(ok) == "protected"
+    assert deco("        if not request.user.is_authenticated or request.GET.get('force'):\n            raise PermissionDenied\n") == "protected"
+    assert deco("        if request.GET.get('debug'):\n            return view(request, *a, **k)\n" + ok) == "unknown"
+    assert deco("        if not (request.user.is_authenticated or request.GET.get('x')):\n            raise PermissionDenied\n") == "unknown"
+    assert deco("        ok = request.user.is_authenticated or True\n        if not ok:\n            raise PermissionDenied\n") == "unknown"
+    assert deco("        if not request.user.is_authenticated and request.GET.get('k'):\n            raise PermissionDenied\n") == "unknown"
+
+    def perm(body):
+        return _one(tmp_path, "class P(BasePermission):\n    def has_permission(self, request, view):\n" + body +
+                    "class X(APIView):\n    permission_classes = [P]\n    def get(self, r): pass\n", cls=True)[0]
+    assert perm("        ok = request.user.is_authenticated or True\n        return ok\n") == "unknown"
+    assert perm("        ok = authenticate(username='a') or True\n        return ok\n") == "unknown"
+    assert perm("        ok = authenticate(username='a')\n        return ok\n") == "protected"
+    assert perm("        if request.GET.get('debug'):\n            return True\n        return request.user.is_authenticated\n") == "unknown"

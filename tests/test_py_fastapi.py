@@ -584,3 +584,26 @@ def test_round7_canonical_dependencies_stay_protected(tmp_path):
                               "def get_current(request):\n    return request.state.user\n"),
     }.items():
         assert _r2_dep(tmp_path, params, body, pre) == "protected", name
+
+
+def test_round8_compositional_evidence(tmp_path):
+    req = "request: Request"
+    hdr = "request: Request, k: str = Header(None)"
+    deny = "        raise HTTPException(status_code=401)\n"
+    unknown = {
+        "early allow arg": (req, "    if request.query_params.get('d'):\n        return 1\n    if not request.state.user:\n" + deny),
+        "header allow": (hdr, "    if k == 'internal':\n        return 1\n    if not request.state.user:\n" + deny),
+        "auth or hdr": (hdr, "    if not (request.state.user or k):\n" + deny),
+        "local or true": (req, "    ok = request.state.user or True\n    if not ok:\n" + deny),
+        "local ifexp": (req, "    ok = request.state.user if request.query_params.get('a') else True\n    if not ok:\n" + deny),
+        "local and arg": (req, "    ok = request.state.user and request.query_params.get('a')\n    if not ok:\n" + deny),
+        "and arg": (req, "    if not request.state.user and request.query_params.get('a'):\n" + deny),
+    }
+    for name, (params, body) in unknown.items():
+        assert _r2_dep(tmp_path, params, body) == "unknown", name
+    protected = {
+        "or force": (req, "    if not request.state.user or request.query_params.get('force'):\n" + deny),
+        "positive early return": (req, "    if request.state.user:\n        return request.state.user\n" + deny.replace("        ", "    ")),
+    }
+    for name, (params, body) in protected.items():
+        assert _r2_dep(tmp_path, params, body) == "protected", name

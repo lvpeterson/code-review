@@ -299,6 +299,16 @@ def _bindings(fn: ast.AST):
             yield n.name, None
 
 
+def _const_bypass(v: ast.AST) -> bool:
+    """`x or True`, `a if arg else True`: a constant branch/operand makes the value non-evidence."""
+    for n in ast.walk(v):
+        if isinstance(n, ast.BoolOp) and any(isinstance(x, ast.Constant) for x in n.values):
+            return True
+        if isinstance(n, ast.IfExp) and (isinstance(n.body, ast.Constant) or isinstance(n.orelse, ast.Constant)):
+            return True
+    return False
+
+
 def _server_vars(project, module: str, fn: ast.AST, prof: Profile) -> set:
     """Locals that hold server-side auth state. A name qualifies only when EVERY binding of it in the
     function is itself server evidence (`ok = request.user.is_authenticated; ok = True` does not)."""
@@ -309,7 +319,7 @@ def _server_vars(project, module: str, fn: ast.AST, prof: Profile) -> set:
     for _ in range(4):
         new: set = set()
         for name, values in grouped.items():
-            if all(v is not None and (prof.server_leaf(project, module, v, names) or any(
+            if all(v is not None and not _const_bypass(v) and (prof.server_leaf(project, module, v, names) or any(
                     isinstance(c, ast.Call) and verifier_call(project, module, c, prof) for c in ast.walk(v)))
                    for v in values):
                 new.add(name)
@@ -389,19 +399,23 @@ def hook_sound(project, module: str, sym: Symbol, positive_exits: set, prof: Pro
     tail = fn.body[-1] if getattr(fn, "body", None) else None
 
     denyish, swallows = _tools(project, sym, prof)
+    groups: list = []
 
     def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool, exit_ok: bool = False) -> bool:
         if denyish(n, in_handler):
             if bad or not all(_test_ok(project, module, c.test, auth_vars, prof) for c in conds):
                 return False
+            groups.append(list(conds))
         elif (isinstance(n, ast.Return) and n is not tail and id(n) not in positive_exits and not exit_ok
               and not any(denyish(c, in_handler) for c in ast.walk(n))):
             return False
         if isinstance(n, ast.If):
             body_ok = exit_ok or _auth_proceed(project, module, n.test, svars, prof)
             return (visit(n.test, conds, bad, in_handler, exit_ok)
-                    and all(visit(c, conds + [n], bad, in_handler, body_ok) for c in n.body)
-                    and all(visit(c, conds + [n], bad, in_handler, exit_ok) for c in n.orelse))
+                    and all(visit(c, conds + [SimpleNamespace(test=n.test, neg=False)], bad, in_handler, body_ok)
+                            for c in n.body)
+                    and all(visit(c, conds + [SimpleNamespace(test=n.test, neg=True)], bad, in_handler, exit_ok)
+                            for c in n.orelse))
         if isinstance(n, ast.Try):
             swallow = any(swallows(h) for h in n.handlers)
             return (all(visit(c, conds, bad or swallow, in_handler, exit_ok) for c in n.body)
@@ -411,14 +425,23 @@ def hook_sound(project, module: str, sym: Symbol, positive_exits: set, prof: Pro
             return (all(visit(i, conds, bad, in_handler, exit_ok) for i in n.items)
                     and all(visit(c, conds, True, in_handler, exit_ok) for c in n.body))
         if isinstance(n, ast.BoolOp):
-            return all(visit(v, conds + [SimpleNamespace(test=w) for w in n.values[:i]], bad, in_handler, exit_ok)
+            neg = isinstance(n.op, ast.Or)
+            return all(visit(v, conds + [SimpleNamespace(test=w, neg=neg) for w in n.values[:i]], bad, in_handler, exit_ok)
                        for i, v in enumerate(n.values))
         nb = bad or isinstance(n, (ast.While, ast.For, ast.AsyncFor, ast.FunctionDef, ast.AsyncFunctionDef,
                                    ast.Lambda, ast.IfExp))
         nh = in_handler or isinstance(n, ast.ExceptHandler)
         return all(visit(c, conds, nb, nh, exit_ok) for c in ast.iter_child_nodes(n))
 
-    return all(visit(st, [], False, False) for st in fn.body)
+    if not all(visit(st, [], False, False) for st in fn.body):
+        return False
+    # Compositional evidence (see `_Ev`): a deny must fire whenever the caller is anonymous (literal
+    # exemptions are accounted for separately), or the hook must call a verifier that raises.
+    ev = _Ev(project, sym, prof, _req_vars(fn, _request_params(fn)),
+             exempt=lambda t: _term(project, module, t, prof) is not None)
+    _evidence_vars(ev)
+    return (any(all(ev.cond_fires(c.test, c.neg) for c in g) for g in groups)
+            or _guard_gates(project, sym, prof, fn))
 
 
 def scan_exempt(project, module: str, sym: Symbol, prof: Profile) -> Exempt:
@@ -891,67 +914,290 @@ def _test_evidence(project, module: str, sym: Symbol, test: ast.AST, reqv: set, 
 _ENTRY = pyauth._CLASS_ENTRY_METHODS | frozenset({"__init__"})
 
 
-def _returns_evidence(project, callee: Symbol, prof: Profile, depth: int = 2, _seen: Optional[set] = None) -> bool:
-    """A resolved helper whose RETURN value is evidence (a server-side auth read, a verifier result,
-    a lookup fed one of its parameters). A bare read of auth state that is not returned is not."""
-    seen = _seen if _seen is not None else set()
-    if callee in seen or callee.kind not in ("function", "method"):
+_POS, _NEG = "pos", "neg"
+_WRAPPERS = frozenset({"bool"})
+
+
+def _flip(p: Optional[str]) -> Optional[str]:
+    return {_POS: _NEG, _NEG: _POS}.get(p)
+
+
+class _Ev:
+    """Compositional evidence model for resolved guards.
+
+    `pol(e)`: a PURE evidence expression has a polarity -- "pos" (truthy only for an authenticated
+    caller) or "neg" (truthy for an anonymous one); None when any part is a constant, a request value
+    without comparison evidence, a config/env read or a non-evidence call.
+    `fires(t)`: the test `t` is true whenever the caller is unauthenticated (a deny under it is sound).
+    `positive(t)`: `t` is false whenever the caller is unauthenticated (truthy implies authenticated)."""
+
+    def __init__(self, project, sym: Symbol, prof: Profile, reqv: set, names: Optional[dict] = None,
+                 exempt=None, depth: int = 2):
+        self.project, self.sym, self.prof, self.reqv = project, sym, prof, reqv
+        self.module = sym.module
+        self.names = names if names is not None else {}
+        self.exempt = exempt  # hooks: a recognized literal exemption term counts as firing
+        self.depth = depth
+
+    # -- atoms --
+
+    def _cmp(self, c: ast.Compare) -> Optional[str]:
+        project, module, prof = self.project, self.module, self.prof
+        if len(c.ops) == 1 and prof.server_leaf(project, module, c, set(self.names)):
+            return _POS if isinstance(c.ops[0], ast.In) else _NEG if isinstance(c.ops[0], ast.NotIn) else None
+        if len(c.ops) != 1:
+            return None
+        op, left, right = c.ops[0], c.left, c.comparators[0]
+        for e, other in ((left, right), (right, left)):
+            p = self.pol(e)
+            if p is not None and _presence_const(other):
+                if isinstance(op, (ast.Is, ast.Eq)):
+                    return _flip(p)
+                if isinstance(op, (ast.IsNot, ast.NotEq)):
+                    return p
+                return None
+        if _test_evidence(project, module, self.sym, c, self.reqv, self.names):
+            if isinstance(op, (ast.Eq, ast.Is, ast.In)):
+                return _POS
+            if isinstance(op, (ast.NotEq, ast.IsNot, ast.NotIn)):
+                return _NEG
+        return None
+
+    def atom(self, n: ast.AST) -> Optional[str]:
+        project, module, prof = self.project, self.module, self.prof
+        if isinstance(n, ast.Await):
+            return self.pol(n.value)
+        if isinstance(n, ast.Compare):
+            return self._cmp(n)
+        if isinstance(n, ast.Name):
+            return self.names.get(n.id)
+        if isinstance(n, ast.Attribute) and n.attr in _NEG_ATTRS and prof.auth_leaf(project, module, n.value):
+            return _NEG
+        if prof.server_leaf(project, module, n, set(self.names)) and not isinstance(n, ast.Name):
+            return _POS
+        if isinstance(n, (ast.Attribute, ast.Subscript)):
+            base = n.value
+            if self.pol(base) == _POS:
+                return _POS  # an element of verified/evidence data
+            return None
+        if isinstance(n, ast.Call):
+            if verifier_call(project, module, n, prof):
+                return None if pyauth._is_unverified(n) else _POS
+            if _leaf_of(n) in _WRAPPERS and n.args:
+                return self.pol(n.args[0])
+            if isinstance(n.func, ast.Attribute) and self.pol(n.func.value) == _POS:
+                return _POS
+            callee = resolve_call(project, self.sym, n)
+            if callee is not None:
+                if callee.kind in ("function", "method") and self.depth > 0 and _returns_evidence(
+                        project, callee, prof, self.depth - 1):
+                    return _POS
+                return None
+            if _lookup_call(project, self.sym, n, self.reqv):
+                return _POS
+            if _leaf_of(n) == "compare_digest" and _test_evidence(project, module, self.sym, n, self.reqv, self.names):
+                return _POS
+        return None
+
+    def pol(self, e: ast.AST) -> Optional[str]:
+        if isinstance(e, ast.BoolOp):
+            ps = {self.pol(v) for v in e.values}
+            return ps.pop() if len(ps) == 1 and None not in ps else None
+        if isinstance(e, ast.IfExp):
+            a, b = self.pol(e.body), self.pol(e.orelse)
+            return a if a is not None and a == b else None
+        if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
+            return _flip(self.pol(e.operand))
+        if isinstance(e, ast.Constant):
+            return None
+        return self.atom(e)
+
+    # -- conditions --
+
+    def fires(self, t: Optional[ast.AST]) -> bool:
+        if t is None:
+            return False
+        if self.exempt is not None and self.exempt(t):
+            return True
+        if isinstance(t, ast.BoolOp):
+            return (any(self.fires(v) for v in t.values) if isinstance(t.op, ast.Or)
+                    else all(self.fires(v) for v in t.values))
+        if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not):
+            return self.positive(t.operand)
+        if isinstance(t, ast.Constant):
+            return bool(t.value)
+        if isinstance(t, ast.IfExp):
+            return self.fires(t.body) and self.fires(t.orelse)
+        return self.atom(t) == _NEG
+
+    def positive(self, t: Optional[ast.AST]) -> bool:
+        if t is None:
+            return False
+        if isinstance(t, ast.BoolOp):
+            return (any(self.positive(v) for v in t.values) if isinstance(t.op, ast.And)
+                    else all(self.positive(v) for v in t.values))
+        if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not):
+            return self.fires(t.operand)
+        if isinstance(t, ast.Constant):
+            return not t.value
+        if isinstance(t, ast.IfExp):
+            return self.positive(t.body) and self.positive(t.orelse)
+        return self.atom(t) == _POS
+
+    def cond_fires(self, test: Optional[ast.AST], neg: bool) -> bool:
+        """The branch guarded by (`test`, negated?) is entered whenever the caller is anonymous."""
+        return self.positive(test) if neg else self.fires(test)
+
+    def cond_implies_auth(self, test: ast.AST, neg: bool) -> bool:
+        """Entering the branch proves the caller is authenticated."""
+        return self.fires(test) if neg else self.positive(test)
+
+
+def _returns_evidence(project, callee: Symbol, prof: Profile, depth: int = 2) -> bool:
+    """A helper whose RETURN values are all pure positive evidence (or falsy: None/False/bare) and
+    at least one of them is. A returned truthy constant, a request value, or a conditional bypass
+    (`if arg: return True`) disqualifies it; a bare read of auth state that is not returned does too."""
+    if callee.kind not in ("function", "method") or depth < 0:
         return False
-    seen.add(callee)
     fn = callee.node
     params = {a.arg for a in [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
               if a.arg not in ("self", "cls")}
     reqv = _req_vars(fn, params | _request_params(fn))
-    ev = _evidence_vars(project, callee, prof, reqv)
+    ev = _Ev(project, callee, prof, reqv, depth=depth)
+    ev.names = _evidence_vars(ev)
+    good = False
     for r in ast.walk(fn):
-        if not isinstance(r, ast.Return) or r.value is None:
+        if not isinstance(r, ast.Return):
             continue
-        for n in ast.walk(r.value):
-            if prof.server_leaf(project, callee.module, n, ev):
-                return True
-            if isinstance(n, ast.Call):
-                if verifier_call(project, callee.module, n, prof):
-                    return True
-                sub = resolve_call(project, callee, n) if depth > 0 else None
-                if sub is not None and _returns_evidence(project, sub, prof, depth - 1, seen):
-                    return True
-        if _test_evidence(project, callee.module, callee, r.value, reqv, ev):
-            return True
-    return False
+        v = r.value
+        if v is None or (isinstance(v, ast.Constant) and not v.value):
+            continue
+        if ev.pol(v) != _POS:
+            return False
+        good = True
+    return good
 
 
-def _evidence_vars(project, sym: Symbol, prof: Profile, reqv: set) -> set:
-    """Locals whose EVERY binding is evidence (see `guard_sound`); also the `.alias` markers."""
-    module = sym.module
+def _evidence_vars(ev: "_Ev") -> dict:
+    """name -> polarity for locals whose EVERY binding is pure evidence of that same polarity;
+    `.alias` markers (`user = request.user`) map to "alias"."""
+    prof = ev.prof
     grouped: dict = {}
-    for name, value in _bindings(sym.node):
+    for name, value in _bindings(ev.sym.node):
         grouped.setdefault(name, []).append(value)
-    names: set = set()
+    names: dict = {}
     for _ in range(4):
-        new: set = set()
+        ev.names = names
+        new: dict = {}
         for name, values in grouped.items():
-            if all(v is not None and _value_evidence(project, sym, prof, v, reqv, names) for v in values):
-                new.add(name)
-            elif prof.alias_leaf is not None and all(v is not None and prof.alias_leaf(v) for v in values):
-                new.add("." + name)
+            if any(v is None for v in values):
+                continue
+            pols = {ev.pol(v) for v in values}
+            if len(pols) == 1 and None not in pols:
+                new[name] = pols.pop()
+            elif prof.alias_leaf is not None and all(prof.alias_leaf(v) for v in values):
+                new["." + name] = "alias"
         if new == names:
             break
         names = new
+    ev.names = names
     return names
 
 
-def _value_evidence(project, sym: Symbol, prof: Profile, v: ast.AST, reqv: set, names: set) -> bool:
+def _core_fn(fn: ast.AST) -> ast.AST:
+    """The function holding the guard's decision: for a decorator, the returned inner wrapper."""
+    defs = {st.name: st for st in getattr(fn, "body", []) if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for st in getattr(fn, "body", []):
+        if isinstance(st, ast.Return) and isinstance(st.value, ast.Name) and st.value.id in defs:
+            return _core_fn(defs[st.value.id])
+    return fn
+
+
+def _guard_flow_ok(project, sym: Symbol, prof: Profile, ev: "_Ev", denyish, swallows, core: ast.AST) -> bool:
+    """No path reaches the protected code (a non-denying `return`) before a sound deny / verifier
+    gate unless an enclosing condition itself proves authentication."""
     module = sym.module
-    for n in ast.walk(v):
-        if prof.server_leaf(project, module, n, names):
-            return True
-        if isinstance(n, ast.Call):
-            if verifier_call(project, module, n, prof):
+
+    def gate_call(v: ast.AST) -> bool:
+        for n in ast.walk(v):
+            if isinstance(n, ast.Call):
+                if verifier_call(project, module, n, prof) and not pyauth._is_unverified(n):
+                    return True
+                callee = resolve_call(project, sym, n)
+                if (callee is not None and callee.kind in ("function", "method")
+                        and pyauth.deny_strength(project, callee, 2) == "strong"
+                        and guard_sound(project, callee, prof, 1)):
+                    return True
+        return False
+
+    def deny_stmt(st: ast.AST) -> bool:
+        if isinstance(st, ast.Return) and isinstance(st.value, (ast.Call, ast.Await)):
+            v = st.value.value if isinstance(st.value, ast.Await) else st.value
+            if isinstance(v, ast.Call) and denyish(v, False):
                 return True
-            callee = resolve_call(project, sym, n)
-            if callee is not None and _returns_evidence(project, callee, prof):
-                return True
-    return _test_evidence(project, module, sym, v, reqv, names)
+        if isinstance(st, (ast.Raise, ast.Return)):
+            return denyish(st, False)
+        return isinstance(st, ast.Expr) and isinstance(st.value, ast.Call) and denyish(st.value, False)
+
+    def ends_in_deny(body: list) -> bool:
+        return bool(body) and deny_stmt(body[-1])
+
+    def gates(stmts: list) -> bool:
+        return any(isinstance(st, (ast.Expr, ast.Assign, ast.AnnAssign)) and getattr(st, "value", None) is not None
+                   and gate_call(st.value) for st in stmts)
+
+    def walk(stmts: list, gated: bool) -> bool:
+        for st in stmts:
+            if isinstance(st, (ast.Raise, ast.Expr)) and deny_stmt(st):
+                gated = True  # an unconditional deny: whatever follows is unreachable
+            if isinstance(st, ast.Return):
+                if st.value is not None and gate_call(st.value):
+                    gated = True
+                if not deny_stmt(st) and not gated:
+                    return False
+            elif isinstance(st, ast.If):
+                if not (walk(st.body, gated or ev.cond_implies_auth(st.test, False))
+                        and walk(st.orelse, gated or ev.cond_implies_auth(st.test, True))):
+                    return False
+                if ends_in_deny(st.body) and ev.fires(st.test):
+                    gated = True
+                if st.orelse and ends_in_deny(st.orelse) and ev.positive(st.test):
+                    gated = True
+            elif isinstance(st, ast.Try):
+                parts = [st.body, st.orelse, st.finalbody, *[h.body for h in st.handlers]]
+                if not all(walk(b, gated) for b in parts):
+                    return False
+                if gates(st.body) and not any(swallows(h) for h in st.handlers) \
+                        and all(ends_in_deny(h.body) or any(isinstance(x, ast.Raise) for x in h.body)
+                                for h in st.handlers):
+                    gated = True
+            elif isinstance(st, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+                if not (walk(st.body, gated) and walk(getattr(st, "orelse", []), gated)):
+                    return False
+            elif isinstance(st, (ast.Expr, ast.Assign, ast.AnnAssign)):
+                if getattr(st, "value", None) is not None and gate_call(st.value):
+                    gated = True
+        return True
+
+    return walk(list(getattr(core, "body", [])), False)
+
+
+def _guard_gates(project, sym: Symbol, prof: Profile, core: ast.AST) -> bool:
+    """A top-level statement of the guard's core body verifies the caller (a verifier call, or a
+    callee with its own sound deny): it raises on failure, so presence checks around it are fine."""
+    module = sym.module
+    for st in getattr(core, "body", []):
+        if not isinstance(st, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Return, ast.Try)):
+            continue
+        for n in ast.walk(st):
+            if isinstance(n, ast.Call):
+                if verifier_call(project, module, n, prof) and not pyauth._is_unverified(n):
+                    return True
+                callee = resolve_call(project, sym, n)
+                if (callee is not None and callee.kind in ("function", "method")
+                        and pyauth.deny_strength(project, callee, 2) == "strong" and guard_sound(project, callee, prof, 1)):
+                    return True
+    return False
 
 
 def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Optional[set] = None) -> bool:
@@ -984,14 +1230,18 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
             if bad or any(_nonauth_test(project, module, c.test, prof, safe) for c in conds):
                 return False
             deny_nodes.extend(c.test for c in conds)
-            if conds:
-                groups.append([c.test for c in conds])
+            if in_handler and not conds:
+                groups.append([SimpleNamespace(test=None, neg=False)])  # runs only when something raised
+            else:
+                groups.append(list(conds))
             if isinstance(n, ast.Call):
                 deny_nodes.extend([*n.args, *(k.value for k in n.keywords)])
         if isinstance(n, ast.If):
+            body_c = conds + [SimpleNamespace(test=n.test, neg=False)]
+            else_c = conds + [SimpleNamespace(test=n.test, neg=True)]
             return (visit(n.test, conds, bad, in_handler)
-                    and all(visit(c, conds + [n], bad, in_handler) for c in n.body)
-                    and all(visit(c, conds + [n], bad, in_handler) for c in n.orelse))
+                    and all(visit(c, body_c, bad, in_handler) for c in n.body)
+                    and all(visit(c, else_c, bad, in_handler) for c in n.orelse))
         if isinstance(n, ast.Try):
             swallow = any(swallows(h) for h in n.handlers)
             return (all(visit(c, conds, bad or swallow, in_handler) for c in n.body)
@@ -1000,12 +1250,14 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
             return (all(visit(i, conds, bad, in_handler) for i in n.items)
                     and all(visit(c, conds, True, in_handler) for c in n.body))
         if isinstance(n, ast.BoolOp):
-            return all(visit(v, conds + [SimpleNamespace(test=w) for w in n.values[:i]], bad, in_handler)
+            # `a and deny()` runs the right side when a is truthy; `a or deny()` when it is falsy.
+            neg = isinstance(n.op, ast.Or)
+            return all(visit(v, conds + [SimpleNamespace(test=w, neg=neg) for w in n.values[:i]], bad, in_handler)
                        for i, v in enumerate(n.values))
         if isinstance(n, ast.IfExp):
             return (visit(n.test, conds, bad, in_handler)
-                    and visit(n.body, conds + [SimpleNamespace(test=n.test)], bad, in_handler)
-                    and visit(n.orelse, conds + [SimpleNamespace(test=n.test)], bad, in_handler))
+                    and visit(n.body, conds + [SimpleNamespace(test=n.test, neg=False)], bad, in_handler)
+                    and visit(n.orelse, conds + [SimpleNamespace(test=n.test, neg=True)], bad, in_handler))
         nh = in_handler or isinstance(n, ast.ExceptHandler)
         return all(visit(c, conds, bad, nh) for c in ast.iter_child_nodes(n))
 
@@ -1017,32 +1269,20 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
     if const_bound and any(isinstance(n, ast.Name) and n.id in const_bound
                            for t in deny_nodes for n in ast.walk(t)):
         return False
-    # Every conditional deny needs positive evidence. Presence of a header/cookie/query value (or of a
-    # parameter bound from one, or a scheme) is not authentication, and neither is a test of a local
-    # that is not evidence on ALL of its bindings. Evidence is: a server-side auth read, a verifier
-    # call, a lookup fed a request-derived value, a comparison of a request-derived value against a
-    # non-presence value, or a callee whose RETURN value is evidence. A verifier call elsewhere in the
-    # body (or a callee with its own sound deny) is a gate too: it raises on failure.
+    # Compositional evidence (see `_Ev`): at least one deny must fire whenever the caller is anonymous
+    # (every condition on its path is forced true by missing auth; presence of a request value,
+    # `auth and <arg>` and `X or True`-style conditions are not), or the guard must call a verifier
+    # that raises on failure; and no path may reach the protected code before that deny/gate unless
+    # an enclosing condition itself proves authentication.
     if groups:
-        ev = _evidence_vars(project, sym, prof, reqv)
-        gate_call = (any(isinstance(n, ast.Call) and verifier_call(project, module, n, prof) for n in ast.walk(fn))
-                     or any(c.kind in ("function", "method") and pyauth.deny_strength(project, c, 2) == "strong"
-                            and guard_sound(project, c, prof, depth - 1, set(seen))
-                            for c in callees(project, sym) if depth > 0))
-
-        def cond_evidence(t: ast.AST) -> bool:
-            for n in ast.walk(t):
-                if prof.server_leaf(project, module, n, ev):
-                    return True
-                if isinstance(n, ast.Call):
-                    if verifier_call(project, module, n, prof):
-                        return True
-                    callee = resolve_call(project, sym, n)
-                    if callee is not None and _returns_evidence(project, callee, prof):
-                        return True
-            return _test_evidence(project, module, sym, t, reqv, ev)
-
-        if not gate_call and not any(cond_evidence(t) for g in groups for t in g):
+        ev = _Ev(project, sym, prof, reqv)
+        _evidence_vars(ev)
+        core = _core_fn(fn)
+        flow_ok = _guard_flow_ok(project, sym, prof, ev, denyish, swallows, core)
+        if not flow_ok:
+            return False
+        sound_group = any(all(ev.cond_fires(c.test, c.neg) for c in g) for g in groups)
+        if not sound_group and not _guard_gates(project, sym, prof, core):
             return False
     if depth > 0:
         for callee in callees(project, sym):
@@ -1205,6 +1445,8 @@ def predicate_sound(project, module: str, node: ast.AST, prof: Profile, owner: O
 
     def walk(stmts: list, gated: bool) -> bool:
         for st in stmts:
+            if isinstance(st, (ast.Raise, ast.Expr)) and deny_stmt(st):
+                gated = True  # an unconditional deny: whatever follows is unreachable
             if isinstance(st, ast.Return):
                 if not ret_ok(st.value, gated):
                     return False

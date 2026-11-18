@@ -405,3 +405,60 @@ def test_r2_flask_canonical_decorators_stay_protected(tmp_path):
     helper = "def get_current():\n    return g.user\n"
     src = _r2_dec("        if not get_current():\n            abort(401)\n")
     assert _r2_state(tmp_path, helper + src) == "protected"
+
+
+_I = "        "
+_A = _I + "if not current_user.is_authenticated:\n" + _I + "    abort(401)\n"
+
+
+def test_r3_flask_compositional_evidence_must_be_unknown(tmp_path):
+    shapes = {
+        "early allow arg": _I + "if request.args.get('debug'):\n" + _I + "    return fn(*a, **k)\n" + _A,
+        "early allow header": _I + "if request.headers.get('X-Internal') == '1':\n" + _I + "    return fn(*a, **k)\n" + _A,
+        "early allow method": _I + "if request.method == 'OPTIONS':\n" + _I + "    return fn(*a, **k)\n" + _A,
+        "elif presence": _I + "if request.headers.get('X-Internal'):\n" + _I + "    pass\n" + _I +
+                         "elif not current_user.is_authenticated:\n" + _I + "    abort(401)\n",
+        "and with arg": _I + "if not current_user.is_authenticated and request.args.get('k'):\n" + _I + "    abort(401)\n",
+        "or True": _I + "if not (current_user.is_authenticated or True):\n" + _I + "    abort(401)\n",
+        "auth or header": _I + "if not (current_user.is_authenticated or request.headers.get('X')):\n" + _I + "    abort(401)\n",
+        "local or True": _I + "ok = current_user.is_authenticated or True\n" + _I + "if not ok:\n" + _I + "    abort(401)\n",
+        "local and arg": _I + "ok = current_user.is_authenticated and request.args.get('k')\n" + _I + "if not ok:\n" + _I + "    abort(401)\n",
+        "local or header": _I + "ok = current_user.is_authenticated or request.headers.get('X')\n" + _I + "if not ok:\n" + _I + "    abort(401)\n",
+        "ifexp": _I + "ok = current_user.is_authenticated if request.args.get('a') else True\n" + _I + "if not ok:\n" + _I + "    abort(401)\n",
+        "deny after return": _I + "return fn(*a, **k)\n" + _A,
+        "session and arg": _I + "if 'uid' not in session and not request.args.get('k'):\n" + _I + "    abort(401)\n",
+    }
+    for name, body in shapes.items():
+        assert _r2_state(tmp_path, _r2_dec(body)) == "unknown", name
+    helpers = {
+        "callee or True": "def helper():\n    return g.user or True\n",
+        "callee cond return": "def helper():\n    if request.args.get('d'):\n        return True\n    return g.user\n",
+        "callee rebound": "def helper():\n    u = g.user\n    u = True\n    return u\n",
+        "callee arg only": "def helper():\n    return request.args.get('t')\n",
+    }
+    for name, h in helpers.items():
+        src = _r2_dec(_I + "if not helper():\n" + _I + "    abort(401)\n")
+        assert _r2_state(tmp_path, h + src) == "unknown", name
+    src = _r2_dec(_I + "if request.args.get('d'):\n" + _I + "    return fn(*a, **k)\n" + _I + "if not helper():\n" + _I + "    abort(401)\n")
+    assert _r2_state(tmp_path, "def helper():\n    return g.user\n" + src) == "unknown"
+
+
+def test_r3_flask_compositional_evidence_stays_protected(tmp_path):
+    shapes = {
+        "or force": _I + "if not current_user.is_authenticated or request.args.get('force'):\n" + _I + "    abort(401)\n",
+        "positive early allow": _I + "if current_user.is_authenticated:\n" + _I + "    return fn(*a, **k)\n" + _I + "abort(401)\n",
+        "session early allow": _I + "if 'uid' in session:\n" + _I + "    return fn(*a, **k)\n" + _I + "abort(401)\n",
+        "presence then evidence": _I + "if not request.headers.get('K'):\n" + _I + "    abort(401)\n" + _A,
+        "two denies": _A + _I + "if request.args.get('x'):\n" + _I + "    abort(403)\n",
+    }
+    for name, body in shapes.items():
+        assert _r2_state(tmp_path, _r2_dec(body)) == "protected", name
+
+
+def test_r3_flask_hook_local_or_true_is_unknown(tmp_path):
+    def state(body):
+        rs, _ = _scan(tmp_path, "@app.before_request\ndef gate():\n    " + body + "@app.route('/x')\ndef x(): pass\n")
+        return rs["/x"].meta["auth_state"]
+    assert state("ok = g.user\n    if not ok:\n        abort(401)\n") == "protected"
+    assert state("ok = g.user or True\n    if not ok:\n        abort(401)\n") == "unknown"
+    assert state("if not (g.user or request.args.get('x')):\n        abort(401)\n") == "unknown"
