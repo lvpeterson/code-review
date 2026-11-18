@@ -72,3 +72,27 @@ def test_grape_after_validation_filter_runs_before_endpoint(tmp_path):
            "  get :a do\n    'a'\n  end\nend\n")
     _, r = grp(tmp_path / "b", {"api.rb": src})
     assert r["/a"].state != PROTECTED
+
+
+GRAPE_AUTH = ("class Api < Grape::API\n  helpers do\n    def authenticate\n      {call}\n    end\n  end\n"
+              "  after_validation do\n    authenticate\n  end\n  get :a do\n    'a'\n  end\nend\n")
+
+
+def test_warden_authenticate_with_computed_scope_not_protected(tmp_path):
+    # the scope's strategy list is not visible: it may end in an always-succeeding anonymous fallback
+    src = GRAPE_AUTH.format(call="warden.authenticate! scope: scope_name")
+    _, r = grp(tmp_path, {"api.rb": src})
+    assert r["/a"].state != PROTECTED
+
+
+def test_warden_authenticate_with_project_anonymous_strategy_not_protected(tmp_path):
+    strat = "class AnonymousFallback < ::Warden::Strategies::BasicAuth\n  def valid?\n    true\n  end\nend\n"
+    src = GRAPE_AUTH.format(call="warden.authenticate!(scope: :api)")
+    _, r = grp(tmp_path, {"api.rb": src, "lib/strategy.rb": strat})
+    assert r["/a"].state != PROTECTED
+
+
+def test_warden_authenticate_literal_scope_still_protected(tmp_path):
+    src = GRAPE_AUTH.format(call="warden.authenticate!(scope: :api)")
+    _, r = grp(tmp_path, {"api.rb": src})
+    assert r["/a"].state == PROTECTED

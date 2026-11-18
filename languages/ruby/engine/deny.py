@@ -75,6 +75,7 @@ _OR = {"or", "||"}
 _AUTH_GEMS = "devise|clearance|sorcery|authlogic|rodauth|warden"
 _GEMFILE_RE = re.compile(r"""^\s*gem\s*\(?\s*['"](?:%s)['"]""" % _AUTH_GEMS)
 _LOCK_SPEC_RE = re.compile(r"^\s+(?:%s)\s+\(" % _AUTH_GEMS)
+_ANON_STRATEGY_RE = re.compile(r"anonymous|guest|fallback|public", re.I)
 _PASSWORD_LOOKUPS = {"authenticate", "authenticate_by"}
 
 
@@ -143,6 +144,7 @@ class _Index:
         self.wild = False               # a non-literal redefinition exists somewhere
         self.ivar_assigns: dict[str, list[tuple[Expr | None, MethodIR]]] = {}
         self.identity_ivars: set[str] = set()   # ivars read/written by identity methods
+        self.anon_strategy = ""         # a project Warden strategy that looks like an anonymous fallback
 
 
 def _lit_name(e: Expr | None) -> str | None:
@@ -214,6 +216,18 @@ def _index(project: RubyProject) -> _Index:
                         idx.helper_names.add(e.name)
                     else:
                         idx.hard_tricky.add(e.name)
+    for cname in sorted(project.classes):
+        if _ANON_STRATEGY_RE.search(cname.rsplit("::", 1)[-1]) and any(
+                a.lstrip(":").startswith("Warden::Strategies") for a in project.ancestors(cname)):
+            idx.anon_strategy = cname
+            break
+    if not idx.anon_strategy:
+        for f in project.files.values():
+            for st in walk_stmts(list(f.top) + [x for c in f.classes for x in c.body]):
+                for e in stmt_exprs(st):
+                    r = e.receiver
+                    if e.kind == "call" and e.name == "add" and r is not None and r.kind == "const"                             and str(r.value).lstrip(":") == "Warden::Strategies" and e.args                             and _ANON_STRATEGY_RE.search(str(e.args[0].value or "")):
+                        idx.anon_strategy = str(e.args[0].value)
     for name, ms in idx.defs.items():
         if USER_VALUE_RE.match(name) or SIGNED_IN_PRED_RE.match(name):
             for m in ms:
@@ -497,11 +511,25 @@ class _Run:
         return (name in KNOWN_NON_DENYING or name.endswith("=") or name.endswith("?")
                 or name.endswith(NON_DENYING_SUFFIXES) or bool(USER_VALUE_RE.match(name)))
 
+    def _warden_problem(self, e: Expr) -> str | None:
+        """Why `warden.authenticate!` may succeed for an anonymous caller: a strategy that always
+        succeeds as a fallback (computed scope / strategy list, or one the project defines)."""
+        for a in list(e.args) + list(e.kwargs.values()):
+            if a.kind not in ("sym", "str", "true", "false", "nil"):
+                return "warden.authenticate! with a computed scope / strategy (an anonymous fallback strategy may apply)"
+        idx = _index(self.project)
+        if idx.anon_strategy:
+            return f"project defines a Warden strategy {idx.anon_strategy} that may authenticate anonymous callers"
+        return None
+
     def _receiver_effect(self, e: Expr) -> tuple[str, str, list[str]]:
         name = e.name
         rc = e.receiver
         if name == "authenticate!" and rc is not None and rc.kind == "call" and rc.name == "warden" \
                 and rc.receiver is None and not rc.args:
+            why = self._warden_problem(e)
+            if why:
+                return ("unknown", why, [])
             return ("deny", "warden.authenticate!", [])
         if name in DYNAMIC_DISPATCH:
             first = e.args[0] if e.args else None
