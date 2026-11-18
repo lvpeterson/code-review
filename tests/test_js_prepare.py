@@ -70,3 +70,22 @@ def test_get_model_is_cached_per_root(monkeypatch, express_app):
     assert project.get_model(express_app / ".") is m1
     project.reset_cache()
     assert project.get_model(express_app) is not m1
+
+
+def test_file_omitted_by_helper_is_lowered_and_noted(monkeypatch, tmp_path):
+    (tmp_path / "a.js").write_text("const x = 1;\n")
+    (tmp_path / "b.js").write_text("const y = 2;\n")
+    node = tmp_path / "fake-node"
+    monkeypatch.setattr(helper, "preflight", lambda target, allow: node)
+
+    def fake_run_ir(_node, request):
+        assert sorted(request["files"]) == ["a.js", "b.js"]
+        return {"schema": 1, "files": [{"path": "a.js"}], "failed": [], "not_done": [], "approx": False}
+
+    from checks.jsengine import ir as irmod
+    monkeypatch.setattr(helper, "run_ir", fake_run_ir)
+    monkeypatch.setattr(irmod, "load_response", lambda d: ({"a.js": irmod.FileIR(path="a.js")}, [], []))
+    model = project.prepare(tmp_path, False)
+    assert model.ir["b.js"].approx is True
+    assert any(n.startswith("b.js: TypeScript helper could not process this file (no result from helper)")
+               for n in model.notes)

@@ -374,9 +374,9 @@ def _build(root: Path, node: Path | None, strict: bool) -> ProjectModel:
     reasons = {f.get("file"): str(f.get("reason") or "unknown error") for f in failed}
     for rel in not_done:
         reasons.setdefault(rel, "over budget")
-    redo = [r for r in model.files if r in reasons and r not in files] + \
-           [r for r in reasons if r not in model.files and r not in files]
-    redo = list(dict.fromkeys(redo))
+    redo = [r for r in model.files if r not in files]
+    redo += [r for r in reasons if r not in model.files and r not in files and r not in redo]
+    reasons = {r: reasons.get(r, "no result from helper") for r in redo}
     if redo:
         model.ir.update(frontend_ts.lower_files(model, redo))
         for rel in sorted(redo):
