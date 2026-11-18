@@ -619,7 +619,8 @@ class _Functional:
             self._visit(obj, alts)
             inner = [a + (p,) for a in alts for _v, p in self._pred(args[0])]
             self._router_arg(args[1], inner, c)
-        elif name in _FN_JOIN and builder and len(args) == 1:
+        elif name in _FN_JOIN and builder and len(args) == 1 \
+                and not self._predicate_chain(obj):
             self._visit(obj, alts)
             self._router_arg(args[0], alts, c)
         else:
@@ -673,32 +674,73 @@ class _Functional:
             self._placeholder(e if isinstance(e, dict) and "line" in e else at, ref or _UNRESOLVED)
 
     @staticmethod
-    def _structural(e: dict) -> bool:
-        """The call chain builds a router function itself (route/nest/builder verbs)."""
-        while isinstance(e, dict) and e.get("k") == "call":
-            n = e.get("name")
-            args = e.get("args") or []
-            # `build()` only counts when the chain starts at the `route()` builder
-            if n in ("route", "andRoute", "nest", "andNest") or n in _FN_VERBS \
-                    or (n == "path" and len(args) == 2):
-                return True
-            e = e.get("obj")
-        return False
+    def _chain_root(e: dict) -> dict:
+        while isinstance(e.get("obj"), dict) and e["obj"].get("k") == "call":
+            e = e["obj"]
+        return e
+
+    @classmethod
+    def _structural(cls, e: dict) -> bool:
+        """The call chain starts at the router DSL itself: an unqualified or static-imported
+        `route`/`nest`/verb call, or one qualified by `RouterFunctions`/`RequestPredicates`.
+        A builder obtained from anywhere else is unknown."""
+        root = cls._chain_root(e)
+        if root.get("name") not in ("route", "nest") and root.get("name") not in _FN_VERBS:
+            return False
+        obj = root.get("obj")
+        return obj is None or (_dotted(obj) or "").endswith(("RouterFunctions", "RequestPredicates"))
+
+    @classmethod
+    def _predicate_chain(cls, e) -> bool:
+        """`GET("/a").and(...)`-style receiver: a request predicate, not a router function."""
+        if not isinstance(e, dict) or e.get("k") != "call":
+            return False
+        root = cls._chain_root(e)
+        obj = root.get("obj")
+        return ((root.get("name") in _FN_VERBS or root.get("name") in _FN_IGNORED
+                 or root.get("name") in ("path", "method"))
+                and (obj is None or _qualified_predicates(obj)))
 
     def _returns(self, body) -> None:
-        """A returned call that is neither a known helper nor a router expression is unknown."""
+        """A returned (or locally bound) router expression that is neither a known helper nor
+        the router DSL is unknown."""
+        locs: dict[str, dict] = {}
+        rets: list[dict] = []
         todo = [body]
         while todo:
             node = todo.pop()
             if isinstance(node, list):
                 todo.extend(node)
             elif isinstance(node, dict) and node.get("k") != "lambda":
-                e = node.get("e")
-                if node.get("k") == "return" and isinstance(e, dict) and e.get("k") == "call":
-                    if not self._hits(e) and not self._structural(e):
-                        self._placeholder(e, e.get("name") or _UNRESOLVED)
+                k = node.get("k")
+                if k == "return" and isinstance(node.get("e"), dict):
+                    rets.append(node["e"])
+                elif k == "local":
+                    locs[node["name"]] = node
                 else:
                     todo.extend(v for v in node.values() if isinstance(v, (dict, list)))
+        for loc in locs.values():
+            init = loc.get("init")
+            if _base_type(loc.get("type")) in ("RouterFunction", "var") \
+                    and isinstance(init, dict) and init.get("k") == "call":
+                self._check_returned(init, locs)
+        for e in rets:
+            self._check_returned(e, locs)
+
+    def _check_returned(self, e: dict, locs: dict) -> None:
+        k = e.get("k")
+        if k == "call":
+            if not self._hits(e) and not self._structural(e):
+                self._placeholder(e, e.get("name") or _UNRESOLVED)
+        elif k == "cond":
+            for branch in (e.get("a"), e.get("b")):
+                if isinstance(branch, dict):
+                    self._check_returned(branch, locs)
+        elif k == "name" and e.get("id") in locs:
+            return  # a local: its initializer was checked above
+        else:
+            ref = e.get("id") if k == "name" else e.get("name") if k == "field" else None
+            self._placeholder(e, ref or _UNRESOLVED)
 
     def _placeholder(self, at: dict, ref: str) -> None:
         line = at.get("line", self.m.line)

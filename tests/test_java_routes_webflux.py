@@ -245,3 +245,52 @@ class R {
 }
 ''')})
     assert sorted((r.path, r.meta["handler"][1]) for r in rs) == [("/x", "make"), ("<unresolved>", "api")]
+
+
+def test_builder_not_rooted_at_the_dsl_is_placeholder(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(H h, Ext ext) {
+    return nest(path("/a"), ext.route().build())
+        .andNest(path("/b"), ext.builder().GET("/x", h::go).build())
+        .andNest(path("/c"), RouterFunctions.route().GET("/ok", h::go).build());
+  }
+}
+''')})
+    got = _pairs(rs)
+    assert ("/c/ok", ("GET",)) in got
+    assert sum(r.path == "<unresolved>" and r.meta["methods_unresolved"] for r in rs) == 2
+
+
+def test_non_call_returns_get_placeholder(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  RouterFunction<ServerResponse> routes;
+  @Bean RouterFunction<ServerResponse> a() { return this.routes; }
+  @Bean RouterFunction<ServerResponse> b(H h, boolean f) {
+    return f ? route(GET("/t"), h::go) : routes;
+  }
+  @Bean RouterFunction<ServerResponse> c(H h) {
+    RouterFunction<ServerResponse> r = route(GET("/local"), h::go);
+    return r;
+  }
+  @Bean RouterFunction<ServerResponse> d(Ext ext) {
+    RouterFunction<ServerResponse> r = ext.routes();
+    return r;
+  }
+}
+''')})
+    assert sorted(r.path for r in rs) == ["/local", "/t", "<unresolved>", "<unresolved>", "<unresolved>"]
+
+
+def test_predicate_and_chain_is_not_a_router_argument(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(H h) {
+    RequestPredicate p = GET("/a").and(accept(MediaType.APPLICATION_JSON));
+    RequestPredicate q = RequestPredicates.path("/q").and(RequestPredicates.accept(MediaType.TEXT_PLAIN));
+    return route(GET("/x"), h::go);
+  }
+}
+''')})
+    assert _pairs(rs) == [("/x", ("GET",))]
