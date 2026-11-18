@@ -136,6 +136,7 @@ SQLT = "import sqlite3\nfrom sqlalchemy import text\ndb = sqlite3.connect('x')\n
     ("return redirect(url_for('home'))", ""),
     ("open(os.path.join(BASE, 'a.txt'))", "BASE = '/srv'\n"),
     ("open(os.path.abspath(os.path.dirname('/a/b')))", ""),
+    ("open(os.path.join(os.path.dirname(__file__), 'a.txt'))", ""),
     ("open(settings.DATA_DIR)", "from config import settings\n"),
     ("open(os.getenv('F'))", ""),
     ("open(app.config['UPLOAD'])", ""),

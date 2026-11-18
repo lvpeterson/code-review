@@ -415,6 +415,37 @@ def _shallow_walk(tree):
                 stack.append(c)
 
 
+_CONFIG_ROOTS = frozenset({"settings", "config", "conf", "cfg"})
+_CONST_CALLS = frozenset({
+    "sqlalchemy.text", "sqlalchemy.sql.text", "flask.url_for", "flask.helpers.url_for", "django.urls.reverse",
+    "django.urls.reverse_lazy", "django.shortcuts.reverse", "os.path.join", "os.path.dirname",
+    "os.path.abspath", "os.path.basename", "posixpath.join", "ntpath.join",
+})
+_ENV_CALLS = frozenset({"os.getenv", "os.environ.get"})
+_CONST_DUNDERS = frozenset({"__file__", "__name__", "__package__"})
+
+
+def _is_config_read(node, qualify, local_names: frozenset) -> bool:
+    """`settings.X`, `app.config[...]`, `os.environ[...]`, `os.getenv(...)`: operator-controlled
+    configuration, not request data (used only when no taint label reaches the sink)."""
+    if isinstance(node, ast.Subscript):
+        return _is_config_read(node.value, qualify, local_names) and isinstance(node.slice, ast.Constant)
+    if isinstance(node, ast.Attribute) or isinstance(node, ast.Name):
+        d = _dotted(node)
+        if not d:
+            return False
+        root, _, rest = d.partition(".")
+        if root in local_names:
+            return False
+        if qualify(d) == "os.environ":
+            return True
+        parts = d.split(".")
+        if parts[0] in _CONFIG_ROOTS:
+            return True
+        return len(parts) > 1 and "config" in parts[1:]
+    return False
+
+
 _PATH_CTORS = frozenset({"Path", "PurePath", "PurePosixPath", "PureWindowsPath"})
 
 
@@ -440,14 +471,28 @@ def _is_const(node, project: PyProject, module: str, local_consts: frozenset,
             return True
         if node.id in local_names:
             return False
+        if node.id in _CONST_DUNDERS:
+            return True
+        if _is_config_read(node, lambda d: project.qualify(module, d), local_names):
+            return True
         sym = project.resolve(module, node.id)
         if sym is None:
             return _module_name_const(project, module, node.id, seen)
         if sym.kind == "assign":
             return _module_name_const(project, sym.module, sym.qualname, seen)
         return False
+    if isinstance(node, (ast.Attribute, ast.Subscript)):
+        return _is_config_read(node, lambda d: project.qualify(module, d), local_names)
     if isinstance(node, ast.Call):
         f = node.func
+        fd = _dotted(f)
+        if fd and fd.split(".")[0] not in local_names:
+            fq = project.qualify(module, fd)
+            if fq in _CONST_CALLS or fq in _ENV_CALLS:
+                return all(rec(a) for a in node.args) and all(rec(k.value) for k in node.keywords)
+        if (isinstance(f, ast.Attribute) and f.attr == "get" and node.args
+                and _is_config_read(f.value, lambda d: project.qualify(module, d), local_names)):
+            return all(rec(a) for a in node.args)
         leaf = f.attr if isinstance(f, ast.Attribute) else (f.id if isinstance(f, ast.Name) else "")
         if leaf in _PATH_CTORS or (isinstance(f, ast.Attribute) and f.attr == "joinpath"):
             recv_ok = rec(f.value) if isinstance(f, ast.Attribute) and f.attr == "joinpath" else True
