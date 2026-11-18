@@ -118,7 +118,8 @@ def test_conditional_and_helper_use_is_unresolvable(tmp_path):
 def test_ant_semantics_and_ambiguity(tmp_path):
     sec, c = _one(tmp_path, 'http.authorizeHttpRequests(a -> a.requestMatchers("/u/{id}/x", "/f/*.css", "/v?/z")'
                   '.permitAll().requestMatchers("/orders/admin").hasRole("A").anyRequest().authenticated()); return http.build();')
-    assert S.select(sec, "/u/7/x/", "GET")[1].verdict == "permitAll"
+    assert S.select(sec, "/u/7/x", "GET")[1].verdict == "permitAll"
+    assert S.select(sec, "/u/7/x/", "GET")[2] is True  # a trailing slash is not the same path
     assert S.select(sec, "/f/a.css", "GET")[1].verdict == "permitAll"
     assert S.select(sec, "/f/d/a.css", "GET")[1].verdict == "authenticated"
     assert S.select(sec, "/v1/z", "GET")[1].verdict == "permitAll"
@@ -249,3 +250,14 @@ def test_unresolved_flags_name_only_the_unreadable_flag(tmp_path):
     both = {"src/main/java/com/x/C.java": src, "src/main/java/com/x/D.java": "package com.x; @EnableMethodSecurity(securedEnabled = true) class D {}"}
     ms = _sec(tmp_path / "b", both).method_security
     assert ms.unresolved_flags == set() and ms.secured and ms.resolved is True
+
+
+def test_trailing_slash_difference_is_ambiguous(tmp_path):
+    sec, _ = _one(tmp_path, 'http.authorizeHttpRequests(a -> a.requestMatchers("/admin/").denyAll()'
+                  '.requestMatchers("/open").permitAll().requestMatchers("/api/**").authenticated()'
+                  '.anyRequest().permitAll()); return http.build();')
+    assert S.select(sec, "/admin/", "GET")[1].verdict == "denyAll"
+    _, rule, amb = S.select(sec, "/admin", "GET")
+    assert amb is True and rule.verdict == "permitAll"  # not read as the denyAll rule
+    assert S.select(sec, "/open/", "GET")[2] is True
+    assert S.select(sec, "/api/x/", "GET") == (sec.chains[0], sec.chains[0].rules[2], False)

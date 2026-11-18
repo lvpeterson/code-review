@@ -162,7 +162,13 @@ def _ant(pattern: str, path: str) -> int:
         m = _seg_match(ps, segs[j])
         return _NO if m == _NO else min(m, go(i + 1, j + 1))
 
-    return go(0, 0)
+    result = go(0, 0)
+    open_ended = bool(pat) and (pat[-1] == "**" or pat[-1].startswith("{*"))
+    if result == _YES and not open_ended and (len(pattern) > 1 and pattern.endswith("/")) !=             (len(path) > 1 and path.endswith("/")):
+        # Spring does not treat `/a` and `/a/` as the same path: whether the matcher applies
+        # depends on the matcher type and mapping options, so it is not decided here.
+        return _MAYBE
+    return result
 
 
 def _regex(rx: str, path: str) -> int:

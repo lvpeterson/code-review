@@ -100,13 +100,13 @@ def test_denyall_without_jsr250_is_not_protected(tmp_path):
     assert rs["x"].meta["auth"]["state"] == "unprotected"
 
 
-def test_unresolved_expression_protected_but_permit_or_is_unknown(tmp_path):
+def test_unresolved_expression_and_permit_or_are_unknown(tmp_path):
     ctl = ('package com.x; @RestController class C {\n'
            '  @PreAuthorize(expr()) @GetMapping("/a") public String a() { return ""; }\n'
            '  @PreAuthorize("permitAll() or hasRole(\'A\')") @GetMapping("/b") public String b() { return ""; }\n'
            '  @PreAuthorize("permitAll()") @GetMapping("/c") public String c() { return ""; }\n}\n')
     rs, fs = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": ENABLE})
-    assert rs["a"].meta["auth"]["state"] == "protected"
+    assert rs["a"].meta["auth"]["state"] == "unknown"  # an unresolvable value could be permitAll()
     assert rs["b"].meta["auth"]["state"] == "unknown"
     assert rs["c"].meta["auth"]["state"] == "public"
 
@@ -367,7 +367,7 @@ def test_context_path_is_excluded_from_matcher_paths(tmp_path):
     assert rs["open"].meta["auth"]["state"] == "public"
 
 
-def test_servlet_path_stays_in_matcher_paths(tmp_path):
+def test_servlet_path_stays_in_matcher_paths_but_auth_is_unknown(tmp_path):
     rs, _ = _run(tmp_path, {
         "src/main/resources/application.properties":
             "server.servlet.context-path=/shop\nspring.mvc.servlet.path=/v1\n",
@@ -375,7 +375,9 @@ def test_servlet_path_stays_in_matcher_paths(tmp_path):
         "src/main/java/com/x/Sec.java": _CFG_CTX.replace("/api/", "/v1/")})
     assert rs["admin"].path == "/shop/v1/admin/x"
     assert rs["admin"].meta["security_path"] == "/v1/admin/x"
-    assert rs["admin"].meta["auth"]["state"] == "protected"
+    a = rs["admin"].meta["auth"]
+    assert a["state"] == "unknown"
+    assert a["reason"] == "servlet path set; matcher semantics depend on matcher type"
 
 
 def test_webflux_base_path_is_excluded_from_matcher_paths(tmp_path):
@@ -390,3 +392,13 @@ def test_webflux_base_path_is_excluded_from_matcher_paths(tmp_path):
     assert rs["admin"].meta["security_path"] == "/api/admin/x"
     assert rs["admin"].meta["auth"]["state"] == "protected"
     assert rs["open"].meta["auth"]["state"] == "public"
+
+
+def test_constant_outside_the_repository_is_unknown_not_protected(tmp_path):
+    ctl = ('package com.x; import ext.Consts; @RestController class C {\n'
+           '  @PreAuthorize(ext.Consts.EXPR) @GetMapping("/a") public String a() { return ""; }\n'
+           '  @PreAuthorize(Consts.EXPR) @GetMapping("/b") public String b() { return ""; }\n}\n')
+    rs, fs = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": ENABLE})
+    assert rs["a"].meta["auth"]["state"] == "unknown"
+    assert rs["b"].meta["auth"]["state"] == "unknown"
+    assert all(f.confidence == "REVIEW" for f in fs if f.check_id == "JAVA-AUTHZ-001")

@@ -72,8 +72,9 @@ def _expr_verdict(model, name: str, ann: Annotation, f: FileIR, t: TypeDecl | No
     expr = ann.args.get("value")
     values = model.index.string_values(expr, f, t, m) if expr is not None else None
     if values is None:
-        # Unresolvable value: the annotation counts as protective, never as permitAll.
-        return "protected"
+        # Unresolvable value (a constant outside the repository could be "permitAll()"):
+        # undecidable, never protective.
+        return "unknown"
     out = "protected"
     for v in values:
         v = v.strip()
@@ -328,9 +329,10 @@ def resolve(model, sec, route) -> AuthVerdict:
     unresolved_path = bool(route.meta.get("path_unresolved")) or route.path == "<unresolved>"
     if mstate == "protected":
         verdict = AuthVerdict("protected", msource)
-    elif route.meta.get("partial") or unresolved_path:
+    elif route.meta.get("partial") or unresolved_path or route.meta.get("servlet_path"):
         why = ("handler overlaps a syntax error" if route.meta.get("partial")
-               else "route path not resolvable")
+               else "route path not resolvable" if unresolved_path
+               else "servlet path set; matcher semantics depend on matcher type")
         # The ignoring verdict is still recorded when the path itself is usable.
         ignored = False if unresolved_path else _url_verdict(model, sec, route).ignored
         verdict = AuthVerdict("unknown", "", why, ignored)

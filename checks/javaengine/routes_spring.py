@@ -335,10 +335,12 @@ class _Discovery:
             mpaths = self._paths(h.mapping, h.map_owner, h.map_method)
             unresolved = class_paths is None or mpaths is None
             sec_paths: dict[str, str] = {}
+            servlet_path = False
             if unresolved:
                 paths = [_UNRESOLVED]
             else:
                 ctx, rest = self._prefix_parts(f.path, self._kind(f.path))
+                servlet_path = any(v.strip("/") for v in rest)
                 unresolved = self._has_placeholder(ctx + rest + class_paths + mpaths)
                 paths = list(dict.fromkeys(
                     join_path_segments(*ctx, *rest, cp, mp) for cp in class_paths for mp in mpaths))
@@ -390,6 +392,8 @@ class _Discovery:
                 )
                 if p in sec_paths:
                     route.meta["security_path"] = sec_paths[p]
+                if servlet_path:
+                    route.meta["servlet_path"] = True
                 if unresolved:
                     route.meta["path_unresolved"] = True
                 if verbs_unresolved:
@@ -508,6 +512,7 @@ class _Discovery:
         else:
             seg = None
         ctx, rest = self._prefix_parts(f.path, "spring")
+        servlet_path = any(v.strip("/") for v in rest)
         prefix = ctx + rest
         base = self.model.config_for(f.path).get("spring.data.rest.base-path")
         if base is not None:
@@ -528,6 +533,8 @@ class _Discovery:
                       "partial": self._header_partial(t), "produces": [], "consumes": []})
             if seg is not None:
                 route.meta["security_path"] = join_path_segments(*rest, seg + suffix)
+            if servlet_path:
+                route.meta["servlet_path"] = True
             if unresolved:
                 route.meta["path_unresolved"] = True
             out.append(route)
