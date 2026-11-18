@@ -363,6 +363,9 @@ def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
         return _Cls("protective", f"{where} {delegated}", files=files)
     if hits:
         line, what = min(hits)
+        if not hinted:
+            return _Cls("unknown", f"{where} denies with {what} (line {line}) but is not named like "
+                                   f"auth; verify it enforces authentication", files=files)
         return _Cls("protective", f"{where} denies requests ({what}, line {line})", files=files)
     if weak:
         return _Cls("unknown", f"{where} {weak}", files=files)

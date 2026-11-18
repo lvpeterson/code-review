@@ -198,7 +198,7 @@ _EXPRESS_PROBES = {
     "optional_passport": ("const passport=require('passport');\nfunction optionalAuth(req,res,next){ "
                           "passport.authenticate('jwt',{session:false},(e,u)=>{req.user=u; next()})(req,res,next) }\n"
                           "app.use(optionalAuth);\napp.get('/a',h);\n", {"unknown"}),
-    "dead_delegate": ("function deny(res){ res.status(403).end() }\nfunction mw(req,res,next){ if (false) deny(res); next() }\n"
+    "dead_delegate": ("function denyAuth(res){ res.status(403).end() }\nfunction mw(req,res,next){ if (false) denyAuth(res); next() }\n"
                       "app.use(mw);\napp.get('/a',h);\n", {"unprotected"}),
     "optional_express_jwt": ("const {expressjwt}=require('express-jwt');\n"
                              "app.use(expressjwt({secret:'s',algorithms:['HS256'],credentialsRequired:false}));\n"
@@ -266,3 +266,27 @@ def test_finding_is_review_when_a_considered_file_is_approximate(tmp_path, js_mo
     model.cache.clear()
     findings = rules_auth.check(model, routes, events)
     assert [f.confidence for f in findings] == ["REVIEW"]
+
+
+# -- fix round 2: a deny in a middleware not named like auth is not proof -------------
+
+def test_unhinted_denying_middleware_is_unknown(tmp_path, js_mode):
+    cases = {
+        "rate": "function rateLimit(req,res,next){ if(tooMany(req)) return res.status(403).end(); next() }\n",
+        "cors": "function corsPreflight(req,res,next){ if (req.method==='OPTIONS') return res.status(403).end(); next() }\n",
+        "throws": "function ipFilter(req,res,next){ if(bad(req)) throw new Forbidden('no'); next() }\n",
+    }
+    for name, fn in cases.items():
+        root = tmp_path / name
+        root.mkdir()
+        project.reset_cache()
+        mw = fn.split("function ")[1].split("(")[0]
+        auths, findings, _ = _run(root, {"app.js": _EXP + _H + fn + f"app.use({mw});\napp.get('/a', h);\n"})
+        assert auths["/a"]["state"] == "unknown", name
+        assert "not named like auth" in " ".join(auths["/a"]["reasons"]), name
+        assert any(f.check_id == "JS-AUTHZ-001" and f.confidence == "REVIEW" for f in findings), name
+
+
+def test_hinted_denying_middleware_stays_protective(tmp_path, js_mode):
+    assert _states(tmp_path, {"app.js": _EXP + _H + _AF + "app.use(requireAuth);\napp.get('/a', h);\n"}) == {
+        "/a": "protected"}
