@@ -37,6 +37,14 @@ def discover(model) -> list[Route]:
     return cached
 
 
+def discover_functional(model) -> list[Route]:
+    """WebFlux functional routes: `RouterFunction` beans built with `route`/`andRoute`/builder."""
+    cached = model.cache.get("routes_functional")
+    if cached is None:
+        cached = model.cache["routes_functional"] = _Functional(model).run()
+    return cached
+
+
 # -- small helpers -----------------------------------------------------------
 
 def _short(name: str) -> str:
@@ -510,3 +518,154 @@ class _Discovery:
                 route.meta["path_unresolved"] = True
             out.append(route)
         return out
+
+
+# -- WebFlux functional routes -------------------------------------------------
+
+_FN_VERBS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"}
+_FN_IGNORED = {"accept", "contentType", "headers", "queryParam", "param", "pathExtension",
+               "all", "negate"}
+
+
+class _Functional:
+    """Walks the body of every method returning `RouterFunction<...>` once, tracking the
+    accumulated `path`/`nest` prefix, and emits one route per registered handler."""
+
+    def __init__(self, model) -> None:
+        self.model = model
+        self.index = model.index
+        self.helper = _Discovery(model)
+        self.out: list[Route] = []
+
+    def run(self) -> list[Route]:
+        for f in self.model.files:
+            for t in iter_types(f):
+                for m in t.methods:
+                    if (not m.synthetic and not m.is_constructor and m.body is not None
+                            and _base_type(m.return_type) == "RouterFunction"):
+                        self._method(f, t, m)
+        return self.out
+
+    def _method(self, f: FileIR, t: TypeDecl, m: Method) -> None:
+        self.f, self.t, self.m = f, t, m
+        self.cfg_prefix = self.helper._prefix(f.path, "webflux")
+        self._visit(m.body, [()])
+
+    # -- walking -----------------------------------------------------------
+
+    def _visit(self, node, alts: list[tuple]) -> None:
+        if isinstance(node, list):
+            for x in node:
+                self._visit(x, alts)
+        elif isinstance(node, dict):
+            k = node.get("k")
+            if k == "call":
+                self._call(node, alts)
+            elif k == "lambda":
+                self._visit(node.get("body"), alts)
+            else:
+                for v in node.values():
+                    if isinstance(v, (dict, list)):
+                        self._visit(v, alts)
+
+    def _call(self, c: dict, alts: list[tuple]) -> None:
+        name, obj, args = c.get("name"), c.get("obj"), c.get("args") or []
+        builder = obj is not None and not (_dotted(obj) or "").endswith("RequestPredicates")
+        if name in _FN_VERBS and builder and args:
+            self._visit(obj, alts)
+            pred = args[0] if len(args) > 1 else None
+            self._register(alts, pred, args[-1], name)
+        elif name in ("route", "andRoute") and len(args) == 2:
+            self._visit(obj, alts)
+            self._register(alts, args[0], args[1], None)
+        elif name in ("nest", "andNest", "path") and len(args) == 2 and (name != "path" or builder):
+            self._visit(obj, alts)
+            inner = [a + (p,) for a in alts for _v, p in self._pred(args[0])]
+            self._visit(args[1], inner)
+        else:
+            self._visit(obj, alts)
+            self._visit(args, alts)
+
+    # -- predicates --------------------------------------------------------
+
+    def _paths(self, e) -> list[str | None]:
+        got = self.index.string_values(e, self.f, self.t, self.m) if isinstance(e, dict) else None
+        return list(dict.fromkeys(got)) if got else [None]
+
+    def _pred(self, e) -> list[tuple[str | None, str | None]]:
+        """Alternatives (verb or None, path or None when unresolved; "" = no path constraint)."""
+        if not isinstance(e, dict) or e.get("k") != "call":
+            return [(None, p) for p in self._paths(e)]
+        name, obj, args = e.get("name"), e.get("obj"), e.get("args") or []
+        if name in _FN_VERBS:
+            return [(name, p) for p in (self._paths(args[0]) if args else [""])]
+        if name == "path":
+            return [(None, p) for p in (self._paths(args[0]) if args else [None])]
+        if name == "method":
+            verbs = [_short(d).upper() for d in (_dotted(a) for a in args) if d]
+            return [(v if v in _KNOWN_VERBS else None, "") for v in verbs] or [(None, "")]
+        if name in ("and", "or") and obj is not None and len(args) == 1:
+            left, right = self._pred(obj), self._pred(args[0])
+            if name == "or":
+                return left + right
+            return [(a[0] or b[0], b[1] if a[1] == "" else a[1]) for a in left for b in right]
+        if name in _FN_IGNORED:
+            return self._pred(obj) if obj is not None else [(None, "")]
+        return [(None, None)]
+
+    # -- registration --------------------------------------------------------
+
+    def _handler(self, e):
+        """(owner, method) the handler expression names, or None."""
+        if not isinstance(e, dict):
+            return None
+        if e.get("k") == "lambda":
+            m = next((x for x in self.t.methods if x.name == e.get("method")), None)
+            return (self.t, m) if m is not None else None
+        if e.get("k") != "mref":
+            return None
+        obj = e.get("obj") or ({"k": "name", "id": e["type"]} if e.get("type") else None)
+        if obj is None:
+            return None
+        for n in (1, 0, 2):
+            call = {"k": "call", "obj": obj, "name": e["name"], "args": [{"k": "unknown"}] * n}
+            hit = self.index.resolve_call(self.f, self.t, self.m, call)
+            if hit:
+                return hit[0]
+        return None
+
+    def _register(self, alts: list[tuple], pred, handler, verb: str | None) -> None:
+        got = self._handler(handler)
+        hline = handler.get("line", self.m.line) if isinstance(handler, dict) else self.m.line
+        if got is not None:
+            owner, hm = got
+            file, line = self.index.file_of(owner).path, hm.line
+            start, end = min(hm.start_line, hm.line), hm.end_line
+            name = hm.name
+            meta_handler = (owner.qualified, hm.name, len(hm.params))
+            partial = self.m.partial or hm.partial
+        else:
+            file, line, start, end = self.f.path, hline, hline, hline
+            name = handler["name"] if isinstance(handler, dict) and handler.get("k") == "mref" \
+                else self.m.name
+            meta_handler = None
+            partial = self.m.partial
+        preds = self._pred(pred) if pred is not None else [(None, "")]
+        for a in alts:
+            for pverb, p in preds:
+                v = verb or pverb
+                if p is None or None in a:
+                    path, unresolved = _UNRESOLVED, True
+                else:
+                    segs = [*self.cfg_prefix, *a, p]
+                    unresolved = any("${" in x for x in segs)
+                    path = join_path_segments(*segs)
+                route = Route(
+                    path=path, methods=[v] if v else list(_HTTP), handler_name=name,
+                    file=file, line=line, raw_snippet=f"{v or 'route'}(...) {name}",
+                    source_start_line=start, source_end_line=end,
+                    meta={"kind": "webflux", "api_surface": True, "handler": meta_handler,
+                          "partial": bool(partial), "produces": [], "consumes": []})
+                if unresolved:
+                    route.meta["path_unresolved"] = True
+                self.out.append(route)
