@@ -504,3 +504,18 @@ def test_round4_must_stay_protected(tmp_path):
         rs, _ = _scan(tmp_path, "from fastapi import Header, Request\n" + src + "app = FastAPI()\n"
                       "@app.get('/x')\ndef x(u=Depends(g)): pass\n")
         assert rs[("/x", "GET")].meta["auth_state"] == "protected", name
+
+
+# -- fix round 5: unresolved bare-name lookups ------------------------------------------
+
+def test_round5_bare_name_lookups(tmp_path):
+    for name, (params, cond) in {
+        "check_format": ("k: str = Header(None)", "if not check_format(k):"),
+        "validate_key": ("k: str = Header(None)", "if not validate_key(k):"),
+        "check_scheme": ("request: Request", "if not check_scheme(request):"),
+    }.items():
+        rs, _ = _scan(tmp_path, "from fastapi import Header, Request\n" + _G % (params, cond))
+        assert rs[("/x", "GET")].meta["auth_state"] == "unknown", name
+    for name in ("get_user", "find_api_key", "fetch_token"):
+        rs, _ = _scan(tmp_path, "from fastapi import Header\n" + _G % ("k: str = Header(None)", f"if not {name}(k):"))
+        assert rs[("/x", "GET")].meta["auth_state"] == "protected", name
