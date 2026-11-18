@@ -3,6 +3,8 @@
 later plans add theirs."""
 from __future__ import annotations
 
+import re
+
 # Devise module -> (verb, path_suffix, controller_suffix, action). A path
 # suffix of "" is the Devise scope root (`/users`). Routes follow Devise's
 # `devise_for` expansion with default path names; `sign_out` is DELETE (the
@@ -63,3 +65,77 @@ KNOWN_MOUNTED_APPS: dict[str, dict] = {
     "MissionControl::Jobs::Engine": {"admin": True, "dev_only": False},
     "Coverband::Reporters::Web": {"admin": True, "dev_only": False},
 }
+
+
+# -- Authentication / authorization tables (deny classifier) ----------------
+# A receiver-less call to one of these is treated as a deny statement, unless
+# the project defines a method of that name (the project definition is then
+# classified from its body instead, so a no-op override is never trusted).
+KNOWN_AUTHENTICATORS: set[str] = {
+    "authenticate_user!",
+    "authenticate!",
+    "http_basic_authenticate_with",
+    "authenticate_or_request_with_http_basic",
+    "authenticate_or_request_with_http_token",
+    "authenticate_or_request_with_http_digest",
+    "doorkeeper_authorize!",
+    "require_authentication",
+    "require_login",
+    "login_required",
+}
+# Devise's per-scope helpers: authenticate_admin!, authenticate_api_user!, ...
+AUTHENTICATE_SCOPE_RE = re.compile(r"^authenticate_[a-z_]+!$")
+
+# Authorization helpers: they may deny but do not establish authentication, so
+# a call to one is never a deny statement (it makes a verdict unknown).
+KNOWN_AUTHORIZERS: set[str] = {
+    "authorize",
+    "authorize!",
+    "policy_scope",
+    "authorized_scope",
+    "load_and_authorize_resource",
+    "authorize_resource",
+}
+
+# Rack middleware that rejects unauthenticated requests. OmniAuth::Builder is
+# deliberately absent: it starts login flows, it does not deny.
+KNOWN_AUTH_MIDDLEWARE: set[str] = {
+    "Rack::Auth::Basic",
+    "Rack::Auth::Digest::MD5",
+    "Warden::Manager",
+    "Rack::JWT::Auth",
+}
+
+DENY_STATUSES = {401, 403, "unauthorized", "forbidden"}
+
+# Receiver-less call names that are not treated as possibly denying when they
+# do not resolve to a project method (and are not deny forms: `render` and
+# `head` with a deny status are handled before this table).
+KNOWN_NON_DENYING: set[str] = {
+    "puts", "print", "p", "pp", "logger", "sleep", "require", "require_relative",
+    "params", "session", "cookies", "request", "response", "flash", "headers",
+    "env", "settings", "helpers", "warden",
+    "t", "translate", "l", "localize", "format", "sprintf",
+    "render", "head", "respond_to", "respond_with", "status", "body",
+    "content_type", "cache_control", "etag", "last_modified", "expires_in",
+    "expires_now", "send_data", "send_file", "attachment", "mime_type",
+    "set_cookie", "delete_cookie", "url_for", "link_to",
+    "yield", "block_given?", "lambda", "proc", "loop", "binding", "rand",
+    "Integer", "Float", "String", "Array", "Hash", "Rational",
+    "instance_variable_get", "instance_variable_set",
+}
+# Name shapes that are also non-denying: setters (`x=`), route helpers.
+NON_DENYING_SUFFIXES = ("_path", "_url")
+
+# Calls that dispatch on a computed name; a non-literal name is unknown.
+DYNAMIC_DISPATCH = {"send", "public_send", "__send__", "eval", "instance_eval",
+                    "class_eval", "module_eval", "instance_exec", "class_exec"}
+
+# Names that denote "the signed-in identity" (value tests) and boolean
+# "is signed in" predicates. `current_tenant` / `current_page?` and friends are
+# deliberately not identity tests.
+USER_VALUE_RE = re.compile(
+    r"^current_(?:[a-z_]+_)?(?:user|admin|administrator|account|member|customer|client|"
+    r"employee|staff|person|profile|student|teacher|owner|operator|principal|identity)$")
+SIGNED_IN_PRED_RE = re.compile(r"^(?:[a-z_]+_)?(?:signed_in|logged_in|authenticated)\?$")
+SESSION_USER_KEY_RE = re.compile(r"user|uid|login|auth", re.IGNORECASE)

@@ -1,0 +1,434 @@
+"""Classify Ruby methods and blocks by whether they deny unauthenticated
+requests.
+
+Verdicts:
+  DENIES   every execution path taken when the user is ABSENT reaches a deny
+           statement before the method completes or exits.
+  NEVER    no deny statement and no call that could deny occurs anywhere.
+  UNKNOWN  anything else (conditional deny, partial source, unresolved call
+           that could deny, dynamic dispatch, recursion cap ...).
+
+Soundness rules (a wrong DENIES is a false "safe"):
+  * Path analysis, not pattern matching. Each statement yields the set of
+    outcomes {deny, through, exit} possible on an absent-user path; the method
+    DENIES only when the outcome set of the whole body is exactly {deny}.
+  * An `if` whose condition is a recognised absence/presence test only
+    contributes the outcomes of the branch taken when the user is absent
+    (so `return if current_user` followed by a deny is DENIES). Any other
+    condition contributes both branches.
+  * `begin` with `rescue`/`else`, loops, blocks, ternaries and `&&`/`||`
+    conditions are opaque: a deny inside them is never unconditional.
+  * Anything that may leave the method early (`return`, `next`, `break`,
+    anywhere in a statement, blocks included) adds the `exit` outcome.
+  * A call to a name the project defines is classified from the project's
+    body, even for known authenticator names (a no-op override is not
+    trusted). Recursion is capped at depth 4.
+
+Reasons are strings "<file>:<line> <construct>".
+"""
+from __future__ import annotations
+
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
+from languages.ruby.engine.project import RubyProject
+from languages.ruby.engine.tables import (
+    AUTHENTICATE_SCOPE_RE,
+    DENY_STATUSES,
+    DYNAMIC_DISPATCH,
+    KNOWN_AUTHENTICATORS,
+    KNOWN_AUTHORIZERS,
+    KNOWN_NON_DENYING,
+    NON_DENYING_SUFFIXES,
+    SESSION_USER_KEY_RE,
+    SIGNED_IN_PRED_RE,
+    USER_VALUE_RE,
+)
+
+DENIES, NEVER, UNKNOWN = "denies", "never", "unknown"
+MAX_DEPTH = 4
+
+_DENY, _THROUGH, _EXIT = "deny", "through", "exit"
+_EXIT_KINDS = {"return", "next", "break", "redo", "retry"}
+_AND = {"and", "&&"}
+_OR = {"or", "||"}
+
+
+def _is_known_authenticator(name: str) -> bool:
+    return name in KNOWN_AUTHENTICATORS or bool(AUTHENTICATE_SCOPE_RE.match(name))
+
+
+def _selfish(e: Expr) -> bool:
+    return e.receiver is None or e.receiver.kind == "self"
+
+
+def _status(e: Expr | None):
+    """Normalised literal status, or None when not a literal."""
+    if e is None:
+        return None
+    if e.kind == "int" and isinstance(e.value, int):
+        return e.value
+    if e.kind in ("sym", "str") and isinstance(e.value, str):
+        v = e.value.strip().lower()
+        return int(v) if v.isdigit() else v
+    return None
+
+
+def _is_deny_status(v) -> bool:
+    return v is not None and v in DENY_STATUSES
+
+
+# -- exit detection ---------------------------------------------------------
+def _expr_exits(e: Expr | None) -> bool:
+    if e is None:
+        return False
+    if e.kind == "other" and e.value in _EXIT_KINDS:
+        return True
+    if _expr_exits(e.receiver) or _expr_exits(e.block_pass):
+        return True
+    for x in e.args + e.parts + list(e.kwargs.values()):
+        if _expr_exits(x):
+            return True
+    return e.block is not None and _stmts_exit(e.block.body)
+
+
+def _stmts_exit(stmts: list[Stmt]) -> bool:
+    return any(_stmt_exits(s) for s in stmts)
+
+
+def _stmt_exits(s: Stmt) -> bool:
+    if s.kind in _EXIT_KINDS:
+        return True
+    if _expr_exits(s.target) or _expr_exits(s.expr) or _expr_exits(s.cond):
+        return True
+    if _stmts_exit(s.then) or _stmts_exit(s.orelse) or _stmts_exit(s.ensure):
+        return True
+    return any(_stmts_exit(r.body) for r in s.rescues)
+
+
+# -- user presence / absence tests -----------------------------------------
+def _user_value_atom(e: Expr) -> bool:
+    """An expression whose value is the signed-in identity (nil when absent)."""
+    if e.kind == "ivar" and isinstance(e.value, str):
+        return bool(USER_VALUE_RE.match(e.value.lstrip("@")))
+    if e.kind != "call" or e.safe_nav:
+        return False
+    if _selfish(e) and not e.args and not e.kwargs and e.block is None and USER_VALUE_RE.match(e.name):
+        return e.receiver is None
+    if e.name == "user" and e.receiver is not None and e.receiver.kind == "call" \
+            and e.receiver.name == "warden" and e.receiver.receiver is None and not e.receiver.args:
+        return True
+    if e.name == "[]" and e.receiver is not None and e.receiver.kind == "call" \
+            and e.receiver.name == "session" and e.receiver.receiver is None \
+            and not e.receiver.args and len(e.args) == 1:
+        k = e.args[0]
+        return k.kind in ("sym", "str") and isinstance(k.value, str) and bool(SESSION_USER_KEY_RE.search(k.value))
+    return False
+
+
+def _signed_in_pred(e: Expr) -> bool:
+    if e.kind != "call" or e.safe_nav or e.block is not None:
+        return False
+    if e.receiver is None and not e.args and SIGNED_IN_PRED_RE.match(e.name):
+        return True
+    return e.name == "authenticated?" and e.receiver is not None and e.receiver.kind == "call" \
+        and e.receiver.name == "warden" and e.receiver.receiver is None and not e.receiver.args
+
+
+def _tri(e: Expr | None) -> str | None:
+    """'present' when truthiness of e means the user is signed in, 'absent'
+    when truthiness means the user is absent, else None (not a recognised
+    test; compound `&&` conditions are deliberately None)."""
+    if e is None:
+        return None
+    if _user_value_atom(e) or _signed_in_pred(e):
+        return "present"
+    if e.kind != "call" or e.safe_nav:
+        return None
+    if e.name in ("!", "not") and e.receiver is not None and not e.args:
+        inner = _tri(e.receiver)
+        return None if inner is None else ("absent" if inner == "present" else "present")
+    if e.name in ("nil?", "blank?") and e.receiver is not None and not e.args and _user_value_atom(e.receiver):
+        return "absent"
+    if e.name == "present?" and e.receiver is not None and not e.args and _user_value_atom(e.receiver):
+        return "present"
+    if e.name in _OR and e.receiver is not None and len(e.args) == 1:
+        if _tri(e.receiver) == "absent" and _tri(e.args[0]) == "absent":
+            return "absent"
+    return None
+
+
+def _absent_branch(s: Stmt) -> str | None:
+    """'then' | 'else' | None: the branch executed when the user is absent."""
+    tri = _tri(s.cond)
+    if tri is None:
+        return None
+    if tri == "absent":
+        return "else" if s.negated else "then"
+    return "then" if s.negated else "else"
+
+
+class _Run:
+    def __init__(self, project: RubyProject, cls: str | None, depth: int, file: str):
+        self.project = project
+        self.cls = cls
+        self.depth = depth
+        self.file = file
+        self._eff: dict[int, tuple[str, str, list[str]]] = {}
+        self.flow_reasons: list[str] = []
+        self.denies: list[str] = []
+        self.unknowns: list[str] = []
+
+    def at(self, line: int, what: str) -> str:
+        return f"{self.file}:{line} {what}"
+
+    # -- per-call effect ----------------------------------------------------
+    def effect(self, e: Expr) -> tuple[str, str, list[str]]:
+        """("deny" | "unknown" | "ok", construct, extra reasons)."""
+        r = self._eff.get(id(e))
+        if r is None:
+            r = self._eff[id(e)] = self._effect(e)
+        return r
+
+    def _effect(self, e: Expr) -> tuple[str, str, list[str]]:
+        name = e.name
+        if not _selfish(e):
+            return self._receiver_effect(e)
+        first = e.args[0] if e.args else None
+        if name in DYNAMIC_DISPATCH:
+            if first is not None and first.kind in ("sym", "str") and isinstance(first.value, str) \
+                    and name in ("send", "public_send", "__send__"):
+                name = first.value  # literal dispatch: resolve like a plain call
+            else:
+                return ("unknown", f"dynamic dispatch {e.name}", [])
+        if name in ("redirect_to", "redirect"):
+            return ("deny", name, [])
+        if name in ("raise", "fail"):
+            return ("deny", name, [])
+        if name == "throw":
+            if first is not None and first.kind == "sym" and first.value in ("warden", "halt"):
+                return ("deny", f"throw :{first.value}", [])
+            return ("unknown", "throw", [])
+        if name in ("head", "render"):
+            st = e.kwargs.get("status") if name == "render" else (first if first is not None else e.kwargs.get("status"))
+            if st is None:
+                return ("ok", name, [])
+            v = _status(st)
+            if v is None:
+                return ("unknown", f"{name} with non-literal status", [])
+            return ("deny", f"{name} {v}", []) if _is_deny_status(v) else ("ok", name, [])
+        if name == "halt":
+            if _is_deny_status(_status(first)):
+                return ("deny", f"halt {_status(first)}", [])
+            return ("unknown", "halt without a deny status", [])
+        if name == "error" and first is not None and first.kind == "int" and _is_deny_status(_status(first)):
+            return ("deny", f"error {first.value}", [])
+        if name == "error!" and len(e.args) >= 2 and _is_deny_status(_status(e.args[1])):
+            return ("deny", f"error! {_status(e.args[1])}", [])
+        callee = self.project.find_method(self.cls, name) if self.cls else None
+        if callee is not None:
+            return self._project_call(name, callee)
+        if _is_known_authenticator(name):
+            return ("deny", f"known authenticator {name}", [])
+        if name in KNOWN_AUTHORIZERS:
+            return ("unknown", f"authorizer {name} (authorization, not authentication)", [])
+        if self._non_denying(name):
+            return ("ok", name, [])
+        return ("unknown", f"unresolved call {name}", [])
+
+    @staticmethod
+    def _non_denying(name: str) -> bool:
+        return (name in KNOWN_NON_DENYING or name.endswith("=") or name.endswith("?")
+                or name.endswith(NON_DENYING_SUFFIXES) or bool(USER_VALUE_RE.match(name)))
+
+    def _receiver_effect(self, e: Expr) -> tuple[str, str, list[str]]:
+        name = e.name
+        rc = e.receiver
+        if name == "authenticate!" and rc is not None and rc.kind == "call" and rc.name == "warden" \
+                and rc.receiver is None and not rc.args:
+            return ("deny", "warden.authenticate!", [])
+        if name in DYNAMIC_DISPATCH:
+            first = e.args[0] if e.args else None
+            if first is None or first.kind not in ("sym", "str"):
+                return ("unknown", f"dynamic dispatch {name}", [])
+        if name in KNOWN_AUTHORIZERS or _is_known_authenticator(name):
+            return ("unknown", f"receiver call {name} (may deny)", [])
+        return ("ok", name, [])
+
+    def _project_call(self, name: str, callee: MethodIR) -> tuple[str, str, list[str]]:
+        v, rs = classify_method(self.project, self.cls, callee, self.depth + 1)
+        if v == DENIES:
+            return ("deny", f"call to {name} (project method denies)", [])
+        if v == UNKNOWN:
+            return ("unknown", f"call to {name} (project method is unknown)", rs)
+        return ("ok", name, [])
+
+    # -- full scan: every deny / unknown construct anywhere ---------------------
+    def scan_stmts(self, stmts: list[Stmt]) -> None:
+        for s in stmts:
+            self.scan_stmt(s)
+
+    def scan_stmt(self, s: Stmt) -> None:
+        for e in (s.target, s.expr, s.cond):
+            self.scan_expr(e)
+        self.scan_stmts(s.then)
+        self.scan_stmts(s.orelse)
+        self.scan_stmts(s.ensure)
+        for r in s.rescues:
+            self.scan_stmts(r.body)
+
+    def scan_expr(self, e: Expr | None) -> None:
+        if e is None:
+            return
+        if e.kind == "call":
+            kind, what, extra = self.effect(e)
+            if kind == "deny":
+                self.denies.append(self.at(e.line, f"conditional deny: {what}"))
+            elif kind == "unknown":
+                self.unknowns.append(self.at(e.line, what))
+                self.unknowns.extend(extra)
+        elif e.kind == "other" and e.value == "super":
+            self.unknowns.append(self.at(e.line, "super call"))
+        self.scan_expr(e.receiver)
+        self.scan_expr(e.block_pass)
+        for x in e.args + e.parts + list(e.kwargs.values()):
+            self.scan_expr(x)
+        if e.block is not None:
+            self.scan_stmts(e.block.body)
+
+    # -- path analysis ------------------------------------------------------
+    def top_deny(self, e: Expr | None) -> bool:
+        """e is evaluated and certainly denies (its first operand does)."""
+        if e is None or e.kind != "call":
+            return False
+        if e.name in _AND | _OR and e.receiver is not None:
+            return self.top_deny(e.receiver)
+        kind, what, _ = self.effect(e)
+        if kind == "deny":
+            self.flow_reasons.append(self.at(e.line, what))
+            return True
+        return False
+
+    def guard_expr(self, e: Expr | None) -> bool:
+        """`current_user or deny` / `absent and deny`: denies on the absent path."""
+        if e is None or e.kind != "call" or e.receiver is None or len(e.args) != 1:
+            return False
+        tri = _tri(e.receiver)
+        if (e.name in _OR and tri == "present") or (e.name in _AND and tri == "absent"):
+            return self.top_deny(e.args[0])
+        return False
+
+    def seq(self, stmts: list[Stmt]) -> set[str]:
+        out: set[str] = set()
+        for s in stmts:
+            o = self.stmt(s)
+            out |= o - {_THROUGH}
+            if _THROUGH not in o:
+                return out
+        out.add(_THROUGH)
+        return out
+
+    def stmt(self, s: Stmt) -> set[str]:
+        k = s.kind
+        if k in ("expr", "assign", "opassign"):
+            if self.top_deny(s.expr) or self.guard_expr(s.expr):
+                o = {_DENY}
+            else:
+                o = {_THROUGH}
+            if _DENY not in o and (_expr_exits(s.expr) or _expr_exits(s.target)):
+                o.add(_EXIT)  # a deny evaluated first still wins (`deny and return`)
+            return o
+        if k == "return":
+            return {_DENY} if self.top_deny(s.expr) else {_EXIT}
+        if k in ("next", "break"):
+            return {_EXIT}
+        if k == "yield":
+            return {_THROUGH} | ({_EXIT} if _expr_exits(s.expr) else set())
+        if k == "if":
+            then_o, else_o = self.seq(s.then), self.seq(s.orelse)
+            br = _absent_branch(s)
+            o = then_o if br == "then" else else_o if br == "else" else then_o | else_o
+            if _expr_exits(s.cond):
+                o = o | {_EXIT}
+            return o
+        if k == "case":
+            o: set[str] = set()
+            for clause in s.then:
+                o |= self.seq(clause.then)
+            o |= self.seq(s.orelse) if s.orelse else {_THROUGH}
+            if _expr_exits(s.expr) or any(_expr_exits(c.cond) for c in s.then):
+                o.add(_EXIT)
+            return o
+        if k == "loop":
+            o = {_THROUGH}
+            if _stmts_exit(s.then) or _expr_exits(s.cond):
+                o.add(_EXIT)
+            return o
+        if k == "begin":
+            if s.rescues or s.orelse:
+                o = {_THROUGH}
+                if _stmt_exits(s):
+                    o.add(_EXIT)
+                return o
+            o = self.seq(s.then)
+            if s.ensure and _stmts_exit(s.ensure):
+                o = o | {_EXIT}
+            return o
+        return {_THROUGH, _EXIT}  # unknown statement kind: stay conservative
+
+    def verdict(self, stmts: list[Stmt]) -> tuple[str, list[str]]:
+        outcome = self.seq(stmts)
+        self.scan_stmts(stmts)
+        if outcome == {_DENY}:
+            seen: list[str] = []
+            for r in self.flow_reasons:
+                if r not in seen:
+                    seen.append(r)
+            return DENIES, seen
+        if self.denies or self.unknowns:
+            return UNKNOWN, list(self.denies) + list(self.unknowns)
+        return NEVER, []
+
+
+def _default_file(project: RubyProject, cls: str | None) -> str:
+    info = project.classes.get(cls) if cls else None
+    if info is not None and info.defs:
+        return info.defs[0].file
+    return "<block>"
+
+
+def _context_unknown(project: RubyProject, cls: str | None, file: str, line: int) -> list[str] | None:
+    """Reasons when the class context makes any verdict unreliable."""
+    if cls is None:
+        return None
+    for a in project.ancestors(cls):
+        info = project.classes.get(a)
+        if info is not None and info.partial:
+            return [f"{file}:{line} class {a} is partial (syntax error): methods may be missing"]
+    if project.is_dynamic(cls):
+        return [f"{file}:{line} class {cls} is dynamic (method_missing / define_method)"]
+    return None
+
+
+def classify_method(project: RubyProject, cls: str | None, method: MethodIR,
+                    depth: int = 0) -> tuple[str, list[str]]:
+    f = method.file
+    if depth > MAX_DEPTH:
+        return UNKNOWN, [f"{f}:{method.line} recursion cap ({MAX_DEPTH}) reached in {method.name}"]
+    if method.partial:
+        return UNKNOWN, [f"{f}:{method.line} partial method {method.name} (syntax error)"]
+    ctx = _context_unknown(project, cls, f, method.line)
+    if ctx is not None:
+        return UNKNOWN, ctx
+    return _Run(project, cls, depth, f).verdict(method.body)
+
+
+def classify_block(project: RubyProject, cls: str | None, block: Block | list[Stmt],
+                   depth: int = 0, file: str = "") -> tuple[str, list[str]]:
+    stmts = block.body if isinstance(block, Block) else block
+    f = file or _default_file(project, cls)
+    line = block.line if isinstance(block, Block) else (stmts[0].line if stmts else 0)
+    if depth > MAX_DEPTH:
+        return UNKNOWN, [f"{f}:{line} recursion cap ({MAX_DEPTH}) reached"]
+    ctx = _context_unknown(project, cls, f, line)
+    if ctx is not None:
+        return UNKNOWN, ctx
+    return _Run(project, cls, depth, f).verdict(stmts)
