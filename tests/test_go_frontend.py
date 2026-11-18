@@ -121,7 +121,7 @@ def test_gin_middleware_classification_and_handler_auth(tmp_path):
         "func logger() gin.HandlerFunc {\n"
         "\treturn func(c *gin.Context) {\n\t\tc.Next()\n\t}\n}\n\n"
         "func guarded(c *gin.Context) {\n"
-        '\tif c.Query("key") != "k" {\n\t\tc.JSON(401, nil)\n\t\treturn\n\t}\n}\n\n'
+        '\tif c.Query("api_key") != "k" {\n\t\tc.JSON(401, nil)\n\t\treturn\n\t}\n}\n\n'
         "func open(c *gin.Context) {\n\tc.JSON(200, nil)\n}\n\n"
         "func main() {\n"
         "\tr := gin.Default()\n"
@@ -348,3 +348,62 @@ def test_handler_with_parse_errors_is_unknown_auth(tmp_path):
     f = _facts(tmp_path)
     assert f.routes[0].handler_auth == "unknown"
     assert any("main.go" in d for d in f.diagnostics)
+
+
+def test_camel_case_err_variables_are_err_branches(tmp_path):
+    ref = _mw(tmp_path, (
+        '\t\ttok, tokErr := parse(r.Header.Get("Authorization"))\n'
+        "\t\tif tokErr != nil {\n\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n\t\t}\n"
+        '\t\tif !tok.Valid {\n\t\t\thttp.Error(w, "x", 403)\n\t\t\treturn\n\t\t}\n'
+        "\t\tnext.ServeHTTP(w, r)\n"))
+    assert ref.behaviour == "fail_open"
+    ref = _mw(tmp_path, (
+        '\t\ttok, parseErr := parse(r.Header.Get("Authorization"))\n'
+        '\t\tif parseErr == nil && !tok.Valid {\n\t\t\thttp.Error(w, "x", 403)\n\t\t\treturn\n\t\t}\n'
+        "\t\tnext.ServeHTTP(w, r)\n"))
+    assert ref.behaviour == "fail_open"
+
+
+def test_err_tracked_by_assignment_not_name(tmp_path):
+    # `bad` is the error result of a credential-taking call; `parseErr` is not
+    ref = _mw(tmp_path, (
+        '\t\ttok, bad := parse(r.Header.Get("Authorization"))\n'
+        "\t\tif bad != nil {\n\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n\t\t}\n"
+        '\t\tif !tok.Valid {\n\t\t\thttp.Error(w, "x", 403)\n\t\t\treturn\n\t\t}\n'
+        "\t\tnext.ServeHTTP(w, r)\n"))
+    assert ref.behaviour == "fail_open"
+    ref = _mw(tmp_path, (
+        '\t\ttok, bad := parse(r.Header.Get("Authorization"))\n'
+        '\t\tif bad != nil || !tok.Valid {\n\t\t\thttp.Error(w, "x", 401)\n\t\t\treturn\n\t\t}\n'
+        "\t\tnext.ServeHTTP(w, r)\n"))
+    assert ref.behaviour == "denies"
+
+
+def test_credential_names_match_by_token(tmp_path):
+    def deny_on(read):
+        return _mw(tmp_path, (
+            f"\t\tv := {read}\n"
+            '\t\tif v == "" {\n\t\t\thttp.Error(w, "x", 403)\n\t\t\treturn\n\t\t}\n'
+            "\t\tnext.ServeHTTP(w, r)\n"))
+    for read in ('r.Header.Get("X-Author")', 'r.URL.Query().Get("keyword")'):
+        ref = deny_on(read)
+        assert ref.behaviour == "unknown" and ref.reason == "deny not tied to credentials", read
+    for read in ('r.Header.Get("Authorization")', 'r.Header.Get("X-Api-Key")',
+                 'r.Header.Get("X-Auth-Token")', 'r.URL.Query().Get("session_id")',
+                 'r.Header.Get("apiKey")'):
+        assert deny_on(read).behaviour == "denies", read
+
+
+def test_reassigned_variable_stops_being_credential(tmp_path):
+    ref = _mw(tmp_path, (
+        '\t\tv := r.Header.Get("Authorization")\n\t\t_ = v\n'
+        '\t\tv = r.Header.Get("X-Debug")\n'
+        '\t\tif v == "1" {\n\t\t\thttp.Error(w, "x", 403)\n\t\t\treturn\n\t\t}\n'
+        "\t\tnext.ServeHTTP(w, r)\n"))
+    assert ref.behaviour == "unknown" and ref.reason == "deny not tied to credentials"
+    ref = _mw(tmp_path, (
+        '\t\tv := r.Header.Get("X-Debug")\n\t\t_ = v\n'
+        '\t\tv = r.Header.Get("Authorization")\n'
+        '\t\tif v == "" {\n\t\t\thttp.Error(w, "x", 403)\n\t\t\treturn\n\t\t}\n'
+        "\t\tnext.ServeHTTP(w, r)\n"))
+    assert ref.behaviour == "denies"

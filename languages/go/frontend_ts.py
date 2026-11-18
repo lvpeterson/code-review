@@ -38,12 +38,14 @@ _GEN_RE = re.compile(r"^// Code generated .* DO NOT EDIT\.?$")
 _REQ_RE = re.compile(r"Header|Cookie|Query|FormValue|PostForm|Authorization|BasicAuth|"
                      r"[Bb]earer|[Tt]oken|[Ss]ession|[Jj][Ww][Tt]|[Aa]pi[_-]?[Kk]ey")
 _CRED_RE = re.compile(r"Authorization|\.Cookies?\(|BasicAuth\(")
-_ERR_NE_RE = re.compile(r"\berr\w*\s*!=\s*nil")
-_ERR_EQ_RE = re.compile(r"\berr\w*\s*==\s*nil")
+_NIL_CMP_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(!=|==)\s*nil")
+_NAME_TOKEN_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+_CRED_TOKENS = frozenset({"authorization", "auth", "bearer", "token", "jwt", "session",
+                          "sessionid", "cookie", "apikey", "csrf"})
+_CRED_PAIRS = frozenset({("api", "key"), ("x", "key"), ("access", "key"), ("secret", "key")})
 _CRED_FIXED_RE = re.compile(r"Authorization|\.Cookies?\(|BasicAuth\(|[Bb]earer")
 _CRED_ACCESS_RE = re.compile(
-    r'(?:Header\.(?:Get|Values)|GetHeader|Query|FormValue|PostForm|Cookie|Param)\(\s*"([^"]*)"')
-_CRED_NAME_RE = re.compile(r"(?i)auth|token|key|session|cookie|bearer|jwt")
+    r'(?:Header\.(?:Get|Values)|GetHeader|Query\(\)\.Get|Query|Form\.Get|FormValue|PostForm|Cookie|Param)\(\s*"([^"]*)"')
 _AUTH_CALLEE_RE = re.compile(r"(?i)auth|token|session|jwt|permission|acl|login|credential")
 _JSON_RE = re.compile(r"\.\w*JSON\(|json\.NewEncoder")
 _TEMPLATE_RE = re.compile(r"\.HTML\(|template\.|\.Execute(?:Template)?\(")
@@ -280,11 +282,27 @@ def _deny_value(sel: Node, spec: dict, imports: dict[str, str]) -> bool:
                for d in spec["deny_values"])
 
 
+def _name_is_cred(name: str) -> bool:
+    """Header/param/cookie name by tokens: `X-Auth-Token` yes, `X-Author`/`keyword` no."""
+    toks = [t.lower() for t in _NAME_TOKEN_RE.findall(name)]
+    return bool(set(toks) & _CRED_TOKENS) or any(pair in _CRED_PAIRS for pair in zip(toks, toks[1:]))
+
+
+def _latest(table: dict, name: str, pos: int):
+    """Value of the most recent assignment to ``name`` at or before ``pos`` (None: untracked)."""
+    found = None
+    for p, v in table.get(name, ()):
+        if p > pos:
+            break
+        found = v
+    return found
+
+
 def _cred_text(text: str) -> bool:
     """True if the text reads an Authorization/Cookie/API-key-like request value."""
     if _CRED_FIXED_RE.search(text):
         return True
-    return any(_CRED_NAME_RE.search(m) for m in _CRED_ACCESS_RE.findall(text))
+    return any(_name_is_cred(m) for m in _CRED_ACCESS_RE.findall(text))
 
 
 class _St(NamedTuple):
@@ -379,13 +397,14 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         if len(tainted) == before:
             break
 
-    ctaint: set[str] = set()
+    cassign: dict[str, list[tuple[int, bool]]] = {}
+    eassign: dict[str, list[tuple[int, bool]]] = {}
 
     def reads_cred(node: Node) -> bool:
         if _cred_text(_t(node)):
             return True
         for n in _walk(node):
-            if n.type == "identifier" and _t(n) in ctaint:
+            if n.type == "identifier" and _latest(cassign, _t(n), node.start_byte):
                 return True
             if n.type != "call_expression":
                 continue
@@ -406,19 +425,27 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 return True
         return False
 
-    for _ in range(5):
-        before = len(ctaint)
-        for n in _walk(work):
-            if n.type in ("short_var_declaration", "assignment_statement"):
-                left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
-                if left is not None and right is not None and reads_cred(right):
-                    ctaint.update(_t(c) for c in left.named_children)
-            elif n.type == "var_spec":
-                value = n.child_by_field_name("value")
-                if value is not None and reads_cred(value):
-                    ctaint.update(_t(c) for c in n.children_by_field_name("name"))
-        if len(ctaint) == before:
-            break
+    def record(table, name, pos, val):
+        table.setdefault(name, []).append((pos, val))
+        table[name].sort(key=lambda x: x[0])
+
+    # straight-line, source-order tracking: the latest assignment before a use wins
+    for n in _walk(work):
+        if n.type in ("short_var_declaration", "assignment_statement"):
+            left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+            names = [_t(c) for c in left.named_children] if left is not None else []
+        elif n.type == "var_spec":
+            right = n.child_by_field_name("value")
+            names = [_t(c) for c in n.children_by_field_name("name")]
+        else:
+            continue
+        if right is None or not names:
+            continue
+        cred = reads_cred(right)
+        single_call = len(right.named_children) == 1 and right.named_children[0].type == "call_expression"
+        for i, nm in enumerate(names):
+            record(cassign, nm, n.end_byte, cred)
+            record(eassign, nm, n.end_byte, cred and single_call and i == len(names) - 1)
 
     def callee_denies(call):
         func = call.child_by_field_name("function")
@@ -465,10 +492,16 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             reads = cond is not None and reads_request(cond)
             creds = cond is not None and reads_cred(cond)
             ctext = _t(cond)
-            has_ne, has_eq = bool(_ERR_NE_RE.search(ctext)), bool(_ERR_EQ_RE.search(ctext))
+            has_ne = has_eq = False
+            for vname, op in _NIL_CMP_RE.findall(ctext):
+                tracked = _latest(eassign, vname, cond.start_byte) if cond is not None else None
+                is_err = tracked if tracked is not None else (
+                    reads and "err" in vname.lower() and vname not in eassign)
+                if is_err:
+                    has_ne, has_eq = has_ne or op == "!=", has_eq or op == "=="
             mixed = (has_ne and "&&" in ctext) or (has_eq and "||" in ctext)
-            err_cons = reads and (has_ne or (has_eq and mixed))
-            err_other = reads and (has_eq or (has_ne and mixed))
+            err_cons = has_ne or (has_eq and mixed)
+            err_other = has_eq or (has_ne and mixed)
             ins = {st._replace(g=st.g or reads, c=st.c or creds) for st in states}
             cons = run_block(_stmts(s.child_by_field_name("consequence")),
                              {st._replace(e=st.e or err_cons) for st in ins})
