@@ -114,3 +114,64 @@ def test_config_is_per_module(tmp_path):
     assert model.config_for("m/src/main/java/B.java").get("x").value == "1"
     assert model.config_for("m/src/main/java/B.java") is model.config_for("m/src/main/java/B.java")
     assert model.config_for("Other.java").get("x").value == "root"
+
+
+def test_profile_expressions_evaluated_against_production(tmp_path):
+    cases = {"on-profile: '!dev'": "doc", "on-profile: '!prod'": "base",
+             "on-profile: dev | prod": "doc", "on-profile: prod & eu": "base",
+             "on-profile: dev, prod": "doc", "on-profile: (dev | prod) & !test": "doc"}
+    for i, (line, want) in enumerate(cases.items()):
+        d = tmp_path / str(i)
+        d.mkdir()
+        text = "a: base\n---\nspring.config.activate." + line + "\na: doc\n"
+        c = _cfg(d, {RES + "application.yml": text})
+        assert c.get("a").value == want, line
+    c = fresh_model(tmp_path / "0").config_for(A)
+    assert c.all_values("a")[1].profile == "!dev"
+
+
+def test_list_valued_activation_key(tmp_path):
+    c = _cfg(tmp_path, {RES + "application.yml": (
+        "a: base\n---\nspring:\n  config:\n    activate:\n      on-profile:\n        - dev\n        - test\n"
+        "a: doc\n---\nspring.profiles: [dev]\nb: x\n")})
+    assert c.get("a").value == "base" and c.get("b") is None
+
+
+def test_bom_is_stripped(tmp_path):
+    write_tree(tmp_path, {A: "class A {}"})
+    (tmp_path / "src/main/resources").mkdir(parents=True, exist_ok=True)
+    (tmp_path / RES / "application.properties").write_bytes(b"\xef\xbb\xbfserver.port=1\n")
+    (tmp_path / RES / "application.yml").write_bytes(b"\xef\xbb\xbfy:\n  z: 2\n")
+    c = fresh_model(tmp_path).config_for(A)
+    assert c.get("server.port").value == "1" and c.get("y.z").value == "2"
+
+
+def test_multi_document_properties(tmp_path):
+    c = _cfg(tmp_path, {RES + "application.properties": (
+        "a=base\n#---\nspring.config.activate.on-profile=dev\na=dev\n"
+        "!---\nspring.config.activate.on-profile=!dev\nb=1\n")})
+    assert c.get("a").value == "base" and c.get("b").value == "1" and c.get("b").line == 7
+    assert [v.value for v in c.all_values("a")] == ["base", "dev"]
+
+
+def test_get_list_block_flow_and_scalar_agree(tmp_path):
+    forms = {"application.yml": "m:\n  inc:\n    - health\n    - env\n",
+             "application.yaml": "m:\n  inc: [health, env]\n",
+             "application.properties": "m.inc=health, env\n",
+             "config/application.properties": "m.inc[0]=health\nm.inc[1]=env\n"}
+    for i, (name, text) in enumerate(forms.items()):
+        d = tmp_path / str(i)
+        d.mkdir()
+        c = _cfg(d, {RES + name: text})
+        items = c.get_list("m.inc")
+        assert [v.value for v in items] == ["health", "env"], name
+        assert all(v.file.endswith(name) and v.line >= 1 for v in items)
+    assert c.get_list("absent") is None
+
+
+def test_get_list_prod_replaces_and_ignores_dev(tmp_path):
+    c = _cfg(tmp_path, {RES + "application.yml": "m:\n  inc: [a, b, c]\n",
+                        RES + "application-prod.properties": "m.inc=x\n",
+                        RES + "application-dev.properties": "m.inc=y\n"})
+    assert [v.value for v in c.get_list("m.inc")] == ["x"]
+    assert c.get_list("m.inc")[0].profile == "prod"

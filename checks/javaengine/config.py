@@ -46,26 +46,48 @@ class ConfigValue:
 @dataclass
 class Config:
     notes: list[str] = field(default_factory=list)
-    _entries: list[tuple[str, ConfigValue, int]] = field(default_factory=list, repr=False)
+    # (normalized key, value, applies in production, source document id), in precedence order
+    _entries: list[tuple[str, ConfigValue, bool, int]] = field(default_factory=list, repr=False)
 
     def get(self, key: str) -> ConfigValue | None:
         """Effective production value, or None (dev-only keys give None)."""
         norm = normalize_key(key)
         found = None
-        for nk, cv, _layer in self._entries:  # already ordered, later wins
-            if nk == norm and _applies_to_prod(cv.profile):
+        for nk, cv, applies, _src in self._entries:  # already ordered, later wins
+            if nk == norm and applies:
                 found = cv
         return found
+
+    def get_list(self, key: str) -> list[ConfigValue] | None:
+        """Effective production items of a list setting, or None when absent.
+
+        Works for YAML block/flow lists (`key[0]`, `key[1]`...) and for comma-separated
+        scalars. As in Spring, the highest-precedence source replaces the whole list."""
+        norm = normalize_key(key)
+        item = re.compile(re.escape(norm) + r"\[(\d+)\]")
+        winner = None
+        for nk, cv, applies, src in self._entries:
+            if applies and (nk == norm or item.fullmatch(nk)):
+                winner = (nk, cv, src)
+        if winner is None:
+            return None
+        nk, cv, src = winner
+        if nk == norm:
+            return [ConfigValue(part.strip(), cv.file, cv.line, cv.profile)
+                    for part in cv.value.split(",") if part.strip()]
+        indexed = [(int(item.fullmatch(k).group(1)), v) for k, v, ap, sid in self._entries
+                   if ap and sid == src and item.fullmatch(k)]
+        return [v for _, v in sorted(indexed, key=lambda t: t[0])]
 
     def all_values(self, key: str) -> list[ConfigValue]:
         """Every value of the key, in every file and profile, in precedence order."""
         norm = normalize_key(key)
-        return [cv for nk, cv, _ in self._entries if nk == norm]
+        return [cv for nk, cv, _ap, _src in self._entries if nk == norm]
 
     def keys(self, prefix: str = "") -> list[str]:
         """Normalized keys (any profile) equal to or nested under `prefix`."""
         p = normalize_key(prefix)
-        out = {nk for nk, _, _ in self._entries
+        out = {nk for nk, _, _, _ in self._entries
                if not p or nk == p or nk.startswith((p + ".", p + "["))}
         return sorted(out)
 
@@ -75,18 +97,65 @@ def normalize_key(key: str) -> str:
     return ".".join(re.sub(r"[_\-]", "", seg) for seg in key.strip().lower().split("."))
 
 
-def _profile_names(profile: str | None) -> list[str]:
-    if not profile:
-        return []
-    return [n.strip().lower() for n in profile.split(",") if n.strip()]
+_PROFILE_TOKEN = re.compile(r"\s*([,|&!()]|[^\s,|&!()]+)")
 
 
-def _is_prod(profile: str | None) -> bool:
-    return any(n in _PROD for n in _profile_names(profile))
+def _profile_matches(expr: str | None) -> bool:
+    """Evaluate a profile expression against the active set {prod, production}.
 
+    `,` and `|` are any-of, `&` all-of, `!` negation, parentheses group; a name is
+    true iff it is a production profile. None means "no profile" and applies. An
+    expression that cannot be parsed is treated as applying (never hides a value)."""
+    if expr is None:
+        return True
+    tokens = _PROFILE_TOKEN.findall(expr)
+    pos = 0
 
-def _applies_to_prod(profile: str | None) -> bool:
-    return profile is None or _is_prod(profile)
+    def peek() -> str | None:
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take() -> str | None:
+        nonlocal pos
+        tok = peek()
+        pos += 1
+        return tok
+
+    def or_expr() -> bool:
+        val = and_expr()
+        while peek() in (",", "|"):
+            take()
+            rhs = and_expr()
+            val = val or rhs
+        return val
+
+    def and_expr() -> bool:
+        val = unary()
+        while peek() == "&":
+            take()
+            rhs = unary()
+            val = val and rhs
+        return val
+
+    def unary() -> bool:
+        tok = take()
+        if tok == "!":
+            return not unary()
+        if tok == "(":
+            val = or_expr()
+            if take() != ")":
+                raise ValueError("unbalanced")
+            return val
+        if tok is None or tok in ",|&)":
+            raise ValueError("unexpected token")
+        return tok.lower() in _PROD
+
+    try:
+        result = or_expr()
+        if pos != len(tokens):
+            raise ValueError("trailing tokens")
+        return result
+    except ValueError:
+        return True
 
 
 def _split_quarkus(key: str) -> tuple[str | None, str]:
@@ -118,7 +187,7 @@ def _unescape_prop(text: str) -> str:
     return "".join(out)
 
 
-def _parse_properties(text: str) -> list[tuple[str, str, int]]:
+def _parse_properties(text: str, first_line: int = 1) -> list[tuple[str, str, int]]:
     """(key, value, 1-based line of the logical line's first physical line)."""
     entries: list[tuple[str, str, int]] = []
     lines = text.splitlines()
@@ -147,7 +216,7 @@ def _parse_properties(text: str) -> list[tuple[str, str, int]]:
         rest = logical[j:].lstrip(" \t\f")
         if rest[:1] in ("=", ":"):
             rest = rest[1:].lstrip(" \t\f")
-        entries.append((key, _unescape_prop(rest), start + 1))
+        entries.append((key, _unescape_prop(rest), start + first_line))
     return entries
 
 
@@ -474,23 +543,40 @@ def _rel(path: Path, root: Path) -> str:
         return path.as_posix()
 
 
+_ACTIVATE_RE = re.compile(r"(?:%s)(?:\[\d+\])?" % "|".join(re.escape(k) for k in _ACTIVATE_KEYS))
+
+
 def _doc_profile(entries: list[tuple[str, str, int]]) -> str | None:
-    for key, value, _line in entries:
-        if normalize_key(key) in _ACTIVATE_KEYS and value:
-            return value
-    return None
+    """Raw activation expression of a document; list forms are joined with `,`."""
+    parts = [value for key, value, _line in entries
+             if value and _ACTIVATE_RE.fullmatch(normalize_key(key))]
+    return ",".join(parts) if parts else None
+
+
+def _properties_sections(text: str) -> list[tuple[int, str]]:
+    """Split on lines that are exactly `#---` or `!---`: (first line number, text)."""
+    sections: list[tuple[int, list[str]]] = [(1, [])]
+    for no, line in enumerate(text.splitlines(), 1):
+        if line.strip() in ("#---", "!---"):
+            sections.append((no + 1, []))
+        else:
+            sections[-1][1].append(line)
+    return [(first, "\n".join(lines)) for first, lines in sections]
 
 
 def load_config(module_dir: Path, root: Path) -> Config:
     config = Config()
     seq = 0
-    staged: list[tuple[int, int, int, str, ConfigValue]] = []  # layer, file order, seq
+    staged: list[tuple[int, int, int, str, ConfigValue, bool, int]] = []
+    doc_id = 0
     for order, (_key, path, file_profile) in enumerate(_candidate_files(module_dir)):
         rel = _rel(path, root)
-        text = read_text_safe(path)
+        text = read_text_safe(path).lstrip("\ufeff")
         docs: list[tuple[str | None, list[tuple[str, str, int]]]] = []
         if path.suffix.lower() == ".properties":
-            docs.append((file_profile, _parse_properties(text)))
+            for first, section in _properties_sections(text):
+                entries = _parse_properties(section, first)
+                docs.append((_doc_profile(entries) or file_profile, entries))
         else:
             skipped: list[_Unsupported] = []
             for lines in _yaml_documents(text):
@@ -507,13 +593,15 @@ def load_config(module_dir: Path, root: Path) -> Config:
                     f"{rel}:{first.line}: unsupported YAML ({first.why}); "
                     f"document skipped, its keys are not analyzed{more}")
         for doc_profile, entries in docs:
+            doc_id += 1
             for key, value, line in entries:
                 q_profile, bare = _split_quarkus(key)
                 profile = q_profile if q_profile is not None else doc_profile
-                layer = 1 if _is_prod(profile) else 0
+                applies = _profile_matches(profile)
+                layer = 1 if profile is not None and applies else 0
                 staged.append((layer, order, seq, normalize_key(bare),
-                               ConfigValue(value, rel, line, profile)))
+                               ConfigValue(value, rel, line, profile), applies, doc_id))
                 seq += 1
     staged.sort(key=lambda t: t[:3])
-    config._entries = [(nk, cv, layer) for layer, _o, _s, nk, cv in staged]
+    config._entries = [(nk, cv, ap, sid) for _l, _o, _s, nk, cv, ap, sid in staged]
     return config
