@@ -577,6 +577,7 @@ _PROFILE = pyguards.Profile(
     server_leaf=_server_leaf,
     proceed=_proceed,
     verifier_prefixes=("fastapi_jwt_auth.", "fastapi_users.", "fastapi_login."),
+    plain_params=True,
 )
 
 

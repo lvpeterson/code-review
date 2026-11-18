@@ -55,6 +55,7 @@ class Profile:
     server_leaf: Callable           # (project, module, node, svars) -> server-side positive state
     proceed: Callable               # stmt -> a Return that lets the request continue
     verifier_prefixes: tuple = ()   # qualified-name prefixes of auth helpers
+    plain_params: bool = False      # plain (non Depends) parameters are bound from the request
     broad_exc: frozenset = BROAD_EXC
 
 
@@ -507,20 +508,36 @@ SCHEME_LEAVES = frozenset({
     "HTTPBearer", "HTTPBasic", "HTTPDigest", "APIKeyHeader", "APIKeyQuery", "APIKeyCookie",
     "OAuth2PasswordBearer", "OAuth2AuthorizationCodeBearer", "OAuth2", "OpenIdConnect",
 })
-_BOUND_CALLS = frozenset({"Header", "Cookie", "Query"})
-_REQ_SOURCES = ("request.headers", "request.cookies", "request.query_params", "request.args",
-                "request.GET", "request.form", "request.authorization")
+_BOUND_CALLS = frozenset({"Header", "Cookie", "Query", "Form", "File", "Body", "Path"})
+_FRAMEWORK_TYPES = frozenset({"Request", "WebSocket", "Response", "BackgroundTasks", "SecurityScopes",
+                              "HTTPConnection"})
+_FRAMEWORK_NAMES = frozenset({"self", "cls", "request", "websocket", "response", "background_tasks",
+                              "security_scopes"})
+_REQ_SOURCES = ("request.headers", "request.cookies", "request.query_params", "request.path_params",
+                "request.scope", "request.environ", "request.form", "request.json", "request.body",
+                "request.values", "request.args", "request.GET", "request.POST", "request.META",
+                "request.data", "request.authorization", "request.files", "request.stream")
 _PLAIN_CALLS = frozenset({"str", "int", "bool", "len", "float", "isinstance", "lower", "upper", "strip",
                           "split", "startswith", "endswith", "encode", "decode", "replace", "removeprefix",
                           "removesuffix", "lstrip", "rstrip"})
+_QUERY_ATTRS = frozenset({"get", "filter", "filter_by", "query", "find", "find_one", "first", "one",
+                          "one_or_none", "exists", "execute", "fetch", "fetchone", "fetchall", "select",
+                          "scalar", "scalars", "all", "lookup", "retrieve", "count", "get_or_none"})
+_STORE_ROOTS = frozenset({"db", "session", "repo", "repository", "cache", "client", "redis", "conn",
+                          "connection", "cursor", "store", "collection", "table", "objects"})
+_LOOKUP_NAME = re.compile(
+    r"(?i)^(get|find|fetch|lookup|look_up|load|query|select|read|retrieve|check|validate|authenticate|resolve)(_|$)"
+    r"|(?:^|_)(lookup|exists)$")
 
 
 def _leaf_of(call: ast.Call) -> str:
     return (dotted_name(call.func) or "").rpartition(".")[2]
 
 
-def _bound_params(project, module: str, fn: ast.AST) -> set:
-    """Parameters bound from Header/Cookie/Query or a security scheme (credential extraction)."""
+def _bound_params(project, module: str, fn: ast.AST, plain: bool = False) -> set:
+    """Parameters whose value comes from the request: bound by Header/Cookie/Query/Form/File/
+    Body/Path or a security scheme; with `plain`, also every parameter that is not
+    Depends/Security-bound and not a framework type (FastAPI binds those from the query)."""
     args = getattr(fn, "args", None)
     if args is None:
         return set()
@@ -529,8 +546,6 @@ def _bound_params(project, module: str, fn: ast.AST) -> set:
     defaults.update({a.arg: d for a, d in zip(args.kwonlyargs, args.kw_defaults) if d is not None})
 
     def scheme_target(call: ast.Call) -> bool:
-        if _leaf_of(call) not in ("Depends", "Security"):
-            return False
         t = call.args[0] if call.args else None
         if isinstance(t, ast.Call):
             return _leaf_of(t) in SCHEME_LEAVES
@@ -543,16 +558,34 @@ def _bound_params(project, module: str, fn: ast.AST) -> set:
         v = getattr(sym.node, "value", None) if sym.kind == "assign" else None
         return isinstance(v, ast.Call) and _leaf_of(v) in SCHEME_LEAVES
 
-    def extractor(call: ast.AST) -> bool:
-        return isinstance(call, ast.Call) and (_leaf_of(call) in _BOUND_CALLS or scheme_target(call))
-
     out = set()
     for a in [*positional, *args.kwonlyargs]:
-        d = defaults.get(a.arg)
-        if d is not None and extractor(d):
+        nodes = [n for n in ([defaults.get(a.arg)] + (list(ast.walk(a.annotation)) if a.annotation else []))
+                 if isinstance(n, ast.Call)]
+        if defaults.get(a.arg) is not None:
+            nodes = [defaults[a.arg]] + [n for n in nodes if n is not defaults[a.arg]]
+            nodes = [n for n in nodes if isinstance(n, ast.Call)]
+        bound = False
+        depends = False
+        for n in nodes:
+            leaf = _leaf_of(n)
+            if leaf in _BOUND_CALLS:
+                bound = True
+            elif leaf in ("Depends", "Security"):
+                if scheme_target(n):
+                    bound = True
+                else:
+                    depends = True
+        if bound:
             out.add(a.arg)
-        if a.annotation is not None and any(extractor(n) for n in ast.walk(a.annotation)):
-            out.add(a.arg)
+            continue
+        if not plain or depends or a.arg in _FRAMEWORK_NAMES:
+            continue
+        ann_names = {n.id for n in ast.walk(a.annotation) if isinstance(n, ast.Name)} if a.annotation else set()
+        ann_names |= {n.attr for n in ast.walk(a.annotation) if isinstance(n, ast.Attribute)} if a.annotation else set()
+        if ann_names & _FRAMEWORK_TYPES:
+            continue
+        out.add(a.arg)
     return out
 
 
@@ -575,24 +608,53 @@ def _refs_req(node: ast.AST, reqv: set) -> bool:
 
 
 def _presence_const(n: ast.AST) -> bool:
+    """None, '', b'', False, 0, an empty container, or a container of only such values."""
     if isinstance(n, ast.Constant):
-        return n.value is None or n.value in ("", False, 0)
-    return isinstance(n, (ast.Tuple, ast.List)) and not n.elts
+        return n.value is None or n.value in ("", b"", False, 0)
+    if isinstance(n, (ast.Tuple, ast.List, ast.Set)):
+        return all(_presence_const(e) for e in n.elts)
+    return False
 
 
-def _is_lookup_call(n: ast.AST) -> bool:
+def _queries(project, sym: Symbol, depth: int = 2, _seen: Optional[set] = None) -> bool:
+    """A project helper does more than transform its argument: it queries something."""
+    seen = _seen if _seen is not None else set()
+    if sym in seen or sym.kind == "assign":
+        return False
+    seen.add(sym)
+    for n in ast.walk(sym.node):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+            parts = (dotted_name(n.func) or "").split(".")
+            if n.func.attr in _QUERY_ATTRS or any(p in _STORE_ROOTS for p in parts[:-1]):
+                return True
+    if depth > 0:
+        for callee in callees(project, sym):
+            if callee.kind in ("function", "method") and _queries(project, callee, depth - 1, seen):
+                return True
+    return False
+
+
+def _lookup_call(project, sym: Symbol, n: ast.AST, reqv: set) -> bool:
+    """A call fed with a request-derived value that plausibly looks something up."""
     if not isinstance(n, ast.Call):
         return False
-    d = dotted_name(n.func) or ""
-    if any(d == p or d.startswith(p + ".") for p in _REQ_SOURCES):
+    if not any(_refs_req(a, reqv) for a in [*n.args, *(k.value for k in n.keywords)]):
         return False
-    return _leaf_of(n) not in _PLAIN_CALLS
+    d = dotted_name(n.func) or ""
+    if any(d == p or d.startswith(p + ".") for p in _REQ_SOURCES) or _leaf_of(n) in _PLAIN_CALLS:
+        return False
+    callee = resolve_call(project, sym, n)
+    if callee is not None:
+        return callee.kind in ("function", "method") and _queries(project, callee)
+    if isinstance(n.func, ast.Attribute):
+        return True
+    return isinstance(n.func, ast.Name) and bool(_LOOKUP_NAME.search(n.func.id))
 
 
-def _lookup_vars(fn: ast.AST) -> set:
+def _lookup_vars(project, sym: Symbol, reqv: set) -> set:
     names: set = set()
-    for targets, value in _assign_pairs(fn):
-        if any(_is_lookup_call(n) for n in ast.walk(value)):
+    for targets, value in _assign_pairs(sym.node):
+        if any(_lookup_call(project, sym, n, reqv) for n in ast.walk(value)):
             names.update(t.id for t in targets if isinstance(t, ast.Name))
     return names
 
@@ -606,6 +668,13 @@ def _compare_parts(test: ast.AST):
     return None
 
 
+def _secret_source(project, module: str, o: ast.AST) -> bool:
+    if any(isinstance(n, (ast.Name, ast.Attribute)) and (dotted_name(n) or "").startswith("request.")
+           for n in ast.walk(o)):
+        return False
+    return _reads_nonauth(project, module, o)
+
+
 def _secret_compare(project, module: str, test: ast.AST, safe: set) -> bool:
     """`param != settings.KEY`, `compare_digest(param, os.environ['KEY'])`: a settings/env
     operand compared against a guard parameter or request-derived value is a secret check."""
@@ -615,6 +684,24 @@ def _secret_compare(project, module: str, test: ast.AST, safe: set) -> bool:
     auth_side = [o for o in parts if _refs_req(o, safe) or (isinstance(o, ast.Name) and o.id in safe)]
     others = [o for o in parts if o not in auth_side]
     return bool(auth_side) and any(_reads_nonauth(project, module, o) for o in others)
+
+
+def _nonpresence_value(project, module: str, o: ast.AST, lookups: set) -> bool:
+    """The OTHER side of a comparison is something a credential can be checked against."""
+    if isinstance(o, ast.Constant):
+        return not _presence_const(o)
+    if isinstance(o, (ast.Tuple, ast.List, ast.Set)):
+        return any(_nonpresence_value(project, module, e, lookups) for e in o.elts)
+    if _secret_source(project, module, o):
+        return True
+    if any(isinstance(n, ast.Name) and n.id in lookups for n in ast.walk(o)):
+        return True
+    d = dotted_name(o) if isinstance(o, (ast.Name, ast.Attribute)) else None
+    sym = project.resolve(module, d) if d else None
+    if sym is not None and sym.kind == "assign":
+        v = getattr(sym.node, "value", None)
+        return v is not None and not _presence_const(v)
+    return False
 
 
 def _nonauth_test(project, module: str, test: ast.AST, prof: Profile, safe: frozenset = frozenset()) -> bool:
@@ -630,19 +717,23 @@ def _nonauth_test(project, module: str, test: ast.AST, prof: Profile, safe: froz
     return _reads_nonauth(project, module, test)
 
 
-def _test_evidence(test: ast.AST, reqv: set, lookups: set) -> bool:
-    """A deny condition that compares a request-derived value against something, or whose
-    outcome comes from a lookup/verifier call."""
+def _test_evidence(project, module: str, sym: Symbol, test: ast.AST, reqv: set, lookups: set) -> bool:
+    """Positive evidence in a deny condition: a request-derived value compared (==, !=, in,
+    not in, compare_digest) against a non-presence value, or the result of a lookup call
+    fed with a request-derived value. Presence checks never count."""
     for n in ast.walk(test):
         parts = _compare_parts(n)
         if parts is not None:
+            if (isinstance(n, ast.Compare) and isinstance(n.ops[0], (ast.In, ast.NotIn))
+                    and _refs_req(n.comparators[0], reqv)):
+                continue  # membership on the request container itself: presence
             req = [o for o in parts if _refs_req(o, reqv)]
             other = [o for o in parts if o not in req]
-            if req and any(not _presence_const(o) for o in other):
+            if req and any(_nonpresence_value(project, module, o, lookups) for o in other):
                 return True
         if isinstance(n, ast.Name) and n.id in lookups:
             return True
-        if _is_lookup_call(n):
+        if _lookup_call(project, sym, n, reqv):
             return True
     return False
 
@@ -666,7 +757,7 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
     fn = sym.node
     denyish, swallows = _tools(project, sym, prof)
     module = sym.module
-    bound = _bound_params(project, module, fn)
+    bound = _bound_params(project, module, fn, prof.plain_params)
     reqv = _req_vars(fn, bound)
     fargs = getattr(fn, "args", None)
     params = {a.arg for a in [*fargs.posonlyargs, *fargs.args, *fargs.kwonlyargs]} if fargs else set()
@@ -707,9 +798,9 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
     # is not authentication: the guard needs a verifier, server-side state, a lookup that gates
     # the deny, or a comparison of the request-derived value against something.
     if any(_refs_req(t, reqv) for t in deny_nodes):
-        lookups = _lookup_vars(fn)
+        lookups = _lookup_vars(project, sym, reqv)
         if not (real_auth(project, module, sym, prof)
-                or any(_test_evidence(t, reqv, lookups) for t in deny_nodes)):
+                or any(_test_evidence(project, module, sym, t, reqv, lookups) for t in deny_nodes)):
             return False
     if depth > 0:
         for callee in callees(project, sym):

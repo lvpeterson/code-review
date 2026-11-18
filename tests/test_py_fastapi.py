@@ -3,8 +3,9 @@ from checks.py.project import clear_project_cache
 from languages.python.fastapi_analyzer import FastAPIAnalyzer
 
 HEAD = ("from fastapi import FastAPI, APIRouter, Depends, HTTPException, Security\n"
-        "from fastapi.responses import HTMLResponse\nfrom typing import Annotated, Optional\n")
-DEPS = ("def current_user(token: str = ''):\n    if not token:\n        raise HTTPException(status_code=401)\n    return token\n"
+        "from fastapi.responses import HTMLResponse\nfrom typing import Annotated, Optional\nimport jwt\n")
+DEPS = ("def current_user(token: str = ''):\n    if not token:\n        raise HTTPException(status_code=401)\n"
+        "    jwt.decode(token, 'k', algorithms=['HS256'])\n    return token\n"
         "def maybe_user(token: str = '') -> Optional[str]:\n    return token or None\n")
 
 def _scan(tmp_path, body):
@@ -225,6 +226,7 @@ def test_conditional_include_router_dependencies_are_unknown(tmp_path):
 def test_annotated_alias_class_and_sub_dependencies(tmp_path):
     rs, _ = _scan(tmp_path, "CurrentUser = Annotated[str, Depends(current_user)]\n"
         "class Perm:\n    def __call__(self, token: str = ''):\n        if not token:\n            raise HTTPException(status_code=403)\n"
+        "        jwt.decode(token, 'k', algorithms=['HS256'])\n"
         "class Loose:\n    def __call__(self):\n        return 1\n"
         "def active(u=Depends(current_user)):\n    return u\n"
         "app = FastAPI()\n"
@@ -394,3 +396,59 @@ def test_settings_read_alone_or_combined_stays_unknown(tmp_path):
         rs, _ = _scan(tmp_path, "from fastapi import Header\n" + src + "app = FastAPI()\n"
                       "@app.get('/p')\ndef p(u=Depends(guard)): pass\n")
         assert rs[("/p", "GET")].meta["auth_state"] == "unknown", src
+
+
+# -- fix round 3: positive-evidence model --------------------------------------------
+
+_G = "def g(%s):\n    %s\n        raise HTTPException(status_code=401)\napp = FastAPI()\n@app.get('/x')\ndef x(u=Depends(g)): pass\n"
+_PRESENCE_PROBES = {
+    "in_empty": ("k: str = Header(None)", "if k in ('', None):"),
+    "in_empty_list": ("k: str = Header(None)", "if k in ['']:"),
+    "plain_param": ("api_key: str", "if not api_key:"),
+    "or_false": ("request: Request", "if not request.headers.get('x') or False:"),
+    "request_scope": ("request: Request", "if not request.scope.get('headers'):"),
+    "cookie_membership": ("request: Request", "if 'k' not in request.cookies:"),
+    "header_membership": ("request: Request", "if 'authorization' not in request.headers:"),
+    "query_params": ("request: Request", "if not request.query_params:"),
+    "unrelated_call": ("k: str = Header(None)", "if not k or not feature_on():"),
+    "normalizer": ("k: str = Header(None)", "if not normalize(k):"),
+    "length": ("k: str = Header(None)", "if len(k or '') < 5:"),
+    "two_headers": ("request: Request", "if request.headers.get('a') != request.headers.get('b'):"),
+    "form_param": ("k: str = Form(None)", "if not k:"),
+    "cookie_param": ("k: str = Cookie(None)", "if not k:"),
+}
+
+
+def test_presence_probes_are_unknown(tmp_path):
+    for name, (params, cond) in _PRESENCE_PROBES.items():
+        rs, _ = _scan(tmp_path, "from fastapi import Header, Request, Form, Cookie\n" + _G % (params, cond))
+        assert rs[("/x", "GET")].meta["auth_state"] == "unknown", name
+
+
+def test_positive_evidence_stays_protected(tmp_path):
+    cases = {
+        "lookup": "def g(k: str = Header(None)):\n    user = db.get(k)\n    if not user:\n        raise HTTPException(status_code=401)\n",
+        "lookup_inline": "def g(k: str = Header(None)):\n    if not db.get(k):\n        raise HTTPException(status_code=401)\n",
+        "const_cmp": "KEY = 'abc'\ndef g(k: str = Header(None)):\n    if k != KEY:\n        raise HTTPException(status_code=401)\n",
+        "literal_in": "def g(k: str = Header(None)):\n    if k not in ('a', 'b'):\n        raise HTTPException(status_code=401)\n",
+        "settings_cmp": "def g(k: str = Header(None)):\n    if k != settings.KEY:\n        raise HTTPException(status_code=401)\n",
+        "digest": "import hmac\ndef g(k: str = Header('')):\n    if not hmac.compare_digest(k, settings.KEY):\n        raise HTTPException(status_code=401)\n",
+        "jwt": "def g(token: str):\n    try:\n        jwt.decode(token, 'k', algorithms=['HS256'])\n"
+               "    except jwt.PyJWTError:\n        raise HTTPException(status_code=401)\n",
+        "plain_lookup": "def g(api_key: str):\n    row = repo.find(api_key)\n    if row is None:\n        raise HTTPException(status_code=401)\n",
+    }
+    for name, src in cases.items():
+        rs, _ = _scan(tmp_path, "from fastapi import Header\n" + src + "app = FastAPI()\n"
+                      "@app.get('/x')\ndef x(u=Depends(g)): pass\n")
+        assert rs[("/x", "GET")].meta["auth_state"] == "protected", name
+
+
+def test_project_helper_lookup_only_counts_when_it_queries(tmp_path):
+    base = ("from fastapi import Header\ndef normalize(k):\n    return k.strip().lower()\n"
+            "def find_user(k):\n    return db.query(k).first()\n")
+    rs, _ = _scan(tmp_path, base + "def g(k: str = Header(None)):\n    if not normalize(k):\n"
+                  "        raise HTTPException(status_code=401)\napp = FastAPI()\n@app.get('/x')\ndef x(u=Depends(g)): pass\n")
+    assert rs[("/x", "GET")].meta["auth_state"] == "unknown"
+    rs, _ = _scan(tmp_path, base + "def g(k: str = Header(None)):\n    if not find_user(k):\n"
+                  "        raise HTTPException(status_code=401)\napp = FastAPI()\n@app.get('/x')\ndef x(u=Depends(g)): pass\n")
+    assert rs[("/x", "GET")].meta["auth_state"] == "protected"
