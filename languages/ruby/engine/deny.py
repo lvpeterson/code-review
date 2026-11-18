@@ -28,6 +28,9 @@ Reasons are strings "<file>:<line> <construct>".
 """
 from __future__ import annotations
 
+import re
+
+from core.fsutil import read_text_safe
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import (
@@ -37,7 +40,10 @@ from languages.ruby.engine.tables import (
     KNOWN_AUTHENTICATORS,
     KNOWN_AUTHORIZERS,
     KNOWN_NON_DENYING,
-    MUTATING_CALLS,
+    LOG_LEVELS,
+    PURE_METHODS,
+    PURE_ROOTS,
+    REQUEST_READS,
     SESSION_READS,
     NON_DENYING_SUFFIXES,
     IDENTITY_IVARS,
@@ -53,7 +59,7 @@ MAX_DEPTH = 4
 _DENY, _THROUGH, _EXIT = "deny", "through", "exit"
 _EXIT_KINDS = {"return", "next", "break", "redo", "retry"}
 _AND = {"and", "&&"}
-_OPERATOR_NAMES = {"!", "!=", "==", "<=", ">=", "===", "=~", "!~", "[]", "<=>", "<", ">", "+", "-", "*", "/", "%", "**"}
+_PURE_OPERATORS = {"!", "not", "&&", "||", "and", "or", "==", "!=", "<", ">", "<=", ">=", "+", "-"}
 _OR = {"or", "||"}
 
 
@@ -441,90 +447,174 @@ class _Run:
         reasons = [r for v, rs in results if v != NEVER for r in rs]
         return ("unknown", f"call to {name} (project method is unknown or definitions disagree)", reasons)
 
-    # -- identity taint: code that can change who the user is -----------------
-    def _targets(self, e: Expr) -> list[MethodIR]:
-        if not _selfish(e):
-            return []
-        name = e.name
-        if name in ("send", "public_send", "__send__") and e.args and e.args[0].kind in ("sym", "str"):
-            name = str(e.args[0].value)
-        callee = self.project.find_method(self.cls, name) if self.cls else None
-        if callee is not None:
-            return [callee]
-        return list(_index(self.project).defs.get(name, [])) if self.cls is None else []
+    # -- prefix allowlist: only provably inert statements may precede a guard ----
+    def _pure(self, e: Expr | None) -> bool:
+        """A side-effect free read: literal, local, params/request/session/
+        cookies read, or a PURE_METHODS call on a pure receiver. Receiver-less
+        calls (predicates included) are never pure; const / global receivers
+        never are."""
+        if e is None:
+            return True
+        k = e.kind
+        if k in ("int", "float", "str", "sym", "true", "false", "nil", "lvar", "ivar", "const", "self", "regex"):
+            return True
+        if k in ("array", "hash", "interp"):
+            return all(self._pure(x) for x in e.args + e.parts + list(e.kwargs.values()))
+        if k != "call" or e.block is not None or e.block_pass is not None:
+            return False
+        n, r = e.name, e.receiver
+        args_pure = all(self._pure(a) for a in e.args + list(e.kwargs.values()))
+        if r is None or r.kind == "self":
+            if n in PURE_ROOTS and not e.args:
+                return True
+            if n.endswith(("_path", "_url")) and args_pure:
+                return True
+            if (USER_VALUE_RE.match(n) or SIGNED_IN_PRED_RE.match(n)) and not e.args:
+                defs = self._identity_defs(n)
+                return all(self._identity_ok(c, 0) for c in defs) if defs else self._has_devise()
+            return False
+        if not args_pure:
+            return False
+        if n in _PURE_OPERATORS:
+            return self._pure(r) and args_pure
+        if r.kind == "call" and r.receiver is None and r.name == "session" and not r.args:
+            return n in SESSION_READS and n not in ("user", "authenticated?")
+        if r.kind == "call" and r.receiver is None and r.name == "cookies" and not r.args:
+            return n in ("[]", "fetch", "key?", "signed", "encrypted")
+        if r.kind == "call" and r.receiver is None and r.name == "request" and not r.args:
+            return n in REQUEST_READS
+        if r.kind == "call" and r.name in ("signed", "encrypted") and r.receiver is not None \
+                and r.receiver.kind == "call" and r.receiver.name == "cookies" and r.receiver.receiver is None:
+            return n in ("[]", "fetch", "key?")
+        if r.kind == "call" and r.name == "session" and r.receiver is not None:
+            return False  # request.session.* beyond the plain reads handled above
+        if r.kind == "const":
+            return False
+        return n in PURE_METHODS and self._pure(r)
 
-    def callee_taint(self, callee: MethodIR) -> list[str]:
-        r = self._callee_taint.get(id(callee))
+    def _is_logger_stmt(self, e: Expr) -> bool:
+        if e.kind != "call" or e.block is not None:
+            return False
+        if not all(self._pure(a) for a in e.args + list(e.kwargs.values())):
+            return False
+        r = e.receiver
         if r is None:
-            if self.depth + 1 > MAX_DEPTH:
-                r = [f"{callee.file}:{callee.line} recursion cap reached in {callee.name}"]
-            else:
-                self._callee_taint[id(callee)] = []  # cycle guard
-                r = _Run(self.project, self._owner_cls(callee), self.depth + 1, callee.file).taint_stmts(callee.body)
-            self._callee_taint[id(callee)] = r
-        return r
+            return e.name in ("puts", "p", "pp", "print")
+        if e.name not in LOG_LEVELS:
+            return False
+        if r.kind == "call" and r.name == "logger" and r.receiver is None and not r.args:
+            return True
+        return r.kind == "call" and r.name == "logger" and not r.args and r.receiver is not None \
+            and r.receiver.kind == "const" and r.receiver.value == "Rails"
 
-    def _session_ish(self, e: Expr | None) -> bool:
-        return e is not None and e.kind == "call" and e.name in ("session", "warden") and not e.args
+    def _top_deny_call(self, e: Expr) -> Expr | None:
+        while e.kind == "call" and e.name in _AND | _OR and e.receiver is not None:
+            e = e.receiver
+        if e.kind == "call" and self.effect(e)[0] == "deny":
+            return e
+        return None
 
-    def _unsafe_call(self, e: Expr) -> str | None:
-        """Reason when this call may change identity or run unknown code, else None."""
-        n = e.name
-        if n in _OPERATOR_NAMES:
+    def _untrusted_stmt(self, s: Stmt) -> str | None:
+        k = s.kind
+        if k in ("assign", "opassign"):
+            ts = s.target.args if s.target is not None and s.target.kind == "array" else [s.target]
+            if any(t is None or t.kind != "lvar" for t in ts):
+                return "assignment to a non-local target"
+            return None if self._pure(s.expr) else "assignment from a non-pure expression"
+        if k == "expr":
+            e = s.expr
+            if e is None or self._pure(e) or (e.kind == "call" and self._is_logger_stmt(e)):
+                return None
+            d = self._top_deny_call(e) if e.kind == "call" else None
+            if d is not None and all(self._pure(a) for a in d.args + list(d.kwargs.values())):
+                return self._untrusted_stmts(d.block.body) if d.block is not None else None
+            return f"statement {e.name or e.kind} is not provably inert"
+        if k in ("return", "next", "break"):
+            if s.expr is None or self._pure(s.expr):
+                return None
+            d = self._top_deny_call(s.expr) if s.expr.kind == "call" else None
+            return None if d is not None and all(self._pure(a) for a in d.args + list(d.kwargs.values())) \
+                else "return value is not pure"
+        if k == "if":
+            if not self._pure(s.cond):
+                return "condition is not pure"
+            return self._untrusted_stmts(s.then) or self._untrusted_stmts(s.orelse)
+        if k == "case":
+            if not self._pure(s.expr):
+                return "case subject is not pure"
+            for c in s.then:
+                if not all(self._pure(x) for x in (c.cond.args if c.cond is not None else [])):
+                    return "case pattern is not pure"
+                r = self._untrusted_stmts(c.then)
+                if r:
+                    return r
+            return self._untrusted_stmts(s.orelse)
+        if k == "begin":
+            for part in (s.then, s.orelse, s.ensure):
+                r = self._untrusted_stmts(part)
+                if r:
+                    return r
+            for rc in s.rescues:
+                r = self._untrusted_stmts(rc.body)
+                if r:
+                    return r
             return None
-        if n in MUTATING_CALLS or n.endswith("=") or n.endswith("!") or n in IDENTITY_SETTERS:
-            if self.effect(e)[0] == "deny":
-                return None  # a deny statement (authenticator, raise ...)
-            return f"{n} (mutating / dynamic call)"
-        if e.receiver is not None and e.receiver.kind != "self":
-            if self._session_ish(e.receiver) and n not in SESSION_READS:
-                return f"{n} on {e.receiver.name} (not a plain read)"
-            return None
-        kind, what, _ = self.effect(e)
-        if kind == "deny":
-            return None
-        if kind == "unknown":
-            return what
-        if n == "yield":
-            return "yield"
-        for c in self._targets(e):
-            r = self.callee_taint(c)
+        if k == "loop":
+            return "condition is not pure" if not self._pure(s.cond) else self._untrusted_stmts(s.then)
+        return f"{k} is not provably inert"
+
+    def _untrusted_stmts(self, stmts: list[Stmt]) -> str | None:
+        for st in stmts:
+            r = self._untrusted_stmt(st)
             if r:
-                return r[0]
+                return f"line {st.line}: {r}"
         return None
 
     def taint_stmts(self, stmts: list[Stmt]) -> list[str]:
-        """Allowlist: every statement before a guard must be provably unable to
-        change identity; anything not recognised is reported."""
         out: list[str] = []
-        idx = _index(self.project)
-        for s in _walk_stmts(stmts):
-            if s.kind == "yield":
-                out.append(self.at(s.line, "yield runs the action or caller code"))
-            t = s.target
-            if s.kind in ("assign", "opassign") and t is not None:
-                ts = t.args if t.kind == "array" else [t]
-                for t in ts:
-                    if t is None or t.kind == "lvar":
-                        continue
-                    if t.kind == "ivar":
-                        v = str(t.value)
-                        if v.startswith("@current_") or v in IDENTITY_IVARS or v in idx.identity_ivars:
-                            out.append(self.at(s.line, f"assignment to identity variable {v}"))
-                    elif t.kind == "call" and t.name == "[]" and t.receiver is not None \
-                            and not self._session_ish(t.receiver) and t.receiver.kind != "self" \
-                            and not (t.receiver.kind == "call" and t.receiver.name == "session"):
-                        pass  # h[:k] = v on an ordinary object
-                    else:
-                        out.append(self.at(s.line, "assignment through a setter / session / unknown target"))
-            for e in _stmt_exprs(s):
-                if e.kind == "other" and e.value in ("super", "yield"):
-                    out.append(self.at(e.line, f"{e.value} (runs the action / unknown code)"))
-                elif e.kind == "call":
-                    why = self._unsafe_call(e)
-                    if why:
-                        out.append(self.at(e.line, why))
+        for st in stmts:
+            r = self._untrusted_stmt(st)
+            if r:
+                out.append(self.at(st.line, r))
         return out
+
+    def _identity_defs(self, n: str) -> list[MethodIR]:
+        defs = [c for c in [self.project.find_method(self.cls, n) if self.cls else None] if c is not None]
+        if not defs and self.cls is None:
+            defs = list(_index(self.project).defs.get(n, []))
+        return defs
+
+    def _has_devise(self) -> bool:
+        v = self.project.cache.get("deny_devise")
+        if v is None:
+            v = False
+            for name in ("Gemfile", "Gemfile.lock"):
+                if re.search(r"\bdevise\b", read_text_safe(self.project.root / name)):
+                    v = True
+            self.project.cache["deny_devise"] = v
+        return v
+
+    def _guard_unsafe(self, cond: Expr | None, line: int) -> str | None:
+        if self.dirty:
+            return self.at(line, f"absence guard not trusted: identity may change earlier ({self.dirty[0]})")
+        for e in _expr_tree(cond):
+            if e.kind != "call" or e.receiver is not None:
+                continue
+            if not (USER_VALUE_RE.match(e.name) or SIGNED_IN_PRED_RE.match(e.name)):
+                continue
+            if not all(self._identity_ok(c, 0) for c in self._identity_defs(e.name)):
+                return self.at(line, f"identity method {e.name} may return a non-nil default")
+        return None
+
+    def absent_branch(self, s: Stmt) -> str | None:
+        br = _absent_branch(s)
+        if br is None:
+            return None
+        why = self._guard_unsafe(s.cond, s.line)
+        if why:
+            self.unknowns.append(why)
+            return None
+        return br
 
     def _identity_ok(self, m: MethodIR, depth: int) -> bool:
         """Every return value of an identity method is a recognised lookup."""
@@ -570,9 +660,9 @@ class _Run:
             if n in _BOOL_WRAPPERS and e.receiver is not None and not e.args:
                 return ok(e.receiver, owner, loc, seen)
             if e.receiver is None and (USER_VALUE_RE.match(n) or SIGNED_IN_PRED_RE.match(n)) and not e.args:
-                defs = [c for c in [self.project.find_method(self.cls, n) if self.cls else None] if c is not None]
-                if not defs and self.cls is None:
-                    defs = idx.defs.get(n, [])
+                defs = self._identity_defs(n)
+                if not defs:
+                    return self._has_devise()
                 return all(self._identity_ok(c, depth + 1) for c in defs)
             return False
 

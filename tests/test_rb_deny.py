@@ -396,7 +396,7 @@ def test_unconditional_deny_after_unknown_code_still_denies(tmp_path):
 
 
 def test_clean_prefix_keeps_guard_denying(tmp_path):
-    assert classify(tmp_path, "@a = 1\nputs 'x'\nhead 401 unless current_user")[0] == DENIES
+    assert classify(tmp_path, "a = 1\nputs 'x'\nhead 401 unless current_user")[0] == DENIES
 
 
 @pytest.mark.parametrize("extra", [
@@ -450,6 +450,7 @@ def test_i6_lookup_identity_method_keeps_verdict(tmp_path):
     ident = "  def current_user\n    @current_user ||= User.find_by(id: session[:user_id])\n  end\n"
     assert classify(tmp_path, "head 401 unless current_user", extra=HELPERS + ident)[0] == DENIES
     reset_cache()
+    (tmp_path / "Gemfile").write_text("gem 'devise'\n", encoding="utf-8")  # current_user is Devise's helper
     ident = "  def logged_in?\n    !!current_user\n  end\n"
     assert classify(tmp_path, "head 401 unless logged_in?", extra=HELPERS + ident)[0] == DENIES
     reset_cache()
@@ -500,9 +501,6 @@ def test_c2_r2_ivar_read_by_identity_method(tmp_path):
 @pytest.mark.parametrize("body", [
     "x = params[:a]\nhead 401 unless current_user",
     "puts 'x'\nlogger.info('y')\nhead 401 unless current_user",
-    "@a = 1\nflash[:n] = 'a'\nhead 401 unless current_user",
-    "x = session[:locale]\nh = {}\nh[:a] = 1\nhead 401 unless current_user",
-    "@list.map { |y| y.to_s }\nhead 401 unless current_user",
     "Rails.logger.info('x')\nhead 401 unless session[:user_id]",
     "x = session.fetch(:a, 1)\nhead 401 unless session[:user_id]",
     "x = session.key?(:a)\nhead 401 unless session[:user_id]",
@@ -538,3 +536,63 @@ def test_i6_r2_non_lookup_defaults(tmp_path, ident):
 ])
 def test_i6_r2_lookup_identity_methods_keep_verdict(tmp_path, ident):
     assert classify(tmp_path, "head 401 unless current_user", extra=HELPERS + "  " + ident + "\n")[0] == DENIES
+
+
+# -- fix round 3: true allowlist for the prefix before a guard -----------------
+ID_COOKIES = "  def current_user\n    cookies[:user_id] && User.find_by(id: cookies[:user_id])\n  end\n"
+
+
+@pytest.mark.parametrize("body,ident", [
+    ("cookies[:user_id] = params[:u]\nhead 401 unless current_user", ID_COOKIES),
+    ("Thread.current[:user_id] = params[:u]\nhead 401 unless current_user",
+     "  def current_user\n    User.find_by(id: Thread.current[:user_id])\n  end\n"),
+    ("establish_identity?(params[:u])\nhead 401 unless current_user", ""),
+    ("Current.set_user_id(params[:u])\nhead 401 unless current_user",
+     "  def current_user\n    User.find_by(id: Current.user_id)\n  end\n"),
+    ("auth.set_user_id(params[:u])\nhead 401 unless current_user",
+     "  def current_user\n    User.find_by(id: session[:user_id])\n  end\n"),
+    ("flash[:x] = 1\nhead 401 unless current_user", ""),
+    ("h = {}\nh[:a] = 1\nhead 401 unless current_user", ""),
+    ("@a = 1\nhead 401 unless current_user", ""),
+    ("@list.map { |y| y.to_s }\nhead 401 unless current_user", ""),
+    ("$g = 1\nhead 401 unless current_user", ""),
+    ("reset_session\nhead 401 unless session[:user_id]", ""),
+    ("foo.bar(1)\nhead 401 unless current_user", ""),
+])
+def test_r3_prefix_allowlist_escapes(tmp_path, body, ident):
+    not_denies(tmp_path, body, extra=HELPERS + ident)
+
+
+@pytest.mark.parametrize("body", [
+    "id = params[:id].to_i\nhead 401 unless current_user",
+    "Rails.logger.info('x')\nhead 401 unless current_user",
+    "logger.debug(\"a #{params[:x]}\")\nhead 401 unless current_user",
+    "x ||= params[:a]\nhead 401 unless current_user",
+    "name = request.headers['X-A'].to_s.strip.downcase\nhead 401 unless current_user",
+    "x = cookies.signed[:a]\nhead 401 unless current_user",
+    "head 401 unless params[:k]\nhead 401 unless current_user",
+])
+def test_r3_pure_prefix_keeps_guard(tmp_path, body):
+    assert classify(tmp_path, body)[0] == DENIES
+
+
+def test_i6_r3_identity_calls_unresolved(tmp_path):
+    for ident in ["  def current_user\n    current_admin\n  end\n",
+                  "  def current_user\n    @u ||= current_account\n  end\n",
+                  "  def current_user\n    current_admin\n  end\n  def current_admin\n    User.guest\n  end\n"]:
+        reset_cache()
+        v, reasons = not_denies(tmp_path, "head 401 unless current_user", extra=HELPERS + ident)
+        assert any("non-nil default" in r for r in reasons)
+
+
+def test_i6_r3_devise_in_gemfile_makes_helper_acceptable(tmp_path):
+    ident = "  def current_user\n    current_admin\n  end\n"
+    (tmp_path / "Gemfile").write_text("gem 'rails'\ngem 'devise'\n", encoding="utf-8")
+    assert classify(tmp_path, "head 401 unless current_user", extra=HELPERS + ident)[0] == DENIES
+    reset_cache()
+    (tmp_path / "Gemfile").write_text("gem 'rails'\n", encoding="utf-8")
+    not_denies(tmp_path, "head 401 unless current_user", extra=HELPERS + ident)
+    reset_cache()
+    (tmp_path / "Gemfile").unlink()
+    (tmp_path / "Gemfile.lock").write_text("GEM\n  specs:\n    devise (4.9.3)\n", encoding="utf-8")
+    assert classify(tmp_path, "head 401 unless current_user", extra=HELPERS + ident)[0] == DENIES

@@ -153,3 +153,14 @@ MUTATING_CALLS = {"merge", "store", "update", "replace", "delete", "clear", "[]=
                   "instance_exec", "class_eval", "eval", "push", "concat", "<<", "insert", "unshift"}
 # The only calls trusted on `session` / `warden` before an absence guard.
 SESSION_READS = {"[]", "fetch", "key?", "has_key?", "include?", "user", "authenticated?"}
+
+# Prefix allowlist (statements trusted before an absence guard).
+PURE_METHODS = {"to_s", "to_i", "to_sym", "presence", "present?", "blank?", "nil?", "empty?", "strip",
+                "downcase", "upcase", "==", "!=", "[]", "fetch", "dig", "size", "length", "include?",
+                "start_with?", "end_with?"}
+PURE_ROOTS = {"params", "request", "session", "cookies", "headers", "env", "flash"}
+REQUEST_READS = {"headers", "env", "params", "cookies", "host", "path", "url", "fullpath", "method", "ip",
+                 "remote_ip", "user_agent", "referer", "referrer", "format", "content_type", "authorization",
+                 "original_url", "query_parameters", "request_parameters", "get?", "post?", "put?", "patch?",
+                 "delete?", "head?", "xhr?", "ssl?"}
+LOG_LEVELS = {"debug", "info", "warn", "error", "fatal", "tagged"}
