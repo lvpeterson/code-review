@@ -284,7 +284,7 @@ def owasp_for(check_id: str, api_surface: bool = False) -> dict[str, str]:
 # MVC, ASP.NET MVC, net/http) are too vague to guess from the name; those
 # analyzers either stamp Route.meta["api_surface"] (Spring: @RestController,
 # ASP.NET Core: [ApiController] or a minimal-API route) or stay False.
-API_FRAMEWORKS = frozenset({"fastapi", "gin", "hono"})
+API_FRAMEWORKS = frozenset({"fastapi", "gin", "grape", "hono"})
 
 
 def api_surface_for(result, finding) -> bool:

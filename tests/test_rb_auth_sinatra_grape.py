@@ -1,0 +1,267 @@
+import pytest
+
+from languages.ruby.engine import auth as auth_mod
+from languages.ruby.engine.auth import PROTECTED, UNKNOWN, UNPROTECTED, AuthInfo
+from languages.ruby.engine.auth_rack import (pattern_applies, resolve_grape, resolve_grape_safe, resolve_sinatra,
+                                             resolve_sinatra_safe)
+from languages.ruby.engine.grape_routes import grape_routes
+from languages.ruby.engine.project import get_project, reset_cache
+from languages.ruby.engine.sinatra_routes import sinatra_apps
+
+
+@pytest.fixture(autouse=True)
+def _reset():
+    reset_cache()
+    yield
+    reset_cache()
+
+
+def w(root, rel, text):
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+
+
+def sin(root, files):
+    files = {"Gemfile": "gem 'sinatra'\n", **files}
+    for rel, t in files.items():
+        w(root, rel, t)
+    reset_cache()
+    p = get_project(root)
+    apps, routes = sinatra_apps(p)
+    amap = {a.name: a for a in apps}
+    return p, {r.path: resolve_sinatra(p, amap[r.app], r) for r in routes}
+
+
+def grp(root, files, mounts=None):
+    for rel, t in files.items():
+        w(root, rel, t)
+    reset_cache()
+    p = get_project(root)
+    return p, {r.path: resolve_grape(p, r) for r in grape_routes(p, mounts)}
+
+
+BASE = "require 'sinatra/base'\n"
+APP_GET = "class App < Sinatra::Base\n  get '/a' do\n    'a'\n  end\nend\n"
+
+
+# ---- Sinatra ----
+def test_reexports():
+    assert auth_mod.resolve_sinatra is resolve_sinatra and auth_mod.resolve_grape_safe is resolve_grape_safe
+    assert auth_mod.resolve_sinatra_safe is resolve_sinatra_safe and auth_mod.resolve_grape is resolve_grape
+
+
+def test_before_all_protects_every_route(tmp_path):
+    src = ("require 'sinatra'\nbefore do\n  halt 401 unless session[:uid]\nend\nget '/a' do\n  'a'\nend\n"
+           "get '/b' do\n  'b'\nend\n")
+    _, r = sin(tmp_path, {"app.rb": src})
+    assert r["/a"].state == r["/b"].state == PROTECTED
+    assert r["/a"].source == "before filter (app.rb:2)"
+
+
+def test_pattern_filter_protects_only_matching(tmp_path):
+    src = ("require 'sinatra'\nbefore '/admin/*' do\n  halt 401 unless session[:uid]\nend\n"
+           "get '/admin/x' do\n  'a'\nend\nget '/public' do\n  'b'\nend\n")
+    _, r = sin(tmp_path, {"app.rb": src})
+    assert r["/admin/x"].state == PROTECTED
+    assert r["/public"].state == UNPROTECTED
+
+
+def test_pattern_matching_rules():
+    assert pattern_applies("/admin/*", "/admin/a/b") is True
+    assert pattern_applies("/u/:id", "/u/5") is True
+    assert pattern_applies("/u/:id", "/u/5/x") is False
+    assert pattern_applies("/admin/*", "/public") is False
+    assert pattern_applies("/admin/*", "/admin/:id") is True
+    assert pattern_applies("/a/:x", "/a/*") is None
+    assert pattern_applies("/admin/*", "/:s/panel") is None
+    assert pattern_applies("regex:/x", "/x") is None
+    assert pattern_applies(None, "/x") is True
+
+
+def test_conditioned_and_regex_filters_unknown(tmp_path):
+    src = ("require 'sinatra'\nbefore '/x', provides: :json do\n  halt 401 unless session[:uid]\nend\n"
+           "get '/x' do\n  'a'\nend\n")
+    _, r = sin(tmp_path, {"app.rb": src})
+    assert r["/x"].state == UNKNOWN
+    reset_cache()
+    src = "require 'sinatra'\nbefore %r{/x} do\n  halt 401 unless session[:uid]\nend\nget '/x' do\n  'a'\nend\n"
+    _, r = sin(tmp_path, {"app.rb": src})
+    assert r["/x"].state == UNKNOWN
+
+
+def test_config_ru_known_middleware_protects(tmp_path):
+    files = {"app.rb": BASE + APP_GET,
+             "config.ru": "require './app'\nuse Rack::Auth::Basic, 'r' do |u, p|\n  u == 'x' && p == ENV['P']\nend\nrun App\n"}
+    _, r = sin(tmp_path, files)
+    assert r["/a"].state == PROTECTED
+    assert r["/a"].source == "use Rack::Auth::Basic (config.ru:2)"
+
+
+def test_always_true_basic_block_is_unknown(tmp_path):
+    files = {"app.rb": BASE + APP_GET, "config.ru": "use Rack::Auth::Basic do |u, p|\n  true\nend\nrun App\n"}
+    _, r = sin(tmp_path, files)
+    assert r["/a"].state == UNKNOWN
+
+
+def test_conditional_middleware_unknown(tmp_path):
+    files = {"app.rb": BASE + APP_GET, "config.ru": "use Rack::Auth::Basic if ENV['AUTH']\nrun App\n"}
+    _, r = sin(tmp_path, files)
+    assert r["/a"].state == UNKNOWN
+
+
+def test_project_middleware_denying_is_unknown(tmp_path):
+    files = {"app.rb": BASE + "class App < Sinatra::Base\n  use Gate\n  get '/a' do\n    'a'\n  end\nend\n",
+             "gate.rb": "class Gate\n  def call(env)\n    [401, {}, []]\n  end\nend\n"}
+    _, r = sin(tmp_path, files)
+    assert r["/a"].state == UNKNOWN
+
+
+def test_other_middleware_ignored(tmp_path):
+    files = {"app.rb": BASE + "class App < Sinatra::Base\n  use Rack::Deflater\n  get '/a' do\n    'a'\n  end\nend\n"}
+    _, r = sin(tmp_path, files)
+    assert r["/a"].state == UNPROTECTED
+
+
+def test_unresolved_middleware_unknown(tmp_path):
+    files = {"app.rb": BASE + "class App < Sinatra::Base\n  use make_mw\n  get '/a' do\n    'a'\n  end\nend\n"}
+    _, r = sin(tmp_path, files)
+    assert r["/a"].state == UNKNOWN
+
+
+def test_helper_resolved_from_app_helpers(tmp_path):
+    src = ("class App < Sinatra::Base\n  helpers do\n    def current_user\n      session[:uid]\n    end\n"
+           "    def authenticate!\n      halt 401 unless current_user\n    end\n  end\n"
+           "  before { authenticate! }\n  get '/a' do\n    'a'\n  end\nend\n")
+    _, r = sin(tmp_path, {"app.rb": BASE + src})
+    assert r["/a"].state == PROTECTED
+
+
+def test_noop_helper_not_trusted(tmp_path):
+    src = ("class App < Sinatra::Base\n  helpers do\n    def authenticate!\n      true\n    end\n  end\n"
+           "  before { authenticate! }\n  get '/a' do\n    'a'\n  end\nend\n")
+    _, r = sin(tmp_path, {"app.rb": BASE + src})
+    assert r["/a"].state != PROTECTED
+
+
+def test_inline_route_guard(tmp_path):
+    src = "require 'sinatra'\nget '/a' do\n  halt 401 unless session[:uid]\n  'a'\nend\nget '/b' do\n  'b'\nend\n"
+    _, r = sin(tmp_path, {"app.rb": src})
+    assert r["/a"].state == PROTECTED and r["/b"].state == UNPROTECTED
+
+
+def test_namespace_filter_scope(tmp_path):
+    src = ("require 'sinatra'\nrequire 'sinatra/namespace'\nnamespace '/api' do\n  before do\n"
+           "    halt 401 unless session[:uid]\n  end\n  get '/x' do\n    'a'\n  end\nend\nget '/home' do\n  'h'\nend\n")
+    _, r = sin(tmp_path, {"app.rb": src})
+    assert r["/api/x"].state == PROTECTED
+    assert r["/home"].state == UNPROTECTED
+
+
+def test_partial_app_unknown(tmp_path):
+    src = "class App < Sinatra::Base\n  get '/a' do\n    'a'\n  end\n  def broken(\nend\n"
+    _, r = sin(tmp_path, {"app.rb": BASE + src})
+    assert r["/a"].state == UNKNOWN
+
+
+def test_custom_route_condition_unknown(tmp_path):
+    src = "require 'sinatra'\nget '/a', auth: :user do\n  'a'\nend\n"
+    _, r = sin(tmp_path, {"app.rb": src})
+    assert r["/a"].state == UNKNOWN
+
+
+def test_sinatra_safe_wraps_exceptions(tmp_path):
+    p, _ = sin(tmp_path, {"app.rb": "require 'sinatra'\nget '/a' do\n  'a'\nend\n"})
+    apps, routes = sinatra_apps(p)
+    info = resolve_sinatra_safe(p, None, routes[0])
+    assert info.state == UNKNOWN and info.reasons and isinstance(info, AuthInfo)
+
+
+# ---- Grape ----
+HELP = ("  helpers do\n    def current_user\n      @current_user ||= User.find_by(token: headers['X-Token'])\n    end\n"
+        "    def authenticate!\n      error!('401 Unauthorized', 401) unless current_user\n    end\n  end\n")
+
+
+def test_grape_filter_with_project_helper_protected(tmp_path):
+    src = f"class API < Grape::API\n{HELP}  before {{ authenticate! }}\n  get :ping do\n    {{ ok: 1 }}\n  end\nend\n"
+    _, r = grp(tmp_path, {"app/api.rb": src})
+    assert r["/ping"].state == PROTECTED
+
+
+def test_grape_no_filter_unprotected(tmp_path):
+    _, r = grp(tmp_path, {"app/api.rb": "class API < Grape::API\n  get :ping do\n    1\n  end\nend\n"})
+    assert r["/ping"].state == UNPROTECTED
+
+
+def test_grape_filter_unresolved_and_noop_helper(tmp_path):
+    src = "class API < Grape::API\n  before(&:check!)\n  get :ping do\n    1\n  end\nend\n"
+    _, r = grp(tmp_path, {"app/api.rb": src})
+    assert r["/ping"].state == UNKNOWN
+    reset_cache()
+    src = ("class API < Grape::API\n  helpers do\n    def authenticate!\n      true\n    end\n  end\n"
+           "  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n")
+    _, r = grp(tmp_path, {"app/api.rb": src})
+    assert r["/ping"].state != PROTECTED
+
+
+def test_grape_last_helper_definition_wins(tmp_path):
+    src = ("class API < Grape::API\n  helpers do\n    def authenticate!\n      error!('x', 401)\n    end\n  end\n"
+           "  helpers do\n    def authenticate!\n      true\n    end\n  end\n"
+           "  before { authenticate! }\n  get :ping do\n    1\n  end\nend\n")
+    _, r = grp(tmp_path, {"app/api.rb": src})
+    assert r["/ping"].state != PROTECTED
+
+
+def test_grape_http_basic_and_scope(tmp_path):
+    src = ("class API < Grape::API\n  namespace :a do\n    http_basic do |u, p|\n      u == 'x' && p == ENV['P']\n    end\n"
+           "    get :in do\n      1\n    end\n  end\n  get :out do\n    2\n  end\nend\n")
+    _, r = grp(tmp_path, {"app/api.rb": src})
+    assert r["/a/in"].state == PROTECTED
+    assert r["/out"].state == UNPROTECTED
+
+
+def test_grape_http_basic_after_route_does_not_apply(tmp_path):
+    src = ("class API < Grape::API\n  get :early do\n    1\n  end\n  http_basic do |u, p|\n    u == 'x'\n  end\n"
+           "  get :late do\n    2\n  end\nend\n")
+    _, r = grp(tmp_path, {"app/api.rb": src})
+    assert r["/early"].state == UNPROTECTED and r["/late"].state == PROTECTED
+
+
+def test_grape_doorkeeper_filter(tmp_path):
+    src = "class API < Grape::API\n  before { doorkeeper_authorize! }\n  get :ping do\n    1\n  end\nend\n"
+    _, r = grp(tmp_path, {"app/api.rb": src})
+    assert r["/ping"].state == PROTECTED
+
+
+def test_grape_oauth2_needs_wine_bouncer_and_attaches_to_next_route(tmp_path):
+    body = "  oauth2 'public'\n  get :a do\n    1\n  end\n  get :b do\n    2\n  end\nend\n"
+    _, r = grp(tmp_path, {"app/api.rb": "class API < Grape::API\n" + body})
+    assert r["/a"].state == UNKNOWN          # no wine_bouncer middleware evidence
+    reset_cache()
+    files = {"app/api.rb": "class API < Grape::API\n  use ::WineBouncer::OAuth2\n" + body,
+             "Gemfile": "gem 'wine_bouncer'\n"}
+    _, r = grp(tmp_path, files)
+    assert r["/a"].state == PROTECTED and r["/b"].state == UNPROTECTED
+
+
+def test_grape_mount_ctx_inherited(tmp_path):
+    p, _ = grp(tmp_path, {"app/api.rb": "class API < Grape::API\n  get :ping do\n    1\n  end\nend\n"})
+    route = grape_routes(p)[0]
+    ctx = {"auth": [{"mode": "authenticate", "scope": "user", "file": "config/routes.rb", "line": 3}],
+           "constraints": [], "defaults": {}, "mount": None}
+    assert resolve_grape(p, route, mount_ctx=ctx).state == PROTECTED
+    assert resolve_grape(p, route, mount_ctx=None).state == UNPROTECTED
+
+
+def test_grape_partial_api_unknown(tmp_path):
+    src = "class API < Grape::API\n  get :ping do\n    1\n  end\n  def broken(\nend\n"
+    _, r = grp(tmp_path, {"app/api.rb": src})
+    assert r["/ping"].state == UNKNOWN
+
+
+def test_grape_safe_wraps_exceptions(tmp_path):
+    p, _ = grp(tmp_path, {"app/api.rb": "class API < Grape::API\n  get :ping do\n    1\n  end\nend\n"})
+    route = grape_routes(p)[0]
+    route.block = None   # forces an AttributeError inside the resolver
+    info = resolve_grape_safe(p, route)
+    assert info.state == UNKNOWN and "AttributeError" in info.reasons[0]

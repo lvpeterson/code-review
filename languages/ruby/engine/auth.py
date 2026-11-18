@@ -615,3 +615,15 @@ def rails_auth_note(project: RubyProject) -> tuple[str, int, str] | None:
     except Exception:  # noqa: BLE001
         return None
     return None
+
+
+# -- Sinatra / Grape resolvers live in auth_rack (which imports this module);
+# re-exported lazily so neither import order creates a cycle.
+_RACK_EXPORTS = ("resolve_sinatra", "resolve_grape", "resolve_sinatra_safe", "resolve_grape_safe")
+
+
+def __getattr__(name: str):
+    if name in _RACK_EXPORTS:
+        from languages.ruby.engine import auth_rack
+        return getattr(auth_rack, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

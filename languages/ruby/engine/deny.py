@@ -128,6 +128,7 @@ class _Index:
     def __init__(self) -> None:
         self.defs: dict[str, list[MethodIR]] = {}
         self.tricky: set[str] = set()   # alias / alias_method / define_method / class_eval def
+        self.helper_names: set[str] = set()   # `def` directly inside a `helpers do ... end` block
         self.wild = False               # a non-literal redefinition exists somewhere
         self.ivar_assigns: dict[str, list[tuple[Expr | None, MethodIR]]] = {}
         self.identity_ivars: set[str] = set()   # ivars read/written by identity methods
@@ -141,6 +142,21 @@ def _lit_name(e: Expr | None) -> str | None:
     if e.kind == "call" and e.receiver is None and not e.args:
         return e.name  # bareword in `alias new old`
     return None
+
+
+def _helper_def_ids(bodies: list[Stmt]) -> set[int]:
+    """ids of the `def` expressions that are direct statements of a receiver-less
+    `helpers do ... end` block (Sinatra / Grape helpers): real, named definitions
+    that a resolver passes in explicitly through `helpers=`."""
+    out: set[int] = set()
+    for s in walk_stmts(bodies):
+        for e in stmt_exprs(s):
+            if e.kind == "call" and e.receiver is None and e.name == "helpers" and e.block is not None:
+                for st in e.block.body:
+                    x = st.expr
+                    if st.kind == "expr" and x is not None and x.kind == "lambda" and x.value == "def":
+                        out.add(id(x))
+    return out
 
 
 def _index(project: RubyProject) -> _Index:
@@ -160,6 +176,7 @@ def _index(project: RubyProject) -> _Index:
             for st in walk_stmts(m.body):
                 if st.kind in ("assign", "opassign") and st.target is not None and st.target.kind == "ivar":
                     idx.ivar_assigns.setdefault(str(st.target.value), []).append((st.expr, m))
+        helper_defs = _helper_def_ids(bodies)
         for s in walk_stmts(bodies):
             for e in stmt_exprs(s):
                 if e.kind == "other" and e.value == "alias":
@@ -180,7 +197,7 @@ def _index(project: RubyProject) -> _Index:
                     if not ok:
                         idx.wild = True
                 elif e.kind == "lambda" and e.value == "def" and e.name:
-                    idx.tricky.add(e.name)
+                    (idx.helper_names if id(e) in helper_defs else idx.tricky).add(e.name)
     for name, ms in idx.defs.items():
         if USER_VALUE_RE.match(name) or SIGNED_IN_PRED_RE.match(name):
             for m in ms:
@@ -352,7 +369,9 @@ def _absent_branch(s: Stmt) -> str | None:
 
 
 class _Run:
-    def __init__(self, project: RubyProject, cls: str | None, depth: int, file: str):
+    def __init__(self, project: RubyProject, cls: str | None, depth: int, file: str,
+                 helpers: dict[str, MethodIR] | None = None):
+        self.helpers = helpers or {}
         self.project = project
         self.cls = cls
         self.depth = depth
@@ -414,6 +433,10 @@ class _Run:
         idx = _index(self.project)
         if name in idx.tricky:
             return ("unknown", f"{name} is redefined by alias / define_method / class_eval in the project", [])
+        if name in self.helpers:   # a helper in scope (Sinatra / Grape): the caller says which definition wins
+            return self._project_call(name, [self.helpers[name]])
+        if name in idx.helper_names and (not self.cls or self.project.find_method(self.cls, name) is None):
+            return ("unknown", f"{name} is defined in a helpers block that is not in scope here", [])
         callee = self.project.find_method(self.cls, name) if self.cls else None
         if callee is not None:
             return self._project_call(name, [callee])
@@ -458,7 +481,8 @@ class _Run:
         return callee.owner if callee.owner in self.project.classes else None
 
     def _project_call(self, name: str, callees: list[MethodIR]) -> tuple[str, str, list[str]]:
-        results = [classify_method(self.project, self._owner_cls(c), c, self.depth + 1) for c in callees]
+        results = [classify_method(self.project, self._owner_cls(c), c, self.depth + 1, helpers=self.helpers)
+                   for c in callees]
         vs = {v for v, _ in results}
         if vs == {DENIES}:
             return ("deny", f"call to {name} (project method denies)", [])
@@ -598,6 +622,8 @@ class _Run:
         return out
 
     def _identity_defs(self, n: str) -> list[MethodIR]:
+        if n in self.helpers:
+            return [self.helpers[n]]
         defs = [c for c in [self.project.find_method(self.cls, n) if self.cls else None] if c is not None]
         if not defs and self.cls is None:
             defs = list(_index(self.project).defs.get(n, []))
@@ -621,6 +647,10 @@ class _Run:
         idx = _index(self.project)
         if n in idx.tricky or idx.wild:
             return False
+        if n in self.helpers:
+            return self._body_pure(self.helpers[n])
+        if n in idx.helper_names and not (self.cls and self.project.find_method(self.cls, n) is not None):
+            return False
         callee = self.project.find_method(self.cls, n) if self.cls else None
         if callee is not None:
             return self._body_pure(callee)
@@ -643,6 +673,8 @@ class _Run:
         if n in _index(self.project).tricky:
             return f"identity method {n} is redefined by alias / define_method / class_eval in the project"
         defs = self._identity_defs(n)
+        if n in _index(self.project).helper_names and n not in self.helpers and not defs:
+            return f"identity method {n} is defined in a helpers block that is not in scope here"
         if not defs:
             if self._has_auth_gem():
                 return None
@@ -979,7 +1011,7 @@ def _context_unknown(project: RubyProject, cls: str | None, file: str, line: int
 
 
 def classify_method(project: RubyProject, cls: str | None, method: MethodIR,
-                    depth: int = 0) -> tuple[str, list[str]]:
+                    depth: int = 0, helpers: dict[str, MethodIR] | None = None) -> tuple[str, list[str]]:
     f = method.file
     if depth > MAX_DEPTH:
         return UNKNOWN, [f"{f}:{method.line} recursion cap ({MAX_DEPTH}) reached in {method.name}"]
@@ -988,11 +1020,12 @@ def classify_method(project: RubyProject, cls: str | None, method: MethodIR,
     ctx = _context_unknown(project, cls, f, method.line)
     if ctx is not None:
         return UNKNOWN, ctx
-    return _Run(project, cls, depth, f).verdict(method.body)
+    return _Run(project, cls, depth, f, helpers).verdict(method.body)
 
 
 def classify_block(project: RubyProject, cls: str | None, block: Block | list[Stmt],
-                   depth: int = 0, file: str = "") -> tuple[str, list[str]]:
+                   depth: int = 0, file: str = "",
+                   helpers: dict[str, MethodIR] | None = None) -> tuple[str, list[str]]:
     stmts = block.body if isinstance(block, Block) else block
     f = file or _default_file(project, cls)
     line = block.line if isinstance(block, Block) else (stmts[0].line if stmts else 0)
@@ -1001,7 +1034,7 @@ def classify_block(project: RubyProject, cls: str | None, block: Block | list[St
     ctx = _context_unknown(project, cls, f, line)
     if ctx is not None:
         return UNKNOWN, ctx
-    return _Run(project, cls, depth, f).verdict(stmts)
+    return _Run(project, cls, depth, f, helpers).verdict(stmts)
 
 
 # Public names for the auth resolver; the underscore aliases stay for compatibility.

@@ -1,0 +1,558 @@
+"""Effective authentication state of Sinatra and Grape routes.
+
+Same states and the same never-a-false-safe stance as `auth.resolve_rails`:
+PROTECTED only when an authenticator provably applies; UNKNOWN when anything
+that could authenticate (or hide an authenticator) was not understood;
+UNPROTECTED otherwise. Neither framework has an `anonymous` state here: there
+is no way to skip a filter or middleware.
+
+Sinatra (`resolve_sinatra`):
+  * `before` filters apply in declaration order. A filter pattern is matched
+    against `route.app_path` (Sinatra matching: `*` is any run of characters
+    including "/", `:name` one non-empty segment). No pattern = every route;
+    a regex / unresolved pattern, or a filter that carries conditions
+    (`provides:`, `agent:` ...) or sits in a non-literal context, is an
+    unknown candidate. A route whose own path is dynamic is only matched
+    when the answer is certain (identical text, a literal-prefix glob that
+    covers it, or provably disjoint literal prefixes).
+  * Each applicable filter and the route block are classified with deny.py,
+    resolving receiver-less calls against the app's `helpers` (the last
+    definition of a name wins).
+  * Middleware: a known auth middleware -> authenticator, unless it was
+    registered conditionally or its block accepts every credential; an
+    unresolved `use` is unknown; a project class whose `call` returns a
+    401/403 is unknown (the author's call).
+
+Grape (`resolve_grape`): the filters in scope and the endpoint block are
+classified with the helpers in scope; `http_basic` / `http_digest` / `auth`
+and `oauth2` (wine_bouncer) statements in an enclosing scope are
+authenticators; anything not understood is unknown. A mount inside a Rails
+`constraints` lambda or Devise `authenticate` block inherits that context.
+"""
+from __future__ import annotations
+
+import re
+from types import SimpleNamespace
+
+from core.fsutil import read_text_safe
+from languages.ruby.engine.auth import (ANONYMOUS, PROTECTED, UNKNOWN, UNPROTECTED, AuthInfo,  # noqa: F401
+                                        _route_context)
+from languages.ruby.engine.deny import DENIES, NEVER, classify_block, expr_tree, stmt_exprs, walk_stmts
+from languages.ruby.engine.frontend import parse_source
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
+from languages.ruby.engine.project import RubyProject
+from languages.ruby.engine.tables import KNOWN_AUTH_MIDDLEWARE
+
+UNRESOLVED = "{unresolved}"
+_DYN_CHARS = set(":*?(){}|+[]\\<>")
+_BUILTIN_CONDITIONS = {"agent", "host_name", "provides", "user_agent", "host"}
+_MAX_PREFIX = 10   # statements of a route body tried as a guard prefix
+
+
+# -- shared helpers --------------------------------------------------------
+def _helper_map(helpers: list) -> dict[str, MethodIR]:
+    out: dict[str, MethodIR] = {}
+    for m in helpers:
+        out[m.name] = m          # last definition of a name wins
+    return out
+
+
+def _is_lit_true(b: Block | None) -> bool:
+    """A credential block that accepts everything: empty or a literal `true`."""
+    if b is None:
+        return False
+    if not b.body:
+        return True
+    return len(b.body) == 1 and b.body[0].kind == "expr" and b.body[0].expr is not None \
+        and b.body[0].expr.kind == "true"
+
+
+def _file_ir(project: RubyProject, rel: str):
+    fir = project.files.get(rel)
+    if fir is not None:
+        return fir
+    key = ("rack_ir", rel)
+    hit = project.cache.get(key)
+    if hit is None:
+        try:
+            text = read_text_safe(project.root / rel)
+        except OSError:
+            text = ""
+        hit = parse_source(text, rel) if text else False
+        project.cache[key] = hit
+    return hit or None
+
+
+def _ir_stmts(fir) -> list[Stmt]:
+    out = list(fir.top)
+    for c in fir.classes:
+        out += c.body + c.concern_included
+        for m in c.methods + c.concern_class_methods:
+            out += m.body
+    for m in fir.top_methods:
+        out += m.body
+    return out
+
+
+def _calls(fir, names: tuple[str, ...]):
+    for s in walk_stmts(_ir_stmts(fir)):
+        for e in stmt_exprs(s):
+            if e.kind == "call" and e.receiver is None and e.name in names:
+                yield e
+
+
+def _find_block_file(project: RubyProject, blk: Block, names: tuple[str, ...], first: list[str]) -> str:
+    """The file whose `names` call owns this exact Block object (identity)."""
+    cands = list(dict.fromkeys([f for f in first if f] + sorted(project.files)))
+    for rel in cands:
+        fir = _file_ir(project, rel)
+        if fir is None:
+            continue
+        for e in _calls(fir, names):
+            if e.block is blk:
+                return rel
+    return first[0] if first and first[0] else "<unknown>"
+
+
+def _gaps_at(project: RubyProject, line: int, *needles: str, file: str | None = None) -> list[str]:
+    out = []
+    for g in project.gaps:
+        if g.line == line and (file is None or g.file == file) and all(n in g.reason for n in needles):
+            out.append(f"{g.file}:{g.line} {g.reason}")
+    return out
+
+
+def _class_unknowns(project: RubyProject, cls: str | None, what: str) -> list[str]:
+    out: list[str] = []
+    if cls is None or cls not in project.classes:
+        return out
+    for a in project.ancestors(cls):
+        info = project.classes.get(a)
+        if info is not None and info.partial:
+            out.append(f"{what} {a} is partial (syntax error): filters / routes may be missing")
+    if project.is_dynamic(cls):
+        out.append(f"{what} {cls} is dynamic (method_missing / define_method)")
+    return out
+
+
+def _prefix_guard(project: RubyProject, cls: str | None, stmts: list[Stmt], file: str,
+                  helpers: dict[str, MethodIR]) -> int | None:
+    """Line of the statement after which every absent-user path has denied, or None."""
+    n = min(len(stmts), _MAX_PREFIX)
+    for j in range(1, n + 1):
+        v, _ = classify_block(project, cls, stmts[:j], file=file, helpers=helpers)
+        if v == DENIES:
+            return stmts[j - 1].line
+    return None
+
+
+def _wrap_safe(fn, project: RubyProject, route, *args, **kw) -> AuthInfo:
+    try:
+        return fn(project, route, *args, **kw)
+    except Exception as e:  # noqa: BLE001 -- a resolver failure is unknown, never safe
+        info = AuthInfo(UNKNOWN, "none", [f"{type(e).__name__}: {e}"], [], [], [])
+        try:
+            project.gap(getattr(route, "file", ""), getattr(route, "line", 0),
+                        f"auth resolver failed: {info.reasons[0]}")
+        except Exception:  # noqa: BLE001
+            pass
+        return info
+
+
+def _finish(project: RubyProject, route, auth_src: list[str], reasons_auth: list[str], unknowns: list[str],
+            notes: list[str]) -> AuthInfo:
+    if auth_src:
+        return AuthInfo(PROTECTED, auth_src[0], reasons_auth[:3], notes + [f"unresolved: {u}" for u in unknowns], [], [])
+    if unknowns:
+        info = AuthInfo(UNKNOWN, "none", list(unknowns), notes, [], [])
+        project.gap(getattr(route, "file", ""), getattr(route, "line", 0), f"auth state unknown: {unknowns[0]}")
+        return info
+    return AuthInfo(UNPROTECTED, "none", ["no authenticator applies to this route"], notes, [], [])
+
+
+# -- Sinatra pattern matching ---------------------------------------------
+def _literal_prefix(p: str) -> str:
+    for i, c in enumerate(p):
+        if c in _DYN_CHARS:
+            return p[:i]
+    return p
+
+
+def _has_dyn(p: str) -> bool:
+    return any(c in _DYN_CHARS for c in p)
+
+
+def _pat_regex(pat: str):
+    out, i = [], 0
+    while i < len(pat):
+        c = pat[i]
+        if c == "*":
+            out.append(".*")
+        elif c == ":":
+            m = re.match(r":[A-Za-z_]\w*", pat[i:])
+            if m is None:
+                return None
+            out.append("[^/]+")
+            i += len(m.group(0)) - 1
+        elif c in _DYN_CHARS:
+            return None
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return re.compile("".join(out))
+
+
+def pattern_applies(pat: str | None, path: str) -> bool | None:
+    """True / False / None (cannot tell) for a Sinatra filter pattern against
+    a route path (app-relative)."""
+    if pat is None:
+        return True
+    if pat == UNRESOLVED or pat.startswith("regex:") or path == UNRESOLVED or path.startswith("regex:"):
+        return None
+    rx = _pat_regex(pat)
+    if rx is None:
+        return None
+    if not _has_dyn(path):
+        return rx.fullmatch(path) is not None
+    if pat == path:
+        return True
+    lit = _literal_prefix(pat)
+    if pat == lit + "*" and path.startswith(lit) and not _has_dyn(lit):
+        return True            # a literal-prefix glob covers every path with that prefix
+    lp, rp = lit, _literal_prefix(path)
+    if not (lp.startswith(rp) or rp.startswith(lp)):
+        return False           # provably disjoint literal prefixes
+    return None
+
+
+# -- Sinatra middleware ----------------------------------------------------
+def _mw_denies(project: RubyProject, name: str) -> str | None:
+    """Reason when a project middleware class may reject requests (or cannot be read), else None."""
+    cls = project.resolve_const(name, []) or (name if name in project.classes else None)
+    if cls is None:
+        return None
+    anc = project.ancestors(cls)
+    info = project.classes.get(cls)
+    if any(a in KNOWN_AUTH_MIDDLEWARE for a in anc[1:]):
+        return f"project middleware {cls} extends a known auth middleware and may override it"
+    if info is not None and (info.partial or any(project.classes[a].partial for a in anc if a in project.classes)):
+        return f"project middleware {cls} is partial (syntax error): its call method may deny"
+    call = project.find_method(cls, "call")
+    if call is None:
+        return None
+    if call.partial:
+        return f"project middleware {cls}#call is partial"
+    for st in walk_stmts(call.body):
+        for e in stmt_exprs(st):
+            for x in expr_tree(e):
+                if x.kind == "array" and x.args and x.args[0].kind == "int" and x.args[0].value in (401, 403):
+                    return f"project middleware {cls} returns a {x.args[0].value} response ({call.file}:{x.line})"
+                if (x.kind == "call" and x.name == "new" and x.receiver is not None and x.receiver.kind == "const"
+                        and str(x.receiver.value).lstrip(":") == "Rack::Response"
+                        and any(a.kind == "int" and a.value in (401, 403) for a in x.args)):
+                    return f"project middleware {cls} builds a 401/403 Rack::Response ({call.file}:{x.line})"
+    return None
+
+
+def _use_call(project: RubyProject, file: str, line: int, name: str) -> Expr | None:
+    fir = _file_ir(project, file)
+    if fir is None:
+        return None
+    for e in _calls(fir, ("use",)):
+        if e.line == line:
+            return e
+    return None
+
+
+def _middleware(project: RubyProject, app, auth_src: list[str], unknowns: list[str], notes: list[str]) -> None:
+    for entry in app.middleware:
+        name, line, file = entry
+        where = f"{file}:{line}"
+        if name == UNRESOLVED:
+            unknowns.append(f"{where} use with a non-constant middleware")
+            continue
+        cond = _gaps_at(project, line, f"middleware {name}", "may not apply", file=file)
+        if name in KNOWN_AUTH_MIDDLEWARE and name not in project.classes:
+            if cond:
+                unknowns.append(f"use {name} ({where}) is conditional: {cond[0]}")
+                continue
+            e = _use_call(project, file, line, name)
+            if e is None:
+                unknowns.append(f"use {name} ({where}): the use call could not be re-read")
+            elif _is_lit_true(e.block):
+                unknowns.append(f"use {name} ({where}) has a credential block that accepts every request")
+            else:
+                auth_src.append(f"use {name} ({where})")
+            continue
+        why = _mw_denies(project, name) if name != UNRESOLVED else None
+        if name in KNOWN_AUTH_MIDDLEWARE and name in project.classes:
+            why = f"project redefines {name}"
+        if why:
+            unknowns.append(f"{where} {why}")
+    if any(f"app {app.name} mounted with different middleware" in g.reason for g in project.gaps):
+        unknowns.append(f"app {app.name} is mounted with different middleware stacks")
+
+
+# -- Sinatra ---------------------------------------------------------------
+def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
+    auth_src: list[str] = []
+    reasons_auth: list[str] = []
+    unknowns: list[str] = []
+    notes: list[str] = []
+    cls = app.name if app.name in project.classes else None
+    helpers = _helper_map(app.helpers)
+    path = route.app_path or route.path
+
+    unknowns += _class_unknowns(project, cls, "app")
+    if cls is None:
+        for rel in {route.file, app.file}:
+            fir = project.files.get(rel)
+            if fir is not None and (fir.errors or fir.partial_regions):
+                unknowns.append(f"{rel} has syntax errors: classic app filters may be missing")
+    if route.path == UNRESOLVED or str(route.path).startswith("regex:"):
+        notes.append("route path is not a literal: pattern filters cannot be matched")
+
+    # route conditions (custom conditions can authenticate)
+    for k in route.conditions:
+        if str(k).startswith("<") or str(k) not in _BUILTIN_CONDITIONS:
+            unknowns.append(f"{route.file}:{route.line} route condition {k} may authenticate")
+
+    # middleware
+    _middleware(project, app, auth_src, unknowns, notes)
+
+    # filters in declaration order
+    for kind, pat, blk, line in app.filters:
+        if kind != "before":
+            continue
+        ap = pattern_applies(pat, path)
+        if ap is False:
+            continue
+        file = _find_block_file(project, blk, ("before", "after"), [route.file, app.file])
+        desc = f"before filter ({file}:{line})"
+        if ap is None:
+            unknowns.append(f"{desc}: pattern {pat} cannot be matched against {path}")
+            continue
+        gp = _gaps_at(project, line, "before filter")
+        if gp:
+            unknowns.append(f"{desc}: {gp[0]}")
+            continue
+        v, rs = classify_block(project, cls, blk, file=file, helpers=helpers)
+        if v == DENIES:
+            auth_src.append(desc)
+            reasons_auth += rs
+        elif v != NEVER:
+            unknowns.append(f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown"))
+
+    # the route block itself
+    hit = _prefix_guard(project, cls, route.block.body, route.file, helpers)
+    if hit is not None:
+        auth_src.append(f"inline {route.file}:{hit}")
+    return _finish(project, route, auth_src, reasons_auth, unknowns, notes)
+
+
+def resolve_sinatra_safe(project: RubyProject, app, route) -> AuthInfo:
+    return _wrap_safe(lambda p, r, a: resolve_sinatra(p, a, r), project, route, app)
+
+
+# -- Grape -----------------------------------------------------------------
+_GRAPE_VERBS = ("get", "post", "put", "patch", "delete", "head", "options", "route")
+_GRAPE_AUTH = ("http_basic", "http_digest", "auth", "oauth2")
+
+
+def _wine_bouncer_active(project: RubyProject) -> bool:
+    hit = project.cache.get("wine_bouncer_active")
+    if hit is None:
+        gem = False
+        for name in ("Gemfile", "Gemfile.lock"):
+            p = project.root / name
+            if p.is_file() and re.search(r"wine_bouncer", read_text_safe(p)):
+                gem = True
+        used = False
+        if gem:
+            for fir in project.files.values():
+                for e in _calls(fir, ("use",)):
+                    if any(a.kind == "const" and "WineBouncer::OAuth2" in str(a.value) for a in e.args):
+                        used = True
+        hit = gem and used
+        project.cache["wine_bouncer_active"] = hit
+    return hit
+
+
+def _mounted_by(project: RubyProject) -> dict[str, list[str]]:
+    hit = project.cache.get("grape_mounted_by")
+    if hit is None:
+        from languages.ruby.engine.grape_routes import _Walker
+        w = _Walker(project, [])
+        hit = {}
+        for n in sorted(project.classes):
+            if w.is_api(n):
+                for t in w.mount_targets(n):
+                    hit.setdefault(t, []).append(n)
+        project.cache["grape_mounted_by"] = hit
+    return hit
+
+
+def _auth_dsl_authenticator(e: Expr, where: str, project: RubyProject) -> tuple[str | None, str | None]:
+    """-> (authenticator source, unknown reason) for one scoped auth DSL call."""
+    if e.name in ("http_basic", "http_digest"):
+        if e.block is None or _is_lit_true(e.block):
+            return None, f"{where} {e.name} without a credential check (no block or accepts everything)"
+        return f"{e.name} ({where})", None
+    if e.name == "auth":
+        a = e.args[0] if e.args else None
+        if a is not None and a.kind in ("sym", "str") and a.value in ("http_basic", "http_digest"):
+            if e.block is None or _is_lit_true(e.block):
+                return None, f"{where} auth :{a.value} without a credential check"
+            return f"auth :{a.value} ({where})", None
+        return None, f"{where} auth DSL with an unrecognised strategy"
+    # oauth2 (wine_bouncer)
+    vals = list(e.args) + list(e.kwargs.values())
+    if not vals or any(v.kind in ("false", "nil") for v in vals):
+        return None, None      # explicitly turned off: not an authenticator, not unknown
+    if not all(v.kind in ("sym", "str", "array") for v in vals):
+        return None, f"{where} oauth2 with a non-literal argument"
+    if not _wine_bouncer_active(project):
+        return None, f"{where} oauth2 without evidence that wine_bouncer middleware is installed"
+    return f"oauth2 ({where})", None
+
+
+def _scan_scope(project: RubyProject, route, auth_src: list[str], unknowns: list[str]) -> None:
+    """Auth DSL statements (http_basic, http_digest, auth, oauth2) in a scope enclosing the route."""
+    api = route.api
+    if api not in project.classes:
+        return
+    for a in project.ancestors(api):
+        info = project.classes.get(a)
+        if info is None:
+            continue
+        for d in info.defs:
+            _visit(project, route, a, d.file, d.body + d.concern_included, [], False, auth_src, unknowns)
+    for parent in _mounted_by(project).get(api, []):
+        for owner, s in project.class_body(parent):
+            for st in walk_stmts([s]):
+                for e in stmt_exprs(st):
+                    if e.kind == "call" and e.receiver is None and e.name in _GRAPE_AUTH:
+                        unknowns.append(f"{parent} (which mounts {api}) uses {e.name} at line {e.line}: "
+                                        "its scope over this route is not evaluated")
+
+
+def _visit(project: RubyProject, route, owner: str, file: str, stmts: list[Stmt], enclosing: list[Block],
+           cond: bool, auth_src: list[str], unknowns: list[str]) -> None:
+    for idx, s in enumerate(stmts):
+        e = s.expr
+        if s.kind in ("if", "case", "loop", "begin"):
+            for b in [s.then, s.orelse, s.ensure] + [r.body for r in s.rescues]:
+                _visit(project, route, owner, file, b, enclosing, cond or s.kind != "begin", auth_src, unknowns)
+            continue
+        if not (s.kind == "expr" and e is not None and e.kind == "call" and e.receiver is None):
+            continue
+        if e.name in _GRAPE_AUTH:
+            ap = _applies_to(route, owner, file, e.line, enclosing)
+            if ap is None:
+                unknowns.append(f"{file}:{e.line} {e.name} in another file than the route: scope not evaluated")
+            elif ap and not (e.name == "oauth2" and not _attached_oauth2(route, stmts, idx)):
+                src, why = _auth_dsl_authenticator(e, f"{file}:{e.line}", project)
+                if cond:
+                    unknowns.append(f"{file}:{e.line} {e.name} is inside a conditional")
+                elif src:
+                    auth_src.append(src)
+                elif why:
+                    unknowns.append(why)
+        elif e.block is not None:
+            _visit(project, route, owner, file, e.block.body, enclosing + [e.block], cond, auth_src, unknowns)
+
+
+def _applies_to(route, owner: str, file: str, line: int, enclosing: list[Block]) -> bool | None:
+    """Does a scoped DSL statement cover the route? None when the order cannot be established."""
+    if owner != route.api:
+        return not enclosing          # a top-level statement of a superclass applies to every route
+    if file != route.file:
+        return None                   # same class reopened in another file: declaration order unknown
+    if line >= route.line:
+        return False
+    return all(b.line <= route.line <= b.end_line for b in enclosing)
+
+
+def _attached_oauth2(route, stmts: list[Stmt], idx: int) -> bool:
+    """oauth2 is a route setting: it applies to the next route declared after it
+    in the same statement list (only `desc` / `params` ... between)."""
+    for s in stmts[idx + 1:]:
+        e = s.expr
+        if s.kind == "expr" and e is not None and e.kind == "call" and e.receiver is None:
+            if e.name in _GRAPE_VERBS:
+                return e.line == route.line
+            if e.name in ("oauth2", "namespace", "resource", "resources", "group", "segment", "route_param"):
+                return False
+        elif s.kind != "expr":
+            return False
+    return False
+
+
+def _in_block(stmts: list[Stmt], names: tuple[str, ...]) -> list[Expr]:
+    out = []
+    for s in walk_stmts(stmts):
+        for e in stmt_exprs(s):
+            if e.kind == "call" and e.receiver is None and e.name in names:
+                out.append(e)
+    return out
+
+
+def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) -> AuthInfo:
+    auth_src: list[str] = []
+    reasons_auth: list[str] = []
+    unknowns: list[str] = []
+    notes: list[str] = []
+    cls = route.api if route.api in project.classes else None
+    helpers = _helper_map(route.helpers)
+
+    if mount_ctx:
+        a, u, n = _route_context(SimpleNamespace(ctx=mount_ctx))
+        auth_src += a
+        unknowns += u
+        notes += n
+
+    unknowns += _class_unknowns(project, cls, "API")
+    if cls is None:
+        unknowns.append(f"API class {route.api} could not be resolved")
+    if UNRESOLVED in route.path:
+        notes.append("route path has an unresolved segment")
+
+    for blk in route.filters:
+        file = _find_block_file(project, blk, ("before", "before_validation"), [route.file])
+        desc = f"before filter ({file}:{blk.line})"
+        if (len(blk.body) == 1 and blk.body[0].expr is not None and blk.body[0].expr.kind == "other"
+                and blk.body[0].expr.value == "unresolved-filter"):
+            unknowns.append(f"{desc} is not a literal block")
+            continue
+        oa = [e for e in _in_block(blk.body, ("oauth2",))]
+        if oa:
+            src, why = _auth_dsl_authenticator(oa[0], f"{file}:{oa[0].line}", project)
+            if src:
+                auth_src.append(src)
+                continue
+            if why:
+                unknowns.append(why)
+        v, rs = classify_block(project, cls, blk, file=file, helpers=helpers)
+        if v == DENIES:
+            auth_src.append(desc)
+            reasons_auth += rs
+        elif v != NEVER:
+            unknowns.append(f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown"))
+
+    _scan_scope(project, route, auth_src, unknowns)
+
+    oa = _in_block(route.block.body, ("oauth2",))
+    if oa:
+        src, why = _auth_dsl_authenticator(oa[0], f"{route.file}:{oa[0].line}", project)
+        if src:
+            auth_src.append(src)
+        elif why:
+            unknowns.append(why)
+    hit = _prefix_guard(project, cls, route.block.body, route.file, helpers)
+    if hit is not None:
+        auth_src.append(f"inline {route.file}:{hit}")
+    return _finish(project, route, auth_src, reasons_auth, unknowns, notes)
+
+
+def resolve_grape_safe(project: RubyProject, route, mount_ctx: dict | None = None) -> AuthInfo:
+    return _wrap_safe(resolve_grape, project, route, mount_ctx=mount_ctx)
