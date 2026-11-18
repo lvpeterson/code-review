@@ -504,7 +504,7 @@ func (s *scan) maybeRouteNote(call *ast.CallExpr, name string, args []ast.Expr, 
 // ---------------------------------------------------------------------------
 // middleware references and unwrapping
 
-func (s *scan) mwRef(node ast.Expr, c *fnCtx, res string) mwRef {
+func (s *scan) mwRef(node ast.Expr, c *fnCtx, res, fw string) mwRef {
 	node = unparen(node)
 	if call, ok := node.(*ast.CallExpr); ok && len(call.Args) == 1 {
 		conv := s.isConversion(call, c)
@@ -530,6 +530,7 @@ func (s *scan) mwRef(node ast.Expr, c *fnCtx, res string) mwRef {
 		if res == "type" {
 			ref.Resolution = "type"
 		}
+		s.classifyRef(&ref, node.(*ast.FuncLit).Body, nil, c.pkg, fw)
 		return ref
 	}
 	ref.Name = s.bare(target)
@@ -548,6 +549,9 @@ func (s *scan) mwRef(node ast.Expr, c *fnCtx, res string) mwRef {
 	}
 	if typed && res == "type" {
 		ref.Resolution = "type"
+	}
+	if fi := s.funcOfExpr(target, c); fi != nil {
+		s.classifyRef(&ref, fi.decl.Body, fi.obj, fi.pkg, fw)
 	}
 	return ref
 }
@@ -666,13 +670,13 @@ func (s *scan) singleAssign(id *ast.Ident, c *fnCtx) ast.Expr {
 	return defs[0].rhs
 }
 
-func (s *scan) wrapperRefs(wrappers []*ast.CallExpr, c *fnCtx, res string) []mwRef {
+func (s *scan) wrapperRefs(wrappers []*ast.CallExpr, c *fnCtx, res, fw string) []mwRef {
 	var refs []mwRef
 	for _, w := range wrappers {
 		if s.bare(w.Fun) == "StripPrefix" {
 			continue
 		}
-		ref := s.mwRef(w, c, res)
+		ref := s.mwRef(w, c, res, fw)
 		if s.ambig[w] {
 			unknown, reason := "unknown", "ambiguous wrapper: more than one handler argument"
 			ref.Behaviour, ref.Reason = &unknown, &reason
@@ -768,7 +772,7 @@ func (s *scan) register(n *ast.CallExpr, args []ast.Expr, ro *router, verb table
 	terminal, wrappers, strip, child := s.unwrapRouter(handlerArg, c, 0)
 	if child != nil && child != ro {
 		// A sub-router mounted through Handle: no route of its own.
-		s.attach(child, ro, strip, !(strip == nonLiteral || !literal), s.wrapperRefs(wrappers, c, ro.resolution))
+		s.attach(child, ro, strip, !(strip == nonLiteral || !literal), s.wrapperRefs(wrappers, c, ro.resolution, ro.fw))
 		return nil
 	}
 	if ro.fw == "net_http" && spec.PatternEmbedsMethod {
@@ -784,10 +788,10 @@ func (s *scan) register(n *ast.CallExpr, args []ast.Expr, ro *router, verb table
 	}
 	var mws []mwRef
 	for _, a := range extra {
-		mws = append(mws, s.mwRef(a, c, ro.resolution))
+		mws = append(mws, s.mwRef(a, c, ro.resolution, ro.fw))
 	}
-	mws = append(mws, s.wrapperRefs(wrappers, c, ro.resolution)...)
-	return s.emit(n, ro, methods, path, h, hname, mws, c, st)
+	mws = append(mws, s.wrapperRefs(wrappers, c, ro.resolution, ro.fw)...)
+	return s.emit(n, ro, methods, path, h, hname, mws, hnode, c, st)
 }
 
 // refKey identifies a middleware reference by where it was written.
@@ -876,7 +880,7 @@ func (s *scan) handlerLike(e ast.Expr, c *fnCtx) bool {
 }
 
 func (s *scan) emit(n *ast.CallExpr, ro *router, methods []string, path string, h *funcInfo, hname string,
-	mws []mwRef, c *fnCtx, st wstate) *routeRec {
+	mws []mwRef, hnode ast.Node, c *fnCtx, st wstate) *routeRec {
 	file, line := s.loc(n.Pos())
 	f := facts.Route{
 		Framework: ro.fw, Methods: methods, Path: path, HandlerName: hname, Middleware: mws,
@@ -886,6 +890,9 @@ func (s *scan) emit(n *ast.CallExpr, ro *router, methods []string, path string, 
 	if h != nil {
 		id := h.id
 		f.Handler = &id
+	}
+	if hnode != nil {
+		s.classifyHandler(&f, hnode, c, ro.fw)
 	}
 	rec := &routeRec{f: f, ro: ro, ord: len(s.routes)}
 	s.routes = append(s.routes, rec)
@@ -975,7 +982,7 @@ func (s *scan) registerUses(n *ast.CallExpr, name string, args []ast.Expr, ro *r
 		}
 	}
 	for i, a := range args {
-		ref := s.mwRef(a, c, ro.resolution)
+		ref := s.mwRef(a, c, ro.resolution, ro.fw)
 		variadic := n.Ellipsis.IsValid() && i == len(args)-1
 		if variadic {
 			ref.Name += "..." // a spread slice, named as the front end names it
@@ -1013,7 +1020,7 @@ func (s *scan) mount(n *ast.CallExpr, args []ast.Expr, ro *router, mspec tables.
 		s.note("%s:%d: mounted handler at %s is not a known router", file, line, p)
 		return
 	}
-	s.attach(child, ro, prefix, literal, s.wrapperRefs(wrappers, c, ro.resolution))
+	s.attach(child, ro, prefix, literal, s.wrapperRefs(wrappers, c, ro.resolution, ro.fw))
 }
 
 // ---------------------------------------------------------------------------

@@ -39,12 +39,21 @@ func TestGinSetupInOtherFunctionIsComplete(t *testing.T) {
 		t.Fatalf("engine = %+v", routerByID(r, *health.Parent))
 	}
 	for _, rt := range r.Routes {
-		if rt.Resolution != "type" || rt.HandlerAuth != "unknown" || rt.ResponseKind != nil || len(rt.ExtraParams) != 0 {
-			t.Fatalf("route defaults: %+v", rt)
+		wantKind := ""
+		if rt.Path == "/orders/:id" {
+			wantKind = "json"
+		}
+		gotKind := ""
+		if rt.ResponseKind != nil {
+			gotKind = *rt.ResponseKind
+		}
+		if rt.Resolution != "type" || rt.HandlerAuth != "none" || gotKind != wantKind || len(rt.ExtraParams) != 0 {
+			t.Fatalf("route facts: %+v", rt)
 		}
 	}
-	if len(r.Uses) != 1 || r.Uses[0].Middleware.Behaviour != nil || r.Uses[0].Middleware.Reason != nil ||
-		r.Uses[0].Middleware.ReadsCredentials || r.Uses[0].Middleware.Function == nil {
+	// requireAuth reads the Authorization header and aborts with 401 before c.Next()
+	if len(r.Uses) != 1 || r.Uses[0].Middleware.Behaviour == nil || *r.Uses[0].Middleware.Behaviour != "denies" ||
+		r.Uses[0].Middleware.Reason != nil || !r.Uses[0].Middleware.ReadsCredentials || r.Uses[0].Middleware.Function == nil {
 		t.Fatalf("uses: %+v", r.Uses)
 	}
 }
@@ -134,7 +143,8 @@ func TestNetHTTPRootWrapperThroughLocal(t *testing.T) {
 	if w.Router != mux.ID || !reflectEq(mwNames(w.Middleware), []string{"authMW"}) || w.Conditional {
 		t.Fatalf("wrapper = %+v, mux = %+v", w, mux)
 	}
-	if w.Middleware[0].Function == nil || w.Middleware[0].Behaviour != nil {
+	// authMW is in the program and returns next without calling it: analysed, unknown
+	if w.Middleware[0].Function == nil || w.Middleware[0].Behaviour == nil || *w.Middleware[0].Behaviour != "unknown" {
 		t.Fatalf("wrapper ref = %+v", w.Middleware[0])
 	}
 }

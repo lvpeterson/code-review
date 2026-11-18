@@ -26,6 +26,16 @@ Commands:
   generated files are loaded but yield no routes, and `_test.go` functions are
   not listed.
 
+  `internal/mw` fills the analysis fields of those facts: middleware behaviour
+  (`denies`, `never_denies`, `fail_open`, `unknown`), `reads_credentials`, the
+  reason, and per route `handler_auth`, `response_kind` and `extra_params`. It
+  runs the same algorithm as the degraded front end (a deny exit counts as
+  `denies` only when its branch condition derives from credential data), with
+  deny helpers resolved one call level across packages through the type
+  information. A middleware whose body is not in the program (a library, an
+  unresolved name) keeps `behaviour: null` so the Python side consults its
+  catalog; a factory is classified on the handler literal it returns.
+
 Requirements: Go 1.26 or newer (the older of the two supported releases).
 `golang.org/x/tools` v0.53.0 is the newest tag whose `go` directive is at most
 1.26 (it declares 1.26.0); it is vendored under `vendor/` together with

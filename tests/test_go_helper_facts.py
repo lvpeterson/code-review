@@ -166,3 +166,32 @@ def test_helper_grpc_paths_use_the_service_desc(go_helper, apps):
     assert [r["path"] for r in doc["routes"]] == ["/example.orders.Orders/GetOrder"]
     [w] = doc["root_wrappers"]
     assert w["conditional"] is False and [m["name"] for m in w["middleware"]] == ["authInterceptor"]
+
+
+def _behaviours(doc):
+    return {m["name"]: (m["behaviour"], m["reads_credentials"])
+            for r in doc["routes"] for m in r["middleware"]}
+
+
+def test_helper_and_front_end_agree_on_nethttp_middleware_behaviour(go_helper, apps):
+    helper_doc = _facts(go_helper, apps / "nethttp")
+    jsonschema.validate(helper_doc, SCHEMA)
+    front_doc = extract_facts(apps / "nethttp")
+    expected = {"denyingMW": ("denies", True), "passMW": ("never_denies", False),
+                "failOpenMW": ("fail_open", True)}
+    assert _behaviours(helper_doc) == expected
+    assert _behaviours(front_doc) == expected
+    # the same code gets the same handler verdict from both producers
+    helper_auth = {r["path"]: r["handler_auth"] for r in helper_doc["routes"]}
+    front_auth = {r["path"]: r["handler_auth"] for r in front_doc["routes"]}
+    assert helper_auth == front_auth
+    assert set(helper_auth.values()) == {"none"}
+
+
+def test_helper_leaves_library_middleware_unanalysed(go_helper, apps):
+    # a middleware is analysed exactly when its body is in the program (here the one
+    # local Use); a library middleware keeps behaviour null for the catalog
+    doc = _facts(go_helper, apps / "gin")
+    refs = [u["middleware"] for u in doc["middleware_uses"]]
+    assert refs and all((m["behaviour"] is None) == (m["function"] is None) for m in refs)
+    assert [m["behaviour"] for m in refs] == ["denies"]

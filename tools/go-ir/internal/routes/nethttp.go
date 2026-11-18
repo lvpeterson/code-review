@@ -63,7 +63,7 @@ func (s *scan) onServe(call *ast.CallExpr, handler ast.Expr, c *fnCtx, st wstate
 	if ro == nil {
 		return
 	}
-	refs := s.wrapperRefs(wrappers, c, ro.resolution)
+	refs := s.wrapperRefs(wrappers, c, ro.resolution, ro.fw)
 	if len(refs) == 0 {
 		return
 	}

@@ -61,7 +61,7 @@ func (s *scan) grpcOptions(call *ast.CallExpr, ro *router, c *fnCtx) {
 				complete = false
 				continue
 			}
-			refs = append(refs, s.mwRef(ia, c, ro.resolution))
+			refs = append(refs, s.mwRef(ia, c, ro.resolution, ro.fw))
 		}
 	}
 	if call.Ellipsis.IsValid() {
@@ -429,7 +429,11 @@ func (s *scan) grpcService(n *ast.CallExpr, ro *router, svc, service string, d *
 	}
 	for _, m := range methods {
 		s.rpcKinds = append(s.rpcKinds, rpcKind{ro, m.kind})
-		s.emit(n, ro, nil, fmt.Sprintf("/%s/%s", service, m.name), m.fn, m.name, nil, c, st)
+		var hnode ast.Node
+		if m.fn != nil {
+			hnode = m.fn.decl
+		}
+		s.emit(n, ro, nil, fmt.Sprintf("/%s/%s", service, m.name), m.fn, m.name, nil, hnode, c, st)
 	}
 }
 

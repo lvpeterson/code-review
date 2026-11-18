@@ -21,6 +21,7 @@ import (
 
 	"github.com/appsec-review/go-ir/internal/facts"
 	"github.com/appsec-review/go-ir/internal/load"
+	"github.com/appsec-review/go-ir/internal/mw"
 	"github.com/appsec-review/go-ir/internal/tables"
 )
 
@@ -40,6 +41,7 @@ type pkgInfo struct {
 	byName  map[string]*funcInfo
 	methods map[string][]*funcInfo // method name -> declarations in the package
 	typ     *types.Package
+	pp      *packages.Package
 	pvars   map[string]ast.Expr // package-level variables with a value
 }
 
@@ -111,6 +113,7 @@ type scan struct {
 	fnOfLit   map[*ast.FuncLit]*funcInfo
 
 	notes map[string]bool
+	mwMemo map[mwKey]mw.Result
 
 	routers      []*router
 	callMemo     map[*ast.CallExpr]*router
@@ -222,7 +225,7 @@ func (s *scan) note(format string, args ...any) {
 func (s *scan) index() {
 	for _, p := range s.prog.Packages {
 		pi := &pkgInfo{path: p.PkgPath, info: p.TypesInfo, byName: map[string]*funcInfo{},
-			methods: map[string][]*funcInfo{}, typ: p.Types}
+			methods: map[string][]*funcInfo{}, typ: p.Types, pp: p}
 		if pi.info == nil {
 			pi.info = &types.Info{}
 		}

@@ -665,7 +665,7 @@ func (s *scan) derived(call *ast.CallExpr, base *router, g tables.ScopedMethod, 
 	if kind == "inline_group" {
 		prefix, known = "", true
 	}
-	var refs = s.mwRefs(call, g.MiddlewareFrom, c, base.resolution)
+	var refs = s.mwRefs(call, g.MiddlewareFrom, c, base.resolution, base.fw)
 	inherited := base.withMW
 	if kind == "with" {
 		r := s.newRouter(base.fw, "group", call.Pos(), true, base.resolution, base.scope)
@@ -685,13 +685,13 @@ func (s *scan) derived(call *ast.CallExpr, base *router, g tables.ScopedMethod, 
 }
 
 // mwRefs builds references for call.Args[from:] (nothing when from is nil).
-func (s *scan) mwRefs(call *ast.CallExpr, from *int, c *fnCtx, res string) []mwRef {
+func (s *scan) mwRefs(call *ast.CallExpr, from *int, c *fnCtx, res, fw string) []mwRef {
 	if from == nil || len(call.Args) <= *from {
 		return nil
 	}
 	var out []mwRef
 	for _, a := range call.Args[*from:] {
-		out = append(out, s.mwRef(a, c, res))
+		out = append(out, s.mwRef(a, c, res, fw))
 	}
 	return out
 }
