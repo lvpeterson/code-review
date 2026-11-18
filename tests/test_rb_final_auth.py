@@ -217,3 +217,47 @@ def test_identity_callback_after_authenticator_is_fine(tmp_path):
     app = ("  before_action :authenticate_user!\n  before_action :impersonate\n"
            "  def impersonate\n    session[:user_id] = params[:as]\n  end")
     assert resolve(tmp_path, app=app, ctrl=IDX).state == PROTECTED
+
+
+# -- I6: http_basic_authenticate_with class macro ------------------------------
+def test_http_basic_authenticate_with_protects(tmp_path):
+    ctrl = '  http_basic_authenticate_with name: "a", password: "b"\n' + IDX
+    assert resolve(tmp_path, app="", ctrl=ctrl).state == PROTECTED
+
+
+def test_http_basic_authenticate_with_only_except(tmp_path):
+    ctrl = '  http_basic_authenticate_with name: "a", password: "b", except: :index\n' + IDX
+    assert resolve(tmp_path, "index", app="", ctrl=ctrl).state == UNPROTECTED
+    reset_cache()
+    assert resolve(tmp_path, "show", app="", ctrl=ctrl).state == PROTECTED
+    reset_cache()
+    ctrl = '  http_basic_authenticate_with name: "a", password: "b", only: [:show]\n' + IDX
+    assert resolve(tmp_path, "index", app="", ctrl=ctrl).state == UNPROTECTED
+
+
+@pytest.mark.parametrize("line", [
+    '  http_basic_authenticate_with name: "a", password: "b", if: :prod?',
+    '  http_basic_authenticate_with name: "a", password: "b", unless: :prod?',
+    '  http_basic_authenticate_with name: "a"',
+    '  http_basic_authenticate_with(**opts)',
+    '  if prod?\n    http_basic_authenticate_with name: "a", password: "b"\n  end',
+])
+def test_http_basic_authenticate_with_uncertain_is_unknown(tmp_path, line):
+    assert resolve(tmp_path, app="", ctrl=line + "\n" + IDX).state == UNKNOWN
+
+
+def test_http_basic_authenticate_with_no_false_authn001(tmp_path):
+    from languages.ruby.rails_analyzer import RailsAnalyzer
+    ctrl = ('class ThingsController < ApplicationController\n'
+            '  http_basic_authenticate_with name: "a", password: "b"\n' + IDX + "end\n")
+    files = {"Gemfile": "gem 'rails'\n",
+             "config/routes.rb": "Rails.application.routes.draw do\n  resources :things\nend\n",
+             "app/controllers/application_controller.rb": "class ApplicationController < ActionController::Base\nend\n",
+             "app/controllers/things_controller.rb": ctrl}
+    for rel, t in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(t, encoding="utf-8")
+    reset_cache()
+    res = RailsAnalyzer(tmp_path).analyze()
+    assert [r.meta["auth"]["state"] for r in res.routes if r.handler_name.endswith("#index")] == ["protected"]
+    assert [f for f in res.findings if f.check_id == "RB-AUTHN-001"] == []

@@ -352,10 +352,31 @@ def _unresolved_controllers(project: RubyProject, routes: list[Route]) -> list[F
     return out
 
 
+_DEFAULT_FORGERY_RE = re.compile(r"default_protect_from_forgery\s*=\s*(true|false)")
+
+
+def _default_forgery_setting(project: RubyProject) -> tuple[bool, str, int] | None:
+    """The last `default_protect_from_forgery = true|false` under config/: (value, file, line), or None."""
+    key = "csrf_default_forgery"
+    if key in project.cache:
+        return project.cache[key]
+    found: tuple[bool, str, int] | None = None
+    cfg = project.root / "config"
+    if cfg.is_dir():
+        for path in sorted(cfg.rglob("*.rb")):
+            for i, ln in enumerate(read_text_safe(path).splitlines(), 1):
+                m = _DEFAULT_FORGERY_RE.search(ln.split("#", 1)[0])
+                if m:
+                    found = (m.group(1) == "true", path.relative_to(project.root).as_posix(), i)
+    project.cache[key] = found
+    return found
+
+
 def _rails_csrf(project: RubyProject, routes: list[Route]) -> list[Finding]:
     out: list[Finding] = _unresolved_controllers(project, routes)
     v = project.versions
     version = v.load_defaults or v.rails
+    dflt = _default_forgery_setting(project)
     for cls, rs in sorted(_routed_classes(project, routes).items()):
         anc = project.ancestors(cls)
         is_api = "ActionController::API" in anc
@@ -390,6 +411,13 @@ def _rails_csrf(project: RubyProject, routes: list[Route]) -> list[Finding]:
                                     "unauthenticated one instead of being rejected; confirm this is intended.", None))
         confirmed = any(not n and not _scoped(c) for c, n in pfg)
         lv = False if is_api else version_at_least(version, "5.2")   # API default protection does not apply
+        # The default only applies with config.load_defaults >= 5.2 (or an explicit
+        # default_protect_from_forgery = true): the installed Rails version alone does not say.
+        defaults_unconfirmed = False
+        if not is_api and dflt is not None:
+            lv = dflt[0]
+        elif not is_api and lv is True and v.load_defaults is None:
+            lv, defaults_unconfirmed = None, True
         base_default = lv is True and "ActionController::Base" in anc
         if not confirmed:
             if pfg:
@@ -398,11 +426,21 @@ def _rails_csrf(project: RubyProject, routes: list[Route]) -> list[Finding]:
                                     f"{cls} declares protect_from_forgery only conditionally, for some actions or "
                                     "nested in a block, and no default protection is known to apply.", "REVIEW"))
             elif lv is False:
+                if not is_api and dflt is not None:
+                    why = (f"default_protect_from_forgery is set to false ({dflt[1]}:{dflt[2]}), which disables "
+                           "the default protection.")
+                elif is_api:
+                    why = "ActionController::API does not enable it by default."
+                else:
+                    why = f"Rails {version} does not enable it by default."
                 reasons.append(("medium", "No CSRF protection configured",
-                                f"{cls} has no protect_from_forgery in its ancestry and "
-                                + ("ActionController::API does not enable it by default."
-                                   if is_api else f"Rails {version} does not enable it by default."),
+                                f"{cls} has no protect_from_forgery in its ancestry and " + why,
                                 "REVIEW" if uncertain_cls else None))
+            elif defaults_unconfirmed:
+                reasons.append(("low", "CSRF default protection not confirmed",
+                                f"{cls} has no protect_from_forgery in its ancestry and config.load_defaults is not "
+                                f"set, so Rails {v.rails}'s default protection (default_protect_from_forgery) is not "
+                                "confirmed.", "REVIEW"))
             elif lv is None:
                 reasons.append(("low", "CSRF protection could not be confirmed",
                                 f"{cls} has no protect_from_forgery in its ancestry and the Rails version is "

@@ -215,7 +215,10 @@ def test_authz004_mounted_admin_app(empty):
 
 
 # -- CSRF --------------------------------------------------------------------
-def csrf(tmp_path, body, app=APPC, rs=None, gemfile="gem 'rails', '6.1.0'\n"):
+def csrf(tmp_path, body, app=APPC, rs=None, gemfile="gem 'rails', '6.1.0'\n", load_defaults=None):
+    if load_defaults is not None and not (tmp_path / "config" / "application.rb").exists():
+        w(tmp_path, "config/application.rb",
+          f"module A\n  class Application\n    config.load_defaults {load_defaults}\n  end\nend\n")
     p = project(tmp_path, {"Gemfile": gemfile, "app/controllers/application_controller.rb": app,
                            "app/controllers/posts_controller.rb": CTRL.format(body=body)})
     return csrf_findings(p, rs or [route("/posts", ("POST",), "posts", "create", state="protected"),
@@ -260,12 +263,33 @@ def test_csrf_no_pfg_old_rails_medium(tmp_path):
     assert [(f.severity, f.confidence) for f in fs] == [("medium", None)]
 
 
-def test_csrf_no_pfg_new_rails_clean_and_load_defaults(tmp_path):
+def test_csrf_no_pfg_new_rails_needs_load_defaults(tmp_path):
+    # Rails >= 5.2 without config.load_defaults: default protection is not confirmed (REVIEW, never clean).
+    fs = csrf(tmp_path, "", gemfile="gem 'rails', '7.0.0'\n", load_defaults=None)
+    assert [(f.severity, f.confidence) for f in fs] == [("low", "REVIEW")]
+    assert "default" in fs[0].description.lower()
+    reset_cache()
+    w(tmp_path, "config/application.rb", "module A\n  class Application\n    config.load_defaults 7.0\n  end\nend\n")
     assert csrf(tmp_path, "", gemfile="gem 'rails', '7.0.0'\n") == []
     reset_cache()
     w(tmp_path, "config/application.rb", "module A\n  class Application\n    config.load_defaults 5.0\n  end\nend\n")
     fs = csrf(tmp_path, "", gemfile="gem 'rails', '7.0.0'\n")
     assert [f.severity for f in fs] == ["medium"]
+
+
+def test_csrf_default_protect_from_forgery_set_true_in_initializer_is_clean(tmp_path):
+    w(tmp_path, "config/initializers/new_framework_defaults_5_2.rb",
+      "Rails.application.config.action_controller.default_protect_from_forgery = true\n")
+    assert csrf(tmp_path, "", gemfile="gem 'rails', '6.1.0'\n") == []
+
+
+def test_csrf_default_protect_from_forgery_false_is_a_finding(tmp_path):
+    w(tmp_path, "config/application.rb", "module A\n  class Application\n    config.load_defaults 7.0\n  end\nend\n")
+    w(tmp_path, "config/initializers/forgery.rb",
+      "Rails.application.config.action_controller.default_protect_from_forgery = false\n")
+    fs = csrf(tmp_path, "", gemfile="gem 'rails', '7.0.0'\n")
+    assert [(f.severity, f.confidence) for f in fs] == [("medium", None)]
+    assert "default_protect_from_forgery" in fs[0].description
 
 
 def test_csrf_no_pfg_unknown_version_low_review(tmp_path):
@@ -278,7 +302,7 @@ def test_csrf_pfg_in_ancestor_ok(tmp_path):
 
 
 def test_csrf_one_finding_per_controller_per_reason(tmp_path):
-    fs = csrf(tmp_path, "  skip_forgery_protection\n  skip_before_action :verify_authenticity_token")
+    fs = csrf(tmp_path, "  skip_forgery_protection\n  skip_before_action :verify_authenticity_token", load_defaults="6.1")
     assert len(fs) == 1 and "disabled" in fs[0].title
 
 
@@ -349,8 +373,9 @@ def test_csrf_conditional_pfg_not_confirmed(tmp_path, body):
     assert [(f.severity, f.confidence, f.title) for f in fs] == [
         ("medium", "REVIEW", "protect_from_forgery is conditional or scoped")]
     reset_cache()
-    assert csrf(tmp_path, body, gemfile="gem 'rails', '6.1.0'\n") == []
+    assert csrf(tmp_path, body, gemfile="gem 'rails', '6.1.0'\n", load_defaults="6.1") == []
     reset_cache()
+    (tmp_path / "config" / "application.rb").unlink()
     fs = csrf(tmp_path, body, gemfile="")
     assert [f.title for f in fs] == ["protect_from_forgery is conditional or scoped"]
 

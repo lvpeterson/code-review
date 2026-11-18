@@ -54,7 +54,8 @@ _SKIP_AFTER_RE = re.compile(r"^skip_after_(?:action|filter)$")
 _AFTER_RE = re.compile(r"^(?:(?:prepend|append)_)?after_(?:action|filter)$")
 _CALLBACKISH_RE = re.compile(
     r"^(?:(?:prepend|append)_)?(?:before|around|after)_(?:action|filter)$|^skip_(?:(?:before|around|after)_)?"
-    r"(?:action|filter)$|^skip_action_callback$|^(?:set|skip)_callback$|^with_options$|^skip_authorization_check$")
+    r"(?:action|filter)$|^skip_action_callback$|^(?:set|skip)_callback$|^with_options$|^skip_authorization_check$"
+    r"|^http_basic_authenticate_with$")
 _AUTHZ_MACROS = {"load_and_authorize_resource", "authorize_resource", "check_authorization"}
 _VERIFY = {"verify_authorized", "verify_policy_scoped"}
 _ROLE_PREDS = {"admin?", "is_admin?", "superadmin?", "staff?", "moderator?", "has_role?", "can?", "cannot?"}
@@ -144,7 +145,23 @@ def is_skip_callback_after(e: Expr) -> bool:
             and (_sym(pos[1]) or "").lstrip(":") == "after")
 
 
+def _parse_basic_macro(e: Expr, file: str) -> _Ev:
+    """`http_basic_authenticate_with name:, password:[, only:, except:, if:, unless:]` is an add-before
+    authenticator. Without both name: and password: (or with a splat) it is not understood."""
+    kw = dict(e.kwargs)
+    for a in e.args:
+        if a.kind == "hash":
+            kw.update(a.kwargs)
+    pos = [a for a in e.args if a.kind != "hash"]
+    odd = bool(pos) or not ("name" in kw and "password" in kw) or any(k.startswith("<") or k.startswith("*") for k in kw)
+    cond = any(k in kw for k in ("if", "unless"))
+    return _Ev("add", e.name, "before", False, [e.name], odd, False,
+               _name_set(kw.get("only")), _name_set(kw.get("except")), cond or odd, file, e.line)
+
+
 def _parse(e: Expr, file: str) -> _Ev | None:
+    if e.name == "http_basic_authenticate_with":
+        return _parse_basic_macro(e, file)
     m = _ADD_RE.match(e.name)
     skip = _SKIP_RE.match(e.name)
     after = _AFTER_RE.match(e.name)
