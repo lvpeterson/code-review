@@ -200,7 +200,9 @@ CASES = [
 
 
 @pytest.mark.parametrize("language,framework,files,api", CASES, ids=[c[1] for c in CASES])
-def test_app_findings_are_tagged_end_to_end(tmp_path, language, framework, files, api):
+def test_app_findings_are_tagged_end_to_end(request, tmp_path, language, framework, files, api):
+    if language == "javascript":
+        request.getfixturevalue("ts_helper")  # skips without Node 18+
     results = _run(tmp_path, files, language, framework)
     found = _findings(results)
     assert found, f"{framework}: fixture produced no findings"
