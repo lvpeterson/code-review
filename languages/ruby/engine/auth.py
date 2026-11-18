@@ -90,6 +90,7 @@ class _Ev:
     cond: bool                   # if: / unless: (or unparseable options)
     file: str
     line: int
+    odd_name: bool = False       # a non-literal argument that may be a callback NAME (not a lambda / proc)
 
 
 @dataclass
@@ -146,11 +147,13 @@ def _parse(e: Expr, file: str) -> _Ev | None:
             kw.update(a.kwargs)
         else:
             pos.append(a)
-    names, odd = [], False
+    names, odd, odd_name = [], False, False
     for a in pos:
         s = _sym(a)
         if s is None:
             odd = True
+            if not (a.kind == "lambda" or (a.kind == "call" and a.name in ("lambda", "proc") and a.receiver is None)):
+                odd_name = True
         else:
             names.append(s)
     cond = any(k in kw for k in ("if", "unless")) or any(k.startswith("<") for k in kw)
@@ -166,7 +169,7 @@ def _parse(e: Expr, file: str) -> _Ev | None:
     else:
         op, kind = "macro", "any"
     return _Ev(op, e.name, kind, prepend, names, odd, e.block is not None,
-               _name_set(kw.get("only")), _name_set(kw.get("except")), cond, file, e.line)
+               _name_set(kw.get("only")), _name_set(kw.get("except")), cond, file, e.line, odd_name)
 
 
 def _applies(ev: _Ev, action: str | None):
@@ -255,6 +258,9 @@ def _class_events(project: RubyProject, cls: str) -> tuple[list[_Ev], list[str]]
             hiding.append(f"{ev.file}:{ev.line} {ev.macro}")
         if ev.op == "skip" and ev.odd:
             hiding.append(f"{ev.file}:{ev.line} {ev.macro} with a non-literal callback name")
+        if ev.op == "add" and ev.odd_name:
+            hiding.append(f"{ev.file}:{ev.line} {ev.macro} callback with non-literal name may replace "
+                          f"{ev.kind} callbacks")
     hiding += _hook_hiding(project, cls)
     project.cache[key] = (evs, hiding)
     return evs, hiding
@@ -370,7 +376,9 @@ def _norm(e: Expr | None, param: str | None):
 
     if e.kind == "call" and e.name == "session" and not e.args and is_req(e.receiver):
         return Expr("call", e.line, name="session")
-    if e.kind == "call" and e.name == "[]" and len(e.args) == 1 and e.receiver is not None             and e.receiver.kind == "call" and e.receiver.name == "env" and is_req(e.receiver.receiver)             and e.args[0].kind in ("str", "sym") and e.args[0].value == "warden":
+    if (e.kind == "call" and e.name == "[]" and len(e.args) == 1 and e.receiver is not None
+            and e.receiver.kind == "call" and e.receiver.name == "env" and is_req(e.receiver.receiver)
+            and e.args[0].kind in ("str", "sym") and e.args[0].value == "warden"):
         return Expr("call", e.line, name="warden")
     return replace(e, receiver=_norm(e.receiver, param), args=[_norm(a, param) for a in e.args])
 

@@ -321,3 +321,25 @@ def test_deny_helpers_public():
     from languages.ruby.engine import deny
     for n in ("expr_tree", "stmt_exprs", "walk_stmts", "tri"):
         assert hasattr(deny, n)
+
+
+# -- fix round 2: non-literal add names -----------------------------------------
+@pytest.mark.parametrize("pre,redecl", [
+    ("NAME = :authenticate_user!\n", "before_action NAME, only: [:show]"),
+    ("", "before_action(*NAMES, only: [:show])"),
+    ("", "before_action names.first, only: [:show]"),
+])
+def test_r2_non_literal_add_name_blocks_protected(tmp_path, pre, redecl):
+    a = resolve(tmp_path, "index", app=PARENT, ctrl=f"  {pre}  {redecl}\n" + IDX)
+    assert a.state == UNKNOWN, a
+    assert any("non-literal name may replace before callbacks" in r for r in a.reasons), a.reasons
+
+
+def test_r2_non_literal_add_name_note_none(tmp_path):
+    p = setup(tmp_path, app="  NAME = :authenticate_user!\n  before_action :authenticate_user!\n  before_action NAME, only: [:x]")
+    assert rails_auth_note(p) is None
+
+
+def test_r2_lambda_callback_is_not_a_name(tmp_path):
+    a = resolve(tmp_path, "index", app=PARENT, ctrl="  before_action -> { @x = 1 }\n" + IDX)
+    assert a.state == PROTECTED, a
