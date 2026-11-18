@@ -254,6 +254,10 @@ _grp([f"PHP-{n:03d}" for n in (1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15)], _CRYPTO)
 _grp(["PHP-011"], _AC)
 _grp(["PHP-012"], _INTEGRITY, "API10", "always")
 
+# Ruby (languages/ruby)
+_add(["RB-AUTHN-001", "RB-AUTHN-002", "RB-AUTHZ-001", "RB-AUTHZ-002", "RB-AUTHZ-003", "RB-AUTHZ-004"], "A01", "A01", "API5")
+_add(["RB-CSRF-001"], "A01", "A01", None)
+
 _PREFIX: list[tuple[str, tuple[str, str, Optional[str], str]]] = []
 
 
