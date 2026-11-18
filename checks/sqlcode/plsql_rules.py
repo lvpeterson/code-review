@@ -909,7 +909,9 @@ class _UnitIndex:
         self.occ: dict[str, list[int]] = {}
         for m in _IDENT_RE.finditer(fm, unit_start, unit_end):
             self.occ.setdefault(m.group().lower(), []).append(m.start())
-        self._sink: dict[int, bool] = {}
+        # per file, not per unit: overlapping fallback windows share the answers
+        self._sink: dict[int, bool] = view.cache.setdefault("sink_memo", {})
+        self.vars: dict[str, _VarIndex] = {}
         # ident -> [(token offset, validator start, args start, args end, is_guard)]
         self.in_args: dict[str, list[tuple[int, int, int, int, bool]]] = {}
         for vm in _VALIDATOR_CALL_RE.finditer(fm, unit_start, unit_end):
@@ -931,6 +933,47 @@ class _UnitIndex:
         return hit
 
 
+class _VarIndex:
+    """Per (unit, variable): sorted sink-use offsets, the latest start of any
+    validator call covering each sink use (-1 when none), the sorted guard
+    offsets (validator calls outside a sink, `IS JSON` checks) and a sparse table
+    for range minima, so a hit is a few binary searches."""
+
+    def __init__(self, index: _UnitIndex, key: str, var_len: int, fm: str):
+        uses = index.occ.get(key, [])
+        cover: dict[int, int] = {}
+        guards: set[int] = set()
+        for tok, vstart, _a, _b, guard in index.in_args.get(key, []):
+            if vstart > cover.get(tok, -1):
+                cover[tok] = vstart
+            if guard:
+                guards.add(vstart)
+        for o in uses:
+            if _JSON_AFTER_RE.match(fm, o + var_len):
+                guards.add(o)
+        self.guards = sorted(guards)
+        self.sinks = [o for o in uses if index.in_sink(o)]
+        row = [cover.get(o, -1) for o in self.sinks]
+        self.table = [row]
+        step = 1
+        while 2 * step <= len(row):
+            prev = self.table[-1]
+            self.table.append([min(prev[i], prev[i + step]) for i in range(len(prev) - step)])
+            step *= 2
+
+    def range_min(self, lo: int, hi: int) -> int:
+        k = (hi - lo).bit_length() - 1
+        t = self.table[k]
+        return min(t[lo], t[hi - (1 << k)])
+
+
+def _var_index(index: _UnitIndex, key: str, var_len: int, fm: str) -> _VarIndex:
+    vi = index.vars.get(key)
+    if vi is None:
+        vi = index.vars[key] = _VarIndex(index, key, var_len, fm)
+    return vi
+
+
 def _unit_index(view: FileView, unit_start: int, unit_end: int) -> _UnitIndex:
     key = ("consume001", unit_start, unit_end)
     idx = view.cache.get(key)
@@ -943,8 +986,9 @@ def _post_response_reaches_sink(match: re.Match, line_idx: int, view: FileView, 
     """PLSQL-CONSUME-001: keep when the variable receiving an external response is
     used by a later sink statement in the same unit (EXECUTE IMMEDIATE,
     DBMS_SQL.PARSE, OPEN .. FOR, HTP output, INSERT/UPDATE/MERGE) without being
-    validated. Works from the variable's own later occurrences, looked up in a
-    per-unit index built once, so each hit costs its variable's mentions. Every sink
+    validated. Per-unit and per-variable indexes are built once and cached on
+    the view, so a hit is a few binary searches (the scaling tests cover the
+    shapes they time, not a proof of linearity). Every sink
     use is evaluated; the hit is kept if any one is unvalidated. A use is validated
     when it sits inside the balanced argument parentheses of a validator call
     (DBMS_ASSERT, APEX_ESCAPE, HTF.ESCAPE_*, REGEXP_LIKE, VALIDATE_*, IS_VALID*,
@@ -964,38 +1008,17 @@ def _post_response_reaches_sink(match: re.Match, line_idx: int, view: FileView, 
     unit_start = view.offsets[first]
     unit_end = view.offsets[last] + len(view.fully_masked[last])
     hit_end = view.offsets[line_idx] + match.end()
-    fm = view.joined_fm
     index = _unit_index(view, unit_start, unit_end)
-    key = var.lower()
-
-    all_uses = index.occ.get(key, [])
-    uses = all_uses[bisect.bisect_left(all_uses, hit_end):]
-    sink_uses = [o for o in uses if index.in_sink(o)]
-    if not sink_uses:
-        return False
-
-    # Validators (starting after the read) that hold the variable in their args.
-    entries = index.in_args.get(key, [])
-    covered: set[int] = set()
-    guards: list[int] = []                    # offsets from which a guard holds
-    for tok, vstart, _a, _b, guard in entries[bisect.bisect_left(entries, (hit_end,)):]:
-        if vstart < hit_end:
-            continue
-        covered.add(tok)
-        if guard:
-            guards.append(vstart)
-    for o in uses:
-        if _JSON_AFTER_RE.match(fm, o + len(var)):
-            guards.append(o)
-    first_guard = min(guards) if guards else None
-
-    for o in sink_uses:
-        if o in covered:
-            continue
-        if first_guard is not None and first_guard < o:
-            continue
-        return True
-    return False
+    vi = _var_index(index, var.lower(), len(var), view.joined_fm)
+    # Sink uses after the hit that no validator starting after the hit covers and
+    # that no guard in [hit, use) precedes. The nearest guard at or after the hit
+    # bounds the candidate uses from above (a use at or before it has no earlier
+    # guard); a range-minimum over each use's latest covering validator start says
+    # whether one of them is uncovered for this hit.
+    i0 = bisect.bisect_left(vi.sinks, hit_end)
+    g = bisect.bisect_left(vi.guards, hit_end)
+    i1 = len(vi.sinks) if g == len(vi.guards) else bisect.bisect_right(vi.sinks, vi.guards[g])
+    return i0 < i1 and vi.range_min(i0, i1) < hit_end
 
 
 POST_CHECKS.update({

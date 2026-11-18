@@ -157,13 +157,19 @@ def _consume_001_text(n):
                 + "".join("  INSERT INTO t VALUES (1);\n" for _ in range(n)))
 
 
-def test_consume_001_many_hits_and_sinks_scale_roughly_linearly(tmp_path):
+def _consume_001_shared_text(n):
+    return unit("".join("  UTL_HTTP.READ_TEXT(r, v_resp);\n" for _ in range(n))
+                + "".join("  INSERT INTO t VALUES (v_resp);\n" for _ in range(n)))
+
+
+@pytest.mark.parametrize("shape", [_consume_001_text, _consume_001_shared_text])
+def test_consume_001_many_hits_and_sinks_grow_no_faster_than_the_bound(tmp_path, shape):
     small_dir = tmp_path / "small"
     big_dir = tmp_path / "big"
     small_dir.mkdir()
     big_dir.mkdir()
-    t_small, _ = _timed_scan(small_dir, _consume_001_text(1000))
-    t_big, _ = _timed_scan(big_dir, _consume_001_text(4000))
+    t_small, _ = _timed_scan(small_dir, shape(1000))
+    t_big, _ = _timed_scan(big_dir, shape(4000))
     assert t_big < 8 * t_small + 0.5, (t_small, t_big)
     assert t_big < 10, t_big
 
