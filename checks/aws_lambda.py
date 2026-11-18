@@ -199,9 +199,15 @@ def _event_reads(fn: ast.AST) -> set:
     ev = args.args[0].arg
     out: set = set()
     for n in ast.walk(fn):
-        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == ev                 and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str):
+        if (isinstance(n, ast.Subscript)
+                and isinstance(n.value, ast.Name) and n.value.id == ev
+                and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str)):
             out.add(n.slice.value)
-        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "get"                 and isinstance(n.func.value, ast.Name) and n.func.value.id == ev and n.args                 and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
+        elif (isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute) and n.func.attr == "get"
+                and isinstance(n.func.value, ast.Name) and n.func.value.id == ev
+                and n.args
+                and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str)):
             out.add(n.args[0].value)
     return out
 

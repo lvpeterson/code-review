@@ -214,3 +214,45 @@ def test_root_module_wins_over_sibling_when_normal(tmp_path):
                          "pkg/m.py": "import util\n"})
     p = get_project(tmp_path)
     assert p.module_for_import("pkg.m", "util").pf.rel.replace("\\", "/") == "util.py"
+
+
+def test_shadowing_project_files_never_hide_sinks(tmp_path):
+    from pytaint import run
+    cases = {"subprocess": ("import subprocess\n", "subprocess.run(request.args['c'], shell=True)", "CMD-001"),
+             "requests": ("import requests\n", "requests.get(request.args['c'])", "SSRF-001"),
+             "os": ("import os\n", "os.system(request.args['c'])", "CMD-001")}
+    for i, (mod, (imp, call, cid)) in enumerate(cases.items()):
+        for where in ("svc", ""):
+            d = tmp_path / f"{i}{where or 'root'}"
+            prefix = f"{where}/" if where else ""
+            fs = run(d, {"requirements.txt": "flask\n", f"{prefix}{mod}.py": "def run(*a, **k):\n    pass\n",
+                         f"{prefix}app.py": "from flask import Flask, request\n" + imp +
+                         "app = Flask(__name__)\n@app.route('/x')\ndef x():\n    " + call + "\n    return ''\n"}, "flask")
+            assert any(f.check_id == cid for f in fs), (mod, where)
+    clear_project_cache()
+    make_tree(tmp_path / "lam", {"fn/os.py": "x = 1\n", "fn/h.py": "import os\ndef handler(event, context):\n    os.system(event['c'])\n"})
+    fs, _ = aws_lambda.scan_project(tmp_path / "lam")
+    assert any(f.check_id == "LMB-001" for f in fs)
+
+
+def test_package_dir_uses_absolute_import_semantics(tmp_path):
+    from checks.py.project import get_project
+    clear_project_cache()
+    make_tree(tmp_path, {"pkg/__init__.py": "", "pkg/utils.py": "def f():\n    pass\n", "pkg/app.py": "import utils\n",
+                         "svc/utils.py": "def f():\n    pass\n", "svc/app.py": "import utils\n"})
+    p = get_project(tmp_path)
+    assert p.module_for_import("pkg.app", "utils") is None
+    assert p.module_for_import("svc.app", "utils").name == "svc.utils"
+
+
+def test_django_star_import_bare_and_relative(tmp_path):
+    from checks.py.project import get_project
+    from languages.python._django_auth import _abs_import
+    clear_project_cache()
+    make_tree(tmp_path, {"cfg/__init__.py": "", "cfg/base.py": "X = 1\n", "cfg/settings.py": "from .base import *\n",
+                         "script/base.py": "X = 1\n", "script/settings.py": "from base import *\n"})
+    p = get_project(tmp_path)
+    for mod, want in (("cfg.settings", "cfg.base"), ("script.settings", "script.base")):
+        m = p.module(mod)
+        st = next(n for n in m.pf.tree.body if hasattr(n, "names"))
+        assert p.module_for_import(m.name, _abs_import(m, st)).name == want

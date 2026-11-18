@@ -289,7 +289,7 @@ class _Settings:
         for m in cands:
             for st in m.pf.tree.body:
                 if isinstance(st, ast.ImportFrom) and any(a.name == "*" for a in st.names):
-                    t = project.module(_abs_import(m, st))
+                    t = project.module_for_import(m.name, _abs_import(m, st))
                     if t is not None and t.name in names and t.name != m.name:
                         imported.add(t.name)
         leaves = [m for m in cands if m.name not in imported] or cands
@@ -359,7 +359,7 @@ class _Settings:
                 if (a.asname or a.name) in st:
                     st[a.asname or a.name] = _Opt("unknown", None, node.lineno, file)
             return
-        target = self.project.module(_abs_import(mod, node))
+        target = self.project.module_for_import(mod.name, _abs_import(mod, node))
         if target is not None and _is_dev_settings(target.pf.rel):
             return  # dev-only settings never count
         if target is None or not top:
