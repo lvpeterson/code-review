@@ -64,6 +64,7 @@ class Router:
     prefix: str
     middleware: list[MiddlewareRef]
     complete: bool
+    seq: int | None
     file: str
     line: int
     resolution: str
@@ -140,7 +141,7 @@ _REF_KEYS = (
 _MODULE_KEYS = ("dir", "path", "go", "toolchain", "requires", "producer")
 _FUNCTION_KEYS = ("id", "name", "receiver", "file", "start_line", "end_line", "body")
 _ROUTER_KEYS = (
-    "id", "framework", "kind", "parent", "prefix", "middleware", "complete",
+    "id", "framework", "kind", "parent", "prefix", "middleware", "complete", "seq",
     "file", "line", "resolution",
 )
 _ROUTE_KEYS = (

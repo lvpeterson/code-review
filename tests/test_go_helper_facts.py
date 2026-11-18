@@ -210,3 +210,17 @@ def test_helper_and_front_end_agree_on_classification_shapes(go_helper, apps, ap
 
     assert got(helper_doc) == expected
     assert got(front_doc) == expected
+
+
+def test_helper_router_creation_seq_is_on_the_same_counter(go_helper, apps):
+    doc = _facts(go_helper, apps / "gin")
+    jsonschema.validate(doc, SCHEMA)
+    routers = {r["id"]: r for r in doc["routers"]}
+    routes = {r["path"]: r for r in doc["routes"]}
+    group = routers[routes["/orders/:id"]["router"]]
+    root = group
+    while root["parent"] is not None:
+        root = routers[root["parent"]]
+    use = doc["middleware_uses"][0]
+    assert root["seq"] is not None and group["seq"] is not None
+    assert root["seq"] < routes["/health"]["seq"] < group["seq"] < use["seq"] < routes["/orders/:id"]["seq"]

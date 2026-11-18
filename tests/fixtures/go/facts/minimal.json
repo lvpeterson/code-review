@@ -14,7 +14,7 @@
   ],
   "routers": [
     {"id": "min.mux", "framework": "net_http", "kind": "mux", "parent": null,
-     "prefix": "", "middleware": [], "complete": true, "file": "main.go",
+     "prefix": "", "middleware": [], "complete": true, "seq": null, "file": "main.go",
      "line": 6, "resolution": "name"}
   ],
   "routes": [

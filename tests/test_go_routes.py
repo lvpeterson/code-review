@@ -176,3 +176,16 @@ def test_model_load_failed_keeps_other_modules_helper_facts(tmp_path, monkeypatc
     assert "ok.f" in m.facts.functions
     assert "need a newer Go" in m.degraded and "(load failed): bad;" in m.degraded
     assert all(r.file.startswith("bad/") or r.file.startswith("new/") for r in m.facts.routes)
+
+
+def test_model_merge_conflict_degrades_instead_of_crashing(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", GIN_APP)
+    _write(tmp_path, "routes.go", ROUTES_GO)
+    _fake_helper(monkeypatch, _helper_doc(notes=["load-failed ."]))
+
+    def boom(a, b):
+        raise model.FactsError("duplicate router id 'r1'")
+    monkeypatch.setattr(model, "merge_facts", boom)
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert m.degraded and "could not be merged" in m.degraded
+    assert any("could not be merged" in n for n in m.notes)

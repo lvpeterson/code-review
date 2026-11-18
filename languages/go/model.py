@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from languages.go import detector, frontend_ts
-from languages.go.facts import Facts, load_facts, merge_facts
+from languages.go.facts import Facts, FactsError, load_facts, merge_facts
 from languages.go.helper import preflight, run_facts
 
 _CACHE: dict[Path, "GoModel"] = {}
@@ -63,6 +63,7 @@ def _combine(*reasons: str | None) -> str | None:
 
 def prepare(target: Path, allow_degraded: bool) -> GoModel:
     root = Path(target).resolve()
+    merge_note = None
     outcome = preflight(root, allow_degraded)
     degraded = outcome.reason
     if outcome.binary is None:
@@ -79,10 +80,18 @@ def prepare(target: Path, allow_degraded: bool) -> GoModel:
                 "Go modules analysed without the helper (load failed): "
                 f"{', '.join(failed)}; their findings are marked REVIEW.",
             )
+        merge_note = None
         if dirs:
-            facts = merge_facts(facts, load_facts(frontend_ts.extract_facts(root, dirs)))
+            try:
+                facts = merge_facts(facts, load_facts(frontend_ts.extract_facts(root, dirs)))
+            except FactsError as ex:
+                merge_note = f"front-end facts for {', '.join(dirs)} could not be merged: {ex}"
+                degraded = _combine(degraded, "Go modules analysed without the helper could not "
+                                    f"be merged ({', '.join(dirs)}); their findings are marked REVIEW.")
 
     notes: list[str] = []
+    if merge_note:
+        notes.append(merge_note)
     if facts.unresolved_modules:
         notes.append("unresolved Go modules (name matching, REVIEW): "
                      + ", ".join(facts.unresolved_modules))

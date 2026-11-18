@@ -221,10 +221,11 @@ class _Scan(FrameworkOps, ServerOps):
         rid = f"r{len(self.routers) + 1}"
         self.routers.append({
             "id": rid, "framework": fw, "kind": kind, "parent": parent, "prefix": prefix,
-            "middleware": middleware, "complete": complete, "file": ctx.f.rel,
+            "middleware": middleware, "complete": complete, "seq": None, "file": ctx.f.rel,
             "line": _line(node), "resolution": "name",
         })
         self.scope[rid] = scope
+        self._router(rid)["seq"] = self._seq(ctx, rid)
         return rid
 
     def _router(self, rid: str) -> dict:

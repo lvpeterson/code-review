@@ -97,6 +97,10 @@ type router struct {
 	complete   bool
 	root       *router
 	order      int
+	seq        *int // creation position on the root's order counter, nil when not orderable
+	cVisits    int
+	cNull      bool
+	cSeq       int
 }
 
 type scan struct {
@@ -646,7 +650,7 @@ func (s *scan) result() Result {
 		}
 		res.Routers = append(res.Routers, facts.Router{
 			ID: r.id, Framework: r.fw, Kind: r.kind, Parent: parent, Prefix: r.prefix,
-			Middleware: nonNilRefs(r.mw), Complete: r.complete, File: r.file, Line: r.line,
+			Middleware: nonNilRefs(r.mw), Complete: r.complete, Seq: r.seq, File: r.file, Line: r.line,
 			Resolution: r.resolution,
 		})
 	}

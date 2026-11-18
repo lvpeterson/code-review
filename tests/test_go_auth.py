@@ -13,9 +13,9 @@ def ref(name, behaviour=None, resolution="type", function="f", import_path=None,
             "reason": reason, "file": "main.go", "line": 1}
 
 
-def router(rid, fw="gin", kind="engine", parent=None, prefix="", mw=(), complete=True):
+def router(rid, fw="gin", kind="engine", parent=None, prefix="", mw=(), complete=True, seq=None):
     return {"id": rid, "framework": fw, "kind": kind, "parent": parent, "prefix": prefix,
-            "middleware": list(mw), "complete": complete, "file": "main.go", "line": 1,
+            "middleware": list(mw), "complete": complete, "seq": seq, "file": "main.go", "line": 1,
             "resolution": "type"}
 
 
@@ -201,6 +201,81 @@ def test_chi_with_and_group_use_apply():
     assert verdict(f).state == "protected"
     f = facts(rtrs, [route(rtr="r", fw="chi")], [use(rtr="g", mw=DENY, seq=None)])
     assert verdict(f).state == "unprotected"
+
+
+def test_fiber_dynamic_prefix_is_unknown_not_unprotected():
+    for pre in ("/:lang", "/api/*", "/a(b)", "/a+"):
+        f = facts([router("r1", "fiber", "app")], [route(fw="fiber", path="/api/x", seq=2)],
+                  [use(mw=DENY, seq=1, prefix=pre)])
+        v = verdict(f)
+        assert v.state == "unknown", pre
+        assert f"unmatched dynamic prefix {pre}" in v.reasons
+
+
+def test_fiber_prefix_is_segment_and_case_insensitive():
+    def v(prefix, path):
+        f = facts([router("r1", "fiber", "app")], [route(fw="fiber", path=path, seq=2)],
+                  [use(mw=DENY, seq=1, prefix=prefix)])
+        return verdict(f).state
+    assert v("/api", "/apix/y") == "unprotected"
+    assert v("/api", "/API/y") == "protected"
+    assert v("/Api", "/api") == "protected"
+
+
+def test_fiber_group_use_prefix_is_relative_to_group():
+    rtrs = [router("r1", "fiber", "app"), router("g", "fiber", "group", parent="r1", prefix="/:lang")]
+    f = facts(rtrs, [route(rtr="g", fw="fiber", path="/admin/x", seq=3)],
+              [use(rtr="g", mw=DENY, seq=2, prefix="/admin")])
+    assert verdict(f).state == "protected"
+
+
+def test_gin_ancestor_use_after_group_creation_does_not_apply():
+    # api := r.Group("/api"); r.Use(auth); api.GET("/x", h)
+    rtrs = [router("r", seq=0), router("api", kind="group", parent="r", prefix="/api", seq=1)]
+    f = facts(rtrs, [route(rtr="api", seq=3)], [use(rtr="r", mw=DENY, seq=2)])
+    assert verdict(f).state == "unprotected"
+
+
+def test_gin_ancestor_use_before_group_creation_applies():
+    # r.Use(auth); api := r.Group("/api"); api.GET("/x", h)
+    rtrs = [router("r", seq=0), router("api", kind="group", parent="r", prefix="/api", seq=2)]
+    f = facts(rtrs, [route(rtr="api", seq=3)], [use(rtr="r", mw=DENY, seq=1)])
+    assert verdict(f).state == "protected"
+
+
+def test_gin_null_router_seq_is_order_unknown():
+    rtrs = [router("r", seq=0), router("api", kind="group", parent="r", seq=None)]
+    f = facts(rtrs, [route(rtr="api", seq=3)], [use(rtr="r", mw=DENY, seq=1)])
+    v = verdict(f)
+    assert v.state == "unknown" and any("order unknown" in r for r in v.reasons)
+
+
+def test_echo_group_use_only_covers_later_routes():
+    # g.GET("/a", h); g.Use(auth); g.GET("/b", h)
+    rtrs = [router("e", "echo", seq=0), router("g", "echo", "group", parent="e", seq=1)]
+    uses = [use(rtr="g", mw=DENY, seq=3)]
+    f = facts(rtrs, [route(rtr="g", fw="echo", path="/a", seq=2),
+                     route(rtr="g", fw="echo", path="/b", seq=4)], uses)
+    assert resolve(f.routes[0], f, TABLES).state == "unprotected"
+    assert resolve(f.routes[1], f, TABLES).state == "protected"
+
+
+def test_echo_instance_use_after_routes_still_protects():
+    rtrs = [router("e", "echo", seq=0)]
+    f = facts(rtrs, [route(rtr="e", fw="echo", seq=1)], [use(rtr="e", mw=DENY, seq=5)])
+    assert verdict(f).state == "protected"
+
+
+def test_echo_group_use_with_null_seq_is_order_unknown():
+    rtrs = [router("e", "echo", seq=0), router("g", "echo", "group", parent="e", seq=1)]
+    f = facts(rtrs, [route(rtr="g", fw="echo", seq=2)], [use(rtr="g", mw=DENY, seq=None)])
+    v = verdict(f)
+    assert v.state == "unknown" and any("order unknown" in r for r in v.reasons)
+
+
+def test_producer_benign_is_not_trusted():
+    f = facts([router("r1")], [route(mw=[ref("Odd", "benign")])])
+    assert verdict(f).state == "unknown"
 
 
 def test_group_creation_middleware_of_ancestor():

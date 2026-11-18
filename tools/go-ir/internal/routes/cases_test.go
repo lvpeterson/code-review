@@ -88,8 +88,24 @@ func TestChiMountReturnedRouter(t *testing.T) {
 	}
 	// order across the literal, the returned router and the main body
 	seqs := []int{seqOf(t, r.Uses[0].Seq), seqOf(t, x.Seq), seqOf(t, routeByPath(t, r, "/inner").Seq), seqOf(t, routeByPath(t, r, "/top").Seq)}
-	if !reflectEq(seqs, []int{0, 1, 2, 3}) {
+	// router creations share the counter, so only the order is fixed
+	if !(seqs[0] < seqs[1] && seqs[1] < seqs[2] && seqs[2] < seqs[3]) {
 		t.Fatalf("seqs = %v", seqs)
+	}
+}
+
+func TestRouterCreationSeqIsOnTheRegistrationCounter(t *testing.T) {
+	r := one(t, "gin", ginHead+
+		"func main() {\n\tr := gin.Default()\n\tapi := r.Group(\"/api\")\n\tr.Use(auth)\n\tapi.GET(\"/x\", h)\n}\n\n"+ginHandle)
+	x := routeByPath(t, r, "/x")
+	api := routerByID(r, *x.Router)
+	root := routerByID(r, *api.Parent)
+	if root.Seq == nil || api.Seq == nil || len(r.Uses) != 1 {
+		dump(t, r)
+		t.Fatalf("root seq %v group seq %v uses %d", root.Seq, api.Seq, len(r.Uses))
+	}
+	if !(*root.Seq < *api.Seq && *api.Seq < seqOf(t, r.Uses[0].Seq) && seqOf(t, r.Uses[0].Seq) < seqOf(t, x.Seq)) {
+		t.Fatalf("seqs root %d group %d use %d route %d", *root.Seq, *api.Seq, seqOf(t, r.Uses[0].Seq), seqOf(t, x.Seq))
 	}
 }
 

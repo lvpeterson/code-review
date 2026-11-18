@@ -73,6 +73,7 @@ type Router struct {
 	Prefix     string          `json:"prefix"`
 	Middleware []MiddlewareRef `json:"middleware"`
 	Complete   bool            `json:"complete"`
+	Seq        *int            `json:"seq"`
 	File       string          `json:"file"`
 	Line       int             `json:"line"`
 	Resolution string          `json:"resolution"`

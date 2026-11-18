@@ -16,7 +16,7 @@
   ],
   "routers": [
     {"id": "r1", "framework": "gin", "kind": "engine", "parent": null,
-     "prefix": "", "middleware": [], "complete": true, "file": "main.go",
+     "prefix": "", "middleware": [], "complete": true, "seq": null, "file": "main.go",
      "line": 10, "resolution": "type"},
     {"id": "r2", "framework": "gin", "kind": "group", "parent": "r1",
      "prefix": "/api",
@@ -25,7 +25,7 @@
         "symbol": null, "resolution": "type", "behaviour": "denies",
         "reads_credentials": true, "reason": null, "file": "main.go", "line": 11}
      ],
-     "complete": true, "file": "main.go", "line": 11, "resolution": "type"}
+     "complete": true, "seq": null, "file": "main.go", "line": 11, "resolution": "type"}
   ],
   "routes": [
     {"router": "r2", "framework": "gin", "methods": ["GET"], "path": "/users",

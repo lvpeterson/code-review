@@ -2,6 +2,7 @@ package routes
 
 import (
 	"go/ast"
+	"go/token"
 	"sort"
 )
 
@@ -143,6 +144,10 @@ func (s *scan) startsOf(root *router) []*funcInfo {
 func (s *scan) assignSeq() {
 	byRoot := map[*router][]*event{}
 	var all []*event
+	routersAt := map[token.Pos][]*router{}
+	for _, r := range s.routers {
+		routersAt[r.pos] = append(routersAt[r.pos], r)
+	}
 	for _, evs := range s.events {
 		all = append(all, evs...)
 	}
@@ -196,6 +201,15 @@ func (s *scan) assignSeq() {
 			c := s.ctxOf(fn)
 			s.walk(fn.decl.Body, st, func(call *ast.CallExpr, cur wstate) {
 				s.seqSteps++
+				for _, r := range routersAt[call.Pos()] {
+					if r.root != root {
+						continue
+					}
+					r.cVisits++
+					r.cNull = r.cNull || cur.nullSeq()
+					r.cSeq = counter
+					counter++
+				}
 				for _, ev := range s.events[call] {
 					if ev.ro.root != root {
 						continue
@@ -220,6 +234,12 @@ func (s *scan) assignSeq() {
 		}
 		for _, start := range starts {
 			dfs(start, wstate{})
+		}
+	}
+	for _, r := range s.routers {
+		if r.cVisits == 1 && !r.cNull {
+			v := r.cSeq
+			r.seq = &v
 		}
 	}
 	for _, ev := range all {

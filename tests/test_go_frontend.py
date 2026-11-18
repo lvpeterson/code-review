@@ -1010,3 +1010,21 @@ def test_gin_factory_shapes_and_abort_without_return(tmp_path):
     assert by["earlyReturn"] == ("unknown", "factory has multiple return paths")
     assert by["single"] == ("denies", None)
     assert by["abortFallsOff"] == ("denies", None)
+
+
+def test_router_creation_seq_shares_the_order_counter(tmp_path):
+    _write(tmp_path, "main.go", GIN + (
+        "func main() {\n"
+        "\tr := gin.Default()\n"
+        "\tr.Use(auth)\n"
+        '\tapi := r.Group("/api")\n'
+        '\tapi.GET("/x", h)\n'
+        "}\n\n"
+        "func h(c *gin.Context) {}\n"
+        "func auth(c *gin.Context) {}\n"))
+    f = _facts(tmp_path)
+    route = f.routes[0]
+    api = f.routers[route.router]
+    root = f.routers[api.parent]
+    use = f.middleware_uses[0]
+    assert root.seq < use.seq < api.seq < route.seq

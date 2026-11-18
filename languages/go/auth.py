@@ -13,7 +13,8 @@ from languages.go.facts import Facts, MiddlewareRef, RouteFact
 from languages.go.routes import full_path, router_chain, router_prefix
 from languages.go.tables import Tables
 
-NON_DENYING = ("benign", "never_denies")
+NON_DENYING = ("benign", "never_denies")  # "benign" only ever comes from the catalog
+PRODUCER_BEHAVIOURS = ("denies", "never_denies", "fail_open", "unknown")
 
 
 @dataclass
@@ -36,12 +37,14 @@ def _classify_reason(mw: MiddlewareRef, tables: Tables) -> tuple[str, str | None
     entry = tables.catalog_entry(mw.import_path, mw.symbol)
     if entry is not None:
         if entry.get("delegates_to_arg") is not None:
-            if mw.behaviour is not None:
+            if mw.behaviour in PRODUCER_BEHAVIOURS:
                 return mw.behaviour, mw.reason
             return "unknown", f"auth function not analysed: {mw.name}"
         return entry["behaviour"], None
     if mw.behaviour is not None:
-        return mw.behaviour, mw.reason
+        if mw.behaviour in PRODUCER_BEHAVIOURS:
+            return mw.behaviour, mw.reason
+        return "unknown", f"middleware {mw.name}: unrecognised behaviour {mw.behaviour!r}"
     if tables.looks_like_auth(mw.name):
         return "unknown", f"name-only match {mw.name}"
     return "unknown", f"middleware not analysed: {mw.name}"
@@ -80,27 +83,47 @@ def _chain(route: RouteFact, facts: Facts) -> tuple[list[_Entry], list[str]]:
             entries.append(_Entry(m, "group"))
 
     path = full_path(route, facts)
+    index = {r.id: i for i, r in enumerate(chain)}
     for u in facts.middleware_uses:
-        if u.router not in ids:
+        if u.router not in index:
             continue
-        if fw == "echo":
-            pass
-        elif fw in ("chi", "gorilla_mux"):
+        name = u.middleware.name
+        i = index[u.router]
+        if fw in ("chi", "gorilla_mux"):
             if u.kind != "use":
                 continue
+        elif fw == "echo":
+            # instance-level (root app) Use/Pre always apply; Group.Use only
+            # covers routes registered after it
+            if chain[i].parent is not None:
+                if route.seq is None or u.seq is None:
+                    reasons.append(f"order unknown for middleware {name}")
+                    continue
+                if u.seq >= route.seq:
+                    continue
         elif fw in ("gin", "fiber"):
             if u.kind != "use":
                 continue
-            if route.seq is None or u.seq is None:
-                reasons.append(f"order unknown for middleware {u.middleware.name}")
+            # gin copies handlers when a group is created: an ancestor's Use
+            # only reaches a child group created after it
+            if fw == "gin" and i < len(chain) - 1:
+                limit = chain[i + 1].seq
+            else:
+                limit = route.seq
+            if limit is None or u.seq is None:
+                reasons.append(f"order unknown for middleware {name}")
                 continue
-            if u.seq >= route.seq:
+            if u.seq >= limit:
                 continue
-            if fw == "fiber":
+            if fw == "fiber" and u.prefix.strip("/"):
+                pre = "/" + u.prefix.strip("/")
+                if any(ch in pre for ch in ":*(+"):
+                    reasons.append(f"unmatched dynamic prefix {pre}")
+                    continue
                 base = router_prefix(u.router, facts)
-                pre = "/".join(p for p in (base.strip("/"), u.prefix.strip("/")) if p)
-                pre = "/" + pre if pre else ""
-                if pre and not (path == pre or path.startswith(pre + "/")):
+                rel = path[len(base):] if base != "/" and path.lower().startswith(base.lower()) else path
+                rel, pl = rel.lower(), pre.lower()
+                if not (rel == pl or rel.startswith(pl + "/")):
                     continue
         else:
             continue

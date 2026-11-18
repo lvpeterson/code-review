@@ -258,6 +258,7 @@
         "prefix",
         "middleware",
         "complete",
+        "seq",
         "file",
         "line",
         "resolution"
@@ -304,6 +305,12 @@
         },
         "complete": {
           "type": "boolean"
+        },
+        "seq": {
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "file": {
           "type": "string"
