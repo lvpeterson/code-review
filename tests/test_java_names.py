@@ -77,3 +77,106 @@ def test_lambda_method_resolves_against_enclosing_type(tmp_path):
     lam = next(x for x in t.methods if x.name.startswith("lambda$"))
     call = lam.body[0]["e"]
     assert [(a.name, b.name) for a, b in m.index.resolve_call(f, t, lam, call)] == [("L", "helper")]
+
+
+def _model(tmp_path, files):
+    write_tree(tmp_path, files)
+    m = fresh_model(tmp_path)
+    return m, {t.name: (f, t) for f in m.files for t in f.types}
+
+
+def _call_targets(m, by, cls, meth, idx=0):
+    f, t = by[cls]
+    mm = next(x for x in t.methods if x.name == meth)
+    calls = []
+
+    def walk(n):
+        if isinstance(n, dict):
+            if n.get("k") == "call" and n.get("name") == "run":
+                calls.append(n)
+            for v in n.values():
+                walk(v)
+        elif isinstance(n, list):
+            for v in n:
+                walk(v)
+    walk(mm.body)
+    return [(a.qualified, b.name) for a, b in m.index.resolve_call(f, t, mm, calls[idx])]
+
+
+RUN = "{ public void run() {} }"
+
+
+def test_external_single_import_does_not_fall_to_same_package(tmp_path):
+    m, by = _model(tmp_path, {
+        "src/main/java/com/x/Service.java": "package com.x; class Service" + RUN,
+        "src/main/java/com/x/U.java": "package com.x; import org.ext.Service; class U { Service s; void f() { s.run(); } }"})
+    f, _ = by["U"]
+    assert m.index.resolve_type("Service", f) is None
+    assert _call_targets(m, by, "U", "f") == []
+
+
+def test_local_scopes_and_redeclaration_are_unknown(tmp_path):
+    m, by = _model(tmp_path, {
+        "src/main/java/com/x/A.java": "package com.x; class A" + RUN,
+        "src/main/java/com/x/B.java": "package com.x; class B" + RUN,
+        "src/main/java/com/x/U.java": ("package com.x; class U { B x; void two() { { A x = null; x.run(); } { B x = null; x.run(); } }"
+                                       " void lam() { Runnable r = () -> { A x = null; x.run(); }; x.run(); }"
+                                       " void catcher() { try { } catch (A x) { x.run(); } }"
+                                       " void each(java.util.List<A> l) { for (A x : l) { x.run(); } }"
+                                       " void inst(Object o) { if (o instanceof A x) { x.run(); } } }")})
+    assert _call_targets(m, by, "U", "two", 0) == []
+    assert _call_targets(m, by, "U", "two", 1) == []
+    # outside the lambda, x is the field of type B
+    assert _call_targets(m, by, "U", "lam", 1) == [("com.x.B", "run")]
+    assert _call_targets(m, by, "U", "catcher") == [("com.x.A", "run")]
+    assert _call_targets(m, by, "U", "each") == [("com.x.A", "run")]
+    assert _call_targets(m, by, "U", "inst") == [("com.x.A", "run")]
+
+
+def test_inherited_field_type_resolves_in_declaring_file(tmp_path):
+    m, by = _model(tmp_path, {
+        "src/main/java/com/svc/Svc.java": "package com.svc; public class Svc" + RUN,
+        "src/main/java/com/x/Svc.java": "package com.x; class Svc" + RUN,
+        "src/main/java/com/base/Base.java": "package com.base; import com.svc.Svc; public class Base { protected Svc svc; }",
+        "src/main/java/com/x/Sub.java": "package com.x; import com.base.Base; class Sub extends Base { void f() { svc.run(); this.svc.run(); } }"})
+    assert _call_targets(m, by, "Sub", "f", 0) == [("com.svc.Svc", "run")]
+    assert _call_targets(m, by, "Sub", "f", 1) == [("com.svc.Svc", "run")]
+
+
+def test_string_values_param_shadow_and_arrays_in_concat(tmp_path):
+    m, by = _model(tmp_path, {
+        "src/main/java/com/x/K.java": ('package com.x; class K { static final String A = "a"; static final String[] R = {"x", "y"};'
+                                       ' void f(String A) { g(A); } void h() { g(A); g("p" + R); g(R); } void g(Object o) {} }')})
+    f, k = by["K"]
+    fm = next(x for x in k.methods if x.name == "f")
+    hm = next(x for x in k.methods if x.name == "h")
+    assert m.index.string_values(fm.body[0]["e"]["args"][0], f, k) == ["a"]  # no method given
+    assert m.index.string_values(fm.body[0]["e"]["args"][0], f, k, fm) is None
+    assert m.index.string_values(hm.body[0]["e"]["args"][0], f, k, hm) == ["a"]
+    assert m.index.string_values(hm.body[1]["e"]["args"][0], f, k, hm) is None
+    assert m.index.string_values(hm.body[2]["e"]["args"][0], f, k, hm) == ["x", "y"]
+
+
+def test_cap_cycles_and_supertype_cycle(tmp_path):
+    items = ", ".join(f'"v{i}"' for i in range(17))
+    m, by = _model(tmp_path, {
+        "src/main/java/com/x/K.java": ('package com.x; class K { static final String[] BIG = {' + items + '}; static final String[] OK = {' + items[:items.rindex(",")] + '};'
+                                       ' static final String A = B; static final String B = A; void f() { g(BIG); g(OK); g(A); } void g(Object o) {} }'),
+        "src/main/java/com/x/P.java": "package com.x; class P extends Q" + RUN,
+        "src/main/java/com/x/Q.java": "package com.x; class Q extends P { void f() { run(); } }"})
+    f, k = by["K"]
+    body = next(x for x in k.methods if x.name == "f").body
+    vals = [m.index.string_values(s["e"]["args"][0], f, k) for s in body]
+    assert vals[0] is None and len(vals[1]) == 16 and vals[2] is None
+    assert [t.name for t in m.index.supertypes(by["P"][1])] == ["Q"]
+    assert [t.name for t in m.index.supertypes(by["Q"][1])] == ["P"]
+    assert _call_targets(m, by, "Q", "f") == [("com.x.P", "run")]
+
+
+def test_resolve_call_dedupes(tmp_path):
+    m, by = _model(tmp_path, {
+        "src/main/java/com/x/I.java": "package com.x; interface I { void run(); }",
+        "src/main/java/com/x/J.java": "package com.x; interface J extends I {}",
+        "src/main/java/com/x/C.java": "package com.x; class C implements I, J" + RUN,
+        "src/main/java/com/x/U.java": "package com.x; class U { I i; void f() { i.run(); } }"})
+    assert _call_targets(m, by, "U", "f") == [("com.x.C", "run")]

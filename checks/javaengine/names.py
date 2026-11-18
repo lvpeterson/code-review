@@ -38,20 +38,39 @@ def _arity_ok(m: Method, n: int) -> bool:
     return bool(m.params) and m.params[-1].varargs and n >= len(m.params) - 1
 
 
+def _declare(out: dict[str, str | None], name: str, ty: str | None) -> None:
+    """Record a variable; a name declared twice with different types is unknown."""
+    if not name:
+        return
+    out[name] = ty if name not in out or out[name] == ty else None
+
+
 def _walk_locals(node, out: dict[str, str | None]) -> None:
+    """Collect variables declared in a method body, not descending into lambdas
+    or anonymous classes (those have their own scope)."""
     if isinstance(node, dict):
         k = node.get("k")
+        if k in ("lambda", "local_class"):
+            return
         if k == "local" and "name" in node:
             ty = node.get("type") or ""
             init = node.get("init")
             if ty == "var":
-                ty = init["type"] if isinstance(init, dict) and init.get("k") == "new" else None
-            out[node["name"]] = ty
+                ty = (init["type"] if isinstance(init, dict) and init.get("k") == "new"
+                      and not init.get("anon") else None)
+            _declare(out, node["name"], ty)
         elif k == "foreach" and "name" in node:
             ty = node.get("type")
-            out[node["name"]] = None if ty == "var" else ty
-        for v in node.values():
-            if isinstance(v, (dict, list)):
+            _declare(out, node["name"], None if ty == "var" else ty)
+        elif k == "instanceof":
+            for pair in node.get("binds") or []:
+                if len(pair) == 2:
+                    _declare(out, pair[1], pair[0])
+        elif k is None and "types" in node and "name" in node:
+            types = node["types"]
+            _declare(out, node["name"], types[0] if len(types) == 1 else None)
+        for key, v in node.items():
+            if key != "anon" and isinstance(v, (dict, list)):
                 _walk_locals(v, out)
     elif isinstance(node, list):
         for v in node:
@@ -98,9 +117,7 @@ class Index:
                 return t
         for imp in f.imports:
             if not imp.endswith(".*") and imp.rsplit(".", 1)[-1] == name:
-                hit = self._qualified.get(imp)
-                if hit is not None:
-                    return hit
+                return self._qualified.get(imp)  # an external import shadows the package
         hit = self._qualified.get(f"{f.package}.{name}" if f.package else name)
         if hit is not None:
             return hit
@@ -143,10 +160,16 @@ class Index:
 
     # -- constants -----------------------------------------------------
 
-    def string_values(self, expr: dict, f: FileIR, t: TypeDecl | None) -> list[str] | None:
-        return self._sv(expr, f, t, 0)
+    def string_values(self, expr: dict, f: FileIR, t: TypeDecl | None,
+                      m: Method | None = None) -> list[str] | None:
+        """Possible string values of `expr`, or None when any part is unresolvable.
 
-    def _sv(self, e, f: FileIR, t: TypeDecl | None, depth: int) -> list[str] | None:
+        When `m` is given, a name that is a parameter or local of `m` is unknown."""
+        shadow = self._scope_vars(t, m) if m is not None and t is not None else {}
+        return self._sv(expr, f, t, 0, shadow, True)
+
+    def _sv(self, e, f: FileIR, t: TypeDecl | None, depth: int,
+            shadow: dict, top: bool) -> list[str] | None:
         if depth > _MAX_DEPTH or not isinstance(e, dict):
             return None
         k = e.get("k")
@@ -155,32 +178,36 @@ class Index:
         if k == "bin":
             if e.get("op") != "+":
                 return None
-            left = self._sv(e["l"], f, t, depth)
-            right = self._sv(e["r"], f, t, depth)
+            left = self._sv(e["l"], f, t, depth, shadow, False)
+            right = self._sv(e["r"], f, t, depth, shadow, False)
             if left is None or right is None or len(left) * len(right) > _MAX_RESULTS:
                 return None
             return [a + b for a in left for b in right]
         if k == "array":
+            if not top:
+                return None  # an array is a value, not an alternative inside `+`
             out: list[str] = []
             for item in e.get("items", []):
-                vals = self._sv(item, f, t, depth)
+                vals = self._sv(item, f, t, depth, shadow, False)
                 if vals is None:
                     return None
                 out.extend(vals)
             return out if len(out) <= _MAX_RESULTS else None
         if k == "name":
-            return self._sv_name(e["id"], f, t, depth)
+            if e["id"] in shadow:
+                return None
+            return self._sv_name(e["id"], f, t, depth, top)
         if k == "field":
-            return self._sv_field(e, f, t, depth)
+            return self._sv_field(e, f, t, depth, top)
         return None
 
-    def _eval_field(self, found, depth: int) -> list[str] | None:
+    def _eval_field(self, found, depth: int, top: bool) -> list[str] | None:
         if found is None:
             return None
         fld, owner = found
         if not {"static", "final"} <= fld.modifiers or fld.init is None:
             return None
-        return self._sv(fld.init, self.file_of(owner), owner, depth + 1)
+        return self._sv(fld.init, self.file_of(owner), owner, depth + 1, {}, top)
 
     def _find_field(self, t: TypeDecl, name: str):
         for cand in [t] + self.supertypes(t):
@@ -198,16 +225,16 @@ class Index:
             out.append(o)
         return out
 
-    def _sv_name(self, ident: str, f: FileIR, t: TypeDecl | None, depth: int):
+    def _sv_name(self, ident: str, f: FileIR, t: TypeDecl | None, depth: int, top: bool):
         if t is not None:
             for scope in self._enclosing(t):
                 found = self._find_field(scope, ident)
                 if found is not None:
-                    return self._eval_field(found, depth)
+                    return self._eval_field(found, depth, top)
         for owner in self._static_import_types(ident, f):
             found = self._find_field(owner, ident)
             if found is not None:
-                return self._eval_field(found, depth)
+                return self._eval_field(found, depth, top)
         return None
 
     def _static_import_types(self, member: str, f: FileIR) -> list[TypeDecl]:
@@ -220,19 +247,19 @@ class Index:
                     out.append(owner)
         return out
 
-    def _sv_field(self, e: dict, f: FileIR, t: TypeDecl | None, depth: int):
+    def _sv_field(self, e: dict, f: FileIR, t: TypeDecl | None, depth: int, top: bool):
         obj = e.get("obj")
         if isinstance(obj, dict) and obj.get("k") == "this":
             if t is None:
                 return None
-            return self._eval_field(self._find_field(t, e["name"]), depth)
+            return self._eval_field(self._find_field(t, e["name"]), depth, top)
         path = _dotted(obj)
         if path is None:
             return None
         owner = self.resolve_type(path, f)
         if owner is None:
             return None
-        return self._eval_field(self._find_field(owner, e["name"]), depth)
+        return self._eval_field(self._find_field(owner, e["name"]), depth, top)
 
     # -- annotations ---------------------------------------------------
 
@@ -259,20 +286,31 @@ class Index:
                 if m.name == name and not m.is_constructor and not m.name.startswith("lambda$")
                 and _arity_ok(m, n) and (m.body is not None or not bodies_only)]
 
-    def _declared_type(self, name: str, t: TypeDecl, m: Method) -> tuple[bool, str | None]:
-        """(known, type text) for a variable: local, param, then field."""
-        locs: dict[str, str | None] = {}
-        _walk_locals(m.body or [], locs)
-        if name in locs:
-            return True, locs[name]
+    def _scope_vars(self, t: TypeDecl, m: Method) -> dict[str, str | None]:
+        """Locals and params visible in `m`; a lambda also sees its enclosing method's."""
+        out: dict[str, str | None] = {}
+        if m.name.startswith("lambda$"):
+            for cand in t.methods:
+                if (not cand.name.startswith("lambda$")
+                        and cand.start_line <= m.start_line <= cand.end_line):
+                    out.update(self._scope_vars(t, cand))
+                    break
         for p in m.params:
-            if p.name == name:
-                return True, p.type
-        for scope in self._enclosing(t):
-            found = self._find_field(scope, name)
+            _declare(out, p.name, p.type)
+        _walk_locals(m.body or [], out)
+        return out
+
+    def _declared_type(self, name: str, f: FileIR, t: TypeDecl,
+                       m: Method) -> tuple[bool, str | None, FileIR]:
+        """(known, type text, file to resolve it in) for a local, param, then field."""
+        scope = self._scope_vars(t, m)
+        if name in scope:
+            return True, scope[name], f
+        for encl in self._enclosing(t):
+            found = self._find_field(encl, name)
             if found is not None:
-                return True, found[0].type
-        return False, None
+                return True, found[0].type, self.file_of(found[1])
+        return False, None, f
 
     def _targets(self, owner: TypeDecl, name: str, n: int):
         if owner.kind == "interface" or "abstract" in owner.modifiers:
@@ -299,6 +337,15 @@ class Index:
         return []
 
     def resolve_call(self, f: FileIR, t: TypeDecl, m: Method, call: dict) -> list[tuple[TypeDecl, Method]]:
+        out: list[tuple[TypeDecl, Method]] = []
+        seen: set[tuple[int, int]] = set()
+        for owner, meth in self._resolve_call(f, t, m, call):
+            if (id(owner), id(meth)) not in seen:
+                seen.add((id(owner), id(meth)))
+                out.append((owner, meth))
+        return out
+
+    def _resolve_call(self, f: FileIR, t: TypeDecl, m: Method, call: dict) -> list[tuple[TypeDecl, Method]]:
         name = call.get("name")
         n = len(call.get("args") or [])
         obj = call.get("obj")
@@ -328,15 +375,16 @@ class Index:
         if k == "new":
             return None if obj.get("anon") else self.resolve_type(obj["type"], f)
         if k == "name":
-            known, ty = self._declared_type(obj["id"], t, m)
+            known, ty, tf = self._declared_type(obj["id"], f, t, m)
             if known:
-                return self.resolve_type(ty, f) if ty else None
+                return self.resolve_type(ty, tf) if ty else None
             return self.resolve_type(obj["id"], f)
         if k == "field":
             base = obj.get("obj")
             if isinstance(base, dict) and base.get("k") == "this":
                 found = self._find_field(t, obj["name"])
-                return self.resolve_type(found[0].type, f) if found else None
+                return (self.resolve_type(found[0].type, self.file_of(found[1]))
+                        if found else None)
             path = _dotted(obj)
             if path is None:
                 return None
