@@ -323,3 +323,17 @@ def test_resolved_decorator_swallowed_or_env_gated_is_unknown(tmp_path):
             "def guard(f):\n    def w(*a, **k):\n" + body + "        return f(*a, **k)\n    return w\n"
             "@app.route('/d')\n@guard\ndef d(): pass\n")
         _unknown_review(rs, fs, "/d")
+
+
+
+
+def test_presence_only_decorator_is_unknown_and_comparison_is_protected(tmp_path):
+    def deco(cond):
+        return ("def guard(f):\n    def w(*a, **k):\n        if " + cond + ":\n            abort(401)\n"
+                "        return f(*a, **k)\n    return w\n@app.route('/d')\n@guard\ndef d(): pass\n")
+    for cond in ("not request.headers.get('X-Api-Key')", "request.cookies.get('k') is None"):
+        rs, fs = _scan(tmp_path, deco(cond))
+        _unknown_review(rs, fs, "/d")
+    for cond in ("request.headers.get('X-Api-Key') != KEY", "request.headers.get('X-Api-Key') != app.config['KEY']"):
+        rs, _ = _scan(tmp_path, "KEY = 'k'\n" + deco(cond))
+        assert rs["/d"].meta["auth_state"] == "protected", cond

@@ -55,10 +55,7 @@ KNOWN_AUTH_INDICATORS = {
 
 # FastAPI/Starlette security schemes: with the default `auto_error=True` they answer
 # 401/403 when the credential is missing.
-_SCHEMES = frozenset({
-    "HTTPBearer", "HTTPBasic", "HTTPDigest", "APIKeyHeader", "APIKeyQuery", "APIKeyCookie",
-    "OAuth2PasswordBearer", "OAuth2AuthorizationCodeBearer", "OAuth2", "OpenIdConnect",
-})
+_SCHEMES = pyguards.SCHEME_LEAVES
 _DEP_LEAVES = frozenset({"Depends", "Security"})
 # Library middleware that is auth-named but does not itself deny requests.
 _BENIGN_MW = frozenset({

@@ -345,3 +345,52 @@ def test_include_router_dependencies_from_never_imported_module_are_unknown(tmp_
     states = _states(tmp_path, {"deps.py": HEAD + DEPS, "hooks.py": hooks,
                                 "main.py": HEAD + "app = FastAPI()\nr = APIRouter()\n@r.get(\"/r\")\ndef rr(): pass\n"})
     assert states == {"/r": "unknown"}
+
+
+# -- fix round 2: presence-only resolved guards, secret comparisons ---------------
+
+def test_presence_only_dependencies_are_unknown(tmp_path):
+    cases = [
+        "def guard(x_api_key: str = Header(None)):\n    if not x_api_key:\n        raise HTTPException(status_code=401)\n",
+        "def guard(request: Request):\n    if not request.headers.get('x-api-key'):\n        raise HTTPException(status_code=401)\n",
+        "class guard:\n    def __call__(self, key: str = Header(None)):\n        if key is None:\n"
+        "            raise HTTPException(status_code=401)\n",
+        "def guard(key: Annotated[str, Header()]):\n    if not key:\n        raise HTTPException(status_code=403)\n",
+    ]
+    for src in cases:
+        dep = "guard()" if src.startswith("class") else "guard"
+        rs, _ = _scan(tmp_path, "from fastapi import Header, Request\n" + src + "app = FastAPI()\n"
+                      "@app.get('/p')\ndef p(u=Depends(" + dep + ")): pass\n")
+        assert rs[("/p", "GET")].meta["auth_state"] == "unknown", src
+
+
+def test_presence_then_lookup_or_comparison_is_protected(tmp_path):
+    cases = [
+        "def guard(x_api_key: str = Header(None)):\n    if not x_api_key:\n        raise HTTPException(status_code=401)\n"
+        "    user = db.get(x_api_key)\n    if not user:\n        raise HTTPException(status_code=401)\n    return user\n",
+        "API_KEY = 'k'\ndef guard(x_api_key: str = Header(None)):\n    if x_api_key != API_KEY:\n"
+        "        raise HTTPException(status_code=401)\n",
+        "def guard(x_api_key: str = Header(None)):\n    if x_api_key != settings.API_KEY:\n"
+        "        raise HTTPException(status_code=401)\n",
+        "import os\ndef guard(x_api_key: str = Header(None)):\n    if x_api_key != os.environ['API_KEY']:\n"
+        "        raise HTTPException(status_code=401)\n",
+        "import hmac\ndef guard(x_api_key: str = Header('')):\n    if not hmac.compare_digest(x_api_key, settings.API_KEY):\n"
+        "        raise HTTPException(status_code=401)\n",
+    ]
+    for src in cases:
+        rs, _ = _scan(tmp_path, "from fastapi import Header\n" + src + "app = FastAPI()\n"
+                      "@app.get('/p')\ndef p(u=Depends(guard)): pass\n")
+        assert rs[("/p", "GET")].meta["auth_state"] == "protected", src
+
+
+def test_settings_read_alone_or_combined_stays_unknown(tmp_path):
+    cases = [
+        "import os\ndef guard(token: str = ''):\n    if os.getenv('AUTH') and not token:\n        raise HTTPException(status_code=401)\n",
+        "def guard(token: str = ''):\n    if settings.AUTH_ON:\n        raise HTTPException(status_code=401)\n",
+        "def guard(key: str = Header(None)):\n    if key != settings.API_KEY and settings.AUTH_ON:\n"
+        "        raise HTTPException(status_code=401)\n",
+    ]
+    for src in cases:
+        rs, _ = _scan(tmp_path, "from fastapi import Header\n" + src + "app = FastAPI()\n"
+                      "@app.get('/p')\ndef p(u=Depends(guard)): pass\n")
+        assert rs[("/p", "GET")].meta["auth_state"] == "unknown", src
