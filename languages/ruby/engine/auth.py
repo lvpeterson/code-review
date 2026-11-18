@@ -1,0 +1,547 @@
+"""Effective authentication state of a Rails route.
+
+States (the shape every language shares): "protected" | "anonymous" |
+"unprotected" | "unknown". A route wrongly marked protected is a false safe,
+so anything uncertain is unknown.
+
+Pipeline (`resolve_rails`):
+  1. Replay the controller's class-level callbacks (`project.class_body`,
+     root first) for the route's action: before/around callbacks, `prepend_`
+     / `append_` forms, `*_filter` aliases, `only:` / `except:`, and
+     `skip_*` removals. `if:` / `unless:` anywhere makes a callback or a
+     skip an unknown candidate, never an authenticator.
+  2. Classify each surviving callback (deny.py): a known authenticator the
+     project does not redefine, or a project method that DENIES, is an
+     authenticator; a lambda / block / unresolved name is unknown.
+  3. Inline guard in the action body before its first render / respond_to /
+     redirect_to / model call, route-level Devise `authenticate` blocks and
+     lambda constraints.
+  4. State: PROTECTED when an authenticator applies; else ANONYMOUS when an
+     authenticator was skipped; else UNKNOWN with any unknown candidate;
+     else UNPROTECTED.
+
+Stricter than a plain "any authenticator wins": a callback authenticator is
+only trusted when nothing can hide a later `skip_*` -- a partial class in the
+ancestry, an opaque (non-project, non-framework) ancestor, or a callback
+declaration nested in a block / conditional / `with_options` in a class body
+-- those make the route UNKNOWN. Route-level (Devise block) and inline
+authenticators are not affected by class-level skips.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from languages.ruby.engine.deny import (DENIES, NEVER, _expr_tree, _stmt_exprs, _walk_stmts, classify_block,
+                                        classify_method)
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
+from languages.ruby.engine.project import RubyProject
+from languages.ruby.engine.tables import AUTHENTICATE_SCOPE_RE, KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS
+
+PROTECTED, ANONYMOUS, UNPROTECTED, UNKNOWN = "protected", "anonymous", "unprotected", "unknown"
+
+# Ancestors with no ClassInfo that are known not to declare or skip callbacks.
+_BENIGN_OPAQUE = {
+    "ActionController::Base", "ActionController::API", "ActionController::Metal",
+    "Pundit", "Pundit::Authorization", "CanCan::ControllerAdditions",
+    "Devise::Controllers::Helpers", "Devise::Controllers::UrlHelpers",
+}
+
+_ADD_RE = re.compile(r"^(?:(prepend|append)_)?(before|around)_(?:action|filter)$")
+_SKIP_RE = re.compile(r"^skip_(?:(before|around)_)?(?:action|filter)$|^skip_action_callback$")
+_AFTER_RE = re.compile(r"^(?:(?:prepend|append)_)?after_(?:action|filter)$")
+_CALLBACKISH_RE = re.compile(
+    r"^(?:(?:prepend|append)_)?(?:before|around|after)_(?:action|filter)$|^skip_(?:(?:before|around|after)_)?"
+    r"(?:action|filter)$|^skip_action_callback$|^(?:set|skip)_callback$|^with_options$|^skip_authorization_check$")
+_AUTHZ_MACROS = {"load_and_authorize_resource", "authorize_resource", "check_authorization"}
+_VERIFY = {"verify_authorized", "verify_policy_scoped"}
+_ROLE_PREDS = {"admin?", "is_admin?", "superadmin?", "staff?", "moderator?", "has_role?", "can?", "cannot?"}
+_ROLE_NAMES = {"role", "roles"}
+_UNK = object()   # an only: / except: option that is not a literal symbol list
+
+
+@dataclass
+class AuthInfo:
+    state: str
+    source: str
+    reasons: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    authorization: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+
+    def as_meta(self) -> dict:
+        return {"state": self.state, "source": self.source, "reasons": list(self.reasons),
+                "notes": list(self.notes) + [f"skipped: {s}" for s in self.skipped],
+                "authorization": list(self.authorization)}
+
+
+@dataclass
+class _Ev:
+    op: str                      # "add" | "skip" | "after" | "macro"
+    macro: str                   # the call name as written
+    kind: str                    # add: before|around; skip: before|around|any
+    prepend: bool
+    names: list[str]
+    odd: bool                    # a non-literal argument (lambda, class, method(...))
+    block: bool
+    only: object
+    exc: object
+    cond: bool                   # if: / unless: (or unparseable options)
+    file: str
+    line: int
+
+
+@dataclass
+class _Cb:
+    name: str | None
+    macro: str
+    kind: str
+    uncertain: str               # non-empty: why this callback may or may not apply
+    file: str
+    line: int
+
+
+def _sym(e: Expr) -> str | None:
+    return e.value if e.kind in ("sym", "str") and isinstance(e.value, str) else None
+
+
+def _name_set(e: Expr | None):
+    if e is None:
+        return None
+    s = _sym(e)
+    if s is not None:
+        return {s}
+    if e.kind == "array":
+        out = set()
+        for a in e.args:
+            v = _sym(a)
+            if v is None:
+                return _UNK
+            out.add(v)
+        return out
+    return _UNK
+
+
+def _stmt_file(project: RubyProject, owner: str, s: Stmt) -> str:
+    info = project.classes.get(owner)
+    if info is None:
+        return ""
+    for d in info.defs:
+        if any(x is s for x in d.body) or any(x is s for x in d.concern_included):
+            return d.file
+    return info.defs[0].file if info.defs else ""
+
+
+def _parse(e: Expr, file: str) -> _Ev | None:
+    m = _ADD_RE.match(e.name)
+    skip = _SKIP_RE.match(e.name)
+    after = _AFTER_RE.match(e.name)
+    if not (m or skip or after or e.name in _AUTHZ_MACROS or e.name == "skip_authorization_check"):
+        return None
+    kw = dict(e.kwargs)
+    pos: list[Expr] = []
+    for a in e.args:
+        if a.kind == "hash":
+            kw.update(a.kwargs)
+        else:
+            pos.append(a)
+    names, odd = [], False
+    for a in pos:
+        s = _sym(a)
+        if s is None:
+            odd = True
+        else:
+            names.append(s)
+    cond = any(k in kw for k in ("if", "unless")) or any(k.startswith("<") for k in kw)
+    prepend = bool(m and m.group(1) == "prepend") or (kw.get("prepend") is not None and kw["prepend"].kind == "true")
+    if m:
+        op, kind = "add", m.group(2)
+    elif skip:
+        op, kind = "skip", skip.group(1) or "any"
+        if e.name == "skip_action_callback":
+            kind = "before"
+    elif after:
+        op, kind = "after", "after"
+    else:
+        op, kind = "macro", "any"
+    return _Ev(op, e.name, kind, prepend, names, odd, e.block is not None,
+               _name_set(kw.get("only")), _name_set(kw.get("except")), cond, file, e.line)
+
+
+def _applies(ev: _Ev, action: str | None):
+    """True / False / None (cannot tell: a non-literal only: / except:)."""
+    if action is None:
+        return None
+    res = True
+    for opt, want in ((ev.only, True), (ev.exc, False)):
+        if opt is None:
+            continue
+        if opt is _UNK:
+            return None
+        if (action in opt) != want:
+            res = False
+    return res
+
+
+def _hidden_callbacks(s: Stmt, direct: Expr | None) -> bool:
+    """A callback-ish call anywhere in `s` other than the direct statement."""
+    for st in _walk_stmts([s]):
+        for e in _stmt_exprs(st):
+            if e is direct:
+                continue
+            if e.kind == "call" and _CALLBACKISH_RE.match(e.name):
+                return True
+    return False
+
+
+def _class_events(project: RubyProject, cls: str) -> tuple[list[_Ev], list[str]]:
+    """Ordered class-level callback events (root first) and the reasons the
+    replay cannot be trusted to be complete."""
+    key = ("auth_events", cls)
+    hit = project.cache.get(key)
+    if hit is not None:
+        return hit
+    evs: list[_Ev] = []
+    hiding: list[str] = []
+    for a in project.ancestors(cls):
+        info = project.classes.get(a)
+        if info is None:
+            if a not in _BENIGN_OPAQUE:
+                hiding.append(f"ancestor {a} is not in the project: its callbacks and skips are not visible")
+        elif info.partial:
+            hiding.append(f"class {a} is partial (syntax error): callbacks may be missing")
+    for owner, s in project.class_body(cls):
+        e = s.expr if s.kind == "expr" else None
+        direct = e if e is not None and e.kind == "call" and (e.receiver is None or e.receiver.kind == "self") else None
+        file = _stmt_file(project, owner, s)
+        if direct is not None:
+            ev = _parse(direct, file)
+            if ev is not None:
+                evs.append(ev)
+        if _hidden_callbacks(s, direct if direct is not None and _parse(direct, file) is not None else None):
+            hiding.append(f"{file}:{s.line} callback declared inside a block / conditional / with_options")
+    for ev in evs:
+        if ev.macro in ("set_callback", "skip_callback"):
+            hiding.append(f"{ev.file}:{ev.line} {ev.macro}")
+    project.cache[key] = (evs, hiding)
+    return evs, hiding
+
+
+def _compat(skip_kind: str, cb_kind: str) -> bool:
+    return skip_kind == "any" or skip_kind == cb_kind
+
+
+def _replay(evs: list[_Ev], action: str | None):
+    """-> (active callbacks, removed [(cb, skip_ev)], unknown notes)."""
+    active: list[_Cb] = []
+    removed: list[tuple[_Cb, _Ev]] = []
+    unknowns: list[str] = []
+    for ev in evs:
+        ap = _applies(ev, action)
+        if ev.op == "add":
+            if ap is False:
+                continue
+            why = ""
+            if ev.cond:
+                why = "if: / unless: option"
+            elif ap is None:
+                why = "non-literal only: / except:"
+            cbs = [_Cb(n, ev.macro, ev.kind, why, ev.file, ev.line) for n in ev.names]
+            if ev.odd or ev.block:
+                cbs.append(_Cb(None, ev.macro, ev.kind, why, ev.file, ev.line))
+            if ev.prepend:
+                active[0:0] = cbs
+            else:
+                active.extend(cbs)
+        elif ev.op == "skip":
+            if ap is False:
+                continue
+            hit = [c for c in active if c.name is not None and c.name in ev.names and _compat(ev.kind, c.kind)]
+            if ev.odd and not ev.names:
+                unknowns.append(f"{ev.file}:{ev.line} {ev.macro} with a non-literal callback name")
+            if ev.cond or ap is None:
+                if hit:
+                    unknowns.append(f"{ev.file}:{ev.line} conditional {ev.macro} of "
+                                    f"{', '.join(sorted({c.name for c in hit}))}")
+                for c in hit:
+                    active.remove(c)
+                continue
+            for c in hit:
+                active.remove(c)
+                removed.append((c, ev))
+    return active, removed, unknowns
+
+
+def _is_known_auth_name(name: str) -> bool:
+    return name in KNOWN_AUTHENTICATORS or bool(AUTHENTICATE_SCOPE_RE.match(name))
+
+
+def _cb_verdict(project: RubyProject, cls: str, name: str, file: str, line: int) -> tuple[str, list[str]]:
+    """("auth" | "none" | "unknown", reasons) for a named callback."""
+    key = ("auth_cb", cls, name)
+    hit = project.cache.get(key)
+    if hit is not None:
+        return hit
+    meth = project.find_method(cls, name)
+    if meth is not None:
+        v, rs = classify_method(project, cls, meth)
+    elif _is_known_auth_name(name):
+        call = Stmt("expr", line, expr=Expr("call", line, name=name))
+        v, rs = classify_block(project, cls, [call], file=file)
+    else:
+        v, rs = "unknown", [f"{file}:{line} callback {name} has no project definition and is not a known authenticator"]
+    out = ("auth" if v == DENIES else "none" if v == NEVER else "unknown", rs)
+    project.cache[key] = out
+    return out
+
+
+def _has_effect(s: Stmt) -> bool:
+    for st in _walk_stmts([s]):
+        for e in _stmt_exprs(st):
+            if e.kind != "call":
+                continue
+            if e.receiver is None and e.name in ("render", "respond_to", "redirect_to", "redirect"):
+                return True
+            if e.receiver is not None and e.receiver.kind == "const":
+                return True
+    return False
+
+
+def _inline(project: RubyProject, cls: str | None, m: MethodIR) -> tuple[str, int] | None:
+    stmts = m.body
+    for j in range(1, len(stmts) + 1):
+        v, _ = classify_block(project, cls, stmts[:j], file=m.file)
+        if v == DENIES:
+            return m.file, stmts[j - 1].line
+        if _has_effect(stmts[j - 1]):
+            return None
+    return None
+
+
+# -- route context ---------------------------------------------------------
+_LAMBDA_REFS = {"warden", "session", "current_user", "user_signed_in?"}
+
+
+def _block_refs_auth(b: Block | None) -> bool:
+    if b is None:
+        return False
+    for st in _walk_stmts(b.body):
+        for e in _stmt_exprs(st):
+            if e.kind == "call" and e.name in _LAMBDA_REFS:
+                return True
+            if e.kind in ("str", "sym") and e.value in _LAMBDA_REFS:
+                return True
+    return False
+
+
+def _route_context(route) -> tuple[list[str], list[str], list[str]]:
+    """-> (authenticator sources, unknown candidates, notes)."""
+    auths: list[str] = []
+    unknowns: list[str] = []
+    notes: list[str] = []
+    ctx = getattr(route, "ctx", None) or {}
+    for a in ctx.get("auth", []):
+        mode = a.get("mode")
+        where = f"{a.get('file')}:{a.get('line')}"
+        label = f"route {mode} :{a.get('scope')} ({where})"
+        if mode == "unauthenticated":
+            notes.append(f"{label} has no effect on authentication")
+        elif mode in ("authenticate", "authenticated"):
+            if a.get("condition") or a.get("scope") is None:
+                unknowns.append(f"{label} is conditional or has a non-literal scope")
+            else:
+                auths.append(label)
+        else:
+            unknowns.append(f"{label} unrecognised mode")
+    for c in ctx.get("constraints", []):
+        if c.get("kind") == "hash":
+            continue
+        where = f"{c.get('file')}:{c.get('line')}"
+        if c.get("kind") == "lambda" and c.get("body") is not None and _block_refs_auth(c["body"]):
+            auths.append(f"route constraint lambda ({where})")
+        else:
+            unknowns.append(f"route constraint {c.get('ref') or 'lambda'} ({where}) is not understood")
+    return auths, unknowns, notes
+
+
+# -- authorization ---------------------------------------------------------
+def _role_pred_in(cond: Expr | None) -> str | None:
+    for e in _expr_tree(cond):
+        if e.kind != "call":
+            continue
+        if e.name in _ROLE_PREDS:
+            return e.name
+        if e.name in ("==", "!=", "include?", "in?", "===") and any(
+                x.kind == "call" and x.name in _ROLE_NAMES for x in _walk_expr_calls(e)):
+            return f"{next(x.name for x in _walk_expr_calls(e) if x.name in _ROLE_NAMES)} {e.name}"
+    return None
+
+
+def _walk_expr_calls(e: Expr):
+    return [x for x in _expr_tree(e) if x.kind == "call"]
+
+
+def _body_authz(project: RubyProject, cls: str | None, stmts: list[Stmt], file: str) -> list[str]:
+    out: list[str] = []
+    for s in stmts:
+        if s.kind in ("expr", "assign", "opassign"):
+            for e in _expr_tree(s.expr):
+                if e.kind == "call" and e.name in KNOWN_AUTHORIZERS and (e.receiver is None or e.receiver.kind == "self"):
+                    out.append(f"authorizer {e.name} ({file}:{e.line})")
+        elif s.kind == "if":
+            pred = _role_pred_in(s.cond)
+            if pred is not None:
+                for br in (s.then, s.orelse):
+                    if br and classify_block(project, cls, br, file=file)[0] == DENIES:
+                        out.append(f"role-check {pred} ({file}:{s.line})")
+                        break
+        if s.kind in ("return", "next", "break"):
+            break
+    return out
+
+
+def _class_authz(evs: list[_Ev], action: str | None) -> list[str]:
+    out: list[str] = []
+    skip_check = False
+    for ev in evs:
+        if ev.macro == "skip_authorization_check" and _applies(ev, action) is not False:
+            skip_check = True
+    for ev in evs:
+        if ev.cond or _applies(ev, action) is not True:
+            continue
+        where = f"({ev.file}:{ev.line})"
+        if ev.op == "macro" and ev.macro == "check_authorization" and not skip_check:
+            out.append(f"check_authorization check_authorization {where}")
+        elif ev.op == "macro" and ev.macro in ("load_and_authorize_resource", "authorize_resource"):
+            out.append(f"class-macro {ev.macro} {where}")
+        elif ev.op == "after":
+            out.extend(f"after_action {n} {where}" for n in ev.names if n in _VERIFY)
+    return out
+
+
+# -- entry points ----------------------------------------------------------
+def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
+    if getattr(action, "framework", None) == "devise":
+        return AuthInfo(ANONYMOUS, "devise controller", ["stock Devise controller: sign-in / sign-up flows"],
+                        ["framework controller: devise"], [], [])
+    cls = action.cls
+    name = getattr(route, "action", None) or (action.method.name if action.method is not None else None)
+    auth_src: list[str] = []          # route-level and inline authenticators
+    cls_auth: list[str] = []          # callback authenticators (class-level)
+    reasons_auth: list[str] = []
+    unknowns: list[str] = []
+    notes: list[str] = []
+    hiding: list[str] = []
+    skipped: list[str] = []
+    authz: list[str] = []
+
+    r_auth, r_unk, r_notes = _route_context(route)
+    auth_src += r_auth
+    unknowns += r_unk
+    notes += r_notes
+
+    if cls is None:
+        unknowns.append("controller class could not be resolved")
+    else:
+        evs, hiding = _class_events(project, cls)
+        active, removed, skip_unk = _replay(evs, name)
+        unknowns += skip_unk
+        for c in active:
+            if c.name is None:
+                unknowns.append(f"{c.file}:{c.line} {c.macro} with a lambda / proc / block / non-literal callback")
+                continue
+            desc = f"{c.macro} {c.name} ({c.file}:{c.line})"
+            if c.uncertain:
+                unknowns.append(f"{desc}: {c.uncertain}")
+                continue
+            v, rs = _cb_verdict(project, cls, c.name, c.file, c.line)
+            if v == "auth":
+                cls_auth.append(desc)
+                reasons_auth += rs
+            elif v == "unknown":
+                unknowns.append(f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown"))
+        for c, sk in removed:
+            if c.uncertain:
+                continue
+            v, _ = _cb_verdict(project, cls, c.name, c.file, c.line)
+            if v == "auth":
+                skipped.append(f"{c.name} at {sk.file}:{sk.line}")
+        if project.is_dynamic(cls):
+            unknowns.append(f"class {cls} is dynamic (method_missing / define_method)")
+        if action.method is not None:
+            if action.method.partial:
+                unknowns.append(f"{action.method.file}:{action.method.line} action method is partially analyzed")
+            hit = _inline(project, cls, action.method)
+            if hit is not None:
+                auth_src.append(f"inline {hit[0]}:{hit[1]}")
+            authz += _body_authz(project, cls, action.method.body, action.method.file)
+        for c in active:
+            if c.name is not None and not c.uncertain:
+                m = project.find_method(cls, c.name)
+                if m is not None and not m.partial:
+                    authz += _body_authz(project, cls, m.body, m.file)
+        authz += _class_authz(evs, name)
+
+    authz = list(dict.fromkeys(authz))
+    if hiding:
+        notes += hiding
+    trusted = ([] if hiding else cls_auth) + auth_src
+    if trusted:
+        first = trusted[0]
+        state = PROTECTED
+        notes += [f"unresolved: {u}" for u in unknowns]
+        reasons = reasons_auth[:3]
+    else:
+        if cls_auth:   # authenticator found, but a hidden skip cannot be ruled out
+            unknowns.append(f"callback authenticator {cls_auth[0]} not trusted: " + hiding[0])
+        first = "none"
+        if skipped and not hiding:
+            state, reasons = ANONYMOUS, [f"authenticator skipped for {name}"]
+        elif unknowns or hiding:
+            state, reasons = UNKNOWN, unknowns + hiding
+            if not reasons:
+                reasons = ["authentication could not be determined"]
+        else:
+            state, reasons = UNPROTECTED, ["no authenticator applies to this action"]
+    info = AuthInfo(state, first if state == PROTECTED else "none", reasons, notes, authz, skipped)
+    if state == UNKNOWN:
+        project.gap(getattr(route, "file", ""), getattr(route, "line", 0), f"auth state unknown: {reasons[0]}")
+    return info
+
+
+def resolve_rails_safe(project: RubyProject, route, action) -> AuthInfo:
+    try:
+        return resolve_rails(project, route, action)
+    except Exception as e:  # noqa: BLE001 -- a resolver failure is unknown, never safe
+        info = AuthInfo(UNKNOWN, "none", [f"{type(e).__name__}: {e}"], [], [], [])
+        try:
+            project.gap(getattr(route, "file", ""), getattr(route, "line", 0), f"auth resolver failed: {info.reasons[0]}")
+        except Exception:  # noqa: BLE001
+            pass
+        return info
+
+
+def rails_auth_note(project: RubyProject) -> tuple[str, int, str] | None:
+    """The unconditional ApplicationController authenticator, or None."""
+    cls = "ApplicationController"
+    info = project.classes.get(cls)
+    if info is None or info.partial:
+        return None
+    try:
+        evs, hiding = _class_events(project, cls)
+        if hiding:
+            return None
+        skipped = {n for ev in evs if ev.op == "skip" for n in ev.names}
+        if any(ev.op == "skip" and (ev.odd or not ev.names) for ev in evs):
+            return None
+        for ev in evs:
+            if ev.op != "add" or ev.cond or ev.only is not None or ev.exc is not None or ev.block or ev.odd:
+                continue
+            for n in ev.names:
+                if n in skipped:
+                    continue
+                if _cb_verdict(project, cls, n, ev.file, ev.line)[0] == "auth":
+                    return ev.file, ev.line, f"{ev.macro} {n}"
+    except Exception:  # noqa: BLE001
+        return None
+    return None
