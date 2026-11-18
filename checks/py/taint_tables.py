@@ -339,8 +339,14 @@ def match_sink(qualified: str, call: ast.Call, module_imports: frozenset = froze
     return found[0] if found else None
 
 
+# Rule ids owned by later modules, declared here so they are emitted from source.
+UPSTREAM_RULE = "PY-CONSUME-001"  # upstream-only taint reaching a sink (findings layer)
+XSS_ENV_RULE = "PY-XSS-002"  # used by the template module
+XSS_RESPONSE_RULE = "PY-XSS-003"  # used by the template module
+
+
 def all_rule_ids() -> set:
-    return {spec.rule for _, spec, _ in _ROWS}
+    return {spec.rule for _, spec, _ in _ROWS} | {UPSTREAM_RULE, XSS_ENV_RULE, XSS_RESPONSE_RULE}
 
 
 # --- sources ----------------------------------------------------------------------
