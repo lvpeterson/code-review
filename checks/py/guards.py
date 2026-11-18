@@ -510,13 +510,6 @@ def reachable(project, roots: Iterable) -> set:
     return seen
 
 
-def top_level_ids(tree: ast.AST) -> tuple[set, set]:
-    """(ids of module-body statements, ids of module-body expression-statement calls)."""
-    body = tree.body
-    return ({id(st) for st in body},
-            {id(st.value) for st in body if isinstance(st, ast.Expr)})
-
-
 # -- route/path matching ----------------------------------------------------
 
 _PARAM = re.compile(r"<([^>]*)>|\{([^}]*)\}")
@@ -608,6 +601,21 @@ _STORE_ROOTS = frozenset({"db", "session", "repo", "repository", "cache", "clien
                           "connection", "cursor", "store", "collection", "table", "objects"})
 _LOOKUP_NAME = re.compile(
     r"(?i)^(get|find|fetch|lookup|look_up|query|retrieve|authenticate)(_|$)|^load_user(_|$)")
+
+
+_CRED_SEGMENTS = frozenset({
+    "token", "tokens", "header", "headers", "bearer", "cookie", "cookies", "credential", "credentials",
+    "authorization", "apikey", "key", "secret", "param", "params", "body"})
+_CRED_NAME_SEGMENT = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
+
+
+def _credential_shaped(name: str) -> bool:
+    """An unresolved helper named after a credential or request part (get_bearer_token,
+    fetch_header, get_api_key) extracts or parses it; it is not a store lookup."""
+    low = name.lower()
+    if "auth_header" in low or "api_key" in low:
+        return True
+    return any(x.lower() in _CRED_SEGMENTS for x in _CRED_NAME_SEGMENT.findall(name))
 
 
 _LOOKUP_ROOT = re.compile(
@@ -767,7 +775,7 @@ def _lookup_call(project, sym: Symbol, n: ast.AST, reqv: set) -> bool:
     """A call fed with a request-derived value that plausibly looks something up."""
     if not isinstance(n, ast.Call):
         return False
-    if not any(_refs_req(a, reqv) for a in [*n.args, *(k.value for k in n.keywords)]):
+    if not any(_refs_req(a, reqv) and not _has_len(a) for a in [*n.args, *(k.value for k in n.keywords)]):
         return False
     d = dotted_name(n.func) or ""
     if any(d == p or d.startswith(p + ".") for p in _REQ_SOURCES) or _leaf_of(n) in _PLAIN_CALLS:
@@ -777,7 +785,8 @@ def _lookup_call(project, sym: Symbol, n: ast.AST, reqv: set) -> bool:
         return callee.kind in ("function", "method") and _queries(project, callee)
     if isinstance(n.func, ast.Attribute):
         return n.func.attr in _LOOKUP_METHODS or bool(_LOOKUP_ROOT.match(_call_root(n.func)))
-    return isinstance(n.func, ast.Name) and bool(_LOOKUP_NAME.search(n.func.id))
+    return (isinstance(n.func, ast.Name) and bool(_LOOKUP_NAME.search(n.func.id))
+            and not _credential_shaped(n.func.id))
 
 
 def _lookup_vars(project, sym: Symbol, reqv: set) -> set:

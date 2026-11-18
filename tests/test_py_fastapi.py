@@ -513,10 +513,13 @@ def test_round5_bare_name_lookups(tmp_path):
         "check_format": ("k: str = Header(None)", "if not check_format(k):"),
         "validate_key": ("k: str = Header(None)", "if not validate_key(k):"),
         "check_scheme": ("request: Request", "if not check_scheme(request):"),
+        # final-review ruling: credential-shaped names are extractors, not store lookups
+        "find_api_key": ("k: str = Header(None)", "if not find_api_key(k):"),
+        "fetch_token": ("k: str = Header(None)", "if not fetch_token(k):"),
     }.items():
         rs, _ = _scan(tmp_path, "from fastapi import Header, Request\n" + _G % (params, cond))
         assert rs[("/x", "GET")].meta["auth_state"] == "unknown", name
-    for name in ("get_user", "find_api_key", "fetch_token"):
+    for name in ("get_user",):
         rs, _ = _scan(tmp_path, "from fastapi import Header\n" + _G % ("k: str = Header(None)", f"if not {name}(k):"))
         assert rs[("/x", "GET")].meta["auth_state"] == "protected", name
 
