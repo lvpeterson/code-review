@@ -91,6 +91,8 @@ def _is_known_authenticator(name: str) -> bool:
 _CRED_COMPARE = {"==", "===", "eql?", "equal?", "secure_compare", "fixed_length_secure_compare",
                  "authenticate", "authenticate_by", "valid_password?", "find_by", "find_by!", "find", "where",
                  "exists?", "include?", "match?", "verify", "verified?"}
+_CRED_COMPARE_ARGS_ONLY = {"secure_compare", "fixed_length_secure_compare"}
+_CRED_PURE_COMPARE = {"==", "===", "eql?", "equal?", "match?", "include?"} | _CRED_COMPARE_ARGS_ONLY
 _CRED_NEUTRAL = ("nil", "true", "false")
 _CRED_AUTH_CALLS = {"authenticate_or_request_with_http_basic", "authenticate_or_request_with_http_token",
                     "authenticate_or_request_with_http_digest"}
@@ -107,8 +109,22 @@ def credential_block_checks(b, lookup_ok: bool = False) -> bool:
     if not params:
         return False
 
+    derived = set(params)       # block parameters plus locals assigned from them alone
+
     def mentions(x) -> bool:
         return any(t.kind == "lvar" and t.value in params for t in expr_tree(x))
+
+    def param_only(x) -> bool:
+        """x is built only from block parameters (and locals assigned from them) through method calls."""
+        nodes = list(expr_tree(x))
+        if not any(t.kind == "lvar" and t.value in derived for t in nodes):
+            return False
+        return all((t.kind == "lvar" and t.value in derived) or (t.kind == "call" and t.receiver is not None)
+                   for t in nodes)
+
+    for s in walk_stmts(b.body):        # `x = p` makes x a parameter alias (statement order, best effort)
+        if s.kind == "assign" and s.target is not None and s.target.kind == "lvar" and s.expr is not None                 and param_only(s.expr):
+            derived.add(str(s.target.value))
 
     names = _CRED_COMPARE | ({"[]", "fetch", "dig"} if lookup_ok else set())
     found = False
@@ -124,6 +140,10 @@ def credential_block_checks(b, lookup_ok: bool = False) -> bool:
                     continue
                 if e.name in ("==", "===", "eql?", "equal?") and any(x.kind in _CRED_NEUTRAL for x in parts):
                     continue
+                if e.name in _CRED_PURE_COMPARE:
+                    sides = list(e.args) if e.name in _CRED_COMPARE_ARGS_ONLY else [e.receiver, *e.args]
+                    if sides and all(x is not None and param_only(x) for x in sides):
+                        continue        # parameter against parameter checks nothing
                 found = True
     return found
 

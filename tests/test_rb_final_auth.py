@@ -130,8 +130,6 @@ OPEN = ("module Open\n  extend ActiveSupport::Concern\n  included do\n"
 MODS = {"app/controllers/concerns/gate.rb": GATE, "app/controllers/concerns/open.rb": OPEN}
 
 
-
-
 def test_multi_arg_include_skip_listed_first_is_anonymous(tmp_path):
     # `include Open, Gate` runs Gate's hook first, then Open's skip.
     a = resolve(tmp_path, app="", ctrl="  include Open, Gate\n" + IDX, extra_files=MODS)
@@ -158,22 +156,32 @@ def test_multi_arg_include_with_non_constant_arg_unknown(tmp_path):
 AUTH_APP = "  before_action :authenticate_user!"
 
 
-@pytest.mark.parametrize("rel,text", [
-    ("config/initializers/x.rb", "ApplicationController.skip_before_action :authenticate_user!\n"),
-    ("lib/ext.rb", "ApplicationController.class_eval do\n  skip_before_action :authenticate_user!\nend\n"),
+EXPL = "skip_before_action called with an explicit receiver outside the class body"
+EVAL_BLOCK = "{} block declares or skips callbacks outside the class body"
+
+
+@pytest.mark.parametrize("rel,text,line,what", [
+    ("config/initializers/x.rb", "ApplicationController.skip_before_action :authenticate_user!\n", 1, EXPL),
+    ("lib/ext.rb", "ApplicationController.class_eval do\n  skip_before_action :authenticate_user!\nend\n", 1,
+     EVAL_BLOCK.format("class_eval")),
     ("config/initializers/x.rb",
-     "ActionController::Base.class_eval do\n  skip_before_action :authenticate_user!, raise: false\nend\n"),
+     "ActionController::Base.class_eval do\n  skip_before_action :authenticate_user!, raise: false\nend\n", 1,
+     EVAL_BLOCK.format("class_eval")),
     ("config/initializers/x.rb",
-     "Rails.application.config.to_prepare do\n  ApplicationController.send(:skip_before_action, :authenticate_user!)\nend\n"),
-    ("config/initializers/x.rb", "ApplicationController.include(Foo)\n"),
-    ("config/initializers/x.rb", "klass.skip_before_action :authenticate_user!\n"),
-    ("config/initializers/x.rb", "ActiveSupport.on_load(:action_controller) do\n  skip_before_action :authenticate_user!\nend\n"),
+     "Rails.application.config.to_prepare do\n  ApplicationController.send(:skip_before_action, :authenticate_user!)\nend\n",
+     2, "send called with an explicit receiver outside the class body"),
+    ("config/initializers/x.rb", "ApplicationController.include(Foo)\n", 1,
+     "include of a module that may declare or skip callbacks, outside the class body"),
+    ("config/initializers/x.rb", "klass.skip_before_action :authenticate_user!\n", 1, EXPL),
+    ("config/initializers/x.rb",
+     "ActiveSupport.on_load(:action_controller) do\n  skip_before_action :authenticate_user!\nend\n", 1,
+     EVAL_BLOCK.format("on_load")),
 ])
-def test_external_skip_makes_route_unknown(tmp_path, rel, text):
+def test_external_skip_makes_route_unknown(tmp_path, rel, text, line, what):
     foo = "module Foo\n  def self.included(b)\n    b.skip_before_action :authenticate_user!\n  end\nend\n"
     a = resolve(tmp_path, app=AUTH_APP, ctrl=IDX, extra_files={rel: text, "lib/foo.rb": foo})
     assert a.state == UNKNOWN
-    assert any("outside" in r or "explicit receiver" in r or "class_eval" in r or "include" in r for r in a.reasons)
+    assert f"{rel}:{line} {what}" in a.reasons
 
 
 def test_external_skip_on_other_controller_does_not_hide_this_one(tmp_path):
@@ -279,7 +287,6 @@ def test_routes_file_finding_reuses_cached_routes(tmp_path):
     p = get_project(tmp_path)
     p.cache["rb_rails_routes"] = rails_routes(p)
     calls = []
-    orig = rules_auth.__dict__.get("rails_routes")
     import languages.ruby.engine.rails_routes as rr
     real = rr.rails_routes
     rr.rails_routes = lambda proj: calls.append(1) or real(proj)
@@ -287,4 +294,84 @@ def test_routes_file_finding_reuses_cached_routes(tmp_path):
         assert rules_auth._routes_file_finding(p) is None
     finally:
         rr.rails_routes = real
-    assert calls == [] and orig is None
+    assert calls == []
+
+
+# -- P1: a credential block comparing only its own parameters -----------------
+@pytest.mark.parametrize("body", [
+    "u == p", "u.eql?(p)", "ActiveSupport::SecurityUtils.secure_compare(u, p)", "secure_compare(u, p)",
+    "u.downcase == p.downcase", "x = p\n  u == x",
+])
+def test_rack_basic_param_vs_param_unknown(tmp_path, body):
+    assert sin_ru(tmp_path, f"use Rack::Auth::Basic, 'r' do |u, p|\n  {body}\nend\n").state == UNKNOWN
+
+
+@pytest.mark.parametrize("body", [
+    "u == 'a'", "u == ENV['U'] && p == ENV['P']", "u == @user", "u == ADMIN", "u == Rails.application.credentials.u",
+    "User.find_by(name: u)&.authenticate(p)", "authenticate(u, p)", "u == p && p == 'x'",
+])
+def test_rack_basic_param_vs_external_protected(tmp_path, body):
+    assert sin_ru(tmp_path, f"use Rack::Auth::Basic, 'r' do |u, p|\n  {body}\nend\n").state == PROTECTED
+
+
+def test_grape_sinatra_rails_param_vs_param_unknown(tmp_path):
+    src = "class API < Grape::API\n  http_basic { |u, p| u == p }\n  get :a do\n    1\n  end\nend\n"
+    _, r = grp(tmp_path, {"app/api.rb": src})
+    assert r["/a"].state == UNKNOWN
+    src = ("require 'sinatra/base'\nclass App < Sinatra::Base\n  use Rack::Auth::Basic, 'r' { |u, p| u == p }\n"
+           "  get '/a' do\n    'a'\n  end\nend\n")
+    reset_cache()
+    _, r = sin(tmp_path / "s", {"app.rb": src})
+    assert r["/a"].state == UNKNOWN
+    reset_cache()
+    app = "  before_action :gate\n  def gate\n    authenticate_or_request_with_http_basic { |u, p| u == p }\n  end"
+    assert resolve(tmp_path / "r", app=app, ctrl=IDX).state == UNKNOWN
+
+
+# -- P2: bare include inside an external eval / on_load block ------------------
+SKIPPER = ("module Open\n  extend ActiveSupport::Concern\n  included do\n"
+           "    skip_before_action :authenticate_user!, raise: false\n  end\nend\n")
+HOOK_SKIPPER = "module Open\n  def self.included(b)\n    b.skip_before_action :authenticate_user!\n  end\nend\n"
+HARMLESS = "module Open\n  def helper_thing\n    1\n  end\nend\n"
+
+
+@pytest.mark.parametrize("init", [
+    "ApplicationController.class_eval do\n  include Open\nend\n",
+    "ApplicationController.class_exec do\n  prepend Open\nend\n",
+    "ApplicationController.class_eval do\n  extend Open\nend\n",
+    "ApplicationController.class_eval do\n  send(:include, Open)\nend\n",
+    "ActionController::Base.class_eval do\n  include Open\nend\n",
+    "ActiveSupport.on_load(:action_controller) do\n  include Open\nend\n",
+    "Rails.application.config.to_prepare do\n  include Open\nend\n",
+    "Rails.application.config.to_prepare do\n  ApplicationController.class_eval do\n    include Open\n  end\nend\n",
+    "to_prepare do\n  include Open\nend\n",
+    "klass.class_eval do\n  include Open\nend\n",
+])
+@pytest.mark.parametrize("mod", [SKIPPER, HOOK_SKIPPER])
+def test_bare_include_of_skipping_module_in_block_unknown(tmp_path, init, mod):
+    a = resolve(tmp_path, app=AUTH_APP, ctrl=IDX,
+                extra_files={"config/initializers/x.rb": init, "app/controllers/concerns/open.rb": mod})
+    assert a.state == UNKNOWN
+    assert any(r.startswith("config/initializers/x.rb:") and "outside the class body" in r for r in a.reasons)
+
+
+def test_bare_include_of_unknown_module_in_block_unknown(tmp_path):
+    init = "ActiveSupport.on_load(:action_controller) do\n  include Somegem::Thing\nend\n"
+    a = resolve(tmp_path, app=AUTH_APP, ctrl=IDX, extra_files={"config/initializers/x.rb": init})
+    assert a.state == UNKNOWN
+
+
+def test_bare_include_of_harmless_module_in_block_stays_protected(tmp_path):
+    init = "ActiveSupport.on_load(:action_controller) do\n  include Open\nend\n"
+    a = resolve(tmp_path, app=AUTH_APP, ctrl=IDX,
+                extra_files={"config/initializers/x.rb": init, "app/controllers/concerns/open.rb": HARMLESS})
+    assert a.state == PROTECTED
+
+
+def test_bare_include_in_block_targets_only_named_class(tmp_path):
+    init = "AdminController.class_eval do\n  include Open\nend\n"
+    other = "class AdminController < ApplicationController\nend\n"
+    a = resolve(tmp_path, app=AUTH_APP, ctrl=IDX,
+                extra_files={"config/initializers/x.rb": init, "app/controllers/concerns/open.rb": SKIPPER,
+                             "app/controllers/admin_controller.rb": other})
+    assert a.state == PROTECTED

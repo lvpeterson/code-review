@@ -320,6 +320,26 @@ def _module_declares_callbacks(project: RubyProject, name: str) -> bool:
     return False
 
 
+def _include_hiding(project: RubyProject, target: str, rel: str, line: int, name: str, args: list[Expr],
+                    add) -> None:
+    """include / prepend / extend of a module that may declare or skip callbacks (or cannot be inspected)."""
+    for a in args:
+        mod = str(a.value).lstrip(":") if a.kind == "const" else None
+        r = project.resolve_const(mod, []) if mod else None
+        if mod is None or _module_declares_callbacks(project, r or mod):
+            add(target, rel, line, f"{name} of a module that may declare or skip callbacks, outside the class body")
+            return
+
+
+def _nested_eval_exprs(stmts: list[Stmt]):
+    """Every expression inside an eval-style block nested in `stmts` (judged on its own by the caller's walk)."""
+    for st in walk_stmts(stmts):
+        for e in stmt_exprs(st):
+            if e.kind == "call" and e.name in _EVAL_NAMES and e.block is not None:
+                for s2 in walk_stmts(e.block.body):
+                    yield from stmt_exprs(s2)
+
+
 def _external_hiding(project: RubyProject) -> dict[str, list[str]]:
     """Callback changes made outside the class body (explicit-receiver skips, class_eval / to_prepare blocks,
     `X.include(Mod)` of a module that declares callbacks). Keyed by the affected project class (its subclasses
@@ -364,13 +384,20 @@ def _external_hiding(project: RubyProject) -> dict[str, list[str]]:
                 if name in _SEND_NAMES and args and _sym(args[0]) is not None:
                     name, args = _sym(args[0]), args[1:]
                 if name in _INCLUDE_NAMES and tgt is not None:
-                    mods = [str(a.value).lstrip(":") if a.kind == "const" else None for a in args]
-                    for mod in mods:
-                        r = project.resolve_const(mod, []) if mod else None
-                        if mod is None or _module_declares_callbacks(project, r or mod):
-                            add(tgt, rel, e.line,
-                                f"{name} of a module that may declare or skip callbacks, outside the class body")
-                            break
+                    _include_hiding(project, tgt, rel, e.line, name, args, add)
+                if e.name in _EVAL_NAMES and e.block is not None:
+                    # a bare `include Mod` inside the block applies to the block's target class
+                    inner_ids = {id(x) for x in _nested_eval_exprs(e.block.body)}
+                    for s2 in walk_stmts(e.block.body):
+                        for x in stmt_exprs(s2):
+                            if x.kind != "call" or x.receiver is not None or id(x) in inner_ids:
+                                continue
+                            n2, a2 = x.name, list(x.args)
+                            if n2 in _SEND_NAMES and a2 and _sym(a2[0]) is not None:
+                                n2, a2 = _sym(a2[0]), a2[1:]
+                            if n2 in _INCLUDE_NAMES:
+                                _include_hiding(project, _callback_target(project, e.receiver) or _ALL, rel,
+                                                x.line, n2, a2, add)
     project.cache["auth_external_hiding"] = out
     return out
 
@@ -380,7 +407,8 @@ def _multi_include_hiding(project: RubyProject, cls: str) -> list[str]:
     out: list[str] = []
     for owner, s in project.class_body(cls):
         e = s.expr if s.kind == "expr" else None
-        if e is not None and e.kind == "call" and e.receiver is None and e.name in ("include", "prepend")                 and len(e.args) > 1 and any(a.kind != "const" for a in e.args):
+        if (e is not None and e.kind == "call" and e.receiver is None and e.name in ("include", "prepend")
+                and len(e.args) > 1 and any(a.kind != "const" for a in e.args)):
             out.append(f"{_stmt_file(project, owner, s)}:{s.line} {e.name} with several modules, not all constants: "
                        "their callback order cannot be established")
     return out
