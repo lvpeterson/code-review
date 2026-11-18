@@ -487,6 +487,13 @@ def origins(model, file: str, expr: dict, fn: FunctionIR) -> list[Origin]:
     return [o for o, _ in _eval(expr, file, fn, _Ctx(model), 0)]
 
 
+def resolve_objects(model, file: str, expr: dict, fn: FunctionIR) -> list[tuple[Origin, dict | None]]:
+    """Like `origins`, with each `obj` origin paired with its literal expression."""
+    if file not in model.ir:
+        return [(Origin("unknown", f"{file} not analysed", file, expr.get("line", 0)), None)]
+    return _eval(expr, file, fn, _Ctx(model), 0)
+
+
 def resolve_function(model, file: str, expr: dict, fn: FunctionIR):
     """(rel, function) when the expression's single origin is a first-party function."""
     found = origins(model, file, expr, fn)

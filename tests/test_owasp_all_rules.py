@@ -29,13 +29,8 @@ def test_every_emitted_rule_id_is_mapped():
     assert not missing, f"rule ids with no OWASP mapping in core/owasp_web.py: {missing}"
 
 
-# Mapped ahead of the task that emits them; remove from here once a source emits the id.
-MAPPED_AHEAD = {"JS-CFG-001"}
-
-
 def test_no_stale_non_dnl_mapping():
-    stale = sorted(i for i in RULES if not i.startswith("DNL-") and i not in inv.rule_ids()
-                   and i not in MAPPED_AHEAD)
+    stale = sorted(i for i in RULES if not i.startswith("DNL-") and i not in inv.rule_ids())
     assert not stale, f"mapped ids that no source emits (typo?): {stale}"
 
 

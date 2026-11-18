@@ -1,0 +1,135 @@
+"""JS-CFG-001: CORS configured to allow any origin (bare `cors()`, `origin: '*'`,
+`origin: true`, or an origin function that reflects the request origin).
+
+Options the engine cannot read (a param, a call result, a spread) are reported at
+REVIEW confidence, never skipped."""
+from __future__ import annotations
+
+from checks.jsengine import bindings
+from checks.jsengine.findings import js_finding
+from checks.jsengine.ir import iter_calls
+from core.models import Finding
+
+_CORS = {"npm:cors#default", "npm:hono/cors#cors"}
+_TITLE = "CORS allows any origin"
+
+
+def _is_true(e) -> bool:
+    return e.get("k") == "bool" and e.get("v") is True
+
+
+def _first_param(f) -> str | None:
+    return f.params[0].name if f.params and f.params[0].name else None
+
+
+def _reflects(f) -> bool:
+    """True when the function returns its first parameter or `true` unconditionally
+    (or passes either to its callback); False when its body is anything else."""
+    if len(f.body) != 1:
+        return False
+    s, first = f.body[0], _first_param(f)
+
+    def reflected(e) -> bool:
+        return _is_true(e) or bool(first and e.get("k") == "name" and e.get("id") == first)
+
+    e = s.get("e") if s.get("k") in ("return", "expr") else None
+    if not e:
+        return False
+    if s["k"] == "return" and reflected(e):
+        return True
+    # Callback style: `(origin, cb) => cb(null, origin)` / `cb(null, true)`
+    if e.get("k") == "call" and len(f.params) >= 2 and f.params[1].name:
+        callee, args = e["callee"], e.get("args") or []
+        return (callee.get("k") == "name" and callee.get("id") == f.params[1].name
+                and len(args) == 2 and reflected(args[1]))
+    return False
+
+
+def _prop(obj, name):
+    """(known, value) for the effective `name` property of an object literal. `known`
+    is False when a spread could supply it; value is None when it is simply absent."""
+    value = None
+    for pr in obj.get("props") or []:
+        if pr.get("spread"):
+            value = None
+            known = False
+            continue
+        if pr.get("key") == name and pr.get("computed") is None:
+            value, known = pr["value"], True
+    spread = any(pr.get("spread") for pr in obj.get("props") or [])
+    if value is not None:
+        return True, value
+    return (not spread), None
+
+
+def _origin_verdict(model, file, fn, obj, ofile) -> str:
+    """'any' | 'review' | 'ok' for an options object literal."""
+    known, value = _prop(obj, "origin")
+    if not known:
+        return "review"
+    if value is None:
+        return "any"  # both cors implementations default to `*`
+    k = value.get("k")
+    if k == "str":
+        return "any" if value["v"] == "*" else "ok"
+    if k == "bool":
+        return "any" if value["v"] is True else "ok"
+    if k in ("arr", "regex"):
+        return "ok"
+    if k in ("func", "name", "member", "call"):
+        irf = model.ir[ofile]
+        scope = fn if ofile == file else irf.function(irf.top)
+        found = bindings.origins(model, ofile, value, scope)
+        if len(found) == 1 and found[0].kind == "func":
+            target = model.ir[found[0].file].function(found[0].key)
+            if target is not None:
+                return "any" if _reflects(target) else "review"
+    return "review"
+
+
+def _evaluate(model, file, fn, call) -> tuple[str, bool] | None:
+    """(verdict, credentials) or None when the call is not flagged."""
+    args = call.get("args") or []
+    if not args:
+        return "any", False
+    resolved = bindings.resolve_objects(model, file, args[0], fn)
+    if len(resolved) != 1 or resolved[0][0].kind != "obj" or resolved[0][1] is None:
+        return "review", False
+    origin, obj = resolved[0]
+    verdict = _origin_verdict(model, file, fn, obj, origin.file)
+    if verdict == "ok":
+        return None
+    known, creds = _prop(obj, "credentials")
+    return verdict, bool(known and creds is not None and _is_true(creds))
+
+
+def check(model) -> list[Finding]:
+    out: list[Finding] = []
+    seen: set[tuple[str, int]] = set()
+    for rel in sorted(model.ir):
+        for fn in model.ir[rel].functions:
+            for call in iter_calls(fn):
+                if call["k"] != "call":
+                    continue
+                found = bindings.origins(model, rel, call["callee"], fn)
+                if len(found) != 1 or found[0].kind != "npm" or found[0].key not in _CORS:
+                    continue
+                key = (rel, call["line"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                res = _evaluate(model, rel, fn, call)
+                if res is None:
+                    continue
+                verdict, creds = res
+                review = verdict == "review"
+                if review:
+                    desc = ("The CORS options could not be resolved to a literal, so the engine "
+                            "could not tell whether any origin is allowed. Verify manually.")
+                else:
+                    desc = ("The CORS configuration allows requests from any origin"
+                            + (" with credentials enabled." if creds else "."))
+                out.append(js_finding(
+                    "JS-CFG-001", "high" if creds and not review else "medium", _TITLE, desc,
+                    rel, call["line"], model=model, confidence="REVIEW" if review else None))
+    return out
