@@ -61,7 +61,11 @@ _EXIT_KINDS = {"return", "next", "break", "redo", "retry"}
 _AND = {"and", "&&"}
 _PURE_OPERATORS = {"!", "not", "&&", "||", "and", "or", "==", "!=", "<", ">", "<=", ">=", "+", "-"}
 _OR = {"or", "||"}
-_AUTH_GEM_RE = re.compile(r"\b(devise|clearance|sorcery|authlogic|rodauth|warden)\b")
+_AUTH_GEMS = "devise|clearance|sorcery|authlogic|rodauth|warden"
+_GEMFILE_RE = re.compile(r"""^\s*gem\s*\(?\s*['"](?:%s)['"]""" % _AUTH_GEMS)
+_LOCK_SPEC_RE = re.compile(r"^\s+(?:%s)\s+\(" % _AUTH_GEMS)
+_SECRET_KEY_RE = re.compile(r"token|api_key|secret|digest", re.I)
+_PASSWORD_LOOKUPS = {"authenticate", "authenticate_by"}
 
 
 def _is_known_authenticator(name: str) -> bool:
@@ -211,7 +215,7 @@ def _tails(stmts: list[Stmt], out: list[Expr | None]) -> None:
         _tails(s.orelse, out)
 
 
-_LOOKUP_METHODS = {"find_by", "find", "find_by_id", "authenticate"}
+_LOOKUP_METHODS = {"find_by", "find", "find_by_id", "authenticate", "authenticate_by"}
 _BOOL_WRAPPERS = {"!", "not", "nil?", "blank?", "present?"}
 
 
@@ -241,6 +245,12 @@ def _is_store_read(e: Expr) -> bool:
         return False
     return e.name in ("user", "authenticate") and r is not None and r.kind == "call" \
         and r.name == "warden" and r.receiver is None and not r.args
+
+
+def _trusted_store_read(e: Expr) -> bool:
+    """session / signed or encrypted cookies / warden: not plain cookies."""
+    r = e.receiver
+    return not (r is not None and r.kind == "call" and r.name == "cookies")
 
 
 # -- exit detection ---------------------------------------------------------
@@ -344,6 +354,7 @@ class _Run:
         self.denies: list[str] = []
         self.unknowns: list[str] = []
         self.dirty: list[str] = []      # identity-changing / unknown code seen so far
+        self._client_key = ""           # why the last lookup was rejected (client-supplied key)
         self._rec = 0                   # nesting of helper / identity body analysis
 
     def at(self, line: int, what: str) -> str:
@@ -588,11 +599,10 @@ class _Run:
         v = self.project.cache.get("deny_auth_gem")
         if v is None:
             v = False
-            for name in ("Gemfile", "Gemfile.lock"):
-                text = "\n".join(ln for ln in read_text_safe(self.project.root / name).splitlines()
-                                 if not ln.lstrip().startswith("#"))
-                if _AUTH_GEM_RE.search(text):
-                    v = True
+            for name, rx in (("Gemfile", _GEMFILE_RE), ("Gemfile.lock", _LOCK_SPEC_RE)):
+                for ln in read_text_safe(self.project.root / name).splitlines():
+                    if rx.match(ln):
+                        v = True
             self.project.cache["deny_auth_gem"] = v
         return v
 
@@ -687,12 +697,49 @@ class _Run:
         self._rec += 1
         try:
             exprs, assigns = _return_exprs(m)
+            self._client_key = ""
             if not all(self._ret_ok(e, assigns, frozenset()) for e in exprs):
+                if self._client_key:
+                    return f"identity method {m.name} looks up the user by client-supplied {self._client_key}"
                 return f"identity method {m.name} may return a non-nil default"
             bad = self._identity_stmts_bad(m.body, assigns)
             return f"identity method {m.name} has side effects ({bad})" if bad else None
         finally:
             self._rec -= 1
+
+    def _trusted_value(self, e: Expr | None, loc: dict, depth: int = 0) -> bool:
+        """A key the client cannot choose: session / signed or encrypted
+        cookie / warden reads (possibly via a local or a PURE_METHODS call)."""
+        if e is None or depth > 3:
+            return False
+        if e.kind == "lvar":
+            rs = loc.get(str(e.value))
+            return bool(rs) and all(self._trusted_value(r, loc, depth + 1) for r in rs)
+        if e.kind != "call" or e.block is not None or e.safe_nav:
+            return False
+        if _is_store_read(e):
+            return _trusted_store_read(e) and self._lookup_arg_pure(e)
+        return e.name in PURE_METHODS and e.receiver is not None and self._lookup_arg_pure(e) \
+            and self._trusted_value(e.receiver, loc, depth + 1)
+
+    def _keys_trusted(self, e: Expr, loc: dict) -> bool:
+        """Every key of a find_by / find / where lookup is server-held or a
+        secret the client must know; password checks are authentication."""
+        if e.name in _PASSWORD_LOOKUPS:
+            return True
+        pairs: list[tuple[str, Expr]] = list(e.kwargs.items())
+        for a in e.args:
+            if a.kind == "hash":
+                pairs += list(a.kwargs.items())
+            elif not self._trusted_value(a, loc):
+                self._client_key = "positional argument"
+                return False
+        for k, v in pairs:
+            if _SECRET_KEY_RE.search(str(k)) or self._trusted_value(v, loc):
+                continue
+            self._client_key = str(k)
+            return False
+        return True
 
     def _ret_ok(self, e: Expr | None, loc: dict, seen: frozenset) -> bool:
         """e is a recognised lookup (nil when the user is absent), built only
@@ -721,6 +768,9 @@ class _Run:
             return False
         n = e.name
         if _is_store_read(e):
+            if not _trusted_store_read(e):
+                self._client_key = "plain cookies"
+                return False
             return self._lookup_arg_pure(e)
         if n in _OR and e.receiver is not None:
             return self._ret_ok(e.receiver, loc, seen) and all(self._ret_ok(a, loc, seen) for a in e.args)
@@ -728,12 +778,12 @@ class _Run:
             return (self._pure(e.receiver) or self._ret_ok(e.receiver, loc, seen)) \
                 and all(self._ret_ok(a, loc, seen) for a in e.args)
         if n in _LOOKUP_METHODS and e.receiver is not None and e.receiver.kind == "const":
-            return self._lookup_arg_pure(e)
+            return self._lookup_arg_pure(e) and self._keys_trusted(e, loc)
         if n == "first" and e.receiver is not None and e.receiver.kind == "call" \
                 and e.receiver.name == "where" and e.receiver.receiver is not None \
                 and e.receiver.receiver.kind == "const" and e.receiver.block is None \
                 and not e.args and self._lookup_arg_pure(e.receiver):
-            return True
+            return self._keys_trusted(e.receiver, loc)
         if n in _BOOL_WRAPPERS and e.receiver is not None and not e.args:
             return self._ret_ok(e.receiver, loc, seen)
         if e.receiver is None and (USER_VALUE_RE.match(n) or SIGNED_IN_PRED_RE.match(n)) and not e.args:

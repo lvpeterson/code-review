@@ -446,10 +446,10 @@ def test_c4_authenticator_defined_in_unrelated_class_is_unknown(tmp_path):
 @pytest.mark.parametrize("ident", [
     "def current_user\n    @u ||= Guest.new\n  end",
     "def current_user\n    @u = User.find_by(id: session[:user_id]) || Guest.new\n  end",
-    "def current_user\n    return Guest.new if foo\n    User.find(1)\n  end",
-    "def current_user\n    if foo\n      User.find(1)\n    else\n      ANON\n    end\n  end",
+    "def current_user\n    return Guest.new if foo\n    User.find(session[:user_id])\n  end",
+    "def current_user\n    if foo\n      User.find(session[:user_id])\n    else\n      ANON\n    end\n  end",
     "def current_user\n    'anon'\n  end",
-    "def current_user\n    u = User.find_by(id: 1)\n    u ||= Guest.new\n    u\n  end",
+    "def current_user\n    u = User.find_by(id: session[:user_id])\n    u ||= Guest.new\n    u\n  end",
 ])
 def test_i6_identity_method_with_default(tmp_path, ident):
     v, reasons = not_denies(tmp_path, "head 401 unless current_user", extra=HELPERS + "  " + ident + "\n")
@@ -523,10 +523,10 @@ def test_c2_r2_benign_prefix_keeps_guard(tmp_path, body):
     "def current_user\n    User.guest\n  end",
     "def current_user\n    guest_user\n  end",
     "def current_user\n    @u ||= User.guest\n  end",
-    "def current_user\n    @u ||= User.find_by(id: 1) || guest_user\n  end",
+    "def current_user\n    @u ||= User.find_by(id: session[:user_id]) || guest_user\n  end",
     "def current_user\n    @u\n  end",
     "def current_user\n    super\n  end",
-    "def current_user\n    User.find_by(id: 1).presence || Anon\n  end",
+    "def current_user\n    User.find_by(id: session[:user_id]).presence || Anon\n  end",
 ])
 def test_i6_r2_non_lookup_defaults(tmp_path, ident):
     v, reasons = not_denies(tmp_path, "head 401 unless current_user", extra=HELPERS + "  " + ident + "\n")
@@ -541,7 +541,7 @@ def test_i6_r2_non_lookup_defaults(tmp_path, ident):
     "def current_user\n    cookies.signed[:uid]\n  end",
     "def current_user\n    User.where(token: params[:t]).first\n  end",
     "def current_user\n    @cu ||= User.authenticate(params[:u], params[:p])\n  end",
-    "def current_user\n    u = User.find_by(id: 1)\n    u\n  end",
+    "def current_user\n    u = User.find_by(id: session[:user_id])\n    u\n  end",
     "def current_user\n  end",
 ])
 def test_i6_r2_lookup_identity_methods_keep_verdict(tmp_path, ident):
@@ -711,3 +711,70 @@ def test_r4_single_definitions():
     src = (pathlib.Path(__file__).resolve().parent.parent / "languages/ruby/engine/deny.py").read_text(encoding="utf-8")
     assert src.count("def _guard_unsafe(") == 1
     assert src.count("def absent_branch(") == 1
+
+
+# -- fix round 5: key provenance of identity lookups ----------------------------
+def _idl(body):
+    return "  def current_user\n" + "".join(f"    {ln}\n" for ln in body.split("\n")) + "  end\n"
+
+
+@pytest.mark.parametrize("body,use", [
+    ("@current_user ||= User.find_by(id: params[:u])", CG_S),                       # F2
+    ("u = User.find_by(id: params[:u])\nu", CG_S),                                   # F2b
+    ("@current_user ||= User.find_by(id: cookies[:u])", CG_S),                       # F4
+    ("User.find(params[:id])", CG_S),
+    ("User.find_by(email: request.headers['X-Email'])", CG_S),
+    ("User.find_by(id: cookies[:user_id])", CG_S),
+    ("cookies[:user_id]", CG_S),
+    ("User.find_by(id: params[:id], api_token: session[:t]) if false\nUser.find_by(login: params[:l])", CG_S),
+    ("User.where(id: params[:u]).first", CG_S),
+    ("id = params[:u]\nUser.find_by(id: id)", CG_S),
+])
+def test_r5_client_keyed_lookup_is_not_a_guard(tmp_path, body, use):
+    v, reasons = not_denies(tmp_path, use, extra=HELPERS + _idl(body))
+    assert any("looks up the user by client-supplied" in r for r in reasons), reasons
+
+
+@pytest.mark.parametrize("body", [
+    "User.find_by(id: session[:user_id])",
+    "@current_user ||= User.find_by(id: session.fetch(:user_id, nil))",
+    "User.find_by(id: cookies.signed[:user_id])",
+    "User.find_by(id: cookies.encrypted[:user_id])",
+    "User.find_by(api_token: request.headers['X-Api-Token'])",
+    "User.find_by(auth_token: params[:token])",
+    "User.find_by(secret: params[:s])",
+    "User.authenticate(params[:email], params[:password])",
+    "User.authenticate_by(email: params[:email], password: params[:password])",
+    "id = session[:user_id]\nUser.find_by(id: id)",
+    "User.find(session[:user_id])",
+    "User.find_by(id: session[:user_id].to_i)",
+    "session[:user_id]",
+])
+def test_r5_trusted_keys_keep_denies(tmp_path, body):
+    assert classify(tmp_path, CG_S, extra=HELPERS + _idl(body))[0] == DENIES
+
+
+@pytest.mark.parametrize("gemfile", [
+    "gem 'omniauth-devise'\n",
+    "gem 'rails' # devise\n",
+    "gem 'rails'\ngem 'devise-jwt-thing'\n",
+])
+def test_r5_gem_name_must_match_exactly(tmp_path, gemfile):
+    not_denies(tmp_path, CG_S, gemfile=gemfile)
+
+
+@pytest.mark.parametrize("gemfile", ["gem \"devise\", '~> 4.9'\n", "  gem 'devise' # auth\n"])
+def test_r5_gem_line_forms_accepted(tmp_path, gemfile):
+    assert classify(tmp_path, CG_S, gemfile=gemfile)[0] == DENIES
+
+
+def test_r5_lockfile_spec_name_exact(tmp_path):
+    reset_cache()
+    not_denies(tmp_path, CG_S, gemfile=None)
+    reset_cache()
+    (tmp_path / "Gemfile.lock").write_text("GEM\n  specs:\n    omniauth-devise (1.0)\n", encoding="utf-8")
+    not_denies(tmp_path, CG_S, gemfile="x")
+
+
+def test_r5_f2c_client_keyed_lookup_as_prefix_atom(tmp_path):
+    not_denies(tmp_path, "current_user\n" + GUARD_S, extra=HELPERS + _idl("User.find_by(id: params[:u])"))
