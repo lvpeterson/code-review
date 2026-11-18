@@ -265,3 +265,75 @@ def test_grape_safe_wraps_exceptions(tmp_path):
     route.block = None   # forces an AttributeError inside the resolver
     info = resolve_grape_safe(p, route)
     assert info.state == UNKNOWN and "AttributeError" in info.reasons[0]
+
+
+# ---- fix round 1 ----
+def test_pattern_edge_cases():
+    for path in ("/administrator", "/adminx", "/admin"):
+        assert pattern_applies("/admin*", path) is True
+    assert pattern_applies("/admin/*", "/admin") is False
+    assert pattern_applies("/admin/*", "/administrator") is False
+
+
+def _helper_app(order):
+    deny = "  helpers do\n    def authenticate!\n      halt 401 unless session[:uid]\n    end\n  end\n"
+    cdef = "  def authenticate!\n    true\n  end\n"
+    use = "  before { authenticate! }\n  get '/a' do\n    'a'\n  end\n"
+    body = (deny + cdef + use) if order == 0 else (cdef + deny + use)
+    return BASE + "class App < Sinatra::Base\n" + body + "end\n"
+
+
+def test_sinatra_helper_and_class_def_same_name_unknown(tmp_path):
+    for order in (0, 1):
+        sub = tmp_path / f"o{order}"
+        sub.mkdir()
+        _, r = sin(sub, {"app.rb": _helper_app(order)})
+        assert r["/a"].state == UNKNOWN, order
+
+
+def test_grape_helper_and_class_def_same_name_unknown(tmp_path):
+    deny = "  helpers do\n    def authenticate!\n      error!('x', 401)\n    end\n  end\n"
+    cdef = "  def authenticate!\n    true\n  end\n"
+    use = "  before { authenticate! }\n  get :ping do\n    1\n  end\n"
+    for order, body in enumerate((deny + cdef + use, cdef + deny + use)):
+        sub = tmp_path / f"o{order}"
+        sub.mkdir()
+        _, r = grp(sub, {"app/api.rb": "class API < Grape::API\n" + body + "end\n"})
+        assert r["/ping"].state == UNKNOWN, order
+
+
+MAPPED = {"app.rb": BASE + "class App < Sinatra::Base\n  before '/admin/*' do\n    halt 401 unless session[:uid]\n  end\n"
+          "  get '/admin/x' do\n    'a'\n  end\nend\n",
+          "config.ru": "map '/v1' do\n  run App\nend\n"}
+
+
+def test_mounted_prefix_filter_is_app_relative(tmp_path):
+    _, r = sin(tmp_path, MAPPED)
+    assert r["/v1/admin/x"].state == PROTECTED
+    sub = tmp_path / "other"
+    sub.mkdir()
+    files = dict(MAPPED)
+    files["app.rb"] = files["app.rb"].replace("'/admin/*'", "'/v1/admin/*'")
+    _, r = sin(sub, files)
+    assert r["/v1/admin/x"].state == UNPROTECTED
+
+
+def test_conditional_middleware_forms_all_unknown(tmp_path):
+    use_b = "use Rack::Auth::Basic do |u, p|\n  u == 'a' && p == ENV['P']\nend\n"
+    forms = [
+        "use Rack::Auth::Basic if ENV['A']\n",
+        "use Rack::Auth::Basic unless ENV['A']\n",
+        "if ENV['A']\n  " + use_b + "else\n  use Rack::Deflater\nend\n",
+        "configure :production do\n  " + use_b + "end\n",
+        "[1].each do\n  " + use_b + "end\n",
+        "ENV['A'] && use(Rack::Auth::Basic) { |u, p| u == 'a' }\n",
+    ]
+    for i, ru in enumerate(forms):
+        sub = tmp_path / f"f{i}"
+        sub.mkdir()
+        _, r = sin(sub, {"app.rb": BASE + APP_GET, "config.ru": ru + "run App\n"})
+        assert r["/a"].state == UNKNOWN, (i, r["/a"].reasons)
+    sub = tmp_path / "plain"
+    sub.mkdir()
+    _, r = sin(sub, {"app.rb": BASE + APP_GET, "config.ru": "configure do\n  " + use_b + "end\nrun App\n"})
+    assert r["/a"].state == PROTECTED

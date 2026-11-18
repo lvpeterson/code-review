@@ -128,6 +128,7 @@ class _Index:
     def __init__(self) -> None:
         self.defs: dict[str, list[MethodIR]] = {}
         self.tricky: set[str] = set()   # alias / alias_method / define_method / class_eval def
+        self.hard_tricky: set[str] = set()   # tricky for a reason other than a `helpers do` def
         self.helper_names: set[str] = set()   # `def` directly inside a `helpers do ... end` block
         self.wild = False               # a non-literal redefinition exists somewhere
         self.ivar_assigns: dict[str, list[tuple[Expr | None, MethodIR]]] = {}
@@ -146,8 +147,7 @@ def _lit_name(e: Expr | None) -> str | None:
 
 def _helper_def_ids(bodies: list[Stmt]) -> set[int]:
     """ids of the `def` expressions that are direct statements of a receiver-less
-    `helpers do ... end` block (Sinatra / Grape helpers): real, named definitions
-    that a resolver passes in explicitly through `helpers=`."""
+    `helpers do ... end` block (Sinatra / Grape helpers)."""
     out: set[int] = set()
     for s in walk_stmts(bodies):
         for e in stmt_exprs(s):
@@ -183,6 +183,7 @@ def _index(project: RubyProject) -> _Index:
                     n = _lit_name(e.args[0]) if e.args else None
                     if n:
                         idx.tricky.add(n)
+                        idx.hard_tricky.add(n)
                     else:
                         idx.wild = True
                 elif e.kind == "call" and e.name in ("alias_method", "define_method", "remove_method", "undef_method"):
@@ -192,12 +193,17 @@ def _index(project: RubyProject) -> _Index:
                         n = _lit_name(a) if a.kind in ("sym", "str") else None
                         if n:
                             idx.tricky.add(n)
+                            idx.hard_tricky.add(n)
                         else:
                             ok = False
                     if not ok:
                         idx.wild = True
                 elif e.kind == "lambda" and e.value == "def" and e.name:
-                    (idx.helper_names if id(e) in helper_defs else idx.tricky).add(e.name)
+                    idx.tricky.add(e.name)
+                    if id(e) in helper_defs:
+                        idx.helper_names.add(e.name)
+                    else:
+                        idx.hard_tricky.add(e.name)
     for name, ms in idx.defs.items():
         if USER_VALUE_RE.match(name) or SIGNED_IN_PRED_RE.match(name):
             for m in ms:
@@ -371,6 +377,9 @@ def _absent_branch(s: Stmt) -> str | None:
 class _Run:
     def __init__(self, project: RubyProject, cls: str | None, depth: int, file: str,
                  helpers: dict[str, MethodIR] | None = None):
+        # `helpers` (Sinatra / Grape resolvers only): the helper definitions in scope. None keeps the
+        # Rails behaviour, where a `def` inside a `helpers do` block makes the name tricky.
+        self.hmode = helpers is not None
         self.helpers = helpers or {}
         self.project = project
         self.cls = cls
@@ -431,11 +440,13 @@ class _Run:
         if name == "error!" and len(e.args) >= 2 and _is_deny_status(_status(e.args[1])):
             return ("deny", f"error! {_status(e.args[1])}", [])
         idx = _index(self.project)
-        if name in idx.tricky:
+        if self._tricky(name):
             return ("unknown", f"{name} is redefined by alias / define_method / class_eval in the project", [])
-        if name in self.helpers:   # a helper in scope (Sinatra / Grape): the caller says which definition wins
+        if self.hmode and name in self.helpers:
+            if self._helper_conflict(name):
+                return ("unknown", f"helper {name} also defined as a method", [])
             return self._project_call(name, [self.helpers[name]])
-        if name in idx.helper_names and (not self.cls or self.project.find_method(self.cls, name) is None):
+        if self.hmode and name in idx.helper_names:
             return ("unknown", f"{name} is defined in a helpers block that is not in scope here", [])
         callee = self.project.find_method(self.cls, name) if self.cls else None
         if callee is not None:
@@ -455,6 +466,20 @@ class _Run:
         if self._non_denying(name):
             return ("ok", name, [])
         return ("unknown", f"unresolved call {name}", [])
+
+    def _tricky(self, name: str) -> bool:
+        idx = _index(self.project)
+        return name in (idx.hard_tricky if self.hmode else idx.tricky)
+
+    def _helper_conflict(self, name: str) -> bool:
+        """A helper that is also defined as a class / ancestor / top-level method: no ordering heuristics."""
+        h = self.helpers[name]
+        if self.cls:
+            m = self.project.find_method(self.cls, name)
+            if m is not None and m is not h:
+                return True
+        return any(d is not h for d in _index(self.project).defs.get(name, [])
+                   if not self.cls or d.owner not in self.project.classes or d.owner in self.project.ancestors(self.cls))
 
     @staticmethod
     def _non_denying(name: str) -> bool:
@@ -481,8 +506,8 @@ class _Run:
         return callee.owner if callee.owner in self.project.classes else None
 
     def _project_call(self, name: str, callees: list[MethodIR]) -> tuple[str, str, list[str]]:
-        results = [classify_method(self.project, self._owner_cls(c), c, self.depth + 1, helpers=self.helpers)
-                   for c in callees]
+        results = [classify_method(self.project, self._owner_cls(c), c, self.depth + 1,
+                                   helpers=self.helpers if self.hmode else None) for c in callees]
         vs = {v for v, _ in results}
         if vs == {DENIES}:
             return ("deny", f"call to {name} (project method denies)", [])
@@ -622,7 +647,7 @@ class _Run:
         return out
 
     def _identity_defs(self, n: str) -> list[MethodIR]:
-        if n in self.helpers:
+        if self.hmode and n in self.helpers:
             return [self.helpers[n]]
         defs = [c for c in [self.project.find_method(self.cls, n) if self.cls else None] if c is not None]
         if not defs and self.cls is None:
@@ -645,11 +670,11 @@ class _Run:
         """A receiver-less *_path / *_url call. No project definition: a
         generated route helper. Otherwise pure only when its body is."""
         idx = _index(self.project)
-        if n in idx.tricky or idx.wild:
+        if self._tricky(n) or idx.wild:
             return False
-        if n in self.helpers:
-            return self._body_pure(self.helpers[n])
-        if n in idx.helper_names and not (self.cls and self.project.find_method(self.cls, n) is not None):
+        if self.hmode and n in self.helpers:
+            return not self._helper_conflict(n) and self._body_pure(self.helpers[n])
+        if self.hmode and n in idx.helper_names:
             return False
         callee = self.project.find_method(self.cls, n) if self.cls else None
         if callee is not None:
@@ -670,11 +695,13 @@ class _Run:
 
     def _identity_call_problem(self, n: str) -> str | None:
         """Why a receiver-less identity-named call cannot be trusted (or None)."""
-        if n in _index(self.project).tricky:
+        if self._tricky(n):
             return f"identity method {n} is redefined by alias / define_method / class_eval in the project"
-        defs = self._identity_defs(n)
-        if n in _index(self.project).helper_names and n not in self.helpers and not defs:
+        if self.hmode and n in self.helpers and self._helper_conflict(n):
+            return f"helper {n} also defined as a method"
+        if self.hmode and n in _index(self.project).helper_names and n not in self.helpers:
             return f"identity method {n} is defined in a helpers block that is not in scope here"
+        defs = self._identity_defs(n)
         if not defs:
             if self._has_auth_gem():
                 return None

@@ -818,3 +818,60 @@ def test_c9_positive_controls_still_deny(tmp_path, body):
 def test_c9_lockfile_devise_spec_line_positive(tmp_path):
     (tmp_path / "Gemfile.lock").write_text("GEM\n  specs:\n    devise (4.9.0)\n", encoding="utf-8")
     assert classify(tmp_path, CG_S, gemfile="x")[0] == DENIES
+
+
+# ---- helpers= (Sinatra / Grape resolvers) ----
+def _sinatra_filter(tmp_path, body):
+    from languages.ruby.engine.sinatra_routes import sinatra_apps
+    (tmp_path / "Gemfile").write_text("gem 'sinatra'\n", encoding="utf-8")
+    (tmp_path / "app.rb").write_text("class App < Sinatra::Base\n" + body + "end\n", encoding="utf-8")
+    reset_cache()
+    p = get_project(tmp_path)
+    apps, _ = sinatra_apps(p)
+    app = apps[0]
+    helpers = {m.name: m for m in app.helpers}
+    return p, app.filters[0][2], helpers
+
+
+HELP_DENY = ("  helpers do\n    def authenticate!\n      halt 401 unless session[:uid]\n    end\n  end\n")
+USE_AUTH = "  before { authenticate! }\n"
+
+
+def test_helpers_param_resolves_helper_block_def(tmp_path):
+    p, blk, helpers = _sinatra_filter(tmp_path, HELP_DENY + USE_AUTH)
+    assert classify_block(p, "App", blk, helpers=helpers)[0] == DENIES
+
+
+def test_helper_block_def_stays_tricky_without_helpers_param(tmp_path):
+    p, blk, helpers = _sinatra_filter(tmp_path, HELP_DENY + USE_AUTH)
+    v, rs = classify_block(p, "App", blk)
+    assert v == UNKNOWN and any("redefined by alias" in r for r in rs)
+
+
+def test_helper_and_class_method_with_same_name_is_unknown(tmp_path):
+    cdef = "  def authenticate!\n    true\n  end\n"
+    for order, body in enumerate((cdef + HELP_DENY + USE_AUTH, HELP_DENY + cdef + USE_AUTH)):
+        sub = tmp_path / f"o{order}"
+        sub.mkdir()
+        p, blk, helpers = _sinatra_filter(sub, body)
+        v, rs = classify_block(p, "App", blk, helpers=helpers)
+        assert v == UNKNOWN and any("helper authenticate! also defined as a method" in r for r in rs), (order, rs)
+
+
+def test_helper_conflict_also_on_identity_path(tmp_path):
+    body = ("  helpers do\n    def current_user\n      session[:uid]\n    end\n  end\n"
+            "  def current_user\n    'x'\n  end\n  before { halt 401 unless current_user }\n")
+    p, blk, helpers = _sinatra_filter(tmp_path, body)
+    assert classify_block(p, "App", blk, helpers=helpers)[0] != DENIES
+
+
+def test_rails_helpers_block_def_keeps_old_unknown_verdict(tmp_path):
+    src = ("class PostsController < ApplicationController\n  helpers do\n    def authenticate_user!\n      true\n    end\n"
+           "  end\n  before_action :authenticate_user!\n  def index\n    authenticate_user!\n  end\nend\n")
+    (tmp_path / "Gemfile").write_text("gem 'devise'\n", encoding="utf-8")
+    (tmp_path / "app.rb").write_text(src, encoding="utf-8")
+    reset_cache()
+    p = get_project(tmp_path)
+    m = p.find_method("PostsController", "index")
+    v, rs = classify_method(p, "PostsController", m)
+    assert v == UNKNOWN and any("redefined by alias" in r for r in rs)

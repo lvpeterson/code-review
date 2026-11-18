@@ -266,15 +266,16 @@ def _use_call(project: RubyProject, file: str, line: int, name: str) -> Expr | N
 
 def _middleware(project: RubyProject, app, auth_src: list[str], unknowns: list[str], notes: list[str]) -> None:
     for entry in app.middleware:
-        name, line, file = entry
+        name, line, file = entry[0], entry[1], entry[2]
+        conditional = bool(entry[3]) if len(entry) > 3 else True   # no flag: assume conditional
         where = f"{file}:{line}"
         if name == UNRESOLVED:
             unknowns.append(f"{where} use with a non-constant middleware")
             continue
-        cond = _gaps_at(project, line, f"middleware {name}", "may not apply", file=file)
         if name in KNOWN_AUTH_MIDDLEWARE and name not in project.classes:
-            if cond:
-                unknowns.append(f"use {name} ({where}) is conditional: {cond[0]}")
+            if conditional:
+                unknowns.append(f"use {name} ({where}) is conditional (condition, loop, env-specific configure, "
+                                "expression or method body)")
                 continue
             e = _use_call(project, file, line, name)
             if e is None:
@@ -332,7 +333,7 @@ def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
         if ap is None:
             unknowns.append(f"{desc}: pattern {pat} cannot be matched against {path}")
             continue
-        gp = _gaps_at(project, line, "before filter")
+        gp = _gaps_at(project, line, "before filter", file=file)
         if gp:
             unknowns.append(f"{desc}: {gp[0]}")
             continue

@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from core.fsutil import _SKIP_DIRS, read_text_safe
+from languages.ruby.engine.deny import expr_tree, stmt_exprs, walk_stmts
 from languages.ruby.engine.frontend import parse_source
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
 from languages.ruby.engine.project import RubyProject
@@ -96,14 +97,16 @@ def _pattern(e: Expr | None) -> tuple[str, str]:
     return UNRESOLVED, "unresolved"
 
 
-def _use_entry(e: Expr, file: str, gap) -> tuple[str, int, str]:
+def _use_entry(e: Expr, file: str, gap, conditional: bool = False) -> tuple[str, int, str, bool]:
+    """(constant, line, file, conditional). `conditional` is True when the `use` sits in a context
+    that may not run (a condition, loop, env-specific configure, expression operand, method body)."""
     a = e.args[0] if e.args else None
     if a is not None and a.kind == "const":
         name = str(a.value).lstrip(":")
     else:
         name = UNRESOLVED
         gap(file, e.line, "sinatra: use with a non-constant middleware")
-    return (name, e.line, file)
+    return (name, e.line, file, conditional)
 
 
 class _Collector:
@@ -128,8 +131,31 @@ class _Collector:
             self.gap(file, line, f"sinatra: {what} {ctx.dyn}; may not apply")
 
     # ---- walking ----
+    def _stray_uses(self, s: Stmt, file: str, ctx: _Ctx) -> None:
+        """`use` calls nested in an expression (`ENV[..] && use(X)`, ternaries): conditional by construction."""
+        for root in (s.expr, s.cond, s.target):
+            for x in expr_tree(root):
+                if x is s.expr and s.kind == "expr":
+                    continue
+                if x.kind == "call" and x.receiver is None and x.name == "use":
+                    entry = _use_entry(x, file, self.gap, True)
+                    self.gap(file, x.line, f"sinatra: middleware {entry[0]} inside an expression; may not apply")
+                    self.app.middleware.append(entry)
+
+    def method_uses(self, info) -> None:
+        """`use` inside a method body of the app: it runs when (if ever) the method is called."""
+        for m in list(info.methods.values()) + list(info.singleton_methods.values()):
+            for st in walk_stmts(m.body):
+                for x in stmt_exprs(st):
+                    for y in expr_tree(x):
+                        if y.kind == "call" and y.receiver is None and y.name == "use":
+                            entry = _use_entry(y, m.file, self.gap, True)
+                            self.gap(m.file, y.line, f"sinatra: middleware {entry[0]} inside method {m.name}; may not apply")
+                            self.app.middleware.append(entry)
+
     def walk(self, stmts: list[Stmt], file: str, ctx: _Ctx) -> None:
         for s in stmts:
+            self._stray_uses(s, file, ctx)
             e = s.expr
             if s.kind in ("expr", "assign") and e is not None and self._is_sinatra_new(e):
                 self.gap(file, e.line, "sinatra: Sinatra.new not evaluated")
@@ -336,7 +362,7 @@ class _Collector:
             self.app.settings[k] = v
 
     def _use(self, e: Expr, file: str, ctx: _Ctx) -> None:
-        entry = _use_entry(e, file, self.gap)
+        entry = _use_entry(e, file, self.gap, bool(ctx.dyn))
         self._dyn(ctx, file, e.line, f"middleware {entry[0]}")
         self.app.middleware.append(entry)
 
@@ -345,7 +371,7 @@ class _Collector:
 @dataclass
 class _Mount:
     prefix: str
-    middleware: list[tuple[str, int, str]]
+    middleware: list[tuple[str, int, str, bool]]
 
 
 def _find_rack_files(root) -> list[tuple[str, str]]:
@@ -379,23 +405,39 @@ class _Rack:
             self.p.gap(rel, fir.errors[0], "parse error: config.ru partially analyzed, mounts may be missed")
         self._block(fir.top, rel, "", [], None)
 
-    def _uses(self, stmts: list[Stmt], rel: str, dyn: str | None) -> list[tuple[str, int, str]]:
-        out: list[tuple[str, int, str]] = []
+    def _uses(self, stmts: list[Stmt], rel: str, dyn: str | None) -> list[tuple[str, int, str, bool]]:
+        out: list[tuple[str, int, str, bool]] = []
+
+        def add(e: Expr, d: str | None) -> None:
+            entry = _use_entry(e, rel, self.p.gap, bool(d))
+            if d:
+                self.p.gap(rel, e.line, f"sinatra: middleware {entry[0]} {d}; may not apply")
+            out.append(entry)
 
         def visit(ss: list[Stmt], d: str | None) -> None:
             for s in ss:
                 e = s.expr
                 if s.kind == "expr" and e is not None and e.kind == "call" and e.receiver is None and e.name == "use":
-                    entry = _use_entry(e, rel, self.p.gap)
-                    if d:
-                        self.p.gap(rel, e.line, f"sinatra: middleware {entry[0]} {d}; may not apply")
-                    out.append(entry)
-                elif s.kind in ("if", "case", "loop"):
+                    add(e, d)
+                    continue
+                if s.kind in ("if", "case", "loop"):
                     for b in (s.then, s.orelse):
                         visit(b, d or f"inside a non-literal {s.kind}")
                 elif s.kind == "begin":
                     for b in [s.then, s.orelse] + [r.body for r in s.rescues]:
                         visit(b, d)
+                # `use` operands of an expression and blocks of calls other than map / run
+                for root in (s.expr, s.cond, s.target):
+                    for x in expr_tree(root):
+                        if x.kind != "call":
+                            continue
+                        if x.receiver is None and x.name == "use" and x is not s.expr:
+                            add(x, d or "inside an expression")
+                        if x.block is not None and not (x.receiver is None and x.name in ("map", "run")):
+                            if x.receiver is None and x.name == "configure" and not x.args:
+                                visit(x.block.body, d)
+                            else:
+                                visit(x.block.body, d or f"inside a {x.name} block")
 
         visit(stmts, dyn)
         return out
@@ -543,6 +585,10 @@ def sinatra_apps(project: RubyProject) -> tuple[list[SinatraApp], list[SinatraRo
             f, nest = _own_file(project, owner, st.line)
             c.nesting = nest
             c.walk([st], f, _Ctx())
+        for anc in project.ancestors(name):
+            ai = project.classes.get(anc)
+            if ai is not None:
+                c.method_uses(ai)
         c.flush()
         apps.append(app)
         per_app[name] = got
@@ -567,6 +613,8 @@ def sinatra_apps(project: RubyProject) -> tuple[list[SinatraApp], list[SinatraRo
         app.prefix = first.prefix
         stacks = [[x[0] for x in m.middleware] for m in ms]
         common = [x for x in first.middleware if all(x[0] in st for st in stacks[1:])]
+        common = [x if x[3] or not any(y[3] for m in ms[1:] for y in m.middleware if y[0] == x[0])
+                  else (x[0], x[1], x[2], True) for x in common]
         app.middleware += common
         if any(st != stacks[0] for st in stacks[1:]):
             project.gap(app.file, 1, f"sinatra: app {app.name} mounted with different middleware stacks")

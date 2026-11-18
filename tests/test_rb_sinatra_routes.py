@@ -116,7 +116,7 @@ def test_settings_and_middleware(tmp_path):
     a = apps["App"]
     assert a.settings["x"].value == "y" and a.settings["b"].value == 2
     assert a.settings["sessions"].kind == "true" and a.settings["protection"].kind == "false"
-    assert a.middleware == [("Rack::Auth::Basic", 6, "a.rb"), ("Rack::Deflater", 8, "a.rb")]
+    assert a.middleware == [("Rack::Auth::Basic", 6, "a.rb", False), ("Rack::Deflater", 8, "a.rb", False)]
 
 
 def test_config_ru_map_and_use(tmp_path):
@@ -130,7 +130,7 @@ def test_config_ru_map_and_use(tmp_path):
     assert ("GET", "/admin/users", "AdminApp") in rset(routes)
     assert ("GET", "/home", "PubApp") in rset(routes)
     mw = apps["AdminApp"].middleware
-    assert ("Rack::Deflater", 2, "config.ru") in mw and ("Rack::Auth::Basic", 4, "config.ru") in mw
+    assert ("Rack::Deflater", 2, "config.ru", False) in mw and ("Rack::Auth::Basic", 4, "config.ru", False) in mw
     assert apps["AdminApp"].prefix == "/admin" and apps["PubApp"].prefix == ""
     assert [m[0] for m in apps["PubApp"].middleware] == ["Rack::Deflater"]
 
@@ -291,3 +291,48 @@ def test_regex_filter_under_mount_gaps(tmp_path):
 def test_use_logic_shared():
     from languages.ruby.engine import sinatra_routes as sr
     assert hasattr(sr, "_use_entry")
+
+
+APP_A = "class A < Sinatra::Base\n  get '/a' do\n  end\nend\n"
+USE_B = "use Rack::Auth::Basic do |u, p|\n  u == 'a' && p == ENV['P']\nend\n"
+
+
+def _ru_flags(tmp_path, ru):
+    p, apps, routes = run(tmp_path, {"a.rb": APP_A, "config.ru": ru + "run A\n"})
+    return {m[0]: m[3] for m in apps["A"].middleware}, p
+
+
+def test_middleware_entries_carry_conditional_flag(tmp_path):
+    flags, _ = _ru_flags(tmp_path, USE_B)
+    assert flags == {"Rack::Auth::Basic": False}
+
+
+def test_config_ru_conditional_forms_are_flagged(tmp_path):
+    forms = [
+        "use Rack::Auth::Basic if ENV['A']\n",
+        "use Rack::Auth::Basic unless ENV['A']\n",
+        "if ENV['A']\n  " + USE_B + "else\n  use Rack::Deflater\nend\n",
+        "configure :production do\n  " + USE_B + "end\n",
+        "[1].each do\n  " + USE_B + "end\n",
+        "ENV['A'] && use(Rack::Auth::Basic) { |u, p| u == 'a' }\n",
+    ]
+    for i, ru in enumerate(forms):
+        sub = tmp_path / f"f{i}"
+        sub.mkdir()
+        flags, p = _ru_flags(sub, ru)
+        assert flags.get("Rack::Auth::Basic") is True, (i, flags)
+        assert any("Rack::Auth::Basic" in g.reason for g in p.gaps), i
+
+
+def test_config_ru_plain_configure_is_unconditional(tmp_path):
+    flags, _ = _ru_flags(tmp_path, "configure do\n  " + USE_B + "end\n")
+    assert flags == {"Rack::Auth::Basic": False}
+
+
+def test_class_level_unmodelled_use_forms_are_flagged(tmp_path):
+    src = ("class A < Sinatra::Base\n  ENV['A'] && use(Rack::Auth::Basic)\n  def self.setup\n    use Rack::Deflater\n  end\n"
+           "  get '/a' do\n  end\nend\n")
+    p, apps, routes = run(tmp_path, {"a.rb": src})
+    flags = {m[0]: m[3] for m in apps["A"].middleware}
+    assert flags == {"Rack::Auth::Basic": True, "Rack::Deflater": True}
+    assert any("Rack::Deflater" in g.reason for g in p.gaps)

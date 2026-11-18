@@ -14,7 +14,6 @@ from languages.ruby.engine.rails_actions import ResolvedAction, _ACTION_NAME, _v
 
 _API_KEYS = ("json", "xml")
 _HTML_KEYS = ("html", "template", "action", "partial", "inline", "file", "layout", "body_template")
-_NEUTRAL_KEYS = ("plain", "body", "status", "text", "nothing", "content_type", "location", "head")
 
 
 def _is_json(v) -> bool:
