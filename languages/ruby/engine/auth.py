@@ -30,13 +30,14 @@ authenticators are not affected by class-level skips.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from languages.ruby.engine.deny import (DENIES, NEVER, _expr_tree, _stmt_exprs, _walk_stmts, classify_block,
-                                        classify_method)
+from languages.ruby.engine.deny import (DENIES, NEVER, classify_block, classify_method, expr_tree, stmt_exprs,
+                                        tri, walk_stmts)
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
 from languages.ruby.engine.project import RubyProject
-from languages.ruby.engine.tables import AUTHENTICATE_SCOPE_RE, KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS
+from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS,
+                                          SIGNED_IN_PRED_RE, USER_VALUE_RE)
 
 PROTECTED, ANONYMOUS, UNPROTECTED, UNKNOWN = "protected", "anonymous", "unprotected", "unknown"
 
@@ -185,13 +186,42 @@ def _applies(ev: _Ev, action: str | None):
 
 def _hidden_callbacks(s: Stmt, direct: Expr | None) -> bool:
     """A callback-ish call anywhere in `s` other than the direct statement."""
-    for st in _walk_stmts([s]):
-        for e in _stmt_exprs(st):
+    for st in walk_stmts([s]):
+        for e in stmt_exprs(st):
             if e is direct:
                 continue
             if e.kind == "call" and _CALLBACKISH_RE.match(e.name):
                 return True
     return False
+
+
+_HOOKS = {"included", "prepended", "extended", "inherited"}
+
+
+def _hook_hiding(project: RubyProject, cls: str) -> list[str]:
+    """Module / superclass hooks (`self.included` ...) that declare or skip callbacks."""
+    names: list[str] = []
+    for a in project.ancestors(cls):
+        names.append(a)
+        info = project.classes.get(a)
+        if info is not None:
+            for ext in info.extends:
+                names.extend(project.ancestors(ext))
+    out: list[str] = []
+    for n in dict.fromkeys(names):
+        info = project.classes.get(n)
+        if info is None:
+            continue
+        for hook in _HOOKS:
+            m = info.singleton_methods.get(hook)
+            if m is None:
+                continue
+            bad = m.partial or any(
+                e.kind == "call" and _CALLBACKISH_RE.match(e.name)
+                for st in walk_stmts(m.body) for e in stmt_exprs(st))
+            if bad:
+                out.append(f"{m.file}:{m.line} {n}.{hook} hook may declare or skip callbacks")
+    return out
 
 
 def _class_events(project: RubyProject, cls: str) -> tuple[list[_Ev], list[str]]:
@@ -223,6 +253,9 @@ def _class_events(project: RubyProject, cls: str) -> tuple[list[_Ev], list[str]]
     for ev in evs:
         if ev.macro in ("set_callback", "skip_callback"):
             hiding.append(f"{ev.file}:{ev.line} {ev.macro}")
+        if ev.op == "skip" and ev.odd:
+            hiding.append(f"{ev.file}:{ev.line} {ev.macro} with a non-literal callback name")
+    hiding += _hook_hiding(project, cls)
     project.cache[key] = (evs, hiding)
     return evs, hiding
 
@@ -239,6 +272,10 @@ def _replay(evs: list[_Ev], action: str | None):
     for ev in evs:
         ap = _applies(ev, action)
         if ev.op == "add":
+            # Rails removes an earlier callback of the same name and kind on re-declaration,
+            # for every action, before considering the new one.
+            for n in ev.names:
+                active[:] = [c for c in active if not (c.name == n and c.kind == ev.kind)]
             if ap is False:
                 continue
             why = ""
@@ -296,8 +333,8 @@ def _cb_verdict(project: RubyProject, cls: str, name: str, file: str, line: int)
 
 
 def _has_effect(s: Stmt) -> bool:
-    for st in _walk_stmts([s]):
-        for e in _stmt_exprs(st):
+    for st in walk_stmts([s]):
+        for e in stmt_exprs(st):
             if e.kind != "call":
                 continue
             if e.receiver is None and e.name in ("render", "respond_to", "redirect_to", "redirect"):
@@ -319,19 +356,37 @@ def _inline(project: RubyProject, cls: str | None, m: MethodIR) -> tuple[str, in
 
 
 # -- route context ---------------------------------------------------------
-_LAMBDA_REFS = {"warden", "session", "current_user", "user_signed_in?"}
 
 
-def _block_refs_auth(b: Block | None) -> bool:
-    if b is None:
-        return False
-    for st in _walk_stmts(b.body):
-        for e in _stmt_exprs(st):
-            if e.kind == "call" and e.name in _LAMBDA_REFS:
-                return True
-            if e.kind in ("str", "sym") and e.value in _LAMBDA_REFS:
-                return True
-    return False
+def _norm(e: Expr | None, param: str | None):
+    """Rewrite `req.session` / `req.env["warden"]` into the controller-style
+    `session` / `warden` so deny.py's presence recognition applies."""
+    if e is None:
+        return None
+
+    def is_req(x: Expr | None) -> bool:
+        return x is not None and param is not None and (
+            (x.kind == "lvar" and x.value == param) or (x.kind == "call" and x.receiver is None and x.name == param))
+
+    if e.kind == "call" and e.name == "session" and not e.args and is_req(e.receiver):
+        return Expr("call", e.line, name="session")
+    if e.kind == "call" and e.name == "[]" and len(e.args) == 1 and e.receiver is not None             and e.receiver.kind == "call" and e.receiver.name == "env" and is_req(e.receiver.receiver)             and e.args[0].kind in ("str", "sym") and e.args[0].value == "warden":
+        return Expr("call", e.line, name="warden")
+    return replace(e, receiver=_norm(e.receiver, param), args=[_norm(a, param) for a in e.args])
+
+
+def _lambda_verdict(b: Block | None) -> str:
+    """"present" (provable presence test) | "absent" | "other"."""
+    if b is None or len(b.body) != 1 or b.body[0].kind != "expr" or b.body[0].expr is None:
+        return "other"
+    body = b.body[0].expr
+    for e in expr_tree(body):   # controller helpers do not exist in a routing lambda
+        if e.kind == "call" and e.receiver is None and (USER_VALUE_RE.match(e.name) or SIGNED_IN_PRED_RE.match(e.name)):
+            return "other"
+    if any(x.block is not None for x in expr_tree(body)):
+        return "other"
+    t = tri(_norm(body, b.params[0] if b.params else None))
+    return t if t in ("present", "absent") else "other"
 
 
 def _route_context(route) -> tuple[list[str], list[str], list[str]]:
@@ -357,8 +412,11 @@ def _route_context(route) -> tuple[list[str], list[str], list[str]]:
         if c.get("kind") == "hash":
             continue
         where = f"{c.get('file')}:{c.get('line')}"
-        if c.get("kind") == "lambda" and c.get("body") is not None and _block_refs_auth(c["body"]):
+        verdict = _lambda_verdict(c.get("body")) if c.get("kind") == "lambda" else "other"
+        if verdict == "present":
             auths.append(f"route constraint lambda ({where})")
+        elif verdict == "absent":
+            notes.append(f"route constraint lambda ({where}) serves only anonymous users: not an authenticator")
         else:
             unknowns.append(f"route constraint {c.get('ref') or 'lambda'} ({where}) is not understood")
     return auths, unknowns, notes
@@ -366,7 +424,7 @@ def _route_context(route) -> tuple[list[str], list[str], list[str]]:
 
 # -- authorization ---------------------------------------------------------
 def _role_pred_in(cond: Expr | None) -> str | None:
-    for e in _expr_tree(cond):
+    for e in expr_tree(cond):
         if e.kind != "call":
             continue
         if e.name in _ROLE_PREDS:
@@ -378,14 +436,14 @@ def _role_pred_in(cond: Expr | None) -> str | None:
 
 
 def _walk_expr_calls(e: Expr):
-    return [x for x in _expr_tree(e) if x.kind == "call"]
+    return [x for x in expr_tree(e) if x.kind == "call"]
 
 
 def _body_authz(project: RubyProject, cls: str | None, stmts: list[Stmt], file: str) -> list[str]:
     out: list[str] = []
     for s in stmts:
         if s.kind in ("expr", "assign", "opassign"):
-            for e in _expr_tree(s.expr):
+            for e in expr_tree(s.expr):
                 if e.kind == "call" and e.name in KNOWN_AUTHORIZERS and (e.receiver is None or e.receiver.kind == "self"):
                     out.append(f"authorizer {e.name} ({file}:{e.line})")
         elif s.kind == "if":
@@ -483,6 +541,7 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
         authz += _class_authz(evs, name)
 
     authz = list(dict.fromkeys(authz))
+    skipped = list(dict.fromkeys(skipped))
     if hiding:
         notes += hiding
     trusted = ([] if hiding else cls_auth) + auth_src
@@ -534,7 +593,10 @@ def rails_auth_note(project: RubyProject) -> tuple[str, int, str] | None:
         skipped = {n for ev in evs if ev.op == "skip" for n in ev.names}
         if any(ev.op == "skip" and (ev.odd or not ev.names) for ev in evs):
             return None
-        for ev in evs:
+        for i, ev in enumerate(evs):
+            if ev.op == "add" and any(o.op == "add" and o.kind == ev.kind and set(o.names) & set(ev.names)
+                                      for o in evs[i + 1:]):
+                continue   # a later re-declaration replaces it
             if ev.op != "add" or ev.cond or ev.only is not None or ev.exc is not None or ev.block or ev.odd:
                 continue
             for n in ev.names:

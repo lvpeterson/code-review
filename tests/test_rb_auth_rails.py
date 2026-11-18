@@ -144,7 +144,7 @@ def test_route_unauthenticated_no_effect(tmp_path):
 
 def test_route_lambda_constraint(tmp_path):
     a = resolve(tmp_path, ctrl=IDX,
-                routes="constraints(lambda { |req| req.env['warden'].authenticate? }) do\n  resources :posts\nend")
+                routes="constraints(lambda { |req| req.env['warden'].authenticated? }) do\n  resources :posts\nend")
     assert a.state == PROTECTED
     reset_cache()
     a = resolve(tmp_path / "o", ctrl=IDX,
@@ -238,3 +238,86 @@ def test_rails_auth_note(tmp_path):
     assert rails_auth_note(p) is None
     p = setup(tmp_path / "d", app="  before_action :set_x")
     assert rails_auth_note(p) is None
+
+
+# -- fix round 1 ----------------------------------------------------------------
+PARENT = "  before_action :authenticate_user!"
+
+
+@pytest.mark.parametrize("redecl", [
+    "before_action :authenticate_user!, only: [:show]",
+    "before_action :authenticate_user!, except: [:index]",
+    "before_action :authenticate_user!, if: :x?",
+    "before_action :authenticate_user!, unless: :x?",
+    "append_before_action :authenticate_user!, only: [:show]",
+    "prepend_before_action :authenticate_user!, only: [:show]",
+    "before_action 'authenticate_user!', only: [:show]",
+    "before_filter :authenticate_user!, only: [:show]",
+])
+def test_c1_redeclaration_replaces_parent_callback(tmp_path, redecl):
+    a = resolve(tmp_path, "index", app=PARENT, ctrl=f"  {redecl}\n" + IDX)
+    assert a.state != PROTECTED, a
+
+
+def test_c1_redeclaration_applies_to_its_own_actions(tmp_path):
+    ctrl = "  before_action :authenticate_user!, only: [:show]\n" + IDX
+    assert resolve(tmp_path, "show", app=PARENT, ctrl=ctrl).state == PROTECTED
+
+
+@pytest.mark.parametrize("skip", [
+    "skip_before_action(*NAMES)",
+    "skip_before_action NAME",
+    "skip_before_action :foo, NAME",
+    "skip_before_action :foo, *NAMES",
+    "skip_before_action names.first",
+])
+def test_c2_non_literal_skip_names_block_protected(tmp_path, skip):
+    a = resolve(tmp_path, "index", app=PARENT, ctrl=f"  {skip}\n" + IDX)
+    assert a.state == UNKNOWN, a
+
+
+@pytest.mark.parametrize("lam", [
+    "->(req) { req.session[:user_id].nil? }",
+    "->(req) { !req.env[\"warden\"].user }",
+    "lambda { |r| r.session[:user_id].blank? }",
+    "->(req) { req.host == 'x' }",
+])
+def test_i1_absence_or_other_lambda_not_protected(tmp_path, lam):
+    a = resolve(tmp_path, ctrl=IDX, routes=f"constraints({lam}) do\n  resources :posts\nend")
+    assert a.state != PROTECTED, a
+
+
+@pytest.mark.parametrize("lam", [
+    "->(req) { req.session[:user_id].present? }",
+    "->(req) { req.env[\"warden\"].authenticated? }",
+    "->(req) { req.env[\"warden\"].user }",
+    "->(req) { !req.session[:user_id].nil? }",
+])
+def test_i1_presence_lambda_protected(tmp_path, lam):
+    a = resolve(tmp_path, ctrl=IDX, routes=f"constraints({lam}) do\n  resources :posts\nend")
+    assert a.state == PROTECTED, a
+
+
+@pytest.mark.parametrize("hook", [
+    "def self.included(base)\n    base.skip_before_action :authenticate_user!\n  end",
+    "def self.prepended(b)\n    b.skip_before_action :authenticate_user!\n  end",
+    "def self.extended(b)\n    b.skip_before_action :authenticate_user!\n  end",
+])
+def test_i2_module_hook_skips_block_protected(tmp_path, hook):
+    mod = f"module Loose\n  {hook}\nend\n"
+    a = resolve(tmp_path, app="  include Loose\n" + PARENT, ctrl=IDX,
+                extra_files={"app/controllers/concerns/loose.rb": mod})
+    assert a.state == UNKNOWN, a
+
+
+def test_i2_inert_hook_stays_protected(tmp_path):
+    mod = "module Loose\n  def self.included(base)\n    @n = 1\n  end\nend\n"
+    a = resolve(tmp_path, app="  include Loose\n" + PARENT, ctrl=IDX,
+                extra_files={"app/controllers/concerns/loose.rb": mod})
+    assert a.state == PROTECTED, a
+
+
+def test_deny_helpers_public():
+    from languages.ruby.engine import deny
+    for n in ("expr_tree", "stmt_exprs", "walk_stmts", "tri"):
+        assert hasattr(deny, n)

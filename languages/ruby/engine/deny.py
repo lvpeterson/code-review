@@ -93,35 +93,35 @@ def _is_deny_status(v) -> bool:
 
 
 # -- generic walkers and the project-wide name index -----------------------
-def _expr_tree(e):
-    """e and every sub-expression (block bodies are reached by _walk_stmts)."""
+def expr_tree(e):
+    """e and every sub-expression (block bodies are reached by walk_stmts)."""
     if e is None:
         return
     yield e
-    yield from _expr_tree(e.receiver)
-    yield from _expr_tree(e.block_pass)
+    yield from expr_tree(e.receiver)
+    yield from expr_tree(e.block_pass)
     for x in e.args + e.parts + list(e.kwargs.values()):
-        yield from _expr_tree(x)
+        yield from expr_tree(x)
 
 
-def _walk_stmts(stmts):
+def walk_stmts(stmts):
     """Every statement, nested ones and statements inside blocks included."""
     for s in stmts:
         yield s
         for root in (s.target, s.expr, s.cond):
-            for e in _expr_tree(root):
+            for e in expr_tree(root):
                 if e.block is not None:
-                    yield from _walk_stmts(e.block.body)
-        yield from _walk_stmts(s.then)
-        yield from _walk_stmts(s.orelse)
-        yield from _walk_stmts(s.ensure)
+                    yield from walk_stmts(e.block.body)
+        yield from walk_stmts(s.then)
+        yield from walk_stmts(s.orelse)
+        yield from walk_stmts(s.ensure)
         for r in s.rescues:
-            yield from _walk_stmts(r.body)
+            yield from walk_stmts(r.body)
 
 
-def _stmt_exprs(s: Stmt):
+def stmt_exprs(s: Stmt):
     for root in (s.target, s.expr, s.cond):
-        yield from _expr_tree(root)
+        yield from expr_tree(root)
 
 
 class _Index:
@@ -157,11 +157,11 @@ def _index(project: RubyProject) -> _Index:
         for m in methods:
             idx.defs.setdefault(m.name, []).append(m)
             bodies += m.body
-            for st in _walk_stmts(m.body):
+            for st in walk_stmts(m.body):
                 if st.kind in ("assign", "opassign") and st.target is not None and st.target.kind == "ivar":
                     idx.ivar_assigns.setdefault(str(st.target.value), []).append((st.expr, m))
-        for s in _walk_stmts(bodies):
-            for e in _stmt_exprs(s):
+        for s in walk_stmts(bodies):
+            for e in stmt_exprs(s):
                 if e.kind == "other" and e.value == "alias":
                     n = _lit_name(e.args[0]) if e.args else None
                     if n:
@@ -184,8 +184,8 @@ def _index(project: RubyProject) -> _Index:
     for name, ms in idx.defs.items():
         if USER_VALUE_RE.match(name) or SIGNED_IN_PRED_RE.match(name):
             for m in ms:
-                for st in _walk_stmts(m.body):
-                    for e in _stmt_exprs(st):
+                for st in walk_stmts(m.body):
+                    for e in stmt_exprs(st):
                         if e.kind == "ivar":
                             idx.identity_ivars.add(str(e.value))
                     if st.target is not None and st.target.kind == "ivar":
@@ -222,7 +222,7 @@ _BOOL_WRAPPERS = {"!", "not", "nil?", "blank?", "present?"}
 def _return_exprs(m: MethodIR) -> tuple[list[Expr | None], dict[str, list[Expr | None]]]:
     exprs: list[Expr | None] = []
     assigns: dict[str, list[Expr | None]] = {}
-    for s in _walk_stmts(m.body):
+    for s in walk_stmts(m.body):
         if s.kind == "return":
             exprs.append(s.expr)
         if s.kind in ("assign", "opassign") and s.target is not None and s.target.kind in ("ivar", "lvar"):
@@ -318,7 +318,7 @@ def _signed_in_pred(e: Expr) -> bool:
         and e.receiver.name == "warden" and e.receiver.receiver is None and not e.receiver.args
 
 
-def _tri(e: Expr | None) -> str | None:
+def tri(e: Expr | None) -> str | None:
     """'present' when truthiness of e means the user is signed in, 'absent'
     when truthiness means the user is absent, else None (not a recognised
     test; compound `&&` conditions are deliberately None)."""
@@ -329,24 +329,24 @@ def _tri(e: Expr | None) -> str | None:
     if e.kind != "call" or e.safe_nav:
         return None
     if e.name in ("!", "not") and e.receiver is not None and not e.args:
-        inner = _tri(e.receiver)
+        inner = tri(e.receiver)
         return None if inner is None else ("absent" if inner == "present" else "present")
     if e.name in ("nil?", "blank?") and e.receiver is not None and not e.args and _user_value_atom(e.receiver):
         return "absent"
     if e.name == "present?" and e.receiver is not None and not e.args and _user_value_atom(e.receiver):
         return "present"
     if e.name in _OR and e.receiver is not None and len(e.args) == 1:
-        if _tri(e.receiver) == "absent" and _tri(e.args[0]) == "absent":
+        if tri(e.receiver) == "absent" and tri(e.args[0]) == "absent":
             return "absent"
     return None
 
 
 def _absent_branch(s: Stmt) -> str | None:
     """'then' | 'else' | None: the branch executed when the user is absent."""
-    tri = _tri(s.cond)
-    if tri is None:
+    verdict = tri(s.cond)
+    if verdict is None:
         return None
-    if tri == "absent":
+    if verdict == "absent":
         return "else" if s.negated else "then"
     return "then" if s.negated else "else"
 
@@ -804,7 +804,7 @@ class _Run:
     def _guard_unsafe(self, cond: Expr | None, line: int) -> str | None:
         if self.dirty:
             return self.at(line, f"absence guard not trusted: identity may change earlier ({self.dirty[0]})")
-        for e in _expr_tree(cond):
+        for e in expr_tree(cond):
             if e.kind != "call" or e.receiver is not None:
                 continue
             if not (USER_VALUE_RE.match(e.name) or SIGNED_IN_PRED_RE.match(e.name)):
@@ -874,8 +874,8 @@ class _Run:
         """`current_user or deny` / `absent and deny`: denies on the absent path."""
         if e is None or e.kind != "call" or e.receiver is None or len(e.args) != 1:
             return False
-        tri = _tri(e.receiver)
-        if (e.name in _OR and tri == "present") or (e.name in _AND and tri == "absent"):
+        verdict = tri(e.receiver)
+        if (e.name in _OR and verdict == "present") or (e.name in _AND and verdict == "absent"):
             why = self._guard_unsafe(e.receiver, e.line)
             if why:
                 self.unknowns.append(why)
@@ -1002,3 +1002,7 @@ def classify_block(project: RubyProject, cls: str | None, block: Block | list[St
     if ctx is not None:
         return UNKNOWN, ctx
     return _Run(project, cls, depth, f).verdict(stmts)
+
+
+# Public names for the auth resolver; the underscore aliases stay for compatibility.
+_expr_tree, _stmt_exprs, _walk_stmts, _tri = expr_tree, stmt_exprs, walk_stmts, tri
