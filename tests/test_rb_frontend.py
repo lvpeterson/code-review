@@ -245,3 +245,8 @@ def test_constant_hash_key_is_kept_in_the_key_name():
     f = parse_source('mount Sidekiq::Web => "/s", as: "x"\nmount ::A::B => "/b"\n', "a.rb")
     assert list(f.top[0].expr.kwargs) == ["<const:Sidekiq::Web>", "as"]
     assert list(f.top[1].expr.kwargs) == ["<const:A::B>"]
+
+
+def test_non_literal_visibility_call_marks_earlier_methods_unknown():
+    f = parse_source("class A\n  def a; end\n  private :b\n  def b; end\n  private *NAMES\n  def c; end\nend\n", "a.rb")
+    assert {m.name: m.visibility for m in f.classes[0].methods} == {"a": "unknown", "b": "unknown", "c": "public"}

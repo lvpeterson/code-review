@@ -66,6 +66,45 @@ def test_devise_for_keeps_scope_prefix_and_module(tmp_path):
     assert ("POST", "/x/users/sign_in", "accounts/sessions", "create") in got
 
 
+def test_devise_sign_out_via_models_each_verb(tmp_path):
+    got = t4(draw(tmp_path, "devise_for :users, only: :sessions, sign_out_via: [:get, :delete]"))
+    assert {("GET", "/users/sign_out", "devise/sessions", "destroy"), ("DELETE", "/users/sign_out", "devise/sessions", "destroy")} <= got
+    got = t4(draw(tmp_path, "devise_for :users, only: :sessions, sign_out_via: :post"))
+    assert ("POST", "/users/sign_out", "devise/sessions", "destroy") in got
+    assert not any(v == "DELETE" for v, *_ in got)
+    got = t4(draw(tmp_path, "devise_for :users, only: :sessions"))
+    assert ("DELETE", "/users/sign_out", "devise/sessions", "destroy") in got
+
+
+def test_devise_for_gaps_unmodelled_options(tmp_path):
+    draw(tmp_path, "devise_for :users, only: :sessions, singular: :person, format: false, failure_app: Foo")
+    rs = reasons(tmp_path)
+    for k in ("singular", "format", "failure_app"):
+        assert f"routes: devise_for option '{k}' not evaluated" in rs
+    draw(tmp_path, "devise_for :users, only: :sessions, path: 'a'")
+    assert not any("devise_for option" in r for r in reasons(tmp_path))
+
+
+def test_devise_model_with_non_literal_args_gaps_and_adds_defaults(tmp_path):
+    w(tmp_path, "app/models/user.rb", "class User < ApplicationRecord\n  devise :confirmable, *EXTRA\nend\n")
+    got = t4(draw(tmp_path, "devise_for :users"))
+    assert ("GET", "/users/confirmation", "devise/confirmations", "show") in got
+    assert ("GET", "/users/sign_up", "devise/registrations", "new") in got
+    assert any("devise modules" in r and "non-literal" in r for r in reasons(tmp_path))
+
+
+def test_devise_non_literal_omniauth_providers_gaps(tmp_path):
+    w(tmp_path, "app/models/user.rb",
+      "class User < ApplicationRecord\n  devise :omniauthable, omniauth_providers: PROVIDERS\nend\n")
+    draw(tmp_path, "devise_for :users")
+    assert any("omniauth_providers" in r for r in reasons(tmp_path))
+
+
+def test_authenticate_with_call_scope_gaps(tmp_path):
+    draw(tmp_path, "authenticate scope_name() do\n get 'x', to: 'c#x'\nend")
+    assert any("authenticate scope" in r for r in reasons(tmp_path))
+
+
 def test_devise_modules_come_from_the_model(tmp_path):
     w(tmp_path, "app/models/user.rb",
       "class User < ApplicationRecord\n  devise :database_authenticatable, :confirmable, :validatable\nend\n")
@@ -250,6 +289,50 @@ def test_resolve_action_rejects_path_like_action_names(tmp_path):
     w(tmp_path, "app/secret.html.erb", "x\n")
     p = get_project(tmp_path)
     assert resolve_action(p, route("orders", "../../secret")).cls is None
+
+
+def test_resolve_action_stock_devise_controller_is_framework_code(tmp_path):
+    p = get_project(tmp_path)
+    r = route("devise/sessions", "create")
+    r.ctx["devise"] = True
+    res = resolve_action(p, r)
+    assert (res.cls, res.method, res.framework) == (None, None, "devise")
+    assert not p.gaps
+    assert resolve_action(p, route("devise/sessions", "create")).framework is None   # not a devise route: gap
+    assert p.gaps
+
+
+def test_resolve_action_visibility_cases(tmp_path):
+    w(tmp_path, "app/controllers/v_controller.rb",
+      "class VController < ApplicationController\n  def a; end\n  def b; end\n  def c; end\n"
+      "  protected\n  def prot; end\n  public\n  def pub; end\n  private :b\n  private *NAMES\n  def late; end\nend\n")
+    p = get_project(tmp_path)
+    assert resolve_action(p, route("v", "prot")).method is None            # protected is not an action
+    r = resolve_action(p, route("v", "a"))                                # `private *NAMES` may cover it
+    assert r.method.name == "a" and r.method.visibility == "unknown"
+    assert "visibility of VController#a not determined" in [g.reason for g in p.gaps]
+
+
+def test_resolve_action_private_symbol(tmp_path):
+    w(tmp_path, "app/controllers/v_controller.rb",
+      "class VController < ApplicationController\n  def a; end\n  def b; end\n  private :b\nend\n")
+    p = get_project(tmp_path)
+    assert resolve_action(p, route("v", "b")).method is None
+    assert resolve_action(p, route("v", "a")).method.visibility == "public"
+    assert not [g for g in p.gaps if "visibility" in g.reason]
+
+
+def test_resolve_action_concern_and_namespace(tmp_path):
+    w(tmp_path, "app/controllers/concerns/helpers.rb", "module Helpers\n  def shared; end\nend\n")
+    w(tmp_path, "app/controllers/a_controller.rb", "class AController < ApplicationController\n  include Helpers\nend\n")
+    w(tmp_path, "app/controllers/b_controller.rb", "class BController < ApplicationController\nend\n")
+    w(tmp_path, "app/controllers/admin/a_controller.rb",
+      "module Admin\n  class AController < ApplicationController\n    def x; end\n  end\nend\n")
+    p = get_project(tmp_path)
+    assert resolve_action(p, route("a", "shared")).method.name == "shared"       # included concern
+    assert resolve_action(p, route("b", "shared")).cls is None                    # not included
+    assert resolve_action(p, route("a", "x")).cls is None                         # wrong namespace
+    assert resolve_action(p, route("admin/a", "x")).method.name == "x"
 
 
 # ---- request_param_names ----

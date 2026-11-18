@@ -36,6 +36,8 @@ from languages.ruby.engine.rails_routes import (RailsRoute, Scope, _DYNAMIC, _pu
 from languages.ruby.engine.tables import DEFAULT_DEVISE_MODULES, DEVISE_ROUTES, KNOWN_MOUNTED_APPS
 
 _CONTROLLERS = {c for rows in DEVISE_ROUTES.values() for _, _, c, _ in rows}
+_HONOURED = {"skip", "only", "controllers", "path", "module", "path_names", "class_name", "constraints", "defaults",
+             "sign_out_via"}
 _PATH_NAME_KEYS = {"sign_in", "sign_out", "sign_up", "password", "confirmation", "unlock", "cancel", "new", "edit"}
 
 
@@ -61,7 +63,8 @@ def auth_block(w, c: Expr, scope: Scope, env: dict, file: str, mode: str) -> Non
             name = lit
             continue
         condition = True
-        if i == 0 and a.kind not in ("lambda", "call"):
+        lambdaish = a.kind == "lambda" or (a.kind == "call" and a.name in ("lambda", "proc") and a.receiver is None)
+        if i == 0 and not lambdaish:
             w.gap(file, c.line, f"{mode} scope")
     entry = {"kind": "devise", "scope": name, "mode": mode, "file": file, "line": c.line}
     if condition:
@@ -96,20 +99,29 @@ def _modules(w, name: str, class_name: str | None, file: str, line: int) -> tupl
         return default, None
     found: set[str] | None = None
     providers: list[str] | None = None
+    nonliteral = False
     for _, s in project.class_body(cls):
         e = s.expr
         if e is None or e.kind != "call" or e.name != "devise" or e.receiver is not None:
             continue
         found = found if found is not None else set()
         for a in e.args:
-            if a.kind == "sym" and str(a.value) in DEVISE_ROUTES:
-                found.add(str(a.value))
+            if a.kind in ("sym", "str"):
+                if str(a.value) in DEVISE_ROUTES:
+                    found.add(str(a.value))
+            else:
+                nonliteral = True
         op = e.kwargs.get("omniauth_providers")
         if op is not None and op.kind == "array" and all(x.kind in ("sym", "str") for x in op.args):
             providers = [str(x.value) for x in op.args]
+        elif op is not None:
+            project.gap(file, line, f"routes: devise omniauth_providers for :{name} not literal, providers not evaluated")
     if found is None:
         project.gap(file, line, f"routes: devise modules for :{name} not determined (no devise call in {cls}), defaults assumed")
         return default, providers
+    if nonliteral:
+        project.gap(file, line, f"routes: devise modules for :{name} not determined (non-literal devise arguments in {cls}), defaults added")
+        found |= set(default)
     if project.classes[cls].partial:
         project.gap(file, line, f"routes: devise modules for :{name} not determined (model {cls} partially parsed), defaults added")
         found |= set(default)
@@ -139,6 +151,16 @@ def devise_for(w, c: Expr, scope: Scope, env: dict, file: str) -> None:
             w.gap(file, c.line, "devise_for resource name or options")
         else:
             names.extend(ns)
+    for k in kw:
+        if k not in _HONOURED:
+            w.gap(file, c.line, f"devise_for option '{k}'")
+    sign_out = ["DELETE"]
+    if "sign_out_via" in kw:
+        via = w.names(kw["sign_out_via"], env)
+        if via is None:
+            w.gap(file, c.line, "devise_for sign_out_via option")
+        else:
+            sign_out = [v.upper() for v in via] or ["DELETE"]
     skip = _selection(w, kw, "skip", env, file, c.line)
     only = _selection(w, kw, "only", env, file, c.line)
     overrides: dict[str, str] = {}
@@ -187,6 +209,7 @@ def devise_for(w, c: Expr, scope: Scope, env: dict, file: str) -> None:
                     continue
                 if only is not None and ctl not in only:
                     continue
+                verbs = sign_out if (ctl, action) == ("sessions", "destroy") else [verb]
                 variants = [(suffix, action)]
                 if providers is not None and ":provider" in suffix + action:
                     variants = [(suffix.replace(":provider", p), p if action == ":provider" else action)
@@ -194,8 +217,9 @@ def devise_for(w, c: Expr, scope: Scope, env: dict, file: str) -> None:
                 for sfx, act in variants:
                     segs = tuple(seg_names.get(s, s) for s in sfx.split("/") if s)
                     ref = overrides.get(ctl) or f"{module}/{ctl}"
-                    r = w.add(sc, verb, sc.path_parts + (base,) + segs, ref, act, file, c.line)
-                    r.ctx["devise"] = True
+                    for v in verbs:
+                        r = w.add(sc, v, sc.path_parts + (base,) + segs, ref, act, file, c.line)
+                        r.ctx["devise"] = True
     if c.block is not None:
         w.body(c, sc, env, file)
 

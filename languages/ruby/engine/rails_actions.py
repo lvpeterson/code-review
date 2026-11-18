@@ -45,6 +45,7 @@ class ResolvedAction:
     file: str | None
     start: int | None
     end: int | None
+    framework: str | None = None     # "devise": stock framework controller, no project source
 
 
 _NONE = (None, None, None, None, None, None)
@@ -82,11 +83,15 @@ def resolve_action(project: RubyProject, route: "RailsRoute") -> ResolvedAction:
         return ResolvedAction(*_NONE)       # redirect / mounted app / dynamic target (gapped by the walker)
     target = f"{ref}#{action}"
     cls = None if "{" in ref else project.resolve_const(project.controller_for(ref), [])
+    if cls is None and route.ctx.get("devise") and ref.startswith("devise/"):
+        return ResolvedAction(*_NONE, framework="devise")
     if cls is None:
         project.gap(route.file, route.line, f"route target {target} not found")
         return ResolvedAction(*_NONE)
     m = project.find_method(cls, action)
-    if m is not None and m.visibility == "public":
+    if m is not None and m.visibility in ("public", "unknown"):
+        if m.visibility == "unknown":
+            project.gap(route.file, route.line, f"visibility of {cls}#{action} not determined")
         if m.partial:
             project.gap(route.file, route.line, f"route target {target} method partially analyzed")
         return ResolvedAction(cls, m, None, m.file, m.line, m.end_line)

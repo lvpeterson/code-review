@@ -699,16 +699,24 @@ class _Lowerer:
                 cls.methods.append(self.method(a, cls.name, singleton or only_singleton, new_vis))
             return True
         names = []
+        dynamic = False
         for a in args:
             if a.type == "simple_symbol":
                 names.append(self.text(a).lstrip(":"))
             elif a.type == "string" and self.expr(a).kind == "str":
                 names.append(str(self.expr(a).value))
             else:
-                return False
+                dynamic = True
         for m in cls.methods:
             if m.name in names and (m.singleton or not only_singleton):
                 m.visibility = new_vis
+        if dynamic:
+            # `private *NAMES` / `private attr_name`: any earlier method may be
+            # affected, so its visibility is unknown rather than silently public
+            for m in cls.methods:
+                if m.visibility == "public" and (m.singleton or not only_singleton):
+                    m.visibility = "unknown"
+            return False
         return True
 
 
