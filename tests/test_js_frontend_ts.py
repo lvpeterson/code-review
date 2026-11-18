@@ -176,3 +176,57 @@ def test_matches_helper_structure(ts_helper, tmp_path):
         [(f.id, f.name, f.line, f.end_line, f.is_async) for f in theirs.functions]
     assert strip([f.body for f in mine.functions]) == strip([f.body for f in theirs.functions])
     assert strip([vars(i) for i in mine.imports]) == strip([vars(i) for i in theirs.imports])
+
+
+def _calls(fir):
+    names = set()
+    for fn in fir.functions:
+        for c in ir.iter_calls(fn):
+            if c["callee"]["k"] == "name":
+                names.add(c["callee"]["id"])
+    for c in fir.classes:
+        for fld in c.fields:
+            for e in ir.iter_exprs(fld["init"] or {}):
+                if e["k"] == "call" and e["callee"]["k"] == "name":
+                    names.add(e["callee"]["id"])
+    return names
+
+
+def _unknowns(fir):
+    out = []
+    for fn in fir.functions:
+        out += [e for e in ir.iter_exprs(fn.body) if e["k"] == "unknown"]
+    for c in fir.classes:
+        for fld in c.fields:
+            out += [e for e in ir.iter_exprs(fld["init"] or {}) if e["k"] == "unknown"]
+    return out
+
+
+def test_class_body_errors_and_computed_members_not_dropped(tmp_path):
+    f = _lower(tmp_path, {"a.ts": "class A { m() { ok1(); } @@@ bad1(; x = ok2(); }\n"
+                                  "class B { [mk9()]() {} @d(mk12()) prop = 1 }\n"})["a.ts"]
+    assert {"ok1", "ok2", "mk9"} <= _calls(f)
+    assert any("bad1" in u["text"] for u in _unknowns(f))
+    b = next(c for c in f.classes if c.name == "B")
+    prop = next(x for x in b.fields if x["name"] == "prop")
+    deco = prop["decorators"][0]
+    assert deco["callee"]["id"] == "d" and deco["args"][0]["callee"]["id"] == "mk12"
+
+
+def test_switch_body_errors_not_dropped(tmp_path):
+    f = _lower(tmp_path, {"a.js": "switch (v) { case 1: ok4(); @@ bad3(; default: ok5(); }\n"})["a.js"]
+    assert {"ok4", "ok5"} <= _calls(f)
+    assert any("bad3" in u["text"] for u in _unknowns(f))
+
+
+def test_export_equals_expression_is_lowered(tmp_path):
+    f = _lower(tmp_path, {"a.ts": "export = mk1();\n"})["a.ts"]
+    assert "mk1" in _calls(f)
+
+
+def test_deep_expression_does_not_lose_following_statements(tmp_path):
+    chain = "a" + "\n.b()" * 5000
+    f = _lower(tmp_path, {"a.js": f"{chain};\nfoo();\n"})["a.js"]
+    stmts = _top(f)
+    assert stmts[-1]["e"]["k"] == "call" and stmts[-1]["e"]["callee"]["id"] == "foo"
+    assert stmts[0]["e"]["k"] == "unknown"

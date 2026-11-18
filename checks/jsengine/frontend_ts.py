@@ -35,6 +35,8 @@ KNOWN_EMPTY = frozenset({
     "interface_declaration", "type_alias_declaration", "ambient_declaration", "function_signature",
     "import_statement", "import_alias", "hash_bang_line",
 })
+CLASS_SIGNATURES = frozenset({"abstract_method_signature", "method_signature", "index_signature",
+                                "function_signature", ";"})
 ANON_DEFAULTS = frozenset({"function_expression", "function", "generator_function", "class"})
 WRAPPERS = frozenset({"parenthesized_expression", "as_expression", "non_null_expression", "satisfies_expression"})
 
@@ -941,6 +943,7 @@ class _Lower:
             return fid
         self.done.add(fid)
         decos = self.preceding_decorators(n) if n.parent is not None and n.parent.type == "class_body" else []
+        decos = decos + list(n.children_by_field_name("decorator"))
         fn = {"id": fid, "name": self.fn_name(n), "line": f.dline(n), "end_line": f.line_at(n.end_byte),
               "async": any(c.type == "async" for c in n.children), "params": [],
               "decorators": self.decorators(decos), "body": [], "class": class_name}
@@ -1019,14 +1022,24 @@ class _Lower:
             if t == "decorator":
                 pending.append(m)
                 continue
+            if t in ("method_definition", "class_static_block", "public_field_definition", "field_definition"):
+                nmn = m.child_by_field_name("name") or m.child_by_field_name("property")
+                if nmn is not None and nmn.type == "computed_property_name" and _first(nmn) is not None:
+                    # the key expression runs at class definition time; keep its calls visible
+                    c["fields"].append({"name": "<computed>", "init": self.ex(_first(nmn)), "decorators": []})
             if t in ("method_definition", "class_static_block"):
                 c["methods"].append(self.lower_function(m, key))
             elif t in ("public_field_definition", "field_definition"):
-                nmn = m.child_by_field_name("name") or m.child_by_field_name("property")
                 val = m.child_by_field_name("value")
                 c["fields"].append({"name": f.text(nmn) if nmn is not None else "",
                                     "init": self.ex(val) if val is not None else None,
-                                    "decorators": self.decorators(pending)})
+                                    "decorators": self.decorators(pending + list(m.children_by_field_name("decorator")))})
+            elif t not in CLASS_SIGNATURES:
+                # syntax error or unrecognised member: never skipped
+                c["fields"].append({"name": "<error>", "init": self.unk(m), "decorators": []})
+                if t == "ERROR":
+                    for ch in _kids(m):
+                        c["fields"].append({"name": "<error>", "init": self.ex(ch), "decorators": []})
             pending = []
         return key
 
@@ -1034,8 +1047,12 @@ class _Lower:
     def stmts(self, nodes: list[Node]) -> list[dict]:
         out: list[dict] = []
         for s in nodes:
-            if s.type != "comment":
+            if s.type == "comment":
+                continue
+            try:
                 out.extend(self.st(s))
+            except RecursionError:  # too deeply nested: keep the rest of the file
+                out.append({"k": "expr", "line": self.line(s), "e": self.unk(s)})
         return out
 
     def block_stmts(self, block: Node) -> list[dict]:
@@ -1147,7 +1164,7 @@ class _Lower:
             return [{"k": "expr", "line": self.line(n), "e": self.ex(value)}]
         if n.child_by_field_name("source") is None and not any(c.type in ("export_clause", "namespace_export")
                                                               for c in _kids(n)):
-            e = next((c for c in _kids(n) if c.type == "identifier"), None)
+            e = next((c for c in _kids(n) if c.type != "decorator"), None)
             if e is not None:
                 return [{"k": "expr", "line": self.line(n), "e": self.ex(e)}]
         return []
@@ -1237,9 +1254,12 @@ class _Lower:
                 self.f.declare_lexical(c.children_by_field_name("body"), self.scope)
             cases = []
             for c in clauses:
+                if c.type not in ("switch_case", "switch_default"):
+                    cases.append({"test": None, "body": self.st(c)})  # error region between clauses
+                    continue
                 v = c.child_by_field_name("value")
                 cases.append({"test": self.ex(v) if v is not None else None,
-                              "body": self.stmts(list(c.children_by_field_name("body")))})
+                              "body": self.stmts(list(c.children_by_field_name("body"))) + self.nested_errors(c)})
             return [{"k": "switch", "line": self.line(n), "e": e, "cases": cases}]
         finally:
             self.scope = prev
