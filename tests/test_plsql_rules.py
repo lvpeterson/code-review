@@ -152,12 +152,20 @@ def _timed_scan(tmp_path, text):
     return time.perf_counter() - t0, found
 
 
-def test_consume_001_many_hits_and_sinks_scan_in_linear_time(tmp_path):
-    n = 1000
-    text = unit("".join(f"  UTL_HTTP.READ_TEXT(r, v{i});\n" for i in range(n))
+def _consume_001_text(n):
+    return unit("".join(f"  UTL_HTTP.READ_TEXT(r, v{i});\n" for i in range(n))
                 + "".join("  INSERT INTO t VALUES (1);\n" for _ in range(n)))
-    elapsed, _ = _timed_scan(tmp_path, text)
-    assert elapsed < 3, elapsed
+
+
+def test_consume_001_many_hits_and_sinks_scale_roughly_linearly(tmp_path):
+    small_dir = tmp_path / "small"
+    big_dir = tmp_path / "big"
+    small_dir.mkdir()
+    big_dir.mkdir()
+    t_small, _ = _timed_scan(small_dir, _consume_001_text(1000))
+    t_big, _ = _timed_scan(big_dir, _consume_001_text(4000))
+    assert t_big < 8 * t_small + 0.5, (t_small, t_big)
+    assert t_big < 10, t_big
 
 
 @pytest.mark.parametrize("rep", [
@@ -327,3 +335,10 @@ SPEC = {
 def test_plan_2_rule_severity_and_confidence(rid, want):
     (rule,) = [r for r in plsql_rules.RULES if r.id == rid]
     assert (rule.severity, rule.confidence) == want
+
+
+def test_consume_001_guard_in_a_different_branch_still_suppresses(tmp_path):
+    # documented limit (README "Guard dominance"): no dominance check
+    t = unit("  UTL_HTTP.READ_TEXT(r, v_resp);\n"
+             "  IF REGEXP_LIKE(v_resp, '^a') THEN NULL; ELSE EXECUTE IMMEDIATE 'x' || v_resp; END IF;\n")
+    assert "PLSQL-CONSUME-001" not in ids(tmp_path, t)

@@ -172,6 +172,8 @@ class FileView:
     # Line indexes whose enclosing-unit / handler lookup was not ok (a guessed
     # unit). Filled by apply_block_check and by post-checks.
     unsound_lines:  set[int] = field(default_factory=set)
+    # Per-file scratch for post-checks (e.g. per-unit indexes), keyed by the check.
+    cache:          dict = field(default_factory=dict)
 
 
 # name -> fn(match, line_idx, view, facts) -> bool. Dialect rule modules

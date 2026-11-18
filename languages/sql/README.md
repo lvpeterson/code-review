@@ -197,6 +197,12 @@ finding; an Oracle-only repo never gets it.
   over several lines still fires (reported at the line where it starts). Every
   other rule matches single-line statements only: a construct split across lines
   can be missed by them.
+- **Guard dominance**: PLSQL-CONSUME-001 treats a validator call anywhere between
+  the read and a sink as validating that sink; it does not check that the sink
+  sits in the branch the validator guards. `IF REGEXP_LIKE(v_resp, ...) THEN
+  NULL; ELSE EXECUTE IMMEDIATE 'x' || v_resp; END IF;` is not flagged although
+  the unvalidated value reaches the sink in the `ELSE`. Read the control flow
+  around any validator that sits between the response and its use.
 - **Very long lines**: a line over 20,000 characters is not pattern-matched. The
   file is listed as degraded and the scan notes name it; read it by hand.
 - **Error text passed to `RAISE_APPLICATION_ERROR`**: PLSQL-EXC-004 covers HTP

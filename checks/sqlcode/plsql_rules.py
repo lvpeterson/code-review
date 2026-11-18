@@ -893,32 +893,67 @@ def _call_args_end(fm: str, open_end: int, limit: int) -> int:
     return limit
 
 
-def _var_occurrences(fm: str, var: str, lo: int, hi: int) -> list[int]:
-    """Offsets of the whole-word variable in fm[lo:hi]."""
-    out = []
-    rx = re.compile(re.escape(var), re.IGNORECASE)
-    for m in rx.finditer(fm, lo, hi):
-        a, b = m.start(), m.end()
-        if (a > 0 and (fm[a - 1].isalnum() or fm[a - 1] in "_$#")) or \
-           (b < len(fm) and (fm[b].isalnum() or fm[b] in "_$#")):
-            continue
-        out.append(a)
-    return out
+_IDENT_RE = re.compile(r"[\w$#]+")
+_JSON_AFTER_RE = re.compile(r"(?i)\s+IS\s+JSON\b")
+
+
+class _UnitIndex:
+    """Per-unit tables for PLSQL-CONSUME-001, built once and shared by every hit in
+    the unit: whole-word identifier -> occurrence offsets, each validator call with
+    the identifiers inside its balanced argument parentheses, and a memo of which
+    positions sit inside a sink statement."""
+
+    def __init__(self, view: FileView, unit_start: int, unit_end: int):
+        fm = view.joined_fm
+        self.view = view
+        self.occ: dict[str, list[int]] = {}
+        for m in _IDENT_RE.finditer(fm, unit_start, unit_end):
+            self.occ.setdefault(m.group().lower(), []).append(m.start())
+        self._sink: dict[int, bool] = {}
+        # ident -> [(token offset, validator start, args start, args end, is_guard)]
+        self.in_args: dict[str, list[tuple[int, int, int, int, bool]]] = {}
+        for vm in _VALIDATOR_CALL_RE.finditer(fm, unit_start, unit_end):
+            args_end = _call_args_end(fm, vm.end(), unit_end)
+            guard = not self.in_sink(vm.start())
+            for t in _IDENT_RE.finditer(fm, vm.end(), args_end):
+                self.in_args.setdefault(t.group().lower(), []).append(
+                    (t.start(), vm.start(), vm.end(), args_end, guard))
+        for lst in self.in_args.values():
+            lst.sort()
+
+    def in_sink(self, pos: int) -> bool:
+        hit = self._sink.get(pos)
+        if hit is None:
+            view = self.view
+            ln = bisect.bisect_right(view.offsets, pos) - 1
+            start, text = statement_text(view, ln, col=pos - view.offsets[ln])
+            hit = self._sink[pos] = _RESPONSE_SINK_RE.search(text, 0, pos - start) is not None
+        return hit
+
+
+def _unit_index(view: FileView, unit_start: int, unit_end: int) -> _UnitIndex:
+    key = ("consume001", unit_start, unit_end)
+    idx = view.cache.get(key)
+    if idx is None:
+        idx = view.cache[key] = _UnitIndex(view, unit_start, unit_end)
+    return idx
 
 
 def _post_response_reaches_sink(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     """PLSQL-CONSUME-001: keep when the variable receiving an external response is
     used by a later sink statement in the same unit (EXECUTE IMMEDIATE,
     DBMS_SQL.PARSE, OPEN .. FOR, HTP output, INSERT/UPDATE/MERGE) without being
-    validated. Works from the variable's own later occurrences, not from the sinks,
-    so cost follows the number of mentions. Every sink use is evaluated; the hit
-    is kept if any one is unvalidated. A use is validated when it sits inside the
-    balanced argument parentheses of a validator call (DBMS_ASSERT, APEX_ESCAPE,
-    HTF.ESCAPE_*, REGEXP_LIKE, VALIDATE_*, IS_VALID*, JSON_EXISTS) or when an
-    earlier guard validated the variable -- a validator call that is not itself
-    inside a sink (an IF header, or a reassignment such as v := DBMS_ASSERT...(v)),
-    or `v IS JSON`. A validator wrapped around the variable inside one sink
-    (HTP.P(HTF.ESCAPE_SC(v))) covers only that use."""
+    validated. Works from the variable's own later occurrences, looked up in a
+    per-unit index built once, so each hit costs its variable's mentions. Every sink
+    use is evaluated; the hit is kept if any one is unvalidated. A use is validated
+    when it sits inside the balanced argument parentheses of a validator call
+    (DBMS_ASSERT, APEX_ESCAPE, HTF.ESCAPE_*, REGEXP_LIKE, VALIDATE_*, IS_VALID*,
+    JSON_EXISTS) or when an earlier guard validated the variable -- a validator call
+    that is not itself inside a sink (an IF header, or a reassignment such as
+    v := DBMS_ASSERT...(v)), or `v IS JSON`. A guard anywhere between the read and
+    the sink counts, even when the sink sits in a branch the guard does not protect
+    (dominance is not checked). A validator wrapped around the variable inside one
+    sink (HTP.P(HTF.ESCAPE_SC(v))) covers only that use."""
     var = match.group("var") or match.group("var2")
     if not var:
         return False
@@ -926,42 +961,38 @@ def _post_response_reaches_sink(match: re.Match, line_idx: int, view: FileView, 
     if not ok:
         view.unsound_lines.add(line_idx)
         first, last = 0, len(view.fully_masked) - 1
+    unit_start = view.offsets[first]
     unit_end = view.offsets[last] + len(view.fully_masked[last])
     hit_end = view.offsets[line_idx] + match.end()
     fm = view.joined_fm
+    index = _unit_index(view, unit_start, unit_end)
+    key = var.lower()
 
-    def stmt_of(pos: int) -> tuple[int, str]:
-        ln = bisect.bisect_right(view.offsets, pos) - 1
-        return statement_text(view, ln, col=pos - view.offsets[ln])
-
-    def in_sink(pos: int) -> bool:
-        start, text = stmt_of(pos)
-        return _RESPONSE_SINK_RE.search(text, 0, pos - start) is not None
-
-    uses = _var_occurrences(fm, var, hit_end, unit_end)
-    sink_uses = [o for o in uses if in_sink(o)]
+    all_uses = index.occ.get(key, [])
+    uses = all_uses[bisect.bisect_left(all_uses, hit_end):]
+    sink_uses = [o for o in uses if index.in_sink(o)]
     if not sink_uses:
         return False
 
-    # Validator calls that take the variable inside their own argument list.
-    covering: list[tuple[int, int]] = []      # (args start, args end) for any validator
+    # Validators (starting after the read) that hold the variable in their args.
+    entries = index.in_args.get(key, [])
+    covered: set[int] = set()
     guards: list[int] = []                    # offsets from which a guard holds
-    for vm in _VALIDATOR_CALL_RE.finditer(fm, hit_end, unit_end):
-        args_end = _call_args_end(fm, vm.end(), unit_end)
-        if not any(vm.end() <= o < args_end for o in uses):
+    for tok, vstart, _a, _b, guard in entries[bisect.bisect_left(entries, (hit_end,)):]:
+        if vstart < hit_end:
             continue
-        covering.append((vm.end(), args_end))
-        if not in_sink(vm.start()):
-            guards.append(vm.start())
-    json_re = re.compile(r"(?i)\s+IS\s+JSON\b")
+        covered.add(tok)
+        if guard:
+            guards.append(vstart)
     for o in uses:
-        if json_re.match(fm, o + len(var)):
+        if _JSON_AFTER_RE.match(fm, o + len(var)):
             guards.append(o)
+    first_guard = min(guards) if guards else None
 
     for o in sink_uses:
-        if any(a <= o < b for a, b in covering):
+        if o in covered:
             continue
-        if any(g < o for g in guards):
+        if first_guard is not None and first_guard < o:
             continue
         return True
     return False

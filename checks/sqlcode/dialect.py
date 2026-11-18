@@ -4,6 +4,7 @@ extractor, the exception-handler extractor and the || chain walker.
 """
 from __future__ import annotations
 
+import bisect
 import re
 from dataclasses import dataclass
 from functools import lru_cache
@@ -229,12 +230,12 @@ def _find_matching_end(masked_lines: list[str], start_i: int, limit: int,
 # list (the engine asks once per hit, and a file with many hits otherwise redoes
 # the whole header walk each time). Holds the last list only; both caches are
 # keyed by every argument they depend on, so a stale entry can never be reused.
-_bounds_state: dict = {"lines": None, "end_memo": {}, "header": {}, "bounds": {}}
+_bounds_state: dict = {"lines": None, "end_memo": {}, "headers": None, "bounds": {}}
 
 
 def _state_for(masked_lines: list[str]) -> dict:
     if _bounds_state["lines"] is not masked_lines:
-        _bounds_state.update(lines=masked_lines, end_memo={}, header={}, bounds={})
+        _bounds_state.update(lines=masked_lines, end_memo={}, headers=None, bounds={})
     return _bounds_state
 
 
@@ -262,9 +263,13 @@ def _plsql_block_bounds(masked_lines: list[str], match_line_idx: int,
     FORWARD_CAP lines past the hit and BACKWARD_CAP lines before it.
     """
     total = len(masked_lines)
-    limit = min(match_line_idx + FORWARD_CAP, total)
+    # One limit for the whole file, so the header and END walks memoised in `st`
+    # are shared by every hit. The forward reach is applied to the result instead
+    # (an END past match_line_idx + FORWARD_CAP counts as not found), which keeps
+    # the old semantics without a per-hit limit defeating the memo.
+    limit = total
+    reach = match_line_idx + FORWARD_CAP
     memo: dict = st["end_memo"]
-    header_memo: dict = st["header"]
 
     # Walk backward over candidate headers looking for the one whose own body
     # (per _find_matching_end, which skips nested subprograms as opaque units)
@@ -275,13 +280,17 @@ def _plsql_block_bounds(masked_lines: list[str], match_line_idx: int,
     # backward for the real enclosing unit.
     unclosed_header = False
     try:
-        for i in range(match_line_idx, max(-1, match_line_idx - BACKWARD_CAP), -1):
-            is_header = header_memo.get((i, limit))
-            if is_header is None:
-                is_header = header_memo[(i, limit)] = _is_unit_header(masked_lines, i, limit)
-            if not is_header:
-                continue
+        headers = st.get("headers")
+        if headers is None:
+            headers = st["headers"] = [i for i in range(total)
+                                       if _is_unit_header(masked_lines, i, limit)]
+        lo_line = max(0, match_line_idx - BACKWARD_CAP + 1)
+        hi_pos = bisect.bisect_right(headers, match_line_idx)
+        lo_pos = bisect.bisect_left(headers, lo_line)
+        for i in reversed(headers[lo_pos:hi_pos]):
             candidate_end = _find_matching_end(masked_lines, i, limit, memo)
+            if candidate_end is not None and candidate_end >= reach:
+                candidate_end = None
             if candidate_end is not None and candidate_end >= match_line_idx:
                 return i, candidate_end, True
             if candidate_end is None:
