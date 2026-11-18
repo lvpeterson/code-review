@@ -914,6 +914,9 @@ class _Solver:
         inner = arg.value if isinstance(arg, ast.Starred) else arg
         if isinstance(inner, ast.Name) and inner.id in self.req_vars and inner.id in self.local_names:
             return t | {Label("request", f"{inner.id}:{inner.lineno}")}
+        if (isinstance(inner, ast.Attribute) and isinstance(inner.value, ast.Name)
+                and inner.value.id in self.self_names and f"self.{inner.attr}" in self.req_vars):
+            return t | {Label("request", f"self.{inner.attr}:{inner.lineno}")}
         return t
 
     def _ev_Call(self, node):

@@ -13,9 +13,9 @@ import weakref
 from dataclasses import dataclass, field
 from typing import Iterator, Optional
 
-from checks.py.callgraph import class_bases
+from checks.py.callgraph import class_bases, find_method
 from checks.py.project import PyProject, Symbol
-from checks.py.taint import Label, Taint, is_sanitizing_annotation, param_layout
+from checks.py.taint import Label, Taint, is_sanitizing_annotation, layout_keys, param_layout
 from core.models import Route
 
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -258,20 +258,45 @@ def _ann_parts(ann) -> tuple:
     return ann, []
 
 
-def _ann_names(ann) -> set:
-    """Leaf names mentioned at the top level of an annotation (Optional/Union/| unwrapped)."""
+def _members(ann) -> list:
+    """Flattened member annotations: Annotated/Optional/Union/`|` unwrapped, None dropped."""
     ann, _ = _ann_parts(ann)
-    if ann is None:
-        return set()
+    if ann is None or (isinstance(ann, ast.Constant) and ann.value is None):
+        return []
     if isinstance(ann, ast.Subscript) and _leaf(ann.value) in ("Optional", "Union"):
         elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
-        out: set = set()
-        for e in elts:
-            out |= _ann_names(e)
-        return out
+        return [m for e in elts for m in _members(e)]
     if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
-        return _ann_names(ann.left) | _ann_names(ann.right)
-    return {_leaf(ann)} if _leaf(ann) else set()
+        return _members(ann.left) + _members(ann.right)
+    return [ann]
+
+
+def _dotted_name(node) -> str:
+    parts: list = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
+def _framework_kind(project: PyProject, module: str, ann) -> Optional[str]:
+    """"request" / "framework" for a FastAPI/Starlette framework type, else None. A project
+    class (or a name imported from elsewhere) that merely shares the leaf name is not one."""
+    node = ann.value if isinstance(ann, ast.Subscript) else ann
+    d = _dotted_name(node)
+    leaf = d.rpartition(".")[2]
+    if leaf not in _FASTAPI_FRAMEWORK:
+        return None
+    sym = project.resolve(module, d)
+    if sym is not None and sym.kind == "class":
+        return None
+    q = project.qualify(module, d)
+    if not (q.startswith(("fastapi.", "starlette.")) or "." not in q):
+        return None
+    return "request" if leaf in _FASTAPI_REQUEST else "framework"
 
 
 def _seed(label_kind: str, origin: str) -> Taint:
@@ -288,23 +313,128 @@ def _flask_entry(project, route, fn) -> Entry:
     return Entry([fn], seeds, frozenset(), "flask", route)
 
 
-def _fastapi_entry(project, route, fn) -> Entry:
+def _depends_calls(node) -> list:
+    """Depends(...)/Security(...) calls inside a default or Annotated metadata expression."""
+    if node is None:
+        return []
+    return [n for n in ast.walk(node) if _is_depends(n)]
+
+
+def _dep_target(project: PyProject, module: str, call: ast.Call, ann) -> list:
+    """Project functions a Depends/Security call may run: a function, or a class's
+    `__init__`/`__call__`. Empty when the target does not resolve to project code."""
+    if call.args:
+        node = call.args[0]
+    else:
+        mem = _members(ann)
+        node = mem[0] if mem else None
+    if node is None:
+        return []
+    d = _dotted_name(node)
+    sym = project.resolve(module, d) if d else None
+    if sym is not None and sym.kind == "assign":
+        sym = _unalias(project, sym)
+    if sym is None:
+        return []
+    if sym.kind in ("function", "method"):
+        return [sym]
+    if sym.kind == "class":
+        out = [find_method(project, sym, n) for n in ("__init__", "__call__")]
+        return [m for m in out if m is not None]
+    return []
+
+
+def _fastapi_rows(project: PyProject, fn: Symbol, stack: tuple) -> tuple:
+    """(seeds, request_params, dependency targets) for one function under the FastAPI rules."""
     seeds: dict = {}
     reqs: set = set()
+    deps: list = []
     for name, ann, default in _params(fn):
         base, meta = _ann_parts(ann)
-        if _is_depends(default) or any(_is_depends(m) for m in meta):
+        calls = _depends_calls(default) + [c for m in meta for c in _depends_calls(m)]
+        if calls:
+            taint: frozenset = frozenset()
+            for c in calls:
+                targets = _dep_target(project, fn.module, c, base)
+                if not targets:
+                    taint |= _seed("request", f"dep:{name}")
+                for t in targets:
+                    if t not in deps:
+                        deps.append(t)
+                    taint |= _dep_return_taint(project, t, stack)
+            if taint:
+                seeds[name] = taint
             continue
-        names = _ann_names(ann)
-        if names & _FASTAPI_REQUEST:
+        members = _members(ann)
+        kinds = [_framework_kind(project, fn.module, m) for m in members]
+        if "request" in kinds:
             reqs.add(name)
-            continue
-        if names & _FASTAPI_FRAMEWORK:
-            continue
-        if ann is not None and is_sanitizing_annotation(project, fn.module, base):
+        rest = [m for m, k in zip(members, kinds) if k is None]
+        if ann is not None and not rest:
+            continue  # only framework types (or a bare None)
+        if ann is not None and all(is_sanitizing_annotation(project, fn.module, m) for m in rest):
             continue
         seeds[name] = _seed("request", f"param:{name}")
-    return Entry([fn], seeds, frozenset(reqs), "fastapi", route)
+    return seeds, reqs, deps
+
+
+def _dep_return_taint(project: PyProject, target: Symbol, stack: tuple) -> frozenset:
+    """Taint a dependency hands to the handler parameter that consumes it."""
+    conservative = _seed("request", f"dep:{target.qualname}")
+    if target in stack:
+        return conservative
+    from checks.py.summaries import get_summaries
+    summ = get_summaries(project).summary(target)
+    if summ is None:
+        return conservative
+    seeds, _reqs, _deps = _fastapi_rows(project, target, stack + (target,))
+    out = {lab for lab in summ.returns_sources if lab.kind != "param"}
+    keys = {k: n for n, k in layout_keys(param_layout(target))}
+    for key in summ.param_to_return:
+        name = keys.get(key)
+        if name is not None:
+            out |= seeds.get(name, frozenset())
+    if target.kind == "method" and target.node.name == "__init__":
+        for t in seeds.values():  # a class dependency: the instance carries every constructor argument
+            out |= t
+    return frozenset(out)
+
+
+def _route_level_deps(project: PyProject, fn: Symbol) -> list:
+    """Targets of decorator `dependencies=[...]` on the handler and of any FastAPI()/APIRouter()/
+    include_router()/add_api_route() `dependencies=[...]` in the project (router-level
+    dependencies apply to routes that are registered elsewhere)."""
+    calls: list = [(fn.module, d) for d in getattr(fn.node, "decorator_list", []) if isinstance(d, ast.Call)]
+    for mod in project.iter_modules():
+        for n in ast.walk(mod.pf.tree):
+            if isinstance(n, ast.Call) and _leaf(n.func) in (
+                    "FastAPI", "APIRouter", "include_router", "add_api_route", "add_api_websocket_route"):
+                calls.append((mod.name, n))
+    out: list = []
+    for module, call in calls:
+        for kw in call.keywords:
+            if kw.arg == "dependencies":
+                for c in _depends_calls(kw.value):
+                    for t in _dep_target(project, module, c, None):
+                        if t not in out:
+                            out.append(t)
+    return out
+
+
+def _fastapi_entry(project, route, fn) -> list:
+    seeds, reqs, deps = _fastapi_rows(project, fn, (fn,))
+    entries = [Entry([fn], seeds, frozenset(reqs), "fastapi", route)]
+    seen = {fn}
+    queue = deps + [t for t in _route_level_deps(project, fn) if t not in deps]
+    while queue:
+        t = queue.pop(0)
+        if t in seen:
+            continue
+        seen.add(t)
+        s, r, d = _fastapi_rows(project, t, (t,))
+        entries.append(Entry([t], s, frozenset(r), "fastapi", route))
+        queue.extend(d)
+    return entries
 
 
 def _django_entry(project, route, fn, class_view: bool) -> Entry:
@@ -343,7 +473,7 @@ def entries_for_route(project: PyProject, route: Route, framework: str) -> list:
         if framework == "flask":
             out.append(_flask_entry(project, route, fn))
         elif framework == "fastapi":
-            out.append(_fastapi_entry(project, route, fn))
+            out.extend(_fastapi_entry(project, route, fn))
         elif framework == "django":
             out.append(_django_entry(project, route, fn, class_view))
         else:
