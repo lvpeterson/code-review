@@ -21,6 +21,7 @@ from core.paths import join_path_segments
 from checks.py import auth as pyauth
 from checks.py import guards
 from checks.py.callgraph import class_bases, find_method
+from checks.py.entry import handler_ref
 from checks.py.owner import append_project_level
 from checks.py.project import Symbol, get_project
 from checks.py.surface import HTTP_METHODS, return_kind
@@ -668,7 +669,9 @@ def _route_for(project, reg, mod, *, path, methods, sym, name, line, owner_key, 
         route.explicit_access = "PermitAll"
     infos[id(route)] = info
     if sym is not None:
-        meta["handler"] = f"{sym.module}:{sym.qualname}"
+        ref = handler_ref(project, sym)
+        if ref is not None:
+            meta["handler"] = ref
         hmod = project.module(sym.module) or mod
         start, end = source_range(sym.node)
         body = "\n".join(hmod.pf.text.split("\n")[start - 1:end])

@@ -20,6 +20,7 @@ from checks import config as config_checks
 from checks import idor as idor_checks
 from checks.py import auth as pyauth
 from checks.py.callgraph import class_bases, find_method
+from checks.py.entry import handler_ref
 from checks.py.project import PyProject, Symbol, get_project
 from checks.py.surface import return_kind
 from core.base import BaseFrameworkAnalyzer
@@ -438,7 +439,9 @@ class _Walker:
             meta["unreached"] = True
         if sym is not None:
             meta["view"] = f"{sym.module}.{sym.qualname}"
-            meta["handler"] = f"{sym.module}:{sym.qualname}"
+            ref = handler_ref(self.project, sym)
+            if ref is not None:
+                meta["handler"] = ref
             hmod = self.project.module(sym.module) or mod
             start, end = source_range(sym.node)
             body = "\n".join(hmod.pf.text.split("\n")[start - 1:end])

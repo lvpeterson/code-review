@@ -41,3 +41,78 @@ def test_unresolved_handler_has_no_link(tmp_path):
     rs, p = _routes(FlaskAnalyzer, tmp_path, {"requirements.txt": "flask\n", "app.py":
         "from flask import Flask\nfrom ext import view\napp = Flask(__name__)\napp.add_url_rule('/e', 'e', view)\n"})
     assert "handler" not in rs[0].meta and handler_symbol(p, rs[0]) is None
+
+
+def _q(cls, tmp_path, files, path=None):
+    rs, p = _routes(cls, tmp_path, files)
+    r = rs[0] if path is None else next(x for x in rs if x.path == path)
+    return r, p, [s.qualname for s in handler_functions(p, r)]
+
+
+def test_flask_view_dispatch_request_only(tmp_path):
+    r, p, q = _q(FlaskAnalyzer, tmp_path, {"requirements.txt": "flask\n", "app.py":
+        "from flask import Flask\nfrom flask.views import View\napp = Flask(__name__)\n"
+        "class V(View):\n    def dispatch_request(self): pass\n"
+        "app.add_url_rule('/v', view_func=V.as_view('v'))\n"})
+    assert q == ["V.dispatch_request"]
+
+
+def test_flask_nested_handler(tmp_path):
+    r, p, q = _q(FlaskAnalyzer, tmp_path, {"requirements.txt": "flask\n", "app.py":
+        "from flask import Flask\ndef index(): pass\n"
+        "def create_app():\n    app = Flask(__name__)\n    @app.route('/n')\n    def index(): pass\n    return app\n"})
+    assert r.meta["handler"] == "app:create_app.<locals>.index"
+    sym = handler_symbol(p, r)
+    assert sym.qualname == "create_app.<locals>.index" and sym.node.lineno == 6
+    assert q == ["create_app.<locals>.index"]
+
+
+def _drf(views):
+    return {"manage.py": "", "proj/__init__.py": "", "proj/settings.py": "ROOT_URLCONF = 'proj.urls'\n",
+            "proj/urls.py": "from django.urls import path, include\n" + views[0],
+            "app/__init__.py": "", "app/views.py": views[1]}
+
+
+def test_drf_generic_view_hooks(tmp_path):
+    r, p, q = _q(DjangoAnalyzer, tmp_path, _drf((
+        "from app.views import L\nurlpatterns = [path('l/', L.as_view())]\n",
+        "from rest_framework import generics\nclass L(generics.ListAPIView):\n"
+        "    def get_queryset(self): return []\n")))
+    assert "L.get_queryset" in q
+
+
+def test_viewset_perform_create(tmp_path):
+    files = _drf((
+        "from rest_framework.routers import DefaultRouter\nfrom app.views import UVS\n"
+        "r = DefaultRouter()\nr.register('u', UVS)\nurlpatterns = [path('', include(r.urls))]\n",
+        "from rest_framework import viewsets\nclass UVS(viewsets.ModelViewSet):\n"
+        "    def perform_create(self, serializer): pass\n"))
+    rs, p = _routes(DjangoAnalyzer, tmp_path, files)
+    assert all("UVS.perform_create" in [s.qualname for s in handler_functions(p, r)] for r in rs)
+
+
+def test_viewset_as_view_mapping(tmp_path):
+    r, p, q = _q(DjangoAnalyzer, tmp_path, _drf((
+        "from app.views import VS\nurlpatterns = [path('x/', VS.as_view({'get': 'custom'}))]\n",
+        "from rest_framework import viewsets\nclass VS(viewsets.ViewSet):\n    def custom(self, request): pass\n")))
+    assert "VS.custom" in q
+
+
+def test_django_view_unresolved_base(tmp_path):
+    r, p, q = _q(DjangoAnalyzer, tmp_path, _drf((
+        "from app.views import V\nurlpatterns = [path('v/', V.as_view())]\n",
+        "from ext import Base\nclass V(Base):\n    def get(self, request): pass\n    def post(self, request): pass\n")))
+    assert q == ["V.get", "V.post"]
+
+
+def test_fastapi_handler_functions(tmp_path):
+    rs, p = _routes(FastAPIAnalyzer, tmp_path, {"requirements.txt": "fastapi\n", "main.py":
+        "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/i')\ndef item(): pass\n"})
+    assert [s.qualname for s in handler_functions(p, rs[0])] == ["item"]
+
+
+def test_fastapi_nested_handler(tmp_path):
+    rs, p = _routes(FastAPIAnalyzer, tmp_path, {"requirements.txt": "fastapi\n", "main.py":
+        "from fastapi import FastAPI\ndef make():\n    app = FastAPI()\n    @app.get('/i')\n    def item(): pass\n    return app\n"})
+    assert rs[0].meta["handler"] == "main:make.<locals>.item"
+    assert [s.qualname for s in handler_functions(p, rs[0])] == ["make.<locals>.item"]

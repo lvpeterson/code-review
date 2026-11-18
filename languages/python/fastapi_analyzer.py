@@ -21,6 +21,7 @@ from checks import idor as idor_checks
 from checks.py import auth as pyauth
 from checks.py import guards as pyguards
 from checks.py.callgraph import find_method
+from checks.py.entry import handler_ref
 from checks.py.owner import append_project_level
 from checks.py.project import Symbol, get_project
 from checks.py.surface import return_kind
@@ -858,7 +859,9 @@ def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
             if p.public:
                 route.explicit_access = "PermitAll"
             if p.sym is not None:
-                meta["handler"] = f"{p.sym.module}:{p.sym.qualname}"
+                ref = handler_ref(project, p.sym)
+                if ref is not None:
+                    meta["handler"] = ref
                 hmod = project.module(p.sym.module) or p.mod
                 route.source_start_line, route.source_end_line = source_range(p.sym.node)
                 if hmod is not p.mod:
