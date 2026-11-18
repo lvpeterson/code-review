@@ -307,3 +307,25 @@ def test_partial_route_still_records_ignored_and_emits_008(tmp_path):
     a = rs["bad"].meta["auth"]
     assert a["state"] == "unknown" and a["ignored"] is True
     assert any(f.check_id == "JAVA-AUTHZ-008" for f in fs)
+
+
+def test_same_line_overloads_are_not_pinned(tmp_path):
+    ctl = ('package com.x; @RestController class C {\n'
+           '  @PreAuthorize("hasRole(\'A\')") @GetMapping("/a") public String get(Long id) { return ""; } @GetMapping("/b") public String get(String n) { return ""; } }')
+    write_tree(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": ENABLE})
+    m = fresh_model(tmp_path)
+    routes = routes_spring.discover(m)
+    rules_auth.check(m, routes)
+    assert {r.meta["auth"]["state"] for r in routes} == {"unknown"}
+
+
+def test_line_fallback_requires_handler_name(tmp_path):
+    from checks.javaengine import auth
+    ctl = ('package com.x; @RestController class C {\n'
+           '  @PreAuthorize("hasRole(\'A\')") @GetMapping("/a") public String other() { return ""; } }')
+    write_tree(tmp_path, {"src/main/java/com/x/C.java": ctl})
+    m = fresh_model(tmp_path)
+    route = routes_spring.discover(m)[0]
+    route.meta.pop("handler", None)
+    route.handler_name = "unrelated"
+    assert auth._locate(m, route) is None

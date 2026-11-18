@@ -1,11 +1,11 @@
 """Auth findings: JAVA-AUTHZ-001 (route without effective auth), JAVA-AUTHZ-003 (method
-security annotation that is not enabled), JAVA-AUTHZ-008 (route excluded from Spring Security).
+security annotation that is not enabled), JAVA-AUTHZ-008 (route excluded from Spring Security), JAVA-AUTHZ-005 (proxy self-invocation).
 """
 from __future__ import annotations
 
 from checks.javaengine import auth, security_spring
 from checks.javaengine.findings import java_finding
-from checks.javaengine.ir import iter_types
+from checks.javaengine.ir import iter_methods, iter_types
 
 _MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 _GROUPS = (
@@ -22,6 +22,7 @@ def check(model, routes) -> list:
         v = auth.resolve(model, sec, route)
         out.extend(_route_findings(route, v))
     out.extend(_method_security_findings(model, sec))
+    out.extend(check_self_invocation(model))
     return out
 
 
@@ -95,4 +96,60 @@ def _method_security_findings(model, sec) -> list:
             f"{listed} is used but its enabling flag is off, so the annotation is silently not "
             f"enforced. Add {enable}.",
             file, line))
+    return out
+
+
+_PROXY_AUTH = {"PreAuthorize", "PostAuthorize", "Secured", "RolesAllowed"}
+_PROXY_OTHER = {"Transactional", "Cacheable", "Async", "Retryable"}
+
+
+def _calls(node):
+    """Calls in a method's own body; a lambda body belongs to its synthetic method."""
+    todo = [node]
+    while todo:
+        n = todo.pop()
+        if isinstance(n, list):
+            todo.extend(n)
+        elif isinstance(n, dict):
+            if n.get("k") == "lambda":
+                continue
+            if n.get("k") == "call":
+                yield n
+            todo.extend(v for key, v in n.items() if key != "anon" and isinstance(v, (dict, list)))
+
+
+def check_self_invocation(model) -> list:
+    """JAVA-AUTHZ-005: a bare or `this.` call to a method of the same class (or an inherited
+    one) that relies on a Spring proxy; the call bypasses the proxy so the advice never runs."""
+    idx = model.index
+    out = []
+    for f in model.files:
+        for t in iter_types(f):
+            if t.kind == "annotation":
+                continue
+            chain = [t] + list(idx.supertypes(t))
+            for m in iter_methods(t):
+                for call in _calls(m.body or []):
+                    obj = call.get("obj")
+                    if obj is not None and not (isinstance(obj, dict) and obj.get("k") == "this"):
+                        continue  # through a reference: an injected self reference is proxied
+                    found: set[str] = set()
+                    for owner, target in idx.resolve_call(f, t, m, call):
+                        if not any(owner is c for c in chain) or "static" in target.modifiers:
+                            continue
+                        of = idx.file_of(owner) or f
+                        for a in target.annotations:
+                            found |= {n.rsplit(".", 1)[-1] for n in idx.annotation_names(a, of)}
+                    auth_hit = sorted(found & _PROXY_AUTH)
+                    hit = auth_hit or sorted(found & _PROXY_OTHER)
+                    if not hit:
+                        continue
+                    listed = ", ".join(f"@{n}" for n in hit)
+                    out.append(java_finding(
+                        "JAVA-AUTHZ-005", "high" if auth_hit else "medium",
+                        "Proxy self-invocation bypasses method advice",
+                        f"{t.name}.{m.name} calls {call['name']}() on the same instance; {listed} on "
+                        f"the target is applied by a Spring proxy, which a direct call bypasses, so "
+                        f"it does not run. Call through an injected bean or move the method.",
+                        f.path, call.get("line") or m.line))
     return out

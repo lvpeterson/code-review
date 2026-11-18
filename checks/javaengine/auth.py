@@ -145,14 +145,15 @@ def _locate(model, route):
     entry = _types(model).get(qualified) if qualified else None
     if entry is not None:
         t, f = entry
-        own = next((m for m in t.methods if m.name == name and m.line == route.line
-                    and (arity is None or len(m.params) == arity)), None)
-        return t, f, own
+        hits = [m for m in t.methods if m.name == name and m.line == route.line
+                and (arity is None or len(m.params) == arity)]
+        return t, f, hits[0] if len(hits) == 1 else None  # same-line overloads: unpinned
     f = model.file(route.file)
     if f is not None:
         for t in iter_types(f):
             for m in t.methods:
-                if m.line == route.line and not m.is_constructor:
+                if (m.line == route.line and m.name == route.handler_name
+                        and not m.is_constructor):
                     return t, f, m
     return None
 
