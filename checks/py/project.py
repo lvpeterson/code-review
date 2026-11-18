@@ -8,6 +8,7 @@ names resolve to None; nothing here raises on odd input.
 from __future__ import annotations
 
 import ast
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator, Optional
@@ -37,39 +38,6 @@ class Symbol:
     qualname: str
     kind: str  # "function" | "class" | "method" | "assign"
     node: ast.AST = field(compare=False, hash=False)
-
-
-_STDLIB_FALLBACK = frozenset((
-    "abc argparse array ast asyncio base64 binascii builtins bz2 calendar cgi cmd code codecs collections "
-    "configparser contextlib copy csv ctypes dataclasses datetime decimal difflib dis email enum errno "
-    "fcntl fnmatch functools gc getpass glob gzip hashlib heapq hmac html http imaplib imp importlib inspect "
-    "io ipaddress itertools json keyword linecache locale logging lzma marshal math mimetypes multiprocessing "
-    "numbers operator os pathlib pdb pickle pkgutil platform plistlib poplib posixpath pprint profile pty "
-    "queue random re readline reprlib resource runpy sched secrets select selectors shelve shlex shutil "
-    "signal site smtplib socket socketserver sqlite3 ssl stat string struct subprocess sys sysconfig "
-    "tarfile tempfile textwrap threading time timeit token tokenize trace traceback types typing "
-    "unicodedata unittest urllib uuid venv warnings weakref webbrowser xml xmlrpc zipfile zlib").split())
-_EXTRA_RESERVED = frozenset(("requests httpx urllib3 aiohttp yaml jsonpickle dill lxml jinja2 flask django "
-                             "starlette fastapi pymongo motor ldap ldap3 sqlalchemy PIL numpy torch boto3 "
-                             "markupsafe werkzeug bleach cPickle").split())
-_RESERVED: Optional[frozenset] = None
-
-
-def _reserved_tops() -> frozenset:
-    """Top-level names an import never resolves to a project file: the standard library and the
-    libraries the sink/source tables match by name (a same-named project file must not hide sinks)."""
-    global _RESERVED
-    if _RESERVED is None:
-        import sys
-        from checks.py import taint_tables as T
-        names = set(getattr(sys, "stdlib_module_names", ())) | _STDLIB_FALLBACK | _EXTRA_RESERVED
-        for n, _spec, _cond in T._ROWS:
-            if "." in n and not n.startswith("*"):
-                names.add(n.split(".")[0])
-        for n in T.GLOBAL_SOURCES:
-            names.add(n.split(".")[0])
-        _RESERVED = frozenset(names)
-    return _RESERVED
 
 
 def _is_venv_dir(d: Path) -> bool:
@@ -212,8 +180,8 @@ class PyProject:
         """Module `name` as imported from `importer`: its Lambda root first, then the project's
         normal resolution, then a module or package in the importer's own directory (what Python
         finds for a script run from that directory)."""
-        if name.split(".")[0] in _reserved_tops():
-            return None
+        if name.split(".")[0] in sys.builtin_module_names:
+            return None  # builtin/frozen modules are never project files
         local = self._local.get(importer.name)
         if local:
             got = local.get(name)

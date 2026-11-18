@@ -476,6 +476,22 @@ def match_sinks(qualified: str, call: ast.Call, module_imports: frozenset = froz
     return out
 
 
+def match_sinks_exact(qualified: str, call: ast.Call, module_imports: frozenset = frozenset()) -> list:
+    """Sink rows keyed by an exact or prefix qualified name only (no `*.attr` wildcard rows): used for a
+    call that resolved to a project symbol, where a same-named project file must not hide a library sink."""
+    if not qualified or "." not in qualified:
+        return []
+    rows = _EXACT.get(qualified)
+    if not rows:
+        rows = next((lst for prefix, lst in _PREFIX if qualified.startswith(prefix)), [])
+    out: list = []
+    for spec, cond in rows:
+        s = cond(spec, qualified, call, module_imports) if cond else spec
+        if s is not None:
+            out.append(s)
+    return out
+
+
 def match_sink(qualified: str, call: ast.Call, module_imports: frozenset = frozenset()) -> Optional[SinkSpec]:
     """First applicable sink row, or None. Use `match_sinks` when a call can be two kinds."""
     found = match_sinks(qualified, call, module_imports)

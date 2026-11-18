@@ -986,6 +986,9 @@ class _Solver:
             if q in _NON_PROPAGATING:
                 return NO_TAINT
 
+        if callee is not None:
+            # A project symbol shadowing a library name must not hide the library sink.
+            self._check_sinks(node, q, pos, kws, recv, exact=True)
         ctor = callee is not None and callee.kind == "class"
         if ctor:
             init = find_method(self.project, callee, "__init__")
@@ -1318,10 +1321,11 @@ class _Solver:
             for v, t in ctx.items():
                 prev.ctx[v] = prev.ctx.get(v, NO_TAINT) | t
 
-    def _check_sinks(self, node, q, pos, kws, recv=NO_TAINT) -> None:
+    def _check_sinks(self, node, q, pos, kws, recv=NO_TAINT, exact=False) -> None:
         if not self.collecting:
             return
-        for spec in T.match_sinks(q, node, self.module_imports):
+        matcher = T.match_sinks_exact if exact else T.match_sinks
+        for spec in matcher(q, node, self.module_imports):
             trig = self._triggers(node, spec, pos, kws, recv)
             raw = frozenset().union(*[t for _, t in trig]) if trig else NO_TAINT
             eff = effective_labels(raw, spec.kind)

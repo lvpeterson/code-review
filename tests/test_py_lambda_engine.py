@@ -256,3 +256,30 @@ def test_django_star_import_bare_and_relative(tmp_path):
         m = p.module(mod)
         st = next(n for n in m.pf.tree.body if hasattr(n, "names"))
         assert p.module_for_import(m.name, _abs_import(m, st)).name == want
+
+
+def test_project_packages_named_like_stdlib_resolve(tmp_path):
+    from pytaint import run
+    for app in ("calendar", "email"):
+        d = tmp_path / app
+        fs = run(d, {"requirements.txt": "django\n", "proj/__init__.py": "",
+                     "proj/settings.py": f"INSTALLED_APPS=['{app}']\nROOT_URLCONF='proj.urls'\n",
+                     "proj/urls.py": f"from django.urls import path, include\nurlpatterns=[path('c/', include('{app}.urls'))]\n",
+                     f"{app}/__init__.py": "",
+                     f"{app}/urls.py": f"from django.urls import path\nfrom {app} import views\nurlpatterns=[path('x/', views.x)]\n",
+                     f"{app}/views.py": "import os\nfrom django.http import HttpResponse\ndef x(request):\n"
+                                        "    os.system(request.GET['c'])\n    return HttpResponse('')\n"}, "django")
+        assert any(f.check_id == "CMD-001" and f.severity == "high" for f in fs), app
+    fs = run(tmp_path / "fl", {"requirements.txt": "flask\n", "calendar/__init__.py": "",
+                               "calendar/helpers.py": "import os\ndef go(c):\n    os.system(c)\n",
+                               "app.py": "from flask import Flask, request\nfrom calendar.helpers import go\n"
+                                         "app = Flask(__name__)\n@app.route('/x')\ndef x():\n    go(request.args['c'])\n    return ''\n"},
+             "flask")
+    assert any(f.check_id == "CMD-001" and f.severity == "high" for f in fs)
+
+
+def test_builtin_modules_never_resolve_to_project_files(tmp_path):
+    from checks.py.project import get_project
+    clear_project_cache()
+    make_tree(tmp_path, {"sys.py": "x = 1\n", "app.py": "import sys\n"})
+    assert get_project(tmp_path).module_for_import("app", "sys") is None
