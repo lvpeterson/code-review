@@ -239,6 +239,21 @@ def _walk(root: Path) -> list[str]:
     return found
 
 
+_RESOURCES = re.compile(r"(?:^|/)src/[^/]+/resources(?:/|$)")
+
+
+def _fixture_dir(dir_rel: str, mod_dirs: dict[str, str | None]) -> bool:
+    """True for dirs under a test root or a resources dir: their build files are
+    fixtures, not modules."""
+    padded = f"/{dir_rel}/"
+    if any(f"/{r}/" in padded for r in _TEST_ROOTS) or _RESOURCES.search(dir_rel):
+        return True
+    owner = max((d for d in mod_dirs if d == "" or dir_rel.startswith(d + "/")),
+                key=len, default="")
+    rest = dir_rel[len(owner) + 1:] if owner else dir_rel
+    return rest.split("/", 1)[0] in _TEST_DIR_NAMES
+
+
 def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], list[str]]:
     mod_dirs: dict[str, str | None] = {"": None}  # dir -> pom.xml path
     poms: dict[str, ET.Element] = {}
@@ -261,9 +276,12 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 sub = posixpath.dirname(sub)
             sub_dir = _rel_join(dir_rel, sub)
             if sub_dir is None:
+                notes.append(f"{pom_rel}: module '{sub}' could not be resolved "
+                             "(outside the scan root)")
                 continue
             if not (root / sub_dir).is_dir():
-                notes.append(f"{pom_rel}: module '{sub}' directory not found")
+                notes.append(f"{pom_rel}: module '{sub}' could not be resolved "
+                             "(directory not found)")
                 continue
             add_maven(sub_dir)
 
@@ -285,9 +303,11 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         if name not in ("pom.xml", *_GRADLE_BUILD_NAMES) or "/" not in rel and name != rel:
             continue
         dir_rel = posixpath.dirname(rel)
-        if dir_rel in mod_dirs or dir_rel in seen:
+        if dir_rel in seen or (name != "pom.xml" and dir_rel in mod_dirs):
             continue
         if any(part in _BUILD_OUT for part in dir_rel.split("/")):
+            continue
+        if _fixture_dir(dir_rel, mod_dirs):
             continue
         if name == "pom.xml":
             add_maven(dir_rel)
@@ -300,24 +320,22 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         deps: list[tuple[str, str, str | None]] = []
         roots: list[str] = []
         prefix = f"{dir_rel}/" if dir_rel else ""
-        if build_file is not None:
-            if dir_rel in poms:
-                deps = _pom_dependencies(poms[dir_rel])
-                extra = _pom_source_dir(poms[dir_rel])
-                extra_rel = _rel_join(dir_rel, extra) if extra else None
-                if extra_rel:
-                    roots.append(extra_rel)
-        else:
-            for cand in _GRADLE_BUILD_NAMES:
-                if prefix + cand in all_files:
-                    build_file = prefix + cand
-                    text = _strip_gradle_comments(read_text_safe(root / build_file))
-                    deps = _gradle_dependencies(text)
-                    aliases = _catalog_aliases(text)
-                    if aliases:
-                        notes.append(f"{build_file}: version-catalog dependencies not "
-                                     f"resolved ({', '.join(aliases)})")
-                    break
+        if dir_rel in poms:
+            deps = _pom_dependencies(poms[dir_rel])
+            extra = _pom_source_dir(poms[dir_rel])
+            extra_rel = _rel_join(dir_rel, extra) if extra else None
+            if extra_rel:
+                roots.append(extra_rel)
+        for cand in _GRADLE_BUILD_NAMES:
+            if prefix + cand in all_files:
+                build_file = build_file or prefix + cand
+                text = _strip_gradle_comments(read_text_safe(root / (prefix + cand)))
+                deps = deps + _gradle_dependencies(text)
+                aliases = _catalog_aliases(text)
+                if aliases:
+                    notes.append(f"{prefix + cand}: version-catalog dependencies not "
+                                 f"resolved ({', '.join(aliases)})")
+                break
         main = f"{prefix}src/main/java"
         if (root / main).is_dir():
             roots.insert(0, main)

@@ -141,7 +141,7 @@ def test_unresolved_modules_and_catalog_aliases_noted(tmp_path):
     })
     m = fresh_model(tmp_path)
     assert "svc" in [x.name for x in m.modules]
-    assert "pom.xml: module 'gone' directory not found" in m.notes
+    assert "pom.xml: module 'gone' could not be resolved (directory not found)" in m.notes
     assert "settings.gradle: included module 'missing' directory not found" in m.notes
     assert any(n.startswith("app/build.gradle.kts: version-catalog") and "libs.spring.web" in n
                and "plugins" not in n for n in m.notes)
@@ -154,3 +154,33 @@ def test_has_artifact_is_exact_while_has_dependency_is_substring(tmp_path):
     assert m.has_dependency("spring-boot-starter-web")
     assert not m.has_artifact("spring-boot-starter-web")
     assert m.has_artifact("spring-boot-starter-webflux")
+
+def test_fixture_build_files_are_not_modules(tmp_path):
+    dep = ('<project><dependencies><dependency><groupId>g</groupId>'
+           '<artifactId>spring-boot-starter-security</artifactId></dependency></dependencies></project>')
+    write_tree(tmp_path, {
+        "pom.xml": "<project/>",
+        "src/test/resources/fixtures/pom.xml": dep,
+        "src/main/resources/sample/build.gradle": "dependencies { implementation 'g:spring-boot-starter-security:1' }",
+        "tests/data/pom.xml": dep,
+        "app/src/it/x/pom.xml": dep,
+        "app/pom.xml": "<project/>",
+        "app/test/y/pom.xml": dep,
+    })
+    m = fresh_model(tmp_path)
+    assert not m.has_artifact("spring-boot-starter-security")
+    assert sorted(x.name for x in m.modules) == ["", "app"]
+
+def test_pom_and_gradle_in_same_dir_merge_dependencies(tmp_path):
+    write_tree(tmp_path, {
+        "svc/pom.xml": ('<project><dependencies><dependency><groupId>g</groupId>'
+                        '<artifactId>from-pom</artifactId></dependency></dependencies></project>'),
+        "svc/build.gradle": "dependencies { implementation 'g:from-gradle:1' }",
+    })
+    m = fresh_model(tmp_path)
+    assert m.has_artifact("from-pom") and m.has_artifact("from-gradle")
+
+def test_module_path_escaping_root_is_noted(tmp_path):
+    write_tree(tmp_path, {"pom.xml": "<project><modules><module>../x</module></modules></project>"})
+    m = fresh_model(tmp_path)
+    assert any("module '../x' could not be resolved" in n for n in m.notes)
