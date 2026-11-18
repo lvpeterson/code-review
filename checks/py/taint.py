@@ -20,16 +20,21 @@ Design rules:
   Type sanitizers (`int`, `float`, ...) return `NO_TAINT`.
 - Resolved callees are handed to `summary_of`. `None` means "no summary"
   (budget cut-off, recursion): conservative union plus a call-site sink check.
-  A non-None summary goes through `_apply_summary`, the hook Task 4 fills in.
+  A non-None summary is applied by `_Solver._apply_summary` (see summaries.py):
+  argument taint maps to the return value, the callee's parameter sinks are
+  reported at the callee's sink node with the caller's labels, and parameter
+  mutations (`l.append(v)`, `self.x = p`) are replayed on the caller's arguments.
 """
 from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 from checks.py import taint_tables as T
-from checks.py.callgraph import _self_names, call_name, resolve_call
+from checks.py.callgraph import (
+    _self_names, call_name, class_bases, enclosing_class, find_method, resolve_call,
+)
 from checks.py.project import PyProject, Symbol
 from checks.py.taint_tables import SinkSpec
 
@@ -60,6 +65,7 @@ class FunctionResult:
     returns: frozenset = NO_TAINT
     self_stores: dict = field(default_factory=dict)
     unresolved_calls: int = 0
+    mutated: dict = field(default_factory=dict)  # name -> taint added in place (not by rebinding)
 
 
 # --- sanitized labels --------------------------------------------------------
@@ -125,20 +131,199 @@ _PROPAGATING_NAMES = frozenset({
 })
 
 
-def _hook_summary(summary, callee, call, recv, pos, kws) -> frozenset:
-    """Task 4 hook: apply a callee `Summary` (argument taint to return value; the
-    callee's parameter sinks are reported at the callee's sink node with the
-    caller's labels). Until then a summary is treated like no summary: the union
-    of every input, which is never cleaner than the truth."""
-    out = set(recv)
-    for _, t in pos:
-        out |= t
-    for _, t in kws:
-        out |= t
-    return frozenset(out)
+# --- parameter layout and instance types --------------------------------------
+
+class Layout(NamedTuple):
+    pos: list       # positional parameter names (self/cls of a method excluded)
+    kwonly: list
+    vararg: Optional[str]
+    kwarg: Optional[str]
 
 
-_apply_summary = _hook_summary
+def _decorator_leaves(defn) -> set:
+    out: set = set()
+    for d in getattr(defn, "decorator_list", []):
+        n = d.func if isinstance(d, ast.Call) else d
+        name = _dotted(n)
+        if name:
+            out.add(name.rpartition(".")[2])
+    return out
+
+
+def is_static(sym: Symbol) -> bool:
+    return "staticmethod" in _decorator_leaves(sym.node)
+
+
+def param_layout(sym: Symbol) -> Layout:
+    node = sym.node
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return Layout([], [], None, None)
+    a = node.args
+    pos = [p.arg for p in a.posonlyargs + a.args]
+    if sym.kind == "method" and pos and not is_static(sym):
+        pos = pos[1:]
+    return Layout(pos, [p.arg for p in a.kwonlyargs],
+                  a.vararg.arg if a.vararg else None, a.kwarg.arg if a.kwarg else None)
+
+
+def layout_keys(lay: Layout) -> list:
+    """(parameter name, summary key) for every parameter."""
+    out = [(n, f"p{i}") for i, n in enumerate(lay.pos)]
+    out += [(n, f"kw:{n}") for n in lay.kwonly]
+    if lay.vararg:
+        out.append((lay.vararg, "va"))
+    if lay.kwarg:
+        out.append((lay.kwarg, "kw:**"))
+    return out
+
+
+def _resolve_class(project: PyProject, module: str, node) -> Optional[Symbol]:
+    d = _dotted(node) if node is not None else ""
+    if not d:
+        return None
+    s = project.resolve(module, d)
+    return s if s is not None and s.kind == "class" else None
+
+
+def _ann_class(project: PyProject, module: str, ann, depth: int = 0) -> Optional[Symbol]:
+    """The project class an annotation names (Optional/Union/Annotated unwrapped)."""
+    if ann is None or depth > 4:
+        return None
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        try:
+            return _ann_class(project, module, ast.parse(ann.value, mode="eval").body, depth + 1)
+        except SyntaxError:
+            return None
+    if isinstance(ann, ast.Subscript):
+        base = _dotted(ann.value).rpartition(".")[2]
+        if base in ("Annotated", "Optional", "Union", "Type", "type"):
+            elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+            for e in (elts[:1] if base == "Annotated" else elts):
+                c = _ann_class(project, module, e, depth + 1)
+                if c is not None:
+                    return c
+        return None
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        return _ann_class(project, module, ann.left, depth + 1) or _ann_class(project, module, ann.right, depth + 1)
+    return _resolve_class(project, module, ann)
+
+
+def _depends_class(project: PyProject, module: str, default, ann_cls) -> Optional[Symbol]:
+    """`Depends(Svc)` / `Depends(get_svc)` (return annotation) / `Depends()` (the annotation)."""
+    if not isinstance(default, ast.Call) or _dotted(default.func).rpartition(".")[2] not in ("Depends", "Security"):
+        return None
+    if not default.args:
+        return ann_cls
+    c = _resolve_class(project, module, default.args[0])
+    if c is not None:
+        return c
+    d = _dotted(default.args[0])
+    f = project.resolve(module, d) if d else None
+    if f is not None and f.kind in ("function", "method"):
+        return _ann_class(project, f.module, getattr(f.node, "returns", None))
+    return None
+
+
+def _local_types(project: PyProject, module: str, fn) -> dict:
+    """name -> candidate project classes for names holding instances in `fn`
+    (annotated or Depends() parameters, `x = Cls(...)`, `with Cls() as x`)."""
+    out: dict = {}
+
+    def add(name: str, cls: Optional[Symbol]) -> None:
+        if cls is not None and cls not in out.setdefault(name, []):
+            out[name].append(cls)
+
+    if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return out
+    a = fn.args
+    pos = a.posonlyargs + a.args
+    defaults = [None] * (len(pos) - len(a.defaults)) + list(a.defaults)
+    for p, d in list(zip(pos, defaults)) + list(zip(a.kwonlyargs, a.kw_defaults)):
+        ac = _ann_class(project, module, p.annotation)
+        add(p.arg, _depends_class(project, module, d, ac) or ac)
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Assign):
+            c = _resolve_class(project, module, n.value.func) if isinstance(n.value, ast.Call) else None
+            for t in n.targets:
+                if isinstance(t, ast.Name):
+                    add(t.id, c)
+        elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+            c = _ann_class(project, module, n.annotation)
+            if c is None and isinstance(n.value, ast.Call):
+                c = _resolve_class(project, module, n.value.func)
+            add(n.target.id, c)
+        elif isinstance(n, (ast.With, ast.AsyncWith)):
+            for it in n.items:
+                if isinstance(it.optional_vars, ast.Name) and isinstance(it.context_expr, ast.Call):
+                    add(it.optional_vars.id, _resolve_class(project, module, it.context_expr.func))
+    return out
+
+
+def class_methods(project: PyProject, cls: Symbol) -> list:
+    pre = cls.qualname + "."
+    return [s for q, s in project.symbols(cls.module).items()
+            if s.kind == "method" and q.startswith(pre) and "." not in q[len(pre):]]
+
+
+def _class_attr_types(project: PyProject, cls: Symbol) -> dict:
+    """attr -> candidate classes for `self.attr` (assigned `Cls(...)`, an annotated
+    parameter, or declared by a class-body annotation), over the class and its bases."""
+    cache = project.__dict__.setdefault("_taint_attr_types", {})
+    hit = cache.get(cls)
+    if hit is not None:
+        return hit
+    out: dict = {}
+    cache[cls] = out
+
+    def add(attr: str, c: Optional[Symbol]) -> None:
+        if c is not None and c not in out.setdefault(attr, []):
+            out[attr].append(c)
+
+    for c in [cls] + class_bases(project, cls):
+        if isinstance(c.node, ast.ClassDef):
+            for st in c.node.body:
+                if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                    ac = _ann_class(project, c.module, st.annotation)
+                    add(st.target.id, _depends_class(project, c.module, st.value, ac) or ac)
+        for m in class_methods(project, c):
+            fn = m.node
+            args = fn.args.posonlyargs + fn.args.args
+            if not args:
+                continue
+            me = args[0].arg
+            types = _local_types(project, c.module, fn)
+            for n in ast.walk(fn):
+                tgt = val = ann = None
+                if isinstance(n, ast.Assign) and len(n.targets) == 1:
+                    tgt, val = n.targets[0], n.value
+                elif isinstance(n, ast.AnnAssign):
+                    tgt, val, ann = n.target, n.value, n.annotation
+                if not (isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == me):
+                    continue
+                found = _ann_class(project, c.module, ann) if ann is not None else None
+                if found is None and isinstance(val, ast.Call):
+                    found = _resolve_class(project, c.module, val.func)
+                if found is not None:
+                    add(tgt.attr, found)
+                elif isinstance(val, ast.Name):
+                    for k in types.get(val.id, []):
+                        add(tgt.attr, k)
+    return out
+
+
+def _module_instance(project: PyProject, module: str, dotted: str) -> list:
+    """`svc = Svc()` at module level, reached by name or `mod.svc`."""
+    sym = project.resolve(module, dotted)
+    if sym is None or sym.kind != "assign":
+        return []
+    n = sym.node
+    value = n.value if isinstance(n, (ast.Assign, ast.AnnAssign)) else None
+    c = None
+    if isinstance(n, ast.AnnAssign):
+        c = _ann_class(project, sym.module, n.annotation)
+    if c is None and isinstance(value, ast.Call):
+        c = _resolve_class(project, sym.module, value.func)
+    return [c] if c is not None else []
 
 
 # --- constants ---------------------------------------------------------------
@@ -387,6 +572,7 @@ class _Solver:
         self.collecting = False
         self.hit_map: dict = {}
         self.unresolved_nodes: set = set()
+        self.mut_taint: dict = {}
         self.self_names = _self_names(sym)
         self.module_imports = _module_imports(project, sym.module)
         node = sym.node
@@ -408,12 +594,19 @@ class _Solver:
                         self.local_defs.setdefault(t.id, []).append(n.value)
         self.local_consts = (_local_consts(project, sym.module, self.fn)
                              if self.fn is not None else frozenset())
+        self.var_types = _local_types(project, sym.module, self.fn) if self.fn is not None else {}
+        self.enclosing = enclosing_class(project, sym)
         self.nonconst_names = frozenset(self.local_names) - self.local_consts
 
     # -- environment ------------------------------------------------------
 
+    def _note_mut(self, name: str, t: frozenset) -> None:
+        if t:
+            self.mut_taint[name] = self.mut_taint.get(name, NO_TAINT) | t
+
     def _add(self, name: str, t: frozenset) -> None:
         if t:
+            self._note_mut(name, t)
             cur = self.env.get(name, NO_TAINT)
             if not t <= cur:
                 self.env[name] = cur | t
@@ -688,9 +881,28 @@ class _Solver:
             if q in _NON_PROPAGATING:
                 return NO_TAINT
 
-        summary = self.summary_of(callee) if callee is not None else None
-        if summary is not None:
-            return _apply_summary(summary, callee, node, recv, prop_pos, prop_kws)
+        ctor = callee is not None and callee.kind == "class"
+        if ctor:
+            init = find_method(self.project, callee, "__init__")
+            targets = [init] if init is not None else []
+        elif callee is not None:
+            targets = [callee]
+        else:
+            targets = self._instance_methods(func)
+        applied: list = []
+        missing = False
+        for t in targets:
+            summary = self.summary_of(t)
+            if summary is None:
+                missing = True
+            else:
+                applied.append(self._apply_summary(summary, t, node, recv, prop_pos, prop_kws, ctor))
+        if ctor:
+            if missing or not targets:
+                self._check_sinks(node, q, pos, kws)
+            return spread  # the new object may hold any argument
+        if applied and not missing:
+            return frozenset().union(*applied)
 
         self._check_sinks(node, q, pos, kws)
         if callee is None and self.collecting:
@@ -698,7 +910,169 @@ class _Solver:
 
         if T.is_upstream_response_call(node) or T.match_upstream(node):
             return frozenset({Label("upstream", f"{q or _dotted(func) or 'call'}:{node.lineno}")})
-        return spread
+        return spread | frozenset().union(*applied) if applied else spread
+
+    # -- summaries --------------------------------------------------------
+
+    def _instance_classes(self, expr) -> list:
+        """Candidate project classes of the object `expr` evaluates to."""
+        project, module = self.project, self.sym.module
+        if isinstance(expr, ast.Call):
+            c = _resolve_class(project, module, expr.func)
+            return [c] if c is not None else []
+        if isinstance(expr, ast.Name):
+            if expr.id in self.local_names:
+                return list(self.var_types.get(expr.id, []))
+            return _module_instance(project, module, expr.id)
+        if isinstance(expr, ast.Attribute):
+            if isinstance(expr.value, ast.Name) and expr.value.id in self.self_names:
+                if self.enclosing is None:
+                    return []
+                return list(_class_attr_types(project, self.enclosing).get(expr.attr, []))
+            d = _dotted(expr)
+            if d and d.split(".")[0] not in self.local_names:
+                return _module_instance(project, module, d)
+        return []
+
+    def _instance_methods(self, func) -> list:
+        """Methods a call on an instance receiver may dispatch to (`svc.find(x)`)."""
+        if not isinstance(func, ast.Attribute):
+            return []
+        out: list = []
+        for c in self._instance_classes(func.value):
+            m = find_method(self.project, c, func.attr)
+            if m is not None and m not in out:
+                out.append(m)
+        return out
+
+    def _is_class_ref(self, expr) -> bool:
+        d = _dotted(expr)
+        if not d or d.split(".")[0] in self.local_names:
+            return False
+        return _resolve_class(self.project, self.sym.module, expr) is not None
+
+    def _taint_into(self, expr, t: frozenset) -> None:
+        """`expr` (an argument or receiver expression) now also holds `t`."""
+        if not t:
+            return
+        if isinstance(expr, ast.Starred):
+            expr = expr.value
+        if isinstance(expr, (ast.Name, ast.Attribute, ast.Subscript)):
+            self.bind(expr, t, True)
+
+    def _apply_summary(self, summary, callee, node, recv, pos, kws, ctor) -> frozenset:
+        """Apply a callee `Summary` at call `node`: report its parameter sinks with
+        the caller's labels, replay its parameter mutations, return the taint of
+        its result. `pos` / `kws` carry the (request-promoted) argument taint."""
+        func = node.func
+        lay = param_layout(callee)
+        args = list(node.args)
+        kw_exprs = [k.value for k in node.keywords]
+        pos = list(pos)
+        recv_expr = func.value if isinstance(func, ast.Attribute) else None
+        base_self = isinstance(func, ast.Attribute) and (
+            (isinstance(func.value, ast.Name) and func.value.id in self.self_names)
+            or (isinstance(func.value, ast.Call) and isinstance(func.value.func, ast.Name)
+                and func.value.func.id == "super"))
+        recv_t = NO_TAINT if ctor else recv
+        if (callee.kind == "method" and not ctor and not is_static(callee) and isinstance(func, ast.Attribute)
+                and not base_self and self._is_class_ref(func.value)):
+            # Class.method(obj, ...): the first argument is the receiver
+            if args:
+                recv_expr, recv_t = args[0], pos[0][1]
+                args, pos = args[1:], pos[1:]
+            else:
+                recv_expr, recv_t = None, NO_TAINT
+        first_star = next((i for i, (st, _) in enumerate(pos) if st), None)
+        names = set(lay.pos) | set(lay.kwonly)
+
+        def self_attr(attr: str) -> frozenset:
+            if base_self:
+                t = self.self_taint.get(attr, NO_TAINT) | self.self_stores.get(attr, NO_TAINT)
+                for n in self.self_names:
+                    t = t | self.env.get(n, NO_TAINT)
+                return t
+            return recv_t
+
+        def select(key: str):
+            """(taint, expressions) the caller supplies for summary key `key`."""
+            ts: list = []
+            es: list = []
+
+            def take_pos(i):
+                ts.append(pos[i][1])
+                es.append(args[i])
+
+            if key.startswith("p") and key[1:].isdigit():
+                i = int(key[1:])
+                if first_star is not None and i >= first_star:
+                    for j in range(first_star, len(pos)):
+                        take_pos(j)
+                elif i < len(pos):
+                    take_pos(i)
+                name = lay.pos[i] if i < len(lay.pos) else None
+                for (k, t), e in zip(kws, kw_exprs):
+                    if k is None or k == name:
+                        ts.append(t)
+                        es.append(e)
+            elif key == "va":
+                for j in range(len(pos)):
+                    if j >= len(lay.pos) or pos[j][0]:
+                        take_pos(j)
+            elif key == "kw:**":
+                for (k, t), e in zip(kws, kw_exprs):
+                    if k is None or k not in names:
+                        ts.append(t)
+                        es.append(e)
+            elif key.startswith("kw:"):
+                name = key[3:]
+                for (k, t), e in zip(kws, kw_exprs):
+                    if k is None or k == name:
+                        ts.append(t)
+                        es.append(e)
+            return frozenset().union(*ts) if ts else NO_TAINT, es
+
+        def taint_for(key: str) -> frozenset:
+            return self_attr(key[5:]) if key.startswith("self:") else select(key)[0]
+
+        if self.collecting:
+            for ps in summary.param_sinks:
+                eff = effective_labels(taint_for(ps.param), ps.hit.spec.kind)
+                if not eff:
+                    continue
+                h = ps.hit
+                key = (id(node), id(h.node), h.spec)
+                prev = self.hit_map.get(key)
+                if prev is None:
+                    self.hit_map[key] = SinkHit(h.spec, h.node, h.module, h.func, eff, h.constant)
+                else:
+                    prev.labels = prev.labels | eff
+                    prev.constant = prev.constant and h.constant
+
+        for src, dsts in summary.param_to_param.items():
+            t = taint_for(src)
+            if t:
+                for dk in dsts:
+                    for e in select(dk)[1]:
+                        self._taint_into(e, t)
+        if not ctor:
+            for src, attrs in summary.param_to_self.items():
+                t = taint_for(src)
+                if not t:
+                    continue
+                if base_self:
+                    for a in attrs:
+                        self.self_stores[a] = self.self_stores.get(a, NO_TAINT) | t
+                elif recv_expr is not None:
+                    self._taint_into(recv_expr, t)
+
+        out: set = set(summary.returns_sources)
+        for key in summary.param_to_return:
+            t = taint_for(key)
+            for kind in sorted(summary.param_return_sanitized.get(key, ())):
+                t = mark_sanitized(t, kind)
+            out |= t
+        return frozenset(out)
 
     def _count_unresolved(self, node, q) -> None:
         func = node.func
@@ -814,7 +1188,10 @@ class _Solver:
             self._alias_req(tg, st.value)
 
     def _st_AugAssign(self, st):
-        self.bind(st.target, self.ev(st.value) | self.ev(st.target))
+        v = self.ev(st.value)
+        if isinstance(st.target, ast.Name):
+            self._note_mut(st.target.id, v)  # `l += [v]` extends the caller's list in place
+        self.bind(st.target, v | self.ev(st.target))
 
     def _st_AnnAssign(self, st):
         if st.value is not None:
@@ -984,7 +1361,7 @@ class _Solver:
         self.env = dict(self.seed_env)
         self.run_once()
         return FunctionResult(list(self.hit_map.values()), self.returns, dict(self.self_stores),
-                              len(self.unresolved_nodes))
+                              len(self.unresolved_nodes), dict(self.mut_taint))
 
 
 def analyze_function(project: PyProject, sym: Symbol, seeds: dict,
