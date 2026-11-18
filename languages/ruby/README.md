@@ -110,6 +110,12 @@ option. `Warden::Manager` is not an authenticator (it only runs strategies and
 never denies by itself). A project-defined middleware does not decide a route
 (it is `unknown`).
 
+A route constraint object (`constraints Foo.new`, `constraints Foo do ... end`) whose `matches?` provably does not
+inspect identity (no session, cookies, warden, Authorization header, `current_*` / user / signed-in test, authenticator
+call, dynamic dispatch or unresolved receiver-less call, checked two calls deep) is ignored for authentication, since a
+constraint only narrows which requests match: the route follows its callbacks and the result carries a note. Anything
+else (identity referenced, class not in the project, partial or dynamic class, no matching `matches?`) stays `unknown`.
+
 Authorization evidence is recorded separately in `meta["auth"]["authorization"]`:
 Pundit `authorize` / `policy_scope` / `after_action :verify_authorized`,
 CanCanCan `authorize!` / `load_and_authorize_resource` / `check_authorization`,
@@ -172,7 +178,7 @@ the first Ruby result. The engine records gaps for, among others:
 - The Rails route DSL is evaluated statically; a route table generated at
   runtime is a gap, not a route.
 - Admin-tool mounts can be reported by both RB-AUTHZ-004 and RB-AUTHN-002.
-- On large real applications nearly all routes were `unknown` in acceptance testing: custom route constraint objects,
+- On large real applications nearly all routes were `unknown` in acceptance testing: custom route constraint objects that inspect identity or cannot be resolved,
   `define_method` / `alias_method` of common names anywhere in the project, `send` with a computed name in a shared
   concern, and callbacks that call framework-provided methods the engine does not model all leave routes `unknown`, and one
   unresolvable global callback makes every route that inherits it `unknown`. `protected` is only reported when it is fully

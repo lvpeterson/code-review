@@ -192,8 +192,14 @@ class _Walker:
             return [{"kind": "hash", "values": {k: self.cvalue(v, env) for k, v in e.kwargs.items()}}]
         if e.kind == "lambda" or (e.kind == "call" and e.name in ("lambda", "proc") and e.receiver is None and e.block):
             return [{"kind": "lambda", "file": file, "line": e.line, "body": e.block}]
-        return [{"kind": "lambda", "file": file, "line": e.line, "body": None,
-                 "ref": e.value if e.kind == "const" else (e.name or e.kind)}]
+        entry = {"kind": "lambda", "file": file, "line": e.line, "body": None,
+                 "ref": e.value if e.kind == "const" else (e.name or e.kind)}
+        if e.kind == "const" and isinstance(e.value, str):
+            entry["const"], entry["instance"] = e.value, False
+        elif (e.kind == "call" and e.name == "new" and e.receiver is not None and e.receiver.kind == "const"
+              and isinstance(e.receiver.value, str) and e.block is None):
+            entry["const"], entry["instance"] = e.receiver.value, True
+        return [entry]
 
     def cvalue(self, e: Expr, env: dict):
         e = self.lit(e, env) or e

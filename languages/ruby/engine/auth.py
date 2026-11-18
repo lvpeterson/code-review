@@ -36,8 +36,8 @@ from languages.ruby.engine.deny import (DENIES, NEVER, classify_block, classify_
                                         tri, walk_stmts)
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
 from languages.ruby.engine.project import RubyProject
-from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, IDENTITY_IVARS, IDENTITY_SETTERS, KNOWN_AUTHENTICATORS,
-                                          KNOWN_AUTHORIZERS, SESSION_USER_KEYS, SIGNED_IN_PRED_RE, USER_VALUE_RE)
+from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, DYNAMIC_DISPATCH, IDENTITY_IVARS, IDENTITY_SETTERS,
+                                          KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS, PURE_METHODS, SESSION_USER_KEYS, SIGNED_IN_PRED_RE, USER_VALUE_RE)
 
 PROTECTED, ANONYMOUS, UNPROTECTED, UNKNOWN = "protected", "anonymous", "unprotected", "unknown"
 
@@ -639,7 +639,100 @@ def _lambda_verdict(b: Block | None) -> str:
     return t if t in ("present", "absent") else "other"
 
 
-def _route_context(route) -> tuple[list[str], list[str], list[str]]:
+# -- constraint objects ------------------------------------------------------
+_REQ_BAD_KEY_RE = re.compile(r"authoriz|warden|cookie|session|bearer|token|api[-_]?key", re.I)
+_IDENTITYISH_NAME_RE = re.compile(r"user|token|password|passwd|api_?key|bearer|jwt|credential|login|signed_in|"
+                                  r"authenticat|authoriz|warden|session|cookie|role|admin|account|member", re.I)
+_DISPATCH = DYNAMIC_DISPATCH | {"__send__", "instance_variable_get", "method", "define_method"}
+_CONSTRAINT_DEPTH = 2
+
+
+def _ids(p: str) -> str:
+    return p.lstrip("*&").rstrip(":")
+
+
+def _identity_reason(project: RubyProject, cls: str, m: MethodIR, singleton: bool, depth: int,
+                     seen: frozenset) -> str | None:
+    """Why this constraint method may inspect identity or is not understood (None when provably identity-free)."""
+    if m.partial:
+        return f"method {m.name} is partially analyzed"
+    locals_ = {_ids(p) for p in m.params}
+    exprs: list[Expr] = []
+    for st in walk_stmts(m.body):
+        if st.kind in ("assign", "opassign") and st.target is not None and st.target.kind == "lvar":
+            locals_.add(str(st.target.value))
+        for e in stmt_exprs(st):
+            exprs.append(e)
+            if e.block is not None:
+                locals_.update(_ids(p) for p in e.block.params)
+    handled: set[int] = set()
+    for e in exprs:
+        if e.kind == "call" and e.name == "[]" and e.receiver is not None and e.receiver.kind == "call" \
+                and e.receiver.name in ("headers", "env") and len(e.args) == 1:
+            k = e.args[0]
+            if k.kind in ("str", "sym") and isinstance(k.value, str) and not _REQ_BAD_KEY_RE.search(k.value):
+                handled.add(id(e.receiver))
+    ivar_read = False
+    for e in exprs:
+        if e.kind == "ivar":
+            ivar_read = True
+        if e.kind in ("str", "sym") and isinstance(e.value, str) and _REQ_BAD_KEY_RE.search(e.value):
+            return f"inspects identity ({e.value!r})"
+        if e.kind == "other":
+            return "contains an unmodelled construct"
+        if e.kind != "call":
+            continue
+        n = e.name
+        if n in ("headers", "env") and id(e) not in handled:
+            return f"reads {n} with a non-literal or identity key"
+        if n in _DISPATCH:
+            return f"uses dynamic dispatch ({n})"
+        if (USER_VALUE_RE.match(n) or SIGNED_IN_PRED_RE.match(n) or n in KNOWN_AUTHENTICATORS
+                or AUTHENTICATE_SCOPE_RE.match(n) or n in IDENTITY_SETTERS or n.startswith("current_")
+                or (_IDENTITYISH_NAME_RE.search(n) and n != "user_agent")):
+            return f"inspects identity ({n})"
+        if e.receiver is None:
+            if n in locals_ and not e.args:
+                continue
+            callee = project.find_method(cls, n, singleton)
+            if callee is not None:
+                if n in seen:
+                    continue
+                if depth >= _CONSTRAINT_DEPTH:
+                    return f"calls {n} beyond the analysis depth"
+                why = _identity_reason(project, cls, callee, singleton, depth + 1, seen | {n})
+                if why:
+                    return f"{m.name} -> {why}"
+                continue
+            if n in PURE_METHODS:
+                continue
+            return f"calls unresolved method {n}"
+    if ivar_read and not singleton and m.name != "initialize":
+        init = project.find_method(cls, "initialize")
+        if init is not None:
+            why = _identity_reason(project, cls, init, False, depth, seen | {"initialize"})
+            if why:
+                return f"initialize: {why}"
+    return None
+
+
+def _constraint_object_identity(project: RubyProject, const: str, instance: bool) -> str | None:
+    """None when the constraint class provably does not look at identity; else why it stays unknown."""
+    cls = project.resolve_const(const, [])
+    if cls is None:
+        return "not found in the project"
+    if any(project.classes[a].partial for a in project.ancestors(cls) if a in project.classes):
+        return "is a partial (syntax error) class"
+    if project.is_dynamic(cls):
+        return "is a dynamic class"
+    m = project.find_method(cls, "matches?", not instance)
+    if m is None:
+        return "has no matches? method the router would call in the project"
+    why = _identity_reason(project, cls, m, not instance, 0, frozenset({"matches?"}))
+    return None if why is None else f"inspects identity or is not understood ({why})"
+
+
+def _route_context(route, project: RubyProject | None = None) -> tuple[list[str], list[str], list[str]]:
     """-> (authenticator sources, unknown candidates, notes)."""
     auths: list[str] = []
     unknowns: list[str] = []
@@ -667,6 +760,13 @@ def _route_context(route) -> tuple[list[str], list[str], list[str]]:
             auths.append(f"route constraint lambda ({where})")
         elif verdict == "absent":
             notes.append(f"route constraint lambda ({where}) serves only anonymous users: not an authenticator")
+        elif c.get("const") and project is not None:
+            why = _constraint_object_identity(project, c["const"], bool(c.get("instance")))
+            if why is None:
+                notes.append(f"route constraint {c['const']} ({where}) does not inspect identity: "
+                             "ignored for authentication")
+            else:
+                unknowns.append(f"route constraint {c['const']} ({where}) {why}")
         else:
             unknowns.append(f"route constraint {c.get('ref') or 'lambda'} ({where}) is not understood")
     return auths, unknowns, notes
@@ -743,7 +843,7 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
     skipped: list[str] = []
     authz: list[str] = []
 
-    r_auth, r_unk, r_notes = _route_context(route)
+    r_auth, r_unk, r_notes = _route_context(route, project)
     auth_src += r_auth
     unknowns += r_unk
     notes += r_notes
