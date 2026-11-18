@@ -23,6 +23,7 @@ from checks.py import guards
 from checks.py.callgraph import class_bases, find_method
 from checks.py.entry import handler_ref
 from checks.py.owner import append_project_level
+from checks.py.rules_taint import route_findings
 from checks.py.project import Symbol, get_project
 from checks.py.surface import HTTP_METHODS, return_kind
 from core.registry import register
@@ -882,6 +883,7 @@ class FlaskAnalyzer(BaseFrameworkAnalyzer):
         project = self._ctx.get("project") or get_project(self.target_path)
         findings += pyauth.never_denies_findings(seen_guards, project)
         findings += _detect_debug_mode(self.target_path)
+        findings += route_findings(project, routes, self.framework)
         # TODO: Flask-specific checks -- e.g. flag routes using
         # request.args/json values directly in raw SQL, or missing CSRF
         # protection on state-changing routes.

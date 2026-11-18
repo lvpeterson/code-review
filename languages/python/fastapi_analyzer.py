@@ -23,6 +23,7 @@ from checks.py import guards as pyguards
 from checks.py.callgraph import find_method
 from checks.py.entry import handler_ref
 from checks.py.owner import append_project_level
+from checks.py.rules_taint import route_findings
 from checks.py.project import Symbol, get_project
 from checks.py.surface import return_kind
 from core.base import BaseFrameworkAnalyzer
@@ -929,6 +930,7 @@ class FastAPIAnalyzer(BaseFrameworkAnalyzer):
         findings += pyauth.missing_auth_findings(routes)
         project = self._ctx.get("project") or get_project(self.target_path)
         findings += pyauth.never_denies_findings(self._guards, project)
+        findings += route_findings(project, routes, self.framework)
         # TODO: FastAPI-specific checks -- e.g. Pydantic models that accept
         # extra/unvalidated fields, response_model leaking sensitive fields.
         return findings

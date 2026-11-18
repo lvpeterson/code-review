@@ -1,0 +1,307 @@
+"""Findings from the Python taint engine.
+
+Two entry points:
+
+- `route_findings`: analyze every route's handler functions (and the functions
+  FastAPI runs for it) with its parameters seeded, and report tainted sinks.
+- `project_findings`: analyze every function of every non-test module (plus the
+  module-level code) with no parameter seeds, so sinks reached only by global
+  sources, by upstream data, by unresolved calls or by no route at all still
+  surface: tainted -> normal severity, untainted but not provably constant ->
+  a REVIEW finding. A function the engine could not analyze falls back to a
+  by-name sink scan (REVIEW).
+
+One finding per (rule, file, sink line); the callers (routes) that reach a sink
+are listed at the end of the description ("Reached from: ...").
+"""
+from __future__ import annotations
+
+import ast
+from typing import Optional
+
+from checks.py import taint_tables as T
+from checks.py.callgraph import call_name
+from checks.py.entry import _defs, entries_for_route, entry_self_taint
+from checks.py.project import PyProject, Symbol
+from checks.py.summaries import get_summaries
+from checks.py.taint import Label, SinkHit, analyze_function, unsanitize
+from core.models import Finding, Route
+
+_HIGH = frozenset({"SQLI-001", "CMD-001", "PY-INJ-001", "PY-INJ-002", "PY-INJ-003", "PY-INJ-004",
+                   "PY-SSTI-001", "DESER-001", "SSRF-001", "PATH-001", "XML-001"})
+_CONSUME_HIGH = frozenset({"sql", "cmd", "code", "deser", "ssti", "path"})
+_LOWER = {"high": "medium", "medium": "low", "low": "info", "info": "info"}
+MAX_CALLERS = 10
+
+# sink kind -> (what the sink is, fix hint)
+_KIND = {
+    "sql": ("SQL query", "Use bound parameters instead of building the query string."),
+    "sql_order": ("SQL ORDER BY clause", "Map the requested sort key to an allowlist of columns and directions."),
+    "cmd": ("OS command", "Pass an argument list without a shell (shell=False) and validate the arguments."),
+    "code": ("dynamic code evaluation",
+             "Avoid eval/exec/dynamic imports of untrusted input; use a lookup table or ast.literal_eval."),
+    "ssti": ("template source",
+             "Do not build templates from user input; pass data as render context and use escape filters."),
+    "path": ("file path", "Resolve the path against a fixed base with safe_join or secure_filename and reject traversal."),
+    "redirect": ("redirect target",
+                 "Validate the target with url_has_allowed_host_and_scheme or an allowlist of paths."),
+    "ssrf": ("outbound request URL", "Allowlist hosts and schemes, and block internal address ranges."),
+    "deser": ("deserializer", "Use yaml.safe_load or a data-only format (JSON); never unpickle untrusted data."),
+    "xml": ("XML parser", "Parse with defusedxml, or disable entity resolution and network access."),
+    "nosql": ("NoSQL query", "Reject operator objects (keys starting with '$') and cast values to expected types."),
+    "ldap": ("LDAP filter", "Escape values with ldap.filter.escape_filter_chars."),
+    "xpath": ("XPath expression", "Use XPath variables instead of string building."),
+    "log": ("log message", "Pass user data as lazy logging arguments (logger.info('x %s', value))."),
+    "redos": ("regular expression", "Do not compile user patterns; escape with re.escape or use a safe engine."),
+}
+_SOURCE = {
+    "request": "request-controlled input",
+    "event": "event input",
+    "upstream": "data from an upstream response",
+    "unknown": "values from code the engine could not analyze",
+}
+
+
+def _base_severity(rule: str, kind: str) -> str:
+    if rule == T.UPSTREAM_RULE:
+        return "high" if kind in _CONSUME_HIGH else "medium"
+    return "high" if rule in _HIGH else "medium"
+
+
+def _sink_name(node: ast.Call) -> str:
+    try:
+        return ast.unparse(node.func)[:60]
+    except Exception:
+        return "call"
+
+
+def _kinds(hit: SinkHit) -> set:
+    return {unsanitize(lab).kind for lab in hit.labels} - {"param"}
+
+
+def _classify(hit: SinkHit) -> Optional[tuple]:
+    """(rule, review, source kind or None) for one hit, None when it is not reportable."""
+    spec = hit.spec
+    if spec.lambda_only:
+        return None
+    kinds = _kinds(hit)
+    if kinds & {"request", "event"}:
+        return spec.rule, spec.review_only, ("request" if "request" in kinds else "event")
+    if "upstream" in kinds:
+        return T.UPSTREAM_RULE, spec.review_only, "upstream"
+    if "unknown" in kinds:
+        return spec.rule, True, "unknown"
+    if hit.constant:
+        return None
+    return spec.rule, True, None
+
+
+class _Group:
+    """Everything known about one (rule, file, line) sink."""
+
+    def __init__(self, rule: str, spec, file: str, line: int, node: ast.Call, source: Optional[str], review: bool):
+        self.rule = rule
+        self.spec = spec
+        self.file = file
+        self.line = line
+        self.node = node
+        self.source = source
+        self.review = review
+        self.routes: list = []
+
+    def merge(self, source: Optional[str], review: bool) -> None:
+        if self.review and not review:  # a non-REVIEW observation upgrades the group
+            self.review = False
+            self.source = source
+        elif self.review == review and self.source is None:
+            self.source = source
+
+
+def caller_text(route: Route) -> str:
+    methods = "/".join(m.upper() for m in route.methods) if route.methods else "ANY"
+    return f"{methods} {route.path} ({route.file}:{route.line})"
+
+
+def pick_route(routes: list) -> Optional[Route]:
+    """The first api-surface route, else the first by (file, line)."""
+    if not routes:
+        return None
+    for r in routes:
+        if r.meta.get("api_surface") is True:
+            return r
+    return min(routes, key=lambda r: (str(r.file), r.line))
+
+
+def with_callers(base: str, callers: list) -> str:
+    if not callers:
+        return base
+    shown = ", ".join(callers[:MAX_CALLERS])
+    more = len(callers) - MAX_CALLERS
+    return f"{base} Reached from: {shown}" + (f", and {more} more" if more > 0 else "")
+
+
+def dedupe_routes(routes: list) -> list:
+    out: list = []
+    seen: set = set()
+    for r in routes:
+        t = caller_text(r)
+        if t not in seen:
+            seen.add(t)
+            out.append(r)
+    return out
+
+
+def build_finding(rule: str, spec_kind: str, source: Optional[str], review: bool, sink: str,
+                  file: str, line: int, routes: list) -> Finding:
+    what, hint = _KIND.get(spec_kind, (spec_kind, ""))
+    cap = what[:1].upper() + what[1:]
+    if rule == T.UPSTREAM_RULE:
+        title = f"Upstream data consumed by {what}: {sink}"
+        base = f"Data from an upstream response reaches {sink} ({what}) without validation. {hint}"
+    elif source is None:
+        title = f"{cap}: non-constant argument reaches {sink}"
+        base = (f"{sink} ({what}) is called with an argument that is not provably constant; "
+                f"no attacker-controlled source was traced to it. Check where the value comes from. {hint}")
+    else:
+        src = _SOURCE[source]
+        title = f"{cap}: {src} reaches {sink}"
+        base = f"{src[:1].upper() + src[1:]} reaches {sink} ({what}). {hint}"
+    sev = _base_severity(rule, spec_kind)
+    if review:
+        sev = _LOWER[sev]
+        title = "Review: " + title
+    routes = dedupe_routes(routes)
+    route = pick_route(routes)
+    f = Finding(check_id=rule, severity=sev, title=title,
+                description=with_callers(base, [caller_text(r) for r in routes]),
+                file=file, line=line, route=route, confidence="REVIEW" if review else None)
+    if route is not None and "api_surface" in route.meta:
+        f.api_surface = route.meta.get("api_surface")
+    f._taint_base = base  # type: ignore[attr-defined]
+    f._taint_routes = routes  # type: ignore[attr-defined]
+    return f
+
+
+def _rel(project: PyProject, module: str) -> str:
+    m = project.module(module)
+    return m.pf.rel if m is not None else module
+
+
+def _fallback_hits(project: PyProject, fn: Symbol) -> list:
+    """By-name sink scan for a function the solver could not analyze: every matching
+    call is reported as an unknown-taint hit (REVIEW)."""
+    out: list = []
+    unknown = frozenset({Label("unknown", f"{fn.qualname}:analysis-failed")})
+    for n in ast.walk(fn.node):
+        if isinstance(n, ast.Call):
+            try:
+                specs = T.match_sinks(call_name(project, fn, n), n)
+            except Exception:
+                continue
+            for spec in specs:
+                out.append(SinkHit(spec, n, fn.module, fn.qualname, unknown, False))
+    return out
+
+
+def _analyze(project: PyProject, fn: Symbol, seeds: dict, self_taint: Optional[dict],
+             request_params: frozenset) -> list:
+    cache = get_summaries(project)
+    try:
+        return analyze_function(project, fn, seeds, cache.summary, self_taint, request_params).hits
+    except Exception:
+        cache.failed.append(fn)
+        return _fallback_hits(project, fn)
+
+
+def _record(project: PyProject, groups: dict, hits: list, routes: list) -> None:
+    for h in hits:
+        c = _classify(h)
+        if c is None:
+            continue
+        rule, review, source = c
+        file = _rel(project, h.module)
+        key = (rule, file, h.node.lineno)
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = _Group(rule, h.spec, file, h.node.lineno, h.node, source, review)
+        else:
+            g.merge(source, review)
+        g.routes.extend(routes)
+
+
+def _finish(groups: dict) -> list:
+    return [build_finding(g.rule, g.spec.kind, g.source, g.review, _sink_name(g.node), g.file, g.line, g.routes)
+            for g in groups.values()]
+
+
+def route_findings(project: PyProject, routes: list, framework: str) -> list:
+    """Tainted sinks reached from the given routes. Untainted sinks are left to the
+    project-wide pass (REVIEW)."""
+    groups: dict = {}
+    memo: dict = {}
+    cache = get_summaries(project)
+    for route in routes:
+        try:
+            entries = entries_for_route(project, route, framework)
+        except Exception:
+            cache.failed.append(Symbol(str(route.file), str(route.handler_name), "function", ast.Pass()))
+            continue
+        for entry in entries:
+            for fn in entry.functions:
+                self_taint = entry_self_taint(project, entry, fn)
+                key = (id(fn.node), frozenset(entry.seeds.items()), entry.request_params,
+                       frozenset(self_taint.items()))
+                hits = memo.get(key)
+                if hits is None:
+                    hits = memo[key] = _analyze(project, fn, entry.seeds, self_taint, entry.request_params)
+                _record(project, groups, [h for h in hits if _kinds(h)], [route])
+    return _finish(groups)
+
+
+def _module_entry(tree: ast.Module) -> Optional[ast.ClassDef]:
+    """Module-level statements as one pseudo-class body. Function bodies are analyzed as
+    their own entries, so they are left out (class bodies keep their other statements)."""
+    def strip(body: list) -> list:
+        out: list = []
+        for st in body:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if isinstance(st, ast.ClassDef):
+                c = ast.ClassDef(name=st.name, bases=st.bases, keywords=st.keywords,
+                                 body=strip(st.body), decorator_list=st.decorator_list)
+                ast.copy_location(c, st)
+                out.append(c)
+            else:
+                out.append(st)
+        return out
+
+    body = strip(tree.body)
+    if not body:
+        return None
+    node = ast.ClassDef(name="<module>", bases=[], keywords=[], body=body, decorator_list=[])
+    node.lineno, node.col_offset = 1, 0
+    return node
+
+
+def _project_symbols(module: str, tree: ast.Module) -> list:
+    out = [Symbol(module, qual, kind, node) for qual, kind, node in _defs(tree) if kind in ("function", "method")]
+    top = _module_entry(tree)
+    if top is not None:
+        out.append(Symbol(module, "<module>", "class", top))
+    return out
+
+
+def project_findings(project: PyProject) -> list:
+    """One pass over every function and module body of every non-test module."""
+    cached = project.__dict__.get("_taint_project_findings")
+    if cached is not None:
+        return list(cached)
+    cache = get_summaries(project)
+    groups: dict = {}
+    for mod in project.iter_modules():
+        for fn in _project_symbols(mod.name, mod.pf.tree):
+            self_taint = cache.self_taint(fn) if fn.kind == "method" else {}
+            _record(project, groups, _analyze(project, fn, {}, self_taint, frozenset()), [])
+    out = _finish(groups)
+    project.__dict__["_taint_project_findings"] = out
+    return list(out)

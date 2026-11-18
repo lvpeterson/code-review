@@ -67,6 +67,8 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
         print(f"[{language_name}] language detected but no known framework matched -- skipping deep-dive")
         return
 
+    start = len(results)
+
     if language_name == "dotnet_legacy":
         # Fail fast (PreflightError -> CLI exit 2) before any analyzer runs.
         project.prepare(target_path, allow_degraded)
@@ -80,3 +82,7 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
         analyzer = analyzer_cls(target_path)
         analyzer.peer_frameworks = list(frameworks)
         results.append(analyzer.analyze())
+
+    module = LANGUAGE_MODULES.get(language_name)
+    if module is not None and hasattr(module, "postprocess"):
+        results[start:] = module.postprocess(results[start:])

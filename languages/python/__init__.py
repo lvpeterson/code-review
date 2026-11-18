@@ -12,5 +12,6 @@ from . import generic_analyzer  # noqa: F401
 
 
 def postprocess(results: list) -> list:
-    """Cross-analyzer pass over the Python scan results (identity until the taint engine lands)."""
-    return results
+    """Cross-analyzer pass over the Python scan results: one taint finding per sink."""
+    from checks.py.merge import postprocess as _merge
+    return _merge(results)

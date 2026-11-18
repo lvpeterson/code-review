@@ -405,11 +405,7 @@ def _route_level_deps(project: PyProject, fn: Symbol) -> list:
     include_router()/add_api_route() `dependencies=[...]` in the project (router-level
     dependencies apply to routes that are registered elsewhere)."""
     calls: list = [(fn.module, d) for d in getattr(fn.node, "decorator_list", []) if isinstance(d, ast.Call)]
-    for mod in project.iter_modules():
-        for n in ast.walk(mod.pf.tree):
-            if isinstance(n, ast.Call) and _leaf(n.func) in (
-                    "FastAPI", "APIRouter", "include_router", "add_api_route", "add_api_websocket_route"):
-                calls.append((mod.name, n))
+    calls += _project_dep_calls(project)
     out: list = []
     for module, call in calls:
         for kw in call.keywords:
@@ -419,6 +415,20 @@ def _route_level_deps(project: PyProject, fn: Symbol) -> list:
                         if t not in out:
                             out.append(t)
     return out
+
+
+def _project_dep_calls(project: PyProject) -> list:
+    """Every router-level registration call in the project, walked once per project."""
+    got = project.__dict__.get("_route_dep_calls")
+    if got is None:
+        got = []
+        for mod in project.iter_modules():
+            for n in ast.walk(mod.pf.tree):
+                if isinstance(n, ast.Call) and _leaf(n.func) in (
+                        "FastAPI", "APIRouter", "include_router", "add_api_route", "add_api_websocket_route"):
+                    got.append((mod.name, n))
+        project.__dict__["_route_dep_calls"] = got
+    return got
 
 
 def _fastapi_entry(project, route, fn) -> list:
