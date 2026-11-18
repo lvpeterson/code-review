@@ -15,10 +15,11 @@ Parameter keys are the `Label.origin` of the `param` labels the callee is analyz
 with: `p<i>` (positional, self/cls excluded), `kw:<name>` (keyword-only), `va`
 (`*args`), `kw:**` (`**kwargs`) and `self:<attr>` (an attribute of the receiver).
 
-Computation is lazy and memoized. A function being computed is "in progress"; a
-recursive caller gets a conservative summary (every parameter flows to the
-return, no sinks) and the strongly connected component is then re-solved to a
-fixpoint (at most `_MAX_ITER` rounds). A budget bounds the work; past it `summary()`
+Computation is lazy and memoized and never recurses with call depth: an
+explicit-stack Tarjan walk over the call graph solves strongly connected
+components callee-first. Members of a component start from a conservative
+summary (every parameter flows to the return, no sinks) and are re-solved until
+nothing changes (cap max(50, 3 * size); hitting it sets `non_converged`). A budget bounds the work; past it `summary()`
 returns None and callers fall back to the conservative unresolved-call handling
 (taint flows through, the call is still checked as a sink by name).
 """
@@ -33,11 +34,12 @@ from typing import Optional
 from checks.py.callgraph import class_bases, enclosing_class
 from checks.py.project import PyProject, Symbol
 from checks.py.taint import (
-    NO_TAINT, Label, SinkHit, analyze_function, class_methods, layout_keys, param_layout,
+    NO_TAINT, Label, SinkHit, analyze_function, call_targets, class_methods, layout_keys, param_layout,
     sanitized_kinds, unsanitize,
 )
 
-_MAX_ITER = 5
+_MIN_ITER_CAP = 50
+_ITER_FACTOR = 3
 _DEFAULT_MAX_FUNCTIONS = 20000
 _DEFAULT_SECONDS = 120.0
 
@@ -77,32 +79,21 @@ def _env_number(name: str, default, cast):
         return default
 
 
-class _Frame:
-    __slots__ = ("sym", "index", "low", "recursed", "members")
-
-    def __init__(self, sym: Symbol, index: int):
-        self.sym = sym
-        self.index = index
-        self.low = index
-        self.recursed = False
-        self.members: list = []
-
-
 class SummaryCache:
     def __init__(self, project: PyProject):
         self.project = project
         self.max_functions: int = _env_number("APPSEC_PY_TAINT_MAX_FUNCTIONS", _DEFAULT_MAX_FUNCTIONS, int)
         self.max_seconds: float = _env_number("APPSEC_PY_TAINT_SECONDS", _DEFAULT_SECONDS, float)
         self.cut_off = False
+        self.non_converged = False
         self.computed = 0
         self.failed: list = []  # symbols whose analysis raised (treated as unsummarized)
         self._t0: Optional[float] = None
         self._elapsed = 0.0
         self._done: dict = {}
-        self._latest: dict = {}      # in-progress / provisional summaries
-        self._low: dict = {}         # provisional member -> index of the SCC root frame
-        self._active: dict = {}      # in-progress symbol -> frame
-        self._frames: list = []
+        self._prov: dict = {}        # members of the SCC being solved -> provisional summary
+        self._read: set = set()      # provisional members read while solving the current SCC
+        self._edge_cache: dict = {}
         self._attrs: dict = {}
         self._consts: dict = {}
         self._consts_busy: set = set()
@@ -112,58 +103,37 @@ class SummaryCache:
     def summary(self, sym: Symbol) -> Optional[Summary]:
         if sym.kind not in ("function", "method"):
             return None
-        done = self._done.get(sym, False)
-        if done is not False:
-            return done
-        top = self._frames[-1] if self._frames else None
-        fr = self._active.get(sym)
-        if fr is not None:  # recursion
-            if top is not None:
-                top.low = min(top.low, fr.index)
-            fr.recursed = True
-            return self._latest.get(sym) or self._conservative(sym)
-        if sym in self._low:  # provisional member of an SCC still being solved
-            if top is not None:
-                top.low = min(top.low, self._low[sym])
-            return self._latest[sym]
-        if self._over_budget():
-            self.cut_off = True
-            return None
+        if sym in self._done:
+            return self._done[sym]
+        prov = self._prov.get(sym)
+        if prov is not None:  # recursion inside the SCC being solved
+            self._read.add(sym)
+            return prov
         if self._t0 is None:
             self._t0 = time.monotonic()
-        self.computed += 1
-        fr = _Frame(sym, len(self._frames))
-        self._frames.append(fr)
-        self._active[sym] = fr
-        try:
-            s = self._compute(sym)
-            if s is None:
-                self._done[sym] = None
-                return None
-            self._latest[sym] = s
-            if fr.low < fr.index:
-                self._low[sym] = fr.low
-                parent = self._frames[fr.index - 1]
-                parent.members.extend([sym] + fr.members)
-                parent.low = min(parent.low, fr.low)
-                return s
-            if fr.members or fr.recursed:
-                self._iterate(fr)
-            for t in [sym] + fr.members:
-                self._done[t] = self._latest[t]
-                self._latest.pop(t, None)
-                self._low.pop(t, None)
-            return self._done[sym]
-        finally:
-            self._frames.pop()
-            del self._active[sym]
+        if self._over_budget():
+            return None
+        self._solve(sym)
+        return self._done.get(sym)
 
     def cut_off_note(self) -> Optional[str]:
-        if not self.cut_off:
-            return None
-        return (f"Python taint analysis stopped after {self.computed} functions / {int(round(self._elapsed))}s (budget); "
+        parts: list = []
+        if self.cut_off:
+            parts.append(
+                f"Python taint analysis stopped after {self.computed} functions / {int(round(self._elapsed))}s (budget); "
                 "functions not summarized were treated as unresolved (taint passes through, sinks reported as REVIEW). "
                 "Raise APPSEC_PY_TAINT_SECONDS / APPSEC_PY_TAINT_MAX_FUNCTIONS to analyze further.")
+        if self.non_converged:
+            parts.append("Some recursive call cycles did not converge within the iteration cap; "
+                         "their summaries may be incomplete.")
+        return " ".join(parts) or None
+
+    def failed_note(self) -> Optional[str]:
+        n = len(set(self.failed))
+        if not n:
+            return None
+        return (f"{n} Python functions could not be analyzed (internal analysis error) and were treated as "
+                "unresolved; their sinks are reported by the project-wide pass as REVIEW at most.")
 
     def self_taint(self, sym: Symbol) -> dict:
         """attr -> non-parameter taint stored into `self.<attr>` by any method of the
@@ -176,29 +146,112 @@ class SummaryCache:
     # -- budget ------------------------------------------------------------
 
     def _over_budget(self) -> bool:
-        if self.cut_off:
-            return True
         if self._t0 is not None:
             self._elapsed = time.monotonic() - self._t0
-        return self.computed >= self.max_functions or (self._t0 is not None and self._elapsed >= self.max_seconds)
+        if self.cut_off or self.computed >= self.max_functions or (
+                self._t0 is not None and self._elapsed >= self.max_seconds):
+            self.cut_off = True
+        return self.cut_off
 
-    # -- fixpoint over a strongly connected component ----------------------
+    # -- strongly connected components (explicit stack, no call-depth recursion) --
 
-    def _iterate(self, fr: _Frame) -> None:
-        for _ in range(_MAX_ITER):
-            changed = False
-            for t in dict.fromkeys([fr.sym] + fr.members):
-                if self._over_budget():
-                    self.cut_off = True
-                    return
-                new = self._compute(t)
-                if new is None:
+    def _edges(self, sym: Symbol) -> list:
+        hit = self._edge_cache.get(sym)
+        if hit is None:
+            try:
+                hit = [t for t in call_targets(self.project, sym) if t.kind in ("function", "method")]
+            except Exception:
+                hit = []
+            if sym.kind == "method":
+                cls = enclosing_class(self.project, sym)
+                if cls is not None:  # class-level self stores couple the methods of a class
+                    for c in self._class_group(cls):
+                        for m in class_methods(self.project, c):
+                            if m != sym and m not in hit:
+                                hit.append(m)
+            self._edge_cache[sym] = hit
+        return hit
+
+    def _solve(self, root: Symbol) -> None:
+        """Tarjan from `root` over the not-yet-summarized call graph; each SCC is
+        solved as soon as it closes, so callees are always finished before callers."""
+        index: dict = {root: 0}
+        low: dict = {root: 0}
+        stack: list = [root]
+        onstack = {root}
+        work: list = [(root, iter(self._edges(root)))]
+        while work:
+            node, it = work[-1]
+            pushed = False
+            for w in it:
+                if w in self._done or w in self._prov:
                     continue
-                if _signature(new) != _signature(self._latest[t]):
-                    changed = True
-                self._latest[t] = new
-            if not changed:
-                return
+                if w not in index:
+                    index[w] = low[w] = len(index)
+                    stack.append(w)
+                    onstack.add(w)
+                    work.append((w, iter(self._edges(w))))
+                    pushed = True
+                    break
+                if w in onstack:
+                    low[node] = min(low[node], index[w])
+            if pushed:
+                continue
+            work.pop()
+            if work:
+                parent = work[-1][0]
+                low[parent] = min(low[parent], low[node])
+            if low[node] == index[node]:
+                scc: list = []
+                while True:
+                    w = stack.pop()
+                    onstack.discard(w)
+                    scc.append(w)
+                    if w == node:
+                        break
+                self._solve_scc(scc)  # callee-first order (reverse discovery)
+
+    def _solve_scc(self, members: list) -> None:
+        if self._over_budget():
+            for m in members:
+                self._done[m] = None
+            return
+        self.computed += len(members)
+        outer_read, self._read = self._read, set()
+        for m in members:
+            self._prov[m] = self._conservative(m)
+        failed: set = set()
+        try:
+            cap = max(_MIN_ITER_CAP, _ITER_FACTOR * len(members))
+            changed = False
+            for _ in range(cap):
+                changed = False
+                self._consts.clear()
+                for m in members:
+                    if m in failed:
+                        continue
+                    if self._over_budget():
+                        for t in members:
+                            self._done[t] = None
+                        return
+                    new = self._compute(m)
+                    if new is None:
+                        failed.add(m)
+                        continue
+                    if _signature(new) != _signature(self._prov[m]):
+                        changed = True
+                    self._prov[m] = new
+                if not changed or (len(members) == 1 and members[0] not in self._read):
+                    changed = False
+                    break
+            if changed:
+                self.non_converged = True
+            for m in members:
+                self._done[m] = None if m in failed else self._prov[m]
+        finally:
+            for m in members:
+                self._prov.pop(m, None)
+            self._read = outer_read
 
     # -- one function --------------------------------------------------------
 
@@ -253,6 +306,9 @@ class SummaryCache:
                         res = analyze_function(self.project, m, self._seeds(m), self.summary, param_only)
                     except Exception:
                         self.failed.append(m)
+                        unknown = Label("upstream", f"{m.qualname}:analysis-failed")
+                        for a in attrs:  # its stores are unknown: any attribute may hold anything
+                            out[a] = out.get(a, NO_TAINT) | {unknown}
                         continue
                     for attr, labs in res.self_stores.items():
                         keep = frozenset(lab for lab in labs if unsanitize(lab).kind != "param")

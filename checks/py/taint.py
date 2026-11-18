@@ -154,6 +154,11 @@ def is_static(sym: Symbol) -> bool:
     return "staticmethod" in _decorator_leaves(sym.node)
 
 
+def is_plain_method(sym: Symbol) -> bool:
+    """An instance method: not a static or class method."""
+    return sym.kind == "method" and not (_decorator_leaves(sym.node) & {"staticmethod", "classmethod"})
+
+
 def param_layout(sym: Symbol) -> Layout:
     node = sym.node
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -975,7 +980,7 @@ class _Solver:
             or (isinstance(func.value, ast.Call) and isinstance(func.value.func, ast.Name)
                 and func.value.func.id == "super"))
         recv_t = NO_TAINT if ctor else recv
-        if (callee.kind == "method" and not ctor and not is_static(callee) and isinstance(func, ast.Attribute)
+        if (is_plain_method(callee) and not ctor and isinstance(func, ast.Attribute)
                 and not base_self and self._is_class_ref(func.value)):
             # Class.method(obj, ...): the first argument is the receiver
             if args:
@@ -1369,3 +1374,26 @@ def analyze_function(project: PyProject, sym: Symbol, seeds: dict,
                      self_taint: Optional[dict] = None,
                      request_params: frozenset = frozenset()) -> FunctionResult:
     return _Solver(project, sym, seeds, summary_of, self_taint, request_params).solve()
+
+
+def call_targets(project: PyProject, sym: Symbol) -> list:
+    """Project functions/methods the calls inside `sym` may reach, resolved the way
+    the solver resolves them (constructors go to `__init__`, instance receivers to
+    their class methods). Deterministic order, no duplicates."""
+    solver = _Solver(project, sym, {}, lambda s: None, None, frozenset())
+    calls = [n for n in ast.walk(sym.node) if isinstance(n, ast.Call)]
+    calls.sort(key=lambda n: (n.lineno, n.col_offset))
+    out: list = []
+    for c in calls:
+        callee = resolve_call(project, sym, c)
+        if callee is not None and callee.kind == "class":
+            init = find_method(project, callee, "__init__")
+            cand = [init] if init is not None else []
+        elif callee is not None:
+            cand = [callee]
+        else:
+            cand = solver._instance_methods(c.func)
+        for t in cand:
+            if t not in out:
+                out.append(t)
+    return out

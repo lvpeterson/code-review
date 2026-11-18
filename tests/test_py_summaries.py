@@ -153,3 +153,71 @@ def test_zero_budget_stays_conservative(tmp_path, monkeypatch):
                        "m", "v", {"c": R})
     assert ("m", 5, "CMD-001") in hits and cache.cut_off
     assert "0 functions" in cache.cut_off_note()
+
+# --- fix round 1 ---------------------------------------------------------------
+
+def test_deep_linear_chain_is_found(tmp_path):
+    n = 500
+    lines = ["import os"]
+    for i in range(n):
+        lines.append(f"def f{i}(x):\n    return f{i + 1}(x)")
+    lines.append(f"def f{n}(x):\n    os.system(x)")
+    hits, cache = _run(tmp_path, {"m.py": "\n".join(lines) + "\n"}, "m", "f0", {"x": R})
+    assert ("m", 1 + 2 * n + 2, "CMD-001") in hits
+    assert not cache.failed and cache.failed_note() is None
+
+def _graph_hits(tmp_path):
+    n = 2000
+    lines = ["import os"]
+    for i in range(n):
+        back = f"\n    if x:\n        f{i - 50}(x)" if i % 50 == 0 and i else ""
+        lines.append(f"def f{i}(x):{back}\n    return f{i + 1}(x)")
+    lines.append(f"def f{n}(x):\n    os.system(x)")
+    hits, cache = _run(tmp_path, {"m.py": "\n".join(lines) + "\n"}, "m", "f0", {"x": R})
+    return hits, cache
+
+def test_large_graph_with_back_edges_is_deterministic(tmp_path):
+    h1, c1 = _graph_hits(tmp_path / "a")
+    h2, c2 = _graph_hits(tmp_path / "b")
+    assert h1 == h2 and len(h1) == 1 and not c1.failed and not c1.non_converged
+
+def test_failed_analysis_is_reported_and_class_stores_conservative(tmp_path, monkeypatch):
+    import checks.py.summaries as S
+    real = S.analyze_function
+
+    def boom(project, sym, *a, **k):
+        if sym.qualname in ("C.load", "g"):
+            raise RuntimeError("injected")
+        return real(project, sym, *a, **k)
+
+    monkeypatch.setattr(S, "analyze_function", boom)
+    src = ("import os\nclass C:\n    def load(self):\n        self.q = 'x'\n"
+           "    def run(self):\n        os.system(self.q)\n"
+           "def g(x):\n    return x\ndef v(c):\n    os.system(g(c))\n")
+    clear_project_cache()
+    make_tree(tmp_path, {"m.py": src})
+    p = get_project(tmp_path)
+    cache = get_summaries(p)
+    run = p.symbols("m")["C.run"]
+    res = analyze_function(p, run, {}, cache.summary, self_taint=cache.self_taint(run))
+    assert any(h.labels for h in res.hits)  # failed method's stores are unknown, not clean
+    res = analyze_function(p, p.symbols("m")["v"], {"c": R}, cache.summary)
+    assert any(h.labels for h in res.hits)
+    assert "2 Python functions could not be analyzed" in cache.failed_note()
+
+def test_classmethod_via_class_and_cls(tmp_path):
+    src = ("import os\nclass S:\n    @classmethod\n    def go(cls, x):\n        os.system(x)\n"
+           "    @classmethod\n    def via(cls, x):\n        cls.go(x)\n"
+           "    @staticmethod\n    def st(x):\n        os.system(x)\n"
+           "def v(c):\n    S.go(c)\ndef w(c):\n    S.via(c)\ndef u(c):\n    S.st(c)\n")
+    for fn in ("v", "w", "u"):
+        hits, _ = _run(tmp_path, {"m.py": src}, "m", fn, {"c": R})
+        assert any(h[2] == "CMD-001" for h in hits), fn
+
+def test_non_converged_cycle_is_noted(tmp_path, monkeypatch):
+    import checks.py.summaries as S
+    monkeypatch.setattr(S, "_MIN_ITER_CAP", 1)
+    monkeypatch.setattr(S, "_ITER_FACTOR", 0)
+    src = ("import os\ndef a(x):\n    return b(x)\ndef b(x):\n    return c(x)\ndef c(x):\n    os.system(x)\n    return a(x)\n")
+    _, cache = _run(tmp_path, {"m.py": src}, "m", "a", {"x": R})
+    assert cache.non_converged and "did not converge" in cache.cut_off_note()
