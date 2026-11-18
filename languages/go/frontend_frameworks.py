@@ -23,8 +23,6 @@ _TYPE_KINDS = {
 }
 # group-like methods that return a router sharing the receiver's registrations
 _GROUP_KINDS = ("group", "inline_group", "subrouter_fn", "with")
-# frameworks whose verb call is (path, handler, middleware...) instead of (path, middleware..., handler)
-_HANDLER_FIRST = frozenset({"echo"})
 
 
 def _type_origin(type_text: str, imports: dict[str, str]) -> tuple[str, str] | None:
@@ -169,6 +167,10 @@ class FrameworkOps:
         if kind in _LITERAL_PARENTS:
             lit_fn = next((a for a in args if a.type == "func_literal"), None)
             if lit_fn is None:
+                fn_arg = args[0 if gspec["prefix_arg"] is None else gspec["prefix_arg"] + 1:][:1]
+                if fn_arg and fn_arg[0].type in ("identifier", "selector_expression"):
+                    self.notes.append(f"sub-router function {_bare(fn_arg[0])} not followed at "
+                                      f"{ctx.f.rel}:{_line(node)}")
                 return None
         pa = gspec["prefix_arg"]
         prefix = _str(args[pa]) if pa is not None and len(args) > pa else None
@@ -319,6 +321,7 @@ class FrameworkOps:
         option that is not a recognisable ``grpc.X(...)`` call leaves the server incomplete."""
         opts = self.tables.frameworks["grpc"]["interceptor_options"]
         refs: list[dict] = []
+        kinds: set[str] = set()
         complete = True
         for a in args:
             f = a.child_by_field_name("function") if a.type == "call_expression" else None
@@ -328,6 +331,7 @@ class FrameworkOps:
                 complete = False
                 continue
             if _bare(f) in opts:
+                kinds.add(opts[_bare(f)])
                 for ia in self._args(a):
                     if ia.type == "variadic_argument":
                         complete = False
@@ -335,9 +339,11 @@ class FrameworkOps:
                         refs.append(self._mw_ref(ia, ctx, "grpc"))
         self._router(rid)["complete"] = complete
         if refs:
-            self.wrappers.append({"router": rid, "middleware": refs,
-                                  "conditional": self._conditional(node, ctx),
-                                  "file": ctx.f.rel, "line": _line(node)})
+            wrapper = {"router": rid, "middleware": refs,
+                       "conditional": self._conditional(node, ctx),
+                       "file": ctx.f.rel, "line": _line(node)}
+            self.wrappers.append(wrapper)
+            self.grpc_cover[rid] = (kinds, wrapper)
 
     def _impl_type(self, node: Node | None, ctx, depth: int = 0) -> str | None:
         """Name of the same-package type a registered gRPC implementation expression has."""
@@ -392,7 +398,35 @@ class FrameworkOps:
             return
         for fid in fids:
             name = self.tbl.functions[fid]["name"]
+            self.grpc_kinds.setdefault(rid, set()).add(self._rpc_kind(self.tbl.nodes[fid][0]))
             self._emit(n, rid, None, f"/{alias}.{svc}/{name}", fid, name, self.tbl.nodes[fid][0], [], ctx)
+
+    @staticmethod
+    def _rpc_kind(decl: Node) -> str:
+        """"unary" for (ctx context.Context, req) with two results; anything else counts as stream."""
+        def count(lst: Node | None) -> int:
+            if lst is None:
+                return 0
+            if lst.type != "parameter_list":
+                return 1
+            return sum(max(1, len(d.children_by_field_name("name"))) for d in lst.named_children
+                       if d.type in ("parameter_declaration", "variadic_parameter_declaration"))
+        params = decl.child_by_field_name("parameters")
+        first = next((d for d in (params.named_children if params is not None else [])
+                      if d.type == "parameter_declaration"), None)
+        first_ty = _t(first.child_by_field_name("type")) if first is not None else ""
+        unary = (count(params) == 2 and first_ty.endswith("context.Context")
+                 and count(decl.child_by_field_name("result")) == 2)
+        return "unary" if unary else "stream"
+
+    def _finish_grpc(self) -> None:
+        """Interceptors only run for the RPC kinds they were registered for."""
+        for rid, (covered, wrapper) in self.grpc_cover.items():
+            need = self.grpc_kinds.get(rid, set())
+            if need - covered:
+                wrapper["conditional"] = True
+                self.notes.append(f"gRPC interceptors cover only {'/'.join(sorted(covered))} RPCs; "
+                                  f"{wrapper['file']}:{wrapper['line']}")
 
     def _register_service(self, n: Node, args: list[Node], rid: str, ctx) -> None:
         desc = args[0].child_by_field_name("operand") if args and args[0].type == "unary_expression" else None

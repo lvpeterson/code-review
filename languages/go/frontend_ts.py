@@ -24,7 +24,7 @@ from languages.go.files import is_skipped, iter_go_files, iter_go_mods
 from languages.go.frontend_classify import _classify_handler, _classify_middleware
 from languages.go.frontend_common import (_assign_pairs, _bare, _imports, _line, _params, _str, _t,
                                           _walk)
-from languages.go.frontend_frameworks import (_GROUP_KINDS, _HANDLER_FIRST, _SUPPORTED, FrameworkOps,
+from languages.go.frontend_frameworks import (_GROUP_KINDS, _SUPPORTED, FrameworkOps,
                                               _router_origin, _type_origin)
 from languages.go.tables import load_tables
 
@@ -196,6 +196,8 @@ class _Scan(FrameworkOps):
         self.default_mux: str | None = None
         self.mw_cache: dict = {}
         self.with_mw: dict[str, list] = {}
+        self.grpc_cover: dict[str, tuple[set, dict]] = {}
+        self.grpc_kinds: dict[str, set] = {}
         self.handler_cache: dict = {}
         self.tbl = _Table()
 
@@ -389,7 +391,8 @@ class _Scan(FrameworkOps):
     def _mw_ref(self, node: Node, ctx: _Ctx, fw: str) -> dict:
         if node.type == "call_expression":   # mux.MiddlewareFunc(f) is a conversion, not a wrapper
             cf, ca = node.child_by_field_name("function"), self._args(node)
-            if cf is not None and cf.type == "selector_expression" and _bare(cf) == "MiddlewareFunc"                     and len(ca) == 1 and ca[0].type in ("identifier", "selector_expression", "func_literal"):
+            if cf is not None and cf.type == "selector_expression" and _bare(cf) == "MiddlewareFunc" \
+                    and len(ca) == 1 and ca[0].type in ("identifier", "selector_expression", "func_literal"):
                 node = ca[0]
         target = node.child_by_field_name("function") if node.type == "call_expression" else node
         ref = {"name": _INLINE_MW if node.type == "func_literal" else _bare(target), "function": None,
@@ -523,7 +526,7 @@ class _Scan(FrameworkOps):
             hargs = hargs[:1]
         if not hargs:
             return None
-        if fw in _HANDLER_FIRST:
+        if spec["handler_position"] == "first":
             handler_arg, extra_args = hargs[0], hargs[1:]
         else:
             handler_arg, extra_args = hargs[-1], hargs[:-1]
@@ -625,7 +628,8 @@ class _Scan(FrameworkOps):
         if op is not None and op.type == "identifier" and _t(op) in ctx.f.imports:
             if self._on_package_call(n, op, name, args, ctx):
                 return
-        elif name in self.tables.frameworks["gorilla_mux"]["route_chain_methods"]                 and self._gorilla_chain_call(n, ctx):
+        elif name in self.tables.frameworks["gorilla_mux"]["route_chain_methods"] \
+                and self._gorilla_chain_call(n, ctx):
             return
         rid = self._resolve_router(op, ctx)
         if rid is None:
@@ -692,6 +696,7 @@ class _Scan(FrameworkOps):
             except Exception as exc:  # never raise: degrade to a diagnostic
                 self.diagnostics.append(f"{self.tbl.nodes[fid][1].rel}: analysis error in {fid} ({type(exc).__name__})")
         self._propagate_incomplete()
+        self._finish_grpc()
         return {
             "schema_version": 1, "producer": PRODUCER, "go_version": None,
             "modules": self.modules, "unresolved_modules": [], "diagnostics": self.diagnostics,

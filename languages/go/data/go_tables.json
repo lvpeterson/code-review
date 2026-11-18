@@ -6,6 +6,7 @@
         "net/http"
       ],
       "pattern_embeds_method": true,
+      "handler_position": "last",
       "constructors": {
         "NewServeMux": "mux"
       },
@@ -109,6 +110,7 @@
         "github.com/gin-gonic/gin"
       ],
       "pattern_embeds_method": false,
+      "handler_position": "last",
       "constructors": {
         "Default": "engine",
         "New": "engine"
@@ -443,6 +445,7 @@
         "github.com/labstack/echo/v5"
       ],
       "pattern_embeds_method": false,
+      "handler_position": "first",
       "constructors": {
         "New": "app"
       },
@@ -724,6 +727,7 @@
         "github.com/go-chi/chi/v5"
       ],
       "pattern_embeds_method": false,
+      "handler_position": "last",
       "constructors": {
         "NewRouter": "mux",
         "NewMux": "mux"
@@ -905,6 +909,7 @@
         "github.com/gorilla/mux"
       ],
       "pattern_embeds_method": false,
+      "handler_position": "last",
       "constructors": {
         "NewRouter": "mux"
       },
@@ -1015,6 +1020,7 @@
         "github.com/gofiber/fiber/v3"
       ],
       "pattern_embeds_method": false,
+      "handler_position": "last",
       "constructors": {
         "New": "app"
       },
@@ -1192,6 +1198,7 @@
         "google.golang.org/grpc"
       ],
       "pattern_embeds_method": false,
+      "handler_position": "last",
       "constructors": {
         "NewServer": "grpc_server"
       },

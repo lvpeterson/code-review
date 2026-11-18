@@ -702,3 +702,64 @@ def test_grpc_register_service_descriptor(tmp_path):
     f = _facts(tmp_path)
     assert sorted(r.path for r in f.routes) == ["/pb.Orders/Get", "/pb.Orders/List"]
     assert f.root_wrappers == []
+
+
+GRPC_STREAM_SRV = (
+    "type srv struct{}\n\n"
+    "func (s *srv) Get(ctx context.Context, r *pb.Req) (*pb.Resp, error) { return nil, nil }\n"
+    "func (s *srv) Watch(r *pb.Req, stream pb.Orders_WatchServer) error { return nil }\n\n")
+GRPC_AUTH = (
+    "func authUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {\n"
+    "\treturn handler(ctx, req)\n}\n")
+
+
+def _grpc_app(tmp_path, option, srv):
+    _write(tmp_path, "main.go", GRPC + (
+        f"func main() {{\n\ts := grpc.NewServer({option})\n"
+        "\tpb.RegisterOrdersServer(s, &srv{})\n}\n\n" + srv + GRPC_AUTH))
+    return _facts(tmp_path)
+
+
+def test_grpc_unary_interceptor_does_not_cover_stream_methods(tmp_path):
+    f = _grpc_app(tmp_path, "grpc.UnaryInterceptor(authUnary)", GRPC_STREAM_SRV)
+    assert sorted(r.path for r in f.routes) == ["/pb.Orders/Get", "/pb.Orders/Watch"]
+    [w] = f.root_wrappers
+    assert w.conditional is True
+    assert any(n.startswith("gRPC interceptors cover only unary RPCs; main.go:") for n in f.notes)
+
+
+def test_grpc_unary_interceptor_with_only_unary_methods_is_unconditional(tmp_path):
+    f = _grpc_app(tmp_path, "grpc.UnaryInterceptor(authUnary)", GRPC_SRV)
+    [w] = f.root_wrappers
+    assert w.conditional is False
+    assert not any("interceptors cover only" in n for n in f.notes)
+
+
+def test_grpc_stream_interceptor_does_not_cover_unary_methods(tmp_path):
+    f = _grpc_app(tmp_path, "grpc.StreamInterceptor(authUnary)", GRPC_STREAM_SRV)
+    [w] = f.root_wrappers
+    assert w.conditional is True
+    assert any(n.startswith("gRPC interceptors cover only stream RPCs;") for n in f.notes)
+
+
+def test_handler_position_comes_from_the_catalog():
+    from languages.go.tables import load_tables
+    pos = {fw: spec["handler_position"] for fw, spec in load_tables().frameworks.items()}
+    assert pos["echo"] == "first"
+    assert all(v == "last" for k, v in pos.items() if k != "echo")
+
+
+def test_sub_router_function_reference_is_noted(tmp_path):
+    _write(tmp_path, "main.go", CHI + (
+        "func main() {\n\tr := chi.NewRouter()\n"
+        '\tr.Route("/api", apiRoutes)\n}\n\n'
+        "func apiRoutes(r chi.Router) {\n\tr.Get(\"/x\", h)\n}\n\n" + HTTP_H))
+    f = _facts(tmp_path)
+    assert any(n.startswith("sub-router function apiRoutes not followed at main.go:") for n in f.notes)
+    assert f.routers[f.routes[0].router].complete is False
+    _write(tmp_path / "fb", "main.go", FIBER + (
+        "func main() {\n\tapp := fiber.New()\n"
+        '\tapp.Route("/api", apiRoutes)\n}\n\n'
+        "func apiRoutes(r fiber.Router) {}\n"))
+    f = _facts(tmp_path / "fb")
+    assert any(n.startswith("sub-router function apiRoutes not followed at main.go:") for n in f.notes)
