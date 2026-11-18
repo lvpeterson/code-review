@@ -274,6 +274,10 @@ class _Scan(FrameworkOps, ServerOps):
             rid = self._new_router(ctx, o[0], o[1], None, "", [], False, node, ctx.fid) if o else None
             ctx.env[name] = rid
             return rid
+        if t == "selector_expression":
+            dop = node.child_by_field_name("operand")
+            if _t(node.child_by_field_name("field")) == "DefaultServeMux" and self._is_net_http(dop, ctx):
+                return self._default_mux_id(ctx, node)
         if t == "selector_expression" and ctx.recv:
             op, fld = _t(node.child_by_field_name("operand")), _t(node.child_by_field_name("field"))
             if op == ctx.recv[0]:
@@ -371,7 +375,7 @@ class _Scan(FrameworkOps, ServerOps):
                "import_path": None, "symbol": None, "resolution": "name", "behaviour": "unknown",
                "reads_credentials": False, "reason": "middleware source not found",
                "file": ctx.f.rel, "line": _line(node)}
-        analysed = None
+        analysed, afile = None, ctx.f.rel
         if node.type == "func_literal":
             analysed = node
         elif target is not None:
@@ -387,11 +391,12 @@ class _Scan(FrameworkOps, ServerOps):
                 ref["reads_credentials"] = b == "denies"
                 ref["reason"] = cat.get("note") or cat.get("caveat")
             elif ref["function"]:
-                analysed = self.tbl.nodes[ref["function"]][0]
+                analysed, fdef = self.tbl.nodes[ref["function"]]
+                afile = fdef.rel
         if analysed is not None:
             key = (ref["function"], fw) if ref["function"] else None
             if key not in self.mw_cache or key is None:
-                res = _classify_middleware(analysed, ctx.f.src, fw, self.tbl.siblings.get(ctx.f.pkg))
+                res = _classify_middleware(analysed, ctx.f.src, fw, self.tbl.siblings.get(ctx.f.pkg), afile)
                 if key:
                     self.mw_cache[key] = res
             else:
@@ -424,7 +429,7 @@ class _Scan(FrameworkOps, ServerOps):
                     pick, picked = args[0], True
             if not picked and sum(1 for a in args if a.type in _HANDLER_LIKE) > 1:
                 self.ambig.add(self._ambig_key(node, ctx))   # unknown which argument is wrapped
-            if pick.type not in ("identifier", "selector_expression", "call_expression", "func_literal"):
+            if pick.type not in ("identifier", "selector_expression", "call_expression", "func_literal", "nil"):
                 break
             if name.startswith("New") and pick.type != "call_expression" \
                     and self._resolve_fn(pick, ctx) is None:

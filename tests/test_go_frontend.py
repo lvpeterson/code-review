@@ -1205,3 +1205,93 @@ def test_grpc_stream_interceptor_alone_does_not_cover_an_unclassifiable_method(t
     [w] = f.root_wrappers
     assert w.conditional is True
     assert any(n.startswith("gRPC interceptors cover only stream RPCs;") for n in f.notes)
+
+
+# -- bare default-mux serve ------------------------------------------------------------
+
+@pytest.mark.parametrize("name,body,wrappers", [
+    ("nil beside wrapped DefaultServeMux",
+     'http.HandleFunc("/a", h)\n\tgo http.ListenAndServe(":81", nil)\n'
+     '\t_ = http.ListenAndServe(":80", guard(http.DefaultServeMux))', [0, 1]),
+    ("nil beside wrapped nil",
+     'http.HandleFunc("/a", h)\n\tgo http.ListenAndServe(":81", nil)\n'
+     '\t_ = http.ListenAndServe(":80", guard(nil))', [0, 1]),
+    ("TLS nil",
+     'http.HandleFunc("/a", h)\n\tgo http.ListenAndServeTLS(":81", "c", "k", nil)\n'
+     '\t_ = http.ListenAndServe(":80", guard(nil))', [0, 1]),
+    ("Serve nil",
+     'http.HandleFunc("/a", h)\n\tgo http.Serve(nil, nil)\n\t_ = http.ListenAndServe(":80", guard(nil))', [0, 1]),
+    ("ServeTLS nil",
+     'http.HandleFunc("/a", h)\n\tgo http.ServeTLS(nil, nil, "c", "k")\n'
+     '\t_ = http.ListenAndServe(":80", guard(nil))', [0, 1]),
+    ("server literal without Handler",
+     'http.HandleFunc("/a", h)\n\tsrv := &http.Server{Addr: ":81"}\n\tgo srv.ListenAndServe()\n'
+     '\t_ = http.ListenAndServe(":80", guard(nil))', [0, 1]),
+    ("server literal with nil Handler",
+     'http.HandleFunc("/a", h)\n\tsrv := &http.Server{Addr: ":81", Handler: nil}\n\tgo srv.ListenAndServe()\n'
+     '\t_ = http.ListenAndServe(":80", guard(nil))', [0, 1]),
+    ("single wrapped serve",
+     'http.HandleFunc("/a", h)\n\t_ = http.ListenAndServe(":80", guard(http.DefaultServeMux))', [1]),
+])
+def test_bare_default_mux_serve_is_recorded(tmp_path, name, body, wrappers):
+    from languages.go.auth import resolve
+    from languages.go.tables import load_tables
+    _write(tmp_path, "main.go", NETHTTP + f"func main() {{\n\t{body}\n}}\n\n" + GUARD + SERVER_FUNCS)
+    f = _facts(tmp_path)
+    [route] = f.routes
+    assert sorted(len(w.middleware) for w in f.root_wrappers) == wrappers, name
+    assert {w.router for w in f.root_wrappers} == {route.router}, name
+    v = resolve(route, f, load_tables())
+    if len(wrappers) == 1:
+        assert v.state == "protected", (name, v.reasons)
+    else:
+        assert v.state == "unknown", (name, v.state)
+        assert any(r.startswith("also served without the wrapper at main.go:") for r in v.reasons), name
+
+
+# -- a pass before the credential check -----------------------------------------------
+
+def _mw_behaviours(tmp_path, head, funcs):
+    _write(tmp_path, "main.go", head + funcs)
+    f = _facts(tmp_path)
+    return {m.name: (m.behaviour, m.reason) for r in f.routes for m in r.middleware}
+
+
+def test_pass_before_the_credential_check_is_unknown_not_denies(tmp_path):
+    body = ("func {n}(next http.Handler) http.Handler {{\n\treturn http.HandlerFunc("
+            "func(w http.ResponseWriter, r *http.Request) {{\n{pre}"
+            '\t\tif r.Header.Get("Authorization") != "good" {{\n\t\t\thttp.Error(w, "no", 401)\n'
+            "\t\t\treturn\n\t\t}}\n\t\tnext.ServeHTTP(w, r)\n\t}})\n}}\n\n")
+    options = ('\t\tif r.Method == "OPTIONS" {\n\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n\t\t}\n')
+    health = ('\t\tif r.URL.Path == "/health" {\n\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n\t\t}\n')
+    optional = ('\t\ttok := r.Header.Get("Authorization")\n\t\tif tok == "" {\n'
+                "\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n\t\t}\n")
+    funcs = (body.format(n="options", pre=options) + body.format(n="health", pre=health)
+             + body.format(n="optional", pre=optional).replace('r.Header.Get("Authorization") != "good"', 'tok != "good"')
+             + body.format(n="normal", pre="") + HTTP_H)
+    main = ("func main() {\n\tmux := http.NewServeMux()\n"
+            + "".join(f'\tmux.Handle("/{n}", {n}(http.HandlerFunc(h)))\n' for n in ("options", "health", "optional", "normal"))
+            + "}\n\n")
+    got = _mw_behaviours(tmp_path, NETHTTP, main + funcs)
+    for n in ("options", "health", "optional"):
+        beh, why = got[n]
+        assert beh == "unknown" and why.startswith("requests can pass before the credential check at main.go:"), (n, got[n])
+    assert got["normal"] == ("denies", None)
+
+
+def test_gin_pass_before_the_credential_check_is_unknown_not_denies(tmp_path):
+    funcs = (
+        'func options(c *gin.Context) {\n\tif c.Request.Method == "OPTIONS" {\n\t\tc.Next()\n\t\treturn\n\t}\n'
+        '\tif c.GetHeader("Authorization") == "" {\n\t\tc.AbortWithStatus(401)\n\t\treturn\n\t}\n\tc.Next()\n}\n\n'
+        'func bare(c *gin.Context) {\n\tif c.Request.URL.Path == "/health" {\n\t\treturn\n\t}\n'
+        '\tif c.GetHeader("Authorization") == "" {\n\t\tc.AbortWithStatus(401)\n\t\treturn\n\t}\n\tc.Next()\n}\n\n'
+        'func normal(c *gin.Context) {\n'
+        '\tif c.GetHeader("Authorization") == "" {\n\t\tc.AbortWithStatus(401)\n\t\treturn\n\t}\n\tc.Next()\n}\n\n'
+        "func h(c *gin.Context) {}\n\n"
+        'func main() {\n\tr := gin.Default()\n\tr.GET("/a", options, h)\n\tr.GET("/b", bare, h)\n'
+        '\tr.GET("/c", normal, h)\n}\n')
+    got = _mw_behaviours(tmp_path, GIN, funcs)
+    for n in ("options", "bare"):
+        beh, why = got[n]
+        assert beh == "unknown" and why.startswith("requests can pass before the credential check at main.go:"), (n, got[n])
+    assert got["normal"] == ("denies", None)

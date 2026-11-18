@@ -5,6 +5,7 @@ import (
 	"go/types"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1052,5 +1053,157 @@ func handlerClean(w http.ResponseWriter, r *http.Request) {
 	}
 	if got := w.handler(t, "handlerClean", "net_http"); got != "denies" {
 		t.Fatalf("handlerClean = %q, want denies", got)
+	}
+}
+
+const passWant = "requests can pass before the credential check at main.go:"
+
+// passLine is the line (in the generated main.go) of the first bare `return` at the
+// given indent inside the function, which in these shapes is the passing branch's.
+func passLine(t *testing.T, src, fn string) string {
+	t.Helper()
+	lines := strings.Split(httpHead+src, "\n")
+	in := false
+	for i, l := range lines {
+		if strings.HasPrefix(l, "func "+fn+"(") {
+			in = true
+		}
+		if in && strings.TrimSpace(l) == "return" {
+			return strconv.Itoa(i + 1)
+		}
+	}
+	t.Fatalf("no return in %s", fn)
+	return ""
+}
+
+func TestPassBeforeCredentialCheckIsNotDenies(t *testing.T) {
+	src := `
+func options(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "OPTIONS" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func optional(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := r.Header.Get("Authorization")
+		if tok == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if tok != "good" {
+			http.Error(w, "x", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func health(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func normal(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func errFallsThrough(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := parse(r.Header.Get("Authorization"))
+		if err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "x" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func parse(s string) (string, error) { return s, nil }
+`
+	w := httpApp(t, src)
+	for _, name := range []string{"options", "optional", "health"} {
+		got := w.classify(t, name, "net_http")
+		if got.Behaviour != "unknown" || got.Reason != passWant+passLine(t, src, name) {
+			t.Fatalf("%s = %+v, want unknown with %q", name, got, passWant+passLine(t, src, name))
+		}
+	}
+	if got := w.classify(t, "normal", "net_http"); got.Behaviour != "denies" || got.Reason != "" {
+		t.Fatalf("normal = %+v, want denies", got)
+	}
+	// a pass inside an err branch stays the fail_open case
+	if got := w.classify(t, "errFallsThrough", "net_http"); got.Behaviour != "fail_open" {
+		t.Fatalf("errFallsThrough = %+v, want fail_open", got)
+	}
+}
+
+func TestPassBeforeCredentialCheckGin(t *testing.T) {
+	w := ginApp(t, `
+func options(c *gin.Context) {
+	if c.Request.Method == "OPTIONS" {
+		c.Next()
+		return
+	}
+	if c.GetHeader("Authorization") == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func bareReturn(c *gin.Context) {
+	if c.Request.URL.Path == "/health" {
+		return
+	}
+	if c.GetHeader("Authorization") == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func normal(c *gin.Context) {
+	if c.GetHeader("Authorization") == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+`)
+	for _, name := range []string{"options", "bareReturn"} {
+		got := w.classify(t, name, "gin")
+		if got.Behaviour != "unknown" || !strings.HasPrefix(got.Reason, passWant) {
+			t.Fatalf("%s = %+v, want unknown with a pass-before-check reason", name, got)
+		}
+	}
+	if got := w.classify(t, "normal", "gin"); got.Behaviour != "denies" || got.Reason != "" {
+		t.Fatalf("normal = %+v, want denies", got)
 	}
 }

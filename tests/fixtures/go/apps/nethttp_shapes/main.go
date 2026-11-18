@@ -30,6 +30,9 @@ func main() {
 	mux.Handle("/methodscoped", methodScoped(http.HandlerFunc(h)))
 	mux.Handle("/presence", presenceDeny(http.HandlerFunc(h)))
 	mux.Handle("/basic", basicTerms(http.HandlerFunc(h)))
+	mux.Handle("/options", optionsBypass(http.HandlerFunc(h)))
+	mux.Handle("/optional", optionalAuth(http.HandlerFunc(h)))
+	mux.Handle("/health", healthBypass(http.HandlerFunc(h)))
 }
 
 func singlePath(next http.Handler) http.Handler {
@@ -220,6 +223,52 @@ func presenceDeny(next http.Handler) http.Handler {
 func basicTerms(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if user, pass, ok := r.BasicAuth(); !ok || user != "admin" || pass != "secret" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// optionsBypass lets OPTIONS requests through before the credential check.
+func optionsBypass(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "OPTIONS" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// optionalAuth lets a request without a credential through and checks one that has it.
+func optionalAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := r.Header.Get("Authorization")
+		if tok == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if tok != "good" {
+			http.Error(w, "x", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// healthBypass lets one path through before the credential check.
+func healthBypass(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") == "" {
 			http.Error(w, "no", 401)
 			return
 		}

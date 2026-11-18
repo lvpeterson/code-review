@@ -13,6 +13,10 @@ func main() {
 	r.GET("/e", writerFallsOff, h)
 	r.GET("/f", abortFallsOff, h)
 	r.GET("/g", writerCondHelper, h)
+	r.GET("/h", ginOptions, h)
+	r.GET("/i", ginOptional, h)
+	r.GET("/j", ginHealth, h)
+	r.GET("/k", ginNormal, h)
 }
 
 // a writer without Abort does not stop the chain
@@ -70,6 +74,52 @@ func maybeAbort(c *gin.Context) {
 func writerCondHelper(c *gin.Context) {
 	if c.GetHeader("Authorization") == "" {
 		maybeAbort(c)
+	}
+	c.Next()
+}
+
+// the request passes on before the credential check
+func ginOptions(c *gin.Context) {
+	if c.Request.Method == "OPTIONS" {
+		c.Next()
+		return
+	}
+	if c.GetHeader("Authorization") == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func ginOptional(c *gin.Context) {
+	tok := c.GetHeader("Authorization")
+	if tok == "" {
+		c.Next()
+		return
+	}
+	if tok != "good" {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+// a bare return also leaves the chain running
+func ginHealth(c *gin.Context) {
+	if c.Request.URL.Path == "/health" {
+		return
+	}
+	if c.GetHeader("Authorization") == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func ginNormal(c *gin.Context) {
+	if c.GetHeader("Authorization") == "" {
+		c.AbortWithStatus(401)
+		return
 	}
 	c.Next()
 }

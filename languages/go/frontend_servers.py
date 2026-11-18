@@ -15,14 +15,20 @@ def _unparen(node: Node | None) -> Node | None:
 
 
 class ServerOps:
-    def _on_serve(self, n: Node, handler: Node, ctx, extra_cond: bool = False) -> None:
+    def _on_serve(self, n: Node, handler: Node | None, ctx, extra_cond: bool = False) -> None:
         """A served handler: wrappers around a router become a root wrapper of it (an empty
-        one when the router is served bare)."""
-        terminal, wrappers, _ = self._unwrap(handler, ctx)
+        one when the router is served bare). No handler node at all (an http.Server whose
+        Handler is unset) or a nil one is the default mux served bare; it is the router the
+        package-level HandleFunc routes use."""
+        if handler is None:
+            terminal, wrappers = None, []
+        else:
+            terminal, wrappers, _ = self._unwrap(handler, ctx)
         cond = extra_cond or any(self._ambig_key(w, ctx) in self.ambig for w in wrappers)
         refs = self._wrapper_refs(wrappers, ctx, "net_http")
-        rid = self._resolve_router(terminal, ctx) if terminal.type in ("identifier", "selector_expression") else None
-        if rid is None and _t(terminal) == "nil" and refs:
+        rid = (self._resolve_router(terminal, ctx)
+               if terminal is not None and terminal.type in ("identifier", "selector_expression") else None)
+        if rid is None and (terminal is None or _t(terminal) == "nil"):
             rid = self._default_mux_id(ctx, n)
         # a serve call without a wrapper is recorded too (empty middleware list): a router
         # served both bare and wrapped is not protected by the wrapper alone
@@ -158,6 +164,9 @@ class ServerOps:
         handlers, known = self._server_handlers(op, ctx)
         if not known:
             self.notes.append(f"server handler not followed at {ctx.f.rel}:{_line(n)}")
+            return True
+        if not handlers:   # a server literal with no Handler serves the default mux, bare
+            self._on_serve(n, None, ctx)
             return True
         for h, cond in handlers:
             self._on_serve(n, h, ctx, cond or len(handlers) > 1)

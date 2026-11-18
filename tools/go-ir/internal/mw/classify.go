@@ -13,6 +13,7 @@ import (
 	"go/types"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
@@ -69,6 +70,9 @@ func Classify(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *
 		if an.failOpen {
 			return Result{"fail_open", an.readsCreds, ""}
 		}
+		if an.bypass != "" {
+			return Result{"unknown", an.readsCreds, an.bypass}
+		}
 		return Result{"denies", an.readsCreds, ""}
 	case an.denyScoped:
 		if an.failOpen {
@@ -111,6 +115,7 @@ type analysis struct {
 	denyData, denyGeneral, denyOther bool
 	denyScoped                       bool // a credential deny whose condition is conjunctive, path-scoped or inverted
 	early                            string
+	bypass                           string // requests can pass before the credential check (reason text)
 	nextFound, failOpen              bool
 	readsCreds, authCalls            bool
 	factory                          bool   // more than one way a factory can return its handler
@@ -176,6 +181,8 @@ type analyzer struct {
 	eassign  map[string][]posVal
 	denyMemo map[*unit]int
 	exits    []state
+	exitAt   []token.Pos // source position of each exit (the return, or the end of the body)
+	prog     *load.Program
 	unmodelled string
 	minKind    int // 2 in a gin middleware (aborts only), else 1
 	byp      struct{ open, through, writer bool }
@@ -202,7 +209,7 @@ func newAnalyzer(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, pro
 		return nil
 	}
 	return &analyzer{idx: idx, t: t, fw: framework, spec: spec, u: u, fd: u.file, info: u.info(),
-		imports: u.file.imports, denyMemo: map[*unit]int{}}
+		imports: u.file.imports, denyMemo: map[*unit]int{}, prog: prog}
 }
 
 // params lists every named parameter, receiver and result in the function and
@@ -779,6 +786,32 @@ func (a *analyzer) header(nodes ...ast.Node) {
 	}
 }
 
+// bypassReason: the earliest exit that reaches next (or, in gin, leaves the chain
+// running) without a deny, when a deny exit lies after it in source order. Requests
+// on that path skip every later credential check. A pass inside a branch whose own
+// condition is a credential test leaves the later deny non-credential-tied already,
+// so no exception is needed here. Err-branch passes are the fail_open case and are
+// left to it.
+func (a *analyzer) bypassReason(implicitNext bool) string {
+	var first token.Pos
+	for i, st := range a.exits {
+		if st.d || st.e || !(st.n || implicitNext) {
+			continue
+		}
+		pos := a.exitAt[i]
+		for j, dn := range a.exits {
+			if !dn.n && dn.d && a.exitAt[j] > pos && (first == 0 || pos < first) {
+				first = pos
+			}
+		}
+	}
+	if first == 0 || a.fd == nil || a.fd.tf == nil {
+		return ""
+	}
+	return "requests can pass before the credential check at " + a.prog.Rel(a.fd.tf.Name()) + ":" +
+		strconv.Itoa(a.fd.tf.Line(first))
+}
+
 func (a *analyzer) noteExit(st state) {
 	if st.w && !st.d { // gin: a response without Abort leaves the chain running
 		if st.wc || st.we {
@@ -1005,6 +1038,7 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 			q = q.apply(nx, dn, un, wr)
 			a.noteExit(q)
 			a.exits = append(a.exits, q)
+			a.exitAt = append(a.exitAt, x.Pos())
 		}
 		return nil
 	}
@@ -1158,7 +1192,7 @@ func (a *analyzer) analyze(middleware bool) analysis {
 		}
 	})
 
-	a.exits = nil
+	a.exits, a.exitAt = nil, nil
 	a.byp.open, a.byp.through, a.byp.writer = false, false, false
 	a.unmodelled = ""
 	ends := a.block(body.List, []state{{}})
@@ -1167,6 +1201,7 @@ func (a *analyzer) analyze(middleware bool) analysis {
 		q := st
 		q.n = st.n || (implicitNext && !st.d)
 		a.exits = append(a.exits, q)
+		a.exitAt = append(a.exitAt, body.Rbrace)
 		if middleware && !(st.n || implicitNext) && !st.d {
 			an.early = "falls off the end without calling next"
 			if a.fw == "fiber" {
@@ -1195,6 +1230,9 @@ func (a *analyzer) analyze(middleware bool) analysis {
 		if st.u {
 			an.uncertain = true
 		}
+	}
+	if middleware {
+		an.bypass = a.bypassReason(implicitNext)
 	}
 	an.fallOpen, an.fallThrough, an.writerThrough = a.byp.open, a.byp.through, a.byp.writer
 	an.unmodelled = a.unmodelled

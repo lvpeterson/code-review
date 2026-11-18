@@ -66,5 +66,17 @@
   "basicTerms": [
     "denies",
     null
+  ],
+  "optionsBypass": [
+    "unknown",
+    "requests can pass before the credential check at main.go:238"
+  ],
+  "optionalAuth": [
+    "unknown",
+    "requests can pass before the credential check at main.go:254"
+  ],
+  "healthBypass": [
+    "unknown",
+    "requests can pass before the credential check at main.go:269"
   ]
 }

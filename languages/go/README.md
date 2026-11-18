@@ -75,14 +75,23 @@ holds the tree-sitter helpers those scans use.
   non-credential conjunct or disjunct, a non-credential enclosing branch
   (including the `else` of one), or a presence test (`!= ""`, `!= nil`)
   makes the middleware or handler unknown with the reason "deny condition is
-  conjunctive, path-scoped or inverted". A guard that returns early before the
-  credential test (`if r.Method == "OPTIONS" { next; return }`) is not an
-  enclosing condition and is not examined.
+  conjunctive, path-scoped or inverted".
+- A middleware with an exit that reaches next (gin: also a bare return or falling
+  off the end) without a deny, placed before a deny exit in source order, is
+  `unknown` with the reason "requests can pass before the credential check at
+  <file>:<line>" (the line of that exit), never `denies`. This covers the
+  OPTIONS, health-path and optional-auth shapes (`if tok == "" { next; return }`).
+  A pass inside an err branch stays the `fail_open` case. The check is positional:
+  it does not prove the pass is reachable.
 - A router served by more than one `http.Serve*` call is protected by a root
   wrapper only when every serve call is wrapped with a denying middleware: a
   bare serve is recorded as a root wrapper with an empty middleware list and
   the route is unknown ("also served without the wrapper at <file>:<line>").
-  A bare `http.ListenAndServe(addr, nil)` (default mux) is not recorded.
+  A bare default-mux serve (`ListenAndServe`, `ListenAndServeTLS`, `Serve` or
+  `ServeTLS` with a nil handler, or an `http.Server` literal whose Handler is unset
+  or nil) is recorded the same way on the router the package-level `http.HandleFunc`
+  routes use. A server value built outside the function that serves it is not
+  followed (a note is recorded).
 - In the degraded front end, credential taint follows source order, not the
   control-flow graph (the helper runs the same algorithm over the same
   source order; the parity test checks that the two do not disagree on safety).

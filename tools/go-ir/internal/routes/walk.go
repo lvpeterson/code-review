@@ -436,6 +436,11 @@ func (s *scan) onCall(call *ast.CallExpr, c *fnCtx, st wstate) {
 			s.note("server handler not followed at %s:%d", file, line)
 			return
 		}
+		if len(hs) == 0 {
+			// a server literal with no Handler serves the default mux, bare
+			s.onServe(call, nil, c, st)
+			return
+		}
 		for _, h := range hs {
 			st2 := st
 			st2.cond = st2.cond || h.cond || len(hs) > 1

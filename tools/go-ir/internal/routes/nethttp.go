@@ -50,15 +50,24 @@ type event struct {
 
 // onServe handles http.ListenAndServe(addr, h) and srv.ListenAndServe() with
 // the handler h: wrappers around a router become a root wrapper of it (an empty
-// one when the router is served bare).
+// one when the router is served bare). A nil handler (no handler expression at
+// all: an http.Server whose Handler is unset, or an explicit nil) is the default
+// mux served bare; it resolves the router the package-level HandleFunc routes use.
 func (s *scan) onServe(call *ast.CallExpr, handler ast.Expr, c *fnCtx, st wstate) {
-	terminal, wrappers, _, ro := s.unwrapRouter(handler, c, 0)
+	var terminal ast.Expr
+	var wrappers []*ast.CallExpr
+	var ro *router
+	if handler == nil {
+		ro = s.defaultMuxRouter(call, c)
+	} else {
+		terminal, wrappers, _, ro = s.unwrapRouter(handler, c, 0)
+	}
 	for _, w := range wrappers {
 		if s.ambig[w] {
 			st.cond = true
 		}
 	}
-	if ro == nil && isNilIdent(terminal) && len(wrappers) > 0 {
+	if ro == nil && terminal != nil && isNilIdent(terminal) {
 		ro = s.defaultMuxRouter(call, c)
 	}
 	if ro == nil {

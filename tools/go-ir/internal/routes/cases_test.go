@@ -598,3 +598,45 @@ func TestGrpcStreamInterceptorDoesNotCoverUnknownKind(t *testing.T) {
 		t.Fatalf("an unknown-kind method is never covered: %+v %v", r.Wrappers, r.Notes)
 	}
 }
+
+func TestNetHTTPBareDefaultMuxServe(t *testing.T) {
+	const tail = "func authMW(next http.Handler) http.Handler { return next }\n" + httpH
+	for _, c := range []struct {
+		name, body string
+		bare, all  int // wrappers with no middleware, wrappers in all
+	}{
+		{"nil handler beside a wrapped DefaultServeMux",
+			"\thttp.HandleFunc(\"/a\", h)\n\tgo http.ListenAndServe(\":81\", nil)\n\thttp.ListenAndServe(\":80\", authMW(http.DefaultServeMux))\n", 1, 2},
+		{"nil handler beside a wrapped nil",
+			"\thttp.HandleFunc(\"/a\", h)\n\tgo http.ListenAndServe(\":81\", nil)\n\thttp.ListenAndServe(\":80\", authMW(nil))\n", 1, 2},
+		{"TLS nil handler",
+			"\thttp.HandleFunc(\"/a\", h)\n\tgo http.ListenAndServeTLS(\":81\", \"c\", \"k\", nil)\n\thttp.ListenAndServe(\":80\", authMW(nil))\n", 1, 2},
+		{"Serve nil handler",
+			"\thttp.HandleFunc(\"/a\", h)\n\tgo http.Serve(nil, nil)\n\thttp.ListenAndServe(\":80\", authMW(nil))\n", 1, 2},
+		{"ServeTLS nil handler",
+			"\thttp.HandleFunc(\"/a\", h)\n\tgo http.ServeTLS(nil, nil, \"c\", \"k\")\n\thttp.ListenAndServe(\":80\", authMW(nil))\n", 1, 2},
+		{"server literal without Handler",
+			"\thttp.HandleFunc(\"/a\", h)\n\tsrv := &http.Server{Addr: \":81\"}\n\tgo srv.ListenAndServe()\n\thttp.ListenAndServe(\":80\", authMW(nil))\n", 1, 2},
+		{"server literal with nil Handler",
+			"\thttp.HandleFunc(\"/a\", h)\n\tsrv := &http.Server{Addr: \":81\", Handler: nil}\n\tgo srv.ListenAndServe()\n\thttp.ListenAndServe(\":80\", authMW(nil))\n", 1, 2},
+		{"a single wrapped serve",
+			"\thttp.HandleFunc(\"/a\", h)\n\thttp.ListenAndServe(\":80\", authMW(http.DefaultServeMux))\n", 0, 1},
+	} {
+		r := one(t, "nethttp", httpHead+"func main() {\n"+c.body+"}\n\n"+tail)
+		mux := routerOfRoute(t, r, "/a")
+		bare := 0
+		for _, w := range r.Wrappers {
+			if w.Router != mux.ID {
+				dump(t, r)
+				t.Fatalf("%s: wrapper on router %s, routes use %s", c.name, w.Router, mux.ID)
+			}
+			if len(w.Middleware) == 0 {
+				bare++
+			}
+		}
+		if bare != c.bare || len(r.Wrappers) != c.all {
+			dump(t, r)
+			t.Fatalf("%s: %d bare of %d wrappers, want %d of %d", c.name, bare, len(r.Wrappers), c.bare, c.all)
+		}
+	}
+}

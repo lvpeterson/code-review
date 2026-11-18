@@ -5,5 +5,9 @@
   "writerOther": ["unknown", "gin response without Abort continues the chain"],
   "writerFallsOff": ["fail_open", null],
   "abortFallsOff": ["denies", null],
-  "writerCondHelper": ["unknown", "helper denies on some paths only"]
+  "writerCondHelper": ["unknown", "helper denies on some paths only"],
+  "ginOptions": ["unknown", "requests can pass before the credential check at main.go:85"],
+  "ginOptional": ["unknown", "requests can pass before the credential check at main.go:98"],
+  "ginHealth": ["unknown", "requests can pass before the credential check at main.go:110"],
+  "ginNormal": ["denies", null]
 }

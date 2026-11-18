@@ -218,6 +218,7 @@ class _Analysis:
     fall_through: bool = False
     writer_through: bool = False
     uncertain: bool = False
+    bypass: str | None = None   # requests can pass before the credential check (reason text)
     unmodelled: str | None = None
     next_found: bool = False
     fail_open: bool = False
@@ -225,7 +226,8 @@ class _Analysis:
     auth_calls: bool = False
 
 
-def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, middleware: bool) -> _Analysis:
+def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, middleware: bool,
+             file: str = "") -> _Analysis:
     tables = load_tables()
     spec = tables.frameworks[framework]
     siblings = siblings or {}
@@ -480,6 +482,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             byp["open" if (st.dc or st.de) else "through"] = True
 
     exits: list[_St] = []
+    exit_at: list[tuple[int, int]] = []   # (byte offset, line) of each exit
 
     def run_block(stmts, states):
         for s in stmts:
@@ -550,6 +553,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 q = _apply(st, nx, dn, un, wr)
                 note_exit(q)
                 exits.append(q)
+                exit_at.append((s.start_byte, s.start_point[0] + 1))
             return set()
         if t == "expression_statement" and _t(s).startswith("panic("):
             return set()
@@ -560,6 +564,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     for st in ends:
         note_exit(st)   # explicit next only: an implicit next follows an abort
         exits.append(st._replace(n=st.n or (implicit_next and not st.d)))
+        exit_at.append((body.end_byte, body.end_point[0] + 1))
         if middleware and not (st.n or implicit_next) and not st.d:
             a.early = ("fiber middleware ends without Next" if framework == "fiber"
                        else "falls off the end without calling next")
@@ -577,6 +582,19 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                        else "early return without calling next")
     if any(st.u for st in exits):
         a.uncertain = True
+    if middleware:
+        # the earliest exit that reaches next (gin: leaves the chain running) without a deny,
+        # with a deny exit after it in source order: requests on it skip the later check
+        # (err-branch passes are the fail_open case and are left to it)
+        first = None
+        for st, at in zip(exits, exit_at):
+            if st.d or st.e or not (st.n or implicit_next):
+                continue
+            if any(not o.n and o.d and oa[0] > at[0] for o, oa in zip(exits, exit_at)):
+                if first is None or at[0] < first[0]:
+                    first = at
+        if first is not None:
+            a.bypass = f"requests can pass before the credential check at {file}:{first[1]}"
     a.fall_open, a.fall_through, a.writer_through = byp["open"], byp["through"], byp["writer"]
     if (a.deny_data or a.deny_scoped) and any(st.n and not st.d and st.e for st in exits):
         a.fail_open = True
@@ -601,9 +619,11 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
 
 
 def _classify_middleware(fn_node: Node, src: bytes, framework: str,
-                         siblings: dict[str, Node] | None = None) -> tuple[str, bool, str | None]:
-    """(behaviour, reads_credentials, reason) for a middleware function body."""
-    a = _analyze(fn_node, framework, siblings, True)
+                         siblings: dict[str, Node] | None = None,
+                         file: str = "") -> tuple[str, bool, str | None]:
+    """(behaviour, reads_credentials, reason) for a middleware function body; ``file`` is the
+    scan-relative path of the file that holds it (named in the pass-before-check reason)."""
+    a = _analyze(fn_node, framework, siblings, True, file)
     if a.unmodelled:
         return "unknown", a.reads_creds, a.unmodelled
     if a.factory:
@@ -617,7 +637,11 @@ def _classify_middleware(fn_node: Node, src: bytes, framework: str,
     if a.uncertain:
         return "unknown", a.reads_creds, "helper denies on some paths only"
     if a.deny_data:
-        return ("fail_open" if a.fail_open else "denies"), a.reads_creds, None
+        if a.fail_open:
+            return "fail_open", a.reads_creds, None
+        if a.bypass:
+            return "unknown", a.reads_creds, a.bypass
+        return "denies", a.reads_creds, None
     if a.deny_scoped:
         if a.fail_open:
             return "fail_open", a.reads_creds, None

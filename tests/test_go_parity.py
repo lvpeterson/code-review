@@ -30,6 +30,11 @@ EXPECTED_NO_ROUTES = {"broken", "newergo", "nodots", "nogomod", "workspace", "ws
 EXPECTED_STATES = {
     # one mux (and a mounted sub-mux) served both wrapped and bare; a second mux only wrapped
     "nethttp_multiserve": {"/a": "unknown", "/b": "unknown", "/only": "protected"},
+    # package-level routes: the default mux served bare (nil handler or a Handler-less server
+    # literal) beside a wrapped serve is unknown; served only wrapped it is protected
+    "nethttp_defaultmux": {"/a": "unknown", "/b": "unknown"},
+    "nethttp_defaultmux_server": {"/a": "unknown"},
+    "nethttp_defaultmux_single": {"/a": "protected"},
 }
 
 
