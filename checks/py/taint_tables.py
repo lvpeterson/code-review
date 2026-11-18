@@ -137,6 +137,8 @@ Cond = Callable[[SinkSpec, str, ast.Call, frozenset], Optional[SinkSpec]]
 
 def _c_subprocess(spec, q, call, imports):
     shell = _kw(call, "shell")
+    if any(k.arg is None for k in call.keywords):
+        return dataclasses.replace(spec, args=("*",))  # **opts may carry shell=True
     if shell is not None and _const_truthy(shell) is not False:
         return dataclasses.replace(spec, args=("*",))  # shell=True, or not provably False
     first = _arg(call, 0, "args")
@@ -173,7 +175,8 @@ def _c_torch_load(spec, q, call, imports):
 
 
 def _c_xml(spec, q, call, imports):
-    if any(m == "defusedxml" or m.startswith("defusedxml.") for m in imports):
+    # defusedxml only replaces the stdlib parsers; it never makes lxml safe.
+    if not q.startswith("lxml.") and any(m == "defusedxml" or m.startswith("defusedxml.") for m in imports):
         return None
     if q.startswith("lxml."):
         parser = _arg(call, 1, "parser")
@@ -185,7 +188,7 @@ def _c_xml(spec, q, call, imports):
 
 def _c_log(spec, q, call, imports):
     idx = spec.args[0]
-    return spec if _built_message(_arg(call, idx)) else None
+    return spec if _built_message(_arg(call, idx, "msg")) else None
 
 
 _NOSQL_RECV = re.compile(r"(?i)coll|collection|db|mongo|table")
@@ -231,19 +234,20 @@ _row("subprocess.getoutput subprocess.getstatusoutput", _S("CMD-001", "cmd", (0,
 _row("eval exec compile builtins.eval builtins.exec builtins.compile importlib.import_module __import__",
      _S("PY-INJ-001", "code", (0,), "LMB-002"))
 
-_row("flask.render_template_string", _S("PY-SSTI-001", "ssti", (0, "source")))
-_row("jinja2.Template django.template.Template *.from_string", _S("PY-SSTI-001", "ssti", (0,)))
+_row("flask.render_template_string flask.templating.render_template_string", _S("PY-SSTI-001", "ssti", (0, "source")))
+_row("jinja2.Template jinja2.environment.Template django.template.Template *.from_string", _S("PY-SSTI-001", "ssti", (0,)))
 
 _PATH = _S("PATH-001", "path", ("*",), "LMB-006")
 _row("open io.open codecs.open os.remove os.unlink os.rmdir os.rename os.replace os.makedirs os.listdir "
-     "shutil.* pathlib.Path flask.send_file fastapi.responses.FileResponse starlette.responses.FileResponse "
-     "django.http.FileResponse *.extract *.extractall", _PATH)
+     "shutil.* pathlib.Path flask.send_file flask.helpers.send_file fastapi.responses.FileResponse starlette.responses.FileResponse "
+     "django.http.FileResponse django.http.response.FileResponse *.extract *.extractall", _PATH)
 # os.path.join is deliberately not a sink: the result propagates and the
 # consuming call is the sink.
 
-_row("flask.redirect", _S("REDIRECT-001", "redirect", (0, "location")))
+_row("flask.redirect flask.helpers.redirect werkzeug.utils.redirect", _S("REDIRECT-001", "redirect", (0, "location")))
 _row("django.shortcuts.redirect", _S("REDIRECT-001", "redirect", (0, "to")))
 _row("django.http.HttpResponseRedirect django.http.HttpResponsePermanentRedirect "
+     "django.http.response.HttpResponseRedirect django.http.response.HttpResponsePermanentRedirect "
      "fastapi.responses.RedirectResponse starlette.responses.RedirectResponse",
      _S("REDIRECT-001", "redirect", (0, "url", "redirect_to")))
 
@@ -326,6 +330,8 @@ def _lookup(q: str) -> list:
 def match_sinks(qualified: str, call: ast.Call, module_imports: frozenset = frozenset()) -> list:
     """Every sink row that applies to this call (`*.extra` is both SQL and sort)."""
     out: list = []
+    if (not qualified or "." not in qualified) and isinstance(call.func, ast.Attribute):
+        qualified = "*." + call.func.attr  # receiver is not a name chain (conn.cursor().execute)
     for spec, cond in _lookup(qualified):
         s = cond(spec, qualified, call, module_imports) if cond else spec
         if s is not None:
@@ -372,7 +378,8 @@ _UPSTREAM_MODULES = ("requests.", "httpx.", "urllib.request.", "aiohttp.")
 _UPSTREAM_READERS = frozenset({"json", "text", "content", "read"})
 _UPSTREAM_CALLS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "request", "send",
                              "urlopen", "fetch"})
-_CLIENTISH = re.compile(r"(?i)sess|client|http|request|api|urllib")
+_CLIENTISH = re.compile(r"(?i)sess|client|http|urllib")
+_REQUEST_ROOTS = frozenset({"request", "req"})  # inbound request objects, never upstream responses
 
 
 def is_upstream_response_call(expr: ast.AST) -> bool:
@@ -385,7 +392,10 @@ def is_upstream_response_call(expr: ast.AST) -> bool:
     if name.startswith(_UPSTREAM_MODULES) or name == "urlopen":
         return True
     if isinstance(expr.func, ast.Attribute) and expr.func.attr in _UPSTREAM_CALLS:
-        return any(_CLIENTISH.search(n) for n in _receiver_names(expr.func))
+        names = _receiver_names(expr.func)
+        if any(n in _REQUEST_ROOTS for n in names):
+            return False
+        return any(_CLIENTISH.search(n) for n in names)
     return False
 
 
@@ -401,6 +411,7 @@ def match_upstream(call_expr: ast.AST) -> bool:
 
 # --- sanitizers -------------------------------------------------------------------
 
+# "datetime.*" is a prefix pattern: match through is_type_sanitizer(), not `in`.
 TYPE_SANITIZERS: frozenset = frozenset({
     "int", "float", "bool", "uuid.UUID", "decimal.Decimal", "datetime.*",
 })

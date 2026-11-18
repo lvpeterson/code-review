@@ -129,3 +129,33 @@ def test_upstream():
 def test_type_sanitizers():
     assert T.is_type_sanitizer("datetime.datetime.fromisoformat")
     assert T.is_type_sanitizer("uuid.UUID") and not T.is_type_sanitizer("str")
+
+
+# --- fix round 1 --------------------------------------------------------------
+
+def test_non_name_receivers_still_match():
+    assert sink("", "conn.cursor().execute(q)").rule == "SQLI-001"
+    assert sink("", "get_conn().execute(q)").rule == "SQLI-001"
+    assert {s.rule for s in T.match_sinks("", call("session.query(M).extra(where=[w])"))} == {"SQLI-001", "SORT-001"}
+
+
+def test_upstream_rejects_inbound_request_objects():
+    for src in ("request.args.get('x')", "request.files.get('f').read()", "self.api.get(u).json()"):
+        assert not T.match_upstream(ast.parse(src, mode="eval").body)
+    for src in ("requests.get(u).json()", "httpx.get(u).text", "client.get(u).json()"):
+        assert T.match_upstream(ast.parse(src, mode="eval").body)
+
+
+def test_defusedxml_does_not_cover_lxml():
+    imp = frozenset({"defusedxml.ElementTree"})
+    assert sink("lxml.etree.fromstring", "lxml.etree.fromstring(s)", module_imports=imp).rule == "XML-001"
+    assert sink("xml.etree.ElementTree.fromstring", "x.fromstring(s)", module_imports=imp) is None
+
+
+def test_subprocess_kwargs_and_log_msg_kw_and_aliases():
+    assert sink("subprocess.run", "subprocess.run(['ls', x], **opts)").args == ("*",)
+    assert sink("*.info", "logger.info(msg=f'u {u}')").rule == "PY-LOG-001"
+    assert sink("flask.templating.render_template_string", "f(s)").rule == "PY-SSTI-001"
+    assert sink("django.http.response.HttpResponseRedirect", "f(u)").rule == "REDIRECT-001"
+    assert sink("flask.helpers.send_file", "f(p)").rule == "PATH-001"
+    assert sink("werkzeug.utils.redirect", "f(u)").rule == "REDIRECT-001"
