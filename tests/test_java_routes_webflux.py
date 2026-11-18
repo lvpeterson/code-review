@@ -317,3 +317,18 @@ def test_functional_routes_record_security_path_without_base_path(tmp_path):
         "src/main/java/com/x/Router.java": SRC})
     got = {(r.path, r.meta["security_path"]) for r in rs}
     assert ("/svc/users/{id}", "/users/{id}") in got
+
+
+def test_router_local_placeholders_follow_source_order(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(H h, Ext ext) {
+    RouterFunction<ServerResponse> zeta = ext.one();
+    RouterFunction<ServerResponse> alpha = ext.two();
+    RouterFunction<ServerResponse> mid = ext.three();
+    RouterFunction<ServerResponse> beta = ext.four();
+    return route(GET("/x"), h::go);
+  }
+}
+''')})
+    assert [r.handler_name for r in rs if r.path == "<unresolved>"] == ["one", "two", "three", "four"]

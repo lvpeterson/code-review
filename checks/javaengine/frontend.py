@@ -722,7 +722,7 @@ def lower_file(path_rel: str, text: str) -> FileIR:
 
 def _lower_into(ir: FileIR, text: str) -> None:
     path_rel = ir.path
-    if text.startswith("﻿"):
+    if text.startswith("\ufeff"):
         text = text[1:]
     src = text.encode("utf-8")
     if ts.unavailable_reason():

@@ -724,7 +724,7 @@ class _Functional:
         while todo:
             node = todo.pop()
             if isinstance(node, list):
-                todo.extend(node)
+                todo.extend(reversed(node))  # popped back in source order
             elif isinstance(node, dict) and node.get("k") != "lambda":
                 k = node.get("k")
                 if k == "return" and isinstance(node.get("e"), dict):
@@ -732,8 +732,9 @@ class _Functional:
                 elif k == "local":
                     locs[node["name"]] = node
                 else:
-                    todo.extend(v for v in node.values() if isinstance(v, (dict, list)))
-        routers = {n for n, loc in locs.items()
+                    todo.extend(reversed([v for v in node.values()
+                                          if isinstance(v, (dict, list))]))
+        routers = {n: None for n, loc in locs.items()  # a dict: insertion order
                    if _base_type(loc.get("type")) in ("RouterFunction", "var")}
         for n in routers:
             init = locs[n].get("init")
@@ -742,7 +743,7 @@ class _Functional:
         for e in rets:
             self._check_returned(e, locs, routers)
 
-    def _check_returned(self, e: dict, locs: dict, routers: set) -> None:
+    def _check_returned(self, e: dict, locs: dict, routers: dict) -> None:
         k = e.get("k")
         if k == "lit" and e.get("t") == "null":
             return  # registers nothing

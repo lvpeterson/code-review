@@ -38,7 +38,7 @@ def test_method_ranges_include_annotations():
     assert (m.start_line, m.line, m.end_line) == (9, 10, 10)
 
 def test_crlf_and_bom_line_numbers():
-    crlf = "﻿" + SRC.replace("\n", "\r\n")
+    crlf = "\ufeff" + SRC.replace("\n", "\r\n")
     a = lower_file("A.java", SRC).types[0].methods[0]
     b = lower_file("A.java", crlf).types[0].methods[0]
     assert (a.line, a.end_line) == (b.line, b.end_line)
