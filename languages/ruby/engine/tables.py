@@ -164,3 +164,8 @@ REQUEST_READS = {"headers", "env", "params", "cookies", "host", "path", "url", "
                  "original_url", "query_parameters", "request_parameters", "get?", "post?", "put?", "patch?",
                  "delete?", "head?", "xhr?", "ssl?"}
 LOG_LEVELS = {"debug", "info", "warn", "error", "fatal", "tagged"}
+
+# Lookup keys whose value only a legitimate holder can supply (exact names; digests are
+# compared after hashing, so a client cannot supply one and `*_digest` is NOT accepted).
+SECRET_LOOKUP_KEYS = {"token", "api_token", "auth_token", "access_token", "authentication_token",
+                      "api_key", "remember_token", "reset_password_token", "confirmation_token"}

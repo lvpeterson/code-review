@@ -737,12 +737,12 @@ def test_r5_client_keyed_lookup_is_not_a_guard(tmp_path, body, use):
 
 @pytest.mark.parametrize("body", [
     "User.find_by(id: session[:user_id])",
-    "@current_user ||= User.find_by(id: session.fetch(:user_id, nil))",
+    "@current_user ||= User.find_by(id: session.fetch(:user_id))",
     "User.find_by(id: cookies.signed[:user_id])",
     "User.find_by(id: cookies.encrypted[:user_id])",
     "User.find_by(api_token: request.headers['X-Api-Token'])",
     "User.find_by(auth_token: params[:token])",
-    "User.find_by(secret: params[:s])",
+    "User.find_by(api_key: params[:s])",
     "User.authenticate(params[:email], params[:password])",
     "User.authenticate_by(email: params[:email], password: params[:password])",
     "id = session[:user_id]\nUser.find_by(id: id)",
@@ -778,3 +778,43 @@ def test_r5_lockfile_spec_name_exact(tmp_path):
 
 def test_r5_f2c_client_keyed_lookup_as_prefix_atom(tmp_path):
     not_denies(tmp_path, "current_user\n" + GUARD_S, extra=HELPERS + _idl("User.find_by(id: params[:u])"))
+
+
+# -- task 9 carry: literal-key store reads and exact token keys ---------------------
+@pytest.mark.parametrize("body", [
+    "User.find_by(id: session.fetch(:user_id, params[:u]))",                     # P3
+    "User.find_by(id: cookies.signed.fetch(:u, params[:x]))",                    # P4
+    "User.where(id: session.fetch(:u, params[:u])).first",                       # P15
+    "User.find_by(params[:c] => session[:user_id])",                             # P8
+    "User.find_by(id: session[params[:k]])",                                     # P5
+    "User.find_by(user_digest_id: params[:u])",                                  # P16
+    "User.find_by(id: session.fetch(:user_id) { params[:u] })",
+    "User.find_by(id: session[:user_id, params[:u]])",
+    "User.find_by(token_hint: params[:u])",
+    "User.find_by(id: cookies.encrypted[params[:k]])",
+    "User.find_by(password_digest: params[:u])",
+    "User.find_by(secret: params[:s])",
+    "@current_user ||= User.find_by(id: session.fetch(:user_id, nil))",
+    "User.find_by(secret: params[:s])",                                          # not in the exact allowlist
+    "@current_user ||= User.find_by(id: session.fetch(:user_id, nil))",          # any default: untrusted
+])
+def test_c9_untrusted_store_reads_and_keys_not_denies(tmp_path, body):
+    not_denies(tmp_path, CG_S, extra=HELPERS + _idl(body))
+
+
+@pytest.mark.parametrize("body", [
+    "User.find_by(id: session[:user_id])",
+    "User.find_by(id: session.fetch(:user_id))",
+    "User.find_by(id: cookies.signed[:user_id])",
+    "User.find_by(id: cookies.signed.fetch(:user_id))",
+    "User.find_by(api_token: request.headers[\"X-Api-Token\"])",
+    "User.find_by(remember_token: cookies[:r])",
+    "User.find_by(reset_password_token: params[:t])",
+])
+def test_c9_positive_controls_still_deny(tmp_path, body):
+    assert classify(tmp_path, CG_S, extra=HELPERS + _idl(body))[0] == DENIES
+
+
+def test_c9_lockfile_devise_spec_line_positive(tmp_path):
+    (tmp_path / "Gemfile.lock").write_text("GEM\n  specs:\n    devise (4.9.0)\n", encoding="utf-8")
+    assert classify(tmp_path, CG_S, gemfile="x")[0] == DENIES

@@ -44,6 +44,7 @@ from languages.ruby.engine.tables import (
     PURE_METHODS,
     PURE_ROOTS,
     REQUEST_READS,
+    SECRET_LOOKUP_KEYS,
     SESSION_READS,
     NON_DENYING_SUFFIXES,
     IDENTITY_IVARS,
@@ -64,7 +65,6 @@ _OR = {"or", "||"}
 _AUTH_GEMS = "devise|clearance|sorcery|authlogic|rodauth|warden"
 _GEMFILE_RE = re.compile(r"""^\s*gem\s*\(?\s*['"](?:%s)['"]""" % _AUTH_GEMS)
 _LOCK_SPEC_RE = re.compile(r"^\s+(?:%s)\s+\(" % _AUTH_GEMS)
-_SECRET_KEY_RE = re.compile(r"token|api_key|secret|digest", re.I)
 _PASSWORD_LOOKUPS = {"authenticate", "authenticate_by"}
 
 
@@ -248,9 +248,17 @@ def _is_store_read(e: Expr) -> bool:
 
 
 def _trusted_store_read(e: Expr) -> bool:
-    """session / signed or encrypted cookies / warden: not plain cookies."""
+    """session / signed or encrypted cookies / warden (not plain cookies), read
+    with a literal key: `[]` or `fetch` with exactly one literal symbol/string
+    argument, no default, no block; warden reads with no non-literal argument."""
     r = e.receiver
-    return not (r is not None and r.kind == "call" and r.name == "cookies")
+    if r is not None and r.kind == "call" and r.name == "cookies":
+        return False
+    if e.block is not None or e.block_pass is not None or e.kwargs:
+        return False
+    if e.name in ("[]", "fetch"):
+        return len(e.args) == 1 and e.args[0].kind in ("sym", "str") and isinstance(e.args[0].value, str)
+    return all(a.kind in ("sym", "str") for a in e.args)
 
 
 # -- exit detection ---------------------------------------------------------
@@ -735,7 +743,10 @@ class _Run:
                 self._client_key = "positional argument"
                 return False
         for k, v in pairs:
-            if _SECRET_KEY_RE.search(str(k)) or self._trusted_value(v, loc):
+            if k.startswith("<"):   # non-literal key (expression, constant or splat): not a lookup
+                self._client_key = "non-literal key"
+                return False
+            if k in SECRET_LOOKUP_KEYS or self._trusted_value(v, loc):
                 continue
             self._client_key = str(k)
             return False
@@ -769,7 +780,7 @@ class _Run:
         n = e.name
         if _is_store_read(e):
             if not _trusted_store_read(e):
-                self._client_key = "plain cookies"
+                self._client_key = "plain cookies or a non-literal store key"
                 return False
             return self._lookup_arg_pure(e)
         if n in _OR and e.receiver is not None:
