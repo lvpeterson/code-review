@@ -34,6 +34,7 @@ EXPECTED_STATES = {
     # literal) beside a wrapped serve is unknown; served only wrapped it is protected
     "nethttp_defaultmux": {"/a": "unknown", "/b": "unknown"},
     "nethttp_defaultmux_server": {"/a": "unknown"},
+    "nethttp_defaultmux_cond": {"/a": "unknown"},
     "nethttp_defaultmux_single": {"/a": "protected"},
 }
 

@@ -133,15 +133,18 @@ class ServerOps:
     def _server_handlers(self, op: Node, ctx) -> tuple[list[tuple[Node, bool]], bool]:
         """Values the server's Handler gets: the keyed field of its literal and every
         ``srv.Handler = h`` in the function, each with whether it sits in a branch.
-        The flag is False when the server is not built in this function."""
-        out: list[tuple[Node, bool]] = []
+        The flag is False when the server is not built in this function. A ``None`` handler
+        stands for the default mux served bare (Handler never set on some path)."""
+        out: list[tuple[Node | None, bool]] = []
         lit = self._server_literal(op, ctx)
+        keyed = False
         if lit is not None:
             body = next((c for c in lit.named_children if c.type == "literal_value"), None)
             for el in (body.named_children if body is not None else []):
                 parts = [c for c in el.named_children if c.type == "literal_element"]
                 if el.type == "keyed_element" and len(parts) == 2 and _t(parts[0]) == "Handler" \
                         and parts[1].named_children:
+                    keyed = True
                     out.append((parts[1].named_children[0], self._conditional(lit, ctx)))
         ident = _unparen(op)
         if ident is not None and ident.type == "identifier":
@@ -154,6 +157,10 @@ class ServerOps:
                 rs = list(right.named_children) if right is not None else []
                 if len(ls) == len(rs):
                     out.extend((r, self._conditional(n, ctx)) for l, r in zip(ls, rs) if _t(l) == target)
+        if lit is not None and not keyed and all(c for _, c in out):
+            # Handler unset in the literal and every assignment conditional: on some path the
+            # server serves the default mux bare (None marks that serve)
+            out.append((None, False))
         return out, lit is not None
 
     def _on_server_method(self, n: Node, op: Node | None, name: str, ctx) -> bool:
@@ -164,9 +171,6 @@ class ServerOps:
         handlers, known = self._server_handlers(op, ctx)
         if not known:
             self.notes.append(f"server handler not followed at {ctx.f.rel}:{_line(n)}")
-            return True
-        if not handlers:   # a server literal with no Handler serves the default mux, bare
-            self._on_serve(n, None, ctx)
             return True
         for h, cond in handlers:
             self._on_serve(n, h, ctx, cond or len(handlers) > 1)

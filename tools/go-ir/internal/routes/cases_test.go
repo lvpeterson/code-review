@@ -640,3 +640,28 @@ func TestNetHTTPBareDefaultMuxServe(t *testing.T) {
 		}
 	}
 }
+
+func TestNetHTTPConditionalHandlerKeepsBareDefaultMuxServe(t *testing.T) {
+	const tail = "func authMW(next http.Handler) http.Handler { return next }\n" + httpH
+	for _, c := range []struct {
+		name, body string
+		bare, all  int
+	}{
+		{"conditional assignment",
+			"\thttp.HandleFunc(\"/a\", h)\n\tsrv := &http.Server{Addr: \":81\"}\n\tif len(tail0) > 0 {\n\t\tsrv.Handler = authMW(http.DefaultServeMux)\n\t}\n\t_ = srv.ListenAndServe()\n\thttp.ListenAndServe(\":80\", authMW(http.DefaultServeMux))\n", 1, 3},
+		{"unconditional assignment",
+			"\thttp.HandleFunc(\"/a\", h)\n\tsrv := &http.Server{Addr: \":81\"}\n\tsrv.Handler = authMW(http.DefaultServeMux)\n\t_ = srv.ListenAndServe()\n", 0, 1},
+	} {
+		r := one(t, "nethttp", httpHead+"var tail0 = \"\"\n\nfunc main() {\n"+c.body+"}\n\n"+tail)
+		bare := 0
+		for _, w := range r.Wrappers {
+			if len(w.Middleware) == 0 {
+				bare++
+			}
+		}
+		if bare != c.bare || len(r.Wrappers) != c.all {
+			dump(t, r)
+			t.Fatalf("%s: %d bare of %d wrappers, want %d of %d", c.name, bare, len(r.Wrappers), c.bare, c.all)
+		}
+	}
+}

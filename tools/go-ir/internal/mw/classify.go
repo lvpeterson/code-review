@@ -805,8 +805,11 @@ func (a *analyzer) bypassReason(implicitNext bool) string {
 			}
 		}
 	}
-	if first == 0 || a.fd == nil || a.fd.tf == nil {
+	if first == 0 {
 		return ""
+	}
+	if a.fd == nil || a.fd.tf == nil { // no file to name: stay conservative
+		return "requests can pass before the credential check"
 	}
 	return "requests can pass before the credential check at " + a.prog.Rel(a.fd.tf.Name()) + ":" +
 		strconv.Itoa(a.fd.tf.Line(first))

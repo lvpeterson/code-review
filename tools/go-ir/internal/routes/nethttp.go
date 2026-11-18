@@ -135,15 +135,18 @@ type handlerWrite struct {
 
 // serverHandlers are the values a server's Handler gets: the keyed field of
 // its literal and every `srv.Handler = h` in the function, each with whether
-// it sits in a branch. known is false when the server is not built here.
+// it sits in a branch. known is false when the server is not built here. A
+// handlerWrite with a nil expr is the default mux served bare.
 func (s *scan) serverHandlers(e ast.Expr, c *fnCtx) ([]handlerWrite, bool) {
 	var out []handlerWrite
 	lit := s.serverLiteral(e, c, 0)
 	known := lit != nil
+	keyed := false
 	if lit != nil {
 		for _, el := range lit.Elts {
 			if kv, ok := el.(*ast.KeyValueExpr); ok {
 				if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Handler" {
+					keyed = true
 					out = append(out, handlerWrite{kv.Value, s.stateOfNode(c.fn, lit).cond})
 				}
 			}
@@ -167,6 +170,19 @@ func (s *scan) serverHandlers(e ast.Expr, c *fnCtx) ([]handlerWrite, bool) {
 			}
 			return true
 		})
+	}
+	if lit != nil && !keyed {
+		// Handler unset in the literal: unless some assignment is unconditional, a path
+		// serves the default mux bare (a nil expr marks that serve)
+		bare := true
+		for _, h := range out {
+			if !h.cond {
+				bare = false
+			}
+		}
+		if bare {
+			out = append(out, handlerWrite{nil, false})
+		}
 	}
 	return out, known
 }

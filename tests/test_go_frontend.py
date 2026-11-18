@@ -1295,3 +1295,37 @@ def test_gin_pass_before_the_credential_check_is_unknown_not_denies(tmp_path):
         beh, why = got[n]
         assert beh == "unknown" and why.startswith("requests can pass before the credential check at main.go:"), (n, got[n])
     assert got["normal"] == ("denies", None)
+
+
+def test_conditional_handler_assignment_keeps_the_bare_default_mux_serve(tmp_path):
+    from languages.go.auth import resolve
+    from languages.go.tables import load_tables
+    _write(tmp_path, "main.go", SERVER + (
+        'func main() {\n\thttp.HandleFunc("/a", h)\n\tsrv := &http.Server{Addr: ":81"}\n'
+        "\tif cfg.Auth {\n\t\tsrv.Handler = guard(http.DefaultServeMux)\n\t}\n"
+        "\t_ = srv.ListenAndServe()\n"
+        '\t_ = http.ListenAndServe(":80", guard(http.DefaultServeMux))\n}\n\n') + GUARD + SERVER_FUNCS)
+    f = _facts(tmp_path)
+    assert sorted(len(w.middleware) for w in f.root_wrappers) == [0, 1, 1]
+    v = resolve(f.routes[0], f, load_tables())
+    assert v.state == "unknown", v.reasons
+
+
+def test_unconditional_handler_assignment_is_not_a_bare_serve(tmp_path):
+    _write(tmp_path, "main.go", SERVER + (
+        'func main() {\n\thttp.HandleFunc("/a", h)\n\tsrv := &http.Server{Addr: ":81"}\n'
+        "\tsrv.Handler = guard(http.DefaultServeMux)\n\t_ = srv.ListenAndServe()\n}\n\n") + GUARD + SERVER_FUNCS)
+    f = _facts(tmp_path)
+    assert [len(w.middleware) for w in f.root_wrappers] == [1]
+
+
+def test_nil_argument_of_an_unrelated_call_is_not_a_default_mux_reference(tmp_path):
+    _write(tmp_path, "main.go", NETHTTP + (
+        "func main() {\n\tcleanup(nil)\n\tmux := http.NewServeMux()\n"
+        '\tmux.Handle("/x", http.HandlerFunc(h))\n\tmux.HandleFunc("/y", wrapH(nil))\n'
+        '\t_ = http.ListenAndServe(":80", mux)\n}\n\n'
+        "func cleanup(x any) {}\nfunc wrapH(f http.HandlerFunc) http.HandlerFunc { return f }\n") + HTTP_H)
+    f = _facts(tmp_path)
+    assert [r.kind for r in f.routers.values()] == ["mux"]
+    assert {r.router for r in f.routes} == {f.routes[0].router}
+    assert [w.router for w in f.root_wrappers] == [f.routes[0].router]
