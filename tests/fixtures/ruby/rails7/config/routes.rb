@@ -18,4 +18,6 @@ Rails.application.routes.draw do
   mount Sidekiq::Web => '/sidekiq'
   mount Billing::Engine => '/billing'
   mount Api::Base => '/api'
+
+  resources :reports, only: [:index]
 end

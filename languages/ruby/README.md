@@ -90,7 +90,7 @@ Every route has `Route.meta["auth"] = {"state", "source", "reasons", "notes",
 | State | Meaning | How it is decided |
 |---|---|---|
 | `protected` | an authenticator applies unconditionally | a known or project-defined authenticator that provably denies (Rails callback chain in Rails' order including concerns, `skip_*` with `only:` / `except:`; Sinatra `before` filters, route helpers and known auth middleware above the app; Grape `before` blocks and helpers; Devise `authenticate` route blocks; lambda constraints that check the session). `Route.auth_decorators` is set to the source. |
-| `anonymous` | an explicit opt-out | the only authenticators are skipped for the action, or the route is a stock Devise controller. `Route.explicit_access = "PermitAll"`. |
+| `anonymous` | an explicit opt-out | the only authenticators are skipped for the action, or the route is a stock Devise controller (no project class). `Route.explicit_access = "PermitAll"`. |
 | `unprotected` | nothing auth-like applies and nothing unknown applies | every callback, filter, constraint and middleware in scope was evaluated and none authenticates. |
 | `unknown` | cannot be decided | a lambda / proc / block callback, a conditional callback (`if:` / `unless:`), a callback whose method is not in the repo (gem concern), a project method that only sometimes denies, a dynamic class (`method_missing`, `define_method`), a callback declared in a block, a partial (syntax-error) class or file, a missing or unresolvable controller, a project that redefines the authenticator via a non-literal `alias` / `define_method`, a mounted Rack app with no authenticating route context, an unresolved resolver exception. Always paired with an analysis gap. |
 
@@ -114,9 +114,9 @@ and role checks guarding a deny.
 |---|---|---|
 | RB-AUTHN-001 | high (non-GET) / medium | route with state `unprotected`, except anonymous-by-design names (login, register, token, callback ...), Devise routes, redirects and known admin mounts |
 | RB-AUTHN-002 | medium, REVIEW | route with state `unknown`; also `config/routes.rb` that exists but yields no routes |
-| RB-AUTHZ-001 | medium | route with state `anonymous` (an authenticator was skipped) that is state-changing or on a sensitive path; stock Devise flows are not reported |
+| RB-AUTHZ-001 | medium | route with state `anonymous` (an authenticator was skipped) that is state-changing or on a sensitive path; stock Devise flows (no project controller) are not reported, but a project controller reached through `devise_for controllers:` is |
 | RB-AUTHZ-002 | medium, REVIEW | `protected` route on a sensitive controller/path or action (admin, delete, approve ...) with no authorization evidence |
-| RB-AUTHZ-003 | low | Pundit controller without `after_action :verify_authorized` (or with it skipped); CanCanCan controller without `check_authorization` (or with `skip_authorization_check`); REVIEW when conditional or the class has an opaque ancestor |
+| RB-AUTHZ-003 | low | Controller that includes Pundit without `after_action :verify_authorized` (or with it skipped); controller using CanCanCan without `check_authorization` (or with `skip_authorization_check`); REVIEW when conditional, when a `skip_after_action` has a non-literal name, or the class has an opaque ancestor |
 | RB-AUTHZ-004 | high / medium REVIEW | a known admin tool (Sidekiq::Web, Resque, RailsAdmin, Flipper, PgHero, Blazer ...) mounted without authentication (`unprotected`), or with authentication that could not be determined (`unknown`) |
 | RB-CSRF-001 | low to medium | no `protect_from_forgery` where the Rails version does not default it on (before 5.2), or `ActionController::API` with the forgery module; `skip_forgery_protection` / `skip_before_action :verify_authenticity_token` on a state-changing action; conditional `protect_from_forgery`; `with: :null_session` on a session-authenticated controller; a routed controller that is not a project class; a state-changing-looking action reachable by GET; a Sinatra app with sessions and no token-based protection |
 | IDOR-001 | info | shared check: a route taking an object identifier in the path or body. Ownership checks are not traced, so a properly scoped lookup is still listed |
@@ -148,17 +148,13 @@ the first Ruby result. The engine records gaps for, among others:
 
 ## Known limits
 
-- Devise `path_names:` is ignored; custom Devise path names produce routes
-  with the default paths.
+- Only `devise_for` keys the engine knows are evaluated; an unknown or non-literal key (for example `path_names:`) becomes an analysis gap and the default paths are assumed.
 - Haml and Slim templates are not modelled (ERB only, later plans).
 - `mount` ignores inline `constraints:` / `defaults:` options; an engine's
   routes are looked up from its `lib/` directory only.
 - A Rack middleware is matched by its constant name only, across mounts.
 - A DSL call nested under `if` / `begin` inside a foreign block, or a
   receiver-style DSL inside a foreign block, may be dropped without a gap.
-- `skip_after_action` / `skip_after_filter` in a controller is treated as a
-  callback the engine cannot model, so routes of that controller are
-  `unknown` (conservative) rather than decided.
 - Callbacks given as `method(:name)` objects and a `private_constant` /
   `module_function` / `protected` sym are handled conservatively; a gem
   concern that is not in the repository makes the route `unknown`.

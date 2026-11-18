@@ -27,11 +27,14 @@ def project(root, files=None):
 
 
 def route(path="/posts", methods=("GET",), controller="posts", action="index", state="unprotected", *,
-          kind="action", mount=None, devise=False, auth=True, source="none", reasons=None, authz=None,
+          kind="action", mount=None, devise=False, devise_project=False, auth=True, source="none", reasons=None, authz=None,
           framework="rails"):
     meta = {"controller": controller, "action": action, "kind": kind, "mount": mount, "framework": framework}
     if devise:
+        meta["devise_stock"] = True
         meta["devise"] = True
+    if devise_project:
+        meta["devise"] = True   # devise_for routed to a project controller
     if auth:
         meta["auth"] = {"state": state, "source": source, "reasons": reasons or [], "notes": [],
                         "authorization": authz or []}
@@ -125,6 +128,11 @@ def test_authz001_not_for_stock_devise_routes(empty):
     assert auth_findings(empty, rs) == []
 
 
+def test_authz001_devise_routed_to_project_controller_still_reported(empty):
+    rs = [route("/users", ("POST",), "users/registrations", "create", state="anonymous", devise_project=True)]
+    assert ids(auth_findings(empty, rs)) == ["RB-AUTHZ-001"]
+
+
 # -- AUTHZ-002 ---------------------------------------------------------------
 def test_authz002_protected_sensitive_without_authorization(empty):
     rs = [route("/admin/users", ("GET",), "admin/users", "index", state="protected"),
@@ -141,6 +149,7 @@ def test_authz002_protected_sensitive_without_authorization(empty):
 # -- AUTHZ-003 ---------------------------------------------------------------
 CTRL = "class PostsController < ApplicationController\n{body}\nend\n"
 APPC = "class ApplicationController < ActionController::Base\nend\n"
+APPP = "class ApplicationController < ActionController::Base\n  include Pundit::Authorization\nend\n"
 
 
 def authz3(tmp_path, gemfile, body, app=APPC):
@@ -150,17 +159,27 @@ def authz3(tmp_path, gemfile, body, app=APPC):
 
 
 def test_authz003_pundit_missing_verify(tmp_path):
-    fs = authz3(tmp_path, "gem 'pundit'\n", "  def index\n  end")
+    fs = authz3(tmp_path, "gem 'pundit'\n", "  def index\n  end", APPP)
     assert len(fs) == 1 and fs[0].severity == "low"
     assert (fs[0].file, fs[0].line) == ("app/controllers/posts_controller.rb", 1)
 
 
 def test_authz003_pundit_verify_present_ok(tmp_path):
-    assert authz3(tmp_path, "gem 'pundit'\n", "  after_action :verify_authorized") == []
+    assert authz3(tmp_path, "gem 'pundit'\n", "  after_action :verify_authorized", APPP) == []
+
+
+def test_authz003_gem_alone_without_pundit_in_ancestry_is_not_reported(tmp_path):
+    assert authz3(tmp_path, "gem 'pundit'\n", "  def index\n  end") == []
+
+
+def test_authz003_non_literal_skip_after_is_review(tmp_path):
+    app = "class ApplicationController < ActionController::Base\n  include Pundit::Authorization\n  after_action :verify_authorized\nend\n"
+    fs = authz3(tmp_path, "gem 'pundit'\n", "  skip_after_action NAMES", app)
+    assert len(fs) == 1 and fs[0].confidence == "REVIEW"
 
 
 def test_authz003_pundit_verify_skipped(tmp_path):
-    app = "class ApplicationController < ActionController::Base\n  after_action :verify_authorized\nend\n"
+    app = "class ApplicationController < ActionController::Base\n  include Pundit::Authorization\n  after_action :verify_authorized\nend\n"
     fs = authz3(tmp_path, "gem 'pundit'\n", "  skip_after_action :verify_authorized", app)
     assert len(fs) == 1 and "skipped" in fs[0].description
 
@@ -172,7 +191,8 @@ def test_authz003_pundit_by_include_without_gemfile(tmp_path):
 
 
 def test_authz003_cancancan(tmp_path):
-    assert len(authz3(tmp_path, "gem 'cancancan'\n", "  def index\n  end")) == 1
+    assert len(authz3(tmp_path, "gem 'cancancan'\n", "  load_and_authorize_resource")) == 1
+    assert authz3(tmp_path, "gem 'cancancan'\n", "  def index\n  end") == []   # not a CanCan user
     assert authz3(tmp_path, "gem 'cancancan'\n", "  check_authorization") == []
     assert len(authz3(tmp_path, "gem 'cancancan'\n", "  check_authorization\n  skip_authorization_check")) == 1
 
@@ -362,5 +382,5 @@ def test_load_defaults_quoted(tmp_path):
                                   "  after_action :verify_authorized, except: [:index]",
                                   "  if foo\n    after_action :verify_authorized\n  end"])
 def test_authz003_conditional_verify_is_review(tmp_path, body):
-    fs = authz3(tmp_path, "gem 'pundit'\n", body)
+    fs = authz3(tmp_path, "gem 'pundit'\n", body, APPP)
     assert [(f.severity, f.confidence) for f in fs] == [("low", "REVIEW")]

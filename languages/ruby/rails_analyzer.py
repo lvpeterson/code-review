@@ -71,6 +71,8 @@ def _route(project: RubyProject, rr: RailsRoute) -> Route:
         route.meta["api_surface"] = surface
     if rr.ctx.get("devise"):
         route.meta["devise"] = True
+    if getattr(action, "framework", None) == "devise":
+        route.meta["devise_stock"] = True
     apply_auth(route, auth)
     return route
 

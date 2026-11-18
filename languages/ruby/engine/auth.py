@@ -50,6 +50,7 @@ _BENIGN_OPAQUE = {
 
 _ADD_RE = re.compile(r"^(?:(prepend|append)_)?(before|around)_(?:action|filter)$")
 _SKIP_RE = re.compile(r"^skip_(?:(before|around)_)?(?:action|filter)$|^skip_action_callback$")
+_SKIP_AFTER_RE = re.compile(r"^skip_after_(?:action|filter)$")
 _AFTER_RE = re.compile(r"^(?:(?:prepend|append)_)?after_(?:action|filter)$")
 _CALLBACKISH_RE = re.compile(
     r"^(?:(?:prepend|append)_)?(?:before|around|after)_(?:action|filter)$|^skip_(?:(?:before|around|after)_)?"
@@ -78,7 +79,7 @@ class AuthInfo:
 
 @dataclass
 class _Ev:
-    op: str                      # "add" | "skip" | "after" | "macro"
+    op: str                      # "add" | "skip" | "skipafter" | "after" | "macro"
     macro: str                   # the call name as written
     kind: str                    # add: before|around; skip: before|around|any
     prepend: bool
@@ -134,11 +135,20 @@ def _stmt_file(project: RubyProject, owner: str, s: Stmt) -> str:
     return info.defs[0].file if info.defs else ""
 
 
+def _is_skip_callback_after(e: Expr) -> bool:
+    """skip_callback :process_action, :after, :name"""
+    if e.name != "skip_callback" or e.receiver is not None and e.receiver.kind != "self":
+        return False
+    pos = [a for a in e.args if a.kind != "hash"]
+    return len(pos) >= 2 and (_sym(pos[0]) or "").lstrip(":") == "process_action"         and (_sym(pos[1]) or "").lstrip(":") == "after"
+
+
 def _parse(e: Expr, file: str) -> _Ev | None:
     m = _ADD_RE.match(e.name)
     skip = _SKIP_RE.match(e.name)
     after = _AFTER_RE.match(e.name)
-    if not (m or skip or after or e.name in _AUTHZ_MACROS or e.name == "skip_authorization_check"):
+    skip_after = bool(_SKIP_AFTER_RE.match(e.name)) or _is_skip_callback_after(e)
+    if not (m or skip or after or skip_after or e.name in _AUTHZ_MACROS or e.name == "skip_authorization_check"):
         return None
     kw = dict(e.kwargs)
     pos: list[Expr] = []
@@ -158,7 +168,19 @@ def _parse(e: Expr, file: str) -> _Ev | None:
             names.append(s)
     cond = any(k in kw for k in ("if", "unless")) or any(k.startswith("<") for k in kw)
     prepend = bool(m and m.group(1) == "prepend") or (kw.get("prepend") is not None and kw["prepend"].kind == "true")
-    if m:
+    if skip_after:
+        # After-kind skips never remove or hide before/around callbacks; they only feed RB-AUTHZ-003.
+        op, kind = "skipafter", "after"
+        if e.name == "skip_callback":
+            pos = pos[2:]
+            names, odd = [], False
+            for a in pos:
+                sy = _sym(a)
+                if sy is None:
+                    odd = True
+                else:
+                    names.append(sy)
+    elif m:
         op, kind = "add", m.group(2)
     elif skip:
         op, kind = "skip", skip.group(1) or "any"
@@ -254,7 +276,7 @@ def _class_events(project: RubyProject, cls: str) -> tuple[list[_Ev], list[str]]
         if _hidden_callbacks(s, direct if direct is not None and _parse(direct, file) is not None else None):
             hiding.append(f"{file}:{s.line} callback declared inside a block / conditional / with_options")
     for ev in evs:
-        if ev.macro in ("set_callback", "skip_callback"):
+        if ev.macro in ("set_callback", "skip_callback") and ev.op != "skipafter":
             hiding.append(f"{ev.file}:{ev.line} {ev.macro}")
         if ev.op == "skip" and ev.odd:
             hiding.append(f"{ev.file}:{ev.line} {ev.macro} with a non-literal callback name")

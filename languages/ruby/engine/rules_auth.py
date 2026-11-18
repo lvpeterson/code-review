@@ -42,7 +42,9 @@ def _verbs(r: Route) -> set[str]:
 
 def _is_devise(r: Route) -> bool:
     m = _meta(r)
-    return bool(m.get("devise") or (m.get("ctx") or {}).get("devise"))
+    # Only stock Devise controllers (no project class); a project controller
+    # reached through devise_for controllers: is treated like any other.
+    return bool(m.get("devise_stock"))
 
 
 def _auth(r: Route) -> dict:
@@ -231,15 +233,16 @@ def _authz_coverage(project: RubyProject, routes: list[Route]) -> list[Finding]:
     classes = _routed_classes(project, routes)
     if not classes:
         return out
-    pundit_gem, cancan_gem = _gem_present(project, "pundit"), _gem_present(project, "cancancan")
+    cancan_gem = _gem_present(project, "cancancan")
     for cls in sorted(classes):
         anc = project.ancestors(cls)
         calls = _calls(project, cls)
         file, line = _class_site(project, cls)
         conf = "REVIEW" if _uncertain_class(project, cls) else None
-        if pundit_gem or "Pundit" in anc or "Pundit::Authorization" in anc:
+        if "Pundit" in anc or "Pundit::Authorization" in anc:
             verify: set[str] = set()
             cond_verify = False
+            odd_skip = False
             skipped: set[str] = set()
             for c, nested in calls:
                 if re.match(r"^(?:(?:prepend|append)_)?after_(?:action|filter)$", c.name):
@@ -250,18 +253,27 @@ def _authz_coverage(project: RubyProject, routes: list[Route]) -> list[Finding]:
                         verify |= names
                 elif re.match(r"^skip_after_(?:action|filter)$", c.name):
                     skipped |= {n for n in _names(c) if n in _VERIFY}
-            if not verify or skipped:
+                    if any(a.kind not in ("sym", "str", "hash") for a in c.args):
+                        odd_skip = True
+            if odd_skip and not skipped:
+                conf = "REVIEW"
+            if not verify or skipped or odd_skip:
                 if skipped:
                     why = "verify_authorized / verify_policy_scoped is skipped"
                 elif cond_verify:
                     why = "verify_authorized / verify_policy_scoped only conditionally or nested"
                     conf = "REVIEW"
+                elif odd_skip:
+                    why = "a skip_after_action with a non-literal callback that may skip verify_authorized"
                 else:
                     why = "no after_action verify_authorized or verify_policy_scoped"
                 out.append(rb_finding("RB-AUTHZ-003", "low", "Pundit authorization not enforced for the controller",
                                       f"{cls} uses Pundit but has {why}, so an action can forget to authorize.",
                                       file, line, confidence=conf))
-        if cancan_gem:
+        cancan_user = "CanCan::ControllerAdditions" in anc or any(
+            c.name in ("check_authorization", "skip_authorization_check", "load_and_authorize_resource",
+                       "authorize_resource") for c, _ in calls)
+        if cancan_gem and cancan_user:
             check = any(c.name == "check_authorization" for c, _ in calls)
             skip = any(c.name == "skip_authorization_check" for c, _ in calls)
             if not check or skip:

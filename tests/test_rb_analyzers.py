@@ -285,3 +285,21 @@ def test_three_framework_app_every_gap_exactly_once_and_present(tmp_path):
     assert any("nope#index" in g[2] for g in got)
     assert any(g[0] == "lib/broken.rb" for g in got)
     assert sum(1 for r in res if r.analysis_gaps) == 1
+
+
+
+def test_devise_controllers_option_project_controller_with_skip_is_reported(tmp_path):
+    _w(tmp_path, {
+        "config/routes.rb": ("Rails.application.routes.draw do\n"
+                             "  devise_for :users, controllers: { registrations: 'users/registrations' }\nend\n"),
+        "app/models/user.rb": "class User < ApplicationRecord\n  devise :registerable\nend\n",
+        "app/controllers/application_controller.rb": (
+            "class ApplicationController < ActionController::Base\n  before_action :authenticate_user!\nend\n"),
+        "app/controllers/users/registrations_controller.rb": (
+            "module Users\n  class RegistrationsController < ApplicationController\n"
+            "    skip_before_action :authenticate_user!\n\n    def create\n    end\n  end\nend\n"),
+    })
+    res = RailsAnalyzer(tmp_path).analyze()
+    post = [r for r in res.routes if r.methods == ["POST"] and r.path == "/users"]
+    assert post and post[0].meta["auth"]["state"] == "anonymous" and not post[0].meta.get("devise_stock")
+    assert any(f.check_id == "RB-AUTHZ-001" for f in res.findings)

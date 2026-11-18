@@ -364,3 +364,17 @@ def test_mounted_app_does_not_resolve_a_controller(tmp_path):
 def test_mounted_app_in_authenticate_block_is_protected(tmp_path):
     _, info = _mount_info(tmp_path, "authenticate :user do\n  mount Sidekiq::Web => '/sidekiq'\nend")
     assert info.state == PROTECTED
+
+
+def test_skip_after_action_does_not_make_auth_unknown(tmp_path):
+    app = "  before_action :authenticate_user!"
+    for skip in ("skip_after_action :verify_authorized", "skip_after_filter :verify_authorized, only: [:index]",
+                 "skip_after_action NAMES", "skip_callback :process_action, :after, :verify_authorized"):
+        a = resolve(tmp_path / skip.split()[0], "index", app=app, ctrl=f"  {skip}\n" + IDX)
+        assert a.state == PROTECTED, (skip, a.reasons)
+
+
+def test_skip_after_action_does_not_remove_before_authenticator(tmp_path):
+    app = "  before_action :authenticate_user!"
+    a = resolve(tmp_path, "index", app=app, ctrl="  skip_after_action :authenticate_user!\n" + IDX)
+    assert a.state == PROTECTED

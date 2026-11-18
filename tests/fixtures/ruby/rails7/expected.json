@@ -20,8 +20,8 @@
     ],
     [
       "RB-AUTHZ-003",
-      "app/controllers/mobile/items_controller.rb",
-      2,
+      "app/controllers/reports_controller.rb",
+      1,
       null
     ],
     [
@@ -97,6 +97,7 @@
     "POST /mobile/items": "unknown",
     "ANY /sidekiq": "unknown",
     "GET /billing/invoices": "protected",
+    "GET /reports": "protected",
     "GET /api/status": "unprotected",
     "GET /api/things": "unknown",
     "POST /api/things": "unknown"
