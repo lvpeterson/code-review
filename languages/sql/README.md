@@ -128,16 +128,19 @@ finding; an Oracle-only repo never gets it.
 | PLSQL-EXC-001 | high | `WHEN OTHERS THEN NULL;` |
 | PLSQL-EXC-002 | high (review) | `WHEN OTHERS` handler with no RAISE or logging call in that handler |
 | PLSQL-EXC-003 | medium (review) | `CREATE PROCEDURE/FUNCTION` with no `EXCEPTION` section |
+| PLSQL-EXC-004 | medium | `SQLERRM` / `DBMS_UTILITY.FORMAT_ERROR_STACK`/`BACKTRACE` inside `HTP.P/PRINT/PRN(...)`, after `RETURN`, or assigned to an `OUT`/`IN OUT` parameter of the enclosing unit |
 | PLSQL-AUTHZ-001 | medium (review) | `AUTHID DEFINER` |
 | PLSQL-AUTHZ-002 | medium (review) | no `AUTHID` clause in the unit header (so it defaults to definer rights). Specs and standalone units only; a `PACKAGE BODY` can't carry AUTHID |
 | PLSQL-AUTHZ-003 | high | `GRANT ... TO PUBLIC` |
 | PLSQL-AUTHZ-004 | high | DBA / SYSDBA / RESOURCE / CONNECT / `* ANY` grants |
 | PLSQL-AUTHZ-005 | high (review) | `SYS_CONTEXT('USERENV', 'CLIENT_IDENTIFIER'\|'CLIENT_INFO'\|'MODULE'\|'ACTION'\|'OS_USER'\|'HOST'\|'TERMINAL')` in a condition on the same line (after IF/ELSIF/WHEN/WHERE/AND/OR/CASE, or directly compared). These values are client-controlled |
+| PLSQL-AUTHZ-006 | medium (review) | `DBMS_RLS.DROP_POLICY`/`DISABLE_POLICY`, or `ENABLE_POLICY` passing `FALSE` (a VPD policy removed or switched off) |
 | PLSQL-XSS-001 | high | `HTP.P/PRINT/PRN(...)` with a `\|\|` chain containing an operand not wrapped in `HTF.ESCAPE_SC`/`ESCAPE_URL`, `APEX_ESCAPE.*` or `UTL_URL.ESCAPE` |
 | PLSQL-XSS-002 | medium (review) | `HTP.P/PRINT/PRN(v)` with a single unescaped non-literal value |
 | PLSQL-CRED-001 | high | `password := 'literal'` / `=> 'literal'` |
 | PLSQL-CRED-002 | high | `IDENTIFIED BY` in DDL |
 | PLSQL-CRED-003 | medium | `UTL_HTTP`/`DBMS_LDAP`/`UTL_SMTP` call with two or more string literals |
+| PLSQL-CRED-004 | medium | `FAILED_LOGIN_ATTEMPTS UNLIMITED`, `PASSWORD_LIFE_TIME UNLIMITED` or `PASSWORD_VERIFY_FUNCTION NULL` inside a `CREATE`/`ALTER PROFILE` statement |
 | PLSQL-NET-001 | medium (review) | `UTL_HTTP` request with no ACL reference in the unit |
 | PLSQL-NET-002 | medium (review) | `UTL_FILE` read or write |
 | PLSQL-NET-003 | high (review) | `DBMS_SCHEDULER` EXTERNAL job (OS command) |

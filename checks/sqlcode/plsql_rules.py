@@ -355,6 +355,37 @@ RULES: list[Rule] = [
          + "confirm the column has appropriate access controls and masking policies "
          + "for non-privileged queries (e.g. Oracle Data Masking or VPD).",
          confidence="REVIEW"),
+
+    # ── Error disclosure ───────────────────────────────────────────────────
+    Rule("PLSQL-EXC-004", "Exception Handling", "MEDIUM",
+         "SQLERRM / error stack returned to the caller (HTP output, RETURN or OUT parameter)",
+         r'(?i)\bHTP\s*\.\s*(?:P|PRINT|PRN)\s*\([^;]*\b(?:SQLERRM|DBMS_UTILITY\s*\.\s*FORMAT_ERROR_(?:STACK|BACKTRACE))\b'
+         r'|\bRETURN\b[^;]*\b(?:SQLERRM|DBMS_UTILITY\s*\.\s*FORMAT_ERROR_(?:STACK|BACKTRACE))\b'
+         r'|(?P<assign>\b(?P<target>\w+)\s*:=[^;]*\b(?:SQLERRM|DBMS_UTILITY\s*\.\s*FORMAT_ERROR_(?:STACK|BACKTRACE))\b)',
+         "Return a generic message to the caller and log the detail (SQLERRM, "
+         + "FORMAT_ERROR_BACKTRACE) server-side; database error text discloses schema, "
+         + "object and query details.",
+         post_check="assigned_to_out_param"),
+
+    # ── Row-level security removal ─────────────────────────────────────────
+    Rule("PLSQL-AUTHZ-006", "Invoker & Definer Rights", "HIGH",
+         "DBMS_RLS policy dropped or disabled",
+         r'(?i)\bDBMS_RLS\s*\.\s*(?P<fn>DROP_POLICY|DISABLE_POLICY|ENABLE_POLICY)\s*\(',
+         "Removing or disabling a VPD policy exposes every row the policy filtered; "
+         + "confirm this is a controlled maintenance script and not reachable by "
+         + "application users.",
+         post_check="rls_disabled",
+         confidence="REVIEW"),
+
+    # ── Weak password profiles ─────────────────────────────────────────────
+    Rule("PLSQL-CRED-004", "Hardcoded Credentials", "MEDIUM",
+         "Password profile with unlimited attempts/lifetime or no verify function",
+         r'(?i)\b(?:FAILED_LOGIN_ATTEMPTS\s+UNLIMITED|PASSWORD_LIFE_TIME\s+UNLIMITED'
+         r'|PASSWORD_VERIFY_FUNCTION\s+NULL)\b',
+         "Unlimited failed logins or password lifetime, or no verify function, "
+         + "disable brute-force lockout and password-quality controls; set finite "
+         + "limits and a verify function on the profile.",
+         post_check="in_profile_statement"),
 ]
 
 
@@ -491,12 +522,86 @@ def _post_in_condition(match: re.Match, line_idx: int, view: FileView, facts: Pr
     )
 
 
+_SLASH_LINE_RE = re.compile(r"(?m)^[ \t]*/[ \t]*$")
+
+
+def statement_text(view: FileView, line_idx: int, max_scan: int = 4000) -> tuple[int, str]:
+    """
+    The statement touching line `line_idx`, anchored at the start of that line:
+    returns (start offset in view.joined_fm, fully-masked statement text), from
+    just after the previous ';' (or a line that is only '/', or the file start)
+    to the next ';' inclusive (or a '/' line, exclusive, or the end of file),
+    scanning at most max_scan characters each way. Strings and comments are
+    blanked, so a ';' inside either never splits a statement.
+    """
+    fm = view.joined_fm
+    pos = view.offsets[line_idx]
+    lo = max(0, pos - max_scan)
+    back = fm[lo:pos]
+    start = lo
+    semi = back.rfind(";")
+    if semi >= 0:
+        start = lo + semi + 1
+    slash = None
+    for slash in _SLASH_LINE_RE.finditer(back):
+        pass
+    if slash is not None:
+        start = max(start, lo + slash.end())
+    hi = min(len(fm), pos + max_scan)
+    end = hi
+    semi = fm.find(";", pos, hi)
+    if semi >= 0:
+        end = semi + 1
+    m = _SLASH_LINE_RE.search(fm, pos, end)
+    if m is not None:
+        end = m.start()
+    return start, fm[start:end]
+
+
+_PROFILE_STMT_RE = re.compile(r"(?i)\b(?:CREATE|ALTER)\s+PROFILE\b")
+
+
+def _post_in_profile_statement(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """PLSQL-CRED-004: the setting only matters inside CREATE/ALTER PROFILE."""
+    return bool(_PROFILE_STMT_RE.search(statement_text(view, line_idx)[1]))
+
+
+def _post_rls_disabled(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """PLSQL-AUTHZ-006: DROP/DISABLE always keep; ENABLE_POLICY only when the call
+    passes FALSE (the argument that turns the policy off)."""
+    if match.group("fn").upper() != "ENABLE_POLICY":
+        return True
+    start, text = statement_text(view, line_idx)
+    call = text[view.offsets[line_idx] + match.start() - start:]
+    return bool(re.search(r"(?i)\bFALSE\b", call))
+
+
+def _post_assigned_to_out_param(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """PLSQL-EXC-004: the HTP and RETURN branches always keep. The assignment
+    branch keeps only when the target is declared OUT / IN OUT in the enclosing
+    unit (searched over the whole unit, a superset of its header)."""
+    if not match.groupdict().get("assign"):
+        return True
+    var = match.group("target")
+    first, last, ok = view.dialect.block_bounds(view.fully_masked, line_idx)
+    if not ok:
+        view.unsound_lines.add(line_idx)
+        first, last = 0, len(view.fully_masked) - 1
+    unit_start = view.offsets[first]
+    unit_end = view.offsets[last] + len(view.fully_masked[last])
+    decl = re.compile(rf"(?i)\b{re.escape(var)}\s+(?:IN\s+)?OUT\b")
+    return decl.search(view.joined_fm, unit_start, unit_end) is not None
+
+
 POST_CHECKS.update({
     "var_built_by_concat":   _post_var_built_by_concat,
     "htp_concat_unescaped":  _post_htp_concat_unescaped,
     "htp_single_unescaped":  _post_htp_single_unescaped,
     "header_lacks_authid":   _post_header_lacks_authid,
     "in_condition":          _post_in_condition,
+    "in_profile_statement":  _post_in_profile_statement,
+    "rls_disabled":          _post_rls_disabled,
+    "assigned_to_out_param": _post_assigned_to_out_param,
 })
 
 

@@ -30,13 +30,29 @@ EXPECTED_MAPPINGS: dict[str, tuple] = {
     **{f"PLSQL-CRED-00{n}": ("A07", "A07", "API2", "api_surface") for n in range(1, 4)},
     "PLSQL-NET-001": ("A01", "A10", "API7", "always"),
     "PLSQL-DATA-001": ("A06", "A04", "API3", "api_surface"),
+    "PLSQL-EXC-004": ("A10", "A05", "API8", "api_surface"),
+    "PLSQL-AUTHZ-006": ("A01", "A01", "API1", "api_surface"),
+    "PLSQL-CRED-004": ("A07", "A07", "API2", "api_surface"),
 }
 
 def test_expected_mappings():
     for rid, want in EXPECTED_MAPPINGS.items():
         assert RULES[rid] == want, rid
 
-CASES: list[tuple[str, str, bool]] = []    # (rule id, file text, should fire), filled task by task
+CASES: list[tuple[str, str, bool]] = [    # (rule id, file text, should fire), filled task by task
+    ("PLSQL-EXC-004", unit("  HTP.P('Error: ' || SQLERRM);\n"), True),
+    ("PLSQL-EXC-004", "CREATE OR REPLACE FUNCTION f RETURN VARCHAR2 AUTHID CURRENT_USER IS\nBEGIN\n  RETURN 1;\nEXCEPTION WHEN OTHERS THEN RETURN SQLERRM;\nEND;\n", True),
+    ("PLSQL-EXC-004", "CREATE OR REPLACE PROCEDURE p(o_err OUT VARCHAR2) AUTHID CURRENT_USER IS\nBEGIN\n  NULL;\nEXCEPTION WHEN OTHERS THEN o_err := SQLERRM;\nEND;\n", True),
+    ("PLSQL-EXC-004", unit("  log_error(SQLERRM);\n"), False),
+    ("PLSQL-EXC-004", "CREATE OR REPLACE PROCEDURE p(i_x IN VARCHAR2) AUTHID CURRENT_USER IS\n  v_msg VARCHAR2(400);\nBEGIN\n  NULL;\nEXCEPTION WHEN OTHERS THEN v_msg := SQLERRM; RAISE;\nEND;\n", False),
+    ("PLSQL-AUTHZ-006", "BEGIN\n  DBMS_RLS.DROP_POLICY('HR', 'EMP', 'EMP_POL');\nEND;\n/\n", True),
+    ("PLSQL-AUTHZ-006", "BEGIN\n  DBMS_RLS.ENABLE_POLICY('HR', 'EMP', 'EMP_POL', FALSE);\nEND;\n/\n", True),
+    ("PLSQL-AUTHZ-006", "BEGIN\n  DBMS_RLS.ENABLE_POLICY('HR', 'EMP', 'EMP_POL', TRUE);\nEND;\n/\n", False),
+    ("PLSQL-CRED-004", "CREATE PROFILE app LIMIT\n  FAILED_LOGIN_ATTEMPTS UNLIMITED\n  PASSWORD_LIFE_TIME 90;\n", True),
+    ("PLSQL-CRED-004", "ALTER PROFILE DEFAULT LIMIT PASSWORD_VERIFY_FUNCTION NULL;\n", True),
+    ("PLSQL-CRED-004", "CREATE PROFILE app LIMIT FAILED_LOGIN_ATTEMPTS 5 PASSWORD_LIFE_TIME 90;\n", False),
+    ("PLSQL-CRED-004", "-- FAILED_LOGIN_ATTEMPTS UNLIMITED was the old setting\nSELECT 1 FROM dual;\n", False),
+]
 
 @pytest.mark.parametrize("rid,text,fires", CASES)
 def test_rule_case(tmp_path, rid, text, fires):
