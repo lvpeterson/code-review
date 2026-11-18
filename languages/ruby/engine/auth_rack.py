@@ -135,6 +135,16 @@ def _class_unknowns(project: RubyProject, cls: str | None, what: str) -> list[st
     return out
 
 
+def _filter_kind(project: RubyProject, file: str, line: int) -> str:
+    """`before` / `before_validation` / `after_validation`, read from the filter's source line."""
+    try:
+        lines = read_text_safe(project.root / file).splitlines()
+        m = re.search(r"(before_validation|after_validation|before)", lines[line - 1])
+        return m.group(1) if m else "before"
+    except Exception:  # noqa: BLE001
+        return "before"
+
+
 def _prefix_guard(project: RubyProject, cls: str | None, stmts: list[Stmt], file: str,
                   helpers: dict[str, MethodIR]) -> int | None:
     """Line of the statement after which every absent-user path has denied, or None."""
@@ -524,7 +534,7 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
 
     for blk in route.filters:
         file = _find_block_file(project, blk, ("before", "before_validation", "after_validation"), [route.file])
-        desc = f"before filter ({file}:{blk.line})"
+        desc = f"{_filter_kind(project, file, blk.line)} filter ({file}:{blk.line})"
         if (len(blk.body) == 1 and blk.body[0].expr is not None and blk.body[0].expr.kind == "other"
                 and blk.body[0].expr.value == "unresolved-filter"):
             unknowns.append(f"{desc} is not a literal block")

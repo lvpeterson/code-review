@@ -177,7 +177,10 @@ the first Ruby result. The engine records gaps for, among others:
 - Authentication enforced inside a delegate object (for example a Sinatra route that hands the request to an object taken
   from the Rack env) is not followed: the route is reported `unprotected` (RB-AUTHN-001) even if the delegate checks credentials.
 - A bare `redirect_to` / `raise` that does not depend on the caller (or a project method that only does that) is not an
-  authentication check; it never makes a route `protected`.
+  authentication check; it never makes a route `protected`. An unconditional `head :unauthorized` /
+  `error!(..., 401)` does count as a deny.
+- `warden.authenticate!` counts as a deny only when the project is a Devise project that defines no custom Warden strategy
+  (no `Strategies.add`, no `default_strategies`, no `Warden::Strategies::*` subclass); otherwise the route is `unknown`.
 - The detector reads every `.rb` file in full, and some project lookups scan
   the whole tree: large monorepos cost time.
 

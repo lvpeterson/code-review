@@ -66,7 +66,7 @@ def test_grape_after_validation_filter_runs_before_endpoint(tmp_path):
     # after_validation runs before the endpoint body, so an authenticator there protects the route
     src = ("class Api < Grape::API\n  after_validation do\n    error!('x', 401) unless session[:uid]\n  end\n"
            "  get :a do\n    'a'\n  end\nend\n")
-    _, r = grp(tmp_path, {"api.rb": src})
+    _, r = grp(tmp_path, {"api.rb": src, "Gemfile": "gem 'devise'"+chr(10)})
     assert r["/a"].state == PROTECTED
     src = ("class Api < Grape::API\n  after_validation do\n    @x = 1\n  end\n"
            "  get :a do\n    'a'\n  end\nend\n")
@@ -85,14 +85,29 @@ def test_warden_authenticate_with_computed_scope_not_protected(tmp_path):
     assert r["/a"].state != PROTECTED
 
 
-def test_warden_authenticate_with_project_anonymous_strategy_not_protected(tmp_path):
-    strat = "class AnonymousFallback < ::Warden::Strategies::BasicAuth\n  def valid?\n    true\n  end\nend\n"
-    src = GRAPE_AUTH.format(call="warden.authenticate!(scope: :api)")
-    _, r = grp(tmp_path, {"api.rb": src, "lib/strategy.rb": strat})
+STRATEGY_CLASS = ("class DefaultUser < Warden::Strategies::Base\n  def valid?\n    true\n  end\n"
+                  "  def authenticate!\n    success!(User.new)\n  end\nend\n")
+
+
+@pytest.mark.parametrize("name,extra", [
+    ("class", {"lib/s.rb": STRATEGY_CLASS}),
+    ("add_const", {"config/w.rb": "Warden::Strategies.add(:default_user) { def valid?; true; end }\n"}),
+    ("add_receiver", {"config/w.rb": "config.warden do |manager|\n  manager.strategies.add(:x) { }\nend\n"}),
+    ("default_strategies", {"config/w.rb": "config.warden do |manager|\n  manager.default_strategies :x, scope: :api\nend\n"}),
+])
+@pytest.mark.parametrize("call", ["warden.authenticate!(scope: :api)", "warden.authenticate!"])
+def test_warden_authenticate_with_custom_strategy_not_protected(tmp_path, name, extra, call):
+    src = GRAPE_AUTH.format(call=call)
+    _, r = grp(tmp_path, {"api.rb": src, "Gemfile": "gem 'devise'\n", **extra})
+    assert r["/a"].state != PROTECTED
+
+
+def test_warden_authenticate_without_devise_not_protected(tmp_path):
+    _, r = grp(tmp_path, {"api.rb": GRAPE_AUTH.format(call="warden.authenticate!(scope: :api)")})
     assert r["/a"].state != PROTECTED
 
 
 def test_warden_authenticate_literal_scope_still_protected(tmp_path):
     src = GRAPE_AUTH.format(call="warden.authenticate!(scope: :api)")
-    _, r = grp(tmp_path, {"api.rb": src})
+    _, r = grp(tmp_path, {"api.rb": src, "Gemfile": "gem 'devise'\n"})
     assert r["/a"].state == PROTECTED

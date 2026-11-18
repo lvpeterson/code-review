@@ -75,7 +75,6 @@ _OR = {"or", "||"}
 _AUTH_GEMS = "devise|clearance|sorcery|authlogic|rodauth|warden"
 _GEMFILE_RE = re.compile(r"""^\s*gem\s*\(?\s*['"](?:%s)['"]""" % _AUTH_GEMS)
 _LOCK_SPEC_RE = re.compile(r"^\s+(?:%s)\s+\(" % _AUTH_GEMS)
-_ANON_STRATEGY_RE = re.compile(r"anonymous|guest|fallback|public", re.I)
 _PASSWORD_LOOKUPS = {"authenticate", "authenticate_by"}
 
 
@@ -144,7 +143,7 @@ class _Index:
         self.wild = False               # a non-literal redefinition exists somewhere
         self.ivar_assigns: dict[str, list[tuple[Expr | None, MethodIR]]] = {}
         self.identity_ivars: set[str] = set()   # ivars read/written by identity methods
-        self.anon_strategy = ""         # a project Warden strategy that looks like an anonymous fallback
+        self.custom_strategy = ""       # the project defines / registers its own Warden strategy
 
 
 def _lit_name(e: Expr | None) -> str | None:
@@ -191,6 +190,12 @@ def _index(project: RubyProject) -> _Index:
         helper_defs = _helper_def_ids(bodies)
         for s in walk_stmts(bodies):
             for e in stmt_exprs(s):
+                if e.kind == "call" and not idx.custom_strategy:
+                    rn = e.receiver.value if e.receiver is not None and e.receiver.kind == "const" else (
+                        e.receiver.name if e.receiver is not None and e.receiver.kind == "call" else "")
+                    if e.name == "default_strategies" or (
+                            e.name == "add" and str(rn).rstrip(":").endswith(("Strategies", "strategies"))):
+                        idx.custom_strategy = e.name
                 if e.kind == "other" and e.value == "alias":
                     n = _lit_name(e.args[0]) if e.args else None
                     if n:
@@ -217,17 +222,9 @@ def _index(project: RubyProject) -> _Index:
                     else:
                         idx.hard_tricky.add(e.name)
     for cname in sorted(project.classes):
-        if _ANON_STRATEGY_RE.search(cname.rsplit("::", 1)[-1]) and any(
-                a.lstrip(":").startswith("Warden::Strategies") for a in project.ancestors(cname)):
-            idx.anon_strategy = cname
+        if any(a.lstrip(":").startswith("Warden::Strategies") for a in project.ancestors(cname)):
+            idx.custom_strategy = cname
             break
-    if not idx.anon_strategy:
-        for f in project.files.values():
-            for st in walk_stmts(list(f.top) + [x for c in f.classes for x in c.body]):
-                for e in stmt_exprs(st):
-                    r = e.receiver
-                    if e.kind == "call" and e.name == "add" and r is not None and r.kind == "const"                             and str(r.value).lstrip(":") == "Warden::Strategies" and e.args                             and _ANON_STRATEGY_RE.search(str(e.args[0].value or "")):
-                        idx.anon_strategy = str(e.args[0].value)
     for name, ms in idx.defs.items():
         if USER_VALUE_RE.match(name) or SIGNED_IN_PRED_RE.match(name):
             for m in ms:
@@ -516,10 +513,10 @@ class _Run:
         succeeds as a fallback (computed scope / strategy list, or one the project defines)."""
         for a in list(e.args) + list(e.kwargs.values()):
             if a.kind not in ("sym", "str", "true", "false", "nil"):
-                return "warden.authenticate! with a computed scope / strategy (an anonymous fallback strategy may apply)"
-        idx = _index(self.project)
-        if idx.anon_strategy:
-            return f"project defines a Warden strategy {idx.anon_strategy} that may authenticate anonymous callers"
+                return ("warden.authenticate! with a computed scope / strategy "
+                        "(an anonymous fallback strategy may apply)")
+        if _index(self.project).custom_strategy or not self._has_devise():
+            return "warden strategies not verifiable (custom strategy or no Devise: an always-succeeding strategy may apply)"
         return None
 
     def _receiver_effect(self, e: Expr) -> tuple[str, str, list[str]]:
@@ -694,6 +691,15 @@ class _Run:
         if not defs and self.cls is None:
             defs = list(_index(self.project).defs.get(n, []))
         return defs
+
+    def _has_devise(self) -> bool:
+        v = self.project.cache.get("deny_devise")
+        if v is None:
+            v = any(re.search(r"^\s*(?:gem\s*\(?\s*['\"]devise['\"]|devise\s+\()", ln)
+                    for n in ("Gemfile", "Gemfile.lock")
+                    for ln in read_text_safe(self.project.root / n).splitlines())
+            self.project.cache["deny_devise"] = v
+        return v
 
     def _has_auth_gem(self) -> bool:
         v = self.project.cache.get("deny_auth_gem")
