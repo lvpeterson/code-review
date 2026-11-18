@@ -748,54 +748,74 @@ class _Solver:
     def _qualify(self, name: str) -> str:
         return self.project.qualify(self.sym.module, name)
 
+    def _scopes(self) -> list:
+        """(node, descend, cacheable): the function, the module body (statements outside defs) and the
+        enclosing class. Module and class scans are cached on the project; they are the same for every
+        function in them."""
+        out = []
+        if self.fn is not None:
+            out.append((self.fn, True, False))
+        m = self.project.module(self.sym.module)
+        if m is not None:
+            out.append((m.pf.tree, False, True))
+        enc = getattr(self.enclosing, "node", None) if self.enclosing is not None else None
+        if enc is not None:
+            out.append((enc, True, True))
+        return out
+
+    def _scan_scopes(self, kind: str, scan) -> frozenset:
+        cache = self.project.__dict__.setdefault("_taint_scope_scans", {})
+        out: set = set()
+        for node, descend, cacheable in self._scopes():
+            if not cacheable:
+                out |= scan(node, descend)
+                continue
+            key = (kind, self.sym.module, id(node))
+            hit = cache.get(key)
+            if hit is None:
+                hit = cache[key] = frozenset(scan(node, descend))
+            out |= hit
+        return frozenset(out)
+
     def _find_http_clients(self) -> frozenset:
         """Dotted names bound to an HTTP client constructor in this function, at module level, or
         (`self.x`) anywhere in the enclosing class: the only receivers whose calls return upstream data."""
+        return self._scan_scopes("http", self._scan_http)
+
+    def _scan_http(self, n, descend) -> set:
         out: set = set()
 
-        def ctor(e) -> bool:
-            return T.is_http_client_ctor(e, self._qualify)
-
         def note(t, value) -> None:
-            if value is not None and ctor(value):
+            if value is not None and T.is_http_client_ctor(value, self._qualify):
                 d = _dotted(t)
                 if d:
                     out.add(d)
 
-        def scan(n, descend) -> None:
-            for c in ast.walk(n) if descend else _shallow_walk(n):
-                if isinstance(c, ast.Assign):
-                    for t in c.targets:
-                        note(t, c.value)
-                elif isinstance(c, ast.AnnAssign):
-                    note(c.target, c.value)
-                elif isinstance(c, (ast.With, ast.AsyncWith)):
-                    for it in c.items:
-                        if it.optional_vars is not None:
-                            note(it.optional_vars, it.context_expr)
-
-        if self.fn is not None:
-            scan(self.fn, True)
-        m = self.project.module(self.sym.module)
-        if m is not None:
-            scan(m.pf.tree, False)
-        enc = getattr(self.enclosing, "node", None) if self.enclosing is not None else None
-        if enc is not None:
-            scan(enc, True)
-        return frozenset(out)
+        for c in ast.walk(n) if descend else _shallow_walk(n):
+            if isinstance(c, ast.Assign):
+                for t in c.targets:
+                    note(t, c.value)
+            elif isinstance(c, ast.AnnAssign):
+                note(c.target, c.value)
+            elif isinstance(c, (ast.With, ast.AsyncWith)):
+                for it in c.items:
+                    if it.optional_vars is not None:
+                        note(it.optional_vars, it.context_expr)
+        return out
 
     def _find_mongo_colls(self) -> frozenset:
         """Dotted names assigned from an attribute or subscript of a db/client object
         (`users = db.users`, `db['users']`, `client.app.users`): Mongo collections."""
+        return self._scan_scopes("mongo", self._scan_mongo)
+
+    def _scan_mongo(self, n, descend) -> set:
         out: set = set()
         mongo_ctor = ("pymongo.", "motor.")
         clients: set = set()
 
         def root_of(e):
             while True:
-                if isinstance(e, (ast.Attribute, ast.Subscript)):
-                    e = e.value
-                elif isinstance(e, ast.Await):
+                if isinstance(e, (ast.Attribute, ast.Subscript, ast.Await)):
                     e = e.value
                 elif isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr in (
                         "get_collection", "get_database"):
@@ -809,50 +829,25 @@ class _Solver:
             d = _dotted(e.func)
             return bool(d) and self._qualify(d).startswith(mongo_ctor)
 
-        def collect(n, descend) -> None:
-            for c in ast.walk(n) if descend else _shallow_walk(n):
-                if isinstance(c, ast.Assign):
-                    targets, value = c.targets, c.value
-                elif isinstance(c, ast.AnnAssign) and c.value is not None:
-                    targets, value = [c.target], c.value
-                else:
-                    continue
-                if is_ctor(value):
-                    clients.update(filter(None, (_dotted(t) for t in targets)))
-
-        def classify(n, descend) -> None:
-            for c in ast.walk(n) if descend else _shallow_walk(n):
-                if isinstance(c, ast.Assign):
-                    targets, value = c.targets, c.value
-                elif isinstance(c, ast.AnnAssign) and c.value is not None:
-                    targets, value = [c.target], c.value
-                else:
-                    continue
-                if not isinstance(value, (ast.Attribute, ast.Subscript, ast.Call)) or is_ctor(value):
-                    continue
-                if isinstance(value, ast.Call) and not (isinstance(value.func, ast.Attribute)
-                                                        and value.func.attr == "get_collection"):
-                    continue
-                r = root_of(value)
-                ok = is_ctor(r) or (isinstance(r, ast.Name) and (
-                    r.id in clients or T.MONGO_ROOT.search(r.id) is not None))
-                if ok:
-                    out.update(filter(None, (_dotted(t) for t in targets)))
-
-        scopes = []
-        if self.fn is not None:
-            scopes.append((self.fn, True))
-        m = self.project.module(self.sym.module)
-        if m is not None:
-            scopes.append((m.pf.tree, False))
-        enc = getattr(self.enclosing, "node", None) if self.enclosing is not None else None
-        if enc is not None:
-            scopes.append((enc, True))
-        for n, d in scopes:
-            collect(n, d)
-        for n, d in scopes:
-            classify(n, d)
-        return frozenset(out)
+        assigns = []
+        for c in ast.walk(n) if descend else _shallow_walk(n):
+            if isinstance(c, ast.Assign):
+                assigns.append((c.targets, c.value))
+            elif isinstance(c, ast.AnnAssign) and c.value is not None:
+                assigns.append(([c.target], c.value))
+        for targets, value in assigns:
+            if is_ctor(value):
+                clients.update(filter(None, (_dotted(t) for t in targets)))
+        for targets, value in assigns:
+            if is_ctor(value) or not isinstance(value, (ast.Attribute, ast.Subscript, ast.Call)):
+                continue
+            if isinstance(value, ast.Call) and not (isinstance(value.func, ast.Attribute)
+                                                    and value.func.attr == "get_collection"):
+                continue
+            r = root_of(value)
+            if is_ctor(r) or (isinstance(r, ast.Name) and (r.id in clients or T.MONGO_ROOT.search(r.id))):
+                out.update(filter(None, (_dotted(t) for t in targets)))
+        return out
 
     # -- environment ------------------------------------------------------
 

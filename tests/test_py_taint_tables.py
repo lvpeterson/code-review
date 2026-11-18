@@ -142,8 +142,12 @@ def test_non_name_receivers_still_match():
 def test_upstream_rejects_inbound_request_objects():
     for src in ("request.args.get('x')", "request.files.get('f').read()", "self.api.get(u).json()"):
         assert not T.match_upstream(ast.parse(src, mode="eval").body)
-    for src in ("requests.get(u).json()", "httpx.get(u).text", "client.get(u).json()"):
+    for src in ("requests.get(u).json()", "httpx.get(u).text", "requests.Session().get(u).json()"):
         assert T.match_upstream(ast.parse(src, mode="eval").body)
+    # a receiver is a client only when the solver saw it built from a client constructor (no name guessing)
+    client_call = ast.parse("client.get(u).json()", mode="eval").body
+    assert not T.match_upstream(client_call)
+    assert T.match_upstream(client_call, None, frozenset({"client"}))
 
 
 def test_defusedxml_does_not_cover_lxml():
