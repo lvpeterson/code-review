@@ -113,7 +113,8 @@ def _w(root: Path, rel: str, text: str) -> None:
 def _run(tmp_path, files, language, framework):
     for rel, text in files.items():
         _w(tmp_path, rel, text)
-    results = enumerate_target(tmp_path, force_language=language, force_framework=framework)
+    results = enumerate_target(tmp_path, force_language=language, force_framework=framework,
+                               allow_degraded=True)
     assert results, f"{language}/{framework} produced no ScanResult"
     return results
 
