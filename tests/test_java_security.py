@@ -240,3 +240,12 @@ def test_qualified_annotations_and_unreadable_method_security_flag(tmp_path):
     assert ms.pre_post and not ms.secured and ms.resolved is False
     sec2 = _sec(tmp_path / "b", {"src/main/java/com/x/C.java": "package com.x; @EnableMethodSecurity class C {}"})
     assert sec2.method_security.resolved is True
+
+
+def test_unresolved_flags_name_only_the_unreadable_flag(tmp_path):
+    src = "package com.x; @EnableMethodSecurity(securedEnabled = Flags.on()) class C {}"
+    ms = _sec(tmp_path, {"src/main/java/com/x/C.java": src}).method_security
+    assert ms.unresolved_flags == {"secured"} and ms.resolved is False
+    both = {"src/main/java/com/x/C.java": src, "src/main/java/com/x/D.java": "package com.x; @EnableMethodSecurity(securedEnabled = true) class D {}"}
+    ms = _sec(tmp_path / "b", both).method_security
+    assert ms.unresolved_flags == set() and ms.secured and ms.resolved is True

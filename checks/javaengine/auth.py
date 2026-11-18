@@ -10,9 +10,8 @@ from dataclasses import dataclass
 
 from checks.javaengine import security_spring
 from checks.javaengine.ir import Annotation, FileIR, Method, TypeDecl, iter_types
-from checks.javaengine.security_spring import _spel_verdict
+from checks.javaengine.security_spring import simple, spel_verdict
 
-_PRE_POST = ("PreAuthorize", "PostAuthorize")
 _FLAG_OF = {"PreAuthorize": "pre_post", "PostAuthorize": "pre_post",
             "Secured": "secured", "RolesAllowed": "jsr250"}
 _FILTER_BASES = {"OncePerRequestFilter", "GenericFilterBean", "Filter", "HandlerInterceptor",
@@ -20,7 +19,6 @@ _FILTER_BASES = {"OncePerRequestFilter", "GenericFilterBean", "Filter", "Handler
 _PUBLIC_VERDICTS = {"permitAll", "anonymous", "access_permit"}
 _PROTECTED_VERDICTS = {"denyAll", "authenticated", "role"}
 _FALLBACK_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"]
-_PERMITISH = re.compile(r"permitAll|isAnonymous|\banonymous\b|\btrue\b|IS_AUTHENTICATED_ANONYMOUSLY")
 _RANK = {"unprotected": 0, "unknown": 1, "public": 2, "protected": 3}
 
 
@@ -36,16 +34,11 @@ def _short(name: str) -> str:
     return name.rsplit(".", 1)[-1]
 
 
-def _simple(name: str) -> str:
-    out, depth = [], 0
-    for ch in name or "":
-        depth += (ch == "<") - (ch == ">")
-        if depth == 0 and ch != ">":
-            out.append(ch)
-    return "".join(out).strip().rsplit(".", 1)[-1]
-
-
 # -- method-level verdict ------------------------------------------------------
+
+_BEAN_CALL = re.compile(r"@\w+\.\w+\((?:[^()]|\([^()]*\))*\)")
+_ANON_ROLES = {"ROLE_ANONYMOUS", "ANONYMOUS", "IS_AUTHENTICATED_ANONYMOUSLY"}
+
 
 def _types(model) -> dict[str, tuple[TypeDecl, FileIR]]:
     out = model.cache.get("auth_types")
@@ -73,55 +66,66 @@ def _effective(model, a: Annotation, f: FileIR, depth: int = 0):
             yield from _effective(model, inner, df, depth + 1)
 
 
-def _expr_verdict(model, ann: Annotation, f: FileIR, t: TypeDecl | None, m: Method | None) -> str:
-    """'public' | 'unknown' | 'protected' for a counted annotation's expression."""
+def _expr_verdict(model, name: str, ann: Annotation, f: FileIR, t: TypeDecl | None,
+                  m: Method | None) -> str:
+    """'public' | 'unknown' | 'protected' for a counted annotation's value."""
     expr = ann.args.get("value")
     values = model.index.string_values(expr, f, t, m) if expr is not None else None
     if values is None:
-        # Unresolvable expression: the annotation counts as protective, never as permitAll.
+        # Unresolvable value: the annotation counts as protective, never as permitAll.
         return "protected"
     out = "protected"
     for v in values:
-        if _spel_verdict(v) == "access_permit" or v.strip() == "IS_AUTHENTICATED_ANONYMOUSLY":
+        v = v.strip()
+        if name in ("Secured", "RolesAllowed"):
+            if v in _ANON_ROLES:
+                return "public"
+            continue
+        verdict = spel_verdict(v)
+        if verdict == "access_permit":
             return "public"
-        if _PERMITISH.search(v) and _spel_verdict(v) not in ("role", "authenticated"):
-            out = "unknown"  # e.g. "permitAll() or hasRole('A')": not decidable here
+        if verdict in ("unknown", "anonymous") and not _BEAN_CALL.fullmatch(v):
+            out = "unknown"  # not decidable here; a lone bean call is custom logic (plan 2)
     return out
+
+
+def _flag_state(ms, flag: str) -> str:
+    return "on" if getattr(ms, flag) else "unreadable" if flag in ms.unresolved_flags else "off"
 
 
 def _level(model, sec, anns: list[tuple[Annotation, FileIR]], t: TypeDecl | None,
            m: Method | None, label: str) -> tuple[str, str, str]:
     """(state, source, reason) for one level; state is protected|public|unknown|none."""
     ms = sec.method_security
-    counted = {"pre_post": ms.pre_post, "secured": ms.secured, "jsr250": ms.jsr250}
     protected = public = unknown = False
     source = reason = ""
     for a, f in anns:
         for name, inner, inner_f in _effective(model, a, f):
             if name in _FLAG_OF:
-                if counted[_FLAG_OF[name]]:
-                    v = _expr_verdict(model, inner, inner_f, t, m) \
-                        if name in ("PreAuthorize", "PostAuthorize", "Secured") else "protected"
+                state = _flag_state(ms, _FLAG_OF[name])
+                if state == "on":
+                    v = _expr_verdict(model, name, inner, inner_f, t, m)
                     if v == "protected":
                         protected, source = True, f"@{name} on {label}"
                     elif v == "public":
                         public, source = True, source or f"@{name} on {label}"
                     else:
                         unknown = True
-                        reason = reason or f"@{name} expression on {label} may permit all requests"
-                elif not ms.resolved:
+                        reason = reason or f"@{name} expression on {label} could not be evaluated"
+                elif state == "unreadable":
                     unknown = True
                     reason = reason or (f"@{name} on {label}: the method-security enabling "
-                                        "flags could not be read")
+                                        "flag could not be read")
             elif name == "PermitAll":
                 public, source = True, source or "@PermitAll"
             elif name == "DenyAll":
-                if ms.jsr250:
+                state = _flag_state(ms, "jsr250")
+                if state == "on":
                     protected, source = True, f"@DenyAll on {label}"
-                elif not ms.resolved:
+                elif state == "unreadable":
                     unknown = True
                     reason = reason or (f"@DenyAll on {label}: the method-security enabling "
-                                        "flags could not be read")
+                                        "flag could not be read")
     if protected:
         return "protected", source, ""
     if unknown:
@@ -131,50 +135,98 @@ def _level(model, sec, anns: list[tuple[Annotation, FileIR]], t: TypeDecl | None
     return "none", "", ""
 
 
+def _signature(m: Method) -> tuple[str, ...]:
+    return tuple(simple(p.type) for p in m.params)
+
+
+def _locate(model, route):
+    """(type, file, own method | None) for the handler, from meta then file/line."""
+    qualified, name, arity = (route.meta.get("handler") or (None, None, None))
+    entry = _types(model).get(qualified) if qualified else None
+    if entry is not None:
+        t, f = entry
+        own = next((m for m in t.methods if m.name == name and m.line == route.line
+                    and (arity is None or len(m.params) == arity)), None)
+        return t, f, own
+    f = model.file(route.file)
+    if f is not None:
+        for t in iter_types(f):
+            for m in t.methods:
+                if m.line == route.line and not m.is_constructor:
+                    return t, f, m
+    return None
+
+
+def _method_verdict(model, sec, route) -> tuple[str, str, str]:
+    """(M state in protected|public|unknown|none, source, reason); method beats class."""
+    found = _locate(model, route)
+    if found is None:
+        return _recorded_verdict(sec, route)
+    t, f, own = found
+    idx = model.index
+    chain = [(t, f)] + [(s, idx.file_of(s)) for s in idx.supertypes(t)]
+    handler = route.meta.get("handler") or (None, route.handler_name, None)
+    name = own.name if own is not None else handler[1]
+    arity = len(own.params) if own is not None else handler[2]
+
+    def cands(skip_same_class_others: bool):
+        for ot, of in chain:
+            for m in ot.methods:
+                if m.name == name and (arity is None or len(m.params) == arity):
+                    if skip_same_class_others and ot is t and m is not own:
+                        continue
+                    yield m, ot, of
+
+    def verdict(group) -> tuple[str, str, str]:
+        pairs = [(a, of) for m, ot, of in group for a in m.annotations]
+        mine = own if own is not None and any(m is own for m, _, _ in group) else None
+        state = _level(model, sec, pairs, t, mine, route.handler_name)
+        if state[0] != "none":
+            return state
+        class_pairs = [(a, cf) for ct, cf in chain for a in ct.annotations]
+        return _level(model, sec, class_pairs, t, None, t.name)
+
+    if own is not None:
+        sig = _signature(own)
+        everyone = list(cands(True))
+        group = [c for c in everyone if c[0] is own or _signature(c[0]) == sig]
+        res = verdict(group)
+        # A supertype method whose parameter types differ textually (generics) is not
+        # provably an override of the handler: it must not disagree with the verdict.
+        for c in everyone:
+            if c not in group and verdict([c])[0] != res[0]:
+                return "unknown", "", "ambiguous overload"
+        return res
+    groups: dict[tuple, list] = {}
+    for c in cands(False):
+        groups.setdefault(_signature(c[0]), []).append(c)
+    results = [verdict(g) for g in groups.values()]
+    if any(r[0] != results[0][0] for r in results):
+        return "unknown", "", "ambiguous overload"
+    return results[0]
+
+
 def _recorded_verdict(sec, route) -> tuple[str, str, str]:
-    """Fallback when the handler declaration cannot be located: use the recorded names."""
+    """Handler declaration not located: annotation values cannot be read, so a counted
+    annotation is undecidable (unknown), never protected."""
     ms = sec.method_security
-    counted = {"pre_post": ms.pre_post, "secured": ms.secured, "jsr250": ms.jsr250}
     state, reason = "none", ""
     for n in sorted(route.auth_decorators):
         flag = _FLAG_OF.get(n)
-        if flag is None:
-            continue
-        if counted[flag]:
-            return "protected", f"@{n} on {route.handler_name}", ""
-        if not ms.resolved:
+        if flag is not None and _flag_state(ms, flag) != "off":
             state = "unknown"
-            reason = f"@{n} on {route.handler_name}: the method-security enabling flags could not be read"
-    if route.explicit_access == "DenyAll" and ms.jsr250:
-        return "protected", f"@DenyAll on {route.handler_name}", ""
+            reason = f"@{n} on {route.handler_name}: handler declaration not located"
+    if route.explicit_access == "DenyAll":
+        fs = _flag_state(ms, "jsr250")
+        if fs == "on":
+            return "protected", f"@DenyAll on {route.handler_name}", ""
+        if fs == "unreadable":
+            state, reason = "unknown", f"@DenyAll on {route.handler_name}: enabling flag could not be read"
     if state == "unknown":
         return state, "", reason
     if route.explicit_access == "PermitAll":
         return "public", "@PermitAll", ""
     return "none", "", ""
-
-
-def _method_verdict(model, sec, route) -> tuple[str, str, str]:
-    """(M state in protected|public|unknown|none, source, reason); method beats class."""
-    qualified, name, arity = (route.meta.get("handler") or (None, None, None))
-    entry = _types(model).get(qualified) if qualified else None
-    if entry is None:
-        return _recorded_verdict(sec, route)
-    t, f = entry
-    idx = model.index
-    chain = [(t, f)] + [(s, idx.file_of(s)) for s in idx.supertypes(t)]
-    method_pairs: list[tuple[Annotation, FileIR]] = []
-    own: Method | None = None
-    for ot, of in chain:
-        for m in ot.methods:
-            if m.name == name and (arity is None or len(m.params) == arity):
-                method_pairs += [(a, of) for a in m.annotations]
-                own = own or (m if ot is t else None)
-    state, source, reason = _level(model, sec, method_pairs, t, own, route.handler_name)
-    if state != "none":
-        return state, source, reason
-    class_pairs = [(a, cf) for ct, cf in chain for a in ct.annotations]
-    return _level(model, sec, class_pairs, t, None, t.name)
 
 
 # -- URL-level verdict ----------------------------------------------------------
@@ -187,9 +239,9 @@ def _filters(model) -> list[str]:
             for t in iter_types(f):
                 if t.kind == "annotation":
                     continue
-                names = {_simple(n) for n in [*t.extends, *t.implements]}
+                names = {simple(n) for n in [*t.extends, *t.implements]}
                 for s in model.index.supertypes(t):
-                    names |= {_simple(n) for n in [*s.extends, *s.implements]}
+                    names |= {simple(n) for n in [*s.extends, *s.implements]}
                 if names & _FILTER_BASES and t.name not in out:
                     out.append(t.name)
         out.sort()
@@ -264,26 +316,35 @@ def _url_verdict(model, sec, route) -> AuthVerdict:
 
 # -- public entry point ---------------------------------------------------------
 
+def _undecided(u: AuthVerdict) -> str:
+    return f"URL-level verdict undecidable: {u.reason}" if u.state == "unknown" and u.reason else ""
+
+
 def resolve(model, sec, route) -> AuthVerdict:
     mstate, msource, mreason = _method_verdict(model, sec, route)
+    unresolved_path = bool(route.meta.get("path_unresolved")) or route.path == "<unresolved>"
     if mstate == "protected":
         verdict = AuthVerdict("protected", msource)
-    elif route.meta.get("partial") or route.meta.get("path_unresolved") or route.path == "<unresolved>":
+    elif route.meta.get("partial") or unresolved_path:
         why = ("handler overlaps a syntax error" if route.meta.get("partial")
                else "route path not resolvable")
-        verdict = AuthVerdict("unknown", "", why)
+        # The ignoring verdict is still recorded when the path itself is usable.
+        ignored = False if unresolved_path else _url_verdict(model, sec, route).ignored
+        verdict = AuthVerdict("unknown", "", why, ignored)
     else:
         u = _url_verdict(model, sec, route)
         if u.state == "protected":
             verdict = u
         elif mstate == "public":
-            verdict = AuthVerdict("public", msource, "", u.ignored)
+            # An explicit developer declaration wins over an undecidable URL verdict.
+            verdict = AuthVerdict("public", msource, _undecided(u), u.ignored)
         elif mstate == "unknown":
-            verdict = AuthVerdict("unknown", "", mreason, u.ignored)
+            verdict = AuthVerdict("unknown", "", "; ".join(x for x in (mreason, _undecided(u)) if x),
+                                  u.ignored)
         else:
             verdict = u
     route.meta["auth"] = {"state": verdict.state, "source": verdict.source,
                           "reason": verdict.reason, "ignored": verdict.ignored}
-    if verdict.source.startswith("SecurityFilterChain "):
-        route.auth_matcher_verdict = verdict.source
+    route.auth_matcher_verdict = (verdict.source if verdict.source.startswith("SecurityFilterChain ")
+                                  else None)
     return verdict

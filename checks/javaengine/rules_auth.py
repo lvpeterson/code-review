@@ -59,8 +59,6 @@ def _route_findings(route, v) -> list:
 
 def _method_security_findings(model, sec) -> list:
     ms = sec.method_security
-    if not ms.resolved:  # an enabling flag could not be read: do not claim it is missing
-        return []
     enabled = {"pre_post": ms.pre_post, "secured": ms.secured, "jsr250": ms.jsr250}
     first: dict[str, tuple[str, int]] = {}
     seen: dict[str, list[str]] = {}
@@ -85,6 +83,13 @@ def _method_security_findings(model, sec) -> list:
             continue
         file, line = first[flag]
         listed = ", ".join(f"@{n}" for n in seen[flag])
+        if flag in ms.unresolved_flags:  # the flag could not be read: possibly not enforced
+            out.append(java_finding(
+                "JAVA-AUTHZ-003", "high", "Method security annotation may not be enabled",
+                f"{listed} is used but its enabling flag could not be read, so the annotation may "
+                f"be silently not enforced. Verify {enable}.",
+                file, line, confidence="REVIEW"))
+            continue
         out.append(java_finding(
             "JAVA-AUTHZ-003", "high", "Method security annotation is not enabled",
             f"{listed} is used but its enabling flag is off, so the annotation is silently not "

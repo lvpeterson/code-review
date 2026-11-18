@@ -74,6 +74,9 @@ class MethodSecurity:
     jsr250: bool
     source: tuple[str, int] | None
     resolved: bool = True  # False: an enabling flag value could not be read
+    # Subset of {"pre_post", "secured", "jsr250"} whose enabling flag could not be read
+    # (and that no other enabling annotation turns on); `resolved` is `not unresolved_flags`.
+    unresolved_flags: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -1016,7 +1019,7 @@ class _Builder:
 
     def _method_security(self) -> MethodSecurity:
         pre = sec = jsr = False
-        self._ms_resolved = True
+        self._ms_unres: set[str] = set()
         source: tuple[str, int] | None = None
         wanted = ("EnableMethodSecurity", "EnableGlobalMethodSecurity", "EnableReactiveMethodSecurity")
         for f in self.model.files:
@@ -1031,7 +1034,9 @@ class _Builder:
                     p, s, j = self._flags(ann, af, t)
                     pre, sec, jsr = pre or p, sec or s, jsr or j
                     source = source or (f.path, a.line)
-        return MethodSecurity(pre, sec, jsr, source, self._ms_resolved)
+        enabled = {"pre_post": pre, "secured": sec, "jsr250": jsr}
+        unres = {k for k in self._ms_unres if not enabled[k]}
+        return MethodSecurity(pre, sec, jsr, source, not unres, unres)
 
     def _enable_ann(self, a, f, wanted):
         if _an(a) in wanted:
@@ -1050,13 +1055,16 @@ class _Builder:
         return None
 
     def _flags(self, a, f, t) -> tuple[bool, bool, bool]:
+        names = {"prePostEnabled": "pre_post", "securedEnabled": "secured",
+                 "jsr250Enabled": "jsr250"}
+
         def flag(key: str, default: bool) -> bool:
             e = a.args.get(key)
             if e is None:
                 return default
             v = self._bool(e, f, t)
             if v is None:
-                self._ms_resolved = False
+                self._ms_unres.add(names[key])
             return bool(v)  # unresolvable counts as not enabled
         if _an(a) == "EnableReactiveMethodSecurity":
             return True, False, False
@@ -1096,3 +1104,9 @@ def _walk_stmts(body):
                     go(v)
     go(body or [])
     return out
+
+
+# Public names for the helpers other engine modules share.
+an = _an
+simple = _simple
+spel_verdict = _spel_verdict

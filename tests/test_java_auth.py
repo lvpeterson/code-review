@@ -88,7 +88,8 @@ def test_unreadable_method_security_flag_is_unknown_not_unprotected(tmp_path):
     cfg = "package com.x; @EnableMethodSecurity(securedEnabled = flag()) class S {}"
     rs, fs = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": cfg})
     assert rs["x"].meta["auth"]["state"] == "unknown"
-    assert not [f for f in fs if f.check_id == "JAVA-AUTHZ-003"]
+    f3 = next(f for f in fs if f.check_id == "JAVA-AUTHZ-003")
+    assert f3.confidence == "REVIEW" and "@Secured" in f3.description
     f = next(f for f in fs if f.check_id == "JAVA-AUTHZ-001")
     assert f.confidence == "REVIEW"
 
@@ -137,3 +138,172 @@ def test_reactive_route_ignores_servlet_chains(tmp_path):
     assert rs["x"].meta["kind"] == "webflux"
     assert rs["x"].meta["auth"]["source"] == "Spring Boot default security"
     assert not fs
+
+
+def test_unreadable_flag_does_not_hide_definitely_disabled_flag(tmp_path):
+    ctl = ('package com.x; @RestController class C {\n'
+           '  @Secured("ROLE_A") @GetMapping("/x") public String x() { return ""; }\n'
+           '  @RolesAllowed("A") @GetMapping("/y") public String y() { return ""; } }')
+    cfg = "package com.x; @EnableMethodSecurity(securedEnabled = flag()) class S {}"
+    rs, fs = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": cfg})
+    f3 = [f for f in fs if f.check_id == "JAVA-AUTHZ-003"]
+    by = {("RolesAllowed" in f.description): f for f in f3}
+    assert by[True].confidence is None and "jsr250Enabled" in by[True].description
+    assert by[False].confidence == "REVIEW"
+    assert rs["y"].meta["auth"]["state"] == "unprotected"
+    assert rs["x"].meta["auth"]["state"] == "unknown"
+
+
+def test_overloads_do_not_share_annotations(tmp_path):
+    ctl = ('package com.x; @RestController class C {\n'
+           '  @PreAuthorize("hasRole(\'A\')") @GetMapping("/a") public String get(Long id) { return ""; }\n'
+           '  @GetMapping("/b") public String get(String name) { return ""; } }')
+    write_tree(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": ENABLE})
+    m = fresh_model(tmp_path)
+    routes = routes_spring.discover(m)
+    rules_auth.check(m, routes)
+    assert {r.path: r.meta["auth"]["state"] for r in routes} == {"/a": "protected", "/b": "unprotected"}
+
+
+def test_generic_supertype_overload_disagreeing_is_ambiguous(tmp_path):
+    files = {
+        "src/main/java/com/x/Api.java": ('package com.x; interface Api<T> {\n'
+                                         '  @PreAuthorize("hasRole(\'A\')") void put(T body);\n}\n'),
+        "src/main/java/com/x/C.java": ('package com.x; @RestController class C implements Api<String> {\n'
+                                       '  @PutMapping("/p") public void put(String body) {}\n}\n'),
+        "src/main/java/com/x/S.java": ENABLE}
+    rs, _ = _run(tmp_path, files)
+    assert rs["put"].meta["auth"]["state"] == "unknown"
+    assert "ambiguous overload" in rs["put"].meta["auth"]["reason"]
+
+
+def test_undecidable_expressions_are_unknown_bean_call_is_protected(tmp_path):
+    exprs = {"a": "hasRole('A') or 1==1", "b": "not hasRole('A')", "c": "hasRole('A') or !hasRole('B')",
+             "d": "@authz.check(#id)", "e": "hasRole('A')"}
+    body = "".join(f'  @PreAuthorize("{e}") @GetMapping("/{n}") public String {n}() {{ return ""; }}\n'
+                   for n, e in exprs.items())
+    ctl = "package com.x; @RestController class C {\n" + body + "}"
+    rs, _ = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": ENABLE})
+    got = {n: rs[n].meta["auth"]["state"] for n in exprs}
+    assert got == {"a": "unknown", "b": "unknown", "c": "unknown", "d": "protected", "e": "protected"}
+
+
+def test_anonymous_roles_are_public(tmp_path):
+    ctl = ('package com.x; @RestController class C {\n'
+           '  @Secured("ROLE_ANONYMOUS") @GetMapping("/a") public String a() { return ""; }\n'
+           '  @Secured("IS_AUTHENTICATED_ANONYMOUSLY") @GetMapping("/b") public String b() { return ""; }\n'
+           '  @Secured("ROLE_USER") @GetMapping("/c") public String c() { return ""; } }')
+    cfg = "package com.x; @EnableMethodSecurity(securedEnabled = true) class S {}"
+    rs, _ = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": cfg})
+    assert [rs[n].meta["auth"]["state"] for n in "abc"] == ["public", "public", "protected"]
+
+
+def test_recorded_fallback_never_blanket_protected(tmp_path):
+    from checks.javaengine import auth, security_spring
+    from core.models import Route
+    ctl = 'package com.x; @RestController class C { @GetMapping("/a") public String a() { return ""; } }'
+    write_tree(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": ENABLE})
+    m = fresh_model(tmp_path)
+    sec = security_spring.build(m)
+    r = Route(path="/a", methods=["GET"], handler_name="a", file="gone.java", line=1,
+              auth_decorators=["PreAuthorize"], meta={"kind": "spring", "handler": ("com.x.Gone", "a", 0)})
+    assert auth.resolve(m, sec, r).state == "unknown"
+
+
+def test_permit_all_wins_over_undecidable_url_but_carries_reason(tmp_path):
+    cfg = CFG.replace('"/api/**"', "dyn()")
+    ctl = ('package com.x; @RestController class C {\n'
+           '  @PermitAll @GetMapping("/api/z") public String z() { return ""; } }')
+    rs, fs = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/Sec.java": cfg})
+    a = rs["z"].meta["auth"]
+    assert a["state"] == "public" and "undecidable" in a["reason"] and "unresolved" in a["reason"]
+    assert not fs
+
+
+def test_ambiguous_ignoring_is_unknown_and_method_protection_wins(tmp_path):
+    cfg = CFG.replace('"/static/**"', "dyn()")
+    rs, fs = _run(tmp_path, {"src/main/java/com/x/C.java": CTL, "src/main/java/com/x/Sec.java": cfg})
+    assert rs["up"].meta["auth"]["state"] == "unknown"
+    assert rs["adm"].meta["auth"]["state"] == "protected"
+    assert "ignoring" in rs["up"].meta["auth"]["reason"]
+
+
+def test_unresolvable_chain_is_unknown(tmp_path):
+    cfg = ('package com.x; class Sec { @Bean SecurityFilterChain c(HttpSecurity http) throws Exception {'
+           ' http.authorizeHttpRequests(a -> a.anyRequest().authenticated()); return build(http); } }')
+    ctl = 'package com.x; @RestController class C { @GetMapping("/x") public String x() { return ""; } }'
+    rs, fs = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/Sec.java": cfg})
+    assert rs["x"].meta["auth"]["state"] == "unknown"
+    assert fs and fs[0].confidence == "REVIEW"
+
+
+def test_multi_verb_route_uses_least_protected_verb(tmp_path):
+    cfg = ('package com.x; class Sec { @Bean SecurityFilterChain c(HttpSecurity http) throws Exception {'
+           ' http.authorizeHttpRequests(a -> a.requestMatchers(HttpMethod.GET, "/m").permitAll()'
+           '.anyRequest().authenticated()); return http.build(); } }')
+    ctl = ('package com.x; @RestController class C {\n'
+           '  @RequestMapping(value = "/m", method = {RequestMethod.GET, RequestMethod.POST})'
+           ' public String m() { return ""; }\n'
+           '  @GetMapping("/g") public String g() { return ""; } }')
+    rs, _ = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/Sec.java": cfg})
+    assert rs["m"].meta["auth"]["state"] == "public"  # GET public, POST protected: public is the weaker
+    assert rs["g"].meta["auth"]["state"] == "protected"
+
+
+def test_meta_annotation_carries_pre_authorize(tmp_path):
+    files = {
+        "src/main/java/com/x/Admin.java": ('package com.x; @PreAuthorize("hasRole(\'ADMIN\')") '
+                                           '@interface Admin {}'),
+        "src/main/java/com/x/C.java": ('package com.x; @RestController class C {\n'
+                                       '  @Admin @GetMapping("/x") public String x() { return ""; } }'),
+        "src/main/java/com/x/S.java": ENABLE}
+    rs, _ = _run(tmp_path, files)
+    assert rs["x"].meta["auth"]["state"] == "protected"
+
+
+def test_denyall_with_jsr250_protected_without_not(tmp_path):
+    ctl = 'package com.x; @RestController class C { @DenyAll @GetMapping("/x") public String x() { return ""; } }'
+    on = "package com.x; @EnableMethodSecurity(jsr250Enabled = true) class S {}"
+    rs, _ = _run(tmp_path / "on", {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": on})
+    assert rs["x"].meta["auth"]["state"] == "protected"
+    rs, _ = _run(tmp_path / "off", {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/S.java": ENABLE})
+    assert rs["x"].meta["auth"]["state"] == "unprotected"
+
+
+def test_methods_unresolved_is_medium(tmp_path):
+    ctl = ('package com.x; @RestController class C {\n'
+           '  @RequestMapping(value = "/x", method = verbs()) public String x() { return ""; } }')
+    write_tree(tmp_path, {"src/main/java/com/x/C.java": ctl})
+    m = fresh_model(tmp_path)
+    routes = routes_spring.discover(m)
+    assert routes[0].meta.get("methods_unresolved")
+    routes[0].methods = ["GET"]  # force a read-only verb list: only methods_unresolved can raise severity
+    f = next(f for f in rules_auth.check(m, routes) if f.check_id == "JAVA-AUTHZ-001")
+    assert f.severity == "medium"
+
+
+def test_reactive_chain_applies_to_webflux_route_only_servlet_chain_does_not(tmp_path):
+    pom = ("<project><dependencies><dependency><groupId>org.springframework.boot</groupId>"
+           "<artifactId>spring-boot-starter-webflux</artifactId></dependency></dependencies></project>")
+    ctl = 'package com.x; @RestController class C { @GetMapping("/x") public String x() { return ""; } }'
+    reactive = ('package com.x; class R { @Bean SecurityWebFilterChain r(ServerHttpSecurity http) {'
+                ' return http.authorizeExchange(e -> e.anyExchange().authenticated()).build(); } }')
+    rs, fs = _run(tmp_path / "a", {"pom.xml": pom, "src/main/java/com/x/C.java": ctl,
+                                   "src/main/java/com/x/R.java": reactive,
+                                   "src/main/java/com/x/Sec.java": CFG})
+    a = rs["x"].meta["auth"]
+    assert rs["x"].meta["kind"] == "webflux" and a["state"] == "protected"
+    assert a["source"].startswith("SecurityFilterChain r ")
+    assert rs["x"].auth_matcher_verdict == a["source"]
+    rs, fs = _run(tmp_path / "b", {"pom.xml": pom, "src/main/java/com/x/C.java": ctl,
+                                   "src/main/java/com/x/Sec.java": CFG})
+    assert rs["x"].meta["auth"]["state"] == "unprotected" and rs["x"].auth_matcher_verdict is None
+
+
+def test_partial_route_still_records_ignored_and_emits_008(tmp_path):
+    ctl = ('package com.x; @RestController class C {\n'
+           '  @GetMapping("/static/bad") public String bad() { return ((( ; }\n}\n')
+    rs, fs = _run(tmp_path, {"src/main/java/com/x/C.java": ctl, "src/main/java/com/x/Sec.java": CFG})
+    a = rs["bad"].meta["auth"]
+    assert a["state"] == "unknown" and a["ignored"] is True
+    assert any(f.check_id == "JAVA-AUTHZ-008" for f in fs)
