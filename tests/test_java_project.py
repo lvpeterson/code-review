@@ -79,3 +79,78 @@ def test_partial_method_names_in_note(tmp_path):
     m = fresh_model(tmp_path)
     note = next(n for n in m.notes if n.startswith("C.java: syntax errors"))
     assert "partial methods:" in note
+
+def test_independent_apps_without_aggregator(tmp_path):
+    dep = ('<project><dependencies><dependency><groupId>g</groupId><artifactId>%s</artifactId>'
+           '</dependency></dependencies></project>')
+    write_tree(tmp_path, {
+        "a/pom.xml": dep % "spring-boot-starter-security", "b/pom.xml": dep % "spring-boot-starter-webflux",
+        "b/build/skip/pom.xml": dep % "ghost",
+        "src/main/java/R.java": "class R {}", "tools/pom.xml": "<project/>",
+        "tools/src/main/java/T.java": "class T {}",
+    })
+    m = fresh_model(tmp_path)
+    assert sorted(x.name for x in m.modules) == ["", "a", "b", "tools"]
+    assert m.has_artifact("spring-boot-starter-security") and not m.has_artifact("ghost")
+    assert sorted(f.path for f in m.files) == ["src/main/java/R.java", "tools/src/main/java/T.java"]
+
+def test_files_outside_source_roots_are_counted(tmp_path):
+    write_tree(tmp_path, {"pom.xml": "<project/>", "src/main/java/A.java": "class A {}",
+                          "scripts/Gen.java": "class Gen {}"})
+    m = fresh_model(tmp_path)
+    assert m.counts["outside_source_roots"] == 1
+    assert "1 Java files outside source roots not analyzed" in m.notes
+
+def test_build_named_packages_are_kept(tmp_path):
+    write_tree(tmp_path, {
+        "pom.xml": "<project/>",
+        "src/main/java/com/x/build/B.java": "package com.x.build; class B {}",
+        "src/main/java/com/x/bin/C.java": "package com.x.bin; class C {}",
+        "target/gen/D.java": "class D {}",
+    })
+    m = fresh_model(tmp_path)
+    assert sorted(f.path for f in m.files) == ["src/main/java/com/x/bin/C.java",
+                                               "src/main/java/com/x/build/B.java"]
+
+def test_malformed_pom_keeps_module_and_notes(tmp_path):
+    write_tree(tmp_path, {"pom.xml": "<project><modules><module>m</module></modules></project>",
+                          "m/pom.xml": "<project>&nbsp;</project>",
+                          "m/src/main/java/M.java": "class M {}"})
+    m = fresh_model(tmp_path)
+    assert "m" in [x.name for x in m.modules]
+    assert "m/pom.xml: pom.xml could not be parsed; dependencies unknown" in m.notes
+    assert [f.path for f in m.files] == ["m/src/main/java/M.java"]
+
+def test_gradle_comments_are_ignored(tmp_path):
+    write_tree(tmp_path, {"build.gradle": (
+        "dependencies {\n"
+        "  // implementation 'org.springframework.boot:spring-boot-starter-security'\n"
+        "  /* implementation 'x:block-commented:1' */\n"
+        "  implementation 'x:real:1' // trailing\n"
+        "  implementation 'x:url:1' // see http://example.com\n}\n")})
+    m = fresh_model(tmp_path)
+    assert not m.has_dependency("starter-security") and not m.has_dependency("block-commented")
+    assert m.has_artifact("real") and m.has_artifact("url")
+
+def test_unresolved_modules_and_catalog_aliases_noted(tmp_path):
+    write_tree(tmp_path, {
+        "pom.xml": "<project><modules><module>svc/pom.xml</module><module>gone</module></modules></project>",
+        "svc/pom.xml": "<project/>",
+        "settings.gradle": "include 'missing'",
+        "app/build.gradle.kts": "dependencies { implementation(libs.spring.web)\n implementation(libs.plugins.x) }",
+    })
+    m = fresh_model(tmp_path)
+    assert "svc" in [x.name for x in m.modules]
+    assert "pom.xml: module 'gone' directory not found" in m.notes
+    assert "settings.gradle: included module 'missing' directory not found" in m.notes
+    assert any(n.startswith("app/build.gradle.kts: version-catalog") and "libs.spring.web" in n
+               and "plugins" not in n for n in m.notes)
+
+def test_has_artifact_is_exact_while_has_dependency_is_substring(tmp_path):
+    write_tree(tmp_path, {"pom.xml": (
+        '<project><dependencies><dependency><groupId>g</groupId>'
+        '<artifactId>spring-boot-starter-webflux</artifactId></dependency></dependencies></project>')})
+    m = fresh_model(tmp_path)
+    assert m.has_dependency("spring-boot-starter-web")
+    assert not m.has_artifact("spring-boot-starter-web")
+    assert m.has_artifact("spring-boot-starter-webflux")

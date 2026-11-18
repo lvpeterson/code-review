@@ -17,7 +17,9 @@ from core.fsutil import _SKIP_DIRS, read_text_safe
 from checks.javaengine import frontend, ts
 from checks.javaengine.ir import FileIR, iter_types
 
-_EXTRA_SKIP = {"out", ".gradle"}
+# Build-output names are pruned only as direct children of a module dir (they are
+# also legal Java package names deeper down), so the walk must not drop them.
+_BUILD_OUT = {"target", "build", "out", ".gradle", "bin"}
 _TEST_ROOTS = ("src/test", "src/it", "src/integrationTest")
 _TEST_DIR_NAMES = {"test", "tests"}
 _GRADLE_SCRIPTS = {"build.gradle.kts", "settings.gradle.kts"}
@@ -58,6 +60,10 @@ class ProjectModel:
     def has_dependency(self, artifact_substring: str) -> bool:
         return any(artifact_substring in dep[1]
                    for m in self.modules for dep in m.dependencies)
+
+
+    def has_artifact(self, artifact_id: str) -> bool:
+        return any(dep[1] == artifact_id for m in self.modules for dep in m.dependencies)
 
 
 _MODELS: dict[Path, ProjectModel] = {}
@@ -154,6 +160,42 @@ _INCLUDE = re.compile(r"""\binclude\s*\(?\s*((?:["'][^"']*["']\s*,?\s*)+)""")
 _QUOTED = re.compile(r"""["']([^"']*)["']""")
 
 
+_CATALOG = re.compile(
+    r"""(?:^|[{;])[ \t]*\w+[ \t]*\(?[ \t]*(?:(?:enforcedPlatform|platform)\([ \t]*)?"""
+    r"""(libs\.(?!plugins\b)[\w.\-]+)""", re.M)
+
+
+def _strip_gradle_comments(text: str) -> str:
+    """Drop // and /* */ comments, leaving string literals intact."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            end = text.find(text[i:i + 3], i + 3)
+            end = n if end < 0 else end + 3
+            out.append(text[i:end])
+            i = end
+        elif c in "\"'":
+            j = i + 1
+            while j < n and text[j] != c and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+            out.append("\n" * text.count("\n", i, end))
+            i = end
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def _gradle_dependencies(text: str) -> list[tuple[str, str, str | None]]:
     deps: list[tuple[str, str, str | None]] = []
     for g, a, v in _MAP_NOTATION.findall(text):
@@ -161,6 +203,10 @@ def _gradle_dependencies(text: str) -> list[tuple[str, str, str | None]]:
     for g, a, v in _NOTATION.findall(text):
         deps.append((g, a, v or None))
     return deps
+
+
+def _catalog_aliases(text: str) -> list[str]:
+    return sorted(set(_CATALOG.findall(text)))
 
 
 def _gradle_includes(text: str) -> list[str]:
@@ -183,7 +229,7 @@ def _is_test_path(rel_in_module: str) -> bool:
 
 def _walk(root: Path) -> list[str]:
     """All files under root as POSIX relative paths, with build output pruned."""
-    skip = _SKIP_DIRS | _EXTRA_SKIP
+    skip = _SKIP_DIRS - _BUILD_OUT
     found: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in skip)
@@ -193,31 +239,60 @@ def _walk(root: Path) -> list[str]:
     return found
 
 
-def _discover_modules(root: Path, all_files: set[str]) -> list[Module]:
+def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], list[str]]:
     mod_dirs: dict[str, str | None] = {"": None}  # dir -> pom.xml path
     poms: dict[str, ET.Element] = {}
+    seen: set[str] = set()
+    notes: list[str] = []
 
     def add_maven(dir_rel: str) -> None:
         pom_rel = f"{dir_rel}/pom.xml" if dir_rel else "pom.xml"
-        if pom_rel not in all_files or dir_rel in poms:
+        if pom_rel not in all_files or dir_rel in seen:
             return
+        seen.add(dir_rel)
+        mod_dirs[dir_rel] = pom_rel
         pom = _parse_pom(root / pom_rel)
         if pom is None:
+            notes.append(f"{pom_rel}: pom.xml could not be parsed; dependencies unknown")
             return
         poms[dir_rel] = pom
-        mod_dirs[dir_rel] = pom_rel
         for sub in _pom_modules(pom):
+            if sub.endswith(".xml"):
+                sub = posixpath.dirname(sub)
             sub_dir = _rel_join(dir_rel, sub)
-            if sub_dir is not None:
-                add_maven(sub_dir)
+            if sub_dir is None:
+                continue
+            if not (root / sub_dir).is_dir():
+                notes.append(f"{pom_rel}: module '{sub}' directory not found")
+                continue
+            add_maven(sub_dir)
 
     add_maven("")
     for settings in ("settings.gradle.kts", "settings.gradle"):
         if settings in all_files:
-            for name in _gradle_includes(read_text_safe(root / settings)):
+            text = _strip_gradle_comments(read_text_safe(root / settings))
+            for name in _gradle_includes(text):
                 if (root / name).is_dir():
                     mod_dirs.setdefault(name, None)
+                else:
+                    notes.append(f"{settings}: included module '{name}' directory not found")
             break
+
+    # Every other directory holding a build file is a module too (independent apps
+    # with no aggregator). Build-output dirs are never module candidates.
+    for rel in sorted(all_files):
+        name = rel.rsplit("/", 1)[-1]
+        if name not in ("pom.xml", *_GRADLE_BUILD_NAMES) or "/" not in rel and name != rel:
+            continue
+        dir_rel = posixpath.dirname(rel)
+        if dir_rel in mod_dirs or dir_rel in seen:
+            continue
+        if any(part in _BUILD_OUT for part in dir_rel.split("/")):
+            continue
+        if name == "pom.xml":
+            add_maven(dir_rel)
+        else:
+            mod_dirs.setdefault(dir_rel, None)
 
     modules: list[Module] = []
     for dir_rel in sorted(mod_dirs):
@@ -226,33 +301,44 @@ def _discover_modules(root: Path, all_files: set[str]) -> list[Module]:
         roots: list[str] = []
         prefix = f"{dir_rel}/" if dir_rel else ""
         if build_file is not None:
-            deps = _pom_dependencies(poms[dir_rel])
-            extra = _pom_source_dir(poms[dir_rel])
-            extra_rel = _rel_join(dir_rel, extra) if extra else None
-            if extra_rel:
-                roots.append(extra_rel)
+            if dir_rel in poms:
+                deps = _pom_dependencies(poms[dir_rel])
+                extra = _pom_source_dir(poms[dir_rel])
+                extra_rel = _rel_join(dir_rel, extra) if extra else None
+                if extra_rel:
+                    roots.append(extra_rel)
         else:
             for cand in _GRADLE_BUILD_NAMES:
                 if prefix + cand in all_files:
                     build_file = prefix + cand
-                    deps = _gradle_dependencies(read_text_safe(root / build_file))
+                    text = _strip_gradle_comments(read_text_safe(root / build_file))
+                    deps = _gradle_dependencies(text)
+                    aliases = _catalog_aliases(text)
+                    if aliases:
+                        notes.append(f"{build_file}: version-catalog dependencies not "
+                                     f"resolved ({', '.join(aliases)})")
                     break
         main = f"{prefix}src/main/java"
         if (root / main).is_dir():
             roots.insert(0, main)
         modules.append(Module(name=dir_rel, dir=dir_rel, source_roots=roots,
                               build_file=build_file, dependencies=deps))
-    return modules
+    return modules, notes
 
 
 def _build(root: Path) -> ProjectModel:
     all_files = _walk(root)
-    modules = _discover_modules(root, set(all_files))
+    modules, module_notes = _discover_modules(root, set(all_files))
     by_depth = sorted(modules, key=lambda m: len(m.dir), reverse=True)
 
-    counts = {"test_sources": 0, "kotlin": 0, "groovy": 0, "scala": 0, "jsp": 0}
+    counts = {"test_sources": 0, "kotlin": 0, "groovy": 0, "scala": 0, "jsp": 0,
+              "outside_source_roots": 0}
     sources: list[str] = []
     for rel in all_files:
+        owner = _owner(by_depth, rel)
+        in_module = rel[len(owner.dir) + 1:] if owner.dir else rel
+        if "/" in in_module and in_module.split("/", 1)[0] in _BUILD_OUT:
+            continue  # build output directly under a module dir
         name = rel.rsplit("/", 1)[-1]
         suffix = posixpath.splitext(name)[1]
         if suffix == ".kt" or (suffix == ".kts" and name not in _GRADLE_SCRIPTS):
@@ -264,14 +350,14 @@ def _build(root: Path) -> ProjectModel:
         elif suffix == ".jsp":
             counts["jsp"] += 1
         elif suffix == ".java":
-            owner = _owner(by_depth, rel)
-            in_module = rel[len(owner.dir) + 1:] if owner.dir else rel
             if _is_test_path(in_module):
                 counts["test_sources"] += 1
             elif not owner.source_roots or any(rel.startswith(r + "/") for r in owner.source_roots):
                 sources.append(rel)
+            else:
+                counts["outside_source_roots"] += 1
 
-    notes: list[str] = []
+    notes: list[str] = list(module_notes)
     for key, label in (("kotlin", "Kotlin"), ("groovy", "Groovy"), ("scala", "Scala"), ("jsp", "JSP")):
         if counts[key]:
             notes.append(f"{counts[key]} {label} files not analyzed "
@@ -279,6 +365,9 @@ def _build(root: Path) -> ProjectModel:
     if counts["test_sources"]:
         notes.append(f"{counts['test_sources']} test source files "
                      "excluded from routes and findings")
+    if counts["outside_source_roots"]:
+        notes.append(f"{counts['outside_source_roots']} Java files outside source roots "
+                     "not analyzed")
 
     unavailable = ts.unavailable_reason()
     files: list[FileIR] = []
