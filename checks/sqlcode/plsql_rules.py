@@ -45,18 +45,19 @@ RULES: list[Rule] = [
     # the primary hit for a dynamically built CREATE of stored code.
     Rule("PLSQL-INT-003", "Code Integrity", "HIGH",
          "Stored code created at run time from a built string",
-         r"(?i)(?:\bEXECUTE\s+IMMEDIATE|\bDBMS_SQL\s*\.\s*PARSE\s*\([^,;]*,)\s*[^;]*'[^']*\bCREATE\s+"
+         r"(?i)(?:\bEXECUTE\s+IMMEDIATE|\bDBMS_SQL\s*\.\s*PARSE\s*\([^,;]{0,200},)\s*[^;]{0,500}'[^']*\bCREATE\s+"
          r"(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:PROCEDURE|FUNCTION|PACKAGE|TRIGGER|TYPE|JAVA)\b",
          "Code that creates other stored code from a concatenated string lets an "
          + "attacker-influenced value become a new program unit, bypassing review and "
          + "version control; create the unit from a reviewed script instead.",
          match_in_strings=True,
          literal_concat_suppress=True,
-         chain_anchor_pattern=r'(?i)(?:\bEXECUTE\s+IMMEDIATE\s+|\bDBMS_SQL\s*\.\s*PARSE\s*\([^,;]*,\s*)'),
+         match_statement=True,
+         chain_anchor_pattern=r'(?i)(?:\bEXECUTE\s+IMMEDIATE\s+|\bDBMS_SQL\s*\.\s*PARSE\s*\([^,;]{0,200},\s*)'),
 
     Rule("PLSQL-INJ-001", "SQL Injection", "HIGH",
          "EXECUTE IMMEDIATE with string concatenation",
-         r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\|\|',
+         r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]{0,2000}\|\|',
          "Build the SQL string with bind-variable placeholders (:var) and pass values "
          + "via the USING clause; never concatenate user-supplied input into a "
          + "dynamic SQL string.",
@@ -65,7 +66,7 @@ RULES: list[Rule] = [
 
     Rule("PLSQL-INJ-002", "SQL Injection", "HIGH",
          "DBMS_SQL.PARSE with string concatenation",
-         r'(?i)\bDBMS_SQL\s*\.\s*PARSE\s*\([^;]*\|\|',
+         r'(?i)\bDBMS_SQL\s*\.\s*PARSE\s*\([^;]{0,2000}\|\|',
          "Use DBMS_SQL.BIND_VARIABLE instead of concatenating input into the SQL text "
          + "passed to DBMS_SQL.PARSE.",
          literal_concat_suppress=True,
@@ -73,7 +74,7 @@ RULES: list[Rule] = [
 
     Rule("PLSQL-INJ-003", "SQL Injection", "HIGH",
          "REF CURSOR opened FOR with string concatenation",
-         r'(?i)\bOPEN\s+\w+\s+FOR\s+[^;]*\|\|',
+         r'(?i)\bOPEN\s+\w+\s+FOR\s+[^;]{0,2000}\|\|',
          "Use OPEN cursor FOR query USING bind_var instead of concatenating user input "
          + "into the cursor query string.",
          literal_concat_suppress=True,
@@ -104,13 +105,22 @@ RULES: list[Rule] = [
 
     Rule("PLSQL-INJ-005", "SQL Injection", "HIGH",
          "Dynamic identifier built via || without DBMS_ASSERT validation",
-         r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\b(?:FROM|INTO|UPDATE|TABLE)\b[^;]*\|\|',
+         r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]{0,1000}\b(?:FROM|INTO|UPDATE|TABLE)\b[^;]{0,1000}\|\|',
          "Table and column names inserted dynamically must be validated with "
          + "DBMS_ASSERT.SQL_OBJECT_NAME() or DBMS_ASSERT.ENQUOTE_NAME() to prevent "
          + "identifier injection.",
          block_suppress=r'(?i)\bDBMS_ASSERT\b',
          block_note="No DBMS_ASSERT call found near this EXECUTE IMMEDIATE -- "
                     + "dynamic identifiers appear unvalidated.",
+         confidence="REVIEW"),
+
+    # Before PLSQL-EXC-003 / PLSQL-AUTHZ-002 so that, all being MEDIUM, a wrapped
+    # header line keeps this as its primary hit.
+    Rule("PLSQL-INT-001", "Code Integrity", "MEDIUM",
+         "Wrapped (obfuscated) PL/SQL source",
+         r'(?im)^[ \t]*CREATE\b[^\n]*\bWRAPPED[ \t]*\r?$',
+         "Wrapped source cannot be reviewed or diffed and is only obfuscated, not "
+         + "encrypted; keep the readable source under version control and review that.",
          confidence="REVIEW"),
 
     # ── Exception Handling ─────────────────────────────────────────────────
@@ -173,7 +183,7 @@ RULES: list[Rule] = [
 
     Rule("PLSQL-AUTHZ-003", "Invoker & Definer Rights", "HIGH",
          "GRANT TO PUBLIC -- privilege exposed to every database user",
-         r'(?i)\bGRANT\b[^;]+\bTO\s+PUBLIC\b',
+         r'(?i)\bGRANT\b[^;]{1,2000}\bTO\s+PUBLIC\b',
          "Granting any privilege to PUBLIC exposes it to every current and future "
          + "schema including untrusted application accounts; grant only to specific "
          + "roles or named accounts that genuinely require the access."),
@@ -206,7 +216,7 @@ RULES: list[Rule] = [
     Rule("PLSQL-CRED-001", "Hardcoded Credentials", "HIGH",
          "Hardcoded password / secret in variable assignment or named parameter call",
          r"(?i)(?:password|passwd|pwd|secret|api_key|apikey|credential|token)"
-         r"\b[^;]*(?::=|=>)\s*'[^']{4,}'",
+         r"\b[^;]{0,2000}(?::=|=>)\s*'[^']{4,}'",
          "Move credentials out of source code into Oracle Wallet, a Vault, "
          + "environment variables, or a secured config table; "
          + "never commit plaintext secrets.",
@@ -224,7 +234,7 @@ RULES: list[Rule] = [
     Rule("PLSQL-CRED-003", "Hardcoded Credentials", "MEDIUM",
          "UTL_HTTP / DBMS_LDAP / UTL_SMTP call with multiple string literals "
          + "(possible inline credentials)",
-         r"(?i)\b(?:UTL_HTTP|DBMS_LDAP|UTL_SMTP)\b[^;]*'[^']{4,}'[^;]*'[^']{4,}'",
+         r"(?i)\b(?:UTL_HTTP|DBMS_LDAP|UTL_SMTP)\b[^;]{0,1000}'[^']{4,}'[^;]{0,1000}'[^']{4,}'",
          "Credentials passed as string literals to UTL_ packages appear in V$SQL, "
          + "AWR snapshots, and trace files; read them from a secured configuration "
          + "table or Oracle Wallet at runtime instead.",
@@ -252,7 +262,7 @@ RULES: list[Rule] = [
 
     Rule("PLSQL-NET-003", "File & Network Access", "HIGH",
          "DBMS_SCHEDULER EXTERNAL job -- OS command execution",
-         r'(?i)\bDBMS_SCHEDULER\s*\.\s*(?:CREATE_JOB|CREATE_PROGRAM)\b[^;]+\bEXTERNAL',
+         r'(?i)\bDBMS_SCHEDULER\s*\.\s*(?:CREATE_JOB|CREATE_PROGRAM)\b[^;]{1,2000}\bEXTERNAL',
          "DBMS_SCHEDULER EXTERNAL jobs run OS commands as the Oracle OS user; "
          + "confirm the command path and all arguments are static constants, "
          + "not influenced by any user-supplied input.",
@@ -268,7 +278,7 @@ RULES: list[Rule] = [
     # ── Cryptography ──────────────────────────────────────────────────────
     Rule("PLSQL-CRYPTO-001", "Cryptography", "HIGH",
          "Weak cipher used via DBMS_CRYPTO (DES, 3DES, RC4)",
-         r'(?i)\bDBMS_CRYPTO\s*\.\s*(?:ENCRYPT|DECRYPT)\b[^;]+'
+         r'(?i)\bDBMS_CRYPTO\s*\.\s*(?:ENCRYPT|DECRYPT)\b[^;]{1,2000}'
          r'DBMS_CRYPTO\s*\.\s*(?:DES_CBC_PKCS5|DES3_CBC_PKCS5|RC4)\b',
          "DES, 3DES, and RC4 are broken algorithms; use "
          + "DBMS_CRYPTO.ENCRYPT_AES256 with CBC or GCM padding and a randomly "
@@ -282,13 +292,13 @@ RULES: list[Rule] = [
 
     Rule("PLSQL-CRYPTO-003", "Cryptography", "HIGH",
          "MD5 hash via DBMS_CRYPTO",
-         r'(?i)\bDBMS_CRYPTO\s*\.\s*(?:HASH|MAC)\b[^;]+\bDBMS_CRYPTO\s*\.\s*HASH_MD5\b',
+         r'(?i)\bDBMS_CRYPTO\s*\.\s*(?:HASH|MAC)\b[^;]{1,2000}\bDBMS_CRYPTO\s*\.\s*HASH_MD5\b',
          "MD5 is cryptographically broken for integrity; use "
          + "DBMS_CRYPTO.HASH_SH256 or stronger (HASH_SH384, HASH_SH512)."),
 
     Rule("PLSQL-CRYPTO-004", "Cryptography", "MEDIUM",
          "Hardcoded key or IV literal in DBMS_CRYPTO call",
-         r"(?i)\bDBMS_CRYPTO\s*\.\s*(?:ENCRYPT|DECRYPT)\b[^;]*'[^']{8,}'",
+         r"(?i)\bDBMS_CRYPTO\s*\.\s*(?:ENCRYPT|DECRYPT)\b[^;]{0,2000}'[^']{8,}'",
          "A hardcoded key or IV means every ciphertext can be decrypted by anyone "
          + "who reads the source; derive and rotate keys via Oracle Key Vault or "
          + "a KMS.",
@@ -308,14 +318,14 @@ RULES: list[Rule] = [
     # ── Privilege Escalation ───────────────────────────────────────────────
     Rule("PLSQL-PRIV-001", "Privilege Escalation", "HIGH",
          "Dynamic GRANT statement via EXECUTE IMMEDIATE",
-         r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\bGRANT\b',
+         r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]{0,2000}\bGRANT\b',
          "Generating GRANT statements dynamically is very high risk; if any part of "
          + "the grantee or privilege name comes from user input, an attacker can "
          + "grant themselves DBA. Allowlist every grantee and privilege name explicitly."),
 
     Rule("PLSQL-PRIV-002", "Privilege Escalation", "HIGH",
          "Dynamic DROP or TRUNCATE via EXECUTE IMMEDIATE",
-         r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]*\b(?:DROP|TRUNCATE)\b',
+         r'(?i)\bEXECUTE\s+IMMEDIATE\b[^;]{0,2000}\b(?:DROP|TRUNCATE)\b',
          "Dynamically dropping or truncating objects is destructive and irreversible; "
          + "confirm the object name comes only from a static allowlist, not from any "
          + "user-controlled input."),
@@ -380,9 +390,9 @@ RULES: list[Rule] = [
     # ── Error disclosure ───────────────────────────────────────────────────
     Rule("PLSQL-EXC-004", "Exception Handling", "MEDIUM",
          "SQLERRM / error stack returned to the caller (HTP output, RETURN or OUT parameter)",
-         r'(?i)\bHTP\s*\.\s*(?:P|PRINT|PRN)\s*\([^;]*\b(?:SQLERRM|DBMS_UTILITY\s*\.\s*FORMAT_ERROR_(?:STACK|BACKTRACE))\b'
-         r'|\bRETURN\b[^;]*\b(?:SQLERRM|DBMS_UTILITY\s*\.\s*FORMAT_ERROR_(?:STACK|BACKTRACE))\b'
-         r'|(?P<assign>\b(?P<target>\w+)\s*:=[^;]*\b(?:SQLERRM|DBMS_UTILITY\s*\.\s*FORMAT_ERROR_(?:STACK|BACKTRACE))\b)',
+         r'(?i)\bHTP\s*\.\s*(?:P|PRINT|PRN)\s*\([^;]{0,2000}\b(?:SQLERRM|DBMS_UTILITY\s*\.\s*FORMAT_ERROR_(?:STACK|BACKTRACE))\b'
+         r'|\bRETURN\b[^;]{0,2000}\b(?:SQLERRM|DBMS_UTILITY\s*\.\s*FORMAT_ERROR_(?:STACK|BACKTRACE))\b'
+         r'|(?P<assign>\b(?P<target>\w+)\s*:=[^;]{0,2000}\b(?:SQLERRM|DBMS_UTILITY\s*\.\s*FORMAT_ERROR_(?:STACK|BACKTRACE))\b)',
          "Return a generic message to the caller and log the detail (SQLERRM, "
          + "FORMAT_ERROR_BACKTRACE) server-side; database error text discloses schema, "
          + "object and query details.",
@@ -419,7 +429,7 @@ RULES: list[Rule] = [
 
     Rule("PLSQL-CFG-002", "Security Misconfiguration", "HIGH",
          "ALTER SYSTEM weakens an authentication or file-access setting",
-         r'(?i)\bALTER\s+SYSTEM\s+SET\s+[^;]*?\b(?:remote_os_authent\s*=\s*TRUE'
+         r'(?i)\bALTER\s+SYSTEM\s+SET\s+[^;]{0,200}?\b(?:remote_os_authent\s*=\s*TRUE'
          r'|remote_os_roles\s*=\s*TRUE|O7_DICTIONARY_ACCESSIBILITY\s*=\s*TRUE'
          r'|sec_case_sensitive_logon\s*=\s*FALSE|sql92_security\s*=\s*FALSE'
          r"|utl_file_dir\s*=\s*'\*'|\"?_trace_files_public\"?\s*=\s*TRUE)",
@@ -427,15 +437,17 @@ RULES: list[Rule] = [
          + "files, or relax password and privilege checks; leave them at the "
          + "secure defaults.",
          match_in_strings=True,
+         match_statement=True,
          post_check="executed_or_statement"),
 
     Rule("PLSQL-CFG-003", "Security Misconfiguration", "MEDIUM",
          "Default / sample account unlocked",
          r'(?i)\bALTER\s+USER\s+"?(?:SCOTT|HR|OE|SH|PM|IX|BI|OUTLN|DBSNMP|MDSYS|CTXSYS|XDB'
          r'|ANONYMOUS|ORDSYS|OLAPSYS|WMSYS|LBACSYS|DIP|MDDATA|SPATIAL_CSW_ADMIN_USR'
-         r'|SPATIAL_WFS_ADMIN_USR)"?\b[^;]*\bACCOUNT\s+UNLOCK\b',
+         r'|SPATIAL_WFS_ADMIN_USR)"?\b[^;]{0,300}\bACCOUNT\s+UNLOCK\b',
          "Oracle default and sample accounts have well-known names and often "
-         + "known passwords; keep them locked and expired, or drop them."),
+         + "known passwords; keep them locked and expired, or drop them.",
+         match_statement=True),
 
     # ── Software supply chain ──────────────────────────────────────────────
     Rule("PLSQL-SC-001", "Supply Chain", "HIGH",
@@ -444,6 +456,7 @@ RULES: list[Rule] = [
          "A library routes PL/SQL calls to native code in the database host's "
          + "extproc, with no review in this repo; confirm where the shared object "
          + "comes from and who can replace it.",
+         match_statement=True,
          confidence="REVIEW"),
 
     Rule("PLSQL-SC-002", "Supply Chain", "MEDIUM",
@@ -472,13 +485,6 @@ RULES: list[Rule] = [
          + "DBMS_OBFUSCATION_TOOLKIT to DBMS_CRYPTO)."),
 
     # ── Code and data integrity ────────────────────────────────────────────
-    Rule("PLSQL-INT-001", "Code Integrity", "MEDIUM",
-         "Wrapped (obfuscated) PL/SQL source",
-         r'(?im)^[ \t]*CREATE\b[^\n]*\bWRAPPED[ \t]*\r?$',
-         "Wrapped source cannot be reviewed or diffed and is only obfuscated, not "
-         + "encrypted; keep the readable source under version control and review that.",
-         confidence="REVIEW"),
-
     Rule("PLSQL-INT-002", "Code Integrity", "HIGH",
          "Source wrapped at run time with DBMS_DDL",
          r'(?i)\bDBMS_DDL\s*\.\s*(?:CREATE_WRAPPED|WRAP)\b',
@@ -489,7 +495,9 @@ RULES: list[Rule] = [
     Rule("PLSQL-INT-004", "Code Integrity", "MEDIUM",
          "Trigger or constraint disabled",
          r'(?i)\bALTER\s+TRIGGER\s+[\w$#."]+\s+DISABLE\b'
-         r'|\bALTER\s+TABLE\s+[\w$#."]+\s+DISABLE\s+(?:ALL\s+TRIGGERS|CONSTRAINT|VALIDATE|NOVALIDATE)\b',
+         r'|\bALTER\s+TABLE\s+[\w$#."]+\s+(?:DISABLE\s+(?:ALL\s+TRIGGERS|CONSTRAINT|VALIDATE|NOVALIDATE'
+         r'|PRIMARY\s+KEY|UNIQUE)\b'
+         r'|MODIFY\s+(?:CONSTRAINT\s+[\w$#."]+|PRIMARY\s+KEY|UNIQUE\s*\([^)]{0,200}\))\s+DISABLE\b)',
          "Disabling a trigger or constraint switches off audit and integrity "
          + "checks; confirm it is re-enabled and not part of a deployed path.",
          match_in_strings=True,
@@ -506,12 +514,13 @@ RULES: list[Rule] = [
          + "options and audit_trail enabled, and change them only through a reviewed "
          + "change.",
          match_in_strings=True,
+         match_statement=True,
          post_check="executed_or_statement"),
 
     Rule("PLSQL-LOG-002", "Audit & Logging", "HIGH",
          "Direct DELETE or TRUNCATE on the audit trail",
-         r"(?i)(?:\bDELETE\s+FROM|\bTRUNCATE\s+TABLE)\s+(?:SYS\s*\.\s*)?"
-         r"(?:AUD\$|FGA_LOG\$|UNIFIED_AUDIT_TRAIL)(?![\w$#])",
+         r'(?i)(?:\bDELETE\s+(?:FROM\s+)?|\bTRUNCATE\s+TABLE\s+)(?:"?SYS"?\s*\.\s*)?'
+         r'"?(?:AUD\$|FGA_LOG\$|UNIFIED_AUDIT_TRAIL)"?(?![\w$#])',
          "Deleting audit rows directly erases evidence; archive and purge through "
          + "DBMS_AUDIT_MGMT under change control instead.",
          match_in_strings=True,
@@ -526,7 +535,7 @@ RULES: list[Rule] = [
 
     Rule("PLSQL-LOG-004", "Audit & Logging", "MEDIUM",
          "Secret written to the output, the page or a log table",
-         r"(?i)(?:\bDBMS_OUTPUT\s*\.\s*PUT_LINE|\bHTP\s*\.\s*(?:P|PRINT|PRN))\s*\([^;\n]*?"
+         r"(?i)(?:\bDBMS_OUTPUT\s*\.\s*PUT_LINE|\bHTP\s*\.\s*(?:P|PRINT|PRN))\s*\([^;\n]{0,300}?"
          + _SECRET_OPERAND
          + r"|(?P<ins>\bINSERT\s+INTO\b)",
          "Passwords, tokens and keys end up readable in logs and output; log an "
@@ -824,28 +833,36 @@ def _post_executed_or_statement(match: re.Match, line_idx: int, view: FileView, 
     var = re.escape(assign.group(1))
     run_re = re.compile(
         rf"(?i)\bEXECUTE\s+IMMEDIATE\s+{var}\b"
-        rf"|\bDBMS_SQL\s*\.\s*PARSE\s*\(\s*[^,;]+,\s*{var}\b"
+        rf"|\bDBMS_SQL\s*\.\s*PARSE\s*\(\s*[^,;]{{1,300}},\s*{var}\b"
         rf"|\bOPEN\s+[\w$#.]+\s+FOR\s+{var}\b"
     )
     return run_re.search(view.joined_fm, unit_start, unit_end) is not None
 
 
 SECRET_NAME_RE = re.compile("(?i)" + _SECRET_OPERAND)
-_LOG_INSERT_RE = re.compile(r'(?is)INSERT\s+INTO\s+[\w$#."]*(?:LOG|AUDIT|TRACE)[\w$#."]*')
+_INSERT_TABLE_RE = re.compile(r'(?is)INSERT\s+INTO\s+([\w$#."]+)')
+_LOG_TABLE_SEGMENTS = {"LOG", "LOGS", "AUDIT", "TRACE"}
+
+
+def _is_log_table(name: str) -> bool:
+    """LOG, LOGS, AUDIT or TRACE as a whole segment of the table name (segments
+    split on anything but letters and digits: app.error_logs, audit_trail, log$;
+    not user_logins or catalog_items)."""
+    return any(seg in _LOG_TABLE_SEGMENTS for seg in re.split(r"[^A-Za-z0-9]+", name.upper()))
 _VALUES_RE = re.compile(r"(?i)\b(?:VALUES|SELECT)\b")
 
 
 def _post_secret_into_log_table(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     """PLSQL-LOG-004: the output-call branch always keeps. The INSERT branch keeps
-    only for a table whose name contains LOG, AUDIT or TRACE, with a secret-named
+    only for a table with LOG, LOGS, AUDIT or TRACE as a name segment, with a secret-named
     operand after VALUES/SELECT (column names in the target list don't count).
     The statement text is fully masked, so words inside string literals don't count."""
     if not match.groupdict().get("ins"):
         return True
     start, text = statement_text(view, line_idx, col=match.start())
     pos = view.offsets[line_idx] + match.start() - start
-    head = _LOG_INSERT_RE.match(text, pos)   # the INSERT may follow BEGIN or other statements' text
-    if not head:
+    head = _INSERT_TABLE_RE.match(text, pos)   # the INSERT may follow BEGIN or other statements' text
+    if not head or not _is_log_table(head.group(1)):
         return False
     operands = _VALUES_RE.search(text, head.end())
     return bool(operands and SECRET_NAME_RE.search(text, operands.end()))
@@ -855,13 +872,53 @@ _RESPONSE_SINK_RE = re.compile(
     r"(?i)\bEXECUTE\s+IMMEDIATE\b|\bDBMS_SQL\s*\.\s*PARSE\b|\bOPEN\s+[\w$#.]+\s+FOR\b"
     r"|\bHTP\s*\.\s*(?:P|PRINT|PRN)\s*\(|\b(?:INSERT|UPDATE|MERGE)\b"
 )
+_VALIDATOR_CALL_RE = re.compile(
+    r"(?i)\b(?:DBMS_ASSERT\s*\.\s*\w+|APEX_ESCAPE\s*\.\s*\w+|HTF\s*\.\s*ESCAPE_\w+"
+    r"|REGEXP_LIKE|VALIDATE_\w*|IS_VALID\w*|JSON_EXISTS)\s*\("
+)
+
+
+def _call_args_end(fm: str, open_end: int, limit: int) -> int:
+    """Offset of the ')' closing a call whose '(' ends at open_end (strings are
+    blanked in fm, so their parens never count); `limit` when it is not found."""
+    depth = 1
+    for i in range(open_end, limit):
+        ch = fm[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return limit
+
+
+def _var_occurrences(fm: str, var: str, lo: int, hi: int) -> list[int]:
+    """Offsets of the whole-word variable in fm[lo:hi]."""
+    out = []
+    rx = re.compile(re.escape(var), re.IGNORECASE)
+    for m in rx.finditer(fm, lo, hi):
+        a, b = m.start(), m.end()
+        if (a > 0 and (fm[a - 1].isalnum() or fm[a - 1] in "_$#")) or \
+           (b < len(fm) and (fm[b].isalnum() or fm[b] in "_$#")):
+            continue
+        out.append(a)
+    return out
 
 
 def _post_response_reaches_sink(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     """PLSQL-CONSUME-001: keep when the variable receiving an external response is
-    mentioned by a later sink statement in the same unit (EXECUTE IMMEDIATE,
-    DBMS_SQL.PARSE, OPEN .. FOR, HTP output, INSERT/UPDATE/MERGE) and nothing
-    between the hit and the end of that statement passes it to a validator."""
+    used by a later sink statement in the same unit (EXECUTE IMMEDIATE,
+    DBMS_SQL.PARSE, OPEN .. FOR, HTP output, INSERT/UPDATE/MERGE) without being
+    validated. Works from the variable's own later occurrences, not from the sinks,
+    so cost follows the number of mentions. Every sink use is evaluated; the hit
+    is kept if any one is unvalidated. A use is validated when it sits inside the
+    balanced argument parentheses of a validator call (DBMS_ASSERT, APEX_ESCAPE,
+    HTF.ESCAPE_*, REGEXP_LIKE, VALIDATE_*, IS_VALID*, JSON_EXISTS) or when an
+    earlier guard validated the variable -- a validator call that is not itself
+    inside a sink (an IF header, or a reassignment such as v := DBMS_ASSERT...(v)),
+    or `v IS JSON`. A validator wrapped around the variable inside one sink
+    (HTP.P(HTF.ESCAPE_SC(v))) covers only that use."""
     var = match.group("var") or match.group("var2")
     if not var:
         return False
@@ -871,22 +928,42 @@ def _post_response_reaches_sink(match: re.Match, line_idx: int, view: FileView, 
         first, last = 0, len(view.fully_masked) - 1
     unit_end = view.offsets[last] + len(view.fully_masked[last])
     hit_end = view.offsets[line_idx] + match.end()
-    name_re = re.compile(rf"(?i)(?<![\w$#]){re.escape(var)}(?![\w$#])")
     fm = view.joined_fm
-    for sink in _RESPONSE_SINK_RE.finditer(fm, hit_end, unit_end):
-        sink_line = bisect.bisect_right(view.offsets, sink.start()) - 1
-        start, text = statement_text(view, sink_line, col=sink.start() - view.offsets[sink_line])
-        if not name_re.search(text, max(0, sink.start() - start)):
+
+    def stmt_of(pos: int) -> tuple[int, str]:
+        ln = bisect.bisect_right(view.offsets, pos) - 1
+        return statement_text(view, ln, col=pos - view.offsets[ln])
+
+    def in_sink(pos: int) -> bool:
+        start, text = stmt_of(pos)
+        return _RESPONSE_SINK_RE.search(text, 0, pos - start) is not None
+
+    uses = _var_occurrences(fm, var, hit_end, unit_end)
+    sink_uses = [o for o in uses if in_sink(o)]
+    if not sink_uses:
+        return False
+
+    # Validator calls that take the variable inside their own argument list.
+    covering: list[tuple[int, int]] = []      # (args start, args end) for any validator
+    guards: list[int] = []                    # offsets from which a guard holds
+    for vm in _VALIDATOR_CALL_RE.finditer(fm, hit_end, unit_end):
+        args_end = _call_args_end(fm, vm.end(), unit_end)
+        if not any(vm.end() <= o < args_end for o in uses):
             continue
-        stmt_end = start + len(text)
-        between = fm[hit_end:stmt_end]
-        v = re.escape(var)
-        validator = re.compile(
-            r"(?i)\b(?:DBMS_ASSERT\s*\.\s*\w+|APEX_ESCAPE\s*\.\s*\w+|HTF\s*\.\s*ESCAPE_\w+"
-            r"|REGEXP_LIKE|VALIDATE_\w*|IS_VALID\w*|JSON_EXISTS)\s*\([^;]*(?<![\w$#])" + v + r"(?![\w$#])"
-            r"|(?<![\w$#])" + v + r"(?![\w$#])\s+IS\s+JSON\b"
-        )
-        return validator.search(between) is None
+        covering.append((vm.end(), args_end))
+        if not in_sink(vm.start()):
+            guards.append(vm.start())
+    json_re = re.compile(r"(?i)\s+IS\s+JSON\b")
+    for o in uses:
+        if json_re.match(fm, o + len(var)):
+            guards.append(o)
+
+    for o in sink_uses:
+        if any(a <= o < b for a, b in covering):
+            continue
+        if any(g < o for g in guards):
+            continue
+        return True
     return False
 
 

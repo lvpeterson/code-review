@@ -134,7 +134,7 @@ finding; an Oracle-only repo never gets it.
 | PLSQL-AUTHZ-003 | high | `GRANT ... TO PUBLIC` |
 | PLSQL-AUTHZ-004 | high | DBA / SYSDBA / RESOURCE / CONNECT / `* ANY` grants |
 | PLSQL-AUTHZ-005 | high (review) | `SYS_CONTEXT('USERENV', 'CLIENT_IDENTIFIER'\|'CLIENT_INFO'\|'MODULE'\|'ACTION'\|'OS_USER'\|'HOST'\|'TERMINAL')` in a condition on the same line (after IF/ELSIF/WHEN/WHERE/AND/OR/CASE, or directly compared). These values are client-controlled |
-| PLSQL-AUTHZ-006 | medium (review) | `DBMS_RLS.DROP_POLICY`/`DISABLE_POLICY`, or `ENABLE_POLICY` passing `FALSE` (a VPD policy removed or switched off) |
+| PLSQL-AUTHZ-006 | high (review) | `DBMS_RLS.DROP_POLICY`/`DISABLE_POLICY`, or `ENABLE_POLICY` passing `FALSE` (a VPD policy removed or switched off) |
 | PLSQL-XSS-001 | high | `HTP.P/PRINT/PRN(...)` with a `\|\|` chain containing an operand not wrapped in `HTF.ESCAPE_SC`/`ESCAPE_URL`, `APEX_ESCAPE.*` or `UTL_URL.ESCAPE` |
 | PLSQL-XSS-002 | medium (review) | `HTP.P/PRINT/PRN(v)` with a single unescaped non-literal value |
 | PLSQL-CRED-001 | high | `password := 'literal'` / `=> 'literal'` |
@@ -150,13 +150,13 @@ finding; an Oracle-only repo never gets it.
 | PLSQL-INT-001 | medium (review) | `CREATE ... WRAPPED` as the last token on the CREATE line -- obfuscated source that cannot be reviewed |
 | PLSQL-INT-002 | high (review) | `DBMS_DDL.CREATE_WRAPPED`/`WRAP` -- source wrapped at run time |
 | PLSQL-INT-003 | high | `EXECUTE IMMEDIATE` or `DBMS_SQL.PARSE` building `CREATE PROCEDURE\|FUNCTION\|PACKAGE\|TRIGGER\|TYPE\|JAVA` from a concatenated string (wins dedup over PLSQL-INJ-001) |
-| PLSQL-INT-004 | medium (review) | `ALTER TRIGGER ... DISABLE` or `ALTER TABLE ... DISABLE ALL TRIGGERS\|CONSTRAINT\|VALIDATE\|NOVALIDATE` (inside `EXECUTE IMMEDIATE '...'` or `DBMS_SQL.PARSE`, but not in a message string) |
+| PLSQL-INT-004 | medium (review) | `ALTER TRIGGER ... DISABLE`, `ALTER TABLE ... DISABLE ALL TRIGGERS\|CONSTRAINT\|VALIDATE\|NOVALIDATE\|PRIMARY KEY\|UNIQUE`, or `ALTER TABLE ... MODIFY CONSTRAINT c\|PRIMARY KEY\|UNIQUE (...) DISABLE` (inside `EXECUTE IMMEDIATE '...'` or `DBMS_SQL.PARSE`, but not in a message string) |
 | PLSQL-LOG-001 | high | `NOAUDIT`, or `ALTER SYSTEM SET audit_trail = NONE\|FALSE` / `audit_sys_operations = FALSE` (inside `EXECUTE IMMEDIATE '...'` or `DBMS_SQL.PARSE`, but not in a message string) |
-| PLSQL-LOG-002 | high | `DELETE FROM` / `TRUNCATE TABLE` on `AUD$`, `FGA_LOG$` or `UNIFIED_AUDIT_TRAIL` (same string rule as LOG-001) |
+| PLSQL-LOG-002 | high | `DELETE [FROM]` / `TRUNCATE TABLE` (optionally `"SYS"."AUD$"`-quoted) on `AUD$`, `FGA_LOG$` or `UNIFIED_AUDIT_TRAIL` (same string rule as LOG-001) |
 | PLSQL-LOG-003 | medium (review) | `DBMS_FGA.DROP_POLICY`/`DISABLE_POLICY` |
-| PLSQL-LOG-004 | medium | `DBMS_OUTPUT.PUT_LINE` or `HTP.P/PRINT/PRN` with a password/token/secret/api key operand on the line, or `INSERT INTO` a table whose name contains LOG, AUDIT or TRACE with such an operand after `VALUES`/`SELECT` (words inside string literals don't count) |
+| PLSQL-LOG-004 | medium | `DBMS_OUTPUT.PUT_LINE` or `HTP.P/PRINT/PRN` with a password/token/secret/api key operand on the line, or `INSERT INTO` a table with LOG, LOGS, AUDIT or TRACE as a whole name segment (`app_log`, `audit_trail`; not `user_logins`) with such an operand after `VALUES`/`SELECT` (words inside string literals don't count) |
 | PLSQL-LOG-005 | high (review) | `DBMS_AUDIT_MGMT.CLEAN_AUDIT_TRAIL` -- split out of the spec's PLSQL-LOG-002 because a rule carries one confidence (direct DML on the audit trail is a confirmed finding, a managed purge needs review) |
-| PLSQL-CONSUME-001 | medium (review) | `UTL_HTTP.READ_TEXT/LINE/RAW` into a variable, or `v := UTL_HTTP.REQUEST(` / `APEX_WEB_SERVICE.MAKE_REST_REQUEST(`, when that variable later reaches `EXECUTE IMMEDIATE`, `DBMS_SQL.PARSE`, `OPEN .. FOR`, `HTP.P/PRINT/PRN` or an `INSERT`/`UPDATE`/`MERGE` in the same unit with no validator in between (`DBMS_ASSERT`, `APEX_ESCAPE`, `HTF.ESCAPE_*`, `REGEXP_LIKE`, `VALIDATE_*`, `IS_VALID*`, `JSON_EXISTS`, `IS JSON`) |
+| PLSQL-CONSUME-001 | medium (review) | `UTL_HTTP.READ_TEXT/LINE/RAW` into a variable, or `v := UTL_HTTP.REQUEST(` / `APEX_WEB_SERVICE.MAKE_REST_REQUEST(`, when that variable later reaches `EXECUTE IMMEDIATE`, `DBMS_SQL.PARSE`, `OPEN .. FOR`, `HTP.P/PRINT/PRN` or an `INSERT`/`UPDATE`/`MERGE` in the same unit with no validator around that use or guarding it earlier (the variable must be inside the validator call's own parentheses; every sink is checked, one unvalidated use keeps the hit) (`DBMS_ASSERT`, `APEX_ESCAPE`, `HTF.ESCAPE_*`, `REGEXP_LIKE`, `VALIDATE_*`, `IS_VALID*`, `JSON_EXISTS`, `IS JSON`) |
 | PLSQL-NET-001 | medium (review) | `UTL_HTTP` request with no ACL reference in the unit |
 | PLSQL-NET-002 | medium (review) | `UTL_FILE` read or write |
 | PLSQL-NET-003 | high (review) | `DBMS_SCHEDULER` EXTERNAL job (OS command) |
@@ -192,6 +192,22 @@ finding; an Oracle-only repo never gets it.
 - **Definer-rights exposure**: PLSQL-AUTHZ-001/002 flag the clause. Who holds
   `EXECUTE` on the unit, and what the owning schema can reach, comes from
   the grants (often in a separate schema/DBA repo), not from this code.
+- **Multi-line statements**: PLSQL-CFG-002, PLSQL-CFG-003, PLSQL-LOG-001,
+  PLSQL-INT-003 and PLSQL-SC-001 match a whole statement, so a statement wrapped
+  over several lines still fires (reported at the line where it starts). Every
+  other rule matches single-line statements only: a construct split across lines
+  can be missed by them.
+- **Very long lines**: a line over 20,000 characters is not pattern-matched. The
+  file is listed as degraded and the scan notes name it; read it by hand.
+- **Error text passed to `RAISE_APPLICATION_ERROR`**: PLSQL-EXC-004 covers HTP
+  output, `RETURN` and OUT-parameter assignment. `RAISE_APPLICATION_ERROR(..., SQLERRM)`
+  hands the same text to the caller and is not flagged.
+- **External response through another variable**: PLSQL-CONSUME-001 follows the
+  variable that receives the response, not a copy of it. Reassignment or
+  concatenation into another variable (`v2 := 'x' || v_resp`) is not followed.
+- **Statement string held as a package constant**: a SQL string defined as a
+  constant in a package spec and executed in the body is not followed (the
+  one-hop rule only follows an assignment inside the same unit).
 - **Other dialects**: T-SQL and PL/pgSQL have no analyzer yet (see Detection).
 
 ## Rule id migration

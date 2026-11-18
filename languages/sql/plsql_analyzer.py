@@ -63,8 +63,15 @@ class PlsqlAnalyzer(BaseFrameworkAnalyzer):
         c = classify_project(self.target_path)
         outcome = self._scan()
         unterminated = set(outcome.unterminated_files)
+        long_lines = set(outcome.long_line_files)
         for name in sorted(outcome.degraded_files):
             rel = Path(name).relative_to(self.target_path)
+            if name in long_lines:
+                result.notes.append(
+                    f"{rel}: a line longer than {engine.MAX_LINE_CHARS} characters was not "
+                    "pattern-matched (generated or minified code?); review that file by hand")
+                if name not in unterminated:
+                    continue
             if name in unterminated:
                 result.notes.append(
                     f"{rel}: an unterminated string literal or comment was found; text after it "

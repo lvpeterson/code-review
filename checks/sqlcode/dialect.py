@@ -225,7 +225,29 @@ def _find_matching_end(masked_lines: list[str], start_i: int, limit: int,
     return result
 
 
+# Per-file memo shared by successive plsql_block_bounds calls on the same masked
+# list (the engine asks once per hit, and a file with many hits otherwise redoes
+# the whole header walk each time). Holds the last list only; both caches are
+# keyed by every argument they depend on, so a stale entry can never be reused.
+_bounds_state: dict = {"lines": None, "end_memo": {}, "header": {}, "bounds": {}}
+
+
+def _state_for(masked_lines: list[str]) -> dict:
+    if _bounds_state["lines"] is not masked_lines:
+        _bounds_state.update(lines=masked_lines, end_memo={}, header={}, bounds={})
+    return _bounds_state
+
+
 def plsql_block_bounds(masked_lines: list[str], match_line_idx: int) -> tuple[int, int, bool]:
+    st = _state_for(masked_lines)
+    cached = st["bounds"].get(match_line_idx)
+    if cached is None:
+        cached = st["bounds"][match_line_idx] = _plsql_block_bounds(masked_lines, match_line_idx, st)
+    return cached
+
+
+def _plsql_block_bounds(masked_lines: list[str], match_line_idx: int,
+                        st: dict) -> tuple[int, int, bool]:
     """
     (first, last, ok) line index, inclusive, of the tightest enclosing
     PROCEDURE / FUNCTION / TRIGGER / PACKAGE BODY that contains
@@ -241,7 +263,8 @@ def plsql_block_bounds(masked_lines: list[str], match_line_idx: int) -> tuple[in
     """
     total = len(masked_lines)
     limit = min(match_line_idx + FORWARD_CAP, total)
-    memo: dict = {}
+    memo: dict = st["end_memo"]
+    header_memo: dict = st["header"]
 
     # Walk backward over candidate headers looking for the one whose own body
     # (per _find_matching_end, which skips nested subprograms as opaque units)
@@ -253,7 +276,10 @@ def plsql_block_bounds(masked_lines: list[str], match_line_idx: int) -> tuple[in
     unclosed_header = False
     try:
         for i in range(match_line_idx, max(-1, match_line_idx - BACKWARD_CAP), -1):
-            if not _is_unit_header(masked_lines, i, limit):
+            is_header = header_memo.get((i, limit))
+            if is_header is None:
+                is_header = header_memo[(i, limit)] = _is_unit_header(masked_lines, i, limit)
+            if not is_header:
                 continue
             candidate_end = _find_matching_end(masked_lines, i, limit, memo)
             if candidate_end is not None and candidate_end >= match_line_idx:

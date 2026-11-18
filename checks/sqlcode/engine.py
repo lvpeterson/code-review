@@ -9,6 +9,7 @@ into a core.models.Finding. The rule sets live next to this file
 """
 from __future__ import annotations
 
+import bisect
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -67,7 +68,17 @@ class Rule:
     # reading a unit header that wraps onto several lines. When it keeps the
     # finding, block_note is attached as the explanation.
     post_check: str | None = None
+    # When True the pattern is matched against the whole statement (from just
+    # after the previous ';' or '/' line to the next ';'), newlines collapsed to
+    # spaces, instead of one line at a time, so a statement wrapped over several
+    # lines still fires. The hit is reported at the line where the match starts,
+    # one hit per statement. Other rules match single-line statements only.
+    match_statement: bool = False
 
+
+# A line longer than this is never pattern-matched (regex time on a pathological
+# line grows quickly); the file is reported as degraded so it is never silently clean.
+MAX_LINE_CHARS = 20_000
 
 DEGRADED_NOTE = "Unit structure could not be parsed; checked at file scope."
 UNTERMINATED_NOTE = (
@@ -122,6 +133,8 @@ class ScanOutcome:
     degraded_files: list[str]
     # Subset of degraded_files whose masking ended inside a literal or comment.
     unterminated_files: list[str] = field(default_factory=list)
+    # Subset of degraded_files with at least one line over MAX_LINE_CHARS.
+    long_line_files: list[str] = field(default_factory=list)
 
 
 def find_chain_start_col(rule: Rule, match: re.Match) -> int:
@@ -231,23 +244,79 @@ def dedup(findings: list[SqlHit]) -> list[SqlHit]:
     return result
 
 
+# -- Statements ----------------------------------------------------------------
+_STMT_BOUNDARY_RE = re.compile(r";|(?m:^[ \t]*/[ \t]*$)")
+
+
+def iter_statements(joined_fm: str):
+    """(start, end) spans of the statements in the fully-masked joined text: from
+    just after the previous ';' (or a line that is only '/', or the file start)
+    to the next ';' inclusive (or a '/' line, exclusive, or the end of file).
+    Strings and comments are blanked there, so a ';' inside either never splits."""
+    start = 0
+    for m in _STMT_BOUNDARY_RE.finditer(joined_fm):
+        if m.group() == ";":
+            yield start, m.end()
+            start = m.end()
+        else:
+            if m.start() > start:
+                yield start, m.start()
+            start = m.end()
+    if start < len(joined_fm):
+        yield start, len(joined_fm)
+
+
+def _statement_matches(rx: re.Pattern, flat: str, offsets: list[int],
+                       statements: list[tuple[int, int]]):
+    """Yield (line index, match) per statement whose flattened text matches the
+    pattern. The match is re-run on text starting at the line of the match, with
+    the part of the statement before that line's start dropped and the part before
+    the statement on that line blanked, so match.start() is a column within the
+    line (the post-checks and the chain walker expect that) and cannot match
+    earlier statements on the same line."""
+    for s, e in statements:
+        first = rx.search(flat, s, e)
+        if not first:
+            continue
+        line_idx = bisect.bisect_right(offsets, first.start()) - 1
+        seg = offsets[line_idx]
+        sliced = " " * max(0, s - seg) + flat[max(s, seg):e]
+        match = rx.search(sliced)
+        if match:
+            yield line_idx, match
+
+
+def _line_matches(rule: Rule, use_cm: bool, comment_masked: list[str],
+                  fully_masked: list[str], long_idx: set[int]):
+    """Yield (line index, match) for each line the rule pattern matches."""
+    src = comment_masked if use_cm else fully_masked
+    for idx, check_line in enumerate(src):
+        if idx in long_idx or not check_line.strip():
+            continue
+        match = re.search(rule.pattern, check_line, re.IGNORECASE)
+        if match:
+            yield idx, match
+
+
 # -- Scanner -------------------------------------------------------------------
 def scan_file(
     path:    Path,
     rules:   list[Rule],
     dialect: DialectProfile,
     facts:   ProjectFacts,
-) -> tuple[list[SqlHit], bool, bool]:
-    """Returns (hits, degraded, unterminated). degraded is True when masking
-    ended unterminated or any block/handler/post-check unit lookup was not ok;
+) -> tuple[list[SqlHit], bool, bool, bool]:
+    """Returns (hits, degraded, unterminated, long_lines). degraded is True when
+    masking ended unterminated, any block/handler/post-check unit lookup was not
+    ok, or a line was over MAX_LINE_CHARS (such a line is not pattern-matched);
     unterminated is True when masking ended inside a literal or comment."""
     findings: list[SqlHit] = []
     try:
         text = read_sql_text(path)
     except Exception:
-        return findings, False, False
+        return findings, False, False, False
 
     lines = text.splitlines()
+    long_idx = {i for i, ln in enumerate(lines) if len(ln) > MAX_LINE_CHARS}
 
     # comment-only masked: rules fire against this (string contents preserved)
     comment_masked, cm_unterminated = dialect.mask(lines, False)
@@ -274,29 +343,44 @@ def scan_file(
         dialect=dialect,
         degraded=bool(cm_unterminated or fm_unterminated),
     )
-    file_degraded = view.degraded
+    file_degraded = view.degraded or bool(long_idx)
+
+    statements: list[tuple[int, int]] | None = None
+    flat_views: dict[bool, str] = {}
+
+    def flat_of(use_cm: bool) -> str:
+        # Newlines -> spaces (length preserving); over-long lines blanked.
+        if use_cm not in flat_views:
+            src = comment_masked if use_cm else fully_masked
+            flat_views[use_cm] = " ".join(
+                " " * len(ln) if k in long_idx else ln for k, ln in enumerate(src))
+        return flat_views[use_cm]
 
     for rule in rules:
         if not any(str(path).lower().endswith(ext) for ext in rule.file_exts):
             continue
 
-        for i, raw_line in enumerate(lines, 1):
-            # Which masked view to trigger against:
-            #   comment_masked (strings visible) -- when the rule needs to see
-            #     string literal content (PLSQL-CRED-001 etc.) OR when it has
-            #     literal_concat_suppress (chain anchor must land on the first
-            #     quote, not on blanked-out space where the string was).
-            #   fully_masked (strings blanked) -- for all other rules, so that
-            #     keywords that happen to appear inside a string literal (e.g.
-            #     'EXECUTE IMMEDIATE...' in a log message) can't false-positive.
-            use_cm = rule.match_in_strings or rule.literal_concat_suppress
-            check_line = (comment_masked if use_cm else fully_masked)[i - 1]
-            if not check_line.strip():
-                continue
+        # Which masked view to trigger against:
+        #   comment_masked (strings visible) -- when the rule needs to see
+        #     string literal content (PLSQL-CRED-001 etc.) OR when it has
+        #     literal_concat_suppress (chain anchor must land on the first
+        #     quote, not on blanked-out space where the string was).
+        #   fully_masked (strings blanked) -- for all other rules, so that
+        #     keywords that happen to appear inside a string literal (e.g.
+        #     'EXECUTE IMMEDIATE...' in a log message) can't false-positive.
+        use_cm = rule.match_in_strings or rule.literal_concat_suppress
+        if rule.match_statement:
+            if statements is None:
+                statements = list(iter_statements(view.joined_fm))
+            candidates = _statement_matches(
+                re.compile(rule.pattern, re.IGNORECASE), flat_of(use_cm),
+                cm_offsets, statements)
+        else:
+            candidates = _line_matches(rule, use_cm, comment_masked, fully_masked, long_idx)
 
-            match = re.search(rule.pattern, check_line, re.IGNORECASE)
-            if not match:
-                continue
+        for line_idx, match in candidates:
+            i = line_idx + 1
+            raw_line = lines[line_idx]
 
             # Literal-only || chain → safe, suppress.
             # The chain walker must always run against comment-masked text
@@ -334,7 +418,8 @@ def scan_file(
                 block_note=block_note,
             ))
 
-    return findings, file_degraded or bool(view.unsound_lines), file_degraded
+    return (findings, file_degraded or bool(view.unsound_lines),
+            view.degraded, bool(long_idx))
 
 
 def scan_files(
@@ -346,12 +431,15 @@ def scan_files(
     all_findings: list[SqlHit] = []
     degraded: list[str] = []
     unterminated: list[str] = []
+    long_lines: list[str] = []
     for path in paths:
-        hits, was_degraded, was_unterminated = scan_file(path, rules, dialect, facts)
+        hits, was_degraded, was_unterminated, was_long = scan_file(path, rules, dialect, facts)
+        if was_long:
+            long_lines.append(str(path))
         all_findings.extend(hits)
         if was_degraded:
             degraded.append(str(path))
         if was_unterminated:
             unterminated.append(str(path))
     return ScanOutcome(hits=dedup(all_findings), degraded_files=degraded,
-                       unterminated_files=unterminated)
+                       unterminated_files=unterminated, long_line_files=long_lines)
