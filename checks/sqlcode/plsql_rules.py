@@ -32,9 +32,10 @@ _EXC2_LOG_CALLS = (
 )
 
 # A secret-named operand (password, token, ...), excluding derived values whose name
-# also says hash, mask or length (v_pwd_hash, token_len). Shared by PLSQL-LOG-004
+# also has a whole underscore-delimited segment hash, mask or length (v_pwd_hash,
+# token_len; v_selenium_token still counts). Shared by PLSQL-LOG-004
 # and SECRET_NAME_RE.
-_SECRET_OPERAND = (r"\b(?!\w*(?:hash|mask|len))\w*"
+_SECRET_OPERAND = (r"\b(?!(?:\w*_)?(?:hash|hashed|mask|masked|len|length)(?:_\w*)?\b)\w*"
                    r"(?:password|passwd|pwd|secret|token|api_?key)\w*\b")
 
 RULES: list[Rule] = [
@@ -793,8 +794,9 @@ def _post_executed_or_statement(match: re.Match, line_idx: int, view: FileView, 
     """Keep a match_in_strings hit when it lies outside any string literal (a real
     statement), or inside a string on the same statement as EXECUTE IMMEDIATE /
     DBMS_SQL.PARSE. A keyword in a message string (DBMS_OUTPUT, an assignment)
-    is not executed and is dropped. Known gap: a string assigned to a variable
-    and run later (`v := 'NOAUDIT ALL'; EXECUTE IMMEDIATE v;`) is not followed."""
+    is not executed and is dropped. A string assigned to a variable
+    and run in the same unit (`v := 'NOAUDIT ALL'; EXECUTE IMMEDIATE v;`) is
+    followed one hop; a further hop (copied into another variable) is not."""
     in_string, before = _string_prefix(view, line_idx, match.start())
     if not in_string or _EXEC_STRING_RE.search(before):
         return True

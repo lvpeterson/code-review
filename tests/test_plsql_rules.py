@@ -110,6 +110,11 @@ CASES: list[tuple[str, str, bool]] = [    # (rule id, file text, should fire), f
     ("PLSQL-LOG-002", unit("  v := 'DELETE FROM sys.aud$'; EXECUTE IMMEDIATE v;\n"), True),
     ("PLSQL-LOG-001", unit("  v := 'NOAUDIT ALL'; DBMS_OUTPUT.PUT_LINE(v);\n"), False),
     ("PLSQL-LOG-004", unit("  INSERT INTO app_log (msg) VALUES (v_pwd_hash);\n"), False),
+    ("PLSQL-LOG-004", unit("  INSERT INTO app_log (msg) VALUES (v_selenium_token);\n"), True),
+    ("PLSQL-LOG-004", unit("  DBMS_OUTPUT.PUT_LINE(helen_password);\n"), True),
+    ("PLSQL-LOG-004", unit("  INSERT INTO app_log (msg) VALUES (v_token_len);\n"), False),
+    ("PLSQL-LOG-004", unit("  DBMS_OUTPUT.PUT_LINE(v_password_masked);\n"), False),
+    ("PLSQL-LOG-004", unit("  DBMS_OUTPUT.PUT_LINE(v_pwd_hash);\n"), False),
 ]
 
 @pytest.mark.parametrize("rid,text,fires", CASES)
