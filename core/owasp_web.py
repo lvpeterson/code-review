@@ -254,6 +254,10 @@ _grp([f"PHP-{n:03d}" for n in (1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15)], _CRYPTO)
 _grp(["PHP-011"], _AC)
 _grp(["PHP-012"], _INTEGRITY, "API10", "always")
 
+# JavaScript / TypeScript engine (checks/jsengine, languages/javascript).
+_add(["JS-AUTHZ-001", "JS-AUTHZ-002"], "A01", "A01", "API5")
+_add(["JS-CFG-001"], "A02", "A05", "API8")
+
 _PREFIX: list[tuple[str, tuple[str, str, Optional[str], str]]] = []
 
 
