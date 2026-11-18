@@ -15,6 +15,7 @@ from pathlib import Path
 from core.fsutil import _SKIP_DIRS, read_text_safe
 
 from checks.javaengine import frontend, ts
+from checks.javaengine.config import Config, load_config
 from checks.javaengine.ir import FileIR, iter_types
 
 # Build-output names are pruned only as direct children of a module dir (they are
@@ -61,6 +62,19 @@ class ProjectModel:
         return any(artifact_substring in dep[1]
                    for m in self.modules for dep in m.dependencies)
 
+    def config_for(self, rel: str) -> Config:
+        """Application config of the module owning `rel`, cached per module.
+
+        Config notes join `self.notes` once per file."""
+        module = self.module_of(rel)
+        configs = self.cache.setdefault("config", {})
+        config = configs.get(module.dir)
+        if config is None:
+            config = load_config(self.root / module.dir if module.dir else self.root,
+                                 self.root)
+            configs[module.dir] = config
+            self.notes.extend(n for n in config.notes if n not in self.notes)
+        return config
 
     def has_artifact(self, artifact_id: str) -> bool:
         return any(dep[1] == artifact_id for m in self.modules for dep in m.dependencies)
