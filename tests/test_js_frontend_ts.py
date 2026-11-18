@@ -1,0 +1,178 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from checks.jsengine import frontend_ts, helper, ir, project
+
+
+def _w(root: Path, rel: str, text: str) -> None:
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+
+
+def _lower(root: Path, files: dict[str, str]):
+    for rel, text in files.items():
+        _w(root, rel, text)
+    model = project.discover(root)
+    return frontend_ts.lower_files(model, list(model.files))
+
+
+def _top(fir):
+    return fir.function(fir.top).body
+
+
+def _check_express(files):
+    f = files["a.js"]
+    assert f.approx
+    init = _top(f)[1]["init"]
+    assert init["callee"]["sym"] == "npm:express#default"
+    assert f.imports[0].resolved is None
+    assert f.imports[0].names == [{"imported": "default", "local": "express"}]
+
+
+def _check_named(files):
+    f = files["a.ts"]
+    assert f.imports[0].names == [{"imported": "Router", "local": "Router"}]
+    assert _top(f)[0]["init"]["callee"]["sym"] == "npm:express#Router"
+
+
+def _check_relative(files):
+    server = files["server.ts"]
+    assert server.imports[0].resolved == "routes.ts"
+    call = _top(server)[1]["e"]
+    assert call["args"][1]["sym"] == "routes.ts#api@2"
+    assert files["routes.ts"].exports[0].sym == "routes.ts#api@2"
+
+
+def _check_workspace(files):
+    main = files["packages/api/src/main.ts"]
+    assert main.imports[0].resolved == "packages/db/src/index.ts"
+    assert _top(main)[0]["init"]["sym"] == "packages/db/src/index.ts#q@1"
+
+
+SNIPPETS = [
+    ({"a.js": "const express = require('express');\nconst app = express();\n"}, _check_express),
+    ({"a.ts": "import { Router } from 'express';\nconst r = Router();\n"}, _check_named),
+    ({"routes.ts": "import { Router } from 'express';\nexport const api = Router();\n",
+      "server.ts": "import { api } from './routes';\nconst app: any = {};\napp.use('/api', api);\n"},
+     _check_relative),
+    ({"package.json": json.dumps({"workspaces": ["packages/*"]}),
+      "packages/api/package.json": json.dumps({"name": "@acme/api"}),
+      "packages/api/src/main.ts": "import { q } from '@acme/db';\nexport const z = q;\n",
+      "packages/db/package.json": json.dumps({"name": "@acme/db", "main": "dist/index.js"}),
+      "packages/db/src/index.ts": "export const q = 1;\n"}, _check_workspace),
+]
+
+
+@pytest.mark.parametrize("snippet", range(len(SNIPPETS)))
+def test_same_facts_as_helper(tmp_path, snippet):
+    files, check = SNIPPETS[snippet]
+    check(_lower(tmp_path, files))
+
+
+def test_workspace_rules(tmp_path):
+    _w(tmp_path, "a.ts", "import { q } from '@acme/db';\nimport * as ns from '@acme/db';\n"
+                         "import { r } from '@acme/db/sub';\nimport { s } from './nope';\nconst z = q;\n")
+    model = project.discover(tmp_path)
+    model.workspace_entries = {"@acme/db": "packages/db/src/index.ts"}
+    f = frontend_ts.lower_files(model, ["a.ts"])["a.ts"]
+    assert [i.resolved for i in f.imports] == ["packages/db/src/index.ts"] * 3 + [None]
+    assert _top(f)[0]["init"]["sym"] is None  # entry not in model.files
+
+
+@pytest.mark.requires_node
+def test_crlf_bom_lines_match_helper(ts_helper, tmp_path):
+    (tmp_path / "a.js").write_bytes(b"\xef\xbb\xbfconst a = 1;\r\n\r\nfoo(a);\r\n")
+    model = project.discover(tmp_path)
+    mine = frontend_ts.lower_files(model, ["a.js"])["a.js"]
+    theirs, _f, _n = ir.load_response(helper.run_ir(ts_helper, helper.build_request(model)))
+    assert [s["line"] for s in _top(mine)] == [s["line"] for s in _top(theirs["a.js"])] == [1, 3]
+    assert _top(mine)[1]["e"]["k"] == "call" and _top(mine)[1]["e"]["line"] == 3
+
+
+def test_cp1252_file_decodes(tmp_path):
+    (tmp_path / "a.js").write_bytes(b"const s = '\xe9';\nfoo(s);\n")
+    model = project.discover(tmp_path)
+    f = frontend_ts.lower_files(model, ["a.js"])["a.js"]
+    assert _top(f)[0]["init"]["v"] == "é"
+    assert _top(f)[1]["e"]["k"] == "call" and _top(f)[1]["e"]["line"] == 2
+
+
+def test_line_terminators_match_typescript(tmp_path):
+    (tmp_path / "a.js").write_bytes("a();\r\rb(); c(); d();\n".encode("utf-8"))
+    f = frontend_ts.lower_files(project.discover(tmp_path), ["a.js"])["a.js"]
+    assert [s["line"] for s in _top(f)] == [1, 3, 4, 5]
+
+
+def test_unlowered_syntax_is_unknown_not_dropped(tmp_path):
+    files = _lower(tmp_path, {"a.js": "const obj = {};\nwith (obj) { inside(); }\nafter();\n"
+                                      "const broken = ;\nlater();\n"})
+    f = files["a.js"]
+    blob = json.dumps(_top(f))
+    for name in ("inside", "after", "later"):
+        assert name in blob
+    unknowns = [e for e in ir.iter_exprs(_top(f)) if e["k"] == "unknown"]
+    assert any(u["line"] == 4 for u in unknowns)  # the error region is surfaced, not skipped
+    assert any(s["k"] == "block" for s in _top(f))  # `with` lowered structurally
+
+
+def test_constructs_without_schema_form_are_not_dropped(tmp_path):
+    src = (
+        "namespace N { exec(nsq); }\n"
+        "enum E { A = enumcall() }\n"
+        "class C { static { staticcall(); } }\n"
+        "function f(x = defparam()) {}\n"
+        "const { a = destrcall() } = o;\n"
+    )
+    f = _lower(tmp_path, {"a.ts": src})["a.ts"]
+    top = json.dumps(_top(f))
+    assert "exec" in top and "enumcall" in top
+    static = next(fn for fn in f.functions if fn.name == "<static>")
+    assert static.id in f.classes[0].methods and static.class_ == "C"
+    assert any(c["callee"]["id"] == "staticcall" for c in ir.iter_calls(static))
+    pat = f.function("a.ts#f2").params[0].pattern
+    assert pat["k"] == "assignx" and pat["value"]["callee"]["id"] == "defparam"
+    decl = next(s for s in _top(f) if s["k"] == "var" and s["pattern"])
+    assert decl["pattern"]["props"][0]["value"]["value"]["callee"]["id"] == "destrcall"
+
+
+def test_local_symbols_and_function_ids(tmp_path):
+    src = ("function outer(p) {\n  const q = p;\n  return () => q + p;\n}\n"
+           "const h = async (req) => outer(req);\napp.get('/x', function (req, res) { res.send(1); });\n")
+    f = _lower(tmp_path, {"a.js": src})["a.js"]
+    assert [fn.id for fn in f.functions] == ["a.js#f0", "a.js#f1", "a.js#f2", "a.js#f3", "a.js#f4"]
+    assert f.function("a.js#f2").line == 3
+    h = f.function("a.js#f3")
+    assert h.name == "h" and h.is_async
+    inner = f.function("a.js#f2").body[0]["e"]
+    assert inner["l"]["sym"] == "a.js#q@2" and inner["r"]["sym"] == "a.js#p@1"
+    assert h.body[0]["e"]["sym"] == "a.js#outer@1"
+
+
+@pytest.mark.requires_node
+def test_matches_helper_structure(ts_helper, tmp_path):
+    src = (
+        "import express from 'express';\nconst app = express();\n"
+        "class K extends Base { static s = 1; m(a, b = 2) { return a?.b[c] ?? `x${b}y`; } }\n"
+        "app.get('/p/:id', async (req, res) => { const { id } = req.params; for (const k of ks) { res.send(k); } });\n"
+        "try { go(); } catch (e) { fail(e); } finally { done(); }\n"
+        "switch (v) { case 1: one(); break; default: other(); }\n"
+    )
+    _w(tmp_path, "a.js", src)
+    model = project.discover(tmp_path)
+    mine = frontend_ts.lower_files(model, ["a.js"])["a.js"]
+    theirs = ir.load_response(helper.run_ir(ts_helper, helper.build_request(model)))[0]["a.js"]
+
+    def strip(node):
+        if isinstance(node, dict):
+            return {k: strip(v) for k, v in node.items() if k not in ("type", "sym")}
+        if isinstance(node, list):
+            return [strip(v) for v in node]
+        return node
+
+    assert [(f.id, f.name, f.line, f.end_line, f.is_async) for f in mine.functions] == \
+        [(f.id, f.name, f.line, f.end_line, f.is_async) for f in theirs.functions]
+    assert strip([f.body for f in mine.functions]) == strip([f.body for f in theirs.functions])
+    assert strip([vars(i) for i in mine.imports]) == strip([vars(i) for i in theirs.imports])

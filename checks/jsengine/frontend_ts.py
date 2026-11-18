@@ -1,0 +1,1350 @@
+"""Tree-sitter frontend: lowers JS/TS to IR v1 without Node (degraded mode).
+
+Mirrors tools/ts-ir/src/lower.mjs. Differences from the TypeScript helper, all
+inherent to having no checker: `type` is always null, every file is `approx`,
+and symbols come from lexical scopes plus first-party export lookup rather
+than the compiler. Anything not lowered becomes `unknown`; nothing is dropped.
+"""
+from __future__ import annotations
+
+import bisect
+import posixpath
+import re
+import sys
+from pathlib import Path
+
+import tree_sitter_javascript as tsjs
+import tree_sitter_typescript as tsts
+from tree_sitter import Language, Node, Parser
+
+from checks.jsengine.ir import FileIR, load_file
+from checks.jsengine.project import SOURCE_EXTS, ProjectModel, _decode
+
+_LANGS: dict[str, Language] = {}
+_LINE_BREAK = re.compile("\r\n|[\n\r  ]")
+
+FN_TYPES = frozenset({
+    "function_declaration", "generator_function_declaration", "function_expression", "function",
+    "generator_function", "arrow_function", "method_definition", "class_static_block",
+})
+CLASS_TYPES = frozenset({"class_declaration", "abstract_class_declaration", "class"})
+FN_DECLS = frozenset({"function_declaration", "generator_function_declaration"})
+CLASS_DECLS = frozenset({"class_declaration", "abstract_class_declaration"})
+KNOWN_EMPTY = frozenset({
+    "break_statement", "continue_statement", "empty_statement", "debugger_statement",
+    "interface_declaration", "type_alias_declaration", "ambient_declaration", "function_signature",
+    "import_statement", "import_alias", "hash_bang_line",
+})
+ANON_DEFAULTS = frozenset({"function_expression", "function", "generator_function", "class"})
+WRAPPERS = frozenset({"parenthesized_expression", "as_expression", "non_null_expression", "satisfies_expression"})
+
+
+def _language(ext: str) -> tuple[str, Language]:
+    kind = "tsx" if ext == ".tsx" else "ts" if ext in (".ts", ".mts", ".cts") else "js"
+    if kind not in _LANGS:
+        _LANGS[kind] = Language(
+            tsjs.language() if kind == "js" else tsts.language_tsx() if kind == "tsx" else tsts.language_typescript())
+    return kind, _LANGS[kind]
+
+
+def _kids(n: Node) -> list[Node]:
+    return [c for c in n.named_children if c.type != "comment"]
+
+
+def _first(n: Node) -> Node | None:
+    k = _kids(n)
+    return k[0] if k else None
+
+
+_SIMPLE_ESC = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v"}
+
+
+def _unescape(raw: str) -> str:
+    if "\\" not in raw:
+        return raw
+    out: list[str] = []
+    i, n = 0, len(raw)
+    while i < n:
+        c = raw[i]
+        i += 1
+        if c != "\\":
+            out.append(c)
+            continue
+        if i >= n:
+            break
+        c = raw[i]
+        i += 1
+        if c in _SIMPLE_ESC:
+            out.append(_SIMPLE_ESC[c])
+        elif c == "0" and not (i < n and raw[i].isdigit()):
+            out.append("\0")
+        elif c == "x" and re.fullmatch(r"[0-9a-fA-F]{2}", raw[i:i + 2]):
+            out.append(chr(int(raw[i:i + 2], 16)))
+            i += 2
+        elif c == "u":
+            m = re.match(r"\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4})", raw[i:])
+            if m:
+                code = int(m.group(1) or m.group(2), 16)
+                out.append(chr(code) if code <= 0x10FFFF else "�")
+                i += m.end()
+            else:
+                out.append("u")
+        elif c == "\r":
+            if i < n and raw[i] == "\n":
+                i += 1
+        elif c in "\n  ":
+            pass
+        else:
+            out.append(c)
+    s = "".join(out)
+    try:
+        return s.encode("utf-16", "surrogatepass").decode("utf-16")
+    except UnicodeError:
+        return s
+
+
+def _number(raw: str):
+    t = raw.replace("_", "")
+    if t.endswith("n"):
+        t = t[:-1]
+    try:
+        if t[:2].lower() in ("0x", "0o", "0b"):
+            v = float(int(t, 0))
+        else:
+            v = float(t)
+    except ValueError:
+        return None
+    if v != v or v in (float("inf"), float("-inf")):
+        return None
+    return int(v) if v.is_integer() and abs(v) < 2 ** 53 else v
+
+
+class _Scope:
+    __slots__ = ("parent", "names")
+
+    def __init__(self, parent: "_Scope | None"):
+        self.parent = parent
+        self.names: dict[str, object] = {}
+
+    def declare(self, name: str, entry) -> None:
+        self.names.setdefault(name, entry)
+
+    def lookup(self, name: str):
+        s: _Scope | None = self
+        while s is not None:
+            e = s.names.get(name)
+            if e is not None:
+                return e
+            s = s.parent
+        return None
+
+
+class _Session:
+    def __init__(self, model: ProjectModel):
+        self.root = Path(model.root)
+        self.files = set(model.files)
+        self.ws = sorted(model.workspace_entries.items(), key=lambda kv: -len(kv[0]))
+        self.cache: dict[str, _File | None] = {}
+
+    def file(self, rel: str) -> "_File | None":
+        if rel not in self.cache:
+            try:
+                self.cache[rel] = _File(self, rel)
+            except OSError:
+                self.cache[rel] = None
+        return self.cache[rel]
+
+    def _relative(self, spec: str, from_rel: str) -> str | None:
+        base = posixpath.normpath(posixpath.join(posixpath.dirname(from_rel), spec))
+        if base.startswith("..") or base.startswith("/"):
+            return None
+        cands = [base]
+        stem, ext = posixpath.splitext(base)
+        swap = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
+        cands += [base + e for e in SOURCE_EXTS]
+        cands += [stem + e for e in swap.get(ext, ())]
+        cands += [f"{base}/index{e}" for e in SOURCE_EXTS]
+        for c in cands:
+            if c in self.files:
+                return c
+        return None
+
+    def resolve(self, spec: str, from_rel: str) -> tuple[str, str | None, bool]:
+        """(kind first|ws|npm|none, resolved rel or None, exact workspace match)."""
+        if spec.startswith("/"):
+            return "none", None, False
+        if not (spec.startswith(("./", "../")) or spec in (".", "..")):
+            for name, entry in self.ws:
+                if spec == name:
+                    return "ws", entry, True
+                if spec.startswith(name + "/"):
+                    return "ws", entry, False
+            return "npm", None, False
+        target = self._relative(spec, from_rel)
+        return ("first", target, False) if target else ("none", None, False)
+
+    def export_sym(self, rel: str, imported: str) -> str | None:
+        if imported == "*" or rel not in self.files:
+            return None
+        f = self.file(rel)
+        return f.export_targets().get(imported) if f else None
+
+    def import_sym(self, from_rel: str, spec: str, imported: str) -> str | None:
+        kind, target, exact = self.resolve(spec, from_rel)
+        if kind == "npm":
+            return f"npm:{spec}#{imported}"
+        if kind == "first" or (kind == "ws" and exact):
+            return self.export_sym(target, imported)
+        return None
+
+
+class _File:
+    """One parsed file: line index, imports, scopes and exports."""
+
+    def __init__(self, session: _Session, rel: str):
+        self.session = session
+        self.rel = rel
+        text = _decode((session.root / rel).read_bytes())
+        self.src = text.encode("utf-8")
+        starts, off = [0], 0
+        pos = 0
+        for m in _LINE_BREAK.finditer(text):
+            off += len(text[pos:m.start()].encode("utf-8")) + len(m.group().encode("utf-8"))
+            pos = m.end()
+            starts.append(off)
+        self.starts = starts
+        self.ext = posixpath.splitext(rel)[1].lower()
+        _, lang = _language(self.ext)
+        self.root = Parser(lang).parse(self.src).root_node
+        self.imports: list[dict] = []
+        self.bindings: dict[int, tuple[str, str]] = {}
+        self.fids: dict[int, str] = {}
+        self._import_syms: dict[tuple[str, str], str | None] = {}
+        self._targets: dict[str, str | None] | None = None
+        self._exports: list[dict] | None = None
+        self._busy = False
+        self._prepass()
+        self.top_scope = _Scope(None)
+        self.declare_hoisted(self.root, self.top_scope)
+        self.declare_lexical(_kids(self.root), self.top_scope)
+
+    # -- positions and text ----------------------------------------------------------
+    def text(self, n: Node) -> str:
+        return self.src[n.start_byte:n.end_byte].decode("utf-8", "replace")
+
+    def line_at(self, b: int) -> int:
+        return bisect.bisect_right(self.starts, b)
+
+    def line(self, n: Node) -> int:
+        return self.line_at(n.start_byte)
+
+    def dline(self, n: Node) -> int:
+        """Line of a declaration including `export` and decorators, as TypeScript counts it."""
+        s = n.start_byte
+        p = n.parent
+        if p is not None and p.type == "export_statement":
+            s = min(s, p.start_byte)
+        q = n.prev_sibling
+        while q is not None and q.type in ("decorator", "comment"):
+            if q.type == "decorator":
+                s = min(s, q.start_byte)
+            q = q.prev_sibling
+        return self.line_at(s)
+
+    def str_value(self, n: Node | None) -> str | None:
+        if n is None:
+            return None
+        if n.type == "string":
+            return _unescape(self.text(n)[1:-1])
+        if n.type == "template_string" and not any(c.type == "template_substitution" for c in n.children):
+            return self.template_text(n)
+        return None
+
+    def template_text(self, t: Node) -> str:
+        buf = []
+        for c in t.children:
+            if c.type == "string_fragment":
+                buf.append(self.text(c).replace("\r\n", "\n"))
+            elif c.type == "escape_sequence":
+                buf.append(_unescape(self.text(c)))
+        return "".join(buf)
+
+    # -- pre-pass: fids, imports, import bindings ------------------------------------
+    def _prepass(self) -> None:
+        count = 0
+        stack = [self.root]
+        while stack:
+            n = stack.pop()
+            t = n.type
+            if t in FN_TYPES and n.is_named:
+                count += 1
+                self.fids[n.id] = f"{self.rel}#f{count}"
+            if t == "import_statement":
+                self._import_statement(n)
+            elif t == "export_statement":
+                src = n.child_by_field_name("source")
+                spec = self.str_value(src)
+                if spec is not None:
+                    self.add_import(n, spec, [])
+            elif t == "call_expression":
+                self._call_import(n)
+            stack.extend(reversed(n.children))
+
+    def add_import(self, node: Node, spec: str, names: list[dict]) -> None:
+        _, resolved, _ = self.session.resolve(spec, self.rel)
+        self.imports.append({"spec": spec, "resolved": resolved, "line": self.line(node), "names": names})
+
+    def _import_statement(self, n: Node) -> None:
+        names: list[dict] = []
+        spec = self.str_value(n.child_by_field_name("source"))
+        for c in _kids(n):
+            if c.type == "import_clause":
+                for part in _kids(c):
+                    if part.type == "identifier":
+                        self._bind(part, spec, "default", names)
+                    elif part.type == "namespace_import":
+                        ident = _first(part)
+                        if ident is not None:
+                            self._bind(ident, spec, "*", names)
+                    elif part.type == "named_imports":
+                        for el in _kids(part):
+                            if el.type != "import_specifier":
+                                continue
+                            nm = el.child_by_field_name("name")
+                            al = el.child_by_field_name("alias")
+                            if nm is None:
+                                continue
+                            imported = self.str_value(nm) if nm.type == "string" else self.text(nm)
+                            self._bind(al or nm, spec, imported, names)
+            elif c.type == "import_require_clause":
+                spec = self.str_value(c.child_by_field_name("source"))
+                ident = _first(c)
+                if ident is not None and ident.type == "identifier":
+                    self._bind(ident, spec, "default", names)
+        if spec is not None:
+            self.add_import(n, spec, names)
+
+    def _bind(self, ident: Node, spec, imported, names: list[dict]) -> None:
+        if spec is None or imported is None:
+            return
+        self.bindings[ident.id] = (spec, imported)
+        names.append({"imported": imported, "local": self.text(ident)})
+
+    def _bind_decl(self, name: Node | None, spec: str, imported: str) -> list[dict]:
+        names: list[dict] = []
+        if name is None:
+            return names
+        if name.type == "identifier":
+            self._bind(name, spec, imported, names)
+        elif name.type == "object_pattern" and imported in ("default", "*"):
+            for el in _kids(name):
+                key = local = None
+                if el.type == "shorthand_property_identifier_pattern":
+                    key, local = self.text(el), el
+                elif el.type == "object_assignment_pattern":
+                    left = el.child_by_field_name("left")
+                    if left is not None:
+                        key, local = self.text(left), left
+                elif el.type == "pair_pattern":
+                    k = el.child_by_field_name("key")
+                    v = el.child_by_field_name("value")
+                    if v is not None and v.type == "assignment_pattern":
+                        v = v.child_by_field_name("left")
+                    if k is not None and k.type in ("property_identifier", "identifier", "string", "number") \
+                            and v is not None and v.type == "identifier":
+                        key = self.str_value(k) if k.type == "string" else self.text(k)
+                        local = v
+                if key is not None and local is not None:
+                    self._bind(local, spec, key, names)
+        return names
+
+    def _call_import(self, n: Node) -> None:
+        fn = n.child_by_field_name("function")
+        args = n.child_by_field_name("arguments")
+        if fn is None or args is None or args.type != "arguments":
+            return
+        a0 = _first(args)
+        spec = self.str_value(a0)
+        if spec is None:
+            return
+        is_require = fn.type == "identifier" and self.text(fn) == "require"
+        is_dyn = fn.type == "import"
+        if not (is_require or is_dyn):
+            return
+        names: list[dict] = []
+        p = n.parent
+
+        def init_of(d: Node | None, node: Node) -> bool:
+            if d is None or d.type != "variable_declarator":
+                return False
+            v = d.child_by_field_name("value")
+            return v is not None and v.id == node.id
+
+        if p is not None:
+            if is_require and init_of(p, n):
+                names = self._bind_decl(p.child_by_field_name("name"), spec, "default")
+            elif is_require and p.type == "member_expression" and p.child_by_field_name("object") is not None \
+                    and p.child_by_field_name("object").id == n.id and init_of(p.parent, p):
+                nm = p.parent.child_by_field_name("name")
+                prop = p.child_by_field_name("property")
+                if nm is not None and nm.type == "identifier" and prop is not None:
+                    names = self._bind_decl(nm, spec, self.text(prop))
+            elif is_dyn and p.type == "await_expression" and init_of(p.parent, p):
+                names = self._bind_decl(p.parent.child_by_field_name("name"), spec, "*")
+        self.add_import(n, spec, names)
+
+    # -- scopes ---------------------------------------------------------------------
+    def decl_entry(self, ident: Node):
+        b = self.bindings.get(ident.id)
+        return b if b else f"{self.rel}#{self.text(ident)}@{self.line(ident)}"
+
+    def decl_sym(self, ident: Node) -> str:
+        return f"{self.rel}#{self.text(ident)}@{self.line(ident)}"
+
+    def pattern_idents(self, p: Node | None):
+        if p is None:
+            return
+        t = p.type
+        if t in ("identifier", "shorthand_property_identifier_pattern"):
+            yield p
+        elif t == "object_assignment_pattern":
+            yield from self.pattern_idents(p.child_by_field_name("left"))
+        elif t == "assignment_pattern":
+            yield from self.pattern_idents(p.child_by_field_name("left"))
+        elif t == "pair_pattern":
+            yield from self.pattern_idents(p.child_by_field_name("value"))
+        elif t in ("object_pattern", "array_pattern", "rest_pattern"):
+            for c in _kids(p):
+                yield from self.pattern_idents(c)
+
+    def declare_pattern(self, scope: _Scope, p: Node | None) -> None:
+        for ident in self.pattern_idents(p):
+            scope.declare(self.text(ident), self.decl_entry(ident))
+
+    def declare_hoisted(self, root: Node, scope: _Scope) -> None:
+        """`var` declarations anywhere in the function (not entering nested functions)."""
+        stack = list(reversed(root.children))
+        while stack:
+            n = stack.pop()
+            t = n.type
+            if n.is_named and (t in FN_TYPES or t in CLASS_TYPES):
+                continue
+            if t == "variable_declaration":
+                for d in _kids(n):
+                    if d.type == "variable_declarator":
+                        self.declare_pattern(scope, d.child_by_field_name("name"))
+                continue
+            if t == "for_in_statement":
+                kind = n.child_by_field_name("kind")
+                if kind is not None and self.text(kind) == "var":
+                    self.declare_pattern(scope, n.child_by_field_name("left"))
+            stack.extend(reversed(n.children))
+
+    def declare_lexical(self, stmts: list[Node], scope: _Scope) -> None:
+        for s in stmts:
+            if s.type == "export_statement":
+                s = s.child_by_field_name("declaration") or s
+            t = s.type
+            if t == "lexical_declaration":
+                for d in _kids(s):
+                    if d.type == "variable_declarator":
+                        self.declare_pattern(scope, d.child_by_field_name("name"))
+            elif t in FN_DECLS or t in CLASS_DECLS or t in ("enum_declaration", "internal_module", "module"):
+                nm = s.child_by_field_name("name")
+                if nm is not None and nm.type in ("identifier", "type_identifier"):
+                    scope.declare(self.text(nm), self.decl_entry(nm))
+            elif t == "import_statement":
+                stack = list(s.children)
+                while stack:
+                    c = stack.pop()
+                    if c.type == "identifier" and c.id in self.bindings:
+                        scope.declare(self.text(c), self.bindings[c.id])
+                    elif c.type in ("import_clause", "namespace_import", "named_imports", "import_specifier",
+                                    "import_require_clause"):
+                        stack.extend(c.children)
+
+    def sym_of_entry(self, entry) -> str | None:
+        if entry is None:
+            return None
+        if isinstance(entry, tuple):
+            if entry not in self._import_syms:
+                self._import_syms[entry] = self.session.import_sym(self.rel, entry[0], entry[1])
+            return self._import_syms[entry]
+        return entry
+
+    def sym_of_name(self, scope: _Scope, name: str) -> str | None:
+        return self.sym_of_entry(scope.lookup(name))
+
+    # -- exports --------------------------------------------------------------------
+    def exports(self) -> list[dict]:
+        self._compute_exports()
+        return self._exports or []
+
+    def export_targets(self) -> dict[str, str | None]:
+        self._compute_exports()
+        return self._targets or {}
+
+    def _value_sym(self, e: Node | None) -> str | None:
+        while e is not None and e.type in WRAPPERS:
+            e = _first(e)
+        if e is not None and e.type == "identifier":
+            return self.sym_of_name(self.top_scope, self.text(e))
+        return None
+
+    def _compute_exports(self) -> None:
+        if self._exports is not None or self._busy:
+            return
+        self._busy = True
+        out: list[dict] = []
+        targets: dict[str, str | None] = {}
+
+        def add(name: str, sym, node: Node, target=None) -> None:
+            out.append({"name": name, "sym": sym, "line": self.line(node)})
+            if targets.get(name) is None:
+                targets[name] = sym or target
+
+        try:
+            for n in _kids(self.root):
+                if n.type == "export_statement":
+                    self._export_statement(n, add)
+                elif n.type == "expression_statement":
+                    e = _first(n)
+                    if e is None or e.type != "assignment_expression":
+                        continue
+                    name = self._cjs_target(e.child_by_field_name("left"))
+                    if name is None:
+                        continue
+                    right = e.child_by_field_name("right")
+                    left = e.child_by_field_name("left")
+                    prop = left.child_by_field_name("property")
+                    fallback = f"{self.rel}#{name}@{self.line(prop if name != 'default' else n)}"
+                    add(name, self._value_sym(right), n, fallback)
+                    if name == "default" and right is not None and right.type == "object":
+                        for p in _kids(right):
+                            if p.type == "shorthand_property_identifier":
+                                add(self.text(p), self.sym_of_name(self.top_scope, self.text(p)), p)
+                            elif p.type == "pair":
+                                k = p.child_by_field_name("key")
+                                if k is not None and k.type in ("property_identifier", "identifier", "string", "number"):
+                                    key = self.str_value(k) if k.type == "string" else self.text(k)
+                                    add(key, self._value_sym(p.child_by_field_name("value")), p)
+        finally:
+            self._busy = False
+        self._exports, self._targets = out, targets
+
+    def _cjs_target(self, left: Node | None) -> str | None:
+        if left is None or left.type != "member_expression":
+            return None
+        o = left.child_by_field_name("object")
+        prop = left.child_by_field_name("property")
+        if o is None or prop is None:
+            return None
+        pn = self.text(prop)
+        if o.type == "identifier" and self.text(o) == "module" and pn == "exports":
+            return "default"
+        if o.type == "identifier" and self.text(o) == "exports":
+            return pn
+        if o.type == "member_expression":
+            oo, op = o.child_by_field_name("object"), o.child_by_field_name("property")
+            if oo is not None and op is not None and oo.type == "identifier" and self.text(oo) == "module" \
+                    and self.text(op) == "exports":
+                return pn
+        return None
+
+    def _export_statement(self, n: Node, add) -> None:
+        src = self.str_value(n.child_by_field_name("source"))
+        decl = n.child_by_field_name("declaration")
+        value = n.child_by_field_name("value")
+        clause = next((c for c in _kids(n) if c.type == "export_clause"), None)
+        ns = next((c for c in _kids(n) if c.type == "namespace_export"), None)
+        if clause is not None:
+            for spec in _kids(clause):
+                if spec.type != "export_specifier":
+                    continue
+                nm = spec.child_by_field_name("name")
+                al = spec.child_by_field_name("alias")
+                if nm is None:
+                    continue
+                local = self.str_value(nm) if nm.type == "string" else self.text(nm)
+                exported = local if al is None else (self.str_value(al) if al.type == "string" else self.text(al))
+                sym = self.session.import_sym(self.rel, src, local) if src is not None \
+                    else self.sym_of_name(self.top_scope, local)
+                add(exported, sym, spec)
+        elif ns is not None:
+            ident = _first(ns)
+            if ident is not None:
+                add(self.text(ident), None, n)
+        elif decl is not None:
+            t = decl.type
+            if t in ("lexical_declaration", "variable_declaration"):
+                for d in _kids(decl):
+                    if d.type == "variable_declarator":
+                        for ident in self.pattern_idents(d.child_by_field_name("name")):
+                            add(self.text(ident), self.decl_sym(ident), d)
+            elif t in FN_DECLS or t in CLASS_DECLS or t == "enum_declaration":
+                nm = decl.child_by_field_name("name")
+                is_default = any(c.type == "default" for c in n.children)
+                name = "default" if is_default or nm is None else self.text(nm)
+                add(name, self.decl_sym(nm) if nm is not None else None, n,
+                    f"{self.rel}#default@{self.line(n)}" if nm is None else None)
+        elif value is not None:
+            if value.type in ANON_DEFAULTS and not value.child_by_field_name("name"):
+                add("default", None, n, f"{self.rel}#default@{self.line(n)}")
+            else:
+                add("default", self._value_sym(value), n)
+        elif src is None:
+            ident = next((c for c in _kids(n) if c.type == "identifier"), None)
+            if ident is not None:
+                add("default", self._value_sym(ident), n)
+
+
+class _Lower:
+    def __init__(self, f: _File):
+        self.f = f
+        self.rel = f.rel
+        self.scope = f.top_scope
+        self.functions: list[dict] = []
+        self.classes: list[dict] = []
+        self.class_keys: dict[int, str] = {}
+        self.done: set[str] = set()
+        self._next_fid = len(f.fids)
+
+    # -- helpers --------------------------------------------------------------------
+    def line(self, n: Node) -> int:
+        return self.f.line(n)
+
+    def unk(self, n: Node) -> dict:
+        return {"k": "unknown", "line": self.line(n), "text": self.f.text(n)[:200]}
+
+    def name_expr(self, n: Node) -> dict:
+        t = self.f.text(n)
+        return {"k": "name", "line": self.line(n), "id": t, "sym": self.f.sym_of_name(self.scope, t), "type": None}
+
+    def prop_key(self, k: Node | None) -> tuple[str | None, dict | None]:
+        if k is None:
+            return None, None
+        if k.type == "computed_property_name":
+            inner = _first(k)
+            return None, (self.ex(inner) if inner is not None else None)
+        if k.type == "string":
+            return self.f.str_value(k), None
+        return self.f.text(k), None
+
+    def push_scope(self) -> _Scope:
+        prev = self.scope
+        self.scope = _Scope(prev)
+        return prev
+
+    def decorators(self, nodes: list[Node]) -> list[dict]:
+        out = []
+        for d in nodes:
+            e = _first(d)
+            if e is None:
+                continue
+            if e.type == "call_expression" and e.child_by_field_name("arguments") is not None \
+                    and e.child_by_field_name("arguments").type == "arguments":
+                out.append({"callee": self.ex(e.child_by_field_name("function")),
+                            "args": [self.ex(a) for a in _kids(e.child_by_field_name("arguments"))],
+                            "line": self.line(d)})
+            else:
+                out.append({"callee": self.ex(e), "args": [], "line": self.line(d)})
+        return out
+
+    def preceding_decorators(self, n: Node) -> list[Node]:
+        out = []
+        q = n.prev_sibling
+        while q is not None and q.type in ("decorator", "comment"):
+            if q.type == "decorator":
+                out.append(q)
+            q = q.prev_sibling
+        return list(reversed(out))
+
+    # -- expressions ----------------------------------------------------------------
+    def ex(self, n: Node) -> dict:
+        fn = getattr(self, "x_" + n.type, None)
+        return fn(n) if fn else self.unk(n)
+
+    def _inner(self, n: Node) -> dict:
+        e = _first(n)
+        return self.ex(e) if e is not None else self.unk(n)
+
+    x_parenthesized_expression = _inner
+    x_as_expression = _inner
+    x_satisfies_expression = _inner
+    x_non_null_expression = _inner
+    x_instantiation_expression = _inner
+
+    def x_type_assertion(self, n):
+        k = _kids(n)
+        return self.ex(k[-1]) if k else self.unk(n)
+
+    def x_identifier(self, n):
+        return self.name_expr(n)
+
+    def x_this(self, n):
+        return {"k": "name", "line": self.line(n), "id": "this", "sym": None, "type": None}
+
+    def x_super(self, n):
+        return {"k": "name", "line": self.line(n), "id": "super", "sym": None, "type": None}
+
+    def x_undefined(self, n):
+        return self.name_expr(n)
+
+    def x_member_expression(self, n):
+        prop = n.child_by_field_name("property")
+        return {"k": "member", "line": self.line(n), "obj": self.ex(n.child_by_field_name("object")),
+                "prop": self.f.text(prop) if prop is not None else None, "computed": None, "type": None,
+                "optional": any(c.type == "optional_chain" for c in n.children)}
+
+    def x_subscript_expression(self, n):
+        idx = n.child_by_field_name("index")
+        lit = self.f.str_value(idx)
+        return {"k": "member", "line": self.line(n), "obj": self.ex(n.child_by_field_name("object")),
+                "prop": lit, "computed": None if lit is not None or idx is None else self.ex(idx), "type": None,
+                "optional": any(c.type == "optional_chain" for c in n.children)}
+
+    def callee_sym(self, e: Node | None) -> str | None:
+        while e is not None and e.type in ("parenthesized_expression", "non_null_expression"):
+            e = _first(e)
+        if e is not None and e.type == "identifier":
+            return self.f.sym_of_name(self.scope, self.f.text(e))
+        return None
+
+    def args(self, a: Node | None) -> list[dict]:
+        return [self.ex(x) for x in _kids(a)] if a is not None else []
+
+    def x_call_expression(self, n):
+        fn = n.child_by_field_name("function")
+        a = n.child_by_field_name("arguments")
+        if a is not None and a.type == "template_string":
+            return {"k": "tpl", "line": self.line(n), "parts": self.tpl_parts(a), "tag": self.ex(fn)}
+        callee = ({"k": "name", "line": self.line(fn), "id": "import", "sym": None, "type": None}
+                  if fn.type == "import" else self.ex(fn))
+        return {"k": "call", "line": self.line(n), "callee": callee, "args": self.args(a),
+                "sym": self.callee_sym(fn), "type": None}
+
+    def x_new_expression(self, n):
+        c = n.child_by_field_name("constructor")
+        return {"k": "new", "line": self.line(n), "callee": self.ex(c), "args": self.args(n.child_by_field_name("arguments")),
+                "sym": self.callee_sym(c)}
+
+    def x_string(self, n):
+        return {"k": "str", "line": self.line(n), "v": self.f.str_value(n)}
+
+    def tpl_parts(self, t: Node) -> list:
+        parts: list = []
+        buf: list[str] = []
+
+        def flush():
+            if buf and "".join(buf):
+                parts.append("".join(buf))
+            buf.clear()
+
+        for c in t.children:
+            if c.type == "string_fragment":
+                buf.append(self.f.text(c).replace("\r\n", "\n"))
+            elif c.type == "escape_sequence":
+                buf.append(_unescape(self.f.text(c)))
+            elif c.type == "template_substitution":
+                flush()
+                e = _first(c)
+                parts.append(self.ex(e) if e is not None else self.unk(c))
+        flush()
+        return parts
+
+    def x_template_string(self, n):
+        if not any(c.type == "template_substitution" for c in n.children):
+            return {"k": "str", "line": self.line(n), "v": self.f.template_text(n)}
+        return {"k": "tpl", "line": self.line(n), "parts": self.tpl_parts(n), "tag": None}
+
+    def x_number(self, n):
+        return {"k": "num", "line": self.line(n), "v": _number(self.f.text(n))}
+
+    def x_true(self, n):
+        return {"k": "bool", "line": self.line(n), "v": True}
+
+    def x_false(self, n):
+        return {"k": "bool", "line": self.line(n), "v": False}
+
+    def x_null(self, n):
+        return {"k": "null", "line": self.line(n), "v": None}
+
+    def x_regex(self, n):
+        return {"k": "regex", "line": self.line(n), "v": self.f.text(n)}
+
+    def x_object(self, n):
+        props = []
+        for p in _kids(n):
+            t = p.type
+            if t == "pair":
+                key, comp = self.prop_key(p.child_by_field_name("key"))
+                props.append({"key": key, "computed": comp, "value": self.ex(p.child_by_field_name("value")), "spread": False})
+            elif t == "shorthand_property_identifier":
+                props.append({"key": self.f.text(p), "computed": None, "value": self.name_expr(p), "spread": False})
+            elif t == "spread_element":
+                props.append({"key": None, "computed": None, "value": self._inner(p), "spread": True})
+            elif t == "method_definition":
+                key, comp = self.prop_key(p.child_by_field_name("name"))
+                props.append({"key": key, "computed": comp,
+                              "value": {"k": "func", "line": self.line(p), "ref": self.lower_function(p, None)},
+                              "spread": False})
+            else:
+                props.append({"key": None, "computed": None, "value": self.unk(p), "spread": False})
+        return {"k": "obj", "line": self.line(n), "props": props}
+
+    def items(self, n: Node, conv) -> list[dict]:
+        items, have = [], False
+        for c in n.children:
+            if c.type == ",":
+                if not have:
+                    items.append({"k": "unknown", "line": self.line(c), "text": ""})
+                have = False
+            elif c.is_named and c.type != "comment":
+                items.append(conv(c))
+                have = True
+        return items
+
+    def x_array(self, n):
+        return {"k": "arr", "line": self.line(n), "items": self.items(n, self.ex)}
+
+    def x_spread_element(self, n):
+        return {"k": "spread", "line": self.line(n), "e": self._inner(n)}
+
+    def _func(self, n):
+        return {"k": "func", "line": self.line(n), "ref": self.lower_function(n, None)}
+
+    x_arrow_function = x_function_expression = x_function = x_generator_function = _func
+
+    def x_class(self, n):
+        return {"k": "class", "line": self.line(n), "ref": self.lower_class(n)}
+
+    def x_binary_expression(self, n):
+        return {"k": "bin", "line": self.line(n), "op": self.f.text(n.child_by_field_name("operator")),
+                "l": self.ex(n.child_by_field_name("left")), "r": self.ex(n.child_by_field_name("right"))}
+
+    def x_unary_expression(self, n):
+        return {"k": "unary", "line": self.line(n), "op": self.f.text(n.child_by_field_name("operator")),
+                "e": self.ex(n.child_by_field_name("argument"))}
+
+    x_update_expression = x_unary_expression
+
+    def x_await_expression(self, n):
+        return {"k": "await", "line": self.line(n), "e": self._inner(n)}
+
+    def x_yield_expression(self, n):
+        star = any(c.type == "*" for c in n.children)
+        e = _first(n)
+        return {"k": "unary", "line": self.line(n), "op": "yield*" if star else "yield",
+                "e": self.ex(e) if e is not None else {"k": "null", "line": self.line(n), "v": None}}
+
+    def x_ternary_expression(self, n):
+        g = n.child_by_field_name
+        return {"k": "cond", "line": self.line(n), "test": self.ex(g("condition")),
+                "then": self.ex(g("consequence")), "else": self.ex(g("alternative"))}
+
+    def _target(self, n: Node) -> dict:
+        return self.pat(n) if n.type in ("object_pattern", "array_pattern") else self.ex(n)
+
+    def x_assignment_expression(self, n):
+        return {"k": "assignx", "line": self.line(n), "target": self._target(n.child_by_field_name("left")),
+                "value": self.ex(n.child_by_field_name("right"))}
+
+    x_augmented_assignment_expression = x_assignment_expression
+
+    def x_sequence_expression(self, n):
+        items: list[dict] = []
+
+        def flat(e: Node):
+            if e.type == "sequence_expression":
+                for c in _kids(e):
+                    flat(c)
+            else:
+                items.append(self.ex(e))
+        flat(n)
+        return {"k": "seq", "line": self.line(n), "items": items}
+
+    # -- patterns -------------------------------------------------------------------
+    def pat(self, n: Node) -> dict:
+        t = n.type
+        if t == "identifier":
+            return self.name_expr(n)
+        if t in ("shorthand_property_identifier_pattern", "shorthand_property_identifier"):
+            return self.name_expr(n)
+        if t == "assignment_pattern":
+            return {"k": "assignx", "line": self.line(n), "target": self.pat(n.child_by_field_name("left")),
+                    "value": self.ex(n.child_by_field_name("right"))}
+        if t == "rest_pattern":
+            return {"k": "spread", "line": self.line(n), "e": self.pat(_first(n))}
+        if t == "array_pattern":
+            return {"k": "arr", "line": self.line(n), "items": self.items(n, self.pat)}
+        if t == "object_pattern":
+            props = []
+            for el in _kids(n):
+                et = el.type
+                if et == "shorthand_property_identifier_pattern":
+                    props.append({"key": self.f.text(el), "computed": None, "value": self.name_expr(el), "spread": False})
+                elif et == "object_assignment_pattern":
+                    left = el.child_by_field_name("left")
+                    props.append({"key": self.f.text(left), "computed": None, "spread": False,
+                                  "value": {"k": "assignx", "line": self.line(el), "target": self.name_expr(left),
+                                            "value": self.ex(el.child_by_field_name("right"))}})
+                elif et == "pair_pattern":
+                    key, comp = self.prop_key(el.child_by_field_name("key"))
+                    props.append({"key": key, "computed": comp, "value": self.pat(el.child_by_field_name("value")),
+                                  "spread": False})
+                elif et == "rest_pattern":
+                    props.append({"key": None, "computed": None, "value": self.pat(_first(el)), "spread": True})
+                else:
+                    props.append({"key": None, "computed": None, "value": self.unk(el), "spread": False})
+            return {"k": "obj", "line": self.line(n), "props": props}
+        return self.ex(n)
+
+    x_object_pattern = x_array_pattern = pat
+
+    # -- functions and classes ------------------------------------------------------
+    def fn_name(self, n: Node) -> str | None:
+        if n.type == "class_static_block":
+            return "<static>"
+        if n.type == "method_definition":
+            nm = n.child_by_field_name("name")
+            if nm is None or self.f.text(nm) == "constructor" and nm.type == "property_identifier":
+                return None
+            if nm.type in ("property_identifier", "identifier"):
+                return self.f.text(nm)
+            if nm.type == "string":
+                return self.f.str_value(nm)
+            return self.f.text(nm)
+        nm = n.child_by_field_name("name")
+        if nm is not None:
+            return self.f.text(nm)
+        p = n.parent
+        if p is not None and p.type == "variable_declarator":
+            v, vn = p.child_by_field_name("value"), p.child_by_field_name("name")
+            if v is not None and v.id == n.id and vn is not None and vn.type == "identifier":
+                return self.f.text(vn)
+        return None
+
+    def param_parts(self, p: Node):
+        if p.type in ("required_parameter", "optional_parameter"):
+            return p.child_by_field_name("pattern"), p.child_by_field_name("value"), p.children_by_field_name("decorator")
+        if p.type == "assignment_pattern":
+            return p.child_by_field_name("left"), p.child_by_field_name("right"), []
+        return p, None, []
+
+    def lower_function(self, n: Node, class_name: str | None) -> str:
+        f = self.f
+        fid = f.fids.get(n.id)
+        if fid is None:
+            self._next_fid += 1
+            fid = f.fids[n.id] = f"{self.rel}#f{self._next_fid}"
+        if fid in self.done:
+            return fid
+        self.done.add(fid)
+        decos = self.preceding_decorators(n) if n.parent is not None and n.parent.type == "class_body" else []
+        fn = {"id": fid, "name": self.fn_name(n), "line": f.dline(n), "end_line": f.line_at(n.end_byte),
+              "async": any(c.type == "async" for c in n.children), "params": [],
+              "decorators": self.decorators(decos), "body": [], "class": class_name}
+        self.functions.append(fn)
+        prev = self.push_scope()
+        try:
+            own = n.child_by_field_name("name")
+            if own is not None and n.type in ("function_expression", "function", "generator_function"):
+                self.scope.declare(f.text(own), f.decl_entry(own))
+            plist: list[Node] = []
+            params = n.child_by_field_name("parameters")
+            if params is not None:
+                plist = _kids(params)
+            elif n.child_by_field_name("parameter") is not None:
+                plist = [n.child_by_field_name("parameter")]
+            for p in plist:
+                pn, _, _ = self.param_parts(p)
+                f.declare_pattern(self.scope, _first(pn) if pn is not None and pn.type == "rest_pattern" else pn)
+            for p in plist:
+                pn, default, pdecos = self.param_parts(p)
+                if pn is None or pn.type == "this":
+                    continue
+                inner = _first(pn) if pn.type == "rest_pattern" else pn
+                is_id = inner is not None and inner.type == "identifier"
+                if inner is None:
+                    continue
+                tgt = self.pat(inner)
+                if default is not None:
+                    pattern = {"k": "assignx", "line": self.line(p), "target": tgt, "value": self.ex(default)}
+                else:
+                    pattern = None if is_id else tgt
+                fn["params"].append({"name": f.text(inner) if is_id else None, "pattern": pattern, "type": None,
+                                     "decorators": self.decorators(pdecos)})
+            body = n.child_by_field_name("body")
+            if body is None:
+                pass
+            elif body.type == "statement_block":
+                f.declare_hoisted(body, self.scope)
+                kids = _kids(body)
+                f.declare_lexical(kids, self.scope)
+                fn["body"] = self.stmts(kids)
+            else:
+                fn["body"] = [{"k": "return", "line": self.line(body), "e": self.ex(body)}]
+        finally:
+            self.scope = prev
+        return fid
+
+    def lower_class(self, n: Node) -> str:
+        f = self.f
+        if n.id in self.class_keys:
+            return self.class_keys[n.id]
+        nm = n.child_by_field_name("name")
+        name = f.text(nm) if nm is not None else None
+        key = name if name is not None else f"<anon>@{f.dline(n)}"
+        self.class_keys[n.id] = key
+        decos = list(n.children_by_field_name("decorator"))
+        if n.parent is not None and n.parent.type == "export_statement":
+            decos = list(n.parent.children_by_field_name("decorator")) + decos
+        c = {"name": name, "sym": f.decl_sym(nm) if nm is not None else None, "line": f.dline(n),
+             "end_line": f.line_at(n.end_byte), "extends": None, "decorators": self.decorators(decos),
+             "methods": [], "fields": []}
+        self.classes.append(c)
+        her = next((x for x in _kids(n) if x.type == "class_heritage"), None)
+        if her is not None:
+            ext = next((x for x in _kids(her) if x.type == "extends_clause"), None)
+            if ext is not None:
+                v = ext.child_by_field_name("value") or _first(ext)
+                c["extends"] = self.ex(v) if v is not None else None
+            elif not any(x.type == "implements_clause" for x in _kids(her)):
+                v = _first(her)
+                c["extends"] = self.ex(v) if v is not None else None
+        body = n.child_by_field_name("body")
+        pending: list[Node] = []
+        for m in (_kids(body) if body is not None else []):
+            t = m.type
+            if t == "decorator":
+                pending.append(m)
+                continue
+            if t in ("method_definition", "class_static_block"):
+                c["methods"].append(self.lower_function(m, key))
+            elif t in ("public_field_definition", "field_definition"):
+                nmn = m.child_by_field_name("name") or m.child_by_field_name("property")
+                val = m.child_by_field_name("value")
+                c["fields"].append({"name": f.text(nmn) if nmn is not None else "",
+                                    "init": self.ex(val) if val is not None else None,
+                                    "decorators": self.decorators(pending)})
+            pending = []
+        return key
+
+    # -- statements -----------------------------------------------------------------
+    def stmts(self, nodes: list[Node]) -> list[dict]:
+        out: list[dict] = []
+        for s in nodes:
+            if s.type != "comment":
+                out.extend(self.st(s))
+        return out
+
+    def block_stmts(self, block: Node) -> list[dict]:
+        prev = self.push_scope()
+        try:
+            kids = _kids(block)
+            self.f.declare_lexical(kids, self.scope)
+            return self.stmts(kids)
+        finally:
+            self.scope = prev
+
+    def body(self, n: Node | None) -> list[dict]:
+        if n is None:
+            return []
+        return self.block_stmts(n) if n.type == "statement_block" else self.st(n)
+
+    def var_stmts(self, decl: Node) -> list[dict]:
+        out = []
+        for d in _kids(decl):
+            if d.type != "variable_declarator":
+                continue
+            nm = d.child_by_field_name("name")
+            val = d.child_by_field_name("value")
+            is_id = nm is not None and nm.type == "identifier"
+            out.append({"k": "var", "line": self.line(d), "name": self.f.text(nm) if is_id else None,
+                        "pattern": None if is_id or nm is None else self.pat(nm),
+                        "init": self.ex(val) if val is not None else None,
+                        "sym": self.f.decl_sym(nm) if is_id else None})
+        return out
+
+    def st(self, n: Node) -> list[dict]:
+        t = n.type
+        if t in KNOWN_EMPTY:
+            return []
+        fn = getattr(self, "s_" + t, None)
+        if fn:
+            out = fn(n)
+            if n.has_error:
+                out = out + self.nested_errors(n)
+            return out
+        if t == "ERROR":
+            return self.error_stmts(n)
+        return [{"k": "expr", "line": self.line(n), "e": self.unk(n)}]
+
+    def nested_errors(self, n: Node) -> list[dict]:
+        """ERROR nodes that sit directly under a statement or its declarators/clauses; the
+        regular lowering never visits them, so surface each as unknown."""
+        out = []
+        stack = list(n.children)
+        while stack:
+            c = stack.pop(0)
+            if c.type == "ERROR":
+                out.append({"k": "expr", "line": self.line(c), "e": self.unk(c)})
+            elif c.type == "variable_declarator":
+                stack.extend(c.children)
+        return out
+
+    def error_stmts(self, n: Node) -> list[dict]:
+        out = [{"k": "expr", "line": self.line(n), "e": self.unk(n)}]
+        for c in _kids(n):
+            out.append({"k": "expr", "line": self.line(c), "e": self.ex(c)})
+        return out
+
+    def s_lexical_declaration(self, n):
+        return self.var_stmts(n)
+
+    s_variable_declaration = s_lexical_declaration
+
+    def _decl_var(self, n, init_kind, ref):
+        nm = n.child_by_field_name("name")
+        ln = self.f.dline(n)
+        return [{"k": "var", "line": ln, "name": self.f.text(nm) if nm is not None else None, "pattern": None,
+                 "init": {"k": init_kind, "line": ln, "ref": ref},
+                 "sym": self.f.decl_sym(nm) if nm is not None else None}]
+
+    def s_function_declaration(self, n):
+        return self._decl_var(n, "func", self.lower_function(n, None))
+
+    s_generator_function_declaration = s_function_declaration
+
+    def s_class_declaration(self, n):
+        return self._decl_var(n, "class", self.lower_class(n))
+
+    s_abstract_class_declaration = s_class_declaration
+
+    def s_expression_statement(self, n):
+        e = _first(n)
+        if e is None:
+            return []
+        if e.type in ("assignment_expression", "augmented_assignment_expression"):
+            op = "=" if e.type == "assignment_expression" else self.f.text(e.child_by_field_name("operator"))
+            return [{"k": "assign", "line": self.line(n), "target": self._target(e.child_by_field_name("left")),
+                     "value": self.ex(e.child_by_field_name("right")), "op": op}]
+        return [{"k": "expr", "line": self.line(n), "e": self.ex(e)}]
+
+    def s_export_statement(self, n):
+        decl = n.child_by_field_name("declaration")
+        value = n.child_by_field_name("value")
+        if decl is not None:
+            return self.st(decl)
+        if value is not None:
+            if value.type in ANON_DEFAULTS and value.child_by_field_name("name") is None:
+                ln = self.f.dline(n)
+                if value.type == "class":
+                    return [{"k": "var", "line": ln, "name": None, "pattern": None,
+                             "init": {"k": "class", "line": ln, "ref": self.lower_class(value)}, "sym": None}]
+                return [{"k": "var", "line": ln, "name": None, "pattern": None,
+                         "init": {"k": "func", "line": ln, "ref": self.lower_function(value, None)}, "sym": None}]
+            return [{"k": "expr", "line": self.line(n), "e": self.ex(value)}]
+        if n.child_by_field_name("source") is None and not any(c.type in ("export_clause", "namespace_export")
+                                                              for c in _kids(n)):
+            e = next((c for c in _kids(n) if c.type == "identifier"), None)
+            if e is not None:
+                return [{"k": "expr", "line": self.line(n), "e": self.ex(e)}]
+        return []
+
+    def s_return_statement(self, n):
+        e = _first(n)
+        return [{"k": "return", "line": self.line(n), "e": self.ex(e) if e is not None else None}]
+
+    def s_throw_statement(self, n):
+        e = _first(n)
+        return [{"k": "throw", "line": self.line(n), "e": self.ex(e) if e is not None else self.unk(n)}]
+
+    def s_if_statement(self, n):
+        alt = n.child_by_field_name("alternative")
+        els = []
+        if alt is not None:
+            inner = _first(alt)
+            els = self.body(inner)
+        return [{"k": "if", "line": self.line(n), "cond": self.ex(n.child_by_field_name("condition")),
+                 "then": self.body(n.child_by_field_name("consequence")), "else": els}]
+
+    def s_while_statement(self, n):
+        return [{"k": "loop", "line": self.line(n), "head": [self.ex(n.child_by_field_name("condition"))],
+                 "body": self.body(n.child_by_field_name("body"))}]
+
+    s_do_statement = s_while_statement
+
+    def s_for_statement(self, n):
+        prev = self.push_scope()
+        try:
+            init = n.child_by_field_name("initializer")
+            pre: list[dict] = []
+            if init is not None and init.type == "lexical_declaration":
+                for d in _kids(init):
+                    if d.type == "variable_declarator":
+                        self.f.declare_pattern(self.scope, d.child_by_field_name("name"))
+            if init is None or init.type == "empty_statement":
+                pass
+            elif init.type in ("lexical_declaration", "variable_declaration"):
+                pre = self.var_stmts(init)
+            else:
+                e = _first(init) if init.type == "expression_statement" else init
+                if e is not None:
+                    pre = [{"k": "expr", "line": self.line(e), "e": self.ex(e)}]
+            head = []
+            cond = n.child_by_field_name("condition")
+            if cond is not None and cond.type != "empty_statement":
+                c = _first(cond) if cond.type == "expression_statement" else cond
+                if c is not None:
+                    head.append(self.ex(c))
+            inc = n.child_by_field_name("increment")
+            if inc is not None:
+                head.append(self.ex(inc))
+            return pre + [{"k": "loop", "line": self.line(n), "head": head,
+                           "body": self.body(n.child_by_field_name("body"))}]
+        finally:
+            self.scope = prev
+
+    def s_for_in_statement(self, n):
+        left = n.child_by_field_name("left")
+        right = n.child_by_field_name("right")
+        kind = n.child_by_field_name("kind")
+        it = self.ex(right)
+        prev = self.push_scope()
+        try:
+            if kind is not None:
+                if self.f.text(kind) in ("let", "const"):
+                    self.f.declare_pattern(self.scope, left)
+                is_id = left.type == "identifier"
+                bound = [{"k": "var", "line": self.line(left), "name": self.f.text(left) if is_id else None,
+                          "pattern": None if is_id else self.pat(left), "init": it,
+                          "sym": self.f.decl_sym(left) if is_id else None}]
+            else:
+                bound = [{"k": "assign", "line": self.line(left), "target": self._target(left), "value": it, "op": "="}]
+            return [{"k": "loop", "line": self.line(n), "head": [it],
+                     "body": bound + self.body(n.child_by_field_name("body"))}]
+        finally:
+            self.scope = prev
+
+    def s_switch_statement(self, n):
+        e = self.ex(n.child_by_field_name("value"))
+        prev = self.push_scope()
+        try:
+            body = n.child_by_field_name("body")
+            clauses = _kids(body) if body is not None else []
+            for c in clauses:
+                self.f.declare_lexical(c.children_by_field_name("body"), self.scope)
+            cases = []
+            for c in clauses:
+                v = c.child_by_field_name("value")
+                cases.append({"test": self.ex(v) if v is not None else None,
+                              "body": self.stmts(list(c.children_by_field_name("body")))})
+            return [{"k": "switch", "line": self.line(n), "e": e, "cases": cases}]
+        finally:
+            self.scope = prev
+
+    def s_try_statement(self, n):
+        handler = n.child_by_field_name("handler")
+        fin = n.child_by_field_name("finalizer")
+        body = n.child_by_field_name("body")
+        out = {"k": "try", "line": self.line(n), "body": self.block_stmts(body) if body is not None else [],
+               "param": None, "catch": None, "finally": None}
+        if handler is not None:
+            prev = self.push_scope()
+            try:
+                param = handler.child_by_field_name("parameter")
+                self.f.declare_pattern(self.scope, param)
+                out["param"] = self.f.text(param) if param is not None and param.type == "identifier" else None
+                hb = handler.child_by_field_name("body")
+                kids = _kids(hb) if hb is not None else []
+                self.f.declare_lexical(kids, self.scope)
+                out["catch"] = self.stmts(kids)
+            finally:
+                self.scope = prev
+        if fin is not None:
+            fb = fin.child_by_field_name("body") or _first(fin)
+            out["finally"] = self.block_stmts(fb) if fb is not None else []
+        return [out]
+
+    def s_statement_block(self, n):
+        return [{"k": "block", "line": self.line(n), "body": self.block_stmts(n)}]
+
+    def s_labeled_statement(self, n):
+        b = n.child_by_field_name("body")
+        return self.st(b) if b is not None else []
+
+    def s_internal_module(self, n):
+        nm = n.child_by_field_name("name")
+        b = n.child_by_field_name("body")
+        inner = self.block_stmts(b) if b is not None else []
+        out = [{"k": "block", "line": self.line(n), "body": inner}]
+        depth = 1 + (len(_kids(nm)) - 1 if nm is not None and nm.type == "nested_identifier" else 0)
+        for _ in range(depth - 1):
+            out = [{"k": "block", "line": self.line(n), "body": out}]
+        return out
+
+    s_module = s_internal_module
+
+    def s_enum_declaration(self, n):
+        body = n.child_by_field_name("body")
+        exprs = []
+        for m in (_kids(body) if body is not None else []):
+            v = m.child_by_field_name("value") if m.type == "enum_assignment" else None
+            if v is not None:
+                exprs.append({"k": "expr", "line": self.line(m), "e": self.ex(v)})
+        return [{"k": "block", "line": self.line(n), "body": exprs}]
+
+    def s_with_statement(self, n):
+        obj = n.child_by_field_name("object")
+        inner = _first(obj) if obj is not None and obj.type == "parenthesized_expression" else obj
+        head = {"k": "expr", "line": self.line(inner), "e": self.ex(inner)} if inner is not None else None
+        return [{"k": "block", "line": self.line(n),
+                 "body": ([head] if head else []) + self.body(n.child_by_field_name("body"))}]
+
+
+def _fallback(f: _File) -> dict:
+    """Used when lowering a file overflows the recursion limit: keep imports/exports and
+    surface the whole body as one unknown rather than losing it."""
+    text = f.src.decode("utf-8", "replace")
+    top = f"{f.rel}#f0"
+    return {"path": f.rel, "lang": "", "approx": True, "imports": f.imports, "exports": f.exports(),
+            "functions": [{"id": top, "name": None, "line": 1, "end_line": f.line_at(len(f.src)), "async": False,
+                           "params": [], "decorators": [],
+                           "body": [{"k": "expr", "line": 1, "e": {"k": "unknown", "line": 1, "text": text[:200]}}],
+                           "class": None}],
+            "classes": [], "top": top}
+
+
+def _lower_one(f: _File) -> FileIR:
+    lw = _Lower(f)
+    try:
+        top_body = lw.stmts(_kids(f.root))
+        d = {"path": f.rel, "imports": f.imports, "exports": f.exports(), "classes": lw.classes, "top": f"{f.rel}#f0"}
+        top = {"id": d["top"], "name": None, "line": 1, "end_line": f.line_at(len(f.src)), "async": False,
+               "params": [], "decorators": [], "body": top_body, "class": None}
+        funcs = lw.functions + [top]
+        funcs.sort(key=lambda x: int(x["id"][x["id"].rindex("#f") + 2:]))
+        d["functions"] = funcs
+    except RecursionError:
+        d = _fallback(f)
+    ext = f.ext
+    d["lang"] = "tsx" if ext == ".tsx" else "jsx" if ext == ".jsx" else "ts" if ext in (".ts", ".mts", ".cts") else "js"
+    d["approx"] = True
+    return load_file(d)
+
+
+def lower_files(model: ProjectModel, rels: list[str]) -> dict[str, FileIR]:
+    """Lower `rels` with tree-sitter; every returned FileIR has approx=True. Unreadable files are omitted."""
+    session = _Session(model)
+    old = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(old, 8000))
+    out: dict[str, FileIR] = {}
+    try:
+        for rel in rels:
+            f = session.file(rel)
+            if f is not None:
+                out[rel] = _lower_one(f)
+    finally:
+        sys.setrecursionlimit(old)
+    return out
