@@ -269,9 +269,10 @@ entry in SARIF. Infrastructure and crypto rules additionally keep their
   the finding sits on an **API surface**. A finding is on an API surface
   when its route says so (`Route.meta["api_surface"]`: Spring
   `@RestController`, ASP.NET Core `[ApiController]` or a minimal-API route,
-  dotnet_legacy Web API/WCF/ASMX), otherwise when the scan's framework only
-  serves APIs (`fastapi`, `gin`, `hono`), otherwise not. Flask, Express,
-  Rails, Sinatra, Django, net/http and Spring `@Controller` mix pages and
+  dotnet_legacy Web API/WCF/ASMX, Express routes per handler: JSON responses
+  versus rendered pages), otherwise when the scan's framework only
+  serves APIs (`fastapi`, `gin`, `hono`), otherwise not. Flask, Rails,
+  Sinatra, Django, net/http and Spring `@Controller` mix pages and
   JSON, so they are not guessed from the name.
 - Where a DNL rule and a shared rule describe the same risk they map to the
   same categories (hardcoded credentials A07/A07, weak crypto A04/A02, TLS
@@ -292,7 +293,7 @@ and the shared secret scanner counts for python (Lambda), infra and crypto.
 `sca` is the `--sca` osv-scanner path in `main.py`. An API 2023 category
 counts only if the tag can actually be emitted for that family (an "always"
 rule, or a family with an API-surface signal: python/fastapi, java,
-javascript/hono, go/gin, dotnet). dotnet_legacy has its own table in
+javascript/express (per handler), javascript/hono, go/gin, dotnet). dotnet_legacy has its own table in
 `languages/dotnet_legacy/README.md` (every category covered).
 `tests/test_owasp_readme.py` fails if this table drifts from `RULES`.
 
@@ -370,7 +371,7 @@ route can carry *no* decorator at all and still be fully covered by a
 global mechanism (a Flask `@before_request`, FastAPI's app-level
 `dependencies=[Depends(...)]`, Django REST Framework's
 `DEFAULT_PERMISSION_CLASSES`, a Spring `SecurityFilterChain` bean, an
-Express `app.use(authMiddleware)`). Without detecting the global case, an
+Express `app.use(authMiddleware)`, which the JS engine resolves per route). Without detecting the global case, an
 app that does auth entirely through one of these would get every single
 route flagged; without detecting the infrastructure case, a route that
 *looks* protected gets treated as done when it isn't.
@@ -384,7 +385,10 @@ registration-order semantics -- Spring's Ant-style matcher chain is the one
 framework here that goes further and actually resolves this per-route (see
 `languages/java/README.md`); every other framework just attaches a caveat
 to each AUTH-001 finding pointing at where the global mechanism lives, for
-you to verify by hand.
+you to verify by hand. Express and Hono on the JS engine also resolve it per
+route, in three states (protected, unprotected, unknown): `app.use` order
+and mount prefixes are followed, and a route whose coverage cannot be proven
+is unknown (REVIEW), never protected.
 
 ## Notes on the current heuristics
 

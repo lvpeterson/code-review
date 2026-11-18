@@ -32,7 +32,7 @@ keep their full IR.
 `express`; `hono` or any `@hono/*`; `next` or a `next.config.*`; `fastify`;
 `koa`/`@koa/router`/`koa-router`; `@nestjs/core`. Without any manifest signal it falls
 back to scanning sources for `express`/`hono` imports. Fastify, Koa and NestJS are
-detected but have no analyzer yet (planned in a later plan).
+detected but have no analyzer yet.
 
 ## Express and Hono: routes and auth model
 
@@ -47,9 +47,18 @@ detected but have no analyzer yet (planned in a later plan).
   request). Registration order matters: auth registered after a route does not cover it,
   and auth registered in another file where call order cannot be proven makes the route
   `unknown`. In-house auth packages that are in neither table are `unknown` too.
-  Unknown is never reported as protected and never as a confident finding.
+  Unknown is never reported as protected and never as a confident finding. A middleware
+  variable that is reassigned by an expression the engine cannot follow (`mw ||= x`,
+  `cond && (mw = y)`, destructuring assignment) is `unknown` as well.
+- **Caveat: `passport.authenticate`** -- routes behind `passport.authenticate(...)`,
+  including OAuth callback routes, count as protected: the handler only runs after the
+  strategy has authenticated the request.
+- **Caveat: conditional denies** -- a deny inside an auth-named middleware counts as
+  protective even when it sits in a conditional branch (a heuristic). Verify middleware
+  that denies only for some methods or paths.
 - **Project-wide findings** (JS-AUTHZ-002, JS-CFG-001, dangerous sinks) are reported
-  once, by the first of express/hono that the detector returned. Route findings
+  once, by the first of express/hono that runs in the scan (also under a forced
+  `--framework`). Route findings
   (JS-AUTHZ-001, IDOR-001) go to the analyzer owning the route.
 
 ## Rules emitted
@@ -147,8 +156,3 @@ independently:
 - **Fastify, Koa, NestJS** are detected but not analyzed. **Next.js** has no CORS check
   and no engine-grade auth resolution (substring-based, see above).
 - **No framework-version detection** -- an outdated `express`/`next`/`hono` is not flagged.
-
-## Later plans
-
-Plan 2 moves Next.js, Fastify, Koa and NestJS onto the engine; Plan 3 replaces the
-dangerous-sink scan and the remaining shared checks with IR-based rules.
