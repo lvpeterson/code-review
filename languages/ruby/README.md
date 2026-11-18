@@ -1,11 +1,32 @@
-# Ruby: rails, sinatra, grape
+# ruby: Rails, Sinatra, Grape
 
-All three analyzers run on one shared, cached engine (`languages/ruby/engine/`)
-built on `tree-sitter-ruby` (imported only in `engine/frontend.py`): files are
-lowered to an IR, a project model resolves constants, ancestors and methods,
-and the analyzers (`rails_analyzer.py`, `sinatra_analyzer.py`,
-`grape_analyzer.py`, shared plumbing in `_base.py`) turn that into routes,
-effective auth and findings.
+## What it is
+
+An appsec review analyzer for Ruby web apps: Rails (4.x to 8.x), Sinatra
+(classic and modular) and Grape. It runs automatically when `main.py` detects
+such a target, and every finding carries OWASP Web Top 10 2025 and 2021 tags
+plus an API Security Top 10 2023 tag where it applies. This first plan covers
+routes, effective authentication and authorization evidence, and the CSRF
+rules. Taint (injection, SSRF, file paths), configuration and dependency rules
+arrive in later plans.
+
+The overriding rule is **never a false safe**: anything the engine cannot
+evaluate becomes `unknown` / `REVIEW` plus an analysis gap, never `protected`
+or clean, and never silently dropped. A parse error, an unresolvable route
+target, a dynamic class or a callback it cannot classify all end up there.
+
+## How it is built
+
+All three analyzers run on one shared engine (`languages/ruby/engine/`) built
+on `tree-sitter-ruby` (imported only in `engine/frontend.py`; prebuilt wheel,
+no Ruby needed). Files are lowered to an IR (`ir.py`), a project model
+(`project.py`) resolves constants, ancestors (including concerns and
+`include`d modules) and methods, and the analyzers (`rails_analyzer.py`,
+`sinatra_analyzer.py`, `grape_analyzer.py`, shared plumbing in `_base.py`) turn
+that into routes, effective auth and findings. The engine is built once per
+scan (`begin_scan`, called by the enumerator), so project-level gaps and
+route-less findings are reported exactly once, in the first Ruby result;
+route-bound findings are reported with the route's framework.
 
 ## Detection
 
@@ -13,29 +34,159 @@ effective auth and findings.
 or `railties`, or `config/routes.rb` / `config/application.rb` exists;
 `sinatra` when either names `sinatra` or a `.rb` file contains
 `Sinatra::Base` / `require 'sinatra'`; `grape` when either names `grape` or a
-`.rb` file contains `< Grape::API`. More than one can match.
+`.rb` file contains `< Grape::API`. More than one can match, and each match is
+its own result. Versions of `rails`, `sinatra` and `grape` come from
+Gemfile.lock (else the Gemfile) and feed `framework_version`; `load_defaults`
+from `config/application.rb` is used for version-dependent defaults such as
+CSRF.
 
-## What each analyzer reports
+## Frameworks reported as separate results
 
-- **Routes**: Rails routes are evaluated from the routing DSL and resolved to
-  the controller action (or the implicit-render template); Sinatra routes
-  (classic, modular, `config.ru` mounts) use their block as the handler;
-  Grape routes carry prefix, version and namespace segments. A Grape API
-  mounted in Rails appears only in the grape result, under the mount path.
-  `source_file` / `source_start_line` / `source_end_line` point at the
-  resolved code, `extra_param_names` at the literal `params[...]` keys.
-- **Auth**: every route has `meta["auth"]` with a state of `protected`,
-  `anonymous`, `unprotected` or `unknown`, its source, reasons and any
-  authorization evidence. Anything that cannot be evaluated is `unknown` plus
-  an analysis gap, never protected.
-- **Findings**: RB-AUTHN / RB-AUTHZ / RB-CSRF rules (`engine/rules_auth.py`)
-  and the shared IDOR-001 check. The old name-based AUTH-001 check is gone.
-- **Analysis gaps**: each gap is reported by exactly one analyzer, chosen by
-  the file it concerns.
-- **Versions**: `rails`, `sinatra`, `grape` versions from Gemfile.lock or the
-  Gemfile feed `framework_version`.
+- **rails** -- one route per verb and path, resolved to the controller action
+  (or to the implicit-render template). A Grape API mounted in Rails appears
+  only in the grape result, under the mount path.
+- **sinatra** -- classic and modular apps, `config.ru` mounts; the route block
+  is the handler.
+- **grape** -- prefix, version and namespace segments are part of the path.
 
-## Still not covered
+`source_file` / `source_start_line` / `source_end_line` point at the resolved
+handler code, `file` / `line` at the route registration, and
+`extra_param_names` at the literal `params[...]` keys the handler reads.
 
-No injection, SSRF or file-path rules, no configuration checks and no
-dependency analysis yet; ownership checks behind IDOR-001 are not traced.
+## Route DSL coverage
+
+**Rails** (`engine/rails_routes.py`, Devise and mounts in
+`engine/rails_devise_mounts.py`): `get` / `post` / `put` / `patch` / `delete` /
+`match ... via:` / `root`, with `to: 'c#a'`, `'path' => 'c#a'`, `controller:` /
+`action:`, redirects (listed, no handler); `resources` and `resource` with
+`only:`, `except:`, `path:`, `controller:`, `module:`, `param:`, `shallow:`
+(update is both PATCH and PUT); nested resources; `member` / `collection` /
+`on:`; `namespace`, `scope`, `controller` blocks, `defaults`, `constraints`;
+`concern` / `concerns`; `draw(:name)` (files under `config/routes/`);
+`devise_for` expanded per Devise module (with `skip:`, `only:`, `controllers:`,
+`path:`); `devise_scope`; `authenticate :user do`, `authenticated`,
+`unauthenticated` as route auth context; `mount` of an in-repo engine (its own
+`Engine.routes.draw`), of a Grape API, or of any other Rack app (one
+`mounted-app` route; a controller is never looked up for it). Literal
+`each` loops over arrays of symbols are expanded.
+
+**Sinatra** (`engine/sinatra_routes.py`): `Sinatra::Base` and
+`Sinatra::Application` subclasses and top-level classic routes; verbs incl.
+`options` / `link` / `unlink`; string patterns; `namespace` (sinatra-contrib);
+`before` / `after` filters with patterns; `helpers` blocks and modules;
+`register`, `set` / `enable` / `disable`, `use` middleware in the class;
+`config.ru` with `map`, `run`, `use`.
+
+**Grape** (`engine/grape_routes.py`): `Grape::API` classes, `prefix`,
+`version`, `namespace` / `resource` / `resources` / `group` / `segment`,
+`route_param`, verbs and `route`, recursive `mount`, `params do` blocks,
+`before` filters and `helpers`; mounts from Rails routes.
+
+## Auth states and how each is decided
+
+Every route has `Route.meta["auth"] = {"state", "source", "reasons", "notes",
+"authorization"}` with the same names the ASP.NET Core branch uses:
+
+| State | Meaning | How it is decided |
+|---|---|---|
+| `protected` | an authenticator applies unconditionally | a known or project-defined authenticator that provably denies (Rails callback chain in Rails' order including concerns, `skip_*` with `only:` / `except:`; Sinatra `before` filters, route helpers and known auth middleware above the app; Grape `before` blocks and helpers; Devise `authenticate` route blocks; lambda constraints that check the session). `Route.auth_decorators` is set to the source. |
+| `anonymous` | an explicit opt-out | the only authenticators are skipped for the action, or the route is a stock Devise controller. `Route.explicit_access = "PermitAll"`. |
+| `unprotected` | nothing auth-like applies and nothing unknown applies | every callback, filter, constraint and middleware in scope was evaluated and none authenticates. |
+| `unknown` | cannot be decided | a lambda / proc / block callback, a conditional callback (`if:` / `unless:`), a callback whose method is not in the repo (gem concern), a project method that only sometimes denies, a dynamic class (`method_missing`, `define_method`), a callback declared in a block, a partial (syntax-error) class or file, a missing or unresolvable controller, a project that redefines the authenticator via a non-literal `alias` / `define_method`, a mounted Rack app with no authenticating route context, an unresolved resolver exception. Always paired with an analysis gap. |
+
+Known authenticators come from a table (`engine/tables.py`: Devise
+`authenticate_<scope>!`, `http_basic_authenticate_with`, `authenticate_or_request_with_http_*`,
+`doorkeeper_authorize!`, `require_login`, `require_authentication`, and
+similar). A project definition with the same name is classified from its body
+instead, so a no-op override is never trusted. Known auth middleware
+(`Rack::Auth::Basic`, `Rack::Auth::Digest::MD5`, `Warden::Manager`,
+`Rack::JWT::Auth`) counts; a project-defined middleware does not decide a
+route (it is `unknown`).
+
+Authorization evidence is recorded separately in `meta["auth"]["authorization"]`:
+Pundit `authorize` / `policy_scope` / `after_action :verify_authorized`,
+CanCanCan `authorize!` / `load_and_authorize_resource` / `check_authorization`,
+and role checks guarding a deny.
+
+## Rules
+
+| Id | Severity | Trigger |
+|---|---|---|
+| RB-AUTHN-001 | high (non-GET) / medium | route with state `unprotected`, except anonymous-by-design names (login, register, token, callback ...), Devise routes, redirects and known admin mounts |
+| RB-AUTHN-002 | medium, REVIEW | route with state `unknown`; also `config/routes.rb` that exists but yields no routes |
+| RB-AUTHZ-001 | medium | route with state `anonymous` (an authenticator was skipped) that is state-changing or on a sensitive path; stock Devise flows are not reported |
+| RB-AUTHZ-002 | medium, REVIEW | `protected` route on a sensitive controller/path or action (admin, delete, approve ...) with no authorization evidence |
+| RB-AUTHZ-003 | low | Pundit controller without `after_action :verify_authorized` (or with it skipped); CanCanCan controller without `check_authorization` (or with `skip_authorization_check`); REVIEW when conditional or the class has an opaque ancestor |
+| RB-AUTHZ-004 | high / medium REVIEW | a known admin tool (Sidekiq::Web, Resque, RailsAdmin, Flipper, PgHero, Blazer ...) mounted without authentication (`unprotected`), or with authentication that could not be determined (`unknown`) |
+| RB-CSRF-001 | low to medium | no `protect_from_forgery` where the Rails version does not default it on (before 5.2), or `ActionController::API` with the forgery module; `skip_forgery_protection` / `skip_before_action :verify_authenticity_token` on a state-changing action; conditional `protect_from_forgery`; `with: :null_session` on a session-authenticated controller; a routed controller that is not a project class; a state-changing-looking action reachable by GET; a Sinatra app with sessions and no token-based protection |
+| IDOR-001 | info | shared check: a route taking an object identifier in the path or body. Ownership checks are not traced, so a properly scoped lookup is still listed |
+
+The old name-based AUTH-001 check is gone. Severity is `high | medium | low |
+info`; `confidence` is `REVIEW` whenever the verdict depends on something the
+engine could not resolve.
+
+## Analysis gaps
+
+Everything the engine could not evaluate is recorded as an analysis gap
+`(file, line, reason)` and shown in the report. Each gap is reported once, in
+the first Ruby result. The engine records gaps for, among others:
+
+- files that cannot be read or parse with errors (the partial file is still
+  analyzed, nothing it is missing is treated as absent);
+- routes: non-literal paths, options, `only:` / `except:`, loops over runtime
+  data, conditionals and `case` in route files, `draw` / `concerns` targets
+  not found, unevaluable Devise options, engine routes files not found, a
+  route target (controller or action) not found or in a partially analyzed
+  class;
+- Sinatra / Grape: non-literal route paths, versions, namespaces, `set` keys
+  and helpers, middleware or DSL inside a conditional or method, regex
+  filters under a prefix, an app mounted with different middleware stacks;
+- auth: every route whose state is `unknown` (the first reason), and a
+  resolver that raised;
+- a controller that is not a project class (CSRF not verified);
+- a Grape API mounted in Rails when the grape analyzer does not run.
+
+## Known limits
+
+- Devise `path_names:` is ignored; custom Devise path names produce routes
+  with the default paths.
+- Haml and Slim templates are not modelled (ERB only, later plans).
+- `mount` ignores inline `constraints:` / `defaults:` options; an engine's
+  routes are looked up from its `lib/` directory only.
+- A Rack middleware is matched by its constant name only, across mounts.
+- A DSL call nested under `if` / `begin` inside a foreign block, or a
+  receiver-style DSL inside a foreign block, may be dropped without a gap.
+- `skip_after_action` / `skip_after_filter` in a controller is treated as a
+  callback the engine cannot model, so routes of that controller are
+  `unknown` (conservative) rather than decided.
+- Callbacks given as `method(:name)` objects and a `private_constant` /
+  `module_function` / `protected` sym are handled conservatively; a gem
+  concern that is not in the repository makes the route `unknown`.
+- Heredocs that are nested or paired out of order, and default values of
+  optional parameters, are not tracked (matters for later taint rules).
+- Authorization is recorded as evidence, not proven: `authorize` is trusted
+  only as "an authorization call exists", and `rails_auth_note` reports a
+  controller's presence of an authenticator, not subclass re-declarations.
+- The Rails route DSL is evaluated statically; a route table generated at
+  runtime is a gap, not a route.
+- Admin-tool mounts can be reported by both RB-AUTHZ-004 and RB-AUTHN-002.
+- The detector reads every `.rb` file in full, and some project lookups scan
+  the whole tree: large monorepos cost time.
+
+## What still needs a human
+
+- Taint: injection (SQL, command, deserialization, template), SSRF, open
+  redirect and file-path rules are not in this plan; they arrive in a later
+  plan (taint engine and sinks).
+- Configuration: Rails / Devise / session / cookie / CORS / host settings,
+  secrets in `secrets.yml` or `config/`, and production flags are not
+  checked yet (a later plan).
+- Dependencies: no advisory matching of `Gemfile.lock` yet (a later plan).
+- Authorization quality: whether a policy or ability actually restricts the
+  right users, and whether a lookup is scoped to the current user (the
+  IDOR-001 candidate list is a starting point, not a verdict).
+- Every `unknown` route and every REVIEW finding: open the reason, read the
+  handler, decide.
+- Behaviour that depends on runtime state: environment-specific middleware,
+  gem-provided controllers and engines outside the repository, monkey
+  patches.

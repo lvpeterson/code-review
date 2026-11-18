@@ -118,6 +118,13 @@ def test_authz001_anonymous_state_changing_or_sensitive(empty):
     assert [f.route.path for f in fs] == ["/posts", "/posts/1", "/admin/stats"]
 
 
+def test_authz001_not_for_stock_devise_routes(empty):
+    # Devise's own flows are anonymous by design, not a skipped authenticator.
+    rs = [route("/users", ("POST",), "registrations", "create", state="anonymous", devise=True),
+          route("/users/password", ("PATCH",), "passwords", "update", state="anonymous", devise=True)]
+    assert auth_findings(empty, rs) == []
+
+
 # -- AUTHZ-002 ---------------------------------------------------------------
 def test_authz002_protected_sensitive_without_authorization(empty):
     rs = [route("/admin/users", ("GET",), "admin/users", "index", state="protected"),

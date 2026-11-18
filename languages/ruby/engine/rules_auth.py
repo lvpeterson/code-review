@@ -146,7 +146,7 @@ def auth_findings(project: RubyProject, routes: list[Route]) -> list[Finding]:
                                   r.file, r.line, route=r, confidence="REVIEW"))
         elif state == "anonymous":
             state_changing = bool(verbs & _WRITE_VERBS) or _action(r) in _STATE_ACTION
-            if (state_changing or _sensitive(r)) and not by_design:
+            if (state_changing or _sensitive(r)) and not by_design and not _is_devise(r):
                 out.append(rb_finding("RB-AUTHZ-001", "medium", "Anonymous access to a sensitive or state-changing route",
                                       f"{_where(r)} is reachable without authentication "
                                       "(authenticator skipped or open by design).", r.file, r.line, route=r))
