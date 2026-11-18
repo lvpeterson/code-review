@@ -680,11 +680,76 @@ def _test_ok(project, module: str, test: ast.AST, auth_vars: set) -> bool:
     return _term(project, module, test) is not None or _reads_auth(project, module, test, auth_vars)
 
 
-def _auth_proceed(project, module: str, test: ast.AST, auth_vars: set) -> bool:
-    """A purely positive auth-state test (`g.user`, `current_user.is_authenticated`, ...): its true
-    branch is the "authenticated, proceed" path. Negations and any non-auth operand disqualify it."""
+_NEG_ATTRS = frozenset({"is_anonymous", "anonymous", "is_guest", "guest", "is_public"})
+_G_ATTRS = frozenset({"user", "current_user", "identity", "principal", "account"})
+_CU_POSITIVE = frozenset({"is_authenticated", "is_active", "id", "get_id", "is_admin", "is_staff", "is_superuser"})
+_SESSION_KEY = re.compile(r"(?i)user|uid|auth|login|token|identity|account")
+_BROAD_EXC = frozenset({"Exception", "BaseException", "HTTPException", "Unauthorized", "Forbidden"})
+
+
+def _verifier_call(project, module: str, call: ast.Call) -> bool:
+    d = dotted_name(call.func)
+    if not d:
+        return False
+    q = project.qualify(module, d)
+    return bool(pyauth._VERIFY_LEAF.match(q.rpartition(".")[2]) or q in pyauth._VERIFY_QUALIFIED
+                or q.startswith(("flask_login.", "flask_jwt_extended.")))
+
+
+def _server_leaf(project, module: str, n: ast.AST, svars: set) -> bool:
+    """Server-side auth state only: never a client-supplied header/cookie, never a negative flag."""
+    if any(isinstance(x, ast.Attribute) and x.attr in _NEG_ATTRS for x in ast.walk(n)):
+        return False
+    if isinstance(n, ast.Name):
+        return n.id in svars or n.id == "current_user"
+    if isinstance(n, ast.Call):
+        f = n.func
+        if (isinstance(f, ast.Attribute) and f.attr == "get" and dotted_name(f.value) == "session"
+                and n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str)):
+            return bool(_SESSION_KEY.search(n.args[0].value))
+        if isinstance(f, ast.Attribute) and f.attr == "get_id" and dotted_name(f.value) == "current_user":
+            return True
+        return _verifier_call(project, module, n)
+    if isinstance(n, ast.Subscript):
+        key = n.slice
+        return (dotted_name(n.value) == "session" and isinstance(key, ast.Constant)
+                and isinstance(key.value, str) and bool(_SESSION_KEY.search(key.value)))
+    if isinstance(n, ast.Attribute):
+        d = dotted_name(n)
+        if not d:
+            return False
+        parts = d.split(".")
+        if parts[0] == "g":
+            return len(parts) > 1 and (parts[1] in _G_ATTRS or "auth" in parts[1].lower() or "login" in parts[1].lower())
+        if parts[0] == "current_user":
+            return len(parts) == 1 or parts[1] in _CU_POSITIVE
+        return parts[0] == "request" and len(parts) > 1 and parts[1] == "authorization"
+    return False
+
+
+def _server_vars(project, module: str, fn: ast.AST) -> set:
+    names: set = set()
+    for _ in range(3):
+        for n in ast.walk(fn):
+            if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
+                targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+                value = n.value
+            elif isinstance(n, ast.NamedExpr):
+                targets, value = [n.target], n.value
+            else:
+                continue
+            if _server_leaf(project, module, value, names) or any(
+                    isinstance(c, ast.Call) and _verifier_call(project, module, c) for c in ast.walk(value)):
+                names.update(t.id for t in targets if isinstance(t, ast.Name))
+    return names
+
+
+def _auth_proceed(project, module: str, test: ast.AST, svars: set) -> bool:
+    """A purely positive, server-side auth-state test (`g.user`, `current_user.is_authenticated`,
+    ...): its true branch is the "authenticated, proceed" path. Negations, negative flags,
+    client-controlled values and any non-auth operand disqualify it."""
     if isinstance(test, ast.BoolOp):
-        return all(_auth_proceed(project, module, v, auth_vars) for v in test.values)
+        return all(_auth_proceed(project, module, v, svars) for v in test.values)
     if isinstance(test, ast.UnaryOp):
         return False
     if isinstance(test, ast.Compare):
@@ -692,8 +757,8 @@ def _auth_proceed(project, module: str, test: ast.AST, auth_vars: set) -> bool:
             return False
         if not all(isinstance(c, ast.Constant) and c.value is None for c in test.comparators):
             return False
-        return _reads_auth(project, module, test.left, auth_vars)
-    return _reads_auth(project, module, test, auth_vars)
+        return _server_leaf(project, module, test.left, svars)
+    return _server_leaf(project, module, test, svars)
 
 
 def _hook_sound(project, module: str, sym: Symbol, positive_exits: set) -> bool:
@@ -702,6 +767,7 @@ def _hook_sound(project, module: str, sym: Symbol, positive_exits: set) -> bool:
     auth state (never on the method, a config flag, the client address, ...)."""
     fn = sym.node
     auth_vars = _auth_vars(project, module, fn)
+    svars = _server_vars(project, module, fn)
     tail = fn.body[-1] if getattr(fn, "body", None) else None
 
     def call_denies(call: ast.Call) -> bool:
@@ -717,6 +783,11 @@ def _hook_sound(project, module: str, sym: Symbol, positive_exits: set) -> bool:
             return pyauth._node_strength(project, sym, n, in_handler) is not None
         return False
 
+    def swallows(h: ast.ExceptHandler) -> bool:
+        types = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
+        broad = any(t is None or (dotted_name(t) or "").rpartition(".")[2] in _BROAD_EXC for t in types)
+        return broad and not any(isinstance(x, ast.Raise) or denyish(x, True) for st in h.body for x in ast.walk(st))
+
     def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool, exit_ok: bool = False) -> bool:
         if denyish(n, in_handler):
             if bad or not all(_test_ok(project, module, c.test, auth_vars) for c in conds):
@@ -725,10 +796,15 @@ def _hook_sound(project, module: str, sym: Symbol, positive_exits: set) -> bool:
               and not any(denyish(c, in_handler) for c in ast.walk(n))):
             return False
         if isinstance(n, ast.If):
-            body_ok = exit_ok or _auth_proceed(project, module, n.test, auth_vars)
+            body_ok = exit_ok or _auth_proceed(project, module, n.test, svars)
             return (visit(n.test, conds, bad, in_handler, exit_ok)
                     and all(visit(c, conds + [n], bad, in_handler, body_ok) for c in n.body)
                     and all(visit(c, conds + [n], bad, in_handler, exit_ok) for c in n.orelse))
+        if isinstance(n, ast.Try):
+            swallow = any(swallows(h) for h in n.handlers)
+            return (all(visit(c, conds, bad or swallow, in_handler, exit_ok) for c in n.body)
+                    and all(visit(c, conds, bad, in_handler, exit_ok)
+                            for c in [*n.handlers, *n.orelse, *n.finalbody]))
         if isinstance(n, ast.BoolOp):
             return all(visit(v, conds + [SimpleNamespace(test=w) for w in n.values[:i]], bad, in_handler, exit_ok)
                        for i, v in enumerate(n.values))

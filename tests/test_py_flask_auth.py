@@ -253,3 +253,42 @@ def test_mixed_or_negated_auth_early_exit_is_unknown(tmp_path):
         "@app.before_request\ndef gate():\n    if not g.user:\n        return\n    abort(401)\n"
         "@app.route('/e')\ndef e(): pass\n")
     _unknown_review(rs, fs, "/e")
+
+
+def _early_exit(tmp_path, cond):
+    return _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    if " + cond + ":\n        return\n    abort(401)\n"
+        "@app.route('/d')\ndef d(): pass\n")
+
+
+def test_negative_attr_early_exit_is_unknown(tmp_path):
+    for cond in ("current_user.is_anonymous", "g.guest", "current_user.is_authenticated is not None and current_user.is_guest"):
+        rs, fs = _early_exit(tmp_path, cond)
+        _unknown_review(rs, fs, "/d")
+
+
+def test_client_controlled_early_exit_is_unknown(tmp_path):
+    for cond in ("request.headers.get('X-Auth-Skip')", "request.cookies.get('session_skip')", "g.get('skip')", "g.skip"):
+        rs, fs = _early_exit(tmp_path, cond)
+        _unknown_review(rs, fs, "/d")
+
+
+def test_server_side_early_exits_stay_protected(tmp_path):
+    for cond in ("g.user", "current_user.is_authenticated", "session.get('user_id')", "request.authorization"):
+        rs, _ = _early_exit(tmp_path, cond)
+        assert rs["/d"].meta["auth_state"] == "protected", cond
+
+
+def test_deny_swallowed_by_try_is_unknown(tmp_path):
+    rs, fs = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    try:\n        if not g.user:\n            abort(401)\n    except Exception:\n        pass\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    _unknown_review(rs, fs, "/d")
+    rs, fs = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    try:\n        if not g.user:\n            abort(401)\n    except HTTPException:\n        pass\n"
+        "@app.route('/e')\ndef e(): pass\n")
+    _unknown_review(rs, fs, "/e")
+    rs, _ = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    try:\n        if not g.user:\n            abort(401)\n    except ValueError:\n        pass\n"
+        "@app.route('/f')\ndef f(): pass\n")
+    assert rs["/f"].meta["auth_state"] == "protected"
