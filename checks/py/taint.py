@@ -158,7 +158,9 @@ def _module_const_table(project: PyProject, module: str) -> dict:
         table[name] = None
 
     def put(name: str, value) -> None:
-        if table.get(name, []) is not None:
+        if _has_mutable(value):
+            bad(name)
+        elif table.get(name, []) is not None:
             table.setdefault(name, []).append(value)
 
     def visit(body: list) -> None:
@@ -244,6 +246,19 @@ def _is_const(node, project: PyProject, module: str, local_consts: frozenset,
     return False
 
 
+_MUTABLE = (ast.List, ast.Set, ast.Dict, ast.ListComp, ast.SetComp, ast.DictComp)
+
+
+def _has_mutable(node) -> bool:
+    """A name bound to a mutable container is never a constant: it can be filled
+    later in place, by this function or by a callee it is passed to."""
+    return any(isinstance(n, _MUTABLE) for n in ast.walk(node))
+
+
+_MUTATORS = frozenset({"append", "extend", "insert", "add", "update", "setdefault", "__setitem__",
+                       "appendleft", "extendleft", "write", "writelines"})
+
+
 def _non_simple_bound(fn: ast.AST) -> set:
     """Names bound by anything other than a plain `name = value` assignment."""
     out: set = set()
@@ -297,7 +312,7 @@ def _local_consts(project: PyProject, module: str, fn: ast.AST) -> frozenset:
         elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.value is not None:
             values.setdefault(n.target.id, []).append(n.value)
     other = _non_simple_bound(fn)
-    cand = {k for k in values if k not in other}
+    cand = {k for k in values if k not in other and not any(_has_mutable(v) for v in values[k])}
     changed = True
     while changed:
         changed = False
@@ -363,6 +378,8 @@ class _Solver:
         self.seed_env: dict = {k: frozenset(v) for k, v in seeds.items()}
         self.env: dict = dict(self.seed_env)
         self.param_taint: dict = {}
+        self.seen_env: dict = {}  # union of every state reached so far (closures read it)
+        self.try_accs: list = []
         self.self_stores: dict = {}
         self.returns: frozenset = NO_TAINT
         self.ret_stack: list = []
@@ -384,11 +401,11 @@ class _Solver:
                 self.local_names.add(n.arg)
             elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not self.fn:
                 self.local_names.add(n.name)
-                self.local_defs[n.name] = n
+                self.local_defs.setdefault(n.name, []).append(n)
             elif isinstance(n, ast.Assign) and isinstance(n.value, ast.Lambda):
                 for t in n.targets:
                     if isinstance(t, ast.Name):
-                        self.local_defs[t.id] = n.value
+                        self.local_defs.setdefault(t.id, []).append(n.value)
         self.local_consts = (_local_consts(project, sym.module, self.fn)
                              if self.fn is not None else frozenset())
         self.nonconst_names = frozenset(self.local_names) - self.local_consts
@@ -402,7 +419,8 @@ class _Solver:
                 self.env[name] = cur | t
 
     def _snapshot(self):
-        return (dict(self.self_stores), self.returns, dict(self.nested_ret), dict(self.param_taint))
+        return (dict(self.self_stores), self.returns, dict(self.nested_ret), dict(self.param_taint),
+                dict(self.seen_env))
 
     @staticmethod
     def _merge(a: dict, b: dict) -> dict:
@@ -550,9 +568,14 @@ class _Solver:
         return t
 
     def _ev_Lambda(self, n):
+        saved = self.env
+        self.env = self._merge(saved, self.seen_env)
         for p in self._all_params(n):
             self._add(p, self.param_taint.get(p, NO_TAINT))
-        return self.ev(n.body)
+        try:
+            return self.ev(n.body)
+        finally:
+            self.env = saved
 
     def _comp(self, n, elts):
         for g in n.generators:
@@ -630,8 +653,9 @@ class _Solver:
 
         # Callables passed as arguments get the other arguments' taint (callbacks, threads).
         for a in list(node.args) + [k.value for k in node.keywords]:
-            d = self.local_defs.get(a.id) if isinstance(a, ast.Name) else (a if isinstance(a, ast.Lambda) else None)
-            if d is not None:
+            ds = (self.local_defs.get(a.id, []) if isinstance(a, ast.Name)
+                  else ([a] if isinstance(a, ast.Lambda) else []))
+            for d in ds:
                 self._bind_callable(d, [(True, spread)], [(None, spread)], spread)
         if isinstance(func, ast.Lambda):
             self._bind_callable(func, prop_pos, prop_kws, spread)
@@ -639,11 +663,17 @@ class _Solver:
 
         q = call_name(self.project, self.sym, node)
 
+        if isinstance(func, ast.Attribute) and func.attr in _MUTATORS:
+            argt = frozenset().union(*[t for _, t in prop_pos + prop_kws]) if (prop_pos or prop_kws) else NO_TAINT
+            if argt:
+                self.bind(func.value, argt, True)  # the receiver now holds the argument
+
         if isinstance(func, ast.Name) and func.id in self.local_defs:
-            d = self.local_defs[func.id]
-            self._bind_callable(d, prop_pos, prop_kws, spread)
+            ds = self.local_defs[func.id]
+            for d in ds:
+                self._bind_callable(d, prop_pos, prop_kws, spread)
             ret = self.nested_ret.get(func.id, NO_TAINT)
-            return (ret | recv) if isinstance(d, ast.Lambda) else ret
+            return (ret | recv) if any(isinstance(d, ast.Lambda) for d in ds) else ret
 
         callee = resolve_call(self.project, self.sym, node)
         if callee is None:
@@ -749,6 +779,17 @@ class _Solver:
     def run_body(self, body: list) -> None:
         for st in body:
             self.stmt(st)
+            self._observe()
+
+    def _observe(self) -> None:
+        for k, v in self.env.items():
+            if v:
+                cur = self.seen_env.get(k)
+                if cur is None or not v <= cur:
+                    self.seen_env[k] = (cur or NO_TAINT) | v
+        for acc in self.try_accs:
+            for k, v in self.env.items():
+                acc[k] = acc.get(k, NO_TAINT) | v
 
     def stmt(self, st) -> None:
         m = getattr(self, "_st_" + type(st).__name__, None)
@@ -842,12 +883,16 @@ class _Solver:
     _st_AsyncWith = _st_With
 
     def _st_Try(self, st):
-        pre = dict(self.env)
-        self.run_body(st.body)
+        acc = dict(self.env)  # handlers see the state after every statement of the body
+        self.try_accs.append(acc)
+        try:
+            self.run_body(st.body)
+        finally:
+            self.try_accs.pop()
         after_body = self.env
         outs = []
-        for h in st.handlers:  # an exception can leave the body at any point
-            self.env = self._merge(pre, after_body)
+        for h in st.handlers:
+            self.env = dict(acc)
             self.ev(h.type)
             self.run_body(h.body)
             outs.append(self.env)
@@ -876,6 +921,7 @@ class _Solver:
             self.ev(d)
 
         def body():
+            self.env = self._merge(self.env, self.seen_env)  # closure may run at any later point
             for p in self._all_params(st):
                 self.env[p] = self.param_taint.get(p, NO_TAINT)
             self.ret_stack.append(NO_TAINT)

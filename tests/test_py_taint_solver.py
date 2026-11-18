@@ -153,3 +153,46 @@ def test_lambda_callback_param_bound(tmp_path):
     src = "import os\ndef f(v, pool):\n    pool.map(lambda a: os.system(a), v)\n"
     hits, _ = _hits(tmp_path, src, {"v": R})
     assert ("CMD-001", 3, True, False) in hits
+
+
+# --- fix round 1 ---------------------------------------------------------------
+
+def test_list_append_then_subprocess(tmp_path):
+    src = "import subprocess\ndef f(v):\n    c = ['ls']\n    c.append(v)\n    subprocess.run(c)\n"
+    hits, _ = _hits(tmp_path, src, {"v": R})
+    assert ("CMD-001", 5, True, False) in hits
+
+def test_empty_list_append_join(tmp_path):
+    src = "import os\ndef f(v):\n    p = []\n    p.append(v)\n    os.system(' '.join(p))\n"
+    hits, _ = _hits(tmp_path, src, {"v": R})
+    assert ("CMD-001", 5, True, False) in hits
+
+def test_extend_update_setdefault(tmp_path):
+    src = ("import os\ndef f(v):\n    p = []\n    p.extend(v)\n    os.system(p)\n"
+           "    d = {}\n    d.update(v)\n    os.system(d)\n"
+           "    e = {}\n    e.setdefault('a', v)\n    os.system(e)\n")
+    hits, _ = _hits(tmp_path, src, {"v": R})
+    assert ("CMD-001", 5, True, False) in hits
+    assert ("CMD-001", 8, True, False) in hits
+    assert ("CMD-001", 11, True, False) in hits
+
+def test_helper_mutation_not_constant(tmp_path):
+    src = "import os\nfrom ext import h\ndef f(v):\n    l = ['a']\n    h(l, v)\n    os.system(l)\n"
+    hits, _ = _hits(tmp_path, src, {"v": R})
+    assert not any(h[0] == "CMD-001" and h[3] for h in hits)
+
+def test_closure_sees_later_assignment(tmp_path):
+    src = "import os\ndef f(v):\n    x = ''\n    def g():\n        os.system(x)\n    x = v\n    g()\n"
+    hits, _ = _hits(tmp_path, src, {"v": R})
+    assert ("CMD-001", 5, True, False) in hits
+
+def test_try_handler_sees_intermediate_state(tmp_path):
+    src = "import os\ndef f(v):\n    try:\n        x = v\n        x = 'a'\n    except Exception:\n        os.system(x)\n"
+    hits, _ = _hits(tmp_path, src, {"v": R})
+    assert ("CMD-001", 7, True, False) in hits
+
+def test_same_named_nested_defs_union(tmp_path):
+    src = ("import os\ndef f(v, c):\n    if c:\n        def g(a):\n            os.system(a)\n"
+           "    else:\n        def g(a):\n            return a\n    g(v)\n")
+    hits, _ = _hits(tmp_path, src, {"v": R})
+    assert ("CMD-001", 5, True, False) in hits
