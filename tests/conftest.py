@@ -48,3 +48,18 @@ def ts_helper() -> Path:
     if not helper.helper_installed():
         helper.install_helper()
     return node
+
+
+@pytest.fixture(params=["helper", "degraded"])
+def js_mode(request, monkeypatch) -> str:
+    """Run a test once per JS frontend: the Node helper, then tree-sitter only.
+    The model cache is cleared so each mode builds its own model."""
+    from checks.jsengine import helper, project
+
+    project.reset_cache()
+    if request.param == "helper":
+        request.getfixturevalue("ts_helper")
+    else:
+        monkeypatch.setattr(helper, "find_node", lambda: None)
+    yield request.param
+    project.reset_cache()

@@ -1,0 +1,466 @@
+"""Value origins across files: where does an expression's value come from?
+
+`origins` follows names to their declarations, imports (ESM and `require`) to the
+target file's export, `module.exports` / `exports.x` assignments, member access
+on modules and object literals, calls of first-party functions to their `return`
+expressions, and `.bind(...)` to its receiver. Anything it cannot follow is an
+`unknown` origin with a reason; callers must never read unknown as safe.
+
+The two frontends differ in the syms they put on imported names (the helper
+leaves first-party namespace and require bindings null, tree-sitter points them
+at the export declaration), so a name bound by an Import record always resolves
+through that record.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from checks.jsengine.ir import FileIR, FunctionIR
+
+MAX_DEPTH = 12
+
+
+@dataclass(frozen=True)
+class Origin:
+    kind: str  # npm | call | new | func | class | obj | module | param | unknown
+    key: str
+    file: str = ""
+    line: int = 0
+
+
+def object_identity(origin: Origin) -> str:
+    """Stable id for an app/router instance."""
+    return f"{origin.file}:{origin.line}:{origin.key}"
+
+
+# -- sym and statement helpers ------------------------------------------------
+
+def _parse_sym(sym: str | None):
+    """('npm', spec, export) | ('src', rel, name, line) | None."""
+    if not sym:
+        return None
+    if sym.startswith("npm:"):
+        spec, _, exp = sym[4:].rpartition("#")
+        return ("npm", spec, exp)
+    head, _, line = sym.rpartition("@")
+    rel, _, name = head.rpartition("#")
+    if not rel or not line.isdigit():
+        return None
+    return ("src", rel, name, int(line))
+
+
+def _stmts(body):
+    """Statements in body, recursing into compound statements but not into functions."""
+    for s in body or []:
+        yield s
+        k = s.get("k")
+        if k == "if":
+            yield from _stmts(s.get("then"))
+            yield from _stmts(s.get("else"))
+        elif k in ("loop", "block"):
+            yield from _stmts(s.get("body"))
+        elif k == "switch":
+            for c in s.get("cases") or []:
+                yield from _stmts(c.get("body"))
+        elif k == "try":
+            yield from _stmts(s.get("body"))
+            yield from _stmts(s.get("catch"))
+            yield from _stmts(s.get("finally"))
+
+
+def _pattern_names(p, path=()):
+    """(name expr, key path) for each binding in a destructuring pattern; a None in
+    the path means the position cannot be named (array item, rest, computed key)."""
+    if not isinstance(p, dict):
+        return
+    k = p.get("k")
+    if k == "name":
+        yield p, path
+    elif k == "assignx":
+        yield from _pattern_names(p.get("target"), path)
+    elif k == "obj":
+        for pr in p.get("props") or []:
+            key = None if pr.get("spread") or pr.get("key") is None else pr["key"]
+            yield from _pattern_names(pr.get("value"), path + (key,))
+    elif k == "arr":
+        for it in p.get("items") or []:
+            yield from _pattern_names(it, path + (None,))
+    elif k == "spread":
+        yield from _pattern_names(p.get("e"), path + (None,))
+
+
+def _is_module_exports(e) -> bool:
+    return (e.get("k") == "member" and e.get("prop") == "exports"
+            and e["obj"].get("k") == "name" and e["obj"].get("id") == "module")
+
+
+def _is_exports_obj(e) -> bool:
+    return (e.get("k") == "name" and e.get("id") == "exports") or _is_module_exports(e)
+
+
+class _Index:
+    """Declarations and assignments of one file, keyed for sym lookup."""
+
+    def __init__(self, f: FileIR):
+        self.vars: dict[tuple[str, int], tuple] = {}  # (name, line) -> (fn, stmt, path)
+        self.assigns: dict[tuple[str, int], list] = {}  # (name, line) -> [(fn, value)]
+        self.params: dict[str, list] = {}  # name -> [fn]
+        for fn in f.functions:
+            for p in fn.params:
+                if p.name:
+                    self.params.setdefault(p.name, []).append(fn)
+                for n, _ in _pattern_names(p.pattern):
+                    self.params.setdefault(n["id"], []).append(fn)
+            for s in _stmts(fn.body):
+                k = s.get("k")
+                if k == "var":
+                    if s.get("name") and s.get("sym"):
+                        ps = _parse_sym(s["sym"])
+                        if ps and ps[0] == "src":
+                            self.vars.setdefault((ps[2], ps[3]), (fn, s, ()))
+                    for n, path in _pattern_names(s.get("pattern")):
+                        ps = _parse_sym(n.get("sym"))
+                        if ps and ps[0] == "src":
+                            self.vars.setdefault((ps[2], ps[3]), (fn, s, path))
+                elif k == "assign" and s.get("op") == "=" and s["target"].get("k") == "name":
+                    ps = _parse_sym(s["target"].get("sym"))
+                    if ps and ps[0] == "src":
+                        self.assigns.setdefault((ps[2], ps[3]), []).append((fn, s["value"]))
+
+
+class _Ctx:
+    def __init__(self, model):
+        self.model = model
+        self.active: set = set()
+        self._index: dict[str, _Index] = {}
+
+    def index(self, rel: str) -> _Index:
+        if rel not in self._index:
+            self._index[rel] = _Index(self.model.ir[rel])
+        return self._index[rel]
+
+
+def _unk(reason: str, file: str, line: int):
+    return [(Origin("unknown", reason, file, line), None)]
+
+
+def _dedupe(items):
+    seen, out = set(), []
+    for o, payload in items:
+        if o not in seen:
+            seen.add(o)
+            out.append((o, payload))
+    return out
+
+
+# -- evaluation -----------------------------------------------------------------
+
+def _eval(e, rel: str, fn, ctx: _Ctx, depth: int):
+    """[(Origin, payload)]; payload is the object-literal expr for `obj` origins."""
+    line = e.get("line", 0) if isinstance(e, dict) else 0
+    if depth > MAX_DEPTH:
+        return _unk("depth limit reached", rel, line)
+    d = depth + 1
+    k = e.get("k")
+    if k == "name":
+        return _eval_name(e, rel, fn, ctx, d)
+    if k == "member":
+        return _eval_member(e, rel, fn, ctx, d)
+    if k == "call":
+        return _eval_call(e, rel, fn, ctx, d)
+    if k == "new":
+        out = []
+        for o, _ in _eval(e["callee"], rel, fn, ctx, d):
+            if o.kind in ("npm", "class", "func"):
+                out.append((Origin("new", o.key, rel, line), None))
+            else:
+                out.append((o, None))
+        return _dedupe(out)
+    if k == "cond":
+        return _dedupe(_eval(e["then"], rel, fn, ctx, d) + _eval(e["else"], rel, fn, ctx, d))
+    if k == "bin" and e.get("op") in ("||", "??", "&&"):
+        return _dedupe(_eval(e["l"], rel, fn, ctx, d) + _eval(e["r"], rel, fn, ctx, d))
+    if k == "await":
+        return _eval(e["e"], rel, fn, ctx, d)
+    if k == "assignx":
+        return _eval(e["value"], rel, fn, ctx, d)
+    if k == "seq" and e.get("items"):
+        return _eval(e["items"][-1], rel, fn, ctx, d)
+    if k == "func":
+        f = ctx.model.ir[rel].function(e.get("ref"))
+        return [(Origin("func", e.get("ref", ""), rel, f.line if f else line), None)]
+    if k == "obj":
+        return [(Origin("obj", f"{rel}#{line}", rel, line), e)]
+    if k == "class":
+        ref = e.get("ref", "")
+        for c in ctx.model.ir[rel].classes:
+            if c.name == ref or ref == f"<anon>@{c.line}":
+                return [(Origin("class", c.sym or f"{rel}#{ref}", rel, c.line), None)]
+        return [(Origin("class", f"{rel}#{ref}", rel, line), None)]
+    return _unk(f"{k} expression", rel, line)
+
+
+def _find_import(f: FileIR, local: str):
+    for imp in f.imports:
+        for n in imp.names:
+            if n.get("local") == local:
+                return imp, n.get("imported", "default")
+    return None
+
+
+def _eval_name(e, rel, fn, ctx, depth):
+    ident, line = e.get("id", ""), e.get("line", 0)
+    if ident == "exports":
+        return [(Origin("module", rel, rel, line), None)]
+    ps = _parse_sym(e.get("sym"))
+    f = ctx.model.ir[rel]
+    if ps and ps[0] == "src" and ps[1] == rel:
+        r = _eval_decl(ps, ctx, depth)
+        if r is not None:
+            return r
+        hit = _find_import(f, ident)
+        if hit:
+            return _from_import(*hit, rel, line, ctx, depth)
+        return _unk(f"declaration {e['sym']} not found", rel, line)
+    hit = _find_import(f, ident)
+    if hit:
+        return _from_import(*hit, rel, line, ctx, depth)
+    if ps and ps[0] == "npm":
+        return [(Origin("npm", e["sym"], rel, line), None)]
+    if ps:
+        r = _eval_decl(ps, ctx, depth)
+        return r if r is not None else _unk(f"declaration {e['sym']} not found", rel, line)
+    return _unk(f"unresolved name {ident}", rel, line)
+
+
+def _eval_decl(ps, ctx, depth):
+    """Origins of the declaration `ps` = ('src', rel, name, line); None when not found."""
+    _, drel, name, dline = ps
+    if drel not in ctx.model.ir:
+        return None
+    idx = ctx.index(drel)
+    key = ("decl", drel, name, dline)
+    rec = idx.vars.get((name, dline))
+    if rec is not None:
+        if key in ctx.active:
+            return _unk("cycle", drel, dline)
+        ctx.active.add(key)
+        try:
+            dfn, stmt, path = rec
+            if path:
+                if None in path:
+                    return _unk("destructuring pattern", drel, dline)
+                if stmt.get("init") is None:
+                    return _unk("no initializer", drel, dline)
+                cur = _eval(stmt["init"], drel, dfn, ctx, depth)
+                for prop in path:
+                    cur = _dedupe([x for o, p in cur
+                                   for x in _member_of(o, p, prop, drel, dline, ctx, depth)])
+                return cur
+            out = []
+            if stmt.get("init") is not None:
+                out += _eval(stmt["init"], drel, dfn, ctx, depth)
+            for afn, val in idx.assigns.get((name, dline), []):
+                out += _eval(val, drel, afn, ctx, depth)
+            return _dedupe(out) if out else _unk("no initializer", drel, dline)
+        finally:
+            ctx.active.discard(key)
+    cands = [f for f in idx.params.get(name, []) if f.line <= dline <= (f.end_line or f.line)]
+    if cands:
+        f = max(cands, key=lambda x: x.line)
+        return [(Origin("param", f"{f.id}:{name}", drel, f.line), None)]
+    return None
+
+
+def _from_import(imp, imported, file, line, ctx, depth):
+    if imp.resolved is None:
+        if imp.spec.startswith((".", "/")):
+            return _unk(f"import {imp.spec} not resolved", file, line)
+        return [(Origin("npm", f"npm:{imp.spec}#{imported}", file, line), None)]
+    target = imp.resolved
+    if target not in ctx.model.ir:
+        return _unk(f"{target} not analysed", file, line)
+    if imported == "*":
+        return [(Origin("module", target, file, line), None)]
+    found = _find_export(target, imported, ctx, depth)
+    if found is not None:
+        return found
+    if imported == "default":  # require of the whole module, or an interop default import
+        return [(Origin("module", target, file, line), None)]
+    return _unk(f"export {imported} not found in {target}", file, line)
+
+
+def _member_of(o, payload, prop, rel, line, ctx, depth):
+    if prop is None:
+        return _unk("computed member", rel, line)
+    if o.kind == "npm":
+        spec, _, exp = o.key[4:].rpartition("#")
+        new = prop if exp in ("default", "*") else f"{exp}.{prop}"
+        return [(Origin("npm", f"npm:{spec}#{new}", rel, line), None)]
+    if o.kind == "module":
+        if o.key not in ctx.model.ir:
+            return _unk(f"{o.key} not analysed", rel, line)
+        found = _find_export(o.key, prop, ctx, depth)
+        return found if found is not None else _unk(f"export {prop} not found in {o.key}", rel, line)
+    if o.kind == "obj" and payload is not None:
+        return _obj_member(payload, o.file, prop, rel, line, ctx, depth)
+    if o.kind == "unknown":
+        return [(o, None)]
+    return _unk(f"member {prop} of {o.kind}", rel, line)
+
+
+def _obj_member(obj, orel, prop, rel, line, ctx, depth):
+    out, found = [], False
+    for pr in obj.get("props") or []:
+        if pr.get("spread"):
+            for o, p in _eval(pr["value"], orel, None, ctx, depth):
+                out += _member_of(o, p, prop, rel, line, ctx, depth)
+                found = True
+        elif pr.get("key") == prop and pr.get("computed") is None:
+            out = _eval(pr["value"], orel, None, ctx, depth)  # last definition wins
+            found = True
+    return _dedupe(out) if found else _unk(f"property {prop} not found", rel, line)
+
+
+def _prop_name(e):
+    if e.get("prop") is not None:
+        return e["prop"]
+    c = e.get("computed")
+    if isinstance(c, dict) and c.get("k") == "str":
+        return c.get("v")
+    return None
+
+
+def _eval_member(e, rel, fn, ctx, depth):
+    line = e.get("line", 0)
+    if _is_module_exports(e):
+        return [(Origin("module", rel, rel, line), None)]
+    prop = _prop_name(e)
+    out = []
+    for o, p in _eval(e["obj"], rel, fn, ctx, depth):
+        out += _member_of(o, p, prop, rel, line, ctx, depth)
+    return _dedupe(out)
+
+
+def _returns(fn: FunctionIR):
+    return [s["e"] for s in _stmts(fn.body) if s.get("k") == "return" and s.get("e")]
+
+
+def _eval_call(e, rel, fn, ctx, depth):
+    line = e.get("line", 0)
+    callee = e["callee"]
+    if callee.get("k") == "name" and callee.get("id") == "require" and not callee.get("sym"):
+        args = e.get("args") or []
+        if args and args[0].get("k") == "str":
+            return _eval_require(args[0]["v"], rel, line, ctx, depth)
+    if callee.get("k") == "member" and _prop_name(callee) == "bind":
+        return _eval(callee["obj"], rel, fn, ctx, depth)
+    out = []
+    for o, _ in _eval(callee, rel, fn, ctx, depth):
+        if o.kind == "npm":
+            out.append((Origin("call", o.key, rel, line), None))
+        elif o.kind == "func":
+            out += _call_func(o, rel, line, ctx, depth)
+        elif o.kind == "unknown":
+            out.append((o, None))
+        else:
+            out += _unk(f"call of {o.kind}", rel, line)
+    return _dedupe(out)
+
+
+def _call_func(o, rel, line, ctx, depth):
+    target = ctx.model.ir.get(o.file)
+    f = target.function(o.key) if target else None
+    if f is None:
+        return _unk(f"function {o.key} not found", rel, line)
+    key = ("ret", o.key)
+    if key in ctx.active:
+        return _unk("cycle", rel, line)
+    rets = _returns(f)
+    if not rets:
+        return _unk(f"function {o.key} has no return value", rel, line)
+    ctx.active.add(key)
+    try:
+        out = []
+        for r in rets:
+            out += _eval(r, o.file, f, ctx, depth)
+        return out
+    finally:
+        ctx.active.discard(key)
+
+
+def _eval_require(spec, rel, line, ctx, depth):
+    f = ctx.model.ir[rel]
+    cands = [i for i in f.imports if i.spec == spec]
+    imp = next((i for i in cands if i.line == line), cands[0] if cands else None)
+    if imp is None:
+        return _unk(f"require({spec}) not recorded", rel, line)
+    return _from_import(imp, "default", rel, line, ctx, depth)
+
+
+# -- exports --------------------------------------------------------------------
+
+def _find_export(rel, name, ctx, depth):
+    """Origins of `rel`'s export `name`; None when the file has no such export."""
+    key = ("export", rel, name)
+    if key in ctx.active:
+        return _unk("cycle", rel, 0)
+    if depth > MAX_DEPTH:
+        return _unk("depth limit reached", rel, 0)
+    f = ctx.model.ir[rel]
+    ctx.active.add(key)
+    try:
+        for ex in f.exports:
+            if ex.name != name or not ex.sym:
+                continue
+            ps = _parse_sym(ex.sym)
+            if ps is None:
+                continue
+            if ps[0] == "npm":
+                return [(Origin("npm", ex.sym, rel, ex.line), None)]
+            r = _eval_decl(ps, ctx, depth + 1)
+            return r if r is not None else _unk(f"declaration {ex.sym} not found", rel, ex.line)
+        direct, whole = [], []
+        top = f.function(f.top)
+        for s in _stmts(top.body if top else []):
+            if s.get("k") != "assign" or s.get("op") != "=":
+                continue
+            t = s["target"]
+            if t.get("k") != "member":
+                continue
+            if _is_module_exports(t):
+                whole += _eval(s["value"], rel, top, ctx, depth + 1)
+            elif _is_exports_obj(t["obj"]) and _prop_name(t) == name:
+                direct += _eval(s["value"], rel, top, ctx, depth + 1)
+        if direct:
+            return _dedupe(direct)
+        if whole:
+            if name == "default":
+                return _dedupe(whole)
+            out = []
+            for o, p in whole:
+                out += _member_of(o, p, name, rel, 0, ctx, depth + 1)
+            return _dedupe(out)
+        return None
+    finally:
+        ctx.active.discard(key)
+
+
+# -- public API -----------------------------------------------------------------
+
+def origins(model, file: str, expr: dict, fn: FunctionIR) -> list[Origin]:
+    """All origins `expr` (in `fn` of `file`) may have; cycles and the depth limit
+    yield unknown origins."""
+    if file not in model.ir:
+        return [Origin("unknown", f"{file} not analysed", file, expr.get("line", 0))]
+    return [o for o, _ in _eval(expr, file, fn, _Ctx(model), 0)]
+
+
+def resolve_function(model, file: str, expr: dict, fn: FunctionIR):
+    """(rel, function) when the expression's single origin is a first-party function."""
+    found = origins(model, file, expr, fn)
+    if len(found) != 1 or found[0].kind != "func":
+        return None
+    target = model.ir.get(found[0].file)
+    f = target.function(found[0].key) if target else None
+    return (found[0].file, f) if f else None
