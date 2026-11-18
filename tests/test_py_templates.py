@@ -275,3 +275,56 @@ def test_one_finding_per_template_line(tmp_path):
         "app.py": "from flask import Flask, request, render_template\napp = Flask(__name__)\n"
                   "@app.route('/p')\ndef p():\n    return render_template('p.html', a=request.args['a'], b=request.args['b'])\n"}, "flask")
     assert len([f for f in fs if f.check_id == "PY-XSS-001"]) == 1
+
+
+def test_flask_bare_tainted_returns(tmp_path):
+    fs = run(tmp_path, {"requirements.txt": "flask\n", "app.py":
+        "from flask import Flask, request, jsonify\napp = Flask(__name__)\n"
+        "def build(q):\n    return '<b>' + q\n"
+        "@app.route('/a')\ndef a():\n    return request.args['x']\n"
+        "@app.route('/b')\ndef b():\n    x = request.args['x']\n    return x\n"
+        "@app.route('/c')\ndef c():\n    return build(request.args['q'])\n"
+        "@app.route('/d')\ndef d():\n    return jsonify(request.args)\n"
+        "@app.route('/e')\ndef e():\n    return {'q': request.args['q']}\n"}, "flask")
+    got = sorted((f.line, f.severity) for f in fs if f.check_id == "PY-XSS-003")
+    assert got == [(7, "high"), (11, "high"), (14, "high")]
+
+
+def test_dict_literal_context_resolved_per_key(tmp_path):
+    fs = run(tmp_path, {"requirements.txt": "django\n",
+        "app/templates/t.html": "{{ title|safe }}\n{{ q|safe }}\n",
+        "app/views.py": "from django.shortcuts import render\n"
+                        "def t(request):\n    context = {'title': 'T', 'q': request.GET['q']}\n"
+                        "    return render(request, 't.html', context)\n",
+        "app/urls.py": "from django.urls import path\nfrom . import views\nurlpatterns = [path('t/', views.t)]\n"}, "django")
+    hits = _xss(fs)
+    assert ("PY-XSS-001", "app/templates/t.html", 1, "REVIEW", "medium") in hits
+    assert ("PY-XSS-001", "app/templates/t.html", 2, None, "high") in hits
+
+
+def test_dict_literal_kwargs_per_key(tmp_path):
+    fs = run(tmp_path, {"requirements.txt": "flask\n",
+        "templates/p.html": "{{ title|safe }}\n{{ q|safe }}\n",
+        "app.py": "from flask import Flask, request, render_template\napp = Flask(__name__)\n"
+                  "@app.route('/p')\ndef p():\n    c = {'title': 'T', 'q': request.args['q']}\n"
+                  "    return render_template('p.html', **c)\n"}, "flask")
+    hits = _xss(fs)
+    assert ("PY-XSS-001", "templates/p.html", 1, "REVIEW", "medium") in hits
+    assert ("PY-XSS-001", "templates/p.html", 2, None, "high") in hits
+
+
+def test_escape_after_safe_is_clean():
+    assert not scan_text("{{ x|safe|e }}").safe_vars
+
+
+def test_request_user_is_review_not_high(tmp_path):
+    fs = run(tmp_path, {"requirements.txt": "flask\n",
+        "templates/r.html": "{{ request.user.username|safe }}\n{{ request.GET.q|safe }}\n",
+        "app.py": "from flask import Flask\napp = Flask(__name__)\n"}, "flask")
+    hits = _xss(fs)
+    assert ("PY-XSS-001", "templates/r.html", 1, "REVIEW", "medium") in hits
+    assert ("PY-XSS-001", "templates/r.html", 2, None, "high") in hits
+
+
+def test_roots_ignore_called_names_and_kwarg_names():
+    assert list(scan_text("{{ f(a=b)|safe }}").safe_vars) == ["b"]

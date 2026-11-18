@@ -1249,8 +1249,38 @@ class _Solver:
         elif (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
               and expr.func.id in ("locals", "vars") and not expr.args):
             add("*", frozenset().union(*self.env.values()) if self.env else NO_TAINT)
+        elif isinstance(expr, ast.Name) and self._dict_literal(expr.id) is not None:
+            self._ctx_into(self._dict_literal(expr.id), add)
         else:
             add("*", self.ev(expr))
+
+    def _dict_literal(self, name: str):
+        """The dict literal a local name is bound to exactly once and never mutated, else None."""
+        fn = self.fn
+        if fn is None:
+            return None
+        if name in self._all_params(fn):
+            return None
+        value = None
+        stores = 0
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)):
+                stores += 1
+            elif isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets):
+                value = n.value
+            elif isinstance(n, ast.Subscript) and isinstance(n.ctx, (ast.Store, ast.Del)) \
+                    and isinstance(n.value, ast.Name) and n.value.id == name:
+                return None
+            elif (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUTATORS
+                  and isinstance(n.func.value, ast.Name) and n.func.value.id == name):
+                return None
+            elif isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
+                return None
+        if stores != 1:
+            return None
+        ok = isinstance(value, ast.Dict) or (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                                             and value.func.id == "dict")
+        return value if ok else None
 
     def _check_render(self, node, spec) -> None:
         """Record per-variable taint at a render call (literal template name only)."""
@@ -1268,8 +1298,10 @@ class _Solver:
 
         if spec.kw_vars:
             for kw in node.keywords:
-                if kw.arg != spec.name_kw:
-                    add(kw.arg or "*", self.ev(kw.value))
+                if kw.arg is None:
+                    self._ctx_into(kw.value, add)
+                elif kw.arg != spec.name_kw:
+                    add(kw.arg, self.ev(kw.value))
         expr = T.render_context_expr(node, spec)
         if expr is not None:
             self._ctx_into(expr, add)
@@ -1373,26 +1405,29 @@ class _Solver:
     def _st_Return(self, st):
         t = self.ev(st.value)
         self._ret(t)
-        if self.collecting and st.value is not None:
+        if self.collecting and st.value is not None and not self.ret_stack:
             expr = st.value.elts[0] if isinstance(st.value, ast.Tuple) and st.value.elts else st.value
-            if self._built_string(expr):
+            if self._html_return(expr):
                 eff = effective_labels(self.ev(expr), "html")
                 if eff:
                     self.ret_strs.append((expr, eff))
 
-    def _built_string(self, expr) -> bool:
-        """An f-string / %-format / + / .format() string, directly or through a local name."""
-        if T._built_message(expr):
-            return True
-        if isinstance(expr, ast.Name) and self.fn is not None:
-            for n in ast.walk(self.fn):
-                if isinstance(n, ast.Assign) and T._built_message(n.value):
-                    if any(isinstance(t, ast.Name) and t.id == expr.id for t in n.targets):
-                        return True
-                elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name) and n.target.id == expr.id:
-                    if isinstance(n.op, ast.Add) and not T._all_const(n.value):
-                        return True
-        return False
+    _NON_HTML_CALLS = frozenset({"jsonify", "redirect", "send_file", "send_from_directory", "make_response",
+                                 "Response", "HttpResponse", "render_template", "render_template_string",
+                                 "abort", "stream_with_context"})
+
+    def _html_return(self, expr) -> bool:
+        """Could the returned value be rendered as HTML by a Flask view? Dicts, lists, numbers,
+        jsonify, redirects, files, explicit responses and template results are not."""
+        if isinstance(expr, (ast.Dict, ast.List, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp, ast.Constant)):
+            return False
+        if isinstance(expr, ast.Call):
+            last = (_dotted(expr.func) or "").rsplit(".", 1)[-1]
+            if not last and isinstance(expr.func, ast.Attribute):
+                last = expr.func.attr
+            if last in self._NON_HTML_CALLS:
+                return False
+        return True
 
     def _st_Raise(self, st):
         self.ev(st.exc)

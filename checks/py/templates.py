@@ -205,7 +205,10 @@ class TemplateScan:
 _TOKEN = re.compile(r"\{\{.*?\}\}|\{%.*?%\}|\{#.*?#\}", re.S)
 _STRING = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'")
 _FILTER = re.compile(r"\|\s*([A-Za-z_]\w*)")
-_IDENT = re.compile(r"(?<![\w.])[A-Za-z_]\w*")
+# a name not preceded by `.`, not called (`f(`), not a keyword argument name (`a=`)
+_IDENT = re.compile(r"(?<![\w.])[A-Za-z_]\w*(?!\w)(?!\s*\()(?!\s*=(?!=))")
+_REQ_DATA = re.compile(r"\brequest\s*(?:\.\s*(?:GET|POST|args|form|values|json|cookies|headers|path|query_params|"
+                       r"data|files|get_json)\b|\[)")
 _INCLUDE = re.compile(r"^\{%-?\s*(?:include|extends)\s+[\"']([^\"']+)[\"']")
 _AUTOESCAPE = re.compile(r"^\{%-?\s*autoescape\s+(\w+)")
 _END_AUTOESCAPE = re.compile(r"^\{%-?\s*endautoescape\b")
@@ -279,14 +282,15 @@ def scan_text(text: str) -> TemplateScan:
             continue
         expr = tok[2:-2].strip("-+ \t\r\n")
         roots = _roots(expr)
+        if "request" in roots and _REQ_DATA.search(_STRING.sub("''", expr)):
+            roots = ["request#data" if r == "request" else r for r in roots]  # request data, not request.user
         if not roots:
             continue
         filters = _filters(expr)
         line = _line_of(text, s)
         escaped = any(f in _ESCAPE_FILTERS for f in filters)
         if "safe" in filters:
-            escaped = any(f in _ESCAPE_FILTERS for f in filters[:filters.index("safe")])
-            unsafe = not escaped
+            unsafe = not escaped  # an escape filter before or after |safe escapes it
         else:
             unsafe = bool(stack and stack[-1]) and not escaped
         if unsafe:
@@ -402,6 +406,8 @@ def link_templates(project: PyProject, items: list, fallback: bool) -> list:
                 rel = rel_path(project, tp)
                 for kind, table in (("safe", scan.safe_vars), ("attr", scan.attr_vars)):
                     for var, lines in table.items():
+                        if var in ("request", "request#data"):
+                            continue  # the request object is not context data; request#data is a source on its own
                         src = taint_source(hit.ctx.get(var, NO_TAINT) | star)
                         if src is None:
                             continue
@@ -414,8 +420,8 @@ def link_templates(project: PyProject, items: list, fallback: bool) -> list:
             for kind, table in (("safe", scan.safe_vars), ("attr", scan.attr_vars)):
                 for var, lines in table.items():
                     for line in lines:
-                        if var == "request":
-                            _offer(uses, TemplateUse(rel, line, var, kind, "request", False))
+                        if var == "request#data":
+                            _offer(uses, TemplateUse(rel, line, "request", kind, "request", False))
                         elif kind == "safe":
                             _offer(uses, TemplateUse(rel, line, var, kind, None, True))
     return list(uses.values())
