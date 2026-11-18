@@ -39,8 +39,8 @@ project-level findings when nothing else does.
   virtualenv (a `pyvenv.cfg` or a `lib/site-packages` inside); otherwise they
   are ordinary application code. Skipped directories that contain `.py` files
   are listed (count and first 10) in one note.
-- **Not yet**: taint tracing and the remaining rule families arrive in later
-  plans.
+- **Taint and templates**: dangerous-sink tracing (SQL, commands, paths, SSRF
+  and more) and template XSS are described under Taint and Templates below.
 
 ## Detection
 
@@ -133,6 +133,150 @@ ever treating it as a route.
   `settings.py`.
 - **extra_param_names**: `request.GET/POST/data.get(...)` via `core/bodyscan.py`.
 
+## Taint
+
+Implemented in `checks/py/taint.py` (per-function solver), `summaries.py`
+(cross-function summaries), `entry.py` (what is tainted on entry) and
+`rules_taint.py` (findings). The solver is flow-sensitive for plain-name
+assignment, merges branches by union and iterates loops to a fixpoint.
+
+**Sources** (a label has a kind: `request`, `event`, `upstream`, `unknown`):
+
+| Framework | Tainted on entry |
+|---|---|
+| Flask | `flask.request` and its attributes (`args`, `form`, `json`, `cookies`, `headers`, `files`, ...); path parameters, except converters that cannot carry text (`int`, `float`, `uuid`) |
+| FastAPI | handler parameters that are not framework objects or `Depends`, plus the `Request` object; each dependency function in `Depends(...)` (also in a route's or router's `dependencies=[...]`) is analyzed with its own parameters seeded, and what it returns is tainted at the handler |
+| Django | URL kwargs (except safe converters), `request.GET/POST/body/FILES/COOKIES/META/headers/data/query_params/...`; class-based views also taint `self.kwargs` and `self.args` |
+| Generic | every parameter of a function with no framework route |
+| Lambda | the handler's first parameter (`event`); `context` is not tainted |
+| Upstream | `requests`/`httpx`/`urllib.request`/`aiohttp` responses (`.json()`, `.text`, `.content`, `.read()`), kind `upstream` |
+
+**Propagation.** Taint flows through assignments, containers, f-strings, `%`,
+`+` and `.format`, loops, `with`, comprehensions, `self` attributes and
+resolved calls. Each function gets a summary (which parameters reach the
+return value, which sinks a parameter reaches, which parameters are mutated in
+place, which `self` attributes are stored); the caller applies it and reports
+the callee's sink at the callee's own line. Helpers in other project modules
+are followed, and recursive call cycles are solved together to a fixpoint.
+Imports resolve across the project, including a Lambda package's bare sibling
+imports and sibling-directory scripts. Stdlib and builtin module names never
+resolve to a project file. A project module that shadows a stdlib or library
+name (a local `requests.py`, say) does not hide the library sink: a call is
+still matched by its qualified library name.
+
+**Sanitizers.** `int`, `float`, `bool`, `uuid.UUID`, `decimal.Decimal` and
+`datetime.*` clear taint. Kind sanitizers only clean the matching sink kind:
+`shlex.quote` (cmd), `secure_filename`/`os.path.basename`/`safe_join`/
+`send_from_directory` (path), `url_has_allowed_host_and_scheme` (redirect),
+`escape`/`format_html`/`bleach.clean` (html), `escape_filter_chars` (ldap). A
+branch that skips the sanitizer still reports, because sanitizing marks the
+value clean for that kind rather than erasing it. A project function that
+sanitizes on every return path is itself a sanitizer. Guard-style sanitizers
+are deliberately narrow: only a redirect check (`if
+url_has_allowed_host_and_scheme(u): ...`, negated, or with an early exit) and
+path containment (`startswith`/`is_relative_to`/`os.path.commonpath` against an
+untainted base, on a name bound only by `realpath`/`abspath`/`resolve()`).
+
+**Sinks.**
+
+| Rule | Kind | Examples |
+|---|---|---|
+| SQLI-001 | sql | `cursor.execute/executemany/executescript`, `.raw()`, `.extra(where=...)`, `RawSQL`, `sqlalchemy.text`; bound parameters (the second argument) are not a sink |
+| SORT-001 | sql_order | `.order_by(...)`, `.extra(order_by=...)` |
+| CMD-001 | cmd | `os.system/popen/exec*/spawn*`; `subprocess.*` with a shell, a non-literal program, or a launcher / argument-injection program (`git`, `tar`, `sh`, ...) |
+| PY-INJ-001 | code | `eval`, `exec`, `compile`, `importlib.import_module`, `__import__` |
+| PY-SSTI-001 | ssti | `render_template_string`, `jinja2.Template`, `*.from_string` |
+| PATH-001 | path | `open`, `os.remove/rename/...`, `shutil.*`, `send_file`, `FileResponse`, `extract/extractall`, pathlib I/O methods, `zipfile.ZipFile`, `tarfile.open` |
+| REDIRECT-001 | redirect | `redirect`, `HttpResponseRedirect`, `RedirectResponse` |
+| SSRF-001 | ssrf | `requests`/`httpx`/`urllib`/`aiohttp` calls, `boto3.client(endpoint_url=...)` |
+| DESER-001 | deser | `pickle`, `marshal`, `dill`, `shelve`, `yaml.load` without a safe loader, `yaml.unsafe_load`, `numpy.load(allow_pickle=True)`, `torch.load` without `weights_only` |
+| XML-001 | xml | stdlib and `lxml` parsers (not when `defusedxml` is imported, except for `lxml`) |
+| PY-XSS-001 | html | `Markup`, `mark_safe`, `SafeString` (and template output, see Templates) |
+| PY-XSS-003 | html | a built string returned from a Flask view, or passed to `HTMLResponse`/`make_response`/`HttpResponse` (not when the content type is not HTML) |
+| PY-INJ-002 | nosql | pymongo/motor and collection-like receivers: `find`, `update_*`, `delete_*`, `aggregate` |
+| PY-INJ-003 | ldap | `search_s`, `search_ext`, ... |
+| PY-INJ-004 | xpath | `.xpath(...)` |
+| PY-LOG-001 | log | a built (f-string, `%`, `+`, `.format`) log message |
+| PY-RES-004 | redos | `re.compile/match/search/...` with a tainted pattern |
+| PY-CONSUME-001 | any | upstream-only data reaching one of the sinks above |
+
+**Findings.** One finding per (rule, file, sink line). Request or event taint
+gives the rule's own severity (high for SQL, command, code, path, SSRF,
+deserialization, XML, SSTI, XSS and the injection rules; medium for the rest).
+The routes that reach a sink are listed at the end of the description
+("Reached from: ..."), the finding is attached to the first API-surface route,
+and `api_surface` is copied from it. PY-CONSUME-001 is high for sql, cmd, code,
+deser, ssti and path sinks and medium otherwise; it is dropped when the same
+sink also has a request or event finding, which then notes the upstream reach.
+
+**REVIEW fallback.** A sink the engine cannot prove constant is never silently
+clean. A sink with a non-constant argument but no traced source, a sink reached
+only by values from code the engine could not analyze (label kind `unknown`),
+and a method call on an unresolved receiver with an HTTP-verb name are reported
+at `REVIEW` with severity lowered one step. A function that fails to analyze
+falls back to a by-name sink scan (REVIEW). Noise-prone rows (`redos`, `html`,
+receiver-style path rows) are reported only when tainted.
+
+**Budget.** Summaries are computed lazily and memoized. Two environment
+variables bound the work: `APPSEC_PY_TAINT_SECONDS` (default 120) and
+`APPSEC_PY_TAINT_MAX_FUNCTIONS` (default 20000). Past either, remaining
+functions are treated as unresolved (taint passes through, sinks are reported
+as REVIEW) and one note on the result says the analysis was cut off. A second
+note appears when a recursive cycle did not converge.
+
+**Multiple frameworks.** Flask, FastAPI and generic results can all analyze one
+project; `merge.py` keeps one finding per (rule, file, line), preferring a
+confirmed finding over a REVIEW one and a route-attached finding over a
+route-less one, and unions the "Reached from" lists.
+
+**Known limits.**
+
+- Attributes on arbitrary objects are not tracked; only `self` attributes are.
+- Data round-tripped through a store (database, cache, session, file, queue) is
+  not followed.
+- Dynamic dispatch (`getattr`, registries, callbacks kept in dicts) is not
+  resolved; the call is treated as unresolved (taint flows through, sinks are
+  still matched by name).
+- Decorators that change a function's arguments or return value are not
+  modeled.
+- Mutation through aliases (`b = a; b.append(x)`) is not followed to `a`.
+- Guard sanitizers exist only for redirect and path containment; other
+  validation (regex checks, allowlist `in` tests, length checks) does not clean
+  taint.
+- A custom query builder that concatenates is seen only at its `execute`.
+
+## Templates
+
+Implemented in `checks/py/templates.py`. Jinja2 and Django templates (`.html`,
+`.htm`, `.jinja`, `.jinja2`, `.j2`, `.djhtml`) are scanned as text, with no
+template engine imported. Template roots are every `templates/` directory plus
+literal `template_folder=`, `Jinja2Templates(directory=)`, `FileSystemLoader(...)`
+and Django `TEMPLATES[...]["DIRS"]` entries.
+
+The scan records, per variable and line, expressions rendered unescaped
+(`|safe`, unless an escape filter precedes it; everything inside
+`{% autoescape off %}`) and expressions in attribute or script contexts
+(`href=`, `src=`, `action=`, `on*=` values, `<script>` blocks, unless a JSON,
+number or URL-encoding filter is applied). `{% include %}` and `{% extends %}`
+are followed from the rendered template.
+
+A render call (`render_template`, `render`, `TemplateResponse`,
+`render_to_string`, `get_template(...).render(...)`) with a literal template
+name reports the taint of each context variable. A tainted variable that
+reaches an unescaped or attribute line gives **PY-XSS-001** (high) on the
+template line, attached to the route that renders it. A `|safe` variable no
+render call passes tainted is a REVIEW finding; attribute-context variables are
+reported only when tainted. A template variable named `request` is itself a
+request source.
+
+**PY-XSS-002** (medium) is a code-level scan: a Jinja2 `Environment` or
+`Jinja2Templates` with autoescape provably off (absent for `Environment`, or a
+falsy constant).
+
+Not modeled: `{% raw %}`, `{% set %}` re-binding, loop variables. A render call
+whose template name is not a literal is not linked, so only the REVIEW
+fallback applies to that template.
+
 ## AWS Lambda (`aws_lambda`)
 
 Detected from source, not the manifest: any `.py` with a
@@ -147,9 +291,14 @@ API Gateway / function-URL config. LMB findings show up in the Findings tab,
 correlated onto their handler's card, and count toward the OWASP ISR
 coverage table in the Infrastructure tab.
 
-Taint: names derived from `event` are followed through assignments, loops,
-`with`, f-strings, and into helper functions in the **same module** (the
-helper's parameter becomes tainted). Sinks:
+Taint: the LMB taint rules run on the shared Python engine (see Taint above)
+with `event` as the source. Data is followed through assignments, loops,
+`with`, f-strings, `self` attributes and into helper functions in **other
+modules** of the same deployment package (a Lambda package is rooted at the
+handler's directory, so `from db import q` resolves to the sibling file). The
+sink rows are shared with the web rules and mapped to LMB ids. A sink with a
+non-literal but untainted argument is REVIEW. When a web route and a Lambda
+path reach the same line, the web finding wins. Sinks:
 
 | id | what |
 |---|---|
@@ -178,8 +327,8 @@ permission to `*`, API Gateway). That context is appended to every finding
 in the file, and LMB-019 is high when an admin-level role meets a
 high-severity code finding or a public trigger.
 
-Not followed: attributes on objects, data from other modules / layers,
-values round-tripped through S3/DynamoDB. The Terraform side of the same
+Not followed: attributes on arbitrary objects beyond `self`, code in Lambda
+layers outside the repo, values round-tripped through S3/DynamoDB. The Terraform side of the same
 function (runtime, env vars, function URL auth, invoke permissions) is
 checked by `infra/terraform` (TF-LMB-xxx).
 
@@ -188,15 +337,14 @@ checked by `infra/terraform` (TF-LMB-xxx).
 - **No ownership-check tracing anywhere** (true for every language here) --
   IDOR-001 only flags an id-like param exists, never whether the handler/
   view actually checks the caller owns the referenced object.
-- **Flask/FastAPI**: no CSRF check, no SQL-injection check, no command/path/
-  SSRF injection checks -- none of the dangerous-sink checks built for
-  Spring this session exist yet for Python. If a Flask/FastAPI/Django app
-  uses raw SQL (`cursor.execute(f"... {var}")`, string-built ORM `.raw()`/
-  `.extra()` calls), that's unchecked in parsed files (unparsed files get a
-  `REVIEW` pattern check) -- trace it by hand.
-- **Django-specific**: no CSRF check (`@csrf_protect`/`csrf_exempt`
-  presence), no check for `.raw()`/`.extra()` unsanitized SQL. Where a route
-  shows `methods_unknown`, verify the view's HTTP-method handling yourself.
+- **Flask/FastAPI/Django**: no CSRF check (`@csrf_protect`/`csrf_exempt`
+  presence). Injection sinks are traced (see Taint) within the limits listed
+  there: data stored and read back, dynamic dispatch and state on other
+  objects are not followed, so a REVIEW finding or an absent one still needs a
+  look at how the value is produced. Unparsed files get only the `REVIEW`
+  pattern check.
+- Where a Django route shows `methods_unknown`, verify the view's HTTP-method
+  handling yourself.
 - **No framework-version detection** (CONFIG-003 equivalent) for any of the
   three -- an outdated Flask/FastAPI/Django pinned in `requirements.txt` is
   not flagged; check manually.

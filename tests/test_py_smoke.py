@@ -18,7 +18,7 @@ def test_flask_fastapi_django_results_with_auth_state():
         for route in results[name].routes:
             assert route.meta.get("auth_state") in ("protected", "unprotected", "unknown"), (name, route.path)
     states = {r.path: r.meta["auth_state"] for r in results["flask"].routes}
-    assert states == {"/account": "protected", "/health": "unprotected"}
+    assert states == {"/account": "protected", "/health": "unprotected", "/search": "unprotected"}
     fastapi = {r.path: r.meta["auth_state"] for r in results["fastapi"].routes}
     assert fastapi == {"/api/profile": "protected"}
     assert any(r.path == "items/list/" for r in results["django"].routes)
@@ -26,7 +26,15 @@ def test_flask_fastapi_django_results_with_auth_state():
 
 def test_one_sqli_review_from_python2_file():
     sqli = [(f.file, f.confidence) for r in _results().values() for f in r.findings if f.check_id == "SQLI-001"]
-    assert sqli == [("legacy.py", "REVIEW")]
+    assert [x for x in sqli if x[0] == "legacy.py"] == [("legacy.py", "REVIEW")]
+
+
+def test_tainted_sql_reaches_sink_from_flask_route():
+    found = [f for r in _results().values() for f in r.findings
+             if f.check_id == "SQLI-001" and f.file == "flask_app.py"]
+    assert len(found) == 1
+    assert found[0].severity == "high" and found[0].confidence != "REVIEW"
+    assert found[0].route is not None and found[0].route.path == "/search"
 
 
 def test_one_unparsed_note():

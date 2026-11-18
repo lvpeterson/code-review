@@ -1,6 +1,8 @@
 from functools import wraps
 
-from flask import Flask, abort, session
+import sqlite3
+
+from flask import Flask, abort, request, session
 
 app = Flask(__name__)
 
@@ -23,3 +25,11 @@ def account():
 @app.route("/health")
 def health():
     return "ok"
+
+
+@app.route("/search")
+def search():
+    term = request.args.get("q", "")
+    conn = sqlite3.connect("app.db")
+    rows = conn.execute("SELECT id FROM items WHERE name = '" + term + "'").fetchall()
+    return str(len(rows))
