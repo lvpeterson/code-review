@@ -105,7 +105,7 @@ def test_match_all_regex_origin_flagged(tmp_path, js_mode):
 
 
 def test_specific_regex_and_star_array_element_not_flagged(tmp_path, js_mode):
-    assert not _run(tmp_path, {"a.js": _EX + "app.use(cors({ origin: /^https:\/\/a\.example$/ }));\n"
+    assert not _run(tmp_path, {"a.js": _EX + "app.use(cors({ origin: /^https:\\/\\/a\\.example$/ }));\n"
                                "app.use(cors({ origin: ['*'] }));\n"})
 
 
