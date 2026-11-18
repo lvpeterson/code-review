@@ -373,8 +373,10 @@ class SummaryCache:
                 k = (lab.origin, id(h.node), h.spec)
                 prev = sinks.get(k)
                 if prev is None:
+                    ctx = ({v: frozenset({lab}) for v, t in h.ctx.items() if lab in t}
+                           if h.ctx is not None else None)
                     sinks[k] = ParamSink(lab.origin, SinkHit(h.spec, h.node, h.module, h.func,
-                                                             frozenset({lab}), h.constant))
+                                                             frozenset({lab}), h.constant, ctx, h.names))
                 else:
                     prev.hit.constant = prev.hit.constant and h.constant
 

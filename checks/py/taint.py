@@ -57,6 +57,10 @@ class SinkHit:
     func: str
     labels: frozenset
     constant: bool
+    # Render hits only (spec.kind == "render"): template variable -> taint ("*" = every variable
+    # the call may pass, e.g. a non-literal context) and the literal template names.
+    ctx: Optional[dict] = None
+    names: tuple = ()
 
 
 @dataclass
@@ -66,6 +70,7 @@ class FunctionResult:
     self_stores: dict = field(default_factory=dict)
     unresolved_calls: int = 0
     mutated: dict = field(default_factory=dict)  # name -> taint added in place (not by rebinding)
+    ret_strs: list = field(default_factory=list)  # (expr, labels): a built string returned from the function
 
 
 # --- sanitized labels --------------------------------------------------------
@@ -653,6 +658,7 @@ class _Solver:
         self.nested_ret: dict = {}
         self.collecting = False
         self.hit_map: dict = {}
+        self.ret_strs: list = []
         self.unresolved_nodes: set = set()
         self.mut_taint: dict = {}
         self.self_names = _self_names(sym)
@@ -965,6 +971,10 @@ class _Solver:
 
         callee = resolve_call(self.project, self.sym, node)
         if callee is None:
+            rspec = T.match_render(q, node)
+            if rspec is not None:
+                self._check_render(node, rspec)
+                return mark_sanitized(spread, "html")  # the template engine escapes (|safe is checked on the template)
             if T.is_type_sanitizer(q):
                 return NO_TAINT
             kinds = _SANITIZER_KINDS.get(q)
@@ -1132,17 +1142,21 @@ class _Solver:
 
         if self.collecting:
             for ps in summary.param_sinks:
-                eff = effective_labels(taint_for(ps.param), ps.hit.spec.kind)
+                h = ps.hit
+                eff = effective_labels(taint_for(ps.param), "html" if h.spec.kind == "render" else h.spec.kind)
                 if not eff:
                     continue
-                h = ps.hit
                 key = (id(node), id(h.node), h.spec)
                 prev = self.hit_map.get(key)
+                ctx = {v: eff for v in h.ctx} if h.ctx is not None else None
                 if prev is None:
-                    self.hit_map[key] = SinkHit(h.spec, h.node, h.module, h.func, eff, h.constant)
+                    self.hit_map[key] = SinkHit(h.spec, h.node, h.module, h.func, eff, h.constant, ctx, h.names)
                 else:
                     prev.labels = prev.labels | eff
                     prev.constant = prev.constant and h.constant
+                    if ctx is not None and prev.ctx is not None:
+                        for v, t in ctx.items():
+                            prev.ctx[v] = prev.ctx.get(v, NO_TAINT) | t
 
         for src, dsts in summary.param_to_param.items():
             t = taint_for(src)
@@ -1218,6 +1232,59 @@ class _Solver:
                     if k == sel or k is None:
                         take(kn.value, t)
         return out
+
+    def _ctx_into(self, expr, add) -> None:
+        """Per-variable taint of a render context expression."""
+        if isinstance(expr, ast.Dict):
+            for k, v in zip(expr.keys, expr.values):
+                if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                    add(k.value, self.ev(v))
+                else:  # `**other` or a computed key
+                    add("*", self.ev(v))
+        elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "dict":
+            for a in expr.args:
+                self._ctx_into(a, add)
+            for kw in expr.keywords:
+                add(kw.arg or "*", self.ev(kw.value))
+        elif (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
+              and expr.func.id in ("locals", "vars") and not expr.args):
+            add("*", frozenset().union(*self.env.values()) if self.env else NO_TAINT)
+        else:
+            add("*", self.ev(expr))
+
+    def _check_render(self, node, spec) -> None:
+        """Record per-variable taint at a render call (literal template name only)."""
+        if not self.collecting:
+            return
+        names = T.render_template_names(node, spec)
+        if not names:
+            return  # non-literal template name: the call is not linked to a template
+        ctx: dict = {}
+
+        def add(var: str, t: frozenset) -> None:
+            t = effective_labels(t, "html")
+            if t:
+                ctx[var] = ctx.get(var, NO_TAINT) | t
+
+        if spec.kw_vars:
+            for kw in node.keywords:
+                if kw.arg != spec.name_kw:
+                    add(kw.arg or "*", self.ev(kw.value))
+        expr = T.render_context_expr(node, spec)
+        if expr is not None:
+            self._ctx_into(expr, add)
+        if not ctx:
+            return
+        labels = frozenset().union(*ctx.values())
+        key = (id(node), T.RENDER_SINK)
+        prev = self.hit_map.get(key)
+        if prev is None:
+            self.hit_map[key] = SinkHit(T.RENDER_SINK, node, self.sym.module, self.sym.qualname, labels, False,
+                                        ctx, names)
+        else:
+            prev.labels = prev.labels | labels
+            for v, t in ctx.items():
+                prev.ctx[v] = prev.ctx.get(v, NO_TAINT) | t
 
     def _check_sinks(self, node, q, pos, kws, recv=NO_TAINT) -> None:
         if not self.collecting:
@@ -1304,7 +1371,28 @@ class _Solver:
         self.ev(st.value)
 
     def _st_Return(self, st):
-        self._ret(self.ev(st.value))
+        t = self.ev(st.value)
+        self._ret(t)
+        if self.collecting and st.value is not None:
+            expr = st.value.elts[0] if isinstance(st.value, ast.Tuple) and st.value.elts else st.value
+            if self._built_string(expr):
+                eff = effective_labels(self.ev(expr), "html")
+                if eff:
+                    self.ret_strs.append((expr, eff))
+
+    def _built_string(self, expr) -> bool:
+        """An f-string / %-format / + / .format() string, directly or through a local name."""
+        if T._built_message(expr):
+            return True
+        if isinstance(expr, ast.Name) and self.fn is not None:
+            for n in ast.walk(self.fn):
+                if isinstance(n, ast.Assign) and T._built_message(n.value):
+                    if any(isinstance(t, ast.Name) and t.id == expr.id for t in n.targets):
+                        return True
+                elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name) and n.target.id == expr.id:
+                    if isinstance(n.op, ast.Add) and not T._all_const(n.value):
+                        return True
+        return False
 
     def _st_Raise(self, st):
         self.ev(st.exc)
@@ -1569,7 +1657,7 @@ class _Solver:
         self.env = dict(self.seed_env)
         self.run_once()
         return FunctionResult(list(self.hit_map.values()), self.returns, dict(self.self_stores),
-                              len(self.unresolved_nodes), dict(self.mut_taint))
+                              len(self.unresolved_nodes), dict(self.mut_taint), self.ret_strs)
 
 
 def analyze_function(project: PyProject, sym: Symbol, seeds: dict,

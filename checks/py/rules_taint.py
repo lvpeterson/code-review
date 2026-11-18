@@ -21,15 +21,16 @@ import copy
 from typing import Optional
 
 from checks.py import taint_tables as T
+from checks.py import templates as TPL
 from checks.py.callgraph import call_name
 from checks.py.entry import _defs, entries_for_route, entry_self_taint
 from checks.py.project import PyProject, Symbol
 from checks.py.summaries import get_summaries
-from checks.py.taint import Label, SinkHit, analyze_function, unsanitize
+from checks.py.taint import FunctionResult, Label, SinkHit, analyze_function, unsanitize
 from core.models import Finding, Route
 
 _HIGH = frozenset({"SQLI-001", "CMD-001", "PY-INJ-001", "PY-INJ-002", "PY-INJ-003", "PY-INJ-004",
-                   "PY-SSTI-001", "DESER-001", "SSRF-001", "PATH-001", "XML-001"})
+                   "PY-SSTI-001", "DESER-001", "SSRF-001", "PATH-001", "XML-001", "PY-XSS-001", "PY-XSS-003"})
 _CONSUME_HIGH = frozenset({"sql", "cmd", "code", "deser", "ssti", "path"})
 _LOWER = {"high": "medium", "medium": "low", "low": "info", "info": "info"}
 MAX_CALLERS = 10
@@ -52,6 +53,8 @@ _KIND = {
     "nosql": ("NoSQL query", "Reject operator objects (keys starting with '$') and cast values to expected types."),
     "ldap": ("LDAP filter", "Escape values with ldap.filter.escape_filter_chars."),
     "xpath": ("XPath expression", "Use XPath variables instead of string building."),
+    "html": ("HTML output", "Escape the value (markupsafe.escape / django.utils.html.format_html) or render it "
+                            "through an autoescaping template; never mark user data safe."),
     "log": ("log message", "Pass user data as lazy logging arguments (logger.info('x %s', value))."),
     "redos": ("regular expression", "Do not compile user patterns; escape with re.escape or use a safe engine."),
 }
@@ -69,7 +72,9 @@ def _base_severity(rule: str, kind: str) -> str:
     return "high" if rule in _HIGH else "medium"
 
 
-def _sink_name(node: ast.Call) -> str:
+def _sink_name(node) -> str:
+    if not isinstance(node, ast.Call):
+        return "the returned string"
     try:
         return ast.unparse(node.func)[:60]
     except Exception:
@@ -83,8 +88,8 @@ def _kinds(hit: SinkHit) -> set:
 def _classify(hit: SinkHit) -> Optional[tuple]:
     """(rule, review, source kind or None) for one hit, None when it is not reportable."""
     spec = hit.spec
-    if spec.lambda_only:
-        return None
+    if spec.lambda_only or spec.kind == "render":
+        return None  # render hits are linked to templates, not reported as sinks
     kinds = _kinds(hit)
     if kinds & {"request", "event"}:
         return spec.rule, spec.review_only, ("request" if "request" in kinds else "event")
@@ -92,7 +97,7 @@ def _classify(hit: SinkHit) -> Optional[tuple]:
         return T.UPSTREAM_RULE, spec.review_only, "upstream"
     if "unknown" in kinds:
         return spec.rule, True, "unknown"
-    if hit.constant or spec.review_only or spec.kind == "redos" or "recv" in spec.args:
+    if hit.constant or spec.review_only or spec.kind in ("redos", "html") or "recv" in spec.args:
         return None  # untainted: review-only rows and regex compiles are too noisy to list
     return spec.rule, True, None
 
@@ -230,6 +235,9 @@ def _rel(project: PyProject, module: str) -> str:
     return m.pf.rel if m is not None else module
 
 
+_RET_SPEC = T.SinkSpec(T.XSS_RESPONSE_RULE, "html", ("*",))
+
+
 def _fallback_hits(project: PyProject, fn: Symbol) -> list:
     """By-name sink scan for a function the solver could not analyze: every matching
     call is reported as an unknown-taint hit (REVIEW)."""
@@ -247,13 +255,55 @@ def _fallback_hits(project: PyProject, fn: Symbol) -> list:
 
 
 def _analyze(project: PyProject, fn: Symbol, seeds: dict, self_taint: Optional[dict],
-             request_params: frozenset) -> list:
+             request_params: frozenset) -> FunctionResult:
     cache = get_summaries(project)
     try:
-        return analyze_function(project, fn, seeds, cache.summary, self_taint, request_params).hits
+        return analyze_function(project, fn, seeds, cache.summary, self_taint, request_params)
     except Exception:
         cache.failed.append(fn)
-        return _fallback_hits(project, fn)
+        return FunctionResult(hits=_fallback_hits(project, fn))
+
+
+def _ret_hits(fn: Symbol, res: FunctionResult) -> list:
+    """A built string returned from a Flask view is rendered as HTML (PY-XSS-003)."""
+    return [SinkHit(_RET_SPEC, expr, fn.module, fn.qualname, labels, False) for expr, labels in res.ret_strs]
+
+
+def _template_findings(project: PyProject, renders: list, fallback: bool) -> list:
+    out: list = []
+    for u in TPL.link_templates(project, renders, fallback):
+        routes = dedupe_routes(u.routes)
+        route = pick_route(routes)
+        review = u.review
+        where = ("an HTML attribute or script block" if u.kind == "attr" else
+                 "a |safe filter or an autoescape-off block")
+        if u.source is None:
+            title = f"Review: template renders {u.var} unescaped"
+            base = (f"The template renders '{u.var}' through {where}. No render call in the project was traced "
+                    "passing it tainted data, but it is not provably constant; check where the value comes from. "
+                    "Escape it or remove |safe.")
+        else:
+            src = _SOURCE[u.source]
+            title = f"Template XSS: {src} reaches {u.var} in {where}"
+            base = (f"{src[:1].upper() + src[1:]} reaches the template variable '{u.var}', which is rendered "
+                    f"through {where}, so HTML or script in it is not escaped. Remove |safe / the autoescape-off "
+                    "block, or escape the value (and validate URL schemes in href/src).")
+            if review:
+                title = "Review: " + title
+        sev = "high"
+        if review:
+            sev = _LOWER[sev]
+        f = Finding(check_id="PY-XSS-001", severity=sev, title=title,
+                    description=with_callers(base, [caller_text(r) for r in routes]),
+                    file=u.file, line=u.line, route=route, confidence="REVIEW" if review else None)
+        if route is not None and "api_surface" in route.meta:
+            f.api_surface = route.meta.get("api_surface")
+        f._taint_sink = f"template:{u.var}"  # type: ignore[attr-defined]
+        f._taint_source = u.source  # type: ignore[attr-defined]
+        f._taint_base = base  # type: ignore[attr-defined]
+        f._taint_routes = routes  # type: ignore[attr-defined]
+        out.append(f)
+    return out
 
 
 def _record(project: PyProject, groups: dict, hits: list, routes: list) -> None:
@@ -285,6 +335,7 @@ def route_findings(project: PyProject, routes: list, framework: str) -> list:
     project-wide pass (REVIEW)."""
     groups: dict = {}
     memo: dict = {}
+    renders: list = []
     cache = get_summaries(project)
     for route in routes:
         try:
@@ -297,11 +348,15 @@ def route_findings(project: PyProject, routes: list, framework: str) -> list:
                 self_taint = entry_self_taint(project, entry, fn)
                 key = (id(fn.node), frozenset(entry.seeds.items()), entry.request_params,
                        frozenset(self_taint.items()))
-                hits = memo.get(key)
-                if hits is None:
-                    hits = memo[key] = _analyze(project, fn, entry.seeds, self_taint, entry.request_params)
-                _record(project, groups, [h for h in hits if _kinds(h)], [route])
-    return _finish(groups)
+                res = memo.get(key)
+                if res is None:
+                    res = memo[key] = _analyze(project, fn, entry.seeds, self_taint, entry.request_params)
+                hits = list(res.hits)
+                if framework == "flask":
+                    hits += _ret_hits(fn, res)
+                renders.extend((h, [route]) for h in hits if h.spec.kind == "render")
+                _record(project, groups, [h for h in hits if _kinds(h) and h.spec.kind != "render"], [route])
+    return _finish(groups) + _template_findings(project, renders, False)
 
 
 def _module_entry(tree: ast.Module) -> Optional[ast.ClassDef]:
@@ -353,12 +408,16 @@ def project_findings(project: PyProject) -> list:
         return list(cached)
     cache = get_summaries(project)
     groups: dict = {}
+    renders: list = []
     for mod in project.iter_modules(include_tests=True):
         if _is_test_module(mod.pf.rel):
             continue
         for fn in _project_symbols(mod.name, mod.pf.tree):
             self_taint = cache.self_taint(fn) if fn.kind == "method" else {}
-            _record(project, groups, _analyze(project, fn, {}, self_taint, frozenset()), [])
-    out = suppress_consume([_finish(groups)])[0]
+            hits = _analyze(project, fn, {}, self_taint, frozenset()).hits
+            renders.extend((h, []) for h in hits if h.spec.kind == "render")
+            _record(project, groups, [h for h in hits if h.spec.kind != "render"], [])
+    out = suppress_consume([_finish(groups) + _template_findings(project, renders, True)])[0]
+    out = out + TPL.env_findings(project, _is_test_module)
     project.__dict__["_taint_project_findings"] = out
     return list(out)

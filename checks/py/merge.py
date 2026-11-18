@@ -23,7 +23,7 @@ from checks.py import project as _project
 from checks.py.owner import OWNER_ORDER, owner_framework
 from checks.py.rules_taint import caller_text, dedupe_routes, pick_route, suppress_consume, with_callers
 
-_TAINT_IDS = frozenset(T.all_rule_ids()) - {T.XSS_ENV_RULE, T.XSS_RESPONSE_RULE}
+_TAINT_IDS = frozenset(T.all_rule_ids()) - {T.XSS_ENV_RULE}  # PY-XSS-002 comes from the owner pass only
 
 
 def _order(framework: str) -> int:

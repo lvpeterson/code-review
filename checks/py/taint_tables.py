@@ -315,6 +315,35 @@ _row("lxml.etree.fromstring lxml.etree.parse lxml.etree.XML xml.dom.minidom.pars
      "xml.sax.parseString xml.sax.parse xml.etree.ElementTree.fromstring xml.etree.ElementTree.parse "
      "xml.etree.ElementTree.XML", _XML, _c_xml)
 
+# HTML output (XSS). Markup/mark_safe disable escaping; response constructors send the string as HTML.
+_row("markupsafe.Markup flask.Markup jinja2.Markup jinja2.utils.Markup django.utils.safestring.mark_safe "
+     "django.utils.html.mark_safe django.utils.safestring.SafeString django.utils.safestring.SafeText",
+     _S("PY-XSS-001", "html", (0,)))
+
+
+def _c_html_response(spec, q, call, imports):
+    """A response whose content type is explicitly something other than HTML is not an XSS sink."""
+    for kwn in ("mimetype", "content_type"):
+        v = _kw(call, kwn)
+        if v is not None:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                return spec if "html" in v.value.lower() else None
+            return spec  # not a constant: unknown, stay conservative
+    headers = _kw(call, "headers")
+    if isinstance(headers, ast.Dict):
+        for k, v in zip(headers.keys, headers.values):
+            if (isinstance(k, ast.Constant) and isinstance(k.value, str) and k.value.lower() == "content-type"
+                    and isinstance(v, ast.Constant) and isinstance(v.value, str)):
+                return spec if "html" in v.value.lower() else None
+    return spec
+
+
+_RESP = _S("PY-XSS-003", "html", (0, "response", "content"))
+_row("flask.make_response flask.Response flask.wrappers.Response flask.helpers.make_response "
+     "django.http.HttpResponse django.http.response.HttpResponse "
+     "fastapi.responses.HTMLResponse starlette.responses.HTMLResponse", _RESP, _c_html_response)
+
+
 _row("*.find *.find_one *.update_one *.update_many *.delete_one *.delete_many *.aggregate *.count_documents",
      _S("PY-INJ-002", "nosql", (0,)), _c_nosql)
 _row("*.search_s *.search *.search_ext *.search_ext_s",
@@ -329,6 +358,78 @@ _row("re.compile re.match re.search re.fullmatch re.findall re.finditer re.sub r
      _S("PY-RES-004", "redos", (0, "pattern")))
 
 _row("*.assume_role", _S("LMB-016", "assume_role", ("RoleArn",), "LMB-016", lam_only=True))
+
+# --- template render calls ---------------------------------------------------------
+# The solver reports per-variable taint at a recognized render call with a literal
+# template name (SinkHit kind "render"). A non-literal template name is not linked.
+
+@dataclass(frozen=True)
+class RenderSpec:
+    name_pos: int
+    name_kw: str
+    ctx_pos: Optional[int]
+    ctx_kw: Optional[str]
+    kw_vars: bool  # keyword arguments are template variables (flask, jinja render(**ctx))
+
+
+RENDER_SINK = SinkSpec("PY-XSS-001", "render", ("*",))
+
+_RENDER_EXACT = {
+    "flask.render_template": RenderSpec(0, "template_name_or_list", None, None, True),
+    "flask.templating.render_template": RenderSpec(0, "template_name_or_list", None, None, True),
+    "django.shortcuts.render": RenderSpec(1, "template_name", 2, "context", False),
+    "django.template.response.TemplateResponse": RenderSpec(1, "template", 2, "context", False),
+    "django.template.response.SimpleTemplateResponse": RenderSpec(0, "template", 1, "context", False),
+    "django.template.loader.render_to_string": RenderSpec(0, "template_name", 1, "context", False),
+}
+_OLD_TEMPLATE_RESPONSE = RenderSpec(0, "name", 1, "context", False)    # TemplateResponse(name, ctx)
+_NEW_TEMPLATE_RESPONSE = RenderSpec(1, "name", 2, "context", False)    # TemplateResponse(request, name, ctx)
+_GET_TEMPLATE_RENDER = RenderSpec(-1, "", 0, "context", True)         # env.get_template("x").render(...)
+
+
+def _str_const(node: Optional[ast.AST]) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def match_render(qualified: str, call: ast.Call) -> Optional[RenderSpec]:
+    """The render-call row for this call, or None. `name_pos == -1` means the template name is
+    the literal passed to the `get_template(...)` the receiver was built from."""
+    hit = _RENDER_EXACT.get(qualified)
+    if hit is not None:
+        return hit
+    last = qualified.rsplit(".", 1)[-1] if qualified else (call.func.attr if isinstance(call.func, ast.Attribute) else "")
+    if last == "TemplateResponse":
+        # Starlette: old style passes the name first; new style passes the request first.
+        return _OLD_TEMPLATE_RESPONSE if _str_const(call.args[0] if call.args else _kw(call, "name"))             and not (len(call.args) > 1 and _str_const(call.args[1])) else _NEW_TEMPLATE_RESPONSE
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "render":
+        inner = call.func.value
+        if (isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute)
+                and inner.func.attr in ("get_template", "select_template") and inner.args):
+            return _GET_TEMPLATE_RENDER
+    return None
+
+
+def render_template_names(call: ast.Call, spec: RenderSpec) -> tuple:
+    """Literal template name(s) of the call, or () when the name is not a literal."""
+    if spec.name_pos == -1:
+        inner = call.func.value if isinstance(call.func, ast.Attribute) else None
+        expr = inner.args[0] if isinstance(inner, ast.Call) and inner.args else None
+    else:
+        expr = call.args[spec.name_pos] if spec.name_pos < len(call.args) else _kw(call, spec.name_kw)
+    if _str_const(expr):
+        return (expr.value,)
+    if isinstance(expr, (ast.List, ast.Tuple)) and expr.elts and all(_str_const(e) for e in expr.elts):
+        return tuple(e.value for e in expr.elts)
+    return ()
+
+
+def render_context_expr(call: ast.Call, spec: RenderSpec) -> Optional[ast.AST]:
+    if spec.ctx_pos is None:
+        return None
+    if spec.ctx_pos < len(call.args):
+        return call.args[spec.ctx_pos]
+    return _kw(call, spec.ctx_kw) if spec.ctx_kw else None
+
 
 # Indexes (built once).
 _EXACT: dict = {}
@@ -462,7 +563,10 @@ SANITIZERS: dict = {
                        "flask.send_from_directory"}),
     "redirect": frozenset({"django.utils.http.url_has_allowed_host_and_scheme", "django.utils.http.is_safe_url"}),
     "html": frozenset({"markupsafe.escape", "html.escape", "django.utils.html.escape",
-                       "django.utils.html.format_html"}),
+                       "django.utils.html.format_html", "flask.escape", "jinja2.escape",
+                       "jinja2.utils.escape", "django.utils.html.conditional_escape",
+                       "django.template.defaultfilters.escape", "django.utils.html.escapejs",
+                       "bleach.clean", "markupsafe.Markup.escape"}),
     "ldap": frozenset({"ldap.filter.escape_filter_chars", "ldap3.utils.conv.escape_filter_chars"}),
     "sql": frozenset(),  # bound parameters are handled by SinkSpec.args
 }
