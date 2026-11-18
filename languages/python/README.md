@@ -243,7 +243,7 @@ route-less one, and unions the "Reached from" lists.
 - Guard sanitizers exist only for redirect and path containment; other
   validation (regex checks, allowlist `in` tests, length checks) does not clean
   taint.
-- A custom query builder that concatenates is seen only at its `execute`.
+- A custom query builder that concatenates is seen only at its `execute`.
 - `from os import *` (and other star imports of sink libraries) does not bind
   the names, so `system(x)` is not matched; import the names explicitly.
 - `getattr(module, 'name')(x)` and callables kept in dicts (`CB['a'](x)`) are
