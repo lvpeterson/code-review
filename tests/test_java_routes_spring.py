@@ -66,8 +66,8 @@ def test_context_path_and_unresolved_path(tmp_path):
 def test_webflux_kind_and_spring_data_rest(tmp_path):
     rs = _routes(tmp_path, {
         "pom.xml": ("<project><dependencies>"
-                    "<dependency><groupId>g</groupId><artifactId>spring-boot-starter-webflux</artifactId></dependency>"
-                    "<dependency><groupId>g</groupId><artifactId>spring-boot-starter-data-rest</artifactId></dependency>"
+                    "<dependency><artifactId>spring-boot-starter-webflux</artifactId></dependency>"
+                    "<dependency><artifactId>spring-boot-starter-data-rest</artifactId></dependency>"
                     "</dependencies></project>"),
         "src/main/java/com/x/R.java": 'package com.x; @RestController class R { @GetMapping("/r") Mono<String> r() { return null; } }',
         "src/main/java/com/x/UserRepo.java": "package com.x; interface UserRepo extends JpaRepository<User, Long> {}",
@@ -124,7 +124,7 @@ public class C {
 
 def test_spring_data_rest_path_override_base_path_and_generic_parent(tmp_path):
     rs = _routes(tmp_path, {
-        "pom.xml": ("<project><dependencies><dependency><groupId>g</groupId>"
+        "pom.xml": ("<project><dependencies><dependency>"
                     "<artifactId>spring-data-rest-webmvc</artifactId></dependency></dependencies></project>"),
         "src/main/resources/application.properties": "spring.data.rest.base-path=/data\n",
         "src/main/java/com/x/Base.java": "package com.x; @NoRepositoryBean interface Base<T> extends CrudRepository<T, Long> {}",
@@ -135,7 +135,7 @@ def test_spring_data_rest_path_override_base_path_and_generic_parent(tmp_path):
     assert {r.handler_name for r in rs} == {"PersonRepo", "ItemRepo"}
 
 
-_DR_POM = ("<project><dependencies><dependency><groupId>g</groupId>"
+_DR_POM = ("<project><dependencies><dependency>"
            "<artifactId>spring-boot-starter-data-rest</artifactId></dependency></dependencies></project>")
 
 
@@ -172,12 +172,27 @@ def test_partial_from_supertype_mapping_header(tmp_path):
 def test_composed_mapping_annotation(tmp_path):
     rs = _routes(tmp_path, {
         "src/main/java/com/x/AG.java": "package com.x; @GetMapping @interface AG { String value() default \"\"; }",
-        "src/main/java/com/x/AR.java": "package com.x; @RequestMapping @interface AR {}",
-        "src/main/java/com/x/C.java": 'package com.x; @RestController class C { @AG("/z") String z() { return null; } @AR("/y") String y() { return null; } }',
+        "src/main/java/com/x/AR.java": "package com.x; @RequestMapping(method = Consts.V) @interface AR {}",
+        "src/main/java/com/x/AP.java": "package com.x; @RequestMapping(method = RequestMethod.POST) @interface AP {}",
+        "src/main/java/com/x/C.java": 'package com.x; @RestController class C { @AG("/z") String z() { return null; } @AR("/y") String y() { return null; } @AP("/p") String p() { return null; } }',
     })
     by = {r.handler_name: r for r in rs}
     assert by["z"].path == "/z" and by["z"].methods == ["GET"] and "methods_unresolved" not in by["z"].meta
     assert by["y"].path == "/y" and by["y"].meta["methods_unresolved"] is True
+    assert by["p"].methods == ["POST"] and "methods_unresolved" not in by["p"].meta
+
+
+def test_composed_mapping_path_from_meta_annotation(tmp_path):
+    rs = _routes(tmp_path, {
+        "src/main/java/com/x/AG.java": 'package com.x; @GetMapping("/fixed") @interface AG {}',
+        "src/main/java/com/x/AN.java": "package com.x; @GetMapping @interface AN {}",
+        "src/main/java/com/x/AU.java": "package com.x; @GetMapping(Consts.dyn()) @interface AU {}",
+        "src/main/java/com/x/C.java": 'package com.x; @RestController @RequestMapping("/api") class C { @AG String z() { return null; } @AN String n() { return null; } @AU String u() { return null; } }',
+    })
+    by = {r.handler_name: r for r in rs}
+    assert by["z"].path == "/api/fixed" and "path_unresolved" not in by["z"].meta
+    assert by["n"].path == "/api" and "path_unresolved" not in by["n"].meta
+    assert by["u"].path == "<unresolved>" and by["u"].meta["path_unresolved"] is True
 
 
 def test_head_options_and_unresolvable_method(tmp_path):
@@ -199,3 +214,28 @@ def test_repository_rest_resource_root_path(tmp_path):
         "src/main/java/com/x/R.java": 'package com.x; @RepositoryRestResource(path = "/") interface R extends CrudRepository<User, Long> {}',
     })
     assert sorted(r.path for r in rs) == ["/", "/{id}"] and not any("path_unresolved" in r.meta for r in rs)
+
+
+def test_unbound_type_variable_entity_is_unresolved(tmp_path):
+    rs = _routes(tmp_path, {
+        "pom.xml": _DR_POM,
+        "src/main/java/com/x/Base.java": "package com.x; interface Base<T> extends JpaRepository<T, Long> {}",
+        "src/main/java/com/x/Mid.java": "package com.x; interface Mid<U> extends Base<U> {}",
+    })
+    assert len(rs) == 4
+    assert all(r.path == "<unresolved>" and r.meta["path_unresolved"] is True for r in rs)
+
+
+def test_unreadable_header_is_unresolved_not_dropped(tmp_path, monkeypatch):
+    write_tree(tmp_path, {
+        "pom.xml": _DR_POM,
+        "src/main/java/com/x/Base.java": "package com.x; @NoRepositoryBean interface Base<T> extends JpaRepository<T, Long> {}",
+        "src/main/java/com/x/UserRepo.java": "package com.x; interface UserRepo extends Base<User> {}",
+    })
+    model = fresh_model(tmp_path)
+
+    def boom(path):
+        raise OSError("unreadable")
+    monkeypatch.setattr(routes_spring, "read_text_safe", boom)
+    rs = routes_spring.discover(model)
+    assert len(rs) == 2 and all(r.path == "<unresolved>" and r.meta["path_unresolved"] for r in rs)

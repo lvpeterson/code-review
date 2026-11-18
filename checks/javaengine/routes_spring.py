@@ -248,25 +248,49 @@ class _Discovery:
                     return a, cand
         return None, None
 
+    def _meta_mapping(self, ann: Annotation, f: FileIR, depth: int = 0):
+        """(mapping annotation, its type, that type's file) a composed annotation is built from."""
+        decl = self.index.resolve_type(ann.name, f)
+        if decl is None or decl.kind != "annotation" or depth > 3:
+            return None
+        df = self.index.file_of(decl)
+        for a in decl.annotations:
+            if _short(a.name) in _MAPPINGS:
+                return a, decl, df
+        for a in decl.annotations:
+            hit = self._meta_mapping(a, df, depth + 1)
+            if hit is not None:
+                return hit
+        return None
+
     def _paths(self, ann: Annotation, owner: TypeDecl, m: Method | None) -> list[str] | None:
         f = self.index.file_of(owner)
+        use, uf, ut, um = ann, f, owner, m
+        if _short(ann.name) not in _MAPPINGS and not ({"value", "path"} & set(ann.args)):
+            meta = self._meta_mapping(ann, f)  # the path lives on the meta-annotation
+            if meta is not None:
+                use, ut, uf = meta
+                um = None
         vals: list[str] = []
         for k in ("value", "path"):
-            if k in ann.args:
-                got = self.index.string_values(ann.args[k], f, owner, m)
+            if k in use.args:
+                got = self.index.string_values(use.args[k], uf, ut, um)
                 if got is None:
                     return None
                 vals.extend(got)
         return list(dict.fromkeys(vals)) or [""]
 
-    @staticmethod
-    def _verbs(h: "_Handler", class_ann: Annotation | None) -> tuple[list[str], bool]:
+    def _verbs(self, h: "_Handler", class_ann: Annotation | None) -> tuple[list[str], bool]:
         """(verbs, method attribute present but not fully resolvable)."""
         if h.kind != "RequestMapping":
             return [_VERBS[h.kind]], False
+        first = h.mapping
         if h.composed:
-            return list(_HTTP), True
-        for a in (h.mapping, class_ann):
+            meta = self._meta_mapping(h.mapping, self.index.file_of(h.map_owner))
+            if meta is None:
+                return list(_HTTP), True
+            first = meta[0]
+        for a in (first, class_ann):
             if a is None or "method" not in a.args:
                 continue
             items = _items(a.args["method"])
@@ -376,9 +400,11 @@ class _Discovery:
 
     # -- Spring Data REST ------------------------------------------------
 
-    def _header(self, f: FileIR, t: TypeDecl) -> tuple[list[str], list[str]]:
-        """(type-parameter names, `extends` entries with type arguments); the IR drops generics."""
-        fallback = ([], list(t.extends))
+    def _header(self, f: FileIR, t: TypeDecl) -> tuple[list[str] | None, list[str]]:
+        """(type-parameter names or None when unknown, `extends` entries with type arguments).
+
+        The IR drops generics, so they are recovered from source."""
+        fallback = (None, list(t.extends))
         try:
             text = read_text_safe(self.model.root / f.path)
             m = re.search(r"\binterface\s+" + re.escape(t.name) + r"\b", text)
@@ -430,7 +456,9 @@ class _Discovery:
             is_repo = True
             if entity is None and ent is not None:
                 pparams, _ = self._header(self.index.file_of(parent), parent)
-                if ent in pparams:  # a type variable of the parent: map it through our arguments
+                if pparams is None:  # the parent's header was not readable: unknown
+                    entity = None
+                elif ent in pparams:  # a type variable of the parent: map it through our arguments
                     i = pparams.index(ent)
                     entity = _base_type(args[i]) if i < len(args) else None
                 else:
@@ -441,6 +469,9 @@ class _Discovery:
         is_repo, entity = self._repo_entity(t)
         if not is_repo:
             return []
+        own_params, _ = self._header(f, t)
+        if entity is not None and (own_params is None or entity in own_params):
+            entity = None  # an unbound type variable (or an unreadable header) names no entity
         names = self._names(self._type_pairs(t))
         if "NoRepositoryBean" in names:
             return []
