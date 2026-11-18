@@ -72,4 +72,7 @@ not on PATH.
 
 The runner passes `-p 1` to `go test`: the `routes` package's tests exceeded
 10 GB of memory when several packages ran in parallel, so packages run one at a
-time.
+time, with `-parallel 2` inside a package. The container is also capped
+(`-m`, default 14g, override with `GO_IR_TEST_MEMORY`) and Go is held to
+`GOMEMLIMIT=5GiB` with `GOGC=50`, so the `routes` tests finish instead of being
+killed. Docker Desktop needs at least that much memory assigned to its VM.
