@@ -94,11 +94,66 @@ def _paths(e) -> list[tuple[str, dict]]:
 
 # -- receivers ------------------------------------------------------------------
 
-def _router_origins(model, file, expr, fn):
-    """(router origins, receiver had other origins too)."""
-    found = origins(model, file, expr, fn)
-    routers = [o for o in found if o.kind == "call" and o.key in ROUTER_KEYS]
-    return routers, len(found) > len(routers)
+class _Ctx:
+    """Per-discover state: lazily built index of first-party call sites."""
+
+    def __init__(self, model):
+        self.model = model
+        self._sites = None
+
+    def call_sites(self, frel, fid):
+        if self._sites is None:
+            self._sites = {}
+            for rel in sorted(self.model.ir):
+                for fn in self.model.ir[rel].functions:
+                    for c in iter_calls(fn):
+                        callee = c.get("callee") or {}
+                        if c["k"] != "call" or callee.get("k") not in ("name", "member"):
+                            continue
+                        hit = resolve_function(self.model, rel, callee, fn)
+                        if hit:
+                            self._sites.setdefault((hit[0], hit[1].id), []).append((rel, fn, c))
+        return self._sites.get((frel, fid), [])
+
+
+def _is_router(o) -> bool:
+    return o.kind == "call" and o.key in ROUTER_KEYS
+
+
+def _param_routers(ctx, o):
+    """Routers passed for parameter `o` at every call site of its function (one level)."""
+    fid, _, name = o.key.rpartition(":")
+    target = ctx.model.ir.get(o.file)
+    f = target.function(fid) if target else None
+    if f is None:
+        return []
+    idx = next((i for i, p in enumerate(f.params) if p.name == name), None)
+    if idx is None:
+        return []
+    out = []
+    for rel, fn, c in ctx.call_sites(o.file, fid):
+        args = c.get("args") or []
+        if idx < len(args):
+            out += [r for r in origins(ctx.model, rel, args[idx], fn) if _is_router(r)]
+    return out
+
+
+def _router_origins(ctx, file, expr, fn):
+    """(router origins, receiver had other origins too, unresolved param origins).
+    A param receiver is resolved through the call sites of its function."""
+    found = origins(ctx.model, file, expr, fn)
+    routers = [o for o in found if _is_router(o)]
+    params = [o for o in found if o.kind == "param"]
+    via, empty_params = [], []
+    for o in params:
+        got = _param_routers(ctx, o)
+        via += got
+        if not got:
+            empty_params.append(o)
+    routers = list(dict.fromkeys(routers + via))
+    unresolved = [] if routers else empty_params
+    mixed = any(not _is_router(o) and o.kind != "param" for o in found) or (bool(routers) and bool(empty_params))
+    return routers, mixed, unresolved
 
 
 def _chain_base(expr):
@@ -141,6 +196,7 @@ def _post_order(fn: FunctionIR) -> dict[int, int]:
 
 
 def _collect_events(model):
+    ctx = _Ctx(model)
     events: dict[str, list[RouterEvent]] = {}
     app_ids: set[str] = set()
     for rel in sorted(model.ir):
@@ -159,7 +215,7 @@ def _collect_events(model):
                 if prop != "use" and prop not in _VERBS:
                     continue
                 order = (rel, c.get("line", 0), base + pos.get(id(c), 0))
-                for ev, is_app in _events_for_call(model, rel, fn, c, prop, order):
+                for ev, is_app in _events_for_call(ctx, rel, fn, c, prop, order):
                     events.setdefault(ev.router, []).append(ev)
                     if is_app:
                         app_ids.add(ev.router)
@@ -168,23 +224,38 @@ def _collect_events(model):
     return events, app_ids
 
 
-def _events_for_call(model, rel, fn, c, prop, order):
+def _prefix_is_dynamic(ctx, rel, fn, e) -> bool:
+    """A non-literal first argument of a router mount that is neither a function
+    nor a router nor a package export: it can only be a prefix."""
+    if e.get("k") not in ("name", "member", "call"):
+        return False
+    for o in origins(ctx.model, rel, e, fn):
+        if o.kind in ("func", "npm", "param", "class", "new") or _is_router(o):
+            return False
+        if o.kind == "call" and o.key.startswith("npm:"):
+            return False
+    return True
+
+
+def _events_for_call(ctx, rel, fn, c, prop, order):
     callee, args = c["callee"], c.get("args") or []
     obj = callee["obj"]
     line = c.get("line", 0)
     out = []
 
-    def make(origin, ambiguous, kind, path, flags, ev_args, verb="", children=None):
+    def make(origin, ambiguous, kind, path, flags, ev_args, verb="", children=None, unresolved=False):
         meta = dict(flags)
         if ambiguous:
             meta["router_ambiguous"] = True
+        if unresolved:
+            meta["router_unresolved"] = True
         ev = RouterEvent(object_identity(origin), order, kind, path, ev_args, rel, line, rel, fn,
                          verb=verb, children=children or [], meta=meta)
         return ev, origin.key == APP_KEY
 
     if prop == "use":
-        routers, mixed = _router_origins(model, rel, obj, fn)
-        if not routers:
+        routers, mixed, unres = _router_origins(ctx, rel, obj, fn)
+        if not routers and not unres:
             return []
         prefixes = [(None, {})]
         rest = args
@@ -192,8 +263,17 @@ def _events_for_call(model, rel, fn, c, prop, order):
             prefixes, rest = _paths(args[0]), args[1:]
         child_ids, child_mixed = [], False
         if rest:
-            kids, child_mixed = _router_origins(model, rel, rest[-1], fn)
+            kids, child_mixed, _ = _router_origins(ctx, rel, rest[-1], fn)
             child_ids = [object_identity(o) for o in kids]
+            if (child_ids and len(args) >= 2 and not _is_path_like(args[0]) and rest is args
+                    and _prefix_is_dynamic(ctx, rel, fn, args[0])):
+                prefixes, rest = [(_DYNAMIC, {"path_dynamic": True})], args[1:]
+        if not routers:  # unresolved param receiver: only a router-valued mount has registration shape
+            if not child_ids:
+                return []
+            routers, unresolved = unres, True
+        else:
+            unresolved = False
         for origin in routers:
             for text, flags in prefixes:
                 if child_ids:
@@ -201,7 +281,7 @@ def _events_for_call(model, rel, fn, c, prop, order):
                     if child_mixed:
                         fl["router_ambiguous"] = True
                     out.append(make(origin, mixed, "mount", text if text is not None else "/", fl,
-                                    rest, children=child_ids))
+                                    rest, children=child_ids, unresolved=unresolved))
                 else:
                     out.append(make(origin, mixed, "use", text, flags, rest))
         return out
@@ -209,22 +289,24 @@ def _events_for_call(model, rel, fn, c, prop, order):
     # verb call: direct on a router, or on a route() chain
     if len(args) == 0:
         return []
-    routers, mixed = _router_origins(model, rel, obj, fn)
-    if routers:
-        if len(args) < 2:  # app.get('setting') is a settings getter
-            return []
+    routers, mixed, unres = _router_origins(ctx, rel, obj, fn)
+    if routers or unres:
+        if len(args) < 2 or not (routers or _is_path_like(args[0])):
+            return []  # app.get('setting') is a settings getter
         paths, handlers = _paths(args[0]), args[1:]
     else:
         chain = _chain_base(obj)
         if chain is None:
             return []
-        routers, mixed = _router_origins(model, rel, chain[0], fn)
-        if not routers:
+        routers, mixed, unres = _router_origins(ctx, rel, chain[0], fn)
+        if not routers and not unres:
             return []
         paths, handlers = _paths(chain[1]), args
-    for origin in routers:
+    unresolved = not routers
+    for origin in routers or unres:
         for text, flags in paths:
-            out.append(make(origin, mixed, "route", text, flags, handlers, verb=prop))
+            out.append(make(origin, mixed, "route", text, flags, handlers, verb=prop,
+                            unresolved=unresolved))
     return out
 
 
@@ -318,6 +400,8 @@ def _build_route(model, ev: RouterEvent, sub_path, prefixes, flags, unmounted, c
 def discover(model) -> tuple[list[Route], dict[str, list[RouterEvent]]]:
     """(routes, every router's events in source order)."""
     events, app_ids = _collect_events(model)
+    unresolved_ids = {ev.router for evs in events.values() for ev in evs
+                      if ev.meta.get("router_unresolved")}
     parents: dict[str, list] = {}
     for evs in events.values():
         for ev in evs:
@@ -330,6 +414,10 @@ def discover(model) -> tuple[list[Route], dict[str, list[RouterEvent]]]:
     cache: dict = {}
     for ev in route_events:
         for prefixes, root in _chains(ev.router, parents):
-            unmounted = root not in app_ids
-            routes.append(_build_route(model, ev, ev.path, prefixes, {}, unmounted, cache))
+            unverified = root in unresolved_ids and root != ev.router
+            unmounted = root not in app_ids and root not in unresolved_ids
+            r = _build_route(model, ev, ev.path, prefixes, {}, unmounted, cache)
+            if unverified:
+                r.meta["prefix_unverified"] = True
+            routes.append(r)
     return routes, events

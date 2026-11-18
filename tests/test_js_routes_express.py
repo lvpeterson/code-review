@@ -163,3 +163,49 @@ def test_ambiguous_receiver_is_flagged(tmp_path, js_mode):
                   "const app = flag ? express() : other();\napp.get('/x', (req, res) => {});\n",
     })
     assert len(routes) == 1 and routes[0].meta["router_ambiguous"] is True
+
+
+def test_param_receiver_resolved_through_call_site(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "reg.js": "function register(router) {\n  router.get('/x', (req, res) => {});\n}\n"
+                  "module.exports = { register };\n",
+        "app.js": "const express = require('express');\nconst { register } = require('./reg');\n"
+                  "const app = express();\nconst r = express.Router();\nregister(r);\n"
+                  "app.use('/api', r);\n",
+    })
+    assert [r.path for r in routes] == ["/api/x"]
+    assert "router_unresolved" not in routes[0].meta
+
+
+def test_param_receiver_never_called_is_reported_unresolved(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "reg.js": "function register(router) {\n  router.get('/x', (req, res) => {});\n}\n"
+                  "module.exports = { register };\n",
+    })
+    assert [r.path for r in routes] == ["/x"]
+    assert routes[0].meta["router_unresolved"] is True
+    assert "unmounted" not in routes[0].meta
+
+
+def test_child_mounted_via_param_app_is_not_unmounted(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "mount.js": "function mount(app) {\n  app.use('/x', require('./child'));\n}\n"
+                    "module.exports = { mount };\n",
+        "child.js": "const express = require('express');\nconst r = express.Router();\n"
+                    "r.get('/y', (req, res) => {});\nmodule.exports = r;\n",
+    })
+    assert [r.path for r in routes] == ["/x/y"]
+    assert "unmounted" not in routes[0].meta
+    assert routes[0].meta["prefix_unverified"] is True
+
+
+def test_non_literal_mount_prefix_is_dynamic(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "app.js": "const express = require('express');\nconst cfg = require('./cfg');\n"
+                  "const app = express();\nconst API = '/api';\nconst r = express.Router();\n"
+                  "const q = express.Router();\nr.get('/a', (req, res) => {});\n"
+                  "q.get('/b', (req, res) => {});\napp.use(API, r);\napp.use(cfg.prefix, q);\n",
+        "cfg.js": "module.exports = { prefix: process.env.P };\n",
+    })
+    assert sorted(r.path for r in routes) == ["/<dynamic>/a", "/<dynamic>/b"]
+    assert all(r.meta["path_dynamic"] is True for r in routes)
