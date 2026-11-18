@@ -45,20 +45,24 @@ def _declare(out: dict[str, str | None], name: str, ty: str | None) -> None:
     out[name] = ty if name not in out or out[name] == ty else None
 
 
-def _walk_locals(node, out: dict[str, str | None]) -> None:
-    """Collect variables declared in a method body, not descending into lambdas
-    or anonymous classes (those have their own scope)."""
+def _local_type(node: dict) -> str | None:
+    ty = node.get("type") or ""
+    if ty == "var":
+        init = node.get("init")
+        return (init["type"] if isinstance(init, dict) and init.get("k") == "new"
+                and not init.get("anon") else None)
+    return ty
+
+
+def _collect_block(node, out: dict[str, str | None]) -> None:
+    """Variables declared below the top level of a body (nested blocks, loops, catch
+    params, foreach vars, instanceof binds). Lambdas and local classes have own scopes."""
     if isinstance(node, dict):
         k = node.get("k")
         if k in ("lambda", "local_class"):
             return
         if k == "local" and "name" in node:
-            ty = node.get("type") or ""
-            init = node.get("init")
-            if ty == "var":
-                ty = (init["type"] if isinstance(init, dict) and init.get("k") == "new"
-                      and not init.get("anon") else None)
-            _declare(out, node["name"], ty)
+            _declare(out, node["name"], _local_type(node))
         elif k == "foreach" and "name" in node:
             ty = node.get("type")
             _declare(out, node["name"], None if ty == "var" else ty)
@@ -71,10 +75,61 @@ def _walk_locals(node, out: dict[str, str | None]) -> None:
             _declare(out, node["name"], types[0] if len(types) == 1 else None)
         for key, v in node.items():
             if key != "anon" and isinstance(v, (dict, list)):
-                _walk_locals(v, out)
+                _collect_block(v, out)
     elif isinstance(node, list):
         for v in node:
-            _walk_locals(v, out)
+            _collect_block(v, out)
+
+
+def _own_vars(m: Method) -> dict[str, str | None]:
+    """Params and locals of `m` (not of enclosing scopes). A name declared only in a
+    nested block, or at top level with a different type, is unknown (None)."""
+    top: dict[str, str | None] = {}
+    for p in m.params:
+        _declare(top, p.name, p.type)
+    block: dict[str, str | None] = {}
+    for st in m.body or []:
+        if isinstance(st, dict) and st.get("k") == "local" and "name" in st:
+            _declare(top, st["name"], _local_type(st))
+            _collect_block(st.get("init"), block)
+        else:
+            _collect_block(st, block)
+    out = dict(top)
+    for name, ty in block.items():
+        if name not in top or top[name] != ty or ty is None:
+            out[name] = None
+    return out
+
+
+def _find_anon_and_lambdas(body, t: TypeDecl, cur: Method, by_name: dict,
+                           lam_parent: dict, class_encl: dict) -> None:
+    """Map each lambda, anonymous class and local class to the method whose body holds it."""
+    if isinstance(body, list):
+        for v in body:
+            _find_anon_and_lambdas(v, t, cur, by_name, lam_parent, class_encl)
+        return
+    if not isinstance(body, dict):
+        return
+    k = body.get("k")
+    if k == "lambda":
+        lam = by_name.get(body.get("method"))
+        if lam is not None:
+            lam_parent[(id(t), lam.name)] = cur
+            _find_anon_and_lambdas(body.get("body"), t, lam, by_name, lam_parent, class_encl)
+        return
+    if k == "local_class":
+        _note_class(class_encl, f"{t.qualified}.{body.get('type')}", (t, cur))
+    if k == "new" and body.get("anon"):
+        _note_class(class_encl, body["anon"], (t, cur))
+    for key, v in body.items():
+        if key != "anon" and isinstance(v, (dict, list)):
+            _find_anon_and_lambdas(v, t, cur, by_name, lam_parent, class_encl)
+
+
+def _note_class(class_encl: dict, qualified: str, owner) -> None:
+    prev = class_encl.get(qualified, owner)
+    same = prev is not None and prev[0] is owner[0] and prev[1] is owner[1]
+    class_encl[qualified] = owner if same else None  # None: ambiguous
 
 
 class Index:
@@ -91,6 +146,7 @@ class Index:
                 self._all.append(t)
         self._supers: dict[int, list[TypeDecl]] = {}
         self._impls: dict[int, list[TypeDecl]] | None = None
+        self._encl: tuple[dict, dict] | None = None
 
     # -- types ---------------------------------------------------------
 
@@ -165,11 +221,10 @@ class Index:
         """Possible string values of `expr`, or None when any part is unresolvable.
 
         When `m` is given, a name that is a parameter or local of `m` is unknown."""
-        shadow = self._scope_vars(t, m) if m is not None and t is not None else {}
-        return self._sv(expr, f, t, 0, shadow, True)
+        return self._sv(expr, f, t, 0, m, True)
 
     def _sv(self, e, f: FileIR, t: TypeDecl | None, depth: int,
-            shadow: dict, top: bool) -> list[str] | None:
+            m: Method | None, top: bool) -> list[str] | None:
         if depth > _MAX_DEPTH or not isinstance(e, dict):
             return None
         k = e.get("k")
@@ -178,8 +233,8 @@ class Index:
         if k == "bin":
             if e.get("op") != "+":
                 return None
-            left = self._sv(e["l"], f, t, depth, shadow, False)
-            right = self._sv(e["r"], f, t, depth, shadow, False)
+            left = self._sv(e["l"], f, t, depth, m, False)
+            right = self._sv(e["r"], f, t, depth, m, False)
             if left is None or right is None or len(left) * len(right) > _MAX_RESULTS:
                 return None
             return [a + b for a in left for b in right]
@@ -188,13 +243,13 @@ class Index:
                 return None  # an array is a value, not an alternative inside `+`
             out: list[str] = []
             for item in e.get("items", []):
-                vals = self._sv(item, f, t, depth, shadow, False)
+                vals = self._sv(item, f, t, depth, m, False)
                 if vals is None:
                     return None
                 out.extend(vals)
             return out if len(out) <= _MAX_RESULTS else None
         if k == "name":
-            if e["id"] in shadow:
+            if m is not None and t is not None and self._lookup_var(e["id"], f, t, m)[0] == "local":
                 return None
             return self._sv_name(e["id"], f, t, depth, top)
         if k == "field":
@@ -207,7 +262,7 @@ class Index:
         fld, owner = found
         if not {"static", "final"} <= fld.modifiers or fld.init is None:
             return None
-        return self._sv(fld.init, self.file_of(owner), owner, depth + 1, {}, top)
+        return self._sv(fld.init, self.file_of(owner), owner, depth + 1, None, top)
 
     def _find_field(self, t: TypeDecl, name: str):
         for cand in [t] + self.supertypes(t):
@@ -286,31 +341,54 @@ class Index:
                 if m.name == name and not m.is_constructor and not m.name.startswith("lambda$")
                 and _arity_ok(m, n) and (m.body is not None or not bodies_only)]
 
+    def _enclosing_maps(self) -> tuple[dict, dict]:
+        if self._encl is None:
+            lam_parent: dict = {}
+            class_encl: dict = {}
+            for t in self._all:
+                by_name = {x.name: x for x in t.methods if x.name.startswith("lambda$")}
+                for root in t.methods:
+                    if not root.name.startswith("lambda$"):
+                        _find_anon_and_lambdas(root.body, t, root, by_name, lam_parent, class_encl)
+            self._encl = (lam_parent, class_encl)
+        return self._encl
+
     def _scope_vars(self, t: TypeDecl, m: Method) -> dict[str, str | None]:
         """Locals and params visible in `m`; a lambda also sees its enclosing method's."""
         out: dict[str, str | None] = {}
         if m.name.startswith("lambda$"):
-            for cand in t.methods:
-                if (not cand.name.startswith("lambda$")
-                        and cand.start_line <= m.start_line <= cand.end_line):
-                    out.update(self._scope_vars(t, cand))
-                    break
-        for p in m.params:
-            _declare(out, p.name, p.type)
-        _walk_locals(m.body or [], out)
+            parent = self._enclosing_maps()[0].get((id(t), m.name))
+            if parent is not None:
+                out.update(self._scope_vars(t, parent))
+        out.update(_own_vars(m))
         return out
 
-    def _declared_type(self, name: str, f: FileIR, t: TypeDecl,
-                       m: Method) -> tuple[bool, str | None, FileIR]:
-        """(known, type text, file to resolve it in) for a local, param, then field."""
-        scope = self._scope_vars(t, m)
-        if name in scope:
-            return True, scope[name], f
-        for encl in self._enclosing(t):
-            found = self._find_field(encl, name)
+    def _lookup_var(self, name: str, f: FileIR, t: TypeDecl,
+                    m: Method | None) -> tuple[str | None, str | None, FileIR]:
+        """(kind, type text, file to resolve it in); kind is "local", "field" or None.
+
+        Order: the method's scope, the class's fields (with supertypes), then for a local or
+        anonymous class the enclosing method's scope, then the outer class's fields."""
+        class_encl = self._enclosing_maps()[1]
+        seen: set[int] = set()
+        while t is not None and id(t) not in seen:
+            seen.add(id(t))
+            if m is not None:
+                scope = self._scope_vars(t, m)
+                if name in scope:
+                    return "local", scope[name], self.file_of(t)
+            found = self._find_field(t, name)
             if found is not None:
-                return True, found[0].type, self.file_of(found[1])
-        return False, None, f
+                return "field", found[0].type, self.file_of(found[1])
+            m = None
+            if t.qualified in class_encl:
+                enc = class_encl[t.qualified]
+                if enc is None:
+                    return "local", None, self.file_of(t)  # ambiguous local class
+                t, m = enc
+                continue
+            t = self._qualified.get(t.outer) if t.outer else None
+        return None, None, f
 
     def _targets(self, owner: TypeDecl, name: str, n: int):
         if owner.kind == "interface" or "abstract" in owner.modifiers:
@@ -375,8 +453,8 @@ class Index:
         if k == "new":
             return None if obj.get("anon") else self.resolve_type(obj["type"], f)
         if k == "name":
-            known, ty, tf = self._declared_type(obj["id"], f, t, m)
-            if known:
+            kind, ty, tf = self._lookup_var(obj["id"], f, t, m)
+            if kind:
                 return self.resolve_type(ty, tf) if ty else None
             return self.resolve_type(obj["id"], f)
         if k == "field":

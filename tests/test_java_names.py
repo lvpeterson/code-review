@@ -128,9 +128,10 @@ def test_local_scopes_and_redeclaration_are_unknown(tmp_path):
     assert _call_targets(m, by, "U", "two", 1) == []
     # outside the lambda, x is the field of type B
     assert _call_targets(m, by, "U", "lam", 1) == [("com.x.B", "run")]
-    assert _call_targets(m, by, "U", "catcher") == [("com.x.A", "run")]
-    assert _call_targets(m, by, "U", "each") == [("com.x.A", "run")]
-    assert _call_targets(m, by, "U", "inst") == [("com.x.A", "run")]
+    # catch params, foreach vars and instanceof binds are block-scoped: unknown, never guessed
+    assert _call_targets(m, by, "U", "catcher") == []
+    assert _call_targets(m, by, "U", "each") == []
+    assert _call_targets(m, by, "U", "inst") == []
 
 
 def test_inherited_field_type_resolves_in_declaring_file(tmp_path):
@@ -174,9 +175,62 @@ def test_cap_cycles_and_supertype_cycle(tmp_path):
 
 
 def test_resolve_call_dedupes(tmp_path):
+    # Base.run is concrete and inherited by two non-overriding subclasses: the old code
+    # listed (Base, run) once per implementation.
     m, by = _model(tmp_path, {
-        "src/main/java/com/x/I.java": "package com.x; interface I { void run(); }",
-        "src/main/java/com/x/J.java": "package com.x; interface J extends I {}",
-        "src/main/java/com/x/C.java": "package com.x; class C implements I, J" + RUN,
-        "src/main/java/com/x/U.java": "package com.x; class U { I i; void f() { i.run(); } }"})
-    assert _call_targets(m, by, "U", "f") == [("com.x.C", "run")]
+        "src/main/java/com/x/Base.java": "package com.x; abstract class Base { public void run() {} }",
+        "src/main/java/com/x/S1.java": "package com.x; class S1 extends Base {}",
+        "src/main/java/com/x/S2.java": "package com.x; class S2 extends Base {}",
+        "src/main/java/com/x/U.java": "package com.x; class U { Base b; void f() { b.run(); } }"})
+    assert _call_targets(m, by, "U", "f") == [("com.x.Base", "run")]
+
+
+def test_block_scoped_names_are_unknown(tmp_path):
+    m, by = _model(tmp_path, {
+        "src/main/java/com/x/A.java": "package com.x; class A" + RUN,
+        "src/main/java/com/x/B.java": "package com.x; class B" + RUN,
+        "src/main/java/com/x/U.java": ('package com.x; class U { B x; static final String K = "k";'
+                                       " void f() { { A x = null; } x.run(); }"
+                                       " void g() { A x = null; { A x2 = null; } x.run(); }"
+                                       " void h() { if (true) { A x = null; } x.run(); }"
+                                       ' void s() { { String K = "z"; } sink(K); } void sink(Object o) {} }')})
+    assert _call_targets(m, by, "U", "f") == []
+    assert _call_targets(m, by, "U", "g") == [("com.x.A", "run")]
+    assert _call_targets(m, by, "U", "h") == []
+    f, u = by["U"]
+    sm = next(x for x in u.methods if x.name == "s")
+    assert m.index.string_values(sm.body[1]["e"]["args"][0], f, u, sm) is None
+
+
+def test_anonymous_and_local_class_methods_see_enclosing_locals(tmp_path):
+    m, by = _model(tmp_path, {
+        "src/main/java/com/x/A.java": "package com.x; class A" + RUN,
+        "src/main/java/com/x/B.java": "package com.x; class B" + RUN,
+        "src/main/java/com/x/U.java": ("package com.x; class U { B x; B y;"
+                                       " void f(A x) { new Runnable() { public void run() { x.run(); } }; }"
+                                       " void g() { { A y = null; } new Runnable() { public void run() { y.run(); } }; }"
+                                       " void h(A x) { class L { void go() { x.run(); } } }"
+                                       " void k() { new Runnable() { B x; public void run() { x.run(); } }; } }")})
+    f, u = by["U"]
+    inner = {t.qualified: t for t in u.inner}
+
+    def targets(owner_q, meth):
+        t = inner[owner_q]
+        mm = next(x for x in t.methods if x.name == meth)
+        call = next(s["e"] for s in mm.body if s["k"] == "expr")
+        return [(a.qualified, b.name) for a, b in m.index.resolve_call(f, t, mm, call)]
+    assert targets("com.x.U.$1", "run") == [("com.x.A", "run")]
+    assert targets("com.x.U.$2", "run") == []
+    assert targets("com.x.U.L", "go") == [("com.x.A", "run")]
+    assert targets("com.x.U.$3", "run") == [("com.x.B", "run")]  # the anon class's own field wins
+
+
+def test_enclosing_method_found_by_identity_on_one_line(tmp_path):
+    m, by = _model(tmp_path, {
+        "src/main/java/com/x/A.java": "package com.x; class A" + RUN,
+        "src/main/java/com/x/B.java": "package com.x; class B" + RUN,
+        "src/main/java/com/x/U.java": "package com.x; class U { void a(A x) { } void b(B x) { Runnable r = () -> x.run(); } }"})
+    f, u = by["U"]
+    lam = next(x for x in u.methods if x.name.startswith("lambda$"))
+    call = lam.body[0]["e"]
+    assert [(a.qualified, b.name) for a, b in m.index.resolve_call(f, u, lam, call)] == [("com.x.B", "run")]
