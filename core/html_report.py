@@ -477,7 +477,23 @@ def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_pa
     ide_link = _vscode_uri(target_path, route.file, route.line)
     methods_badges = "".join(f'<span class="method m-{_esc(m.lower())}">{_esc(m)}</span>' for m in route.methods)
 
-    if route.auth_decorators:
+    meta = route.meta or {}
+    if meta.get("methods_unknown"):
+        methods_badges += '<span class="badge" title="Allowed methods could not be resolved">methods unknown</span>'
+    if meta.get("unreached"):
+        methods_badges += '<span class="badge" title="No include() chain from the root URLconf reaches this route">not reached from ROOT_URLCONF</span>'
+    auth_state = meta.get("auth_state")
+
+    if auth_state == "protected":
+        status_sev = "clean"
+        status_text = str(meta.get("auth_source") or "protected")
+    elif auth_state == "unknown":
+        status_sev = auth_finding.severity if auth_finding is not None else "low"
+        unresolved = meta.get("auth_unresolved") or ""
+        if isinstance(unresolved, (list, tuple, set)):
+            unresolved = ", ".join(sorted(str(u) for u in unresolved))
+        status_text = f"unresolved: {unresolved} (REVIEW)"
+    elif route.auth_decorators:
         status_sev = "clean"
         status_text = ", ".join(f"@{d}" for d in route.auth_decorators)
     elif route.explicit_access == "PermitAll":
