@@ -216,7 +216,7 @@ Currently implemented (route extraction + baseline checks):
   composition analysis; `--allow-degraded` runs without the helper; OWASP
   2025/2021/API tags) -- see
   `languages/dotnet_legacy/README.md`.
-- **ruby**: rails, sinatra
+- **ruby**: rails, sinatra, grape (Ruby engine on tree-sitter: routes resolved to controller actions and handler code, effective auth per route, analysis gaps) -- see `languages/ruby/README.md`.
 - **sql**: plsql (Oracle). No routes: every finding is project-wide and
   goes in the Findings tab. T-SQL/PL/pgSQL files are detected but have no
   analyzer yet.
@@ -264,9 +264,11 @@ entry in SARIF. Infrastructure and crypto rules additionally keep their
   when its route says so (`Route.meta["api_surface"]`: Spring
   `@RestController`, ASP.NET Core `[ApiController]` or a minimal-API route,
   dotnet_legacy Web API/WCF/ASMX), otherwise when the scan's framework only
-  serves APIs (`fastapi`, `gin`, `hono`), otherwise not. Flask, Express,
-  Rails, Sinatra, Django, net/http and Spring `@Controller` mix pages and
-  JSON, so they are not guessed from the name.
+  serves APIs (`fastapi`, `gin`, `hono`), otherwise not. Rails routes are
+  stamped only when the controller action decides it (`ActionController::API`,
+  a JSON-only render, a JSON format constraint, or an HTML template) and Grape
+  routes are always API surfaces. Flask, Express, Sinatra, Django, net/http and
+  Spring `@Controller` mix pages and JSON, so they are not guessed from the name.
 - Where a DNL rule and a shared rule describe the same risk they map to the
   same categories (hardcoded credentials A07/A07, weak crypto A04/A02, TLS
   validation off A08/A08, ...); the 2025 semantics (SSRF merged into A01,
@@ -297,7 +299,7 @@ javascript/hono, go/gin, dotnet). dotnet_legacy has its own table in
 | java | 21 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
 | javascript | 7 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
 | go | 6 | A01 A05 | A02 A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
-| ruby | 9 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
+| ruby | 8 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | API1 API5 | API2 API3 API4 API6 API7 API8 API9 API10 |
 | dotnet | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | API1 API5 | API2 API3 API4 API6 API7 API8 API9 API10 |
 | sql | 34 | A01 A04 A05 A06 A07 A10 | A02 A03 A08 A09 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 | infra | 155 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API5 API8 | API1 API2 API3 API4 API6 API7 API9 API10 |

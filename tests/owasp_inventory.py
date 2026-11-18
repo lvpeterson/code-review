@@ -49,7 +49,7 @@ EXCLUDED_EDGES = {("aws_lambda", "tf_graph")}
 # Families whose analyzers can mark a finding as sitting on an API surface
 # (see core.owasp_web.api_surface_for); the rest only get API tags from
 # "always" rules.
-API_CAPABLE = {"python", "java", "javascript", "go", "dotnet"}
+API_CAPABLE = {"python", "java", "javascript", "go", "ruby", "dotnet"}
 
 FAMILIES = ["python", "java", "javascript", "go", "ruby", "dotnet", "sql", "infra", "crypto", "sca"]
 
