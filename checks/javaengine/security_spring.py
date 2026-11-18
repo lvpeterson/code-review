@@ -27,7 +27,7 @@ _VERDICTS = {
     "permitAll": "permitAll", "denyAll": "denyAll", "authenticated": "authenticated",
     "fullyAuthenticated": "authenticated", "rememberMe": "authenticated",
     "anonymous": "anonymous", "hasRole": "role", "hasAnyRole": "role",
-    "hasAuthority": "role", "hasAnyAuthority": "role", "hasIpAddress": "role",
+    "hasAuthority": "role", "hasAnyAuthority": "role",
 }
 _ORDER_CONSTANTS = {"HIGHEST_PRECEDENCE": -(2 ** 31), "LOWEST_PRECEDENCE": 2 ** 31 - 1}
 _BASIC_AUTH_ORDER = 2 ** 31 - 1 - 5
@@ -73,6 +73,7 @@ class MethodSecurity:
     secured: bool
     jsr250: bool
     source: tuple[str, int] | None
+    resolved: bool = True  # False: an enabling flag value could not be read
 
 
 @dataclass
@@ -213,13 +214,18 @@ def _chain_match(c: Chain, path: str) -> int:
     return m
 
 
-def select(sec: SecurityModel, path: str, method: str) -> tuple[Chain | None, MatchRule | None, bool]:
-    """(owning chain, first matching rule, ambiguous) for a request."""
+def select(sec: SecurityModel, path: str, method: str, *,
+           reactive: bool | None = None) -> tuple[Chain | None, MatchRule | None, bool]:
+    """(owning chain, first matching rule, ambiguous) for a request.
+
+    `reactive` (when not None) restricts the chains to servlet or WebFlux ones.
+    Callers must consult `ignored()` before `select()`: ignoring rules bypass every chain."""
     if path == UNRESOLVED_PATH:
         return None, None, True
-    amb = any(not r.resolved for r in sec.ignoring)
+    amb = reactive is not True and any(not r.resolved for r in sec.ignoring)
     path = _norm_path(path)
-    keyed = sorted(enumerate(sec.chains), key=lambda p: (
+    chains = [(i, c) for i, c in enumerate(sec.chains) if reactive is None or c.reactive == reactive]
+    keyed = sorted(chains, key=lambda p: (
         0 if p[1].order_unknown else 1,
         p[1].order if p[1].order is not None else 2 ** 40, p[0]))
     ordered = [c for _, c in keyed]
@@ -250,8 +256,14 @@ def select(sec: SecurityModel, path: str, method: str) -> tuple[Chain | None, Ma
     return owner, None, amb
 
 
-def ignored(sec: SecurityModel, path: str, method: str) -> tuple[MatchRule | None, bool]:
-    """(first `ignoring` rule that definitely matches, an unresolved one might)."""
+def ignored(sec: SecurityModel, path: str, method: str, *,
+            reactive: bool | None = None) -> tuple[MatchRule | None, bool]:
+    """(first `ignoring` rule that definitely matches, an unresolved one might).
+
+    Callers must consult this before `select()`. `WebSecurity` ignoring is servlet-only:
+    with `reactive=True` the result is always `(None, False)`."""
+    if reactive is True:
+        return None, False
     if path == UNRESOLVED_PATH:
         return None, True
     path = _norm_path(path)
@@ -268,6 +280,11 @@ def ignored(sec: SecurityModel, path: str, method: str) -> tuple[MatchRule | Non
 
 
 # -- expression helpers ------------------------------------------------------
+
+def _an(a) -> str:
+    """Annotation simple name: the last dotted segment."""
+    return a.name.rsplit(".", 1)[-1]
+
 
 def _simple(name: str | None) -> str:
     out, depth = [], 0
@@ -619,6 +636,12 @@ class _Walk:
         name = c["name"]
         if name == "ignoring" and st.mode == "web":
             st.mode = "ignoring"
+        elif st.mode == "ignoring" and name == "anyRequest":
+            self.rules.append(MatchRule(None, None, "permitAll", self.t.file, c.get("line", 0)))
+        elif st.mode == "ignoring" and name not in _REGISTRY_MATCHERS and c.get("args"):
+            self.rules.append(MatchRule([], None, "permitAll", self.t.file, self.line_of(c),
+                                        resolved=False,
+                                        reason=f"ignoring().{name}(...) is not modeled"))
         elif st.mode == "ignoring" and name in _REGISTRY_MATCHERS:
             sp = self.spec(name, c.get("args") or [], c)
             self.rules.append(MatchRule(sp.patterns if sp.resolved else [], sp.methods, "permitAll",
@@ -746,18 +769,25 @@ class _Walk:
         return [(p, method) for p in pats], rx, None
 
 
+_SPEL_ATOM = re.compile(
+    r"has(?:Role|AnyRole|Authority|AnyAuthority)\(\s*(?:'[^']*'|\"[^\"]*\")"
+    r"(?:\s*,\s*(?:'[^']*'|\"[^\"]*\"))*\s*\)"
+    r"|isAuthenticated\(\)|isFullyAuthenticated\(\)|fullyAuthenticated|authenticated")
+
+
 def _spel_verdict(s: str) -> str:
     s = s.strip()
     if s in ("permitAll", "permitAll()", "true"):
         return "access_permit"
-    if "permitAll" in s or re.search(r"\btrue\b", s) or "@" in s or "isAnonymous" in s \
-            or "hasIpAddress" in s:
-        return "unknown"
     if s in ("denyAll", "denyAll()", "false"):
         return "denyAll"
-    if s in ("isAuthenticated()", "authenticated"):
-        return "authenticated"
-    return "role"
+    if s in ("isAnonymous()", "anonymous"):
+        return "anonymous"
+    atoms = _SPEL_ATOM.findall(s)
+    rest = re.sub(r"\band\b|\bor\b|&&|\|\||[()\s]", "", _SPEL_ATOM.sub("", s))
+    if not atoms or rest:
+        return "unknown"
+    return "role" if any(x.startswith("has") for x in atoms) else "authenticated"
 
 
 # -- model construction ------------------------------------------------------
@@ -789,7 +819,7 @@ class _Builder:
         return "WebSecurityConfigurerAdapter" in names
 
     def _is_bean(self, m: Method) -> bool:
-        return any(a.name.rsplit(".", 1)[-1] == "Bean" for a in m.annotations)
+        return any(_an(a) == "Bean" for a in m.annotations)
 
     def _method(self, f, t, m, adapter, chains, ignoring) -> None:
         rt = _simple(m.return_type)
@@ -799,9 +829,23 @@ class _Builder:
         elif adapter and m.name == "configure" and first == "HttpSecurity":
             chains.append(self._chain(f, t, m, t.name, _order_ann(m, t, adapter_fallback=True), first))
         elif adapter and m.name == "configure" and first == "WebSecurity":
-            ignoring.extend(self._ignoring(f, t, m, {m.params[0].name}, m.body))
+            ignoring.extend(self._cond_rules(f, t, m, self._ignoring(f, t, m, {m.params[0].name}, m.body)))
         elif self._is_bean(m) and rt == "WebSecurityCustomizer":
-            ignoring.extend(self._customizer(f, t, m))
+            ignoring.extend(self._cond_rules(f, t, m, self._customizer(f, t, m)))
+
+    def _conditional(self, f, t, m) -> str | None:
+        """Reason when the method, its type or an enclosing type is @Profile/@Conditional*."""
+        anns = list(m.annotations)
+        cur, seen = t, set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            anns += cur.annotations
+            cur = self.index.resolve_type(cur.outer, f) if cur.outer else None
+        for a in anns:
+            n = _an(a)
+            if n == "Profile" or n.startswith("Conditional"):
+                return f"is conditional (@{n}); it may be inactive"
+        return None
 
     def _order_of(self, f, t, ann) -> tuple[int | None, str | None]:
         if ann is None:
@@ -823,10 +867,9 @@ class _Builder:
         reasons: list[str] = []
         if order_err:
             reasons.append(order_err)
-        for ann_ in list(m.annotations) + list(t.annotations):
-            if ann_.name == "Profile" or ann_.name.startswith("Conditional"):
-                reasons.append(f"chain bean is conditional (@{ann_.name}); it may be inactive")
-                break
+        cond = self._conditional(f, t, m)
+        if cond:
+            reasons.append(f"chain bean {cond}")
         if first not in _BUILDER_TYPES:
             reasons.append("chain method has no HttpSecurity/ServerHttpSecurity parameter")
             return Chain(name, t.file, m.line, order, None, [], False, "; ".join(reasons),
@@ -839,6 +882,15 @@ class _Builder:
                      w.matchers_regex, bool(order_err))
 
     # -- ignoring
+
+    def _cond_rules(self, f, t, m, rules: list[MatchRule]) -> list[MatchRule]:
+        cond = self._conditional(f, t, m)
+        if not cond:
+            return rules
+        reason = f"ignoring source {cond}"
+        out = [MatchRule([], r.methods, r.verdict, r.file, r.line, r.regex, False, reason)
+               for r in rules]
+        return out or [MatchRule([], None, "permitAll", t.file, m.line, resolved=False, reason=reason)]
 
     def _ignoring(self, f, t, m, params, body) -> list[MatchRule]:
         w = _Walk(self, f, t, m, "web")
@@ -942,7 +994,7 @@ class _Builder:
         for f in self.model.files:
             for t in iter_types(f):
                 for a in t.annotations:
-                    if a.name != "Import":
+                    if _an(a) != "Import":
                         continue
                     v = a.args.get("value")
                     items = v.get("items", []) if isinstance(v, dict) and v.get("k") == "array" else [v]
@@ -964,6 +1016,7 @@ class _Builder:
 
     def _method_security(self) -> MethodSecurity:
         pre = sec = jsr = False
+        self._ms_resolved = True
         source: tuple[str, int] | None = None
         wanted = ("EnableMethodSecurity", "EnableGlobalMethodSecurity", "EnableReactiveMethodSecurity")
         for f in self.model.files:
@@ -978,20 +1031,20 @@ class _Builder:
                     p, s, j = self._flags(ann, af, t)
                     pre, sec, jsr = pre or p, sec or s, jsr or j
                     source = source or (f.path, a.line)
-        return MethodSecurity(pre, sec, jsr, source)
+        return MethodSecurity(pre, sec, jsr, source, self._ms_resolved)
 
     def _enable_ann(self, a, f, wanted):
-        if a.name in wanted:
+        if _an(a) in wanted:
             return a, f
-        if a.name in ("Override", "Bean", "Configuration"):
+        if _an(a) in ("Override", "Bean", "Configuration"):
             return None
         decl = self.index.resolve_type(a.name, f)
         if decl is not None and decl.kind == "annotation":
             df = self.index.file_of(decl)
             for inner in decl.annotations:
-                if inner.name in wanted:
+                if _an(inner) in wanted:
                     return inner, df
-                got = self._enable_ann(inner, df, wanted) if inner.name != a.name else None
+                got = self._enable_ann(inner, df, wanted) if _an(inner) != _an(a) else None
                 if got is not None:
                     return got
         return None
@@ -1002,10 +1055,12 @@ class _Builder:
             if e is None:
                 return default
             v = self._bool(e, f, t)
+            if v is None:
+                self._ms_resolved = False
             return bool(v)  # unresolvable counts as not enabled
-        if a.name == "EnableReactiveMethodSecurity":
+        if _an(a) == "EnableReactiveMethodSecurity":
             return True, False, False
-        if a.name == "EnableMethodSecurity":
+        if _an(a) == "EnableMethodSecurity":
             return flag("prePostEnabled", True), flag("securedEnabled", False), flag("jsr250Enabled", False)
         return flag("prePostEnabled", False), flag("securedEnabled", False), flag("jsr250Enabled", False)
 
@@ -1013,11 +1068,11 @@ class _Builder:
 def _order_ann(m: Method, t: TypeDecl, adapter_fallback: bool = False):
     """(@Order annotation or None, order when absent) for a chain method."""
     for a in m.annotations:
-        if a.name == "Order":
+        if _an(a) == "Order":
             return a, None
     if adapter_fallback:
         for a in t.annotations:
-            if a.name == "Order":
+            if _an(a) == "Order":
                 return a, None
         return None, _ADAPTER_DEFAULT_ORDER
     return None, None

@@ -173,3 +173,70 @@ def test_method_security_variants_and_external_import(tmp_path):
     ms = sec.method_security
     assert (ms.pre_post, ms.secured, ms.jsr250) == (False, False, True) and ms.source[0].endswith("A.java")
     assert "AcmeSecurityConfig" in sec.external_config
+
+
+_MIXED = ('package com.x; class C { '
+          '@Bean SecurityFilterChain s(HttpSecurity http) { http.authorizeHttpRequests(a -> a.anyRequest().permitAll()); return http.build(); } '
+          '@Bean SecurityWebFilterChain r(ServerHttpSecurity http) { return http.authorizeExchange(e -> e.anyExchange().authenticated()).build(); } }')
+
+
+def test_select_filters_by_reactive_flavour(tmp_path):
+    sec = _sec(tmp_path, {"src/main/java/com/x/C.java": _MIXED})
+    chain, rule, amb = S.select(sec, "/x", "GET", reactive=True)
+    assert chain.name == "r" and rule.verdict == "authenticated" and not amb
+    chain, rule, amb = S.select(sec, "/x", "GET", reactive=False)
+    assert chain.name == "s" and rule.verdict == "permitAll" and not amb
+
+
+def test_servlet_ignoring_does_not_apply_to_reactive(tmp_path):
+    src = _MIXED[:-2] + ' @Bean WebSecurityCustomizer z() { return w -> w.ignoring().antMatchers("/i/**").antMatchers(dyn()); } }'
+    sec = _sec(tmp_path, {"src/main/java/com/x/C.java": src})
+    assert S.ignored(sec, "/i/a", "GET", reactive=True) == (None, False)
+    assert S.ignored(sec, "/i/a", "GET")[0] is not None or S.ignored(sec, "/i/a", "GET")[1]
+    assert S.select(sec, "/i/a", "GET", reactive=True)[2] is False
+    assert S.select(sec, "/i/a", "GET", reactive=False)[2] is True
+
+
+def test_conditional_ignoring_sources_are_unresolved(tmp_path):
+    src = ('package com.x; @Profile("dev") class Outer { static class In { '
+           '@Bean WebSecurityCustomizer z() { return w -> w.ignoring().antMatchers("/i/**"); } '
+           '@Bean SecurityFilterChain c(HttpSecurity http) { return http.build(); } } '
+           '@Bean @ConditionalOnProperty("x") WebSecurityCustomizer y() { return w -> w.ignoring().antMatchers("/j/**"); } }')
+    sec = _sec(tmp_path, {"src/main/java/com/x/C.java": src})
+    assert len(sec.ignoring) == 2 and all(not r.resolved and "conditional" in r.reason for r in sec.ignoring)
+    assert S.ignored(sec, "/i/a", "GET") == (None, True)
+    assert not sec.chains[0].resolvable and "conditional" in sec.chains[0].reason
+
+
+def test_ignoring_any_request_and_unrecognised_calls(tmp_path):
+    src = ('package com.x; class C { '
+           '@Bean WebSecurityCustomizer a() { return w -> w.ignoring().anyRequest(); } '
+           '@Bean WebSecurityCustomizer b() { return w -> w.ignoring().custom(x); } }')
+    sec = _sec(tmp_path, {"src/main/java/com/x/C.java": src})
+    assert sec.ignoring[0].patterns is None and sec.ignoring[0].resolved
+    assert sec.ignoring[1].resolved is False and "custom" in sec.ignoring[1].reason
+    assert S.ignored(sec, "/anything", "POST")[0] is sec.ignoring[0]
+
+
+def test_ip_allow_list_and_access_expressions_are_unknown(tmp_path):
+    _, c = _one(tmp_path, 'http.authorizeHttpRequests(a -> a.requestMatchers("/1").hasIpAddress("10.0.0.0/8")'
+                '.requestMatchers("/2").access("hasIpAddress(\'10.0.0.1\')")'
+                '.requestMatchers("/3").access("!isAuthenticated()")'
+                '.requestMatchers("/4").access("hasRole(\'A\') and isAuthenticated()")'
+                '.requestMatchers("/5").access("isFullyAuthenticated()")'
+                '.requestMatchers("/6").access("hasPermission(#id, \'x\')")'
+                '.anyRequest().authenticated()); return http.build();')
+    assert [r.verdict for r in c.rules] == ["unknown", "unknown", "unknown", "role", "authenticated",
+                                            "unknown", "authenticated"]
+
+
+def test_qualified_annotations_and_unreadable_method_security_flag(tmp_path):
+    src = ('package com.x; @org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity(securedEnabled = Flags.on()) '
+           'class C { @org.springframework.context.annotation.Bean @org.springframework.core.annotation.Order(3) '
+           'SecurityFilterChain c(HttpSecurity http) { return http.build(); } }')
+    sec = _sec(tmp_path, {"src/main/java/com/x/C.java": src})
+    assert sec.chains[0].order == 3
+    ms = sec.method_security
+    assert ms.pre_post and not ms.secured and ms.resolved is False
+    sec2 = _sec(tmp_path / "b", {"src/main/java/com/x/C.java": "package com.x; @EnableMethodSecurity class C {}"})
+    assert sec2.method_security.resolved is True
