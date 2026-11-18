@@ -330,3 +330,9 @@ def test_constructor_decorator_is_kept(tmp_path):
     f = _lower(tmp_path, {"a.ts": "class A { @constructor() m() {} }\n"})["a.ts"]
     decs = [d for fn in f.functions for d in fn.decorators]
     assert "constructor" in {d["callee"].get("id") for d in decs}
+
+
+def test_frontend_source_has_no_literal_separator_characters():
+    from checks.jsengine import frontend_ts
+    src = Path(frontend_ts.__file__).read_text(encoding="utf-8")
+    assert not any(c in src for c in "\u2028\u2029\ufffd")

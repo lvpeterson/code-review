@@ -23,7 +23,7 @@ from checks.jsengine.ir import FileIR, load_file
 from checks.jsengine.project import SOURCE_EXTS, ProjectModel, _decode
 
 _LANGS: dict[str, Language] = {}
-_LINE_BREAK = re.compile("\r\n|[\n\r  ]")
+_LINE_BREAK = re.compile("\r\n|[\n\r\u2028\u2029]")
 
 FN_TYPES = frozenset({
     "function_declaration", "generator_function_declaration", "function_expression", "function",
@@ -89,14 +89,14 @@ def _unescape(raw: str) -> str:
             m = re.match(r"\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4})", raw[i:])
             if m:
                 code = int(m.group(1) or m.group(2), 16)
-                out.append(chr(code) if code <= 0x10FFFF else "�")
+                out.append(chr(code) if code <= 0x10FFFF else "\ufffd")
                 i += m.end()
             else:
                 out.append("u")
         elif c == "\r":
             if i < n and raw[i] == "\n":
                 i += 1
-        elif c in "\n  ":
+        elif c in "\n\u2028\u2029":
             pass
         else:
             out.append(c)
