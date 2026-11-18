@@ -484,11 +484,28 @@ def _render_standalone_finding(finding: Finding, target_path: Path, item_id: str
     </div>"""
 
 
+# Findings that can drive a per-route Authentication row: the missing-auth ids
+# plus the Ruby engine's "could not be determined" finding.
+_AUTH_ROW_IDS = MISSING_AUTH_IDS | {"RB-AUTHN-001", "RB-AUTHN-002"}
+
+
 def _render_auth_route_row(route: Route, auth_finding: Finding | None, target_path: Path) -> str:
     ide_link = _vscode_uri(target_path, route.file, route.line)
     methods_badges = "".join(f'<span class="method m-{_esc(m.lower())}">{_esc(m)}</span>' for m in route.methods)
 
-    if route.auth_decorators:
+    auth_meta = route.meta.get("auth") if isinstance(route.meta, dict) else None
+    state = auth_meta.get("state") if isinstance(auth_meta, dict) else None
+    if state == "unknown":
+        # Never render an unresolved verdict as covered.
+        status_sev = auth_finding.severity if auth_finding is not None else "medium"
+        status_text = "unknown (REVIEW)"
+    elif state == "unprotected":
+        status_sev = auth_finding.severity if auth_finding is not None else "medium"
+        status_text = "no authentication"
+    elif state == "anonymous":
+        status_sev = "info"
+        status_text = "explicitly public"
+    elif route.auth_decorators:
         status_sev = "clean"
         status_text = ", ".join(f"@{d}" for d in route.auth_decorators)
     elif route.explicit_access == "PermitAll":
@@ -550,7 +567,7 @@ def _render_auth_tab(results: list[ScanResult], target_path: Path, item_ids: ite
         for route in result.routes:
             total_routes += 1
             auth_finding = next(
-                (f for f in result.findings if f.check_id in MISSING_AUTH_IDS and f.route is route), None
+                (f for f in result.findings if f.check_id in _AUTH_ROW_IDS and f.route is route), None
             )
             rows_html += _render_auth_route_row(route, auth_finding, target_path)
 
