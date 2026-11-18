@@ -55,6 +55,16 @@ def test_dnl_authz_findings_render_in_auth_tab():
     assert not _is_auth_finding(dnl_finding("DNL-CFG-001", "medium", "t", "d", "a.cs", 1))
 
 
+def test_js_authz_findings_render_in_auth_tab():
+    from core.html_report import _is_auth_finding
+    from core.models import Finding
+    for cid in ("JS-AUTHZ-001", "JS-AUTHZ-002"):
+        assert _is_auth_finding(Finding(check_id=cid, severity="medium", title="t",
+                                        description="d", file="a.js", line=1))
+    assert not _is_auth_finding(Finding(check_id="JS-CFG-001", severity="medium", title="t",
+                                        description="d", file="a.js", line=1))
+
+
 def test_sarif_download_is_named_after_the_report():
     from pathlib import Path
     from core.html_report import render_html

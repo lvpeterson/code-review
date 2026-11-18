@@ -69,8 +69,8 @@ def _worst_severity(findings: list[Finding]) -> str:
 
 
 def _is_auth_finding(finding: Finding) -> bool:
-    # DNL-AUTHZ-* are the legacy .NET equivalents of AUTH-* (missing / weak auth on a route).
-    return finding.check_id.startswith(("AUTH-", "DNL-AUTHZ-"))
+    # DNL-AUTHZ-* (.NET) and JS-AUTHZ-* (JS/TS) are the engine equivalents of AUTH-*.
+    return finding.check_id.startswith(("AUTH-", "DNL-AUTHZ-", "JS-AUTHZ-"))
 
 
 def _non_auth_findings_for_route(route: Route, findings: list[Finding]) -> list[Finding]:
