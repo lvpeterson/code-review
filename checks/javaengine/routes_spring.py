@@ -554,7 +554,8 @@ class _Functional:
                         roots.append((f, t, m))
         results = {id(m): self._root(f, t, m) for f, t, m in roots}
         inlined = {c for cs in self.edges.values() for c in cs}
-        reach = {id(m) for _f, _t, m in roots if id(m) not in inlined}
+        beans = {id(m) for f, _t, m in roots if self._is_bean(m, f)}  # served on their own too
+        reach = {id(m) for _f, _t, m in roots if id(m) not in inlined or id(m) in beans}
         todo = list(reach)
         while todo:
             for c in self.edges.get(todo.pop(), ()):
@@ -563,9 +564,12 @@ class _Functional:
                     todo.append(c)
         out: list[Route] = []
         for _f, _t, m in roots:  # a method only inlined from a cycle is still emitted once
-            if id(m) not in inlined or id(m) not in reach:
+            if id(m) in beans or id(m) not in inlined or id(m) not in reach:
                 out.extend(results[id(m)])
         return out
+
+    def _is_bean(self, m: Method, f: FileIR) -> bool:
+        return "Bean" in self.helper._names([(a, f) for a in m.annotations])
 
     @staticmethod
     def _is_router(m: Method) -> bool:
@@ -574,10 +578,13 @@ class _Functional:
 
     def _root(self, f: FileIR, t: TypeDecl, m: Method) -> list[Route]:
         self.f, self.t, self.m = f, t, m
+        # The base path comes from the root (bean) method's module; an inlined helper in
+        # another module is still served under the root's configuration.
         self.cfg_prefix = self.helper._prefix(f.path, "webflux")
         self.cur: list[Route] = []
         self.stack = [id(m)]
         self.partial = bool(m.partial or self.helper._header_partial(t))
+        self._returns(m.body)
         self._visit(m.body, [()])
         return self.cur
 
@@ -614,14 +621,7 @@ class _Functional:
             self._router_arg(args[1], inner, c)
         elif name in _FN_JOIN and builder and len(args) == 1:
             self._visit(obj, alts)
-            if name == "add":
-                self._router_arg(args[0], alts, c)
-            else:
-                hits = self._hits(args[0])
-                if hits:
-                    self._use_helpers(hits, alts, c)
-                else:
-                    self._visit(args[0], alts)
+            self._router_arg(args[0], alts, c)
         else:
             hits = self._hits(c)
             if hits:
@@ -641,7 +641,7 @@ class _Functional:
     def _use_helpers(self, hits, alts: list[tuple], c: dict) -> None:
         for owner, hm in hits:
             if id(hm) in self.stack:  # recursion: the prefix cannot be applied
-                self._placeholder(c, c.get("name") or _UNRESOLVED)
+                self._placeholder(c, hm.name)
             else:
                 self._inline(owner, hm, alts)
 
@@ -652,6 +652,7 @@ class _Functional:
         self.f, self.t, self.m = self.index.file_of(owner), owner, hm
         self.partial = bool(saved[3] or hm.partial or self.helper._header_partial(owner))
         try:
+            self._returns(hm.body)
             self._visit(hm.body, alts)
         finally:
             self.f, self.t, self.m, self.partial = saved
@@ -677,11 +678,27 @@ class _Functional:
         while isinstance(e, dict) and e.get("k") == "call":
             n = e.get("name")
             args = e.get("args") or []
-            if n in ("route", "andRoute", "nest", "andNest", "build") or n in _FN_VERBS \
+            # `build()` only counts when the chain starts at the `route()` builder
+            if n in ("route", "andRoute", "nest", "andNest") or n in _FN_VERBS \
                     or (n == "path" and len(args) == 2):
                 return True
             e = e.get("obj")
         return False
+
+    def _returns(self, body) -> None:
+        """A returned call that is neither a known helper nor a router expression is unknown."""
+        todo = [body]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, list):
+                todo.extend(node)
+            elif isinstance(node, dict) and node.get("k") != "lambda":
+                e = node.get("e")
+                if node.get("k") == "return" and isinstance(e, dict) and e.get("k") == "call":
+                    if not self._hits(e) and not self._structural(e):
+                        self._placeholder(e, e.get("name") or _UNRESOLVED)
+                else:
+                    todo.extend(v for v in node.values() if isinstance(v, (dict, list)))
 
     def _placeholder(self, at: dict, ref: str) -> None:
         line = at.get("line", self.m.line)
@@ -758,7 +775,7 @@ class _Functional:
             partial = self.partial or hm.partial
         else:
             file, line, start, end = self.f.path, hline, hline, hline
-            name = handler["name"] if isinstance(handler, dict) and handler.get("k") == "mref" \
+            name = handler["name"] if isinstance(handler, dict) and handler.get("k") in ("mref", "call") \
                 else self.m.name
             meta_handler = (None, name, None)
             partial = self.partial

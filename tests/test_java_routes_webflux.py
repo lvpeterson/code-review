@@ -184,4 +184,64 @@ class R {
   @Bean RouterFunction<ServerResponse> api(H h) { return route(GET("/x"), unknownHandler()); }
 }
 ''')})
-    assert rs[0].meta["handler"] == (None, "api", None)
+    assert rs[0].meta["handler"] == (None, "unknownHandler", None)
+
+
+def test_bean_helper_is_served_standalone_and_nested(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(H h) { return nest(path("/api"), users(h)); }
+  @Bean RouterFunction<ServerResponse> users(H h) { return route(GET("/users"), h::go); }
+}
+''')})
+    assert _pairs(rs) == [("/api/users", ("GET",)), ("/users", ("GET",))]
+
+
+def test_and_with_unresolved_router_argument_gets_placeholder(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(H h, Ext ext) {
+    return route(GET("/x"), h::go).and(ext.routes()).andOther(ext.more());
+  }
+}
+''')})
+    assert sorted(r.path for r in rs) == ["/x", "<unresolved>", "<unresolved>"]
+    ph = [r for r in rs if r.path == "<unresolved>"]
+    assert all(r.meta["path_unresolved"] and r.meta["methods_unresolved"] for r in ph)
+    assert sorted(r.handler_name for r in ph) == ["more", "routes"]
+
+
+def test_unresolved_build_receiver_is_not_structural(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(H h, Ext ext) {
+    return nest(path("/a"), ext.builder().build())
+        .and(route().GET("/ok", h::go).build());
+  }
+}
+''')})
+    assert _pairs(rs) == [("/ok", ("GET",)),
+                          ("<unresolved>", ("GET", "POST", "PUT", "DELETE", "PATCH"))]
+
+
+def test_root_returning_unresolved_call_gets_placeholder(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(Ext ext) {
+    return ext.routes();
+  }
+}
+''')})
+    assert len(rs) == 1 and rs[0].path == "<unresolved>" and rs[0].meta["path_unresolved"]
+    assert rs[0].meta["handler"] == (None, "routes", None)
+
+
+def test_handler_tuple_names_callee_and_recursion_names_helper(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  @Bean RouterFunction<ServerResponse> api(H h) {
+    return route(GET("/x"), make()).and(nest(path("/r"), api(h)));
+  }
+}
+''')})
+    assert sorted((r.path, r.meta["handler"][1]) for r in rs) == [("/x", "make"), ("<unresolved>", "api")]
