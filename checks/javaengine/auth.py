@@ -150,11 +150,13 @@ def _locate(model, route):
         return t, f, hits[0] if len(hits) == 1 else None  # same-line overloads: unpinned
     f = model.file(route.file)
     if f is not None:
-        for t in iter_types(f):
-            for m in t.methods:
-                if (m.line == route.line and m.name == route.handler_name
-                        and not m.is_constructor):
-                    return t, f, m
+        hits = [(t, m) for t in iter_types(f) for m in t.methods
+                if m.line == route.line and m.name == route.handler_name
+                and not m.is_constructor]
+        if len(hits) == 1:
+            return hits[0][0], f, hits[0][1]
+        if hits:  # same-line overloads: unpinned
+            return hits[0][0], f, None
     return None
 
 

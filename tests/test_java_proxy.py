@@ -39,3 +39,12 @@ def test_inherited_annotated_method_is_flagged(tmp_path):
 
 def test_unannotated_target_is_not_flagged(tmp_path):
     assert _find(tmp_path, "package com.x; class S { void a() { b(); } void b() {} }") == []
+
+
+def test_static_target_is_not_flagged(tmp_path):
+    assert _find(tmp_path, "package com.x; class S { void a() { b(); } @Transactional static void b() {} }") == []
+
+
+def test_super_call_is_not_flagged(tmp_path):
+    fs = _find(tmp_path, "package com.x; class B { @Async void b() {} } class S extends B { void a() { super.b(); } }")
+    assert fs == []

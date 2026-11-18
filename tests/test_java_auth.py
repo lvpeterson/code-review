@@ -329,3 +329,15 @@ def test_line_fallback_requires_handler_name(tmp_path):
     route.meta.pop("handler", None)
     route.handler_name = "unrelated"
     assert auth._locate(m, route) is None
+
+
+def test_line_fallback_same_line_overloads_are_unpinned(tmp_path):
+    from checks.javaengine import auth
+    ctl = ('package com.x; @RestController class C {\n'
+           '  @PreAuthorize("hasRole(\'A\')") @GetMapping("/a") public String get(Long id) { return ""; } public String get(String n) { return ""; } }')
+    write_tree(tmp_path, {"src/main/java/com/x/C.java": ctl})
+    m = fresh_model(tmp_path)
+    route = routes_spring.discover(m)[0]
+    route.meta.pop("handler", None)
+    found = auth._locate(m, route)
+    assert found is not None and found[2] is None
