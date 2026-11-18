@@ -106,3 +106,37 @@ def test_degraded_flag_is_stamped(tmp_path, monkeypatch):
     js = [r for r in res if r.framework == "express"][0]
     assert js.degraded == helper.DEGRADED_REASON
     assert all(f.confidence == "REVIEW" for f in js.findings if f.check_id.startswith("JS-"))
+
+
+def test_forced_hono_on_express_project_keeps_project_findings(tmp_path, monkeypatch):
+    from checks.jsengine import helper
+    monkeypatch.setattr(helper, "find_node", lambda: None)
+    _w(tmp_path, {"package.json": _pkg(express="^4"), "server.js": _EXPRESS_APP,
+                  "cors.js": _CORS_USES})
+    res = _run(tmp_path, "hono")
+    assert len([f for f in res.findings if f.check_id == "JS-CFG-001"]) == 1
+
+
+def test_default_run_reports_project_findings_once(tmp_path, monkeypatch):
+    from checks.jsengine import helper
+    monkeypatch.setattr(helper, "find_node", lambda: None)
+    _w(tmp_path, {"package.json": _pkg(express="^4", hono="^4"), "server.js": _EXPRESS_APP,
+                  "cors.js": _CORS_USES})
+    results = enumerate_target(tmp_path, allow_degraded=True)
+    js = [r for r in results if r.language == "javascript"]
+    cfg = [f for r in js for f in r.findings if f.check_id == "JS-CFG-001"]
+    assert len(cfg) == 1
+
+
+def test_degraded_idor_and_sink_findings_are_review(tmp_path, monkeypatch):
+    from checks.jsengine import helper
+    monkeypatch.setattr(helper, "find_node", lambda: None)
+    _w(tmp_path, {"package.json": _pkg(express="^4"),
+                  "server.js": _EXPRESS_APP + "require('fs').readFile(req.query.f, () => {});\n"})
+    res = enumerate_target(tmp_path, allow_degraded=True)
+    js = [r for r in res if r.language == "javascript"]
+    found = [f for r in js for f in r.findings]
+    ids = {f.check_id for f in found}
+    assert any(i.startswith("IDOR") for i in ids), ids
+    assert ids - {"IDOR-001", "JS-AUTHZ-001"}, ids  # a dangerous-sink finding is present
+    assert all(f.confidence == "REVIEW" for f in found)

@@ -5,7 +5,8 @@ helper runs once per scan). Route discovery for both frameworks, the auth rules 
 project-wide rules run once per model; results are cached on `model.cache`. Findings
 tied to a framework's routes (JS-AUTHZ-001, IDOR-001) go to that framework's analyzer.
 Project-wide findings (JS-AUTHZ-002, JS-CFG-001, dangerous sinks) go to the owner: the
-first of express, hono that the detector returned. Next.js stays on its own analyzer.
+first of express, hono that runs in the scan, whatever the detector found, so a forced
+`--framework` never drops them. Next.js stays on its own analyzer.
 """
 from __future__ import annotations
 
@@ -17,19 +18,10 @@ from checks.jsengine.project import ProjectModel
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.registry import register
-from languages.javascript import detector
 from languages.javascript.dangerous_sinks import detect_dangerous_sinks
 
 _FRAMEWORKS = ("express", "hono")
 _DISCOVER = {"express": routes_express.discover, "hono": routes_hono.discover}
-
-
-def _owner(model: ProjectModel) -> str | None:
-    """The framework that reports project-wide findings, cached on the model."""
-    if "owner" not in model.cache:
-        found = detector.detect_frameworks(model.root)
-        model.cache["owner"] = next((f for f in _FRAMEWORKS if f in found), None)
-    return model.cache["owner"]
 
 
 def _guarded(model: ProjectModel, name: str, fn, default):
@@ -41,6 +33,15 @@ def _guarded(model: ProjectModel, name: str, fn, default):
         if note not in model.notes:
             model.notes.append(note)
         return default
+
+
+def _review(model: ProjectModel, findings: list[Finding]) -> list[Finding]:
+    """Findings from helpers that bypass js_finding are REVIEW when the IR is degraded
+    or approximate for their file."""
+    for f in findings:
+        if project.is_review(model, f.file):
+            f.confidence = "REVIEW"
+    return findings
 
 
 def _results(model: ProjectModel, target: Path) -> dict:
@@ -61,11 +62,13 @@ def _results(model: ProjectModel, target: Path) -> dict:
                 authz2.setdefault((f.file, f.line), f)
             else:
                 findings.append(f)
-        findings += _guarded(model, "idor", lambda: idor_checks.check_id_param_routes(routes), [])
+        findings += _review(model, _guarded(
+            model, "idor", lambda: idor_checks.check_id_param_routes(routes), []))
         out[fw] = (routes, findings)
     shared = list(authz2.values())
     shared += _guarded(model, "rules_cors", lambda: rules_cors.check(model), [])
-    shared += _guarded(model, "dangerous_sinks", lambda: detect_dangerous_sinks(target), [])
+    shared += _review(model, _guarded(
+        model, "dangerous_sinks", lambda: detect_dangerous_sinks(target), []))
     out["project"] = shared
     model.cache["js_results"] = out
     return out
@@ -85,12 +88,9 @@ class _JsAnalyzer(BaseFrameworkAnalyzer):
         return self._model
 
     def _owns_project_findings(self) -> bool:
-        owner = _owner(self.model)
-        if owner is None:
-            # Forced with --framework and nothing detected: the first analyzer to run takes them.
-            taken = self.model.cache.setdefault("owner_taken", self.framework)
-            return taken == self.framework
-        return owner == self.framework
+        # The first JS engine analyzer to run in a scan takes the project-wide findings.
+        taken = self.model.cache.setdefault("owner_taken", self.framework)
+        return taken == self.framework
 
     def find_routes(self) -> list[Route]:
         return list(_results(self.model, self.target_path)[self.framework][0])
