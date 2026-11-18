@@ -44,7 +44,17 @@ HELPERS = """
 """
 
 
-def build(tmp_path, body, extra=HELPERS, header="class C < ApplicationController", name="m"):
+_DEFAULT_GEMFILE = "gem 'devise'\n"  # a bare `current_user` is Devise's helper (fix round 4, D3)
+
+
+def build(tmp_path, body, extra=HELPERS, header="class C < ApplicationController", name="m",
+          gemfile=_DEFAULT_GEMFILE):
+    has_gemfile = (tmp_path / "Gemfile").exists() or (tmp_path / "Gemfile.lock").exists()
+    if gemfile is None:
+        for n in ("Gemfile", "Gemfile.lock"):
+            (tmp_path / n).unlink(missing_ok=True)
+    elif not has_gemfile:
+        (tmp_path / "Gemfile").write_text(gemfile, encoding="utf-8")
     ind = "\n".join("    " + ln for ln in body.split("\n"))
     src = f"{header}\n  def {name}\n{ind}\n  end\n{extra}\nend\n"
     (tmp_path / "c.rb").write_text(src, encoding="utf-8")
@@ -581,8 +591,8 @@ def test_i6_r3_identity_calls_unresolved(tmp_path):
                   "  def current_user\n    @u ||= current_account\n  end\n",
                   "  def current_user\n    current_admin\n  end\n  def current_admin\n    User.guest\n  end\n"]:
         reset_cache()
-        v, reasons = not_denies(tmp_path, "head 401 unless current_user", extra=HELPERS + ident)
-        assert any("non-nil default" in r for r in reasons)
+        v, reasons = not_denies(tmp_path, "head 401 unless current_user", extra=HELPERS + ident, gemfile=None)
+        assert any("non-nil default" in r or "no known auth gem" in r for r in reasons)
 
 
 def test_i6_r3_devise_in_gemfile_makes_helper_acceptable(tmp_path):
@@ -596,3 +606,108 @@ def test_i6_r3_devise_in_gemfile_makes_helper_acceptable(tmp_path):
     (tmp_path / "Gemfile").unlink()
     (tmp_path / "Gemfile.lock").write_text("GEM\n  specs:\n    devise (4.9.3)\n", encoding="utf-8")
     assert classify(tmp_path, "head 401 unless current_user", extra=HELPERS + ident)[0] == DENIES
+
+
+# -- fix round 4: side-effect-free route helpers and identity methods -----------
+GUARD_S = "head 401 unless session[:user_id]"
+CG_S = "head 401 unless current_user"
+ID_LOOKUP = "  def current_user\n    User.find_by(id: session[:user_id])\n  end\n"
+ID_LOOKUP_IVAR = "  def current_user\n    @current_user ||= User.find_by(id: session[:user_id])\n  end\n"
+ID_MUT = "  def current_user\n    session[:user_id] = params[:u]\n    User.find_by(id: session[:user_id])\n  end\n"
+SETUP_PATH = "  def setup_user_path\n    session[:user_id] = params[:u]\n    \"/\"\n  end\n"
+
+
+def _idm(stmt):
+    return f"  def current_user\n    {stmt}\n    User.find_by(id: session[:user_id])\n  end\n"
+
+
+@pytest.mark.parametrize("body,ident", [
+    # a1-a3: project-defined *_path / *_url helper with side effects
+    ("setup_user_path\n" + GUARD_S, SETUP_PATH),
+    ("setup_user_path\n" + CG_S, SETUP_PATH + ID_LOOKUP),
+    ("setup_url\n" + CG_S,
+     "  def setup_url\n    cookies[:user_id] = params[:u]\n    \"/\"\n  end\n" + ID_LOOKUP),
+    # helper delegating to a mutating helper
+    ("outer_path\n" + GUARD_S,
+     "  def outer_path\n    inner_path\n  end\n  def inner_path\n    session[:user_id] = 1\n    \"/\"\n  end\n"),
+    # a4: identity method with a mutating body used as a bare prefix statement
+    ("current_user\n" + CG_S, ID_MUT),
+    # a5: the same method as the guard itself
+    (CG_S, ID_MUT),
+    # more side effects inside identity bodies
+    (CG_S, _idm("Current.user_id = params[:u]")),
+    (CG_S, _idm("cookies[:user_id] = params[:u]")),
+    (CG_S, _idm("session.delete(:x)")),
+    (CG_S, _idm("self.foo = 1")),
+    (CG_S, _idm("helper_unknown")),
+    (CG_S, _idm("yield")),
+    (CG_S, _idm("super")),
+    (CG_S, _idm("@current_user = params[:u]")),
+    (CG_S, _idm("$g = 1")),
+    (CG_S, "  def current_user\n    User.find_by(id: (session[:user_id] = params[:u]))\n  end\n"),
+    (CG_S, _idm("[1].each { |x| session[:user_id] = x }")),
+])
+def test_r4_side_effects_are_not_denies(tmp_path, body, ident):
+    v, reasons = not_denies(tmp_path, body, extra=HELPERS + ident)
+    assert reasons
+
+
+def test_r4_identity_side_effect_reason(tmp_path):
+    v, reasons = not_denies(tmp_path, CG_S, extra=HELPERS + ID_MUT)
+    assert any("identity method current_user has side effects" in r for r in reasons)
+
+
+def test_r4_x1_no_definition_no_gem(tmp_path):
+    v, reasons = not_denies(tmp_path, CG_S, gemfile=None)
+    assert any("identity method current_user not defined in the project and no known auth gem" in r
+               for r in reasons)
+    reset_cache()
+    not_denies(tmp_path, "current_user\n" + GUARD_S, gemfile=None)  # bare prefix atom
+    reset_cache()
+    not_denies(tmp_path, "head 401 unless logged_in?", gemfile=None)
+
+
+@pytest.mark.parametrize("gem", ["devise", "clearance", "sorcery", "authlogic", "rodauth", "warden"])
+def test_r4_known_auth_gems_accept_generated_identity(tmp_path, gem):
+    assert classify(tmp_path, CG_S, gemfile=f"gem 'rails'\ngem '{gem}'\n")[0] == DENIES
+    reset_cache()
+    (tmp_path / "Gemfile").unlink()
+    (tmp_path / "Gemfile.lock").write_text(f"GEM\n  specs:\n    {gem} (1.0)\n", encoding="utf-8")
+    assert classify(tmp_path, CG_S)[0] == DENIES
+
+
+@pytest.mark.parametrize("gemfile", ["gem 'rails'\ngem 'omniauth'\n", "gem 'rails'\n# gem 'devise'\n"])
+def test_r4_other_gems_do_not_count(tmp_path, gemfile):
+    not_denies(tmp_path, CG_S, gemfile=gemfile)
+
+
+def test_r4_generated_route_helper_before_guard_keeps_denies(tmp_path):
+    assert classify(tmp_path, "login_path\n" + CG_S)[0] == DENIES
+    reset_cache()
+    assert classify(tmp_path, "y = login_url(return_to: params[:r])\n" + GUARD_S, gemfile=None)[0] == DENIES
+
+
+def test_r4_pure_project_helper_keeps_denies(tmp_path):
+    ident = "  def home_path\n    root_path\n  end\n"
+    assert classify(tmp_path, "home_path\n" + GUARD_S, extra=HELPERS + ident, gemfile=None)[0] == DENIES
+    reset_cache()
+    ident = "  def home_path\n    x = params[:a].to_s\n    \"/h/#{x}\"\n  end\n"
+    assert classify(tmp_path, "home_path\n" + GUARD_S, extra=HELPERS + ident, gemfile=None)[0] == DENIES
+
+
+@pytest.mark.parametrize("gemfile", [_DEFAULT_GEMFILE, None])
+def test_r4_project_identity_lookup_keeps_denies(tmp_path, gemfile):
+    for ident in (ID_LOOKUP, ID_LOOKUP_IVAR,
+                  "  def current_user\n    return nil unless session[:user_id]\n"
+                  "    @current_user = User.find_by(id: session[:user_id])\n  end\n"):
+        reset_cache()
+        assert classify(tmp_path, CG_S, extra=HELPERS + ident, gemfile=gemfile)[0] == DENIES
+    reset_cache()
+    assert classify(tmp_path, "current_user\n" + CG_S, extra=HELPERS + ID_LOOKUP_IVAR, gemfile=gemfile)[0] == DENIES
+
+
+def test_r4_single_definitions():
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "languages/ruby/engine/deny.py").read_text(encoding="utf-8")
+    assert src.count("def _guard_unsafe(") == 1
+    assert src.count("def absent_branch(") == 1

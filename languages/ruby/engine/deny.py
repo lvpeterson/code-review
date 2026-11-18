@@ -61,6 +61,7 @@ _EXIT_KINDS = {"return", "next", "break", "redo", "retry"}
 _AND = {"and", "&&"}
 _PURE_OPERATORS = {"!", "not", "&&", "||", "and", "or", "==", "!=", "<", ">", "<=", ">=", "+", "-"}
 _OR = {"or", "||"}
+_AUTH_GEM_RE = re.compile(r"\b(devise|clearance|sorcery|authlogic|rodauth|warden)\b")
 
 
 def _is_known_authenticator(name: str) -> bool:
@@ -343,7 +344,7 @@ class _Run:
         self.denies: list[str] = []
         self.unknowns: list[str] = []
         self.dirty: list[str] = []      # identity-changing / unknown code seen so far
-        self._callee_taint: dict[int, list[str]] = {}
+        self._rec = 0                   # nesting of helper / identity body analysis
 
     def at(self, line: int, what: str) -> str:
         return f"{self.file}:{line} {what}"
@@ -467,11 +468,10 @@ class _Run:
         if r is None or r.kind == "self":
             if n in PURE_ROOTS and not e.args:
                 return True
-            if n.endswith(("_path", "_url")) and args_pure:
-                return True
+            if n.endswith(("_path", "_url")):
+                return args_pure and self._helper_pure(n)
             if (USER_VALUE_RE.match(n) or SIGNED_IN_PRED_RE.match(n)) and not e.args:
-                defs = self._identity_defs(n)
-                return all(self._identity_ok(c, 0) for c in defs) if defs else self._has_devise()
+                return self._identity_call_problem(n) is None
             return False
         if not args_pure:
             return False
@@ -584,104 +584,173 @@ class _Run:
             defs = list(_index(self.project).defs.get(n, []))
         return defs
 
-    def _has_devise(self) -> bool:
-        v = self.project.cache.get("deny_devise")
+    def _has_auth_gem(self) -> bool:
+        v = self.project.cache.get("deny_auth_gem")
         if v is None:
             v = False
             for name in ("Gemfile", "Gemfile.lock"):
-                if re.search(r"\bdevise\b", read_text_safe(self.project.root / name)):
+                text = "\n".join(ln for ln in read_text_safe(self.project.root / name).splitlines()
+                                 if not ln.lstrip().startswith("#"))
+                if _AUTH_GEM_RE.search(text):
                     v = True
-            self.project.cache["deny_devise"] = v
+            self.project.cache["deny_auth_gem"] = v
         return v
 
-    def _guard_unsafe(self, cond: Expr | None, line: int) -> str | None:
-        if self.dirty:
-            return self.at(line, f"absence guard not trusted: identity may change earlier ({self.dirty[0]})")
-        for e in _expr_tree(cond):
-            if e.kind != "call" or e.receiver is not None:
-                continue
-            if not (USER_VALUE_RE.match(e.name) or SIGNED_IN_PRED_RE.match(e.name)):
-                continue
-            if not all(self._identity_ok(c, 0) for c in self._identity_defs(e.name)):
-                return self.at(line, f"identity method {e.name} may return a non-nil default")
+    # -- side-effect-free route helpers and identity methods ----------------
+    def _helper_pure(self, n: str) -> bool:
+        """A receiver-less *_path / *_url call. No project definition: a
+        generated route helper. Otherwise pure only when its body is."""
+        idx = _index(self.project)
+        if n in idx.tricky or idx.wild:
+            return False
+        callee = self.project.find_method(self.cls, n) if self.cls else None
+        if callee is not None:
+            return self._body_pure(callee)
+        defs = idx.defs.get(n)
+        if not defs:
+            return True
+        return self.cls is None and all(self._body_pure(d) for d in defs)
+
+    def _body_pure(self, m: MethodIR) -> bool:
+        if self._rec >= MAX_DEPTH or m.partial:
+            return False
+        self._rec += 1
+        try:
+            return self._untrusted_stmts(m.body) is None
+        finally:
+            self._rec -= 1
+
+    def _identity_call_problem(self, n: str) -> str | None:
+        """Why a receiver-less identity-named call cannot be trusted (or None)."""
+        if n in _index(self.project).tricky:
+            return f"identity method {n} is redefined by alias / define_method / class_eval in the project"
+        defs = self._identity_defs(n)
+        if not defs:
+            if self._has_auth_gem():
+                return None
+            return f"identity method {n} not defined in the project and no known auth gem"
+        for c in defs:
+            p = self._identity_problem(c)
+            if p:
+                return p
         return None
 
-    def absent_branch(self, s: Stmt) -> str | None:
-        br = _absent_branch(s)
-        if br is None:
-            return None
-        why = self._guard_unsafe(s.cond, s.line)
-        if why:
-            self.unknowns.append(why)
-            return None
-        return br
+    def _lookup_arg_pure(self, e: Expr) -> bool:
+        return all(self._pure(a) for a in e.args + list(e.kwargs.values()))
 
-    def _identity_ok(self, m: MethodIR, depth: int) -> bool:
-        """Every return value of an identity method is a recognised lookup."""
-        if depth > 3:
-            return False
-        exprs, assigns = _return_exprs(m)
-        idx = _index(self.project)
+    def _identity_stmts_bad(self, stmts: list[Stmt], loc: dict) -> str | None:
+        """Identity bodies: prefix allowlist plus `@ivar ||= <lookup>`,
+        `@ivar = <lookup>`, `return <lookup>` / `return nil`."""
+        def val_ok(e: Expr | None) -> bool:
+            return e is None or self._pure(e) or self._ret_ok(e, loc, frozenset())
 
-        def ok(e: Expr | None, owner: MethodIR, loc: dict, seen: frozenset) -> bool:
-            if e is None:
+        for s in stmts:
+            k = s.kind
+            bad: str | None = None
+            if k in ("assign", "opassign"):
+                t = s.target
+                if t is None or t.kind not in ("ivar", "lvar"):
+                    bad = "assignment to a non-local target"
+                elif k == "opassign" and s.op != "||=":
+                    bad = f"operator assignment {s.op}"
+                elif not (self._ret_ok(s.expr, loc, frozenset()) or (t.kind == "lvar" and self._pure(s.expr))):
+                    bad = "assignment of a non-lookup value"
+            elif k in ("expr", "return"):
+                if not val_ok(s.expr):
+                    bad = "statement is not provably inert"
+            elif k == "if":
+                bad = None if val_ok(s.cond) else "condition is not pure"
+                bad = bad or self._identity_stmts_bad(s.then, loc) or self._identity_stmts_bad(s.orelse, loc)
+            elif k == "case":
+                if not val_ok(s.expr):
+                    bad = "case subject is not pure"
+                for c in s.then:
+                    if bad:
+                        break
+                    if not all(self._pure(x) for x in (c.cond.args if c.cond is not None else [])):
+                        bad = "case pattern is not pure"
+                    bad = bad or self._identity_stmts_bad(c.then, loc)
+                bad = bad or self._identity_stmts_bad(s.orelse, loc)
+            elif k == "begin":
+                for part in [s.then, s.orelse, s.ensure] + [rc.body for rc in s.rescues]:
+                    bad = bad or self._identity_stmts_bad(part, loc)
+            else:
+                bad = f"{k} is not allowed"
+            if bad:
+                return bad if bad.startswith("line ") else f"line {s.line}: {bad}"
+        return None
+
+    def _identity_problem(self, m: MethodIR) -> str | None:
+        """None when `m` is a side-effect-free identity lookup, else the reason."""
+        if self._rec >= MAX_DEPTH or m.partial:
+            return f"identity method {m.name} cannot be fully analysed (partial or too deep)"
+        self._rec += 1
+        try:
+            exprs, assigns = _return_exprs(m)
+            if not all(self._ret_ok(e, assigns, frozenset()) for e in exprs):
+                return f"identity method {m.name} may return a non-nil default"
+            bad = self._identity_stmts_bad(m.body, assigns)
+            return f"identity method {m.name} has side effects ({bad})" if bad else None
+        finally:
+            self._rec -= 1
+
+    def _ret_ok(self, e: Expr | None, loc: dict, seen: frozenset) -> bool:
+        """e is a recognised lookup (nil when the user is absent), built only
+        from side-effect-free sub-expressions."""
+        if e is None:
+            return True
+        k = e.kind
+        if k in ("nil", "false"):
+            return True
+        if k in ("ivar", "lvar"):
+            v = str(e.value)
+            if v in seen:
                 return True
-            k = e.kind
-            if k in ("nil", "false"):
-                return True
-            if k in ("ivar", "lvar"):
-                v = str(e.value)
-                if v in seen:
-                    return True
-                if k == "lvar":
-                    rs = loc.get(v)
-                    return bool(rs) and all(ok(r, owner, loc, seen | {v}) for r in rs)
-                allr = idx.ivar_assigns.get(v, [])
-                if not allr:
-                    return False
-                return all(ok(r, om, _return_exprs(om)[1], seen | {v}) for r, om in allr)
-            if k == "other" and e.value == "conditional" and len(e.args) == 3:
-                return ok(e.args[1], owner, loc, seen) and ok(e.args[2], owner, loc, seen)
-            if k != "call" or e.safe_nav:
+            if k == "lvar":
+                rs = loc.get(v)
+                return bool(rs) and all(self._ret_ok(r, loc, seen | {v}) for r in rs)
+            allr = _index(self.project).ivar_assigns.get(v, [])
+            if not allr:
                 return False
-            n = e.name
-            if _is_store_read(e):
-                return True
-            if n in _OR and e.receiver is not None:
-                return ok(e.receiver, owner, loc, seen) and all(ok(a, owner, loc, seen) for a in e.args)
-            if n in _AND and e.receiver is not None:
-                return all(ok(a, owner, loc, seen) for a in e.args)
-            if n in _LOOKUP_METHODS and e.receiver is not None and e.receiver.kind == "const":
-                return True
-            if n == "first" and e.receiver is not None and e.receiver.kind == "call" \
-                    and e.receiver.name == "where" and e.receiver.receiver is not None \
-                    and e.receiver.receiver.kind == "const":
-                return True
-            if n in _BOOL_WRAPPERS and e.receiver is not None and not e.args:
-                return ok(e.receiver, owner, loc, seen)
-            if e.receiver is None and (USER_VALUE_RE.match(n) or SIGNED_IN_PRED_RE.match(n)) and not e.args:
-                defs = self._identity_defs(n)
-                if not defs:
-                    return self._has_devise()
-                return all(self._identity_ok(c, depth + 1) for c in defs)
+            return all(self._ret_ok(r, _return_exprs(om)[1], seen | {v}) for r, om in allr)
+        if k == "other" and e.value == "conditional" and len(e.args) == 3:
+            cond = e.args[0]
+            return (self._pure(cond) or self._ret_ok(cond, loc, seen)) \
+                and self._ret_ok(e.args[1], loc, seen) and self._ret_ok(e.args[2], loc, seen)
+        if k != "call" or e.safe_nav or e.block is not None or e.block_pass is not None:
             return False
-
-        return all(ok(e, m, assigns, frozenset()) for e in exprs)
+        n = e.name
+        if _is_store_read(e):
+            return self._lookup_arg_pure(e)
+        if n in _OR and e.receiver is not None:
+            return self._ret_ok(e.receiver, loc, seen) and all(self._ret_ok(a, loc, seen) for a in e.args)
+        if n in _AND and e.receiver is not None:
+            return (self._pure(e.receiver) or self._ret_ok(e.receiver, loc, seen)) \
+                and all(self._ret_ok(a, loc, seen) for a in e.args)
+        if n in _LOOKUP_METHODS and e.receiver is not None and e.receiver.kind == "const":
+            return self._lookup_arg_pure(e)
+        if n == "first" and e.receiver is not None and e.receiver.kind == "call" \
+                and e.receiver.name == "where" and e.receiver.receiver is not None \
+                and e.receiver.receiver.kind == "const" and e.receiver.block is None \
+                and not e.args and self._lookup_arg_pure(e.receiver):
+            return True
+        if n in _BOOL_WRAPPERS and e.receiver is not None and not e.args:
+            return self._ret_ok(e.receiver, loc, seen)
+        if e.receiver is None and (USER_VALUE_RE.match(n) or SIGNED_IN_PRED_RE.match(n)) and not e.args:
+            return self._identity_call_problem(n) is None
+        return False
 
     def _guard_unsafe(self, cond: Expr | None, line: int) -> str | None:
         if self.dirty:
             return self.at(line, f"absence guard not trusted: identity may change earlier ({self.dirty[0]})")
-        idx = _index(self.project)
         for e in _expr_tree(cond):
             if e.kind != "call" or e.receiver is not None:
                 continue
             if not (USER_VALUE_RE.match(e.name) or SIGNED_IN_PRED_RE.match(e.name)):
                 continue
-            defs = [c for c in [self.project.find_method(self.cls, e.name) if self.cls else None] if c is not None]
-            if not defs and self.cls is None:
-                defs = idx.defs.get(e.name, [])
-            if not all(self._identity_ok(c, 0) for c in defs):
-                return self.at(line, f"identity method {e.name} may return a non-nil default")
+            why = self._identity_call_problem(e.name)
+            if why:
+                return self.at(line, why)
         return None
 
     def absent_branch(self, s: Stmt) -> str | None:
