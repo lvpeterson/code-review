@@ -719,25 +719,28 @@ class _Functional:
                     locs[node["name"]] = node
                 else:
                     todo.extend(v for v in node.values() if isinstance(v, (dict, list)))
-        for loc in locs.values():
-            init = loc.get("init")
-            if _base_type(loc.get("type")) in ("RouterFunction", "var") \
-                    and isinstance(init, dict) and init.get("k") == "call":
-                self._check_returned(init, locs)
+        routers = {n for n, loc in locs.items()
+                   if _base_type(loc.get("type")) in ("RouterFunction", "var")}
+        for n in routers:
+            init = locs[n].get("init")
+            if isinstance(init, dict) and not (init.get("k") == "name" and init.get("id") == n):
+                self._check_returned(init, locs, routers)
         for e in rets:
-            self._check_returned(e, locs)
+            self._check_returned(e, locs, routers)
 
-    def _check_returned(self, e: dict, locs: dict) -> None:
+    def _check_returned(self, e: dict, locs: dict, routers: set) -> None:
         k = e.get("k")
+        if k == "lit" and e.get("t") == "null":
+            return  # registers nothing
         if k == "call":
             if not self._hits(e) and not self._structural(e):
                 self._placeholder(e, e.get("name") or _UNRESOLVED)
         elif k == "cond":
             for branch in (e.get("a"), e.get("b")):
                 if isinstance(branch, dict):
-                    self._check_returned(branch, locs)
-        elif k == "name" and e.get("id") in locs:
-            return  # a local: its initializer was checked above
+                    self._check_returned(branch, locs, routers)
+        elif k == "name" and e.get("id") in routers:
+            return  # a router-typed local: its initializer is checked on its own
         else:
             ref = e.get("id") if k == "name" else e.get("name") if k == "field" else None
             self._placeholder(e, ref or _UNRESOLVED)

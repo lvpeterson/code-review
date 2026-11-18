@@ -294,3 +294,18 @@ class R {
 }
 ''')})
     assert _pairs(rs) == [("/x", ("GET",))]
+
+
+def test_router_local_with_non_call_initializer_and_null_return(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/R.java": _src('''
+class R {
+  RouterFunction<ServerResponse> routes;
+  @Bean RouterFunction<ServerResponse> a() {
+    RouterFunction<ServerResponse> r = routes;
+    return r;
+  }
+  @Bean RouterFunction<ServerResponse> b() { return null; }
+}
+''')})
+    assert [r.path for r in rs] == ["<unresolved>"]
+    assert rs[0].meta["handler"] == (None, "routes", None)
