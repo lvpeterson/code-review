@@ -91,3 +91,8 @@ def iter_types(f: FileIR) -> Iterator[TypeDecl]:
 def iter_methods(t: TypeDecl) -> Iterator[Method]:
     """Declared methods plus synthetic closures (both live in `methods`)."""
     yield from t.methods
+
+
+def overlaps(regions: list[tuple[int, int]], start: int, end: int) -> bool:
+    """True when [start, end] shares a line with any (start, end) region."""
+    return any(rs <= end and start <= re_ for rs, re_ in regions)

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from . import ts
-from .ir import Annotation, Field, FileIR, Method, Param, TypeDecl
+from .ir import Annotation, Field, FileIR, Method, Param, TypeDecl, iter_types, overlaps
 
 _TYPE_KINDS = {
     "class_declaration": "class",
@@ -696,7 +696,13 @@ def _error_regions(root) -> list[tuple[int, int]]:
             out.append((ts.line(n), ts.end_line(n)))
         elif n.has_error:
             stack.extend(n.children)
-    return sorted(out)
+    merged: list[tuple[int, int]] = []
+    for a, b in sorted(out):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
 
 
 def _name_node(c):
@@ -704,15 +710,24 @@ def _name_node(c):
 
 
 def lower_file(path_rel: str, text: str) -> FileIR:
+    ir = FileIR(path=path_rel, package="", imports=[], static_imports=[], types=[],
+                error_regions=[], parsed=False)
+    try:
+        _lower_into(ir, text)
+    except Exception:
+        return FileIR(path=path_rel, package="", imports=[], static_imports=[], types=[],
+                      error_regions=[], parsed=False)
+    return ir
+
+
+def _lower_into(ir: FileIR, text: str) -> None:
+    path_rel = ir.path
     if text.startswith("﻿"):
         text = text[1:]
     src = text.encode("utf-8")
-    ir = FileIR(path=path_rel, package="", imports=[], static_imports=[], types=[],
-                error_regions=[], parsed=False)
     if ts.unavailable_reason():
-        return ir
+        return
     root = ts.parse(src).root_node
-    ir.parsed = True
     ir.error_regions = _error_regions(root)
     for c in root.named_children:
         if c.type == "package_declaration":
@@ -730,4 +745,11 @@ def lower_file(path_rel: str, text: str) -> FileIR:
             (ir.static_imports if static else ir.imports).append(name)
         elif c.type in _TYPE_KINDS:
             ir.types.append(_lower_type(c, src, path_rel, ir.package, None))
-    return ir
+    if not ir.types and ir.error_regions:
+        ir.parsed = False
+        return
+    ir.parsed = True
+    if ir.error_regions:
+        for t in iter_types(ir):
+            for m in t.methods:
+                m.partial = overlaps(ir.error_regions, m.start_line, m.end_line)
