@@ -221,12 +221,14 @@ class SummaryCache:
         for m in members:
             self._prov[m] = self._conservative(m)
         failed: set = set()
+        member_classes = {c for c in (enclosing_class(self.project, m) for m in members if m.kind == "method")
+                          if c is not None}
         try:
             cap = max(_MIN_ITER_CAP, _ITER_FACTOR * len(members))
             changed = False
             for _ in range(cap):
                 changed = False
-                self._consts.clear()
+                self._invalidate_consts(member_classes)
                 for m in members:
                     if m in failed:
                         continue
@@ -306,7 +308,7 @@ class SummaryCache:
                         res = analyze_function(self.project, m, self._seeds(m), self.summary, param_only)
                     except Exception:
                         self.failed.append(m)
-                        unknown = Label("upstream", f"{m.qualname}:analysis-failed")
+                        unknown = Label("unknown", f"{m.qualname}:analysis-failed")
                         for a in attrs:  # its stores are unknown: any attribute may hold anything
                             out[a] = out.get(a, NO_TAINT) | {unknown}
                         continue
@@ -318,6 +320,14 @@ class SummaryCache:
             return out
         finally:
             self._consts_busy.discard(cls)
+
+    def _invalidate_consts(self, classes: set) -> None:
+        """Drop cached class stores of classes whose group contains one of `classes`."""
+        if not classes:
+            return
+        for cls in list(self._consts):
+            if classes & set(self._class_group(cls)):
+                del self._consts[cls]
 
     def _compute(self, sym: Symbol) -> Optional[Summary]:
         project = self.project

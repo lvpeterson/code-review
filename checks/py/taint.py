@@ -41,7 +41,7 @@ from checks.py.taint_tables import SinkSpec
 
 @dataclass(frozen=True)
 class Label:
-    kind: str    # "request" | "upstream" | "event" | "param" | "sanitized:<kinds>"
+    kind: str    # "request" | "upstream" | "event" | "param" | "unknown" (could not be analyzed; unknown-only hits are REVIEW) | "sanitized:<kinds>"
     origin: str  # "param" labels: "p0", "p1", "kw:name", "self:attr"
 
 

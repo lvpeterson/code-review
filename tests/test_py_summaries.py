@@ -201,6 +201,7 @@ def test_failed_analysis_is_reported_and_class_stores_conservative(tmp_path, mon
     run = p.symbols("m")["C.run"]
     res = analyze_function(p, run, {}, cache.summary, self_taint=cache.self_taint(run))
     assert any(h.labels for h in res.hits)  # failed method's stores are unknown, not clean
+    assert any(l.kind == "unknown" for h in res.hits for l in h.labels)
     res = analyze_function(p, p.symbols("m")["v"], {"c": R}, cache.summary)
     assert any(h.labels for h in res.hits)
     assert "2 Python functions could not be analyzed" in cache.failed_note()
