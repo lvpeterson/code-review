@@ -526,8 +526,7 @@ _QUERY_ATTRS = frozenset({"get", "filter", "filter_by", "query", "find", "find_o
 _STORE_ROOTS = frozenset({"db", "session", "repo", "repository", "cache", "client", "redis", "conn",
                           "connection", "cursor", "store", "collection", "table", "objects"})
 _LOOKUP_NAME = re.compile(
-    r"(?i)^(get|find|fetch|lookup|look_up|query|retrieve|authenticate)(_|$)|^load_user(_|$)"
-    r"|(?:^|_)(lookup|exists)$")
+    r"(?i)^(get|find|fetch|lookup|look_up|query|retrieve|authenticate)(_|$)|^load_user(_|$)")
 
 
 _LOOKUP_ROOT = re.compile(

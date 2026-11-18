@@ -519,3 +519,11 @@ def test_round5_bare_name_lookups(tmp_path):
     for name in ("get_user", "find_api_key", "fetch_token"):
         rs, _ = _scan(tmp_path, "from fastapi import Header\n" + _G % ("k: str = Header(None)", f"if not {name}(k):"))
         assert rs[("/x", "GET")].meta["auth_state"] == "protected", name
+
+
+def test_round6_suffix_names_are_not_lookups(tmp_path):
+    for name in ("format_exists", "key_lookup", "load"):
+        rs, _ = _scan(tmp_path, "from fastapi import Header\n" + _G % ("k: str = Header(None)", f"if not {name}(k):"))
+        assert rs[("/x", "GET")].meta["auth_state"] == "unknown", name
+    rs, _ = _scan(tmp_path, "from fastapi import Header\n" + _G % ("k: str = Header(None)", "if not load_user(k):"))
+    assert rs[("/x", "GET")].meta["auth_state"] == "protected"
