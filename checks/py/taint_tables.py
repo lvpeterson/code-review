@@ -1,0 +1,416 @@
+"""Source, sink and sanitizer tables for the Python taint engine, plus the small
+matchers the solver and the findings layer use.
+
+Data only -- no project state. `match_sink` receives the qualified dotted name
+from `callgraph.call_name` (e.g. "subprocess.run") or a "*.<attr>" form for a
+method call on a receiver the engine could not resolve. Lookup order:
+exact name, then prefix rows (`os.exec*`, `shutil.*`, `cPickle.*`), then the
+attribute name (last dotted segment), so `self.cur.execute` and `*.execute`
+both reach the `execute` row. Unresolved means conservative: unknown receivers
+get `review_only` rows rather than no row.
+
+Conditions that depend on call shape are evaluated here against the ast.Call
+(yaml Loader, shell=True, list-literal program, numpy allow_pickle, torch
+weights_only, built log message, lxml parser, nosql receiver name). The one
+module-level condition, "defusedxml is imported", is an optional
+`module_imports` argument: the solver passes the set of imported module names.
+
+Extensions beyond the task rows (all conservative): `SinkSpec.review_only`
+(the solver reports REVIEW, not a finding), `SinkSpec.lambda_only` (LMB-016),
+kind "assume_role", shell launchers (`sh`, `bash`, `env`, ...) are treated like
+ARG_INJECTION_PROGRAMS for list-literal programs, `asyncio.create_subprocess_shell`,
+and keyword names added to `args` where a sink is commonly called by keyword.
+"""
+from __future__ import annotations
+
+import ast
+import dataclasses
+import os
+import re
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+
+@dataclass(frozen=True)
+class SinkSpec:
+    rule: str
+    kind: str
+    args: tuple  # positional indexes and/or keyword names; "*" = any argument
+    lambda_rule: Optional[str] = None
+    review_only: bool = False
+    lambda_only: bool = False
+
+
+ARG_INJECTION_PROGRAMS = frozenset({"git", "tar", "find", "zip", "rsync", "ssh", "scp", "curl", "wget"})
+# A literal program that is itself a shell or a command launcher: the next
+# element is code, so a list literal is not safe here.
+_SHELL_PROGRAMS = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "cmd", "powershell", "pwsh",
+    "env", "xargs", "sudo", "doas", "nohup", "nice", "timeout", "busybox", "python", "python3", "perl", "ruby", "node",
+})
+
+
+def _S(rule, kind, args, lam=None, review=False, lam_only=False) -> SinkSpec:
+    return SinkSpec(rule, kind, tuple(args), lam, review, lam_only)
+
+
+# --- call-shape helpers -------------------------------------------------------
+
+def _dotted(node: ast.AST) -> str:
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
+def _kw(call: ast.Call, name: str) -> Optional[ast.AST]:
+    for k in call.keywords:
+        if k.arg == name:
+            return k.value
+    return None
+
+
+def _arg(call: ast.Call, idx: int, kwname: Optional[str] = None) -> Optional[ast.AST]:
+    if idx < len(call.args):
+        return call.args[idx]
+    return _kw(call, kwname) if kwname else None
+
+
+def _const_truthy(node: Optional[ast.AST]) -> Optional[bool]:
+    """True/False for a constant, None when absent or not a constant."""
+    if isinstance(node, ast.Constant):
+        return bool(node.value)
+    return None
+
+
+def _built_message(node: Optional[ast.AST]) -> bool:
+    """f-string with substitutions, %-formatted, +-built or .format()-built."""
+    if isinstance(node, ast.JoinedStr):
+        return any(isinstance(v, ast.FormattedValue) for v in node.values)
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Mod):
+            return not isinstance(node.right, ast.Constant)
+        if isinstance(node.op, ast.Add):
+            return not (_all_const(node.left) and _all_const(node.right))
+        return False
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+        return bool(node.args or node.keywords)
+    return False
+
+
+def _all_const(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _all_const(node.left) and _all_const(node.right)
+    return False
+
+
+def _receiver_names(func: ast.AST) -> list[str]:
+    """Every name segment on the receiver chain (self.db.users -> users, db, self)."""
+    out: list[str] = []
+    node = func.value if isinstance(func, ast.Attribute) else None
+    while node is not None:
+        if isinstance(node, ast.Attribute):
+            out.append(node.attr)
+            node = node.value
+        elif isinstance(node, ast.Name):
+            out.append(node.id)
+            node = None
+        elif isinstance(node, ast.Subscript):
+            node = node.value
+        elif isinstance(node, ast.Call):
+            node = node.func
+        else:
+            node = None
+    return out
+
+
+# --- conditional rows -----------------------------------------------------------
+
+Cond = Callable[[SinkSpec, str, ast.Call, frozenset], Optional[SinkSpec]]
+
+
+def _c_subprocess(spec, q, call, imports):
+    shell = _kw(call, "shell")
+    if shell is not None and _const_truthy(shell) is not False:
+        return dataclasses.replace(spec, args=("*",))  # shell=True, or not provably False
+    first = _arg(call, 0, "args")
+    if isinstance(first, (ast.List, ast.Tuple)):
+        head = first.elts[0] if first.elts else None
+        if head is None:
+            return None
+        if isinstance(head, ast.Constant) and isinstance(head.value, str):
+            prog = os.path.basename(head.value.replace("\\", "/")).lower()
+            if prog.endswith(".exe"):
+                prog = prog[:-4]
+            if prog in ARG_INJECTION_PROGRAMS or prog in _SHELL_PROGRAMS:
+                return spec
+            return None
+    return spec
+
+
+def _c_yaml_load(spec, q, call, imports):
+    loader = _arg(call, 1, "Loader")
+    if loader is not None and _dotted(loader).rsplit(".", 1)[-1] in ("SafeLoader", "CSafeLoader"):
+        return None
+    return spec
+
+
+def _c_numpy_load(spec, q, call, imports):
+    ap = _kw(call, "allow_pickle")
+    if ap is None or _const_truthy(ap) is False:
+        return None
+    return spec
+
+
+def _c_torch_load(spec, q, call, imports):
+    return None if _const_truthy(_kw(call, "weights_only")) is True else spec
+
+
+def _c_xml(spec, q, call, imports):
+    if any(m == "defusedxml" or m.startswith("defusedxml.") for m in imports):
+        return None
+    if q.startswith("lxml."):
+        parser = _arg(call, 1, "parser")
+        if isinstance(parser, ast.Call) and _dotted(parser.func).rsplit(".", 1)[-1] == "XMLParser":
+            if _const_truthy(_kw(parser, "resolve_entities")) is False:
+                return None
+    return spec
+
+
+def _c_log(spec, q, call, imports):
+    idx = spec.args[0]
+    return spec if _built_message(_arg(call, idx)) else None
+
+
+_NOSQL_RECV = re.compile(r"(?i)coll|collection|db|mongo|table")
+_NOSQL_DISTINCT = frozenset({"update_one", "update_many", "delete_one", "delete_many", "aggregate",
+                             "count_documents", "find_one"})
+
+
+def _c_nosql(spec, q, call, imports):
+    if q.startswith(("pymongo.", "motor.")):
+        return spec
+    if any(_NOSQL_RECV.search(n) for n in _receiver_names(call.func)):
+        return spec
+    if q.rsplit(".", 1)[-1] in _NOSQL_DISTINCT:
+        return dataclasses.replace(spec, review_only=True)  # distinctive name, unknown receiver
+    return None  # plain `find` on an unknown receiver is almost always str.find
+
+
+# --- the sink table -------------------------------------------------------------
+
+_ROWS: list = []  # (name pattern, spec, cond)
+
+
+def _row(names: str, spec: SinkSpec, cond: Optional[Cond] = None) -> None:
+    for n in names.split():
+        _ROWS.append((n, spec, cond))
+
+
+_SQL = _S("SQLI-001", "sql", (0,), "LMB-004")
+_row("*.execute *.executemany *.executescript *.raw django.db.models.expressions.RawSQL "
+     "*.exec_driver_sql sqlalchemy.literal_column", _SQL)
+_row("sqlalchemy.text sqlalchemy.sql.text", _S("SQLI-001", "sql", (0, "text"), "LMB-004"))
+_row("*.extra", _S("SQLI-001", "sql", ("where", "select", "tables"), "LMB-004"))
+_row("*.order_by", _S("SORT-001", "sql_order", ("*",)))
+_row("*.extra", _S("SORT-001", "sql_order", ("order_by",)))
+
+_CMD = _S("CMD-001", "cmd", ("*",), "LMB-001")
+_row("os.system os.popen os.exec* os.spawn*", _CMD)
+_row("asyncio.create_subprocess_shell", _S("CMD-001", "cmd", (0, "cmd"), "LMB-001"))
+_row("subprocess.run subprocess.call subprocess.Popen subprocess.check_output subprocess.check_call",
+     _S("CMD-001", "cmd", (0, "args"), "LMB-001"), _c_subprocess)
+_row("subprocess.getoutput subprocess.getstatusoutput", _S("CMD-001", "cmd", (0, "cmd"), "LMB-001"))
+
+_row("eval exec compile builtins.eval builtins.exec builtins.compile importlib.import_module __import__",
+     _S("PY-INJ-001", "code", (0,), "LMB-002"))
+
+_row("flask.render_template_string", _S("PY-SSTI-001", "ssti", (0, "source")))
+_row("jinja2.Template django.template.Template *.from_string", _S("PY-SSTI-001", "ssti", (0,)))
+
+_PATH = _S("PATH-001", "path", ("*",), "LMB-006")
+_row("open io.open codecs.open os.remove os.unlink os.rmdir os.rename os.replace os.makedirs os.listdir "
+     "shutil.* pathlib.Path flask.send_file fastapi.responses.FileResponse starlette.responses.FileResponse "
+     "django.http.FileResponse *.extract *.extractall", _PATH)
+# os.path.join is deliberately not a sink: the result propagates and the
+# consuming call is the sink.
+
+_row("flask.redirect", _S("REDIRECT-001", "redirect", (0, "location")))
+_row("django.shortcuts.redirect", _S("REDIRECT-001", "redirect", (0, "to")))
+_row("django.http.HttpResponseRedirect django.http.HttpResponsePermanentRedirect "
+     "fastapi.responses.RedirectResponse starlette.responses.RedirectResponse",
+     _S("REDIRECT-001", "redirect", (0, "url", "redirect_to")))
+
+_SSRF = _S("SSRF-001", "ssrf", (0, "url"), "LMB-005")
+_SSRF_REQ = _S("SSRF-001", "ssrf", (1, "url"), "LMB-005")
+_HTTP_VERBS = "get post put patch delete head options"
+_row(" ".join(f"requests.{v}" for v in _HTTP_VERBS.split()), _SSRF)
+_row(" ".join(f"httpx.{v}" for v in _HTTP_VERBS.split()), _SSRF)
+_row("requests.request httpx.request", _SSRF_REQ)
+_row("urllib.request.urlopen urllib.request.Request", _SSRF)
+for _cls in ("requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient",
+             "aiohttp.ClientSession", "aiohttp.client.ClientSession"):
+    _row(" ".join(f"{_cls}.{v}" for v in _HTTP_VERBS.split()), _SSRF)
+    _row(f"{_cls}.request", _SSRF_REQ)
+# Unresolved receivers: REVIEW only.
+_row(" ".join(f"*.{v}" for v in _HTTP_VERBS.split()), dataclasses.replace(_SSRF, review_only=True))
+_row("*.request", dataclasses.replace(_SSRF_REQ, review_only=True))
+_row("boto3.client boto3.resource", _S("SSRF-001", "ssrf", ("endpoint_url",), "LMB-005"))
+# urllib3.<PoolManager|HTTPConnectionPool|...>.request is handled in _lookup.
+
+_DESER = _S("DESER-001", "deser", (0,), "LMB-003")
+_row("pickle.load pickle.loads cPickle.* dill.load dill.loads marshal.load marshal.loads shelve.open "
+     "jsonpickle.decode yaml.unsafe_load yaml.full_load yaml.unsafe_load_all yaml.full_load_all", _DESER)
+_row("yaml.load yaml.load_all", _DESER, _c_yaml_load)
+_row("numpy.load", _DESER, _c_numpy_load)
+_row("torch.load", _DESER, _c_torch_load)
+
+_XML = _S("XML-001", "xml", (0,))
+_row("lxml.etree.fromstring lxml.etree.parse lxml.etree.XML xml.dom.minidom.parseString xml.dom.minidom.parse "
+     "xml.sax.parseString xml.sax.parse xml.etree.ElementTree.fromstring xml.etree.ElementTree.parse "
+     "xml.etree.ElementTree.XML", _XML, _c_xml)
+
+_row("*.find *.find_one *.update_one *.update_many *.delete_one *.delete_many *.aggregate *.count_documents",
+     _S("PY-INJ-002", "nosql", (0,)), _c_nosql)
+_row("*.search_s *.search *.search_ext *.search_ext_s",
+     _S("PY-INJ-003", "ldap", (1, "filterstr", "search_filter")))
+_row("*.xpath lxml.etree.XPath", _S("PY-INJ-004", "xpath", (0,)))
+
+_row("*.debug *.info *.warning *.warn *.error *.exception *.critical *.fatal",
+     _S("PY-LOG-001", "log", (0,)), _c_log)
+_row("logging.log", _S("PY-LOG-001", "log", (1,)), _c_log)
+
+_row("re.compile re.match re.search re.fullmatch re.findall re.finditer re.sub re.subn re.split",
+     _S("PY-RES-004", "redos", (0, "pattern")))
+
+_row("*.assume_role", _S("LMB-016", "assume_role", ("RoleArn",), "LMB-016", lam_only=True))
+
+# Indexes (built once).
+_EXACT: dict = {}
+_PREFIX: list = []
+_ATTR: dict = {}
+for _name, _spec, _cond in _ROWS:
+    if _name.startswith("*."):
+        _ATTR.setdefault(_name[2:], []).append((_spec, _cond))
+    elif _name.endswith("*"):
+        for _p, _l in _PREFIX:
+            if _p == _name[:-1]:
+                _l.append((_spec, _cond))
+                break
+        else:
+            _PREFIX.append((_name[:-1], [(_spec, _cond)]))
+    else:
+        _EXACT.setdefault(_name, []).append((_spec, _cond))
+
+
+def _lookup(q: str) -> list:
+    rows = _EXACT.get(q)
+    if rows:
+        return rows
+    for prefix, lst in _PREFIX:
+        if q.startswith(prefix):
+            return lst
+    if q.startswith("urllib3.") and q.endswith(".request"):
+        return [(_SSRF_REQ, None)]
+    if "." in q:
+        return _ATTR.get(q.rsplit(".", 1)[-1], [])
+    return []
+
+
+def match_sinks(qualified: str, call: ast.Call, module_imports: frozenset = frozenset()) -> list:
+    """Every sink row that applies to this call (`*.extra` is both SQL and sort)."""
+    out: list = []
+    for spec, cond in _lookup(qualified):
+        s = cond(spec, qualified, call, module_imports) if cond else spec
+        if s is not None:
+            out.append(s)
+    return out
+
+
+def match_sink(qualified: str, call: ast.Call, module_imports: frozenset = frozenset()) -> Optional[SinkSpec]:
+    """First applicable sink row, or None. Use `match_sinks` when a call can be two kinds."""
+    found = match_sinks(qualified, call, module_imports)
+    return found[0] if found else None
+
+
+def all_rule_ids() -> set:
+    return {spec.rule for _, spec, _ in _ROWS}
+
+
+# --- sources ----------------------------------------------------------------------
+
+_FLASK_REQUEST_ATTRS = (
+    "args", "form", "values", "json", "data", "files", "cookies", "headers", "view_args", "stream",
+    "get_json", "get_data", "environ", "url", "full_path", "path", "base_url", "host", "host_url",
+    "query_string", "referrer", "user_agent", "authorization", "remote_addr", "script_root", "url_root",
+    "mimetype", "content_type", "origin",
+)
+GLOBAL_SOURCES: dict = {"flask.request": "request"}
+GLOBAL_SOURCES.update({f"flask.request.{a}": "request" for a in _FLASK_REQUEST_ATTRS})
+
+REQUEST_OBJECT_ATTRS: frozenset = frozenset({
+    # Django
+    "GET", "POST", "body", "FILES", "COOKIES", "META", "headers", "path", "path_info", "data",
+    "query_params", "get_full_path",
+    # Starlette / FastAPI
+    "path_params", "cookies", "url", "json", "form",
+})
+
+_UPSTREAM_MODULES = ("requests.", "httpx.", "urllib.request.", "aiohttp.")
+_UPSTREAM_READERS = frozenset({"json", "text", "content", "read"})
+_UPSTREAM_CALLS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "request", "send",
+                             "urlopen", "fetch"})
+_CLIENTISH = re.compile(r"(?i)sess|client|http|request|api|urllib")
+
+
+def is_upstream_response_call(expr: ast.AST) -> bool:
+    """`requests.get(u)`, `await client.get(u)`, `urlopen(u)`: a response object from an outbound call."""
+    while isinstance(expr, ast.Await):
+        expr = expr.value
+    if not isinstance(expr, ast.Call):
+        return False
+    name = _dotted(expr.func)
+    if name.startswith(_UPSTREAM_MODULES) or name == "urlopen":
+        return True
+    if isinstance(expr.func, ast.Attribute) and expr.func.attr in _UPSTREAM_CALLS:
+        return any(_CLIENTISH.search(n) for n in _receiver_names(expr.func))
+    return False
+
+
+def match_upstream(call_expr: ast.AST) -> bool:
+    """`<requests|httpx|urllib.request|aiohttp>.<call>(...).json()/.text/.content/.read()`."""
+    node = call_expr
+    if isinstance(node, ast.Call):  # .json() / .read()
+        node = node.func
+    if not isinstance(node, ast.Attribute) or node.attr not in _UPSTREAM_READERS:
+        return False
+    return is_upstream_response_call(node.value)
+
+
+# --- sanitizers -------------------------------------------------------------------
+
+TYPE_SANITIZERS: frozenset = frozenset({
+    "int", "float", "bool", "uuid.UUID", "decimal.Decimal", "datetime.*",
+})
+
+
+def is_type_sanitizer(qualified: str) -> bool:
+    return qualified in TYPE_SANITIZERS or qualified.startswith("datetime.")
+
+
+SANITIZERS: dict = {
+    "cmd": frozenset({"shlex.quote"}),
+    "path": frozenset({"werkzeug.utils.secure_filename", "os.path.basename", "werkzeug.utils.safe_join",
+                       "flask.send_from_directory"}),
+    "redirect": frozenset({"django.utils.http.url_has_allowed_host_and_scheme", "django.utils.http.is_safe_url"}),
+    "html": frozenset({"markupsafe.escape", "html.escape", "django.utils.html.escape",
+                       "django.utils.html.format_html"}),
+    "ldap": frozenset({"ldap.filter.escape_filter_chars", "ldap3.utils.conv.escape_filter_chars"}),
+    "sql": frozenset(),  # bound parameters are handled by SinkSpec.args
+}
