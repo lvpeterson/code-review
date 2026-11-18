@@ -52,6 +52,11 @@ type event struct {
 // the handler h: wrappers around a router become a root wrapper of it.
 func (s *scan) onServe(call *ast.CallExpr, handler ast.Expr, c *fnCtx, st wstate) {
 	terminal, wrappers, _, ro := s.unwrapRouter(handler, c, 0)
+	for _, w := range wrappers {
+		if s.ambig[w] {
+			st.cond = true
+		}
+	}
 	if ro == nil && isNilIdent(terminal) && len(wrappers) > 0 {
 		ro = s.defaultMuxRouter(call, c)
 	}
@@ -111,15 +116,23 @@ func (s *scan) serverLiteral(e ast.Expr, c *fnCtx, depth int) *ast.CompositeLit 
 	return nil
 }
 
-// serverHandler is the Handler of a server value: the keyed field of its
-// literal, or the last `srv.Handler = h` assignment in the function.
-func (s *scan) serverHandler(e ast.Expr, c *fnCtx) ast.Expr {
-	var handler ast.Expr
-	if lit := s.serverLiteral(e, c, 0); lit != nil {
+type handlerWrite struct {
+	expr ast.Expr
+	cond bool
+}
+
+// serverHandlers are the values a server's Handler gets: the keyed field of
+// its literal and every `srv.Handler = h` in the function, each with whether
+// it sits in a branch. known is false when the server is not built here.
+func (s *scan) serverHandlers(e ast.Expr, c *fnCtx) ([]handlerWrite, bool) {
+	var out []handlerWrite
+	lit := s.serverLiteral(e, c, 0)
+	known := lit != nil
+	if lit != nil {
 		for _, el := range lit.Elts {
 			if kv, ok := el.(*ast.KeyValueExpr); ok {
 				if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Handler" {
-					handler = kv.Value
+					out = append(out, handlerWrite{kv.Value, s.stateOfNode(c.fn, lit).cond})
 				}
 			}
 		}
@@ -137,13 +150,13 @@ func (s *scan) serverHandler(e ast.Expr, c *fnCtx) ast.Expr {
 					continue
 				}
 				if x, ok := sel.X.(*ast.Ident); ok && s.sameVar(x, id, c) {
-					handler = as.Rhs[i]
+					out = append(out, handlerWrite{as.Rhs[i], s.stateOfNode(c.fn, as).cond})
 				}
 			}
 			return true
 		})
 	}
-	return handler
+	return out, known
 }
 
 func (s *scan) sameVar(a, b *ast.Ident, c *fnCtx) bool {

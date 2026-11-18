@@ -23,6 +23,11 @@ func (s *scan) link() {
 		}
 		s.escaped[ref.fn] = true
 	}
+	for _, fn := range s.funcs {
+		if fn.recv != "" && s.ifaceUsed[fn.name] {
+			s.escaped[fn] = true // may be called through an interface
+		}
+	}
 	done := map[*router]bool{}
 	for changed := true; changed; {
 		changed = false
@@ -63,7 +68,7 @@ func (s *scan) linkParam(r *router) {
 	r.pending = false
 	fn := r.paramOf
 	sites := s.callSites[fn]
-	if s.escaped[fn] || len(sites) == 0 {
+	if s.lossy || s.escaped[fn] || len(sites) == 0 {
 		r.own = false
 		return
 	}
@@ -96,6 +101,7 @@ func (s *scan) linkParam(r *router) {
 		return
 	}
 	r.parent, r.own = parent, true
+	r.withMW = append([]mwRef{}, parent.withMW...)
 }
 
 const seqStepLimit = 400000

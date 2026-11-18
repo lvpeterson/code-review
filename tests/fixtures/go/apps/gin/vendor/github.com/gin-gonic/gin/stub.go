@@ -45,3 +45,5 @@ func Default() *Engine { return &Engine{} }
 func (e *Engine) Run(addr ...string) error { return nil }
 
 func (e *Engine) NoRoute(h ...HandlerFunc) {}
+
+func (g *RouterGroup) Static(relativePath, root string) IRoutes { return g }

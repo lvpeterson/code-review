@@ -16,6 +16,8 @@ import (
 	"sort"
 	"strings"
 
+	"golang.org/x/tools/go/packages"
+
 	"github.com/appsec-review/go-ir/internal/facts"
 	"github.com/appsec-review/go-ir/internal/load"
 	"github.com/appsec-review/go-ir/internal/tables"
@@ -84,6 +86,7 @@ type router struct {
 	pos        token.Pos
 	scope      *funcInfo
 	withMW     []facts.MiddlewareRef
+	withOwn    []facts.MiddlewareRef // the With call's own middleware
 	paramOf    *funcInfo
 	paramIdx   int
 	pending    bool     // parameter router whose call sites are not linked yet
@@ -117,7 +120,10 @@ type scan struct {
 	paramNil     map[paramKey]bool
 	fieldMemo    map[types.Object]*router
 	fieldBusy    map[types.Object]bool
-	ctorMemo     map[ctorKey]*router
+	nodeVisit    func(ast.Node, wstate)
+	ambig        map[*ast.CallExpr]bool
+	ifaceUsed    map[string]bool
+	lossy        bool
 	ctorBusy     map[ctorKey]bool
 	writes       map[types.Object][]write
 	litParent    map[*ast.FuncLit]*litSite
@@ -181,7 +187,7 @@ func Extract(p *load.Program, t *tables.Tables) (res Result) {
 		callMemo: map[*ast.CallExpr]*router{}, identMemo: map[varKey]*router{}, identBusy: map[varKey]bool{},
 		paramRouters: map[paramKey]*router{}, paramNil: map[paramKey]bool{},
 		fieldMemo: map[types.Object]*router{}, fieldBusy: map[types.Object]bool{},
-		ctorMemo: map[ctorKey]*router{}, ctorBusy: map[ctorKey]bool{},
+		ambig: map[*ast.CallExpr]bool{}, ifaceUsed: map[string]bool{}, ctorBusy: map[ctorKey]bool{},
 		writes: map[types.Object][]write{}, litParent: map[*ast.FuncLit]*litSite{},
 		chainInner: map[*ast.CallExpr]bool{}, chainRootOf: map[*ast.CallExpr]*ast.CallExpr{},
 		chainDone: map[*ast.CallExpr]bool{}, fnArgCalls: map[*ast.CallExpr][]*funcInfo{}, fieldDecls: map[token.Pos]fieldDecl{},
@@ -196,6 +202,7 @@ func Extract(p *load.Program, t *tables.Tables) (res Result) {
 		}
 	}()
 	s.index()
+	s.noteLoss()
 	s.prelude()
 	s.walkAll()
 	s.link()
@@ -296,6 +303,21 @@ func recvTypeName(expr ast.Expr) string {
 			return t.Name
 		default:
 			return ""
+		}
+	}
+}
+
+// noteLoss: when a module package failed to list or parse, callers may be
+// missing, so no parameter router can be called complete.
+func (s *scan) noteLoss() {
+	if len(s.prog.Notes) > 0 {
+		s.lossy = true
+	}
+	for _, p := range s.prog.Packages {
+		for _, e := range p.Errors {
+			if e.Kind == packages.ParseError || e.Kind == packages.ListError {
+				s.lossy = true
+			}
 		}
 	}
 }
@@ -559,7 +581,7 @@ func (s *scan) result() Result {
 			id := r.ro.id
 			f.Router = &id
 		}
-		f.Middleware = nonNilRefs(f.Middleware)
+		f.Middleware = nonNilRefs(append(append([]facts.MiddlewareRef{}, r.ro.withMW...), f.Middleware...))
 		f.Seq = r.seq
 		res.Routes = append(res.Routes, f)
 	}

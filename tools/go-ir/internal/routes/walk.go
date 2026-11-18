@@ -29,6 +29,14 @@ func (w wstate) nullSeq() bool { return w.loop || w.gor || w.lit || w.dfr }
 // literals that are inline sub-router bodies (chi Route) do not change it.
 func (s *scan) walk(root ast.Node, st wstate, visit func(*ast.CallExpr, wstate)) {
 	var rec func(n ast.Node, st wstate)
+	stmts := func(list []ast.Stmt, st wstate) {
+		for _, stmt := range list {
+			rec(stmt, st)
+			if exitsEarly(stmt) {
+				st.cond = true // what follows runs only when the branch did not leave
+			}
+		}
+	}
 	children := func(n ast.Node, st wstate) {
 		ast.Inspect(n, func(c ast.Node) bool {
 			if c == nil || c == n {
@@ -39,7 +47,28 @@ func (s *scan) walk(root ast.Node, st wstate, visit func(*ast.CallExpr, wstate))
 		})
 	}
 	rec = func(n ast.Node, st wstate) {
+		if n == nil {
+			return
+		}
+		if s.nodeVisit != nil {
+			s.nodeVisit(n, st)
+		}
 		switch x := n.(type) {
+		case *ast.BlockStmt:
+			stmts(x.List, st)
+			return
+		case *ast.CaseClause:
+			for _, e := range x.List {
+				rec(e, st)
+			}
+			stmts(x.Body, st)
+			return
+		case *ast.CommClause:
+			if x.Comm != nil {
+				rec(x.Comm, st)
+			}
+			stmts(x.Body, st)
+			return
 		case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
 			st.cond = true
 		case *ast.ForStmt, *ast.RangeStmt:
@@ -60,8 +89,45 @@ func (s *scan) walk(root ast.Node, st wstate, visit func(*ast.CallExpr, wstate))
 		children(n, st)
 	}
 	if root != nil {
-		children(root, st)
+		rec(root, st)
 	}
+}
+
+// exitsEarly reports whether a branching statement can leave the enclosing
+// block (return, goto, break, continue; panics and exits do not count).
+func exitsEarly(stmt ast.Stmt) bool {
+	switch stmt.(type) {
+	case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+	default:
+		return false
+	}
+	found := false
+	ast.Inspect(stmt, func(n ast.Node) bool {
+		switch n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ReturnStmt, *ast.BranchStmt:
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// stateOfNode is the walk state at a node inside fn.
+func (s *scan) stateOfNode(fn *funcInfo, target ast.Node) wstate {
+	var out wstate
+	if fn == nil {
+		return out
+	}
+	s.nodeVisit = func(n ast.Node, st wstate) {
+		if n == target {
+			out = st
+		}
+	}
+	s.walk(fn.decl.Body, wstate{}, func(*ast.CallExpr, wstate) {})
+	s.nodeVisit = nil
+	return out
 }
 
 func (s *scan) walkAll() {
@@ -121,6 +187,7 @@ func (s *scan) prelude() {
 						}
 						for _, v := range x.Values {
 							s.scanWrites(v, c)
+							s.escapePkgLevel(v, c)
 						}
 					case *ast.TypeSpec:
 						if st, ok := x.Type.(*ast.StructType); ok {
@@ -162,7 +229,13 @@ func (s *scan) prelude() {
 					}
 				}
 				if callee := s.calleeOf(x, c); callee != nil {
-					s.callSites[callee] = append(s.callSites[callee], &site{call: x, c: c, args: x.Args})
+					args := x.Args
+					if sel, ok := f.(*ast.SelectorExpr); ok {
+						if sx := info.Selections[sel]; sx != nil && sx.Kind() == types.MethodExpr && len(args) > 0 {
+							args = args[1:] // T.M(recv, r): the receiver comes first
+						}
+					}
+					s.callSites[callee] = append(s.callSites[callee], &site{call: x, c: c, args: args})
 					s.callees[fn] = append(s.callees[fn], callee)
 				}
 				for _, a := range x.Args {
@@ -187,6 +260,9 @@ func (s *scan) prelude() {
 					}
 				}
 			case *ast.SelectorExpr:
+				if sx := info.Selections[x]; sx != nil && sx.Kind() == types.MethodVal && types.IsInterface(sx.Recv()) {
+					s.ifaceUsed[x.Sel.Name] = true
+				}
 				if calleeSet[x] {
 					break
 				}
@@ -256,6 +332,22 @@ func (s *scan) scanWrites(root ast.Node, c *fnCtx) {
 	})
 }
 
+// escapePkgLevel marks every function referenced from a package-level
+// initialiser as having call sites the walk cannot see.
+func (s *scan) escapePkgLevel(root ast.Node, c *fnCtx) {
+	ast.Inspect(root, func(n ast.Node) bool {
+		if e, ok := n.(ast.Expr); ok {
+			switch e.(type) {
+			case *ast.Ident, *ast.SelectorExpr:
+				if fi := s.funcOfExpr(e, c); fi != nil {
+					s.escaped[fi] = true
+				}
+			}
+		}
+		return true
+	})
+}
+
 func isPkgLevel(v *types.Var) bool {
 	return v.Pkg() != nil && !v.IsField() && v.Parent() == v.Pkg().Scope()
 }
@@ -286,8 +378,12 @@ func (s *scan) onCall(call *ast.CallExpr, c *fnCtx, st wstate) {
 		if frameworkFor(s.t, path) == "net_http" {
 			spec := s.t.Frameworks["net_http"]
 			if containsStr(spec.ServeFunctions, name) {
-				if len(args) >= 2 {
-					s.onServe(call, args[1], c, st)
+				idx := 1
+				if name == "ListenAndServeTLS" {
+					idx = 3
+				}
+				if len(args) > idx {
+					s.onServe(call, args[idx], c, st)
 				}
 			} else if verb, ok := spec.Verbs[name]; ok && verb.PathArg != nil {
 				s.register(call, args, s.defaultMuxRouter(call, c), verb, c, st, nil)
@@ -301,8 +397,16 @@ func (s *scan) onCall(call *ast.CallExpr, c *fnCtx, st wstate) {
 		return
 	}
 	if containsStr(s.t.Frameworks["net_http"].ServeFunctions, name) && s.isHTTPServer(op, c) {
-		if h := s.serverHandler(op, c); h != nil {
-			s.onServe(call, h, c, st)
+		hs, known := s.serverHandlers(op, c)
+		if !known {
+			file, line := s.loc(call.Pos())
+			s.note("server handler not followed at %s:%d", file, line)
+			return
+		}
+		for _, h := range hs {
+			st2 := st
+			st2.cond = st2.cond || h.cond || len(hs) > 1
+			s.onServe(call, h.expr, c, st2)
 		}
 		return
 	}
@@ -322,6 +426,15 @@ func (s *scan) onCall(call *ast.CallExpr, c *fnCtx, st wstate) {
 		s.registerUses(call, name, args, ro, c, st)
 	case hasGroup && (group.Kind == "inline_group" || group.Kind == "subrouter_fn"):
 		s.callRouterN(call, c, 0)
+	case hasMount && mount.Kind == "static":
+		file, line := s.loc(call.Pos())
+		p := "<dynamic>"
+		if mount.PrefixArg != nil && len(args) > *mount.PrefixArg {
+			if v, ok := s.constString(args[*mount.PrefixArg], c); ok {
+				p = v
+			}
+		}
+		s.note("static route %s at %s:%d", p, file, line)
 	case hasMount && mount.Kind == "mount":
 		s.mount(call, args, ro, mount, c)
 	case hasMount && mount.Kind == "register":
@@ -433,9 +546,22 @@ func (s *scan) unwrap(node ast.Expr, c *fnCtx) (ast.Expr, []*ast.CallExpr, strin
 			break
 		}
 		pick := call.Args[len(call.Args)-1]
+		picked := false
 		if isHTTP {
 			if ms, ok := s.t.Frameworks["net_http"].MountMethods[name]; ok && ms.Kind == "wrapper" {
 				pick = call.Args[0]
+				picked = true
+			}
+		}
+		if !picked {
+			n := 0
+			for _, a := range call.Args {
+				if s.handlerLike(a, c) {
+					n++
+				}
+			}
+			if n > 1 {
+				s.ambig[call] = true // unknown which argument is the wrapped handler
 			}
 		}
 		pick = unparen(pick)
@@ -617,7 +743,7 @@ func (s *scan) register(n *ast.CallExpr, args []ast.Expr, ro *router, verb table
 			methods = found
 		}
 	}
-	mws := append([]mwRef{}, ro.withMW...)
+	var mws []mwRef
 	for _, a := range extra {
 		mws = append(mws, s.mwRef(a, c, ro.resolution))
 	}
@@ -641,7 +767,43 @@ func (s *scan) attach(child, parent *router, prefix string, literal bool, wrap [
 	if !literal {
 		child.own = false
 	}
-	child.mw = append(append([]mwRef{}, wrap...), child.mw...)
+	child.mw = append(append(append([]mwRef{}, wrap...), parent.withOwn...), child.mw...)
+}
+
+// stringish: a string or a slice of strings.
+func stringish(t types.Type) bool {
+	t = types.Unalias(t).Underlying()
+	if sl, ok := t.(*types.Slice); ok {
+		t = types.Unalias(sl.Elem()).Underlying()
+	}
+	b, ok := t.(*types.Basic)
+	return ok && b.Info()&types.IsString != 0
+}
+
+// handlerLike: an argument that can be an http.Handler (has ServeHTTP) or a
+// handler function (writer, request); unresolved types count as handlers.
+func (s *scan) handlerLike(e ast.Expr, c *fnCtx) bool {
+	t := c.pkg.info.TypeOf(e)
+	if !validType(t) {
+		switch unparen(e).(type) {
+		case *ast.Ident, *ast.SelectorExpr, *ast.CallExpr, *ast.FuncLit:
+			return true
+		}
+		return false
+	}
+	if sig, ok := types.Unalias(t).Underlying().(*types.Signature); ok {
+		return sig.Params().Len() >= 2
+	}
+	ms := types.NewMethodSet(t)
+	if _, isPtr := t.(*types.Pointer); !isPtr && !types.IsInterface(t) {
+		ms = types.NewMethodSet(types.NewPointer(t))
+	}
+	for i := 0; i < ms.Len(); i++ {
+		if ms.At(i).Obj().Name() == "ServeHTTP" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *scan) emit(n *ast.CallExpr, ro *router, methods []string, path string, h *funcInfo, hname string,
@@ -725,6 +887,8 @@ func (s *scan) registerUses(n *ast.CallExpr, name string, args []ast.Expr, ro *r
 		} else if ro.fw == "fiber" {
 			if _, ok := unparen(args[0]).(*ast.CompositeLit); ok {
 				args, cond = args[1:], true // Use([]string{...}, mw): several prefixes
+			} else if t := c.pkg.info.TypeOf(args[0]); validType(t) && stringish(t) {
+				args, cond = args[1:], true // a prefix known only at run time
 			}
 		}
 	}
