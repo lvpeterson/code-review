@@ -17,6 +17,7 @@ Conventions the auth resolver relies on:
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -41,6 +42,8 @@ class SinatraRoute:
     end_line: int
     block: Block
     conditions: dict = field(default_factory=dict)
+    prefix: str = ""      # config.ru mount prefix the route was emitted under
+    app_path: str = ""    # path without the mount prefix (namespace prefixes kept)
 
 
 @dataclass
@@ -93,8 +96,19 @@ def _pattern(e: Expr | None) -> tuple[str, str]:
     return UNRESOLVED, "unresolved"
 
 
+def _use_entry(e: Expr, file: str, gap) -> tuple[str, int, str]:
+    a = e.args[0] if e.args else None
+    if a is not None and a.kind == "const":
+        name = str(a.value).lstrip(":")
+    else:
+        name = UNRESOLVED
+        gap(file, e.line, "sinatra: use with a non-constant middleware")
+    return (name, e.line, file)
+
+
 class _Collector:
-    def __init__(self, project: RubyProject, app: SinatraApp, routes: list[SinatraRoute]):
+    def __init__(self, project: RubyProject, app: SinatraApp, routes: list[SinatraRoute], classic: bool = False):
+        self.classic = classic
         self.p = project
         self.app = app
         self.routes = routes
@@ -117,15 +131,50 @@ class _Collector:
     def walk(self, stmts: list[Stmt], file: str, ctx: _Ctx) -> None:
         for s in stmts:
             e = s.expr
-            if s.kind == "expr" and e is not None and e.kind == "call" and e.receiver is None:
+            if s.kind in ("expr", "assign") and e is not None and self._is_sinatra_new(e):
+                self.gap(file, e.line, "sinatra: Sinatra.new not evaluated")
+            elif s.kind == "expr" and e is not None and e.kind == "call" and e.receiver is None:
                 self._call(e, file, ctx)
+            elif s.kind == "expr" and e is not None and e.kind == "call" and self._app_receiver(e):
+                self.gap(file, e.line, f"sinatra: {str(e.receiver.value).lstrip(':')}.{e.name} not evaluated")
             elif s.kind == "expr" and e is not None and e.kind == "call" and e.block is not None:
-                self.walk(e.block.body, file, replace(ctx, dyn=ctx.dyn or f"inside a {e.name} block"))
+                if not self.classic:
+                    self.walk(e.block.body, file, replace(ctx, dyn=ctx.dyn or f"inside a {e.name} block"))
+                else:
+                    self._classic_block(e, file)
             if s.kind in ("if", "case", "loop", "begin"):
                 sub = ctx if s.kind == "begin" else replace(ctx, dyn=ctx.dyn or f"inside a non-literal {s.kind}")
                 bodies = [s.then, s.orelse, s.ensure] + [r.body for r in s.rescues]
                 for b in bodies:
                     self.walk(b, file, sub)
+
+    @staticmethod
+    def _is_sinatra_new(e: Expr) -> bool:
+        return (e.kind == "call" and e.name == "new" and e.receiver is not None and e.receiver.kind == "const"
+                and str(e.receiver.value).lstrip(":") in ("Sinatra", "Sinatra::Base", "Sinatra::Application"))
+
+    _DSL = VERBS + ("before", "after", "helpers", "set", "enable", "disable", "use", "register", "namespace")
+
+    def _app_receiver(self, e: Expr) -> bool:
+        r = e.receiver
+        if e.name not in self._DSL or r is None or r.kind != "const":
+            return False
+        raw = str(r.value).lstrip(":")
+        if raw == "Sinatra::Application":
+            return True
+        full = self.p.resolve_const(raw, self.nesting)
+        return full is not None and any(a in _BASES for a in self.p.ancestors(full)[1:])
+
+    def _classic_block(self, e: Expr, file: str) -> None:
+        """Classic apps do not descend into arbitrary blocks (Rails `draw`,
+        specs); a block that directly holds Sinatra DSL calls is a gap."""
+        if e.name in ("draw", "describe", "context", "it", "feature", "scenario", "routes"):
+            return
+        for s in e.block.body:
+            x = s.expr
+            if s.kind == "expr" and x is not None and x.kind == "call" and x.receiver is None and x.name in self._DSL:
+                self.gap(file, x.line, f"sinatra: {x.name} inside a {e.name} block not evaluated")
+                return
 
     def _call(self, e: Expr, file: str, ctx: _Ctx) -> None:
         n = e.name
@@ -149,6 +198,8 @@ class _Collector:
         elif n == "configure" and e.block is not None:
             sub = ctx if not e.args else replace(ctx, dyn=ctx.dyn or "inside configure for specific environments")
             self.walk(e.block.body, file, sub)
+        elif e.block is not None and self.classic:
+            self._classic_block(e, file)
         elif e.block is not None and n not in ("error", "not_found", "template", "layout", "mime_type"):
             sub = replace(ctx, dyn=ctx.dyn or f"inside a {n} block")
             self.walk(e.block.body, file, sub)
@@ -168,7 +219,8 @@ class _Collector:
         conds.update(e.kwargs)
         path = _join(ctx.prefix, text)
         self._dyn(ctx, file, e.line, f"route {verb} {path}")
-        self.routes.append(SinatraRoute(verb, path, self.app.name, file, e.line, blk.end_line, blk, conds))
+        self.routes.append(SinatraRoute(verb, path, self.app.name, file, e.line, blk.end_line, blk, conds,
+                                        "", path))
 
     def _filter(self, e: Expr, file: str, ctx: _Ctx) -> None:
         text, how = (None, "none")
@@ -176,11 +228,13 @@ class _Collector:
             text, how = _pattern(e.args[0])
             if how == "unresolved":
                 self.gap(file, e.line, f"sinatra: {e.name} filter pattern not a literal")
-        pat = text
-        if pat is not None:
-            pat = _join(ctx.prefix, pat)
+        pats: list[str | None] = [text]
+        if text is not None:
+            pats = [_join(ctx.prefix, text)]
+            if how == "regex" and ctx.prefix:
+                self.gap(file, e.line, f"sinatra: regex filter under namespace {ctx.prefix} not evaluated")
         elif ctx.prefix:
-            pat = ctx.prefix + "/*" if ctx.prefix != UNRESOLVED else UNRESOLVED
+            pats = [UNRESOLVED] if ctx.prefix == UNRESOLVED else [ctx.prefix, ctx.prefix + "/*"]
         if e.kwargs or ctx.conds or len(e.args) > 1:
             self.gap(file, e.line, f"sinatra: {e.name} filter conditions not evaluated")
         blk = e.block
@@ -188,7 +242,8 @@ class _Collector:
             blk = Block([], [], e.line, e.line)
             self.gap(file, e.line, f"sinatra: {e.name} filter has no literal block")
         self._dyn(ctx, file, e.line, f"{e.name} filter")
-        self.app.filters.append((e.name, pat, blk, e.line))
+        for pat in pats:
+            self.app.filters.append((e.name, pat, blk, e.line))
 
     def _helpers(self, e: Expr, file: str, ctx: _Ctx) -> None:
         self._dyn(ctx, file, e.line, "helpers")
@@ -281,14 +336,9 @@ class _Collector:
             self.app.settings[k] = v
 
     def _use(self, e: Expr, file: str, ctx: _Ctx) -> None:
-        a = e.args[0] if e.args else None
-        if a is not None and a.kind == "const":
-            name = str(a.value).lstrip(":")
-        else:
-            name = UNRESOLVED
-            self.gap(file, e.line, "sinatra: use with a non-constant middleware")
-        self._dyn(ctx, file, e.line, f"middleware {name}")
-        self.app.middleware.append((name, e.line, file))
+        entry = _use_entry(e, file, self.gap)
+        self._dyn(ctx, file, e.line, f"middleware {entry[0]}")
+        self.app.middleware.append(entry)
 
 
 # ---- config.ru ----
@@ -336,15 +386,10 @@ class _Rack:
             for s in ss:
                 e = s.expr
                 if s.kind == "expr" and e is not None and e.kind == "call" and e.receiver is None and e.name == "use":
-                    a = e.args[0] if e.args else None
-                    if a is not None and a.kind == "const":
-                        name = str(a.value).lstrip(":")
-                    else:
-                        name = UNRESOLVED
-                        self.p.gap(rel, e.line, "sinatra: use with a non-constant middleware")
+                    entry = _use_entry(e, rel, self.p.gap)
                     if d:
-                        self.p.gap(rel, e.line, f"sinatra: middleware {name} {d}; may not apply")
-                    out.append((name, e.line, rel))
+                        self.p.gap(rel, e.line, f"sinatra: middleware {entry[0]} {d}; may not apply")
+                    out.append(entry)
                 elif s.kind in ("if", "case", "loop"):
                     for b in (s.then, s.orelse):
                         visit(b, d or f"inside a non-literal {s.kind}")
@@ -432,35 +477,51 @@ def _own_file(project: RubyProject, owner: str, line: int) -> tuple[str, list[st
     return d.file, d.nesting + [d.name]
 
 
+def _classic_enabled(project: RubyProject) -> bool:
+    for name in ("Gemfile", "Gemfile.lock"):
+        t = read_text_safe(project.root / name) if (project.root / name).is_file() else ""
+        if re.search(r"\bsinatra\b", t, re.I):
+            return True
+    for fir in project.files.values():
+        for s in fir.top:
+            e = s.expr
+            if (s.kind == "expr" and e is not None and e.kind == "call" and e.receiver is None
+                    and e.name == "require" and e.args and e.args[0].kind == "str" and e.args[0].value == "sinatra"):
+                return True
+    return False
+
+
 def sinatra_apps(project: RubyProject) -> tuple[list[SinatraApp], list[SinatraRoute]]:
     routes: list[SinatraRoute] = []
     apps: list[SinatraApp] = []
     per_app: dict[str, list[SinatraRoute]] = {}
 
-    # classic: top-level statements of files that register routes at top level
+    # classic: Sinatra's classic app is global, so once the project uses Sinatra
+    # every file's top-level DSL calls contribute to the single <classic> app.
     classic: SinatraApp | None = None
     classic_routes: list[SinatraRoute] = []
-    for rel in sorted(project.files):
-        fir = project.files[rel]
-        if not fir.top:
-            continue
-        probe = SinatraApp(CLASSIC, rel)
-        got: list[SinatraRoute] = []
-        c = _Collector(project, probe, got)
-        c.walk(fir.top, rel, _Ctx())
-        if not got:
-            continue
-        c.flush()
-        if classic is None:
-            classic = probe
-        else:
-            classic.filters += probe.filters
-            classic.helpers += probe.helpers
-            classic.middleware += probe.middleware
-            classic.settings.update(probe.settings)
-        classic_routes += got
-        for r in got:
-            r.app = CLASSIC
+    if _classic_enabled(project):
+        for rel in sorted(project.files):
+            fir = project.files[rel]
+            if not fir.top:
+                continue
+            probe = SinatraApp(CLASSIC, rel)
+            got: list[SinatraRoute] = []
+            c = _Collector(project, probe, got, classic=True)
+            c.walk(fir.top, rel, _Ctx())
+            c.flush()
+            if not (got or probe.filters or probe.helpers or probe.middleware or probe.settings):
+                continue
+            if classic is None:
+                classic = probe
+            else:
+                classic.filters += probe.filters
+                classic.helpers += probe.helpers
+                classic.middleware += probe.middleware
+                classic.settings.update(probe.settings)
+            classic_routes += got
+            for r in got:
+                r.app = CLASSIC
     if classic is not None:
         apps.append(classic)
         per_app[CLASSIC] = classic_routes
@@ -502,21 +563,18 @@ def sinatra_apps(project: RubyProject) -> tuple[list[SinatraApp], list[SinatraRo
         for m in ms:
             if all(m.prefix != u.prefix for u in uniq):
                 uniq.append(m)
-        first = uniq[0]
+        first = ms[0]
         app.prefix = first.prefix
-        if len(uniq) == 1:
-            app.middleware += first.middleware
-        else:
-            common = [x for x in first.middleware if all(any(y[0] == x[0] for y in u.middleware) for u in uniq[1:])]
-            app.middleware += common
-            project.gap(app.file, 1, f"sinatra: app {app.name} mounted at several prefixes; "
-                                     "only middleware common to every mount is applied")
-        base = [r.path for r in own]
+        stacks = [[x[0] for x in m.middleware] for m in ms]
+        common = [x for x in first.middleware if all(x[0] in st for st in stacks[1:])]
+        app.middleware += common
+        if any(st != stacks[0] for st in stacks[1:]):
+            project.gap(app.file, 1, f"sinatra: app {app.name} mounted with different middleware stacks")
+        if any(m.prefix for m in ms):
+            for f in app.filters:
+                if f[1] is not None and f[1].startswith("regex:"):
+                    project.gap(app.file, f[3], "sinatra: regex filter under a mount prefix not evaluated")
         for m in uniq:
-            for r, bp in zip(own, base):
-                if m is first:
-                    r.path = _join(m.prefix, bp)
-                    routes.append(r)
-                else:
-                    routes.append(replace(r, path=_join(m.prefix, bp)))
+            for r in own:
+                routes.append(replace(r, path=_join(m.prefix, r.app_path), prefix=m.prefix))
     return apps, routes

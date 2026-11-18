@@ -18,6 +18,8 @@ def w(root, rel, text):
 
 
 def run(root, files):
+    if not any(k.endswith(".rb") and "require 'sinatra'" in v for k, v in files.items()):
+        files = {**files, "Gemfile": "gem 'sinatra'\n"}
     for rel, text in files.items():
         w(root, rel, text)
     reset_cache()
@@ -42,9 +44,9 @@ def test_classic_route_and_lines(tmp_path):
     assert "<classic>" in apps
 
 
-def test_file_without_toplevel_verbs_is_not_classic(tmp_path):
+def test_file_without_verbs_contributes_settings_to_classic(tmp_path):
     p, apps, routes = run(tmp_path, {"lib/util.rb": "set :x, 1\nputs 1\n"})
-    assert apps == {} and routes == []
+    assert routes == [] and apps["<classic>"].settings["x"].value == 1
 
 
 def test_all_verbs_and_patterns(tmp_path):
@@ -76,7 +78,7 @@ def test_nested_namespace_and_filter_prefix(tmp_path):
            "    namespace '/b' do\n      get '/c' do\n      end\n    end\n  end\nend\n")
     p, apps, routes = run(tmp_path, {"api.rb": src})
     assert routes[0].path == "/a/b/c" and routes[0].conditions["auth"].value == "u"
-    assert apps["Api"].filters[0][1] == "/a/*"
+    assert [f[1] for f in apps["Api"].filters] == ["/a", "/a/*"]
 
 
 def test_sinatra_application_subclass_and_inherited_routes(tmp_path):
@@ -154,7 +156,7 @@ def test_multiple_mounts(tmp_path):
     p, apps, routes = run(tmp_path, files)
     assert rset(routes) == {("GET", "/one/a", "A"), ("GET", "/two/a", "A")}
     assert apps["A"].middleware == []
-    assert any("several prefixes" in r for r in reasons(p))
+    assert any("different middleware stacks" in r for r in reasons(p))
 
 
 def test_unresolved_path_and_conditional_and_loop_gap(tmp_path):
@@ -163,11 +165,10 @@ def test_unresolved_path_and_conditional_and_loop_gap(tmp_path):
     p, apps, routes = run(tmp_path, {"app.rb": src})
     got = rset(routes)
     assert ("GET", "{unresolved}", "<classic>") in got and ("GET", "/c", "<classic>") in got
-    assert ("GET", "/l", "<classic>") in got and ("GET", "/h", "<classic>") in got
+    assert ("GET", "/h", "<classic>") in got
     rs = reasons(p)
     assert any("route path not a literal" in r for r in rs)
     assert any("route GET /c inside a non-literal if" in r for r in rs)
-    assert any("route GET /l inside a each block" in r for r in rs)
     h = [r for r in routes if r.path == "/h"][0]
     assert h.block.body == [] and any("no literal block" in r for r in rs)
 
@@ -197,3 +198,96 @@ def test_partial_modular_app_gaps(tmp_path):
     p, apps, routes = run(tmp_path, {"a.rb": src})
     assert ("GET", "/ok", "A") in rset(routes)
     assert "sinatra: app A partially parsed" in reasons(p)
+
+
+def test_each_block_in_modular_class_is_conditional(tmp_path):
+    src = "class A < Sinatra::Base\n  %w[a b].each do |n|\n    get '/l' do\n    end\n  end\nend\n"
+    p, apps, routes = run(tmp_path, {"a.rb": src})
+    assert ("GET", "/l", "A") in rset(routes)
+    assert any("route GET /l inside a each block" in r for r in reasons(p))
+
+
+def test_rails_only_project_has_no_sinatra(tmp_path):
+    files = {"config/routes.rb": "Rails.application.routes.draw do\n  get 'x', to: 'a#b'\n  namespace :api do\n    get 'y', to: 'a#c'\n  end\nend\n",
+             "Gemfile": "gem 'rails'\n"}
+    p, apps, routes = run(tmp_path, files)
+    assert apps == {} and routes == []
+    assert not [r for r in reasons(p) if r.startswith("sinatra")]
+
+
+def test_classic_not_enabled_without_sinatra(tmp_path):
+    w(tmp_path, "app.rb", "get '/x' do\nend\n")
+    reset_cache()
+    apps, routes = sinatra_apps(get_project(tmp_path))
+    assert apps == [] and routes == []
+
+
+def test_classic_enabled_by_require_and_no_descent_into_other_blocks(tmp_path):
+    src = "require \"sinatra\"\nRails.application.routes.draw do\n  get 'x'\nend\nget '/ok' do\nend\n"
+    w(tmp_path, "app.rb", src)
+    reset_cache()
+    apps, routes = sinatra_apps(get_project(tmp_path))
+    assert rset(routes) == {("GET", "/ok", "<classic>")}
+
+
+def test_classic_filters_helpers_use_set_without_verbs_in_file(tmp_path):
+    files = {"routes.rb": "require 'sinatra'\nget '/a' do\nend\n",
+             "filters.rb": "before '/admin/*' do\n  halt 401\nend\nuse Rack::Auth::Basic\nset :x, 1\nhelpers do\n  def h; end\nend\n"}
+    p, apps, routes = run(tmp_path, files)
+    a = apps["<classic>"]
+    assert a.filters[0][:2] == ("before", "/admin/*")
+    assert a.middleware[0][0] == "Rack::Auth::Basic" and a.settings["x"].value == 1
+    assert [m.name for m in a.helpers] == ["h"]
+
+
+def test_sinatra_new_and_receiver_verbs_gap(tmp_path):
+    files = {"app.rb": "require 'sinatra'\nApp = Sinatra.new do\n  get '/in' do\n  end\nend\n"
+                       "Sinatra::Application.get '/r' do\nend\nget '/ok' do\nend\n",
+             "m.rb": "class M < Sinatra::Base\nend\nM.post '/q' do\nend\n"}
+    p, apps, routes = run(tmp_path, files)
+    assert rset(routes) == {("GET", "/ok", "<classic>")}
+    rs = reasons(p)
+    assert "sinatra: Sinatra.new not evaluated" in rs
+    assert "sinatra: Sinatra::Application.get not evaluated" in rs
+    assert "sinatra: M.post not evaluated" in rs
+
+
+def test_same_prefix_mounts_with_different_middleware(tmp_path):
+    files = {"a.rb": "class A < Sinatra::Base\n  get '/a' do\n  end\nend\n",
+             "config.ru": "map '/p' do\n  use Rack::Auth::Basic\n  run A\nend\nmap '/p' do\n  run A\nend\n"}
+    p, apps, routes = run(tmp_path, files)
+    assert apps["A"].middleware == []
+    assert "sinatra: app A mounted with different middleware stacks" in reasons(p)
+
+
+def test_route_prefix_and_app_path(tmp_path):
+    files = {"a.rb": "class A < Sinatra::Base\n  namespace '/n' do\n    get '/a' do\n    end\n  end\nend\n",
+             "config.ru": "map '/one' do\n  run A\nend\nmap '/two' do\n  run A\nend\n"}
+    p, apps, routes = run(tmp_path, files)
+    got = {(r.path, r.prefix, r.app_path) for r in routes}
+    assert got == {("/one/n/a", "/one", "/n/a"), ("/two/n/a", "/two", "/n/a")}
+
+
+def test_unmounted_route_prefix_empty(tmp_path):
+    p, apps, routes = run(tmp_path, {"app.rb": "require 'sinatra'\nget '/x' do\nend\n"})
+    assert (routes[0].prefix, routes[0].app_path) == ("", "/x")
+
+
+def test_namespace_filter_two_entries_and_regex_filter_gap(tmp_path):
+    src = ("class A < Sinatra::Base\n  namespace '/api' do\n    before do\n    end\n    before %r{/z} do\n    end\n  end\nend\n")
+    p, apps, routes = run(tmp_path, {"a.rb": src})
+    pats = [f[1] for f in apps["A"].filters]
+    assert pats[:2] == ["/api", "/api/*"]
+    assert any("regex filter" in r for r in reasons(p))
+
+
+def test_regex_filter_under_mount_gaps(tmp_path):
+    files = {"a.rb": "class A < Sinatra::Base\n  before %r{/z} do\n  end\nend\n",
+             "config.ru": "map '/m' do\n  run A\nend\n"}
+    p, apps, routes = run(tmp_path, files)
+    assert any("regex filter" in r for r in reasons(p))
+
+
+def test_use_logic_shared():
+    from languages.ruby.engine import sinatra_routes as sr
+    assert hasattr(sr, "_use_entry")
