@@ -29,3 +29,26 @@ type Server struct{}
 func NewServer(opt ...ServerOption) *Server { return &Server{} }
 
 func (s *Server) RegisterService(sd *ServiceDesc, ss any) {}
+
+type ServerStream interface {
+	SendMsg(m any) error
+	RecvMsg(m any) error
+}
+
+type StreamServerInfo struct {
+	FullMethod string
+}
+
+type StreamHandler func(srv any, stream ServerStream) error
+
+type StreamServerInterceptor func(srv any, ss ServerStream, info *StreamServerInfo, handler StreamHandler) error
+
+func StreamInterceptor(i StreamServerInterceptor) ServerOption { return funcOption{} }
+
+func ChainUnaryInterceptor(i ...UnaryServerInterceptor) ServerOption { return funcOption{} }
+
+func ChainStreamInterceptor(i ...StreamServerInterceptor) ServerOption { return funcOption{} }
+
+type ServiceRegistrar interface {
+	RegisterService(desc *ServiceDesc, impl any)
+}

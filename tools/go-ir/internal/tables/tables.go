@@ -36,10 +36,11 @@ type Framework struct {
 	InterceptorOptions  map[string]string       `json:"interceptor_options"`
 }
 
-// Verb is a route-registering method. Methods is null for "any method".
+// Verb is a route-registering method. Methods is null for "any method";
+// PathArg is null for methods that take a handler but no path (NoRoute).
 type Verb struct {
 	Methods   []string `json:"methods"`
-	PathArg   int      `json:"path_arg"`
+	PathArg   *int     `json:"path_arg"`
 	MethodArg *int     `json:"method_arg"`
 }
 

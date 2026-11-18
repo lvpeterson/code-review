@@ -7,6 +7,7 @@ import jsonschema
 import pytest
 
 from languages.go import helper
+from languages.go.frontend_ts import extract_facts
 
 pytestmark = pytest.mark.needs_go
 
@@ -103,3 +104,65 @@ def test_root_without_go_mod_is_noted(go_helper, apps, tmp_path):
     assert "load failed: .: no go.mod under root" in doc["diagnostics"]
     empty = _facts(go_helper, tmp_path)
     assert empty["notes"] == [] and empty["diagnostics"] == []
+
+
+PARITY_APPS = ["nethttp", "gin", "echo", "chi", "gorillamux", "fiber"]
+
+
+def _route_key(r):
+    methods = tuple(r["methods"]) if r["methods"] is not None else None
+    return (r["framework"], methods, r["path"], r["handler_name"], r["file"], r["line"])
+
+
+def _main_routes(doc):
+    main = next(f for f in doc["functions"] if f["name"] == "main")
+    return {_route_key(r) for r in doc["routes"]
+            if r["file"] == main["file"] and main["start_line"] <= r["line"] <= main["end_line"]}
+
+
+@pytest.mark.parametrize("app", PARITY_APPS)
+def test_helper_and_front_end_agree_on_routes_registered_in_main(go_helper, apps, app):
+    helper_doc = _facts(go_helper, apps / app)
+    jsonschema.validate(helper_doc, SCHEMA)
+    front_doc = extract_facts(apps / app)
+    assert _main_routes(helper_doc) == _main_routes(front_doc)
+    # whatever else the front end sees, the helper sees too
+    assert {_route_key(r) for r in front_doc["routes"]} <= {_route_key(r) for r in helper_doc["routes"]}
+
+
+def test_helper_resolves_main_routes_of_the_apps_that_register_there(go_helper, apps):
+    for app in ("nethttp", "echo", "chi", "gorillamux", "fiber"):
+        assert _main_routes(_facts(go_helper, apps / app)), app
+
+
+def test_helper_follows_setup_routes_where_the_front_end_cannot(go_helper, apps):
+    helper_doc = _facts(go_helper, apps / "gin")
+    front_doc = extract_facts(apps / "gin")
+
+    def router_of(doc, path):
+        route = next(r for r in doc["routes"] if r["path"] == path)
+        return next(x for x in doc["routers"] if x["id"] == route["router"])
+
+    assert router_of(front_doc, "/health")["complete"] is False
+    helper_router = router_of(helper_doc, "/health")
+    assert helper_router["complete"] is True and helper_router["parent"] is not None
+    assert all(r["resolution"] == "type" for r in helper_doc["routes"])
+    uses = helper_doc["middleware_uses"]
+    seqs = {r["path"]: r["seq"] for r in helper_doc["routes"]}
+    assert len(uses) == 1 and uses[0]["conditional"] is False
+    assert seqs["/health"] < uses[0]["seq"] < seqs["/orders/:id"]
+
+
+def test_helper_routes_of_unresolved_modules_are_name_resolved(go_helper, apps):
+    doc = _facts(go_helper, apps / "nodeps")
+    jsonschema.validate(doc, SCHEMA)
+    assert [r["path"] for r in doc["routes"]] == ["/health"]
+    assert all(x["resolution"] == "name" for x in doc["routers"] + doc["routes"])
+
+
+def test_helper_grpc_paths_use_the_service_desc(go_helper, apps):
+    doc = _facts(go_helper, apps / "grpcsvc")
+    jsonschema.validate(doc, SCHEMA)
+    assert [r["path"] for r in doc["routes"]] == ["/example.orders.Orders/GetOrder"]
+    [w] = doc["root_wrappers"]
+    assert w["conditional"] is False and [m["name"] for m in w["middleware"]] == ["authInterceptor"]

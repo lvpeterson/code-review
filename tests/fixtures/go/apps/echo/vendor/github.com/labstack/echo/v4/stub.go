@@ -35,3 +35,5 @@ type HTTPError struct{ Code int }
 func (e *HTTPError) Error() string { return "" }
 
 func NewHTTPError(code int, message ...any) *HTTPError { return &HTTPError{Code: code} }
+
+func (e *Echo) Pre(m ...MiddlewareFunc) {}

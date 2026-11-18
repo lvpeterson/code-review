@@ -13,6 +13,7 @@ import (
 
 	"github.com/appsec-review/go-ir/internal/facts"
 	"github.com/appsec-review/go-ir/internal/load"
+	"github.com/appsec-review/go-ir/internal/routes"
 	"github.com/appsec-review/go-ir/internal/tables"
 )
 
@@ -73,7 +74,8 @@ func runFacts(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: go-ir facts --root R --tables T [--skip DIR]...")
 		return 64
 	}
-	if _, err := tables.Read(*tablesPath); err != nil {
+	tbl, err := tables.Read(*tablesPath)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "go-ir: %v\n", err)
 		return 2
 	}
@@ -84,6 +86,8 @@ func runFacts(args []string) int {
 	}
 	gv := goVersion()
 	funcs := prog.Functions()
+	rs := routes.Extract(prog, tbl)
+	notes := append(append([]string{}, prog.Notes...), rs.Notes...)
 	doc := facts.Document{
 		SchemaVersion:     facts.SchemaVersion,
 		Producer:          "go-ir",
@@ -92,11 +96,11 @@ func runFacts(args []string) int {
 		UnresolvedModules: orEmpty(prog.Unresolved),
 		Diagnostics:       orEmpty(prog.Diagnostics),
 		Functions:         orEmpty(funcs),
-		Routers:           []facts.Router{},
-		Routes:            []facts.Route{},
-		MiddlewareUses:    []facts.MiddlewareUse{},
-		RootWrappers:      []facts.RootWrapper{},
-		Notes:             orEmpty(prog.Notes),
+		Routers:           orEmpty(rs.Routers),
+		Routes:            orEmpty(rs.Routes),
+		MiddlewareUses:    orEmpty(rs.Uses),
+		RootWrappers:      orEmpty(rs.Wrappers),
+		Notes:             orEmpty(notes),
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(doc); err != nil {
 		fmt.Fprintf(os.Stderr, "go-ir: %v\n", err)

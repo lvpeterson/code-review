@@ -14,6 +14,12 @@ func TestReadRepoTables(t *testing.T) {
 	if v := gin.Verbs["GET"]; len(v.Methods) != 1 || v.Methods[0] != "GET" || v.MethodArg != nil {
 		t.Fatalf("gin GET verb = %+v", v)
 	}
+	if v := gin.Verbs["NoRoute"]; v.PathArg != nil {
+		t.Fatalf("gin NoRoute path_arg = %v, want null", *v.PathArg)
+	}
+	if v := gin.Verbs["Handle"]; v.PathArg == nil || *v.PathArg != 1 || v.MethodArg == nil || *v.MethodArg != 0 {
+		t.Fatalf("gin Handle verb = %+v", v)
+	}
 	if h := tb.Frameworks["net_http"].HandlerPosition; h != "last" {
 		t.Fatalf("net_http handler_position = %q", h)
 	}

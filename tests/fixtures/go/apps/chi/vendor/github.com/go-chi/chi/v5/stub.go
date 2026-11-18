@@ -27,3 +27,5 @@ func (m *Mux) Get(pattern string, h http.HandlerFunc)                     {}
 func (m *Mux) Post(pattern string, h http.HandlerFunc)                    {}
 
 func URLParam(r *http.Request, key string) string { return "" }
+
+func (m *Mux) Handle(pattern string, h http.Handler) {}
