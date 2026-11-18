@@ -206,6 +206,12 @@ def _c_nosql(spec, q, call, imports):
     return None  # plain `find` on an unknown receiver is almost always str.find
 
 
+MONGO_ROOT = re.compile(r"(?i)^\w*(db|database|mongo|client)\w*$")  # root of `db.users` / `client.app.users`
+_NOSQL_OPS = frozenset({"find", "find_one", "update_one", "update_many", "delete_one", "delete_many",
+                        "aggregate", "count_documents"})
+_NOSQL_BASE = SinkSpec("PY-INJ-002", "nosql", (0,))
+
+
 # --- the sink table -------------------------------------------------------------
 
 _ROWS: list = []  # (name pattern, spec, cond)
@@ -219,6 +225,20 @@ def _row(names: str, spec: SinkSpec, cond: Optional[Cond] = None) -> None:
 _SQL = _S("SQLI-001", "sql", (0,), "LMB-004")
 _row("*.execute *.executemany *.executescript *.raw django.db.models.expressions.RawSQL "
      "*.exec_driver_sql sqlalchemy.literal_column", _SQL)
+_DB_RECV = re.compile(r"(?i)^\w*(conn|connection|pool|db|database|cursor|session)s?\d*$")
+
+
+def _c_asyncpg_fetch(spec, q, call, imports):
+    """asyncpg `fetch/fetchrow/fetchval`: only on a connection/pool-like receiver, or one that resolves to asyncpg."""
+    if q.startswith("asyncpg."):
+        return spec
+    return spec if any(_DB_RECV.match(n) for n in _receiver_names(call.func)) else None
+
+
+_row("*.fetch *.fetchrow *.fetchval", _S("SQLI-001", "sql", (0, "query"), "LMB-004"), _c_asyncpg_fetch)
+_row("pandas.read_sql pandas.read_sql_query", _S("SQLI-001", "sql", (0, "sql"), "LMB-004"))
+_row("*.execute_sql *.execute_query", _S("SQLI-001", "sql", (0, "sql", "query"), "LMB-004"))  # peewee, tortoise
+_row("*.fetch_all *.fetch_one *.fetch_val", _S("SQLI-001", "sql", (0, "query"), "LMB-004"))  # databases
 _row("sqlalchemy.text sqlalchemy.sql.text", _S("SQLI-001", "sql", (0, "text"), "LMB-004"))
 _row("*.extra", _S("SQLI-001", "sql", ("where", "select", "tables"), "LMB-004"))
 _row("*.order_by", _S("SORT-001", "sql_order", ("*",)))
@@ -347,7 +367,7 @@ _row("flask.make_response flask.Response flask.wrappers.Response flask.helpers.m
 _row("*.find *.find_one *.update_one *.update_many *.delete_one *.delete_many *.aggregate *.count_documents",
      _S("PY-INJ-002", "nosql", (0,)), _c_nosql)
 _row("*.search_s *.search *.search_ext *.search_ext_s",
-     _S("PY-INJ-003", "ldap", (1, "filterstr", "search_filter")))
+     _S("PY-INJ-003", "ldap", (1, 2, "filterstr", "search_filter")))  # python-ldap: (base, scope, filterstr)
 _row("*.xpath lxml.etree.XPath", _S("PY-INJ-004", "xpath", (0,)))
 
 _row("*.debug *.info *.warning *.warn *.error *.exception *.critical *.fatal",
@@ -464,8 +484,11 @@ def _lookup(q: str) -> list:
     return []
 
 
-def match_sinks(qualified: str, call: ast.Call, module_imports: frozenset = frozenset()) -> list:
-    """Every sink row that applies to this call (`*.extra` is both SQL and sort)."""
+def match_sinks(qualified: str, call: ast.Call, module_imports: frozenset = frozenset(),
+                nosql_recvs: frozenset = frozenset()) -> list:
+    """Every sink row that applies to this call (`*.extra` is both SQL and sort).
+    `nosql_recvs`: dotted names the solver proved are Mongo collections (assigned from an attribute or
+    subscript of a db/client object); a query method on one is a confirmed PY-INJ-002 sink."""
     out: list = []
     if (not qualified or "." not in qualified) and isinstance(call.func, ast.Attribute):
         qualified = "*." + call.func.attr  # receiver is not a name chain (conn.cursor().execute)
@@ -473,6 +496,9 @@ def match_sinks(qualified: str, call: ast.Call, module_imports: frozenset = froz
         s = cond(spec, qualified, call, module_imports) if cond else spec
         if s is not None:
             out.append(s)
+    if (nosql_recvs and isinstance(call.func, ast.Attribute) and call.func.attr in _NOSQL_OPS
+            and _dotted(call.func.value) in nosql_recvs):
+        out = [x for x in out if x.kind != "nosql"] + [_NOSQL_BASE]
     return out
 
 
@@ -536,39 +562,64 @@ REQUEST_OBJECT_ATTRS: frozenset = frozenset({
     "path_params", "cookies", "url", "json", "form",
 })
 
-_UPSTREAM_MODULES = ("requests.", "httpx.", "urllib.request.", "aiohttp.")
-_UPSTREAM_READERS = frozenset({"json", "text", "content", "read"})
+_UPSTREAM_MODULES = ("requests.", "httpx.", "urllib.request.", "urllib3.", "aiohttp.")
+_UPSTREAM_READERS = frozenset({"json", "text", "content", "read", "iter_content", "iter_lines", "raw"})
 _UPSTREAM_CALLS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "request", "send",
                              "urlopen", "fetch"})
-_CLIENTISH = re.compile(r"(?i)sess|client|http|urllib")
-_REQUEST_ROOTS = frozenset({"request", "req"})  # inbound request objects, never upstream responses
+# Constructors whose instances are outbound HTTP clients: only calls on a receiver built from one of
+# these (in the same function or module) count as upstream, never a name guess like `session`.
+HTTP_CLIENT_CTORS = frozenset({
+    "requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient",
+    "aiohttp.ClientSession", "aiohttp.client.ClientSession", "urllib3.PoolManager", "urllib3.ProxyManager",
+    "urllib3.HTTPConnectionPool", "urllib3.HTTPSConnectionPool",
+})
 
 
-def is_upstream_response_call(expr: ast.AST) -> bool:
-    """`requests.get(u)`, `await client.get(u)`, `urlopen(u)`: a response object from an outbound call."""
+def is_http_client_ctor(expr: ast.AST, qualify: Optional[Callable[[str], str]] = None) -> bool:
+    """`requests.Session()` / `httpx.AsyncClient(...)` and friends (alias-aware through `qualify`)."""
+    if not isinstance(expr, ast.Call):
+        return False
+    name = _dotted(expr.func)
+    if not name:
+        return False
+    return (qualify(name) if qualify else name) in HTTP_CLIENT_CTORS
+
+
+def is_upstream_response_call(expr: ast.AST, qualify: Optional[Callable[[str], str]] = None,
+                              clients: frozenset = frozenset()) -> bool:
+    """`requests.get(u)`, `client.get(u)` on a receiver built from an HTTP client constructor,
+    `urlopen(u)`: a response object from an outbound call."""
     while isinstance(expr, ast.Await):
         expr = expr.value
     if not isinstance(expr, ast.Call):
         return False
     name = _dotted(expr.func)
-    if name.startswith(_UPSTREAM_MODULES) or name == "urlopen":
+    q = (qualify(name) if qualify and name else name)
+    leaf = q.rsplit(".", 1)[-1]
+    if q.startswith(_UPSTREAM_MODULES) and leaf in _UPSTREAM_CALLS:
+        return True
+    if q in ("urlopen", "urllib.request.urlopen"):
         return True
     if isinstance(expr.func, ast.Attribute) and expr.func.attr in _UPSTREAM_CALLS:
-        names = _receiver_names(expr.func)
-        if any(n in _REQUEST_ROOTS for n in names):
-            return False
-        return any(_CLIENTISH.search(n) for n in names)
+        recv = expr.func.value
+        while isinstance(recv, ast.Await):
+            recv = recv.value
+        if is_http_client_ctor(recv, qualify):
+            return True
+        d = _dotted(recv)
+        return bool(d) and d in clients
     return False
 
 
-def match_upstream(call_expr: ast.AST) -> bool:
-    """`<requests|httpx|urllib.request|aiohttp>.<call>(...).json()/.text/.content/.read()`."""
+def match_upstream(call_expr: ast.AST, qualify: Optional[Callable[[str], str]] = None,
+                   clients: frozenset = frozenset()) -> bool:
+    """`<client call>(...).json()/.text/.content/.read()/.iter_content()/.iter_lines()/.raw`."""
     node = call_expr
     if isinstance(node, ast.Call):  # .json() / .read()
         node = node.func
     if not isinstance(node, ast.Attribute) or node.attr not in _UPSTREAM_READERS:
         return False
-    return is_upstream_response_call(node.value)
+    return is_upstream_response_call(node.value, qualify, clients)
 
 
 # --- sanitizers -------------------------------------------------------------------
