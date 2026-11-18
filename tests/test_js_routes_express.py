@@ -209,3 +209,58 @@ def test_non_literal_mount_prefix_is_dynamic(tmp_path, js_mode):
     })
     assert sorted(r.path for r in routes) == ["/<dynamic>/a", "/<dynamic>/b"]
     assert all(r.meta["path_dynamic"] is True for r in routes)
+
+
+_CHILD = "const express = require('express');\nconst r = express.Router();\nr.get('/y', (req, res) => {});\nmodule.exports = r;\n"
+
+
+def test_param_prefix_from_call_site(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "mount.js": "const r = require('./child');\nfunction mount(app, prefix) {\n  app.use(prefix, r);\n}\n"
+                    "module.exports = { mount };\n",
+        "child.js": _CHILD,
+        "main.js": "const express = require('express');\nconst { mount } = require('./mount');\n"
+                   "const app = express();\nmount(app, '/v1');\n",
+    })
+    assert [r.path for r in routes] == ["/v1/y"]
+    assert "path_dynamic" not in routes[0].meta
+
+
+def test_param_prefix_never_called_is_dynamic(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "mount.js": "const r = require('./child');\nfunction mount(app, prefix) {\n  app.use(prefix, r);\n}\n"
+                    "module.exports = { mount };\n",
+        "child.js": _CHILD,
+    })
+    assert [r.path for r in routes] == ["/<dynamic>/y"]
+    assert routes[0].meta["path_dynamic"] is True
+
+
+def test_param_middleware_argument_is_not_a_prefix(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "mount.js": "const r = require('./child');\nfunction mount(app, mw) {\n  app.use(mw, r);\n}\n"
+                    "module.exports = { mount };\n",
+        "child.js": _CHILD,
+        "main.js": "const express = require('express');\nconst { mount } = require('./mount');\n"
+                   "const app = express();\nfunction auth(req, res, next) {}\nmount(app, auth);\n",
+    })
+    assert [r.path for r in routes] == ["/y"]
+    assert "path_dynamic" not in routes[0].meta
+
+
+def test_http_client_get_on_param_is_not_a_route(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "client.js": "function load(http) {\n  return http.get('/api/users', { headers: {} });\n}\n"
+                     "module.exports = { load };\n",
+    })
+    assert routes == []
+
+
+def test_param_register_with_imported_handler_is_a_route(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "h.js": "exports.list = (req, res) => {};\n",
+        "reg.js": "const h = require('./h');\nfunction register(router) {\n  router.get('/x', h.list);\n}\n"
+                  "module.exports = { register };\n",
+    })
+    assert [r.path for r in routes] == ["/x"]
+    assert routes[0].meta["router_unresolved"] is True

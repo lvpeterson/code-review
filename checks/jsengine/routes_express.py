@@ -120,8 +120,8 @@ def _is_router(o) -> bool:
     return o.kind == "call" and o.key in ROUTER_KEYS
 
 
-def _param_routers(ctx, o):
-    """Routers passed for parameter `o` at every call site of its function (one level)."""
+def _param_args(ctx, o):
+    """[(rel, fn, argument expr)] passed for parameter `o` at each call site of its function."""
     fid, _, name = o.key.rpartition(":")
     target = ctx.model.ir.get(o.file)
     f = target.function(fid) if target else None
@@ -134,7 +134,15 @@ def _param_routers(ctx, o):
     for rel, fn, c in ctx.call_sites(o.file, fid):
         args = c.get("args") or []
         if idx < len(args):
-            out += [r for r in origins(ctx.model, rel, args[idx], fn) if _is_router(r)]
+            out.append((rel, fn, args[idx]))
+    return out
+
+
+def _param_routers(ctx, o):
+    """Routers passed for parameter `o` at every call site of its function (one level)."""
+    out = []
+    for rel, fn, a in _param_args(ctx, o):
+        out += [r for r in origins(ctx.model, rel, a, fn) if _is_router(r)]
     return out
 
 
@@ -224,17 +232,53 @@ def _collect_events(model):
     return events, app_ids
 
 
-def _prefix_is_dynamic(ctx, rel, fn, e) -> bool:
-    """A non-literal first argument of a router mount that is neither a function
-    nor a router nor a package export: it can only be a prefix."""
+_MIDDLEWARE_KINDS = ("func", "npm", "class", "new")
+_MW = object()  # marker: this alternative's first argument is middleware, not a prefix
+
+
+def _is_middleware_origin(o) -> bool:
+    return (o.kind in _MIDDLEWARE_KINDS or _is_router(o)
+            or (o.kind == "call" and o.key.startswith("npm:")))
+
+
+def _prefix_alts(ctx, rel, fn, e):
+    """Alternatives for a non-literal first argument of a router mount: a list of
+    (text, flags) prefixes or _MW; None when the argument is plainly middleware."""
     if e.get("k") not in ("name", "member", "call"):
+        return None
+    found = origins(ctx.model, rel, e, fn)
+    if any(_is_middleware_origin(o) for o in found):
+        return None
+    dyn = (_DYNAMIC, {"path_dynamic": True})
+    alts = []
+    for o in found:
+        if o.kind != "param":
+            alts.append(dyn)
+            continue
+        sites = _param_args(ctx, o)
+        if not sites:
+            alts.append(dyn)
+        for srel, sfn, a in sites:
+            if a.get("k") in ("str", "tpl") and _path_one(a)[1] == {} and a.get("k") != "regex":
+                alts.append(_path_one(a))
+            elif any(_is_middleware_origin(x) for x in origins(ctx.model, srel, a, sfn)):
+                alts.append(_MW)
+            else:
+                alts.append(dyn)
+    uniq = []
+    for x in alts:
+        if x not in uniq:
+            uniq.append(x)
+    return uniq
+
+
+def _handler_shaped(ctx, rel, fn, e) -> bool:
+    """Could `e` be a request handler (used where the receiver is an unresolved param)?"""
+    if e.get("k") == "func":
+        return True
+    if e.get("k") not in ("name", "member", "call", "cond", "bin", "await"):
         return False
-    for o in origins(ctx.model, rel, e, fn):
-        if o.kind in ("func", "npm", "param", "class", "new") or _is_router(o):
-            return False
-        if o.kind == "call" and o.key.startswith("npm:"):
-            return False
-    return True
+    return any(o.kind in ("func", "npm", "param", "unknown") for o in origins(ctx.model, rel, e, fn))
 
 
 def _events_for_call(ctx, rel, fn, c, prop, order):
@@ -257,17 +301,17 @@ def _events_for_call(ctx, rel, fn, c, prop, order):
         routers, mixed, unres = _router_origins(ctx, rel, obj, fn)
         if not routers and not unres:
             return []
-        prefixes = [(None, {})]
-        rest = args
+        alts = [(None, {}, args)]
         if args and _is_path_like(args[0]):
-            prefixes, rest = _paths(args[0]), args[1:]
+            alts = [(t, f, args[1:]) for t, f in _paths(args[0])]
         child_ids, child_mixed = [], False
-        if rest:
-            kids, child_mixed, _ = _router_origins(ctx, rel, rest[-1], fn)
+        if args:
+            kids, child_mixed, _ = _router_origins(ctx, rel, args[-1], fn)
             child_ids = [object_identity(o) for o in kids]
-            if (child_ids and len(args) >= 2 and not _is_path_like(args[0]) and rest is args
-                    and _prefix_is_dynamic(ctx, rel, fn, args[0])):
-                prefixes, rest = [(_DYNAMIC, {"path_dynamic": True})], args[1:]
+            if child_ids and len(args) >= 2 and not _is_path_like(args[0]):
+                pa = _prefix_alts(ctx, rel, fn, args[0])
+                if pa:
+                    alts = [(None, {}, args) if x is _MW else (x[0], x[1], args[1:]) for x in pa]
         if not routers:  # unresolved param receiver: only a router-valued mount has registration shape
             if not child_ids:
                 return []
@@ -275,8 +319,8 @@ def _events_for_call(ctx, rel, fn, c, prop, order):
         else:
             unresolved = False
         for origin in routers:
-            for text, flags in prefixes:
-                if child_ids:
+            for text, flags, rest in alts:
+                if child_ids and rest:
                     fl = dict(flags)
                     if child_mixed:
                         fl["router_ambiguous"] = True
@@ -294,6 +338,8 @@ def _events_for_call(ctx, rel, fn, c, prop, order):
         if len(args) < 2 or not (routers or _is_path_like(args[0])):
             return []  # app.get('setting') is a settings getter
         paths, handlers = _paths(args[0]), args[1:]
+        if not routers and not _handler_shaped(ctx, rel, fn, handlers[-1]):
+            return []
     else:
         chain = _chain_base(obj)
         if chain is None:
@@ -302,6 +348,8 @@ def _events_for_call(ctx, rel, fn, c, prop, order):
         if not routers and not unres:
             return []
         paths, handlers = _paths(chain[1]), args
+        if not routers and not _handler_shaped(ctx, rel, fn, handlers[-1]):
+            return []
     unresolved = not routers
     for origin in routers or unres:
         for text, flags in paths:
