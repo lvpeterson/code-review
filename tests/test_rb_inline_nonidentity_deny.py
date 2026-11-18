@@ -60,3 +60,15 @@ def test_grape_inline_raise_not_protected(tmp_path):
     states = {p: a.state for p, a in r.items()}
     assert states["/a"] != PROTECTED
     assert states["/b"] == PROTECTED
+
+
+def test_grape_after_validation_filter_runs_before_endpoint(tmp_path):
+    # after_validation runs before the endpoint body, so an authenticator there protects the route
+    src = ("class Api < Grape::API\n  after_validation do\n    error!('x', 401) unless session[:uid]\n  end\n"
+           "  get :a do\n    'a'\n  end\nend\n")
+    _, r = grp(tmp_path, {"api.rb": src})
+    assert r["/a"].state == PROTECTED
+    src = ("class Api < Grape::API\n  after_validation do\n    @x = 1\n  end\n"
+           "  get :a do\n    'a'\n  end\nend\n")
+    _, r = grp(tmp_path / "b", {"api.rb": src})
+    assert r["/a"].state != PROTECTED

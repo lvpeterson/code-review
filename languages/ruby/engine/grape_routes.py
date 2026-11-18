@@ -5,7 +5,7 @@ Conventions the Grape auth resolver relies on:
     `namespace`/`resource`/`route_param` segments and any `mount ... => "/x"`
     path, in that order. A segment that cannot be evaluated is exactly
     "{unresolved}" (plus a project gap).
-  * `filters` are the `before` / `before_validation` blocks in scope when the
+  * `filters` are the `before` / `before_validation` / `after_validation` blocks in scope when the
     route was declared, outermost first, inherited through `mount` and through
     project superclasses. `after` filters are not auth and are ignored. A
     filter without a literal block (`before(&:check!)`) becomes a Block whose
@@ -30,8 +30,8 @@ UNRESOLVED = "{unresolved}"
 VERBS = ("get", "post", "put", "patch", "delete", "head", "options")
 _API_BASES = ("Grape::API", "Grape::API::Instance")
 _NAMESPACES = ("namespace", "resource", "resources", "group", "segment")
-_FILTERS = ("before", "before_validation")
-_IGNORED_FILTERS = ("after", "after_validation")
+_FILTERS = ("before", "before_validation", "after_validation")
+_IGNORED_FILTERS = ("after",)
 _AUTH_DSL = ("http_basic", "http_digest", "auth")
 _CONST_KEY = re.compile(r"^<const:(.*?)>(#\d+)?$")
 

@@ -523,7 +523,7 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
         notes.append("route path has an unresolved segment")
 
     for blk in route.filters:
-        file = _find_block_file(project, blk, ("before", "before_validation"), [route.file])
+        file = _find_block_file(project, blk, ("before", "before_validation", "after_validation"), [route.file])
         desc = f"before filter ({file}:{blk.line})"
         if (len(blk.body) == 1 and blk.body[0].expr is not None and blk.body[0].expr.kind == "other"
                 and blk.body[0].expr.value == "unresolved-filter"):
