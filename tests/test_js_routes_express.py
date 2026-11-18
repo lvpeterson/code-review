@@ -1,0 +1,165 @@
+"""Express route discovery on the JS IR; every test runs on both frontends (js_mode)."""
+from pathlib import Path
+
+from checks.jsengine import project
+from checks.jsengine.routes_express import discover
+
+
+def _w(root: Path, files: dict) -> None:
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+
+def _routes(tmp_path, files):
+    _w(tmp_path, files)
+    return discover(project.get_model(tmp_path))[0]
+
+
+def test_router_mount_prefix_composition(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "itemsRouter.js": "const express = require('express');\n"
+                          "const router = express.Router();\n\n"
+                          "router.get('/:itemId', function (req, res) {\n  res.json({});\n});\n\n"
+                          "module.exports = router;\n",
+        "server.js": "const express = require('express');\n"
+                     "const router = require('./itemsRouter');\n"
+                     "const app = express();\n\napp.use('/api/v1', router);\n\nmodule.exports = app;\n",
+    })
+    assert len(routes) == 1
+    assert routes[0].path == "/api/v1/:itemId"
+    assert routes[0].file == "itemsRouter.js"
+    assert "unmounted" not in routes[0].meta
+
+
+def test_supertest_agent_named_app_is_not_a_route(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "server.js": "const express = require('express');\nconst app = express();\n\n"
+                     "app.get('/users/:userId', function (req, res) {\n  res.json({});\n});\n\n"
+                     "module.exports = app;\n",
+        "server.test.js": "const supertest = require('supertest');\n"
+                          "const realServer = require('./server');\n\n"
+                          "const app = supertest.agent(realServer);\napp.get('/users/123');\n",
+        "other.test.js": "const request = require('supertest');\nconst s = require('./server');\n"
+                         "const app = request(s);\napp.get('/x/1', check);\n",
+    })
+    assert [r.file for r in routes] == ["server.js"]
+
+
+def test_query_and_body_field_captured_as_extra_params(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "server.js": "const express = require('express');\nconst app = express();\n\n"
+                     "app.get('/search', function (req, res) {\n"
+                     "  const userId = req.query.userId;\n  res.json({});\n});\n",
+    })
+    assert routes[0].extra_param_names == ["userId"]
+    assert routes[0].source_file == "server.js"
+    assert routes[0].source_start_line == 4
+
+
+def test_router_with_any_variable_name(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "orders.js": "const express = require('express');\nconst ordersApi = express.Router();\n"
+                     "ordersApi.post('/orders', function h(req, res) { res.json({}) });\n"
+                     "module.exports = ordersApi;\n",
+        "main.js": "const express = require('express');\nconst o = require('./orders');\n"
+                   "const server = express();\nserver.use('/v2', o);\n",
+    })
+    assert [(r.path, r.methods) for r in routes] == [("/v2/orders", ["POST"])]
+
+
+def test_factory_router_mounted(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "routes/build.ts": "import express from 'express';\n"
+                           "export function buildApi() {\n  const r = express.Router();\n"
+                           "  r.get('/a', (req, res) => { res.json({}) });\n  return r\n}\n",
+        "server.ts": "import express from 'express';\nimport { buildApi } from './routes/build';\n"
+                     "const app = express();\nconst api = buildApi();\napp.use('/api', api)\n",
+    })
+    assert [r.path for r in routes] == ["/api/a"]
+    assert "unmounted" not in routes[0].meta
+
+
+def test_route_chain(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "app.js": "const express = require('express');\nconst app = express();\n"
+                  "const router = express.Router();\n"
+                  "function a(req, res) {}\nfunction b(req, res) {}\n"
+                  "router.route('/items/:id').get(a).put(b);\napp.use(router);\n",
+    })
+    assert [(r.path, r.methods, r.handler_name) for r in routes] == [
+        ("/items/:id", ["GET"], "a"), ("/items/:id", ["PUT"], "b")]
+
+
+def test_array_path_gives_two_routes(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "app.js": "const express = require('express');\nconst app = express();\n"
+                  "app.get(['/a', '/b'], (req, res) => {});\n",
+    })
+    assert sorted(r.path for r in routes) == ["/a", "/b"]
+
+
+def test_unresolved_handler_is_marked(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "app.js": "const express = require('express');\nconst { gone } = require('./missing');\n"
+                  "const app = express();\napp.get('/x', gone);\n",
+    })
+    assert routes[0].meta["handler_unresolved"] is True
+    assert routes[0].source_file is None
+    assert routes[0].handler_name == "gone"
+
+
+def test_api_surface_json_vs_render(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "app.js": "const express = require('express');\nconst app = express();\n"
+                  "app.get('/j', (req, res) => { res.status(200).json({ a: 1 }) });\n"
+                  "app.get('/s', (req, res) => { res.send({ a: 1 }) });\n"
+                  "app.get('/t', (req, res) => { res.send('hi') });\n"
+                  "app.get('/r', (req, res) => { if (x) { res.json({}) } else { res.render('v') } });\n",
+    })
+    assert {r.path: r.meta["api_surface"] for r in routes} == {
+        "/j": True, "/s": True, "/t": False, "/r": False}
+
+
+def test_unmounted_router_dynamic_and_regex_paths(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "r.js": "const { Router } = require('express');\nconst r = Router();\n"
+                "r.get('/solo', (req, res) => {});\nr.get(/^\\/re/, (req, res) => {});\n"
+                "r.get(dyn, (req, res) => {});\nr.get(`/t`, (req, res) => {});\n",
+    })
+    by = {r.path: r for r in routes}
+    assert by["/solo"].meta["unmounted"] is True
+    assert by["/t"].meta["unmounted"] is True
+    assert any(r.meta.get("path_regex") for r in routes)
+    assert by["/<dynamic>"].meta["path_dynamic"] is True
+
+
+def test_router_mounted_on_two_parents_and_events(tmp_path, js_mode):
+    _w(tmp_path, {
+        "app.js": "const express = require('express');\nconst app = express();\n"
+                  "const r = express.Router();\nr.get('/x', (req, res) => {});\n"
+                  "app.use(mw);\napp.use('/a', r);\napp.use('/b', r);\n",
+    })
+    routes, events = discover(project.get_model(tmp_path))
+    assert sorted(r.path for r in routes) == ["/a/x", "/b/x"]
+    app_id = next(k for k in events if k.endswith("npm:express#default"))
+    assert [e.kind for e in events[app_id]] == ["use", "mount", "mount"]
+    assert [e.order[1] for e in events[app_id]] == [5, 6, 7]
+
+
+def test_non_router_receiver_is_not_a_route(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "app.js": "const express = require('express');\nconst app = express();\n"
+                  "const m = new Map();\nm.get('/x', 1);\nunknownThing.get('/y', h);\n"
+                  "app.get('setting');\n",
+    })
+    assert routes == []
+
+
+def test_ambiguous_receiver_is_flagged(tmp_path, js_mode):
+    routes = _routes(tmp_path, {
+        "app.js": "const express = require('express');\nconst other = require('other');\n"
+                  "const app = flag ? express() : other();\napp.get('/x', (req, res) => {});\n",
+    })
+    assert len(routes) == 1 and routes[0].meta["router_ambiguous"] is True
