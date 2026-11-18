@@ -178,3 +178,94 @@ def test_helper_scan_of_gin_app_is_not_review(apps, go_helper):
     found = _ids(res, "GO-AUTHZ-001")
     assert [f.route.path for f in found] == ["/health"]
     assert found[0].confidence is None
+
+
+# -- fix round 1: unit tests over hand-built facts -----------------------------
+
+from pathlib import Path  # noqa: E402
+
+from core.registry import get_analyzer  # noqa: E402
+from languages.go import analyzers as _an  # noqa: E402,F401
+from languages.go.model import GoModel  # noqa: E402
+from tests.test_go_auth import facts as mkfacts, ref, route, router, use  # noqa: E402
+
+
+def _install(tmp_path, f, enumerated, degraded=None):
+    root = tmp_path.resolve()
+    m = GoModel(root=root, facts=f, degraded=degraded, notes=[])
+    m.cache["enumerated"] = list(enumerated)
+    model._CACHE[root] = m
+    return m
+
+
+def _run(tmp_path, fw):
+    return get_analyzer("go", fw)(tmp_path).analyze()
+
+
+def _wrapper(rtr, mws, conditional=False):
+    return {"router": rtr, "middleware": mws, "conditional": conditional,
+            "file": "main.go", "line": 3}
+
+
+def test_dangling_router_never_denying_middleware_is_one_go_authz_004(tmp_path):
+    mw = ref("authMiddleware", "never_denies", function="am")
+    f = mkfacts([router("r1")], [route(seq=1)], [use(rtr="ghost", mw=mw, seq=1)])
+    _install(tmp_path, f, ["gin"])
+    res = _run(tmp_path, "gin")
+    assert len([x for x in res.findings if x.check_id == "GO-AUTHZ-004"]) == 1
+
+
+def test_unknown_verdict_is_review_with_reasons_in_description(tmp_path):
+    mw = ref("mystery", None, function="m")
+    f = mkfacts([router("r1")], [route(seq=2, mw=[mw])])
+    _install(tmp_path, f, ["gin"])
+    res = _run(tmp_path, "gin")
+    [x] = [x for x in res.findings if x.check_id == "GO-AUTHZ-001"]
+    assert x.confidence == "REVIEW" and "middleware not analysed: mystery" in x.description
+
+
+def _grpc_facts(wrappers):
+    return mkfacts([router("s", "grpc", "grpc_server")], [route(rtr="s", fw="grpc", path="/p.S/M")],
+                   wrappers=wrappers)
+
+
+def test_grpc_conditional_interceptor_is_review(tmp_path):
+    f = _grpc_facts([_wrapper("s", [ref("authUnary", "denies")], conditional=True)])
+    _install(tmp_path, f, ["grpc"])
+    [x] = [x for x in _run(tmp_path, "grpc").findings if x.check_id == "GO-AUTHZ-007"]
+    assert x.confidence == "REVIEW" and x.severity == "high"
+
+
+def test_grpc_unconditional_denier_has_no_go_authz_007(tmp_path):
+    f = _grpc_facts([_wrapper("s", [ref("authUnary", "denies")])])
+    _install(tmp_path, f, ["grpc"])
+    assert not [x for x in _run(tmp_path, "grpc").findings if x.check_id == "GO-AUTHZ-007"]
+
+
+def test_known_chain_without_denier_is_high_not_review(tmp_path):
+    f = _grpc_facts([_wrapper("s", [ref("logUnary", "never_denies")])])
+    _install(tmp_path, f, ["grpc"])
+    [x] = [x for x in _run(tmp_path, "grpc").findings if x.check_id == "GO-AUTHZ-007"]
+    assert x.confidence is None and x.severity == "high"
+
+
+def _two_framework_facts():
+    return mkfacts([router("g"), router("e", "echo", "app")],
+                   [route(rtr="g", path="/g", seq=1), route(rtr="e", fw="echo", path="/e", seq=1)])
+
+
+def test_routes_of_undetected_framework_are_reported_under_first_analyzer(tmp_path):
+    _install(tmp_path, _two_framework_facts(), ["gin"])
+    res = _run(tmp_path, "gin")
+    assert sorted(r.path for r in res.routes) == ["/e", "/g"]
+    assert {x.route.path for x in res.findings if x.check_id == "GO-AUTHZ-001"} == {"/e", "/g"}
+    assert "Go echo routes reported under gin (framework not detected)" in res.notes
+
+
+def test_no_duplicates_when_both_frameworks_are_enumerated(tmp_path):
+    _install(tmp_path, _two_framework_facts(), ["gin", "echo"])
+    gin, echo = _run(tmp_path, "gin"), _run(tmp_path, "echo")
+    assert [r.path for r in gin.routes] == ["/g"] and [r.path for r in echo.routes] == ["/e"]
+    assert not any("not detected" in n for n in gin.notes + echo.notes)
+    paths = [x.route.path for r in (gin, echo) for x in r.findings if x.check_id == "GO-AUTHZ-001"]
+    assert sorted(paths) == ["/e", "/g"]

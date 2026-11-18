@@ -67,7 +67,7 @@ def _route_findings(model: GoModel,
     return out
 
 
-def _mw_refs(model: GoModel, framework: str | None):
+def _mw_refs(model: GoModel):
     """(framework, ref) for every middleware reference in the facts."""
     f = model.facts
     for r in f.routers.values():
@@ -85,12 +85,19 @@ def _mw_refs(model: GoModel, framework: str | None):
             yield rf.framework, m
 
 
-def _middleware_findings(model: GoModel, framework: str | None) -> list[Finding]:
+def _allowed(fw, frameworks: set | None, own_unknown: bool) -> bool:
+    if frameworks is None:
+        return True
+    return fw in frameworks or (fw is None and own_unknown)
+
+
+def _middleware_findings(model: GoModel, frameworks: set | None,
+                         own_unknown: bool) -> list[Finding]:
     tables = load_tables()
     seen: set = set()
     out: list[Finding] = []
-    for fw, ref in _mw_refs(model, framework):
-        if framework is not None and fw != framework:
+    for fw, ref in _mw_refs(model):
+        if not _allowed(fw, frameworks, own_unknown):
             continue
         if ref.function is None and ref.import_path is not None:
             continue  # catalog middleware: no definition of ours to point at
@@ -120,8 +127,8 @@ def _middleware_findings(model: GoModel, framework: str | None) -> list[Finding]
     return out
 
 
-def _grpc_findings(model: GoModel, framework: str | None) -> list[Finding]:
-    if framework not in (None, "grpc"):
+def _grpc_findings(model: GoModel, frameworks: set | None) -> list[Finding]:
+    if frameworks is not None and "grpc" not in frameworks:
         return []
     tables = load_tables()
     f = model.facts
@@ -157,9 +164,13 @@ def _grpc_findings(model: GoModel, framework: str | None) -> list[Finding]:
 
 
 def check(model: GoModel, routes: list[tuple[RouteFact, Route, AuthVerdict]],
-          framework: str | None = None) -> list[Finding]:
+          framework: str | None = None, extra_frameworks: tuple | set = (),
+          own_unknown: bool = False) -> list[Finding]:
     """Findings for ``routes`` plus the model-level middleware and gRPC
-    findings of ``framework`` (every framework when None)."""
+    findings of ``framework`` and ``extra_frameworks`` (every framework when
+    ``framework`` is None). ``own_unknown`` also takes middleware whose router
+    is missing from the facts (framework unknown)."""
+    frameworks = None if framework is None else {framework, *extra_frameworks}
     return (_route_findings(model, routes)
-            + _middleware_findings(model, framework)
-            + _grpc_findings(model, framework))
+            + _middleware_findings(model, frameworks, own_unknown)
+            + _grpc_findings(model, frameworks))

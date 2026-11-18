@@ -73,7 +73,8 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
         project.prepare(target_path, allow_degraded)
     elif language_name == "go":
         # Same fail-fast contract: PreflightError -> CLI exit 2.
-        go_model.prepare(target_path, allow_degraded)
+        go_model.prepare(target_path, allow_degraded).cache["enumerated"] = [
+            fw for fw in frameworks if get_analyzer(language_name, fw) is not None]
 
     for framework in frameworks:
         analyzer_cls = get_analyzer(language_name, framework)
