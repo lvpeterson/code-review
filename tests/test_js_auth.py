@@ -290,3 +290,15 @@ def test_unhinted_denying_middleware_is_unknown(tmp_path, js_mode):
 def test_hinted_denying_middleware_stays_protective(tmp_path, js_mode):
     assert _states(tmp_path, {"app.js": _EXP + _H + _AF + "app.use(requireAuth);\napp.get('/a', h);\n"}) == {
         "/a": "protected"}
+
+
+def test_middleware_reassigned_in_an_expression_is_unknown(tmp_path, js_mode):
+    states = _states(tmp_path, {"app.js": _EXP + _H +
+        "const { expressjwt } = require('express-jwt');\n"
+        "let mw = expressjwt({ secret: 's', algorithms: ['HS256'] });\n"
+        "process.env.DEV && (mw = (req, res, next) => next());\n"
+        "let m2 = expressjwt({ secret: 's', algorithms: ['HS256'] });\n"
+        "const noop = (req, res, next) => next();\nm2 ||= noop;\n"
+        "app.get('/a', mw, h);\napp.get('/b', m2, h);\n"})
+    assert states["/a"] == "unknown"
+    assert states["/b"] == "unknown"

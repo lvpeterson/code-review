@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from checks.jsengine.ir import FileIR, FunctionIR
+from checks.jsengine.ir import FileIR, FunctionIR, _walk
 
 MAX_DEPTH = 12
 
@@ -112,7 +112,10 @@ class _Index:
         self.vars: dict[tuple[str, int], tuple] = {}  # (name, line) -> (fn, stmt, path)
         self.assigns: dict[tuple[str, int], list] = {}  # (name, line) -> [(fn, value)]
         self.params: dict[str, list] = {}  # name -> [fn]
+        # declarations written by something other than a plain statement `x = v`
+        self.opaque_writes: set[tuple[str, int]] = set()
         for fn in f.functions:
+            self._scan_writes(fn)
             for p in fn.params:
                 if p.name:
                     self.params.setdefault(p.name, []).append(fn)
@@ -135,11 +138,32 @@ class _Index:
                         self.assigns.setdefault((ps[2], ps[3]), []).append((fn, s["value"]))
 
 
+    def _scan_writes(self, fn: FunctionIR) -> None:
+        for d in _walk(fn.body):
+            k = d.get("k")
+            if k not in ("assign", "assignx"):
+                continue
+            tgt = d.get("target")
+            if not isinstance(tgt, dict):
+                continue
+            if k == "assign" and d.get("op") == "=" and tgt.get("k") == "name":
+                continue  # statement-level `x = v` is followed through `assigns`
+            if tgt.get("k") == "name":
+                names = [tgt]
+            else:
+                names = [n for n, _ in _pattern_names(tgt)]
+            for n in names:
+                ps = _parse_sym(n.get("sym"))
+                if ps and ps[0] == "src":
+                    self.opaque_writes.add((ps[2], ps[3]))
+
+
 class _Ctx:
     def __init__(self, model):
         self.model = model
         self.active: set = set()
-        self._index: dict[str, _Index] = {}
+        # IR is immutable after prepare, so per-file indexes live as long as the model.
+        self._index: dict[str, _Index] = model.cache.setdefault("jsbind_index", {})
 
     def index(self, rel: str) -> _Index:
         if rel not in self._index:
@@ -254,6 +278,9 @@ def _eval_decl(ps, ctx, depth):
         ctx.active.add(key)
         try:
             dfn, stmt, path = rec
+            reassigned = (name, dline) in idx.opaque_writes
+            if reassigned:
+                return _unk("reassigned by an expression the engine cannot follow", drel, dline)
             if path:
                 if None in path:
                     return _unk("destructuring pattern", drel, dline)

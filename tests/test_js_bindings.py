@@ -151,3 +151,39 @@ def test_method_call_on_library_instance_keeps_its_receiver(tmp_path, js_mode):
     assert (inner.kind, inner.key, inner.arg) == ("method", "basePath", "/api")
     assert (inner.base.kind, inner.base.key) == ("new", "npm:hono#Hono")
     assert bindings.object_identity(got[0]) != bindings.object_identity(inner)
+
+
+def test_reassignment_inside_an_expression_is_unknown(tmp_path, js_mode):
+    _, _, _, got = _origins(tmp_path, {
+        "app.js": "const { expressjwt } = require('express-jwt');\n"
+                  "let mw = expressjwt({ secret: 's' });\n"
+                  "process.env.DEV && (mw = (req, res, next) => next());\n"
+                  "app.get('/a', mw, h)\n",
+    }, "app.js", "get", 1)
+    assert any(o.kind == "unknown" for o in got)
+    assert not any(o.kind == "call" for o in got)
+
+
+def test_compound_and_destructuring_writes_are_unknown(tmp_path, js_mode):
+    for body in ("m2 ||= noop;", "[m2] = [noop];", "({ m2 } = { m2: noop });"):
+        root = tmp_path / str(abs(hash(body)))
+        _, _, _, got = _origins(root, {
+            "app.js": "const { expressjwt } = require('express-jwt');\nconst noop = (q, s, n) => n();\n"
+                      f"let m2 = expressjwt({{ secret: 's' }});\n{body}\napp.get('/b', m2, h)\n",
+        }, "app.js", "get", 1)
+        assert any(o.kind == "unknown" for o in got), body
+        assert not any(o.kind == "call" for o in got), body
+
+
+def test_file_index_is_built_once_per_file(tmp_path, js_mode, monkeypatch):
+    _w(tmp_path, {
+        "a.js": "const x = require('express');\nconst r = x.Router();\napp.use(r)\n",
+    })
+    model = project.get_model(tmp_path)
+    expr, fn = _arg(model, "a.js", "use", 0)
+    built = []
+    real = bindings._Index
+    monkeypatch.setattr(bindings, "_Index", lambda f: built.append(f.path) or real(f))
+    bindings.origins(model, "a.js", expr, fn)
+    bindings.origins(model, "a.js", expr, fn)
+    assert built.count("a.js") == 1
