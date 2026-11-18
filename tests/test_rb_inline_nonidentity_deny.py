@@ -93,6 +93,10 @@ STRATEGY_CLASS = ("class DefaultUser < Warden::Strategies::Base\n  def valid?\n 
     ("class", {"lib/s.rb": STRATEGY_CLASS}),
     ("add_const", {"config/w.rb": "Warden::Strategies.add(:default_user) { def valid?; true; end }\n"}),
     ("add_receiver", {"config/w.rb": "config.warden do |manager|\n  manager.strategies.add(:x) { }\nend\n"}),
+    ("add_ivar", {"config/w.rb": "@strategies.add(:x) { }\n"}),
+    ("add_lvar_from_config", {"config/w.rb": "s = config.warden.strategies\ns.add(:x) { }\n"}),
+    ("add_in_warden_block", {"config/w.rb": "config.warden do |m|\n  m.add :x\nend\n"}),
+    ("add_in_manager_block", {"config/m.rb": "use Warden::Manager do |m|\n  m.add :x\nend\n"}),
     ("default_strategies", {"config/w.rb": "config.warden do |manager|\n  manager.default_strategies :x, scope: :api\nend\n"}),
 ])
 @pytest.mark.parametrize("call", ["warden.authenticate!(scope: :api)", "warden.authenticate!"])

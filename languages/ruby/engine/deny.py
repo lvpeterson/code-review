@@ -170,6 +170,52 @@ def _helper_def_ids(bodies: list[Stmt]) -> set[int]:
     return out
 
 
+def _etext(e: Expr | None) -> str:
+    """Every name and literal in an expression, as one lower-case string (a stand-in for its source)."""
+    if e is None:
+        return ""
+    own = e.name if e.kind == "call" else str(e.value if e.value is not None else "")
+    parts = [_etext(e.receiver), own] + [_etext(x) for x in e.args + e.parts]
+    return " ".join(x for x in parts if x).lower()
+
+
+_VAR_KINDS = ("lvar", "ivar", "cvar", "gvar")
+
+
+def _custom_strategy_in(bodies: list[Stmt]) -> str:
+    """Non-empty when these statements register / configure a Warden strategy (fix round 2 rule)."""
+    stmts = list(walk_stmts(bodies))
+    strat_vars: set[str] = set()
+    for st in stmts:
+        if st.kind in ("assign", "opassign") and st.target is not None and "strateg" in _etext(st.expr):
+            if st.target.kind in _VAR_KINDS:
+                strat_vars.add(str(st.target.value))
+            elif st.target.kind == "call" and st.target.receiver is None:
+                strat_vars.add(st.target.name)
+    for st in stmts:
+        for root in stmt_exprs(st):
+            for e in expr_tree(root):
+                if e.kind != "call":
+                    continue
+                if e.name == "default_strategies":
+                    return "default_strategies"
+                r = e.receiver
+                if e.name in ("add", "add_strategy") and r is not None:
+                    var = r.value if r.kind in _VAR_KINDS else (r.name if r.kind == "call" and r.receiver is None
+                                                                  and not r.args else None)
+                    if "strateg" in _etext(r) or (var is not None and str(var) in strat_vars):
+                        return e.name
+                managerish = e.name == "warden" or (
+                    e.name in ("use", "new") and "warden::manager" in _etext(e))
+                if e.block is not None and managerish:
+                    for inner in walk_stmts(e.block.body):
+                        for ir in stmt_exprs(inner):
+                            for x in expr_tree(ir):
+                                if x.kind == "call" and x.name in ("add", "add_strategy"):
+                                    return x.name
+    return ""
+
+
 def _index(project: RubyProject) -> _Index:
     idx = project.cache.get("deny_index")
     if idx is not None:
@@ -188,14 +234,10 @@ def _index(project: RubyProject) -> _Index:
                 if st.kind in ("assign", "opassign") and st.target is not None and st.target.kind == "ivar":
                     idx.ivar_assigns.setdefault(str(st.target.value), []).append((st.expr, m))
         helper_defs = _helper_def_ids(bodies)
+        if not idx.custom_strategy:
+            idx.custom_strategy = _custom_strategy_in(bodies)
         for s in walk_stmts(bodies):
             for e in stmt_exprs(s):
-                if e.kind == "call" and not idx.custom_strategy:
-                    rn = e.receiver.value if e.receiver is not None and e.receiver.kind == "const" else (
-                        e.receiver.name if e.receiver is not None and e.receiver.kind == "call" else "")
-                    if e.name == "default_strategies" or (
-                            e.name == "add" and str(rn).rstrip(":").endswith(("Strategies", "strategies"))):
-                        idx.custom_strategy = e.name
                 if e.kind == "other" and e.value == "alias":
                     n = _lit_name(e.args[0]) if e.args else None
                     if n:
@@ -516,7 +558,8 @@ class _Run:
                 return ("warden.authenticate! with a computed scope / strategy "
                         "(an anonymous fallback strategy may apply)")
         if _index(self.project).custom_strategy or not self._has_devise():
-            return "warden strategies not verifiable (custom strategy or no Devise: an always-succeeding strategy may apply)"
+            return ("warden strategies not verifiable "
+                    "(custom strategy or no Devise: an always-succeeding strategy may apply)")
         return None
 
     def _receiver_effect(self, e: Expr) -> tuple[str, str, list[str]]:

@@ -142,7 +142,7 @@ def _filter_kind(project: RubyProject, file: str, line: int) -> str:
         m = re.search(r"(before_validation|after_validation|before)", lines[line - 1])
         return m.group(1) if m else "before"
     except Exception:  # noqa: BLE001
-        return "before"
+        return "filter"
 
 
 def _prefix_guard(project: RubyProject, cls: str | None, stmts: list[Stmt], file: str,
