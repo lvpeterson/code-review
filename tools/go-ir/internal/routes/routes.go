@@ -13,6 +13,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -315,12 +316,36 @@ func (s *scan) noteLoss() {
 		}
 	}
 	for _, p := range s.prog.Packages {
+		if !s.inModule(p) {
+			continue
+		}
 		for _, e := range p.Errors {
 			if e.Kind == packages.ParseError || e.Kind == packages.ListError {
 				s.lossy = true
 			}
 		}
 	}
+}
+
+// inModule: the package's files sit under the scan root and outside vendor.
+func (s *scan) inModule(p *packages.Package) bool {
+	files := p.GoFiles
+	if len(files) == 0 {
+		files = p.CompiledGoFiles
+	}
+	if len(files) == 0 {
+		return false
+	}
+	rel, err := filepath.Rel(s.prog.Root, files[0])
+	if err != nil || rel == ".." || strings.HasPrefix(filepath.ToSlash(rel), "../") {
+		return false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == "vendor" {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *scan) ctxOf(fn *funcInfo) *fnCtx {

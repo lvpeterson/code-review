@@ -806,7 +806,24 @@ func (s *scan) attach(child, parent *router, prefix string, literal bool, wrap [
 	if !literal {
 		child.own = false
 	}
-	child.mw = append(append(append([]mwRef{}, wrap...), parent.withMW...), child.mw...)
+	var merged []mwRef
+	seen := map[mwRef2]bool{}
+	for _, list := range [][]mwRef{wrap, parent.withMW, child.mw} {
+		for _, m := range list {
+			k := mwRef2{m.Name, m.File, m.Line}
+			if !seen[k] {
+				seen[k] = true
+				merged = append(merged, m)
+			}
+		}
+	}
+	child.mw = merged
+}
+
+// mwRef2 identifies a middleware reference by where it was written.
+type mwRef2 struct {
+	name, file string
+	line       int
 }
 
 // unknownPrefix: with no type information, a variable or field (not a
@@ -936,7 +953,7 @@ func (s *scan) registerUses(n *ast.CallExpr, name string, args []ast.Expr, ro *r
 	if len(args) > 0 {
 		if v, ok := s.constString(args[0], c); ok {
 			prefix, args = v, args[1:]
-		} else if ro.fw == "fiber" {
+		} else if ro.fw == "fiber" && len(args) >= 2 { // a lone argument is always middleware
 			if _, ok := unparen(args[0]).(*ast.CompositeLit); ok {
 				args, cond = args[1:], true // Use([]string{...}, mw): several prefixes
 			} else if t := c.pkg.info.TypeOf(args[0]); validType(t) && stringish(t) {
