@@ -147,7 +147,29 @@ def _chain(route: RouteFact, facts: Facts) -> tuple[list[_Entry], list[str]]:
     for e in entries:
         if e.conditional:
             reasons.append(f"middleware {e.ref.name} is applied conditionally")
+    tables = load_tables()
+    if not any(not e.conditional and _classify_reason(e.ref, tables)[0] == "denies" for e in entries):
+        reasons.extend(_unlinked_router_reasons(route, facts, ids, tables))
     return entries, reasons
+
+
+def _unlinked_router_reasons(route: RouteFact, facts: Facts, chain_ids: set[str],
+                             tables: Tables) -> list[str]:
+    """Middleware on a router that is not linked into any tree (parent unknown,
+    incomplete) may or may not reach this route: the state cannot be clean."""
+    out: list[str] = []
+    for r in facts.routers.values():
+        if r.framework != route.framework or r.parent is not None or r.complete or r.id in chain_ids:
+            continue
+        refs = [(m, r.file, r.line) for m in r.middleware]
+        refs += [(u.middleware, u.file, u.line) for u in facts.middleware_uses if u.router == r.id]
+        refs += [(m, rt.file, rt.line) for rt in facts.routes if rt.router == r.id
+                 for m in rt.middleware]
+        for m, file, line in refs:
+            if _classify_reason(m, tables)[0] not in NON_DENYING:
+                out.append(f"middleware registered on an unlinked router at {file}:{line}")
+                break
+    return out
 
 
 def _dedupe(items: list[str]) -> list[str]:

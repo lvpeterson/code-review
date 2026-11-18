@@ -341,3 +341,37 @@ def test_effective_chain_reports_incompleteness_once():
 def test_order_unknown_and_incomplete_do_not_hide_a_denier():
     f = facts([router("r1", complete=False)], [route(mw=[DENY])])
     assert verdict(f).state == "protected"
+
+
+def test_unlinked_router_middleware_makes_other_routes_unknown():
+    rtrs = [router("r1", seq=0), router("p", parent=None, complete=False)]
+    f = facts(rtrs, [route(rtr="r1", seq=1)], [use(rtr="p", mw=DENY, seq=None)])
+    v = verdict(f)
+    assert v.state == "unknown"
+    assert v.reasons == ["middleware registered on an unlinked router at main.go:2"]
+
+
+def test_unlinked_router_with_benign_middleware_adds_no_reason():
+    benign = ref("Logger", None, import_path="github.com/gin-gonic/gin", symbol="Logger")
+    rtrs = [router("r1", seq=0), router("p", parent=None, complete=False)]
+    f = facts(rtrs, [route(rtr="r1", seq=1)], [use(rtr="p", mw=benign, seq=None)])
+    v = verdict(f)
+    assert not any("unlinked router" in r for r in v.reasons)
+
+
+def test_linked_helper_router_adds_no_unlinked_reason():
+    # the helper's facts: the parameter router IS linked (parent set, complete)
+    rtrs = [router("r1", seq=0), router("p", kind="group", parent="r1", seq=None)]
+    f = facts(rtrs, [route(rtr="r1", seq=1)], [use(rtr="p", mw=DENY, seq=2)])
+    v = verdict(f)
+    assert not any("unlinked router" in r for r in v.reasons)
+    assert v.state == "unprotected"
+
+
+def test_unlinked_router_reason_skipped_when_chain_has_denier_and_other_framework():
+    rtrs = [router("r1", seq=0), router("p", parent=None, complete=False),
+            router("e", "echo", "app", complete=False)]
+    f = facts(rtrs, [route(rtr="r1", seq=1, mw=[DENY])], [use(rtr="p", mw=DENY, seq=None)])
+    assert verdict(f).state == "protected"
+    f = facts(rtrs, [route(rtr="r1", seq=1)], [use(rtr="e", mw=DENY, seq=None)])
+    assert not any("unlinked" in r for r in verdict(f).reasons)

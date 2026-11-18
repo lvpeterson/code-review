@@ -1040,10 +1040,32 @@ def test_registrations_in_other_functions_have_null_seq(tmp_path):
         "func setupA(r *gin.Engine) { r.Use(auth) }\n"
         'func setupB(r *gin.Engine) { r.GET("/x", h) }\n'
         "func h(c *gin.Context) {}\n"
-        "func auth(c *gin.Context) {}\n"))
+        "func auth(c *gin.Context) { c.AbortWithStatus(401) }\n"))
     from languages.go.auth import resolve
     from languages.go.tables import load_tables
     f = _facts(tmp_path)
     assert f.middleware_uses[0].seq is None and f.routes[0].seq is None
     v = resolve(f.routes[0], f, load_tables())
     assert v.state == "unknown"
+    # not only the route router's own incompleteness: setupA's Use sits on an
+    # unlinked router and may reach the route
+    assert any("unlinked router" in r for r in v.reasons)
+
+
+def test_use_in_unlinked_helper_after_route_is_unknown_not_unprotected(tmp_path):
+    _write(tmp_path, "main.go", GIN + (
+        "func main() {\n"
+        "\tr := gin.Default()\n"
+        '\tr.GET("/x", h)\n'
+        "\tsetupA(r)\n"
+        "}\n\n"
+        "func setupA(r *gin.Engine) { r.Use(auth) }\n"
+        "func h(c *gin.Context) {}\n"
+        "func auth(c *gin.Context) { c.AbortWithStatus(401) }\n"))
+    from languages.go.auth import resolve
+    from languages.go.tables import load_tables
+    f = _facts(tmp_path)
+    assert f.routes[0].seq == 1
+    v = resolve(f.routes[0], f, load_tables())
+    assert v.state == "unknown"
+    assert any("middleware registered on an unlinked router at" in r for r in v.reasons)
