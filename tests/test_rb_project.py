@@ -144,3 +144,50 @@ def test_engines_walked(tmp_path):
 def test_get_project_cached(tmp_path):
     w(tmp_path, "a.rb", "class A; end\n")
     assert get_project(tmp_path) is get_project(tmp_path)
+
+
+def test_compact_name_does_not_search_outer_namespace(tmp_path):
+    w(tmp_path, "a.rb", "class ApplicationController; end\nmodule Admin\n class ApplicationController\n  before_action :require_admin\n end\nend\nclass Safe; end\nmodule Admin; class Safe; end; end\n")
+    w(tmp_path, "b.rb", "class Admin::UsersController < ApplicationController; end\nclass Admin::K\n include Safe\nend\n")
+    w(tmp_path, "c.rb", "module Admin\n class NestedController < ApplicationController; end\n class K2\n  include Safe\n end\nend\n")
+    p = get_project(tmp_path)
+    assert p.ancestors("Admin::UsersController")[1] == "ApplicationController"
+    assert p.ancestors("Admin::NestedController")[1] == "Admin::ApplicationController"
+    assert "Safe" in p.ancestors("Admin::K") and "Admin::Safe" not in p.ancestors("Admin::K")
+    assert "Admin::Safe" in p.ancestors("Admin::K2")
+
+
+def test_ruby_skip_dirs_only_at_top(tmp_path):
+    w(tmp_path, "app/controllers/public/x_controller.rb", "class Public::XController; end\n")
+    w(tmp_path, "app/models/log/entry.rb", "class Log::Entry; end\n")
+    w(tmp_path, "spec/s.rb", "class S; end\n")
+    w(tmp_path, "tmp/t.rb", "class T; end\n")
+    w(tmp_path, "engines/e/lib/e/engine.rb", "module E; class Engine; end; end\n")
+    w(tmp_path, "engines/e/spec/s.rb", "class ES; end\n")
+    w(tmp_path, "app/vendor/v.rb", "class V; end\n")
+    assert set(get_project(tmp_path).classes) == {"Public::XController", "Log::Entry", "E", "E::Engine"}
+
+
+def test_unreadable_file_gap(tmp_path, monkeypatch):
+    import languages.ruby.engine.project as proj
+    w(tmp_path, "a.rb", "class A; end\n")
+    monkeypatch.setattr(proj, "read_text_safe", lambda p: "")
+    p = get_project(tmp_path)
+    assert any(g.file == "a.rb" and "unreadable" in g.reason for g in p.gaps)
+
+
+def test_conflicting_superclass_gap(tmp_path):
+    w(tmp_path, "a.rb", "class P; end\nclass Q; end\nclass C < P; end\n")
+    w(tmp_path, "b.rb", "class C < Q; end\n")
+    assert any("conflicting superclass" in g.reason for g in get_project(tmp_path).gaps)
+
+
+def test_unpinned_requirements_are_unknown(tmp_path):
+    w(tmp_path, "Gemfile", 'gem "rails", ">= 4.2"\n')
+    w(tmp_path, ".ruby-version", "jruby-9.4.0.0\n")
+    v = read_versions(tmp_path)
+    assert v.rails is None and v.ruby is None
+    w(tmp_path, "Gemfile", 'gem "rails", "< 8"\n')
+    assert read_versions(tmp_path).rails is None
+    w(tmp_path, "Gemfile", 'gem "rails", "7.0.1", require: false\n')
+    assert read_versions(tmp_path).rails == "7.0.1"

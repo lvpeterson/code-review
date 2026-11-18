@@ -109,6 +109,9 @@ class ClassIR:
     concern_included: list[Stmt] = field(default_factory=list)
     concern_class_methods: list[MethodIR] = field(default_factory=list)
     partial: bool = False
+    # Full names of the lexically enclosing module/class blocks, outermost
+    # first. Compact names add nothing: `class A::B` has nesting [].
+    nesting: list[str] = field(default_factory=list)
 
 
 @dataclass

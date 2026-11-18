@@ -222,3 +222,11 @@ def test_error_in_class_self_keeps_singleton():
     f = parse_source("class C\n class << self\n  def bad\n   foo(\n  end\n  def good; end\n end\nend\n")
     ms = [m for c in f.classes for m in c.methods]
     assert ms and all(m.singleton for m in ms)
+
+
+def test_class_nesting_is_lexical_not_name_prefix():
+    f = parse_source("module Admin\n class Users < Base\n  class Inner; end\n end\nend\nclass Admin::X\n class Y; end\nend\n")
+    n = {c.name: c.nesting for c in f.classes}
+    assert n["Admin"] == [] and n["Admin::Users"] == ["Admin"]
+    assert n["Admin::Users::Inner"] == ["Admin", "Admin::Users"]
+    assert n["Admin::X"] == [] and n["Admin::X::Y"] == ["Admin::X"]

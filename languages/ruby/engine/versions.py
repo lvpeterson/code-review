@@ -32,6 +32,14 @@ def _first_num(s: str) -> str | None:
     return m.group(0) if m else None
 
 
+def _pinned(req: str) -> str | None:
+    """First version of a Gemfile requirement, only when it is an exact pin
+    or pessimistic (`~>`) lower bound; `>=`, `<`, `!=` and multi-part
+    requirements are not a version, so None."""
+    m = re.match(rf"""\s*["']\s*(~>|=)?\s*({_NUM})\s*["']\s*(?:$|#|,\s*(?:\w+:|:\w+\s*=>))""", req)
+    return m.group(2) if m else None
+
+
 def read_versions(root: Path) -> Versions:
     lock = read_text_safe(root / "Gemfile.lock")
     gemfile = read_text_safe(root / "Gemfile")
@@ -40,14 +48,14 @@ def read_versions(root: Path) -> Versions:
     if v.rails is None:
         m = re.search(r"""^\s*gem\s+["']rails["']\s*(?:,\s*([^\n]*))?""", gemfile, re.M)
         if m and m.group(1):
-            v.rails = _first_num(m.group(1))
+            v.rails = _pinned(m.group(1))
     v.sinatra = _spec(lock, "sinatra")
     v.grape = _spec(lock, "grape")
     m = re.search(rf"config\.load_defaults\s+({_NUM})", read_text_safe(root / "config" / "application.rb"))
     v.load_defaults = m.group(1) if m else None
 
     rv = read_text_safe(root / ".ruby-version").strip()
-    if rv:
+    if rv and re.match(rf"(?:ruby-)?{_NUM}", rv):  # not jruby-/truffleruby-
         v.ruby = _first_num(rv)
     if v.ruby is None:
         m = re.search(r"""^\s*ruby\s+["']([^"']+)["']""", gemfile, re.M)

@@ -42,6 +42,7 @@ class _Lowerer:
         self.rel = rel
         self.out = FileIR(path=rel)
         self.locals: list[set[str]] = [set()]
+        self.cref: list[str] = []  # full names of enclosing module/class blocks
         self.heredocs: dict[int, Node] = {}
         self.degraded: list[int] = []
 
@@ -551,7 +552,8 @@ class _Lowerer:
                 i += 2
             elif not c.is_named and t in ("class", "module") and nxt is not None and nxt.type in ("constant", "scope_resolution"):
                 sup = items[i + 1] if i + 1 < len(items) and items[i + 1].type == "superclass" else None
-                stack.append(("class", self.new_class(c, t, nxt, sup, owner, partial=True)))
+                stack.append(("class", self.new_class(c, t, nxt, sup, owner, partial=True,
+                                                          nesting=self.cref + [o.name for k, o in stack if k == "class"])))
                 vis[0] = "public"
                 i += 1 if sup is None else 2
             elif not c.is_named and t == "def" and nxt is not None:
@@ -593,23 +595,26 @@ class _Lowerer:
                 obj.end_line = max(obj.end_line, _end_line(n))
 
     def new_class(self, n: Node, kind: str, name_node: Node, sup: Node | None, prefix: str,
-                  partial: bool = False) -> ClassIR:
+                  partial: bool = False, nesting: list[str] | None = None) -> ClassIR:
         raw = "".join(self.text(name_node).split())
         name = raw[2:] if raw.startswith("::") else f"{prefix}::{raw}" if prefix else raw
         superclass = None
         if sup is not None:
             sk = self.kids(sup)
             superclass = self.const_path(sk[0]) if sk else None
-        cls = ClassIR(name=name, kind=kind, superclass=superclass, file=self.rel, line=_line(n), end_line=_end_line(n), partial=partial)
+        cls = ClassIR(name=name, kind=kind, superclass=superclass, file=self.rel, line=_line(n), end_line=_end_line(n), partial=partial,
+                       nesting=list(self.cref) if nesting is None else nesting)
         self.out.classes.append(cls)
         return cls
 
     def klass(self, n: Node, prefix: str) -> None:
         cls = self.new_class(n, n.type, n.child_by_field_name("name"), n.child_by_field_name("superclass"), prefix)
         self.locals.append(set())
+        self.cref.append(cls.name)
         try:
             self.walk_class(cls, self.kids(n.child_by_field_name("body")), False)
         finally:
+            self.cref.pop()
             self.locals.pop()
 
     def is_concern_extend(self, c: Node) -> bool:

@@ -12,8 +12,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from core.fsutil import _SKIP_DIRS
-from languages.ruby.engine.frontend import parse_file
+from core.fsutil import _SKIP_DIRS, read_text_safe
+from languages.ruby.engine.frontend import parse_source
 from languages.ruby.engine.ir import Block, ClassIR, Expr, FileIR, MethodIR, Stmt
 from languages.ruby.engine.versions import Versions, read_versions
 
@@ -96,7 +96,15 @@ class RubyProject:
     def build(self) -> "RubyProject":
         self.versions = read_versions(self.root)
         for rel, path in self._ruby_files():
-            fir = parse_file(self.root, path)
+            text = read_text_safe(path)
+            if not text:
+                try:
+                    unreadable = path.stat().st_size > 0
+                except OSError:
+                    unreadable = True
+                if unreadable:
+                    self.gap(rel, 1, "unreadable file: not analyzed")
+            fir = parse_source(text, rel)
             self.files[rel] = fir
             if fir.errors:
                 self.gap(rel, fir.errors[0], "parse error: file partially analyzed")
@@ -112,11 +120,16 @@ class RubyProject:
 
     def _ruby_files(self) -> list[tuple[str, Path]]:
         # Skip dirs match path parts relative to the scan root (ruling B).
-        skip = _SKIP_DIRS | RUBY_SKIP_DIRS
+        # _SKIP_DIRS apply at any depth; RUBY_SKIP_DIRS only as the first
+        # component under the scan root or an in-repo engine root, because
+        # app/controllers/public/ and app/models/log/ are real namespaces.
         found: list[tuple[str, Path]] = []
+        engine_roots = self._engine_roots()
         for dirpath, dirnames, filenames in os.walk(self.root):
-            dirnames[:] = sorted(d for d in dirnames if d not in skip)
             base = Path(dirpath)
+            top = base == self.root or base in engine_roots
+            dirnames[:] = sorted(d for d in dirnames
+                                 if d not in _SKIP_DIRS and not (top and d in RUBY_SKIP_DIRS))
             for f in filenames:
                 if f.endswith(".rb"):
                     p = base / f
@@ -124,9 +137,16 @@ class RubyProject:
         found.sort()
         return found
 
-    @staticmethod
-    def _outer(name: str) -> list[str]:
-        return _prefixes(name)[:-1]
+    def _engine_roots(self) -> set[Path]:
+        roots: set[Path] = set()
+        for group in ("engines", "components", "gems"):
+            g = self.root / group
+            if not g.is_dir():
+                continue
+            for sub in g.iterdir():
+                if sub.is_dir() and (sub / "lib").is_dir() and any((sub / "lib").rglob("engine.rb")):
+                    roots.add(sub)
+        return roots
 
     def _resolve_for(self, raw: str, own: str, nesting: list[str]) -> str:
         r = self.resolve_const(raw, nesting, exclude=own)
@@ -142,8 +162,11 @@ class RubyProject:
             info.partial = info.partial or d.partial
             if d.superclass and info.kind == "class":
                 # last def that names a superclass wins (they should agree)
-                info.superclass = self._resolve_for(d.superclass, info.name, self._outer(d.name))
-            nest = _prefixes(d.name)
+                sup = self._resolve_for(d.superclass, info.name, d.nesting)
+                if info.superclass is not None and info.superclass != sup:
+                    self.gap(d.file, d.line, "conflicting superclass across reopened definitions")
+                info.superclass = sup
+            nest = d.nesting + [d.name]
             for src, dst in ((d.includes, info.includes), (d.extends, info.extends), (d.prepends, info.prepends)):
                 for raw in src:
                     add(dst, self._resolve_for(raw, info.name, nest))
@@ -271,7 +294,7 @@ class RubyProject:
         def emit_defs(info: ClassInfo, stack: tuple[str, ...], concern: bool) -> None:
             emitted: set[str] = set()
             for d in info.defs:
-                nest = _prefixes(d.name)
+                nest = d.nesting + [d.name]
                 for s in d.body:
                     e = s.expr
                     if e is not None and e.kind == "call" and e.receiver is None and e.name in ("include", "prepend"):
