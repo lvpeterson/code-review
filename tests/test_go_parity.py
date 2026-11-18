@@ -4,6 +4,10 @@ For every synthetic app the helper's route set must contain the degraded one,
 and neither producer may call a route protected where the other disagrees
 (a false "safe" in either direction fails). A degraded "unknown" with a helper
 "protected" is allowed: the helper resolves more.
+
+The helper side must really come from the helper: apps not listed in
+EXPECTED_DEGRADED must produce go-ir facts with no degraded reason, and the
+listed ones must degrade for the stated reason (so neither list can rot).
 """
 import pytest
 
@@ -14,6 +18,15 @@ from languages.go.tables import load_tables
 
 pytestmark = pytest.mark.needs_go
 
+# App -> substring of the degraded reason the helper-side scan must carry.
+EXPECTED_DEGRADED = {
+    "newergo": "need a newer Go",
+    "wsfail": "need a newer Go",
+    "nogomod": "load failed",
+}
+# Apps whose fixture declares no routes at all (verified against the helper facts).
+EXPECTED_NO_ROUTES = {"broken", "fiber_shapes", "newergo", "nodots", "nogomod", "workspace", "wsfail"}
+
 
 def _apps():
     from tests.conftest import REPO_ROOT
@@ -21,25 +34,39 @@ def _apps():
     return sorted(p.name for p in root.iterdir() if p.is_dir())
 
 
-def _routes(path, allow_degraded):
+def _scan(path):
     model.clear_cache()
-    m = model.prepare(path, allow_degraded)
+    m = model.prepare(path, True)
     tables = load_tables()
     out = {}
     for rf in m.facts.routes:
         key = (rf.framework, tuple(sorted(x.upper() for x in rf.methods)) if rf.methods is not None else None,
                full_path(rf, m.facts), rf.handler_name, rf.file, rf.line)
+        assert key not in out, f"two routes share the key {key}"
         out[key] = resolve(rf, m.facts, tables).state
-    return out
+    assert len(out) == len(m.facts.routes)
+    return m, out
+
+
+def test_every_app_is_classified():
+    assert set(EXPECTED_DEGRADED) <= set(_apps()) and EXPECTED_NO_ROUTES <= set(_apps())
 
 
 @pytest.mark.parametrize("name", _apps())
 def test_helper_and_degraded_agree(name, apps, go_helper, monkeypatch):
     target = apps / name
-    helper_routes = _routes(target, True)  # newergo and wsfail need the flag; the rest run fully on the helper
+    h_model, helper_routes = _scan(target)
+    if name in EXPECTED_DEGRADED:
+        assert h_model.degraded and EXPECTED_DEGRADED[name] in h_model.degraded, h_model.degraded
+    else:
+        assert h_model.degraded is None, h_model.degraded
+        assert h_model.facts.producer == "go-ir", h_model.facts.producer
+    if name not in EXPECTED_NO_ROUTES:
+        assert helper_routes, f"{name}: helper found no routes"
     with monkeypatch.context() as mp:
         mp.setattr(helper, "find_go", lambda: None)
-        degraded_routes = _routes(target, True)
+        d_model, degraded_routes = _scan(target)
+    assert d_model.facts.producer == "frontend_ts" and d_model.degraded
     model.clear_cache()
     missing = set(degraded_routes) - set(helper_routes)
     assert not missing, f"{name}: degraded-only routes {sorted(missing)}"

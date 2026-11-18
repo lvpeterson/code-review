@@ -66,7 +66,7 @@ holds the tree-sitter helpers those scans use.
   derives from credential data, whichever way the test reads.
 - In the degraded front end, credential taint follows source order, not the
   control-flow graph (the helper runs the same algorithm over the same
-  source order, so the two agree).
+  source order; the parity test checks that the two do not disagree on safety).
 - Routers whose parent link cannot be followed (unlinked routers) with
   middleware in the same framework make that framework's other routes
   unknown, so they are reported as `REVIEW`; this is broad on purpose.

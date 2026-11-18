@@ -6,8 +6,9 @@ package under `languages/go/` consumes them. Fact schema v1.
 
 CLI contract: `go-ir probe` and `go-ir facts --root R --tables T [--skip DIR]...`
 print one JSON document on stdout (fact schema v1, `languages/go/data/facts.schema.json`);
-diagnostics go in the document, not the exit code. Exit 0 on success, 64 on a
-usage error, 2 when the tables or root cannot be read, 3 when Go cannot be queried. The helper runs hermetically (no
+diagnostics go in the document, not the exit code. Exit codes: 0 success, 1 the JSON
+could not be written, 2 the tables or root could not be read or loaded, 3 Go
+could not be queried (`probe`), 64 usage error. The helper runs hermetically (no
 network, no target code executed); Python builds that environment in
 `languages/go/helper.py`.
 
@@ -61,11 +62,6 @@ with Python and runs the Go tests plus pytest with the network disabled:
 
     tools/go-ir/test-in-docker.sh [pytest args]
     tools/go-ir/test-in-docker.ps1 [pytest args]
-
-Go tests run with `go test -p 1`: the `internal/load` and `internal/routes`
-tests each load many packages with `go/packages`, and running packages in
-parallel can exhaust container memory. Give Docker several GB if a test is
-killed.
 
 `tests/test_go_parity.py` runs every synthetic app through the helper and the
 degraded front end and checks that neither producer calls a route protected

@@ -1,9 +1,9 @@
 package load
 
 import (
-	"os"
 	"errors"
 	"go/types"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -289,6 +289,16 @@ func TestRepeatedInitFunctionsGetUniqueIDs(t *testing.T) {
 			t.Fatalf("duplicate function id %q", f.ID)
 		}
 		ids[f.ID] = true
+	}
+	want := map[string]bool{
+		"example.test/multi.init#a.go:3": true,
+		"example.test/multi.init#b.go:3": true,
+		"example.test/multi._#b.go:5": true,
+	}
+	for id := range want {
+		if !ids[id] {
+			t.Fatalf("missing id %q in %v", id, ids)
+		}
 	}
 	if n != 3 {
 		t.Fatalf("init and blank functions = %d, want 3 (diagnostics: %v)", n, prog.Diagnostics)
