@@ -1,0 +1,170 @@
+from pyfix import make_tree
+from checks.py.project import clear_project_cache
+from languages.python.flask_analyzer import FlaskAnalyzer
+
+HEAD = "from flask import Flask, Blueprint, abort, g, request\nfrom flask_login import login_required\napp = Flask(__name__)\n"
+
+
+def _scan(tmp_path, body):
+    clear_project_cache()
+    make_tree(tmp_path, {"requirements.txt": "flask\n", "app.py": HEAD + body})
+    res = FlaskAnalyzer(tmp_path).analyze()
+    return {r.path: r for r in res.routes}, res.findings
+
+
+def test_known_and_resolved_decorators(tmp_path):
+    rs, fs = _scan(tmp_path,
+        "def admin_only(f):\n    def w(*a, **k):\n        if not g.user.admin:\n            abort(403)\n        return f(*a, **k)\n    return w\n"
+        "@app.route('/a')\n@login_required\ndef a(): pass\n"
+        "@app.route('/b')\n@admin_only\ndef b(): pass\n"
+        "@app.route('/c')\ndef c(): pass\n")
+    assert rs["/a"].meta["auth_state"] == "protected" and rs["/b"].meta["auth_source"] == "@admin_only"
+    assert rs["/c"].meta["auth_state"] == "unprotected"
+    assert [f.route.path for f in fs if f.check_id == "AUTH-001"] == ["/c"]
+
+
+def test_app_before_request_with_literal_exemptions(tmp_path):
+    rs, fs = _scan(tmp_path,
+        "PUBLIC = {'login', 'health'}\n"
+        "@app.before_request\ndef gate():\n    if request.endpoint in PUBLIC:\n        return\n    if not g.user:\n        abort(401)\n"
+        "@app.route('/login', methods=['POST'])\ndef login(): pass\n"
+        "@app.route('/data')\ndef data(): pass\n")
+    assert rs["/data"].meta["auth_state"] == "protected"
+    assert rs["/login"].meta["auth_state"] == "unprotected"
+
+
+def test_blueprint_before_request_scoped(tmp_path):
+    rs, _ = _scan(tmp_path,
+        "bp = Blueprint('admin', __name__, url_prefix='/admin')\n"
+        "@bp.before_request\ndef gate():\n    if not g.user:\n        abort(401)\n"
+        "@bp.route('/x')\ndef x(): pass\n@app.route('/y')\ndef y(): pass\napp.register_blueprint(bp)\n")
+    assert rs["/admin/x"].meta["auth_state"] == "protected" and rs["/y"].meta["auth_state"] == "unprotected"
+
+
+def test_unknown_guard_is_review(tmp_path):
+    rs, fs = _scan(tmp_path, "from mylib import require_scope\n@app.route('/z')\n@require_scope('read')\ndef z(): pass\n")
+    f = next(f for f in fs if f.check_id == "AUTH-001")
+    assert rs["/z"].meta["auth_state"] == "unknown" and f.confidence == "REVIEW"
+
+
+def test_cache_decorator_is_not_auth_and_never_denies_is_flagged(tmp_path):
+    rs, fs = _scan(tmp_path,
+        "from flask_caching import Cache\ncache = Cache()\n"
+        "def require_login(f):\n    return f\n"
+        "@app.route('/p')\n@cache.cached(60)\ndef p(): pass\n"
+        "@app.route('/q')\n@require_login\ndef q(): pass\n")
+    assert rs["/p"].meta["auth_state"] == "unprotected" and rs["/p"].auth_decorators == []
+    assert rs["/q"].meta["auth_state"] == "unprotected"
+    assert any(f.check_id == "PY-AUTHZ-004" for f in fs)
+
+
+def test_methodview_decorators_and_public_marker(tmp_path):
+    rs, fs = _scan(tmp_path,
+        "from flask.views import MethodView\n"
+        "def public(f):\n    return f\n"
+        "class V(MethodView):\n    decorators = [login_required]\n    def get(self): pass\n"
+        "app.add_url_rule('/v', view_func=V.as_view('v'))\n"
+        "@app.route('/open')\n@public\ndef open_(): pass\n")
+    assert rs["/v"].meta["auth_state"] == "protected"
+    assert rs["/open"].explicit_access == "PermitAll"
+    assert not any(f.check_id == "AUTH-001" and f.route.path == "/open" for f in fs)
+
+
+def test_guard_above_route_decorator_does_not_protect(tmp_path):
+    rs, _ = _scan(tmp_path, "@login_required\n@app.route('/w')\ndef w(): pass\n")
+    assert rs["/w"].meta["auth_state"] == "unprotected"
+
+
+def test_non_denying_before_request_is_not_protection(tmp_path):
+    rs, _ = _scan(tmp_path,
+        "@app.before_request\ndef load():\n    g.user = request.headers.get('X-User')\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    assert rs["/d"].meta["auth_state"] == "unprotected"
+
+
+def test_nonliteral_exemption_makes_hook_unknown(tmp_path):
+    rs, fs = _scan(tmp_path,
+        "from cfg import PUBLIC\n"
+        "@app.before_request\ndef gate():\n    if request.endpoint in PUBLIC:\n        return\n    if not g.user:\n        abort(401)\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    assert rs["/d"].meta["auth_state"] == "unknown"
+    assert any(f.check_id == "AUTH-001" and f.confidence == "REVIEW" for f in fs)
+
+
+def test_mutated_exemption_set_is_not_literal(tmp_path):
+    rs, _ = _scan(tmp_path,
+        "PUBLIC = set()\nPUBLIC.add('login')\n"
+        "@app.before_request\ndef gate():\n    if request.endpoint in PUBLIC:\n        return\n    if not g.user:\n        abort(401)\n"
+        "@app.route('/login')\ndef login(): pass\n")
+    assert rs["/login"].meta["auth_state"] == "unknown"
+
+
+def test_unrecognized_endpoint_condition_is_unknown(tmp_path):
+    rs, _ = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    if request.endpoint.endswith('_open') or not g.user:\n        abort(401)\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    assert rs["/d"].meta["auth_state"] == "unknown"
+
+
+def test_exemption_helper_reading_request_path_is_unknown(tmp_path):
+    rs, _ = _scan(tmp_path,
+        "def is_open():\n    return request.path == '/ping'\n"
+        "@app.before_request\ndef gate():\n    if is_open():\n        return\n    if not g.user:\n        abort(401)\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    assert rs["/d"].meta["auth_state"] == "unknown"
+
+
+def test_path_prefix_and_negative_form_exemptions(tmp_path):
+    rs, _ = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    if request.path.startswith(('/static', '/public/')):\n        return\n"
+        "    if request.endpoint != 'login' and not g.user:\n        abort(401)\n"
+        "@app.route('/public/x')\ndef px(): pass\n"
+        "@app.route('/login')\ndef login(): pass\n"
+        "@app.route('/secret')\ndef secret(): pass\n"
+        "@app.route('/<name>')\ndef catch(name): pass\n")
+    assert rs["/public/x"].meta["auth_state"] == "unprotected"
+    assert rs["/login"].meta["auth_state"] == "unprotected"
+    assert rs["/secret"].meta["auth_state"] == "protected"
+    assert rs["/<name>"].meta["auth_state"] == "unknown"
+
+
+def test_blueprint_endpoint_dotted_exemption(tmp_path):
+    rs, _ = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    if request.endpoint == 'auth.login':\n        return\n    if not g.user:\n        abort(401)\n"
+        "bp = Blueprint('auth', __name__)\n"
+        "@bp.route('/login')\ndef login(): pass\n"
+        "@bp.route('/me')\ndef me(): pass\napp.register_blueprint(bp)\n")
+    assert rs["/login"].meta["auth_state"] == "unprotected"
+    assert rs["/me"].meta["auth_state"] == "protected"
+
+
+def test_nested_blueprint_inherits_parent_hook_not_sibling(tmp_path):
+    rs, _ = _scan(tmp_path,
+        "parent = Blueprint('p', __name__, url_prefix='/p')\nchild = Blueprint('c', __name__, url_prefix='/c')\n"
+        "other = Blueprint('o', __name__, url_prefix='/o')\n"
+        "@parent.before_request\ndef gate():\n    if not g.user:\n        abort(401)\n"
+        "@child.route('/x')\ndef x(): pass\n@other.route('/x')\ndef ox(): pass\n"
+        "parent.register_blueprint(child)\napp.register_blueprint(parent)\napp.register_blueprint(other)\n")
+    assert rs["/p/c/x"].meta["auth_state"] == "protected"
+    assert rs["/o/x"].meta["auth_state"] == "unprotected"
+
+
+def test_method_decorators_dict_partial_coverage_is_not_protected(tmp_path):
+    rs, _ = _scan(tmp_path,
+        "from flask_restful import Api, Resource\napi = Api(app)\n"
+        "class R(Resource):\n    method_decorators = {'get': [login_required]}\n"
+        "    def get(self): pass\n    def post(self): pass\n"
+        "api.add_resource(R, '/r')\n"
+        "class S(Resource):\n    method_decorators = [login_required]\n    def get(self): pass\n"
+        "api.add_resource(S, '/s')\n")
+    assert rs["/r"].meta["auth_state"] == "unknown"
+    assert rs["/s"].meta["auth_state"] == "protected"
+
+
+def test_global_auth_source_set_for_app_wide_hook(tmp_path):
+    clear_project_cache()
+    make_tree(tmp_path, {"requirements.txt": "flask\n", "app.py": HEAD +
+        "@app.before_request\ndef gate():\n    if not g.user:\n        abort(401)\n@app.route('/x')\ndef x(): pass\n"})
+    res = FlaskAnalyzer(tmp_path).analyze()
+    assert res.global_auth_source and res.global_auth_source[0] == "app.py"
+    assert not any("global auth mechanism" in f.description for f in res.findings)
