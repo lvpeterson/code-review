@@ -2,7 +2,7 @@ import pytest
 
 from languages.ruby.engine.project import get_project, reset_cache
 from languages.ruby.grape_analyzer import GrapeAnalyzer
-from languages.ruby.rails_analyzer import RailsAnalyzer
+from languages.ruby.rails_analyzer import RailsAnalyzer  # noqa: F401
 from languages.ruby.sinatra_analyzer import SinatraAnalyzer
 
 
@@ -155,7 +155,7 @@ def test_each_gap_in_exactly_one_result(tmp_path):
     assert all(g[0] != "config/routes.rb" for g in results[2].analysis_gaps)
 
 
-def test_sinatra_csrf_finding_only_in_sinatra_result(tmp_path):
+def test_routeless_finding_reported_once_in_first_result(tmp_path):
     _w(tmp_path, {
         "Gemfile": "gem 'sinatra'\ngem 'rails'\n",
         "config/routes.rb": "Rails.application.routes.draw do\n  resources :a\nend\n",
@@ -167,4 +167,121 @@ def test_sinatra_csrf_finding_only_in_sinatra_result(tmp_path):
     def n(res):
         return [f for f in res.findings if f.check_id == "RB-CSRF-001" and f.route is None and f.file == "app.rb"]
 
-    assert n(sin) and not n(rails)
+    # project-level findings go to the first analyzer that runs, exactly once
+    assert len(n(rails)) == 1 and not n(sin)
+
+
+# ---- fix round 1: eager engine, forced frameworks, multi-mount ----
+from enumerator import enumerate_target  # noqa: E402
+
+
+def _scan(root, force=None):
+    return enumerate_target(root, force_language="ruby", force_framework=force)
+
+
+def _by_fw(results):
+    return {r.framework: r for r in results}
+
+
+BROKEN_SIN = {
+    "config/routes.rb": "Rails.application.routes.draw do\n  resources :a\nend\n",
+    "app/controllers/a_controller.rb": "class AController < ActionController::Base\nend\n",
+    "sin.rb": "require 'sinatra'\nget '/' do\nend\nclass Z\n  def x(\n",
+}
+
+
+def test_forced_rails_keeps_sinatra_gaps_and_notes(tmp_path):
+    _w(tmp_path, BROKEN_SIN)
+    res = _scan(tmp_path, "rails")
+    assert [r.framework for r in res] == ["rails"]
+    assert any(g[0] == "sin.rb" for g in res[0].analysis_gaps)
+    assert any("sinatra code found but not analyzed" in n for n in res[0].notes)
+    assert not any(r.meta["framework"] == "sinatra" for r in res[0].routes)
+
+
+def test_forced_sinatra_keeps_rails_gaps_and_routeless_findings(tmp_path):
+    _w(tmp_path, {
+        "config/routes.rb": "Rails.application.routes.draw do\n  foo(\nend\n",
+        "sin.rb": "require 'sinatra'\nget '/' do\nend\n",
+    })
+    res = _scan(tmp_path, "sinatra")
+    assert [r.framework for r in res] == ["sinatra"]
+    assert any(g[0] == "config/routes.rb" for g in res[0].analysis_gaps)
+    assert any(f.check_id == "RB-AUTHN-002" and f.route is None for f in res[0].findings)
+    assert len(res[0].routes) == 1
+
+
+def test_scans_do_not_share_first_analyzer(tmp_path):
+    _w(tmp_path, BROKEN_SIN)
+    a = _scan(tmp_path, "rails")
+    b = _scan(tmp_path, "sinatra")
+    assert any(g[0] == "sin.rb" for g in a[0].analysis_gaps)
+    assert any(g[0] == "sin.rb" for g in b[0].analysis_gaps)
+
+
+def test_gap_from_grape_resolution_on_rails_file_is_present(tmp_path):
+    _w(tmp_path, {
+        "config/routes.rb": "Rails.application.routes.draw do\n  mount API::Root => '/a'\n  mount API::Root => '/a'\nend\n",
+        "app/api/root.rb": "module API\n  class Root < Grape::API\n    get :ping do\n    end\n  end\nend\n",
+    })
+    res = _scan(tmp_path)
+    got = [g for r in res for g in r.analysis_gaps]
+    assert len(got) == len(set(got))
+    paths = [r.path for x in res if x.framework == "grape" for r in x.routes]
+    assert paths == ["/a/ping"]
+
+
+GR = {"app/api/root.rb": "module API\n  class Root < Grape::API\n    get :ping do\n    end\n  end\nend\n"}
+
+
+def _routes_rb(*lines):
+    return "Rails.application.routes.draw do\n" + "".join(f"  {x}\n" for x in lines) + "end\n"
+
+
+def test_double_mount_emits_both_paths(tmp_path):
+    _w(tmp_path, {**GR, "config/routes.rb": _routes_rb("mount API::Root => '/a'", "mount API::Root => '/b'")})
+    g = _by_fw(_scan(tmp_path))["grape"]
+    assert sorted(r.path for r in g.routes) == ["/a/ping", "/b/ping"]
+    assert sorted(r.meta["mount"] for r in g.routes) == ["/a", "/b"]
+
+
+def test_alias_spelling_is_not_a_silent_loss(tmp_path):
+    _w(tmp_path, {**GR, "config/routes.rb": _routes_rb("mount API::Root => '/a'", "mount ::API::Root => '/b'")})
+    g = _by_fw(_scan(tmp_path))["grape"]
+    assert sorted(r.path for r in g.routes) == ["/a/ping", "/b/ping"]
+
+
+def test_leading_colons_grape_base_detected_without_gem(tmp_path):
+    _w(tmp_path, {
+        "config/routes.rb": _routes_rb("mount API::Root => '/a'"),
+        "app/api/root.rb": "module API\n  class Root < ::Grape::API\n    get :ping do\n    end\n  end\nend\n",
+    })
+    g = _by_fw(_scan(tmp_path))["grape"]
+    assert [r.path for r in g.routes] == ["/a/ping"]
+
+
+def test_forced_rails_with_grape_mount_keeps_mounted_app_unknown(tmp_path):
+    _w(tmp_path, {**GR, "config/routes.rb": _routes_rb("mount API::Root => '/a'")})
+    res = _scan(tmp_path, "rails")
+    assert [r.framework for r in res] == ["rails"]
+    mounted = [r for r in res[0].routes if r.path == "/a"]
+    assert len(mounted) == 1 and mounted[0].meta["kind"] == "mounted-app"
+    assert mounted[0].meta["auth"]["state"] == "unknown"
+    assert any("grape api" in g[2] and "analyzer not run" in g[2] for g in res[0].analysis_gaps)
+
+
+def test_three_framework_app_every_gap_exactly_once_and_present(tmp_path):
+    _w(tmp_path, {
+        **GR,
+        "config/routes.rb": "Rails.application.routes.draw do\n  mount API::Root => '/a'\n  get 'x', to: 'nope#index'\nend\n",
+        "sin.rb": "require 'sinatra'\nget '/' do\nend\n",
+        "lib/broken.rb": "def x(\n",
+    })
+    res = _scan(tmp_path)
+    got = [g for r in res for g in r.analysis_gaps]
+    assert len(got) == len(set(got))
+    project = get_project(tmp_path)
+    assert set(got) == {(g.file, g.line, g.reason) for g in project.gaps}
+    assert any("nope#index" in g[2] for g in got)
+    assert any(g[0] == "lib/broken.rb" for g in got)
+    assert sum(1 for r in res if r.analysis_gaps) == 1

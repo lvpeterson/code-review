@@ -63,3 +63,13 @@ def test_detect_language(tmp_path):
     assert not detect_language(tmp_path)
     _w(tmp_path, "Gemfile", "")
     assert detect_language(tmp_path)
+
+
+def test_parenthesized_gem_and_leading_colons(tmp_path):
+    _w(tmp_path, "Gemfile", "gem('rails')\n")
+    assert detect_frameworks(tmp_path) == ["rails"]
+
+
+def test_leading_colons_grape_source(tmp_path):
+    _w(tmp_path, "api.rb", "class Root < ::Grape::API\nend\n")
+    assert detect_frameworks(tmp_path) == ["grape"]

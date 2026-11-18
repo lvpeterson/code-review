@@ -71,6 +71,14 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
         # Fail fast (PreflightError -> CLI exit 2) before any analyzer runs.
         project.prepare(target_path, allow_degraded)
 
+    # Analyzers that share one engine per scan (Ruby) learn here which of them
+    # run, so project-level gaps and findings are reported exactly once.
+    for framework in frameworks:
+        begin = getattr(get_analyzer(language_name, framework), "begin_scan", None)
+        if begin is not None:
+            begin(target_path, frameworks)
+            break
+
     for framework in frameworks:
         analyzer_cls = get_analyzer(language_name, framework)
         if analyzer_cls is None:

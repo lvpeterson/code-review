@@ -617,6 +617,11 @@ def rails_auth_note(project: RubyProject) -> tuple[str, int, str] | None:
     return None
 
 
+# Public names for the callback model (the analyzers use them for param collection).
+class_events = _class_events
+replay = _replay
+
+
 # -- Sinatra / Grape resolvers live in auth_rack (which imports this module);
 # re-exported lazily so neither import order creates a cycle.
 _RACK_EXPORTS = ("resolve_sinatra", "resolve_grape", "resolve_sinatra_safe", "resolve_grape_safe")

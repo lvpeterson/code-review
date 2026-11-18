@@ -16,40 +16,41 @@ from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.surface import sinatra_api_surface
 
 
+def build(project: RubyProject, running: list[str]) -> list[Route]:
+    apps, sroutes = cached_sinatra(project)
+    by_name = {a.name: a for a in apps}
+    routes: list[Route] = []
+    for sr in sroutes:
+        app = by_name.get(sr.app)
+        handler = f"{sr.verb.lower()} '{sr.path}'"
+        try:
+            auth = resolve_sinatra_safe(project, app, sr)
+            surface = sinatra_api_surface(project, app, sr)
+        except Exception as e:  # noqa: BLE001 -- unresolved is unknown, never safe
+            project.gap(sr.file, sr.line, f"route resolution failed: {type(e).__name__}: {e}")
+            auth, surface = AuthInfo("unknown", "none", [f"{type(e).__name__}: {e}"]), None
+        route = Route(
+            path=sr.path,
+            methods=[sr.verb],
+            handler_name=handler,
+            file=sr.file,
+            line=sr.line,
+            raw_snippet=handler,
+            extra_param_names=block_param_names(sr.block),
+            source_file=sr.file,
+            source_start_line=sr.line,
+            source_end_line=sr.end_line,
+            meta={"framework": "sinatra", "controller": sr.app, "action": None, "kind": "route",
+                  "mount": sr.prefix or None},
+        )
+        if surface is not None:
+            route.meta["api_surface"] = surface
+        apply_auth(route, auth)
+        routes.append(route)
+    return routes
+
+
 @register("ruby", "sinatra")
 class SinatraAnalyzer(RubyAnalyzerBase):
     version_attr = "sinatra"
     version_label = "Sinatra"
-
-    def build_routes(self, project: RubyProject) -> list[Route]:
-        apps, sroutes = cached_sinatra(project)
-        by_name = {a.name: a for a in apps}
-        routes: list[Route] = []
-        for sr in sroutes:
-            app = by_name.get(sr.app)
-            handler = f"{sr.verb.lower()} '{sr.path}'"
-            try:
-                auth = resolve_sinatra_safe(project, app, sr)
-                surface = sinatra_api_surface(project, app, sr)
-            except Exception as e:  # noqa: BLE001 -- unresolved is unknown, never safe
-                project.gap(sr.file, sr.line, f"route resolution failed: {type(e).__name__}: {e}")
-                auth, surface = AuthInfo("unknown", "none", [f"{type(e).__name__}: {e}"]), None
-            route = Route(
-                path=sr.path,
-                methods=[sr.verb],
-                handler_name=handler,
-                file=sr.file,
-                line=sr.line,
-                raw_snippet=handler,
-                extra_param_names=block_param_names(sr.block),
-                source_file=sr.file,
-                source_start_line=sr.line,
-                source_end_line=sr.end_line,
-                meta={"framework": "sinatra", "controller": sr.app, "action": None, "kind": "route",
-                      "mount": sr.prefix or None},
-            )
-            if surface is not None:
-                route.meta["api_surface"] = surface
-            apply_auth(route, auth)
-            routes.append(route)
-        return routes

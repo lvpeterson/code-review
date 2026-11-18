@@ -11,7 +11,7 @@ from __future__ import annotations
 from core.models import Route
 from core.registry import register
 from languages.ruby._base import RubyAnalyzerBase, apply_auth, cached_rails_routes, unique
-from languages.ruby.engine.auth import AuthInfo, _class_events, _replay, rails_auth_note, resolve_rails_safe
+from languages.ruby.engine.auth import AuthInfo, class_events, replay, rails_auth_note, resolve_rails_safe
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.rails_actions import ResolvedAction, request_param_names, resolve_action
 from languages.ruby.engine.rails_routes import RailsRoute
@@ -29,8 +29,8 @@ def _handler(rr: RailsRoute) -> str:
 def _param_names(project: RubyProject, rr: RailsRoute, action: ResolvedAction) -> list[str]:
     names = request_param_names(action.method)
     if action.cls is not None:
-        evs, _ = _class_events(project, action.cls)
-        active, _, _ = _replay(evs, rr.action)
+        evs, _ = class_events(project, action.cls)
+        active, _, _ = replay(evs, rr.action)
         for cb in active:
             m = project.find_method(action.cls, cb.name) if cb.name else None
             names += request_param_names(m)
@@ -75,13 +75,34 @@ def _route(project: RubyProject, rr: RailsRoute) -> Route:
     return route
 
 
+def _unanalyzed_mount(project: RubyProject, rr: RailsRoute) -> Route:
+    """A Grape mount whose grape analyzer does not run in this scan: kept as an
+    opaque mounted app with unknown auth, never dropped."""
+    target = rr.ctx.get("mount") or "?"
+    project.gap(rr.file, rr.line, f"grape api {target} mounted but grape analyzer not run")
+    route = Route(path=rr.path if rr.path.startswith("/") else "/" + rr.path, methods=[rr.verb],
+                  handler_name=_handler(rr), file=rr.file, line=rr.line,
+                  raw_snippet=f"{rr.verb} {rr.path} -> {_handler(rr)}",
+                  meta={"framework": "rails", "controller": None, "action": None, "kind": "mounted-app",
+                        "mount": target})
+    apply_auth(route, AuthInfo("unknown", "none", [f"Grape API {target} is not analyzed in this run"]))
+    return route
+
+
+def build(project: RubyProject, running: list[str]) -> list[Route]:
+    out: list[Route] = []
+    for rr in cached_rails_routes(project):
+        if rr.kind != "engine":
+            out.append(_route(project, rr))
+        elif "grape" not in running:
+            out.append(_unanalyzed_mount(project, rr))
+    return out
+
+
 @register("ruby", "rails")
 class RailsAnalyzer(RubyAnalyzerBase):
     version_attr = "rails"
     version_label = "Rails"
-
-    def build_routes(self, project: RubyProject) -> list[Route]:
-        return [_route(project, rr) for rr in cached_rails_routes(project) if rr.kind != "engine"]
 
     def global_auth_source(self, project: RubyProject):
         return rails_auth_note(project)

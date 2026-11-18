@@ -521,22 +521,28 @@ class _Walker:
             self.walk_api(full, replace(ctx, segs=segs), stack)
 
 
-def grape_routes(project: RubyProject, mounts: dict[str, str] | None = None) -> list[GrapeRoute]:
+def grape_routes(project: RubyProject, mounts: dict[str, str | list[str]] | None = None) -> list[GrapeRoute]:
+    """`mounts` maps a Rails-mounted API (any spelling of its constant) to one
+    mount path or a list of them; an API mounted at several paths emits its
+    routes once per path. Keys are resolved to the class first, so two
+    spellings of one class merge."""
     routes: list[GrapeRoute] = []
     w = _Walker(project, routes)
     apis = sorted(n for n in project.classes if w.is_api(n))
-    rails: dict[str, str] = {}
-    for key, path in (mounts or {}).items():
+    rails: dict[str, list[str]] = {}
+    for key, paths in (mounts or {}).items():
         full = project.resolve_const(key.lstrip(":"), []) or key.lstrip(":")
         if full in project.classes and w.is_api(full):
-            rails[full] = path
+            for path in ([paths] if isinstance(paths, str) else paths):
+                if path not in rails.setdefault(full, []):
+                    rails[full].append(path)
     mounted: set[str] = set()
     for n in apis:
         mounted |= w.mount_targets(n)
     roots = [n for n in apis if n not in mounted or n in rails]
     for n in roots:
-        root = _clean(rails.get(n, ""))
-        w.walk_api(n, _Ctx(root=root), ())
+        for path in rails.get(n) or [""]:
+            w.walk_api(n, _Ctx(root=_clean(path)), ())
     # APIs that only mount each other form a cycle with no root: walk them so
     # the cycle is reported instead of silently dropping their routes.
     for n in apis:

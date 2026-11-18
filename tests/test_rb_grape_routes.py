@@ -274,3 +274,9 @@ end
     p, routes = run(tmp_path, {"api.rb": src})
     assert len(routes) == 1
     assert routes[0].params == [("page", "Integer", False), ("id", "Integer", True)]
+
+
+def test_api_mounted_at_several_paths_emits_routes_per_path(tmp_path):
+    src = "class API < Grape::API\n  get :ping do\n  end\nend\n"
+    _, routes = run(tmp_path, {"api.rb": src}, {"API": ["/a", "/b"], "::API": "/a"})
+    assert sorted(r.path for r in routes) == ["/a/ping", "/b/ping"]

@@ -1,26 +1,32 @@
 """Shared plumbing for the Ruby analyzers (rails, sinatra, grape).
 
-All three run on one cached `RubyProject`. This module owns what they share:
-the route-list cache, the file-to-framework classification that decides which
-analyzer reports a project gap (or a route-less finding), the auth-to-Route
-mapping and the common `analyze()`.
+All three run on one cached `RubyProject` and one eagerly computed engine:
+the first Ruby analyzer that runs in a scan builds every framework's routes,
+auth and findings once (`project.cache["rb_engine"]`). Afterwards each
+analyzer only reads its slice:
 
-Ownership rule: a file is claimed by grape (a file holding a Grape API), else
-sinatra (a file holding a Sinatra app, or `config.ru`), else rails
-(`config/routes*`, `app/**`). A file that matches none, or whose framework was
-not detected for this scan, goes to the first Ruby analyzer that runs
-(`project.cache["first_fw"]`). `project.cache["gaps_owned"]` records every gap
-handed out so none appears in two results.
+  * route-bound findings go with their route's framework result;
+  * ALL gaps and ALL route-less findings (and the notes) go to the first
+    analyzer that runs, so each appears in exactly one result and nothing
+    created later can be lost (nothing creates gaps after the engine ran);
+  * routes of a framework whose analyzer does not run in this scan (forced
+    `--framework`, or undetected) are not reported; a note says so.
+
+`begin_scan` (called by the enumerator once per scan) drops the cached project
+and records which frameworks run and which one is first. Without it (direct
+use, tests) the running set is the detected frameworks plus the caller.
 """
 from __future__ import annotations
 
-import re
+from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 
 from checks import idor as idor_checks
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from languages.ruby.detector import detect_frameworks
+from languages.ruby.engine import project as project_mod
 from languages.ruby.engine.auth import AuthInfo
 from languages.ruby.engine.project import RubyProject, get_project
 from languages.ruby.engine.rails_actions import request_param_names
@@ -28,10 +34,7 @@ from languages.ruby.engine.rails_routes import RailsRoute, rails_routes
 from languages.ruby.engine.rules_auth import auth_findings, csrf_findings
 from languages.ruby.engine.sinatra_routes import SinatraApp, SinatraRoute, sinatra_apps
 
-_SINATRA_BASES = ("Sinatra::Base", "Sinatra::Application")
-_GRAPE_BASES = ("Grape::API", "Grape::API::Instance")
-_RAILS_FILE = re.compile(r"(?:^|/)config/routes(?:\.rb|/)|(?:^|/)app/")
-_CONFIG_RU = re.compile(r"(?:^|/)config\.ru$")
+FRAMEWORKS = ("rails", "sinatra", "grape")
 
 
 def cached_rails_routes(project: RubyProject) -> list[RailsRoute]:
@@ -46,62 +49,6 @@ def cached_sinatra(project: RubyProject) -> tuple[list[SinatraApp], list[Sinatra
     if hit is None:
         hit = project.cache["rb_sinatra"] = sinatra_apps(project)
     return hit
-
-
-def _framework_files(project: RubyProject) -> dict[str, set[str]]:
-    hit = project.cache.get("rb_fw_files")
-    if hit is not None:
-        return hit
-    sinatra: set[str] = set()
-    grape: set[str] = set()
-    apps, routes = cached_sinatra(project)
-    sinatra |= {a.file for a in apps} | {r.file for r in routes}
-    for name, info in project.classes.items():
-        if info.kind != "class":
-            continue
-        anc = project.ancestors(name)[1:]
-        if any(a in _SINATRA_BASES for a in anc):
-            sinatra |= {d.file for d in info.defs}
-        if any(a in _GRAPE_BASES for a in anc):
-            grape |= {d.file for d in info.defs}
-    hit = project.cache["rb_fw_files"] = {"sinatra": sinatra, "grape": grape}
-    return hit
-
-
-def owner_of(project: RubyProject, file: str) -> str | None:
-    """The framework that owns `file`, or None (first analyzer to run)."""
-    files = _framework_files(project)
-    owner = None
-    if file in files["grape"]:
-        owner = "grape"
-    elif file in files["sinatra"] or _CONFIG_RU.search(file):
-        owner = "sinatra"
-    elif _RAILS_FILE.search(file):
-        owner = "rails"
-    if owner is None:
-        return None
-    detected = project.cache.get("rb_detected")
-    if detected is None:
-        detected = project.cache["rb_detected"] = detect_frameworks(project.root)
-    return owner if owner in detected else None
-
-
-def mine(project: RubyProject, framework: str, file: str) -> bool:
-    owner = owner_of(project, file)
-    return (owner or project.cache.setdefault("first_fw", framework)) == framework
-
-
-def claim_gaps(project: RubyProject, framework: str) -> list[tuple[str, int, str]]:
-    owned: dict = project.cache.setdefault("gaps_owned", {})
-    out: list[tuple[str, int, str]] = []
-    for g in project.gaps:
-        key = (g.file, g.line, g.reason)
-        if owned.get(key, framework) != framework:
-            continue
-        if mine(project, framework, g.file):
-            owned[key] = framework
-            out.append(key)
-    return out
 
 
 def apply_auth(route: Route, info: AuthInfo) -> None:
@@ -120,50 +67,106 @@ def unique(names: list[str]) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+@dataclass
+class Engine:
+    running: list[str]
+    first: str
+    routes: dict[str, list[Route]] = field(default_factory=dict)
+    findings: dict[str, list[Finding]] = field(default_factory=dict)
+    routeless: list[Finding] = field(default_factory=list)
+    gaps: list[tuple[str, int, str]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def _scan_state(project: RubyProject, caller: str) -> dict:
+    st = project.cache.get("rb_scan")
+    if st is None:
+        running = list(detect_frameworks(project.root))
+        if caller not in running:
+            running.append(caller)
+        st = project.cache["rb_scan"] = {"running": running, "first": caller}
+    return st
+
+
+def _compute(project: RubyProject, caller: str) -> Engine:
+    from languages.ruby import grape_analyzer, rails_analyzer, sinatra_analyzer
+    st = _scan_state(project, caller)
+    running = st["running"]
+    eng = Engine(running=running, first=st["first"])
+    builders = {"rails": rails_analyzer.build, "sinatra": sinatra_analyzer.build, "grape": grape_analyzer.build}
+    for fw in FRAMEWORKS:
+        eng.routes[fw] = builders[fw](project, running)
+    everything = [r for fw in FRAMEWORKS for r in eng.routes[fw]]
+    found: list[Finding] = list(idor_checks.check_id_param_routes(everything))
+    for name, rule in (("auth", auth_findings), ("csrf", csrf_findings)):
+        try:
+            found += rule(project, everything)
+        except Exception as e:  # noqa: BLE001 -- a failed rule is a gap, never a clean result
+            project.gap(".", 1, f"ruby {name} rules failed: {type(e).__name__}: {e}")
+    eng.findings = {fw: [] for fw in FRAMEWORKS}
+    for f in found:
+        if f.route is None:
+            eng.routeless.append(f)
+        else:
+            eng.findings[f.route.meta.get("framework", st["first"])].append(f)
+    for fw in FRAMEWORKS:
+        if fw not in running and eng.routes[fw]:
+            eng.notes.append(f"ruby: {fw} code found but not analyzed in this run ({len(eng.routes[fw])} routes)")
+    eng.gaps = [(g.file, g.line, g.reason) for g in project.gaps]
+    return eng
+
+
+def engine_for(project: RubyProject, caller: str) -> Engine:
+    eng = project.cache.get("rb_engine")
+    if eng is None:
+        eng = project.cache["rb_engine"] = _compute(project, caller)
+    return eng
+
+
 class RubyAnalyzerBase(BaseFrameworkAnalyzer):
     version_attr: str | None = None
     version_label: str | None = None
 
-    def build_routes(self, project: RubyProject) -> list[Route]:
-        raise NotImplementedError
+    @classmethod
+    def begin_scan(cls, target_path, frameworks: list[str]) -> None:
+        """Start a fresh scan of `target_path`: rebuild the project and record
+        which Ruby analyzers will run (the first one owns gaps/route-less
+        findings)."""
+        project_mod._PROJECTS.pop(Path(target_path).resolve(), None)
+        project = get_project(target_path)
+        running = [f for f in frameworks if f in FRAMEWORKS]
+        if running:
+            project.cache["rb_scan"] = {"running": running, "first": running[0]}
 
     def global_auth_source(self, project: RubyProject):
         return None
 
-    def _project(self) -> RubyProject:
+    def _engine(self) -> tuple[RubyProject, Engine]:
         project = get_project(self.target_path)
-        project.cache.setdefault("first_fw", self.framework)
-        return project
+        return project, engine_for(project, self.framework)
 
     def find_routes(self) -> list[Route]:
-        return self.build_routes(self._project())
+        return self._engine()[1].routes[self.framework]
 
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
-        project = self._project()
-        findings: list[Finding] = list(idor_checks.check_id_param_routes(routes))
-        for name, rule in (("auth", auth_findings), ("csrf", csrf_findings)):
-            try:
-                got = rule(project, routes)
-            except Exception as e:  # noqa: BLE001 -- a failed rule is a gap, never a clean result
-                project.gap(".", 1, f"ruby {name} rules failed: {type(e).__name__}: {e}")
-                continue
-            # Route-less findings come from whole-project rules that every
-            # analyzer calls; each is kept by the framework that owns its file.
-            findings += [f for f in got if f.route is not None or mine(project, self.framework, f.file)]
-        return findings
+        _, eng = self._engine()
+        out = list(eng.findings[self.framework])
+        if self.framework == eng.first:
+            out += eng.routeless
+        return out
 
     def analyze(self) -> ScanResult:
-        project = self._project()
-        routes = self.find_routes()
-        findings = self.run_baseline_checks(routes)
+        project, eng = self._engine()
+        first = self.framework == eng.first
         version = getattr(project.versions, self.version_attr) if self.version_attr else None
         return ScanResult(
             language=self.language,
             framework=self.framework,
-            routes=routes,
-            findings=findings,
+            routes=eng.routes[self.framework],
+            findings=self.run_baseline_checks(eng.routes[self.framework]),
+            notes=list(eng.notes) if first else [],
             global_auth_source=self.global_auth_source(project),
             framework_version=version,
             framework_version_label=self.version_label if version else None,
-            analysis_gaps=claim_gaps(project, self.framework),
+            analysis_gaps=list(eng.gaps) if first else [],
         )

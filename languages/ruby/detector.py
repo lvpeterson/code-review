@@ -14,7 +14,7 @@ def detect_language(target_path: Path) -> bool:
 
 
 def _gem(names: str) -> tuple[re.Pattern, re.Pattern]:
-    return (re.compile(rf"""^\s*gem\s+["'](?:{names})["']""", re.M),
+    return (re.compile(rf"""^\s*gem\s*\(?\s*["'](?:{names})["']""", re.M),
             re.compile(rf"^ {{4}}(?:{names}) \(", re.M))
 
 
@@ -22,7 +22,7 @@ _RAILS = _gem("rails|railties")
 _SINATRA = _gem("sinatra")
 _GRAPE = _gem("grape")
 _SINATRA_SRC = re.compile(r"""Sinatra::Base|require\s*\(?\s*["']sinatra["']""")
-_GRAPE_SRC = re.compile(r"<\s*Grape::API")
+_GRAPE_SRC = re.compile(r"<\s*(?:::)?Grape::API")
 
 
 def _names(pats: tuple[re.Pattern, re.Pattern], gemfile: str, lock: str) -> bool:
