@@ -88,6 +88,7 @@ def test_viewset_perform_create(tmp_path):
         "from rest_framework import viewsets\nclass UVS(viewsets.ModelViewSet):\n"
         "    def perform_create(self, serializer): pass\n"))
     rs, p = _routes(DjangoAnalyzer, tmp_path, files)
+    assert rs
     assert all("UVS.perform_create" in [s.qualname for s in handler_functions(p, r)] for r in rs)
 
 
@@ -116,3 +117,53 @@ def test_fastapi_nested_handler(tmp_path):
         "from fastapi import FastAPI\ndef make():\n    app = FastAPI()\n    @app.get('/i')\n    def item(): pass\n    return app\n"})
     assert rs[0].meta["handler"] == "main:make.<locals>.item"
     assert [s.qualname for s in handler_functions(p, rs[0])] == ["make.<locals>.item"]
+
+
+def test_duplicate_top_level_defs_each_resolve_to_own(tmp_path):
+    rs, p = _routes(FlaskAnalyzer, tmp_path, {"requirements.txt": "flask\n", "app.py":
+        "import os\nfrom flask import Flask\napp = Flask(__name__)\nif os.environ.get('X'):\n"
+        "    @app.route('/a')\n    def h(): pass\nelse:\n    @app.route('/b')\n    def h(): pass\n"})
+    by = {r.path: r for r in rs}
+    assert handler_symbol(p, by["/a"]).node.lineno == 6
+    assert handler_symbol(p, by["/b"]).node.lineno == 9
+    assert by["/a"].meta["handler"] != by["/b"].meta["handler"]
+
+
+def test_duplicate_nested_defs_each_resolve_to_own(tmp_path):
+    rs, p = _routes(FlaskAnalyzer, tmp_path, {"requirements.txt": "flask\n", "app.py":
+        "from flask import Flask\ndef make(a):\n    app = Flask(__name__)\n    if a:\n"
+        "        @app.route('/a')\n        def h(): pass\n    else:\n"
+        "        @app.route('/b')\n        def h(): pass\n    return app\n"})
+    by = {r.path: r for r in rs}
+    assert handler_symbol(p, by["/a"]).node.lineno == 6
+    assert handler_symbol(p, by["/b"]).node.lineno == 9
+    assert [s.node.lineno for s in handler_functions(p, by["/b"])] == [9]
+
+
+def test_diamond_keeps_overridden_base_methods(tmp_path):
+    r, p, q = _q(DjangoAnalyzer, tmp_path, _drf((
+        "from app.views import C\nurlpatterns = [path('c/', C.as_view())]\n",
+        "from django.views import View\nclass Base(View):\n    def foo(self): pass\n"
+        "class A(Base):\n    pass\nclass B(Base):\n    def foo(self): pass\n"
+        "class C(A, B):\n    pass\n")))
+    assert "B.foo" in q and "Base.foo" in q
+
+
+def _alias_route(ref):
+    from core.models import Route
+    return Route(path="/x", methods=["GET"], handler_name="alias", file="m.py", line=1,
+                 raw_snippet="", meta={"handler": ref})
+
+
+def test_alias_handler_resolved(tmp_path):
+    clear_project_cache()
+    make_tree(tmp_path, {"m.py": "def real(): pass\nalias = real\n"})
+    p = get_project(tmp_path)
+    assert [s.qualname for s in handler_functions(p, _alias_route("m:alias"))] == ["real"]
+
+
+def test_alias_handler_unresolvable(tmp_path):
+    clear_project_cache()
+    make_tree(tmp_path, {"m.py": "from ext import other\nalias = other\n"})
+    p = get_project(tmp_path)
+    assert handler_functions(p, _alias_route("m:alias")) == []

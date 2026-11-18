@@ -8,6 +8,7 @@ symbol index, so `handler_symbol` finds them by walking the module AST.
 from __future__ import annotations
 
 import ast
+import weakref
 from typing import Iterator, Optional
 
 from checks.py.callgraph import class_bases
@@ -35,21 +36,61 @@ def _walk_defs(tree: ast.AST) -> Iterator[tuple[str, str, ast.AST]]:
     yield from visit(tree, "", False)
 
 
+_DEFS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _defs(tree: ast.AST) -> list[tuple[str, str, ast.AST]]:
+    got = _DEFS.get(tree)
+    if got is None:
+        got = list(_walk_defs(tree))
+        _DEFS[tree] = got
+    return got
+
+
 def handler_ref(project: PyProject, sym: Optional[Symbol]) -> Optional[str]:
     """The `meta["handler"]` string for a resolved handler symbol, or None.
 
     Never returns a string that would resolve to a different same-named symbol."""
     if sym is None:
         return None
-    indexed = project.symbols(sym.module).get(sym.qualname)
-    if indexed is not None and indexed.node is sym.node:
-        return f"{sym.module}:{sym.qualname}"
     mod = project.module(sym.module)
     if mod is None:
         return None
-    for q, _kind, node in _walk_defs(mod.pf.tree):
-        if node is sym.node:
-            return f"{sym.module}:{q}"
+    qual = None
+    indexed = project.symbols(sym.module).get(sym.qualname)
+    if indexed is not None and indexed.node is sym.node:
+        qual = sym.qualname
+    else:
+        for q, _kind, node in _defs(mod.pf.tree):
+            if node is sym.node:
+                qual = q
+                break
+    if qual is None:
+        return None
+    ref = f"{sym.module}:{qual}"
+    got = _lookup(project, sym.module, qual)
+    if got is not None and got.node is sym.node:
+        return ref
+    # Same qualname defined more than once: pin this def by its line number.
+    ref = f"{sym.module}:{qual}@{sym.node.lineno}"
+    got = _lookup(project, sym.module, f"{qual}@{sym.node.lineno}")
+    return ref if got is not None and got.node is sym.node else None
+
+
+def _lookup(project: PyProject, module: str, qualname: str) -> Optional[Symbol]:
+    q, at, line = qualname.partition("@")
+    if not at:
+        found = project.symbols(module).get(q)
+        if found is not None:
+            return found
+        if "<locals>" not in q:
+            return None
+    mod = project.module(module)
+    if mod is None:
+        return None
+    for dq, kind, node in _defs(mod.pf.tree):
+        if dq == q and (not at or str(getattr(node, "lineno", "")) == line):
+            return Symbol(module, qualname if at else dq, kind, node)
     return None
 
 
@@ -58,18 +99,7 @@ def handler_symbol(project: PyProject, route: Route) -> Optional[Symbol]:
     if not isinstance(ref, str) or ":" not in ref:
         return None
     module, _, qualname = ref.partition(":")
-    found = project.symbols(module).get(qualname)
-    if found is not None:
-        return found
-    if "<locals>" not in qualname:
-        return None
-    mod = project.module(module)
-    if mod is None:
-        return None
-    for q, kind, node in _walk_defs(mod.pf.tree):
-        if q == qualname:
-            return Symbol(module, q, kind, node)
-    return None
+    return _lookup(project, module, qualname)
 
 
 def _unalias(project: PyProject, sym: Symbol) -> Optional[Symbol]:
@@ -94,18 +124,20 @@ def _unalias(project: PyProject, sym: Symbol) -> Optional[Symbol]:
 
 
 def _class_funcs(project: PyProject, cls: Symbol) -> list[Symbol]:
+    """Every method on the class and on every resolved project base (overridden
+    base methods included; deduplicated by node identity only)."""
     out: list[Symbol] = []
-    names: set[str] = set()
+    seen: set[int] = set()
     for c in [cls, *class_bases(project, cls)]:
         node = c.node
         if not isinstance(node, ast.ClassDef):
             continue
         for st in node.body:
-            if not isinstance(st, _FUNC) or st.name in names:
+            if not isinstance(st, _FUNC) or id(st) in seen:
                 continue
             if st.name.startswith("__") and st.name.endswith("__") and st.name not in _KEEP_DUNDER:
                 continue
-            names.add(st.name)
+            seen.add(id(st))
             q = f"{c.qualname}.{st.name}"
             indexed = project.symbols(c.module).get(q)
             out.append(indexed if indexed is not None and indexed.node is st
