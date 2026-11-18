@@ -12,3 +12,5 @@ tools/roslyn-ir/src/obj/
 tests/fixtures/**/bin/
 tests/fixtures/**/obj/
 tools/ts-ir/node_modules/
+
+.superpowers/
