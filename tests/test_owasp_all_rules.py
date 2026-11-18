@@ -192,7 +192,7 @@ CASES = [
     ("python", "flask", {"app.py": FLASK}, False),
     ("python", "fastapi", {"main.py": FASTAPI}, True),
     ("java", "spring", {"src/main/java/demo/OrderController.java": SPRING}, True),
-    ("javascript", "express", {"app.js": EXPRESS}, False),
+    ("javascript", "express", {"app.js": EXPRESS}, True),
     ("go", "gin", {"main.go": GIN}, True),
     ("ruby", "sinatra", {"app.rb": SINATRA}, False),
     ("dotnet", "aspnet", {"Controllers/OrdersController.cs": ASPNET}, True),

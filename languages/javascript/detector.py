@@ -1,10 +1,12 @@
 """Language + framework detection for JavaScript/TypeScript targets."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from core.fsutil import any_file_exists, iter_files, read_text_safe
+
+_NEXT_CONFIGS = ("next.config.js", "next.config.mjs", "next.config.cjs", "next.config.ts")
+_KOA_DEPS = {"koa", "@koa/router", "koa-router"}
 
 
 def detect_language(target_path: Path) -> bool:
@@ -13,33 +15,38 @@ def detect_language(target_path: Path) -> bool:
     return any(True for _ in iter_files(target_path, (".js", ".ts")))
 
 
-def detect_frameworks(target_path: Path) -> list[str]:
-    """Return every framework detected: "express", "nextjs", and/or "hono".
-
-    TODO: add detect for other JS frameworks (NestJS, Koa, Hapi, Fastify) --
-    follow the same pattern as express below.
-    """
+def _frameworks_of(deps: set[str]) -> set[str]:
     found: set[str] = set()
+    if "express" in deps:
+        found.add("express")
+    # Any @hono/* adapter (node-server, zod-validator, ...) implies Hono's own
+    # routing API, which is what the engine analyzes.
+    if "hono" in deps or any(d.startswith("@hono/") for d in deps):
+        found.add("hono")
+    if "next" in deps:
+        found.add("nextjs")
+    if "fastify" in deps:
+        found.add("fastify")
+    if deps & _KOA_DEPS:
+        found.add("koa")
+    if "@nestjs/core" in deps:
+        found.add("nestjs")
+    return found
 
-    package_json = target_path / "package.json"
-    if package_json.exists():
-        try:
-            data = json.loads(read_text_safe(package_json) or "{}")
-        except json.JSONDecodeError:
-            data = {}
-        deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
-        if "express" in deps:
-            found.add("express")
-        if "next" in deps:
+
+def detect_frameworks(target_path: Path) -> list[str]:
+    """Return every framework detected, sorted: any of "express", "hono", "nextjs",
+    "fastify", "koa", "nestjs". Reads the root and every workspace package.json;
+    fastify, koa and nestjs have no analyzer yet. Falls back to a source scan for
+    express and hono when no manifest signal is found."""
+    from checks.jsengine import project
+
+    found: set[str] = set()
+    for pkg in project.discover(target_path).packages:
+        found |= _frameworks_of(pkg.deps)
+        if any_file_exists(pkg.dir, *_NEXT_CONFIGS):
             found.add("nextjs")
-        # "hono" is Hono itself; "@hono/node-server" is just the Node
-        # runtime adapter -- Hono's own routing/middleware API (what this
-        # tool actually analyzes) is identical regardless of which adapter
-        # serves it, so either dependency alone is enough to detect it.
-        if "hono" in deps or "@hono/node-server" in deps:
-            found.add("hono")
-
-    if any_file_exists(target_path, "next.config.js", "next.config.mjs", "next.config.ts"):
+    if any_file_exists(target_path, *_NEXT_CONFIGS):
         found.add("nextjs")
 
     if found:

@@ -41,7 +41,7 @@ python main.py <target_path> --sarif report.sarif
 python main.py <target_path> --language python --framework flask   # skip detection
 python main.py <target_path> --allow-path "/health" --allow-path "/api/public/*"
 python main.py <target_path> --fail-on medium   # exit 1 if any medium+ finding exists (CI use)
-python main.py <target_path> --allow-degraded   # .NET Framework: continue without the Roslyn helper
+python main.py <target_path> --allow-degraded   # continue without the Roslyn (.NET) or Node/TypeScript (JS/TS) helper, findings REVIEW
 python main.py <target_path> --sca              # + known-vulnerable dependencies via osv-scanner (on PATH)
 ```
 
@@ -53,6 +53,12 @@ the SDK, copy a prebuilt binary to `tools/roslyn-ir/bin/` or set
 `CODE_REVIEW_ROSLYN_IR`. If the helper is unavailable the scan exits 2 with
 install steps; `--allow-degraded` parses C# with tree-sitter (no semantic symbols) and scans VB with
 patterns (REVIEW only) instead.
+
+Express and Hono targets need Node 18+ on PATH and the helper in `tools/ts-ir`
+(`npm ci` in that directory; it is installed automatically on first use when
+`npm` is available). Without Node or the install the scan exits 2 with steps;
+`--allow-degraded` analyses with tree-sitter instead and marks every JS finding
+REVIEW. Details: `languages/javascript/README.md`.
 
 `--sca` runs osv-scanner over the target's lockfiles/manifests and adds an
 SCA-001 finding per vulnerable package. It queries api.osv.dev with package
@@ -295,7 +301,7 @@ javascript/hono, go/gin, dotnet). dotnet_legacy has its own table in
 |---|---|---|---|---|---|
 | python | 28 | A01 A02 A04 A05 A06 A07 A08 A09 A10 | A03 | API1 API2 API4 API5 API7 API8 API10 | API3 API6 API9 |
 | java | 21 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
-| javascript | 7 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
+| javascript | 9 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
 | go | 6 | A01 A05 | A02 A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
 | ruby | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 | dotnet | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | API1 API5 | API2 API3 API4 API6 API7 API8 API9 API10 |
@@ -336,9 +342,9 @@ relative to the route decorator.
   helpers live in `languages/python/_ast_utils.py`.
 - **java**: the `javalang` package -- a pure-Python Java parser, so no
   JDK/Node is required to run this.
-- **javascript**: `tree-sitter` with the `tree-sitter-javascript`/
-  `tree-sitter-typescript` grammars -- prebuilt wheels, no Node.js or
-  compiler required either.
+- **javascript**: Express and Hono run on the TypeScript compiler via the Node
+  helper in `tools/ts-ir` (Node 18+, see below); Next.js and the tree-sitter
+  fallback use the `tree-sitter-javascript`/`tree-sitter-typescript` grammars.
 - **go**: `tree-sitter-go`.
 - **dotnet**: `tree-sitter-c-sharp`. tree-sitter gives real start/end
   positions natively here, unlike javalang for Spring, which needed manual

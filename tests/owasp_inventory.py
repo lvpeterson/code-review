@@ -101,6 +101,10 @@ def _scan() -> tuple[dict[str, set[tuple[str, str | None]]], dict[str, set[str]]
                     imps.update(a.name for a in node.names)
                 elif node.module.startswith("checks."):
                     imps.add(node.module.split(".")[1])
+                    if node.module.count(".") == 1 and node.module.endswith("jsengine"):
+                        # `from checks.jsengine import rules_cors`: the rule modules are
+                        # files of a package, named by their stem.
+                        imps.update(a.name for a in node.names)
             elif isinstance(node, ast.Import):
                 imps.update(a.name.split(".")[1] for a in node.names if a.name.startswith("checks."))
             elif isinstance(node, ast.Attribute):
