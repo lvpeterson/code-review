@@ -87,3 +87,66 @@ def test_route_less_findings_go_to_spring_when_both_artifacts_are_present(tmp_pa
     spring, flux = _route_less(tmp_path, _WEB_POM)
     assert "JAVA-AUTHZ-005" in spring and "JAVA-AUTHZ-005" not in flux
     assert "JAVA-AUTHZ-003" in spring and "JAVA-AUTHZ-003" not in flux
+
+
+_TWO = ('@RestController class A {\n'
+        '  @GetMapping("/a") String a() { return ""; }\n'
+        '  @GetMapping("/b") String b() { return ""; }\n}\n')
+
+
+def test_one_failing_route_resolution_is_unknown_and_degrades(tmp_path, monkeypatch):
+    from checks.javaengine import auth
+    (tmp_path / "A.java").write_text(_TWO, encoding="utf-8")
+    project.clear_cache()
+    real = auth.resolve
+
+    def flaky(model, sec, route):
+        if route.handler_name == "a":
+            raise ValueError("boom")
+        return real(model, sec, route)
+    monkeypatch.setattr(auth, "resolve", flaky)
+    result = SpringEngineAnalyzer(tmp_path).analyze()
+    by = {r.handler_name: r for r in result.routes}
+    assert by["a"].meta["auth"]["state"] == "unknown"
+    assert by["a"].meta["auth"]["reason"] == "auth resolution failed: ValueError"
+    review = [f for f in result.findings if f.check_id == "JAVA-AUTHZ-001" and f.route is by["a"]]
+    assert review and review[0].confidence == "REVIEW"
+    assert any(f.route is by["b"] for f in result.findings)  # the other route still reports
+    assert result.degraded and "auth resolution" in result.degraded
+    assert any("auth resolution of a" in n and "ValueError" in n for n in result.notes)
+
+
+def test_failing_method_security_and_self_invocation_are_separate_notes(tmp_path, monkeypatch):
+    from checks.javaengine import rules_auth
+    (tmp_path / "A.java").write_text(_TWO, encoding="utf-8")
+    project.clear_cache()
+    monkeypatch.setattr(rules_auth, "_method_security_findings", lambda *a: 1 / 0)
+    monkeypatch.setattr(rules_auth, "check_self_invocation", lambda *a: [][0])
+    result = SpringEngineAnalyzer(tmp_path).analyze()
+    assert any("method security check failed (ZeroDivisionError" in n for n in result.notes)
+    assert any("self-invocation check failed (IndexError" in n for n in result.notes)
+    assert any(f.check_id == "JAVA-AUTHZ-001" for f in result.findings)  # routes still resolved
+    assert result.degraded
+
+
+def test_failing_discovery_degrades_both_analyzers(tmp_path, monkeypatch):
+    from checks.javaengine import routes_spring
+    (tmp_path / "A.java").write_text(_TWO, encoding="utf-8")
+    project.clear_cache()
+    monkeypatch.setattr(routes_spring, "discover", lambda m: 1 / 0)
+    spring = SpringEngineAnalyzer(tmp_path).analyze()
+    flux = WebFluxEngineAnalyzer(tmp_path).analyze()
+    assert spring.degraded and "routes_spring failed" in spring.degraded
+    assert flux.degraded and "routes_spring failed" in flux.degraded
+
+
+def test_late_entry_point_failure_note_is_reported(tmp_path, monkeypatch):
+    from checks.javaengine import entry_points
+    (tmp_path / "A.java").write_text(_TWO, encoding="utf-8")
+    project.clear_cache()
+    monkeypatch.setattr(entry_points, "find", lambda m: 1 / 0)
+    first = WebFluxEngineAnalyzer(tmp_path).analyze()   # not the owner: takes the notes first
+    second = SpringEngineAnalyzer(tmp_path).analyze()   # the owner: its entry-point crash is late
+    assert not any("entry_points failed" in n for n in first.notes)
+    assert any("entry_points failed" in n for n in second.notes)
+    assert second.degraded and "entry_points failed" in second.degraded

@@ -28,6 +28,10 @@ def _guarded(model, name: str, fn):
         note = f"{name} failed ({type(exc).__name__}: {exc}); its findings are missing"
         if note not in model.notes:
             model.notes.append(note)
+        reason = f"{name} failed ({type(exc).__name__})"
+        failures = model.cache.setdefault("failures", [])
+        if reason not in failures:
+            failures.append(reason)
         return []
 
 
@@ -105,10 +109,15 @@ class _EngineAnalyzer(BaseFrameworkAnalyzer):
             result.entry_points = self._entry_points()
         result.api_surface = (any(r.meta.get("api_surface") for r in result.routes)
                               if result.routes else None)
-        # Model notes describe the whole scan: the first analyzer to report takes them.
-        notes = [] if model.cache.get("notes_taken") else list(model.notes)
-        model.cache["notes_taken"] = True
-        result.notes = notes
+        failures = model.cache.get("failures")
+        if failures and not result.degraded:
+            # A crashed module means missing findings: say so on every analyzer's result.
+            result.degraded = "Java engine step failed: " + "; ".join(failures)
+        # Model notes describe the whole scan, collected after every step ran (an entry-point
+        # crash adds its note late): each analyzer reports the notes added since the last took.
+        taken = model.cache.get("notes_taken", 0)
+        result.notes = list(model.notes[taken:])
+        model.cache["notes_taken"] = len(model.notes)
         return result
 
 

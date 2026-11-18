@@ -15,14 +15,56 @@ _GROUPS = (
 )
 
 
+def _failed(model, what: str, exc: Exception) -> None:
+    """Record a crashed step: a scan note plus a degradation reason (the findings it would
+    have produced are missing, which the report must say)."""
+    note = f"{what} failed ({type(exc).__name__}: {exc}); its findings are missing"
+    if note not in model.notes:
+        model.notes.append(note)
+    reason = f"{what} failed ({type(exc).__name__})"
+    failures = model.cache.setdefault("failures", [])
+    if reason not in failures:
+        failures.append(reason)
+
+
+def _unknown_route(route, why: str):
+    v = auth.AuthVerdict("unknown", "", why)
+    route.meta["auth"] = {"state": "unknown", "source": "", "reason": why, "ignored": False}
+    route.auth_matcher_verdict = None
+    return v
+
+
 def check(model, routes) -> list:
-    sec = security_spring.build(model)
     out = []
+    sec = None
+    try:
+        sec = security_spring.build(model)
+    except Exception as exc:  # noqa: BLE001
+        _failed(model, "security model", exc)
+        why = f"auth resolution failed: {type(exc).__name__}"
     for route in routes:
-        v = auth.resolve(model, sec, route)
+        # One route that cannot be resolved must not hide the verdicts of the others, and it
+        # is never presented as protected or clean: it becomes an unknown (REVIEW) finding.
+        try:
+            if sec is None:
+                raise RuntimeError(why)
+            v = auth.resolve(model, sec, route)
+        except Exception as exc:  # noqa: BLE001
+            if sec is not None:
+                _failed(model, f"auth resolution of {route.handler_name} ({route.file}:{route.line})",
+                        exc)
+                why = f"auth resolution failed: {type(exc).__name__}"
+            v = _unknown_route(route, why)
         out.extend(_route_findings(route, v))
-    out.extend(_method_security_findings(model, sec))
-    out.extend(check_self_invocation(model))
+    if sec is not None:
+        try:
+            out.extend(_method_security_findings(model, sec))
+        except Exception as exc:  # noqa: BLE001
+            _failed(model, "JAVA-AUTHZ-003 method security check", exc)
+    try:
+        out.extend(check_self_invocation(model))
+    except Exception as exc:  # noqa: BLE001
+        _failed(model, "JAVA-AUTHZ-005 self-invocation check", exc)
     return out
 
 
