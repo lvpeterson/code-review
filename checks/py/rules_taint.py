@@ -74,7 +74,7 @@ def _base_severity(rule: str, kind: str) -> str:
 
 def _sink_name(node) -> str:
     if not isinstance(node, ast.Call):
-        return "the returned string"
+        return "the response"
     try:
         return ast.unparse(node.func)[:60]
     except Exception:
@@ -325,7 +325,9 @@ def _record(project: PyProject, groups: dict, hits: list, routes: list) -> None:
 
 
 def _finish(groups: dict) -> list:
-    return [build_finding(g.rule, g.spec.kind, g.source, g.review, _sink_name(g.node), g.file, g.line, g.routes,
+    # A returned string is the sink even when it is itself a call (`return os.popen(c).read()`): name the response.
+    return [build_finding(g.rule, g.spec.kind, g.source, g.review,
+                          "the response" if g.spec is _RET_SPEC else _sink_name(g.node), g.file, g.line, g.routes,
                           g.also_upstream)
             for g in groups.values()]
 

@@ -125,11 +125,22 @@ def postprocess(results: list) -> list:
     py = [r for r in results if r.language == "python"]
     if not py:
         return results
-    merged = suppress_consume(_merge_lists([r.findings for r in py], [_order(r.framework) for r in py]))
-    for r, fs in zip(py, merged):
-        r.findings = fs
-    _drop_lambda_duplicates(py)
-    _owner_notes(py)
+    before = [list(r.findings) for r in py]
+    try:
+        merged = suppress_consume(_merge_lists([r.findings for r in py], [_order(r.framework) for r in py]))
+        for r, fs in zip(py, merged):
+            r.findings = fs
+        _drop_lambda_duplicates(py)
+        _owner_notes(py)
+    except Exception:
+        # Never fail the scan over the merge: keep every analyzer's own findings.
+        for r, fs in zip(py, before):
+            r.findings = fs
+        owner = owner_framework([r.framework for r in py])
+        target = next((r for r in py if r.framework == owner), py[0])
+        note = "Python result merge failed; findings may be duplicated across frameworks"
+        if note not in target.notes:
+            target.notes.append(note)
     return results
 
 

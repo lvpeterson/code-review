@@ -149,7 +149,7 @@ assignment, merges branches by union and iterates loops to a fixpoint.
 | Django | URL kwargs (except safe converters), `request.GET/POST/body/FILES/COOKIES/META/headers/data/query_params/...`; class-based views also taint `self.kwargs` and `self.args` |
 | Generic | every parameter of a function with no framework route |
 | Lambda | the handler's first parameter (`event`); `context` is not tainted |
-| Upstream | `requests`/`httpx`/`urllib.request`/`aiohttp` responses (`.json()`, `.text`, `.content`, `.read()`), kind `upstream` |
+| Upstream | response readers (`.json()`, `.text`, `.content`, `.read()`, `.iter_content()`, `.iter_lines()`, `.raw`) on module-level calls of `requests`/`httpx`/`urllib.request`/`urllib3`/`aiohttp`, or on calls of a receiver built in the same function or module (or `self.x` in the class) from `requests.Session()`, `httpx.Client()`/`AsyncClient()`, `aiohttp.ClientSession()` or `urllib3.PoolManager()`; a stored response (`r = s.get(u); r.json()`) keeps the label. Receiver names are never guessed (`session.get(...)`, `db_session.get(...)` are not upstream). Kind `upstream` |
 
 **Propagation.** Taint flows through assignments, containers, f-strings, `%`,
 `+` and `.format`, loops, `with`, comprehensions, `self` attributes and
@@ -181,7 +181,7 @@ untainted base, on a name bound only by `realpath`/`abspath`/`resolve()`).
 
 | Rule | Kind | Examples |
 |---|---|---|
-| SQLI-001 | sql | `cursor.execute/executemany/executescript`, `.raw()`, `.extra(where=...)`, `RawSQL`, `sqlalchemy.text`; bound parameters (the second argument) are not a sink |
+| SQLI-001 | sql | `cursor.execute/executemany/executescript`, `.raw()`, `.extra(where=...)`, `RawSQL`, `sqlalchemy.text`, asyncpg `fetch/fetchrow/fetchval` (connection or pool receivers), `pandas.read_sql/read_sql_query`, peewee `execute_sql`, tortoise `execute_query`, databases `fetch_all/fetch_one/fetch_val`; bound parameters (the second argument) are not a sink |
 | SORT-001 | sql_order | `.order_by(...)`, `.extra(order_by=...)` |
 | CMD-001 | cmd | `os.system/popen/exec*/spawn*`; `subprocess.*` with a shell, a non-literal program, or a launcher / argument-injection program (`git`, `tar`, `sh`, ...) |
 | PY-INJ-001 | code | `eval`, `exec`, `compile`, `importlib.import_module`, `__import__` |
@@ -193,8 +193,8 @@ untainted base, on a name bound only by `realpath`/`abspath`/`resolve()`).
 | XML-001 | xml | stdlib and `lxml` parsers (not when `defusedxml` is imported, except for `lxml`) |
 | PY-XSS-001 | html | `Markup`, `mark_safe`, `SafeString` (and template output, see Templates) |
 | PY-XSS-003 | html | a built string returned from a Flask view, or passed to `HTMLResponse`/`make_response`/`HttpResponse` (not when the content type is not HTML) |
-| PY-INJ-002 | nosql | pymongo/motor and collection-like receivers: `find`, `update_*`, `delete_*`, `aggregate` |
-| PY-INJ-003 | ldap | `search_s`, `search_ext`, ... |
+| PY-INJ-002 | nosql | pymongo/motor, collection-like receivers and collections aliased from a db/client object (`users = db.users`, `db['users']`, `client.app.users`): `find`, `update_*`, `delete_*`, `aggregate` |
+| PY-INJ-003 | ldap | `search_s`, `search_ext`, ... (python-ldap positional filter included) |
 | PY-INJ-004 | xpath | `.xpath(...)` |
 | PY-LOG-001 | log | a built (f-string, `%`, `+`, `.format`) log message |
 | PY-RES-004 | redos | `re.compile/match/search/...` with a tainted pattern |
@@ -243,7 +243,15 @@ route-less one, and unions the "Reached from" lists.
 - Guard sanitizers exist only for redirect and path containment; other
   validation (regex checks, allowlist `in` tests, length checks) does not clean
   taint.
-- A custom query builder that concatenates is seen only at its `execute`.
+- A custom query builder that concatenates is seen only at its `execute`.
+- `from os import *` (and other star imports of sink libraries) does not bind
+  the names, so `system(x)` is not matched; import the names explicitly.
+- `getattr(module, 'name')(x)` and callables kept in dicts (`CB['a'](x)`) are
+  not resolved to the sink they hold.
+- Mongo collections are recognized when assigned from an attribute or subscript
+  of a db/client object in the same function, module or class; collections
+  passed in as parameters or built by other means are reported only as REVIEW
+  when the call name is distinctive (`update_one`, `aggregate`, ...).
 
 ## Templates
 
