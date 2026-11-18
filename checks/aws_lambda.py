@@ -25,73 +25,18 @@ from checks import secrets
 from core.fsutil import iter_files, read_text_safe
 from core.models import EntryPoint, Finding
 from core.rulescan import make_finding, rel, scan_text
+from checks.py.lambda_util import (HTTP as _HTTP, SUBPROCESS as _SUBPROCESS, built_string as _built_string,  # noqa: F401
+                                   dotted, first_arg as _first_arg, is_handler, is_lambda_source,
+                                   is_literal as _is_literal, kw as _kw)
 
-_HANDLER_SIG = re.compile(r"(?m)^\s*(?:async\s+)?def\s+\w+\s*\(\s*(?:\w*event\w*)\s*(?::[^,]+)?,\s*(?:context|ctx|_context|lambda_context|_)\b")
 _SECRET_ENV = re.compile(r"(?i)password|passwd|secret|token|api_?key|private_?key|credential")
 _CMD_FUNCS = {"os.system", "os.popen", "os.execl", "os.execlp", "os.execv", "os.execvp", "os.spawnl", "os.spawnlp",
               "commands.getoutput", "subprocess.getoutput", "subprocess.getstatusoutput"}
-_SUBPROCESS = {"subprocess.run", "subprocess.call", "subprocess.Popen", "subprocess.check_output", "subprocess.check_call"}
 _DESER = {"pickle.loads", "pickle.load", "cPickle.loads", "marshal.loads", "dill.loads", "jsonpickle.decode",
           "shelve.open", "yaml.unsafe_load", "yaml.full_load"}
-_HTTP = re.compile(r"^(?:requests|httpx|session|s|client|http)\.(?:get|post|put|patch|delete|head|request|options)$|"
-                   r"^(?:urllib\.request\.)?urlopen$|^urllib3\.\w+\.request$|^(?:http\.client\.)?HTTPS?Connection$")
 _FILE_FUNCS = {"open", "os.remove", "os.unlink", "shutil.rmtree", "shutil.copy", "shutil.move", "os.rename",
                "pathlib.Path", "Path", "io.open", "codecs.open"}
 _LOG_FUNCS = re.compile(r"^(?:print|(?:logging|logger|log|LOGGER|LOG|_logger)\.(?:debug|info|warning|warn|error|exception|critical))$")
-
-
-def dotted(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        base = dotted(node.value)
-        return f"{base}.{node.attr}" if base else node.attr
-    if isinstance(node, ast.Call):
-        return dotted(node.func)
-    return ""
-
-
-def is_handler(fn: ast.AST) -> bool:
-    if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return False
-    args = [a.arg for a in fn.args.args]
-    if len(args) >= 2 and "event" in args[0].lower() and args[1].lower() in ("context", "ctx", "_context", "lambda_context", "_"):
-        return True
-    return fn.name in ("lambda_handler", "handler") and len(args) == 2
-
-
-def is_lambda_source(text: str) -> bool:
-    return bool(_HANDLER_SIG.search(text))
-
-
-def _is_literal(node: Optional[ast.AST]) -> bool:
-    if node is None:
-        return True
-    if isinstance(node, ast.Constant):
-        return True
-    if isinstance(node, (ast.List, ast.Tuple)):
-        return all(_is_literal(e) for e in node.elts)
-    return False
-
-
-def _kw(call: ast.Call, name: str) -> Optional[ast.AST]:
-    return next((k.value for k in call.keywords if k.arg == name), None)
-
-
-def _first_arg(call: ast.Call, kwname: Optional[str] = None) -> Optional[ast.AST]:
-    if call.args:
-        return call.args[0]
-    return _kw(call, kwname) if kwname else None
-
-
-def _built_string(node: Optional[ast.AST]) -> bool:
-    if isinstance(node, ast.JoinedStr):
-        return any(isinstance(v, ast.FormattedValue) for v in node.values)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
-        return True
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
-        return True
-    return False
 
 
 class _Checker:
@@ -246,6 +191,21 @@ def scan_file(path: Path, root: Path) -> tuple[list[Finding], list[EntryPoint]]:
     return findings, entry_points
 
 
+def _event_reads(fn: ast.AST) -> set:
+    """String keys the handler reads from its event parameter: event['k'] and event.get('k')."""
+    args = getattr(fn, "args", None)
+    if args is None or not args.args:
+        return set()
+    ev = args.args[0].arg
+    out: set = set()
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == ev                 and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str):
+            out.add(n.slice.value)
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "get"                 and isinstance(n.func.value, ast.Name) and n.func.value.id == ev and n.args                 and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
+            out.add(n.args[0].value)
+    return out
+
+
 def _guess_trigger(fn: ast.AST) -> str:
     keys = {n.value for n in ast.walk(fn) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
     if keys & {"httpMethod", "queryStringParameters", "pathParameters", "requestContext", "rawPath", "routeKey"}:
@@ -260,7 +220,8 @@ def _guess_trigger(fn: ast.AST) -> str:
         return "EventBridge"
     if "Records" in keys and "dynamodb" in keys:
         return "DynamoDB stream"
-    if keys & {"statusCode", "headers", "body"}:  # an HTTP-shaped response or body: API Gateway / function URL
+    if _event_reads(fn) & {"headers", "body", "queryStringParameters", "pathParameters", "requestContext",
+                           "httpMethod", "rawPath"}:  # the code reads HTTP-shaped event keys
         return "API Gateway / function URL (HTTP)"
     return ""
 

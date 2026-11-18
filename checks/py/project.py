@@ -54,6 +54,7 @@ class PyProject:
         self.modules: dict[str, Module] = {}
         self.unparsed: list[ParsedFile] = []
         self._aliases: dict[str, Module] = {}
+        self._local: dict[str, dict[str, Module]] = {}  # module -> Lambda-root-relative names
         self._by_rel: dict[str, Module] = {}
         self._symbols: dict[str, dict[str, Symbol]] = {}
         self._bindings: dict[str, dict[str, str]] = {}
@@ -147,27 +148,41 @@ class PyProject:
             self._index(mod)
 
     def _lambda_roots(self, files: list) -> None:
-        """A Lambda deployment package is rooted at the handler's directory, so its sibling
-        modules import each other by bare name (`from db import q`). Alias every module under
-        a handler file's directory by its path relative to that directory."""
-        from checks.aws_lambda import is_lambda_source
+        """A Lambda deployment package is rooted at the handler's directory, so its modules
+        import each other by bare name (`from db import q`). For every module under such a
+        directory (the deepest one wins) record the root-relative names of its siblings;
+        `_find` consults them for that module's imports only. Canonical names never change."""
+        from checks.py.lambda_util import is_lambda_source
         dirs: set = set()
-        for path, parts in files:
+        for _path, parts in files:
             mod = self._by_rel.get("/".join(parts))
             if mod is not None and len(parts) > 1 and is_lambda_source(mod.pf.text):
                 dirs.add(parts[:-1])
-        for d in sorted(dirs):
-            for rel_path, mod in self._by_rel.items():
-                parts = tuple(rel_path.split("/"))
-                if parts[:len(d)] != d or len(parts) == len(d):
+        for rel_path, mod in self._by_rel.items():
+            parts = tuple(rel_path.split("/"))
+            under = [d for d in dirs if parts[:len(d)] == d and len(parts) > len(d)]
+            if not under:
+                continue
+            d = max(under, key=len)
+            local: dict = {}
+            for other_rel, other in self._by_rel.items():
+                oparts = tuple(other_rel.split("/"))
+                if oparts[:len(d)] != d or len(oparts) == len(d):
                     continue
-                is_pkg = parts[-1] == "__init__.py"
-                sub = parts[len(d):-1] if is_pkg else parts[len(d):-1] + (parts[-1][:-3],)
-                if not sub:
-                    continue
-                name = _dotted(sub)
-                if name != mod.name and name not in self.modules and name not in mod.aliases:
-                    mod.aliases.append(name)
+                pkg = oparts[-1] == "__init__.py"
+                sub = oparts[len(d):-1] if pkg else oparts[len(d):-1] + (oparts[-1][:-3],)
+                if sub:
+                    local.setdefault(_dotted(sub), other)
+            self._local[mod.name] = local
+
+    def _find(self, importer: Module, name: str) -> Optional[Module]:
+        """Module `name` as imported from `importer`: its Lambda root first, then the project."""
+        local = self._local.get(importer.name)
+        if local:
+            got = local.get(name)
+            if got is not None:
+                return got
+        return self.module(name)
 
     def _scan_skipped(self, scanned: set, candidate_names) -> None:
         """Record .py files inside the target that were skipped (vendored, virtualenv,
@@ -349,14 +364,16 @@ class PyProject:
                 return True
             for i in range(len(full), 0, -1):
                 name = _dotted(tuple(full[:i]))
-                if self.module(name) is not None:
+                found_mod = self._find(m, name)
+                if found_mod is not None:
                     if i == len(full):
                         return False
-                    return self._unres(name, tuple(full[i:]), seen, hops + 1)
+                    return self._unres(found_mod.name, tuple(full[i:]), seen, hops + 1)
             return False
         if not parts[0].startswith("_"):
             for src in self._stars[m.name]:
-                if self._names_unresolved(src.split(".")) or self._unres(src, parts, seen, hops + 1):
+                sm = self._find(m, src)
+                if self._names_unresolved(src.split(".")) or self._unres(sm.name if sm is not None else src, parts, seen, hops + 1):
                     return True
         return False
 
@@ -381,14 +398,16 @@ class PyProject:
             full = tuple(target.split(".")) + parts[1:]
             for i in range(len(full), 0, -1):
                 name = _dotted(full[:i])
-                if self.module(name) is not None:
+                found_mod = self._find(m, name)
+                if found_mod is not None:
                     if i == len(full):
                         return None
-                    return self._resolve(name, full[i:], seen, hops + 1)
+                    return self._resolve(found_mod.name, full[i:], seen, hops + 1)
             return None
         if not parts[0].startswith("_"):
             for src in self._stars[m.name]:
-                found = self._resolve(src, parts, seen, hops + 1)
+                sm = self._find(m, src)
+                found = self._resolve(sm.name if sm is not None else src, parts, seen, hops + 1)
                 if found is not None:
                     return found
         return None

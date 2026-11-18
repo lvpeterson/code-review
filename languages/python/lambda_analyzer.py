@@ -17,9 +17,9 @@ from core.rulescan import dedupe
 
 
 def _is_api_trigger(ep: EntryPoint) -> bool:
-    """The handler's guessed trigger is API Gateway / a function URL (HTTP). The Terraform
-    "public: ..." context appended after a ';' does not change the guessed trigger."""
-    trigger = (ep.detail or "").split(";")[0].lower()
+    """The code guess or the Terraform context (the detail's "public: ..." part) says API
+    Gateway / a function URL."""
+    trigger = (ep.detail or "").lower()
     return "api gateway" in trigger or "function url" in trigger
 
 

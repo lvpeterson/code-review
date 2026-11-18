@@ -91,3 +91,85 @@ def test_web_route_wins_over_lambda_for_same_sink(tmp_path):
     got = [(f.check_id, f.line) for r in results for f in r.findings if f.file.replace("\\", "/") == "util.py"
            and f.check_id in ("CMD-001", "LMB-001")]
     assert got == [("CMD-001", 3)]
+
+
+def test_two_lambda_dirs_with_same_module_name(tmp_path):
+    clear_project_cache()
+    make_tree(tmp_path, {
+        "fn1/utils.py": "def run(c):\n    return c\n",
+        "fn1/h.py": "from utils import run\ndef handler(event, context):\n    run(event['c'])\n    return {}\n",
+        "fn2/utils.py": "import os\ndef run(c):\n    os.system(c)\n",
+        "fn2/h.py": "from utils import run\ndef handler(event, context):\n    run(event['c'])\n    return {}\n"})
+    fs, _ = aws_lambda.scan_project(tmp_path)
+    got = {(_norm(f), f.check_id, f.severity) for f in fs if f.check_id == "LMB-001"}
+    assert got == {("fn2/utils.py", "LMB-001", "high")}
+
+
+def test_lambda_dir_does_not_shadow_web_module(tmp_path):
+    clear_project_cache()
+    make_tree(tmp_path, {
+        "requirements.txt": "flask\n",
+        "app/db.py": "import os\ndef run(c):\n    os.system(c)\n",
+        "app/main.py": "from flask import Flask, request\nfrom app.db import run\napp = Flask(__name__)\n"
+                       "@app.route('/x')\ndef x():\n    run(request.args['c'])\n    return ''\n",
+        "fn/db.py": "def run(c):\n    return c\n",
+        "fn/h.py": "from db import run\ndef handler(event, context):\n    run(event['c'])\n    return {}\n"})
+    from checks.py.project import get_project
+    p = get_project(tmp_path)
+    assert p.resolve("fn.h", "run").module == "fn.db"
+    assert p.module("db") is None or p.module("db").pf.rel.replace("\\", "/") != "fn/db.py"
+    fs, _ = aws_lambda.scan_project(tmp_path)
+    assert not any(f.check_id == "LMB-001" for f in fs)
+
+
+def test_guard_import_beside_handler_unchanged(tmp_path):
+    from checks.py.project import get_project
+    clear_project_cache()
+    make_tree(tmp_path, {
+        "guards.py": "def login_required(f):\n    return f\n",
+        "h.py": "def handler(event, context):\n    return {}\n"})
+    p = get_project(tmp_path)
+    assert p.module("guards") is not None and p._local == {}  # root-level handler: no Lambda roots
+    make_tree(tmp_path, {"d/guards.py": "def g(f):\n    return f\n", "d/h.py": "from guards import g\ndef handler(event, context):\n    return {}\n"})
+    clear_project_cache()
+    p = get_project(tmp_path)
+    assert p.module("guards") is not None and p.module("guards").pf.rel.replace("\\", "/") == "guards.py"
+    assert p.resolve("d.h", "g").module == "d.guards"
+
+
+def test_trigger_needs_event_key_reads(tmp_path):
+    clear_project_cache()
+    make_tree(tmp_path, {"fn/h.py": "import os\ndef handler(event, context):\n    os.system(event['cmd'])\n"
+                                     "    return {'statusCode': 200}\n"})
+    _, eps = aws_lambda.scan_project(tmp_path)
+    assert eps[0].detail == ""
+    clear_project_cache()
+    make_tree(tmp_path, {"fn/h.py": "import os\ndef handler(event, context):\n    os.system(event.get('queryStringParameters'))\n"})
+    _, eps = aws_lambda.scan_project(tmp_path)
+    assert "API Gateway" in eps[0].detail
+
+
+def test_api_surface_from_terraform_context(tmp_path):
+    from core.models import EntryPoint
+    from languages.python.lambda_analyzer import _is_api_trigger
+    assert _is_api_trigger(EntryPoint("LambdaHandler", "SQS; public: function URL with no auth", "h", "h.py", 1))
+    assert not _is_api_trigger(EntryPoint("LambdaHandler", "SQS", "h", "h.py", 1))
+
+
+def test_flask_auth_unchanged_with_handler_in_same_dir(tmp_path):
+    from languages.python.flask_analyzer import FlaskAnalyzer
+    files = {
+        "requirements.txt": "flask\n",
+        "d/guards.py": "from functools import wraps\ndef login_required(f):\n    @wraps(f)\n    def w(*a, **k):\n"
+                       "        from flask import session, abort\n        if 'u' not in session:\n            abort(401)\n"
+                       "        return f(*a, **k)\n    return w\n",
+        "d/app.py": "from flask import Flask\nfrom guards import login_required\napp = Flask(__name__)\n"
+                    "@app.route('/a')\n@login_required\ndef a():\n    return ''\n"}
+
+    def states():
+        clear_project_cache()
+        return [(r.path, r.meta.get("auth_state")) for r in FlaskAnalyzer(tmp_path).find_routes()]
+    make_tree(tmp_path, files)
+    before = states()
+    make_tree(tmp_path, {"d/h.py": "def handler(event, context):\n    return {}\n"})
+    assert states() == before

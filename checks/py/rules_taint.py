@@ -463,33 +463,33 @@ def _lambda_record(project: PyProject, recs: dict, hits: list) -> None:
 
 
 def _lambda_finding(key: tuple, rec: _LamRec) -> Optional[Finding]:
-    from checks import aws_lambda as A
+    from checks.py import lambda_util as A
     from core.rulescan import make_finding
     rule, file, line = key
     c = rec.hit.node
     name = A.dotted(c.func)
-    first = A._first_arg(c)
+    first = A.first_arg(c)
     t, unk = rec.tainted, rec.unknown
 
     def mk(sev, title, note, conf=None):
         return make_finding(rule, sev, title, note, file, line, conf)
 
     if rule == "LMB-001":
-        shell = A._kw(c, "shell")
+        shell = A.kw(c, "shell")
         shell_true = isinstance(shell, ast.Constant) and shell.value is True
         if t:
             return mk("high", f"Event data reaches {name}()",
                       "A value derived from the Lambda event is used to build a command. With shell=True "
                       "/ os.system any ;, | or $() in it runs as a command in the function's execution "
                       "role. Pass an argument list without a shell, and validate against an allow-list.")
-        if (name not in A._SUBPROCESS or shell_true) and not A._is_literal(first):
+        if (name not in A.SUBPROCESS or shell_true) and not A.is_literal(first):
             return mk("medium", f"{name}() with a shell and a non-literal command",
                       "Trace where the command string comes from.", "REVIEW")
     elif rule == "LMB-002":
         if t:
             return mk("high", f"Event data reaches {name}()",
                       "Arbitrary code execution in the function's role. Use json.loads / ast.literal_eval.")
-        if not A._is_literal(first):
+        if not A.is_literal(first):
             return mk("medium", f"{name}() of a non-literal", "Trace the argument's source.", "REVIEW")
     elif rule == "LMB-003":
         return mk("high" if t else "medium",
@@ -499,14 +499,14 @@ def _lambda_finding(key: tuple, rec: _LamRec) -> Optional[Finding]:
     elif rule == "LMB-004":
         note = ("Use parameterized queries (cursor.execute(sql, params)) -- never f-strings, % or + "
                 "to splice values into SQL.")
-        built = A._built_string(first)
+        built = A.built_string(first)
         if t:
             return mk("high", "SQL built with string formatting from event data" if built
                       else "Event data reaches an SQL statement", note)
         if built:
             return mk("medium", "SQL built with string formatting", note, "REVIEW")
     elif rule == "LMB-005":
-        if rec.hit.spec.review_only and not A._HTTP.match(name):
+        if rec.hit.spec.review_only and not A.HTTP.match(name):
             return None  # `*.get` on an unresolved receiver that is not a client-looking name
         if t or unk:
             return mk("high" if t else "medium", "Event data controls an outbound request URL (SSRF)",
@@ -537,7 +537,7 @@ def lambda_findings(project: PyProject) -> list:
 
 
 def _lambda_scan(project: PyProject) -> list:
-    from checks import aws_lambda as A
+    from checks.py import lambda_util as A
     mods = [m for m in project.iter_modules(include_tests=True)
             if m.pf.tree is not None and A.is_lambda_source(m.pf.text)]
     if not mods:
