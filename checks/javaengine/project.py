@@ -163,8 +163,8 @@ def _pom_dependencies(pom: ET.Element) -> list[tuple[str, str, str | None]]:
         for dep in _children(block, "dependency"):
             group = _child_text(dep, "groupId")
             artifact = _child_text(dep, "artifactId")
-            if group and artifact:
-                deps.append((group, artifact, _child_text(dep, "version")))
+            if artifact:  # a hand-written pom may omit the groupId
+                deps.append((group or "", artifact, _child_text(dep, "version")))
     return deps
 
 

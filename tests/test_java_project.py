@@ -184,3 +184,11 @@ def test_module_path_escaping_root_is_noted(tmp_path):
     write_tree(tmp_path, {"pom.xml": "<project><modules><module>../x</module></modules></project>"})
     m = fresh_model(tmp_path)
     assert any("module '../x' could not be resolved" in n for n in m.notes)
+
+
+def test_pom_dependency_without_group_id_is_kept(tmp_path):
+    from javaengine_util import write_tree, fresh_model
+    write_tree(tmp_path, {"pom.xml": "<project><dependencies><dependency><artifactId>spring-webflux</artifactId>"
+                                     "</dependency></dependencies></project>"})
+    m = fresh_model(tmp_path)
+    assert m.has_artifact("spring-webflux") and ("", "spring-webflux", None) in m.modules[0].dependencies

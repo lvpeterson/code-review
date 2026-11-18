@@ -13,7 +13,8 @@ from checks.javaengine.ir import Annotation, FileIR, Method, TypeDecl, iter_type
 _VERBS = {"GetMapping": "GET", "PostMapping": "POST", "PutMapping": "PUT",
           "DeleteMapping": "DELETE", "PatchMapping": "PATCH"}
 _MAPPINGS = set(_VERBS) | {"RequestMapping"}
-_HTTP = ["GET", "POST", "PUT", "DELETE", "PATCH"]
+_HTTP = ["GET", "POST", "PUT", "DELETE", "PATCH"]  # what a bare @RequestMapping is modelled as
+_KNOWN_VERBS = set(_HTTP) | {"HEAD", "OPTIONS", "TRACE"}
 _AUTH = {"PreAuthorize", "PostAuthorize", "Secured", "RolesAllowed"}
 _ACCESS = ("PermitAll", "DenyAll")
 _CONSTRAINTS = {
@@ -97,6 +98,8 @@ class _Handler:
     map_owner: TypeDecl       # type declaring the mapping annotation
     map_method: Method        # method carrying the mapping annotation
     inherited: Method | None  # supertype method the mapping was inherited from
+    kind: str = "RequestMapping"  # effective mapping annotation (meta-annotations resolved)
+    composed: bool = False    # mapping comes from a composed annotation
 
 
 class _Discovery:
@@ -149,6 +152,10 @@ class _Discovery:
                 out.append(cv.value)
         return out
 
+    @staticmethod
+    def _has_placeholder(values) -> bool:
+        return any("${" in v for v in values)
+
     # -- header / partial ---------------------------------------------------
 
     def _header_partial(self, t: TypeDecl) -> bool:
@@ -184,9 +191,24 @@ class _Discovery:
     def _real(m: Method) -> bool:
         return not m.synthetic and not m.is_constructor and not m.name.startswith("lambda$")
 
-    @staticmethod
-    def _own_mapping(m: Method) -> Annotation | None:
-        return next((a for a in m.annotations if _short(a.name) in _MAPPINGS), None)
+    def _mapping_kind(self, a: Annotation, f: FileIR) -> str | None:
+        """Effective mapping annotation of `a`: itself, or the one it is composed from."""
+        short = _short(a.name)
+        if short in _MAPPINGS:
+            return short
+        found = {_short(n) for n in self.index.annotation_names(a, f)} & _MAPPINGS
+        if not found:
+            return None
+        return next((k for k in sorted(found) if k in _VERBS), "RequestMapping")
+
+    def _own_mapping(self, m: Method, owner: TypeDecl):
+        """(annotation, kind, composed) of the method's mapping annotation, or None."""
+        f = self.index.file_of(owner)
+        for a in m.annotations:
+            kind = self._mapping_kind(a, f)
+            if kind is not None:
+                return a, kind, _short(a.name) not in _MAPPINGS
+        return None
 
     def _handlers(self, t: TypeDecl) -> list[_Handler]:
         out: list[_Handler] = []
@@ -194,15 +216,16 @@ class _Discovery:
         for m in t.methods:
             if not self._real(m):
                 continue
-            own = self._own_mapping(m)
+            own = self._own_mapping(m, t)
             if own is not None:
-                out.append(_Handler(t, m, own, t, m, None))
+                out.append(_Handler(t, m, own[0], t, m, None, own[1], own[2]))
                 continue
             for s in supers:  # nearest supertype method with the same name and arity
                 hit = next((sm for sm in s.methods if self._real(sm) and sm.name == m.name
-                            and len(sm.params) == len(m.params) and self._own_mapping(sm)), None)
+                            and len(sm.params) == len(m.params) and self._own_mapping(sm, s)), None)
                 if hit is not None:
-                    out.append(_Handler(t, m, self._own_mapping(hit), s, hit, hit))
+                    got = self._own_mapping(hit, s)
+                    out.append(_Handler(t, m, got[0], s, hit, hit, got[1], got[2]))
                     break
         declared = {(m.name, len(m.params)) for m in t.methods if self._real(m)}
         for s in supers:  # concrete handlers inherited from a superclass and not overridden here
@@ -211,16 +234,17 @@ class _Discovery:
             for sm in s.methods:
                 key = (sm.name, len(sm.params))
                 if self._real(sm) and sm.body is not None and key not in declared:
-                    own = self._own_mapping(sm)
+                    own = self._own_mapping(sm, s)
                     if own is not None:
                         declared.add(key)
-                        out.append(_Handler(s, sm, own, s, sm, None))
+                        out.append(_Handler(s, sm, own[0], s, sm, None, own[1], own[2]))
         return out
 
     def _class_mapping(self, t: TypeDecl):
         for cand in [t, *self.index.supertypes(t)]:
+            cf = self.index.file_of(cand)
             for a in cand.annotations:
-                if _short(a.name) == "RequestMapping":
+                if self._mapping_kind(a, cf) == "RequestMapping":
                     return a, cand
         return None, None
 
@@ -236,18 +260,22 @@ class _Discovery:
         return list(dict.fromkeys(vals)) or [""]
 
     @staticmethod
-    def _verbs(ann: Annotation, class_ann: Annotation | None) -> list[str]:
-        name = _short(ann.name)
-        if name != "RequestMapping":
-            return [_VERBS[name]]
-        for a in (ann, class_ann):
+    def _verbs(h: "_Handler", class_ann: Annotation | None) -> tuple[list[str], bool]:
+        """(verbs, method attribute present but not fully resolvable)."""
+        if h.kind != "RequestMapping":
+            return [_VERBS[h.kind]], False
+        if h.composed:
+            return list(_HTTP), True
+        for a in (h.mapping, class_ann):
             if a is None or "method" not in a.args:
                 continue
-            found = [_short(d).upper() for d in (_dotted(e) for e in _items(a.args["method"]))
-                     if d and _short(d).upper() in _HTTP]
+            items = _items(a.args["method"])
+            found = [_short(d).upper() for d in (_dotted(e) for e in items)
+                     if d and _short(d).upper() in _KNOWN_VERBS]
             if found:
-                return list(dict.fromkeys(found))
-        return list(_HTTP)
+                return list(dict.fromkeys(found)), len(found) < len(items)
+            return list(_HTTP), True
+        return list(_HTTP), False
 
     def _media(self, ann: Annotation, key: str, owner: TypeDecl, m: Method) -> list[str]:
         if key not in ann.args:
@@ -273,8 +301,10 @@ class _Discovery:
                 paths = [_UNRESOLVED]
             else:
                 prefix = self._prefix(f.path, self._kind(f.path))
+                unresolved = self._has_placeholder(prefix + class_paths + mpaths)
                 paths = list(dict.fromkeys(
                     join_path_segments(*prefix, cp, mp) for cp in class_paths for mp in mpaths))
+            verbs, verbs_unresolved = self._verbs(h, class_ann)
             mpairs = [(a, hf) for a in m.annotations]
             if h.inherited is not None:
                 mpairs += [(a, self.index.file_of(h.map_owner)) for a in h.inherited.annotations]
@@ -288,10 +318,13 @@ class _Discovery:
             rtype = _base_type(m.return_type)
             api = ("RestController" in class_names or "ResponseBody" in class_names
                    or "ResponseBody" in mnames or rtype.startswith(_API_RETURNS))
-            partial = m.partial or self._header_partial(t) or self._header_partial(h.owner)
+            partial = (m.partial or self._header_partial(t) or self._header_partial(h.owner)
+                       or self._header_partial(h.map_owner)
+                       or (class_owner is not None and self._header_partial(class_owner))
+                       or (h.inherited is not None and h.inherited.partial))
             for p in paths:
                 route = Route(
-                    path=p, methods=self._verbs(h.mapping, class_ann), handler_name=m.name,
+                    path=p, methods=list(verbs), handler_name=m.name,
                     file=hf.path, line=m.line, auth_decorators=list(auth),
                     raw_snippet=f"@{_short(h.mapping.name)}(...) {m.name}(...)",
                     explicit_access=access,
@@ -317,6 +350,8 @@ class _Discovery:
                 )
                 if unresolved:
                     route.meta["path_unresolved"] = True
+                if verbs_unresolved:
+                    route.meta["methods_unresolved"] = True
                 out.append(route)
         return out
 
@@ -341,37 +376,65 @@ class _Discovery:
 
     # -- Spring Data REST ------------------------------------------------
 
-    def _extends_texts(self, f: FileIR, t: TypeDecl) -> list[str]:
-        """The interface's `extends` entries with their type arguments (the IR drops generics)."""
+    def _header(self, f: FileIR, t: TypeDecl) -> tuple[list[str], list[str]]:
+        """(type-parameter names, `extends` entries with type arguments); the IR drops generics."""
+        fallback = ([], list(t.extends))
         try:
             text = read_text_safe(self.model.root / f.path)
-            m = re.search(r"\binterface\s+" + re.escape(t.name) + r"\b[^{]*?\bextends\s+([^{]*)\{", text)
-            if m:
-                return _split_top(m.group(1))
+            m = re.search(r"\binterface\s+" + re.escape(t.name) + r"\b", text)
+            if not m:
+                return fallback
+            pos, params = m.end(), []
+            while text[pos:pos + 1].isspace():
+                pos += 1
+            if text[pos:pos + 1] == "<":
+                depth, start = 0, pos
+                while pos < len(text):
+                    depth += (text[pos] == "<") - (text[pos] == ">")
+                    pos += 1
+                    if depth == 0:
+                        break
+                params = [p.split()[0] for p in _split_top(text[start + 1:pos - 1]) if p.split()]
+            rest = text[pos:text.index("{", pos)]
+            e = re.search(r"\bextends\s+(.*)", rest, re.DOTALL)
+            texts = _split_top(e.group(1)) if e else []
+            if [_base_type(x) for x in texts] != [_base_type(x) for x in t.extends]:
+                return fallback
+            return params, texts
         except Exception:
-            pass
-        return list(t.extends)
+            return fallback
 
     def _repo_entity(self, t: TypeDecl, seen: set[int] | None = None) -> tuple[bool, str | None]:
-        """(extends a Spring Data repository interface, entity simple name or None)."""
+        """(extends a Spring Data repository interface, entity simple name or None).
+
+        The entity may be one of `t`'s own type variables; the caller maps it through its arguments."""
         seen = seen if seen is not None else set()
         if id(t) in seen:
             return False, None
         seen.add(id(t))
         f = self.index.file_of(t)
+        _params, texts = self._header(f, t)
         is_repo, entity = False, None
-        for n in self._extends_texts(f, t):
+        for n in texts:
             args = _generic_args(n)
             if _base_type(n) in _REPOS:
                 is_repo = True
                 entity = entity or (_base_type(args[0]) if args else None)
                 continue
             parent = self.index.resolve_type(n, f)
-            if parent is not None:
-                sub, ent = self._repo_entity(parent, seen)
-                if sub:
-                    is_repo = True
-                    entity = entity or (_base_type(args[0]) if args else ent)
+            if parent is None:
+                continue
+            sub, ent = self._repo_entity(parent, seen)
+            if not sub:
+                continue
+            is_repo = True
+            if entity is None and ent is not None:
+                pparams, _ = self._header(self.index.file_of(parent), parent)
+                if ent in pparams:  # a type variable of the parent: map it through our arguments
+                    i = pparams.index(ent)
+                    entity = _base_type(args[i]) if i < len(args) else None
+                else:
+                    entity = ent
         return is_repo, entity or None
 
     def _repository(self, f: FileIR, t: TypeDecl) -> list[Route]:
@@ -390,7 +453,7 @@ class _Discovery:
                     rest = a
         if rest is not None and "path" in rest.args:
             vals = self.index.string_values(rest.args["path"], f, t)
-            seg = vals[0].strip("/") if vals else None
+            seg = vals[0].strip("/") if vals else None  # "" (path "/") is a real, resolved path
         elif entity:
             seg = entity[0].lower() + entity[1:] + "s"
         else:
@@ -401,9 +464,10 @@ class _Discovery:
             prefix.append(base.value)
         access = next((a for a in _ACCESS if a in names), None)
         auth = sorted(names & _AUTH)
+        unresolved = seg is None or self._has_placeholder(prefix)
         out = []
         for suffix, verbs in (("", ["GET", "POST"]), ("/{id}", ["GET", "PUT", "PATCH", "DELETE"])):
-            path = join_path_segments(*prefix, seg + suffix) if seg else _UNRESOLVED
+            path = _UNRESOLVED if seg is None else join_path_segments(*prefix, seg + suffix)
             route = Route(
                 path=path, methods=list(verbs), handler_name=t.name, file=f.path, line=t.line,
                 auth_decorators=list(auth), raw_snippet=f"{t.name} (Spring Data REST)",
@@ -411,7 +475,7 @@ class _Discovery:
                 meta={"kind": "springdata", "api_surface": True,
                       "handler": (t.qualified, t.name, 0),
                       "partial": self._header_partial(t), "produces": [], "consumes": []})
-            if not seg:
+            if unresolved:
                 route.meta["path_unresolved"] = True
             out.append(route)
         return out

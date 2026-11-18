@@ -133,3 +133,69 @@ def test_spring_data_rest_path_override_base_path_and_generic_parent(tmp_path):
     })
     assert sorted(r.path for r in rs) == ["/data/items", "/data/items/{id}", "/data/people", "/data/people/{id}"]
     assert {r.handler_name for r in rs} == {"PersonRepo", "ItemRepo"}
+
+
+_DR_POM = ("<project><dependencies><dependency><groupId>g</groupId>"
+           "<artifactId>spring-boot-starter-data-rest</artifactId></dependency></dependencies></project>")
+
+
+def test_bounded_generic_parent_repository_is_exported(tmp_path):
+    rs = _routes(tmp_path, {
+        "pom.xml": _DR_POM,
+        "src/main/java/com/x/Base.java": "package com.x; @NoRepositoryBean interface Base<T extends Object, ID> extends JpaRepository<T, ID> {}",
+        "src/main/java/com/x/UserRepo.java": "package com.x; interface UserRepo extends Base<User, Long> {}",
+        "src/main/java/com/x/Raw.java": "package com.x; interface Raw extends Base {}",
+    })
+    assert sorted(r.path for r in rs if r.handler_name == "UserRepo") == ["/users", "/users/{id}"]
+    raw = [r for r in rs if r.handler_name == "Raw"]
+    assert len(raw) == 2 and all(r.path == "<unresolved>" and r.meta["path_unresolved"] for r in raw)
+
+
+def test_placeholder_prefix_flags_unresolved(tmp_path):
+    rs = _routes(tmp_path, {
+        "pom.xml": _DR_POM,
+        "src/main/resources/application.properties": "server.servlet.context-path=${CTX:/app}\n",
+        "src/main/java/com/x/C.java": 'package com.x; @Controller class C { @GetMapping("/p") String p() { return "p"; } }',
+        "src/main/java/com/x/URepo.java": "package com.x; interface URepo extends CrudRepository<User, Long> {}",
+    })
+    assert rs and all(r.meta.get("path_unresolved") is True for r in rs)
+
+
+def test_partial_from_supertype_mapping_header(tmp_path):
+    rs = _routes(tmp_path, {
+        "src/main/java/com/x/Base.java": 'package com.x;\n@RequestMapping({"/a" "/b"})\npublic interface Base { @GetMapping("/g") String g(); }\n',
+        "src/main/java/com/x/Impl.java": "package com.x; @RestController class Impl implements Base { public String g() { return null; } }",
+    })
+    assert rs and all(r.meta["partial"] is True for r in rs)
+
+
+def test_composed_mapping_annotation(tmp_path):
+    rs = _routes(tmp_path, {
+        "src/main/java/com/x/AG.java": "package com.x; @GetMapping @interface AG { String value() default \"\"; }",
+        "src/main/java/com/x/AR.java": "package com.x; @RequestMapping @interface AR {}",
+        "src/main/java/com/x/C.java": 'package com.x; @RestController class C { @AG("/z") String z() { return null; } @AR("/y") String y() { return null; } }',
+    })
+    by = {r.handler_name: r for r in rs}
+    assert by["z"].path == "/z" and by["z"].methods == ["GET"] and "methods_unresolved" not in by["z"].meta
+    assert by["y"].path == "/y" and by["y"].meta["methods_unresolved"] is True
+
+
+def test_head_options_and_unresolvable_method(tmp_path):
+    rs = _routes(tmp_path, {"src/main/java/com/x/C.java": '''package com.x;
+@RestController class C {
+    @RequestMapping(value = "/h", method = {RequestMethod.HEAD, RequestMethod.OPTIONS}) void h() {}
+    @RequestMapping(value = "/k", method = Consts.VERBS) void k() {}
+    @RequestMapping("/n") void n() {}
+}'''})
+    by = {r.handler_name: r for r in rs}
+    assert by["h"].methods == ["HEAD", "OPTIONS"] and "methods_unresolved" not in by["h"].meta
+    assert by["k"].methods == ["GET", "POST", "PUT", "DELETE", "PATCH"] and by["k"].meta["methods_unresolved"] is True
+    assert "methods_unresolved" not in by["n"].meta
+
+
+def test_repository_rest_resource_root_path(tmp_path):
+    rs = _routes(tmp_path, {
+        "pom.xml": _DR_POM,
+        "src/main/java/com/x/R.java": 'package com.x; @RepositoryRestResource(path = "/") interface R extends CrudRepository<User, Long> {}',
+    })
+    assert sorted(r.path for r in rs) == ["/", "/{id}"] and not any("path_unresolved" in r.meta for r in rs)
