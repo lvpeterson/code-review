@@ -39,8 +39,12 @@ type Program struct {
 	// Unresolved holds module paths of imports that failed to resolve,
 	// sorted and unique.
 	Unresolved []string
-	// Diagnostics holds "<rel file>:<line>: <msg>" load problems.
+	// Diagnostics holds "<rel file>:<line>: <msg>" load problems; a failed
+	// load reads "load failed: <module dir>: <err>".
 	Diagnostics []string
+	// Notes holds "load-failed <module dir>" for every module whose package
+	// load failed (its go.mod requires are then reported as unresolved).
+	Notes []string
 }
 
 // Rel returns path relative to the scan root with forward slashes.
@@ -72,8 +76,10 @@ func Load(root string, skip []string) (*Program, error) {
 	}
 	requires := map[string]bool{}
 	modPaths := map[string]bool{}
+	modReqs := map[string][]string{}
 	for _, d := range dirs {
 		mod, reqs, perr := readModule(abs, d)
+		modReqs[relPath(abs, d)] = reqs
 		if perr != nil {
 			prog.Diagnostics = append(prog.Diagnostics,
 				fmt.Sprintf("%s:1: %v", joinRel(relPath(abs, d), "go.mod"), perr))
@@ -90,6 +96,10 @@ func Load(root string, skip []string) (*Program, error) {
 	}
 	sort.Slice(prog.Modules, func(i, j int) bool { return prog.Modules[i].Dir < prog.Modules[j].Dir })
 	if len(dirs) == 0 {
+		if hasGoFiles(abs, skipList) {
+			prog.Diagnostics = append(prog.Diagnostics, "load failed: .: no go.mod under root")
+			prog.Notes = append(prog.Notes, "load-failed .")
+		}
 		return prog, nil
 	}
 
@@ -122,26 +132,53 @@ func Load(root string, skip []string) (*Program, error) {
 	pkgByKey := map[string]*packages.Package{}
 	var pkgOrder []string
 
-	for _, u := range units {
+	std := stdPackages()
+	isThirdParty := func(importPath string) bool {
+		if importPath == "C" || importPath == "unsafe" || inModules(importPath, modPaths) {
+			return false
+		}
+		if std != nil {
+			return !std[importPath]
+		}
+		return looksDotted(importPath)
+	}
+	failed := map[string]bool{}
+	markFailed := func(dir string, err error) {
+		rel := relPath(abs, dir)
+		if failed[rel] {
+			return
+		}
+		failed[rel] = true
+		prog.Diagnostics = append(prog.Diagnostics, fmt.Sprintf("load failed: %s: %s", rel, firstLine(err.Error())))
+		prog.Notes = append(prog.Notes, "load-failed "+rel)
+		for _, r := range modReqs[rel] {
+			unresolved[moduleOf(r, requires)] = true
+		}
+	}
+	runUnit := func(u unit, ws bool) ([]*packages.Package, error) {
 		cfg := &packages.Config{
 			Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes |
 				packages.NeedTypesInfo | packages.NeedDeps | packages.NeedImports | packages.NeedModule,
 			Dir:   u.dir,
 			Tests: true,
-			Env:   loadEnv(workspace),
+			Env:   Env(ws),
 			Fset:  prog.Fset,
 		}
-		pkgs, lerr := packages.Load(cfg, u.patterns...)
-		if lerr != nil {
-			prog.Diagnostics = append(prog.Diagnostics,
-				fmt.Sprintf("%s:1: package load failed: %v", joinRel(relPath(abs, u.dir), "go.mod"), lerr))
-			continue
-		}
+		return packages.Load(cfg, u.patterns...)
+	}
+	accept := func(pkgs []*packages.Package) {
 		// Unresolved imports can sit anywhere in the dependency graph.
 		packages.Visit(pkgs, nil, func(p *packages.Package) {
-			collectUnresolved(p, modPaths, requires, unresolved)
+			collectUnresolved(p, isThirdParty, requires, unresolved)
 		})
 		for _, p := range pkgs {
+			if p.ID == "" || packageDir(p) == "" {
+				if !strings.HasSuffix(p.ID, ".test") {
+					prog.Diagnostics = append(prog.Diagnostics,
+						fmt.Sprintf("go.mod:1: package %q dropped: no ID or directory", p.PkgPath))
+				}
+				continue
+			}
 			if !isModulePackage(p, abs, skipList) {
 				continue
 			}
@@ -154,6 +191,28 @@ func Load(root string, skip []string) (*Program, error) {
 			if !seen || (strings.Contains(p.ID, " [") && !strings.Contains(prev.ID, " [")) {
 				pkgByKey[key] = p
 			}
+		}
+	}
+
+	for _, u := range units {
+		pkgs, lerr := runUnit(u, workspace)
+		if lerr == nil {
+			accept(pkgs)
+			continue
+		}
+		if !workspace {
+			markFailed(u.dir, lerr)
+			continue
+		}
+		// Workspace: the single root load failed; retry module by module, each
+		// on its own (workspace off) so one bad module does not hide the rest.
+		for _, d := range dirs {
+			mpkgs, merr := runUnit(unit{dir: d, patterns: []string{"./..."}}, false)
+			if merr != nil {
+				markFailed(d, merr)
+				continue
+			}
+			accept(mpkgs)
 		}
 	}
 
@@ -183,16 +242,71 @@ func Load(root string, skip []string) (*Program, error) {
 	return prog, nil
 }
 
-// loadEnv adds defensive settings on top of the caller's environment: no
-// network, no toolchain switch, no cgo, no exec hooks from GOFLAGS, and no
-// workspace unless the root has one. Later entries win in go/packages.
-func loadEnv(workspace bool) []string {
+// Env is the environment for running go: the caller's environment plus
+// defensive settings: no network, no toolchain switch, no cgo, no user go.env,
+// no external package driver, no exec hooks from GOFLAGS, and no workspace
+// unless the root has one. Later entries win.
+func Env(workspace bool) []string {
 	env := append([]string{}, os.Environ()...)
-	env = append(env, "GOPROXY=off", "GOTOOLCHAIN=local", "CGO_ENABLED=0", "GOFLAGS="+safeGoflags(os.Getenv("GOFLAGS")))
+	env = append(env, "GOPROXY=off", "GOTOOLCHAIN=local", "CGO_ENABLED=0", "GOENV=off",
+		"GOPACKAGESDRIVER=off", "GOFLAGS="+safeGoflags(os.Getenv("GOFLAGS")))
 	if !workspace {
 		env = append(env, "GOWORK=off")
 	}
 	return env
+}
+
+// stdPackages returns the standard library import paths of the local Go, or
+// nil when they cannot be listed.
+func stdPackages() map[string]bool {
+	dir, err := os.MkdirTemp("", "go-ir-std-")
+	if err != nil {
+		return nil
+	}
+	defer os.RemoveAll(dir)
+	env := append(Env(false), "GOFLAGS=")
+	pkgs, err := packages.Load(&packages.Config{Mode: packages.NeedName, Dir: dir, Env: env}, "std")
+	if err != nil || len(pkgs) == 0 {
+		return nil
+	}
+	set := map[string]bool{}
+	for _, p := range pkgs {
+		set[p.PkgPath] = true
+	}
+	return set
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, 10); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// hasGoFiles reports whether any .go file sits under root outside vendor,
+// testdata, hidden and skipped directories.
+func hasGoFiles(root string, skip []string) bool {
+	found := false
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || found {
+			return nil
+		}
+		if d.IsDir() {
+			if path != root {
+				name := d.Name()
+				if skippedDirs[name] || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || skipped(relPath(root, path), skip) {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".go") {
+			found = true
+		}
+		return nil
+	})
+	return found
 }
 
 func safeGoflags(flags string) string {
@@ -347,10 +461,10 @@ var (
 )
 
 // collectUnresolved records module paths of imports that failed to resolve.
-func collectUnresolved(p *packages.Package, modPaths, requires map[string]bool, out map[string]bool) {
+func collectUnresolved(p *packages.Package, isThirdParty func(string) bool, requires map[string]bool, out map[string]bool) {
 	add := func(importPath string) {
 		importPath = rePathTail.ReplaceAllString(strings.Trim(importPath, `"`), "")
-		if !looksThirdParty(importPath) || inModules(importPath, modPaths) {
+		if importPath == "" || !isThirdParty(importPath) {
 			return
 		}
 		out[moduleOf(importPath, requires)] = true
@@ -388,9 +502,9 @@ func inModules(importPath string, modPaths map[string]bool) bool {
 	return false
 }
 
-// looksThirdParty reports whether an import path has a dotted first element
-// (the standard library never does).
-func looksThirdParty(importPath string) bool {
+// looksDotted reports whether an import path has a dotted first element; the
+// fallback when the standard library cannot be listed.
+func looksDotted(importPath string) bool {
 	first, _, _ := strings.Cut(importPath, "/")
 	return strings.Contains(first, ".")
 }

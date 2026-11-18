@@ -33,7 +33,9 @@ func main() {
 }
 
 func probe() int {
-	out, err := exec.Command("go", "env", "GOVERSION").Output()
+	cmd := exec.Command("go", "env", "GOVERSION")
+	cmd.Env = load.Env(false)
+	out, err := cmd.Output()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "go-ir: `go env GOVERSION` failed: %v\n", err)
 		return 3
@@ -81,6 +83,7 @@ func runFacts(args []string) int {
 		return 2
 	}
 	gv := goVersion()
+	funcs := prog.Functions()
 	doc := facts.Document{
 		SchemaVersion:     facts.SchemaVersion,
 		Producer:          "go-ir",
@@ -88,12 +91,12 @@ func runFacts(args []string) int {
 		Modules:           orEmpty(prog.Modules),
 		UnresolvedModules: orEmpty(prog.Unresolved),
 		Diagnostics:       orEmpty(prog.Diagnostics),
-		Functions:         orEmpty(prog.Functions()),
+		Functions:         orEmpty(funcs),
 		Routers:           []facts.Router{},
 		Routes:            []facts.Route{},
 		MiddlewareUses:    []facts.MiddlewareUse{},
 		RootWrappers:      []facts.RootWrapper{},
-		Notes:             []string{},
+		Notes:             orEmpty(prog.Notes),
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(doc); err != nil {
 		fmt.Fprintf(os.Stderr, "go-ir: %v\n", err)
@@ -110,7 +113,9 @@ func orEmpty[T any](s []T) []T {
 }
 
 func goVersion() string {
-	if out, err := exec.Command("go", "env", "GOVERSION").Output(); err == nil {
+	cmd := exec.Command("go", "env", "GOVERSION")
+	cmd.Env = load.Env(false)
+	if out, err := cmd.Output(); err == nil {
 		if v := strings.TrimSpace(string(out)); v != "" {
 			return v
 		}

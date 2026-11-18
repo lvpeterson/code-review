@@ -1,6 +1,7 @@
 package load
 
 import (
+	"fmt"
 	"go/ast"
 	"os"
 	"sort"
@@ -25,7 +26,12 @@ func (p *Program) Functions() []facts.Function {
 			}
 			src, ok := sources[tf.Name()]
 			if !ok {
-				src, _ = os.ReadFile(tf.Name())
+				var rerr error
+				src, rerr = os.ReadFile(tf.Name())
+				if rerr != nil {
+					p.Diagnostics = append(p.Diagnostics,
+						fmt.Sprintf("%s:1: cannot read source: %v", p.Rel(tf.Name()), rerr))
+				}
 				sources[tf.Name()] = src
 			}
 			for _, decl := range file.Decls {
@@ -41,8 +47,8 @@ func (p *Program) Functions() []facts.Function {
 						id = "(" + pkg.PkgPath + "." + name + ")." + fd.Name.Name
 					}
 				}
-				start := p.Fset.Position(fd.Pos())
-				end := p.Fset.Position(fd.End())
+				start := p.Fset.PositionFor(fd.Pos(), false)
+				end := p.Fset.PositionFor(fd.End(), false)
 				key := id + "@" + tf.Name() + ":" + strconv.Itoa(start.Line)
 				if seen[key] {
 					continue

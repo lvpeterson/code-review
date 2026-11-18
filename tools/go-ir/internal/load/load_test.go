@@ -155,3 +155,88 @@ func TestModuleOf(t *testing.T) {
 		}
 	}
 }
+
+func hasString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestNonDottedImportIsUnresolved(t *testing.T) {
+	hermetic(t)
+	prog, err := Load(appDir(t, "nodots"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"corp/lib"}; !reflect.DeepEqual(prog.Unresolved, want) {
+		t.Fatalf("Unresolved = %v, want %v (diagnostics: %v, notes: %v)", prog.Unresolved, want, prog.Diagnostics, prog.Notes)
+	}
+}
+
+func TestFailedLoadMarksModuleAndRequires(t *testing.T) {
+	hermetic(t)
+	prog, err := Load(appDir(t, "newergo"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasString(prog.Notes, "load-failed .") {
+		t.Fatalf("notes = %v, diagnostics = %v", prog.Notes, prog.Diagnostics)
+	}
+	if want := []string{"github.com/acme/lib"}; !reflect.DeepEqual(prog.Unresolved, want) {
+		t.Fatalf("Unresolved = %v, want %v", prog.Unresolved, want)
+	}
+	found := false
+	for _, d := range prog.Diagnostics {
+		found = found || strings.HasPrefix(d, "load failed: .: ")
+	}
+	if !found {
+		t.Fatalf("no 'load failed' diagnostic: %v", prog.Diagnostics)
+	}
+}
+
+func TestWorkspaceFailureFallsBackPerModule(t *testing.T) {
+	hermetic(t)
+	prog, err := Load(appDir(t, "wsfail"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasString(prog.Notes, "load-failed new") || hasString(prog.Notes, "load-failed ok") {
+		t.Fatalf("notes = %v, diagnostics = %v", prog.Notes, prog.Diagnostics)
+	}
+	if !hasString(prog.Unresolved, "github.com/acme/lib") {
+		t.Fatalf("Unresolved = %v", prog.Unresolved)
+	}
+	ok := false
+	for _, f := range prog.Functions() {
+		ok = ok || f.Name == "Fine"
+	}
+	if !ok {
+		t.Fatal("healthy workspace module was not loaded after the fallback")
+	}
+}
+
+func TestNoGoModUnderRoot(t *testing.T) {
+	hermetic(t)
+	prog, err := Load(appDir(t, "nogomod"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasString(prog.Notes, "load-failed .") || !hasString(prog.Diagnostics, "load failed: .: no go.mod under root") {
+		t.Fatalf("notes = %v, diagnostics = %v", prog.Notes, prog.Diagnostics)
+	}
+}
+
+func TestEmptyRootIsSilent(t *testing.T) {
+	hermetic(t)
+	dir := t.TempDir()
+	prog, err := Load(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prog.Notes) != 0 || len(prog.Diagnostics) != 0 || len(prog.Unresolved) != 0 {
+		t.Fatalf("expected silence, got %v %v %v", prog.Notes, prog.Diagnostics, prog.Unresolved)
+	}
+}
