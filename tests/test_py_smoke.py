@@ -1,0 +1,33 @@
+"""Regression: a small synthetic mixed Python project through the whole pipeline."""
+from pathlib import Path
+
+from enumerator import enumerate_target
+
+FIXTURE = Path(__file__).parent / "fixtures" / "python_smoke"
+
+
+def _results():
+    return {r.framework: r for r in enumerate_target(FIXTURE)}
+
+
+def test_flask_fastapi_django_results_with_auth_state():
+    results = _results()
+    assert {"flask", "fastapi", "django"} <= set(results)
+    for name in ("flask", "fastapi", "django"):
+        assert results[name].routes, name
+        for route in results[name].routes:
+            assert route.meta.get("auth_state") in ("protected", "unprotected", "unknown"), (name, route.path)
+    states = {r.path: r.meta["auth_state"] for r in results["flask"].routes}
+    assert states == {"/account": "protected", "/health": "unprotected"}
+    assert results["fastapi"].routes[0].meta["auth_state"] == "protected"
+    assert any(r.path == "items/list/" for r in results["django"].routes)
+
+
+def test_one_sqli_review_from_python2_file():
+    sqli = [(f.file, f.confidence) for r in _results().values() for f in r.findings if f.check_id == "SQLI-001"]
+    assert sqli == [("legacy.py", "REVIEW")]
+
+
+def test_one_unparsed_note():
+    notes = [n for r in _results().values() for n in r.notes if "could not be parsed" in n]
+    assert len(notes) == 1 and "legacy.py" in notes[0]

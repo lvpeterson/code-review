@@ -3,6 +3,35 @@
 Route extraction uses the stdlib `ast` module (no dependency). Shared
 decorator/call-parsing helpers live in `_ast_utils.py`.
 
+## Engine
+
+Routes and auth for Flask, FastAPI and Django come from `checks/py/` (project
+model, call resolution, environment, three-state auth, guard soundness,
+response surface), not from per-framework text scans. `generic` covers Python
+code with no recognised framework: it has no routes, and owns the
+project-level findings when nothing else does.
+
+- **Three-state auth**: each route is `protected` (with `auth_source`),
+  `unprotected`, or `unknown` (`auth_unresolved` names the mechanism). Unknown
+  yields AUTH-001 at `REVIEW`, never "protected". The state, source and
+  `methods_unknown` / `methods_seen` / `unreached` / `kind` / `view_kind` /
+  `api_surface` live in `Route.meta` and drive the HTML report.
+- **Evidence rule**: a guard protects only with positive auth evidence -- a
+  verifier call, a server-side auth-state read, a lookup fed a request value,
+  or a comparison against a real secret. Guards that only check a value is
+  present, swallow the deny, or condition it on config, env or HTTP method are
+  `unknown`. Security-scheme-only FastAPI dependencies (`HTTPBearer` and
+  similar) are `unknown` too.
+- **Hooks and middleware** (Flask `before_request`, FastAPI/Starlette
+  middleware) count only when reachable from the app, registered
+  unconditionally, and exempting paths by literal.
+- **PY-AUTHZ-004** flags a guard that is auth-named but never denies.
+- **Unparsed files** (Python 2, syntax newer than the running interpreter) get
+  `REVIEW` pattern checks and one note listing them; they are never analyzed
+  in depth.
+- **Not yet**: taint tracing and the remaining rule families arrive in later
+  plans.
+
 ## Detection
 
 `detector.py` checks `requirements.txt`/`pyproject.toml`/`setup.py`/`Pipfile`
@@ -38,13 +67,12 @@ ever treating it as a route.
 - **Blueprint prefix**: `Blueprint(..., url_prefix=...)` and/or
   `app.register_blueprint(bp, url_prefix=...)` -- the `register_blueprint`
   kwarg wins if both are present, matching real Flask precedence.
-- **Auth**: `auth_decorators` = every *other* stacked decorator's name (not
-  pre-filtered against known indicators at capture time). `KNOWN_AUTH_INDICATORS
-  = {login_required, jwt_required, auth_required, permission_required, roles_required}`.
-- **Global auth**: a `@before_request`-decorated function is treated as
-  global auth if its body text contains `abort(401`/`abort(403`/
-  `current_user.is_authenticated`/`g.user`/`unauthorized`/`Unauthorized`, or
-  any known indicator -- a presence-only text scan, not real analysis.
+- **Auth**: each stacked decorator is classified by reading its definition
+  (see Engine); `KNOWN_AUTH_INDICATORS` names that are not defined in the
+  project still count as auth-named, and resolve to `unknown` unless proven.
+- **Global auth**: a `@before_request` function protects only when it passes
+  the guard soundness rules in Engine (deny on auth state, literal exemptions,
+  reachable, unconditionally registered). Otherwise it is `unknown`.
 - **CONFIG-001 (debug mode)**: `<x>.run(debug=True)` or `<x>.debug = True`,
   matched on the trailing attribute name so any object works.
 - **extra_param_names**: `request.args/form/json.get(...)` via the shared
@@ -56,11 +84,11 @@ ever treating it as a route.
 - **Router mounts**: `parent.include_router(child, prefix=...)`, resolved
   through the full chain (a router mounted into a router mounted into the
   app) via the shared `core/paths.py:resolve_mount_prefix()`.
-- **Auth**: FastAPI's idiom is `Depends(x)` as a parameter default, not a
-  stacked decorator -- `auth_decorators` is built from every `Depends(...)`
-  default's callable name. `KNOWN_AUTH_INDICATORS = {get_current_user,
-  require_auth, verify_token, oauth2_scheme, get_current_active_user}`.
+- **Auth**: FastAPI's idiom is `Depends(x)` as a parameter default -- each
+  dependency is classified by reading its definition; one that only declares a
+  security scheme (`HTTPBearer`, `OAuth2PasswordBearer`) is `unknown`.
 - **Global auth**: `dependencies=[Depends(x), ...]` on the `FastAPI(...)`/
+  `APIRouter(...)` constructor, plus middleware, under the same evidence rules.
   `APIRouter(...)` constructor -- structural, not text-sniffed.
 - **extra_param_names**: every function parameter that isn't a path param
   and doesn't have a `Depends(...)` default -- precise, since FastAPI binds
@@ -86,10 +114,10 @@ ever treating it as a route.
   `settings.py`, if not `AllowAny`.
 - **CONFIG-001 (debug mode)**: `DEBUG = True` in a file named `settings.py`.
 - **extra_param_names**: `request.GET/POST/data.get(...)` via `core/bodyscan.py`.
-- **Known gap**: `methods` is **hardcoded to `["GET", "POST"]"` for every
-  route** -- not derived from the actual view logic, so AUTH-001's
-  sensitive-method severity scoring is only ever approximate here, never
-  refined per-view.
+- **Methods**: derived from the view (`require_http_methods`, `api_view`,
+  `http_method_names`, class-based handler methods); when they cannot be
+  derived the route lists all five verbs and is marked `methods_unknown`.
+  `urls.py` files not reached from `ROOT_URLCONF` are marked `unreached`.
 
 ## AWS Lambda (`aws_lambda`)
 
@@ -146,7 +174,7 @@ checked by `infra/terraform` (TF-LMB-xxx).
 - **No ownership-check tracing anywhere** (true for every language here) --
   IDOR-001 only flags an id-like param exists, never whether the handler/
   view actually checks the caller owns the referenced object.
-- **Global-auth findings are presence-only** -- confirm the mechanism
+- **Django global auth is presence-only** (`DEFAULT_PERMISSION_CLASSES`) -- confirm the mechanism
   actually covers the *specific* route you're looking at; none of these
   three do real path-matching simulation the way Spring's matcher-chain
   resolution does (see `languages/java/README.md`).
@@ -154,17 +182,11 @@ checked by `infra/terraform` (TF-LMB-xxx).
   SSRF injection checks -- none of the dangerous-sink checks built for
   Spring this session exist yet for Python. If a Flask/FastAPI/Django app
   uses raw SQL (`cursor.execute(f"... {var}")`, string-built ORM `.raw()`/
-  `.extra()` calls), that's entirely unchecked -- trace it by hand.
+  `.extra()` calls), that's unchecked in parsed files (unparsed files get a
+  `REVIEW` pattern check) -- trace it by hand.
 - **Django-specific**: no CSRF check (`@csrf_protect`/`csrf_exempt`
-  presence), no check for `.raw()`/`.extra()` unsanitized SQL, `methods`
-  being hardcoded means don't fully trust AUTH-001 severity here -- verify
-  the view's actual HTTP-method handling yourself.
-- **`auth_decorators` isn't filtered to known indicators at capture time**
-  for Flask/FastAPI (Django and Spring do filter) -- the HTML report's
-  per-route auth line can show an unrelated decorator (a caching one, say)
-  on an actually-unprotected route. Harmless to AUTH-001 itself (it only
-  reacts to *absence* of a known indicator), just a cosmetic thing to be
-  aware of when reading the report.
+  presence), no check for `.raw()`/`.extra()` unsanitized SQL. Where a route
+  shows `methods_unknown`, verify the view's HTTP-method handling yourself.
 - **No framework-version detection** (CONFIG-003 equivalent) for any of the
   three -- an outdated Flask/FastAPI/Django pinned in `requirements.txt` is
   not flagged; check manually.
