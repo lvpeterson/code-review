@@ -62,10 +62,22 @@ def test_authn001_skips_by_design_devise_redirect(empty):
     assert auth_findings(empty, rs) == []
 
 
-def test_authn001_regex_is_prefix_of_action_or_last_segment(empty):
-    assert ids(auth_findings(empty, [route("/users/refresh_all", ("POST",), "u", "bulk")])) == []
-    assert ids(auth_findings(empty, [route("/users/:id/logins", ("POST",), "u", "bulk")])) == []
-    assert ids(auth_findings(empty, [route("/users/:id", ("POST",), "u", "bulk")])) == ["RB-AUTHN-001"]
+def test_authn001_by_design_is_exact_names_not_prefix(empty):
+    # ruling P: whole-name match, `-` read as `_`; look-alike state-changing names are NOT skipped
+    for path, act in (("/pay/confirm_payment", "confirm_payment"), ("/ops/reset_all", "reset_all"),
+                      ("/cards/tokenize_card", "tokenize_card"), ("/x/callback_admin", "callback_admin"),
+                      ("/users/refresh_all", "bulk"), ("/users/:id/logins", "bulk"), ("/users/:id", "bulk")):
+        assert ids(auth_findings(empty, [route(path, ("POST",), "u", act)])) == ["RB-AUTHN-001"], path
+    for path, act in (("/sign-in", "other"), ("/x", "sign_in"), ("/users/password_reset", "other"),
+                      ("/users/passwords", "other"), ("/u/omniauth_callback", "other"), ("/x", "Confirm-Email"),
+                      ("/x", "unlocks")):
+        assert ids(auth_findings(empty, [route(path, ("POST",), "u", act)])) == [], (path, act)
+
+
+def test_unrecognised_auth_state_is_unknown(empty):
+    fs = auth_findings(empty, [route(state="weird")])
+    assert ids(fs) == ["RB-AUTHN-002"] and fs[0].confidence == "REVIEW"
+    assert "unrecognised auth state weird" in fs[0].description
 
 
 # -- AUTHN-002 ---------------------------------------------------------------
@@ -240,8 +252,7 @@ def test_csrf_pfg_in_ancestor_ok(tmp_path):
 
 def test_csrf_one_finding_per_controller_per_reason(tmp_path):
     fs = csrf(tmp_path, "  skip_forgery_protection\n  skip_before_action :verify_authenticity_token")
-    assert len(fs) == 2  # two skips; Rails 6.1 needs no explicit protect_from_forgery
-    assert len([f for f in fs if "disabled" in f.title]) == 2
+    assert len(fs) == 1 and "disabled" in fs[0].title
 
 
 def test_csrf_get_state_changing(tmp_path):
@@ -274,3 +285,75 @@ def test_owasp_mappings():
     assert "api2023" not in owasp_for("RB-CSRF-001", True)
     for i in ("RB-AUTHN-002", "RB-AUTHZ-001", "RB-AUTHZ-002", "RB-AUTHZ-003", "RB-AUTHZ-004", "RB-CSRF-001"):
         assert owasp_for(i)["2025"].startswith("A01:2025")
+
+
+# -- fix round 1 -------------------------------------------------------------
+def test_anonymous_any_and_get_check_any(empty):
+    fs = auth_findings(empty, [route("/m", ("ANY",), "m", "show", state="anonymous")])
+    assert ids(fs) == ["RB-AUTHZ-001"]
+    got = csrf_findings(empty, [route("/x", ("ANY",), "posts", "destroy", "protected")])
+    assert [f.title for f in got if "GET" in f.title] == ["State-changing action reachable by GET"]
+
+
+def test_protected_admin_mount_without_authorization(empty):
+    r = route("/sidekiq", ("ANY",), None, None, "protected", kind="mounted-app", mount="Sidekiq::Web")
+    fs = auth_findings(empty, [r])
+    assert [(f.check_id, f.confidence) for f in fs] == [("RB-AUTHZ-002", "REVIEW")]
+
+
+def test_csrf_unresolved_controller_once_per_ref(tmp_path):
+    p = project(tmp_path, {"app/controllers/application_controller.rb": APPC})
+    rs = [route("/g", ("POST",), "ghosts", "create", "protected"), route("/g/1", ("GET",), "ghosts", "show", "protected"),
+          route("/h", ("GET",), "haunts", "index", "protected")]
+    fs = csrf_findings(p, rs)
+    assert [(f.title, f.severity, f.confidence, f.line) for f in fs] == [
+        ("Controller not resolved; CSRF protection not verified", "low", "REVIEW", 3)] * 2
+    assert any("ghosts" in f.description for f in fs)
+    assert any("GhostsController" in g.reason for g in p.gaps)
+
+
+COND_PFG = ["  protect_from_forgery with: :exception, if: :web?", "  protect_from_forgery only: [:create]",
+            "  protect_from_forgery except: [:create]", "  if foo\n    protect_from_forgery\n  end"]
+
+
+@pytest.mark.parametrize("body", COND_PFG)
+def test_csrf_conditional_pfg_not_confirmed(tmp_path, body):
+    fs = csrf(tmp_path, body, gemfile="gem 'rails', '5.0.0'\n")
+    assert [(f.severity, f.confidence, f.title) for f in fs] == [
+        ("medium", "REVIEW", "protect_from_forgery is conditional or scoped")]
+    reset_cache()
+    assert csrf(tmp_path, body, gemfile="gem 'rails', '6.1.0'\n") == []
+    reset_cache()
+    fs = csrf(tmp_path, body, gemfile="")
+    assert [f.title for f in fs] == ["protect_from_forgery is conditional or scoped"]
+
+
+def test_csrf_null_session_uses_effective_last_pfg(tmp_path):
+    app = "class ApplicationController < ActionController::Base\n  protect_from_forgery with: :null_session\nend\n"
+    rs = [route("/posts", ("POST",), "posts", "create", "protected", source="before_action authenticate_user! (a:1)")]
+    assert csrf(tmp_path, "  protect_from_forgery with: :exception", app, rs) == []
+    reset_cache()
+    fs = csrf(tmp_path, "  protect_from_forgery with: :null_session", PFG, rs)
+    assert len(fs) == 1 and "null_session" in fs[0].title
+    reset_cache()
+    fs = csrf(tmp_path, "  protect_from_forgery with: :null_session, if: :api?", PFG, rs)
+    assert any("null_session" in f.title for f in fs)
+
+
+def test_csrf_api_controller_with_forgery_module_and_no_pfg(tmp_path):
+    app = "class ApplicationController < ActionController::API\n  include ActionController::RequestForgeryProtection\nend\n"
+    fs = csrf(tmp_path, "", app)
+    assert [f.check_id for f in fs] == ["RB-CSRF-001"]
+
+
+def test_load_defaults_quoted(tmp_path):
+    w(tmp_path, "config/application.rb", 'module A\n  class Application\n    config.load_defaults "5.0"\n  end\nend\n')
+    assert project(tmp_path).versions.load_defaults == "5.0"
+
+
+@pytest.mark.parametrize("body", ["  after_action :verify_authorized, if: :x",
+                                  "  after_action :verify_authorized, except: [:index]",
+                                  "  if foo\n    after_action :verify_authorized\n  end"])
+def test_authz003_conditional_verify_is_review(tmp_path, body):
+    fs = authz3(tmp_path, "gem 'pundit'\n", body)
+    assert [(f.severity, f.confidence) for f in fs] == [("low", "REVIEW")]

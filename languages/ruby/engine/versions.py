@@ -51,7 +51,7 @@ def read_versions(root: Path) -> Versions:
             v.rails = _pinned(m.group(1))
     v.sinatra = _spec(lock, "sinatra")
     v.grape = _spec(lock, "grape")
-    m = re.search(rf"config\.load_defaults\s+({_NUM})", read_text_safe(root / "config" / "application.rb"))
+    m = re.search(rf"""config\.load_defaults\s+["']?({_NUM})""", read_text_safe(root / "config" / "application.rb"))
     v.load_defaults = m.group(1) if m else None
 
     rv = read_text_safe(root / ".ruby-version").strip()
