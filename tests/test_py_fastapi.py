@@ -527,3 +527,17 @@ def test_round6_suffix_names_are_not_lookups(tmp_path):
         assert rs[("/x", "GET")].meta["auth_state"] == "unknown", name
     rs, _ = _scan(tmp_path, "from fastapi import Header\n" + _G % ("k: str = Header(None)", "if not load_user(k):"))
     assert rs[("/x", "GET")].meta["auth_state"] == "protected"
+
+
+def test_round6_rebound_auth_local_is_not_evidence(tmp_path):
+    dep = "from fastapi import Request\ndef g(request: Request):\n    %s" + "app = FastAPI()\n@app.get('/x')\ndef x(u=Depends(g)): pass\n"
+    ok = "ok = request.state.user\n    if not ok:\n        raise HTTPException(status_code=401)\n"
+    rs, _ = _scan(tmp_path, dep % ok)
+    assert rs[("/x", "GET")].meta["auth_state"] == "protected"
+    rs, _ = _scan(tmp_path, dep % ok.replace("    if not ok", "    ok = True\n    if not ok"))
+    assert rs[("/x", "GET")].meta["auth_state"] == "unknown"
+    mw = ("from starlette.responses import JSONResponse\napp = FastAPI()\n@app.middleware('http')\nasync def mw(request, call_next):\n"
+          "    ok = request.state.user\n    ok = True\n    if not ok:\n        return JSONResponse({}, status_code=401)\n"
+          "    return await call_next(request)\n@app.get('/x')\ndef x(): pass\n")
+    rs, _ = _scan(tmp_path, mw)
+    assert rs[("/x", "GET")].meta["auth_state"] == "unknown"

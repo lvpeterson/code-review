@@ -324,9 +324,19 @@ class _Settings:
                 for t in targets:
                     self._assign(mod, t, value, st, top, s.lineno)
             elif isinstance(s, ast.AugAssign):
-                self._mutate(mod, s.target, "+=", s.value, st, top, s.lineno)
+                if isinstance(s.target, ast.Subscript):
+                    self._assign(mod, s.target, None, st, top, s.lineno)  # MIDDLEWARE[0] += ...
+                else:
+                    self._mutate(mod, s.target, "+=", s.value, st, top, s.lineno)
+            elif isinstance(s, ast.Delete):
+                for t in s.targets:
+                    self._assign(mod, t, None, st, top, s.lineno)
             elif isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) and isinstance(s.value.func, ast.Attribute):
                 c = s.value
+                if isinstance(c.func.value, ast.Subscript):
+                    # REST_FRAMEWORK["DEFAULT_PERMISSION_CLASSES"].append(...), MIDDLEWARE[:].sort()
+                    self._assign(mod, c.func.value, None, st, top, s.lineno)
+                    continue
                 self._mutate(mod, c.func.value, c.func.attr, c.args[-1] if c.args else None, st, top, s.lineno)
             elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
@@ -373,16 +383,27 @@ class _Settings:
             else:
                 items = _mw_value(self.project, value, mod.name, True, file)
                 st[target.id] = _Opt("unknown" if items is None else "known", items, line, file)
-        elif (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
-              and target.value.id == "REST_FRAMEWORK" and value is not None):
-            key = _const_str(target.slice)
-            cur = st["REST_FRAMEWORK"]
-            if key is not None and key != "DEFAULT_PERMISSION_CLASSES" and not top:
+        elif isinstance(target, ast.Name) and target.id in st:
+            st[target.id] = _Opt("unknown", None, line, file)  # `del MIDDLEWARE`
+        elif isinstance(target, ast.Subscript):
+            # Any item/slice store, `del X[...]` or augmented store on a setting that is not the one
+            # precisely modelled shape (top-level `REST_FRAMEWORK["KEY"] = value`) makes it unknown,
+            # except an edit of a REST_FRAMEWORK key that is not the permission default.
+            root, first = target, None
+            while isinstance(root, ast.Subscript):
+                root, first = root.value, root.slice
+            if not (isinstance(root, ast.Name) and root.id in st):
                 return
-            if top and key is not None and cur.status == "known":
-                cur.value[key] = (value, mod.name)
-            else:
-                st["REST_FRAMEWORK"] = _Opt("unknown", None, line, file)
+            direct = root is target.value
+            if root.id == "REST_FRAMEWORK":
+                key = _const_str(first) if first is not None else None
+                cur = st["REST_FRAMEWORK"]
+                if direct and top and value is not None and key is not None and cur.status == "known":
+                    cur.value[key] = (value, mod.name)
+                    return
+                if key is not None and key != "DEFAULT_PERMISSION_CLASSES" and cur.status != "absent":
+                    return
+            st[root.id] = _Opt("unknown", None, line, file)
 
     def _mutate(self, mod, target: ast.AST, op: str, arg: Optional[ast.AST], st: dict, top: bool, line: int) -> None:
         if not isinstance(target, ast.Name) or target.id not in st:
@@ -645,6 +666,12 @@ def _calls_super(m: Symbol, name: str) -> bool:
                for n in ast.walk(m.node))
 
 
+def _can_deny(fn: ast.AST) -> bool:
+    """A predicate can say no: it raises, or returns anything other than a literal True."""
+    return any(isinstance(n, ast.Raise) or (isinstance(n, ast.Return) and not (
+        isinstance(n.value, ast.Constant) and n.value.value is True)) for n in ast.walk(fn))
+
+
 def _leaf(name: str) -> str:
     return name.rpartition(".")[2]
 
@@ -738,9 +765,7 @@ class Resolver:
                     res = (v, cls)
                     break
         else:
-            deny = any(isinstance(n, ast.Raise) or (isinstance(n, ast.Return) and not (
-                isinstance(n.value, ast.Constant) and n.value.value is True)) for n in ast.walk(m.node))
-            if not deny:
+            if not _can_deny(m.node):
                 res = ("never", cls)
             elif guards.predicate_sound(project, m.module, m.node, PROFILE, m):
                 res = ("protects", cls)
@@ -1018,9 +1043,7 @@ class Resolver:
                 bypass = True  # View / APIView / an unknown base: it may define dispatch itself
 
     def _pred_guard(self, name: str, m: Symbol) -> pyauth.Guard:
-        deny = any(isinstance(n, ast.Raise) or (isinstance(n, ast.Return) and not (
-            isinstance(n.value, ast.Constant) and n.value.value is True)) for n in ast.walk(m.node))
-        if not deny:
+        if not _can_deny(m.node):
             return pyauth.Guard(m.qualname, "never", m)
         if guards.predicate_sound(self.project, m.module, m.node, PROFILE, m):
             return pyauth.Guard(name, "protects", m)

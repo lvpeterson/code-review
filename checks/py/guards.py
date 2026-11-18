@@ -232,11 +232,17 @@ def _assign_pairs(fn: ast.AST):
 
 
 def _auth_vars(project, module: str, fn: ast.AST, prof: Profile) -> set:
+    """Locals that read auth state; like `_server_vars`, only when every binding of the name does."""
+    grouped: dict = {}
+    for name, value in _bindings(fn):
+        grouped.setdefault(name, []).append(value)
     names: set = set()
-    for _ in range(3):
-        for targets, value in _assign_pairs(fn):
-            if _reads_auth(project, module, value, names, prof):
-                names.update(t.id for t in targets if isinstance(t, ast.Name))
+    for _ in range(4):
+        new = {n for n, vals in grouped.items()
+               if all(v is not None and _reads_auth(project, module, v, names, prof) for v in vals)}
+        if new == names:
+            break
+        names = new
     return names
 
 
@@ -258,16 +264,62 @@ def verifier_call(project, module: str, call: ast.Call, prof: Profile) -> bool:
                 or q.startswith(prof.verifier_prefixes))
 
 
+def _bindings(fn: ast.AST):
+    """(name, value or None) for every binding of a local name in `fn`: assignments (value given only
+    for a plain `name = value`), augmented/walrus/annotated assignments, tuple unpacking, for/with/
+    except targets and comprehension targets (no value: never evidence)."""
+    def names(t):
+        return [x.id for x in ast.walk(t) if isinstance(x, ast.Name)]
+
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Assign):
+            for t in n.targets:
+                if isinstance(t, ast.Name):
+                    yield t.id, n.value
+                else:
+                    for nm in names(t):
+                        yield nm, None
+        elif isinstance(n, ast.AnnAssign):
+            for nm in names(n.target):
+                yield nm, n.value if isinstance(n.target, ast.Name) else None
+        elif isinstance(n, ast.AugAssign):
+            for nm in names(n.target):
+                yield nm, None
+        elif isinstance(n, ast.NamedExpr):
+            yield n.target.id, n.value
+        elif isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension)):
+            for nm in names(n.target):
+                yield nm, None
+        elif isinstance(n, (ast.With, ast.AsyncWith)):
+            for item in n.items:
+                if item.optional_vars is not None:
+                    for nm in names(item.optional_vars):
+                        yield nm, None
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            yield n.name, None
+
+
 def _server_vars(project, module: str, fn: ast.AST, prof: Profile) -> set:
+    """Locals that hold server-side auth state. A name qualifies only when EVERY binding of it in the
+    function is itself server evidence (`ok = request.user.is_authenticated; ok = True` does not)."""
+    grouped: dict = {}
+    for name, value in _bindings(fn):
+        grouped.setdefault(name, []).append(value)
     names: set = set()
-    for _ in range(3):
-        for targets, value in _assign_pairs(fn):
-            if prof.server_leaf(project, module, value, names) or any(
-                    isinstance(c, ast.Call) and verifier_call(project, module, c, prof) for c in ast.walk(value)):
-                names.update(t.id for t in targets if isinstance(t, ast.Name))
-            elif prof.alias_leaf is not None and prof.alias_leaf(value):
+    for _ in range(4):
+        new: set = set()
+        for name, values in grouped.items():
+            if all(v is not None and (prof.server_leaf(project, module, v, names) or any(
+                    isinstance(c, ast.Call) and verifier_call(project, module, c, prof) for c in ast.walk(v)))
+                   for v in values):
+                new.add(name)
+            elif (prof.alias_leaf is not None
+                  and all(v is not None and prof.alias_leaf(v) for v in values)):
                 # `user = request.user`: attribute reads on `user` are auth state, `user` alone is not.
-                names.update("." + t.id for t in targets if isinstance(t, ast.Name))
+                new.add("." + name)
+        if new == names:
+            break
+        names = new
     return names
 
 
@@ -893,13 +945,41 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
 
     if not all(visit(st, [], False, False) for st in getattr(fn, "body", [])):
         return False
+    # A deny that tests a local which is also set to a constant (`ok = g.user; ok = True`) is flow
+    # dependent and not provably an auth decision.
+    const_bound = {nm for nm, v in _bindings(fn) if isinstance(v, ast.Constant)}
+    if const_bound and any(isinstance(n, ast.Name) and n.id in const_bound
+                           for t in deny_nodes for n in ast.walk(t)):
+        return False
     # Presence of a header/cookie/query value (or of a parameter bound from one, or a scheme)
     # is not authentication: the guard needs a verifier, server-side state, a lookup that gates
     # the deny, or a comparison of the request-derived value against something.
     if any(_refs_req(t, reqv) for t in deny_nodes):
         lookups = _lookup_vars(project, sym, reqv)
-        if not (real_auth(project, module, sym, prof)
-                or any(_test_evidence(project, module, sym, t, reqv, lookups) for t in deny_nodes)):
+        svars = _server_vars(project, module, fn, prof)
+
+        def server_in(t: ast.AST) -> bool:
+            # The evidence must sit in the deny condition itself (directly, or through a local
+            # whose every binding is evidence), not merely somewhere else in the function.
+            for n in ast.walk(t):
+                if prof.server_leaf(project, module, n, svars):
+                    return True
+                if isinstance(n, ast.Call):
+                    if verifier_call(project, module, n, prof):
+                        return True
+                    callee = resolve_call(project, sym, n)
+                    if (callee is not None and callee.kind in ("function", "method")
+                            and real_auth(project, callee.module, callee, prof)):
+                        return True
+            return False
+
+        # A verifier call elsewhere in the body is a gate too (it raises on failure); a bare read of
+        # auth state elsewhere is not (`ok = request.state.user; ok = True`).
+        gate_call = any(isinstance(n, ast.Call) and verifier_call(project, module, n, prof) for n in ast.walk(fn)) \
+            or any(c.kind in ("function", "method") and real_auth(project, c.module, c, prof)
+                   for c in callees(project, sym))
+        if not (gate_call or any(server_in(t) or _test_evidence(project, module, sym, t, reqv, lookups)
+                                 for t in deny_nodes)):
             return False
     if depth > 0:
         for callee in callees(project, sym):
@@ -964,7 +1044,8 @@ def predicate_sound(project, module: str, node: ast.AST, prof: Profile, owner: O
         return False
     seen.add(id(node))
     body = [ast.Return(value=node.body)] if isinstance(node, ast.Lambda) else list(getattr(node, "body", []))
-    svars = set(_server_vars(project, module, node, prof)) | {"." + p for p in user_params}
+    rebound = {nm for nm, _ in _bindings(node)}
+    svars = set(_server_vars(project, module, node, prof)) | {"." + p for p in user_params if p not in rebound}
     reqv: set = set()
     lookups: set = set()
     if owner is not None:

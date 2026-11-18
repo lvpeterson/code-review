@@ -337,3 +337,16 @@ def test_presence_only_decorator_is_unknown_and_comparison_is_protected(tmp_path
     for cond in ("request.headers.get('X-Api-Key') != KEY", "request.headers.get('X-Api-Key') != app.config['KEY']"):
         rs, _ = _scan(tmp_path, "KEY = 'k'\n" + deco(cond))
         assert rs["/d"].meta["auth_state"] == "protected", cond
+
+
+def test_rebound_auth_local_is_not_evidence(tmp_path):
+    def state(body):
+        rs, _ = _scan(tmp_path, "@app.before_request\ndef gate():\n    " + body + "@app.route('/x')\ndef x(): pass\n")
+        return rs["/x"].meta["auth_state"]
+    assert state("ok = g.user\n    if not ok:\n        abort(401)\n") == "protected"
+    assert state("ok = g.user\n    ok = True\n    if not ok:\n        abort(401)\n") == "unknown"
+    assert state("ok = g.user\n    if request.method == 'GET':\n        ok = True\n    if not ok:\n        abort(401)\n") == "unknown"
+    rs, _ = _scan(tmp_path, "def deco(fn):\n    def w(*a, **k):\n        ok = g.user\n        ok = True\n"
+                            "        if not ok:\n            abort(401)\n        return fn(*a, **k)\n    return w\n"
+                            "@app.route('/x')\n@deco\ndef x(): pass\n")
+    assert rs["/x"].meta["auth_state"] == "unknown"

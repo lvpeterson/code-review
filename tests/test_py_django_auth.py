@@ -374,3 +374,53 @@ def test_as_view_permission_classes_override(tmp_path):
         states, _ = _st(tmp_path, cls, "", "REST_FRAMEWORK = {'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.AllowAny']}\n",
                         {"proj/urls.py": urls})
         assert states["x/"] == expected
+
+
+# -- fix round 1: a local is auth evidence only if every binding of it is ---------------
+
+def test_flow_insensitive_locals_are_not_evidence(tmp_path):
+    def perm(body):
+        return _one(tmp_path, "class P(BasePermission):\n    def has_permission(self, request, view):\n" + body +
+                    "class X(APIView):\n    permission_classes = [P]\n    def get(self, r): pass\n", cls=True)[0]
+    assert perm("        ok = request.user.is_authenticated\n        return ok\n") == "protected"
+    assert perm("        ok = request.user.is_authenticated\n        if request.method == 'GET':\n"
+                "            ok = True\n        return ok\n") == "unknown"
+    assert perm("        ok = request.user.is_authenticated\n        ok = True\n        return ok\n") == "unknown"
+    assert perm("        ok = request.user.is_authenticated\n        ok += 1\n        return ok\n") == "unknown"
+    assert perm("        ok = request.user.is_authenticated\n        for ok in (True,):\n            pass\n"
+                "        return ok\n") == "unknown"
+    assert perm("        ok = request.user.is_authenticated\n        (ok, x) = (True, 1)\n        return ok\n") == "unknown"
+    assert perm("        ok = request.user.is_authenticated\n        if (ok := True):\n            pass\n"
+                "        return ok\n") == "unknown"
+    assert _one(tmp_path, "@user_passes_test(lambda u: u.is_staff)\ndef x(r): pass\n")[0] == "protected"
+    assert _one(tmp_path, "def t(u):\n    u = object()\n    return u.is_staff\n@user_passes_test(t)\ndef x(r): pass\n")[0] == "unknown"
+
+
+def test_settings_item_stores_and_deletes_are_unknown(tmp_path):
+    lrm = "'django.contrib.auth.middleware.LoginRequiredMiddleware'"
+    base = "MIDDLEWARE = [%s]\n" % lrm
+    def mw(extra):
+        st, _ = _st(tmp_path, "def x(r): pass\n", "path('x/', v.x)", base + extra)
+        return st["x/"]
+    assert mw("") == "protected"
+    assert mw("MIDDLEWARE[0] = 'x.Y'\n") == "unknown"
+    assert mw("MIDDLEWARE[:] = []\n") == "unknown"
+    assert mw("del MIDDLEWARE[0]\n") == "unknown"
+    assert mw("del MIDDLEWARE\n") == "unknown"
+    assert mw("MIDDLEWARE[0] += 'x'\n") == "unknown"
+    assert mw("MIDDLEWARE.remove(%s)\n" % lrm) == "unknown"
+    assert mw("MIDDLEWARE[:].sort()\n") == "unknown"
+    cls = "class X(APIView):\n    def get(self, r): pass\n"
+    def drf(extra):
+        st, _ = _st(tmp_path, cls, "path('x/', v.X.as_view())", DRF_ON + extra)
+        return st["x/"]
+    assert drf("") == "protected"
+    assert drf("del REST_FRAMEWORK['DEFAULT_PERMISSION_CLASSES']\n") == "unknown"
+    assert drf("REST_FRAMEWORK['DEFAULT_PERMISSION_CLASSES'][0] = 'rest_framework.permissions.AllowAny'\n") == "unknown"
+    assert drf("REST_FRAMEWORK['DEFAULT_PERMISSION_CLASSES'].clear()\n") == "unknown"
+    assert drf("REST_FRAMEWORK['DEFAULT_PERMISSION_CLASSES'] += []\n") == "unknown"
+    assert drf("REST_FRAMEWORK |= {}\n") == "unknown"
+    assert drf("del REST_FRAMEWORK\n") == "unknown"
+    assert drf("REST_FRAMEWORK[key()] = 1\n") == "unknown"
+    assert drf("del REST_FRAMEWORK['DEFAULT_RENDERER_CLASSES']\n") == "protected"
+    assert drf("REST_FRAMEWORK['PAGE_SIZE'] = 10\n") == "protected"
