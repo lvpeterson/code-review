@@ -15,7 +15,7 @@ from core.models import Finding, ScanResult
 OWNER_ORDER = ("django", "flask", "fastapi", "generic", "aws_lambda")
 
 
-def owner_framework(root: Optional[Path], running: list[str]) -> Optional[str]:
+def owner_framework(running: list[str]) -> Optional[str]:
     for name in OWNER_ORDER:
         if name in running:
             return name
@@ -29,17 +29,18 @@ def project_level(root: Path, framework: str, peers: Optional[list[str]]) -> tup
     else:
         from languages.python.detector import detect_frameworks
         running = detect_frameworks(root) + [framework]
-    if owner_framework(root, running) != framework:
+    if owner_framework(running) != framework:
         return [], []
-    unparsed = get_project(root).unparsed
+    project = get_project(root)
+    unparsed = project.unparsed
     findings: list[Finding] = []
     for pf in unparsed:
         found = fallback_findings(pf)
         if env.is_test_file(pf.rel):
             found = [f for f in found if str(f.check_id).startswith("SECRET-")]
         findings.extend(found)
-    note = unparsed_note(unparsed)
-    return findings, ([note] if note else [])
+    notes = [n for n in (unparsed_note(unparsed), project.skipped_note()) if n]
+    return findings, notes
 
 
 def append_project_level(analyzer, result: ScanResult) -> None:

@@ -275,6 +275,12 @@ def classify_guard(project: PyProject, module: str, dotted: str, known: set[str]
         if leaf in NON_AUTH_DECORATORS:
             return Guard(dotted, "not_guard", sym)
         return Guard(dotted, "unknown" if is_auth_named(leaf) else "not_guard", sym)
+    if project.local_unresolved(module, dotted):
+        # Imported from a local module the engine could not analyze (Python 2, newer
+        # syntax, skipped directory): a known library name must not be trusted.
+        if leaf in NON_AUTH_DECORATORS:
+            return Guard(dotted, "not_guard")
+        return Guard(dotted, "unknown" if (is_auth_named(leaf) or leaf in known or dotted in known) else "not_guard")
     if leaf in known or dotted in known:
         return Guard(dotted, "protects")
     if leaf in NON_AUTH_DECORATORS:

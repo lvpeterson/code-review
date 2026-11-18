@@ -14,9 +14,10 @@ from typing import Iterator, Optional
 
 from checks.py import env
 from checks.py.parse import ParsedFile, parse_file
-from core.fsutil import iter_files, iter_named_files
+from core.fsutil import _SKIP_DIRS, iter_files, iter_named_files
 
-_EXTRA_SKIP = {"env", "site-packages", "__pypackages__", ".tox", ".nox", ".eggs"}
+_EXTRA_SKIP = {"site-packages", "__pypackages__", ".tox", ".nox", ".eggs"}
+_VENV_NAMES = frozenset({"env", ".env"})
 _ROOT_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg", "manage.py")
 _MAX_HOPS = 10
 
@@ -38,8 +39,9 @@ class Symbol:
     node: ast.AST = field(compare=False, hash=False)
 
 
-def _skipped(rel_parts: tuple[str, ...]) -> bool:
-    return any(p in _EXTRA_SKIP or p.endswith(".egg-info") for p in rel_parts[:-1])
+def _is_venv_dir(d: Path) -> bool:
+    return ((d / "pyvenv.cfg").is_file() or (d / "lib" / "site-packages").is_dir()
+            or (d / "Lib" / "site-packages").is_dir())
 
 
 def _dotted(parts: tuple[str, ...]) -> str:
@@ -56,7 +58,27 @@ class PyProject:
         self._symbols: dict[str, dict[str, Symbol]] = {}
         self._bindings: dict[str, dict[str, str]] = {}
         self._stars: dict[str, list[str]] = {}
+        self._venv_cache: dict[tuple[str, ...], bool] = {}
+        # Module names (and package prefixes) of .py files the engine could not analyze:
+        # unparsed files and files under skipped directories inside the target.
+        self._unresolved_mods: set[str] = set()
+        self.skipped_dirs: dict[str, int] = {}
         self._build()
+
+    def _skip_part(self, parts: tuple[str, ...], i: int) -> bool:
+        p = parts[i]
+        if p in _EXTRA_SKIP or p.endswith(".egg-info"):
+            return True
+        if p in _VENV_NAMES:
+            key = parts[:i + 1]
+            hit = self._venv_cache.get(key)
+            if hit is None:
+                hit = self._venv_cache[key] = _is_venv_dir(self.root.joinpath(*key))
+            return hit
+        return False
+
+    def _skipped(self, rel_parts: tuple[str, ...]) -> bool:
+        return any(self._skip_part(rel_parts, i) for i in range(len(rel_parts) - 1))
 
     # -- construction -------------------------------------------------
 
@@ -65,28 +87,23 @@ class PyProject:
         files: list[tuple[Path, tuple[str, ...]]] = []
         for path in iter_files(root, (".py",)):
             parts = path.relative_to(root).parts
-            if not _skipped(parts):
+            if not self._skipped(parts):
                 files.append((path, parts))
         files.sort(key=lambda t: t[1])
 
         roots: set[tuple[str, ...]] = {()}
         for path in iter_named_files(root, _ROOT_MARKERS):
             parts = path.relative_to(root).parts
-            if _skipped(parts):
+            if self._skipped(parts):
                 continue
             d = parts[:-1]
             roots.add(d)
             if (path.parent / "src").is_dir():
                 roots.add(d + ("src",))
 
-        for path, parts in files:
-            pf = parse_file(path, root)
-            if pf.tree is None:
-                self.unparsed.append(pf)
-                continue
+        def candidate_names(parts: tuple[str, ...], is_pkg: bool) -> list[str]:
             containing = sorted((r for r in roots if parts[:len(r)] == r), key=len, reverse=True)
             names: list[str] = []
-            is_pkg = parts[-1] == "__init__.py"
             for r in containing:
                 sub = parts[len(r):]
                 sub = sub[:-1] if is_pkg else sub[:-1] + (sub[-1][:-3],)
@@ -95,6 +112,16 @@ class PyProject:
                 n = _dotted(sub)
                 if n not in names:
                     names.append(n)
+            return names
+
+        for path, parts in files:
+            pf = parse_file(path, root)
+            is_pkg = parts[-1] == "__init__.py"
+            names = candidate_names(parts, is_pkg)
+            if pf.tree is None:
+                self.unparsed.append(pf)
+                self._unresolved_mods.update(names)
+                continue
             canonical = next((n for n in names if n not in self.modules), None)
             if canonical is None:
                 # Every candidate name is taken (e.g. foo.py beside foo/__init__.py):
@@ -111,11 +138,43 @@ class PyProject:
                          [n for n in names if n != canonical])
             self.modules[canonical] = mod
             self._by_rel["/".join(parts)] = mod
+        self._scan_skipped({p for p, _ in files}, candidate_names)
         for mod in self.modules.values():
             for a in mod.aliases:
                 self._aliases.setdefault(a, mod)
         for mod in self.modules.values():
             self._index(mod)
+
+    def _scan_skipped(self, scanned: set, candidate_names) -> None:
+        """Record .py files inside the target that were skipped (vendored, virtualenv,
+        build output): their module names are unresolved and their directories are
+        reported once in a note."""
+        root = self.root
+        for path in root.rglob("*.py"):
+            if path in scanned or not path.is_file():
+                continue
+            parts = path.relative_to(root).parts
+            top = None
+            for i in range(len(parts) - 1):
+                if parts[i] in _SKIP_DIRS or self._skip_part(parts, i):
+                    top = "/".join(parts[:i + 1])
+                    break
+            if top is None:
+                continue
+            self.skipped_dirs[top] = self.skipped_dirs.get(top, 0) + 1
+            self._unresolved_mods.update(candidate_names(parts, parts[-1] == "__init__.py"))
+
+    def skipped_note(self) -> Optional[str]:
+        if not self.skipped_dirs:
+            return None
+        items = sorted(self.skipped_dirs.items())
+        n = len(items)
+        shown = ", ".join(f"{d} ({c} file{'s' if c != 1 else ''})" for d, c in items[:10])
+        if n > 10:
+            shown += f", and {n - 10} more"
+        return (f"{n} director{'y' if n == 1 else 'ies'} inside the target contain Python files that "
+                f"were skipped (virtualenv, vendored or build directories): {shown}. Auth names "
+                "imported from skipped code are reported as unknown, not protected.")
 
     def _index(self, mod: Module) -> None:
         tree = mod.pf.tree
@@ -241,6 +300,41 @@ class PyProject:
         if target is None:
             return dotted
         return target + sep + rest if sep else target
+
+    def _names_unresolved(self, full: list[str]) -> bool:
+        return any(_dotted(tuple(full[:i])) in self._unresolved_mods for i in range(1, len(full) + 1))
+
+    def local_unresolved(self, module: str, dotted: str) -> bool:
+        """True when `dotted`, as seen from `module`, is imported from a local module the
+        engine could not analyze (unparsed or skipped): its real behaviour is invisible."""
+        if not self._unresolved_mods:
+            return False
+        return self._unres(module, tuple(dotted.split(".")), set(), 0)
+
+    def _unres(self, module: str, parts: tuple[str, ...], seen: set, hops: int) -> bool:
+        m = self.module(module)
+        if m is None or hops > _MAX_HOPS or not parts or (m.name, parts) in seen:
+            return False
+        seen.add((m.name, parts))
+        if self._symbols[m.name].get(_dotted(parts)) is not None:
+            return False
+        target = self._bindings[m.name].get(parts[0])
+        if target is not None:
+            full = target.split(".") + list(parts[1:])
+            if self._names_unresolved(full):
+                return True
+            for i in range(len(full), 0, -1):
+                name = _dotted(tuple(full[:i]))
+                if self.module(name) is not None:
+                    if i == len(full):
+                        return False
+                    return self._unres(name, tuple(full[i:]), seen, hops + 1)
+            return False
+        if not parts[0].startswith("_"):
+            for src in self._stars[m.name]:
+                if self._names_unresolved(src.split(".")) or self._unres(src, parts, seen, hops + 1):
+                    return True
+        return False
 
     def resolve(self, module: str, dotted: str) -> Optional[Symbol]:
         return self._resolve(module, tuple(dotted.split(".")), set(), 0)
