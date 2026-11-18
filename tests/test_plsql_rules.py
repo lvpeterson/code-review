@@ -34,6 +34,9 @@ EXPECTED_MAPPINGS: dict[str, tuple] = {
     "PLSQL-AUTHZ-006": ("A01", "A01", "API1", "api_surface"),
     "PLSQL-CRED-004": ("A07", "A07", "API2", "api_surface"),
     **{f"PLSQL-CFG-00{n}": ("A02", "A05", "API8", "api_surface") for n in range(1, 4)},
+    "PLSQL-SC-001": ("A03", "A08", None, "api_surface"),
+    "PLSQL-SC-002": ("A03", "A08", None, "api_surface"),
+    "PLSQL-SC-003": ("A03", "A06", "API9", "always"),
 }
 
 def test_expected_mappings():
@@ -67,6 +70,13 @@ CASES: list[tuple[str, str, bool]] = [    # (rule id, file text, should fire), f
     ("PLSQL-CFG-003", "ALTER USER scott ACCOUNT UNLOCK;\n", True),
     ("PLSQL-CFG-003", "ALTER USER app_owner ACCOUNT UNLOCK;\n", False),
     ("PLSQL-CFG-003", "ALTER USER scott ACCOUNT LOCK;\n", False),
+    ("PLSQL-SC-001", "CREATE OR REPLACE LIBRARY ext_lib AS '/opt/app/lib/libext.so';\n/\n", True),
+    ("PLSQL-SC-001", "-- CREATE LIBRARY was removed\nSELECT 1 FROM dual;\n", False),
+    ("PLSQL-SC-002", "CREATE OR REPLACE AND RESOLVE JAVA CLASS\n  USING BFILE (java_dir, 'Helper.class');\n/\n", True),
+    ("PLSQL-SC-002", unit("  DBMS_JAVA.LOADJAVA('-resolve /tmp/x.jar');\n"), True),
+    ("PLSQL-SC-002", "CREATE OR REPLACE AND COMPILE JAVA SOURCE NAMED \"Hello\" AS\npublic class Hello { }\n/\n", False),
+    ("PLSQL-SC-003", unit("  DBMS_JOB.SUBMIT(v_job, 'p;', SYSDATE, 'SYSDATE+1');\n"), True),
+    ("PLSQL-SC-003", unit("  DBMS_SCHEDULER.CREATE_JOB(job_name => 'J', job_type => 'PLSQL_BLOCK', job_action => 'p;');\n"), False),
 ]
 
 @pytest.mark.parametrize("rid,text,fires", CASES)

@@ -414,6 +414,40 @@ RULES: list[Rule] = [
          r'|SPATIAL_WFS_ADMIN_USR)"?\b[^;]*\bACCOUNT\s+UNLOCK\b',
          "Oracle default and sample accounts have well-known names and often "
          + "known passwords; keep them locked and expired, or drop them."),
+
+    # ── Software supply chain ──────────────────────────────────────────────
+    Rule("PLSQL-SC-001", "Supply Chain", "HIGH",
+         "CREATE LIBRARY exposes native code to PL/SQL (extproc)",
+         r'(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?LIBRARY\s+[\w$#."]+\s+(?:AS|IS)\b',
+         "A library routes PL/SQL calls to native code in the database host's "
+         + "extproc, with no review in this repo; confirm where the shared object "
+         + "comes from and who can replace it.",
+         confidence="REVIEW"),
+
+    Rule("PLSQL-SC-002", "Supply Chain", "MEDIUM",
+         "Java loaded into the database from outside version control",
+         r'(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:AND\s+(?:RESOLVE|COMPILE)\s+)?(?:NOFORCE\s+)?JAVA\s+(?:CLASS|RESOURCE|SOURCE)\b'
+         r'|(?P<loadjava>\bDBMS_JAVA\s*\.\s*LOADJAVA\b)',
+         "The Java is loaded from a file or LOB outside version control; review "
+         + "the source and where it came from before it runs in the database.",
+         post_check="java_from_external",
+         confidence="REVIEW"),
+
+    # Status per Oracle's deprecation/desupport notes (recalled from the Oracle
+    # Database PL/SQL Packages and Types Reference and Upgrade Guide, not
+    # re-checked online when written):
+    #   DBMS_JOB: superseded by DBMS_SCHEDULER (10g; kept only for compatibility,
+    #     and Oracle 12.2+ docs say to use the Scheduler).
+    #   DBMS_XMLQUERY / DBMS_XMLSAVE: deprecated since 11g in favour of DBMS_XMLGEN
+    #     / XMLTABLE and DBMS_XMLSTORE.
+    #   DBMS_OBFUSCATION_TOOLKIT: deprecated since 10g, replaced by DBMS_CRYPTO.
+    Rule("PLSQL-SC-003", "Supply Chain", "MEDIUM",
+         "Deprecated or desupported Oracle package",
+         r'(?i)\b(?:SYS\s*\.\s*)?(?:DBMS_JOB|DBMS_XMLQUERY|DBMS_XMLSAVE|DBMS_OBFUSCATION_TOOLKIT)\s*\.',
+         "This package is deprecated or desupported and gets no security fixes; "
+         + "move to its replacement (DBMS_JOB to DBMS_SCHEDULER, DBMS_XMLQUERY to "
+         + "DBMS_XMLGEN/XMLTABLE, DBMS_XMLSAVE to DBMS_XMLSTORE, "
+         + "DBMS_OBFUSCATION_TOOLKIT to DBMS_CRYPTO)."),
 ]
 
 
@@ -638,6 +672,18 @@ def _post_acl_wildcard_host(match: re.Match, line_idx: int, view: FileView, fact
     return bool(_ACL_WILDCARD_RE.search(view.joined_cm, call_from, start + len(text)))
 
 
+_JAVA_EXTERNAL_RE = re.compile(r"(?i)\bUSING\s+(?:BFILE|BLOB|CLOB)\b")
+
+
+def _post_java_from_external(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """PLSQL-SC-002: DBMS_JAVA.LOADJAVA always keeps. CREATE JAVA keeps only when
+    the statement loads from outside the file (USING BFILE/BLOB/CLOB); inline
+    Java source is in the repo and not flagged."""
+    if match.group("loadjava"):
+        return True
+    return bool(_JAVA_EXTERNAL_RE.search(statement_text(view, line_idx, col=match.start())[1]))
+
+
 POST_CHECKS.update({
     "var_built_by_concat":   _post_var_built_by_concat,
     "htp_concat_unescaped":  _post_htp_concat_unescaped,
@@ -648,6 +694,7 @@ POST_CHECKS.update({
     "rls_disabled":          _post_rls_disabled,
     "assigned_to_out_param": _post_assigned_to_out_param,
     "acl_wildcard_host":     _post_acl_wildcard_host,
+    "java_from_external":    _post_java_from_external,
 })
 
 
