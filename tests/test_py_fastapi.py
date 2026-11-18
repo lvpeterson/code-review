@@ -430,7 +430,7 @@ def test_positive_evidence_stays_protected(tmp_path):
         "lookup": "def g(k: str = Header(None)):\n    user = db.get(k)\n    if not user:\n        raise HTTPException(status_code=401)\n",
         "lookup_inline": "def g(k: str = Header(None)):\n    if not db.get(k):\n        raise HTTPException(status_code=401)\n",
         "const_cmp": "KEY = 'abc'\ndef g(k: str = Header(None)):\n    if k != KEY:\n        raise HTTPException(status_code=401)\n",
-        "literal_in": "def g(k: str = Header(None)):\n    if k not in ('a', 'b'):\n        raise HTTPException(status_code=401)\n",
+        "literal_in": "def g(k: str = Header(None)):\n    if k not in ('f3a9c2e1b7d64a0598e2c1b3a7d9e4f0', 'a1b2c3d4e5f60718293a4b5c6d7e8f90'):\n        raise HTTPException(status_code=401)\n",
         "settings_cmp": "def g(k: str = Header(None)):\n    if k != settings.KEY:\n        raise HTTPException(status_code=401)\n",
         "digest": "import hmac\ndef g(k: str = Header('')):\n    if not hmac.compare_digest(k, settings.KEY):\n        raise HTTPException(status_code=401)\n",
         "jwt": "def g(token: str):\n    try:\n        jwt.decode(token, 'k', algorithms=['HS256'])\n"
@@ -452,3 +452,55 @@ def test_project_helper_lookup_only_counts_when_it_queries(tmp_path):
     rs, _ = _scan(tmp_path, base + "def g(k: str = Header(None)):\n    if not find_user(k):\n"
                   "        raise HTTPException(status_code=401)\napp = FastAPI()\n@app.get('/x')\ndef x(u=Depends(g)): pass\n")
     assert rs[("/x", "GET")].meta["auth_state"] == "protected"
+
+
+# -- fix round 4: literal comparisons, lookup calls, request-only denies ----------------
+
+_R4_UNKNOWN = {
+    "bearer_scheme": ("request: Request", "scheme = request.headers.get('authorization','').split(' ')[0]\n    if scheme != 'Bearer':"),
+    "split_len": ("request: Request", "parts = request.headers.get('authorization','').split()\n    if len(parts) != 2:"),
+    "len_32": ("k: str = Header(None)", "if len(k or '') != 32:"),
+    "user_agent": ("request: Request", "if request.headers.get('user-agent') != 'MyApp/1.0':"),
+    "origin_in": ("request: Request", "if request.headers.get('origin') not in ('https://a.com',):"),
+    "xrw": ("request: Request", "if request.headers.get('x-requested-with') != 'XMLHttpRequest':"),
+    "ip_allowlist": ("request: Request", "if request.client.host not in ['127.0.0.1']:"),
+    "ip_settings": ("request: Request", "if request.client.host not in settings.ALLOWED_IPS:"),
+    "forwarded_for": ("request: Request", "if request.headers.get('x-forwarded-for') != '10.0.0.1':"),
+    "regex_not_lookup": ("k: str = Header(None)", "if not re.match(r'^[a-z]+$', k or ''):"),
+    "hash_not_lookup": ("k: str = Header(None)", "if not hashlib.sha256(k.encode()).hexdigest():"),
+    "request_only_unresolved": ("request: Request", "if not is_internal(request):"),
+    "request_state_other": ("request: Request", "if not request.state.request_id:"),
+}
+
+
+def test_round4_must_be_unknown(tmp_path):
+    for name, (params, cond) in _R4_UNKNOWN.items():
+        rs, _ = _scan(tmp_path, "from fastapi import Header, Request\n" + _G % (params, cond))
+        assert rs[("/x", "GET")].meta["auth_state"] == "unknown", name
+
+
+def test_round4_request_only_helper_reading_headers_is_unknown(tmp_path):
+    src = ("from fastapi import Request\ndef is_internal(request):\n"
+           "    return request.client.host == '127.0.0.1' or request.headers.get('x-int') == '1'\n")
+    rs, _ = _scan(tmp_path, src + _G % ("request: Request", "if not is_internal(request):"))
+    assert rs[("/x", "GET")].meta["auth_state"] == "unknown"
+
+
+_R4_PROTECTED = {
+    "named_constant": "API_KEY = 'abc'\ndef g(x_api_key: str = Header(None)):\n    if x_api_key != API_KEY:\n        raise HTTPException(status_code=401)\n",
+    "secret_literal": "def g(k: str = Header(None)):\n    if k != 'f3a9c2e1b7d64a0598e2c1b3a7d9e4f0':\n        raise HTTPException(status_code=401)\n",
+    "settings": "def g(k: str = Header(None)):\n    if k != settings.API_KEY:\n        raise HTTPException(status_code=401)\n",
+    "environ": "import os\ndef g(k: str = Header(None)):\n    if k != os.environ['API_KEY']:\n        raise HTTPException(status_code=401)\n",
+    "digest": "import hmac\ndef g(k: str = Header('')):\n    if not hmac.compare_digest(k, settings.KEY):\n        raise HTTPException(status_code=401)\n",
+    "model_lookup": "def g(k: str = Header(None)):\n    if not User.objects.get(token=k):\n        raise HTTPException(status_code=401)\n",
+    "store_root": "def g(k: str = Header(None)):\n    if not cache.lookup_key(k):\n        raise HTTPException(status_code=401)\n",
+    "state_user": "def g(request: Request):\n    if not request.state.user:\n        raise HTTPException(status_code=401)\n",
+    "state_hasattr": "def g(request: Request):\n    if not hasattr(request.state, 'user'):\n        raise HTTPException(status_code=401)\n",
+}
+
+
+def test_round4_must_stay_protected(tmp_path):
+    for name, src in _R4_PROTECTED.items():
+        rs, _ = _scan(tmp_path, "from fastapi import Header, Request\n" + src + "app = FastAPI()\n"
+                      "@app.get('/x')\ndef x(u=Depends(g)): pass\n")
+        assert rs[("/x", "GET")].meta["auth_state"] == "protected", name

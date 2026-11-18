@@ -530,6 +530,36 @@ _LOOKUP_NAME = re.compile(
     r"|(?:^|_)(lookup|exists)$")
 
 
+_LOOKUP_ROOT = re.compile(
+    r"(?i)^(db|session|sess|repo|repository|cache|redis|store|client|conn|cursor|collection|table|objects"
+    r"|query|users?|accounts?|tokens?|api_?keys?|keys)$")
+_LOOKUP_METHODS = frozenset({
+    "get", "filter", "filter_by", "query", "find", "find_one", "first", "one", "one_or_none", "scalar",
+    "scalars", "exists", "fetch", "fetchone", "fetchrow", "execute", "get_or_none", "hget", "sismember"})
+
+
+def _call_root(f: ast.AST) -> str:
+    """Name at the base of a call chain (`Model.objects.get` -> `Model`, `db.query(X).filter` -> `db`);
+    `<Model>.objects` is reported as `objects`."""
+    names = []
+    while True:
+        if isinstance(f, ast.Attribute):
+            names.append(f.attr)
+            f = f.value
+        elif isinstance(f, ast.Call):
+            f = f.func
+        elif isinstance(f, ast.Subscript):
+            f = f.value
+        else:
+            break
+    if isinstance(f, ast.Name):
+        names.append(f.id)
+    names.reverse()
+    if "objects" in names[:-1]:
+        return "objects"
+    return names[0] if names else ""
+
+
 def _leaf_of(call: ast.Call) -> str:
     return (dotted_name(call.func) or "").rpartition(".")[2]
 
@@ -594,6 +624,20 @@ def _is_req_read(n: ast.AST) -> bool:
     return bool(d) and any(d == p or d.startswith(p + ".") for p in _REQ_SOURCES)
 
 
+def _request_params(fn: ast.AST) -> set:
+    """Parameters holding the request object itself (`request: Request`, `websocket`)."""
+    args = getattr(fn, "args", None)
+    if args is None:
+        return set()
+    out = set()
+    for a in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
+        ann = {n.id for n in ast.walk(a.annotation) if isinstance(n, ast.Name)} if a.annotation else set()
+        ann |= {n.attr for n in ast.walk(a.annotation) if isinstance(n, ast.Attribute)} if a.annotation else set()
+        if a.arg in ("request", "websocket") or ann & {"Request", "WebSocket", "HTTPConnection"}:
+            out.add(a.arg)
+    return out
+
+
 def _req_vars(fn: ast.AST, bound: set) -> set:
     names = set(bound)
     for _ in range(3):
@@ -625,6 +669,8 @@ def _queries(project, sym: Symbol, depth: int = 2, _seen: Optional[set] = None) 
     for n in ast.walk(sym.node):
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
             parts = (dotted_name(n.func) or "").split(".")
+            if parts[0] in ("request", "websocket") or _is_req_read(n.func.value):
+                continue  # reading the request is not querying a store
             if n.func.attr in _QUERY_ATTRS or any(p in _STORE_ROOTS for p in parts[:-1]):
                 return True
     if depth > 0:
@@ -647,7 +693,7 @@ def _lookup_call(project, sym: Symbol, n: ast.AST, reqv: set) -> bool:
     if callee is not None:
         return callee.kind in ("function", "method") and _queries(project, callee)
     if isinstance(n.func, ast.Attribute):
-        return True
+        return n.func.attr in _LOOKUP_METHODS or bool(_LOOKUP_ROOT.match(_call_root(n.func)))
     return isinstance(n.func, ast.Name) and bool(_LOOKUP_NAME.search(n.func.id))
 
 
@@ -686,10 +732,44 @@ def _secret_compare(project, module: str, test: ast.AST, safe: set) -> bool:
     return bool(auth_side) and any(_reads_nonauth(project, module, o) for o in others)
 
 
+_SECRET_NAME = re.compile(r"(?i)key|secret|token|password|passwd|api_?key")
+
+
+def _secret_literal(v) -> bool:
+    """A str/bytes literal shaped like a secret: >= 16 chars, no whitespace, '/', ':' or '.'
+    (format words, schemes, URLs, user agents and IPs are not secrets)."""
+    if isinstance(v, bytes):
+        try:
+            v = v.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    return (isinstance(v, str) and len(v) >= 16
+            and not any(c.isspace() or c in "/:." for c in v))
+
+
+def _ip_like(o: ast.AST) -> bool:
+    """request.client.host, remote_addr, X-Forwarded-For, IP literals: an IP allowlist is not auth."""
+    for n in ast.walk(o):
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            if re.fullmatch(r"[0-9a-fA-F:.]*[.:][0-9a-fA-F:./]*", n.value) and any(c.isdigit() for c in n.value):
+                return True
+            if re.search(r"(?i)forwarded-for|x-real-ip|remote[-_]addr", n.value):
+                return True
+        if isinstance(n, (ast.Name, ast.Attribute)):
+            d = (dotted_name(n) or "").lower()
+            if "remote_addr" in d or ".client" in d or d.startswith("client.") or d.endswith("client_host"):
+                return True
+    return False
+
+
+def _has_len(o: ast.AST) -> bool:
+    return any(isinstance(n, ast.Call) and _leaf_of(n) == "len" for n in ast.walk(o))
+
+
 def _nonpresence_value(project, module: str, o: ast.AST, lookups: set) -> bool:
     """The OTHER side of a comparison is something a credential can be checked against."""
     if isinstance(o, ast.Constant):
-        return not _presence_const(o)
+        return _secret_literal(o.value)
     if isinstance(o, (ast.Tuple, ast.List, ast.Set)):
         return any(_nonpresence_value(project, module, e, lookups) for e in o.elts)
     if _secret_source(project, module, o):
@@ -700,7 +780,15 @@ def _nonpresence_value(project, module: str, o: ast.AST, lookups: set) -> bool:
     sym = project.resolve(module, d) if d else None
     if sym is not None and sym.kind == "assign":
         v = getattr(sym.node, "value", None)
-        return v is not None and not _presence_const(v)
+        if v is None:
+            return False
+        if _SECRET_NAME.search(d.rpartition(".")[2]):
+            return not _presence_const(v)
+        if isinstance(v, ast.Constant):
+            return _secret_literal(v.value)
+        if isinstance(v, (ast.Tuple, ast.List, ast.Set)):
+            return _nonpresence_value(project, sym.module, v, lookups)
+        return _reads_nonauth(project, sym.module, v)
     return False
 
 
@@ -727,6 +815,8 @@ def _test_evidence(project, module: str, sym: Symbol, test: ast.AST, reqv: set, 
             if (isinstance(n, ast.Compare) and isinstance(n.ops[0], (ast.In, ast.NotIn))
                     and _refs_req(n.comparators[0], reqv)):
                 continue  # membership on the request container itself: presence
+            if any(_has_len(o) or _ip_like(o) for o in parts):
+                continue
             req = [o for o in parts if _refs_req(o, reqv)]
             other = [o for o in parts if o not in req]
             if req and any(_nonpresence_value(project, module, o, lookups) for o in other):
@@ -758,8 +848,9 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
     denyish, swallows = _tools(project, sym, prof)
     module = sym.module
     bound = _bound_params(project, module, fn, prof.plain_params)
-    reqv = _req_vars(fn, bound)
     fargs = getattr(fn, "args", None)
+    bound = bound | _request_params(fn)
+    reqv = _req_vars(fn, bound)
     params = {a.arg for a in [*fargs.posonlyargs, *fargs.args, *fargs.kwonlyargs]} if fargs else set()
     safe = frozenset(params | reqv)
     deny_nodes: list = []

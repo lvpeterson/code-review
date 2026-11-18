@@ -540,6 +540,11 @@ def _server_leaf(project, module: str, n: ast.AST, svars: set) -> bool:
         return n.id in svars
     if isinstance(n, ast.Call):
         f = n.func
+        if (isinstance(f, ast.Name) and f.id in ("hasattr", "getattr") and len(n.args) >= 2
+                and dotted_name(n.args[0]) == "request.state" and isinstance(n.args[1], ast.Constant)
+                and isinstance(n.args[1].value, str)):
+            a = n.args[1].value
+            return a in _STATE_ATTRS or "auth" in a.lower() or "login" in a.lower()
         if (isinstance(f, ast.Attribute) and f.attr == "get" and dotted_name(f.value) == "request.session"
                 and n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str)):
             return bool(_SESSION_KEY.search(n.args[0].value))
