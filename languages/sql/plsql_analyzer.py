@@ -68,8 +68,8 @@ class PlsqlAnalyzer(BaseFrameworkAnalyzer):
             if name in unterminated:
                 result.notes.append(
                     f"{rel}: an unterminated string literal or comment was found; text after it "
-                    "was treated as a literal and not scanned, unit-scoped checks ran at file "
-                    "scope and their hits are marked REVIEW")
+                    "may not have been fully scanned; unit-scoped checks ran at file "
+                    "scope and hits there are marked REVIEW")
             else:
                 result.notes.append(
                     f"{rel}: unit structure could not be parsed; "

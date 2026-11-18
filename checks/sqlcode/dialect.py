@@ -164,14 +164,28 @@ def _find_matching_end(masked_lines: list[str], start_i: int, limit: int,
     not units. Results are memoised per (start, limit) in `memo` so repeated
     nested walks stay polynomial.
 
-    Returns None if no BEGIN is found before `limit` (e.g. a package-spec-only
-    declaration with no body).
+    A PACKAGE spec (not PACKAGE BODY) closes at its first END, with no BEGIN
+    required. Returns None if no closing END (or, for other units, no BEGIN)
+    is found before `limit`.
     """
     if memo is None:
         memo = {}
     key = (start_i, limit)
     if key in memo:
         return memo[key]
+    hm = _HEADER_RE.search(masked_lines[start_i])
+    is_spec = bool(hm and re.fullmatch(r'(?i)PACKAGE', hm.group()))
+    if is_spec:
+        # A package spec has no BEGIN: it closes at its first END (bare or
+        # END <name>). Members that end in ';' are not headers, so none of
+        # their text can be mistaken for the closing END.
+        spec_end: int | None = None
+        for k in range(start_i, limit):
+            if _END_RE.search(masked_lines[k]):
+                spec_end = k
+                break
+        memo[key] = spec_end
+        return spec_end
     depth = 0
     in_body = False
     i = start_i

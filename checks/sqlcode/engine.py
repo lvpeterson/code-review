@@ -71,8 +71,8 @@ class Rule:
 
 DEGRADED_NOTE = "Unit structure could not be parsed; checked at file scope."
 UNTERMINATED_NOTE = (
-    "An unterminated string literal or comment was found; text after it was "
-    "treated as a literal and not scanned. Checked at file scope.")
+    "An unterminated string literal or comment was found; text after it may not "
+    "have been fully scanned, and hits there are marked REVIEW. Checked at file scope.")
 
 SEV_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 

@@ -96,10 +96,12 @@ finding; an Oracle-only repo never gets it.
   is checked against the whole file's comment-masked text, and any hit that
   survives is `REVIEW`. The note is "Unit structure could not be parsed;
   checked at file scope." for an unclosed unit, or "An unterminated string
-  literal or comment was found; text after it was treated as a literal and
-  not scanned. Checked at file scope." when masking ended unterminated. The
+  literal or comment was found; text after it may not have been fully
+  scanned, and hits there are marked REVIEW. Checked at file scope." when
+  masking ended unterminated. The
   file is also listed in the scan notes. Header lines that end in `;` before
-  `IS`/`AS` (forward declarations, package-spec members) are not units.
+  `IS`/`AS` (forward declarations, package-spec members) are not units. A package spec
+  (`PACKAGE`, not `PACKAGE BODY`) has no `BEGIN` and ends at its first `END`.
   Search caps: the enclosing-unit lookup reads up to 5000 lines past the hit
   and walks back up to 2500 lines for the unit header; a unit that starts
   further back or ends further on counts as not found.

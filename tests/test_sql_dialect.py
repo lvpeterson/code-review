@@ -309,3 +309,42 @@ def test_plsql_analyzer_scans_once_per_target(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "scan_files", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
     enumerate_target(tmp_path)
     assert len(calls) == 1
+
+
+def test_package_spec_without_body_is_not_degraded(tmp_path):
+    p = w(tmp_path, "spec.pks",
+          "CREATE OR REPLACE PACKAGE p AUTHID CURRENT_USER AS\n"
+          "  PROCEDURE a(x NUMBER);\n"
+          "  c_url CONSTANT VARCHAR2(100) := 'http://x';\n"
+          "  FUNCTION f RETURN VARCHAR2;\n"
+          "END p;\n/\n"
+          "BEGIN\n  v := UTL_HTTP.REQUEST(u);\nEND;\n")
+    out = engine.scan_files([p], plsql_rules.RULES, PLSQL)
+    assert out.degraded_files == []
+    net = [h for h in out.hits if h.rule.id == "PLSQL-NET-001"]
+    assert net and engine.DEGRADED_NOTE not in (net[0].block_note or "")
+
+
+def test_unterminated_note_says_text_may_not_be_fully_scanned():
+    assert engine.UNTERMINATED_NOTE == (
+        "An unterminated string literal or comment was found; text after it may not "
+        "have been fully scanned, and hits there are marked REVIEW. Checked at file scope.")
+
+
+def test_package_spec_closes_at_end_for_following_script_text(tmp_path):
+    p = w(tmp_path, "spec2.pks",
+          "CREATE OR REPLACE PACKAGE p AS\n"
+          "  FUNCTION f RETURN VARCHAR2;\n"
+          "END;\n/\n"
+          "v := UTL_HTTP.REQUEST(u);\n")
+    out = engine.scan_files([p], plsql_rules.RULES, PLSQL)
+    assert out.degraded_files == []
+
+
+def test_package_spec_never_closed_is_degraded(tmp_path):
+    p = w(tmp_path, "spec3.pks",
+          "CREATE OR REPLACE PACKAGE p AS\n"
+          "  FUNCTION f RETURN VARCHAR2;\n"
+          "v := UTL_HTTP.REQUEST(u);\n")
+    out = engine.scan_files([p], plsql_rules.RULES, PLSQL)
+    assert out.degraded_files == [str(p)]
