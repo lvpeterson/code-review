@@ -790,6 +790,12 @@ func (s *scan) register(n *ast.CallExpr, args []ast.Expr, ro *router, verb table
 	return s.emit(n, ro, methods, path, h, hname, mws, c, st)
 }
 
+// refKey identifies a middleware reference by where it was written.
+type refKey struct {
+	name, file string
+	line       int
+}
+
 // attach makes child a sub-router of parent (a Handle/Mount of a router).
 func (s *scan) attach(child, parent *router, prefix string, literal bool, wrap []mwRef) {
 	if prefix == nonLiteral {
@@ -807,10 +813,10 @@ func (s *scan) attach(child, parent *router, prefix string, literal bool, wrap [
 		child.own = false
 	}
 	var merged []mwRef
-	seen := map[mwRef2]bool{}
+	seen := map[refKey]bool{}
 	for _, list := range [][]mwRef{wrap, parent.withMW, child.mw} {
 		for _, m := range list {
-			k := mwRef2{m.Name, m.File, m.Line}
+			k := refKey{m.Name, m.File, m.Line}
 			if !seen[k] {
 				seen[k] = true
 				merged = append(merged, m)
@@ -818,12 +824,6 @@ func (s *scan) attach(child, parent *router, prefix string, literal bool, wrap [
 		}
 	}
 	child.mw = merged
-}
-
-// mwRef2 identifies a middleware reference by where it was written.
-type mwRef2 struct {
-	name, file string
-	line       int
 }
 
 // unknownPrefix: with no type information, a variable or field (not a
@@ -953,12 +953,23 @@ func (s *scan) registerUses(n *ast.CallExpr, name string, args []ast.Expr, ro *r
 	if len(args) > 0 {
 		if v, ok := s.constString(args[0], c); ok {
 			prefix, args = v, args[1:]
-		} else if ro.fw == "fiber" && len(args) >= 2 { // a lone argument is always middleware
-			if _, ok := unparen(args[0]).(*ast.CompositeLit); ok {
+		} else if ro.fw == "fiber" {
+			t := c.pkg.info.TypeOf(args[0])
+			_, lit := unparen(args[0]).(*ast.CompositeLit)
+			known := validType(t)
+			switch {
+			case len(args) == 1:
+				// A lone argument: a []string literal or a resolved string-typed
+				// value is a prefix-only Use (no middleware); anything else,
+				// including an unresolved value, is middleware.
+				if lit || (known && stringish(t)) {
+					args = nil
+				}
+			case lit:
 				args, cond = args[1:], true // Use([]string{...}, mw): several prefixes
-			} else if t := c.pkg.info.TypeOf(args[0]); validType(t) && stringish(t) {
+			case known && stringish(t):
 				args, cond = args[1:], true // a prefix known only at run time
-			} else if !validType(t) && s.unknownPrefix(args[0], c) {
+			case !known && s.unknownPrefix(args[0], c):
 				args, cond = args[1:], true // unresolved type: not a function, so a prefix
 			}
 		}

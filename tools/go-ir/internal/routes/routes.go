@@ -327,25 +327,74 @@ func (s *scan) noteLoss() {
 	}
 }
 
-// inModule: the package's files sit under the scan root and outside vendor.
+// inModule: the package belongs to an analysed module. Membership comes from
+// the package directory (Dir, else any file or error position), under the
+// scan root and outside vendor; with no directory at all (a failed listing)
+// from the import path or ID against the analysed module paths.
 func (s *scan) inModule(p *packages.Package) bool {
-	files := p.GoFiles
-	if len(files) == 0 {
-		files = p.CompiledGoFiles
-	}
-	if len(files) == 0 {
-		return false
-	}
-	rel, err := filepath.Rel(s.prog.Root, files[0])
-	if err != nil || rel == ".." || strings.HasPrefix(filepath.ToSlash(rel), "../") {
-		return false
-	}
-	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
-		if seg == "vendor" {
+	if dir := pkgDir(p); dir != "" {
+		root := s.prog.Root
+		if abs, err := filepath.Abs(root); err == nil {
+			root = abs
+		}
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+		rel, err := filepath.Rel(root, dir)
+		if err != nil {
 			return false
 		}
+		rel = filepath.ToSlash(rel)
+		if rel == ".." || strings.HasPrefix(rel, "../") {
+			return false
+		}
+		for _, seg := range strings.Split(rel, "/") {
+			if seg == "vendor" {
+				return false
+			}
+		}
+		return true
 	}
-	return true
+	path := p.PkgPath
+	if path == "" {
+		path = p.ID
+	}
+	if i := strings.Index(path, " ["); i >= 0 {
+		path = path[:i]
+	}
+	path = strings.TrimSuffix(path, ".test")
+	path = strings.TrimSuffix(path, "_test")
+	for _, m := range s.prog.Modules {
+		if m.Path != "" && (path == m.Path || strings.HasPrefix(path, m.Path+"/")) {
+			return true
+		}
+	}
+	return false
+}
+
+func pkgDir(p *packages.Package) string {
+	if p.Dir != "" {
+		return p.Dir
+	}
+	for _, list := range [][]string{p.GoFiles, p.CompiledGoFiles, p.OtherFiles, p.IgnoredFiles} {
+		if len(list) > 0 {
+			return filepath.Dir(list[0])
+		}
+	}
+	for _, e := range p.Errors {
+		pos := e.Pos
+		for k := 0; k < 2; k++ { // strip :line and :column
+			i := strings.LastIndex(pos, ":")
+			if i <= 0 || strings.Trim(pos[i+1:], "0123456789") != "" {
+				break
+			}
+			pos = pos[:i]
+		}
+		if filepath.IsAbs(pos) {
+			return filepath.Dir(pos)
+		}
+	}
+	return ""
 }
 
 func (s *scan) ctxOf(fn *funcInfo) *fnCtx {
