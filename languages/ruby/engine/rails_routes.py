@@ -339,10 +339,14 @@ class _Walker:
             self.gap(file, c.line, "namespace name")
             name = _DYNAMIC
         path = self.sval(c.kwargs["path"], env) if "path" in c.kwargs else name
-        path = _DYNAMIC if path is None else path
+        if path is None:
+            self.gap(file, c.line, "namespace path")
+            path = _DYNAMIC
         sc = self.common_opts(scope, {k: v for k, v in c.kwargs.items() if k != "module"}, env, file)
         mod = self.sval(c.kwargs["module"], env) if "module" in c.kwargs else name
-        mod = _DYNAMIC if mod is None else mod
+        if mod is None:
+            self.gap(file, c.line, "namespace module")
+            mod = _DYNAMIC
         sc = replace(sc, path_parts=sc.path_parts + (path.strip("/"),),
                      module_parts=sc.module_parts + (mod.replace("::", "/").strip("/"),),
                      shallow_base=scope.shallow_base + (path.strip("/"),),
@@ -443,8 +447,7 @@ class _Walker:
         if name is None:
             self.gap(file, c.line, "draw")
             return
-        cfg = file.rsplit("/config/", 1)[0] + "/config" if "/config/" in file else "config"
-        target = f"{cfg}/routes/{name}.rb"
+        target = f"{_cfg_dir(file)}/routes/{name}.rb"
         fir = self.project.files.get(target)
         if fir is None:
             self.project.gap(file, c.line, f"routes: draw(:{name}) file {target} not found, not evaluated")
@@ -494,9 +497,11 @@ class _Walker:
                 acts = [a for a in acts if a not in x]
         concerns: list[str] = []
         if "concerns" in kw:
-            concerns = self.names(kw["concerns"], env) or []
-            if self.names(kw["concerns"], env) is None:
+            cn = self.names(kw["concerns"], env)
+            if cn is None:
                 self.gap(file, c.line, "concerns option")
+            else:
+                concerns = cn
         param = (self.sval(kw["param"], env) if "param" in kw else None) or "id"
         opt_kw = {k: v for k, v in kw.items() if k in ("constraints", "defaults", "module", "shallow")}
         for name in names:
@@ -555,11 +560,22 @@ class _Walker:
             return ("action", None, str(e.value))
         return None
 
+    @staticmethod
+    def is_target_pair(key: str, v: Expr) -> bool:
+        """The IR does not keep whether a hash key was a string or a symbol,
+        so `get 'host' => 'c#a'` looks like the option `host:`. A target-shaped
+        value ("c#a" or redirect(...)) on any key other than `to` marks it as a
+        `"path" => target` pair. Symbol targets under an option-named string key
+        stay ambiguous and end up as a visible gap."""
+        if key == "to":
+            return False
+        return (v.kind == "str" and "#" in str(v.value)) or             (v.kind == "call" and v.name == "redirect" and v.receiver is None)
+
     def verb_call(self, c: Expr, scope: Scope, env: dict, file: str, verbs: list[str]) -> None:
         kw = dict(c.kwargs)
         paths: list[str] = []
         target_expr: Expr | None = kw.get("to")
-        rocket = [k for k in kw if k not in _OPTION_KEYS]
+        rocket = [k for k, v in kw.items() if k not in _OPTION_KEYS or self.is_target_pair(k, v)]
         for a in c.args:
             ns = self.names(a, env)
             if ns is None:
@@ -583,15 +599,12 @@ class _Walker:
         if ctx_kw:
             sc = self.common_opts(sc, ctx_kw, env, file)
         base = sc.path_parts
-        level = sc.level
         if "on" in kw:
             on = self.sval(kw["on"], env)
             if sc.res is not None and on in ("member", "collection"):
                 base = sc.res.member if on == "member" else sc.res.collection
             else:
                 self.gap(file, c.line, "on: option")
-        elif level in ("member", "collection"):
-            base = sc.path_parts
         kind, ctl_raw, act = "action", None, None
         dynamic = False
         if target_expr is not None:
@@ -628,9 +641,7 @@ class _Walker:
             vs = self.names(via, env)
             if vs is None:
                 self.gap(file, c.line, "match via")
-            elif "all" in vs:
-                verbs = ["ANY"]
-            else:
+            elif "all" not in vs:
                 verbs = [v.upper() for v in vs]
         self.verb_call(c, scope, env, file, verbs)
 
@@ -658,38 +669,90 @@ class _Walker:
         self.add(sc, "GET", sc.path_parts, self.ref(sc, ctl), act, file, c.line)
 
 
-def _is_draw(e: Expr) -> bool:
-    return (e.kind == "call" and e.name in ("draw", "append", "prepend") and e.block is not None
+def _is_routes_call(e: Expr) -> bool:
+    return (e.kind == "call" and e.name in ("draw", "append", "prepend")
             and e.receiver is not None and e.receiver.kind == "call" and e.receiver.name == "routes")
 
 
-def _find_draws(stmts: list[Stmt], out: list[Expr]) -> None:
+def _all_bodies(fir: FileIR) -> list[list[Stmt]]:
+    bodies = [fir.top] + [m.body for m in fir.top_methods]
+    for cls in fir.classes:
+        bodies.append(cls.body)
+        bodies.extend(m.body for m in cls.methods)
+    return bodies
+
+
+def _visit_calls(stmts: list[Stmt], fn, descend_into_matches: bool = True, match=None) -> None:
+    """Depth-first over statement calls, through blocks and branches."""
     for s in stmts:
-        if s.expr is not None and _is_draw(s.expr):
-            out.append(s.expr)
+        e = s.expr
+        if e is not None and e.kind == "call":
+            fn(e)
+            if e.block is not None and (descend_into_matches or match is None or not match(e)):
+                _visit_calls(e.block.body, fn, descend_into_matches, match)
         for sub in (s.then, s.orelse, s.ensure, *[r.body for r in s.rescues]):
-            _find_draws(sub, out)
+            _visit_calls(sub, fn, descend_into_matches, match)
+
+
+def _routes_calls(fir: FileIR) -> list[Expr]:
+    out: list[Expr] = []
+    for body in _all_bodies(fir):
+        _visit_calls(body, lambda e: out.append(e) if _is_routes_call(e) else None, False, _is_routes_call)
+    return out
+
+
+def _cfg_dir(file: str) -> str:
+    return file.rsplit("/config/", 1)[0] + "/config" if "/config/" in file else "config"
+
+
+def _draw_targets(fir: FileIR, file: str) -> set[str]:
+    """Files this file loads through `draw(:name)`."""
+    out: set[str] = set()
+
+    def fn(e: Expr) -> None:
+        if e.name == "draw" and e.receiver is None and e.args and e.args[0].kind in ("sym", "str"):
+            out.add(f"{_cfg_dir(file)}/routes/{e.args[0].value}.rb")
+    for body in _all_bodies(fir):
+        _visit_calls(body, fn)
+    return out
 
 
 def rails_routes(project: RubyProject) -> list[RailsRoute]:
-    """Every route of every `routes.draw` block in `config/routes.rb`
-    (the app's and in-repo engines')."""
+    """Every route of every `<X>.routes.draw` block in a .rb file under the
+    scan root's or an in-repo engine's `config/` (`config/routes.rb` always
+    counts, wherever it sits). Files loaded through `draw(:name)` are walked
+    only in their drawing scope. A routes.draw call outside any `config/`
+    directory is a gap."""
     walker = _Walker(project)
+    cfg_prefixes = [""] + [p.relative_to(project.root).as_posix() + "/" for p in sorted(project._engine_roots())]
+
+    def in_config(rel: str) -> bool:
+        return any(rel.startswith(pre + "config/") for pre in cfg_prefixes)
+    loaded: set[str] = set()
+    for rel, fir in project.files.items():
+        if in_config(rel):
+            loaded |= _draw_targets(fir, rel)
     for rel in sorted(project.files):
-        if rel != "config/routes.rb" and not rel.endswith("/config/routes.rb"):
-            continue
         fir = project.files[rel]
-        draws: list[Expr] = []
-        _find_draws(fir.top, draws)
-        for cls in fir.classes:
-            _find_draws(cls.body, draws)
+        is_routes = rel == "config/routes.rb" or rel.endswith("/config/routes.rb")
+        if not is_routes and not in_config(rel):
+            for d in _routes_calls(fir):
+                project.gap(rel, d.line, "routes: draw block outside config/ not evaluated")
+            continue
+        if not is_routes and rel in loaded:
+            continue
+        draws = _routes_calls(fir)
         if not draws:
-            if fir.partial_regions:
-                walker.check_partial(fir, rel, 1, 10**9)
-            else:
-                project.gap(rel, 1, "routes: no routes.draw block found, not evaluated")
+            if is_routes:
+                if fir.partial_regions:
+                    walker.check_partial(fir, rel, 1, 10**9)
+                else:
+                    project.gap(rel, 1, "routes: no routes.draw block found, not evaluated")
             continue
         for d in draws:
+            if d.block is None:
+                project.gap(rel, d.line, "routes: draw without a block not evaluated")
+                continue
             walker.concerns = {}
             walker.loading = [rel]
             walker.check_partial(fir, rel, d.block.line, d.block.end_line)

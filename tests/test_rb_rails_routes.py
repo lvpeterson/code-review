@@ -235,3 +235,61 @@ def test_no_draw_block_is_gap(tmp_path):
     reset_cache()
     assert rails_routes(get_project(tmp_path)) == []
     assert any("no routes.draw" in g.reason for g in get_project(tmp_path).gaps)
+
+
+def reasons(root):
+    return [g.reason for g in get_project(root).gaps]
+
+
+def test_namespace_unresolved_path_module_name_each_record_a_gap(tmp_path):
+    for body, needle in (("namespace :admin, module: nil do\n get 'x', to: 'c#x'\nend", "namespace module"),
+                         ("namespace :admin, path: nil do\n get 'x', to: 'c#x'\nend", "namespace path"),
+                         ("namespace PREFIX, path: 'a' do\n get 'x', to: 'c#x'\nend", "namespace name"),
+                         ("namespace :admin, module: PREFIX do\n get 'x', to: 'c#x'\nend", "namespace module")):
+        routes = draw(tmp_path, body)
+        assert routes, body
+        assert any(needle in r for r in reasons(tmp_path)), (body, reasons(tmp_path))
+
+
+def test_route_after_namespace_is_not_prefixed(tmp_path):
+    got = t4(draw(tmp_path, "namespace :admin do\n get 'a', to: 'c#a'\nend\nget 'b', to: 'c#b'"))
+    assert got == {("GET", "/admin/a", "admin/c", "a"), ("GET", "/b", "c", "b")}
+
+
+def test_string_rocket_key_named_like_an_option_is_a_path(tmp_path):
+    got = t4(draw(tmp_path, "get 'host' => 'c#a'\nget 'id' => 'c#b'\nget 'x', to: 'c#x', as: 'foo'"))
+    assert got == {("GET", "/host", "c", "a"), ("GET", "/id", "c", "b"), ("GET", "/x", "c", "x")}
+
+
+def test_standalone_draw_block_under_config_is_walked(tmp_path):
+    w(tmp_path, "config/routes/api.rb", "Rails.application.routes.draw do\n get 'a', to: 'c#a'\nend\n")
+    w(tmp_path, "config/routes.rb", "Rails.application.routes.draw do\n get 'r', to: 'c#r'\nend\n")
+    w(tmp_path, "config/initializers/more.rb", "Rails.application.routes.draw do\n get 'm', to: 'c#m'\nend\n")
+    reset_cache()
+    assert {r.path for r in rails_routes(get_project(tmp_path))} == {"/a", "/r", "/m"}
+
+
+def test_draw_loaded_file_is_walked_only_in_its_drawing_scope(tmp_path):
+    w(tmp_path, "config/routes/api.rb", "Rails.application.routes.draw do\n get 'a', to: 'c#a'\nend\n")
+    w(tmp_path, "config/routes.rb", "Rails.application.routes.draw do\n namespace :v1 do\n  draw(:api)\n end\nend\n")
+    reset_cache()
+    routes = rails_routes(get_project(tmp_path))
+    assert [(r.path, r.controller) for r in routes] == [("/v1/a", "v1/c")]
+
+
+def test_draw_block_outside_config_is_a_gap(tmp_path):
+    w(tmp_path, "lib/extra_routes.rb", "Rails.application.routes.draw do\n get 'a', to: 'c#a'\nend\n")
+    w(tmp_path, "app/x/y.rb", "class Y\n def self.go\n  Foo::Engine.routes.append do\n  end\n end\nend\n")
+    reset_cache()
+    assert rails_routes(get_project(tmp_path)) == []
+    gaps = [g for g in get_project(tmp_path).gaps if g.reason == "routes: draw block outside config/ not evaluated"]
+    assert {g.file for g in gaps} == {"lib/extra_routes.rb", "app/x/y.rb"}
+
+
+def test_partial_gap_is_per_draw_block(tmp_path):
+    w(tmp_path, "config/routes.rb", "Rails.application.routes.draw do\n get 'a', to: 'c#a'\nend\n"
+      "Admin::Engine.routes.draw do\n get 'b', to: 'c#b' ]\nend\n")
+    reset_cache()
+    rails_routes(get_project(tmp_path))
+    gaps = [g for g in get_project(tmp_path).gaps if g.reason == "routes: file partially parsed"]
+    assert len(gaps) == 1 and gaps[0].line == 5
