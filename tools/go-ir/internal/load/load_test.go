@@ -1,6 +1,7 @@
 package load
 
 import (
+	"errors"
 	"go/types"
 	"path/filepath"
 	"reflect"
@@ -238,5 +239,26 @@ func TestEmptyRootIsSilent(t *testing.T) {
 	}
 	if len(prog.Notes) != 0 || len(prog.Diagnostics) != 0 || len(prog.Unresolved) != 0 {
 		t.Fatalf("expected silence, got %v %v %v", prog.Notes, prog.Diagnostics, prog.Unresolved)
+	}
+}
+
+func TestStdListFailureIsConservative(t *testing.T) {
+	hermetic(t)
+	orig := stdLister
+	stdLister = func() (map[string]bool, error) { return nil, errors.New("boom") }
+	defer func() { stdLister = orig }()
+	prog, err := Load(appDir(t, "nodots"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"corp/lib"}; !reflect.DeepEqual(prog.Unresolved, want) {
+		t.Fatalf("Unresolved = %v, want %v", prog.Unresolved, want)
+	}
+	found := false
+	for _, d := range prog.Diagnostics {
+		found = found || strings.Contains(d, "std package list unavailable: boom")
+	}
+	if !found {
+		t.Fatalf("no std diagnostic: %v", prog.Diagnostics)
 	}
 }

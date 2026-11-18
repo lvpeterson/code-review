@@ -132,15 +132,22 @@ func Load(root string, skip []string) (*Program, error) {
 	pkgByKey := map[string]*packages.Package{}
 	var pkgOrder []string
 
-	std := stdPackages()
+	std, stdErr := stdLister()
+	if stdErr != nil {
+		prog.Diagnostics = append(prog.Diagnostics, fmt.Sprintf(
+			"go.mod:1: std package list unavailable: %s; non-dotted imports classified conservatively",
+			firstLine(stdErr.Error())))
+	}
 	isThirdParty := func(importPath string) bool {
 		if importPath == "C" || importPath == "unsafe" || inModules(importPath, modPaths) {
 			return false
 		}
-		if std != nil {
-			return !std[importPath]
+		if stdErr != nil {
+			// Conservative: a failing import outside the analysed modules is
+			// reported, never dropped.
+			return true
 		}
-		return looksDotted(importPath)
+		return !std[importPath]
 	}
 	failed := map[string]bool{}
 	markFailed := func(dir string, err error) {
@@ -174,8 +181,12 @@ func Load(root string, skip []string) (*Program, error) {
 		for _, p := range pkgs {
 			if p.ID == "" || packageDir(p) == "" {
 				if !strings.HasSuffix(p.ID, ".test") {
-					prog.Diagnostics = append(prog.Diagnostics,
-						fmt.Sprintf("go.mod:1: package %q dropped: no ID or directory", p.PkgPath))
+					modDir := abs
+					if p.Module != nil && p.Module.Dir != "" {
+						modDir = p.Module.Dir
+					}
+					prog.Diagnostics = append(prog.Diagnostics, fmt.Sprintf("%s:1: package %q dropped: no ID or directory",
+						joinRel(relPath(abs, modDir), "go.mod"), p.PkgPath))
 				}
 				continue
 			}
@@ -239,6 +250,7 @@ func Load(root string, skip []string) (*Program, error) {
 	}
 	sort.Strings(prog.Unresolved)
 	sort.Strings(prog.Diagnostics)
+	sort.Strings(prog.Notes)
 	return prog, nil
 }
 
@@ -256,24 +268,30 @@ func Env(workspace bool) []string {
 	return env
 }
 
-// stdPackages returns the standard library import paths of the local Go, or
-// nil when they cannot be listed.
-func stdPackages() map[string]bool {
+// stdLister lists the standard library import paths; a variable so tests can
+// force the failure path.
+var stdLister = stdPackages
+
+// stdPackages returns the standard library import paths of the local Go.
+func stdPackages() (map[string]bool, error) {
 	dir, err := os.MkdirTemp("", "go-ir-std-")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer os.RemoveAll(dir)
 	env := append(Env(false), "GOFLAGS=")
 	pkgs, err := packages.Load(&packages.Config{Mode: packages.NeedName, Dir: dir, Env: env}, "std")
-	if err != nil || len(pkgs) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if len(pkgs) == 0 {
+		return nil, fmt.Errorf("go list std returned no packages")
 	}
 	set := map[string]bool{}
 	for _, p := range pkgs {
 		set[p.PkgPath] = true
 	}
-	return set
+	return set, nil
 }
 
 func firstLine(s string) string {
@@ -500,13 +518,6 @@ func inModules(importPath string, modPaths map[string]bool) bool {
 		}
 	}
 	return false
-}
-
-// looksDotted reports whether an import path has a dotted first element; the
-// fallback when the standard library cannot be listed.
-func looksDotted(importPath string) bool {
-	first, _, _ := strings.Cut(importPath, "/")
-	return strings.Contains(first, ".")
 }
 
 // moduleOf maps an import path to its module path: the longest go.mod require
