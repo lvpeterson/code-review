@@ -343,3 +343,24 @@ def test_r2_non_literal_add_name_note_none(tmp_path):
 def test_r2_lambda_callback_is_not_a_name(tmp_path):
     a = resolve(tmp_path, "index", app=PARENT, ctrl="  before_action -> { @x = 1 }\n" + IDX)
     assert a.state == PROTECTED, a
+
+
+def _mount_info(root, routes):
+    p = setup(root, routes=routes, ctrl=None)
+    rr = [r for r in rails_routes(p) if r.kind == "mounted-app"]
+    assert rr
+    return p, resolve_rails(p, rr[0], resolve_action(p, rr[0]))
+
+
+def test_mounted_app_does_not_resolve_a_controller(tmp_path):
+    p, info = _mount_info(tmp_path, "mount Sidekiq::Web => '/sidekiq'")
+    assert info.state == UNKNOWN
+    assert not any("controller class" in r for r in info.reasons)
+    rr = [r for r in rails_routes(p) if r.kind == "mounted-app"][0]
+    resolve_rails_safe(p, rr, resolve_action(p, rr))
+    assert not any("controller class" in g.reason for g in p.gaps)
+
+
+def test_mounted_app_in_authenticate_block_is_protected(tmp_path):
+    _, info = _mount_info(tmp_path, "authenticate :user do\n  mount Sidekiq::Web => '/sidekiq'\nend")
+    assert info.state == PROTECTED
