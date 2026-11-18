@@ -112,11 +112,11 @@ and role checks guarding a deny.
 
 | Id | Severity | Trigger |
 |---|---|---|
-| RB-AUTHN-001 | high (non-GET) / medium | route with state `unprotected`, except anonymous-by-design names (login, register, token, callback ...), Devise routes, redirects and known admin mounts |
+| RB-AUTHN-001 | high (non-GET) / medium | route with state `unprotected`, except anonymous-by-design names (login, register, token, callback ...), stock Devise routes, redirects and known admin mounts; project controllers reached through `devise_for controllers:` are checked like any other controller |
 | RB-AUTHN-002 | medium, REVIEW | route with state `unknown`; also `config/routes.rb` that exists but yields no routes |
 | RB-AUTHZ-001 | medium | route with state `anonymous` (an authenticator was skipped) that is state-changing or on a sensitive path; stock Devise flows (no project controller) are not reported, but a project controller reached through `devise_for controllers:` is |
 | RB-AUTHZ-002 | medium, REVIEW | `protected` route on a sensitive controller/path or action (admin, delete, approve ...) with no authorization evidence |
-| RB-AUTHZ-003 | low | Controller that includes Pundit without `after_action :verify_authorized` (or with it skipped); controller using CanCanCan without `check_authorization` (or with `skip_authorization_check`); REVIEW when conditional, when a `skip_after_action` has a non-literal name, or the class has an opaque ancestor |
+| RB-AUTHZ-003 | low | Controller that includes Pundit without `after_action :verify_authorized` (or with it skipped by `skip_after_action` / `skip_after_filter` / `skip_callback :process_action, :after`); controller using CanCanCan without `check_authorization` (or with `skip_authorization_check`); REVIEW when conditional, when a `skip_after_action` has a non-literal name, or the class has an opaque ancestor |
 | RB-AUTHZ-004 | high / medium REVIEW | a known admin tool (Sidekiq::Web, Resque, RailsAdmin, Flipper, PgHero, Blazer ...) mounted without authentication (`unprotected`), or with authentication that could not be determined (`unknown`) |
 | RB-CSRF-001 | low to medium | no `protect_from_forgery` where the Rails version does not default it on (before 5.2), or `ActionController::API` with the forgery module; `skip_forgery_protection` / `skip_before_action :verify_authenticity_token` on a state-changing action; conditional `protect_from_forgery`; `with: :null_session` on a session-authenticated controller; a routed controller that is not a project class; a state-changing-looking action reachable by GET; a Sinatra app with sessions and no token-based protection |
 | IDOR-001 | info | shared check: a route taking an object identifier in the path or body. Ownership checks are not traced, so a properly scoped lookup is still listed |
@@ -155,6 +155,7 @@ the first Ruby result. The engine records gaps for, among others:
 - A Rack middleware is matched by its constant name only, across mounts.
 - A DSL call nested under `if` / `begin` inside a foreign block, or a
   receiver-style DSL inside a foreign block, may be dropped without a gap.
+- A `skip_after_action` nested in a block, conditional or `with_options` still makes the controller's auth `unknown` (conservative); top-level ones do not.
 - Callbacks given as `method(:name)` objects and a `private_constant` /
   `module_function` / `protected` sym are handled conservatively; a gem
   concern that is not in the repository makes the route `unknown`.

@@ -384,3 +384,20 @@ def test_load_defaults_quoted(tmp_path):
 def test_authz003_conditional_verify_is_review(tmp_path, body):
     fs = authz3(tmp_path, "gem 'pundit'\n", body, APPP)
     assert [(f.severity, f.confidence) for f in fs] == [("low", "REVIEW")]
+
+
+PUNDIT_APP = "class ApplicationController < ActionController::Base\n  include Pundit::Authorization\n  after_action :verify_authorized\nend\n"
+
+
+def test_authz003_skip_callback_after_literal(tmp_path):
+    fs = authz3(tmp_path, "gem 'pundit'\n", "  skip_callback :process_action, :after, :verify_authorized", PUNDIT_APP)
+    assert len(fs) == 1 and "skipped" in fs[0].description
+
+
+def test_authz003_skip_callback_after_non_literal_is_review(tmp_path):
+    fs = authz3(tmp_path, "gem 'pundit'\n", "  skip_callback :process_action, :after, NAME", PUNDIT_APP)
+    assert len(fs) == 1 and fs[0].confidence == "REVIEW"
+
+
+def test_authz003_skip_callback_before_is_not_an_after_skip(tmp_path):
+    assert authz3(tmp_path, "gem 'pundit'\n", "  skip_callback :process_action, :before, :verify_authorized", PUNDIT_APP) == []

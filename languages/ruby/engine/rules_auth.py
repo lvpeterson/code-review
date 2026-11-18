@@ -8,6 +8,7 @@ import re
 
 from core.fsutil import read_text_safe
 from core.models import Finding, Route
+from languages.ruby.engine.auth import is_skip_callback_after
 from languages.ruby.engine.findings import rb_finding
 from languages.ruby.engine.ir import Expr, Stmt
 from languages.ruby.engine.project import RubyProject
@@ -251,9 +252,12 @@ def _authz_coverage(project: RubyProject, routes: list[Route]) -> list[Finding]:
                         cond_verify = True
                     else:
                         verify |= names
-                elif re.match(r"^skip_after_(?:action|filter)$", c.name):
-                    skipped |= {n for n in _names(c) if n in _VERIFY}
-                    if any(a.kind not in ("sym", "str", "hash") for a in c.args):
+                elif re.match(r"^skip_after_(?:action|filter)$", c.name) or is_skip_callback_after(c):
+                    args = c.args[2:] if c.name == "skip_callback" else c.args
+                    skipped |= {a.value.lstrip(":") for a in args
+                                if a.kind in ("sym", "str") and isinstance(a.value, str)
+                                and a.value.lstrip(":") in _VERIFY}
+                    if any(a.kind not in ("sym", "str", "hash") for a in args):
                         odd_skip = True
             if odd_skip and not skipped:
                 conf = "REVIEW"

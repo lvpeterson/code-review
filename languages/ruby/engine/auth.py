@@ -135,19 +135,20 @@ def _stmt_file(project: RubyProject, owner: str, s: Stmt) -> str:
     return info.defs[0].file if info.defs else ""
 
 
-def _is_skip_callback_after(e: Expr) -> bool:
+def is_skip_callback_after(e: Expr) -> bool:
     """skip_callback :process_action, :after, :name"""
     if e.name != "skip_callback" or e.receiver is not None and e.receiver.kind != "self":
         return False
     pos = [a for a in e.args if a.kind != "hash"]
-    return len(pos) >= 2 and (_sym(pos[0]) or "").lstrip(":") == "process_action"         and (_sym(pos[1]) or "").lstrip(":") == "after"
+    return (len(pos) >= 2 and (_sym(pos[0]) or "").lstrip(":") == "process_action"
+            and (_sym(pos[1]) or "").lstrip(":") == "after")
 
 
 def _parse(e: Expr, file: str) -> _Ev | None:
     m = _ADD_RE.match(e.name)
     skip = _SKIP_RE.match(e.name)
     after = _AFTER_RE.match(e.name)
-    skip_after = bool(_SKIP_AFTER_RE.match(e.name)) or _is_skip_callback_after(e)
+    skip_after = bool(_SKIP_AFTER_RE.match(e.name)) or is_skip_callback_after(e)
     if not (m or skip or after or skip_after or e.name in _AUTHZ_MACROS or e.name == "skip_authorization_check"):
         return None
     kw = dict(e.kwargs)
