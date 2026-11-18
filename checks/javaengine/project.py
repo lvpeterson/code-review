@@ -58,6 +58,16 @@ class ProjectModel:
     def module_of(self, rel: str) -> Module:
         return _owner(self._by_depth, rel)
 
+    @property
+    def index(self):
+        """Name-resolution index over all files, built on first use."""
+        idx = self.cache.get("index")
+        if idx is None:
+            from checks.javaengine.names import Index
+
+            idx = self.cache["index"] = Index(self.files)
+        return idx
+
     def has_dependency(self, artifact_substring: str) -> bool:
         return any(artifact_substring in dep[1]
                    for m in self.modules for dep in m.dependencies)
