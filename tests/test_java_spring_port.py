@@ -12,7 +12,8 @@ Changed expectations (old test -> new behaviour, and why):
   method is now a `@Bean` returning SecurityFilterChain in a `@Configuration` class (the model only
   recognises chains declared as beans) and keeps the `HttpSecurity http` parameter.
 - Role, first match wins (`:669`): the route is `protected` and emits no JAVA-AUTHZ-001 (the old
-  analyzer emitted a `low` finding for a route that is in fact protected).
+  analyzer emitted a `low` finding for a route that is in fact protected); the port also checks
+  ordering (broad permitAll before narrow hasRole -> public; narrow first -> protected).
 - @DenyAll (`:982`): counts as protection only when JSR-250 method security is enabled
   (`@EnableMethodSecurity(jsr250Enabled = true)`); without it JAVA-AUTHZ-001 is present, because an
   unenforced annotation must not read as protected.
@@ -209,10 +210,22 @@ def test_matcher_verdict_resolves_permitall_and_downgrades_severity(tmp_path):
     assert finding.severity == "info"
 
 
+def _ordered_sec(first: tuple[str, str], second: tuple[str, str]) -> str:
+    return (_SEC % (first[0], first[1])).replace(
+        "            .anyRequest()",
+        f'            .requestMatchers("{second[0]}").{second[1]}\n            .anyRequest()')
+
+
 def test_matcher_verdict_role_requirement_first_match_wins(tmp_path):
+    # Spring evaluates matchers in order: a broad permitAll listed before a narrower role matcher
+    # wins; reversed, the narrow hasRole rule wins for its own path.
     _write(tmp_path, "OrderController.java", _controller(
-        '    @GetMapping("/{id}")\n    public Order get(@PathVariable Long id) { return null; }\n'))
-    _write(tmp_path, "SecurityConfig.java", _SEC % ("/api/orders/**", 'hasRole("ADMIN")'))
+        '    @GetMapping("/1")\n    public Order one() { return null; }\n'))
+    _write(tmp_path, "SecurityConfig.java",
+           _ordered_sec(("/api/orders/**", "permitAll()"), ("/api/orders/1", 'hasRole("ADMIN")')))
+    assert _analyzer(tmp_path).analyze().routes[0].meta["auth"]["state"] == "public"
+    _write(tmp_path, "SecurityConfig.java",
+           _ordered_sec(("/api/orders/1", 'hasRole("ADMIN")'), ("/api/orders/**", "permitAll()")))
     result = _analyzer(tmp_path).analyze()
     assert result.routes[0].meta["auth"]["state"] == "protected"
     assert "JAVA-AUTHZ-001" not in _ids(result)

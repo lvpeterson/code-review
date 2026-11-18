@@ -341,3 +341,52 @@ def test_line_fallback_same_line_overloads_are_unpinned(tmp_path):
     route.meta.pop("handler", None)
     found = auth._locate(m, route)
     assert found is not None and found[2] is None
+
+
+_CTRL_CTX = ('package com.x; @RestController class C {\n'
+             '  @GetMapping("/api/admin/x") public String admin() { return ""; }\n'
+             '  @GetMapping("/api/open/x") public String open() { return ""; }\n}\n')
+_CFG_CTX = '''package com.x;
+@Configuration class Sec {
+  @Bean SecurityFilterChain c(HttpSecurity http) throws Exception {
+    http.authorizeHttpRequests(a -> a.requestMatchers("/api/admin/**").hasRole("ADMIN")
+        .requestMatchers("/api/open/**").permitAll().anyRequest().permitAll());
+    return http.build();
+  }
+}
+'''
+
+
+def test_context_path_is_excluded_from_matcher_paths(tmp_path):
+    rs, _ = _run(tmp_path, {
+        "src/main/resources/application.properties": "server.servlet.context-path=/shop\n",
+        "src/main/java/com/x/C.java": _CTRL_CTX, "src/main/java/com/x/Sec.java": _CFG_CTX})
+    assert rs["admin"].path == "/shop/api/admin/x"
+    assert rs["admin"].meta["security_path"] == "/api/admin/x"
+    assert rs["admin"].meta["auth"]["state"] == "protected"
+    assert rs["open"].meta["auth"]["state"] == "public"
+
+
+def test_servlet_path_stays_in_matcher_paths(tmp_path):
+    rs, _ = _run(tmp_path, {
+        "src/main/resources/application.properties":
+            "server.servlet.context-path=/shop\nspring.mvc.servlet.path=/v1\n",
+        "src/main/java/com/x/C.java": _CTRL_CTX.replace("/api/", "/"),
+        "src/main/java/com/x/Sec.java": _CFG_CTX.replace("/api/", "/v1/")})
+    assert rs["admin"].path == "/shop/v1/admin/x"
+    assert rs["admin"].meta["security_path"] == "/v1/admin/x"
+    assert rs["admin"].meta["auth"]["state"] == "protected"
+
+
+def test_webflux_base_path_is_excluded_from_matcher_paths(tmp_path):
+    files = {
+        "pom.xml": "<project><dependencies><dependency><artifactId>spring-boot-starter-webflux</artifactId></dependency></dependencies></project>",
+        "src/main/resources/application.properties": "spring.webflux.base-path=/svc\n",
+        "src/main/java/com/x/C.java": _CTRL_CTX.replace("String ", "Mono<String> "),
+        "src/main/java/com/x/Sec.java": _CFG_CTX.replace("SecurityFilterChain c(HttpSecurity http)", "SecurityWebFilterChain c(ServerHttpSecurity http)")
+        .replace("authorizeHttpRequests", "authorizeExchange").replace("requestMatchers", "pathMatchers")}
+    rs, _ = _run(tmp_path, files)
+    assert rs["admin"].path == "/svc/api/admin/x"
+    assert rs["admin"].meta["security_path"] == "/api/admin/x"
+    assert rs["admin"].meta["auth"]["state"] == "protected"
+    assert rs["open"].meta["auth"]["state"] == "public"

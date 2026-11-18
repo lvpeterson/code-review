@@ -13,8 +13,8 @@ public class SecurityConfig {
   @Bean
   @Order(1)
   SecurityFilterChain apiChain(HttpSecurity http) throws Exception {
-    http.securityMatcher("/**/api/**")
-        .authorizeHttpRequests(a -> a.requestMatchers("/**/public/**").permitAll().anyRequest().authenticated());
+    http.securityMatcher("/api/**")
+        .authorizeHttpRequests(a -> a.requestMatchers("/api/public/**").permitAll().anyRequest().authenticated());
     return http.build();
   }
 

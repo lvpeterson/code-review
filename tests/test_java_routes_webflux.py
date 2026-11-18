@@ -309,3 +309,11 @@ class R {
 ''')})
     assert [r.path for r in rs] == ["<unresolved>"]
     assert rs[0].meta["handler"] == (None, "routes", None)
+
+
+def test_functional_routes_record_security_path_without_base_path(tmp_path):
+    rs = _routes(tmp_path, {
+        "src/main/resources/application.properties": "spring.webflux.base-path=/svc\n",
+        "src/main/java/com/x/Router.java": SRC})
+    got = {(r.path, r.meta["security_path"]) for r in rs}
+    assert ("/svc/users/{id}", "/users/{id}") in got

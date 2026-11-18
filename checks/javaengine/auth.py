@@ -312,7 +312,7 @@ def _url_one(model, sec, path: str, method: str, reactive: bool) -> AuthVerdict:
 def _url_verdict(model, sec, route) -> AuthVerdict:
     reactive = route.meta.get("kind") == "webflux"
     verbs = list(route.methods) or _FALLBACK_METHODS
-    got = [_url_one(model, sec, route.path, v, reactive) for v in verbs]
+    got = [_url_one(model, sec, route.meta.get("security_path", route.path), v, reactive) for v in verbs]
     worst = min(got, key=lambda v: _RANK[v.state])  # the least protected method decides
     return AuthVerdict(worst.state, worst.source, worst.reason, any(v.ignored for v in got))
 

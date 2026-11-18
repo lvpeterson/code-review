@@ -147,18 +147,23 @@ class _Discovery:
         mvc = {"spring-webmvc", "spring-boot-starter-web"} & arts
         return "webflux" if flux and not mvc else "spring"
 
-    def _prefix(self, rel: str, kind: str) -> list[str]:
+    def _prefix_parts(self, rel: str, kind: str) -> tuple[list[str], list[str]]:
+        """(context path / WebFlux base path, rest). Spring Security matches on the rest only."""
         config = self.model.config_for(rel)
         key = "spring.webflux.base-path" if kind == "webflux" else "server.servlet.context-path"
-        out = []
+        ctx, rest = [], []
         cv = config.get(key)
         if cv is not None:
-            out.append(cv.value)
+            ctx.append(cv.value)
         if kind != "webflux":  # the servlet path only exists under MVC
             cv = config.get("spring.mvc.servlet.path")
             if cv is not None:
-                out.append(cv.value)
-        return out
+                rest.append(cv.value)
+        return ctx, rest
+
+    def _prefix(self, rel: str, kind: str) -> list[str]:
+        ctx, rest = self._prefix_parts(rel, kind)
+        return ctx + rest
 
     @staticmethod
     def _has_placeholder(values) -> bool:
@@ -329,13 +334,16 @@ class _Discovery:
             m = h.method
             mpaths = self._paths(h.mapping, h.map_owner, h.map_method)
             unresolved = class_paths is None or mpaths is None
+            sec_paths: dict[str, str] = {}
             if unresolved:
                 paths = [_UNRESOLVED]
             else:
-                prefix = self._prefix(f.path, self._kind(f.path))
-                unresolved = self._has_placeholder(prefix + class_paths + mpaths)
+                ctx, rest = self._prefix_parts(f.path, self._kind(f.path))
+                unresolved = self._has_placeholder(ctx + rest + class_paths + mpaths)
                 paths = list(dict.fromkeys(
-                    join_path_segments(*prefix, cp, mp) for cp in class_paths for mp in mpaths))
+                    join_path_segments(*ctx, *rest, cp, mp) for cp in class_paths for mp in mpaths))
+                sec_paths = {join_path_segments(*ctx, *rest, cp, mp): join_path_segments(*rest, cp, mp)
+                             for cp in class_paths for mp in mpaths}
             verbs, verbs_unresolved = self._verbs(h, class_ann)
             mpairs = [(a, hf) for a in m.annotations]
             if h.inherited is not None:
@@ -380,6 +388,8 @@ class _Discovery:
                           "partial": bool(partial), "produces": list(produces),
                           "consumes": list(consumes)},
                 )
+                if p in sec_paths:
+                    route.meta["security_path"] = sec_paths[p]
                 if unresolved:
                     route.meta["path_unresolved"] = True
                 if verbs_unresolved:
@@ -497,10 +507,12 @@ class _Discovery:
             seg = entity[0].lower() + entity[1:] + "s"
         else:
             seg = None
-        prefix = self._prefix(f.path, "spring")
+        ctx, rest = self._prefix_parts(f.path, "spring")
+        prefix = ctx + rest
         base = self.model.config_for(f.path).get("spring.data.rest.base-path")
         if base is not None:
             prefix.append(base.value)
+            rest = rest + [base.value]
         access = next((a for a in _ACCESS if a in names), None)
         auth = sorted(names & _AUTH)
         unresolved = seg is None or self._has_placeholder(prefix)
@@ -514,6 +526,8 @@ class _Discovery:
                 meta={"kind": "springdata", "api_surface": True,
                       "handler": (t.qualified, t.name, 0),
                       "partial": self._header_partial(t), "produces": [], "consumes": []})
+            if seg is not None:
+                route.meta["security_path"] = join_path_segments(*rest, seg + suffix)
             if unresolved:
                 route.meta["path_unresolved"] = True
             out.append(route)
@@ -828,18 +842,22 @@ class _Functional:
         for a in alts:
             for pverb, p in preds:
                 v = verb or pverb
+                sec_path = None
                 if p is None or None in a:
                     path, unresolved = _UNRESOLVED, True
                 else:
                     segs = [*self.cfg_prefix, *a, p]
                     unresolved = self.helper._has_placeholder(segs)
                     path = join_path_segments(*segs)
+                    sec_path = join_path_segments(*segs[len(self.cfg_prefix):])
                 route = Route(
                     path=path, methods=[v] if v else list(_HTTP), handler_name=name,
                     file=file, line=line, raw_snippet=f"{v or 'route'}(...) {name}",
                     source_start_line=start, source_end_line=end,
                     meta={"kind": "webflux", "api_surface": True, "handler": meta_handler,
                           "partial": bool(partial), "produces": [], "consumes": []})
+                if sec_path is not None:
+                    route.meta["security_path"] = sec_path
                 if unresolved:
                     route.meta["path_unresolved"] = True
                 self.cur.append(route)
