@@ -59,11 +59,15 @@ def _route_findings(route, v) -> list:
 
 
 def _method_security_findings(model, sec) -> list:
-    ms = sec.method_security
-    enabled = {"pre_post": ms.pre_post, "secured": ms.secured, "jsr250": ms.jsr250}
-    first: dict[str, tuple[str, int]] = {}
-    seen: dict[str, list[str]] = {}
+    # Enabling is per module (a module sees its own @Enable* and its dependencies'), so
+    # the first use and the annotation names are tracked per (module, flag).
+    first: dict[tuple[str, str], tuple[str, int]] = {}
+    seen: dict[tuple[str, str], list[str]] = {}
+    scopes: dict[str, object] = {}
     for f in model.files:
+        mod = model.module_of(f.path).dir
+        ms = scopes[mod] = security_spring.scoped(model, sec, f.path).method_security
+        enabled = {"pre_post": ms.pre_post, "secured": ms.secured, "jsr250": ms.jsr250}
         for t in iter_types(f):
             if t.kind == "annotation":
                 continue  # a meta-annotation declaration counts where it is used
@@ -75,27 +79,29 @@ def _method_security_findings(model, sec) -> list:
                 for flag, anns, _ in _GROUPS:
                     for name in anns:
                         if name in names and not enabled[flag]:
-                            first.setdefault(flag, (f.path, a.line))
-                            if name not in seen.setdefault(flag, []):
-                                seen[flag].append(name)
+                            first.setdefault((mod, flag), (f.path, a.line))
+                            if name not in seen.setdefault((mod, flag), []):
+                                seen[(mod, flag)].append(name)
     out = []
-    for flag, anns, enable in _GROUPS:
-        if flag not in first:
-            continue
-        file, line = first[flag]
-        listed = ", ".join(f"@{n}" for n in seen[flag])
-        if flag in ms.unresolved_flags:  # the flag could not be read: possibly not enforced
+    for mod in dict.fromkeys(m for m, _ in first):
+        ms = scopes[mod]
+        for flag, anns, enable in _GROUPS:
+            if (mod, flag) not in first:
+                continue
+            file, line = first[(mod, flag)]
+            listed = ", ".join(f"@{n}" for n in seen[(mod, flag)])
+            if flag in ms.unresolved_flags:  # the flag could not be read: possibly not enforced
+                out.append(java_finding(
+                    "JAVA-AUTHZ-003", "high", "Method security annotation may not be enabled",
+                    f"{listed} is used but its enabling flag could not be read, so the annotation "
+                    f"may be silently not enforced. Verify {enable}.",
+                    file, line, confidence="REVIEW"))
+                continue
             out.append(java_finding(
-                "JAVA-AUTHZ-003", "high", "Method security annotation may not be enabled",
-                f"{listed} is used but its enabling flag could not be read, so the annotation may "
-                f"be silently not enforced. Verify {enable}.",
-                file, line, confidence="REVIEW"))
-            continue
-        out.append(java_finding(
-            "JAVA-AUTHZ-003", "high", "Method security annotation is not enabled",
-            f"{listed} is used but its enabling flag is off, so the annotation is silently not "
-            f"enforced. Add {enable}.",
-            file, line))
+                "JAVA-AUTHZ-003", "high", "Method security annotation is not enabled",
+                f"{listed} is used but its enabling flag is off, so the annotation is silently not "
+                f"enforced. Add {enable}.",
+                file, line))
     return out
 
 

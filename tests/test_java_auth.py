@@ -402,3 +402,105 @@ def test_constant_outside_the_repository_is_unknown_not_protected(tmp_path):
     assert rs["a"].meta["auth"]["state"] == "unknown"
     assert rs["b"].meta["auth"]["state"] == "unknown"
     assert all(f.confidence == "REVIEW" for f in fs if f.check_id == "JAVA-AUTHZ-001")
+
+
+_STARTER_POM = ("<project><dependencies><dependency><groupId>org.springframework.boot</groupId>"
+                "<artifactId>spring-boot-starter-security</artifactId></dependency></dependencies>"
+                "</project>")
+_HIDDEN = "may hide security configuration"
+_CTRL_ONE = ('package com.x; @RestController class C {\n'
+             '  @GetMapping("/admin") public String admin() { return ""; }\n}\n')
+
+
+def test_unparseable_security_file_makes_routes_unknown(tmp_path):
+    sec_src = ("}}}} not java {{{{ @Bean SecurityFilterChain c(HttpSecurity http) { "
+               "http.authorizeHttpRequests(a -> a.anyRequest().permitAll()); }")
+    rs, fs = _run(tmp_path, {"pom.xml": _STARTER_POM, "src/main/java/com/x/C.java": _CTRL_ONE,
+                             "src/main/java/com/x/Sec.java": sec_src})
+    a = rs["admin"].meta["auth"]
+    assert a["state"] == "unknown" and _HIDDEN in a["reason"] and "Sec.java" in a["reason"]
+    assert any(f.check_id == "JAVA-AUTHZ-001" and f.confidence == "REVIEW" for f in fs)
+
+
+def test_chain_swallowed_by_an_error_region_makes_routes_unknown(tmp_path):
+    sec_src = ('package com.x; @Configuration class Sec {\n'
+               '  void broken() { int q = ((( ; }\n'
+               '  @Bean SecurityFilterChain c(HttpSecurity http) throws Exception {\n'
+               '    http.authorizeHttpRequests(a -> a.anyRequest().permitAll());\n'
+               '    return http.build();\n  }\n}\n')
+    rs, _ = _run(tmp_path, {"pom.xml": _STARTER_POM, "src/main/java/com/x/C.java": _CTRL_ONE,
+                            "src/main/java/com/x/Sec.java": sec_src})
+    a = rs["admin"].meta["auth"]
+    assert a["state"] == "unknown" and _HIDDEN in a["reason"]
+
+
+def test_syntax_error_in_unrelated_file_does_not_hide_anything(tmp_path):
+    other = 'package com.x; class Util { void broken() { int q = ((( ; } }\n'
+    rs, _ = _run(tmp_path, {"pom.xml": _STARTER_POM, "src/main/java/com/x/C.java": _CTRL_ONE,
+                            "src/main/java/com/x/Util.java": other})
+    assert rs["admin"].meta["auth"]["state"] == "protected"
+
+
+_APP_POM = ("<project><artifactId>{name}</artifactId><dependencies>{deps}</dependencies></project>")
+_DEP = "<dependency><groupId>org.springframework.boot</groupId><artifactId>{}</artifactId></dependency>"
+_CHAIN = ('package com.x; @Configuration @EnableMethodSecurity class Sec {\n'
+          '  @Bean SecurityFilterChain c(HttpSecurity http) throws Exception {\n'
+          '    http.authorizeHttpRequests(a -> a.requestMatchers("/admin").authenticated()'
+          '.anyRequest().permitAll());\n    return http.build();\n  }\n}\n')
+
+
+def _run_all(tmp_path, files):
+    write_tree(tmp_path, files)
+    m = fresh_model(tmp_path)
+    routes = routes_spring.discover(m)
+    rules_auth.check(m, routes)
+    return {(r.file.split("/")[0], r.handler_name): r for r in routes}
+
+
+def test_security_of_one_app_does_not_cover_an_independent_app(tmp_path):
+    ctl = ('package com.y; @RestController class C2 {\n'
+           '  @GetMapping("/admin") public String admin() { return ""; }\n'
+           '  @PreAuthorize("hasRole(\'A\')") @GetMapping("/p") public String p() { return ""; }\n}\n')
+    files = {
+        "app1/pom.xml": _APP_POM.format(name="app1", deps=_DEP.format("spring-boot-starter-security")),
+        "app1/src/main/java/com/x/Sec.java": _CHAIN,
+        "app1/src/main/java/com/x/C.java": _CTRL_ONE,
+        "app2/pom.xml": _APP_POM.format(name="app2", deps=_DEP.format("spring-boot-starter-web")),
+        "app2/src/main/java/com/y/C2.java": ctl,
+    }
+    write_tree(tmp_path, files)
+    m = fresh_model(tmp_path)
+    routes = routes_spring.discover(m)
+    fs = rules_auth.check(m, routes)
+    by = {(r.file.split("/")[0], r.handler_name): r for r in routes}
+    assert by[("app1", "admin")].meta["auth"]["state"] == "protected"
+    assert by[("app2", "admin")].meta["auth"]["state"] == "unprotected"
+    authz3 = [f for f in fs if f.check_id == "JAVA-AUTHZ-003"]
+    assert [f.file for f in authz3] == ["app2/src/main/java/com/y/C2.java"]
+
+
+def test_chain_in_a_dependency_module_applies_to_the_app(tmp_path):
+    files = {
+        "pom.xml": "<project><modules><module>lib</module><module>app</module></modules></project>",
+        "lib/pom.xml": _APP_POM.format(name="sec-lib", deps=_DEP.format("spring-boot-starter-security")),
+        "lib/src/main/java/com/x/Sec.java": _CHAIN,
+        "app/pom.xml": _APP_POM.format(name="app", deps=_DEP.format("sec-lib")),
+        "app/src/main/java/com/x/C.java": _CTRL_ONE,
+        "other/pom.xml": _APP_POM.format(name="other", deps=_DEP.format("spring-boot-starter-web")),
+        "other/src/main/java/com/x/C3.java": _CTRL_ONE.replace("class C ", "class C3 "),
+    }
+    by = _run_all(tmp_path, files)
+    assert by[("app", "admin")].meta["auth"]["state"] == "protected"
+    assert by[("other", "admin")].meta["auth"]["state"] == "unprotected"
+
+
+def test_gradle_project_dependency_brings_in_the_chain(tmp_path):
+    files = {
+        "settings.gradle": "include 'lib', 'app'\n",
+        "lib/build.gradle": "dependencies { implementation 'org.springframework.boot:spring-boot-starter-security:3.2.0' }\n",
+        "lib/src/main/java/com/x/Sec.java": _CHAIN,
+        "app/build.gradle": "dependencies { implementation project(':lib') }\n",
+        "app/src/main/java/com/x/C.java": _CTRL_ONE,
+    }
+    rs, _ = _run(tmp_path, files)
+    assert rs["admin"].meta["auth"]["state"] == "protected"

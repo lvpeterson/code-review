@@ -192,3 +192,17 @@ def test_pom_dependency_without_group_id_is_kept(tmp_path):
                                      "</dependency></dependencies></project>"})
     m = fresh_model(tmp_path)
     assert m.has_artifact("spring-webflux") and ("", "spring-webflux", None) in m.modules[0].dependencies
+
+
+def test_module_artifact_ids_and_gradle_project_deps(tmp_path):
+    from javaengine_util import write_tree, fresh_model
+    write_tree(tmp_path, {
+        "pom.xml": "<project><modules><module>core</module></modules></project>",
+        "core/pom.xml": "<project><parent><artifactId>root</artifactId></parent>"
+                        "<artifactId>core-lib</artifactId></project>",
+        "settings.gradle": "include 'svc'\n",
+        "svc/build.gradle": "dependencies { implementation project(':libs:util') }\n",
+    })
+    mods = {m.dir: m for m in fresh_model(tmp_path).modules}
+    assert mods["core"].artifact_id == "core-lib"
+    assert mods["svc"].artifact_id == "svc" and mods["svc"].project_deps == ["libs/util"]

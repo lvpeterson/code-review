@@ -279,6 +279,9 @@ def _url_one(model, sec, path: str, method: str, reactive: bool) -> AuthVerdict:
         where = "anyRequest" if rule.patterns is None else ", ".join(rule.patterns)
         return AuthVerdict("unprotected", f"WebSecurity ignoring ({rule.file}:{rule.line}): {where}",
                            "", True)
+    if sec.hidden_config:
+        # A syntax error may have swallowed a chain or ignoring rule: nothing can be decided.
+        return AuthVerdict("unknown", "", sec.hidden_config)
     if amb:
         bad = [r for r in sec.ignoring if not r.resolved]
         why = "; ".join(f"unresolved ignoring rule ({r.file}:{r.line})"
@@ -325,6 +328,7 @@ def _undecided(u: AuthVerdict) -> str:
 
 
 def resolve(model, sec, route) -> AuthVerdict:
+    sec = security_spring.scoped(model, sec, route.file)  # the route's module (and its deps)
     mstate, msource, mreason = _method_verdict(model, sec, route)
     unresolved_path = bool(route.meta.get("path_unresolved")) or route.path == "<unresolved>"
     if mstate == "protected":

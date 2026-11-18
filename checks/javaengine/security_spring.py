@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+from core.fsutil import read_text_safe
+
 from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types
 
 UNRESOLVED_PATH = "<unresolved>"
@@ -34,6 +36,13 @@ _BASIC_AUTH_ORDER = 2 ** 31 - 1 - 5
 _ADAPTER_DEFAULT_ORDER = 100
 _NO, _MAYBE, _YES = 0, 1, 2
 
+# Names that mark a file as security configuration; a file with syntax errors that mentions
+# one may have had that configuration swallowed by the error region.
+_SECURITY_TOKENS = re.compile(
+    r"\b(?:SecurityFilterChain|SecurityWebFilterChain|HttpSecurity|ServerHttpSecurity|"
+    r"WebSecurity|WebSecurityCustomizer|EnableMethodSecurity|EnableGlobalMethodSecurity|"
+    r"EnableReactiveMethodSecurity|EnableWebSecurity|WebSecurityConfigurerAdapter)\b")
+
 
 @dataclass
 class MatchRule:
@@ -48,6 +57,7 @@ class MatchRule:
     regex: bool = False
     resolved: bool = True
     reason: str = ""
+    module: str = ""  # dir of the module whose source declares the rule
 
 
 @dataclass
@@ -65,6 +75,7 @@ class Chain:
     matchers_resolved: bool = True   # False: `matchers` is incomplete, any request might match
     matchers_regex: bool = False     # `matchers` are regular expressions
     order_unknown: bool = False      # @Order present but not resolvable
+    module: str = ""                 # dir of the module whose source declares the chain
 
 
 @dataclass
@@ -80,12 +91,28 @@ class MethodSecurity:
 
 
 @dataclass
+class ModuleSignals:
+    """Per-module security signals; `SecurityModel.starter` and friends are their union."""
+    starter: bool
+    external_config: str | None
+    method_security: MethodSecurity
+    hidden_config: str | None = None  # syntax errors may have hidden security configuration
+
+
+@dataclass
 class SecurityModel:
     chains: list[Chain]
     ignoring: list[MatchRule]
     starter: bool
     external_config: str | None
     method_security: MethodSecurity
+    # Additions with defaults: signals per module dir (empty on a scoped view),
+    # `hidden_config` (a syntax error may hide configuration; every route is undecidable),
+    # and the cache of scoped views.
+    modules: dict[str, ModuleSignals] = field(default_factory=dict)
+    hidden_config: str | None = None
+    scoped_view: bool = False
+    _views: dict = field(default_factory=dict, repr=False)
 
 
 def build(model) -> SecurityModel:
@@ -93,6 +120,64 @@ def build(model) -> SecurityModel:
     if cached is None:
         cached = model.cache["security"] = _Builder(model).run()
     return cached
+
+
+# -- module scoping ------------------------------------------------------------
+
+def _ancestors(model, mod) -> list:
+    """Modules whose directory contains `mod`'s (a parent build file's dependencies are
+    inherited by its children)."""
+    return [m for m in model.modules
+            if m is not mod and (m.dir == "" or mod.dir.startswith(m.dir + "/"))]
+
+
+def visible_dirs(model, module_dir: str) -> list[str]:
+    """Module dirs whose security configuration applies to code in `module_dir`: the module
+    itself, the modules it depends on (transitively, matched by artifact id or Gradle
+    project path), and the root module when the module has no build file of its own."""
+    by_dir = {m.dir: m for m in model.modules}
+    start = by_dir.get(module_dir)
+    if start is None:
+        return [m.dir for m in model.modules]
+    seen = [start.dir]
+    if start.build_file is None and start.dir != "" and "" in by_dir:
+        seen.append("")
+    todo = list(seen)
+    while todo:
+        mod = by_dir[todo.pop()]
+        wanted = {dep[1] for dep in mod.dependencies}
+        for other in model.modules:
+            if other.dir in seen:
+                continue
+            by_artifact = bool(other.artifact_id) and other.artifact_id in wanted
+            by_project = any(p == other.dir or p.rsplit("/", 1)[-1] == other.artifact_id
+                             for p in mod.project_deps)
+            if by_artifact or by_project:
+                seen.append(other.dir)
+                todo.append(other.dir)
+    return seen
+
+
+def scoped(model, sec: SecurityModel, rel: str) -> SecurityModel:
+    """The part of `sec` that applies to a source file at `rel`, by its module."""
+    if sec.scoped_view or not sec.modules:
+        return sec
+    module_dir = model.module_of(rel).dir
+    view = sec._views.get(module_dir)
+    if view is None:
+        visible = visible_dirs(model, module_dir)
+        sigs = [sec.modules[d] for d in visible if d in sec.modules]
+        ms = _merge_method_security([s.method_security for s in sigs])
+        externals = [s.external_config for s in sigs if s.external_config]
+        hidden = [s.hidden_config for s in sigs if s.hidden_config]
+        view = SecurityModel(
+            [c for c in sec.chains if c.module in visible],
+            [r for r in sec.ignoring if r.module in visible],
+            any(s.starter for s in sigs),
+            "; ".join(dict.fromkeys(p for e in externals for p in e.split("; "))) or None,
+            ms, {}, "; ".join(dict.fromkeys(hidden)) or None, True)
+        sec._views[module_dir] = view
+    return view
 
 
 # -- Ant / regex matching ----------------------------------------------------
@@ -164,7 +249,9 @@ def _ant(pattern: str, path: str) -> int:
 
     result = go(0, 0)
     open_ended = bool(pat) and (pat[-1] == "**" or pat[-1].startswith("{*"))
-    if result == _YES and not open_ended and (len(pattern) > 1 and pattern.endswith("/")) !=             (len(path) > 1 and path.endswith("/")):
+    slash_pattern = len(pattern) > 1 and pattern.endswith("/")
+    slash_path = len(path) > 1 and path.endswith("/")
+    if result == _YES and not open_ended and slash_pattern != slash_path:
         # Spring does not treat `/a` and `/a/` as the same path: whether the matcher applies
         # depends on the matcher type and mapping options, so it is not decided here.
         return _MAYBE
@@ -810,14 +897,55 @@ class _Builder:
         chains: list[Chain] = []
         ignoring: list[MatchRule] = []
         for f in self.model.files:
+            mod = self.model.module_of(f.path).dir
             for t in iter_types(f):
                 adapter = self._is_adapter(t)
                 for m in t.methods:
                     if m.synthetic or m.is_constructor or m.name.startswith("lambda$"):
                         continue
+                    n_chains, n_rules = len(chains), len(ignoring)
                     self._method(f, t, m, adapter, chains, ignoring)
-        return SecurityModel(chains, ignoring, self._starter(), self._external_config(),
-                             self._method_security())
+                    for c in chains[n_chains:]:
+                        c.module = mod
+                    for r in ignoring[n_rules:]:
+                        r.module = mod
+        signals = {m.dir: self._signals(m) for m in self.model.modules}
+        everything = list(signals.values())
+        external = "; ".join(dict.fromkeys(
+            p for s in everything if s.external_config for p in s.external_config.split("; ")))
+        hidden = "; ".join(dict.fromkeys(s.hidden_config for s in everything if s.hidden_config))
+        return SecurityModel(chains, ignoring, any(s.starter for s in everything),
+                             external or None,
+                             _merge_method_security([s.method_security for s in everything]),
+                             signals, hidden or None)
+
+    def _signals(self, mod) -> ModuleSignals:
+        files = [f for f in self.model.files if self.model.module_of(f.path).dir == mod.dir]
+        hidden = self._hidden_config(files)
+        external = self._external_config(files, mod)
+        if hidden:
+            external = "; ".join(x for x in (external, hidden) if x)
+        ms = self._method_security(files)
+        if hidden:  # a swallowed @Enable*MethodSecurity could have turned a flag on
+            ms.unresolved_flags |= {k for k in ("pre_post", "secured", "jsr250")
+                                    if not getattr(ms, k)}
+            ms.resolved = not ms.unresolved_flags
+        return ModuleSignals(self._starter(mod), external, ms, hidden)
+
+    def _hidden_config(self, files: list[FileIR]) -> str | None:
+        """Unparsed files and files with syntax errors may have lost security configuration to
+        the error region; one that mentions a security type is reported (never skipped)."""
+        reasons: list[str] = []
+        for f in files:
+            if f.parsed and not f.error_regions:
+                continue
+            try:
+                text = read_text_safe(self.model.root / f.path)
+            except OSError:
+                text = ""
+            if not text or _SECURITY_TOKENS.search(text):
+                reasons.append(f"syntax errors in {f.path} may hide security configuration")
+        return "; ".join(reasons) or None
 
     # -- chains
 
@@ -994,13 +1122,17 @@ class _Builder:
 
     # -- signals
 
-    def _starter(self) -> bool:
-        return (self.model.has_artifact("spring-boot-starter-security")
-                or self.model.has_artifact("spring-security-config"))
+    def _chain_of_modules(self, mod) -> list:
+        """`mod` and its ancestors: a parent build file's dependencies are inherited."""
+        return [mod] + _ancestors(self.model, mod)
 
-    def _external_config(self) -> str | None:
+    def _starter(self, mod) -> bool:
+        wanted = {"spring-boot-starter-security", "spring-security-config"}
+        return any(dep[1] in wanted for m in self._chain_of_modules(mod) for dep in m.dependencies)
+
+    def _external_config(self, files: list[FileIR], mod) -> str | None:
         reasons: list[str] = []
-        for f in self.model.files:
+        for f in files:
             for t in iter_types(f):
                 for a in t.annotations:
                     if _an(a) != "Import":
@@ -1013,8 +1145,8 @@ class _Builder:
                             if "Security" in _simple(ty) and self.index.resolve_type(ty, f) is None:
                                 reasons.append(f"@Import of {ty}, which is not in the repository, "
                                                f"may configure security ({f.path}:{a.line})")
-        for mod in self.model.modules:
-            for group, artifact, _ in mod.dependencies:
+        for owner in self._chain_of_modules(mod):
+            for group, artifact, _ in owner.dependencies:
                 if "security" in artifact.lower() and group not in (
                         "org.springframework.security", "org.springframework.boot"):
                     dep = f"{group}:{artifact}" if group else artifact
@@ -1023,12 +1155,12 @@ class _Builder:
                         reasons.append(msg)
         return "; ".join(reasons) or None
 
-    def _method_security(self) -> MethodSecurity:
+    def _method_security(self, files: list[FileIR]) -> MethodSecurity:
         pre = sec = jsr = False
         self._ms_unres: set[str] = set()
         source: tuple[str, int] | None = None
         wanted = ("EnableMethodSecurity", "EnableGlobalMethodSecurity", "EnableReactiveMethodSecurity")
-        for f in self.model.files:
+        for f in files:
             for t in iter_types(f):
                 if t.kind == "annotation":
                     continue  # a declared meta-annotation counts only where it is used
@@ -1077,6 +1209,15 @@ class _Builder:
         if _an(a) == "EnableMethodSecurity":
             return flag("prePostEnabled", True), flag("securedEnabled", False), flag("jsr250Enabled", False)
         return flag("prePostEnabled", False), flag("securedEnabled", False), flag("jsr250Enabled", False)
+
+
+def _merge_method_security(parts: list[MethodSecurity]) -> MethodSecurity:
+    enabled = {"pre_post": any(p.pre_post for p in parts), "secured": any(p.secured for p in parts),
+               "jsr250": any(p.jsr250 for p in parts)}
+    unres = {k for p in parts for k in p.unresolved_flags if not enabled[k]}
+    source = next((p.source for p in parts if p.source), None)
+    return MethodSecurity(enabled["pre_post"], enabled["secured"], enabled["jsr250"], source,
+                          not unres, unres)
 
 
 def _order_ann(m: Method, t: TypeDecl, adapter_fallback: bool = False):

@@ -34,6 +34,12 @@ class Module:
     source_roots: list[str]
     build_file: str | None
     dependencies: list[tuple[str, str, str | None]]
+    # The module's own POM <artifactId>, or its directory name for Gradle (None for a root
+    # Gradle project); other modules' dependencies are matched against it.
+    artifact_id: str | None = None
+    # Gradle `project(':a:b')` dependencies as POSIX dirs ("a/b"); kept apart from
+    # `dependencies` because they are in-repository modules, not external artifacts.
+    project_deps: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -229,6 +235,13 @@ def _gradle_dependencies(text: str) -> list[tuple[str, str, str | None]]:
     return deps
 
 
+_PROJECT_DEP = re.compile(r"""\bproject\s*\(\s*(?:path\s*[:=]\s*)?["']:?([\w:.\-/]+)["']""")
+
+
+def _gradle_project_deps(text: str) -> list[str]:
+    return list(dict.fromkeys(p.strip(":").replace(":", "/") for p in _PROJECT_DEP.findall(text)))
+
+
 def _catalog_aliases(text: str) -> list[str]:
     return sorted(set(_CATALOG.findall(text)))
 
@@ -343,8 +356,11 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         build_file = mod_dirs[dir_rel]
         deps: list[tuple[str, str, str | None]] = []
         roots: list[str] = []
+        project_deps: list[str] = []
+        artifact_id = posixpath.basename(dir_rel) or None
         prefix = f"{dir_rel}/" if dir_rel else ""
         if dir_rel in poms:
+            artifact_id = _child_text(poms[dir_rel], "artifactId") or artifact_id
             deps = _pom_dependencies(poms[dir_rel])
             extra = _pom_source_dir(poms[dir_rel])
             extra_rel = _rel_join(dir_rel, extra) if extra else None
@@ -355,6 +371,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 build_file = build_file or prefix + cand
                 text = _strip_gradle_comments(read_text_safe(root / (prefix + cand)))
                 deps = deps + _gradle_dependencies(text)
+                project_deps = _gradle_project_deps(text)
                 aliases = _catalog_aliases(text)
                 if aliases:
                     notes.append(f"{prefix + cand}: version-catalog dependencies not "
@@ -364,7 +381,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         if (root / main).is_dir():
             roots.insert(0, main)
         modules.append(Module(name=dir_rel, dir=dir_rel, source_roots=roots,
-                              build_file=build_file, dependencies=deps))
+                              build_file=build_file, dependencies=deps,
+                              artifact_id=artifact_id, project_deps=project_deps))
     return modules, notes
 
 
