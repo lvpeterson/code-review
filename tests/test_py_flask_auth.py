@@ -350,3 +350,58 @@ def test_rebound_auth_local_is_not_evidence(tmp_path):
                             "        if not ok:\n            abort(401)\n        return fn(*a, **k)\n    return w\n"
                             "@app.route('/x')\n@deco\ndef x(): pass\n")
     assert rs["/x"].meta["auth_state"] == "unknown"
+
+
+# -- fix round 2: resolved guards need evidence in the deny condition, on all bindings ----------
+
+_R2_IMPORTS = "from flask import session\nfrom flask_login import current_user\nfrom functools import wraps\nimport jwt\n"
+
+
+def _r2_dec(body):
+    return (_R2_IMPORTS + "def deco(fn):\n    @wraps(fn)\n    def w(*a, **k):\n" + body +
+            "        return fn(*a, **k)\n    return w\n@app.route('/x')\n@deco\ndef x(): pass\n")
+
+
+def _r2_state(tmp_path, src):
+    rs, _ = _scan(tmp_path, src)
+    return rs["/x"].meta["auth_state"]
+
+
+def test_r2_flask_decorator_rebound_or_computed_locals_are_unknown(tmp_path):
+    cu = "        ok = current_user.is_authenticated\n"
+    abt = "        if not ok:\n            abort(401)\n"
+    shapes = {
+        "compute": "        ok = compute()\n" + abt,
+        "aug": cu + "        ok |= True\n" + abt,
+        "for": cu + "        for ok in [True]:\n            pass\n" + abt,
+        "with": cu + "        with open('f') as ok:\n            pass\n" + abt,
+        "unpack": cu + "        ok, y = True, 1\n" + abt,
+        "list": cu + "        ok = [1]\n" + abt,
+        "not_false": cu + "        ok = not False\n" + abt,
+        "other_call": cu + "        if request.method == 'GET':\n            ok = other()\n" + abt,
+        "config": cu + "        if request.method == 'GET':\n            ok = app.config['OPEN']\n" + abt,
+        "presence_plus_bare_callee_read": "        if not request.headers.get('K'):\n            abort(401)\n        helper()\n",
+    }
+    for name, body in shapes.items():
+        src = _r2_dec(body)
+        if name.startswith("presence"):
+            src = "def helper():\n    u = g.user\n" + src
+        assert _r2_state(tmp_path, src) == "unknown", name
+
+
+def test_r2_flask_canonical_decorators_stay_protected(tmp_path):
+    shapes = {
+        "current_user": "        if not current_user.is_authenticated:\n            abort(401)\n",
+        "local": "        ok = current_user.is_authenticated\n        if not ok:\n            abort(401)\n",
+        "jwt": "        t = request.headers.get('Authorization', '')\n        if not t:\n            abort(401)\n"
+               "        data = jwt.decode(t, 'k', algorithms=['HS256'])\n        g.uid = data['sub']\n",
+        "session": "        if 'uid' not in session:\n            abort(401)\n",
+        "session_get": "        if not session.get('user_id'):\n            abort(401)\n",
+        "lookup": "        t = request.headers.get('X-Token')\n        u = User.query.filter_by(token=t).first()\n"
+                  "        if not u:\n            abort(401)\n",
+    }
+    for name, body in shapes.items():
+        assert _r2_state(tmp_path, _r2_dec(body)) == "protected", name
+    helper = "def get_current():\n    return g.user\n"
+    src = _r2_dec("        if not get_current():\n            abort(401)\n")
+    assert _r2_state(tmp_path, helper + src) == "protected"

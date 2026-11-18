@@ -891,6 +891,69 @@ def _test_evidence(project, module: str, sym: Symbol, test: ast.AST, reqv: set, 
 _ENTRY = pyauth._CLASS_ENTRY_METHODS | frozenset({"__init__"})
 
 
+def _returns_evidence(project, callee: Symbol, prof: Profile, depth: int = 2, _seen: Optional[set] = None) -> bool:
+    """A resolved helper whose RETURN value is evidence (a server-side auth read, a verifier result,
+    a lookup fed one of its parameters). A bare read of auth state that is not returned is not."""
+    seen = _seen if _seen is not None else set()
+    if callee in seen or callee.kind not in ("function", "method"):
+        return False
+    seen.add(callee)
+    fn = callee.node
+    params = {a.arg for a in [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
+              if a.arg not in ("self", "cls")}
+    reqv = _req_vars(fn, params | _request_params(fn))
+    ev = _evidence_vars(project, callee, prof, reqv)
+    for r in ast.walk(fn):
+        if not isinstance(r, ast.Return) or r.value is None:
+            continue
+        for n in ast.walk(r.value):
+            if prof.server_leaf(project, callee.module, n, ev):
+                return True
+            if isinstance(n, ast.Call):
+                if verifier_call(project, callee.module, n, prof):
+                    return True
+                sub = resolve_call(project, callee, n) if depth > 0 else None
+                if sub is not None and _returns_evidence(project, sub, prof, depth - 1, seen):
+                    return True
+        if _test_evidence(project, callee.module, callee, r.value, reqv, ev):
+            return True
+    return False
+
+
+def _evidence_vars(project, sym: Symbol, prof: Profile, reqv: set) -> set:
+    """Locals whose EVERY binding is evidence (see `guard_sound`); also the `.alias` markers."""
+    module = sym.module
+    grouped: dict = {}
+    for name, value in _bindings(sym.node):
+        grouped.setdefault(name, []).append(value)
+    names: set = set()
+    for _ in range(4):
+        new: set = set()
+        for name, values in grouped.items():
+            if all(v is not None and _value_evidence(project, sym, prof, v, reqv, names) for v in values):
+                new.add(name)
+            elif prof.alias_leaf is not None and all(v is not None and prof.alias_leaf(v) for v in values):
+                new.add("." + name)
+        if new == names:
+            break
+        names = new
+    return names
+
+
+def _value_evidence(project, sym: Symbol, prof: Profile, v: ast.AST, reqv: set, names: set) -> bool:
+    module = sym.module
+    for n in ast.walk(v):
+        if prof.server_leaf(project, module, n, names):
+            return True
+        if isinstance(n, ast.Call):
+            if verifier_call(project, module, n, prof):
+                return True
+            callee = resolve_call(project, sym, n)
+            if callee is not None and _returns_evidence(project, callee, prof):
+                return True
+    return _test_evidence(project, module, sym, v, reqv, names)
+
+
 def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Optional[set] = None) -> bool:
     """A resolved guard that visibly denies is only trusted when no deny can be swallowed
     (broad except that neither re-raises nor denies, `contextlib.suppress`) and no deny sits
@@ -914,12 +977,15 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
     params = {a.arg for a in [*fargs.posonlyargs, *fargs.args, *fargs.kwonlyargs]} if fargs else set()
     safe = frozenset(params | reqv)
     deny_nodes: list = []
+    groups: list = []  # the condition tests guarding each deny
 
     def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool) -> bool:
         if denyish(n, in_handler):
             if bad or any(_nonauth_test(project, module, c.test, prof, safe) for c in conds):
                 return False
             deny_nodes.extend(c.test for c in conds)
+            if conds:
+                groups.append([c.test for c in conds])
             if isinstance(n, ast.Call):
                 deny_nodes.extend([*n.args, *(k.value for k in n.keywords)])
         if isinstance(n, ast.If):
@@ -951,35 +1017,32 @@ def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Opti
     if const_bound and any(isinstance(n, ast.Name) and n.id in const_bound
                            for t in deny_nodes for n in ast.walk(t)):
         return False
-    # Presence of a header/cookie/query value (or of a parameter bound from one, or a scheme)
-    # is not authentication: the guard needs a verifier, server-side state, a lookup that gates
-    # the deny, or a comparison of the request-derived value against something.
-    if any(_refs_req(t, reqv) for t in deny_nodes):
-        lookups = _lookup_vars(project, sym, reqv)
-        svars = _server_vars(project, module, fn, prof)
+    # Every conditional deny needs positive evidence. Presence of a header/cookie/query value (or of a
+    # parameter bound from one, or a scheme) is not authentication, and neither is a test of a local
+    # that is not evidence on ALL of its bindings. Evidence is: a server-side auth read, a verifier
+    # call, a lookup fed a request-derived value, a comparison of a request-derived value against a
+    # non-presence value, or a callee whose RETURN value is evidence. A verifier call elsewhere in the
+    # body (or a callee with its own sound deny) is a gate too: it raises on failure.
+    if groups:
+        ev = _evidence_vars(project, sym, prof, reqv)
+        gate_call = (any(isinstance(n, ast.Call) and verifier_call(project, module, n, prof) for n in ast.walk(fn))
+                     or any(c.kind in ("function", "method") and pyauth.deny_strength(project, c, 2) == "strong"
+                            and guard_sound(project, c, prof, depth - 1, set(seen))
+                            for c in callees(project, sym) if depth > 0))
 
-        def server_in(t: ast.AST) -> bool:
-            # The evidence must sit in the deny condition itself (directly, or through a local
-            # whose every binding is evidence), not merely somewhere else in the function.
+        def cond_evidence(t: ast.AST) -> bool:
             for n in ast.walk(t):
-                if prof.server_leaf(project, module, n, svars):
+                if prof.server_leaf(project, module, n, ev):
                     return True
                 if isinstance(n, ast.Call):
                     if verifier_call(project, module, n, prof):
                         return True
                     callee = resolve_call(project, sym, n)
-                    if (callee is not None and callee.kind in ("function", "method")
-                            and real_auth(project, callee.module, callee, prof)):
+                    if callee is not None and _returns_evidence(project, callee, prof):
                         return True
-            return False
+            return _test_evidence(project, module, sym, t, reqv, ev)
 
-        # A verifier call elsewhere in the body is a gate too (it raises on failure); a bare read of
-        # auth state elsewhere is not (`ok = request.state.user; ok = True`).
-        gate_call = any(isinstance(n, ast.Call) and verifier_call(project, module, n, prof) for n in ast.walk(fn)) \
-            or any(c.kind in ("function", "method") and real_auth(project, c.module, c, prof)
-                   for c in callees(project, sym))
-        if not (gate_call or any(server_in(t) or _test_evidence(project, module, sym, t, reqv, lookups)
-                                 for t in deny_nodes)):
+        if not gate_call and not any(cond_evidence(t) for g in groups for t in g):
             return False
     if depth > 0:
         for callee in callees(project, sym):

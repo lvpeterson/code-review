@@ -541,3 +541,46 @@ def test_round6_rebound_auth_local_is_not_evidence(tmp_path):
           "    return await call_next(request)\n@app.get('/x')\ndef x(): pass\n")
     rs, _ = _scan(tmp_path, mw)
     assert rs[("/x", "GET")].meta["auth_state"] == "unknown"
+
+
+def _r2_dep(tmp_path, params, body, pre=""):
+    rs, _ = _scan(tmp_path, "from fastapi import Header, Request\nfrom flask_login import current_user\n" + pre +
+                  "def dep(%s):\n%s" % (params, body) + "app = FastAPI()\n@app.get('/x')\ndef x(u=Depends(dep)): pass\n")
+    return rs[("/x", "GET")].meta["auth_state"]
+
+
+def test_round7_request_less_and_rebound_dependencies_are_unknown(tmp_path):
+    st = "    ok = request.state.user\n"
+    abt = "    if not ok:\n        raise HTTPException(status_code=401)\n"
+    cu = "    ok = current_user.is_authenticated\n"
+    req = "request: Request"
+    for name, (params, body) in {
+        "aug": (req, st + "    ok |= True\n" + abt),
+        "for": (req, st + "    for ok in [True]:\n        pass\n" + abt),
+        "unpack": (req, st + "    ok, y = True, 1\n" + abt),
+        "other": (req, st + "    ok = other()\n" + abt),
+        "compute_noreq": ("", "    ok = compute()\n" + abt),
+        "noreq_aug": ("", cu + "    ok |= True\n" + abt),
+        "noreq_unpack": ("", cu + "    ok, y = True, 1\n" + abt),
+        "noreq_for": ("", cu + "    for ok in [True]:\n        pass\n" + abt),
+        "with": (req, st + "    with open('f') as ok:\n        pass\n" + abt),
+    }.items():
+        assert _r2_dep(tmp_path, params, body) == "unknown", name
+    assert _r2_dep(tmp_path, "", "    if not helper():\n        raise HTTPException(status_code=401)\n",
+                   "def helper():\n    u = current_user\n") == "unknown"
+
+
+def test_round7_canonical_dependencies_stay_protected(tmp_path):
+    hdr = "token: str = Header(None)"
+    for name, (params, body, pre) in {
+        "jwt": (hdr, "    if not token:\n        raise HTTPException(status_code=401)\n    jwt.decode(token, 'k', algorithms=['HS256'])\n    return token\n", "import jwt\n"),
+        "db_get": (hdr, "    u = db.get_user(token)\n    if not u:\n        raise HTTPException(status_code=401)\n    return u\n", ""),
+        "db_query": (hdr, "    u = db.query(User).filter(User.t == token).first()\n    if u is None:\n        raise HTTPException(status_code=401)\n    return u\n", ""),
+        "state_user": ("request: Request", "    if not request.state.user:\n        raise HTTPException(status_code=401)\n", ""),
+        "state_local": ("request: Request", "    u = request.state.user\n    if not u:\n        raise HTTPException(status_code=401)\n", ""),
+        "verify_local": (hdr, "    ok = verify_token(token)\n    if not ok:\n        raise HTTPException(status_code=401)\n", ""),
+        "secret": ("key: str = Header(None)", "    if key != 'a-very-long-secret-key-value':\n        raise HTTPException(status_code=401)\n", ""),
+        "returned_evidence": ("request: Request", "    if not get_current(request):\n        raise HTTPException(status_code=401)\n",
+                              "def get_current(request):\n    return request.state.user\n"),
+    }.items():
+        assert _r2_dep(tmp_path, params, body, pre) == "protected", name

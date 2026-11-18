@@ -506,6 +506,10 @@ def _server_leaf(project, module: str, n: ast.AST, svars: set) -> bool:
         if isinstance(f, ast.Attribute) and f.attr == "get_id" and dotted_name(f.value) == "current_user":
             return True
         return guards.verifier_call(project, module, n, _PROFILE)
+    if isinstance(n, ast.Compare):  # 'uid' in session
+        return (len(n.ops) == 1 and isinstance(n.ops[0], (ast.In, ast.NotIn)) and isinstance(n.left, ast.Constant)
+                and isinstance(n.left.value, str) and bool(_SESSION_KEY.search(n.left.value))
+                and dotted_name(n.comparators[0]) == "session")
     if isinstance(n, ast.Subscript):
         key = n.slice
         return (dotted_name(n.value) == "session" and isinstance(key, ast.Constant)
