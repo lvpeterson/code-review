@@ -89,3 +89,17 @@ def test_file_omitted_by_helper_is_lowered_and_noted(monkeypatch, tmp_path):
     assert model.ir["b.js"].approx is True
     assert any(n.startswith("b.js: TypeScript helper could not process this file (no result from helper)")
                for n in model.notes)
+
+
+def test_malformed_helper_response_is_a_preflight_error_when_strict(monkeypatch, express_app):
+    monkeypatch.setattr(helper, "preflight", lambda target, allow: express_app / "fake-node")
+    monkeypatch.setattr(helper, "run_ir", lambda _node, request: "garbage")
+    with pytest.raises(helper.JsPreflightError, match="unusable"):
+        project.prepare(express_app, False)
+
+
+def test_malformed_helper_response_degrades_when_allowed(monkeypatch, express_app):
+    monkeypatch.setattr(helper, "preflight", lambda target, allow: express_app / "fake-node")
+    monkeypatch.setattr(helper, "run_ir", lambda _node, request: "garbage")
+    model = project.prepare(express_app, True)
+    assert model.degraded

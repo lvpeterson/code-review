@@ -366,7 +366,9 @@ def _build(root: Path, node: Path | None, strict: bool) -> ProjectModel:
         return model
     except Exception as ex:  # a malformed response is as unusable as a failed run
         if strict:
-            raise
+            raise helper.JsPreflightError(
+                f"error: the TypeScript helper returned an unusable response ({type(ex).__name__}: {ex}).\n"
+                "Re-run with --allow-degraded to analyse with tree-sitter instead.") from ex
         _degrade(model, f"TypeScript helper output unusable ({type(ex).__name__}); "
                         "analysed with tree-sitter, findings are REVIEW")
         return model
