@@ -367,7 +367,7 @@ def _eval_call(e, rel, fn, ctx, depth):
         if o.kind == "method":
             out.append((o, None))
         elif o.kind == "npm":
-            out.append((Origin("call", o.key, rel, line), None))
+            out.append((Origin("call", o.key, rel, line, site=e), None))
         elif o.kind == "func":
             out += _call_func(o, rel, line, ctx, depth)
         elif o.kind == "unknown":

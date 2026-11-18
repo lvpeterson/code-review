@@ -51,6 +51,7 @@ class RouterEvent:
     methods: list[str] | None = None  # route events: explicit methods (Hono `on`), else VERBS[verb]
     children: list[str] = field(default_factory=list)  # mount events: child router identities
     meta: dict = field(default_factory=dict)  # path_regex, path_dynamic, router_ambiguous
+    site: dict | None = field(default=None, compare=False, repr=False)  # the registering call expr
 
 
 @dataclass(frozen=True)
@@ -346,7 +347,7 @@ def _handler_shaped(ctx, rel, fn, e) -> bool:
                for o in origins(ctx.model, rel, e, fn))
 
 
-def _maker(ctx, rel, fn, line, order):
+def _maker(ctx, rel, fn, line, order, site=None):
     def make(origin, ambiguous, kind, path, flags, ev_args, verb="", children=None,
              unresolved=False, methods=None):
         meta = dict(flags)
@@ -355,13 +356,13 @@ def _maker(ctx, rel, fn, line, order):
         if unresolved:
             meta["router_unresolved"] = True
         ev = RouterEvent(object_identity(origin), order, kind, path, ev_args, rel, line, rel, fn,
-                         verb=verb, methods=methods, children=children or [], meta=meta)
+                         verb=verb, methods=methods, children=children or [], meta=meta, site=site)
         return ev, ctx.spec.is_app(origin)
     return make
 
 
 def _events_for_call(ctx, rel, fn, c, prop, order):
-    make = _maker(ctx, rel, fn, c.get("line", 0), order)
+    make = _maker(ctx, rel, fn, c.get("line", 0), order, c)
     spec = ctx.spec
     if prop == spec.derive_prop:
         return _derive_events(ctx, rel, fn, c, prop, make)
@@ -410,6 +411,12 @@ def _use_events(ctx, rel, fn, c, prop, make):
             pa = _prefix_alts(ctx, rel, fn, args[0])
             if pa:
                 alts = [(None, {}, args) if x is _MW else (x[0], x[1], args[1:]) for x in pa]
+    if len(args) >= 2 and not child_ids and not _is_path_like(args[0]):
+        # `use(<non-literal>, mw...)`: the first argument is a prefix whose value the engine
+        # cannot read (never silently middleware: that would claim the whole router).
+        pa = _prefix_alts(ctx, rel, fn, args[0])
+        if pa:
+            alts = [(None, {}, args) if x is _MW else (x[0], x[1], args[1:]) for x in pa]
     if not routers:  # unresolved param receiver: only a router-valued mount has registration shape
         if not child_ids:
             return []

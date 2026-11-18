@@ -170,3 +170,99 @@ def test_classify_tables_and_first_party(tmp_path, js_mode):
     _, events = routes_express.discover(model)
     use = next(e for evs in events.values() for e in evs if e.kind == "use")
     assert [auth.classify(model, use.file, a, use.fn)[0] for a in use.args] == ["not_auth", "protective"]
+
+
+# -- fix round 1: regression probes (never protected unless provable) ----------------
+
+_AF = "function requireAuth(req,res,next){ if(!req.user) return res.status(401).end(); next() }\n"
+_NOT_PROTECTED = {"unknown", "unprotected"}
+
+_EXPRESS_PROBES = {
+    # non-literal use prefix is a prefix, never silently middleware
+    "ident_prefix": (_AF + "const base = getBase();\napp.use(base, requireAuth);\napp.get('/a',h);\n", {"unknown"}),
+    "member_prefix": (_AF + "const cfg={};\napp.use(cfg.prefix, requireAuth);\napp.get('/a',h);\n", {"unknown"}),
+    "call_prefix": (_AF + "app.use(getBase(), requireAuth);\napp.get('/a',h);\n", {"unknown"}),
+    "const_prefix": (_AF + "const P='/admin';\napp.use(P, requireAuth);\napp.get('/a',h);\n", {"unknown"}),
+    # deny detection tied to the request path
+    "dead_nested_401": ("function mw(req,res,next){ function unused(){ res.status(401).end() } return next(); }\n"
+                        "app.use(mw);\napp.get('/a',h);\n", {"unprotected"}),
+    "after_return": ("function mw(req,res,next){ next(); return; res.status(403).end() }\n"
+                     "app.use(mw);\napp.get('/a',h);\n", {"unprotected"}),
+    "on_finish_403": ("function log(req,res,next){ res.on('finish',()=>{ res.status(403) }); next() }\n"
+                      "app.use(log);\napp.get('/a',h);\n", {"unprotected"}),
+    "validate_next_err": ("function validate(req,res,next){ if(!req.body.x) return next(new Error('bad')); next() }\n"
+                          "app.use(validate);\napp.get('/a',h);\n", {"unprotected"}),
+    "async_handler_catch": ("const wrap = fn => (req,res,next) => Promise.resolve(fn(req,res,next)).catch(err => next(err));\n"
+                            "app.use(wrap(async (req,res,next)=>{ next() }));\napp.get('/a',h);\n", _NOT_PROTECTED),
+    # delegation only when invoked at body level and always denying
+    "optional_passport": ("const passport=require('passport');\nfunction optionalAuth(req,res,next){ "
+                          "passport.authenticate('jwt',{session:false},(e,u)=>{req.user=u; next()})(req,res,next) }\n"
+                          "app.use(optionalAuth);\napp.get('/a',h);\n", {"unknown"}),
+    "dead_delegate": ("function deny(res){ res.status(403).end() }\nfunction mw(req,res,next){ if (false) deny(res); next() }\n"
+                      "app.use(mw);\napp.get('/a',h);\n", {"unprotected"}),
+    "optional_express_jwt": ("const {expressjwt}=require('express-jwt');\n"
+                             "app.use(expressjwt({secret:'s',algorithms:['HS256'],credentialsRequired:false}));\n"
+                             "app.get('/a',h);\n", {"unknown"}),
+    "optional_express_jwt_named": ("const {expressjwt}=require('express-jwt');\n"
+                                   "const j = expressjwt({secret:'s',credentialsRequired:false});\n"
+                                   "app.use(j);\napp.get('/a',h);\n", {"unknown"}),
+    # call order is execution order, not source order
+    "mount_fn_called_after": (_AF + "function mountAuth(a){ a.use(requireAuth) }\nfunction mountRoutes(a){ a.get('/a',h) }\n"
+                              "mountRoutes(app);\nmountAuth(app);\n", {"unprotected"}),
+    "conditional_use": (_AF + "if (process.env.AUTH) { app.use(requireAuth) }\napp.get('/a',h);\n", {"unknown"}),
+    "callback_use": (_AF + "setTimeout(()=>{ app.use(requireAuth) }, 1000);\napp.get('/a',h);\n", {"unknown"}),
+}
+
+
+def test_express_probes_never_protected_unless_provable(tmp_path, js_mode):
+    for name, (src, allowed) in _EXPRESS_PROBES.items():
+        root = tmp_path / name
+        root.mkdir()
+        project.reset_cache()
+        st = _states(root, {"app.js": _EXP + _H + src})
+        assert set(st.values()) <= allowed, (name, st)
+        assert st, name
+
+
+def test_hono_dynamic_prefix_is_unknown(tmp_path, js_mode):
+    for name, pre in (("var", "const P = getP()\napp.use(P, jwt({ secret: 's' }))\n"),
+                      ("member", "app.use(cfg.p, jwt({ secret: 's' }))\n")):
+        root = tmp_path / name
+        root.mkdir()
+        project.reset_cache()
+        assert _states(root, {"app.ts": _HONO + pre + "app.get('/a', (c) => c.json({}))\n"},
+                       hono=True) == {"/a": "unknown"}, name
+
+
+def test_function_called_at_top_level_before_routes_protects(tmp_path, js_mode):
+    src = _EXP + _AF + _H + "function mountAuth(a){ a.use(requireAuth) }\nmountAuth(app);\napp.get('/a',h);\n"
+    assert _states(tmp_path, {"app.js": src}) == {"/a": "protected"}
+
+
+def test_callback_deny_of_table_auth_call_counts(tmp_path, js_mode):
+    src = _EXP + _H + ("const passport=require('passport');\nfunction guardAuth(req,res,next){ "
+                       "passport.authenticate('jwt',{session:false},(e,u)=>{ if(!u) return res.status(401).end(); next() })"
+                       "(req,res,next) }\napp.use(guardAuth);\napp.get('/a',h);\n")
+    assert _states(tmp_path, {"app.js": src}) == {"/a": "protected"}
+
+
+def test_next_error_counts_only_for_auth_named_middleware(tmp_path, js_mode):
+    src = _EXP + _H + ("function checkToken(req,res,next){ if(!req.t) return next(new Error('no')); next() }\n"
+                       "app.use(checkToken);\napp.get('/a',h);\n")
+    assert _states(tmp_path, {"app.js": src}) == {"/a": "protected"}
+
+
+def test_finding_is_review_when_a_considered_file_is_approximate(tmp_path, js_mode):
+    _w(tmp_path, {"app.js": _EXP + _H + "const { logger } = require('./g');\napp.use(logger);\napp.get('/a', h);\n",
+                  "g.js": "function logger(req, res, next) { next() }\nmodule.exports = { logger };\n"})
+    model = project.get_model(tmp_path)
+    model.degraded = None
+    for f in model.ir.values():
+        f.approx = False
+    routes, events = routes_express.discover(model)
+    findings = rules_auth.check(model, routes, events)
+    assert [f.check_id for f in findings] == ["JS-AUTHZ-001"] and findings[0].confidence is None
+    model.ir["g.js"].approx = True  # only the middleware's file is approximate
+    model.cache.clear()
+    findings = rules_auth.check(model, routes, events)
+    assert [f.confidence for f in findings] == ["REVIEW"]

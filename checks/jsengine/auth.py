@@ -44,23 +44,25 @@ class _Cls:
     cls: MwClass
     reason: str
     never: list = field(default_factory=list)  # [(file, line, name, fid)] never_denies functions
+    files: list = field(default_factory=list)  # files whose code decided the class
 
 
 def _combine(items: list[_Cls]) -> _Cls:
     if not items:
         return _Cls("not_auth", "no middleware")
     never = [n for i in items for n in i.never]
+    files = list(dict.fromkeys(f for i in items for f in i.files))
     classes = {i.cls for i in items}
     reason = "; ".join(dict.fromkeys(i.reason for i in items))
     if len(items) == 1:
         return items[0]
     if classes == {"protective"}:
-        return _Cls("protective", reason, never)
+        return _Cls("protective", reason, never, files)
     if classes == {"not_auth"}:
-        return _Cls("not_auth", reason, never)
+        return _Cls("not_auth", reason, never, files)
     if "unknown" in classes or "protective" in classes:
-        return _Cls("unknown", reason, never)  # alternatives disagree: nothing is proven
-    return _Cls("never_denies", reason, never)
+        return _Cls("unknown", reason, never, files)  # alternatives disagree: nothing is proven
+    return _Cls("never_denies", reason, never, files)
 
 
 # -- expression helpers ---------------------------------------------------------
@@ -169,20 +171,98 @@ def _pkg(key: str) -> str:
     return key[4:].rpartition("#")[0]
 
 
-def _nested_functions(model, rel, f: FunctionIR) -> list[FunctionIR]:
-    """`f` plus the function literals lexically inside it (callbacks)."""
-    out, seen, todo = [f], {f.id}, [f]
-    file_ir = model.ir[rel]
-    while todo and len(out) < _MAX_NESTED:
-        cur = todo.pop()
-        for n in _nodes(cur.body):
-            if n.get("k") == "func" and n.get("ref") not in seen:
-                g = file_ir.function(n.get("ref"))
-                if g is not None:
-                    seen.add(g.id)
-                    out.append(g)
-                    todo.append(g)
-    return out
+def _literal_bool(e) -> bool | None:
+    if isinstance(e, dict) and e.get("k") == "bool":
+        return bool(e.get("v"))
+    return None
+
+
+def _weak_auth(site: dict | None) -> str | None:
+    """Why a call of a table-listed auth middleware does not always deny, else None."""
+    if not site or site.get("k") != "call":
+        return None
+    for a in site.get("args") or []:
+        if a.get("k") == "obj":
+            for pr in a.get("props") or []:
+                if pr.get("key") == "credentialsRequired" and _literal_bool(pr.get("value")) is False:
+                    return "credentialsRequired is false, so requests without credentials pass"
+    callee = site.get("callee") or {}
+    if callee.get("k") == "member" and callee.get("prop") == "authenticate" and \
+            any(a.get("k") == "func" for a in site.get("args") or []):
+        return "passport.authenticate with a callback: the callback decides whether to deny"
+    return None
+
+
+class _Scan:
+    """Own-body scan of one middleware function: the ways it can deny and the
+    calls it makes at body level (an expression statement or a return). Nested
+    function literals are never entered; code after an unconditional return or
+    throw, and the dead branch of a literal if, is skipped."""
+
+    def __init__(self, nexts: set[str]):
+        self.nexts = nexts
+        self.hits: list[tuple[int, str]] = []
+        self.body_calls: list[dict] = []
+
+    def block(self, stmts) -> bool:
+        """Scan reachable statements; True when the block always leaves (return/throw)."""
+        for s in stmts or []:
+            if self.stmt(s):
+                return True  # the rest of the block is dead code
+        return False
+
+    def hit(self, n):
+        d = _deny_hit(n, self.nexts)
+        if d:
+            self.hits.append((n.get("line", 0), d))
+
+    def expr(self, e, top=False):
+        for n in _nodes(e):
+            self.hit(n)
+        if top:
+            while isinstance(e, dict) and e.get("k") == "await":
+                e = e.get("e")
+            if isinstance(e, dict) and e.get("k") == "call":
+                self.body_calls.append(e)
+
+    def stmt(self, s) -> bool:
+        k = s.get("k")
+        if k == "expr":
+            self.expr(s.get("e"), top=True)
+        elif k == "return":
+            if s.get("e"):
+                self.expr(s["e"], top=True)
+            return True
+        elif k == "throw":
+            self.hit(s)
+            return True
+        elif k == "var":
+            if s.get("init"):
+                self.expr(s["init"])
+        elif k == "assign":
+            self.hit(s)
+            self.expr(s.get("value"))
+        elif k == "if":
+            self.expr(s.get("cond"))
+            lit = _literal_bool(s.get("cond"))
+            then_t = self.block(s.get("then")) if lit is not False else True
+            else_t = self.block(s.get("else")) if lit is not True else True
+            return then_t and else_t and bool(s.get("else") or lit is not None)
+        elif k == "loop":
+            for h in s.get("head") or []:
+                self.expr(h)
+            self.block(s.get("body"))
+        elif k == "switch":
+            self.expr(s.get("e"))
+            for c in s.get("cases") or []:
+                self.block(c.get("body"))
+        elif k == "try":
+            self.block(s.get("body"))
+            self.block(s.get("catch"))
+            self.block(s.get("finally"))
+        elif k == "block":
+            return self.block(s.get("body"))
+        return False
 
 
 def _analyze_fn(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
@@ -190,80 +270,117 @@ def _analyze_fn(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
     key = (rel, f.id)
     if key in memo:
         return memo[key]
-    memo[key] = _Cls("unknown", "recursive middleware")  # cycle guard
+    memo[key] = _Cls("unknown", "recursive middleware", files=[rel])  # cycle guard
     memo[key] = res = _analyze_fn_body(model, rel, f, depth)
     return res
+
+
+def _first_party(model, o, f, rel):
+    t = model.ir.get(o.file)
+    h = t.function(o.key) if t else None
+    if h is None or (h.id == f.id and o.file == rel):
+        return None
+    return h
 
 
 def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
     name = f.name or "<anonymous>"
     where = f"{name} ({rel}:{f.line})"
+    base = rel.rsplit("/", 1)[-1]
+    hinted = bool((f.name and AUTH_NAME_HINT.search(f.name)) or AUTH_NAME_HINT.search(base))
     names = [p.name for p in f.params if p.name]
     nexts = {p.name for p in f.params if p.name == "next"}
     if len(f.params) == 3 and f.params[2].name:
         nexts.add(f.params[2].name)
     if len(f.params) == 4:
         return _Cls("not_auth", f"{where} is an error-handling middleware (4 parameters); "
-                                f"it only runs after an error, so it cannot protect a route")
+                                f"it only runs after an error, so it cannot protect a route",
+                    files=[rel])
     reqs = set(names) - nexts
-    funcs = _nested_functions(model, rel, f)
+    files = [rel]
 
-    hits = []
-    for g in funcs:
-        for n in _nodes(g.body):
-            d = _deny_hit(n, nexts)
-            if d:
-                hits.append((n.get("line", 0), d))
-    delegated = None
+    # next(<arg>) is only a deny for functions that look like auth middleware.
+    scan = _Scan(nexts if hinted else set())
+    scan.block(f.body)
+    hits = list(scan.hits)
+
+    delegated = weak = None
+    for c in scan.body_calls:
+        callee = c.get("callee") or {}
+        for o in origins(model, rel, callee, f):
+            if o.kind in ("npm", "call", "new") and o.key.startswith("npm:"):
+                if table_class(o.key) != "protective":
+                    continue
+                w = _weak_auth(o.site)
+                if w is None:
+                    delegated = delegated or f"delegates to {_text(callee)} ({o.key})"
+                    continue
+                weak = weak or f"calls {_text(callee)}: {w}"
+                for a in (o.site or {}).get("args") or []:  # a callback of the auth call may deny
+                    g = model.ir[rel].function(a.get("ref")) if a.get("k") == "func" else None
+                    if g is not None:
+                        cb = _Scan(set())
+                        cb.block(g.body)
+                        hits += cb.hits
+            elif o.kind == "func" and depth < _MAX_DEPTH:
+                h = _first_party(model, o, f, rel)
+                if h is None:
+                    continue
+                sub = _analyze_fn(model, o.file, h, depth + 1)
+                files += sub.files
+                if sub.cls == "protective":
+                    delegated = delegated or f"delegates to {_text(callee)}: {sub.reason}"
+
     unknown_call = None
-    for g in funcs:
+    nested = [model.ir[rel].function(n.get("ref")) for n in _nodes(f.body) if n.get("k") == "func"]
+    for g in [f] + [x for x in nested if x is not None]:
         for c in iter_calls(g):
-            if c["k"] != "call":
+            if c["k"] != "call" or unknown_call:
                 continue
             callee = c.get("callee") or {}
             root = _root(callee)
             if root in reqs or root in nexts or root in _GLOBALS:
                 continue
-            found = origins(model, rel, callee, g)
-            passes_request = any(_root(a) in reqs for a in c.get("args") or [])
-            for o in found:
+            if not any(_root(a) in reqs for a in c.get("args") or []):
+                continue
+            for o in origins(model, rel, callee, g):
                 if o.kind in ("npm", "call", "new") and o.key.startswith("npm:"):
-                    tc = table_class(o.key)
-                    if tc == "protective" and delegated is None:
-                        delegated = f"delegates to {_text(callee)} ({o.key})"
-                    elif tc is None and passes_request and unknown_call is None:
+                    if table_class(o.key) is None:
                         unknown_call = (f"calls {_text(callee)} with the request "
                                         f"(package {_pkg(o.key)} is not in the auth tables)")
                 elif o.kind == "func" and depth < _MAX_DEPTH:
-                    t = model.ir.get(o.file)
-                    h = t.function(o.key) if t else None
-                    if h is None or h.id == f.id and o.file == rel:
+                    h = _first_party(model, o, f, rel)
+                    if h is None:
                         continue
                     sub = _analyze_fn(model, o.file, h, depth + 1)
-                    if sub.cls == "protective" and delegated is None:
-                        delegated = f"delegates to {_text(callee)}: {sub.reason}"
-                    elif sub.cls == "unknown" and passes_request and unknown_call is None:
+                    files += sub.files
+                    if sub.cls == "unknown":
                         unknown_call = f"calls {_text(callee)}: {sub.reason}"
-                elif o.kind in ("unknown", "method", "param") and passes_request and unknown_call is None:
+                elif o.kind in ("unknown", "method", "param"):
                     unknown_call = f"calls {_text(callee)} with the request ({o.kind}: {o.key})"
-    if delegated:
-        return _Cls("protective", f"{where} {delegated}")
+    files = list(dict.fromkeys(files))
+    if delegated and not weak:
+        return _Cls("protective", f"{where} {delegated}", files=files)
     if hits:
         line, what = min(hits)
-        return _Cls("protective", f"{where} denies requests ({what}, line {line})")
+        return _Cls("protective", f"{where} denies requests ({what}, line {line})", files=files)
+    if weak:
+        return _Cls("unknown", f"{where} {weak}", files=files)
     if unknown_call:
-        return _Cls("unknown", f"{where} has no deny path and {unknown_call}")
-    base = rel.rsplit("/", 1)[-1]
-    if (f.name and AUTH_NAME_HINT.search(f.name)) or AUTH_NAME_HINT.search(base):
+        return _Cls("unknown", f"{where} has no deny path and {unknown_call}", files=files)
+    if hinted:
         return _Cls("never_denies", f"{where} looks like auth middleware but has no deny path",
-                    [(rel, f.line, name, f.id)])
-    return _Cls("not_auth", f"{where} has no deny path and no auth-like name")
+                    [(rel, f.line, name, f.id)], files)
+    return _Cls("not_auth", f"{where} has no deny path and no auth-like name", files=files)
 
 
 def _classify_origin(model, o, depth: int) -> _Cls:
     if o.kind in ("npm", "call", "new") and o.key.startswith("npm:"):
         tc = table_class(o.key)
         if tc == "protective":
+            w = _weak_auth(o.site)
+            if w:
+                return _Cls("unknown", f"{o.key}: {w}")
             return _Cls("protective", f"{o.key} is a known auth middleware")
         if tc == "not_auth":
             return _Cls("not_auth", f"{o.key} is known not to authenticate")
@@ -376,6 +493,7 @@ class AuthState:
     state: Literal["protected", "unprotected", "unknown"]
     source: str
     reasons: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)  # every file whose code was considered
 
 
 def _mw_exprs(args: list[dict]) -> list[dict]:
@@ -428,12 +546,14 @@ class _Walk:
         self.unknown: list[str] = []
         self.reasons: list[str] = []
         self.route_level: list[str] = []  # route's own protective middleware
+        self.files: list[str] = []
 
 
 def _consider(model, w: _Walk, ev: RouterEvent, exprs, label: str, *, route_level=False):
     for e in exprs:
         c = _classify(model, ev.file, e, ev.fn)
         text = _text(e)
+        w.files += [ev.file, *c.files]
         w.reasons.append(f"{label}: {text} is {c.cls} ({c.reason})")
         if c.cls == "protective":
             w.protective.append((text, f"{text} ({label})"))
@@ -441,6 +561,70 @@ def _consider(model, w: _Walk, ev: RouterEvent, exprs, label: str, *, route_leve
                 w.route_level.append(text)
         elif c.cls == "unknown":
             w.unknown.append(f"{label}: {text}: {c.reason}")
+
+
+def _unconditional(fn: FunctionIR, c: dict) -> bool:
+    """Is call `c` a top-level expression statement of `fn` (reached through its
+    receiver chain only), i.e. not inside an if/loop/try/callback or an operand?"""
+    for st in fn.body:
+        if st.get("k") != "expr":
+            continue
+        e = st.get("e")
+        while isinstance(e, dict):
+            if e is c:
+                return True
+            k = e.get("k")
+            if k == "await":
+                e = e.get("e")
+            elif k == "call":
+                cal = e.get("callee") or {}
+                e = cal.get("obj") if cal.get("k") == "member" else None
+            elif k == "member":
+                e = e.get("obj")
+            else:
+                break
+    return False
+
+
+def _abs_pos(model, ev: RouterEvent):
+    """Where `ev` takes effect in source order: its own position when it sits in the module
+    body, else the position of the single unconditional top-level call of its function;
+    None when that cannot be established."""
+    from checks.jsengine.routes_express import _Ctx
+
+    if ev.fn.id == model.ir[ev.fn_file].top:
+        return ev.order
+    ctx = model.cache.get("jsauth_ctx")
+    if ctx is None:
+        ctx = model.cache["jsauth_ctx"] = _Ctx(model, None)
+    sites = ctx.call_sites(ev.fn_file, ev.fn.id)
+    if len(sites) != 1:
+        return None
+    rel, sfn, c = sites[0]
+    if sfn.id != model.ir[rel].top or not _unconditional(sfn, c):
+        return None
+    return (rel, c.get("line", 0), 0)
+
+
+def _order(model, u: RouterEvent, anchor: RouterEvent) -> str:
+    """Does `use` event `u` run before `anchor`? "before" | "after" | "cross_file" | "unprovable"."""
+    if u.fn_file == anchor.fn_file and u.fn.id == anchor.fn.id:
+        if u.order > anchor.order:
+            return "after"
+    else:
+        pu, pa = _abs_pos(model, u), _abs_pos(model, anchor)
+        if pu is not None and pa is not None and pu[0] == pa[0] and pu > pa:
+            return "after"
+    if u.site is None or not _unconditional(u.fn, u.site):
+        return "unprovable"  # conditional, in a callback or loop: it may not run
+    if u.fn_file == anchor.fn_file and u.fn.id == anchor.fn.id:
+        return "before"
+    pu, pa = _abs_pos(model, u), _abs_pos(model, anchor)
+    if pu is None or pa is None:
+        return "unprovable"
+    if pu[0] != pa[0]:
+        return "cross_file"
+    return "before"
 
 
 def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
@@ -461,19 +645,25 @@ def _walk_chain(model, route: Route, ev: RouterEvent, chain: list[RouterEvent],
                 for e in _mw_exprs(u.args):
                     w.reasons.append(f"{where}: {_text(e)} does not cover {remaining}")
                 continue
-            same_file = u.file == anchor.file
+            order = _order(model, u, anchor)
+            w.files.append(u.file)
             for e in _mw_exprs(u.args):
                 c = _classify(model, u.file, e, u.fn)
                 text = _text(e)
-                if same_file and u.order > anchor.order:
+                w.files += c.files
+                if order == "after":
                     w.reasons.append(f"{where}: {text} is {c.cls} but registered after the "
                                      f"route/mount at line {anchor.line}, so it does not apply")
                     continue
                 w.reasons.append(f"{where}: {text} is {c.cls} ({c.reason})")
                 if c.cls == "protective":
-                    if not same_file:
+                    if order == "cross_file":
                         w.unknown.append(f"auth registered in {u.file} but call order versus "
                                          f"{anchor.file} is unknown")
+                    elif order == "unprovable":
+                        w.unknown.append(f"auth {text} registered at {u.file}:{u.line} but whether it "
+                                         f"runs before {anchor.file}:{anchor.line} cannot be proven "
+                                         f"(conditional, callback or unresolved call site)")
                     elif m == "maybe":
                         w.unknown.append(f"{text} at {u.file}:{u.line}: the engine cannot tell whether "
                                          f"{u.path!r} covers {remaining}")
@@ -526,20 +716,21 @@ def _resolve(model, route: Route, events) -> AuthState:
     caps = _caps(route)
     reasons += [c for c in caps if c not in reasons]
     texts = list(dict.fromkeys(t for w in walks for t, _ in w.protective))
+    files = list(dict.fromkeys([route.file] + [f for w in walks for f in w.files]))
 
     if caps:
         # Not provably reached through the mounts the engine saw: protected only by
         # the route's own middleware, otherwise at best unknown.
         if all(w.route_level for w in walks):
             route.auth_decorators = texts
-            return AuthState("protected", walks[0].route_level[0], reasons)
+            return AuthState("protected", walks[0].route_level[0], reasons, files)
         route.auth_decorators = []
-        return AuthState("unknown", caps[0], reasons + [u for u in unknown if u not in reasons])
+        return AuthState("unknown", caps[0], reasons + [u for u in unknown if u not in reasons], files)
     if all(w.protective for w in walks):
         route.auth_decorators = texts
-        return AuthState("protected", walks[0].protective[0][1], reasons)
+        return AuthState("protected", walks[0].protective[0][1], reasons, files)
     route.auth_decorators = []
     if unknown or any(w.protective for w in walks):
         why = unknown[0] if unknown else "protected on some mount paths but not all"
-        return AuthState("unknown", why, reasons + [u for u in unknown if u not in reasons])
-    return AuthState("unprotected", "no authentication middleware found", reasons)
+        return AuthState("unknown", why, reasons + [u for u in unknown if u not in reasons], files)
+    return AuthState("unprotected", "no authentication middleware found", reasons, files)
