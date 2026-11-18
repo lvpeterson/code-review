@@ -228,5 +228,54 @@ def test_deep_expression_does_not_lose_following_statements(tmp_path):
     chain = "a" + "\n.b()" * 5000
     f = _lower(tmp_path, {"a.js": f"{chain};\nfoo();\n"})["a.js"]
     stmts = _top(f)
-    assert stmts[-1]["e"]["k"] == "call" and stmts[-1]["e"]["callee"]["id"] == "foo"
+    assert any(x["e"]["k"] == "call" and x["e"]["callee"].get("id") == "foo" for x in stmts)
     assert stmts[0]["e"]["k"] == "unknown"
+
+
+def _all_call_names(fir):
+    names = []
+    for fn in fir.functions:
+        names += [c["callee"].get("id") for c in ir.iter_calls(fn) if c["callee"]["k"] == "name"]
+    for c in fir.classes:
+        for fld in c.fields:
+            names += [e["callee"].get("id") for e in ir.iter_exprs(fld["init"] or {})
+                      if e["k"] == "call" and e["callee"]["k"] == "name"]
+    return names
+
+
+@pytest.mark.parametrize("src,markers", [
+    ("class D { @@@ if (q) { ok12(); } ok13(); }\n", {"ok12", "ok13"}),
+    ("class A { m() {} x = ok51() @@ ok52(); }\n", {"ok51", "ok52"}),
+    ("enum E { A = ok22(), @@ ok23() }\n", {"ok22", "ok23"}),
+    ("const t = `a ${ ok34() @@ ok35() } b`;\n", {"ok34", "ok35"}),
+])
+def test_residual_error_shapes_keep_calls(tmp_path, src, markers):
+    f = _lower(tmp_path, {"a.ts": src})["a.ts"]
+    assert markers <= set(_all_call_names(f))
+
+
+def test_stray_switch_error_is_not_default_case(tmp_path):
+    f = _lower(tmp_path, {"a.js": "switch (v) { @@ bad3(; case 1: ok(); }\n"})["a.js"]
+    sw = next(s for s in _top(f) if s["k"] == "switch")
+    assert all(c["test"] is not None for c in sw["cases"][:1])
+
+
+def test_function_body_deep_chain_keeps_following_call(tmp_path):
+    chain = "a" + "\n.b()" * 5000
+    f = _lower(tmp_path, {"a.js": f"function g() {{\n{chain};\nfoo();\n}}\n"})["a.js"]
+    g = next(fn for fn in f.functions if fn.name == "g")
+    assert any(x["e"]["k"] == "call" and x["e"]["callee"].get("id") == "foo" for x in g.body)
+
+
+def test_safety_net_adds_nothing_for_well_formed_file(tmp_path):
+    src = ("import express from 'express';\nconst app = express();\n"
+           "class K { m() { return z(1); } x = w(); [key()]() {} }\n"
+           "app.get('/p', async (req, res) => { res.send(new Foo(bar())); });\n"
+           "try { go(); } catch (e) { fail(e); }\nswitch (v) { case 1: one(); }\n")
+    _w(tmp_path, "a.ts", src)
+    model = project.discover(tmp_path)
+    f = frontend_ts._Session(model).file("a.ts")
+    with_net = frontend_ts._lower_one(f)
+    without = frontend_ts._lower_one(f, safety_net=False)
+    to_json = lambda x: json.dumps([vars(fn) for fn in x.functions], default=str, sort_keys=True)
+    assert to_json(with_net) == to_json(without)

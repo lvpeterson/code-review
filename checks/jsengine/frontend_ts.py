@@ -17,6 +17,8 @@ import tree_sitter_javascript as tsjs
 import tree_sitter_typescript as tsts
 from tree_sitter import Language, Node, Parser
 
+from collections import Counter
+
 from checks.jsengine.ir import FileIR, load_file
 from checks.jsengine.project import SOURCE_EXTS, ProjectModel, _decode
 
@@ -749,8 +751,8 @@ class _Lower:
                 buf.append(_unescape(self.f.text(c)))
             elif c.type == "template_substitution":
                 flush()
-                e = _first(c)
-                parts.append(self.ex(e) if e is not None else self.unk(c))
+                kids = _kids(c)
+                parts.extend(self.ex(k) for k in kids) if kids else parts.append(self.unk(c))
         flush()
         return parts
 
@@ -1034,12 +1036,17 @@ class _Lower:
                 c["fields"].append({"name": f.text(nmn) if nmn is not None else "",
                                     "init": self.ex(val) if val is not None else None,
                                     "decorators": self.decorators(pending + list(m.children_by_field_name("decorator")))})
-            elif t not in CLASS_SIGNATURES:
+            elif t not in CLASS_SIGNATURES or n.has_error:
                 # syntax error or unrecognised member: never skipped
                 c["fields"].append({"name": "<error>", "init": self.unk(m), "decorators": []})
                 if t == "ERROR":
                     for ch in _kids(m):
                         c["fields"].append({"name": "<error>", "init": self.ex(ch), "decorators": []})
+            if m.has_error and t in ("public_field_definition", "field_definition"):
+                for ch in m.children:
+                    if ch.type == "ERROR":
+                        c["fields"].append({"name": "<error>", "init": self.unk(ch), "decorators": []})
+                        c["fields"].extend({"name": "<error>", "init": self.ex(k), "decorators": []} for k in _kids(ch))
             pending = []
         return key
 
@@ -1255,7 +1262,7 @@ class _Lower:
             cases = []
             for c in clauses:
                 if c.type not in ("switch_case", "switch_default"):
-                    cases.append({"test": None, "body": self.st(c)})  # error region between clauses
+                    cases.append({"test": self.unk(c), "body": self.st(c)})  # error region between clauses
                     continue
                 v = c.child_by_field_name("value")
                 cases.append({"test": self.ex(v) if v is not None else None,
@@ -1313,6 +1320,9 @@ class _Lower:
             v = m.child_by_field_name("value") if m.type == "enum_assignment" else None
             if v is not None:
                 exprs.append({"k": "expr", "line": self.line(m), "e": self.ex(v)})
+            elif m.type not in ("enum_assignment", "property_identifier", "string", "number", "computed_property_name"):
+                exprs.append({"k": "expr", "line": self.line(m), "e": self.unk(m)})
+                exprs.extend({"k": "expr", "line": self.line(k), "e": self.ex(k)} for k in _kids(m))
         return [{"k": "block", "line": self.line(n), "body": exprs}]
 
     def s_with_statement(self, n):
@@ -1336,7 +1346,144 @@ def _fallback(f: _File) -> dict:
             "classes": [], "top": top}
 
 
-def _lower_one(f: _File) -> FileIR:
+def _tree_call_key(f: _File, n: Node):
+    fn = n.child_by_field_name("function" if n.type == "call_expression" else "constructor")
+    while fn is not None and fn.type in ("parenthesized_expression", "non_null_expression", "as_expression"):
+        fn = _first(fn)
+    name = ""
+    if fn is not None:
+        if fn.type == "identifier" or fn.type in ("import", "super"):
+            name = f.text(fn)
+        elif fn.type == "member_expression":
+            prop = fn.child_by_field_name("property")
+            name = f.text(prop) if prop is not None else ""
+        elif fn.type == "subscript_expression":
+            name = f.str_value(fn.child_by_field_name("index")) or ""
+    return (f.line(n), name)
+
+
+def _ir_call_key(e: dict):
+    c = e["callee"]
+    name = ""
+    if c.get("k") == "name" and c["id"] != "this":
+        name = c["id"]
+    elif c.get("k") == "member":
+        name = c.get("prop") or ""
+    return (e["line"], name)
+
+
+def _count_calls(node, counts: Counter) -> None:
+    stack = [node]  # iterative: lowered chains can be deeper than the recursion limit
+    while stack:
+        x = stack.pop()
+        if isinstance(x, dict):
+            if x.get("k") in ("call", "new") and isinstance(x.get("callee"), dict):
+                counts[_ir_call_key(x)] += 1
+            stack.extend(v for v in x.values() if isinstance(v, (dict, list)))
+        elif isinstance(x, list):
+            stack.extend(v for v in x if isinstance(v, (dict, list)))
+
+
+def _safety_net(f: _File, lw: _Lower, funcs: list[dict]) -> None:
+    """Every call/new in the source must appear in the IR. Any the structural lowering
+    missed (parse-error shapes, odd grammar nesting) is lowered on its own and appended to
+    the innermost lowered enclosing function (module body if none)."""
+    have: Counter = Counter()
+    _count_calls(funcs, have)
+    _count_calls(lw.classes, have)
+    by_id = {fn["id"]: fn for fn in funcs}
+    top = by_id[f"{f.rel}#f0"]
+    nodes = []
+    stack = [f.root]
+    while stack:
+        n = stack.pop()
+        if n.type in ("call_expression", "new_expression") and not (
+                n.type == "call_expression" and n.child_by_field_name("arguments") is not None
+                and n.child_by_field_name("arguments").type == "template_string"):
+            nodes.append(n)
+        stack.extend(reversed(n.named_children))
+    want: Counter = Counter(_tree_call_key(f, n) for n in nodes)
+    lw.scope = f.top_scope
+    covered: set[int] = set()
+    for n in nodes:
+        key = _tree_call_key(f, n)
+        if n.id in covered or have[key] >= want[key]:
+            continue
+        sub = [n]
+        while sub:  # calls nested in this one are part of this lowering (or its unknown)
+            x = sub.pop()
+            covered.add(x.id)
+            sub.extend(x.named_children)
+        try:
+            e = lw.ex(n)
+        except Exception:  # includes RecursionError
+            e = lw.unk(n)
+        target = top
+        p = n.parent
+        while p is not None:
+            fid = f.fids.get(p.id) if p.is_named and p.type in FN_TYPES else None
+            if fid in by_id:
+                target = by_id[fid]
+                break
+            p = p.parent
+        stmt = {"k": "expr", "line": f.line(n), "e": e}
+        target["body"].append(stmt)
+        counts: Counter = Counter()
+        _count_calls(e, counts)
+        have.update(counts)
+        for fn in lw.functions:  # function literals first lowered by the net
+            if fn["id"] not in by_id:
+                by_id[fn["id"]] = fn
+                funcs.append(fn)
+    _textual_net(f, lw, funcs, by_id, top, have)
+
+
+_CALL_TEXT = re.compile(r"([A-Za-z_$][\w$]*(?:\s*\??\.\s*[#A-Za-z_$][\w$]*)*)\s*\(")
+_NOT_CALLS = frozenset({"if", "for", "while", "switch", "catch", "function", "return", "typeof", "with", "await",
+                        "delete", "void", "yield", "new", "class", "super", "import", "do", "else", "case", "throw",
+                        "constructor"})
+
+
+def _textual_net(f: _File, lw: _Lower, funcs: list[dict], by_id: dict, top: dict, have: Counter) -> None:
+    """Parse errors can split `name(...)` across nodes so that no call_expression exists
+    (e.g. a method_signature, or a name and its parens in different ERROR nodes). In
+    statements that contain an error, any `name(` with no matching call in the IR becomes a
+    call whose single argument is an unknown holding the rest of the text."""
+    runs: list[list[Node]] = []
+    for n in f.root.children:  # contiguous erroneous statements: a name and its parens can land in neighbours
+        if n.type == "comment":
+            continue
+        if n.type == "ERROR" or n.has_error:
+            if runs and runs[-1][-1].next_sibling is not None and runs[-1][-1].next_sibling.id == n.id:
+                runs[-1].append(n)
+            else:
+                runs.append([n])
+    for run in runs:
+        start, end = run[0].start_byte, run[-1].end_byte
+        text = f.src[start:end].decode("utf-8", "replace")
+        breaks = [m.end() for m in _LINE_BREAK.finditer(text)]
+        base = f.line_at(start)
+        for m in _CALL_TEXT.finditer(text):
+            parts = [x.strip() for x in re.split(r"\??\.", m.group(1))]
+            if parts[-1] in _NOT_CALLS and len(parts) == 1:
+                continue
+            line = base + bisect.bisect_right(breaks, m.start())
+            if have[(line, parts[-1])] > 0:
+                continue
+            callee: dict = {"k": "name", "line": line, "id": parts[0], "sym": f.sym_of_name(f.top_scope, parts[0]),
+                            "type": None}
+            for prop in parts[1:]:
+                callee = {"k": "member", "line": line, "obj": callee, "prop": prop, "computed": None, "type": None,
+                          "optional": False}
+            rest = {"k": "unknown", "line": line, "text": text[m.end() - 1:m.end() + 199]}
+            e = {"k": "call", "line": line, "callee": callee, "args": [rest], "sym": None, "type": None}
+            have[(line, parts[-1])] += 1
+            inner = [fn for fn in by_id.values() if fn is not top and fn["line"] <= line <= fn["end_line"]]
+            target = min(inner, key=lambda fn: fn["end_line"] - fn["line"]) if inner else top
+            target["body"].append({"k": "expr", "line": line, "e": e})
+
+
+def _lower_one(f: _File, safety_net: bool = True) -> FileIR:
     lw = _Lower(f)
     try:
         top_body = lw.stmts(_kids(f.root))
@@ -1344,6 +1491,8 @@ def _lower_one(f: _File) -> FileIR:
         top = {"id": d["top"], "name": None, "line": 1, "end_line": f.line_at(len(f.src)), "async": False,
                "params": [], "decorators": [], "body": top_body, "class": None}
         funcs = lw.functions + [top]
+        if safety_net:
+            _safety_net(f, lw, funcs)
         funcs.sort(key=lambda x: int(x["id"][x["id"].rindex("#f") + 2:]))
         d["functions"] = funcs
     except RecursionError:
