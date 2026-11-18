@@ -386,6 +386,34 @@ RULES: list[Rule] = [
          + "disable brute-force lockout and password-quality controls; set finite "
          + "limits and a verify function on the profile.",
          post_check="in_profile_statement"),
+
+    # ── Security misconfiguration ──────────────────────────────────────────
+    Rule("PLSQL-CFG-001", "Security Misconfiguration", "HIGH",
+         "Network ACL granted to every host ('*')",
+         r'(?i)\bDBMS_NETWORK_ACL_ADMIN\s*\.\s*(?:APPEND_HOST_ACE|ASSIGN_ACL|CREATE_ACL)\b',
+         "A wildcard host ACL lets the principal reach any network destination "
+         + "from the database, which defeats the allow-list; grant access to the "
+         + "specific hosts and ports the application needs.",
+         post_check="acl_wildcard_host"),
+
+    Rule("PLSQL-CFG-002", "Security Misconfiguration", "HIGH",
+         "ALTER SYSTEM weakens an authentication or file-access setting",
+         r'(?i)\bALTER\s+SYSTEM\s+SET\s+[^;]*?\b(?:remote_os_authent\s*=\s*TRUE'
+         r'|remote_os_roles\s*=\s*TRUE|O7_DICTIONARY_ACCESSIBILITY\s*=\s*TRUE'
+         r'|sec_case_sensitive_logon\s*=\s*FALSE|sql92_security\s*=\s*FALSE'
+         r"|utl_file_dir\s*=\s*'\*'|\"?_trace_files_public\"?\s*=\s*TRUE)",
+         "These parameters trust the client OS, expose data dictionary or trace "
+         + "files, or relax password and privilege checks; leave them at the "
+         + "secure defaults.",
+         match_in_strings=True),
+
+    Rule("PLSQL-CFG-003", "Security Misconfiguration", "MEDIUM",
+         "Default / sample account unlocked",
+         r'(?i)\bALTER\s+USER\s+"?(?:SCOTT|HR|OE|SH|PM|IX|BI|OUTLN|DBSNMP|MDSYS|CTXSYS|XDB'
+         r'|ANONYMOUS|ORDSYS|OLAPSYS|WMSYS|LBACSYS|DIP|MDDATA|SPATIAL_CSW_ADMIN_USR'
+         r'|SPATIAL_WFS_ADMIN_USR)"?\b[^;]*\bACCOUNT\s+UNLOCK\b',
+         "Oracle default and sample accounts have well-known names and often "
+         + "known passwords; keep them locked and expired, or drop them."),
 ]
 
 
@@ -525,9 +553,12 @@ def _post_in_condition(match: re.Match, line_idx: int, view: FileView, facts: Pr
 _SLASH_LINE_RE = re.compile(r"(?m)^[ \t]*/[ \t]*$")
 
 
-def statement_text(view: FileView, line_idx: int, max_scan: int = 4000) -> tuple[int, str]:
+def statement_text(view: FileView, line_idx: int, max_scan: int = 4000,
+                   *, col: int | None = None) -> tuple[int, str]:
     """
-    The statement touching line `line_idx`, anchored at the start of that line:
+    The statement containing offset `view.offsets[line_idx] + col` (the start of
+    line `line_idx` when `col` is None; pass `match.start()` to pick the statement
+    holding the match, not the first one touching the line):
     returns (start offset in view.joined_fm, fully-masked statement text), from
     just after the previous ';' (or a line that is only '/', or the file start)
     to the next ';' inclusive (or a '/' line, exclusive, or the end of file),
@@ -535,7 +566,7 @@ def statement_text(view: FileView, line_idx: int, max_scan: int = 4000) -> tuple
     blanked, so a ';' inside either never splits a statement.
     """
     fm = view.joined_fm
-    pos = view.offsets[line_idx]
+    pos = view.offsets[line_idx] + (col or 0)
     lo = max(0, pos - max_scan)
     back = fm[lo:pos]
     start = lo
@@ -563,7 +594,7 @@ _PROFILE_STMT_RE = re.compile(r"(?i)\b(?:CREATE|ALTER)\s+PROFILE\b")
 
 def _post_in_profile_statement(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     """PLSQL-CRED-004: the setting only matters inside CREATE/ALTER PROFILE."""
-    return bool(_PROFILE_STMT_RE.search(statement_text(view, line_idx)[1]))
+    return bool(_PROFILE_STMT_RE.search(statement_text(view, line_idx, col=match.start())[1]))
 
 
 def _post_rls_disabled(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
@@ -571,7 +602,7 @@ def _post_rls_disabled(match: re.Match, line_idx: int, view: FileView, facts: Pr
     passes FALSE (the argument that turns the policy off)."""
     if match.group("fn").upper() != "ENABLE_POLICY":
         return True
-    start, text = statement_text(view, line_idx)
+    start, text = statement_text(view, line_idx, col=match.start())
     call = text[view.offsets[line_idx] + match.start() - start:]
     return bool(re.search(r"(?i)\bFALSE\b", call))
 
@@ -583,6 +614,8 @@ def _post_assigned_to_out_param(match: re.Match, line_idx: int, view: FileView, 
     if not match.groupdict().get("assign"):
         return True
     var = match.group("target")
+    if view.fully_masked[line_idx][:match.start("target")].rstrip().endswith((".", ":")):
+        return False       # record field g.o or bind :o, not the OUT parameter o
     first, last, ok = view.dialect.block_bounds(view.fully_masked, line_idx)
     if not ok:
         view.unsound_lines.add(line_idx)
@@ -591,6 +624,18 @@ def _post_assigned_to_out_param(match: re.Match, line_idx: int, view: FileView, 
     unit_end = view.offsets[last] + len(view.fully_masked[last])
     decl = re.compile(rf"(?i)\b{re.escape(var)}\s+(?:IN\s+)?OUT\b")
     return decl.search(view.joined_fm, unit_start, unit_end) is not None
+
+
+_ACL_WILDCARD_RE = re.compile(r"(?i)\bhost\s*=>\s*'\*'|[(,]\s*'\*'\s*[,)]")
+
+
+def _post_acl_wildcard_host(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """PLSQL-CFG-001: the ACL call grants a wildcard host (named `host => '*'` or a
+    positional '*' argument). Strings are blanked in the fully-masked text, so the
+    comment-masked text is read over the span statement_text returns, from the call."""
+    start, text = statement_text(view, line_idx, col=match.start())
+    call_from = view.offsets[line_idx] + match.start()
+    return bool(_ACL_WILDCARD_RE.search(view.joined_cm, call_from, start + len(text)))
 
 
 POST_CHECKS.update({
@@ -602,6 +647,7 @@ POST_CHECKS.update({
     "in_profile_statement":  _post_in_profile_statement,
     "rls_disabled":          _post_rls_disabled,
     "assigned_to_out_param": _post_assigned_to_out_param,
+    "acl_wildcard_host":     _post_acl_wildcard_host,
 })
 
 

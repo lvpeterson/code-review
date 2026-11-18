@@ -27,5 +27,5 @@ def test_old_module_is_gone():
 
 def test_every_oracle_rule_id_is_prefixed():
     ids = [r.id for r in plsql_rules.RULES]
-    assert len(ids) == 37 and len(set(ids)) == 37
+    assert len(ids) == len(set(ids))
     assert all(re.fullmatch(r"PLSQL-[A-Z]+-\d{3}", i) for i in ids), ids

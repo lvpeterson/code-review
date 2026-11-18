@@ -33,6 +33,7 @@ EXPECTED_MAPPINGS: dict[str, tuple] = {
     "PLSQL-EXC-004": ("A10", "A05", "API8", "api_surface"),
     "PLSQL-AUTHZ-006": ("A01", "A01", "API1", "api_surface"),
     "PLSQL-CRED-004": ("A07", "A07", "API2", "api_surface"),
+    **{f"PLSQL-CFG-00{n}": ("A02", "A05", "API8", "api_surface") for n in range(1, 4)},
 }
 
 def test_expected_mappings():
@@ -52,6 +53,20 @@ CASES: list[tuple[str, str, bool]] = [    # (rule id, file text, should fire), f
     ("PLSQL-CRED-004", "ALTER PROFILE DEFAULT LIMIT PASSWORD_VERIFY_FUNCTION NULL;\n", True),
     ("PLSQL-CRED-004", "CREATE PROFILE app LIMIT FAILED_LOGIN_ATTEMPTS 5 PASSWORD_LIFE_TIME 90;\n", False),
     ("PLSQL-CRED-004", "-- FAILED_LOGIN_ATTEMPTS UNLIMITED was the old setting\nSELECT 1 FROM dual;\n", False),
+    ("PLSQL-CRED-004", "SELECT 'a;b' FROM d; CREATE PROFILE p LIMIT FAILED_LOGIN_ATTEMPTS UNLIMITED;\n", True),
+    ("PLSQL-CRED-004", "CREATE PROFILE p LIMIT SESSIONS_PER_USER 2; SELECT 1 FROM dual; -- FAILED_LOGIN_ATTEMPTS UNLIMITED\n", False),
+    ("PLSQL-AUTHZ-006", "COMMIT; DBMS_RLS.ENABLE_POLICY('HR','EMP','P', FALSE);\n", True),
+    ("PLSQL-EXC-004", "CREATE OR REPLACE PROCEDURE p(o OUT VARCHAR2) AUTHID CURRENT_USER IS\n  g rec_t;\nBEGIN\n  NULL;\nEXCEPTION WHEN OTHERS THEN g.o := SQLERRM; RAISE;\nEND;\n", False),
+    ("PLSQL-CFG-001", "BEGIN\n  DBMS_NETWORK_ACL_ADMIN.APPEND_HOST_ACE(\n    host => '*',\n    ace  => xs$ace_type(privilege_list => xs$name_list('connect'), principal_name => 'APP', principal_type => xs_acl.ptype_db));\nEND;\n/\n", True),
+    ("PLSQL-CFG-001", "BEGIN\n  DBMS_NETWORK_ACL_ADMIN.APPEND_HOST_ACE(host => 'api.example.com', ace => a);\nEND;\n/\n", False),
+    ("PLSQL-CFG-001", "BEGIN\n  DBMS_NETWORK_ACL_ADMIN.ASSIGN_ACL('a.xml', '*');\nEND;\n/\n", True),
+    ("PLSQL-CFG-002", "ALTER SYSTEM SET remote_os_authent = TRUE SCOPE = SPFILE;\n", True),
+    ("PLSQL-CFG-002", unit("  EXECUTE IMMEDIATE 'ALTER SYSTEM SET sec_case_sensitive_logon = FALSE';\n"), True),
+    ("PLSQL-CFG-002", "ALTER SYSTEM SET remote_os_authent = FALSE SCOPE = SPFILE;\n", False),
+    ("PLSQL-CFG-002", "ALTER SYSTEM SET processes = 300 SCOPE = SPFILE;\n", False),
+    ("PLSQL-CFG-003", "ALTER USER scott ACCOUNT UNLOCK;\n", True),
+    ("PLSQL-CFG-003", "ALTER USER app_owner ACCOUNT UNLOCK;\n", False),
+    ("PLSQL-CFG-003", "ALTER USER scott ACCOUNT LOCK;\n", False),
 ]
 
 @pytest.mark.parametrize("rid,text,fires", CASES)

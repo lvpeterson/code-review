@@ -141,6 +141,9 @@ finding; an Oracle-only repo never gets it.
 | PLSQL-CRED-002 | high | `IDENTIFIED BY` in DDL |
 | PLSQL-CRED-003 | medium | `UTL_HTTP`/`DBMS_LDAP`/`UTL_SMTP` call with two or more string literals |
 | PLSQL-CRED-004 | medium | `FAILED_LOGIN_ATTEMPTS UNLIMITED`, `PASSWORD_LIFE_TIME UNLIMITED` or `PASSWORD_VERIFY_FUNCTION NULL` inside a `CREATE`/`ALTER PROFILE` statement |
+| PLSQL-CFG-001 | high | `DBMS_NETWORK_ACL_ADMIN.APPEND_HOST_ACE`/`ASSIGN_ACL`/`CREATE_ACL` with a wildcard host (`host => '*'` or a positional `'*'`) |
+| PLSQL-CFG-002 | high | `ALTER SYSTEM SET` of `remote_os_authent`/`remote_os_roles`/`O7_DICTIONARY_ACCESSIBILITY` = `TRUE`, `sec_case_sensitive_logon`/`sql92_security` = `FALSE`, `utl_file_dir = '*'` or `_trace_files_public` = `TRUE` (also inside `EXECUTE IMMEDIATE '...'`) |
+| PLSQL-CFG-003 | medium | `ALTER USER <default or sample account> ... ACCOUNT UNLOCK` (SCOTT, HR, OE, SH, OUTLN, DBSNMP, MDSYS, XDB, ...) |
 | PLSQL-NET-001 | medium (review) | `UTL_HTTP` request with no ACL reference in the unit |
 | PLSQL-NET-002 | medium (review) | `UTL_FILE` read or write |
 | PLSQL-NET-003 | high (review) | `DBMS_SCHEDULER` EXTERNAL job (OS command) |
