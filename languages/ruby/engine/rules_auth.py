@@ -99,7 +99,10 @@ def _routes_file_finding(project: RubyProject) -> Finding | None:
         return None
     from languages.ruby.engine.rails_routes import rails_routes
     try:
-        got = rails_routes(project)
+        # Same cache key as languages.ruby._base.cached_rails_routes: the routes are evaluated once per scan.
+        got = project.cache.get("rb_rails_routes")
+        if got is None:
+            got = project.cache["rb_rails_routes"] = rails_routes(project)
         why = "yielded no routes"
     except Exception as e:  # noqa: BLE001 -- unresolved routes are a review item, never clean
         got = []

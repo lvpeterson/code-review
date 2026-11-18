@@ -42,12 +42,12 @@ def test_resources_expands_to_eight_routes_with_put_alias(tmp_path):
     routes = RailsAnalyzer(tmp_path).find_routes()
     assert len(routes) == 8
     by_action = {r.handler_name: (r.methods[0], r.path) for r in routes}
-    assert sorted((r.methods[0], r.path) for r in routes if r.handler_name == "orders#update") == [
-        ("PATCH", "/orders/:id"), ("PUT", "/orders/:id")]
+    # Rails declares the PATCH route first and the PUT alias second.
+    assert [(r.methods, r.path) for r in routes if r.handler_name == "orders#update"] == [
+        (["PATCH"], "/orders/:id"), (["PUT"], "/orders/:id")]
     assert by_action["orders#index"] == ("GET", "/orders")
     assert by_action["orders#show"] == ("GET", "/orders/:id")
     assert by_action["orders#create"] == ("POST", "/orders")
-    assert ("PATCH", "/orders/:id") in {(r.methods[0], r.path) for r in routes if r.handler_name == "orders#update"}
     assert by_action["orders#destroy"] == ("DELETE", "/orders/:id")
 
 

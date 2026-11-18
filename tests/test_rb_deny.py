@@ -863,7 +863,9 @@ def test_helper_conflict_also_on_identity_path(tmp_path):
     body = ("  helpers do\n    def current_user\n      session[:uid]\n    end\n  end\n"
             "  def current_user\n    'x'\n  end\n  before { halt 401 unless current_user }\n")
     p, blk, helpers = _sinatra_filter(tmp_path, body)
-    assert classify_block(p, "App", blk, helpers=helpers)[0] != DENIES
+    v, rs = classify_block(p, "App", blk, helpers=helpers)
+    assert v == UNKNOWN
+    assert any("helper current_user also defined as a method" in r for r in rs)
 
 
 def test_rails_helpers_block_def_keeps_old_unknown_verdict(tmp_path):

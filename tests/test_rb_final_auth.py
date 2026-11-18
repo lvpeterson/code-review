@@ -261,3 +261,30 @@ def test_http_basic_authenticate_with_no_false_authn001(tmp_path):
     res = RailsAnalyzer(tmp_path).analyze()
     assert [r.meta["auth"]["state"] for r in res.routes if r.handler_name.endswith("#index")] == ["protected"]
     assert [f for f in res.findings if f.check_id == "RB-AUTHN-001"] == []
+
+
+# -- M4: reason text ----------------------------------------------------------
+def test_missing_action_reason_says_route_target_not_found(tmp_path):
+    a = resolve(tmp_path, app="", ctrl="  def other\n  end\n")
+    assert a.state == UNKNOWN
+    assert any("route target posts#index not found" in r for r in a.reasons)
+    assert not any("controller class could not be resolved" in r for r in a.reasons)
+
+
+def test_routes_file_finding_reuses_cached_routes(tmp_path):
+    from languages.ruby.engine import rules_auth
+    from languages.ruby.engine.project import get_project
+    from languages.ruby.engine.rails_routes import rails_routes
+    resolve(tmp_path, app="", ctrl=IDX)
+    p = get_project(tmp_path)
+    p.cache["rb_rails_routes"] = rails_routes(p)
+    calls = []
+    orig = rules_auth.__dict__.get("rails_routes")
+    import languages.ruby.engine.rails_routes as rr
+    real = rr.rails_routes
+    rr.rails_routes = lambda proj: calls.append(1) or real(proj)
+    try:
+        assert rules_auth._routes_file_finding(p) is None
+    finally:
+        rr.rails_routes = real
+    assert calls == [] and orig is None

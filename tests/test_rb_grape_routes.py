@@ -280,3 +280,15 @@ def test_api_mounted_at_several_paths_emits_routes_per_path(tmp_path):
     src = "class API < Grape::API\n  get :ping do\n  end\nend\n"
     _, routes = run(tmp_path, {"api.rb": src}, {"API": ["/a", "/b"], "::API": "/a"})
     assert sorted(r.path for r in routes) == ["/a/ping", "/b/ping"]
+
+
+# -- final review: silent drops become gaps ------------------------------------
+@pytest.mark.parametrize("stmt", [
+    "x = get :a do\n    1\n  end",
+    "r = namespace :n do\n    get :b do\n      1\n    end\n  end",
+    "return get(:c) { 1 }",
+])
+def test_grape_route_call_wrapped_in_assignment_is_a_gap(tmp_path, stmt):
+    src = f"class API < Grape::API\n  {stmt}\nend\n"
+    p, routes = run(tmp_path, {"app/api.rb": src, "Gemfile": "gem 'grape'\n"})
+    assert any("not evaluated" in r for r in reasons(p)), reasons(p)

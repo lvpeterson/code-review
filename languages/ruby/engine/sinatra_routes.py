@@ -196,11 +196,11 @@ class _Collector:
         specs); a block that directly holds Sinatra DSL calls is a gap."""
         if e.name in ("draw", "describe", "context", "it", "feature", "scenario", "routes"):
             return
-        for s in e.block.body:
-            x = s.expr
-            if s.kind == "expr" and x is not None and x.kind == "call" and x.receiver is None and x.name in self._DSL:
-                self.gap(file, x.line, f"sinatra: {x.name} inside a {e.name} block not evaluated")
-                return
+        for s in walk_stmts(e.block.body):
+            for x in stmt_exprs(s):
+                if x.kind == "call" and x.name in self._DSL and (x.receiver is None or self._app_receiver(x)):
+                    self.gap(file, x.line, f"sinatra: {x.name} inside a {e.name} block not evaluated")
+                    return
 
     def _call(self, e: Expr, file: str, ctx: _Ctx) -> None:
         n = e.name
@@ -525,11 +525,21 @@ def _classic_enabled(project: RubyProject) -> bool:
         if re.search(r"\bsinatra\b", t, re.I):
             return True
     for fir in project.files.values():
-        for s in fir.top:
-            e = s.expr
-            if (s.kind == "expr" and e is not None and e.kind == "call" and e.receiver is None
-                    and e.name == "require" and e.args and e.args[0].kind == "str" and e.args[0].value == "sinatra"):
-                return True
+        direct = {id(s) for s in fir.top}
+        roots = list(fir.top)
+        for m in fir.top_methods:
+            roots += m.body
+        for c in fir.classes:
+            roots += c.body
+        for s in walk_stmts(roots):
+            for e in stmt_exprs(s):
+                if (e.kind == "call" and e.receiver is None and e.name == "require" and e.args
+                        and e.args[0].kind == "str" and e.args[0].value == "sinatra"):
+                    if not (id(s) in direct and s.expr is e):
+                        # Nested in a conditional / begin / method: still treated as enabling classic mode.
+                        project.gap(fir.path, e.line, "sinatra: require 'sinatra' is nested in a conditional, "
+                                    "block or method; the classic app is assumed to be loaded")
+                    return True
     return False
 
 

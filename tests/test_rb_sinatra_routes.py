@@ -336,3 +336,26 @@ def test_class_level_unmodelled_use_forms_are_flagged(tmp_path):
     flags = {m[0]: m[3] for m in apps["A"].middleware}
     assert flags == {"Rack::Auth::Basic": True, "Rack::Deflater": True}
     assert any("Rack::Deflater" in g.reason for g in p.gaps)
+
+
+# -- final review: silent drops become gaps ------------------------------------
+@pytest.mark.parametrize("src", [
+    "require 'sinatra'\nFoo.each_thing do\n  if ready?\n    get '/x' do\n      1\n    end\n  end\nend\n",
+    "require 'sinatra'\nFoo.each_thing do\n  begin\n    get '/x' do\n      1\n    end\n  rescue StandardError\n  end\nend\n",
+    "require 'sinatra'\nFoo.each_thing do\n  Sinatra::Application.get '/x' do\n    1\n  end\nend\n",
+])
+def test_classic_dsl_nested_in_foreign_block_is_a_gap(tmp_path, src):
+    p, _, _ = run(tmp_path, {"app.rb": src})
+    assert any("not evaluated" in r and "each_thing" in r for r in reasons(p)), reasons(p)
+
+
+def test_nested_require_sinatra_still_enables_classic(tmp_path):
+    src = "begin\n  require 'sinatra'\nrescue LoadError\n  nil\nend\nget '/x' do\n  1\nend\n"
+    files = {"app.rb": src}
+    for rel, text in files.items():
+        w(tmp_path, rel, text)
+    reset_cache()
+    p = get_project(tmp_path)
+    apps, routes = sinatra_apps(p)
+    assert rset(routes) == {("GET", "/x", "<classic>")}
+    assert any("require 'sinatra'" in r for r in reasons(p))

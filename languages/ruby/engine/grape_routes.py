@@ -23,6 +23,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field, replace
 
+from languages.ruby.engine.deny import expr_tree
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
 from languages.ruby.engine.project import RubyProject
 
@@ -33,6 +34,7 @@ _NAMESPACES = ("namespace", "resource", "resources", "group", "segment")
 _FILTERS = ("before", "before_validation", "after_validation")
 _IGNORED_FILTERS = ("after",)
 _AUTH_DSL = ("http_basic", "http_digest", "auth")
+_WRAPPED_DSL = VERBS + _NAMESPACES + _FILTERS + ("route", "route_param", "prefix", "version", "mount", "helpers")
 _CONST_KEY = re.compile(r"^<const:(.*?)>(#\d+)?$")
 
 
@@ -214,6 +216,12 @@ class _Walker:
         elif s.kind == "expr" and e is not None and e.kind == "call" and e.block is not None:
             sub = replace(ctx, dyn=ctx.dyn or f"inside a {e.name} block")
             self.body(e.block.body, sub, stack)
+        else:
+            # A DSL call wrapped in an assignment / return / other expression is not evaluated.
+            for root in (s.expr, s.cond, s.target):
+                for x in expr_tree(root):
+                    if x.kind == "call" and x.receiver is None and x.name in _WRAPPED_DSL:
+                        self.gap(x.line, f"grape: {x.name} inside a {s.kind} expression not evaluated")
         return ctx
 
     def call(self, e: Expr, ctx: _Ctx, stack: tuple[str, ...]) -> _Ctx:

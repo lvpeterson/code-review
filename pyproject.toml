@@ -46,7 +46,6 @@ packages = [
 
 [tool.setuptools.package-data]
 "checks.dnl" = ["data/*.json"]
-"languages.ruby.engine" = ["data/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

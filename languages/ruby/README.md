@@ -160,8 +160,6 @@ the first Ruby result. The engine records gaps for, among others:
 - `mount` ignores inline `constraints:` / `defaults:` options; an engine's
   routes are looked up from its `lib/` directory only.
 - A Rack middleware is matched by its constant name only, across mounts.
-- A DSL call nested under `if` / `begin` inside a foreign block, or a
-  receiver-style DSL inside a foreign block, may be dropped without a gap.
 - A `skip_after_action` nested in a block, conditional or `with_options` still makes the controller's auth `unknown` (conservative); top-level ones do not.
 - Callbacks given as `method(:name)` objects and a `private_constant` /
   `module_function` / `protected` sym are handled conservatively; a gem

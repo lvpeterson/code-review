@@ -41,11 +41,6 @@ class ClassInfo:
     singleton_methods: dict[str, MethodIR] = field(default_factory=dict)
 
 
-def _prefixes(name: str) -> list[str]:
-    parts = name.split("::")
-    return ["::".join(parts[: i + 1]) for i in range(len(parts))]
-
-
 def _walk_exprs(stmts, out_names: set[str]) -> None:
     """Collect every call name reachable in stmts (deep)."""
     def ex(e: Expr | None) -> None:

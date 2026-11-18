@@ -725,7 +725,11 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
         if not auth_src:
             unknowns.append("mounted Rack app: authentication is not modelled (no authenticating route context)")
     elif cls is None:
-        unknowns.append("controller class could not be resolved")
+        ref, act = getattr(route, "controller", None), getattr(route, "action", None)
+        if getattr(route, "kind", None) == "action" and ref and act and "{" not in ref:
+            unknowns.append(f"route target {ref}#{act} not found")
+        else:
+            unknowns.append("controller class could not be resolved")
     else:
         evs, hiding = _class_events(project, cls)
         active, removed, skip_unk = _replay(evs, name)

@@ -1219,6 +1219,3 @@ def classify_block(project: RubyProject, cls: str | None, block: Block | list[St
         return UNKNOWN, ctx
     return _Run(project, cls, depth, f, helpers).verdict(stmts)
 
-
-# Public names for the auth resolver; the underscore aliases stay for compatibility.
-_expr_tree, _stmt_exprs, _walk_stmts, _tri = expr_tree, stmt_exprs, walk_stmts, tri
