@@ -176,13 +176,25 @@ class PyProject:
             self._local[mod.name] = local
 
     def _find(self, importer: Module, name: str) -> Optional[Module]:
-        """Module `name` as imported from `importer`: its Lambda root first, then the project."""
+        """Module `name` as imported from `importer`: its Lambda root first, then the project's
+        normal resolution, then a module or package in the importer's own directory (what Python
+        finds for a script run from that directory)."""
         local = self._local.get(importer.name)
         if local:
             got = local.get(name)
             if got is not None:
                 return got
-        return self.module(name)
+        got = self.module(name)
+        if got is not None:
+            return got
+        parts = tuple(importer.pf.rel.replace("\\", "/").split("/"))[:-1]
+        base = "/".join(parts + tuple(name.split(".")))
+        return self._by_rel.get(base + ".py") or self._by_rel.get(base + "/__init__.py")
+
+    def module_for_import(self, importer: str, name: str) -> Optional[Module]:
+        """The project module an import of `name` in module `importer` refers to."""
+        m = self.module(importer)
+        return self._find(m, name) if m is not None else self.module(name)
 
     def _scan_skipped(self, scanned: set, candidate_names) -> None:
         """Record .py files inside the target that were skipped (vendored, virtualenv,

@@ -344,7 +344,7 @@ class _Walker:
             if router is not None:
                 self._expand_router(router, prefix)
                 return
-        m = project.module(project.qualify(mod.name, d))
+        m = project.module_for_import(mod.name, project.qualify(mod.name, d))
         if m is not None:
             self.walk_module(m, prefix)
             return

@@ -173,3 +173,44 @@ def test_flask_auth_unchanged_with_handler_in_same_dir(tmp_path):
     before = states()
     make_tree(tmp_path, {"d/h.py": "def handler(event, context):\n    return {}\n"})
     assert states() == before
+
+
+_GUARD_REAL = ("from flask import session, abort\nfrom functools import wraps\n"
+               "def login_required(f):\n    @wraps(f)\n    def w(*a, **k):\n        if 'u' not in session:\n"
+               "            abort(401)\n        return f(*a, **k)\n    return w\n")
+_GUARD_NOOP = "def login_required(f):\n    return f\n"
+
+
+def _svc_auth(tmp_path, guard, with_handler):
+    from languages.python.flask_analyzer import FlaskAnalyzer
+    clear_project_cache()
+    files = {"requirements.txt": "flask\n", "svc/guards.py": guard,
+             "svc/views.py": "from guards import login_required\n@login_required\ndef a():\n    return ''\n",
+             "svc/app.py": "from flask import Flask\nfrom views import a\napp = Flask(__name__)\n"
+                           "app.add_url_rule('/a', view_func=a)\n"}
+    if with_handler:
+        files["svc/h.py"] = "def handler(event, context):\n    return {}\n"
+    make_tree(tmp_path, files)
+    an = FlaskAnalyzer(tmp_path)
+    an.peer_frameworks = ["flask"]
+    res = an.analyze()
+    return ([(r.path, r.meta.get("auth_state")) for r in an.find_routes()],
+            sorted(f.check_id for f in res.findings if f.check_id == "PY-AUTHZ-004"))
+
+
+def test_sibling_import_resolution_is_independent_of_handler_files(tmp_path):
+    for guard in (_GUARD_REAL, _GUARD_NOOP):
+        a = _svc_auth(tmp_path / "a", guard, False)
+        b = _svc_auth(tmp_path / "b", guard, True)
+        assert a == b
+    noop = _svc_auth(tmp_path / "c", _GUARD_NOOP, False)
+    assert noop[1] == ["PY-AUTHZ-004"]
+
+
+def test_root_module_wins_over_sibling_when_normal(tmp_path):
+    from checks.py.project import get_project
+    clear_project_cache()
+    make_tree(tmp_path, {"util.py": "def f():\n    pass\n", "pkg/util.py": "def f():\n    pass\n",
+                         "pkg/m.py": "import util\n"})
+    p = get_project(tmp_path)
+    assert p.module_for_import("pkg.m", "util").pf.rel.replace("\\", "/") == "util.py"

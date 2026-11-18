@@ -492,7 +492,7 @@ def module_imports(project, name: str) -> set:
     for t in targets:
         parts = t.split(".")
         for i in range(len(parts), 0, -1):
-            m = project.module(".".join(parts[:i]))
+            m = project.module_for_import(name, ".".join(parts[:i]))
             if m is not None:
                 out.add(m.name)
     return out
