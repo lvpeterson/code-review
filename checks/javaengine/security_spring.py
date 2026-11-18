@@ -1,0 +1,1043 @@
+"""Spring Security model: filter chains, ignoring rules and method security.
+
+Chains are parsed from the lowered syntax tree (never regex). Anything that cannot
+be resolved makes the chain `resolvable=False` with a reason, and `select` reports
+`ambiguous=True` whenever an unresolvable chain or rule could have matched -- an
+unknown is never presented as protected.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from functools import lru_cache
+
+from checks.javaengine.ir import FileIR, Method, TypeDecl, iter_types
+
+UNRESOLVED_PATH = "<unresolved>"
+
+_CHAIN_TYPES = {"SecurityFilterChain", "SecurityWebFilterChain", "DefaultSecurityFilterChain"}
+_BUILDER_TYPES = {"HttpSecurity", "ServerHttpSecurity"}
+_AUTHZ = {"authorizeHttpRequests", "authorizeRequests", "authorizeExchange"}
+_REGISTRY_MATCHERS = {"requestMatchers", "antMatchers", "mvcMatchers", "regexMatchers",
+                      "pathMatchers"}
+_ALWAYS_CHAIN_LEVEL = {"securityMatcher", "securityMatchers", "antMatcher", "mvcMatcher",
+                       "regexMatcher"}
+_VERBS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE"}
+_VERDICTS = {
+    "permitAll": "permitAll", "denyAll": "denyAll", "authenticated": "authenticated",
+    "fullyAuthenticated": "authenticated", "rememberMe": "authenticated",
+    "anonymous": "anonymous", "hasRole": "role", "hasAnyRole": "role",
+    "hasAuthority": "role", "hasAnyAuthority": "role", "hasIpAddress": "role",
+}
+_ORDER_CONSTANTS = {"HIGHEST_PRECEDENCE": -(2 ** 31), "LOWEST_PRECEDENCE": 2 ** 31 - 1}
+_BASIC_AUTH_ORDER = 2 ** 31 - 1 - 5
+_ADAPTER_DEFAULT_ORDER = 100
+_NO, _MAYBE, _YES = 0, 1, 2
+
+
+@dataclass
+class MatchRule:
+    patterns: list[str] | None
+    methods: list[str] | None
+    verdict: str
+    file: str
+    line: int
+    # Additions with defaults (not in the brief's signature): `regex` marks regexMatchers
+    # patterns, `resolved=False` marks a matcher whose arguments could not be resolved
+    # (patterns is then `[]`, never `None`), `reason` says why.
+    regex: bool = False
+    resolved: bool = True
+    reason: str = ""
+
+
+@dataclass
+class Chain:
+    name: str
+    file: str
+    line: int
+    order: int | None
+    matchers: list[str] | None
+    rules: list[MatchRule]
+    resolvable: bool
+    reason: str
+    reactive: bool
+    calls: list[dict]
+    matchers_resolved: bool = True   # False: `matchers` is incomplete, any request might match
+    matchers_regex: bool = False     # `matchers` are regular expressions
+    order_unknown: bool = False      # @Order present but not resolvable
+
+
+@dataclass
+class MethodSecurity:
+    pre_post: bool
+    secured: bool
+    jsr250: bool
+    source: tuple[str, int] | None
+
+
+@dataclass
+class SecurityModel:
+    chains: list[Chain]
+    ignoring: list[MatchRule]
+    starter: bool
+    external_config: str | None
+    method_security: MethodSecurity
+
+
+def build(model) -> SecurityModel:
+    cached = model.cache.get("security")
+    if cached is None:
+        cached = model.cache["security"] = _Builder(model).run()
+    return cached
+
+
+# -- Ant / regex matching ----------------------------------------------------
+
+def _segments(path: str) -> list[str]:
+    path = path.strip("/")
+    return path.split("/") if path else []
+
+
+def _seg_regex(ps: str) -> re.Pattern | None:
+    out: list[str] = []
+    i = 0
+    while i < len(ps):
+        c = ps[i]
+        if c == "?":
+            out.append("[^/]")
+        elif c == "*":
+            out.append("[^/]*")
+        elif c == "{":
+            depth, j = 1, i + 1
+            while j < len(ps) and depth:
+                depth += (ps[j] == "{") - (ps[j] == "}")
+                j += 1
+            if depth:
+                return None
+            inner = ps[i + 1:j - 1]
+            _, colon, rx = inner.partition(":")
+            out.append(f"(?:{rx})" if colon else "[^/]+")
+            i = j
+            continue
+        else:
+            out.append(re.escape(c))
+        i += 1
+    try:
+        return re.compile("".join(out))
+    except re.error:
+        return None
+
+
+def _seg_match(ps: str, seg: str) -> int:
+    if "{" in seg:  # a path-variable segment of a route template: any value
+        plain = re.fullmatch(r"\*|\{[^{}:]*\}", ps)
+        return _YES if plain else _MAYBE
+    rx = _seg_regex(ps)
+    if rx is None:
+        return _MAYBE
+    return _YES if rx.fullmatch(seg) else _NO
+
+
+def _ant(pattern: str, path: str) -> int:
+    pat, segs = _segments(pattern), _segments(path)
+
+    @lru_cache(maxsize=None)
+    def go(i: int, j: int) -> int:
+        if i == len(pat):
+            return _YES if j == len(segs) else _NO
+        ps = pat[i]
+        if ps == "**":
+            best = go(i + 1, j)
+            if j < len(segs):
+                best = max(best, go(i, j + 1))
+            return best
+        if ps.startswith("{*") and ps.endswith("}"):
+            return _YES  # PathPattern: the rest of the path
+        if j == len(segs):
+            return _NO
+        m = _seg_match(ps, segs[j])
+        return _NO if m == _NO else min(m, go(i + 1, j + 1))
+
+    return go(0, 0)
+
+
+def _regex(rx: str, path: str) -> int:
+    try:
+        pat = re.compile(rx)
+    except re.error:
+        return _MAYBE
+    if "{" in path:
+        return _MAYBE
+    bare = path.rstrip("/") or "/"
+    return _YES if any(pat.fullmatch(p) for p in (bare, bare + "/")) else _NO
+
+
+def _patterns_match(patterns: list[str], regex: bool, path: str) -> int:
+    best = _NO
+    for p in patterns:
+        best = max(best, _regex(p, path) if regex else _ant(p, path))
+    return best
+
+
+def _norm_path(path: str) -> str:
+    path = re.split(r"[?#]", path, maxsplit=1)[0]
+    return path if path.startswith("/") else "/" + path
+
+
+def _method_match(methods: list[str] | None, method: str) -> int:
+    if methods is None:
+        return _YES
+    m = (method or "").upper()
+    if m in methods:
+        return _YES
+    return _NO if m in _VERBS else _MAYBE
+
+
+def _rule_match(r: MatchRule, path: str, method: str) -> int:
+    pm = _method_match(r.methods, method)
+    if pm == _NO:
+        return _NO
+    if r.patterns is None:
+        return pm
+    if not r.resolved:
+        return min(_MAYBE, pm)
+    return min(_patterns_match(r.patterns, r.regex, path), pm)
+
+
+def _chain_match(c: Chain, path: str) -> int:
+    if c.matchers is None:
+        return _YES
+    m = _patterns_match(c.matchers, c.matchers_regex, path)
+    if not c.matchers_resolved:
+        return max(m, _MAYBE)
+    return m
+
+
+def select(sec: SecurityModel, path: str, method: str) -> tuple[Chain | None, MatchRule | None, bool]:
+    """(owning chain, first matching rule, ambiguous) for a request."""
+    if path == UNRESOLVED_PATH:
+        return None, None, True
+    amb = any(not r.resolved for r in sec.ignoring)
+    path = _norm_path(path)
+    keyed = sorted(enumerate(sec.chains), key=lambda p: (
+        0 if p[1].order_unknown else 1,
+        p[1].order if p[1].order is not None else 2 ** 40, p[0]))
+    ordered = [c for _, c in keyed]
+    owner: Chain | None = None
+    for pos, ch in enumerate(ordered):
+        m = _chain_match(ch, path)
+        if m == _NO:
+            continue
+        if m == _MAYBE or ch.order_unknown or not ch.resolvable:
+            amb = True
+        if m == _YES:
+            owner = ch
+            for other in ordered[pos + 1:]:
+                if (not other.order_unknown and other.order == ch.order
+                        and _chain_match(other, path) != _NO):
+                    amb = True  # equal order: Spring's pick between them is not defined
+            break
+    if owner is None:
+        return None, None, amb
+    for r in owner.rules:
+        m = _rule_match(r, path, method)
+        if m == _NO:
+            continue
+        if m == _MAYBE or not r.resolved:
+            amb = True
+            continue
+        return owner, r, amb
+    return owner, None, amb
+
+
+def ignored(sec: SecurityModel, path: str, method: str) -> tuple[MatchRule | None, bool]:
+    """(first `ignoring` rule that definitely matches, an unresolved one might)."""
+    if path == UNRESOLVED_PATH:
+        return None, True
+    path = _norm_path(path)
+    amb = False
+    for r in sec.ignoring:
+        m = _rule_match(r, path, method)
+        if m == _NO:
+            continue
+        if m == _MAYBE or not r.resolved:
+            amb = True
+            continue
+        return r, amb
+    return None, amb
+
+
+# -- expression helpers ------------------------------------------------------
+
+def _simple(name: str | None) -> str:
+    out, depth = [], 0
+    for ch in name or "":
+        depth += (ch == "<") - (ch == ">")
+        if depth == 0 and ch != ">":
+            out.append(ch)
+    return "".join(out).replace("[]", "").strip().rsplit(".", 1)[-1]
+
+
+def _dotted(e) -> str | None:
+    if not isinstance(e, dict):
+        return None
+    if e.get("k") == "name":
+        return e["id"]
+    if e.get("k") == "field":
+        base = _dotted(e.get("obj"))
+        return f"{base}.{e['name']}" if base else None
+    return None
+
+
+def _render(e, depth: int = 0) -> str:
+    if not isinstance(e, dict) or depth > 4:
+        return "..."
+    k = e.get("k")
+    if k == "name":
+        return e["id"]
+    if k == "field":
+        return f"{_render(e.get('obj'), depth + 1)}.{e['name']}"
+    if k == "call":
+        obj = e.get("obj")
+        head = f"{_render(obj, depth + 1)}." if obj is not None else ""
+        return f"{head}{e['name']}({', '.join(_render(a, depth + 1) for a in e.get('args') or [])})"
+    if k == "lit":
+        return repr(e.get("v"))
+    if k == "new":
+        return f"new {e['type']}(...)"
+    if k == "lambda":
+        return "<lambda>"
+    return f"<{k}>"
+
+
+def _has_name(node, names: set[str]) -> bool:
+    if isinstance(node, dict):
+        if node.get("k") == "name" and node.get("id") in names:
+            return True
+        return any(_has_name(v, names) for key, v in node.items()
+                   if key != "anon" and isinstance(v, (dict, list)))
+    if isinstance(node, list):
+        return any(_has_name(v, names) for v in node)
+    return False
+
+
+def _unwind(expr) -> tuple[dict | None, list[dict]]:
+    calls: list[dict] = []
+    cur = expr
+    while isinstance(cur, dict) and cur.get("k") == "call" and cur.get("obj") is not None:
+        calls.append(cur)
+        cur = cur["obj"]
+    calls.reverse()
+    return cur, calls
+
+
+def _local_env(m: Method) -> dict[str, dict]:
+    """Locals of `m` that are declared once, never reassigned and have an initializer."""
+    decls: dict[str, list] = {}
+    blocked: set[str] = set()
+
+    def walk(n) -> None:
+        if isinstance(n, dict):
+            k = n.get("k")
+            if k == "local" and "name" in n:
+                decls.setdefault(n["name"], []).append(n.get("init"))
+            elif k == "foreach" and "name" in n:
+                blocked.add(n["name"])
+            elif k == "lambda":
+                blocked.update(n.get("params") or [])
+            elif k == "assign":
+                blocked.add(_dotted(n.get("target")) or "")
+            elif k == "unary" and str(n.get("op", "")).replace("post", "") in ("++", "--"):
+                blocked.add(_dotted(n.get("e")) or "")
+            elif k is None and "types" in n and "name" in n:
+                blocked.add(n["name"])
+            for key, v in n.items():
+                if key != "anon" and isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(n, list):
+            for v in n:
+                walk(v)
+
+    walk(m.body or [])
+    blocked.update(p.name for p in m.params)
+    return {n: i[0] for n, i in decls.items()
+            if len(i) == 1 and i[0] is not None and n not in blocked}
+
+
+_LIST_HEADS = {"List", "Set", "Arrays", "Stream"}
+
+
+def _normalize(e, env: dict[str, dict], depth: int = 0):
+    """Substitute effectively-final locals and fold array/list literals into `array`."""
+    if not isinstance(e, dict) or depth > 8:
+        return e
+    k = e.get("k")
+    if k == "name" and e["id"] in env:
+        return _normalize(env[e["id"]], env, depth + 1)
+    if k == "newarray" and e.get("items") is not None:
+        return {"k": "array", "items": [_normalize(i, env, depth + 1) for i in e["items"]],
+                "line": e.get("line", 0)}
+    if k == "bin":
+        return {**e, "l": _normalize(e["l"], env, depth + 1), "r": _normalize(e["r"], env, depth + 1)}
+    if k == "call":
+        obj, name, args = e.get("obj"), e["name"], e.get("args") or []
+        head = _dotted(obj)
+        if head is not None and head.rsplit(".", 1)[-1] in _LIST_HEADS and name in ("of", "asList"):
+            items = [_normalize(a, env, depth + 1) for a in args]
+            if len(items) == 1 and items[0].get("k") == "array":
+                return items[0]
+            return {"k": "array", "items": items, "line": e.get("line", 0)}
+        if name == "toArray" and obj is not None:
+            inner = _normalize(obj, env, depth + 1)
+            if isinstance(inner, dict) and inner.get("k") == "array":
+                return inner
+    return e
+
+
+# -- builder walk ------------------------------------------------------------
+
+@dataclass
+class _Spec:
+    kind: str = "matchers"        # matchers | any | skip
+    patterns: list[str] = field(default_factory=list)
+    methods: list[str] | None = None
+    regex: bool = False
+    resolved: bool = True
+    reason: str = ""
+    line: int = 0
+
+
+@dataclass
+class _State:
+    mode: str
+    pending: _Spec | None = None
+
+
+class _Walk:
+    """Walks one bean/configure method and gathers the chain (or ignoring) rules."""
+
+    def __init__(self, bld: "_Builder", f: FileIR, t: TypeDecl, m: Method, kind: str) -> None:
+        self.b = bld
+        self.f, self.t, self.m, self.kind = f, t, m, kind
+        self.env = _local_env(m)
+        self.rules: list[MatchRule] = []
+        self.matchers: list[str] | None = None
+        self.matchers_resolved = True
+        self.matchers_regex = False
+        self.groups = 0
+        self.reasons: list[str] = []
+        self.calls: list[dict] = []
+        self.known: set[str] = set()
+
+    # -- flags and statements
+
+    def flag(self, reason: str) -> None:
+        if reason not in self.reasons:
+            self.reasons.append(reason)
+
+    def run(self, params: set[str], mode: str, body: list[dict] | None = None) -> None:
+        aliases = {p: mode for p in params}
+        self.known |= params
+        self.stmts(self.m.body if body is None else body, aliases, True)
+
+    def stmts(self, stmts, aliases: dict[str, str], top: bool) -> None:
+        for st in stmts or []:
+            if isinstance(st, dict):
+                self.stmt(st, aliases, top)
+
+    def stmt(self, st: dict, aliases: dict[str, str], top: bool) -> None:
+        k = st.get("k")
+        if k == "local":
+            init = st.get("init")
+            if init is None:
+                return
+            if isinstance(init, dict) and init.get("k") == "name" and init["id"] in aliases:
+                aliases[st["name"]] = aliases[init["id"]]
+                self.known.add(st["name"])
+                return
+            res = self.chain(init, aliases, top)
+            if res is not None:
+                aliases[st["name"]] = ("http" if _simple(st.get("type")) in _BUILDER_TYPES
+                                       else res.mode)
+                self.known.add(st["name"])
+        elif k in ("expr", "return"):
+            if st.get("e") is not None:
+                self.chain(st["e"], aliases, top)
+        elif k == "block":
+            self.stmts(st.get("body"), aliases, top)
+        elif k in ("local_class", "break", "continue", "empty"):
+            return
+        elif _has_name(st, self.known):
+            self.flag(f"security builder used inside a {k} statement (conditional or looped "
+                      "configuration is not modeled)")
+
+    def chain(self, expr, aliases: dict[str, str], top: bool) -> _State | None:
+        root, calls = _unwind(expr)
+        if not (isinstance(root, dict) and root.get("k") == "name" and root["id"] in aliases):
+            if _has_name(expr, self.known):
+                self.flag(f"security builder passed to unanalyzed code ({_render(expr)})")
+            return None
+        st = _State(aliases[root["id"]])
+        for c in calls:
+            if top:
+                self.calls.append(c)
+            self.apply(c, st, top)
+        if st.pending is not None:
+            self.flag(f"{st.pending.kind} matcher at line {st.pending.line} has no authorization verdict")
+        return st
+
+    def lambda_body(self, lam: dict, mode: str, what: str) -> None:
+        params = lam.get("params") or []
+        if len(params) != 1:
+            self.flag(f"{what} lambda has no usable parameter")
+            return
+        body = lam.get("body")
+        stmts = body if isinstance(body, list) else [{"k": "expr", "e": body, "line": lam.get("line", 0)}]
+        added = params[0] not in self.known
+        self.known.add(params[0])
+        self.stmts(stmts, {params[0]: mode}, False)
+        if added:
+            self.known.discard(params[0])
+
+    # -- calls
+
+    def apply(self, c: dict, st: _State, top: bool) -> None:
+        name, args = c["name"], c.get("args") or []
+        for a in args:
+            handled = (isinstance(a, dict) and a.get("k") == "lambda"
+                       and (name in _AUTHZ or name in ("securityMatchers", "requestMatchers")))
+            if not handled and _has_name(a, self.known):
+                self.flag(f"security builder passed to {name}()")
+        if self.kind == "web":
+            self.apply_web(c, st)
+            return
+        mode = st.mode
+        if name == "and" and not args:
+            self.check_pending(st)
+            st.mode = "http"
+        elif mode in ("http", "other"):
+            self.apply_builder(c, st, name, args)
+        elif mode == "registry":
+            self.apply_registry(c, st, name, args)
+        elif mode == "matcher_cfg" and name in _REGISTRY_MATCHERS:
+            self.add_chain_matchers(self.spec(name, args, c), new_group=False)
+
+    def check_pending(self, st: _State) -> None:
+        if st.pending is not None:
+            self.flag(f"matcher at line {st.pending.line} has no authorization verdict")
+            st.pending = None
+
+    def apply_builder(self, c: dict, st: _State, name: str, args: list[dict]) -> None:
+        if name == "disable" and not args and st.mode == "other":
+            st.mode = "http"
+        elif name in _AUTHZ:
+            if not args:
+                st.mode = "registry"
+            elif isinstance(args[0], dict) and args[0].get("k") == "lambda":
+                self.lambda_body(args[0], "registry", name)
+                st.mode = "http"
+            else:
+                self.flag(f"{name} argument {_render(args[0])} is not an inline lambda")
+                st.mode = "http"
+        elif name in _ALWAYS_CHAIN_LEVEL or (st.mode == "http" and name in ("requestMatcher", "requestMatchers")):
+            self.chain_level(c, st, name, args)
+        elif name in ("apply", "with"):
+            self.flag(f"custom configurer applied with {name}() is not analyzed")
+            st.mode = "http"
+        elif not args:
+            st.mode = "other"
+
+    def chain_level(self, c: dict, st: _State, name: str, args: list[dict]) -> None:
+        if len(args) == 1 and isinstance(args[0], dict) and args[0].get("k") == "lambda":
+            self.groups += 1
+            self.lambda_body(args[0], "matcher_cfg", name)
+            st.mode = "http"
+        elif not args:
+            self.groups += 1
+            st.mode = "matcher_cfg"
+        else:
+            self.add_chain_matchers(self.spec(name, args, c), new_group=True)
+            st.mode = "http"
+
+    def add_chain_matchers(self, sp: _Spec, new_group: bool) -> None:
+        if new_group:
+            self.groups += 1
+        if self.groups > 1:
+            self.flag("more than one securityMatcher/requestMatcher group on the chain")
+        if not sp.resolved:
+            self.matchers_resolved = False
+            self.flag(sp.reason)
+        if sp.methods:
+            self.matchers_resolved = False
+            self.flag("securityMatcher restricted by HTTP method is not modeled")
+        if self.matchers is not None and sp.patterns and self.matchers_regex != sp.regex:
+            self.flag("securityMatcher mixes regex and ant patterns")
+            self.matchers_resolved = False
+        if sp.patterns or self.matchers is None:
+            self.matchers_regex = sp.regex if sp.patterns else self.matchers_regex
+        self.matchers = (self.matchers or []) + sp.patterns
+
+    def apply_registry(self, c: dict, st: _State, name: str, args: list[dict]) -> None:
+        if name in _REGISTRY_MATCHERS or name in ("matchers", "anyRequest", "anyExchange",
+                                                  "dispatcherTypeMatchers"):
+            self.check_pending(st)
+            st.pending = self.registry_spec(name, args, c)
+        elif name == "servletPath" and st.pending is not None:
+            st.pending.resolved = False
+            st.pending.reason = st.pending.reason or "servletPath qualifier is not modeled"
+        elif st.pending is not None:
+            self.emit(st, self.verdict(name, args), c)
+
+    def registry_spec(self, name: str, args: list[dict], c: dict) -> _Spec:
+        line = self.line_of(c)
+        if name in ("anyRequest", "anyExchange"):
+            return _Spec("any", line=line)
+        if name == "dispatcherTypeMatchers":
+            texts = [_dotted(a) or "" for a in args]
+            if texts and all(t.rsplit(".", 1)[-1] in ("FORWARD", "ERROR", "INCLUDE", "ASYNC")
+                             for t in texts):
+                return _Spec("skip", line=line)
+            return _Spec(patterns=[], resolved=False, line=line,
+                         reason="dispatcherTypeMatchers includes the request dispatch or is unresolved")
+        if name == "matchers":
+            return _Spec(patterns=[], resolved=False, line=line,
+                         reason="matchers(...) with exchange matcher objects is not modeled")
+        return self.spec(name, args, c)
+
+    def emit(self, st: _State, verdict: str, c: dict) -> None:
+        sp, st.pending = st.pending, None
+        if sp is None or sp.kind == "skip":
+            return
+        if not sp.resolved:
+            self.flag(sp.reason)
+        self.rules.append(MatchRule(
+            None if sp.kind == "any" else (sp.patterns if sp.resolved else []),
+            sp.methods, verdict, self.t.file, sp.line, sp.regex, sp.resolved,
+            "" if sp.resolved else sp.reason))
+
+    def apply_web(self, c: dict, st: _State) -> None:
+        name = c["name"]
+        if name == "ignoring" and st.mode == "web":
+            st.mode = "ignoring"
+        elif st.mode == "ignoring" and name in _REGISTRY_MATCHERS:
+            sp = self.spec(name, c.get("args") or [], c)
+            self.rules.append(MatchRule(sp.patterns if sp.resolved else [], sp.methods, "permitAll",
+                                        self.t.file, sp.line, sp.regex, sp.resolved,
+                                        "" if sp.resolved else sp.reason))
+
+    # -- verdicts
+
+    def verdict(self, name: str, args: list[dict]) -> str:
+        if name in _VERDICTS:
+            return _VERDICTS[name]
+        if name != "access" or len(args) != 1:
+            return "unknown"
+        arg = _normalize(args[0], self.env)
+        if isinstance(arg, dict) and arg.get("k") == "new" and \
+                _simple(arg.get("type")) == "WebExpressionAuthorizationManager" and arg.get("args"):
+            arg = _normalize(arg["args"][0], self.env)
+        vals = self.b.index.string_values(arg, self.f, self.t, self.m)
+        if not vals:
+            return "unknown"
+        found = {_spel_verdict(v) for v in vals}
+        return found.pop() if len(found) == 1 else "unknown"
+
+    # -- matcher arguments
+
+    def line_of(self, c: dict) -> int:
+        lines = [a["line"] for a in c.get("args") or [] if isinstance(a, dict) and a.get("line")]
+        return min(lines) if lines else c.get("line", 0)
+
+    def spec(self, name: str, args: list[dict], c: dict) -> _Spec:
+        sp = _Spec(line=self.line_of(c))
+        pairs: list[tuple[str, str | None]] = []
+        kinds: set[str] = set()
+        bad: str | None = None
+        method: str | None = None
+        for raw in args:
+            a = _normalize(raw, self.env)
+            http = self._http_method(a)
+            if http is not None:
+                method = http
+                continue
+            got = self._matcher_object(a)
+            if got is not None:
+                items, rx, err = got
+                if err:
+                    bad = bad or err
+                else:
+                    kinds.add("regex" if rx else "ant")
+                    pairs.extend(items)
+                continue
+            vals = self.b.index.string_values(a, self.f, self.t, self.m)
+            if vals is None:
+                bad = bad or f"{name} argument {_render(raw)} could not be resolved"
+            else:
+                kinds.add("regex" if name.startswith("regex") else "ant")
+                pairs.extend((v, None) for v in vals)
+        if len(kinds) > 1:
+            bad = bad or f"{name} mixes regex and ant matchers"
+        sp.regex = "regex" in kinds
+        if bad:
+            sp.resolved, sp.reason, sp.patterns = False, bad, []
+            sp.methods = [method] if method else None
+            return sp
+        verbs = {m for _, m in pairs if m}
+        if (method and verbs) or len(verbs) > 1 or (verbs and any(m is None for _, m in pairs)):
+            sp.resolved, sp.reason = False, f"{name} mixes matchers with different HTTP methods"
+        sp.patterns = [p for p, _ in pairs] or (["/**"] if method else [])
+        sp.methods = [method] if method else (sorted(verbs) if verbs else None)
+        if not pairs and not method and sp.resolved:
+            sp.resolved, sp.reason = False, f"{name} has no resolvable matcher arguments"
+        return sp
+
+    @staticmethod
+    def _http_method(a) -> str | None:
+        if (isinstance(a, dict) and a.get("k") == "field" and a["name"] in _VERBS
+                and _simple(_dotted(a.get("obj"))) == "HttpMethod"):
+            return a["name"]
+        return None
+
+    def _matcher_object(self, a):
+        """(items, regex, error) for RequestMatcher-like arguments, else None."""
+        if not isinstance(a, dict):
+            return None
+        k = a.get("k")
+        if k == "new":
+            ty = _simple(a.get("type"))
+            if ty in ("AntPathRequestMatcher", "RegexRequestMatcher"):
+                return self._pattern_args(a.get("args") or [], ty.startswith("Regex"))
+            if ty == "MvcRequestMatcher" and len(a.get("args") or []) >= 2:
+                return self._pattern_args(a["args"][1:], False)
+            return [], False, f"request matcher {_render(a)} is not modeled"
+        if k == "call":
+            nm = a["name"]
+            head = _simple(_dotted(a.get("obj")))
+            if nm in ("antMatcher", "regexMatcher") and head in ("AntPathRequestMatcher", "RegexRequestMatcher"):
+                return self._pattern_args(a.get("args") or [], nm.startswith("regex"))
+            if nm == "pattern" and a.get("args"):
+                return self._pattern_args(a["args"], False)
+            obj = a.get("obj")
+            if (nm == "matcher" and isinstance(obj, dict) and obj.get("k") == "call"
+                    and obj["name"] == "withDefaults"
+                    and _simple(_dotted(obj.get("obj"))) == "PathPatternRequestMatcher"):
+                return self._pattern_args(a.get("args") or [], False)
+            return [], False, f"request matcher {_render(a)} is not modeled"
+        return None
+
+    def _pattern_args(self, args: list[dict], rx: bool):
+        """Matcher constructor/factory arguments: ([HttpMethod,] pattern[, method])."""
+        norm = [_normalize(x, self.env) for x in args]
+        method = self._http_method(norm[0]) if norm else None
+        rest = norm[1:] if method else norm
+        if not rest or len(rest) > 2:
+            return [], rx, "request matcher arguments are not modeled"
+        pats = self.b.index.string_values(rest[0], self.f, self.t, self.m)
+        if pats is None:
+            return [], rx, f"request matcher argument {_render(rest[0])} could not be resolved"
+        if len(rest) == 2:
+            second = self._http_method(rest[1])
+            if second is None:
+                vals = self.b.index.string_values(rest[1], self.f, self.t, self.m)
+                second = vals[0].upper() if vals and len(vals) == 1 and vals[0].upper() in _VERBS else None
+            if second is None or method:
+                return [], rx, "request matcher HTTP method could not be resolved"
+            method = second
+        return [(p, method) for p in pats], rx, None
+
+
+def _spel_verdict(s: str) -> str:
+    s = s.strip()
+    if s in ("permitAll", "permitAll()", "true"):
+        return "access_permit"
+    if "permitAll" in s or re.search(r"\btrue\b", s) or "@" in s or "isAnonymous" in s \
+            or "hasIpAddress" in s:
+        return "unknown"
+    if s in ("denyAll", "denyAll()", "false"):
+        return "denyAll"
+    if s in ("isAuthenticated()", "authenticated"):
+        return "authenticated"
+    return "role"
+
+
+# -- model construction ------------------------------------------------------
+
+class _Builder:
+    def __init__(self, model) -> None:
+        self.model = model
+        self.index = model.index
+
+    def run(self) -> SecurityModel:
+        chains: list[Chain] = []
+        ignoring: list[MatchRule] = []
+        for f in self.model.files:
+            for t in iter_types(f):
+                adapter = self._is_adapter(t)
+                for m in t.methods:
+                    if m.synthetic or m.is_constructor or m.name.startswith("lambda$"):
+                        continue
+                    self._method(f, t, m, adapter, chains, ignoring)
+        return SecurityModel(chains, ignoring, self._starter(), self._external_config(),
+                             self._method_security())
+
+    # -- chains
+
+    def _is_adapter(self, t: TypeDecl) -> bool:
+        names = {_simple(n) for n in t.extends}
+        for s in self.index.supertypes(t):
+            names |= {_simple(n) for n in s.extends}
+        return "WebSecurityConfigurerAdapter" in names
+
+    def _is_bean(self, m: Method) -> bool:
+        return any(a.name.rsplit(".", 1)[-1] == "Bean" for a in m.annotations)
+
+    def _method(self, f, t, m, adapter, chains, ignoring) -> None:
+        rt = _simple(m.return_type)
+        first = _simple(m.params[0].type) if m.params else ""
+        if self._is_bean(m) and rt in _CHAIN_TYPES:
+            chains.append(self._chain(f, t, m, m.name, _order_ann(m, t), first))
+        elif adapter and m.name == "configure" and first == "HttpSecurity":
+            chains.append(self._chain(f, t, m, t.name, _order_ann(m, t, adapter_fallback=True), first))
+        elif adapter and m.name == "configure" and first == "WebSecurity":
+            ignoring.extend(self._ignoring(f, t, m, {m.params[0].name}, m.body))
+        elif self._is_bean(m) and rt == "WebSecurityCustomizer":
+            ignoring.extend(self._customizer(f, t, m))
+
+    def _order_of(self, f, t, ann) -> tuple[int | None, str | None]:
+        if ann is None:
+            return None, None
+        expr = ann.args.get("value")
+        if expr is None:
+            return None, "@Order has no value"
+        v = self._int(expr, f, t, 0)
+        if v is None:
+            return None, "@Order value could not be resolved"
+        return v, None
+
+    def _chain(self, f, t, m, name, order_info, first) -> Chain:
+        ann, default = order_info
+        order, order_err = self._order_of(f, t, ann)
+        if ann is None:
+            order = default
+        reactive = _simple(m.return_type) == "SecurityWebFilterChain" or first == "ServerHttpSecurity"
+        reasons: list[str] = []
+        if order_err:
+            reasons.append(order_err)
+        for ann_ in list(m.annotations) + list(t.annotations):
+            if ann_.name == "Profile" or ann_.name.startswith("Conditional"):
+                reasons.append(f"chain bean is conditional (@{ann_.name}); it may be inactive")
+                break
+        if first not in _BUILDER_TYPES:
+            reasons.append("chain method has no HttpSecurity/ServerHttpSecurity parameter")
+            return Chain(name, t.file, m.line, order, None, [], False, "; ".join(reasons),
+                         reactive, [], order_unknown=bool(order_err))
+        w = _Walk(self, f, t, m, "http")
+        w.run({m.params[0].name}, "http")
+        reasons += w.reasons
+        return Chain(name, t.file, m.line, order, w.matchers, w.rules, not reasons,
+                     "; ".join(reasons), reactive, w.calls, w.matchers_resolved,
+                     w.matchers_regex, bool(order_err))
+
+    # -- ignoring
+
+    def _ignoring(self, f, t, m, params, body) -> list[MatchRule]:
+        w = _Walk(self, f, t, m, "web")
+        w.run(params, "web", body)
+        out = list(w.rules)
+        if w.reasons:
+            out.append(MatchRule([], None, "permitAll", t.file, m.line, resolved=False,
+                                 reason="; ".join(w.reasons)))
+        return out
+
+    def _customizer(self, f, t, m) -> list[MatchRule]:
+        unres = [MatchRule([], None, "permitAll", t.file, m.line, resolved=False,
+                           reason="WebSecurityCustomizer bean body is not analyzable")]
+        rets = [s for s in _walk_stmts(m.body) if s.get("k") == "return" and s.get("e")]
+        if len(rets) != 1:
+            return unres
+        e = rets[0]["e"]
+        if isinstance(e, dict) and e.get("k") == "lambda" and len(e.get("params") or []) == 1:
+            body = e["body"] if isinstance(e["body"], list) else \
+                [{"k": "expr", "e": e["body"], "line": e.get("line", 0)}]
+            lam = next((x for x in t.methods if x.name == e.get("method")), m)
+            return self._ignoring(f, t, lam, {e["params"][0]}, body)
+        if isinstance(e, dict) and e.get("k") == "new" and e.get("anon"):
+            anon = self.index.resolve_type(e["anon"], f)
+            cm = next((x for x in anon.methods if x.name == "customize" and x.params), None) \
+                if anon else None
+            if cm is not None:
+                return self._ignoring(f, anon, cm, {cm.params[0].name}, cm.body)
+        return unres
+
+    # -- constants
+
+    def _const(self, e, f, t):
+        d = _dotted(e)
+        if d is None or t is None:
+            return None
+        head, _, last = d.rpartition(".")
+        if head:
+            owner = self.index.resolve_type(head, f)
+            scopes = [owner] + self.index.supertypes(owner) if owner else []
+        else:
+            scopes, cur, seen = [], t, set()
+            while cur is not None and id(cur) not in seen:
+                seen.add(id(cur))
+                scopes += [cur] + self.index.supertypes(cur)
+                cur = self.index.resolve_type(cur.outer, f) if cur.outer else None
+        for s in scopes:
+            for fld in s.fields:
+                if fld.name == last and {"static", "final"} <= fld.modifiers and fld.init is not None:
+                    return fld.init, self.index.file_of(s), s
+        return None
+
+    def _int(self, e, f, t, depth: int) -> int | None:
+        if depth > 8 or not isinstance(e, dict):
+            return None
+        k = e.get("k")
+        if k == "lit":
+            v = e.get("v")
+            return v if e.get("t") == "int" and isinstance(v, int) else None
+        if k == "unary" and e.get("op") in ("-", "+"):
+            v = self._int(e.get("e"), f, t, depth + 1)
+            return None if v is None else (-v if e["op"] == "-" else v)
+        if k == "cast":
+            return self._int(e.get("e"), f, t, depth + 1)
+        if k == "bin" and e.get("op") in ("+", "-", "*"):
+            a, b = self._int(e["l"], f, t, depth + 1), self._int(e["r"], f, t, depth + 1)
+            if a is None or b is None:
+                return None
+            return {"+": a + b, "-": a - b, "*": a * b}[e["op"]]
+        if k in ("name", "field"):
+            found = self._const(e, f, t)
+            if found is not None:
+                return self._int(found[0], found[1], found[2], depth + 1)
+            d = _dotted(e) or ""
+            head, _, last = d.rpartition(".")
+            if last in _ORDER_CONSTANTS and head in ("", "Ordered", "org.springframework.core.Ordered"):
+                return _ORDER_CONSTANTS[last]
+            if last == "BASIC_AUTH_ORDER" and head.rsplit(".", 1)[-1] == "SecurityProperties":
+                return _BASIC_AUTH_ORDER
+        return None
+
+    def _bool(self, e, f, t, depth: int = 0) -> bool | None:
+        if depth > 6 or not isinstance(e, dict):
+            return None
+        if e.get("k") == "lit" and e.get("t") == "bool":
+            return e["v"]
+        if e.get("k") in ("name", "field"):
+            found = self._const(e, f, t)
+            if found is not None:
+                return self._bool(found[0], found[1], found[2], depth + 1)
+        return None
+
+    # -- signals
+
+    def _starter(self) -> bool:
+        return (self.model.has_artifact("spring-boot-starter-security")
+                or self.model.has_artifact("spring-security-config"))
+
+    def _external_config(self) -> str | None:
+        reasons: list[str] = []
+        for f in self.model.files:
+            for t in iter_types(f):
+                for a in t.annotations:
+                    if a.name != "Import":
+                        continue
+                    v = a.args.get("value")
+                    items = v.get("items", []) if isinstance(v, dict) and v.get("k") == "array" else [v]
+                    for it in items:
+                        if isinstance(it, dict) and it.get("k") == "class_lit":
+                            ty = it["type"]
+                            if "Security" in _simple(ty) and self.index.resolve_type(ty, f) is None:
+                                reasons.append(f"@Import of {ty}, which is not in the repository, "
+                                               f"may configure security ({f.path}:{a.line})")
+        for mod in self.model.modules:
+            for group, artifact, _ in mod.dependencies:
+                if "security" in artifact.lower() and group not in (
+                        "org.springframework.security", "org.springframework.boot"):
+                    dep = f"{group}:{artifact}" if group else artifact
+                    msg = f"build dependency {dep} may provide security configuration"
+                    if msg not in reasons:
+                        reasons.append(msg)
+        return "; ".join(reasons) or None
+
+    def _method_security(self) -> MethodSecurity:
+        pre = sec = jsr = False
+        source: tuple[str, int] | None = None
+        wanted = ("EnableMethodSecurity", "EnableGlobalMethodSecurity", "EnableReactiveMethodSecurity")
+        for f in self.model.files:
+            for t in iter_types(f):
+                if t.kind == "annotation":
+                    continue  # a declared meta-annotation counts only where it is used
+                for a in t.annotations:
+                    hit = self._enable_ann(a, f, wanted)
+                    if hit is None:
+                        continue
+                    ann, af = hit
+                    p, s, j = self._flags(ann, af, t)
+                    pre, sec, jsr = pre or p, sec or s, jsr or j
+                    source = source or (f.path, a.line)
+        return MethodSecurity(pre, sec, jsr, source)
+
+    def _enable_ann(self, a, f, wanted):
+        if a.name in wanted:
+            return a, f
+        if a.name in ("Override", "Bean", "Configuration"):
+            return None
+        decl = self.index.resolve_type(a.name, f)
+        if decl is not None and decl.kind == "annotation":
+            df = self.index.file_of(decl)
+            for inner in decl.annotations:
+                if inner.name in wanted:
+                    return inner, df
+                got = self._enable_ann(inner, df, wanted) if inner.name != a.name else None
+                if got is not None:
+                    return got
+        return None
+
+    def _flags(self, a, f, t) -> tuple[bool, bool, bool]:
+        def flag(key: str, default: bool) -> bool:
+            e = a.args.get(key)
+            if e is None:
+                return default
+            v = self._bool(e, f, t)
+            return bool(v)  # unresolvable counts as not enabled
+        if a.name == "EnableReactiveMethodSecurity":
+            return True, False, False
+        if a.name == "EnableMethodSecurity":
+            return flag("prePostEnabled", True), flag("securedEnabled", False), flag("jsr250Enabled", False)
+        return flag("prePostEnabled", False), flag("securedEnabled", False), flag("jsr250Enabled", False)
+
+
+def _order_ann(m: Method, t: TypeDecl, adapter_fallback: bool = False):
+    """(@Order annotation or None, order when absent) for a chain method."""
+    for a in m.annotations:
+        if a.name == "Order":
+            return a, None
+    if adapter_fallback:
+        for a in t.annotations:
+            if a.name == "Order":
+                return a, None
+        return None, _ADAPTER_DEFAULT_ORDER
+    return None, None
+
+
+def _walk_stmts(body):
+    """Every statement (dict with a 'k') in a body, excluding lambda and anonymous bodies."""
+    out: list[dict] = []
+
+    def go(n) -> None:
+        if isinstance(n, list):
+            for v in n:
+                go(v)
+        elif isinstance(n, dict):
+            if n.get("k") in ("return", "expr", "local"):
+                out.append(n)
+            if n.get("k") == "lambda":
+                return
+            for key, v in n.items():
+                if key != "anon" and isinstance(v, (dict, list)):
+                    go(v)
+    go(body or [])
+    return out
