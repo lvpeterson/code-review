@@ -29,8 +29,8 @@ def test_not_applicable_entries_are_well_formed():
             assert code in valid and why.strip()
 
 def test_coverage_check_names_a_dropped_category():
-    sql_a05 = {r for r in inv.rule_ids()
-               if r in RULES and RULES[r][0] == "A05" and "sql" in inv.families_of(r)}
-    assert sql_a05
-    reduced = {r: v for r, v in RULES.items() if r not in sql_a05}
-    assert "2025 A05" in missing_for(reduced, "sql", NOT_APPLICABLE)
+    sql_a09 = {r for r in inv.rule_ids()
+               if r in RULES and RULES[r][0] == "A09" and "sql" in inv.families_of(r)}
+    assert sql_a09
+    reduced = {r: v for r, v in RULES.items() if r not in sql_a09}
+    assert "2025 A09" in missing_for(reduced, "sql", NOT_APPLICABLE)

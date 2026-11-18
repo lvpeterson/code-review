@@ -38,6 +38,7 @@ EXPECTED_MAPPINGS: dict[str, tuple] = {
     "PLSQL-SC-002": ("A03", "A08", None, "api_surface"),
     "PLSQL-SC-003": ("A03", "A06", "API9", "always"),
     **{f"PLSQL-INT-00{n}": ("A08", "A08", None, "api_surface") for n in range(1, 5)},
+    **{f"PLSQL-LOG-00{n}": ("A09", "A09", None, "api_surface") for n in range(1, 6)},
 }
 
 def test_expected_mappings():
@@ -87,6 +88,22 @@ CASES: list[tuple[str, str, bool]] = [    # (rule id, file text, should fire), f
     ("PLSQL-INT-004", "ALTER TRIGGER audit_emp DISABLE;\n", True),
     ("PLSQL-INT-004", unit("  EXECUTE IMMEDIATE 'ALTER TABLE emp DISABLE CONSTRAINT emp_fk';\n"), True),
     ("PLSQL-INT-004", "ALTER TRIGGER audit_emp ENABLE;\n", False),
+    ("PLSQL-LOG-001", "NOAUDIT SELECT ON hr.emp;\n", True),
+    ("PLSQL-LOG-001", "ALTER SYSTEM SET audit_trail = NONE SCOPE = SPFILE;\n", True),
+    ("PLSQL-LOG-001", unit("  EXECUTE IMMEDIATE 'NOAUDIT ALL';\n"), True),
+    ("PLSQL-LOG-001", "ALTER SYSTEM SET audit_trail = DB, EXTENDED SCOPE = SPFILE;\n", False),
+    ("PLSQL-LOG-002", "DELETE FROM sys.aud$ WHERE ntimestamp# < SYSDATE - 1;\n", True),
+    ("PLSQL-LOG-002", "TRUNCATE TABLE fga_log$;\n", True),
+    ("PLSQL-LOG-002", "DELETE FROM app_audit WHERE created < SYSDATE - 365;\n", False),
+    ("PLSQL-LOG-003", "BEGIN\n  DBMS_FGA.DROP_POLICY('HR', 'EMP', 'SAL_POL');\nEND;\n/\n", True),
+    ("PLSQL-LOG-004", unit("  DBMS_OUTPUT.PUT_LINE('pw=' || p_password);\n"), True),
+    ("PLSQL-LOG-004", unit("  INSERT INTO app_log (msg) VALUES ('token ' || v_api_token);\n"), True),
+    ("PLSQL-LOG-004", unit("  DBMS_OUTPUT.PUT_LINE('Password reset sent');\n"), False),
+    ("PLSQL-LOG-004", unit("  INSERT INTO orders (pwd_hash) VALUES (v_hash);\n"), False),
+    ("PLSQL-LOG-005", "BEGIN\n  DBMS_AUDIT_MGMT.CLEAN_AUDIT_TRAIL(audit_trail_type => DBMS_AUDIT_MGMT.AUDIT_TRAIL_UNIFIED);\nEND;\n/\n", True),
+    ("PLSQL-CFG-002", unit("  DBMS_OUTPUT.PUT_LINE('ALTER SYSTEM SET remote_os_authent = TRUE');\n"), False),
+    ("PLSQL-INT-004", unit("  v := 'Do not ALTER TABLE emp DISABLE CONSTRAINT fk';\n"), False),
+    ("PLSQL-INT-001", "CREATE TABLE t (wrapped NUMBER);\n", False),
 ]
 
 @pytest.mark.parametrize("rid,text,fires", CASES)
@@ -98,3 +115,7 @@ def test_dynamic_code_creation_wins_dedup_over_injection(tmp_path):
     (h,) = [h for h in hits(tmp_path, unit("  EXECUTE IMMEDIATE 'CREATE OR REPLACE PROCEDURE ' || p_in || ' AS BEGIN NULL; END;';\n"))
             if h.line_no == 5]
     assert h.rule.id == "PLSQL-INT-003" and "PLSQL-INJ-001" in h.also_matched
+
+
+def test_noaudit_in_a_message_string_is_not_flagged(tmp_path):
+    assert "PLSQL-LOG-001" not in ids(tmp_path, unit("  DBMS_OUTPUT.PUT_LINE('run NOAUDIT later');\n"))

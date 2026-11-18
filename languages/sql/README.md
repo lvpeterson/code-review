@@ -142,15 +142,20 @@ finding; an Oracle-only repo never gets it.
 | PLSQL-CRED-003 | medium | `UTL_HTTP`/`DBMS_LDAP`/`UTL_SMTP` call with two or more string literals |
 | PLSQL-CRED-004 | medium | `FAILED_LOGIN_ATTEMPTS UNLIMITED`, `PASSWORD_LIFE_TIME UNLIMITED` or `PASSWORD_VERIFY_FUNCTION NULL` inside a `CREATE`/`ALTER PROFILE` statement |
 | PLSQL-CFG-001 | high | `DBMS_NETWORK_ACL_ADMIN.APPEND_HOST_ACE`/`ASSIGN_ACL`/`CREATE_ACL` with a wildcard host (`host => '*'` or a positional `'*'`) |
-| PLSQL-CFG-002 | high | `ALTER SYSTEM SET` of `remote_os_authent`/`remote_os_roles`/`O7_DICTIONARY_ACCESSIBILITY` = `TRUE`, `sec_case_sensitive_logon`/`sql92_security` = `FALSE`, `utl_file_dir = '*'` or `_trace_files_public` = `TRUE` (also inside `EXECUTE IMMEDIATE '...'`) |
+| PLSQL-CFG-002 | high | `ALTER SYSTEM SET` of `remote_os_authent`/`remote_os_roles`/`O7_DICTIONARY_ACCESSIBILITY` = `TRUE`, `sec_case_sensitive_logon`/`sql92_security` = `FALSE`, `utl_file_dir = '*'` or `_trace_files_public` = `TRUE` (inside `EXECUTE IMMEDIATE '...'` or `DBMS_SQL.PARSE`, but not in a message string) |
 | PLSQL-CFG-003 | medium | `ALTER USER <default or sample account> ... ACCOUNT UNLOCK` (SCOTT, HR, OE, SH, OUTLN, DBSNMP, MDSYS, XDB, ...) |
 | PLSQL-SC-001 | high (review) | `CREATE [OR REPLACE] LIBRARY ... AS\|IS` -- native code run by extproc; confirm the library's origin |
 | PLSQL-SC-002 | medium (review) | `CREATE JAVA CLASS\|RESOURCE\|SOURCE ... USING BFILE\|BLOB\|CLOB` or `DBMS_JAVA.LOADJAVA` -- Java loaded from outside version control |
 | PLSQL-SC-003 | medium | `DBMS_JOB`, `DBMS_XMLQUERY`, `DBMS_XMLSAVE`, `DBMS_OBFUSCATION_TOOLKIT` -- deprecated or desupported packages (use `DBMS_SCHEDULER`, `DBMS_XMLGEN`/`XMLTABLE`, `DBMS_XMLSTORE`, `DBMS_CRYPTO`) |
-| PLSQL-INT-001 | medium (review) | `CREATE ... WRAPPED` -- obfuscated source that cannot be reviewed |
+| PLSQL-INT-001 | medium (review) | `CREATE ... WRAPPED` as the last token on the CREATE line -- obfuscated source that cannot be reviewed |
 | PLSQL-INT-002 | high (review) | `DBMS_DDL.CREATE_WRAPPED`/`WRAP` -- source wrapped at run time |
 | PLSQL-INT-003 | high | `EXECUTE IMMEDIATE` or `DBMS_SQL.PARSE` building `CREATE PROCEDURE\|FUNCTION\|PACKAGE\|TRIGGER\|TYPE\|JAVA` from a concatenated string (wins dedup over PLSQL-INJ-001) |
-| PLSQL-INT-004 | medium (review) | `ALTER TRIGGER ... DISABLE` or `ALTER TABLE ... DISABLE ALL TRIGGERS\|CONSTRAINT\|VALIDATE\|NOVALIDATE` (also inside `EXECUTE IMMEDIATE '...'`) |
+| PLSQL-INT-004 | medium (review) | `ALTER TRIGGER ... DISABLE` or `ALTER TABLE ... DISABLE ALL TRIGGERS\|CONSTRAINT\|VALIDATE\|NOVALIDATE` (inside `EXECUTE IMMEDIATE '...'` or `DBMS_SQL.PARSE`, but not in a message string) |
+| PLSQL-LOG-001 | high | `NOAUDIT`, or `ALTER SYSTEM SET audit_trail = NONE\|FALSE` / `audit_sys_operations = FALSE` (inside `EXECUTE IMMEDIATE '...'` or `DBMS_SQL.PARSE`, but not in a message string) |
+| PLSQL-LOG-002 | high | `DELETE FROM` / `TRUNCATE TABLE` on `AUD$`, `FGA_LOG$` or `UNIFIED_AUDIT_TRAIL` (same string rule as LOG-001) |
+| PLSQL-LOG-003 | medium (review) | `DBMS_FGA.DROP_POLICY`/`DISABLE_POLICY` |
+| PLSQL-LOG-004 | medium | `DBMS_OUTPUT.PUT_LINE` or `HTP.P/PRINT/PRN` with a password/token/secret/api key operand on the line, or `INSERT INTO` a table whose name contains LOG, AUDIT or TRACE with such an operand after `VALUES`/`SELECT` (words inside string literals don't count) |
+| PLSQL-LOG-005 | high (review) | `DBMS_AUDIT_MGMT.CLEAN_AUDIT_TRAIL` -- split out of the spec's PLSQL-LOG-002 because a rule carries one confidence (direct DML on the audit trail is a confirmed finding, a managed purge needs review) |
 | PLSQL-NET-001 | medium (review) | `UTL_HTTP` request with no ACL reference in the unit |
 | PLSQL-NET-002 | medium (review) | `UTL_FILE` read or write |
 | PLSQL-NET-003 | high (review) | `DBMS_SCHEDULER` EXTERNAL job (OS command) |

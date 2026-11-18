@@ -418,7 +418,8 @@ RULES: list[Rule] = [
          "These parameters trust the client OS, expose data dictionary or trace "
          + "files, or relax password and privilege checks; leave them at the "
          + "secure defaults.",
-         match_in_strings=True),
+         match_in_strings=True,
+         post_check="executed_or_statement"),
 
     Rule("PLSQL-CFG-003", "Security Misconfiguration", "MEDIUM",
          "Default / sample account unlocked",
@@ -465,7 +466,7 @@ RULES: list[Rule] = [
     # ── Code and data integrity ────────────────────────────────────────────
     Rule("PLSQL-INT-001", "Code Integrity", "MEDIUM",
          "Wrapped (obfuscated) PL/SQL source",
-         r'(?i)^[ \t]*CREATE\b[^\n]*\bWRAPPED\b',
+         r'(?im)^[ \t]*CREATE\b[^\n]*\bWRAPPED[ \t]*\r?$',
          "Wrapped source cannot be reviewed or diffed and is only obfuscated, not "
          + "encrypted; keep the readable source under version control and review that.",
          confidence="REVIEW"),
@@ -484,6 +485,52 @@ RULES: list[Rule] = [
          "Disabling a trigger or constraint switches off audit and integrity "
          + "checks; confirm it is re-enabled and not part of a deployed path.",
          match_in_strings=True,
+         post_check="executed_or_statement",
+         confidence="REVIEW"),
+
+    # ── Logging and auditing ───────────────────────────────────────────────
+    Rule("PLSQL-LOG-001", "Audit & Logging", "HIGH",
+         "Auditing switched off (NOAUDIT or audit_trail / audit_sys_operations disabled)",
+         r"(?i)\bNOAUDIT\b"
+         r"|\bALTER\s+SYSTEM\s+SET\s+(?:audit_trail\s*=\s*'?(?:NONE|FALSE)'?"
+         r"|audit_sys_operations\s*=\s*FALSE)",
+         "Turning auditing off removes the record of who did what; keep the audit "
+         + "options and audit_trail enabled, and change them only through a reviewed "
+         + "change.",
+         match_in_strings=True,
+         post_check="executed_or_statement"),
+
+    Rule("PLSQL-LOG-002", "Audit & Logging", "HIGH",
+         "Direct DELETE or TRUNCATE on the audit trail",
+         r"(?i)(?:\bDELETE\s+FROM|\bTRUNCATE\s+TABLE)\s+(?:SYS\s*\.\s*)?"
+         r"(?:AUD\$|FGA_LOG\$|UNIFIED_AUDIT_TRAIL)(?![\w$#])",
+         "Deleting audit rows directly erases evidence; archive and purge through "
+         + "DBMS_AUDIT_MGMT under change control instead.",
+         match_in_strings=True,
+         post_check="executed_or_statement"),
+
+    Rule("PLSQL-LOG-003", "Audit & Logging", "MEDIUM",
+         "Fine-grained auditing policy dropped or disabled",
+         r"(?i)\bDBMS_FGA\s*\.\s*(?:DROP_POLICY|DISABLE_POLICY)\b",
+         "Dropping or disabling a fine-grained audit policy stops auditing of the "
+         + "columns it covered; confirm it is intended and re-enabled or replaced.",
+         confidence="REVIEW"),
+
+    Rule("PLSQL-LOG-004", "Audit & Logging", "MEDIUM",
+         "Secret written to the output, the page or a log table",
+         r"(?i)(?:\bDBMS_OUTPUT\s*\.\s*PUT_LINE|\bHTP\s*\.\s*(?:P|PRINT|PRN))\s*\([^;\n]*?"
+         r"\b\w*(?:password|passwd|pwd|secret|token|api_?key)\w*\b"
+         r"|(?P<ins>\bINSERT\s+INTO\b)",
+         "Passwords, tokens and keys end up readable in logs and output; log an "
+         + "identifier or a masked value, never the secret.",
+         post_check="secret_into_log_table"),
+
+    # Split out of the spec's PLSQL-LOG-002 (a Rule carries one confidence).
+    Rule("PLSQL-LOG-005", "Audit & Logging", "HIGH",
+         "Audit trail purged with DBMS_AUDIT_MGMT.CLEAN_AUDIT_TRAIL",
+         r"(?i)\bDBMS_AUDIT_MGMT\s*\.\s*CLEAN_AUDIT_TRAIL\b",
+         "A purge is legitimate after archiving but destroys evidence otherwise; "
+         + "confirm the trail is archived first and who may run it.",
          confidence="REVIEW"),
 ]
 
@@ -721,6 +768,49 @@ def _post_java_from_external(match: re.Match, line_idx: int, view: FileView, fac
     return bool(_JAVA_EXTERNAL_RE.search(statement_text(view, line_idx, col=match.start())[1]))
 
 
+def _string_prefix(view: FileView, line_idx: int, col: int) -> tuple[bool, str]:
+    """(inside a string literal?, fully-masked statement text before the match).
+    Strings are blanked but their quotes kept in the fully-masked text, so the
+    quote count from the statement start gives the parity at the match."""
+    start, text = statement_text(view, line_idx, col=col)
+    before = text[:view.offsets[line_idx] + col - start]
+    return before.count("'") % 2 == 1, before
+
+
+_EXEC_STRING_RE = re.compile(r"(?i)\b(?:EXECUTE\s+IMMEDIATE|DBMS_SQL\s*\.\s*PARSE)\b")
+
+
+def _post_executed_or_statement(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """Keep a match_in_strings hit when it lies outside any string literal (a real
+    statement), or inside a string on the same statement as EXECUTE IMMEDIATE /
+    DBMS_SQL.PARSE. A keyword in a message string (DBMS_OUTPUT, an assignment)
+    is not executed and is dropped. Known gap: a string assigned to a variable
+    and run later (`v := 'NOAUDIT ALL'; EXECUTE IMMEDIATE v;`) is not followed."""
+    in_string, before = _string_prefix(view, line_idx, match.start())
+    return (not in_string) or bool(_EXEC_STRING_RE.search(before))
+
+
+SECRET_NAME_RE = re.compile(r"(?i)\b\w*(?:password|passwd|pwd|secret|token|api_?key)\w*\b")
+_LOG_INSERT_RE = re.compile(r'(?is)INSERT\s+INTO\s+[\w$#."]*(?:LOG|AUDIT|TRACE)[\w$#."]*')
+_VALUES_RE = re.compile(r"(?i)\b(?:VALUES|SELECT)\b")
+
+
+def _post_secret_into_log_table(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """PLSQL-LOG-004: the output-call branch always keeps. The INSERT branch keeps
+    only for a table whose name contains LOG, AUDIT or TRACE, with a secret-named
+    operand after VALUES/SELECT (column names in the target list don't count).
+    The statement text is fully masked, so words inside string literals don't count."""
+    if not match.groupdict().get("ins"):
+        return True
+    start, text = statement_text(view, line_idx, col=match.start())
+    pos = view.offsets[line_idx] + match.start() - start
+    head = _LOG_INSERT_RE.match(text, pos)   # the INSERT may follow BEGIN or other statements' text
+    if not head:
+        return False
+    operands = _VALUES_RE.search(text, head.end())
+    return bool(operands and SECRET_NAME_RE.search(text, operands.end()))
+
+
 POST_CHECKS.update({
     "var_built_by_concat":   _post_var_built_by_concat,
     "htp_concat_unescaped":  _post_htp_concat_unescaped,
@@ -732,6 +822,8 @@ POST_CHECKS.update({
     "assigned_to_out_param": _post_assigned_to_out_param,
     "acl_wildcard_host":     _post_acl_wildcard_host,
     "java_from_external":    _post_java_from_external,
+    "executed_or_statement": _post_executed_or_statement,
+    "secret_into_log_table": _post_secret_into_log_table,
 })
 
 

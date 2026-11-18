@@ -348,3 +348,7 @@ def test_package_spec_never_closed_is_degraded(tmp_path):
           "v := UTL_HTTP.REQUEST(u);\n")
     out = engine.scan_files([p], plsql_rules.RULES, PLSQL)
     assert out.degraded_files == [str(p)]
+
+
+def test_a_column_named_wrapped_does_not_classify_as_oracle(tmp_path):
+    assert dialect.classify_file(w(tmp_path, "c.sql", "CREATE TABLE t (wrapped NUMBER);\n")) == set()

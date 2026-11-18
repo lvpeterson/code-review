@@ -407,7 +407,7 @@ _ORACLE_EXTRA_MARKERS = re.compile(
     r"(?im)(?:ALTER\s+SYSTEM\b|\bNOAUDIT\b|DBMS_NETWORK_ACL_ADMIN"
     r"|CREATE\s+(?:OR\s+REPLACE\s+)?LIBRARY\b"
     r"|CREATE\s+(?:OR\s+REPLACE\s+)?(?:AND\s+(?:RESOLVE|COMPILE)\s+)?JAVA\b"
-    r"|^[ \t]*CREATE\b[^\n]*\bWRAPPED\b"
+    r"|^[ \t]*CREATE\b[^\n]*\bWRAPPED[ \t]*\r?$"
     r"|(?:CREATE|ALTER)\s+PROFILE\b|ACCOUNT\s+UNLOCK\b|\bIDENTIFIED\s+BY\b"
     r"|DBMS_FGA\s*\.|DBMS_RLS\s*\.)"
 )
