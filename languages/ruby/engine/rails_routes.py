@@ -67,7 +67,6 @@ class Scope:
     name_prefix: str = ""
     shallow: bool = False
     shallow_base: tuple[str, ...] = ()
-    level: str | None = None          # None | resources | resource | member | collection
     res: _Res | None = None
     depth: int = 0                    # number of enclosing resources/resource blocks
     ctx: dict = field(default_factory=lambda: {"auth": [], "constraints": [], "defaults": {}, "mount": None})
@@ -290,6 +289,9 @@ class _Walker:
             self.verb_call(e, scope, env, file, [_VERBS[e.name]])
         elif e.receiver is None and e.name in self.handlers:
             self.handlers[e.name](e, scope, env, file)
+        elif _is_routes_call(e) and e.block is not None:
+            # a draw(:name) file wrapping its content in its own draw block
+            self.walk(e.block.body, scope, env, file)
         elif e.name == "each" and e.receiver is not None and e.block is not None:
             self.each_call(e, scope, env, file)
         elif e.block is not None and e.name in ("each_with_index", "each_pair", "times", "map", "each_with_object"):
@@ -412,7 +414,7 @@ class _Walker:
             self.body(c, scope, env, file)
             return
         base = scope.res.member if which == "member" else scope.res.collection
-        self.body(c, replace(scope, level=which, path_parts=base), env, file)
+        self.body(c, replace(scope, path_parts=base), env, file)
 
     # ---- concerns ----
     def concern_call(self, c: Expr, scope: Scope, env: dict, file: str) -> None:
@@ -520,7 +522,7 @@ class _Walker:
                 member_root = coll
             member = member_root if singular else member_root + (f":{param}",)
             nested = member if singular else member_root + (f":{sname}_{param}",)
-            inner = replace(sc, controller=ctl, level="resource" if singular else "resources",
+            inner = replace(sc, controller=ctl,
                             res=_Res(coll, member), path_parts=nested, depth=scope.depth + 1)
             if c.block is not None:
                 self.walk(c.block.body, inner, env, file)
@@ -584,6 +586,8 @@ class _Walker:
             paths.extend(ns)
         if rocket:
             for k in rocket:
+                if k in _OPTION_KEYS:
+                    self.project.gap(file, c.line, f"routes: ambiguous option '{k}'")
                 self.emit_verb(c, scope, env, file, verbs, [k], kw[k], kw)
             if not paths:
                 return

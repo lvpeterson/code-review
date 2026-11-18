@@ -293,3 +293,20 @@ def test_partial_gap_is_per_draw_block(tmp_path):
     rails_routes(get_project(tmp_path))
     gaps = [g for g in get_project(tmp_path).gaps if g.reason == "routes: file partially parsed"]
     assert len(gaps) == 1 and gaps[0].line == 5
+
+
+def test_string_rocket_with_option_named_key_records_ambiguity_gap(tmp_path):
+    routes = draw(tmp_path, "get 'host' => 'c#a'\nget 'plain' => 'c#b'")
+    assert {r.path for r in routes} == {"/host", "/plain"}      # nothing extra is emitted
+    reasons = [g.reason for g in get_project(tmp_path).gaps]
+    assert "routes: ambiguous option 'host'" in reasons
+    assert not any("'plain'" in r for r in reasons)
+
+
+def test_draw_file_wrapping_its_own_draw_block_has_no_spurious_gap(tmp_path):
+    w(tmp_path, "config/routes/api.rb", "Rails.application.routes.draw do\n get 'a', to: 'c#a'\nend\n")
+    w(tmp_path, "config/routes.rb", "Rails.application.routes.draw do\n namespace :v1 do\n  draw(:api)\n end\nend\n")
+    reset_cache()
+    p = get_project(tmp_path)
+    assert {(r.path, r.controller) for r in rails_routes(p)} == {("/v1/a", "v1/c")}
+    assert not any("not evaluated" in g.reason for g in p.gaps)
