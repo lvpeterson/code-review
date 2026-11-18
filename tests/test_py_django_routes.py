@@ -141,3 +141,43 @@ def test_urls_included_only_from_non_urls_module_is_a_root(tmp_path):
     })
     paths = [r.path for r in DjangoAnalyzer(tmp_path).find_routes()]
     assert paths == ["v/"]
+
+def _router_tree(reg, views):
+    return {
+        "proj/urls.py": "from django.urls import path, include\nfrom rest_framework.routers import DefaultRouter\n"
+                        "from app.views import V\nP = 'x'\nrouter = DefaultRouter()\n"
+                        f"router.register({reg}, V)\nurlpatterns = [path('', include(router.urls))]\n",
+        "app/__init__.py": "", "app/views.py": views,
+    }
+
+def test_unknown_register_prefix_keeps_list_and_detail(tmp_path):
+    clear_project_cache()
+    make_tree(tmp_path, {"manage.py": "", "proj/__init__.py": "", "proj/settings.py": "ROOT_URLCONF = 'proj.urls'\n",
+                         **_router_tree("P + 'y'", "from rest_framework import viewsets\nclass V(viewsets.ReadOnlyModelViewSet):\n    pass\n")})
+    rs = DjangoAnalyzer(tmp_path).find_routes()
+    assert sorted(r.meta["view_kind"] for r in rs) == ["detail", "list"] and {r.path for r in rs} == {"?"}
+
+def test_unknown_viewset_with_unknown_prefix_keeps_two_routes(tmp_path):
+    clear_project_cache()
+    make_tree(tmp_path, {"manage.py": "", "proj/__init__.py": "", "proj/settings.py": "ROOT_URLCONF = 'proj.urls'\n",
+                         **_router_tree("P", "from ext import BaseVS\nclass V(BaseVS):\n    pass\n")})
+    assert len(DjangoAnalyzer(tmp_path).find_routes()) == 2
+
+def test_negative_comparisons_recorded_as_seen(tmp_path):
+    rs = _routes(tmp_path, {
+        "proj/urls.py": "from django.urls import path\nfrom app import views\nurlpatterns = [path('n/', views.n)]\n",
+        "app/__init__.py": "",
+        "app/views.py": "def n(request):\n    if request.method != 'POST' or request.method not in ('PUT', 'PATCH'):\n        return 1\n",
+    })
+    assert rs[("n/", FIVE)].meta["methods_seen"] == ["PATCH", "POST", "PUT"]
+
+def test_django_generic_class_views_are_recognised(tmp_path):
+    rs = _routes(tmp_path, {
+        "proj/urls.py": "from django.urls import path\nfrom app import views\n"
+                        "urlpatterns = [path('t/', views.T.as_view()), path('u/', views.U.as_view())]\n",
+        "app/__init__.py": "",
+        "app/views.py": "from django.views.generic import TemplateView, UpdateView\nclass T(TemplateView):\n    pass\n"
+                        "class U(UpdateView):\n    pass\n",
+    })
+    assert "methods_unknown" not in rs[("t/", ("GET",))].meta
+    assert ("u/", ("GET", "POST")) in rs

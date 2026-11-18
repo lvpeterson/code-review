@@ -54,6 +54,20 @@ _GENERIC_METHODS = {
     "RetrieveUpdateDestroyAPIView": ["DELETE", "GET", "PATCH", "PUT"],
     "UpdateAPIView": ["PATCH", "PUT"],
     "DestroyAPIView": ["DELETE"],
+    # Django generic class views
+    "TemplateView": ["GET"],
+    "RedirectView": ["DELETE", "GET", "PATCH", "POST", "PUT"],
+    "ListView": ["GET"],
+    "DetailView": ["GET"],
+    "ArchiveIndexView": ["GET"],
+    "YearArchiveView": ["GET"],
+    "MonthArchiveView": ["GET"],
+    "DayArchiveView": ["GET"],
+    "DateDetailView": ["GET"],
+    "FormView": ["GET", "POST"],
+    "CreateView": ["GET", "POST"],
+    "UpdateView": ["GET", "POST"],
+    "DeleteView": ["GET", "POST"],
 }
 # action -> (route kind, method)
 _ACTION_ROUTE = {
@@ -200,9 +214,9 @@ def _function_methods(project: PyProject, sym: Symbol):
                 and cmp_.left.attr == "method"):
             continue
         for op, comp in zip(cmp_.ops, cmp_.comparators):
-            if isinstance(op, ast.Eq) and isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+            if isinstance(op, (ast.Eq, ast.NotEq)) and isinstance(comp, ast.Constant) and isinstance(comp.value, str):
                 found.add(comp.value.upper())
-            elif isinstance(op, ast.In) and isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
+            elif isinstance(op, (ast.In, ast.NotIn)) and isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
                 found.update(e.value.upper() for e in comp.elts
                              if isinstance(e, ast.Constant) and isinstance(e.value, str))
     return None, None, sorted(found)
@@ -425,8 +439,9 @@ class _Walker:
                   f"{func}({path!r}, {handler})", seen)
 
     def _add(self, mod, line: int, path: str, handler: str, methods, surface,
-             sym: Optional[Symbol], tokens: list[str], snippet: str, seen: Optional[list[str]] = None) -> None:
-        meta: dict = {}
+             sym: Optional[Symbol], tokens: list[str], snippet: str, seen: Optional[list[str]] = None,
+             kind: str = "view") -> None:
+        meta: dict = {"view_kind": kind}
         unknown = not methods
         route = Route(path=path, methods=list(_FIVE) if unknown else list(methods), handler_name=handler,
                       file=mod.pf.rel, line=line, auth_decorators=list(tokens), raw_snippet=snippet, meta=meta)
@@ -512,7 +527,7 @@ class _Walker:
             if "?" in (prefix, reg):
                 path = "?"
             self._add(rmod, line, path, vname, methods or None, True, cls, tokens,
-                      f"router.register({reg!r}, {vname})")
+                      f"router.register({reg!r}, {vname})", kind=kind)
         if cls is None:
             return
         seen: set[str] = set()
@@ -535,7 +550,7 @@ class _Walker:
                             and "permission_classes" not in atokens):
                         atokens.append("permission_classes")
                     self._add(rmod, st.lineno, path, f"{vname}.{st.name}", methods, True, msym, atokens,
-                              f"@action {vname}.{st.name}")
+                              f"@action {vname}.{st.name}", kind=f"action:{st.name}")
                     break
 
 
@@ -647,7 +662,7 @@ class DjangoAnalyzer(BaseFrameworkAnalyzer):
         seen: set = set()
         routes: list[Route] = []
         for r in walker.routes:
-            key = (r.file, r.line, r.path, tuple(r.methods), r.handler_name)
+            key = (r.file, r.line, r.path, tuple(r.methods), r.handler_name, r.meta.get("view_kind"))
             if key not in seen:
                 seen.add(key)
                 routes.append(r)
