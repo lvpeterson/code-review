@@ -96,3 +96,19 @@ def test_cors_call_inside_function_in_other_file(tmp_path, js_mode):
 
 def test_non_cors_call_not_flagged(tmp_path, js_mode):
     assert not _run(tmp_path, {"a.js": "function cors() {}\ncors();\n"})
+
+
+def test_match_all_regex_origin_flagged(tmp_path, js_mode):
+    f = _run(tmp_path, {"a.js": _EX + "app.use(cors({ origin: /.*/ }));\napp.use(cors({ origin: /^.*$/ }));\n"
+                        "app.use(cors({ origin: [ 'https://a.example', /.*/ ] }));\n"})
+    assert [x.line for x in f] == [4, 5, 6]
+
+
+def test_specific_regex_and_star_array_element_not_flagged(tmp_path, js_mode):
+    assert not _run(tmp_path, {"a.js": _EX + "app.use(cors({ origin: /^https:\/\/a\.example$/ }));\n"
+                               "app.use(cors({ origin: ['*'] }));\n"})
+
+
+def test_two_calls_on_one_line_each_evaluated(tmp_path, js_mode):
+    f = _run(tmp_path, {"a.js": _EX + "app.use(cors({ origin: 'https://x.example' })); app.use(cors());\n"})
+    assert len(f) == 1 and f[0].line == 4

@@ -45,6 +45,24 @@ def _reflects(f) -> bool:
     return False
 
 
+_MATCH_ALL = {"", ".*", ".+", ".*?", ".+?", r"[\s\S]*", r"[\s\S]+", "[^]*", "(.*)", "(?:.*)"}
+
+
+def _regex_verdict(e) -> str:
+    """'any' | 'ok' | 'review' for a regex literal used as `origin`."""
+    v = e.get("v")
+    if not isinstance(v, str) or not v.startswith("/") or v.rfind("/") < 1:
+        return "review"
+    pat = v[1:v.rfind("/")]
+    if pat.startswith("^"):
+        pat = pat[1:]
+    if pat.endswith("$") and not pat.endswith("\\$"):
+        pat = pat[:-1]
+    if pat in _MATCH_ALL or (pat and set(pat) <= {"."}):
+        return "any"
+    return "ok"
+
+
 def _prop(obj, name):
     """(known, value) for the effective `name` property of an object literal. `known`
     is False when a spread could supply it; value is None when it is simply absent."""
@@ -74,8 +92,11 @@ def _origin_verdict(model, file, fn, obj, ofile) -> str:
         return "any" if value["v"] == "*" else "ok"
     if k == "bool":
         return "any" if value["v"] is True else "ok"
-    if k in ("arr", "regex"):
-        return "ok"
+    if k == "regex":
+        return _regex_verdict(value)
+    if k == "arr":
+        verdicts = [_regex_verdict(i) for i in value.get("items") or [] if i.get("k") == "regex"]
+        return "any" if "any" in verdicts else "review" if "review" in verdicts else "ok"
     if k in ("func", "name", "member", "call"):
         irf = model.ir[ofile]
         scope = fn if ofile == file else irf.function(irf.top)
@@ -105,7 +126,6 @@ def _evaluate(model, file, fn, call) -> tuple[str, bool] | None:
 
 def check(model) -> list[Finding]:
     out: list[Finding] = []
-    seen: set[tuple[str, int]] = set()
     for rel in sorted(model.ir):
         for fn in model.ir[rel].functions:
             for call in iter_calls(fn):
@@ -114,10 +134,6 @@ def check(model) -> list[Finding]:
                 found = bindings.origins(model, rel, call["callee"], fn)
                 if len(found) != 1 or found[0].kind != "npm" or found[0].key not in _CORS:
                     continue
-                key = (rel, call["line"])
-                if key in seen:
-                    continue
-                seen.add(key)
                 res = _evaluate(model, rel, fn, call)
                 if res is None:
                     continue
