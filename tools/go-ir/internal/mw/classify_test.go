@@ -732,7 +732,7 @@ func viaAlways(next http.Handler) http.Handler {
 	})
 }
 `)
-	want(t, w.classify(t, "viaMaybe", "net_http"), "unknown", true, "deny helper denies only conditionally")
+	want(t, w.classify(t, "viaMaybe", "net_http"), "unknown", true, "helper denies on some paths only")
 	want(t, w.classify(t, "viaAlways", "net_http"), "denies", true, "")
 }
 
@@ -792,4 +792,120 @@ func benignInit(next http.Handler) http.Handler {
 	if got := w.handler(t, "labelledHandler", "net_http"); got != "unknown" {
 		t.Fatalf("handler with labelled flow = %q", got)
 	}
+}
+
+func TestGinWriterWithoutAbortDoesNotStopTheChain(t *testing.T) {
+	g := ginApp(t, `
+func writerReturn(c *gin.Context) {
+	if c.GetHeader("Authorization") == "" {
+		c.JSON(401, gin.H{"error": "no"})
+		return
+	}
+	c.Next()
+}
+
+func abortJSON(c *gin.Context) {
+	if c.GetHeader("Authorization") == "" {
+		c.AbortWithStatusJSON(401, gin.H{"error": "no"})
+		return
+	}
+	c.Next()
+}
+
+func writerThenAbort(c *gin.Context) {
+	if c.GetHeader("Authorization") == "" {
+		c.JSON(401, gin.H{"error": "no"})
+		c.Abort()
+		return
+	}
+	c.Next()
+}
+
+func writerOther(c *gin.Context) {
+	if c.Request.Method == "TRACE" {
+		c.JSON(403, gin.H{"error": "no"})
+		return
+	}
+	c.Next()
+}
+
+func writerFallsOff(c *gin.Context) {
+	if c.GetHeader("Authorization") == "" {
+		c.JSON(401, gin.H{"error": "no"})
+	}
+}
+
+func writerHandler(c *gin.Context) {
+	if c.GetHeader("Authorization") == "" {
+		c.JSON(401, gin.H{"error": "no"})
+		return
+	}
+}
+`)
+	want(t, g.classify(t, "writerReturn", "gin"), "fail_open", true, "")
+	want(t, g.classify(t, "abortJSON", "gin"), "denies", true, "")
+	want(t, g.classify(t, "writerThenAbort", "gin"), "denies", true, "")
+	want(t, g.classify(t, "writerOther", "gin"), "unknown", false, "gin response without Abort continues the chain")
+	want(t, g.classify(t, "writerFallsOff", "gin"), "fail_open", true, "")
+	// a route handler that writes the 401 and returns does deny
+	if got := g.handler(t, "writerHandler", "gin"); got != "denies" {
+		t.Fatalf("writer-and-return handler = %q", got)
+	}
+}
+
+func TestConditionalHelperOnAFallThroughPathIsUnknown(t *testing.T) {
+	w := httpApp(t, `
+func maybeDeny(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/x" {
+		http.Error(w, "no", 403)
+	}
+}
+
+func viaMaybeFall(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			maybeDeny(w, r)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+`)
+	want(t, w.classify(t, "viaMaybeFall", "net_http"), "unknown", true, "helper denies on some paths only")
+}
+
+func TestFiberHasNoImplicitNext(t *testing.T) {
+	w := build(t, "fiber", map[string]string{
+		"main.go": `package main
+
+import "github.com/gofiber/fiber/v2"
+
+func main() {}
+
+func passOn(c *fiber.Ctx) error { return c.Next() }
+
+func denies(c *fiber.Ctx) error {
+	if c.Get("Authorization") == "" {
+		return c.SendStatus(401)
+	}
+	return c.Next()
+}
+
+func noNext(c *fiber.Ctx) error {
+	println(c.Get("X-Trace"))
+	return nil
+}
+
+func earlyNil(c *fiber.Ctx) error {
+	if c.Get("X-Skip") != "" {
+		return nil
+	}
+	return c.Next()
+}
+`,
+		"handlers.go": "package main\n",
+	})
+	want(t, w.classify(t, "passOn", "fiber"), "never_denies", false, "")
+	want(t, w.classify(t, "denies", "fiber"), "denies", true, "")
+	want(t, w.classify(t, "noNext", "fiber"), "unknown", false, "fiber middleware ends without Next")
+	want(t, w.classify(t, "earlyNil", "fiber"), "unknown", false, "fiber middleware ends without Next")
 }

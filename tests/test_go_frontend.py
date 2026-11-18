@@ -2,6 +2,7 @@
 import json
 
 import jsonschema
+import pytest
 
 from languages.go.facts import SCHEMA_PATH, load_facts
 from languages.go.frontend_ts import extract_facts
@@ -962,17 +963,21 @@ def test_static_routes_are_noted(tmp_path):
         assert any(n.startswith(f"static route {path} at main.go:") for n in f.notes), (name, f.notes)
 
 
-def _shapes():
+SHAPE_APPS = ["nethttp_shapes", "gin_shapes", "fiber_shapes"]
+
+
+def _shapes(app):
     from pathlib import Path
-    root = Path(__file__).resolve().parent / "fixtures" / "go" / "apps" / "nethttp_shapes"
+    root = Path(__file__).resolve().parent / "fixtures" / "go" / "apps" / app
     return root, {k: tuple(v) for k, v in json.loads((root / "expected.json").read_text()).items()}
 
 
-def test_fix_round_one_shapes_in_the_front_end():
-    root, shapes = _shapes()
+@pytest.mark.parametrize("app", SHAPE_APPS)
+def test_classification_shapes_in_the_front_end(app):
+    root, shapes = _shapes(app)
     f = _facts(root)
-    got = {m.name: (m.behaviour, m.reason) for r in f.routes for m in r.middleware}
-    assert got == shapes
+    refs = [m for r in f.routes for m in r.middleware] + [u.middleware for u in f.middleware_uses]
+    assert {m.name: (m.behaviour, m.reason) for m in refs} == shapes
 
 
 def test_gin_factory_shapes_and_abort_without_return(tmp_path):

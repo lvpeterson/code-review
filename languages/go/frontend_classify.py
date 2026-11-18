@@ -38,19 +38,25 @@ def _is_auth_status(text: str) -> bool:
         ("StatusUnauthorized", "StatusForbidden", "codes.Unauthenticated", "codes.PermissionDenied"))
 
 
-def _is_deny_call(call: Node, spec: dict, imports: dict[str, str]) -> bool:
+def _is_deny_call(call: Node, spec: dict, imports: dict[str, str], min_kind: int = 1) -> bool:
+    return _deny_kind(call, spec, imports) >= min_kind
+
+
+def _deny_kind(call: Node, spec: dict, imports: dict[str, str]) -> int:
+    """0 not a deny, 1 a deny that only writes a response, 2 a deny that also stops the
+    chain (gin Abort family: the ``aborts`` flag of the table entry)."""
     func = call.child_by_field_name("function")
     args_node = call.child_by_field_name("arguments")
     args = list(args_node.named_children) if args_node is not None else []
     if func is None:
-        return False
+        return 0
     op = None
     if func.type == "selector_expression":
         op, name = func.child_by_field_name("operand"), _t(func.child_by_field_name("field"))
     elif func.type == "identifier":
         name = _t(func)
     else:
-        return False
+        return 0
     is_pkg = op is not None and op.type == "identifier" and _t(op) in imports
     for d in spec["deny_calls"]:
         if d["name"] != name:
@@ -65,14 +71,18 @@ def _is_deny_call(call: Node, spec: dict, imports: dict[str, str]) -> bool:
         if not ok:
             continue
         if d["kind"] == "redirect":
-            return True
-        sa = d["status_arg"]
-        if sa is not None:
-            return sa < len(args) and _is_auth_status(_t(args[sa]))
-        if d["status"] is not None:
-            return d["status"] in (401, 403)
-        return True
-    return False
+            hit = True
+        elif d["status_arg"] is not None:
+            sa = d["status_arg"]
+            hit = sa < len(args) and _is_auth_status(_t(args[sa]))
+        elif d["status"] is not None:
+            hit = d["status"] in (401, 403)
+        else:
+            hit = True
+        if not hit:
+            return 0
+        return 2 if d.get("aborts") else 1
+    return 0
 
 
 def _deny_value(sel: Node, spec: dict, imports: dict[str, str]) -> bool:
@@ -120,9 +130,14 @@ class _St(NamedTuple):
     dc: bool = False
     de: bool = False
     u: bool = False
+    w: bool = False    # gin: a response written without Abort
+    wc: bool = False
+    we: bool = False
 
 
-def _apply(q: _St, nx: bool, dn: bool, un: bool) -> _St:
+def _apply(q: _St, nx: bool, dn: bool, un: bool, wr: bool = False) -> _St:
+    if wr and not q.w:
+        q = q._replace(w=True, wc=q.c, we=q.e)
     if dn and not q.n:
         if not q.db:
             q = q._replace(dc=q.c, de=q.e)
@@ -139,12 +154,12 @@ def _is_case_or_block(part: Node) -> bool:
     return part.type == "block" or part.type.endswith("_case") or part.type == "default_case"
 
 
-def _helper_denies_on_all_paths(target: Node, spec: dict) -> bool:
+def _helper_denies_on_all_paths(target: Node, spec: dict, min_kind: int = 1) -> bool:
     """True when every path of the helper denies before it leaves (one level, no callees)."""
     timp = _imports(_root(target))
 
     def has_deny(n: Node) -> bool:
-        return any(c.type == "call_expression" and _is_deny_call(c, spec, timp)
+        return any(c.type == "call_expression" and _is_deny_call(c, spec, timp, min_kind)
                    for c in _walk(n, skip_literals=True))
 
     def block(stmts):
@@ -194,6 +209,7 @@ class _Analysis:
     factory: bool = False
     fall_open: bool = False
     fall_through: bool = False
+    writer_through: bool = False
     uncertain: bool = False
     unmodelled: str | None = None
     next_found: bool = False
@@ -268,7 +284,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     forms = forms or next_forms(work)
     ctx_names = {n for n, ty in _params(fn_node) if "Request" in ty or "Context" in ty}
     a.next_found = any(c.type == "call_expression" and is_next(c, forms) for c in _walk(work))
-    implicit_next = framework == "gin" and middleware
+    implicit_next = framework == "gin" and middleware   # fiber stops without c.Next()
+    min_kind = 2 if implicit_next else 1   # gin middleware: only the Abort family denies
 
     tainted: set[str] = set()
 
@@ -364,22 +381,25 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         if target is None or target.id == fn_node.id:
             return 0
         timp = _imports(_root(target))
-        if not any(c.type == "call_expression" and _is_deny_call(c, spec, timp) for c in _walk(target)):
+        if not any(c.type == "call_expression" and _is_deny_call(c, spec, timp, min_kind)
+                   for c in _walk(target)):
             return 0
-        return 1 if _helper_denies_on_all_paths(target, spec) else 2
+        return 1 if _helper_denies_on_all_paths(target, spec, min_kind) else 2
 
     def effects(s):
-        nx = dn = un = False
+        nx = dn = un = wr = False
         for n in _walk(s, skip_literals=True):
             if n.type == "call_expression":
                 nx = nx or is_next(n, forms)
-                dn = dn or _is_deny_call(n, spec, imports)
+                kind = _deny_kind(n, spec, imports)
+                dn = dn or kind >= min_kind
+                wr = wr or (min_kind == 2 and kind == 1)
                 cd = callee_denies(n)
                 dn = dn or cd == 1
                 un = un or cd == 2
             elif n.type == "selector_expression":
                 dn = dn or _deny_value(n, spec, imports)
-        return nx, dn, un
+        return nx, dn, un, wr
 
     def header(st):
         """A call with an effect (next, deny) in a loop or switch header is not modelled."""
@@ -387,9 +407,14 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             if not _is_case_or_block(part) and part.type != "comment" and any(effects(part)):
                 a.unmodelled = "call in a loop or switch header is not modelled"
 
-    byp = {"open": False, "through": False}
+    byp = {"open": False, "through": False, "writer": False}
 
     def note_exit(st):
+        if st.w and not st.d:   # gin: a response without Abort leaves the chain running
+            if st.wc or st.we:
+                byp["open"] = True
+            else:
+                byp["writer"] = True
         if st.n and st.db:
             byp["open" if (st.dc or st.de) else "through"] = True
 
@@ -449,16 +474,16 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 if part.type == "block" or part.type.endswith("_case") or part.type == "default_case":
                     out |= run_block(_stmts(part), set(states))
             return out
-        nx, dn, un = effects(s)
+        nx, dn, un, wr = effects(s)
         if t == "return_statement":
             for st in states:
-                q = _apply(st, nx, dn, un)
+                q = _apply(st, nx, dn, un, wr)
                 note_exit(q)
                 exits.append(q)
             return set()
         if t == "expression_statement" and _t(s).startswith("panic("):
             return set()
-        return {_apply(st, nx, dn, un) for st in states}
+        return {_apply(st, nx, dn, un, wr) for st in states}
 
     body = work.child_by_field_name("body")
     ends = run_block(_stmts(body), {_St(False, False, False, False, False)})
@@ -466,7 +491,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         note_exit(st)   # explicit next only: an implicit next follows an abort
         exits.append(st._replace(n=st.n or (implicit_next and not st.d)))
         if middleware and not (st.n or implicit_next) and not st.d:
-            a.early = "falls off the end without calling next"
+            a.early = ("fiber middleware ends without Next" if framework == "fiber"
+                       else "falls off the end without calling next")
     for st in exits:
         if not st.n and st.d and st.c:
             a.deny_data = True
@@ -475,10 +501,11 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         elif not st.n and st.d:
             a.deny_other = True
         elif not st.n and not st.d and a.early is None:
-            a.early = "early return without calling next"
-    if any(not st.n and st.u and not st.d for st in exits):
+            a.early = ("fiber middleware ends without Next" if framework == "fiber"
+                       else "early return without calling next")
+    if any(st.u for st in exits):
         a.uncertain = True
-    a.fall_open, a.fall_through = byp["open"], byp["through"]
+    a.fall_open, a.fall_through, a.writer_through = byp["open"], byp["through"], byp["writer"]
     if a.deny_data and any(st.n and not st.d and st.e for st in exits):
         a.fail_open = True
     text = _t(fn_node)
@@ -513,8 +540,10 @@ def _classify_middleware(fn_node: Node, src: bytes, framework: str,
         return "fail_open", a.reads_creds, None
     if a.fall_through:
         return "unknown", a.reads_creds, "deny falls through to next"
+    if a.writer_through:
+        return "unknown", a.reads_creds, "gin response without Abort continues the chain"
     if a.uncertain:
-        return "unknown", a.reads_creds, "deny helper denies only conditionally"
+        return "unknown", a.reads_creds, "helper denies on some paths only"
     if a.deny_data:
         return ("fail_open" if a.fail_open else "denies"), a.reads_creds, None
     if a.deny_general:

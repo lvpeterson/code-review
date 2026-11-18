@@ -18,6 +18,7 @@ func main() {
 	mux.Handle("/late", denyAfterNext(http.HandlerFunc(h)))
 	mux.Handle("/maybe", viaMaybe(http.HandlerFunc(h)))
 	mux.Handle("/always", viaAlways(http.HandlerFunc(h)))
+	mux.Handle("/maybefall", viaMaybeFall(http.HandlerFunc(h)))
 	mux.Handle("/label", labelled(http.HandlerFunc(h)))
 	mux.Handle("/init", switchInit(http.HandlerFunc(h)))
 	mux.Handle("/benign", benignInit(http.HandlerFunc(h)))
@@ -98,6 +99,15 @@ func viaMaybe(next http.Handler) http.Handler {
 		if r.Header.Get("Authorization") == "" {
 			maybeDeny(w, r)
 			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func viaMaybeFall(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			maybeDeny(w, r)
 		}
 		next.ServeHTTP(w, r)
 	})

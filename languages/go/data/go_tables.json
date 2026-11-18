@@ -265,7 +265,8 @@
           "receiver": "Context",
           "status_arg": null,
           "status": null,
-          "kind": "write_status"
+          "kind": "write_status",
+          "aborts": true
         },
         {
           "name": "JSON",
@@ -401,7 +402,8 @@
           "receiver": "Context",
           "status_arg": 0,
           "status": null,
-          "kind": "write_status"
+          "kind": "write_status",
+          "aborts": true
         },
         {
           "name": "AbortWithStatusJSON",
@@ -409,7 +411,8 @@
           "receiver": "Context",
           "status_arg": 0,
           "status": null,
-          "kind": "write_status"
+          "kind": "write_status",
+          "aborts": true
         },
         {
           "name": "AbortWithStatusPureJSON",
@@ -417,7 +420,8 @@
           "receiver": "Context",
           "status_arg": 0,
           "status": null,
-          "kind": "write_status"
+          "kind": "write_status",
+          "aborts": true
         },
         {
           "name": "AbortWithError",
@@ -425,7 +429,8 @@
           "receiver": "Context",
           "status_arg": 0,
           "status": null,
-          "kind": "write_status"
+          "kind": "write_status",
+          "aborts": true
         },
         {
           "name": "Redirect",

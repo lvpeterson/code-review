@@ -1,0 +1,9 @@
+{
+  "writerReturn": ["fail_open", null],
+  "abortJSON": ["denies", null],
+  "writerThenAbort": ["denies", null],
+  "writerOther": ["unknown", "gin response without Abort continues the chain"],
+  "writerFallsOff": ["fail_open", null],
+  "abortFallsOff": ["denies", null],
+  "writerCondHelper": ["unknown", "helper denies on some paths only"]
+}

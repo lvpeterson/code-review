@@ -25,7 +25,7 @@
   ],
   "viaMaybe": [
     "unknown",
-    "deny helper denies only conditionally"
+    "helper denies on some paths only"
   ],
   "viaAlways": [
     "denies",
@@ -42,5 +42,9 @@
   "benignInit": [
     "never_denies",
     null
+  ],
+  "viaMaybeFall": [
+    "unknown",
+    "helper denies on some paths only"
   ]
 }

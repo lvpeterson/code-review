@@ -59,8 +59,10 @@ func Classify(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *
 		return Result{"fail_open", an.readsCreds, ""}
 	case an.fallThrough:
 		return Result{"unknown", an.readsCreds, "deny falls through to next"}
+	case an.writerThrough:
+		return Result{"unknown", an.readsCreds, "gin response without Abort continues the chain"}
 	case an.uncertain:
-		return Result{"unknown", an.readsCreds, "deny helper denies only conditionally"}
+		return Result{"unknown", an.readsCreds, "helper denies on some paths only"}
 	case an.denyData:
 		if an.failOpen {
 			return Result{"fail_open", an.readsCreds, ""}
@@ -105,6 +107,7 @@ type analysis struct {
 	readsCreds, authCalls            bool
 	factory                          bool   // more than one way a factory can return its handler
 	fallOpen, fallThrough            bool   // a deny call without return reaches next
+	writerThrough                    bool   // gin: a response without Abort
 	uncertain                        bool   // a deny helper that only denies on some paths
 	unmodelled                       string // a construct the walk does not model
 }
@@ -121,10 +124,14 @@ type posVal struct {
 // state is one path through the body: next reached, deny done, a condition read
 // request data, a condition read credentials, passed an err-non-nil branch; db
 // is a deny before next with dc/de the credential/err context of that deny; u an
-// uncertain deny (a helper that denies only on some of its paths).
-type state struct{ n, d, g, c, e, db, dc, de, u bool }
+// uncertain deny (a helper that denies only on some of its paths); w a gin
+// response written without Abort (wc/we its context).
+type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we bool }
 
-func (q state) apply(nx, dn, un bool) state {
+func (q state) apply(nx, dn, un, wr bool) state {
+	if wr && !q.w {
+		q.w, q.wc, q.we = true, q.c, q.e
+	}
 	if dn && !q.n {
 		if !q.db {
 			q.dc, q.de = q.c, q.e
@@ -156,7 +163,8 @@ type analyzer struct {
 	denyMemo map[*unit]int
 	exits    []state
 	unmodelled string
-	byp      struct{ open, through bool }
+	minKind    int // 2 in a gin middleware (aborts only), else 1
+	byp      struct{ open, through, writer bool }
 }
 
 func newAnalyzer(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *load.Program,
@@ -489,7 +497,9 @@ func (a *analyzer) isAuthStatus(fd *fileData, info *types.Info, e ast.Expr) bool
 	return false
 }
 
-func (a *analyzer) isDenyCall(call *ast.CallExpr, fd *fileData, info *types.Info) bool {
+// denyKind: 0 not a deny, 1 a deny that only writes a response, 2 a deny that
+// also stops the chain (gin Abort family, from the "aborts" table flag).
+func (a *analyzer) denyKind(call *ast.CallExpr, fd *fileData, info *types.Info) int {
 	var op ast.Expr
 	var name string
 	switch f := call.Fun.(type) {
@@ -498,7 +508,7 @@ func (a *analyzer) isDenyCall(call *ast.CallExpr, fd *fileData, info *types.Info
 	case *ast.Ident:
 		name = f.Name
 	default:
-		return false
+		return 0
 	}
 	isPkg, pkgName := false, ""
 	if id, ok := op.(*ast.Ident); ok {
@@ -522,19 +532,36 @@ func (a *analyzer) isDenyCall(call *ast.CallExpr, fd *fileData, info *types.Info
 		if !ok {
 			continue
 		}
-		if d.Kind == "redirect" {
-			return true
+		hit := true
+		switch {
+		case d.Kind == "redirect":
+		case d.StatusArg != nil:
+			hit = *d.StatusArg < len(call.Args) && a.isAuthStatus(fd, info, call.Args[*d.StatusArg])
+		case d.Status != nil:
+			hit = *d.Status == 401 || *d.Status == 403
 		}
-		if d.StatusArg != nil {
-			return *d.StatusArg < len(call.Args) && a.isAuthStatus(fd, info, call.Args[*d.StatusArg])
+		switch {
+		case !hit:
+			return 0
+		case d.Aborts:
+			return 2
 		}
-		if d.Status != nil {
-			return *d.Status == 401 || *d.Status == 403
-		}
-		return true
+		return 1
 	}
-	return false
+	return 0
 }
+
+// isDenyCall: a deny that counts in this analysis. In a gin middleware only the
+// Abort family denies; a plain writer does not stop the chain.
+func (a *analyzer) isDenyCall(call *ast.CallExpr, fd *fileData, info *types.Info) bool {
+	return a.denyKind(call, fd, info) >= a.minKind
+}
+
+// isWriter: a gin middleware writing a response without aborting.
+func (a *analyzer) isWriter(call *ast.CallExpr) bool {
+	return a.minKind == 2 && a.denyKind(call, a.fd, a.info) == 1
+}
+
 
 func (a *analyzer) denyValue(sel *ast.SelectorExpr) bool {
 	id, ok := sel.X.(*ast.Ident)
@@ -702,7 +729,7 @@ func (a *analyzer) pathCases(b *ast.BlockStmt, fd *fileData, info *types.Info) b
 	return esc
 }
 
-func (a *analyzer) effects(s ast.Node) (nx, dn, un bool) {
+func (a *analyzer) effects(s ast.Node) (nx, dn, un, wr bool) {
 	ast.Inspect(s, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.FuncLit:
@@ -710,6 +737,7 @@ func (a *analyzer) effects(s ast.Node) (nx, dn, un bool) {
 		case *ast.CallExpr:
 			nx = nx || a.isNext(x)
 			dn = dn || a.isDenyCall(x, a.fd, a.info)
+			wr = wr || a.isWriter(x)
 			switch a.calleeDenies(x) {
 			case 1:
 				dn = true
@@ -731,13 +759,20 @@ func (a *analyzer) header(nodes ...ast.Node) {
 		if n == nil {
 			continue
 		}
-		if nx, dn, un := a.effects(n); nx || dn || un {
+		if nx, dn, un, wr := a.effects(n); nx || dn || un || wr {
 			a.unmodelled = "call in a loop or switch header is not modelled"
 		}
 	}
 }
 
 func (a *analyzer) noteExit(st state) {
+	if st.w && !st.d { // gin: a response without Abort leaves the chain running
+		if st.wc || st.we {
+			a.byp.open = true
+		} else {
+			a.byp.writer = true
+		}
+	}
 	if st.n && st.db {
 		if st.dc || st.de {
 			a.byp.open = true
@@ -819,19 +854,19 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		}
 		return a.stmt(x.Stmt, states)
 	case *ast.ReturnStmt:
-		nx, dn, un := a.effects(s)
+		nx, dn, un, wr := a.effects(s)
 		for _, q := range states {
-			q = q.apply(nx, dn, un)
+			q = q.apply(nx, dn, un, wr)
 			a.noteExit(q)
 			a.exits = append(a.exits, q)
 		}
 		return nil
 	}
-	nx, dn, un := a.effects(s)
+	nx, dn, un, wr := a.effects(s)
 	if es, ok := s.(*ast.ExprStmt); ok && strings.HasPrefix(a.fd.text(es), "panic(") {
 		return nil
 	}
-	return mapStates(states, func(q state) state { return q.apply(nx, dn, un) })
+	return mapStates(states, func(q state) state { return q.apply(nx, dn, un, wr) })
 }
 
 func caseBodies(b *ast.BlockStmt) [][]ast.Stmt {
@@ -926,7 +961,11 @@ func (a *analyzer) analyze(middleware bool) analysis {
 		}
 	}
 	an.nextFound = hasNext(a, work)
-	implicitNext := (a.fw == "gin" || a.fw == "fiber") && middleware
+	implicitNext := a.fw == "gin" && middleware // fiber stops without c.Next()
+	a.minKind = 1
+	if implicitNext {
+		a.minKind = 2
+	}
 
 	// request-data taint through locals
 	a.tainted = map[string]bool{}
@@ -960,7 +999,7 @@ func (a *analyzer) analyze(middleware bool) analysis {
 	})
 
 	a.exits = nil
-	a.byp.open, a.byp.through = false, false
+	a.byp.open, a.byp.through, a.byp.writer = false, false, false
 	a.unmodelled = ""
 	ends := a.block(body.List, []state{{}})
 	for _, st := range ends {
@@ -970,6 +1009,9 @@ func (a *analyzer) analyze(middleware bool) analysis {
 		a.exits = append(a.exits, q)
 		if middleware && !(st.n || implicitNext) && !st.d {
 			an.early = "falls off the end without calling next"
+			if a.fw == "fiber" {
+				an.early = "fiber middleware ends without Next"
+			}
 		}
 	}
 	for _, st := range a.exits {
@@ -982,14 +1024,17 @@ func (a *analyzer) analyze(middleware bool) analysis {
 			an.denyOther = true
 		case !st.n && !st.d && an.early == "":
 			an.early = "early return without calling next"
+			if a.fw == "fiber" {
+				an.early = "fiber middleware ends without Next"
+			}
 		}
 	}
 	for _, st := range a.exits {
-		if !st.n && st.u && !st.d {
+		if st.u {
 			an.uncertain = true
 		}
 	}
-	an.fallOpen, an.fallThrough = a.byp.open, a.byp.through
+	an.fallOpen, an.fallThrough, an.writerThrough = a.byp.open, a.byp.through, a.byp.writer
 	an.unmodelled = a.unmodelled
 	if an.denyData {
 		for _, st := range a.exits {

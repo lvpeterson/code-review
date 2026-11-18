@@ -67,6 +67,7 @@ type DenyCall struct {
 	StatusArg    *int   `json:"status_arg"`
 	Status       *int   `json:"status"`
 	Kind         string `json:"kind"`
+	Aborts       bool   `json:"aborts"` // gin: the call stops the handler chain
 }
 
 // DenyValue is a returned value that denies (for example a gRPC status error).

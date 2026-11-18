@@ -1,0 +1,6 @@
+{
+  "passOn": ["never_denies", null],
+  "denies": ["denies", null],
+  "noNext": ["unknown", "fiber middleware ends without Next"],
+  "earlyNil": ["unknown", "fiber middleware ends without Next"]
+}
