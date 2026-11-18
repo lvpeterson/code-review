@@ -50,3 +50,9 @@ def go_helper() -> str:
     )
     assert binary.exists(), f"go build did not produce {binary}"
     return str(binary)
+
+
+@pytest.fixture(scope="session")
+def apps() -> Path:
+    """Synthetic Go apps (stub vendor trees) used by the go-ir helper tests."""
+    return REPO_ROOT / "tests" / "fixtures" / "go" / "apps"
