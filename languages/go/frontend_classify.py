@@ -25,7 +25,8 @@ _CRED_TOKENS = frozenset({"authorization", "auth", "bearer", "token", "jwt", "se
 _CRED_PAIRS = frozenset({("api", "key"), ("x", "key"), ("access", "key"), ("secret", "key")})
 _CRED_FIXED_RE = re.compile(r"Authorization|\.Cookies?\(|BasicAuth\(|[Bb]earer")
 _CRED_ACCESS_RE = re.compile(
-    r'(?:Header\.(?:Get|Values)|GetHeader|Query\(\)\.Get|Query|Form\.Get|FormValue|PostForm|Cookie|Param)\(\s*"([^"]*)"')
+    r'(?:Header\.(?:Get|Values)|GetHeader|Query\(\)\.Get|Query|Form\.Get|FormValue|PostForm|Cookie|Param|'
+    r'\b(?:md|meta|metadata)\.(?:Get|Values))\(\s*"([^"]*)"')
 _AUTH_CALLEE_RE = re.compile(r"(?i)auth|token|session|jwt|permission|acl|login|credential")
 
 
@@ -33,7 +34,8 @@ _AUTH_CALLEE_RE = re.compile(r"(?i)auth|token|session|jwt|permission|acl|login|c
 # middleware / handler classification
 
 def _is_auth_status(text: str) -> bool:
-    return text in ("401", "403") or text.endswith(("StatusUnauthorized", "StatusForbidden"))
+    return text in ("401", "403") or text.endswith(
+        ("StatusUnauthorized", "StatusForbidden", "codes.Unauthenticated", "codes.PermissionDenied"))
 
 
 def _is_deny_call(call: Node, spec: dict, imports: dict[str, str]) -> bool:

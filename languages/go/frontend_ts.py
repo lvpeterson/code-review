@@ -5,9 +5,10 @@ everything by name, so every fact carries ``resolution: "name"``. It is used
 when the helper cannot run, and it never raises: a file that does not parse
 yields a diagnostic, and whatever still parses is extracted.
 
-Scope of this module: core extraction plus net/http and gin. The framework
-differences are table driven (``data/go_tables.json``); only the frameworks in
-``_SUPPORTED`` are matched until the later front-end task widens the set.
+Layout: this module holds the scan (indexes, router table, registrations) and
+``extract_facts``; ``frontend_classify`` classifies middleware and handlers;
+``frontend_frameworks`` holds the per-framework steps (net/http, gin, echo,
+chi, gorilla/mux, fiber, gRPC), driven by ``data/go_tables.json``.
 """
 from __future__ import annotations
 
@@ -23,7 +24,8 @@ from languages.go.files import is_skipped, iter_go_files, iter_go_mods
 from languages.go.frontend_classify import _classify_handler, _classify_middleware
 from languages.go.frontend_common import (_assign_pairs, _bare, _imports, _line, _params, _str, _t,
                                           _walk)
-from languages.go.frontend_frameworks import _SUPPORTED, _router_origin, _type_origin
+from languages.go.frontend_frameworks import (_GROUP_KINDS, _HANDLER_FIRST, _SUPPORTED, FrameworkOps,
+                                              _router_origin, _type_origin)
 from languages.go.tables import load_tables
 
 PRODUCER = "frontend_ts"
@@ -62,6 +64,9 @@ class _Ctx:
     recv: tuple[str, str] | None
     env: dict = field(default_factory=dict)
     seq: int = 0
+    lit_env: dict = field(default_factory=dict)      # (func literal id, param) -> router id
+    inline_lits: set = field(default_factory=set)    # literals that are inline sub-router bodies
+    done: set = field(default_factory=set)           # call node ids already handled by a chain
 
 
 @dataclass
@@ -172,7 +177,7 @@ def _is_generated(src: bytes) -> bool:
 # --------------------------------------------------------------------------
 # scan
 
-class _Scan:
+class _Scan(FrameworkOps):
     def __init__(self, root: Path, dirs: list[str] | None):
         self.root = root
         self.dirs = [d.strip("/").replace("\\", "/") for d in dirs] if dirs is not None else None
@@ -190,6 +195,7 @@ class _Scan:
         self.field_routers: dict = {}
         self.default_mux: str | None = None
         self.mw_cache: dict = {}
+        self.with_mw: dict[str, list] = {}
         self.handler_cache: dict = {}
         self.tbl = _Table()
 
@@ -274,6 +280,9 @@ class _Scan:
             return self._expr_router(node, ctx)
         if t == "identifier":
             name = _t(node)
+            shadow = self._shadow(node, name, ctx)
+            if shadow is not None:
+                return shadow[0]
             if name in ctx.env:
                 return ctx.env[name]
             key = (ctx.f.pkg, name)
@@ -321,19 +330,16 @@ class _Scan:
                 if fw in _SUPPORTED and fld in self.tables.frameworks[fw]["constructors"]:
                     rid = self._new_router(ctx, fw, self.tables.frameworks[fw]["constructors"][fld],
                                            None, "", [], True, node, ctx.fid)
+                    if fw == "grpc":
+                        self._grpc_options(node, rid, args, ctx)
+            elif fld == "Subrouter":
+                rid = self._gorilla_subrouter(node, ctx)
             else:
                 base = self._resolve_router(op, ctx)
                 gspec = (self.tables.frameworks[self._router(base)["framework"]]["group_methods"].get(fld)
                          if base else None)
-                if gspec and gspec["kind"] == "group":
-                    fw = self._router(base)["framework"]
-                    lit = _str(args[gspec["prefix_arg"]]) if gspec["prefix_arg"] is not None \
-                        and len(args) > gspec["prefix_arg"] else None
-                    mwf = gspec["middleware_from"]
-                    mws = [self._mw_ref(a, ctx, fw) for a in args[mwf:]] if mwf is not None else []
-                    rid = self._new_router(ctx, fw, "group", base, lit or "", mws,
-                                           self._router(base)["complete"] and lit is not None,
-                                           node, self.scope.get(base))
+                if gspec and gspec["kind"] in _GROUP_KINDS:
+                    rid = self._derived_router(base, gspec, node, args, ctx)
         if rid is None and func is not None and func.type in ("identifier", "selector_expression"):
             rid = self._ctor_router(func, node, ctx)
         if rid:
@@ -381,6 +387,10 @@ class _Scan:
         return None
 
     def _mw_ref(self, node: Node, ctx: _Ctx, fw: str) -> dict:
+        if node.type == "call_expression":   # mux.MiddlewareFunc(f) is a conversion, not a wrapper
+            cf, ca = node.child_by_field_name("function"), self._args(node)
+            if cf is not None and cf.type == "selector_expression" and _bare(cf) == "MiddlewareFunc"                     and len(ca) == 1 and ca[0].type in ("identifier", "selector_expression", "func_literal"):
+                node = ca[0]
         target = node.child_by_field_name("function") if node.type == "call_expression" else node
         ref = {"name": _INLINE_MW if node.type == "func_literal" else _bare(target), "function": None,
                "import_path": None, "symbol": None, "resolution": "name", "behaviour": "unknown",
@@ -468,7 +478,7 @@ class _Scan:
     def _conditional(self, n: Node, ctx: _Ctx) -> bool:
         p = n.parent
         while p is not None and p.id != ctx.node.id:
-            if p.type in _COND_TYPES:
+            if p.type in _COND_TYPES and p.id not in ctx.inline_lits:
                 return True
             p = p.parent
         return False
@@ -490,17 +500,20 @@ class _Scan:
         fid = self._resolve_fn(terminal, ctx)
         return fid, _bare(terminal), (self.tbl.nodes[fid][0] if fid else None)
 
-    def _register(self, n: Node, args: list[Node], rid: str, verb: dict, ctx: _Ctx) -> None:
+    def _register(self, n: Node, args: list[Node], rid: str, verb: dict, ctx: _Ctx,
+                  path: str | None = None) -> dict | None:
         router = self._router(rid)
         fw = router["framework"]
         spec = self.tables.frameworks[fw]
         if len(args) <= verb["path_arg"]:
-            return
+            return None
         path_node = args[verb["path_arg"]]
-        path = _str(path_node)
-        if path is None:
+        literal = path if path is not None else _str(path_node)
+        if literal is None:
             path = _t(path_node)
             self.notes.append(f"{ctx.f.rel}:{_line(n)}: route path is not a string literal")
+        else:
+            path = literal
         methods = list(verb["methods"]) if verb["methods"] else None
         if verb["method_arg"] is not None and len(args) > verb["method_arg"]:
             m = self._method_name(args[verb["method_arg"]])
@@ -509,17 +522,21 @@ class _Scan:
         if fw == "net_http":
             hargs = hargs[:1]
         if not hargs:
-            return
-        terminal, wrappers, strip = self._unwrap(hargs[-1], ctx)
+            return None
+        if fw in _HANDLER_FIRST:
+            handler_arg, extra_args = hargs[0], hargs[1:]
+        else:
+            handler_arg, extra_args = hargs[-1], hargs[:-1]
+        terminal, wrappers, strip = self._unwrap(handler_arg, ctx)
         child = self._resolve_router(terminal, ctx) if terminal.type in ("identifier", "selector_expression") else None
         if child and child != rid:
             c = self._router(child)
             c["complete"] = c["complete"] and c["parent"] is None and router["complete"]
             c["parent"], c["prefix"] = rid, ("" if strip in (None, _NONLIT) else strip)
-            if strip == _NONLIT or _str(path_node) is None:
+            if strip == _NONLIT or literal is None:
                 c["complete"] = False
             c["middleware"] = self._wrapper_refs(wrappers, ctx, fw) + c["middleware"]
-            return
+            return None
         if fw == "net_http" and spec["pattern_embeds_method"]:
             pm = _PATTERN_RE.match(path)
             if pm:
@@ -531,7 +548,14 @@ class _Scan:
                 _METHOD_CASE_RE.findall(body) if ".Method" in body else [])}
             found &= set(_METHODS)
             methods = sorted(found) if found else None
-        mws = [self._mw_ref(a, ctx, fw) for a in hargs[:-1]] + self._wrapper_refs(wrappers, ctx, fw)
+        mws = (self.with_mw.get(rid, []) + [self._mw_ref(a, ctx, fw) for a in extra_args]
+               + self._wrapper_refs(wrappers, ctx, fw))
+        return self._emit(n, rid, methods, path, fid, hname, hnode, mws, ctx)
+
+    def _emit(self, n: Node, rid: str, methods: list[str] | None, path: str, fid: str | None,
+              hname: str, hnode: Node | None, mws: list[dict], ctx: _Ctx) -> dict:
+        fw = self._router(rid)["framework"]
+        body = _t(hnode) if hnode is not None else ""
         if hnode is None or hnode.has_error:
             auth = "unknown"
         else:
@@ -543,7 +567,7 @@ class _Scan:
                     self.handler_cache[hk] = auth
         kinds = (bool(_JSON_RE.search(body)), bool(_TEMPLATE_RE.search(body)))
         extra = list(dict.fromkeys(extract_request_field_names(body)))
-        self.routes.append({
+        route = {
             "router": rid, "framework": fw, "methods": methods, "path": path, "handler": fid,
             "handler_name": hname, "middleware": mws, "seq": self._seq(ctx, rid),
             "file": ctx.f.rel, "line": _line(n), "resolution": "name",
@@ -551,14 +575,18 @@ class _Scan:
             "response_kind": {(True, True): "mixed", (True, False): "json",
                               (False, True): "template"}.get(kinds),
             "extra_params": extra,
-        })
+        }
+        self.routes.append(route)
+        return route
 
     def _register_uses(self, n: Node, name: str, args: list[Node], rid: str, ctx: _Ctx) -> None:
         fw = self._router(rid)["framework"]
         prefix = ""
+        cond = self._conditional(n, ctx)
         if args and _str(args[0]) is not None:
             prefix, args = _str(args[0]), args[1:]
-        cond = self._conditional(n, ctx)
+        elif fw == "fiber" and args and args[0].type == "composite_literal":
+            args, cond = args[1:], True   # Use([]string{...}, mw): several prefixes, not representable
         for a in args:
             self.uses.append({
                 "router": rid, "kind": "pre" if name == "Pre" else "use", "prefix": prefix,
@@ -583,7 +611,7 @@ class _Scan:
 
     def _on_call(self, n: Node, ctx: _Ctx) -> None:
         func = n.child_by_field_name("function")
-        if func is None or func.type != "selector_expression":
+        if func is None or func.type != "selector_expression" or n.id in ctx.done:
             return
         op, name = func.child_by_field_name("operand"), _t(func.child_by_field_name("field"))
         args = self._args(n)
@@ -594,16 +622,29 @@ class _Scan:
             elif name in spec_nh["verbs"] and spec_nh["verbs"][name]["path_arg"] is not None:
                 self._register(n, args, self._default_mux_id(ctx, n), spec_nh["verbs"][name], ctx)
             return
+        if op is not None and op.type == "identifier" and _t(op) in ctx.f.imports:
+            if self._on_package_call(n, op, name, args, ctx):
+                return
+        elif name in self.tables.frameworks["gorilla_mux"]["route_chain_methods"]                 and self._gorilla_chain_call(n, ctx):
+            return
         rid = self._resolve_router(op, ctx)
         if rid is None:
             self._maybe_route_note(n, name, args, op, ctx)
             return
         spec = self.tables.frameworks[self._router(rid)["framework"]]
         verb = spec["verbs"].get(name)
+        group = spec["group_methods"].get(name)
+        mount = spec["mount_methods"].get(name)
         if verb is not None and verb["path_arg"] is not None:
             self._register(n, args, rid, verb, ctx)
         elif name in spec["use_methods"]:
             self._register_uses(n, name, args, rid, ctx)
+        elif group is not None and group["kind"] in ("inline_group", "subrouter_fn"):
+            self._expr_router(n, ctx)
+        elif mount is not None and mount["kind"] == "mount":
+            self._mount(n, args, rid, mount, ctx)
+        elif mount is not None and mount["kind"] == "register":
+            self._register_service(n, args, rid, ctx)
 
     def _maybe_route_note(self, n: Node, name: str, args: list[Node], op: Node | None, ctx: _Ctx) -> None:
         """Never silent: a catalog verb call on an unresolved receiver is noted."""
@@ -613,7 +654,8 @@ class _Scan:
             verb = self.tables.frameworks[fw]["verbs"].get(name)
             if verb is None or verb["path_arg"] is None or len(args) <= verb["path_arg"] + 1:
                 continue
-            if _str(args[verb["path_arg"]]) is None:
+            lit = _str(args[verb["path_arg"]])
+            if lit is None or (fw not in ("net_http", "gin") and not lit.startswith("/")):
                 continue
             if args[verb["path_arg"] + 1].type in ("identifier", "selector_expression", "func_literal",
                                                     "call_expression"):
@@ -638,6 +680,7 @@ class _Scan:
                 self._bind(n, ctx)
             elif n.type == "call_expression":
                 self._on_call(n, ctx)
+        self._mark_escaping(ctx, body)
 
     def run(self) -> dict:
         self._load_modules()
@@ -648,6 +691,7 @@ class _Scan:
                 self._walk_function(fid)
             except Exception as exc:  # never raise: degrade to a diagnostic
                 self.diagnostics.append(f"{self.tbl.nodes[fid][1].rel}: analysis error in {fid} ({type(exc).__name__})")
+        self._propagate_incomplete()
         return {
             "schema_version": 1, "producer": PRODUCER, "go_version": None,
             "modules": self.modules, "unresolved_modules": [], "diagnostics": self.diagnostics,

@@ -407,3 +407,298 @@ def test_reassigned_variable_stops_being_credential(tmp_path):
         '\t\tif v == "" {\n\t\t\thttp.Error(w, "x", 403)\n\t\t\treturn\n\t\t}\n'
         "\t\tnext.ServeHTTP(w, r)\n"))
     assert ref.behaviour == "denies"
+
+
+ECHO = 'package main\n\nimport "github.com/labstack/echo/v4"\n\n'
+CHI = 'package main\n\nimport (\n\t"net/http"\n\n\t"github.com/go-chi/chi/v5"\n)\n\n'
+GORILLA = 'package main\n\nimport (\n\t"net/http"\n\n\t"github.com/gorilla/mux"\n)\n\n'
+FIBER = 'package main\n\nimport "github.com/gofiber/fiber/v2"\n\n'
+GRPC = ('package main\n\nimport (\n\t"context"\n\n\t"google.golang.org/grpc"\n'
+        '\t"google.golang.org/grpc/codes"\n\t"google.golang.org/grpc/reflection"\n'
+        '\t"google.golang.org/grpc/status"\n\n\tpb "example.com/app/pb"\n)\n\n')
+HTTP_H = "func h(w http.ResponseWriter, r *http.Request) {}\n"
+
+
+def test_echo_group_pre_and_route_middleware(tmp_path):
+    _write(tmp_path, "main.go", ECHO + (
+        "func main() {\n"
+        "\te := echo.New()\n"
+        "\te.Pre(mw0)\n"
+        '\tg := e.Group("/v1", mw1)\n'
+        '\tg.GET("/u/:id", h, mw2)\n'
+        "}\n\n"
+        "func h(c echo.Context) error { return nil }\n"
+        "func mw0(next echo.HandlerFunc) echo.HandlerFunc { return next }\n"
+        "func mw1(next echo.HandlerFunc) echo.HandlerFunc { return next }\n"
+        "func mw2(next echo.HandlerFunc) echo.HandlerFunc { return next }\n"))
+    f = _facts(tmp_path)
+    route = f.routes[0]
+    grp = f.routers[route.router]
+    assert grp.framework == "echo" and grp.prefix == "/v1" and grp.complete is True
+    assert f.routers[grp.parent].kind == "app"
+    assert [m.name for m in grp.middleware] == ["mw1"]
+    assert route.handler_name == "h" and route.methods == ["GET"] and route.path == "/u/:id"
+    assert [m.name for m in route.middleware] == ["mw2"]
+    pre = [u for u in f.middleware_uses if u.kind == "pre"]
+    assert [u.middleware.name for u in pre] == ["mw0"]
+    assert f.routers[pre[0].router].parent is None
+
+
+def test_chi_route_group_mount_with(tmp_path):
+    _write(tmp_path, "main.go", CHI + (
+        "func main() {\n"
+        "\tr := chi.NewRouter()\n"
+        '\tr.Route("/api", func(r chi.Router) {\n'
+        "\t\tr.Use(a)\n"
+        '\t\tr.With(b).Get("/x", h)\n'
+        "\t})\n"
+        '\tr.Mount("/admin", adminRouter())\n'
+        '\tr.Get("/top", h)\n'
+        "}\n\n"
+        "func adminRouter() chi.Router {\n"
+        "\tr := chi.NewRouter()\n"
+        '\tr.Get("/inner", h)\n'
+        "\treturn r\n"
+        "}\n\n"
+        + HTTP_H +
+        "func a(next http.Handler) http.Handler { return next }\n"
+        "func b(next http.Handler) http.Handler { return next }\n"))
+    f = _facts(tmp_path)
+    by = {r.path: r for r in f.routes}
+    x = by["/x"]
+    assert [m.name for m in x.middleware] == ["b"]
+    sub = f.routers[x.router]
+    while sub.prefix == "" and sub.parent is not None:
+        sub = f.routers[sub.parent]
+    assert sub.prefix == "/api" and sub.complete is True
+    assert f.routers[sub.parent].kind == "mux" and f.routers[sub.parent].complete is True
+    use = f.middleware_uses[0]
+    assert use.middleware.name == "a" and use.conditional is False
+    assert f.routers[use.router].prefix == "/api"
+    top = f.routers[by["/top"].router]
+    assert top.prefix == "" and top.complete is True
+    mount = [rt for rt in f.routers.values() if rt.prefix == "/admin"][0]
+    assert mount.complete is False and mount.parent is not None
+    assert f.routers[by["/inner"].router].complete is False
+
+
+def test_chi_group_adds_no_prefix(tmp_path):
+    _write(tmp_path, "main.go", CHI + (
+        "func main() {\n"
+        "\tr := chi.NewRouter()\n"
+        "\tr.Group(func(r chi.Router) {\n"
+        "\t\tr.Use(a)\n"
+        '\t\tr.Get("/g", h)\n'
+        "\t})\n"
+        "}\n\n"
+        + HTTP_H +
+        "func a(next http.Handler) http.Handler { return next }\n"))
+    f = _facts(tmp_path)
+    grp = f.routers[f.routes[0].router]
+    assert grp.prefix == "" and grp.complete is True and f.routers[grp.parent].kind == "mux"
+    assert f.middleware_uses[0].router == f.routes[0].router
+
+
+def test_gorilla_methods_subrouter_use(tmp_path):
+    _write(tmp_path, "main.go", GORILLA + (
+        "func main() {\n"
+        "\tr := mux.NewRouter()\n"
+        '\ts := r.PathPrefix("/api").Subrouter()\n'
+        "\ts.Use(auth)\n"
+        '\ts.HandleFunc("/x", h).Methods("POST")\n'
+        '\tr.HandleFunc("/y", h)\n'
+        "}\n\n"
+        + HTTP_H +
+        "func auth(next http.Handler) http.Handler { return next }\n"))
+    f = _facts(tmp_path)
+    by = {r.path: r for r in f.routes}
+    assert len(f.routes) == 2
+    x = by["/x"]
+    assert x.methods == ["POST"]
+    sub = f.routers[x.router]
+    assert sub.framework == "gorilla_mux" and sub.kind == "subrouter"
+    assert sub.prefix == "/api" and sub.complete is True and f.routers[sub.parent].kind == "mux"
+    assert f.middleware_uses[0].router == x.router and f.middleware_uses[0].middleware.name == "auth"
+    assert by["/y"].methods is None
+
+
+def test_gorilla_path_chain_registration(tmp_path):
+    _write(tmp_path, "main.go", GORILLA + (
+        "func main() {\n"
+        "\tr := mux.NewRouter()\n"
+        '\tr.Path("/p").Methods("GET", "HEAD").HandlerFunc(h)\n'
+        "}\n\n" + HTTP_H))
+    f = _facts(tmp_path)
+    assert [(r.path, r.methods, r.handler_name) for r in f.routes] == [("/p", ["GET", "HEAD"], "h")]
+
+
+def test_fiber_use_prefix_and_order(tmp_path):
+    _write(tmp_path, "main.go", FIBER + (
+        "func main() {\n"
+        "\tapp := fiber.New()\n"
+        '\tapp.Get("/a", h)\n'
+        '\tapp.Use("/api", auth)\n'
+        "\tapp.Use(logger)\n"
+        '\tapp.Get("/b", mw2, h)\n'
+        "}\n\n"
+        "func h(c *fiber.Ctx) error { return nil }\n"
+        "func mw2(c *fiber.Ctx) error { return c.Next() }\n"
+        "func auth(c *fiber.Ctx) error { return c.Next() }\n"
+        "func logger(c *fiber.Ctx) error { return c.Next() }\n"))
+    f = _facts(tmp_path)
+    u_api, u_all = f.middleware_uses
+    assert (u_api.prefix, u_api.kind, u_api.middleware.name) == ("/api", "use", "auth")
+    assert (u_all.prefix, u_all.middleware.name) == ("", "logger")
+    ra, rb = f.routes
+    assert ra.seq < u_api.seq < u_all.seq < rb.seq
+    assert [m.name for m in rb.middleware] == ["mw2"] and rb.handler_name == "h"
+    assert f.routers[ra.router].kind == "app" and f.routers[ra.router].complete is True
+
+
+GRPC_SRV = (
+    "type srv struct{}\n\n"
+    "func (s *srv) Get(ctx context.Context, r *pb.Req) (*pb.Resp, error) { return nil, nil }\n"
+    "func (s *srv) List(ctx context.Context, r *pb.Req) (*pb.Resp, error) { return nil, nil }\n"
+    "func (s *srv) helper() {}\n\n")
+
+
+def test_grpc_services_and_interceptors(tmp_path):
+    _write(tmp_path, "main.go", GRPC + (
+        "func main() {\n"
+        "\ts := grpc.NewServer(grpc.ChainUnaryInterceptor(authUnary))\n"
+        "\tpb.RegisterOrdersServer(s, &srv{})\n"
+        "\treflection.Register(s)\n"
+        "}\n\n"
+        + GRPC_SRV +
+        "func authUnary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {\n"
+        '\tif len(md.Get("authorization")) == 0 {\n'
+        '\t\treturn nil, status.Error(codes.Unauthenticated, "no token")\n'
+        "\t}\n"
+        "\treturn handler(ctx, req)\n"
+        "}\n"))
+    f = _facts(tmp_path)
+    assert sorted(r.path for r in f.routes) == ["/pb.Orders/Get", "/pb.Orders/List"]
+    rt = f.routes[0]
+    srv = f.routers[rt.router]
+    assert srv.framework == "grpc" and srv.kind == "grpc_server" and srv.complete is True
+    assert rt.handler is not None and rt.resolution == "name"
+    [w] = f.root_wrappers
+    assert w.router == rt.router and [m.name for m in w.middleware] == ["authUnary"]
+    assert w.middleware[0].behaviour == "denies"
+    assert any(n.startswith("grpc reflection registered at main.go:") for n in f.notes)
+
+
+def test_grpc_unresolved_server_options_are_incomplete(tmp_path):
+    _write(tmp_path, "main.go", GRPC + (
+        "func main() {\n"
+        "\ts := grpc.NewServer(opts...)\n"
+        "\tpb.RegisterOrdersServer(s, &srv{})\n"
+        "}\n\n" + GRPC_SRV))
+    f = _facts(tmp_path)
+    assert f.routers[f.routes[0].router].complete is False
+
+
+def test_import_alias_is_followed(tmp_path):
+    _write(tmp_path, "main.go", (
+        'package main\n\nimport (\n\t"net/http"\n\n\tr "github.com/go-chi/chi/v5"\n)\n\n'
+        "func main() {\n\tm := r.NewRouter()\n"
+        '\tm.Get("/x", h)\n}\n\n' + HTTP_H))
+    f = _facts(tmp_path)
+    assert [(x.path, f.routers[x.router].framework) for x in f.routes] == [("/x", "chi")]
+
+
+def _ctor_router(d, header, ret_type, stmt, handler):
+    d.mkdir()
+    _write(d, "main.go", header + (
+        f"func build() {ret_type} {{\n\treturn nil\n}}\n\n"
+        f"func main() {{\n\tr := build()\n\t{stmt}\n}}\n\n" + handler))
+    f = _facts(d)
+    router = f.routers[f.routes[0].router]
+    assert router.complete is False and router.parent is None
+    return router
+
+
+def test_local_constructor_routers_per_framework(tmp_path):
+    std = HTTP_H
+    ech = "func h(c echo.Context) error { return nil }\n"
+    fib = "func h(c *fiber.Ctx) error { return nil }\n"
+    r = _ctor_router(tmp_path / "a", CHI, "chi.Router", 'r.Get("/x", h)', std)
+    assert (r.framework, r.kind) == ("chi", "mux")
+    r = _ctor_router(tmp_path / "b", CHI, "*chi.Mux", 'r.Get("/x", h)', std)
+    assert r.framework == "chi"
+    r = _ctor_router(tmp_path / "c", GORILLA, "*mux.Router", 'r.HandleFunc("/x", h)', std)
+    assert (r.framework, r.kind) == ("gorilla_mux", "mux")
+    r = _ctor_router(tmp_path / "d", ECHO, "*echo.Echo", 'r.GET("/x", h)', ech)
+    assert (r.framework, r.kind) == ("echo", "app")
+    r = _ctor_router(tmp_path / "e", ECHO, "*echo.Group", 'r.GET("/x", h)', ech)
+    assert (r.framework, r.kind) == ("echo", "group")
+    r = _ctor_router(tmp_path / "f", FIBER, "*fiber.App", 'r.Get("/x", h)', fib)
+    assert (r.framework, r.kind) == ("fiber", "app")
+    r = _ctor_router(tmp_path / "g", FIBER, "fiber.Router", 'r.Get("/x", h)', fib)
+    assert r.framework == "fiber"
+
+
+def test_local_constructor_grpc_server(tmp_path):
+    _write(tmp_path, "main.go", GRPC + (
+        "func build() *grpc.Server {\n\treturn nil\n}\n\n"
+        "func main() {\n\ts := build()\n\tpb.RegisterOrdersServer(s, &srv{})\n}\n\n" + GRPC_SRV))
+    f = _facts(tmp_path)
+    router = f.routers[f.routes[0].router]
+    assert router.framework == "grpc" and router.kind == "grpc_server"
+    assert router.complete is False and router.parent is None
+
+
+def test_returned_router_is_incomplete(tmp_path):
+    _write(tmp_path, "main.go", CHI + (
+        "func build() http.Handler {\n"
+        "\tr := chi.NewRouter()\n"
+        '\tr.Get("/x", h)\n'
+        "\treturn r\n}\n\n" + HTTP_H))
+    f = _facts(tmp_path)
+    assert f.routers[f.routes[0].router].complete is False
+
+
+def test_unresolved_receiver_route_notes_for_new_frameworks(tmp_path):
+    _write(tmp_path, "main.go", CHI + (
+        "func main() {\n"
+        '\tmystery().Get("/x", h)\n'
+        "}\n\n" + HTTP_H))
+    f = _facts(tmp_path)
+    assert f.routes == []
+    assert any(n.startswith("possible route on unresolved router at main.go:") for n in f.notes)
+
+
+def test_chi_conditional_use_is_flagged(tmp_path):
+    _write(tmp_path, "main.go", CHI + (
+        "func main() {\n"
+        "\tr := chi.NewRouter()\n"
+        "\tif cfg.Auth {\n\t\tr.Use(a)\n\t}\n"
+        '\tr.Get("/x", h)\n'
+        "}\n\n" + HTTP_H +
+        "func a(next http.Handler) http.Handler { return next }\n"))
+    f = _facts(tmp_path)
+    assert f.middleware_uses[0].conditional is True
+
+
+def test_chi_mount_of_local_router_is_complete(tmp_path):
+    _write(tmp_path, "main.go", CHI + (
+        "func main() {\n"
+        "\tr := chi.NewRouter()\n\tsub := chi.NewRouter()\n"
+        '\tsub.Get("/x", h)\n'
+        '\tr.Mount("/admin", sub)\n'
+        "}\n\n" + HTTP_H))
+    f = _facts(tmp_path)
+    sub = f.routers[f.routes[0].router]
+    assert sub.prefix == "/admin" and sub.complete is True and f.routers[sub.parent].complete is True
+
+
+def test_grpc_register_service_descriptor(tmp_path):
+    _write(tmp_path, "main.go", GRPC + (
+        "func main() {\n"
+        "\ts := grpc.NewServer()\n"
+        "\timpl := &srv{}\n"
+        "\ts.RegisterService(&pb.Orders_ServiceDesc, impl)\n"
+        "}\n\n" + GRPC_SRV))
+    f = _facts(tmp_path)
+    assert sorted(r.path for r in f.routes) == ["/pb.Orders/Get", "/pb.Orders/List"]
+    assert f.root_wrappers == []
