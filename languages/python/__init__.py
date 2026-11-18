@@ -9,3 +9,8 @@ from . import fastapi_analyzer  # noqa: F401
 from . import django_analyzer  # noqa: F401
 from . import lambda_analyzer  # noqa: F401
 from . import generic_analyzer  # noqa: F401
+
+
+def postprocess(results: list) -> list:
+    """Cross-analyzer pass over the Python scan results (identity until the taint engine lands)."""
+    return results

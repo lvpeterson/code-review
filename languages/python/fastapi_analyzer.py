@@ -858,6 +858,7 @@ def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
             if p.public:
                 route.explicit_access = "PermitAll"
             if p.sym is not None:
+                meta["handler"] = f"{p.sym.module}:{p.sym.qualname}"
                 hmod = project.module(p.sym.module) or p.mod
                 route.source_start_line, route.source_end_line = source_range(p.sym.node)
                 if hmod is not p.mod:

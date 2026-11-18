@@ -668,6 +668,7 @@ def _route_for(project, reg, mod, *, path, methods, sym, name, line, owner_key, 
         route.explicit_access = "PermitAll"
     infos[id(route)] = info
     if sym is not None:
+        meta["handler"] = f"{sym.module}:{sym.qualname}"
         hmod = project.module(sym.module) or mod
         start, end = source_range(sym.node)
         body = "\n".join(hmod.pf.text.split("\n")[start - 1:end])

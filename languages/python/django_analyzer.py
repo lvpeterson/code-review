@@ -438,6 +438,7 @@ class _Walker:
             meta["unreached"] = True
         if sym is not None:
             meta["view"] = f"{sym.module}.{sym.qualname}"
+            meta["handler"] = f"{sym.module}:{sym.qualname}"
             hmod = self.project.module(sym.module) or mod
             start, end = source_range(sym.node)
             body = "\n".join(hmod.pf.text.split("\n")[start - 1:end])
