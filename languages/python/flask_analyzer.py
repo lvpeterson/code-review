@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import re
+from types import SimpleNamespace
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -19,7 +20,7 @@ from core.fsutil import iter_files, read_text_safe
 from core.models import Finding, Route, ScanResult
 from core.paths import join_path_segments
 from checks.py import auth as pyauth
-from checks.py.callgraph import callees, class_bases, find_method
+from checks.py.callgraph import callees, class_bases, find_method, resolve_call
 from checks.py.owner import append_project_level
 from checks.py.project import Symbol, get_project
 from checks.py.surface import HTTP_METHODS, return_kind
@@ -300,6 +301,7 @@ class _Hook:
     scope: str  # "app" | "blueprint" | "unresolved"
     key: Optional[_Key]
     exempt: _Exempt
+    confident: bool = True  # registered unconditionally and reachable from the app
 
     @property
     def source(self) -> str:
@@ -607,14 +609,133 @@ _KIND_FIELD = {"endpoint": "endpoints", "endpoint_prefix": "endpoint_prefixes",
                "path": "paths", "path_prefix": "path_prefixes"}
 
 
+_AUTH_ROOTS = frozenset({"g", "current_user", "session"})
+_AUTH_PKGS = ("flask_login", "flask_jwt_extended", "flask.g", "flask.session")
+_AUTH_KEY = re.compile(r"(?i)auth|token|session|jwt|bearer|api[-_]?key|cookie")
+
+
+def _credential_read(node: ast.AST) -> bool:
+    """request.headers[...] / .get(...) / request.cookies... with an auth-like literal key."""
+    def src(n) -> bool:
+        return isinstance(n, ast.Attribute) and n.attr in ("headers", "cookies") and _is_request(n.value)
+    key = None
+    if isinstance(node, ast.Subscript) and src(node.value):
+        key = node.slice
+    elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+          and src(node.func.value) and node.args):
+        key = node.args[0]
+    return isinstance(key, ast.Constant) and isinstance(key.value, str) and bool(_AUTH_KEY.search(key.value))
+
+
+def _reads_auth(project, module: str, node: ast.AST, auth_vars: set, depth: int = 2) -> bool:
+    """True when `node` reads request authentication state."""
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name) and n.id in auth_vars:
+            return True
+        if isinstance(n, (ast.Name, ast.Attribute)):
+            d = dotted_name(n)
+            if d:
+                q = project.qualify(module, d)
+                if d.split(".")[0] in _AUTH_ROOTS or q.startswith(_AUTH_PKGS):
+                    return True
+        if isinstance(n, ast.Attribute) and n.attr == "authorization" and _is_request(n.value):
+            return True
+        if _credential_read(n):
+            return True
+        if isinstance(n, ast.Call):
+            d = dotted_name(n.func)
+            if d:
+                q = project.qualify(module, d)
+                if pyauth._VERIFY_LEAF.match(q.rpartition(".")[2]) or q in pyauth._VERIFY_QUALIFIED:
+                    return True
+                callee = project.resolve(module, d) if depth > 0 else None
+                if callee is not None and callee.kind in ("function", "method") and any(
+                        _reads_auth(project, callee.module, st, set(), depth - 1) for st in callee.node.body):
+                    return True
+    return False
+
+
+def _auth_vars(project, module: str, fn: ast.AST) -> set:
+    names: set = set()
+    for _ in range(3):
+        for n in ast.walk(fn):
+            if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
+                targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+                value = n.value
+            elif isinstance(n, ast.NamedExpr):
+                targets, value = [n.target], n.value
+            else:
+                continue
+            if _reads_auth(project, module, value, names):
+                names.update(t.id for t in targets if isinstance(t, ast.Name))
+    return names
+
+
+def _test_ok(project, module: str, test: ast.AST, auth_vars: set) -> bool:
+    """A condition made only of auth-state reads and recognized literal exemptions."""
+    if isinstance(test, ast.BoolOp):
+        return all(_test_ok(project, module, v, auth_vars) for v in test.values)
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return _test_ok(project, module, test.operand, auth_vars)
+    return _term(project, module, test) is not None or _reads_auth(project, module, test, auth_vars)
+
+
+def _hook_sound(project, module: str, sym: Symbol, positive_exits: set) -> bool:
+    """Existence of a deny is not enough: a hook protects only when every non-denying early
+    exit sits under a literal exemption and every deny is unconditional or conditioned on
+    auth state (never on the method, a config flag, the client address, ...)."""
+    fn = sym.node
+    auth_vars = _auth_vars(project, module, fn)
+    tail = fn.body[-1] if getattr(fn, "body", None) else None
+
+    def call_denies(call: ast.Call) -> bool:
+        if pyauth._call_strength(project, sym, call) is not None:
+            return True
+        callee = resolve_call(project, sym, call)
+        return callee is not None and callee.kind != "assign" and pyauth.deny_strength(project, callee, 2) == "strong"
+
+    def denyish(n: ast.AST, in_handler: bool) -> bool:
+        if isinstance(n, ast.Call):
+            return call_denies(n)
+        if isinstance(n, (ast.Raise, ast.Return)):
+            return pyauth._node_strength(project, sym, n, in_handler) is not None
+        return False
+
+    def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool) -> bool:
+        if denyish(n, in_handler):
+            if bad or not all(_test_ok(project, module, c.test, auth_vars) for c in conds):
+                return False
+        elif (isinstance(n, ast.Return) and n is not tail and id(n) not in positive_exits
+              and not any(denyish(c, in_handler) for c in ast.walk(n))):
+            return False
+        if isinstance(n, ast.If):
+            return (visit(n.test, conds, bad, in_handler)
+                    and all(visit(c, conds + [n], bad, in_handler) for c in n.body + n.orelse))
+        if isinstance(n, ast.BoolOp):
+            return all(visit(v, conds + [SimpleNamespace(test=w) for w in n.values[:i]], bad, in_handler)
+                       for i, v in enumerate(n.values))
+        nb = bad or isinstance(n, (ast.While, ast.For, ast.AsyncFor, ast.FunctionDef, ast.AsyncFunctionDef,
+                                   ast.Lambda, ast.IfExp))
+        nh = in_handler or isinstance(n, ast.ExceptHandler)
+        return all(visit(c, conds, nb, nh) for c in ast.iter_child_nodes(n))
+
+    return all(visit(st, [], False, False) for st in fn.body)
+
+
 def _scan_hook(project, module: str, sym: Symbol) -> _Exempt:
     ex = _Exempt()
     consumed: set = set()
+    positive_exits: set = set()
     for node in ast.walk(sym.node):
         if isinstance(node, ast.If):
-            for kind, _neg, vals, attr in _recognize_if(project, module, node) or []:
+            terms = _recognize_if(project, module, node) or []
+            for kind, _neg, vals, attr in terms:
                 getattr(ex, _KIND_FIELD[kind]).update(vals)
                 consumed.add(id(attr))
+            if terms and not terms[0][1]:
+                positive_exits.update(id(r) for st in node.body for r in ast.walk(st) if isinstance(r, ast.Return))
+    if not _hook_sound(project, module, sym, positive_exits):
+        ex.unresolved = True
     if any(_scope_attr(n) and id(n) not in consumed for n in ast.walk(sym.node)):
         ex.unresolved = True
     # Helpers the hook calls may branch on the route in ways that are not readable.
@@ -633,42 +754,83 @@ def _scan_hook(project, module: str, sym: Symbol) -> _Exempt:
 
 
 def _hook_owner(project, reg, module: str, owner_dotted: str, attr: str):
+    """(scope, scope key, owner object key) for the object a hook is registered on."""
     key = _key(project, module, owner_dotted)
     obj = reg.objs.get(key)
     if obj is None:
-        return "unresolved", None
+        return "unresolved", None, None
     if obj.kind == "app":
-        return "app", key
+        return "app", key, key
     if obj.kind == "blueprint":
-        return ("app", None) if attr == "before_app_request" else ("blueprint", key)
-    return "unresolved", None
+        return ("app", None, key) if attr == "before_app_request" else ("blueprint", key, key)
+    return "unresolved", None, None
 
 
-def _collect_hooks(project, reg) -> list:
+def _module_imports(project, name: str) -> set:
+    """Project modules `name` imports (each import also loads its parent packages)."""
+    mod = project.module(name)
+    if mod is None:
+        return set()
+    targets = list(project._bindings.get(mod.name, {}).values()) + list(project._stars.get(mod.name, []))
+    for n in ast.walk(mod.pf.tree):
+        if isinstance(n, ast.Import):
+            targets += [a.name for a in n.names]
+    out: set = set()
+    for t in targets:
+        parts = t.split(".")
+        for i in range(len(parts), 0, -1):
+            m = project.module(".".join(parts[:i]))
+            if m is not None:
+                out.add(m.name)
+    return out
+
+
+def _reachable(project, roots: set) -> set:
+    seen: set = set()
+    stack = [r for r in roots if r]
+    while stack:
+        m = stack.pop()
+        if m in seen:
+            continue
+        seen.add(m)
+        stack.extend(_module_imports(project, m) - seen)
+    return seen
+
+
+def _collect_hooks(project, reg, route_mods: dict) -> list:
     hooks: list = []
 
-    def add(mod, fn, owner_dotted, attr, sym=None):
+    def add(mod, fn, owner_dotted, attr, unconditional, sym=None):
+        if mod.is_test:
+            return  # hooks in test modules never count
         sym = sym or Symbol(mod.name, f"{fn.name}@{fn.lineno}", "function", fn)
         if not pyauth.body_denies(project, sym):
             return
-        scope, key = _hook_owner(project, reg, mod.name, owner_dotted, attr)
+        scope, key, owner = _hook_owner(project, reg, mod.name, owner_dotted, attr)
+        confident = unconditional
+        if owner is not None:
+            roots = {owner[0]} | route_mods.get(owner, set())
+            confident = confident and mod.name in _reachable(project, roots)
         hooks.append(_Hook(fn.name, mod.pf.rel.replace("\\", "/"), fn.lineno, scope, key,
-                           _scan_hook(project, mod.name, sym)))
+                           _scan_hook(project, mod.name, sym), confident))
 
     for mod in project.iter_modules(include_tests=True):
+        top = {id(st) for st in mod.pf.tree.body}
+        top_calls = {id(st.value) for st in mod.pf.tree.body if isinstance(st, ast.Expr)}
         for node in ast.walk(mod.pf.tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for deco in parse_decorators(node):
                     owner, _, attr = deco.dotted.rpartition(".")
                     if owner and attr in _HOOK_ATTRS:
-                        add(mod, node, owner, attr)
+                        add(mod, node, owner, attr, id(node) in top)
             elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                   and node.func.attr in _HOOK_ATTRS and len(node.args) == 1):
                 owner, target = dotted_name(node.func.value), dotted_name(node.args[0])
                 sym = project.resolve(mod.name, target) if target else None
                 if owner and sym is not None and sym.kind in ("function", "method"):
                     fsym = Symbol(sym.module, f"{sym.qualname}@{sym.node.lineno}", "function", sym.node)
-                    add(project.module(sym.module) or mod, sym.node, owner, node.func.attr, fsym)
+                    add(project.module(sym.module) or mod, sym.node, owner, node.func.attr,
+                        id(node) in top_calls, fsym)
     return hooks
 
 
@@ -748,7 +910,7 @@ def _hook_effect(reg, hook: _Hook, route: Route, info: Optional[_RouteInfo]) -> 
     results += [_prefix_match(route.path, p) for p in ex.path_prefixes]
     if "yes" in results:
         return "no"
-    if ex.unresolved or "maybe" in results or scope == "maybe":
+    if ex.unresolved or "maybe" in results or scope == "maybe" or not hook.confident:
         return "maybe"
     return "yes"
 
@@ -788,7 +950,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
     reg = _collect(project)
     infos = infos if infos is not None else {}
     if ctx is not None:
-        ctx.update(project=project, reg=reg)
+        ctx.update(project=project, reg=reg, route_mods={})
     app_index = build_app_object_index(target_path)
     routes: list[Route] = []
 
@@ -844,7 +1006,11 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                         guard_names = [d.dotted for j, d in enumerate(decorators)
                                        if j > pos and id(d.node) not in route_nodes
                                        and not (d.name in _ROUTE_DECORATOR_METHODS and "." in d.dotted)]
-                    ep_node = next((kw.value for kw in deco.node.keywords if kw.arg == "endpoint"), None)                         if isinstance(deco.node, ast.Call) else None
+                    ep_node = None
+                    if isinstance(deco.node, ast.Call):
+                        ep_node = next((kw.value for kw in deco.node.keywords if kw.arg == "endpoint"), None)
+                    if ctx is not None:
+                        ctx["route_mods"].setdefault(owner_key, set()).add(mod.name)
                     explicit = _explicit_endpoint(ep_node)
                     info = _make_info(project, reg, mod.name, owner_key, guard_names,
                                       [d.dotted for d in others], sym, methods,
@@ -883,6 +1049,8 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                         guard_module = sym.module
                         guard_names = [d.dotted for d in parse_decorators(sym.node)
                                        if not (d.name in _ROUTE_DECORATOR_METHODS and "." in d.dotted)]
+                if ctx is not None:
+                    ctx["route_mods"].setdefault(owner_key, set()).add(mod.name)
                 if attr == "add_url_rule":
                     explicit = _explicit_endpoint(_arg_or_kw(node, 1, "endpoint"))
                     if explicit is None:
@@ -948,7 +1116,7 @@ class FlaskAnalyzer(BaseFrameworkAnalyzer):
     def find_routes(self) -> list[Route]:
         self._infos, self._ctx = {}, {}
         routes = _find_routes(self.target_path, self._infos, self._ctx)
-        self._hooks = _collect_hooks(self._ctx["project"], self._ctx["reg"])
+        self._hooks = _collect_hooks(self._ctx["project"], self._ctx["reg"], self._ctx["route_mods"])
         return routes
 
     def _resolve_auth(self, routes: list[Route]) -> list:

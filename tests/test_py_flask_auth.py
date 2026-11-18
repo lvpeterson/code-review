@@ -168,3 +168,70 @@ def test_global_auth_source_set_for_app_wide_hook(tmp_path):
     res = FlaskAnalyzer(tmp_path).analyze()
     assert res.global_auth_source and res.global_auth_source[0] == "app.py"
     assert not any("global auth mechanism" in f.description for f in res.findings)
+
+
+def _unknown_review(rs, fs, path):
+    assert rs[path].meta["auth_state"] == "unknown"
+    assert any(f.check_id == "AUTH-001" and f.route.path == path and f.confidence == "REVIEW" for f in fs)
+
+
+def test_config_flag_early_return_is_unknown(tmp_path):
+    rs, fs = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    if app.config.get('OPEN'):\n        return\n    if not g.user:\n        abort(401)\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    _unknown_review(rs, fs, "/d")
+
+
+def test_method_early_return_is_unknown(tmp_path):
+    rs, fs = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    if request.method == 'GET':\n        return\n    if not g.user:\n        abort(401)\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    _unknown_review(rs, fs, "/d")
+
+
+def test_deny_only_under_method_test_is_unknown(tmp_path):
+    rs, fs = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    if request.method == 'POST':\n        if not g.user:\n            abort(401)\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    _unknown_review(rs, fs, "/d")
+    rs, fs = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    if request.method == 'POST':\n        abort(403)\n"
+        "@app.route('/e')\ndef e(): pass\n")
+    _unknown_review(rs, fs, "/e")
+
+
+def test_auth_variable_and_header_conditions_are_protected(tmp_path):
+    rs, _ = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    token = request.headers.get('Authorization')\n    if not token:\n        abort(401)\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    assert rs["/d"].meta["auth_state"] == "protected"
+
+
+def _two_files(tmp_path, app_extra):
+    clear_project_cache()
+    make_tree(tmp_path, {
+        "requirements.txt": "flask\n",
+        "app.py": HEAD + "@app.route('/d')\ndef d(): pass\n" + app_extra,
+        "hooks.py": "from flask import abort, g\nfrom app import app\n"
+                    "@app.before_request\ndef gate():\n    if not g.user:\n        abort(401)\n"})
+    res = FlaskAnalyzer(tmp_path).analyze()
+    return {r.path: r for r in res.routes}
+
+
+def test_hook_in_never_imported_module_is_unknown(tmp_path):
+    assert _two_files(tmp_path, "")["/d"].meta["auth_state"] == "unknown"
+
+
+def test_hook_in_imported_module_is_protected(tmp_path):
+    assert _two_files(tmp_path, "import hooks\n")["/d"].meta["auth_state"] == "protected"
+
+
+def test_conditionally_registered_hook_is_unknown(tmp_path):
+    rs, fs = _scan(tmp_path,
+        "import os\nif os.getenv('AUTH'):\n    @app.before_request\n    def gate():\n        if not g.user:\n            abort(401)\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    _unknown_review(rs, fs, "/d")
+    rs, fs = _scan(tmp_path,
+        "def create():\n    @app.before_request\n    def gate():\n        if not g.user:\n            abort(401)\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    _unknown_review(rs, fs, "/d")
