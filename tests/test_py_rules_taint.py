@@ -92,11 +92,6 @@ def test_redirect_medium_and_suppressed(tmp_path):
         "@app.route('/r')\ndef r():\n    return redirect(request.args['next'])\n"}, "flask")
     f = next(f for f in bad if f.check_id == "REDIRECT-001")
     assert f.severity == "medium" and f.confidence is None
-    good = run(tmp_path / "g", {"requirements.txt": "flask\n", "app.py":
-        "from flask import Flask, request, redirect\nfrom django.utils.http import url_has_allowed_host_and_scheme\n"
-        "app = Flask(__name__)\n@app.route('/r')\ndef r():\n    n = url_has_allowed_host_and_scheme(request.args['next'], None)\n"
-        "    return redirect(n)\n"}, "flask")
-    assert not any(f.check_id == "REDIRECT-001" and f.confidence is None for f in good)
 
 
 def test_budget_note_once(tmp_path, monkeypatch):
@@ -163,3 +158,125 @@ def test_merge_prefers_route_attached_and_non_review(tmp_path):
         "import os\nfrom fastapi import FastAPI\napp = FastAPI()\n@app.get('/x')\ndef x(cmd: str):\n    os.system(cmd)\n"}, "fastapi")
     got = [f for f in fs if f.check_id == "CMD-001" and f.line == 6]
     assert len(got) == 1 and got[0].confidence is None and got[0].route is not None
+
+
+HEAD = ("import os\nfrom pathlib import Path\nfrom flask import Flask, request, redirect, abort\n"
+        "from django.utils.http import url_has_allowed_host_and_scheme\napp = Flask(__name__)\nBASE = '/srv'\n")
+
+
+def flask_body(tmp_path, body):
+    return run(tmp_path, {"requirements.txt": "flask\n", "app.py":
+        HEAD + "@app.route('/r')\ndef r():\n" + body}, "flask")
+
+
+def live(fs, rule):
+    return [f for f in fs if f.check_id == rule and f.confidence is None]
+
+
+def test_redirect_guard_positive_branch(tmp_path):
+    fs = flask_body(tmp_path, "    n = request.args['next']\n    if url_has_allowed_host_and_scheme(n, None):\n"
+                              "        return redirect(n)\n    return ''\n")
+    assert not live(fs, "REDIRECT-001")
+
+
+def test_redirect_guard_early_exit(tmp_path):
+    fs = flask_body(tmp_path, "    n = request.args['next']\n    if not url_has_allowed_host_and_scheme(n, None):\n"
+                              "        abort(400)\n    return redirect(n)\n")
+    assert not live(fs, "REDIRECT-001")
+
+
+def test_redirect_guard_other_variable_or_outside_branch(tmp_path):
+    fs = flask_body(tmp_path, "    n = request.args['next']\n    m = 'x'\n    if url_has_allowed_host_and_scheme(m, None):\n"
+                              "        return redirect(n)\n    return ''\n")
+    assert live(fs, "REDIRECT-001")
+    fs = flask_body(tmp_path / "b", "    n = request.args['next']\n    if url_has_allowed_host_and_scheme(n, None):\n"
+                                    "        pass\n    return redirect(n)\n")
+    assert live(fs, "REDIRECT-001")
+
+
+def test_path_guard_startswith(tmp_path):
+    fs = flask_body(tmp_path, "    p = os.path.realpath(os.path.join(BASE, request.args['f']))\n"
+                              "    if p.startswith(BASE):\n        return open(p).read()\n    return ''\n")
+    assert not live(fs, "PATH-001")
+
+
+def test_path_guard_early_exit_and_is_relative_to(tmp_path):
+    fs = flask_body(tmp_path, "    p = BASE_PATH.joinpath(request.args['f']).resolve()\n"
+                              "    if not p.is_relative_to(BASE):\n        abort(404)\n    return open(p).read()\n")
+    assert not live(fs, "PATH-001")
+    fs = flask_body(tmp_path / "c", "    p = os.path.abspath(os.path.join(BASE, request.args['f']))\n"
+                                    "    if os.path.commonpath([BASE, p]) == BASE:\n        return open(p).read()\n    return ''\n")
+    assert not live(fs, "PATH-001")
+
+
+def test_path_guard_negatives(tmp_path):
+    # unresolved value: startswith alone proves nothing
+    fs = flask_body(tmp_path, "    p = request.args['f']\n    if p.startswith(BASE):\n        return open(p).read()\n    return ''\n")
+    assert live(fs, "PATH-001")
+    # sink outside the guarded branch
+    fs = flask_body(tmp_path / "b", "    p = os.path.realpath(request.args['f'])\n    if p.startswith(BASE):\n        pass\n"
+                                    "    return open(p).read()\n")
+    assert live(fs, "PATH-001")
+    # guard on a different variable
+    fs = flask_body(tmp_path / "c", "    p = os.path.realpath(request.args['f'])\n    q = os.path.realpath(BASE)\n"
+                                    "    if q.startswith(BASE):\n        return open(p).read()\n    return ''\n")
+    assert live(fs, "PATH-001")
+
+
+def test_untainted_review_only_and_redos_dropped_tainted_kept(tmp_path):
+    fs = run(tmp_path, {"tool.py": "import re\ndef f(d, key, pat):\n    d.get(key)\n    re.compile(pat)\n"}, "generic")
+    assert not [f for f in fs if f.check_id in ("SSRF-001", "PY-RES-004")]
+    fs = run(tmp_path / "w", {"requirements.txt": "flask\n", "app.py":
+        "import re\nfrom flask import Flask, request\napp = Flask(__name__)\n@app.route('/x')\ndef x(d):\n"
+        "    d.get(request.args['k'])\n    re.compile(request.args['p'])\n    return ''\n"}, "flask")
+    ssrf = [f for f in fs if f.check_id == "SSRF-001"]
+    assert ssrf and all(f.confidence == "REVIEW" for f in ssrf)
+    redos = [f for f in fs if f.check_id == "PY-RES-004"]
+    assert redos and redos[0].severity == "medium" and redos[0].confidence is None
+
+
+def test_nested_test_dir_in_app_code_is_analyzed(tmp_path):
+    fs = run(tmp_path, {"src/app/test/util.py": "import os\ndef go(c):\n    os.system(c)\n",
+                        "tests/helper.py": "import os\ndef go(c):\n    os.system(c)\n",
+                        "test_x.py": "import os\ndef go(c):\n    os.system(c)\n"}, "generic")
+    files = {f.file.replace("\\", "/") for f in fs if f.check_id == "CMD-001"}
+    assert files == {"src/app/test/util.py"}
+
+
+def test_request_finding_suppresses_consume(tmp_path):
+    fs = run(tmp_path, {"requirements.txt": "flask\n", "app.py":
+        "import os, requests\nfrom flask import Flask, request\napp = Flask(__name__)\n"
+        "@app.route('/x')\ndef x():\n    c = request.args['c'] + requests.get('http://a').text\n"
+        "    os.system(c)\n    return ''\n"}, "flask")
+    assert not [f for f in fs if f.check_id == "PY-CONSUME-001"]
+    f = live(fs, "CMD-001")[0]
+    assert "lso reachable from upstream API data" in f.description
+
+
+def test_late_budget_note_reaches_owner_once(tmp_path):
+    from checks.py.project import get_project
+    from checks.py.summaries import get_summaries
+    from languages import python as _py
+    from languages.python.flask_analyzer import FlaskAnalyzer
+    from languages.python.fastapi_analyzer import FastAPIAnalyzer
+    clear_project_cache()
+    make_tree(tmp_path, {"requirements.txt": "flask\nfastapi\n", "a.py": "x = 1\n"})
+    rs = []
+    for cls in (FlaskAnalyzer, FastAPIAnalyzer):
+        a = cls(tmp_path)
+        a.peer_frameworks = ["flask", "fastapi"]
+        rs.append(a.analyze())
+    get_summaries(get_project(tmp_path)).cut_off = True  # a later analyzer hit the budget
+    _py.postprocess(rs)
+    _py.postprocess(rs)
+    assert sum("taint analysis stopped" in n for r in rs for n in r.notes) == 1
+    assert any("taint analysis stopped" in n for n in rs[0].notes)
+
+
+def test_merge_does_not_mutate_cached_project_findings(tmp_path):
+    from checks.py.project import get_project
+    from checks.py.rules_taint import project_findings
+    run(tmp_path, {"requirements.txt": "fastapi\n", "main.py":
+        "import os\nfrom fastapi import FastAPI\napp = FastAPI()\n@app.get('/x')\ndef x(cmd: str):\n    os.system(cmd)\n"}, "fastapi")
+    cached = [f for f in project_findings(get_project(tmp_path)) if f.check_id == "CMD-001"]
+    assert cached and cached[0].confidence == "REVIEW" and cached[0].route is None

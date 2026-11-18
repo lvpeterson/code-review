@@ -17,6 +17,7 @@ are listed at the end of the description ("Reached from: ...").
 from __future__ import annotations
 
 import ast
+import copy
 from typing import Optional
 
 from checks.py import taint_tables as T
@@ -91,8 +92,8 @@ def _classify(hit: SinkHit) -> Optional[tuple]:
         return T.UPSTREAM_RULE, spec.review_only, "upstream"
     if "unknown" in kinds:
         return spec.rule, True, "unknown"
-    if hit.constant:
-        return None
+    if hit.constant or spec.review_only or spec.kind == "redos":
+        return None  # untainted: review-only rows and regex compiles are too noisy to list
     return spec.rule, True, None
 
 
@@ -108,6 +109,7 @@ class _Group:
         self.source = source
         self.review = review
         self.routes: list = []
+        self.also_upstream = False
 
     def merge(self, source: Optional[str], review: bool) -> None:
         if self.review and not review:  # a non-REVIEW observation upgrades the group
@@ -115,6 +117,9 @@ class _Group:
             self.source = source
         elif self.review == review and self.source is None:
             self.source = source
+
+
+_UPSTREAM_ALSO = " Also reachable from upstream API data."
 
 
 def caller_text(route: Route) -> str:
@@ -152,7 +157,7 @@ def dedupe_routes(routes: list) -> list:
 
 
 def build_finding(rule: str, spec_kind: str, source: Optional[str], review: bool, sink: str,
-                  file: str, line: int, routes: list) -> Finding:
+                  file: str, line: int, routes: list, also_upstream: bool = False) -> Finding:
     what, hint = _KIND.get(spec_kind, (spec_kind, ""))
     cap = what[:1].upper() + what[1:]
     if rule == T.UPSTREAM_RULE:
@@ -166,6 +171,8 @@ def build_finding(rule: str, spec_kind: str, source: Optional[str], review: bool
         src = _SOURCE[source]
         title = f"{cap}: {src} reaches {sink}"
         base = f"{src[:1].upper() + src[1:]} reaches {sink} ({what}). {hint}"
+    if also_upstream:
+        base += _UPSTREAM_ALSO
     sev = _base_severity(rule, spec_kind)
     if review:
         sev = _LOWER[sev]
@@ -177,9 +184,45 @@ def build_finding(rule: str, spec_kind: str, source: Optional[str], review: bool
                 file=file, line=line, route=route, confidence="REVIEW" if review else None)
     if route is not None and "api_surface" in route.meta:
         f.api_surface = route.meta.get("api_surface")
+    f._taint_sink = sink  # type: ignore[attr-defined]
+    f._taint_source = source  # type: ignore[attr-defined]
     f._taint_base = base  # type: ignore[attr-defined]
     f._taint_routes = routes  # type: ignore[attr-defined]
     return f
+
+
+
+def suppress_consume(lists: list) -> list:
+    """Drop PY-CONSUME-001 findings for a sink that also has a request/event finding
+    (same file, line and sink); the surviving finding says so. Returns new lists."""
+    strong: dict = {}
+    for fs in lists:
+        for f in fs:
+            if (f.check_id != T.UPSTREAM_RULE and getattr(f, "_taint_source", None) in ("request", "event")
+                    and getattr(f, "_taint_sink", None) is not None):
+                strong.setdefault((str(f.file), f.line, f._taint_sink), []).append(f)
+    if not strong:
+        return lists
+    hit: set = set()
+    out: list = []
+    for fs in lists:
+        keep: list = []
+        for f in fs:
+            k = (str(f.file), f.line, getattr(f, "_taint_sink", None))
+            if f.check_id == T.UPSTREAM_RULE and k in strong:
+                hit.add(k)
+                continue
+            keep.append(f)
+        out.append(keep)
+    for li, fs in enumerate(out):
+        for i, f in enumerate(fs):
+            k = (str(f.file), f.line, getattr(f, "_taint_sink", None))
+            if k in hit and f in strong.get(k, []) and not getattr(f, "_taint_base", "").endswith(_UPSTREAM_ALSO):
+                g = copy.copy(f)
+                g._taint_base = f._taint_base + _UPSTREAM_ALSO
+                g.description = with_callers(g._taint_base, [caller_text(r) for r in g._taint_routes])
+                fs[i] = g
+    return out
 
 
 def _rel(project: PyProject, module: str) -> str:
@@ -226,11 +269,14 @@ def _record(project: PyProject, groups: dict, hits: list, routes: list) -> None:
             g = groups[key] = _Group(rule, h.spec, file, h.node.lineno, h.node, source, review)
         else:
             g.merge(source, review)
+        if source in ("request", "event") and "upstream" in _kinds(h):
+            g.also_upstream = True
         g.routes.extend(routes)
 
 
 def _finish(groups: dict) -> list:
-    return [build_finding(g.rule, g.spec.kind, g.source, g.review, _sink_name(g.node), g.file, g.line, g.routes)
+    return [build_finding(g.rule, g.spec.kind, g.source, g.review, _sink_name(g.node), g.file, g.line, g.routes,
+                          g.also_upstream)
             for g in groups.values()]
 
 
@@ -291,6 +337,15 @@ def _project_symbols(module: str, tree: ast.Module) -> list:
     return out
 
 
+def _is_test_module(rel: str) -> bool:
+    """test_*.py, *_test.py, conftest.py, or anything under a top-level tests/ or test/ directory."""
+    parts = rel.replace("\\", "/").split("/")
+    name = parts[-1]
+    if name == "conftest.py" or (name.startswith("test_") and name.endswith(".py")) or name.endswith("_test.py"):
+        return True
+    return len(parts) > 1 and parts[0] in ("tests", "test")
+
+
 def project_findings(project: PyProject) -> list:
     """One pass over every function and module body of every non-test module."""
     cached = project.__dict__.get("_taint_project_findings")
@@ -298,10 +353,12 @@ def project_findings(project: PyProject) -> list:
         return list(cached)
     cache = get_summaries(project)
     groups: dict = {}
-    for mod in project.iter_modules():
+    for mod in project.iter_modules(include_tests=True):
+        if _is_test_module(mod.pf.rel):
+            continue
         for fn in _project_symbols(mod.name, mod.pf.tree):
             self_taint = cache.self_taint(fn) if fn.kind == "method" else {}
             _record(project, groups, _analyze(project, fn, {}, self_taint, frozenset()), [])
-    out = _finish(groups)
+    out = suppress_consume([_finish(groups)])[0]
     project.__dict__["_taint_project_findings"] = out
     return list(out)

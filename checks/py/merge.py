@@ -15,9 +15,12 @@ keeps one finding per (check_id, file, line) for the taint rule ids:
 """
 from __future__ import annotations
 
+import copy
+
 from checks.py import taint_tables as T
-from checks.py.owner import OWNER_ORDER
-from checks.py.rules_taint import caller_text, dedupe_routes, pick_route, with_callers
+from checks.py import project as _project
+from checks.py.owner import OWNER_ORDER, owner_framework
+from checks.py.rules_taint import caller_text, dedupe_routes, pick_route, suppress_consume, with_callers
 
 _TAINT_IDS = frozenset(T.all_rule_ids()) - {T.XSS_ENV_RULE, T.XSS_RESPONSE_RULE}
 
@@ -50,6 +53,7 @@ def _merged(members: list):
     for f in same:
         routes.extend(getattr(f, "_taint_routes", None) or ([f.route] if f.route is not None else []))
     routes = dedupe_routes(routes)
+    best = copy.copy(best)  # never mutate a cached finding
     best.route = pick_route(routes) if routes else best.route
     best.description = with_callers(_base(best), [caller_text(r) for r in routes])
     if best.route is not None and "api_surface" in best.route.meta:
@@ -85,7 +89,7 @@ def _merge_lists(lists: list, orders: list) -> list:
 
 def collapse(findings: list) -> list:
     """One taint finding per (check_id, file, line) inside a single list."""
-    return _merge_lists([findings], [0])[0]
+    return suppress_consume(_merge_lists([findings], [0]))[0]
 
 
 def postprocess(results: list) -> list:
@@ -93,7 +97,29 @@ def postprocess(results: list) -> list:
     py = [r for r in results if r.language == "python"]
     if not py:
         return results
-    merged = _merge_lists([r.findings for r in py], [_order(r.framework) for r in py])
+    merged = suppress_consume(_merge_lists([r.findings for r in py], [_order(r.framework) for r in py]))
     for r, fs in zip(py, merged):
         r.findings = fs
+    _owner_notes(py)
     return results
+
+
+_NOTE_MARKS = (("Python taint analysis stopped", "Some recursive call cycles"),
+               ("Python functions could not be analyzed",))
+
+
+def _owner_notes(py: list) -> None:
+    """Budget and failure notes, read after every analyzer ran, on the owner's result."""
+    owner = owner_framework([r.framework for r in py])
+    target = next((r for r in py if r.framework == owner), None)
+    if target is None:
+        return
+    for proj in list(_project._CACHE.values()):
+        cache = proj.__dict__.get("_summary_cache")
+        if cache is None:
+            continue
+        for note, marks in zip((cache.cut_off_note(), cache.failed_note()), _NOTE_MARKS):
+            if not note:
+                continue
+            target.notes[:] = [n for n in target.notes if not any(m in n for m in marks)]
+            target.notes.append(note)

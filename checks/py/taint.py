@@ -648,6 +648,7 @@ class _Solver:
         self.hit_map: dict = {}
         self.unresolved_nodes: set = set()
         self.mut_taint: dict = {}
+        self.resolved: dict = {}  # name -> names a realpath/abspath/resolve() result was built from
         self.self_names = _self_names(sym)
         self.module_imports = _module_imports(project, sym.module)
         node = sym.node
@@ -1274,6 +1275,11 @@ class _Solver:
 
     def _st_Assign(self, st):
         t = self.ev(st.value)
+        if self._is_resolver(st.value):
+            srcs = {n.id for n in ast.walk(st.value) if isinstance(n, ast.Name)}
+            for tg in st.targets:
+                if isinstance(tg, ast.Name):
+                    self.resolved[tg.id] = self.resolved.get(tg.id, frozenset()) | srcs
         for tg in st.targets:
             self.bind(tg, t)
             self._alias_req(tg, st.value)
@@ -1316,9 +1322,90 @@ class _Solver:
             merged = self._merge(merged, o)
         self.env = merged
 
+    # -- guard-style sanitizers (narrow, see _guards) ----------------------------
+
+    def _q(self, func) -> str:
+        d = _dotted(func)
+        return self.project.qualify(self.sym.module, d) if d else ""
+
+    def _is_resolver(self, v) -> bool:
+        if not isinstance(v, ast.Call):
+            return False
+        if self._q(v.func) in ("os.path.realpath", "os.path.abspath"):
+            return True
+        return isinstance(v.func, ast.Attribute) and v.func.attr == "resolve"
+
+    def _guard_call(self, e) -> set:
+        """{(name, kind)} sanitized when expression `e` is true."""
+        out: set = set()
+        if isinstance(e, ast.Call):
+            q = self._q(e.func)
+            if q in T.SANITIZERS["redirect"]:
+                arg = e.args[0] if e.args else next((k.value for k in e.keywords if k.arg == "url"), None)
+                if isinstance(arg, ast.Name):
+                    out.add((arg.id, "redirect"))
+            elif (isinstance(e.func, ast.Attribute) and e.func.attr in ("startswith", "is_relative_to")
+                  and isinstance(e.func.value, ast.Name)):
+                out |= self._path_guard(e.func.value.id)
+        elif (isinstance(e, ast.Compare) and len(e.ops) == 1 and isinstance(e.ops[0], ast.Eq)
+              and isinstance(e.left, ast.Call) and self._q(e.left.func) == "os.path.commonpath"
+              and e.left.args and isinstance(e.left.args[0], (ast.List, ast.Tuple))
+              and len(e.left.args[0].elts) == 2 and ast.dump(e.left.args[0].elts[0]) == ast.dump(e.comparators[0])):
+            v = e.left.args[0].elts[1]
+            if isinstance(v, ast.Name):
+                out |= self._path_guard(v.id)
+        return out
+
+    def _path_guard(self, v: str) -> set:
+        if v not in self.resolved:
+            return set()
+        return {(n, "path") for n in {v} | set(self.resolved[v])}
+
+    def _guards(self, e) -> tuple:
+        """(sanitized when `e` is true, sanitized when `e` is false)."""
+        if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
+            pos, neg = self._guards(e.operand)
+            return neg, pos
+        if isinstance(e, ast.BoolOp):
+            parts = [self._guards(v) for v in e.values]
+            if isinstance(e.op, ast.And):
+                return set().union(*[p for p, _ in parts]), set()
+            return set(), set().union(*[n for _, n in parts])
+        return self._guard_call(e), set()
+
+    @staticmethod
+    def _exits(body: list) -> bool:
+        if not body:
+            return False
+        last = body[-1]
+        if isinstance(last, (ast.Return, ast.Raise, ast.Continue, ast.Break)):
+            return True
+        return (isinstance(last, ast.Expr) and isinstance(last.value, ast.Call)
+                and _dotted(last.value.func).rsplit(".", 1)[-1] in ("abort", "exit"))
+
+    def _sanitize(self, pairs: set) -> None:
+        for name, kind in pairs:
+            if name in self.env and self.env[name]:
+                self.env[name] = mark_sanitized(self.env[name], kind)
+
     def _st_If(self, st):
         self.ev(st.test)
-        self._branches([lambda: self.run_body(st.body), lambda: self.run_body(st.orelse)])
+        pos, neg = self._guards(st.test)
+
+        def run(body, san):
+            def f():
+                self._sanitize(san)
+                self.run_body(body)
+            return f
+
+        if neg and not st.orelse and self._exits(st.body):
+            pre = self.env
+            self.env = dict(pre)
+            run(st.body, pos)()
+            self.env = pre  # the exiting path does not fall through
+            self._sanitize(neg)
+            return
+        self._branches([run(st.body, pos), run(st.orelse, neg)])
 
     def _loop(self, st, header) -> None:
         cur = dict(self.env)
