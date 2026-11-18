@@ -133,6 +133,10 @@ def build_sarif(results: list[ScanResult], route_none_only: bool = False, exclud
     }
     if degraded:
         sarif["runs"][0]["properties"] = {"degraded": degraded}
+    gaps = [{"file": gf, "line": gl, "reason": gr} for r in results for gf, gl, gr in r.analysis_gaps]
+    if gaps:
+        # Analysis gaps are what the engine could not evaluate: a clean result is not clean without them.
+        sarif["runs"][0].setdefault("properties", {})["analysis_gaps"] = gaps
     return sarif
 
 

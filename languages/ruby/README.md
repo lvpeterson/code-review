@@ -174,10 +174,13 @@ the first Ruby result. The engine records gaps for, among others:
 - The Rails route DSL is evaluated statically; a route table generated at
   runtime is a gap, not a route.
 - Admin-tool mounts can be reported by both RB-AUTHZ-004 and RB-AUTHN-002.
-- Large, metaprogramming-heavy Rails applications (custom route constraint objects, `define_method` / `alias_method` of common
-  names anywhere in the project, `send` with a computed name in a shared concern, callbacks that call framework-provided
-  methods the engine does not model) leave most routes `unknown`; one unresolvable global callback makes every route that
-  inherits it `unknown`. This is deliberate: the engine never reports `protected` or `unprotected` for a route it cannot verify.
+- On large real applications nearly all routes were `unknown` in acceptance testing: custom route constraint objects,
+  `define_method` / `alias_method` of common names anywhere in the project, `send` with a computed name in a shared
+  concern, and callbacks that call framework-provided methods the engine does not model all leave routes `unknown`, and one
+  unresolvable global callback makes every route that inherits it `unknown`. `protected` is only reported when it is fully
+  provable, and that path is backed by synthetic fixtures. This is deliberate: the engine never reports `protected` or
+  `unprotected` for a route it cannot verify. The console prints a per-state route count (`auth states: ...`); the
+  JSON, HTML and SARIF reports carry every analysis gap.
 - A Grape API class that is mounted only from outside any Grape class body (for example inside an engine initializer block)
   is treated as a root: its routes get no mount path and none of the filters of the API it is really mounted into, and are
   reported `unprotected`. Treat `unprotected` on such routes as unverified.

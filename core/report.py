@@ -34,7 +34,11 @@ def print_console(results: list[ScanResult]) -> None:
             for gfile, gline, greason in result.analysis_gaps[:10]:
                 print(f"  gap: {gfile}:{gline} -- {greason}")
             if len(result.analysis_gaps) > 10:
-                print(f"  ... {len(result.analysis_gaps) - 10} more")
+                print(f"  ... {len(result.analysis_gaps) - 10} more (all gaps are in the JSON and HTML reports)")
+        auth_states = [(r.meta.get("auth") or {}).get("state") for r in result.routes if isinstance(r.meta, dict)]
+        if any(auth_states):
+            counts = {s: auth_states.count(s) for s in ("protected", "anonymous", "unprotected", "unknown")}
+            print("auth states: " + ", ".join(f"{s} {n}" for s, n in counts.items() if n))
 
         for route in result.routes:
             methods = ",".join(route.methods) or "?"
