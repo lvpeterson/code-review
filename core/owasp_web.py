@@ -191,6 +191,7 @@ _add(["PLSQL-SC-001", "PLSQL-SC-002"], "A03", "A08", None)
 _add(["PLSQL-SC-003"], "A03", "A06", "API9", "always")
 _add([f"PLSQL-INT-00{n}" for n in range(1, 5)], "A08", "A08", None)
 _add([f"PLSQL-LOG-00{n}" for n in range(1, 6)], "A09", "A09", None)
+_add(["PLSQL-CONSUME-001"], "A08", "A08", "API10", "always")
 _add(["SQL-COV-001"], "A06", "A04", None)  # coverage gap, not a risk category; excluded from family coverage
 
 # ---------------------------------------------------------------------------

@@ -156,6 +156,7 @@ finding; an Oracle-only repo never gets it.
 | PLSQL-LOG-003 | medium (review) | `DBMS_FGA.DROP_POLICY`/`DISABLE_POLICY` |
 | PLSQL-LOG-004 | medium | `DBMS_OUTPUT.PUT_LINE` or `HTP.P/PRINT/PRN` with a password/token/secret/api key operand on the line, or `INSERT INTO` a table whose name contains LOG, AUDIT or TRACE with such an operand after `VALUES`/`SELECT` (words inside string literals don't count) |
 | PLSQL-LOG-005 | high (review) | `DBMS_AUDIT_MGMT.CLEAN_AUDIT_TRAIL` -- split out of the spec's PLSQL-LOG-002 because a rule carries one confidence (direct DML on the audit trail is a confirmed finding, a managed purge needs review) |
+| PLSQL-CONSUME-001 | medium (review) | `UTL_HTTP.READ_TEXT/LINE/RAW` into a variable, or `v := UTL_HTTP.REQUEST(` / `APEX_WEB_SERVICE.MAKE_REST_REQUEST(`, when that variable later reaches `EXECUTE IMMEDIATE`, `DBMS_SQL.PARSE`, `OPEN .. FOR`, `HTP.P/PRINT/PRN` or an `INSERT`/`UPDATE`/`MERGE` in the same unit with no validator in between (`DBMS_ASSERT`, `APEX_ESCAPE`, `HTF.ESCAPE_*`, `REGEXP_LIKE`, `VALIDATE_*`, `IS_VALID*`, `JSON_EXISTS`, `IS JSON`) |
 | PLSQL-NET-001 | medium (review) | `UTL_HTTP` request with no ACL reference in the unit |
 | PLSQL-NET-002 | medium (review) | `UTL_FILE` read or write |
 | PLSQL-NET-003 | high (review) | `DBMS_SCHEDULER` EXTERNAL job (OS command) |

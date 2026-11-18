@@ -6,6 +6,7 @@ dialect.py.
 """
 from __future__ import annotations
 
+import bisect
 import re
 from pathlib import Path
 
@@ -539,6 +540,16 @@ RULES: list[Rule] = [
          "A purge is legitimate after archiving but destroys evidence otherwise; "
          + "confirm the trail is archived first and who may run it.",
          confidence="REVIEW"),
+
+    Rule("PLSQL-CONSUME-001", "Untrusted API Consumption", "MEDIUM",
+         "External HTTP response reaching SQL, HTML or a table unvalidated",
+         r"(?i)\bUTL_HTTP\s*\.\s*READ_(?:TEXT|LINE|RAW)\s*\(\s*\w+\s*,\s*(?P<var>[A-Za-z_][\w$#]*)"
+         + r"|(?P<var2>[A-Za-z_][\w$#]*)\s*:=\s*(?:UTL_HTTP\s*\.\s*REQUEST"
+         + r"|APEX_WEB_SERVICE\s*\.\s*MAKE_REST_REQUEST)\s*\(",
+         "Response data from an external service reaches dynamic SQL, HTML output or "
+         + "a table without validation; treat it as untrusted input.",
+         confidence="REVIEW",
+         post_check="response_reaches_sink"),
 ]
 
 
@@ -840,6 +851,45 @@ def _post_secret_into_log_table(match: re.Match, line_idx: int, view: FileView, 
     return bool(operands and SECRET_NAME_RE.search(text, operands.end()))
 
 
+_RESPONSE_SINK_RE = re.compile(
+    r"(?i)\bEXECUTE\s+IMMEDIATE\b|\bDBMS_SQL\s*\.\s*PARSE\b|\bOPEN\s+[\w$#.]+\s+FOR\b"
+    r"|\bHTP\s*\.\s*(?:P|PRINT|PRN)\s*\(|\b(?:INSERT|UPDATE|MERGE)\b"
+)
+
+
+def _post_response_reaches_sink(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """PLSQL-CONSUME-001: keep when the variable receiving an external response is
+    mentioned by a later sink statement in the same unit (EXECUTE IMMEDIATE,
+    DBMS_SQL.PARSE, OPEN .. FOR, HTP output, INSERT/UPDATE/MERGE) and nothing
+    between the hit and the end of that statement passes it to a validator."""
+    var = match.group("var") or match.group("var2")
+    if not var:
+        return False
+    first, last, ok = view.dialect.block_bounds(view.fully_masked, line_idx)
+    if not ok:
+        view.unsound_lines.add(line_idx)
+        first, last = 0, len(view.fully_masked) - 1
+    unit_end = view.offsets[last] + len(view.fully_masked[last])
+    hit_end = view.offsets[line_idx] + match.end()
+    name_re = re.compile(rf"(?i)(?<![\w$#]){re.escape(var)}(?![\w$#])")
+    fm = view.joined_fm
+    for sink in _RESPONSE_SINK_RE.finditer(fm, hit_end, unit_end):
+        sink_line = bisect.bisect_right(view.offsets, sink.start()) - 1
+        start, text = statement_text(view, sink_line, col=sink.start() - view.offsets[sink_line])
+        if not name_re.search(text, max(0, sink.start() - start)):
+            continue
+        stmt_end = start + len(text)
+        between = fm[hit_end:stmt_end]
+        v = re.escape(var)
+        validator = re.compile(
+            r"(?i)\b(?:DBMS_ASSERT\s*\.\s*\w+|APEX_ESCAPE\s*\.\s*\w+|HTF\s*\.\s*ESCAPE_\w+"
+            r"|REGEXP_LIKE|VALIDATE_\w*|IS_VALID\w*|JSON_EXISTS)\s*\([^;]*(?<![\w$#])" + v + r"(?![\w$#])"
+            r"|(?<![\w$#])" + v + r"(?![\w$#])\s+IS\s+JSON\b"
+        )
+        return validator.search(between) is None
+    return False
+
+
 POST_CHECKS.update({
     "var_built_by_concat":   _post_var_built_by_concat,
     "htp_concat_unescaped":  _post_htp_concat_unescaped,
@@ -853,6 +903,7 @@ POST_CHECKS.update({
     "java_from_external":    _post_java_from_external,
     "executed_or_statement": _post_executed_or_statement,
     "secret_into_log_table": _post_secret_into_log_table,
+    "response_reaches_sink": _post_response_reaches_sink,
 })
 
 

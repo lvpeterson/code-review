@@ -39,6 +39,7 @@ EXPECTED_MAPPINGS: dict[str, tuple] = {
     "PLSQL-SC-003": ("A03", "A06", "API9", "always"),
     **{f"PLSQL-INT-00{n}": ("A08", "A08", None, "api_surface") for n in range(1, 5)},
     **{f"PLSQL-LOG-00{n}": ("A09", "A09", None, "api_surface") for n in range(1, 6)},
+    "PLSQL-CONSUME-001": ("A08", "A08", "API10", "always"),
 }
 
 def test_expected_mappings():
@@ -100,6 +101,11 @@ CASES: list[tuple[str, str, bool]] = [    # (rule id, file text, should fire), f
     ("PLSQL-LOG-004", unit("  INSERT INTO app_log (msg) VALUES ('token ' || v_api_token);\n"), True),
     ("PLSQL-LOG-004", unit("  DBMS_OUTPUT.PUT_LINE('Password reset sent');\n"), False),
     ("PLSQL-LOG-004", unit("  INSERT INTO orders (pwd_hash) VALUES (v_hash);\n"), False),
+    ("PLSQL-CONSUME-001", unit("  UTL_HTTP.READ_TEXT(resp, v_resp);\n  EXECUTE IMMEDIATE 'INSERT INTO t VALUES (''' || v_resp || ''')';\n"), True),
+    ("PLSQL-CONSUME-001", unit("  v_resp := APEX_WEB_SERVICE.MAKE_REST_REQUEST(p_url => u, p_http_method => 'GET');\n  HTP.P(v_resp);\n"), True),
+    ("PLSQL-CONSUME-001", unit("  UTL_HTTP.READ_TEXT(resp, v_resp);\n  IF REGEXP_LIKE(v_resp, '^[0-9]+$') THEN\n    INSERT INTO t (n) VALUES (v_resp);\n  END IF;\n"), False),
+    ("PLSQL-CONSUME-001", unit("  UTL_HTTP.READ_TEXT(resp, v_resp);\n  DBMS_OUTPUT.PUT_LINE(LENGTH(v_resp));\n"), False),
+    ("PLSQL-CONSUME-001", unit("  UTL_HTTP.READ_TEXT(resp, v_resp);\n  EXECUTE IMMEDIATE 'DELETE FROM t WHERE id = ' || v_resp2;\n"), False),
     ("PLSQL-LOG-005", "BEGIN\n  DBMS_AUDIT_MGMT.CLEAN_AUDIT_TRAIL(audit_trail_type => DBMS_AUDIT_MGMT.AUDIT_TRAIL_UNIFIED);\nEND;\n/\n", True),
     ("PLSQL-CFG-002", unit("  DBMS_OUTPUT.PUT_LINE('ALTER SYSTEM SET remote_os_authent = TRUE');\n"), False),
     ("PLSQL-INT-004", unit("  v := 'Do not ALTER TABLE emp DISABLE CONSTRAINT fk';\n"), False),
