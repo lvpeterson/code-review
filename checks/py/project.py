@@ -139,11 +139,35 @@ class PyProject:
             self.modules[canonical] = mod
             self._by_rel["/".join(parts)] = mod
         self._scan_skipped({p for p, _ in files}, candidate_names)
+        self._lambda_roots(files)
         for mod in self.modules.values():
             for a in mod.aliases:
                 self._aliases.setdefault(a, mod)
         for mod in self.modules.values():
             self._index(mod)
+
+    def _lambda_roots(self, files: list) -> None:
+        """A Lambda deployment package is rooted at the handler's directory, so its sibling
+        modules import each other by bare name (`from db import q`). Alias every module under
+        a handler file's directory by its path relative to that directory."""
+        from checks.aws_lambda import is_lambda_source
+        dirs: set = set()
+        for path, parts in files:
+            mod = self._by_rel.get("/".join(parts))
+            if mod is not None and len(parts) > 1 and is_lambda_source(mod.pf.text):
+                dirs.add(parts[:-1])
+        for d in sorted(dirs):
+            for rel_path, mod in self._by_rel.items():
+                parts = tuple(rel_path.split("/"))
+                if parts[:len(d)] != d or len(parts) == len(d):
+                    continue
+                is_pkg = parts[-1] == "__init__.py"
+                sub = parts[len(d):-1] if is_pkg else parts[len(d):-1] + (parts[-1][:-3],)
+                if not sub:
+                    continue
+                name = _dotted(sub)
+                if name != mod.name and name not in self.modules and name not in mod.aliases:
+                    mod.aliases.append(name)
 
     def _scan_skipped(self, scanned: set, candidate_names) -> None:
         """Record .py files inside the target that were skipped (vendored, virtualenv,

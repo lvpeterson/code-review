@@ -23,7 +23,7 @@ from typing import Optional
 from checks.py import taint_tables as T
 from checks.py import templates as TPL
 from checks.py.callgraph import call_name
-from checks.py.entry import _defs, entries_for_route, entry_self_taint
+from checks.py.entry import _defs, entries_for_lambda, entries_for_route, entry_self_taint
 from checks.py.project import PyProject, Symbol
 from checks.py.summaries import get_summaries
 from checks.py.taint import FunctionResult, Label, SinkHit, analyze_function, unsanitize
@@ -417,7 +417,150 @@ def project_findings(project: PyProject) -> list:
             hits = _analyze(project, fn, {}, self_taint, frozenset()).hits
             renders.extend((h, []) for h in hits if h.spec.kind == "render")
             _record(project, groups, [h for h in hits if h.spec.kind != "render"], [])
+    lam = {(str(f.file).replace("\\", "/"), f.line, f.check_id) for f in lambda_findings(project)}
+    if lam:  # a sink the Lambda path reports with an LMB id is not reported again with the web id
+        groups = {k: g for k, g in groups.items()
+                  if not (g.spec.lambda_rule and (g.file.replace("\\", "/"), g.line, g.spec.lambda_rule) in lam)}
     out = suppress_consume([_finish(groups) + _template_findings(project, renders, True)])[0]
     out = out + TPL.env_findings(project, _is_test_module)
     project.__dict__["_taint_project_findings"] = out
     return list(out)
+
+
+# -- AWS Lambda handlers -----------------------------------------------------------------
+#
+# Handler files (those with a `def x(event, context)` signature) are analyzed with the event
+# parameter seeded; every other function and the module body of those files runs unseeded so an
+# untainted non-literal sink still surfaces as REVIEW, as the old name-based scanner did. The
+# sink rows are the shared taint tables; the rule id is `SinkSpec.lambda_rule`.
+
+_LMB_TAINT = frozenset({"event", "request"})
+
+
+class _LamRec:
+    def __init__(self, hit: SinkHit, tainted: bool, unknown: bool):
+        self.hit = hit
+        self.tainted = tainted
+        self.unknown = unknown
+
+
+def _lambda_record(project: PyProject, recs: dict, hits: list) -> None:
+    for h in hits:
+        rule = h.spec.lambda_rule
+        if not rule or h.spec.kind == "render":
+            continue
+        kinds = _kinds(h)
+        tainted = bool(kinds & _LMB_TAINT)
+        unknown = "unknown" in kinds
+        key = (rule, _rel(project, h.module), h.node.lineno)
+        prev = recs.get(key)
+        if prev is None:
+            recs[key] = _LamRec(h, tainted, unknown)
+        else:
+            prev.unknown = prev.unknown or unknown
+            if tainted and not prev.tainted:
+                prev.hit, prev.tainted = h, True
+
+
+def _lambda_finding(key: tuple, rec: _LamRec) -> Optional[Finding]:
+    from checks import aws_lambda as A
+    from core.rulescan import make_finding
+    rule, file, line = key
+    c = rec.hit.node
+    name = A.dotted(c.func)
+    first = A._first_arg(c)
+    t, unk = rec.tainted, rec.unknown
+
+    def mk(sev, title, note, conf=None):
+        return make_finding(rule, sev, title, note, file, line, conf)
+
+    if rule == "LMB-001":
+        shell = A._kw(c, "shell")
+        shell_true = isinstance(shell, ast.Constant) and shell.value is True
+        if t:
+            return mk("high", f"Event data reaches {name}()",
+                      "A value derived from the Lambda event is used to build a command. With shell=True "
+                      "/ os.system any ;, | or $() in it runs as a command in the function's execution "
+                      "role. Pass an argument list without a shell, and validate against an allow-list.")
+        if (name not in A._SUBPROCESS or shell_true) and not A._is_literal(first):
+            return mk("medium", f"{name}() with a shell and a non-literal command",
+                      "Trace where the command string comes from.", "REVIEW")
+    elif rule == "LMB-002":
+        if t:
+            return mk("high", f"Event data reaches {name}()",
+                      "Arbitrary code execution in the function's role. Use json.loads / ast.literal_eval.")
+        if not A._is_literal(first):
+            return mk("medium", f"{name}() of a non-literal", "Trace the argument's source.", "REVIEW")
+    elif rule == "LMB-003":
+        return mk("high" if t else "medium",
+                  f"Unsafe deserialization: {name}()" + (" of event data" if t else ""),
+                  "pickle/marshal/unsafe YAML can execute code while loading. Use json, or "
+                  "yaml.safe_load.", None if t else "REVIEW")
+    elif rule == "LMB-004":
+        note = ("Use parameterized queries (cursor.execute(sql, params)) -- never f-strings, % or + "
+                "to splice values into SQL.")
+        built = A._built_string(first)
+        if t:
+            return mk("high", "SQL built with string formatting from event data" if built
+                      else "Event data reaches an SQL statement", note)
+        if built:
+            return mk("medium", "SQL built with string formatting", note, "REVIEW")
+    elif rule == "LMB-005":
+        if rec.hit.spec.review_only and not A._HTTP.match(name):
+            return None  # `*.get` on an unresolved receiver that is not a client-looking name
+        if t or unk:
+            return mk("high" if t else "medium", "Event data controls an outbound request URL (SSRF)",
+                      "The caller chooses where the function connects -- including internal VPC "
+                      "services and the Lambda runtime API. Allow-list hosts/schemes and resolve + "
+                      "check the IP before connecting.", "REVIEW")
+    elif rule == "LMB-006":
+        if t or unk:
+            return mk("medium" if t else "low", f"Event data used as a filesystem path ({name})",
+                      "../ sequences let the caller read/overwrite files outside the intended "
+                      "directory (/tmp is shared across warm invocations). Use os.path.basename + a "
+                      "fixed directory, or a generated name.", None if t else "REVIEW")
+    elif rule == "LMB-016":
+        if t or unk:
+            return mk("high" if t else "medium", "Event data chooses which IAM role to assume",
+                      "The caller picks the RoleArn -- a confused-deputy path to any role that trusts "
+                      "this function's role. Map an allow-listed identifier to the ARN server-side.",
+                      None if t else "REVIEW")
+    return None
+
+
+def lambda_findings(project: PyProject) -> list:
+    """LMB-001..006 and LMB-016 for the project's Lambda handler files (cached per project)."""
+    cached = project.__dict__.get("_lambda_findings")
+    if cached is None:
+        cached = project.__dict__["_lambda_findings"] = _lambda_scan(project)
+    return [copy.copy(f) for f in cached]
+
+
+def _lambda_scan(project: PyProject) -> list:
+    from checks import aws_lambda as A
+    mods = [m for m in project.iter_modules(include_tests=True)
+            if m.pf.tree is not None and A.is_lambda_source(m.pf.text)]
+    if not mods:
+        return []
+    cache = get_summaries(project)
+    recs: dict = {}
+    for mod in mods:
+        handlers = [Symbol(mod.name, q, k, n) for q, k, n in _defs(mod.pf.tree)
+                    if k in ("function", "method") and A.is_handler(n)]
+        for h in handlers:
+            self_taint = cache.self_taint(h) if h.kind == "method" else {}
+            for entry in entries_for_lambda(project, mod.name, h):
+                hits = _analyze(project, h, entry.seeds, self_taint, entry.request_params).hits
+                _lambda_record(project, recs, hits)
+        skip = {id(h.node) for h in handlers}
+        for fn in _project_symbols(mod.name, mod.pf.tree):
+            if id(fn.node) in skip:
+                continue
+            self_taint = cache.self_taint(fn) if fn.kind == "method" else {}
+            _lambda_record(project, recs, _analyze(project, fn, {}, self_taint, frozenset()).hits)
+    out: list = []
+    for key, rec in recs.items():
+        f = _lambda_finding(key, rec)
+        if f is not None:
+            out.append(f)
+    return out

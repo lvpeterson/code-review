@@ -358,6 +358,7 @@ _row("re.compile re.match re.search re.fullmatch re.findall re.finditer re.sub r
      _S("PY-RES-004", "redos", (0, "pattern")))
 
 _row("*.assume_role", _S("LMB-016", "assume_role", ("RoleArn",), "LMB-016", lam_only=True))
+_row("*.download_file", _S("LMB-006", "path", (2, "Filename"), "LMB-006", lam_only=True))  # boto3 S3 local target
 
 # --- template render calls ---------------------------------------------------------
 # The solver reports per-variable taint at a recognized render call with a literal
@@ -489,6 +490,15 @@ XSS_RESPONSE_RULE = "PY-XSS-003"  # used by the template module
 
 def all_rule_ids() -> set:
     return {spec.rule for _, spec, _ in _ROWS} | {UPSTREAM_RULE, XSS_ENV_RULE, XSS_RESPONSE_RULE}
+
+
+def lambda_web_rules() -> dict:
+    """Lambda rule id -> the web rule ids of the same sink rows (lambda_only rows have none)."""
+    out: dict = {}
+    for _, spec, _ in _ROWS:
+        if spec.lambda_rule and not spec.lambda_only:
+            out.setdefault(spec.lambda_rule, set()).add(spec.rule)
+    return out
 
 
 # --- sources ----------------------------------------------------------------------

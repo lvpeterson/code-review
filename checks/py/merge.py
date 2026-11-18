@@ -26,6 +26,33 @@ from checks.py.rules_taint import caller_text, dedupe_routes, pick_route, suppre
 _TAINT_IDS = frozenset(T.all_rule_ids()) - {T.XSS_ENV_RULE}  # PY-XSS-002 comes from the owner pass only
 
 
+_LMB_WEB = T.lambda_web_rules()  # LMB-001 -> {"CMD-001"}, ...
+
+
+def _drop_lambda_duplicates(py: list) -> None:
+    """A sink a web route reaches wins over the Lambda path's LMB finding for the same line
+    (a REVIEW web finding does not hide a confirmed Lambda finding)."""
+    web: dict = {}
+    for r in py:
+        for f in r.findings:
+            if f.check_id in _TAINT_IDS and f.check_id not in _LMB_WEB:
+                k = (f.check_id, str(f.file).replace("\\", "/"), f.line)
+                web[k] = web.get(k, True) and f.confidence == "REVIEW"
+    if not web:
+        return
+    for r in py:
+        keep = []
+        for f in r.findings:
+            rules = _LMB_WEB.get(f.check_id)
+            if rules:
+                f_file = str(f.file).replace("\\", "/")
+                hit = [web[(w, f_file, f.line)] for w in rules if (w, f_file, f.line) in web]
+                if hit and (f.confidence == "REVIEW" or not all(hit)):
+                    continue
+            keep.append(f)
+        r.findings = keep
+
+
 def _order(framework: str) -> int:
     return OWNER_ORDER.index(framework) if framework in OWNER_ORDER else len(OWNER_ORDER)
 
@@ -101,6 +128,7 @@ def postprocess(results: list) -> list:
     merged = suppress_consume(_merge_lists([r.findings for r in py], [_order(r.framework) for r in py]))
     for r, fs in zip(py, merged):
         r.findings = fs
+    _drop_lambda_duplicates(py)
     _owner_notes(py)
     return results
 

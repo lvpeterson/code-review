@@ -4,25 +4,20 @@ A Lambda handler's `event` is the attacker-controlled input (API Gateway
 request, S3 object key, SQS message body...). This module:
 
   * finds handlers (`def x(event, context)`), reported as EntryPoints;
-  * taint-tracks names derived from `event` through assignments, loops,
-    `with` targets, f-strings, and one level of calls into helper functions
-    defined in the same module (the helper's parameter becomes tainted);
-  * flags tainted data reaching command/code execution, deserialization,
-    SQL, outbound HTTP (SSRF), filesystem paths and sts:AssumeRole;
+  * reports tainted data reaching command/code execution, deserialization,
+    SQL, outbound HTTP (SSRF), filesystem paths and sts:AssumeRole (LMB-001..006,
+    LMB-016) -- these come from the shared Python taint engine
+    (checks/py/rules_taint.lambda_findings), which follows helpers in other
+    modules and `self` attributes; a sink with a non-literal but *untainted*
+    argument is still reported at lower severity with confidence REVIEW;
   * plus configuration-style checks that don't need taint (verify=False,
     logging the raw event, secrets in env vars, error details in responses,
     public S3 ACLs, static boto3 credentials).
-
-Taint is intra-module and name-based: it doesn't follow attributes on
-objects, return values of other modules, or data round-tripped through a
-datastore. A sink with a non-literal but *untainted* argument is still
-reported at lower severity with confidence REVIEW.
 """
 from __future__ import annotations
 
 import ast
 import re
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -69,75 +64,6 @@ def is_lambda_source(text: str) -> bool:
     return bool(_HANDLER_SIG.search(text))
 
 
-@dataclass
-class _Analysis:
-    tainted: dict[str, set[str]] = field(default_factory=dict)  # function name -> tainted names
-
-
-def _names(node: ast.AST) -> set[str]:
-    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
-
-
-def _target_names(target: ast.AST) -> set[str]:
-    return {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
-
-
-def _propagate(fn: ast.AST, seeds: set[str]) -> set[str]:
-    tainted = set(seeds)
-    changed = True
-    while changed:
-        changed = False
-        for node in ast.walk(fn):
-            new: set[str] = set()
-            if isinstance(node, ast.Assign) and _names(node.value) & tainted:
-                for t in node.targets:
-                    new |= _target_names(t)
-            elif isinstance(node, (ast.AugAssign, ast.AnnAssign)) and node.value is not None and _names(node.value) & tainted:
-                new |= _target_names(node.target)
-            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)) and _names(node.iter) & tainted:
-                new |= _target_names(node.target)
-            elif isinstance(node, ast.withitem) and node.optional_vars is not None and _names(node.context_expr) & tainted:
-                new |= _target_names(node.optional_vars)
-            elif isinstance(node, ast.NamedExpr) and _names(node.value) & tainted:
-                new |= _target_names(node.target)
-            if new - tainted:
-                tainted |= new
-                changed = True
-    return tainted
-
-
-def _analyze_taint(tree: ast.Module) -> dict[ast.AST, set[str]]:
-    funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    result: dict[ast.AST, set[str]] = {}
-    work = [(fn, {fn.args.args[0].arg}) for fn in funcs.values() if is_handler(fn)]
-    seen_seeds: dict[str, set[str]] = {}
-    while work:
-        fn, seeds = work.pop()
-        prev = seen_seeds.get(fn.name, set())
-        if seeds <= prev and fn in result:
-            continue
-        seen_seeds[fn.name] = prev | seeds
-        tainted = _propagate(fn, seen_seeds[fn.name])
-        result[fn] = tainted
-        for call in (n for n in ast.walk(fn) if isinstance(n, ast.Call)):
-            callee = funcs.get(dotted(call.func).split(".")[-1])
-            if callee is None or callee is fn:
-                continue
-            params = [a.arg for a in callee.args.args]
-            if params and params[0] == "self":
-                params = params[1:]
-            new_seeds = set()
-            for i, arg in enumerate(call.args):
-                if i < len(params) and _names(arg) & tainted:
-                    new_seeds.add(params[i])
-            for kw in call.keywords:
-                if kw.arg in params and _names(kw.value) & tainted:
-                    new_seeds.add(kw.arg)
-            if new_seeds:
-                work.append((callee, new_seeds))
-    return result
-
-
 def _is_literal(node: Optional[ast.AST]) -> bool:
     if node is None:
         return True
@@ -174,78 +100,29 @@ class _Checker:
         self.tree = tree
         self.text = text
         self.findings: list[Finding] = []
-        self.taint = _analyze_taint(tree)
         self.security_context = bool(re.search(r"(?i)token|secret|password|nonce|otp|api_?key|salt", text))
 
     def add(self, cid, sev, title, note, node, conf=None):
         self.findings.append(make_finding(cid, sev, title, note, self.relative, getattr(node, "lineno", 1), conf))
 
-    def tainted_in(self, node: Optional[ast.AST], scope: set[str]) -> bool:
-        return node is not None and bool(_names(node) & scope)
-
     def run(self) -> list[Finding]:
-        scopes: dict[ast.AST, set[str]] = {}
-        for fn, names in self.taint.items():
-            for n in ast.walk(fn):
-                scopes.setdefault(n, set()).update(names)
         for node in ast.walk(self.tree):
             if isinstance(node, ast.Call):
-                self.call(node, scopes.get(node, set()))
+                self.call(node)
             elif isinstance(node, ast.Dict):
                 self.dict_literal(node)
             elif isinstance(node, ast.ExceptHandler):
                 self.except_handler(node)
         return self.findings
 
-    def call(self, c: ast.Call, scope: set[str]) -> None:
+    def call(self, c: ast.Call) -> None:
         name = dotted(c.func)
         short = name.split(".")[-1]
         args = list(c.args) + [k.value for k in c.keywords]
-        any_tainted = any(self.tainted_in(a, scope) for a in args)
         first = _first_arg(c)
 
-        # command execution
-        if name in _CMD_FUNCS or name in _SUBPROCESS:
-            shell = _kw(c, "shell")
-            shell_true = isinstance(shell, ast.Constant) and shell.value is True
-            if any_tainted and (name in _CMD_FUNCS or shell_true or isinstance(first, (ast.Name, ast.JoinedStr, ast.BinOp))):
-                self.add("LMB-001", "high", f"Event data reaches {name}()",
-                         "A value derived from the Lambda event is used to build a command. With shell=True "
-                         "/ os.system any ;, | or $() in it runs as a command in the function's execution "
-                         "role. Pass an argument list without a shell, and validate against an allow-list.", c)
-            elif (name in _CMD_FUNCS or shell_true) and not _is_literal(first):
-                self.add("LMB-001", "medium", f"{name}() with a shell and a non-literal command",
-                         "Trace where the command string comes from.", c, "REVIEW")
-        # code execution
-        elif name in ("eval", "exec", "compile", "builtins.eval"):
-            if any_tainted:
-                self.add("LMB-002", "high", f"Event data reaches {name}()",
-                         "Arbitrary code execution in the function's role. Use json.loads / ast.literal_eval.", c)
-            elif not _is_literal(first):
-                self.add("LMB-002", "medium", f"{name}() of a non-literal", "Trace the argument's source.", c, "REVIEW")
-        # deserialization
-        elif name in _DESER or (name in ("yaml.load", "yaml.load_all") and not self._safe_loader(c)):
-            self.add("LMB-003", "high" if any_tainted else "medium",
-                     f"Unsafe deserialization: {name}()" + (" of event data" if any_tainted else ""),
-                     "pickle/marshal/unsafe YAML can execute code while loading. Use json, or "
-                     "yaml.safe_load.", c, None if any_tainted else "REVIEW")
-        # SQL
-        elif short in ("execute", "executemany", "raw", "executescript") or name in ("sqlalchemy.text", "text"):
-            if _built_string(first):
-                self.add("LMB-004", "high" if self.tainted_in(first, scope) else "medium",
-                         "SQL built with string formatting" + (" from event data" if self.tainted_in(first, scope) else ""),
-                         "Use parameterized queries (cursor.execute(sql, params)) -- never f-strings, % or + "
-                         "to splice values into SQL.", c, None if self.tainted_in(first, scope) else "REVIEW")
-        # outbound HTTP
-        elif _HTTP.match(name) or short == "urlopen":
-            url = _first_arg(c, "url")
-            if short == "request" and len(c.args) >= 2:
-                url = c.args[1]
-            if self.tainted_in(url, scope):
-                self.add("LMB-005", "high", "Event data controls an outbound request URL (SSRF)",
-                         "The caller chooses where the function connects -- including internal VPC "
-                         "services and the Lambda runtime API. Allow-list hosts/schemes and resolve + "
-                         "check the IP before connecting.", c, "REVIEW")
+        # outbound HTTP (SSRF itself comes from the taint engine)
+        if _HTTP.match(name) or short == "urlopen":
             if name.startswith(("requests.", "httpx.", "session.")) or name in ("requests.request",):
                 verify = _kw(c, "verify")
                 if isinstance(verify, ast.Constant) and verify.value is False:
@@ -255,30 +132,14 @@ class _Checker:
                     self.add("LMB-009", "low", "HTTP request without a timeout",
                              "A hung upstream keeps the function running until the Lambda timeout "
                              "(cost / concurrency exhaustion). Pass timeout=.", c)
-        # filesystem
-        elif name in _FILE_FUNCS or name.endswith(".download_file"):
-            target = first if name not in ("os.rename", "shutil.move", "shutil.copy") else None
-            if name.endswith(".download_file"):
-                target = c.args[2] if len(c.args) >= 3 else _kw(c, "Filename")
-            if target is not None and self.tainted_in(target, scope):
-                self.add("LMB-006", "medium", f"Event data used as a filesystem path ({name})",
-                         "../ sequences let the caller read/overwrite files outside the intended "
-                         "directory (/tmp is shared across warm invocations). Use os.path.basename + a "
-                         "fixed directory, or a generated name.", c)
-            elif isinstance(first, ast.Constant) and isinstance(first.value, str) and first.value.startswith("/tmp/") \
-                    and name in ("open", "io.open", "codecs.open") and len(c.args) > 1:
-                self.add("LMB-017", "low", f"Fixed /tmp path: {first.value}",
-                         "/tmp persists across warm invocations of the same execution environment -- data "
-                         "from one request can leak into the next. Use tempfile and clean up.", c, "REVIEW")
-        # STS
-        elif short == "assume_role":
-            if self.tainted_in(_kw(c, "RoleArn"), scope):
-                self.add("LMB-016", "high", "Event data chooses which IAM role to assume",
-                         "The caller picks the RoleArn -- a confused-deputy path to any role that trusts "
-                         "this function's role. Map an allow-listed identifier to the ARN server-side.", c)
+        elif name in ("open", "io.open", "codecs.open") and isinstance(first, ast.Constant) \
+                and isinstance(first.value, str) and first.value.startswith("/tmp/") and len(c.args) > 1:
+            self.add("LMB-017", "low", f"Fixed /tmp path: {first.value}",
+                     "/tmp persists across warm invocations of the same execution environment -- data "
+                     "from one request can leak into the next. Use tempfile and clean up.", c, "REVIEW")
         # logging the raw event
         if _LOG_FUNCS.match(name) or name == "print":
-            if any(self._is_raw_event(a, scope) for a in args):
+            if any(self._is_raw_event(a) for a in args):
                 self.add("LMB-007", "medium", "Whole Lambda event written to logs",
                          "The raw event includes Authorization headers, cookies, tokens and request "
                          "bodies -- all of it lands in CloudWatch for anyone with logs:GetLogEvents. Log "
@@ -315,16 +176,16 @@ class _Checker:
                 self.add("LMB-018", "low", f"Presigned URL valid for {exp.value // 3600}h",
                          "Long-lived presigned URLs are bearer tokens that can be shared/leaked. Keep them short.", c)
 
-    def _is_raw_event(self, node: ast.AST, scope: set[str]) -> bool:
-        handlers_event = {fn.args.args[0].arg for fn in self.taint if is_handler(fn)}
+    def _is_raw_event(self, node: ast.AST) -> bool:
+        handlers_event = {fn.args.args[0].arg for fn in ast.walk(self.tree) if is_handler(fn)}
         if isinstance(node, ast.Name) and node.id in handlers_event:
             return True
         if isinstance(node, ast.Call) and dotted(node.func) in ("json.dumps", "str", "repr") and node.args:
-            return self._is_raw_event(node.args[0], scope)
+            return self._is_raw_event(node.args[0])
         if isinstance(node, ast.JoinedStr):
-            return any(isinstance(v, ast.FormattedValue) and self._is_raw_event(v.value, scope) for v in node.values)
+            return any(isinstance(v, ast.FormattedValue) and self._is_raw_event(v.value) for v in node.values)
         if isinstance(node, ast.BinOp):
-            return self._is_raw_event(node.left, scope) or self._is_raw_event(node.right, scope)
+            return self._is_raw_event(node.left) or self._is_raw_event(node.right)
         return False
 
     @staticmethod
@@ -399,7 +260,18 @@ def _guess_trigger(fn: ast.AST) -> str:
         return "EventBridge"
     if "Records" in keys and "dynamodb" in keys:
         return "DynamoDB stream"
+    if keys & {"statusCode", "headers", "body"}:  # an HTTP-shaped response or body: API Gateway / function URL
+        return "API Gateway / function URL (HTTP)"
     return ""
+
+
+def _taint_findings(root: Path) -> list[Finding]:
+    from checks.py.project import get_project
+    from checks.py.rules_taint import lambda_findings
+    found = lambda_findings(get_project(root))
+    for f in found:
+        f.file = str(Path(f.file))  # native separators, as `rel` produces
+    return found
 
 
 def scan_project(root: Path) -> tuple[list[Finding], list[EntryPoint]]:
@@ -412,6 +284,7 @@ def scan_project(root: Path) -> tuple[list[Finding], list[EntryPoint]]:
         f, e = scan_file(path, root)
         findings += f
         entry_points += e
+    findings += _taint_findings(root)
     _terraform_context(root, findings, entry_points)
     return findings, entry_points
 

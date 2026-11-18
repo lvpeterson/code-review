@@ -2,15 +2,42 @@
 "LambdaHandler") rather than Routes -- the HTTP path/method, if any, lives in
 API Gateway / function URL config (Terraform), not in the code. Findings
 (LMB-xxx, SECRET-xxx) are project-wide and correlate to their handler card
-in the Entry Points tab by line range. See checks/aws_lambda.py."""
+in the Entry Points tab by line range. The taint rules run on the shared Python
+taint engine; see checks/aws_lambda.py."""
 from __future__ import annotations
+
+import copy
 
 from checks import aws_lambda
 from checks.py.owner import project_level
 from core.base import BaseFrameworkAnalyzer
-from core.models import Finding, Route, ScanResult
+from core.models import EntryPoint, Finding, Route, ScanResult
 from core.registry import register
 from core.rulescan import dedupe
+
+
+def _is_api_trigger(ep: EntryPoint) -> bool:
+    """The handler's guessed trigger is API Gateway / a function URL (HTTP). The Terraform
+    "public: ..." context appended after a ';' does not change the guessed trigger."""
+    trigger = (ep.detail or "").split(";")[0].lower()
+    return "api gateway" in trigger or "function url" in trigger
+
+
+def stamp_api_surface(findings: list, entry_points: list) -> None:
+    """True inside an API Gateway / function-URL handler's line range, False inside any other
+    handler, None (untouched) outside every handler."""
+    ranges: dict = {}
+    for ep in entry_points:
+        ranges.setdefault(str(ep.file).replace("\\", "/"), []).append(
+            (ep.source_start_line or ep.line, ep.source_end_line or ep.line, _is_api_trigger(ep)))
+    for i, f in enumerate(findings):
+        rows = ranges.get(str(f.file).replace("\\", "/"))
+        if not rows:
+            continue
+        inside = [api for lo, hi, api in rows if lo <= f.line <= hi]
+        if inside:
+            f = findings[i] = copy.copy(f)  # project-level findings are cached and shared
+            f.api_surface = any(inside)
 
 
 @register("python", "aws_lambda")
@@ -24,15 +51,14 @@ class LambdaAnalyzer(BaseFrameworkAnalyzer):
 
     def analyze(self) -> ScanResult:
         findings, entry_points = aws_lambda.scan_project(self.target_path)
-        notes = [
-            "Lambda handlers are listed under Entry Points. Taint tracking is intra-module only -- "
-            "check helpers imported from other modules/layers by hand."
-        ] if entry_points else []
+        notes = ["Lambda handlers are listed under Entry Points."] if entry_points else []
         pl_findings, pl_notes = project_level(self.target_path, self.framework, self.peer_frameworks)
+        merged = dedupe(findings + pl_findings)
+        stamp_api_surface(merged, entry_points)
         result = ScanResult(
             language=self.language,
             framework=self.framework,
-            findings=dedupe(findings + pl_findings),
+            findings=merged,
             entry_points=entry_points,
             notes=notes + pl_notes,
         )
