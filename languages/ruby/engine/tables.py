@@ -145,3 +145,11 @@ IDENTITY_SETTERS = {"sign_in", "sign_in_as", "sign_in_and_redirect", "login", "l
                     "set_user", "set_current_user", "current_user=", "user=", "bypass_sign_in"}
 # Instance variables that hold the identity.
 IDENTITY_IVARS = {"@user", "@admin", "@account", "@member", "@customer", "@employee"}
+
+# Receiver calls that mutate state or dispatch dynamically: never trusted
+# before an absence guard.
+MUTATING_CALLS = {"merge", "store", "update", "replace", "delete", "clear", "[]=", "instance_variable_set",
+                  "send", "public_send", "__send__", "method", "define_method", "tap", "instance_eval",
+                  "instance_exec", "class_eval", "eval", "push", "concat", "<<", "insert", "unshift"}
+# The only calls trusted on `session` / `warden` before an absence guard.
+SESSION_READS = {"[]", "fetch", "key?", "has_key?", "include?", "user", "authenticated?"}

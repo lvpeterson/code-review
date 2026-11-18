@@ -468,3 +468,73 @@ def test_i7_identity_nouns_exact(tmp_path, name):
                                   "current_identity"])
 def test_i7_identity_nouns_accepted(tmp_path, name):
     assert classify(tmp_path, f"head 401 unless {name}")[0] == DENIES
+
+
+# -- fix round 2: allowlist taint and allowlist identity methods ---------------
+@pytest.mark.parametrize("body", [
+    "request.session[:user_id] = params[:u]\nhead 401 unless session[:user_id]",
+    "session.merge!(user_id: params[:u])\nhead 401 unless session[:user_id]",
+    "session.store(:user_id, params[:u])\nhead 401 unless session[:user_id]",
+    "session.update(user_id: 1)\nhead 401 unless session[:user_id]",
+    "session.delete(:user_id)\nhead 401 unless session[:user_id]",
+    "instance_variable_set(:@current_user, User.guest)\nhead 401 unless current_user",
+    "send(:current_user=, User.guest)\nhead 401 unless current_user",
+    "foo.send(:x=, 1)\nhead 401 unless current_user",
+    "obj.user = 1\nhead 401 unless current_user",
+    "self.user = 1\nhead 401 unless current_user",
+    "foo.save!\nhead 401 unless current_user",
+    "method(:x).call\nhead 401 unless current_user",
+    "tap { |x| x }\nhead 401 unless current_user",
+    "session.clear\nhead 401 unless session[:user_id]",
+    "x = session.merge!(a: 1)\nhead 401 unless session[:user_id]",
+])
+def test_c2_r2_residual_spellings(tmp_path, body):
+    not_denies(tmp_path, body)
+
+
+def test_c2_r2_ivar_read_by_identity_method(tmp_path):
+    ident = "  def current_user\n    @u ||= User.find_by(id: session[:user_id])\n  end\n"
+    not_denies(tmp_path, "@u = Guest.first\nhead 401 unless current_user", extra=HELPERS + ident)
+
+
+@pytest.mark.parametrize("body", [
+    "x = params[:a]\nhead 401 unless current_user",
+    "puts 'x'\nlogger.info('y')\nhead 401 unless current_user",
+    "@a = 1\nflash[:n] = 'a'\nhead 401 unless current_user",
+    "x = session[:locale]\nh = {}\nh[:a] = 1\nhead 401 unless current_user",
+    "@list.map { |y| y.to_s }\nhead 401 unless current_user",
+    "Rails.logger.info('x')\nhead 401 unless session[:user_id]",
+    "x = session.fetch(:a, 1)\nhead 401 unless session[:user_id]",
+    "x = session.key?(:a)\nhead 401 unless session[:user_id]",
+])
+def test_c2_r2_benign_prefix_keeps_guard(tmp_path, body):
+    assert classify(tmp_path, body)[0] == DENIES
+
+
+@pytest.mark.parametrize("ident", [
+    "def current_user\n    User.guest\n  end",
+    "def current_user\n    guest_user\n  end",
+    "def current_user\n    @u ||= User.guest\n  end",
+    "def current_user\n    @u ||= User.find_by(id: 1) || guest_user\n  end",
+    "def current_user\n    @u\n  end",
+    "def current_user\n    super\n  end",
+    "def current_user\n    User.find_by(id: 1).presence || Anon\n  end",
+])
+def test_i6_r2_non_lookup_defaults(tmp_path, ident):
+    v, reasons = not_denies(tmp_path, "head 401 unless current_user", extra=HELPERS + "  " + ident + "\n")
+    assert any("non-nil default" in r for r in reasons)
+
+
+@pytest.mark.parametrize("ident", [
+    "def current_user\n    @current_user ||= User.find_by(id: session[:user_id])\n  end",
+    "def current_user\n    return nil unless session[:user_id]\n    User.find(session[:user_id])\n  end",
+    "def current_user\n    session[:user_id] && User.find_by_id(session[:user_id])\n  end",
+    "def current_user\n    warden.user\n  end",
+    "def current_user\n    cookies.signed[:uid]\n  end",
+    "def current_user\n    User.where(token: params[:t]).first\n  end",
+    "def current_user\n    @cu ||= User.authenticate(params[:u], params[:p])\n  end",
+    "def current_user\n    u = User.find_by(id: 1)\n    u\n  end",
+    "def current_user\n  end",
+])
+def test_i6_r2_lookup_identity_methods_keep_verdict(tmp_path, ident):
+    assert classify(tmp_path, "head 401 unless current_user", extra=HELPERS + "  " + ident + "\n")[0] == DENIES

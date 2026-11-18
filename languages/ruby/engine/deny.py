@@ -37,6 +37,8 @@ from languages.ruby.engine.tables import (
     KNOWN_AUTHENTICATORS,
     KNOWN_AUTHORIZERS,
     KNOWN_NON_DENYING,
+    MUTATING_CALLS,
+    SESSION_READS,
     NON_DENYING_SUFFIXES,
     IDENTITY_IVARS,
     IDENTITY_SETTERS,
@@ -51,6 +53,7 @@ MAX_DEPTH = 4
 _DENY, _THROUGH, _EXIT = "deny", "through", "exit"
 _EXIT_KINDS = {"return", "next", "break", "redo", "retry"}
 _AND = {"and", "&&"}
+_OPERATOR_NAMES = {"!", "!=", "==", "<=", ">=", "===", "=~", "!~", "[]", "<=>", "<", ">", "+", "-", "*", "/", "%", "**"}
 _OR = {"or", "||"}
 
 
@@ -115,6 +118,8 @@ class _Index:
         self.defs: dict[str, list[MethodIR]] = {}
         self.tricky: set[str] = set()   # alias / alias_method / define_method / class_eval def
         self.wild = False               # a non-literal redefinition exists somewhere
+        self.ivar_assigns: dict[str, list[tuple[Expr | None, MethodIR]]] = {}
+        self.identity_ivars: set[str] = set()   # ivars read/written by identity methods
 
 
 def _lit_name(e: Expr | None) -> str | None:
@@ -141,6 +146,9 @@ def _index(project: RubyProject) -> _Index:
         for m in methods:
             idx.defs.setdefault(m.name, []).append(m)
             bodies += m.body
+            for st in _walk_stmts(m.body):
+                if st.kind in ("assign", "opassign") and st.target is not None and st.target.kind == "ivar":
+                    idx.ivar_assigns.setdefault(str(st.target.value), []).append((st.expr, m))
         for s in _walk_stmts(bodies):
             for e in _stmt_exprs(s):
                 if e.kind == "other" and e.value == "alias":
@@ -162,6 +170,15 @@ def _index(project: RubyProject) -> _Index:
                         idx.wild = True
                 elif e.kind == "lambda" and e.value == "def" and e.name:
                     idx.tricky.add(e.name)
+    for name, ms in idx.defs.items():
+        if USER_VALUE_RE.match(name) or SIGNED_IN_PRED_RE.match(name):
+            for m in ms:
+                for st in _walk_stmts(m.body):
+                    for e in _stmt_exprs(st):
+                        if e.kind == "ivar":
+                            idx.identity_ivars.add(str(e.value))
+                    if st.target is not None and st.target.kind == "ivar":
+                        idx.identity_ivars.add(str(st.target.value))
     project.cache["deny_index"] = idx
     return idx
 
@@ -187,7 +204,11 @@ def _tails(stmts: list[Stmt], out: list[Expr | None]) -> None:
         _tails(s.orelse, out)
 
 
-def _returns_default(m: MethodIR) -> bool:
+_LOOKUP_METHODS = {"find_by", "find", "find_by_id", "authenticate"}
+_BOOL_WRAPPERS = {"!", "not", "nil?", "blank?", "present?"}
+
+
+def _return_exprs(m: MethodIR) -> tuple[list[Expr | None], dict[str, list[Expr | None]]]:
     exprs: list[Expr | None] = []
     assigns: dict[str, list[Expr | None]] = {}
     for s in _walk_stmts(m.body):
@@ -196,31 +217,23 @@ def _returns_default(m: MethodIR) -> bool:
         if s.kind in ("assign", "opassign") and s.target is not None and s.target.kind in ("ivar", "lvar"):
             assigns.setdefault(str(s.target.value), []).append(s.expr)
     _tails(m.body, exprs)
+    return exprs, assigns
 
-    def dflt(e: Expr | None, seen: frozenset) -> bool:
-        if e is None:
-            return False
-        k = e.kind
-        if k in ("nil", "false", "gvar", "cvar", "lambda"):
-            return False
-        if k == "call":
-            if e.name in ("new", "allocate") and e.receiver is not None:
-                return True
-            if e.name in _OR | _AND and e.receiver is not None:
-                return any(dflt(a, seen) for a in e.args) or (e.name in _OR and dflt(e.receiver, seen))
-            return False
-        if k == "other":
-            if e.value == "conditional" and len(e.args) == 3:
-                return dflt(e.args[1], seen) or dflt(e.args[2], seen)
-            return False
-        if k in ("ivar", "lvar"):
-            v = str(e.value)
-            if v in seen:
-                return False
-            return any(dflt(r, seen | {v}) for r in assigns.get(v, []))
-        return True  # literals, constants, self, arrays, hashes ...
 
-    return any(dflt(e, frozenset()) for e in exprs)
+def _is_store_read(e: Expr) -> bool:
+    """session[...] / cookies[...] / cookies.signed[...] / warden.user / warden.authenticate."""
+    if e.kind != "call":
+        return False
+    r = e.receiver
+    if e.name in ("[]", "fetch") and r is not None:
+        if r.kind == "call" and r.receiver is None and r.name in ("session", "cookies") and not r.args:
+            return True
+        if r.kind == "call" and r.name in ("signed", "encrypted") and r.receiver is not None \
+                and r.receiver.kind == "call" and r.receiver.name == "cookies" and r.receiver.receiver is None:
+            return True
+        return False
+    return e.name in ("user", "authenticate") and r is not None and r.kind == "call" \
+        and r.name == "warden" and r.receiver is None and not r.args
 
 
 # -- exit detection ---------------------------------------------------------
@@ -451,42 +464,119 @@ class _Run:
             self._callee_taint[id(callee)] = r
         return r
 
+    def _session_ish(self, e: Expr | None) -> bool:
+        return e is not None and e.kind == "call" and e.name in ("session", "warden") and not e.args
+
+    def _unsafe_call(self, e: Expr) -> str | None:
+        """Reason when this call may change identity or run unknown code, else None."""
+        n = e.name
+        if n in _OPERATOR_NAMES:
+            return None
+        if n in MUTATING_CALLS or n.endswith("=") or n.endswith("!") or n in IDENTITY_SETTERS:
+            if self.effect(e)[0] == "deny":
+                return None  # a deny statement (authenticator, raise ...)
+            return f"{n} (mutating / dynamic call)"
+        if e.receiver is not None and e.receiver.kind != "self":
+            if self._session_ish(e.receiver) and n not in SESSION_READS:
+                return f"{n} on {e.receiver.name} (not a plain read)"
+            return None
+        kind, what, _ = self.effect(e)
+        if kind == "deny":
+            return None
+        if kind == "unknown":
+            return what
+        if n == "yield":
+            return "yield"
+        for c in self._targets(e):
+            r = self.callee_taint(c)
+            if r:
+                return r[0]
+        return None
+
     def taint_stmts(self, stmts: list[Stmt]) -> list[str]:
+        """Allowlist: every statement before a guard must be provably unable to
+        change identity; anything not recognised is reported."""
         out: list[str] = []
+        idx = _index(self.project)
         for s in _walk_stmts(stmts):
             if s.kind == "yield":
                 out.append(self.at(s.line, "yield runs the action or caller code"))
             t = s.target
             if s.kind in ("assign", "opassign") and t is not None:
-                if t.kind == "ivar" and isinstance(t.value, str) and (
-                        t.value.startswith("@current_") or t.value in IDENTITY_IVARS):
-                    out.append(self.at(s.line, f"assignment to identity variable {t.value}"))
-                elif t.kind == "call" and t.name in ("[]", "[]=") and t.receiver is not None \
-                        and t.receiver.kind == "call" and t.receiver.name == "session" and t.receiver.receiver is None:
-                    k = t.args[0] if t.args else None
-                    lit = k.value if k is not None and k.kind in ("sym", "str") else None
-                    if lit is None or lit in SESSION_USER_KEYS:
-                        out.append(self.at(s.line, "assignment to a session identity key"))
-                elif t.kind == "call" and _selfish(t):
-                    out.append(self.at(s.line, f"setter call {t.name}= (may change identity)"))
+                ts = t.args if t.kind == "array" else [t]
+                for t in ts:
+                    if t is None or t.kind == "lvar":
+                        continue
+                    if t.kind == "ivar":
+                        v = str(t.value)
+                        if v.startswith("@current_") or v in IDENTITY_IVARS or v in idx.identity_ivars:
+                            out.append(self.at(s.line, f"assignment to identity variable {v}"))
+                    elif t.kind == "call" and t.name == "[]" and t.receiver is not None \
+                            and not self._session_ish(t.receiver) and t.receiver.kind != "self" \
+                            and not (t.receiver.kind == "call" and t.receiver.name == "session"):
+                        pass  # h[:k] = v on an ordinary object
+                    else:
+                        out.append(self.at(s.line, "assignment through a setter / session / unknown target"))
             for e in _stmt_exprs(s):
                 if e.kind == "other" and e.value in ("super", "yield"):
                     out.append(self.at(e.line, f"{e.value} (runs the action / unknown code)"))
-                    continue
-                if e.kind != "call":
-                    continue
-                n = e.name
-                if n == "yield" or (n == "call" and e.receiver is not None) or n in IDENTITY_SETTERS:
-                    out.append(self.at(e.line, f"{n} (runs the action / sets identity)"))
-                    continue
-                if _selfish(e):
-                    kind, what, _ = self.effect(e)
-                    if kind == "unknown":
-                        out.append(self.at(e.line, what))
-                    elif kind != "deny":
-                        for c in self._targets(e):
-                            out.extend(self.callee_taint(c))
+                elif e.kind == "call":
+                    why = self._unsafe_call(e)
+                    if why:
+                        out.append(self.at(e.line, why))
         return out
+
+    def _identity_ok(self, m: MethodIR, depth: int) -> bool:
+        """Every return value of an identity method is a recognised lookup."""
+        if depth > 3:
+            return False
+        exprs, assigns = _return_exprs(m)
+        idx = _index(self.project)
+
+        def ok(e: Expr | None, owner: MethodIR, loc: dict, seen: frozenset) -> bool:
+            if e is None:
+                return True
+            k = e.kind
+            if k in ("nil", "false"):
+                return True
+            if k in ("ivar", "lvar"):
+                v = str(e.value)
+                if v in seen:
+                    return True
+                if k == "lvar":
+                    rs = loc.get(v)
+                    return bool(rs) and all(ok(r, owner, loc, seen | {v}) for r in rs)
+                allr = idx.ivar_assigns.get(v, [])
+                if not allr:
+                    return False
+                return all(ok(r, om, _return_exprs(om)[1], seen | {v}) for r, om in allr)
+            if k == "other" and e.value == "conditional" and len(e.args) == 3:
+                return ok(e.args[1], owner, loc, seen) and ok(e.args[2], owner, loc, seen)
+            if k != "call" or e.safe_nav:
+                return False
+            n = e.name
+            if _is_store_read(e):
+                return True
+            if n in _OR and e.receiver is not None:
+                return ok(e.receiver, owner, loc, seen) and all(ok(a, owner, loc, seen) for a in e.args)
+            if n in _AND and e.receiver is not None:
+                return all(ok(a, owner, loc, seen) for a in e.args)
+            if n in _LOOKUP_METHODS and e.receiver is not None and e.receiver.kind == "const":
+                return True
+            if n == "first" and e.receiver is not None and e.receiver.kind == "call" \
+                    and e.receiver.name == "where" and e.receiver.receiver is not None \
+                    and e.receiver.receiver.kind == "const":
+                return True
+            if n in _BOOL_WRAPPERS and e.receiver is not None and not e.args:
+                return ok(e.receiver, owner, loc, seen)
+            if e.receiver is None and (USER_VALUE_RE.match(n) or SIGNED_IN_PRED_RE.match(n)) and not e.args:
+                defs = [c for c in [self.project.find_method(self.cls, n) if self.cls else None] if c is not None]
+                if not defs and self.cls is None:
+                    defs = idx.defs.get(n, [])
+                return all(self._identity_ok(c, depth + 1) for c in defs)
+            return False
+
+        return all(ok(e, m, assigns, frozenset()) for e in exprs)
 
     def _guard_unsafe(self, cond: Expr | None, line: int) -> str | None:
         if self.dirty:
@@ -500,7 +590,7 @@ class _Run:
             defs = [c for c in [self.project.find_method(self.cls, e.name) if self.cls else None] if c is not None]
             if not defs and self.cls is None:
                 defs = idx.defs.get(e.name, [])
-            if any(_returns_default(c) for c in defs):
+            if not all(self._identity_ok(c, 0) for c in defs):
                 return self.at(line, f"identity method {e.name} may return a non-nil default")
         return None
 
