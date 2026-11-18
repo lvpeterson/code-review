@@ -202,9 +202,17 @@ def test_deny_only_under_method_test_is_unknown(tmp_path):
 
 def test_auth_variable_and_header_conditions_are_protected(tmp_path):
     rs, _ = _scan(tmp_path,
-        "@app.before_request\ndef gate():\n    token = request.headers.get('Authorization')\n    if not token:\n        abort(401)\n"
+        "@app.before_request\ndef gate():\n    token = request.headers.get('Authorization')\n    if not token or not verify_token(token):\n        abort(401)\n"
         "@app.route('/d')\ndef d(): pass\n")
     assert rs["/d"].meta["auth_state"] == "protected"
+
+
+def test_header_presence_only_hook_is_unknown(tmp_path):
+    for cond in ("not request.headers.get('X-Token')", "not request.authorization", "'Authorization' not in request.headers"):
+        rs, fs = _scan(tmp_path,
+            "@app.before_request\ndef gate():\n    if " + cond + ":\n        abort(401)\n"
+            "@app.route('/d')\ndef d(): pass\n")
+        _unknown_review(rs, fs, "/d")
 
 
 def _two_files(tmp_path, app_extra):
@@ -274,7 +282,7 @@ def test_client_controlled_early_exit_is_unknown(tmp_path):
 
 
 def test_server_side_early_exits_stay_protected(tmp_path):
-    for cond in ("g.user", "current_user.is_authenticated", "session.get('user_id')", "request.authorization"):
+    for cond in ("g.user", "current_user.is_authenticated", "session.get('user_id')"):
         rs, _ = _early_exit(tmp_path, cond)
         assert rs["/d"].meta["auth_state"] == "protected", cond
 
@@ -299,3 +307,19 @@ def test_deny_inside_contextlib_suppress_is_unknown(tmp_path):
         "import contextlib\n@app.before_request\ndef gate():\n    with contextlib.suppress(Exception):\n        if not g.user:\n            abort(401)\n"
         "@app.route(\"/d\")\ndef d(): pass\n")
     _unknown_review(rs, fs, "/d")
+
+
+def test_resolved_decorator_swallowed_or_env_gated_is_unknown(tmp_path):
+    bodies = (
+        "        try:\n            if not g.user:\n                abort(401)\n        except Exception:\n            pass\n",
+        "        with contextlib.suppress(Exception):\n            if not g.user:\n                abort(401)\n",
+        "        if os.getenv('AUTH') and not g.user:\n            abort(401)\n",
+        "        if app.config.get('AUTH') and not g.user:\n            abort(401)\n",
+        "        if request.method == 'POST' and not g.user:\n            abort(401)\n",
+    )
+    for body in bodies:
+        rs, fs = _scan(tmp_path,
+            "import os\nimport contextlib\n"
+            "def guard(f):\n    def w(*a, **k):\n" + body + "        return f(*a, **k)\n    return w\n"
+            "@app.route('/d')\n@guard\ndef d(): pass\n")
+        _unknown_review(rs, fs, "/d")

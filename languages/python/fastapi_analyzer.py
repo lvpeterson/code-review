@@ -47,13 +47,9 @@ KNOWN_AUTH_INDICATORS = {
     "get_current_user",
     "require_auth",
     "verify_token",
-    "oauth2_scheme",
     "get_current_active_user",
     "get_current_active_superuser",
     "current_active_user",
-    "HTTPBearer",
-    "APIKeyHeader",
-    "OAuth2PasswordBearer",
     "requires",
 }
 
@@ -201,14 +197,12 @@ def _scheme_verdict(project, module: str, call: ast.Call) -> Optional[str]:
         return None
     if d.rpartition(".")[2] not in _SCHEMES:
         return None
-    if not project.qualify(module, d).startswith(("fastapi.", "starlette.")):
-        return None
     flag = _kw_node(call, "auto_error")
-    if flag is None:
-        return "protects"
     if isinstance(flag, ast.Constant) and flag.value is False:
         return "not_guard"  # the scheme returns None instead of denying
-    return "unknown" if not (isinstance(flag, ast.Constant) and flag.value is True) else "protects"
+    # A scheme only extracts a credential; it never verifies it. Protection comes from a
+    # project dependency that consumes the scheme and itself denies.
+    return "unknown"
 
 
 def _named_guard(project, module: str, dotted: str, depth: int, seen: frozenset) -> pyauth.Guard:
@@ -230,9 +224,9 @@ def _named_guard(project, module: str, dotted: str, depth: int, seen: frozenset)
             strength = pyauth.deny_strength(project, init)
             strict = pyauth._is_strict_auth_name(sym.qualname.rpartition(".")[2])
             if strength == "strong" or (strength == "weak" and strict):
-                return pyauth.Guard(dotted, "protects", sym)
+                return pyguards.gate(project, pyauth.Guard(dotted, "protects", sym), _PROFILE)
             return pyauth.Guard(dotted, "never" if strict else "not_guard", sym)
-    g = pyauth.classify_guard(project, module, dotted, KNOWN_AUTH_INDICATORS)
+    g = pyguards.gate(project, pyauth.classify_guard(project, module, dotted, KNOWN_AUTH_INDICATORS), _PROFILE)
     if sym is not None and sym.kind in ("function", "method") and depth > 0 and g.verdict != "protects":
         # A dependency that itself depends on a protecting dependency is protected through it.
         subs = []
@@ -242,7 +236,7 @@ def _named_guard(project, module: str, dotted: str, depth: int, seen: frozenset)
                 subs.append(sub)
         if any(s.verdict == "protects" for s in subs):
             return pyauth.Guard(dotted, "protects", sym)
-        if any(s.verdict == "unknown" for s in subs):
+        if g.verdict != "never" and any(s.verdict == "unknown" for s in subs):
             return pyauth.Guard(dotted, "unknown", sym)
     return g
 
@@ -711,8 +705,32 @@ def _stacked_guards(project, module: str, decorators: list, skip_ids: set) -> tu
         if d.name in pyauth.PUBLIC_MARKERS:
             public = True
             continue
-        guards.append(pyauth.classify_guard(project, module, d.dotted, KNOWN_AUTH_INDICATORS))
+        guards.append(pyguards.gate(
+            project, pyauth.classify_guard(project, module, d.dotted, KNOWN_AUTH_INDICATORS), _PROFILE))
     return guards, public
+
+
+_ROUTE_NAMES = _HTTP_METHODS | {"api_route", "websocket"}
+
+
+def _route_deco(project, module: str, d) -> Optional[tuple]:
+    """(owner dotted, route kind, module the owner name lives in) for a route decorator.
+    A bare name counts when it is bound at module level to `<obj>.<http-method>`
+    (`get = app.get`)."""
+    if not (d.args or "path" in d.kwargs):
+        return None
+    if "." in d.dotted:
+        if d.name in _ROUTE_NAMES:
+            return d.dotted.rpartition(".")[0], d.name, module
+        return None
+    sym = project.resolve(module, d.dotted)
+    if sym is None or sym.kind != "assign" or "." in sym.qualname:
+        return None
+    value = getattr(sym.node, "value", None)
+    owner = dotted_name(value.value) if isinstance(value, ast.Attribute) else None
+    if owner and value.attr in _ROUTE_NAMES:
+        return owner, value.attr, sym.module
+    return None
 
 
 def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
@@ -735,27 +753,23 @@ def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 decorators = parse_decorators(node)
-                route_decos = [
-                    d for d in decorators
-                    if "." in d.dotted and (d.args or "path" in d.kwargs)
-                    and (d.name in _HTTP_METHODS or d.name in ("api_route", "websocket"))
-                ]
-                skip_ids = {id(d.node) for d in route_decos}
-                for deco in route_decos:
-                    owner_dotted = deco.dotted.rpartition(".")[0]
+                route_decos = [(d, info) for d in decorators
+                               for info in [_route_deco(project, mod.name, d)] if info is not None]
+                skip_ids = {id(d.node) for d, _ in route_decos}
+                for deco, (owner_dotted, kind, owner_mod) in route_decos:
                     if skip(owner_dotted):
                         continue
-                    owner = _key(project, mod.name, owner_dotted)
+                    owner = _key(project, owner_mod, owner_dotted)
                     pos = next(j for j, d in enumerate(decorators) if d is deco)
-                    ws = deco.name == "websocket"
+                    ws = kind == "websocket"
                     if ws:
                         methods = ["WS"]
-                    elif deco.name == "api_route":
+                    elif kind == "api_route":
                         given = deco.kwargs.get("methods")
                         listed = [m.upper() for m in given if isinstance(m, str)] if isinstance(given, (list, tuple)) else []
                         methods = listed or ["GET"]
                     else:
-                        methods = [deco.name.upper()]
+                        methods = [kind.upper()]
                     sub = deco.args[0] if deco.args else deco.kwargs.get("path")
                     sub = sub if isinstance(sub, str) else None
                     guards = [_dep_guard(project, m, c) for _n, m, c in _param_deps(project, mod.name, node)]
@@ -803,7 +817,7 @@ def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
                         stacked, public = _stacked_guards(
                             project, sym.module, parse_decorators(sym.node),
                             {id(d.node) for d in parse_decorators(sym.node)
-                             if "." in d.dotted and d.name in (_HTTP_METHODS | {"api_route", "websocket"})})
+                             if _route_deco(project, sym.module, d) is not None})
                         guards += stacked
                 if api:
                     guards += _deps_expr_guards(project, mod.name, _kw_node(node, "dependencies"))

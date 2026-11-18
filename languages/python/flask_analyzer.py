@@ -20,6 +20,7 @@ from core.models import Finding, Route, ScanResult
 from core.paths import join_path_segments
 from checks.py import auth as pyauth
 from checks.py import guards
+from checks.py import guards as guards_mod
 from checks.py.callgraph import class_bases, find_method
 from checks.py.owner import append_project_level
 from checks.py.project import Symbol, get_project
@@ -326,7 +327,7 @@ def _classify(project, module: str, dotted_names: list) -> tuple:
         if d.rpartition(".")[2] in _PUBLIC_LEAVES:
             public = True
             continue
-        guards.append(pyauth.classify_guard(project, module, d, KNOWN_AUTH_INDICATORS))
+        guards.append(guards_mod.gate(project, pyauth.classify_guard(project, module, d, KNOWN_AUTH_INDICATORS), _PROFILE))
     return guards, public
 
 
@@ -518,7 +519,7 @@ def _server_leaf(project, module: str, n: ast.AST, svars: set) -> bool:
             return len(parts) > 1 and (parts[1] in _G_ATTRS or "auth" in parts[1].lower() or "login" in parts[1].lower())
         if parts[0] == "current_user":
             return len(parts) == 1 or parts[1] in _CU_POSITIVE
-        return parts[0] == "request" and len(parts) > 1 and parts[1] == "authorization"
+        return False  # request.authorization is a client-supplied header: presence is not auth
     return False
 
 

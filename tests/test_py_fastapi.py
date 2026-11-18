@@ -52,8 +52,10 @@ def test_middleware_gate(tmp_path):
         "from starlette.responses import JSONResponse\n"
         "class Gate(BaseHTTPMiddleware):\n    async def dispatch(self, request, call_next):\n"
         "        if request.url.path.startswith('/public'):\n            return await call_next(request)\n"
-        "        if 'authorization' not in request.headers:\n            return JSONResponse({}, status_code=401)\n"
+        "        token = request.headers.get('authorization')\n"
+        "        if not token or not verify_token(token):\n            return JSONResponse({}, status_code=401)\n"
         "        return await call_next(request)\n"
+        "def verify_token(t):\n    if t != 'secret':\n        raise HTTPException(status_code=401)\n    return t\n"
         "app = FastAPI()\napp.add_middleware(Gate)\n"
         "@app.get('/public/x')\ndef px(): pass\n@app.get('/private')\ndef pv(): pass\n")
     assert rs[("/private", "GET")].meta["auth_state"] == "protected"
@@ -63,10 +65,14 @@ def test_middleware_gate(tmp_path):
 # -- soundness of global middleware: anything not provably sound is unknown --------
 
 MW_HEAD = ("from starlette.middleware.base import BaseHTTPMiddleware\n"
-           "from starlette.responses import JSONResponse\nimport os\nimport contextlib\n")
+           "from starlette.responses import JSONResponse\nimport os\nimport contextlib\n"
+           "def verify_token(t):\n    return t == 'x'\n")
 GATE_CLS = "class Gate(BaseHTTPMiddleware):\n    async def dispatch(self, request, call_next):\n"
-DENY = ("        if 'authorization' not in request.headers:\n"
+DENY = ("        token = request.headers.get('authorization')\n"
+        "        if not token or not verify_token(token):\n"
         "            return JSONResponse({}, status_code=401)\n")
+PRESENCE = ("        if 'authorization' not in request.headers:\n"
+            "            return JSONResponse({}, status_code=401)\n")
 PROCEED = "        return await call_next(request)\n"
 
 
@@ -232,17 +238,83 @@ def test_annotated_alias_class_and_sub_dependencies(tmp_path):
                       "/loose": "unprotected", "/nodeps": "unprotected"}
 
 
-def test_security_schemes_and_unresolved_dependencies(tmp_path):
-    rs, fs = _scan(tmp_path, "from fastapi.security import HTTPBearer, OAuth2PasswordBearer\n"
+def test_security_schemes_alone_are_unknown(tmp_path):
+    rs, fs = _scan(tmp_path, "from fastapi.security import HTTPBearer, OAuth2PasswordBearer, APIKeyHeader\n"
         "scheme = OAuth2PasswordBearer(tokenUrl='t')\n"
         "app = FastAPI()\n"
         "@app.get('/bearer')\ndef a(c=Depends(HTTPBearer())): pass\n"
         "@app.get('/oauth')\ndef b(t=Depends(scheme)): pass\n"
+        "@app.get('/apikey')\ndef k(t=Depends(APIKeyHeader(name='x'))): pass\n"
         "@app.get('/lenient')\ndef c(c=Depends(HTTPBearer(auto_error=False))): pass\n"
         "@app.get('/mystery')\ndef d(c=Depends(check_permissions)): pass\n")
     states = {p: r.meta["auth_state"] for (p, _), r in rs.items()}
-    assert states == {"/bearer": "protected", "/oauth": "protected", "/lenient": "unprotected", "/mystery": "unknown"}
-    assert any(f.check_id == "AUTH-001" and f.confidence == "REVIEW" and f.route.path == "/mystery" for f in fs)
+    assert states == {"/bearer": "unknown", "/oauth": "unknown", "/apikey": "unknown",
+                      "/lenient": "unprotected", "/mystery": "unknown"}
+    assert any(f.check_id == "AUTH-001" and f.confidence == "REVIEW" and f.route.path == "/bearer"
+               and "HTTPBearer" in f.description for f in fs)
+
+
+def test_dependency_consuming_scheme(tmp_path):
+    rs, fs = _scan(tmp_path, "import jwt\nfrom fastapi.security import OAuth2PasswordBearer\n"
+        "scheme = OAuth2PasswordBearer(tokenUrl='t')\n"
+        "def get_current_user(token: str = Depends(scheme)):\n    return token\n"
+        "def verified_user(token: str = Depends(scheme)):\n"
+        "    try:\n        payload = jwt.decode(token, 'k', algorithms=['HS256'])\n"
+        "    except Exception:\n        raise HTTPException(status_code=401)\n"
+        "    user = db.get(payload['sub'])\n    if not user:\n        raise HTTPException(status_code=401)\n    return user\n"
+        "app = FastAPI()\n"
+        "@app.get('/passthrough')\ndef a(u=Depends(get_current_user)): pass\n"
+        "@app.get('/verified')\ndef b(u=Depends(verified_user)): pass\n")
+    assert rs[("/passthrough", "GET")].meta["auth_state"] == "unprotected"
+    assert rs[("/verified", "GET")].meta["auth_state"] == "protected"
+    assert any(f.check_id == "PY-AUTHZ-004" for f in fs)
+
+
+def _dep_state(tmp_path, dep_src, deco="@app.get('/p')\n"):
+    rs, _ = _scan(tmp_path, dep_src + "app = FastAPI()\n" + deco + "def p(u=Depends(guard)): pass\n")
+    return next(iter(rs.values())).meta["auth_state"]
+
+
+def test_swallowed_or_conditional_dependency_denies_are_unknown(tmp_path):
+    swallowed = [
+        "def guard(token: str = ''):\n    try:\n        if not token:\n            raise HTTPException(status_code=401)\n"
+        "    except HTTPException:\n        pass\n",
+        "def guard(token: str = ''):\n    try:\n        if not token:\n            raise HTTPException(status_code=401)\n"
+        "    except Exception:\n        return None\n",
+        "def check(token):\n    if not token:\n        raise HTTPException(status_code=401)\n"
+        "def guard(token: str = ''):\n    try:\n        check(token)\n    except Exception:\n        pass\n",
+        "def guard(token: str = ''):\n    with contextlib.suppress(Exception):\n        if not token:\n"
+        "            raise HTTPException(status_code=401)\n",
+        "def guard(token: str = ''):\n    if os.getenv('AUTH') and not token:\n        raise HTTPException(status_code=401)\n",
+        "def guard(token: str = ''):\n    if settings.AUTH_ON and not token:\n        raise HTTPException(status_code=401)\n",
+    ]
+    for src in swallowed:
+        assert _dep_state(tmp_path, "import os\nimport contextlib\n" + src) == "unknown", src
+    # a GET route behind a deny that only fires for POST is not protected
+    src = ("def guard(request: Request, token: str = ''):\n    if request.method == 'POST' and not token:\n"
+           "        raise HTTPException(status_code=401)\n")
+    assert _dep_state(tmp_path, src, "@app.api_route('/p', methods=['GET'])\n") == "unknown"
+
+
+def test_canonical_dependency_stays_protected(tmp_path):
+    src = ("import jwt\ndef guard(token: str = ''):\n    try:\n        payload = jwt.decode(token, 'k', algorithms=['HS256'])\n"
+           "    except jwt.PyJWTError:\n        raise HTTPException(status_code=401)\n"
+           "    user = db.get(payload['sub'])\n    if not user:\n        raise HTTPException(status_code=401)\n    return user\n")
+    assert _dep_state(tmp_path, src) == "protected"
+
+
+def test_presence_only_middleware_is_unknown(tmp_path):
+    _unknown(tmp_path, _mw(PRESENCE + PROCEED))
+    _unknown(tmp_path, _mw("        if not request.headers.get('x-token'):\n"
+                           "            return JSONResponse({}, status_code=401)\n" + PROCEED))
+
+
+def test_bare_alias_of_route_decorator(tmp_path):
+    rs, _ = _scan(tmp_path, "app = FastAPI()\nget = app.get\n@get('/z')\ndef z(): pass\n"
+                  "flask_like = 1\n")
+    assert ("/z", "GET") in rs
+    rs, _ = _scan(tmp_path, "from unittest.mock import patch\napp = FastAPI()\npost = patch\n@post('/z')\ndef z(): pass\n")
+    assert ("/z", "POST") not in rs
 
 
 def test_api_route_methods_and_surface(tmp_path):

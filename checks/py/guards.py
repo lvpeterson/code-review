@@ -298,16 +298,8 @@ def _suppresses(project, module: str, w: ast.AST) -> bool:
     return False
 
 
-def hook_sound(project, module: str, sym: Symbol, positive_exits: set, prof: Profile) -> bool:
-    """Existence of a deny is not enough: a guard protects only when every non-denying early
-    exit sits under a literal exemption (or a positive server-side auth test) and every deny is
-    unconditional or conditioned on auth state (never on the method, a config flag, the client
-    address, ...), and is not swallowed by a broad except or `contextlib.suppress`."""
-    fn = sym.node
-    auth_vars = _auth_vars(project, module, fn, prof)
-    svars = _server_vars(project, module, fn, prof)
-    tail = fn.body[-1] if getattr(fn, "body", None) else None
-
+def _tools(project, sym: Symbol, prof: Profile):
+    """(denyish(node, in_handler), swallows(handler)) closures for the body of `sym`."""
     def call_denies(call: ast.Call) -> bool:
         if pyauth._call_strength(project, sym, call) is not None:
             return True
@@ -325,6 +317,21 @@ def hook_sound(project, module: str, sym: Symbol, positive_exits: set, prof: Pro
         types = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
         broad = any(t is None or (dotted_name(t) or "").rpartition(".")[2] in prof.broad_exc for t in types)
         return broad and not any(isinstance(x, ast.Raise) or denyish(x, True) for st in h.body for x in ast.walk(st))
+
+    return denyish, swallows
+
+
+def hook_sound(project, module: str, sym: Symbol, positive_exits: set, prof: Profile) -> bool:
+    """Existence of a deny is not enough: a guard protects only when every non-denying early
+    exit sits under a literal exemption (or a positive server-side auth test) and every deny is
+    unconditional or conditioned on auth state (never on the method, a config flag, the client
+    address, ...), and is not swallowed by a broad except or `contextlib.suppress`."""
+    fn = sym.node
+    auth_vars = _auth_vars(project, module, fn, prof)
+    svars = _server_vars(project, module, fn, prof)
+    tail = fn.body[-1] if getattr(fn, "body", None) else None
+
+    denyish, swallows = _tools(project, sym, prof)
 
     def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool, exit_ok: bool = False) -> bool:
         if denyish(n, in_handler):
@@ -371,7 +378,7 @@ def scan_exempt(project, module: str, sym: Symbol, prof: Profile) -> Exempt:
                 consumed.add(id(attr))
             if terms and not terms[0][1]:
                 positive_exits.update(id(r) for st in node.body for r in ast.walk(st) if isinstance(r, ast.Return))
-    if not hook_sound(project, module, sym, positive_exits, prof):
+    if not hook_sound(project, module, sym, positive_exits, prof) or not real_auth(project, module, sym, prof):
         ex.unresolved = True
     if any(id(n) not in consumed for n in prof.scope_nodes(sym.node)):
         ex.unresolved = True
@@ -473,3 +480,120 @@ def prefix_match(route_path: str, prefix: str) -> str:
     if m and prefix.startswith(static):
         return "maybe"
     return "no"
+
+
+# -- soundness of resolved guards (route decorators, FastAPI dependencies) -----
+
+_NONAUTH_PREFIXES = ("os.environ", "os.getenv", "app.config", "current_app.config", "app.debug",
+                     "request.method", "request.url.path", "request.path", "settings", "config")
+_NONAUTH_NAMES = frozenset({"settings", "config", "DEBUG", "environ", "getenv"})
+
+
+def _reads_nonauth(project, module: str, expr: ast.AST) -> bool:
+    for n in ast.walk(expr):
+        if isinstance(n, ast.Name) and n.id in _NONAUTH_NAMES:
+            return True
+        if isinstance(n, (ast.Name, ast.Attribute)):
+            d = dotted_name(n)
+            if d and any(d == p or d.startswith(p + ".") for p in _NONAUTH_PREFIXES):
+                return True
+            if d and project.qualify(module, d).startswith(("os.environ", "os.getenv", "django.conf.settings")):
+                return True
+    return False
+
+
+def _nonauth_test(project, module: str, test: ast.AST, prof: Profile) -> bool:
+    """True when a deny condition depends on non-auth state (env, config, method, path)."""
+    if isinstance(test, ast.BoolOp):
+        return any(_nonauth_test(project, module, v, prof) for v in test.values)
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return _nonauth_test(project, module, test.operand, prof)
+    if _term(project, module, test, prof) is not None:
+        return False
+    return _reads_nonauth(project, module, test)
+
+
+_ENTRY = pyauth._CLASS_ENTRY_METHODS | frozenset({"__init__"})
+
+
+def guard_sound(project, sym: Symbol, prof: Profile, depth: int = 2, _seen: Optional[set] = None) -> bool:
+    """A resolved guard that visibly denies is only trusted when no deny can be swallowed
+    (broad except that neither re-raises nor denies, `contextlib.suppress`) and no deny sits
+    under a condition on non-auth state (env, config, request method/path). Conditions on the
+    guard's own parameters and locals derived from them are fine."""
+    seen = _seen if _seen is not None else set()
+    if sym in seen or sym.kind == "assign":
+        return True
+    seen.add(sym)
+    if sym.kind == "class":
+        from checks.py.callgraph import find_method
+        return all(guard_sound(project, m, prof, depth, seen)
+                   for m in (find_method(project, sym, n) for n in sorted(_ENTRY)) if m is not None)
+    fn = sym.node
+    denyish, swallows = _tools(project, sym, prof)
+    module = sym.module
+
+    def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool) -> bool:
+        if denyish(n, in_handler):
+            if bad or any(_nonauth_test(project, module, c.test, prof) for c in conds):
+                return False
+        if isinstance(n, ast.If):
+            return (visit(n.test, conds, bad, in_handler)
+                    and all(visit(c, conds + [n], bad, in_handler) for c in n.body)
+                    and all(visit(c, conds + [n], bad, in_handler) for c in n.orelse))
+        if isinstance(n, ast.Try):
+            swallow = any(swallows(h) for h in n.handlers)
+            return (all(visit(c, conds, bad or swallow, in_handler) for c in n.body)
+                    and all(visit(c, conds, bad, in_handler) for c in [*n.handlers, *n.orelse, *n.finalbody]))
+        if isinstance(n, (ast.With, ast.AsyncWith)) and _suppresses(project, module, n):
+            return (all(visit(i, conds, bad, in_handler) for i in n.items)
+                    and all(visit(c, conds, True, in_handler) for c in n.body))
+        if isinstance(n, ast.BoolOp):
+            return all(visit(v, conds + [SimpleNamespace(test=w) for w in n.values[:i]], bad, in_handler)
+                       for i, v in enumerate(n.values))
+        if isinstance(n, ast.IfExp):
+            return (visit(n.test, conds, bad, in_handler)
+                    and visit(n.body, conds + [SimpleNamespace(test=n.test)], bad, in_handler)
+                    and visit(n.orelse, conds + [SimpleNamespace(test=n.test)], bad, in_handler))
+        nh = in_handler or isinstance(n, ast.ExceptHandler)
+        return all(visit(c, conds, bad, nh) for c in ast.iter_child_nodes(n))
+
+    if not all(visit(st, [], False, False) for st in getattr(fn, "body", [])):
+        return False
+    if depth > 0:
+        for callee in callees(project, sym):
+            if (callee.kind in ("function", "method") and pyauth.deny_strength(project, callee, 2) == "strong"
+                    and not guard_sound(project, callee, prof, depth - 1, seen)):
+                return False
+    return True
+
+
+def gate(project, guard, prof: Profile):
+    """Downgrade a resolved "protects" guard to "unknown" unless its body is sound."""
+    sym = guard.symbol
+    if guard.verdict == "protects" and sym is not None and not guard_sound(project, sym, prof):
+        return pyauth.Guard(guard.name, "unknown", sym)
+    return guard
+
+
+def real_auth(project, module: str, sym: Symbol, prof: Profile, depth: int = 2, _seen: Optional[set] = None) -> bool:
+    """A hook/middleware must verify something: a verifier call (`verify_token`, `jwt.decode`,
+    ...) or a read of server-side auth state, here or in a resolved callee. Header/cookie
+    presence alone is not authentication."""
+    seen = _seen if _seen is not None else set()
+    if sym in seen:
+        return False
+    seen.add(sym)
+    fn = sym.node
+    svars = _server_vars(project, module, fn, prof)
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Call) and verifier_call(project, module, n, prof):
+            return True
+        if prof.server_leaf(project, module, n, svars):
+            return True
+    if depth > 0:
+        for callee in callees(project, sym):
+            if (callee.kind in ("function", "method")
+                    and real_auth(project, callee.module, callee, prof, depth - 1, seen)):
+                return True
+    return False
