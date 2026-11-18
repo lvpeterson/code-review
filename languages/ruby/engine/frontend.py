@@ -332,7 +332,11 @@ class _Lowerer:
             e = self.expr(k)
             if e.kind == "str":
                 return str(e.value)
-        base = f"<expr:{_line(k)}>"
+        if k.type in ("constant", "scope_resolution"):
+            # `mount Sidekiq::Web => "/x"`: keep the constant (leading `::` stripped)
+            base = f"<const:{self.text(k).lstrip(':')}>"
+        else:
+            base = f"<expr:{_line(k)}>"
         name, i = base, 2
         while name in used:
             name, i = f"{base}#{i}", i + 1

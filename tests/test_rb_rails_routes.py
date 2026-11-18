@@ -200,7 +200,7 @@ def test_unmodelled_call_keeps_following_routes(tmp_path):
 
 
 def test_unknown_block_call_still_walks_block(tmp_path):
-    routes = draw(tmp_path, "authenticate :user do\n get 'x', to: 'x#y'\nend")
+    routes = draw(tmp_path, "custom_dsl :user do\n get 'x', to: 'x#y'\nend")
     assert [r.path for r in routes] == ["/x"]
     assert get_project(tmp_path).gaps
 

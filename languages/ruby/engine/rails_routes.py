@@ -27,6 +27,10 @@ from dataclasses import dataclass, field, replace
 from core.paths import join_path_segments
 from languages.ruby.engine.ir import Block, Expr, FileIR, Stmt
 from languages.ruby.engine.project import RubyProject
+from languages.ruby.engine.rails_actions import ResolvedAction, request_param_names, resolve_action  # noqa: F401  (re-export)
+
+__all__ = ["RailsRoute", "ResolvedAction", "Scope", "rails_routes", "request_param_names", "resolve_action",
+           "singularize", "pluralize"]
 
 _VERBS = {"get": "GET", "post": "POST", "put": "PUT", "patch": "PATCH", "delete": "DELETE"}
 _RESOURCES_ACTIONS = ("index", "create", "new", "edit", "show", "update", "destroy")
@@ -100,8 +104,8 @@ def _clean_path(p: str) -> str:
 
 
 def _push(ctx: dict, *, constraint=None, defaults=None) -> dict:
-    out = {"auth": list(ctx["auth"]), "constraints": list(ctx["constraints"]),
-           "defaults": dict(ctx["defaults"]), "mount": ctx["mount"]}
+    out = {**ctx, "auth": list(ctx["auth"]), "constraints": list(ctx["constraints"]),
+           "defaults": dict(ctx["defaults"])}
     if constraint is not None:
         out["constraints"].extend(constraint)
     if defaults:
@@ -136,6 +140,8 @@ class _Walker:
             "match": self.match_call,
             "draw": self.draw_call,
         }
+        from languages.ruby.engine import rails_devise_mounts  # late: it imports this module
+        rails_devise_mounts.register(self)
 
     # ---- value helpers ----
     def gap(self, file: str, line: int, what: str) -> None:
@@ -239,9 +245,11 @@ class _Walker:
         return "/".join(p for p in (*scope.module_parts, c) if p)
 
     def add(self, scope: Scope, verb: str, parts: tuple[str, ...], controller: str | None, action: str | None,
-            file: str, line: int, kind: str = "action") -> None:
+            file: str, line: int, kind: str = "action") -> RailsRoute:
         path = join_path_segments(*(_clean_path(p) for p in parts))
-        self.routes.append(RailsRoute(verb, path, controller, action, file, line, kind, _copy_ctx(scope.ctx)))
+        route = RailsRoute(verb, path, controller, action, file, line, kind, _copy_ctx(scope.ctx))
+        self.routes.append(route)
+        return route
 
     # ---- statement walking ----
     def walk(self, stmts: list[Stmt], scope: Scope, env: dict, file: str) -> None:
@@ -732,12 +740,18 @@ def rails_routes(project: RubyProject) -> list[RailsRoute]:
 
     def in_config(rel: str) -> bool:
         return any(rel.startswith(pre + "config/") for pre in cfg_prefixes)
+    def in_engine(rel: str) -> bool:
+        return any(pre and rel.startswith(pre + "config/") for pre in cfg_prefixes)
     loaded: set[str] = set()
     for rel, fir in project.files.items():
         if in_config(rel):
             loaded |= _draw_targets(fir, rel)
-    for rel in sorted(project.files):
+    # The app's own files first, then engines': a mounted engine's routes.rb is
+    # drawn under its mount path and then skipped as a standalone file.
+    for rel in sorted(project.files, key=lambda r: (in_engine(r), r)):
         fir = project.files[rel]
+        if rel in walker.mounted:
+            continue
         is_routes = rel == "config/routes.rb" or rel.endswith("/config/routes.rb")
         if not is_routes and not in_config(rel):
             for d in _routes_calls(fir):

@@ -239,3 +239,9 @@ def test_compact_name_resolves_against_enclosing_namespace():
     assert "Admin::Admin::Users" not in n
     assert "Admin::Deep::Inner" in n
     assert "Outer::Admin::Other" in n
+
+
+def test_constant_hash_key_is_kept_in_the_key_name():
+    f = parse_source('mount Sidekiq::Web => "/s", as: "x"\nmount ::A::B => "/b"\n', "a.rb")
+    assert list(f.top[0].expr.kwargs) == ["<const:Sidekiq::Web>", "as"]
+    assert list(f.top[1].expr.kwargs) == ["<const:A::B>"]
