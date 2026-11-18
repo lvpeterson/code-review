@@ -16,9 +16,9 @@ from __future__ import annotations
 import ast
 from typing import Optional
 
-from checks import auth as auth_checks
 from checks import config as config_checks
 from checks import idor as idor_checks
+from checks.py import auth as pyauth
 from checks.py.callgraph import class_bases, find_method
 from checks.py.project import PyProject, Symbol, get_project
 from checks.py.surface import return_kind
@@ -28,6 +28,7 @@ from core.fsutil import iter_files, read_text_safe
 from core.models import Finding, Route, ScanResult
 from checks.py.owner import append_project_level
 from core.registry import register
+from languages.python import _django_auth as dj
 from languages.python._ast_utils import dotted_name, literal, parse_decorators, parse_source, source_range
 
 _URL_FUNCS = {"path", "re_path", "url"}
@@ -35,14 +36,7 @@ _HANDLERS = ("get", "post", "put", "patch", "delete", "head", "options")
 _FIVE = ["GET", "POST", "PUT", "PATCH", "DELETE"]
 _MAX_DEPTH = 24
 
-KNOWN_AUTH_INDICATORS = {
-    "login_required",
-    "permission_required",
-    "staff_member_required",
-    "LoginRequiredMixin",
-    "IsAuthenticated",
-    "permission_classes",
-}
+KNOWN_AUTH_INDICATORS = dj.KNOWN_AUTH_INDICATORS
 
 _GENERIC_METHODS = {
     "ListAPIView": ["GET"],
@@ -159,35 +153,6 @@ def _fully_known(project: PyProject, cls: Symbol, extra: set) -> bool:
     return True
 
 
-def _auth_tokens(project: PyProject, sym: Symbol) -> list[str]:
-    tokens: list[str] = []
-
-    def add(t: str) -> None:
-        if t not in tokens:
-            tokens.append(t)
-
-    if sym.kind == "class":
-        for c in [sym, *class_bases(project, sym)]:
-            node = c.node
-            for d in parse_decorators(node):
-                if d.name in KNOWN_AUTH_INDICATORS:
-                    add(d.name)
-            for b in node.bases:
-                n = _last(dotted_name(b) or "")
-                if n in KNOWN_AUTH_INDICATORS:
-                    add(n)
-            for st in node.body:
-                if (isinstance(st, ast.Assign)
-                        and any(isinstance(t, ast.Name) and t.id == "permission_classes" for t in st.targets)
-                        and isinstance(literal(st.value), (list, tuple))):
-                    add("permission_classes")
-    else:
-        for d in parse_decorators(sym.node):
-            if d.name in KNOWN_AUTH_INDICATORS:
-                add(d.name)
-    return tokens
-
-
 def _function_methods(project: PyProject, sym: Symbol):
     """(methods or None when unknown, api surface True when @api_view, methods seen).
     Only a bounding decorator bounds the methods; request.method comparisons are
@@ -298,6 +263,14 @@ def _var_exprs(mod, name: str) -> list[ast.AST]:
     return out
 
 
+def _wrapper(mod, f: ast.AST) -> tuple:
+    """(dotted name, factory call or None, module) of a urls.py wrapper: `login_required` or
+    `permission_required("x")` (the factory call)."""
+    factory = f if isinstance(f, ast.Call) else None
+    d = dotted_name(f.func if factory is not None else f)
+    return d or "<expression>", factory, mod.name
+
+
 class _Walker:
     def __init__(self, project: PyProject):
         self.project = project
@@ -306,6 +279,8 @@ class _Walker:
         self.unreached = False
         self._mstack: set = set()
         self._estack: set = set()
+        self._wstack: list = []  # decorator_include() wrappers in force: (dotted, factory, module)
+        self.infos: dict = {}
 
     # -- URLconf traversal --------------------------------------------
 
@@ -388,6 +363,16 @@ class _Walker:
             if view.args:
                 self.walk(mod, view.args[0], _cat(prefix, path))
             return
+        if (isinstance(view, ast.Call) and _last(dotted_name(view.func) or "") == "decorator_include"
+                and len(view.args) >= 2):
+            decos = view.args[0]
+            pushed = [_wrapper(mod, e) for e in (decos.elts if isinstance(decos, (ast.List, ast.Tuple)) else [decos])]
+            self._wstack.extend(pushed)
+            try:
+                self.walk(mod, view.args[1], _cat(prefix, path))
+            finally:
+                del self._wstack[len(self._wstack) - len(pushed):]
+            return
         self._emit_view(mod, call, _cat(prefix, path), view)
 
     # -- views --------------------------------------------------------
@@ -396,7 +381,7 @@ class _Walker:
         project = self.project
         target = view
         as_view: Optional[ast.Call] = None
-        tokens: list[str] = []
+        wrappers: list = list(self._wstack)
         for _ in range(4):
             if not isinstance(target, ast.Call):
                 break
@@ -404,11 +389,9 @@ class _Walker:
             if isinstance(f, ast.Attribute) and f.attr == "as_view":
                 as_view, target = target, f.value
                 break
-            wrapper = _last(dotted_name(f) or "")
-            if len(target.args) == 1 and wrapper:
-                # login_required(views.f), csrf_exempt(views.f), ...
-                if wrapper in KNOWN_AUTH_INDICATORS:
-                    tokens.append(wrapper)
+            if len(target.args) == 1:
+                # login_required(views.f), permission_required("x")(views.f), csrf_exempt(views.f), ...
+                wrappers.append(_wrapper(mod, f))
                 target = target.args[0]
             else:
                 break
@@ -430,21 +413,21 @@ class _Walker:
                 methods, surface, seen = _function_methods(project, sym)
             if surface is None:
                 surface = {"json": True, "html": False}.get(return_kind(project, sym))
-            for t in _auth_tokens(project, sym):
-                if t not in tokens:
-                    tokens.append(t)
         handler = _describe_view(view)
         func = dotted_name(call.func) or "path"
-        self._add(mod, call.lineno, path, handler, methods, surface, sym, tokens,
+        info = dj.RouteInfo(sym, sym if sym is not None and sym.kind == "class" else None, wrappers, as_view,
+                            module=mod.name)
+        self._add(mod, call.lineno, path, handler, methods, surface, sym, info,
                   f"{func}({path!r}, {handler})", seen)
 
     def _add(self, mod, line: int, path: str, handler: str, methods, surface,
-             sym: Optional[Symbol], tokens: list[str], snippet: str, seen: Optional[list[str]] = None,
+             sym: Optional[Symbol], info: "dj.RouteInfo", snippet: str, seen: Optional[list[str]] = None,
              kind: str = "view") -> None:
         meta: dict = {"view_kind": kind}
         unknown = not methods
         route = Route(path=path, methods=list(_FIVE) if unknown else list(methods), handler_name=handler,
-                      file=mod.pf.rel, line=line, auth_decorators=list(tokens), raw_snippet=snippet, meta=meta)
+                      file=mod.pf.rel, line=line, raw_snippet=snippet, meta=meta)
+        self.infos[id(route)] = info
         if unknown:
             meta["methods_unknown"] = True
             if seen:
@@ -506,7 +489,6 @@ class _Walker:
         project = self.project
         lookup = "pk"
         caps: set[str] = set()
-        tokens: list[str] = []
         if cls is not None:
             for attr in ("lookup_url_kwarg", "lookup_field"):
                 found, val = _class_attr(project, cls, attr)
@@ -516,7 +498,6 @@ class _Walker:
             for n in _ancestor_names(project, cls):
                 caps |= _VIEWSET_CAPS.get(n, set())
             caps |= {a for a in _ACTION_ROUTE if find_method(project, cls, a) is not None}
-            tokens = _auth_tokens(project, cls)
         head = f"{prefix}{reg}/" if reg else prefix
         list_path = f"{prefix}{reg}{sl}" if reg else prefix
         known = cls is not None and _fully_known(project, cls, set(_VIEWSET_CAPS))
@@ -526,7 +507,8 @@ class _Walker:
                 continue  # fully resolved and exposes nothing here
             if "?" in (prefix, reg):
                 path = "?"
-            self._add(rmod, line, path, vname, methods or None, True, cls, tokens,
+            self._add(rmod, line, path, vname, methods or None, True, cls,
+                      dj.RouteInfo(cls, cls, list(self._wstack)),
                       f"router.register({reg!r}, {vname})", kind=kind)
         if cls is None:
             return
@@ -545,11 +527,12 @@ class _Walker:
                     mid = f"<{lookup}>/" if d.kwargs.get("detail") else ""
                     path = "?" if "?" in (prefix, reg) else f"{head}{mid}{url_path}{sl}"
                     msym = project.symbols(c.module).get(f"{c.qualname}.{st.name}")
-                    atokens = list(tokens)
-                    if (isinstance(d.node, ast.Call) and any(k.arg == "permission_classes" for k in d.node.keywords)
-                            and "permission_classes" not in atokens):
-                        atokens.append("permission_classes")
-                    self._add(rmod, st.lineno, path, f"{vname}.{st.name}", methods, True, msym, atokens,
+                    perm = None
+                    if isinstance(d.node, ast.Call):
+                        kw = next((k.value for k in d.node.keywords if k.arg == "permission_classes"), None)
+                        perm = (kw, c.module) if kw is not None else None
+                    self._add(rmod, st.lineno, path, f"{vname}.{st.name}", methods, True, msym,
+                              dj.RouteInfo(msym, cls, list(self._wstack), None, perm),
                               f"@action {vname}.{st.name}", kind=f"action:{st.name}")
                     break
 
@@ -572,55 +555,6 @@ def _roots(project: PyProject, urlmods: list) -> list:
         probe.walk_module(m, "")
         included |= probe.reached - {m.name}
     return [m for m in urlmods if m.name not in included] or list(urlmods)
-
-
-def _permission_names(node: ast.AST) -> list[str]:
-    """Extract permission class names whether they're written as string
-    paths (`'rest_framework.permissions.IsAuthenticated'`, the usual style
-    in settings.py) or bare class references (`permissions.IsAuthenticated`).
-    """
-    if not isinstance(node, (ast.List, ast.Tuple)):
-        return []
-    names = []
-    for elt in node.elts:
-        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-            names.append(elt.value)
-        else:
-            name = dotted_name(elt)
-            if name:
-                names.append(name)
-    return names
-
-
-def _detect_drf_default_permissions(target_path) -> tuple[str, int, str] | None:
-    """DRF's REST_FRAMEWORK["DEFAULT_PERMISSION_CLASSES"] in settings.py
-    applies to every DRF view by default unless a view overrides it --
-    doesn't require any per-view decorator, so it's invisible to the
-    per-view auth-decorator scan above.
-    """
-    for py_file in iter_files(target_path, (".py",)):
-        if py_file.name != "settings.py":
-            continue
-        text = read_text_safe(py_file)
-        tree = parse_source(text, str(py_file))
-        if tree is None:
-            continue
-
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Assign):
-                continue
-            if not any(isinstance(t, ast.Name) and t.id == "REST_FRAMEWORK" for t in node.targets):
-                continue
-            if not isinstance(node.value, ast.Dict):
-                continue
-            for key_node, val_node in zip(node.value.keys, node.value.values):
-                if not (isinstance(key_node, ast.Constant) and key_node.value == "DEFAULT_PERMISSION_CLASSES"):
-                    continue
-                perms = _permission_names(val_node)
-                if perms and any("AllowAny" not in p for p in perms):
-                    relative_file = str(py_file.relative_to(target_path))
-                    return relative_file, node.lineno, f"REST_FRAMEWORK DEFAULT_PERMISSION_CLASSES={perms}"
-    return None
 
 
 def _detect_debug_mode(target_path) -> list[Finding]:
@@ -649,6 +583,11 @@ def _detect_debug_mode(target_path) -> list[Finding]:
 
 @register("python", "django")
 class DjangoAnalyzer(BaseFrameworkAnalyzer):
+    def __init__(self, target_path):
+        super().__init__(target_path)
+        self._infos: dict = {}
+        self._resolver: Optional[dj.Resolver] = None
+
     def find_routes(self) -> list[Route]:
         project = get_project(self.target_path)
         urlmods = [m for m in project.iter_modules() if m.pf.path.name == "urls.py"]
@@ -666,12 +605,31 @@ class DjangoAnalyzer(BaseFrameworkAnalyzer):
             if key not in seen:
                 seen.add(key)
                 routes.append(r)
+        self._infos = walker.infos
+        self._resolver = dj.Resolver(project)
         return routes
 
+    def _resolve_auth(self, routes: list[Route]) -> list:
+        """Decide and record the three-state auth result of every route; return all guards seen."""
+        resolver = self._resolver
+        if resolver is None:
+            resolver = self._resolver = dj.Resolver(get_project(self.target_path))
+        out: list = []
+        for route in routes:
+            res = resolver.resolve(route, self._infos.get(id(route)))
+            result = pyauth.decide(res.guards, resolver.globals_for(route, res))
+            pyauth.apply(route, result)
+            if res.public or res.permit_all:
+                route.explicit_access = "PermitAll"
+            out += result.guards
+        return out
+
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
+        guards = self._resolve_auth(routes)
         findings: list[Finding] = []
         findings += idor_checks.check_id_param_routes(routes)
-        findings += auth_checks.check_missing_auth_indicator(routes, KNOWN_AUTH_INDICATORS)
+        findings += pyauth.missing_auth_findings(routes)
+        findings += pyauth.never_denies_findings(guards, get_project(self.target_path))
         findings += _detect_debug_mode(self.target_path)
         # TODO: Django-specific checks -- e.g. missing @csrf_protect on
         # state-changing views, raw SQL via .raw()/extra() with unsanitized
@@ -680,8 +638,11 @@ class DjangoAnalyzer(BaseFrameworkAnalyzer):
 
     def analyze(self) -> ScanResult:
         result = super().analyze()
-        detected = _detect_drf_default_permissions(self.target_path)
-        if detected:
-            auth_checks.apply_global_auth_note(result, *detected)
+        for mw in (self._resolver.mws if self._resolver else []):
+            if mw.kind == "lrm" and mw.confident:
+                result.global_auth_source = (
+                    mw.file, mw.line, "LoginRequiredMiddleware, which requires login for every view "
+                    "not marked login_not_required")
+                break
         append_project_level(self, result)
         return result

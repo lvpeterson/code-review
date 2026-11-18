@@ -56,6 +56,7 @@ class Profile:
     proceed: Callable               # stmt -> a Return that lets the request continue
     verifier_prefixes: tuple = ()   # qualified-name prefixes of auth helpers
     plain_params: bool = False      # plain (non Depends) parameters are bound from the request
+    alias_leaf: Optional[Callable] = None  # value -> names bound to it alias the request's user object
     broad_exc: frozenset = BROAD_EXC
 
 
@@ -264,6 +265,9 @@ def _server_vars(project, module: str, fn: ast.AST, prof: Profile) -> set:
             if prof.server_leaf(project, module, value, names) or any(
                     isinstance(c, ast.Call) and verifier_call(project, module, c, prof) for c in ast.walk(value)):
                 names.update(t.id for t in targets if isinstance(t, ast.Name))
+            elif prof.alias_leaf is not None and prof.alias_leaf(value):
+                # `user = request.user`: attribute reads on `user` are auth state, `user` alone is not.
+                names.update("." + t.id for t in targets if isinstance(t, ast.Name))
     return names
 
 
@@ -486,7 +490,8 @@ def prefix_match(route_path: str, prefix: str) -> str:
 # -- soundness of resolved guards (route decorators, FastAPI dependencies) -----
 
 _NONAUTH_PREFIXES = ("os.environ", "os.getenv", "app.config", "current_app.config", "app.debug",
-                     "request.method", "request.url.path", "request.path", "settings", "config")
+                     "request.method", "request.url.path", "request.path", "request.path_info",
+                     "self.request.method", "self.request.path", "settings", "config")
 _NONAUTH_NAMES = frozenset({"settings", "config", "DEBUG", "environ", "getenv"})
 
 
@@ -516,7 +521,8 @@ _FRAMEWORK_NAMES = frozenset({"self", "cls", "request", "websocket", "response",
 _REQ_SOURCES = ("request.headers", "request.cookies", "request.query_params", "request.path_params",
                 "request.scope", "request.environ", "request.form", "request.json", "request.body",
                 "request.values", "request.args", "request.GET", "request.POST", "request.META",
-                "request.data", "request.authorization", "request.files", "request.stream")
+                "request.data", "request.authorization", "request.files", "request.stream",
+                "request.COOKIES", "request.FILES")
 _PLAIN_CALLS = frozenset({"str", "int", "bool", "len", "float", "isinstance", "lower", "upper", "strip",
                           "split", "startswith", "endswith", "encode", "decode", "replace", "removeprefix",
                           "removesuffix", "lstrip", "rstrip"})
@@ -629,11 +635,14 @@ def _request_params(fn: ast.AST) -> set:
     if args is None:
         return set()
     out = set()
-    for a in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
-        ann = {n.id for n in ast.walk(a.annotation) if isinstance(n, ast.Name)} if a.annotation else set()
-        ann |= {n.attr for n in ast.walk(a.annotation) if isinstance(n, ast.Attribute)} if a.annotation else set()
-        if a.arg in ("request", "websocket") or ann & {"Request", "WebSocket", "HTTPConnection"}:
-            out.add(a.arg)
+    # Nested defs count too: a decorator's inner `wrapper(request, ...)` receives the request.
+    defs = [n for n in ast.walk(fn) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
+    for d in defs:
+        for a in [*d.args.posonlyargs, *d.args.args, *d.args.kwonlyargs]:
+            ann = {n.id for n in ast.walk(a.annotation) if isinstance(n, ast.Name)} if a.annotation else set()
+            ann |= {n.attr for n in ast.walk(a.annotation) if isinstance(n, ast.Attribute)} if a.annotation else set()
+            if a.arg in ("request", "websocket") or ann & {"Request", "WebSocket", "HTTPConnection"}:
+                out.add(a.arg)
     return out
 
 
@@ -929,3 +938,151 @@ def real_auth(project, module: str, sym: Symbol, prof: Profile, depth: int = 2, 
                     and real_auth(project, callee.module, callee, prof, depth - 1, seen)):
                 return True
     return False
+
+
+# -- boolean predicates (DRF has_permission, test_func, user_passes_test callables) --------
+
+_BOOL_WRAPPERS = frozenset({"bool", "all", "any"})
+
+
+def _terminates(body: list) -> bool:
+    return bool(body) and isinstance(body[-1], (ast.Return, ast.Raise))
+
+
+def predicate_sound(project, module: str, node: ast.AST, prof: Profile, owner: Optional[Symbol] = None,
+                    user_params: Iterable = (), depth: int = 2, _seen: Optional[set] = None) -> bool:
+    """A function whose truthy result lets the request through (`has_permission`, `test_func`, a
+    `user_passes_test` callable) is trusted only when EVERY allowing path is gated by positive
+    server-side evidence: a `return True` (or any truthy return) must sit behind an earlier
+    auth-state deny, inside an auth-state `if`, or the returned expression itself must be positive
+    (auth state, a verifier, a lookup or comparison of a request value). An allowing exit under a
+    method, config or other non-auth condition, `A or <non-auth>`, an inverted test
+    (`is_anonymous`, `== False`) and presence-only checks of request values are not sound.
+    `user_params` name parameters that hold the user object itself (`lambda u: u.is_staff`)."""
+    seen = _seen if _seen is not None else set()
+    if id(node) in seen:
+        return False
+    seen.add(id(node))
+    body = [ast.Return(value=node.body)] if isinstance(node, ast.Lambda) else list(getattr(node, "body", []))
+    svars = set(_server_vars(project, module, node, prof)) | {"." + p for p in user_params}
+    reqv: set = set()
+    lookups: set = set()
+    if owner is not None:
+        reqv = _req_vars(node, _bound_params(project, module, node, prof.plain_params) | _request_params(node))
+        lookups = _lookup_vars(project, owner, reqv)
+
+    def user_obj(n: ast.AST) -> bool:
+        if prof.alias_leaf is not None and prof.alias_leaf(n):
+            return True
+        return isinstance(n, ast.Name) and "." + n.id in svars
+
+    def evid(e: ast.AST) -> bool:
+        for n in ast.walk(e):
+            if prof.server_leaf(project, module, n, svars):
+                return True
+            if isinstance(n, ast.Call) and verifier_call(project, module, n, prof):
+                return True
+        return owner is not None and _test_evidence(project, module, owner, e, reqv, lookups)
+
+    def neg_auth(t: ast.AST) -> bool:
+        """`t` being falsy proves the caller is authenticated (`request.user.is_anonymous`,
+        `request.user.id is None`, `... is False`)."""
+        for n in ast.walk(t):
+            if isinstance(n, ast.Attribute) and n.attr in _NEG_ATTRS and user_obj(n.value):
+                return True
+            if isinstance(n, ast.Compare) and len(n.ops) == 1:
+                op, right = n.ops[0], n.comparators[0]
+                if isinstance(op, (ast.Is, ast.Eq)) and _presence_const(right) and evid(n.left):
+                    return True
+        return False
+
+    def returns_positive(callee: Symbol) -> bool:
+        # A helper that only ever returns constants cannot carry evidence.
+        return any(isinstance(r, ast.Return) and r.value is not None and not isinstance(r.value, ast.Constant)
+                   for r in ast.walk(callee.node))
+
+    def pos(e: ast.AST) -> bool:
+        if isinstance(e, ast.BoolOp):
+            return (any(pos(v) for v in e.values) if isinstance(e.op, ast.And)
+                    else all(pos(v) for v in e.values))
+        if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
+            return neg_auth(e.operand)
+        if isinstance(e, ast.IfExp):
+            return pos(e.body) and pos(e.orelse)
+        if isinstance(e, ast.Await):
+            return pos(e.value)
+        if isinstance(e, ast.Constant):
+            return False
+        if isinstance(e, ast.Compare):
+            for op, c in zip(e.ops, e.comparators):
+                if _presence_const(c) and isinstance(op, (ast.Eq, ast.Is, ast.In)):
+                    return False
+            if _presence_const(e.left) and isinstance(e.ops[0], (ast.Eq, ast.Is)):
+                return False
+            return evid(e)
+        if isinstance(e, ast.Call):
+            if _leaf_of(e) in _BOOL_WRAPPERS and e.args:
+                return pos(e.args[0])
+            callee = resolve_call(project, owner, e) if owner is not None else None
+            if callee is not None and callee.kind in ("function", "method") and depth > 0:
+                cargs = getattr(callee.node, "args", None)
+                cparams = [a.arg for a in (cargs.posonlyargs + cargs.args)] if cargs else []
+                if cparams and cparams[0] in ("self", "cls"):
+                    cparams = cparams[1:]
+                ups = {cparams[i] for i, a in enumerate(e.args) if i < len(cparams) and user_obj(a)}
+                return (predicate_sound(project, callee.module, callee.node, prof, callee, ups, depth - 1, seen)
+                        and returns_positive(callee))
+            return evid(e)
+        return evid(e)
+
+    def falsy(t: ast.AST) -> bool:
+        """`t` being falsy implies the caller is authenticated."""
+        if isinstance(t, ast.BoolOp):
+            return (any(falsy(v) for v in t.values) if isinstance(t.op, ast.Or)
+                    else all(falsy(v) for v in t.values))
+        if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not):
+            return pos(t.operand)
+        return neg_auth(t)
+
+    def gating_call(call: ast.Call) -> bool:
+        if verifier_call(project, module, call, prof):
+            return True
+        callee = resolve_call(project, owner, call) if owner is not None else None
+        return (callee is not None and callee.kind in ("function", "method")
+                and pyauth.deny_strength(project, callee, 2) == "strong"
+                and real_auth(project, callee.module, callee, prof) and guard_sound(project, callee, prof))
+
+    def ret_ok(v: Optional[ast.AST], gated: bool) -> bool:
+        if v is None:
+            return True
+        if isinstance(v, ast.Constant):
+            return not v.value or gated
+        return gated or pos(v)
+
+    def walk(stmts: list, gated: bool) -> bool:
+        for st in stmts:
+            if isinstance(st, ast.Return):
+                if not ret_ok(st.value, gated):
+                    return False
+            elif isinstance(st, ast.If):
+                if not (walk(st.body, gated or pos(st.test)) and walk(st.orelse, gated or falsy(st.test))):
+                    return False
+                if not st.orelse and _terminates(st.body) and falsy(st.test):
+                    gated = True
+            elif isinstance(st, ast.Try):
+                if not (walk(st.body, gated) and all(walk(h.body, gated) for h in st.handlers)
+                        and walk(st.orelse, gated) and walk(st.finalbody, gated)):
+                    return False
+            elif isinstance(st, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+                if not (walk(st.body, gated) and walk(getattr(st, "orelse", []), gated)):
+                    return False
+            elif isinstance(st, ast.Expr):
+                v = st.value.value if isinstance(st.value, ast.Await) else st.value
+                if isinstance(v, ast.Call) and gating_call(v):
+                    gated = True
+            elif hasattr(ast, "Match") and isinstance(st, ast.Match):
+                if not all(walk(c.body, gated) for c in st.cases):
+                    return False
+        return True
+
+    return walk(body, False)
