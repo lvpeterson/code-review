@@ -486,7 +486,7 @@ func TestUnresolvedReceiverNote(t *testing.T) {
 func TestVariadicUseIsConditional(t *testing.T) {
 	r := one(t, "gin", ginHead+
 		"func main() {\n\tr := gin.Default()\n\tmws := []gin.HandlerFunc{auth}\n\tr.Use(mws...)\n\tr.GET(\"/a\", h)\n}\n\n"+ginHandle)
-	if len(r.Uses) != 1 || !r.Uses[0].Conditional || r.Uses[0].Middleware.Name != "mws" {
+	if len(r.Uses) != 1 || !r.Uses[0].Conditional || r.Uses[0].Middleware.Name != "mws..." {
 		dump(t, r)
 		t.Fatalf("uses = %+v", r.Uses)
 	}

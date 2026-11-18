@@ -731,6 +731,9 @@ func (s *scan) registerUses(n *ast.CallExpr, name string, args []ast.Expr, ro *r
 	for i, a := range args {
 		ref := s.mwRef(a, c, ro.resolution)
 		variadic := n.Ellipsis.IsValid() && i == len(args)-1
+		if variadic {
+			ref.Name += "..." // a spread slice, named as the front end names it
+		}
 		file, line := s.loc(a.Pos())
 		kind := "use"
 		if name == "Pre" {
