@@ -65,6 +65,12 @@ _WEAK_CALL = "no identity test"
 
 class Reasons(list):
     weak: int = 0
+
+
+def is_weak(rs) -> bool:
+    """True unless `rs` is a typed Reasons carrying `weak == 0`: a DENIES verdict without the typed marker is
+    treated as weak (not trusted as an authenticator)."""
+    return not (isinstance(rs, Reasons) and rs.weak == 0)
 MAX_DEPTH = 4
 
 _DENY, _THROUGH, _EXIT = "deny", "through", "exit"
@@ -80,6 +86,46 @@ _PASSWORD_LOOKUPS = {"authenticate", "authenticate_by"}
 
 def _is_known_authenticator(name: str) -> bool:
     return name in KNOWN_AUTHENTICATORS or bool(AUTHENTICATE_SCOPE_RE.match(name))
+
+
+_CRED_COMPARE = {"==", "===", "eql?", "equal?", "secure_compare", "fixed_length_secure_compare",
+                 "authenticate", "authenticate_by", "valid_password?", "find_by", "find_by!", "find", "where",
+                 "exists?", "include?", "match?", "verify", "verified?"}
+_CRED_NEUTRAL = ("nil", "true", "false")
+_CRED_AUTH_CALLS = {"authenticate_or_request_with_http_basic", "authenticate_or_request_with_http_token",
+                    "authenticate_or_request_with_http_digest"}
+
+
+def credential_block_checks(b, lookup_ok: bool = False) -> bool:
+    """True only when a credential block compares one of its own parameters against something (`==`,
+    `secure_compare`, `authenticate`, a record lookup). A missing block, no parameters, a presence test
+    (`u.present?`, `!u.nil?`) or a block that can return a literal `true` never counts. `lookup_ok` also
+    accepts `[]` / `fetch` / `dig` lookups (the Digest contract returns the password for the username)."""
+    if b is None:
+        return False
+    params = {p for p in b.params if p and p[0] not in "*&" and not p.endswith(":")}
+    if not params:
+        return False
+
+    def mentions(x) -> bool:
+        return any(t.kind == "lvar" and t.value in params for t in expr_tree(x))
+
+    names = _CRED_COMPARE | ({"[]", "fetch", "dig"} if lookup_ok else set())
+    found = False
+    for s in walk_stmts(b.body):
+        for e in stmt_exprs(s):
+            if e.kind != "call":
+                continue
+            if e.name in _OR and any(x.kind == "true" for x in [e.receiver, *e.args] if x is not None):
+                return False
+            if e.name in names:
+                parts = [x for x in [e.receiver, *e.args, *e.kwargs.values()] if x is not None]
+                if not any(mentions(x) for x in parts):
+                    continue
+                if e.name in ("==", "===", "eql?", "equal?") and any(x.kind in _CRED_NEUTRAL for x in parts):
+                    continue
+                found = True
+    return found
 
 
 def _selfish(e: Expr) -> bool:
@@ -523,6 +569,8 @@ class _Run:
                 return ("unknown", f"{name} is defined in the project but not on this class's ancestor chain", [])
             if idx.wild:
                 return ("unknown", f"{name}: project has a non-literal alias / define_method redefinition", [])
+        if name in _CRED_AUTH_CALLS and not credential_block_checks(e.block, lookup_ok=name.endswith("digest")):
+            return ("unknown", f"{name} without a credential check in its block", [])
         if _is_known_authenticator(name):
             return ("deny", f"known authenticator {name}", [])
         if name in KNOWN_AUTHORIZERS:
@@ -589,7 +637,7 @@ class _Run:
                                    helpers=self.helpers if self.hmode else None) for c in callees]
         vs = {v for v, _ in results}
         if vs == {DENIES}:
-            if any(getattr(rs, "weak", 0) for _, rs in results):
+            if any(is_weak(rs) for _, rs in results):
                 return ("deny", f"call to {name} (project method denies, {_WEAK_CALL})", [])
             return ("deny", f"call to {name} (project method denies)", [])
         if vs == {NEVER}:

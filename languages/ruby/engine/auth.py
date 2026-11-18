@@ -32,7 +32,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field, replace
 
-from languages.ruby.engine.deny import (DENIES, NEVER, classify_block, classify_method, expr_tree, stmt_exprs,
+from languages.ruby.engine.deny import (DENIES, NEVER, classify_block, classify_method, expr_tree, is_weak, stmt_exprs,
                                         tri, walk_stmts)
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
 from languages.ruby.engine.project import RubyProject
@@ -356,7 +356,7 @@ def _cb_verdict(project: RubyProject, cls: str, name: str, file: str, line: int)
         v, rs = classify_block(project, cls, [call], file=file)
     else:
         v, rs = "unknown", [f"{file}:{line} callback {name} has no project definition and is not a known authenticator"]
-    if v == DENIES and getattr(rs, "weak", 0):
+    if v == DENIES and is_weak(rs):
         v, rs = "unknown", [f"{file}:{line} callback {name} denies without testing who the caller is"]
     out = ("auth" if v == DENIES else "none" if v == NEVER else "unknown", rs)
     project.cache[key] = out
@@ -380,7 +380,7 @@ def _inline(project: RubyProject, cls: str | None, m: MethodIR) -> tuple[str, in
     for j in range(1, len(stmts) + 1):
         v, rs = classify_block(project, cls, stmts[:j], file=m.file)
         if v == DENIES:
-            if getattr(rs, "weak", 0):
+            if is_weak(rs):
                 return None     # redirect / raise on every path, not an authentication check
             return m.file, stmts[j - 1].line
         if _has_effect(stmts[j - 1]):

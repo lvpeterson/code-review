@@ -37,7 +37,8 @@ from types import SimpleNamespace
 from core.fsutil import read_text_safe
 from languages.ruby.engine.auth import (ANONYMOUS, PROTECTED, UNKNOWN, UNPROTECTED, AuthInfo,  # noqa: F401
                                         _route_context)
-from languages.ruby.engine.deny import DENIES, NEVER, classify_block, expr_tree, stmt_exprs, walk_stmts
+from languages.ruby.engine.deny import (DENIES, NEVER, classify_block, credential_block_checks, expr_tree, is_weak,
+                                        stmt_exprs, walk_stmts)
 from languages.ruby.engine.frontend import parse_source
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
 from languages.ruby.engine.project import RubyProject
@@ -55,16 +56,6 @@ def _helper_map(helpers: list) -> dict[str, MethodIR]:
     for m in helpers:
         out[m.name] = m          # last definition of a name wins
     return out
-
-
-def _is_lit_true(b: Block | None) -> bool:
-    """A credential block that accepts everything: empty or a literal `true`."""
-    if b is None:
-        return False
-    if not b.body:
-        return True
-    return len(b.body) == 1 and b.body[0].kind == "expr" and b.body[0].expr is not None \
-        and b.body[0].expr.kind == "true"
 
 
 def _file_ir(project: RubyProject, rel: str):
@@ -152,7 +143,7 @@ def _prefix_guard(project: RubyProject, cls: str | None, stmts: list[Stmt], file
     for j in range(1, n + 1):
         v, rs = classify_block(project, cls, stmts[:j], file=file, helpers=helpers)
         if v == DENIES:
-            if getattr(rs, "weak", 0):
+            if is_weak(rs):
                 return None     # redirect / raise on every path, not an authentication check
             return stmts[j - 1].line
     return None
@@ -276,6 +267,40 @@ def _use_call(project: RubyProject, file: str, line: int, name: str) -> Expr | N
     return None
 
 
+_LIT_KINDS = {"str", "sym", "int", "float", "true", "false", "array", "hash"}
+
+
+def _all_literal(e: Expr) -> bool:
+    return e.kind in _LIT_KINDS and all(_all_literal(x) for x in list(e.args) + list(e.kwargs.values()))
+
+
+def _jwt_problem(e: Expr) -> str | None:
+    """Why a `use Rack::JWT::Auth` may let unauthenticated requests through (or cannot be judged), else None."""
+    opts: dict[str, Expr] = dict(e.kwargs)
+    for a in e.args[1:]:
+        if a.kind == "hash":
+            opts.update(a.kwargs)
+        else:
+            return "has a non-literal options argument"
+    for k in ("exclude", "optional_routes"):
+        if k in opts:
+            return f"sets {k}: (some routes skip token verification)"
+    v = opts.get("verify")
+    if v is not None and v.kind != "true":
+        return "sets verify: to something other than literal true"
+    s = opts.get("secret")
+    if s is None or s.kind == "nil":
+        return "has no secret (nil secret)"
+    envfetch = (s.kind == "call" and s.name == "fetch" and s.receiver is not None and s.receiver.kind == "const"
+                and s.receiver.value == "ENV" and len(s.args) == 1 and s.args[0].kind == "str")
+    if s.kind != "str" and not envfetch:
+        return "has a secret that is not a literal or ENV.fetch (it may be nil)"
+    for k, x in opts.items():
+        if k != "secret" and not _all_literal(x):
+            return f"has a non-literal option {k}:"
+    return None
+
+
 def _middleware(project: RubyProject, app, auth_src: list[str], unknowns: list[str], notes: list[str]) -> None:
     for entry in app.middleware:
         name, line, file = entry[0], entry[1], entry[2]
@@ -292,8 +317,15 @@ def _middleware(project: RubyProject, app, auth_src: list[str], unknowns: list[s
             e = _use_call(project, file, line, name)
             if e is None:
                 unknowns.append(f"use {name} ({where}): the use call could not be re-read")
-            elif _is_lit_true(e.block):
-                unknowns.append(f"use {name} ({where}) has a credential block that accepts every request")
+            elif name == "Rack::JWT::Auth":
+                why = _jwt_problem(e)
+                if why:
+                    unknowns.append(f"use {name} ({where}) {why}")
+                else:
+                    auth_src.append(f"use {name} ({where})")
+            elif not credential_block_checks(e.block, lookup_ok=name.endswith("Digest::MD5")):
+                unknowns.append(f"use {name} ({where}) has no credential check that compares the supplied "
+                                "credentials (missing block, always-true or presence-only block)")
             else:
                 auth_src.append(f"use {name} ({where})")
             continue
@@ -350,7 +382,7 @@ def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
             unknowns.append(f"{desc}: {gp[0]}")
             continue
         v, rs = classify_block(project, cls, blk, file=file, helpers=helpers)
-        if v == DENIES and getattr(rs, "weak", 0):
+        if v == DENIES and is_weak(rs):
             unknowns.append(f"{desc}: denies without testing who the caller is")
         elif v == DENIES:
             auth_src.append(desc)
@@ -410,13 +442,13 @@ def _mounted_by(project: RubyProject) -> dict[str, list[str]]:
 def _auth_dsl_authenticator(e: Expr, where: str, project: RubyProject) -> tuple[str | None, str | None]:
     """-> (authenticator source, unknown reason) for one scoped auth DSL call."""
     if e.name in ("http_basic", "http_digest"):
-        if e.block is None or _is_lit_true(e.block):
-            return None, f"{where} {e.name} without a credential check (no block or accepts everything)"
+        if not credential_block_checks(e.block, lookup_ok=e.name == "http_digest"):
+            return None, f"{where} {e.name} without a credential check (no block, or it never compares the credentials)"
         return f"{e.name} ({where})", None
     if e.name == "auth":
         a = e.args[0] if e.args else None
         if a is not None and a.kind in ("sym", "str") and a.value in ("http_basic", "http_digest"):
-            if e.block is None or _is_lit_true(e.block):
+            if not credential_block_checks(e.block, lookup_ok=a.value == "http_digest"):
                 return None, f"{where} auth :{a.value} without a credential check"
             return f"auth :{a.value} ({where})", None
         return None, f"{where} auth DSL with an unrecognised strategy"
@@ -548,7 +580,7 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
             if why:
                 unknowns.append(why)
         v, rs = classify_block(project, cls, blk, file=file, helpers=helpers)
-        if v == DENIES and getattr(rs, "weak", 0):
+        if v == DENIES and is_weak(rs):
             unknowns.append(f"{desc}: denies without testing who the caller is")
         elif v == DENIES:
             auth_src.append(desc)

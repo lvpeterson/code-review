@@ -341,7 +341,8 @@ def test_tables():
     assert not AUTHENTICATE_SCOPE_RE.match("authenticate_user")
     assert {"authorize", "policy_scope", "load_and_authorize_resource"} <= KNOWN_AUTHORIZERS
     assert "OmniAuth::Builder" not in KNOWN_AUTH_MIDDLEWARE
-    assert {"Rack::Auth::Basic", "Warden::Manager"} <= KNOWN_AUTH_MIDDLEWARE
+    assert {"Rack::Auth::Basic", "Rack::Auth::Digest::MD5", "Rack::JWT::Auth"} <= KNOWN_AUTH_MIDDLEWARE
+    assert "Warden::Manager" not in KNOWN_AUTH_MIDDLEWARE
     assert DENY_STATUSES == {401, 403, "unauthorized", "forbidden"}
     assert {"puts", "logger", "params", "session"} <= KNOWN_NON_DENYING
 

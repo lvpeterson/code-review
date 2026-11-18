@@ -98,11 +98,11 @@ KNOWN_AUTHORIZERS: set[str] = {
 }
 
 # Rack middleware that rejects unauthenticated requests. OmniAuth::Builder is
-# deliberately absent: it starts login flows, it does not deny.
+# deliberately absent: it starts login flows, it does not deny. Warden::Manager
+# is absent too: it only runs strategies and never rejects a request by itself.
 KNOWN_AUTH_MIDDLEWARE: set[str] = {
     "Rack::Auth::Basic",
     "Rack::Auth::Digest::MD5",
-    "Warden::Manager",
     "Rack::JWT::Auth",
 }
 

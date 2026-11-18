@@ -99,9 +99,16 @@ Known authenticators come from a table (`engine/tables.py`: Devise
 `doorkeeper_authorize!`, `require_login`, `require_authentication`, and
 similar). A project definition with the same name is classified from its body
 instead, so a no-op override is never trusted. Known auth middleware
-(`Rack::Auth::Basic`, `Rack::Auth::Digest::MD5`, `Warden::Manager`,
-`Rack::JWT::Auth`) counts; a project-defined middleware does not decide a
-route (it is `unknown`).
+(`Rack::Auth::Basic`, `Rack::Auth::Digest::MD5`, `Rack::JWT::Auth`) counts only
+when it provably checks something: a credential block (Basic, Digest, Grape
+`http_basic`, Rails `authenticate_or_request_with_http_*`) must compare its own
+parameters against something (`==`, `secure_compare`, `authenticate`, a record
+lookup) -- a missing, always-true or presence-only block is `unknown` -- and
+`Rack::JWT::Auth` is `unknown` when it sets `exclude:`, `optional_routes:` or
+`verify:` other than `true`, has a nil / non-literal secret, or any non-literal
+option. `Warden::Manager` is not an authenticator (it only runs strategies and
+never denies by itself). A project-defined middleware does not decide a route
+(it is `unknown`).
 
 Authorization evidence is recorded separately in `meta["auth"]["authorization"]`:
 Pundit `authorize` / `policy_scope` / `after_action :verify_authorized`,
