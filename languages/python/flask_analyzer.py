@@ -680,6 +680,22 @@ def _test_ok(project, module: str, test: ast.AST, auth_vars: set) -> bool:
     return _term(project, module, test) is not None or _reads_auth(project, module, test, auth_vars)
 
 
+def _auth_proceed(project, module: str, test: ast.AST, auth_vars: set) -> bool:
+    """A purely positive auth-state test (`g.user`, `current_user.is_authenticated`, ...): its true
+    branch is the "authenticated, proceed" path. Negations and any non-auth operand disqualify it."""
+    if isinstance(test, ast.BoolOp):
+        return all(_auth_proceed(project, module, v, auth_vars) for v in test.values)
+    if isinstance(test, ast.UnaryOp):
+        return False
+    if isinstance(test, ast.Compare):
+        if not all(isinstance(o, (ast.IsNot, ast.NotEq)) for o in test.ops):
+            return False
+        if not all(isinstance(c, ast.Constant) and c.value is None for c in test.comparators):
+            return False
+        return _reads_auth(project, module, test.left, auth_vars)
+    return _reads_auth(project, module, test, auth_vars)
+
+
 def _hook_sound(project, module: str, sym: Symbol, positive_exits: set) -> bool:
     """Existence of a deny is not enough: a hook protects only when every non-denying early
     exit sits under a literal exemption and every deny is unconditional or conditioned on
@@ -701,23 +717,25 @@ def _hook_sound(project, module: str, sym: Symbol, positive_exits: set) -> bool:
             return pyauth._node_strength(project, sym, n, in_handler) is not None
         return False
 
-    def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool) -> bool:
+    def visit(n: ast.AST, conds: list, bad: bool, in_handler: bool, exit_ok: bool = False) -> bool:
         if denyish(n, in_handler):
             if bad or not all(_test_ok(project, module, c.test, auth_vars) for c in conds):
                 return False
-        elif (isinstance(n, ast.Return) and n is not tail and id(n) not in positive_exits
+        elif (isinstance(n, ast.Return) and n is not tail and id(n) not in positive_exits and not exit_ok
               and not any(denyish(c, in_handler) for c in ast.walk(n))):
             return False
         if isinstance(n, ast.If):
-            return (visit(n.test, conds, bad, in_handler)
-                    and all(visit(c, conds + [n], bad, in_handler) for c in n.body + n.orelse))
+            body_ok = exit_ok or _auth_proceed(project, module, n.test, auth_vars)
+            return (visit(n.test, conds, bad, in_handler, exit_ok)
+                    and all(visit(c, conds + [n], bad, in_handler, body_ok) for c in n.body)
+                    and all(visit(c, conds + [n], bad, in_handler, exit_ok) for c in n.orelse))
         if isinstance(n, ast.BoolOp):
-            return all(visit(v, conds + [SimpleNamespace(test=w) for w in n.values[:i]], bad, in_handler)
+            return all(visit(v, conds + [SimpleNamespace(test=w) for w in n.values[:i]], bad, in_handler, exit_ok)
                        for i, v in enumerate(n.values))
         nb = bad or isinstance(n, (ast.While, ast.For, ast.AsyncFor, ast.FunctionDef, ast.AsyncFunctionDef,
                                    ast.Lambda, ast.IfExp))
         nh = in_handler or isinstance(n, ast.ExceptHandler)
-        return all(visit(c, conds, nb, nh) for c in ast.iter_child_nodes(n))
+        return all(visit(c, conds, nb, nh, exit_ok) for c in ast.iter_child_nodes(n))
 
     return all(visit(st, [], False, False) for st in fn.body)
 

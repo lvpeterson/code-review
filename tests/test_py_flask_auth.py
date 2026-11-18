@@ -235,3 +235,21 @@ def test_conditionally_registered_hook_is_unknown(tmp_path):
         "def create():\n    @app.before_request\n    def gate():\n        if not g.user:\n            abort(401)\n"
         "@app.route('/d')\ndef d(): pass\n")
     _unknown_review(rs, fs, "/d")
+
+
+def test_auth_state_early_exit_is_protected(tmp_path):
+    rs, _ = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    if g.user:\n        return\n    abort(401)\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    assert rs["/d"].meta["auth_state"] == "protected"
+
+
+def test_mixed_or_negated_auth_early_exit_is_unknown(tmp_path):
+    rs, fs = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    if g.user or app.debug:\n        return\n    abort(401)\n"
+        "@app.route('/d')\ndef d(): pass\n")
+    _unknown_review(rs, fs, "/d")
+    rs, fs = _scan(tmp_path,
+        "@app.before_request\ndef gate():\n    if not g.user:\n        return\n    abort(401)\n"
+        "@app.route('/e')\ndef e(): pass\n")
+    _unknown_review(rs, fs, "/e")
