@@ -31,6 +31,12 @@ _EXC2_LOG_CALLS = (
     + ("|" + "|".join(CUSTOM_LOG_CALLS) if CUSTOM_LOG_CALLS else "")
 )
 
+# A secret-named operand (password, token, ...), excluding derived values whose name
+# also says hash, mask or length (v_pwd_hash, token_len). Shared by PLSQL-LOG-004
+# and SECRET_NAME_RE.
+_SECRET_OPERAND = (r"\b(?!\w*(?:hash|mask|len))\w*"
+                   r"(?:password|passwd|pwd|secret|token|api_?key)\w*\b")
+
 RULES: list[Rule] = [
     # ── SQL Injection ──────────────────────────────────────────────────────
     # Placed before PLSQL-INJ-001 so that, both being HIGH, dedup keeps this as
@@ -519,8 +525,8 @@ RULES: list[Rule] = [
     Rule("PLSQL-LOG-004", "Audit & Logging", "MEDIUM",
          "Secret written to the output, the page or a log table",
          r"(?i)(?:\bDBMS_OUTPUT\s*\.\s*PUT_LINE|\bHTP\s*\.\s*(?:P|PRINT|PRN))\s*\([^;\n]*?"
-         r"\b\w*(?:password|passwd|pwd|secret|token|api_?key)\w*\b"
-         r"|(?P<ins>\bINSERT\s+INTO\b)",
+         + _SECRET_OPERAND
+         + r"|(?P<ins>\bINSERT\s+INTO\b)",
          "Passwords, tokens and keys end up readable in logs and output; log an "
          + "identifier or a masked value, never the secret.",
          post_check="secret_into_log_table"),
@@ -780,6 +786,9 @@ def _string_prefix(view: FileView, line_idx: int, col: int) -> tuple[bool, str]:
 _EXEC_STRING_RE = re.compile(r"(?i)\b(?:EXECUTE\s+IMMEDIATE|DBMS_SQL\s*\.\s*PARSE)\b")
 
 
+_ASSIGN_TARGET_RE = re.compile(r"([\w$#]+)\s*:=")
+
+
 def _post_executed_or_statement(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     """Keep a match_in_strings hit when it lies outside any string literal (a real
     statement), or inside a string on the same statement as EXECUTE IMMEDIATE /
@@ -787,10 +796,28 @@ def _post_executed_or_statement(match: re.Match, line_idx: int, view: FileView, 
     is not executed and is dropped. Known gap: a string assigned to a variable
     and run later (`v := 'NOAUDIT ALL'; EXECUTE IMMEDIATE v;`) is not followed."""
     in_string, before = _string_prefix(view, line_idx, match.start())
-    return (not in_string) or bool(_EXEC_STRING_RE.search(before))
+    if not in_string or _EXEC_STRING_RE.search(before):
+        return True
+    # Two-statement form: `v := '<sql>'; ... EXECUTE IMMEDIATE v;` (one hop).
+    assign = _ASSIGN_TARGET_RE.search(before)
+    if not assign:
+        return False
+    first, last, ok = view.dialect.block_bounds(view.fully_masked, line_idx)
+    if not ok:
+        view.unsound_lines.add(line_idx)
+        first, last = 0, len(view.fully_masked) - 1
+    unit_start = view.offsets[first]
+    unit_end = view.offsets[last] + len(view.fully_masked[last])
+    var = re.escape(assign.group(1))
+    run_re = re.compile(
+        rf"(?i)\bEXECUTE\s+IMMEDIATE\s+{var}\b"
+        rf"|\bDBMS_SQL\s*\.\s*PARSE\s*\(\s*[^,;]+,\s*{var}\b"
+        rf"|\bOPEN\s+[\w$#.]+\s+FOR\s+{var}\b"
+    )
+    return run_re.search(view.joined_fm, unit_start, unit_end) is not None
 
 
-SECRET_NAME_RE = re.compile(r"(?i)\b\w*(?:password|passwd|pwd|secret|token|api_?key)\w*\b")
+SECRET_NAME_RE = re.compile("(?i)" + _SECRET_OPERAND)
 _LOG_INSERT_RE = re.compile(r'(?is)INSERT\s+INTO\s+[\w$#."]*(?:LOG|AUDIT|TRACE)[\w$#."]*')
 _VALUES_RE = re.compile(r"(?i)\b(?:VALUES|SELECT)\b")
 

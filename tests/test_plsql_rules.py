@@ -104,6 +104,12 @@ CASES: list[tuple[str, str, bool]] = [    # (rule id, file text, should fire), f
     ("PLSQL-CFG-002", unit("  DBMS_OUTPUT.PUT_LINE('ALTER SYSTEM SET remote_os_authent = TRUE');\n"), False),
     ("PLSQL-INT-004", unit("  v := 'Do not ALTER TABLE emp DISABLE CONSTRAINT fk';\n"), False),
     ("PLSQL-INT-001", "CREATE TABLE t (wrapped NUMBER);\n", False),
+    ("PLSQL-CFG-002", unit("  v := 'ALTER SYSTEM SET remote_os_authent = TRUE'; EXECUTE IMMEDIATE v;\n"), True),
+    ("PLSQL-INT-004", unit("  v := 'ALTER TRIGGER t DISABLE'; EXECUTE IMMEDIATE v;\n"), True),
+    ("PLSQL-LOG-001", unit("  v := 'NOAUDIT ALL'; EXECUTE IMMEDIATE v;\n"), True),
+    ("PLSQL-LOG-002", unit("  v := 'DELETE FROM sys.aud$'; EXECUTE IMMEDIATE v;\n"), True),
+    ("PLSQL-LOG-001", unit("  v := 'NOAUDIT ALL'; DBMS_OUTPUT.PUT_LINE(v);\n"), False),
+    ("PLSQL-LOG-004", unit("  INSERT INTO app_log (msg) VALUES (v_pwd_hash);\n"), False),
 ]
 
 @pytest.mark.parametrize("rid,text,fires", CASES)
