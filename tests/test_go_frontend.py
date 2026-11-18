@@ -831,8 +831,11 @@ def test_conditional_server_handler_write_is_conditional_wrapper(tmp_path):
         "\tsrv := &http.Server{Handler: mux}\n\tif cfg.Auth {\n\t\tsrv.Handler = authMW(mux)\n\t}\n"
         "\t_ = srv.ListenAndServe()\n}\n\n" + SERVER_FUNCS))
     f = _facts(tmp_path / "a")
-    assert len(f.root_wrappers) == 1 and f.root_wrappers[0].conditional is True
-    assert f.root_wrappers[0].middleware[0].name == "authMW"
+    # the literal's bare handler and the wrapped write are both possible: two wrappers,
+    # the bare one with an empty middleware list, both conditional
+    assert sorted(len(w.middleware) for w in f.root_wrappers) == [0, 1]
+    assert all(w.conditional for w in f.root_wrappers)
+    assert [m.name for w in f.root_wrappers for m in w.middleware] == ["authMW"]
     # several unconditional writes: the last may not be the one that runs
     _write(tmp_path / "b", "main.go", SERVER + (
         "func main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"/a\", h)\n"
@@ -1069,3 +1072,136 @@ def test_use_in_unlinked_helper_after_route_is_unknown_not_unprotected(tmp_path)
     v = resolve(f.routes[0], f, load_tables())
     assert v.state == "unknown"
     assert any("middleware registered on an unlinked router at" in r for r in v.reasons)
+
+
+SCOPED = "deny condition is conjunctive, path-scoped or inverted"
+_DENY = '{\n\t\t\thttp.Error(w, "x", 401)\n\t\t\treturn\n\t\t}\n'
+
+
+@pytest.mark.parametrize("cond", [
+    'tok := r.Header.Get("Authorization"); tok != "" && tok != "secret"',
+    'strings.HasPrefix(r.URL.Path, "/admin") && r.Header.Get("Authorization") == ""',
+    'r.Header.Get("Authorization") == "" || r.Method == "TRACE"',
+    'r.Header.Get("Authorization") != ""',
+    'len(r.Header.Get("Authorization")) > 0',
+])
+def test_deny_condition_not_an_absence_test_is_unknown(tmp_path, cond):
+    ref = _mw(tmp_path, f"\t\tif {cond} " + _DENY + "\t\tnext.ServeHTTP(w, r)\n")
+    assert ref.behaviour == "unknown" and ref.reason == SCOPED, (ref.behaviour, ref.reason)
+
+
+def test_deny_nested_under_a_non_credential_condition_is_unknown(tmp_path):
+    ref = _mw(tmp_path, (
+        '\t\tif r.Method == "POST" {\n'
+        '\t\t\tif r.Header.Get("Authorization") == "" {\n\t\t\t\thttp.Error(w, "x", 401)\n\t\t\t\treturn\n\t\t\t}\n'
+        "\t\t}\n\t\tnext.ServeHTTP(w, r)\n"))
+    assert ref.behaviour == "unknown" and ref.reason == SCOPED
+
+
+def test_deny_in_else_of_a_non_credential_condition_is_unknown(tmp_path):
+    ref = _mw(tmp_path, (
+        '\t\tif r.Method == "OPTIONS" {\n\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n'
+        '\t\t} else if r.Header.Get("Authorization") == "" {\n\t\t\thttp.Error(w, "x", 401)\n\t\t\treturn\n\t\t}\n'
+        "\t\tnext.ServeHTTP(w, r)\n"))
+    assert ref.behaviour == "unknown" and ref.reason == SCOPED
+
+
+@pytest.mark.parametrize("body", [
+    # every term is a credential test and each means absent or invalid
+    ('\t\tif user, pass, ok := r.BasicAuth(); !ok || user != "admin" || pass != "s" '
+     + _DENY + "\t\tnext.ServeHTTP(w, r)\n"),
+    ('\t\ttok := r.Header.Get("Authorization")\n'
+     '\t\tif tok == "" || !strings.HasPrefix(tok, "Bearer ") || len(tok) < 8 ' + _DENY
+     + "\t\tnext.ServeHTTP(w, r)\n"),
+    # the deny sits in the else branch of a validity test
+    ('\t\ttok := r.Header.Get("Authorization")\n'
+     '\t\tif tok != "" {\n\t\t\tnext.ServeHTTP(w, r)\n\t\t} else {\n\t\t\thttp.Error(w, "x", 401)\n\t\t}\n'),
+])
+def test_deny_on_credential_absence_terms_still_denies(tmp_path, body):
+    ref = _mw(tmp_path, body)
+    assert ref.behaviour == "denies", (ref.behaviour, ref.reason)
+
+
+def test_handler_deny_nested_under_a_method_test_is_unknown(tmp_path):
+    _write(tmp_path, "main.go", GIN + (
+        "func main() {\n\tr := gin.Default()\n"
+        '\tr.POST("/a", nested)\n\tr.POST("/b", clean)\n}\n\n'
+        "func nested(c *gin.Context) {\n"
+        '\tif c.Request.Method == "POST" {\n'
+        '\t\tif c.GetHeader("Authorization") == "" {\n\t\t\tc.AbortWithStatus(401)\n\t\t\treturn\n\t\t}\n\t}\n}\n\n'
+        "func clean(c *gin.Context) {\n"
+        '\tif c.GetHeader("Authorization") == "" {\n\t\tc.AbortWithStatus(401)\n\t\treturn\n\t}\n}\n'))
+    f = _facts(tmp_path)
+    assert {r.handler_name: r.handler_auth for r in f.routes} == {"nested": "unknown", "clean": "denies"}
+
+
+GUARD = (
+    "func guard(next http.Handler) http.Handler {\n"
+    "\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n"
+    '\t\tif r.Header.Get("Authorization") == "" {\n\t\t\thttp.Error(w, "no", 401)\n\t\t\treturn\n\t\t}\n'
+    "\t\tnext.ServeHTTP(w, r)\n\t})\n}\n\n")
+
+
+def test_router_served_bare_gets_an_empty_root_wrapper(tmp_path):
+    from languages.go.auth import resolve
+    from languages.go.tables import load_tables
+    _write(tmp_path, "main.go", NETHTTP + (
+        "func main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"/a\", h)\n"
+        '\tgo http.ListenAndServe(":81", mux)\n'
+        '\tsrv := &http.Server{Addr: ":80", Handler: guard(mux)}\n\t_ = srv.ListenAndServe()\n}\n\n'
+        + GUARD + SERVER_FUNCS))
+    f = _facts(tmp_path)
+    assert sorted((w.router, len(w.middleware)) for w in f.root_wrappers) == [("r1", 0), ("r1", 1)]
+    v = resolve(f.routes[0], f, load_tables())
+    assert v.state == "unknown"
+    assert any(r.startswith("also served without the wrapper at main.go:") for r in v.reasons)
+
+
+def test_mounted_sub_mux_of_a_bare_and_wrapped_mux_is_unknown(tmp_path):
+    from languages.go.auth import resolve
+    from languages.go.tables import load_tables
+    _write(tmp_path, "main.go", NETHTTP + (
+        "func main() {\n\tmux := http.NewServeMux()\n\tsub := http.NewServeMux()\n"
+        '\tsub.HandleFunc("/b", h)\n\tmux.Handle("/sub/", sub)\n\tmux.HandleFunc("/a", h)\n'
+        '\tgo http.ListenAndServe(":81", mux)\n'
+        '\tsrv := &http.Server{Addr: ":80", Handler: guard(mux)}\n\t_ = srv.ListenAndServe()\n}\n\n'
+        + GUARD + SERVER_FUNCS))
+    f = _facts(tmp_path)
+    states = {r.path: resolve(r, f, load_tables()).state for r in f.routes}
+    assert states and set(states.values()) == {"unknown"}, states
+
+
+def test_single_bare_serve_records_an_empty_wrapper_and_stays_unprotected(tmp_path):
+    from languages.go.auth import resolve
+    from languages.go.tables import load_tables
+    _write(tmp_path, "main.go", NETHTTP + (
+        "func main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"/a\", h)\n"
+        '\thttp.ListenAndServe(":80", mux)\n}\n\n' + SERVER_FUNCS))
+    f = _facts(tmp_path)
+    assert [(len(w.middleware), w.conditional) for w in f.root_wrappers] == [(0, False)]
+    assert resolve(f.routes[0], f, load_tables()).state == "unprotected"
+
+
+GRPC_ODD_SRV = (
+    "type srv struct{}\n\n"
+    "func (s *srv) Get(ctx context.Context, r *pb.Req) (*pb.Resp, error) { return nil, nil }\n"
+    "func (s *srv) Watch(a, b, c string) {}\n\n")
+
+
+def test_grpc_unclassifiable_method_is_never_covered(tmp_path):
+    # an RPC whose signature is neither unary nor stream has kind "unknown": the stream
+    # interceptor (and the unary one) must not be taken as covering it
+    f = _grpc_app(tmp_path, "grpc.UnaryInterceptor(authUnary), grpc.StreamInterceptor(authUnary)",
+                  GRPC_ODD_SRV)
+    [w] = f.root_wrappers
+    assert w.conditional is True
+    assert any(n.startswith("gRPC interceptors cover only stream/unary RPCs; main.go:") for n in f.notes)
+
+
+def test_grpc_stream_interceptor_alone_does_not_cover_an_unclassifiable_method(tmp_path):
+    odd_only = ("type srv struct{}\n\n"
+                "func (s *srv) Watch(a, b, c string) {}\n\n")
+    f = _grpc_app(tmp_path, "grpc.StreamInterceptor(authUnary)", odd_only)
+    [w] = f.root_wrappers
+    assert w.conditional is True
+    assert any(n.startswith("gRPC interceptors cover only stream RPCs;") for n in f.notes)

@@ -30,6 +30,8 @@ type Result struct {
 	Reason           string
 }
 
+const scopedReason = "deny condition is conjunctive, path-scoped or inverted"
+
 var (
 	reqRE        = regexp.MustCompile(`Header|Cookie|Query|FormValue|PostForm|Authorization|BasicAuth|[Bb]earer|[Tt]oken|[Ss]ession|[Jj][Ww][Tt]|[Aa]pi[_-]?[Kk]ey`)
 	credRE       = regexp.MustCompile(`Authorization|\.Cookies?\(|BasicAuth\(`)
@@ -68,6 +70,11 @@ func Classify(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *
 			return Result{"fail_open", an.readsCreds, ""}
 		}
 		return Result{"denies", an.readsCreds, ""}
+	case an.denyScoped:
+		if an.failOpen {
+			return Result{"fail_open", an.readsCreds, ""}
+		}
+		return Result{"unknown", an.readsCreds, scopedReason}
 	case an.denyGeneral:
 		return Result{"unknown", an.readsCreds, "deny not tied to credentials"}
 	case an.denyOther:
@@ -94,7 +101,7 @@ func ClassifyHandler(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package,
 		return "unknown"
 	case an.denyData:
 		return "denies"
-	case an.denyGeneral || an.denyOther || an.authCalls:
+	case an.denyScoped || an.denyGeneral || an.denyOther || an.authCalls:
 		return "unknown"
 	}
 	return "none"
@@ -102,6 +109,7 @@ func ClassifyHandler(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package,
 
 type analysis struct {
 	denyData, denyGeneral, denyOther bool
+	denyScoped                       bool // a credential deny whose condition is conjunctive, path-scoped or inverted
 	early                            string
 	nextFound, failOpen              bool
 	readsCreds, authCalls            bool
@@ -125,8 +133,11 @@ type posVal struct {
 // request data, a condition read credentials, passed an err-non-nil branch; db
 // is a deny before next with dc/de the credential/err context of that deny; u an
 // uncertain deny (a helper that denies only on some of its paths); w a gin
-// response written without Abort (wc/we its context).
-type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we bool }
+// response written without Abort (wc/we its context). ic: the innermost branch
+// condition is a credential absence/invalid test; x: an enclosing branch
+// condition is not wholly credential-derived; k: the first deny was
+// credential-tied (ic and not x at that point).
+type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k bool }
 
 func (q state) apply(nx, dn, un, wr bool) state {
 	if wr && !q.w {
@@ -140,6 +151,9 @@ func (q state) apply(nx, dn, un, wr bool) state {
 	}
 	if un && !q.d && !dn {
 		q.u = true
+	}
+	if dn && !q.d {
+		q.k = q.ic && !q.x
 	}
 	q.n, q.d = q.n || nx, q.d || dn
 	return q
@@ -825,6 +839,138 @@ func (a *analyzer) branches(states []state, bodies ...[]ast.Stmt) []state {
 	return out
 }
 
+// branchesX is branches for case bodies: poison marks the bodies as enclosed by a
+// condition that is not credential-derived (the mark is dropped after a body).
+func (a *analyzer) branchesX(states []state, poison bool, bodies ...[]ast.Stmt) []state {
+	out := append([]state{}, states...)
+	for _, b := range bodies {
+		for _, st := range states {
+			run := st
+			run.x = st.x || poison
+			for _, q := range a.block(b, []state{run}) {
+				q.x = st.x
+				out = addState(out, q)
+			}
+		}
+	}
+	return out
+}
+
+// switchClean: the switch tag (or, tagless, every case expression) is credential-derived.
+func (a *analyzer) switchClean(x *ast.SwitchStmt) bool {
+	if x.Tag != nil {
+		return a.readsCred([]ast.Expr{x.Tag})
+	}
+	n := 0
+	for _, c := range x.Body.List {
+		cc, ok := c.(*ast.CaseClause)
+		if !ok || len(cc.List) == 0 {
+			continue
+		}
+		n++
+		if !a.readsCred(cc.List) {
+			return false
+		}
+	}
+	return n > 0
+}
+
+func unparenExpr(e ast.Expr) ast.Expr {
+	for {
+		p, ok := e.(*ast.ParenExpr)
+		if !ok {
+			return e
+		}
+		e = p.X
+	}
+}
+
+func isLenCall(e ast.Expr) bool {
+	c, ok := unparenExpr(e).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	id, ok := c.Fun.(*ast.Ident)
+	return ok && id.Name == "len"
+}
+
+func (a *analyzer) isErrVar(name string, pos token.Pos, reads bool) bool {
+	if tracked, ok := latest(a.eassign, name, pos); ok {
+		return tracked
+	}
+	_, seen := a.eassign[name]
+	return !seen && reads && strings.Contains(strings.ToLower(name), "err")
+}
+
+// leafPolarity: "abs" when the leaf is true on an absent or invalid credential,
+// "pres" when it is true on a present or valid one, "" when not known.
+func (a *analyzer) leafPolarity(e ast.Expr, reads bool) string {
+	b, ok := e.(*ast.BinaryExpr)
+	if !ok {
+		return "pres" // a bare boolean (ok, valid, validate(tok)) is true when valid
+	}
+	left, right := unparenExpr(b.X), unparenExpr(b.Y)
+	switch b.Op {
+	case token.EQL, token.NEQ:
+		eq := b.Op == token.EQL
+		for _, pair := range [][2]ast.Expr{{left, right}, {right, left}} {
+			val, lit := pair[0], pair[1]
+			lt := a.fd.text(lit)
+			if lt == `""` || lt == "``" || lt == "nil" {
+				if id, isID := val.(*ast.Ident); isID && lt == "nil" && a.isErrVar(id.Name, b.Pos(), reads) {
+					if eq {
+						return "pres"
+					}
+					return "abs"
+				}
+				if eq {
+					return "abs"
+				}
+				return "pres"
+			}
+		}
+		if (isLenCall(left) && a.fd.text(right) == "0") || (isLenCall(right) && a.fd.text(left) == "0") {
+			if eq {
+				return "abs"
+			}
+			return "pres"
+		}
+		if eq {
+			return "pres"
+		}
+		return "abs"
+	case token.GTR, token.GEQ, token.LSS, token.LEQ:
+		if lit, isLit := right.(*ast.BasicLit); isLit && lit.Kind == token.INT && isLenCall(left) {
+			if b.Op == token.GTR || b.Op == token.GEQ {
+				return "pres"
+			}
+			return "abs"
+		}
+	}
+	return ""
+}
+
+// condInfo: every term credential-derived, the true branch means a credential is
+// absent or invalid, the false branch means the same.
+func (a *analyzer) condInfo(e ast.Expr, reads bool) (all, absTrue, absFalse bool) {
+	e = unparenExpr(e)
+	switch x := e.(type) {
+	case *ast.UnaryExpr:
+		if x.Op == token.NOT {
+			c, t, f := a.condInfo(x.X, reads)
+			return c, f, t
+		}
+	case *ast.BinaryExpr:
+		if x.Op == token.LAND || x.Op == token.LOR {
+			lc, lt, lf := a.condInfo(x.X, reads)
+			rc, rt, rf := a.condInfo(x.Y, reads)
+			return lc && rc, lt && rt, lf && rf
+		}
+	}
+	pol := a.leafPolarity(e, reads)
+	return a.readsCred([]ast.Expr{e}), pol == "abs", pol == "pres"
+}
+
 func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 	switch x := s.(type) {
 	case *ast.IfStmt:
@@ -839,12 +985,12 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		return a.branches(states, x.Body.List)
 	case *ast.SwitchStmt:
 		a.header(x.Init, x.Tag)
-		return a.branches(states, caseBodies(x.Body)...)
+		return a.branchesX(states, !a.switchClean(x), caseBodies(x.Body)...)
 	case *ast.TypeSwitchStmt:
 		a.header(x.Init, x.Assign)
-		return a.branches(states, caseBodies(x.Body)...)
+		return a.branchesX(states, true, caseBodies(x.Body)...)
 	case *ast.SelectStmt:
-		return a.branches(states, caseBodies(x.Body)...)
+		return a.branchesX(states, true, caseBodies(x.Body)...)
 	case *ast.LabeledStmt:
 		switch x.Stmt.(type) {
 		case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt,
@@ -909,19 +1055,33 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	mixed := (hasNe && strings.Contains(ctext, "&&")) || (hasEq && strings.Contains(ctext, "||"))
 	errCons := hasNe || (hasEq && mixed)
 	errOther := hasEq || (hasNe && mixed)
-	ins := mapStates(states, func(q state) state { q.g, q.c = q.g || reads, q.c || creds; return q })
-	cons := a.block(s.Body.List, mapStates(ins, func(q state) state { q.e = q.e || errCons; return q }))
-	insO := mapStates(ins, func(q state) state { q.e = q.e || errOther; return q })
-	var other []state
-	switch alt := s.Else.(type) {
-	case nil:
-		other = mapStates(states, func(q state) state { q.e = q.e || errOther; return q })
-	case *ast.IfStmt:
-		other = a.ifStmt(alt, insO)
-	case *ast.BlockStmt:
-		other = a.block(alt.List, insO)
+	allCred, absCons, absElse := a.condInfo(s.Cond, reads)
+	var out []state
+	for _, st := range states {
+		base := st
+		base.g, base.c, base.x = st.g || reads, st.c || creds, st.x || !allCred
+		ci := base
+		ci.e, ci.ic = st.e || errCons, allCred && absCons
+		cons := a.block(s.Body.List, []state{ci})
+		io := base
+		io.e, io.ic = st.e || errOther, allCred && absElse
+		var other []state
+		switch alt := s.Else.(type) {
+		case nil:
+			o := st
+			o.e = st.e || errOther
+			other = []state{o}
+		case *ast.IfStmt:
+			other = a.ifStmt(alt, []state{io})
+		case *ast.BlockStmt:
+			other = a.block(alt.List, []state{io})
+		}
+		for _, q := range union(cons, other) {
+			q.ic, q.x = st.ic, st.x
+			out = addState(out, q)
+		}
 	}
-	return union(cons, other)
+	return out
 }
 
 func (a *analyzer) analyze(middleware bool) analysis {
@@ -1016,8 +1176,10 @@ func (a *analyzer) analyze(middleware bool) analysis {
 	}
 	for _, st := range a.exits {
 		switch {
-		case !st.n && st.d && st.c:
+		case !st.n && st.d && st.k:
 			an.denyData = true
+		case !st.n && st.d && st.c:
+			an.denyScoped = true
 		case !st.n && st.d && st.g:
 			an.denyGeneral = true
 		case !st.n && st.d:
@@ -1036,7 +1198,7 @@ func (a *analyzer) analyze(middleware bool) analysis {
 	}
 	an.fallOpen, an.fallThrough, an.writerThrough = a.byp.open, a.byp.through, a.byp.writer
 	an.unmodelled = a.unmodelled
-	if an.denyData {
+	if an.denyData || an.denyScoped {
 		for _, st := range a.exits {
 			if st.n && !st.d && st.e {
 				an.failOpen = true

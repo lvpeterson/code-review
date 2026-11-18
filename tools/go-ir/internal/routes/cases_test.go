@@ -544,3 +544,57 @@ func TestGeneratedAndTestFilesGiveNoRoutes(t *testing.T) {
 		t.Fatalf("paths = %v", got)
 	}
 }
+
+// A router served by more than one serve call gets one root wrapper per call; a
+// bare call has an empty (not null) middleware list.
+func TestNetHTTPBareServeIsAnEmptyRootWrapper(t *testing.T) {
+	r := one(t, "nethttp", httpHead+
+		"func main() {\n\tmux := http.NewServeMux()\n\tsub := http.NewServeMux()\n"+
+		"\tmux.HandleFunc(\"/a\", h)\n\tsub.HandleFunc(\"/b\", h)\n\tmux.Handle(\"/sub/\", sub)\n"+
+		"\tgo http.ListenAndServe(\":81\", mux)\n"+
+		"\tsrv := &http.Server{Addr: \":80\", Handler: authMW(mux)}\n\t_ = srv.ListenAndServe()\n}\n\n"+
+		"func authMW(next http.Handler) http.Handler { return next }\n"+httpH)
+	if len(r.Wrappers) != 2 {
+		dump(t, r)
+		t.Fatalf("wrappers = %+v", r.Wrappers)
+	}
+	mux := routerOfRoute(t, r, "/a")
+	var bare, wrapped int
+	for _, w := range r.Wrappers {
+		if w.Router != mux.ID {
+			t.Fatalf("wrapper on %s, want the root mux %s", w.Router, mux.ID)
+		}
+		if w.Middleware == nil {
+			t.Fatalf("middleware list must be empty, not nil: %+v", w)
+		}
+		if len(w.Middleware) == 0 {
+			bare++
+		} else {
+			wrapped++
+		}
+	}
+	if bare != 1 || wrapped != 1 {
+		t.Fatalf("bare=%d wrapped=%d", bare, wrapped)
+	}
+	// a single bare serve is still recorded, with an empty list
+	r = one(t, "nethttp", httpHead+
+		"func main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"/a\", h)\n"+
+		"\thttp.ListenAndServe(\":80\", mux)\n}\n\n"+httpH)
+	if len(r.Wrappers) != 1 || r.Wrappers[0].Middleware == nil || len(r.Wrappers[0].Middleware) != 0 {
+		dump(t, r)
+		t.Fatalf("wrappers = %+v", r.Wrappers)
+	}
+}
+
+// An RPC whose signature is neither unary nor stream has kind "unknown": a stream
+// interceptor (the only kind registered here) must not be taken as covering it.
+func TestGrpcStreamInterceptorDoesNotCoverUnknownKind(t *testing.T) {
+	impl := "type srv struct{}\n\n" +
+		"func (s *srv) Get(a, b, c string) {}\n" +
+		"func (s *srv) Watch(id string, stream grpc.ServerStream) error { return nil }\n"
+	r := grpcApp(t, "grpc.StreamInterceptor(authS)", impl)
+	if len(r.Wrappers) != 1 || !r.Wrappers[0].Conditional || !hasNote(r, "gRPC interceptors cover only stream RPCs; main.go:") {
+		dump(t, r)
+		t.Fatalf("an unknown-kind method is never covered: %+v %v", r.Wrappers, r.Notes)
+	}
+}

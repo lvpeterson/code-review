@@ -339,14 +339,18 @@ relative to the route decorator.
 - **javascript**: `tree-sitter` with the `tree-sitter-javascript`/
   `tree-sitter-typescript` grammars -- prebuilt wheels, no Node.js or
   compiler required either.
-- **go**: `tree-sitter-go`.
+- **go**: the `go-ir` helper (`tools/go-ir`, built on `go/packages`) produces the fact model
+  and needs Go 1.26+ on PATH. `tree-sitter-go` only drives the degraded front end,
+  used when Go is missing or too old and the scan was started with `--allow-degraded`
+  (its findings are marked REVIEW). See `languages/go/README.md`.
 - **dotnet**: `tree-sitter-c-sharp`. tree-sitter gives real start/end
   positions natively here, unlike javalang for Spring, which needed manual
   brace-counting (`_method_end_line()`).
 - **ruby**: `tree-sitter-ruby`.
 
-All five tree-sitter grammars are prebuilt wheels (no JDK/Node/Go/.NET/Ruby
-toolchain needed on the machine actually running this tool) -- every
+All five tree-sitter grammars are prebuilt wheels (no JDK/Node/.NET/Ruby
+toolchain needed on the machine actually running this tool; Go needs its
+toolchain only for the full-fidelity `go-ir` helper) -- every
 `languages/<lang>/_ts_utils.py` is the same trivial node-text/walk-helper
 pattern duplicated per language rather than shared, matching this repo's
 existing convention (`_ast_utils.py` is the one deliberately shared module,

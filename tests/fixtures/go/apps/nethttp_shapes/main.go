@@ -1,6 +1,9 @@
 package main
 
-import "net/http"
+import (
+	"net/http"
+	"strings"
+)
 
 type token struct{ Valid bool }
 
@@ -22,6 +25,11 @@ func main() {
 	mux.Handle("/label", labelled(http.HandlerFunc(h)))
 	mux.Handle("/init", switchInit(http.HandlerFunc(h)))
 	mux.Handle("/benign", benignInit(http.HandlerFunc(h)))
+	mux.Handle("/conj", presenceConjunction(http.HandlerFunc(h)))
+	mux.Handle("/pathscoped", pathScoped(http.HandlerFunc(h)))
+	mux.Handle("/methodscoped", methodScoped(http.HandlerFunc(h)))
+	mux.Handle("/presence", presenceDeny(http.HandlerFunc(h)))
+	mux.Handle("/basic", basicTerms(http.HandlerFunc(h)))
 }
 
 func singlePath(next http.Handler) http.Handler {
@@ -157,6 +165,63 @@ func benignInit(next http.Handler) http.Handler {
 		switch v := r.Header.Get("X-Mode"); v {
 		case "a":
 			println(v)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// presenceConjunction denies only a present, wrong token: an absent one passes.
+func presenceConjunction(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tok := r.Header.Get("Authorization"); tok != "" && tok != "secret" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// pathScoped denies only under one path prefix.
+func pathScoped(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/admin") && r.Header.Get("Authorization") == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// methodScoped nests the credential test under a method test.
+func methodScoped(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			if r.Header.Get("Authorization") == "" {
+				http.Error(w, "no", 401)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// presenceDeny rejects requests that carry a credential.
+func presenceDeny(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// basicTerms: every term is a credential test and each means absent or invalid.
+func basicTerms(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if user, pass, ok := r.BasicAuth(); !ok || user != "admin" || pass != "secret" {
+			http.Error(w, "no", 401)
+			return
 		}
 		next.ServeHTTP(w, r)
 	})

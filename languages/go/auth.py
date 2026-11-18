@@ -14,6 +14,8 @@ from languages.go.routes import full_path, router_chain, router_prefix
 from languages.go.tables import Tables, load_tables
 
 NON_DENYING = ("benign", "never_denies")  # "benign" only ever comes from the catalog
+ALSO_SERVED = "also served without the wrapper at "
+ROOT_KINDS = ("wrapper", "interceptor")
 PRODUCER_BEHAVIOURS = ("denies", "never_denies", "fail_open", "unknown")
 
 
@@ -135,11 +137,17 @@ def _chain(route: RouteFact, facts: Facts) -> tuple[list[_Entry], list[str]]:
             continue
         entries.append(_Entry(u.middleware, "global use", u.conditional))
 
-    for w in facts.root_wrappers:
-        if w.router in ids:
-            kind = "interceptor" if fw == "grpc" else "wrapper"
-            for m in w.middleware:
-                entries.append(_Entry(m, kind, w.conditional))
+    tables = load_tables()
+    served = [w for w in facts.root_wrappers if w.router in ids]
+    for w in served:
+        kind = "interceptor" if fw == "grpc" else "wrapper"
+        for m in w.middleware:
+            entries.append(_Entry(m, kind, w.conditional))
+    # one serve call wraps the router and another does not: the wrapper alone does not
+    # protect what the bare server also serves
+    bare = [w for w in served if not any(_classify_reason(m, tables)[0] == "denies" for m in w.middleware)]
+    if bare and len(bare) < len(served):
+        reasons.append(f"{ALSO_SERVED}{bare[0].file}:{bare[0].line}")
 
     for m in route.middleware:
         entries.append(_Entry(m, "route"))
@@ -147,7 +155,6 @@ def _chain(route: RouteFact, facts: Facts) -> tuple[list[_Entry], list[str]]:
     for e in entries:
         if e.conditional:
             reasons.append(f"middleware {e.ref.name} is applied conditionally")
-    tables = load_tables()
     if not any(not e.conditional and _classify_reason(e.ref, tables)[0] == "denies" for e in entries):
         reasons.extend(_unlinked_router_reasons(route, facts, ids, tables))
     return entries, reasons
@@ -185,12 +192,12 @@ def resolve(route: RouteFact, facts: Facts, tables: Tables) -> AuthVerdict:
     entries, reasons = _chain(route, facts)
     refs = [e.ref for e in entries]
     unsure: list[str] = []
-    denier: _Entry | None = None
+    denying: list[_Entry] = []
     for e in entries:
         beh, why = _classify_reason(e.ref, tables)
         if beh == "denies":
-            if not e.conditional and denier is None:
-                denier = e
+            if not e.conditional:
+                denying.append(e)
         elif beh == "fail_open":
             unsure.append(f"middleware {e.ref.name} fails open")
         elif beh in NON_DENYING:
@@ -202,6 +209,9 @@ def resolve(route: RouteFact, facts: Facts, tables: Tables) -> AuthVerdict:
         else:
             unsure.append(f"middleware {e.ref.name}: {why}")
 
+    if any(r.startswith(ALSO_SERVED) for r in reasons):
+        denying = [e for e in denying if e.where not in ROOT_KINDS]
+    denier = denying[0] if denying else None
     if denier is not None:
         cav = _caveat(denier.ref, tables)
         out = [f"{denier.ref.name}: {cav}"] if cav else []

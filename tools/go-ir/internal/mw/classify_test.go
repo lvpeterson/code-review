@@ -909,3 +909,148 @@ func earlyNil(c *fiber.Ctx) error {
 	want(t, w.classify(t, "noNext", "fiber"), "unknown", false, "fiber middleware ends without Next")
 	want(t, w.classify(t, "earlyNil", "fiber"), "unknown", false, "fiber middleware ends without Next")
 }
+
+const scopedWant = "deny condition is conjunctive, path-scoped or inverted"
+
+// A deny counts as credential-tied only when every term of its condition (and of
+// every enclosing condition) is credential-derived and the credential test is an
+// absence or invalid test.
+func TestDenyConditionPolarityAndScope(t *testing.T) {
+	w := build(t, "nethttp", map[string]string{"main.go": `package main
+
+import (
+	"net/http"
+	"strings"
+)
+
+func main() {}
+
+func presenceConj(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tok := r.Header.Get("Authorization"); tok != "" && tok != "secret" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func pathScoped(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/admin") && r.Header.Get("Authorization") == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func methodScoped(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			if r.Header.Get("Authorization") == "" {
+				http.Error(w, "no", 401)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func elseScoped(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "OPTIONS" {
+			next.ServeHTTP(w, r)
+			return
+		} else if r.Header.Get("Authorization") == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func presenceDeny(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func disjunctionWithOther(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" || r.Method == "TRACE" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func basicTerms(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if user, pass, ok := r.BasicAuth(); !ok || user != "admin" || pass != "secret" {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func absentOrInvalid(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := r.Header.Get("Authorization")
+		if tok == "" || !strings.HasPrefix(tok, "Bearer ") || len(tok) < 8 {
+			http.Error(w, "no", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func validElse(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := r.Header.Get("Authorization")
+		if tok != "" {
+			next.ServeHTTP(w, r)
+		} else {
+			http.Error(w, "no", 401)
+		}
+	})
+}
+
+func handlerNested(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "POST" {
+		if r.Header.Get("Authorization") == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+	}
+}
+
+func handlerClean(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") == "" {
+		http.Error(w, "no", 401)
+		return
+	}
+}
+`, "handlers.go": "package main\n"})
+	for _, name := range []string{"presenceConj", "pathScoped", "methodScoped", "elseScoped", "presenceDeny", "disjunctionWithOther"} {
+		want(t, w.classify(t, name, "net_http"), "unknown", true, scopedWant)
+	}
+	for _, name := range []string{"basicTerms", "absentOrInvalid", "validElse"} {
+		got := w.classify(t, name, "net_http")
+		if got.Behaviour != "denies" || got.Reason != "" {
+			t.Fatalf("%s = %+v, want denies", name, got)
+		}
+	}
+	if got := w.handler(t, "handlerNested", "net_http"); got != "unknown" {
+		t.Fatalf("handlerNested = %q, want unknown", got)
+	}
+	if got := w.handler(t, "handlerClean", "net_http"); got != "denies" {
+		t.Fatalf("handlerClean = %q, want denies", got)
+	}
+}

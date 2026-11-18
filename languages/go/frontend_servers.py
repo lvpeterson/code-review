@@ -16,15 +16,16 @@ def _unparen(node: Node | None) -> Node | None:
 
 class ServerOps:
     def _on_serve(self, n: Node, handler: Node, ctx, extra_cond: bool = False) -> None:
-        """A served handler: wrappers around a router become a root wrapper of it."""
+        """A served handler: wrappers around a router become a root wrapper of it (an empty
+        one when the router is served bare)."""
         terminal, wrappers, _ = self._unwrap(handler, ctx)
         cond = extra_cond or any(self._ambig_key(w, ctx) in self.ambig for w in wrappers)
         refs = self._wrapper_refs(wrappers, ctx, "net_http")
-        if not refs:
-            return
         rid = self._resolve_router(terminal, ctx) if terminal.type in ("identifier", "selector_expression") else None
-        if rid is None and _t(terminal) == "nil":
+        if rid is None and _t(terminal) == "nil" and refs:
             rid = self._default_mux_id(ctx, n)
+        # a serve call without a wrapper is recorded too (empty middleware list): a router
+        # served both bare and wrapped is not protected by the wrapper alone
         if rid:
             self.wrappers.append({"router": rid, "middleware": refs,
                                   "conditional": cond or self._conditional(n, ctx),

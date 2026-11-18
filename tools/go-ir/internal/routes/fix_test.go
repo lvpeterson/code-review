@@ -8,9 +8,12 @@ func TestConditionalServerHandlerWriteIsConditionalWrapper(t *testing.T) {
 		"func main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"/a\", h)\n"+
 		"\tsrv := &http.Server{Handler: mux}\n\tif cfg.Auth {\n\t\tsrv.Handler = authMW(mux)\n\t}\n\t_ = srv.ListenAndServe()\n}\n\n"+
 		"func authMW(next http.Handler) http.Handler { return next }\n"+httpH)
-	if len(r.Wrappers) != 1 || !r.Wrappers[0].Conditional {
+	// the literal's bare handler and the wrapped write are both possible: a bare wrapper
+	// (empty middleware list) and the wrapped one, both conditional
+	if len(r.Wrappers) != 2 || !r.Wrappers[0].Conditional || !r.Wrappers[1].Conditional ||
+		len(r.Wrappers[0].Middleware)+len(r.Wrappers[1].Middleware) != 1 {
 		dump(t, r)
-		t.Fatalf("a Handler written in a branch gives a conditional wrapper: %+v", r.Wrappers)
+		t.Fatalf("a Handler written in a branch gives conditional wrappers: %+v", r.Wrappers)
 	}
 	// two unconditional writes: the last may not be the one that runs, so still conditional
 	r = one(t, "nethttp", httpHead+

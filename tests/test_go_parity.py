@@ -25,7 +25,12 @@ EXPECTED_DEGRADED = {
     "nogomod": "load failed",
 }
 # Apps whose fixture declares no routes at all (verified against the helper facts).
-EXPECTED_NO_ROUTES = {"broken", "fiber_shapes", "newergo", "nodots", "nogomod", "workspace", "wsfail"}
+EXPECTED_NO_ROUTES = {"broken", "newergo", "nodots", "nogomod", "workspace", "wsfail"}
+# Apps whose route states are fixed by hand, by full path (both producers must give them).
+EXPECTED_STATES = {
+    # one mux (and a mounted sub-mux) served both wrapped and bare; a second mux only wrapped
+    "nethttp_multiserve": {"/a": "unknown", "/b": "unknown", "/only": "protected"},
+}
 
 
 def _apps():
@@ -50,6 +55,7 @@ def _scan(path):
 
 def test_every_app_is_classified():
     assert set(EXPECTED_DEGRADED) <= set(_apps()) and EXPECTED_NO_ROUTES <= set(_apps())
+    assert set(EXPECTED_STATES) <= set(_apps())
 
 
 @pytest.mark.parametrize("name", _apps())
@@ -61,13 +67,20 @@ def test_helper_and_degraded_agree(name, apps, go_helper, monkeypatch):
     else:
         assert h_model.degraded is None, h_model.degraded
         assert h_model.facts.producer == "go-ir", h_model.facts.producer
-    if name not in EXPECTED_NO_ROUTES:
+    if name in EXPECTED_NO_ROUTES:
+        assert not helper_routes, f"{name}: expected no routes, helper found {sorted(helper_routes)}"
+    else:
         assert helper_routes, f"{name}: helper found no routes"
     with monkeypatch.context() as mp:
         mp.setattr(helper, "find_go", lambda: None)
         d_model, degraded_routes = _scan(target)
     assert d_model.facts.producer == "frontend_ts" and d_model.degraded
     model.clear_cache()
+    if name in EXPECTED_NO_ROUTES:
+        assert not degraded_routes, f"{name}: expected no routes, degraded found {sorted(degraded_routes)}"
+    for path, state in EXPECTED_STATES.get(name, {}).items():
+        for who, found in (("helper", helper_routes), ("degraded", degraded_routes)):
+            assert {k[2]: v for k, v in found.items()}.get(path) == state, (name, who, path, found)
     missing = set(degraded_routes) - set(helper_routes)
     assert not missing, f"{name}: degraded-only routes {sorted(missing)}"
     for key, d_state in degraded_routes.items():

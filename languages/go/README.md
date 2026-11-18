@@ -33,6 +33,12 @@ heuristics. Unknown is never clean: an unclassified middleware, an incomplete
 router, a conditional or order-unknown registration makes the route unknown
 unless something unconditionally denies.
 
+Catalog middleware that takes a `Skipper`, `Next`, `ErrorHandler` or
+`ContinueOnIgnoredError` option (echo `BasicAuth`/`KeyAuth`/`JWT`, fiber
+`basicauth`/`keyauth`/`jwt`) is treated as denying; the option itself is not
+analysed (a skipper can let requests through). The caveat appears in the
+auth reasons only.
+
 ## Rules (`rules_auth.py`)
 
 - **GO-AUTHZ-001** -- route with no auth found (confidence none) or not
@@ -62,8 +68,21 @@ holds the tree-sitter helpers those scans use.
 - Early exits written as labelled loops or bare blocks are not modelled when
   deciding whether a middleware denies; such a middleware is classified
   conservatively (never counted as denying).
-- Condition polarity is not checked: a deny branch counts when its condition
-  derives from credential data, whichever way the test reads.
+- A deny counts as credential-tied only when every term of its condition and
+  of every enclosing condition (loops excluded) derives from credential data
+  and the credential test reads as absent or invalid (`== ""`, `== nil`,
+  `len(..) == 0`, `!ok`, `err != nil` from a parse or verify call). A
+  non-credential conjunct or disjunct, a non-credential enclosing branch
+  (including the `else` of one), or a presence test (`!= ""`, `!= nil`)
+  makes the middleware or handler unknown with the reason "deny condition is
+  conjunctive, path-scoped or inverted". A guard that returns early before the
+  credential test (`if r.Method == "OPTIONS" { next; return }`) is not an
+  enclosing condition and is not examined.
+- A router served by more than one `http.Serve*` call is protected by a root
+  wrapper only when every serve call is wrapped with a denying middleware: a
+  bare serve is recorded as a root wrapper with an empty middleware list and
+  the route is unknown ("also served without the wrapper at <file>:<line>").
+  A bare `http.ListenAndServe(addr, nil)` (default mux) is not recorded.
 - In the degraded front end, credential taint follows source order, not the
   control-flow graph (the helper runs the same algorithm over the same
   source order; the parity test checks that the two do not disagree on safety).

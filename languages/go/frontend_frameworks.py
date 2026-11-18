@@ -108,6 +108,9 @@ def _router_origin(ident: str, fn_node: Node, imports: dict[str, str],
 
 _REGISTER_RE = re.compile(r"^Register(\w+)Server$")
 _SERVICE_DESC_RE = re.compile(r"^(\w+)_ServiceDesc$")
+# server-side stream parameter types: grpc.ServerStream, generated pb.Svc_MethodServer and the
+# generic grpc.ServerStreamingServer / ClientStreamingServer / BidiStreamingServer
+_STREAM_TYPE_RE = re.compile(r"(?:^|\.)(?:ServerStream|\w+_\w+Server|(?:Server|Client|Bidi)StreamingServer)(?:\[|$)")
 _PLAIN_TYPE_RE = re.compile(r"^[A-Za-z_]\w*$")
 _LITERAL_PARENTS = ("inline_group", "subrouter_fn")
 
@@ -404,7 +407,8 @@ class FrameworkOps:
 
     @staticmethod
     def _rpc_kind(decl: Node) -> str:
-        """"unary" for (ctx context.Context, req) with two results; anything else counts as stream."""
+        """"stream" when a parameter is a server stream, "unary" for (ctx context.Context, req)
+        with two results, otherwise "unknown" (never covered by any interceptor)."""
         def count(lst: Node | None) -> int:
             if lst is None:
                 return 0
@@ -413,12 +417,14 @@ class FrameworkOps:
             return sum(max(1, len(d.children_by_field_name("name"))) for d in lst.named_children
                        if d.type in ("parameter_declaration", "variadic_parameter_declaration"))
         params = decl.child_by_field_name("parameters")
-        first = next((d for d in (params.named_children if params is not None else [])
-                      if d.type == "parameter_declaration"), None)
-        first_ty = _t(first.child_by_field_name("type")) if first is not None else ""
+        decls = [d for d in (params.named_children if params is not None else [])
+                 if d.type == "parameter_declaration"]
+        if any(_STREAM_TYPE_RE.search(_t(d.child_by_field_name("type")).lstrip("*")) for d in decls):
+            return "stream"
+        first_ty = _t(decls[0].child_by_field_name("type")) if decls else ""
         unary = (count(params) == 2 and first_ty.endswith("context.Context")
                  and count(decl.child_by_field_name("result")) == 2)
-        return "unary" if unary else "stream"
+        return "unary" if unary else "unknown"
 
     def _finish_grpc(self) -> None:
         """Interceptors only run for the RPC kinds they were registered for."""

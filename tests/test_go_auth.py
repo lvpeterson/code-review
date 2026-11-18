@@ -375,3 +375,42 @@ def test_unlinked_router_reason_skipped_when_chain_has_denier_and_other_framewor
     assert verdict(f).state == "protected"
     f = facts(rtrs, [route(rtr="r1", seq=1)], [use(rtr="e", mw=DENY, seq=None)])
     assert not any("unlinked" in r for r in verdict(f).reasons)
+
+
+def _wrapper(router_id, mw, line):
+    return {"router": router_id, "middleware": list(mw), "conditional": False,
+            "file": "main.go", "line": line}
+
+
+def test_router_served_bare_and_wrapped_is_unknown():
+    rtrs = [router("m", "net_http", "mux"),
+            router("sub", "net_http", "subrouter", parent="m", prefix="/b")]
+    wrappers = [_wrapper("m", [DENY], 3), _wrapper("m", [], 4)]
+    for rtr in ("m", "sub"):
+        f = facts(rtrs, [route(rtr=rtr, fw="net_http")], wrappers=wrappers)
+        v = verdict(f)
+        assert v.state == "unknown", rtr
+        assert "also served without the wrapper at main.go:4" in v.reasons
+
+
+def test_router_served_through_a_wrapper_that_does_not_deny_is_unknown():
+    wrappers = [_wrapper("m", [DENY], 3), _wrapper("m", [ref("Log", "never_denies")], 4)]
+    f = facts([router("m", "net_http", "mux")], [route(rtr="m", fw="net_http")], wrappers=wrappers)
+    v = verdict(f)
+    assert v.state == "unknown" and "also served without the wrapper at main.go:4" in v.reasons
+
+
+def test_every_serve_wrapped_or_a_route_level_denier_stays_protected():
+    mux = [router("m", "net_http", "mux")]
+    both = [_wrapper("m", [DENY], 3), _wrapper("m", [DENY], 4)]
+    assert verdict(facts(mux, [route(rtr="m", fw="net_http")], wrappers=both)).state == "protected"
+    mixed = [_wrapper("m", [DENY], 3), _wrapper("m", [], 4)]
+    f = facts(mux, [route(rtr="m", fw="net_http", mw=[DENY])], wrappers=mixed)
+    assert verdict(f).state == "protected"
+
+
+def test_a_single_bare_serve_is_unprotected_as_before():
+    f = facts([router("m", "net_http", "mux")], [route(rtr="m", fw="net_http")],
+              wrappers=[_wrapper("m", [], 4)])
+    v = verdict(f)
+    assert v.state == "unprotected" and v.reasons == []

@@ -27,6 +27,7 @@ _CRED_FIXED_RE = re.compile(r"Authorization|\.Cookies?\(|BasicAuth\(|[Bb]earer")
 _CRED_ACCESS_RE = re.compile(
     r'(?:Header\.(?:Get|Values)|GetHeader|Query\(\)\.Get|Query|Form\.Get|FormValue|PostForm|Cookie|Param|'
     r'\b(?:md|meta|metadata)\.(?:Get|Values))\(\s*"([^"]*)"')
+_SCOPED = "deny condition is conjunctive, path-scoped or inverted"
 _AUTH_CALLEE_RE = re.compile(r"(?i)auth|token|session|jwt|permission|acl|login|credential")
 
 
@@ -133,6 +134,9 @@ class _St(NamedTuple):
     w: bool = False    # gin: a response written without Abort
     wc: bool = False
     we: bool = False
+    ic: bool = False   # innermost branch condition is a credential absence/invalid test
+    x: bool = False    # an enclosing branch condition is not wholly credential-derived
+    k: bool = False    # the first deny was credential-tied (ic and not x at that point)
 
 
 def _apply(q: _St, nx: bool, dn: bool, un: bool, wr: bool = False) -> _St:
@@ -144,6 +148,8 @@ def _apply(q: _St, nx: bool, dn: bool, un: bool, wr: bool = False) -> _St:
         q = q._replace(db=True)
     if un and not q.d and not dn:
         q = q._replace(u=True)
+    if dn and not q.d:
+        q = q._replace(k=q.ic and not q.x)
     return q._replace(n=q.n or nx, d=q.d or dn)
 
 
@@ -205,6 +211,7 @@ class _Analysis:
     deny_data: bool = False
     deny_general: bool = False
     deny_other: bool = False
+    deny_scoped: bool = False
     early: str | None = None
     factory: bool = False
     fall_open: bool = False
@@ -407,6 +414,60 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             if not _is_case_or_block(part) and part.type != "comment" and any(effects(part)):
                 a.unmodelled = "call in a loop or switch header is not modelled"
 
+    def unparen(n):
+        while n is not None and n.type == "parenthesized_expression" and n.named_children:
+            n = n.named_children[0]
+        return n
+
+    def is_err_var(vname, pos, reads):
+        tracked = _latest(eassign, vname, pos)
+        return tracked if tracked is not None else (
+            reads and "err" in vname.lower() and vname not in eassign)
+
+    def is_len_call(n):
+        func = n.child_by_field_name("function") if n is not None and n.type == "call_expression" else None
+        return func is not None and func.type == "identifier" and _t(func) == "len"
+
+    def leaf_polarity(n, reads):
+        """"abs" when the leaf is true on an absent or invalid credential, "pres" when it is
+        true on a present or valid one, None when the direction is not known."""
+        if n.type != "binary_expression":
+            return "pres"   # a bare boolean (ok, valid, validate(tok)) is true when valid
+        op = _t(n.child_by_field_name("operator"))
+        left, right = unparen(n.child_by_field_name("left")), unparen(n.child_by_field_name("right"))
+        if op in ("==", "!="):
+            for val, lit in ((left, right), (right, left)):
+                if _t(lit) in ('""', "``", "nil"):
+                    if _t(lit) == "nil" and val.type == "identifier" and is_err_var(_t(val), n.start_byte, reads):
+                        return "abs" if op == "!=" else "pres"
+                    return "abs" if op == "==" else "pres"
+            if (is_len_call(left) and _t(right) == "0") or (is_len_call(right) and _t(left) == "0"):
+                return "abs" if op == "==" else "pres"
+            return "pres" if op == "==" else "abs"
+        if op in (">", ">=", "<", "<=") and is_len_call(left) and right.type == "int_literal":
+            return "pres" if op in (">", ">=") else "abs"
+        return None
+
+    def cond_info(n, reads):
+        """(every term credential-derived, the true branch means a credential is absent or
+        invalid, the false branch means the same) for a branch condition."""
+        n = unparen(n)
+        if n.type == "unary_expression" and _t(n.child_by_field_name("operator")) == "!":
+            a_, c_, e_ = cond_info(n.child_by_field_name("operand"), reads)
+            return a_, e_, c_
+        if n.type == "binary_expression" and _t(n.child_by_field_name("operator")) in ("&&", "||"):
+            lt, rt = (cond_info(n.child_by_field_name(f), reads) for f in ("left", "right"))
+            return lt[0] and rt[0], lt[1] and rt[1], lt[2] and rt[2]
+        pol = leaf_polarity(n, reads)
+        return reads_cred(n), pol == "abs", pol == "pres"
+
+    def switch_clean(s):
+        tag = s.child_by_field_name("value")
+        if tag is not None:
+            return reads_cred(tag)
+        vals = [c.child_by_field_name("value") for c in s.named_children if c.type == "expression_case"]
+        return bool(vals) and all(v is not None and reads_cred(v) for v in vals)
+
     byp = {"open": False, "through": False, "writer": False}
 
     def note_exit(st):
@@ -447,18 +508,23 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             mixed = (has_ne and "&&" in ctext) or (has_eq and "||" in ctext)
             err_cons = has_ne or (has_eq and mixed)
             err_other = has_eq or (has_ne and mixed)
-            ins = {st._replace(g=st.g or reads, c=st.c or creds) for st in states}
-            cons = run_block(_stmts(s.child_by_field_name("consequence")),
-                             {st._replace(e=st.e or err_cons) for st in ins})
+            all_cred, abs_cons, abs_else = (cond_info(cond, reads) if cond is not None
+                                            else (False, False, False))
+            cons_stmts = _stmts(s.child_by_field_name("consequence"))
             alt = s.child_by_field_name("alternative")
-            ins_o = {st._replace(e=st.e or err_other) for st in ins}
-            if alt is None:
-                other = {st._replace(e=st.e or err_other) for st in states}
-            elif alt.type == "if_statement":
-                other = run_stmt(alt, ins_o)
-            else:
-                other = run_block(_stmts(alt), ins_o)
-            return cons | other
+            result: set[_St] = set()
+            for st in states:
+                base = st._replace(g=st.g or reads, c=st.c or creds, x=st.x or not all_cred)
+                cons = run_block(cons_stmts, {base._replace(e=st.e or err_cons, ic=all_cred and abs_cons)})
+                ins_o = base._replace(e=st.e or err_other, ic=all_cred and abs_else)
+                if alt is None:
+                    other = {st._replace(e=st.e or err_other)}
+                elif alt.type == "if_statement":
+                    other = run_stmt(alt, {ins_o})
+                else:
+                    other = run_block(_stmts(alt), {ins_o})
+                result |= {q._replace(ic=st.ic, x=st.x) for q in cons | other}
+            return result
         if t == "block":
             return run_block(_stmts(s), states)
         if t == "labeled_statement":
@@ -469,10 +535,14 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             return run_stmt(inner[-1], states) if inner else states
         if t in _LOOPS:
             header(s)
+            poison = t in ("type_switch_statement", "select_statement") or (
+                t == "expression_switch_statement" and not switch_clean(s))
             out = set(states)
             for part in s.named_children:
                 if part.type == "block" or part.type.endswith("_case") or part.type == "default_case":
-                    out |= run_block(_stmts(part), set(states))
+                    for st in states:
+                        run = st._replace(x=st.x or (poison and part.type != "block"))
+                        out |= {q._replace(x=st.x) for q in run_block(_stmts(part), {run})}
             return out
         nx, dn, un, wr = effects(s)
         if t == "return_statement":
@@ -494,8 +564,10 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             a.early = ("fiber middleware ends without Next" if framework == "fiber"
                        else "falls off the end without calling next")
     for st in exits:
-        if not st.n and st.d and st.c:
+        if not st.n and st.d and st.k:
             a.deny_data = True
+        elif not st.n and st.d and st.c:
+            a.deny_scoped = True
         elif not st.n and st.d and st.g:
             a.deny_general = True
         elif not st.n and st.d:
@@ -506,7 +578,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     if any(st.u for st in exits):
         a.uncertain = True
     a.fall_open, a.fall_through, a.writer_through = byp["open"], byp["through"], byp["writer"]
-    if a.deny_data and any(st.n and not st.d and st.e for st in exits):
+    if (a.deny_data or a.deny_scoped) and any(st.n and not st.d and st.e for st in exits):
         a.fail_open = True
     text = _t(fn_node)
     a.reads_creds = bool(_CRED_RE.search(text))
@@ -546,6 +618,10 @@ def _classify_middleware(fn_node: Node, src: bytes, framework: str,
         return "unknown", a.reads_creds, "helper denies on some paths only"
     if a.deny_data:
         return ("fail_open" if a.fail_open else "denies"), a.reads_creds, None
+    if a.deny_scoped:
+        if a.fail_open:
+            return "fail_open", a.reads_creds, None
+        return "unknown", a.reads_creds, _SCOPED
     if a.deny_general:
         return "unknown", a.reads_creds, "deny not tied to credentials"
     if a.deny_other:
@@ -563,6 +639,6 @@ def _classify_handler(fn_node: Node, framework: str, siblings: dict[str, Node] |
         return "unknown"
     if a.deny_data:
         return "denies"
-    if a.deny_general or a.deny_other or a.auth_calls:
+    if a.deny_scoped or a.deny_general or a.deny_other or a.auth_calls:
         return "unknown"
     return "none"

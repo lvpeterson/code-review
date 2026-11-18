@@ -49,7 +49,8 @@ type event struct {
 }
 
 // onServe handles http.ListenAndServe(addr, h) and srv.ListenAndServe() with
-// the handler h: wrappers around a router become a root wrapper of it.
+// the handler h: wrappers around a router become a root wrapper of it (an empty
+// one when the router is served bare).
 func (s *scan) onServe(call *ast.CallExpr, handler ast.Expr, c *fnCtx, st wstate) {
 	terminal, wrappers, _, ro := s.unwrapRouter(handler, c, 0)
 	for _, w := range wrappers {
@@ -64,8 +65,10 @@ func (s *scan) onServe(call *ast.CallExpr, handler ast.Expr, c *fnCtx, st wstate
 		return
 	}
 	refs := s.wrapperRefs(wrappers, c, ro.resolution, ro.fw)
-	if len(refs) == 0 {
-		return
+	if refs == nil {
+		// served bare: recorded with an empty middleware list, so a router that is
+		// also served through a wrapper is not taken as protected by the wrapper alone
+		refs = []mwRef{}
 	}
 	s.addWrapper(call, ro, refs, c, st)
 }

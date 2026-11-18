@@ -46,5 +46,25 @@
   "viaMaybeFall": [
     "unknown",
     "helper denies on some paths only"
+  ],
+  "presenceConjunction": [
+    "unknown",
+    "deny condition is conjunctive, path-scoped or inverted"
+  ],
+  "pathScoped": [
+    "unknown",
+    "deny condition is conjunctive, path-scoped or inverted"
+  ],
+  "methodScoped": [
+    "unknown",
+    "deny condition is conjunctive, path-scoped or inverted"
+  ],
+  "presenceDeny": [
+    "unknown",
+    "deny condition is conjunctive, path-scoped or inverted"
+  ],
+  "basicTerms": [
+    "denies",
+    null
   ]
 }

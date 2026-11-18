@@ -2,5 +2,6 @@
   "passOn": ["never_denies", null],
   "denies": ["denies", null],
   "noNext": ["unknown", "fiber middleware ends without Next"],
-  "earlyNil": ["unknown", "fiber middleware ends without Next"]
+  "earlyNil": ["unknown", "fiber middleware ends without Next"],
+  "presenceConj": ["unknown", "deny condition is conjunctive, path-scoped or inverted"]
 }
