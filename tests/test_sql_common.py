@@ -326,4 +326,4 @@ def test_many_candidates_on_one_long_line_scan_quickly(tmp_path, rep):
     text = unit((rep * (19000 // len(rep))) + "\n")
     t0 = time.process_time()
     scan(tmp_path, text)
-    assert time.process_time() - t0 < 20
+    assert time.process_time() - t0 < 5
