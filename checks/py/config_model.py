@@ -43,6 +43,11 @@ _DEPLOYMENT_SOURCES = frozenset({
     "configparser.ConfigParser", "configparser.RawConfigParser"})
 _DEPLOYMENT_METHODS = frozenset({"get", "items", "copy", "read", "read_text", "read_bytes", "keys", "values",
                                  "as_dict", "to_dict"})
+_DICT_READS = frozenset({"get", "items", "keys", "values", "copy", "__contains__", "__getitem__", "__iter__", "__len__",
+                         "read", "read_text", "read_bytes", "as_dict", "to_dict", "sections", "options", "has_section",
+                         "has_option", "getboolean", "getint", "getfloat"})
+_SAFE_CALLS = frozenset({"dict", "len", "list", "tuple", "set", "frozenset", "sorted", "str", "repr", "print", "bool",
+                         "isinstance", "any", "all", "sum", "min", "max", "enumerate", "zip", "iter", "id", "type"})
 _SETTINGS_INJECTORS = ("split_settings.", "django_heroku.")
 _CURRENT_APP = frozenset({"flask.current_app", "flask.globals.current_app"})
 _FLASK_CTORS = frozenset({"flask.Flask", "flask.app.Flask"})
@@ -2019,6 +2024,16 @@ _BENIGN_CALLS = frozenset({"print", "isinstance", "len", "id", "repr", "type", "
                            "bool", "list", "tuple", "dict", "set", "sorted", "iter", "next"})
 
 
+class _Fx:
+    """What the code does to the dicts a deployment source goes through before it is applied."""
+
+    def __init__(self, line: int):
+        self.line = line  # where it is applied
+        self.changes: list = []  # (key, Value)
+        self.wild = False  # something that cannot be read
+        self.removed = False  # a key may have been taken out again
+
+
 class _Walk(_Ev):
     def __init__(self, ctx: _Ctx, mi: _Mod, kind: str, standalone: bool = False, inline: bool = False):
         super().__init__(ctx, mi, self._look)
@@ -2041,6 +2056,8 @@ class _Walk(_Ev):
         self.cond = 0  # > 0 inside a branch, loop or try that may not run
         self.depth = 0
         self.stack: frozenset = frozenset()
+        self.entry_params: dict = {}  # a parameter's value when the function was entered
+        self._seen: set = set()  # names whose bindings are being read
 
     # -- state --
 
@@ -2110,6 +2127,7 @@ class _Walk(_Ev):
                 v = self.ev(defaults[p.arg])
             else:
                 v = self.unk(p, _ParamRef(p.arg))
+            self.entry_params[p.arg] = v
             self.set(p.arg, v)
 
     # -- branching --
@@ -2672,11 +2690,19 @@ class _Walk(_Ev):
     def _opaque(self, app: _App, *srcs) -> None:
         """A config source that cannot be read was applied. When it comes only from the deployment
         (environment, a library file or loader, a parameter nobody gave a value) the values read so
-        far stay; any other source may have set or replaced any key, so every one of them is unknown.
-        Keys written after it are exact again."""
+        far stay, and so do the keys the code sets on the loaded dict before applying it (`c["K"] = v`);
+        anything else done to it, or any other source, may have set or replaced any key, so every one
+        of them is unknown. Keys written after it are exact again."""
         app.complete = False
-        if not srcs or not all(self._deployment(a) for a in srcs):
+        fx = _Fx(max([getattr(a, "lineno", 0) or 0 for a in srcs] or [0]))
+        if not srcs or not all(self._deployment(a, 0, fx) for a in srcs) or fx.wild:
             app.vals = {k: _soften(v) for k, v in app.vals.items()}
+            if srcs and fx.wild:
+                for _o, k, v in sorted(fx.changes, key=lambda c: c[0]):
+                    self._cfg_set(app, k, _soften(v))
+            return
+        for _o, k, v in sorted(fx.changes, key=lambda c: c[0]):
+            self._cfg_set(app, k, _soften(v) if fx.removed else v)
 
     def _param_of(self, n) -> Optional[Value]:
         """`cfg` or `cfg or {}` where `cfg` is a parameter that has no value in this run."""
@@ -2797,7 +2823,177 @@ class _Walk(_Ev):
                     v, (fb, none_only) = Value("unknown", _ParamRef(arg.id)), got
         return self._param_alts(app, v, read, fb, none_only)
 
-    def _deployment(self, n, depth: int = 0) -> bool:
+    def _scope(self):
+        fn = self.func_node
+        return fn if isinstance(fn, _FUNCS) else self.mi.tree
+
+    def _bindings(self, scope, name: str, parents: dict) -> list:
+        """Every way `name` gets bound in `scope` (nested scopes included, which can only add ways):
+        ("val", value node, statement), ("aug", statement), ("param",) or ("other",) for a binding that has
+        no value to read (loop variable, `with`, import, def, unpacking)."""
+        out: list = []
+        for n in ast.walk(scope):
+            if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Store):
+                p = parents.get(id(n))
+                if isinstance(p, ast.Assign) and n in p.targets:
+                    out.append(("val", p.value, p))
+                elif isinstance(p, ast.AnnAssign) and p.target is n:
+                    if p.value is not None:
+                        out.append(("val", p.value, p))
+                elif isinstance(p, ast.NamedExpr) and p.target is n:
+                    out.append(("val", p.value, parents.get(id(p))))
+                elif isinstance(p, ast.AugAssign) and p.target is n:
+                    out.append(("aug", p))
+                else:
+                    out.append(("other",))
+            elif isinstance(n, ast.ExceptHandler) and n.name == name:
+                out.append(("other",))
+            elif isinstance(n, (ast.Import, ast.ImportFrom)) and any(
+                    (a.asname or a.name.split(".")[0]) == name for a in n.names):
+                out.append(("other",))
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == name:
+                out.append(("other",))
+            elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name == name:
+                out.append(("other",))
+            elif isinstance(n, ast.MatchMapping) and n.rest == name:
+                out.append(("other",))
+        if isinstance(scope, _FUNCS):
+            a = scope.args
+            if name in [x.arg for x in a.posonlyargs + a.args + a.kwonlyargs + [y for y in (a.vararg, a.kwarg) if y]]:
+                out.append(("param",))
+        return out
+
+    def _name_source(self, n: ast.Name, depth: int, fx) -> bool:
+        """Is a name a deployment source? Every way it is bound has to be one."""
+        name = n.id
+        if name in self._seen:  # its own binding refers to it: the other bindings decide
+            return True
+        mod = self.project.module(self.modname)
+        if mod is None:
+            return False
+        parents = self.ctx._parents(mod)
+        scope = self._scope()
+        binds = self._bindings(scope, name, parents)
+        if not binds and scope is not self.mi.tree:
+            scope = self.mi.tree
+            binds = self._bindings(scope, name, parents)
+        if not binds:
+            return False
+        self._seen.add(name)
+        try:
+            for b in binds:
+                if b[0] == "param":
+                    p = self.entry_params.get(name)
+                    ok = p is not None and isinstance(p.value, _ParamRef) and name not in ("self", "cls")
+                elif b[0] == "val":
+                    ok = self._deployment(b[1], depth + 1, fx)
+                else:
+                    ok = b[0] == "aug"
+                if not ok:
+                    return False
+            if fx is not None:
+                self._changes(name, scope, binds, parents, fx)
+            return True
+        finally:
+            self._seen.discard(name)
+
+    def _changes(self, name: str, scope, binds: list, parents: dict, fx) -> None:
+        """What the code does to the dict `name` holds, besides reading it: keys it sets, keys it may set,
+        or anything it cannot read (`fx.wild`)."""
+        vals = [b for b in binds if b[0] == "val"]
+        home = vals[0][2] if len(vals) == 1 and all(b[0] in ("val", "aug") for b in binds) else None
+        for nd in ast.walk(scope):
+            if isinstance(nd, ast.Name) and nd.id == name and not isinstance(nd.ctx, ast.Del):
+                self._change(nd, parents, fx, home)
+
+    def _change(self, node, parents: dict, fx, home) -> None:
+        p = parents.get(id(node))
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            if isinstance(p, ast.AugAssign) and p.target is node:
+                if isinstance(p.op, ast.BitOr):
+                    self._set_pairs(self._pairs_of(p.value, p), p, parents, fx, home, False)
+                else:
+                    fx.wild = True
+            return
+        if isinstance(p, ast.Attribute) and p.value is node:
+            call = parents.get(id(p))
+            call = call if isinstance(call, ast.Call) and call.func is p else None
+            if p.attr in _DICT_READS:
+                return
+            if p.attr in ("pop", "popitem", "clear", "__delitem__"):
+                fx.removed = True
+                return
+            if call is not None and p.attr == "update":
+                pairs, bad = self._update_pairs("update", call)
+                if any(not self._deployment(b, 1, fx) for b in bad):
+                    fx.wild = True
+                self._set_pairs(pairs, call, parents, fx, home, False)
+            elif call is not None and p.attr == "setdefault" and call.args and _str_const(call.args[0]) is not None:
+                v = self.stamp(self.ev(call.args[1]) if len(call.args) > 1 else Value("const", None), call, call)
+                self._set_pairs([(_str_const(call.args[0]), v)], call, parents, fx, home, True)
+            else:
+                fx.wild = True
+            return
+        if isinstance(p, ast.Subscript) and p.value is node:
+            if isinstance(p.ctx, ast.Load):
+                return
+            a = parents.get(id(p))
+            key = _str_const(p.slice)
+            if isinstance(p.ctx, ast.Store) and isinstance(a, ast.Assign) and a.targets == [p] and key is not None:
+                self._set_pairs([(key, self.stamp(self.ev(a.value), a.value, a))], a, parents, fx, home, False)
+            elif isinstance(p.ctx, ast.Del):
+                fx.removed = True
+            else:
+                fx.wild = True
+            return
+        if isinstance(p, (ast.Starred, ast.keyword)):
+            p = parents.get(id(p))
+        if isinstance(p, ast.Call) and p.func is not node:
+            f = p.func
+            if (isinstance(f, ast.Attribute) and f.attr in ("update", "from_mapping")) or (
+                    isinstance(f, ast.Name) and f.id in _SAFE_CALLS and not self.shadowed(f.id)) or \
+                    self.ctx.is_library_call(self.modname, f, self.shadowed):
+                return
+            fx.wild = True
+            return
+        if isinstance(p, ast.Dict) and node in p.values and p.keys[p.values.index(node)] is None:
+            return
+        if isinstance(p, (ast.BoolOp, ast.IfExp)) and not (isinstance(p, ast.IfExp) and p.test is node):
+            self._change(p, parents, fx, home)
+            return
+        if isinstance(p, (ast.Compare, ast.Return, ast.UnaryOp, ast.FormattedValue, ast.Expr, ast.Assert, ast.JoinedStr)) \
+                or (isinstance(p, (ast.If, ast.While, ast.IfExp)) and p.test is node) \
+                or (isinstance(p, (ast.For, ast.AsyncFor, ast.comprehension)) and p.iter is node):
+            return
+        if isinstance(p, (ast.Assign, ast.AnnAssign)) and p.value is node and all(
+                isinstance(t, ast.Name) and t.id == getattr(node, "id", None) for t in (
+                    p.targets if isinstance(p, ast.Assign) else [p.target])):
+            return  # `c = c or x`: that binding is read with the others
+        fx.wild = True  # an alias, a container, a project call: it may be changed through that
+
+    def _set_pairs(self, pairs, st, parents: dict, fx, home, soft: bool) -> None:
+        """Record keys set by the statement around `st`: exact only when it runs unconditionally after the
+        one binding of the dict and before the call that applies it."""
+        if pairs is None:
+            fx.wild = True
+            return
+        stmt, nested = st, False
+        while stmt is not None and not isinstance(stmt, ast.stmt):
+            nested = nested or isinstance(stmt, (ast.Lambda,) + _COMPS)
+            stmt = parents.get(id(stmt))
+        anc = home  # the binding may sit inside `with` blocks, which always run
+        while isinstance(parents.get(id(anc)), (ast.With, ast.AsyncWith)):
+            anc = parents.get(id(anc))
+        par = parents.get(id(stmt)) if stmt is not None else None
+        sure = (not soft and not nested and home is not None and par is not None and par is parents.get(id(anc))
+                and getattr(home, "lineno", 0) < getattr(stmt, "lineno", 0) <= fx.line
+                and any(isinstance(lst := getattr(par, f, None), list) and stmt in lst and anc in lst
+                        for f in ("body", "orelse", "finalbody")))
+        order = (getattr(stmt, "lineno", 0), getattr(stmt, "col_offset", 0))
+        for k, v in pairs:
+            fx.changes.append((order, k, v if sure else _soften(v)))
+
+    def _deployment(self, n, depth: int = 0, fx=None) -> bool:
         """Does a config source that cannot be read come only from the deployment: the environment,
         a library file or config loader, or a parameter that nothing gave a value? An empty dict or
         None beside it adds nothing; any readable or project-made part makes it something else."""
@@ -2808,28 +3004,26 @@ class _Walk(_Ev):
         if isinstance(n, ast.Constant):
             return n.value is None
         if isinstance(n, ast.Dict):
-            return all(k is None and self._deployment(v, depth + 1) for k, v in zip(n.keys, n.values))
+            return all(k is None and self._deployment(v, depth + 1, fx) for k, v in zip(n.keys, n.values))
         if isinstance(n, ast.BoolOp):
-            return all(self._deployment(v, depth + 1) or self._empty(v) for v in n.values)
+            return all(self._deployment(v, depth + 1, fx) or self._empty(v) for v in n.values)
         if isinstance(n, ast.IfExp):
-            return all(self._deployment(v, depth + 1) or self._empty(v) for v in (n.body, n.orelse))
+            return all(self._deployment(v, depth + 1, fx) or self._empty(v) for v in (n.body, n.orelse))
         if isinstance(n, ast.DictComp):
-            return all(self._deployment(g.iter, depth + 1) for g in n.generators) and not any(
+            return all(self._deployment(g.iter, depth + 1, fx) for g in n.generators) and not any(
                 isinstance(x, ast.Constant) and x.value is not None for x in ast.walk(n.key)) and not any(
                 isinstance(x, ast.Constant) and x.value is not None for x in ast.walk(n.value))
         if isinstance(n, (ast.Subscript, ast.Attribute)):
-            return self.qual(n) == "os.environ" or self._deployment(n.value, depth + 1)
+            return self.qual(n) == "os.environ" or self._deployment(n.value, depth + 1, fx)
         if isinstance(n, ast.Name):
             if self.qual(n) == "os.environ":
                 return True
             v = self.lookup(n.id)
             if v is None:
                 return False
-            if isinstance(v.value, _ParamRef):
-                return v.value.name not in ("self", "cls")
             if v.state == "env":
                 return True
-            return v.state == "unknown" and v.node is not None and v.module == self.modname                 and v.node is not n and self._deployment(v.node, depth + 1)
+            return v.state == "unknown" and self._name_source(n, depth, fx)
         if isinstance(n, ast.Call):
             q = self.qual(n.func)
             if q in _DEPLOYMENT_LOADERS:
@@ -2840,9 +3034,9 @@ class _Walk(_Ev):
                 return True
             if q in ("dict", "copy.copy", "copy.deepcopy"):
                 return not any(k.arg is not None for k in n.keywords) and all(
-                    self._deployment(a, depth + 1) for a in list(n.args) + [k for k in n.keywords]) and bool(n.args)
+                    self._deployment(a, depth + 1, fx) for a in list(n.args) + [k for k in n.keywords]) and bool(n.args)
             f = n.func
-            return isinstance(f, ast.Attribute) and f.attr in _DEPLOYMENT_METHODS and self._deployment(f.value, depth + 1)
+            return isinstance(f, ast.Attribute) and f.attr in _DEPLOYMENT_METHODS and self._deployment(f.value, depth + 1, fx)
         return False
 
     @staticmethod

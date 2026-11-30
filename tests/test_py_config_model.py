@@ -2368,3 +2368,118 @@ def test_an_environment_key_the_project_writes_is_not_the_default(tmp_path):
 def test_an_environment_key_the_module_writes_first_is_what_it_reads(tmp_path):
     a, got = _r5_run(tmp_path, _r5_env('os.getenv("S", "config.Config")', "os.environ['S'] = 'config.ProdConfig'\n"))
     assert a.complete is False and got["DEBUG"] == ("const", False)
+
+
+# -- fix round 5, items 1 and 2: loaded dicts changed before they are applied, and branches ---------------
+
+def _r5_cfg(tmp_path, stmt, head=_R4_HEAD):
+    a = flask(tmp_path, {"app.py": head + stmt + "\n"})["app"]
+    return a, {k: (v.state, v.value) for k, v in a.values.items()}
+
+
+@pytest.mark.parametrize("stmt", [
+    "c = json.load(open('c.json'))\nc['DEBUG'] = True\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc.update({'DEBUG': True})\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc.update(DEBUG=True)\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc.update(dict(DEBUG=True))\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc |= {'DEBUG': True}\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc['DEBUG'] = True\napp.config.from_mapping(c)",
+    "c = yaml.safe_load(open('c.yml'))\nc['DEBUG'] = True\napp.config.update(**c)",
+    "e = os.environ.copy()\ne.update({'DEBUG': True})\napp.config.update(e)",
+    "e = dict(os.environ)\ne['DEBUG'] = True\napp.config.update(e)",
+    "c = json.load(open('c.json'))\nd = dict(c)\nd['DEBUG'] = True\napp.config.update(d)",
+])
+def test_a_readable_change_to_a_loaded_dict_applies_to_its_key(tmp_path, stmt):
+    a, got = _r5_cfg(tmp_path, stmt)
+    assert a.complete is False, stmt
+    assert got == {"SESSION_COOKIE_SECURE": ("const", True), "DEBUG": ("const", True)}, stmt
+
+
+@pytest.mark.parametrize("stmt", [
+    "c = json.load(open('c.json'))\nc.setdefault('DEBUG', True)\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nif os.getenv('X'):\n    c['DEBUG'] = True\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc['DEBUG'] = True\nc = json.load(open('d.json'))\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc['DEBUG'] = compute()\napp.config.update(c)",
+    "c = json.load(open('c.json'))\napp.config.update(c)\nc['DEBUG'] = True",
+])
+def test_a_change_that_may_not_apply_makes_its_key_unknown(tmp_path, stmt):
+    a, got = _r5_cfg(tmp_path, stmt)
+    assert a.complete is False, stmt
+    assert got["DEBUG"][0] == "unknown", stmt
+    assert got["SESSION_COOKIE_SECURE"] == ("const", True), stmt
+
+
+@pytest.mark.parametrize("stmt", [
+    "c = json.load(open('c.json'))\nhelper(c)\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc[key] = True\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc.update(extra())\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc.update(**opts)\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nd = c\nd['DEBUG'] = True\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc.merge(extra)\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nfor k in keys:\n    c[k] = True\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc.update(DEBUG=True, **opts)\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc = fix(c)\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc |= extra()\napp.config.update(c)",
+    "e = os.environ.copy()\nhelpers.patch(e)\napp.config.update(e)",
+])
+def test_anything_else_done_to_a_loaded_dict_makes_every_value_unknown(tmp_path, stmt):
+    a, got = _r5_cfg(tmp_path, stmt)
+    assert a.complete is False, stmt
+    assert got["SESSION_COOKIE_SECURE"] == ("unknown", True), stmt
+
+
+@pytest.mark.parametrize("stmt", [
+    "c = json.load(open('c.json'))\nn = len(c)\nx = c.get('a')\nfor k in c:\n    pass\nprint(c)\napp.config.update(c)",
+    "c = json.load(open('c.json'))\napp.config.update(c)\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc.pop('A', None)\ndel c['B']\napp.config.update(c)",
+])
+def test_reading_a_loaded_dict_is_not_a_change(tmp_path, stmt):
+    a, got = _r5_cfg(tmp_path, stmt)
+    assert a.complete is False and got == {"SESSION_COOKIE_SECURE": ("const", True)}, stmt
+
+
+@pytest.mark.parametrize("stmt", [
+    "if os.getenv('X'):\n    c = json.load(open('c.json'))\nelse:\n    c = {'DEBUG': True}\napp.config.update(c)",
+    "if os.getenv('X'):\n    c = {'DEBUG': True}\nelse:\n    c = json.load(open('c.json'))\napp.config.update(c)",
+    "try:\n    c = json.load(open('c.json'))\nexcept OSError:\n    c = {'DEBUG': True}\napp.config.update(c)",
+    "c = {'DEBUG': True}\nif os.getenv('X'):\n    c = json.load(open('c.json'))\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nif os.getenv('X'):\n    c = {'DEBUG': True}\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc = dict(extra, **c)\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nfor _ in range(2):\n    c = load_more(c)\napp.config.update(c)",
+])
+def test_a_name_with_a_binding_that_is_not_a_deployment_source_is_not_one(tmp_path, stmt):
+    a, got = _r5_cfg(tmp_path, stmt)
+    assert a.complete is False, stmt
+    assert got["SESSION_COOKIE_SECURE"] == ("unknown", True), stmt
+
+
+def test_a_name_whose_bindings_are_all_deployment_sources_is_one(tmp_path):
+    a, got = _r5_cfg(tmp_path, "if os.getenv('X'):\n    c = json.load(open('a.json'))\nelse:\n    c = json.load(open('b.json'))\n"
+                               "app.config.update(c)")
+    assert a.complete is False and got == {"SESSION_COOKIE_SECURE": ("const", True)}
+
+
+def test_a_loaded_dict_read_in_a_with_block_still_gets_its_exact_changes(tmp_path):
+    a, got = _r5_cfg(tmp_path, "with open('c.json') as f:\n    c = json.load(f)\nc['DEBUG'] = True\napp.config.update(c)")
+    assert a.complete is False and got == {"SESSION_COOKIE_SECURE": ("const", True), "DEBUG": ("const", True)}
+
+
+@pytest.mark.parametrize("stmt", [
+    "c = json.load(open('c.json'))\nc['DEBUG'] = True\nlambda: c.update(DEBUG=False)\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc['DEBUG'] = False\nc.clear()\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc['DEBUG'] = False\ndel c['DEBUG']\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc['DEBUG'] = False\nc.pop('DEBUG')\napp.config.update(c)",
+    "c = json.load(open('c.json'))\nc['DEBUG'] = False\ndef g():\n    c['DEBUG'] = True\ng()\napp.config.update(c)",
+])
+def test_a_set_key_that_may_be_changed_or_removed_again_is_unknown(tmp_path, stmt):
+    a, got = _r5_cfg(tmp_path, stmt)
+    assert a.complete is False and got["DEBUG"][0] == "unknown", stmt
+
+
+def test_the_changes_to_a_loaded_dict_apply_in_source_order(tmp_path):
+    a, got = _r5_cfg(tmp_path, "c = json.load(open('c.json'))\nc.setdefault('DEBUG', False)\nc['DEBUG'] = True\n"
+                               "app.config.update(c)")
+    assert got["DEBUG"] == ("const", True)
+    a, got = _r5_cfg(tmp_path / "b", "c = json.load(open('c.json'))\nc['DEBUG'] = True\nc.setdefault('DEBUG', False)\n"
+                                     "app.config.update(c)")
+    assert got["DEBUG"][0] == "unknown"
