@@ -144,6 +144,7 @@ import time
 from checks.sqlcode import engine
 from checks.sqlcode.dialect import PLSQL
 from enumerator import enumerate_target
+from sql_growth import assert_growth
 
 
 def _timed_scan(tmp_path, text):
@@ -164,14 +165,13 @@ def _consume_001_shared_text(n):
 
 @pytest.mark.parametrize("shape", [_consume_001_text, _consume_001_shared_text])
 def test_consume_001_many_hits_and_sinks_grow_no_faster_than_the_bound(tmp_path, shape):
-    small_dir = tmp_path / "small"
-    big_dir = tmp_path / "big"
-    small_dir.mkdir()
-    big_dir.mkdir()
-    t_small, _ = _timed_scan(small_dir, shape(1000))
-    t_big, _ = _timed_scan(big_dir, shape(4000))
-    assert t_big < 8 * t_small + 0.5, (t_small, t_big)
-    assert t_big < 10, t_big
+    runs = iter(range(1000))
+
+    def scan(text):
+        d = tmp_path / f"run{next(runs)}"
+        d.mkdir()
+        return ids(d, text)
+    assert_growth(shape, scan)
 
 
 @pytest.mark.parametrize("rep", [

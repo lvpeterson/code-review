@@ -6,38 +6,23 @@ dialect.py.
 """
 from __future__ import annotations
 
-import bisect
 import re
 from pathlib import Path
 
+from checks.sqlcode.common import (
+    CUSTOM_LOG_CALLS, PII_COLUMNS, SECRET_NAME_RE, SECRET_OPERAND, FlowSpec,
+    is_log_table, reaches_unvalidated_sink, statement_text, string_prefix,
+    top_level_operands, unit_span,
+)
 from checks.sqlcode.dialect import PLSQL, classify_project
 from checks.sqlcode.engine import (
     POST_CHECKS, FileView, ProjectFacts, Rule, SqlHit, scan_files,
 )
 
-# ── User-configurable "this counts as error logging" identifiers ────────────
-# Add any project-specific error-logging procedure/package names here so PLSQL-EXC-002
-# (WHEN OTHERS THEN without RAISE or logging) stops flagging handlers that
-# call an in-house logger it doesn't already recognise. Matched case-
-# insensitively as a whole word/qualified call -- a raw name like "msg_log"
-# matches any MSG_LOG.<anything> call; a qualified entry like "etl_log.fail"
-# only matches that specific call. Regex-special characters must be escaped.
-CUSTOM_LOG_CALLS: list[str] = [
-    r"etl_log\.fail",
-    r"msg_log",
-]
-
 _EXC2_LOG_CALLS = (
     r"log_error|log\.error|p_log|pkg_log|log_pkg|ins_error"
     + ("|" + "|".join(CUSTOM_LOG_CALLS) if CUSTOM_LOG_CALLS else "")
 )
-
-# A secret-named operand (password, token, ...), excluding derived values whose name
-# also has a whole underscore-delimited segment hash, mask or length (v_pwd_hash,
-# token_len; v_selenium_token still counts). Shared by PLSQL-LOG-004
-# and SECRET_NAME_RE.
-_SECRET_OPERAND = (r"\b(?!(?:\w*_)?(?:hash|hashed|mask|masked|len|length)(?:_\w*)?\b)\w*"
-                   r"(?:password|passwd|pwd|secret|token|api_?key)\w*\b")
 
 RULES: list[Rule] = [
     # ── SQL Injection ──────────────────────────────────────────────────────
@@ -99,7 +84,7 @@ RULES: list[Rule] = [
          + "chain that includes a non-literal operand -- the two-statement form of "
          + "PLSQL-INJ-001/002/003. Rebuild it with bind placeholders and pass the values via USING "
          + "(or DBMS_SQL.BIND_VARIABLE); wrap any dynamic identifier in DBMS_ASSERT.",
-         post_check="var_built_by_concat",
+         post_check="plsql_var_built_by_concat",
          block_note="Assignment found in this unit that concatenates a non-literal into "
                     + "this variable."),
 
@@ -176,7 +161,7 @@ RULES: list[Rule] = [
          "Without an explicit AUTHID clause the unit runs with DEFINER "
          + "(schema-owner) rights by default; document and review whether this "
          + "privilege elevation is intentional for each program unit.",
-         post_check="header_lacks_authid",
+         post_check="plsql_header_lacks_authid",
          block_note="No AUTHID clause in the unit header -- "
                     + "unit defaults to DEFINER (owner) rights.",
          confidence="REVIEW"),
@@ -207,7 +192,7 @@ RULES: list[Rule] = [
          + "can spoof them. Base the decision on SESSION_USER, an enabled role, or an "
          + "application context that only a trusted package can set.",
          match_in_strings=True,
-         post_check="in_condition",
+         post_check="plsql_in_condition",
          block_note="Compared or tested in a condition on this line -- looks like it "
                     + "drives a decision, not just logging.",
          confidence="REVIEW"),
@@ -346,7 +331,7 @@ RULES: list[Rule] = [
          + "non-literal operand in HTF.ESCAPE_SC() or APEX_ESCAPE.HTML() (or use "
          + "HTP.PRINTS / HTP.PS, which escape), or it's reflected/stored XSS "
          + "whenever that value can come from a user.",
-         post_check="htp_concat_unescaped",
+         post_check="plsql_htp_concat_unescaped",
          block_note="At least one || operand is neither a literal nor wrapped in an "
                     + "escaping function."),
 
@@ -356,7 +341,7 @@ RULES: list[Rule] = [
          "The argument is one non-literal value passed straight through. Fine if "
          + "it's HTML this code built and escaped itself; XSS if it holds user "
          + "input. Trace where it's assigned.",
-         post_check="htp_single_unescaped",
+         post_check="plsql_htp_single_unescaped",
          confidence="REVIEW"),
 
     # ── Public Synonyms ────────────────────────────────────────────────────
@@ -379,9 +364,7 @@ RULES: list[Rule] = [
 
     Rule("PLSQL-DATA-002", "Data Exposure", "MEDIUM",
          "Sensitive PII / financial column referenced without apparent encryption",
-         r'(?i)\b(?:SSN|SOCIAL_SECURITY_NUM|CREDIT_CARD_NUM|CARD_NUMBER|CVV2?|CCV'
-         r'|DATE_OF_BIRTH|DOB|BANK_ACCOUNT|ACCOUNT_NUMBER|TAX_ID'
-         r'|NI_NUMBER|PASSPORT_NUM)\b',
+         r'(?i)\b(?:' + PII_COLUMNS + r')\b',
          "Sensitive PII/financial columns should be stored encrypted or tokenised; "
          + "confirm the column has appropriate access controls and masking policies "
          + "for non-privileged queries (e.g. Oracle Data Masking or VPD).",
@@ -396,7 +379,7 @@ RULES: list[Rule] = [
          "Return a generic message to the caller and log the detail (SQLERRM, "
          + "FORMAT_ERROR_BACKTRACE) server-side; database error text discloses schema, "
          + "object and query details.",
-         post_check="assigned_to_out_param"),
+         post_check="plsql_assigned_to_out_param"),
 
     # ── Row-level security removal ─────────────────────────────────────────
     Rule("PLSQL-AUTHZ-006", "Invoker & Definer Rights", "HIGH",
@@ -405,7 +388,7 @@ RULES: list[Rule] = [
          "Removing or disabling a VPD policy exposes every row the policy filtered; "
          + "confirm this is a controlled maintenance script and not reachable by "
          + "application users.",
-         post_check="rls_disabled",
+         post_check="plsql_rls_disabled",
          confidence="REVIEW"),
 
     # ── Weak password profiles ─────────────────────────────────────────────
@@ -416,7 +399,7 @@ RULES: list[Rule] = [
          "Unlimited failed logins or password lifetime, or no verify function, "
          + "disable brute-force lockout and password-quality controls; set finite "
          + "limits and a verify function on the profile.",
-         post_check="in_profile_statement"),
+         post_check="plsql_in_profile_statement"),
 
     # ── Security misconfiguration ──────────────────────────────────────────
     Rule("PLSQL-CFG-001", "Security Misconfiguration", "HIGH",
@@ -425,7 +408,7 @@ RULES: list[Rule] = [
          "A wildcard host ACL lets the principal reach any network destination "
          + "from the database, which defeats the allow-list; grant access to the "
          + "specific hosts and ports the application needs.",
-         post_check="acl_wildcard_host"),
+         post_check="plsql_acl_wildcard_host"),
 
     Rule("PLSQL-CFG-002", "Security Misconfiguration", "HIGH",
          "ALTER SYSTEM weakens an authentication or file-access setting",
@@ -438,7 +421,7 @@ RULES: list[Rule] = [
          + "secure defaults.",
          match_in_strings=True,
          match_statement=True,
-         post_check="executed_or_statement"),
+         post_check="plsql_executed_or_statement"),
 
     Rule("PLSQL-CFG-003", "Security Misconfiguration", "MEDIUM",
          "Default / sample account unlocked",
@@ -465,7 +448,7 @@ RULES: list[Rule] = [
          r'|(?P<loadjava>\bDBMS_JAVA\s*\.\s*LOADJAVA\b)',
          "The Java is loaded from a file or LOB outside version control; review "
          + "the source and where it came from before it runs in the database.",
-         post_check="java_from_external",
+         post_check="plsql_java_from_external",
          confidence="REVIEW"),
 
     # Status per Oracle's deprecation/desupport notes (recalled from the Oracle
@@ -501,7 +484,7 @@ RULES: list[Rule] = [
          "Disabling a trigger or constraint switches off audit and integrity "
          + "checks; confirm it is re-enabled and not part of a deployed path.",
          match_in_strings=True,
-         post_check="executed_or_statement",
+         post_check="plsql_executed_or_statement",
          confidence="REVIEW"),
 
     # ── Logging and auditing ───────────────────────────────────────────────
@@ -515,7 +498,7 @@ RULES: list[Rule] = [
          + "change.",
          match_in_strings=True,
          match_statement=True,
-         post_check="executed_or_statement"),
+         post_check="plsql_executed_or_statement"),
 
     Rule("PLSQL-LOG-002", "Audit & Logging", "HIGH",
          "Direct DELETE or TRUNCATE on the audit trail",
@@ -524,7 +507,7 @@ RULES: list[Rule] = [
          "Deleting audit rows directly erases evidence; archive and purge through "
          + "DBMS_AUDIT_MGMT under change control instead.",
          match_in_strings=True,
-         post_check="executed_or_statement"),
+         post_check="plsql_executed_or_statement"),
 
     Rule("PLSQL-LOG-003", "Audit & Logging", "MEDIUM",
          "Fine-grained auditing policy dropped or disabled",
@@ -536,11 +519,11 @@ RULES: list[Rule] = [
     Rule("PLSQL-LOG-004", "Audit & Logging", "MEDIUM",
          "Secret written to the output, the page or a log table",
          r"(?i)(?:\bDBMS_OUTPUT\s*\.\s*PUT_LINE|\bHTP\s*\.\s*(?:P|PRINT|PRN))\s*\([^;\n]{0,300}?"
-         + _SECRET_OPERAND
+         + SECRET_OPERAND
          + r"|(?P<ins>\bINSERT\s+INTO\b)",
          "Passwords, tokens and keys end up readable in logs and output; log an "
          + "identifier or a masked value, never the secret.",
-         post_check="secret_into_log_table"),
+         post_check="plsql_secret_into_log_table"),
 
     # Split out of the spec's PLSQL-LOG-002 (a Rule carries one confidence).
     Rule("PLSQL-LOG-005", "Audit & Logging", "HIGH",
@@ -558,48 +541,11 @@ RULES: list[Rule] = [
          "Response data from an external service reaches dynamic SQL, HTML output or "
          + "a table without validation; treat it as untrusted input.",
          confidence="REVIEW",
-         post_check="response_reaches_sink"),
+         post_check="plsql_response_reaches_sink"),
 ]
 
 
 # -- Post checks (Rule.post_check) ---------------------------------------------
-def top_level_operands(view: FileView, start: int, max_scan: int = 4000) -> list[str] | None:
-    """
-    Split the expression starting at `start` into its top-level || operands,
-    stopping at the first depth-0 ';', ',' or unmatched ')' -- i.e. the end of
-    an assignment's right-hand side or of a call's first argument. Parens
-    are depth-tracked, so `HTF.ESCAPE_SC(a || b)` stays one operand.
-    Returns None when the end isn't found within max_scan (inconclusive).
-    """
-    fm, cm = view.joined_fm, view.joined_cm
-    end = min(len(fm), start + max_scan)
-    parts: list[str] = []
-    depth = 0
-    in_str = False
-    seg = start
-    i = start
-    while i < end:
-        ch = fm[i]
-        if ch == "'":
-            in_str = not in_str
-        elif in_str:
-            pass
-        elif ch == '(':
-            depth += 1
-        elif ch == ')' and depth > 0:
-            depth -= 1
-        elif depth == 0 and (ch in ');,'):
-            parts.append(cm[seg:i])
-            return parts
-        elif depth == 0 and fm.startswith('||', i):
-            parts.append(cm[seg:i])
-            i += 2
-            seg = i
-            continue
-        i += 1
-    return None
-
-
 # A whole operand that's a literal: '...' / N'...' / q'[...]', a number,
 # CHR(n), or NULL.
 _LITERAL_OPERAND_RE = re.compile(
@@ -622,14 +568,7 @@ def _post_var_built_by_concat(match: re.Match, line_idx: int, view: FileView, fa
     literal, not the variable itself (`v := v || ' AND ...'`), and not
     wrapped in DBMS_ASSERT."""
     var = match.group("var")
-    first, last, ok = view.dialect.block_bounds(view.fully_masked, line_idx)
-    if not ok:
-        # Guessed unit: search the whole file instead (a superset, so nothing
-        # is dropped that the real unit would have kept) and mark the hit.
-        view.unsound_lines.add(line_idx)
-        first, last = 0, len(view.fully_masked) - 1
-    unit_start = view.offsets[first]
-    unit_end = view.offsets[last] + len(view.fully_masked[last])
+    unit_start, unit_end = unit_span(view, line_idx)   # whole file (marked) when guessed
     # `v :=` or a declaration `v [CONSTANT] TYPE[(n)] [NOT NULL] :=`.
     assign_re = re.compile(
         rf"(?i)\b{re.escape(var)}\b"
@@ -695,45 +634,6 @@ def _post_in_condition(match: re.Match, line_idx: int, view: FileView, facts: Pr
     )
 
 
-_SLASH_LINE_RE = re.compile(r"(?m)^[ \t]*/[ \t]*$")
-
-
-def statement_text(view: FileView, line_idx: int, max_scan: int = 4000,
-                   *, col: int | None = None) -> tuple[int, str]:
-    """
-    The statement containing offset `view.offsets[line_idx] + col` (the start of
-    line `line_idx` when `col` is None; pass `match.start()` to pick the statement
-    holding the match, not the first one touching the line):
-    returns (start offset in view.joined_fm, fully-masked statement text), from
-    just after the previous ';' (or a line that is only '/', or the file start)
-    to the next ';' inclusive (or a '/' line, exclusive, or the end of file),
-    scanning at most max_scan characters each way. Strings and comments are
-    blanked, so a ';' inside either never splits a statement.
-    """
-    fm = view.joined_fm
-    pos = view.offsets[line_idx] + (col or 0)
-    lo = max(0, pos - max_scan)
-    back = fm[lo:pos]
-    start = lo
-    semi = back.rfind(";")
-    if semi >= 0:
-        start = lo + semi + 1
-    slash = None
-    for slash in _SLASH_LINE_RE.finditer(back):
-        pass
-    if slash is not None:
-        start = max(start, lo + slash.end())
-    hi = min(len(fm), pos + max_scan)
-    end = hi
-    semi = fm.find(";", pos, hi)
-    if semi >= 0:
-        end = semi + 1
-    m = _SLASH_LINE_RE.search(fm, pos, end)
-    if m is not None:
-        end = m.start()
-    return start, fm[start:end]
-
-
 _PROFILE_STMT_RE = re.compile(r"(?i)\b(?:CREATE|ALTER)\s+PROFILE\b")
 
 
@@ -761,12 +661,7 @@ def _post_assigned_to_out_param(match: re.Match, line_idx: int, view: FileView, 
     var = match.group("target")
     if view.fully_masked[line_idx][:match.start("target")].rstrip().endswith((".", ":")):
         return False       # record field g.o or bind :o, not the OUT parameter o
-    first, last, ok = view.dialect.block_bounds(view.fully_masked, line_idx)
-    if not ok:
-        view.unsound_lines.add(line_idx)
-        first, last = 0, len(view.fully_masked) - 1
-    unit_start = view.offsets[first]
-    unit_end = view.offsets[last] + len(view.fully_masked[last])
+    unit_start, unit_end = unit_span(view, line_idx)
     decl = re.compile(rf"(?i)\b{re.escape(var)}\s+(?:IN\s+)?OUT\b")
     return decl.search(view.joined_fm, unit_start, unit_end) is not None
 
@@ -795,15 +690,6 @@ def _post_java_from_external(match: re.Match, line_idx: int, view: FileView, fac
     return bool(_JAVA_EXTERNAL_RE.search(statement_text(view, line_idx, col=match.start())[1]))
 
 
-def _string_prefix(view: FileView, line_idx: int, col: int) -> tuple[bool, str]:
-    """(inside a string literal?, fully-masked statement text before the match).
-    Strings are blanked but their quotes kept in the fully-masked text, so the
-    quote count from the statement start gives the parity at the match."""
-    start, text = statement_text(view, line_idx, col=col)
-    before = text[:view.offsets[line_idx] + col - start]
-    return before.count("'") % 2 == 1, before
-
-
 _EXEC_STRING_RE = re.compile(r"(?i)\b(?:EXECUTE\s+IMMEDIATE|DBMS_SQL\s*\.\s*PARSE)\b")
 
 
@@ -817,19 +703,14 @@ def _post_executed_or_statement(match: re.Match, line_idx: int, view: FileView, 
     is not executed and is dropped. A string assigned to a variable
     and run in the same unit (`v := 'NOAUDIT ALL'; EXECUTE IMMEDIATE v;`) is
     followed one hop; a further hop (copied into another variable) is not."""
-    in_string, before = _string_prefix(view, line_idx, match.start())
+    in_string, before = string_prefix(view, line_idx, match.start())
     if not in_string or _EXEC_STRING_RE.search(before):
         return True
     # Two-statement form: `v := '<sql>'; ... EXECUTE IMMEDIATE v;` (one hop).
     assign = _ASSIGN_TARGET_RE.search(before)
     if not assign:
         return False
-    first, last, ok = view.dialect.block_bounds(view.fully_masked, line_idx)
-    if not ok:
-        view.unsound_lines.add(line_idx)
-        first, last = 0, len(view.fully_masked) - 1
-    unit_start = view.offsets[first]
-    unit_end = view.offsets[last] + len(view.fully_masked[last])
+    unit_start, unit_end = unit_span(view, line_idx)
     var = re.escape(assign.group(1))
     run_re = re.compile(
         rf"(?i)\bEXECUTE\s+IMMEDIATE\s+{var}\b"
@@ -839,16 +720,7 @@ def _post_executed_or_statement(match: re.Match, line_idx: int, view: FileView, 
     return run_re.search(view.joined_fm, unit_start, unit_end) is not None
 
 
-SECRET_NAME_RE = re.compile("(?i)" + _SECRET_OPERAND)
 _INSERT_TABLE_RE = re.compile(r'(?is)INSERT\s+INTO\s+([\w$#."]+)')
-_LOG_TABLE_SEGMENTS = {"LOG", "LOGS", "AUDIT", "TRACE"}
-
-
-def _is_log_table(name: str) -> bool:
-    """LOG, LOGS, AUDIT or TRACE as a whole segment of the table name (segments
-    split on anything but letters and digits: app.error_logs, audit_trail, log$;
-    not user_logins or catalog_items)."""
-    return any(seg in _LOG_TABLE_SEGMENTS for seg in re.split(r"[^A-Za-z0-9]+", name.upper()))
 _VALUES_RE = re.compile(r"(?i)\b(?:VALUES|SELECT)\b")
 
 
@@ -862,7 +734,7 @@ def _post_secret_into_log_table(match: re.Match, line_idx: int, view: FileView, 
     start, text = statement_text(view, line_idx, col=match.start())
     pos = view.offsets[line_idx] + match.start() - start
     head = _INSERT_TABLE_RE.match(text, pos)   # the INSERT may follow BEGIN or other statements' text
-    if not head or not _is_log_table(head.group(1)):
+    if not head or not is_log_table(head.group(1)):
         return False
     operands = _VALUES_RE.search(text, head.end())
     return bool(operands and SECRET_NAME_RE.search(text, operands.end()))
@@ -876,110 +748,10 @@ _VALIDATOR_CALL_RE = re.compile(
     r"(?i)\b(?:DBMS_ASSERT\s*\.\s*\w+|APEX_ESCAPE\s*\.\s*\w+|HTF\s*\.\s*ESCAPE_\w+"
     r"|REGEXP_LIKE|VALIDATE_\w*|IS_VALID\w*|JSON_EXISTS)\s*\("
 )
-
-
-def _call_args_end(fm: str, open_end: int, limit: int) -> int:
-    """Offset of the ')' closing a call whose '(' ends at open_end (strings are
-    blanked in fm, so their parens never count); `limit` when it is not found."""
-    depth = 1
-    for i in range(open_end, limit):
-        ch = fm[i]
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return i
-    return limit
-
-
 _IDENT_RE = re.compile(r"[\w$#]+")
 _JSON_AFTER_RE = re.compile(r"(?i)\s+IS\s+JSON\b")
-
-
-class _UnitIndex:
-    """Per-unit tables for PLSQL-CONSUME-001, built once and shared by every hit in
-    the unit: whole-word identifier -> occurrence offsets, each validator call with
-    the identifiers inside its balanced argument parentheses, and a memo of which
-    positions sit inside a sink statement."""
-
-    def __init__(self, view: FileView, unit_start: int, unit_end: int):
-        fm = view.joined_fm
-        self.view = view
-        self.occ: dict[str, list[int]] = {}
-        for m in _IDENT_RE.finditer(fm, unit_start, unit_end):
-            self.occ.setdefault(m.group().lower(), []).append(m.start())
-        # per file, not per unit: overlapping fallback windows share the answers
-        self._sink: dict[int, bool] = view.cache.setdefault("sink_memo", {})
-        self.vars: dict[str, _VarIndex] = {}
-        # ident -> [(token offset, validator start, args start, args end, is_guard)]
-        self.in_args: dict[str, list[tuple[int, int, int, int, bool]]] = {}
-        for vm in _VALIDATOR_CALL_RE.finditer(fm, unit_start, unit_end):
-            args_end = _call_args_end(fm, vm.end(), unit_end)
-            guard = not self.in_sink(vm.start())
-            for t in _IDENT_RE.finditer(fm, vm.end(), args_end):
-                self.in_args.setdefault(t.group().lower(), []).append(
-                    (t.start(), vm.start(), vm.end(), args_end, guard))
-        for lst in self.in_args.values():
-            lst.sort()
-
-    def in_sink(self, pos: int) -> bool:
-        hit = self._sink.get(pos)
-        if hit is None:
-            view = self.view
-            ln = bisect.bisect_right(view.offsets, pos) - 1
-            start, text = statement_text(view, ln, col=pos - view.offsets[ln])
-            hit = self._sink[pos] = _RESPONSE_SINK_RE.search(text, 0, pos - start) is not None
-        return hit
-
-
-class _VarIndex:
-    """Per (unit, variable): sorted sink-use offsets, the latest start of any
-    validator call covering each sink use (-1 when none), the sorted guard
-    offsets (validator calls outside a sink, `IS JSON` checks) and a sparse table
-    for range minima, so a hit is a few binary searches."""
-
-    def __init__(self, index: _UnitIndex, key: str, var_len: int, fm: str):
-        uses = index.occ.get(key, [])
-        cover: dict[int, int] = {}
-        guards: set[int] = set()
-        for tok, vstart, _a, _b, guard in index.in_args.get(key, []):
-            if vstart > cover.get(tok, -1):
-                cover[tok] = vstart
-            if guard:
-                guards.add(vstart)
-        for o in uses:
-            if _JSON_AFTER_RE.match(fm, o + var_len):
-                guards.add(o)
-        self.guards = sorted(guards)
-        self.sinks = [o for o in uses if index.in_sink(o)]
-        row = [cover.get(o, -1) for o in self.sinks]
-        self.table = [row]
-        step = 1
-        while 2 * step <= len(row):
-            prev = self.table[-1]
-            self.table.append([min(prev[i], prev[i + step]) for i in range(len(prev) - step)])
-            step *= 2
-
-    def range_min(self, lo: int, hi: int) -> int:
-        k = (hi - lo).bit_length() - 1
-        t = self.table[k]
-        return min(t[lo], t[hi - (1 << k)])
-
-
-def _var_index(index: _UnitIndex, key: str, var_len: int, fm: str) -> _VarIndex:
-    vi = index.vars.get(key)
-    if vi is None:
-        vi = index.vars[key] = _VarIndex(index, key, var_len, fm)
-    return vi
-
-
-def _unit_index(view: FileView, unit_start: int, unit_end: int) -> _UnitIndex:
-    key = ("consume001", unit_start, unit_end)
-    idx = view.cache.get(key)
-    if idx is None:
-        idx = view.cache[key] = _UnitIndex(view, unit_start, unit_end)
-    return idx
+_CONSUME_SPEC = FlowSpec("plsql-consume", _RESPONSE_SINK_RE, _VALIDATOR_CALL_RE,
+                         _JSON_AFTER_RE, _IDENT_RE)
 
 
 def _post_response_reaches_sink(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
@@ -1001,40 +773,24 @@ def _post_response_reaches_sink(match: re.Match, line_idx: int, view: FileView, 
     var = match.group("var") or match.group("var2")
     if not var:
         return False
-    first, last, ok = view.dialect.block_bounds(view.fully_masked, line_idx)
-    if not ok:
-        view.unsound_lines.add(line_idx)
-        first, last = 0, len(view.fully_masked) - 1
-    unit_start = view.offsets[first]
-    unit_end = view.offsets[last] + len(view.fully_masked[last])
     hit_end = view.offsets[line_idx] + match.end()
-    index = _unit_index(view, unit_start, unit_end)
-    vi = _var_index(index, var.lower(), len(var), view.joined_fm)
-    # Sink uses after the hit that no validator starting after the hit covers and
-    # that no guard in [hit, use) precedes. The nearest guard at or after the hit
-    # bounds the candidate uses from above (a use at or before it has no earlier
-    # guard); a range-minimum over each use's latest covering validator start says
-    # whether one of them is uncovered for this hit.
-    i0 = bisect.bisect_left(vi.sinks, hit_end)
-    g = bisect.bisect_left(vi.guards, hit_end)
-    i1 = len(vi.sinks) if g == len(vi.guards) else bisect.bisect_right(vi.sinks, vi.guards[g])
-    return i0 < i1 and vi.range_min(i0, i1) < hit_end
+    return reaches_unvalidated_sink(view, line_idx, hit_end, var, _CONSUME_SPEC)
 
 
 POST_CHECKS.update({
-    "var_built_by_concat":   _post_var_built_by_concat,
-    "htp_concat_unescaped":  _post_htp_concat_unescaped,
-    "htp_single_unescaped":  _post_htp_single_unescaped,
-    "header_lacks_authid":   _post_header_lacks_authid,
-    "in_condition":          _post_in_condition,
-    "in_profile_statement":  _post_in_profile_statement,
-    "rls_disabled":          _post_rls_disabled,
-    "assigned_to_out_param": _post_assigned_to_out_param,
-    "acl_wildcard_host":     _post_acl_wildcard_host,
-    "java_from_external":    _post_java_from_external,
-    "executed_or_statement": _post_executed_or_statement,
-    "secret_into_log_table": _post_secret_into_log_table,
-    "response_reaches_sink": _post_response_reaches_sink,
+    "plsql_var_built_by_concat":   _post_var_built_by_concat,
+    "plsql_htp_concat_unescaped":  _post_htp_concat_unescaped,
+    "plsql_htp_single_unescaped":  _post_htp_single_unescaped,
+    "plsql_header_lacks_authid":   _post_header_lacks_authid,
+    "plsql_in_condition":          _post_in_condition,
+    "plsql_in_profile_statement":  _post_in_profile_statement,
+    "plsql_rls_disabled":          _post_rls_disabled,
+    "plsql_assigned_to_out_param": _post_assigned_to_out_param,
+    "plsql_acl_wildcard_host":     _post_acl_wildcard_host,
+    "plsql_java_from_external":    _post_java_from_external,
+    "plsql_executed_or_statement": _post_executed_or_statement,
+    "plsql_secret_into_log_table": _post_secret_into_log_table,
+    "plsql_response_reaches_sink": _post_response_reaches_sink,
 })
 
 

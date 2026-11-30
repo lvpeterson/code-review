@@ -75,9 +75,29 @@ finding; an Oracle-only repo never gets it.
   (`PLSQL-CRED-001`, `PLSQL-CRED-003`, `PLSQL-CRYPTO-004`, `PLSQL-AUTHZ-005`) and the `||`-chain rules. So
   `'EXECUTE IMMEDIATE ...'` inside a log message can't fire `PLSQL-INJ-*`, but
   rules can still tell a literal was there.
+- **First surviving match**: for each rule the engine tries every match on a
+  line (or, for `match_statement` rules, in a statement) in order, each search
+  restarting one character after the previous match start, and reports the
+  first one that passes every gate (the literal-chain check, the post-check and
+  the block check). So `HTP.P('a' || 'b'); HTP.P('a' || x);` reports the second
+  call. There is still at most one hit per rule and line (or statement).
+  **Candidate cap**: after 200 rejected matches on one line or statement
+  (`engine.MAX_CANDIDATES`) the next one is kept as `REVIEW` without running its
+  gates, with the note "Too many similar matches here to check each one; review
+  this line by hand." Nothing is dropped because of the cap. A rejected
+  candidate leaves no mark on the line's unit status, though a unit that could
+  not be parsed still lists the file as degraded.
+- **Shared helpers**: the dialect-neutral helpers live in
+  `checks/sqlcode/common.py` (statement lookup, string parity, unit spans,
+  operand splitting, secret-name and log-table helpers, `CUSTOM_LOG_CALLS`, the
+  response-to-sink index behind `PLSQL-CONSUME-001`); the Oracle rules and
+  post-checks stay in `plsql_rules.py`. Block-check answers are cached per unit
+  and pattern, so many hits in one unit cost one search.
 - **Post checks** (`Rule.post_check`): for rules a one-line regex can't
-  decide, a function sees the whole file. `top_level_operands()` splits an
-  expression into its depth-0 `||` operands, parens and literals aware.
+  decide, a function sees the whole file (names are prefixed with the dialect,
+  e.g. `plsql_htp_concat_unescaped`). `top_level_operands()` splits an
+  expression into its depth-0 `||` operands, parens and literals aware. A post-check
+  can set `view.review_note` to keep its hit as `REVIEW` with that note.
   PLSQL-INJ-006, PLSQL-XSS-001/002, PLSQL-AUTHZ-002 and PLSQL-AUTHZ-005 use this.
 - **Literal-only `||` chains are suppressed** (`PLSQL-INJ-001/002/003`): a chain built
   only from string or number literals isn't injectable. The chain walker
@@ -111,7 +131,7 @@ finding; an Oracle-only repo never gets it.
 - **Confidence**: `REVIEW` rules (shown with a "review" badge in the HTML
   report, `[REVIEW]` in the console, `properties.confidence` in SARIF) are
   ones the rule itself can't decide. The rest are `CONFIRM`.
-- `CUSTOM_LOG_CALLS` at the top of `checks/sqlcode/plsql_rules.py`: add a project's own
+- `CUSTOM_LOG_CALLS` at the top of `checks/sqlcode/common.py`: add a project's own
   error-logging procedure names there so PLSQL-EXC-002 stops flagging handlers
   that call them.
 

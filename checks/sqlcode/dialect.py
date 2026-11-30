@@ -414,6 +414,30 @@ def plsql_chain_contains_variable(text: str, start_idx: int, max_scan: int = 400
     return True   # hit max_scan -- inconclusive
 
 
+# -- Statement spans ------------------------------------------------------------
+_STMT_BOUNDARY_RE = re.compile(r";|(?m:^[ \t]*/[ \t]*$)")
+
+
+def plsql_statement_spans(joined_fm: str) -> list[tuple[int, int]]:
+    """(start, end) spans of the statements in the fully-masked joined text: from
+    just after the previous ';' (or a line that is only '/', or the file start)
+    to the next ';' inclusive (or a '/' line, exclusive, or the end of file).
+    Strings and comments are blanked there, so a ';' inside either never splits."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for m in _STMT_BOUNDARY_RE.finditer(joined_fm):
+        if m.group() == ";":
+            spans.append((start, m.end()))
+            start = m.end()
+        else:
+            if m.start() > start:
+                spans.append((start, m.start()))
+            start = m.end()
+    if start < len(joined_fm):
+        spans.append((start, len(joined_fm)))
+    return spans
+
+
 PLSQL = DialectProfile(
     name="plsql",
     mask=_mask_plsql,
@@ -421,6 +445,7 @@ PLSQL = DialectProfile(
     handler_block=extract_handler_block,
     chain_contains_variable=plsql_chain_contains_variable,
     concat_op="||",
+    statement_spans=plsql_statement_spans,
 )
 
 

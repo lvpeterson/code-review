@@ -85,6 +85,12 @@ UNTERMINATED_NOTE = (
     "An unterminated string literal or comment was found; text after it may not "
     "have been fully scanned, and hits there are marked REVIEW. Checked at file scope.")
 
+# After this many rejected matches on one line (or in one statement) the next
+# match is kept as REVIEW without running its gates, so a hostile line costs a
+# bounded amount of work and nothing is dropped.
+MAX_CANDIDATES = 200
+CANDIDATE_CAP_NOTE = "Too many similar matches here to check each one; review this line by hand."
+
 SEV_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 
 
@@ -125,6 +131,8 @@ class DialectProfile:
     # (text, start_idx) -> True when a non-literal operand is in the chain
     chain_contains_variable: Callable[[str, int], bool]
     concat_op: str
+    # (fully-masked joined text) -> sorted, non-overlapping (start, end) statement spans
+    statement_spans: Callable[[str], list[tuple[int, int]]]
 
 
 @dataclass
@@ -174,6 +182,10 @@ class FileView:
     unsound_lines:  set[int] = field(default_factory=set)
     # Per-file scratch for post-checks (e.g. per-unit indexes), keyed by the check.
     cache:          dict = field(default_factory=dict)
+    # A post-check may set this to keep the hit but downgrade it to REVIEW with
+    # this note (the file is not marked degraded). The engine clears it before
+    # each post-check and reads it only when the hit is kept.
+    review_note:    str | None = None
 
 
 # name -> fn(match, line_idx, view, facts) -> bool. Dialect rule modules
@@ -182,6 +194,41 @@ POST_CHECKS: dict[str, Callable[[re.Match, int, FileView, ProjectFacts], bool]] 
 
 
 # -- Block check ---------------------------------------------------------------
+# Answers are memoised on the view: a block pattern is searched once per
+# (first line, last line, pattern), and the whole-file search used for degraded
+# hits once per pattern, so many hits in one unit cost one join and one search.
+def _unit_has(view: "FileView", first: int, last: int, pattern: str) -> bool:
+    key = ("block", first, last, pattern)
+    ans = view.cache.get(key)
+    if ans is None:
+        block = "\n".join(view.comment_masked[first:last + 1])
+        ans = view.cache[key] = re.search(pattern, block) is not None
+    return ans
+
+
+def _file_has(view: "FileView", pattern: str) -> bool:
+    key = ("block_file", pattern)
+    ans = view.cache.get(key)
+    if ans is None:
+        ans = view.cache[key] = re.search(pattern, view.joined_cm) is not None
+    return ans
+
+
+def _handler_answers(view: "FileView", line_idx: int,
+                     patterns: tuple[str, ...]) -> tuple[bool, dict[str, bool]]:
+    """(ok, {pattern: found}) for the handler starting at line_idx, extracted at
+    most once per line and searched at most once per pattern."""
+    entry = view.cache.setdefault(("handler", line_idx), {})
+    if "ok" not in entry or any(p not in entry for p in patterns):
+        block, ok = view.dialect.handler_block(
+            view.fully_masked, view.comment_masked, line_idx)
+        entry["ok"] = ok
+        for p in patterns:
+            if p not in entry:
+                entry[p] = re.search(p, block) is not None
+    return entry["ok"], {p: entry[p] for p in patterns}
+
+
 def apply_block_check(
     rule:     Rule,
     view:     "FileView",
@@ -194,31 +241,33 @@ def apply_block_check(
     if rule.block_suppress is None and rule.block_require is None:
         return True, None
 
+    patterns = tuple(p for p in (rule.block_require, rule.block_suppress) if p)
     if rule.block_scope == "handler":
-        block, ok = view.dialect.handler_block(
-            view.fully_masked, view.comment_masked, line_idx)
+        ok, found = _handler_answers(view, line_idx, patterns)
+        has = found.__getitem__
     else:
         first, last, ok = view.dialect.block_bounds(view.fully_masked, line_idx)
         # The text comes from comment-only masked lines so real string-literal
         # arguments (e.g. the 'EXCEPTION' keyword in a RAISE_APPLICATION_ERROR
         # call) remain visible to block_suppress / block_require patterns.
-        block = "\n".join(view.comment_masked[first:last + 1])
+        def has(p: str) -> bool:
+            return _unit_has(view, first, last, p)
 
     if not ok:
         view.unsound_lines.add(line_idx)
     if view.degraded or not ok:
         # Unit structure is a guess: never suppress on it. A required pattern
         # is looked for in the whole file; a hit that survives is REVIEW.
-        if rule.block_require and not re.search(rule.block_require, view.joined_cm):
+        if rule.block_require and not _file_has(view, rule.block_require):
             return False, None
         lead = UNTERMINATED_NOTE if view.degraded else DEGRADED_NOTE
         note = lead if not rule.block_note else f"{lead} {rule.block_note}"
         return True, note
 
-    if rule.block_require and not re.search(rule.block_require, block):
+    if rule.block_require and not has(rule.block_require):
         return False, None   # required pattern absent -> suppress
 
-    if rule.block_suppress and re.search(rule.block_suppress, block):
+    if rule.block_suppress and has(rule.block_suppress):
         return False, None   # suppression pattern present -> false positive
 
     return True, rule.block_note
@@ -247,57 +296,68 @@ def dedup(findings: list[SqlHit]) -> list[SqlHit]:
 
 
 # -- Statements ----------------------------------------------------------------
-_STMT_BOUNDARY_RE = re.compile(r";|(?m:^[ \t]*/[ \t]*$)")
+def view_statement_spans(view: FileView) -> list[tuple[int, int]]:
+    """The statement spans of the file (the dialect's splitter run once on the
+    fully-masked joined text), cached on the view."""
+    spans = view.cache.get("statement_spans")
+    if spans is None:
+        spans = view.cache["statement_spans"] = view.dialect.statement_spans(view.joined_fm)
+    return spans
 
 
-def iter_statements(joined_fm: str):
-    """(start, end) spans of the statements in the fully-masked joined text: from
-    just after the previous ';' (or a line that is only '/', or the file start)
-    to the next ';' inclusive (or a '/' line, exclusive, or the end of file).
-    Strings and comments are blanked there, so a ';' inside either never splits."""
-    start = 0
-    for m in _STMT_BOUNDARY_RE.finditer(joined_fm):
-        if m.group() == ";":
-            yield start, m.end()
-            start = m.end()
-        else:
-            if m.start() > start:
-                yield start, m.start()
-            start = m.end()
-    if start < len(joined_fm):
-        yield start, len(joined_fm)
-
-
-def _statement_matches(rx: re.Pattern, flat: str, offsets: list[int],
-                       statements: list[tuple[int, int]]):
-    """Yield (line index, match) per statement whose flattened text matches the
-    pattern. The match is re-run on text starting at the line of the match, with
-    the part of the statement before that line's start dropped and the part before
-    the statement on that line blanked, so match.start() is a column within the
-    line (the post-checks and the chain walker expect that) and cannot match
-    earlier statements on the same line."""
-    for s, e in statements:
-        first = rx.search(flat, s, e)
-        if not first:
-            continue
-        line_idx = bisect.bisect_right(offsets, first.start()) - 1
+def _statement_candidates(rx: re.Pattern, flat: str, offsets: list[int],
+                          s: int, e: int, first: re.Match):
+    """Yield (line index, match) for each match of the pattern in the statement
+    [s, e), in order, each found by searching on from one character after the
+    previous match start. Each match is re-run on text starting at the line of
+    the match (at most MAX_LINE_CHARS characters from that line start, or up to
+    just past the match if that is further), with the part of the statement
+    before that line's start dropped and the part before the statement on that
+    line blanked, so match.start() is a column within the line (the post-checks
+    and the chain walker expect that) and cannot match earlier statements on the
+    same line."""
+    found: re.Match | None = first
+    while found is not None:
+        line_idx = bisect.bisect_right(offsets, found.start()) - 1
         seg = offsets[line_idx]
-        sliced = " " * max(0, s - seg) + flat[max(s, seg):e]
-        match = rx.search(sliced)
-        if match:
+        col = found.start() - seg
+        lead = " " * max(0, s - seg)
+        cut = min(e, max(seg + MAX_LINE_CHARS, found.end() + 256))
+        match = rx.search(lead + flat[max(s, seg):cut], col)
+        if match is None or match.start() != col:
+            match = rx.search(lead + flat[max(s, seg):e], col)   # rare: needs more text
+        if match is not None and match.start() == col:
             yield line_idx, match
+        found = rx.search(flat, found.start() + 1, e)
 
 
-def _line_matches(rule: Rule, use_cm: bool, comment_masked: list[str],
-                  fully_masked: list[str], long_idx: set[int]):
-    """Yield (line index, match) for each line the rule pattern matches."""
-    src = comment_masked if use_cm else fully_masked
+def _line_candidates(rx: re.Pattern, line: str, idx: int, first: re.Match):
+    """Yield (line index, match) for each match on one line, in order."""
+    found: re.Match | None = first
+    while found is not None:
+        yield idx, found
+        nxt = found.start() + 1
+        found = rx.search(line, nxt) if nxt <= len(line) else None
+
+
+def _candidate_groups(rule: Rule, rx: re.Pattern, view: FileView, use_cm: bool,
+                      flat_of: Callable[[bool], str], long_idx: set[int]):
+    """Yield one iterator of (line index, match) candidates per line (or, for
+    match_statement rules, per statement) the pattern matches."""
+    if rule.match_statement:
+        flat = flat_of(use_cm)
+        for s, e in view_statement_spans(view):
+            first = rx.search(flat, s, e)
+            if first:
+                yield _statement_candidates(rx, flat, view.offsets, s, e, first)
+        return
+    src = view.comment_masked if use_cm else view.fully_masked
     for idx, check_line in enumerate(src):
         if idx in long_idx or not check_line.strip():
             continue
-        match = re.search(rule.pattern, check_line, re.IGNORECASE)
-        if match:
-            yield idx, match
+        first = rx.search(check_line)
+        if first:
+            yield _line_candidates(rx, check_line, idx, first)
 
 
 # -- Scanner -------------------------------------------------------------------
@@ -310,7 +370,11 @@ def scan_file(
     """Returns (hits, degraded, unterminated, long_lines). degraded is True when
     masking ended unterminated, any block/handler/post-check unit lookup was not
     ok, or a line was over MAX_LINE_CHARS (such a line is not pattern-matched);
-    unterminated is True when masking ended inside a literal or comment."""
+    unterminated is True when masking ended inside a literal or comment.
+
+    Per rule, every match on a line (or in a statement) is tried in order and the
+    first one that passes every gate (literal-chain check, post-check, block
+    check) is reported: at most one hit per rule and line or statement."""
     findings: list[SqlHit] = []
     try:
         text = read_sql_text(path)
@@ -346,8 +410,10 @@ def scan_file(
         degraded=bool(cm_unterminated or fm_unterminated),
     )
     file_degraded = view.degraded or bool(long_idx)
+    # A rejected candidate's unsound-unit mark is undone (it must not turn other
+    # hits on that line into REVIEW), but the file stays reported as degraded.
+    dropped_unsound = False
 
-    statements: list[tuple[int, int]] | None = None
     flat_views: dict[bool, str] = {}
 
     def flat_of(use_cm: bool) -> str:
@@ -357,6 +423,50 @@ def scan_file(
             flat_views[use_cm] = " ".join(
                 " " * len(ln) if k in long_idx else ln for k, ln in enumerate(src))
         return flat_views[use_cm]
+
+    def gate(rule: Rule, match: re.Match, line_idx: int) -> tuple[bool, str | None, bool]:
+        """(keep, block_note, review) for one candidate: literal-chain check,
+        post-check, block check, in that order."""
+        # Literal-only || chain → safe, suppress.
+        # The chain walker must always run against comment-masked text
+        # (strings visible) so it can identify 'literal' operands even
+        # when the trigger pattern matched against fully-masked text.
+        # Positions are compatible because masking is length-preserving.
+        if rule.literal_concat_suppress:
+            col         = find_chain_start_col(rule, match)
+            chain_start = cm_offsets[line_idx] + col
+            if not dialect.chain_contains_variable(joined_cm, chain_start):
+                return False, None, False
+
+        view.review_note = None
+        if rule.post_check and not POST_CHECKS[rule.post_check](match, line_idx, view, facts):
+            return False, None, False
+        review_note = view.review_note if rule.post_check else None
+
+        keep, block_note = apply_block_check(rule, view, line_idx)
+        if not keep:
+            return False, None, False
+        if rule.post_check:
+            block_note = block_note or rule.block_note
+            if review_note:
+                block_note = f"{block_note} {review_note}" if block_note else review_note
+        return True, block_note, bool(review_note)
+
+    def add_hit(rule: Rule, line_idx: int, block_note: str | None, review: bool) -> None:
+        confidence = "REVIEW" if review else rule.confidence
+        if view.degraded or line_idx in view.unsound_lines:
+            confidence = "REVIEW"
+            lead = UNTERMINATED_NOTE if view.degraded else DEGRADED_NOTE
+            if not (block_note or "").startswith(lead):
+                block_note = f"{lead} {block_note}" if block_note else lead
+        findings.append(SqlHit(
+            rule=rule,
+            file=str(path),
+            line_no=line_idx + 1,
+            line=lines[line_idx].rstrip(),
+            confidence=confidence,
+            block_note=block_note,
+        ))
 
     for rule in rules:
         if not any(str(path).lower().endswith(ext) for ext in rule.file_exts):
@@ -371,70 +481,43 @@ def scan_file(
         #     keywords that happen to appear inside a string literal (e.g.
         #     'EXECUTE IMMEDIATE...' in a log message) can't false-positive.
         use_cm = rule.match_in_strings or rule.literal_concat_suppress
-        if rule.match_statement:
-            if statements is None:
-                statements = list(iter_statements(view.joined_fm))
-            candidates = _statement_matches(
-                re.compile(rule.pattern, re.IGNORECASE), flat_of(use_cm),
-                cm_offsets, statements)
-        else:
-            candidates = _line_matches(rule, use_cm, comment_masked, fully_masked, long_idx)
+        rx = re.compile(rule.pattern, re.IGNORECASE)
 
-        for line_idx, match in candidates:
-            i = line_idx + 1
-            raw_line = lines[line_idx]
+        for group in _candidate_groups(rule, rx, view, use_cm, flat_of, long_idx):
+            rejected = 0
+            for line_idx, match in group:
+                if rejected >= MAX_CANDIDATES:
+                    # Too many look-alikes to check one by one: keep the next
+                    # as REVIEW instead of dropping anything.
+                    add_hit(rule, line_idx, CANDIDATE_CAP_NOTE, True)
+                    break
+                had_mark = line_idx in view.unsound_lines
+                keep, block_note, review = gate(rule, match, line_idx)
+                if keep:
+                    add_hit(rule, line_idx, block_note, review)
+                    break
+                rejected += 1
+                if not had_mark and line_idx in view.unsound_lines:
+                    view.unsound_lines.discard(line_idx)
+                    dropped_unsound = True
 
-            # Literal-only || chain → safe, suppress.
-            # The chain walker must always run against comment-masked text
-            # (strings visible) so it can identify 'literal' operands even
-            # when the trigger pattern matched against fully-masked text.
-            # Positions are compatible because masking is length-preserving.
-            if rule.literal_concat_suppress:
-                col         = find_chain_start_col(rule, match)
-                chain_start = cm_offsets[i - 1] + col
-                if not dialect.chain_contains_variable(joined_cm, chain_start):
-                    continue
-
-            if rule.post_check and not POST_CHECKS[rule.post_check](match, i - 1, view, facts):
-                continue
-
-            keep, block_note = apply_block_check(rule, view, i - 1)
-            if not keep:
-                continue
-            if rule.post_check:
-                block_note = block_note or rule.block_note
-
-            confidence = rule.confidence
-            if view.degraded or (i - 1) in view.unsound_lines:
-                confidence = "REVIEW"
-                lead = UNTERMINATED_NOTE if view.degraded else DEGRADED_NOTE
-                if not (block_note or "").startswith(lead):
-                    block_note = f"{lead} {block_note}" if block_note else lead
-
-            findings.append(SqlHit(
-                rule=rule,
-                file=str(path),
-                line_no=i,
-                line=raw_line.rstrip(),
-                confidence=confidence,
-                block_note=block_note,
-            ))
-
-    return (findings, file_degraded or bool(view.unsound_lines),
+    return (findings, file_degraded or bool(view.unsound_lines) or dropped_unsound,
             view.degraded, bool(long_idx))
 
 
 def scan_files(
-    paths:   Iterable[Path],
-    rules:   list[Rule],
-    dialect: DialectProfile,
+    paths:       Iterable[Path],
+    rules:       list[Rule],
+    dialect:     DialectProfile,
+    build_facts: Callable[[list[Path]], ProjectFacts] | None = None,
 ) -> ScanOutcome:
-    facts = ProjectFacts()
+    path_list = list(paths)
+    facts = build_facts(path_list) if build_facts else ProjectFacts()
     all_findings: list[SqlHit] = []
     degraded: list[str] = []
     unterminated: list[str] = []
     long_lines: list[str] = []
-    for path in paths:
+    for path in path_list:
         hits, was_degraded, was_unterminated, was_long = scan_file(path, rules, dialect, facts)
         if was_long:
             long_lines.append(str(path))
