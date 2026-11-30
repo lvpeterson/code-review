@@ -1690,3 +1690,112 @@ def test_r25_negated_guest_check_proves_nothing(js_mode, tmp_path_factory):
         assert _state_of(js_mode, tmp_path_factory, "r4_guest", _PRE3, "", bodies, n)[0] in _NOT_PROTECTED_SET, n
 
 
+# -- Ruling 23: object members and shared options -----------------------------------------------------------
+
+_R4_MEMBER_HEAD = (_R4_HEAD + "function requireAuth(req, res, next) { if (!req.user) return res.status(401).end(); next(); }\n"
+                   "function noop(req, res, next) { next(); }\n")
+_R4_MEMBER_USE = "app.get('/a', m.auth, h);\n"
+_R4_MEMBERS = {
+    # (code that declares and uses `m`, protected?)
+    "plain": ("const m = { auth: requireAuth };\n", True),
+    "reads_and_member_calls": ("const m = { auth: requireAuth, name: 'x', ping() {} };\nconsole.log(m.name);\nm.ping();\n", True),
+    "exported": ("const m = { auth: requireAuth };\nmodule.exports = m;\n", True),
+    "spread_into_another_object": ("const m = { auth: requireAuth };\nconst copy = { ...m };\n", True),
+    "passed_whole_to_a_library": ("const m = { auth: requireAuth };\nconst _ = require('lodash');\n_.freeze(m);\n", True),
+    "member_write": ("const m = { auth: requireAuth };\nif (process.env.X) m.auth = noop;\n", False),
+    "computed_write": ("const m = { auth: requireAuth };\nif (process.env.X) m['auth'] = noop;\n", False),
+    "write_in_function": ("const m = { auth: requireAuth };\nfunction patch() { m.auth = noop; }\n", False),
+    "compound_write": ("const m = { auth: requireAuth };\nm.auth ||= noop;\n", False),
+    "alias": ("const m = { auth: requireAuth };\nconst n = m;\nn.auth = noop;\n", False),
+    "alias_unused": ("const m = { auth: requireAuth };\nconst n = m;\n", False),
+    "delete_member": ("const m = { auth: requireAuth };\ndelete m.auth;\n", False),
+    "object_assign_target": ("const m = { auth: requireAuth };\nObject.assign(m, { auth: noop });\n", False),
+    "define_property": ("const m = { auth: requireAuth };\nObject.defineProperty(m, 'auth', { value: noop });\n", False),
+    "first_party_call": ("const m = { auth: requireAuth };\nfunction mutate(o) { o.auth = noop; }\nmutate(m);\n", False),
+    "unresolved_call": ("const m = { auth: requireAuth };\nmystery(m);\n", False),
+    "returned_from_function": ("const m = { auth: requireAuth };\nfunction get() { return m; }\nget().auth = noop;\n", False),
+    "destructuring_assignment_target": ("const m = { auth: requireAuth };\n({ auth: m.auth } = { auth: noop });\n", False),
+    "reassigned": ("let m = { auth: requireAuth };\nif (process.env.X) m = { auth: noop };\n", False),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R4_MEMBERS))
+def test_r23_object_members_need_an_unchanged_object(js_mode, tmp_path_factory, name):
+    code, ok = _R4_MEMBERS[name]
+    state, reasons = _r4(js_mode, tmp_path_factory, f"m_{name}", {"app.js": _R4_MEMBER_HEAD + code + _R4_MEMBER_USE})
+    assert (state == "protected") == ok, f"{name}: {state} {reasons}"
+
+
+_R4_LIB_AUTH = ("const requireAuth = (req, res, next) => { if (!req.user) return res.status(401).end(); next(); };\n"
+                "const noop = (req, res, next) => next();\n")
+_R4_XFILE = {
+    # (files, protected?)
+    "module_exports_object": ({"lib/m.js": _R4_LIB_AUTH + "module.exports = { auth: requireAuth, other: noop };\n",
+                               "app.js": _R4_HEAD + "const m = require('./lib/m');\n" + _R4_MEMBER_USE}, True),
+    "module_exports_named_import": ({"lib/m.js": _R4_LIB_AUTH + "module.exports = { auth: requireAuth };\n",
+                                     "app.js": _R4_HEAD + "const { auth } = require('./lib/m');\napp.get('/a', auth, h);\n"}, True),
+    "exports_property_object": ({"lib/m.js": _R4_LIB_AUTH + "exports.m = { auth: requireAuth };\n",
+                                 "app.js": _R4_HEAD + "const { m } = require('./lib/m');\n" + _R4_MEMBER_USE}, True),
+    "mutated_by_another_file": ({"lib/m.js": _R4_LIB_AUTH + "const m = { auth: requireAuth };\nmodule.exports = m;\n",
+                                 "lib/mut.js": "const m = require('./m');\nm.auth = (req, res, next) => next();\n",
+                                 "app.js": _R4_HEAD + "const m = require('./lib/m');\nrequire('./lib/mut');\n" + _R4_MEMBER_USE}, False),
+    "mutated_by_another_file_named": ({"lib/m.js": _R4_LIB_AUTH + "exports.m = { auth: requireAuth };\n",
+                                       "lib/mut.js": "const { m } = require('./m');\nm.auth = (req, res, next) => next();\n",
+                                       "app.js": _R4_HEAD + "const { m } = require('./lib/m');\nrequire('./lib/mut');\n" + _R4_MEMBER_USE}, False),
+    "mutated_by_another_file_esm": ({"lib/m.js": _R4_LIB_AUTH.replace("const requireAuth", "export const requireAuth").replace("const noop", "export const noop")
+                                     + "export const m = { auth: requireAuth };\n",
+                                     "lib/mut.js": "import { m } from './m';\nm.auth = (req, res, next) => next();\n",
+                                     "app.js": "import express from 'express';\nimport { m } from './lib/m';\nimport './lib/mut';\nconst app = express();\n"
+                                               "const h = (req, res) => res.json({});\n" + _R4_MEMBER_USE}, False),
+    "aliased_by_another_file": ({"lib/m.js": _R4_LIB_AUTH + "const m = { auth: requireAuth };\nmodule.exports = m;\n",
+                                 "lib/mut.js": "const m = require('./m');\nconst n = m;\nn.auth = (req, res, next) => next();\n",
+                                 "app.js": _R4_HEAD + "const m = require('./lib/m');\nrequire('./lib/mut');\n" + _R4_MEMBER_USE}, False),
+    "handed_to_code_in_another_file": ({"lib/m.js": _R4_LIB_AUTH + "const m = { auth: requireAuth };\nmodule.exports = m;\n",
+                                        "lib/mut.js": "const m = require('./m');\nrequire('./patch')(m);\n",
+                                        "lib/patch.js": "module.exports = (o) => { o.auth = (req, res, next) => next(); };\n",
+                                        "app.js": _R4_HEAD + "const m = require('./lib/m');\nrequire('./lib/mut');\n" + _R4_MEMBER_USE}, False),
+    "only_read_by_another_file": ({"lib/m.js": _R4_LIB_AUTH + "const m = { auth: requireAuth };\nmodule.exports = m;\n",
+                                   "lib/read.js": "const m = require('./m');\nconsole.log(m.auth);\n",
+                                   "app.js": _R4_HEAD + "const m = require('./lib/m');\nrequire('./lib/read');\n" + _R4_MEMBER_USE}, True),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R4_XFILE))
+def test_r23_other_files_that_use_the_object(js_mode, tmp_path_factory, name):
+    files, ok = _R4_XFILE[name]
+    state, reasons = _r4(js_mode, tmp_path_factory, f"x_{name}", dict(files))
+    assert (state == "protected") == ok, f"{name}: {state} {reasons}"
+
+
+_R4_OPTS = {
+    "same_file_plain": ({"app.js": _R4_HEAD + "const opts = { algorithms: ['HS256'] };\nfunction requireAuth(req, res, next) { jwt.verify(req.headers.authorization, k, opts); next(); }\n"
+                         "app.use(requireAuth);\napp.get('/a', h);\n"}, True),
+    "m_opts_mut_other_file": ({"lib/opts.js": "exports.opts = { algorithms: ['HS256'] };\n",
+                               "lib/mut.js": "const { opts } = require('./opts');\nopts.ignoreExpiration = true;\nopts.algorithms = ['none'];\n",
+                               "app.js": _R4_HEAD + "const { opts } = require('./lib/opts');\nrequire('./lib/mut');\n"
+                               "function requireAuth(req, res, next) { jwt.verify(req.headers.authorization, k, opts); next(); }\n"
+                               "app.use(requireAuth);\napp.get('/a', h);\n"}, False),
+    "mutated_in_importing_file": ({"lib/opts.js": "exports.opts = { algorithms: ['HS256'] };\n",
+                                   "app.js": _R4_HEAD + "const { opts } = require('./lib/opts');\nopts.ignoreExpiration = true;\n"
+                                   "function requireAuth(req, res, next) { jwt.verify(req.headers.authorization, k, opts); next(); }\n"
+                                   "app.use(requireAuth);\napp.get('/a', h);\n"}, False),
+    "imported_and_only_read": ({"lib/opts.js": "exports.opts = { algorithms: ['HS256'] };\n",
+                                "app.js": _R4_HEAD + "const { opts } = require('./lib/opts');\n"
+                                "function requireAuth(req, res, next) { jwt.verify(req.headers.authorization, k, opts); next(); }\n"
+                                "app.use(requireAuth);\napp.get('/a', h);\n"}, True),
+    "imported_module_namespace_mutated": ({"lib/opts.js": "exports.opts = { algorithms: ['HS256'] };\n",
+                                           "lib/mut.js": "const o = require('./opts');\no.opts.ignoreExpiration = true;\n",
+                                           "app.js": _R4_HEAD + "const { opts } = require('./lib/opts');\nrequire('./lib/mut');\n"
+                                           "function requireAuth(req, res, next) { jwt.verify(req.headers.authorization, k, opts); next(); }\n"
+                                           "app.use(requireAuth);\napp.get('/a', h);\n"}, False),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R4_OPTS))
+def test_r23_shared_option_objects(js_mode, tmp_path_factory, name):
+    files, ok = _R4_OPTS[name]
+    state, reasons = _r4(js_mode, tmp_path_factory, f"o_{name}", dict(files))
+    if js_mode == "degraded" and name == "imported_and_only_read":
+        assert state in {"protected", "unknown"}  # the tree-sitter frontend cannot follow this import (unknown is fine)
+        return
+    assert (state == "protected") == ok, f"{name}: {state} {reasons}"

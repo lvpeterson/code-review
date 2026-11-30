@@ -13,8 +13,9 @@ through that record.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
+from checks.jsengine import objuse
 from checks.jsengine.ir import FileIR, FunctionIR, _walk
 
 MAX_DEPTH = 12
@@ -31,6 +32,9 @@ class Origin:
     base: "Origin | None" = None
     arg: str = ""
     site: dict | None = field(default=None, compare=False)  # the call expr
+    # `obj`: what holds the object literal (see objuse.py); a member read from an object that may be
+    # changed after it is created is unknown
+    holder: tuple | None = field(default=None, compare=False)
 
 
 def object_identity(origin: Origin) -> str:
@@ -171,6 +175,11 @@ class _Ctx:
         return self._index[rel]
 
 
+def _held(items, holder):
+    """Tag object literals that nothing else holds (`exports.x = {...}`) with their export."""
+    return [(replace(o, holder=holder) if o.kind == "obj" and o.holder is None else o, p) for o, p in items]
+
+
 def _unk(reason: str, file: str, line: int):
     return [(Origin("unknown", reason, file, line), None)]
 
@@ -296,6 +305,8 @@ def _eval_decl(ps, ctx, depth):
                 out += _eval(stmt["init"], drel, dfn, ctx, depth)
             for afn, val in idx.assigns.get((name, dline), []):
                 out += _eval(val, drel, afn, ctx, depth)
+            held = ("var", drel, name, dline)
+            out = [(replace(o, holder=held), p) if o.kind == "obj" and o.holder is None else (o, p) for o, p in out]
             return _dedupe(out) if out else _unk("no initializer", drel, dline)
         finally:
             ctx.active.discard(key)
@@ -337,6 +348,8 @@ def _member_of(o, payload, prop, rel, line, ctx, depth):
         found = _find_export(o.key, prop, ctx, depth)
         return found if found is not None else _unk(f"export {prop} not found in {o.key}", rel, line)
     if o.kind == "obj" and payload is not None:
+        if o.holder is not None and objuse.changed(ctx.model, o.holder):
+            return _unk("the object is changed after it is created or handed to other code", rel, line)
         return _obj_member(payload, o.file, prop, rel, line, ctx, depth)
     if o.kind == "unknown":
         return [(o, None)]
@@ -487,9 +500,9 @@ def _find_export(rel, name, ctx, depth):
             if t.get("k") != "member":
                 continue
             if _is_module_exports(t):
-                whole += _eval(s["value"], rel, top, ctx, depth + 1)
+                whole += _held(_eval(s["value"], rel, top, ctx, depth + 1), ("export", rel, "default"))
             elif _is_exports_obj(t["obj"]) and _prop_name(t) == name:
-                direct += _eval(s["value"], rel, top, ctx, depth + 1)
+                direct += _held(_eval(s["value"], rel, top, ctx, depth + 1), ("export", rel, name))
         if direct:
             return _dedupe(direct)
         if whole:

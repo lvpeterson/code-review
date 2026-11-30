@@ -7,6 +7,7 @@ object stays a documented limit.
 """
 from __future__ import annotations
 
+from checks.jsengine import objuse
 from checks.jsengine.bindings import origins, resolve_objects
 from checks.jsengine.ir import FunctionIR
 
@@ -74,9 +75,12 @@ def option_sets(model, file, expr, fn, depth=0):
     if expr.get("k") == "name" and not plain_value(model, file, expr):
         return [{UNREADABLE: expr}]
     out = []
-    for _, lit in resolve_objects(model, file, expr, fn):
+    for origin, lit in resolve_objects(model, file, expr, fn):
         if lit is None or lit.get("k") != "obj":
             out.append(None)
+            continue
+        if origin.holder is not None and objuse.changed(model, origin.holder):
+            out.append({UNREADABLE: expr})  # changed after it is created, here or in a file that imports it
             continue
         cur: list = [{}]
         for pr in lit.get("props") or []:
