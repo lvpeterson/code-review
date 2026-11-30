@@ -340,10 +340,10 @@ class _Family:
     between two words: a whole keyword or pair, and the first part of a pair. `more`: the
     keyword alone is not enough (GRANT), so what follows it decides."""
 
-    def __init__(self, key: str, whole: str, trigger: str, first: str | None = None, more: bool = False):
+    def __init__(self, key: str, whole: str, trigger: str, first: str | None = None, more: str | None = None):
         flags = re.I | re.S
         self.key = key
-        self.more = more
+        self.more = re.compile(more, re.I) if more else None   # keywords that need what follows
         self.visible = re.compile(trigger, re.I)       # the rule's trigger at the first letter
         before, after = r"(?<![\w@$#])(?:", r")(?![\w@$#])"
         self.pair = re.compile(before + whole.replace("~", r"\s+") + after, flags)
@@ -358,7 +358,7 @@ class _Family:
 
 _MODULE_TYPES = "(?:PROCEDURE|PROC|FUNCTION|TRIGGER|ASSEMBLY)"
 _DROP_TYPES = "(?:" + "|".join(sorted(_OBJECT_TYPES, key=lambda t: (-len(t), t))) + ")"
-_PRIV_1 = _Family("priv1", "GRANT|ALTER~(?:SERVER~)?ROLE", _T_PRIV1, "ALTER(?:~SERVER)?", more=True)
+_PRIV_1 = _Family("priv1", "GRANT|ALTER~(?:SERVER~)?ROLE", _T_PRIV1, "ALTER(?:~SERVER)?", more="GRANT")
 _PRIV_2 = _Family("priv2", "DROP~" + _DROP_TYPES + "|TRUNCATE~TABLE", _T_PRIV2, "DROP|TRUNCATE")
 _INT_4 = _Family("int4", "CREATE~(?:OR~ALTER~)?" + _MODULE_TYPES + "|ALTER~" + _MODULE_TYPES,
                  _EXEC_TRIGGER, "CREATE(?:~OR(?:~ALTER)?)?|ALTER")
@@ -403,7 +403,7 @@ def _find(run: Run, fam: _Family) -> dict[int, _Hit]:
         out[pos] = _Hit(off, end, state, tail)
 
     for m in fam.pair.finditer(run.cm):
-        add(m, _tail(run, m.end()) if fam.more else "")
+        add(m, _tail(run, m.end()) if fam.more and fam.more.fullmatch(m.group()) else "")
     if run.loose:
         # literals no chain holds, joined as a guess: a keyword that starts a literal after a
         # word character may be the start of its own text (an argument), so it is not dropped
@@ -729,7 +729,21 @@ _SUBSYSTEM_TEXT = re.compile(r"@subsystem\s*=\s*N?'*\s*[\[\"]?(\w+)", re.I)
 def _post_cmd_002(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     """TSQL-CMD-002: sp_OACreate is called, or a job step runs CmdExec, PowerShell or
     ActiveScripting (a variable is followed; one that cannot be resolved stays)."""
-    if re.match(r"sp_(?:add|upd)", match.group(), re.I) is None:       # sp_OACreate or a run site
+    named = match.group()
+    job = re.match(r"sp_(?:add|upd)", named, re.I) is not None
+    if not job and "'" in named:                  # a name split over literals: read the run text
+        job = _find_hit(match, line_idx, view, _JOBSTEP)[1] is not None
+    if not job and _is_site(match):               # a run site: sp_OACreate, then a job step
+        if _name_call(match, line_idx, view, _SP_OACREATE, "sp_OACreate"):
+            return True
+        found = _site_hit(match, line_idx, view, _JOBSTEP)
+        if found is None:
+            return False
+        run, hit, positional = found
+        if positional:
+            view.review_note = JOB_STEP_NOTE
+        return _judge_jobstep(view, run, hit, "executed")
+    if not job:                                   # sp_OACreate
         return _name_call(match, line_idx, view, _SP_OACREATE, "sp_OACreate")
     idx = index(view)
     pos = _pos(match, line_idx, view)
@@ -888,7 +902,11 @@ def _post_dynamic_module(match: re.Match, line_idx: int, view: FileView, facts: 
                 if sa and _int_report(view, a.chain, sa):
                     return _keep(view, positional)
             d = idx.assignment_matching(var, lo, hi, "module_ddl")
-            partial_end = None if d is not None else idx.assignment_matching(var, lo, hi, "module_partial_end")
+            # a text that ends in CREATE continues only when the variable is extended or is one of
+            # several operands (the end is open): run alone, nothing follows it
+            partial_end = None
+            if d is None and idx.is_open(var, lo, hi):
+                partial_end = idx.assignment_matching(var, lo, hi, "module_partial_end")
             if d is not None or partial_end is not None:
                 t = idx.tainted_assignment(var, lo, hi)
                 use = d if d is not None else partial_end
