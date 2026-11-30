@@ -134,12 +134,15 @@ STATEMENTS = [
 ]
 
 
-def _make(table_name, cases, sig="req, res, next", env=None, sinks=("next",)):
-    """One parametrized test per case; one project per table and frontend."""
+def _make(table_name, cases, sig="req, res, next", env=None, sinks=("next",), isolate=False):
+    """One parametrized test per case; one project per table and frontend (per case with `isolate`:
+    a case that writes request state would otherwise poison it for the others)."""
     ids = [c[0] for c in cases]
 
     def test(js_mode, tmp_path_factory, name):
-        model = _model(js_mode, tmp_path_factory, table_name, {"app.js": _src(cases, sig)})
+        mine = [c for c in cases if c[0] == name] if isolate else cases
+        model = _model(js_mode, tmp_path_factory, f"{table_name}_{name}" if isolate else table_name,
+                       {"app.js": _src(mine, sig)})
         expect = {c[0]: c[2] for c in cases}[name]
         _check(_run(model, name, env=env, sinks=sinks), expect, name)
 
@@ -600,6 +603,11 @@ POISON = {
     "alias": "const r = req; r.user = req.cookies.u;",
     "define": "Object.defineProperty(req, 'user', { value: req.body.u });",
     "parse_call": "req.user = parseToken(req.headers.authorization);",
+    "guest_object": "req.user = {};",
+    "guest_default": "req.user = req.user || { role: 'guest' };",
+    "guest_local": "const g = { id: 0 }; req.user = g;",
+    "guest_flag": "req.session.userId = true;",
+    "guest_in_branch": "if (req.query.debug) { req.user = { role: 'admin' }; }",
 }
 NOT_POISON = {
     "lookup": "req.user = lookup(1);",
@@ -609,6 +617,8 @@ NOT_POISON = {
     "proven_position": "if (req.session.userId) { req.user = req.body.user; }",
     "below": "req.user.role = req.body.role;",
     "not_a_parameter": "const o = {}; o.user = JSON.parse(req.headers.x);",
+    "constant_after_proof": "if (req.session.userId) { req.user = { id: 1 }; }",
+    "falsy_constant": "req.user = null;",
 }
 
 
@@ -621,7 +631,7 @@ def _poison_model(js_mode, factory, name, other, rel="other.js", guard=_GUARD):
 @pytest.mark.parametrize("key", sorted(POISON))
 def test_poisoned_state_is_not_a_term(js_mode, tmp_path_factory, key):
     model = _poison_model(js_mode, tmp_path_factory, f"poison_{key}", POISON[key])
-    r = _run(model, "guardSession" if key == "session_prefix" else "guard")
+    r = _run(model, "guardSession" if key in ("session_prefix", "guest_flag") else "guard")
     assert r.sinks == 1 and r.unproven, f"{key}: {r}"
 
 
@@ -661,7 +671,7 @@ REMOVALS = [
     ("rm_below", "req.user.role = 'x'; if (!req.user) return @D; next();", "P"),
     ("rm_unrelated", "req.other = {}; if (!req.user) return @D; next();", "P"),
 ]
-test_removals = _make("removals", REMOVALS)
+test_removals = _make("removals", REMOVALS, isolate=True)
 
 # -- results -----------------------------------------------------------------------------------------------
 

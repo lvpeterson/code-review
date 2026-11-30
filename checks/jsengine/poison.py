@@ -5,7 +5,8 @@ module scans every non-test file once per model for writes to a request, respons
 parameter (`req.user = ...`, `Object.assign(req, {...})`, `c.set('user', ...)`, also through a
 local alias) whose value contains raw request data (`headers`, `cookies`, `query`, `body`,
 `params`, `c.req.*`, `get`/`header` calls on the request) or a call named like `decode`, `parse`
-or `atob`, and which is not at a point where the request is already proven. Data passed to a
+or `atob`, or is truthy whatever the request (`req.user = {}`, `req.user = req.user || guest`), and
+which is not at a point where the request is already proven. Data passed to a
 verifier call does not count (the value is what the verifier returned). A written path poisons
 itself and everything below it.
 """
@@ -109,6 +110,33 @@ def tainted(fl, e, seen=()) -> bool:
     return any(tainted(fl, v, seen) for v in e.values() if isinstance(v, (dict, list)))
 
 
+def always_truthy(fl, e, seen=()) -> bool:
+    """A value that is truthy for every request (`{}`, `true`, `x || {}`): written to
+    state like `req.user` it makes requests look authenticated (a guest user)."""
+    if not isinstance(e, dict):
+        return False
+    k = e.get("k")
+    if k in ("obj", "arr", "func", "new", "class"):
+        return True
+    if k == "str":
+        return e.get("v", "") != ""
+    if k == "num":
+        return e.get("v") not in (0, None)
+    if k == "bool":
+        return bool(e.get("v"))
+    if k == "await":
+        return always_truthy(fl, e.get("e"), seen)
+    if k == "bin" and e.get("op") == "||":
+        return always_truthy(fl, e.get("r"), seen)
+    if k == "cond":
+        return always_truthy(fl, e.get("then"), seen) and always_truthy(fl, e.get("else"), seen)
+    if k == "name":
+        d = fl.locals.definition(e)
+        sym = e.get("sym")
+        return d is not None and sym not in seen and always_truthy(fl, d, seen + (sym,))
+    return False
+
+
 def _build(model) -> Poison:
     from checks.jsengine import flow
 
@@ -125,6 +153,7 @@ def _build(model) -> Poison:
             ids = names[fn.id]
             fl = flow.Flow(model, rel, fn, frozenset(), flow.Env(style="any", req=ids, res=ids, poison=False))
             for w in fl.execute(False).writes:
-                if not w.proven and (w.path[-1:] == ("isAuthenticated",) or tainted(fl, w.value)):
+                if not w.proven and (w.path[-1:] == ("isAuthenticated",) or tainted(fl, w.value)
+                                 or always_truthy(fl, w.value)):
                     out.paths.append(w.path)
     return out

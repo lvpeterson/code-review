@@ -1,4 +1,5 @@
 """Three-state auth resolution and JS-AUTHZ-001/002; every test runs on both frontends (js_mode)."""
+import re
 from pathlib import Path
 
 from checks.jsengine import auth, project, routes_express, routes_hono, rules_auth
@@ -831,27 +832,55 @@ def _state_of(js_mode, factory, table, pre, post, bodies, name, hono=False):
 
 
 _REVIEW = {n: s for n, s in _cases.CASES.items() if n not in _cases.IDEAL}
-# Reviewer shapes the design makes protected after all: case -> the rule of task-1-flow-design.md
-_BY_DESIGN = {
-    "c2_opt_passport_cb_err_next": "Delegation: a function literal passed as the last argument; `err` falsy proves it",
-    "c2_wrap_deleg_await": "Delegation: an awaited call of protective middleware invoked with the request",
-    "c2_wrap_deleg_in_timeout": "Delegation inside a nested function: next only runs after the middleware passes",
-    "c3_deleg_failWithError": "Delegation: failWithError is not a weakness, failures go to next(err)",
-    "c3_deleg_failureRedirect": "Delegation: failureRedirect denies the request",
-    "c3_deleg_jwt_opt_cfg": "Delegation: unreadable passport options are not a weakness (only express-jwt and koa-jwt need them)",
-    "c3_eq_true_pass": "Proof 1+2: server-set `req.session.loggedIn` strictly equal to `true` is truthy",
-    "c3_neq_true_term": "Proof 1+2: `req.session.loggedIn !== true` denies, so the else path has it true",
-    "c3_token_eq_pass_env": "Proof 2, secret comparison: `===` with process.env.API_KEY",
-    "c3_token_neq_env_alias": "Proof 2, secret comparison through a single-definition local holding process.env.API_KEY",
-    "c4_fp_verify_real": "Proof 3: a first-party helper whose every completion is proven (jwt.verify)",
-    "c4_hono_cond_user": "Proof 1: `c.get('user')` in a context-style function",
-    "c4_koa_ctx_state": "Proof 1: `ctx.state.user` in a context-style function",
+# A shape that writes request state would poison it for every other case in the same project, so
+# those run alone; the rest share one project.
+_WRITES = re.compile(r"\b(req|res|c|ctx)(\.\w+|\[[^\]]+\])+\s*=[^=]|Object\.\w+\(|\.set\(")
+_ISOLATED = {n for n, s in _REVIEW.items() if _WRITES.search(s)}
+_SHARED_REVIEW = {n: s for n, s in _REVIEW.items() if n not in _ISOLATED}
+
+# Reviewer shapes the design makes protected after all: rule of task-1-flow-design.md -> cases
+_BY_DESIGN_GROUPS = {
+    "Invariant + Proof 1/2: a guard on server-set state (`req.user`, `req.user.x`, ...) dominates every next(); "
+    "what else happens (any deny form, a bare return, a hang, next(<error>)) does not matter": [
+        "c2_deny_no_return_else_next", "c2_next_err_nonauth_new", "c2_next_err_ok2", "c2_next_new_nonerror",
+        "c2_next_str_arg", "c2_pass_in_and", "c2_pass_in_ternary_stmt", "c2_path_exempt_return_noop",
+        "c2_perm_bool_flag", "c2_user_anonymous_eq", "c2_user_isGuest", "c2_user_isGuest_neg",
+        "c2_user_role_guest", "c3_comma_deny", "c3_deny_after_next_stmt_in_if", "c3_deny_and_session",
+        "c3_deny_block_return_late", "c3_deny_flag_then_next_after_async", "c3_deny_neg_eq_null",
+        "c3_deny_neq_str_term", "c3_deny_next_err_then_next_ret", "c3_deny_noreturn_after_if",
+        "c3_deny_or_expired", "c3_deny_redirect_login_rel", "c3_deny_redirect_other",
+        "c3_deny_send_only_no_status", "c3_deny_statuscode", "c3_deny_throw_plain", "c3_deny_throw_plain_async",
+        "c3_next_in_promise_then", "c3_next_twice", "c3_pass_in_and_right", "c3_try_next_swallow_catch_next",
+        "c3_void_deny", "c4_arrow_const", "c4_arrow_const_async", "c4_arrow_expr_and", "c4_arrow_expr_ternary",
+        "c4_logical_and_deny_return", "c4_status_only_is_no_response", "c4_status_then_nothing_return",
+        "c2_wrap_factory",
+    ],
+    "Delegation: next handed to a protective middleware (table factory without a weakness, or a first-party "
+    "function that is itself protective) invoked with the request": [
+        "c2_wrap_deleg_await", "c2_wrap_deleg_in_timeout", "c2_wrap_firstparty", "c2_wrap_logger_inner",
+        "c3_deleg_conditional", "c3_deleg_failWithError", "c3_deleg_failureRedirect", "c3_deleg_jwt_opt_cfg",
+    ],
+    "Delegation: a function literal passed as the last argument, with `err` falsy proving it": [
+        "c2_opt_passport_cb_err_next"],
+    "Proof 1+2: server-set `req.session.loggedIn` strictly equal to `true` is truthy": [
+        "c3_eq_true_pass", "c3_neq_true_term"],
+    "Proof 2, secret comparison with process.env.API_KEY (also through a single-definition local)": [
+        "c3_token_eq_pass_env", "c3_token_neq_env_alias"],
+    "Proof 3: a first-party helper whose every completion is proven (jwt.verify)": ["c4_fp_verify_real"],
+    "Proof 1: `c.get('user')` / `ctx.state.user` in a context-style function": [
+        "c4_hono_cond_user", "c4_koa_ctx_state"],
 }
+_BY_DESIGN = {n: why for why, names in _BY_DESIGN_GROUPS.items() for n in names}
 
 
 @pytest.mark.parametrize("name", sorted(_REVIEW))
 def test_review_shapes_are_not_protected(js_mode, tmp_path_factory, name):
-    state, reasons = _state_of(js_mode, tmp_path_factory, "review", _cases.PRE, _cases.POST, _REVIEW, name)
+    if name in _ISOLATED:
+        state, reasons = _state_of(js_mode, tmp_path_factory, f"review_{name}", _cases.PRE, _cases.POST,
+                                   {name: _REVIEW[name]}, name)
+    else:
+        state, reasons = _state_of(js_mode, tmp_path_factory, "review", _cases.PRE, _cases.POST,
+                                   _SHARED_REVIEW, name)
     if name in _BY_DESIGN:
         assert state == "protected", name
     else:
@@ -1018,6 +1047,8 @@ _ADV = {
     "or_bypass": f"function requireAuth(req, res, next) {{ if (req.user || req.query.debug) return next(); {_DENY}; }}",
     "next_route": f"function requireAuth(req, res, next) {{ if (!req.user) return next('route'); next(); }}",
     "assigned_user": f"function requireAuth(req, res, next) {{ req.user = {{ id: 1 }}; if (!req.user) return {_DENY}; next(); }}",
+    "assigned_guest_default": (
+        f"function requireAuth(req, res, next) {{ req.user = req.user || {{ role: 'guest' }}; if (!req.user) return {_DENY}; next(); }}"),
     "assigned_through_alias": (
         f"function requireAuth(req, res, next) {{ const r = req; r.user = {{ id: 1 }}; if (!req.user) return {_DENY}; next(); }}"),
     "arguments_alias": (
@@ -1032,6 +1063,22 @@ _ADV = {
     "delegation_anonymous": "function requireAuth(req, res, next) { passport.authenticate(['jwt', 'anonymous'])(req, res, next); }",
     "term_on_other_function_parameter": (
         f"function requireAuth(req, res, next) {{ const check = (req) => req.user; if (!check({{ user: 1 }})) return {_DENY}; next(); }}"),
+    "destructured_request": (
+        f"function requireAuth({{ user }}, res, next) {{ if (!user) return {_DENY}; next(); }}"),
+    "switch_true": (
+        "function requireAuth(req, res, next) { switch (true) { case !!req.user: next(); break; default: res.status(401).end(); } }"),
+    "sequence_guard": (
+        f"function requireAuth(req, res, next) {{ (req.user || {_DENY}, next()); }}"),
+    "promise_then_next": (
+        "async function requireAuth(req, res, next) { await Promise.all([jwtVerify(req.headers.authorization, k)]).then(() => next()); }"),
+    "then_chain": (
+        f"function requireAuth(req, res, next) {{ jwtVerify(req.headers.authorization, k).then(() => next()).catch(() => {_DENY}); }}"),
+    "closure_called_before_check": (
+        f"function requireAuth(req, res, next) {{ const go = () => next(); if (req.query.x) go(); if (!req.user) return {_DENY}; next(); }}"),
+    "default_param_pass": (
+        f"function requireAuth(req, res, next) {{ const f = (n = next) => n(); f(); if (!req.user) return {_DENY}; }}"),
+    "labelled_continue": (
+        f"function requireAuth(req, res, next) {{\nfor (const x of req.xs) {{\n a: {{ if (x) continue a; if (!req.user) return {_DENY}; }}\n next();\n}}\n}}"),
     "class_method_passes": (
         f"function requireAuth(req, res, next) {{ class X {{ go() {{ next() }} }} if (!req.user) return {_DENY}; }}"),
 }
@@ -1040,7 +1087,11 @@ _ADV_BODIES = {n: s + "\napp.use(requireAuth); app.get('/a', h);\n" for n, s in 
 
 @pytest.mark.parametrize("name", sorted(_ADV_BODIES))
 def test_adversarial_guards_are_not_protected(js_mode, tmp_path_factory, name):
-    state, reasons = _state_of(js_mode, tmp_path_factory, "adv", _PRE3, "", _ADV_BODIES, name)
+    if _WRITES.search(_ADV_BODIES[name]):  # it writes request state: run it alone (see _ISOLATED)
+        state, reasons = _state_of(js_mode, tmp_path_factory, f"adv_{name}", _PRE3, "", {name: _ADV_BODIES[name]}, name)
+    else:
+        shared = {n: b for n, b in _ADV_BODIES.items() if not _WRITES.search(b)}
+        state, reasons = _state_of(js_mode, tmp_path_factory, "adv", _PRE3, "", shared, name)
     assert state in _NOT_PROTECTED_SET, f"{name}: {state} {reasons}"
 
 
@@ -1077,6 +1128,8 @@ _POISON_FILES = {
     "decode": "app.use((req, res, next) => { req.user = JSON.parse(atob(req.headers.authorization.split('.')[1])); next(); });\n",
     "header": "app.use((req, res, next) => { req.user = req.headers['x-user']; next(); });\n",
     "assign": "app.use((req, res, next) => { Object.assign(req, { user: req.body.user }); next(); });\n",
+    "guest_default": "app.use((req, res, next) => { req.user = req.user || { role: 'guest' }; next(); });\n",
+    "guest_object": "app.use((req, res, next) => { req.user = {}; next(); });\n",
 }
 
 
