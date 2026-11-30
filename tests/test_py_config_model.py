@@ -2301,3 +2301,70 @@ def test_an_unreadable_fallback_is_not_read_as_safe(tmp_path, body):
 def test_a_fallback_with_no_default_and_no_caller_keeps_the_values_and_is_incomplete(tmp_path):
     a, got = _r4(tmp_path, _r5_none("    app.config.from_object(config_class or Config)\n", "config_class"))
     assert a.complete is False and got["DEBUG"] == ("const", True)
+
+
+# -- fix round 5, item 4: an environment default passed to from_object -------------------------------------
+
+def _r5_env(arg, pre="", imports="import os\n"):
+    return (f"{imports}from flask import Flask\napp = Flask(__name__)\n{pre}app.config.from_object({arg})\n")
+
+
+def _r5_run(tmp_path, src, cfg=_R4_CFG):
+    (a,) = flask(tmp_path, {"config.py": cfg, "app.py": src}).values()
+    return a, {k: (v.state, v.value) for k, v in a.values.items()}
+
+
+@pytest.mark.parametrize("arg,imports", [
+    ('os.environ.get("APP_SETTINGS", "config.Config")', "import os\n"),
+    ('os.getenv("APP_SETTINGS", "config.Config")', "import os\n"),
+    ('os.getenv("APP_SETTINGS") or "config.Config"', "import os\n"),
+    ('os.environ.get("APP_SETTINGS") or "config.Config"', "import os\n"),
+    ('os.getenv("APP_SETTINGS", "config.DevConfig")', "import os\n"),
+    ('getenv("APP_SETTINGS", "config.DevConfig")', "from os import getenv\n"),
+    ('environ.get("APP_SETTINGS", "config.DevConfig")', "from os import environ\n"),
+    ('os.getenv("APP_SETTINGS") or "config.DevConfig"', "import os\n"),
+])
+def test_an_environment_default_passed_to_from_object_is_applied_dev_class_or_not(tmp_path, arg, imports):
+    a, got = _r5_run(tmp_path, _r5_env(arg, imports=imports))
+    dev = "Dev" in arg
+    assert a.complete is False, arg
+    assert got["DEBUG"] == ("const", True), arg
+    assert got["SESSION_COOKIE_SECURE"] == ("const", not dev), arg
+    assert got["SECRET_KEY"] == ("const", "k")
+
+
+def test_the_environment_default_wins_over_earlier_values(tmp_path):
+    a, got = _r5_run(tmp_path, _r5_env('os.getenv("S", "config.DevConfig")',
+                                       "app.config['SESSION_COOKIE_SECURE'] = True\napp.config['DEBUG'] = False\n"))
+    assert got["SESSION_COOKIE_SECURE"] == ("const", False) and got["DEBUG"] == ("const", True)
+    assert a.complete is False
+
+
+def test_an_environment_default_in_a_module_is_applied(tmp_path):
+    (a,) = flask(tmp_path, {"settings_dev.py": "DEBUG = True\nSECRET_KEY = 'k'\n",
+                            "app.py": _r5_env('os.getenv("S", "settings_dev")')}).values()
+    assert a.complete is False and (a.values["DEBUG"].state, a.values["DEBUG"].value) == ("const", True)
+
+
+def test_an_environment_read_without_a_default_stays_a_deployment_source(tmp_path):
+    a, got = _r5_run(tmp_path, _r5_env('os.environ["APP_SETTINGS"]', "app.config['DEBUG'] = False\n"))
+    assert a.complete is False and got == {"DEBUG": ("const", False)}
+
+
+def test_an_environment_default_that_cannot_be_read_softens_the_values(tmp_path):
+    a, got = _r5_run(tmp_path, _r5_env('os.getenv("S", "config.Missing")', "app.config['DEBUG'] = False\n"))
+    assert a.complete is False and got == {"DEBUG": ("unknown", False)}
+
+
+def test_an_environment_key_the_project_writes_is_not_the_default(tmp_path):
+    src = _r5_env('os.getenv("S", "config.Config")', "app.config['DEBUG'] = False\n")
+    (a,) = flask(tmp_path, {"config.py": _R4_CFG, "app.py": src,
+                            "other.py": "import os\nos.environ['S'] = 'config.DevConfig'\n"}).values()
+    assert a.complete is False
+    assert (a.values["DEBUG"].state, a.values["DEBUG"].value) == ("const", False)  # deployment source: kept
+    assert "SECRET_KEY" not in a.values
+
+
+def test_an_environment_key_the_module_writes_first_is_what_it_reads(tmp_path):
+    a, got = _r5_run(tmp_path, _r5_env('os.getenv("S", "config.Config")', "os.environ['S'] = 'config.ProdConfig'\n"))
+    assert a.complete is False and got["DEBUG"] == ("const", False)

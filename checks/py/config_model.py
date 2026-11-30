@@ -2646,8 +2646,8 @@ class _Walk(_Ev):
             same = all(v is not None and _same(v, first) for v in vs)
             self._cfg_set(app, k, first if same else _soften(first))
 
-    def _apply_module(self, app: _App, m) -> None:
-        if pyenv.is_dev_module(m.pf.rel):
+    def _apply_module(self, app: _App, m, force: bool = False) -> None:
+        if pyenv.is_dev_module(m.pf.rel) and not force:
             return
         tmi = self.ctx.module(m.name)
         if tmi is self.mi and self.kind == "module" and not tmi.done:
@@ -2851,11 +2851,21 @@ class _Walk(_Ev):
             isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "dict" and not n.args
             and not n.keywords)
 
+    def _env_default(self, arg) -> Optional[str]:
+        """The default of `os.environ.get("X", "pkg.Config")`, `os.getenv("X", ...)` and `os.getenv("X") or
+        "pkg.Config"`, when it is readable."""
+        first = arg.values[0] if isinstance(arg, ast.BoolOp) and isinstance(arg.op, ast.Or) else arg
+        if not isinstance(first, ast.Call) or self.qual(first.func) not in (
+                "os.environ.get", "os.getenv", "environ.get", "decouple.config"):
+            return None
+        v = self.ev(arg)
+        return v.value if v.state == "const" and isinstance(v.value, str) else None
+
     def _object_by_name(self, app: _App, s: str, force: bool = False) -> bool:
         """`from_object("pkg.module")` or `from_object("pkg.module.Class")`; False when it cannot be read."""
         m = self.project.module(s)
         if m is not None:
-            self._apply_module(app, m)
+            self._apply_module(app, m, force)
             return True
         mod, _, attr = s.rpartition(".")
         m = self.project.module(mod) if mod else None
@@ -2881,6 +2891,12 @@ class _Walk(_Ev):
                 self._opaque(app)
             return
         if isinstance(arg, (ast.Name, ast.BoolOp)) and self._param_object(app, arg):
+            return
+        d = self._env_default(arg)
+        if d is not None:  # what ships when the variable is not set; the deployment may select another
+            if not self._object_by_name(app, d, True):
+                self._opaque(app)
+            app.complete = False
             return
         picks = self._dict_pick(arg) if isinstance(arg, ast.Subscript) else None
         if picks is not None:
