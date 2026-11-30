@@ -1138,6 +1138,8 @@ class _UseScan:
         if p is None:
             return {"*"}, none
         if isinstance(p, ast.Attribute) and p.value is n:
+            if p.attr == "__dict__":
+                return {"*"}, none
             return ({p.attr} if isinstance(p.ctx, (ast.Store, ast.Del)) else none), none
         if isinstance(p, ast.Call):
             if p.func is n:  # `C()`: an instance; calling a module is nothing we know
@@ -1361,6 +1363,15 @@ class _Ev:
 
     # -- dynamic namespace writes --
 
+    def _module_dict(self, x) -> bool:
+        """`sys.modules[...].__dict__`: the namespace of a module (this one unless the name is another
+        project module). The `__dict__` of an app, class or other module is a use of that object."""
+        sub = x.value if isinstance(x, ast.Attribute) and x.attr == "__dict__" else None
+        if not isinstance(sub, ast.Subscript) or self.qual(sub.value) != "sys.modules":
+            return False
+        other = self.project.module(_str_const(sub.slice) or "")
+        return other is None or other.name == self.modname
+
     def _other_target(self, expr) -> bool:
         """A project class, or a project module other than this one: `setattr` on it is recorded
         project-wide (see `_UseScan`) and does not touch this module's own names."""
@@ -1392,7 +1403,7 @@ class _Ev:
                         isinstance(n.args[0], ast.Name) and n.args[0].id in ("self", "cls")))):
                 return "setattr"
             if isinstance(f, ast.Attribute) and f.attr in _MUT:
-                if _is_ns_call(f.value, names) or (isinstance(f.value, ast.Attribute) and f.value.attr == "__dict__"):
+                if _is_ns_call(f.value, names) or self._module_dict(f.value):
                     return "namespace update"
             if not fn_level:
                 for a in list(n.args) + [k.value for k in n.keywords]:
@@ -1403,7 +1414,7 @@ class _Ev:
         elif isinstance(n, (ast.Subscript, ast.Attribute)) and isinstance(n.ctx, (ast.Store, ast.Del)):
             if isinstance(n, ast.Subscript) and _is_ns_call(n.value, names):
                 return "namespace store"
-            if isinstance(n.value, ast.Attribute) and n.value.attr == "__dict__":
+            if self._module_dict(n.value):
                 return "namespace store"
             if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Subscript) \
                     and self.qual(n.value.value) == "sys.modules":

@@ -1808,3 +1808,21 @@ def test_a_missing_dev_named_settings_import_keeps_the_values_and_is_incomplete(
     v = settings(tmp_path / "other", {"proj/__init__.py": "", "proj/settings.py": (
         base + "try:\n    from .site_settings import *\nexcept ImportError:\n    pass\n")})["proj.settings"]
     assert v.complete is False and v.get("DEBUG").state == "unknown"
+
+
+# -- fix round 3, step 4: the namespace checks no longer overlap the use scans -----------------------
+
+
+def test_an_app_dict_write_is_an_escape_not_a_module_namespace_write(tmp_path):
+    a = flask(tmp_path, {"app.py": _FH + "X = 1\napp.__dict__['y'] = True\napp.config['K'] = X\n"})["app"]
+    assert a.complete is False and a.values["K"].value == 1  # the module's own names are still known
+
+
+def test_a_class_dict_write_taints_the_class(tmp_path):
+    a = flask(tmp_path, {"app.py": _FH + "class C:\n    DEBUG = False\nC.__dict__['DEBUG'] = True\napp.config.from_object(C)\n"})["app"]
+    assert a.values["DEBUG"].state == "unknown"
+
+
+def test_the_namespace_of_this_module_reached_through_sys_modules_is_still_a_write(tmp_path):
+    v = settings(tmp_path, {"settings.py": "import sys\nDEBUG = False\nsys.modules[__name__].__dict__['DEBUG'] = True\n"})["settings"]
+    assert v.complete is False and v.get("DEBUG").state == "unknown"
