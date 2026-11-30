@@ -50,11 +50,13 @@ RUNNERS = {
     "sp_prepexec": (("@stmt",), (2,)),
     "sp_msforeachdb": (("@command1", "@command2", "@command3", "@precommand", "@postcommand"), (0,)),
     "sp_msforeachtable": (("@command1", "@command2", "@command3", "@precommand", "@postcommand"), (0,)),
-    "sp_add_jobstep": (("@command",), ()),
-    "sp_update_jobstep": (("@command",), ()),
+    # @job_id or @job_name may come first, so the command is at position 4 or 5
+    "sp_add_jobstep": (("@command",), (4, 5)),
+    "sp_update_jobstep": (("@command",), (4, 5)),
 }
 _MODULE_WORDS = frozenset(("PROC", "PROCEDURE", "FUNCTION"))
 _MAX_CONCAT_DEPTH = 10      # nested CONCAT( CONCAT( ...
+_MAX_WRAP_DEPTH = 8         # nested CAST( ISNULL( ... ) ) wrappers looked into for a concatenation
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,8 @@ class TsqlIndex:
         self._t_num: dict[str, tuple[list[int], list[Assignment]]] = {}
         self._conv: dict[int, tuple[tuple[str, ...], int, int]] = {}
         self._last_conv: tuple[tuple[str, ...], int, int] | None = None
+        self._wrap_over = False
+        self._wrap_unknown = False
         self._match: dict[int, int] = {}
         self._commas: dict[int, list[int]] = {}
         self._as: dict[int, int] = {}
@@ -196,8 +200,8 @@ class TsqlIndex:
                 self.assignments[i] = Assignment(a.var, a.pos, dataclasses.replace(a.chain, numeric_only=ok))
         for a in self.assignments:
             c = a.chain
-            if not c.tainted:
-                continue
+            if not c.tainted or (c.shape == "numeric" and c.conclusive):
+                continue                  # a sum of numbers must not hide a later unsafe assignment
             if c.numeric_only:
                 tabs = [self._t_num]
             else:
@@ -474,13 +478,6 @@ class TsqlIndex:
                 t = toks[j]
                 if _is_var(t):
                     self._executed.setdefault(t[1].lower(), []).append(t[2])
-                elif (close_i < 0 and t[0] == "word" and t[1] in ("EXEC", "EXECUTE")
-                      and j + 1 < tb and toks[j + 1][0] == "punct" and toks[j + 1][1] == "("):
-                    # truncated code: the splitter keeps later statements inside the open
-                    # parenthesis, so an EXEC( there gets its own span (constant work each)
-                    m = self._match.get(j + 1, -1)
-                    self._ex_pos.append(t[2])
-                    self._ex_span.append((toks[j + 1][3], toks[m][2] if 0 <= m < tb else toks[tb - 1][3]))
             return
         if nk[0] == "word" and nk[1] == "AS":
             return                                   # EXECUTE AS
@@ -717,8 +714,89 @@ class TsqlIndex:
                 return "cast_s"
         return "other"
 
+    def _wrapper_values(self, a: int, b: int) -> list[tuple[int, int]] | None:
+        """Token ranges of the values inside tokens [a, b) when they are exactly one CAST,
+        TRY_CAST, CONVERT, TRY_CONVERT, ISNULL or COALESCE call (with only a COLLATE after
+        it); None otherwise."""
+        toks = self.toks
+        if b - a >= 3 and toks[b - 2][0] == "word" and toks[b - 2][1] == "COLLATE":
+            b -= 2
+        if (b - a < 4 or toks[a][0] != "word" or toks[a + 1][1] != "("
+                or toks[a + 1][0] != "punct" or self._match.get(a + 1) != b - 1):
+            return None
+        o = a + 1
+        w = toks[a][1]
+        if w in ("CAST", "TRY_CAST"):
+            ai = self._as.get(o)
+            return [(o + 1, ai)] if ai is not None and ai > o + 1 else None
+        if w in ("CONVERT", "TRY_CONVERT"):
+            cs = self._commas.get(o)
+            return [(cs[0] + 1, cs[1] if len(cs) > 1 else b - 1)] if cs else None
+        if w in _UNWRAP_ARGS:
+            return self._arg_ranges(o)
+        return None
+
+    def _string_or_numeric(self, ops: list[tuple[int, int]], self_var: str | None) -> str:
+        """"string", "numeric" or "unknown" for the operands of a concatenation inside a wrapper."""
+        toks = self.toks
+        lo = hi = None
+        numeric = True
+        for x, y in ops:
+            tag = self._classify(x, y, self_var)
+            if tag in ("lit_s", "quote", "cast_s", "concat"):
+                return "string"
+            if tag in ("var", "self"):
+                if lo is None:
+                    lo, hi = self._unit(toks[x][2])
+                kind = self._kind_at(toks[x][1].lower(), lo, hi, toks[x][2])
+                if kind == "string":
+                    return "string"
+                if kind != "numeric":
+                    numeric = False
+            elif tag not in ("lit_n", "null"):
+                numeric = False
+        return "numeric" if numeric else "unknown"
+
+    def _unpack(self, a: int, b: int, self_var: str | None) -> list[tuple[int, int]] | None:
+        """For an operand that is exactly one conversion / ISNULL / COALESCE call: the
+        operands of the string concatenations among its values (looking through nested
+        wrappers, at most _MAX_WRAP_DEPTH deep, with a work list and no recursion); None
+        when no value is one. Arithmetic over unknown types sets _wrap_unknown; going past
+        the depth limit sets _wrap_over."""
+        work = [(a, b, 0)]
+        leaves: list[tuple[int, int]] = []
+        while work:
+            x, y, d = work.pop()
+            vals = self._wrapper_values(x, y)
+            if vals is None:
+                continue
+            if d >= _MAX_WRAP_DEPTH:
+                self._wrap_over = True
+                continue
+            for p, q in vals:
+                p, q = self._strip_parens(p, q)
+                if q <= p:
+                    continue
+                ops = self._split(p, q)
+                if len(ops) >= 2:
+                    kind = self._string_or_numeric(ops, self_var)
+                    if kind == "string":
+                        leaves.extend(ops)
+                    elif kind == "unknown":
+                        self._wrap_unknown = True
+                else:
+                    work.append((p, q, d + 1))
+        return leaves or None
+
     def _flatten(self, a: int, b: int, self_var: str | None, out: list, depth: int) -> None:
         tag = self._classify(a, b, self_var)
+        if tag in ("other", "cast_s"):
+            leaves = self._unpack(a, b, self_var)
+            if leaves:
+                for x, y in leaves:
+                    t = self._classify(x, y, self_var)
+                    out.append((t if t != "concat" else "other", x, y))
+                return
         if tag == "concat" and depth < _MAX_CONCAT_DEPTH:
             out.append(("concat", a, b))
             for x, y in self._split(a + 2, b - 1, comma=True):
@@ -755,6 +833,7 @@ class TsqlIndex:
         end_ti, ok, cap_ti = self._extent(ti, limit, start_off, stop_at_cap, False)
         hi_ti = cap_ti if cap_ti >= 0 else end_ti
         inconclusive = not ok or cap_ti >= 0
+        self._wrap_over = self._wrap_unknown = False
         flat: list[tuple[str, int, int]] = []
         subquery_plus = False
         if hi_ti > ti:
@@ -821,10 +900,19 @@ class TsqlIndex:
                 any_str = True           # `@s += x` on a string variable concatenates
         n_ops = len(ops)
         tainted = (n_ops >= 2 or appended or uses_concat) and not all(safe)
-        if not tainted and n_ops == 1 and ops[0][0] == "other":
+        if self._wrap_over:
+            tainted = True
+            inconclusive = True                 # nested too deep to look into: unsafe
+        if not tainted and n_ops == 1 and ops[0][0] in ("other", "cast_s"):
             a, b = ops[0][1], ops[0][2]
-            if subquery_plus or (not (toks[a][0] == "word" and toks[a][1] == "SELECT")
-                                 and self._has_plus(a, b)):
+            if self._wrapper_values(a, b) is not None:
+                # a conversion / ISNULL / COALESCE: only arithmetic over types we cannot
+                # tell apart from a concatenation is unresolved
+                if self._wrap_unknown:
+                    tainted = True
+                    inconclusive = True
+            elif subquery_plus or (not (toks[a][0] == "word" and toks[a][1] == "SELECT")
+                                   and self._has_plus(a, b)):
                 tainted = True
                 inconclusive = True
         if inconclusive:
@@ -979,21 +1067,28 @@ class TsqlIndex:
         return None
 
     def assignment_matching(self, var: str, lo: int, hi: int, kind: str) -> Assignment | None:
+        """The first assignment of `var` in [lo, hi) that the registered predicate accepts.
+        A conclusive numeric chain (a sum of numbers) comes back only when no other
+        assignment matches, so it cannot hide a later one."""
         pred = _KINDS[kind]
         tab = self._kind_tables.get(kind)
         if tab is None or tab[0] is not pred:
-            d: dict[str, tuple[list[int], list[Assignment]]] = {}
+            norm: dict[str, tuple[list[int], list[Assignment]]] = {}
+            num: dict[str, tuple[list[int], list[Assignment]]] = {}
             for a in self.assignments:
                 if pred(a):
+                    c = a.chain
+                    d = num if (c.tainted and c.shape == "numeric" and c.conclusive) else norm
                     ps, xs = d.setdefault(a.var, ([], []))
                     ps.append(a.pos)
                     xs.append(a)
-            tab = self._kind_tables[kind] = (pred, d)
-        ent = tab[1].get(var)
-        if ent:
-            i = bisect.bisect_left(ent[0], lo)
-            if i < len(ent[0]) and ent[0][i] < hi:
-                return ent[1][i]
+            tab = self._kind_tables[kind] = (pred, norm, num)
+        for d in (tab[1], tab[2]):
+            ent = d.get(var)
+            if ent:
+                i = bisect.bisect_left(ent[0], lo)
+                if i < len(ent[0]) and ent[0][i] < hi:
+                    return ent[1][i]
         return None
 
     def assignment_at(self, pos: int) -> Assignment | None:

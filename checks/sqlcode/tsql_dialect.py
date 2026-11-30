@@ -283,13 +283,43 @@ def _starts(up: str, head: str, prev: str, body: bool, has_set: bool, nxt: str) 
     return False
 
 
+def _unmatched_opens(toks: list) -> frozenset:
+    """Token indexes of the '(' that no ')' closes before the next ';' or GO line, found
+    in one pass with a stack (an extra ')' closes nothing). They do not count towards the
+    paren depth of the splitter, so an unclosed `EXEC(` ends with its own statement."""
+    out: set[int] = set()
+    stack: list[int] = []
+    for i, (kind, up, _s, _e) in enumerate(toks):
+        if kind == "punct":
+            if up == "(":
+                stack.append(i)
+            elif up == ")":
+                if stack:
+                    stack.pop()
+            elif up == ";":
+                out.update(stack)
+                stack.clear()
+        elif kind == "go":
+            out.update(stack)
+            stack.clear()
+    out.update(stack)
+    return frozenset(out)
+
+
 def tsql_statement_spans(fm: str) -> list[tuple[int, int]]:
+    """Statement spans of the fully-masked text (see _statement_spans); a '(' that no ')'
+    closes before the next ';' or GO line does not hold the next statement in."""
+    return _statement_spans(fm, True)
+
+
+def _statement_spans(fm: str, pair_parens: bool) -> list[tuple[int, int]]:
     """(start, end) spans of the statements in the fully-masked joined text, in order,
     non-overlapping, covering every character except the GO lines. T-SQL does not
     require ';', so statements also start at the keywords in the table of the plan (see
     _starts); ';' ends a statement and belongs to it, a GO line ends one and belongs to
     none, BEGIN / END / ELSE (outside CASE) are statements of their own."""
     toks = list(tsql_tokens(fm))
+    skip = _unmatched_opens(toks) if pair_parens else frozenset()
     n = len(fm)
     spans: list[tuple[int, int]] = []
     start = 0
@@ -352,7 +382,8 @@ def tsql_statement_spans(fm: str) -> list[tuple[int, int]]:
         ntok += 1
         if kind == "punct":
             if up == "(":
-                paren += 1
+                if idx not in skip:
+                    paren += 1
             elif up == ")" and paren:
                 paren -= 1
         elif is_word:

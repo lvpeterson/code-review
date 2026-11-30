@@ -65,6 +65,15 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INJ-004", proc("  EXEC(@p);\n"), True),
     ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT ' + @p;\n  EXEC((((((((((CAST(@sql AS NVARCHAR(MAX))))))))))));\n"), True),
     ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT ' + @p;\n  EXEC((((@sql);\n"), True),   # truncated: never closed
+    ("TSQL-INJ-001", proc("  EXEC((((N'x'\n  EXEC('b' + @p)\n"), True),
+    ("TSQL-INJ-001", proc("  EXEC(CAST('SELECT ' + @p AS NVARCHAR(MAX)));\n"), True),
+    ("TSQL-INJ-001", proc("  DECLARE @i INT = 1;\n  EXEC(CAST(@i + 1 AS NVARCHAR(10)));\n"), False),
+    ("TSQL-INJ-002", proc("  EXEC((((N'x'\n  EXEC sp_executesql N'SELECT ' + @p\n"), True),
+    ("TSQL-INJ-002", "EXEC msdb.dbo.sp_add_jobstep N'j', 1, N's', N'TSQL', N'SELECT ' + @p;\nGO\n", True),
+    ("TSQL-INJ-003", "DECLARE @c NVARCHAR(MAX) = N'SELECT ' + @p;\nEXEC msdb.dbo.sp_update_jobstep NULL, N'j', 1, N's', N'TSQL', @c;\nGO\n", True),
+    ("TSQL-INJ-003", proc("  DECLARE @s NVARCHAR(MAX) = ISNULL(CONVERT(NVARCHAR(MAX), N'SELECT ' + @p), N'');\n  EXEC(@s);\n"), True),
+    ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT ' + @p\n  EXEC((((@sql)\n  EXEC('b')\n"), True),
+    ("TSQL-INJ-003", proc("  DECLARE @n INT = 1, @m INT = 2, @s NVARCHAR(MAX);\n  SET @s = @n + @m;\n  SET @s = N'a' + @p + (@q;\n  EXEC(@s);\n"), True),
     ("TSQL-INJ-004", proc("  DECLARE @h INT;\n  EXEC sp_prepare @h OUTPUT, N'@x INT', N'SELECT @x';\n"), False),
     ("TSQL-INJ-004", proc("  DECLARE @h INT;\n  EXEC sp_prepexec @h OUTPUT, N'@x INT', N'SELECT @x';\n"), False),
     ("TSQL-INJ-003", proc("  DECLARE @h INT, @sql NVARCHAR(MAX) = N'SELECT ' + @p;\n  EXEC sp_prepexec @h OUTPUT, N'', @sql;\n"), True),
@@ -597,8 +606,8 @@ def test_unclosed_exec_never_takes_a_variable_from_a_closed_statement_before_or_
 
 def test_unclosed_exec_swallows_later_statements_but_stays_review(tmp_path):
     text = proc("  DECLARE @sql NVARCHAR(MAX) = N'x' + @p;\n  EXEC('SELECT 1'\n  PRINT @sql;\n")
-    got = ids(tmp_path, text)
-    assert "TSQL-INJ-003" not in got and "TSQL-INJ-004" in got
+    got = ids(tmp_path, text)           # the splitter now ends the unclosed EXEC( at its statement
+    assert "TSQL-INJ-003" not in got
     assert all(h.confidence == "REVIEW" for h in hits(tmp_path, text))
 
 
@@ -620,3 +629,107 @@ def test_truncated_exec_variable_is_still_reported_and_later_hits_survive(tmp_pa
 def test_runner_name_inside_truncated_code_is_kept_as_review(tmp_path):
     text = proc("  EXEC((((\n  EXEC sp_executesql @x;\n")
     assert "TSQL-INJ-004" in ids(tmp_path, text)
+
+
+# -- Fix round 2: wrapped concatenations, positional job steps, truncated statements ----------
+_FORMS2 = _RUNNER_FORMS + [
+    "EXEC msdb.dbo.sp_add_jobstep N'j', 1, N's', N'TSQL', {e};",
+    "EXEC msdb.dbo.sp_update_jobstep NULL, N'j', 1, N's', N'TSQL', {e};",
+]
+
+
+def _operand2(rng, depth):
+    """(text, safe, is_string, safe_alone): is_string marks a string literal, QUOTENAME or a
+    declared string variable; safe_alone is the answer when the operand is the whole chain
+    (a parenthesised safe chain loses its parentheses)."""
+    r = rng.random()
+    if depth <= 0 or r < 0.35:
+        return rng.choice([("N'SELECT 1 '", True, True, True), ("'x'", True, True, True),
+                           ("42", True, False, True), ("NULL", True, False, True),
+                           ("CHAR(39)", True, False, True), ("QUOTENAME(@p)", True, True, True),
+                           ("@p", False, True, False), ("@q", False, True, False)])
+    kind = rng.choice(["func", "cast", "convert", "isnull", "coalesce", "case", "paren", "collate",
+                       "dbo", "castcat", "isnullcat"])
+    inner, inner_safe, _n, _s = _expr2(rng, depth - 1)
+    if kind == "castcat":
+        return f"CAST(N'a' + {inner} AS NVARCHAR(MAX))", False, False, False
+    if kind == "isnullcat":
+        return f"ISNULL(CONVERT(NVARCHAR(MAX), {inner} + N'b'), N'')", False, False, False
+    if kind == "coalesce":
+        return f"COALESCE({inner}, N'')", False, False, False
+    if kind == "paren":
+        return f"({inner})", False, False, inner_safe
+    return {
+        "func": f"REPLACE({inner}, 'a', 'b')", "cast": f"CAST({inner} AS NVARCHAR(MAX))",
+        "convert": f"CONVERT(NVARCHAR(MAX), {inner})", "isnull": f"ISNULL({inner}, N'')",
+        "case": f"CASE WHEN 1 = 1 THEN {inner} ELSE N'b' END",
+        "collate": f"{inner} COLLATE Latin1_General_CI_AS", "dbo": f"dbo.f({inner})",
+    }[kind], False, False, False
+
+
+def _flows(expr):
+    """A variable reaches the text outside QUOTENAME(...): it must get a finding."""
+    rest = expr.replace("QUOTENAME(@p)", "")
+    return "@p" in rest or "@q" in rest
+
+
+def _expr2(rng, depth):
+    """(text, safe, top-level operand count, a top-level operand is a string)"""
+    ops = [_operand2(rng, depth) for _ in range(rng.choice([1, 1, 2, 3]))]
+    text = " + ".join(o[0] for o in ops)
+    safe = ops[0][3] if len(ops) == 1 else all(o[1] for o in ops)
+    if rng.random() < 0.3:
+        text = f"({text})"
+    return text, safe, len(ops), any(o[2] for o in ops)
+
+
+def test_wrapped_concatenations_and_job_steps_are_reported_and_confirmed(tmp_path):
+    rng = random.Random(20261201)
+    checked = confirmed = 0
+    for _ in range(80):
+        expr, safe, nops, has_str = _expr2(rng, 3)
+        for form in _FORMS2:
+            text = proc("  DECLARE @h INT;\n  " + form.format(e=expr) + "\n", params="@p NVARCHAR(200), @q NVARCHAR(10)")
+            hs = hits(tmp_path, text)
+            got = {i for h in hs for i in (h.rule.id, *h.also_matched) if i != "TSQL-INJ-005"}
+            assert got or not _flows(expr), (form, expr)
+            checked += 1
+            # a complete, string-shaped chain with an unsafe operand is CONFIRM
+            if _flows(expr) and nops >= 2 and has_str:
+                assert any(h.rule.id in ("TSQL-INJ-001", "TSQL-INJ-002") and h.confidence == "CONFIRM"
+                           for h in hs), (form, expr, [(h.rule.id, h.confidence) for h in hs])
+                confirmed += 1
+    assert checked == 80 * len(_FORMS2) and confirmed > 100
+
+
+_TRUNCATED = ["EXEC((((N'x'", "EXEC('a'", "SET @t = (1 +", "SELECT ((", "EXEC(CAST(@q AS", "IF (@p = N'a'"]
+
+
+def test_unsafe_text_after_a_truncated_statement_with_no_semicolons_is_reported(tmp_path):
+    rng = random.Random(99)
+    for n in range(60):
+        lines, want = [], {}
+        for k in range(rng.randint(3, 7)):
+            if rng.random() < 0.35:
+                lines.append("  " + rng.choice(_TRUNCATED))
+                continue
+            expr, safe, nops, has_str = _expr2(rng, 2)
+            lines.append("  " + rng.choice(["EXEC({e})", "EXEC sp_executesql {e}", "EXEC sp_prepare @h OUTPUT, N'', {e}"]).format(e=expr))
+            if _flows(expr):
+                want[len(lines)] = (nops >= 2 and has_str)
+        text = proc("  DECLARE @h INT\n" + "\n".join(lines) + "\n", params="@p NVARCHAR(200), @q NVARCHAR(10)")
+        first = text.split("\n").index("  DECLARE @h INT") + 2           # line number of lines[0]
+        hs = hits(tmp_path, text)
+        for idx, confirm in want.items():
+            on_line = [h for h in hs if h.line_no == first + idx - 1]
+            assert on_line, (text, idx)
+            if confirm:
+                assert any(h.confidence == "CONFIRM" for h in on_line), (text, idx)
+
+
+def test_job_step_positions_fire_for_chains_and_variables(tmp_path):
+    for form in ("EXEC msdb.dbo.sp_add_jobstep N'j', 1, N's', N'TSQL', {e};",
+                 "EXEC msdb.dbo.sp_update_jobstep NULL, N'j', 1, N's', N'TSQL', {e};"):
+        assert "TSQL-INJ-002" in ids(tmp_path, proc("  " + form.format(e="N'SELECT ' + @p") + "\n"))
+        text = proc("  DECLARE @c NVARCHAR(MAX) = N'SELECT ' + @p;\n  " + form.format(e="@c") + "\n")
+        assert "TSQL-INJ-003" in ids(tmp_path, text)

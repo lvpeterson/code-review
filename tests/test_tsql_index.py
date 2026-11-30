@@ -130,7 +130,7 @@ def test_tainted_assignment_respects_the_range_and_prefers_conclusive_string():
     assert first.chain.shape == "string" and first.chain.literals == "a"
     assert ix.tainted_assignment("@s", g, len(text)).chain.literals == "b"
     assert ix.tainted_assignment("@s", at(text, "SET @s = N'a'") + 1, g).chain.literals == "a"
-    assert ix.tainted_assignment("@s", at(text, "SET @s = @a"), at(text, "SET @s = N'a'")).chain.shape == "numeric"
+    assert ix.tainted_assignment("@s", at(text, "SET @s = @a"), at(text, "SET @s = N'a'")) is None   # a sum of numbers is never returned
     assert ix.tainted_assignment("@s", 0, at(text, "SET @s = @a")) is None
     assert ix.tainted_assignment("@other", 0, len(text)) is None
 
@@ -621,3 +621,91 @@ def test_unclosed_exec_span_ends_at_the_last_token_of_its_statement():
     assert text[s:e] == "(((@sql"
     assert ix.executed_vars(s, e) == ["@sql"]
     assert not ix.is_executed("@sql", at(text, "EXEC(@x"), len(text))
+
+
+# -- Fix round 2: numeric chains, wrapped concatenations, job steps ------------------------
+def test_conclusive_numeric_chain_is_never_a_tainted_assignment_in_either_order():
+    for text in ("DECLARE @n INT, @m INT, @s NVARCHAR(9);\nSET @s = @n + @m;\nSET @s = N'a' + @p + (@q;\n",
+                 "DECLARE @n INT, @m INT, @s NVARCHAR(9);\nSET @s = N'a' + @p + (@q;\nSET @s = @n + @m;\n"):
+        v, ix = build(text)
+        got = ix.tainted_assignment("@s", 0, len(text))
+        assert got is not None and "@p" in got.chain.operands
+    text = "DECLARE @n INT, @m INT;\nSET @s = @n + @m;\n"
+    v, ix = build(text)
+    assert ix.assignments[0].chain.shape == "numeric" and ix.assignments[0].chain.tainted
+    assert ix.tainted_assignment("@s", 0, len(text)) is None
+
+
+def test_assignment_matching_does_not_let_a_numeric_chain_hide_a_later_match():
+    register_kind("test-any-tainted", lambda a: a.chain.tainted)
+    for text in ("DECLARE @n INT, @m INT;\nSET @s = @n + @m;\nSET @s = N'a' + @p;\n",
+                 "DECLARE @n INT, @m INT;\nSET @s = N'a' + @p;\nSET @s = @n + @m;\n"):
+        v, ix = build(text)
+        got = ix.assignment_matching("@s", 0, len(text), "test-any-tainted")
+        assert got is not None and "@p" in got.chain.operands
+
+
+@pytest.mark.parametrize("expr,ops,tainted", [
+    ("CAST(N'a' + @p AS NVARCHAR(MAX))", ("N'a'", "@p"), True),
+    ("CONVERT(NVARCHAR(MAX), N'a' + @p)", ("N'a'", "@p"), True),
+    ("ISNULL(N'a' + @p, N'')", ("N'a'", "@p"), True),
+    ("COALESCE(N'a' + @p, N'b' + @q)", ("N'a'", "@p", "N'b'", "@q"), True),
+    ("ISNULL(CONVERT(NVARCHAR(MAX), N'a' + @p), N'')", ("N'a'", "@p"), True),
+    ("CAST(N'a' + @p AS NVARCHAR(MAX)) COLLATE Latin1_General_CI_AS", ("N'a'", "@p"), True),
+    ("CAST(N'a' + QUOTENAME(@p) AS NVARCHAR(MAX))", ("N'a'", "QUOTENAME(@p)"), False),
+    ("CAST(@i + 1 AS NVARCHAR(10))", ("CAST(@i + 1 AS NVARCHAR(10))",), False),
+    ("CAST(@i AS NVARCHAR(10))", ("CAST(@i AS NVARCHAR(10))",), False),
+    ("ISNULL(@p, N'')", ("ISNULL(@p, N'')",), False),
+])
+def test_wrapped_string_concatenations_are_unpacked(expr, ops, tainted):
+    text = "DECLARE @i INT;\nSET @z = " + expr + ";\n"
+    v, ix = build(text)
+    c = ix.assignments[0].chain
+    assert c.operands == ops and c.tainted is tainted and c.conclusive, c
+
+
+def test_wrapped_concatenation_among_other_operands_and_arithmetic_stays_arithmetic():
+    v, ix = build("DECLARE @i INT;\nSET @z = N'x' + ISNULL(N'a' + @p, N'') + N'y';\n")
+    assert ix.assignments[0].chain.operands == ("N'x'", "N'a'", "@p", "N'y'")
+    v, ix = build("DECLARE @i INT;\nSET @z = N'x' + CAST(@i + 1 AS NVARCHAR(10));\n")
+    c = ix.assignments[0].chain
+    assert c.operands[1] == "CAST(@i + 1 AS NVARCHAR(10))" and c.conclusive and c.tainted
+    v, ix = build("SET @z = CAST(@a + @b AS NVARCHAR(10));\n")        # types unknown: cannot tell
+    c = ix.assignments[0].chain
+    assert c.tainted and not c.conclusive
+
+
+def test_unpacked_concatenation_keeps_the_numeric_only_rules():
+    v, ix = build("DECLARE @i INT;\nSET @z = ISNULL(N'a' + CAST(@i AS NVARCHAR(10)), N'');\n")
+    c = ix.assignments[0].chain
+    assert c.operands == ("N'a'", "CAST(@i AS NVARCHAR(10))") and c.numeric_only
+    v, ix = build("DECLARE @i INT;\nSET @z = ISNULL(N'a' + CAST(@i AS NVARCHAR(10)) + @p, N'');\n")
+    assert not ix.assignments[0].chain.numeric_only
+
+
+def test_wrapper_nesting_limit_makes_the_operand_unsafe_and_the_chain_inconclusive():
+    ok = "N'a' + @p"
+    for depth, conclusive in ((3, True), (8, True), (9, False), (40, False)):
+        expr = "ISNULL(" * depth + ok + ", N'')" * depth
+        v, ix = build(f"SET @z = {expr};\n")
+        c = ix.assignments[0].chain
+        assert c.tainted and c.conclusive is conclusive, depth
+
+
+def test_job_step_command_positions_four_and_five_are_executed():
+    text = ("EXEC msdb.dbo.sp_add_jobstep N'j', 1, N's', N'TSQL', @c4;\n"
+            "EXEC msdb.dbo.sp_update_jobstep NULL, N'j', 1, N's', N'TSQL', @c5;\n"
+            "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @command = @c6;\n")
+    v, ix = build(text)
+    got = [[text[a.start:a.end] for a in ix.executed_args(c)] for c in ix.calls]
+    assert got == [["@c4"], ["N'TSQL'", "@c5"], ["@c6"]]
+    assert all(ix.is_executed(x, 0, len(text)) for x in ("@c4", "@c5", "@c6"))
+
+
+def test_growth_wrapped_concatenations_nested_and_repeated():
+    assert_growth(lambda n: "SET @z = " + "ISNULL(" * 8 + "N'a' + @p" + ", N'')" * 8 + ";\n" * 1 + "SET @y = 1;\n" * n,
+                  _build_only, **BIG_SIZES)
+    assert_growth(lambda n: "SET @z = N'a'" + " + ISNULL(N'b' + @p, N'')" * n + ";\n", _build_only, small=2000, big=8000, slack=0.1)
+    assert_growth(lambda n: "SET @z = CAST(" * 1 + "ISNULL(" * n + "N'a' + @p" + ", N'')" * n + " AS NVARCHAR(9));\n",
+                  _build_only, **BIG_SIZES)
+    assert_growth(lambda n: "SET @z = ISNULL(N'a' + @p, N'');\n" * n, _build_only, **BIG_SIZES)

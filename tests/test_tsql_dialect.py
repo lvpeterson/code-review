@@ -879,3 +879,82 @@ def test_plain_begin_after_the_final_end_that_never_closes_is_not_ok():
     assert bs[:7] == [(0, 6, True)] * 7
     bs = bounds_of("CREATE PROC p AS\nBEGIN\n SELECT 1\nEND\nSELECT CASE WHEN 1 = 1 THEN 2\nGO")
     assert bs[:5] == [(0, 4, False)] * 5
+
+
+# -- Unmatched parentheses (fix round 2) -------------------------------------------------
+def heads_of(text):
+    return [s.split(" ")[0] for s in stmts(text)]
+
+
+@pytest.mark.parametrize("text,want", [
+    ("EXEC((((N'x'\nEXEC('b' + @p)\n", ["EXEC((((N'x'", "EXEC('b' + @p)"]),
+    ("EXEC((((N'x'\nEXEC('b' + @p);\n", ["EXEC((((N'x'", "EXEC('b' + @p);"]),
+    ("EXEC('a'\nSET @a = 1\nEXEC sp_executesql @a\n", ["EXEC('a'", "SET @a = 1", "EXEC sp_executesql @a"]),
+    ("EXEC(\nSELECT 1\nPRINT 2\n", ["EXEC(", "SELECT 1", "PRINT 2"]),
+    ("SELECT ((1\nEXEC('x')\n", ["SELECT ((1", "EXEC('x')"]),
+    ("EXEC('a'\nGO\nEXEC('b')\n", ["EXEC('a'", "EXEC('b')"]),
+    ("EXEC('a'; EXEC('b')\n", ["EXEC('a';", "EXEC('b')"]),
+    # an extra ')' is ignored
+    ("EXEC('a'))\nEXEC('b')\n", ["EXEC('a'))", "EXEC('b')"]),
+    ("PRINT 1)\nSELECT 2\n", ["PRINT 1)", "SELECT 2"]),
+    # nested pairs, one unmatched inside
+    ("EXEC(((1)\nEXEC('b')\n", ["EXEC(((1)", "EXEC('b')"]),
+])
+def test_unmatched_open_parenthesis_ends_with_its_statement(text, want):
+    assert stmts(text) == [re.sub(r"\s+", " ", masked(w)[0]).strip() for w in want]
+
+
+@pytest.mark.parametrize("text,count", [
+    ("SELECT a FROM (SELECT b FROM t WHERE x = 1 AND y IN (SELECT 1)) s", 1),
+    ("SET @a = (SELECT TOP 1 b FROM t\nWHERE c = 1\nORDER BY d)\nSELECT 2", 2),
+    ("INSERT INTO t (a,\n  b,\n  c)\nSELECT 1,\n 2,\n 3\n", 1),
+    ("INSERT INTO t (a, b)\nVALUES (1, (SELECT 2 WHERE 1 = 1))\nEXEC('x')", 2),
+    ("EXEC('a' + (SELECT TOP 1 x FROM t WHERE y = 1))\nEXEC('b')", 2),
+    ("SELECT CASE WHEN (SELECT 1) = 1 THEN (SELECT 2 FROM t UNION SELECT 3) END", 1),
+    ("WITH c AS (SELECT 1 AS a UNION ALL SELECT 2)\nSELECT a FROM c\nPRINT 1", 2),
+    ("CREATE TABLE t (\n a INT,\n b INT DEFAULT (SELECT 1)\n)\nSELECT 1", 2),
+])
+def test_matched_parentheses_keep_their_keywords_inside(text, count):
+    assert len(stmts(text)) == count
+
+
+def _balanced_piece(rng, depth=0):
+    simple = ["SELECT a FROM t", "SET @a = 1", "EXEC('x' + @p)", "PRINT 'x'", "UPDATE t SET a = 1",
+              "DECLARE @v INT = 1", "DELETE FROM t WHERE a = 1", "EXEC sp_executesql @s", "RETURN",
+              "INSERT INTO t (a, b) VALUES (1, 2)", "IF 1 = 1 SELECT 2", "SELECT CASE WHEN 1 = 1 THEN 2 END",
+              "GRANT SELECT ON t TO u", "WITH c AS (SELECT 1) SELECT * FROM c", "BEGIN", "END", "GO", ";"]
+    if depth < 3 and rng.random() < 0.3:
+        inner = " ".join(_balanced_piece(rng, depth + 1) for _ in range(rng.randint(1, 3)))
+        inner = inner.replace("GO", "x").replace(";", ",")
+        return rng.choice(["(", "EXEC(", "SET @a = (", "SELECT ("]) + inner + ")"
+    return rng.choice(simple)
+
+
+def test_spans_are_unchanged_when_every_parenthesis_is_matched():
+    rng = random.Random(20261130)
+    for i in range(1500):
+        parts = [_balanced_piece(rng) for _ in range(rng.randint(1, 9))]
+        sep = rng.choice([" ", "\n", " ; ", "\n\n"])
+        text = sep.join(parts).replace(" GO", "\nGO\n") if rng.random() < 0.5 else sep.join(parts)
+        fm, _ = masked(text)
+        assert tsql_dialect._statement_spans(fm, pair_parens=False) == tsql_statement_spans(fm), text
+
+
+def test_unmatched_parentheses_are_paired_in_one_pass_so_spans_cover_everything():
+    rng = random.Random(5)
+    for _ in range(400):
+        text = "".join(rng.choice(["(", ")", "EXEC", " ", "\n", "SELECT", "x", ";", "'a'", "GO\n"])
+                       for _ in range(rng.randint(1, 30)))
+        fm, _ = masked(text)
+        spans = tsql_statement_spans(fm)
+        assert all(a < b for a, b in spans) and spans == sorted(spans)
+        assert all(spans[i][1] <= spans[i + 1][0] for i in range(len(spans) - 1))
+
+
+def test_growth_splitter_unmatched_parentheses():
+    for unit in ("(", "(\n", "EXEC(\n", "EXEC(", "SELECT (\n", "(1 (2\n", "EXEC('a'\n"):
+        assert_growth(lambda n, u=unit: u * n, tsql_statement_spans, small=16000, big=64000, slack=0.1)
+    assert_growth(lambda n: "(" * n + ")" * n, tsql_statement_spans, small=16000, big=64000, slack=0.1)
+    assert_growth(lambda n: "(\n" * n + ")\n" * n, tsql_statement_spans, small=16000, big=64000, slack=0.1)
+    assert_growth(lambda n: "((" * n + ")" * n, tsql_statement_spans, small=16000, big=64000, slack=0.1)
+    assert_growth(lambda n: "EXEC(\nGO\n" * n, tsql_statement_spans, small=16000, big=64000, slack=0.1)
