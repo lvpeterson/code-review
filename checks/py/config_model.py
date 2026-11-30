@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 from checks.py import env as pyenv
-from checks.py.callgraph import _dotted
+from checks.py.callgraph import _dotted, enclosing_class, find_method
 from checks.py.project import PyProject
 from checks.py.rulebase import app_modules
 
@@ -45,6 +45,22 @@ _DEC_FALSE = frozenset({"0", "false", "f", "no", "n", "off"})
 _STR_METHODS = frozenset({"lower", "upper", "strip", "lstrip", "rstrip", "split", "rsplit", "startswith",
                           "endswith", "replace", "join", "title", "removeprefix", "removesuffix"})
 _GROUP = {"flask": "flask", "fastapi": "asgi", "starlette": "asgi"}
+_APP_METHODS = frozenset({
+    "route", "get", "post", "put", "delete", "patch", "options", "head", "trace", "websocket", "api_route",
+    "add_api_route", "add_api_websocket_route", "add_route", "add_websocket_route", "include_router", "mount",
+    "on_event", "exception_handler", "errorhandler", "register_error_handler", "register_blueprint", "add_url_rule",
+    "before_request", "after_request", "teardown_request", "teardown_appcontext", "before_first_request",
+    "context_processor", "template_filter", "template_global", "template_test", "url_defaults",
+    "url_value_preprocessor", "shell_context_processor", "url_for", "url_path_for", "test_client", "test_cli_runner",
+    "test_request_context", "app_context", "request_context", "run", "make_response", "open_resource", "openapi",
+    "add_middleware", "middleware", "init_app", "wsgi_app", "handle_exception", "handle_user_exception"})
+_APP_STORES = frozenset({
+    "wsgi_app", "json_encoder", "json_decoder", "json_provider_class", "session_interface", "request_class",
+    "response_class", "jinja_options", "jinja_env", "url_map", "test_client_class", "static_folder", "template_folder",
+    "static_url_path", "root_path", "title", "version", "description", "openapi_url", "docs_url", "redoc_url",
+    "router", "state", "dependency_overrides", "exception_handlers", "extra", "openapi_schema", "cli"})
+_APP_UNSAFE_READS = frozenset({"__dict__", "user_middleware", "middleware_stack"})
+_CFG_READS = frozenset({"get", "items", "keys", "values", "copy", "get_namespace", "__contains__", "__getitem__"})
 _FLASK_PROPS = {"secret_key": "SECRET_KEY", "debug": "DEBUG", "testing": "TESTING"}
 _ARITH = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
           ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow,
@@ -255,6 +271,7 @@ class _App:
         self.kwargs: dict = {}
         self.mws: list = []
         self.ctor_done = False
+        self.cls: Optional[_ClassRef] = None  # the project class it was built from
 
     def snap(self) -> tuple:
         return (dict(self.vals), self.complete, frozenset(self.ext), tuple(self.mws), dict(self.kwargs))
@@ -484,7 +501,8 @@ class _Ctx:
         info.hist, info.returns, info.param_events, info.done = w.hist, w.returns, w.param_events, True
         return info
 
-    def inline(self, fref: _FuncRef, call: ast.Call, caller: "_Walk") -> Optional["_Walk"]:
+    def inline(self, fref: _FuncRef, call: ast.Call, caller: "_Walk", self_value: Optional[Value] = None,
+               cls_node: Optional[ast.ClassDef] = None) -> Optional["_Walk"]:
         node = fref.node
         if id(node) in caller.stack:
             return None  # recursion: the outer run already covers it
@@ -498,7 +516,10 @@ class _Ctx:
         w.budget = caller.budget
         w.depth, w.stack = caller.depth + 1, caller.stack | {id(node)}
         w.outer = caller.mod_lookup if caller.mi is mi else (lambda n: self.mod_static(mi, n))
-        w.bind_params(node, call, caller)
+        if cls_node is not None:
+            args = node.args.posonlyargs + node.args.args
+            w.cls_node, w.self_name = cls_node, args[0].arg if args else None
+        w.bind_params(node, call, caller, self_value)
         w.block(node.body)
         return w
 
@@ -1353,7 +1374,7 @@ class _Ev:
         if isinstance(p, _ClassRef):
             kind = self.ctx.class_kind(p.module, p.node)
             if kind:
-                return self.unk(n, self._new_app(kind, n))
+                return self.unk(n, self._new_app(kind, n, p))
             return self.unk(n, _InstRef(p))
         kind = self.ctx.app_kind(q) if q else None
         if kind:
@@ -1362,7 +1383,7 @@ class _Ev:
             return self.unk(n, _ObjRef(q, self._env_scheme(n)))
         return self.unk(n, _ObjRef(q) if q else None)
 
-    def _new_app(self, kind: str, n: ast.Call):  # overridden by the walker
+    def _new_app(self, kind: str, n: ast.Call, cref=None):  # overridden by the walker
         return None
 
     def _func_result(self, n, fref: _FuncRef) -> Value:
@@ -1629,16 +1650,19 @@ class _Walk(_Ev):
         if self.kind == "module":
             self.incomplete = True
 
-    def bind_params(self, node, call, caller) -> None:
+    def bind_params(self, node, call, caller, self_value: Optional[Value] = None) -> None:
         a = node.args
         pos = a.posonlyargs + a.args
         given: dict = {}
+        shifted = pos[1:] if self_value is not None and pos else pos
+        if self_value is not None and pos:
+            given[pos[0].arg] = self_value
         if call is not None:
             for i, arg in enumerate(call.args):
                 if isinstance(arg, ast.Starred):
                     break
-                if i < len(pos):
-                    given[pos[i].arg] = caller.ev(arg)
+                if i < len(shifted):
+                    given[shifted[i].arg] = caller.ev(arg)
             for kw in call.keywords:
                 if kw.arg is not None:
                     given[kw.arg] = caller.ev(kw.value)
@@ -1730,13 +1754,14 @@ class _Walk(_Ev):
 
     # -- effects of calls and walrus/dynamic writes in expressions --
 
-    def inline_call(self, fref: _FuncRef, c: ast.Call):
+    def inline_call(self, fref: _FuncRef, c: ast.Call, self_value: Optional[Value] = None, cls_node=None):
         """Run a project function with this call's arguments once per statement."""
-        if id(c) not in self._inl:
-            self._inl[id(c)] = self.ctx.inline(fref, c, self)
-        return self._inl[id(c)]
+        key = (id(c), id(fref.node))
+        if key not in self._inl:
+            self._inl[key] = self.ctx.inline(fref, c, self, self_value, cls_node)
+        return self._inl[key]
 
-    def effects(self, roots: list) -> None:
+    def effects(self, roots: list, owner=None) -> None:
         self._inl.clear()
         calls = []
         fn = self.kind != "module"
@@ -1757,6 +1782,7 @@ class _Walk(_Ev):
             calls.sort(key=lambda c: (c.end_lineno or 0, c.end_col_offset or 0))
         for c in calls:
             self._call_effect(c)
+        self._escapes(roots, owner)
 
     def mutated(self, root: str, node) -> None:
         if not root:
@@ -1790,7 +1816,12 @@ class _Walk(_Ev):
 
     def _callee_payload(self, f):
         """What a Name or `module.name` callee is bound to, without evaluating anything else."""
-        v = self.lookup(f.id) if isinstance(f, ast.Name) else self._module_attr(f)
+        if isinstance(f, ast.Name):
+            v = self.lookup(f.id)
+        else:
+            v = self._module_attr(f)
+            if v is None and self.cls_node is not None and isinstance(f.value, ast.Name)                     and f.value.id == self.self_name:
+                v = self.ev(f)  # `self.app`
         return v.value if v is not None else None
 
     def _env_flow(self, c: ast.Call) -> None:
@@ -1824,17 +1855,18 @@ class _Walk(_Ev):
             if attr == "init_app":
                 self._init_app(c)
                 return
+            base = self._callee_payload(recv) if isinstance(recv, (ast.Name, ast.Attribute)) else None
+            if isinstance(base, _AppRef) and attr not in _APP_METHODS and self._follow_method(base, attr, c):
+                return
             if attr in _MUT:
-                if isinstance(recv, ast.Attribute) and recv.attr == "user_middleware":
-                    self._flag(recv.value, "asgi")
-                    return
                 self.mutated(_root_name(recv), c)
         self._app_args(c)
 
     # -- apps: receiver linking --
 
-    def _new_app(self, kind: str, n: ast.Call):
+    def _new_app(self, kind: str, n: ast.Call, cref=None):
         app = self.ctx.new_app(kind, n, self.mi)
+        app.cls = cref or app.cls
         self.local_apps.add(app.key)
         if kind != "flask" and not app.ctor_done:
             app.ctor_done = True
@@ -1844,7 +1876,11 @@ class _Walk(_Ev):
     def _func_result(self, n, fref: _FuncRef) -> Value:
         mi2 = self.ctx.module(fref.module)
         rets: list = []
-        if mi2 is not None and mi2.done:
+        apps, cfgs, _other = self._app_values(n)
+        if (apps or cfgs) and mi2 is not None:
+            w = self.inline_call(fref, n)
+            rets = w.returns if w is not None else []
+        elif mi2 is not None and mi2.done:
             info = self.ctx.func_info(fref)
             rets = info.returns if info.done else []
         elif mi2 is not None:
@@ -1875,11 +1911,13 @@ class _Walk(_Ev):
     def _is_config(self, expr) -> bool:
         """`x.config`, or a name bound to some app's config."""
         if isinstance(expr, ast.Attribute):
-            return expr.attr == "config"
+            if expr.attr == "config":
+                return True
+            return self.cls_node is not None and isinstance(self.ev(expr).value, _CfgRef)
         if isinstance(expr, ast.Name):
             v = self.lookup(expr.id)
             return v is not None and isinstance(v.value, _CfgRef)
-        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "getattr":
+        if isinstance(expr, ast.Call):  # getattr(app, "config"), a helper that returns it
             return isinstance(self.ev(expr).value, _CfgRef)
         return False
 
@@ -1902,12 +1940,8 @@ class _Walk(_Ev):
     @staticmethod
     def _appish(expr) -> bool:
         last = expr.id if isinstance(expr, ast.Name) else expr.attr if isinstance(expr, ast.Attribute) else ""
-        return bool(_tokens(last) & {"APP", "APPLICATION"})
-
-    def _flag(self, base, group: str) -> None:
-        app = self._link(base, group)
-        if app is not None:
-            app.complete = False
+        toks = _tokens(last)
+        return bool(toks & {"APP", "APPLICATION"}) and not toks & {"WSGI", "ASGI", "FACTORY", "CONTEXT", "NAME", "PATH"}
 
     def _maybe(self, app: _App) -> bool:
         return not (self.inline or app.key in self.local_apps)
@@ -2116,17 +2150,55 @@ class _Walk(_Ev):
             return f"{p.cls.module}.{p.cls.name}"
         return ""
 
+    def _class_symbol(self, cref: _ClassRef):
+        sym = self.project.symbols(cref.module).get(cref.name)
+        return sym if sym is not None and sym.kind == "class" else None
+
+    def _follow_method(self, payload, attr: str, c: ast.Call) -> Optional[bool]:
+        """Run the project method `attr` of an instance (or of an app built from a project class)
+        with this call's arguments. None when there is no such method; False when it cannot be run."""
+        if isinstance(payload, _InstRef):
+            cref = payload.cls
+        elif isinstance(payload, _AppRef):
+            cref = self.ctx.apps[payload.key].cls
+        else:
+            return None
+        sym = self._class_symbol(cref) if cref is not None else None
+        m = find_method(self.project, sym, attr) if sym is not None else None
+        if m is None:
+            return None
+        owner = enclosing_class(self.project, m)
+        w = self.inline_call(_FuncRef(m.module, attr, m.node), c, Value("unknown", payload, self.file, c.lineno, c,
+                                                                       self.modname),
+                             owner.node if owner is not None else None)
+        return w is not None
+
+    def _follow_init(self, cref: _ClassRef, c: ast.Call) -> bool:
+        """`Cls(app)`: run the project `__init__` with the app, so what it stores on `self` is known."""
+        return bool(self._follow_method(_InstRef(cref), "__init__", c))
+
+    def _is_library(self, f) -> bool:
+        """Does a callee name an import from outside the project?"""
+        d = _dotted(f)
+        if not d or self.shadowed(d.split(".", 1)[0]) or self.project.resolve(self.modname, d) is not None:
+            return False
+        bound = self.project.binding(self.modname, d.split(".", 1)[0])
+        return bound is not None and self.project.module_for_import(self.modname, bound.split(".")[0]) is None \
+            and self.project.module(bound.rsplit(".", 1)[0]) is None
+
     def _init_app(self, c: ast.Call) -> None:
         apps, _cfgs, other = self._app_values(c)
         if other:
             self.ctx.unresolved.add("flask")
-        name = self._obj_name(self.ev(c.func.value))
+        base = self.ev(c.func.value)
+        name = self._obj_name(base)
+        followed = self._follow_method(base.value, "init_app", c) if isinstance(base.value, _InstRef) else None
         for app in apps:
             if app.kind != "flask":
                 continue
             if name:
                 app.ext.add(name)
-            else:
+            if not name or followed is False or (isinstance(base.value, _InstRef) and followed is None):
                 app.complete = False
 
     def _app_args(self, c: ast.Call) -> None:
@@ -2150,25 +2222,130 @@ class _Walk(_Ev):
                 for a in holders:
                     a.complete = False
             return
-        if isinstance(f, ast.Attribute) and isinstance(self.ev(f.value).value, (_AppRef, _CfgRef)):
-            return  # app.mount("/x", sub), app.register_blueprint(...): no effect on the receiver's config
         q = self.qual(f)
+        if q == "getattr" and len(c.args) >= 2 and _str_const(c.args[1]) is None:
+            for a in holders:
+                a.complete = False  # an attribute chosen at run time: may be the config
+            return
         if isinstance(p, _ClassRef):
             q = f"{p.module}.{p.name}"
-        last = q.rsplit(".", 1)[-1]
-        if q and last[:1].isupper():
-            for a in apps:
-                if a.kind == "flask":
-                    a.ext.add(q)
-                else:
-                    self._wrap_mw(a, c)
-        elif q in _BENIGN_CALLS or q.startswith("logging."):
+            if not self._follow_init(p, c):
+                for a in holders:
+                    a.complete = False
+        elif isinstance(f, ast.Attribute):
+            base = self.ev(f.value).value
+            if isinstance(base, (_AppRef, _CfgRef)):
+                return  # a method of the app (mount, register_blueprint...) or of a project subclass
+            if isinstance(base, _InstRef):
+                if not self._follow_method(base, f.attr, c):
+                    for a in holders:
+                        a.complete = False
+                return
+            if isinstance(base, _ObjRef):
+                return  # a method of a library object
+        elif q in _BENIGN_CALLS:
             return
-        else:
+        if isinstance(p, _ClassRef) or self._is_library(f):
+            if q.rsplit(".", 1)[-1][:1].isupper():
+                for a in apps:
+                    if a.kind == "flask":
+                        a.ext.add(q)
+                    elif q.rsplit(".", 1)[-1].endswith("Middleware"):
+                        self._wrap_mw(a, c)
+        elif not isinstance(f, ast.Attribute) or not isinstance(self.ev(f.value).value, (_InstRef, _ObjRef)):
             for a in holders:
                 a.complete = False
         if other:
             self.ctx.unresolved.add("flask")
+
+    # -- uses of a tracked app or config that are not calls --
+
+    def _escapes(self, roots: list, owner=None) -> None:
+        """A tracked app or config stays trusted only while every use is a known-safe one (a call
+        that receives it is followed by `_app_args`). Any other use makes its app incomplete."""
+        for r in roots:
+            parents = None
+            for n in ast.walk(r):
+                t = type(n)
+                if t is ast.Name:
+                    v = self.lookup(n.id) if isinstance(n.ctx, ast.Load) else None
+                elif t is ast.Attribute and self.cls_node is not None and isinstance(n.value, ast.Name) \
+                        and n.value.id == self.self_name and isinstance(n.ctx, ast.Load):
+                    v = self.ev(n)
+                elif t is ast.Call and isinstance(n.func, ast.Name) and (
+                        n.func.id == "getattr" or isinstance(self._callee_payload(n.func), _FuncRef)):
+                    v = self.ev(n)
+                else:
+                    continue
+                pl = v.value if v is not None else None
+                if not isinstance(pl, (_AppRef, _CfgRef)):
+                    continue
+                if parents is None:
+                    parents = {id(c): x for x in ast.walk(r) for c in ast.iter_child_nodes(x)}
+                    if owner is not None:
+                        parents[id(r)] = owner
+                if self._unsafe_use(n, isinstance(pl, _CfgRef), parents, r):
+                    self.ctx.apps[pl.key].complete = False
+
+    def _unsafe_use(self, n, cfg: bool, parents: dict, root) -> bool:
+        in_lambda, a = False, parents.get(id(n))
+        while a is not None and a is not root:
+            in_lambda = in_lambda or isinstance(a, ast.Lambda)
+            a = parents.get(id(a))
+        p = parents.get(id(n))
+        if isinstance(p, ast.Attribute) and p.value is n:
+            gp = parents.get(id(p))
+            called = isinstance(gp, ast.Call) and gp.func is p
+            if cfg:
+                bad = not (called and (p.attr in _CFG_READS or p.attr in _CFG_METHODS))
+            elif p.attr == "config":
+                return self._unsafe_use(p, True, parents, root)
+            elif isinstance(p.ctx, (ast.Store, ast.Del)):
+                bad = p.attr not in _APP_STORES and p.attr not in _FLASK_PROPS and p.attr != "config"
+            elif p.attr in _APP_UNSAFE_READS:
+                bad = True
+            elif called:
+                bad = p.attr not in _APP_METHODS and not self._has_project_method(n, p.attr)
+            else:
+                bad = False
+            return bad or (in_lambda and not (cfg and called and p.attr in _CFG_READS))
+        if isinstance(p, ast.Subscript) and p.value is n:
+            return not cfg or (in_lambda and not isinstance(p.ctx, ast.Load))
+        if in_lambda:
+            return True
+        if isinstance(p, ast.keyword):
+            return False  # a call argument: followed by `_app_args`
+        if isinstance(p, ast.Starred):
+            return not isinstance(parents.get(id(p)), ast.Call)
+        if isinstance(p, ast.Call):
+            return False
+        if isinstance(p, (ast.Return, ast.Yield, ast.YieldFrom, ast.Expr, ast.Await, ast.Compare, ast.FormattedValue,
+                          ast.Assert, ast.NamedExpr, ast.withitem)) or (
+                isinstance(p, ast.UnaryOp) and isinstance(p.op, ast.Not)) or (
+                isinstance(p, (ast.If, ast.While)) and p.test is n):
+            return False
+        if isinstance(p, (ast.For, ast.comprehension)) and p.iter is n:
+            return not cfg
+        if isinstance(p, (ast.Assign, ast.AnnAssign)) and p.value is n:
+            return not all(isinstance(t, ast.Name) or (isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)
+                                                       and t.value.id == self.self_name)
+                           for t in (p.targets if isinstance(p, ast.Assign) else [p.target]))
+        if isinstance(p, (ast.Tuple, ast.List)):  # `a, b = app, x`
+            gp = parents.get(id(p))
+            return not (isinstance(gp, ast.Assign) and gp.value is p and len(gp.targets) == 1
+                        and isinstance(gp.targets[0], (ast.Tuple, ast.List))
+                        and len(gp.targets[0].elts) == len(p.elts)
+                        and all(isinstance(t, ast.Name) for t in gp.targets[0].elts))
+        return True
+
+    def _has_project_method(self, n, attr: str) -> bool:
+        v = self.lookup(n.id) if isinstance(n, ast.Name) else self.ev(n)
+        pl = v.value if v is not None else None
+        if not isinstance(pl, _AppRef):
+            return False
+        cref = self.ctx.apps[pl.key].cls
+        sym = self._class_symbol(cref) if cref is not None else None
+        return sym is not None and find_method(self.project, sym, attr) is not None
 
     # -- ASGI --
 
@@ -2256,7 +2433,7 @@ class _Walk(_Ev):
     # -- statements --
 
     def s_expr(self, s) -> None:
-        self.effects([s.value])
+        self.effects([s.value], s)
 
     def target(self, t, vnode, v: Optional[Value], st) -> None:
         if isinstance(t, ast.Name):
@@ -2303,31 +2480,26 @@ class _Walk(_Ev):
             else:
                 self._cfg_set(app, k, self.stamp(v, vnode, st))
             return
-        if isinstance(t.value, ast.Call) and isinstance(t.value.func, ast.Name) and t.value.func.id == "getattr":
-            self._link(t.value, "flask")  # a computed attribute of something: may be an app's config
-            return
         self.mutated(_root_name(t), st)
 
     def _attr_store(self, t: ast.Attribute, vnode, v: Optional[Value], st) -> None:
         attr = t.attr
         if self.cls_node is not None and isinstance(t.value, ast.Name) and t.value.id == self.self_name:
-            self.ctx.attr_assign.setdefault((id(self.cls_node), attr), []).append(v.value if v is not None else None)
-        if attr not in _FLASK_PROPS and attr not in ("config", "user_middleware", "middleware_stack"):
+            if not isinstance(v.value if v is not None else None, _ParamRef):
+                self.ctx.attr_assign.setdefault((id(self.cls_node), attr), []).append(
+                    v.value if v is not None else None)
+        if attr not in _FLASK_PROPS and attr != "config":
             return
-        group = "any" if attr == "debug" else "flask" if attr in _FLASK_PROPS or attr == "config" else "asgi"
-        app = self._link(t.value, group, named=True)
+        app = self._link(t.value, "any" if attr == "debug" else "flask", named=True)
         if app is None:
             return
         val = self.stamp(v if v is not None else self.unk(st), vnode, st)
-        if app.kind == "flask":
-            if attr == "config":
-                app.complete = False
-            else:
-                self._cfg_set(app, _FLASK_PROPS[attr], val)
-        elif attr == "debug":
-            app.kwargs["debug"] = val
-        else:
+        if app.kind != "flask":
+            app.kwargs["debug"] = val  # the only property an ASGI app maps onto a constructor argument
+        elif attr == "config":
             app.complete = False
+        else:
+            self._cfg_set(app, _FLASK_PROPS[attr], val)
 
     def s_assign(self, s) -> None:
         self.effects([s])
@@ -2363,14 +2535,14 @@ class _Walk(_Ev):
 
     def s_return(self, s) -> None:
         if s.value is not None:
-            self.effects([s.value])
+            self.effects([s.value], s)
             self.returns.append(self.ev(s.value))
         else:
             self.returns.append(self.const(None, s))
 
     def s_simple(self, s) -> None:
         exprs = [x for x in (getattr(s, "exc", None), getattr(s, "test", None), getattr(s, "msg", None)) if x is not None]
-        self.effects(exprs)
+        self.effects(exprs, s)
 
     def s_import(self, s) -> None:
         for a in s.names:
@@ -2424,7 +2596,7 @@ class _Walk(_Ev):
         self.set(s.name, Value("unknown", _ClassRef(self.modname, s.name, s), self.file, s.lineno, s, self.modname))
 
     def s_if(self, s) -> None:
-        self.effects([s.test])
+        self.effects([s.test], s)
         t = self._cond(s.test)
         if t is None:
             t = self.prod_value(s.test)
@@ -2442,18 +2614,19 @@ class _Walk(_Ev):
                 self.set(x.id, self.unk(x))
 
     def s_for(self, s) -> None:
-        self.effects([s.iter])
+        self.effects([s.iter], s)
         self._loop_targets(s.target)
         self.alts([lambda: self.block(s.body), lambda: None])
         self.alts([lambda: self.block(s.orelse), lambda: None])
 
     def s_while(self, s) -> None:
-        self.effects([s.test])
+        self.effects([s.test], s)
         self.alts([lambda: self.block(s.body), lambda: None])
         self.alts([lambda: self.block(s.orelse), lambda: None])
 
     def s_with(self, s) -> None:
-        self.effects([i.context_expr for i in s.items])
+        for i in s.items:
+            self.effects([i.context_expr], i)
         for i in s.items:
             if i.optional_vars is not None:
                 self._loop_targets(i.optional_vars)

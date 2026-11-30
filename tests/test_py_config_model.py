@@ -539,7 +539,7 @@ def test_flask_conditional_extension_makes_app_incomplete(tmp_path):
 
 def test_flask_app_passed_to_unknown_function_is_incomplete(tmp_path):
     apps = flask(tmp_path, {"app.py": (
-        "from flask import Flask\nimport thirdparty\napp = Flask(__name__)\nthirdparty.configure(app)\n")})
+        "from flask import Flask\nimport thirdparty\napp = Flask(__name__)\nregistry.configure(app)\n")})
     assert apps["app"].complete is False
 
 
@@ -869,7 +869,7 @@ def test_flask_config_passed_to_a_helper(tmp_path):
     assert apps["app"].complete and apps["app"].values["DEBUG"].value is True
     assert "DEBUG" not in apps["other"].values
     apps = flask(tmp_path / "x", {"app.py": (
-        "from flask import Flask\nimport thirdparty\napp = Flask(__name__)\nthirdparty.load(app.config)\n")})
+        "from flask import Flask\nimport thirdparty\napp = Flask(__name__)\nregistry.load(app.config)\n")})
     assert apps["app"].complete is False
 
 
@@ -1279,3 +1279,121 @@ def test_hitting_the_budget_only_affects_what_the_skipped_call_can_reach(tmp_pat
     p = proj(tmp_path, {"heavy.py": heavy, "other.py": "from flask import Flask\napp = Flask(__name__)\nother = 1\n"})
     by = {a.module: a for a in cm.flask_apps(p)}
     assert by["heavy"].complete is False and by["other"].complete is True
+
+
+# -- fix round 2, step 3: app and config escapes (finding 3, item 8) ---------------------------------
+
+_FL = "from flask import Flask\napp = Flask(__name__)\n"
+
+
+def test_a_project_class_that_receives_the_app_is_followed(tmp_path):
+    apps = flask(tmp_path, {"app.py": _FL + (
+        "class W:\n    def __init__(self, a):\n        self.app = a\n        self.app.config['DEBUG'] = True\n"
+        "    def go(self):\n        self.app.config['LATER'] = 1\n"
+        "w = W(app)\n")})
+    a = apps["app"]
+    assert a.complete and a.values["DEBUG"].value is True and "LATER" in a.values
+    apps = flask(tmp_path / "x", {"app.py": _FL + (
+        "class Ext:\n    def init_app(self, a):\n        a.config['DEBUG'] = True\nExt().init_app(app)\n")})
+    assert apps["app"].complete and apps["app"].values["DEBUG"].value is True
+    apps = flask(tmp_path / "y", {"app.py": _FL + (
+        "class Plain:\n    def __init__(self, a):\n        self.n = 1\nPlain(app)\n")})
+    assert apps["app"].complete is True
+    apps = flask(tmp_path / "z", {"app.py": _FL + "class NoInit:\n    x = 1\nNoInit(app)\nstore = [NoInit(app)]\n"})
+    assert apps["app"].complete is False
+
+
+@pytest.mark.parametrize("body", [
+    "[app.config][0]['DEBUG'] = True\n",
+    "{'c': app.config}['c']['DEBUG'] = True\n",
+    "c = app.config if get() else {}\nc['DEBUG'] = True\n",
+    "c = app.config or {}\nc['DEBUG'] = True\n",
+    "for c in [app.config]:\n    c['DEBUG'] = True\n",
+    "from werkzeug.local import LocalProxy\nLocalProxy(lambda: app.config)\n",
+    "f(**{'cfg': app.config})\n",
+    "app.__dict__['config']['DEBUG'] = True\n",
+    "holder = {}\nholder['a'] = app\nholder['a'].config['DEBUG'] = True\n",
+    "registry.append(app)\n",
+    "tup = (app, 1)\ntup[0].config['DEBUG'] = True\n",
+    "app.unknown_hook()\n",
+])
+def test_app_and_config_escapes_make_the_app_incomplete(tmp_path, body):
+    apps = flask(tmp_path, {"app.py": _FL + body})
+    assert apps["app"].complete is False, body
+
+
+def test_call_results_derived_from_the_app(tmp_path):
+    apps = flask(tmp_path, {"app.py": _FL + (
+        "def g(a):\n    return a.config\ng(app)['DEBUG'] = True\n")})
+    assert apps["app"].complete and apps["app"].values["DEBUG"].value is True
+    apps = flask(tmp_path / "o", {"app.py": _FL + "def g(a):\n    return {}\ng(app)['DEBUG'] = True\n"})
+    assert apps["app"].complete and "DEBUG" not in apps["app"].values
+    apps = flask(tmp_path / "u", {"app.py": _FL + "import thirdparty\nthirdparty.make(app)['DEBUG'] = True\n"})
+    assert apps["app"].complete
+
+
+@pytest.mark.parametrize("body", [
+    "x = app.config.get('K')\nif 'K' in app.config:\n    pass\n",
+    "import logging\nlogging.info(app.config)\nprint(dict(app.config))\n",
+    "@app.route('/')\ndef index():\n    return 'x'\n",
+    "app.run()\napp.register_blueprint(bp)\napp.add_url_rule('/', 'i', f)\n",
+    "from werkzeug.middleware.proxy_fix import ProxyFix\napp.wsgi_app = ProxyFix(app.wsgi_app)\n",
+    "app.extensions['x'] = 1\napp.url_map.strict_slashes = False\n",
+    "alias = app\nalias.config['DEBUG'] = True\n",
+    "def create():\n    return app\nclient = app.test_client()\nwith app.app_context():\n    pass\n",
+    "import click\n@app.cli.command('x')\ndef x():\n    pass\n",
+    "for k in app.config:\n    pass\nitems = {k: v for k, v in app.config.items() if k.isupper()}\n",
+    "import thirdparty\nthirdparty.setup(app)\nthirdparty.Ext().init_app(app)\n",
+])
+def test_known_safe_uses_do_not_make_the_app_incomplete(tmp_path, body):
+    apps = flask(tmp_path, {"app.py": _FL + body})
+    assert apps["app"].complete is True, body
+
+
+def test_asgi_library_calls_and_project_wrappers(tmp_path):
+    apps = asgi(tmp_path, {"main.py": (
+        "import uvicorn\nfrom fastapi import FastAPI\napp = FastAPI()\n"
+        "class Tracker:\n    def __init__(self, app):\n        self.app = app\n"
+        "Tracker(app)\n"
+        "if __name__ == '__main__':\n    uvicorn.run(app)\n")})
+    a = apps["app"]
+    assert a.complete is True and a.middleware == []
+    apps = asgi(tmp_path / "m", {"main.py": (
+        "from fastapi import FastAPI\napp = FastAPI()\n"
+        "class AuditMiddleware:\n    def __init__(self, app):\n        self.app = app\n"
+        "app = AuditMiddleware(app)\n")})
+    (a,) = apps.values()
+    assert [m.qualified for m in a.middleware] == ["main.AuditMiddleware"] and a.complete
+
+
+def test_ordinary_fastapi_app_with_routers_middleware_lifespan_and_uvicorn(tmp_path):
+    apps = asgi(tmp_path, {
+        "items.py": "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get('/')\ndef items():\n    return []\n",
+        "main.py": ("from contextlib import asynccontextmanager\nimport uvicorn\nfrom fastapi import FastAPI\n"
+                    "from starlette.middleware.cors import CORSMiddleware\nimport items\n"
+                    "@asynccontextmanager\nasync def lifespan(app):\n    yield\n"
+                    "app = FastAPI(title='svc', docs_url=None, lifespan=lifespan)\n"
+                    "app.add_middleware(CORSMiddleware, allow_origins=['https://a.example'], allow_credentials=False)\n"
+                    "app.include_router(items.router, prefix='/items')\n"
+                    "@app.get('/health')\ndef health():\n    return {}\n"
+                    "if __name__ == '__main__':\n    uvicorn.run(app, host='127.0.0.1', port=8000)\n"),
+    })
+    a = apps["app"]
+    assert a.complete is True
+    assert (a.kwargs["title"].state, a.kwargs["title"].value) == ("const", "svc")
+    assert (a.kwargs["docs_url"].state, a.kwargs["docs_url"].value) == ("const", None)
+    (mw,) = a.middleware
+    assert mw.qualified == "starlette.middleware.cors.CORSMiddleware"
+    assert mw.kwargs["allow_origins"].value == ["https://a.example"] and mw.kwargs["allow_credentials"].value is False
+
+
+@pytest.mark.parametrize("body", [
+    "app.user_middleware.append(m)\n",
+    "mws = app.user_middleware\n",
+    "app.user_middleware = []\n",
+    "getattr(app, name())['DEBUG'] = True\n",
+    "class W2:\n    pass\nW2.app = app\n",
+])
+def test_more_asgi_and_flask_escape_forms(tmp_path, body):
+    apps = asgi(tmp_path, {"main.py": "from fastapi import FastAPI\napp = FastAPI()\n" + body})
+    assert apps["app"].complete is False, body
