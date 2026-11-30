@@ -1036,8 +1036,11 @@ _STMT_ROWS = tuple(r for r in EXCLUSIONS if r.kind != "reference")
 _REF_ROWS = tuple(r for r in EXCLUSIONS if r.kind == "reference")
 
 
+_WAR_IDS = frozenset({"war", "org.gradle.war"})
+
+
 def _is_war_id(t: Token) -> bool:
-    return (t.kind == "id" and t.name == "war") or (t.kind == "str" and not t.interp and t.value == "war")
+    return (t.kind == "id" and t.name in _WAR_IDS) or (t.kind == "str" and not t.interp and t.value in _WAR_IDS)
 
 
 class _Analyzer:
@@ -1382,7 +1385,7 @@ class _Analyzer:
     def _apply_plugin(self, T: list, a: int, b: int, receiver, ctx: _Ctx, pos: int) -> None:
         tok = _plain_str(T, a, b)
         if tok is not None:
-            if tok.value == "war":
+            if tok.value in _WAR_IDS:
                 self._war(ctx, True, receiver, pos)
             return
         if self._is_war_plugin_ref(T, a, b):

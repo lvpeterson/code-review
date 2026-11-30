@@ -854,8 +854,16 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             if w.receiver == "?":
                 targets = [(t, "uncertain") for t in with_below(dir_rel)]
             elif w.receiver is not None:
-                owner = project_dir(dir_rel, w.receiver)
-                targets = [(owner, "own")] if owner is not None else [(t, "uncertain") for t in with_below(dir_rel)]
+                # a receiver is certain only directly at the top of a script or in an allprojects, subprojects
+                # or project(...) block, and only when the path names one module
+                owners = project_dirs(dir_rel, w.receiver, bool(outer) or forced)
+                direct = gradle.classify_heads(outer)[0] != "other"
+                if len(owners) == 1 and direct:
+                    targets = [(owners[0], "own")]
+                elif owners:
+                    targets = [(o, "uncertain") for o in owners]
+                else:
+                    targets = [(t, "uncertain") for t in with_below(dir_rel)]
             else:
                 targets = place(dir_rel, outer, rel)
             for target, bucket in targets:
@@ -978,7 +986,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             unresolved_project_deps=sorted(set(unresolved[dir_rel])),
             uncertain_project_deps=sorted(set(pdeps_unc[dir_rel])),
             group_id=group_ids[dir_rel], packaging=packaging[dir_rel],
-            external_parent=external[dir_rel], packaging_uncertain=packaging_unc[dir_rel],
+            external_parent=external[dir_rel],
+            packaging_uncertain=packaging_unc[dir_rel] or (dir_rel in unreadable and packaging[dir_rel] is None),
             build_unreadable=unreadable.get(dir_rel), edge_exclusions=edge_ex,
             global_exclusions=global_ex[dir_rel], optional_dependencies=optional[dir_rel]))
     return modules, notes

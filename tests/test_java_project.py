@@ -2172,3 +2172,110 @@ def test_settings_paths_are_always_resolved_from_the_build_root(tmp_path):
 def test_a_relative_edge_with_exclusions_carries_them_to_the_resolved_module(tmp_path):
     a = _rel(tmp_path, _REL_BOTH, "dependencies { implementation(project('b')) { exclude group: 'g', module: 'm' } }")["a"]
     assert a.edge_exclusions == {"a/b": [_x("g", "m")]}
+
+
+# == Task 1b, section C: war packaging ============================================================================================
+
+def _war_mods(tmp_path, build, name="build.gradle", extra=None):
+    files = dict(_SETTINGS)
+    files[name] = build
+    files.update(extra or {})
+    write_tree(tmp_path, files)
+    return _mods(tmp_path)
+
+
+_WAR_CERTAIN_RECEIVERS = {
+    "top-level-project": ("project(':lib').apply plugin: 'war'", "lib"),
+    "top-level-project-paren": ("project(':lib').apply(plugin: 'war')", "lib"),
+    "top-level-project-manager": ("project(':lib').pluginManager.apply('war')", "lib"),
+    "top-level-block": ("project(':lib').apply { plugin 'war' }", "lib"),
+    "in-allprojects": ("allprojects { project(':lib').apply plugin: 'war' }", "lib"),
+    "in-subprojects": ("subprojects { rootProject.apply plugin: 'war' }", ""),
+    "in-project-block": ("project(':a') { project(':lib').apply plugin: 'war' }", "lib"),
+    "in-project-block-root": ("project(':a') { rootProject.apply(plugin: 'war') }", ""),
+    "plain-root-project": ("rootProject.apply plugin: 'war'", ""),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_WAR_CERTAIN_RECEIVERS))
+def test_a_receiver_sets_war_certain_only_at_the_top_or_directly_in_a_block(tmp_path, name):
+    build, owner = _WAR_CERTAIN_RECEIVERS[name]
+    mods = _war_mods(tmp_path, build)
+    assert mods[owner].packaging == "war" and not mods[owner].packaging_uncertain, name
+
+
+_WAR_UNCERTAIN_RECEIVERS = {
+    "after-evaluate": "afterEvaluate { project(':lib').apply plugin: 'war' }",
+    "if": "if (x) { rootProject.apply plugin: 'war' }",
+    "task": "tasks.register('t') { project(':lib').apply plugin: 'war' }",
+    "allprojects-after-evaluate": "allprojects { afterEvaluate { project(':lib').apply plugin: 'war' } }",
+    "subprojects-if": "subprojects { if (x) { rootProject.apply plugin: 'war' } }",
+    "project-block-closure": "project(':a') { doLast { project(':lib').apply plugin: 'war' } }",
+    "other-block": "foo { project(':lib').apply plugin: 'war' }",
+    "nested-allprojects": "foo { allprojects { rootProject.apply plugin: 'war' } }",
+    "each": "[1].each { project(':lib').apply plugin: 'war' }",
+    "unreadable-receiver": "findProject(':lib').apply plugin: 'war'",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_WAR_UNCERTAIN_RECEIVERS))
+def test_a_receiver_anywhere_else_leaves_packaging_unknown(tmp_path, name):
+    mods = _war_mods(tmp_path, _WAR_UNCERTAIN_RECEIVERS[name])
+    assert all(m.packaging != "war" for m in mods.values()), name
+    assert any(m.packaging_uncertain for m in mods.values()), name
+
+
+def test_a_relative_receiver_with_two_candidates_is_uncertain(tmp_path):
+    base = {"settings.gradle": "include 'a', 'b', 'a:b'", "b/build.gradle": "", "a/b/build.gradle": ""}
+    write_tree(tmp_path / "both", dict(base, **{"build.gradle": "allprojects { project('b').apply plugin: 'war' }"}))
+    mods = _mods(tmp_path / "both")
+    assert mods["b"].packaging != "war" or mods["b"].packaging_uncertain
+    assert mods["a/b"].packaging != "war" and mods["a/b"].packaging_uncertain
+    write_tree(tmp_path / "one", dict(base, **{"a/build.gradle": "project('b').apply plugin: 'war'"}))
+    mods = _mods(tmp_path / "one")
+    assert mods["a/b"].packaging == "war" and mods["b"].packaging is None
+
+
+@pytest.mark.parametrize("build,name", [
+    ("plugins { id 'org.gradle.war' }", "build.gradle"),
+    ("apply plugin: 'org.gradle.war'", "build.gradle"),
+    ("apply(plugin = \"org.gradle.war\")", "build.gradle.kts"),
+    ("plugins { id(\"org.gradle.war\") }", "build.gradle.kts"),
+    ("plugins { id 'org.gradle.war' version '1' }", "build.gradle"),
+    ("apply { plugin 'org.gradle.war' }", "build.gradle"),
+    ("pluginManager.apply('org.gradle.war')", "build.gradle"),
+    ("project(':lib').apply plugin: 'org.gradle.war'", "build.gradle"),
+])
+def test_the_qualified_war_plugin_id_counts(tmp_path, build, name):
+    mods = _war_mods(tmp_path, build, name=name)
+    assert "war" in {m.packaging for m in mods.values()}, build
+    assert not any(m.packaging_uncertain for m in mods.values()), build
+
+
+@pytest.mark.parametrize("build", [
+    "plugins { id 'org.gradle.war.extra' }", "apply plugin: 'warx'", "plugins { id 'org.war' }", "apply plugin: 'org.gradle.war.x'",
+    "plugins { id 'org.gradle.ear' }", "apply plugin: 'java-war'",
+])
+def test_near_miss_plugin_ids_are_not_war(tmp_path, build):
+    mods = _war_mods(tmp_path, build)
+    assert all(m.packaging is None and not m.packaging_uncertain for m in mods.values()), build
+
+
+def test_an_unreadable_build_with_unknown_packaging_is_marked_uncertain(tmp_path):
+    mods = _war_mods(tmp_path, "dependencies {", name="a/build.gradle")
+    assert mods["a"].build_unreadable and mods["a"].packaging is None and mods["a"].packaging_uncertain
+    mods = _war_mods(tmp_path / "missing", "apply from: 'nowhere.gradle'", name="a/build.gradle")
+    assert mods["a"].build_unreadable and mods["a"].packaging_uncertain
+
+
+def test_an_unreadable_build_with_certain_war_keeps_it_and_a_readable_one_is_not_uncertain(tmp_path):
+    mods = _war_mods(tmp_path, "plugins { id 'war' }\napply from: 'nowhere.gradle'", name="a/build.gradle")
+    assert mods["a"].build_unreadable and mods["a"].packaging == "war" and not mods["a"].packaging_uncertain
+    mods = _war_mods(tmp_path / "ok", "dependencies { implementation 'g:a:1' }", name="a/build.gradle")
+    assert mods["a"].build_unreadable is None and not mods["a"].packaging_uncertain and mods["a"].packaging is None
+
+
+def test_an_unparseable_pom_is_uncertain_in_packaging(tmp_path):
+    write_tree(tmp_path, {"pom.xml": "<project><broken></project>"})
+    m = _mods(tmp_path)[""]
+    assert m.build_unreadable and m.packaging is None and m.packaging_uncertain
