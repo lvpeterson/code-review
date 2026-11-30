@@ -140,7 +140,7 @@ class Run:
     source position of character i (-1 for "\x00") and `by_src` the reverse. An unknown
     operand is assumed not to open or close a literal or a comment."""
     __slots__ = ("text", "open_end", "conclusive", "cm", "fm", "unterminated", "_pieces", "_source",
-                 "_src", "_by_src", "_spans", "_span_starts", "_quotes", "memo", "loose")
+                 "_src", "_by_src", "_spans", "_span_starts", "_quotes", "_cnul", "memo", "loose")
 
     def __init__(self, text: str, pieces: tuple, source: str, open_end: bool, conclusive: bool,
                  loose: bool = False):
@@ -159,6 +159,7 @@ class Run:
         self._spans: list[tuple[int, int]] | None = None
         self._span_starts: list[int] | None = None
         self._quotes: list[int] | None = None
+        self._cnul: list[int] | None = None
         self.memo: dict = {}
 
     @property
@@ -192,6 +193,25 @@ class Run:
                 if p >= 0 and p not in by:
                     by[p] = i
         return by
+
+    def comment_nul(self, lo: int, hi: int) -> bool:
+        """An unknown operand sits inside a comment somewhere in [lo, hi). `cm` shows every
+        comment as blanks, so a gap that holds one looks finished; but the operand can end
+        the comment and supply the rest of the statement, so the gap is unknown text. The
+        offsets of these operands are found once (a scan for the NUL characters that `cm`
+        blanked) and searched with `bisect`. This is the only place that reads comments for
+        unknown operands; `mask_tsql` is still the only lexer."""
+        nuls = self._cnul
+        if nuls is None:
+            nuls = self._cnul = []
+            text, cm = self.text, self.cm
+            i = text.find("\x00")
+            while i >= 0:
+                if cm[i] != "\x00":
+                    nuls.append(i)
+                i = text.find("\x00", i + 1)
+        i = bisect.bisect_left(nuls, lo)
+        return i < len(nuls) and nuls[i] < hi
 
     def kind_at(self, off: int) -> str:
         """"comment", "nested" (inside a literal of the run text: data, or nested dynamic

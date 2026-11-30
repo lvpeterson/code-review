@@ -335,7 +335,7 @@ class _Hit:
 # split in one way only: a block comment ends at its first `*/`, a line comment runs to the end
 # of its line or of the text (the lookahead stops `[^\n]*` from giving back characters).
 _LOOSE = r"(?:\s|/\*(?:(?!\*/).)*\*/|--[^\n]*(?=\n|\Z))+"
-_UNKNOWN_AFTER = re.compile(r"\s*(?:(\x00)|\Z)")
+_BLANKS = re.compile(r"\s*")
 
 
 class _Family:
@@ -355,7 +355,7 @@ class _Family:
         self.first = self.first_loose = None
         if first:
             tail = r"(?:" + _LOOSE + r")?(?=\x00|\Z)"
-            self.first = re.compile(before + first.replace("~", r"\s+") + after + r"\s*(?=\x00|\Z)", flags)
+            self.first = re.compile(before + first.replace("~", r"\s+") + after, flags)
             self.first_loose = re.compile(before + first.replace("~", _LOOSE) + after + tail, flags)
 
 
@@ -371,12 +371,18 @@ _JOBSTEP = _Family("jobstep", "sp_(?:add|update)_jobstep", _T_JOB)
 
 
 def _tail(run: Run, end: int) -> str:
-    """What follows `end` in the masked text: "unknown" (only whitespace and then an unknown
-    operand), "end" (only whitespace and then the open end of the text) or ""."""
-    m = _UNKNOWN_AFTER.match(run.cm, end)
-    if m is None:
-        return ""
-    return "unknown" if m.group(1) else ("end" if run.open_end else "")
+    """What follows `end` in the masked text: "unknown" (only blanks and comments, then an
+    unknown operand, or a comment that holds an unknown operand: the operand can end the
+    comment and supply the rest of the statement), "end" (only blanks and comments, then the
+    open end of the text) or "" (known text, or the closed end of the text)."""
+    cm = run.cm
+    stop = _BLANKS.match(cm, end).end()
+    if stop < len(cm):
+        if cm[stop] == "\x00":
+            return "unknown"
+    elif run.open_end:
+        return "end"
+    return "unknown" if run.comment_nul(end, stop) else ""
 
 
 def _find(run: Run, fam: _Family) -> dict[int, _Hit]:
@@ -399,8 +405,8 @@ def _find(run: Run, fam: _Family) -> dict[int, _Hit]:
             state = force
         elif tail:
             state = "partial"
-        elif beside:
-            state = "beside"
+        elif beside or run.comment_nul(off, end):
+            state = "beside"          # or a comment that holds an unknown operand between the words
         else:
             state = "ok"
         out[pos] = _Hit(off, end, state, tail)
@@ -418,7 +424,7 @@ def _find(run: Run, fam: _Family) -> dict[int, _Hit]:
     if fam.first is not None:
         for m in fam.first.finditer(run.cm):
             tail = _tail(run, m.end())
-            if tail:
+            if tail or run.comment_nul(m.start(), m.end()):
                 add(m, tail)
     for rx in (fam.loose, fam.first_loose):
         if rx is None:
@@ -570,13 +576,15 @@ def _configure_option_in(run: Run, hit: _Hit, name: str) -> bool:
     """In run text: the name is the first argument or @configname of sp_configure, bare or as
     the whole content of one literal, with nothing else between them."""
     if hit.state == "ok":
-        return _SPCFG_NAME.search(run.fm, max(0, hit.off - _NEAR), hit.off) is not None
+        m = _SPCFG_NAME.search(run.fm, max(0, hit.off - _NEAR), hit.off)
+        return m is not None and not run.comment_nul(m.start(), hit.off)
     if hit.state != "nested":
         return False
     q, close = run.literal_span(hit.off)
     if run.cm[q + 1:close].strip().strip("[]\"").lower() != name.lower():
         return False
-    return _SPCFG_LITERAL.search(run.fm, max(0, q - _NEAR), q) is not None
+    m = _SPCFG_LITERAL.search(run.fm, max(0, q - _NEAR), q)
+    return m is not None and not run.comment_nul(m.start(), q)
 
 
 def _name_call(match: re.Match, line_idx: int, view: FileView, fam: _Family, name: str) -> bool:
@@ -627,7 +635,8 @@ def _judge_name(view: FileView, idx, run: Run, hit: _Hit, name: str, ctx: str, p
     if _where_note(view, run, hit):
         return True
     start, _end = run.statement(hit.off)
-    if _GDR_FIRST.match(run.fm, start, hit.off):
+    g = _GDR_FIRST.match(run.fm, start, hit.off)
+    if g is not None and not run.comment_nul(g.end(), hit.off):
         return False
     if _configure_option_in(run, hit, name):
         return False
@@ -781,7 +790,13 @@ def _judge_jobstep(view: FileView, run: Run, hit: _Hit, ctx: str) -> bool:
     # literal that holds it is visible (a later statement does not excuse this one)
     _start, stmt_end = run.statement(hit.off)
     m = _SUBSYSTEM_TEXT.search(run.cm, hit.end, max(stmt_end, hit.end))
-    return not (m is not None and m.group(1).lower() not in _SUBSYSTEMS)
+    if m is None or m.group(1).lower() in _SUBSYSTEMS:
+        return True
+    # a safe value only if nothing unknown can change it: no comment between `@subsystem`
+    # and the value that holds an unknown operand (it can end the comment and add more), and
+    # no unknown operand right after the word (`N'Cmd' + @p` is `Cmd` and more)
+    nxt = run.cm[m.end():m.end() + 1]
+    return run.comment_nul(m.start(), m.end()) or nxt == "\x00"
 
 
 def _keyword_gate(match: re.Match, line_idx: int, view: FileView, fam: _Family) -> bool:
@@ -853,11 +868,13 @@ def _ddl_state(chain: Chain, open_end: bool = False) -> str | None:
 
 def _ends_partial(chain: Chain) -> bool:
     """The run text of the chain, with an open end, ends in CREATE, CREATE OR ALTER or ALTER
-    (the rest is added by another assignment)."""
+    (the rest is added by another assignment), or has an unknown operand (or a comment that
+    holds one) right after it: the first part of a pair is followed by unknown text either
+    way, and an operand that is no taint on its own (`QUOTENAME(@x)`) must not hide it."""
     up = chain.runtext.upper()
     if "CREATE" not in up and "ALTER" not in up:
         return False
-    return any(h.tail == "end" for h in _hits(chain.run(True), _INT_4).values())
+    return any(h.tail for h in _hits(chain.run(True), _INT_4).values())
 
 
 def _module_ddl(a: Assignment) -> bool:
