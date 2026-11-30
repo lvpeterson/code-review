@@ -24,7 +24,7 @@ from pathlib import Path
 from core.fsutil import _SKIP_DIRS, read_text_safe
 from languages.ruby.engine.deny import expr_tree, stmt_exprs, walk_stmts
 from languages.ruby.engine.frontend import parse_source
-from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
 
 VERBS = ("get", "post", "put", "patch", "delete", "options", "head", "link", "unlink")
@@ -145,7 +145,7 @@ class _Collector:
     def method_uses(self, info) -> None:
         """`use` inside a method body of the app: it runs when (if ever) the method is called."""
         for m in list(info.methods.values()) + list(info.singleton_methods.values()):
-            for st in walk_stmts(m.body):
+            for st in walk_stmts(default_stmts(m) + m.body):
                 for x in stmt_exprs(st):
                     for y in expr_tree(x):
                         if y.kind == "call" and y.receiver is None and y.name == "use":
@@ -526,17 +526,19 @@ def _classic_enabled(project: RubyProject) -> bool:
         if re.search(r"\bsinatra\b", t, re.I):
             return True
     for fir in project.files.values():
-        direct = {id(s) for s in fir.top}
+        direct = {id(s): s for s in fir.top}        # the objects are kept: a temporary can never match by id
         roots = list(fir.top)
         for m in fir.top_methods:
-            roots += m.body
+            roots += default_stmts(m) + m.body
         for c in fir.classes:
             roots += c.body
+            for m in c.methods + c.concern_class_methods:
+                roots += default_stmts(m)
         for s in walk_stmts(roots):
             for e in stmt_exprs(s):
                 if (e.kind == "call" and e.receiver is None and e.name == "require" and e.args
                         and e.args[0].kind == "str" and e.args[0].value == "sinatra"):
-                    if not (id(s) in direct and s.expr is e):
+                    if not (direct.get(id(s)) is s and s.expr is e):
                         # Nested in a conditional / begin / method: still treated as enabling classic mode.
                         project.gap(fir.path, e.line, "sinatra: require 'sinatra' is nested in a conditional, "
                                     "block or method; the classic app is assumed to be loaded")

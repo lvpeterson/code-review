@@ -723,9 +723,18 @@ def _cfg_dir(file: str) -> str:
     return file.rsplit("/config/", 1)[0] + "/config" if "/config/" in file else "config"
 
 
-def _draw_targets(fir: FileIR, file: str) -> set[str]:
-    """Files this file loads through `draw(:name)`."""
+def _draw_targets(fir: FileIR, file: str, project: RubyProject | None = None) -> set[str]:
+    """Files this file loads through `draw(:name)`. A `draw` / `routes` call that sits in a method default is
+    reported as a gap (it runs when, if ever, the method is called)."""
     out: set[str] = set()
+    if project is not None:
+        defaults = [s for m in list(fir.top_methods) + [m for c in fir.classes for m in c.methods]
+                    for s in default_stmts(m)]
+
+        def note(e: Expr) -> None:
+            if e.name == "draw" or _is_routes_call(e):
+                project.gap(file, e.line, f"rails: {e.name} inside a method default; may not apply")
+        _visit_calls(defaults, note)
 
     def fn(e: Expr) -> None:
         if e.name == "draw" and e.receiver is None and e.args and e.args[0].kind in ("sym", "str"):
@@ -751,7 +760,7 @@ def rails_routes(project: RubyProject) -> list[RailsRoute]:
     loaded: set[str] = set()
     for rel, fir in project.files.items():
         if in_config(rel):
-            loaded |= _draw_targets(fir, rel)
+            loaded |= _draw_targets(fir, rel, project)
     # The app's own files first, then engines': a mounted engine's routes.rb is
     # drawn under its mount path and then skipped as a standalone file.
     for rel in sorted(project.files, key=lambda r: (in_engine(r), r)):

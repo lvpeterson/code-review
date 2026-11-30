@@ -120,7 +120,11 @@ parameters taken from the call's receiver and arguments, default values of param
 assignment target, a parameter, a `for` variable or a block parameter (`self.foo = x` counts as `foo` and `@foo`). A call
 that is not one of those is always followed as a method, also when it is only stored into a variable (`y = other_ok?`
 followed by `bounce unless y` follows `other_ok?`); a name that is both is followed both ways, and the harder answer
-wins. Project predicates are followed (plain,
+wins. Assignment targets of any shape are handled (nested and splat multiple assignments give every name the whole
+right-hand side); a target the engine does not recognise makes the whole method opaque, and every variable read
+in it is then unknown. A constant read but not assigned in the method follows every assignment of that name in the
+project (matched by its last segment, so an ambiguous name follows every candidate); a constant the project never
+assigns is judged by its text only. Project predicates are followed (plain,
 `self.` / `self.class.` receivers, literal `send` / `public_send` / `try` / `method(:x)`, as an argument or receiver,
 and when named in an `if:` / `unless:` option as a symbol, string, array or lambda body); an option that names a
 method outside the project is judged by its text only. A read of an instance variable (or a method parameter) that
@@ -229,6 +233,10 @@ the first Ruby result. The engine records gaps for, among others:
   tested wherever the method body's text is, and a call, skip or authenticator that appears only in a default is seen
   by the callback walkers, so it can only move a route towards `unknown`, never to `protected` or `anonymous`. The
   taint rules of a later plan will use the same fields.
+  A default that is neither a literal nor a pure read (anything but `page = 1`, `q = params[:q]`, `opts = {}`) runs
+  before the body: an action method or route block with one is `unknown` instead of `unprotected`, a guard behind it
+  is not trusted, an identity method or path helper with one is not trusted, and a `use`, `draw` or
+  `require 'sinatra'` found only in a default is recorded with a gap.
 - A project method chain deeper than four calls (an unresolved call reached through more than four project methods)
   stays `unknown` under the callback rule.
 - Authorization is recorded as evidence, not proven: `authorize` is trusted

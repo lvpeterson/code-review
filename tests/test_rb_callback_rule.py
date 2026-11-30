@@ -1337,3 +1337,211 @@ def test_r3_a_define_method_in_a_default_makes_the_class_dynamic(tmp_path):
     (tmp_path / "app" / "a.rb").write_text("class A\n  def m(x = define_method(:z) { 1 })\n  end\nend\n", encoding="utf-8")
     reset_cache()
     assert get_project(tmp_path).is_dynamic("A")
+
+
+# =====================================================================================================
+# Fix round 4: unrecognised assignments default to hard (B1), defaults that are not inert (B2)
+# =====================================================================================================
+B1_HARD = [
+    ("(y, z), w = [other_ok?, 1], 2\nbounce unless y", ""),
+    ("(y, z), w = [other_ok?, 1], 2\nbounce unless w", ""),
+    ("*y, z = other_ok?, 1\nbounce unless y.first", ""),
+    ("y, *z = 1, other_ok?\nbounce unless z.first", ""),
+    ("y, (z, *w) = 1, [other_ok?]\nbounce unless w", ""),
+    ("((y, z), w), v = [[other_ok?, 1], 2], 3\nbounce unless z", ""),
+    ("a, b = 1, other_ok?\nbounce unless b", ""),
+    ("self.foo, y = 1, other_ok?\nbounce unless y", ""),
+    ("h = {}\nh[:a], y = 1, other_ok?\nbounce unless h[:a]", ""),
+    ("for i, j in [other_ok?] do end\nbounce unless j", ""),
+    ("bounce unless LIMIT_X", "  LIMIT_X = other_ok?\n"),
+    ("bounce unless A::LIMIT", "  A::LIMIT = other_ok?\n"),
+    ("bounce unless LIMIT_X.first", "  LIMIT_X, OTHER_X = [other_ok?], 2\n"),
+    ("bounce unless Cfg::LIMIT_X", "  module Cfg\n    LIMIT_X = other_ok?\n  end\n"),
+    ("bounce unless LIMIT_X", "  LIMIT_X ||= other_ok?\n"),
+    ("bounce unless LIMIT_X", "  self.class.const_set(:LIMIT_X, other_ok?)\n"),
+    ("bounce unless LIMIT_X", "  self.class.const_set(name_of_it, other_ok?)\n"),
+]
+
+
+@pytest.mark.parametrize("body, extra", B1_HARD)
+def test_r4_unrecognised_or_distant_assignments_stay_unknown(tmp_path, body, extra):
+    assert cb_state(tmp_path, body, extra=_pred("session[:a]") + extra).state == UNKNOWN, (body, extra)
+
+
+B1_SOFT = [(b, e) for b, e in B1_HARD if "name_of_it" not in e]
+
+
+@pytest.mark.parametrize("body, extra", B1_SOFT)
+def test_r4_the_same_shapes_stay_soft_with_a_harmless_value(tmp_path, body, extra):
+    assert cb_state(tmp_path, body, extra=_pred("params[:page]") + extra).state == UNPROTECTED, (body, extra)
+
+
+@pytest.mark.parametrize("body, extra", [
+    ("bounce if params[:n].to_i > MAX", "  MAX = 5\n"),
+    ("MAX = 5\nbounce if params[:n].to_i > MAX", ""),
+    ("bounce if params[:n].to_i > Limits::MAX", "  module Limits\n    MAX = 5\n  end\n"),
+    ("bounce if params[:n].to_i > Rack::MAX", ""),
+    ("bounce if params[:n].is_a?(Integer)", ""),
+])
+def test_r4_literal_and_external_constants_stay_soft(tmp_path, body, extra):
+    assert cb_state(tmp_path, body, extra=extra).state == UNPROTECTED
+
+
+def test_r4_a_constant_assigned_in_another_file_is_followed(tmp_path):
+    files = {"config/initializers/limits.rb": "LIMIT_X = session[:a]\n"}
+    assert cb_state(tmp_path, "bounce unless LIMIT_X", extra_files=files).state == UNKNOWN
+    files = {"config/initializers/limits.rb": "LIMIT_X = params[:a]\n"}
+    assert cb_state(tmp_path / "s", "bounce unless LIMIT_X", extra_files=files).state == UNPROTECTED
+
+
+def _ir_stmts_with_target(target):
+    from languages.ruby.engine.ir import Expr, Stmt
+    x = Expr("lvar", 2, value="x")
+    return [Stmt("assign", 1, target=target, expr=Expr("call", 1, name="other_thing")),
+            Stmt("if", 2, cond=x, negated=True, then=[Stmt("expr", 2, expr=Expr("call", 2, name="bounce"))])]
+
+
+def test_r4_an_unknown_ir_target_kind_makes_the_method_opaque(tmp_path):
+    from languages.ruby.engine.ir import Expr
+    made_up = Expr("never_seen_before", 1, value="x")
+    stmts = _ir_stmts_with_target(made_up)
+    assert deny._assignments(stmts)[1] is True
+    known = _ir_stmts_with_target(Expr("lvar", 1, value="x"))
+    assert deny._assignments(known)[1] is False
+    run = _run_for(tmp_path)
+    v, rs = deny.classify_block(run.project, None, stmts)
+    assert v == deny.UNKNOWN and not rs.soft
+    v2, rs2 = deny.classify_block(run.project, None, known)
+    assert v2 == deny.UNKNOWN and rs2.soft           # the same program with a recognised target stays soft
+
+
+def test_r4_an_unknown_kind_nested_in_a_target_makes_the_method_opaque():
+    from languages.ruby.engine.ir import Expr
+    nested = Expr("array", 1, args=[Expr("array", 1, args=[Expr("lvar", 1, value="a"), Expr("never_seen_before", 1)]),
+                                    Expr("lvar", 1, value="b")])
+    assert deny._assignments(_ir_stmts_with_target(nested))[1] is True
+
+
+def test_r4_targets_are_handled_by_one_recursive_function():
+    from languages.ruby.engine.frontend import parse_source
+    f = parse_source("def m\n  (y, z), w = [o, 1], 2\n  *s, t = o, 1\n  A::L, @i, $g, @@c = 1, 2, 3, 4\n"
+                     "  h[:k], self.q = 1, 2\nend\n", "a.rb")
+    out, opaque, _ = deny._assignments(f.top_methods[0].body)
+    assert not opaque
+    assert {"y", "z", "w", "s", "t", "A::L", "@i", "$g", "@@c", "h", "q", "@q"} <= set(out)
+    assert all(out[n] for n in ("y", "z", "w", "s", "t"))      # every name in a nested / splat target gets the whole value
+
+
+# -- B2: default values that are not inert -------------------------------------------------------------------------
+SHOW = "  def index\n    @posts = 1\n  end\n  def show{sig}\n{body}  end\n"
+
+
+def _show(sig="", body="    @post = 2\n"):
+    return SHOW.format(sig=sig, body=body)
+
+
+def _rails_ctrl(tmp_path, ctrl, action, app="", sub="a"):
+    return resolve(tmp_path / sub, action=action, app=app, ctrl=ctrl)
+
+
+def test_r4_action_defaults_that_are_not_pure_make_the_route_unknown(tmp_path):
+    r40 = _show("(x = (redirect_to root_path unless session[:user_id]))")
+    r42 = _show("(x = authenticate_user!)")
+    assert _rails_ctrl(tmp_path, r40, "show", sub="a").state == UNKNOWN
+    assert _rails_ctrl(tmp_path, r42, "show", sub="b").state == UNKNOWN
+    assert _rails_ctrl(tmp_path, r40, "index", sub="c").state == UNPROTECTED
+    assert _rails_ctrl(tmp_path, _show("(x = authorize!(:read, @post))"), "show", sub="d").state == UNKNOWN
+    a = _rails_ctrl(tmp_path, r42, "show", sub="e")
+    assert any("default" in r for r in a.reasons), a.reasons
+
+
+def test_r4_body_forms_are_unchanged(tmp_path):
+    b40 = _show(body="    return redirect_to(root_path) unless session[:user_id]\n    @post = 2\n")
+    b42 = _show(body="    authenticate_user!\n    @post = 2\n")
+    assert _rails_ctrl(tmp_path, b40, "show", sub="a").state == PROTECTED
+    assert _rails_ctrl(tmp_path, b42, "show", sub="b").state == PROTECTED
+
+
+@pytest.mark.parametrize("sig", ["(page = 1)", "(q = params[:q])", "(opts = {})", "(a = nil, b: 2)", "(s = 'x', t = :y)",
+                                 "(n = params[:n].to_i)", "(list = [1, 2])"])
+def test_r4_ordinary_defaults_change_nothing(tmp_path, sig):
+    assert _rails_ctrl(tmp_path, _show(sig), "show", sub="a").state == UNPROTECTED
+    ctrl = _show(sig, body="    authenticate_user!\n    @post = 2\n")
+    assert _rails_ctrl(tmp_path, ctrl, "show", sub="b").state == PROTECTED
+    assert _rails_ctrl(tmp_path, _show(sig), "show", app="  before_action :authenticate_user!", sub="c").state == PROTECTED
+
+
+def test_r4_an_impure_default_never_adds_protection_and_does_not_unprotect_a_protected_route(tmp_path):
+    ctrl = _show("(x = authenticate_user!)")
+    a = _rails_ctrl(tmp_path, ctrl, "show", app="  before_action :authenticate_user!")
+    assert a.state == PROTECTED          # the real callback protects it; the default adds nothing and removes nothing
+
+
+def test_r4_an_inline_guard_behind_an_impure_default_is_not_trusted(tmp_path):
+    ctrl = _show("(x = (session[:user_id] = params[:u]))", body="    authenticate_user!\n    @post = 2\n")
+    assert _rails_ctrl(tmp_path, ctrl, "show").state == UNKNOWN
+
+
+def test_r4_sinatra_use_in_a_method_default_is_conditional_with_a_gap(tmp_path):
+    src = (BASE + "class App < Sinatra::Base\n  def helper(x = use(Rack::Auth::Basic, 'R') { |u, p| u == 'a' && p == 'b' })\n"
+           "  end\n  get '/a' do\n    'a'\n  end\nend\n")
+    p, res = sin(tmp_path / "d", {"app.rb": src})
+    assert res["/a"].state == UNKNOWN
+    assert any("inside method helper" in g.reason for g in p.gaps)
+    body = (BASE + "class App < Sinatra::Base\n  def helper\n    use(Rack::Auth::Basic, 'R') { |u, p| u == 'a' && p == 'b' }\n"
+            "  end\n  get '/a' do\n    'a'\n  end\nend\n")
+    p2, res2 = sin(tmp_path / "b", {"app.rb": body})
+    assert res2["/a"].state == UNKNOWN
+
+
+def test_r4_sinatra_route_block_defaults_that_are_not_pure(tmp_path):
+    guarded = BASE + ("class App < Sinatra::Base\n  get '/a' do |x = (halt 401)|\n    'a'\n  end\n"
+                      "  get '/b' do |q = params[:q]|\n    'b'\n  end\nend\n")
+    p, res = sin(tmp_path / "a", {"app.rb": guarded})
+    assert res["/a"].state == UNKNOWN
+    assert res["/b"].state == UNPROTECTED
+
+
+def test_r4_grape_route_block_defaults_that_are_not_pure(tmp_path):
+    src = ("class API < Grape::API\n  get :a do |x = authenticate!|\n    'a'\n  end\n"
+           "  get :b do |q = params[:q]|\n    'b'\n  end\nend\n")
+    p, res = grp(tmp_path / "g", {"Gemfile": "gem 'grape'\n", "app/api.rb": src})
+    assert res["/a"].state == UNKNOWN
+    assert res["/b"].state == UNPROTECTED
+
+
+def test_r4_classic_and_draw_walkers_report_a_gap_for_a_default(tmp_path):
+    from languages.ruby.engine.project import get_project
+    from languages.ruby.engine.rails_routes import rails_routes
+    from languages.ruby.engine.sinatra_routes import _classic_enabled
+    root = tmp_path / "c"
+    (root / "config").mkdir(parents=True)
+    (root / "config" / "routes.rb").write_text(
+        "def hidden(x = draw(:extra))\nend\nRails.application.routes.draw do\n  get 'a', to: 'x#y'\nend\n", encoding="utf-8")
+    (root / "lib").mkdir()
+    (root / "lib" / "boot.rb").write_text("def boot(x = require('sinatra'))\nend\n", encoding="utf-8")
+    reset_cache()
+    p = get_project(root)
+    rails_routes(p)
+    assert any("default" in g.reason for g in p.gaps), [g.reason for g in p.gaps]
+    reset_cache()
+    p2 = get_project(root)
+    assert _classic_enabled(p2) is True
+    assert any("require 'sinatra'" in g.reason for g in p2.gaps)
+
+
+# identity methods and helpers with a default that is not inert are not trusted
+def test_r4_an_identity_method_with_an_impure_default_is_not_a_guard(tmp_path):
+    app = ("  before_action :must_be_in\n  def must_be_in\n    redirect_to('/login') unless current_user\n  end\n"
+           "  def current_user(x = (session[:user_id] = params[:u]))\n    @current_user ||= User.find_by(id: session[:user_id])\n  end\n")
+    a = resolve(tmp_path / "a", app=app, ctrl=IDX)
+    assert a.state not in (PROTECTED, ANONYMOUS)
+    plain = app.replace("(x = (session[:user_id] = params[:u]))", "(x = params[:u])")
+    b = resolve(tmp_path / "b", app=plain, ctrl=IDX)
+    assert b.state == PROTECTED           # an ordinary default changes nothing
+
+
+def test_r4_a_path_helper_with_an_impure_default_is_not_pure(tmp_path):
+    run = _run_for(tmp_path, "class A\n  def go_path(x = (session[:u] = 1))\n    '/x'\n  end\n  def ok_path(x = 1)\n    '/y'\n  end\nend\n")
+    assert run._helper_pure("go_path") is False
+    assert run._helper_pure("ok_path") is True

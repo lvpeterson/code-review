@@ -38,7 +38,7 @@ from core.fsutil import read_text_safe
 from languages.ruby.engine.auth import (ANONYMOUS, ASSUMED_NOT_AUTH, PROTECTED, UNKNOWN, UNPROTECTED,  # noqa: F401
                                         AuthInfo, _route_context, split_soft)
 from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, SoftReason, classify_block,
-                                        credential_block_checks, expr_tree, is_weak, stmt_exprs, walk_stmts)
+                                        credential_block_checks, default_problem, expr_tree, is_weak, stmt_exprs, walk_stmts)
 from languages.ruby.engine.frontend import parse_source
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
@@ -146,6 +146,19 @@ def _prefix_guard(project: RubyProject, cls: str | None, stmts: list[Stmt], file
             if is_weak(rs):
                 return None     # redirect / raise on every path, not an authentication check
             return stmts[j - 1].line
+    return None
+
+
+def _guard_behind_defaults(project: RubyProject, cls: str | None, route, helpers, unknowns: list[str]) -> int | None:
+    """The inline guard of a route block, unless a default value of the block is neither a literal nor a pure read:
+    that default runs first, so it makes the route unknown and the guard behind it is not trusted."""
+    hit = _prefix_guard(project, cls, route.block.body, route.file, helpers)
+    why = default_problem(project, cls, route.block, helpers)
+    if why is None:
+        return hit
+    unknowns.append(f"{route.file}:{route.block.line} route block has a {why}")
+    if hit is not None:
+        unknowns.append(f"inline guard {route.file}:{hit} not trusted: {why}")
     return None
 
 
@@ -396,7 +409,7 @@ def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
             unknowns.append(SoftReason(msg, desc) if v == V_UNKNOWN and getattr(rs, "soft", False) else msg)
 
     # the route block itself
-    hit = _prefix_guard(project, cls, route.block.body, route.file, helpers)
+    hit = _guard_behind_defaults(project, cls, route, helpers, unknowns)
     if hit is not None:
         auth_src.append(f"inline {route.file}:{hit}")
     return _finish(project, route, auth_src, reasons_auth, unknowns, notes)
@@ -603,7 +616,7 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
             auth_src.append(src)
         elif why:
             unknowns.append(why)
-    hit = _prefix_guard(project, cls, route.block.body, route.file, helpers)
+    hit = _guard_behind_defaults(project, cls, route, helpers, unknowns)
     if hit is not None:
         auth_src.append(f"inline {route.file}:{hit}")
     return _finish(project, route, auth_src, reasons_auth, unknowns, notes)

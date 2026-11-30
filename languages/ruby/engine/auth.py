@@ -33,6 +33,7 @@ import re
 from dataclasses import dataclass, field, replace
 
 from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, Reasons, SoftReason, classify_block,
+                                        default_problem,
                                         classify_method, expr_tree, exprs_hard, is_weak, stmt_exprs, tri, walk_stmts)
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
@@ -985,6 +986,13 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
             if action.method.partial:
                 unknowns.append(f"{action.method.file}:{action.method.line} action method is partially analyzed")
             hit = _inline(project, cls, action.method)
+            dflt = default_problem(project, cls, action.method)
+            if dflt is not None:
+                # a default runs before the body: it may deny, authenticate or set the identity, and is never trusted
+                unknowns.append(f"{action.method.file}:{action.method.line} action method {action.method.name} has a {dflt}")
+                if hit is not None:
+                    unknowns.append(f"inline guard {hit[0]}:{hit[1]} not trusted: {dflt}")
+                    hit = None
             if hit is not None and taint:
                 unknowns.append(f"inline guard {hit[0]}:{hit[1]} not trusted: an earlier callback may establish "
                                 f"identity from client input ({taint})")

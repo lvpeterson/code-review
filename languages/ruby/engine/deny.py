@@ -336,9 +336,26 @@ def _roots(x: Expr | None) -> set[str] | None:
     return None
 
 
-def _target_roots(t: Expr) -> set[str] | None:
+_SPLAT_TARGETS = {"rest_assignment", "splat"}
+
+
+def _target_roots(t: Expr | None) -> set[str] | None:
+    """Every name an assignment target writes to, or None when the target (or anything nested in it) is not a
+    kind this function knows. One recursive function for every target: variables and constants, index and
+    attribute writers, splats, and arrays nested to any depth (each name in a nested target gets the whole
+    right-hand side). An unknown kind is never guessed at: the caller treats None as an opaque method."""
+    if t is None:
+        return None
     if t.kind in _VAR_KINDS or t.kind == "const":
         return {str(t.value)}
+    if t.kind == "array" or (t.kind == "other" and t.value in _SPLAT_TARGETS):
+        names: set[str] = set()
+        for a in t.args:
+            sub = _target_roots(a)
+            if sub is None:
+                return None
+            names |= sub
+        return names
     if t.kind != "call":
         return None
     if t.receiver is not None and t.receiver.kind == "self" and t.name != "[]":
@@ -362,19 +379,19 @@ def _assignments(stmts: list[Stmt]) -> tuple[dict[str, list[Expr]], bool, dict[s
 
     for s in walk_stmts(stmts):
         if s.kind in ("assign", "opassign") and s.target is not None:
-            targets = s.target.args if s.target.kind == "array" else [s.target]
-            for t in targets:
-                names = _target_roots(t)
-                if names is None:
-                    opaque = True
-                else:
-                    put(names, [s.expr])
+            names = _target_roots(s.target)
+            if names is None:
+                opaque = True
+            else:
+                put(names, [s.expr])
         elif s.kind == "loop" and s.target is not None:
             names = _target_roots(s.target)
             if names is None:
                 opaque = True
             else:
                 put(names, [s.cond])
+        elif s.target is not None:
+            opaque = True       # a statement kind that writes through a target and is not known: never guessed at
         for root in (s.target, s.expr, s.cond):
             for e in _reads(root):
                 if e.kind != "call":
@@ -402,6 +419,42 @@ def _assignments(stmts: list[Stmt]) -> tuple[dict[str, list[Expr]], bool, dict[s
             if a != b and a in out:
                 alias.setdefault(a, {})[b] = None
     return out, opaque, {a: list(bs) for a, bs in alias.items()}
+
+
+def _const_assignments(project: RubyProject) -> tuple[dict[str, list[Expr]], bool]:
+    """Every value stored into a constant anywhere in the project (class and module bodies, top level, method
+    bodies and defaults, multiple and `||=` assignments, `const_set`), keyed by the last segment of the constant's
+    name. Matching ignores the scope the constant was written in, so a name that is ambiguous follows every
+    candidate. The key "*" holds the values of a `const_set` with a non-literal name: they count for every
+    constant. The flag is True when some write in the project could not be understood (then no constant is
+    trusted). Built once per project."""
+    hit = project.cache.get("deny_consts")
+    if hit is not None:
+        return hit
+    out: dict[str, list[Expr]] = {}
+    wild = False
+    for f in project.files.values():
+        methods = list(f.top_methods)
+        bodies: list[Stmt] = list(f.top)
+        for c in f.classes:
+            methods += c.methods + c.concern_class_methods
+            bodies += c.body + c.concern_included
+        for m in methods:
+            bodies += default_stmts(m) + m.body
+        assigned, opaque, _ = _assignments(bodies)
+        wild = wild or opaque
+        for name, exprs in assigned.items():
+            last = name.rsplit("::", 1)[-1]
+            if last[:1].isupper():
+                out.setdefault(last, []).extend(exprs)
+        for st in walk_stmts(bodies):
+            for e in stmt_exprs(st):
+                if e.kind == "call" and e.name == "const_set":
+                    first = e.args[0] if e.args else None
+                    lit = _lit_name(first) if first is not None and first.kind in ("sym", "str") else None
+                    out.setdefault(lit or "*", []).extend(e.args[1:])
+    project.cache["deny_consts"] = (out, wild)
+    return out, wild
 
 
 def _reads(x: Expr | None):
@@ -1036,6 +1089,8 @@ class _Run:
     def _body_pure(self, m: MethodIR) -> bool:
         if self._rec >= MAX_DEPTH or m.partial:
             return False
+        if self._default_problem(m) is not None:
+            return False        # a default that is neither a literal nor a pure read runs before the body
         self._rec += 1
         try:
             return self._untrusted_stmts(m.body) is None
@@ -1059,6 +1114,14 @@ class _Run:
             p = self._identity_problem(c)
             if p:
                 return p
+        return None
+
+    def _default_problem(self, owner) -> str | None:
+        """Why a default value of a method / block is not inert (None when every default is a literal or a pure
+        read). A default runs before the body, so a method with such a default is not provably side-effect free."""
+        for name, e in getattr(owner, "defaults", {}).items():
+            if not self._pure(e):
+                return f"default value for parameter {name} (line {e.line}) that is not a literal or a pure read"
         return None
 
     def _lookup_arg_pure(self, e: Expr) -> bool:
@@ -1110,6 +1173,9 @@ class _Run:
         """None when `m` is a side-effect-free identity lookup, else the reason."""
         if self._rec >= MAX_DEPTH or m.partial:
             return f"identity method {m.name} cannot be fully analysed (partial or too deep)"
+        dp = self._default_problem(m)
+        if dp is not None:
+            return f"identity method {m.name} has a {dp}"
         self._rec += 1
         try:
             exprs, assigns = _return_exprs(m)
@@ -1291,10 +1357,15 @@ class _Run:
         for t in _reads(x):
             if t.kind in _VAR_KINDS or t.kind == "const":
                 name = str(t.value)
+                if self._assign_opaque:
+                    return True, []         # some write was not understood: every variable is unknown
                 if name in self._assigned:
                     edges.append(("v", name, strict))
                 elif strict and (t.kind in ("ivar", "cvar", "gvar") or (t.kind == "lvar" and name in self._params)):
                     return True, []
+                elif t.kind == "const":
+                    # not assigned here: every assignment of that name in the project (see _const_assignments)
+                    edges.append(("c", name.rsplit("::", 1)[-1], strict))
                 continue
             if t.kind != "call":
                 continue
@@ -1308,6 +1379,8 @@ class _Run:
                 elif not (n in ("try", "try!") and not t.args):
                     return True, []         # a non-literal send / method / try
             if self._self_rooted(t.receiver):
+                if self._assign_opaque and not t.args and t.block is None:
+                    return True, []         # it may be a variable written by a write that was not understood
                 if not t.args and n in self._assigned:
                     edges.append(("v", n, strict))      # a real variable (`self.n = x` counts) ...
                 edges.append(("m", n, strict))          # ... and, whatever it is, a method that may have that name
@@ -1315,7 +1388,13 @@ class _Run:
 
     def _expand(self, key) -> tuple[bool, list]:
         kind, name, strict = key
-        if kind == "v":
+        if kind == "c":
+            consts, wild = _const_assignments(self.project)
+            if wild:
+                return True, []
+            roots = list(consts.get(name, ())) + list(consts.get("*", ()))
+            aliases = []
+        elif kind == "v":
             if self._assign_opaque:
                 return True, []
             roots = list(self._assigned.get(name, ()))
@@ -1596,6 +1675,13 @@ class _Run:
             out.soft = not self.denies and all(isinstance(u, SoftReason) for u in self.unknowns)
             return UNKNOWN, out
         return NEVER, []
+
+
+def default_problem(project: RubyProject, cls: str | None, owner, helpers: dict[str, MethodIR] | None = None) -> str | None:
+    """Why a default value of an action method or route block is not inert (None when there is none): anything but
+    a literal or a pure read. Such a default runs before the body, so a guard in the body is not trusted and
+    a route that would otherwise be `unprotected` is `unknown`. It never adds an authenticator."""
+    return _Run(project, cls, 0, getattr(owner, "file", "") or "<block>", helpers)._default_problem(owner)
 
 
 def exprs_hard(project: RubyProject, cls: str | None, exprs, names=()) -> bool:
