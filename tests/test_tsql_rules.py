@@ -63,6 +63,16 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT * FROM ' + QUOTENAME(@p);\n  SET @sql = @sql + N' WHERE 1 = 1';\n  EXEC sp_executesql @sql;\n"), False),
     ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT @x';\n  EXEC sp_executesql @sql, N'@x NVARCHAR(200)', @x = @p;\n"), False),
     ("TSQL-INJ-004", proc("  EXEC(@p);\n"), True),
+    ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT ' + @p;\n  EXEC((((((((((CAST(@sql AS NVARCHAR(MAX)))))))))));\n"), True),
+    ("TSQL-INJ-003", proc("  DECLARE @h INT, @sql NVARCHAR(MAX) = N'SELECT ' + @p;\n  EXEC sp_prepare @h OUTPUT, N'', @sql;\n"), True),
+    ("TSQL-INJ-003", "DECLARE @c NVARCHAR(MAX) = N'SELECT ' + @p;\nEXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @command = @c;\nGO\n", True),
+    ("TSQL-INJ-004", proc("  EXEC(REPLACE(@p, '{x}', 'y'));\n"), True),
+    ("TSQL-INJ-004", proc("  EXEC(dbo.build_sql(@p));\n"), True),
+    ("TSQL-INJ-004", proc("  EXEC(CASE WHEN 1 = 1 THEN @p ELSE 'b' END);\n"), True),
+    ("TSQL-INJ-004", proc("  EXEC(QUOTENAME(@p));\n"), True),
+    ("TSQL-INJ-004", proc("  EXEC sp_executesql @statement = @p;\n"), True),
+    ("TSQL-INJ-004", proc("  EXEC sp_MSforeachdb @p;\n"), True),
+    ("TSQL-INJ-004", proc("  EXEC('SELECT * FROM ' + QUOTENAME(@p));\n  EXEC('SELECT 1');\n  EXEC sp_MSforeachdb 'SELECT 1';\n"), False),
     ("TSQL-INJ-004", proc("  EXEC @p;\n"), True),
     ("TSQL-INJ-004", proc("  DECLARE @rc INT;\n  EXEC @rc = dbo.other;\n"), False),
     ("TSQL-INJ-004", proc("  EXEC sp_executesql N'SELECT 1';\n"), False),
@@ -339,3 +349,236 @@ def test_exec_the_index_cannot_place_is_kept_as_review(tmp_path):
     text = proc("  PRINT (EXEC('a' + @p));\n")
     h = one(tmp_path, text, "TSQL-INJ-001")
     assert h.confidence == "REVIEW" and tsql_rules.UNRESOLVED_NOTE in h.block_note
+
+
+# -- Numeric conversions (Chain.numeric_only) --------------------------------------
+NUM_NOTE = ("Only numeric or uniqueidentifier conversions are concatenated, which cannot carry a quote; "
+            "confirm the declared types.")
+
+
+def _conf(tmp_path, text, rid):
+    (h,) = [h for h in hits(tmp_path, text) if h.rule.id == rid]
+    return h.confidence, (h.block_note or "")
+
+
+def _exec_form(decl, expr):
+    return proc(f"{decl}  EXEC('x' + {expr});\n"), "TSQL-INJ-001"
+
+
+def _var_form(decl, expr):
+    return proc(f"{decl}  DECLARE @sql NVARCHAR(MAX);\n  SET @sql = N'x' + {expr};\n  EXEC(@sql);\n"), "TSQL-INJ-003"
+
+
+@pytest.mark.parametrize("form", [_exec_form, _var_form])
+@pytest.mark.parametrize("decl,expr", [
+    ("  DECLARE @id INT;\n", "CAST(@id AS NVARCHAR(10))"),
+    ("  DECLARE @id BIGINT;\n", "TRY_CAST(@id AS VARCHAR(20))"),
+    ("  DECLARE @id DECIMAL(10, 2);\n", "CONVERT(NVARCHAR(10), @id)"),
+    ("  DECLARE @id UNIQUEIDENTIFIER;\n", "TRY_CONVERT(NVARCHAR(40), @id, 1)"),
+    ("  DECLARE @id BIT, @j MONEY;\n", "CAST(@j AS NVARCHAR(10))"),
+])
+def test_numeric_conversion_is_review_with_the_note(tmp_path, form, decl, expr):
+    text, rid = form(decl, expr)
+    conf, note = _conf(tmp_path, text, rid)
+    assert conf == "REVIEW" and NUM_NOTE in note
+
+
+@pytest.mark.parametrize("form", [_exec_form, _var_form])
+@pytest.mark.parametrize("decl,expr", [
+    ("", "CAST(@id AS NVARCHAR(10))"),                                  # undeclared
+    ("  DECLARE @id DATETIME;\n", "CAST(@id AS NVARCHAR(10))"),
+    ("  DECLARE @id dbo.MyAlias;\n", "CAST(@id AS NVARCHAR(10))"),
+    ("  DECLARE @id SQL_VARIANT;\n", "CAST(@id AS NVARCHAR(10))"),
+    ("  DECLARE @id INT;\n  DECLARE @id NVARCHAR(10);\n", "CAST(@id AS NVARCHAR(10))"),
+    ("  DECLARE @id INT, @b INT;\n", "CAST(@id AS NVARCHAR(10)) + @b"),
+    ("  DECLARE @id INT;\n", "CAST(@id AS NVARCHAR(10)) COLLATE Latin1_General_CI_AS"),
+    ("  DECLARE @id INT;\n", "CAST(@id + 1 AS NVARCHAR(10))"),
+    ("  DECLARE @id INT;\n", "CAST(@id AS NVARCHAR(10)) + @p"),
+    ("  DECLARE @id INT;\n", "CAST(@id AS NVARCHAR(10)) + CAST(@p AS NVARCHAR(10))"),
+])
+def test_other_conversions_stay_confirm(tmp_path, form, decl, expr):
+    text, rid = form(decl, expr)
+    conf, note = _conf(tmp_path, text, rid)
+    assert conf == "CONFIRM" and NUM_NOTE not in note
+
+
+def test_numeric_conversion_with_another_tainted_assignment_stays_confirm(tmp_path):
+    text = proc("  DECLARE @id INT, @sql NVARCHAR(MAX);\n  SET @sql = N'x' + CAST(@id AS NVARCHAR(10));\n"
+                "  SET @sql += @p;\n  EXEC(@sql);\n")
+    assert _conf(tmp_path, text, "TSQL-INJ-003")[0] == "CONFIRM"
+
+
+def test_numeric_conversion_is_not_dropped_even_when_declared_late_in_the_unit(tmp_path):
+    text = proc("  DECLARE @id INT, @sql NVARCHAR(MAX);\n  SET @sql = N'x' + CAST(@id AS NVARCHAR(10));\n"
+                "  EXEC(@sql);\n  DECLARE @id NVARCHAR(10);\n")
+    assert _conf(tmp_path, text, "TSQL-INJ-003")[0] == "CONFIRM"
+
+
+def test_positional_sp_executesql_parameter_value_is_not_executed(tmp_path):
+    text = proc("  DECLARE @a NVARCHAR(MAX) = N'SELECT @x', @b NVARCHAR(MAX) = N'k' + @p;\n"
+                "  EXEC sp_executesql @a, N'@x NVARCHAR(10)', @b;\n")
+    assert "TSQL-INJ-003" not in ids(tmp_path, text)
+
+
+def test_cte_select_assignment_is_followed(tmp_path):
+    text = proc("  DECLARE @s NVARCHAR(MAX);\n  WITH c AS (SELECT name x FROM sys.tables)\n"
+                "  SELECT @s = 'a' + x FROM c;\n  EXEC(@s);\n")
+    assert "TSQL-INJ-003" in ids(tmp_path, text)
+
+
+# -- Invariant: every executed text is either reported or made only of safe operands --
+import random
+
+_RUNNER_FORMS = [
+    "EXEC({e});",
+    "EXEC sp_executesql {e};",
+    "EXEC sp_executesql @stmt = {e};",
+    "EXEC sp_executesql @statement = {e};",
+    "EXEC sp_prepare @h OUTPUT, N'', {e};",
+    "EXEC sp_prepexec @h OUTPUT, N'', {e};",
+    "EXEC sp_MSforeachdb {e};",
+    "EXEC sp_MSforeachtable @command1 = {e};",
+    "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @command = {e};",
+    "EXEC msdb.dbo.sp_update_jobstep @job_name = N'j', @command = {e};",
+]
+
+
+def _operand(rng, depth):
+    """(text, safe): safe means a literal or one QUOTENAME(...) call."""
+    r = rng.random()
+    if depth <= 0 or r < 0.35:
+        return rng.choice([("N'SELECT 1 '", True), ("'x'", True), ("42", True), ("NULL", True),
+                           ("CHAR(39)", True), ("QUOTENAME(@p)", True), ("@p", False), ("@q", False),
+                           ("@@SERVERNAME", False), ("[col]", False)])
+    kind = rng.choice(["func", "cast", "convert", "isnull", "case", "paren", "collate", "dbo", "concat", "subq"])
+    inner = _expr(rng, depth - 1)[0]
+    if kind == "func":
+        return f"REPLACE({inner}, 'a', 'b')", False
+    if kind == "cast":
+        return f"CAST({inner} AS NVARCHAR(MAX))", False
+    if kind == "convert":
+        return f"CONVERT(NVARCHAR(MAX), {inner})", False
+    if kind == "isnull":
+        return f"ISNULL({inner}, N'')", False
+    if kind == "case":
+        return f"CASE WHEN @p = 'a' THEN {inner} ELSE N'b' END", False
+    if kind == "paren":
+        return f"({inner})", False
+    if kind == "collate":
+        return f"{inner} COLLATE Latin1_General_CI_AS", False
+    if kind == "dbo":
+        return f"dbo.f({inner})", False
+    if kind == "concat":
+        return f"CONCAT({inner}, N'x')", False
+    return f"(SELECT TOP 1 {inner} FROM t)", False
+
+
+def _expr(rng, depth):
+    ops = [_operand(rng, depth) for _ in range(rng.choice([1, 1, 2, 3]))]
+    text = " + ".join(o[0] for o in ops)
+    safe = all(o[1] for o in ops)
+    if rng.random() < 0.3:
+        text, safe = f"({text})", safe        # a whole-expression parenthesis is removed
+    return text, safe
+
+
+def test_every_executed_text_is_reported_or_only_safe_operands(tmp_path):
+    rng = random.Random(20260630)
+    checked = 0
+    for n in range(70):
+        expr, safe = _expr(rng, 3)
+        for form in _RUNNER_FORMS:
+            text = proc("  DECLARE @h INT;\n  " + form.format(e=expr) + "\n")
+            got = {i for i in ids(tmp_path, text) if i.startswith("TSQL-INJ-00") and i != "TSQL-INJ-005"}
+            assert got or safe, (form, expr)
+            checked += 1
+    assert checked == 70 * len(_RUNNER_FORMS)
+
+
+def test_a_variable_holding_any_expression_is_reported_when_run(tmp_path):
+    rng = random.Random(7)
+    for n in range(40):
+        expr, safe = _expr(rng, 3)
+        text = proc(f"  DECLARE @s NVARCHAR(MAX);\n  SET @s = {expr};\n  EXEC(@s);\n  EXEC sp_executesql @s;\n")
+        assert ids(tmp_path, text) & {"TSQL-INJ-003", "TSQL-INJ-004"}, expr
+
+
+# -- Growth of the new lookups -----------------------------------------------------
+_ASSIGN = "  DECLARE @s NVARCHAR(MAX) = N'a' + @p;\n"
+_NEW_SHAPES = {
+    "wrapper depth": lambda n: _ASSIGN + "  EXEC(" + "CAST(\n" * n + "@s" + " AS NVARCHAR(MAX))\n" * n + ");\n",
+    "paren depth": lambda n: _ASSIGN + "  EXEC(" + "(\n" * n + "@s" + ")\n" * n + ");\n",
+    "coalesce args": lambda n: _ASSIGN + "  EXEC(COALESCE(" + ",\n".join(f"@a{i}" for i in range(n)) + ",@s));\n",
+    "isnull chain": lambda n: _ASSIGN + "  EXEC(" + "ISNULL(\n" * n + "@s" + ", N'')\n" * n + ");\n",
+    "declarations and conversions": lambda n: (
+        "  DECLARE @v INT;\n  DECLARE @s NVARCHAR(MAX);\n"
+        + "  SET @s = N'a' + CAST(@v AS NVARCHAR(10));\n  DECLARE @v INT;\n" * n + "  EXEC(@s);\n"),
+    "many conversions in assignments": lambda n: (
+        "  DECLARE @v INT, @s NVARCHAR(MAX);\n"
+        + "  SET @s = N'a' + CONVERT(NVARCHAR(10), @v);\n  EXEC(@s);\n" * n),
+}
+
+
+@pytest.mark.parametrize("rid", ["TSQL-INJ-003", "TSQL-INJ-004"])
+@pytest.mark.parametrize("shape", sorted(_NEW_SHAPES))
+def test_new_lookups_grow_linearly(rid, shape):
+    make = _NEW_SHAPES[shape]
+    assert_growth(lambda n: proc(make(n)), _scan_only(rid), small=4000, big=16000, slack=0.1)
+
+
+# -- Unsafe snippets from the review probes: each must get at least one TSQL-INJ finding --
+PROBE_UNSAFE: list[str] = [
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DECLARE @sql NVARCHAR(MAX), @a NVARCHAR(50), @b NVARCHAR(50);\n  SET @sql = N'SELECT ' + @p;\n  EXEC(@sql);\nEND\nGO\n",
+    'CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DECLARE @sql NVARCHAR(MAX), @a NVARCHAR(50), @b NVARCHAR(50);\n  UPDATE t SET @sql = @sql + @p;\n  EXEC(@sql);\nEND\nGO\n',
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DECLARE @sql NVARCHAR(MAX), @a NVARCHAR(50), @b NVARCHAR(50);\n  BEGIN TRY SET @sql = N'a' + @p; EXEC(@sql); END TRY BEGIN CATCH END CATCH\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC(CONCAT_WS(' ', 'SELECT', @p));\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC('a' + ((@p)));\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC('a' + CHAR(39) + @p + CHAR(39));\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC('a' +\n  @p\n  );\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC('a' + @p) AT srv;\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DECLARE @sql NVARCHAR(MAX), @a NVARCHAR(50), @b NVARCHAR(50);\n  SET @sql = N'a' + @p;\n  EXEC [sys].[sp_executesql] @sql;\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC sp_executesql @statement = N'a' + @p;\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DECLARE @sql\xe9 NVARCHAR(MAX);\n  SET @sql\xe9 = N'a' + @p;\n  EXEC(@sql\xe9);\nEND\nGO\n",
+    "CREATE PROC p AS BEGIN SELECT 1 END\nGO\nDECLARE @s NVARCHAR(MAX) = 'a' + @t\nEXEC(@s)\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DECLARE @sql NVARCHAR(MAX), @a NVARCHAR(50), @b NVARCHAR(50);\n  SET @sql = N'a' + @p\n  EXEC(@sql)\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DECLARE @sql NVARCHAR(MAX), @a NVARCHAR(50), @b NVARCHAR(50);\n  SELECT @sql = N'a' + @p WHERE 1=1;\n  EXEC(@sql);\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DECLARE @sql NVARCHAR(MAX), @a NVARCHAR(50), @b NVARCHAR(50);\n  SET @sql=N'a'+@p;\n  EXEC('' + @sql);\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC('a' + UPPER(QUOTENAME(@p)));\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC('a' + NULL + @p);\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC('a' + NCHAR(1000) + @p);\nEND\nGO\n",
+    'CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DECLARE @sql NVARCHAR(MAX), @a NVARCHAR(50), @b NVARCHAR(50);\n  SET @sql = @SQL + @p;\n  EXEC(@sql);\nEND\nGO\n',
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DECLARE @sql NVARCHAR(MAX), @a NVARCHAR(50), @b NVARCHAR(50);\n  SET @sql = @a + 'x';\n  EXEC(@sql);\nEND\nGO\n",
+    "SET @s = 'a' + @p;\nEXEC(@s",
+    "DECLARE @s NVARCHAR(MAX);\nSET @s = 'a' + @p;\nEXEC((@s));",
+    "DECLARE @s NVARCHAR(MAX);\nSET @s = 'a' + @p;\nEXEC (CAST(@s AS NVARCHAR(MAX)));",
+    "DECLARE @s NVARCHAR(MAX);\nSET @s = 'a' + @p;\nEXEC sp_executesql @s, N'@x int', @x = 1;",
+    "DECLARE @s NVARCHAR(MAX);\nSELECT @s = 'a' + @p\nEXEC(@s);",
+    "DECLARE @s NVARCHAR(MAX);\nSELECT TOP (1) PERCENT @s = 'a' + c FROM t\nEXEC(@s);",
+    "DECLARE @s NVARCHAR(MAX), @a NVARCHAR(10);\nSELECT @a = (SELECT 1 FROM t), @s = 'a' + c FROM t\nEXEC(@s);",
+    "DECLARE @s NVARCHAR(MAX);\nSELECT COUNT(*), @s = 'a' + c FROM t\nEXEC(@s);",
+    "DECLARE @s NVARCHAR(MAX);\nSET @s='a'+@p;\nIF 1=1 EXEC sp_executesql @s;",
+    "DECLARE @s NVARCHAR(MAX);\nWHILE 1=1 SET @s='a'+@p\nEXEC(@s);",
+    "DECLARE @s NVARCHAR(MAX);\nWITH c AS (SELECT 1 AS x) SELECT @s = 'a' + CAST(x AS NVARCHAR(10)) FROM c;\nEXEC(@s);",
+    "DECLARE @s NVARCHAR(MAX);\nSET @s = 'a' + [ x ] ;\nEXEC(@s);",
+    'DECLARE @s NVARCHAR(MAX);\nSET @s = CONCAT(@p);\nEXEC(@s);',
+    "DECLARE @s NVARCHAR(MAX);\nSET @s = N'x' + @p;\nEXEC(@s);",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC('a' + QUOTENAME(@p).z);\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC('a' + @p);\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC('a' + CHAR(1 + 1));\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  EXEC(N'it''s' + @p);\nEND\nGO\n",
+    "DECLARE @s NVARCHAR(MAX), @t NVARCHAR(MAX);\nSET @s = 'a'; SET @s = @s COLLATE x + 'b'; EXEC(@s);",
+    "DECLARE @s NVARCHAR(MAX) = ''; SELECT @s = @s + name FROM sys.tables; EXEC(@s);",
+    "CREATE PROC b @p NVARCHAR(10) AS\nDECLARE @s NVARCHAR(MAX)\nSET @s = 'a' + @p\nEXEC(@s)\n",
+    "DECLARE @s NVARCHAR(MAX) = N'a' + @t, @u INT = 1;\nEXEC(@s)",
+    "DECLARE @s NVARCHAR(MAX)\nSET @s = N'a'\n+ @t\nEXEC(@s)",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  IF @p = 'x' EXEC('a' + @p);\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  WHILE 1=1 EXEC('a' + @p);\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  SELECT CASE WHEN 1=1 THEN 1 END; EXEC('a' + @p);\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  RETURN\n  EXEC('a' + @p)\n\nEND\nGO\n",
+    "CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200)\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n  DECLARE @rc INT; EXEC @rc = sp_executesql @stmt = N'a' + @p;\nEND\nGO\n",
+]
+
+
+@pytest.mark.parametrize("text", PROBE_UNSAFE, ids=[f"probe{i}" for i in range(len(PROBE_UNSAFE))])
+def test_probe_unsafe_snippet_gets_a_finding(tmp_path, text):
+    assert {i for i in ids(tmp_path, text) if i.startswith("TSQL-INJ")}

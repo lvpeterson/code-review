@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import bisect
 from dataclasses import dataclass
+import dataclasses
 from typing import Callable, Literal
 
 from checks.sqlcode.engine import FileView, view_statement_spans
@@ -37,18 +38,22 @@ _CHAIN_END = frozenset(("FROM", "WHERE", "GROUP", "ORDER", "UNION", "OPTION", "F
 _STRING_TYPES = frozenset(("VARCHAR", "NVARCHAR", "CHAR", "NCHAR", "TEXT", "NTEXT", "SYSNAME"))
 _NUMERIC_TYPES = frozenset(("INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "DECIMAL", "DEC",
                             "NUMERIC", "FLOAT", "REAL", "MONEY", "SMALLMONEY", "BIT", "DOUBLE"))
-# name -> (named arguments that hold SQL text, positions of that text)
-_EXECUTED_ARGS = {
+_NUMONLY_TYPES = frozenset(("INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "BIT", "DECIMAL", "DEC",
+                            "NUMERIC", "FLOAT", "REAL", "MONEY", "SMALLMONEY", "UNIQUEIDENTIFIER"))
+_CONV_WORDS = frozenset(("CAST", "TRY_CAST", "CONVERT", "TRY_CONVERT"))
+_UNWRAP_ARGS = frozenset(("ISNULL", "COALESCE"))
+# name -> (named arguments that hold SQL text, positions of that text). sp_executesql
+# also takes its first argument whatever it is called when there is no @stmt.
+RUNNERS = {
     "sp_executesql": (("@stmt",), (0,)),
     "sp_prepare": (("@stmt",), (0, 2)),      # position 0 is the handle; the statement is third
-    "sp_prepexec": (("@stmt",), (2,)),
+    "sp_prepexec": (("@stmt",), (0, 2)),
     "sp_msforeachdb": (("@command1", "@command2", "@command3", "@precommand", "@postcommand"), (0,)),
     "sp_msforeachtable": (("@command1", "@command2", "@command3", "@precommand", "@postcommand"), (0,)),
     "sp_add_jobstep": (("@command",), ()),
     "sp_update_jobstep": (("@command",), ()),
 }
 _MODULE_WORDS = frozenset(("PROC", "PROCEDURE", "FUNCTION"))
-_MAX_PAREN_LEVELS = 8       # outer parentheses removed from a chain
 _MAX_CONCAT_DEPTH = 10      # nested CONCAT( CONCAT( ...
 
 
@@ -66,6 +71,10 @@ class Chain:
     conclusive: bool
     literals: str
     safe: tuple[bool, ...] = ()
+    # tainted, but every operand that is not safe is one CAST / TRY_CAST / CONVERT /
+    # TRY_CONVERT of a single variable declared (everywhere in its unit) as a whole number,
+    # BIT, DECIMAL, NUMERIC, FLOAT, REAL, MONEY, SMALLMONEY or UNIQUEIDENTIFIER
+    numeric_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -124,6 +133,14 @@ class TsqlIndex:
         self._rhs_starts: list[int] = []
         self._t_strong: dict[str, tuple[list[int], list[Assignment]]] = {}
         self._t_any: dict[str, tuple[list[int], list[Assignment]]] = {}
+        self._t_num: dict[str, tuple[list[int], list[Assignment]]] = {}
+        self._conv: dict[int, tuple[tuple[str, ...], int, int]] = {}
+        self._last_conv: tuple[tuple[str, ...], int, int] | None = None
+        self._match: dict[int, int] = {}
+        self._commas: dict[int, list[int]] = {}
+        self._as: dict[int, int] = {}
+        self._decl_bad: dict[str, list[int]] = {}
+        self._call_exec: dict[int, list[Arg]] = {}
         self._kind_tables: dict[str, tuple] = {}
         self._decls: dict[str, tuple[list[int], list[str | None]]] = {}
         self._dk: dict[str, dict[str, list[int]]] = {"string": {}, "numeric": {}}
@@ -147,7 +164,54 @@ class TsqlIndex:
             while ptr < n and starts[ptr] < b:
                 ptr += 1
             if ptr > ta:
+                self._paren_tables(ta, ptr)
                 self._statement(ta, ptr, b)
+        self._finalize()
+
+    def _paren_tables(self, ta: int, tb: int) -> None:
+        """Matching parenthesis, depth-1 commas and the last depth-1 AS of every '(' in the
+        statement, so unwrapping any number of wrappers is constant work per level."""
+        toks = self.toks
+        match, commas, asd = self._match, self._commas, self._as
+        stack: list[int] = []
+        for j in range(ta, tb):
+            kind, up = toks[j][0], toks[j][1]
+            if kind == "punct":
+                if up == "(":
+                    stack.append(j)
+                elif up == ")":
+                    if stack:
+                        match[stack.pop()] = j
+                elif up == "," and stack:
+                    commas.setdefault(stack[-1], []).append(j)
+            elif kind == "word" and up == "AS" and stack:
+                asd[stack[-1]] = j
+
+    def _finalize(self) -> None:
+        """Decide numeric_only with every declaration known, then fill the taint tables."""
+        for i, (vars_, lo, hi) in self._conv.items():
+            a = self.assignments[i]
+            ok = all(self._all_numonly(v, lo, hi) for v in vars_)
+            if ok != a.chain.numeric_only:
+                self.assignments[i] = Assignment(a.var, a.pos, dataclasses.replace(a.chain, numeric_only=ok))
+        for a in self.assignments:
+            c = a.chain
+            if not c.tainted:
+                continue
+            if c.numeric_only:
+                tabs = [self._t_num]
+            else:
+                tabs = [self._t_any] + ([self._t_strong] if c.conclusive and c.shape == "string" else [])
+            for tab in tabs:
+                ps, xs = tab.setdefault(a.var, ([], []))
+                ps.append(a.pos)
+                xs.append(a)
+
+    def _all_numonly(self, var: str, lo: int, hi: int) -> bool:
+        """The variable has at least one declaration in [lo, hi) and all of them are of a
+        numeric-only type (two bisects)."""
+        ent = self._decls.get(var)
+        return bool(ent) and _has(ent[0], lo, hi) and not _has(self._decl_bad.get(var), lo, hi)
 
     # -- statements -------------------------------------------------------------------
     def _statement(self, ta: int, tb: int, b: int) -> None:
@@ -192,20 +256,13 @@ class TsqlIndex:
         """Parse the right side of an assignment starting at token ti; returns the token
         index where the chain ended."""
         var = var_tok[1].lower()
+        self._last_conv = None
         chain, end_ti = self._chain(ti, b, expr_off, var, op == "+=", False)
-        self._add_assignment(Assignment(var, var_tok[2], chain))
+        if self._last_conv is not None:
+            self._conv[len(self.assignments)] = self._last_conv
+        self.assignments.append(Assignment(var, var_tok[2], chain))
+        self._rhs_starts.append(chain.start)
         return end_ti
-
-    def _add_assignment(self, a: Assignment) -> None:
-        self.assignments.append(a)
-        self._rhs_starts.append(a.chain.start)
-        if a.chain.tainted:
-            strong = a.chain.conclusive and a.chain.shape == "string"
-            for tab, take in ((self._t_any, True), (self._t_strong, strong)):
-                if take:
-                    ps, xs = tab.setdefault(a.var, ([], []))
-                    ps.append(a.pos)
-                    xs.append(a)
 
     def _set(self, ta: int, tb: int, b: int) -> None:
         toks = self.toks
@@ -282,19 +339,8 @@ class TsqlIndex:
 
     def _paren_close(self, j: int, tb: int) -> int:
         """Index of the ')' closing the '(' at token j, or -1 when it is not closed in [j, tb)."""
-        toks = self.toks
-        depth = 0
-        while j < tb:
-            t = toks[j]
-            if t[0] == "punct":
-                if t[1] == "(":
-                    depth += 1
-                elif t[1] == ")":
-                    depth -= 1
-                    if depth <= 0:
-                        return j
-            j += 1
-        return -1
+        c = self._match.get(j, -1)
+        return c if c < tb else -1
 
     def _after_paren(self, j: int, tb: int) -> int:
         """Index just after the parenthesis group opened at token j (tb when unclosed)."""
@@ -302,18 +348,20 @@ class TsqlIndex:
         return tb if c < 0 else c + 1
 
     # -- declarations -----------------------------------------------------------------
-    def _add_decl(self, var: str, pos: int, kind: str | None) -> None:
+    def _add_decl(self, var: str, pos: int, kind: str | None, tname: str = "") -> None:
         ps, ks = self._decls.setdefault(var, ([], []))
         ps.append(pos)
         ks.append(kind)
+        if tname not in _NUMONLY_TYPES:
+            self._decl_bad.setdefault(var, []).append(pos)
         if kind:
             self._dk[kind].setdefault(var, []).append(pos)
 
-    def _parse_type(self, j: int, tb: int) -> tuple[str | None, int]:
-        """(kind, token index after the type) for the type name at token j."""
+    def _parse_type(self, j: int, tb: int) -> tuple[str | None, int, str]:
+        """(kind, token index after the type, type name) for the type name at token j."""
         toks = self.toks
         if j >= tb or toks[j][0] not in ("word", "ident"):
-            return None, j
+            return None, j, ""
         name = toks[j][1]
         k = j + 1
         while (k < tb and toks[k][0] in ("word", "ident") and len(name) < 200
@@ -324,7 +372,8 @@ class TsqlIndex:
             k = self._after_paren(k, tb)
         name = name.strip('[]"')
         kind = "string" if name in _STRING_TYPES else "numeric" if name in _NUMERIC_TYPES else None
-        return kind, k
+        # a dotted name is an alias type, whatever its last part is called
+        return kind, k, ("" if name != toks[j][1].strip('[]"') else name)
 
     def _declare(self, ta: int, tb: int, b: int) -> None:
         toks = self.toks
@@ -335,8 +384,8 @@ class TsqlIndex:
             j += 1
             if j < tb and toks[j][0] == "word" and toks[j][1] == "AS":
                 j += 1
-            kind, j = self._parse_type(j, tb)
-            self._add_decl(vt[1].lower(), vt[2], kind)
+            kind, j, tname = self._parse_type(j, tb)
+            self._add_decl(vt[1].lower(), vt[2], kind, tname)
             nxt = toks[j][2] if j < tb else b
             gap = fm[toks[j - 1][3]:nxt]
             if gap.lstrip().startswith("=") and not gap.lstrip().startswith("=="):
@@ -364,8 +413,8 @@ class TsqlIndex:
             j += 1
             if j < tb and toks[j][0] == "word" and toks[j][1] == "AS":
                 j += 1
-            kind, j = self._parse_type(j, tb)
-            self._add_decl(vt[1].lower(), vt[2], kind)
+            kind, j, tname = self._parse_type(j, tb)
+            self._add_decl(vt[1].lower(), vt[2], kind, tname)
             depth = 0
             while j < tb:                  # skip the default value and OUTPUT to the next comma
                 t = toks[j]
@@ -420,7 +469,7 @@ class TsqlIndex:
             close_i = self._paren_close(ta + 1, tb)
             inner_end = close_i if close_i >= 0 else tb
             self._ex_pos.append(pos)
-            self._ex_span.append((nk[3], toks[close_i][2] if close_i >= 0 else b))
+            self._ex_span.append((nk[3], toks[close_i][2] if close_i >= 0 else toks[tb - 1][3]))
             for j in range(ta + 2, inner_end):
                 t = toks[j]
                 if _is_var(t):
@@ -489,18 +538,24 @@ class TsqlIndex:
                     for x in range(vstart, last):
                         if _is_var(toks[x]):
                             self._passed.setdefault(toks[x][1].lower(), []).append(toks[x][2])
-                spec = _EXECUTED_ARGS.get(name)
-                if spec is not None:
-                    pos_i = len(args) - 1
-                    if ((aname is not None and aname in spec[0])
-                            or (aname is None and pos_i in spec[1])):
-                        for x in range(vstart, last):
-                            if _is_var(toks[x]):
-                                self._executed.setdefault(toks[x][1].lower(), []).append(toks[x][2])
             cur = e
             if cur < tb and toks[cur][0] == "word":
                 break                                # WITH
         self._call_args[pos] = args
+        spec = RUNNERS.get(name)
+        if spec is not None:
+            if name == "sp_executesql":
+                sel = [a for a in args if a.name == "@stmt"][:1] or args[:1]
+            else:
+                sel = [a for i, a in enumerate(args)
+                       if (a.name in spec[0]) or (a.name is None and i in spec[1])]
+            self._call_exec[pos] = sel
+            for a in sel:
+                lo_t = bisect.bisect_left(self.starts, a.start)
+                hi_t = bisect.bisect_left(self.starts, a.end)
+                for x in range(lo_t, hi_t):
+                    if _is_var(toks[x]):
+                        self._executed.setdefault(toks[x][1].lower(), []).append(toks[x][2])
         named: dict[str, Arg] = {}
         for a in args:
             if a.name is not None and a.name not in named:
@@ -558,29 +613,15 @@ class TsqlIndex:
 
     def _closes_at(self, open_i: int, close_i: int) -> bool:
         """The parenthesis at token open_i is closed by the one at token close_i."""
-        toks = self.toks
-        depth = 0
-        for k in range(open_i, close_i + 1):
-            t = toks[k]
-            if t[0] == "punct":
-                if t[1] == "(":
-                    depth += 1
-                elif t[1] == ")":
-                    depth -= 1
-                    if depth == 0:
-                        return k == close_i
-        return False
+        return self._match.get(open_i) == close_i
 
     def _strip_parens(self, a: int, b: int) -> tuple[int, int]:
         toks = self.toks
-        for _ in range(_MAX_PAREN_LEVELS):
-            if (b - a >= 2 and toks[a][0] == "punct" and toks[a][1] == "("
-                    and toks[b - 1][0] == "punct" and toks[b - 1][1] == ")"
-                    and self._closes_at(a, b - 1)):
-                a += 1
-                b -= 1
-            else:
-                break
+        match = self._match
+        while (b - a >= 2 and toks[a][0] == "punct" and toks[a][1] == "("
+               and match.get(a) == b - 1):
+            a += 1
+            b -= 1
         return a, b
 
     def _split(self, a: int, b: int, comma: bool = False) -> list[tuple[int, int]]:
@@ -733,6 +774,8 @@ class TsqlIndex:
         texts: list[str] = []
         lits: list[str] = []
         safe: list[bool] = []
+        conv_vars: list[str] = []
+        all_conv = True
         cm = self.cm
         for tag, a, b in ops:
             s = toks[a][2]
@@ -742,6 +785,11 @@ class TsqlIndex:
                 safe.append(True)
             else:
                 safe.append(False)
+                cv = self._conv_var(a, b) if tag in ("cast_s", "other") else None
+                if cv is None:
+                    all_conv = False
+                else:
+                    conv_vars.append(cv)
             if tag == "lit_s":
                 any_str = True
                 st = toks[b - 1]
@@ -777,9 +825,36 @@ class TsqlIndex:
         shape = "string" if any_str else ("numeric" if all_num and n_ops else "ambiguous")
         end_i = cap_ti if (cap_ti >= 0 and stop_at_cap) else end_ti
         end_off = toks[end_i - 1][3] if end_i > ti else start_off
+        numeric_only = False
+        if tainted and not inconclusive and all_conv and conv_vars:
+            if lo is None:
+                lo, hi = self._unit(start_off)
+            names = tuple(sorted(set(conv_vars)))
+            numeric_only = all(self._all_numonly(v, lo, hi) for v in names)
+            self._last_conv = (names, lo, hi)
         chain = Chain(start_off, max(end_off, start_off), tuple(texts), shape, tainted,
-                      not inconclusive, " ".join(lits), tuple(safe))
+                      not inconclusive, " ".join(lits), tuple(safe), numeric_only)
         return chain, end_ti
+
+    def _conv_var(self, a: int, b: int) -> str | None:
+        """The variable when tokens [a, b) are exactly one CAST / TRY_CAST / CONVERT /
+        TRY_CONVERT call whose value is a single variable (nothing after the call)."""
+        toks = self.toks
+        if (b - a < 4 or toks[a][0] != "word" or toks[a][1] not in _CONV_WORDS
+                or toks[a + 1][1] != "(" or self._match.get(a + 1) != b - 1):
+            return None
+        o = a + 1
+        if toks[a][1].endswith("CAST"):
+            ai = self._as.get(o)
+            lo_t, hi_t = o + 1, (ai if ai is not None else o + 1)
+        else:
+            cs = self._commas.get(o)
+            if not cs:
+                return None
+            lo_t, hi_t = cs[0] + 1, (cs[1] if len(cs) > 1 else b - 1)
+        if hi_t - lo_t == 1 and _is_var(toks[lo_t]):
+            return toks[lo_t][1].lower()
+        return None
 
     # -- public lookups ---------------------------------------------------------------
     def chain(self, start: int, end: int, self_var: str | None, appended: bool) -> Chain:
@@ -802,6 +877,77 @@ class TsqlIndex:
             return "literal"
         return "quote" if tag == "quote" else "other"
 
+    def executed_args(self, call: Call) -> list[Arg]:
+        """The arguments of a runner call that hold SQL text (see RUNNERS); empty for any
+        other call."""
+        return self._call_exec.get(call.pos, [])
+
+    def _arg_ranges(self, open_i: int) -> list[tuple[int, int]]:
+        close = self._match[open_i]
+        cuts = self._commas.get(open_i, [])
+        out = []
+        lo = open_i + 1
+        for c in cuts:
+            out.append((lo, c))
+            lo = c + 1
+        out.append((lo, close))
+        return out
+
+    def executed_vars(self, start: int, end: int) -> list[str]:
+        """The variables that are the whole text of the expression in [start, end), seen
+        through any number of parentheses and CAST / TRY_CAST / CONVERT / TRY_CONVERT /
+        ISNULL / COALESCE / COLLATE wrappers. Iterative: depth costs a constant per level."""
+        toks = self.toks
+        match = self._match
+        work = [(bisect.bisect_left(self.starts, start), bisect.bisect_left(self.starts, end))]
+        out: list[str] = []
+        while work:
+            a, b = work.pop()
+            a, b = self._strip_parens(a, b)
+            if b <= a:
+                continue
+            if b - a == 1:
+                if _is_var(toks[a]):
+                    out.append(toks[a][1].lower())
+                continue
+            t = toks[a]
+            if (t[0] == "word" and toks[a + 1][1] == "(" and toks[a + 1][0] == "punct"
+                    and match.get(a + 1) == b - 1):
+                o = a + 1
+                if t[1] in ("CAST", "TRY_CAST"):
+                    ai = self._as.get(o)
+                    if ai is not None and ai > o + 1:
+                        work.append((o + 1, ai))
+                elif t[1] in ("CONVERT", "TRY_CONVERT"):
+                    cs = self._commas.get(o)
+                    if cs:
+                        work.append((cs[0] + 1, cs[1] if len(cs) > 1 else b - 1))
+                elif t[1] in _UNWRAP_ARGS:
+                    work.extend(self._arg_ranges(o))
+            elif b - a >= 3 and toks[b - 2][0] == "word" and toks[b - 2][1] == "COLLATE":
+                work.append((a, b - 2))
+        return out
+
+    def sole_operand(self, start: int, end: int) -> str | None:
+        """The class of the expression in [start, end) when it is a single operand (after
+        removing outer parentheses): lit_s, lit_n, null, var, quote, concat, cast_s or other,
+        or "unparsed" when it is unbalanced or cut short; None when it has several operands
+        or none."""
+        a = bisect.bisect_left(self.starts, start)
+        b = bisect.bisect_left(self.starts, end)
+        if b <= a:
+            return None
+        end_ti, ok, _cap = self._extent(a, end, end, False, False)   # no length cap here
+        if not ok or end_ti < b or "+" in self.fm[self.toks[b - 1][3]:end]:
+            return "unparsed"
+        a, b = self._strip_parens(a, b)
+        if b <= a:
+            return None
+        ops = self._split(a, b)
+        if len(ops) != 1:
+            return None
+        return self._classify(ops[0][0], ops[0][1], None)
+
     def sole_var(self, start: int, end: int) -> str | None:
         """The variable when the expression in [start, end) is exactly one variable."""
         a = bisect.bisect_left(self.starts, start)
@@ -812,7 +958,7 @@ class TsqlIndex:
         return None
 
     def tainted_assignment(self, var: str, lo: int, hi: int) -> Assignment | None:
-        for tab in (self._t_strong, self._t_any):
+        for tab in (self._t_strong, self._t_any, self._t_num):
             ent = tab.get(var)
             if ent:
                 i = bisect.bisect_left(ent[0], lo)

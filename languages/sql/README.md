@@ -203,14 +203,14 @@ literal, the variable itself and exactly one balanced `QUOTENAME(...)` call are 
 (`QUOTENAME(@a) + @b`, `QUOTENAME(@a) COLLATE x` and `dbo.QUOTENAME(...)` are not). A chain
 the index cannot fully resolve, or whose type is unknown (`@a + @b` with neither
 declared), keeps the hit as REVIEW with the note "The concatenation could not be fully
-resolved; confirm what reaches this string."; a numeric chain is dropped.
+resolved; confirm what reaches this string."; a numeric chain is dropped. A chain whose only non-safe operands are `CAST`/`CONVERT` (or `TRY_`) of a single variable declared everywhere in its unit as a whole number, `BIT`, `DECIMAL`, `NUMERIC`, `FLOAT`, `REAL`, `MONEY`, `SMALLMONEY` or `UNIQUEIDENTIFIER` (`Chain.numeric_only`) stays as REVIEW with the note "Only numeric or uniqueidentifier conversions are concatenated, which cannot carry a quote; confirm the declared types." It is never dropped, and a variable that also has another tainted assignment stays CONFIRM.
 
 | ID | Sev | What |
 |---|---|---|
 | TSQL-INJ-001 | high | `EXEC( ... )` whose argument is a `+` / `CONCAT` chain with a non-safe operand |
-| TSQL-INJ-002 | high | the statement argument of `sp_executesql` is such a chain (`sp_executesql` cannot take an expression, so this only matches code that would not compile, such as snippets; INJ-003 covers the working form) |
-| TSQL-INJ-003 | high | `EXEC(@v)` / `sp_executesql [@stmt =] @v` where `@v` is assigned in the same unit (`SET`, `+=`, `SELECT @v = ...`, `UPDATE ... SET @v = ...`, `DECLARE @v T = ...`) from such a chain |
-| TSQL-INJ-004 | medium (review) | `EXEC(@v)`, `EXEC @v` (not `EXEC @rc = proc`) or `sp_executesql @v`: trace the variable |
+| TSQL-INJ-002 | high | the statement argument of a runner (`sp_executesql`, `sp_prepare`, `sp_prepexec`, `sp_MSforeachdb`, `sp_MSforeachtable`, `@command` of `sp_add_jobstep`/`sp_update_jobstep`) is such a chain (`sp_executesql` cannot take an expression, so this only matches code that would not compile, such as snippets; INJ-003 covers the working form) |
+| TSQL-INJ-003 | high | a variable run by `EXEC(...)` or a runner has a tainted assignment in the same unit (`SET`, `+=`, `SELECT @v = ...`, `UPDATE ... SET @v = ...`, `DECLARE @v T = ...`). Any number of parentheses and `CAST`, `TRY_CAST`, `CONVERT`, `TRY_CONVERT`, `ISNULL`, `COALESCE` or `COLLATE` around the variable are seen through |
+| TSQL-INJ-004 | medium (review) | `EXEC @v` (not `EXEC @rc = proc`), or the text run by `EXEC(...)` or a runner is a single operand that is not a literal: a variable, a function call (including `QUOTENAME`), a `CASE`, a subquery, or anything that cannot be parsed |
 | TSQL-INJ-005 | high (review) | a literal ending in `FROM`, `INTO`, `UPDATE`, `JOIN` or `TABLE` (optionally followed by `[`, `"` or `schema.`) joined with `+` to a non-literal, in a unit with no `QUOTENAME` outside strings |
 
 ## Still manual
@@ -257,6 +257,7 @@ resolved; confirm what reaches this string."; a numeric chain is dropped.
 - **T-SQL: values copied through a second variable**: `SET @sql = @t` after `@t` was
   built from user input, or `@cols` filled by `STRING_AGG(QUOTENAME(...))` and then
   concatenated (reported by INJ-003, since `@cols` is a non-literal), are not followed.
+- **T-SQL: limits of the wrapper rules**: INJ-003 sees through the listed wrappers only; a variable passed through `REPLACE(@sql, ...)`, a user function or a `CASE` is reported by INJ-004 (review) but its assignments are not followed. `EXEC sp_prepare @h OUTPUT, ...` treats the handle (position 0) as run text too, so INJ-004 reports it. A `sp_executesql` call with no `@stmt` takes its first argument as the statement.
 - **T-SQL: strings built by a function**: `SET @sql = REPLACE(@template, '{t}', @p)` is not a
   `+` chain, so only TSQL-INJ-004 (review) reports the `EXEC(@sql)`.
 - **T-SQL: a `CASE` whose results are all literals** inside a chain (`N'... ' + CASE WHEN ... THEN N'A' ELSE N'B' END`)

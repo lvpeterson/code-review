@@ -472,3 +472,133 @@ def test_growth_exec_parens_and_executed_ranges_each_queried():
             assert ix.is_executed("@s", lo, lo + step)
             assert not ix.is_executed("@s", n, n + 1)
     assert_growth(lambda n: "EXEC(@s);\n" * n, run, **BIG_SIZES)
+
+
+# -- Fix round 1: numeric_only, runners, wrappers ----------------------------------
+def test_numeric_only_field():
+    base = "DECLARE @id INT, @u UNIQUEIDENTIFIER, @d DATETIME, @s NVARCHAR(5), @b BIT;\n"
+    for expr, want in [
+        ("N'a' + CAST(@id AS NVARCHAR(10))", True),
+        ("N'a' + CONVERT(NVARCHAR(40), @u) + TRY_CAST(@b AS VARCHAR(5))", True),
+        ("N'a' + TRY_CONVERT(NVARCHAR(10), @id, 1)", True),
+        ("N'a' + CAST(@d AS NVARCHAR(10))", False),
+        ("N'a' + CAST(@s AS NVARCHAR(10))", False),
+        ("N'a' + CAST(@nodecl AS NVARCHAR(10))", False),
+        ("N'a' + CAST(@id AS NVARCHAR(10)) + @p", False),
+        ("N'a' + @id", False),
+        ("N'a' + CAST(@id + 1 AS NVARCHAR(10))", False),
+        ("N'a' + CAST(@id AS NVARCHAR(10)) COLLATE x", False),
+        ("N'a' + N'b'", False),
+    ]:
+        c = chain_of(base + f"SET @z = {expr};", expr)
+        assert c.numeric_only is want, expr
+
+
+def test_numeric_only_needs_every_declaration_in_the_unit_to_qualify():
+    text = ("CREATE PROC a @id INT AS BEGIN SELECT 1 END\nGO\n"
+            "CREATE PROC b @id NVARCHAR(10) AS BEGIN DECLARE @s NVARCHAR(10) = N'a' + CAST(@id AS NVARCHAR(10)); END\nGO\n"
+            "CREATE PROC c @id INT AS BEGIN DECLARE @s NVARCHAR(10) = N'a' + CAST(@id AS NVARCHAR(10)); END\nGO\n")
+    v, ix = build(text)
+    assert [a.chain.numeric_only for a in ix.assignments] == [False, True]
+
+
+def test_tainted_assignment_returns_numeric_only_only_when_nothing_else_is_tainted():
+    text = ("DECLARE @i INT, @s NVARCHAR(10);\nSET @s = N'a' + CAST(@i AS NVARCHAR(10));\n"
+            "GO\nSET @s = N'a' + CAST(@i AS NVARCHAR(10));\nSET @s += @p;\n")
+    v, ix = build(text)
+    g = at(text, "GO")
+    assert ix.tainted_assignment("@s", 0, g).chain.numeric_only
+    other = ix.tainted_assignment("@s", g, len(text))
+    assert other is not None and not other.chain.numeric_only
+    assert ix.tainted_assignment("@s", 0, len(text)) is not None
+    assert not ix.tainted_assignment("@s", 0, len(text)).chain.numeric_only
+
+
+def test_executed_arguments_of_every_runner():
+    text = ("EXEC sp_executesql N'a', N'@x INT', @x = @v1;\n"
+            "EXEC sp_executesql @statement = @v2;\n"
+            "EXEC sp_executesql @params = N'', @stmt = @v3;\n"
+            "EXEC sp_prepare @h OUTPUT, N'', @v4;\n"
+            "EXEC sp_prepexec @h OUTPUT, N'', @stmt = @v5;\n"
+            "EXEC sp_MSforeachdb @command1 = @v6;\n"
+            "EXEC sp_MSforeachtable @v7;\n"
+            "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @command = @v8;\n"
+            "EXEC msdb.dbo.sp_update_jobstep @command = @v9;\n"
+            "EXEC dbo.other @v10;\n")
+    v, ix = build(text)
+    got = []
+    for c in ix.calls:
+        got.append([text[a.start:a.end] for a in ix.executed_args(c)])
+    assert got == [["N'a'"], ["@v2"], ["@v3"], ["@h", "@v4"], ["@h", "@v5"], ["@v6"], ["@v7"], ["@v8"], ["@v9"], []]
+
+
+def test_executed_vars_see_through_wrappers_and_any_number_of_parentheses():
+    for expr, want in [
+        ("@s", ["@s"]), ("(@s)", ["@s"]), ("((((((((((((@s))))))))))))", ["@s"]),
+        ("CAST(@s AS NVARCHAR(MAX))", ["@s"]), ("TRY_CAST((@s) AS VARCHAR(8000))", ["@s"]),
+        ("CONVERT(NVARCHAR(MAX), @s)", ["@s"]), ("TRY_CONVERT(NVARCHAR(MAX), @s, 0)", ["@s"]),
+        ("ISNULL(@s, N'')", ["@s", ]), ("COALESCE(@a, (@b), N'')", ["@a", "@b"]),
+        ("@s COLLATE Latin1_General_CI_AS", ["@s"]),
+        ("CAST(CONVERT(NVARCHAR(MAX), ISNULL(@s, N'')) AS NVARCHAR(MAX)) COLLATE x", ["@s"]),
+        ("REPLACE(@s, 'a', 'b')", []), ("dbo.f(@s)", []), ("@a + @b", []), ("N'x'", []),
+    ]:
+        text = f"EXEC({expr});\n"
+        v, ix = build(text)
+        s, e = ix.exec_parens(0)
+        got = ix.executed_vars(s, e)
+        assert sorted(set(got)) == sorted(set(want)), expr
+
+
+def test_sole_operand_tag():
+    for expr, want in [
+        ("@s", "var"), ("REPLACE(@s, 'a', 'b')", "other"), ("QUOTENAME(@s)", "quote"), ("N'x'", "lit_s"),
+        ("CASE WHEN 1 = 1 THEN @s ELSE 'b' END", "other"), ("(SELECT 1)", "other"), ("@s COLLATE x", "other"),
+        ("'a' + 'b'", None), ("@a + @b", None), ("(((@s)))", "var"), ("@s +", "unparsed"), ("@s, @t", "unparsed"), ("CASE WHEN 1 = 1 THEN @s", "unparsed"),
+        ("", None),
+    ]:
+        text = f"EXEC({expr});\n"
+        v, ix = build(text)
+        s, e = ix.exec_parens(0)
+        assert ix.sole_operand(s, e) == want, expr
+
+
+def test_deep_parentheses_and_many_wrappers_do_not_recurse():
+    n = 60000
+    text = "EXEC(" + "(" * n + "@s" + ")" * n + ");\n"
+    v, ix = build(text)
+    s, e = ix.exec_parens(0)
+    assert ix.executed_vars(s, e) == ["@s"] and ix.sole_operand(s, e) == "var"
+    text = "EXEC(" + "CAST(" * n + "@s" + " AS NVARCHAR(MAX))" * n + ");\n"
+    v, ix = build(text)
+    s, e = ix.exec_parens(0)
+    assert ix.executed_vars(s, e) == ["@s"]
+    assert parse_chain(v, s, e).conclusive is False or parse_chain(v, s, e).tainted is False
+
+
+def test_declarations_of_one_variable_are_found_from_a_table():
+    text = "DECLARE @v INT;\n" * 5 + "DECLARE @v NVARCHAR(4);\n" + "DECLARE @v INT;\n" * 5
+    v, ix = build(text)
+    assert ix.declared_kind("@v", 0, len(text)) == "string"
+    assert ix.declared_kind("@v", 0, at(text, "DECLARE @v NVARCHAR")) == "numeric"
+
+
+def test_growth_executed_vars_through_many_wrappers_and_parentheses():
+    def run(text):
+        v, ix = build(text)
+        for i in range(text.count("EXEC(")):
+            s, e = ix.exec_parens(text.index("EXEC(") if i == 0 else 0)
+            assert ix.executed_vars(s, e) and ix.sole_operand(s, e)
+    assert_growth(lambda n: "EXEC(" + "CAST(" * n + "@s" + " AS NVARCHAR(MAX))" * n + ");\n", run, **BIG_SIZES)
+    assert_growth(lambda n: "EXEC(" + "(" * n + "@s" + ")" * n + ");\n", run, **BIG_SIZES)
+    assert_growth(lambda n: "EXEC(COALESCE(" + ", ".join(f"@a{i}" for i in range(n)) + "));\n", run, **BIG_SIZES)
+
+
+def test_growth_many_declarations_of_one_variable_and_many_numeric_conversions():
+    def run(text):
+        v, ix = build(text)
+        n = len(text)
+        for i in range(text.count("SET")):
+            assert ix.declared_kind("@v", 0, n) == "numeric"
+            ix.tainted_assignment("@s", 0, n)
+    assert_growth(lambda n: "DECLARE @v INT;\n" * n + "DECLARE @s NVARCHAR(9);\n"
+                  + "SET @s = N'a' + CAST(@v AS NVARCHAR(10));\n" * n, run, **GROWTH_SIZES)

@@ -17,12 +17,16 @@ from checks.sqlcode.engine import (
     POST_CHECKS, FileView, ProjectFacts, Rule, ScanOutcome, SqlHit, scan_files,
 )
 from checks.sqlcode.tsql_dialect import TSQL
-from checks.sqlcode.tsql_index import Chain, index, parse_chain
+from checks.sqlcode.tsql_index import RUNNERS, Chain, index, parse_chain
 
 UNRESOLVED_NOTE = "The concatenation could not be fully resolved; confirm what reaches this string."
+NUMERIC_NOTE = ("Only numeric or uniqueidentifier conversions are concatenated, which cannot carry a quote; "
+                "confirm the declared types.")
 
 _EXEC_TRIGGER = r"\bEXEC(?:UTE)?\s*\("
-_SP_TRIGGER = r"\bsp_executesql\b"
+# every procedure that runs SQL text (RUNNERS in tsql_index.py)
+_SP_TRIGGER = (r"\bsp_(?:executesql|prepare|prepexec|msforeachdb|msforeachtable"
+               r"|add_jobstep|update_jobstep)\b")
 
 RULES: list[Rule] = [
     # -- SQL Injection ----------------------------------------------------------------
@@ -38,7 +42,7 @@ RULES: list[Rule] = [
     Rule("TSQL-INJ-002", "SQL Injection", "HIGH",
          "sp_executesql statement built by concatenation",
          "(?i)" + _SP_TRIGGER,
-         "The statement argument of sp_executesql is a concatenation with a non-literal "
+         "The statement argument of sp_executesql (or another runner) is a concatenation with a non-literal "
          + "operand; pass the values as parameters and wrap identifiers in QUOTENAME(). "
          + "(sp_executesql cannot take an expression, so this only matches code that "
          + "would not compile; TSQL-INJ-003 covers the working two-statement form.)",
@@ -92,7 +96,9 @@ def _report(view: FileView, chain: Chain) -> bool:
         return False
     if chain.shape == "numeric" and chain.conclusive:
         return False
-    if not chain.conclusive or chain.shape == "ambiguous":
+    if chain.numeric_only:
+        view.review_note = NUMERIC_NOTE
+    elif not chain.conclusive or chain.shape == "ambiguous":
         view.review_note = UNRESOLVED_NOTE
     return True
 
@@ -112,53 +118,64 @@ def _post_exec_chain_tainted(match: re.Match, line_idx: int, view: FileView, fac
     return _report(view, parse_chain(view, span[0], span[1]))
 
 
-def _post_spexec_chain_tainted(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
-    """TSQL-INJ-002: the statement argument of sp_executesql is a tainted chain."""
-    idx = index(view)
-    call = idx.call_at(_pos(match, line_idx, view))
-    if call is None or call.name != "sp_executesql":
-        return False
-    arg = idx.arg(call, "@stmt", 0)
-    if arg is None:
-        return False
-    return _report(view, parse_chain(view, arg.start, arg.end))
-
-
-def _executed_text_var(match: re.Match, line_idx: int, view: FileView) -> str | None:
-    """The variable run by EXEC(@v) or sp_executesql [@stmt =] @v, else None."""
+def _executed_ranges(match: re.Match, line_idx: int, view: FileView):
+    """[(start, end)] of the SQL text this trigger runs: the EXEC( ) argument, or the
+    statement arguments of the runner call; None when the index has no such statement."""
     idx = index(view)
     pos = _pos(match, line_idx, view)
     if match.group().upper().startswith("EXEC"):
         span = idx.exec_parens(pos)
-        return idx.sole_var(span[0], span[1]) if span else None
+        return [span] if span else None
     call = idx.call_at(pos)
-    if call is None or call.name != "sp_executesql":
+    if call is None or call.name not in RUNNERS:
         return None
-    arg = idx.arg(call, "@stmt", 0)
-    return idx.sole_var(arg.start, arg.end) if arg else None
+    return [(a.start, a.end) for a in idx.executed_args(call)]
+
+
+def _post_spexec_chain_tainted(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """TSQL-INJ-002: the statement argument of a runner is a tainted chain."""
+    for start, end in _executed_ranges(match, line_idx, view) or ():
+        if _report(view, parse_chain(view, start, end)):
+            return True
+    return False
 
 
 def _post_executed_var_tainted(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
-    """TSQL-INJ-003: the variable run here has a tainted assignment in the unit."""
-    var = _executed_text_var(match, line_idx, view)
-    if var is None:
-        return False
-    lo, hi = unit_span(view, line_idx)      # the whole file (marked) when the unit is a guess
-    assignment = index(view).tainted_assignment(var, lo, hi)
-    return assignment is not None and _report(view, assignment.chain)
+    """TSQL-INJ-003: a variable run here (through parentheses, CAST / CONVERT / ISNULL /
+    COALESCE / COLLATE) has a tainted assignment in the unit."""
+    idx = index(view)
+    lo = hi = None
+    for start, end in _executed_ranges(match, line_idx, view) or ():
+        for var in idx.executed_vars(start, end):
+            if lo is None:
+                lo, hi = unit_span(view, line_idx)   # the whole file (marked) when the unit is a guess
+            assignment = idx.tainted_assignment(var, lo, hi)
+            if assignment is not None and _report(view, assignment.chain):
+                return True
+    return False
+
+
+_LITERAL_TAGS = frozenset(("lit_s", "lit_n", "null", "concat"))
 
 
 def _post_runs_variable(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
-    """TSQL-INJ-004: EXEC(@v), EXEC @v (not EXEC @rc = proc) or sp_executesql @v."""
-    if _executed_text_var(match, line_idx, view) is not None:
-        return True
-    pos = _pos(match, line_idx, view)
+    """TSQL-INJ-004: EXEC @v (not EXEC @rc = proc), or the text run by EXEC( ) or a runner
+    is one operand that is not a literal (a variable, a function call, a CASE, a subquery,
+    or anything that cannot be parsed)."""
     idx = index(view)
-    call = idx.call_at(pos)
-    if call is not None:
-        return call.name.startswith("@")
-    # an EXEC( or EXEC @ the index did not take as a statement: keep it (this rule is REVIEW)
-    return match.group().upper().startswith("EXEC") and idx.exec_parens(pos) is None
+    pos = _pos(match, line_idx, view)
+    ranges = _executed_ranges(match, line_idx, view)
+    if ranges is None:
+        call = idx.call_at(pos)
+        if call is not None:
+            return call.name.startswith("@")
+        # an EXEC( or EXEC @ the index did not take as a statement: keep it (this rule is REVIEW)
+        return match.group().upper().startswith("EXEC")
+    for start, end in ranges:
+        tag = idx.sole_operand(start, end)
+        if tag is not None and tag not in _LITERAL_TAGS:
+            return True
+    return False
 
 
 def _post_unquoted_identifier(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
