@@ -18,6 +18,9 @@ from typing import Optional
 
 from checks.py import auth as pyauth
 from checks.py import env
+from checks.py.env import abs_import as _abs_import
+from checks.py.env import is_dev_settings as _is_dev_settings
+from checks.py.env import is_settings_module as _is_settings_module
 from checks.py import guards
 from checks.py.callgraph import find_method
 from checks.py.project import PyProject, Symbol
@@ -244,35 +247,6 @@ class _Cfg:
     module: str
     rest: _Opt
     mw: _Opt
-
-
-def _is_dev_settings(rel: str) -> bool:
-    if env.is_dev_module(rel):
-        return True
-    stem = PurePosixPath(rel.replace("\\", "/")).stem.lower()
-    return stem.endswith("_settings") and stem[:-len("_settings")] in _DEV_STEMS
-
-
-def _is_settings_module(mod) -> bool:
-    p = PurePosixPath(mod.pf.rel.replace("\\", "/"))
-    stem = p.stem
-    return (stem == "settings" or stem.startswith("settings_") or stem.endswith("_settings")
-            or "settings" in p.parts[:-1])
-
-
-def _abs_import(mod, node: ast.ImportFrom) -> str:
-    base = node.module or ""
-    if node.level:
-        pkg = mod.name if mod.is_package else mod.name.rpartition(".")[0]
-        parts = pkg.split(".") if pkg else []
-        up = node.level - 1
-        if up > len(parts):
-            return ""
-        parts = parts[:len(parts) - up]
-        if base:
-            parts.append(base)
-        base = ".".join(parts)
-    return base
 
 
 class _Settings:

@@ -1,0 +1,2121 @@
+"""Shared four-state view of Django settings, Flask config and FastAPI/Starlette apps.
+
+A `Value` is `absent` (the name is set nowhere that can set it), `const`, `env` (read from
+the environment with no default) or `unknown`. Everything the engine cannot read is `unknown`
+or marks the view/app incomplete; it is never reported as absent or const.
+
+How it works: every module is "run" once, statement by statement, over abstract values
+(`_Walk`). Straight-line code is last-write-wins; a branch whose condition is not readable is
+run on both sides and joined (a name the sides disagree on, or set on one side only, becomes
+unknown). `if DEBUG:`-style tests assume production: the dev side is not run, unless the
+condition is itself readable. Flask/ASGI apps are identified by their constructor call, so
+config written from another module, a factory or a helper that receives the app is attached
+to the right app; a write whose receiver cannot be linked marks every app it might affect
+incomplete. Results are cached on the project.
+"""
+from __future__ import annotations
+
+import ast
+import datetime
+import operator
+import re
+from dataclasses import dataclass, field, replace
+from typing import Callable, Optional
+
+from checks.py import env as pyenv
+from checks.py.callgraph import _dotted
+from checks.py.project import PyProject
+from checks.py.rulebase import app_modules
+
+_KEY = "_config_model_ctx"
+_MUT = frozenset({"append", "insert", "remove", "extend", "update", "pop", "clear", "sort", "reverse",
+                  "add", "discard", "setdefault", "popitem", "__setitem__", "__delitem__", "__iadd__"})
+_NS_CALLS = ("globals", "locals", "vars")
+_UNREADABLE_SOURCES = ("from_pyfile", "from_envvar", "from_prefixed_env", "from_json", "from_file")
+_SETTINGS_INJECTORS = ("split_settings.", "django_heroku.")
+_FLASK_CTORS = frozenset({"flask.Flask", "flask.app.Flask"})
+_ASGI_CTORS = {"fastapi.FastAPI": "fastapi", "fastapi.applications.FastAPI": "fastapi",
+               "starlette.applications.Starlette": "starlette"}
+_STARLETTE_POS = ("debug", "routes", "middleware", "exception_handlers", "on_startup", "on_shutdown", "lifespan")
+_ENV_CLASSES = frozenset({"environ.Env", "environ.environ.Env"})
+_ENV_TRUE = frozenset({"true", "on", "ok", "y", "yes", "1"})
+_DEC_TRUE = frozenset({"1", "true", "t", "yes", "y", "on"})
+_DEC_FALSE = frozenset({"0", "false", "f", "no", "n", "off"})
+_STR_METHODS = frozenset({"lower", "upper", "strip", "lstrip", "rstrip", "split", "rsplit", "startswith",
+                          "endswith", "replace", "join", "title", "removeprefix", "removesuffix"})
+_ENV_TOKENS = frozenset({"ENV", "ENVIRONMENT", "STAGE", "MODE", "PROFILE", "CONFIG", "CONFIGURATION"})
+_DEV_WORDS = frozenset({"dev", "develop", "development", "local", "test", "testing", "debug", "ci"})
+_PROD_WORDS = frozenset({"prod", "production", "live", "release"})
+_ARGV_DEV = frozenset({"test", "pytest", "runserver", "runserver_plus", "shell", "shell_plus"})
+_FLASK_PROPS = {"secret_key": "SECRET_KEY", "debug": "DEBUG", "testing": "TESTING"}
+_ARITH = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+          ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow,
+          ast.BitOr: operator.or_, ast.BitAnd: operator.and_, ast.BitXor: operator.xor,
+          ast.LShift: operator.lshift, ast.RShift: operator.rshift}
+_CMP = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le,
+        ast.Gt: operator.gt, ast.GtE: operator.ge}
+_CALC_ERRORS = (ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError,
+                KeyError, IndexError, AttributeError)
+_COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef) + _COMPS
+_SCOPE_TYPES = frozenset(_SCOPES)
+_MAX_DEPTH = 4
+_FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_CHECKED = (ast.Call, ast.Subscript, ast.Attribute, ast.AugAssign)
+
+
+# -- public values ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Value:
+    state: str  # "absent" | "const" | "env" | "unknown"
+    value: object = None
+    file: str = ""
+    line: int = 0
+    node: Optional[ast.AST] = field(default=None, compare=False, repr=False)
+    module: str = ""
+
+
+@dataclass(frozen=True)
+class EnvRef:
+    """What an `env` value reads: the variable, and whether it may be unset (`os.getenv("X")`)
+    rather than required (`os.environ["X"]`, `env("X")`)."""
+    name: str
+    optional: bool
+
+
+@dataclass(frozen=True)
+class _Ref:
+    """Marker base for the unknown values that stand for an object (app, class, function...)."""
+
+
+@dataclass(frozen=True)
+class _AppRef(_Ref):
+    key: tuple
+
+
+@dataclass(frozen=True)
+class _ObjRef(_Ref):
+    qualified: str
+
+
+@dataclass(frozen=True)
+class _ClassRef(_Ref):
+    module: str
+    name: str
+    node: ast.AST = field(compare=False, repr=False)
+
+
+@dataclass(frozen=True)
+class _InstRef(_Ref):
+    cls: _ClassRef
+
+
+@dataclass(frozen=True)
+class _FuncRef(_Ref):
+    module: str
+    name: str
+    node: ast.AST = field(compare=False, repr=False)
+
+
+@dataclass(frozen=True)
+class _ParamRef(_Ref):
+    name: str
+
+
+def truthy(v: Value) -> Optional[bool]:
+    """Python truthiness of a const value, else None. A string is truthy unless empty; the
+    django-environ/decouple boolean casts have already parsed their text into a real bool."""
+    return bool(v.value) if v.state == "const" else None
+
+
+def _same(a: Value, b: Value) -> bool:
+    return a.state == b.state and _eq(a.value, b.value)
+
+
+def _eq(x, y) -> bool:
+    if isinstance(x, (list, tuple)) and isinstance(y, (list, tuple)):
+        return type(x) is type(y) and len(x) == len(y) and all(_eq(p, q) for p, q in zip(x, y))
+    if isinstance(x, dict) and isinstance(y, dict):
+        return x.keys() == y.keys() and all(_eq(x[k], y[k]) for k in x)
+    try:
+        return type(x) is type(y) and bool(x == y)
+    except Exception:
+        return False
+
+
+def _unk(v: Value) -> Value:
+    return Value("unknown", None, v.file, v.line, v.node, v.module)
+
+
+def _agree(values: list) -> Optional[Value]:
+    first = values[0]
+    return first if all(_same(first, v) for v in values[1:]) else _unk(first)
+
+
+def _join_vals(dicts: list) -> dict:
+    out: dict = {}
+    for k in {k for d in dicts for k in d}:
+        vs = [d.get(k) for d in dicts]
+        present = [v for v in vs if v is not None]
+        out[k] = present[0] if len(present) == len(vs) and _agree(present) is present[0] else _unk(present[0])
+    return out
+
+
+# -- project context ----------------------------------------------------------------------------
+
+
+class _Mod:
+    def __init__(self, module, ctx=None):
+        self.ctx = ctx
+        self.name = module.name
+        self.module = module
+        self.file = module.pf.rel.replace("\\", "/")
+        self.tree = module.pf.tree
+        self.done = False
+        self.final: dict = {}
+        self.hist: dict = {}
+        self.incomplete = False
+        self.tainted: set = set()
+        self.dyn_fn = False
+        self.funcs: list = []
+        self.classes: list = []
+        self.parent: dict = {}  # id(scope node) -> enclosing scope node
+        self.node_scope: Optional[dict] = None  # id(node) -> scope it runs in
+
+    def guard(self, name: str, v: Value) -> Value:
+        if isinstance(v.value, _Ref):
+            return v
+        if self.dyn_fn or name in self.tainted or (
+                self.ctx is not None and id(v.value) in self.ctx.mutated and isinstance(v.value, (list, dict, set))):
+            return _unk(v)
+        return v
+
+    def val(self, name: str) -> Optional[Value]:
+        v = self.final.get(name)
+        return None if v is None else self.guard(name, v)
+
+    def exported(self) -> dict:
+        allv = self.final.get("__all__")
+        names = None
+        if allv is not None and allv.state == "const" and isinstance(allv.value, (list, tuple)) \
+                and all(isinstance(x, str) for x in allv.value):
+            names = set(allv.value)
+        return {k: self.guard(k, v) for k, v in self.final.items()
+                if (k in names if names is not None else not k.startswith("_"))}
+
+
+class _App:
+    def __init__(self, key: tuple, kind: str, mod: str, file: str, line: int):
+        self.key, self.kind, self.mod, self.file, self.line = key, kind, mod, file, line
+        self.name = ""
+        self.vals: dict = {}
+        self.complete = True
+        self.ext: set = set()
+        self.kwargs: dict = {}
+        self.mws: list = []
+
+    def snap(self) -> tuple:
+        return (dict(self.vals), self.complete, frozenset(self.ext), tuple(self.mws), dict(self.kwargs))
+
+    def restore(self, s: tuple) -> None:
+        self.vals, self.complete, self.ext, self.mws, self.kwargs = dict(s[0]), s[1], set(s[2]), list(s[3]), dict(s[4])
+
+
+def _join_snaps(snaps: list) -> tuple:
+    if len(snaps) == 1:
+        return snaps[0]
+    exts = [s[2] for s in snaps]
+    mws: list = []
+    seen: set = set()
+    for s in snaps:
+        for m in s[3]:
+            k = (m.qualified, m.file, m.line)
+            if k not in seen:
+                seen.add(k)
+                mws.append(m)
+    same_mws = all(tuple((m.qualified, m.file, m.line) for m in s[3]) == tuple(
+        (m.qualified, m.file, m.line) for m in snaps[0][3]) for s in snaps)
+    complete = all(s[1] for s in snaps) and all(e == exts[0] for e in exts) and same_mws
+    return (_join_vals([s[0] for s in snaps]), complete, frozenset.intersection(*exts), tuple(mws),
+            _join_vals([s[4] for s in snaps]))
+
+
+class _FuncInfo:
+    def __init__(self):
+        self.done = False
+        self.hist: dict = {}
+        self.returns: list = []
+        self.param_events = False
+
+
+class _Ctx:
+    def __init__(self, project: PyProject):
+        self.project = project
+        self.mods: dict = {}
+        self.apps: dict = {}
+        self.funcs: dict = {}
+        self.classes: dict = {}
+        self.kinds: dict = {}
+        self.qcache: dict = {}
+        self.mutated: set = set()  # ids of container values changed in place
+        self.unresolved: set = set()  # app kinds some unlinkable write might affect
+        self.sources: list = []  # (file, line, reader) of config readers that cannot be read
+        self._all_done = False
+
+    # -- modules --
+
+    def module(self, name: str) -> Optional[_Mod]:
+        m = self.project.module(name)
+        if m is None:
+            return None
+        mi = self.mods.get(m.name)
+        if mi is None:
+            mi = self.mods[m.name] = _Mod(m, self)
+            self._prescan(mi)
+            w = _Walk(self, mi, "module")
+            w.block(mi.tree.body)
+            mi.final, mi.hist, mi.incomplete, mi.done = w.vals, w.hist, mi.incomplete or w.incomplete, True
+        return mi
+
+    def _prescan(self, mi: _Mod) -> None:
+        """One pass per module: functions and classes, enclosing scopes, names that functions may
+        rebind or mutate, and dynamic namespace writes inside functions."""
+        probe = _Ev(self, mi, lambda n: None)
+        parent = mi.parent = {id(mi.tree): None}
+        stack = [(mi.tree, False, mi.tree)]
+        while stack:
+            n, inf, scope = stack.pop()
+            t = type(n)
+            if t is ast.Global:
+                mi.tainted.update(n.names)
+            elif t in _FUNCS:
+                mi.funcs.append(n)
+            elif t is ast.ClassDef:
+                mi.classes.append(n)
+            if inf and t in _CHECKED:
+                root = _mut_root(n)
+                if root:
+                    mi.tainted.add(root)
+                if t is not ast.AugAssign and probe.dyn(n, fn_level=True):
+                    mi.dyn_fn = mi.incomplete = True
+            if t in _SCOPE_TYPES:
+                parent[id(n)] = scope
+                if t is ast.ClassDef:
+                    outer = n.decorator_list + n.bases + [k.value for k in n.keywords]
+                    inner_kids, inner = n.body, inf
+                elif t is ast.Lambda:
+                    outer, inner_kids, inner = [n.args], [n.body], True
+                elif t in _FUNCS:
+                    outer = n.decorator_list + [n.args] + ([n.returns] if n.returns is not None else [])
+                    inner_kids, inner = n.body, True
+                else:
+                    outer, inner_kids, inner = [], list(ast.iter_child_nodes(n)), inf
+                for c in outer:
+                    stack.append((c, inf, scope))
+                for c in inner_kids:
+                    stack.append((c, inner, n))
+            else:
+                for c in ast.iter_child_nodes(n):
+                    stack.append((c, inf, scope))
+
+    def mod_static(self, mi: _Mod, name: str) -> Value:
+        hs = mi.hist.get(name) if mi.done else None
+        if not hs:
+            return Value("unknown", None, mi.file, 0, None, mi.name)
+        return mi.guard(name, _agree(hs))
+
+    # -- scopes --
+
+    def _scopes(self, mi: _Mod) -> None:
+        """id(node) -> the scope it runs in (built once, only when a node is read directly)."""
+        if mi.node_scope is not None:
+            return
+        node_scope: dict = {id(mi.tree): mi.tree}
+        stack = [(mi.tree, mi.tree)]
+        while stack:
+            n, sc = stack.pop()
+            is_scope = type(n) in _SCOPE_TYPES
+            for fname, val in ast.iter_fields(n):
+                kids = val if isinstance(val, list) else [val]
+                for k in kids:
+                    if not isinstance(k, ast.AST):
+                        continue
+                    inner = is_scope and (isinstance(n, _COMPS) or fname == "body")
+                    ksc = n if inner else sc
+                    node_scope[id(k)] = ksc
+                    stack.append((k, k if type(k) in _SCOPE_TYPES else ksc))
+        mi.node_scope = node_scope
+
+    def scope_of(self, mi: _Mod, node) -> ast.AST:
+        self._scopes(mi)
+        return mi.node_scope.get(id(node), mi.tree)
+
+    def static_value(self, mi: _Mod, scope: ast.AST, name: str) -> Value:
+        """`name` as seen from `scope`: every binding in the nearest scope that binds it must
+        agree, else unknown. Never absent."""
+        first = True
+        while scope is not None:
+            if isinstance(scope, _COMPS):
+                if any(isinstance(x, ast.Name) and x.id == name and isinstance(x.ctx, ast.Store)
+                       for g in scope.generators for x in ast.walk(g.target)):
+                    return Value("unknown", None, mi.file, 0, None, mi.name)
+            elif isinstance(scope, ast.Lambda):
+                a = scope.args
+                if name in {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs} | {
+                        p.arg for p in (a.vararg, a.kwarg) if p is not None}:
+                    return Value("unknown", None, mi.file, 0, None, mi.name)
+            elif isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                hs = self.func_info(_FuncRef(mi.name, scope.name, scope)).hist.get(name)
+                if hs:
+                    return _agree(hs)
+            elif isinstance(scope, ast.ClassDef):
+                if first:
+                    hs = self.class_info(mi.name, scope).hist.get(name)
+                    if hs:
+                        return _agree(hs)
+            else:
+                return self.mod_static(mi, name)
+            scope = mi.parent.get(id(scope))
+            first = False
+        return Value("unknown", None, mi.file, 0, None, mi.name)
+
+    # -- functions and classes --
+
+    def _outer_for(self, mi: _Mod, node: ast.AST) -> Callable:
+        parent = mi.parent.get(id(node))
+        return lambda name: self.static_value(mi, parent, name)
+
+    def func_info(self, fref: _FuncRef) -> _FuncInfo:
+        node = fref.node
+        info = self.funcs.get(id(node))
+        if info is not None:
+            return info
+        info = self.funcs[id(node)] = _FuncInfo()
+        mi = self.module(fref.module)
+        if mi is None:
+            info.done = True
+            return info
+        w = _Walk(self, mi, "function", standalone=True)
+        w.outer = self._outer_for(mi, node)
+        owner = mi.parent.get(id(node))
+        if isinstance(owner, ast.ClassDef):
+            k = self.class_kind(mi.name, owner)
+            w.cls_group = None if k is None else "flask" if k == "flask" else "asgi"
+        w.bind_params(node, None, None)
+        w.block(node.body)
+        info.hist, info.returns, info.param_events, info.done = w.hist, w.returns, w.param_events, True
+        return info
+
+    def inline(self, fref: _FuncRef, call: ast.Call, caller: "_Walk") -> Optional["_Walk"]:
+        node = fref.node
+        if caller.depth >= _MAX_DEPTH or id(node) in caller.stack:
+            return None
+        mi = self.module(fref.module)
+        if mi is None:
+            return None
+        w = _Walk(self, mi, "function", inline=True)
+        w.depth, w.stack = caller.depth + 1, caller.stack | {id(node)}
+        w.outer = caller.mod_lookup if caller.mi is mi else (lambda n: self.mod_static(mi, n))
+        w.bind_params(node, call, caller)
+        w.block(node.body)
+        return w
+
+    def class_info(self, module: str, node: ast.ClassDef, outer: Optional[Callable] = None) -> "_ClassInfo":
+        hit = self.classes.get(id(node))
+        if hit is not None and hit.done:
+            return hit
+        info = _ClassInfo()
+        mi = self.module(module)
+        if mi is None:
+            info.complete, info.done = False, True
+            return info
+        w = _Walk(self, mi, "class")
+        w.outer = outer or (lambda n: self.mod_static(mi, n))
+        w.block(node.body)
+        info.hist = w.hist
+        own = {k: v for k, v in w.vals.items() if k.isupper()}
+        merged: dict = {}
+        for b in reversed(node.bases):
+            d = _dotted(b)
+            sym = self.project.resolve(module, d) if d else None
+            if sym is not None and sym.kind == "class" and sym.node is not node:
+                sub = self.class_info(sym.module, sym.node)
+                merged.update(sub.attrs)
+                info.complete = info.complete and sub.complete
+            elif d and self.project.qualify(module, d) in ("object", "builtins.object"):
+                continue
+            else:
+                info.complete = False
+        merged.update(own)
+        if any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name in ("__init__", "__getattr__")
+               for s in node.body):
+            info.complete = False
+        info.attrs, info.done = merged, mi.done
+        if w.incomplete:
+            info.complete = False
+        if mi.done:
+            self.classes[id(node)] = info
+        return info
+
+    def app_kind(self, q: str) -> Optional[str]:
+        if q in _FLASK_CTORS:
+            return "flask"
+        return _ASGI_CTORS.get(q)
+
+    def class_kind(self, module: str, node: ast.ClassDef, seen: Optional[set] = None) -> Optional[str]:
+        hit = self.kinds.get(id(node), 0)
+        if hit != 0:
+            return hit
+        seen = seen if seen is not None else set()
+        if id(node) in seen:
+            return None
+        seen.add(id(node))
+        kind = None
+        for b in node.bases:
+            d = _dotted(b)
+            if not d:
+                continue
+            kind = self.app_kind(self.project.qualify(module, d))
+            if kind is None:
+                sym = self.project.resolve(module, d)
+                if sym is not None and sym.kind == "class" and isinstance(sym.node, ast.ClassDef):
+                    kind = self.class_kind(sym.module, sym.node, seen)
+            if kind:
+                break
+        self.kinds[id(node)] = kind
+        return kind
+
+    # -- apps --
+
+    def new_app(self, kind: str, call: ast.Call, mi: _Mod) -> _App:
+        key = (mi.name, call.lineno, call.col_offset)
+        app = self.apps.get(key)
+        if app is None:
+            app = self.apps[key] = _App(key, kind, mi.name, mi.file, call.lineno)
+        return app
+
+    def snap(self) -> dict:
+        return {k: a.snap() for k, a in self.apps.items()}
+
+    def restore(self, snaps: dict) -> None:
+        for k, s in snaps.items():
+            self.apps[k].restore(s)
+
+    def join_snaps(self, outs: list) -> dict:
+        res: dict = {}
+        for k in {k for o in outs for k in o}:
+            res[k] = _join_snaps([o[k] for o in outs if k in o])
+        return res
+
+    def ensure_all(self) -> None:
+        if self._all_done:
+            return
+        self._all_done = True
+        project = self.project
+        if not any(t in m.pf.text for m in project.modules.values() for t in ("Flask", "FastAPI", "Starlette")):
+            return
+        mods = [self.module(m.name) for m in app_modules(project)]
+        for mi in [m for m in mods if m is not None]:
+            for fn in mi.funcs:
+                self.func_info(_FuncRef(mi.name, fn.name, fn))
+            for cn in mi.classes:
+                self.class_info(mi.name, cn)
+
+
+class _ClassInfo:
+    def __init__(self):
+        self.done = False
+        self.hist: dict = {}
+        self.attrs: dict = {}
+        self.complete = True
+
+
+def _ctx(project: PyProject) -> _Ctx:
+    c = project.__dict__.get(_KEY)
+    if c is None:
+        c = project.__dict__[_KEY] = _Ctx(project)
+    return c
+
+
+# -- small ast helpers --------------------------------------------------------------------------
+
+
+def _root_name(n: ast.AST) -> str:
+    while isinstance(n, (ast.Subscript, ast.Attribute)):
+        n = n.value
+    return n.id if isinstance(n, ast.Name) else ""
+
+
+def _mut_root(n: ast.AST) -> str:
+    """Name whose value `n` may change in place (mutator call, item/attribute store, augmented store)."""
+    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUT:
+        return _root_name(n.func.value)
+    if isinstance(n, (ast.Subscript, ast.Attribute)) and isinstance(n.ctx, (ast.Store, ast.Del)):
+        return _root_name(n.value)
+    if isinstance(n, ast.AugAssign):
+        return _root_name(n.target)
+    return ""
+
+
+def _is_ns_call(n: ast.AST, names=_NS_CALLS) -> bool:
+    return isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in names
+
+
+def _tokens(name: str) -> set:
+    return {t.upper() for t in re.split(r"[^A-Za-z0-9]+|(?<=[a-z])(?=[A-Z])", name) if t}
+
+
+def _str_const(n) -> Optional[str]:
+    return n.value if isinstance(n, ast.Constant) and isinstance(n.value, str) else None
+
+
+# -- expression evaluation ----------------------------------------------------------------------
+
+
+class _Ev:
+    def __init__(self, ctx: _Ctx, mi: _Mod, lookup: Callable):
+        self.ctx, self.mi, self.project = ctx, mi, ctx.project
+        self.modname, self.file = mi.name, mi.file
+        self.lookup = lookup
+        self.unset = True  # an optional env read counts as unset (what ships) in total operations
+        self.shadow: set = set()
+
+    # value builders
+    def mk(self, state: str, value, node) -> Value:
+        return Value(state, value, self.file, getattr(node, "lineno", 0) or 0, node, self.modname)
+
+    def const(self, v, node) -> Value:
+        return self.mk("const", v, node)
+
+    def unk(self, node, payload=None) -> Value:
+        return self.mk("unknown", payload, node)
+
+    def envv(self, name: str, optional: bool, node) -> Value:
+        return self.mk("env", EnvRef(name, optional), node)
+
+    def qual(self, expr: ast.AST) -> str:
+        d = _dotted(expr)
+        if not d or d.split(".", 1)[0] in self.shadow:
+            return ""
+        c = self.ctx.qcache
+        q = c.get((self.modname, d))
+        if q is None:
+            q = c[(self.modname, d)] = self.project.qualify(self.modname, d)
+        return q
+
+    def ev(self, n: ast.AST) -> Value:
+        f = getattr(self, "_ev_" + type(n).__name__, None)
+        if f is None:
+            return self.unk(n)
+        try:
+            return f(n)
+        except _CALC_ERRORS:
+            return self.unk(n)
+
+    # -- dynamic namespace writes --
+
+    def dyn(self, n: ast.AST, fn_level: bool = False) -> str:
+        names = ("globals",) if fn_level else _NS_CALLS
+        if isinstance(n, ast.Call):
+            f = n.func
+            if isinstance(f, ast.Name) and f.id in ("exec", "execfile"):
+                return "exec"
+            if not fn_level and isinstance(f, ast.Name) and f.id == "setattr" and not (
+                    n.args and isinstance(n.args[0], ast.Name) and n.args[0].id in ("self", "cls")):
+                return "setattr"
+            if isinstance(f, ast.Attribute) and f.attr in _MUT:
+                if _is_ns_call(f.value, names) or (isinstance(f.value, ast.Attribute) and f.value.attr == "__dict__"):
+                    return "namespace update"
+            if not fn_level:
+                for a in list(n.args) + [k.value for k in n.keywords]:
+                    if _is_ns_call(a.value if isinstance(a, ast.Starred) else a, names):
+                        return "namespace passed to a call"
+                if self.qual(f).startswith(_SETTINGS_INJECTORS):
+                    return "settings generator"
+        elif isinstance(n, (ast.Subscript, ast.Attribute)) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            if isinstance(n, ast.Subscript) and _is_ns_call(n.value, names):
+                return "namespace store"
+            if isinstance(n.value, ast.Attribute) and n.value.attr == "__dict__":
+                return "namespace store"
+            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Subscript) \
+                    and self.qual(n.value.value) == "sys.modules":
+                return "module attribute store"
+        return ""
+
+    # -- literals and names --
+
+    def _ev_Constant(self, n):
+        return self.const(n.value, n)
+
+    def _ev_Name(self, n):
+        v = self.lookup(n.id)
+        return v if v is not None else self.unk(n)
+
+    def _module_attr(self, n: ast.Attribute) -> Optional[Value]:
+        d = _dotted(n)
+        if not d:
+            return None
+        first, _, rest = d.partition(".")
+        target = None if first in self.shadow else self.project.binding(self.modname, first)
+        if target is None or not rest:
+            return None
+        parts = rest.split(".")
+        full = target + ("." + ".".join(parts[:-1]) if len(parts) > 1 else "")
+        m = self.project.module_for_import(self.modname, full)
+        if m is None:
+            return None
+        mi = self.ctx.module(m.name)
+        v = mi.val(parts[-1]) if mi is not None and mi.done else None
+        return v if v is not None else self.unk(n)
+
+    def _ev_Attribute(self, n):
+        v = self._module_attr(n)
+        if v is not None:
+            return v
+        key = _FLASK_PROPS.get(n.attr)
+        if key:
+            p = self.ev(n.value).value
+            if isinstance(p, _AppRef):
+                app = self.ctx.apps[p.key]
+                if app.kind == "flask":
+                    return app.vals.get(key) or self.unk(n)
+        return self.unk(n)
+
+    def _seq(self, elts, node, ctor):
+        out, ok = [], True
+        for e in elts:
+            if isinstance(e, ast.Starred):
+                v = self.ev(e.value)
+                if v.state == "const" and isinstance(v.value, (list, tuple, set, frozenset, str)):
+                    out.extend(v.value)
+                else:
+                    ok = False
+                continue
+            v = self.ev(e)
+            if v.state == "const":
+                out.append(v.value)
+            else:
+                ok = False
+        if ctor is set:
+            try:
+                out = set(out)
+            except TypeError:
+                return self.unk(node, None)
+        else:
+            out = ctor(out)
+        return self.mk("const" if ok else "unknown", out, node)
+
+    def _ev_List(self, n):
+        return self._seq(n.elts, n, list)
+
+    def _ev_Tuple(self, n):
+        return self._seq(n.elts, n, tuple)
+
+    def _ev_Set(self, n):
+        return self._seq(n.elts, n, set)
+
+    def _ev_Dict(self, n):
+        out, ok = {}, True
+        for k, vn in zip(n.keys, n.values):
+            if k is None:
+                v = self.ev(vn)
+                if v.state == "const" and isinstance(v.value, dict):
+                    out.update(v.value)
+                else:
+                    ok = False
+                continue
+            kv, vv = self.ev(k), self.ev(vn)
+            if kv.state == "const" and vv.state == "const":
+                try:
+                    out[kv.value] = vv.value
+                except TypeError:
+                    ok = False
+            else:
+                ok = False
+        return self.mk("const" if ok else "unknown", out, n)
+
+    def _ev_JoinedStr(self, n):
+        parts = []
+        for p in n.values:
+            if isinstance(p, ast.Constant):
+                parts.append(str(p.value))
+                continue
+            v = self.ev(p.value)
+            if v.state != "const" or p.format_spec is not None:
+                return self.unk(n)
+            parts.append(repr(v.value) if p.conversion == 114 else str(v.value))
+        return self.const("".join(parts), n)
+
+    def _ev_Subscript(self, n):
+        q = self.qual(n.value)
+        if q in ("os.environ", "environ"):
+            k = _str_const(n.slice)
+            return self.envv(k or "?", False, n)
+        base = n.value
+        if isinstance(base, ast.Attribute) and base.attr == "config":
+            p = self.ev(base.value).value
+            k = _str_const(n.slice)
+            if isinstance(p, _AppRef) and k is not None:
+                return self.ctx.apps[p.key].vals.get(k) or self.unk(n)
+            return self.unk(n)
+        b = self.ev(base)
+        i = self.ev_slice(n.slice)
+        if b.state == "const" and i.state == "const":
+            return self.const(b.value[i.value], n)
+        return self.unk(n)
+
+    def ev_slice(self, s) -> Value:
+        if isinstance(s, ast.Slice):
+            parts = [self.ev(x) if x is not None else None for x in (s.lower, s.upper, s.step)]
+            if all(p is None or p.state == "const" for p in parts):
+                return self.const(slice(*[None if p is None else p.value for p in parts]), s)
+            return self.unk(s)
+        return self.ev(s)
+
+    # -- operators --
+
+    def _unset(self, v: Value) -> Value:
+        if self.unset and v.state == "env" and v.value.optional:
+            return Value("const", None, v.file, v.line, v.node, v.module)
+        return v
+
+    def _combine(self, node, vals: list, fn, total=()) -> Value:
+        """Apply `fn` to const operands. An env operand makes the result env when it is the only
+        non-const one (the result then depends on that variable alone). An operation that is
+        total over None (`total[i]`) treats an optional env operand as unset."""
+        ops, envs = [], []
+        if sum(1 for v in vals if v.state == "env") > 1:
+            return self.unk(node)  # depends on more than one variable
+        for i, v in enumerate(vals):
+            if i < len(total) and total[i]:
+                v = self._unset(v)
+            if v.state == "const":
+                ops.append(v.value)
+            elif v.state == "env":
+                envs.append(v)
+                ops.append(None)
+            else:
+                return self.unk(node)
+        if envs:
+            return self.envv(envs[0].value.name, False, node) if len(envs) == 1 else self.unk(node)
+        return self.const(fn(*ops), node)
+
+    def _arith(self, node, op, a: Value, b: Value) -> Value:
+        fn = _ARITH.get(type(op))
+        if fn is None:
+            return self.unk(node)
+
+        def run(x, y):
+            if isinstance(op, ast.Mult):
+                for s, k in ((x, y), (y, x)):
+                    if isinstance(s, (str, list, tuple)) and isinstance(k, int) and not isinstance(k, bool) \
+                            and len(s) * max(k, 0) > 10000:
+                        raise OverflowError
+            if isinstance(op, ast.Pow) and (not isinstance(y, (int, float)) or abs(y) > 64 or (
+                    isinstance(x, (int, float)) and abs(x) > 10 ** 6)):
+                raise OverflowError
+            if isinstance(op, ast.LShift) and (not isinstance(y, int) or y > 64):
+                raise OverflowError
+            if isinstance(op, ast.Mod) and isinstance(x, (str, bytes)):
+                raise TypeError
+            return fn(x, y)
+
+        return self._combine(node, [a, b], run)
+
+    def _ev_BinOp(self, n):
+        return self._arith(n, n.op, self.ev(n.left), self.ev(n.right))
+
+    def _not(self, v: Value, node) -> Value:
+        return self._combine(node, [v], operator.not_, (True,))
+
+    def _ev_UnaryOp(self, n):
+        v = self.ev(n.operand)
+        if isinstance(n.op, ast.Not):
+            return self._not(v, n)
+        fn = {ast.USub: operator.neg, ast.UAdd: operator.pos, ast.Invert: operator.invert}.get(type(n.op))
+        return self._combine(n, [v], fn) if fn else self.unk(n)
+
+    def _ev_BoolOp(self, n):
+        is_or = isinstance(n.op, ast.Or)
+        for i, e in enumerate(n.values):
+            v = self.ev(e)
+            if i == len(n.values) - 1:
+                return v
+            u = self._unset(v)
+            if u.state == "const":
+                if bool(u.value) == is_or:
+                    return v if v.state == "const" else u
+                continue
+            if u.state == "env":
+                rest = [self.ev(x) for x in n.values[i + 1:]]
+                return self.envv(u.value.name, False, n) if all(r.state == "const" for r in rest) else self.unk(n)
+            return self.unk(n)
+        return self.unk(n)
+
+    def _ev_Compare(self, n):
+        if len(n.ops) != 1:
+            return self.unk(n)
+        op, a, b = n.ops[0], self.ev(n.left), self.ev(n.comparators[0])
+        t = type(op)
+        if t in _CMP:
+            return self._combine(n, [a, b], _CMP[t], (True, True))
+        if t in (ast.In, ast.NotIn):
+            neg = t is ast.NotIn
+            return self._combine(n, [a, b], lambda x, y: (x not in y) if neg else (x in y), (True, False))
+        if t in (ast.Is, ast.IsNot):
+            c = n.comparators[0]
+            if not (isinstance(c, ast.Constant) and (c.value is None or isinstance(c.value, bool))):
+                return self.unk(n)
+            return self._combine(n, [a, b], (lambda x, y: x is not y) if t is ast.IsNot else (lambda x, y: x is y),
+                                 (True, True))
+        return self.unk(n)
+
+    def truth(self, v: Value) -> Optional[bool]:
+        u = self._unset(v)
+        return bool(u.value) if u.state == "const" else None
+
+    def _ev_IfExp(self, n):
+        t = self.truth(self.ev(n.test))
+        if t is None:
+            return self.unk(n)
+        return self.ev(n.body if t else n.orelse)
+
+    # -- calls --
+
+    def _ev_Call(self, n):
+        f = n.func
+        q = self.qual(f)
+        if q in ("os.environ.get", "os.getenv", "environ.get"):
+            return self._env_get(n)
+        if q == "decouple.config":
+            return self._decouple(n)
+        if (isinstance(f, ast.Attribute) and f.attr in _ENV_METHODS) or isinstance(f, ast.Name):
+            r = self._environ_obj(n)
+            if r is not None:
+                return r
+        if isinstance(f, ast.Name) and q == f.id and f.id in _BUILTINS and f.id not in self.shadow:
+            return self._builtin(n, f.id)
+        if q in ("datetime.timedelta", "datetime.datetime.timedelta"):
+            return self._timedelta(n)
+        if isinstance(f, ast.Attribute):
+            r = self._method(n, f)
+            if r is not None:
+                return r
+        p = self.ev(f).value if isinstance(f, (ast.Name, ast.Attribute)) else None
+        if isinstance(p, _FuncRef):
+            return self._func_result(n, p)
+        if isinstance(p, _ClassRef):
+            kind = self.ctx.class_kind(p.module, p.node)
+            if kind:
+                return self.unk(n, self._new_app(kind, n))
+            return self.unk(n, _InstRef(p))
+        kind = self.ctx.app_kind(q) if q else None
+        if kind:
+            return self.unk(n, self._new_app(kind, n))
+        return self.unk(n, _ObjRef(q) if q else None)
+
+    def _new_app(self, kind: str, n: ast.Call):  # overridden by the walker
+        return None
+
+    def _func_result(self, n, fref: _FuncRef) -> Value:
+        return self.unk(n)
+
+    def _env_get(self, n):
+        name = self.ev(n.args[0]) if n.args else self.unk(n)
+        nm = name.value if name.state == "const" and isinstance(name.value, str) else "?"
+        dflt = n.args[1] if len(n.args) > 1 else next((k.value for k in n.keywords if k.arg == "default"), None)
+        if dflt is None or (isinstance(dflt, ast.Constant) and dflt.value is None):
+            return self.envv(nm, True, n)
+        d = self.ev(dflt)
+        return self.const(d.value, n) if d.state == "const" else self.unk(n)
+
+    @staticmethod
+    def _kw(n: ast.Call, name: str, pos: Optional[int] = None):
+        for k in n.keywords:
+            if k.arg == name:
+                return k.value
+        if pos is not None and len(n.args) > pos and not any(isinstance(a, ast.Starred) for a in n.args[:pos + 1]):
+            return n.args[pos]
+        return None
+
+    def _parse_default(self, kind: str, v):
+        if kind == "bool":
+            return v.lower() in _ENV_TRUE if isinstance(v, str) else bool(v)
+        if kind == "int":
+            return int(v)
+        if kind == "float":
+            return float(v)
+        if kind == "list":
+            return [x.strip() for x in v.split(",")] if isinstance(v, str) else list(v)
+        return v
+
+    def _environ_obj(self, n):
+        f = n.func
+        recv = None
+        if isinstance(f, ast.Attribute):
+            p = self.ev(f.value).value
+            if isinstance(p, _ObjRef) and p.qualified in _ENV_CLASSES:
+                recv = f.attr
+        elif isinstance(f, ast.Name):
+            v = self.lookup(f.id)
+            p = v.value if v is not None else None
+            if isinstance(p, _ObjRef) and p.qualified in _ENV_CLASSES:
+                recv = "__call__"
+        if recv is None:
+            return None
+        known = ("__call__", "bool", "int", "float", "str", "list", "tuple", "json", "dict", "get_value")
+        if recv not in known:
+            return self.unk(n)
+        var = self._kw(n, "var", 0)
+        nm = _str_const(var) or "?"
+        dpos = None if recv in ("__call__", "list", "get_value", "dict", "tuple") else 1
+        dflt = self._kw(n, "default", dpos)
+        if dflt is None:
+            return self.envv(nm, False, n)
+        d = self.ev(dflt)
+        if d.state != "const":
+            return self.unk(n)
+        pd = self._kw(n, "parse_default")
+        if isinstance(pd, ast.Constant) and pd.value is True and recv in ("bool", "int", "float", "list"):
+            return self.const(self._parse_default(recv, d.value), n)
+        return self.const(d.value, n)  # django-environ returns an unparsed default as given
+
+    def _decouple(self, n):
+        nm = _str_const(self._kw(n, "option", 0)) or "?"
+        dflt = self._kw(n, "default", 1)
+        if dflt is None:
+            return self.envv(nm, False, n)
+        d = self.ev(dflt)
+        if d.state != "const":
+            return self.unk(n)
+        cast = self._kw(n, "cast", 2)
+        if cast is None:
+            return self.const(d.value, n)
+        cq = self.qual(cast.func if isinstance(cast, ast.Call) else cast)
+        v = d.value
+        if cq == "bool" and not isinstance(cast, ast.Call):
+            s = str(v).lower()
+            return self.const(True, n) if s in _DEC_TRUE else self.const(False, n) if s in _DEC_FALSE else self.unk(n)
+        if cq in ("int", "float", "str") and not isinstance(cast, ast.Call):
+            return self.const({"int": int, "float": float, "str": str}[cq](v), n)
+        if cq == "decouple.Csv" and isinstance(cast, ast.Call) and not cast.args and not cast.keywords \
+                and isinstance(v, str):
+            return self.const([x.strip(" ") for x in v.split(",")], n)
+        return self.unk(n)
+
+    def _builtin(self, n, name):
+        if any(isinstance(a, ast.Starred) for a in n.args):
+            return self.unk(n)
+        if name == "dict":
+            if n.keywords:
+                if n.args:
+                    return self.unk(n)
+                kv = [(k.arg, self.ev(k.value)) for k in n.keywords]
+                ok = all(k is not None and v.state == "const" for k, v in kv)
+                return self.mk("const" if ok else "unknown",
+                               {k: v.value for k, v in kv if k and v.state == "const"}, n)
+            args = [self.ev(a) for a in n.args]
+            return self.const({}, n) if not args else self._combine(n, args, dict) if len(args) == 1 else self.unk(n)
+        if n.keywords:
+            return self.unk(n)
+        ctor = {"bool": bool, "int": int, "float": float, "str": str, "list": list, "tuple": tuple, "set": set,
+                "frozenset": frozenset, "len": len}[name]
+        if not n.args:
+            return self.unk(n) if name == "len" else self.const(ctor(), n)
+        if len(n.args) != 1 and not (name == "int" and len(n.args) == 2):
+            return self.unk(n)
+        return self._combine(n, [self.ev(a) for a in n.args], ctor, (name == "bool",))
+
+    def _timedelta(self, n):
+        if any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords):
+            return self.unk(n)
+        pos = [self.ev(a) for a in n.args]
+        kws = {k.arg: self.ev(k.value) for k in n.keywords}
+        if any(v.state != "const" or isinstance(v.value, bool) or not isinstance(v.value, (int, float))
+               for v in list(pos) + list(kws.values())):
+            return self.unk(n)
+        td = datetime.timedelta(*[v.value for v in pos], **{k: v.value for k, v in kws.items()})
+        s = td.total_seconds()
+        return self.const(int(s) if s == int(s) else s, n)
+
+    def _method(self, n, f: ast.Attribute):
+        name = f.attr
+        if name == "total_seconds" and not n.args:
+            b = self.ev(f.value)
+            return b if b.state == "const" and isinstance(b.value, (int, float)) else None
+        if name == "get" and not isinstance(f.value, ast.Attribute):
+            b = self.ev(f.value)
+            if b.state == "const" and isinstance(b.value, dict) and 1 <= len(n.args) <= 2 and not n.keywords:
+                a = [self.ev(x) for x in n.args]
+                if all(x.state == "const" for x in a):
+                    return self.const(b.value.get(*[x.value for x in a]), n)
+            return None
+        if name not in _STR_METHODS or n.keywords or any(isinstance(a, ast.Starred) for a in n.args):
+            return None
+        b = self.ev(f.value)
+        if b.state == "const" and not isinstance(b.value, str):
+            return None
+        if b.state not in ("const", "env"):
+            return None
+        args = [self.ev(a) for a in n.args]
+        if b.state == "const" and name == "join":
+            return self._combine(n, [b] + args, lambda s, it: s.join(it))
+        return self._combine(n, [b] + args, lambda s, *a: getattr(s, name)(*a))
+
+
+_ENV_METHODS = frozenset({"bool", "int", "float", "str", "list", "tuple", "json", "dict", "get_value"})
+_BUILTINS = frozenset({"bool", "int", "float", "str", "list", "tuple", "set", "frozenset", "len", "dict"})
+
+
+# -- the walker: runs one scope statement by statement --------------------------------------------
+
+_CFG_METHODS = frozenset({"update", "from_mapping", "setdefault", "from_object", "pop", "clear", "popitem",
+                          "__setitem__", "__delitem__"}) | frozenset(_UNREADABLE_SOURCES)
+_BENIGN_CALLS = frozenset({"print", "isinstance", "len", "id", "repr", "type", "str", "hasattr", "getattr",
+                           "bool", "list", "tuple", "dict", "set", "sorted", "iter", "next"})
+
+
+class _Walk(_Ev):
+    def __init__(self, ctx: _Ctx, mi: _Mod, kind: str, standalone: bool = False, inline: bool = False):
+        super().__init__(ctx, mi, self._look)
+        self.kind = kind  # "module" | "function" | "class"
+        self.standalone, self.inline = standalone, inline
+        self.vals: dict = {}
+        self.hist: dict = {}
+        self.returns: list = []
+        self.outer: Optional[Callable] = None
+        self.incomplete = False
+        self.param_events = False
+        self.local_apps: set = set()
+        self.cls_group: Optional[str] = None  # "flask" / "asgi" when this is a method of an app subclass
+        self.cond = 0  # > 0 inside a branch, loop or try that may not run
+        self.depth = 0
+        self.stack: frozenset = frozenset()
+
+    # -- state --
+
+    def _look(self, name: str) -> Optional[Value]:
+        v = self.vals.get(name)
+        if v is not None:
+            return v
+        return self.outer(name) if self.outer is not None else None
+
+    def mod_lookup(self, name: str) -> Value:
+        if self.kind == "module":
+            return self.vals.get(name) or Value("unknown", None, self.file, 0, None, self.modname)
+        return self.ctx.mod_static(self.mi, name)
+
+    def set(self, name: str, v: Value) -> None:
+        self.vals[name] = v
+        self.hist.setdefault(name, []).append(v)
+
+    def stamp(self, v: Value, vnode, st) -> Value:
+        return replace(v, file=self.file, line=getattr(st, "lineno", 0) or 0, node=vnode, module=self.modname)
+
+    def bind(self, name: str, v: Value, vnode, st) -> None:
+        v = self.stamp(v, vnode, st)
+        self.shadow.add(name)
+        self.set(name, v)
+        if isinstance(v.value, _AppRef):
+            app = self.ctx.apps[v.value.key]
+            if not app.name:
+                app.name = name
+
+    def unknown_name(self, name: str, node) -> None:
+        if name in self.vals or name.isupper():
+            self.set(name, self.unk(node))
+
+    def havoc(self, node) -> None:
+        for k in list(self.vals):
+            self.set(k, self.unk(node))
+        if self.kind == "module":
+            self.incomplete = True
+
+    def bind_params(self, node, call, caller) -> None:
+        a = node.args
+        pos = a.posonlyargs + a.args
+        given: dict = {}
+        if call is not None:
+            for i, arg in enumerate(call.args):
+                if isinstance(arg, ast.Starred):
+                    break
+                if i < len(pos):
+                    given[pos[i].arg] = caller.ev(arg)
+            for kw in call.keywords:
+                if kw.arg is not None:
+                    given[kw.arg] = caller.ev(kw.value)
+        defaults = {p.arg: d for p, d in zip(reversed(pos), reversed(a.defaults))}
+        defaults.update({p.arg: d for p, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
+        for p in pos + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x is not None]:
+            self.shadow.add(p.arg)
+            if p.arg in given:
+                v = given[p.arg]
+            elif call is not None and p.arg in defaults:
+                v = self.ev(defaults[p.arg])
+            else:
+                v = self.unk(p, _ParamRef(p.arg))
+            self.set(p.arg, v)
+
+    # -- branching --
+
+    def alts(self, runs: list) -> None:
+        pre, apps0 = dict(self.vals), self.ctx.snap()
+        outs = []
+        self.cond += 1
+        for run in runs:
+            self.vals = dict(pre)
+            self.ctx.restore(apps0)
+            run()
+            outs.append((self.vals, self.ctx.snap()))
+        self.cond -= 1
+        self.vals = _join_vals([o[0] for o in outs])
+        self.ctx.restore(self.ctx.join_snaps([o[1] for o in outs]))
+
+    def block(self, stmts: list) -> None:
+        for s in stmts:
+            h = _HANDLERS.get(type(s))
+            if h is not None:
+                h(self, s)
+
+    # -- production-only conditions --
+
+    def _key_of(self, n) -> str:
+        if isinstance(n, ast.Name):
+            return n.id
+        if isinstance(n, ast.Attribute):
+            return n.attr
+        if isinstance(n, ast.Subscript):
+            return _str_const(n.slice) or ""
+        if isinstance(n, ast.Call) and n.args and isinstance(n.func, (ast.Attribute, ast.Name)):
+            name = n.func.attr if isinstance(n.func, ast.Attribute) else n.func.id
+            if name in ("get", "getenv"):
+                return _str_const(n.args[0]) or ""
+        return ""
+
+    def prod_value(self, n) -> Optional[bool]:
+        """What `n` evaluates to in production, when that is known from its shape alone."""
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+            r = self.prod_value(n.operand)
+            return None if r is None else not r
+        if isinstance(n, ast.BoolOp):
+            rs = [self.prod_value(x) for x in n.values]
+            hit = isinstance(n.op, ast.Or)
+            if any(r is hit for r in rs):
+                return hit
+            return (not hit) if all(r is (not hit) for r in rs) else None
+        if self._key_of(n).upper() in ("DEBUG", "TESTING"):
+            return False
+        if isinstance(n, ast.Compare) and len(n.ops) == 1:
+            return self._cmp_prod(n.ops[0], n.left, n.comparators[0])
+        return None
+
+    def _cmp_prod(self, op, a, b) -> Optional[bool]:
+        neg = isinstance(op, (ast.NotEq, ast.IsNot, ast.NotIn))
+        if not isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot, ast.In, ast.NotIn)):
+            return None
+        if isinstance(op, (ast.In, ast.NotIn)) and self.qual(b) in ("sys.argv", "sys.modules"):
+            s = _str_const(a)
+            if s is None or s not in _ARGV_DEV:
+                return None
+            return neg
+        if isinstance(a, ast.Name) and a.id == "__name__" and _str_const(b) == "__main__":
+            return neg
+        for x, y in ((a, b), (b, a)):
+            key = self._key_of(x)
+            if not key or not (_tokens(key) & _ENV_TOKENS):
+                continue
+            words = [_str_const(y)] if _str_const(y) is not None else (
+                [_str_const(e) for e in y.elts] if isinstance(y, (ast.Tuple, ast.List, ast.Set)) else [None])
+            if any(w is None for w in words):
+                continue
+            words = [w.lower() for w in words]
+            if all(w in _DEV_WORDS for w in words):
+                return neg
+            if all(w in _PROD_WORDS for w in words):
+                return not neg
+        return None
+
+    def _cond(self, test) -> Optional[bool]:
+        """Truth of a branch condition for control flow: an environment read is not assumed to
+        be unset here (the value operators do that), so only real constants decide."""
+        self.unset = False
+        try:
+            return self.truth(self.ev(test))
+        finally:
+            self.unset = True
+
+    # -- effects of calls and walrus/dynamic writes in expressions --
+
+    def effects(self, roots: list) -> None:
+        calls = []
+        fn = self.kind != "module"
+        for r in roots:
+            for n in ast.walk(r):
+                t = type(n)
+                if t is ast.Call:
+                    calls.append(n)
+                elif t is ast.NamedExpr:
+                    if isinstance(n.target, ast.Name):
+                        self.unknown_name(n.target.id, n)
+                    continue
+                elif t is not ast.Subscript and t is not ast.Attribute:
+                    continue
+                if self.dyn(n, fn_level=fn):
+                    self.havoc(n)
+        if len(calls) > 1:
+            calls.sort(key=lambda c: (c.end_lineno or 0, c.end_col_offset or 0))
+        for c in calls:
+            self._call_effect(c)
+
+    def mutated(self, root: str, node) -> None:
+        if not root:
+            return
+        cur = self.vals.get(root)
+        if cur is not None and isinstance(cur.value, _Ref):
+            return
+        if cur is not None and isinstance(cur.value, (list, dict, set)):
+            # every name that holds the same object (`B = A`, an imported copy) changes with it
+            self.ctx.mutated.add(id(cur.value))
+            for k, v in list(self.vals.items()):
+                if v.value is cur.value:
+                    self.set(k, self.unk(node))
+            return
+        self.unknown_name(root, node)
+
+    def _constructs_app(self, c: ast.Call) -> None:
+        """An app constructor anywhere in an expression (`Mount("/x", app=FastAPI())`, a bare call,
+        an argument) is an app even when its value is never assigned."""
+        f = c.func
+        if not isinstance(f, (ast.Name, ast.Attribute)):
+            return
+        q = self.qual(f)
+        kind = self.ctx.app_kind(q) if q else None
+        if kind is None:
+            p = self._callee_payload(f)
+            if isinstance(p, _ClassRef):
+                kind = self.ctx.class_kind(p.module, p.node)
+        if kind:
+            self._new_app(kind, c)
+
+    def _callee_payload(self, f):
+        """What a Name or `module.name` callee is bound to, without evaluating anything else."""
+        v = self.lookup(f.id) if isinstance(f, ast.Name) else self._module_attr(f)
+        return v.value if v is not None else None
+
+    def _call_effect(self, c: ast.Call) -> None:
+        self._constructs_app(c)
+        f = c.func
+        if isinstance(f, ast.Attribute):
+            attr, recv = f.attr, f.value
+            if isinstance(recv, ast.Attribute) and recv.attr == "config" and attr in _CFG_METHODS:
+                self._config_call(recv.value, attr, c)
+                return
+            if attr == "add_middleware":
+                self._asgi_add(recv, c)
+                return
+            if attr == "init_app":
+                self._init_app(c)
+                return
+            if attr in _MUT:
+                if isinstance(recv, ast.Attribute) and recv.attr == "user_middleware":
+                    self._flag(recv.value, "asgi")
+                    return
+                self.mutated(_root_name(recv), c)
+        self._app_args(c)
+
+    # -- apps: receiver linking --
+
+    def _new_app(self, kind: str, n: ast.Call):
+        app = self.ctx.new_app(kind, n, self.mi)
+        self.local_apps.add(app.key)
+        if kind != "flask" and not getattr(app, "ctor_done", False):
+            app.ctor_done = True
+            self._asgi_ctor(app, n)
+        return _AppRef(app.key)
+
+    def _func_result(self, n, fref: _FuncRef) -> Value:
+        mi2 = self.ctx.module(fref.module)
+        rets: list = []
+        if mi2 is not None and mi2.done:
+            info = self.ctx.func_info(fref)
+            rets = info.returns if info.done else []
+        elif mi2 is not None:
+            w = self.ctx.inline(fref, n, self)
+            rets = w.returns if w is not None else []
+        if rets and isinstance(rets[0].value, _Ref) and all(_same(rets[0], r) for r in rets[1:]):
+            return self.unk(n, rets[0].value)
+        return self.unk(n)
+
+    def _app_of(self, expr) -> tuple:
+        v = self.ev(expr)
+        p = v.value
+        if isinstance(p, _AppRef):
+            return "app", self.ctx.apps[p.key]
+        if isinstance(p, _ParamRef):
+            if self.standalone and p.name not in ("self", "cls"):
+                return "param", None
+            return "unknown", None
+        if v.state == "unknown" and (not isinstance(p, _Ref) or (
+                isinstance(p, _ObjRef) and not p.qualified.rsplit(".", 1)[-1][:1].isupper())):
+            return "unknown", None  # an unresolved call's result (a function, not a constructor) may be an app
+        return "other", None
+
+    def _may_be_app(self, expr, group: str, named: bool = False) -> bool:
+        """Could an unlinkable receiver be an app of `group`? `self.config[...]` is one only in a
+        method of an app subclass; a bare attribute store (`x.debug = ...`) only when the name says app."""
+        if _root_name(expr) in ("self", "cls"):
+            return self.cls_group == group
+        return self._appish(expr) if named else True
+
+    @staticmethod
+    def _appish(expr) -> bool:
+        last = expr.id if isinstance(expr, ast.Name) else expr.attr if isinstance(expr, ast.Attribute) else ""
+        return bool(_tokens(last) & {"APP", "APPLICATION"})
+
+    def _flag(self, base, kind: str) -> None:
+        st, app = self._app_of(base)
+        if st == "app":
+            app.complete = False
+        elif st == "param":
+            self.param_events = True
+        elif st == "unknown":
+            self.ctx.unresolved.add(kind)
+
+    def _maybe(self, app: _App) -> bool:
+        return not (self.inline or app.key in self.local_apps)
+
+    def _cfg_set(self, app: _App, key: str, v: Value) -> None:
+        if self._maybe(app):
+            cur = app.vals.get(key)
+            if cur is None or not _same(cur, v):
+                v = _unk(v)
+        app.vals[key] = v
+
+    # -- Flask config --
+
+    def _pairs_of(self, node, st) -> Optional[list]:
+        if isinstance(node, ast.Dict):
+            out = []
+            for k, vn in zip(node.keys, node.values):
+                if k is None:
+                    sub = self._pairs_of(vn, st)
+                    if sub is None:
+                        return None
+                    out.extend(sub)
+                    continue
+                ks = _str_const(k)
+                if ks is None:
+                    return None
+                out.append((ks, self.stamp(self.ev(vn), vn, st)))
+            return out
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict" \
+                and "dict" not in self.shadow:
+            out = []
+            for a in node.args:
+                sub = self._pairs_of(a, st)
+                if sub is None:
+                    return None
+                out.extend(sub)
+            for kw in node.keywords:
+                if kw.arg is None:
+                    sub = self._pairs_of(kw.value, st)
+                    if sub is None:
+                        return None
+                    out.extend(sub)
+                else:
+                    out.append((kw.arg, self.stamp(self.ev(kw.value), kw.value, st)))
+            return out
+        v = self.ev(node)
+        if v.state == "const" and isinstance(v.value, dict) and all(isinstance(k, str) for k in v.value):
+            return [(k, Value("const", x, self.file, getattr(st, "lineno", 0), node, self.modname))
+                    for k, x in v.value.items()]
+        return None
+
+    def _config_call(self, base, attr: str, c: ast.Call) -> None:
+        st, app = self._app_of(base)
+        if st == "param":
+            self.param_events = True
+            return
+        if st == "unknown":
+            if self._may_be_app(base, "flask"):
+                self.ctx.unresolved.add("flask")
+            return
+        if st != "app" or app.kind != "flask":
+            return
+        if attr in _UNREADABLE_SOURCES:
+            app.complete = False
+            self.ctx.sources.append((self.file, c.lineno, attr))
+        elif attr in ("update", "from_mapping"):
+            pairs: list = []
+            ok = len(c.args) <= 1 and not any(isinstance(a, ast.Starred) for a in c.args)
+            for a in c.args[:1] + [k.value for k in c.keywords if k.arg is None]:
+                sub = self._pairs_of(a, c)
+                if sub is None:
+                    ok = False
+                else:
+                    pairs.extend(sub)
+            for kw in c.keywords:
+                if kw.arg is not None:
+                    pairs.append((kw.arg, self.stamp(self.ev(kw.value), kw.value, c)))
+            for k, v in pairs:
+                if attr == "from_mapping" and not k.isupper():
+                    continue
+                self._cfg_set(app, k, v)
+            if not ok:
+                app.complete = False
+        elif attr == "setdefault":
+            k = _str_const(c.args[0]) if c.args else None
+            if k is None or len(c.args) < 2:
+                app.complete = False
+            elif k not in app.vals:
+                self._cfg_set(app, k, self.stamp(self.ev(c.args[1]), c.args[1], c))
+        elif attr == "from_object":
+            self._from_object(app, c)
+        else:
+            app.complete = False
+
+    def _module_of(self, expr):
+        d = _dotted(expr)
+        if not d:
+            return None
+        if d == "__name__":
+            return self.mi.module
+        first, _, rest = d.partition(".")
+        target = None if first in self.shadow else self.project.binding(self.modname, first)
+        if target is None:
+            return None
+        return self.project.module_for_import(self.modname, target + ("." + rest if rest else ""))
+
+    def _apply_class(self, app: _App, cref: _ClassRef) -> None:
+        if pyenv.is_dev_class(cref.name):
+            return
+        outer = self.mod_lookup if cref.module == self.modname and not self.mi.done else None
+        info = self.ctx.class_info(cref.module, cref.node, outer)
+        if not info.complete:
+            app.complete = False
+        for k, v in info.attrs.items():
+            self._cfg_set(app, k, v)
+
+    def _apply_module(self, app: _App, m) -> None:
+        if pyenv.is_dev_module(m.pf.rel):
+            return
+        tmi = self.ctx.module(m.name)
+        if tmi is self.mi and self.kind == "module" and not tmi.done:
+            for k, v in self.vals.items():
+                if k.isupper():
+                    self._cfg_set(app, k, v)
+            return
+        if tmi is None or not tmi.done:
+            app.complete = False
+            return
+        if tmi.incomplete:
+            app.complete = False
+        for k, v in tmi.exported().items():
+            if k.isupper():
+                self._cfg_set(app, k, v)
+
+    def _from_object(self, app: _App, c: ast.Call) -> None:
+        arg = c.args[0] if len(c.args) == 1 and not c.keywords and not isinstance(c.args[0], ast.Starred) else None
+        if arg is None:
+            app.complete = False
+            return
+        s = _str_const(arg)
+        if s is not None:
+            m = self.project.module(s)
+            if m is not None:
+                self._apply_module(app, m)
+                return
+            mod, _, attr = s.rpartition(".")
+            m = self.project.module(mod) if mod else None
+            tmi = self.ctx.module(m.name) if m is not None else None
+            if tmi is None:
+                app.complete = False
+                return
+            if pyenv.is_dev_module(m.pf.rel) or pyenv.is_dev_class(attr):
+                return
+            v = self.vals.get(attr) if tmi is self.mi and not tmi.done else tmi.val(attr) if tmi.done else None
+            if v is not None and isinstance(v.value, _ClassRef):
+                self._apply_class(app, v.value)
+            else:
+                app.complete = False
+            return
+        m = self._module_of(arg) if isinstance(arg, (ast.Name, ast.Attribute)) else None
+        v = self.ev(arg)
+        p = v.value
+        if isinstance(p, _InstRef):
+            p = p.cls
+        if isinstance(p, _ClassRef):
+            self._apply_class(app, p)
+        elif m is not None and not isinstance(p, _Ref):
+            self._apply_module(app, m)
+        else:
+            app.complete = False
+
+    # -- extensions and calls that receive an app --
+
+    def _app_values(self, c: ast.Call) -> tuple:
+        apps, other = [], False
+        for a in list(c.args) + [k.value for k in c.keywords]:
+            if isinstance(a, ast.Starred):
+                a = a.value
+            if not isinstance(a, (ast.Name, ast.Attribute, ast.Call)):
+                continue
+            p = self.ev(a).value
+            if isinstance(p, _AppRef):
+                apps.append(self.ctx.apps[p.key])
+            elif isinstance(p, _ParamRef) and self.standalone:
+                self.param_events = True
+            elif not isinstance(p, _Ref) and isinstance(a, (ast.Name, ast.Attribute)) and self._appish(a):
+                other = True
+        return apps, other
+
+    def _obj_name(self, v: Value) -> str:
+        p = v.value
+        if isinstance(p, _ObjRef):
+            return p.qualified
+        if isinstance(p, _ClassRef):
+            return f"{p.module}.{p.name}"
+        if isinstance(p, _InstRef):
+            return f"{p.cls.module}.{p.cls.name}"
+        return ""
+
+    def _init_app(self, c: ast.Call) -> None:
+        apps, other = self._app_values(c)
+        if other:
+            self.ctx.unresolved.add("flask")
+        name = self._obj_name(self.ev(c.func.value))
+        for app in apps:
+            if app.kind != "flask":
+                continue
+            if name:
+                app.ext.add(name)
+            else:
+                app.complete = False
+
+    def _app_args(self, c: ast.Call) -> None:
+        apps, other = self._app_values(c)
+        f = c.func
+        p = self._callee_payload(f) if isinstance(f, (ast.Name, ast.Attribute)) else None
+        if not apps:
+            if other:
+                self.ctx.unresolved.update(("flask", "asgi"))
+            if isinstance(p, _FuncRef):
+                mi2 = self.ctx.module(p.module)
+                if mi2 is not None and mi2.done:
+                    if self.ctx.func_info(p).param_events:
+                        self.ctx.unresolved.update(("flask", "asgi"))
+                elif mi2 is not None:
+                    self.ctx.inline(p, c, self)  # same module, still running: run it with these arguments
+            return
+        if isinstance(p, _FuncRef):
+            if self.ctx.inline(p, c, self) is None:
+                for a in apps:
+                    a.complete = False
+            return
+        if isinstance(f, ast.Attribute) and isinstance(self.ev(f.value).value, _AppRef):
+            return  # app.mount("/x", sub), app.register_blueprint(...): no effect on the receiver's config
+        q = self.qual(f)
+        if isinstance(p, _ClassRef):
+            q = f"{p.module}.{p.name}"
+        last = q.rsplit(".", 1)[-1]
+        if q and last[:1].isupper():
+            for a in apps:
+                if a.kind == "flask":
+                    a.ext.add(q)
+        elif q in _BENIGN_CALLS or q.startswith("logging."):
+            return
+        else:
+            for a in apps:
+                a.complete = False
+        if other:
+            self.ctx.unresolved.add("flask")
+
+    # -- ASGI --
+
+    def _cls_name(self, expr) -> str:
+        if not _dotted(expr):
+            return ""
+        return self._obj_name(self.ev(expr)) or self.qual(expr) or _dotted(expr)
+
+    def _mw(self, app: _App, cls_expr, keywords: list, extra_pos: bool, line: int, st) -> None:
+        name = self._cls_name(cls_expr) if cls_expr is not None else ""
+        kws = {}
+        for k in keywords:
+            if k.arg is None:
+                app.complete = False
+            else:
+                kws[k.arg] = self.stamp(self.ev(k.value), k.value, k.value)
+        if not name or extra_pos:
+            app.complete = False
+        if name:
+            site = (name, self.file, line)
+            if not any((m.qualified, m.file, m.line) == site for m in app.mws):
+                app.mws.append(AsgiMiddleware(name, kws, self.file, line))
+
+    def _asgi_add(self, recv, c: ast.Call) -> None:
+        st, app = self._app_of(recv)
+        if st == "param":
+            self.param_events = True
+        elif st == "unknown":
+            self.ctx.unresolved.add("asgi")
+        elif st == "app" and app.kind != "flask":
+            cls = c.args[0] if c.args and not isinstance(c.args[0], ast.Starred) else next(
+                (k.value for k in c.keywords if k.arg == "middleware_class"), None)
+            self._mw(app, cls, [k for k in c.keywords if k.arg != "middleware_class"], len(c.args) > 1,
+                     c.lineno, c)
+
+    def _asgi_decorator(self, d: ast.Call, fn) -> None:
+        st, app = self._app_of(d.func.value)
+        if st == "param":
+            self.param_events = True
+        elif st == "unknown":
+            self.ctx.unresolved.add("asgi")
+        elif st == "app" and app.kind != "flask":
+            t = self.ev(d.args[0]) if d.args else self.unk(d)
+            kws = {"type": self.stamp(t, d, fn)}
+            name = f"{self.modname}.{fn.name}"
+            if not any((m.qualified, m.file, m.line) == (name, self.file, fn.lineno) for m in app.mws):
+                app.mws.append(AsgiMiddleware(name, kws, self.file, fn.lineno))
+
+    def _asgi_ctor(self, app: _App, n: ast.Call) -> None:
+        nodes: dict = {}
+        if app.kind == "starlette":
+            for i, a in enumerate(n.args):
+                if isinstance(a, ast.Starred) or i >= len(_STARLETTE_POS):
+                    app.complete = False
+                    break
+                nodes[_STARLETTE_POS[i]] = a
+        elif n.args:
+            app.complete = False
+        for k in n.keywords:
+            if k.arg is None:
+                app.complete = False
+            else:
+                nodes[k.arg] = k.value
+        for name, node in nodes.items():
+            app.kwargs[name] = self.stamp(self.ev(node), node, node)
+        mw = nodes.get("middleware")
+        if mw is None:
+            return
+        if not isinstance(mw, (ast.List, ast.Tuple)):
+            if not (isinstance(mw, ast.Constant) and mw.value is None):
+                app.complete = False
+            return
+        for e in mw.elts:
+            q = self.qual(e.func) if isinstance(e, ast.Call) else ""
+            if not (q.rsplit(".", 1)[-1] == "Middleware" and q.startswith(("starlette", "fastapi"))) or not e.args \
+                    or isinstance(e.args[0], ast.Starred):
+                app.complete = False
+                continue
+            self._mw(app, e.args[0], e.keywords, len(e.args) > 1, e.lineno, e)
+
+    # -- statements --
+
+    def s_expr(self, s) -> None:
+        self.effects([s.value])
+
+    def target(self, t, vnode, v: Optional[Value], st) -> None:
+        if isinstance(t, ast.Name):
+            self.bind(t.id, v if v is not None else self.unk(st), vnode, st)
+        elif isinstance(t, ast.Starred):
+            self.target(t.value, vnode, None, st)
+        elif isinstance(t, (ast.Tuple, ast.List)):
+            vals = nodes = None
+            plain = not any(isinstance(e, ast.Starred) for e in t.elts)
+            if plain and isinstance(vnode, (ast.Tuple, ast.List)) and len(vnode.elts) == len(t.elts) \
+                    and not any(isinstance(e, ast.Starred) for e in vnode.elts):
+                nodes = vnode.elts
+                vals = [self.ev(e) for e in nodes]
+            elif plain and v is not None and v.state == "const" and isinstance(v.value, (list, tuple)) \
+                    and len(v.value) == len(t.elts):
+                nodes = [vnode] * len(t.elts)
+                vals = [self.const(x, vnode) for x in v.value]
+            for i, e in enumerate(t.elts):
+                self.target(e, nodes[i] if nodes else vnode, vals[i] if vals else None, st)
+        elif isinstance(t, ast.Attribute):
+            self._attr_store(t, vnode, v, st)
+        elif isinstance(t, ast.Subscript):
+            self._subscript_store(t, vnode, v, st, False)
+
+    def _subscript_store(self, t: ast.Subscript, vnode, v: Optional[Value], st, aug: bool) -> None:
+        base = t.value
+        if isinstance(base, ast.Attribute) and base.attr == "config":
+            kst, app = self._app_of(base.value)
+            if kst == "app" and app.kind == "flask":
+                k = _str_const(t.slice)
+                if k is None:
+                    app.complete = False
+                elif aug and v is None and vnode is not None:
+                    cur = app.vals.get(k)
+                    rhs = self.ev(vnode)
+                    r = self._arith(st, st.op, cur, rhs) if cur is not None else self.unk(st)
+                    self._cfg_set(app, k, self.stamp(r, vnode, st))
+                elif v is None or aug:
+                    self._cfg_set(app, k, self.unk(st))
+                else:
+                    self._cfg_set(app, k, self.stamp(v, vnode, st))
+            elif kst == "param":
+                self.param_events = True
+            elif kst == "unknown" and self._may_be_app(base.value, "flask"):
+                self.ctx.unresolved.add("flask")
+            return
+        self.mutated(_root_name(t), st)
+
+    def _attr_store(self, t: ast.Attribute, vnode, v: Optional[Value], st) -> None:
+        attr = t.attr
+        if attr not in _FLASK_PROPS and attr not in ("config", "user_middleware", "middleware_stack"):
+            return
+        kst, app = self._app_of(t.value)
+        if kst == "app":
+            if app.kind == "flask":
+                if attr == "config":
+                    app.complete = False
+                elif attr in _FLASK_PROPS:
+                    self._cfg_set(app, _FLASK_PROPS[attr], self.stamp(v if v is not None else self.unk(st), vnode, st))
+            elif attr == "debug":
+                app.kwargs["debug"] = self.stamp(v if v is not None else self.unk(st), vnode, st)
+            elif attr in ("user_middleware", "middleware_stack"):
+                app.complete = False
+        elif kst == "param":
+            self.param_events = True
+        else:
+            group = "flask" if attr in _FLASK_PROPS or attr == "config" else "asgi"
+            if kst == "unknown" and self._may_be_app(t.value, group, named=True):
+                self.ctx.unresolved.add(group)
+
+    def s_assign(self, s) -> None:
+        self.effects([s])
+        if isinstance(s, ast.AnnAssign):
+            if s.value is None:
+                return
+            targets = [s.target]
+        else:
+            targets = s.targets
+        v = self.ev(s.value)
+        for t in targets:
+            self.target(t, s.value, v, s)
+
+    def s_augassign(self, s) -> None:
+        self.effects([s])
+        t = s.target
+        if isinstance(t, ast.Name):
+            cur = self.lookup(t.id)
+            rhs = self.ev(s.value)
+            self.bind(t.id, self._arith(s, s.op, cur, rhs) if cur is not None else self.unk(s), s.value, s)
+        elif isinstance(t, ast.Subscript):
+            self._subscript_store(t, s.value, None, s, True)
+        elif isinstance(t, ast.Attribute):
+            self._attr_store(t, s.value, None, s)
+
+    def s_delete(self, s) -> None:
+        self.effects([s])
+        for t in s.targets:
+            if isinstance(t, ast.Name):
+                self.unknown_name(t.id, s)
+            elif isinstance(t, ast.Subscript):
+                self._subscript_store(t, None, None, s, False)
+
+    def s_return(self, s) -> None:
+        if s.value is not None:
+            self.effects([s.value])
+            self.returns.append(self.ev(s.value))
+        else:
+            self.returns.append(self.const(None, s))
+
+    def s_simple(self, s) -> None:
+        exprs = [x for x in (getattr(s, "exc", None), getattr(s, "test", None), getattr(s, "msg", None)) if x is not None]
+        self.effects(exprs)
+
+    def s_import(self, s) -> None:
+        for a in s.names:
+            bound = a.asname or a.name.split(".")[0]
+            if bound in self.vals:
+                self.set(bound, self.unk(s))
+
+    def s_importfrom(self, s) -> None:
+        if s.module == "__future__":
+            return
+        absn = pyenv.abs_import(self.mi.module, s)
+        target = self.project.module_for_import(self.modname, absn) if absn else None
+        if any(a.name == "*" for a in s.names):
+            if target is not None and pyenv.is_dev_settings(target.pf.rel):
+                return  # dev-only settings never count
+            tmi = self.ctx.module(target.name) if target is not None else None
+            if tmi is None or tmi is self.mi or not tmi.done:
+                self.havoc(s)  # external, unresolved or cyclic: may redefine anything
+                return
+            for k, v in tmi.exported().items():
+                self.set(k, v)
+            if tmi.incomplete or self.cond:
+                self.incomplete = True  # a conditional star import may add or replace names
+            return
+        tmi = self.ctx.module(target.name) if target is not None else None
+        for a in s.names:
+            bound = a.asname or a.name
+            if tmi is not None and tmi is not self.mi:
+                v = tmi.val(a.name) if tmi.done else None
+                self.set(bound, v if v is not None else self.unk(s))
+            elif bound in self.vals:
+                self.set(bound, self.unk(s))
+
+    def s_funcdef(self, s) -> None:
+        for d in s.decorator_list:
+            if isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "middleware":
+                self._asgi_decorator(d, s)
+        self.effects(s.decorator_list)
+        self.shadow.add(s.name)
+        self.set(s.name, Value("unknown", _FuncRef(self.modname, s.name, s), self.file, s.lineno, s, self.modname))
+
+    def s_classdef(self, s) -> None:
+        self.effects(s.decorator_list)
+        if self.kind == "module" and any(self.qual(b).startswith("configurations.") for b in s.bases):
+            self.incomplete = True  # django-configurations: the settings live in class attributes
+        self.shadow.add(s.name)
+        self.set(s.name, Value("unknown", _ClassRef(self.modname, s.name, s), self.file, s.lineno, s, self.modname))
+
+    def s_if(self, s) -> None:
+        self.effects([s.test])
+        t = self._cond(s.test)
+        if t is None:
+            t = self.prod_value(s.test)
+        if t is True:
+            self.block(s.body)
+        elif t is False:
+            self.block(s.orelse)
+        else:
+            self.alts([lambda: self.block(s.body), lambda: self.block(s.orelse)])
+
+    def _loop_targets(self, t) -> None:
+        for x in ast.walk(t):
+            if isinstance(x, ast.Name):
+                self.shadow.add(x.id)
+                self.set(x.id, self.unk(x))
+
+    def s_for(self, s) -> None:
+        self.effects([s.iter])
+        self._loop_targets(s.target)
+        self.alts([lambda: self.block(s.body), lambda: None])
+        self.alts([lambda: self.block(s.orelse), lambda: None])
+
+    def s_while(self, s) -> None:
+        self.effects([s.test])
+        self.alts([lambda: self.block(s.body), lambda: None])
+        self.alts([lambda: self.block(s.orelse), lambda: None])
+
+    def s_with(self, s) -> None:
+        self.effects([i.context_expr for i in s.items])
+        for i in s.items:
+            if i.optional_vars is not None:
+                self._loop_targets(i.optional_vars)
+        self.alts([lambda: self.block(s.body), lambda: None])
+
+    def s_try(self, s) -> None:
+        pre, apps0 = dict(self.vals), self.ctx.snap()
+        self.cond += 1
+        self.block(s.body)
+        body, body_apps = self.vals, self.ctx.snap()
+        self.block(s.orelse)
+        outs = [(self.vals, self.ctx.snap())]
+        for h in s.handlers:
+            self.vals = _join_vals([pre, body])  # the body may have stopped anywhere
+            self.ctx.restore(self.ctx.join_snaps([apps0, body_apps]))
+            if h.name:
+                self.set(h.name, self.unk(h))
+            self.block(h.body)
+            outs.append((self.vals, self.ctx.snap()))
+        self.cond -= 1
+        self.vals = _join_vals([o[0] for o in outs])
+        self.ctx.restore(self.ctx.join_snaps([o[1] for o in outs]))
+        self.block(s.finalbody)
+
+    def s_match(self, s) -> None:
+        self.effects([s.subject])
+        self.alts([(lambda b=c.body: self.block(b)) for c in s.cases] + [lambda: None])
+
+
+_HANDLERS = {
+    ast.Expr: _Walk.s_expr, ast.Assign: _Walk.s_assign, ast.AnnAssign: _Walk.s_assign,
+    ast.AugAssign: _Walk.s_augassign, ast.Delete: _Walk.s_delete, ast.Return: _Walk.s_return,
+    ast.Raise: _Walk.s_simple, ast.Assert: _Walk.s_simple, ast.Import: _Walk.s_import,
+    ast.ImportFrom: _Walk.s_importfrom, ast.FunctionDef: _Walk.s_funcdef, ast.AsyncFunctionDef: _Walk.s_funcdef,
+    ast.ClassDef: _Walk.s_classdef, ast.If: _Walk.s_if, ast.For: _Walk.s_for, ast.AsyncFor: _Walk.s_for,
+    ast.While: _Walk.s_while, ast.With: _Walk.s_with, ast.AsyncWith: _Walk.s_with, ast.Try: _Walk.s_try,
+    ast.Match: _Walk.s_match,
+}
+if hasattr(ast, "TryStar"):
+    _HANDLERS[ast.TryStar] = _Walk.s_try
+
+
+# -- public API -----------------------------------------------------------------------------------
+
+
+def read_value(project: PyProject, module: str, node) -> Value:
+    """The value of expression `node` of module `module`. Names resolve in the right scope; a
+    name with several bindings is unknown unless they all agree."""
+    ctx = _ctx(project)
+    mi = ctx.module(module)
+    if mi is None or node is None:
+        return Value("unknown", None, "", 0, node, module)
+    scope = ctx.scope_of(mi, node)
+    return _Ev(ctx, mi, lambda name: ctx.static_value(mi, scope, name)).ev(node)
+
+
+@dataclass
+class SettingsView:
+    module: str
+    file: str
+    complete: bool
+    values: dict
+
+    def get(self, name: str) -> Value:
+        v = self.values.get(name)
+        return v if v is not None else Value("absent", None, self.file, 1, None, self.module)
+
+
+@dataclass
+class FlaskApp:
+    name: str
+    module: str
+    file: str
+    line: int
+    complete: bool
+    values: dict
+    extensions: frozenset
+
+
+@dataclass
+class AsgiMiddleware:
+    qualified: str
+    kwargs: dict
+    file: str
+    line: int
+
+
+@dataclass
+class AsgiApp:
+    name: str
+    module: str
+    file: str
+    line: int
+    kind: str
+    kwargs: dict
+    middleware: list
+    complete: bool
+
+
+_DJANGO_ENTRY = ("manage.py", "wsgi.py", "asgi.py")
+
+
+def _named_settings(project: PyProject) -> list:
+    ctx = _ctx(project)
+    out: list = []
+    for m in project.iter_modules(include_tests=True):
+        if m.pf.rel.replace("\\", "/").rsplit("/", 1)[-1] not in _DJANGO_ENTRY:
+            continue
+        probe = _Ev(ctx, _Mod(m, ctx), lambda n: None)
+        for n in ast.walk(m.pf.tree):
+            val = None
+            if isinstance(n, ast.Call) and probe.qual(n.func) in ("os.environ.setdefault", "os.putenv") \
+                    and len(n.args) >= 2 and _str_const(n.args[0]) == "DJANGO_SETTINGS_MODULE":
+                val = _str_const(n.args[1])
+            elif isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Subscript) \
+                    and probe.qual(n.targets[0].value) in ("os.environ", "environ") \
+                    and _str_const(n.targets[0].slice) == "DJANGO_SETTINGS_MODULE":
+                val = _str_const(n.value)
+            target = project.module(val) if val else None
+            if target is not None and not pyenv.is_dev_settings(target.pf.rel) and target not in out:
+                out.append(target)
+    return out
+
+
+def _trivial_init(m) -> bool:
+    """A package `__init__` that only has docstrings and plain imports sets no settings."""
+    return m.is_package and all(
+        isinstance(s, (ast.Expr, ast.Pass, ast.Import)) or (
+            isinstance(s, ast.ImportFrom) and not any(a.name == "*" for a in s.names))
+        for s in m.pf.tree.body)
+
+
+def _settings_candidates(project: PyProject) -> list:
+    return [m for m in project.iter_modules() if pyenv.is_settings_module(m) and not _trivial_init(m)]
+
+
+def _build_settings(project: PyProject) -> list:
+    ctx = _ctx(project)
+    cands = [m for m in _settings_candidates(project) if not pyenv.is_dev_settings(m.pf.rel)]
+    names = {m.name for m in cands}
+    imported: set = set()
+    for m in cands:
+        for st in m.pf.tree.body:
+            if isinstance(st, ast.ImportFrom) and any(a.name == "*" for a in st.names):
+                t = project.module_for_import(m.name, pyenv.abs_import(m, st))
+                if t is not None and t.name in names and t.name != m.name:
+                    imported.add(t.name)
+    chosen = [m for m in cands if m.name not in imported] or cands
+    for m in _named_settings(project):
+        if m not in chosen:
+            chosen.append(m)
+    views = []
+    for m in chosen:
+        mi = ctx.module(m.name)
+        if mi is None:
+            continue
+        values = {k: v for k, v in mi.exported().items() if k.isupper()}
+        views.append(SettingsView(mi.name, mi.file, not mi.incomplete, values))
+    return views
+
+
+def django_settings(project: PyProject) -> list:
+    """Non-dev settings modules not star-imported by another, plus each non-dev module a literal
+    DJANGO_SETTINGS_MODULE names. A dev-named module is never a view."""
+    hit = project.__dict__.get("_config_django")
+    if hit is None:
+        hit = project.__dict__["_config_django"] = _build_settings(project)
+    return list(hit)
+
+
+def flask_apps(project: PyProject) -> list:
+    ctx = _ctx(project)
+    ctx.ensure_all()
+    out = []
+    for a in ctx.apps.values():
+        if a.kind != "flask" or pyenv.is_test_file(a.file):
+            continue
+        out.append(FlaskApp(a.name, a.mod, a.file, a.line, a.complete and "flask" not in ctx.unresolved,
+                            dict(a.vals), frozenset(a.ext)))
+    return sorted(out, key=lambda a: (a.file, a.line))
+
+
+def asgi_apps(project: PyProject) -> list:
+    ctx = _ctx(project)
+    ctx.ensure_all()
+    out = []
+    for a in ctx.apps.values():
+        if a.kind == "flask" or pyenv.is_test_file(a.file):
+            continue
+        out.append(AsgiApp(a.name, a.mod, a.file, a.line, a.kind, dict(a.kwargs), list(a.mws),
+                           a.complete and "asgi" not in ctx.unresolved))
+    return sorted(out, key=lambda a: (a.file, a.line))
+
+
+def config_notes(project: PyProject) -> list:
+    """One note on configuration the engine could not read (config readers and settings files)."""
+    ctx = _ctx(project)
+    ctx.ensure_all()
+    parts = []
+    seen: set = set()
+    for f, line, reader in ctx.sources:
+        if not pyenv.is_test_file(f):
+            seen.add((f, line, reader))
+    if seen:
+        parts.append("Flask configuration read from files or the environment could not be read: "
+                     + ", ".join(f"{r} at {f}:{ln}" for f, ln, r in sorted(seen))
+                     + ". Settings from those sources are unknown.")
+    cands = _settings_candidates(project)
+    if cands and all(pyenv.is_dev_settings(m.pf.rel) for m in cands):
+        parts.append("Every Django settings module is named as a development module ("
+                     + ", ".join(sorted(m.pf.rel.replace("\\", "/") for m in cands)[:5])
+                     + "), so no production settings were read; settings checks are not run on them.")
+    return [" ".join(parts)] if parts else []

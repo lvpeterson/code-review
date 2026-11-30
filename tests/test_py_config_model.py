@@ -1,0 +1,779 @@
+import ast
+import time
+
+import pytest
+
+from checks.py import config_model as cm
+from checks.py.project import clear_project_cache, get_project
+from pyfix import make_tree
+
+
+def proj(tmp_path, files):
+    clear_project_cache()
+    make_tree(tmp_path, files)
+    return get_project(tmp_path)
+
+
+def rv(tmp_path, expr, pre=""):
+    src = ("import os\nimport environ\nfrom datetime import timedelta\nfrom decouple import config\n"
+           f"env = environ.Env()\n{pre}\nX = {expr}\n")
+    p = proj(tmp_path, {"m.py": src})
+    node = [s for s in p.module("m").pf.tree.body if isinstance(s, ast.Assign)][-1].value
+    return cm.read_value(p, "m", node)
+
+
+def settings(tmp_path, files):
+    return {v.module: v for v in cm.django_settings(proj(tmp_path, files))}
+
+
+# -- read_value ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("expr,state,value", [
+    ("True", "const", True),
+    ('os.environ.get("D", "True")', "const", "True"),
+    ('os.environ["D"]', "env", None),
+    ('os.getenv("D")', "env", None),
+    ('os.getenv("D", "0") == "1"', "const", False),
+    ('bool(os.getenv("D", "False"))', "const", True),
+    ('env.bool("D", default=False)', "const", False),
+    ('config("D", default="False", cast=bool)', "const", False),
+    ("get_flag()", "unknown", None),
+    ("timedelta(days=31)", "const", 2678400),
+    ('["*"] + extra()', "unknown", None),
+])
+def test_read_value_table(tmp_path, expr, state, value):
+    v = rv(tmp_path, expr)
+    assert v.state == state
+    if state == "const":
+        assert v.value == value and type(v.value) is type(value)
+    if expr.startswith("config("):
+        assert cm.truthy(v) is False
+
+
+@pytest.mark.parametrize("expr,state,value", [
+    ('os.getenv("X") or "default"', "const", "default"),
+    ('os.getenv("X") == "1"', "const", False),
+    ('os.getenv("X") != "1"', "const", True),
+    ('not os.getenv("X")', "const", True),
+    ('os.getenv("X") in ("a", "b")', "const", False),
+    ('os.environ["X"] == "1"', "env", None),
+    ('os.environ["X"] or "d"', "env", None),
+    ('int(os.environ["X"])', "env", None),
+    ('int(os.getenv("X"))', "env", None),
+    ('bool(os.environ["X"])', "env", None),
+    ('os.environ["X"].split(",")', "env", None),
+    ('os.getenv("X").lower()', "env", None),
+    ('int(os.environ["X"]) * 60', "env", None),
+    ('os.environ["A"] == os.environ["B"]', "unknown", None),
+    ('os.environ.get("X", "a,b").split(",")', "const", ["a", "b"]),
+    ('os.environ.get("X", os.environ["Y"])', "unknown", None),
+    ('os.environ.get(name, "dflt")', "const", "dflt"),
+    ('"1" if os.getenv("A") == "1" else "b"', "const", "b"),
+    ('1 if get() else 2', "unknown", None),
+    ('bool("False")', "const", True),
+    ('bool("")', "const", False),
+    ('"0"', "const", "0"),
+    ('"ON".lower()', "const", "on"),
+    ('" a ".strip().upper()', "const", "A"),
+    ('2 * 3 + 1', "const", 7),
+    ('timedelta(hours=1, minutes=30)', "const", 5400),
+    ('timedelta(days=1).total_seconds()', "const", 86400),
+    ('"a" in ["a", "b"]', "const", True),
+    ('{"a": 1}["a"]', "const", 1),
+    ('f"x{1}"', "const", "x1"),
+    ('env.bool("D")', "env", None),
+    ('env("D")', "env", None),
+    ('env("D", default="x")', "const", "x"),
+    ('env.str("D", default="x")', "const", "x"),
+    ('env.list("D", default=["a"])', "const", ["a"]),
+    ('env.int("D", default=5)', "const", 5),
+    ('config("D")', "env", None),
+    ('config("D", default=False, cast=bool)', "const", False),
+    ('config("D", default="1", cast=int)', "const", 1),
+    ('2 ** 10000000', "unknown", None),
+    ('"a" * 10000000', "unknown", None),
+])
+def test_read_value_policy(tmp_path, expr, state, value):
+    v = rv(tmp_path, expr)
+    assert v.state == state, v
+    if state == "const":
+        assert v.value == value and type(v.value) is type(value)
+
+
+def test_container_with_unreadable_element_keeps_readable_ones(tmp_path):
+    v = rv(tmp_path, '["a", get(), "b"]')
+    assert v.state == "unknown" and v.value == ["a", "b"]
+    v = rv(tmp_path, '{"k": 1, "z": get()}')
+    assert v.state == "unknown" and v.value == {"k": 1}
+
+
+def test_truthy():
+    assert cm.truthy(cm.Value("const", "0")) is True
+    assert cm.truthy(cm.Value("const", "False")) is True
+    assert cm.truthy(cm.Value("const", "")) is False
+    assert cm.truthy(cm.Value("const", [])) is False
+    assert cm.truthy(cm.Value("env", cm.EnvRef("X", False))) is None
+    assert cm.truthy(cm.Value("unknown")) is None
+    assert cm.truthy(cm.Value("absent")) is None
+
+
+def test_names_resolve_across_modules_and_scopes(tmp_path):
+    p = proj(tmp_path, {
+        "base.py": "DEBUG = False\nHOSTS = ['a']\n",
+        "m.py": ("from base import DEBUG, HOSTS\nimport base\nfrom base import HOSTS as H2\n"
+                 "A = DEBUG\nB = base.DEBUG\nC = H2\n"
+                 "class K:\n    LOCAL = 1\n    X = LOCAL + 1\n"
+                 "def f():\n    DEBUG = True\n    return DEBUG\n"),
+    })
+    tree = p.module("m").pf.tree
+    by = {s.targets[0].id: s.value for s in tree.body if isinstance(s, ast.Assign)}
+    assert cm.read_value(p, "m", by["A"]).value is False
+    assert cm.read_value(p, "m", by["B"]).value is False
+    assert cm.read_value(p, "m", by["C"]).value == ["a"]
+    k = [s for s in tree.body if isinstance(s, ast.ClassDef)][0]
+    kx = [s for s in k.body if isinstance(s, ast.Assign)][-1].value
+    assert cm.read_value(p, "m", kx).value == 2
+    ret = [s for s in tree.body if isinstance(s, ast.FunctionDef)][0].body[-1].value
+    assert cm.read_value(p, "m", ret).value is True  # the local binding, not the module one
+
+
+def test_multiple_bindings_are_unknown_unless_they_agree(tmp_path):
+    v = rv(tmp_path, "FLAG", "FLAG = True\nif get():\n    FLAG = False\n")
+    assert v.state == "unknown"
+    v = rv(tmp_path, "FLAG", "FLAG = True\nFLAG = True\n")
+    assert v.state == "const" and v.value is True
+    v = rv(tmp_path, "FLAG", "FLAG = True\nFLAG = False\n")
+    assert v.state == "unknown"
+
+
+def test_function_that_rebinds_a_global_makes_it_unknown(tmp_path):
+    pre = "FLAG = False\ndef setup():\n    global FLAG\n    FLAG = True\nsetup()\n"
+    assert rv(tmp_path, "FLAG", pre).state == "unknown"
+    pre = "LIST = ['a']\ndef setup():\n    LIST.append('b')\nsetup()\n"
+    assert rv(tmp_path, "LIST", pre).state == "unknown"
+
+
+def test_self_reference_and_import_cycles_terminate(tmp_path):
+    assert rv(tmp_path, "X2", "X2 = [1]\nX2 = X2 + [2]\nX2 = X2 + X2\n").state in ("const", "unknown")
+    assert rv(tmp_path, "Y", "Y = Y + [1]\n").state == "unknown"
+    assert rv(tmp_path, "P", "P = Q\nQ = P\n").state == "unknown"
+    p = proj(tmp_path / "c", {"a.py": "from b import B\nA = B\n", "b.py": "from a import A\nB = A\n"})
+    node = p.module("a").pf.tree.body[-1].value
+    assert cm.read_value(p, "a", node).state == "unknown"
+
+
+def test_deeply_nested_expression_does_not_crash(tmp_path):
+    expr = " + ".join(["1"] * 3000)
+    assert rv(tmp_path, expr).state in ("const", "unknown")
+
+
+# -- django settings --------------------------------------------------------------------------
+
+
+def test_settings_chain_and_override(tmp_path):
+    views = settings(tmp_path, {
+        "proj/__init__.py": "", "proj/settings/__init__.py": "",
+        "proj/settings/base.py": "DEBUG = True\nALLOWED_HOSTS = ['*']\n",
+        "proj/settings/prod.py": "from .base import *\nDEBUG = False\n",
+    })
+    assert list(views) == ["proj.settings.prod"]
+    v = views["proj.settings.prod"]
+    assert v.complete and v.get("DEBUG").state == "const" and v.get("DEBUG").value is False
+    assert v.get("ALLOWED_HOSTS").value == ["*"]
+    assert v.get("DEBUG").file.endswith("prod.py") and v.get("DEBUG").line == 2
+    assert v.get("NOPE").state == "absent" and v.get("NOPE").line == 1
+
+
+def test_named_settings_module_is_included(tmp_path):
+    views = settings(tmp_path, {
+        "proj/__init__.py": "", "proj/settings/__init__.py": "",
+        "proj/settings/base.py": "DEBUG = True\n",
+        "proj/settings/prod.py": "from .base import *\nDEBUG = False\n",
+        "wsgi.py": "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'proj.settings.base')\n",
+    })
+    assert set(views) == {"proj.settings.prod", "proj.settings.base"}
+    assert views["proj.settings.base"].get("DEBUG").value is True
+
+
+def test_named_dev_module_is_not_a_view_and_leaves_remain(tmp_path):
+    views = settings(tmp_path, {
+        "proj/__init__.py": "", "proj/settings/__init__.py": "",
+        "proj/settings/base.py": "DEBUG = False\n",
+        "proj/settings/local.py": "from .base import *\nDEBUG = True\n",
+        "manage.py": "import os\nos.environ['DJANGO_SETTINGS_MODULE'] = 'proj.settings.local'\n",
+    })
+    assert set(views) == {"proj.settings.base"}
+
+
+def test_all_dev_settings_gives_no_view_and_a_note(tmp_path):
+    p = proj(tmp_path, {"proj/__init__.py": "", "proj/settings/__init__.py": "",
+                        "proj/settings/local.py": "DEBUG = True\n",
+                        "proj/settings/dev.py": "DEBUG = True\n"})
+    assert cm.django_settings(p) == []
+    notes = cm.config_notes(p)
+    assert len(notes) == 1 and "development module" in notes[0]
+
+
+def test_dev_settings_skipped(tmp_path):
+    views = settings(tmp_path, {"settings.py": "DEBUG = False\n", "settings_dev.py": "DEBUG = True\n",
+                                "local_settings.py": "DEBUG = True\n"})
+    assert set(views) == {"settings"}
+
+
+def test_assignment_under_if_debug_ignored(tmp_path):
+    v = settings(tmp_path, {"settings.py": (
+        "import os\nDEBUG = os.environ['DEBUG'] == '1'\n"
+        "if DEBUG:\n    ALLOWED_HOSTS = ['*']\n    SECRET = 'dev'\nelse:\n    SECRET = 'prod'\n"
+        "if not DEBUG:\n    SECURE = True\n")})["settings"]
+    assert v.get("ALLOWED_HOSTS").state == "absent"
+    assert v.get("SECRET").value == "prod"
+    assert v.get("SECURE").value is True
+
+
+def test_if_debug_block_counts_when_debug_is_const_true(tmp_path):
+    v = settings(tmp_path, {"settings.py": "DEBUG = True\nif DEBUG:\n    ALLOWED_HOSTS = ['*']\n"})["settings"]
+    assert v.get("ALLOWED_HOSTS").value == ["*"]
+    v = settings(tmp_path / "b", {"settings.py": "DEBUG = False\nif DEBUG:\n    ALLOWED_HOSTS = ['*']\n"})["settings"]
+    assert v.get("ALLOWED_HOSTS").state == "absent"
+
+
+def test_conflicting_branches_are_unknown(tmp_path):
+    v = settings(tmp_path, {"settings.py": (
+        "import os\nif os.environ['X'] == '1':\n    A = 1\n    B = 1\nelse:\n    A = 2\n    B = 1\n"
+        "if get():\n    C = 1\n")})["settings"]
+    assert v.get("A").state == "unknown"
+    assert v.get("B").state == "const" and v.get("B").value == 1
+    assert v.get("C").state == "unknown"  # may be absent
+
+
+@pytest.mark.parametrize("src", [
+    "from somelib.settings import *\n",
+    "globals().update(x)\n",
+    "import django_heroku\ndjango_heroku.settings(locals())\n",
+])
+def test_external_star_import_makes_view_incomplete(tmp_path, src):
+    v = settings(tmp_path, {"settings.py": "DEBUG = False\n" + src})["settings"]
+    assert v.complete is False
+    assert v.get("DEBUG").state == "unknown"  # the call may have overridden it
+
+
+@pytest.mark.parametrize("stmt", [
+    "globals()['DEBUG'] = True",
+    "setattr(sys.modules[__name__], 'DEBUG', True)",
+    "locals().update(extra)",
+    "vars().update(extra)",
+    "exec(code)",
+    "from somelib import *",
+    "sys.modules[__name__].DEBUG = True",
+    "globals().setdefault('A', 1)",
+    "configure(globals())",
+])
+def test_dynamic_writes_never_leave_const_or_complete(tmp_path, stmt):
+    v = settings(tmp_path, {"settings.py": f"import sys\nDEBUG = False\n{stmt}\n"})["settings"]
+    assert v.complete is False
+    assert v.get("DEBUG").state == "unknown"
+
+
+def test_dynamic_write_in_function_makes_names_unknown(tmp_path):
+    v = settings(tmp_path, {"settings.py": "DEBUG = False\ndef f():\n    globals()['DEBUG'] = True\nf()\n"})["settings"]
+    assert v.get("DEBUG").state == "unknown" and v.complete is False
+
+
+@pytest.mark.parametrize("stmt", [
+    "MIDDLEWARE += extra()",
+    "MIDDLEWARE.append('x')",
+    "MIDDLEWARE.insert(0, 'x')",
+    "MIDDLEWARE.remove('a')",
+    "MIDDLEWARE.extend(more())",
+    "MIDDLEWARE[0] = 'z'",
+    "del MIDDLEWARE",
+    "MIDDLEWARE = ['x'] + extra()",
+    "try:\n    MIDDLEWARE = ['x']\nexcept Exception:\n    pass",
+    "for i in x():\n    MIDDLEWARE = ['x']",
+    "while get():\n    MIDDLEWARE = ['x']",
+    "with ctx():\n    MIDDLEWARE = ['x']",
+    "if get():\n    MIDDLEWARE = ['x']",
+])
+def test_mutating_forms_are_unknown_never_const_or_absent(tmp_path, stmt):
+    v = settings(tmp_path, {"settings.py": f"MIDDLEWARE = ['a']\n{stmt}\n"})["settings"]
+    assert v.get("MIDDLEWARE").state == "unknown", stmt
+
+
+def test_mutation_of_unbound_name_is_unknown_not_absent(tmp_path):
+    for stmt in ("DATABASES['default'] = {'A': 1}", "INSTALLED_APPS.append('x')", "INSTALLED_APPS += ['x']"):
+        v = settings(tmp_path / str(abs(hash(stmt))), {"settings.py": stmt + "\n"})["settings"]
+        name = stmt.split("[")[0].split(".")[0].split(" ")[0]
+        assert v.get(name).state == "unknown", stmt
+
+
+def test_augmented_assign_is_computed_when_readable(tmp_path):
+    v = settings(tmp_path, {
+        "base.py": "INSTALLED_APPS = ['a']\n",
+        "settings.py": "from base import *\nINSTALLED_APPS += ['b']\nX = ['q']\nX = X + ['r']\n"})["settings"]
+    assert v.get("INSTALLED_APPS").value == ["a", "b"] and v.get("INSTALLED_APPS").state == "const"
+    assert v.get("X").value == ["q", "r"]
+
+
+def test_mutation_inside_a_called_function_is_unknown(tmp_path):
+    v = settings(tmp_path, {"settings.py": "A = ['x']\ndef f():\n    A.append('y')\nf()\n"})["settings"]
+    assert v.get("A").state == "unknown"
+
+
+def test_names_imported_by_name_and_star_order(tmp_path):
+    v = settings(tmp_path, {
+        "base.py": "DEBUG = True\nSECRET = 'a'\n",
+        "other.py": "SECRET = 'b'\nDEBUG = False\n",
+        "settings.py": "from base import DEBUG\nfrom base import *\nSECRET = 'mine'\nfrom other import *\n"})["settings"]
+    assert v.get("DEBUG").value is False  # the last write wins, in source order
+    assert v.get("SECRET").value == "b"
+
+
+def test_star_import_in_the_middle_overrides_earlier_assignments(tmp_path):
+    v = settings(tmp_path, {"base.py": "DEBUG = True\n",
+                            "settings.py": "DEBUG = False\nfrom base import *\n"})["settings"]
+    assert v.get("DEBUG").value is True
+
+
+def test_conditional_star_import_joins(tmp_path):
+    v = settings(tmp_path, {"base.py": "DEBUG = True\nONLY = 1\n",
+                            "settings.py": "DEBUG = False\nif get():\n    from base import *\n"})["settings"]
+    assert v.get("DEBUG").state == "unknown" and v.get("ONLY").state == "unknown"
+
+
+def test_try_except_local_settings_import_is_incomplete_when_unresolved(tmp_path):
+    v = settings(tmp_path, {"settings.py": "DEBUG = False\ntry:\n    from missing_mod import *\nexcept ImportError:\n    pass\n"})["settings"]
+    assert v.complete is False and v.get("DEBUG").state == "unknown"
+
+
+def test_dev_star_import_is_skipped(tmp_path):
+    v = settings(tmp_path, {"settings_dev.py": "DEBUG = True\n",
+                            "settings.py": "DEBUG = False\nfrom settings_dev import *\n"})["settings"]
+    assert v.get("DEBUG").value is False and v.complete
+
+
+def test_env_derived_setting_values(tmp_path):
+    v = settings(tmp_path, {"settings.py": (
+        "import os\nDEBUG = os.environ.get('DEBUG', 'False') == 'True'\nSECRET_KEY = os.environ['SECRET_KEY']\n"
+        "HOSTS = os.environ.get('HOSTS', '*').split(',')\n")})["settings"]
+    assert v.get("DEBUG").state == "const" and v.get("DEBUG").value is False
+    assert v.get("SECRET_KEY").state == "env"
+    assert v.get("HOSTS").value == ["*"]
+
+
+def test_class_scoped_settings_and_functions_do_not_leak(tmp_path):
+    v = settings(tmp_path, {"settings.py": "DEBUG = False\nclass C:\n    DEBUG = True\ndef f():\n    DEBUG = True\n"})["settings"]
+    assert v.get("DEBUG").value is False
+
+
+def test_settings_views_are_cached(tmp_path):
+    p = proj(tmp_path, {"settings.py": "DEBUG = False\n"})
+    a, b = cm.django_settings(p), cm.django_settings(p)
+    assert a[0] is b[0]
+
+
+def test_settings_performance_and_cache(tmp_path):
+    files = {"settings/__init__.py": "", "settings/base.py": "\n".join(f"N{i} = {i}" for i in range(400))}
+    for i in range(60):
+        files[f"settings/s{i}.py"] = "from .base import *\n" + "\n".join(f"M{j} = N{j} + 1" for j in range(100))
+    p = proj(tmp_path, files)
+    t = time.time()
+    views = cm.django_settings(p)
+    cm.django_settings(p)
+    assert time.time() - t < 5
+    assert len(views) >= 60
+
+
+# -- flask --------------------------------------------------------------------------------------
+
+
+def flask(tmp_path, files):
+    return {a.name: a for a in cm.flask_apps(proj(tmp_path, files))}
+
+
+def test_flask_config_sources(tmp_path):
+    apps = flask(tmp_path, {
+        "cfg.py": ("class Base:\n    SECRET_KEY = 'k'\n    SESSION_COOKIE_SECURE = False\n"
+                   "class Prod(Base):\n    SESSION_COOKIE_SECURE = True\n"
+                   "class DevConfig(Base):\n    DEBUG = True\n    SESSION_COOKIE_SECURE = 'dev'\n"),
+        "app.py": ("from flask import Flask\nimport cfg\nfrom cfg import Prod\n"
+                   "app = Flask(__name__)\n"
+                   "app.config['A'] = 1\n"
+                   "app.config.update(B=2, C=3)\napp.config.update({'D': 4})\napp.config.from_mapping(E=5)\n"
+                   "app.config.from_object(Prod)\n"
+                   "app.config.from_object('cfg.Prod')\n"
+                   "app.config.from_object(cfg.DevConfig)\n"
+                   "app.secret_key = 'sk'\napp.debug = False\n"),
+    })
+    a = apps["app"]
+    assert a.complete
+    got = {k: v.value for k, v in a.values.items()}
+    assert got["A"] == 1 and got["B"] == 2 and got["C"] == 3 and got["D"] == 4 and got["E"] == 5
+    assert got["SESSION_COOKIE_SECURE"] is True  # inherited and overridden; DevConfig skipped
+    assert got["SECRET_KEY"] == "sk" and got["DEBUG"] is False  # app.secret_key / app.debug
+    assert a.values["A"].line == 5 and a.values["A"].file == "app.py"
+
+
+def test_flask_from_envvar_is_incomplete_with_one_note(tmp_path):
+    p = proj(tmp_path, {"app.py": ("from flask import Flask\napp = Flask(__name__)\napp.config['A'] = 1\n"
+                                   "app.config.from_envvar('SETTINGS')\napp.config.from_pyfile('x.cfg')\n")})
+    a = cm.flask_apps(p)[0]
+    assert a.complete is False and a.values["A"].value == 1
+    notes = cm.config_notes(p)
+    assert len(notes) == 1 and "from_envvar" in notes[0] and "from_pyfile" in notes[0] and "app.py:4" in notes[0]
+
+
+@pytest.mark.parametrize("stmt", [
+    "app.config.update(**opts)", "app.config = x", "app.config.from_file('c.json', json.load)",
+    "app.config.from_json('c.json')", "app.config.from_pyfile('c.py')", "app.config.from_prefixed_env()",
+    "app.config.from_object(config[env_name])", "app.config.from_object(os.environ['C'])",
+    "app.config.from_object(f'cfg.{name}')", "app.config.from_mapping(get())",
+    "app.config[k] = 1", "app.config.clear()",
+])
+def test_flask_unreadable_config_forms_make_the_app_incomplete(tmp_path, stmt):
+    apps = flask(tmp_path, {"app.py": f"import os, json\nfrom flask import Flask\napp = Flask(__name__)\n{stmt}\n"})
+    assert apps["app"].complete is False
+
+
+def test_flask_from_object_conditional_class_is_incomplete(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\nclass A:\n    X = 1\nclass B:\n    X = 2\n"
+        "app = Flask(__name__)\ncfg = A if get() else B\napp.config.from_object(cfg)\n")})
+    assert apps["app"].complete is False
+
+
+def test_flask_dev_blocks_are_skipped(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\napp = Flask(__name__)\napp.config['ENV'] = get()\n"
+        "if app.debug:\n    app.config['A'] = 'dev'\n"
+        "if app.config['ENV'] == 'development':\n    app.config['B'] = 'dev'\n"
+        "if os.environ.get('FLASK_ENV') == 'production':\n    app.config['C'] = 'prod'\n"
+        "if __name__ == '__main__':\n    app.config['D'] = 'main'\n")})
+    v = apps["app"].values
+    assert "A" not in v and "B" not in v and "D" not in v
+    assert v["C"].value == "prod"
+
+
+def test_flask_unreadable_condition_makes_value_unknown(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\napp = Flask(__name__)\nif get():\n    app.config['A'] = 1\n"
+        "try:\n    app.config['B'] = 1\nexcept Exception:\n    pass\n")})
+    assert apps["app"].values["A"].state == "unknown" and apps["app"].values["B"].state == "unknown"
+
+
+def test_flask_factory_and_init_app(tmp_path):
+    apps = flask(tmp_path, {
+        "ext.py": "from flask_wtf.csrf import CSRFProtect\ncsrf = CSRFProtect()\n",
+        "factory.py": ("from flask import Flask\nfrom ext import csrf\n"
+                       "def create_app():\n    app = Flask(__name__)\n    app.config['SECRET_KEY'] = 's'\n"
+                       "    csrf.init_app(app)\n    return app\n"),
+    })
+    a = apps["app"]
+    assert "flask_wtf.csrf.CSRFProtect" in a.extensions
+    assert a.values["SECRET_KEY"].value == "s" and a.values["SECRET_KEY"].state == "const"
+
+
+def test_flask_extension_constructor_and_helper_with_app_parameter(tmp_path):
+    apps = flask(tmp_path, {
+        "setup.py": ("from flask_talisman import Talisman\nfrom flask_wtf.csrf import CSRFProtect\n"
+                     "csrf = CSRFProtect()\n"
+                     "def register(app):\n    csrf.init_app(app)\n    app.config['FROM_HELPER'] = 1\n"),
+        "app.py": ("from flask import Flask\nfrom flask_talisman import Talisman\nfrom setup import register\n"
+                   "app = Flask(__name__)\nTalisman(app)\nregister(app)\n"),
+    })
+    a = apps["app"]
+    assert {"flask_talisman.Talisman", "flask_wtf.csrf.CSRFProtect"} <= set(a.extensions)
+    assert a.values["FROM_HELPER"].value == 1 and a.complete
+
+
+def test_two_flask_apps_do_not_share_config(tmp_path):
+    p = proj(tmp_path, {
+        "app.py": ("from flask import Flask\nfrom flask_wtf.csrf import CSRFProtect\n"
+                   "a = Flask(__name__)\nb = Flask(__name__)\n"
+                   "a.config['SECRET_KEY'] = 'a'\nb.config['SECRET_KEY'] = 'b'\nb.config['ONLY_B'] = 1\n"
+                   "CSRFProtect(a)\n")})
+    apps = {x.name: x for x in cm.flask_apps(p)}
+    assert apps["a"].values["SECRET_KEY"].value == "a" and apps["b"].values["SECRET_KEY"].value == "b"
+    assert "ONLY_B" not in apps["a"].values
+    assert apps["a"].extensions and not apps["b"].extensions
+    assert apps["a"].line != apps["b"].line
+
+
+def test_flask_config_from_another_module_is_attributed(tmp_path):
+    p = proj(tmp_path, {
+        "extensions.py": "from flask import Flask\napp = Flask(__name__)\nother = Flask('o')\n",
+        "wiring.py": "from extensions import app\napp.config['SECRET_KEY'] = 'x'\n",
+    })
+    apps = {a.name: a for a in cm.flask_apps(p)}
+    assert apps["app"].values["SECRET_KEY"].state == "unknown"  # another module: may not run
+    assert "SECRET_KEY" not in apps["other"].values  # never attached to the wrong app
+
+
+def test_flask_unlinkable_current_app_write_marks_every_app_incomplete(tmp_path):
+    apps = flask(tmp_path, {
+        "a.py": "from flask import Flask\napp = Flask(__name__)\nother = Flask('o')\n",
+        "b.py": "from flask import current_app\ndef f():\n    current_app.config['X'] = 1\n",
+    })
+    assert apps["app"].complete is False and apps["other"].complete is False
+    assert "X" not in apps["app"].values
+
+
+def test_flask_helper_created_app_is_included(tmp_path):
+    apps = flask(tmp_path, {
+        "mk.py": "from flask import Flask\ndef make_app():\n    a = Flask(__name__)\n    a.config['K'] = 1\n    return a\n",
+        "run.py": "from mk import make_app\napp = make_app()\napp.config['L'] = 2\n",
+    })
+    a = apps["a"]
+    assert a.values["K"].value == 1 and a.values["L"].state == "unknown"  # run.py write may not apply
+
+
+def test_flask_app_constructed_in_same_module_factory_call(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\nSECRET = 'abc'\n"
+        "def create_app():\n    app = Flask(__name__)\n    app.config['SECRET_KEY'] = SECRET\n    return app\n"
+        "app = create_app()\n")})
+    assert apps["app"].values["SECRET_KEY"].value == "abc"
+
+
+def test_flask_conditional_extension_makes_app_incomplete(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\nfrom flask_wtf.csrf import CSRFProtect\napp = Flask(__name__)\n"
+        "if get():\n    CSRFProtect(app)\n")})
+    a = apps["app"]
+    assert a.complete is False and "flask_wtf.csrf.CSRFProtect" not in a.extensions
+
+
+def test_flask_app_passed_to_unknown_function_is_incomplete(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\nimport thirdparty\napp = Flask(__name__)\nthirdparty.configure(app)\n")})
+    assert apps["app"].complete is False
+
+
+def test_flask_test_modules_are_not_apps(tmp_path):
+    p = proj(tmp_path, {"tests/test_x.py": "from flask import Flask\napp = Flask(__name__)\n",
+                        "app.py": "from flask import Flask\napp = Flask(__name__)\n"})
+    assert [a.file for a in cm.flask_apps(p)] == ["app.py"]
+
+
+# -- asgi ---------------------------------------------------------------------------------------
+
+
+def asgi(tmp_path, files):
+    return {a.name: a for a in cm.asgi_apps(proj(tmp_path, files))}
+
+
+def test_asgi_apps_and_middleware(tmp_path):
+    apps = asgi(tmp_path, {"main.py": (
+        "from fastapi import FastAPI\nfrom starlette.applications import Starlette\n"
+        "from starlette.middleware import Middleware\nfrom starlette.middleware.cors import CORSMiddleware\n"
+        "from starlette.middleware.trustedhost import TrustedHostMiddleware\n"
+        "app = FastAPI(title='t', docs_url=None, debug=True)\n"
+        "app.add_middleware(CORSMiddleware, allow_origins=['*'], allow_credentials=True)\n"
+        "star = Starlette(debug=False, middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=['a.example'])])\n"
+        "@app.middleware('http')\nasync def mw(request, call_next):\n    return await call_next(request)\n")})
+    a = apps["app"]
+    assert a.kind == "fastapi" and a.complete
+    assert a.kwargs["docs_url"].state == "const" and a.kwargs["docs_url"].value is None
+    assert a.kwargs["debug"].value is True and a.kwargs["title"].value == "t"
+    quals = {m.qualified: m for m in a.middleware}
+    cors = quals["starlette.middleware.cors.CORSMiddleware"]
+    assert cors.kwargs["allow_origins"].value == ["*"] and cors.line == 7
+    assert "main.mw" in quals
+    s = apps["star"]
+    assert s.kind == "starlette" and s.complete
+    assert s.middleware[0].qualified == "starlette.middleware.trustedhost.TrustedHostMiddleware"
+    assert s.middleware[0].kwargs["allowed_hosts"].value == ["a.example"]
+
+
+def test_asgi_kwargs_spread_is_incomplete(tmp_path):
+    apps = asgi(tmp_path, {"main.py": "from fastapi import FastAPI\nopts = get()\napp = FastAPI(**opts)\n"})
+    assert apps["app"].complete is False
+
+
+def test_asgi_unreadable_middleware_is_incomplete(tmp_path):
+    apps = asgi(tmp_path, {"main.py": (
+        "from fastapi import FastAPI\nfrom starlette.middleware import Middleware\nmws = get()\n"
+        "a = FastAPI(middleware=mws)\nb = FastAPI(middleware=[Middleware(*args)])\nc = FastAPI(middleware=[mk()])\n")})
+    assert not apps["a"].complete and not apps["b"].complete and not apps["c"].complete
+
+
+def test_asgi_middleware_on_app_from_another_module_or_factory(tmp_path):
+    apps = asgi(tmp_path, {
+        "core.py": "from fastapi import FastAPI\napp = FastAPI()\ndef build():\n    x = FastAPI()\n    return x\n",
+        "wire.py": ("from core import app, build\nfrom starlette.middleware.cors import CORSMiddleware\n"
+                    "app.add_middleware(CORSMiddleware, allow_origins=['*'])\n"
+                    "y = build()\ny.add_middleware(CORSMiddleware, allow_origins=['b'])\n"),
+    })
+    assert apps["app"].middleware[0].kwargs["allow_origins"].value == ["*"]
+    assert apps["x"].middleware[0].kwargs["allow_origins"].value == ["b"]
+    assert apps["x"].complete and apps["app"].complete
+
+
+def test_asgi_unlinkable_add_middleware_marks_every_app_incomplete(tmp_path):
+    apps = asgi(tmp_path, {
+        "a.py": "from fastapi import FastAPI\napp = FastAPI()\nsub = FastAPI()\n",
+        "b.py": "def f(thing):\n    thing.add_middleware(M)\nf(get())\n",
+        "c.py": "def g(app):\n    app.add_middleware(M)\n",
+    })
+    assert not apps["app"].complete and not apps["sub"].complete
+
+
+def test_asgi_mounted_subapps_are_separate(tmp_path):
+    apps = asgi(tmp_path, {"main.py": (
+        "from fastapi import FastAPI\nfrom starlette.middleware.cors import CORSMiddleware\n"
+        "app = FastAPI()\nsub = FastAPI()\nsub.add_middleware(CORSMiddleware, allow_origins=['*'])\n"
+        "app.mount('/sub', sub)\n")})
+    assert apps["app"].middleware == [] and apps["app"].complete
+    assert len(apps["sub"].middleware) == 1
+
+
+def test_asgi_helper_with_app_parameter(tmp_path):
+    apps = asgi(tmp_path, {
+        "mw.py": ("from starlette.middleware.cors import CORSMiddleware\n"
+                  "def install(app):\n    app.add_middleware(CORSMiddleware, allow_origins=['*'])\n"),
+        "main.py": "from fastapi import FastAPI\nfrom mw import install\napp = FastAPI()\ninstall(app)\nother = FastAPI()\n",
+    })
+    assert len(apps["app"].middleware) == 1 and apps["app"].complete
+    assert apps["other"].middleware == [] and apps["other"].complete
+
+
+def test_asgi_subclass_and_conditional_middleware(tmp_path):
+    apps = asgi(tmp_path, {"main.py": (
+        "from fastapi import FastAPI\nfrom starlette.middleware.cors import CORSMiddleware\n"
+        "class My(FastAPI):\n    pass\napp = My()\n"
+        "if get():\n    app.add_middleware(CORSMiddleware, allow_origins=['*'])\n")})
+    a = apps["app"]
+    assert a.kind == "fastapi" and a.complete is False and len(a.middleware) == 1
+
+
+def test_asgi_test_modules_are_not_apps(tmp_path):
+    p = proj(tmp_path, {"tests/test_a.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+                        "main.py": "from fastapi import FastAPI\napp = FastAPI()\n"})
+    assert [a.file for a in cm.asgi_apps(p)] == ["main.py"]
+
+
+def test_notes_empty_when_nothing_unreadable(tmp_path):
+    p = proj(tmp_path, {"app.py": "from flask import Flask\napp = Flask(__name__)\n", "settings.py": "DEBUG = False\n"})
+    assert cm.config_notes(p) == []
+
+
+def test_no_app_projects_do_not_walk_functions(tmp_path):
+    p = proj(tmp_path, {"a.py": "def f():\n    return 1\n"})
+    assert cm.flask_apps(p) == [] and cm.asgi_apps(p) == []
+
+
+# -- aliasing, other forms, owner note ------------------------------------------------------------
+
+
+def test_in_place_change_through_an_alias_makes_every_holder_unknown(tmp_path):
+    v = settings(tmp_path, {"settings.py": "BASE = ['a']\nMIDDLEWARE = BASE\nMIDDLEWARE.append('b')\nOTHER = ['x']\n"})["settings"]
+    assert v.get("MIDDLEWARE").state == "unknown" and v.get("BASE").state == "unknown"
+    assert v.get("OTHER").value == ["x"]
+
+
+def test_in_place_change_of_an_imported_container_reaches_the_source(tmp_path):
+    views = settings(tmp_path, {
+        "base.py": "HOSTS = ['a']\n",
+        "settings.py": "from base import HOSTS\nHOSTS.append('b')\n",
+        "prod.py": "from base import *\n",
+    })
+    assert views["settings"].get("HOSTS").state == "unknown"
+
+
+def test_django_configurations_class_settings_make_the_view_incomplete(tmp_path):
+    v = settings(tmp_path, {"settings.py": "from configurations import Configuration\nclass Base(Configuration):\n    DEBUG = False\n"})["settings"]
+    assert v.complete is False
+
+
+def test_env_switch_star_import_follows_production(tmp_path):
+    views = settings(tmp_path, {
+        "settings/__init__.py": "import os\nif os.environ.get('ENV') == 'dev':\n    from .dev import *\nelse:\n    from .prod import *\n",
+        "settings/dev.py": "DEBUG = True\n", "settings/prod.py": "DEBUG = False\n"})
+    assert views["settings"].get("DEBUG").value is False
+
+
+def test_asgi_decorator_middleware_on_linked_and_unlinked_apps(tmp_path):
+    apps = asgi(tmp_path, {
+        "core.py": "from fastapi import FastAPI\napp = FastAPI()\ndef build():\n    return FastAPI()\n",
+        "wire.py": ("from core import app\n@app.middleware('http')\nasync def mw(request, call_next):\n    return await call_next(request)\n"),
+    })
+    assert [m.qualified for m in apps["app"].middleware] == ["wire.mw"] and apps["app"].complete
+    apps = asgi(tmp_path / "x", {
+        "core.py": "from fastapi import FastAPI\napp = FastAPI()\nother = FastAPI()\n",
+        "wire.py": "def f(thing):\n    @thing.middleware('http')\n    async def mw(r, n):\n        return await n(r)\nf(get())\n",
+    })
+    assert not apps["app"].complete and not apps["other"].complete
+
+
+def test_asgi_app_constructed_in_an_argument_is_found(tmp_path):
+    apps = asgi(tmp_path, {"main.py": "from fastapi import FastAPI\nfrom starlette.routing import Mount\nroutes = [Mount('/x', app=FastAPI())]\n"})
+    assert len(apps) == 1
+
+
+def test_owner_emits_the_config_note_and_a_crash_is_recorded(tmp_path, monkeypatch):
+    from languages import python as _py
+    from languages.python.flask_analyzer import FlaskAnalyzer
+    clear_project_cache()
+    make_tree(tmp_path, {"app.py": "from flask import Flask\napp = Flask(__name__)\napp.config.from_envvar('S')\n"})
+    a = FlaskAnalyzer(tmp_path)
+    a.peer_frameworks = [a.framework]
+    notes = [n for r in _py.postprocess([a.analyze()]) for n in r.notes]
+    assert sum("from_envvar" in n for n in notes) == 1
+
+    def boom(project):
+        raise RuntimeError("x")
+    clear_project_cache()
+    monkeypatch.setattr(cm, "config_notes", boom)
+    a = FlaskAnalyzer(tmp_path)
+    a.peer_frameworks = [a.framework]
+    notes = [n for r in _py.postprocess([a.analyze()]) for n in r.notes]
+    assert any("boom" in n for n in notes)
+
+
+def test_comparing_two_environment_reads_is_unknown(tmp_path):
+    assert rv(tmp_path, 'os.getenv("A") == os.getenv("B")').state == "unknown"
+    assert rv(tmp_path, 'os.environ["A"] + os.environ["B"]').state == "unknown"
+
+
+def test_config_readers_in_test_modules_are_not_noted(tmp_path):
+    p = proj(tmp_path, {"app.py": "from flask import Flask\napp = Flask(__name__)\n",
+                        "tests/test_a.py": "from flask import Flask\napp = Flask(__name__)\napp.config.from_envvar('X')\n"})
+    assert cm.config_notes(p) == []
+
+
+def test_conditional_star_import_makes_the_view_incomplete(tmp_path):
+    v = settings(tmp_path, {"base.py": "A = 1\n", "settings.py": "if get():\n    from base import *\n"})["settings"]
+    assert v.complete is False
+    v = settings(tmp_path / "t", {"base.py": "A = 1\n", "settings.py": "try:\n    from base import *\nexcept ImportError:\n    pass\n"})["settings"]
+    assert v.complete is False
+    v = settings(tmp_path / "u", {"base.py": "A = 1\n", "settings.py": "from base import *\n"})["settings"]
+    assert v.complete is True
+
+
+def test_flask_write_through_a_loop_variable_marks_apps_incomplete(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\na = Flask('a')\nb = Flask('b')\n"
+        "for x in (a, b):\n    x.config['K'] = 1\n")})
+    assert apps["a"].complete is False and apps["b"].complete is False
+    assert "K" not in apps["a"].values
+
+
+def test_flask_unlinkable_writes_only_flag_when_the_receiver_could_be_an_app(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\napp = Flask(__name__)\n"
+        "class Plain:\n    def __init__(self):\n        self.config = {}\n        self.config['k'] = 1\n        self.debug = True\n"),
+    })
+    assert apps["app"].complete is True
+    apps = flask(tmp_path / "s", {"app.py": (
+        "from flask import Flask\napp = Flask(__name__)\n"
+        "class Mine(Flask):\n    def setup(self):\n        self.config['k'] = 1\n")})
+    assert apps["app"].complete is False
+
+
+def test_flask_helper_called_for_two_apps_keeps_them_apart(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\na = Flask('a')\nb = Flask('b')\n"
+        "def conf(app, key):\n    app.config['SECRET_KEY'] = key\n"
+        "conf(a, 'one')\nconf(b, key='two')\nalias = a\nalias.config['ONLY_A'] = 1\n")})
+    assert apps["a"].values["SECRET_KEY"].value == "one" and apps["b"].values["SECRET_KEY"].value == "two"
+    assert apps["a"].values["ONLY_A"].value == 1 and "ONLY_A" not in apps["b"].values
