@@ -467,8 +467,10 @@ def test_loose_dependency_add_with_a_project_reference_is_uncertain(tmp_path):
         "settings.gradle": "include 'a', 'b'",
         "build.gradle": "project(':a').dependencies.add(\"implementation\", project(\":b\"))\n",
         "a/build.gradle": "", "b/build.gradle": ""})
-    root = _mods(tmp_path)[""]
-    assert "b" in root.uncertain_project_deps and root.project_deps == []
+    mods = _mods(tmp_path)
+    # round 3: the receiver names the owner, so the uncertain edge belongs to `a` only
+    assert mods["a"].uncertain_project_deps == ["b"] and mods["a"].project_deps == []
+    assert mods[""].uncertain_project_deps == []
 
 def test_non_literal_dependency_notations_are_noted(tmp_path):
     write_tree(tmp_path, {
@@ -494,3 +496,153 @@ def test_non_literal_dependency_notations_are_noted(tmp_path):
     assert "testonly" not in gnotes[0] and "interp" not in gnotes[0] and "ver" not in gnotes[0].replace("version", "")
     knotes = [n for n in m.notes if n.startswith("k/build.gradle.kts: dependency notations not resolved: ")]
     assert len(knotes) == 1 and "deps.ksec" in knotes[0] and "kgroup" in knotes[0]
+
+
+# -- fix round 3: nothing can be lost (accounting of every literal) ------------------------
+
+def test_closure_bodies_with_any_head_are_uncertain(tmp_path):
+    write_tree(tmp_path, {"build.gradle": (
+        "dependencies {\n create(\"x\") { implementation 'g:c1:1' }\n"
+        " getByName(\"x\") { implementation 'g:c2:1' }\n"
+        " myHelper('g:x') { implementation 'g:c3:1' }\n}")})
+    m = _mods(tmp_path)[""]
+    assert {"c1", "c2", "c3"} <= set(_arts(m.uncertain_dependencies))
+    assert not {"c1", "c2", "c3"} & set(_arts(m.dependencies))
+
+def test_block_head_with_spaces_is_still_a_block_head(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'lib', 'other'",
+        "build.gradle": "project (':lib') {\n dependencies { implementation 'g:ls:1' }\n}\n",
+        "lib/build.gradle": "", "other/build.gradle": ""})
+    mods = _mods(tmp_path)
+    assert _arts(mods["lib"].dependencies) == ["ls"]
+    for d in ("", "other"):
+        m = mods[d]
+        assert m.project_deps == [] and m.uncertain_project_deps == [] and m.unresolved_project_deps == []
+        assert "ls" not in _arts(m.effective_dependencies + m.uncertain_dependencies)
+
+def test_loose_add_names_its_receiver_as_the_owner(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'a', 'b'",
+        "build.gradle": "project(':a').dependencies.add(\"implementation\", project(\":b\"))\n"
+                        "project(':a').dependencies.add(\"implementation\", 'g:rcv:1')\n",
+        "a/build.gradle": "", "b/build.gradle": ""})
+    mods = _mods(tmp_path)
+    assert mods["a"].uncertain_project_deps == ["b"] and "rcv" in _arts(mods["a"].uncertain_dependencies)
+    root = mods[""]
+    assert root.uncertain_project_deps == [] and root.project_deps == []
+    assert "rcv" not in _arts(root.uncertain_dependencies + root.dependencies)
+    assert mods["b"].uncertain_project_deps == [] and "rcv" not in _arts(mods["b"].uncertain_dependencies)
+
+def test_platform_arguments_and_loose_adds_are_checked_for_non_literals(tmp_path):
+    write_tree(tmp_path, {
+        "p/build.gradle": "dependencies {\n implementation platform(bom)\n"
+                          " implementation platform(\"$g:pbom:1\")\n api(enforcedPlatform(versions.bom))\n}",
+        "l/build.gradle": "dependencies.add(\"implementation\", deps.sec)\n"
+                          "project.dependencies.add(\"api\", \"$g:lart:1\")\n",
+        "u/build.gradle": "dependencies {\n implementation deps.usec\n implementation \"$g:uart:1\"\n"})
+    m = fresh_model(tmp_path)
+    mods = {x.dir: x for x in m.modules}
+    def note(d):
+        hits = [n for n in m.notes if n.startswith(f"{d}/build.gradle: dependency notations not resolved: ")]
+        assert len(hits) == 1, (d, m.notes)
+        return hits[0]
+    assert "bom" in note("p") and "$g:pbom:1" in note("p") and "versions.bom" in note("p")
+    assert ("", "pbom") in [(d[0], d[1]) for d in mods["p"].uncertain_dependencies]
+    assert "deps.sec" in note("l") and "lart" in _arts(mods["l"].uncertain_dependencies)
+    assert "deps.usec" in note("u") and "uart" in _arts(mods["u"].uncertain_dependencies)
+
+def test_only_dependency_statements_are_analysed_for_non_literals(tmp_path):
+    write_tree(tmp_path, {"build.gradle": (
+        "configurations {\n myConf\n}\n"
+        "dependencies {\n implementation 'g:ok:1'\n"
+        " attributesSchema { attribute(Usage.USAGE_ATTRIBUTE) }\n"
+        " components { withModule(\"g:m\") { attributes { attribute(A, objects.named(B, \"x\")) } } }\n"
+        " it\n myConf deps.cust\n}")})
+    m = fresh_model(tmp_path)
+    hits = [n for n in m.notes if n.startswith("build.gradle: dependency notations not resolved: ")]
+    assert len(hits) == 1 and "deps.cust" in hits[0]
+    for noise in ("attribute", "objects", " it", "withModule"):
+        assert noise not in hits[0]
+
+_SEC = "org.springframework.boot:spring-boot-starter-security:3"
+_ART = "spring-boot-starter-security"
+_SETTINGS = {"settings.gradle": "include 'a', 'lib'", "a/build.gradle": "", "lib/build.gradle": ""}
+
+def _wrap(build, target="", name="build.gradle", extra=None):
+    files = dict(_SETTINGS)
+    files[name] = build
+    files.update(extra or {})
+    return files, target
+
+_PRESENT = {
+    "plain": _wrap(f"dependencies {{ implementation '{_SEC}' }}"),
+    "allprojects-root": _wrap(f"allprojects {{ dependencies {{ implementation '{_SEC}' }} }}"),
+    "allprojects-child": _wrap(f"allprojects {{ dependencies {{ implementation '{_SEC}' }} }}", "a"),
+    "subprojects-child": _wrap(f"subprojects {{ dependencies {{ implementation '{_SEC}' }} }}", "a"),
+    "if-block": _wrap(f"if (x) {{ dependencies {{ implementation '{_SEC}' }} }}"),
+    "afterEvaluate": _wrap(f"afterEvaluate {{ dependencies {{ implementation '{_SEC}' }} }}"),
+    "configure": _wrap(f"configure(subprojects) {{ dependencies {{ implementation '{_SEC}' }} }}"),
+    "repeat": _wrap(f"dependencies {{ repeat(2) {{ implementation '{_SEC}' }} }}"),
+    "each": _wrap(f"dependencies {{ [1].each {{ implementation '{_SEC}' }} }}"),
+    "kts-forEach": _wrap(f'dependencies {{ listOf("a").forEach {{ implementation("{_SEC}") }} }}', name="build.gradle.kts"),
+    "ternary": _wrap(f"dependencies {{ implementation(flag ? '{_SEC}' : 'x:y:1') }}"),
+    "helper": _wrap(f"dependencies {{ myHelper('x:y') {{ implementation '{_SEC}' }} }}"),
+    "loose-add": _wrap(f"dependencies.add('implementation', '{_SEC}')"),
+    "project-add": _wrap(f"project.dependencies.add('implementation', '{_SEC}')"),
+    "groovy-var": _wrap(f"def sec = '{_SEC}'\ndependencies {{ implementation sec }}"),
+    "kts-var": _wrap(f'val sec = "{_SEC}"\ndependencies {{ implementation(sec) }}', name="build.gradle.kts"),
+    "unbalanced": _wrap(f"dependencies {{ implementation '{_SEC}'\n"),
+    "project-block": _wrap(f"project(':lib') {{ dependencies {{ implementation '{_SEC}' }} }}", "lib"),
+    "project-deps": _wrap(f"project(':lib').dependencies {{ implementation '{_SEC}' }}", "lib"),
+    "kts-for": _wrap(f'dependencies {{ for (i in 1..2) {{ implementation("{_SEC}") }} }}', name="build.gradle.kts"),
+    "kts-when": _wrap(f'dependencies {{ when (x) {{ 1 -> implementation("{_SEC}") }} }}', name="build.gradle.kts"),
+    "one-line-if": _wrap(f"dependencies {{ if (x) implementation '{_SEC}' }}"),
+    "with": _wrap(f'dependencies {{ with(extra) {{ implementation("{_SEC}") }} }}', name="build.gradle.kts"),
+    "create": _wrap(f"dependencies {{ create(\"x\") {{ implementation '{_SEC}' }} }}"),
+    "getByName": _wrap(f"dependencies {{ getByName(\"x\") {{ implementation '{_SEC}' }} }}"),
+    "apply-from": _wrap("apply from: 'gradle/s.gradle'", extra={
+        "gradle/s.gradle": f"dependencies {{ implementation '{_SEC}' }}"}),
+    "kts-map": _wrap('dependencies { implementation(group = "org.springframework.boot", '
+                     'name = "spring-boot-starter-security") }', name="build.gradle.kts"),
+    "map-reordered": _wrap("dependencies { implementation name: 'spring-boot-starter-security', "
+                           "group: 'org.springframework.boot' }"),
+    "kts-multiline-map": _wrap('dependencies {\n implementation(\n group = "org.springframework.boot",\n'
+                               ' name = "spring-boot-starter-security"\n )\n}', name="build.gradle.kts"),
+    "findAll-each": _wrap(f"subprojects.findAll {{ it.name == 'a' }}.each {{ dependencies {{ implementation '{_SEC}' }} }}"),
+}
+
+_ABSENT = {
+    "test": f"dependencies {{ testImplementation '{_SEC}' }}",
+    "classpath": f"dependencies {{ classpath '{_SEC}' }}",
+    "buildscript": f"buildscript {{ dependencies {{ classpath '{_SEC}' }} }}",
+    "buildscript-impl": f"buildscript {{ dependencies {{ implementation '{_SEC}' }} }}",
+    "constraints": f"dependencies {{ constraints {{ implementation '{_SEC}' }} }}",
+    "exclude": "dependencies { implementation('x:y:1') { exclude group: 'org.springframework.boot', "
+               "name: 'spring-boot-starter-security' } }",
+    "force": f"configurations.all {{ resolutionStrategy.force '{_SEC}' }}",
+    "force-block": f"configurations.all {{ resolutionStrategy {{ force '{_SEC}' }} }}",
+    "integration-test": f"dependencies {{ integrationTestImplementation '{_SEC}' }}",
+    "android-test": f"dependencies {{ androidTestImplementation '{_SEC}' }}",
+    "add-test": f"dependencies.add('testImplementation', '{_SEC}')",
+    "multiline-test": f"dependencies {{ testImplementation(\n '{_SEC}'\n) }}",
+}
+
+def test_no_wrapper_loses_a_security_dependency(tmp_path):
+    lost = []
+    for name, (files, target) in _PRESENT.items():
+        root = tmp_path / ("p-" + name)
+        write_tree(root, files)
+        m = {x.dir: x for x in fresh_model(root).modules}[target]
+        if _ART not in _arts(m.dependencies + m.inherited_dependencies + m.uncertain_dependencies):
+            lost.append(name)
+    assert lost == []
+    leaked = []
+    for name, build in _ABSENT.items():
+        root = tmp_path / ("x-" + name)
+        write_tree(root, dict(_SETTINGS, **{"build.gradle": build}))
+        for x in fresh_model(root).modules:
+            if _ART in _arts(x.dependencies + x.inherited_dependencies + x.uncertain_dependencies):
+                leaked.append(name)
+                break
+    assert leaked == []
