@@ -64,7 +64,7 @@ _MAX_NODES = 20000  # most elements (counting shared ones each time) a value may
 _MAX_TREE_DEPTH = 30
 _MAX_EV_DEPTH = 100  # nested expressions
 _MAX_NEST = 60  # nested statements
-_INLINE_BUDGET = 30000  # statements run by inlined calls, per project
+_INLINE_BUDGET = 10000  # statements run by inlined calls, per project
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _CHECKED = (ast.Call, ast.Subscript, ast.Attribute, ast.AugAssign)
 
@@ -429,6 +429,31 @@ class _Ctx:
             first = False
         return Value("unknown", None, mi.file, 0, None, mi.name)
 
+    def binds(self, mi: _Mod, scope: ast.AST, name: str) -> bool:
+        """Does the code bind `name` in `scope` or an enclosing scope?"""
+        first = True
+        while scope is not None:
+            if isinstance(scope, _COMPS):
+                if any(isinstance(x, ast.Name) and x.id == name and isinstance(x.ctx, ast.Store)
+                       for g in scope.generators for x in ast.walk(g.target)):
+                    return True
+            elif isinstance(scope, ast.Lambda):
+                a = scope.args
+                if name in {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs} | {
+                        p.arg for p in (a.vararg, a.kwarg) if p is not None}:
+                    return True
+            elif isinstance(scope, _FUNCS):
+                if name in self.func_info(_FuncRef(mi.name, scope.name, scope)).hist:
+                    return True
+            elif isinstance(scope, ast.ClassDef):
+                if first and name in self.class_info(mi.name, scope).hist:
+                    return True
+            else:
+                return name in mi.hist
+            scope = mi.parent.get(id(scope))
+            first = False
+        return False
+
     # -- functions and classes --
 
     def _outer_for(self, mi: _Mod, node: ast.AST) -> Callable:
@@ -497,6 +522,12 @@ class _Ctx:
         w.block(node.body)
         info.hist = w.hist
         own = {k: v for k, v in w.vals.items() if k.isupper()}
+        if node.keywords or any(
+                not self.project.qualify(module, _dotted(d.func if isinstance(d, ast.Call) else d)).startswith(
+                    "dataclasses.") for d in node.decorator_list):
+            # a metaclass or decorator may rewrite the attributes
+            info.complete = False
+            own = {k: _unk(v) for k, v in own.items()}
         merged: dict = {}
         for b in reversed(node.bases):
             d = _dotted(b)
@@ -785,7 +816,8 @@ def _str_const(n) -> Optional[str]:
 
 
 class _Ev:
-    def __init__(self, ctx: _Ctx, mi: _Mod, lookup: Callable):
+    def __init__(self, ctx: _Ctx, mi: _Mod, lookup: Callable, bound: Optional[Callable] = None):
+        self.bound = bound  # name -> is it bound in the code being read (static reads only)
         self.ctx, self.mi, self.project = ctx, mi, ctx.project
         self.modname, self.file = mi.name, mi.file
         self.lookup = lookup
@@ -809,9 +841,13 @@ class _Ev:
     def envv(self, name: str, optional: bool, node) -> Value:
         return Value("env", EnvRef(name), self.file, getattr(node, "lineno", 0) or 0, node, self.modname, optional)
 
+    def shadowed(self, name: str) -> bool:
+        """Is `name` something the code assigned or defined, not the import or builtin of that name?"""
+        return name in self.shadow or (self.bound is not None and self.bound(name))
+
     def qual(self, expr: ast.AST) -> str:
         d = _dotted(expr)
-        if not d or d.split(".", 1)[0] in self.shadow:
+        if not d or self.shadowed(d.split(".", 1)[0]):
             return ""
         c = self.ctx.qcache
         q = c.get((self.modname, d))
@@ -853,7 +889,7 @@ class _Ev:
         names = ("globals",) if fn_level else _NS_CALLS
         if isinstance(n, ast.Call):
             f = n.func
-            if isinstance(f, ast.Name) and f.id in ("exec", "execfile"):
+            if isinstance(f, ast.Name) and f.id == "exec":
                 return "exec"
             if not fn_level and isinstance(f, ast.Name) and f.id == "setattr" and not (
                     n.args and (self._other_target(n.args[0]) or (
@@ -892,7 +928,7 @@ class _Ev:
         if not d:
             return None
         first, _, rest = d.partition(".")
-        target = None if first in self.shadow else self.project.binding(self.modname, first)
+        target = None if self.shadowed(first) else self.project.binding(self.modname, first)
         if target is None or not rest:
             return None
         parts = rest.split(".")
@@ -912,13 +948,17 @@ class _Ev:
             ps = self.ctx.attr_assign.get((id(self.cls_node), n.attr))
             if ps and isinstance(ps[0], _Ref) and all(p == ps[0] for p in ps[1:]):
                 return self.unk(n, ps[0])
-        if n.attr == "config":
-            p = self.ev(n.value).value
+        return self._attr_of(n.value, n.attr, n)
+
+    def _attr_of(self, base, attr: str, n):
+        """`base.attr` of an app: its config, or one of the properties Flask maps onto config."""
+        if attr == "config":
+            p = self.ev(base).value
             if isinstance(p, _AppRef) and self.ctx.apps[p.key].kind == "flask":
                 return self.unk(n, _CfgRef(p.key))
-        key = _FLASK_PROPS.get(n.attr)
+        key = _FLASK_PROPS.get(attr)
         if key:
-            p = self.ev(n.value).value
+            p = self.ev(base).value
             if isinstance(p, _AppRef):
                 app = self.ctx.apps[p.key]
                 if app.kind == "flask":
@@ -1170,7 +1210,11 @@ class _Ev:
             r = self._environ_obj(n)
             if r is not None:
                 return r
-        if isinstance(f, ast.Name) and q == f.id and f.id in _BUILTINS and f.id not in self.shadow:
+        if isinstance(f, ast.Name) and f.id == "getattr" and q == "getattr" and 2 <= len(n.args) <= 3 \
+                and not self.shadowed("getattr"):
+            a = _str_const(n.args[1])
+            return self._attr_of(n.args[0], a, n) if a is not None else self.unk(n)
+        if isinstance(f, ast.Name) and q == f.id and f.id in _BUILTINS and not self.shadowed(f.id):
             return self._builtin(n, f.id)
         if q in ("datetime.timedelta", "datetime.datetime.timedelta"):
             return self._timedelta(n)
@@ -1709,6 +1753,8 @@ class _Walk(_Ev):
         if isinstance(expr, ast.Name):
             v = self.lookup(expr.id)
             return v is not None and isinstance(v.value, _CfgRef)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "getattr":
+            return isinstance(self.ev(expr).value, _CfgRef)
         return False
 
     def _config_app(self, expr) -> Optional[_App]:
@@ -1765,7 +1811,7 @@ class _Walk(_Ev):
                 out.append((ks, self.stamp(self.ev(vn), vn, st)))
             return out
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict" \
-                and "dict" not in self.shadow:
+                and not self.shadowed("dict"):
             out = []
             for a in node.args:
                 sub = self._pairs_of(a, st)
@@ -1830,7 +1876,7 @@ class _Walk(_Ev):
         if d == "__name__":
             return self.mi.module
         first, _, rest = d.partition(".")
-        target = None if first in self.shadow else self.project.binding(self.modname, first)
+        target = None if self.shadowed(first) else self.project.binding(self.modname, first)
         if target is None:
             return None
         return self.project.module_for_import(self.modname, target + ("." + rest if rest else ""))
@@ -2131,6 +2177,9 @@ class _Walk(_Ev):
             else:
                 self._cfg_set(app, k, self.stamp(v, vnode, st))
             return
+        if isinstance(t.value, ast.Call) and isinstance(t.value.func, ast.Name) and t.value.func.id == "getattr":
+            self._link(t.value, "flask")  # a computed attribute of something: may be an app's config
+            return
         self.mutated(_root_name(t), st)
 
     def _attr_store(self, t: ast.Attribute, vnode, v: Optional[Value], st) -> None:
@@ -2349,7 +2398,8 @@ def read_value(project: PyProject, module: str, node) -> Value:
     if mi is None or node is None:
         return Value("unknown", None, "", 0, node, module)
     scope = ctx.scope_of(mi, node)
-    return _Ev(ctx, mi, lambda name: ctx.static_value(mi, scope, name)).ev(node)
+    return _Ev(ctx, mi, lambda name: ctx.static_value(mi, scope, name),
+               lambda name: ctx.binds(mi, scope, name)).ev(node)
 
 
 @dataclass

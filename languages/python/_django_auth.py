@@ -13,7 +13,6 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
 from typing import Optional
 
 from checks.py import auth as pyauth
@@ -72,7 +71,6 @@ _ENTRY_METHODS = ("__call__", "process_request", "process_view")
 _MW_SCOPE_NAMES = frozenset({"view_func", "view_args", "view_kwargs"})
 _META_SCOPE_KEYS = frozenset({"PATH_INFO", "REQUEST_URI", "RAW_URI", "SCRIPT_NAME", "HTTP_HOST", "SERVER_NAME"})
 _SESSION_KEY = re.compile(r"(?i)user|uid|auth|login|token|identity|account")
-_DEV_STEMS = {"dev", "development", "local", "test", "testing", "ci"}
 
 
 # -- Django profile for the shared guard-soundness analysis -------------------------------

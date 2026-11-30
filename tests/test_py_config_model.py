@@ -155,7 +155,7 @@ def test_function_that_rebinds_a_global_makes_it_unknown(tmp_path):
 
 
 def test_self_reference_and_import_cycles_terminate(tmp_path):
-    assert rv(tmp_path, "X2", "X2 = [1]\nX2 = X2 + [2]\nX2 = X2 + X2\n").state in ("const", "unknown")
+    assert rv(tmp_path, "X2", "X2 = [1]\nX2 = X2 + [2]\nX2 = X2 + X2\n").state == "unknown"
     assert rv(tmp_path, "Y", "Y = Y + [1]\n").state == "unknown"
     assert rv(tmp_path, "P", "P = Q\nQ = P\n").state == "unknown"
     p = proj(tmp_path / "c", {"a.py": "from b import B\nA = B\n", "b.py": "from a import A\nB = A\n"})
@@ -165,7 +165,7 @@ def test_self_reference_and_import_cycles_terminate(tmp_path):
 
 def test_deeply_nested_expression_does_not_crash(tmp_path):
     expr = " + ".join(["1"] * 3000)
-    assert rv(tmp_path, expr).state in ("const", "unknown")
+    assert rv(tmp_path, expr).state == "unknown"  # past the nesting cap
 
 
 # -- django settings --------------------------------------------------------------------------
@@ -1121,3 +1121,39 @@ def test_flask_dev_guards(tmp_path):
     v = apps["app"].values
     assert "A" not in v and "B" not in v and v["C"].value == "prod"
     assert v["D"].state == "unknown" and v["E"].state == "unknown"
+
+
+# -- fix round 1, step 6: probes that still came back too certain ------------------------------------
+
+
+@pytest.mark.parametrize("expr,pre", [
+    ("bool(0)", "def bool(x):\n    return True\n"),
+    ("bool(0)", "bool = lambda x: True\n"),
+    ("config('D', default='False', cast=bool)", "def config(*a, **k):\n    return True\n"),
+    ("int('1')", "from os.path import join as int\n"),
+])
+def test_a_shadowed_builtin_or_library_name_is_not_the_library(tmp_path, expr, pre):
+    assert rv(tmp_path, expr, pre).state == "unknown"
+
+
+def test_flask_config_reached_through_getattr(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\napp = Flask(__name__)\ngetattr(app, 'config')['DEBUG'] = True\n"
+        "getattr(app, 'config').update(SECRET_KEY='x')\n")})
+    a = apps["app"]
+    assert a.complete and a.values["DEBUG"].value is True and a.values["SECRET_KEY"].value == "x"
+    apps = flask(tmp_path / "n", {"app.py": (
+        "from flask import Flask\napp = Flask(__name__)\ngetattr(app, name())['DEBUG'] = True\n")})
+    assert apps["app"].complete is False
+
+
+def test_a_class_that_a_decorator_or_metaclass_may_rewrite_is_not_trusted(tmp_path):
+    for i, head in enumerate(["class C(metaclass=M):\n", "@rewrite\nclass C:\n"]):
+        apps = flask(tmp_path / str(i), {"app.py": (
+            "from flask import Flask\napp = Flask(__name__)\n" + head + "    DEBUG = False\napp.config.from_object(C)\n")})
+        a = apps["app"]
+        assert a.complete is False and a.values["DEBUG"].state == "unknown", head
+    apps = flask(tmp_path / "dc", {"app.py": (
+        "from flask import Flask\nfrom dataclasses import dataclass\napp = Flask(__name__)\n"
+        "@dataclass\nclass C:\n    DEBUG = False\napp.config.from_object(C)\n")})
+    assert apps["app"].complete and apps["app"].values["DEBUG"].value is False
