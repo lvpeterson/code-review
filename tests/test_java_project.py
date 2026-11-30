@@ -200,9 +200,115 @@ def test_module_artifact_ids_and_gradle_project_deps(tmp_path):
         "pom.xml": "<project><modules><module>core</module></modules></project>",
         "core/pom.xml": "<project><parent><artifactId>root</artifactId></parent>"
                         "<artifactId>core-lib</artifactId></project>",
-        "settings.gradle": "include 'svc'\n",
+        # project(':libs:util') now resolves exactly, so the module has to exist
+        "settings.gradle": "include 'svc', 'libs:util'\n",
         "svc/build.gradle": "dependencies { implementation project(':libs:util') }\n",
+        "libs/util/build.gradle": "",
     })
     mods = {m.dir: m for m in fresh_model(tmp_path).modules}
     assert mods["core"].artifact_id == "core-lib"
     assert mods["svc"].artifact_id == "svc" and mods["svc"].project_deps == ["libs/util"]
+
+
+# -- build-file dependency truth ------------------------------------------------
+
+def _mods(root):
+    return {m.dir: m for m in fresh_model(root).modules}
+
+SEC = "org.springframework.boot:spring-boot-starter-security:3.2.0"
+
+def _arts(deps):
+    return [d[1] for d in deps]
+
+def test_test_scoped_dependencies_are_dropped(tmp_path):
+    write_tree(tmp_path, {
+        "m/pom.xml": "<project><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>"
+                     "<scope>test</scope></dependency></dependencies></project>",
+        "g/build.gradle": f"dependencies {{ testImplementation '{SEC}'\n classpath 'g:c:1'\n"
+                          f" integrationTestImplementation 'g:i:1'\n implementation 'g:ok:1' }}"})
+    mods = _mods(tmp_path)
+    assert mods["m"].dependencies == [] and _arts(mods["g"].dependencies) == ["ok"]
+
+def test_maven_inherits_only_through_parent(tmp_path):
+    root = ("<project><groupId>com.example</groupId><artifactId>root</artifactId><modules><module>linked</module>"
+            "<module>unlinked</module></modules><dependencies><dependency><groupId>g</groupId>"
+            "<artifactId>a</artifactId></dependency></dependencies></project>")
+    write_tree(tmp_path, {
+        "pom.xml": root,
+        "linked/pom.xml": "<project><parent><groupId>com.example</groupId><artifactId>root</artifactId></parent>"
+                          "<artifactId>linked</artifactId></project>",
+        "unlinked/pom.xml": "<project><artifactId>unlinked</artifactId></project>"})
+    mods = _mods(tmp_path)
+    assert _arts(mods["linked"].inherited_dependencies) == ["a"] and mods["linked"].group_id == "com.example"
+    assert mods["unlinked"].inherited_dependencies == []
+
+def test_gradle_block_ownership(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'app', 'lib'",
+        "build.gradle": "dependencies { implementation 'g:rootonly:1' }\n"
+                        "allprojects { dependencies { implementation 'g:all:1' } }\n"
+                        "subprojects { dependencies { implementation 'g:sub:1' } }\n"
+                        "project(':lib') { dependencies { implementation 'g:lib:1' } }\n"
+                        "configure(subprojects.findAll { it.name == 'app' }) { dependencies { implementation 'g:maybe:1' } }",
+        "app/build.gradle": "", "lib/build.gradle": ""})
+    mods = _mods(tmp_path)
+    assert _arts(mods[""].dependencies) == ["rootonly", "all"]
+    assert mods[""].project_deps == []                        # a block head is not a dependency
+    assert _arts(mods["app"].inherited_dependencies) == ["all", "sub"]
+    assert _arts(mods["lib"].effective_dependencies) == ["lib", "all", "sub"]
+    assert "maybe" in _arts(mods["app"].uncertain_dependencies)
+
+def test_gradle_project_paths_are_exact_and_relative_to_the_build_root(tmp_path):
+    write_tree(tmp_path, {
+        "backend/settings.gradle": "include 'app', 'common:util', 'other:util', 'mapped'\n"
+                                   "project(':mapped').projectDir = file('libs/mapped-dir')",
+        "backend/app/build.gradle": "dependencies { implementation project(':common:util')\n"
+                                    " implementation project(path: ':mapped')\n api(projects.other.util)\n"
+                                    " implementation project(':gone')\n testImplementation project(':other') }",
+        "backend/common/util/build.gradle": "", "backend/other/util/build.gradle": "",
+        "backend/libs/mapped-dir/build.gradle": ""})
+    app = _mods(tmp_path)["backend/app"]
+    assert app.project_deps == ["backend/common/util", "backend/libs/mapped-dir", "backend/other/util"]
+    assert app.unresolved_project_deps == [":gone"]
+
+def test_type_safe_accessor_matches_kebab_directories(tmp_path):
+    write_tree(tmp_path, {"settings.gradle.kts": 'include("app", "order-service")',
+                          "app/build.gradle.kts": "dependencies { implementation(projects.orderService) }",
+                          "order-service/build.gradle.kts": "plugins { war }"})
+    mods = _mods(tmp_path)
+    assert mods["app"].project_deps == ["order-service"] and mods["order-service"].packaging == "war"
+
+
+def test_unplaceable_gradle_dependencies_are_uncertain(tmp_path):
+    write_tree(tmp_path, {
+        "if/build.gradle": f"if (x) {{ dependencies {{ implementation '{SEC}' }} }}",
+        "open/build.gradle": f"dependencies {{ implementation '{SEC}' \n",
+        "bs/build.gradle": f"buildscript {{ dependencies {{ classpath '{SEC}' }} }}",
+        "ex/build.gradle": "dependencies { implementation('g:a:1') { exclude group: 'x', name: 'sec' } }"})
+    m = fresh_model(tmp_path)
+    mods = {x.dir: x for x in m.modules}
+    for d in ("if", "open"):
+        assert mods[d].dependencies == [] and _arts(mods[d].uncertain_dependencies) == ["spring-boot-starter-security"]
+    assert mods["bs"].effective_dependencies == [] and mods["bs"].uncertain_dependencies == []
+    assert _arts(mods["ex"].dependencies) == ["a"]
+    assert any(n.startswith("open/build.gradle:") and "unbalanced" in n for n in m.notes)
+
+def test_maven_parent_needs_matching_artifact_and_a_relative_path(tmp_path):
+    dep = "<dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId></dependency></dependencies>"
+    write_tree(tmp_path, {
+        "pom.xml": f"<project><artifactId>root</artifactId>{dep}<modules><module>wrong</module>"
+                   "<module>remote</module></modules></project>",
+        "wrong/pom.xml": "<project><parent><artifactId>other</artifactId></parent><artifactId>wrong</artifactId></project>",
+        "remote/pom.xml": "<project><parent><artifactId>root</artifactId><relativePath/></parent>"
+                          "<artifactId>remote</artifactId></project>"})
+    mods = _mods(tmp_path)
+    assert mods["wrong"].inherited_dependencies == [] and mods["remote"].inherited_dependencies == []
+
+def test_gradle_subprojects_do_not_cross_into_a_nested_build(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'a'",
+        "build.gradle": f"subprojects {{ dependencies {{ implementation '{SEC}' }} }}",
+        "a/build.gradle": "", "x/settings.gradle": "include 'y'", "x/y/build.gradle": ""})
+    mods = _mods(tmp_path)
+    assert _arts(mods["a"].inherited_dependencies) == ["spring-boot-starter-security"]
+    assert mods["x/y"].inherited_dependencies == [] and mods["x/y"].uncertain_dependencies == []
