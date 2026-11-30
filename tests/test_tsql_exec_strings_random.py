@@ -243,6 +243,11 @@ INT_FRAGMENTS = [
     ("E", "DECLARE {v} NVARCHAR(MAX) = {L}~\nDECLARE {w} NVARCHAR(MAX) = @p~\nEXEC({v} + {w})~ -- QXE{k}"),
     ("P", "EXEC(N'CREATE ' + @p)~ -- QXE{k}"), ("P", "EXEC(CONCAT(N'CREATE OR ALTER ', @p))~ -- QXE{k}"),
     ("P", "EXEC(N'ALTER ' + @p)~ -- QXE{k}"),
+    # fix round 4: the first part ends in an unknown operand that is no taint on its own, or in a
+    # comment with one; the tainted assignment is another one
+    ("P", "DECLARE {v} NVARCHAR(MAX) = N'CREATE ' + QUOTENAME(@x)~\nSET {v} += N'PROC x AS ' + @p~\nEXEC({v})~ -- QXE{k}"),
+    ("P", "DECLARE {v} NVARCHAR(MAX) = N'CREATE OR ALTER /* ' + QUOTENAME(@x)~\nSET {v} += N'*/ x ' + @p~\nEXEC({v})~ -- QXE{k}"),
+    ("P", "EXEC(N'CREATE -- c' + @p)~ -- QXE{k}"), ("P", "EXEC(N'ALTER /* c' + @p + N' */ x')~ -- QXE{k}"),
     ("P", "DECLARE {v} NVARCHAR(MAX) = N'CREATE '~\nSET {v} += N'PROC x AS ' + @p~\nEXEC({v})~ -- QXE{k}"),
     ("N", "EXEC(N'SELECT ''' + {L} + @p)~ -- QXE{k}"), ("N", "EXEC(N'EXEC(''' + {L} + @p + N''')')~ -- QXE{k}"),
     ("I", "EXEC({L})~ -- QXE{k}"), ("I", "PRINT {L} + @p~ -- QXE{k}"),
@@ -327,7 +332,21 @@ BODIES = {
                      ("fixed_confirm", "EXEC sp_configure 'show advanced options', 1; EXEC xp_cmdshell 'dir'"),
                      ("fixed_confirm", "EXEC sp_configure 'show advanced options', 1\nEXEC xp_cmdshell 'dir'"),
                      ("fixed_review", "EXEC sp_configure 'x', 'xp_cmdshell'"),
-                     ("fixed_review", "EXEC sp_configure 'xp_cmdshell extra', 1")],
+                     ("fixed_review", "EXEC sp_configure 'xp_cmdshell extra', 1"),
+                     # fix round 4: a gap that holds an unknown operand ({G}) never lets an excuse apply;
+                     # a gap with no unknown operand (a space) does
+                     ("fixed_gap", "EXEC sp_configure{G}'xp_cmdshell', 1"),
+                     ("fixed_gap", "EXEC sp_configure{G}xp_cmdshell, 1"),
+                     ("fixed_gap", "EXEC sp_configure @configname ={G}N'xp_cmdshell', @configvalue = 1"),
+                     ("fixed_gap", "GRANT{G}EXECUTE ON xp_cmdshell TO u"),
+                     ("fixed_gap", "REVOKE EXECUTE ON{G}xp_cmdshell FROM u"),
+                     ("fixed_gap", "DENY{G}EXECUTE ON xp_cmdshell TO u"),
+                     ("fixed_gapc", "EXEC sp_configure{G}'xp_cmdshell', 1"),
+                     ("fixed_gapc", "EXEC sp_configure{G}xp_cmdshell, 1"),
+                     ("fixed_gapc", "EXEC sp_configure @configname ={G}N'xp_cmdshell', @configvalue = 1"),
+                     ("fixed_gapc", "GRANT{G}EXECUTE ON xp_cmdshell TO u"),
+                     ("fixed_gapc", "REVOKE EXECUTE ON{G}xp_cmdshell FROM u"),
+                     ("fixed_gapc", "DENY{G}EXECUTE ON xp_cmdshell TO u")],
     "TSQL-CMD-002": [("pair", "EXEC sp_OACreate"), ("pair", "EXEC msdb.dbo.sp_add_jobstep"),
                      ("pair", "EXEC msdb.dbo.sp_update_jobstep")],
     "TSQL-INT-004": [("pair", "CREATE PROC"), ("pair", "CREATE OR ALTER FUNCTION"), ("pair", "ALTER TRIGGER"),
@@ -338,14 +357,27 @@ KNOWN = {"TSQL-PRIV-002": " QZK{k}", "TSQL-PRIV-001": " QZK{k} TO u", "TSQL-CMD-
          "TSQL-CMD-002": " @o OUT", "TSQL-INT-004": " QZK{k} AS SELECT 1"}
 # what follows the keyword in code: the end of the text, known text, an unknown operand right after
 # it, a space and then an unknown operand, a word character, a semicolon and more statements
-TAILS2 = ["end", "known", "U", "sU", "x", "semi"]
+# fix round 4: a comment after the keyword. gapU: closed, holds an unknown operand, then more text
+# or `;`; endU: never closes and holds one; endC: never closes, holds none (the end of the text)
+TAILS2 = ["end", "known", "U", "sU", "x", "semi", "gapU", "gapU", "endU", "endC"]
+# comments (written with U for an unknown operand), each starting with a blank
+GAP_U = [" /* U */ ", " /*U*/ ", " -- U\n", " /* a */ /* U */ ", " /* a */ -- U\n", " -- a\n/* U */ ",
+         " /* /* U */ */ ", " /* a /* b */ U */ ", " -- a\n-- b U\n", " /* a U b */ "]
+GAP_U = [g.replace("U", U) for g in GAP_U]          # U stands for an unknown operand
+GAP_C = [" /* c */ ", " /**/ ", " -- c\n", " /* a */ /* b */ ", " /* a */ -- c\n", " /* /* c */ */ ", " /* a /* b */ c */ "]
+END_U = [" /* a U", " -- a U", " /* /* a */ U", " /* a /* b U", " -- a\n-- U", " /* a */ /* U", " -- a\n/* U"]
+END_C = [" /* c", " -- c", " /* a */ -- c", " /* /* c */", " /* a", " -- a\n-- b", " /* a */ /* b"]
+END_U = [g.replace("U", U) for g in END_U]
+GAP_AFTER = ["", "foo ", "t AS SELECT 1 "]
 LEFTS = ["", "", "U", "x"]            # a statement boundary, an unknown operand, a word character
 CODE_FILL = ["SELECT 1; ", "SELECT 'it''s' AS a; ", "PRINT 'x -- y'; ", "SELECT 'a /* b' + 'c'; ",
              "IF 1 = 1 PRINT 'q'; ", "SELECT " + U + "; ", "SELECT 1 + " + U + "; ", "SELECT '--', 1; "]
 COMMENT_FILL = ["-- it's a comment\n", "-- it''s ' -- x\n", "/* it's */ ", "/* it's -- ' */ ",
                 "/* a /* nested */ it's */ ", "/* " + U + " */ ", "-- " + U + "\n"]
 SUBSYSTEMS2 = [("N'PowerShell'", True), ("N'CmdExec'", True), ("N'TSQL'", False),
-               ("N'ActiveScripting'", True), ("N'SSIS'", False)]
+               ("N'ActiveScripting'", True), ("N'SSIS'", False),
+               # a value cut by an unknown operand (`Cmd` + `Exec`) is kept
+               ("N'Cmd" + "\x00" + "'", True), ("N'T" + "\x00" + "'", True)]
 
 
 def r2_filler(rng, rule, n, unknown_ok):
@@ -432,19 +464,31 @@ def r2_join(rng, ops):
     return "CONCAT_WS(N'', " + ", ".join(ops) + ")"
 
 
-def oracle(rule, kind, left, tail, open_end, tainted, sub_danger):
-    """None, "CONFIRM" or "REVIEW" for a keyword in code, from the kind of its pieces."""
+def oracle(rule, kind, left, tail, open_end, tainted, sub_danger, inner_u=False):
+    """None, "CONFIRM" or "REVIEW" for a keyword in code, from the kind of its pieces.
+    Fix round 4: a comment that holds an unknown operand after the keyword (or between the
+    words of a pair, `inner_u`) is unknown text, so a first part or GRANT is REVIEW whatever
+    follows, and a pair with one between its words is REVIEW; a comment with none is a space."""
     if kind.startswith("fixed"):
-        return {"fixed_none": None, "fixed_confirm": "CONFIRM", "fixed_review": "REVIEW"}[kind]
-    if left == "x" or tail == "x":
+        return {"fixed_none": None, "fixed_confirm": "CONFIRM", "fixed_review": "REVIEW",
+                "fixed_gap": "REVIEW", "fixed_gapc": None}[kind]
+    if left == "x":
         return None                                           # not a whole word
-    end_open = tail == "end" and open_end
-    if kind == "pair":
+    # every word before a gap with an unknown operand is a first part (DROP, CREATE OR, ALTER SERVER),
+    # followed by unknown text whatever comes after the gap (even `VIEWx`)
+    if tail == "x" and not (inner_u and kind in ("pair", "first")):
+        return None
+    end_open = tail == "end" and open_end                     # the pair ends the text, nothing between
+    cend_open = tail in ("end", "endC") and open_end          # blanks or an unclosed comment, then the end
+    unknown_after = tail in ("U", "sU", "gapU", "endU")
+    if inner_u and kind in ("pair", "first"):
+        got = "REVIEW"                                        # unknown text between the words
+    elif kind == "pair":
         got = "REVIEW" if (left == "U" or tail == "U" or end_open) else "CONFIRM"
     elif kind == "more":                                      # GRANT alone needs what follows it
-        got = "REVIEW" if (left == "U" or tail in ("U", "sU") or end_open) else "CONFIRM"
+        got = "REVIEW" if (left == "U" or unknown_after or cend_open) else "CONFIRM"
     else:                                                     # the first part of a pair
-        if not (tail in ("U", "sU") or end_open):
+        if not (unknown_after or cend_open):
             return None
         got = "REVIEW"
     if rule == "TSQL-INT-004" and not tainted:
@@ -462,27 +506,54 @@ def r2_case(rng, rule, k):
     region = rng.choice(["code"] * 6 + ["nested", "nested", "comment_block", "comment_line"])
     kinds = BODIES[rule] if region == "code" else [b for b in BODIES[rule] if b[0] in ("pair", "fixed_review", "fixed_none")]
     kind, kw = rng.choice(kinds)
+    kw0 = kw
+    if "{G}" in kw:
+        kw = kw.replace("{G}", rng.choice(GAP_U if kind == "fixed_gap" else GAP_C))
     form = rng.choice(["exec", "exec", "var", "var", "append", "maybe", "inert"] if rule != "TSQL-INT-004"
                       else ["exec", "var"])
     # INT-004 needs an unknown operand in the run text; some statements have none
     unknown_ok = rule != "TSQL-INT-004" or rng.random() < 0.7
     left = rng.choice(LEFTS) if rule in ("TSQL-PRIV-002", "TSQL-PRIV-001", "TSQL-INT-004") and region == "code" else ""
-    if (left == "U" and not unknown_ok) or (left == "x" and kw.startswith("CREATE OR ALTER")):
+    if (left == "U" and not unknown_ok) or (left == "x" and kw0.startswith("CREATE OR ALTER")):
         left = ""                     # `xCREATE OR ALTER FUNCTION` still holds the whole word ALTER FUNCTION
     tail = rng.choice(TAILS2) if region == "code" and not kind.startswith("fixed") else "known"
-    if tail in ("U", "sU") and not unknown_ok:
+    if tail in ("U", "sU", "gapU", "endU") and not unknown_ok:
         tail = "known"
     if kind.startswith("fixed"):
         tail = "semi"
+    if "jobstep" in kw and region == "code" and rng.random() < 0.6:
+        tail = "known"                # the job step is only built with known text after it
+    # the words of a pair (or of the first part of one) apart over comments, some of which hold an
+    # unknown operand
+    inner_u = False
+    if (rule in ("TSQL-PRIV-002", "TSQL-PRIV-001", "TSQL-INT-004") and kind in ("pair", "first", "more")
+            and " " in kw and region == "code" and rng.random() < 0.35):
+        words = kw.split(" ")
+        gaps = [rng.choice(GAP_U if (unknown_ok and rng.random() < 0.6) else GAP_C) for _ in words[1:]]
+        inner_u = any(U in g for g in gaps)
+        kw = words[0] + "".join(g + w for g, w in zip(gaps, words[1:]))
     sub_danger = True
     if tail == "known":
         rest = " QZK{k}" if kind == "first" else KNOWN[rule]
         if "jobstep" in kw:
             sub, sub_danger = rng.choice(SUBSYSTEMS2)
-            rest = " @job_name = N'j', @subsystem = " + sub + ", @command = N'x'"
+            # a comment between `@subsystem`, `=` and the value: an unknown operand in it keeps the hit
+            glue = rng.choice([" ", " ", GAP_C[0], GAP_C[2], GAP_U[0], GAP_U[2], GAP_U[6]])
+            if U in glue:
+                sub_danger = True
+            before = rng.choice(["", glue]) if rng.random() < 0.3 else ""
+            if before and U in before:
+                sub_danger = True
+            if (U in glue or U in before) and rng.random() < 0.8:
+                # most of these use a safe subsystem, so that the unknown comment is what keeps the hit
+                sub, sub_danger = rng.choice([c for c in SUBSYSTEMS2 if not c[1]])[0], True
+            rest = " @job_name = N'j', @subsystem" + before + "=" + glue + sub + ", @command = N'x'"
         body = kw + rest.format(k=k)
     else:
-        body = kw + {"end": "", "U": U, "sU": " " + U, "x": "x", "semi": "; "}[tail]
+        extra = {"end": "", "U": U, "sU": " " + U, "x": "x", "semi": "; ",
+                 "gapU": rng.choice(GAP_U) + rng.choice(GAP_AFTER) + ";", "endU": rng.choice(END_U),
+                 "endC": rng.choice(END_C)}[tail]
+        body = kw + extra
     if region == "nested":
         unit = "SELECT '" + body.replace("'", "''") + "'; "
     elif region == "comment_block":
@@ -491,10 +562,10 @@ def r2_case(rng, rule, k):
         unit = "-- " + body + "\n"
     else:
         unit = {"": "", "U": U, "x": "x"}[left] + body
-        if tail in ("known", "U", "sU", "x"):
+        if tail in ("known", "U", "sU", "x", "gapU"):
             unit += "; "
     prefix = r2_filler(rng, rule, rng.randint(0, 3), unknown_ok)
-    end_of_text = tail == "end" and region == "code"
+    end_of_text = tail in ("end", "endU", "endC") and region == "code"
     suffix = [] if end_of_text else r2_filler(rng, rule, rng.randint(0, 2), unknown_ok)
     units = prefix + [unit] + suffix
     if rule == "TSQL-INT-004" and unknown_ok and not any(U in u for u in units):
@@ -547,12 +618,13 @@ def r2_case(rng, rule, k):
     if region != "code":
         want = "REVIEW" if (rule != "TSQL-INT-004" or tainted) else None
     else:
-        want = oracle(rule, kind, left, tail, form == "append", tainted, sub_danger)
+        want = oracle(rule, kind, left, tail, form == "append", tainted, sub_danger, inner_u)
     if form == "maybe" and want is not None:
         want = "REVIEW"
     if form == "inert":
         want = None
-    return lines, hit_marker, want, form, region, kind, left, tail
+    # the kind carries a mark when the words of the pair are apart over a comment with an unknown operand
+    return lines, hit_marker, want, form, region, kind + ("/innerU" if inner_u else ""), left, tail
 
 
 def r2_file(rng, rule, n):
