@@ -1989,3 +1989,97 @@ def test_a_factory_parameter_with_only_test_callers_keeps_the_default(tmp_path):
     a = flask(tmp_path, files)["app"]
     assert a.complete is True
     assert (a.values["SESSION_COOKIE_SECURE"].state, a.values["SESSION_COOKIE_SECURE"].value) == ("const", True)
+
+
+# -- fix round 4, item 2: a parameter passed to from_object ------------------------------------------
+
+_R4_CFG = ("class Config:\n    SECRET_KEY = 'k'\n    DEBUG = True\n    SESSION_COOKIE_SECURE = True\n"
+           "class ProdConfig(Config):\n    DEBUG = False\n"
+           "class DevConfig(Config):\n    DEBUG = True\n    SESSION_COOKIE_SECURE = False\n"
+           "class TestConfig(Config):\n    TESTING = True\n    DEBUG = False\n")
+
+
+def _r4_factory(param="config_class=Config", imports="from config import Config, ProdConfig, DevConfig"):
+    return (f"from flask import Flask\n{imports}\n\ndef create_app({param}):\n    app = Flask(__name__)\n"
+            "    app.config.from_object(config_class)\n    return app\n")
+
+
+def _r4(tmp_path, factory, extra=None, cfg=_R4_CFG):
+    files = {"config.py": cfg, "app/__init__.py": factory}
+    files.update(extra or {})
+    (a,) = [x for x in flask(tmp_path, files).values()]
+    return a, {k: (v.state, v.value) for k, v in a.values.items()}
+
+
+def test_ordinary_flask_mega_tutorial_layout(tmp_path):
+    a, got = _r4(tmp_path, _r4_factory(), {
+        "microblog.py": "from app import create_app\napp = create_app()\n",
+        "tests.py": "from app import create_app\nfrom config import Config\nclass TestConfig(Config):\n    TESTING = True\n"
+                    "app = create_app(TestConfig)\n"})
+    assert a.complete is True
+    assert got == {"SECRET_KEY": ("const", "k"), "DEBUG": ("const", True), "SESSION_COOKIE_SECURE": ("const", True)}
+
+
+def test_a_default_config_class_with_no_caller_is_exact(tmp_path):
+    a, got = _r4(tmp_path, _r4_factory())
+    assert a.complete is True and got["DEBUG"] == ("const", True)
+
+
+def test_a_default_dev_class_ships_when_nothing_overrides_it(tmp_path):
+    a, got = _r4(tmp_path, _r4_factory("config_class=DevConfig"), {
+        "run.py": "from app import create_app\napp = create_app()\n"})
+    assert a.complete is True
+    assert got["DEBUG"] == ("const", True) and got["SESSION_COOKIE_SECURE"] == ("const", False)
+
+
+def test_a_dotted_string_default_is_read(tmp_path):
+    a, got = _r4(tmp_path, _r4_factory("config_class='config.Config'", ""))
+    assert a.complete is True and got["DEBUG"] == ("const", True)
+
+
+def test_a_caller_outside_the_tests_is_joined_with_the_default(tmp_path):
+    a, got = _r4(tmp_path, _r4_factory(), {"wsgi.py": "from app import create_app\nfrom config import ProdConfig\n"
+                                                         "app = create_app(ProdConfig)\n"})
+    assert a.complete is True
+    assert got["DEBUG"][0] == "unknown" and got["SECRET_KEY"] == ("const", "k")
+
+
+def test_a_caller_that_agrees_with_the_default_stays_const(tmp_path):
+    a, got = _r4(tmp_path, _r4_factory(), {"wsgi.py": "from app import create_app\nfrom config import Config\n"
+                                                         "app = create_app(Config)\n"})
+    assert a.complete is True and got["DEBUG"] == ("const", True)
+
+
+def test_a_caller_with_an_unreadable_argument_keeps_the_default_as_unknown(tmp_path):
+    a, got = _r4(tmp_path, _r4_factory(), {"wsgi.py": "import os\nfrom app import create_app\nfrom x import pick\n"
+                                                         "app = create_app(pick(os.getenv('E')))\n"})
+    assert a.complete is False
+    assert got["DEBUG"] == ("unknown", True) and got["SECRET_KEY"] == ("unknown", "k")
+
+
+def test_a_caller_given_by_keyword_and_by_name_string(tmp_path):
+    a, got = _r4(tmp_path, _r4_factory(), {"wsgi.py": "from app import create_app\n"
+                                                         "app = create_app(config_class='config.ProdConfig')\n"})
+    assert a.complete is True and got["DEBUG"][0] == "unknown"
+
+
+def test_a_starred_caller_makes_the_default_uncertain(tmp_path):
+    a, got = _r4(tmp_path, _r4_factory(), {"wsgi.py": "from app import create_app\nargs = []\napp = create_app(*args)\n"})
+    assert a.complete is False and got["DEBUG"] == ("unknown", True)
+
+
+def test_a_parameter_without_default_or_callers_is_incomplete_not_unknown(tmp_path):
+    a, got = _r4(tmp_path, _r4_factory("config_class"))
+    assert a.complete is False and got == {}
+
+
+def test_a_dotted_string_default_that_is_a_dev_class_ships(tmp_path):
+    a, got = _r4(tmp_path, _r4_factory("config_class='config.DevConfig'", ""))
+    assert a.complete is True and got["DEBUG"] == ("const", True) and got["SESSION_COOKIE_SECURE"] == ("const", False)
+
+
+def test_dev_and_test_classes_that_callers_pass_are_not_what_ships(tmp_path):
+    a, got = _r4(tmp_path, _r4_factory(), {
+        "run.py": "from app import create_app\nfrom config import DevConfig\napp = create_app(DevConfig)\n",
+        "tests/test_app.py": "from app import create_app\nfrom config import ProdConfig\ncreate_app(ProdConfig)\n"})
+    assert a.complete is True and got["DEBUG"] == ("const", True) and got["SESSION_COOKIE_SECURE"] == ("const", True)

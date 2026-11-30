@@ -1156,6 +1156,15 @@ class _UseScan:
             if isinstance(call, ast.Starred):
                 call = parents.get(id(call))
             return self.call_use(call, n, m, parents, depth) if isinstance(call, ast.Call) else ({"*"}, none)
+        if isinstance(p, ast.arguments):  # a parameter's default: what the function does with it
+            fn = parents.get(id(p))
+            pos = p.posonlyargs + p.args
+            name = next((x.arg for x, d in list(zip(reversed(pos), reversed(p.defaults)))
+                         + list(zip(p.kwonlyargs, p.kw_defaults)) if d is n), None)
+            mod = self.project.module(m.name)
+            if name is None or mod is None or depth >= 3 or not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return {"*"}, none
+            return self.body_use(fn, mod, name, depth)
         if isinstance(p, ast.ClassDef):
             return (none, none) if n in p.bases or any(k.value is n for k in p.keywords) else ({"*"}, none)
         if isinstance(p, (ast.Assign, ast.AnnAssign)) and p.value is n:
@@ -1227,6 +1236,10 @@ class _UseScan:
         mod = self.project.module(sym.module)
         if name is None or mod is None:
             return {"*"}, set()
+        return self.body_use(fn, mod, name, depth)
+
+    def body_use(self, fn, mod, name: str, depth: int) -> tuple:
+        """What the body of `fn` does with the parameter `name` (and its plain aliases)."""
         parents = self.ctx._parents(mod)
         names = {name}
         for _ in range(2):
@@ -2491,8 +2504,8 @@ class _Walk(_Ev):
         return out
 
     def _param_sources(self, v: Value) -> Optional[tuple]:
-        """What a parameter of the function being run can be: ((module, node) of its default and of the
-        argument at each call site outside the test modules, whether some call could not be read).
+        """What a parameter of the function being run can be: ((module, node, is_default) of its default
+        and of the argument at each call site outside the test modules, whether some call could not be read).
         None when `v` is not a plain parameter of that function."""
         fn, p = self.func_node, v.value
         if not isinstance(p, _ParamRef) or fn is None:
@@ -2504,7 +2517,7 @@ class _Walk(_Ev):
             return None
         defaults = dict(zip(reversed(names), reversed(a.defaults)))
         defaults.update({x.arg: d for x, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
-        out: list = [(self.modname, defaults[p.name])] if p.name in defaults else []
+        out: list = [(self.modname, defaults[p.name], True)] if p.name in defaults else []
         unseen = self.cls_node is not None  # a method is called on objects: its callers are not listed
         for site in call_sites(self.project):
             d = _dotted(site.call.func)
@@ -2517,7 +2530,7 @@ class _Walk(_Ev):
             if arg is None and p.name in names and names.index(p.name) < len(site.call.args):
                 arg = site.call.args[names.index(p.name)]
             if arg is not None and not isinstance(arg, ast.Starred):
-                out.append((site.module, arg))
+                out.append((site.module, arg, False))
             elif arg is None and not any(isinstance(x, ast.Starred) for x in site.call.args)                     and not any(k.arg is None for k in site.call.keywords):
                 continue  # not passed: the default
             else:
@@ -2527,7 +2540,7 @@ class _Walk(_Ev):
     def _default_keys(self, v: Value) -> set:
         """The names a parameter gets by default or at the call sites of its function that can be read."""
         keys: set = set()
-        for mod, node in (self._param_sources(v) or ((), False))[0]:
+        for mod, node, _d in (self._param_sources(v) or ((), False))[0]:
             av = read_value(self.project, mod, node)
             if av.state == "const" and isinstance(av.value, str):
                 keys.add(av.value)
@@ -2603,35 +2616,61 @@ class _Walk(_Ev):
         v = self.lookup(n.id) if isinstance(n, ast.Name) else None
         return v if v is not None and isinstance(v.value, _ParamRef) else None
 
-    def _param_update(self, app: _App, attr: str, a) -> bool:
-        """`update(cfg)` / `from_mapping(cfg)` with a parameter: its default and what the callers
-        outside the tests pass are alternatives, joined. False when the parameter has no value to read."""
-        v = self._param_of(a)
+    def _param_alts(self, app: _App, v: Optional[Value], read: Callable) -> bool:
+        """A parameter used as a config source: its default and the argument at each call outside the
+        tests are alternatives, joined. `read(module, node, is_default)` returns what applies one of
+        them, False for one that is not part of what ships, or None when it cannot be read. If any cannot be read,
+        or a call was not listed, every value is unknown (the readable ones stay in `value`) and the
+        app is incomplete. False when the parameter has nothing to read."""
         srcs = self._param_sources(v) if v is not None else None
         if srcs is None or not (srcs[0] or srcs[1]):
             return False
-        runs = [self._param_run(app, attr, mod, node) for mod, node in srcs[0]]
-        if srcs[1]:
-            runs.append(lambda: self._opaque(app))
-        if len(runs) == 1:
-            runs[0]()
-        else:
+        got = [read(*x) for x in srcs[0]]
+        runs = [r for r in got if r]
+        if len(runs) > 1:
             self.alts(runs)
+        elif runs:
+            runs[0]()
+        if srcs[1] or any(r is None for r in got):
+            self._opaque(app)
         return True
 
-    def _param_run(self, app: _App, attr: str, mod: str, node) -> Callable:
-        def run():
+    def _param_update(self, app: _App, attr: str, a) -> bool:
+        """`update(cfg)` / `from_mapping(cfg)` with a parameter."""
+        def read(mod, node, _dflt):
             v = read_value(self.project, mod, node)
-            if v.state == "const" and v.value is None:
-                return
             mi = self.ctx.module(mod)
-            if v.state == "const" and isinstance(v.value, dict) and all(isinstance(k, str) for k in v.value)                     and mi is not None:
+            if v.state == "const" and v.value is None:
+                return lambda: None  # nothing to apply, but still one of the ways it can go
+            if v.state != "const" or not isinstance(v.value, dict) or mi is None                     or not all(isinstance(k, str) for k in v.value):
+                return None
+
+            def run():
                 for k, x in v.value.items():
                     if attr != "from_mapping" or k.isupper():
                         self._cfg_set(app, k, Value("const", x, mi.file, getattr(node, "lineno", 0), node, mod))
-            else:
-                self._opaque(app)
-        return run
+            return run
+        return self._param_alts(app, self._param_of(a), read)
+
+    def _param_object(self, app: _App, arg) -> bool:
+        """`from_object(config_class)` with a parameter: a project class or a dotted name. A development
+        class a caller passes is not part of what ships; a default that is one is."""
+        def read(mod, node, dflt):
+            v = read_value(self.project, mod, node)
+            if v.state == "const" and v.value is None:
+                return lambda: None  # nothing to apply, but still one of the ways it can go
+            if v.state == "const" and isinstance(v.value, str):
+                if pyenv.is_dev_class(v.value.rpartition(".")[2]) and not dflt:
+                    return False
+                return lambda: self._object_by_name(app, v.value, dflt) or self._opaque(app)
+            d = _dotted(node)
+            sym = self.project.resolve(mod, d) if d else None
+            if sym is None or sym.kind != "class" or not isinstance(sym.node, ast.ClassDef):
+                return None
+            if pyenv.is_dev_class(sym.node.name) and not dflt:
+                return False
+            return lambda: self._apply_class(app, _ClassRef(sym.module, sym.node.name, sym.node), force=dflt)
+        return self._param_alts(app, self._param_of(arg) if isinstance(arg, ast.Name) else None, read)
 
     def _deployment(self, n, depth: int = 0) -> bool:
         """Does a config source that cannot be read come only from the deployment: the environment,
@@ -2687,6 +2726,25 @@ class _Walk(_Ev):
             isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "dict" and not n.args
             and not n.keywords)
 
+    def _object_by_name(self, app: _App, s: str, force: bool = False) -> bool:
+        """`from_object("pkg.module")` or `from_object("pkg.module.Class")`; False when it cannot be read."""
+        m = self.project.module(s)
+        if m is not None:
+            self._apply_module(app, m)
+            return True
+        mod, _, attr = s.rpartition(".")
+        m = self.project.module(mod) if mod else None
+        tmi = self.ctx.module(m.name) if m is not None else None
+        if tmi is None:
+            return False
+        if not force and (pyenv.is_dev_module(m.pf.rel) or pyenv.is_dev_class(attr)):
+            return True
+        v = self.vals.get(attr) if tmi is self.mi and not tmi.done else tmi.val(attr) if tmi.done else None
+        if v is not None and isinstance(v.value, _ClassRef):
+            self._apply_class(app, v.value, force=force)
+            return True
+        return False
+
     def _from_object(self, app: _App, c: ast.Call) -> None:
         arg = c.args[0] if len(c.args) == 1 and not c.keywords and not isinstance(c.args[0], ast.Starred) else None
         if arg is None:
@@ -2694,23 +2752,10 @@ class _Walk(_Ev):
             return
         s = _str_const(arg)
         if s is not None:
-            m = self.project.module(s)
-            if m is not None:
-                self._apply_module(app, m)
-                return
-            mod, _, attr = s.rpartition(".")
-            m = self.project.module(mod) if mod else None
-            tmi = self.ctx.module(m.name) if m is not None else None
-            if tmi is None:
+            if not self._object_by_name(app, s):
                 self._opaque(app)
-                return
-            if pyenv.is_dev_module(m.pf.rel) or pyenv.is_dev_class(attr):
-                return
-            v = self.vals.get(attr) if tmi is self.mi and not tmi.done else tmi.val(attr) if tmi.done else None
-            if v is not None and isinstance(v.value, _ClassRef):
-                self._apply_class(app, v.value)
-            else:
-                self._opaque(app)
+            return
+        if isinstance(arg, ast.Name) and self._param_object(app, arg):
             return
         picks = self._dict_pick(arg) if isinstance(arg, ast.Subscript) else None
         if picks is not None:
