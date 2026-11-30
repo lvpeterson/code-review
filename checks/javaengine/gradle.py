@@ -29,12 +29,14 @@ configuration, so uncertain).
                                                                                               dotted form anywhere
  components                block          `components { }`                                    directly in `dependencies { }`
  modules                   block          `modules { }`                                       directly in `dependencies { }`
- resolutionStrategy        block          `resolutionStrategy { }`,                           the bare form inside a `configurations`
-                                          `configurations.<name>.resolutionStrategy { }`      block; the dotted form anywhere
  force statement           call           `resolutionStrategy.force ARGS`,                    the first inside a `configurations`
-                                          `configurations.<n>.resolutionStrategy.force ARGS`  block; the second anywhere
- forcedModules statement   assignment     `resolutionStrategy.forcedModules = RHS` (same two  same as `force statement`
-                                          chains)
+                                          `configurations.<n>.resolutionStrategy.force ARGS`  block; the second anywhere; the bare
+                                          and the bare `force ARGS` directly in a             `force ARGS` only directly in the block
+                                          `resolutionStrategy { }` block
+ forcedModules statement   assignment     `resolutionStrategy.forcedModules = RHS` (same      same as `force statement`
+                                          chains, bare form in a block)
+ (`resolutionStrategy { }` itself is a transparent head, not a row: what it holds is read, so an
+ `eachDependency` with `useTarget` or a `dependencySubstitution` inside it is recorded.)
  substitute statement      call           `substitute ARGS` (with a `.using(...)` tail);      inside a `dependencySubstitution { }`
                                           a `project(...)` or `projects.x` in it is NOT
                                           excluded: it is an uncertain project edge
@@ -82,9 +84,6 @@ EXCLUSIONS = (
               "directly in dependencies { }; the dotted form anywhere"),
     Exclusion("components", "block", "components { }", "directly in dependencies { }"),
     Exclusion("modules", "block", "modules { }", "directly in dependencies { }"),
-    Exclusion("resolutionStrategy", "block",
-              "resolutionStrategy { } | configurations.<name>.resolutionStrategy { }",
-              "the bare form inside a configurations block"),
     Exclusion("force statement", "call", "resolutionStrategy.force ARGS", "configurations block"),
     Exclusion("forcedModules statement", "assignment", "resolutionStrategy.forcedModules = RHS",
               "configurations block"),
@@ -907,19 +906,22 @@ def _x_modules(a, st, names, ci, c):
     return (0, len(st.toks)) if _bare(st.toks, "modules") and _direct_deps(c) else None
 
 
-def _x_resolution_strategy(a, st, names, ci, c):
-    T = st.toks
-    if _bare(T, "resolutionStrategy") and _cfg_ctx(c):
-        return 0, len(T)
-    if len(names) == 3 and names[0] == "configurations" and names[2] == "resolutionStrategy" \
-            and len(T) == 6 and T[5].kind == "block":
-        return 0, len(T)
-    return None
-
-
 def _strategy_chain(names: list, last: str, c: _Ctx) -> bool:
-    return (names == ["resolutionStrategy", last] and _cfg_ctx(c)) or (
-        len(names) == 4 and names[0] == "configurations" and names[2:] == ["resolutionStrategy", last])
+    """`resolutionStrategy.<last>` in a configurations block, `configurations.<n>.resolutionStrategy.<last>`
+    anywhere, or the bare `<last>` directly inside a `resolutionStrategy { }` block (itself in a configurations
+    block, or the dotted `configurations.<n>.resolutionStrategy { }` head). `resolutionStrategy { }` is not
+    excluded: it is a transparent head."""
+    if (names == ["resolutionStrategy", last] and _cfg_ctx(c)) or (
+            len(names) == 4 and names[0] == "configurations" and names[2:] == ["resolutionStrategy", last]):
+        return True
+    h = c.heads
+    if names != [last] or not h or c.mode != "general":
+        return False
+    if h[-1] == "resolutionStrategy":
+        return _cfg_ctx(replace(c, heads=h[:-1]))
+    parts = h[-1].split(".")
+    return len(parts) == 3 and parts[0] == "configurations" and parts[2] == "resolutionStrategy" \
+        and all(_ID.fullmatch(x) for x in parts)
 
 
 def _x_force(a, st, names, ci, c):
@@ -1015,7 +1017,7 @@ def _r_evaluation_depends_on(a, st, i, end):
 _MATCH = {
     "plugins": _x_plugins, "buildscript": _x_buildscript,
     "constraints": _x_constraints, "components": _x_components, "modules": _x_modules,
-    "resolutionStrategy": _x_resolution_strategy, "force statement": _x_force,
+    "force statement": _x_force,
     "forcedModules statement": _x_forced_modules, "substitute statement": _x_substitute,
     "exclude statement": _x_exclude, "test configuration": _x_test_config,
     "block head": _r_block_head, "receiver": _r_receiver,
@@ -1677,6 +1679,15 @@ class _Analyzer:
                 self._emit_global(ctx, t.pos, g, m, False, self._owner_heads(ctx.heads))
             elif name == "useTarget":
                 self._emit_global(ctx, t.pos, None, None, False, self._owner_heads(ctx.heads))
+        work = [t.inner for t in T if t.kind == "str" and t.inner]
+        while work:                 # code inside `${...}`: whatever it excludes cannot be placed, so it is uncertain
+            for t in work.pop():
+                if t.kind == "str":
+                    if t.inner:
+                        work.append(t.inner)
+                elif t.kind == "id" and t.name in _FACT_NAMES and t.pos not in self._fact_seen:
+                    self._fact_seen.add(t.pos)
+                    self._emit_global(ctx, t.pos, None, None, False, None)
 
     def _transitive_value(self, T: list, i: int) -> str | None:
         """"false", "true" or "?" for `transitive = v`, `transitive v`, `isTransitive = v`, `setTransitive(v)`;

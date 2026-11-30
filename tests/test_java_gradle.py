@@ -194,7 +194,7 @@ def test_an_unterminated_string_still_accounts_for_the_text_after_it():
 
 def test_exclusion_table_rows_are_unique_and_described():
     names = [r.name for r in gradle.EXCLUSIONS]
-    assert len(set(names)) == len(names) >= 15
+    assert len(set(names)) == len(names) >= 14
     assert all(r.kind in ("block", "call", "assignment", "configuration", "reference") for r in gradle.EXCLUSIONS)
 
 

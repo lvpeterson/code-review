@@ -2754,3 +2754,125 @@ def test_every_exclusion_row_can_match_and_the_ledger_names_a_table_row():
     reasons = {v.split(":", 1)[1] for v in s.ledger.values() if v.startswith("excluded:")}
     assert reasons == {"buildscript"} and reasons <= names
     assert {c.dep[1] for c in s.claims} == {"c", "d"}      # outside a buildscript they are uncertain dependencies
+
+
+# == Task 1b fix round 1 ===========================================================================================================
+
+# -- C1: `resolutionStrategy { }` is a transparent head ---------------------------------------------------------------------------
+
+_RS_BODIES = {
+    "eachDependency": ("resolutionStrategy { eachDependency { d -> d.useTarget 'h:n:1' } }", [(None, None, False)]),
+    "substitute": ("resolutionStrategy { dependencySubstitution { substitute module('g:m') using module('h:n:1') } }",
+                   [("g", "m", False)]),
+    "substitute-all-useTarget": ("resolutionStrategy { dependencySubstitution { all { d -> d.useTarget 'h:n:1' } } }",
+                                 [(None, None, False)]),
+    "mixed-dotted-substitute": ("resolutionStrategy.dependencySubstitution { substitute module('g:m') using module('h:n:1') }",
+                                [("g", "m", False)]),
+    "mixed-dotted-each": ("resolutionStrategy.eachDependency { d -> d.useTarget 'h:n:1' }", [(None, None, False)]),
+    "block-with-force-too": ("resolutionStrategy { force 'h:f:1'\n eachDependency { d -> d.useTarget 'h:n:1' } }",
+                             [(None, None, False)]),
+}
+_RS_CONTEXTS = {
+    "all": "configurations.all { %s }",
+    "container-all": "configurations { all { %s } }",
+    "named": "configurations.runtimeClasspath { %s }",
+    "container-named": "configurations { implementation { %s } }",
+}
+
+
+@pytest.mark.parametrize("body", sorted(_RS_BODIES))
+@pytest.mark.parametrize("ctx", sorted(_RS_CONTEXTS))
+def test_resolution_strategy_block_forms_record_replacements(tmp_path, ctx, body):
+    text, expected = _RS_BODIES[body]
+    app = _edge_of(tmp_path, _RS_CONTEXTS[ctx] % text)
+    assert [(e.group, e.artifact, e.certain) for e in app.global_exclusions] == expected
+    assert "h:f" not in str(app.dependencies) and _arts(app.dependencies) == []
+
+
+@pytest.mark.parametrize("build", [
+    "configurations.all.resolutionStrategy { eachDependency { d -> d.useTarget 'h:n:1' } }",
+    "configurations.runtimeClasspath.resolutionStrategy { eachDependency { d -> d.useTarget 'h:n:1' } }",
+    "configurations.all { resolutionStrategy.eachDependency { d -> d.useTarget 'h:n:1' } }",
+])
+def test_dotted_and_mixed_spellings_still_record(tmp_path, build):
+    app = _edge_of(tmp_path, build)
+    assert [(e.group, e.artifact, e.certain) for e in app.global_exclusions] == [(None, None, False)]
+
+
+_RS_KOTLIN = [
+    ('configurations.all { resolutionStrategy { eachDependency { useTarget("h:n:1") } } }', [(None, None, False)]),
+    ('configurations.all { resolutionStrategy { dependencySubstitution { substitute(module("g:m")).using(module("h:n:1")) } } }',
+     [("g", "m", False)]),
+    ('configurations { all { resolutionStrategy { dependencySubstitution { all { useTarget("h:n:1") } } } } }', [(None, None, False)]),
+    ('configurations.implementation { resolutionStrategy { eachDependency { useTarget("h:n:1") } } }', [(None, None, False)]),
+]
+
+
+@pytest.mark.parametrize("build,expected", _RS_KOTLIN)
+def test_resolution_strategy_block_forms_record_replacements_in_kotlin(tmp_path, build, expected):
+    app = _edge_of(tmp_path, build, "build.gradle.kts")
+    assert [(e.group, e.artifact, e.certain) for e in app.global_exclusions] == expected
+
+
+def test_a_substitute_with_a_project_inside_the_block_keeps_the_edge_uncertain(tmp_path):
+    for k, (build, name) in enumerate([
+            ("configurations.all { resolutionStrategy { dependencySubstitution { substitute module('g:m') using project(':lib') } } }",
+             "build.gradle"),
+            ('configurations.all { resolutionStrategy { dependencySubstitution { substitute(module("g:m")).using(project(":lib")) } } }',
+             "build.gradle.kts")]):
+        app = _gmods(tmp_path / str(k), _gtree(build, name=name))["app"]
+        assert app.uncertain_project_deps == ["lib"] and app.project_deps == [], build
+
+
+_RS_OWNERS = {
+    "allprojects": "allprojects { configurations.all { %s } }",
+    "subprojects": "subprojects { configurations.all { %s } }",
+    "project-block": "project(':app') { configurations.all { %s } }",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_RS_OWNERS))
+def test_resolution_strategy_block_under_an_owner(tmp_path, name):
+    body = _RS_BODIES["eachDependency"][0]
+    mods = _gmods(tmp_path, _gtree("", root=_RS_OWNERS[name] % body))
+    assert [(e.group, e.artifact, e.certain) for e in mods["app"].global_exclusions] == [(None, None, False)] or \
+        [(e.group, e.artifact, e.certain) for e in mods["app"].global_exclusions] == [(None, None, True)] is False
+    assert all(not e.certain for e in mods["app"].global_exclusions) and mods["app"].global_exclusions
+
+
+def test_resolution_strategy_block_in_an_applied_script(tmp_path):
+    body = _RS_BODIES["substitute"][0]
+    mods = _gmods(tmp_path, _gtree("", root="apply from: 'gradle/x.gradle'",
+                                   extra={"gradle/x.gradle": "configurations.all { %s }" % body}))
+    assert [(e.group, e.artifact, e.certain) for e in mods[""].global_exclusions] == [("g", "m", False)]
+
+
+def test_force_stays_excluded_inside_the_block_and_near_misses_stay_uncertain(tmp_path):
+    ok = _edge_of(tmp_path / "ok", "configurations.all { resolutionStrategy { force '%s'\n forcedModules = ['%s'] } }" % (_SEC, _SEC))
+    assert _arts(ok.dependencies + ok.uncertain_dependencies) == []
+    for k, b in enumerate(["resolutionStrategy { force '%s' }" % _SEC,
+                           "configurations.all { if (c) { resolutionStrategy { force '%s' } } }" % _SEC,
+                           "configurations.all { resolutionStrategy { foo { force '%s' } } }" % _SEC]):
+        app = _edge_of(tmp_path / f"n{k}", b)
+        assert _ART in _arts(app.dependencies + app.uncertain_dependencies), b
+
+
+def test_the_table_has_no_resolution_strategy_block_row():
+    assert "resolutionStrategy" not in {r.name for r in _gradle.EXCLUSIONS}
+
+
+# -- I2: facts inside `${...}` ------------------------------------------------------------------------------------------------
+
+def test_an_exclude_in_interpolated_code_is_an_uncertain_global_exclusion(tmp_path):
+    for k, build in enumerate([
+            'def s = "${configurations.all { exclude group: \'g\', module: \'m\' }}"',
+            'def s = "${x.useTarget(\'h:n:1\')}"',
+            'def s = "${y.transitive = false}"',
+            'def s = "${z.substitute(module(\'g:m\'))}"']):
+        app = _edge_of(tmp_path / str(k), build)
+        assert app.global_exclusions and all(not e.certain for e in app.global_exclusions), build
+
+
+def test_project_references_in_interpolated_code_stay_accounted_for(tmp_path):
+    app = _edge_of(tmp_path, 'def s = "${project(\':lib\').name} ${exclude(group: \'g\')}"')
+    assert app.global_exclusions and app.unresolved_project_deps == [] and app.uncertain_project_deps == ["lib"]
