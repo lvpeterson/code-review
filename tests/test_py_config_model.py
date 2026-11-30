@@ -509,7 +509,7 @@ def test_flask_unlinkable_current_app_write_marks_every_app_incomplete(tmp_path)
         "b.py": "from flask import current_app\ndef f():\n    current_app.config['X'] = 1\n",
     })
     assert apps["app"].complete is False and apps["other"].complete is False
-    assert "X" not in apps["app"].values
+    assert apps["app"].values["X"].state == "unknown"  # the write may have added it to any app
 
 
 def test_flask_helper_created_app_is_included(tmp_path):
@@ -749,7 +749,7 @@ def test_flask_write_through_a_loop_variable_marks_apps_incomplete(tmp_path):
         "from flask import Flask\na = Flask('a')\nb = Flask('b')\n"
         "for x in (a, b):\n    x.config['K'] = 1\n")})
     assert apps["a"].complete is False and apps["b"].complete is False
-    assert "K" not in apps["a"].values
+    assert apps["a"].values["K"].state == "unknown"  # a write through a loop variable may reach either app
 
 
 def test_flask_unlinkable_writes_only_flag_when_the_receiver_could_be_an_app(tmp_path):
@@ -1575,3 +1575,83 @@ def test_a_very_long_class_chain_is_capped_not_a_crash(tmp_path):
     src += "from flask import Flask\napp = Flask(__name__)\napp.config.from_object(C599)\n"
     apps = flask(tmp_path, {"app.py": src})
     assert apps["app"].complete is False
+
+
+# -- fix round 3, step 1: visible writes that cannot be linked to one app ---------------------------
+
+_TWO = ("from flask import Flask\na = Flask('a')\nb = Flask('b')\n"
+        "a.config['DEBUG'] = False\nb.config['DEBUG'] = False\na.config['KEEP'] = 1\nb.config['KEEP'] = 2\n")
+
+
+def _two(tmp_path, other, extra=None):
+    files = {"app.py": _TWO, "other.py": other}
+    files.update(extra or {})
+    return flask(tmp_path, files)
+
+
+def test_an_unlinkable_write_with_a_known_key_makes_that_key_unknown_on_every_app(tmp_path):
+    for i, other in enumerate([
+        "from flask import current_app\ndef f():\n    current_app.config['DEBUG'] = True\n",
+        "def rec(state):\n    state.app.config['DEBUG'] = True\n",
+        "def f(x):\n    x.config.update(DEBUG=True)\nf(get())\n",
+        "def f(x):\n    x.config.setdefault('DEBUG', True)\nf(get())\n",
+    ]):
+        apps = _two(tmp_path / str(i), other)
+        for n in ("a", "b"):
+            v = apps[n].values["DEBUG"]
+            assert v.state == "unknown" and v.value is False and apps[n].complete is False, other
+        assert apps["a"].values["KEEP"].value == 1 and apps["b"].values["KEEP"].value == 2
+
+
+def test_an_unlinkable_write_of_the_same_const_keeps_it_const(tmp_path):
+    files = {"app.py": ("from flask import Flask\na = Flask('a')\nb = Flask('b')\n"
+                        "a.config['DEBUG'] = True\nb.config['DEBUG'] = True\n"),
+             "other.py": "from flask import current_app\ndef f():\n    current_app.config['DEBUG'] = True\n"}
+    apps = flask(tmp_path, files)
+    assert apps["a"].values["DEBUG"].state == "const" and apps["b"].values["DEBUG"].value is True
+    assert apps["a"].complete is False
+
+
+def test_an_unlinkable_write_may_add_a_key(tmp_path):
+    apps = _two(tmp_path, "from flask import current_app\ndef f():\n    current_app.config['NEW'] = 1\n")
+    assert apps["a"].values["NEW"].state == "unknown" and apps["b"].values["NEW"].state == "unknown"
+    assert apps["a"].values["DEBUG"].value is False and apps["a"].values["DEBUG"].state == "const"
+
+
+def test_an_unlinkable_write_with_an_unreadable_key_or_source_makes_every_value_unknown(tmp_path):
+    for i, other in enumerate([
+        "from flask import current_app\ndef f(k):\n    current_app.config[k] = 1\n",
+        "from flask import current_app\ndef f(o):\n    current_app.config.update(o)\n",
+        "from flask import current_app\ndef f():\n    current_app.config.from_object(load())\n",
+        "def f(x):\n    x.config.from_pyfile(name())\nf(get())\n",
+    ]):
+        apps = _two(tmp_path / str(i), other)
+        for n in ("a", "b"):
+            assert all(v.state == "unknown" for v in apps[n].values.values()), other
+
+
+def test_a_linked_write_with_an_unreadable_source_makes_every_value_unknown(tmp_path):
+    for i, body in enumerate(["app.config.from_object(self_cfg())\n", "app.config.update(**opts())\n",
+                              "app.config.from_object(f'cfg.{name()}')\n"]):
+        apps = flask(tmp_path / str(i), {"app.py": _FL + "app.config['DEBUG'] = False\n" + body})
+        assert apps["app"].values["DEBUG"].state == "unknown" and apps["app"].values["DEBUG"].value is False
+        assert apps["app"].complete is False
+
+
+def test_an_escape_without_a_visible_write_keeps_the_consts(tmp_path):
+    apps = flask(tmp_path, {"app.py": _FL + "app.config['DEBUG'] = False\nregistry.append(app)\n"})
+    assert apps["app"].complete is False and apps["app"].values["DEBUG"].state == "const"
+
+
+def test_unlinkable_writes_in_tests_or_under_dev_guards_do_not_count(tmp_path):
+    apps = _two(tmp_path, "from flask import current_app\ndef f():\n    pass\n",
+                {"tests/test_x.py": "from flask import current_app\ncurrent_app.config['DEBUG'] = True\n",
+                 "guarded.py": "from flask import current_app\nif DEBUG:\n    current_app.config['DEBUG'] = True\n"})
+    assert apps["a"].values["DEBUG"].state == "const" and apps["a"].complete is True
+
+
+def test_an_unlinkable_asgi_debug_write(tmp_path):
+    apps = asgi(tmp_path, {"main.py": "from fastapi import FastAPI\napp = FastAPI(title='t', debug=False)\n",
+                           "other.py": "def f(x):\n    x.app.debug = True\n"})
+    a = apps["app"]
+    assert a.kwargs["debug"].state == "unknown" and a.kwargs["title"].value == "t" and a.complete is False

@@ -277,6 +277,7 @@ class _App:
         self.mws: list = []
         self.ctor_done = False
         self.cls: Optional[_ClassRef] = None  # the project class it was built from
+        self.opaque = False  # a config source that cannot be read was applied: no value is certain
 
     def snap(self) -> tuple:
         return (dict(self.vals), self.complete, frozenset(self.ext), tuple(self.mws), dict(self.kwargs))
@@ -306,6 +307,7 @@ def _join_snaps(snaps: list) -> tuple:
 
 class _FuncInfo:
     def __init__(self):
+        self.param_writes: list = []
         self.done = False
         self.hist: dict = {}
         self.returns: list = []
@@ -332,6 +334,7 @@ class _Ctx:
         self._parent_maps: dict = {}
         self._taint_cls: dict = {}
         self.attr_assign: dict = {}  # (id(class), attr) -> payloads assigned to self.attr
+        self.unlinked: list = []  # (group, key or '*', Value or None, file) writes no app could be linked to
         self.self_writes: list = []  # (id(class) or None, group) of unlinked `self.config...` writes
         self._all_done = False
 
@@ -505,6 +508,7 @@ class _Ctx:
         w.bind_params(node, None, None)
         w.block(node.body)
         info.hist, info.returns, info.param_events, info.done = w.hist, w.returns, w.param_events, True
+        info.param_writes = w.param_writes
         return info
 
     def inline(self, fref: _FuncRef, call: ast.Call, caller: "_Walk", self_value: Optional[Value] = None,
@@ -893,6 +897,33 @@ class _Ctx:
         bound = self.project.binding(modname, d.split(".", 1)[0])
         return bound is not None and self.project.module_for_import(modname, bound.split(".")[0]) is None \
             and self.project.module(bound.rsplit(".", 1)[0]) is None
+
+    def effective(self, group: str, apps: list) -> dict:
+        """Each app's config values (Flask) or constructor arguments (ASGI) once opaque sources and
+        writes that no app could be linked to are taken into account."""
+        def soften(v: Value) -> Value:
+            return replace(v, state="unknown", optional=False) if v.state == "const" else _unk(v)
+
+        out = {a.key: dict(a.vals if group == "flask" else a.kwargs) for a in apps}
+        for a in apps:
+            if a.opaque:
+                out[a.key] = {k: soften(v) for k, v in out[a.key].items()}
+        for g, key, val, file in self.unlinked:
+            if g != group or pyenv.is_test_file(file):
+                continue
+            if key == "*":
+                for a in apps:
+                    out[a.key] = {k: soften(v) for k, v in out[a.key].items()}
+                continue
+            if val is not None and val.state == "const" and apps and all(
+                    out[a.key].get(key) is not None and out[a.key][key].state == "const"
+                    and _same(out[a.key][key], val) for a in apps):
+                continue  # every app already holds exactly what the write stores
+            for a in apps:
+                cur = out[a.key].get(key)
+                out[a.key][key] = soften(cur) if cur is not None else Value(
+                    "unknown", val.value if val is not None and val.state == "const" else None, "", 0, None, "")
+        return out
 
     def finish(self) -> None:
         """After every function has run: a `self.config[...]` write in a class that holds an app
@@ -1826,6 +1857,7 @@ class _Walk(_Ev):
         self.outer: Optional[Callable] = None
         self.incomplete = False
         self.param_events = False
+        self.param_writes: list = []
         self.local_apps: set = set()
         self.cls_group: Optional[str] = None  # "flask" / "asgi" when this is a method of an app subclass
         self.nest = 0
@@ -2117,10 +2149,20 @@ class _Walk(_Ev):
             return self.unk(n, rets[0].value)
         return self.unk(n)
 
-    def _link(self, expr, group: str, named: bool = False) -> Optional[_App]:
+    def note_write(self, group: str, writes) -> None:
+        """A write no app could be linked to: what it writes, for every app of the group."""
+        if writes is None or pyenv.is_test_file(self.file):
+            return
+        for key, val in writes():
+            if group in ("flask", "any"):
+                self.ctx.unlinked.append(("flask", key, val, self.file))
+            if group in ("asgi", "any"):
+                self.ctx.unlinked.append(("asgi", key if key == "*" else key.lower(), val, self.file))
+
+    def _link(self, expr, group: str, named: bool = False, writes=None) -> Optional[_App]:
         """The app of `group` that `expr` is. When it cannot be linked, record what it might affect:
         a parameter is covered by the calls that pass the app; anything else that could be an app
-        marks every app of the group incomplete."""
+        marks every app of the group incomplete and, for a write, makes what it writes unknown."""
         v = self.ev(expr)
         p = v.value
         if isinstance(p, (_AppRef, _CfgRef)):
@@ -2128,11 +2170,14 @@ class _Walk(_Ev):
             return app if group in ("any", _GROUP[app.kind]) else None
         if isinstance(p, _ParamRef) and self.standalone and p.name not in ("self", "cls"):
             self.param_events = True
+            if writes is not None:
+                self.param_writes.extend(writes())
         elif v.state == "unknown" and (not isinstance(p, _Ref) or isinstance(p, _ParamRef) or (
                 isinstance(p, _ObjRef) and not p.qualified.rsplit(".", 1)[-1][:1].isupper())):
             # an unresolved call's result (a function, not a constructor) may be an app
             if self._may_be_app(expr, group, named):
                 self.ctx.unresolved.update(("flask", "asgi") if group == "any" else (group,))
+                self.note_write(group, writes)
         return None
 
     def _is_config(self, expr) -> bool:
@@ -2148,10 +2193,10 @@ class _Walk(_Ev):
             return isinstance(self.ev(expr).value, _CfgRef)
         return False
 
-    def _config_app(self, expr) -> Optional[_App]:
+    def _config_app(self, expr, writes=None) -> Optional[_App]:
         if isinstance(expr, ast.Attribute) and expr.attr == "config":
-            return self._link(expr.value, "flask")
-        return self._link(expr, "flask")
+            return self._link(expr.value, "flask", writes=writes)
+        return self._link(expr, "flask", writes=writes)
 
     def _may_be_app(self, expr, group: str, named: bool = False) -> bool:
         """Could an unlinkable receiver be an app of `group`? `self` is one only in a method of an
@@ -2220,41 +2265,56 @@ class _Walk(_Ev):
                     for k, x in v.value.items()]
         return None
 
+    def _update_pairs(self, attr: str, c: ast.Call) -> tuple:
+        """The (key, Value) pairs `update`/`from_mapping` set, and whether all of them were readable."""
+        pairs: list = []
+        ok = len(c.args) <= 1 and not any(isinstance(a, ast.Starred) for a in c.args)
+        for a in c.args[:1] + [k.value for k in c.keywords if k.arg is None]:
+            sub = self._pairs_of(a, c)
+            if sub is None:
+                ok = False
+            else:
+                pairs.extend(sub)
+        for kw in c.keywords:
+            if kw.arg is not None:
+                pairs.append((kw.arg, self.stamp(self.ev(kw.value), kw.value, c)))
+        return [(k, v) for k, v in pairs if attr != "from_mapping" or k.isupper()], ok
+
+    def _config_writes(self, attr: str, c: ast.Call) -> list:
+        """What a config method writes, as (key or '*', Value or None)."""
+        if attr in ("update", "from_mapping"):
+            pairs, ok = self._update_pairs(attr, c)
+            return pairs + ([] if ok else [("*", None)])
+        if attr == "setdefault" and len(c.args) >= 2 and _str_const(c.args[0]) is not None:
+            return [(_str_const(c.args[0]), self.stamp(self.ev(c.args[1]), c.args[1], c))]
+        return [("*", None)]
+
     def _config_call(self, base, attr: str, c: ast.Call) -> None:
-        app = self._config_app(base)
+        app = self._config_app(base, lambda: self._config_writes(attr, c))
         if app is None:
             return
         if attr in _UNREADABLE_SOURCES:
             app.complete = False
             self.ctx.sources.append((self.file, c.lineno, attr))
         elif attr in ("update", "from_mapping"):
-            pairs: list = []
-            ok = len(c.args) <= 1 and not any(isinstance(a, ast.Starred) for a in c.args)
-            for a in c.args[:1] + [k.value for k in c.keywords if k.arg is None]:
-                sub = self._pairs_of(a, c)
-                if sub is None:
-                    ok = False
-                else:
-                    pairs.extend(sub)
-            for kw in c.keywords:
-                if kw.arg is not None:
-                    pairs.append((kw.arg, self.stamp(self.ev(kw.value), kw.value, c)))
+            pairs, ok = self._update_pairs(attr, c)
             for k, v in pairs:
-                if attr == "from_mapping" and not k.isupper():
-                    continue
                 self._cfg_set(app, k, v)
             if not ok:
                 app.complete = False
+                app.opaque = True
         elif attr == "setdefault":
             k = _str_const(c.args[0]) if c.args else None
             if k is None or len(c.args) < 2:
                 app.complete = False
+                app.opaque = True
             elif k not in app.vals:
                 self._cfg_set(app, k, self.stamp(self.ev(c.args[1]), c.args[1], c))
         elif attr == "from_object":
             self._from_object(app, c)
         else:
             app.complete = False
+            app.opaque = True
 
     def _module_of(self, expr):
         d = _dotted(expr)
@@ -2309,10 +2369,16 @@ class _Walk(_Ev):
             if k.isupper():
                 self._cfg_set(app, k, v)
 
+    @staticmethod
+    def _opaque(app: _App) -> None:
+        """A config source that cannot be read was applied: it may have set or replaced any key."""
+        app.complete = False
+        app.opaque = True
+
     def _from_object(self, app: _App, c: ast.Call) -> None:
         arg = c.args[0] if len(c.args) == 1 and not c.keywords and not isinstance(c.args[0], ast.Starred) else None
         if arg is None:
-            app.complete = False
+            self._opaque(app)
             return
         s = _str_const(arg)
         if s is not None:
@@ -2324,7 +2390,7 @@ class _Walk(_Ev):
             m = self.project.module(mod) if mod else None
             tmi = self.ctx.module(m.name) if m is not None else None
             if tmi is None:
-                app.complete = False
+                self._opaque(app)
                 return
             if pyenv.is_dev_module(m.pf.rel) or pyenv.is_dev_class(attr):
                 return
@@ -2332,7 +2398,7 @@ class _Walk(_Ev):
             if v is not None and isinstance(v.value, _ClassRef):
                 self._apply_class(app, v.value)
             else:
-                app.complete = False
+                self._opaque(app)
             return
         m = self._module_of(arg) if isinstance(arg, (ast.Name, ast.Attribute)) else None
         v = self.ev(arg)
@@ -2344,7 +2410,7 @@ class _Walk(_Ev):
         elif m is not None and not isinstance(p, _Ref):
             self._apply_module(app, m)
         else:
-            app.complete = False
+            self._opaque(app)
 
     # -- extensions and calls that receive an app --
 
@@ -2440,8 +2506,12 @@ class _Walk(_Ev):
             if isinstance(p, _FuncRef):
                 mi2 = self.ctx.module(p.module)
                 if mi2 is not None and mi2.done:
-                    if self.ctx.func_info(p).param_events:
+                    info = self.ctx.func_info(p)
+                    if info.param_events:
                         self.ctx.unresolved.update(("flask", "asgi"))
+                        for key, val in info.param_writes:
+                            self.ctx.unlinked.append(("flask", key, val, p.module))
+                            self.ctx.unlinked.append(("asgi", key if key == "*" else key.lower(), val, p.module))
                 elif mi2 is not None:
                     self.inline_call(p, c)  # same module, still running: run it with these arguments
             return
@@ -2695,12 +2765,13 @@ class _Walk(_Ev):
 
     def _subscript_store(self, t: ast.Subscript, vnode, v: Optional[Value], st, aug: bool) -> None:
         if self._is_config(t.value):
-            app = self._config_app(t.value)
+            k = _str_const(t.slice)
+            val = None if v is None or aug else self.stamp(v, vnode, st)
+            app = self._config_app(t.value, lambda: [(k or "*", val)])
             if app is None:
                 return
-            k = _str_const(t.slice)
             if k is None:
-                app.complete = False
+                self._opaque(app)
             elif aug and v is None and vnode is not None:
                 cur = app.vals.get(k)
                 r = self._arith(st, st.op, cur, self.ev(vnode)) if cur is not None else self.unk(st)
@@ -2720,10 +2791,11 @@ class _Walk(_Ev):
                     v.value if v is not None else None)
         if attr not in _FLASK_PROPS and attr != "config":
             return
-        app = self._link(t.value, "any" if attr == "debug" else "flask", named=True)
+        val = self.stamp(v if v is not None else self.unk(st), vnode, st)
+        app = self._link(t.value, "any" if attr == "debug" else "flask", named=True,
+                         writes=lambda: [(_FLASK_PROPS.get(attr, "*"), val if attr != "config" else None)])
         if app is None:
             return
-        val = self.stamp(v if v is not None else self.unk(st), vnode, st)
         if app.kind != "flask":
             app.kwargs["debug"] = val  # the only property an ASGI app maps onto a constructor argument
         elif attr == "config":
@@ -3050,12 +3122,10 @@ def django_settings(project: PyProject) -> list:
 def flask_apps(project: PyProject) -> list:
     ctx = _ctx(project)
     ctx.finish()
-    out = []
-    for a in ctx.apps.values():
-        if a.kind != "flask" or pyenv.is_test_file(a.file):
-            continue
-        out.append(FlaskApp(a.name, a.mod, a.file, a.line, a.complete and "flask" not in ctx.unresolved,
-                            dict(a.vals), frozenset(a.ext)))
+    apps = [a for a in ctx.apps.values() if a.kind == "flask" and not pyenv.is_test_file(a.file)]
+    values = ctx.effective("flask", apps)
+    out = [FlaskApp(a.name, a.mod, a.file, a.line, a.complete and "flask" not in ctx.unresolved,
+                    values[a.key], frozenset(a.ext)) for a in apps]
     return sorted(out, key=lambda a: (a.file, a.line))
 
 
@@ -3063,12 +3133,10 @@ def flask_apps(project: PyProject) -> list:
 def asgi_apps(project: PyProject) -> list:
     ctx = _ctx(project)
     ctx.finish()
-    out = []
-    for a in ctx.apps.values():
-        if a.kind == "flask" or pyenv.is_test_file(a.file):
-            continue
-        out.append(AsgiApp(a.name, a.mod, a.file, a.line, a.kind, dict(a.kwargs), list(a.mws),
-                           a.complete and "asgi" not in ctx.unresolved))
+    apps = [a for a in ctx.apps.values() if a.kind != "flask" and not pyenv.is_test_file(a.file)]
+    values = ctx.effective("asgi", apps)
+    out = [AsgiApp(a.name, a.mod, a.file, a.line, a.kind, values[a.key], list(a.mws),
+                   a.complete and "asgi" not in ctx.unresolved) for a in apps]
     return sorted(out, key=lambda a: (a.file, a.line))
 
 
