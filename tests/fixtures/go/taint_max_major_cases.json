@@ -1,0 +1,34 @@
+{
+  "$comment": "max_major cases on a synthetic catalog, asserted identically by tests/test_go_taint_tables.py and tools/go-ir/internal/tables/taint_test.go. A row with max_major N matches an unversioned path (major 1) or a path with a /vM element, M <= N. expect is the $comment of the row that must match, or null.",
+  "taint": {
+    "sinks": [
+      {"pkg": "example.com/lib", "recv": null, "name": "F", "class": "sql", "args": [0], "when": "always", "max_major": 2, "$comment": "lib-v1v2"},
+      {"pkg": "example.com/lib/v3", "recv": null, "name": "F", "class": "sql", "args": [1], "when": "always", "$comment": "lib-v3-exact"},
+      {"pkg": "example.com/lib/sub", "recv": null, "name": "G", "class": "sql", "args": [0], "when": "always", "max_major": 2, "$comment": "sub-v1v2"},
+      {"pkg": "example.com/one", "recv": null, "name": "F", "class": "sql", "args": [0], "when": "always", "max_major": 1, "$comment": "one-v1"},
+      {"pkg": "example.com/open", "recv": null, "name": "F", "class": "sql", "args": [0], "when": "always", "$comment": "open-any"}
+    ],
+    "propagators": [
+      {"pkg": "example.com/lib", "recv": null, "name": "F", "max_major": 2, "$comment": "prop-F-v1v2"},
+      {"pkg": "example.com/lib", "recv": "*", "name": "*", "$comment": "wild"}
+    ]
+  },
+  "cases": [
+    {"section": "sinks", "pkg": "example.com/lib", "recv": null, "name": "F", "expect": "lib-v1v2"},
+    {"section": "sinks", "pkg": "example.com/lib/v2", "recv": null, "name": "F", "expect": "lib-v1v2"},
+    {"section": "sinks", "pkg": "example.com/lib/v3", "recv": null, "name": "F", "expect": "lib-v3-exact"},
+    {"section": "sinks", "pkg": "example.com/lib/v4", "recv": null, "name": "F", "expect": null},
+    {"section": "sinks", "pkg": "example.com/lib/v10", "recv": null, "name": "F", "expect": null},
+    {"section": "sinks", "pkg": "example.com/lib/v1", "recv": null, "name": "F", "expect": null},
+    {"section": "sinks", "pkg": "example.com/lib/sub", "recv": null, "name": "G", "expect": "sub-v1v2"},
+    {"section": "sinks", "pkg": "example.com/lib/v2/sub", "recv": null, "name": "G", "expect": "sub-v1v2"},
+    {"section": "sinks", "pkg": "example.com/lib/v3/sub", "recv": null, "name": "G", "expect": null},
+    {"section": "sinks", "pkg": "example.com/one", "recv": null, "name": "F", "expect": "one-v1"},
+    {"section": "sinks", "pkg": "example.com/one/v2", "recv": null, "name": "F", "expect": null},
+    {"section": "sinks", "pkg": "example.com/open/v7", "recv": null, "name": "F", "expect": "open-any"},
+    {"section": "propagators", "pkg": "example.com/lib", "recv": null, "name": "F", "expect": "prop-F-v1v2"},
+    {"section": "propagators", "pkg": "example.com/lib/v2", "recv": null, "name": "F", "expect": "prop-F-v1v2"},
+    {"section": "propagators", "pkg": "example.com/lib/v3", "recv": null, "name": "F", "expect": "wild"},
+    {"section": "propagators", "pkg": "example.com/lib/v3", "recv": "T", "name": "M", "expect": "wild"}
+  ]
+}

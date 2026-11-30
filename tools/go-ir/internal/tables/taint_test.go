@@ -83,6 +83,15 @@ func rowAsMap(t *testing.T, r Row) map[string]any {
 func checkLookup(t *testing.T, tb *Tables, l lookup) {
 	t.Helper()
 	row, ok := tb.Taint.Match(l.Section, str(l.Pkg), str(l.Recv), l.Name)
+	if w, has := l.Expect["when"].(string); has && l.Expect != nil {
+		ok = false
+		for _, r := range tb.Taint.MatchAll(l.Section, str(l.Pkg), str(l.Recv), l.Name) {
+			if r.When == w {
+				row, ok = r, true
+				break
+			}
+		}
+	}
 	if l.Expect == nil {
 		if ok {
 			t.Errorf("%s %v %v.%s: matched %+v, want none", l.Section, str(l.Pkg), str(l.Recv), l.Name, row)
@@ -197,7 +206,7 @@ func TestTaintAnAPIWithTwoSinkClassesReturnsEveryRow(t *testing.T) {
 			multi[r.Name] = true
 		}
 	}
-	if len(multi) != 3 || !multi["ParseFiles"] || !multi["ParseGlob"] || !multi["ParseFS"] {
+	if len(multi) != 4 || !multi["ParseFiles"] || !multi["ParseGlob"] || !multi["ParseFS"] || !multi["Select"] {
 		t.Errorf("APIs with several sink rows: %v", multi)
 	}
 	if rows := tb.Taint.MatchAll("sinks", "os", "", "NoSuchFunction"); len(rows) != 0 {
@@ -248,8 +257,11 @@ func TestTaintShapeAndDuplicates(t *testing.T) {
 		var keys []string
 		for _, r := range rows {
 			k := dupKey{r.Pkg, str(r.Recv), r.Name, ""}
-			if sec == "sinks" {
-				k.class = r.Class
+			switch sec {
+			case "sinks":
+				k.class = r.Class + "/" + r.When
+			case "identity":
+				k.class = r.Yields
 			}
 			if seen[k] {
 				t.Errorf("duplicate %s row %+v", sec, k)
@@ -671,19 +683,37 @@ func sortedStrings(v any) []string {
 	return out
 }
 
+func posList(v any) []int {
+	var out []int
+	if l, ok := v.([]any); ok {
+		for _, x := range l {
+			out = append(out, int(x.(float64)))
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
 func checkExpect(t *testing.T, tb *Tables, e sigEntry, x map[string]any) {
 	t.Helper()
 	sec := x["section"].(string)
 	rows := tb.Taint.MatchAll(sec, e.Pkg, str(e.Recv), e.Name)
-	if c, ok := x["class"].(string); ok {
-		var keep []Row
-		for _, r := range rows {
-			if r.Class == c {
-				keep = append(keep, r)
+	var keep []Row
+	for _, r := range rows {
+		if c, ok := x["class"].(string); ok && r.Class != c {
+			continue
+		}
+		if w, ok := x["when"].(string); ok && sec == "sinks" && r.When != w {
+			continue
+		}
+		if sec == "identity" && x["absent"] == nil {
+			if (x["yields"] == "arg") != strings.HasPrefix(r.Yields, "arg:") || (x["yields"] != "arg" && r.Yields != x["yields"]) {
+				continue
 			}
 		}
-		rows = keep
+		keep = append(keep, r)
 	}
+	rows = keep
 	label := e.label() + " " + sec
 	if abs, _ := x["absent"].(bool); abs {
 		if len(rows) != 0 {
@@ -696,17 +726,28 @@ func checkExpect(t *testing.T, tb *Tables, e sigEntry, x map[string]any) {
 		return
 	}
 	r := rows[0]
+	posIs := func(what string, got *int, want any) {
+		if got == nil || float64(*got) != want.(float64) {
+			t.Errorf("%s: exact %s position %v, want %v", label, what, got, want)
+		}
+	}
 	keyOK := func() {
 		if k, ok := x["key"].(string); ok {
 			if r.KeyArg == nil || e.param(t, *r.KeyArg, "key_arg") != k {
 				t.Errorf("%s: key_arg %v, want parameter %s", label, r.KeyArg, k)
 			}
+			posIs("key", r.KeyArg, x["key_pos"])
 		}
 	}
 	switch sec {
 	case "sinks", "data_access", "persist", "serializers":
 		if got, want := e.argNames(t, r.Args, "args"), sortedStrings(x["args"]); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: args point at %v, want %v", label, got, want)
+		}
+		got := append([]int{}, r.Args...)
+		sort.Ints(got)
+		if want := posList(x["pos"]); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: exact positions %v, want %v", label, got, want)
 		}
 		if w, ok := x["when"].(string); ok && r.When != w {
 			t.Errorf("%s: when %q, want %q", label, r.When, w)
@@ -715,11 +756,17 @@ func checkExpect(t *testing.T, tb *Tables, e sigEntry, x map[string]any) {
 		if _, ok := x["key"]; !ok && sec == "sinks" && r.KeyArg != nil {
 			t.Errorf("%s: unexpected key_arg", label)
 		}
-		if w, ok := x["writer"].(string); ok && (r.WriterArg == nil || e.param(t, *r.WriterArg, "writer_arg") != w) {
-			t.Errorf("%s: writer_arg %v, want %s", label, r.WriterArg, w)
+		if w, ok := x["writer"].(string); ok {
+			if r.WriterArg == nil || e.param(t, *r.WriterArg, "writer_arg") != w {
+				t.Errorf("%s: writer_arg %v, want %s", label, r.WriterArg, w)
+			}
+			posIs("writer", r.WriterArg, x["writer_pos"])
 		}
-		if w, ok := x["target"].(string); ok && (r.TargetArg == nil || e.param(t, *r.TargetArg, "target_arg") != w) {
-			t.Errorf("%s: target_arg %v, want %s", label, r.TargetArg, w)
+		if w, ok := x["target"].(string); ok {
+			if r.TargetArg == nil || e.param(t, *r.TargetArg, "target_arg") != w {
+				t.Errorf("%s: target_arg %v, want %s", label, r.TargetArg, w)
+			}
+			posIs("target", r.TargetArg, x["target_pos"])
 		}
 	case "sources", "identity":
 		if sec == "sources" {
@@ -739,15 +786,20 @@ func checkExpect(t *testing.T, tb *Tables, e sigEntry, x map[string]any) {
 			var n int
 			if _, err := fmt.Sscanf(r.Yields, "arg:%d", &n); err != nil {
 				t.Errorf("%s: yields %q, want arg:<n>", label, r.Yields)
-			} else if got := e.param(t, n, "yields"); got != x["target"] {
-				t.Errorf("%s: yields parameter %s, want %v", label, got, x["target"])
+			} else {
+				if got := e.param(t, n, "yields"); got != x["target"] {
+					t.Errorf("%s: yields parameter %s, want %v", label, got, x["target"])
+				}
+				if float64(n) != x["target_pos"].(float64) {
+					t.Errorf("%s: exact target position %d, want %v", label, n, x["target_pos"])
+				}
 			}
 		} else if r.Yields != x["yields"] {
 			t.Errorf("%s: yields %q, want %v", label, r.Yields, x["yields"])
 		}
 		keyOK()
 	case "sanitizers":
-		if !reflect.DeepEqual(append([]string{}, r.Cleans...), sortedStrings(x["cleans"])) && !sameSet(r.Cleans, sortedStrings(x["cleans"])) {
+		if !sameSet(r.Cleans, sortedStrings(x["cleans"])) {
 			t.Errorf("%s: cleans %v", label, r.Cleans)
 		}
 		if r.Result == nil || float64(*r.Result) != x["result"] {
@@ -789,12 +841,29 @@ func TestTaintThirdPartyRowsMatchDocumentedSignatures(t *testing.T) {
 func TestTaintUnverifiedIdentityRowsAreAbsent(t *testing.T) {
 	tb := readTaint(t)
 	for _, r := range tb.Taint.Identity {
-		if r.Name == "ParseUnverified" || r.Name == "ExtractClaimsFromToken" || (r.Name == "Claims" && str(r.Recv) == "Token") {
+		if r.Name == "ParseUnverified" || r.Name == "ExtractClaimsFromToken" || (r.Name == "Claims" && str(r.Recv) == "Token") ||
+			r.Name == "GetSubject" || r.Name == "GetIssuer" || r.Name == "GetAudience" {
 			t.Errorf("unsafe identity row %+v", r)
 		}
-		verifying := r.Name == "Parse" || r.Name == "ParseWithClaims" || r.Name == "Verify" || r.Name == "VerifyRequest" || r.Name == "VerifyToken"
+		verifying := r.Name == "Parse" || r.Name == "ParseWithClaims" || r.Name == "Verify" || r.Name == "VerifyRequest" ||
+			r.Name == "VerifyToken" || (r.Pkg == "github.com/go-chi/jwtauth" && r.Name == "FromContext")
 		if verifying != (r.VerifiedBy == "err_or_valid") {
 			t.Errorf("verified_by on %+v", r)
+		}
+	}
+	// T3-l: a verified parse covers the returned token and, for ParseWithClaims, the claims target
+	for _, pkg := range []string{"github.com/golang-jwt/jwt", "github.com/dgrijalva/jwt-go"} {
+		for _, recv := range []string{"", "Parser"} {
+			for name, want := range map[string][]string{"ParseWithClaims": {"arg:1", "result"}, "Parse": {"result"}} {
+				var got []string
+				for _, r := range tb.Taint.MatchAll("identity", pkg, recv, name) {
+					got = append(got, r.Yields)
+				}
+				sort.Strings(got)
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("%s %s.%s yields %v, want %v", pkg, recv, name, got, want)
+				}
+			}
 		}
 	}
 }
@@ -818,4 +887,82 @@ func TestTaintVersionRowKeepsEveryClass(t *testing.T) {
 			}
 		}
 	}
+}
+
+// ---- max_major (T3-h) -----------------------------------------------------------------------------
+
+func TestTaintMaxMajorLimitsVersionLessRows(t *testing.T) {
+	data, err := os.ReadFile("../../../../tests/fixtures/go/taint_max_major_cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Taint Taint `json:"taint"`
+		Cases []struct {
+			Section string  `json:"section"`
+			Pkg     string  `json:"pkg"`
+			Recv    *string `json:"recv"`
+			Name    string  `json:"name"`
+			Expect  *string `json:"expect"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(data, &f); err != nil {
+		t.Fatal(err)
+	}
+	for _, indexed := range []bool{true, false} {
+		tt := f.Taint
+		if indexed {
+			tt.buildIndex()
+		}
+		for _, c := range f.Cases {
+			row, ok := tt.Match(c.Section, c.Pkg, str(c.Recv), c.Name)
+			switch {
+			case c.Expect == nil && ok:
+				t.Errorf("indexed=%v %s %s.%s: matched %q, want none", indexed, c.Pkg, str(c.Recv), c.Name, row.Comment)
+			case c.Expect != nil && (!ok || row.Comment != *c.Expect):
+				t.Errorf("indexed=%v %s %s.%s: got %q (%v), want %q", indexed, c.Pkg, str(c.Recv), c.Name, row.Comment, ok, *c.Expect)
+			}
+		}
+	}
+}
+
+func TestTaintMaxMajorInTheCatalog(t *testing.T) {
+	tb := readTaint(t)
+	for _, sec := range sections {
+		for _, r := range rowsOf(tb, sec) {
+			if r.MaxMajor != nil && (*r.MaxMajor < 1 || sec == "propagators") {
+				t.Errorf("bad max_major on %s %+v", sec, r)
+			}
+			if r.Pkg == "github.com/gofiber/fiber" && (r.MaxMajor == nil || *r.MaxMajor != 2) {
+				t.Errorf("version-less fiber row without max_major 2: %s %+v", sec, r)
+			}
+			if r.Pkg != "github.com/gofiber/fiber" && r.MaxMajor != nil {
+				t.Errorf("max_major outside the version-less fiber rows: %s %+v", sec, r)
+			}
+		}
+	}
+}
+
+func TestTaintSignatureEvidenceLabels(t *testing.T) {
+	data, err := os.ReadFile(repoSignatures)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Entries []sigEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(data, &f); err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, e := range f.Entries {
+		counts[e.Evidence]++
+		if e.Evidence == "docs" && (str(e.Recv) == "ValueBinder" || strings.Contains(e.Pkg, "v4/pgxpool") || e.Pkg == "github.com/gofiber/fiber/v3" || e.Pkg == "github.com/gin-gonic/gin") {
+			t.Errorf("%s: not marked [V] by name", e.label())
+		}
+	}
+	if len(counts) != 3 || counts["docs"] == 0 || counts["docs-summary"] == 0 || counts["unverified"] == 0 {
+		t.Errorf("evidence labels %v: want exactly docs, docs-summary and unverified", counts)
+	}
+	t.Logf("evidence labels: %v", counts)
 }

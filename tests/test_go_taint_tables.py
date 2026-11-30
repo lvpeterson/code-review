@@ -22,7 +22,7 @@ SECTIONS = LIST_SECTIONS + ("data_access",)
 NO_SINK_CLASSES = {"object_id", "model_write"}
 PARSER_CLEANS = CLASSES - NO_SINK_CLASSES
 WHEN = ("always", "string_only", "html_response", "response_writer", "shell_aware", "interface_target",
-        "nosql_filter", "location_header", "map_keys")
+        "nosql_filter", "location_header", "map_keys", "select_columns")
 
 
 def taint():
@@ -67,7 +67,7 @@ def test_every_row_is_a_matcher_with_its_section_fields():
     for sec in SECTIONS:
         assert rows(sec), sec
         for r in rows(sec):
-            allowed = {"pkg", "recv", "name", "$comment"} | required[sec] | optional.get(sec, set())
+            allowed = {"pkg", "recv", "name", "$comment", "max_major"} | required[sec] | optional.get(sec, set())
             assert {"pkg", "recv", "name"} | required[sec] <= set(r), (sec, r)
             assert set(r) <= allowed, (sec, r, set(r) - allowed)
             assert isinstance(r["pkg"], str) and r["pkg"], (sec, r)
@@ -99,9 +99,10 @@ def test_field_domains():
 
 
 def test_no_duplicate_rows():
-    """One row per API in every section; a sink may list an API once per class."""
+    """One row per API in every section; a sink may list an API once per (class, condition), identity once per yields."""
     for sec in SECTIONS:
-        keys = [_key(r) + ((r["class"],) if sec == "sinks" else ()) for r in rows(sec)]
+        keys = [_key(r) + ((r["class"], r["when"]) if sec == "sinks" else (r["yields"],) if sec == "identity" else ())
+                for r in rows(sec)]
         dup = {k for k in keys if keys.count(k) > 1}
         assert not dup, (sec, dup)
 
@@ -118,7 +119,12 @@ def test_an_api_with_two_sink_classes_returns_every_row():
             assert t.taint_match("sinks", pkg, recv, name) == both[0]
     multi = {(r["pkg"], r["recv"], r["name"]) for r in rows("sinks")
              if sum(1 for q in rows("sinks") if _key(q) == _key(r)) > 1}
-    assert {k[2] for k in multi} == {"ParseFiles", "ParseGlob", "ParseFS"}
+    assert {k[2] for k in multi} == {"ParseFiles", "ParseGlob", "ParseFS", "Select"}
+    for sec in SECTIONS:
+        if sec in ("sinks", "identity"):
+            continue
+        keys = [_key(r) for r in rows(sec)]
+        assert len(keys) == len(set(keys)), sec
     assert t.taint_match_all("sinks", "os", None, "NoSuchFunction") == []
     assert t.taint_match_all("sinks", None, None, "ParseFiles") == []
     with pytest.raises(KeyError):
@@ -238,6 +244,9 @@ def test_shared_lookup_cases(case):
 @pytest.mark.parametrize("api", SPEC_APIS, ids=lambda a: a["spec"] + "|" + _label(a))
 def test_every_spec_api_has_its_row(api):
     got = match(api["section"], api["pkg"], api["recv"], api["name"])
+    if api["expect"] and "when" in api["expect"]:
+        both = load_tables().taint_match_all(api["section"], api["pkg"], api["recv"], api["name"])
+        got = next((r for r in both if r["when"] == api["expect"]["when"]), None)
     if api["expect"] is None:
         assert got is None, got
     else:
@@ -370,7 +379,7 @@ def test_pgx_receivers():
     for p in ("github.com/jackc/pgx/v4", "github.com/jackc/pgx/v5"):
         for rc in ("Conn", "Tx"):
             assert match("sinks", p, rc, "Query")["args"] == [1]
-            assert match("sinks", p, rc, "Prepare")["args"] == [1, 2]
+            assert match("sinks", p, rc, "Prepare")["args"] == [2]
         assert match("sinks", p + "/pgxpool", "Pool", "Exec")["args"] == [1]
         assert match("sinks", p + "/pgxpool", "Conn", "Exec")["args"] == [1]
         assert match("sinks", p + "/pgxpool", "Tx", "Exec")["args"] == [1]
@@ -383,9 +392,10 @@ def test_placeholder_arguments_are_never_sql_sinks():
                         "github.com/jackc/pgx/v4"):
             assert -1 not in r["args"], r
     for r in rows("sinks"):
-        if r["pkg"] in ("gorm.io/gorm", "github.com/jinzhu/gorm") and r["recv"] == "DB" and r["name"] not in (
-                "Distinct", "Select", "Omit", "Preload"):
-            assert -1 not in r["args"], r
+        if r["pkg"] in ("gorm.io/gorm", "github.com/jinzhu/gorm") and r["recv"] == "DB" and -1 in r["args"]:
+            # T3-j: the variadic arguments of Select (condition select_columns), Omit's column names, and Distinct's
+            # column names; Preload lists index 1 (its condition), not -1
+            assert r["when"] == "select_columns" and r["name"] == "Select" or r["name"] in ("Omit", "Distinct"), r
 
 
 def test_gorm_condition_methods_are_string_only_and_raw_exec_are_always():
@@ -395,6 +405,10 @@ def test_gorm_condition_methods_are_string_only_and_raw_exec_are_always():
         for n in ("Where", "Or", "Not", "Having", "Find", "First", "Order", "Group", "Select", "Joins", "Table"):
             assert match("sinks", p, "DB", n)["when"] == "string_only", n
         assert match("sinks", p, "DB", "Where")["args"] == [0]
+        assert match("sinks", p, "DB", "Select")["when"] == "string_only"
+        assert match("sinks", p, "DB", "Select")["args"] == [0]
+        cols = [r for r in load_tables().taint_match_all("sinks", p, "DB", "Select") if r["when"] == "select_columns"]
+        assert len(cols) == 1 and cols[0]["args"] == [-1] and cols[0]["class"] == "sql"
         assert match("sinks", p, "DB", "First")["args"] == [1]
 
 
@@ -448,6 +462,10 @@ def _check_expect(e, x):
     rows_ = load_tables().taint_match_all(sec, e["pkg"], e["recv"], e["name"])
     if "class" in x:
         rows_ = [r for r in rows_ if r.get("class") == x["class"]]
+    if sec == "sinks" and "when" in x:
+        rows_ = [r for r in rows_ if r["when"] == x["when"]]
+    if sec == "identity" and not x.get("absent"):
+        rows_ = [r for r in rows_ if (r["yields"].startswith("arg:") if x["yields"] == "arg" else r["yields"] == x["yields"])]
     label = _ev(e) + " " + sec
     if x.get("absent"):
         assert not rows_, (label, rows_)
@@ -458,6 +476,7 @@ def _check_expect(e, x):
     if sec in ("sinks", "data_access", "persist", "serializers"):
         got = {_param(e, a, "args") for a in r["args"]}
         assert got == set(x["args"]), (label, got, x["args"])
+        assert sorted(r["args"]) == sorted(x["pos"]), (label, "exact positions", r["args"], x["pos"])
         if "when" in x:
             assert r["when"] == x["when"], (label, r["when"])
         if "key" in x:
@@ -474,16 +493,22 @@ def _check_expect(e, x):
             assert r["yields"] == x["yields"], (label, r["yields"])
         if "key" in x:
             assert r["key_arg"] is not None and _param(e, r["key_arg"], "key_arg") == x["key"], (label, r)
+            assert r["key_arg"] == x["key_pos"], (label, "exact key position", r["key_arg"], x["key_pos"])
         else:
             assert r["key_arg"] is None, (label, r)
+        if x["yields"] == "arg":
+            assert int(r["yields"][4:]) == x["target_pos"], (label, "exact target position", r["yields"], x["target_pos"])
     elif sec == "identity":
         if x["yields"] == "arg":
             assert r["yields"].startswith("arg:") and _param(e, int(r["yields"][4:]), "yields") == x["target"], (label, r)
         else:
             assert r["yields"] == x["yields"], (label, r)
         assert r.get("verified_by") == x.get("verified_by"), (label, r)
+        if x["yields"] == "arg":
+            assert int(r["yields"][4:]) == x["target_pos"], (label, "exact claims position", r["yields"], x["target_pos"])
         if "key" in x:
             assert r["key_arg"] is not None and _param(e, r["key_arg"], "key_arg") == x["key"], (label, r)
+            assert r["key_arg"] == x["key_pos"], (label, "exact key position", r["key_arg"], x["key_pos"])
     elif sec == "sanitizers":
         assert set(r["cleans"]) == set(x["cleans"]) and r["result"] == x["result"], (label, r)
     else:
@@ -491,6 +516,7 @@ def _check_expect(e, x):
     for field, k in (("writer_arg", "writer"), ("target_arg", "target")):
         if sec == "sinks" and k in x:
             assert _param(e, r[field], field) == x[k], (label, r)
+            assert r[field] == x[k + "_pos"], (label, "exact position", field, r[field], x[k + "_pos"])
 
 
 @pytest.mark.parametrize("entry", SIGNATURES, ids=_ev)
@@ -515,16 +541,24 @@ def test_signature_fixture_keeps_the_negative_cases():
 
 
 def test_unverified_jwt_and_claim_getters_are_never_identity():
+    verifying = ("Parse", "ParseWithClaims", "Verify", "VerifyRequest", "VerifyToken")
     for r in rows("identity"):
         assert not (r["name"] == "Claims" and r["recv"] == "Token"), r
         assert r["name"] not in ("GetSubject", "GetIssuer", "GetAudience"), r
         assert r["name"] != "ParseUnverified", r
         assert r["name"] != "ExtractClaimsFromToken", r
-    for r in rows("identity"):
-        if r["name"] in ("Parse", "ParseWithClaims", "Verify", "VerifyRequest", "VerifyToken"):
+        jwtauth_ctx = r["pkg"] == "github.com/go-chi/jwtauth" and r["name"] == "FromContext"
+        if r["name"] in verifying or jwtauth_ctx:
             assert r.get("verified_by") == "err_or_valid", r
         else:
             assert "verified_by" not in r, r
+    # T3-l: a verified parse covers the returned token and, for ParseWithClaims, the claims target too
+    for pkg in ("github.com/golang-jwt/jwt", "github.com/dgrijalva/jwt-go"):
+        for recv in (None, "Parser"):
+            got = {r["yields"] for r in load_tables().taint_match_all("identity", pkg, recv, "ParseWithClaims")}
+            assert got == {"result", "arg:1"}, (pkg, recv, got)
+            got = {r["yields"] for r in load_tables().taint_match_all("identity", pkg, recv, "Parse")}
+            assert got == {"result"}, (pkg, recv, got)
 
 
 def test_a_version_row_never_loses_a_class_of_the_version_less_row():
@@ -537,3 +571,50 @@ def test_a_version_row_never_loses_a_class_of_the_version_less_row():
         for base in pkg_candidates(pkg)[1:]:
             lost = by.get((base, recv, name), set()) - classes
             assert not lost, (pkg, recv, name, lost)
+
+
+def test_signature_evidence_labels_use_three_values():
+    labels = {e["evidence"] for e in SIGNATURES}
+    assert labels == {"docs", "docs-summary", "unverified"}, labels
+    # docs only where api-signatures.md marks the API [V] by name
+    for e in SIGNATURES:
+        if e["evidence"] == "docs":
+            assert e["recv"] != "ValueBinder", _ev(e)
+            assert "v4/pgxpool" not in e["pkg"], _ev(e)
+            assert not (e["pkg"] == "github.com/gofiber/fiber/v3"), _ev(e)
+            assert not (e["pkg"] == "github.com/gin-gonic/gin"), _ev(e)
+
+
+# ------------------------------------------------------------------ max_major (T3-h)
+
+MAX_MAJOR = json.loads((FIXTURES / "taint_max_major_cases.json").read_text(encoding="utf-8"))
+
+
+def _synthetic_tables():
+    from languages.go.tables import Tables, _build_taint_index
+    taint = {sec: [] for sec in ("sources", "sinks", "conversions", "sanitizers", "propagators", "identity",
+                                 "persist", "serializers")}
+    taint.update(MAX_MAJOR["taint"])
+    taint["data_access"] = {"matchers": [], "repository_prefixes": []}
+    return Tables({}, [], [], frozenset(), frozenset(), frozenset(), frozenset(), taint=taint,
+                  _taint_index=_build_taint_index(taint))
+
+
+@pytest.mark.parametrize("case", MAX_MAJOR["cases"], ids=lambda c: "%s %s.%s" % (c["pkg"], c["recv"], c["name"]))
+def test_max_major_limits_version_less_rows(case):
+    t = _synthetic_tables()
+    got = t.taint_match(case["section"], case["pkg"], case["recv"], case["name"])
+    if case["expect"] is None:
+        assert got is None, got
+    else:
+        assert got is not None, case
+        assert got["$comment"] == case["expect"], got
+
+
+def test_max_major_in_the_catalog_limits_fiber():
+    for sec in SECTIONS:
+        for r in rows(sec):
+            if r["pkg"] == "github.com/gofiber/fiber":
+                assert r.get("max_major") == 2, (sec, r)
+            else:
+                assert "max_major" not in r, (sec, r)

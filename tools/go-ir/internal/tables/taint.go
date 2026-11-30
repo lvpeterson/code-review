@@ -1,6 +1,9 @@
 package tables
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // Taint is the taint catalog: the top-level "taint" object of go_tables.json. It is data only; the
 // Python reader (languages/go/tables.py) applies the same lookup rules.
@@ -55,6 +58,10 @@ type Row struct {
 	// identity: err_or_valid means the value is identity only where a check for success (err == nil, or
 	// token.Valid) dominates its use
 	VerifiedBy string `json:"verified_by"`
+
+	// MaxMajor limits a version-less row: it matches an unversioned path (major 1) or a path with a /vM
+	// element, M <= MaxMajor. Nil means every major version.
+	MaxMajor *int `json:"max_major"`
 
 	Comment string `json:"$comment"`
 }
@@ -155,6 +162,36 @@ func PkgCandidates(importPath string) []string {
 	return out
 }
 
+// candidateMajors is PkgCandidates with the major version each candidate stands for: the path itself
+// carries its own major (the first /vN element, else 1); a candidate made by removing /vN stands for
+// major N. A row's MaxMajor is compared with this number.
+func candidateMajors(importPath string) (paths []string, majors []int) {
+	parts := strings.Split(importPath, "/")
+	own := 1
+	for _, p := range parts[1:] {
+		if IsVersionElement(p) {
+			own, _ = strconv.Atoi(p[1:])
+			break
+		}
+	}
+	paths, majors = []string{importPath}, []int{own}
+	for i := 1; i < len(parts); i++ {
+		if !IsVersionElement(parts[i]) {
+			continue
+		}
+		cand := strings.Join(append(append([]string{}, parts[:i]...), parts[i+1:]...), "/")
+		dup := false
+		for _, o := range paths {
+			dup = dup || o == cand
+		}
+		if !dup {
+			n, _ := strconv.Atoi(parts[i][1:])
+			paths, majors = append(paths, cand), append(majors, n)
+		}
+	}
+	return paths, majors
+}
+
 // Match returns the first catalog row of one section for an API, or false (see MatchAll for the rest).
 // recv is the type that declares the method, without "*"; "" means a function. Rows on the exact import
 // path win over version-less rows; within one path an exact name wins over the "*" rows of a
@@ -168,9 +205,10 @@ func (t *Taint) Match(section, pkg, recv, name string) (Row, bool) {
 	return rows[0], true
 }
 
-// MatchAll returns every row of the best-matching tier, in file order. Only sinks may list one API
-// twice (with different classes, for example a template file that is also a path); every other section
-// has at most one row per API.
+// MatchAll returns every row of the best-matching tier, in file order. Only sinks (one row per class and
+// condition) and identity (one row per yields) may list one API several times. A row with MaxMajor N is
+// skipped for a path of a later major version, and the lookup falls through to the next name tier and the
+// next candidate path.
 func (t *Taint) MatchAll(section, pkg, recv, name string) []Row {
 	rows, ok := t.rows(section)
 	if !ok || pkg == "" {
@@ -178,17 +216,23 @@ func (t *Taint) MatchAll(section, pkg, recv, name string) []Row {
 	}
 	want := rowKey{hasRecv: recv != "", recv: recv, name: name}
 	tries := []rowKey{want, {hasRecv: want.hasRecv, recv: recv, name: "*"}, {hasRecv: true, recv: "*", name: "*"}}
-	for _, path := range PkgCandidates(pkg) {
+	paths, majors := candidateMajors(pkg)
+	for pi, path := range paths {
 		for _, k := range tries {
 			var out []Row
+			add := func(r Row) {
+				if r.MaxMajor == nil || majors[pi] <= *r.MaxMajor {
+					out = append(out, r)
+				}
+			}
 			if t.index != nil {
 				for _, i := range t.index[section][path][k] {
-					out = append(out, rows[i])
+					add(rows[i])
 				}
 			} else {
 				for i := range rows {
 					if rows[i].Pkg == path && keyOf(&rows[i]) == k {
-						out = append(out, rows[i])
+						add(rows[i])
 					}
 				}
 			}

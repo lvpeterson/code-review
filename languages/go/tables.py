@@ -52,6 +52,23 @@ def pkg_candidates(import_path: str) -> list[str]:
     return out
 
 
+def _candidate_majors(import_path: str) -> list[tuple[str, int]]:
+    """``pkg_candidates`` with the major version each candidate stands for.
+
+    The path itself carries its own major (the first /vN element, else 1); a candidate made by removing
+    /vN stands for major N. A row's ``max_major`` is compared with this number.
+    """
+    parts = import_path.split("/")
+    own = next((int(p[1:]) for p in parts[1:] if is_version_element(p)), 1)
+    out = [(import_path, own)]
+    for i in range(1, len(parts)):
+        if is_version_element(parts[i]):
+            cand = "/".join(parts[:i] + parts[i + 1:])
+            if all(cand != c for c, _ in out):
+                out.append((cand, int(parts[i][1:])))
+    return out
+
+
 TAINT_SECTIONS = ("sources", "sinks", "conversions", "sanitizers", "propagators", "identity", "data_access",
                   "persist", "serializers")
 
@@ -136,8 +153,9 @@ class Tables:
     def taint_match_all(self, section: str, pkg: str | None, recv: str | None, name: str) -> list[dict]:
         """Every row of the best-matching tier, in file order.
 
-        Only sinks may list one API twice (with different classes, for example a template
-        file that is also a path). Every other section has at most one row per API.
+        Only sinks (one row per class and condition) and identity (one row per ``yields``) may list
+        one API several times. A row with ``max_major`` N is skipped for a path of a later major
+        version, and the lookup falls through to the next name tier and the next candidate path.
         """
         if section not in TAINT_SECTIONS:
             raise KeyError(section)
@@ -145,14 +163,14 @@ class Tables:
             return []
         recv = recv or None
         by_pkg = self._taint_index[section]
-        for path in pkg_candidates(pkg):
+        for path, major in _candidate_majors(pkg):
             rows = by_pkg.get(path)
             if rows is None:
                 continue
             for key in ((recv, name), (recv, "*"), ("*", "*")):
-                hit = rows.get(key)
+                hit = [r for r in rows.get(key, ()) if r.get("max_major") is None or major <= r["max_major"]]
                 if hit:
-                    return list(hit)
+                    return hit
         return []
 
     def taint_match_by_name(self, section: str, recv: str | None, name: str) -> list[dict]:
