@@ -122,6 +122,12 @@ class _CfgRef(_Ref):
 
 
 @dataclass(frozen=True)
+class _WrapRef(_Ref):
+    """What an ASGI middleware class returns when it is called on an app or on another wrapper."""
+    key: tuple
+
+
+@dataclass(frozen=True)
 class _ObjRef(_Ref):
     qualified: str
     scheme: Optional[tuple] = None  # environ.Env: (open, ((name, has_default, default), ...))
@@ -1375,15 +1381,18 @@ class _Ev:
             kind = self.ctx.class_kind(p.module, p.node)
             if kind:
                 return self.unk(n, self._new_app(kind, n, p))
-            return self.unk(n, _InstRef(p))
+            return self.unk(n, self._wrapped(n, p.name) or _InstRef(p))
         kind = self.ctx.app_kind(q) if q else None
         if kind:
             return self.unk(n, self._new_app(kind, n))
         if q in _ENV_CLASSES:
             return self.unk(n, _ObjRef(q, self._env_scheme(n)))
-        return self.unk(n, _ObjRef(q) if q else None)
+        return self.unk(n, self._wrapped(n, q) or (_ObjRef(q) if q else None))
 
     def _new_app(self, kind: str, n: ast.Call, cref=None):  # overridden by the walker
+        return None
+
+    def _wrapped(self, n: ast.Call, q: str):  # overridden by the walker
         return None
 
     def _func_result(self, n, fref: _FuncRef) -> Value:
@@ -2130,7 +2139,7 @@ class _Walk(_Ev):
             if not isinstance(a, (ast.Name, ast.Attribute, ast.Call)):
                 continue
             p = self.ev(a).value
-            if isinstance(p, _AppRef):
+            if isinstance(p, (_AppRef, _WrapRef)):
                 apps.append(self.ctx.apps[p.key])
             elif isinstance(p, _CfgRef):
                 cfgs.append(self.ctx.apps[p.key])
@@ -2149,6 +2158,12 @@ class _Walk(_Ev):
         if isinstance(p, _InstRef):
             return f"{p.cls.module}.{p.cls.name}"
         return ""
+
+    def _wrapped(self, n: ast.Call, q: str):
+        if not q.rsplit(".", 1)[-1].endswith("Middleware"):
+            return None
+        apps = [a for a in self._app_values(n)[0] if a.kind != "flask"]
+        return _WrapRef(apps[0].key) if apps else None
 
     def _class_symbol(self, cref: _ClassRef):
         sym = self.project.symbols(cref.module).get(cref.name)
@@ -2278,16 +2293,16 @@ class _Walk(_Ev):
                 else:
                     continue
                 pl = v.value if v is not None else None
-                if not isinstance(pl, (_AppRef, _CfgRef)):
+                if not isinstance(pl, (_AppRef, _CfgRef, _WrapRef)):
                     continue
                 if parents is None:
                     parents = {id(c): x for x in ast.walk(r) for c in ast.iter_child_nodes(x)}
                     if owner is not None:
                         parents[id(r)] = owner
-                if self._unsafe_use(n, isinstance(pl, _CfgRef), parents, r):
+                if self._unsafe_use(n, isinstance(pl, _CfgRef), parents, r, isinstance(pl, _WrapRef)):
                     self.ctx.apps[pl.key].complete = False
 
-    def _unsafe_use(self, n, cfg: bool, parents: dict, root) -> bool:
+    def _unsafe_use(self, n, cfg: bool, parents: dict, root, wrapper: bool = False) -> bool:
         in_lambda, a = False, parents.get(id(n))
         while a is not None and a is not root:
             in_lambda = in_lambda or isinstance(a, ast.Lambda)
@@ -2296,6 +2311,8 @@ class _Walk(_Ev):
         if isinstance(p, ast.Attribute) and p.value is n:
             gp = parents.get(id(p))
             called = isinstance(gp, ast.Call) and gp.func is p
+            if wrapper:
+                return False  # a method of the wrapper is not a method of the app
             if cfg:
                 bad = not (called and (p.attr in _CFG_READS or p.attr in _CFG_METHODS))
             elif p.attr == "config":
@@ -2373,7 +2390,7 @@ class _Walk(_Ev):
         if not isinstance(node, (ast.Name, ast.Attribute, ast.Call)):
             return False
         p = self.ev(node).value
-        return isinstance(p, _AppRef) and p.key == app.key
+        return isinstance(p, (_AppRef, _WrapRef)) and p.key == app.key
 
     def _wrap_mw(self, app: _App, c: ast.Call) -> None:
         """`Middleware(app, **options)` called directly: the app is wrapped by that middleware."""

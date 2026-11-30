@@ -1397,3 +1397,41 @@ def test_ordinary_fastapi_app_with_routers_middleware_lifespan_and_uvicorn(tmp_p
 def test_more_asgi_and_flask_escape_forms(tmp_path, body):
     apps = asgi(tmp_path, {"main.py": "from fastapi import FastAPI\napp = FastAPI()\n" + body})
     assert apps["app"].complete is False, body
+
+
+# -- fix round 2, step 4: stacked ASGI wrappers (finding 5) -------------------------------------------
+
+_AH = ("from fastapi import FastAPI\nfrom starlette.middleware.cors import CORSMiddleware\n"
+       "from starlette.middleware.trustedhost import TrustedHostMiddleware\n"
+       "from starlette.middleware.gzip import GZipMiddleware\napp = FastAPI()\n")
+_CORS = "starlette.middleware.cors.CORSMiddleware"
+_TRUST = "starlette.middleware.trustedhost.TrustedHostMiddleware"
+_GZIP = "starlette.middleware.gzip.GZipMiddleware"
+
+
+@pytest.mark.parametrize("body,layers", [
+    ("w = CORSMiddleware(app, allow_origins=['*'])\nf = TrustedHostMiddleware(w, allowed_hosts=['a'])\n", [_CORS, _TRUST]),
+    ("app = CORSMiddleware(app, allow_origins=['*'])\napp = TrustedHostMiddleware(app, allowed_hosts=['a'])\n", [_CORS, _TRUST]),
+    ("x = TrustedHostMiddleware(CORSMiddleware(app, allow_origins=['*']), allowed_hosts=['a'])\n", [_CORS, _TRUST]),
+    ("a = CORSMiddleware(app, allow_origins=['*'])\nb = GZipMiddleware(a)\nc = TrustedHostMiddleware(b, allowed_hosts=['a'])\n",
+     [_CORS, _GZIP, _TRUST]),
+])
+def test_every_wrapper_layer_is_recorded_with_its_kwargs(tmp_path, body, layers):
+    apps = asgi(tmp_path, {"main.py": _AH + body})
+    (a,) = [x for x in apps.values() if x.kind == "fastapi"]
+    assert a.complete and [m.qualified for m in a.middleware] == layers
+    kws = {m.qualified: m.kwargs for m in a.middleware}
+    assert kws[_CORS]["allow_origins"].value == ["*"]
+    if _TRUST in kws:
+        assert kws[_TRUST]["allowed_hosts"].value == ["a"]
+
+
+def test_a_wrapper_that_cannot_be_read_or_that_escapes_makes_the_app_incomplete(tmp_path):
+    for i, body in enumerate(["w = CORSMiddleware(app, **opts)\nf = GZipMiddleware(w)\n",
+                              "w = CORSMiddleware(app)\nregistry.add(w)\n",
+                              "w = CORSMiddleware(app)\nstore = [w]\n",
+                              "w = CORSMiddleware(app)\nf = GZipMiddleware(w, extra)\n"]):
+        apps = asgi(tmp_path / str(i), {"main.py": _AH + body})
+        assert apps["app"].complete is False, body
+    apps = asgi(tmp_path / "ok", {"main.py": _AH + "import uvicorn\nw = CORSMiddleware(app)\nuvicorn.run(w)\n"})
+    assert apps["app"].complete is True
