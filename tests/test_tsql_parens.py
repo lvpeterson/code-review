@@ -85,6 +85,8 @@ UNCHANGED = [
     ex("N'x' + (REPLACE(@p, N'a', N'b'))"),
     ex("N'DR' + (N'OP TABLE t') COLLATE Latin1_General_CI_AS"),
     ex("N'x' + CAST((@p + N'y') AS NVARCHAR(10))"),
+    ex("N'a ' + (N'x') COLLATE Latin1_General_CI_AS"),
+    ex("N'a ' + (N'x' + N'y') COLLATE Latin1_General_CI_AS"),
 ]
 
 
