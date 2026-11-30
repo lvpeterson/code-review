@@ -579,6 +579,7 @@ class ApplyFrom:
     written: str
     literal: str | None
     receiver: str | None = None     # None: this module, ":": the root project, a path, "?": unreadable
+    base: str | None = None         # the literal is relative to: None (the applying module), "root" (rootDir), "project"
 
 
 @dataclass
@@ -1036,6 +1037,54 @@ _STMT_ROWS = tuple(r for r in EXCLUSIONS if r.kind != "reference")
 _REF_ROWS = tuple(r for r in EXCLUSIONS if r.kind == "reference")
 
 
+_ROOT_DIRS = frozenset({("rootDir",), ("rootProject", "projectDir"), ("rootProject", "rootDir"), ("settingsDir",)})
+
+
+def _dotted(T: list, lo: int, hi: int) -> list[str] | None:
+    """The names of `a.b.c` between lo and hi, or None when that range is anything else."""
+    if hi <= lo or (hi - lo) % 2 == 0:
+        return None
+    names = []
+    for k in range(lo, hi):
+        t = T[k]
+        if (k - lo) % 2 == 0 and t.kind == "id":
+            names.append(t.name)
+        elif (k - lo) % 2 == 1 and t.kind == "op" and t.text in (".", "?."):
+            continue
+        else:
+            return None
+    return names
+
+
+def _base_of(names: list[str] | None) -> str | None:
+    """"root" for `rootDir` and its spellings, "project" for `projectDir`, else None."""
+    if not names:
+        return None
+    names = list(names)
+    while len(names) > 1 and names[0] in ("project", "this"):
+        names = names[1:]
+    if tuple(names) in _ROOT_DIRS:
+        return "root"
+    return "project" if names == ["projectDir"] else None
+
+
+def _interp_base(tok: Token) -> tuple[str, str] | None:
+    """(path, base) of `"$rootDir/x"`, `"${projectDir}/x"`, `"$rootProject.projectDir/x"`: an interpolation that
+    starts the string, names a directory and is followed by one literal path."""
+    m = tok.masked
+    if not tok.interp or not tok.snippets or m.count("\x00") != 1 or not m.startswith("\x00") or tok.form == "slashy":
+        return None
+    snip = tok.snippets[0]
+    inner = snip[2:-1] if snip.startswith("${") and snip.endswith("}") else (snip[1:] if snip.startswith("$") else None)
+    if inner is None or not all(_ID.fullmatch(part) for part in inner.strip().split(".")):
+        return None
+    base = _base_of(inner.strip().split("."))
+    rest = m[1:]
+    if base is None or len(rest) < 2 or not rest.startswith("/") or "\\" in rest or "\n" in rest:
+        return None
+    return rest[1:], base
+
+
 _WAR_IDS = frozenset({"war", "org.gradle.war"})
 
 
@@ -1351,13 +1400,43 @@ class _Analyzer:
             if blk is not None:
                 self._apply_block(st.blocks[blk.index], receiver, ctx, t.pos)
 
-    def _from_value(self, T: list, va: int, vb: int):
+    def _from_value(self, T: list, va: int, vb: int) -> tuple[str | None, str | None]:
+        """(path, base) of the value of `from`: a literal, `file('x')`, `rootProject.file('x')`, a string that
+        starts with `$rootDir` or `$projectDir`, `new File(rootDir, 'x')` or `rootDir.resolve('x')`. The base is
+        None (the module), "root" (rootDir) or "project" (projectDir); (None, None) when it cannot be read."""
+        none = (None, None)
         tok = _plain_str(T, va, vb)
-        if tok is None and vb - va == 4 and T[va].kind == "id" and T[va].name == "file" \
-                and _is_open(T[va + 1], "(") and T[va + 3].text == ")":
-            tok = _plain_str(T, va + 2, va + 3)
-        literal = tok.value if tok is not None and tok.value.strip() and "\\" not in tok.value else None
-        return literal
+        if tok is not None:
+            return (tok.value if tok.value.strip() and "\\" not in tok.value else None), None
+        if vb - va == 1:
+            return (_interp_base(T[va]) or none) if T[va].kind == "str" else none
+        k = va + 1 if T[va].kind == "id" and T[va].name == "new" else va
+        o = next((i for i in range(k, vb) if _is_open(T[i], "(")), None)
+        if o is None or _match(T, o) != vb - 1:
+            return none
+        names = _dotted(T, k, o)
+        if not names:
+            return none
+        args = _split_commas(T, o + 1, vb - 1)
+        last = names[-1]
+        if last == "file" and len(args) == 1 and names[:-1] in ([], ["project"], ["this"], ["rootProject"]):
+            default = "root" if names[:-1] == ["rootProject"] else None
+            a, b = args[0]
+            inner = _plain_str(T, a, b)
+            if inner is not None:
+                return (inner.value if inner.value.strip() and "\\" not in inner.value else None), default
+            return (_interp_base(T[a]) or none) if b - a == 1 and T[a].kind == "str" else none
+        if last == "File" and names[:-1] == [] and len(args) == 2:
+            base = _base_of(_dotted(T, *args[0]))
+            inner = _plain_str(T, *args[1])
+        elif last == "resolve" and len(names) >= 2 and len(args) == 1 and k == va:
+            base = _base_of(names[:-1])
+            inner = _plain_str(T, *args[0])
+        else:
+            return none
+        if base is None or inner is None or not inner.value.strip() or "\\" in inner.value:
+            return none
+        return inner.value, base
 
     def _apply_args(self, st: Stmt, lo: int, hi: int, receiver, ctx: _Ctx, pos: int) -> None:
         T = st.toks
@@ -1372,7 +1451,8 @@ class _Analyzer:
             if pair:
                 key, _, va, vb = pair
                 if key == "from":
-                    self.applies.append(ApplyFrom(ctx.heads, self.src(T, va, vb), self._from_value(T, va, vb), receiver))
+                    lit, base = self._from_value(T, va, vb)
+                    self.applies.append(ApplyFrom(ctx.heads, self.src(T, va, vb), lit, receiver, base))
                 elif key in ("plugin", "id"):
                     self._apply_plugin(T, va, vb, receiver, ctx, pos)
                 elif key != "to":
@@ -1409,8 +1489,8 @@ class _Analyzer:
                     lo, hi = lo + 1, m
             name = S[0].name
             if name == "from" and lo < hi:
-                self.applies.append(ApplyFrom(ctx.heads, _src(self.text, S, lo, hi),
-                                              self._from_value(S, lo, hi), receiver))
+                lit, base = self._from_value(S, lo, hi)
+                self.applies.append(ApplyFrom(ctx.heads, _src(self.text, S, lo, hi), lit, receiver, base))
             elif name in ("plugin", "type") and lo < hi:
                 self._apply_plugin(S, lo, hi, receiver, ctx, pos)
 

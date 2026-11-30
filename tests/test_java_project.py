@@ -1261,7 +1261,7 @@ def test_kotlin_apply_forms_follow_the_script(tmp_path):
 
 
 def test_apply_from_that_cannot_be_followed_is_noted(tmp_path):
-    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": "project.apply from: \"$rootDir/x.gradle\"\n"
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": "project.apply from: \"$rootDir/$name.gradle\"\n"
                                                            "rootProject.apply(from: 'gone.gradle')"}))
     m = fresh_model(tmp_path)
     assert any("apply from with a non-literal target not followed" in n for n in m.notes)
@@ -2279,3 +2279,226 @@ def test_an_unparseable_pom_is_uncertain_in_packaging(tmp_path):
     write_tree(tmp_path, {"pom.xml": "<project><broken></project>"})
     m = _mods(tmp_path)[""]
     assert m.build_unreadable and m.packaging is None and m.packaging_uncertain
+
+
+# == Task 1b, section D: shared scripts that ordinary builds use =================================================================
+
+_SHARED = "dependencies { implementation 'g:shared:1' }"
+_SHARED_KTS = 'dependencies { implementation("g:shared:1") }'
+
+
+def _shared_mods(tmp_path, build, name="build.gradle", script="gradle/common.gradle", body=_SHARED, extra=None):
+    files = dict(_SETTINGS)
+    files[name] = build
+    files[script] = body
+    files.update(extra or {})
+    write_tree(tmp_path, files)
+    model = fresh_model(tmp_path)
+    return model, {m.dir: m for m in model.modules}
+
+
+_ROOT_FORMS = [
+    'apply from: "$rootDir/gradle/common.gradle"',
+    'apply from: "${rootDir}/gradle/common.gradle"',
+    'apply from: "$rootProject.projectDir/gradle/common.gradle"',
+    'apply from: "${rootProject.projectDir}/gradle/common.gradle"',
+    'apply from: "$project.rootDir/gradle/common.gradle"',
+    'apply from: "${project.rootProject.projectDir}/gradle/common.gradle"',
+    "apply from: rootProject.file('gradle/common.gradle')",
+    'apply from: file("$rootDir/gradle/common.gradle")',
+    "apply from: new File(rootDir, 'gradle/common.gradle')",
+    "apply from: new File(rootProject.projectDir, 'gradle/common.gradle')",
+    "apply from: rootDir.resolve('gradle/common.gradle')",
+    "apply from: rootProject.projectDir.resolve('gradle/common.gradle')",
+    'apply(from: "$rootDir/gradle/common.gradle")',
+    'project.apply from: "$rootDir/gradle/common.gradle"',
+    'apply { from "$rootDir/gradle/common.gradle" }',
+    'apply { from("$rootDir/gradle/common.gradle") }',
+    "apply from: rootProject.file(\"gradle/common.gradle\")",
+]
+
+
+@pytest.mark.parametrize("build", _ROOT_FORMS)
+def test_groovy_root_relative_apply_forms_are_followed(tmp_path, build):
+    model, mods = _shared_mods(tmp_path, build)
+    assert _arts(mods[""].uncertain_dependencies) == ["shared"], build
+    assert mods[""].build_unreadable is None and not any("apply from" in n for n in model.notes), build
+
+
+_KOTLIN_ROOT_FORMS = [
+    'apply(from = "$rootDir/gradle/common.gradle.kts")',
+    'apply(from = "${rootDir}/gradle/common.gradle.kts")',
+    'apply(from = "${rootProject.projectDir}/gradle/common.gradle.kts")',
+    'apply(from = rootProject.file("gradle/common.gradle.kts"))',
+    'apply(from = File(rootDir, "gradle/common.gradle.kts"))',
+    'apply(from = rootDir.resolve("gradle/common.gradle.kts"))',
+    'apply(from = file("$rootDir/gradle/common.gradle.kts"))',
+    'apply { from("$rootDir/gradle/common.gradle.kts") }',
+    'project.apply(from = "$rootDir/gradle/common.gradle.kts")',
+]
+
+
+@pytest.mark.parametrize("build", _KOTLIN_ROOT_FORMS)
+def test_kotlin_root_relative_apply_forms_are_followed(tmp_path, build):
+    model, mods = _shared_mods(tmp_path, build, name="build.gradle.kts", script="gradle/common.gradle.kts", body=_SHARED_KTS)
+    assert _arts(mods[""].uncertain_dependencies) == ["shared"], build
+    assert mods[""].build_unreadable is None and not any("apply from" in n for n in model.notes), build
+
+
+_PROJECT_FORMS = [
+    'apply from: "$projectDir/gradle/common.gradle"',
+    'apply from: "${projectDir}/gradle/common.gradle"',
+    'apply from: "$project.projectDir/gradle/common.gradle"',
+    "apply from: file('gradle/common.gradle')",
+    "apply from: project.file('gradle/common.gradle')",
+    "apply from: new File(projectDir, 'gradle/common.gradle')",
+    "apply from: projectDir.resolve('gradle/common.gradle')",
+]
+
+
+@pytest.mark.parametrize("build", _PROJECT_FORMS)
+def test_project_relative_apply_forms_resolve_in_the_applying_module(tmp_path, build):
+    model, mods = _shared_mods(tmp_path, build, name="a/build.gradle", script="a/gradle/common.gradle")
+    assert _arts(mods["a"].uncertain_dependencies) == ["shared"] and mods["a"].build_unreadable is None, build
+    assert mods[""].uncertain_dependencies == [] and mods["lib"].uncertain_dependencies == [], build
+
+
+_NEAR_MISSES = [
+    'apply from: "$rootDir/gradle/${name}.gradle"',          # a second interpolation
+    'apply from: "$buildDir/gradle/common.gradle"',          # another directory
+    'apply from: "${rootDir.parent}/gradle/common.gradle"',  # a member of rootDir, not rootDir
+    'apply from: "$rootDirs/gradle/common.gradle"',          # another name
+    "apply from: new File(someDir, 'gradle/common.gradle')",
+    "apply from: rootDir.resolve(name)",
+    'apply from: "${rootDir}"',                               # the directory itself
+    "apply from: \"$rootDir/gradle/\" + name",
+    "apply from: new File(rootDir, name)",
+    'apply from: "$rootDir\\\\gradle\\\\common.gradle"',
+    "apply from: rootProject.file(name)",
+    "apply from: uri('gradle/common.gradle')",
+]
+
+
+@pytest.mark.parametrize("build", _NEAR_MISSES)
+def test_apply_forms_we_cannot_follow_keep_the_note_and_the_flag(tmp_path, build):
+    model, mods = _shared_mods(tmp_path, build)
+    assert mods[""].build_unreadable and mods[""].uncertain_dependencies == [], build
+    assert any("apply from" in n for n in model.notes), build
+
+
+def test_a_single_quoted_dollar_string_is_a_literal_path_not_an_interpolation(tmp_path):
+    model, mods = _shared_mods(tmp_path, "apply from: '$rootDir/gradle/common.gradle'")
+    assert mods[""].build_unreadable and any("file not found" in n for n in model.notes)
+
+
+def test_a_path_that_leaves_the_scan_root_is_never_followed(tmp_path):
+    for k, build in enumerate(['apply from: "$rootDir/../gradle/common.gradle"', "apply from: rootProject.file('../x.gradle')",
+                               "apply from: new File(rootDir, '../x.gradle')"]):
+        model, mods = _shared_mods(tmp_path / str(k), build)
+        assert mods[""].build_unreadable and any("outside the scan root" in n for n in model.notes), build
+
+
+def test_a_missing_shared_script_keeps_the_note_and_the_flag(tmp_path):
+    model, mods = _shared_mods(tmp_path, 'apply from: "$rootDir/gradle/gone.gradle"')
+    assert mods[""].build_unreadable and any("gone.gradle' not followed (file not found)" in n for n in model.notes)
+
+
+def test_subprojects_apply_a_root_script_once_for_every_module_below(tmp_path):
+    model, mods = _shared_mods(tmp_path, 'subprojects { apply from: "$rootDir/gradle/common.gradle" }')
+    assert all(m.build_unreadable is None for m in mods.values()) and not any("apply from" in n for n in model.notes)
+    assert _arts(mods["a"].uncertain_dependencies) == ["shared"] and _arts(mods["lib"].uncertain_dependencies) == ["shared"]
+    assert mods[""].uncertain_dependencies == [] and mods["a"].inherited_dependencies == []
+
+
+def test_subprojects_resolve_a_project_dir_script_separately_for_each_module(tmp_path):
+    model, mods = _shared_mods(tmp_path, 'subprojects { apply from: "$projectDir/local.gradle" }',
+                               script="a/local.gradle")
+    assert _arts(mods["a"].uncertain_dependencies) == ["shared"] and mods["a"].build_unreadable is None
+    assert mods["lib"].uncertain_dependencies == [] and "local.gradle" in (mods["lib"].build_unreadable or "")
+    assert mods[""].build_unreadable is None
+    assert any("lib/local.gradle' not followed (file not found)" in n for n in model.notes)
+
+
+def test_a_nested_build_resolves_root_dir_against_its_own_settings(tmp_path):
+    files = {"settings.gradle": "include 'a'", "a/build.gradle": "", "x/settings.gradle": "include 'y'",
+             "x/build.gradle": 'apply from: "$rootDir/common.gradle"', "x/common.gradle": _SHARED,
+             "x/y/build.gradle": 'apply from: "$rootDir/common.gradle"'}
+    write_tree(tmp_path, files)
+    model = fresh_model(tmp_path)
+    mods = {m.dir: m for m in model.modules}
+    assert _arts(mods["x"].uncertain_dependencies) == ["shared"] and mods["x"].build_unreadable is None
+    assert _arts(mods["x/y"].uncertain_dependencies) == ["shared"] and mods["x/y"].build_unreadable is None
+
+
+def test_a_module_listed_by_two_builds_needs_every_candidate_script(tmp_path):
+    files = {"settings.gradle": "include 'x:y'", "x/settings.gradle": "include 'y'", "x/y/build.gradle":
+             'apply from: "$rootDir/common.gradle"', "x/common.gradle": _SHARED}
+    write_tree(tmp_path / "one", files)
+    model = fresh_model(tmp_path / "one")
+    m = {m.dir: m for m in model.modules}["x/y"]
+    assert m.build_unreadable and any("common.gradle' not followed (file not found)" in n for n in model.notes)
+    assert _arts(m.uncertain_dependencies) == ["shared"]
+    write_tree(tmp_path / "two", dict(files, **{"common.gradle": "dependencies { implementation 'g:outer:1' }"}))
+    model = fresh_model(tmp_path / "two")
+    m = {m.dir: m for m in model.modules}["x/y"]
+    assert m.build_unreadable is None and sorted(_arts(m.uncertain_dependencies)) == ["outer", "shared"]
+
+
+def test_without_settings_the_root_dir_is_the_scan_root(tmp_path):
+    write_tree(tmp_path, {"build.gradle": 'apply from: "$rootDir/gradle/common.gradle"', "gradle/common.gradle": _SHARED})
+    m = _mods(tmp_path)[""]
+    assert _arts(m.uncertain_dependencies) == ["shared"] and m.build_unreadable is None
+
+
+def test_an_applied_script_applies_a_further_root_script(tmp_path):
+    model, mods = _shared_mods(tmp_path, 'apply from: "$rootDir/gradle/outer.gradle"', script="gradle/outer.gradle",
+                               body='apply from: "$rootDir/gradle/common.gradle"',
+                               extra={"gradle/common.gradle": _SHARED})
+    assert _arts(mods[""].uncertain_dependencies) == ["shared"] and mods[""].build_unreadable is None
+
+
+def test_the_200_module_build_is_fast_and_no_module_is_unreadable_by_the_apply_line(tmp_path):
+    import time
+    files = {"settings.gradle": "include " + ", ".join(f"'m{k}'" for k in range(200)),
+             "build.gradle": 'subprojects { apply from: "$rootDir/gradle/common.gradle" }',
+             "gradle/common.gradle": "dependencies { implementation 'g:shared:1' }"}
+    for k in range(200):
+        files[f"m{k}/build.gradle"] = f"dependencies {{ implementation 'g:own{k}:1' }}"
+    write_tree(tmp_path, files)
+    start = time.perf_counter()
+    model = fresh_model(tmp_path)
+    took = time.perf_counter() - start
+    assert took < 5, took
+    mods = {m.dir: m for m in model.modules}
+    assert len(mods) == 201 and all(m.build_unreadable is None for m in mods.values())
+    assert all("shared" in _arts(m.uncertain_dependencies) for d, m in mods.items() if d)
+    assert not any("apply from" in n for n in model.notes)
+
+
+def test_every_module_applying_the_same_root_script_reads_it_once(tmp_path):
+    from checks.javaengine import gradle as g
+    files = {"settings.gradle": "include " + ", ".join(f"'m{k}'" for k in range(30)), "gradle/common.gradle": _SHARED}
+    for k in range(30):
+        files[f"m{k}/build.gradle"] = 'apply from: "$rootDir/gradle/common.gradle"'
+    write_tree(tmp_path, files)
+    reads = []
+    real = g.scan_build
+
+    def counting(text, *a, **kw):
+        if "g:shared:1" in text:
+            reads.append(1)
+        return real(text, *a, **kw)
+    g.scan_build = counting
+    try:
+        mods = _mods(tmp_path)
+    finally:
+        g.scan_build = real
+    assert all(_arts(m.uncertain_dependencies) == ["shared"] for d, m in mods.items() if d)
+    assert len(reads) == 1
+
+
+def test_the_old_non_literal_note_still_covers_a_real_non_literal_target(tmp_path):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": 'project.apply from: "$rootDir/$name.gradle"'}))
+    m = fresh_model(tmp_path)
+    assert any("apply from with a non-literal target not followed" in n for n in m.notes)
+    assert {x.dir: x for x in m.modules}[""].build_unreadable

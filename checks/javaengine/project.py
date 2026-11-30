@@ -28,6 +28,7 @@ _GRADLE_SCRIPTS = {"build.gradle.kts", "settings.gradle.kts"}
 _GRADLE_BUILD_NAMES = ("build.gradle.kts", "build.gradle")
 _MAX_MODULE_DEPTH = 100    # nested Maven <modules> beyond this are not followed
 _MAX_APPLY_DEPTH = 20     # `apply from` chains longer than this are not followed
+_MAX_SCRIPT_READS = 500   # applied script files read per build; more are not followed
 
 
 @dataclass(frozen=True)
@@ -805,6 +806,25 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     nonlit: dict[str, list[str]] = {}
     war_cert: set[str] = set()
     war_unc: set[str] = set()
+    walked: set[tuple] = set()          # (script, applying module, owning heads): each is walked once
+    script_scans: dict[tuple, object] = {}
+    script_reads: dict[str, int] = {}   # files read per build (settings dir)
+
+    def read_script(target_rel: str, run_dir: str):
+        """The scan of an applied script (cached per script and catalogs), a (reason,) tuple when it cannot be
+        read or too many scripts were read in this build, or the note text when it cannot be scanned."""
+        catalogs = catalogs_for(run_dir)
+        key = (target_rel, catalogs)
+        if key in script_scans:
+            return script_scans[key]
+        build = build_root_of(run_dir)
+        if script_reads.get(build, 0) >= _MAX_SCRIPT_READS:
+            return (f"more than {_MAX_SCRIPT_READS} scripts read in this build",)
+        script_reads[build] = script_reads.get(build, 0) + 1
+        raw = _read_build_file(root / target_rel)
+        got = ("could not be read",) if raw is None else safe_scan(target_rel, raw, catalogs, target_rel.endswith(".kts"))
+        script_scans[key] = got
+        return got
 
     def project_dirs(base_dir: str, path_text: str, differs: bool) -> list[str]:
         """Modules the project path `path_text`, written in the build file of `base_dir`, may name. Where the
@@ -883,9 +903,9 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 else:
                     run_dir = owner
 
-            def failed(text: str) -> None:
+            def failed(text: str, mods: list[str] | None = None) -> None:
                 note(text)
-                mark_unreadable([t for t, _ in place(run_dir, outer, rel)], text)
+                mark_unreadable(mods if mods is not None else [t for t, _ in place(run_dir, outer, rel)], text)
 
             if ap.literal is None:
                 failed(f"{rel}: apply from with a non-literal target not followed ({ap.written})")
@@ -894,33 +914,48 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", target):
                 failed(f"{rel}: apply from '{target}' not followed (remote script)")
                 continue
-            target_rel = _rel_join(run_dir, target)
-            if target_rel is None:
-                failed(f"{rel}: apply from '{target}' not followed (outside the scan root)")
-                continue
-            if target_rel not in all_files:
-                failed(f"{rel}: apply from '{target}' not followed (file not found)")
-                continue
-            if target_rel in visited:
-                continue
-            if len(visited) > _MAX_APPLY_DEPTH:
-                failed(f"{rel}: apply from '{target}' not followed (scripts nested deeper than "
-                       f"{_MAX_APPLY_DEPTH})")
-                continue
-            raw = _read_build_file(root / target_rel)
-            if raw is None:
-                failed(f"{rel}: apply from '{target}' not followed (could not be read)")
-                continue
-            sub = safe_scan(target_rel, raw, catalogs_for(run_dir), target_rel.endswith(".kts"))
-            if isinstance(sub, str):
-                failed(sub)
-                continue
-            if sub.aliases:
-                note(f"{target_rel}: version-catalog dependencies not resolved ({', '.join(sub.aliases)})")
-            if not sub.balanced:
-                mark_unreadable([t for t, _ in place(run_dir, outer, rel)],
-                                f"{target_rel}: build file braces are unbalanced; dependencies treated as uncertain")
-            handle_scan(run_dir, target_rel, sub, outer, True, visited | {target_rel}, False)
+            # where the script runs: (module, script path or None, heads it is applied under). A path relative to
+            # rootDir is the same for everyone (one candidate per settings root); one relative to projectDir is
+            # resolved separately for each module an allprojects, subprojects or project block applies it to.
+            if ap.base == "root":
+                roots: list[str] = []
+                for b in bases_of(run_dir):
+                    if b not in roots:
+                        roots.append(b)
+                runs = [(run_dir, _rel_join(b, target), outer) for b in roots]
+            elif ap.base == "project" and gradle.classify_heads(outer)[0] != "own":
+                runs = [(t, _rel_join(t, target), ()) for t, _ in place(run_dir, outer, rel)]
+            else:
+                runs = [(run_dir, _rel_join(run_dir, target), outer)]
+            for rd, target_rel, o in runs:
+                mods = [t for t, _ in place(rd, o, rel)]
+                if target_rel is None:
+                    failed(f"{rel}: apply from '{target}' not followed (outside the scan root)", mods)
+                    continue
+                shown = target if ap.base is None else target_rel
+                if target_rel not in all_files:
+                    failed(f"{rel}: apply from '{shown}' not followed (file not found)", mods)
+                    continue
+                if target_rel in visited or (target_rel, rd, o) in walked:
+                    continue
+                walked.add((target_rel, rd, o))
+                if len(visited) > _MAX_APPLY_DEPTH:
+                    failed(f"{rel}: apply from '{shown}' not followed (scripts nested deeper than "
+                           f"{_MAX_APPLY_DEPTH})", mods)
+                    continue
+                sub = read_script(target_rel, rd)
+                if isinstance(sub, tuple):
+                    failed(f"{rel}: apply from '{shown}' not followed ({sub[0]})", mods)
+                    continue
+                if isinstance(sub, str):
+                    failed(sub, mods)
+                    continue
+                if sub.aliases:
+                    note(f"{target_rel}: version-catalog dependencies not resolved ({', '.join(sub.aliases)})")
+                if not sub.balanced:
+                    mark_unreadable(mods, f"{target_rel}: build file braces are unbalanced; "
+                                          "dependencies treated as uncertain")
+                handle_scan(rd, target_rel, sub, o, True, visited | {target_rel}, False)
 
     for dir_rel, (rel, scan) in gradle_scans.items():
         handle_scan(dir_rel, rel, scan, (), False, {rel})
