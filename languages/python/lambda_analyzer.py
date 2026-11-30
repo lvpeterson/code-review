@@ -59,7 +59,11 @@ class LambdaAnalyzer(BaseFrameworkAnalyzer):
         from checks.py.rules import lambda_rule_findings
         rule_findings = lambda_rule_findings(get_project(self.target_path), entry_points)
         pl_findings, pl_notes = project_level(self.target_path, self.framework, self.peer_frameworks)
-        merged = dedupe(findings + rule_findings + pl_findings)
+        # Rule findings are not put through `dedupe` (it keys on id/file/line and would drop a
+        # distinct finding on the same line); merge collapses their true duplicates.
+        code = [f for f in pl_findings if getattr(f, "_code_rule", False)]
+        merged = dedupe(findings + [f for f in pl_findings if not getattr(f, "_code_rule", False)])
+        merged += rule_findings + code
         stamp_api_surface(merged, entry_points)
         result = ScanResult(
             language=self.language,

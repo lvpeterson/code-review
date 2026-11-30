@@ -53,8 +53,9 @@ class CallSite:
     function or a direct method), which is the unit `callgraph.callees` works on, so a
     call inside a nested def or lambda belongs to the indexed function around it. It is
     None for module-level code, class bodies, and functions the symbol index does not cover
-    that have no indexed function around them (methods of nested classes, defs inside a
-    module-level loop). A
+    that have no indexed function around them (methods of a class nested in another class,
+    defs inside a module-level loop). Methods of a class nested inside a function belong to
+    that function. A
     decorator, default value, base class or annotation runs in the scope around its
     `def`/`class`, so it carries that scope's func, not the function it decorates."""
     module: str

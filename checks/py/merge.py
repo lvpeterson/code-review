@@ -191,14 +191,25 @@ def _is_code_finding(f) -> bool:
     return bool(getattr(f, "_code_rule", False)) and f.check_id not in _TAINT_IDS
 
 
+def _is_rule_finding(f) -> bool:
+    return (getattr(f, "_code_rule", False) or getattr(f, "_lambda_rule", False)) and f.check_id not in _TAINT_IDS
+
+
+def _usable(f) -> bool:
+    return isinstance(f.line, int) and isinstance(f.file, str)
+
+
 def _collapse_code_duplicates(py: list) -> None:
-    """One code-rule finding per (check_id, file, line); the result earliest in OWNER_ORDER keeps it."""
+    """Only true duplicates of code-rule and Lambda-rule findings collapse: same id, file, line,
+    severity, confidence, title and description. Two findings that differ in any of these (a
+    "missing A" and a "missing B" anchored at the same line) are both kept. The result earliest
+    in OWNER_ORDER keeps the finding."""
     seen: set = set()
     for r in sorted(py, key=lambda r: _order(r.framework)):  # stable: ties keep scan order
         keep = []
         for f in r.findings:
-            if _is_code_finding(f):
-                k = (f.check_id, _posix(f), f.line)
+            if _is_rule_finding(f):
+                k = (f.check_id, _posix(f), f.line, f.severity, f.confidence, f.title, f.description)
                 if k in seen:
                     continue
                 seen.add(k)
@@ -226,7 +237,8 @@ def _attribute_code_findings(py: list) -> None:
         out = list(r.findings)
         lambda_idx: list = []
         for i, f in enumerate(out):
-            if not _is_code_finding(f) or f.route is not None or f.api_surface is not None:
+            if (not _is_code_finding(f) or not _usable(f)  # a bad line or file only skips this finding
+                    or f.route is not None or f.api_surface is not None):
                 continue
             hit = [rt for lo, hi, rt in ranges.get(_posix(f), ()) if lo <= f.line <= hi]
             if not hit:

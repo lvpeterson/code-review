@@ -379,3 +379,74 @@ def test_py_finding_uses_posix_paths_and_any_api():
     html = Route("/b", ["GET"], "h", "a.py", 1, meta={"api_surface": False})
     assert rulebase.any_api([html, api]) is True
     assert rulebase.any_api([html]) is None and rulebase.any_api([]) is None
+
+
+# -- fix round 1: true duplicates only, bad lines ---------------------------------------------
+
+
+def _marked(check_id="PY-X-1", severity="high", title="missing A", desc="d", line=1, file="s.py", mark="_code_rule"):
+    f = rulebase.py_finding(check_id, severity, title, desc, file, line)
+    setattr(f, mark, True)
+    return f
+
+
+def test_different_findings_on_one_line_are_both_kept_within_a_result():
+    a = _marked(title="missing A")
+    b = _marked(severity="low", title="missing B")
+    b.confidence = "REVIEW"
+    r = ScanResult("python", "flask", findings=[a, b])
+    merge.postprocess([r])
+    assert [f.title for f in r.findings] == ["missing A", "missing B"]
+
+
+def test_different_findings_on_one_line_are_both_kept_across_results():
+    a = _marked(title="missing A")
+    b = _marked(title="missing B")
+    c = _marked(title="missing A", desc="other text")
+    fa = ScanResult("python", "fastapi", findings=[a])
+    fl = ScanResult("python", "flask", findings=[b, c])
+    merge.postprocess([fa, fl])
+    assert len(fa.findings) + len(fl.findings) == 3
+
+
+def test_true_duplicate_with_same_text_still_collapses():
+    a, b = _marked(), _marked()
+    r = ScanResult("python", "flask", findings=[a, b])
+    merge.postprocess([r])
+    assert r.findings == [a]
+
+
+def test_two_distinct_lambda_rule_findings_on_one_line_are_both_kept(tmp_path, monkeypatch):
+    def lam_rule(project, entry_points):
+        return [rulebase.py_finding("PY-T-002", "low", "first", "d", "lam.py", 2),
+                rulebase.py_finding("PY-T-002", "low", "second", "d", "lam.py", 2),
+                rulebase.py_finding("PY-T-002", "low", "second", "d", "lam.py", 2)]
+    inject(monkeypatch, lam=(lam_rule,))
+    found = ids(run(tmp_path, {"lam.py": LAMBDA_HTTP}, "lambda"), "PY-T-002")
+    assert sorted(f.title for f in found) == ["first", "second"]
+
+
+def test_distinct_code_findings_on_one_line_survive_the_lambda_analyzer(tmp_path, monkeypatch):
+    def rule(project):
+        return [rulebase.py_finding("PY-T-001", "low", "first", "d", "lam.py", 9),
+                rulebase.py_finding("PY-T-001", "low", "second", "d", "lam.py", 9)]
+    inject(monkeypatch, code=(rule,))
+    found = ids(run(tmp_path, {"lam.py": LAMBDA_HTTP}, "lambda"), "PY-T-001")
+    assert sorted(f.title for f in found) == ["first", "second"]
+
+
+def test_bad_line_or_file_affects_only_that_finding():
+    r = Route("/x", ["GET"], "h", "a.py", 1, source_start_line=1, source_end_line=9, meta={"api_surface": True})
+    good = _marked(file="a.py", line=4)
+    no_line = _marked(file="a.py", line=None, title="no line")
+    no_line2 = _marked(file="a.py", line=None, title="no line either")
+    no_file = _marked(file=None, line=3, title="no file")
+    no_file.file = None
+    res = ScanResult("python", "flask", routes=[r], findings=[no_line, good, no_line2, no_file])
+    merge.postprocess([res])
+    by_title = {f.title: f for f in res.findings}
+    assert len(res.findings) == 4
+    assert by_title["missing A"].route is r and by_title["missing A"].api_surface is True
+    assert by_title["no line"].route is None and by_title["no line either"].route is None
+    assert by_title["no file"].route is None
+    assert not any("post-processing failed" in n for n in res.notes)

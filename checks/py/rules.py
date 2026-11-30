@@ -34,4 +34,7 @@ def framework_findings(project: PyProject, routes: list, framework: str) -> list
 
 
 def lambda_rule_findings(project: PyProject, entry_points: list) -> list:
-    return rulebase.run(project, LAMBDA_RULES, entry_points)
+    found = rulebase.run(project, LAMBDA_RULES, entry_points)
+    for f in found:
+        f._lambda_rule = True  # type: ignore[attr-defined]  # merge collapses only true duplicates
+    return found
