@@ -25,6 +25,7 @@ _TEST_ROOTS = ("src/test", "src/it", "src/integrationTest")
 _TEST_DIR_NAMES = {"test", "tests"}
 _GRADLE_SCRIPTS = {"build.gradle.kts", "settings.gradle.kts"}
 _GRADLE_BUILD_NAMES = ("build.gradle.kts", "build.gradle")
+_MAX_MODULE_DEPTH = 100    # nested Maven <modules> beyond this are not followed
 _MAX_APPLY_DEPTH = 20     # `apply from` chains longer than this are not followed
 
 
@@ -345,11 +346,17 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         for d in dirs:
             unreadable.setdefault(d, text)
 
-    def add_maven(dir_rel: str) -> None:
+    def add_maven(dir_rel: str, depth: int = 0) -> None:
         pom_rel = f"{dir_rel}/pom.xml" if dir_rel else "pom.xml"
         if pom_rel not in all_files or dir_rel in seen:
             return
         seen.add(dir_rel)
+        if depth > _MAX_MODULE_DEPTH:
+            text = f"{pom_rel}: <modules> nested deeper than {_MAX_MODULE_DEPTH} levels; dependencies unknown"
+            notes.append(text)
+            mark_unreadable([dir_rel], text)
+            mod_dirs[dir_rel] = pom_rel
+            return
         mod_dirs[dir_rel] = pom_rel
         pom = _parse_pom(root / pom_rel)
         if pom is None:
@@ -370,7 +377,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 notes.append(f"{pom_rel}: module '{sub}' could not be resolved "
                              "(directory not found)")
                 continue
-            add_maven(sub_dir)
+            add_maven(sub_dir, depth + 1)
 
     add_maven("")
 
@@ -572,8 +579,6 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
 
     def place(dir_rel: str, outer: tuple[str, ...], rel: str) -> list[tuple[str, str]]:
         kind, arg = gradle.classify_heads(outer)
-        if kind == "ignore":
-            return []
         if kind == "own":
             return [(dir_rel, "own")]
         if kind in ("allprojects", "subprojects"):

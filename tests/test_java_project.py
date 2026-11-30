@@ -1581,3 +1581,43 @@ def test_a_bare_name_version_stays_certain(tmp_path):
                        " implementation group: 'g', name: 'sum', version: ver + '1' }")
     assert _arts(m.dependencies) == ["bare", "dotted"]
     assert _arts(m.uncertain_dependencies) == ["call", "sum"]
+
+
+def test_apply_after_an_operator_is_uncertain_not_lost(tmp_path):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": "cond && apply(plugin: 'war')\nx = flag ? apply(from: 'gradle/s.gradle') : null"},
+                              **_APPLY_SCRIPT))
+    m = _mods(tmp_path)[""]
+    assert m.packaging is None and m.packaging_uncertain
+    assert _ART in _arts(m.uncertain_dependencies)
+
+
+def test_nested_project_calls_are_claimed_once(tmp_path):
+    from checks.javaengine import gradle
+    scan = gradle.scan_build("project(project(':lib').dependencies ':lib').dependenes { implement;ation 'g:art:1' }")
+    assert scan.duplicates == 0
+
+
+def test_a_very_long_statement_is_accounted_for_and_noted(tmp_path):
+    items = ", ".join(f"'g:art{k}:1'" for k in range(3200))
+    write_tree(tmp_path, {"build.gradle": f"dependencies {{ implementation({items}) }}\nfoo({items}); apply plugin: 'war'\n"
+                                            "x = [" + ", ".join(["1"] * 3100) + "]; apply plugin: 'war'"})
+    model = fresh_model(tmp_path)
+    m = {x.dir: x for x in model.modules}[""]
+    assert "art0" in _arts(m.uncertain_dependencies) and "art3199" in _arts(m.uncertain_dependencies)
+    assert any("statement longer than" in n for n in model.notes)
+    assert m.packaging == "war"      # the plain statements after the long ones are still read
+
+
+def test_maven_modules_nested_too_deeply_are_noted(tmp_path, monkeypatch):
+    from checks.javaengine import project
+    monkeypatch.setattr(project, "_MAX_MODULE_DEPTH", 2)
+    files = {"pom.xml": "<project><modules><module>a</module></modules></project>"}
+    d = ""
+    for name in ("a", "b", "c", "d"):
+        d = f"{d}{name}/" if d else f"{name}/"
+        nxt = {"a": "b", "b": "c", "c": "d", "d": None}[name]
+        files[d + "pom.xml"] = ("<project><modules><module>%s</module></modules></project>" % nxt) if nxt else "<project/>"
+    write_tree(tmp_path, files)
+    model = fresh_model(tmp_path)
+    assert any("nested deeper than 2 levels" in n for n in model.notes)
+    assert {x.dir: x for x in model.modules}["a/b/c"].build_unreadable

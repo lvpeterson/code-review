@@ -625,7 +625,7 @@ _OK_CONFIGS = frozenset({"default", "runtimeElements", "apiElements"})
 _PROJECT_HEAD = re.compile(r"""^project\(["']:?([\w:.\-/]*)["']\)$""")
 # a quoted coordinate in raw text: the quotes are only looked at (never consumed), so a stray quote
 # cannot hide the literal after it
-_RAW_COORD = re.compile(r"""(?<=['"])([^'"\s:@\\]{1,200}:[^'"\s:@\\]{1,200}(?::[^'"\s\\]{0,200})?)(?=['"])""")
+_RAW_COORD = re.compile(r"""(?<=['"])([^'"\s:@\\]{1,200}:[^'"\s:\\]{1,200}(?::[^'"\s\\]{0,200})?)(?=['"])""")
 _RAW_REF = re.compile(r"""\b(?:project|findProject)\s*\(\s*(?:path\s*[:=]\s*)?(['"])(:?[\w:.\-/]*)\1""")
 _RAW_TYPED = re.compile(r"\bprojects((?:\.[A-Za-z_]\w*)+)")
 _RAW_MAP = re.compile(r"""\b(?:group|name)\s*[:=]\s*(['"])([A-Za-z0-9_.\-]+)\1\s*,\s*(?:group|name)\s*[:=]\s*(['"])([A-Za-z0-9_.\-]+)\3""")
@@ -1111,6 +1111,7 @@ class _Analyzer:
             return
         if len(T) > _MAX_STMT:
             self._issue(f"a statement longer than {_MAX_STMT} tokens was not read; its contents are uncertain")
+            self._apply_calls(st, ctx)
             self.leftover(st, 0, len(T), replace(ctx, nested=True))
             return
         if T[0].kind == "id":
@@ -1244,6 +1245,8 @@ class _Analyzer:
             return None
         if not (T[i - 1].kind == "op" and T[i - 1].text in (".", "?.")):
             return "?"
+        if i - 1 > 12:
+            return "?"           # a receiver is at most `project(':x').pluginManager`: longer chains are unreadable
         R = T[:i - 1]
         if not R:
             return "?"
@@ -1279,10 +1282,8 @@ class _Analyzer:
         for i, t in enumerate(T):
             if t.kind != "id" or t.name != "apply" or t.pos in self._apply_seen or i + 1 >= n:
                 continue
-            if i and not (T[i - 1].kind == "op" and T[i - 1].text in (".", "?.")):
-                continue
-            nxt = T[i + 1]
-            lo = hi = blk = None
+            nxt = T[i + 1]          # an `apply` anywhere in the statement counts; one that is not the start of
+            lo = hi = blk = None    # the statement or a `.apply` has an unreadable receiver (uncertain)
             generic = None
             if _is_open(nxt, "("):
                 m = _match(T, i + 1)
@@ -1291,7 +1292,7 @@ class _Analyzer:
                 blk = nxt
             elif nxt.kind == "op" and nxt.text == "<":
                 j = i + 2
-                while j < n and not (T[j].kind == "op" and T[j].text == ">"):
+                while j < min(n, i + 24) and not (T[j].kind == "op" and T[j].text == ">"):
                     j += 1
                 generic = (i + 2, j)
                 if j + 1 < n and _is_open(T[j + 1], "("):
@@ -1303,6 +1304,8 @@ class _Analyzer:
             else:
                 continue
             self._apply_seen.add(t.pos)
+            if hi is not None:
+                hi = min(hi, lo + _SPAN_LIMIT)          # a huge or unclosed argument list stays bounded
             receiver = self._apply_receiver(T, i)
             if generic is not None and self._is_war_plugin_ref(T, *generic):
                 self._war(ctx, True, receiver, t.pos)
@@ -1816,7 +1819,8 @@ class _Analyzer:
             else:
                 self._claim("unres", ctx, False, [tok], tok.pos, text=self.src(T, i, min(i + 6, len(T))))
             return
-        strs = [t for t in T[i + 2:end] if t.kind == "str"]
+        # strings already claimed by an enclosing project(...) call are not claimed again
+        strs = [t for t in T[i + 2:end] if t.kind == "str" and t.pos not in self.ledger]
         reason = None if ctx.excluded else self._ref_reason(st, i, end)
         if ctx.excluded or reason:
             self._inner(strs, ctx)

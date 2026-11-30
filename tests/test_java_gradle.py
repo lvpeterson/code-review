@@ -361,6 +361,8 @@ def check_fuzz_text(text: str, kotlin: bool = False) -> list[str]:
     import re
     for m in re.finditer(r"""(?<!['"])('''|\"\"\"|'|")g:art\d+[^'"\n]*\1(?!['"])""", text):
         p = m.start()
+        if not re.fullmatch(r"g:art\d+(?::[A-Za-z0-9_.\-]*){0,2}", m.group(0).strip("'\"")):
+            continue                # a mutated text may no longer hold a coordinate
         if any(p + k in s.ledger for k in range(len(m.group(1)))) or (kotlin and m.group(1) == "'''"):
             continue                # claimed (a raw match is keyed at the innermost quote); Kotlin has no '''
         swallowed = any(t.pos < p < t.end and t.form in ("single", "double", "triple-single", "triple-double") and t.closed
