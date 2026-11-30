@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import tomllib
 import xml.etree.ElementTree as ET
 from bisect import bisect_left
 from dataclasses import dataclass, field
@@ -979,6 +980,66 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             gradle_scans[dir_rel] = (prefix + cand, scan)
             break
 
+    # -- in-repo convention plugins: precompiled script plugins of buildSrc and included builds are applied scripts;
+    # binary plugins cannot be read, so a module applying one is unreadable. External plugins are not modelled.
+    conv_roots: list[str] = []
+    for rel in all_files:
+        m = re.match(r"^((?:.*/)?buildSrc/)", rel)
+        if m and m.group(1) not in conv_roots:
+            conv_roots.append(m.group(1))
+    for sdir in sorted(included_of):
+        for inc in included_of[sdir]:
+            if inc and inc + "/" not in conv_roots:
+                conv_roots.append(inc + "/")
+    conv_scripts: dict[str, str] = {}      # plugin id -> script path
+    binary_ids: set[str] = set()
+    binary_classes: set[str] = set()
+    for rel in sorted(all_files):
+        for croot in conv_roots:
+            if not rel.startswith(croot + "src/main/"):
+                continue
+            sub = rel[len(croot):]
+            script = re.match(r"^src/main/(?:groovy|kotlin)/(.+?)\.gradle(?:\.kts)?$", sub)
+            if script and len(conv_scripts) < _MAX_SCRIPT_READS:
+                text = _read_build_file(root / rel) or ""
+                pkg = re.search(r"^\s*package\s+([\w.]+)", text, re.M)
+                stem = posixpath.basename(script.group(1))
+                conv_scripts.setdefault(f"{pkg.group(1)}.{stem}" if pkg else stem, rel)
+            props = re.match(r"^src/main/resources/META-INF/gradle-plugins/(.+)\.properties$", sub)
+            if props:
+                binary_ids.add(props.group(1))
+            cls = re.match(r"^src/main/(?:java|groovy|kotlin)/(?:.+/)?([^/]+).(?:java|groovy|kt)$", sub)
+            if cls:
+                binary_classes.add(cls.group(1))
+    for croot in conv_roots:
+        for bname in _GRADLE_BUILD_NAMES:
+            if croot + bname in all_files:
+                text = _read_build_file(root / (croot + bname)) or ""
+                if "gradlePlugin" in text:
+                    binary_ids.update(re.findall(r"""\bid(?:\.set)?\s*[=(]\s*["']([^"']+)["']""", text))
+    has_conventions = bool(conv_scripts or binary_ids or binary_classes)
+    toml_cache: dict[str, dict[str, str]] = {}
+
+    def catalog_plugins(dir_rel: str) -> dict[str, str]:
+        """`[plugins]` of gradle/libs.versions.toml of the module's build: normalised alias -> plugin id."""
+        base = build_root_of(dir_rel)
+        path = f"{base}/gradle/libs.versions.toml" if base else "gradle/libs.versions.toml"
+        if path in toml_cache:
+            return toml_cache[path]
+        out: dict[str, str] = {}
+        toml_cache[path] = out
+        raw = _read_build_file(root / path) if path in all_files else None
+        if raw is not None:
+            try:
+                table = tomllib.loads(raw).get("plugins", {})
+            except Exception:
+                table = {}
+            for key, val in table.items():
+                pid = val.get("id") if isinstance(val, dict) else (val.split(":")[0] if isinstance(val, str) else None)
+                if isinstance(pid, str):
+                    out[re.sub(r"[-_.]", ".", key)] = pid
+        return out
+
     nonlit: dict[str, list[str]] = {}
     war_cert: set[str] = set()
     war_unc: set[str] = set()
@@ -1067,7 +1128,39 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                     war_cert.add(target)
                 else:
                     war_unc.add(target)
-        for ap in scan.applies:
+        pending = list(scan.applies)
+        for pu in scan.plugins if has_conventions else ():
+            outer_p = extra_outer + pu.heads
+            run_p = dir_rel
+            if pu.receiver == "?":
+                outer_p += ("?receiver",)
+            elif pu.receiver is not None:
+                owner_p = project_dir(dir_rel, pu.receiver)
+                if owner_p is None:
+                    outer_p += ("?receiver",)
+                else:
+                    run_p = owner_p
+            pid = pu.value if pu.kind == "id" else None
+            label = pu.value or "(not literal)"
+            if pu.kind == "alias":
+                pid = catalog_plugins(dir_rel).get(re.sub(r"[-_.]", ".", pu.value.split(".", 2)[2])) \
+                    if pu.value and pu.value.count(".") >= 2 else None
+                label = pu.value or label
+            if pid is not None and pid in conv_scripts:
+                pending.append(gradle.ApplyFrom(pu.heads, f"plugin {pid}", conv_scripts[pid], pu.receiver, "scan"))
+                continue
+            if pu.kind == "class":
+                unknown = pu.value in binary_classes
+            elif pu.kind == "alias":
+                unknown = pid is None or pid in binary_ids
+            else:
+                unknown = pid is None or pid in binary_ids
+            if unknown:
+                text = (f"{rel}: in-repo plugin {label} is not modelled; the dependencies and exclusions it adds "
+                        "are unknown")
+                note(text)
+                mark_unreadable([t for t, _ in place(run_p, outer_p, rel)], text)
+        for ap in pending:
             outer = extra_outer + ap.heads
             run_dir = dir_rel
             if ap.receiver == "?":
@@ -1093,7 +1186,9 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             # where the script runs: (module, script path or None, heads it is applied under). A path relative to
             # rootDir is the same for everyone (one candidate per settings root); one relative to projectDir is
             # resolved separately for each module an allprojects, subprojects or project block applies it to.
-            if ap.base == "root":
+            if ap.base == "scan":
+                runs = [(run_dir, ap.literal, outer)]
+            elif ap.base == "root":
                 roots: list[str] = []
                 for b in bases_of(run_dir):
                     if b not in roots:

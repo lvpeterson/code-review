@@ -3175,3 +3175,165 @@ def test_managed_scope_follows_each_modules_own_parent_chain(tmp_path):
 def test_optional_is_not_managed(tmp_path):
     pom = _mpom2("app", deps=_mdep("k", "lib"), mgmt=_mgmt("k", "lib", "<optional>true</optional>"))
     assert _gmods(tmp_path, {"app/pom.xml": pom})["app"].optional_dependencies == []
+
+
+# -- I4: in-repo convention plugins ----------------------------------------------------------------------------------------------
+
+_CONV_EXC = "configurations.all { exclude group: 'g', module: 'm' }\ndependencies { implementation 'g:conv-dep:1' }"
+_CONV_KTS = 'configurations.all { exclude(group = "g", module = "m") }\ndependencies { implementation("g:conv-dep:1") }'
+
+
+def _conv(tmp_path, app, scripts=None, name="build.gradle", extra=None, root=""):
+    files = _gtree(app, name=name, root=root)
+    files.update(scripts or {})
+    files.update(extra or {})
+    write_tree(tmp_path, files)
+    model = fresh_model(tmp_path)
+    return model, {m.dir: m for m in model.modules}
+
+
+def _has_conv_facts(m):
+    return [(e.group, e.artifact, e.certain) for e in m.global_exclusions] == [("g", "m", False)] \
+        and "conv-dep" in _arts(m.uncertain_dependencies) and m.build_unreadable is None
+
+
+@pytest.mark.parametrize("app,name", [
+    ("plugins { id 'my-conv' }", "build.gradle"),
+    ("plugins { id 'my-conv' version '1' }", "build.gradle"),
+    ("plugins { id 'my-conv' apply true }", "build.gradle"),
+    ("apply plugin: 'my-conv'", "build.gradle"),
+    ("apply(plugin: 'my-conv')", "build.gradle"),
+    ("apply { plugin 'my-conv' }", "build.gradle"),
+    ("pluginManager.apply('my-conv')", "build.gradle"),
+    ('plugins { id("my-conv") }', "build.gradle.kts"),
+    ('plugins { `my-conv` }', "build.gradle.kts"),
+    ('apply(plugin = "my-conv")', "build.gradle.kts"),
+    ('plugins { id("my-conv") version "1" }', "build.gradle.kts"),
+])
+def test_a_groovy_precompiled_script_plugin_in_buildsrc_is_an_applied_script(tmp_path, app, name):
+    model, mods = _conv(tmp_path, app, {"buildSrc/src/main/groovy/my-conv.gradle": _CONV_EXC}, name=name)
+    assert _has_conv_facts(mods["app"]), (app, mods["app"].global_exclusions)
+    assert "conv-dep" not in _arts(mods["app"].dependencies + mods["app"].inherited_dependencies)
+
+
+@pytest.mark.parametrize("app,name", [("plugins { id 'my-conv' }", "build.gradle"), ('plugins { id("my-conv") }', "build.gradle.kts"),
+                                     ('plugins { `my-conv` }', "build.gradle.kts")])
+def test_a_kotlin_precompiled_script_plugin_is_an_applied_script(tmp_path, app, name):
+    model, mods = _conv(tmp_path, app, {"buildSrc/src/main/kotlin/my-conv.gradle.kts": _CONV_KTS}, name=name)
+    assert _has_conv_facts(mods["app"])
+
+
+def test_the_package_is_part_of_the_plugin_id(tmp_path):
+    scripts = {"buildSrc/src/main/groovy/pk/my-conv.gradle": "package com.example\n" + _CONV_EXC}
+    _, mods = _conv(tmp_path / "hit", "plugins { id 'com.example.my-conv' }", scripts)
+    assert _has_conv_facts(mods["app"])
+    _, near = _conv(tmp_path / "miss", "plugins { id 'my-conv' }", scripts)
+    assert near["app"].global_exclusions == [] and near["app"].build_unreadable is None
+    _, kt = _conv(tmp_path / "kt", 'plugins { `com.example.my-conv` }',
+                  {"buildSrc/src/main/kotlin/my-conv.gradle.kts": "package com.example\n" + _CONV_KTS}, name="build.gradle.kts")
+    assert _has_conv_facts(kt["app"])
+
+
+def test_a_convention_plugin_applied_from_another_convention_plugin(tmp_path):
+    scripts = {"buildSrc/src/main/groovy/outer.gradle": "plugins { id 'my-conv' }",
+               "buildSrc/src/main/groovy/my-conv.gradle": _CONV_EXC}
+    _, mods = _conv(tmp_path, "plugins { id 'outer' }", scripts)
+    assert _has_conv_facts(mods["app"])
+    cyc = {"buildSrc/src/main/groovy/a.gradle": "plugins { id 'b' }", "buildSrc/src/main/groovy/b.gradle": "plugins { id 'a' }\n" + _CONV_EXC}
+    _, mods = _conv(tmp_path / "cycle", "plugins { id 'a' }", cyc)
+    assert mods["app"].global_exclusions
+
+
+def test_a_convention_plugin_of_an_included_build(tmp_path):
+    files = {"settings.gradle": "include 'app', 'lib'\nincludeBuild('build-logic')", "build-logic/settings.gradle": "",
+             "build-logic/src/main/kotlin/my-conv.gradle.kts": _CONV_KTS}
+    _, mods = _conv(tmp_path, "plugins { id 'my-conv' }", extra=files)
+    assert _has_conv_facts(mods["app"])
+    pm = {"settings.gradle": "pluginManagement { includeBuild('build-logic') }\ninclude 'app', 'lib'",
+          "build-logic/src/main/groovy/my-conv.gradle": _CONV_EXC}
+    _, mods = _conv(tmp_path / "pm", "plugins { id 'my-conv' }", extra=pm)
+    assert _has_conv_facts(mods["app"])
+
+
+def test_a_plugin_script_outside_a_buildsrc_or_included_source_root_is_not_a_plugin(tmp_path):
+    scripts = {"other/src/main/groovy/my-conv.gradle": _CONV_EXC, "buildSrc/src/test/groovy/my-conv.gradle": _CONV_EXC,
+               "buildSrc/my-conv.gradle": _CONV_EXC, "buildSrc/src/main/resources/my-conv.gradle": _CONV_EXC}
+    _, mods = _conv(tmp_path, "plugins { id 'my-conv' }", scripts)
+    assert mods["app"].global_exclusions == [] and mods["app"].build_unreadable is None
+
+
+@pytest.mark.parametrize("app,name", [
+    ("plugins { id 'my-conv' apply false }", "build.gradle"),
+    ('plugins { id("my-conv") apply false }', "build.gradle.kts"),
+    ('plugins { id("my-conv") version "1" apply false }', "build.gradle.kts"),
+    ("// plugins { id 'my-conv' }", "build.gradle"),
+    ("def s = \"plugins { id 'my-conv' }\"", "build.gradle"),
+    ("plugins { id 'my-conv-other' }", "build.gradle"),
+])
+def test_near_misses_do_not_apply_the_plugin(tmp_path, app, name):
+    _, mods = _conv(tmp_path, app, {"buildSrc/src/main/groovy/my-conv.gradle": _CONV_EXC}, name=name)
+    assert mods["app"].global_exclusions == [] and "conv-dep" not in _arts(mods["app"].uncertain_dependencies)
+
+
+def test_a_convention_plugin_applied_in_subprojects_reaches_the_modules_below(tmp_path):
+    _, mods = _conv(tmp_path, "", {"buildSrc/src/main/groovy/my-conv.gradle": _CONV_EXC},
+                    root="subprojects { apply plugin: 'my-conv' }")
+    assert _has_conv_facts(mods["app"]) and mods[""].global_exclusions == []
+
+
+def test_buildsrc_dependencies_never_reach_the_app(tmp_path):
+    files = {"buildSrc/build.gradle": f"dependencies {{ implementation '{_SEC}' }}"}
+    _, mods = _conv(tmp_path, "plugins { id 'my-conv' }", {"buildSrc/src/main/groovy/my-conv.gradle": _CONV_EXC}, extra=files)
+    assert _ART in _arts(mods["buildSrc"].dependencies)
+    assert _ART not in _arts(mods["app"].dependencies + mods["app"].uncertain_dependencies + mods["app"].inherited_dependencies)
+
+
+@pytest.mark.parametrize("scripts,app", [
+    ({"buildSrc/build.gradle": "gradlePlugin { plugins { x { id = 'my.bin'\n implementationClass = 'p.X' } } }"},
+     "plugins { id 'my.bin' }"),
+    ({"buildSrc/build.gradle.kts": 'gradlePlugin { plugins { register("x") { id = "my.bin"\n implementationClass = "p.X" } } }'},
+     "apply plugin: 'my.bin'"),
+    ({"buildSrc/src/main/resources/META-INF/gradle-plugins/my.bin.properties": "implementation-class=p.X"},
+     "plugins { id 'my.bin' }"),
+    ({"buildSrc/src/main/java/p/MyPlugin.java": "package p; public class MyPlugin {}"}, "apply plugin: MyPlugin"),
+    ({"buildSrc/src/main/groovy/p/MyPlugin.groovy": "package p\nclass MyPlugin {}"}, "apply plugin: p.MyPlugin"),
+    ({"buildSrc/src/main/kotlin/p/MyPlugin.kt": "package p\nclass MyPlugin"}, "apply<MyPlugin>()"),
+    ({"build-logic/build.gradle": "gradlePlugin { plugins { x { id = 'my.bin' } } }", "build-logic/settings.gradle": "",
+      "settings.gradle": "include 'app', 'lib'\nincludeBuild('build-logic')"}, "plugins { id 'my.bin' }"),
+])
+def test_an_in_repo_binary_plugin_makes_the_applying_module_unreadable_with_a_note(tmp_path, scripts, app):
+    extra = {k: v for k, v in scripts.items() if k == "settings.gradle"}
+    model, mods = _conv(tmp_path, app, {k: v for k, v in scripts.items() if k != "settings.gradle"}, extra=extra)
+    assert mods["app"].build_unreadable and "plugin" in mods["app"].build_unreadable
+    assert any("plugin" in n and "app/build.gradle" in n for n in model.notes)
+    assert mods["lib"].build_unreadable is None
+
+
+def test_binary_plugin_near_misses(tmp_path):
+    scripts = {"buildSrc/build.gradle": "gradlePlugin { plugins { x { id = 'my.bin' } } }"}
+    for k, app in enumerate(["plugins { id 'my.bin' apply false }", "plugins { id 'other.bin' }", "apply plugin: 'java'"]):
+        _, mods = _conv(tmp_path / str(k), app, scripts)
+        assert mods["app"].build_unreadable is None, app
+
+
+def test_version_catalog_plugin_aliases(tmp_path):
+    toml = ('[plugins]\nconv = { id = "my-conv", version = "1" }\nspring-boot = { id = "org.springframework.boot", version = "3" }\n'
+            'short = "other.id:1.0"\n')
+    scripts = {"buildSrc/src/main/groovy/my-conv.gradle": _CONV_EXC, "gradle/libs.versions.toml": toml}
+    _, mods = _conv(tmp_path / "ok", "plugins { alias(libs.plugins.conv) }", scripts)
+    assert _has_conv_facts(mods["app"])
+    _, ext = _conv(tmp_path / "ext", "plugins { alias(libs.plugins.spring.boot) }", scripts)
+    assert ext["app"].build_unreadable is None and ext["app"].global_exclusions == []
+    _, missing = _conv(tmp_path / "miss", "plugins { alias(libs.plugins.nope) }", scripts)
+    assert missing["app"].build_unreadable and "libs.plugins.nope" in missing["app"].build_unreadable
+    _, kt = _conv(tmp_path / "kt", "plugins { alias(libs.plugins.conv) }", scripts, name="build.gradle.kts")
+    assert _has_conv_facts(kt["app"])
+    _, off = _conv(tmp_path / "off", "plugins { alias(libs.plugins.nope) apply false }", scripts)
+    assert off["app"].build_unreadable is None
+
+
+def test_an_unresolved_alias_without_any_convention_plugin_is_just_an_external_plugin(tmp_path):
+    _, mods = _conv(tmp_path, "plugins { alias(libs.plugins.nope) }", {"gradle/libs.versions.toml": "[plugins]\n"})
+    assert mods["app"].build_unreadable is None
+    _, none = _conv(tmp_path / "n", "plugins { id 'com.external.plugin' }")
+    assert none["app"].build_unreadable is None and none["app"].global_exclusions == []

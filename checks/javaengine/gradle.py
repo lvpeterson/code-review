@@ -580,6 +580,15 @@ class ApplyFrom:
 
 
 @dataclass
+class PluginUse:
+    """A plugin applied by id (`id 'x'`, `apply plugin: 'x'`), by catalog alias or by class."""
+    heads: tuple[str, ...]
+    kind: str                       # "id" | "alias" | "class"
+    value: str | None               # the id, `libs.plugins.x`, or the class name; None when not literal
+    receiver: str | None = None
+
+
+@dataclass
 class WarClaim:
     """The `war` plugin applied (`plugins { war }`, `apply plugin: 'war'`, `apply<WarPlugin>()`)."""
     heads: tuple[str, ...]
@@ -600,6 +609,7 @@ class BuildScan:
     duplicates: int = 0                          # tokens claimed more than once (a bug when non-zero)
     issues: list = field(default_factory=list)   # notes the caller prefixes with the file name
     excls: list = field(default_factory=list)    # module-wide exclusion claims (kind "gexcl"), placed like claims
+    plugins: list = field(default_factory=list)  # PluginUse: the plugins this script applies
 
 
 @dataclass
@@ -1124,6 +1134,7 @@ class _Analyzer:
         self._apply_seen: set[int] = set()
         self._fact_seen: set[int] = set()
         self.excls: list[Claim] = []
+        self.plugins: list[PluginUse] = []
         self._newlines: list[int] | None = None
 
     # -- bookkeeping --------------------------------------------------------------------------
@@ -1224,6 +1235,7 @@ class _Analyzer:
         self._apply_calls(st, ctx)
         if _bare(T, "plugins"):
             self._plugins_war(st, ctx)
+            self._plugins_uses(st, ctx)
         hit = self._exclusion(st, names, ci, ctx)
         if hit:
             self._apply_exclusion(st, ctx, *hit)
@@ -1343,6 +1355,46 @@ class _Analyzer:
                 plain = False          # `apply false`: declared, not applied
             self._war(ctx, plain and top, None, toks[0].pos)
 
+    def _plugins_uses(self, st: Stmt, ctx: _Ctx) -> None:
+        """Every plugin a `plugins { }` block applies: `id 'x'`, `id("x")`, `alias(libs.plugins.x)` and a Kotlin
+        accessor such as `` `my-conv` ``. `apply false` declares a plugin without applying it."""
+        T = st.toks
+        for s in st.blocks[T[1].index].stmts:
+            S = s.toks
+            if not S or S[0].kind != "id":
+                continue
+            if any(t.kind == "id" and t.name == "apply" and k + 1 < len(S) and S[k + 1].kind == "id"
+                   and S[k + 1].name == "false" for k, t in enumerate(S) if k):
+                continue
+            head = S[0].name
+            if head == "id":
+                tok = _plain_str(S, 1, 2) if len(S) > 1 else None
+                if tok is None and len(S) > 3 and _is_open(S[1], "("):
+                    tok = _plain_str(S, 2, 3)
+                self.plugins.append(PluginUse(ctx.heads, "id", tok.value if tok is not None else None))
+            elif head == "alias":
+                lo = 2 if len(S) > 1 and _is_open(S[1], "(") else 1
+                hi = lo
+                while hi < len(S) and (S[hi].kind == "id" or (S[hi].kind == "op" and S[hi].text == ".")):
+                    hi += 1
+                names = _dotted(S, lo, hi)
+                value = ".".join(names) if names and len(names) > 2 and names[1] == "plugins" else None
+                self.plugins.append(PluginUse(ctx.heads, "alias", value))
+            elif head not in ("kotlin", "version", "apply"):
+                self.plugins.append(PluginUse(ctx.heads, "id", head))      # a Kotlin accessor: `my-conv`
+
+    @staticmethod
+    def _class_name(T: list, a: int, b: int) -> str | None:
+        """The class a `apply plugin: X`, `X.class` or `X::class.java` names, or None for anything else."""
+        names = []
+        for t in T[a:b]:
+            if t.kind == "id":
+                if t.name not in ("class", "java"):
+                    names.append(t.name)
+            elif not (t.kind == "op" and t.text in (".", "::")):
+                return None
+        return names[-1] if names else None
+
     def _apply_receiver(self, T: list, i: int) -> str | None:
         """Receiver of the `apply` token at T[i]: None (this project), ":" (root), a path, "?" (unreadable)."""
         if i == 0:
@@ -1426,6 +1478,9 @@ class _Analyzer:
                 hi = lo + _SPAN_LIMIT
             if generic is not None and self._is_war_plugin_ref(T, *generic):
                 self._war(ctx, True, receiver, t.pos)
+            if generic is not None:
+                cls = self._class_name(T, *generic)
+                self.plugins.append(PluginUse(ctx.heads, "class" if cls else "id", cls, receiver))
             if lo is not None:
                 self._apply_args(st, lo, hi, receiver, ctx, t.pos)
             if blk is not None:
@@ -1496,9 +1551,12 @@ class _Analyzer:
     def _apply_plugin(self, T: list, a: int, b: int, receiver, ctx: _Ctx, pos: int) -> None:
         tok = _plain_str(T, a, b)
         if tok is not None:
+            self.plugins.append(PluginUse(ctx.heads, "id", tok.value, receiver))
             if tok.value in _WAR_IDS:
                 self._war(ctx, True, receiver, pos)
             return
+        cls = self._class_name(T, a, b)
+        self.plugins.append(PluginUse(ctx.heads, "class" if cls else "id", cls, receiver))
         if self._is_war_plugin_ref(T, a, b):
             self._war(ctx, True, receiver, pos)
             return
@@ -2400,7 +2458,7 @@ def scan_build(text: str, kotlin: bool = False, catalogs=("libs",)) -> BuildScan
             c.placed = False
         a.ledger = {k: ("uncertain" if v == "certain" else v) for k, v in a.ledger.items()}
     return BuildScan(a.claims, a.nonlit, sorted(a.aliases), a.applies, a.wars, lexed.balanced,
-                     a.ledger, a.dups, a.issues, a.excls)
+                     a.ledger, a.dups, a.issues, a.excls, a.plugins)
 
 
 # -- settings files ---------------------------------------------------------------------------------
