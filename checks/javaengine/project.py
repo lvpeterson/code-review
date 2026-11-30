@@ -238,9 +238,24 @@ _ExclTuple = tuple["str | None", "str | None", bool, int]     # (group, artifact
 @dataclass
 class _PomDep:
     ga: tuple[str, str]       # (group, artifact) as declared; the group is "" when omitted
-    sure: bool                # a plain compile/runtime jar dependency outside any profile
+    version: str | None
+    scope: str | None         # as declared (test-scope dependencies are never recorded)
+    typ: str                  # as declared ("" when omitted)
+    classifier: str
+    profile: bool             # declared in a <profile>: never certain
     excl: list                # _ExclTuple per <exclusion>
     optional: bool            # <optional>true</optional>, or a ${...} value that could be true
+
+
+@dataclass
+class _Managed:
+    group: str
+    artifact: str
+    typ: str
+    classifier: str
+    scope: str | None
+    excl: list
+    uncertain: bool           # from a <profile>, or from an imported BOM
 
 
 def _pom_exclusions(dep: ET.Element) -> list[_ExclTuple]:
@@ -270,51 +285,74 @@ def _pom_optional(dep: ET.Element) -> bool:
     return text == "true" or "${" in text
 
 
-def _pom_dep_list(block: ET.Element, certain: list[_Dep], uncertain: list[_Dep],
-                  infos: list[_PomDep] | None = None) -> None:
+def _pom_dep_list(block: ET.Element, infos: list[_PomDep], profile: bool) -> None:
     for dep in _children(block, "dependency"):
-        group = _child_text(dep, "groupId")
         artifact = _child_text(dep, "artifactId")
         if not artifact:
             continue
         scope = _child_text(dep, "scope")
         if scope == "test":
             continue
-        entry = (group or "", artifact, _child_text(dep, "version"))  # groupId may be omitted
-        typ = (_child_text(dep, "type") or "").lower()
-        classifier = (_child_text(dep, "classifier") or "").lower()
-        # only compile/runtime/no scope on a plain jar is certain
-        sure = (scope in (None, "compile", "runtime") and typ in ("", "jar")
-                and classifier not in ("tests", "test", "test-jar"))
-        (certain if sure else uncertain).append(entry)
-        if infos is not None:
-            infos.append(_PomDep((entry[0], artifact), sure and certain is not uncertain,
-                                 _pom_exclusions(dep), _pom_optional(dep)))
+        infos.append(_PomDep((_child_text(dep, "groupId") or "", artifact), _child_text(dep, "version"), scope,
+                             (_child_text(dep, "type") or "").lower(), (_child_text(dep, "classifier") or "").lower(),
+                             profile, _pom_exclusions(dep), _pom_optional(dep)))
 
 
-def _pom_dependencies(pom: ET.Element, infos: list[_PomDep] | None = None) -> tuple[list[_Dep], list[_Dep]]:
-    """(certain, uncertain): test scope is dropped, profile dependencies are uncertain."""
-    certain: list[_Dep] = []
-    uncertain: list[_Dep] = []
+def _pom_dependencies(pom: ET.Element) -> list[_PomDep]:
+    """The dependencies a POM declares (test scope dropped); the ones in a profile are marked."""
+    infos: list[_PomDep] = []
     for block in _children(pom, "dependencies"):
-        _pom_dep_list(block, certain, uncertain, infos)
+        _pom_dep_list(block, infos, False)
     for profiles in _children(pom, "profiles"):
         for profile in _children(profiles, "profile"):
             for block in _children(profile, "dependencies"):
-                _pom_dep_list(block, uncertain, uncertain, infos)
-    return certain, uncertain
+                _pom_dep_list(block, infos, True)
+    return infos
 
 
-def _pom_managed(pom: ET.Element) -> dict[tuple[str, str], list[_ExclTuple]]:
-    """Exclusions in <dependencyManagement>, by (group, artifact): they may apply to a declaration."""
-    out: dict[tuple[str, str], list[_ExclTuple]] = {}
-    for mgmt in _children(pom, "dependencyManagement"):
-        for block in _children(mgmt, "dependencies"):
-            for dep in _children(block, "dependency"):
-                artifact = _child_text(dep, "artifactId")
-                if artifact:
-                    out.setdefault((_child_text(dep, "groupId") or "", artifact), []).extend(_pom_exclusions(dep))
+def _pom_managed(pom: ET.Element) -> list[_Managed]:
+    """The <dependencyManagement> entries of a POM, then those of its profiles (uncertain)."""
+    out: list[_Managed] = []
+
+    def read(owner: ET.Element, uncertain: bool) -> None:
+        for mgmt in _children(owner, "dependencyManagement"):
+            for block in _children(mgmt, "dependencies"):
+                for dep in _children(block, "dependency"):
+                    artifact = _child_text(dep, "artifactId")
+                    if artifact:
+                        out.append(_Managed(_child_text(dep, "groupId") or "", artifact,
+                                            (_child_text(dep, "type") or "").lower(),
+                                            (_child_text(dep, "classifier") or "").lower(),
+                                            (_child_text(dep, "scope") or "").lower() or None,
+                                            _pom_exclusions(dep), uncertain))
+
+    read(pom, False)
+    for profiles in _children(pom, "profiles"):
+        for profile in _children(profiles, "profile"):
+            read(profile, True)
     return out
+
+
+def _pom_properties(pom: ET.Element) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for props in _children(pom, "properties"):
+        for child in props:
+            if isinstance(child.tag, str):
+                out[_local(child.tag)] = (child.text or "").strip()
+    return out
+
+
+_PLACEHOLDER = re.compile(r"\$\{([^}]*)\}")
+
+
+def _subst(text: str, props: dict[str, str]) -> str:
+    """Replace ${name} from `props`, a few rounds deep; what has no value stays as written."""
+    for _ in range(6):
+        new = _PLACEHOLDER.sub(lambda m: props.get(m.group(1).strip(), m.group(0)), text)
+        if new == text:
+            break
+        text = new
+    return text
 
 
 def _pom_packaging(pom: ET.Element) -> str | None:
@@ -694,9 +732,10 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     group_ids: dict[str, str | None] = {d: None for d in mod_dirs}
     artifact_ids: dict[str, str | None] = {d: posixpath.basename(d) or None for d in mod_dirs}
     external: dict[str, str | None] = {d: None for d in mod_dirs}
-    pom_own: dict[str, tuple[list[_Dep], list[_Dep]]] = {}
     pom_infos: dict[str, list[_PomDep]] = {}
-    pom_managed: dict[str, dict[tuple[str, str], list[_ExclTuple]]] = {}
+    pom_managed: dict[str, list[_Managed]] = {}
+    pom_props: dict[str, dict[str, str]] = {}
+    chains: dict[str, list[str]] = {}
     # per module and edge key: one list of exclusions per declaration of that edge
     decls: dict[str, dict[str, list[list[Exclusion]]]] = {d: {} for d in mod_dirs}
     global_ex: dict[str, list[Exclusion]] = {d: [] for d in mod_dirs}
@@ -708,11 +747,9 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
 
     for dir_rel, pom in poms.items():
         artifact_ids[dir_rel] = _child_text(pom, "artifactId") or artifact_ids[dir_rel]
-        pom_infos[dir_rel] = []
-        pom_own[dir_rel] = _pom_dependencies(pom, pom_infos[dir_rel])
+        pom_infos[dir_rel] = _pom_dependencies(pom)
         pom_managed[dir_rel] = _pom_managed(pom)
-        own[dir_rel].extend(pom_own[dir_rel][0])
-        uncertain[dir_rel].extend(pom_own[dir_rel][1])
+        pom_props[dir_rel] = _pom_properties(pom)
         packaging[dir_rel] = _pom_packaging(pom)
         group_ids[dir_rel] = _pom_group_id(pom)
     broken = {d for d, rel in mod_dirs.items() if rel and d not in poms}    # a POM that could not be parsed
@@ -736,8 +773,6 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         while cur is not None and cur not in visited:
             visited.add(cur)
             chain.append(cur)
-            inherited[dir_rel].extend(pom_own[cur][0])
-            uncertain[dir_rel].extend(pom_own[cur][1])
             nxt = _pom_parent_dir(cur, poms[cur], poms)
             bad = bad or broken_parent(cur, poms[cur])
             if nxt is None and bad is None and external[dir_rel] is None:
@@ -748,16 +783,86 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                     "the dependencies it adds are unknown")
             notes.append(text)
             mark_unreadable([dir_rel], text)
-        managed: dict[tuple[str, str], list[_ExclTuple]] = {}
-        for d in chain:
-            for ga, excl in pom_managed[d].items():
-                managed.setdefault(ga, []).extend(excl)
-        for d in chain:                 # own dependencies first, then the ones inherited from the parents
+        chains[dir_rel] = chain
+
+    def bom_dir(group: str, artifact: str) -> str | None:
+        for d in sorted(poms):
+            if group_ids[d] == group and artifact_ids[d] == artifact:
+                return d
+        return None
+
+    def managed_entries(dir_rel: str, props: dict[str, str]) -> list[tuple[_Managed, bool]]:
+        """(entry, uncertain) of the module's effective <dependencyManagement>, nearest POM first: its own and its
+        in-scan parents'. An imported BOM that is in the scan adds its entries last, all uncertain."""
+        out: list[tuple[_Managed, bool]] = []
+        imports: list[str] = []
+        for d in chains[dir_rel]:
+            for e in pom_managed[d]:
+                if e.scope == "import" and _subst(e.typ or "jar", props) == "pom":
+                    b = bom_dir(_subst(e.group, props), _subst(e.artifact, props))
+                    if b is not None and b not in imports:
+                        imports.append(b)
+                else:
+                    out.append((e, e.uncertain))
+        for b in imports:
+            for d in chains.get(b, [b]):
+                out.extend((e, True) for e in pom_managed[d] if e.scope != "import")
+        return out
+
+    def module_view(dir_rel: str) -> None:
+        """The module's dependencies: its own POM's, then its parents'. A dependency with no scope takes the
+        managed scope, and one with no exclusions of its own the managed exclusions (Maven's rule)."""
+        pom = poms[dir_rel]
+        props: dict[str, str] = {}
+        for d in reversed(chains[dir_rel]):
+            props.update(pom_props[d])
+        parent_group = ""
+        for parent in _children(pom, "parent"):
+            parent_group = _child_text(parent, "groupId") or ""
+        group = group_ids[dir_rel] or ""
+        props.update({"project.groupId": group, "pom.groupId": group, "groupId": group,
+                      "project.parent.groupId": parent_group, "project.artifactId": artifact_ids[dir_rel] or "",
+                      "pom.artifactId": artifact_ids[dir_rel] or "", "artifactId": artifact_ids[dir_rel] or ""})
+        entries = managed_entries(dir_rel, props)
+        for d in chains[dir_rel]:
             for info in pom_infos[d]:
-                maybe = [(g, a, False, line) for g, a, _c, line in managed.get(info.ga, [])]
-                declare(dir_rel, f"{info.ga[0]}:{info.ga[1]}", list(info.excl) + maybe, not info.sure)
+                typ, cls = _subst(info.typ or "jar", props), _subst(info.classifier, props)
+                parts = (_subst(info.ga[0], props), _subst(info.ga[1], props), typ, cls)
+                found: tuple[_Managed, bool] | None = None
+                for e, e_unc in entries:
+                    mine = (_subst(e.group, props), _subst(e.artifact, props), _subst(e.typ or "jar", props),
+                            _subst(e.classifier, props))
+                    if any("${" not in x and "${" not in y and x != y for x, y in zip(parts, mine)):
+                        continue
+                    partial = any("${" in x or "${" in y for x, y in zip(parts, mine))
+                    found = (e, e_unc or partial)
+                    break
+                excl = list(info.excl)
+                scope_unc = False
+                if found is not None:
+                    e, shaky = found
+                    if not excl:
+                        excl = [(g, a, bool(c) and not shaky, line) for g, a, c, line in e.excl]
+                    if info.scope is None and e.scope:
+                        ms = _subst(e.scope, props).strip()
+                        if "${" in ms or ms not in ("compile", "runtime", "test"):
+                            scope_unc = True
+                        elif ms == "test":
+                            if not shaky:
+                                continue                    # managed as test: the dependency is not on the classpath
+                            scope_unc = True
+                        elif shaky and ms not in ("compile", "runtime"):
+                            scope_unc = True
+                sure = (info.scope in (None, "compile", "runtime") and info.typ in ("", "jar")
+                        and info.classifier not in ("tests", "test", "test-jar") and not info.profile and not scope_unc)
+                entry = (info.ga[0], info.ga[1], info.version)
+                (own if d == dir_rel else inherited)[dir_rel].append(entry) if sure else uncertain[dir_rel].append(entry)
+                declare(dir_rel, f"{info.ga[0]}:{info.ga[1]}", excl, not sure)
                 if info.optional and info.ga not in optional[dir_rel]:
                     optional[dir_rel].append(info.ga)
+
+    for dir_rel in poms:
+        module_view(dir_rel)
 
     def deliver(target: str, c: gradle.Claim, bucket: str, bases: list[str], decl: str) -> None:
         unc = bucket == "uncertain"

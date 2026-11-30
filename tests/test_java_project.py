@@ -2045,7 +2045,8 @@ def test_maven_dependency_management_exclusions_may_apply_to_a_declaration(tmp_p
            + _mdep("com.example", "lib", _mexc(("g", "m"))) + "</dependencies></dependencyManagement><dependencies>"
            + _mdep("com.example", "lib") + "</dependencies></project>")
     app = _gmods(tmp_path, {"app/pom.xml": pom})["app"]
-    assert [(e.group, e.artifact, e.certain) for e in app.edge_exclusions["com.example:lib"]] == [("g", "m", False)]
+    # round 1 (I3): an exact match in the same POM is certain
+    assert [(e.group, e.artifact, e.certain) for e in app.edge_exclusions["com.example:lib"]] == [("g", "m", True)]
 
 
 def test_maven_optional_forms(tmp_path):
@@ -3033,3 +3034,144 @@ def test_a_root_file_script_in_a_block_is_still_the_root_one(tmp_path):
     mods = _gmods(tmp_path, _gtree("", root="subprojects { apply from: rootProject.file('gradle/x.gradle') }",
                                    extra={"gradle/x.gradle": _DEP_SCRIPT, "app/gradle/x.gradle": _EXC_SCRIPT}))
     assert mods["app"].global_exclusions == [] and "plain" in _arts(mods["app"].uncertain_dependencies)
+
+
+# -- I3 / M4: Maven dependencyManagement -------------------------------------------------------------------------------------------
+
+def _mgmt(g, a, extra="", typ=None, cls=None):
+    return _mdep(g, a, (f"<type>{typ}</type>" if typ else "") + (f"<classifier>{cls}</classifier>" if cls else "") + extra)
+
+
+def _mpom2(art, deps="", mgmt="", parent="", props="", profiles="", group="com.example"):
+    return (f"<project>{parent}<groupId>{group}</groupId><artifactId>{art}</artifactId>"
+            + (f"<properties>{props}</properties>" if props else "")
+            + (f"<dependencyManagement><dependencies>{mgmt}</dependencies></dependencyManagement>" if mgmt else "")
+            + f"<dependencies>{deps}</dependencies>{profiles}</project>")
+
+
+def _edge(m, key):
+    return [(e.group, e.artifact, e.certain) for e in m.edge_exclusions.get(key, [])]
+
+
+_EXC_GM = _mexc(("g", "m"))
+_TOP_PARENT = ("<parent><groupId>com.example</groupId><artifactId>top</artifactId><version>1</version>"
+               "<relativePath>../pom.xml</relativePath></parent>")
+
+
+def test_managed_exclusions_apply_to_a_dependency_with_none_of_its_own(tmp_path):
+    pom = _mpom2("app", deps=_mdep("k", "lib"), mgmt=_mgmt("k", "lib", _EXC_GM))
+    assert _edge(_gmods(tmp_path / "a", {"app/pom.xml": pom})["app"], "k:lib") == [("g", "m", True)]
+    own = _mpom2("app", deps=_mdep("k", "lib", _mexc(("h", "n"))), mgmt=_mgmt("k", "lib", _EXC_GM))
+    assert _edge(_gmods(tmp_path / "b", {"app/pom.xml": own})["app"], "k:lib") == [("h", "n", True)]
+
+
+def test_managed_matching_uses_type_and_classifier_with_jar_as_the_default(tmp_path):
+    cases = [
+        (_mgmt("k", "lib", _EXC_GM, typ="jar"), "", [("g", "m", True)]),
+        (_mgmt("k", "lib", _EXC_GM, typ="test-jar"), "", []),
+        (_mgmt("k", "lib", _EXC_GM, cls="tests"), "", []),
+        (_mgmt("k", "lib", _EXC_GM, cls="tests"), "<classifier>tests</classifier>", [("g", "m", False)]),   # (a tests classifier is itself uncertain)
+        (_mgmt("k", "other", _EXC_GM), "", []),
+    ]
+    for k, (mg, dep_extra, expect) in enumerate(cases):
+        pom = _mpom2("app", deps=_mdep("k", "lib", dep_extra), mgmt=mg)
+        m = _gmods(tmp_path / str(k), {"app/pom.xml": pom})["app"]
+        assert _edge(m, "k:lib") == expect, (k, _edge(m, "k:lib"))
+
+
+def test_managed_group_placeholders_are_resolved(tmp_path):
+    for k, g in enumerate(["${project.groupId}", "${groupId}", "${pom.groupId}", "${my.group}"]):
+        pom = _mpom2("app", deps=_mdep("com.example", "lib"), mgmt=_mgmt(g, "lib", _EXC_GM),
+                     props="<my.group>com.example</my.group>")
+        assert _edge(_gmods(tmp_path / str(k), {"app/pom.xml": pom})["app"], "com.example:lib") == [("g", "m", True)], g
+    parent = ("<parent><groupId>org.top</groupId><artifactId>top</artifactId><version>1</version>"
+              "<relativePath>../pom.xml</relativePath></parent>")
+    mods = _gmods(tmp_path / "pg", {
+        "pom.xml": ("<project><groupId>org.top</groupId><artifactId>top</artifactId><modules><module>app</module></modules>"
+                    "<dependencyManagement><dependencies>" + _mgmt("${project.parent.groupId}", "lib", _EXC_GM)
+                    + "</dependencies></dependencyManagement></project>"),
+        "app/pom.xml": _mpom2("app", deps=_mdep("org.top", "lib"), parent=parent, group="org.top")})
+    assert _edge(mods["app"], "org.top:lib") == [("g", "m", True)]
+
+
+def test_an_unresolved_placeholder_matches_on_the_other_parts_and_is_uncertain(tmp_path):
+    pom = _mpom2("app", deps=_mdep("k", "lib"), mgmt=_mgmt("${nowhere}", "lib", _EXC_GM))
+    assert _edge(_gmods(tmp_path, {"app/pom.xml": pom})["app"], "k:lib") == [("g", "m", False)]
+    declared = _mpom2("app", deps=_mdep("${nowhere}", "lib"), mgmt=_mgmt("k", "lib", _EXC_GM))
+    assert _edge(_gmods(tmp_path / "d", {"app/pom.xml": declared})["app"], "${nowhere}:lib") == [("g", "m", False)]
+
+
+def test_managed_entries_in_a_profile_are_uncertain(tmp_path):
+    prof = ("<profiles><profile><dependencyManagement><dependencies>" + _mgmt("k", "lib", _EXC_GM)
+            + "</dependencies></dependencyManagement></profile></profiles>")
+    pom = _mpom2("app", deps=_mdep("k", "lib"), profiles=prof)
+    assert _edge(_gmods(tmp_path, {"app/pom.xml": pom})["app"], "k:lib") == [("g", "m", False)]
+
+
+def test_the_nearest_managed_entry_wins_along_the_parent_chain(tmp_path):
+    top = ("<project><groupId>com.example</groupId><artifactId>top</artifactId><modules><module>app</module></modules>"
+           "<dependencyManagement><dependencies>" + _mgmt("k", "lib", _mexc(("far", "away")))
+           + "</dependencies></dependencyManagement></project>")
+    mods = _gmods(tmp_path, {"pom.xml": top, "app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"), parent=_TOP_PARENT,
+                                                                    mgmt=_mgmt("k", "lib", _mexc(("near", "by"))))})
+    assert _edge(mods["app"], "k:lib") == [("near", "by", True)]
+    only_parent = _gmods(tmp_path / "p", {"pom.xml": top, "app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"), parent=_TOP_PARENT)})
+    assert _edge(only_parent["app"], "k:lib") == [("far", "away", True)]
+
+
+def test_an_imported_bom_in_the_scan_applies_uncertainly_and_an_external_one_adds_nothing(tmp_path):
+    bom_dep = _mdep("com.example", "bom", "<type>pom</type><scope>import</scope>")
+    files = {"bom/pom.xml": _mpom2("bom", mgmt=_mgmt("k", "lib", _EXC_GM)),
+             "app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"), mgmt=bom_dep)}
+    mods = _gmods(tmp_path / "in", files)
+    assert _edge(mods["app"], "k:lib") == [("g", "m", False)]
+    ext = _mdep("org.springframework.boot", "spring-boot-dependencies", "<type>pom</type><scope>import</scope>")
+    out = _gmods(tmp_path / "ext", {"app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"), mgmt=ext)})
+    assert out["app"].edge_exclusions == {} and out["app"].global_exclusions == []
+    assert not any("spring-boot-dependencies" in n for n in fresh_model(tmp_path / "ext").notes)
+
+
+def _scoped(tmp_path, name, scope, deps=None, **kw):
+    pom = _mpom2("app", deps=deps or _mdep("k", "lib"), mgmt=_mgmt("k", "lib", f"<scope>{scope}</scope>"), **kw)
+    return _gmods(tmp_path / name, {"app/pom.xml": pom})["app"]
+
+
+def test_a_managed_test_scope_drops_the_dependency_and_other_scopes_are_uncertain(tmp_path):
+    m = _scoped(tmp_path, "t", "test")
+    assert "lib" not in _arts(m.dependencies + m.uncertain_dependencies)
+    for name, scope in (("prov", "provided"), ("sys", "system"), ("imp", "import"), ("ph", "${s}")):
+        m = _scoped(tmp_path, name, scope)
+        assert "lib" in _arts(m.uncertain_dependencies) and "lib" not in _arts(m.dependencies), scope
+    assert "lib" in _arts(_scoped(tmp_path, "ok", "compile").dependencies)
+    declared = _scoped(tmp_path, "decl", "test", deps=_mdep("k", "lib", "<scope>compile</scope>"))
+    assert "lib" in _arts(declared.dependencies)       # the declared scope wins over the managed one
+
+
+def test_a_managed_scope_from_a_profile_a_bom_or_a_partial_match_is_uncertain_not_dropped(tmp_path):
+    prof = ("<profiles><profile><dependencyManagement><dependencies>" + _mgmt("k", "lib", "<scope>test</scope>")
+            + "</dependencies></dependencyManagement></profile></profiles>")
+    m = _gmods(tmp_path / "p", {"app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"), profiles=prof)})["app"]
+    assert "lib" in _arts(m.uncertain_dependencies) and "lib" not in _arts(m.dependencies)
+    bom_dep = _mdep("com.example", "bom", "<type>pom</type><scope>import</scope>")
+    b = _gmods(tmp_path / "b", {"bom/pom.xml": _mpom2("bom", mgmt=_mgmt("k", "lib", "<scope>test</scope>")),
+                                "app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"), mgmt=bom_dep)})["app"]
+    assert "lib" in _arts(b.uncertain_dependencies) and "lib" not in _arts(b.dependencies)
+    u = _gmods(tmp_path / "u", {"app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"),
+                                                        mgmt=_mgmt("${x}", "lib", "<scope>test</scope>"))})["app"]
+    assert "lib" in _arts(u.uncertain_dependencies) and "lib" not in _arts(u.dependencies)
+
+
+def test_managed_scope_follows_each_modules_own_parent_chain(tmp_path):
+    files = {"pom.xml": ("<project><groupId>com.example</groupId><artifactId>top</artifactId>"
+                         "<modules><module>a</module><module>b</module></modules>"
+                         "<dependencies>" + _mdep("k", "lib") + "</dependencies></project>"),
+             "a/pom.xml": _mpom2("a", parent=_TOP_PARENT, mgmt=_mgmt("k", "lib", "<scope>test</scope>")),
+             "b/pom.xml": _mpom2("b", parent=_TOP_PARENT)}
+    mods = _gmods(tmp_path, files)
+    assert "lib" not in _arts(mods["a"].inherited_dependencies + mods["a"].uncertain_dependencies)
+    assert "lib" in _arts(mods["b"].inherited_dependencies) and "lib" in _arts(mods[""].dependencies)
+
+
+def test_optional_is_not_managed(tmp_path):
+    pom = _mpom2("app", deps=_mdep("k", "lib"), mgmt=_mgmt("k", "lib", "<optional>true</optional>"))
+    assert _gmods(tmp_path, {"app/pom.xml": pom})["app"].optional_dependencies == []
