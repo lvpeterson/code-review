@@ -469,7 +469,7 @@ var argNames = map[string][]string{
 	"command":           {"name", "arg", "argv0", "argv"},
 	"path":              {"name", "path", "filename", "filenames", "patterns", "dir", "dirname", "root", "pattern", "oldpath", "newpath", "oldname", "newname"},
 	"ssrf":              {"url", "address", "addr", "req", "target"},
-	"redirect":          {"url"},
+	"redirect":          {"url", "value"},
 	"template":          {"text", "filenames", "pattern", "patterns"},
 	"log":               {"format", "v", "s", "msg"},
 	"xss_write":         {"", "b", "s", "a", "format"},
@@ -570,6 +570,9 @@ func TestTaintStdlibRowsMatchRealSignatures(t *testing.T) {
 				for _, a := range r.Args {
 					checkArg("arg", a, argTypes[r.Class], argNames[r.Class])
 				}
+				if r.KeyArg != nil {
+					checkArg("key_arg", *r.KeyArg, []string{"string"}, []string{"key"})
+				}
 				if r.WriterArg != nil {
 					checkArg("writer_arg", *r.WriterArg, []string{"io.Writer"}, nil)
 				}
@@ -606,4 +609,213 @@ func TestTaintStdlibRowsMatchRealSignatures(t *testing.T) {
 		t.Errorf("only %d standard-library rows were checked", checked)
 	}
 	t.Logf("checked %d standard-library rows against go/types", checked)
+}
+
+// ---- third-party signatures typed from the public documentation ----------------------------------
+
+const repoSignatures = "../../../../tests/fixtures/go/taint_third_party_signatures.json"
+
+type sigEntry struct {
+	Pkg      string           `json:"pkg"`
+	Version  string           `json:"version"`
+	Recv     *string          `json:"recv"`
+	Name     string           `json:"name"`
+	Params   []string         `json:"params"`
+	Variadic bool             `json:"variadic"`
+	Evidence string           `json:"evidence"`
+	Expect   []map[string]any `json:"expect"`
+}
+
+func (e sigEntry) label() string {
+	return fmt.Sprintf("%s %s %s.%s", e.Pkg, e.Version, str(e.Recv), e.Name)
+}
+
+// param names the parameter an index points at; -1 is the variadic parameter.
+func (e sigEntry) param(t *testing.T, idx int, what string) string {
+	t.Helper()
+	if idx == -1 {
+		if !e.Variadic {
+			t.Errorf("%s: %s is -1 but the function is not variadic", e.label(), what)
+			return "?"
+		}
+		return e.Params[len(e.Params)-1]
+	}
+	if idx < 0 || idx >= len(e.Params) {
+		t.Errorf("%s: %s index %d out of range (%v)", e.label(), what, idx, e.Params)
+		return "?"
+	}
+	return e.Params[idx]
+}
+
+func (e sigEntry) argNames(t *testing.T, args []int, what string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, a := range args {
+		if n := e.param(t, a, what); !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedStrings(v any) []string {
+	var out []string
+	if l, ok := v.([]any); ok {
+		for _, x := range l {
+			out = append(out, x.(string))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func checkExpect(t *testing.T, tb *Tables, e sigEntry, x map[string]any) {
+	t.Helper()
+	sec := x["section"].(string)
+	rows := tb.Taint.MatchAll(sec, e.Pkg, str(e.Recv), e.Name)
+	if c, ok := x["class"].(string); ok {
+		var keep []Row
+		for _, r := range rows {
+			if r.Class == c {
+				keep = append(keep, r)
+			}
+		}
+		rows = keep
+	}
+	label := e.label() + " " + sec
+	if abs, _ := x["absent"].(bool); abs {
+		if len(rows) != 0 {
+			t.Errorf("%s: unexpected rows %+v", label, rows)
+		}
+		return
+	}
+	if len(rows) != 1 {
+		t.Errorf("%s: %d rows, want exactly one (missing row fails)", label, len(rows))
+		return
+	}
+	r := rows[0]
+	keyOK := func() {
+		if k, ok := x["key"].(string); ok {
+			if r.KeyArg == nil || e.param(t, *r.KeyArg, "key_arg") != k {
+				t.Errorf("%s: key_arg %v, want parameter %s", label, r.KeyArg, k)
+			}
+		}
+	}
+	switch sec {
+	case "sinks", "data_access", "persist", "serializers":
+		if got, want := e.argNames(t, r.Args, "args"), sortedStrings(x["args"]); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: args point at %v, want %v", label, got, want)
+		}
+		if w, ok := x["when"].(string); ok && r.When != w {
+			t.Errorf("%s: when %q, want %q", label, r.When, w)
+		}
+		keyOK()
+		if _, ok := x["key"]; !ok && sec == "sinks" && r.KeyArg != nil {
+			t.Errorf("%s: unexpected key_arg", label)
+		}
+		if w, ok := x["writer"].(string); ok && (r.WriterArg == nil || e.param(t, *r.WriterArg, "writer_arg") != w) {
+			t.Errorf("%s: writer_arg %v, want %s", label, r.WriterArg, w)
+		}
+		if w, ok := x["target"].(string); ok && (r.TargetArg == nil || e.param(t, *r.TargetArg, "target_arg") != w) {
+			t.Errorf("%s: target_arg %v, want %s", label, r.TargetArg, w)
+		}
+	case "sources", "identity":
+		if sec == "sources" {
+			if r.Kind != x["kind"] {
+				t.Errorf("%s: kind %q, want %v", label, r.Kind, x["kind"])
+			}
+			if r.ObjectID != x["object_id"].(bool) {
+				t.Errorf("%s: object_id %v", label, r.ObjectID)
+			}
+			if _, ok := x["key"]; !ok && r.KeyArg != nil {
+				t.Errorf("%s: unexpected key_arg", label)
+			}
+		} else if vb, _ := x["verified_by"].(string); r.VerifiedBy != vb {
+			t.Errorf("%s: verified_by %q, want %q", label, r.VerifiedBy, vb)
+		}
+		if x["yields"] == "arg" {
+			var n int
+			if _, err := fmt.Sscanf(r.Yields, "arg:%d", &n); err != nil {
+				t.Errorf("%s: yields %q, want arg:<n>", label, r.Yields)
+			} else if got := e.param(t, n, "yields"); got != x["target"] {
+				t.Errorf("%s: yields parameter %s, want %v", label, got, x["target"])
+			}
+		} else if r.Yields != x["yields"] {
+			t.Errorf("%s: yields %q, want %v", label, r.Yields, x["yields"])
+		}
+		keyOK()
+	case "sanitizers":
+		if !reflect.DeepEqual(append([]string{}, r.Cleans...), sortedStrings(x["cleans"])) && !sameSet(r.Cleans, sortedStrings(x["cleans"])) {
+			t.Errorf("%s: cleans %v", label, r.Cleans)
+		}
+		if r.Result == nil || float64(*r.Result) != x["result"] {
+			t.Errorf("%s: result %v", label, r.Result)
+		}
+	default:
+		t.Errorf("%s: unknown section", label)
+	}
+}
+
+func sameSet(a, b []string) bool {
+	a = append([]string{}, a...)
+	sort.Strings(a)
+	return reflect.DeepEqual(a, b)
+}
+
+func TestTaintThirdPartyRowsMatchDocumentedSignatures(t *testing.T) {
+	tb := readTaint(t)
+	data, err := os.ReadFile(repoSignatures)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Entries []sigEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(data, &f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Entries) < 500 {
+		t.Fatalf("only %d signature entries", len(f.Entries))
+	}
+	for _, e := range f.Entries {
+		for _, x := range e.Expect {
+			checkExpect(t, tb, e, x)
+		}
+	}
+}
+
+func TestTaintUnverifiedIdentityRowsAreAbsent(t *testing.T) {
+	tb := readTaint(t)
+	for _, r := range tb.Taint.Identity {
+		if r.Name == "ParseUnverified" || r.Name == "ExtractClaimsFromToken" || (r.Name == "Claims" && str(r.Recv) == "Token") {
+			t.Errorf("unsafe identity row %+v", r)
+		}
+		verifying := r.Name == "Parse" || r.Name == "ParseWithClaims" || r.Name == "Verify" || r.Name == "VerifyRequest" || r.Name == "VerifyToken"
+		if verifying != (r.VerifiedBy == "err_or_valid") {
+			t.Errorf("verified_by on %+v", r)
+		}
+	}
+}
+
+func TestTaintVersionRowKeepsEveryClass(t *testing.T) {
+	tb := readTaint(t)
+	classes := map[[3]string]map[string]bool{}
+	for _, r := range tb.Taint.Sinks {
+		k := [3]string{r.Pkg, str(r.Recv), r.Name}
+		if classes[k] == nil {
+			classes[k] = map[string]bool{}
+		}
+		classes[k][r.Class] = true
+	}
+	for k, cs := range classes {
+		for _, base := range PkgCandidates(k[0])[1:] {
+			for c := range classes[[3]string{base, k[1], k[2]}] {
+				if !cs[c] {
+					t.Errorf("%v loses class %s of the version-less row", k, c)
+				}
+			}
+		}
+	}
 }

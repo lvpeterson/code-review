@@ -12,6 +12,7 @@ FIXTURES = ROOT / "tests" / "fixtures" / "go"
 SCHEMA = json.loads((ROOT / "languages" / "go" / "data" / "facts.schema.json").read_text(encoding="utf-8"))
 CLASSES = set(SCHEMA["$defs"]["flow"]["properties"]["class"]["enum"])
 CASES = json.loads((FIXTURES / "taint_match_cases.json").read_text(encoding="utf-8"))["cases"]
+SIGNATURES = json.loads((FIXTURES / "taint_third_party_signatures.json").read_text(encoding="utf-8"))["entries"]
 SPEC_APIS = json.loads((FIXTURES / "taint_spec_apis.json").read_text(encoding="utf-8"))["apis"]
 
 LIST_SECTIONS = ("sources", "sinks", "conversions", "sanitizers", "propagators", "identity", "persist",
@@ -20,6 +21,8 @@ SECTIONS = LIST_SECTIONS + ("data_access",)
 # every class except these two must have a sink or a conversion
 NO_SINK_CLASSES = {"object_id", "model_write"}
 PARSER_CLEANS = CLASSES - NO_SINK_CLASSES
+WHEN = ("always", "string_only", "html_response", "response_writer", "shell_aware", "interface_target",
+        "nosql_filter", "location_header", "map_keys")
 
 
 def taint():
@@ -60,7 +63,7 @@ def test_every_row_is_a_matcher_with_its_section_fields():
         "persist": {"args"},
         "serializers": {"args"},
     }
-    optional = {"sinks": {"writer_arg", "target_arg", "recv_tainted"}}
+    optional = {"sinks": {"writer_arg", "target_arg", "recv_tainted", "key_arg"}, "identity": {"verified_by"}}
     for sec in SECTIONS:
         assert rows(sec), sec
         for r in rows(sec):
@@ -79,8 +82,7 @@ def test_field_domains():
         assert r["key_arg"] is None or isinstance(r["key_arg"], int), r
         assert isinstance(r["object_id"], bool), r
     for r in rows("sinks"):
-        assert r["when"] in ("always", "string_only", "html_response", "response_writer", "shell_aware",
-                             "interface_target"), r
+        assert r["when"] in WHEN, r
         assert isinstance(r["args"], list) and all(isinstance(a, int) and a >= -1 for a in r["args"]), r
         if r["when"] == "interface_target":
             assert isinstance(r.get("target_arg"), int), r
@@ -308,7 +310,8 @@ def test_a_wildcard_package_with_a_sink_or_sanitizer_is_resolved_by_order():
 
 def test_object_id_is_only_for_path_parameter_reads():
     allowed = {
-        "PathValue", "URLParam", "URLParamFromCtx", "URLParams", "Vars", "Param", "Params", "ParamValues",
+        "PathValue", "URLParam", "URLParamFromCtx", "URLParams", "Vars", "Param", "ParamOr", "Params", "ParamValues",
+        "DomainParam", "PathParamOr",
         "PathParam", "PathValues", "ByName", "Get", "AllParams", "ParamsInt", "ParamsParser", "BindUri",
         "ShouldBindUri", "URI", "BindPathParams", "BindPathValues"}
     for r in rows("sources"):
@@ -367,7 +370,7 @@ def test_pgx_receivers():
     for p in ("github.com/jackc/pgx/v4", "github.com/jackc/pgx/v5"):
         for rc in ("Conn", "Tx"):
             assert match("sinks", p, rc, "Query")["args"] == [1]
-            assert match("sinks", p, rc, "Prepare")["args"] == [2]
+            assert match("sinks", p, rc, "Prepare")["args"] == [1, 2]
         assert match("sinks", p + "/pgxpool", "Pool", "Exec")["args"] == [1]
         assert match("sinks", p + "/pgxpool", "Conn", "Exec")["args"] == [1]
         assert match("sinks", p + "/pgxpool", "Tx", "Exec")["args"] == [1]
@@ -380,7 +383,8 @@ def test_placeholder_arguments_are_never_sql_sinks():
                         "github.com/jackc/pgx/v4"):
             assert -1 not in r["args"], r
     for r in rows("sinks"):
-        if r["pkg"] in ("gorm.io/gorm", "github.com/jinzhu/gorm") and r["recv"] == "DB" and r["name"] != "Distinct":
+        if r["pkg"] in ("gorm.io/gorm", "github.com/jinzhu/gorm") and r["recv"] == "DB" and r["name"] not in (
+                "Distinct", "Select", "Omit", "Preload"):
             assert -1 not in r["args"], r
 
 
@@ -421,3 +425,115 @@ def test_json_keys_are_consistently_ordered():
     for sec in SECTIONS:
         keys = [(r["pkg"], r["recv"] or "", r["name"]) for r in rows(sec)]
         assert keys == sorted(keys), sec
+
+
+# ------------------------------------------------------------------ third-party signatures
+
+def _ev(e):
+    return "%s %s %s.%s" % (e["pkg"], e["version"], e["recv"], e["name"])
+
+
+def _param(e, idx, what):
+    """Name of the parameter an index points at; -1 is the variadic parameter."""
+    params = e["params"]
+    if idx == -1:
+        assert e["variadic"], (_ev(e), what, "-1 on a function that is not variadic")
+        return params[-1]
+    assert 0 <= idx < len(params), (_ev(e), what, "index out of range", idx, params)
+    return params[idx]
+
+
+def _check_expect(e, x):
+    sec = x["section"]
+    rows_ = load_tables().taint_match_all(sec, e["pkg"], e["recv"], e["name"])
+    if "class" in x:
+        rows_ = [r for r in rows_ if r.get("class") == x["class"]]
+    label = _ev(e) + " " + sec
+    if x.get("absent"):
+        assert not rows_, (label, rows_)
+        return
+    assert rows_, "missing row: " + label
+    assert len(rows_) == 1, (label, rows_)
+    r = rows_[0]
+    if sec in ("sinks", "data_access", "persist", "serializers"):
+        got = {_param(e, a, "args") for a in r["args"]}
+        assert got == set(x["args"]), (label, got, x["args"])
+        if "when" in x:
+            assert r["when"] == x["when"], (label, r["when"])
+        if "key" in x:
+            assert r.get("key_arg") is not None and _param(e, r["key_arg"], "key_arg") == x["key"], (label, r)
+        elif sec == "sinks":
+            assert r.get("key_arg") is None, (label, r)
+    elif sec == "sources":
+        assert r["kind"] == x["kind"], (label, r["kind"])
+        assert r["object_id"] == x["object_id"], (label, r["object_id"])
+        if x["yields"] == "arg":
+            assert r["yields"].startswith("arg:"), (label, r["yields"])
+            assert _param(e, int(r["yields"][4:]), "yields") == x["target"], (label, r["yields"])
+        else:
+            assert r["yields"] == x["yields"], (label, r["yields"])
+        if "key" in x:
+            assert r["key_arg"] is not None and _param(e, r["key_arg"], "key_arg") == x["key"], (label, r)
+        else:
+            assert r["key_arg"] is None, (label, r)
+    elif sec == "identity":
+        if x["yields"] == "arg":
+            assert r["yields"].startswith("arg:") and _param(e, int(r["yields"][4:]), "yields") == x["target"], (label, r)
+        else:
+            assert r["yields"] == x["yields"], (label, r)
+        assert r.get("verified_by") == x.get("verified_by"), (label, r)
+        if "key" in x:
+            assert r["key_arg"] is not None and _param(e, r["key_arg"], "key_arg") == x["key"], (label, r)
+    elif sec == "sanitizers":
+        assert set(r["cleans"]) == set(x["cleans"]) and r["result"] == x["result"], (label, r)
+    else:
+        raise AssertionError(sec)
+    for field, k in (("writer_arg", "writer"), ("target_arg", "target")):
+        if sec == "sinks" and k in x:
+            assert _param(e, r[field], field) == x[k], (label, r)
+
+
+@pytest.mark.parametrize("entry", SIGNATURES, ids=_ev)
+def test_third_party_rows_match_the_documented_signatures(entry):
+    for x in entry["expect"]:
+        _check_expect(entry, x)
+
+
+def test_signature_fixture_keeps_the_negative_cases():
+    absent_ = {(e["recv"], e["name"], x["section"]) for e in SIGNATURES for x in e["expect"] if x.get("absent")}
+    for want in (("Parser", "ParseUnverified", "identity"), (None, "ParseUnverified", "identity"),
+                 ("Token", "Claims", "identity"), ("MapClaims", "GetSubject", "identity"),
+                 ("RegisteredClaims", "GetIssuer", "identity"), ("Ctx", "Bind", "sources"),
+                 ("Bind", "ViewBind", "sources"), ("Ctx", "ViewBind", "sources"), ("Context", "RemoteIP", "sources"),
+                 ("Bind", "RespHeader", "sources")):
+        assert want in absent_, want
+    pkgs = {e["pkg"] for e in SIGNATURES}
+    for p in ("github.com/labstack/echo/v4", "github.com/labstack/echo/v5", "github.com/gofiber/fiber/v2",
+              "github.com/gofiber/fiber/v3", "github.com/jackc/pgx/v4", "github.com/jackc/pgx/v5/pgxpool",
+              "go.mongodb.org/mongo-driver/v2/mongo", "github.com/valyala/fasthttp"):
+        assert p in pkgs, p
+
+
+def test_unverified_jwt_and_claim_getters_are_never_identity():
+    for r in rows("identity"):
+        assert not (r["name"] == "Claims" and r["recv"] == "Token"), r
+        assert r["name"] not in ("GetSubject", "GetIssuer", "GetAudience"), r
+        assert r["name"] != "ParseUnverified", r
+        assert r["name"] != "ExtractClaimsFromToken", r
+    for r in rows("identity"):
+        if r["name"] in ("Parse", "ParseWithClaims", "Verify", "VerifyRequest", "VerifyToken"):
+            assert r.get("verified_by") == "err_or_valid", r
+        else:
+            assert "verified_by" not in r, r
+
+
+def test_a_version_row_never_loses_a_class_of_the_version_less_row():
+    """Exact-version rows replace the version-less ones: they must repeat every class."""
+    from languages.go.tables import pkg_candidates
+    by = {}
+    for r in rows("sinks"):
+        by.setdefault((r["pkg"], r["recv"], r["name"]), set()).add(r["class"])
+    for (pkg, recv, name), classes in by.items():
+        for base in pkg_candidates(pkg)[1:]:
+            lost = by.get((base, recv, name), set()) - classes
+            assert not lost, (pkg, recv, name, lost)

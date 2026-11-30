@@ -52,6 +52,10 @@ type Row struct {
 	Result *int     `json:"result"`
 	Cleans []string `json:"cleans"`
 
+	// identity: err_or_valid means the value is identity only where a check for success (err == nil, or
+	// token.Valid) dominates its use
+	VerifiedBy string `json:"verified_by"`
+
 	Comment string `json:"$comment"`
 }
 
