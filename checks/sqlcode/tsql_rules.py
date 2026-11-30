@@ -105,7 +105,10 @@ def _post_exec_chain_tainted(match: re.Match, line_idx: int, view: FileView, fac
     """TSQL-INJ-001: the EXEC( ) argument is a concatenation with a non-safe operand."""
     span = index(view).exec_parens(_pos(match, line_idx, view))
     if span is None:
-        return False
+        # `EXEC(` that the index did not take as a statement (nested in other text): the
+        # argument cannot be read, so keep the hit for review instead of dropping it
+        view.review_note = UNRESOLVED_NOTE
+        return True
     return _report(view, parse_chain(view, span[0], span[1]))
 
 
@@ -149,8 +152,13 @@ def _post_runs_variable(match: re.Match, line_idx: int, view: FileView, facts: P
     """TSQL-INJ-004: EXEC(@v), EXEC @v (not EXEC @rc = proc) or sp_executesql @v."""
     if _executed_text_var(match, line_idx, view) is not None:
         return True
-    call = index(view).call_at(_pos(match, line_idx, view))
-    return call is not None and call.name.startswith("@")
+    pos = _pos(match, line_idx, view)
+    idx = index(view)
+    call = idx.call_at(pos)
+    if call is not None:
+        return call.name.startswith("@")
+    # an EXEC( or EXEC @ the index did not take as a statement: keep it (this rule is REVIEW)
+    return match.group().upper().startswith("EXEC") and idx.exec_parens(pos) is None
 
 
 def _post_unquoted_identifier(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:

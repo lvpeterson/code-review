@@ -333,3 +333,9 @@ def test_realistic_snippet(tmp_path, label, text, want):
     if "TSQL-INJ-003" in got:
         got.discard("TSQL-INJ-004")
     assert got == want
+
+
+def test_exec_the_index_cannot_place_is_kept_as_review(tmp_path):
+    text = proc("  PRINT (EXEC('a' + @p));\n")
+    h = one(tmp_path, text, "TSQL-INJ-001")
+    assert h.confidence == "REVIEW" and tsql_rules.UNRESOLVED_NOTE in h.block_note
