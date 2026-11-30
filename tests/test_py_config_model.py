@@ -1157,3 +1157,30 @@ def test_a_class_that_a_decorator_or_metaclass_may_rewrite_is_not_trusted(tmp_pa
         "from flask import Flask\nfrom dataclasses import dataclass\napp = Flask(__name__)\n"
         "@dataclass\nclass C:\n    DEBUG = False\napp.config.from_object(C)\n")})
     assert apps["app"].complete and apps["app"].values["DEBUG"].value is False
+
+
+# -- fix round 2: ordinary projects must stay readable ----------------------------------------------
+
+def test_ordinary_flask_factory_with_extensions_blueprint_and_cli(tmp_path):
+    apps = flask(tmp_path, {
+        "config.py": ("class Config:\n    SECRET_KEY = 'a-key'\n    SESSION_COOKIE_SECURE = True\n"
+                      "class ProdConfig(Config):\n    DEBUG = False\n"
+                      "class DevConfig(Config):\n    DEBUG = True\n"),
+        "extensions.py": "from flask_sqlalchemy import SQLAlchemy\ndb = SQLAlchemy()\n",
+        "views.py": "from flask import Blueprint\nbp = Blueprint('main', __name__)\n@bp.route('/')\ndef index():\n    return 'ok'\n",
+        "cli.py": "import click\ndef register_cli(app):\n    @app.cli.command('seed')\n    def seed():\n        click.echo('x')\n",
+        "app.py": ("from flask import Flask\nfrom flask_cors import CORS\nfrom flask_talisman import Talisman\n"
+                   "from config import ProdConfig\nfrom extensions import db\nfrom views import bp\nfrom cli import register_cli\n"
+                   "def create_app():\n    app = Flask(__name__)\n    app.config.from_object(ProdConfig)\n"
+                   "    db.init_app(app)\n    CORS(app)\n    Talisman(app)\n    app.register_blueprint(bp)\n"
+                   "    register_cli(app)\n    return app\n"),
+    })
+    a = apps["app"]
+    assert a.complete is True
+    got = {k: (v.state, v.value) for k, v in a.values.items()}
+    assert got == {"SECRET_KEY": ("const", "a-key"), "SESSION_COOKIE_SECURE": ("const", True),
+                   "DEBUG": ("const", False)}
+    assert {"flask_sqlalchemy.SQLAlchemy", "flask_cors.CORS", "flask_talisman.Talisman"} <= set(a.extensions)
+
+
+
