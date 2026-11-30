@@ -33,6 +33,16 @@ _MUT = frozenset({"append", "insert", "remove", "extend", "update", "pop", "clea
                   "add", "discard", "setdefault", "popitem", "__setitem__", "__delitem__", "__iadd__"})
 _NS_CALLS = ("globals", "locals", "vars")
 _UNREADABLE_SOURCES = ("from_pyfile", "from_envvar", "from_prefixed_env", "from_json", "from_file")
+# where a config source that cannot be read comes from: the deployment, not the project
+_DEPLOYMENT_LOADERS = frozenset({
+    "json.load", "json.loads", "yaml.safe_load", "yaml.load", "yaml.full_load", "yaml.unsafe_load", "tomllib.load",
+    "tomllib.loads", "tomli.load", "tomli.loads", "toml.load", "toml.loads", "dotenv.dotenv_values",
+    "dotenv.main.dotenv_values"})
+_DEPLOYMENT_SOURCES = frozenset({
+    "open", "io.open", "pathlib.Path", "pathlib.PurePath", "os.getenv", "os.environ.get", "os.environ.copy",
+    "configparser.ConfigParser", "configparser.RawConfigParser"})
+_DEPLOYMENT_METHODS = frozenset({"get", "items", "copy", "read", "read_text", "read_bytes", "keys", "values",
+                                 "as_dict", "to_dict"})
 _SETTINGS_INJECTORS = ("split_settings.", "django_heroku.")
 _FLASK_CTORS = frozenset({"flask.Flask", "flask.app.Flask"})
 _ASGI_CTORS = {"fastapi.FastAPI": "fastapi", "fastapi.applications.FastAPI": "fastapi",
@@ -293,7 +303,6 @@ class _App:
         self.mws: list = []
         self.ctor_done = False
         self.cls: Optional[_ClassRef] = None  # the project class it was built from
-        self.opaque = False  # a config source that cannot be read was applied: no value is certain
 
     def snap(self) -> tuple:
         return (dict(self.vals), self.complete, frozenset(self.ext), tuple(self.mws), dict(self.kwargs))
@@ -974,9 +983,6 @@ class _Ctx:
         writes that no app could be linked to are taken into account."""
         soften = _soften
         out = {a.key: dict(a.vals if group == "flask" else a.kwargs) for a in apps}
-        for a in apps:
-            if a.opaque:
-                out[a.key] = {k: soften(v) for k, v in out[a.key].items()}
         for g, key, val, file in self.unlinked:
             if g != group or pyenv.is_test_file(file):
                 continue
@@ -2376,25 +2382,25 @@ class _Walk(_Ev):
         return None
 
     def _update_pairs(self, attr: str, c: ast.Call) -> tuple:
-        """The (key, Value) pairs `update`/`from_mapping` set, and whether all of them were readable."""
+        """The (key, Value) pairs `update`/`from_mapping` set, and the arguments that could not be read."""
         pairs: list = []
-        ok = len(c.args) <= 1 and not any(isinstance(a, ast.Starred) for a in c.args)
+        bad: list = [] if len(c.args) <= 1 and not any(isinstance(a, ast.Starred) for a in c.args) else [c]
         for a in c.args[:1] + [k.value for k in c.keywords if k.arg is None]:
             sub = self._pairs_of(a, c)
             if sub is None:
-                ok = False
+                bad.append(a)
             else:
                 pairs.extend(sub)
         for kw in c.keywords:
             if kw.arg is not None:
                 pairs.append((kw.arg, self.stamp(self.ev(kw.value), kw.value, c)))
-        return [(k, v) for k, v in pairs if attr != "from_mapping" or k.isupper()], ok
+        return [(k, v) for k, v in pairs if attr != "from_mapping" or k.isupper()], bad
 
     def _config_writes(self, attr: str, c: ast.Call) -> list:
         """What a config method writes, as (key or '*', Value or None)."""
         if attr in ("update", "from_mapping"):
-            pairs, ok = self._update_pairs(attr, c)
-            return pairs + ([] if ok else [("*", None)])
+            pairs, bad = self._update_pairs(attr, c)
+            return pairs + ([("*", None)] if bad else [])
         if attr == "setdefault" and len(c.args) >= 2 and _str_const(c.args[0]) is not None:
             return [(_str_const(c.args[0]), self.stamp(self.ev(c.args[1]), c.args[1], c))]
         return [("*", None)]
@@ -2407,24 +2413,22 @@ class _Walk(_Ev):
             app.complete = False
             self.ctx.sources.append((self.file, c.lineno, attr))
         elif attr in ("update", "from_mapping"):
-            pairs, ok = self._update_pairs(attr, c)
+            pairs, bad = self._update_pairs(attr, c)
             for k, v in pairs:
                 self._cfg_set(app, k, v)
-            if not ok:
-                app.complete = False
-                app.opaque = True
+            rest = [a for a in bad if not self._param_update(app, attr, a)]
+            if rest:
+                self._opaque(app, *rest)
         elif attr == "setdefault":
             k = _str_const(c.args[0]) if c.args else None
             if k is None or len(c.args) < 2:
-                app.complete = False
-                app.opaque = True
+                self._opaque(app, c)
             elif k not in app.vals:
                 self._cfg_set(app, k, self.stamp(self.ev(c.args[1]), c.args[1], c))
         elif attr == "from_object":
             self._from_object(app, c)
         else:
-            app.complete = False
-            app.opaque = True
+            self._opaque(app, c)
 
     def _module_of(self, expr):
         d = _dotted(expr)
@@ -2486,21 +2490,22 @@ class _Walk(_Ev):
             out[_str_const(k)] = _ClassRef(sym.module, sym.node.name, sym.node)
         return out
 
-    def _default_keys(self, v: Value) -> set:
-        """The names a parameter gets by default or at the call sites of its function that can be read."""
+    def _param_sources(self, v: Value) -> Optional[tuple]:
+        """What a parameter of the function being run can be: ((module, node) of its default and of the
+        argument at each call site outside the test modules, whether some call could not be read).
+        None when `v` is not a plain parameter of that function."""
         fn, p = self.func_node, v.value
         if not isinstance(p, _ParamRef) or fn is None:
-            return set()
+            return None
         a = fn.args
         pos = a.posonlyargs + a.args
         names = [x.arg for x in pos]
-        keys: set = set()
+        if p.name not in names and p.name not in [x.arg for x in a.kwonlyargs]:
+            return None
         defaults = dict(zip(reversed(names), reversed(a.defaults)))
         defaults.update({x.arg: d for x, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
-        if p.name in defaults:
-            dv = self.ev(defaults[p.name])
-            if dv.state == "const" and isinstance(dv.value, str):
-                keys.add(dv.value)
+        out: list = [(self.modname, defaults[p.name])] if p.name in defaults else []
+        unseen = self.cls_node is not None  # a method is called on objects: its callers are not listed
         for site in call_sites(self.project):
             d = _dotted(site.call.func)
             if not d or d.rsplit(".", 1)[-1] != fn.name:
@@ -2511,10 +2516,21 @@ class _Walk(_Ev):
             arg = next((k.value for k in site.call.keywords if k.arg == p.name), None)
             if arg is None and p.name in names and names.index(p.name) < len(site.call.args):
                 arg = site.call.args[names.index(p.name)]
-            if arg is not None:
-                av = read_value(self.project, site.module, arg)
-                if av.state == "const" and isinstance(av.value, str):
-                    keys.add(av.value)
+            if arg is not None and not isinstance(arg, ast.Starred):
+                out.append((site.module, arg))
+            elif arg is None and not any(isinstance(x, ast.Starred) for x in site.call.args)                     and not any(k.arg is None for k in site.call.keywords):
+                continue  # not passed: the default
+            else:
+                unseen = True
+        return out, unseen
+
+    def _default_keys(self, v: Value) -> set:
+        """The names a parameter gets by default or at the call sites of its function that can be read."""
+        keys: set = set()
+        for mod, node in (self._param_sources(v) or ((), False))[0]:
+            av = read_value(self.project, mod, node)
+            if av.state == "const" and isinstance(av.value, str):
+                keys.add(av.value)
         return keys
 
     def _dict_pick(self, sub: ast.Subscript) -> Optional[list]:
@@ -2570,11 +2586,106 @@ class _Walk(_Ev):
             if k.isupper():
                 self._cfg_set(app, k, v)
 
-    @staticmethod
-    def _opaque(app: _App) -> None:
-        """A config source that cannot be read was applied: it may have set or replaced any key."""
+    def _opaque(self, app: _App, *srcs) -> None:
+        """A config source that cannot be read was applied. When it comes only from the deployment
+        (environment, a library file or loader, a parameter nobody gave a value) the values read so
+        far stay; any other source may have set or replaced any key, so every one of them is unknown.
+        Keys written after it are exact again."""
         app.complete = False
-        app.opaque = True
+        if not srcs or not all(self._deployment(a) for a in srcs):
+            app.vals = {k: _soften(v) for k, v in app.vals.items()}
+
+    def _param_of(self, n) -> Optional[Value]:
+        """`cfg` or `cfg or {}` where `cfg` is a parameter that has no value in this run."""
+        if isinstance(n, ast.BoolOp) and isinstance(n.op, ast.Or):
+            names = [x for x in n.values if not self._empty(x)]
+            n = names[0] if len(names) == 1 else None
+        v = self.lookup(n.id) if isinstance(n, ast.Name) else None
+        return v if v is not None and isinstance(v.value, _ParamRef) else None
+
+    def _param_update(self, app: _App, attr: str, a) -> bool:
+        """`update(cfg)` / `from_mapping(cfg)` with a parameter: its default and what the callers
+        outside the tests pass are alternatives, joined. False when the parameter has no value to read."""
+        v = self._param_of(a)
+        srcs = self._param_sources(v) if v is not None else None
+        if srcs is None or not (srcs[0] or srcs[1]):
+            return False
+        runs = [self._param_run(app, attr, mod, node) for mod, node in srcs[0]]
+        if srcs[1]:
+            runs.append(lambda: self._opaque(app))
+        if len(runs) == 1:
+            runs[0]()
+        else:
+            self.alts(runs)
+        return True
+
+    def _param_run(self, app: _App, attr: str, mod: str, node) -> Callable:
+        def run():
+            v = read_value(self.project, mod, node)
+            if v.state == "const" and v.value is None:
+                return
+            mi = self.ctx.module(mod)
+            if v.state == "const" and isinstance(v.value, dict) and all(isinstance(k, str) for k in v.value)                     and mi is not None:
+                for k, x in v.value.items():
+                    if attr != "from_mapping" or k.isupper():
+                        self._cfg_set(app, k, Value("const", x, mi.file, getattr(node, "lineno", 0), node, mod))
+            else:
+                self._opaque(app)
+        return run
+
+    def _deployment(self, n, depth: int = 0) -> bool:
+        """Does a config source that cannot be read come only from the deployment: the environment,
+        a library file or config loader, or a parameter that nothing gave a value? An empty dict or
+        None beside it adds nothing; any readable or project-made part makes it something else."""
+        if depth > 5:
+            return False
+        if isinstance(n, (ast.Starred, ast.keyword)):
+            n = n.value
+        if isinstance(n, ast.Constant):
+            return n.value is None
+        if isinstance(n, ast.Dict):
+            return all(k is None and self._deployment(v, depth + 1) for k, v in zip(n.keys, n.values))
+        if isinstance(n, ast.BoolOp):
+            return all(self._deployment(v, depth + 1) or self._empty(v) for v in n.values)
+        if isinstance(n, ast.IfExp):
+            return all(self._deployment(v, depth + 1) or self._empty(v) for v in (n.body, n.orelse))
+        if isinstance(n, ast.DictComp):
+            return all(self._deployment(g.iter, depth + 1) for g in n.generators) and not any(
+                isinstance(x, ast.Constant) and x.value is not None for x in ast.walk(n.key)) and not any(
+                isinstance(x, ast.Constant) and x.value is not None for x in ast.walk(n.value))
+        if isinstance(n, (ast.Subscript, ast.Attribute)):
+            return self.qual(n) == "os.environ" or self._deployment(n.value, depth + 1)
+        if isinstance(n, ast.Name):
+            if self.qual(n) == "os.environ":
+                return True
+            v = self.lookup(n.id)
+            if v is None:
+                return False
+            if isinstance(v.value, _ParamRef):
+                return v.value.name not in ("self", "cls")
+            if v.state == "env":
+                return True
+            return v.state == "unknown" and v.node is not None and v.module == self.modname                 and v.node is not n and self._deployment(v.node, depth + 1)
+        if isinstance(n, ast.Call):
+            q = self.qual(n.func)
+            if q in _DEPLOYMENT_LOADERS:
+                inline = q.endswith("loads") or q.startswith("yaml.")  # these take the text itself
+                return not (inline and n.args and isinstance(n.args[0], ast.Constant)
+                            and isinstance(n.args[0].value, str))
+            if q in _DEPLOYMENT_SOURCES:
+                return True
+            if q in ("dict", "copy.copy", "copy.deepcopy"):
+                return not any(k.arg is not None for k in n.keywords) and all(
+                    self._deployment(a, depth + 1) for a in list(n.args) + [k for k in n.keywords]) and bool(n.args)
+            f = n.func
+            return isinstance(f, ast.Attribute) and f.attr in _DEPLOYMENT_METHODS and self._deployment(f.value, depth + 1)
+        return False
+
+    @staticmethod
+    def _empty(n) -> bool:
+        return (isinstance(n, ast.Dict) and not n.keys) or (isinstance(n, ast.Constant) and n.value is None) or (
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "dict" and not n.args
+            and not n.keywords)
 
     def _from_object(self, app: _App, c: ast.Call) -> None:
         arg = c.args[0] if len(c.args) == 1 and not c.keywords and not isinstance(c.args[0], ast.Starred) else None
@@ -2619,7 +2730,7 @@ class _Walk(_Ev):
         elif m is not None and not isinstance(p, _Ref):
             self._apply_module(app, m)
         else:
-            self._opaque(app)
+            self._opaque(app, arg)
 
     # -- extensions and calls that receive an app --
 

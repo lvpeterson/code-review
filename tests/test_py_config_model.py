@@ -1892,3 +1892,100 @@ def test_ordinary_django_settings_with_a_local_settings_import(tmp_path):
     got = {k: (v.get(k).state, v.get(k).value) for k in ("SECRET_KEY", "DEBUG", "ALLOWED_HOSTS", "SESSION_COOKIE_SECURE")}
     assert got == {"SECRET_KEY": ("const", "django-insecure-abc123"), "DEBUG": ("const", False),
                    "ALLOWED_HOSTS": ("const", ["example.com"]), "SESSION_COOKIE_SECURE": ("const", True)}
+
+
+# -- fix round 4, item 1: deployment sources keep what was read ------------------------------------
+
+_R4_HEAD = ("import os, json\nimport yaml\nimport tomllib\nimport configparser\nfrom dotenv import dotenv_values\n"
+            "from flask import Flask\napp = Flask(__name__)\napp.config['SESSION_COOKIE_SECURE'] = True\n")
+
+
+@pytest.mark.parametrize("stmt", [
+    "app.config.update(json.load(open('c.json')))",
+    "app.config.update(json.loads(open('c.json').read()))",
+    "app.config.from_mapping(yaml.safe_load(open('c.yml')))",
+    "app.config.update(tomllib.load(open('c.toml', 'rb')))",
+    "app.config.update(dotenv_values('.env'))",
+    "data = json.load(open('c.json'))\napp.config.update(data)",
+    "app.config.update(os.environ)",
+    "app.config.update(**os.environ)",
+    "app.config.update({k: v for k, v in os.environ.items() if k.startswith('APP_')})",
+    "app.config.update(dict(os.environ))",
+    "cp = configparser.ConfigParser()\ncp.read('c.ini')\napp.config.update(dict(cp['flask']))",
+    "app.config.from_object(os.environ['APP_SETTINGS'])",
+    "app.config.from_pyfile('c.py', silent=True)",
+    "app.config.from_envvar('SETTINGS')",
+    "app.config.from_prefixed_env()",
+    "app.config.from_file('c.toml', load=tomllib.load, text=False)",
+    "app.config.from_json('c.json')",
+])
+def test_deployment_sources_keep_the_values_read_so_far(tmp_path, stmt):
+    a = flask(tmp_path, {"app.py": _R4_HEAD + stmt + "\n"})["app"]
+    assert a.complete is False
+    assert (a.values["SESSION_COOKIE_SECURE"].state, a.values["SESSION_COOKIE_SECURE"].value) == ("const", True), stmt
+
+
+@pytest.mark.parametrize("stmt", [
+    "app.config.update(load_settings())",
+    "app.config.from_mapping(helpers.get_settings())",
+    "app.config.update(cfg or {'DEBUG': True})",
+    "app.config.update(json.loads('{\"DEBUG\": true}'))",
+    "app.config.update({**json.load(open('c.json')), 'DEBUG': True})",
+    "app.config.update(dict(json.load(open('c.json')), DEBUG=True))",
+    "app.config.from_object(make_cfg())",
+    "app.config.update(*extra)",
+    "app.config.update(a, b)",
+    "app.config.update({k.lower(): 1 for k in os.environ})",
+    "app.config.from_object(self)",
+])
+def test_other_unreadable_sources_make_every_value_unknown(tmp_path, stmt):
+    a = flask(tmp_path, {"app.py": _R4_HEAD + stmt + "\n"})["app"]
+    assert a.complete is False
+    assert (a.values["SESSION_COOKIE_SECURE"].state, a.values["SESSION_COOKIE_SECURE"].value) == ("unknown", True), stmt
+
+
+def test_a_readable_write_after_an_unreadable_source_is_exact_again(tmp_path):
+    a = flask(tmp_path, {"app.py": _R4_HEAD + (
+        "app.config['SECRET_KEY'] = 'k'\napp.config.update(load_settings())\n"
+        "app.config['DEBUG'] = False\napp.config.update(TESTING=False)\n")})["app"]
+    got = {k: v.state for k, v in a.values.items()}
+    assert got == {"SESSION_COOKIE_SECURE": "unknown", "SECRET_KEY": "unknown", "DEBUG": "const", "TESTING": "const"}
+    assert a.complete is False
+
+
+_TUTORIAL = ("import os\nfrom flask import Flask\n\n"
+             "def create_app(test_config=None):\n"
+             "    app = Flask(__name__, instance_relative_config=True)\n"
+             "    app.config.from_mapping(SECRET_KEY='dev', DATABASE=os.path.join(app.instance_path, 'flaskr.sqlite'))\n"
+             "    if test_config is None:\n        app.config.from_pyfile('config.py', silent=True)\n"
+             "    else:\n        app.config.from_mapping(test_config)\n"
+             "    try:\n        os.makedirs(app.instance_path)\n    except OSError:\n        pass\n"
+             "    return app\n")
+
+
+def test_ordinary_flask_tutorial_factory(tmp_path):
+    (a,) = flask(tmp_path, {"flaskr/__init__.py": _TUTORIAL}).values()
+    assert a.complete is False
+    assert {k: (v.state, v.value) for k, v in a.values.items() if v.state == "const"} == {"SECRET_KEY": ("const", "dev")}
+    assert set(a.values) == {"SECRET_KEY", "DATABASE"}
+
+
+def test_a_factory_parameter_with_a_readable_caller_joins_with_the_default(tmp_path):
+    files = {"app.py": ("from flask import Flask\ndef create_app(cfg=None):\n    app = Flask(__name__)\n"
+                        "    app.config['SESSION_COOKIE_SECURE'] = True\n    app.config['SECRET_KEY'] = 'k'\n"
+                        "    app.config.update(cfg or {})\n    return app\n"),
+             "wsgi.py": "from app import create_app\napplication = create_app({'SESSION_COOKIE_SECURE': False})\n"}
+    a = flask(tmp_path, files)["app"]
+    assert a.complete is True
+    assert a.values["SESSION_COOKIE_SECURE"].state == "unknown"
+    assert a.values["SECRET_KEY"].state == "const"
+
+
+def test_a_factory_parameter_with_only_test_callers_keeps_the_default(tmp_path):
+    files = {"app.py": ("from flask import Flask\ndef create_app(cfg=None):\n    app = Flask(__name__)\n"
+                        "    app.config['SESSION_COOKIE_SECURE'] = True\n    app.config.update(cfg or {})\n    return app\n"
+                        "application = create_app()\n"),
+             "tests/test_app.py": "from app import create_app\ndef test_x():\n    create_app({'SESSION_COOKIE_SECURE': False})\n"}
+    a = flask(tmp_path, files)["app"]
+    assert a.complete is True
+    assert (a.values["SESSION_COOKIE_SECURE"].state, a.values["SESSION_COOKIE_SECURE"].value) == ("const", True)
