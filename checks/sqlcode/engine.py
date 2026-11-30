@@ -234,7 +234,8 @@ def _file_has(view: "FileView", pattern: str) -> bool:
 def _handler_answers(view: "FileView", line_idx: int,
                      patterns: tuple[str, ...]) -> tuple[bool, dict[str, bool]]:
     """(ok, {pattern: found}) for the handler starting at line_idx, extracted at
-    most once per line and searched at most once per pattern."""
+    most once per line and searched at most once per pattern. A handler that is not ok
+    is never searched (it cannot suppress anything), so its patterns report False."""
     entry = view.cache.setdefault(("handler", line_idx), {})
     if "ok" not in entry or any(p not in entry for p in patterns):
         block, ok = view.dialect.handler_block(
@@ -242,7 +243,7 @@ def _handler_answers(view: "FileView", line_idx: int,
         entry["ok"] = ok
         for p in patterns:
             if p not in entry:
-                entry[p] = re.search(p, block) is not None
+                entry[p] = ok and re.search(p, block) is not None
     return entry["ok"], {p: entry[p] for p in patterns}
 
 

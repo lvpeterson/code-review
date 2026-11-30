@@ -8,7 +8,8 @@ from checks.sqlcode import tsql_dialect
 from types import SimpleNamespace
 
 from checks.sqlcode import engine
-from checks.sqlcode.tsql_dialect import (GO_LINE_RE, TSQL, catch_spans, mask_tsql,
+from checks.sqlcode.tsql_dialect import (GO_LINE_RE, HANDLER_MAX_CHARS, TSQL, catch_spans,
+                                         mask_tsql,
                                          tsql_block_bounds, tsql_handler_block,
                                          tsql_statement_spans, tsql_tokens)
 from sql_growth import assert_growth
@@ -369,12 +370,11 @@ def test_profile_fields():
     assert TSQL.chain_contains_variable("x", 0) is True
 
 
-def test_begin_unit_ends_at_its_own_end():
+def test_begin_unit_runs_to_go_and_is_ok():
     text = ("CREATE PROC p AS\nBEGIN\n  BEGIN TRAN\n  SELECT CASE WHEN 1 = 1 THEN 2 END\n"
             "  IF 1 = 1\n  BEGIN\n    PRINT 1\n  END\n  COMMIT\nEND\nSELECT 9\nGO")
     bs = bounds_of(text)
-    assert bs[:10] == [(0, 9, True)] * 10
-    assert bs[10] == (10, 10, True)
+    assert bs[:11] == [(0, 10, True)] * 11     # SELECT 9 after the final END is in the unit
     assert bs[11] == (11, 11, True)
     check_partition(bs)
 
@@ -414,16 +414,16 @@ def test_grant_is_not_a_header(text):
     assert all(b == (0, len(bs) - 2, True) for b in bs[:-1])
 
 
-def test_function_ends_at_its_end():
+def test_function_runs_past_its_end_to_go():
     text = "CREATE FUNCTION f() RETURNS INT\nBEGIN\n  RETURN 1\nEND\nSELECT dbo.f()\nGO"
     bs = bounds_of(text)
-    assert bs[:4] == [(0, 3, True)] * 4 and bs[4] == (4, 4, True)
+    assert bs[:5] == [(0, 4, True)] * 5
 
 
 def test_function_with_params_using_as():
     text = "CREATE FUNCTION f(@a AS INT, @b AS VARCHAR(5))\nRETURNS INT AS BEGIN\n RETURN @a\nEND\nSELECT 1"
     bs = bounds_of(text)
-    assert bs[:4] == [(0, 3, True)] * 4 and bs[4] == (4, 4, True)
+    assert bs[:5] == [(0, 4, True)] * 5
 
 
 def test_inline_table_function_has_no_begin_and_is_ok():
@@ -441,18 +441,18 @@ def test_truncated_function_is_not_ok():
 def test_execute_as_owner_then_as_begin():
     text = "CREATE PROC p @a INT\nWITH EXECUTE AS OWNER\nAS\nBEGIN\n SELECT 1\nEND\nSELECT 2"
     bs = bounds_of(text)
-    assert bs[:6] == [(0, 5, True)] * 6 and bs[6] == (6, 6, True)
+    assert bs[:7] == [(0, 6, True)] * 7
     text = "CREATE PROC p WITH EXECUTE AS OWNER AS BEGIN\n SELECT 1\nEND\nSELECT 2"
     bs = bounds_of(text)
-    assert bs[:3] == [(0, 2, True)] * 3 and bs[3] == (3, 3, True)
+    assert bs[:4] == [(0, 3, True)] * 4
     text = "CREATE PROC p WITH EXECUTE AS 'dbo' AS BEGIN\n SELECT 1\nEND\nSELECT 2"
-    assert bounds_of(text)[3] == (3, 3, True)
+    assert bounds_of(text)[3] == (0, 3, True)
 
 
 def test_proc_param_as_type_does_not_end_the_header():
     text = "CREATE PROC p @a AS INT, @b AS INT\nAS\nBEGIN\n SELECT 1\nEND\nSELECT 2"
     bs = bounds_of(text)
-    assert bs[:5] == [(0, 4, True)] * 5 and bs[5] == (5, 5, True)
+    assert bs[:6] == [(0, 5, True)] * 6
 
 
 def test_truncated_unit_is_not_ok():
@@ -465,14 +465,14 @@ def test_extra_end_is_not_ok():
     assert bs[:6] == [(0, 5, False)] * 6
 
 
-def test_balanced_loose_blocks_after_the_unit_are_ok():
+def test_balanced_blocks_after_the_final_end_stay_in_the_unit_and_are_ok():
     bs = bounds_of("CREATE PROC p AS\nBEGIN\n SELECT 1\nEND\nIF 1 = 1\nBEGIN\n SELECT 2\nEND\nGO")
-    assert bs[:4] == [(0, 3, True)] * 4 and bs[4:8] == [(4, 7, True)] * 4
+    assert bs[:8] == [(0, 7, True)] * 8
 
 
-def test_semicolon_after_the_final_end_belongs_to_the_unit():
+def test_code_after_the_final_end_belongs_to_the_unit():
     bs = bounds_of("CREATE PROC p AS\nBEGIN\n SELECT 1\nEND;\nSELECT 2")
-    assert bs[:4] == [(0, 3, True)] * 4 and bs[4] == (4, 4, True)
+    assert bs[:5] == [(0, 4, True)] * 5
 
 
 def test_loose_script_lines_get_their_own_batch():
@@ -490,7 +490,7 @@ def test_go_inside_a_string_or_comment_does_not_split():
 def test_header_split_over_lines_and_create_or_alter():
     text = "CREATE\nOR\nALTER\nPROC p AS\nBEGIN\n SELECT 1\nEND\nSELECT 2"
     bs = bounds_of(text)
-    assert bs[:7] == [(0, 6, True)] * 7 and bs[7] == (7, 7, True)
+    assert bs[:8] == [(0, 7, True)] * 8
     text = "PRINT 1\nCREATE OR\nALTER PROC p AS\nSELECT 1\nGO"
     bs = bounds_of(text)
     assert bs[0] == (0, 0, True) and bs[1:4] == [(1, 3, True)] * 3
@@ -506,14 +506,14 @@ def test_case_end_and_end_conversation_do_not_confuse_depth():
             " BEGIN DIALOG CONVERSATION @h FROM SERVICE a TO SERVICE b ON CONTRACT c\n"
             " END CONVERSATION @h\n BEGIN TRANSACTION\n COMMIT\nEND\nSELECT 2")
     bs = bounds_of(text)
-    assert bs[:8] == [(0, 7, True)] * 8 and bs[8] == (8, 8, True)
+    assert bs[:9] == [(0, 8, True)] * 9
 
 
 def test_begin_atomic_opens_a_block():
     text = ("CREATE PROC p AS\nBEGIN ATOMIC WITH (TRANSACTION ISOLATION LEVEL = SNAPSHOT, LANGUAGE = N'x')\n"
             " SELECT 1\nEND\nSELECT 2")
     bs = bounds_of(text)
-    assert bs[:4] == [(0, 3, True)] * 4 and bs[4] == (4, 4, True)
+    assert bs[:5] == [(0, 4, True)] * 5
 
 
 def test_unit_end_and_next_header_on_one_line_the_earlier_owns_it_and_is_not_ok():
@@ -522,7 +522,7 @@ def test_unit_end_and_next_header_on_one_line_the_earlier_owns_it_and_is_not_ok(
     text = "CREATE PROC a AS BEGIN SELECT 1 END CREATE PROC b AS\nSELECT 2\nGO"
     bs = bounds_of(text)
     assert bs[0] == (0, 0, False)
-    assert bs[1] == (1, 1, True)
+    assert bs[1] == (1, 1, False)       # both modules are not ok
     check_partition(bs)
 
 
@@ -611,13 +611,32 @@ def test_handler_block_returns_the_catch_body_starting_on_the_line():
     body, ok = tsql_handler_block(fm, cm, 3)
     assert ok and "THROW" in body and "'x'" in body and "SELECT 9" not in body and "-- c" not in body
     body, ok = tsql_handler_block(fm, cm, 1)
-    assert ok is False and "SELECT 9" in body and "BEGIN CATCH" in body and "GO" not in body
-    lines2 = (text + "\nSELECT 'other batch'").split("\n")
-    fm2 = mask_tsql(lines2, True)[0]
-    body, ok = tsql_handler_block(fm2, mask_tsql(lines2, False)[0], 1)
-    assert ok is False and "other batch" not in body
+    assert (body, ok) == ("", False)
+    assert tsql_handler_block(fm, cm, 0) == ("", False)
+    assert tsql_handler_block(fm, cm, 99) == ("", False)
+
+
+def test_handler_block_is_cut_at_the_cap_and_not_ok():
+    assert HANDLER_MAX_CHARS == 20_000
+    lines = ["BEGIN CATCH"] + ["  PRINT 1 -- " + "x" * 80] * 400 + ["END CATCH"]
+    fm = mask_tsql(lines, True)[0]
+    cm = mask_tsql(lines, False)[0]
     body, ok = tsql_handler_block(fm, cm, 0)
-    assert ok is False
+    assert ok is False and len(body) == HANDLER_MAX_CHARS
+    lines = ["BEGIN CATCH"] + ["  PRINT 1"] * 100 + ["END CATCH"]
+    fm = mask_tsql(lines, True)[0]
+    body, ok = tsql_handler_block(fm, fm, 0)
+    assert ok is True and len(body) < HANDLER_MAX_CHARS
+
+
+def test_handler_block_of_nested_catches_is_bounded():
+    lines = ["BEGIN CATCH", "  PRINT 1"] * 3000 + ["END CATCH"] * 3000
+    fm = mask_tsql(lines, True)[0]
+    for i in range(0, len(lines), 2):
+        body, ok = tsql_handler_block(fm, fm, i)
+        assert len(body) <= HANDLER_MAX_CHARS
+        if len(body) == HANDLER_MAX_CHARS:
+            assert ok is False
 
 
 def test_handler_block_first_catch_when_two_start_on_a_line():
@@ -695,7 +714,7 @@ REALISTIC = [
      {4: (0, 5, True)}),
     ("keyword in a bracketed name", (
         "CREATE PROC [dbo].[BEGIN] AS\nBEGIN\n SELECT 1\nEND\nSELECT 2\nGO"),
-     {2: (0, 3, True), 4: (4, 4, True)}),
+     {2: (0, 4, True), 4: (0, 4, True)}),
     ("table function with inline begin end", (
         "CREATE FUNCTION f() RETURNS @t TABLE (a INT) AS\nBEGIN\n  IF 1 = 1 BEGIN INSERT @t VALUES (1) END\n  RETURN\nEND\nGO"),
      {2: (0, 4, True)}),
@@ -707,7 +726,7 @@ REALISTIC = [
      {2: (0, 2, False), 5: (3, 6, True)}),
     ("proc followed by loose exec lines", (
         "CREATE PROC p AS\nBEGIN\n  SELECT 1\nEND\nEXEC p\nEXEC p\nGO"),
-     {2: (0, 3, True), 4: (4, 5, True), 5: (4, 5, True)}),
+     {2: (0, 5, True), 4: (0, 5, True), 5: (0, 5, True)}),
     ("proc body begins with set then begin", (
         "CREATE PROC p AS\nSET NOCOUNT ON\nBEGIN\n SELECT 1\nEND\nSELECT 2\nGO"),
      {3: (0, 5, True), 5: (0, 5, True)}),
@@ -772,26 +791,82 @@ def test_growth_catch_spans_and_handler_block():
     assert_growth(lambda n: "BEGIN CATCH\n" * n, spans, small=4000, big=16000, slack=0.1)
 
 
-def _temp_rule():
+def _temp_rule(scope="unit"):
     return engine.Rule(id="TSQL-TMP-001", category="t", severity="LOW", description="tmp",
-                       pattern=r"\bSELECT\b", block_suppress=r"\bNEVERMATCHES\b")
+                       pattern=r"\bSELECT\b", block_suppress=r"\bNEVERMATCHES\b",
+                       block_scope=scope)
 
 
-def _scan_text(text):
+def _scan_text(text, scope="unit"):
     import tempfile
     from pathlib import Path
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "x.sql"
         p.write_text(text, encoding="utf-8")
-        return engine.scan_files([p], [_temp_rule()], TSQL)
+        return engine.scan_files([p], [_temp_rule(scope)], TSQL)
 
 
-def test_growth_scan_files_with_block_suppress_one_huge_batch():
-    for unit in ("SELECT 1\n", "CREATE PROC p AS SELECT 1\n", "CREATE PROC p AS\nBEGIN\n SELECT 1\nEND\n",
-                 "CREATE PROC p AS\nBEGIN\n SELECT 1\n"):
-        assert_growth(lambda n, u=unit: u * n, _scan_text, small=2000, big=8000, slack=0.1)
+_ENGINE_SHAPES = {
+    "loose batch": lambda n: "SELECT 1\n" * n,
+    "one-line procs": lambda n: "CREATE PROC p AS SELECT 1\n" * n,
+    "closed procs": lambda n: "CREATE PROC p AS\nBEGIN\n SELECT 1\nEND\n" * n,
+    "unclosed procs": lambda n: "CREATE PROC p AS\nBEGIN\n SELECT 1\n" * n,
+    "repeated try/catch": lambda n: "BEGIN TRY\n SELECT 1\nEND TRY\nBEGIN CATCH\n SELECT 2\nEND CATCH\n" * n,
+    "nested catch": lambda n: "BEGIN CATCH\n SELECT 1\n" * n + "END CATCH\n" * n,
+    "unclosed catch": lambda n: "BEGIN CATCH\n SELECT 1\n" * n,
+}
+
+
+@pytest.mark.parametrize("scope", ["unit", "handler"])
+@pytest.mark.parametrize("shape", sorted(_ENGINE_SHAPES))
+def test_growth_scan_files_with_block_suppress(shape, scope):
+    assert_growth(_ENGINE_SHAPES[shape], lambda t: _scan_text(t, scope),
+                  small=2000, big=8000, slack=0.1)
+
+
+def test_not_ok_handler_hit_is_kept_as_review_even_if_the_pattern_would_match():
+    import dataclasses
+    rule = dataclasses.replace(_temp_rule("handler"), block_suppress=r"\bSELECT\b")
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "x.sql"
+        p.write_text("BEGIN CATCH\n SELECT 1\n", encoding="utf-8")
+        out = engine.scan_files([p], [rule], TSQL)
+    assert [h.confidence for h in out.hits] == ["REVIEW"]
 
 
 def test_scan_files_with_tsql_profile_reports_hits():
     out = _scan_text("CREATE PROC p AS\nBEGIN\n SELECT 1\nEND\nGO\nSELECT 2\n")
     assert sorted(h.line_no for h in out.hits) == [3, 6]
+
+
+def test_unit_runs_to_go_past_its_final_end_and_stays_ok():
+    text = ("CREATE PROC p @s NVARCHAR(10) AS\nBEGIN\n SET @s = N'x'\nEND\nEXEC(@s)\nGO\nSELECT 1")
+    bs = bounds_of(text)
+    assert bs[:5] == [(0, 4, True)] * 5 and bs[5] == (5, 5, True) and bs[6] == (6, 6, True)
+
+
+def test_function_without_its_end_is_not_ok_and_inline_function_is_ok():
+    assert bounds_of("CREATE FUNCTION f() RETURNS INT\nBEGIN\n RETURN 1\nGO")[:3] == [(0, 2, False)] * 3
+    assert bounds_of("CREATE FUNCTION f() RETURNS TABLE AS RETURN SELECT 1 AS a\nSELECT 2\nGO")[:2] == [(0, 1, True)] * 2
+    assert bounds_of("CREATE FUNCTION f() RETURNS INT\nBEGIN\n RETURN 1\nEND\nSELECT 2\nGO")[:5] == [(0, 4, True)] * 5
+
+
+def test_execute_as_owner_without_its_end_is_not_ok():
+    bs = bounds_of("CREATE PROC p WITH EXECUTE AS OWNER AS BEGIN\n SELECT 1\nGO")
+    assert bs[:2] == [(0, 1, False)] * 2
+
+
+def test_two_modules_sharing_a_line_are_both_not_ok():
+    bs = bounds_of("CREATE PROC a AS SELECT 1 CREATE PROC b AS\nSELECT 2\nGO")
+    assert bs[0] == (0, 0, False) and bs[1] == (1, 1, False)
+    bs = bounds_of("CREATE PROC a AS\nSELECT 1\nCREATE PROC b AS SELECT 2\nGO")
+    assert bs[:2] == [(0, 1, True)] * 2 and bs[2] == (2, 2, True)
+    bs = bounds_of("CREATE PROC a AS\nBEGIN\nSELECT 1\nEND CREATE PROC b AS\nSELECT 2\nGO")
+    assert bs[:4] == [(0, 3, False)] * 4 and bs[4] == (4, 4, False)
+
+
+def test_loose_code_before_the_first_header_keeps_its_own_piece():
+    bs = bounds_of("PRINT 1\nSET @s = 2\nCREATE PROC p AS SELECT 1\nGO")
+    assert bs[:2] == [(0, 1, True)] * 2 and bs[2] == (2, 2, True)

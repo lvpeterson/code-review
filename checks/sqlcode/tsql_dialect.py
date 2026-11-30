@@ -383,13 +383,15 @@ def tsql_statement_spans(fm: str) -> list[tuple[int, int]]:
 # offsets in the joined text; the lookups the engine makes are by line, so the line starts
 # are computed once and everything is found with bisect.
 _OPENS_NOTHING = frozenset(("TRAN", "TRANSACTION", "DISTRIBUTED", "DIALOG", "CONVERSATION"))
+# The longest CATCH body tsql_handler_block returns; a longer one is cut and not ok.
+HANDLER_MAX_CHARS = 20_000
 _NOT_HEADER_PREV = frozenset(("GRANT", "DENY", "REVOKE", ","))
 
 
 class _Table:
     """Everything the lookups need for one file (see _build)."""
-    __slots__ = ("lines", "count", "n", "line_starts", "firsts", "lasts", "oks", "shared",
-                 "catches", "catch_starts", "go_starts", "text_lines", "text", "batch_text")
+    __slots__ = ("lines", "count", "n", "line_starts", "firsts", "lasts", "oks",
+                 "catches", "catch_starts", "go_starts", "text_lines", "text")
 
 
 def _plain(toks: list, i: int, nt: int) -> bool:
@@ -434,13 +436,9 @@ def _build(lines: list[str]) -> _Table:
     u_mode = 0            # 0 body not seen yet, 1 opens with BEGIN, 2 anything else
 
     def finish(limit: int) -> None:
-        if u_mode == 1 and u_close >= 0 and not u_bad:
-            end = u_close + 1
-            if end < limit and toks[end][1] == ";" and toks[end][0] == "punct":
-                end += 1
-            units.append((u_start, end, True))
-        else:
-            units.append((u_start, limit, u_mode != 1))
+        # A unit always runs to its limit (SQL Server makes everything up to GO part of the
+        # module); opening with BEGIN only decides ok.
+        units.append((u_start, limit, not (u_mode == 1 and (u_close < 0 or u_bad))))
 
     def flush(batch_end: int) -> None:
         for c in stack:
@@ -542,7 +540,6 @@ def _build(lines: list[str]) -> _Table:
     firsts: list[int] = []
     lasts: list[int] = []
     oks: list[bool] = []
-    shared: set[int] = set()
     go_starts = [toks[g][2] for g in go_idx]
 
     def line_of(offset: int) -> int:
@@ -572,7 +569,8 @@ def _build(lines: list[str]) -> _Table:
             f = line_of(toks[a][2])
             la = line_of(toks[b - 1][3] - 1)
             if f <= prev_last:
-                shared.add(prev_last)          # a line holding two pieces: the earlier owns it
+                # a line holding two pieces: the earlier owns it and neither is ok
+                pieces[-1][2] = ok = False
                 f = prev_last + 1
             if f > la:
                 continue
@@ -605,13 +603,11 @@ def _build(lines: list[str]) -> _Table:
     t.firsts = firsts
     t.lasts = lasts
     t.oks = oks
-    t.shared = shared
     t.catches = [(a, b, ok) for a, b, ok in catches]
     t.catch_starts = [c[0] for c in t.catches]
     t.go_starts = go_starts
     t.text_lines = None
     t.text = ""
-    t.batch_text = {}
     return t
 
 
@@ -632,16 +628,16 @@ def tsql_block_bounds(masked_lines: list[str], match_line_idx: int) -> tuple[int
     """(first, last, ok) line numbers, inclusive, of the module (procedure, function,
     trigger or view) holding the line, or of the part of its GO batch that no module covers
     (ok True). Every line of a file is inside its own bounds, and two lines have the same
-    bounds or bounds that do not overlap. A line that holds the end of one piece and the
-    start of the next belongs to the earlier piece, and is never ok (so nothing is
-    suppressed on it); a piece left with no line of its own is folded into the earlier one.
-    A module that opens with BEGIN and has no matching END (or has an END left over) runs
-    to its limit with ok False."""
+    bounds or bounds that do not overlap. A module runs to its limit (the next GO or module
+    header, or the end of the file). A line that holds the end of one piece and the start of
+    the next belongs to the earlier piece, and both pieces are not ok; a piece left with no
+    line of its own is folded into the earlier one. A module that opens with BEGIN and has
+    no matching END (or has an END left over) is not ok."""
     t = _table_for(masked_lines)
     k = bisect.bisect_right(t.firsts, match_line_idx) - 1
     if k < 0 or match_line_idx > t.lasts[k]:
         return match_line_idx, match_line_idx, True
-    return t.firsts[k], t.lasts[k], t.oks[k] and match_line_idx not in t.shared
+    return t.firsts[k], t.lasts[k], t.oks[k]
 
 
 def catch_spans(view) -> list[tuple[int, int, bool]]:
@@ -654,32 +650,23 @@ def catch_spans(view) -> list[tuple[int, int, bool]]:
 
 def tsql_handler_block(masked_lines: list[str], text_lines: list[str],
                        match_line_idx: int) -> tuple[str, bool]:
-    """(text, ok): the comment-masked text of the first CATCH body that starts on the line.
-    When none does, the text of the whole batch holding the line (a superset of the rest
-    of it, built once per batch so a line costs O(log n)), with ok False -- a caller never
-    suppresses on a not-ok answer."""
+    """(text, ok): the comment-masked text of the first CATCH body that starts on the line,
+    cut at HANDLER_MAX_CHARS (then ok is False). When no CATCH body starts on the line,
+    ("", False). The engine never suppresses on ok False, so it does not search the text."""
     t = _table_for(masked_lines)
     if not 0 <= match_line_idx < t.count:
+        return "", False
+    a = t.line_starts[match_line_idx]
+    k = bisect.bisect_left(t.catch_starts, a)
+    if k >= len(t.catches) or t.catch_starts[k] > a + len(masked_lines[match_line_idx]):
         return "", False
     if t.text_lines is not text_lines:
         t.text_lines = text_lines
         t.text = "\n".join(text_lines)
-    a = t.line_starts[match_line_idx]
-    b = a + len(masked_lines[match_line_idx])
-    k = bisect.bisect_left(t.catch_starts, a)
-    if k < len(t.catches) and t.catch_starts[k] <= b:
-        start, end, ok = t.catches[k]
-        return t.text[start:end], ok
-    g = bisect.bisect_left(t.go_starts, a)
-    text = t.batch_text.get(g)
-    if text is None:
-        start = 0
-        if g:
-            gs = t.go_starts[g - 1]
-            start = t.text.find("\n", gs) + 1 or t.n
-        end = t.go_starts[g] if g < len(t.go_starts) else t.n
-        text = t.batch_text[g] = t.text[start:end]
-    return text, False
+    start, end, ok = t.catches[k]
+    if end - start > HANDLER_MAX_CHARS:
+        return t.text[start:start + HANDLER_MAX_CHARS], False
+    return t.text[start:end], ok
 
 
 def _tsql_chain_contains_variable(text: str, start_idx: int) -> bool:
