@@ -4,6 +4,7 @@ import re
 
 import pytest
 
+from checks.sqlcode import tsql_dialect
 from checks.sqlcode.tsql_dialect import (GO_LINE_RE, mask_tsql, tsql_statement_spans,
                                          tsql_tokens)
 from sql_growth import assert_growth
@@ -46,6 +47,9 @@ def stmts(text):
     ("ALTER DATABASE d\nSET ANSI_NULLS ON\nSET NOCOUNT ON\n", ["ALTER", "SET"]),
     ("PRINT 1\nCREATE QUEUE q\nALTER AUTHORIZATION ON x TO y\nCREATE COLUMNSTORE INDEX i ON t (a)\n", ["PRINT", "CREATE", "ALTER", "CREATE"]),
     ("BEGIN DISTRIBUTED TRANSACTION\nUPDATE t SET a = 1\n", ["BEGIN", "UPDATE"]),
+    ("PRINT 1\nCREATE OR ALTER PROCEDURE p WITH ENCRYPTION AS SELECT 1\n", ["PRINT", "CREATE", "SELECT"]),
+    ("CREATE OR ALTER TRIGGER tr ON t AFTER INSERT, UPDATE AS PRINT 1\n", ["CREATE", "PRINT"]),
+    ("PRINT 1\nCREATE COLUMN MASTER KEY k WITH (KEY_PATH = N'x')\nCREATE BROKER PRIORITY p FOR CONVERSATION SET (PRIORITY_LEVEL = 1)\n", ["PRINT", "CREATE", "CREATE"]),
 ])
 def test_statement_heads(text, heads):
     assert [s.split()[0].split("(")[0] for s in stmts(text)] == heads
@@ -239,6 +243,84 @@ def test_growth_masker():
     for unit in ("/*", "[", '"', "'", "[\n"):
         assert_growth(lambda n, u=unit: u * n,
                       lambda t: mask_tsql(t.split("\n"), True), small=4000, big=16000)
+
+
+def _naive_tokens(fm):
+    """Reference tokeniser: every opener scans its own line for a closer, no memo."""
+    n = len(fm)
+    pos = 0
+    out = []
+    while True:
+        m = tsql_dialect._TOKEN_RE.search(fm, pos)
+        if m is None:
+            return out
+        kind = m.lastgroup
+        s, e = m.span()
+        if kind != "open":
+            out.append((kind, m.group().upper(), s, e))
+            pos = e
+            continue
+        ch = fm[s]
+        if ch == "'":
+            j = fm.find("'", s + 1)
+            end = n if j < 0 else j + 1
+            out.append(("str", fm[s:end].upper(), s, end))
+            pos = end
+            continue
+        eol = fm.find("\n", s)
+        eol = n if eol < 0 else eol
+        j = tsql_dialect._close(fm, s, "]" if ch == "[" else '"', eol)
+        if j < 0:
+            pos = e
+        else:
+            out.append(("ident", fm[s:j + 1].upper(), s, j + 1))
+            pos = j + 1
+
+
+def _naive_mask_line(line):
+    """Reference masker for lines made only of [ ] " letters and spaces."""
+    out = []
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch in '["':
+            j = tsql_dialect._close(line, i, "]" if ch == "[" else '"', len(line))
+            if j >= 0:
+                out.append(line[i:j + 1])
+                i = j + 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def test_identifier_scan_matches_the_naive_scan():
+    rng = random.Random(777)
+    for _ in range(800):
+        line = "".join(rng.choice('[]"""[]ab  ') for _ in range(rng.randint(1, 40)))
+        text = line + ("\n" + line[::-1] if rng.random() < 0.3 else "")
+        assert list(tsql_tokens(text)) == _naive_tokens(text), text
+        assert mask_tsql(text.split("\n"), True)[0] == [_naive_mask_line(x) for x in text.split("\n")]
+
+
+def test_triple_quote_opens_an_empty_name_after_the_first_fails():
+    assert [t[1] for t in tsql_tokens('"""')] == ['""']
+    assert [t[1] for t in tsql_tokens('"" "')] == ['""']
+
+
+_LONG_LINE_UNITS = ("/*", "'", "[", '"', "[a ", "[]]", '"""')
+
+
+def test_growth_masker_one_long_line():
+    for unit in _LONG_LINE_UNITS:
+        assert_growth(lambda n, u=unit: u * n, lambda t: mask_tsql([t], True),
+                      small=50000, big=200000)
+
+
+def test_growth_splitter_one_long_line():
+    for unit in _LONG_LINE_UNITS:
+        assert_growth(lambda n, u=unit: u * n, tsql_statement_spans,
+                      small=50000, big=200000)
 
 
 def test_growth_splitter():

@@ -37,6 +37,30 @@ def _close(text: str, i: int, q: str, end: int) -> int:
         return j
 
 
+def _dq_close(text: str, i: int, end: int) -> int:
+    """Like _close for a `"` opener at text[i], where the escape is the opener itself.
+    Only maximal runs of quotes matter: the quotes after the opener pair off, so the
+    identifier closes at the last quote of the first run with an odd count left (the
+    opener's own run counts only what follows the opener). Cost is the text scanned, and
+    a failed scan implies the next opener (if any) closes inside its own run, so a line
+    pays for at most one failed scan -- a per-line "failed" flag would be wrong here,
+    because after three quotes fail at the first one, the second still opens an empty name."""
+    k = i + 1
+    while k < end and text[k] == '"':
+        k += 1
+    if (k - i - 1) & 1:
+        return k - 1
+    while True:
+        j = text.find('"', k, end)
+        if j < 0:
+            return -1
+        k = j
+        while k < end and text[k] == '"':
+            k += 1
+        if (k - j) & 1:
+            return k - 1
+
+
 def mask_tsql(lines: list[str], mask_strings: bool) -> tuple[list[str], bool]:
     """Blank `--` comments and nesting `/* */` comments; with mask_strings also blank the
     contents of '...' strings (quotes kept, the '' escape blanked to two spaces; with
@@ -51,7 +75,7 @@ def mask_tsql(lines: list[str], mask_strings: bool) -> tuple[list[str], bool]:
         n = len(line)
         res: list[str] = []
         i = 0
-        bfail = dfail = False      # an opener on this line already failed to close
+        bfail = False              # a `[` on this line already failed to close
         while i < n:
             ch = line[i]
             if depth:
@@ -92,14 +116,13 @@ def mask_tsql(lines: list[str], mask_strings: bool) -> tuple[list[str], bool]:
                 res.append(ch)
                 in_string = True
                 i += 1
-            elif (ch == "[" and not bfail) or (ch == '"' and not dfail):
-                j = _close(line, i, "]" if ch == "[" else '"', n)
+            elif (ch == "[" and not bfail) or ch == '"':
+                j = _close(line, i, "]", n) if ch == "[" else _dq_close(line, i, n)
                 if j < 0:
-                    # nothing closes this opener, so no later one on the line can either
+                    # no `]` closes this `[`, so no later `[` on the line can either
+                    # (the `]` runs after it are the same ones, all of even length)
                     if ch == "[":
                         bfail = True
-                    else:
-                        dfail = True
                     res.append(ch)
                     i += 1
                 else:
@@ -132,7 +155,8 @@ def tsql_tokens(fm: str) -> Iterator[tuple[str, str, int, int]]:
     `fm` (the joined lines from mask_tsql with mask_strings=True), in order. Linear time."""
     n = len(fm)
     pos = 0
-    bfail_eol = dfail_eol = -1   # end of the line on which an opener failed to close
+    bfail_eol = -1               # end of the line on which a `[` failed to close
+    eol = -1                     # end of the line holding the current position
     search = _TOKEN_RE.search
     while True:
         m = search(fm, pos)
@@ -151,20 +175,24 @@ def tsql_tokens(fm: str) -> Iterator[tuple[str, str, int, int]]:
             yield "str", fm[s:end].upper(), s, end
             pos = end
             continue
-        eol = fm.find("\n", s)
-        if eol < 0:
-            eol = n
-        if (bfail_eol if ch == "[" else dfail_eol) == eol:
-            pos = e
-            continue
-        j = _close(fm, s, "]" if ch == "[" else '"', eol)
-        if j < 0:
-            if ch == "[":
+        if s > eol:
+            eol = fm.find("\n", s)
+            if eol < 0:
+                eol = n
+        if ch == "[":
+            if bfail_eol == eol:
+                pos = e
+                continue
+            j = _close(fm, s, "]", eol)
+            if j < 0:
                 bfail_eol = eol
-            else:
-                dfail_eol = eol
-            pos = e
-            continue
+                pos = e
+                continue
+        else:
+            j = _dq_close(fm, s, eol)
+            if j < 0:
+                pos = e
+                continue
         yield "ident", fm[s:j + 1].upper(), s, j + 1
         pos = j + 1
 
@@ -175,12 +203,14 @@ _OBJECT_TYPES = frozenset(
     "SERVER ASSEMBLY CERTIFICATE SYMMETRIC ASYMMETRIC MASTER CREDENTIAL TYPE SYNONYM "
     "SEQUENCE ENDPOINT STATISTICS EXTERNAL SECURITY QUEUE COLUMNSTORE AUTHORIZATION "
     "SERVICE CONTRACT MESSAGE ROUTE PARTITION FULLTEXT XML SPATIAL RULE DEFAULT "
-    "AGGREGATE EVENT RESOURCE WORKLOAD AVAILABILITY APPLICATION".split())
+    "AGGREGATE EVENT RESOURCE WORKLOAD AVAILABILITY APPLICATION CRYPTOGRAPHIC BROKER "
+    "REMOTE SEARCH SELECTIVE PRIMARY".split())
 _SESSION_OPTIONS = frozenset(
     "NOCOUNT XACT_ABORT IDENTITY_INSERT ROWCOUNT TEXTSIZE DEADLOCK_PRIORITY LOCK_TIMEOUT "
     "TRANSACTION LANGUAGE DATEFORMAT DATEFIRST CONTEXT_INFO NOEXEC FMTONLY PARSEONLY "
     "STATISTICS".split())
 _DDL_NEXT = _OBJECT_TYPES | {"OR", "UNIQUE", "CLUSTERED", "NONCLUSTERED"}
+_CREATE_NEXT = _DDL_NEXT | {"COLUMN"}
 _ALWAYS = frozenset(
     "DECLARE PRINT RAISERROR THROW RETURN WHILE BREAK CONTINUE TRUNCATE USE COMMIT "
     "ROLLBACK WAITFOR GOTO BACKUP RESTORE DBCC RECONFIGURE CLOSE DEALLOCATE OPEN BULK "
@@ -223,7 +253,8 @@ def _starts(up: str, head: str, prev: str, body: bool, has_set: bool, nxt: str) 
     if up == "FETCH":
         return prev not in ("ROW", "ROWS")
     if up in _DDL:
-        return not gdr_open and nxt in _DDL_NEXT
+        return (not gdr_open and prev != "OR"
+                and nxt in (_CREATE_NEXT if up == "CREATE" else _DDL_NEXT))
     if up in ("EXEC", "EXECUTE"):
         return not (gdr_open or prev in ("WITH", ","))
     if up == "SELECT":
@@ -235,6 +266,8 @@ def _starts(up: str, head: str, prev: str, body: bool, has_set: bool, nxt: str) 
             return False
         return not ((head == "WITH" or head in _GDR) and not body)
     if up == "SET":
+        if nxt == "(":
+            return False
         if prev in ("THEN", "UPDATE", "DELETE"):
             return False
         if head in ("UPDATE", "MERGE", "WITH"):
