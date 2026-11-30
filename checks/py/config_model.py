@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import datetime
+import functools
 import operator
 import re
 from dataclasses import dataclass, field, replace
@@ -60,6 +61,12 @@ _COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef) + _COMPS
 _SCOPE_TYPES = frozenset(_SCOPES)
 _MAX_DEPTH = 4
+_MAX_LEN = 10000  # longest str/list/tuple/dict/set a value may be
+_MAX_NODES = 20000  # most elements (counting shared ones each time) a value may hold
+_MAX_TREE_DEPTH = 30
+_MAX_EV_DEPTH = 100  # nested expressions
+_MAX_NEST = 60  # nested statements
+_INLINE_BUDGET = 30000  # statements run by inlined calls, per project
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _CHECKED = (ast.Call, ast.Subscript, ast.Attribute, ast.AugAssign)
 
@@ -143,6 +150,31 @@ def _eq(x, y) -> bool:
         return type(x) is type(y) and bool(x == y)
     except Exception:
         return False
+
+
+def _too_big(x) -> bool:
+    """True when a value is longer, wider or deeper than the caps (shared parts count each time)."""
+    stack = [(x, 0)]
+    n = 0
+    while stack:
+        v, d = stack.pop()
+        n += 1
+        if n > _MAX_NODES or d > _MAX_TREE_DEPTH:
+            return True
+        if isinstance(v, (str, bytes)):
+            if len(v) > _MAX_LEN:
+                return True
+        elif isinstance(v, (list, tuple, set, frozenset)):
+            if len(v) > _MAX_LEN:
+                return True
+            stack.extend((e, d + 1) for e in v)
+        elif isinstance(v, dict):
+            if len(v) > _MAX_LEN:
+                return True
+            for k, e in v.items():
+                stack.append((k, d + 1))
+                stack.append((e, d + 1))
+    return False
 
 
 def _unk(v: Value) -> Value:
@@ -262,6 +294,9 @@ class _Ctx:
         self.mutated: set = set()  # ids of container values changed in place
         self.unresolved: set = set()  # app kinds some unlinkable write might affect
         self.sources: list = []  # (file, line, reader) of config readers that cannot be read
+        self.error: Optional[BaseException] = None  # a failure is never cached as success
+        self.inline_stmts = 0
+        self.in_class: set = set()
         self._all_done = False
 
     # -- modules --
@@ -410,7 +445,10 @@ class _Ctx:
 
     def inline(self, fref: _FuncRef, call: ast.Call, caller: "_Walk") -> Optional["_Walk"]:
         node = fref.node
-        if caller.depth >= _MAX_DEPTH or id(node) in caller.stack:
+        if id(node) in caller.stack:
+            return None  # recursion: the outer run already covers it
+        if caller.depth >= _MAX_DEPTH or self.inline_stmts > _INLINE_BUDGET:
+            self.unresolved.update(("flask", "asgi"))  # effects not run: any app may be affected
             return None
         mi = self.module(fref.module)
         if mi is None:
@@ -428,9 +466,16 @@ class _Ctx:
             return hit
         info = _ClassInfo()
         mi = self.module(module)
-        if mi is None:
-            info.complete, info.done = False, True
+        if mi is None or id(node) in self.in_class:
+            info.complete, info.done = False, mi is None  # a cycle of bases is not cached
             return info
+        self.in_class.add(id(node))
+        try:
+            return self._class_info(module, node, outer, info, mi)
+        finally:
+            self.in_class.discard(id(node))
+
+    def _class_info(self, module, node, outer, info, mi) -> "_ClassInfo":
         w = _Walk(self, mi, "class")
         w.outer = outer or (lambda n: self.mod_static(mi, n))
         w.block(node.body)
@@ -581,6 +626,7 @@ class _Ev:
         self.lookup = lookup
         self.unset = True  # an optional env read counts as unset (what ships) in total operations
         self.shadow: set = set()
+        self._depth = 0
 
     # value builders
     def mk(self, state: str, value, node) -> Value:
@@ -607,12 +653,15 @@ class _Ev:
 
     def ev(self, n: ast.AST) -> Value:
         f = getattr(self, "_ev_" + type(n).__name__, None)
-        if f is None:
+        if f is None or self._depth >= _MAX_EV_DEPTH:
             return self.unk(n)
+        self._depth += 1
         try:
             return f(n)
         except _CALC_ERRORS:
             return self.unk(n)
+        finally:
+            self._depth -= 1
 
     # -- dynamic namespace writes --
 
@@ -689,6 +738,8 @@ class _Ev:
             if isinstance(e, ast.Starred):
                 v = self.ev(e.value)
                 if v.state == "const" and isinstance(v.value, (list, tuple, set, frozenset, str)):
+                    if len(out) + len(v.value) > _MAX_LEN:
+                        return self.unk(node)
                     out.extend(v.value)
                 else:
                     ok = False
@@ -698,6 +749,8 @@ class _Ev:
                 out.append(v.value)
             else:
                 ok = False
+            if len(out) > _MAX_LEN:
+                return self.unk(node)
         if ctor is set:
             try:
                 out = set(out)
@@ -705,6 +758,8 @@ class _Ev:
                 return self.unk(node, None)
         else:
             out = ctor(out)
+        if _too_big(out):
+            return self.unk(node)
         return self.mk("const" if ok else "unknown", out, node)
 
     def _ev_List(self, n):
@@ -722,6 +777,8 @@ class _Ev:
             if k is None:
                 v = self.ev(vn)
                 if v.state == "const" and isinstance(v.value, dict):
+                    if len(out) + len(v.value) > _MAX_LEN:
+                        return self.unk(n)
                     out.update(v.value)
                 else:
                     ok = False
@@ -734,6 +791,8 @@ class _Ev:
                     ok = False
             else:
                 ok = False
+        if _too_big(out):
+            return self.unk(n)
         return self.mk("const" if ok else "unknown", out, n)
 
     def _ev_JoinedStr(self, n):
@@ -746,6 +805,8 @@ class _Ev:
             if v.state != "const" or p.format_spec is not None:
                 return self.unk(n)
             parts.append(repr(v.value) if p.conversion == 114 else str(v.value))
+            if sum(map(len, parts)) > _MAX_LEN:
+                return self.unk(n)
         return self.const("".join(parts), n)
 
     def _ev_Subscript(self, n):
@@ -800,7 +861,8 @@ class _Ev:
                 return self.unk(node)
         if envs:
             return self.envv(envs[0].value.name, False, node) if len(envs) == 1 else self.unk(node)
-        return self.const(fn(*ops), node)
+        r = fn(*ops)
+        return self.unk(node) if _too_big(r) else self.const(r, node)
 
     def _arith(self, node, op, a: Value, b: Value) -> Value:
         fn = _ARITH.get(type(op))
@@ -811,8 +873,11 @@ class _Ev:
             if isinstance(op, ast.Mult):
                 for s, k in ((x, y), (y, x)):
                     if isinstance(s, (str, list, tuple)) and isinstance(k, int) and not isinstance(k, bool) \
-                            and len(s) * max(k, 0) > 10000:
+                            and len(s) * max(k, 0) > _MAX_LEN:
                         raise OverflowError
+            if isinstance(op, (ast.Add, ast.BitOr)) and hasattr(x, "__len__") and hasattr(y, "__len__") \
+                    and len(x) + len(y) > _MAX_LEN:
+                raise OverflowError
             if isinstance(op, ast.Pow) and (not isinstance(y, (int, float)) or abs(y) > 64 or (
                     isinstance(x, (int, float)) and abs(x) > 10 ** 6)):
                 raise OverflowError
@@ -1060,9 +1125,18 @@ class _Ev:
         if b.state not in ("const", "env"):
             return None
         args = [self.ev(a) for a in n.args]
-        if b.state == "const" and name == "join":
-            return self._combine(n, [b] + args, lambda s, it: s.join(it))
-        return self._combine(n, [b] + args, lambda s, *a: getattr(s, name)(*a))
+
+        def run(s, *a):
+            if name == "join":
+                it = list(a[0])
+                if sum(map(len, it)) + len(s) * len(it) > _MAX_LEN:
+                    raise OverflowError
+                return s.join(it)
+            if name == "replace" and len(a) >= 2:
+                if len(s) + s.count(a[0]) * max(0, len(a[1]) - len(a[0])) > _MAX_LEN:
+                    raise OverflowError
+            return getattr(s, name)(*a)
+        return self._combine(n, [b] + args, run)
 
 
 _ENV_METHODS = frozenset({"bool", "int", "float", "str", "list", "tuple", "json", "dict", "get_value"})
@@ -1090,6 +1164,8 @@ class _Walk(_Ev):
         self.param_events = False
         self.local_apps: set = set()
         self.cls_group: Optional[str] = None  # "flask" / "asgi" when this is a method of an app subclass
+        self.nest = 0
+        self._inl: dict = {}
         self.cond = 0  # > 0 inside a branch, loop or try that may not run
         self.depth = 0
         self.stack: frozenset = frozenset()
@@ -1174,10 +1250,20 @@ class _Walk(_Ev):
         self.ctx.restore(self.ctx.join_snaps([o[1] for o in outs]))
 
     def block(self, stmts: list) -> None:
-        for s in stmts:
-            h = _HANDLERS.get(type(s))
-            if h is not None:
-                h(self, s)
+        if self.nest >= _MAX_NEST:  # too deep to follow: nothing in here is trusted
+            self.havoc(stmts[0] if stmts else None)
+            self.ctx.unresolved.update(("flask", "asgi"))
+            return
+        self.nest += 1
+        try:
+            for s in stmts:
+                if self.inline:
+                    self.ctx.inline_stmts += 1
+                h = _HANDLERS.get(type(s))
+                if h is not None:
+                    h(self, s)
+        finally:
+            self.nest -= 1
 
     # -- production-only conditions --
 
@@ -1248,7 +1334,14 @@ class _Walk(_Ev):
 
     # -- effects of calls and walrus/dynamic writes in expressions --
 
+    def inline_call(self, fref: _FuncRef, c: ast.Call):
+        """Run a project function with this call's arguments once per statement."""
+        if id(c) not in self._inl:
+            self._inl[id(c)] = self.ctx.inline(fref, c, self)
+        return self._inl[id(c)]
+
     def effects(self, roots: list) -> None:
+        self._inl.clear()
         calls = []
         fn = self.kind != "module"
         for r in roots:
@@ -1342,7 +1435,7 @@ class _Walk(_Ev):
             info = self.ctx.func_info(fref)
             rets = info.returns if info.done else []
         elif mi2 is not None:
-            w = self.ctx.inline(fref, n, self)
+            w = self.inline_call(fref, n)
             rets = w.returns if w is not None else []
         if rets and isinstance(rets[0].value, _Ref) and all(_same(rets[0], r) for r in rets[1:]):
             return self.unk(n, rets[0].value)
@@ -1607,10 +1700,10 @@ class _Walk(_Ev):
                     if self.ctx.func_info(p).param_events:
                         self.ctx.unresolved.update(("flask", "asgi"))
                 elif mi2 is not None:
-                    self.ctx.inline(p, c, self)  # same module, still running: run it with these arguments
+                    self.inline_call(p, c)  # same module, still running: run it with these arguments
             return
         if isinstance(p, _FuncRef):
-            if self.ctx.inline(p, c, self) is None:
+            if self.inline_call(p, c) is None:
                 for a in apps:
                     a.complete = False
             return
@@ -1951,6 +2044,23 @@ if hasattr(ast, "TryStar"):
 # -- public API -----------------------------------------------------------------------------------
 
 
+def _api(fn):
+    """A public entry point: once anything has failed, every later call fails the same way
+    instead of returning whatever half-built state the failure left behind."""
+    @functools.wraps(fn)
+    def wrapper(project, *args, **kw):
+        ctx = _ctx(project)
+        if ctx.error is not None:
+            raise ctx.error
+        try:
+            return fn(project, *args, **kw)
+        except Exception as e:
+            ctx.error = e
+            raise
+    return wrapper
+
+
+@_api
 def read_value(project: PyProject, module: str, node) -> Value:
     """The value of expression `node` of module `module`. Names resolve in the right scope; a
     name with several bindings is unknown unless they all agree."""
@@ -2067,6 +2177,7 @@ def _build_settings(project: PyProject) -> list:
     return views
 
 
+@_api
 def django_settings(project: PyProject) -> list:
     """Non-dev settings modules not star-imported by another, plus each non-dev module a literal
     DJANGO_SETTINGS_MODULE names. A dev-named module is never a view."""
@@ -2076,6 +2187,7 @@ def django_settings(project: PyProject) -> list:
     return list(hit)
 
 
+@_api
 def flask_apps(project: PyProject) -> list:
     ctx = _ctx(project)
     ctx.ensure_all()
@@ -2088,6 +2200,7 @@ def flask_apps(project: PyProject) -> list:
     return sorted(out, key=lambda a: (a.file, a.line))
 
 
+@_api
 def asgi_apps(project: PyProject) -> list:
     ctx = _ctx(project)
     ctx.ensure_all()
@@ -2100,6 +2213,7 @@ def asgi_apps(project: PyProject) -> list:
     return sorted(out, key=lambda a: (a.file, a.line))
 
 
+@_api
 def config_notes(project: PyProject) -> list:
     """One note on configuration the engine could not read (config readers and settings files)."""
     ctx = _ctx(project)

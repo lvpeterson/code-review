@@ -777,3 +777,81 @@ def test_flask_helper_called_for_two_apps_keeps_them_apart(tmp_path):
         "conf(a, 'one')\nconf(b, key='two')\nalias = a\nalias.config['ONLY_A'] = 1\n")})
     assert apps["a"].values["SECRET_KEY"].value == "one" and apps["b"].values["SECRET_KEY"].value == "two"
     assert apps["a"].values["ONLY_A"].value == 1 and "ONLY_A" not in apps["b"].values
+
+
+# -- fix round 1, step 1: failures, cycles, size caps -----------------------------------------------
+
+
+def test_cyclic_class_bases_do_not_crash_and_leave_the_app_incomplete(tmp_path):
+    apps = flask(tmp_path, {"app.py": ("from flask import Flask\nclass A(B): pass\nclass B(A): pass\n"
+                                       "app = Flask('x')\napp.config.from_object(A)\n")})
+    assert apps["app"].complete is False
+
+
+def _failing_once(monkeypatch):
+    real = cm._HANDLERS[ast.Assign]
+    state = {"n": 0}
+
+    def flaky(self, s):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise RuntimeError("boom")
+        return real(self, s)
+    monkeypatch.setitem(cm._HANDLERS, ast.Assign, flaky)
+
+
+@pytest.mark.parametrize("api", ["django_settings", "flask_apps", "asgi_apps", "config_notes", "read_value"])
+def test_a_failure_is_never_cached_as_success(tmp_path, monkeypatch, api):
+    files = {"settings.py": "DEBUG = False\n", "app.py": "from flask import Flask\napp = Flask(__name__)\n"}
+    p = proj(tmp_path, files)
+    _failing_once(monkeypatch)
+    call = (lambda: cm.read_value(p, "settings", p.module("settings").pf.tree.body[0].value)) \
+        if api == "read_value" else (lambda: getattr(cm, api)(p))
+    with pytest.raises(RuntimeError):
+        call()
+    for other in ("django_settings", "flask_apps", "asgi_apps", "config_notes"):
+        with pytest.raises(RuntimeError):
+            getattr(cm, other)(p)  # the same error for every later caller, never partial data
+    with pytest.raises(RuntimeError):
+        call()
+
+
+def timed(fn, limit):
+    t = time.time()
+    r = fn()
+    assert time.time() - t < limit
+    return r
+
+
+def test_string_and_list_doubling_is_capped(tmp_path):
+    src = "A = 'x'\n" + "A = A + A\n" * 40
+    v = settings(tmp_path, {"proj/__init__.py": "", "proj/settings.py": src})
+    assert timed(lambda: v["proj.settings"].get("A"), 2).state == "unknown"
+    src = "A = [0]\n" + "A = A * 3\n" * 40 + "B = [*A, *A]\n" * 1
+    v = timed(lambda: settings(tmp_path / "b", {"settings.py": src})["settings"], 3)
+    assert v.get("A").state == "unknown" and v.get("B").state == "unknown"
+    src = "A = {}\nA = {**A, 'k': 1}\n" + "A = {**A, **A}\n" * 40
+    assert timed(lambda: settings(tmp_path / "c", {"settings.py": src})["settings"], 3).get("A").state == "const"
+
+
+def test_nested_doubling_and_deep_nesting_are_capped(tmp_path):
+    src = "A = [1]\n" + "A = [A, A]\n" * 40
+    assert timed(lambda: settings(tmp_path, {"settings.py": src})["settings"], 3).get("A").state == "unknown"
+    src = "A = " + "[" * 150 + "]" * 150 + "\n"
+    assert timed(lambda: settings(tmp_path / "d", {"settings.py": src})["settings"], 3).get("A").state == "unknown"
+    src = "A = 1\n" + "".join("    " * i + f"if get{i}():\n" for i in range(60)) + "    " * 60 + "A = 2\n"
+    assert timed(lambda: settings(tmp_path / "e", {"settings.py": src})["settings"], 3).get("A").state == "unknown"
+
+
+def test_join_replace_and_fstring_are_capped(tmp_path):
+    for i, expr in enumerate(['",".join(L)', "S.replace('', 'abcdefghij')", "f'{S}{S}{S}'", "S * 100000"]):
+        v = timed(lambda: rv(tmp_path / str(i), expr, "S = 'x' * 9000\nL = [S] * 5000\n"), 2)
+        assert v.state == "unknown", expr
+
+
+def test_many_calls_of_a_long_helper_are_bounded(tmp_path):
+    src = ("from flask import Flask\napp = Flask(__name__)\ndef h(a):\n"
+           + "".join(f"    z{i} = a + {i}\n" for i in range(200)) + "    return a\n"
+           + "".join(f"V{i} = h({i})\n" for i in range(2000)))
+    p = proj(tmp_path, {"app.py": src})
+    timed(lambda: cm.flask_apps(p), 2)
