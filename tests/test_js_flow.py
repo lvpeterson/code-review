@@ -22,6 +22,8 @@ import { OAuth2Client } from 'google-auth-library';
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import crypto from 'crypto';
 import argon2 from 'argon2';
+import bcrypt from 'bcrypt';
+import bcryptjs from 'bcryptjs';
 import createError from 'http-errors';
 import createHttpError from 'http-errors';
 import httpErrors from 'http-errors';
@@ -660,9 +662,9 @@ POISON = {
     "guest_local": "const g = { id: 0 }; req.user = g;",
     "guest_flag": "req.session.userId = true;",
     "guest_in_branch": "if (req.query.debug) { req.user = { role: 'admin' }; }",
+    "lookup": "req.user = lookup(1);",  # round 4 (Ruling 20): a call is never a trusted value
 }
 NOT_POISON = {
-    "lookup": "req.user = lookup(1);",
     "verified": "req.user = jwt.verify(req.headers.authorization, K);",
     "after_verify": "jwt.verify(req.headers.authorization, K); req.user = req.body.user;",
     "other_key": "req.profile = JSON.parse(req.headers.x);",
@@ -712,18 +714,57 @@ def test_poisoned_context_state(js_mode, tmp_path_factory):
 
 REMOVALS = [
     ("rm_assign_obj", "req.user = { id: 1 }; if (!req.user) return @D; next();", "U"),
-    ("rm_assign_null", "req.user = null; if (!req.user) return @D; next();", "U"),
+    ("rm_assign_null", "req.user = null; if (!req.user) return @D; next();", "P"),  # round 4: null is a trusted write
     ("rm_prefix", "req.session = {}; if (!req.session.userId) return @D; next();", "U"),
     ("rm_nested", "const f = () => { req.user = { id: 1 }; };\nf(); if (!req.user) return @D; next();", "U"),
     ("rm_alias", "const r = req; r.user = { id: 1 }; if (!req.user) return @D; next();", "U"),
     ("rm_object_assign", "Object.assign(req, { user: { id: 1 } }); if (!req.user) return @D; next();", "U"),
     ("rm_after_guard_proven", "if (req.session.userId) { req.user = await load(req.session.userId); }\nif (!req.user) return @D; next();", "P"),
     ("rm_verified_value", "@T try { req.user = jwt.verify(token, K); } catch (e) { }\nif (!req.user) return @D; next();", "P"),
-    ("rm_value_is_term", "req.user = req.session.user; if (!req.user) return @D; next();", "P"),
+    ("rm_value_is_term", "req.user = req.session.user; if (!req.user) return @D; next();", "U"),  # round 4: the write is its own source
     ("rm_below", "req.user.role = 'x'; if (!req.user) return @D; next();", "P"),
     ("rm_unrelated", "req.other = {}; if (!req.user) return @D; next();", "P"),
 ]
 test_removals = _make("removals", REMOVALS, isolate=True)
+
+# -- password checks (round 4, Ruling 20) ---------------------------------------------------------------------
+
+_FIND = "const user = await User.findOne({ email: req.body.email }); "
+PASSWORD = [
+    ("pw_awaited_local", _FIND + "const ok = await bcrypt.compare(req.body.password, user.passwordHash); if (!ok) return @D; next();", "P"),
+    ("pw_awaited_inline", _FIND + "if (!(await bcrypt.compare(req.body.password, user.passwordHash))) return @D; next();", "P"),
+    ("pw_one_line", _FIND + "if (!user || !(await bcrypt.compare(req.body.password, user.passwordHash))) return @D; next();", "P"),
+    ("pw_and_branch", _FIND + "if (user && await bcrypt.compare(req.body.password, user.passwordHash)) { next(); } else { return @D; }", "P"),
+    ("pw_ternary", _FIND + "return (await bcrypt.compare(req.body.password, user.passwordHash)) ? next() : @D;", "P"),
+    ("pw_sync", _FIND + "if (!bcrypt.compareSync(req.body.password, user.passwordHash)) return @D; next();", "P"),
+    ("pw_bcryptjs", _FIND + "if (!(await bcryptjs.compare(req.body.password, user.passwordHash))) return @D; next();", "P"),
+    ("pw_argon2", _FIND + "if (!(await argon2.verify(user.passwordHash, req.body.password))) return @D; next();", "P"),
+    ("pw_strict_true", _FIND + "if ((await bcrypt.compare(req.body.password, user.passwordHash)) !== true) return @D; next();", "P"),
+    ("pw_destructured_hash", "const { passwordHash } = await User.findOne({ email: req.body.email }); if (!(await bcrypt.compare(req.body.password, passwordHash))) return @D; next();", "P"),
+    ("pw_optional_chain_hash", _FIND + "if (!(await bcrypt.compare(req.body.password, user?.passwordHash))) return @D; next();", "P"),
+    ("pw_hash_plain_call", "const user = User.findOneSync({ email: req.body.email }); if (!bcrypt.compareSync(req.body.password, user.hash)) return @D; next();", "P"),
+    ("pw_input_local", _FIND + "const pw = req.body.password; if (!(await bcrypt.compare(pw, user.passwordHash))) return @D; next();", "P"),
+    ("pw_not_awaited", _FIND + "if (!bcrypt.compare(req.body.password, user.passwordHash)) return @D; next();", "U"),
+    ("pw_not_awaited_local", _FIND + "const ok = bcrypt.compare(req.body.password, user.passwordHash); if (!ok) return @D; next();", "U"),
+    ("pw_argon2_not_awaited", _FIND + "if (!argon2.verify(user.passwordHash, req.body.password)) return @D; next();", "U"),
+    ("pw_wrong_branch", _FIND + "if (await bcrypt.compare(req.body.password, user.passwordHash)) return @D; next();", "U"),
+    ("pw_hash_from_body", _FIND + "if (!(await bcrypt.compare(req.body.password, req.body.hash))) return @D; next();", "U"),
+    ("pw_hash_from_body_local", _FIND + "const hash = req.body.hash; if (!(await bcrypt.compare(req.body.password, hash))) return @D; next();", "U"),
+    ("pw_hash_from_header", _FIND + "if (!(await bcrypt.compare(req.body.password, req.headers['x-hash']))) return @D; next();", "U"),
+    ("pw_hash_parsed_request", "const u = JSON.parse(req.body.user); if (!(await bcrypt.compare(req.body.password, u.passwordHash))) return @D; next();", "U"),
+    ("pw_hash_literal", _FIND + "if (!(await bcrypt.compare(req.body.password, '$2b$10$x'))) return @D; next();", "U"),
+    ("pw_hash_fallback", _FIND + "if (!(await bcrypt.compare(req.body.password, user?.hash || req.body.h))) return @D; next();", "U"),
+    ("pw_hash_two_definitions", "let user = await User.findOne({}); user = req.body.user; if (!(await bcrypt.compare(req.body.password, user.passwordHash))) return @D; next();", "U"),
+    ("pw_input_constant", _FIND + "if (!(await bcrypt.compare('x', user.passwordHash))) return @D; next();", "U"),
+    ("pw_callback_form", _FIND + "bcrypt.compare(req.body.password, user.passwordHash, (err, ok) => { if (ok) next(); });", "U"),
+    ("pw_then_form", _FIND + "bcrypt.compare(req.body.password, user.passwordHash).then((ok) => { if (ok) next(); });", "U"),
+    ("pw_result_reassigned", _FIND + "let ok = await bcrypt.compare(req.body.password, user.passwordHash); ok = true; if (!ok) return @D; next();", "U"),
+    ("pw_result_from_body", "const ok = req.body.ok; if (!ok) return @D; next();", "U"),
+    ("pw_argon2_swapped", _FIND + "if (!(await argon2.verify(req.body.password, user.passwordHash))) return @D; next();", "U"),
+    ("pw_hash_helper_param", ("req, res, next, hash", "if (!(await bcrypt.compare(req.body.password, hash))) return @D; next();"), "U"),
+    ("pw_other_function", _FIND + "if (!(await bcrypt.hash(req.body.password, 10))) return @D; next();", "U"),
+]
+test_password = _make("password", PASSWORD)
 
 # -- results -----------------------------------------------------------------------------------------------
 

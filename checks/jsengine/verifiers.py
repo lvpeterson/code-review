@@ -227,6 +227,18 @@ def verification(f, e, ret: bool = False) -> Verif | None:
     return _library(f, call, awaited, ret) or _helper(f, call, awaited, ret)
 
 
+def library_verification(f, e) -> Verif | None:
+    """Like `verification`, but only for a library verifier call (not a first-party helper): the
+    value such a call returns is what the verified token says."""
+    call, awaited = unwrap_await(e)
+    if not isinstance(call, dict) or call.get("k") != "call" or optional_chain(call):
+        return None
+    callee = call.get("callee") or {}
+    if callee.get("k") == "member" and prop_of(callee) in _SWALLOWERS:
+        return None
+    return _library(f, call, awaited, False)
+
+
 def callback_form(f, call) -> int | None:
     """Index of the callback of `jwt.verify(token, key, [options], (err, decoded) => ...)` when
     the rest of the call satisfies the verification conditions."""

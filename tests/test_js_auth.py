@@ -854,6 +854,8 @@ _BY_DESIGN_GROUPS = {
         "c3_void_deny", "c4_arrow_const", "c4_arrow_const_async", "c4_arrow_expr_and", "c4_arrow_expr_ternary",
         "c4_logical_and_deny_return", "c4_status_only_is_no_response", "c4_status_then_nothing_return",
         "c2_wrap_factory",
+        # round 4 (Ruling 20): `req.user = null` is a trusted write, so a guard on req.user stays proven
+        "c2_opt_catch_then_deny",
     ],
     "Delegation: next handed to a protective middleware (table factory without a weakness, or a first-party "
     "function that is itself protective) invoked with the request": [
@@ -1246,6 +1248,199 @@ def _r4_guard_project(guard, other, extra=None):
              "user.js": "module.exports = {};\n"}
     files.update(extra or {})
     return files
+
+
+# -- Ruling 20: server-set state is trusted only if every write to it is trusted -----------------
+
+# (guard, other.js, extra files): the guard is `protected` only because every write is trusted
+_R4_TRUSTED = {
+    "passport_no_write": ("user", "module.exports = 1;\n", None),
+    "verified_assign": ("user", "module.exports = (req, res, next) => { const token = req.headers.authorization; "
+                                "try { req.user = jwt.verify(token, k); next(); } catch (e) { res.status(401).end(); } };\n", None),
+    "verified_then_lookup": ("user", "module.exports = async (req, res, next) => { const decoded = jwt.verify(req.headers.authorization, k); "
+                                     "req.user = await User.findById(decoded.id); next(); };\n", None),
+    "verify_callback": ("user", "module.exports = (req, res, next) => { jwt.verify(req.headers.authorization, k, (err, user) => "
+                               "{ if (err) return res.sendStatus(403); req.user = user; next(); }); };\n", None),
+    "verify_callback_if_err_return": ("user", "module.exports = (req, res, next) => { jwt.verify(req.headers.authorization, k, (err, u) => "
+                                              "{ if (err) { return res.sendStatus(403); } req.user = { id: u.id }; next(); }); };\n", None),
+    "login_session": ("session", "module.exports = async (req, res) => {\n"
+                                 "  const user = await User.findOne({ email: req.body.email });\n"
+                                 "  if (!user) return res.status(401).end();\n"
+                                 "  const ok = await bcrypt.compare(req.body.password, user.passwordHash);\n"
+                                 "  if (!ok) return res.status(401).end();\n"
+                                 "  req.session.userId = user.id; res.end();\n};\n", None),
+    "login_one_line": ("session", "module.exports = async (req, res) => {\n"
+                                   "  const user = await User.findOne({ email: req.body.email });\n"
+                                   "  if (!user || !(await bcrypt.compare(req.body.password, user.passwordHash))) return res.status(401).end();\n"
+                                   "  req.session.userId = user.id; res.end();\n};\n", None),
+    "login_argon2": ("session", "module.exports = async (req, res) => {\n"
+                                "  const user = await User.findOne({ email: req.body.email });\n"
+                                "  if (!user || !(await argon2.verify(user.passwordHash, req.body.password))) return res.status(401).end();\n"
+                                "  req.session.userId = user.id; res.end();\n};\n", None),
+    "login_bcrypt_sync": ("session", "module.exports = async (req, res) => {\n"
+                                     "  const user = await User.findOne({ email: req.body.email });\n"
+                                     "  if (!bcrypt.compareSync(req.body.password, user.passwordHash)) return res.status(401).end();\n"
+                                     "  req.session.userId = user.id; res.end();\n};\n", None),
+    "login_and_branch": ("session", "module.exports = async (req, res) => {\n"
+                                    "  const user = await User.findOne({ email: req.body.email });\n"
+                                    "  if (user && await bcrypt.compare(req.body.password, user.passwordHash)) { req.session.userId = user.id; }\n"
+                                    "  res.end();\n};\n", None),
+    "login_bcryptjs": ("user", "const bcryptjs = require('bcryptjs');\nmodule.exports = async (req, res) => {\n"
+                               "  const user = await User.findOne({ email: req.body.email });\n"
+                               "  if (!(await bcryptjs.compare(req.body.password, user.passwordHash))) return res.status(401).end();\n"
+                               "  req.user = user; res.end();\n};\n", None),
+    "logout_null": ("session", "module.exports = (req, res) => { req.session.userId = null; res.end(); };\n", None),
+    "logout_delete": ("session", "module.exports = (req, res) => { delete req.session.userId; res.end(); };\n", None),
+    "logout_false_undefined": ("user", "module.exports = (req, res) => { req.user = undefined; req.session.user = false; res.end(); };\n", None),
+    "value_is_term": ("session", "module.exports = (req, res, next) => { if (req.user) { req.session.userId = req.user.id; } next(); };\n", None),
+    "value_is_term_unguarded": ("session", "module.exports = (req, res, next) => { req.session.userId = req.user.id; next(); };\n", None),
+    "write_when_proven": ("user", "module.exports = async (req, res, next) => { if (req.session.userId) { req.user = await User.findById(req.session.userId); } next(); };\n", None),
+    "other_name": ("user", "module.exports = (req, res, next) => { req.profile = JSON.parse(req.headers.x); res.locals.theme = req.query.t; next(); };\n", None),
+    "below_the_state": ("user", "module.exports = (req, res, next) => { req.user.role = req.body.role; next(); };\n", None),
+    "plain_local_object": ("user", "module.exports = (req, res, next) => { const o = {}; o.user = JSON.parse(req.headers.x); next(); };\n", None),
+    "write_in_test_file": ("user", "module.exports = 1;\n", {"__tests__/set.js": "module.exports = (req) => { req.user = req.headers['x-user']; };\n",
+                                                           "set.test.js": "module.exports = (req) => { req.user = {}; };\n"}),
+    "verified_through_local": ("user", "module.exports = (req, res, next) => { const p = jwt.verify(req.headers.authorization, k); req.user = p; next(); };\n", None),
+    "ternary_verified_or_null": ("user", "module.exports = (req, res, next) => { req.user = req.query.a ? jwt.verify(req.headers.authorization, k) : null; next(); };\n", None),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R4_TRUSTED))
+def test_r20_trusted_writes_keep_the_guard_protected(js_mode, tmp_path_factory, name):
+    guard, other, extra = _R4_TRUSTED[name]
+    state, reasons = _r4(js_mode, tmp_path_factory, f"t_{name}", _r4_guard_project(guard, other, extra))
+    assert state == "protected", f"{name}: {state} {reasons}"
+
+
+_R4_LOGIN_HEAD = ("module.exports = async (req, res) => {\n"
+                  "  const user = await User.findOne({ email: req.body.email });\n")
+# (guard, other.js, extra files): a write that is not trusted: the guard must not be `protected`
+_R4_UNTRUSTED = {
+    # the reviewer's cases p3, p4, p5, p13, p19, p29-p31, p35, p41, p42, p48
+    "p3_helper_param": ("user", "function attach(r, v) { r.user = v }\nmodule.exports = (req, res, next) => { attach(req, req.headers['x-user']); next(); };\n", None),
+    "p4_multidef": ("user", "module.exports = (req, res, next) => { let u = null; if (req.headers['x-user']) { u = req.headers['x-user']; } req.user = u; next(); };\n", None),
+    "p5_whole_request": ("user", "function loadUser(r) { return { name: r.headers['x-user'] }; }\nmodule.exports = (req, res, next) => { req.user = loadUser(req); next(); };\n", None),
+    "p13_destructured_param": ("session", "module.exports = ({ session, headers }, res, next) => { session.userId = headers['x-user']; next(); };\n", None),
+    "p19_setter": ("user", "function set(o, key, v) { o[key] = v; }\nmodule.exports = (req, res, next) => { set(req, 'user', req.headers.u); next(); };\n", None),
+    "p29_get_header": ("user", "module.exports = (req, res, next) => { req.user = getHeader(req, 'x-user'); next(); };\n", None),
+    "p30_cookies_lib": ("user", "const Cookies = require('cookies');\nmodule.exports = (req, res, next) => { const c = new Cookies(req, res); req.user = c.get('user'); next(); };\n", None),
+    "p31_parse_cookie": ("user", "module.exports = (req, res, next) => { req.user = parseUserCookie(req); next(); };\n", None),
+    "p35_guest_import": ("user", "const guest = require('./guest');\nmodule.exports = (req, res, next) => { req.user = req.user || guest; next(); };\n", {"guest.js": "module.exports = { id: 0, guest: true };\n"}),
+    "p41_this_req": ("user", "class H { constructor(req) { this.req = req; } run() { this.req.user = this.req.headers['x-user']; } }\nmodule.exports = (req, res, next) => { new H(req).run(); next(); };\n", None),
+    "p42_closure_setter": ("user", "module.exports = (req, res, next) => { const setU = (u) => { req.user = u; }; setU(req.headers['x-user']); next(); };\n", None),
+    "p48_session_set": ("session", "module.exports = (req, res, next) => { req.session.set('userId', req.headers['x-user']); next(); };\n", None),
+    # not request data, still not trusted
+    "make_guest": ("user", "function makeGuest() { return { id: 0 }; }\nmodule.exports = (req, res, next) => { req.user = makeGuest(); next(); };\n", None),
+    "user_or_guest": ("user", "const guest = { id: 0 };\nmodule.exports = (req, res, next) => { req.user = req.user || guest; next(); };\n", None),
+    "lookup_call": ("user", "module.exports = (req, res, next) => { req.user = lookup(1); next(); };\n", None),
+    "object_literal": ("user", "module.exports = (req, res, next) => { req.user = { id: 1 }; next(); };\n", None),
+    "true_flag": ("session", "module.exports = (req, res, next) => { req.session.userId = true; next(); };\n", None),
+    "string_value": ("user", "module.exports = (req, res, next) => { req.user = 'admin'; next(); };\n", None),
+    "number_value": ("session", "module.exports = (req, res, next) => { req.session.userId = 1; next(); };\n", None),
+    "imported_value": ("user", "const cfg = require('./cfg');\nmodule.exports = (req, res, next) => { req.user = cfg.user; next(); };\n", {"cfg.js": "module.exports = { user: { id: 1 } };\n"}),
+    "parameter_value": ("user", "module.exports = (req, res, next, u) => { req.user = u; next(); };\n", None),
+    "in_branch": ("user", "module.exports = (req, res, next) => { if (req.query.debug) { req.user = { id: 'dev' }; } next(); };\n", None),
+    "decode_not_verify": ("user", "module.exports = (req, res, next) => { req.user = jwt.decode(req.headers.authorization); next(); };\n", None),
+    "verify_constant_token": ("user", "module.exports = (req, res, next) => { req.user = jwt.verify('a.b.c', k); next(); };\n", None),
+    "verify_ignores_expiry": ("user", "module.exports = (req, res, next) => { req.user = jwt.verify(req.headers.authorization, k, { ignoreExpiration: true }); next(); };\n", None),
+    "verify_callback_default": ("user", "module.exports = (req, res, next) => { jwt.verify(req.headers.authorization, k, (err, u) => { req.user = u || { id: 0 }; next(); }); };\n", None),
+    "call_with_no_request_data": ("user", "function anon() { return { id: 0 }; }\nmodule.exports = (req, res, next) => { req.user = anon(); next(); };\n", None),
+    "never_called_function": ("user", "function unused(req) { req.user = { id: 1 }; }\nmodule.exports = 1;\n", None),
+    "in_callback": ("user", "module.exports = (req, res, next) => { [1].forEach((x) => { req.user = x; }); next(); };\n", None),
+    "cycle": ("user", "module.exports = (req, res, next) => { req.user = req.session.user; req.session.user = req.user; next(); };\n", None),
+    # forms of write
+    "object_assign": ("user", "module.exports = (req, res, next) => { Object.assign(req, { user: req.body.u }); next(); };\n", None),
+    "object_assign_unreadable": ("user", "module.exports = (req, res, next) => { Object.assign(req, req.body); next(); };\n", None),
+    "object_assign_spread": ("user", "module.exports = (req, res, next) => { Object.assign(req, { ...req.query }); next(); };\n", None),
+    "object_assign_variable": ("user", "module.exports = (req, res, next) => { const extra = { user: req.body.u }; Object.assign(req, extra); next(); };\n", None),
+    "define_property": ("user", "module.exports = (req, res, next) => { Object.defineProperty(req, 'user', { value: req.body.u }); next(); };\n", None),
+    "define_property_computed": ("user", "module.exports = (req, res, next) => { Object.defineProperty(req, req.query.k, { value: 1 }); next(); };\n", None),
+    "define_properties": ("user", "module.exports = (req, res, next) => { Object.defineProperties(req, { user: { value: req.body.u } }); next(); };\n", None),
+    "reflect_set": ("user", "module.exports = (req, res, next) => { Reflect.set(req, 'user', req.body.u); next(); };\n", None),
+    "computed_literal": ("user", "module.exports = (req, res, next) => { req['user'] = req.headers['x-user']; next(); };\n", None),
+    "computed_unreadable_on_request": ("user", "module.exports = (req, res, next) => { req[req.query.k] = req.body.v; next(); };\n", None),
+    "computed_unreadable_on_session": ("session", "module.exports = (req, res, next) => { req.session[req.query.k] = 1; next(); };\n", None),
+    "computed_local_key": ("user", "module.exports = (req, res, next) => { const key = 'user'; req[key] = req.headers['x-user']; next(); };\n", None),
+    "alias_local": ("user", "module.exports = (req, res, next) => { const r = req; r.user = req.headers['x-user']; next(); };\n", None),
+    "destructured_alias": ("session", "module.exports = (req, res, next) => { const { session } = req; session.userId = req.headers['x-u']; next(); };\n", None),
+    "compound_or": ("user", "module.exports = (req, res, next) => { req.user ||= { id: 0 }; next(); };\n", None),
+    "compound_nullish": ("user", "module.exports = (req, res, next) => { req.user ??= {}; next(); };\n", None),
+    "destructuring_assignment": ("user", "module.exports = (req, res, next) => { ({ user: req.user } = req.body); next(); };\n", None),
+    "array_assignment": ("user", "module.exports = (req, res, next) => { [req.user] = req.body.list; next(); };\n", None),
+    "for_of_target": ("user", "module.exports = (req, res, next) => { for (req.user of req.body.list) {} next(); };\n", None),
+    "whole_session": ("session", "module.exports = (req, res, next) => { req.session = { userId: 'anon' }; next(); };\n", None),
+    "whole_session_spread": ("session", "module.exports = (req, res, next) => { req.session = { ...req.session, ...req.body }; next(); };\n", None),
+    "bare_session_name": ("session", "module.exports = (req, res, next) => { const session = req.session; session.userId = req.body.id; next(); };\n", None),
+    "other_param_name": ("user", "module.exports = (request, response, next) => { request.user = request.headers['x-user']; next(); };\n", None),
+    "locals": ("locals", "module.exports = (req, res, next) => { res.locals.user = req.headers['x-user']; next(); };\n", None),
+    "locals_whole": ("locals", "module.exports = (req, res, next) => { res.locals = { user: 1 }; next(); };\n", None),
+    "request_proto": ("user", "const express = require('express');\nexpress.request.user = { id: 1 };\nmodule.exports = 1;\n", None),
+    "is_authenticated_override": ("is_auth", "module.exports = (req, res, next) => { req.isAuthenticated = () => true; next(); };\n", None),
+    "auth_sub": ("auth_sub", "module.exports = (req, res, next) => { req.auth = { sub: req.headers['x-sub'] }; next(); };\n", None),
+    "session_login_before_check": ("session", _R4_LOGIN_HEAD + "  req.session.userId = user.id;\n"
+                                   "  if (!(await bcrypt.compare(req.body.password, user.passwordHash))) return res.status(401).end();\n  res.end();\n};\n", None),
+    "bcrypt_not_awaited": ("session", _R4_LOGIN_HEAD + "  if (bcrypt.compare(req.body.password, user.passwordHash)) { req.session.userId = user.id; }\n  res.end();\n};\n", None),
+    "hash_from_body": ("session", _R4_LOGIN_HEAD + "  if (await bcrypt.compare(req.body.password, req.body.hash)) { req.session.userId = user.id; }\n  res.end();\n};\n", None),
+    "hash_from_body_local": ("session", _R4_LOGIN_HEAD + "  const { hash } = req.body;\n  if (await bcrypt.compare(req.body.password, hash)) { req.session.userId = user.id; }\n  res.end();\n};\n", None),
+    "hash_from_parsed_body": ("session", "module.exports = async (req, res) => {\n  const u = JSON.parse(req.body.user);\n"
+                              "  if (await bcrypt.compare(req.body.password, u.passwordHash)) { req.session.userId = u.id; }\n  res.end();\n};\n", None),
+    "hash_literal": ("session", _R4_LOGIN_HEAD + "  if (await bcrypt.compare(req.body.password, '$2b$10$abc')) { req.session.userId = user.id; }\n  res.end();\n};\n", None),
+    "hash_with_fallback": ("session", _R4_LOGIN_HEAD + "  if (await bcrypt.compare(req.body.password, user?.hash || req.body.h)) { req.session.userId = user.id; }\n  res.end();\n};\n", None),
+    "hash_is_parameter": ("session", "module.exports = async (req, res, hash) => {\n  if (await bcrypt.compare(req.body.password, hash)) { req.session.userId = 1; }\n  res.end();\n};\n", None),
+    "input_not_from_request": ("session", _R4_LOGIN_HEAD + "  if (await bcrypt.compare('fixed', user.passwordHash)) { req.session.userId = user.id; }\n  res.end();\n};\n", None),
+    "only_when_user_exists": ("session", _R4_LOGIN_HEAD + "  if (user) { req.session.userId = user.id; }\n  res.end();\n};\n", None),
+    "compare_callback_form": ("session", _R4_LOGIN_HEAD + "  bcrypt.compare(req.body.password, user.passwordHash, (err, ok) => { if (ok) { req.session.userId = user.id; } });\n  res.end();\n};\n", None),
+    "wrong_branch": ("session", _R4_LOGIN_HEAD + "  if (!(await bcrypt.compare(req.body.password, user.passwordHash))) { req.session.userId = user.id; }\n  res.end();\n};\n", None),
+    "argon2_not_awaited": ("session", _R4_LOGIN_HEAD + "  if (argon2.verify(user.passwordHash, req.body.password)) { req.session.userId = user.id; }\n  res.end();\n};\n", None),
+    "argon2_swapped_args": ("session", _R4_LOGIN_HEAD + "  if (await argon2.verify(req.body.password, user.passwordHash)) { req.session.userId = user.id; }\n  res.end();\n};\n", None),
+    "hash_from_request_local": ("session", "module.exports = async (req, res) => {\n  const user = req.body.user;\n"
+                                "  if (await bcrypt.compare(req.body.password, user.passwordHash)) { req.session.userId = user.id; }\n  res.end();\n};\n", None),
+    "hash_two_definitions": ("session", "module.exports = async (req, res) => {\n  let user = await User.findOne({ email: req.body.email });\n  user = req.body.user;\n"
+                             "  if (await bcrypt.compare(req.body.password, user.passwordHash)) { req.session.userId = user.id; }\n  res.end();\n};\n", None),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R4_UNTRUSTED))
+def test_r20_untrusted_writes_make_the_guard_unknown(js_mode, tmp_path_factory, name):
+    guard, other, extra = _R4_UNTRUSTED[name]
+    state, reasons = _r4(js_mode, tmp_path_factory, f"u_{name}", _r4_guard_project(guard, other, extra))
+    assert state in _NOT_PROTECTED_SET, f"{name}: {state} {reasons}"
+
+
+def test_r20_there_are_at_least_thirty_adversarial_write_cases():
+    assert len(_R4_UNTRUSTED) >= 30
+
+
+_R4_HONO_HEAD = ("import { Hono } from 'hono'\nimport { jwtVerify } from 'jose'\nconst k = new TextEncoder().encode('k')\n"
+                 "const app = new Hono()\n")
+_R4_HONO_APP = ("app.use('*', async (c, next) => { if (!c.get('user')) return c.json({}, 401); await next() })\n"
+                "app.get('/a', (c) => c.json({}))\n")
+_R4_HONO = {
+    "set_other": ("app.use(async (c, next) => { c.set('theme', c.req.header('x-theme')); await next() })\n", True),
+    "set_verified": ("app.use(async (c, next) => { const { payload } = await jwtVerify(c.req.header('authorization') ?? '', k); "
+                     "c.set('user', payload); await next() })\n", True),
+    "set_header": ("app.use(async (c, next) => { c.set('user', c.req.header('x-user')); await next() })\n", False),
+    "set_whole_ctx": ("const loadU = (c) => ({ n: c.req.header('x-user') })\n"
+                      "app.use(async (c, next) => { c.set('user', loadU(c)); await next() })\n", False),
+    "set_guest": ("app.use(async (c, next) => { c.set('user', c.get('user') ?? { id: 'guest' }); await next() })\n", False),
+    "set_unreadable_key": ("app.use(async (c, next) => { c.set(c.req.query('k'), 1); await next() })\n", False),
+    "set_alias": ("app.use(async (c, next) => { const s = c; s.set('user', c.req.query('u')); await next() })\n", False),
+    "set_var_object": ("app.use(async (c, next) => { c.var.user = c.req.header('x'); await next() })\n", False),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R4_HONO))
+def test_r20_context_state_writes(js_mode, tmp_path_factory, name):
+    write, ok = _R4_HONO[name]
+    state, reasons = _r4(js_mode, tmp_path_factory, f"h_{name}", {"app.ts": _R4_HONO_HEAD + write + _R4_HONO_APP}, hono=True)
+    assert (state == "protected") == ok, f"{name}: {state} {reasons}"
+
+
+def test_r20_koa_style_state_write(js_mode, tmp_path_factory):
+    guard = "function requireAuth(ctx, next) { if (!ctx.state.user) { ctx.status = 401; return; } return next(); }\n"
+    files = {"app.js": _R4_HEAD + guard + _R4_USE, "other.js": "module.exports = async (ctx, next) => { ctx.state.user = ctx.get('x-user'); await next(); };\n"}
+    state, reasons = _r4(js_mode, tmp_path_factory, "koa_write", files)
+    assert state in _NOT_PROTECTED_SET, (state, reasons)
 
 
 # -- Ruling 21: passport strategies are an allowlist ----------------------------------------------

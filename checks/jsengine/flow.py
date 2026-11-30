@@ -33,10 +33,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable
 
-from checks.jsengine import poison, verifiers
+from checks.jsengine import verifiers, writes
 from checks.jsengine.bindings import origins
-from checks.jsengine.exprs import (assigned_names, chain, declared_names, falsy_literal, is_name,
-                                   literal_bool, nodes, pattern_names, unwrap_await)
+from checks.jsengine.exprs import (assigned_names, chain, declared_names, falsy_literal, is_name, is_undefined,
+                                   literal_bool, nodes, pattern_names, prop_of, unwrap_await)
 from checks.jsengine.ir import FunctionIR
 from checks.jsengine.localdefs import find_class, index_for
 from checks.jsengine.proof import Prover
@@ -59,7 +59,12 @@ class Env:
     delegate called with (call expression, enclosing function): a `Delegation` (or just the tuple of
              positions that receive `next`) for a call of a middleware that is protective and
              invoked with the request, else nothing.
-    poison   consult the project's poisoned state (False only while building that index).
+    poison   consult the project's write index (writes.py); False only while building it.
+    collect  record the writes to request state that the function makes (building the index): every
+             parameter of every function counts as a request, a response or a context then.
+    bad, bad_all
+             while building the index, the state names that currently have an untrusted write (and
+             whether any name may): state under such a name is not a term.
     """
 
     style: str = "express"
@@ -70,6 +75,9 @@ class Env:
     falsy_err: frozenset = frozenset()
     delegate: Callable | None = None
     poison: bool = True
+    collect: bool = False
+    bad: frozenset | None = None
+    bad_all: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,10 +92,12 @@ class Delegation:
 
 @dataclass
 class Write:
-    path: tuple  # below the request, context or response parameter
-    value: dict | None
-    proven: bool
-    line: int
+    """A write to request state seen while collecting: the names it writes (None: every name) and
+    whether the written value is trusted."""
+
+    names: frozenset | None
+    trusted: bool
+    line: int = 0
 
 
 @dataclass
@@ -118,6 +128,7 @@ class Scope:
     catch: tuple
     entry: str | None  # `proven` at the start of this function
     top: bool
+    params: frozenset = frozenset()  # while collecting: the parameters of the function and those around it
 
 
 def tree_body(file, body, seen=None):
@@ -160,7 +171,6 @@ class Flow:
         self.sinks, self.env, self.depth, self.stack = sinks, env, depth, stack
         self.locals = index_for(model, rel)
         self.pr = Prover(self)
-        self.removed: frozenset = frozenset()
         self.active: set = set()
         self.error_next = env.style == "express" and len(fn.params) == 3
         self._jumps: dict[int, bool] = {}
@@ -174,11 +184,6 @@ class Flow:
     def execute(self, proven) -> Result:
         start = proven if isinstance(proven, str) else ("assumed" if proven else None)
         self._pass(start)
-        if self.env.poison and self.res.writes:
-            removed = self._removals()
-            if removed:
-                self.removed = removed
-                self._pass(start)
         return self.res
 
     def _pass(self, start) -> None:
@@ -197,33 +202,12 @@ class Flow:
         if falls:
             self.record_completion(None, p)
 
-    def _removals(self) -> frozenset:
-        """State the analysed function overwrites with something that is not proof (and not at a
-        point where the request is already proven): it is no longer a term."""
-        out = set()
-        for w in self.res.writes:
-            if not w.proven and not (w.value is not None and self.value_ok(w.value)):
-                out.add(w.path)
-        return frozenset(out)
-
-    def value_ok(self, v, depth=0) -> bool:
-        """A value that is a term or the result of a verification."""
-        if not isinstance(v, dict) or depth > 4:
-            return False
-        if self.pr.term(v) or self.verified(v):
-            return True
-        core, _ = unwrap_await(v)
-        if core.get("k") == "member":
-            return self.value_ok(core.get("obj"), depth + 1)
-        if core.get("k") == "name":
-            d = self.locals.definition(core)
-            return d is not None and self.value_ok(d, depth + 1)
-        return False
-
     def usable_state(self, path: tuple) -> bool:
-        if any(path[:len(w)] == w for w in self.removed):
-            return False
-        return not (self.env.poison and poison.is_poisoned(self.model, path))
+        """May state at `path` count as a term? Not when a name on it has an untrusted write."""
+        env = self.env
+        if env.bad is not None or env.bad_all:  # building the write index
+            return not env.bad_all and not any(q in env.bad for q in path if isinstance(q, str))
+        return not (env.poison and writes.is_poisoned(self.model, path))
 
     # -- sinks -----------------------------------------------------------------------------
 
@@ -403,7 +387,7 @@ class Flow:
         if k == "assign":
             self.ev(s.get("target"), p)
             self.ev(s.get("value"), p)
-            self.on_assign(s.get("target"), s.get("value"), p, s.get("line", 0))
+            self.on_assign(s.get("target"), s.get("value"), p, s.get("line", 0), s.get("op", "="))
             return True, p or self._proof_of(s.get("value"))
         if k == "return":
             e = s.get("e")
@@ -471,7 +455,7 @@ class Flow:
             kept = () if name in assigned_names(tree_body(self.file, s["catch"])) else (name,)
             self.scope = Scope(saved.fn, saved.req - hide, saved.res - hide, saved.derived - hide,
                                saved.terms - hide, saved.falsy_err - hide, saved.catch + kept,
-                               saved.entry, saved.top)
+                               saved.entry, saved.top, saved.params - hide)
             try:
                 falls, q = self.block(s["catch"], p)
             finally:
@@ -534,6 +518,9 @@ class Flow:
             self.ev(e.get("target"), p)
             self.ev(e.get("value"), p)
             self.on_assign(e.get("target"), e.get("value"), p, e.get("line", 0))
+        elif k == "unary" and e.get("op") in ("++", "--"):
+            self.on_update(e, p)
+            self.ev(e.get("e"), p)
         else:
             for v in e.values():
                 if isinstance(v, (dict, list)):
@@ -637,8 +624,13 @@ class Flow:
         self.ev([q.pattern for q in g.params], p)  # default values
         self.ev(g.decorators, p)
         self.active.add(ref)
-        self.scope = Scope(g, s.req - hidden, s.res - hidden, s.derived - hidden, terms, falsy,
-                           tuple(c for c in s.catch if c not in hidden), p, False)
+        req, res, params = s.req - hidden, s.res - hidden, frozenset()
+        if self.env.collect:  # every parameter may be a request, a response or a context
+            mine = ({n for n in own if n} | {nm.get("id") for q in g.params for nm, _, _ in pattern_names(q.pattern)})
+            req, res = req | (mine - lost), res | (mine - lost)
+            params = (s.params - inner) | mine
+        self.scope = Scope(g, req, res, s.derived - hidden, terms, falsy,
+                           tuple(c for c in s.catch if c not in hidden), p, False, params)
         try:
             self.block(g.body, p)
         finally:
@@ -679,14 +671,15 @@ class Flow:
             if self.pr.contains_request(a):
                 derived.add(q.name)
         key = (rel, h.id, tuple(sorted(req)), tuple(sorted(res)), tuple(sorted(derived)), self.env.style,
-               self.env.poison, self.depth)
+               self.env.poison, self.env.bad, self.env.bad_all, self.depth)
         memo = self.model.cache.setdefault("jsflow_helpers", {})
         if (rel, h.id) in self.stack or (rel, h.id) == (self.rel, self.top_fn.id):
             return None
         if key in memo:
             out = memo[key]
         else:
-            env = Env(self.env.style, frozenset(req), frozenset(res), frozenset(derived), poison=self.env.poison)
+            env = Env(self.env.style, frozenset(req), frozenset(res), frozenset(derived), poison=self.env.poison,
+                      bad=self.env.bad, bad_all=self.env.bad_all)
             memo[key] = None  # a cycle through the same call shape finds no proof
             out = memo[key] = run(self.model, rel, h, sinks=frozenset(), env=env, _depth=self.depth + 1,
                                   _stack=self.stack + ((self.rel, self.top_fn.id),))
@@ -694,55 +687,185 @@ class Flow:
             self.res.files += [f for f in out.files if f not in self.res.files]
         return out
 
-    # -- writes to request state -----------------------------------------------------------------------------------
+    # -- writes to request state (recorded only while building the write index, see writes.py) ----------
 
-    def site_of(self, target, depth=0):
-        """The path below the request or response parameter that an assignment target writes
-        (a local alias of the parameter is followed); None for any other target."""
-        base, props = chain(target)
-        if None in props:
-            props = props[:props.index(None)]
-        while is_name(base) and depth <= 3:
-            ident = base["id"]
-            if ident in self.scope.req or ident in self.scope.res:
-                return props
-            d = self.locals.definition(base)
-            if d is None:
-                return None
-            base2, props2 = chain(d)
-            if None in props2:
-                props2 = props2[:props2.index(None)]
-            base, props, depth = base2, props2 + props, depth + 1
-        return None
+    def trusted_value(self, e, depth=0) -> bool:
+        """May `e` be written to request state anywhere? Only `null`, `undefined`, `false`, the result
+        of a library verifier call, a term, a local whose every definition is one of these, and `?:`,
+        `||` and `??` of them (for `&&`, its right side). Request data, parameters, objects, strings,
+        numbers, `true`, imported values and calls are not trusted, not even a call that gets no
+        request data (`req.user = makeGuest()`)."""
+        if not isinstance(e, dict) or depth > 6:
+            return False
+        k = e.get("k")
+        if k == "null" or is_undefined(e) or literal_bool(e) is False:
+            return True
+        if k == "await":
+            return self.trusted_value(e.get("e"), depth + 1)
+        if k == "cond":
+            return self.trusted_value(e.get("then"), depth + 1) and self.trusted_value(e.get("else"), depth + 1)
+        if k == "bin" and e.get("op") in ("||", "??"):
+            return self.trusted_value(e.get("l"), depth + 1) and self.trusted_value(e.get("r"), depth + 1)
+        if k == "bin" and e.get("op") == "&&":
+            return self.trusted_value(e.get("r"), depth + 1)
+        if verifiers.library_verification(self, e) or self.pr.term(e):
+            return True
+        if k == "name":
+            got = self.locals.values(e)
+            if got is not None:
+                vals, complete = got
+                return complete and bool(vals) and all(self.trusted_value(v, depth + 1) for v in vals)
+        return False
 
-    def record(self, target, extra: tuple, value, p, line) -> None:
-        site = self.site_of(target)
-        if site is not None:
-            self.res.writes.append(Write(site + extra, value, bool(p), line))
+    def request_like(self, x, depth=0) -> bool:
+        """Does `x` count as an object whose properties are request state: a function parameter, a
+        local that comes from one, `this.<anything>`, or a chain that ends in req, request, raw, ctx,
+        context, session, locals or state? (It need not be provably the request.)"""
+        if not isinstance(x, dict) or depth > 4:
+            return depth > 4
+        k = x.get("k")
+        if k == "name":
+            ident = x.get("id")
+            if ident in writes.STATE_HOLDERS or ident in self.scope.params:
+                return True
+            if ident == "this":  # a plain function may be called with the request as `this`
+                return self.scope.fn.class_ is None
+            got = self.locals.values(x)
+            if got is None:
+                return False
+            vals, complete = got
+            return not complete or any(self.request_like(v, depth + 1) for v in vals)
+        if k == "member":
+            base, _ = chain(x)
+            return prop_of(x) in writes.STATE_HOLDERS or is_name(base, "this")
+        if k in ("await", "assignx"):
+            return self.request_like(x.get("e") if k == "await" else x.get("value"), depth + 1)
+        return False
 
-    def on_assign(self, target, value, p, line) -> None:
-        if isinstance(target, dict) and target.get("k") == "member":
-            self.record(target, (), value, p, line)
+    def wild_object(self, x, depth=0) -> bool:
+        """Does a write with a key that cannot be read go to every name? When `x` is a chain that
+        ends in one of the state holders, or a parameter that some call site in the project passes
+        a request, a context or a session chain for (one level)."""
+        if not isinstance(x, dict) or depth > 4:
+            return False
+        k = x.get("k")
+        if k == "name":
+            ident = x.get("id")
+            if ident in writes.STATE_HOLDERS:
+                return True
+            fn = self.scope.fn
+            idx = next((i for i, q in enumerate(fn.params) if q.name == ident), None)
+            if idx is not None:
+                return writes.param_gets_request(self.model, self.rel, fn, idx)
+            got = self.locals.values(x)
+            if got is not None and got[1]:
+                return any(self.wild_object(v, depth + 1) for v in got[0])
+            return False
+        if k == "member":
+            return prop_of(x) in writes.STATE_HOLDERS
+        return False
+
+    @staticmethod
+    def is_context(x) -> bool:
+        """A context or session chain by name (`c`, `ctx`, `req.session`, ...)."""
+        if not isinstance(x, dict):
+            return False
+        return (x.get("k") == "name" and x.get("id") in writes.CONTEXT_NAMES) or             (x.get("k") == "member" and prop_of(x) in writes.CONTEXT_NAMES)
+
+    def write(self, names, value, p, line, trusted=None) -> None:
+        if not self.env.collect:
+            return
+        if trusted is None:
+            trusted = bool(p) or self.trusted_value(value)
+        self.res.writes.append(Write(None if names is None else frozenset(names), trusted, line))
+
+    def _member_targets(self, t):
+        """The member expressions an assignment target writes (destructuring patterns included)."""
+        if not isinstance(t, dict):
+            return
+        k = t.get("k")
+        if k == "member":
+            yield t
+        elif k == "obj":
+            for pr in t.get("props") or []:
+                yield from self._member_targets(pr.get("value"))
+        elif k == "arr":
+            for it in t.get("items") or []:
+                yield from self._member_targets(it)
+        elif k in ("spread",):
+            yield from self._member_targets(t.get("e"))
+        elif k == "assignx":
+            yield from self._member_targets(t.get("target"))
+
+    def write_member(self, t, value, p, line, op="=") -> None:
+        """`X.N = v` and `X[key] = v` for the member expression `t`."""
+        x, prop = t.get("obj"), prop_of(t)
+        if prop is None:
+            if self.wild_object(x):
+                self.write(None, value, p, line, trusted=bool(p))
+            return
+        if not self.request_like(x):
+            return
+        names = None if prop == "__proto__" else {prop}  # a new prototype may supply any property
+        simple = op in ("=", "||=", "??=", "&&=")
+        self.write(names, value, p, line, trusted=bool(p) or (simple and self.trusted_value(value)))
+
+    def on_assign(self, target, value, p, line, op="=") -> None:
+        if not self.env.collect:
+            return
+        for t in self._member_targets(target):
+            self.write_member(t, value if t is target else None, p, line, op)
+
+    def on_update(self, e, p) -> None:
+        """`req.user++` is a write whose value is a number."""
+        if self.env.collect and isinstance(e.get("e"), dict) and e["e"].get("k") == "member":
+            self.write_member(e["e"], None, p, e.get("line", 0), "++")
+
+    def _keys(self, e):
+        """The keys of an object literal, or None when they cannot all be read."""
+        if not isinstance(e, dict) or e.get("k") != "obj":
+            return None
+        props = e.get("props") or []
+        if any(pr.get("spread") or pr.get("key") is None for pr in props):
+            return None
+        return [(pr["key"], pr.get("value")) for pr in props]
 
     def on_call_write(self, e, p) -> None:
         """`Object.assign(req, {...})`, `Object.defineProperty(req, 'k', d)`, `Reflect.set(req, 'k', v)`
         and `c.set('k', v)` write request state like an assignment does."""
+        if not self.env.collect:
+            return
         callee, args = e.get("callee") or {}, e.get("args") or []
         if callee.get("k") != "member" or not args:
             return
-        name, line, base = callee.get("prop"), e.get("line", 0), callee.get("obj")
-        if is_name(base, "Object") and name == "assign":
-            for src in args[1:]:
-                props = src.get("props") or []
-                if src.get("k") == "obj" and not any(pr.get("spread") or pr.get("key") is None for pr in props):
-                    for pr in props:
-                        self.record(args[0], (pr["key"],), pr.get("value"), p, line)
-                else:
-                    self.record(args[0], (), src, p, line)
-        elif (is_name(base, "Object") and name == "defineProperty") or (is_name(base, "Reflect") and name == "set"):
-            key = args[1] if len(args) > 1 else {}
-            self.record(args[0], (key["v"],) if key.get("k") == "str" else (), args[-1], p, line)
-        elif is_name(base, "Object") and name == "defineProperties":
-            self.record(args[0], (), args[-1], p, line)
+        name, line, base = prop_of(callee), e.get("line", 0), callee.get("obj")
+        in_object = is_name(base, "Object")
+        if in_object and name == "assign":
+            if self.request_like(args[0]):
+                for src in args[1:]:
+                    keys = self._keys(src)
+                    if keys is None:
+                        self.write(None, src, p, line)
+                    else:
+                        for key, val in keys:
+                            self.write({key}, val, p, line)
+        elif (in_object or is_name(base, "Reflect")) and name in ("defineProperty", "set") and len(args) >= 3:
+            if self.request_like(args[0]):
+                key = args[1]
+                self.write({key["v"]} if key.get("k") == "str" else None, args[-1], p, line)
+        elif in_object and name == "defineProperties" and len(args) >= 2:
+            if self.request_like(args[0]):
+                keys = self._keys(args[1])
+                self.write(None if keys is None else {k for k, _ in keys}, args[1], p, line)
+        elif in_object and name == "setPrototypeOf":
+            if self.request_like(args[0]):
+                self.write(None, args[-1], p, line)
+        elif name in ("__defineGetter__", "__defineSetter__") and len(args) >= 2:
+            if self.request_like(base):
+                self.write({args[0]["v"]} if args[0].get("k") == "str" else None, args[1], p, line)
         elif name == "set" and len(args) >= 2 and not is_name(base, "Reflect"):
-            self.record(base, ("var", args[0]["v"]) if args[0].get("k") == "str" else ("var",), args[1], p, line)
+            if args[0].get("k") == "str":
+                if self.request_like(base):
+                    self.write({args[0]["v"]}, args[1], p, line)
+            elif self.wild_object(base) or self.is_context(base):  # an unreadable key on a context or session
+                self.write(None, args[1], p, line)
