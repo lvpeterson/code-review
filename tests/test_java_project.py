@@ -430,3 +430,67 @@ def test_include_build_is_noted_and_matching_artifacts_are_uncertain_edges(tmp_p
     app = {x.dir: x for x in m.modules}["app"]
     assert app.uncertain_project_deps == ["ext/ext-lib"]
     assert any(n.startswith("settings.gradle:") and "includeBuild" in n for n in m.notes)
+
+
+# -- fix round 2 ---------------------------------------------------------------------------
+
+def test_non_dependency_closures_in_dependencies_are_uncertain(tmp_path):
+    write_tree(tmp_path, {
+        "g/build.gradle": "dependencies {\n repeat(2) { implementation 'g:rep:1' }\n"
+                          " implementation('g:ok:1') { exclude group: 'x', name: 'y' }\n"
+                          " implementation platform('g:bom:1')\n constraints { implementation 'g:con:1' }\n}",
+        "k/build.gradle.kts": 'dependencies {\n with(extra) { implementation("g:with:1") }\n'
+                              ' apply { implementation("g:app:1") }\n also { implementation("g:also:1") }\n'
+                              ' listOf("a", "b").forEach { implementation("g:each:1") }\n'
+                              ' implementation(libs.x) { isTransitive = false }\n}'})
+    mods = _mods(tmp_path)
+    assert _arts(mods["g"].dependencies) == ["ok", "bom"] and _arts(mods["g"].uncertain_dependencies) == ["rep"]
+    assert mods["k"].dependencies == []
+    assert _arts(mods["k"].uncertain_dependencies) == ["with", "app", "also", "each"]
+
+def test_block_heads_are_never_project_dependencies(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'lib', 'other'",
+        "build.gradle": "project(':lib') {\n dependencies { implementation 'g:l:1' }\n}\n"
+                        "project(':lib').dependencies { implementation 'g:l2:1' }\n"
+                        "evaluationDependsOn(':lib')\n"
+                        "tasks.register('t') { dependsOn(project(':lib').tasks.x) }\n",
+        "lib/build.gradle": "", "other/build.gradle": ""})
+    mods = _mods(tmp_path)
+    for d in ("", "other"):
+        m = mods[d]
+        assert m.project_deps == [] and m.uncertain_project_deps == [] and m.unresolved_project_deps == []
+    assert _arts(mods["lib"].dependencies) == ["l", "l2"]
+
+def test_loose_dependency_add_with_a_project_reference_is_uncertain(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'a', 'b'",
+        "build.gradle": "project(':a').dependencies.add(\"implementation\", project(\":b\"))\n",
+        "a/build.gradle": "", "b/build.gradle": ""})
+    root = _mods(tmp_path)[""]
+    assert "b" in root.uncertain_project_deps and root.project_deps == []
+
+def test_non_literal_dependency_notations_are_noted(tmp_path):
+    write_tree(tmp_path, {
+        "g/build.gradle": "dependencies {\n implementation group: grp, name: 'a'\n"
+                          " implementation \"g:each${it}:1\"\n"
+                          " implementation \"$springGroup:spring-boot-starter-security\"\n"
+                          " implementation deps.security\n implementation \"g:interp:$v\"\n"
+                          " implementation group: 'g', name: 'm', version: ver\n"
+                          " testImplementation deps.testonly\n}",
+        "k/build.gradle.kts": 'dependencies {\n implementation(group = grp, name = "ka")\n'
+                              ' implementation("$kgroup:kb")\n implementation(deps.ksec)\n}'})
+    m = fresh_model(tmp_path)
+    mods = {x.dir: x for x in m.modules}
+    g, k = mods["g"], mods["k"]
+    assert _arts(g.dependencies) == ["interp", "m"]
+    assert [(d[0], d[1]) for d in g.uncertain_dependencies] == [
+        ("", "a"), ("", "spring-boot-starter-security")]
+    assert [(d[0], d[1]) for d in k.uncertain_dependencies] == [("", "ka"), ("", "kb")]
+    gnotes = [n for n in m.notes if n.startswith("g/build.gradle: dependency notations not resolved: ")]
+    assert len(gnotes) == 1
+    for shown in ("grp", "g:each${it}:1", "$springGroup:spring-boot-starter-security", "deps.security"):
+        assert shown in gnotes[0]
+    assert "testonly" not in gnotes[0] and "interp" not in gnotes[0] and "ver" not in gnotes[0].replace("version", "")
+    knotes = [n for n in m.notes if n.startswith("k/build.gradle.kts: dependency notations not resolved: ")]
+    assert len(knotes) == 1 and "deps.ksec" in knotes[0] and "kgroup" in knotes[0]
