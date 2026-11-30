@@ -196,7 +196,12 @@ def _pom_dep_list(block: ET.Element, certain: list[_Dep], uncertain: list[_Dep])
         if scope == "test":
             continue
         entry = (group or "", artifact, _child_text(dep, "version"))  # groupId may be omitted
-        (uncertain if scope and "${" in scope else certain).append(entry)
+        typ = (_child_text(dep, "type") or "").lower()
+        classifier = (_child_text(dep, "classifier") or "").lower()
+        # only compile/runtime/no scope on a plain jar is certain
+        sure = (scope in (None, "compile", "runtime") and typ in ("", "jar")
+                and classifier not in ("tests", "test", "test-jar"))
+        (certain if sure else uncertain).append(entry)
 
 
 def _pom_dependencies(pom: ET.Element) -> tuple[list[_Dep], list[_Dep]]:
@@ -685,7 +690,7 @@ def _dependency_args(stmt: str) -> list[str] | None:
         return None
     cfg = next(g for g in m.groups() if g)
     rest = stmt[m.end():].strip()
-    if not rest or not (rest[0] in "(\"'$_" or rest[0].isalnum()):
+    if not rest or not (rest[0] in "(\"'$_[" or rest[0].isalnum()):
         return None  # `x = ...`, `a.b()`, a bare word
     if rest[0] == "(":
         end = _match_paren(rest, 0)
@@ -777,6 +782,58 @@ def _statement_entries(stmt: str, analyze: bool = False, custom: frozenset | set
     return entries, controlled
 
 
+_CERTAIN_CONFIGS = frozenset({"implementation", "api", "compile", "runtime", "runtimeOnly"})
+
+
+def _literal_args(args: list[str]) -> bool:
+    """True when every argument is a complete literal dependency (string notation, list of
+    them, group/name map, or one literal project reference); nothing else."""
+    mapped: dict[str, str] = {}
+    seen = False
+    for raw in args:
+        arg = raw.strip()
+        if not arg:
+            continue
+        seen = True
+        q = re.match(r"""^(["'])(.*)\1$""", arg, re.S)
+        if q:
+            parts = q.group(2).split(":")
+            if len(parts) >= 2 and _PLAIN.match(parts[0]) and _PLAIN.match(parts[1]):
+                continue
+            return False
+        if arg.startswith("[") and arg.endswith("]"):
+            if not _literal_args(_split_args(arg[1:-1])):
+                return False
+            continue
+        refs = _ref_occurrences(arg)
+        if refs:
+            e = refs[0]
+            if len(refs) == 1 and e[0] == "proj" and e[3] == 0 and e[4] == len(arg):
+                continue
+            return False
+        k = re.match(r"""^["']?(\w+)["']?\s*[:=]\s*(.*)$""", arg, re.S)
+        if k and k.group(1) in ("group", "name", "version"):
+            mapped[k.group(1)] = k.group(2).strip()
+            continue
+        if k and k.group(1) in _IGNORED_KEYS:
+            continue
+        return False
+    if mapped:
+        return bool(_LITERAL_STR.match(mapped.get("group", "")) and _LITERAL_STR.match(mapped.get("name", "")))
+    return seen
+
+
+def _certain_shape(stmt: str) -> bool:
+    """One of implementation/api/compile/runtime/runtimeOnly applied to complete literal
+    dependencies only. Anything else may not be on the production runtime classpath, or may
+    not be a dependency on what it names (a BOM), so it is never certain."""
+    m = _CONFIG_WORD.match(stmt)
+    if not m or next(g for g in m.groups() if g) not in _CERTAIN_CONFIGS:
+        return False
+    args = _dependency_args(stmt)
+    return bool(args) and _literal_args(args)
+
+
 def _block_entries(body: str, base: int = 0, certain: bool = True, out: list | None = None,
                    custom: frozenset | set = frozenset()) -> list:
     """(entry, certain) for the statements of a dependencies body at offset `base` in its
@@ -784,7 +841,8 @@ def _block_entries(body: str, base: int = 0, certain: bool = True, out: list | N
     out = [] if out is None else out
     for raw, nested, seg in _statements(body):
         entries, controlled = _statement_entries(raw, True, custom, base + seg)
-        out.extend((e, certain and not controlled) for e in entries)
+        direct = certain and not controlled and _certain_shape(_strip_control(raw)[0])
+        out.extend((e, direct) for e in entries)
         if not nested or _strip_control(raw)[0] == "constraints":
             continue
         for nbody, noff in nested:

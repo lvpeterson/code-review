@@ -444,7 +444,8 @@ def test_non_dependency_closures_in_dependencies_are_uncertain(tmp_path):
                               ' listOf("a", "b").forEach { implementation("g:each:1") }\n'
                               ' implementation(libs.x) { isTransitive = false }\n}'})
     mods = _mods(tmp_path)
-    assert _arts(mods["g"].dependencies) == ["ok", "bom"] and _arts(mods["g"].uncertain_dependencies) == ["rep"]
+    # platform(...) is a BOM, not a dependency on its argument: uncertain (round 3 rule E)
+    assert _arts(mods["g"].dependencies) == ["ok"] and _arts(mods["g"].uncertain_dependencies) == ["rep", "bom"]
     assert mods["k"].dependencies == []
     assert _arts(mods["k"].uncertain_dependencies) == ["with", "app", "also", "each"]
 
@@ -569,17 +570,20 @@ _SEC = "org.springframework.boot:spring-boot-starter-security:3"
 _ART = "spring-boot-starter-security"
 _SETTINGS = {"settings.gradle": "include 'a', 'lib'", "a/build.gradle": "", "lib/build.gradle": ""}
 
-def _wrap(build, target="", name="build.gradle", extra=None):
+def _wrap(build, target="", name="build.gradle", extra=None, expect="uncertain"):
     files = dict(_SETTINGS)
     files[name] = build
     files.update(extra or {})
-    return files, target
+    return files, target, expect
 
+_C = "certain"
+# every wrapper says whether the artifact must come out certain or uncertain: only a plain
+# direct statement of a certain block may be certain
 _PRESENT = {
-    "plain": _wrap(f"dependencies {{ implementation '{_SEC}' }}"),
-    "allprojects-root": _wrap(f"allprojects {{ dependencies {{ implementation '{_SEC}' }} }}"),
-    "allprojects-child": _wrap(f"allprojects {{ dependencies {{ implementation '{_SEC}' }} }}", "a"),
-    "subprojects-child": _wrap(f"subprojects {{ dependencies {{ implementation '{_SEC}' }} }}", "a"),
+    "plain": _wrap(f"dependencies {{ implementation '{_SEC}' }}", expect=_C),
+    "allprojects-root": _wrap(f"allprojects {{ dependencies {{ implementation '{_SEC}' }} }}", expect=_C),
+    "allprojects-child": _wrap(f"allprojects {{ dependencies {{ implementation '{_SEC}' }} }}", "a", expect=_C),
+    "subprojects-child": _wrap(f"subprojects {{ dependencies {{ implementation '{_SEC}' }} }}", "a", expect=_C),
     "if-block": _wrap(f"if (x) {{ dependencies {{ implementation '{_SEC}' }} }}"),
     "afterEvaluate": _wrap(f"afterEvaluate {{ dependencies {{ implementation '{_SEC}' }} }}"),
     "configure": _wrap(f"configure(subprojects) {{ dependencies {{ implementation '{_SEC}' }} }}"),
@@ -587,14 +591,16 @@ _PRESENT = {
     "each": _wrap(f"dependencies {{ [1].each {{ implementation '{_SEC}' }} }}"),
     "kts-forEach": _wrap(f'dependencies {{ listOf("a").forEach {{ implementation("{_SEC}") }} }}', name="build.gradle.kts"),
     "ternary": _wrap(f"dependencies {{ implementation(flag ? '{_SEC}' : 'x:y:1') }}"),
-    "helper": _wrap(f"dependencies {{ myHelper('x:y') {{ implementation '{_SEC}' }} }}"),
+    "elvis": _wrap(f"dependencies {{ implementation(x ?: '{_SEC}') }}"),
+    "helper": _wrap(f"dependencies {{ myHelper('{_SEC}') }}"),
+    "helper-closure": _wrap(f"dependencies {{ myHelper('x:y') {{ implementation '{_SEC}' }} }}"),
     "loose-add": _wrap(f"dependencies.add('implementation', '{_SEC}')"),
     "project-add": _wrap(f"project.dependencies.add('implementation', '{_SEC}')"),
     "groovy-var": _wrap(f"def sec = '{_SEC}'\ndependencies {{ implementation sec }}"),
     "kts-var": _wrap(f'val sec = "{_SEC}"\ndependencies {{ implementation(sec) }}', name="build.gradle.kts"),
     "unbalanced": _wrap(f"dependencies {{ implementation '{_SEC}'\n"),
-    "project-block": _wrap(f"project(':lib') {{ dependencies {{ implementation '{_SEC}' }} }}", "lib"),
-    "project-deps": _wrap(f"project(':lib').dependencies {{ implementation '{_SEC}' }}", "lib"),
+    "project-block": _wrap(f"project(':lib') {{ dependencies {{ implementation '{_SEC}' }} }}", "lib", expect=_C),
+    "project-deps": _wrap(f"project(':lib').dependencies {{ implementation '{_SEC}' }}", "lib", expect=_C),
     "kts-for": _wrap(f'dependencies {{ for (i in 1..2) {{ implementation("{_SEC}") }} }}', name="build.gradle.kts"),
     "kts-when": _wrap(f'dependencies {{ when (x) {{ 1 -> implementation("{_SEC}") }} }}', name="build.gradle.kts"),
     "one-line-if": _wrap(f"dependencies {{ if (x) implementation '{_SEC}' }}"),
@@ -604,12 +610,32 @@ _PRESENT = {
     "apply-from": _wrap("apply from: 'gradle/s.gradle'", extra={
         "gradle/s.gradle": f"dependencies {{ implementation '{_SEC}' }}"}),
     "kts-map": _wrap('dependencies { implementation(group = "org.springframework.boot", '
-                     'name = "spring-boot-starter-security") }', name="build.gradle.kts"),
+                     'name = "spring-boot-starter-security") }', name="build.gradle.kts", expect=_C),
     "map-reordered": _wrap("dependencies { implementation name: 'spring-boot-starter-security', "
-                           "group: 'org.springframework.boot' }"),
+                           "group: 'org.springframework.boot' }", expect=_C),
     "kts-multiline-map": _wrap('dependencies {\n implementation(\n group = "org.springframework.boot",\n'
-                               ' name = "spring-boot-starter-security"\n )\n}', name="build.gradle.kts"),
+                               ' name = "spring-boot-starter-security"\n )\n}', name="build.gradle.kts", expect=_C),
     "findAll-each": _wrap(f"subprojects.findAll {{ it.name == 'a' }}.each {{ dependencies {{ implementation '{_SEC}' }} }}"),
+    "api": _wrap(f"dependencies {{ api '{_SEC}' }}", expect=_C),
+    "compile": _wrap(f"dependencies {{ compile '{_SEC}' }}", expect=_C),
+    "runtime": _wrap(f"dependencies {{ runtime '{_SEC}' }}", expect=_C),
+    "runtimeOnly": _wrap(f"dependencies {{ runtimeOnly '{_SEC}' }}", expect=_C),
+    "several": _wrap(f"dependencies {{ implementation 'x:y:1', '{_SEC}' }}", expect=_C),
+    "list": _wrap(f"dependencies {{ implementation(['x:y:1', '{_SEC}']) }}", expect=_C),
+    "body": _wrap(f"dependencies {{ implementation('{_SEC}') {{ transitive = false }} }}", expect=_C),
+    "kts-quoted": _wrap(f'dependencies {{ "implementation"("{_SEC}") }}', name="build.gradle.kts", expect=_C),
+    "interpolated-version": _wrap("dependencies { implementation \"org.springframework.boot:spring-boot-starter-security:$v\" }", expect=_C),
+    "compileOnly": _wrap(f"dependencies {{ compileOnly '{_SEC}' }}"),
+    "compileOnlyApi": _wrap(f"dependencies {{ compileOnlyApi '{_SEC}' }}"),
+    "developmentOnly": _wrap(f"dependencies {{ developmentOnly '{_SEC}' }}"),
+    "annotationProcessor": _wrap(f"dependencies {{ annotationProcessor '{_SEC}' }}"),
+    "providedCompile": _wrap(f"dependencies {{ providedCompile '{_SEC}' }}"),
+    "providedRuntime": _wrap(f"dependencies {{ providedRuntime '{_SEC}' }}"),
+    "kapt": _wrap(f"dependencies {{ kapt '{_SEC}' }}"),
+    "platform": _wrap(f"dependencies {{ implementation platform('{_SEC}') }}"),
+    "enforcedPlatform": _wrap(f"dependencies {{ api(enforcedPlatform(\"{_SEC}\")) }}", name="build.gradle.kts"),
+    "kts-compileOnly": _wrap(f'dependencies {{ "compileOnly"("{_SEC}") }}', name="build.gradle.kts"),
+    "add-in-block": _wrap(f"dependencies {{ add('implementation', '{_SEC}') }}"),
 }
 
 _ABSENT = {
@@ -628,15 +654,17 @@ _ABSENT = {
     "multiline-test": f"dependencies {{ testImplementation(\n '{_SEC}'\n) }}",
 }
 
-def test_no_wrapper_loses_a_security_dependency(tmp_path):
-    lost = []
-    for name, (files, target) in _PRESENT.items():
+def test_no_wrapper_loses_a_security_dependency_and_only_plain_statements_are_certain(tmp_path):
+    wrong = []
+    for name, (files, target, expect) in _PRESENT.items():
         root = tmp_path / ("p-" + name)
         write_tree(root, files)
         m = {x.dir: x for x in fresh_model(root).modules}[target]
-        if _ART not in _arts(m.dependencies + m.inherited_dependencies + m.uncertain_dependencies):
-            lost.append(name)
-    assert lost == []
+        certain = _ART in _arts(m.dependencies + m.inherited_dependencies)
+        uncertain = _ART in _arts(m.uncertain_dependencies)
+        if expect == "certain" and not certain or expect == "uncertain" and (certain or not uncertain):
+            wrong.append((name, expect))
+    assert wrong == []
     leaked = []
     for name, build in _ABSENT.items():
         root = tmp_path / ("x-" + name)
@@ -646,3 +674,44 @@ def test_no_wrapper_loses_a_security_dependency(tmp_path):
                 leaked.append(name)
                 break
     assert leaked == []
+
+def test_gradle_certain_configurations_and_statement_shapes(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'c', 'u', 'k', 'a', 'b', 'd'",
+        "c/build.gradle": "dependencies {\n implementation 'g:i:1'\n api 'g:ap:1'\n compile 'g:co:1'\n"
+                          " runtime 'g:ru:1'\n runtimeOnly 'g:ro:1'\n implementation 'g:m1:1', 'g:m2:1'\n"
+                          " implementation(['g:l1:1', 'g:l2:1'])\n implementation('g:body:1') { transitive = false }\n"
+                          " implementation \"g:iv:$v\"\n}",
+        "u/build.gradle": "dependencies {\n compileOnly 'g:cOnly:1'\n compileOnlyApi 'g:cOnlyApi:1'\n"
+                          " developmentOnly 'g:dev:1'\n annotationProcessor 'g:proc:1'\n providedCompile 'g:pc:1'\n"
+                          " providedRuntime 'g:pr:1'\n kapt 'g:kapt:1'\n implementation(f ? 'g:tern:1' : 'g:tern2:1')\n"
+                          " implementation(x ?: 'g:elvis:1')\n myHelper('g:helper:1')\n"
+                          " implementation platform('g:plat:1')\n api(enforcedPlatform('g:eplat:1'))\n}",
+        "k/build.gradle.kts": 'dependencies {\n "implementation"("g:kq:1")\n "compileOnly"("g:kco:1")\n}',
+        "a/build.gradle": "dependencies {\n implementation project(':b')\n compileOnly project(':d')\n}",
+        "b/build.gradle": "", "d/build.gradle": ""})
+    mods = _mods(tmp_path)
+    assert _arts(mods["c"].dependencies) == ["i", "ap", "co", "ru", "ro", "m1", "m2", "l1", "l2", "body", "iv"]
+    assert mods["c"].uncertain_dependencies == []
+    assert mods["u"].dependencies == []
+    assert set(_arts(mods["u"].uncertain_dependencies)) == {
+        "cOnly", "cOnlyApi", "dev", "proc", "pc", "pr", "kapt", "tern", "tern2", "elvis", "helper", "plat", "eplat"}
+    assert _arts(mods["k"].dependencies) == ["kq"] and _arts(mods["k"].uncertain_dependencies) == ["kco"]
+    assert mods["a"].project_deps == ["b"] and mods["a"].uncertain_project_deps == ["d"]
+
+def test_maven_scopes_types_and_classifiers(tmp_path):
+    def dep(art, extra=""):
+        return f"<dependency><groupId>g</groupId><artifactId>{art}</artifactId>{extra}</dependency>"
+    deps = "".join([
+        dep("none"), dep("compile", "<scope>compile</scope>"), dep("runtime", "<scope>runtime</scope>"),
+        dep("optional", "<optional>true</optional>"), dep("test", "<scope>test</scope>"),
+        dep("provided", "<scope>provided</scope>"), dep("system", "<scope>system</scope>"),
+        dep("other", "<scope>weird</scope>"), dep("holder", "<scope>${s}</scope>"),
+        dep("pomtype", "<type>pom</type>"), dep("testsclf", "<classifier>tests</classifier>"),
+        dep("testjar", "<type>test-jar</type>"),
+        dep("testjartest", "<type>test-jar</type><scope>test</scope>")])
+    write_tree(tmp_path, {"pom.xml": f"<project><dependencies>{deps}</dependencies></project>"})
+    m = _mods(tmp_path)[""]
+    assert _arts(m.dependencies) == ["none", "compile", "runtime", "optional"]
+    assert _arts(m.uncertain_dependencies) == [
+        "provided", "system", "other", "holder", "pomtype", "testsclf", "testjar"]
