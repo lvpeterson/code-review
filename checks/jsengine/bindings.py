@@ -536,8 +536,10 @@ def resolve_value(model, file: str, expr: dict, fn: FunctionIR):
         key = (ps[2], ps[3])
         idx = ctx.index(ps[1])
         rec = idx.vars.get(key)
-        if rec is None or rec[2] or rec[1].get("init") is None or key in idx.opaque_writes                 or idx.assigns.get(key):
+        if rec is None or rec[2] or rec[1].get("init") is None:
             return None
+        if key in idx.opaque_writes or idx.assigns.get(key):
+            return None  # more than one definition
         fn, expr, file = rec[0], rec[1]["init"], ps[1]
     return None
 

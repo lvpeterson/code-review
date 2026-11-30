@@ -376,14 +376,14 @@ def test_deny_in_catch_around_next_does_not_protect(tmp_path, js_mode):
 def test_deny_after_next_does_not_protect(tmp_path, js_mode):
     mw = "function authAfter(req, res, next) { next(); if (res.x) res.status(401) }\n"
     assert _states(tmp_path, {"app.js": _EXP + _H + mw + "app.use(authAfter);\napp.get('/a', h);\n"}) == {
-        "/a": "unprotected"}
+        "/a": "unknown"}
 
 
 def test_hono_deny_after_next_does_not_protect(tmp_path, js_mode):
     mw = ("const authCheck = async (c, next) => { await next(); if (!c.get('u')) return c.json({}, 401) }\n"
           "app.use('*', authCheck)\napp.get('/a', (c) => c.json({}))\n")
     st = _states(tmp_path, {"app.ts": "import { Hono } from 'hono'\nconst app = new Hono()\n" + mw}, hono=True)
-    assert st == {"/a": "unprotected"}
+    assert st == {"/a": "unknown"}
 
 
 def test_koa_style_error_middleware_is_not_protective(tmp_path, js_mode):
@@ -403,7 +403,7 @@ def test_second_param_called_without_arguments_is_next(tmp_path, js_mode):
     mw = "const authGate = async (c, go) => { await go(); return c.json({}, 401) }\n"
     st = _states(tmp_path, {"app.ts": "import { Hono } from 'hono'\nconst app = new Hono()\n" + mw +
                             "app.use('*', authGate)\napp.get('/a', (c) => c.json({}))\n"}, hono=True)
-    assert st == {"/a": "unprotected"}
+    assert st == {"/a": "unknown"}
 
 
 def test_next_error_is_not_a_pass_through(tmp_path, js_mode):
@@ -499,7 +499,7 @@ def test_next_in_one_branch_followed_by_a_deny_does_not_protect(tmp_path, js_mod
     cases = {n: {"app.js": _EXP + _H + mw + "app.use(requireAuth);\napp.get('/a', h);\n"}
              for n, mw in (("cond", cond), ("split", split), ("early", early))}
     got = {n: s["/a"] for n, s in _each(tmp_path, cases).items()}
-    assert got == {"cond": "unprotected", "split": "protected", "early": "protected"}
+    assert got == {"cond": "unknown", "split": "protected", "early": "protected"}
 
 
 _TRY_FMT = ("async function authGate(req, res, next) {{ try {{ {x}; await next() }} "
@@ -523,11 +523,139 @@ def test_verification_call_must_be_able_to_fail(tmp_path, js_mode):
                  "verifyA(req)"),
     }
     cases = {n: {"app.js": _EXP + _H + defs + _TRY_FMT.format(x=x) + _USE_GATE} for n, (defs, x) in bad.items()}
-    got = _each(tmp_path / "bad", cases) if (tmp_path / "bad").mkdir() is None else {}
+    got = _each(tmp_path, cases)
     assert set(got) == set(bad) and all(v["/a"] in _NOT_PROTECTED for v in got.values()), got
     good = {n: {"app.js": _EXP + _H + defs + _TRY_FMT.format(x="await verifyToken(req)") + _USE_GATE}
             for n, defs in _THROWING.items()}
     good["getUser_throws"] = {"app.js": _EXP + _H + "function getUser(r) { throw new Error('x') }\n" +
                               _TRY_FMT.format(x="getUser(req)") + _USE_GATE}
-    (tmp_path / "good").mkdir()
-    assert _each(tmp_path / "good", good) == {n: {"/a": "protected"} for n in good}
+    assert _each(tmp_path, good) == {n: {"/a": "protected"} for n in good}
+
+
+# -- fix round 1: only understood uses of `next` and understood verifications are trusted ----
+
+import pytest  # noqa: E402
+
+_JWT = "const jwt = require('jsonwebtoken');\nconst k = 'k';\n"
+_D = "res.status(401).end()"
+
+
+def _mw_state(tmp_path, decl, hono=False):
+    """State of GET /a behind `app.use(requireAuth)` where `decl` declares requireAuth."""
+    project.reset_cache()
+    _w(tmp_path, {"app.js": _EXP + _H + _JWT + decl + "\napp.use(requireAuth);\napp.get('/a', h);\n"})
+    model = project.get_model(tmp_path)
+    routes, events = routes_express.discover(model)
+    rules_auth.check(model, routes, events)
+    return {r.path: r.meta["auth"]["state"] for r in routes}["/a"]
+
+
+def _fn(body, sig="req, res, next", pre=""):
+    return f"{pre}function requireAuth({sig}) {{ {body} }}"
+
+
+# Every other reference to `next`, anywhere, is an escape: denies alongside or after it do
+# not count, and a function whose denies are all muted is `unknown`.
+_ESCAPES = {
+    "setImmediate": f"setImmediate(next); {_D};",
+    "nextTick": f"process.nextTick(next); {_D};",
+    "setTimeout": f"setTimeout(() => next(), 0); {_D};",
+    "then": f"Promise.resolve().then(next); {_D};",
+    "forEach": f"[1].forEach(() => next()); {_D};",
+    "run": f"run(next); {_D};",
+    "call": f"next.call(null); {_D};",
+    "apply": f"next.apply(null, []); {_D};",
+    "bind": f"next.bind(null)(); {_D};",
+    "alias": f"const go = next; go(); {_D};",
+    "alias_fn": f"const go = () => next(); go(); {_D};",
+    "void_stmt": f"void next(); {_D};",
+    "and": f"req.user && next(); {_D};",
+    "or": f"!req.user || next(); {_D};",
+    "ternary_null": f"req.a ? next() : null; {_D};",
+    "ternary_deny": f"req.user ? next() : {_D};",
+    "seq": f"next(), {_D};",
+    "return_void_branch": f"if (req.a) return void next(); if (!req.user) {{ {_D}; return }} return next();",
+    "after_plain_next": f"next(); if (res.x) {_D};",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_ESCAPES))
+def test_next_escapes_mute_denies_and_leave_unknown(tmp_path, js_mode, name):
+    assert _mw_state(tmp_path, _fn(_ESCAPES[name])) == "unknown", name
+
+
+_UNDERSTOOD = {
+    "return_next_then_deny": f"if (req.u) {{ return next() }} {_D};",
+    "next_else_deny": f"if (req.u) next(); else {_D};",
+    "early_deny": f"if (!req.u) return {_D}; next();",
+    "jwt_callback": ("if (req.token == null) return res.sendStatus(401); jwt.verify(req.token, k, "
+                     "(err, user) => { if (err) return res.sendStatus(403); req.user = user; next() })"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_UNDERSTOOD))
+def test_understood_next_forms_stay_protected(tmp_path, js_mode, name):
+    assert _mw_state(tmp_path, _fn(_UNDERSTOOD[name])) == "protected", name
+
+
+_TRY = "try {{ {x} }} catch (e) {{ res.status(401).end() }}"
+_SWALLOWED = {
+    "conditional": _TRY.format(x="if (req.x) jwt.verify(req.token, k); next()"),
+    "and": _TRY.format(x="req.x && jwt.verify(req.token, k); next()"),
+    "inner_try": _TRY.format(x="try { jwt.verify(req.token, k) } catch (e2) {} next()"),
+    "dot_catch": _TRY.format(x="await jwt.verify(req.token, k).catch(() => {}); await next()"),
+    "optional": _TRY.format(x="await req.auth?.verify(req.token); await next()"),
+    "in_nested_fn": _TRY.format(x="[1].map(() => jwt.verify(req.token, k)); next()"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_SWALLOWED))
+def test_conditional_or_swallowed_verification_does_not_protect(tmp_path, js_mode, name):
+    assert _mw_state(tmp_path, _fn(_SWALLOWED[name], pre="async ")) != "protected", name
+
+
+_HELPERS = {
+    "throw_swallowed": "async function verifyToken(r) { try { throw new Error('x') } catch (e) {} }\n",
+    "verify_swallowed": "async function verifyToken(r) { try { jwt.verify(r.t, k) } catch (e) {} }\n",
+    "verify_conditional": "async function verifyToken(r) { if (r.x) jwt.verify(r.t, k) }\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_HELPERS))
+def test_first_party_helper_must_throw_unswallowed(tmp_path, js_mode, name):
+    decl = _HELPERS[name] + _fn(_TRY.format(x="await verifyToken(req); await next()"), pre="async ")
+    assert _mw_state(tmp_path, decl) != "protected", name
+
+
+# An options or strategy variable is readable only with one definition and only read,
+# spread or handed to a library call; anything else is weak.
+_VARIABLES = {
+    "reassigned_cond": "let o = { secret: 's' };\nif (process.env.X) { o = { secret: 's', credentialsRequired: false } }\n"
+                       "app.get('/a', expressjwt(o), h);\n",
+    "reassigned_in_fn": "let o = { secret: 's' };\nfunction relax() { o = { credentialsRequired: false } }\nrelax();\n"
+                        "app.get('/a', expressjwt(o), h);\n",
+    "alias": "const o = { secret: 's' };\nconst p = o;\np.credentialsRequired = false;\n"
+             "app.get('/a', expressjwt(o), h);\n",
+    "helper": "const o = { secret: 's' };\nfunction relax(x) { x.credentialsRequired = false }\nrelax(o);\n"
+              "app.get('/a', expressjwt(o), h);\n",
+    "member_write": "const o = { secret: 's' };\no.credentialsRequired = false;\napp.get('/a', expressjwt(o), h);\n",
+    "delete_key": "const o = { secret: 's', credentialsRequired: true };\ndelete o.credentialsRequired;\n"
+                 "app.get('/a', expressjwt(o), h);\n",
+    "strategy_push": "const s = ['jwt'];\ns.push('anonymous');\napp.get('/a', passport.authenticate(s), h);\n",
+    "strategy_alias": "const s = ['jwt'];\nconst t = s;\nt[0] = 'anonymous';\n"
+                      "app.get('/a', passport.authenticate(s), h);\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_VARIABLES))
+def test_options_and_strategy_variables_must_stay_as_defined(tmp_path, js_mode, name):
+    project.reset_cache()
+    assert _states(tmp_path, {"app.js": _EXP + _EJWT + _PASSPORT + _H + _VARIABLES[name]}) == {
+        "/a": "unknown"}, name
+
+
+def test_options_variable_only_read_or_passed_to_a_library_is_readable(tmp_path, js_mode):
+    src = ("const o = { secret: 's', algorithms: ['HS256'] };\nconst s = ['jwt'];\nlog(o.secret, s.length);\n"
+           "app.get('/a', expressjwt({ ...o }), h);\napp.get('/b', passport.authenticate(s), h);\n")
+    assert _states(tmp_path, {"app.js": _EXP + _EJWT + _PASSPORT + _H + src}) == {
+        "/a": "protected", "/b": "protected"}

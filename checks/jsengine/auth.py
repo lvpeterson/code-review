@@ -200,6 +200,8 @@ _PASSPORT_PKGS = {"passport", "koa-passport"}
 _VERIFY_NAME = re.compile(r"(?i)verify|authenticate|authorize|getSession$|getUser$|introspect|"
                           r"check(auth|token|session)|validate(token|session)")
 _JWT_VERIFY = {"npm:jsonwebtoken#verify", "npm:jsonwebtoken#default.verify"}
+_SWALLOWERS = {"catch", "then", "finally"}
+_UNREADABLE = "__unreadable__"
 
 
 def _top_fn(model, file: str):
@@ -207,33 +209,65 @@ def _top_fn(model, file: str):
     return f.function(f.top) if f else None
 
 
-def _mutated(model, file: str, name: dict) -> bool:
-    """Is the variable `name` changed after its declaration (a weak key assigned, a computed
-    key assigned, or Object.assign / defineProperty on it) anywhere in its file?"""
+def _walk_parents(node, parent=None, grand=None):
+    """(node, parent, grandparent) for every dict under `node`; lists are transparent."""
+    if isinstance(node, dict):
+        yield node, parent, grand
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                yield from _walk_parents(v, node, parent)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _walk_parents(v, parent, grand)
+
+
+def _plain_use(model, file, g: FunctionIR, n, parent, grand) -> bool:
+    """Is this reference to a variable only a member read, a spread source, or a direct
+    argument of a library call?"""
+    if not isinstance(parent, dict):
+        return False
+    if parent.get("k") == "member" and parent.get("obj") is n:
+        g_k = grand.get("k") if isinstance(grand, dict) else None
+        if g_k == "call" and grand.get("callee") is parent:
+            return False  # a method call on it may change it
+        if g_k in ("assign", "assignx") and grand.get("target") is parent:
+            return False
+        return not (g_k == "unary" and grand.get("op") in ("++", "--", "delete"))
+    if "k" not in parent and parent.get("spread") and parent.get("value") is n:
+        return True
+    if parent.get("k") == "spread" and isinstance(grand, dict) and grand.get("k") == "arr":
+        return True
+    if parent.get("k") == "call" and any(a is n for a in parent.get("args") or []):
+        found = origins(model, file, parent.get("callee") or {}, g)
+        return bool(found) and all(o.kind in ("npm", "call", "new") and o.key.startswith("npm:")
+                                   for o in found)
+    return False
+
+
+def _plain_value(model, file: str, name: dict) -> bool:
+    """A first-party variable is readable only when every reference to it in its file is a
+    plain use (see `_plain_use`); with its single definition (checked where the value is
+    resolved) that means nothing can have changed it. Anything else is unreadable, which
+    callers treat as weak. Changes made to an exported object from another file are not
+    seen: a documented limit."""
     sym = name.get("sym")
     f = model.ir.get(file)
-    if not sym or f is None:
-        return False
-
-    def is_var(e):
-        return isinstance(e, dict) and e.get("k") == "name" and e.get("sym") == sym
-
+    if not sym or sym.startswith("npm:") or f is None:
+        return True
     for g in f.functions:
-        for n in _nodes(g.body):
-            t = n.get("target") if n.get("k") == "assign" else None
-            if isinstance(t, dict) and t.get("k") == "member" and is_var(t.get("obj"))                     and (t.get("prop") in _WEAK_KEYS or t.get("prop") is None):
-                return True
-            if n.get("k") == "call" and (n.get("callee") or {}).get("k") == "member"                     and n["callee"].get("prop") in ("assign", "defineProperty", "defineProperties")                     and any(is_var(a) for a in (n.get("args") or [])[:1]):
-                return True
-    return False
+        for n, parent, grand in _walk_parents(g.body):
+            if n.get("k") == "name" and n.get("sym") == sym:
+                if not _plain_use(model, file, g, n, parent, grand):
+                    return False
+    return True
 
 
 def _option_sets(model, file, expr, fn, depth=0):
     """Possible key -> value-expr maps of an options expression, spreads followed and the
     last definition of a key winning; None for a map that could not be read in full. A
-    variable changed after its declaration yields the marker key `__mutated__`."""
-    if expr.get("k") == "name" and _mutated(model, file, expr):
-        return [{"__mutated__": expr}]
+    variable that is not plainly used yields the marker key `__unreadable__`."""
+    if expr.get("k") == "name" and not _plain_value(model, file, expr):
+        return [{_UNREADABLE: expr}]
     out = []
     for _, lit in resolve_objects(model, file, expr, fn):
         if lit is None or lit.get("k") != "obj":
@@ -255,7 +289,7 @@ def _option_sets(model, file, expr, fn, depth=0):
 
 def _strategies(model, file, expr, fn, depth=0) -> list[str] | None:
     """The strategy names of a passport.authenticate argument; None when not all literal."""
-    if depth > 3:
+    if depth > 3 or (expr.get("k") == "name" and not _plain_value(model, file, expr)):
         return None
     r = resolve_value(model, file, expr, fn)
     if r is None:
@@ -295,8 +329,8 @@ def _weak_auth(model, origin) -> str | None:
                     if strict:
                         return "options could not be read"
                     continue
-                if "__mutated__" in opts:
-                    return "the options are modified after they are created"
+                if _UNREADABLE in opts:
+                    return "an options variable is changed after it is defined or handed to other code"
                 for key, bad in _WEAK_KEYS.items():
                     if key not in opts:
                         continue
@@ -318,27 +352,43 @@ def _weak_auth(model, origin) -> str | None:
     return None
 
 
-def _ordered(node):
-    """Pre-order walk in source order (callee before arguments)."""
-    if isinstance(node, dict):
-        yield node
-        for v in node.values():
-            if isinstance(v, (dict, list)):
-                yield from _ordered(v)
-    elif isinstance(node, list):
-        for v in node:
-            yield from _ordered(v)
+# -- verification calls -----------------------------------------------------------------
+
+def _optional_chain(e) -> bool:
+    while isinstance(e, dict):
+        if e.get("optional"):
+            return True
+        e = e.get("obj") if e.get("k") == "member" else e.get("callee") if e.get("k") == "call" else None
+    return False
+
+
+def _top_verification(model, rel, fn, s, depth: int, seen: tuple, returns_awaited=False) -> bool:
+    """Is statement `s` an unconditional verification: an expression statement, a variable
+    initialiser, an assignment value or a return, optionally awaited, whose call has no
+    `.catch`/`.then`/`.finally` chained on it and no optional chaining? Anything under an
+    if, `&&`, `?:`, an inner try or a nested function never counts."""
+    k = s.get("k")
+    e = (s.get("e") if k in ("expr", "return") else s.get("init") if k == "var"
+         else s.get("value") if k == "assign" else None)
+    awaited = k == "return" and returns_awaited
+    while isinstance(e, dict) and e.get("k") == "await":
+        awaited, e = True, e.get("e")
+    if not isinstance(e, dict) or e.get("k") != "call" or _optional_chain(e):
+        return False
+    callee = e.get("callee") or {}
+    if callee.get("k") == "member" and callee.get("prop") in _SWALLOWERS:
+        return False
+    return _is_verification(model, rel, fn, e, awaited, depth, seen)
 
 
 def _is_verification(model, rel, fn, c, awaited: bool, depth: int, seen: tuple) -> bool:
-    """A call that checks credentials and fails by throwing: a verification-named call that is
-    awaited, a callback-less jsonwebtoken verify, or a first-party function whose own body can
-    throw (async ones only when awaited). `decode` never matches the name."""
+    """A verification-named call that fails by throwing: an awaited library call, a
+    callback-less jsonwebtoken verify, or a first-party function whose own body can throw
+    (async ones only when awaited). `decode` never matches the name."""
     if not _VERIFY_NAME.search(_callee_name(c)):
         return False
-    found = origins(model, rel, c.get("callee") or {}, fn)
     first_party = False
-    for o in found:
+    for o in origins(model, rel, c.get("callee") or {}, fn):
         if o.kind == "func":
             first_party = True
             t = model.ir.get(o.file)
@@ -353,60 +403,113 @@ def _is_verification(model, rel, fn, c, awaited: bool, depth: int, seen: tuple) 
     return awaited and not first_party
 
 
+def _throws(stmts) -> bool:
+    """Can these statements throw out of the function: a throw not inside a try body whose
+    catch would swallow it."""
+    for s in stmts or []:
+        k = s.get("k")
+        if k == "throw":
+            return True
+        if k == "if" and (_throws(s.get("then")) or _throws(s.get("else"))):
+            return True
+        if k in ("loop", "block") and _throws(s.get("body")):
+            return True
+        if k == "switch" and any(_throws(c.get("body")) for c in s.get("cases") or []):
+            return True
+        if k == "try" and ((s.get("catch") is None and _throws(s.get("body")))
+                           or _throws(s.get("catch")) or _throws(s.get("finally"))):
+            return True
+    return False
+
+
 def _can_throw(model, rel, h: FunctionIR, depth: int, seen: tuple) -> bool:
-    """Does the body of first-party function `h` contain a throw or a verification call?"""
+    """Does first-party function `h` throw, or unconditionally run a verification?"""
     key = (rel, h.id)
     if depth >= _MAX_DEPTH or key in seen:
         return False
-    if any(n.get("k") == "throw" for n in _nodes(h.body)):
-        return True
-    awaited = {id(n["e"]) for n in _ordered(h.body) if n.get("k") == "await" and isinstance(n.get("e"), dict)}
-    return any(n.get("k") == "call" and _is_verification(model, rel, h, n, id(n) in awaited, depth + 1, seen + (key,))
-               for n in _ordered(h.body))
+    return _throws(h.body) or any(
+        _top_verification(model, rel, h, s, depth + 1, seen + (key,), h.is_async) for s in h.body)
 
+
+# -- own-body scan -----------------------------------------------------------------------
 
 class _Scan:
-    """Own-body scan of one middleware function: the ways it can deny and the
-    calls it makes at body level (an expression statement or a return). Nested
-    function literals are never entered; code after an unconditional return or
-    throw, and the dead branch of a literal if, is skipped. Once a block has
-    unconditionally called `next` (a pass-through), what follows in that block
-    runs after the request was handled, so it is not a way to deny it; the same
-    holds for a `catch` around a `next` call unless a verification ran before it."""
+    """Own-body scan of one middleware function: the ways it can deny and the calls it
+    makes at body level (an expression statement or a return). Nested function literals
+    are never entered for denies; code after an unconditional return or throw, and the dead
+    branch of a literal if, is skipped.
+
+    Only understood uses of `next` are trusted: a call that is a whole statement (plain,
+    awaited or returned), and the deny form `next(err)`. Any other reference to a `next`
+    name, in the body or a nested function, is an escape. Denies in the same statement as
+    an escape or an understood call, and every later reachable deny (later in its block
+    and in the blocks around it), do not count; they are kept in `muted_hits`. Denies fully
+    before still count. A `catch` around a `next` call only reports what the rest of the
+    chain threw, unless a verification ran first (`try { verify(t); next() } catch { 401 }`)."""
 
     def __init__(self, nexts: set[str], passes: set[str] | None = None, ctx=None):
         self.nexts = nexts  # next(<error>) is a deny for these (auth-hinted functions only)
         self.passes = passes or set()  # names of the `next` parameter
-        self.ctx = ctx  # (model, rel, fn) to resolve verification calls, or None
+        self.ctx = ctx  # (model, rel, fn) to resolve calls, or None
         self.hits: list[tuple[int, str]] = []
+        self.muted_hits: list[tuple[int, str]] = []
         self.body_calls: list[dict] = []
-        self._muted = 0
+        self._catch = 0  # inside a catch whose denies only report an error from next()
+        self._late = 0  # denies are muted: at or after passing the request on
+        self._after = 0  # body calls are ignored: after passing the request on
         self._leak = False  # a branch ended after calling next without leaving the function
+        self._eleak = False  # a branch contained an escape
 
-    def block(self, stmts) -> bool:
-        """Scan reachable statements; True when the block always leaves (return/throw)."""
-        muted = 0
-        left = False
-        outer = self._leak
-        for s in stmts or []:
-            self._leak = False
-            if self.stmt(s):
-                left = True  # the rest of the block is dead code
-                break
-            if self._passes_through(s) or self._leak:
-                self._muted += 1
-                muted += 1
-        self._muted -= muted
-        self._leak = outer or (muted > 0 and not left)
-        return left
+    # -- references to `next`
 
-    def _passes_through(self, s) -> bool:
-        if s.get("k") not in ("expr", "return") or not s.get("e"):
+    def _refs(self, node, depth=0):
+        """(name node, nested) for each reference to a `next` name under `node`; those in
+        nested function literals have nested=True."""
+        for n in _nodes(node):
+            if n.get("k") == "name" and n.get("id") in self.passes:
+                yield n, depth > 0
+            elif n.get("k") == "func" and self.ctx and depth < _MAX_NESTED:
+                g = self.ctx[0].ir[self.ctx[1]].function(n.get("ref"))
+                if g is not None:
+                    yield from self._refs(g.body, depth + 1)
+
+    @staticmethod
+    def _header(s) -> list:
+        """The expressions a statement evaluates itself, not counting statements inside it."""
+        k = s.get("k")
+        if k in ("expr", "return", "throw"):
+            return [s["e"]] if s.get("e") else []
+        if k == "var":
+            return [s["init"]] if s.get("init") else []
+        if k == "assign":
+            return [s.get("target"), s.get("value")]
+        if k == "if":
+            return [s.get("cond")]
+        if k == "loop":
+            return list(s.get("head") or [])
+        if k == "switch":
+            return [s.get("e")] + [c["test"] for c in s.get("cases") or [] if c.get("test")]
+        if k in ("try", "block"):
+            return []
+        return [s]
+
+    def _escapes(self, s) -> bool:
+        if not self.passes:
             return False
-        e = s["e"]
-        while isinstance(e, dict) and e.get("k") == "await":
-            e = e.get("e")
-        return isinstance(e, dict) and self._is_pass_call(e)
+        understood: set[int] = set()
+        top = s.get("e") if s.get("k") in ("expr", "return") else None
+        while isinstance(top, dict) and top.get("k") == "await":
+            top = top.get("e")
+        if isinstance(top, dict) and top.get("k") == "call":
+            understood.add(id(top.get("callee")))
+        header = self._header(s)
+        for e in header:
+            for n in _nodes(e):
+                c = n.get("callee") or {}
+                if (n.get("k") == "call" and n.get("args") and c.get("k") == "name"
+                        and c.get("id") in self.passes and not self._is_pass_call(n)):
+                    understood.add(id(c))  # next(err), the deny form
+        return any(nested or id(n) not in understood for e in header for n, nested in self._refs(e))
 
     def _is_pass_call(self, e) -> bool:
         """next() or next('route'|'router'); next(err) is not a pass-through."""
@@ -416,39 +519,75 @@ class _Scan:
         args = e.get("args") or []
         return not args or (args[0].get("k") == "str" and args[0].get("v") in ("route", "router"))
 
+    def _passes_through(self, s) -> bool:
+        if s.get("k") not in ("expr", "return") or not s.get("e"):
+            return False
+        e = s["e"]
+        while isinstance(e, dict) and e.get("k") == "await":
+            e = e.get("e")
+        return isinstance(e, dict) and self._is_pass_call(e)
+
+    # -- scanning
+
+    def block(self, stmts) -> bool:
+        """Scan reachable statements; True when the block always leaves (return/throw)."""
+        late = after = 0
+        left = passed = escaped = False
+        outer_leak, outer_eleak = self._leak, self._eleak
+        for s in stmts or []:
+            self._leak = self._eleak = False
+            esc = self._escapes(s)
+            if esc:
+                self._late += 1  # denies in the same statement do not count
+                late += 1
+            left = self.stmt(s)
+            if esc or self._eleak:
+                if not esc:
+                    self._late += 1
+                    late += 1
+                self._after += 1
+                after += 1
+                escaped = True
+            elif self._passes_through(s) or self._leak:
+                self._late += 1
+                self._after += 1
+                late += 1
+                after += 1
+                passed = True
+            if left:
+                break  # the rest of the block is dead code
+        self._late -= late
+        self._after -= after
+        self._leak = outer_leak or (passed and not left)
+        self._eleak = outer_eleak or escaped
+        return left
+
     def hit(self, n):
-        if self._muted:
+        if self._catch:
             return
         d = _deny_hit(n, self.nexts)
         if d:
-            self.hits.append((n.get("line", 0), d))
+            (self.muted_hits if self._late else self.hits).append((n.get("line", 0), d))
 
     def expr(self, e, top=False):
         for n in _nodes(e):
             self.hit(n)
-        if top and not self._muted:
+        if top and not self._after:
             while isinstance(e, dict) and e.get("k") == "await":
                 e = e.get("e")
             if isinstance(e, dict) and e.get("k") == "call":
                 self.body_calls.append(e)
 
     def _verified_before_next(self, body) -> bool | None:
-        """None when `body` has no call of next; else whether a verification precedes it."""
-        awaited: set[int] = set()
-        before: list[tuple[dict, bool]] = []
-        for n in _ordered(body):
-            if n.get("k") == "await" and isinstance(n.get("e"), dict):
-                awaited.add(id(n["e"]))
-            if n.get("k") != "call":
-                continue
-            callee = n.get("callee") or {}
-            if callee.get("k") == "name" and callee.get("id") in self.passes:
-                return any(self._is_verification(c, aw) for c, aw in before)
-            before.append((n, id(n) in awaited))
+        """None when `body` never mentions next; else whether an unconditional verification
+        statement precedes the first statement that does."""
+        verified = False
+        for s in body or []:
+            if any(True for _ in self._refs(s)):
+                return verified
+            if self.ctx and _top_verification(*self.ctx, s, 0, ()):
+                verified = True
         return None
-
-    def _is_verification(self, c, awaited: bool) -> bool:
-        return self.ctx is not None and _is_verification(*self.ctx, c, awaited, 0, ())
 
     def stmt(self, s) -> bool:
         k = s.get("k")
@@ -483,12 +622,10 @@ class _Scan:
                 self.block(c.get("body"))
         elif k == "try":
             self.block(s.get("body"))
-            # A catch around `next()` only reports what the rest of the chain threw, unless
-            # a verification ran first (`try { verify(t); next() } catch { 401 }`).
             skip = self._verified_before_next(s.get("body")) is False
-            self._muted += skip
+            self._catch += skip
             self.block(s.get("catch"))
-            self._muted -= skip
+            self._catch -= skip
             self.block(s.get("finally"))
         elif k == "block":
             return self.block(s.get("body"))
@@ -601,6 +738,10 @@ def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
             return _Cls("unknown", f"{where} denies with {what} (line {line}) but is not named like "
                                    f"auth; verify it enforces authentication", files=files)
         return _Cls("protective", f"{where} denies requests ({what}, line {line})", files=files)
+    if scan.muted_hits:
+        line, what = min(scan.muted_hits)
+        return _Cls("unknown", f"{where} only denies after or alongside passing the request on "
+                               f"({what}, line {line})", files=files)
     if weak:
         return _Cls("unknown", f"{where} {weak}", files=files)
     if unknown_call:
