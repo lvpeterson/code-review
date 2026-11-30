@@ -656,3 +656,43 @@ def test_debug_through_run_baseline_checks(tmp_path):
     analyzer = DjangoAnalyzer(tmp_path)
     found = analyzer.run_baseline_checks(analyzer.find_routes())
     assert [f.check_id for f in found if f.check_id == "CONFIG-001"] == ["CONFIG-001"]
+
+
+def test_debug_assigned_inside_a_function_is_still_reported(tmp_path):
+    # the retired detector walked every statement of settings.py; what the model does not follow stays REVIEW
+    source = "def enable():\n    global DEBUG\n    DEBUG = True\n\nenable()\n"
+    f = hits(scan(tmp_path, source, routes=False), "CONFIG-001")
+    assert [(x.severity, x.confidence, x.line) for x in f] == [("low", "REVIEW", 3)]
+
+
+def test_function_assignment_with_a_later_false_stays_review(tmp_path):
+    # the model cannot tell whether the function runs, so DEBUG is unknown and reported as REVIEW
+    source = "def enable():\n    global DEBUG\n    DEBUG = True\n\nDEBUG = False\n"
+    f = hits(scan(tmp_path, source, routes=False), "CONFIG-001")
+    assert [(x.severity, x.confidence) for x in f] == [("low", "REVIEW")]
+
+
+@pytest.mark.parametrize("pattern,expect", [
+    (r"^https?://(.*\.)?example\.com$", None),
+    (r"^(?:https?://)?.*$", ("medium", None)),
+    (r"^(https?|ftp)://.*", ("medium", None)),
+    (r"(?i)^HTTPS?://.*", ("medium", None)),
+    (r"[\s\S]*", ("medium", None)),
+    (r"^https?://(?:[a-z]+\.)*example\.com$", ("low", "REVIEW")),
+    (r"((a)?)*", ("low", "REVIEW")),
+    (r"(?=.).*", ("low", "REVIEW")),
+    (r"^.?.?.?.?.?.?.?x", ("low", "REVIEW")),
+    ("a" * 400, ("low", "REVIEW")),
+    ("[", ("low", "REVIEW")),
+])
+def test_cors_regex_shapes(tmp_path, pattern, expect):
+    f = cors(tmp_path, CORS_ALLOWED_ORIGIN_REGEXES=f"[{pattern!r}]")
+    assert [(x.severity, x.confidence) for x in f] == ([expect] if expect else [])
+
+
+@pytest.mark.parametrize("hasher,flagged", [
+    ("app.hashers.sha1_hasher", True), ("app.hashers.Md5Hasher", True),
+    ("app.hashers.MyHasher", False), ("django.contrib.auth.hashers.ScryptPasswordHasher", False)])
+def test_hasher_names_by_word(tmp_path, hasher, flagged):
+    f = hits(scan(tmp_path, src(PASSWORD_HASHERS=f'["{hasher}"]')), "PY-SESS-002", "PASSWORD_HASHERS")
+    assert bool(f) is flagged

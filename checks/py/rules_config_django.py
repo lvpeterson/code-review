@@ -36,7 +36,9 @@ _XFO = "django.middleware.clickjacking.XFrameOptionsMiddleware"
 _AUTHMW = "django.contrib.auth.middleware.AuthenticationMiddleware"
 
 _BAD_REFERRER = frozenset({"unsafe-url", "no-referrer-when-downgrade", "origin-when-cross-origin"})
-_WEAK_HASHER = re.compile(r"(?:^|(?<=[a-z]))(?:Unsalted|MD5|Md5|SHA1|Sha1)(?![a-z0-9])")
+_WORD = re.compile(r"[A-Z]+[0-9]*(?![a-z])|[A-Z]?[a-z]+[0-9]*|[0-9]+")
+_WEAK_WORDS = frozenset({"md5", "sha1", "unsalted"})
+_KDF_WORDS = ("pbkdf", "bcrypt", "argon", "scrypt")
 _CORS_ALL = ("CORS_ALLOW_ALL_ORIGINS", "CORS_ORIGIN_ALLOW_ALL")
 _CORS_REGEX = ("CORS_ALLOWED_ORIGIN_REGEXES", "CORS_ORIGIN_REGEX_WHITELIST")
 _CORS_CREDS = "CORS_ALLOW_CREDENTIALS"
@@ -249,13 +251,22 @@ def _allowed_hosts(rep: _Report, view) -> None:
                 "ALLOWED_HOSTS could not be read completely and may contain '*'.", v)
 
 
+def _weak_hasher(path: str) -> bool:
+    """The class name has a word MD5, SHA1 or Unsalted and is not a key-derivation hasher
+    (PBKDF2SHA1 and BCryptSHA256 stretch the hash)."""
+    words = [w.lower() for w in _WORD.findall(path.rsplit(".", 1)[-1])]
+    if any(w.startswith(_KDF_WORDS) for w in words):
+        return False
+    return any(w in _WEAK_WORDS for w in words)
+
+
 def _hashers(rep: _Report, view) -> None:
     v = view.get("PASSWORD_HASHERS")
     title = "PASSWORD_HASHERS stores passwords with a weak hash"
     if v.state == "const":
         items = _seq(v.value)
         first = items[0] if items else None
-        if isinstance(first, str) and _WEAK_HASHER.search(first.rsplit(".", 1)[-1]):
+        if isinstance(first, str) and _weak_hasher(first):
             rep.add(view, "PY-SESS-002", "PASSWORD_HASHERS", "high", False, title,
                     f"The first hasher, {first}, is used for every new password hash and is fast or unsalted.", v)
     elif v.state == "unknown":
@@ -382,12 +393,11 @@ def _simple(tree, stats: dict, in_repeat: bool) -> bool:
     for op, av in tree:
         name = str(op)
         if name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+            lo, hi, sub = av
             if in_repeat:
                 return False
-            lo, hi, sub = av
-            if hi > 1:
-                stats["repeats"] += 1
-            if not _simple(sub, stats, True):
+            stats["repeats"] += 1
+            if not _simple(sub, stats, hi > 1):
                 return False
         elif name == "SUBPATTERN":
             if not _simple(av[-1], stats, in_repeat):
@@ -573,6 +583,29 @@ def _configures_logging(project: PyProject) -> bool:
     return hit
 
 
+def _legacy_debug(rep: _Report, project: PyProject, views: list) -> None:
+    """The first Django debug check read every `settings.py` for a literal `DEBUG = True`, wherever
+    it sat (inside a function, a loop). The model follows assignments at module level and what
+    they run, so an assignment it did not follow is still a REVIEW here, unless the view that owns
+    the file has any reading of DEBUG, which is the model's verdict."""
+    seen = {key[6:8] for key in rep.items if key[0] == "CONFIG-001"}
+    for m in project.iter_modules():
+        if m.pf.path.name != "settings.py":
+            continue
+        file = m.pf.rel.replace("\\", "/")
+        for node in ast.walk(m.pf.tree):
+            if (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "DEBUG" for t in node.targets)
+                    and isinstance(node.value, ast.Constant) and node.value.value is True
+                    and (file, node.lineno) not in seen):
+                owner = next((v for v in views if v.file.replace("\\", "/") == file), None)
+                if owner is None or owner.get("DEBUG").state != "absent":
+                    continue
+                rep.add(owner, "CONFIG-001", "DEBUG", "medium", True, "DEBUG is enabled",
+                        "DEBUG = True is assigned here, in code the configuration reader did not follow "
+                        "(not at module level), so whether it applies could not be confirmed",
+                        cm.Value("unknown", None, file, node.lineno, None, owner.module))
+
+
 # -- the rule ----------------------------------------------------------------------------------------------------------
 
 
@@ -580,7 +613,8 @@ def django_config(project: PyProject, routes: list, framework: str) -> list:
     if framework != "django":
         return []
     rep = _Report(any_api(routes))
-    for view in cm.django_settings(project):
+    views = cm.django_settings(project)
+    for view in views:
         _debug(rep, view)
         _allowed_hosts(rep, view)
         _proxy_header(rep, view)
@@ -593,4 +627,5 @@ def django_config(project: PyProject, routes: list, framework: str) -> list:
         for rid, name, severity, title, text, bad, none_bad, missing_bad in _SCALARS:
             _scalar_rule(rep, view, rid, name, severity, title, text, bad,
                          none_bad=none_bad, missing_bad=missing_bad)
+    _legacy_debug(rep, project, views)
     return rep.findings()
