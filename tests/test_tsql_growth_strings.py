@@ -48,6 +48,26 @@ _S5_SHAPES = {
         "  DECLARE @sub NVARCHAR(20) = N'TSQL';\n" + "  SELECT 1 FROM t WHERE c = @sub;\n" * n
         + "  EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @subsystem = @sub, @command = N'x';\n" * n), ["TSQL-CMD-002"]),
     "parenthesis depth": (16000, lambda n: "  EXEC(" + "(\n" * n + "N'DROP TABLE t'" + ")\n" * n + ");\n", ["TSQL-PRIV-002"]),
+    # -- fix round 2: one masked run text per chain. Each shape is built so that a version that
+    # rebuilds a run text (its masks, its position map or its keyword list) for each hit or each
+    # trigger is not linear: the number of rejected triggers in one run text, or of literals in one
+    # group, grows with n up to the engine's cap (200 rejected triggers) and the chain limit.
+    "many chains": (500, lambda n: ("  EXEC(N'SELECT 1 -- it''s' + CHAR(10) + N'DROP TABLE t' + @p);\n"
+                                    "  EXEC(N'-- a''b' + CHAR(10) + N'CREATE PROC p AS ' + @p);\n") * n,
+                    ["TSQL-PRIV-002", "TSQL-INT-004"]),
+    "many operands": (50, lambda n: ("  EXEC(CONCAT(N'-- it''s', CHAR(10), N'DR', N'OP TABLE t'" + ", N'x'" * (n * 2) + ", @p));\n") * 150,
+                      ["TSQL-PRIV-002"]),
+    "one long run text": (50, lambda n: ("  EXEC(N'-- c''d' + CHAR(10)" + " + N'DROP TABLE t;'" * n + " + @p);\n") * 150,
+                          ["TSQL-PRIV-002"]),
+    "many triggers in one run text": (50, lambda n: ("  EXEC(N'" + "DROPPED " * n + "' + @p);\n") * 150, ["TSQL-PRIV-002"]),
+    "many triggers in one run text (GRANT)": (50, lambda n: ("  EXEC(N'" + "GRANTED " * n + "' + @p);\n") * 150, ["TSQL-PRIV-001"]),
+    "many triggers in one run text (xp_cmdshell)": (50, lambda n: ("  EXEC(N'" + "xp_cmdshellx " * n + "' + @p);\n") * 150,
+                                                    ["TSQL-CMD-001"]),
+    "many separate literals": (500, lambda n: ("  DECLARE @r NVARCHAR(MAX) = N'x';\n  EXEC(@r);\n" + "  SELECT N'DROPPED x';\n" * n),
+                               ["TSQL-PRIV-002"]),
+    "many literals of one group": (50, lambda n: ("  DECLARE @r NVARCHAR(MAX) = N'x';\n  EXEC(@r);\n"
+                                                  + ("  SELECT " + ", ".join(["N'DROPPED x'"] * n) + ";\n") * 150),
+                                   ["TSQL-PRIV-002"]),
 }
 
 
