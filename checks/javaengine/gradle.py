@@ -627,6 +627,31 @@ _DECL = frozenset({"def", "val", "var", "final", "fun", "class", "const", "latei
 _TASK_ORDER = frozenset({"dependsOn", "mustRunAfter", "shouldRunAfter", "finalizedBy"})
 _TASK_ROWS = {**{n: "task ordering" for n in _TASK_ORDER}, "evaluationDependsOn": "evaluationDependsOn"}
 _ASSIGN = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="})
+# Heads whose `exclude` is a file filter (a task's or a source set's file spec), not a dependency exclusion.
+_FILE_SPEC_HEADS = frozenset({
+    "jar", "bootJar", "war", "bootWar", "shadowJar", "test", "integrationTest", "processResources",
+    "processTestResources", "copy", "sync", "zip", "tar", "javadoc", "sourceSets", "fileTree", "jacoco",
+    "jacocoTestReport", "jacocoTestCoverageVerification", "checkstyle", "spotless", "pmd", "ktlint",
+    # nested in them
+    "main", "java", "kotlin", "groovy", "resources", "from", "into", "format", "target", "classDirectories"})
+_FILE_SPEC_TYPES = r"(?:Jar|War|Copy|Sync|Zip|Tar|Test|Javadoc|ProcessResources|BootJar|BootWar|ShadowJar|Checkstyle|Pmd)"
+_FILE_SPEC_TYPED = re.compile(
+    r"^(?:project\.)?tasks\.(?:withType|named|register|create|getByName)\b.*?(?:\b" + _FILE_SPEC_TYPES
+    + r"\b|[\"'](?:jar|bootJar|war|bootWar|shadowJar|test|integrationTest|processResources|processTestResources|copy|sync"
+    r"|zip|tar|javadoc)[\"'])|^task\w*\(.*?\btype\s*[:=]\s*" + _FILE_SPEC_TYPES + r"\b")
+_DEP_HEADS = ("dependencies", "configurations", "resolutionStrategy")
+
+
+def _file_spec_head(h: str) -> bool:
+    base = h.split("(")[0].split("<")[0].split("{")[0].strip()
+    last = base.split(".")[-1]
+    return last in _FILE_SPEC_HEADS or bool(_FILE_SPEC_TYPED.match(h))
+
+
+def _dep_head(h: str) -> bool:
+    return h.split("(")[0].split(".")[0].split("<")[0].strip() in _DEP_HEADS
+
+
 _FACT_NAMES = frozenset({"exclude", "transitive", "isTransitive", "setTransitive", "substitute", "useTarget"})
 _TRANSITIVE_NAMES = frozenset({"transitive", "isTransitive", "setTransitive"})
 # configurations whose exclusions reach the runtime classpath; test-only and compile-only ones never do
@@ -1180,6 +1205,8 @@ class _Analyzer:
             self._aliases(T)
         if not ctx.excluded:
             self._facts(st, ctx)
+        elif ctx.excluded == "modules":
+            self._module_replacement(st, ctx)
         if ctx.excluded:
             self.leftover(st, 0, len(T), ctx)
             return
@@ -1576,6 +1603,16 @@ class _Analyzer:
         ok = True
         positional = 0
         for a, b in items:
+            if b - a >= 4 and T[a].kind == "id" and T[a].name == "dependency" and _is_open(T[a + 1], "(") \
+                    and _match(T, a + 1) == b - 1:
+                inner = _plain_str(T, a + 2, b - 1)         # shadow's `exclude(dependency('g:a:1'))`
+                parts = inner.value.split(":") if inner is not None else []
+                if len(parts) >= 2 and parts[0].strip() and parts[1].strip():
+                    got["group"] = None if parts[0] == "*" else parts[0]
+                    got["module"] = None if parts[1] == "*" else parts[1]
+                else:
+                    ok = False
+                continue
             pair = _as_pair(T, a, b)
             if pair:
                 key, _, va, vb = pair
@@ -1597,14 +1634,28 @@ class _Analyzer:
             ok = False
         return got.get("group"), got.get("module"), ok
 
-    def _file_pattern(self, T: list, lo: int, hi: int) -> bool:
-        """`exclude '**/*.xml'`: only plain strings, one of them a path or glob (a task's file exclude)."""
-        items = _split_commas(T, lo, hi)
-        if not items:
+    def _is_file_filter(self, T: list, i: int, rng: tuple[int, int], ctx: _Ctx) -> bool:
+        """An `exclude` call is a file filter only when its arguments are not a map and the code around it says so:
+        the innermost enclosing head is a known file-spec head, and no head is `dependencies`, `configurations`
+        or `resolutionStrategy`. The text of the pattern decides nothing."""
+        lo, hi = rng
+        if hi <= lo:
             return False
-        toks = [_plain_str(T, a, b) for a, b in items if _as_pair(T, a, b) is None]
-        return len(toks) == len(items) and all(t is not None for t in toks) \
-            and any(("/" in t.value or "*" in t.value) for t in toks)
+        if ctx.mode == "deps" or ctx.edge is not None or any(_dep_head(h) for h in ctx.heads):
+            return False
+        for k in range(lo, hi):
+            t = T[k]
+            if (t.kind == "op" and t.text in (":", "=")) or (t.kind == "id" and t.name in ("mapOf", "group", "module")):
+                return False
+            if t.kind == "open" and t.text == "[" and any(x.kind == "op" and x.text == ":" for x in T[k:hi]):
+                return False
+        prefix = self._prefix(T, i)
+        if prefix is None or (prefix and prefix[:1] == ["configurations"]):
+            return False
+        heads = [h for h in ctx.heads if h != "?control"]
+        if prefix:
+            return prefix[-1] in _FILE_SPEC_HEADS
+        return bool(heads) and _file_spec_head(heads[-1])
 
     def _conditional(self, ctx: _Ctx) -> bool:
         return "?control" in ctx.heads or (ctx.nested and ctx.edge is None)
@@ -1655,17 +1706,20 @@ class _Analyzer:
             self._fact_seen.add(t.pos)
             name = t.name
             if name == "exclude":
+                nxt = T[i + 1] if i + 1 < len(T) else None
+                if nxt is not None and nxt.kind == "op" and nxt.text == ":":
+                    # a map key (`fileTree(dir: d, exclude: [...])`): a file filter unless it is read as a dependency's
+                    if ctx.mode != "deps" and not any(_dep_head(h) for h in ctx.heads):
+                        continue
+                    self._record(ctx, T, i, None, None, False)
+                    continue
                 rng = self._arg_range(T, i)
                 if rng is None:
                     self._record(ctx, T, i, None, None, False)
                     continue
                 g, m, ok = self._exclude_args(T, *rng)
-                prefix = self._prefix(T, i)
-                bare = prefix is not None and (not prefix or prefix in (["it"], ["delegate"], ["this"]))
-                if self._file_pattern(T, *rng) and not (bare and ctx.edge is not None) \
-                        and not (prefix is not None and prefix[:1] == ["configurations"]) \
-                        and self._cfg_from_heads(ctx.heads)[1] is None:
-                    continue            # a task's file exclude (`jar { exclude '**/*.xml' }`)
+                if self._is_file_filter(T, i, rng, ctx):
+                    continue
                 self._record(ctx, T, i, g, m, ok)
             elif name in _TRANSITIVE_NAMES:
                 value = self._transitive_value(T, i)
@@ -1688,6 +1742,20 @@ class _Analyzer:
                 elif t.kind == "id" and t.name in _FACT_NAMES and t.pos not in self._fact_seen:
                     self._fact_seen.add(t.pos)
                     self._emit_global(ctx, t.pos, None, None, False, None)
+
+    def _module_replacement(self, st: Stmt, ctx: _Ctx) -> None:
+        """`modules { module('g:a') { replacedBy('x:y') } }`: g:a is replaced, so it may be gone (uncertain)."""
+        T = st.toks
+        if len(T) < 2 or T[0].kind != "id" or T[0].name != "module" or T[-1].kind != "block":
+            return
+        if not any(any(x.kind == "id" and x.name == "replacedBy" for x in b.toks) for b in st.blocks[T[-1].index].stmts):
+            return
+        g = m = None
+        if len(T) == 5 and _is_open(T[1], "(") and T[2].kind == "str" and not T[2].interp and T[3].text == ")":
+            parts = T[2].value.split(":")
+            if len(parts) >= 2 and _PLAIN.fullmatch(parts[0]) and _PLAIN.fullmatch(parts[1]):
+                g, m = parts[0], parts[1]
+        self._emit_global(ctx, T[0].pos, g, m, False, ctx.heads if ctx.placed else None)
 
     def _transitive_value(self, T: list, i: int) -> str | None:
         """"false", "true" or "?" for `transitive = v`, `transitive v`, `isTransitive = v`, `setTransitive(v)`;

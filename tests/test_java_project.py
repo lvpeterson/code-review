@@ -2876,3 +2876,110 @@ def test_an_exclude_in_interpolated_code_is_an_uncertain_global_exclusion(tmp_pa
 def test_project_references_in_interpolated_code_stay_accounted_for(tmp_path):
     app = _edge_of(tmp_path, 'def s = "${project(\':lib\').name} ${exclude(group: \'g\')}"')
     assert app.global_exclusions and app.unresolved_project_deps == [] and app.uncertain_project_deps == ["lib"]
+
+
+# -- M2: modules { module(...) { replacedBy(...) } } --------------------------------------------------------------------------
+
+def test_a_module_replacement_is_an_uncertain_global_exclusion(tmp_path):
+    app = _edge_of(tmp_path, "dependencies { modules { module('g:a') { replacedBy('x:y') } } }")
+    assert [(e.group, e.artifact, e.certain) for e in app.global_exclusions] == [("g", "a", False)]
+    k = _edge_of(tmp_path / "k", 'dependencies { modules { module("g:a") { replacedBy("x:y", "because") } } }', "build.gradle.kts")
+    assert [(e.group, e.artifact, e.certain) for e in k.global_exclusions] == [("g", "a", False)]
+    odd = _edge_of(tmp_path / "odd", "dependencies { modules { module(name) { replacedBy('x:y') } } }")
+    assert [(e.group, e.artifact, e.certain) for e in odd.global_exclusions] == [(None, None, False)]
+
+
+def test_near_misses_of_module_replacement(tmp_path):
+    for k, b in enumerate(["dependencies { modules { module('g:a') { } } }",
+                           "dependencies { constraints { implementation('g:a') { because 'x' } } }",
+                           "dependencies { components { withModule('g:a') { } } }"]):
+        assert _edge_of(tmp_path / str(k), b).global_exclusions == [], b
+    other = _edge_of(tmp_path / "x", "dependencies { foo { module('g:a') { replacedBy('x:y') } } }")
+    assert other.global_exclusions == [] or all(not e.certain for e in other.global_exclusions)
+
+
+# -- M1: file filters are not dependency exclusions -----------------------------------------------------------------------------
+
+_SPRING_BUILD = """plugins { id 'org.springframework.boot' version '3.2.0'\n id 'java'\n id 'jacoco' }
+jar { exclude 'application-local.yml' }
+bootJar { exclude 'BOOT-INF/lib/dev.jar'
+  exclude '*.tmp' }
+test { exclude '**/Slow*'
+  useJUnitPlatform() }
+processResources { exclude 'secrets.properties' }
+tasks.named('jar') { exclude 'a.txt' }
+tasks.withType(Jar) { exclude 'b.txt' }
+task bundle(type: Copy) { exclude 'c.txt' }
+sourceSets { main { java { exclude '**/Gen*.java' } } }
+jacocoTestReport { afterEvaluate { classDirectories.setFrom(files(classDirectories.files.collect {
+  fileTree(dir: it, exclude: ['**/config/**', 'com/example/App.class']) })) } }
+javadoc { exclude 'internal' }
+dependencies { implementation 'org.springframework.boot:spring-boot-starter-web'
+  implementation 'org.springframework.boot:spring-boot-starter-security' }
+"""
+_SPRING_KTS = """plugins { id("org.springframework.boot") version "3.2.0"\n java\n jacoco }
+tasks.jar { exclude("application-local.yml") }
+tasks.bootJar { exclude("BOOT-INF/lib/dev.jar") }
+tasks.test { exclude("**/Slow*") }
+tasks.processResources { exclude("secrets.properties") }
+tasks.withType<Jar> { exclude("b.txt") }
+tasks.named<Jar>("jar") { exclude("a.txt") }
+tasks.jacocoTestReport { classDirectories.setFrom(files(classDirectories.files.map { fileTree(it) { exclude("**/config/**") } })) }
+dependencies { implementation("org.springframework.boot:spring-boot-starter-security") }
+"""
+
+
+def test_an_ordinary_spring_boot_build_has_no_global_exclusions(tmp_path):
+    app = _edge_of(tmp_path, _SPRING_BUILD)
+    assert app.global_exclusions == [] and app.build_unreadable is None
+    assert _XA in _arts(app.dependencies)
+    kts = _edge_of(tmp_path / "k", _SPRING_KTS, "build.gradle.kts")
+    assert kts.global_exclusions == [] and _XA in _arts(kts.dependencies)
+
+
+_FILTER_RECORDED = {
+    "map-args": "jar { exclude group: 'g', module: 'm' }",
+    "kotlin-map-args": "jar { exclude(group = \"g\", module = \"m\") }",
+    "unknown-head": "foo { exclude 'a.txt' }",
+    "top-level": "exclude 'a.txt'",
+    "dependencies-head": "dependencies { exclude 'a.txt' }",
+    "configurations-head": "configurations.all { jar { exclude 'a.txt' } }",
+    "resolution-head": "configurations.all { resolutionStrategy { exclude 'a.txt' } }",
+    "in-a-dependencies-inside-jar": "jar { dependencies { exclude 'a.txt' } }",
+    "map-literal": "jar { exclude([group: 'g']) }",
+    "mapOf": "jar { exclude(mapOf(\"group\" to \"g\")) }",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_FILTER_RECORDED))
+def test_an_exclude_that_is_not_clearly_a_file_filter_is_recorded(tmp_path, name):
+    app = _edge_of(tmp_path, _FILTER_RECORDED[name], "build.gradle.kts" if name.startswith("kotlin") or name == "mapOf" else "build.gradle")
+    assert app.global_exclusions and all(not e.certain for e in app.global_exclusions), name
+
+
+def test_a_slash_or_star_no_longer_decides(tmp_path):
+    for k, b in enumerate(["foo { exclude '**/*.xml' }", "exclude 'META-INF/*.SF'"]):
+        assert _edge_of(tmp_path / str(k), b).global_exclusions, b
+
+
+def test_a_map_key_named_exclude_is_ignored_outside_dependencies_and_configurations(tmp_path):
+    app = _edge_of(tmp_path, "def t = fileTree(dir: d, exclude: ['**/x/**'])\nfoo(exclude: x)")
+    assert app.global_exclusions == []
+    inside = _edge_of(tmp_path / "in", "configurations.all { foo(exclude: x) }")
+    assert inside.global_exclusions and all(not e.certain for e in inside.global_exclusions)
+    deps = _edge_of(tmp_path / "dep", "dependencies { foo(exclude: x) }")
+    assert deps.global_exclusions
+
+
+def test_shadow_exclude_of_a_dependency_is_recorded_with_its_coordinate(tmp_path):
+    app = _edge_of(tmp_path, "shadowJar { dependencies { exclude(dependency('g:a:1')) } }")
+    assert [(e.group, e.artifact, e.certain) for e in app.global_exclusions] == [("g", "a", False)]
+    k = _edge_of(tmp_path / "k", 'tasks.shadowJar { dependencies { exclude(dependency("g:a")) } }', "build.gradle.kts")
+    assert [(e.group, e.artifact, e.certain) for e in k.global_exclusions] == [("g", "a", False)]
+
+
+def test_a_positional_kotlin_exclude_in_an_alias_dependency_body_is_recorded(tmp_path):
+    app = _edge_of(tmp_path, 'dependencies { implementation(libs.sec) { exclude("g", "*") } }', "build.gradle.kts")
+    assert [(e.group, e.artifact, e.certain) for e in app.global_exclusions] == [("g", None, False)]
+    keyed = _edge_of(tmp_path / "keyed", 'dependencies { implementation("k:art:1") { exclude("g", "*") } }', "build.gradle.kts")
+    assert keyed.edge_exclusions == {"k:art": [_x("g", None)]}
