@@ -148,9 +148,9 @@ from sql_growth import assert_growth
 
 
 def _timed_scan(tmp_path, text):
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     found = ids(tmp_path, text)
-    return time.perf_counter() - t0, found
+    return time.process_time() - t0, found
 
 
 def _consume_001_text(n):

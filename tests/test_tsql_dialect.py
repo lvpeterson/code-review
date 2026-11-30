@@ -247,7 +247,7 @@ def test_masking_keeps_lengths_and_spans_partition_the_text():
 def test_growth_masker():
     for unit in ("/*", "[", '"', "'", "[\n"):
         assert_growth(lambda n, u=unit: u * n,
-                      lambda t: mask_tsql(t.split("\n"), True), small=4000, big=16000)
+                      lambda t: mask_tsql(t.split("\n"), True), small=50000, big=200000, slack=0.1)
 
 
 def _naive_tokens(fm):
@@ -319,20 +319,20 @@ _LONG_LINE_UNITS = ("/*", "'", "[", '"', "[a ", "[]]", '"""')
 def test_growth_masker_one_long_line():
     for unit in _LONG_LINE_UNITS:
         assert_growth(lambda n, u=unit: u * n, lambda t: mask_tsql([t], True),
-                      small=50000, big=200000)
+                      small=50000, big=200000, slack=0.1)
 
 
 def test_growth_splitter_one_long_line():
     for unit in _LONG_LINE_UNITS:
         assert_growth(lambda n, u=unit: u * n, tsql_statement_spans,
-                      small=50000, big=200000)
+                      small=50000, big=200000, slack=0.1)
 
 
 def test_growth_splitter():
     for unit in ("SELECT 1\n", "(", "CASE ", "GRANT ", "WITH a AS (", "[", "'", "\"", "[\n",
                  "GO  \n", "a", "1", "BEGIN ", "UPDATE "):
-        assert_growth(lambda n, u=unit: u * n, tsql_statement_spans, small=4000, big=16000)
-    assert_growth(lambda n: "GO" + " " * n + "x", tsql_statement_spans, small=4000, big=16000)
+        assert_growth(lambda n, u=unit: u * n, tsql_statement_spans, small=16000, big=64000, slack=0.1)
+    assert_growth(lambda n: "GO" + " " * n + "x", tsql_statement_spans, small=50000, big=200000, slack=0.1)
 
 
 # -- Units, batches and CATCH blocks ----------------------------------------------
@@ -773,7 +773,7 @@ def test_growth_unit_bounds():
     for unit in ("CREATE PROC p AS\nBEGIN\n", "CREATE PROC p AS BEGIN SELECT 1 END\n", "BEGIN CATCH\n",
                  "CREATE FUNCTION f() RETURNS INT AS\nBEGIN\n", "BEGIN\nEND\nEND\n", "CASE\n",
                  "CREATE PROC p AS\nSELECT 1\n", "SELECT 1 CREATE PROC p AS BEGIN END\n"):
-        assert_growth(lambda n, u=unit: u * n, _all_bounds, small=4000, big=16000, slack=0.1)
+        assert_growth(lambda n, u=unit: u * n, _all_bounds, small=8000, big=32000, slack=0.1)
 
 
 def test_growth_catch_spans_and_handler_block():
@@ -783,12 +783,12 @@ def test_growth_catch_spans_and_handler_block():
         catch_spans(view)
         for i in range(len(lines)):
             tsql_handler_block(lines, lines, i)
-    assert_growth(lambda n: "BEGIN CATCH\n  PRINT 1\nEND CATCH\n" * n, run, small=2000, big=8000, slack=0.1)
+    assert_growth(lambda n: "BEGIN CATCH\n  PRINT 1\nEND CATCH\n" * n, run, small=4000, big=16000, slack=0.1)
 
     def spans(text):
         lines = fm_lines(text)
         catch_spans(SimpleNamespace(fully_masked=lines, joined_fm=""))
-    assert_growth(lambda n: "BEGIN CATCH\n" * n, spans, small=4000, big=16000, slack=0.1)
+    assert_growth(lambda n: "BEGIN CATCH\n" * n, spans, small=16000, big=64000, slack=0.1)
 
 
 def _temp_rule(scope="unit"):
@@ -821,7 +821,7 @@ _ENGINE_SHAPES = {
 @pytest.mark.parametrize("shape", sorted(_ENGINE_SHAPES))
 def test_growth_scan_files_with_block_suppress(shape, scope):
     assert_growth(_ENGINE_SHAPES[shape], lambda t: _scan_text(t, scope),
-                  small=2000, big=8000, slack=0.1)
+                  small=3000, big=12000, slack=0.1)
 
 
 def test_not_ok_handler_hit_is_kept_as_review_even_if_the_pattern_would_match():
@@ -870,3 +870,12 @@ def test_two_modules_sharing_a_line_are_both_not_ok():
 def test_loose_code_before_the_first_header_keeps_its_own_piece():
     bs = bounds_of("PRINT 1\nSET @s = 2\nCREATE PROC p AS SELECT 1\nGO")
     assert bs[:2] == [(0, 1, True)] * 2 and bs[2] == (2, 2, True)
+
+
+def test_plain_begin_after_the_final_end_that_never_closes_is_not_ok():
+    bs = bounds_of("CREATE PROC p AS\nBEGIN\n SELECT 1\nEND\nBEGIN\n SELECT 2\nGO")
+    assert bs[:6] == [(0, 5, False)] * 6
+    bs = bounds_of("CREATE PROC p AS\nBEGIN\n SELECT 1\nEND\nBEGIN\n SELECT 2\nEND\nGO")
+    assert bs[:7] == [(0, 6, True)] * 7
+    bs = bounds_of("CREATE PROC p AS\nBEGIN\n SELECT 1\nEND\nSELECT CASE WHEN 1 = 1 THEN 2\nGO")
+    assert bs[:5] == [(0, 4, False)] * 5

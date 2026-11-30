@@ -390,8 +390,8 @@ _NOT_HEADER_PREV = frozenset(("GRANT", "DENY", "REVOKE", ","))
 
 class _Table:
     """Everything the lookups need for one file (see _build)."""
-    __slots__ = ("lines", "count", "n", "line_starts", "firsts", "lasts", "oks",
-                 "catches", "catch_starts", "go_starts", "text_lines", "text")
+    __slots__ = ("lines", "count", "line_starts", "firsts", "lasts", "oks",
+                 "catches", "catch_starts", "text_lines", "text")
 
 
 def _plain(toks: list, i: int, nt: int) -> bool:
@@ -437,8 +437,10 @@ def _build(lines: list[str]) -> _Table:
 
     def finish(limit: int) -> None:
         # A unit always runs to its limit (SQL Server makes everything up to GO part of the
-        # module); opening with BEGIN only decides ok.
-        units.append((u_start, limit, not (u_mode == 1 and (u_close < 0 or u_bad))))
+        # module); opening with BEGIN only decides ok: the body must close, and a BEGIN or
+        # CASE opened after its final END and never closed (u_depth > 0) is not ok either.
+        units.append((u_start, limit,
+                      not (u_mode == 1 and (u_close < 0 or u_bad or u_depth > 0))))
 
     def flush(batch_end: int) -> None:
         for c in stack:
@@ -598,14 +600,12 @@ def _build(lines: list[str]) -> _Table:
     t = _Table()
     t.lines = lines
     t.count = count
-    t.n = n
     t.line_starts = line_starts
     t.firsts = firsts
     t.lasts = lasts
     t.oks = oks
     t.catches = [(a, b, ok) for a, b, ok in catches]
     t.catch_starts = [c[0] for c in t.catches]
-    t.go_starts = go_starts
     t.text_lines = None
     t.text = ""
     return t

@@ -77,7 +77,7 @@ def test_block_checked_rule_grows_linearly(tmp_path):
 
 def test_handler_checked_rule_grows_linearly(tmp_path):
     assert_growth(lambda n: unit("  NULL;\nEXCEPTION\n" + "  WHEN OTHERS THEN NULL;\n" * n),
-                  scan_only("PLSQL-EXC-002"))
+                  scan_only("PLSQL-EXC-002"), small=8000, big=32000, slack=0.1)
 
 
 def test_in_string_is_right_far_into_a_statement(tmp_path):
@@ -363,7 +363,7 @@ def test_many_unplaced_candidates_grow_linearly(monkeypatch):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as d:
             return scan(Path(d), text, [rule])
-    assert_growth(lambda n: "X; FOO;\n" * n, run)
+    assert_growth(lambda n: "X; FOO;\n" * n, run, small=16000, big=64000, slack=0.1)
 
 
 def test_rejected_candidate_marks_on_other_lines_are_undone(tmp_path, monkeypatch):
