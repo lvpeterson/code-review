@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "producer": "frontend_ts",
   "go_version": null,
   "modules": [],
@@ -23,5 +23,9 @@
      "seq": null, "conditional": true, "file": "routes.go", "line": 3}
   ],
   "root_wrappers": [],
-  "notes": ["router r1 incomplete"]
+  "notes": ["router r1 incomplete"],
+  "flows": [],
+  "structs": [],
+  "responses": [],
+  "limited_functions": []
 }

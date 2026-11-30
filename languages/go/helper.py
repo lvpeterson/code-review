@@ -20,7 +20,7 @@ from typing import Mapping
 from checks.dnl.helper import PreflightError
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 HELPER_ENV = "CODE_REVIEW_GO_IR"
 MIN_GO = (1, 26)
 TABLES_PATH = Path(__file__).resolve().parent / "data" / "go_tables.json"

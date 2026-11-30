@@ -1,7 +1,7 @@
 # Go: net_http, gin, echo, chi, gorilla_mux, fiber, grpc
 
 Go analysis runs on a fact model: routers, routes, middleware uses, root
-wrappers and functions (schema v1, `data/facts.schema.json`). One framework
+wrappers and functions (schema v2, `data/facts.schema.json`). One framework
 analyzer per framework is registered (`analyzers.py`); each reports its
 framework's routes and GO-AUTHZ findings from that shared model.
 

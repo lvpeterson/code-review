@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -102,11 +103,17 @@ func runFacts(args []string) int {
 		RootWrappers:      orEmpty(rs.Wrappers),
 		Notes:             orEmpty(notes),
 	}
-	if err := json.NewEncoder(os.Stdout).Encode(doc); err != nil {
+	if err := writeDocument(os.Stdout, doc); err != nil {
 		fmt.Fprintf(os.Stderr, "go-ir: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// writeDocument encodes the fact document with every array present, never null.
+func writeDocument(w io.Writer, doc facts.Document) error {
+	doc.Normalize()
+	return json.NewEncoder(w).Encode(doc)
 }
 
 func orEmpty[T any](s []T) []T {

@@ -1,10 +1,10 @@
-// Package facts declares the fact schema (v1) shared with the Python side.
+// Package facts declares the fact schema (v2) shared with the Python side.
 // The json tags are the schema; unknown is always an explicit null, never an
 // absent field.
 package facts
 
 // SchemaVersion is the fact schema version this helper emits.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 // Probe is the one-line document printed by `go-ir probe`.
 type Probe struct {
@@ -15,18 +15,64 @@ type Probe struct {
 
 // Document is the top-level fact document.
 type Document struct {
-	SchemaVersion     int             `json:"schema_version"`
-	Producer          string          `json:"producer"`
-	GoVersion         *string         `json:"go_version"`
-	Modules           []Module        `json:"modules"`
-	UnresolvedModules []string        `json:"unresolved_modules"`
-	Diagnostics       []string        `json:"diagnostics"`
-	Functions         []Function      `json:"functions"`
-	Routers           []Router        `json:"routers"`
-	Routes            []Route         `json:"routes"`
-	MiddlewareUses    []MiddlewareUse `json:"middleware_uses"`
-	RootWrappers      []RootWrapper   `json:"root_wrappers"`
-	Notes             []string        `json:"notes"`
+	SchemaVersion     int               `json:"schema_version"`
+	Producer          string            `json:"producer"`
+	GoVersion         *string           `json:"go_version"`
+	Modules           []Module          `json:"modules"`
+	UnresolvedModules []string          `json:"unresolved_modules"`
+	Diagnostics       []string          `json:"diagnostics"`
+	Functions         []Function        `json:"functions"`
+	Routers           []Router          `json:"routers"`
+	Routes            []Route           `json:"routes"`
+	MiddlewareUses    []MiddlewareUse   `json:"middleware_uses"`
+	RootWrappers      []RootWrapper     `json:"root_wrappers"`
+	Notes             []string          `json:"notes"`
+	Flows             []Flow            `json:"flows"`
+	Structs           []Struct          `json:"structs"`
+	Responses         []Response        `json:"responses"`
+	LimitedFunctions  []LimitedFunction `json:"limited_functions"`
+}
+
+// Normalize replaces every nil slice in the document, nested ones included,
+// with an empty one, so that the JSON never holds a null where the schema
+// requires an array.
+func (d *Document) Normalize() {
+	d.Modules = orEmpty(d.Modules)
+	d.UnresolvedModules = orEmpty(d.UnresolvedModules)
+	d.Diagnostics = orEmpty(d.Diagnostics)
+	d.Functions = orEmpty(d.Functions)
+	d.Routers = orEmpty(d.Routers)
+	for i := range d.Routers {
+		d.Routers[i].Middleware = orEmpty(d.Routers[i].Middleware)
+	}
+	d.Routes = orEmpty(d.Routes)
+	for i := range d.Routes {
+		d.Routes[i].Middleware = orEmpty(d.Routes[i].Middleware)
+		d.Routes[i].ExtraParams = orEmpty(d.Routes[i].ExtraParams)
+	}
+	d.MiddlewareUses = orEmpty(d.MiddlewareUses)
+	d.RootWrappers = orEmpty(d.RootWrappers)
+	for i := range d.RootWrappers {
+		d.RootWrappers[i].Middleware = orEmpty(d.RootWrappers[i].Middleware)
+	}
+	d.Notes = orEmpty(d.Notes)
+	d.Flows = orEmpty(d.Flows)
+	for i := range d.Flows {
+		d.Flows[i].Hops = orEmpty(d.Flows[i].Hops)
+	}
+	d.Structs = orEmpty(d.Structs)
+	for i := range d.Structs {
+		d.Structs[i].Fields = orEmpty(d.Structs[i].Fields)
+	}
+	d.Responses = orEmpty(d.Responses)
+	d.LimitedFunctions = orEmpty(d.LimitedFunctions)
+}
+
+func orEmpty[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
 }
 
 // Module describes one Go module found under the scan root.
@@ -117,4 +163,87 @@ type RootWrapper struct {
 	Conditional bool            `json:"conditional"`
 	File        string          `json:"file"`
 	Line        int             `json:"line"`
+}
+
+// Hop is one step of a flow between its source and its sink.
+type Hop struct {
+	File string `json:"file"`
+	Line int    `json:"line"`
+	Note string `json:"note"`
+}
+
+// FlowSource is where tainted data enters. Kind is request, outbound or
+// unproven; Name is a constant parameter or header key.
+type FlowSource struct {
+	Kind        string  `json:"kind"`
+	Name        *string `json:"name"`
+	API         string  `json:"api"`
+	File        string  `json:"file"`
+	Line        int     `json:"line"`
+	Function    *string `json:"function"`
+	ClosureLine *int    `json:"closure_line"`
+}
+
+// FlowSink is the call that receives the data. Arg is the argument index.
+type FlowSink struct {
+	Arg         *int    `json:"arg"`
+	API         string  `json:"api"`
+	File        string  `json:"file"`
+	Line        int     `json:"line"`
+	Function    *string `json:"function"`
+	ClosureLine *int    `json:"closure_line"`
+}
+
+// Flow is one source-to-sink path of a class (sql, command, ...).
+type Flow struct {
+	Class      string     `json:"class"`
+	Source     FlowSource `json:"source"`
+	Sink       FlowSink   `json:"sink"`
+	Hops       []Hop      `json:"hops"`
+	Resolution string     `json:"resolution"`
+	ViaUnknown bool       `json:"via_unknown"`
+	Detail     *string    `json:"detail"`
+	Identity   *string    `json:"identity"`
+	Type       *string    `json:"type"`
+}
+
+// StructField is one field of a struct fact.
+type StructField struct {
+	Name          string  `json:"name"`
+	JSON          *string `json:"json"`
+	JSONHidden    bool    `json:"json_hidden"`
+	BindingHidden bool    `json:"binding_hidden"`
+	TypeRef       *string `json:"type_ref"`
+	Embedded      bool    `json:"embedded"`
+}
+
+// Struct is a declared struct type, ID `<pkg>.<Name>`.
+type Struct struct {
+	ID         string        `json:"id"`
+	Name       string        `json:"name"`
+	File       string        `json:"file"`
+	Line       int           `json:"line"`
+	Persisted  bool          `json:"persisted"`
+	Resolution string        `json:"resolution"`
+	Fields     []StructField `json:"fields"`
+}
+
+// Response is a call that writes a struct value to the client.
+type Response struct {
+	API         string  `json:"api"`
+	File        string  `json:"file"`
+	Line        int     `json:"line"`
+	Function    *string `json:"function"`
+	ClosureLine *int    `json:"closure_line"`
+	Type        string  `json:"type"`
+	Resolution  string  `json:"resolution"`
+}
+
+// LimitedFunction is a function whose taint analysis is incomplete.
+type LimitedFunction struct {
+	Function  string `json:"function"`
+	File      string `json:"file"`
+	StartLine int    `json:"start_line"`
+	EndLine   int    `json:"end_line"`
+	Reason    string `json:"reason"`
 }

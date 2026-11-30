@@ -1,0 +1,627 @@
+{
+  "schema_version": 2,
+  "producer": "frontend_ts",
+  "go_version": null,
+  "modules": [
+    {
+      "dir": ".",
+      "path": "example.test/min",
+      "go": "1.26",
+      "toolchain": null,
+      "requires": [],
+      "producer": "frontend_ts"
+    }
+  ],
+  "unresolved_modules": [],
+  "diagnostics": [],
+  "functions": [
+    {
+      "id": "min.main",
+      "name": "main",
+      "receiver": null,
+      "file": "main.go",
+      "start_line": 5,
+      "end_line": 9,
+      "body": "func main() {}"
+    }
+  ],
+  "routers": [
+    {
+      "id": "min.mux",
+      "framework": "net_http",
+      "kind": "mux",
+      "parent": null,
+      "prefix": "",
+      "middleware": [],
+      "complete": true,
+      "seq": null,
+      "file": "main.go",
+      "line": 6,
+      "resolution": "name"
+    }
+  ],
+  "routes": [
+    {
+      "router": "min.mux",
+      "framework": "net_http",
+      "methods": null,
+      "path": "/health",
+      "handler": null,
+      "handler_name": "health",
+      "middleware": [],
+      "seq": 0,
+      "file": "main.go",
+      "line": 7,
+      "resolution": "name",
+      "snippet": "mux.HandleFunc(\"/health\", health)",
+      "handler_auth": "unknown",
+      "response_kind": null,
+      "extra_params": []
+    }
+  ],
+  "middleware_uses": [],
+  "root_wrappers": [],
+  "notes": [],
+  "flows": [
+    {
+      "class": "sql",
+      "source": {
+        "kind": "request",
+        "name": "id",
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 10,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": 0,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 30,
+        "function": null,
+        "closure_line": 31
+      },
+      "hops": [
+        {
+          "file": "main.go",
+          "line": 20,
+          "note": "assigned to q"
+        },
+        {
+          "file": "util.go",
+          "line": 3,
+          "note": "passed to helper"
+        }
+      ],
+      "resolution": "type",
+      "via_unknown": true,
+      "detail": null,
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "command",
+      "source": {
+        "kind": "outbound",
+        "name": null,
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 11,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": null,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 31,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "hops": [],
+      "resolution": "name",
+      "via_unknown": false,
+      "detail": "shell",
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "nosql",
+      "source": {
+        "kind": "unproven",
+        "name": null,
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 12,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": 0,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 32,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "hops": [
+        {
+          "file": "main.go",
+          "line": 22,
+          "note": "assigned to q"
+        },
+        {
+          "file": "util.go",
+          "line": 3,
+          "note": "passed to helper"
+        }
+      ],
+      "resolution": "type",
+      "via_unknown": false,
+      "detail": null,
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "ldap",
+      "source": {
+        "kind": "request",
+        "name": "id",
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 13,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": null,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 33,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "hops": [],
+      "resolution": "name",
+      "via_unknown": true,
+      "detail": null,
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "template",
+      "source": {
+        "kind": "outbound",
+        "name": null,
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 14,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": 0,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 34,
+        "function": null,
+        "closure_line": null
+      },
+      "hops": [
+        {
+          "file": "main.go",
+          "line": 24,
+          "note": "assigned to q"
+        },
+        {
+          "file": "util.go",
+          "line": 3,
+          "note": "passed to helper"
+        }
+      ],
+      "resolution": "type",
+      "via_unknown": false,
+      "detail": null,
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "xss_html",
+      "source": {
+        "kind": "unproven",
+        "name": null,
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 15,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": null,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 35,
+        "function": "min.main",
+        "closure_line": 31
+      },
+      "hops": [],
+      "resolution": "name",
+      "via_unknown": false,
+      "detail": null,
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "xss_context",
+      "source": {
+        "kind": "request",
+        "name": "id",
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 16,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": 0,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 36,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "hops": [
+        {
+          "file": "main.go",
+          "line": 26,
+          "note": "assigned to q"
+        },
+        {
+          "file": "util.go",
+          "line": 3,
+          "note": "passed to helper"
+        }
+      ],
+      "resolution": "type",
+      "via_unknown": true,
+      "detail": null,
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "xss_text_template",
+      "source": {
+        "kind": "outbound",
+        "name": null,
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 17,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": null,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 37,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "hops": [],
+      "resolution": "name",
+      "via_unknown": false,
+      "detail": null,
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "xss_write",
+      "source": {
+        "kind": "unproven",
+        "name": null,
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 18,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": 0,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 38,
+        "function": null,
+        "closure_line": null
+      },
+      "hops": [
+        {
+          "file": "main.go",
+          "line": 28,
+          "note": "assigned to q"
+        },
+        {
+          "file": "util.go",
+          "line": 3,
+          "note": "passed to helper"
+        }
+      ],
+      "resolution": "type",
+      "via_unknown": false,
+      "detail": "content_type_unknown",
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "path",
+      "source": {
+        "kind": "request",
+        "name": "id",
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 19,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": null,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 39,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "hops": [],
+      "resolution": "name",
+      "via_unknown": true,
+      "detail": null,
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "redirect",
+      "source": {
+        "kind": "outbound",
+        "name": null,
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 20,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": 0,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 40,
+        "function": "min.main",
+        "closure_line": 31
+      },
+      "hops": [
+        {
+          "file": "main.go",
+          "line": 30,
+          "note": "assigned to q"
+        },
+        {
+          "file": "util.go",
+          "line": 3,
+          "note": "passed to helper"
+        }
+      ],
+      "resolution": "type",
+      "via_unknown": false,
+      "detail": null,
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "ssrf",
+      "source": {
+        "kind": "unproven",
+        "name": null,
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 21,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": null,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 41,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "hops": [],
+      "resolution": "name",
+      "via_unknown": false,
+      "detail": null,
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "log",
+      "source": {
+        "kind": "request",
+        "name": "id",
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 22,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": 0,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 42,
+        "function": null,
+        "closure_line": null
+      },
+      "hops": [
+        {
+          "file": "main.go",
+          "line": 32,
+          "note": "assigned to q"
+        },
+        {
+          "file": "util.go",
+          "line": 3,
+          "note": "passed to helper"
+        }
+      ],
+      "resolution": "type",
+      "via_unknown": true,
+      "detail": null,
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "deser",
+      "source": {
+        "kind": "outbound",
+        "name": null,
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 23,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": null,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 43,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "hops": [],
+      "resolution": "name",
+      "via_unknown": false,
+      "detail": null,
+      "identity": null,
+      "type": null
+    },
+    {
+      "class": "object_id",
+      "source": {
+        "kind": "unproven",
+        "name": null,
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 24,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": 0,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 44,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "hops": [
+        {
+          "file": "main.go",
+          "line": 34,
+          "note": "assigned to q"
+        },
+        {
+          "file": "util.go",
+          "line": 3,
+          "note": "passed to helper"
+        }
+      ],
+      "resolution": "type",
+      "via_unknown": false,
+      "detail": null,
+      "identity": "query",
+      "type": null
+    },
+    {
+      "class": "model_write",
+      "source": {
+        "kind": "request",
+        "name": "id",
+        "api": "(*net/http.Request).FormValue",
+        "file": "main.go",
+        "line": 25,
+        "function": "min.main",
+        "closure_line": null
+      },
+      "sink": {
+        "arg": null,
+        "api": "(*database/sql.DB).Query",
+        "file": "main.go",
+        "line": 45,
+        "function": "min.main",
+        "closure_line": 31
+      },
+      "hops": [],
+      "resolution": "name",
+      "via_unknown": true,
+      "detail": null,
+      "identity": null,
+      "type": "map"
+    }
+  ],
+  "structs": [
+    {
+      "id": "min.Order",
+      "name": "Order",
+      "file": "main.go",
+      "line": 40,
+      "persisted": true,
+      "resolution": "type",
+      "fields": [
+        {
+          "name": "ID",
+          "json": "id",
+          "json_hidden": false,
+          "binding_hidden": false,
+          "type_ref": null,
+          "embedded": false
+        },
+        {
+          "name": "Owner",
+          "json": null,
+          "json_hidden": true,
+          "binding_hidden": true,
+          "type_ref": "min.User",
+          "embedded": false
+        },
+        {
+          "name": "Base",
+          "json": null,
+          "json_hidden": false,
+          "binding_hidden": false,
+          "type_ref": "min.Base",
+          "embedded": true
+        }
+      ]
+    }
+  ],
+  "responses": [
+    {
+      "api": "(*github.com/gin-gonic/gin.Context).JSON",
+      "file": "main.go",
+      "line": 50,
+      "function": "min.main",
+      "closure_line": null,
+      "type": "min.Order",
+      "resolution": "type"
+    }
+  ],
+  "limited_functions": [
+    {
+      "function": "min.main",
+      "file": "main.go",
+      "start_line": 5,
+      "end_line": 9,
+      "reason": "taint budget reached"
+    }
+  ]
+}

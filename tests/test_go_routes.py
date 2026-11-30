@@ -117,12 +117,13 @@ def test_get_model_is_strict_when_not_prepared(tmp_path, monkeypatch):
 
 
 def _helper_doc(notes=(), unresolved=(), diagnostics=(), routes=True, rid="helper-r"):
-    doc = {"schema_version": 1, "producer": "go-ir", "go_version": "go1.26",
+    doc = {"schema_version": 2, "producer": "go-ir", "go_version": "go1.26",
            "modules": [{"dir": ".", "path": "example.test/app", "go": "1.26", "toolchain": None,
                         "requires": [], "producer": "go-ir"}],
            "unresolved_modules": list(unresolved), "diagnostics": list(diagnostics),
            "functions": [], "routers": [], "routes": [], "middleware_uses": [],
-           "root_wrappers": [], "notes": list(notes)}
+           "root_wrappers": [], "notes": list(notes), "flows": [], "structs": [],
+           "responses": [], "limited_functions": []}
     return doc
 
 
@@ -190,3 +191,38 @@ def test_model_merge_conflict_degrades_instead_of_crashing(tmp_path, monkeypatch
     assert m.degraded and "Go modules not analysed (fact merge failed): ." in m.degraded
     assert "their routes are missing" in m.degraded
     assert any("could not be merged" in n for n in m.notes)
+
+
+def _flow(src_file, sink_file, hop_file="elsewhere/h.go"):
+    pt = {"api": "x", "function": None, "closure_line": None}
+    return {"class": "sql", "source": {**pt, "kind": "request", "name": None,
+                                       "file": src_file, "line": 1},
+            "sink": {**pt, "arg": 0, "file": sink_file, "line": 2},
+            "hops": [{"file": hop_file, "line": 3, "note": "n"}], "resolution": "type",
+            "via_unknown": False, "detail": None, "identity": None, "type": None}
+
+
+def test_drop_dirs_removes_flows_touching_a_failed_module():
+    doc = _helper_doc()
+    doc["flows"] = [
+        _flow("ok/a.go", "ok/b.go"),                      # kept; hop in bad/ does not drop it
+        _flow("bad/a.go", "ok/b.go"),                     # source in a failed dir
+        _flow("ok/a.go", "bad/sub/b.go"),                 # sink in a failed dir
+        _flow("bad/nested/a.go", "bad/nested/b.go"),      # nested module owns it, not bad
+    ]
+    doc["flows"][0]["hops"][0]["file"] = "bad/h.go"
+    st = {"name": "T", "line": 1, "persisted": False, "resolution": "type", "fields": []}
+    doc["structs"] = [{"id": "ok.T", "file": "ok/t.go", **st}, {"id": "bad.T", "file": "bad/t.go", **st},
+                      {"id": "n.T", "file": "bad/nested/t.go", **st}]
+    resp = {"api": "x", "line": 1, "function": None, "closure_line": None, "type": "ok.T",
+            "resolution": "type"}
+    doc["responses"] = [{**resp, "file": "ok/r.go"}, {**resp, "file": "bad/r.go"}]
+    lim = {"function": "f", "start_line": 1, "end_line": 2, "reason": "analysis failed"}
+    doc["limited_functions"] = [{**lim, "file": "ok/l.go"}, {**lim, "file": "bad/l.go"}]
+    f = load_facts(doc)
+    out = model._drop_dirs(f, ["bad"], ["ok", "bad", "bad/nested"])
+    assert [(x.source.file, x.sink.file) for x in out.flows] == [
+        ("ok/a.go", "ok/b.go"), ("bad/nested/a.go", "bad/nested/b.go")]
+    assert set(out.structs) == {"ok.T", "n.T"}
+    assert [r.file for r in out.responses] == ["ok/r.go"]
+    assert [x.file for x in out.limited_functions] == ["ok/l.go"]

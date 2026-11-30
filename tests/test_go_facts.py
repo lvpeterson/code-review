@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import jsonschema
@@ -33,7 +34,7 @@ def test_load_facts_round_trips_gin_groups():
     f = load_facts(_doc("gin_groups.json"))
     assert f.routers["r2"].parent == "r1" and f.routers["r2"].prefix == "/api"
     assert f.routes[0].middleware[0].resolution in ("type", "name")
-    assert SCHEMA_VERSION == 1
+    assert SCHEMA_VERSION == 2
     assert "h1" in f.functions
 
 
@@ -53,7 +54,7 @@ def test_unknown_is_explicit_not_absent():
 
 def test_wrong_schema_version_is_rejected():
     with pytest.raises(FactsError, match="schema_version"):
-        load_facts({"schema_version": 2})
+        load_facts({"schema_version": 3})
 
 
 def test_missing_top_level_key_is_named():
@@ -77,3 +78,112 @@ def test_merge_unions_and_mixes_producers():
     assert m.producer == "mixed"
     assert set(b.routers) <= set(m.routers)
     assert len(m.routes) == len(a.routes) + len(b.routes)
+
+
+FLOW_CLASSES = ["sql", "command", "nosql", "ldap", "template", "xss_html", "xss_context",
+                "xss_text_template", "xss_write", "path", "redirect", "ssrf", "log", "deser",
+                "object_id", "model_write"]
+
+
+def test_flows_fixture_round_trips():
+    f = load_facts(_doc("flows.json"))
+    assert [fl.cls for fl in f.flows] == FLOW_CLASSES
+    first = f.flows[0]
+    assert [(h.file, h.line, h.note) for h in first.hops] == [
+        ("main.go", 20, "assigned to q"), ("util.go", 3, "passed to helper")]
+    assert first.source.kind == "request" and first.source.name == "id"
+    assert first.source.closure_line is None and first.sink.arg == 0
+    by_class = {fl.cls: fl for fl in f.flows}
+    assert by_class["command"].detail == "shell"
+    assert by_class["xss_write"].detail == "content_type_unknown"
+    assert by_class["object_id"].identity == "query"
+    assert by_class["sql"].identity is None
+    assert by_class["model_write"].type == "map"
+    assert by_class["sql"].type is None
+    st = f.structs["min.Order"]
+    assert st.persisted is True and st.fields[1].binding_hidden is True
+    assert st.fields[1].type_ref == "min.User" and st.fields[2].embedded is True
+    assert st.fields[0].json == "id" and st.fields[1].json is None
+    assert f.responses[0].type == "min.Order" and f.responses[0].api.endswith(".JSON")
+    assert f.limited_functions[0].reason == "taint budget reached"
+
+
+def test_flows_fixture_validates_and_uses_every_class():
+    doc = _doc("flows.json")
+    assert [fl["class"] for fl in doc["flows"]] == FLOW_CLASSES
+    jsonschema.validate(doc, json.loads(SCHEMA_PATH.read_text()))
+
+
+def test_missing_flow_key_names_its_location():
+    doc = _doc("flows.json")
+    del doc["flows"][0]["source"]["closure_line"]
+    with pytest.raises(FactsError, match=r"flows\[0\]\.source.*closure_line"):
+        load_facts(doc)
+    doc = _doc("flows.json")
+    del doc["flows"][0]["hops"][1]["note"]
+    with pytest.raises(FactsError, match=r"flows\[0\]\.hops\[1\].*note"):
+        load_facts(doc)
+    doc = _doc("flows.json")
+    del doc["structs"][0]["fields"][1]["binding_hidden"]
+    with pytest.raises(FactsError, match=r"structs\[0\]\.fields\[1\].*binding_hidden"):
+        load_facts(doc)
+    doc = _doc("flows.json")
+    del doc["limited_functions"][0]["reason"]
+    with pytest.raises(FactsError, match=r"limited_functions\[0\].*reason"):
+        load_facts(doc)
+    doc = _doc("flows.json")
+    del doc["flows"]
+    with pytest.raises(FactsError, match="flows"):
+        load_facts(doc)
+
+
+def test_schema_rejects_bad_flow_shapes():
+    schema = json.loads(SCHEMA_PATH.read_text())
+    doc = _doc("flows.json")
+    doc["flows"][0]["class"] = "nope"
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(doc, schema)
+    doc = _doc("flows.json")
+    doc["flows"][0]["hops"] = [{"file": "a.go", "line": 1, "note": "x"}] * 21
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(doc, schema)
+    doc = _doc("flows.json")
+    doc["flows"][0]["source"]["extra"] = 1
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(doc, schema)
+    doc = _doc("flows.json")
+    doc["limited_functions"][0]["reason"] = "other"
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(doc, schema)
+
+
+def test_schema_v1_is_rejected():
+    doc = _doc("minimal.json", schema_version=1)
+    with pytest.raises(FactsError, match="schema_version"):
+        load_facts(doc)
+
+
+def test_merge_concatenates_flows_and_rejects_duplicate_struct():
+    a = load_facts(_doc("flows.json"))
+    b = load_facts(_doc("minimal.json", producer="go-ir"))
+    b2 = load_facts(_doc("flows.json", producer="go-ir"))
+    b2.structs = {"other.T": replace(a.structs["min.Order"], id="other.T")}
+    b2.functions, b2.routers = {}, {}
+    m = merge_facts(a, b2)
+    assert len(m.flows) == 2 * len(a.flows)
+    assert set(m.structs) == {"min.Order", "other.T"}
+    assert len(m.responses) == 2 and len(m.limited_functions) == 2
+    b.functions, b.routers = {}, {}
+    assert merge_facts(a, b).flows == a.flows
+    dup = load_facts(_doc("minimal.json", producer="go-ir"))
+    dup.functions, dup.routers = {}, {}
+    dup.structs = dict(a.structs)
+    with pytest.raises(FactsError, match="duplicate struct id 'min.Order'"):
+        merge_facts(a, dup)
+
+
+def test_duplicate_struct_id_in_a_document_is_rejected():
+    doc = _doc("flows.json")
+    doc["structs"].append(json.loads(json.dumps(doc["structs"][0])))
+    with pytest.raises(FactsError, match="duplicate struct id"):
+        load_facts(doc)

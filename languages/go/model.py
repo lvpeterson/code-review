@@ -52,6 +52,11 @@ def _drop_dirs(facts: Facts, failed: list[str], all_dirs: list[str]) -> Facts:
         routes=[r for r in facts.routes if not dead(r.file)],
         middleware_uses=[u for u in facts.middleware_uses if not dead(u.file)],
         root_wrappers=[w for w in facts.root_wrappers if not dead(w.file)],
+        # A flow follows its source and sink; hops alone never drop it.
+        flows=[x for x in facts.flows if not dead(x.source.file) and not dead(x.sink.file)],
+        structs={i: s for i, s in facts.structs.items() if not dead(s.file)},
+        responses=[r for r in facts.responses if not dead(r.file)],
+        limited_functions=[x for x in facts.limited_functions if not dead(x.file)],
         notes=[n for n in facts.notes if not n.startswith(_LOAD_FAILED)],
     )
 

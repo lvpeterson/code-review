@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "producer": "go-ir",
   "go_version": "go1.26",
   "modules": [
@@ -42,5 +42,9 @@
   ],
   "middleware_uses": [],
   "root_wrappers": [],
-  "notes": []
+  "notes": [],
+  "flows": [],
+  "structs": [],
+  "responses": [],
+  "limited_functions": []
 }

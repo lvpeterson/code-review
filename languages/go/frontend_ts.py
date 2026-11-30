@@ -1,6 +1,6 @@
 """Degraded Go front end: tree-sitter facts without type information.
 
-Produces the same fact document (schema v1) as the go-ir helper, but resolves
+Produces the same fact document (schema v2) as the go-ir helper, but resolves
 everything by name, so every fact carries ``resolution: "name"``. It is used
 when the helper cannot run, and it never raises: a file that does not parse
 yields a diagnostic, and whatever still parses is extracted.
@@ -743,16 +743,17 @@ class _Scan(FrameworkOps, ServerOps):
         self._clear_cross_function_seq()
         self._finish_grpc()
         return {
-            "schema_version": 1, "producer": PRODUCER, "go_version": None,
+            "schema_version": 2, "producer": PRODUCER, "go_version": None,
             "modules": self.modules, "unresolved_modules": [], "diagnostics": self.diagnostics,
             "functions": list(self.tbl.functions.values()), "routers": self.routers,
             "routes": self.routes, "middleware_uses": self.uses,
             "root_wrappers": self.wrappers, "notes": self.notes,
+            "flows": [], "structs": [], "responses": [], "limited_functions": [],
         }
 
 
 def extract_facts(root: Path, dirs: list[str] | None = None) -> dict:
-    """Fact document (schema v1) for the Go sources under ``root``.
+    """Fact document (schema v2) for the Go sources under ``root``.
 
     ``dirs`` limits the scan to those directories (module dirs, relative)."""
     return _Scan(Path(root), dirs).run()

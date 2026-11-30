@@ -1,4 +1,4 @@
-"""Go fact model: dataclasses, loader and merge for fact schema v1.
+"""Go fact model: dataclasses, loader and merge for fact schema v2.
 
 Both producers (the go-ir helper and the tree-sitter front end) emit the same
 JSON document. Unknown is always explicit (null or "unknown"), never an absent
@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA_PATH = Path(__file__).parent / "data" / "facts.schema.json"
 
 
@@ -111,6 +111,88 @@ class RootWrapper:
 
 
 @dataclass
+class Hop:
+    file: str
+    line: int
+    note: str
+
+
+@dataclass
+class FlowSource:
+    kind: str
+    name: str | None
+    api: str
+    file: str
+    line: int
+    function: str | None
+    closure_line: int | None
+
+
+@dataclass
+class FlowSink:
+    arg: int | None
+    api: str
+    file: str
+    line: int
+    function: str | None
+    closure_line: int | None
+
+
+@dataclass
+class Flow:
+    cls: str  # JSON key "class"
+    source: FlowSource
+    sink: FlowSink
+    hops: list[Hop]
+    resolution: str
+    via_unknown: bool
+    detail: str | None
+    identity: str | None
+    type: str | None
+
+
+@dataclass
+class StructField:
+    name: str
+    json: str | None
+    json_hidden: bool
+    binding_hidden: bool
+    type_ref: str | None
+    embedded: bool
+
+
+@dataclass
+class StructFact:
+    id: str
+    name: str
+    file: str
+    line: int
+    persisted: bool
+    resolution: str
+    fields: list[StructField]
+
+
+@dataclass
+class ResponseFact:
+    api: str
+    file: str
+    line: int
+    function: str | None
+    closure_line: int | None
+    type: str
+    resolution: str
+
+
+@dataclass
+class LimitedFunction:
+    function: str
+    file: str
+    start_line: int
+    end_line: int
+    reason: str
+
+
+@dataclass
 class Facts:
     producer: str
     go_version: str | None
@@ -123,6 +205,10 @@ class Facts:
     middleware_uses: list[MiddlewareUse] = field(default_factory=list)
     root_wrappers: list[RootWrapper] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    flows: list[Flow] = field(default_factory=list)
+    structs: dict[str, StructFact] = field(default_factory=dict)
+    responses: list[ResponseFact] = field(default_factory=list)
+    limited_functions: list[LimitedFunction] = field(default_factory=list)
     schema_version: int = SCHEMA_VERSION
 
 
@@ -154,7 +240,19 @@ _WRAPPER_KEYS = ("router", "middleware", "conditional", "file", "line")
 _TOP_KEYS = (
     "producer", "go_version", "modules", "unresolved_modules", "diagnostics",
     "functions", "routers", "routes", "middleware_uses", "root_wrappers", "notes",
+    "flows", "structs", "responses", "limited_functions",
 )
+_HOP_KEYS = ("file", "line", "note")
+_SOURCE_KEYS = ("kind", "name", "api", "file", "line", "function", "closure_line")
+_SINK_KEYS = ("arg", "api", "file", "line", "function", "closure_line")
+_FLOW_KEYS = (
+    "class", "source", "sink", "hops", "resolution", "via_unknown", "detail",
+    "identity", "type",
+)
+_STRUCT_FIELD_KEYS = ("name", "json", "json_hidden", "binding_hidden", "type_ref", "embedded")
+_STRUCT_KEYS = ("id", "name", "file", "line", "persisted", "resolution", "fields")
+_RESPONSE_KEYS = ("api", "file", "line", "function", "closure_line", "type", "resolution")
+_LIMITED_KEYS = ("function", "file", "start_line", "end_line", "reason")
 
 
 def _ref(d: dict, what: str) -> MiddlewareRef:
@@ -235,6 +333,47 @@ def load_facts(doc: dict) -> Facts:
         kw["middleware"] = _refs(x, w)
         wrappers.append(RootWrapper(**kw))
 
+    flows = []
+    for i, x in enumerate(_list(doc, "flows", "facts")):
+        w = f"flows[{i}]"
+        _need(x, _FLOW_KEYS, w)
+        _need(x["source"], _SOURCE_KEYS, f"{w}.source")
+        _need(x["sink"], _SINK_KEYS, f"{w}.sink")
+        hops = []
+        for j, h in enumerate(_list(x, "hops", w)):
+            _need(h, _HOP_KEYS, f"{w}.hops[{j}]")
+            hops.append(Hop(**{k: h[k] for k in _HOP_KEYS}))
+        flows.append(Flow(
+            cls=x["class"],
+            source=FlowSource(**{k: x["source"][k] for k in _SOURCE_KEYS}),
+            sink=FlowSink(**{k: x["sink"][k] for k in _SINK_KEYS}),
+            hops=hops,
+            **{k: x[k] for k in _FLOW_KEYS[4:]},
+        ))
+
+    structs: dict[str, StructFact] = {}
+    for i, s in enumerate(_list(doc, "structs", "facts")):
+        w = f"structs[{i}]"
+        _need(s, _STRUCT_KEYS, w)
+        fields = []
+        for j, sf in enumerate(_list(s, "fields", w)):
+            _need(sf, _STRUCT_FIELD_KEYS, f"{w}.fields[{j}]")
+            fields.append(StructField(**{k: sf[k] for k in _STRUCT_FIELD_KEYS}))
+        st = StructFact(**{k: s[k] for k in _STRUCT_KEYS if k != "fields"}, fields=fields)
+        if st.id in structs:
+            raise FactsError(f"duplicate struct id {st.id!r}")
+        structs[st.id] = st
+
+    responses = []
+    for i, r in enumerate(_list(doc, "responses", "facts")):
+        _need(r, _RESPONSE_KEYS, f"responses[{i}]")
+        responses.append(ResponseFact(**{k: r[k] for k in _RESPONSE_KEYS}))
+
+    limited = []
+    for i, lf in enumerate(_list(doc, "limited_functions", "facts")):
+        _need(lf, _LIMITED_KEYS, f"limited_functions[{i}]")
+        limited.append(LimitedFunction(**{k: lf[k] for k in _LIMITED_KEYS}))
+
     return Facts(
         producer=doc["producer"],
         go_version=doc["go_version"],
@@ -247,17 +386,22 @@ def load_facts(doc: dict) -> Facts:
         middleware_uses=uses,
         root_wrappers=wrappers,
         notes=list(_list(doc, "notes", "facts")),
+        flows=flows,
+        structs=structs,
+        responses=responses,
+        limited_functions=limited,
     )
 
 
 def merge_facts(a: Facts, b: Facts) -> Facts:
     """Combine two fact sets: lists concatenated, dicts unioned.
 
-    A router or function id present in both raises ``FactsError``. The merged
+    A router, function or struct id present in both raises ``FactsError``. The merged
     producer is ``"mixed"`` when the inputs differ.
     """
     for kind, da, db in (("function", a.functions, b.functions),
-                         ("router", a.routers, b.routers)):
+                         ("router", a.routers, b.routers),
+                         ("struct", a.structs, b.structs)):
         dup = sorted(set(da) & set(db))
         if dup:
             raise FactsError(f"duplicate {kind} id {dup[0]!r}")
@@ -275,4 +419,8 @@ def merge_facts(a: Facts, b: Facts) -> Facts:
         middleware_uses=a.middleware_uses + b.middleware_uses,
         root_wrappers=a.root_wrappers + b.root_wrappers,
         notes=a.notes + b.notes,
+        flows=a.flows + b.flows,
+        structs={**a.structs, **b.structs},
+        responses=a.responses + b.responses,
+        limited_functions=a.limited_functions + b.limited_functions,
     )
