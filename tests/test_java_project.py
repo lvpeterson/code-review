@@ -3808,3 +3808,8 @@ def test_an_entry_without_parentheses_gets_its_edge_exclusion(tmp_path, build, n
 ])
 def test_the_non_literal_filter_check_uses_whole_words_ignoring_case(tmp_path, build, flag):
     assert bool(_edge_of(tmp_path, build).global_exclusions) is flag, build
+
+
+def test_mixed_positional_and_named_exclude_arguments_widen_to_any(tmp_path):
+    app = _edge_of(tmp_path, "dependencies { implementation('k:art:1') { exclude 'g:a', name: 'b' } }")
+    assert app.edge_exclusions == {"k:art": [_x(None, None, False)]}

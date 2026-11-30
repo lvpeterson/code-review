@@ -1820,6 +1820,8 @@ class _Analyzer:
                 got[slot] = None
             else:
                 got[slot] = None if tok.value.strip() == "*" else tok.value.strip()
+        if positional and positional < len(items):
+            return None, None, False            # positional and named arguments mixed: nothing can be told apart
         if not got:
             ok = False
         return got.get("group"), got.get("module"), ok
