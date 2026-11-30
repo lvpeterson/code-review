@@ -63,7 +63,11 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT * FROM ' + QUOTENAME(@p);\n  SET @sql = @sql + N' WHERE 1 = 1';\n  EXEC sp_executesql @sql;\n"), False),
     ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT @x';\n  EXEC sp_executesql @sql, N'@x NVARCHAR(200)', @x = @p;\n"), False),
     ("TSQL-INJ-004", proc("  EXEC(@p);\n"), True),
-    ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT ' + @p;\n  EXEC((((((((((CAST(@sql AS NVARCHAR(MAX)))))))))));\n"), True),
+    ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT ' + @p;\n  EXEC((((((((((CAST(@sql AS NVARCHAR(MAX))))))))))));\n"), True),
+    ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT ' + @p;\n  EXEC((((@sql);\n"), True),   # truncated: never closed
+    ("TSQL-INJ-004", proc("  DECLARE @h INT;\n  EXEC sp_prepare @h OUTPUT, N'@x INT', N'SELECT @x';\n"), False),
+    ("TSQL-INJ-004", proc("  DECLARE @h INT;\n  EXEC sp_prepexec @h OUTPUT, N'@x INT', N'SELECT @x';\n"), False),
+    ("TSQL-INJ-003", proc("  DECLARE @h INT, @sql NVARCHAR(MAX) = N'SELECT ' + @p;\n  EXEC sp_prepexec @h OUTPUT, N'', @sql;\n"), True),
     ("TSQL-INJ-003", proc("  DECLARE @h INT, @sql NVARCHAR(MAX) = N'SELECT ' + @p;\n  EXEC sp_prepare @h OUTPUT, N'', @sql;\n"), True),
     ("TSQL-INJ-003", "DECLARE @c NVARCHAR(MAX) = N'SELECT ' + @p;\nEXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @command = @c;\nGO\n", True),
     ("TSQL-INJ-004", proc("  EXEC(REPLACE(@p, '{x}', 'y'));\n"), True),
@@ -582,3 +586,37 @@ PROBE_UNSAFE: list[str] = [
 @pytest.mark.parametrize("text", PROBE_UNSAFE, ids=[f"probe{i}" for i in range(len(PROBE_UNSAFE))])
 def test_probe_unsafe_snippet_gets_a_finding(tmp_path, text):
     assert {i for i in ids(tmp_path, text) if i.startswith("TSQL-INJ")}
+
+
+# -- An unclosed EXEC( ends at its own statement ---------------------------------------
+def test_unclosed_exec_never_takes_a_variable_from_a_closed_statement_before_or_after(tmp_path):
+    # a closed EXEC(@a); then code using @sql: @sql is not run text
+    text = proc("  DECLARE @sql NVARCHAR(MAX) = N'x' + @p, @a NVARCHAR(10) = N'y';\n  EXEC(@a);\n  PRINT @sql;\n")
+    assert "TSQL-INJ-003" not in ids(tmp_path, text)
+
+
+def test_unclosed_exec_swallows_later_statements_but_stays_review(tmp_path):
+    text = proc("  DECLARE @sql NVARCHAR(MAX) = N'x' + @p;\n  EXEC('SELECT 1'\n  PRINT @sql;\n")
+    got = ids(tmp_path, text)
+    assert "TSQL-INJ-003" not in got and "TSQL-INJ-004" in got
+    assert all(h.confidence == "REVIEW" for h in hits(tmp_path, text))
+
+
+def test_unclosed_exec_before_an_unsafe_exec_still_reports_the_second(tmp_path):
+    text = proc("  EXEC('SELECT 1'\n  EXEC('a' + @p);\n")
+    assert "TSQL-INJ-001" in ids(tmp_path, text)         # one hit per statement, on the first EXEC(
+    text = proc("  DECLARE @sql NVARCHAR(MAX) = N'x' + @p;\n  EXEC((((\n  EXEC(@sql);\n")
+    assert {"TSQL-INJ-003", "TSQL-INJ-004"} <= ids(tmp_path, text)
+    text = proc("  DECLARE @sql NVARCHAR(MAX) = N'x' + @p;\n  EXEC('SELECT 1'\n  EXEC(@sql);\n")
+    assert {"TSQL-INJ-003", "TSQL-INJ-004"} <= ids(tmp_path, text)
+
+
+def test_truncated_exec_variable_is_still_reported_and_later_hits_survive(tmp_path):
+    text = proc("  DECLARE @sql NVARCHAR(MAX) = N'x' + @p;\n  EXEC((((@sql;\n  EXEC('b' + @p);\n")
+    got = {(i, h.line_no) for h in hits(tmp_path, text) for i in (h.rule.id, *h.also_matched)}
+    assert ("TSQL-INJ-003", 7) in got and ("TSQL-INJ-001", 8) in got
+
+
+def test_runner_name_inside_truncated_code_is_kept_as_review(tmp_path):
+    text = proc("  EXEC((((\n  EXEC sp_executesql @x;\n")
+    assert "TSQL-INJ-004" in ids(tmp_path, text)

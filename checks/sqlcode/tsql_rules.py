@@ -169,8 +169,9 @@ def _post_runs_variable(match: re.Match, line_idx: int, view: FileView, facts: P
         call = idx.call_at(pos)
         if call is not None:
             return call.name.startswith("@")
-        # an EXEC( or EXEC @ the index did not take as a statement: keep it (this rule is REVIEW)
-        return match.group().upper().startswith("EXEC")
+        # an EXEC( / EXEC @ / runner name the index did not take as a call (truncated code
+        # keeps later statements inside an open parenthesis): keep it, this rule is REVIEW
+        return True
     for start, end in ranges:
         tag = idx.sole_operand(start, end)
         if tag is not None and tag not in _LITERAL_TAGS:

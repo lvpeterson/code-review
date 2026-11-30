@@ -529,7 +529,7 @@ def test_executed_arguments_of_every_runner():
     got = []
     for c in ix.calls:
         got.append([text[a.start:a.end] for a in ix.executed_args(c)])
-    assert got == [["N'a'"], ["@v2"], ["@v3"], ["@h", "@v4"], ["@h", "@v5"], ["@v6"], ["@v7"], ["@v8"], ["@v9"], []]
+    assert got == [["N'a'"], ["@v2"], ["@v3"], ["@v4"], ["@v5"], ["@v6"], ["@v7"], ["@v8"], ["@v9"], []]
 
 
 def test_executed_vars_see_through_wrappers_and_any_number_of_parentheses():
@@ -602,3 +602,22 @@ def test_growth_many_declarations_of_one_variable_and_many_numeric_conversions()
             ix.tainted_assignment("@s", 0, n)
     assert_growth(lambda n: "DECLARE @v INT;\n" * n + "DECLARE @s NVARCHAR(9);\n"
                   + "SET @s = N'a' + CAST(@v AS NVARCHAR(10));\n" * n, run, **GROWTH_SIZES)
+
+
+def test_closed_exec_span_ends_at_its_own_parenthesis_and_next_statement_is_not_executed():
+    text = "EXEC(@a);\nPRINT @b;\nEXEC (@c)\nPRINT @d\n"
+    v, ix = build(text)
+    assert text[slice(*ix.exec_parens(0))] == "@a"
+    assert text[slice(*ix.exec_parens(at(text, "EXEC (")))] == "@c"
+    n = len(text)
+    assert ix.is_executed("@a", 0, n) and ix.is_executed("@c", 0, n)
+    assert not ix.is_executed("@b", 0, n) and not ix.is_executed("@d", 0, n)
+
+
+def test_unclosed_exec_span_ends_at_the_last_token_of_its_statement():
+    text = "EXEC((((@sql;\nEXEC(@x);\n"
+    v, ix = build(text)
+    s, e = ix.exec_parens(0)
+    assert text[s:e] == "(((@sql"
+    assert ix.executed_vars(s, e) == ["@sql"]
+    assert not ix.is_executed("@sql", at(text, "EXEC(@x"), len(text))

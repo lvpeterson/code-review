@@ -257,7 +257,7 @@ resolved; confirm what reaches this string."; a numeric chain is dropped. A chai
 - **T-SQL: values copied through a second variable**: `SET @sql = @t` after `@t` was
   built from user input, or `@cols` filled by `STRING_AGG(QUOTENAME(...))` and then
   concatenated (reported by INJ-003, since `@cols` is a non-literal), are not followed.
-- **T-SQL: limits of the wrapper rules**: INJ-003 sees through the listed wrappers only; a variable passed through `REPLACE(@sql, ...)`, a user function or a `CASE` is reported by INJ-004 (review) but its assignments are not followed. `EXEC sp_prepare @h OUTPUT, ...` treats the handle (position 0) as run text too, so INJ-004 reports it. A `sp_executesql` call with no `@stmt` takes its first argument as the statement.
+- **T-SQL: limits of the wrapper rules**: INJ-003 sees through the listed wrappers only; a variable passed through `REPLACE(@sql, ...)`, a user function or a `CASE` is reported by INJ-004 (review) but its assignments are not followed. For `sp_prepare` and `sp_prepexec` only `@stmt` or position 2 is SQL text (position 0 is the output handle). In truncated code (an `EXEC(` that never closes) the later statements stay inside its parenthesis; they are reported as REVIEW, and an `EXEC(` or runner name there still gets its own check. A `sp_executesql` call with no `@stmt` takes its first argument as the statement.
 - **T-SQL: strings built by a function**: `SET @sql = REPLACE(@template, '{t}', @p)` is not a
   `+` chain, so only TSQL-INJ-004 (review) reports the `EXEC(@sql)`.
 - **T-SQL: a `CASE` whose results are all literals** inside a chain (`N'... ' + CASE WHEN ... THEN N'A' ELSE N'B' END`)

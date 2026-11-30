@@ -46,8 +46,8 @@ _UNWRAP_ARGS = frozenset(("ISNULL", "COALESCE"))
 # also takes its first argument whatever it is called when there is no @stmt.
 RUNNERS = {
     "sp_executesql": (("@stmt",), (0,)),
-    "sp_prepare": (("@stmt",), (0, 2)),      # position 0 is the handle; the statement is third
-    "sp_prepexec": (("@stmt",), (0, 2)),
+    "sp_prepare": (("@stmt",), (2,)),         # position 0 is always the output handle
+    "sp_prepexec": (("@stmt",), (2,)),
     "sp_msforeachdb": (("@command1", "@command2", "@command3", "@precommand", "@postcommand"), (0,)),
     "sp_msforeachtable": (("@command1", "@command2", "@command3", "@precommand", "@postcommand"), (0,)),
     "sp_add_jobstep": (("@command",), ()),
@@ -474,6 +474,13 @@ class TsqlIndex:
                 t = toks[j]
                 if _is_var(t):
                     self._executed.setdefault(t[1].lower(), []).append(t[2])
+                elif (close_i < 0 and t[0] == "word" and t[1] in ("EXEC", "EXECUTE")
+                      and j + 1 < tb and toks[j + 1][0] == "punct" and toks[j + 1][1] == "("):
+                    # truncated code: the splitter keeps later statements inside the open
+                    # parenthesis, so an EXEC( there gets its own span (constant work each)
+                    m = self._match.get(j + 1, -1)
+                    self._ex_pos.append(t[2])
+                    self._ex_span.append((toks[j + 1][3], toks[m][2] if 0 <= m < tb else toks[tb - 1][3]))
             return
         if nk[0] == "word" and nk[1] == "AS":
             return                                   # EXECUTE AS
@@ -903,7 +910,12 @@ class TsqlIndex:
         out: list[str] = []
         while work:
             a, b = work.pop()
-            a, b = self._strip_parens(a, b)
+            while True:
+                a, b = self._strip_parens(a, b)
+                if b - a > 1 and toks[a][0] == "punct" and toks[a][1] == "(" and a not in match:
+                    a += 1                # truncated code: an opening parenthesis never closed
+                else:
+                    break
             if b <= a:
                 continue
             if b - a == 1:
