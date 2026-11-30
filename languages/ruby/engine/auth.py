@@ -35,8 +35,9 @@ from dataclasses import dataclass, field, replace
 from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, Reasons, SoftReason, classify_block,
                                         default_problem,
                                         classify_method, expr_tree, exprs_hard, is_weak, stmt_exprs, tri, walk_stmts)
-from languages.ruby.engine.identity import (check_taint, guard_taint, method_taint, middleware_taint, rails_middleware_names,
-                                            stmts_taint)
+from languages.ruby.engine.identity import (Running, check_taint, block_summary, exprs_summary, guard_defaults_summary,
+                                            method_summary, slots_of, stmts_summary)
+from languages.ruby.engine.identity_sources import hook_taint, middleware_running, rails_middleware_names
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, DYNAMIC_DISPATCH, IDENTITY_SETTERS,
@@ -604,10 +605,22 @@ def _cb_verdict(project: RubyProject, cls: str, name: str, file: str, line: int)
     return out
 
 
+def _why_of(project: RubyProject, s, slots) -> str | None:
+    r = Running(project)
+    r.add(s, "inline guard")
+    return r.why(slots)
+
+
 def _identity_taint(project: RubyProject, cls: str, name: str, depth: int = 0) -> str | None:
-    """Why callback `name` may establish an identity from client input (None when it provably does not). The rule
-    itself lives in identity.py and is shared with the Sinatra and Grape resolvers."""
-    return method_taint(project, cls, name)
+    """Why callback `name` may establish an identity from client input (None when it provably does not): the
+    rule lives in identity.py and is shared with the Sinatra and Grape resolvers. Used for the soft-callback decision
+    only; the order rule below uses the summary."""
+    s = method_summary(project, cls, name)
+    if s is None:
+        return None
+    r = Running(project)
+    r.add(s, name)
+    return r.why(slots_of(project))
 
 
 def _soft_named(project: RubyProject, cls: str, c: _Cb, v: str, rs, ctaint: str) -> bool:
@@ -914,44 +927,54 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
         evs, hiding = _class_events(project, cls)
         active, removed, skip_unk = _replay(evs, name)
         unknowns += skip_unk
-        taint = ""
-        mw = middleware_taint(project, rails_middleware_names(project))
-        if mw:
-            taint = mw
+        run = middleware_running(project, rails_middleware_names(project))
+        run.add_warden("warden hook", hook_taint(project))
+        route_why = run.why(slots_of(project, names=("authenticate_user!",)))
+        if route_why:
+            # project middleware (and Warden hooks) run before the route-level `authenticate` block
+            kept = []
+            for a in auth_src:
+                if a.startswith(("route authenticate", "route authenticated")):
+                    unknowns.append(f"{a}: not trusted, earlier code may establish identity ({route_why})")
+                else:
+                    kept.append(a)
+            auth_src[:] = kept
         for c in active:
             if c.name is None:
-                msg = f"{c.file}:{c.line} {c.macro} with a lambda / proc / block / non-literal callback"
+                msg = f"{c.macro} with a lambda / proc / block / non-literal callback"
+                msg = f"{c.file}:{c.line} {msg}"
                 unknowns.append(SoftReason(msg, f"{c.macro} block ({c.file}:{c.line})")
                                 if _soft_block(project, cls, c) else msg)
-                if not taint:
-                    # a literal block / lambda is read like a method (its defaults and body); a non-literal one cannot be
-                    for b in ([] if c.opaque else c.blocks):
-                        why = stmts_taint(project, cls, default_stmts(b) + b.body, f"{c.macro} block")
-                        if why:
-                            taint = f"{c.macro} block ({c.file}:{c.line}): {why}"
-                            break
+                # a literal block / lambda is read like a method (its defaults and body); a non-literal one cannot be
+                run.add(exprs_summary(project, cls, c.argexprs, label=f"{c.macro} options"), "")
+                for b in ([] if c.opaque else c.blocks):
+                    run.add(block_summary(project, cls, b, None, True, f"{c.macro} block ({c.file}:{c.line})"), "")
                 continue
             desc = f"{c.macro} {c.name} ({c.file}:{c.line})"
             ctaint = _identity_taint(project, cls, c.name) or ""
+            csum = method_summary(project, cls, c.name)
+            run.add(exprs_summary(project, cls, c.argexprs, label=f"{desc} options"), "")
             if c.uncertain:
                 v, rs = _cb_verdict(project, cls, c.name, c.file, c.line)
                 msg = f"{desc}: {c.uncertain}"
                 unknowns.append(SoftReason(msg, desc) if _soft_named(project, cls, c, v, rs, ctaint) else msg)
-                if not taint:
-                    taint = f"{desc}: {ctaint}" if ctaint else ""
+                run.add(csum, desc)
                 continue
             v, rs = _cb_verdict(project, cls, c.name, c.file, c.line)
-            if v == "auth" and taint:
-                unknowns.append(f"{desc}: not trusted, an earlier callback may establish identity from client "
-                                f"input ({taint})")
-            elif v == "auth":
-                cls_auth.append(desc)
-                reasons_auth += rs
+            if v == "auth":
+                why = run.why(slots_of(project, csum, names=(c.name,)))
+                if why:
+                    unknowns.append(f"{desc}: not trusted, an earlier callback may establish identity from client "
+                                    f"input ({why})")
+                    run.add(csum, desc)
+                else:
+                    cls_auth.append(desc)
+                    reasons_auth += rs
             elif v == "unknown":
                 msg = f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown")
                 unknowns.append(SoftReason(msg, desc) if _soft_named(project, cls, c, v, rs, ctaint) else msg)
-            if v != "auth" and not taint:
-                taint = f"{desc}: {ctaint}" if ctaint else ""
+            if v != "auth":
+                run.add(csum, desc)
         for c, sk in removed:
             if c.uncertain:
                 continue
@@ -964,14 +987,18 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
             if action.method.partial:
                 unknowns.append(f"{action.method.file}:{action.method.line} action method is partially analyzed")
             hit = _inline(project, cls, action.method)
-            if hit is not None and not taint:
+            taint = ""
+            if hit is not None:
                 # statements (and the defaults) before the guard run first; the guard statement itself is read only
-                # for a direct write, since a check may memoise the user it looks up
+                # for the defaults of what it calls, since a check may memoise the user it looks up
                 body = action.method.body
-                why = (stmts_taint(project, cls, default_stmts(action.method) + body[:hit[2]], "action")
-                       or guard_taint(project, cls, body[hit[2]:hit[2] + 1], "inline guard"))
-                if why:
-                    taint = f"{action.method.file}:{action.method.line} {why}"
+                r2 = run.copy()
+                r2.add(stmts_summary(project, cls, default_stmts(action.method) + body[:hit[2]], None, "action"),
+                       f"{action.method.file}:{action.method.line}")
+                gsum = stmts_summary(project, cls, body[hit[2]:hit[2] + 1], None, "inline guard")
+                taint = (r2.why(slots_of(project, gsum))
+                         or _why_of(project, guard_defaults_summary(project, cls, body[hit[2]:hit[2] + 1], None),
+                                    slots_of(project, gsum)) or "")
             dflt = default_problem(project, cls, action.method)
             if dflt is not None:
                 # a default runs before the body: it may deny, authenticate or set the identity, and is never trusted

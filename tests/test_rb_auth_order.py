@@ -108,7 +108,6 @@ RAILS_HARMLESS = {
     "default-plain-local-assign": "def cb(x = (y = 1))\n  1\nend",
     "helper-harmless": "def cb\n  helper\nend\ndef helper(x = 1)\n  @z = x\nend",
     "multi-assign-harmless": "def cb\n  a, b = 1, 2\nend",
-    "session-alias-locale": "def cb\n  s = session\n  s[:locale] = 'en'\nend",
 }
 
 
@@ -268,7 +267,7 @@ def test_rails_project_middleware_that_writes_identity_is_unknown(tmp_path):
 
 def test_rails_harmless_project_middleware_stays_protected(tmp_path):
     mw = ("class StampMw\n  def initialize(app)\n    @app = app\n  end\n  def call(env)\n"
-          "    env['request.stamp'] = 1\n    @app.call(env)\n  end\nend\n")
+          "    @app.call(env)\n  end\nend\n")
     extra = {"config/application.rb": "module Demo\n  class Application < Rails::Application\n"
                                       "    config.middleware.use StampMw\n    config.middleware.use Rack::Deflater\n"
                                       "  end\nend\n",
@@ -451,7 +450,7 @@ MW = ("class IdentityMw\n  def initialize(app)\n    @app = app\n  end\n  def cal
 MW_WARDEN = ("class WardenMw\n  def initialize(app)\n    @app = app\n  end\n  def call(env)\n"
              "    env['warden'] = Object.new\n    @app.call(env)\n  end\nend\n")
 MW_HARMLESS = ("class StampMw\n  def initialize(app)\n    @app = app\n  end\n  def call(env)\n"
-               "    env['app.stamp'] = 1\n    @app.call(env)\n  end\nend\n")
+               "    @app.call(env)\n  end\nend\n")
 
 
 @pytest.mark.parametrize("mw,name", [(MW, "IdentityMw"), (MW_WARDEN, "WardenMw")])
@@ -679,33 +678,53 @@ def test_one_rule_serves_all_three_resolvers():
     import inspect
 
     from languages.ruby.engine import auth, auth_rack, identity
-    assert auth.method_taint is identity.method_taint and auth.stmts_taint is identity.stmts_taint
-    assert auth_rack.stmts_taint is identity.stmts_taint and auth_rack.owner_taint is identity.owner_taint
-    assert auth_rack.middleware_taint is identity.middleware_taint and auth.middleware_taint is identity.middleware_taint
+    assert auth.method_summary is identity.method_summary and auth.stmts_summary is identity.stmts_summary
+    assert auth_rack.stmts_summary is identity.stmts_summary and auth_rack.owner_summary is identity.owner_summary
+    assert auth_rack.Running is identity.Running and auth.Running is identity.Running
     for mod in (auth, auth_rack):
         src = inspect.getsource(mod)
         assert "SESSION_USER_KEYS" not in src and "_session_identity_target" not in src and "_IDENTITY_FAMILY" not in src
+    src = inspect.getsource(identity)
+    assert "_expr_identity" not in src and "target_identity" not in src and "_SESSION_WRITERS" not in src
 
 
-def test_unrecognised_assignment_node_that_writes_identity_is_read_through(tmp_path):
-    """A node kind made up for this test, an assignment with a lowered target, still counts: the rule does not rely
-    on a list of node types."""
+def _made_up(tmp_path, stmt):
     from languages.ruby.engine import identity
+    from languages.ruby.engine.project import get_project
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "a.rb").write_text("class A\nend\n", encoding="utf-8")
+    return identity.stmts_taint(get_project(tmp_path), None, [stmt], "x")
+
+
+def test_made_up_node_kinds_default_to_taint_when_a_handle_is_inside(tmp_path):
+    """A node kind made up for this test taints when a handle is anywhere inside it, and does not when it holds none."""
+    from languages.ruby.engine.ir import Expr, Stmt
+    session = Expr("call", 1, name="session")
+    plain = Expr("call", 1, name="foo")
+    with_handle = Expr("brand_new_kind", 1, value="v", args=[Expr("int", 1, value=1), session])
+    nested = Expr("other", 1, value="future_wrapper", args=[Expr("other", 1, value="inner", receiver=session)])
+    clean = Expr("brand_new_kind", 1, value="v", args=[Expr("int", 1, value=1), plain])
+    clean2 = Expr("other", 1, value="future_wrapper", args=[Expr("other", 1, value="inner", receiver=plain)])
+    assert _made_up(tmp_path, Stmt("expr", 1, expr=with_handle))
+    assert _made_up(tmp_path / "b", Stmt("expr", 1, expr=nested))
+    assert not _made_up(tmp_path / "c", Stmt("expr", 1, expr=clean))
+    assert not _made_up(tmp_path / "d", Stmt("expr", 1, expr=clean2))
+
+
+def test_made_up_statement_kind_defaults_to_taint_when_a_handle_is_inside(tmp_path):
+    from languages.ruby.engine.ir import Expr, Stmt
+    assert _made_up(tmp_path, Stmt("future_stmt", 1, expr=Expr("call", 1, name="request")))
+    assert not _made_up(tmp_path / "b", Stmt("future_stmt", 1, expr=Expr("call", 1, name="foo")))
+
+
+def test_made_up_assignment_form_with_an_identity_key_taints(tmp_path):
     from languages.ruby.engine.ir import Expr, Stmt
     tgt = Expr("call", 1, name="[]", receiver=Expr("call", 1, name="session"), args=[Expr("sym", 1, value="user_id")])
     made_up = Expr("other", 1, value="future_assignment_form", args=[tgt, Expr("int", 1, value=1)])
-    wrapped = Expr("other", 1, value="brand_new_wrapper", args=[Expr("array", 1, args=[Expr("lvar", 1, value="a"), tgt])])
-    assert identity.target_identity(wrapped)
-    assert identity._expr_identity(made_up, frozenset())
-    harmless_tgt = Expr("call", 1, name="[]", receiver=Expr("call", 1, name="session"), args=[Expr("sym", 1, value="locale")])
-    assert not identity._expr_identity(Expr("other", 1, value="future_assignment_form", args=[harmless_tgt]), frozenset())
-    assert not identity.target_identity(Expr("other", 1, value="brand_new_wrapper", args=[harmless_tgt]))
-    from languages.ruby.engine.project import get_project
-    (tmp_path / "a.rb").write_text("class A\nend\n", encoding="utf-8")
-    p = get_project(tmp_path)
-    assert identity.stmts_taint(p, None, [Stmt("expr", 1, expr=made_up)], "x")
-    assert not identity.stmts_taint(p, None, [Stmt("expr", 1, expr=Expr("other", 1, value="future_assignment_form",
-                                                                        args=[harmless_tgt]))], "x")
+    harmless = Expr("call", 1, name="[]", receiver=Expr("call", 1, name="session"), args=[Expr("sym", 1, value="locale")])
+    assert _made_up(tmp_path, Stmt("expr", 1, expr=made_up))
+    assert not _made_up(tmp_path / "b", Stmt("expr", 1, expr=Expr("other", 1, value="future_assignment_form",
+                                                                  args=[harmless, Expr("int", 1, value=1)])))
 
 
 @pytest.mark.parametrize("n", [50, 400])
@@ -731,3 +750,326 @@ def test_rails_callback_calling_a_project_class_method_is_read(tmp_path):
     harmless = "class Setup\n  def self.run(x = 1)\n    @z = x\n  end\nend\n"
     got = resolve(tmp_path / "b", action="index", app=app, ctrl=IDX, extra_files={"lib/setup.rb": harmless}).state
     assert got == PROTECTED
+
+
+# ===========================================================================================================
+# Round 6: a check is trusted only when every use of an identity handle before it is on the list of safe uses
+# ===========================================================================================================
+import json  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from languages.ruby.engine import identity  # noqa: E402
+from languages.ruby.engine.project import get_project  # noqa: E402
+
+_CASES = json.loads((Path(__file__).parent / "rb_identity_cases.json").read_text(encoding="utf-8"))
+
+
+def _states(tmp_path, c):
+    if c["kind"] == "rails":
+        a = resolve(tmp_path, action=c.get("action", "index"), app=c.get("app", ""), ctrl=c["ctrl"],
+                    **({"extra_files": c["extra_files"]} if "extra_files" in c else {}))
+        return {c.get("action", "index"): a.state}
+    _, rs = (sin if c["kind"] == "sin" else grp)(tmp_path, c["files"])
+    return {k: v.state for k, v in rs.items()}
+
+
+@pytest.mark.parametrize("c", _CASES, ids=[c["id"] for c in _CASES])
+def test_recorded_cases(tmp_path, c):
+    """Every readable bypass of the round 5 review is UNKNOWN, every ordinary route (and each check-first or
+    harmless twin) keeps its state. `note` marks the rows that are a decision for the controller."""
+    assert _states(tmp_path, c) == c["exp"]
+
+
+def test_bypass_rows_are_never_protected_except_control_routes():
+    for c in _CASES:
+        if c["fam"] == "bypass":
+            allowed = {"S41-two-routes-mixed": {"/b"}, "S14-cookies": {"/a"}}.get(c["id"], set())
+            assert all(v not in ("protected", "anonymous") for k, v in c["exp"].items() if k not in allowed), c["id"]
+
+
+# -- ordinary callbacks from real apps: they stay PROTECTED before a real check ---------------------------------
+ORDINARY = {
+    "locale": "I18n.locale = params[:locale] || I18n.default_locale",
+    "time-zone": "Time.zone = params[:tz] || 'UTC'",
+    "tenant-host": "@tenant = Tenant.find_by(host: request.host)",
+    "logging": "logger.info(\"path #{request.path}\")",
+    "sentry-user": "Sentry.set_user(id: session[:user_id])",
+    "sentry-context": "Sentry.set_context('req', { path: request.path })",
+    "request-id": "@request_id = request.headers['X-Request-Id']",
+    "store-location": "session[:forwarding_url] = request.original_url if request.get?",
+    "flash": "flash[:notice] = 'welcome'",
+    "theme-cookie": "cookies[:theme] = params[:theme] if params[:theme]",
+    "theme-cookie-permanent": "cookies.permanent[:theme] = 'dark'",
+    "breadcrumbs": "add_breadcrumb 'Home', root_path",
+    "page": "@page = params[:page]",
+    "feature-flag": "@beta = Flipper.enabled?(:beta)",
+    "response-header": "response.headers['X-Frame-Options'] = 'DENY'",
+    "csp": "response.set_header('Content-Security-Policy', \"default-src 'self'\")",
+    "remote-ip": "@ip = request.remote_ip",
+    "user-agent": "@mobile = request.user_agent.to_s.include?('Mobile')",
+    "cache": "expires_in 5.minutes",
+    "pagination": "@per = params[:per].to_i",
+    "session-read": "@last = session[:last_seen]",
+    "session-delete": "session.delete(:return_to)",
+    "session-copy": "session[:a] = session[:b]",
+    "reset-session": "reset_session if params[:reset]",
+    "cookie-read": "@seen = cookies[:seen]",
+    "current-user-read": "@me = current_user",
+}
+
+
+@pytest.mark.parametrize("name", sorted(ORDINARY))
+def test_ordinary_callback_before_a_check_stays_protected(tmp_path, name):
+    cu = "def current_user\n  @current_user ||= User.find_by(id: session[:user_id])\nend"
+    assert rails(tmp_path, cb_app("def cb\n  " + ORDINARY[name] + "\nend\n" + cu)) == PROTECTED
+
+
+# Ordinary code that uses a handle in a way the list of safe uses does not cover. It is UNKNOWN today: these are the
+# "safe uses to consider" of the round 6 report (a decision for the controller), not an extension of the list.
+SAFE_USES_TO_CONSIDER = {
+    "current-attributes-write": "Current.request_id = request.uuid",
+    "request-variant": "request.variant = :phone if params[:m]",
+    "request-subdomain": "@tenant = Tenant.find_by(subdomain: request.subdomain)",
+    "env-element": "@lang = request.env['HTTP_ACCEPT_LANGUAGE']",
+    "request-format": "request.format = :json",
+    "paper-trail-request": "PaperTrail.request.whodunnit = session[:user_id]",
+}
+
+
+@pytest.mark.parametrize("name", sorted(SAFE_USES_TO_CONSIDER))
+def test_safe_uses_to_consider_are_unknown_until_decided(tmp_path, name):
+    assert rails(tmp_path, cb_app("def cb\n  " + SAFE_USES_TO_CONSIDER[name] + "\nend")) == UNKNOWN
+
+
+# -- E1 e: an identity slot written from a trusted lookup only ----------------------------------------------
+SLOT_OK = {
+    "or-assign": "@current_user ||= User.find_by(id: session[:user_id])",
+    "assign": "@current_user = User.find_by(id: session[:user_id])",
+    "guarded": "@current_user = User.find(session[:user_id]) if session[:user_id]",
+    "signed-cookie": "@current_user ||= User.find_by(id: cookies.signed[:user_id])",
+    "nil": "@current_user = nil",
+    "or-keyword-precedence": "@current_user = User.find_by(id: session[:user_id]) or User.new",
+}
+SLOT_BAD = {
+    "params": "@current_user = User.find(params[:id])",
+    "or-fallback": "@current_user ||= User.find_by(id: session[:user_id]) || User.first",
+    "ternary": "@current_user = session[:user_id] ? User.find(session[:user_id]) : User.first",
+    "first": "@current_user = User.first",
+    "new": "@current_user = User.new",
+    "create": "@current_user = User.create(name: 'x')",
+    "literal": "@current_user = 1",
+    "true": "@current_user = true",
+    "headers": "@current_user = User.find_by(token: request.headers['X-Token'])",
+    "plain-cookie": "@current_user = User.find_by(id: cookies[:user_id])",
+    "rescue-value": "@current_user = (User.find(session[:user_id]) rescue User.first)",
+    "where-first": "@current_user = User.where(id: params[:id]).first",
+}
+_E_CHECK = "  def rl\n    redirect_to root_path unless @current_user\n  end\n"
+
+
+@pytest.mark.parametrize("name", sorted(SLOT_OK))
+def test_slot_written_from_a_trusted_lookup_stays_protected(tmp_path, name):
+    app = f"  before_action :cb\n  before_action :rl\n  def cb\n    {SLOT_OK[name]}\n  end\n" + _E_CHECK
+    assert rails(tmp_path, app) == PROTECTED
+
+
+@pytest.mark.parametrize("name", sorted(SLOT_BAD))
+def test_slot_written_from_anything_else_is_unknown(tmp_path, name):
+    app = f"  before_action :cb\n  before_action :rl\n  def cb\n    {SLOT_BAD[name]}\n  end\n" + _E_CHECK
+    assert rails(tmp_path, app) == UNKNOWN
+
+
+def test_non_slot_ivar_written_from_params_is_harmless(tmp_path):
+    app = "  before_action :cb\n  before_action :rl\n  def cb\n    @post = Post.find(params[:id])\n  end\n" + _E_CHECK
+    assert rails(tmp_path, app) == PROTECTED
+
+
+# -- E2: where earlier code comes from -----------------------------------------------------------------------
+def test_rails_route_level_authenticate_block_after_middleware_that_sets_warden_is_unknown(tmp_path):
+    mw = ("class AutoLogin\n  def initialize(app)\n    @app = app\n  end\n  def call(env)\n"
+          "    env['warden'].set_user(User.first)\n    @app.call(env)\n  end\nend\n")
+    cfg = "module Demo\n  class Application < Rails::Application\n    config.middleware.use AutoLogin\n  end\nend\n"
+    got = resolve(tmp_path, ctrl=IDX, routes="authenticate :user do\n  resources :posts\nend",
+                  extra_files={"config/application.rb": cfg, "lib/auto_login.rb": mw}).state
+    assert got == UNKNOWN
+    reset_cache()
+    plain = resolve(tmp_path / "b", ctrl=IDX, routes="authenticate :user do\n  resources :posts\nend").state
+    assert plain == PROTECTED
+
+
+def test_rails_middleware_in_config_ru_counts(tmp_path):
+    mw = ("class Seed\n  def initialize(app)\n    @app = app\n  end\n  def call(e)\n"
+          "    e['rack.session'][:user_id] = 1\n    @app.call(e)\n  end\nend\n")
+    files = {"config.ru": "require './lib/seed'\nuse Seed\nrun Rails.application\n", "lib/seed.rb": mw}
+    assert resolve(tmp_path, app=GUARD, ctrl=IDX, extra_files=files).state == UNKNOWN
+
+
+def test_middleware_code_after_the_app_call_does_not_count(tmp_path):
+    mw = ("class After\n  def initialize(app)\n    @app = app\n  end\n  def call(env)\n"
+          "    status, headers, body = @app.call(env)\n    env['rack.session'][:user_id] = 1\n"
+          "    [status, headers, body]\n  end\nend\n")
+    cfg = "module Demo\n  class Application < Rails::Application\n    config.middleware.use After\n  end\nend\n"
+    got = resolve(tmp_path, app=GUARD, ctrl=IDX, extra_files={"config/application.rb": cfg, "lib/after.rb": mw}).state
+    assert got == PROTECTED
+
+
+@pytest.mark.parametrize("hook,body", [
+    ("after_set_user", "|user, auth, opts|\n  auth.session[:user_id] = 1"),
+    ("on_request", "|proxy|\n  proxy.set_user(User.first)"),
+    ("before_failure", "|env, opts|\n  env['rack.session'][:user_id] = 1"),
+])
+def test_warden_hook_that_uses_its_proxy_unsafely_taints_devise_checks(tmp_path, hook, body):
+    init = f"Warden::Manager.{hook} do {body}\nend\n"
+    assert resolve(tmp_path, app=GUARD, ctrl=IDX, extra_files={"config/initializers/warden.rb": init}).state == UNKNOWN
+
+
+def test_harmless_warden_hook_stays_protected(tmp_path):
+    init = "Warden::Manager.after_set_user do |user, auth, opts|\n  user.touch\nend\n"
+    assert resolve(tmp_path, app=GUARD, ctrl=IDX, extra_files={"config/initializers/warden.rb": init}).state == PROTECTED
+
+
+def test_grape_middleware_in_a_grandparent_mount_counts(tmp_path):
+    files = {
+        "app/mw.rb": MW,
+        "app/root.rb": "class Root < Grape::API\n  use IdentityMw\n  mount Mid\nend\n",
+        "app/mid.rb": "class Mid < Grape::API\n  mount API\nend\n",
+        "app/api.rb": "class API < Grape::API\n" + G_GUARD + G_GET + "end\n",
+    }
+    _, r = grp(tmp_path, files)
+    assert r["/ping"].state == UNKNOWN
+
+
+# -- E1 safe uses: pairs ---------------------------------------------------------------------------------------
+@pytest.mark.parametrize("body", [
+    "session[:locale] = params[:l]",
+    "cookies.signed[:pref] = 'x'",
+    "cookies.encrypted[:pref] = 'x'",
+    "session.delete(:return_to)",
+    "reset_session",
+])
+def test_safe_handle_uses_stay_protected(tmp_path, body):
+    assert rails(tmp_path, cb_app("def cb\n  " + body + "\nend")) == PROTECTED
+
+
+@pytest.mark.parametrize("body", [
+    "session[k] = 1",
+    "session[:locale] = session",
+    "session.clear",
+    "session.to_h",
+    "x = session",
+    "foo(session)",
+    "[request]",
+    "session.each { |k, v| v }",
+    "env['x'] = 1",
+    "cookies[:user_id] = 1",
+    "cookies.signed[:auth_token] = 1",
+    "Thread.current[:user] = 1",
+    "warden.set_user(User.first)",
+    "binding",
+    "eval('1')",
+    "instance_variable_set(name, 1)",
+    "send(params[:m])",
+    "foo(self)",
+    "@x = self",
+    "instance_eval { @current_user = 1 }",
+])
+def test_every_other_use_of_a_handle_taints(tmp_path, body):
+    assert rails(tmp_path, cb_app("def cb\n  " + body + "\nend")) == UNKNOWN
+
+
+def test_project_method_that_only_reads_a_handle_is_safe_and_one_that_writes_is_not(tmp_path):
+    ok = "def cb\n  t(session)\nend\ndef t(s)\n  @n = s[:locale]\nend"
+    bad = "def cb\n  t(session)\nend\ndef t(s)\n  s[:user_id] = 1\nend"
+    assert rails(tmp_path, cb_app(ok)) == PROTECTED
+    reset_cache()
+    assert rails(tmp_path / "b", cb_app(bad)) == UNKNOWN
+
+
+def test_receiverless_call_to_unreadable_code_keeps_todays_result_unless_a_handle_is_passed(tmp_path):
+    """Open question Q4: code the engine cannot read."""
+    assert rails(tmp_path, cb_app("def cb\n  prepare_stuff\nend")) == PROTECTED
+    reset_cache()
+    assert rails(tmp_path / "b", cb_app("def cb\n  prepare_stuff(session)\nend")) == UNKNOWN
+    reset_cache()
+    assert rails(tmp_path / "c", cb_app("def cb\n  become_somebody\nend")) == UNKNOWN
+
+
+# -- E3: cost --------------------------------------------------------------------------------------------------
+def _engine(tmp_path, files):
+    for rel, t in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(t, encoding="utf-8")
+    reset_cache()
+    return get_project(tmp_path)
+
+
+@pytest.mark.parametrize("n", [3, 1200])
+def test_helper_chain_gives_the_same_answer_whatever_its_length(tmp_path, n):
+    chain = "".join(f"  def h{i}\n    h{i + 1}\n  end\n" for i in range(n))
+    bad = chain + f"  def h{n}\n    session[:user_id] = 1\n  end\n"
+    assert rails(tmp_path / "bad", "  before_action :cb\n" + GUARD + "  def cb\n    h0\n  end\n" + bad) == UNKNOWN
+    reset_cache()
+    ok = chain + f"  def h{n}\n    @z = 1\n  end\n"
+    assert rails(tmp_path / "ok", "  before_action :cb\n" + GUARD + "  def cb\n    h0\n  end\n" + ok) == PROTECTED
+
+
+def test_chain_work_is_once_per_method(tmp_path):
+    n = 300
+    meths = "".join(f"  def h{i}\n    h{i + 1}\n  end\n" for i in range(n)) + f"  def h{n}\n    @z = 1\n  end\n"
+    src = "class ApplicationController < ActionController::Base\n  def cb\n    h0\n  end\n" + meths + "end\n"
+    p = _engine(tmp_path, {"app/controllers/application_controller.rb": src})
+    eng = identity.engine(p)
+    identity.method_summary(p, "ApplicationController", "cb")
+    first = eng.analyses
+    identity.method_summary(p, "ApplicationController", "cb")
+    assert eng.analyses == first and first <= 2 * n + 20
+
+
+def test_cycle_and_diamond_are_solved_once(tmp_path):
+    cyc = "".join(f"  def c{i}\n    c{(i + 1) % 50}\n    @z = {i}\n  end\n" for i in range(50))
+    dia = ("  def top\n    left\n    right\n  end\n  def left\n    bottom\n  end\n  def right\n    bottom\n  end\n"
+           "  def bottom\n    session[:user_id] = 1\n  end\n")
+    src = "class ApplicationController < ActionController::Base\n" + cyc + dia + "end\n"
+    p = _engine(tmp_path, {"app/controllers/application_controller.rb": src})
+    eng = identity.engine(p)
+    assert identity.method_summary(p, "ApplicationController", "c0").univ is None
+    assert eng.analyses <= 200
+    s = identity.method_summary(p, "ApplicationController", "top")
+    assert s.univ is not None and eng.analyses <= 260
+
+
+@pytest.mark.parametrize("n", [100, 200])
+def test_filters_and_routes_cost_is_not_a_product_sinatra(tmp_path, n):
+    filters = "".join(f"  before do\n    @f{i} = {i}\n  end\n" for i in range(n))
+    routes = "".join(f"  get '/r{i}' do\n    'a'\n  end\n" for i in range(n))
+    src = BASE + "class App < Sinatra::Base\n" + filters + routes + "end\n"
+    _, r = sin(tmp_path, {"app.rb": src})
+    eng = identity.engine(get_project(tmp_path))
+    assert len(r) == n
+    assert eng.analyses <= 4 * n + 50
+
+
+@pytest.mark.parametrize("n", [100, 200])
+def test_filters_and_routes_cost_is_not_a_product_grape(tmp_path, n):
+    filters = "".join(f"  before do\n    @f{i} = {i}\n  end\n" for i in range(n))
+    routes = "".join(f"  get :r{i} do\n    1\n  end\n" for i in range(n))
+    _, r = grp(tmp_path, {"app/api.rb": "class API < Grape::API\n" + filters + routes + "end\n"})
+    eng = identity.engine(get_project(tmp_path))
+    assert len(r) == n
+    assert eng.analyses <= 4 * n + 50
+
+
+@pytest.mark.parametrize("n", [100, 200])
+def test_callbacks_and_actions_cost_is_not_a_product_rails(tmp_path, n):
+    from test_rb_auth_rails import setup
+
+    from languages.ruby.engine.auth import resolve_rails
+    from languages.ruby.engine.rails_routes import rails_routes, resolve_action
+    cbs = "".join(f"  before_action :c{i}\n" for i in range(n))
+    defs = "".join(f"  def c{i}\n    @x{i} = {i}\n  end\n" for i in range(n))
+    acts = "".join(f"  def a{i}\n    @a = {i}\n  end\n" for i in range(n))
+    routes = "\n".join(f"get '/a{i}', to: 'posts#a{i}'" for i in range(n))
+    p = setup(tmp_path, ctrl=cbs + defs + acts, routes=routes)
+    for r in rails_routes(p):
+        resolve_rails(p, r, resolve_action(p, r))
+    assert identity.engine(p).analyses <= 4 * n + 50

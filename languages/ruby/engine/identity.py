@@ -1,400 +1,984 @@
-"""One rule for Rails, Sinatra and Grape: code that runs BEFORE a check and may set the identity makes that check
-untrusted.
+"""One rule for Rails, Sinatra and Grape: a check is trusted only when everything that runs before it uses the
+request's identity HANDLES in a short list of safe ways. Everything else taints.
 
-A route is only PROTECTED when an authenticator provably applies. If something that runs earlier on the same
-request may establish who the caller is (a session write, `sign_in`, a Warden `set_user`, an identity ivar ...),
-the check that follows only tests what the earlier code put there, so the route is UNKNOWN. The resolvers
-(`auth.resolve_rails`, `auth_rack.resolve_sinatra`, `auth_rack.resolve_grape`) keep one running `taint` while they
-walk the code in the order the framework runs it, and refuse to trust a check once it is set. Code that runs after
-the check never taints it.
+Handles (the only way earlier code can change who the caller is):
+  `session`, `request`, `env`, `warden`, `cookies`, `reset_session`, `binding`; `self` (the controller, app or
+  endpoint) when passed on, returned or stored; `Current` and other CurrentAttributes classes; `Thread.current` and
+  `Fiber[]`; `Warden` / `Warden::Manager`; the known identity setters (`sign_in`, `login`, ...). Anything derived from
+  a handle is a handle (a local, a parameter, a return value, an element of `env`), and so is `x.session`,
+  `x.request`, `x.env`, `x.warden` or `x.cookies` on any receiver.
+Identity slots: every ivar, cvar, gvar, constant and session / cookie / env key the check (or an identity method) reads,
+plus `@current_*` and the IDENTITY_IVARS set.
 
-What counts, wherever it appears (a statement, an expression, a parameter default, a block or lambda body, and
-every project method or helper it calls, at any depth):
-  * an assignment to an identity target: an identity ivar, an identity setter (`self.user = x`), `session[:uid]`
-    (also through `request.session`, `env['rack.session']` or a local alias of the session), `env['warden']`;
-    nested, splat and multiple-assignment targets included; as a statement or inside an expression;
-  * a call that sets the identity: `sign_in`, `login`, `set_user` ..., `session.store(:uid, x)`,
-    `session.merge!(uid: x)`;
-  * a call to a project method that is only partially analysed, or to an unresolved identity-family name.
-Harmless code does not count: reading the session, `session[:locale] = ...`, a non-identity ivar, logging, an
-ordinary default.
+A use of a handle, or a write to an identity slot, taints every check that runs after it, unless it is one of the safe
+uses a-g of the round 6 brief (see the README, "Identity set before a check"). There is no list of unsafe forms: a
+node kind the walker does not know taints when a handle or a slot appears anywhere inside it.
 
-Not readable: a callback or filter whose source cannot be found (no project definition, a non-literal callback)
-is not read; the resolvers keep their earlier result for it, except for the identity-family names above.
+Cost: every method is analysed once per (class, helper set, parameter handles) and the results are kept in the
+project, so a route costs a lookup. Calls are followed through a work queue (no recursion over the call graph); a
+cycle is solved as a fixed point.
 """
 from __future__ import annotations
 
 import re
+from collections import deque
 
-from languages.ruby.engine.deny import expr_tree, stmt_exprs, walk_stmts
-from languages.ruby.engine.ir import Expr, MethodIR, Stmt, default_stmts
+from languages.ruby.engine.deny import (_assignments, _index, _LOOKUP_METHODS, _Run, expr_tree, stmt_exprs,
+                                        walk_stmts)
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, IDENTITY_IVARS, IDENTITY_SETTERS, KNOWN_AUTHENTICATORS,
-                                          SESSION_USER_KEYS, auth_like)
+                                          REQUEST_READS, SESSION_USER_KEYS, SIGNED_IN_PRED_RE, USER_VALUE_RE, auth_like)
 
 IDENTITY_FAMILY_RE = re.compile(
     r"(?:sign_?in|log_?in|login|impersonat|become|switch_user|as_user|set_user|set_current|authenticate_from|"
     r"from_token|from_session|from_cookie|remember_me|restore_user)")
 
-_SESSION_WRITERS = {"store", "update", "merge!", "replace", "[]="}
+EMPTY: frozenset = frozenset()
+_ATTR = {"session": "S", "request": "R", "env": "E", "warden": "W", "cookies": "C"}
+_ATTR_DESC = {"S": "session", "R": "request", "E": "env", "W": "warden", "C": "cookies", "F": "self", "K": "Current",
+              "T": "Thread.current"}
+_REQUEST_ATTRS = REQUEST_READS - {"env", "session", "cookies"}
+_JARS = {"signed", "encrypted", "permanent", "signed_or_encrypted"}
+_READ_ONLY = {"present?", "blank?", "nil?", "to_s", "==", "!=", "===", "<=>", "eql?", "equal?"}
 _DISPATCH = {"send", "public_send", "__send__", "try", "try!"}
-_ENV_KEY_RE = re.compile(r"warden|rack\.session|remote_user|user|auth|session|identity|token|login", re.I)
-_REQUEST_NAMES = {"request", "req"}
+_STRING_EVALS = {"eval", "instance_eval", "class_eval", "module_eval", "instance_exec", "class_exec", "module_exec"}
+_TRANSPARENT = {"conditional", "splat", "hash_splat"}
+_ROOT_MARKS = ("*", "&")
+SESSION_LIKE = frozenset("SC")
 
 
 def _lit(e: Expr | None) -> str | None:
     return str(e.value) if e is not None and e.kind in ("sym", "str") and isinstance(e.value, str) else None
 
 
-def _bare(e: Expr | None) -> str | None:
-    """The name of a local variable or a receiver-less call without arguments (`env` may be either)."""
+def _pname(p: str) -> str:
+    return p.lstrip("*&").rstrip(":")
+
+
+def _handle_const(project: RubyProject, name: str) -> str | None:
+    n = name.lstrip(":")
+    if n in ("Warden", "Warden::Manager"):
+        return "W"
+    if n == "Fiber":
+        return "T"
+    if n == "Current" or n.endswith("::Current"):
+        return "K"
+    full = project.resolve_const(n, []) or (n if n in project.classes else None)
+    if full is not None and any(a.lstrip(":").endswith("CurrentAttributes") for a in project.ancestors(full)):
+        return "K"
+    return None
+
+
+class Summary:
+    """What running a unit of code may do to the identity. `univ`: the first unsafe use of a handle (taints every
+    check). `writes`: identity-slot candidates written (slot name -> why); only a check that reads that slot is
+    tainted. `reads`: slot names it reads. `ret`: handles it may return. `yld`: handles it may yield."""
+    __slots__ = ("univ", "writes", "reads", "ret", "yld")
+
+    def __init__(self) -> None:
+        self.univ: str | None = None
+        self.writes: dict[str, str] = {}
+        self.reads: set[str] = set()
+        self.ret: frozenset = EMPTY
+        self.yld: frozenset = EMPTY
+
+    def same(self, o: "Summary") -> bool:
+        return (self.univ == o.univ and self.writes.keys() == o.writes.keys() and self.reads == o.reads
+                and self.ret == o.ret and self.yld == o.yld)
+
+
+class _Unit:
+    def __init__(self, key, kind, obj, cls, helpers, pk, self_h, label, mw=False):
+        self.key, self.kind, self.obj, self.cls, self.helpers = key, kind, obj, cls, helpers
+        self.pk, self.self_h, self.label, self.mw = pk, self_h, label, mw
+
+
+class _Engine:
+    def __init__(self, project: RubyProject):
+        self.project = project
+        self.idx = _index(project)
+        self.sums: dict[object, Summary] = {}
+        self.units: dict[object, _Unit] = {}
+        self.deps: dict[object, set] = {}
+        self.work: deque = deque()
+        self.keep: list = []            # objects whose id() is part of a key stay alive
+        self.analyses = 0
+        self.ivars = frozenset(IDENTITY_IVARS) | frozenset(self.idx.identity_ivars)
+        self.aliases: dict[str, set[str]] = {}
+        self.dyn: dict[str, list[MethodIR]] = {}
+        self.attrs: dict[str, dict[str, str]] = {}      # class -> accessor name -> ivar
+        self._scan_dynamic()
+        self._gslots: frozenset | None = None
+
+    # -- project-wide dynamic definitions --------------------------------------------------------------------------
+    def _scan_dynamic(self) -> None:
+        for f in self.project.files.values():
+            for c in f.classes:
+                bodies = list(c.body) + list(c.concern_included)
+                for m in c.methods + c.concern_class_methods:
+                    bodies += default_stmts(m) + m.body
+                for st in walk_stmts(bodies):
+                    for e in stmt_exprs(st):
+                        self._dyn_expr(c.name, e)
+            tops = list(f.top)
+            for m in f.top_methods:
+                tops += default_stmts(m) + m.body
+            for st in walk_stmts(tops):
+                for e in stmt_exprs(st):
+                    self._dyn_expr("", e)
+
+    def _dyn_expr(self, cname: str, e: Expr) -> None:
+        if e.kind == "other" and e.value == "alias" and len(e.args) >= 2:
+            a, b = _name(e.args[0]), _name(e.args[1])
+            if a and b:
+                self.aliases.setdefault(a, set()).add(b)
+        elif e.kind == "call" and e.receiver is None:
+            if e.name == "alias_method" and len(e.args) >= 2:
+                a, b = _lit(e.args[0]), _lit(e.args[1])
+                if a and b:
+                    self.aliases.setdefault(a, set()).add(b)
+            elif e.name == "define_method" and e.args and e.block is not None:
+                n = _lit(e.args[0])
+                if n:
+                    b = e.block
+                    self.dyn.setdefault(n, []).append(MethodIR(cname, n, False, list(b.params), b.body, "", b.line,
+                                                               b.end_line, "public", False, dict(b.defaults)))
+            elif e.name in ("attr_accessor", "attr_reader", "attr_writer"):
+                for a in e.args:
+                    n = _lit(a)
+                    if n:
+                        d = self.attrs.setdefault(cname, {})
+                        if e.name != "attr_writer":
+                            d[n] = "@" + n
+                        if e.name != "attr_reader":
+                            d[n + "="] = "@" + n
+
+    def alias_names(self, name: str) -> list[str]:
+        out, todo = [name], [name]
+        while todo:
+            for t in self.aliases.get(todo.pop(), ()):
+                if t not in out:
+                    out.append(t)
+                    todo.append(t)
+        return out
+
+    def attr(self, cls: str | None, name: str) -> str | None:
+        if cls is None:
+            return None
+        for a in self.project.ancestors(cls):
+            hit = self.attrs.get(a, {}).get(name)
+            if hit:
+                return hit
+        return None
+
+    # -- units -------------------------------------------------------------------------------------------------------
+    def _register(self, u: _Unit) -> _Unit:
+        have = self.units.get(u.key)
+        if have is not None:
+            return have
+        self.units[u.key] = u
+        self.sums[u.key] = Summary()
+        self.work.append(u.key)
+        return u
+
+    def method_unit(self, m: MethodIR, cls, helpers, pk, self_h, label="", mw=False) -> _Unit:
+        hk = frozenset(id(x) for x in (helpers or {}).values())
+        key = ("m", id(m), cls, hk, pk, self_h, mw)
+        if key not in self.units:
+            self.keep.append(m)
+        return self._register(_Unit(key, "m", m, cls, helpers or {}, pk, self_h, label or m.name, mw))
+
+    def block_unit(self, b: Block, cls, helpers, pk, self_h, label="block") -> _Unit:
+        hk = frozenset(id(x) for x in (helpers or {}).values())
+        key = ("b", id(b), cls, hk, pk, self_h)
+        if key not in self.units:
+            self.keep.append(b)
+        return self._register(_Unit(key, "b", b, cls, helpers or {}, pk, self_h, label))
+
+    def stmts_unit(self, stmts: list[Stmt], cls, helpers, self_h, label, kind="s") -> _Unit:
+        hk = frozenset(id(x) for x in (helpers or {}).values())
+        key = (kind, tuple(_skey(s) for s in stmts), cls, hk, self_h)
+        if key not in self.units:
+            self.keep.append(list(stmts))
+        return self._register(_Unit(key, kind, list(stmts), cls, helpers or {}, (), self_h, label))
+
+    def need(self, u: _Unit, caller_key) -> Summary:
+        u = self._register(u)
+        self.deps.setdefault(u.key, set()).add(caller_key)
+        return self.sums[u.key]
+
+    def solve(self) -> None:
+        while self.work:
+            k = self.work.popleft()
+            u = self.units[k]
+            self.analyses += 1
+            new = _Walker(self, u).run()
+            if not new.same(self.sums[k]):
+                self.sums[k] = new
+                for d in self.deps.get(k, ()):
+                    if d not in self.work:
+                        self.work.append(d)
+
+    def summary(self, u: _Unit) -> Summary:
+        u = self._register(u)
+        self.solve()
+        return self.sums[u.key]
+
+    # -- slots -----------------------------------------------------------------------------------------------------
+    def global_slots(self) -> frozenset:
+        if self._gslots is None:
+            names: set[str] = set(self.ivars)
+            for n, ms in self.idx.defs.items():
+                if USER_VALUE_RE.match(n) or SIGNED_IN_PRED_RE.match(n):
+                    for m in ms:
+                        names |= self.summary(self.method_unit(m, m.owner or None, None, (), True)).reads
+            self._gslots = frozenset(names)
+        return self._gslots
+
+
+def _skey(s: Stmt) -> tuple:
+    """A key for a statement that survives `default_stmts` and `exprs_summary` building fresh Stmt objects around the
+    IR's own expressions."""
+    tv = getattr(s.target, "value", None) if s.kind in ("assign", "opassign") else id(s.target)
+    own = () if s.kind in ("assign", "opassign", "expr") else (id(s.then), id(s.orelse))
+    return (s.kind, s.line, id(s.expr), id(s.cond), tv) + own
+
+
+def _name(e: Expr | None) -> str | None:
     if e is None:
         return None
-    if e.kind == "lvar":
-        return str(e.value)
-    if e.kind == "call" and e.receiver is None and not e.args and e.block is None:
+    if e.kind in ("sym", "str") and isinstance(e.value, str):
+        return e.value
+    if e.kind == "call" and e.receiver is None and not e.args:
         return e.name
     return None
 
 
-def _is_request(e: Expr | None) -> bool:
-    return e is not None and (e.kind == "self" or _bare(e) in _REQUEST_NAMES)
+class _Walker:
+    def __init__(self, eng: _Engine, u: _Unit):
+        self.eng, self.u, self.project = eng, u, eng.project
+        self.cls, self.helpers, self.self_h, self.key = u.cls, u.helpers, u.self_h, u.key
+        self.s = Summary()
+        self.loc: dict[str, frozenset] = {}
+        self.ret: frozenset = EMPTY
+        self.cut = False
+        self._loc_exprs: dict | None = None
+        self._run: _Run | None = None
+        self.body: list[Stmt] = []
 
+    # -- plumbing ----------------------------------------------------------------------------------------------------
+    def bad(self, why: str, line: int = 0) -> None:
+        if self.s.univ is None:
+            self.s.univ = f"{self.u.label}{' line %d' % line if line else ''}: {why}"
 
-def _is_env(e: Expr | None) -> bool:
-    """`env`, `request.env` or `req.env`."""
-    if e is None:
-        return False
-    if _bare(e) == "env":
-        return True
-    return e.kind == "call" and e.name == "env" and not e.args and _is_request(e.receiver)
+    def use(self, kinds: frozenset, why: str, line: int) -> None:
+        if kinds:
+            self.bad(f"{why} ({_desc(kinds)})", line)
 
+    def write(self, name: str, line: int, why: str = "writes") -> None:
+        self.s.writes.setdefault(name, f"{self.u.label} line {line}: {why} {name}")
 
-def _name_of(e: Expr | None) -> str | None:
-    if e is None:
-        return None
-    if e.kind in ("lvar", "ivar", "cvar", "gvar"):
-        return str(e.value)
-    return None
+    def run(self) -> Summary:
+        u = self.u
+        if u.kind == "m":
+            m: MethodIR = u.obj
+            if m.partial:
+                self.bad("method is partially analysed", m.line)
+                return self.s
+            self.body = m.body
+            self.bind_params(m.params, u.pk)
+            for n, e in m.defaults.items():
+                self.assign(Expr("lvar", e.line, value=n), self.ev(e), e, "=", e.line)
+            self.stmts(m.body)
+        elif u.kind == "dm":                       # defaults only (the check's own code is judged by deny.py)
+            m = u.obj
+            self.bind_params(m.params, u.pk)
+            for n, e in m.defaults.items():
+                self.assign(Expr("lvar", e.line, value=n), self.ev(e), e, "=", e.line)
+            self.defaults_of_calls(m.body)
+        elif u.kind == "ds":                       # a guard statement: only the defaults of what it calls
+            self.body = u.obj
+            self.defaults_of_calls(u.obj)
+        elif u.kind == "b":
+            b: Block = u.obj
+            self.body = b.body
+            self.bind_params(b.params, u.pk)
+            for n, e in b.defaults.items():
+                self.assign(Expr("lvar", e.line, value=n), self.ev(e), e, "=", e.line)
+            self.stmts(b.body)
+        else:
+            self.body = u.obj
+            self.stmts(u.obj)
+        self.s.ret = self.ret
+        return self.s
 
+    def bind_params(self, params: list[str], pk) -> None:
+        for i, p in enumerate(params):
+            self.loc[_pname(p)] = pk[i] if i < len(pk) else EMPTY
 
-def is_session(e: Expr | None, aliases: frozenset[str] = frozenset()) -> bool:
-    """The session, however it is reached: `session`, `request.session`, `env['rack.session']`, or a name that was
-    assigned one of those."""
-    if e is None:
-        return False
-    n = _name_of(e)
-    if n is not None:
-        return n in aliases
-    if e.kind == "call" and e.name == "session" and not e.args:
-        return e.receiver is None or _is_request(e.receiver)
-    if e.kind == "call" and e.name == "[]" and len(e.args) == 1 and _is_env(e.receiver):
-        return _lit(e.args[0]) == "rack.session"
-    return False
-
-
-def _session_key_identity(k: Expr | None) -> bool:
-    """A session key that may hold the identity: a non-literal key, one of the known keys, or one whose text is
-    auth-like (`:logged_in`, `:is_admin`). `:locale` is not."""
-    s = _lit(k)
-    if s is None:
-        return True
-    return s in SESSION_USER_KEYS or s.lower() in SESSION_USER_KEYS or auth_like(s)
-
-
-def _env_key_identity(k: Expr | None) -> bool:
-    s = _lit(k)
-    return s is None or bool(_ENV_KEY_RE.search(s))
-
-
-def _session_aliases(stmts: list[Stmt]) -> frozenset[str]:
-    """Names that hold the session (`s = session`), found by a fixpoint over the statements' assignments."""
-    found: set[str] = set()
-    while True:
-        before = len(found)
+    def defaults_of_calls(self, stmts: list[Stmt]) -> None:
         for st in walk_stmts(stmts):
-            if st.kind in ("assign", "opassign") and st.target is not None and st.expr is not None:
-                n = _name_of(st.target)
-                if n is not None and is_session(st.expr, frozenset(found)):
-                    found.add(n)
-        if len(found) == before:
-            return frozenset(found)
+            for e in stmt_exprs(st):
+                if e.kind != "call":
+                    continue
+                if e.block is not None:
+                    for n, d in e.block.defaults.items():
+                        self.assign(Expr("lvar", d.line, value=n), self.ev(d), d, "=", d.line)
+                bare = e.receiver is None or e.receiver.kind == "self"
+                for m, cls, _sh in self.resolve(e, e.name, bare, e.receiver):
+                    hk = tuple(sorted(id(x) for x in self.helpers.values()))
+                    self.eng.keep.append(m)
+                    u = _Unit(("dm", id(m), cls, hk), "dm", m, cls, self.helpers, (), True, m.name)
+                    self.merge(self.eng.need(u, self.key), m.name, e.line)
 
+    def merge(self, s: Summary, label: str, line: int) -> None:
+        if s.univ and self.s.univ is None:
+            self.s.univ = f"{self.u.label} line {line} -> {label}: {s.univ}"
+        for n, r in s.writes.items():
+            self.s.writes.setdefault(n, f"{self.u.label} -> {label}: {r}")
+        self.s.reads |= s.reads
 
-def target_identity(t: Expr | None, aliases: frozenset[str] = frozenset(),
-                    ivars: frozenset[str] | set[str] = IDENTITY_IVARS) -> bool:
-    """Does assigning to target `t` (any depth, any kind) write the identity? Targets of a kind that is not
-    recognised are looked through: every sub-expression of an unknown node is tested."""
-    if t is None:
-        return False
-    if t.kind == "ivar":
-        return t.value in ivars
-    if t.kind in ("lvar", "cvar", "gvar", "const"):
-        return False
-    if t.kind == "call":
-        if t.name in IDENTITY_SETTERS or t.name + "=" in IDENTITY_SETTERS:
-            return True
-        k = t.args[0] if t.args else None
-        if t.name == "[]" and t.receiver is not None:
-            if is_session(t.receiver, aliases):
-                return _session_key_identity(k)
-            if _is_env(t.receiver):
-                return _env_key_identity(k)
+    # -- statements --------------------------------------------------------------------------------------------------
+    def stmts(self, lst: list[Stmt]) -> None:
+        for s in lst:
+            if self.cut:
+                return
+            self.stmt(s)
+
+    def stmt(self, s: Stmt) -> None:
+        k = s.kind
+        if k in ("assign", "opassign"):
+            self.assign(s.target, self.ev(s.expr), s.expr, s.op or "=", s.line)
+        elif k in ("expr", "return", "break", "next"):
+            self.ret |= self.ev(s.expr)
+        elif k == "yield":
+            self.ev(s.expr)
+        elif k == "if":
+            self.use(self.ev(s.cond), "handle used as a condition", s.line)
+            self.stmts(s.then)
+            self.stmts(s.orelse)
+        elif k == "case":
+            self.use(self.ev(s.expr), "handle used as a case subject", s.line)
+            self.stmts(s.then)
+            self.stmts(s.orelse)
+        elif k == "loop":
+            self.use(self.ev(s.cond), "handle used as a loop condition", s.line)
+            if s.target is not None:
+                self.assign(s.target, EMPTY, None, "=", s.line)
+            self.stmts(s.then)
+        elif k == "begin":
+            self.stmts(s.then)
+            for r in s.rescues:
+                if r.var:
+                    self.loc[r.var.lstrip("@$")] = EMPTY
+                self.stmts(r.body)
+            self.stmts(s.orelse)
+            self.stmts(s.ensure)
+        else:
+            for root in (s.target, s.expr, s.cond):
+                self.use(self.ev(root), f"handle inside an unrecognised statement kind ({k})", s.line)
+                self.touch(root, s.line)
+            self.stmts(s.then)
+            self.stmts(s.orelse)
+            self.stmts(s.ensure)
+            for r in s.rescues:
+                self.stmts(r.body)
+
+    def touch(self, e: Expr | None, line: int) -> None:
+        """A node kind that is not recognised: every ivar, cvar, gvar and constant inside counts as written."""
+        for x in expr_tree(e):
+            if x.kind in ("ivar", "cvar", "gvar", "const"):
+                self.write(str(x.value), line, "appears in an unrecognised node, counts as writing")
+
+    # -- assignment --------------------------------------------------------------------------------------------------
+    def assign(self, t: Expr | None, vk: frozenset, rhs: Expr | None, op: str, line: int) -> None:
+        if t is None:
+            return
+        k = t.kind
+        if k == "lvar" or (k == "call" and t.receiver is None and not t.args and t.block is None):
+            n = str(t.value) if k == "lvar" else t.name
+            if vk:
+                self.bad(f"a handle is stored in the local {n} ({_desc(vk)})", line)
+            self.loc[n] = self.loc.get(n, EMPTY) | vk
+        elif k in ("ivar", "cvar", "gvar", "const"):
+            n = str(t.value)
+            if vk:
+                self.bad(f"a handle is stored in {n} ({_desc(vk)})", line)
+            elif not (op in ("=", "||=") and self.trusted_rhs(rhs)):
+                self.write(n, line)
+        elif k == "array":
+            for x in t.args:
+                self.assign(x, vk, None, "=", line)
+        elif k == "other" and t.value in ("splat", "hash_splat", "mlhs") and t.args:
+            for x in t.args:
+                self.assign(x, vk, None, "=", line)
+        elif k == "call":
+            setter = "[]=" if t.name == "[]" else t.name + "="
+            fake = Expr("call", t.line, receiver=t.receiver, name=setter, args=list(t.args), kwargs=dict(t.kwargs),
+                        safe_nav=t.safe_nav)
+            self.call(fake, extra=[vk])
+        else:
+            self.use(vk, "a handle is assigned to an unrecognised target", line)
+            self.bad("assignment to an unrecognised target", line) if _mentions_slot_or_handle(self, t) else None
+            self.touch(t, line)
+
+    # -- trusted lookup (round 6, E1 e) ---------------------------------------------------------------------------------
+    def trusted_rhs(self, e: Expr | None) -> bool:
+        if e is None:
             return False
+        if _forbidden_rhs(e):
+            return False
+        if self._run is None:
+            self._run = _Run(self.project, self.cls, 0, "", self.helpers or None)
+            self._loc_exprs = _assignments(self.body)[0] if self.body else {}
+        return self._trusted(e, 0)
+
+    def _trusted(self, e: Expr, depth: int) -> bool:
+        if depth > 6:
+            return False
+        r = self._run
+        if e.kind in ("nil", "false"):
+            return True
+        if e.kind != "call" or e.block is not None or e.block_pass is not None:
+            return False
+        n = e.name
+        if n in ("&&", "and") and e.receiver is not None and len(e.args) == 1:
+            left = e.receiver
+            return (r._pure(left) or self._trusted(left, depth + 1)) and self._trusted(e.args[0], depth + 1)
+        if n in _LOOKUP_METHODS and e.receiver is not None and e.receiver.kind == "const":
+            r._client_key = ""
+            return r._lookup_arg_pure(e) and r._keys_trusted(e, self._loc_exprs or {})
         return False
-    # array / splat / any lowered node of another kind: every part may be a target
-    return any(target_identity(x, aliases, ivars) for x in t.args)
 
+    # -- expressions -------------------------------------------------------------------------------------------------
+    def ev(self, e: Expr | None) -> frozenset:
+        if e is None:
+            return EMPTY
+        k = e.kind
+        if k in ("int", "float", "str", "sym", "true", "false", "nil", "regex", "range"):
+            for x in e.args + e.parts:
+                self.use(self.ev(x), "a handle inside a literal", e.line)
+            return EMPTY
+        if k == "self":
+            return frozenset("F") if self.self_h else EMPTY
+        if k == "lvar":
+            return self.loc.get(str(e.value), EMPTY)
+        if k in ("ivar", "cvar", "gvar"):
+            self.s.reads.add(str(e.value))
+            return EMPTY
+        if k == "const":
+            self.s.reads.add(str(e.value))
+            h = _handle_const(self.project, str(e.value))
+            return frozenset(h) if h else EMPTY
+        if k in ("array", "hash", "interp"):
+            for x in e.args + e.parts + list(e.kwargs.values()):
+                kk = self.ev(x)
+                if kk:
+                    self.bad(f"a handle is put into a container ({_desc(kk)})", e.line)
+            return EMPTY
+        if k == "lambda":
+            if e.block is not None:
+                self.block(e.block, EMPTY)
+            return EMPTY
+        if k == "call":
+            return self.call(e)
+        if k == "other":
+            return self.other(e)
+        return self.unknown(e)
 
-def _hash_keys_identity(e: Expr) -> bool:
-    """Do the arguments of `session.merge!(...)` / `update` / `replace` carry an identity key (or an opaque one)?"""
-    parts = list(e.args) + [e]
-    for p in parts:
-        if p is e:
-            if any(_session_key_identity(Expr("sym", e.line, value=k)) for k in e.kwargs):
-                return True
-        elif p.kind == "hash":
-            if any(_session_key_identity(Expr("sym", e.line, value=k)) for k in p.kwargs):
-                return True
-        else:
-            return True        # not a literal hash: anything may be in it
-    return False
+    def other(self, e: Expr) -> frozenset:
+        v = str(e.value)
+        if v == "super":
+            return self.do_super(e, [], {}, EMPTY, True)
+        if "assign" in v and len(e.args) >= 2:
+            vk = self.ev(e.args[1])
+            self.assign(e.args[0], vk, e.args[1], "||=" if "or" in v else "=", e.line)
+            return EMPTY
+        if v in _TRANSPARENT:
+            out = EMPTY
+            for x in e.args:
+                kk = self.ev(x)
+                out |= kk
+            if v == "conditional" and e.args:
+                self.use(self.ev(e.args[0]), "handle used as a condition", e.line)
+                return self.ev(e.args[1]) | self.ev(e.args[2]) if len(e.args) == 3 else out
+            return out
+        return self.unknown(e)
 
+    def unknown(self, e: Expr) -> frozenset:
+        """A node kind the walker does not know: it taints when a handle appears anywhere inside, and its slots count
+        as written."""
+        for x in [e.receiver, e.block_pass] + e.args + e.parts + list(e.kwargs.values()):
+            self.use(self.ev(x), f"a handle inside an unrecognised node ({e.kind}/{e.value})", e.line)
+        if e.block is not None:
+            self.block(e.block, EMPTY)
+        self.touch(e, e.line)
+        return EMPTY
 
-def _expr_identity(e: Expr, aliases: frozenset[str], ivars=IDENTITY_IVARS) -> str | None:
-    """Why this single expression node sets the identity (None when it does not)."""
-    if e.kind == "other" and "assign" in str(e.value) and e.args:
-        # an assignment used as a value: the first lowered child is the target
-        if target_identity(e.args[0], aliases, ivars):
-            return "assigns the signed-in identity"
-        return None
-    if e.kind != "call":
-        return None
-    if e.name in IDENTITY_SETTERS:
-        return f"sets the signed-in identity ({e.name})"
-    if e.name in _SESSION_WRITERS and is_session(e.receiver, aliases):
-        if e.name in ("[]=", "store"):
-            hit = _session_key_identity(e.args[0] if e.args else None)
-        else:
-            hit = _hash_keys_identity(e)
-        if hit:
-            return f"sets the signed-in identity (session.{e.name})"
-    elif e.name == "[]=" and _is_env(e.receiver):
-        if _env_key_identity(e.args[0] if e.args else None):
-            return "sets the signed-in identity (env[]=)"
-    return None
-
-
-class _Query:
-    """One question ("does this code taint?") over the code and every project method it calls. Each method is read
-    once (a visited set), so the cost is linear in the size of the code, whatever the call graph looks like."""
-
-    def __init__(self, project: RubyProject, cls: str | None, helpers: dict[str, MethodIR] | None, follow: bool = True):
-        self.project, self.cls, self.helpers, self.follow = project, cls, helpers or {}, follow
-        self.seen: list[object] = []          # methods read in full
-        self.seen_defaults: list[object] = []  # methods whose defaults were read (guard mode)
-        # the identity ivars: the fixed list, and every ivar the project's identity methods (`current_user`) read
-        self.ivars = frozenset(IDENTITY_IVARS) | frozenset(_project_identity_ivars(project))
-
-    def _callees(self, name: str) -> list[MethodIR]:
-        out: list[MethodIR] = []
-        h = self.helpers.get(name)
-        if h is not None:
-            out.append(h)
-        if self.cls is not None:
-            m = self.project.find_method(self.cls, name)
-            if m is not None and not any(m is x for x in out):
-                out.append(m)
+    def block(self, b: Block, kinds: frozenset) -> frozenset:
+        saved = self.ret
+        self.ret = EMPTY
+        for p in b.params:
+            self.loc[_pname(p)] = self.loc.get(_pname(p), EMPTY) | kinds
+        for n, d in b.defaults.items():
+            self.assign(Expr("lvar", d.line, value=n), self.ev(d), d, "=", d.line)
+        self.stmts(b.body)
+        out, self.ret = self.ret, saved
         return out
 
-    def _targets(self, e: Expr) -> tuple[str | None, list[MethodIR], bool]:
-        """(name, project methods it may run, name is a bare call) for a call expression; name None when `e` is not a
-        call to something that can be followed. A receiver-less or `self.` call (also through `send(:name)`), or a
-        call on a project class (`Helper.setup`), is followed."""
-        if e.kind != "call":
-            return None, [], False
-        name = e.name
-        recv = e.receiver
+    # -- calls ---------------------------------------------------------------------------------------------------------
+    def call(self, e: Expr, extra=()) -> frozenset:
+        name, recv, line = e.name, e.receiver, e.line
+        args_e = list(e.args)
         bare = recv is None or recv.kind == "self"
-        if name in _DISPATCH and bare and e.args and _lit(e.args[0]) is not None:
-            name = _lit(e.args[0])
-        if bare:
-            return name, self._callees(name), True
-        if recv is not None and recv.kind == "const":
-            full = self.project.resolve_const(str(recv.value).lstrip(":"), [])
-            if full is not None and full in self.project.classes:
-                m = self.project.find_method(full, name, singleton=True)
-                if m is not None:
-                    return f"{full}.{name}", [m], False
-        return None, [], False
-
-    def stmts(self, stmts: list[Stmt], who: str) -> str | None:
-        aliases = _session_aliases(stmts)
-        queue: list[tuple[str, MethodIR]] = []
-        for st in walk_stmts(stmts):
-            why = None
-            if st.target is not None and target_identity(st.target, aliases, self.ivars):
-                why = "assigns the signed-in identity"
-            if why is None:
-                for e in stmt_exprs(st):
-                    why = _expr_identity(e, aliases, self.ivars)
-                    if why is not None:
-                        break
-            if why is not None:
-                return f"{who} {why}"
-            if not self.follow:
-                continue
-            for e in stmt_exprs(st):
-                name, callees, readable = self._targets(e)
-                if name is None:
-                    continue
-                if not callees:
-                    if (readable and IDENTITY_FAMILY_RE.search(name) and name not in KNOWN_AUTHENTICATORS
-                            and not AUTHENTICATE_SCOPE_RE.match(name)):
-                        return f"{who} -> {name} is an unresolved identity-family callback"
-                    continue
-                for m in callees:
-                    if not any(m is x for x in self.seen):
-                        self.seen.append(m)
-                        queue.append((f"{who} -> {name}", m))
-        for label, m in queue:
-            if m.partial:
-                return f"{label} is partially analyzed"
-            why = self.stmts(default_stmts(m) + m.body, label)
-            if why:
-                return why
-        return None
-
-
-    def defaults(self, stmts: list[Stmt], who: str) -> str | None:
-        """Guard mode: only the parameter defaults of the methods and blocks `stmts` reach. The check's own code is
-        judged by deny.py (a check may memoise the user it looks up), but a default runs before the check's body and
-        is not covered there. A default is read in full, with everything it calls."""
-        queue: list[tuple[str, MethodIR]] = []
-        for st in walk_stmts(stmts):
-            for e in stmt_exprs(st):
+        # method(:x).call(...) and the dispatch calls with a literal name are direct calls
+        if (name in ("call", "()", "to_proc", "curry", "yield", "===") and recv is not None and recv.kind == "call"
+                and recv.name in ("method", "public_method") and recv.args and _lit(recv.args[0]) and
+                (recv.receiver is None or recv.receiver.kind == "self")):
+            name, recv, bare = str(_lit(recv.args[0])), None, True
+        rk = EMPTY if bare else self.ev(recv)
+        if name in _DISPATCH and (bare or rk):
+            lit = _lit(args_e[0]) if args_e else None
+            if lit is None:
+                self.bad(f"dispatch on a non-literal name ({name})", line)
+                for a in args_e:
+                    self.ev(a)
                 if e.block is not None:
-                    why = self.stmts(default_stmts(e.block), who)
-                    if why:
-                        return why
-                name, callees, _readable = self._targets(e)
-                if name is None:
-                    continue
-                for m in callees:
-                    if not any(m is x for x in self.seen_defaults):
-                        self.seen_defaults.append(m)
-                        queue.append((f"{who} -> {name}", m))
-        for label, m in queue:
-            why = self.stmts(default_stmts(m), label) or self.defaults(m.body, label)
-            if why:
-                return why
+                    self.block(e.block, EMPTY)
+                return EMPTY
+            name, args_e = lit, args_e[1:]
+        pos, kw, splat = [], {}, False
+        for a in args_e:
+            pos.append(self.ev(a))
+            splat = splat or (a.kind == "other" and a.value in ("splat", "hash_splat"))
+        for n, v in e.kwargs.items():
+            kw[n] = self.ev(v)
+            splat = splat or n.startswith("<")
+        pos += list(extra)
+        bp = self.ev(e.block_pass) if e.block_pass is not None else EMPTY
+        argk: frozenset = bp
+        for x in pos + list(kw.values()):
+            argk = argk | x
+        if name == "yield" and recv is None:
+            self.s.yld |= argk
+            return EMPTY
+        # -- handle producers ------------------------------------------------------------------------------------
+        if name in _ATTR and not args_e and not e.kwargs and e.block is None and (bare or recv is not None):
+            if name == "warden":
+                self.s.reads.add("warden")
+            return frozenset(_ATTR[name])
+        if name == "reset_session" and bare and not args_e:
+            return EMPTY
+        if bare and name == "binding":
+            self.bad("binding", line)
+            return EMPTY
+        if recv is not None and recv.kind == "const" and not bare:
+            cn = str(recv.value).lstrip(":")
+            if cn == "Thread" and name == "current":
+                return frozenset("T")
+            if name == "new" and cn.endswith("Request") and argk & frozenset("ER"):
+                return frozenset("R")
+        # -- string evals, instance variables, constants ----------------------------------------------------------
+        if name in _STRING_EVALS and e.block is None:
+            self.bad(f"string eval ({name})", line)
+            return EMPTY
+        if name in ("instance_variable_set", "instance_variable_get", "const_set", "const_get") and not rk:
+            lit = _lit(args_e[0]) if args_e else None
+            if lit is None:
+                self.bad(f"{name} with a non-literal name", line)
+            elif name.endswith("_set"):
+                if len(pos) > 1 and pos[1]:
+                    self.bad(f"a handle is stored with {name}", line)
+                self.write(lit if lit.startswith("@") or name == "const_set" else "@" + lit, line)
+            else:
+                self.s.reads.add(lit)
+            return EMPTY
+        if self.u.mw and name in ("call", "()") and recv is not None and recv.kind in ("ivar", "lvar") \
+                and "app" in str(recv.value).lower() and argk:
+            self.cut = True
+            return EMPTY
+        # -- a handle receiver: only the safe reads and writes ----------------------------------------------------
+        if rk:
+            return self.handle_call(e, name, rk, args_e, pos, line)
+        # -- project code, or code that cannot be read -------------------------------------------------------------
+        return self.project_call(e, name, bare, recv, pos, kw, bp, splat, argk, line)
+
+    def handle_call(self, e: Expr, name: str, rk: frozenset, args_e: list[Expr], pos: list, line: int) -> frozenset:
+        d = _desc(rk)
+        key = _lit(args_e[0]) if args_e else None
+        if name in ("[]", "fetch", "key?", "has_key?") and key is not None and not (name == "fetch" and e.block):
+            if any(pos[1:]):
+                self.bad(f"a handle passed to {d}.{name}", line)
+            self.read_key(rk, key)
+            if rk <= frozenset("SCR"):
+                return EMPTY
+            if rk == frozenset("E") and key in ("rack.session", "warden"):
+                return frozenset("S" if key == "rack.session" else "W")
+            return rk
+        if name in _READ_ONLY and not any(pos) and e.block is None:
+            return EMPTY
+        if rk <= frozenset("R") and name in _REQUEST_ATTRS and not args_e and e.block is None:
+            return EMPTY
+        if rk <= frozenset("C") and name in _JARS and not args_e and e.block is None:
+            return rk
+        if name == "[]=" and rk <= SESSION_LIKE and key is not None and len(pos) == 2 and not any(pos):
+            if auth_like(key) or key.lower() in SESSION_USER_KEYS:
+                self.bad(f"{d}[{key!r}] is an identity key", line)
+            else:
+                self.write(("session:" if "S" in rk else "cookies:") + key, line)
+            return EMPTY
+        if name == "delete" and rk <= frozenset("S") and key is not None and len(args_e) == 1 and e.block is None:
+            return EMPTY
+        self.bad(f"{d}.{name} is not one of the safe uses of a handle", line)
+        if e.block is not None:
+            self.block(e.block, rk)
+        return EMPTY
+
+    def read_key(self, rk: frozenset, key: str) -> None:
+        for c, pfx in (("S", "session:"), ("C", "cookies:"), ("E", "env:")):
+            if c in rk:
+                self.s.reads.add(pfx + key)
+        if key == "warden" or "W" in rk:
+            self.s.reads.add("warden")
+
+    def resolve(self, e: Expr, name: str, bare: bool, recv: Expr | None) -> list[tuple[MethodIR, str | None, bool]]:
+        eng, proj, out = self.eng, self.project, []
+        seen: set[int] = set()
+
+        def add(m: MethodIR | None, cls, sh: bool) -> None:
+            if m is not None and id(m) not in seen:
+                seen.add(id(m))
+                out.append((m, cls, sh))
+
+        for n in eng.alias_names(name):
+            if bare:
+                add(self.helpers.get(n), self.cls, self.self_h)
+                if self.cls is not None:
+                    add(proj.find_method(self.cls, n), self.cls, self.self_h)
+                else:
+                    for m in eng.idx.defs.get(n, []):
+                        add(m, m.owner or None, self.self_h)
+            elif recv is not None and recv.kind == "const":
+                full = proj.resolve_const(str(recv.value).lstrip(":"), []) or None
+                if full is not None and full in proj.classes:
+                    if n == "new":
+                        add(proj.find_method(full, "initialize"), full, False)
+                    add(proj.find_method(full, n, singleton=True), full, False)
+                    add(proj.find_method(full, n), full, False)
+            else:
+                for m in eng.idx.defs.get(n, []):
+                    add(m, m.owner or None, False)
+            for m in eng.dyn.get(n, []):
+                add(m, m.owner or self.cls, bare and self.self_h)
+        return out
+
+    def bind(self, m: MethodIR, pos: list, kw: dict, bp: frozenset, splat: bool) -> tuple:
+        every = EMPTY
+        for x in pos + list(kw.values()):
+            every |= x
+        if splat:
+            return tuple(every | bp for _ in m.params)
+        out, i = [], 0
+        pos_names = [p for p in m.params if not p.startswith(("*", "&")) and not p.endswith(":")]
+        extra_kw = EMPTY
+        names_kw = {p.rstrip(":") for p in m.params if p.endswith(":") and not p.startswith(("*", "&"))}
+        for n, v in kw.items():
+            if n not in names_kw:
+                extra_kw |= v
+        for p in m.params:
+            if p.startswith("**"):
+                out.append(extra_kw)
+            elif p.startswith("*"):
+                rest = EMPTY
+                for x in pos[len(pos_names):]:
+                    rest |= x
+                out.append(rest)
+            elif p.startswith("&"):
+                out.append(bp)
+            elif p.endswith(":"):
+                out.append(kw.get(p.rstrip(":"), EMPTY))
+            else:
+                out.append(pos[i] if i < len(pos) else EMPTY)
+                i += 1
+        return tuple(out)
+
+    def project_call(self, e, name, bare, recv, pos, kw, bp, splat, argk, line) -> frozenset:
+        eng = self.eng
+        # attribute readers and writers
+        if bare:
+            iv = eng.attr(self.cls, name)
+            if iv is not None:
+                if name.endswith("="):
+                    if argk:
+                        self.bad(f"a handle is stored in {iv}", line)
+                    else:
+                        self.write(iv, line)
+                else:
+                    self.s.reads.add(iv)
+                return EMPTY
+        if bare and name in IDENTITY_SETTERS:
+            self.bad(f"identity setter {name}", line)
+        cands = self.resolve(e, name, bare, recv)
+        out = EMPTY
+        yld = EMPTY
+        for m, cls, sh in cands:
+            pk = self.bind(m, pos, kw, bp, splat)
+            u = eng.method_unit(m, cls, self.helpers, pk, sh, label=f"{m.owner + '#' if m.owner else ''}{m.name}")
+            s = eng.need(u, self.key)
+            self.merge(s, u.label, line)
+            out |= s.ret
+            yld |= s.yld
+        if e.block is not None:
+            blk_ret = self.block(e.block, yld if cands else EMPTY)
+            if blk_ret:
+                self.bad(f"a block returns a handle ({_desc(blk_ret)})", line)
+        if not cands:
+            if argk:
+                self.bad(f"a handle is passed to {name}, which is not project code ({_desc(argk)})", line)
+            elif (bare and IDENTITY_FAMILY_RE.search(name) and name not in KNOWN_AUTHENTICATORS
+                  and not AUTHENTICATE_SCOPE_RE.match(name)):
+                self.bad(f"{name} is an unresolved identity-family call", line)
+            if name == "super":
+                return self.do_super(e, pos, kw, bp, False)
+        return out
+
+    def do_super(self, e: Expr, pos, kw, bp, zsuper: bool) -> frozenset:
+        u = self.u
+        if u.kind != "m" or self.cls is None:
+            return EMPTY
+        m: MethodIR = u.obj
+        chain = getattr(self.helpers, "chain", {}).get(m.name, [])
+        for i, h in enumerate(chain):
+            if h is m and i > 0:
+                tgt = chain[i - 1]
+                pk = tuple(self.loc.get(_pname(p), EMPTY) for p in tgt.params) if zsuper else self.bind(tgt, pos, kw, bp, False)
+                s = self.eng.need(self.eng.method_unit(tgt, self.cls, self.helpers, pk, u.self_h, label=f"super {m.name}"),
+                                  self.key)
+                self.merge(s, f"super {m.name}", e.line)
+                return s.ret
+        anc = self.project.ancestors(self.cls)
+        start = anc.index(m.owner) + 1 if m.owner in anc else len(anc)
+        for a in anc[start:]:
+            info = self.project.classes.get(a)
+            if info is not None and m.name in info.methods:
+                tgt = info.methods[m.name]
+                pk = tuple(self.loc.get(_pname(p), EMPTY) for p in tgt.params) if zsuper else self.bind(tgt, pos, kw, bp, False)
+                s = self.eng.need(self.eng.method_unit(tgt, self.cls, self.helpers, pk, u.self_h, label=f"{a}#{m.name}"),
+                                  self.key)
+                self.merge(s, f"super {a}#{m.name}", e.line)
+                return s.ret
+        return EMPTY
+
+
+_RHS_BAD_CALLS = {"||", "or", "first", "last", "take", "new", "create", "create!", "build", "find_or_create_by",
+                  "find_or_initialize_by", "params", "headers", "rescue"}
+
+
+def _forbidden_rhs(e: Expr) -> bool:
+    """The right side of a slot write may not hold a fallback, `params`, `headers`, a plain cookie, `.first`, `.new`,
+    `.create`, a ternary or a rescue value anywhere."""
+    for x in expr_tree(e):
+        if x.kind == "call":
+            if x.name in _RHS_BAD_CALLS:
+                return True
+            if x.name == "[]" and x.receiver is not None and x.receiver.kind == "call" and x.receiver.name == "cookies":
+                return True
+        elif x.kind == "other" and ("conditional" in str(x.value) or "rescue" in str(x.value)):
+            return True
+    return False
+
+
+def _mentions_slot_or_handle(w: _Walker, t: Expr) -> bool:
+    return any(x.kind in ("ivar", "cvar", "gvar", "const") or (x.kind == "call" and x.name in _ATTR) for x in expr_tree(t))
+
+
+def _desc(kinds: frozenset) -> str:
+    return "/".join(sorted(_ATTR_DESC.get(k, k) for k in kinds))
+
+
+# -- public API ------------------------------------------------------------------------------------------------------
+def engine(project: RubyProject) -> _Engine:
+    eng = project.cache.get("identity_engine")
+    if eng is None:
+        eng = _Engine(project)
+        project.cache["identity_engine"] = eng
+    return eng
+
+
+def slot_hit(project: RubyProject, name: str, slots: frozenset) -> bool:
+    if name in slots or name in IDENTITY_IVARS or name.startswith("@current_") or name in engine(project).ivars:
+        return True
+    pfx = name.split(":", 1)[0] + ":*" if ":" in name else None
+    return pfx in slots if pfx else False
+
+
+class Running:
+    """What the code that ran so far may have done: a universal taint (an unsafe use of a handle), and the identity
+    slot candidates it wrote. A check is tainted by the first, or by a write to a slot the check reads."""
+
+    def __init__(self, project: RubyProject):
+        self.project = project
+        self.univ: str | None = None
+        self.writes: dict[str, str] = {}
+
+    def add(self, s: Summary | None, label: str) -> None:
+        if s is None:
+            return
+        if s.univ and self.univ is None:
+            self.univ = f"{label}: {s.univ}"
+        for n, r in s.writes.items():
+            self.writes.setdefault(n, f"{label}: {r}")
+
+    def copy(self) -> "Running":
+        r = Running(self.project)
+        r.univ, r.writes = self.univ, dict(self.writes)
+        return r
+
+    def add_reason(self, label: str, why: str | None) -> None:
+        if why and self.univ is None:
+            self.univ = f"{label}: {why}"
+
+    def add_warden(self, label: str, why: str | None) -> None:
+        if why:
+            self.writes.setdefault("warden", f"{label}: {why}")
+
+    def why(self, slots: frozenset) -> str | None:
+        if self.univ:
+            return self.univ
+        for n, r in self.writes.items():
+            if slot_hit(self.project, n, slots):
+                return r
         return None
 
-
-def _project_identity_ivars(project: RubyProject) -> set[str]:
-    from languages.ruby.engine.deny import _index
-    return set(_index(project).identity_ivars)
+    def __bool__(self) -> bool:      # "anything at all may have been set" (used by callers that only need a flag)
+        return bool(self.univ or self.writes)
 
 
-def check_taint(project: RubyProject, cls: str | None, owner, who: str,
-                helpers: dict[str, MethodIR] | None = None) -> str | None:
-    """Why the defaults that run before a CHECK may set the identity: the defaults of the method or block that is the
-    check, and of every project method / helper it calls. Used for the check itself; code that runs before it is
-    read by `stmts_taint`."""
-    q = _Query(project, cls, helpers)
-    return q.stmts(default_stmts(owner), who) or q.defaults(owner.body, who)
+def slots_of(project: RubyProject, *sums: Summary | None, names=()) -> frozenset:
+    eng = engine(project)
+    out = set(eng.global_slots())
+    for s in sums:
+        if s is not None:
+            out |= s.reads
+    if any(n in KNOWN_AUTHENTICATORS or AUTHENTICATE_SCOPE_RE.match(n) for n in names):
+        out.add("warden")
+    return frozenset(out)
 
 
-def guard_taint(project: RubyProject, cls: str | None, stmts: list[Stmt], who: str,
-                helpers: dict[str, MethodIR] | None = None) -> str | None:
-    """The same for one inline guard statement: a direct write in it, and the defaults of what it calls."""
-    q = _Query(project, cls, helpers, follow=False)
-    return q.stmts(stmts, who) or _Query(project, cls, helpers).defaults(stmts, who)
+def _combine(sums: list[Summary]) -> Summary:
+    out = Summary()
+    for x in sums:
+        out.univ = out.univ or x.univ
+        for n, r in x.writes.items():
+            out.writes.setdefault(n, r)
+        out.reads |= x.reads
+        out.ret |= x.ret
+        out.yld |= x.yld
+    return out
+
+
+def method_summary(project: RubyProject, cls: str | None, name: str, helpers: dict | None = None) -> Summary | None:
+    """The summary of callback `name` (None when it has no readable source: only an identity-family name taints).
+    An `alias` / `alias_method` name stands for every method it may point to."""
+    eng = engine(project)
+    found: list[MethodIR] = []
+    for n in eng.alias_names(name):
+        m = project.find_method(cls, n) if cls else None
+        if m is None:
+            m = (helpers or {}).get(n)
+        if m is not None and not any(m is x for x in found):
+            found.append(m)
+    for m in eng.dyn.get(name, []):
+        found.append(m)
+    if not found:
+        if name in KNOWN_AUTHENTICATORS or AUTHENTICATE_SCOPE_RE.match(name):
+            return None
+        if IDENTITY_FAMILY_RE.search(name):
+            s = Summary()
+            s.univ = f"{name} is an unresolved identity-family callback"
+            return s
+        return None
+    return _combine([eng.summary(eng.method_unit(m, cls, helpers, (), True, label=name)) for m in found])
+
+
+def block_summary(project: RubyProject, cls: str | None, b: Block, helpers: dict | None = None,
+                  handle_params: bool = False, label: str = "block") -> Summary:
+    eng = engine(project)
+    pk = tuple(frozenset("F") if handle_params else EMPTY for _ in b.params)
+    return eng.summary(eng.block_unit(b, cls, helpers, pk, True, label))
+
+
+def stmts_summary(project: RubyProject, cls: str | None, stmts: list[Stmt], helpers: dict | None = None,
+                  label: str = "code") -> Summary:
+    eng = engine(project)
+    return eng.summary(eng.stmts_unit(stmts, cls, helpers, True, label))
+
+
+def guard_defaults_summary(project: RubyProject, cls: str | None, stmts: list[Stmt], helpers: dict | None = None,
+                           label: str = "inline guard") -> Summary:
+    """The defaults of the methods and blocks a guard statement reaches (the guard itself is judged by deny.py)."""
+    eng = engine(project)
+    return eng.summary(eng.stmts_unit(stmts, cls, helpers, True, label, kind="ds"))
+
+
+def exprs_summary(project: RubyProject, cls: str | None, exprs: list[Expr], helpers: dict | None = None,
+                  label: str = "options") -> Summary:
+    return stmts_summary(project, cls, [Stmt("expr", x.line, expr=x) for x in exprs], helpers, label)
+
+
+def owner_summary(project: RubyProject, cls: str | None, owner, helpers: dict | None = None, label: str = "code",
+                  handle_params: bool = False) -> Summary:
+    """A method or block: its defaults (they run before the body) and its body."""
+    eng = engine(project)
+    if isinstance(owner, MethodIR):
+        return eng.summary(eng.method_unit(owner, owner.owner or cls, helpers, (), True, label=label))
+    return block_summary(project, cls, owner, helpers, handle_params, label)
+
+
+def defaults_summary(project: RubyProject, cls: str | None, owner, helpers: dict | None = None,
+                     label: str = "check") -> Summary:
+    """Only the parameter defaults of a check and of what it calls (the check's own code is judged by deny.py)."""
+    eng = engine(project)
+    hk = tuple(sorted(id(x) for x in (helpers or {}).values()))
+    if isinstance(owner, MethodIR):
+        u = _Unit(("dm", id(owner), cls, hk), "dm", owner, cls, helpers or {}, (), True, label)
+        eng.keep.append(owner)
+    else:
+        m = MethodIR("", label, False, list(owner.params), owner.body, "", owner.line, owner.end_line, "public", False,
+                     dict(owner.defaults))
+        eng.keep.append(m)
+        u = _Unit(("dm", id(m), cls, hk), "dm", m, cls, helpers or {}, (), True, label)
+    return eng.summary(u)
+
+
+# -- compatibility: a reason string against the global slots (used by tests and the one-shot callers) ---------------
+def _why(project: RubyProject, s: Summary, who: str, extra: frozenset | None = None) -> str | None:
+    r = Running(project)
+    r.add(s, who)
+    return r.why(slots_of(project) if extra is None else extra)
 
 
 def stmts_taint(project: RubyProject, cls: str | None, stmts: list[Stmt], who: str,
                 helpers: dict[str, MethodIR] | None = None, follow: bool = True) -> str | None:
-    """Why `stmts` (and, with `follow`, every project method / helper they call) may set the identity."""
-    return _Query(project, cls, helpers, follow).stmts(stmts, who)
+    return _why(project, stmts_summary(project, cls, stmts, helpers, who), who)
 
 
 def owner_taint(project: RubyProject, cls: str | None, owner, who: str,
                 helpers: dict[str, MethodIR] | None = None) -> str | None:
-    """The same for a method or a block: its defaults (they run before the body) and its body."""
-    return stmts_taint(project, cls, default_stmts(owner) + owner.body, who, helpers)
+    return _why(project, owner_summary(project, cls, owner, helpers, who), who)
 
 
 def method_taint(project: RubyProject, cls: str, name: str, helpers: dict[str, MethodIR] | None = None) -> str | None:
-    """Why callback `name` may establish an identity from client input (None when it provably does not, or when it
-    cannot be read: an unresolved name is only tainted when it belongs to the identity family)."""
-    meth = project.find_method(cls, name)
-    if meth is None:
-        h = (helpers or {}).get(name)
-        if h is None:
-            if name in KNOWN_AUTHENTICATORS or AUTHENTICATE_SCOPE_RE.match(name):
-                return None
-            if IDENTITY_FAMILY_RE.search(name):
-                return f"{name} is an unresolved identity-family callback"
-            return None
-        meth = h
-    if meth.partial:
-        return f"{name} is partially analyzed"
-    q = _Query(project, cls, helpers)
-    q.seen.append(meth)
-    return q.stmts(default_stmts(meth) + meth.body, name)
+    s = method_summary(project, cls, name, helpers)
+    return None if s is None else _why(project, s, name)
 
 
-# -- project middleware ------------------------------------------------------------------------------------------
-_MW_CALLS = {"use", "insert_before", "insert_after", "insert", "swap", "unshift"}
+def check_taint(project: RubyProject, cls: str | None, owner, who: str,
+                helpers: dict[str, MethodIR] | None = None) -> str | None:
+    return _why(project, defaults_summary(project, cls, owner, helpers, who), who)
 
 
-def middleware_taint(project: RubyProject, names: list[str]) -> str | None:
-    """Why a project-defined middleware among `names` writes the identity (env['warden'], env['rack.session'],
-    the session ...). A middleware that is not a project class (Rack::Auth::Basic, Rack::Deflater) is not read:
-    it does not write the session."""
-    for raw in names:
-        full = project.resolve_const(raw.lstrip(":"), []) or (raw.lstrip(":") if raw.lstrip(":") in project.classes else None)
-        if full is None or full not in project.classes:
-            continue
-        for a in project.ancestors(full):
-            info = project.classes.get(a)
-            if info is None:
-                continue
-            ms = list(info.methods.values()) + list(info.singleton_methods.values())
-            for m in ms:
-                if m.partial:
-                    return f"project middleware {a}#{m.name} is partially analyzed"
-                q = _Query(project, a, None)
-                why = q.stmts(default_stmts(m) + m.body, f"project middleware {a}#{m.name}")
-                if why:
-                    return why
-            for d in info.defs:
-                why = stmts_taint(project, a, d.body, f"project middleware {a}")
-                if why:
-                    return why
-    return None
-
-
-def rails_middleware_names(project: RubyProject) -> list[str]:
-    """Constants given to `config.middleware.use / insert_before / insert_after / swap` anywhere in the project."""
-    key = "rails_middleware_names"
-    hit = project.cache.get(key)
-    if hit is not None:
-        return hit
-    out: list[str] = []
-    for fir in project.files.values():
-        stmts = list(fir.top)
-        for c in fir.classes:
-            stmts += c.body + c.concern_included
-            for m in c.methods + c.concern_class_methods:
-                stmts += default_stmts(m) + m.body
-        for m in fir.top_methods:
-            stmts += default_stmts(m) + m.body
-        for st in walk_stmts(stmts):
-            for e in stmt_exprs(st):
-                for x in expr_tree(e):
-                    if (x.kind == "call" and x.name in _MW_CALLS and x.receiver is not None
-                            and x.receiver.kind == "call" and x.receiver.name == "middleware"):
-                        out += [str(a.value).lstrip(":") for a in x.args if a.kind == "const"]
-    project.cache[key] = out
-    return out
+def guard_taint(project: RubyProject, cls: str | None, stmts: list[Stmt], who: str,
+                helpers: dict[str, MethodIR] | None = None) -> str | None:
+    return _why(project, stmts_summary(project, cls, stmts, helpers, who), who)

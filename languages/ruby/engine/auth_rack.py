@@ -40,7 +40,9 @@ from languages.ruby.engine.auth import (ANONYMOUS, ASSUMED_NOT_AUTH, PROTECTED, 
 from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, SoftReason, classify_block,
                                         credential_block_checks, default_problem, expr_tree, is_weak, stmt_exprs, walk_stmts)
 from languages.ruby.engine.frontend import parse_source
-from languages.ruby.engine.identity import check_taint, guard_taint, middleware_taint, owner_taint, stmts_taint
+from languages.ruby.engine.identity import (Running, check_taint, guard_defaults_summary, owner_summary, slots_of,
+                                            stmts_summary)
+from languages.ruby.engine.identity_sources import grape_middleware_names, hook_taint, middleware_running
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import KNOWN_AUTH_MIDDLEWARE
@@ -52,10 +54,17 @@ _MAX_PREFIX = 10   # statements of a route body tried as a guard prefix
 
 
 # -- shared helpers --------------------------------------------------------
+class HelperMap(dict):
+    """name -> the helper that wins; `chain` keeps every definition of a name in order (`super` goes to the one before)."""
+    chain: dict
+
+
 def _helper_map(helpers: list) -> dict[str, MethodIR]:
-    out: dict[str, MethodIR] = {}
+    out = HelperMap()
+    out.chain = {}
     for m in helpers:
         out[m.name] = m          # last definition of a name wins
+        out.chain.setdefault(m.name, []).append(m)
     return out
 
 
@@ -152,19 +161,24 @@ def _prefix_guard(project: RubyProject, cls: str | None, stmts: list[Stmt], file
 
 
 def _guard_behind_defaults(project: RubyProject, cls: str | None, route, helpers, unknowns: list[str],
-                           taint: str = "") -> int | None:
+                           run: Running | None = None) -> int | None:
     """The inline guard of a route block, unless the block's own code before it may be the identity: a default value
     that is neither a literal nor a pure read (it runs first, so the route is unknown and the guard behind it is not
     trusted), a statement before the guard that may set the identity, or an earlier filter or middleware that does
-    (`taint`)."""
+    (`run`)."""
     hit = _prefix_guard(project, cls, route.block.body, route.file, helpers)
     why = default_problem(project, cls, route.block, helpers)
     if why is None:
         if hit is None:
             return None
         body = route.block.body
-        before = taint or (stmts_taint(project, cls, default_stmts(route.block) + body[:hit[1]], "route block", helpers)
-                           or guard_taint(project, cls, body[hit[1]:hit[1] + 1], "inline guard", helpers))
+        r2 = (run or Running(project)).copy()
+        r2.add(stmts_summary(project, cls, default_stmts(route.block) + body[:hit[1]], helpers, "route block"), "")
+        gsum = stmts_summary(project, cls, body[hit[1]:hit[1] + 1], helpers, "inline guard")
+        slots = slots_of(project, gsum)
+        before = r2.copy()
+        before.add(guard_defaults_summary(project, cls, body[hit[1]:hit[1] + 1], helpers), "")
+        before = before.why(slots)
         if before:
             unknowns.append(f"inline guard {route.file}:{hit[0]} not trusted: earlier code may establish identity "
                             f"({before})")
@@ -398,7 +412,8 @@ def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
 
     # Identity set before a check makes the check untrusted: project middleware runs first, then the filters in
     # declaration order (a filter that may apply counts), then the route block.
-    taint = middleware_taint(project, [m[0] for m in app.middleware if m[0] != UNRESOLVED])
+    run = middleware_running(project, [m[0] for m in app.middleware if m[0] != UNRESOLVED])
+    run.add_warden("warden hook", hook_taint(project))
 
     # filters in declaration order
     for kind, pat, blk, line in app.filters:
@@ -409,21 +424,23 @@ def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
             continue
         file = _find_block_file(project, blk, ("before", "after"), [route.file, app.file])
         desc = f"before filter ({file}:{line})"
-        ftaint = owner_taint(project, cls, blk, "filter", helpers)
+        fsum = owner_summary(project, cls, blk, helpers, desc)
         if ap is None:
             unknowns.append(f"{desc}: pattern {pat} cannot be matched against {path}")
-            taint = taint or (f"{desc}: {ftaint}" if ftaint else "")
+            run.add(fsum, desc)
             continue
         gp = _gaps_at(project, line, "before filter", file=file)
         if gp:
             unknowns.append(f"{desc}: {gp[0]}")
-            taint = taint or (f"{desc}: {ftaint}" if ftaint else "")
+            run.add(fsum, desc)
             continue
         v, rs = classify_block(project, cls, blk, file=file, helpers=helpers)
         if v == DENIES and is_weak(rs):
             unknowns.append(f"{desc}: denies without testing who the caller is")
-        elif v == DENIES and taint:
-            unknowns.append(f"{desc}: not trusted, earlier code may establish identity from client input ({taint})")
+        elif v == DENIES and run.why(slots_of(project, fsum)):
+            unknowns.append(f"{desc}: not trusted, earlier code may establish identity from client input "
+                            f"({run.why(slots_of(project, fsum))})")
+            run.add(fsum, desc)
         elif v == DENIES and check_taint(project, cls, blk, "filter", helpers):
             unknowns.append(f"{desc}: not trusted, a default value may set the identity "
                             f"({check_taint(project, cls, blk, 'filter', helpers)})")
@@ -434,10 +451,10 @@ def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
         elif v != NEVER:
             msg = f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown")
             unknowns.append(SoftReason(msg, desc) if v == V_UNKNOWN and getattr(rs, "soft", False) else msg)
-        taint = taint or (f"{desc}: {ftaint}" if ftaint else "")
+        run.add(fsum, desc)
 
     # the route block itself
-    hit = _guard_behind_defaults(project, cls, route, helpers, unknowns, taint)
+    hit = _guard_behind_defaults(project, cls, route, helpers, unknowns, run)
     if hit is not None:
         auth_src.append(f"inline {route.file}:{hit}")
     return _finish(project, route, auth_src, reasons_auth, unknowns, notes)
@@ -593,21 +610,6 @@ def _in_block(stmts: list[Stmt], names: tuple[str, ...]) -> list[Expr]:
 _GRAPE_ORDER = {"before": 0, "before_validation": 1, "after_validation": 2}
 
 
-def _grape_middleware_names(project: RubyProject, route) -> list[str]:
-    """Constants given to a receiver-less `use` in the API class, its project ancestors and the APIs that mount it."""
-    api = route.api
-    if api not in project.classes:
-        return []
-    out: list[str] = []
-    for cls in [api] + _mounted_by(project).get(api, []):
-        for _owner, st in project.class_body(cls):
-            for x in walk_stmts([st]):
-                for e in stmt_exprs(x):
-                    if e.kind == "call" and e.receiver is None and e.name == "use":
-                        out += [str(a.value).lstrip(":") for a in e.args if a.kind == "const"]
-    return out
-
-
 def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) -> AuthInfo:
     auth_src: list[str] = []
     reasons_auth: list[str] = []
@@ -631,7 +633,8 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
     # Grape runs every `before` filter, then every `before_validation`, then `after_validation`; inside one kind in
     # declaration order (outer scopes and parent APIs first). Identity set by an earlier one makes a later check
     # untrusted.
-    taint = middleware_taint(project, _grape_middleware_names(project, route))
+    run = middleware_running(project, grape_middleware_names(project, route.api, _mounted_by(project)))
+    run.add_warden("warden hook", hook_taint(project))
     ordered = []
     for i, blk in enumerate(route.filters):
         file = _find_block_file(project, blk, ("before", "before_validation", "after_validation"), [route.file])
@@ -652,12 +655,14 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
                 continue
             if why:
                 unknowns.append(why)
-        ftaint = owner_taint(project, cls, blk, "filter", helpers)
+        fsum = owner_summary(project, cls, blk, helpers, desc)
         v, rs = classify_block(project, cls, blk, file=file, helpers=helpers)
         if v == DENIES and is_weak(rs):
             unknowns.append(f"{desc}: denies without testing who the caller is")
-        elif v == DENIES and taint:
-            unknowns.append(f"{desc}: not trusted, earlier code may establish identity from client input ({taint})")
+        elif v == DENIES and run.why(slots_of(project, fsum)):
+            unknowns.append(f"{desc}: not trusted, earlier code may establish identity from client input "
+                            f"({run.why(slots_of(project, fsum))})")
+            run.add(fsum, desc)
         elif v == DENIES and check_taint(project, cls, blk, "filter", helpers):
             unknowns.append(f"{desc}: not trusted, a default value may set the identity "
                             f"({check_taint(project, cls, blk, 'filter', helpers)})")
@@ -668,7 +673,7 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
         elif v != NEVER:
             msg = f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown")
             unknowns.append(SoftReason(msg, desc) if v == V_UNKNOWN and getattr(rs, "soft", False) else msg)
-        taint = taint or (f"{desc}: {ftaint}" if ftaint else "")
+        run.add(fsum, desc)
 
     _scan_scope(project, route, auth_src, unknowns)
 
@@ -679,7 +684,7 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
             auth_src.append(src)
         elif why:
             unknowns.append(why)
-    hit = _guard_behind_defaults(project, cls, route, helpers, unknowns, taint)
+    hit = _guard_behind_defaults(project, cls, route, helpers, unknowns, run)
     if hit is not None:
         auth_src.append(f"inline {route.file}:{hit}")
     return _finish(project, route, auth_src, reasons_auth, unknowns, notes)

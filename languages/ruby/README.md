@@ -163,38 +163,76 @@ never "protected".
 
 ### Identity set before a check (all three frameworks)
 
-A check is only trusted when nothing that runs before it on the same request may establish who the caller is. If an
-earlier callback, filter, middleware, parameter default or statement writes the identity, the check only tests what that
-earlier code put there, so the route is `unknown`, never `protected`. One rule (`engine/identity.py`) serves
-`resolve_rails`, `resolve_sinatra` and `resolve_grape`; each resolver walks the code in the order its framework runs it
-and keeps a running "may have set the identity" flag.
+A check is only trusted when nothing that runs before it on the same request may establish who the caller is. The rule
+is a default of "taint" with a short list of safe uses; it does not list unsafe forms. One rule (`engine/identity.py`)
+serves `resolve_rails`, `resolve_sinatra` and `resolve_grape`, and middleware and Warden hooks
+(`engine/identity_sources.py`).
 
-What counts, in statements, in expressions (`foo((session[:user_id] = 1))`), in parameter defaults of methods, blocks and
-lambdas (positional, keyword, nested at any depth), in block and lambda callbacks, and in every project method or
-helper it calls (`self.` calls, literal `send(:name)` and calls on project classes included): an assignment to an
-identity ivar (`@user`, `@admin`, `@account` ..., and every ivar the project's `current_user`-style methods read), an
-identity setter (`self.user = x`), a session key that may hold the identity (`session[:user_id]`, `:uid`, a non-literal
-key, or a key whose text is auth-like such as `:logged_in`; also through `request.session`, `env['rack.session']` or a
-local alias of the session), `env['warden']`, multiple and nested assignments, `session.store` / `merge!` / `update`,
-`sign_in` / `login` / `set_user` and the other setters, a method that is only partially analysed, and an unresolved
-identity-family name. A target or node of a kind the engine does not recognise is looked through, so the rule does not
-depend on a list of forms. Harmless code before a check changes nothing: reading the session, `session[:locale] = ...`,
-a non-identity ivar, logging, an ordinary default.
+**Handles.** Earlier code can only change the identity through a handle: `session`, `request`, `env`, `warden`,
+`cookies`, `reset_session`, `binding`; `self` (the controller, app or endpoint) when it is passed on, returned or stored;
+`Current` and any `ActiveSupport::CurrentAttributes` class; `Thread.current` and `Fiber[]`; `Warden` and
+`Warden::Manager`; the known identity setters (`sign_in`, `login`, `set_user`, `current_user=` ...). Anything derived
+from a handle is a handle (a local, a parameter, a return value, an element of `env`, a request built from `env`), and
+so is `x.session`, `x.request`, `x.env`, `x.warden` or `x.cookies` on any receiver. A value read from `session`,
+`cookies`, `params` or `request` is not a handle.
 
-Order: Rails runs `prepend_` callbacks first, then the callbacks in declaration order (around callbacks are read as a
-whole, conditional ones and ones whose `only:` / `except:` cannot be decided count); the action's own defaults and
-statements before an inline guard come last. Sinatra: project middleware, then every earlier `before` filter that
-applies or may apply to the route (an undecidable pattern counts), inherited filters included, then the route block's
-defaults and statements before an inline guard. Grape: project middleware, then every `before` filter, then
-`before_validation`, then `after_validation` (declaration order inside one kind, outer and parent APIs first), then
-the endpoint. Code that runs after the check never makes it untrusted: `before_action :authenticate_user!` followed by a
-callback that sets the identity stays `protected`.
+**Identity slots.** Every ivar, cvar, gvar, constant and session, cookie or env key that the check (or an identity method
+such as `current_user`, directly or through a project method) reads, plus `@current_*` and `@user`, `@admin`,
+`@account`, `@member`, `@customer`, `@employee`.
 
-A check's own parameter defaults (and those of the helpers it calls) are read too, since they run before its body. A
-project middleware class (not `Rack::Auth::Basic`, which does not read the session) that writes the identity makes every
-later check untrusted. Not read, so today's answer stays: a callback or filter with no project definition (only
-identity-family names count), a non-literal callback, dynamic dispatch with a non-literal name, `eval` of a string and
-`super`, writes to `cookies`, and middleware that is only declared in `config.ru` for a Rails app.
+Every use of a handle, and every write to an identity slot, taints every check that runs after it, unless it is one of
+these safe uses:
+
+- a. A read that does not let the handle escape: `[]` / `fetch` (without a block) with a literal key, `key?`,
+  `present?`, `blank?`, `nil?`, `to_s`, comparisons, and the read-only request attributes (`request.path`,
+  `request.host`, `request.headers` ...; not `env`, `session`, `cookies`).
+- b. `session[<literal>] = v`, `cookies[<literal>] = v` and `cookies.signed / encrypted / permanent[<literal>] = v`
+  when the key is neither an identity slot nor auth-like (the callback rule's word list) and `v` holds no handle; also
+  `session.delete(<literal>)` and `reset_session`.
+- c. A handle passed to the handle itself (`session[:a] = session[:b]`), when both keys are safe under b.
+- d. A write to an ivar or local that is not an identity slot, when the value holds no handle.
+- e. A write to an identity slot from a trusted lookup only: a lookup keyed only by session, signed or encrypted
+  cookies or warden reads (the same rule the check itself is judged by), with `||=`, `&.` and an `if session[:k]`
+  guard allowed. Any `||`, `or`, ternary, fallback, rescue value, `params`, `headers`, plain cookie, `.first`, `.new`,
+  `.create` or literal (other than nil or false) on the right side taints. (`@current_user ||=
+  User.find_by(id: session[:user_id])` before a check that reads `@current_user` is the ordinary pattern.)
+- f. A call to a project method whose body, defaults and blocks were all read and are safe. Its parameters take the
+  handles passed in and its return value carries any handle it may return. `super` goes to the next project
+  definition, `alias` / `alias_method` to their targets, `attr_*` to their ivars, `self.x = v` to the writer or the
+  ivar, literal `send` / `public_send` / `method(:x).call` count as direct calls, and `yield` runs the caller's block
+  with the arguments passed.
+- g. A call with no handle as receiver, argument, block value or captured variable, to something outside the project
+  (gem code): it cannot reach the request. A receiver-less call to a name with no project definition is code the engine
+  cannot read; today's answer stays (see the limits below), unless a handle is passed to it or its name is in the
+  identity family.
+
+Everything else taints, including a node kind the engine does not know when a handle or an identity slot appears
+anywhere inside it: string evals, `instance_eval` / `class_eval` blocks that touch a handle, `binding`,
+`instance_variable_set` / `get` with a non-literal name (a literal name counts as that ivar), dispatch on a non-literal
+name with `self` as the receiver, and a handle that escapes into a container, closure, exception, constant or global.
+Every check is also tested with its own parameter defaults (and those of the helpers it calls).
+
+**Where earlier code comes from.** Rails: `prepend_` callbacks first, then the callbacks in declaration order (around
+callbacks are read as a whole; conditional ones and ones whose `only:` / `except:` cannot be decided count; `if:` /
+`unless:` lambdas count), then the action's defaults and statements before an inline guard. Sinatra: project
+middleware, every earlier `before` filter that applies or may apply (an undecidable pattern counts), then the route
+block before an inline guard. Grape: middleware of the API and of every API that mounts it, directly or through other
+mounts, then `before`, `before_validation`, `after_validation`, then the endpoint. Project middleware is read from
+`config.middleware.*` in any file, from `config.ru` (also for a Rails app) and from Sinatra and Grape `use`; it runs
+before routing, so it also taints a route-level `authenticate :user do`. In middleware the handles are the `env`
+argument (whatever its name) and requests built from it; `@app.call(env)` is safe and code after it does not count.
+Project Warden hooks (`on_request`, `after_set_user`, `after_authentication`, `before_failure`, ...) and strategies
+are read with the proxy as a handle and taint every check that relies on warden or Devise. Code that runs after the
+check never makes it untrusted. `Rack::Auth::Basic` does not read the session, so it stays trusted.
+
+**Limits.** (1) Code the engine cannot read: a receiver-less call to a name with no project definition, a
+callback with no project definition, a `super` that goes to a gem, and an undefined callback keep today's answer unless a
+handle is passed to them or their name is in the identity family (`become_*`, `impersonate*`, `switch_user`,
+`remember_me`, `restore_user`, `from_cookie` ...). (2) Gem internals are not read: a gem call that is given no handle is
+assumed not to reach the request. (3) Only the handles listed above are known; code that gets at the session another way
+the engine does not see (for example a Rack middleware added by a gem) is not modelled. Uses of a handle that are
+harmless but not on the list (for example `Current.request_id = ...`, `request.variant = ...`) make the route
+`unknown`: a false "needs review", never a false "protected".
 
 Known authenticators come from a table (`engine/tables.py`: Devise
 `authenticate_<scope>!`, `http_basic_authenticate_with`, `authenticate_or_request_with_http_*`,
