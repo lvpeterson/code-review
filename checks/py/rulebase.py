@@ -9,6 +9,7 @@ Rule kinds (registered in `checks/py/rules.py`):
 from __future__ import annotations
 
 import ast
+from pathlib import PurePath
 from dataclasses import dataclass
 from typing import Iterator, Optional
 
@@ -32,6 +33,12 @@ def app_modules(project: PyProject) -> Iterator[Module]:
     for mod in project.iter_modules(include_tests=True):
         if not _is_test_module(mod.pf.rel):
             yield mod
+
+
+def usable_location(f) -> bool:
+    """True when a finding has an int line and a str or Path file, so it can be matched against
+    source ranges. Anything else is left alone by attribution and stamping, never an error."""
+    return isinstance(f.line, int) and isinstance(f.file, (str, PurePath))
 
 
 def any_api(routes: list) -> Optional[bool]:

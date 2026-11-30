@@ -450,3 +450,54 @@ def test_bad_line_or_file_affects_only_that_finding():
     assert by_title["no line"].route is None and by_title["no line either"].route is None
     assert by_title["no file"].route is None
     assert not any("post-processing failed" in n for n in res.notes)
+
+
+# -- fix round 2: Lambda-owner path ---------------------------------------------------------
+
+
+def test_lambda_analyzer_survives_a_none_line_finding(tmp_path, monkeypatch):
+    def rule(project):
+        return [rulebase.py_finding("PY-T-001", "low", "bad", "d", "lam.py", 2),
+                rulebase.py_finding("PY-T-001", "low", "good", "d", "lam.py", 2)]
+    def broken(project):
+        f = rulebase.py_finding("PY-T-003", "low", "no line", "d", "lam.py", 2, api_surface=None)
+        f.line = None
+        return [f]
+    inject(monkeypatch, code=(rule, broken))
+    found = run(tmp_path, {"lam.py": LAMBDA_HTTP}, "lambda")
+    bad = ids(found, "PY-T-003")
+    assert len(bad) == 1 and bad[0].line is None and bad[0].api_surface is None
+    assert [f.api_surface for f in ids(found, "PY-T-001")] == [True, True]
+
+
+def test_lambda_analyzer_attributes_a_path_file(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    def rule(project):
+        f = rulebase.py_finding("PY-T-001", "low", "p", "d", "lam.py", 2)
+        f.file = Path("lam.py")
+        return [f]
+    inject(monkeypatch, code=(rule,))
+    (f,) = ids(run(tmp_path, {"lam.py": LAMBDA_HTTP}, "lambda"), "PY-T-001")
+    assert f.api_surface is True
+
+
+def test_stamp_skips_an_unusable_line_in_place():
+    ep = EntryPoint("LambdaHandler", "API Gateway / function URL (HTTP)", "h", "lam.py", 1,
+                    source_start_line=1, source_end_line=9)
+    bad = rulebase.py_finding("PY-T-002", "low", "t", "d", "lam.py", 3)
+    bad.line = None
+    ok = rulebase.py_finding("PY-T-002", "low", "t", "d", "lam.py", 4)
+    fs = [bad, ok]
+    lambda_analyzer.stamp_api_surface(fs, [ep])
+    assert fs[0] is bad and bad.api_surface is None and fs[1].api_surface is True
+
+
+def test_merge_attributes_a_path_file():
+    from pathlib import Path
+    r = Route("/x", ["GET"], "h", "a.py", 1, source_start_line=1, source_end_line=9, meta={"api_surface": True})
+    f = _marked(file="a.py", line=4)
+    f.file = Path("a.py")
+    res = ScanResult("python", "flask", routes=[r], findings=[f])
+    merge.postprocess([res])
+    assert res.findings[0].route is r and res.findings[0].api_surface is True

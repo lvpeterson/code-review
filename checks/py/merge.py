@@ -195,10 +195,6 @@ def _is_rule_finding(f) -> bool:
     return (getattr(f, "_code_rule", False) or getattr(f, "_lambda_rule", False)) and f.check_id not in _TAINT_IDS
 
 
-def _usable(f) -> bool:
-    return isinstance(f.line, int) and isinstance(f.file, str)
-
-
 def _collapse_code_duplicates(py: list) -> None:
     """Only true duplicates of code-rule and Lambda-rule findings collapse: same id, file, line,
     severity, confidence, title and description. Two findings that differ in any of these (a
@@ -237,7 +233,7 @@ def _attribute_code_findings(py: list) -> None:
         out = list(r.findings)
         lambda_idx: list = []
         for i, f in enumerate(out):
-            if (not _is_code_finding(f) or not _usable(f)  # a bad line or file only skips this finding
+            if (not _is_code_finding(f) or not rulebase.usable_location(f)  # a bad line or file only skips this finding
                     or f.route is not None or f.api_surface is not None):
                 continue
             hit = [rt for lo, hi, rt in ranges.get(_posix(f), ()) if lo <= f.line <= hi]

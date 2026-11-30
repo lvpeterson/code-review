@@ -10,6 +10,7 @@ import copy
 
 from checks import aws_lambda
 from checks.py.owner import project_level
+from checks.py.rulebase import usable_location
 from core.base import BaseFrameworkAnalyzer
 from core.models import EntryPoint, Finding, Route, ScanResult
 from core.registry import register
@@ -32,7 +33,7 @@ def stamp_api_surface(findings: list, entry_points: list) -> None:
         ranges.setdefault(str(ep.file).replace("\\", "/"), []).append(
             (ep.source_start_line or ep.line, ep.source_end_line or ep.line, _is_api_trigger(ep)))
     for i, f in enumerate(findings):
-        if f.api_surface is not None:
+        if f.api_surface is not None or not usable_location(f):
             continue
         rows = ranges.get(str(f.file).replace("\\", "/"))
         if not rows:
