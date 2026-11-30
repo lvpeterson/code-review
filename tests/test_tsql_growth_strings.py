@@ -1,0 +1,42 @@
+"""Growth tests for the string rules of Task 5 (string_context, CMD, PRIV, INT-004)."""
+from __future__ import annotations
+
+import pytest
+
+from sql_growth import assert_growth
+from tsql_cases import proc, scan_only
+
+
+# -- Task 5: strings, commands and dynamic DDL ---------------------------------------
+# Each shape makes a body of n pieces, with the rules that read it. They cover the cost of
+# string_context's tables and lookups: assigning a string to a run variable, a chain of
+# copies, the list values of a unit that runs variables, and strings that a rule rejects.
+_S5_SHAPES = {
+    "assignments then executions": (2000, lambda n: (
+        "  DECLARE @s NVARCHAR(MAX);\n" + "  SET @s = N'DROP TABLE t; GRANT CONTROL TO u; EXEC xp_cmdshell ''dir''';\n" * n
+        + "  EXEC(@s);\n" * n), ["TSQL-PRIV-002", "TSQL-CMD-001", "TSQL-INT-004"]),
+    "chain of copies": (1000, lambda n: (
+        "  DECLARE @v0 NVARCHAR(MAX) = N'x';\n"
+        + "".join(f"  DECLARE @v{i} NVARCHAR(MAX) = N'DROP TABLE t' + @v{i - 1};\n" for i in range(1, n + 1))
+        + f"  EXEC(@v{n});\n"), ["TSQL-PRIV-002"]),
+    "list values in a unit that runs variables": (2000, lambda n: (
+        "".join(f"  DECLARE @s{i} NVARCHAR(MAX) = N'x';\n  EXEC(@s{i});\n  SELECT N'DROP TABLE t' AS c;\n" for i in range(n))),
+        ["TSQL-PRIV-002"]),
+    "messages": (4000, lambda n: "  PRINT 'DROP TABLE t; GRANT x; xp_cmdshell; sp_OACreate';\n" * n,
+                 ["TSQL-PRIV-002", "TSQL-CMD-002"]),
+    "literals run directly": (2000, lambda n: "  EXEC('DROP TABLE ' + @p);\n  EXEC('CREATE PROC ' + @p);\n" * n,
+                              ["TSQL-PRIV-002", "TSQL-INT-004"]),
+    "calls that may run them": (4000, lambda n: "  EXEC dbo.run_ddl N'DROP TABLE t';\n" * n, ["TSQL-PRIV-002"]),
+    "keywords split over literals": (1000, lambda n: "  EXEC('DR' + 'OP ' + 'TABLE t' + @p);\n" * n, ["TSQL-PRIV-002"]),
+    "strings that span lines": (4000, lambda n: "  EXEC('SELECT 1;\n    DROP\n   TABLE t');\n" * n, ["TSQL-PRIV-002"]),
+    "job steps with a variable subsystem": (1000, lambda n: (
+        "  DECLARE @sub NVARCHAR(20);\n" + "  SET @sub = N'TSQL';\n  EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @subsystem = @sub, @command = N'x';\n" * n),
+        ["TSQL-CMD-002"]),
+    "parenthesis depth": (16000, lambda n: "  EXEC(" + "(\n" * n + "N'DROP TABLE t'" + ")\n" * n + ");\n", ["TSQL-PRIV-002"]),
+}
+
+
+@pytest.mark.parametrize("shape,rid", [(s, r) for s in sorted(_S5_SHAPES) for r in _S5_SHAPES[s][2]])
+def test_string_rules_grow_linearly(shape, rid):
+    small, make, _rules = _S5_SHAPES[shape]
+    assert_growth(lambda n: proc(make(n)), scan_only(rid), small=small, big=4 * small, slack=0.1)
