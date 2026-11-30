@@ -2356,7 +2356,7 @@ class _Walk(_Ev):
     def _func_result(self, n, fref: _FuncRef) -> Value:
         mi2 = self.ctx.module(fref.module)
         rets: list = []
-        apps, cfgs, _other = self._app_values(n)
+        apps, cfgs = self._app_values(n)[:2]
         if (apps or cfgs) and mi2 is not None:
             w = self.inline_call(fref, n)
             rets = w.returns if w is not None else []
@@ -3180,7 +3180,7 @@ class _Walk(_Ev):
     def _app_values(self, c: ast.Call) -> tuple:
         """The apps passed as arguments, the apps whose config is passed, and whether an
         argument that looks like an app could not be linked."""
-        apps, cfgs, other = [], [], False
+        apps, cfgs, other, current = [], [], False, False
         for a in list(c.args) + [k.value for k in c.keywords]:
             if isinstance(a, ast.Starred):
                 a = a.value
@@ -3193,10 +3193,11 @@ class _Walk(_Ev):
                 cfgs.append(self.ctx.apps[p.key])
             elif isinstance(p, _ParamRef) and self.standalone:
                 self.param_events = True
-            elif isinstance(p, (_CurrentApp, _CurrentCfg)) or (
-                    not isinstance(p, _Ref) and isinstance(a, (ast.Name, ast.Attribute)) and self._appish(a)):
+            elif isinstance(p, (_CurrentApp, _CurrentCfg)):
+                current = True
+            elif not isinstance(p, _Ref) and isinstance(a, (ast.Name, ast.Attribute)) and self._appish(a):
                 other = True
-        return apps, cfgs, other
+        return apps, cfgs, other, current
 
     def _has_current(self, c: ast.Call) -> bool:
         return any(isinstance(self.ev(a.value if isinstance(a, ast.Starred) else a).value, (_CurrentApp, _CurrentCfg))
@@ -3263,6 +3264,14 @@ class _Walk(_Ev):
     def _is_library(self, f) -> bool:
         return self.ctx.is_library_call(self.modname, f, self.shadowed)
 
+    def _library_callee(self, f) -> bool:
+        """A call to a builtin that only reads its arguments, or to something imported from outside the project."""
+        if isinstance(f, ast.Name):
+            return (f.id in _BENIGN_CALLS and not self.shadowed(f.id) and self.qual(f) == f.id) or self._is_library(f)
+        if isinstance(f, ast.Attribute):
+            return isinstance(self.ev(f.value).value, _ObjRef) or self._is_library_chain(f.value) or self._is_library(f)
+        return False
+
     def _is_library_chain(self, expr) -> bool:
         """`celery.conf`, `Instrumentator().instrument(app)`: a chain that starts at a library object."""
         while isinstance(expr, (ast.Attribute, ast.Call, ast.Subscript)):
@@ -3273,8 +3282,8 @@ class _Walk(_Ev):
         return (v is not None and isinstance(v.value, _ObjRef)) or self._is_library(expr)
 
     def _init_app(self, c: ast.Call) -> None:
-        apps, _cfgs, other = self._app_values(c)
-        if other:
+        apps, _cfgs, other, current = self._app_values(c)
+        if other or current:
             self.ctx.unresolved.add("flask")
         if isinstance(c.func.value, ast.Subscript):
             picks = self._dict_pick(c.func.value)
@@ -3304,10 +3313,12 @@ class _Walk(_Ev):
                 app.complete = False
 
     def _app_args(self, c: ast.Call) -> None:
-        apps, cfgs, other = self._app_values(c)
+        apps, cfgs, other, current = self._app_values(c)
         holders = apps + [a for a in cfgs if a not in apps]
         f = c.func
         p = self._callee_payload(f) if isinstance(f, (ast.Name, ast.Attribute)) else None
+        if current and not self._library_callee(f):
+            other = True  # `current_app` handed to anything but a library call may be written through
         if not holders:
             if other:
                 self.ctx.unresolved.update(("flask", "asgi"))

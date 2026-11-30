@@ -2551,3 +2551,38 @@ def test_a_config_file_is_not_run(tmp_path):
     a, got = _r5_file(tmp_path, "app.config.from_pyfile('settings.py')",
                       {"settings.py": "raise SystemExit\nimport os\nos.system('x')\nVALUE = 1\n"})
     assert a.complete is False and got["VALUE"] == ("unknown", None)
+
+
+# -- fix round 5, item 9: current_app.config handed to a library call -----------------------------------
+
+_R5_CUR = ("from flask import Flask, current_app\nimport logging\nimport json\nimport redis\nfrom db import connect\n"
+           "log = logging.getLogger(__name__)\napp = Flask(__name__)\napp.config['SESSION_COOKIE_SECURE'] = True\n"
+           "def helper(c):\n    return 1\ndef view():\n    STMT\n")
+
+
+@pytest.mark.parametrize("stmt", [
+    "connect(current_app.config)", "dict(current_app.config)", "log.info(current_app.config)",
+    "logging.getLogger().info(current_app.config)", "redis.Redis(**current_app.config)",
+    "connect(config=current_app.config)", "len(current_app.config)", "print(current_app.config)",
+    "x = current_app.config\n    connect(x)", "json.dumps(dict(current_app.config))",
+    "connect(current_app._get_current_object())", "connect(current_app)",
+])
+def test_current_app_config_handed_to_a_library_call_keeps_the_app_complete(tmp_path, stmt):
+    a = flask(tmp_path, {"app.py": _R5_CUR.replace("STMT", stmt)})["app"]
+    assert a.complete is True, stmt
+    assert {k: (v.state, v.value) for k, v in a.values.items()} == {"SESSION_COOKIE_SECURE": ("const", True)}
+
+
+@pytest.mark.parametrize("stmt", [
+    "helper(current_app.config)", "helper(current_app)", "x = current_app.config\n    helper(x)",
+    "unknown_thing(current_app.config)", "obj.method(current_app.config)",
+])
+def test_current_app_config_handed_to_anything_else_is_still_an_escape(tmp_path, stmt):
+    a = flask(tmp_path, {"app.py": _R5_CUR.replace("STMT", stmt)})["app"]
+    assert a.complete is False, stmt
+
+
+def test_a_library_call_does_not_hide_an_unlinked_app_like_name(tmp_path):
+    src = ("from flask import Flask\nfrom db import connect\napp = Flask(__name__)\n"
+           "def f(thing):\n    connect(thing.app)\n    thing.app.debug = True\n")
+    assert flask(tmp_path, {"app.py": src})["app"].complete is False
