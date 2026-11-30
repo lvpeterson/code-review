@@ -362,6 +362,14 @@ _POOL = [
     "def t = fileTree(dir: d, exclude: ['**/x/**'])", "jar { exclude 'a.txt' }", "bootJar { exclude('BOOT-INF/lib/x.jar') }",
     "plugins { id 'my-conv' }", "plugins { alias(libs.plugins.conv) }", "apply plugin: SomeClass",
     "dependencies { modules { module('g:art{N}') { replacedBy('x:y') } } }", "exclude('g', 'art{N}')",
+    # round 2: single-string excludes, dependency-management plugin, withDependencies, packaged-jar filters, dotted modules
+    "exclude 'g:art{N}'", "exclude('g:art{N}')", "configurations.all { exclude 'g:art{N}' }", "implementation {L} { exclude 'g:art{N}' }",
+    "dependencyManagement { dependencies { dependency('x:y:{N}') { exclude 'g:art{N}' } } }",
+    "dependencySet(group: 'x', version: '1') { entry('y') { exclude 'g:art{N}' } }",
+    "dependencies { components { withModule('g:a') { withDependencies { removeAll { true } } } } }",
+    "bootJar { exclude 'BOOT-INF/lib/security-{N}.jar' }", "bootJar { exclude { it.name == 'security' } }", "val test = 1",
+    "test.exclude('g', 'art{N}')", "dependencies.modules { module('g:art{N}') { replacedBy('x:y') } }", "apply plugin: someVar",
+    "gradlePlugin { plugins { x { id = pluginId } } }", "tasks.jar.exclude('a.txt')",
 ]
 
 
@@ -436,15 +444,40 @@ def check_fuzz_text(text: str, kotlin: bool = False) -> list[str]:
     return problems
 
 
-_FACT_WORDS = {"exclude", "transitive", "isTransitive", "setTransitive", "substitute", "useTarget"}
-_NO_EXCLUDE_CHECK = ("buildscript", "plugins", "constraints", "components", "modules", "testImplementation", '"""', "'''", "/",
-                     "$", "\\", "classpath")
-_CONTROL_WORDS = __import__("re").compile(r"(?:if|else|for|while|when|try|switch)")
-_EXCL_CHECKED = [0]
+_FACT_WORDS = {"exclude", "transitive", "isTransitive", "setTransitive", "substitute", "useTarget", "withDependencies"}
+# an exclude directly or indirectly inside one of these heads is not a dependency exclusion (or is read as one only in
+# part): the oracle leaves that single match alone. Everything else is checked.
+_SKIP_HEADS = ({"buildscript", "plugins", "constraints", "components", "modules", "classpath", "tasks", "task", "sourceSets",
+                "fileTree", "from", "into", "dependencyManagement"} | set(gradle._FILE_SPEC_HEADS))
+_EXCL_STATS = {"texts": 0, "with_match": 0, "checked": 0, "skipped": 0}
+_EXCL_RE = __import__("re").compile(
+    r"exclude (?:group: '(g)', )?module: '(art\d+)'|exclude\(group = '(g)', module = '(art\d+)'\)"
+    r"|exclude\s*\(?\s*['\"](g):(art\d+)['\"]\s*\)?")
+
+
+def _heads_at(tokens, pos):
+    """The first name of each statement whose `{` encloses the token at `pos` (top-level tokens only), or None."""
+    stack, first = [], None
+    for t in tokens:
+        if t.pos == pos:
+            return list(stack)
+        if t.kind in ("nl", "semi"):
+            first = None
+        elif t.kind == "open" and t.text == "{":
+            stack.append(first or "")
+            first = None
+        elif t.kind == "close" and t.text == "}":
+            if stack:
+                stack.pop()
+            first = None
+        elif t.kind == "id" and first is None:
+            first = t.name
+    return None
 
 
 def exclusion_problems(text: str, s, lexed) -> list[str]:
-    """Every `exclude` token is a fact: unbalanced text counts tokens, balanced text records the plain forms."""
+    """Every `exclude` token is a fact: unbalanced text counts tokens, balanced text records each dependency
+    exclude of the generated forms (map, Kotlin named, single string) with its group and artifact or a wildcard."""
     problems = []
     toks = []
     work = [lexed.tokens]
@@ -454,26 +487,31 @@ def exclusion_problems(text: str, s, lexed) -> list[str]:
                 work.extend([t.inner] if t.inner else [])
             elif t.kind == "id" and t.name in _FACT_WORDS:
                 toks.append(t)
+    _EXCL_STATS["texts"] += 1
     if not lexed.balanced:
         if len(s.excls) != len(toks):
             problems.append(f"{len(toks)} exclusion tokens but {len(s.excls)} entries")
         if any(c.certain or c.placed for c in s.excls):
             problems.append("an exclusion of unbalanced text is certain or placed")
         return problems
-    import re
-    if any(w in text for w in _NO_EXCLUDE_CHECK) or _CONTROL_WORDS.search(text) or text.count("'") % 2 or text.count('"') % 2:
-        return problems         # (an odd quote turns the text after it into a string: not an exclusion)
-    _EXCL_CHECKED[0] += 1
     positions = {t.pos for t in toks if t.name == "exclude"}
     facts = {c.gexcl[:2] for c in s.excls if c.gexcl} | {e[:2] for c in s.claims for e in c.excl + (c.shared or [])}
-    for m in re.finditer(r"exclude (?:group: '(g)', )?module: '(art\d+)'|exclude\(group = '(g)', module = '(art\d+)'\)", text):
-        group = m.group(1) or m.group(3)
-        art = m.group(2) or m.group(4)
-        if m.start() not in positions:
-            continue                    # the text is inside a string or a comment: not an exclusion
+    matches = [m for m in _EXCL_RE.finditer(text) if m.start() in positions]      # not in a string or a comment
+    if not matches:
+        return problems
+    _EXCL_STATS["with_match"] += 1
+    assessed = False
+    for m in matches:
+        heads = _heads_at(lexed.tokens, m.start())
+        if heads is None or any(h in _SKIP_HEADS or gradle.is_test_config(h) for h in heads):
+            continue
+        assessed = True
+        group = m.group(1) or m.group(3) or m.group(5)
+        art = m.group(2) or m.group(4) or m.group(6)
         # recorded with its group and artifact, or as a wildcard that covers them
         if not any(f[0] in (None, group) and f[1] in (None, art) for f in facts):
             problems.append(f"exclusion of {group}:{art} lost")
+    _EXCL_STATS["checked" if assessed else "skipped"] += 1
     return problems
 
 
@@ -486,7 +524,9 @@ def test_fuzz_nothing_raises_nothing_is_claimed_twice_and_every_literal_is_claim
         if problems:
             bad.append((text, problems))
     assert bad[:3] == []
-    assert _EXCL_CHECKED[0] > 30, _EXCL_CHECKED[0]      # the exclusion accounting was really checked
+    # the oracle must have really looked: texts it had to skip are under half of all texts (and of those with a match)
+    assert _EXCL_STATS["checked"] > 100, _EXCL_STATS
+    assert _EXCL_STATS["skipped"] < _EXCL_STATS["texts"] / 2 and _EXCL_STATS["skipped"] < _EXCL_STATS["with_match"] / 2, _EXCL_STATS
 
 
 _BALANCED_POOL = [

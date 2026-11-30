@@ -30,6 +30,33 @@ _GRADLE_BUILD_NAMES = ("build.gradle.kts", "build.gradle")
 _MAX_MODULE_DEPTH = 100    # nested Maven <modules> beyond this are not followed
 _MAX_APPLY_DEPTH = 20     # `apply from` chains longer than this are not followed
 _MAX_SCRIPT_READS = 500   # applied script files read per build; more are not followed
+# Gradle's own plugins: applying one by id or class says nothing about in-repo plugins
+_CORE_PLUGIN_IDS = frozenset({
+    "java", "java-library", "application", "war", "ear", "groovy", "scala", "maven-publish", "publishing", "idea",
+    "eclipse", "jacoco", "checkstyle", "pmd", "signing", "base", "distribution", "java-platform", "java-test-fixtures",
+    "version-catalog", "ivy-publish", "antlr", "codenarc", "eclipse-wtp", "war"})
+_CORE_PLUGIN_CLASSES = frozenset({
+    "JavaPlugin", "JavaLibraryPlugin", "ApplicationPlugin", "WarPlugin", "EarPlugin", "GroovyPlugin", "ScalaPlugin",
+    "MavenPublishPlugin", "PublishingPlugin", "IdeaPlugin", "EclipsePlugin", "JacocoPlugin", "CheckstylePlugin",
+    "PmdPlugin", "SigningPlugin", "BasePlugin", "DistributionPlugin", "JavaPlatformPlugin", "JavaTestFixturesPlugin",
+    "JavaBasePlugin", "GroovyBasePlugin", "ReportingBasePlugin", "LifecycleBasePlugin"})
+
+
+def _gradle_plugin_block(text: str) -> str:
+    """The text of the `gradlePlugin { ... }` block of a build file ("" when there is none)."""
+    i = text.find("gradlePlugin")
+    j = text.find("{", i) if i >= 0 else -1
+    if j < 0:
+        return ""
+    depth = 0
+    for k in range(j, len(text)):
+        if text[k] == "{":
+            depth += 1
+        elif text[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[j:k + 1]
+    return text[j:]
 
 
 @dataclass(frozen=True)
@@ -184,20 +211,22 @@ def _child_text(el: ET.Element, name: str) -> str | None:
 
 
 _EXCLUSION_TAG = re.compile(r"<(?:[\w.\-]+:)?exclusion(?=[\s/>])")
+_DEPENDENCY_TAG = re.compile(r"<(?:[\w.\-]+:)?dependency(?=[\s/>])")
 _XML_HIDDEN = re.compile(r"<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>", re.S)
 
 
 def _tag_exclusion_lines(root: ET.Element, text: str) -> None:
-    """Put the 1-based source line on every <exclusion> element (as the `_line` attribute): the n-th
-    start tag in the text, comments and CDATA blanked out, is the n-th element in document order."""
+    """Put the 1-based source line on every <exclusion> and <dependency> element (as the `_line` attribute): the
+    n-th start tag in the text, comments and CDATA blanked out, is the n-th element in document order."""
     cleaned = _XML_HIDDEN.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
-    starts = [m.start() for m in _EXCLUSION_TAG.finditer(cleaned)]
-    elements = [e for e in root.iter() if isinstance(e.tag, str) and _local(e.tag) == "exclusion"]
-    if len(starts) != len(elements):
-        return
     newlines = [i for i, ch in enumerate(cleaned) if ch == "\n"]
-    for el, start in zip(elements, starts):
-        el.set("_line", str(bisect_left(newlines, start) + 1))
+    for tag, pattern in (("exclusion", _EXCLUSION_TAG), ("dependency", _DEPENDENCY_TAG)):
+        starts = [m.start() for m in pattern.finditer(cleaned)]
+        elements = [e for e in root.iter() if isinstance(e.tag, str) and _local(e.tag) == tag]
+        if len(starts) != len(elements):
+            continue
+        for el, start in zip(elements, starts):
+            el.set("_line", str(bisect_left(newlines, start) + 1))
 
 
 def _parse_pom(path: Path) -> ET.Element | None:
@@ -257,6 +286,7 @@ class _Managed:
     scope: str | None
     excl: list
     uncertain: bool           # from a <profile>, or from an imported BOM
+    line: int = 1
 
 
 def _pom_exclusions(dep: ET.Element) -> list[_ExclTuple]:
@@ -325,7 +355,7 @@ def _pom_managed(pom: ET.Element) -> list[_Managed]:
                                             (_child_text(dep, "type") or "").lower(),
                                             (_child_text(dep, "classifier") or "").lower(),
                                             (_child_text(dep, "scope") or "").lower() or None,
-                                            _pom_exclusions(dep), uncertain))
+                                            _pom_exclusions(dep), uncertain, int(dep.get("_line", "1"))))
 
     read(pom, False)
     for profiles in _children(pom, "profiles"):
@@ -786,33 +816,37 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             mark_unreadable([dir_rel], text)
         chains[dir_rel] = chain
 
-    def bom_dir(group: str, artifact: str) -> str | None:
-        for d in sorted(poms):
-            if group_ids[d] == group and artifact_ids[d] == artifact:
-                return d
-        return None
-
-    def managed_entries(dir_rel: str, props: dict[str, str]) -> list[tuple[_Managed, bool]]:
-        """(entry, uncertain) of the module's effective <dependencyManagement>, nearest POM first: its own and its
-        in-scan parents'. An imported BOM that is in the scan adds its entries last, all uncertain."""
-        out: list[tuple[_Managed, bool]] = []
-        imports: list[str] = []
+    def managed_entries(dir_rel: str, props: dict[str, str]) -> list[tuple[_Managed, bool, str, bool]]:
+        """(entry, uncertain, owning POM, from a BOM) of the module's effective <dependencyManagement>, nearest POM
+        first: its own and its in-scan parents'. BOMs that are in the scan (imported by it or by another BOM, a cycle
+        is followed once) add their entries last, all uncertain; a BOM no POM of the scan defines adds nothing."""
+        out: list[tuple[_Managed, bool, str, bool]] = []
+        queue: list[tuple[str, str]] = []
         for d in chains[dir_rel]:
             for e in pom_managed[d]:
                 if e.scope == "import" and _subst(e.typ or "jar", props) == "pom":
-                    b = bom_dir(_subst(e.group, props), _subst(e.artifact, props))
-                    if b is not None and b not in imports:
-                        imports.append(b)
+                    queue.append((_subst(e.group, props), _subst(e.artifact, props)))
                 else:
-                    out.append((e, e.uncertain))
-        for b in imports:
-            for d in chains.get(b, [b]):
-                out.extend((e, True) for e in pom_managed[d] if e.scope != "import")
+                    out.append((e, e.uncertain, d, False))
+        seen: set[tuple[str, str]] = set()
+        while queue:
+            coords = queue.pop(0)
+            if coords in seen:
+                continue
+            seen.add(coords)
+            for b in sorted(d for d in poms if (group_ids[d] or "", artifact_ids[d] or "") == coords):
+                for d in chains.get(b, [b]):
+                    for e in pom_managed[d]:
+                        if e.scope == "import" and _subst(e.typ or "jar", props) == "pom":
+                            queue.append((_subst(e.group, props), _subst(e.artifact, props)))
+                        else:
+                            out.append((e, True, b, True))
         return out
 
     def module_view(dir_rel: str) -> None:
         """The module's dependencies: its own POM's, then its parents'. A dependency with no scope takes the
-        managed scope, and one with no exclusions of its own the managed exclusions (Maven's rule)."""
+        managed scope, and one with no exclusions of its own the managed exclusions (Maven's rule). Management
+        also reaches transitive dependencies, so what it excludes or takes off the classpath is global."""
         pom = poms[dir_rel]
         props: dict[str, str] = {}
         for d in reversed(chains[dir_rel]):
@@ -825,35 +859,62 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                       "project.parent.groupId": parent_group, "project.artifactId": artifact_ids[dir_rel] or "",
                       "pom.artifactId": artifact_ids[dir_rel] or "", "artifactId": artifact_ids[dir_rel] or ""})
         entries = managed_entries(dir_rel, props)
+        resolved = [(e, u, o, bom, (_subst(e.group, props), _subst(e.artifact, props), _subst(e.typ or "jar", props),
+                                    _subst(e.classifier, props))) for e, u, o, bom in entries]
+        seen_global: set[tuple] = set()
+        for e, _u, _o, _bom, parts in resolved:         # management reaches transitive dependencies too
+            scope = _subst(e.scope, props).strip() if e.scope else ""
+            found_here = []
+            if scope not in ("", "compile", "runtime"):
+                found_here.append((None if "${" in parts[0] else parts[0], None if "${" in parts[1] else parts[1], e.line))
+            found_here.extend((g, a, line) for g, a, _c, line in e.excl)
+            for g, a, line in found_here:
+                key = (g, a)
+                if key in seen_global:
+                    continue
+                seen_global.add(key)
+                global_ex[dir_rel].append(Exclusion(g, a, False, line))
         for d in chains[dir_rel]:
             for info in pom_infos[d]:
                 typ, cls = _subst(info.typ or "jar", props), _subst(info.classifier, props)
                 parts = (_subst(info.ga[0], props), _subst(info.ga[1], props), typ, cls)
-                found: tuple[_Managed, bool] | None = None
-                for e, e_unc in entries:
-                    mine = (_subst(e.group, props), _subst(e.artifact, props), _subst(e.typ or "jar", props),
-                            _subst(e.classifier, props))
+                matches = []
+                for e, e_unc, owner, bom, mine in resolved:
                     if any("${" not in x and "${" not in y and x != y for x, y in zip(parts, mine)):
                         continue
-                    partial = any("${" in x or "${" in y for x, y in zip(parts, mine))
-                    found = (e, e_unc or partial)
-                    break
+                    matches.append((e, e_unc or any("${" in x or "${" in y for x, y in zip(parts, mine)), owner, bom))
                 excl = list(info.excl)
                 scope_unc = False
-                if found is not None:
-                    e, shaky = found
+                if matches:
+                    first = matches[0]
+                    if first[3]:
+                        group_m = [m for m in matches if m[3]]
+                    else:
+                        group_m = [m for m in matches if m[2] == first[2] and not m[3]]
+                    differs = len(group_m) > 1 and len({(m[0].scope, m[0].typ, tuple(x[:2] for x in m[0].excl))
+                                                        for m in group_m}) > 1
+                    shaky = first[1] or differs or (first[3] and len(group_m) > 1)
                     if not excl:
-                        excl = [(g, a, bool(c) and not shaky, line) for g, a, c, line in e.excl]
-                    if info.scope is None and e.scope:
-                        ms = _subst(e.scope, props).strip()
-                        if "${" in ms or ms not in ("compile", "runtime", "test"):
-                            scope_unc = True
-                        elif ms == "test":
-                            if not shaky:
-                                continue                    # managed as test: the dependency is not on the classpath
-                            scope_unc = True
-                        elif shaky and ms not in ("compile", "runtime"):
-                            scope_unc = True
+                        merged: list = []
+                        for m in group_m:
+                            for g, a, c, line in m[0].excl:
+                                if (g, a) not in [(x[0], x[1]) for x in merged]:
+                                    merged.append((g, a, bool(c) and not (shaky or m[1]), line))
+                        excl = merged
+                    if info.scope is None:
+                        scopes = [((_subst(m[0].scope, props).strip() or "compile") if m[0].scope else "compile")
+                                  for m in group_m]
+                        if len(set(scopes)) > 1:
+                            scope_unc = any(sc not in ("compile", "runtime") for sc in scopes)
+                        else:
+                            ms = scopes[0]
+                            if "${" in ms or ms not in ("compile", "runtime", "test"):
+                                scope_unc = True
+                            elif ms == "test":
+                                if shaky:
+                                    scope_unc = True
+                                else:
+                                    continue                # managed as test: the dependency is not on the classpath
                 sure = (info.scope in (None, "compile", "runtime") and info.typ in ("", "jar")
                         and info.classifier not in ("tests", "test", "test-jar") and not info.profile and not scope_unc)
                 entry = (info.ga[0], info.ga[1], info.version)
@@ -871,6 +932,9 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         if c.kind == "gexcl":
             g, a, line = c.gexcl
             global_ex[target].append(Exclusion(g, a, not unc, line))
+            return
+        if c.kind == "eexcl":       # an exclusion on a dependency we know only by its key (`x:y`)
+            declare(target, c.text, [(c.gexcl[0], c.gexcl[1], False, c.gexcl[2])], True)
             return
         lost: list = []         # exclusions of an edge that has no key: they stay, uncertain, module-wide
         if c.kind == "dep":
@@ -992,6 +1056,9 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             if inc and inc + "/" not in conv_roots:
                 conv_roots.append(inc + "/")
     conv_scripts: dict[str, str] = {}      # plugin id -> script path
+    unread_stems: set[str] = set()         # precompiled scripts past the read limit (by file name)
+    conv_capped: list[bool] = []
+    binary_wild: list[bool] = []           # a gradlePlugin block holds an id that is not a literal
     binary_ids: set[str] = set()
     binary_classes: set[str] = set()
     for rel in sorted(all_files):
@@ -1000,7 +1067,13 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 continue
             sub = rel[len(croot):]
             script = re.match(r"^src/main/(?:groovy|kotlin)/(.+?)\.gradle(?:\.kts)?$", sub)
-            if script and len(conv_scripts) < _MAX_SCRIPT_READS:
+            if script and len(conv_scripts) >= _MAX_SCRIPT_READS:
+                unread_stems.add(posixpath.basename(script.group(1)))
+                if not conv_capped:
+                    conv_capped.append(True)
+                    note(f"more than {_MAX_SCRIPT_READS} precompiled convention scripts: the limit was reached and the "
+                         "rest are not read; a module applying one is unreadable")
+            elif script:
                 text = _read_build_file(root / rel) or ""
                 pkg = re.search(r"^\s*package\s+([\w.]+)", text, re.M)
                 stem = posixpath.basename(script.group(1))
@@ -1015,9 +1088,13 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         for bname in _GRADLE_BUILD_NAMES:
             if croot + bname in all_files:
                 text = _read_build_file(root / (croot + bname)) or ""
-                if "gradlePlugin" in text:
-                    binary_ids.update(re.findall(r"""\bid(?:\.set)?\s*[=(]\s*["']([^"']+)["']""", text))
-    has_conventions = bool(conv_scripts or binary_ids or binary_classes)
+                block = _gradle_plugin_block(text)
+                for quote, value in re.findall(r"""\bid\b(?:\.set)?\s*(?:=|\()?\s*(["']?)([^"'\s)]*)""", block):
+                    if quote and value:
+                        binary_ids.add(value)
+                    else:
+                        binary_wild[:] = [True]
+    has_conventions = bool(conv_scripts or binary_ids or binary_classes or binary_wild or unread_stems)
     toml_cache: dict[str, dict[str, str]] = {}
 
     def catalog_plugins(dir_rel: str) -> dict[str, str]:
@@ -1150,11 +1227,10 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 pending.append(gradle.ApplyFrom(pu.heads, f"plugin {pid}", conv_scripts[pid], pu.receiver, "scan"))
                 continue
             if pu.kind == "class":
-                unknown = pu.value in binary_classes
-            elif pu.kind == "alias":
-                unknown = pid is None or pid in binary_ids
+                unknown = pu.value not in _CORE_PLUGIN_CLASSES      # a binary class, or a name we cannot place
             else:
-                unknown = pid is None or pid in binary_ids
+                unknown = (pid is None or pid in binary_ids or pid.split(".")[-1] in unread_stems
+                           or (bool(binary_wild) and pid not in _CORE_PLUGIN_IDS and not pid.startswith("org.gradle.")))
             if unknown:
                 text = (f"{rel}: in-repo plugin {label} is not modelled; the dependencies and exclusions it adds "
                         "are unknown")

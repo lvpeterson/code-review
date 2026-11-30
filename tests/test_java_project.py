@@ -3337,3 +3337,272 @@ def test_an_unresolved_alias_without_any_convention_plugin_is_just_an_external_p
     assert mods["app"].build_unreadable is None
     _, none = _conv(tmp_path / "n", "plugins { id 'com.external.plugin' }")
     assert none["app"].build_unreadable is None and none["app"].global_exclusions == []
+
+
+# == Task 1b fix round 2 ============================================================================================================
+
+def _gx(m):
+    return [(e.group, e.artifact, e.certain) for e in m.global_exclusions]
+
+
+# -- 1: single-string excludes -----------------------------------------------------------------------------------------------------
+
+_DM_FORMS = {
+    "dependency": ("dependencyManagement { dependencies { dependency('x:y:1') { exclude 'g:a' } } }", "build.gradle",
+                   {"x:y": [("g", "a", False)]}),
+    "kotlin-dependency": ('dependencyManagement { dependencies { dependency("x:y:1") { exclude("g:a") } } }', "build.gradle.kts",
+                          {"x:y": [("g", "a", False)]}),
+    "dependencySet": ("dependencyManagement { dependencies { dependencySet(group: 'x', version: '1') { entry('y') { exclude 'g:a' } } } }",
+                      "build.gradle", {"x:y": [("g", "a", False)]}),
+    "kotlin-dependencySet": ('dependencyManagement { dependencies { dependencySet("x:1") { entry("y") { exclude("g:a") } } } }',
+                             "build.gradle.kts", {"x:y": [("g", "a", False)]}),
+    "unreadable-set": ("dependencyManagement { dependencies { dependencySet(group: grp, version: '1') { entry('y') { exclude 'g:a' } } } }",
+                       "build.gradle", {}),
+    "unreadable-entry": ("dependencyManagement { dependencies { dependencySet(group: 'x', version: '1') { entry(name) { exclude 'g:a' } } } }",
+                         "build.gradle", {}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_DM_FORMS))
+def test_single_string_excludes_of_the_dependency_management_plugin(tmp_path, name):
+    build, fname, edge = _DM_FORMS[name]
+    app = _edge_of(tmp_path, build, fname)
+    assert {k: [(e.group, e.artifact, e.certain) for e in v] for k, v in app.edge_exclusions.items() if k in ("x:y",)} == edge
+    assert ("g", "a", False) in _gx(app)
+
+
+@pytest.mark.parametrize("text,expected", [("exclude 'g:a'", ("g", "a")), ("exclude('g:a')", ("g", "a")),
+                                           ("exclude '*:a'", (None, "a")), ("exclude 'g:*'", ("g", None)),
+                                           ("exclude 'g:'", ("g", None)), (" exclude ':a'", (None, "a")), ("exclude 'g'", ("g", None))])
+def test_a_single_string_exclude_is_split_into_group_and_artifact(tmp_path, text, expected):
+    app = _edge_of(tmp_path, "dependencies { implementation('k:art:1') { %s } }" % text)
+    assert app.edge_exclusions == {"k:art": [_x(expected[0], expected[1])]}
+    kts = _edge_of(tmp_path / "k", 'dependencies { implementation("k:art:1") { %s } }' % text.replace("'", '"'), "build.gradle.kts")
+    assert kts.edge_exclusions == {"k:art": [_x(expected[0], expected[1])]}
+
+
+def test_a_single_string_that_is_a_file_filter_stays_one(tmp_path):
+    assert _edge_of(tmp_path, "jar { exclude 'g:a' }").global_exclusions == []
+
+
+# -- 2/3/4: Maven management reaches transitive dependencies ------------------------------------------------------------------------
+
+def _gm(m):
+    return sorted((e.group or "", e.artifact or "", e.certain) for e in m.global_exclusions)
+
+
+def test_a_managed_scope_that_is_not_compile_or_runtime_is_a_global_exclusion(tmp_path):
+    for k, scope in enumerate(["provided", "system", "test", "import-ish", "${s}"]):
+        mg = _mgmt("g", "x", f"<scope>{scope}</scope>")
+        m = _gmods(tmp_path / str(k), {"app/pom.xml": _mpom2("app", mgmt=mg)})["app"]
+        assert ("g", "x", False) in _gm(m), scope
+    for k, scope in enumerate(["compile", "runtime", ""]):
+        mg = _mgmt("g", "x", f"<scope>{scope}</scope>" if scope else "")
+        assert _gmods(tmp_path / f"ok{k}", {"app/pom.xml": _mpom2("app", mgmt=mg)})["app"].global_exclusions == []
+
+
+def test_every_managed_exclusion_is_a_global_exclusion_of_the_module(tmp_path):
+    pom = _mpom2("app", mgmt=_mgmt("k", "lib", _mexc(("g", "m"), ("h", "n"))))
+    m = _gmods(tmp_path, {"app/pom.xml": pom})["app"]
+    assert _gm(m) == [("g", "m", False), ("h", "n", False)]
+    parent = _gmods(tmp_path / "p", {
+        "pom.xml": ("<project><groupId>com.example</groupId><artifactId>top</artifactId><modules><module>app</module></modules>"
+                    "<dependencyManagement><dependencies>" + _mgmt("k", "lib", _mexc(("g", "m"))) + "</dependencies></dependencyManagement></project>"),
+        "app/pom.xml": _mpom2("app", parent=_TOP_PARENT)})
+    assert ("g", "m", False) in _gm(parent["app"])
+    prof = ("<profiles><profile><dependencyManagement><dependencies>" + _mgmt("k", "lib", _mexc(("g", "m")))
+            + "</dependencies></dependencyManagement></profile></profiles>")
+    assert _gm(_gmods(tmp_path / "pr", {"app/pom.xml": _mpom2("app", profiles=prof)})["app"]) == [("g", "m", False)]
+
+
+def test_unresolved_management_placeholders_count_as_any_with_one_wildcard_per_pom(tmp_path):
+    mg = (_mgmt("${a}", "x", "<scope>provided</scope>") + _mgmt("${b}", "${c}", "<scope>provided</scope>")
+          + _mgmt("${d}", "${e}", "<scope>test</scope>"))
+    m = _gmods(tmp_path, {"app/pom.xml": _mpom2("app", mgmt=mg)})["app"]
+    assert _gm(m) == [("", "", False), ("", "x", False)]
+
+
+def test_external_boms_add_nothing_to_the_global_exclusions(tmp_path):
+    ext = _mdep("org.springframework.boot", "spring-boot-dependencies", "<type>pom</type><scope>import</scope>")
+    m = _gmods(tmp_path, {"app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"), mgmt=ext)})["app"]
+    assert m.global_exclusions == []
+
+
+def test_a_profile_entry_that_differs_from_the_base_entry_makes_the_result_uncertain(tmp_path):
+    prof = ("<profiles><profile><dependencyManagement><dependencies>" + _mgmt("k", "lib", "<scope>test</scope>")
+            + "</dependencies></dependencyManagement></profile></profiles>")
+    m = _gmods(tmp_path / "scope", {"app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"), mgmt=_mgmt("k", "lib"), profiles=prof)})["app"]
+    assert "lib" in _arts(m.uncertain_dependencies) and "lib" not in _arts(m.dependencies)
+    prof_x = ("<profiles><profile><dependencyManagement><dependencies>" + _mgmt("k", "lib", _mexc(("g", "m")))
+              + "</dependencies></dependencyManagement></profile></profiles>")
+    x = _gmods(tmp_path / "excl", {"app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"), mgmt=_mgmt("k", "lib"), profiles=prof_x)})["app"]
+    assert _edge(x, "k:lib") == [("g", "m", False)]
+    base_test = _gmods(tmp_path / "base", {"app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"),
+                                                                 mgmt=_mgmt("k", "lib", "<scope>test</scope>"), profiles=prof.replace("test", "compile"))})["app"]
+    assert "lib" in _arts(base_test.uncertain_dependencies) and "lib" not in _arts(base_test.dependencies)
+    same = ("<profiles><profile><dependencyManagement><dependencies>" + _mgmt("k", "lib", "<scope>test</scope>")
+            + "</dependencies></dependencyManagement></profile></profiles>")
+    dropped = _gmods(tmp_path / "same", {"app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"),
+                                                               mgmt=_mgmt("k", "lib", "<scope>test</scope>"), profiles=same)})["app"]
+    assert "lib" not in _arts(dropped.dependencies + dropped.uncertain_dependencies)
+
+
+def test_boms_imported_by_a_bom_are_followed_and_a_cycle_ends(tmp_path):
+    imp = lambda a: _mdep("com.example", a, "<type>pom</type><scope>import</scope>")
+    files = {"bomb/pom.xml": _mpom2("bomb", mgmt=_mgmt("k", "lib", _EXC_GM) + imp("boma")),
+             "boma/pom.xml": _mpom2("boma", mgmt=imp("bomb")),
+             "app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"), mgmt=imp("boma"))}
+    m = _gmods(tmp_path, files)["app"]
+    assert _edge(m, "k:lib") == [("g", "m", False)]
+
+
+def test_two_poms_with_the_same_coordinates_are_both_used_uncertainly(tmp_path):
+    imp = _mdep("com.example", "bom", "<type>pom</type><scope>import</scope>")
+    files = {"one/pom.xml": _mpom2("bom", mgmt=_mgmt("k", "lib", _mexc(("g", "m")))),
+             "two/pom.xml": _mpom2("bom", mgmt=_mgmt("k", "lib", _mexc(("h", "n")))),
+             "app/pom.xml": _mpom2("app", deps=_mdep("k", "lib"), mgmt=imp)}
+    m = _gmods(tmp_path, files)["app"]
+    assert _edge(m, "k:lib") == [("g", "m", False), ("h", "n", False)]
+
+
+# -- 5/6/10: convention plugin edge cases -------------------------------------------------------------------------------------------
+
+_SOME_CONV = {"buildSrc/src/main/groovy/conv.gradle": "dependencies { }"}
+
+
+def test_apply_plugin_with_a_variable_is_unreadable_when_the_repo_has_convention_plugins(tmp_path):
+    model, mods = _conv(tmp_path / "v", "apply plugin: someVariable", _SOME_CONV)
+    assert mods["app"].build_unreadable and "someVariable" in mods["app"].build_unreadable
+    _, kt = _conv(tmp_path / "kt", "apply(plugin = pluginClass)", _SOME_CONV, name="build.gradle.kts")
+    assert kt["app"].build_unreadable
+    for k, b in enumerate(["apply plugin: JavaPlugin", "apply plugin: WarPlugin", "apply plugin: 'java'", "apply<JavaPlugin>()"]):
+        _, ok = _conv(tmp_path / f"ok{k}", b, _SOME_CONV)
+        assert ok["app"].build_unreadable is None, b
+    _, bare = _conv(tmp_path / "none", "apply plugin: someVariable")
+    assert bare["app"].build_unreadable is None
+
+
+@pytest.mark.parametrize("gp,name", [
+    ("gradlePlugin { plugins { x { id 'my.bin' } } }", "build.gradle"),
+    ('gradlePlugin { plugins { x { id "my.bin" } } }', "build.gradle"),
+    ('gradlePlugin { plugins { create("x") { id = "my.bin" } } }', "build.gradle.kts"),
+    ('gradlePlugin { plugins { register("x") { id = "my.bin" } } }', "build.gradle.kts"),
+    ("gradlePlugin { plugins { create('x') { id 'my.bin' } } }", "build.gradle"),
+    ("gradlePlugin { plugins { register('x') { id 'my.bin' } } }", "build.gradle"),
+])
+def test_binary_plugin_ids_in_every_gradle_plugin_form(tmp_path, gp, name):
+    model, mods = _conv(tmp_path, "plugins { id 'my.bin' }", {f"buildSrc/{name}": gp})
+    assert mods["app"].build_unreadable and "my.bin" in mods["app"].build_unreadable
+
+
+def test_a_plugin_block_of_the_buildsrc_build_is_not_a_binary_plugin(tmp_path):
+    _, mods = _conv(tmp_path, "plugins { id 'java' }", {"buildSrc/build.gradle": "plugins { id 'java' }\ngradlePlugin { plugins { x { id 'my.bin' } } }"})
+    assert mods["app"].build_unreadable is None
+
+
+def test_a_non_literal_plugin_id_makes_every_unknown_applied_plugin_binary(tmp_path):
+    scripts = {"buildSrc/build.gradle": "gradlePlugin { plugins { x { id = pluginId } } }",
+               "buildSrc/src/main/groovy/conv.gradle": ""}
+    _, mods = _conv(tmp_path / "ext", "plugins { id 'com.external.thing' }", scripts)
+    assert mods["app"].build_unreadable
+    for k, ok in enumerate(["plugins { id 'java' }", "plugins { id 'org.gradle.war' }", "plugins { id 'conv' }", "apply plugin: 'application'"]):
+        _, m = _conv(tmp_path / f"ok{k}", ok, scripts)
+        assert m["app"].build_unreadable is None, ok
+    _, plain = _conv(tmp_path / "plain", "plugins { id 'com.external.thing' }", {"buildSrc/build.gradle": "gradlePlugin { plugins { x { id = 'lit' } } }"})
+    assert plain["app"].build_unreadable is None
+
+
+def test_the_script_read_cap_makes_unread_convention_plugins_unreadable(tmp_path, monkeypatch):
+    from checks.javaengine import project
+    monkeypatch.setattr(project, "_MAX_SCRIPT_READS", 2)
+    scripts = {f"buildSrc/src/main/groovy/c{k}.gradle": "dependencies { }" for k in range(4)}
+    model, mods = _conv(tmp_path, "plugins { id 'c3' }", scripts)
+    assert mods["app"].build_unreadable and "c3" in mods["app"].build_unreadable
+    assert any("convention" in n and "limit" in n for n in model.notes)
+    _, read = _conv(tmp_path / "read", "plugins { id 'c0' }", scripts)
+    assert read["app"].build_unreadable is None
+    monkeypatch.setattr(project, "_MAX_SCRIPT_READS", 500)
+    _, all_read = _conv(tmp_path / "all", "plugins { id 'c3' }", scripts)
+    assert all_read["app"].build_unreadable is None
+
+
+# -- 7/9: file filters ----------------------------------------------------------------------------------------------------------------
+
+def test_a_declared_variable_named_like_a_file_spec_is_not_a_file_filter(tmp_path):
+    kts = _edge_of(tmp_path / "k", 'val test = configurations.runtimeClasspath\ntest.exclude("g", "m")', "build.gradle.kts")
+    assert _gx(kts) == [("g", "m", False)]
+    groovy = _edge_of(tmp_path / "g", "def jar = configurations.runtimeClasspath\njar.exclude group: 'g', module: 'm'")
+    assert _gx(groovy) == [("g", "m", False)]
+    typed = _edge_of(tmp_path / "t", "Configuration copy = configurations.runtimeClasspath\ncopy.exclude 'g:m'")
+    assert _gx(typed) and all(not c for _, _, c in _gx(typed))
+    declared = _edge_of(tmp_path / "d", "def jar = foo\njar.exclude 'a.txt'")
+    assert declared.global_exclusions
+
+
+@pytest.mark.parametrize("build", [
+    "jar.exclude 'a.txt'", "tasks.jar.exclude('a.txt')", "sourceSets.main.java.exclude '**/x/**'", "project.tasks.test.exclude 'x'",
+    "tasks.named('jar') { exclude 'x' }", "bootJar.exclude('x')",
+])
+def test_the_projects_own_task_and_source_set_prefixes_are_file_filters(tmp_path, build):
+    assert _edge_of(tmp_path, build).global_exclusions == [], build
+
+
+def test_an_unknown_bare_prefix_is_not_a_file_filter(tmp_path):
+    assert _edge_of(tmp_path, "foo.exclude 'a.txt'").global_exclusions
+
+
+@pytest.mark.parametrize("build", [
+    "bootJar { exclude 'BOOT-INF/lib/spring-security-core.jar' }",
+    "bootWar { exclude '**/lib/*security*.jar' }",
+    "war { exclude 'WEB-INF/lib/security.jar' }",
+    "shadowJar { exclude 'org/springframework/security/**/lib/Security.jar' }",
+    "jar { exclude 'lib/security-x.jar' }",
+    "bootJar { exclude { it.name.contains('security') } }",
+    "bootJar { exclude(patterns)\n // lib }",
+    "jar { archiveFileName = 'app.jar'\n exclude(patterns) }",
+    "tasks.named('bootJar') { exclude { f -> f.path.startsWith('BOOT-INF/lib') } }",
+])
+def test_a_file_filter_that_removes_the_security_jar_from_the_packaged_app_is_recorded(tmp_path, build):
+    assert _gx(_edge_of(tmp_path, build)) == [(None, None, False)], build
+
+
+@pytest.mark.parametrize("build", [
+    "bootJar { exclude 'BOOT-INF/lib/dev-tools.jar' }",
+    "bootJar { exclude 'security.properties' }",
+    "test { exclude '**/lib/security/**' }",
+    "processResources { exclude 'lib/security.jar' }",
+    "bootJar { exclude { it.name == 'x' } }",
+    "bootJar { exclude '*.tmp' }",
+    "jar { exclude 'application-local.yml' }",
+])
+def test_ordinary_file_filters_stay_empty(tmp_path, build):
+    assert _edge_of(tmp_path, build).global_exclusions == [], build
+
+
+# -- 8: module and component rules ---------------------------------------------------------------------------------------------------
+
+def test_dotted_modules_replacement_is_recorded_like_the_block_form(tmp_path):
+    app = _edge_of(tmp_path, "dependencies.modules { module('g:a') { replacedBy('x:y') } }")
+    assert _gx(app) == [("g", "a", False)]
+    k = _edge_of(tmp_path / "k", 'dependencies { modules { module("g:a") { replacedBy("x:y") } } }', "build.gradle.kts")
+    assert _gx(k) == [("g", "a", False)]
+
+
+@pytest.mark.parametrize("build", [
+    "dependencies { components { withModule('g:a') { withDependencies { removeAll { it.name == 'x' } } } } }",
+    "dependencies { components { all { withDependencies { clear() } } } }",
+    "dependencies { components { withModule('g:a') { withDependencies { removeIf { true } } } } }",
+    "dependencies { foo { withDependencies { add('x:y') } } }",
+    "withDependencies { }",
+])
+def test_component_rules_that_can_remove_dependencies_are_recorded(tmp_path, build):
+    assert _gx(_edge_of(tmp_path, build)) == [(None, None, False)], build
+
+
+@pytest.mark.parametrize("build", [
+    "dependencies { components { withModule('g:a') { withDependencies { add('x:y') } } } }",
+    "dependencies { components { withModule('g:a') { allVariants { } } } }",
+    "dependencies { components { all { belongsTo('x') } } }",
+])
+def test_other_component_rules_add_nothing(tmp_path, build):
+    assert _edge_of(tmp_path, build).global_exclusions == [], build

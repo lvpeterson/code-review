@@ -653,6 +653,8 @@ _DEP_HEADS = ("dependencies", "configurations", "resolutionStrategy")
 
 
 def _file_spec_head(h: str) -> bool:
+    if "{}" in h:
+        return False            # a block inside the head: the statement is something longer than `name { }`
     base = h.split("(")[0].split("<")[0].split("{")[0].strip()
     last = base.split(".")[-1]
     return last in _FILE_SPEC_HEADS or bool(_FILE_SPEC_TYPED.match(h))
@@ -662,7 +664,12 @@ def _dep_head(h: str) -> bool:
     return h.split("(")[0].split(".")[0].split("<")[0].strip() in _DEP_HEADS
 
 
-_FACT_NAMES = frozenset({"exclude", "transitive", "isTransitive", "setTransitive", "substitute", "useTarget"})
+_FACT_NAMES = frozenset({"exclude", "transitive", "isTransitive", "setTransitive", "substitute", "useTarget",
+                         "withDependencies"})
+_OWN_TASKS = frozenset({"jar", "bootJar", "war", "bootWar", "shadowJar", "test", "integrationTest", "processResources",
+                        "processTestResources", "copy", "sync", "zip", "tar", "javadoc"})
+_PACKAGING = re.compile(r"\b(?:bootJar|bootWar|shadowJar|war|jar|Jar|War|BootJar|BootWar|ShadowJar)\b")
+_REMOVERS = frozenset({"removeAll", "removeIf", "clear", "remove"})
 _TRANSITIVE_NAMES = frozenset({"transitive", "isTransitive", "setTransitive"})
 # configurations whose exclusions reach the runtime classpath; test-only and compile-only ones never do
 _CERTAIN_CFG = frozenset({"all", "configureEach", "runtimeClasspath", "implementation", "api", "compile",
@@ -859,6 +866,8 @@ class _Ctx:
     exempt: bool = False           # configuration body of one dependency
     receiver: str | None = None
     params: tuple = ()             # names of the project parameter of an enclosing `allprojects { p -> }`
+    owners: tuple = ()             # (name, head text) of the dependency statements whose body this is
+    span: tuple | None = None      # (start, end) of the innermost enclosing block, in the text
     edge: list | None = None       # the exclusions of the dependency whose body this is (a sink for test configs)
     edge_certain: bool = True      # False below a control statement or a nested block of that body
 
@@ -1216,8 +1225,10 @@ class _Analyzer:
             self._aliases(T)
         if not ctx.excluded:
             self._facts(st, ctx)
-        elif ctx.excluded == "modules":
             self._module_replacement(st, ctx)
+        elif ctx.excluded in ("modules", "components"):
+            self._module_replacement(st, ctx)
+            self._component_rules(st, ctx)
         if ctx.excluded:
             self.leftover(st, 0, len(T), ctx)
             return
@@ -1657,6 +1668,11 @@ class _Analyzer:
             a, b = items[0]
             if _is_open(T[a], "[") and _match(T, a) == b - 1:
                 items = _split_commas(T, a + 1, b - 1)
+        if len(items) == 1 and _as_pair(T, *items[0]) is None:
+            only = _plain_str(T, *items[0])
+            if only is not None and ":" in only.value:      # `exclude 'g:a'`: group and artifact in one string
+                g, m = (x.strip() for x in only.value.split(":")[:2])
+                return (None if g in ("", "*") else g), (None if m in ("", "*") else m), True
         got: dict[str, str | None] = {}
         ok = True
         positional = 0
@@ -1697,8 +1713,6 @@ class _Analyzer:
         the innermost enclosing head is a known file-spec head, and no head is `dependencies`, `configurations`
         or `resolutionStrategy`. The text of the pattern decides nothing."""
         lo, hi = rng
-        if hi <= lo:
-            return False
         if ctx.mode == "deps" or ctx.edge is not None or any(_dep_head(h) for h in ctx.heads):
             return False
         for k in range(lo, hi):
@@ -1712,8 +1726,28 @@ class _Analyzer:
             return False
         heads = [h for h in ctx.heads if h != "?control"]
         if prefix:
-            return prefix[-1] in _FILE_SPEC_HEADS
-        return bool(heads) and _file_spec_head(heads[-1])
+            names = prefix[1:] if prefix[0] == "project" and len(prefix) > 1 else prefix
+            if names[0] in ("sourceSets", "tasks"):
+                return not self._declared(names[0])
+            return len(names) == 1 and names[0] in _OWN_TASKS and not self._declared(names[0])
+        if not heads or not _file_spec_head(heads[-1]):
+            return False
+        base = heads[-1].split("(")[0].split("{")[0].strip()
+        return not (_ID.fullmatch(base) and self._declared(base))
+
+    def _removes_packaged_jar(self, T: list, i: int, rng: tuple[int, int], ctx: _Ctx) -> bool:
+        """A file filter on the artifact that packages the app that may remove the security jar: a literal pattern
+        naming a `.jar` or `lib/` and `security`, or a non-literal one in a block that mentions jar, lib or security."""
+        prefix = self._prefix(T, i) or []
+        if not any(_PACKAGING.search(h) for h in [*ctx.heads, ".".join(prefix)]):
+            return False
+        lo, hi = rng
+        items = _split_commas(T, lo, hi) if hi > lo else []
+        toks = [_plain_str(T, a, b) for a, b in items]
+        if items and all(t is not None for t in toks):
+            return any((".jar" in t.value or "lib/" in t.value) and "security" in t.value.lower() for t in toks)
+        text = self.text[ctx.span[0]:ctx.span[1]] if ctx.span else self.src(T, 0, len(T))
+        return any(w in text for w in ("jar", "lib", "security"))
 
     def _conditional(self, ctx: _Ctx) -> bool:
         return "?control" in ctx.heads or (ctx.nested and ctx.edge is None)
@@ -1731,8 +1765,14 @@ class _Analyzer:
         pos = T[i].pos
         prefix = self._prefix(T, i)
         bare = prefix is not None and (not prefix or prefix in (["it"], ["delegate"], ["this"]))
+        in_dm = bare and self._in_dependency_management(ctx)
+        key = self._dm_entry_key(ctx) if in_dm else None
+        if key:
+            self.excls.append(Claim("eexcl", False, (), False, pos, text=key, gexcl=(g, m, self._line(pos))))
         if bare and ctx.edge is not None:
-            ctx.edge.append((g, m, ok and ctx.edge_certain, self._line(pos)))
+            ctx.edge.append((g, m, ok and ctx.edge_certain and not in_dm, self._line(pos)))
+            if in_dm:           # the dependency management plugin: it applies transitively as well
+                self._emit_global(ctx, pos, g, m, False, None)
             return
         name: str | None = None
         owner: tuple | None = None
@@ -1777,6 +1817,8 @@ class _Analyzer:
                     continue
                 g, m, ok = self._exclude_args(T, *rng)
                 if self._is_file_filter(T, i, rng, ctx):
+                    if self._removes_packaged_jar(T, i, rng, ctx):
+                        self._emit_global(ctx, t.pos, None, None, False, None)
                     continue
                 self._record(ctx, T, i, g, m, ok)
             elif name in _TRANSITIVE_NAMES:
@@ -1791,6 +1833,8 @@ class _Analyzer:
                 self._emit_global(ctx, t.pos, g, m, False, self._owner_heads(ctx.heads))
             elif name == "useTarget":
                 self._emit_global(ctx, t.pos, None, None, False, self._owner_heads(ctx.heads))
+            elif name == "withDependencies":
+                self._emit_global(ctx, t.pos, None, None, False, None)
         work = [t.inner for t in T if t.kind == "str" and t.inner]
         while work:                 # code inside `${...}`: whatever it excludes cannot be placed, so it is uncertain
             for t in work.pop():
@@ -1804,8 +1848,9 @@ class _Analyzer:
     def _module_replacement(self, st: Stmt, ctx: _Ctx) -> None:
         """`modules { module('g:a') { replacedBy('x:y') } }`: g:a is replaced, so it may be gone (uncertain)."""
         T = st.toks
-        if len(T) < 2 or T[0].kind != "id" or T[0].name != "module" or T[-1].kind != "block":
+        if self.unbalanced or len(T) < 2 or T[0].kind != "id" or T[0].name != "module" or T[-1].kind != "block"                 or T[0].pos in self._fact_seen:
             return
+        self._fact_seen.add(T[0].pos)
         if not any(any(x.kind == "id" and x.name == "replacedBy" for x in b.toks) for b in st.blocks[T[-1].index].stmts):
             return
         g = m = None
@@ -1814,6 +1859,35 @@ class _Analyzer:
             if len(parts) >= 2 and _PLAIN.fullmatch(parts[0]) and _PLAIN.fullmatch(parts[1]):
                 g, m = parts[0], parts[1]
         self._emit_global(ctx, T[0].pos, g, m, False, ctx.heads if ctx.placed else None)
+
+    def _component_rules(self, st: Stmt, ctx: _Ctx) -> None:
+        """Inside `components { }`: a `withDependencies { }` that removes dependencies. (Outside `components`
+        every `withDependencies` is recorded by `_facts`.) Other component rules add nothing."""
+        T = st.toks
+        for i, t in enumerate(T[:-1] if not self.unbalanced else ()):
+            if t.kind == "id" and t.name == "withDependencies" and T[i + 1].kind == "block" and t.pos not in self._fact_seen:
+                body = st.blocks[T[i + 1].index].stmts
+                if any(x.kind == "id" and x.name in _REMOVERS for s2 in _walk_stmts(body) for x in s2.toks):
+                    self._fact_seen.add(t.pos)
+                    self._emit_global(ctx, t.pos, None, None, False, ctx.heads if ctx.placed else None)
+
+    def _declared(self, name: str) -> bool:
+        """True when the file declares a variable of that name (`def`, `val`, `var` or a typed local)."""
+        return bool(re.search(r"(?:\b(?:def|val|var)\s+|\b[A-Z][\w.]*(?:<[^>]*>)?\s+)" + re.escape(name) + r"\s*[=:]", self.text))
+
+    def _in_dependency_management(self, ctx: _Ctx) -> bool:
+        return any(h.split("(")[0].strip() == "dependencyManagement" for h in ctx.heads)
+
+    @staticmethod
+    def _dm_entry_key(ctx: _Ctx) -> str | None:
+        """`x:y` of `dependencySet(group: 'x', ...) { entry('y') { ... } }`, or None when it cannot be read."""
+        o = ctx.owners
+        if len(o) < 2 or o[-1][0] != "entry" or o[-2][0] != "dependencySet":
+            return None
+        entry = re.match(r"""^entry\s*\(\s*["']([^"'$]+)["']\s*\)$""", o[-1][1])
+        group = re.search(r"""\bgroup\s*[:=]\s*["']([^"'$]+)["']""", o[-2][1]) \
+            or re.match(r"""^dependencySet\s*\(\s*["']([^"':$]+)[:"']""", o[-2][1])
+        return f"{group.group(1)}:{entry.group(1)}" if entry and group else None
 
     def _transitive_value(self, T: list, i: int) -> str | None:
         """"false", "true" or "?" for `transitive = v`, `transitive v`, `isTransitive = v`, `setTransitive(v)`;
@@ -1940,12 +2014,13 @@ class _Analyzer:
         edge: list = []
         self._run(st, parsed.ops, ctx, certain, not ctx.exempt, edge)
         if body is not None:
+            owners = ctx.owners + ((name, self.src(T, 0, body)),)
             if has_items:
-                c2 = replace(ctx, nested=True, exempt=True, edge=edge, edge_certain=True)
+                c2 = replace(ctx, nested=True, exempt=True, edge=edge, edge_certain=True, owners=owners)
             elif ctx.edge is not None:      # a call inside the body of a dependency: what it excludes is uncertain
-                c2 = replace(ctx, nested=True, exempt=False, edge_certain=False)
+                c2 = replace(ctx, nested=True, exempt=False, edge_certain=False, owners=owners)
             else:
-                c2 = replace(ctx, nested=True, exempt=False)
+                c2 = replace(ctx, nested=True, exempt=False, owners=owners)
             self.walk(st.blocks[T[body].index].stmts, c2)
 
     def _run(self, st: Stmt, ops: list, ctx: _Ctx, certain: bool, note: bool, edge: list | None = None) -> None:
@@ -2201,7 +2276,8 @@ class _Analyzer:
             if head in ("allprojects", "subprojects") and blk.stmts:
                 head, stmts, params = self._block_param(head, blk.stmts)
                 blk = Block(blk.start, blk.end, stmts, blk.closed)
-            c2 = replace(ctx, heads=ctx.heads + (head,), receiver=None, edge_certain=False, params=ctx.params + params)
+            c2 = replace(ctx, heads=ctx.heads + (head,), receiver=None, edge_certain=False, params=ctx.params + params,
+                         span=(blk.start, blk.end))
         self.walk(blk.stmts, c2)
 
     def _block_param(self, head: str, stmts: list) -> tuple[str, list, tuple]:
