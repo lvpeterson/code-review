@@ -44,10 +44,6 @@ _DEC_TRUE = frozenset({"1", "true", "t", "yes", "y", "on"})
 _DEC_FALSE = frozenset({"0", "false", "f", "no", "n", "off"})
 _STR_METHODS = frozenset({"lower", "upper", "strip", "lstrip", "rstrip", "split", "rsplit", "startswith",
                           "endswith", "replace", "join", "title", "removeprefix", "removesuffix"})
-_ENV_TOKENS = frozenset({"ENV", "ENVIRONMENT", "STAGE", "MODE", "PROFILE", "CONFIG", "CONFIGURATION"})
-_DEV_WORDS = frozenset({"dev", "develop", "development", "local", "test", "testing", "debug", "ci"})
-_PROD_WORDS = frozenset({"prod", "production", "live", "release"})
-_ARGV_DEV = frozenset({"test", "pytest", "runserver", "runserver_plus", "shell", "shell_plus"})
 _GROUP = {"flask": "flask", "fastapi": "asgi", "starlette": "asgi"}
 _FLASK_PROPS = {"secret_key": "SECRET_KEY", "debug": "DEBUG", "testing": "TESTING"}
 _ARITH = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
@@ -1521,21 +1517,10 @@ class _Walk(_Ev):
 
     # -- production-only conditions --
 
-    def _key_of(self, n) -> str:
-        if isinstance(n, ast.Name):
-            return n.id
-        if isinstance(n, ast.Attribute):
-            return n.attr
-        if isinstance(n, ast.Subscript):
-            return _str_const(n.slice) or ""
-        if isinstance(n, ast.Call) and n.args and isinstance(n.func, (ast.Attribute, ast.Name)):
-            name = n.func.attr if isinstance(n.func, ast.Attribute) else n.func.id
-            if name in ("get", "getenv"):
-                return _str_const(n.args[0]) or ""
-        return ""
-
     def prod_value(self, n) -> Optional[bool]:
-        """What `n` evaluates to in production, when that is known from its shape alone."""
+        """What a branch condition is in production, for the few guards that only mean development
+        or testing: `DEBUG`, `settings.DEBUG`, `app.debug`, `app.config["ENV"] == "development"`
+        and `"test" in sys.argv`. Everything else is an ordinary condition (None)."""
         if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
             r = self.prod_value(n.operand)
             return None if r is None else not r
@@ -1545,36 +1530,23 @@ class _Walk(_Ev):
             if any(r is hit for r in rs):
                 return hit
             return (not hit) if all(r is (not hit) for r in rs) else None
-        if self._key_of(n).upper() in ("DEBUG", "TESTING"):
-            return False
+        if isinstance(n, ast.Name):
+            return False if n.id == "DEBUG" else None
+        if isinstance(n, ast.Attribute):
+            if n.attr == "DEBUG" and self.qual(n.value).rsplit(".", 1)[-1] == "settings":
+                return False
+            return False if n.attr == "debug" and self._appish(n.value) else None
         if isinstance(n, ast.Compare) and len(n.ops) == 1:
-            return self._cmp_prod(n.ops[0], n.left, n.comparators[0])
-        return None
-
-    def _cmp_prod(self, op, a, b) -> Optional[bool]:
-        neg = isinstance(op, (ast.NotEq, ast.IsNot, ast.NotIn))
-        if not isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot, ast.In, ast.NotIn)):
-            return None
-        if isinstance(op, (ast.In, ast.NotIn)) and self.qual(b) in ("sys.argv", "sys.modules"):
-            s = _str_const(a)
-            if s is None or s not in _ARGV_DEV:
-                return None
-            return neg
-        if isinstance(a, ast.Name) and a.id == "__name__" and _str_const(b) == "__main__":
-            return neg
-        for x, y in ((a, b), (b, a)):
-            key = self._key_of(x)
-            if not key or not (_tokens(key) & _ENV_TOKENS):
-                continue
-            words = [_str_const(y)] if _str_const(y) is not None else (
-                [_str_const(e) for e in y.elts] if isinstance(y, (ast.Tuple, ast.List, ast.Set)) else [None])
-            if any(w is None for w in words):
-                continue
-            words = [w.lower() for w in words]
-            if all(w in _DEV_WORDS for w in words):
-                return neg
-            if all(w in _PROD_WORDS for w in words):
-                return not neg
+            op, a, b = n.ops[0], n.left, n.comparators[0]
+            if isinstance(op, (ast.In, ast.NotIn)):
+                if _str_const(a) == "test" and self.qual(b) == "sys.argv":
+                    return isinstance(op, ast.NotIn)
+            elif isinstance(op, (ast.Eq, ast.NotEq)):
+                for x, y in ((a, b), (b, a)):
+                    if _str_const(y) == "development" and isinstance(x, ast.Subscript) \
+                            and isinstance(x.value, ast.Attribute) and x.value.attr == "config" \
+                            and _str_const(x.slice) == "ENV":
+                        return isinstance(op, ast.NotEq)
         return None
 
     def _cond(self, test) -> Optional[bool]:
@@ -2236,9 +2208,13 @@ class _Walk(_Ev):
             return
         absn = pyenv.abs_import(self.mi.module, s)
         target = self.project.module_for_import(self.modname, absn) if absn else None
+        dev = target is not None and pyenv.is_dev_settings(target.pf.rel)
+        if dev and self.kind == "module" and self.cond:
+            # a dev module imported in a try or a condition: its values are not applied (they do not
+            # ship), but the import may add or replace names
+            self.incomplete = True
+            return
         if any(a.name == "*" for a in s.names):
-            if target is not None and pyenv.is_dev_settings(target.pf.rel):
-                return  # dev-only settings never count
             tmi = self.ctx.module(target.name) if target is not None else None
             if tmi is None or tmi is self.mi or not tmi.done:
                 self.havoc(s)  # external, unresolved or cyclic: may redefine anything

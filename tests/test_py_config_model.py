@@ -346,12 +346,6 @@ def test_try_except_local_settings_import_is_incomplete_when_unresolved(tmp_path
     assert v.complete is False and v.get("DEBUG").state == "unknown"
 
 
-def test_dev_star_import_is_skipped(tmp_path):
-    v = settings(tmp_path, {"settings_dev.py": "DEBUG = True\n",
-                            "settings.py": "DEBUG = False\nfrom settings_dev import *\n"})["settings"]
-    assert v.get("DEBUG").value is False and v.complete
-
-
 def test_env_derived_setting_values(tmp_path):
     v = settings(tmp_path, {"settings.py": (
         "import os\nDEBUG = os.environ.get('DEBUG', 'False') == 'True'\nSECRET_KEY = os.environ['SECRET_KEY']\n"
@@ -450,8 +444,8 @@ def test_flask_dev_blocks_are_skipped(tmp_path):
         "if os.environ.get('FLASK_ENV') == 'production':\n    app.config['C'] = 'prod'\n"
         "if __name__ == '__main__':\n    app.config['D'] = 'main'\n")})
     v = apps["app"].values
-    assert "A" not in v and "B" not in v and "D" not in v
-    assert v["C"].value == "prod"
+    assert "A" not in v and "B" not in v
+    assert v["C"].state == "unknown" and v["D"].state == "unknown"
 
 
 def test_flask_unreadable_condition_makes_value_unknown(tmp_path):
@@ -689,7 +683,7 @@ def test_env_switch_star_import_follows_production(tmp_path):
     views = settings(tmp_path, {
         "settings/__init__.py": "import os\nif os.environ.get('ENV') == 'dev':\n    from .dev import *\nelse:\n    from .prod import *\n",
         "settings/dev.py": "DEBUG = True\n", "settings/prod.py": "DEBUG = False\n"})
-    assert views["settings"].get("DEBUG").value is False
+    assert views["settings"].get("DEBUG").state == "unknown" and views["settings"].complete is False
 
 
 def test_asgi_decorator_middleware_on_linked_and_unlinked_apps(tmp_path):
@@ -1076,3 +1070,54 @@ def test_optional_environment_reads(tmp_path):
         assert (v.state, v.optional) == (state, optional if state == "env" else False), expr
     v = rv(tmp_path / "copy", "Y", "Y = os.getenv('X')\n")
     assert v.state == "env" and v.optional is True
+
+
+# -- fix round 1, step 5: rulings A and C ------------------------------------------------------------
+
+
+def test_unconditional_dev_import_is_followed(tmp_path):
+    for i, body in enumerate(["from settings_dev import *\n", "from settings_dev import DEBUG\n"]):
+        v = settings(tmp_path / str(i), {"settings_dev.py": "DEBUG = True\n",
+                                         "settings.py": "DEBUG = False\n" + body})["settings"]
+        assert v.get("DEBUG").value is True and v.complete is True, body
+
+
+def test_conditional_dev_import_is_not_applied_but_incomplete(tmp_path):
+    for i, body in enumerate(["try:\n    from settings_dev import *\nexcept ImportError:\n    pass\n",
+                              "if get():\n    from settings_dev import *\n",
+                              "try:\n    from settings_dev import DEBUG\nexcept ImportError:\n    pass\n",
+                              "for x in y():\n    from settings_dev import DEBUG\n"]):
+        v = settings(tmp_path / str(i), {"settings_dev.py": "DEBUG = True\n",
+                                         "settings.py": "DEBUG = False\n" + body})["settings"]
+        assert v.get("DEBUG").value is False and v.complete is False, body
+
+
+def test_only_the_listed_guards_are_dev_only(tmp_path):
+    v = settings(tmp_path, {"settings.py": (
+        "import os, sys\nfrom django.conf import settings as dj\nDEBUG = os.environ['D'] == '1'\n"
+        "if DEBUG:\n    A = 'dev'\n"
+        "if 'test' in sys.argv:\n    B = 'dev'\n"
+        "if dj.DEBUG:\n    C = 'dev'\n"
+        "if __name__ == '__main__':\n    D = 'main'\n"
+        "if os.environ.get('ENV') == 'production':\n    E = 'prod'\n"
+        "if os.environ.get('MODE') == 'development':\n    F = 'dev'\n"
+        "if TESTING:\n    G = 'dev'\n"
+        "if not DEBUG:\n    H = 'prod'\n")})["settings"]
+    for name in ("A", "B", "C"):
+        assert v.get(name).state == "absent", name
+    assert v.get("H").value == "prod"
+    for name in ("D", "E", "F", "G"):
+        assert v.get(name).state == "unknown", name
+
+
+def test_flask_dev_guards(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\napp = Flask(__name__)\napp.config['ENV'] = get()\n"
+        "if app.debug:\n    app.config['A'] = 'dev'\n"
+        "if app.config['ENV'] == 'development':\n    app.config['B'] = 'dev'\n"
+        "if app.config['ENV'] != 'development':\n    app.config['C'] = 'prod'\n"
+        "if app.config['DEBUG']:\n    app.config['D'] = 'x'\n"
+        "if app.config['ENV'] == 'staging':\n    app.config['E'] = 'x'\n")})
+    v = apps["app"].values
+    assert "A" not in v and "B" not in v and v["C"].value == "prod"
+    assert v["D"].state == "unknown" and v["E"].state == "unknown"
