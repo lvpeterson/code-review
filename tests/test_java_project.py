@@ -3373,7 +3373,7 @@ def test_single_string_excludes_of_the_dependency_management_plugin(tmp_path, na
 
 @pytest.mark.parametrize("text,expected", [("exclude 'g:a'", ("g", "a")), ("exclude('g:a')", ("g", "a")),
                                            ("exclude '*:a'", (None, "a")), ("exclude 'g:*'", ("g", None)),
-                                           ("exclude 'g:'", ("g", None)), (" exclude ':a'", (None, "a")), ("exclude 'g'", ("g", None))])
+                                           ("exclude 'g:'", ("g", None)), (" exclude ':a'", (None, "a"))])
 def test_a_single_string_exclude_is_split_into_group_and_artifact(tmp_path, text, expected):
     app = _edge_of(tmp_path, "dependencies { implementation('k:art:1') { %s } }" % text)
     assert app.edge_exclusions == {"k:art": [_x(expected[0], expected[1])]}
@@ -3419,7 +3419,7 @@ def test_unresolved_management_placeholders_count_as_any_with_one_wildcard_per_p
     mg = (_mgmt("${a}", "x", "<scope>provided</scope>") + _mgmt("${b}", "${c}", "<scope>provided</scope>")
           + _mgmt("${d}", "${e}", "<scope>test</scope>"))
     m = _gmods(tmp_path, {"app/pom.xml": _mpom2("app", mgmt=mg)})["app"]
-    assert _gm(m) == [("", "", False)]            # N3: one wildcard-like entry per POM, the broadest
+    assert _gm(m) == [("", "", False), ("", "x", False)]    # entries merge only when they share a known part
 
 
 def test_external_boms_add_nothing_to_the_global_exclusions(tmp_path):
@@ -3649,7 +3649,7 @@ _WILD = {"buildSrc/build.gradle": "gradlePlugin { plugins { x { id = \"${pkg}.bi
 @pytest.mark.parametrize("pid", ["org.springframework.boot", "io.spring.dependency-management", "org.jetbrains.kotlin.jvm",
                                  "com.github.johnrengelman.shadow", "com.gradleup.shadow", "com.diffplug.spotless", "io.freefair.lombok",
                                  "org.graalvm.buildtools.native", "com.google.protobuf", "io.quarkus", "org.sonarqube",
-                                 "org.owasp.dependencycheck", "nebula.release", "java", "org.gradle.war"])
+                                 "org.owasp.dependencycheck", "java", "org.gradle.war"])
 def test_published_and_core_plugins_are_not_flagged_by_a_wild_id(tmp_path, pid):
     _, mods = _conv(tmp_path, "plugins { id '%s' }" % pid, _WILD)
     assert mods["app"].build_unreadable is None, pid
@@ -3697,8 +3697,7 @@ def test_a_wild_id_only_affects_the_builds_that_can_use_that_plugin_build(tmp_pa
 ])
 def test_a_declared_name_is_never_a_file_spec(tmp_path, build, name):
     app = _edge_of(tmp_path, build, name)
-    assert app.global_exclusions and all(e.certain is False for e in app.global_exclusions), build
-    assert ("g", "m") in [(e.group, e.artifact) for e in app.global_exclusions] or app.global_exclusions, build
+    assert [(e.group, e.artifact, e.certain) for e in app.global_exclusions] == [("g", "m", False)], build
 
 
 def test_an_undeclared_file_spec_name_is_still_a_file_filter(tmp_path):
@@ -3756,7 +3755,7 @@ def test_at_most_one_wildcard_like_management_entry_per_pom(tmp_path):
     mg = (_mgmt("${a}", "x", "<scope>provided</scope>") + _mgmt("g", "${c}", "<scope>provided</scope>")
           + _mgmt("k", "lit", "<scope>provided</scope>") + _mgmt("k", "lit2", _mexc(("h", "n"))))
     m = _gmods(tmp_path, {"app/pom.xml": _mpom2("app", mgmt=mg)})["app"]
-    assert _gm(m) == [("", "", False), ("h", "n", False), ("k", "lit", False)]
+    assert _gm(m) == [("", "x", False), ("g", "", False), ("h", "n", False), ("k", "lit", False)]
     one = _gmods(tmp_path / "one", {"app/pom.xml": _mpom2("app", mgmt=_mgmt("${a}", "x", "<scope>provided</scope>"))})["app"]
     assert _gm(one) == [("", "x", False)]
 
@@ -3802,7 +3801,7 @@ def test_an_entry_without_parentheses_gets_its_edge_exclusion(tmp_path, build, n
     ("bootJar { exclude(patterns)\n // lib\n }", True),
     ("bootJar { exclude(patterns)\n // LIB\n }", True),
     ("bootJar { exclude(patterns)\n // Security\n }", True),
-    ("bootJar { exclude(patterns)\n // a.jar }", True),
+    ("bootJar { exclude(patterns)\n // a.jar\n }", True),
     ("bootJar { exclude(patterns)\n // securityx\n }", False),
     ("bootJar { exclude { it.name == 'libs' } }", False),
 ])
@@ -3812,4 +3811,156 @@ def test_the_non_literal_filter_check_uses_whole_words_ignoring_case(tmp_path, b
 
 def test_mixed_positional_and_named_exclude_arguments_widen_to_any(tmp_path):
     app = _edge_of(tmp_path, "dependencies { implementation('k:art:1') { exclude 'g:a', name: 'b' } }")
+    assert app.edge_exclusions == {"k:art": [_x(None, None, False)]}
+
+
+# == Task 1b close-out ===================================================================================================================
+
+# -- 1: identifier words in non-literal packaged-artifact filters --------------------------------------------------------------------
+
+@pytest.mark.parametrize("build,flag", [
+    ("bootJar { exclude(securityJar) }", True),
+    ("bootJar { exclude(libsDir + '/x') }", True),
+    ("bootJar { exclude(mySecurityJars) }", True),
+    ("bootJar { exclude(security_jars) }", True),
+    ("bootJar { exclude(lib2) }", True),
+    ("bootJar { exclude(jar-list) }", True),
+    ("bootJar { exclude(patterns)\n val securityJar = 1\n }", True),
+    ("bootJar { exclude(patterns)\n val libsDir = 1\n }", False),
+    ("bootJar { exclude(patterns)\n val libraryPath = 1\n }", False),
+    ("bootJar { exclude(patterns)\n val jarvis = 1\n }", False),
+    ("bootJar { exclude(patterns) }", False),
+    ("bootJar { exclude(libs) }", True),
+    ("bootJar { exclude(library) }", False),
+])
+def test_identifier_words_decide_the_non_literal_packaged_filter(tmp_path, build, flag):
+    assert bool(_edge_of(tmp_path, build).global_exclusions) is flag, build
+
+
+# -- 2: withDependencies bodies -------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("body,flag", [
+    ("add('x:y')", False), ("add 'x:y'", False), ("addLater(p)", False), ("addAll(list)", False),
+    ("add('x:y') { because 'r' }", False), ("add(project(':p'))", False), ("add(module('x:y'))", False),
+    ("add('x:y') { version { strictly '1' } }", False), ("println 'x'", False), ("logger.lifecycle('x')", False),
+    ("it.each { d -> add(d.name) }", False), ("if (it.size() > 1) add('x:y')", False),
+    ("helper(it)", True), ("it -= x", True), ("dependencies.set(x)", True), ("x = 1", True), ("it.clear()", True),
+    ("it.removeIf { true }", True), ("mystery()", True), ("it << x", True), ("add('x:y'); strip(it)", True),
+])
+def test_a_with_dependencies_body_adds_the_wildcard_unless_it_only_adds_or_inspects(tmp_path, body, flag):
+    if flag is None:
+        return                                  # (size() is a call we do not know: the parametrisation keeps the shape visible)
+    app = _edge_of(tmp_path, "dependencies { components { withModule('g:a') { withDependencies { %s } } } }" % body)
+    assert bool(app.global_exclusions) is flag, body
+    outside = _edge_of(tmp_path / "o", "foo { withDependencies { %s } }" % body)
+    assert bool(outside.global_exclusions) is flag, body
+
+
+# -- 3: in-repo plugin ids ------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("gp", [
+    'configure<GradlePluginDevelopmentExtension> { plugins { register("x") { id = "${p}.bin" } } }',
+    'configure<org.gradle.plugin.devel.GradlePluginDevelopmentExtension> { plugins { register("x") { id = name } } }',
+    'extensions.configure<GradlePluginDevelopmentExtension> { plugins { create("x") { id = n } } }',
+    'extensions.configure("gradlePlugin") { plugins { create("x") { id = n } } }',
+    'extensions.configure(GradlePluginDevelopmentExtension::class.java) { plugins { create("x") { id = n } } }',
+    'the<GradlePluginDevelopmentExtension>().plugins.register("x") { id = n }',
+    'configure<GradlePluginDevelopmentExtension> { plugins { register("x") { implementationClass = "p.X" } } }',
+    'configure<GradlePluginDevelopmentExtension> { }',
+    'gradlePlugin { plugins { register("x") { implementationClass = "p.X" } } }',
+])
+def test_other_spellings_of_the_gradle_plugin_block_are_read_and_an_unreadable_one_is_wild(tmp_path, gp):
+    _, mods = _conv(tmp_path, "plugins { id 'com.external.thing' }", {"buildSrc/build.gradle.kts": gp, "buildSrc/src/main/groovy/c.gradle": ""})
+    assert mods["app"].build_unreadable, gp
+
+
+@pytest.mark.parametrize("gp", [
+    'configure<GradlePluginDevelopmentExtension> { plugins { register("x") { id = "com.acme.bin" } } }',
+    'extensions.configure<GradlePluginDevelopmentExtension> { plugins { create("x") { id = "com.acme.bin" } } }',
+    'extensions.configure("gradlePlugin") { plugins { create("x") { id("com.acme.bin") } } }',
+    'the<GradlePluginDevelopmentExtension>().plugins.register("x") { id = "com.acme.bin" }',
+])
+def test_literal_ids_in_the_other_spellings_are_binary_ids_not_wild(tmp_path, gp):
+    scripts = {"buildSrc/build.gradle.kts": "import org.gradle.plugin.devel.GradlePluginDevelopmentExtension\n" + gp}
+    _, ext = _conv(tmp_path / "e", "plugins { id 'com.external.thing' }", scripts)
+    assert ext["app"].build_unreadable is None, gp
+    _, own = _conv(tmp_path / "o", "plugins { id 'com.acme.bin' }", scripts)
+    assert own["app"].build_unreadable and "com.acme.bin" in own["app"].build_unreadable
+
+
+@pytest.mark.parametrize("pid", ["nebula.release", "org.springframework.boot.custom", "org.jetbrains.kotlin.android", "io.spring.other",
+                                 "com.google.other", "com.diffplug.other", "org.owasp.other", "io.quarkus.extension"])
+def test_only_exact_published_ids_are_hidden_from_a_wild_id(tmp_path, pid):
+    _, mods = _conv(tmp_path, "plugins { id '%s' }" % pid, _WILD)
+    assert mods["app"].build_unreadable, pid
+
+
+@pytest.mark.parametrize("pid", ["org.springframework.boot", "org.springframework.boot.aot", "io.spring.dependency-management",
+                                 "org.jetbrains.kotlin.jvm", "org.jetbrains.kotlin.plugin.spring", "org.jetbrains.kotlin.plugin.jpa",
+                                 "org.jetbrains.kotlin.kapt", "com.google.devtools.ksp", "com.github.johnrengelman.shadow",
+                                 "com.gradleup.shadow", "com.diffplug.spotless", "io.freefair.lombok", "org.graalvm.buildtools.native",
+                                 "com.google.protobuf", "com.google.cloud.tools.jib", "io.quarkus", "org.sonarqube",
+                                 "org.owasp.dependencycheck"])
+def test_the_exact_published_ids_are_not_flagged(tmp_path, pid):
+    _, mods = _conv(tmp_path, "plugins { id '%s' }" % pid, _WILD)
+    assert mods["app"].build_unreadable is None, pid
+
+
+@pytest.mark.parametrize("src,path", [
+    ("package p; import org.gradle.api.*; public class X implements Plugin<Project> { public void apply(Project p) {} }", "p/X.java"),
+    ("package p\nimport org.gradle.api.*\nclass X : Plugin<Project> { override fun apply(p: Project) {} }", "p/X.kt"),
+    ("package p\nclass X implements org.gradle.api.Plugin<org.gradle.api.Project> { void apply(p) {} }", "p/X.groovy"),
+])
+def test_an_in_repo_plugin_class_without_a_readable_id_counts_as_a_non_literal_id(tmp_path, src, path):
+    ext = "plugins { id 'com.external.thing' }"
+    lang = path.rsplit(".", 1)[1]
+    root = {"java": "java", "kt": "kotlin", "groovy": "groovy"}[lang]
+    _, mods = _conv(tmp_path / "n", ext, {f"buildSrc/src/main/{root}/{path}": src})
+    assert mods["app"].build_unreadable
+    _, readable = _conv(tmp_path / "r", ext, {f"buildSrc/src/main/{root}/{path}": src,
+                                              "buildSrc/build.gradle": "gradlePlugin { plugins { x { id = 'com.acme.bin' } } }"})
+    assert readable["app"].build_unreadable is None
+    _, props = _conv(tmp_path / "p", ext, {f"buildSrc/src/main/{root}/{path}": src,
+                                           "buildSrc/src/main/resources/META-INF/gradle-plugins/com.acme.bin.properties": "implementation-class=p.X"})
+    assert props["app"].build_unreadable is None
+    _, plain = _conv(tmp_path / "c", ext, {f"buildSrc/src/main/{root}/{path}": src.replace("Plugin<", "Other<").replace("Plugin<", "Other<")})
+    assert plain["app"].build_unreadable is None
+
+
+# -- 4: `exclude 'g'` --------------------------------------------------------------------------------------------------------------------
+
+def test_a_single_string_without_a_colon_is_a_wildcard_dependency_exclusion(tmp_path):
+    app = _edge_of(tmp_path, "dependencies { implementation('k:art:1') { exclude 'g' } }")
+    assert app.edge_exclusions == {"k:art": [_x(None, None, False)]}
+    kts = _edge_of(tmp_path / "k", 'dependencies { implementation("k:art:1") { exclude("g") } }', "build.gradle.kts")
+    assert kts.edge_exclusions == {"k:art": [_x(None, None, False)]}
+    assert _edge_of(tmp_path / "f", "jar { exclude 'g' }").global_exclusions == []
+    glob = _edge_of(tmp_path / "g", "configurations.all { exclude 'g' }")
+    assert _gx(glob) == [(None, None, False)]
+
+
+# -- 5: Maven wildcards ------------------------------------------------------------------------------------------------------------------
+
+def test_unrelated_partial_management_entries_stay_separate(tmp_path):
+    mg = (_mgmt("${a}", "x", "<scope>provided</scope>") + _mgmt("g", "${c}", "<scope>provided</scope>")
+          + _mgmt("${a2}", "x", "<scope>test</scope>") + _mgmt("k", "lit", "<scope>provided</scope>"))
+    m = _gmods(tmp_path, {"app/pom.xml": _mpom2("app", mgmt=mg)})["app"]
+    assert _gm(m) == [("", "x", False), ("g", "", False), ("k", "lit", False)]
+    both = (_mgmt("${a}", "${b}", "<scope>provided</scope>") + _mgmt("${c}", "${d}", "<scope>test</scope>"))
+    assert _gm(_gmods(tmp_path / "b", {"app/pom.xml": _mpom2("app", mgmt=both)})["app"]) == [("", "", False)]
+
+
+# -- 6: the build-15 shape -----------------------------------------------------------------------------------------------------------------
+
+def test_an_unknown_id_is_unreadable_in_the_owning_build_and_fine_in_an_independent_one(tmp_path):
+    files = {"settings.gradle": "include 'app'", "app/build.gradle": "plugins { id 'com.acme.thing' }",
+             "buildSrc/build.gradle": "gradlePlugin { plugins { x { id = \"${pkg}.bin\" } } }", "buildSrc/src/main/groovy/c.gradle": "",
+             "other/settings.gradle": "include 'svc'", "other/svc/build.gradle": "plugins { id 'com.acme.thing' }"}
+    write_tree(tmp_path, files)
+    mods = _mods(tmp_path)
+    assert mods["app"].build_unreadable and mods["other/svc"].build_unreadable is None
+
+
+def test_a_coordinate_string_among_other_exclude_arguments_widens_to_any(tmp_path):
+    app = _edge_of(tmp_path, "dependencies { implementation('k:art:1') { exclude 'g:a', foo } }")
     assert app.edge_exclusions == {"k:art": [_x(None, None, False)]}

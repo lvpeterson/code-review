@@ -389,33 +389,49 @@ class _Lexer:
 
 
 def gradle_plugin_ids(text: str, kotlin: bool = False) -> tuple[list[str], bool]:
-    """(literal ids, whether an id is not a literal) of the `gradlePlugin { }` blocks of a build file. An id is literal
-    only when its whole value is one string with no interpolation: `id = "x"`, `id "x"`, `id("x")`, `id.set("x")`."""
+    """(literal ids, whether an id is not a literal) of the plugin declarations of a build file: `gradlePlugin { }`,
+    `configure<GradlePluginDevelopmentExtension> { }` (also qualified), `extensions.configure(...)` of that type or of
+    "gradlePlugin", and `the<GradlePluginDevelopmentExtension>()`. An id is literal only when its whole value is one
+    string with no interpolation: `id = "x"`, `id "x"`, `id("x")`, `id.set("x")`. A declaration in which no id can be
+    read counts as a non-literal id."""
     T = tokenize(text, kotlin).tokens
     n = len(T)
     ids: list[str] = []
     wild = False
     for i, t in enumerate(T):
-        if not (t.kind == "id" and t.name == "gradlePlugin"):
+        anchor = (t.kind == "id" and t.name in ("gradlePlugin", "GradlePluginDevelopmentExtension")) or (
+            t.kind == "str" and t.value == "gradlePlugin" and any(
+                x.kind == "id" and x.name == "configure" for x in T[max(0, i - 4):i]))
+        if not anchor:
             continue
-        j = i + 1
-        while j < n and T[j].kind == "nl":
-            j += 1
-        if j >= n or not _is_open(T[j], "{"):
+        k = i - 1
+        while k >= 0 and T[k].kind not in ("nl", "semi"):
+            k -= 1
+        if k + 1 < n and T[k + 1].kind == "id" and T[k + 1].name == "import":
             continue
         end, depth = n, 0
-        for k in range(j, n):
-            if T[k].kind == "open" and T[k].text == "{":
+        inside_call = t.kind == "str"          # `configure("gradlePlugin") { ... }`: the call's `)` ends no region
+        for k in range(i + 1, n):
+            x = T[k]
+            if x.kind == "open":
                 depth += 1
-            elif T[k].kind == "close" and T[k].text == "}":
-                depth -= 1
+            elif x.kind == "close":
                 if depth == 0:
+                    if inside_call:
+                        inside_call = False
+                        continue
                     end = k
                     break
-        for k in range(j + 1, end):
+                depth -= 1
+            elif depth == 0 and x.kind in ("nl", "semi"):
+                end = k
+                break
+        seen = False
+        for k in range(i + 1, end):
             u = T[k]
             if not (u.kind == "id" and u.name == "id") or (T[k - 1].kind == "op" and T[k - 1].text in (".", "?.")):
                 continue
+            seen = True
             m = k + 1
             if m + 1 < end and T[m].kind == "op" and T[m].text == "." and T[m + 1].kind == "id" and T[m + 1].name == "set":
                 m += 2
@@ -441,6 +457,8 @@ def gradle_plugin_ids(text: str, kotlin: bool = False) -> tuple[list[str], bool]
                 ids.append(expr[0].value)
             else:
                 wild = True
+        if not seen:
+            wild = True
     return ids, wild
 
 
@@ -769,6 +787,49 @@ def _declared_names(tokens: list) -> set[str]:
                 if after is None or after.kind in ("nl", "semi", "close") or (after.kind == "op" and after.text in ("=", ",", ":")):
                     out.add(nxt.name)                            # a typed local: `Configuration copy`
     return out
+
+
+def _words(text: str) -> set[str]:
+    """The lower-case words of a text; identifiers split at lower-to-upper changes, digits, `_` and `-`."""
+    text = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
+    text = re.sub(r"(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", " ", text)
+    return {w.lower() for w in re.split(r"[^A-Za-z]+", text) if w}
+
+
+# calls in a `withDependencies { }` body that only add dependencies or inspect them
+_ADDING_CALLS = frozenset({"add", "addLater", "addAll", "because", "create", "project", "module", "version", "println", "print",
+                           "strictly", "require", "prefer", "reject", "each", "forEach", "size", "isEmpty", "contains", "any",
+                           "find", "findAll"})
+_INSPECTING_OPS = frozenset({".", "?.", "*.", ",", ":", "->", "+", "==", "!=", "&&", "||", "!", "?", "::", "?:", "<", ">", "<=", ">="})
+
+
+def _only_adds(stmts: list) -> bool:
+    """True when every call and operator in the statements (nested blocks and `${...}` code too) is known to only add
+    or inspect: anything else (a helper call, `-=`, `set(...)`, an assignment) is not."""
+    work = [st.toks for st in _walk_stmts(stmts)]
+    while work:
+        T = work.pop()
+        for i, t in enumerate(T):
+            if t.kind == "str":
+                if t.inner:
+                    work.append(t.inner)
+            elif t.kind == "op":
+                if t.text not in _INSPECTING_OPS:
+                    return False
+            elif t.kind == "id":
+                if t.name in _CONTROL or t.name in ("true", "false", "null", "it", "this", "return"):
+                    continue
+                nxt = T[i + 1] if i + 1 < len(T) else None
+                called = nxt is not None and (_is_open(nxt, "(") or nxt.kind == "block"
+                                              or (i == 0 and nxt.kind in ("str", "id", "num")))
+                if not called:
+                    continue
+                j = i
+                while j >= 2 and T[j - 1].kind == "op" and T[j - 1].text in (".", "?.") and T[j - 2].kind == "id":
+                    j -= 2
+                if t.name not in _ADDING_CALLS and T[j].name not in ("logger", "log"):
+                    return False
+    return True
 
 
 def _dep_head(h: str) -> bool:
@@ -1789,6 +1850,8 @@ class _Analyzer:
                 self._single = only.pos
                 g, m = (x.strip() for x in only.value.split(":")[:2])
                 return (None if g in ("", "*") else g), (None if m in ("", "*") else m), True
+            if only is not None:
+                return None, None, False                    # one string without a colon is not a valid exclusion: anything
         got: dict[str, str | None] = {}
         ok = True
         positional = 0
@@ -1815,6 +1878,8 @@ class _Analyzer:
             if slot is None or slot in got:
                 ok = False
                 continue
+            if tok is not None and ":" in tok.value and not pair:
+                return None, None, False            # `g:a` among other arguments: a coordinate cannot be a group or a module
             if tok is None or not tok.value.strip():
                 ok = False
                 got[slot] = None
@@ -1865,7 +1930,8 @@ class _Analyzer:
         if items and all(t is not None for t in toks):
             return any((".jar" in t.value or "lib/" in t.value) and "security" in t.value.lower() for t in toks)
         text = self.text[ctx.span[0]:ctx.span[1]] if ctx.span else self.src(T, 0, len(T))
-        return bool(re.search(r"\b(?:jar|lib|security)\b", text, re.I))
+        own = self.src(T, lo, hi) if hi > lo else ""
+        return bool(_words(text) & {"jar", "lib", "security"}) or bool(_words(own) & {"jar", "lib", "libs", "security"})
 
     def _conditional(self, ctx: _Ctx) -> bool:
         return "?control" in ctx.heads or (ctx.nested and ctx.edge is None)
@@ -2004,8 +2070,7 @@ class _Analyzer:
             blocks = [x for x in (T[j + 1:m] if m is not None else T[j + 1:]) if x.kind == "block"]
         if not blocks:
             return True
-        return any(x.kind == "id" and x.name in _REMOVERS for b in blocks for s2 in _walk_stmts(st.blocks[b.index].stmts)
-                   for x in s2.toks)
+        return not all(_only_adds(st.blocks[b.index].stmts) for b in blocks)
 
     def _declared(self, name: str) -> bool:
         """True when the file declares a variable or parameter of that name anywhere (from tokens)."""
