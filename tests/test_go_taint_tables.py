@@ -320,7 +320,7 @@ def test_a_wildcard_package_with_a_sink_or_sanitizer_is_resolved_by_order():
 def test_object_id_is_only_for_path_parameter_reads():
     allowed = {
         "PathValue", "URLParam", "URLParamFromCtx", "URLParams", "Vars", "Param", "ParamOr", "Params", "ParamValues",
-        "DomainParam", "PathParamOr",
+        "DomainParam", "PathParamOr", "UserValue", "UserValueBytes",
         "PathParam", "PathValues", "ByName", "Get", "AllParams", "ParamsInt", "ParamsParser", "BindUri",
         "ShouldBindUri", "URI", "BindPathParams", "BindPathValues"}
     for r in rows("sources"):
@@ -581,7 +581,9 @@ def test_signature_evidence_labels_use_three_values():
         if e["evidence"] == "docs":
             assert e["recv"] != "ValueBinder", _ev(e)
             assert "v4/pgxpool" not in e["pkg"], _ev(e)
-            assert not (e["pkg"] == "github.com/gofiber/fiber/v3"), _ev(e)
+            if e["pkg"] == "github.com/gofiber/fiber/v3":
+                # v3.0.0 interfaces were read in full: Ctx, Req and Res only, never the concrete Default* types
+                assert e["recv"] in ("Ctx", "Req", "Res"), _ev(e)
             assert not (e["pkg"] == "github.com/gin-gonic/gin"), _ev(e)
 
 
@@ -618,3 +620,30 @@ def test_max_major_in_the_catalog_limits_fiber():
                 assert r.get("max_major") == 2, (sec, r)
             else:
                 assert "max_major" not in r, (sec, r)
+
+
+# names confirmed missing or changed in fiber v3.0.0 (the Ctx interface read in full), so version-less rows with
+# max_major 2 may stay without a /v3 row
+FIBER_V3_MISSING = {"AllParams", "ParamsInt", "QueryInt", "QueryBool", "QueryFloat", "BodyParser", "CookieParser",
+                    "ParamsParser", "QueryParser", "ReqHeaderParser", "RedirectBack", "RedirectToRoute",
+                    "Redirect",   # takes no arguments in v3
+                    "Format"}     # takes handlers in v3 (AutoFormat takes the body)
+FIBER_ROOT_CLIENT = {"Get", "Post", "Put", "Patch", "Delete", "Head"}
+
+
+def test_every_fiber_max_major_row_has_a_v3_row():
+    """max_major hides a row from v3 apps: the same section and name must exist at /v3 (T3-m)."""
+    v3 = {(sec, r["recv"], r["name"]) for sec in SECTIONS for r in rows(sec)
+          if r["pkg"] == "github.com/gofiber/fiber/v3"}
+    missing = []
+    for sec in SECTIONS:
+        for r in rows(sec):
+            if r["pkg"] != "github.com/gofiber/fiber" or r.get("max_major") != 2:
+                continue
+            if r["recv"] is None and r["name"] in FIBER_ROOT_CLIENT:
+                continue
+            if r["recv"] is not None and r["name"] in FIBER_V3_MISSING:
+                continue
+            if (sec, r["recv"], r["name"]) not in v3:
+                missing.append((sec, r["recv"], r["name"]))
+    assert not missing, "version-less fiber rows hidden from v3 without a /v3 row: %s" % missing

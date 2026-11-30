@@ -957,7 +957,7 @@ func TestTaintSignatureEvidenceLabels(t *testing.T) {
 	counts := map[string]int{}
 	for _, e := range f.Entries {
 		counts[e.Evidence]++
-		if e.Evidence == "docs" && (str(e.Recv) == "ValueBinder" || strings.Contains(e.Pkg, "v4/pgxpool") || e.Pkg == "github.com/gofiber/fiber/v3" || e.Pkg == "github.com/gin-gonic/gin") {
+		if e.Evidence == "docs" && (str(e.Recv) == "ValueBinder" || strings.Contains(e.Pkg, "v4/pgxpool") || (e.Pkg == "github.com/gofiber/fiber/v3" && str(e.Recv) != "Ctx" && str(e.Recv) != "Req" && str(e.Recv) != "Res") || e.Pkg == "github.com/gin-gonic/gin") {
 			t.Errorf("%s: not marked [V] by name", e.label())
 		}
 	}
@@ -965,4 +965,36 @@ func TestTaintSignatureEvidenceLabels(t *testing.T) {
 		t.Errorf("evidence labels %v: want exactly docs, docs-summary and unverified", counts)
 	}
 	t.Logf("evidence labels: %v", counts)
+}
+
+// T3-m: max_major hides a version-less row from later majors, so the same section and name must exist at /v3,
+// except for names confirmed missing or changed in fiber v3.0.0.
+func TestTaintEveryFiberMaxMajorRowHasAV3Row(t *testing.T) {
+	tb := readTaint(t)
+	missingInV3 := map[string]bool{"AllParams": true, "ParamsInt": true, "QueryInt": true, "QueryBool": true, "QueryFloat": true,
+		"BodyParser": true, "CookieParser": true, "ParamsParser": true, "QueryParser": true, "ReqHeaderParser": true,
+		"RedirectBack": true, "RedirectToRoute": true, "Redirect": true, "Format": true}
+	root := map[string]bool{"Get": true, "Post": true, "Put": true, "Patch": true, "Delete": true, "Head": true}
+	type key struct{ sec, recv, name string }
+	v3 := map[key]bool{}
+	for _, sec := range sections {
+		for _, r := range rowsOf(tb, sec) {
+			if r.Pkg == "github.com/gofiber/fiber/v3" {
+				v3[key{sec, str(r.Recv), r.Name}] = true
+			}
+		}
+	}
+	for _, sec := range sections {
+		for _, r := range rowsOf(tb, sec) {
+			if r.Pkg != "github.com/gofiber/fiber" || r.MaxMajor == nil || *r.MaxMajor != 2 {
+				continue
+			}
+			if r.Recv == nil && root[r.Name] || r.Recv != nil && missingInV3[r.Name] {
+				continue
+			}
+			if !v3[key{sec, str(r.Recv), r.Name}] {
+				t.Errorf("version-less fiber row hidden from v3 without a /v3 row: %s %s.%s", sec, str(r.Recv), r.Name)
+			}
+		}
+	}
 }
