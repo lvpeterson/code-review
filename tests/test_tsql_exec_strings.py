@@ -396,8 +396,8 @@ def test_a_split_keyword_is_found_when_the_pieces_follow_each_other_only():
     # two words with nothing between them are not the keyword pair either
     assert conf(proc("  EXEC('CREATE' + 'PROC ' + @p);\n"), "TSQL-INT-004") == []
     assert conf(proc("  EXEC('CREATE ' + 'PROC ' + @p);\n"), "TSQL-INT-004") == ["CONFIRM"]
-    # a variable is one space of unknown text, so `CREATE <input> PROC` still reads CREATE PROC
-    assert conf(proc("  EXEC('CREATE ' + @k + ' PROC ' + @p);\n"), "TSQL-INT-004") == ["CONFIRM"]
+    # an unknown operand after the first part of a pair can stand for any text (fix round 2): REVIEW
+    assert conf(proc("  EXEC('CREATE ' + @k + ' PROC ' + @p);\n"), "TSQL-INT-004") == ["REVIEW"]
 
 
 def test_a_split_keyword_in_an_inert_string_is_still_inert():

@@ -26,12 +26,15 @@ from __future__ import annotations
 
 import bisect
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import dataclasses
 from typing import Callable, Literal
 
+from checks.sqlcode.common import unit_span
 from checks.sqlcode.engine import FileView, view_statement_spans
-from checks.sqlcode.tsql_dialect import _BLOCK, _STATEMENT_KEYWORDS, tsql_block_bounds, tsql_tokens
+from checks.sqlcode.tsql_dialect import (
+    _BLOCK, _STATEMENT_KEYWORDS, mask_tsql, tsql_block_bounds, tsql_statement_spans, tsql_tokens,
+)
 
 # Procedures a variable can be passed to without it being used as SQL, a path or a command.
 INERT_PROCS = frozenset({"sp_configure", "sp_addextendedproperty", "sp_addmessage",
@@ -105,19 +108,140 @@ class Chain:
     # literal is one space. `literals` joins every literal with a space instead.
     joined: str = ""
     # the text as it is at run time with "\x00" for each operand that is not a literal (and
-    # for a CONCAT_WS separator that is not one), and where each literal sits in it:
-    # segs = ((source start, source end, text start, quotes in the text before it), ...)
+    # for a CONCAT_WS separator that is not one), and the pieces it is made of:
+    # segs = ((kind, source start, source end, text start), ...) with kind "L" (the text of
+    # a literal, the `''` escapes still in the source), "C" (one CHAR(n) or NCHAR(n)), "E"
+    # (NULL: nothing) or
+    # "U" (one "\x00"). `run(open_end)` is the Run of this text, built on first use.
     runtext: str = ""
     segs: tuple = ()
+    # the right side uses the variable it assigns (`@s = @s + ...`) or is `+=`
+    extends: bool = False
+    source: str = field(default="", compare=False, repr=False)
+    _runs: dict = field(default_factory=dict, init=False, compare=False, repr=False)
+
+    def run(self, open_end: bool) -> "Run":
+        """The run text of this chain (see Run), built once for each `open_end`."""
+        r = self._runs.get(open_end)
+        if r is None:
+            r = self._runs[open_end] = Run(self.runtext, self.segs, self.source, open_end, self.conclusive)
+        return r
+
+
+
+class Run:
+    """The text that runs for one chain, built once: `text` (literals unescaped and joined,
+    CONCAT and CONCAT_WS arguments and CHAR(n) with a literal number included, "\x00" for
+    every other operand), the two masks of `mask_tsql` (`cm`: comments blanked; `fm`:
+    comments blanked and the contents of literals too), whether its end is open (more text
+    can be added after it) and whether the chain is conclusive. Everything that decides
+    where a keyword sits reads these: `kind_at`, `beside`, `statement`. `src[i]` is the
+    source position of character i (-1 for "\x00") and `by_src` the reverse. An unknown
+    operand is assumed not to open or close a literal or a comment."""
+    __slots__ = ("text", "open_end", "conclusive", "cm", "fm", "unterminated", "_pieces", "_source",
+                 "_src", "_by_src", "_spans", "_span_starts", "_quotes", "memo", "loose")
+
+    def __init__(self, text: str, pieces: tuple, source: str, open_end: bool, conclusive: bool,
+                 loose: bool = False):
+        self.text = text
+        lines = text.split("\n")
+        self.cm = "\n".join(mask_tsql(lines, False)[0])
+        fm, self.unterminated = mask_tsql(lines, True)
+        self.fm = "\n".join(fm)
+        self.open_end = open_end
+        self.conclusive = conclusive
+        self.loose = loose              # a guess at what is joined: literals no chain holds
+        self._pieces = pieces
+        self._source = source
+        self._src: list[int] | None = None
+        self._by_src: dict[int, int] | None = None
+        self._spans: list[tuple[int, int]] | None = None
+        self._span_starts: list[int] | None = None
+        self._quotes: list[int] | None = None
+        self.memo: dict = {}
+
+    @property
+    def piece_starts(self) -> list[int]:
+        """Where each piece of the text starts in it (the first is 0)."""
+        return [p[3] for p in self._pieces]
+
+    @property
+    def src(self) -> list[int]:
+        src = self._src
+        if src is None:
+            src = self._src = []
+            source = self._source
+            for kind, s, e, _t in self._pieces:
+                if kind == "L":
+                    j = s
+                    while j < e:
+                        src.append(j)
+                        j += 2 if (source[j] == "'" and j + 1 < e) else 1
+                elif kind != "E":
+                    src.append(s if kind == "C" else -1)
+        return src
+
+    @property
+    def by_src(self) -> dict[int, int]:
+        by = self._by_src
+        if by is None:
+            by = self._by_src = {}
+            for i, p in enumerate(self.src):
+                if p >= 0 and p not in by:
+                    by[p] = i
+        return by
+
+    def kind_at(self, off: int) -> str:
+        """"comment", "nested" (inside a literal of the run text: data, or nested dynamic
+        SQL) or "code" for the character at `off`."""
+        t = self.text[off]
+        if self.cm[off] != t:
+            return "comment"
+        return "nested" if self.fm[off] != t else "code"
+
+    def beside(self, off: int, end: int) -> bool:
+        """An unknown operand (or the open end of the text) is directly before `off` or
+        directly after `end`."""
+        t = self.text
+        if off > 0 and t[off - 1] == "\x00":
+            return True
+        if end < len(t):
+            return t[end] == "\x00"
+        return self.open_end
+
+    def statement(self, off: int) -> tuple[int, int]:
+        """(start, end) of the statement of the masked text that holds `off`
+        (`tsql_statement_spans`, once per run text)."""
+        spans = self._spans
+        if spans is None:
+            spans = self._spans = tsql_statement_spans(self.fm)
+            self._span_starts = [a for a, _b in spans]
+        i = bisect.bisect_right(self._span_starts, off) - 1
+        if i >= 0 and off < spans[i][1]:
+            return spans[i]
+        return off, off
+
+    def literal_span(self, off: int) -> tuple[int, int]:
+        """(opening quote, closing quote or end of text) of the literal of the run text that
+        holds `off`. Only quotes that delimit a literal are left in `fm`."""
+        qs = self._quotes
+        if qs is None:
+            qs = self._quotes = [i for i, ch in enumerate(self.fm) if ch == "'"]
+        i = bisect.bisect_right(qs, off) - 1
+        if i < 0:
+            return 0, 0
+        return qs[i], (qs[i + 1] if i + 1 < len(qs) else len(self.fm))
 
 
 @dataclass(frozen=True)
-class RunText:
-    text: str
+class Place:
+    """Where a source position sits in its run text (`TsqlIndex.place`): the run, the
+    offset in it, whether it is in "code", a "nested" literal or a "comment", and whether
+    an unknown operand is directly beside the `length` characters from it."""
+    run: Run
     off: int
-    seg_start: int
-    nested: bool
-    open_end: bool
+    kind: str
+    beside: bool
 
 
 @dataclass(frozen=True)
@@ -204,9 +328,10 @@ class TsqlIndex:
         self._memo: dict[tuple, Chain] = {}
         self._name_dots = 0
         self._seps: list = []
-        self._dq: list[int] | None = None
+        self._open_t: dict[str, list[int]] | None = None
+        self._own: dict[tuple[int, bool], Run] = {}
+        self._grp_t: list[int] | None = None
         self._uses: dict | None = None
-        self._grp: tuple | None = None
         self._st: tuple | None = None          # string tables (see string_context)
         self._flow: tuple | None = None        # variable-to-variable flow tables
         self._flow_sets: dict[tuple[int, int], set[str]] = {}
@@ -914,11 +1039,16 @@ class TsqlIndex:
             args = self._split(a + 2, b - 1, comma=True)
             sep = None
             if self.toks[a][1] == "CONCAT_WS" and args:
-                # CONCAT_WS puts its first argument between the others
+                # CONCAT_WS puts its first argument between the others: a literal, a CHAR(n) or
+                # unknown; (text, piece kind, source start, source end)
                 x, y = args[0]
                 st = self.toks[y - 1]
-                sep = (self.cm[st[2] + 1:st[3] - 1].replace("''", "'")
-                       if self._classify(x, y, self_var) == "lit_s" and st[0] == "str" else None)
+                if self._classify(x, y, self_var) == "lit_s" and st[0] == "str":
+                    end = st[3] - 1 if self._closed(st) else st[3]
+                    sep = (self.cm[st[2] + 1:end].replace("''", "'"), "L", st[2] + 1, end)
+                else:
+                    ch = self._char_value(x, y)
+                    sep = None if ch is None else (ch, "C", self.toks[x][2], self.toks[x][2])
                 args = args[1:]
             for k, (x, y) in enumerate(args):
                 if k and self.toks[a][1] == "CONCAT_WS":
@@ -1060,34 +1190,66 @@ class TsqlIndex:
             numeric_only = all(self._all_numonly(v, lo, hi) for v in names)
             self._last_conv = (names, lo, hi)
         runtext, segs = self._runtext(flat)
+        extends = appended or any(e[0] == "self" for e in flat)
         chain = Chain(start_off, max(end_off, start_off), tuple(texts), shape, tainted,
                       not inconclusive, " ".join(lits), tuple(safe), numeric_only,
-                      runtext.replace("\x00", " "), runtext, segs)
+                      runtext.replace("\x00", " "), runtext, segs, extends, self.cm)
         return chain, end_ti
 
+    def _closed(self, st) -> bool:
+        """The string token ends in its closing quote (it is not cut short by the end of the text)."""
+        return self._str_closed(st[2], st[3])
+
+    def _str_closed(self, start: int, end: int) -> bool:
+        return end - start >= 2 and self.fm[end - 1] == "'"
+
+    def _char_value(self, a: int, b: int) -> str | None:
+        """The character of tokens [a, b) when they are exactly CHAR(n) or NCHAR(n) with a
+        literal whole number n (CHAR: 1 to 127; NCHAR: 1 to 65535, not a surrogate); None
+        otherwise (n = 0, a larger CHAR number and a computed value are unknown)."""
+        toks = self.toks
+        if (b - a != 4 or toks[a][0] != "word" or toks[a][1] not in ("CHAR", "NCHAR")
+                or toks[a + 1][1] != "(" or toks[a + 2][0] != "num" or not toks[a + 2][1].isdigit()
+                or toks[a + 3][1] != ")"):
+            return None
+        n = int(toks[a + 2][1])
+        if not (1 <= n <= (127 if toks[a][1] == "CHAR" else 0xFFFF)) or 0xD800 <= n <= 0xDFFF:
+            return None
+        return chr(n)
+
     def _runtext(self, flat: list) -> tuple[str, tuple]:
-        """The run-time text of the operands in `flat` (literals unescaped, "\x00" for
-        anything that is not a literal) and the literal positions in it."""
+        """The run-time text of the operands in `flat` (literals unescaped, CHAR(n) as its
+        character, "\x00" for anything else that is not a literal) and its pieces
+        (kind, source start, source end, text start); see Chain.segs."""
         toks = self.toks
         cm = self.cm
         pieces: list[str] = []
-        segs: list[tuple[int, int, int, int]] = []
-        tl = quotes = 0
+        segs: list[tuple[str, int, int, int]] = []
+        tl = 0
         for tag, a, b in flat:
             if tag == "concat":
                 continue
+            ch = None
             if tag == "sep":
                 sep = self._seps[b]
-                piece = "\x00" if sep is None else sep
+                if sep is None:
+                    piece, seg = "\x00", ("U", -1, -1, tl)
+                else:
+                    piece, seg = sep[0], (sep[1], sep[2], sep[3], tl)
             elif tag == "lit_s" and toks[b - 1][0] == "str":
                 st = toks[b - 1]
-                piece = cm[st[2] + 1:st[3] - 1].replace("''", "'")
-                segs.append((st[2] + 1, st[3] - 1, tl, quotes))
+                end = st[3] - 1 if self._closed(st) else st[3]
+                piece = cm[st[2] + 1:end].replace("''", "'")
+                seg = ("L", st[2] + 1, end, tl)
+            elif tag == "lit_s" and (ch := self._char_value(a, b)) is not None:
+                piece, seg = ch, ("C", toks[a][2], toks[a][2], tl)
+            elif tag == "null":
+                piece, seg = "", ("E", -1, -1, tl)          # NULL adds nothing to the text
             else:
-                piece = "\x00"
+                piece, seg = "\x00", ("U", -1, -1, tl)
             pieces.append(piece)
+            segs.append(seg)
             tl += len(piece)
-            quotes += piece.count("'")
         return "".join(pieces), tuple(segs)
 
     def _conv_var(self, a: int, b: int) -> str | None:
@@ -1303,94 +1465,142 @@ class TsqlIndex:
     def has_quotename(self, lo: int, hi: int) -> bool:
         return _has(self._qn, lo, hi)
 
-    def _pairs(self) -> list[int]:
-        """Sorted offsets of every `''` pair inside a string (each is one quote at run time)."""
-        dq = self._dq
-        if dq is None:
-            dq = self._dq = []
-            cm = self.cm
-            for t in self.toks:
-                if t[0] == "str":
-                    j = cm.find("'", t[2] + 1, t[3] - 1)
-                    while j >= 0:
-                        dq.append(j)
-                        j = cm.find("'", j + 2, t[3] - 1)
-        return dq
+    # -- run text -------------------------------------------------------------------------
+    def is_open(self, var: str, lo: int, hi: int) -> bool:
+        """More text can be added to the end of what is assigned to `var` in [lo, hi): it is
+        extended by `+=` or by an assignment that uses it, or it is one operand of a
+        concatenation of two or more (an assignment, or what EXEC( ) and a runner run)."""
+        return _has(self._open_table().get(var), lo, hi)
 
-    def run_text(self, pos: int) -> RunText:
-        """The run-time text around the string literal that holds `pos`: the whole chain
-        (the argument of EXEC( ), of a call, or the value assigned to a variable) with the
-        literals joined, CONCAT and CONCAT_WS arguments included, "\x00" for an operand that
-        is not a literal; `off` is where `pos` is in it, `seg_start` where its own literal
-        starts, `nested` whether an odd number of quotes comes before it (it is inside a
-        quoted literal of the run text: data, or nested dynamic SQL), `open_end` whether more
-        text may be added to the end of the chain elsewhere (an assignment, a call that is
-        not a runner). A string with no chain is its own text."""
-        chain = None
-        open_end = True
+    def _open_table(self) -> dict[str, list[int]]:
+        """Per variable, the positions that make the end of its text open: the target of a
+        `+=` or of an assignment that uses the variable itself, and every use of a variable
+        in a concatenation of two or more operands (an assignment, or what EXEC( ) and a
+        runner run). One table per file."""
+        t = self._open_t
+        if t is None:
+            t = self._open_t = {}
+            toks, starts = self.toks, self.starts
+
+            def add(a: int, b: int) -> None:
+                i = bisect.bisect_left(starts, a)
+                while i < len(toks) and toks[i][2] < b:
+                    if _is_var(toks[i]):
+                        t.setdefault(toks[i][1].lower(), []).append(toks[i][2])
+                    i += 1
+
+            for asg in self.assignments:
+                c = asg.chain
+                if c.extends:
+                    t.setdefault(asg.var, []).append(asg.pos)
+                if len(c.operands) >= 2 or c.extends:
+                    add(c.start, c.end)
+            ranges = list(self._ex_span)
+            for args in self._call_exec.values():
+                ranges.extend((a.start, a.end) for a in args)
+            for a, b in ranges:
+                if len(self.chain(a, b, None, False).operands) >= 2:
+                    add(a, b)
+            for ps in t.values():
+                ps.sort()
+        return t
+
+    def _chain_of(self, pos: int) -> tuple[Chain | None, str | None, bool]:
+        """(chain, assigned variable, runs directly) for the chain that holds `pos`: the
+        argument of EXEC( ), an argument of a call (each is a text of its own), or the value
+        assigned to a variable."""
         span = self.exec_parens(pos)
         if span is not None and span[0] <= pos <= span[1]:
-            chain, open_end = self.chain(span[0], span[1], None, False), False
-        else:
-            call = self.call_at(pos)
-            if call is not None and pos >= call.args_start:
-                arg = self.arg_at(call, pos)
-                if arg is not None:
-                    chain = self.chain(arg.start, arg.end, None, False)
-                    open_end = not any(x is arg for x in self._call_exec.get(call.pos, ()))
-            else:
-                a = self.assignment_at(pos)
-                if a is not None:
-                    chain = a.chain
-        dq = self._pairs()
-        if chain is not None and chain.segs:
-            segs = chain.segs
-            i = bisect.bisect_right(segs, pos, key=lambda g: g[0]) - 1
-            if i >= 0 and segs[i][0] <= pos <= segs[i][1]:
-                src, _end, tstart, quotes = segs[i]
-                pairs = bisect.bisect_left(dq, pos) - bisect.bisect_left(dq, src)
-                return RunText(chain.runtext, tstart + (pos - src) - pairs, tstart,
-                               (quotes + pairs) % 2 == 1, open_end)
-        # no chain holds this literal (it is inside a function, subquery, CASE, a list): its own
-        # text, and the literals that follow it joined by + or a comma
+            return self.chain(span[0], span[1], None, False), None, True
+        call = self.call_at(pos)
+        if call is not None and pos >= call.args_start:
+            arg = self.arg_at(call, pos)
+            if arg is not None:
+                return self.chain(arg.start, arg.end, None, False), None, True
+            return None, None, False
+        a = self.assignment_at(pos)
+        if a is not None:
+            return a.chain, a.var, False
+        return None, None, False
+
+    def run_at(self, pos: int, line_idx: int | None = None) -> Run | None:
+        """The run text of the string literal that holds `pos` (None when `pos` is in no
+        string): the chain it is an operand of (the argument of EXEC( ), one argument of a
+        call, or the value assigned to a variable), or, when it is no operand of a chain, the
+        literal on its own. The end of an EXEC( ) or call argument is closed; the end of the
+        text assigned to a variable is open when the variable is extended or used with other
+        operands (see `_open_table`). One Run per chain, built on first use."""
         starts, ends = self._strings()[:2]
         k = bisect.bisect_right(starts, pos) - 1
         if k < 0 or not (starts[k] < pos < ends[k]):
-            return RunText("", 0, 0, False, True)
-        grp, gq = self._groups()
-        cm = self.cm
-        pairs = bisect.bisect_left(dq, pos) - bisect.bisect_left(dq, starts[k] + 1)
-        pieces = [cm[starts[k] + 1:ends[k] - 1].replace("''", "'")]
-        off = pos - (starts[k] + 1) - pairs
-        total = len(pieces[0])
-        j = k + 1
-        while total < off + 700 and j < len(starts) and grp[j] == grp[k]:
-            pieces.append(cm[starts[j] + 1:ends[j] - 1].replace("''", "'"))
-            total += len(pieces[-1])
-            j += 1
-        return RunText("".join(pieces), off, 0, (gq[k] + pairs) % 2 == 1, True)
+            return None
+        chain, var, direct = self._chain_of(pos)
+        if chain is not None and chain.segs:
+            open_end = False
+            if var is not None:
+                if line_idx is None:
+                    line_idx = max(bisect.bisect_right(self.view.offsets, pos) - 1, 0)
+                lo, hi = unit_span(self.view, line_idx)
+                open_end = _has(self._open_table().get(var), lo, hi)
+            run = chain.run(open_end)
+            if pos in run.by_src:
+                return run
+        # no chain holds this literal (it is inside a function, a subquery, a CASE, a list): its
+        # own text, joined with the literals around it that only `+` or a comma separates
+        conclusive = chain.conclusive if chain is not None else True
+        grp = self._group_table()
+        key = (grp[k], conclusive)
+        run = self._own.get(key)
+        if run is None:
+            run = self._own[key] = self._group_run(grp, grp[k], conclusive)
+        return run
 
-    def _groups(self) -> tuple[list[int], list[int]]:
-        """For each string literal: the first literal of its group (literals joined only by
-        `+` or a comma, with an optional N) and the quotes at run time in the group before it."""
-        g = self._grp
+    def _group_table(self) -> list[int]:
+        """For each string literal, the first literal of its group: literals that only `+` or
+        a comma (and an N) separate, up to MAX_CHAIN_CHARS of text. One table per file."""
+        g = self._grp_t
         if g is None:
             starts, ends = self._strings()[:2]
-            dq = self._pairs()
             fm = self.fm
-            grp: list[int] = []
-            gq: list[int] = []
-            q = 0
+            g = self._grp_t = []
+            size = 0
             for k in range(len(starts)):
-                if k and _JOIN_GAP.fullmatch(fm, ends[k - 1], starts[k]) is not None:
-                    grp.append(grp[-1])
+                if k and size < MAX_CHAIN_CHARS and _JOIN_GAP.fullmatch(fm, ends[k - 1], starts[k]) is not None:
+                    g.append(g[-1])
                 else:
-                    grp.append(k)
-                    q = 0
-                gq.append(q)
-                q += bisect.bisect_left(dq, ends[k]) - bisect.bisect_left(dq, starts[k] + 1)
-            g = self._grp = (grp, gq)
+                    g.append(k)
+                    size = 0
+                size += ends[k] - starts[k]
         return g
+
+    def _group_run(self, grp: list[int], first: int, conclusive: bool) -> Run:
+        starts, ends = self._strings()[:2]
+        cm = self.cm
+        texts: list[str] = []
+        pieces: list[tuple[str, int, int, int]] = []
+        tl = 0
+        k = first
+        while k < len(starts) and grp[k] == first:
+            end = ends[k] - 1 if self._str_closed(starts[k], ends[k]) else ends[k]
+            text = cm[starts[k] + 1:end].replace("''", "'")
+            pieces.append(("L", starts[k] + 1, end, tl))
+            texts.append(text)
+            tl += len(text)
+            k += 1
+        return Run("".join(texts), tuple(pieces), cm, True, conclusive, True)
+
+    def place(self, pos: int, length: int = 1, line_idx: int | None = None) -> Place | None:
+        """Where the source position `pos` sits in its run text: the Run, the offset in
+        it, whether it is code, a nested literal or a comment, and whether an unknown
+        operand (or the open end of the text) is directly beside the `length` characters from
+        it. None when `pos` is in no string, or cannot be placed in its run text."""
+        run = self.run_at(pos, line_idx)
+        if run is None:
+            return None
+        off = run.by_src.get(pos)
+        if off is None:
+            return None
+        return Place(run, off, run.kind_at(off), run.beside(off, min(off + length, len(run.text))))
 
     def other_use(self, var: str, lo: int, hi: int) -> bool:
         """The variable is used in [lo, hi) other than as a declaration or parameter, the
