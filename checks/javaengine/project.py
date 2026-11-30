@@ -604,10 +604,21 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             return "uncertain"
         return None
 
+    def resolve_in(base: str, ctx_dir: str, value: str) -> tuple[str | None, bool]:
+        """(module dir, uncertain) of the project path `value` written in the project `ctx_dir`, in the build
+        of the settings dir `base`. `:a:b` is absolute; `b` is relative to the project that writes it, as Gradle
+        resolves it. A project that settings does not list has no path: the root-relative one stands, uncertain."""
+        paths = build_paths.get(base, {})
+        parts = tuple(p for p in value.split(":") if p)
+        if value.startswith(":") or not parts:
+            return paths.get(parts), False
+        own_path = dir_paths.get(base, {}).get(ctx_dir)
+        if own_path is None:
+            return paths.get(parts), True
+        return paths.get(own_path + parts), False
+
     def resolve_project(base: str, kind: str, value: str) -> str | None:
         paths = build_paths.get(base, {})
-        if kind == "path":
-            return paths.get(tuple(p for p in value.split(":") if p))
         segs = value.split(".")
         found = [d for p, d in paths.items()
                  if p and len(p) == len(segs) and all(gradle.camel(x) == y for x, y in zip(p, segs))]
@@ -676,7 +687,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 if info.optional and info.ga not in optional[dir_rel]:
                     optional[dir_rel].append(info.ga)
 
-    def deliver(target: str, c: gradle.Claim, bucket: str, bases: list[str]) -> None:
+    def deliver(target: str, c: gradle.Claim, bucket: str, bases: list[str], decl: str) -> None:
         unc = bucket == "uncertain"
         eff = list(c.excl) + list(c.shared or [])
         if c.kind == "gexcl":
@@ -692,13 +703,30 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             lost = eff
         else:
             kind, value = c.ref
-            found = [resolve_project(b, kind, value) for b in bases]
-            dirs = sorted({d for d in found if d is not None and d != target})
+            # a relative path may be read from the declaring project or from the one it is delivered to
+            ctxs = [decl] if decl == target else [decl, target]
+            found: list[list[str]] = []
+            vague = False
+            for b in bases:
+                got: list[str] = []
+                if kind == "path":
+                    for cd in ctxs:
+                        d, uncertain_path = resolve_in(b, cd, value)
+                        vague = vague or uncertain_path
+                        if d is not None and d not in got:
+                            got.append(d)
+                else:
+                    d = resolve_project(b, kind, value)
+                    got = [d] if d is not None else []
+                vague = vague or len(got) > 1
+                found.append(got)
+            dirs = sorted({d for got in found for d in got if d != target})
             if not any(found):
                 unresolved[target].append(value if kind == "path" else f"projects.{value}")
                 lost = eff
             else:
-                sure = all(found) and len(set(found)) == 1 and not unc
+                every = {d for got in found for d in got}
+                sure = all(len(got) == 1 for got in found) and len(every) == 1 and not vague and not unc
                 (pdeps if sure else pdeps_unc)[target].extend(dirs)
                 for d in dirs:
                     declare(target, d, eff, not sure)
@@ -717,10 +745,9 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             return out + [(t, "inherited" if r == "certain" else "uncertain")
                           for t, r in below(dir_rel)]
         if kind == "project":
-            target = build_paths.get(build_root_of(dir_rel), {}).get(
-                tuple(p for p in arg.split(":") if p))
+            target, vague = resolve_in(build_root_of(dir_rel), dir_rel, arg)
             if target is not None:
-                return [(target, "own")]
+                return [(target, "uncertain" if vague else "own")]
             note(f"{rel}: project('{arg}') block matches no module; "
                  "dependencies treated as uncertain")
         return [(dir_rel, "uncertain")] + [(t, "uncertain") for t, _ in below(dir_rel)]
@@ -779,8 +806,21 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     war_cert: set[str] = set()
     war_unc: set[str] = set()
 
+    def project_dirs(base_dir: str, path_text: str, differs: bool) -> list[str]:
+        """Modules the project path `path_text`, written in the build file of `base_dir`, may name. Where the
+        project it is relative to may differ (a block, an applied script), the modules below count too."""
+        base = build_root_of(base_dir)
+        ctxs = [base_dir] + ([m for m, _ in below(base_dir)] if differs and not path_text.startswith(":") else [])
+        got: list[str] = []
+        for cd in ctxs:
+            d, _ = resolve_in(base, cd, path_text)
+            if d is not None and d not in got:
+                got.append(d)
+        return got
+
     def project_dir(base_dir: str, path_text: str) -> str | None:
-        return build_paths.get(build_root_of(base_dir), {}).get(tuple(p for p in path_text.split(":") if p))
+        got = project_dirs(base_dir, path_text, False)
+        return got[0] if got else None
 
     def handle_scan(dir_rel: str, rel: str, scan: gradle.BuildScan, extra_outer: tuple[str, ...],
                     forced: bool, visited: set[str], top: bool = True) -> None:
@@ -804,11 +844,11 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             if targets is None:
                 targets = placements[outer] = place(dir_rel, outer, rel)
             if not c.placed and c.receiver is not None:
-                owner = project_dir(dir_rel, c.receiver)
-                if owner is not None:
-                    targets = [(owner, "uncertain")]
+                owners = project_dirs(dir_rel, c.receiver, bool(c.heads) or forced)
+                if owners:
+                    targets = [(o, "uncertain") for o in owners]
             for target, bucket in targets:
-                deliver(target, c, bucket if c.certain and not forced else "uncertain", bases)
+                deliver(target, c, bucket if c.certain and not forced else "uncertain", bases, dir_rel)
         for w in scan.wars:
             outer = extra_outer + w.heads
             if w.receiver == "?":

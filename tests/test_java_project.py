@@ -2072,3 +2072,103 @@ def test_new_module_fields_have_defaults():
     assert m.edge_exclusions == {} and m.global_exclusions == [] and m.optional_dependencies == []
     e = _Ex(None, None, False, 1)
     assert (e.group, e.artifact, e.certain, e.line) == (None, None, False, 1)
+
+
+# == Task 1b, section B: relative project paths ===================================================================================
+
+_REL_BOTH = {"settings.gradle": "include 'a', 'b', 'a:b'", "b/build.gradle": "", "a/b/build.gradle": ""}
+_REL_ROOT_ONLY = {"settings.gradle": "include 'a', 'b'", "a/build.gradle": "", "b/build.gradle": ""}
+
+
+def _rel(tmp_path, base, build, name="a/build.gradle", **extra):
+    files = dict(base)
+    files[name] = build
+    files.update(extra)
+    write_tree(tmp_path, files)
+    return _mods(tmp_path)
+
+
+def test_a_relative_project_path_resolves_from_the_declaring_project(tmp_path):
+    a = _rel(tmp_path, _REL_BOTH, "dependencies { implementation project('b') }")["a"]
+    assert a.project_deps == ["a/b"] and a.unresolved_project_deps == [] and a.uncertain_project_deps == []
+
+
+def test_in_a_root_build_file_a_relative_path_is_the_absolute_one(tmp_path):
+    mods = _rel(tmp_path, _REL_BOTH, "dependencies { implementation project('b') }", name="build.gradle")
+    assert mods[""].project_deps == ["b"]
+    mods = _rel(tmp_path / "multi", _REL_BOTH, "dependencies { implementation project('a:b') }", name="build.gradle")
+    assert mods[""].project_deps == ["a/b"]
+
+
+def test_a_relative_path_in_kotlin_and_in_the_map_forms(tmp_path):
+    files = dict(_REL_BOTH)
+    files["a/build.gradle.kts"] = 'dependencies { implementation(project("b")) }'
+    write_tree(tmp_path / "k", files)
+    assert _mods(tmp_path / "k")["a"].project_deps == ["a/b"]
+    a = _rel(tmp_path / "m", _REL_BOTH, "dependencies { implementation project(path: 'b') }")["a"]
+    assert a.project_deps == ["a/b"]
+
+
+def test_near_miss_an_absolute_path_in_a_subproject_stays_absolute(tmp_path):
+    a = _rel(tmp_path, _REL_BOTH, "dependencies { implementation project(':b') }")["a"]
+    assert a.project_deps == ["b"]
+
+
+def test_a_relative_path_that_matches_no_module_is_unresolved_never_the_root_one(tmp_path):
+    a = _rel(tmp_path, _REL_ROOT_ONLY, "dependencies { implementation project('b') }")["a"]
+    assert a.project_deps == [] and a.uncertain_project_deps == [] and a.unresolved_project_deps == ["b"]
+
+
+def test_a_typed_accessor_is_always_absolute(tmp_path):
+    a = _rel(tmp_path, _REL_BOTH, "dependencies { implementation projects.b }")["a"]
+    assert a.project_deps == ["b"]
+
+
+def test_allprojects_with_two_candidates_makes_the_edges_uncertain(tmp_path):
+    mods = _rel(tmp_path, _REL_BOTH, "allprojects { dependencies { implementation project('b') } }", name="build.gradle")
+    assert mods[""].project_deps == ["b"]
+    assert mods["a"].project_deps == [] and mods["a"].uncertain_project_deps == ["a/b", "b"]
+
+
+def test_allprojects_with_one_candidate_keeps_the_normal_certainty(tmp_path):
+    mods = _rel(tmp_path, _REL_ROOT_ONLY, "subprojects { dependencies { implementation project('b') } }", name="build.gradle")
+    assert mods["a"].project_deps == ["b"] and mods["a"].uncertain_project_deps == []
+
+
+def test_a_project_block_with_two_candidates_is_uncertain_with_one_it_is_normal(tmp_path):
+    both = _rel(tmp_path / "both", _REL_BOTH, "project(':a') { dependencies { implementation project('b') } }", name="build.gradle")
+    assert both["a"].project_deps == [] and both["a"].uncertain_project_deps == ["a/b", "b"]
+    one = _rel(tmp_path / "one", _REL_ROOT_ONLY, "project(':a') { dependencies { implementation project('b') } }", name="build.gradle")
+    assert one["a"].project_deps == ["b"]
+
+
+def test_an_applied_script_resolves_relative_paths_from_the_applying_project_and_stays_uncertain(tmp_path):
+    mods = _rel(tmp_path, _REL_BOTH, "apply from: '../gradle/x.gradle'",
+                **{"gradle/x.gradle": "dependencies { implementation project('b') }"})
+    assert mods["a"].project_deps == [] and mods["a"].uncertain_project_deps == ["a/b"]
+
+
+def test_a_relative_block_head_and_receiver_follow_the_declaring_project(tmp_path):
+    mods = _rel(tmp_path, _REL_BOTH, "project('b') { dependencies { implementation 'g:headed:1' } }\n"
+                                     "project('b').dependencies.add('implementation', 'g:recv:1')")
+    assert _arts(mods["a/b"].dependencies) == ["headed"] and _arts(mods["a/b"].uncertain_dependencies) == ["recv"]
+    assert mods["b"].dependencies == [] and mods["b"].uncertain_dependencies == []
+    near = _rel(tmp_path / "abs", _REL_BOTH, "project(':b') { dependencies { implementation 'g:headed:1' } }")
+    assert _arts(near["b"].dependencies) == ["headed"] and near["a/b"].dependencies == []
+
+
+def test_find_project_and_evaluation_depends_on_make_no_edge(tmp_path):
+    a = _rel(tmp_path, _REL_BOTH, "evaluationDependsOn('b')\ndependencies { implementation findProject('b') }")["a"]
+    assert a.project_deps == [] and a.unresolved_project_deps == ["findProject('b')"]
+
+
+def test_settings_paths_are_always_resolved_from_the_build_root(tmp_path):
+    mods = _rel(tmp_path, {"settings.gradle": "include 'a', 'b', 'a:b'\nproject('b').projectDir = file('moved/b')",
+                           "moved/b/build.gradle": "", "a/b/build.gradle": ""},
+                "dependencies { implementation project(':b') }")
+    assert mods["a"].project_deps == ["moved/b"] and "b" not in mods
+
+
+def test_a_relative_edge_with_exclusions_carries_them_to_the_resolved_module(tmp_path):
+    a = _rel(tmp_path, _REL_BOTH, "dependencies { implementation(project('b')) { exclude group: 'g', module: 'm' } }")["a"]
+    assert a.edge_exclusions == {"a/b": [_x("g", "m")]}

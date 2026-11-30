@@ -636,7 +636,7 @@ _COMPILE_ONLY_CFG = frozenset({"compileOnly", "compileOnlyApi", "compileClasspat
 _MAP_KEYS = frozenset({"group", "name", "version", "classifier", "ext"})
 _REF_RECEIVERS = frozenset({"dependencies", "projectDir", "buildFileName", "apply", "pluginManager"})
 _OK_CONFIGS = frozenset({"default", "runtimeElements", "apiElements"})
-_PROJECT_HEAD = re.compile(r"""^project\(["']:?([\w:.\-/]*)["']\)$""")
+_PROJECT_HEAD = re.compile(r"""^project\(["'](:?[\w:.\-/]*)["']\)$""")   # the path keeps its leading colon
 # a quoted coordinate in raw text: the quotes are only looked at (never consumed), so a stray quote
 # cannot hide the literal after it
 _RAW_COORD = re.compile(r"""(?<=['"])([^'"\s:@\\]{1,200}:[^'"\s:\\]{1,200}(?::[^'"\s\\]{0,200})?)(?=['"])""")
@@ -1244,7 +1244,7 @@ class _Analyzer:
             if H[2].interp:
                 return ("project(?)",), None
             path = H[2].value
-            return (f"project('{path[1:] if path.startswith(':') else path}')",), path
+            return (f"project('{path}')",), path
         return None
 
     # -- the war plugin and apply ------------------------------------------------------------------
@@ -1655,7 +1655,7 @@ class _Analyzer:
         if len(core) == 4 and core[0].kind == "id" and core[0].name == "project" and _is_open(core[1], "(") \
                 and core[2].kind == "str" and core[3].text == ")" and not core[2].interp:
             path = core[2].value
-            return f"project('{path[1:] if path.startswith(':') else path}')", path
+            return f"project('{path}')", path
         return "?", None
 
     def _add(self, st: Stmt, ctx: _Ctx, ai: int) -> None:
