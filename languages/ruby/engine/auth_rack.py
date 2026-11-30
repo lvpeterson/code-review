@@ -40,7 +40,7 @@ from languages.ruby.engine.auth import (ANONYMOUS, ASSUMED_NOT_AUTH, PROTECTED, 
 from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, SoftReason, classify_block,
                                         credential_block_checks, expr_tree, is_weak, stmt_exprs, walk_stmts)
 from languages.ruby.engine.frontend import parse_source
-from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import KNOWN_AUTH_MIDDLEWARE
 
@@ -79,9 +79,9 @@ def _ir_stmts(fir) -> list[Stmt]:
     for c in fir.classes:
         out += c.body + c.concern_included
         for m in c.methods + c.concern_class_methods:
-            out += m.body
+            out += default_stmts(m) + m.body
     for m in fir.top_methods:
-        out += m.body
+        out += default_stmts(m) + m.body
     return out
 
 

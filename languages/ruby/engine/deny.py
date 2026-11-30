@@ -249,17 +249,18 @@ def _lit_name(e: Expr | None) -> str | None:
     return None
 
 
-def _helper_def_ids(bodies: list[Stmt]) -> set[int]:
-    """ids of the `def` expressions that are direct statements of a receiver-less
-    `helpers do ... end` block (Sinatra / Grape helpers)."""
-    out: set[int] = set()
+def _helper_def_ids(bodies: list[Stmt]) -> dict[int, Expr]:
+    """The `def` expressions that are direct statements of a receiver-less `helpers do ... end` block (Sinatra /
+    Grape helpers), by id. The objects are kept, so a recycled id can never match another object: look one up
+    with `defs.get(id(x)) is x`."""
+    out: dict[int, Expr] = {}
     for s in walk_stmts(bodies):
         for e in stmt_exprs(s):
             if e.kind == "call" and e.receiver is None and e.name == "helpers" and e.block is not None:
                 for st in e.block.body:
                     x = st.expr
                     if st.kind == "expr" and x is not None and x.kind == "lambda" and x.value == "def":
-                        out.add(id(x))
+                        out[id(x)] = x
     return out
 
 
@@ -345,11 +346,12 @@ def _target_roots(t: Expr) -> set[str] | None:
     return _roots(t.receiver) if t.receiver is not None else {t.name}
 
 
-def _assignments(stmts: list[Stmt]) -> tuple[dict[str, list[Expr]], bool]:
+def _assignments(stmts: list[Stmt]) -> tuple[dict[str, list[Expr]], bool, dict[str, list[str]]]:
     """name -> every expression stored into that variable in `stmts` (blocks included): assignments, index and
     attribute assignments and mutating calls (stored into the root variable of the receiver), `for` iterables
     (into the loop variable) and block parameters (from the call's receiver and arguments). The second value
-    says whether some assignment target could not be understood."""
+    says whether some assignment target could not be understood; the third maps a variable to the variables it was
+    copied into (`b = a` gives {"a": ["b"]})."""
     out: dict[str, list[Expr]] = {}
     opaque = False
 
@@ -384,24 +386,22 @@ def _assignments(stmts: list[Stmt]) -> tuple[dict[str, list[Expr]], bool]:
                 if e.block is not None:
                     put([p.lstrip("*&").rstrip(":") for p in e.block.params if p],
                         [e.receiver] + list(e.args) + list(e.kwargs.values()))
-    # aliases: `b = a` makes everything stored into b also stored into a
-    for _ in range(4):
-        changed = False
-        for b, exprs in list(out.items()):
-            for x in exprs:
-                srcs = _roots(x) if (x.kind in _VAR_KINDS or (x.kind == "call" and x.receiver is None
-                                                               and not x.args)) else None
-                for a in srcs or ():
-                    if a == b:
-                        continue
-                    have = {id(y) for y in out.setdefault(a, [])}
-                    add = [y for y in exprs if id(y) not in have]
-                    if add:
-                        out[a].extend(add)
-                        changed = True
-        if not changed:
-            break
-    return out, opaque
+    # Aliases: `b = a` (a plain read of the variable `a` stored into `b`) means a change made through one name is
+    # visible through the other. The hardness graph gets an edge a -> b for it (b -> a comes from the stored read
+    # itself), so nothing is copied. Only names that really are variables (keys of `out`) take part: a call that
+    # happens to be stored into a variable is a method call, never a variable.
+    alias: dict[str, dict[str, None]] = {}
+    for b, exprs in out.items():
+        for x in exprs:
+            if x.kind in _VAR_KINDS:
+                a = str(x.value)
+            elif x.kind == "call" and x.receiver is None and not x.args:
+                a = x.name
+            else:
+                continue
+            if a != b and a in out:
+                alias.setdefault(a, {})[b] = None
+    return out, opaque, {a: list(bs) for a, bs in alias.items()}
 
 
 def _reads(x: Expr | None):
@@ -491,7 +491,7 @@ def _index(project: RubyProject) -> _Index:
                         idx.wild = True
                 elif e.kind == "lambda" and e.value == "def" and e.name:
                     idx.tricky.add(e.name)
-                    if id(e) in helper_defs:
+                    if helper_defs.get(id(e)) is e:
                         idx.helper_names.add(e.name)
                     else:
                         idx.hard_tricky.add(e.name)
@@ -695,6 +695,7 @@ class _Run:
         self._defaults = default_stmts(type("_D", (), {"defaults": defaults or {}})())
         self._assigned: dict[str, list[Expr]] = {}
         self._assign_opaque = False
+        self._alias: dict[str, list[str]] = {}
         self.exit_hard = False          # an early exit under an auth-like condition was seen: all later calls are hard
         self._memo: dict = {}           # (_obj_key(expr), strict) -> (expr, verdict) of a single condition
         # hardness graph: node = ("v", variable, strict) | ("m", method, strict); edges = what its text reads
@@ -1308,9 +1309,8 @@ class _Run:
                     return True, []         # a non-literal send / method / try
             if self._self_rooted(t.receiver):
                 if not t.args and n in self._assigned:
-                    edges.append(("v", n, strict))
-                else:
-                    edges.append(("m", n, strict))
+                    edges.append(("v", n, strict))      # a real variable (`self.n = x` counts) ...
+                edges.append(("m", n, strict))          # ... and, whatever it is, a method that may have that name
         return False, edges
 
     def _expand(self, key) -> tuple[bool, list]:
@@ -1319,7 +1319,9 @@ class _Run:
             if self._assign_opaque:
                 return True, []
             roots = list(self._assigned.get(name, ()))
+            aliases = [("v", b, strict) for b in self._alias.get(name, ())]
         else:
+            aliases = []
             roots = []
             for m in self._callee_defs(name):
                 stmts = default_stmts(m) + m.body
@@ -1333,7 +1335,7 @@ class _Run:
             if direct:
                 return True, []
             edges.extend(es)
-        return False, list(dict.fromkeys(edges))
+        return False, list(dict.fromkeys(edges + aliases))
 
     def _build(self, keys) -> None:
         """Build every node reachable from `keys` once, then propagate hardness backwards along the edges
@@ -1363,7 +1365,7 @@ class _Run:
         """The statements read leniently from outside, strictly inside: an ivar they read that they never assign
         is hard (option lambdas and predicates, which have no caller-side assignments to look at)."""
         sub = _Run(self.project, self.cls, 0, self.file)
-        sub._assigned, sub._assign_opaque = _assignments(stmts)
+        sub._assigned, sub._assign_opaque, sub._alias = _assignments(stmts)
         roots = [r for st in walk_stmts(stmts) for r in (st.target, st.expr, st.cond) if r is not None]
         return sub._cond_hard(roots, strict=True)
 
@@ -1575,7 +1577,7 @@ class _Run:
         return {_THROUGH, _EXIT}  # unknown statement kind: stay conservative
 
     def verdict(self, stmts: list[Stmt]) -> tuple[str, list[str]]:
-        self._assigned, self._assign_opaque = _assignments(self._defaults + stmts)
+        self._assigned, self._assign_opaque, self._alias = _assignments(self._defaults + stmts)
         outcome = self.seq(stmts)
         self.scan_stmts(stmts)
         self.scan_stmts(self._defaults)     # defaults are only scanned: they never decide the path outcome

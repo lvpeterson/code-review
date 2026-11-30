@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass, field, replace
 
 from core.paths import join_path_segments
-from languages.ruby.engine.ir import Block, Expr, FileIR, Stmt
+from languages.ruby.engine.ir import Block, Expr, FileIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.rails_actions import ResolvedAction, request_param_names, resolve_action  # noqa: F401  (re-export)
 
@@ -693,10 +693,10 @@ def _is_routes_call(e: Expr) -> bool:
 
 
 def _all_bodies(fir: FileIR) -> list[list[Stmt]]:
-    bodies = [fir.top] + [m.body for m in fir.top_methods]
+    bodies = [fir.top] + [default_stmts(m) + m.body for m in fir.top_methods]
     for cls in fir.classes:
         bodies.append(cls.body)
-        bodies.extend(m.body for m in cls.methods)
+        bodies.extend(default_stmts(m) + m.body for m in cls.methods)
     return bodies
 
 

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from core.fsutil import _SKIP_DIRS, read_text_safe
 from languages.ruby.engine.frontend import parse_source
-from languages.ruby.engine.ir import Block, ClassIR, Expr, FileIR, MethodIR, Stmt
+from languages.ruby.engine.ir import Block, ClassIR, Expr, FileIR, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.versions import Versions, read_versions
 
 RUBY_SKIP_DIRS = {"tmp", "log", "coverage", "spec", "test", "public", "storage"}
@@ -340,7 +340,7 @@ class RubyProject:
             for d in info.defs:
                 _walk_exprs(d.body + d.concern_included, names)
                 for m in d.methods + d.concern_class_methods:
-                    _walk_exprs(m.body, names)
+                    _walk_exprs(default_stmts(m) + m.body, names)
             if "define_method" in names:
                 res = True
                 break

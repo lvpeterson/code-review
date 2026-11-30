@@ -34,7 +34,7 @@ from dataclasses import dataclass, field, replace
 
 from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, Reasons, SoftReason, classify_block,
                                         classify_method, expr_tree, exprs_hard, is_weak, stmt_exprs, tri, walk_stmts)
-from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, DYNAMIC_DISPATCH, IDENTITY_IVARS, IDENTITY_SETTERS,
                                           KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS, PURE_METHODS, SESSION_USER_KEYS, SIGNED_IN_PRED_RE, USER_VALUE_RE,
@@ -306,7 +306,7 @@ def _hook_hiding(project: RubyProject, cls: str) -> list[str]:
                 continue
             bad = m.partial or any(
                 e.kind == "call" and _CALLBACKISH_RE.match(e.name)
-                for st in walk_stmts(m.body) for e in stmt_exprs(st))
+                for st in walk_stmts(default_stmts(m) + m.body) for e in stmt_exprs(st))
             if bad:
                 out.append(f"{m.file}:{m.line} {n}.{hook} hook may declare or skip callbacks")
     return out
@@ -360,7 +360,7 @@ def _module_declares_callbacks(project: RubyProject, name: str) -> bool:
     for hook in _HOOKS:
         m = info.singleton_methods.get(hook)
         if m is not None and (m.partial or any(e.kind == "call" and _callback_call(e)
-                                               for st in walk_stmts(m.body) for e in stmt_exprs(st))):
+                                               for st in walk_stmts(default_stmts(m) + m.body) for e in stmt_exprs(st))):
             return True
     return False
 
@@ -401,13 +401,13 @@ def _external_hiding(project: RubyProject) -> dict[str, list[str]]:
         fir = project.files[rel]
         roots: list[Stmt] = list(fir.top)
         for m in fir.top_methods:
-            roots += m.body
+            roots += default_stmts(m) + m.body
         for c in fir.classes:
             roots += c.body + c.concern_included
             for m in c.methods + c.concern_class_methods:
                 if m.singleton and m.name in _HOOKS:
                     continue            # hooks are judged by _hook_hiding on the including class
-                roots += m.body
+                roots += default_stmts(m) + m.body
         for st in walk_stmts(roots):
             for e in stmt_exprs(st):
                 if e.kind != "call":
@@ -432,10 +432,11 @@ def _external_hiding(project: RubyProject) -> dict[str, list[str]]:
                     _include_hiding(project, tgt, rel, e.line, name, args, add)
                 if e.name in _EVAL_NAMES and e.block is not None:
                     # a bare `include Mod` inside the block applies to the block's target class
-                    inner_ids = {id(x) for x in _nested_eval_exprs(e.block.body)}
+                    # the objects themselves are kept (ids of temporaries could be reused) and compared with `is`
+                    inner = {id(x): x for x in _nested_eval_exprs(e.block.body)}
                     for s2 in walk_stmts(e.block.body):
                         for x in stmt_exprs(s2):
-                            if x.kind != "call" or x.receiver is not None or id(x) in inner_ids:
+                            if x.kind != "call" or x.receiver is not None or inner.get(id(x)) is x:
                                 continue
                             n2, a2 = x.name, list(x.args)
                             if n2 in _SEND_NAMES and a2 and _sym(a2[0]) is not None:
@@ -620,7 +621,7 @@ def _identity_taint(project: RubyProject, cls: str, name: str, depth: int = 0) -
         return None
     if meth.partial:
         return f"{name} is partially analyzed"
-    for st in walk_stmts(meth.body):
+    for st in walk_stmts(default_stmts(meth) + meth.body):
         targets = [st.target] if st.kind in ("assign", "opassign") else []
         for t in targets:
             if t is not None and (t.kind == "ivar" and t.value in IDENTITY_IVARS
@@ -740,7 +741,7 @@ def _identity_reason(project: RubyProject, cls: str, m: MethodIR, singleton: boo
         return f"method {m.name} is partially analyzed"
     locals_ = {_ids(p) for p in m.params}
     exprs: list[Expr] = []
-    for st in walk_stmts(m.body):
+    for st in walk_stmts(default_stmts(m) + m.body):
         if st.kind in ("assign", "opassign") and st.target is not None and st.target.kind == "lvar":
             locals_.add(str(st.target.value))
         for e in stmt_exprs(st):

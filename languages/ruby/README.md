@@ -115,7 +115,12 @@ the call owning a block and every call around that), the children of any express
 child counts as enclosing its siblings), an early `return` / `next` / `break` under such a condition, the call's own
 receiver, arguments and options, and the values behind a variable used as a condition: whatever is assigned to it,
 stored into it (`h[:a] ||= x`, `self.foo = x`, `a << x` and the other mutating calls, a `for` iterable, block
-parameters taken from the call's receiver and arguments) or aliased to it. Project predicates are followed (plain,
+parameters taken from the call's receiver and arguments, default values of parameters) or aliased to it (after
+`b = a`, a value stored through either name counts for both). A name counts as a variable only when it is one: an
+assignment target, a parameter, a `for` variable or a block parameter (`self.foo = x` counts as `foo` and `@foo`). A call
+that is not one of those is always followed as a method, also when it is only stored into a variable (`y = other_ok?`
+followed by `bounce unless y` follows `other_ok?`); a name that is both is followed both ways, and the harder answer
+wins. Project predicates are followed (plain,
 `self.` / `self.class.` receivers, literal `send` / `public_send` / `try` / `method(:x)`, as an argument or receiver,
 and when named in an `if:` / `unless:` option as a symbol, string, array or lambda body); an option that names a
 method outside the project is judged by its text only. A read of an instance variable (or a method parameter) that
@@ -218,8 +223,14 @@ the first Ruby result. The engine records gaps for, among others:
   `module_function` / `protected` sym are handled conservatively; a gem
   concern that is not in the repository makes the route `unknown` when its name is auth-like, and is assumed not to
   authenticate otherwise (callback rule).
-- Heredocs that are nested or paired out of order, and default values of
-  optional parameters, are not tracked (matters for later taint rules).
+- Heredocs that are nested or paired out of order are not tracked (matters for later taint rules).
+- Default values of optional and keyword parameters of methods, blocks and lambdas are kept (`MethodIR.defaults` and
+  `Block.defaults`) and the callback rule checks them: a default counts as assigned to its parameter, its text is
+  tested wherever the method body's text is, and a call, skip or authenticator that appears only in a default is seen
+  by the callback walkers, so it can only move a route towards `unknown`, never to `protected` or `anonymous`. The
+  taint rules of a later plan will use the same fields.
+- A project method chain deeper than four calls (an unresolved call reached through more than four project methods)
+  stays `unknown` under the callback rule.
 - Authorization is recorded as evidence, not proven: `authorize` is trusted
   only as "an authorization call exists", and `rails_auth_note` reports a
   controller's presence of an authenticator, not subclass re-declarations.

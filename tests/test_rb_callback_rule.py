@@ -1086,3 +1086,254 @@ def test_r2_begin_body_encloses_rescue_else_and_ensure(tmp_path, body):
 @pytest.mark.parametrize("body", I3_SOFT)
 def test_r2_harmless_begin_forms_stay_soft(tmp_path, body):
     assert cb_state(tmp_path, body).state == UNPROTECTED, body
+
+
+# =====================================================================================================
+# Fix round 3: variables are only real variables (A1), aliases are graph edges (A2), README (A3),
+# no ids of temporaries (A4), walkers visit method defaults (A5)
+# =====================================================================================================
+def _pred(read):
+    return f"  def other_ok?\n    {read}\n  end\n  def other\n    {read}\n  end\n"
+
+
+A1_SHAPES = [
+    "y = other_ok?\nbounce unless y",
+    "a = other_ok?\nb = a\nbounce unless b",
+    "[1].each { |i, x = other_ok?| bounce unless x }",
+    "->(x = other_ok?) { bounce unless x }.call",
+    "@y = other_ok?\nbounce unless @y",
+    "y = self.other_ok?\nbounce unless y",
+    "y = send(:other_ok?)\nbounce unless y",
+    "h = {}\nh[:a] = other_ok?\nbounce unless h[:a]",
+    "h[:a] = other_ok?\nbounce unless h[:a]",
+    "y ||= other_ok?\nbounce unless y",
+    "y = other\nbounce unless y",
+    "a = other_ok?\nb = a\nc = b\nbounce unless c",
+    "a = [other_ok?]\nb = a\nbounce unless b.first",
+    "l = ->(x = other_ok?) { x }\nbounce unless l.call",
+]
+
+
+@pytest.mark.parametrize("body", A1_SHAPES)
+def test_r3_a_call_stored_in_a_variable_is_still_followed(tmp_path, body):
+    assert cb_state(tmp_path, body, extra=_pred("session[:a]")).state == UNKNOWN, body
+
+
+@pytest.mark.parametrize("body", A1_SHAPES)
+def test_r3_the_same_shapes_stay_soft_when_the_predicate_is_harmless(tmp_path, body):
+    assert cb_state(tmp_path, body, extra=_pred("params[:page]")).state == UNPROTECTED, body
+
+
+def test_r3_a_local_named_like_a_project_method(tmp_path):
+    hard = "  def x\n    foo = other\n    foo\n  end\n  def other\n    session[:a]\n  end\n  def foo\n    params[:page]\n  end\n"
+    soft = "  def x\n    foo = other\n    foo\n  end\n  def other\n    params[:page]\n  end\n  def foo\n    params[:page]\n  end\n"
+    assert cb_state(tmp_path, "bounce unless x", extra=hard).state == UNKNOWN
+    assert cb_state(tmp_path, "bounce unless x", extra=soft, sub="s").state == UNPROTECTED
+
+
+def test_r3_a_name_that_is_both_a_variable_and_a_method_follows_both(tmp_path):
+    hard_method = "  def foo\n    session[:a]\n  end\n"
+    soft_method = "  def foo\n    params[:page]\n  end\n"
+    body = "self.foo = params[:p]\nbounce unless foo"
+    assert cb_state(tmp_path, body, extra=hard_method).state == UNKNOWN
+    assert cb_state(tmp_path, body, extra=soft_method, sub="s").state == UNPROTECTED
+    body2 = "self.foo = session[:p]\nbounce unless foo"
+    assert cb_state(tmp_path, body2, extra=soft_method, sub="t").state == UNKNOWN
+    body3 = "items.push(params[:p])\nbounce unless items.any?"
+    assert cb_state(tmp_path, body3, extra="  def items\n    session[:a]\n  end\n", sub="u").state == UNKNOWN
+
+
+def test_r3_a_call_that_is_not_a_variable_is_not_a_key(tmp_path):
+    from languages.ruby.engine.frontend import parse_source
+    f = parse_source("def m\n  y = other_ok?\n  [1].each { |i, x = pred2?| x }\n  b = y\nend\n", "a.rb")
+    out, _, alias = deny._assignments(f.top_methods[0].body)
+    assert set(out) == {"y", "i", "x", "b"}
+    assert "other_ok?" not in out and "pred2?" not in out
+    assert alias == {"y": ["b"]} or {k: set(v) for k, v in alias.items()} == {"y": {"b"}}
+
+
+# -- A2: aliases are edges, linear work ----------------------------------------------------------------------
+A2_ALIASES = [
+    ("a = []\nb = a\nb << session[:x]\nbounce if a.any?", UNKNOWN),
+    ("a = []\nb = a\na << session[:x]\nbounce if b.any?", UNKNOWN),
+    ("a = []\nb = a\nb << params[:x]\nbounce if a.any?", UNPROTECTED),
+    ("a = []\nb = a\na << params[:x]\nbounce if b.any?", UNPROTECTED),
+    ("a = []\nb = a\nc = b\nc << session[:x]\nbounce if a.any?", UNKNOWN),
+    ("a = b\nb = a\nb = session[:x]\nbounce unless a", UNKNOWN),
+    ("a = b\nb = a\nb = params[:x]\nbounce unless a", UNPROTECTED),
+]
+
+
+@pytest.mark.parametrize("body, state", A2_ALIASES)
+def test_r3_alias_edges_work_in_both_directions(tmp_path, body, state):
+    assert cb_state(tmp_path, body).state == state, body
+
+
+def _graph(tmp_path, body):
+    from languages.ruby.engine.frontend import parse_source
+    f = parse_source("def cb\n" + textwrap.indent(body, "  ") + "\nend\n", "a.rb")
+    stmts = f.top_methods[0].body
+    run = _run_for(tmp_path)
+    deny._Run.evals = 0
+    run.verdict(stmts)
+    out, _, alias = deny._assignments(stmts)
+    edges = sum(len(v) for v in run._g_edges.values())
+    size = sum(len(v) for v in out.values()) + sum(len(v) for v in alias.values())
+    return deny._Run.evals, edges, size
+
+
+def _copy_chain(n, source):
+    return "\n".join([f"v0 = {source}"] + [f"v{i} = v{i - 1}" for i in range(1, n)] + [f"bounce unless v{n - 1}"])
+
+
+@pytest.mark.parametrize("source, state", [("session[:a]", UNKNOWN), ("params[:a]", UNPROTECTED)])
+def test_r3_copy_chain_work_is_linear(tmp_path, source, state):
+    got = {}
+    for n in (300, 600, 1200):
+        got[n] = _graph(tmp_path / f"n{n}", _copy_chain(n, source))
+        assert cb_state(tmp_path / f"s{n}", _copy_chain(n, source)).state == state, n
+    for i in range(3):
+        assert got[1200][i] < 6 * got[300][i], got
+        assert got[600][i] < 3 * got[300][i], got
+    assert got[1200][0] < 10 * 1200 and got[1200][1] < 4 * 1200 and got[1200][2] < 6 * 1200, got
+
+
+def _fan_in(n, hard):
+    lines = [f"a{i} = " + ("session[:a]" if hard and i == n // 2 else "params[:a]") for i in range(n)]
+    return "\n".join(lines + [f"b = a{i}" for i in range(n)] + ["bounce unless b"])
+
+
+def _fan_out(n, hard):
+    lines = ["a = " + ("session[:a]" if hard else "params[:a]")] + [f"b{i} = a" for i in range(n)]
+    return "\n".join(lines + [f"bounce unless b{n - 1}"])
+
+
+def _fan_out_store(n, hard):
+    lines = ["a = []"] + [f"b{i} = a" for i in range(n)]
+    return "\n".join(lines + [f"b{n - 1} << " + ("session[:x]" if hard else "params[:x]"), "bounce if a.any?"])
+
+
+@pytest.mark.parametrize("make", [_fan_in, _fan_out, _fan_out_store])
+@pytest.mark.parametrize("hard", [True, False])
+def test_r3_fan_in_and_fan_out_are_linear(tmp_path, make, hard):
+    got = {n: _graph(tmp_path / f"n{n}", make(n, hard)) for n in (150, 300, 600)}
+    for i in range(3):
+        assert got[600][i] < 3 * got[300][i] + 50, got
+        assert got[300][i] < 3 * got[150][i] + 50, got
+    assert got[600][0] < 10 * 600 and got[600][1] < 4 * 600 and got[600][2] < 6 * 600, got
+    want = UNKNOWN if hard else UNPROTECTED
+    assert cb_state(tmp_path / "s", make(600, hard)).state == want
+
+
+def test_r3_alias_cycles_are_linear(tmp_path):
+    n = 600
+    body = "\n".join([f"v{i} = v{(i + 1) % n}" for i in range(n)] + ["v0 = session[:a]", f"bounce unless v{n // 2}"])
+    evals, edges, size = _graph(tmp_path / "g", body)
+    assert evals < 10 * n and edges < 8 * n and size < 6 * n, (evals, edges, size)
+    assert cb_state(tmp_path / "s", body).state == UNKNOWN
+
+
+# -- A4: no ids of temporary objects -------------------------------------------------------------------------------
+def test_r3_bare_include_next_to_a_nested_eval_block_survives_colliding_ids(tmp_path, monkeypatch):
+    from languages.ruby.engine import auth
+    from test_rb_final_auth import AUTH_APP, SKIPPER
+    init = ("ApplicationController.class_eval do\n  include Open\n  Other.class_eval do\n    helper_thing\n  end\nend\n")
+    files = {"config/initializers/x.rb": init, "app/controllers/concerns/open.rb": SKIPPER}
+    assert resolve(tmp_path / "a", app=AUTH_APP, ctrl=IDX, extra_files=files).state == UNKNOWN
+    reset_cache()
+    monkeypatch.setattr(auth, "id", lambda o: 0, raising=False)      # every object collides
+    assert resolve(tmp_path / "b", app=AUTH_APP, ctrl=IDX, extra_files=files).state == UNKNOWN
+
+
+def test_r3_helper_def_ids_keep_their_objects():
+    from languages.ruby.engine.frontend import parse_source
+    f = parse_source("helpers do\n  def h\n    1\n  end\nend\n", "a.rb")
+    got = deny._helper_def_ids(list(f.top))
+    assert got and all(isinstance(v, deny.Expr) and k == id(v) for k, v in got.items())
+
+
+def test_r3_no_walker_holds_ids_of_temporaries():
+    import re
+    from languages.ruby.engine import auth
+    src = Path(auth.__file__).read_text(encoding="utf-8")
+    assert "inner_ids" not in src
+    assert not re.search(r"id\(x\) in ", src)
+
+
+# -- A5: walkers visit method defaults ---------------------------------------------------------------------------
+SKIP_IN_DEFAULT = "x = ApplicationController.skip_before_action(:authenticate_user!)"
+
+
+@pytest.mark.parametrize("init", [
+    f"def patch({SKIP_IN_DEFAULT})\nend\n",
+    f"def patch(x: ApplicationController.skip_before_action(:authenticate_user!))\nend\n",
+    f"class Patcher\n  def go({SKIP_IN_DEFAULT})\n  end\nend\n",
+    f"class Patcher\n  def self.go({SKIP_IN_DEFAULT})\n  end\nend\n",
+    "def patch(x = ApplicationController.class_eval { skip_before_action :authenticate_user! })\nend\n",
+])
+def test_r3_a_skip_hidden_in_a_method_default_makes_the_route_unknown(tmp_path, init):
+    from test_rb_final_auth import AUTH_APP
+    a = resolve(tmp_path, app=AUTH_APP, ctrl=IDX, extra_files={"config/initializers/x.rb": init})
+    assert a.state == UNKNOWN, init
+
+
+@pytest.mark.parametrize("hook", ["included", "prepended", "extended", "inherited"])
+def test_r3_a_skip_hidden_in_a_hook_default_makes_the_route_unknown(tmp_path, hook):
+    from test_rb_final_auth import AUTH_APP
+    mod = (f"module Open\n  extend ActiveSupport::Concern\n  def self.{hook}(b, x = b.skip_before_action(:authenticate_user!))\n"
+           "  end\nend\n")
+    a = resolve(tmp_path, app=AUTH_APP + "\n  include Open", ctrl=IDX, extra_files={"app/controllers/concerns/open.rb": mod})
+    assert a.state == UNKNOWN
+
+
+def test_r3_a_harmless_default_leaves_the_route_protected(tmp_path):
+    from test_rb_final_auth import AUTH_APP
+    init = "def patch(x = params[:a], y: 1)\nend\n"
+    assert resolve(tmp_path, app=AUTH_APP, ctrl=IDX, extra_files={"config/initializers/x.rb": init}).state == PROTECTED
+
+
+def test_r3_an_authenticator_only_in_a_default_never_protects(tmp_path):
+    from test_rb_final_auth import AUTH_APP    # noqa: F401
+    for i, sig in enumerate(("x = authenticate_user!", "x: authenticate_user!")):
+        a = resolve(tmp_path / f"d{i}", app=f"  before_action :cb\n  def cb({sig})\n    1\n  end\n", ctrl=IDX)
+        assert a.state not in (PROTECTED, ANONYMOUS)
+
+
+def _file(src):
+    from languages.ruby.engine.frontend import parse_source
+    return parse_source(src, "a.rb")
+
+
+def _names(stmts):
+    return {e.name for s in deny.walk_stmts(stmts) for e in deny.stmt_exprs(s) if e.kind == "call"}
+
+
+def test_r3_rack_and_route_walkers_see_method_defaults():
+    from languages.ruby.engine import auth_rack, rails_routes
+    f = _file("def a(x = hidden_one)\nend\nclass C\n  def b(y: hidden_two)\n  end\nend\n")
+    assert {"hidden_one", "hidden_two"} <= _names(auth_rack._ir_stmts(f))
+    seen = set()
+    for body in rails_routes._all_bodies(f):
+        rails_routes._visit_calls(body, lambda e: seen.add(e.name))
+    assert {"hidden_one", "hidden_two"} <= seen
+
+
+def test_r3_taint_and_constraint_walkers_see_method_defaults(tmp_path):
+    from languages.ruby.engine import auth
+    from languages.ruby.engine.project import get_project
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "a.rb").write_text(
+        "class A\n  def establish(x = sign_in(User.first))\n    1\n  end\n"
+        "  def pred(req = current_user)\n    true\n  end\nend\n", encoding="utf-8")
+    reset_cache()
+    project = get_project(tmp_path)
+    assert auth._identity_taint(project, "A", "establish")
+    assert auth._identity_reason(project, "A", project.find_method("A", "pred"), False, 0, frozenset())
+
+
+def test_r3_a_define_method_in_a_default_makes_the_class_dynamic(tmp_path):
+    from languages.ruby.engine.project import get_project
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "a.rb").write_text("class A\n  def m(x = define_method(:z) { 1 })\n  end\nend\n", encoding="utf-8")
+    reset_cache()
+    assert get_project(tmp_path).is_dynamic("A")
