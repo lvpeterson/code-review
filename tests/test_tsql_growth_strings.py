@@ -65,6 +65,16 @@ _S5_SHAPES = {
                                                     ["TSQL-CMD-001"]),
     "many separate literals": (500, lambda n: ("  DECLARE @r NVARCHAR(MAX) = N'x';\n  EXEC(@r);\n" + "  SELECT N'DROPPED x';\n" * n),
                                ["TSQL-PRIV-002"]),
+    # -- fix round 3: plain parentheses (each group is looked into once per level, at most 10 levels
+    # unpacked and 64 searched) and the comment regex (no backtracking on `--`)
+    "parenthesised operands": (500, lambda n: "  EXEC(N'x ' + (N'DR' + (N'OP TABLE t')) + ((@p)));\n" * n,
+                               ["TSQL-PRIV-002", "TSQL-INJ-001"]),
+    "deep parentheses in an operand": (250, lambda n: ("  EXEC(N'x ' + " + "(" * n + "N'DROP TABLE t'" + ")" * n + " + @p);\n") * 20,
+                                       ["TSQL-PRIV-002", "TSQL-INJ-001"]),
+    "many groups in one chain": (100, lambda n: ("  EXEC(N'x '" + " + (N'a' + N'b')" * n + " + @p);\n") * 30,
+                                 ["TSQL-PRIV-002", "TSQL-INJ-001"]),
+    "many line comments after keywords": (50, lambda n: ("  EXEC(N'DROP " + "-- a " * 12 + "' + @p);\n") * n,
+                                          ["TSQL-PRIV-002"]),
     "many literals of one group": (50, lambda n: ("  DECLARE @r NVARCHAR(MAX) = N'x';\n  EXEC(@r);\n"
                                                   + ("  SELECT " + ", ".join(["N'DROPPED x'"] * n) + ";\n") * 150),
                                    ["TSQL-PRIV-002"]),

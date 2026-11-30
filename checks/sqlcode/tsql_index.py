@@ -1048,7 +1048,8 @@ class TsqlIndex:
         todo = [(a, b, 0)]
         while todo:
             x0, y0, level = todo.pop()
-            for x, y in self._split(x0, y0):
+            only = self._paren_group(x0, y0)            # one group fills the range: no `+` to split at
+            for x, y in ([(x0, y0)] if only is not None else self._split(x0, y0)):
                 if self._classify(x, y, None) == "lit_s":
                     return True
                 inner = self._paren_group(x, y)
