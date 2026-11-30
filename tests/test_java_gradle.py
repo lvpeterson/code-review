@@ -198,6 +198,32 @@ def test_exclusion_table_rows_are_unique_and_described():
     assert all(r.kind in ("block", "call", "assignment", "configuration", "reference") for r in gradle.EXCLUSIONS)
 
 
+_ROW_INPUTS = {
+    "plugins": "plugins { id 'a:b:1' }",
+    "buildscript": "buildscript { dependencies { classpath 'a:b:1' } }",
+    "constraints": "dependencies { constraints { api 'a:b:1' } }",
+    "components": "dependencies { components { x('a:b:1') } }",
+    "modules": "dependencies { modules { y('a:b:1') } }",
+    "force statement": "configurations.all { resolutionStrategy.force 'a:b:1' }",
+    "forcedModules statement": "configurations.all { resolutionStrategy { forcedModules = ['a:b:1'] } }",
+    "substitute statement": ("configurations.all { resolutionStrategy { dependencySubstitution { "
+                             "substitute module('a:b') using module('a:c:1') } } }"),
+    "exclude statement": "dependencies { implementation('x:y:1') { exclude group: 'a', name: 'b' } }",
+    "test configuration": "dependencies { testImplementation 'a:b:1' }",
+    "block head": "project(':p') { }",
+    "receiver": "project(':p').projectDir = file('x')",
+    "task ordering": "task t { dependsOn project(':p') }",
+    "evaluationDependsOn": "evaluationDependsOn(project(':p').path)",
+}
+
+
+def test_every_exclusion_row_has_a_positive_input_and_shows_up_in_the_ledger():
+    assert set(_ROW_INPUTS) == {r.name for r in gradle.EXCLUSIONS}
+    for name, text in _ROW_INPUTS.items():
+        reasons = {v.split(":", 1)[1] for v in scan_build(text).ledger.values() if v.startswith("excluded:")}
+        assert name in reasons, (name, reasons)
+
+
 def test_exclusion_reasons_in_the_ledger_are_table_names():
     names = {r.name for r in gradle.EXCLUSIONS}
     text = ("plugins { id 'a:b:1' }\nbuildscript { dependencies { classpath 'a:c:1' } }\n"
@@ -327,6 +353,15 @@ _POOL = [
     "configurations.all { resolutionStrategy.eachDependency { d -> d.useTarget 'g:art{N}:1' } }",
     "allprojects { p ->", "p.dependencies {", "subprojects { project -> dependencies {", "apply plugin: 'org.gradle.war'",
     "project(':lib').apply plugin: 'war'", "rootProject.apply(from: 'gradle/s.gradle')", "isTransitive = false", "setTransitive(false)",
+    # round 1: block resolutionStrategy, interpolated exclude, per-module relative scripts, file filters, convention plugins
+    "configurations.all { resolutionStrategy { eachDependency { d -> d.useTarget 'g:art{N}:1' } } }",
+    "configurations.all { resolutionStrategy { dependencySubstitution { substitute module('g:art{N}') using project(':lib') } } }",
+    "configurations { all { resolutionStrategy { dependencySubstitution { all { useTarget('g:art{N}:1') } } } } }",
+    "def s{N} = \"${exclude(group: 'g', module: 'art{N}')}\"", "subprojects { apply from: 'gradle/x.gradle' }",
+    "allprojects { apply from: file('y.gradle') }", "project(':lib') { apply from: \"$projectDir/z.gradle\" }",
+    "def t = fileTree(dir: d, exclude: ['**/x/**'])", "jar { exclude 'a.txt' }", "bootJar { exclude('BOOT-INF/lib/x.jar') }",
+    "plugins { id 'my-conv' }", "plugins { alias(libs.plugins.conv) }", "apply plugin: SomeClass",
+    "dependencies { modules { module('g:art{N}') { replacedBy('x:y') } } }", "exclude('g', 'art{N}')",
 ]
 
 
@@ -430,13 +465,15 @@ def exclusion_problems(text: str, s, lexed) -> list[str]:
         return problems         # (an odd quote turns the text after it into a string: not an exclusion)
     _EXCL_CHECKED[0] += 1
     positions = {t.pos for t in toks if t.name == "exclude"}
-    facts = {c.gexcl[1] for c in s.excls if c.gexcl} | {e[1] for c in s.claims for e in c.excl + (c.shared or [])}
-    for m in re.finditer(r"exclude (?:group: 'g', )?module: '(art\d+)'|exclude\(group = 'g', module = '(art\d+)'\)", text):
-        art = m.group(1) or m.group(2)
+    facts = {c.gexcl[:2] for c in s.excls if c.gexcl} | {e[:2] for c in s.claims for e in c.excl + (c.shared or [])}
+    for m in re.finditer(r"exclude (?:group: '(g)', )?module: '(art\d+)'|exclude\(group = '(g)', module = '(art\d+)'\)", text):
+        group = m.group(1) or m.group(3)
+        art = m.group(2) or m.group(4)
         if m.start() not in positions:
             continue                    # the text is inside a string or a comment: not an exclusion
-        if art not in facts and None not in facts:
-            problems.append(f"exclusion of {art} lost")
+        # recorded with its group and artifact, or as a wildcard that covers them
+        if not any(f[0] in (None, group) and f[1] in (None, art) for f in facts):
+            problems.append(f"exclusion of {group}:{art} lost")
     return problems
 
 
@@ -468,6 +505,9 @@ _BALANCED_POOL = [
     "apply from: \"$rootDir/gradle/x.gradle\"", "apply from: new File(projectDir, 'y.gradle')", "apply plugin: 'org.gradle.war'",
     "project(':lib').apply plugin: 'war'", "plugins { id 'java' }", "buildscript { dependencies { classpath 'k:d{N}:1' } }",
     "// a comment", "def x = 1", "tasks.register('t') { dependsOn project(':lib') }",
+    "configurations.all { resolutionStrategy { eachDependency { d -> d.useTarget 'k:e{N}:1' } } }",
+    "subprojects { apply from: 'gradle/x.gradle' }", "def t = fileTree(dir: d, exclude: ['**/x/**'])", "jar { exclude 'a.txt' }",
+    "dependencies { api(project(':lib')) { exclude group: 'g', module: 'art{N}' } }",
 ]
 
 

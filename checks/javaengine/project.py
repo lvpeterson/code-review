@@ -1008,7 +1008,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             props = re.match(r"^src/main/resources/META-INF/gradle-plugins/(.+)\.properties$", sub)
             if props:
                 binary_ids.add(props.group(1))
-            cls = re.match(r"^src/main/(?:java|groovy|kotlin)/(?:.+/)?([^/]+).(?:java|groovy|kt)$", sub)
+            cls = re.match(r"^src/main/(?:java|groovy|kotlin)/(?:.+/)?([^/]+)\.(?:java|groovy|kt)$", sub)
             if cls:
                 binary_classes.add(cls.group(1))
     for croot in conv_roots:
