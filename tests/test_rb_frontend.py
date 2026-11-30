@@ -1,3 +1,5 @@
+import pytest
+
 from languages.ruby.engine.frontend import parse_file, parse_source
 
 
@@ -250,3 +252,67 @@ def test_constant_hash_key_is_kept_in_the_key_name():
 def test_non_literal_visibility_call_marks_earlier_methods_unknown():
     f = parse_source("class A\n  def a; end\n  private :b\n  def b; end\n  private *NAMES\n  def c; end\nend\n", "a.rb")
     assert {m.name: m.visibility for m in f.classes[0].methods} == {"a": "unknown", "b": "unknown", "c": "public"}
+
+
+# -- Fix round 5 (D2): every name Ruby binds in these forms is a local, so a later read lowers to an lvar ------
+def _later_read_kind(body: str, name: str) -> str:
+    """Kind of the last read of `name` (a condition `bounce unless name`) in a method made of `body`."""
+    m = parse_source(f"class A\n def cb\n{body}\n bounce unless {name}\n end\nend\n").classes[0].methods[0]
+    return m.body[-1].cond.kind
+
+
+BOUND_FORMS = [
+    ("/(?<who>.+)/ =~ hard", "who"),
+    ("/(?<a>.)(?<b>.)/ =~ hard", "b"),
+    ("case h\n in {name:}\n end", "name"),
+    ("case h\n in {name: n}\n end", "n"),
+    ("case h\n in [a, *b]\n end", "a"),
+    ("case h\n in [a, *b]\n end", "b"),
+    ("case h\n in x\n end", "x"),
+    ("case h\n in Integer => n\n end", "n"),
+    ("case h\n in {name: String => nm}\n end", "nm"),
+    ("case h\n in {a: 1, **rest}\n end", "rest"),
+    ("case h\n in [*, 5, *post]\n end", "post"),
+    ("case h\n in [x, [y, z]] | q\n end", "z"),
+    ("h => x", "x"),
+    ("h => {name:}", "name"),
+    ("h in {name:}", "name"),
+    ("h in [first, *]", "first"),
+    ("begin\n hard\n rescue => e\n end", "e"),
+    ("begin\n hard\n rescue ArgumentError => e\n end", "e"),
+    ("begin\n hard\n rescue ArgumentError, TypeError => err\n end", "err"),
+]
+
+
+@pytest.mark.parametrize("body, name", BOUND_FORMS)
+def test_names_bound_without_an_assignment_are_locals(body, name):
+    assert _later_read_kind(body, name) == "lvar", body
+
+
+@pytest.mark.parametrize("body", ["->(a) { bounce unless a }", "proc { |a| bounce unless a }", "lambda { |a| bounce unless a }",
+                                  "->((a, b)) { bounce unless b }", "->(a, b = 2, *c, d:, &e) { bounce unless d }"])
+def test_lambda_and_proc_parameters_are_locals_in_their_body(body):
+    m = parse_source(f"class A\n def cb\n {body}\n end\nend\n").classes[0].methods[0]
+    blk = m.body[0].expr.block
+    assert blk.body[0].cond.kind == "lvar"
+
+
+@pytest.mark.parametrize("body, name", [
+    ("hard =~ /(?<who>.+)/", "who"),                 # the regex is on the right: no local is assigned
+    ('/(?<who>#{x}.+)/ =~ hard', "who"),             # an interpolated regex does not assign either
+    ("case h\n in ^pinned\n end", "pinned"),         # a pin reads, it does not bind
+])
+def test_forms_that_bind_nothing_leave_the_name_a_call(body, name):
+    assert _later_read_kind(body, name) == "call", body
+
+
+def test_a_pattern_binding_stays_local_to_its_scope():
+    m = parse_source("class A\n def one\n  case h\n  in {name:}\n  end\n end\n def two\n  bounce unless name\n end\nend\n").classes[0].methods
+    assert m[1].body[0].cond.kind == "call"
+
+
+def test_keyword_shorthand_carries_its_binder():
+    m = parse_source("class A\n def cb\n  case h\n  in {name:, age: a}\n  end\n end\nend\n").classes[0].methods[0]
+    pat = m.body[0].then[0].cond.args[0]
+    kws = [x for x in pat.args if x.value == "keyword_pattern"]
+    assert [[c.kind for c in k.args] for k in kws] == [["sym", "lvar"], ["sym", "lvar"]]

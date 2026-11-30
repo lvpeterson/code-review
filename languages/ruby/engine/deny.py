@@ -363,6 +363,102 @@ def _target_roots(t: Expr | None) -> set[str] | None:
     return _roots(t.receiver) if t.receiver is not None else {t.name}
 
 
+# A name whose value the engine cannot tie to anything it has seen (a lambda parameter of a lambda that is passed
+# around, for example). Reading it is always hard.
+_CLOCKS = {("Time", "now"), ("Time", "current"), ("Date", "today"), ("Date", "current"), ("DateTime", "now")}
+_UNRECORDED = Expr("other", 0, value="unrecorded-binding")
+_NON_BINDING = ("variable_reference_pattern", "expression_reference_pattern", "if_guard", "unless_guard")
+_CALL_NAMES = {"call", "()", "[]", "yield", "==="}
+_NAMED_CAPTURE = re.compile(r"\(\?<([A-Za-z_]\w*)>")
+
+
+def _pattern_binders(x: Expr | None) -> list[str]:
+    """The names a lowered pattern binds: every lvar in it, except under a pin (`^x`) or a guard."""
+    out: list[str] = []
+    stack = [x] if x is not None else []
+    while stack:
+        e = stack.pop()
+        if e.kind == "other" and e.value in _NON_BINDING:
+            continue
+        if e.kind == "lvar":
+            out.append(str(e.value))
+        stack.extend(a for a in [e.receiver, *e.args, *e.parts, *e.kwargs.values()] if a is not None)
+    return out
+
+
+def _deferred_block(e: Expr) -> Block | None:
+    """The block of a lambda / proc literal (`->`, `lambda { }`, `proc { }`, `Proc.new { }`). Its parameters are
+    bound by whoever calls it later, not by the call that creates it."""
+    if e.block is None:
+        return None
+    if e.kind == "lambda":
+        return e.block if e.value != "def" else None
+    if e.kind == "call" and ((e.receiver is None and e.name in ("lambda", "proc"))
+                             or (e.receiver is not None and e.receiver.kind == "const"
+                                 and str(e.receiver.value).lstrip(":") == "Proc" and e.name == "new")):
+        return e.block
+    return None
+
+
+def _plain_params(b: Block) -> list[str]:
+    return [p.lstrip("*&").rstrip(":") for p in b.params if p]
+
+
+def _record_deferred(stmts: list[Stmt], put) -> None:
+    """Parameters of lambda / proc literals, tied to the arguments of the calls that run them: `->(a) { }.call(x)`
+    and `l = ->(a) { }; l.call(x)` (also `.()`, `[]`, `yield`, `===`). A lambda that is used any other way (passed,
+    returned, stored elsewhere, never called) has parameters the engine cannot tie to a value: they are recorded
+    as unrecorded, so reading one is hard."""
+    uses: dict[int, int] = {}          # references to an Expr (by id)
+    ok: dict[int, int] = {}            # ... that are a receiver of a call, or the value of a plain assignment
+    var_uses: dict[str, int] = {}
+    var_ok: dict[str, int] = {}
+    deferred: dict[int, Expr] = {}
+    stored: dict[int, list[str]] = {}
+    calls: list[Expr] = []
+    for s in walk_stmts(stmts):
+        var_target = s.target is not None and s.target.kind in _VAR_KINDS and s.kind in ("assign", "opassign")
+        for root in (s.target, s.expr, s.cond):
+            if root is None:
+                continue
+            uses[id(root)] = uses.get(id(root), 0) + 1
+            if root is s.expr and var_target and s.kind == "assign":
+                ok[id(root)] = ok.get(id(root), 0) + 1
+                if _deferred_block(root) is not None:
+                    stored.setdefault(id(root), []).append(str(s.target.value))
+            stack = [root]
+            while stack:
+                e = stack.pop()
+                if _deferred_block(e) is not None:
+                    deferred[id(e)] = e
+                if e.kind in _VAR_KINDS and not (root is s.target and e is root and var_target):
+                    var_uses[str(e.value)] = var_uses.get(str(e.value), 0) + 1
+                if e.kind == "call" and e.name in _CALL_NAMES and e.receiver is not None:
+                    calls.append(e)
+                    ok[id(e.receiver)] = ok.get(id(e.receiver), 0) + 1
+                    if e.receiver.kind in _VAR_KINDS:
+                        var_ok[str(e.receiver.value)] = var_ok.get(str(e.receiver.value), 0) + 1
+                for c in [e.receiver, e.block_pass, *e.args, *e.parts, *e.kwargs.values()]:
+                    if c is not None:
+                        uses[id(c)] = uses.get(id(c), 0) + 1
+                        stack.append(c)
+    for key, d in deferred.items():
+        params = _plain_params(_deferred_block(d))
+        sources: list[Expr] = []
+        tied = uses.get(key, 0) == ok.get(key, 0)
+        sources += [a for c in calls if c.receiver is d for a in (*c.args, *c.kwargs.values(), c.block_pass)
+                    if a is not None]
+        found = any(c.receiver is d for c in calls)
+        for name in stored.get(key, []):
+            if var_uses.get(name, 0) != var_ok.get(name, 0):
+                tied = False
+            for c in calls:
+                if c.receiver is not None and c.receiver.kind in _VAR_KINDS and str(c.receiver.value) == name:
+                    found = True
+                    sources += [a for a in (*c.args, *c.kwargs.values(), c.block_pass) if a is not None]
+        put(params, sources if tied and found else [_UNRECORDED])
+
+
 def _assignments(stmts: list[Stmt]) -> tuple[dict[str, list[Expr]], bool, dict[str, list[str]]]:
     """name -> every expression stored into that variable in `stmts` (blocks included): assignments, index and
     attribute assignments and mutating calls (stored into the root variable of the receiver), `for` iterables
@@ -392,17 +488,35 @@ def _assignments(stmts: list[Stmt]) -> tuple[dict[str, list[Expr]], bool, dict[s
                 put(names, [s.cond])
         elif s.target is not None:
             opaque = True       # a statement kind that writes through a target and is not known: never guessed at
+        if s.kind == "begin":
+            # `rescue => e` binds e to the exception raised by the begin body
+            for r in s.rescues:
+                if r.var and not r.var.startswith(("@", "$")):      # `rescue => @e` is not a local: unchanged
+                    put([r.var], [x for st in walk_stmts(s.then) for x in (st.expr, st.cond)])
+        elif s.kind == "case":
+            # `case subject in pattern`: every name the pattern binds comes from the subject
+            for clause in s.then:
+                c = clause.cond
+                if c is not None and c.kind == "array" and c.value == "in":
+                    put([n for a in c.args for n in _pattern_binders(a)], [s.expr])
         for root in (s.target, s.expr, s.cond):
             for e in _reads(root):
+                if e.kind == "other" and e.value in ("match_pattern", "test_pattern") and len(e.args) >= 2:
+                    put(_pattern_binders(e.args[1]), [e.args[0]])      # `value => pattern`, `value in pattern`
+                if e.kind == "lambda" and e.block is not None and e.value == "def":
+                    put(_plain_params(e.block), [])                    # a nested def: its parameters are its own
                 if e.kind != "call":
                     continue
+                if (e.name == "=~" and e.receiver is not None and e.receiver.kind == "regex"
+                        and isinstance(e.receiver.value, str)):
+                    put(_NAMED_CAPTURE.findall(e.receiver.value), list(e.args))    # `/(?<who>..)/ =~ text`
                 if e.name in _MUTATORS and e.receiver is not None:
                     names = _roots(e.receiver)
                     if names:
                         put(names, list(e.args) + list(e.kwargs.values()) + [e.block_pass])
-                if e.block is not None:
-                    put([p.lstrip("*&").rstrip(":") for p in e.block.params if p],
-                        [e.receiver] + list(e.args) + list(e.kwargs.values()))
+                if e.block is not None and _deferred_block(e) is None:
+                    put(_plain_params(e.block), [e.receiver] + list(e.args) + list(e.kwargs.values()))
+    _record_deferred(stmts, put)
     # Aliases: `b = a` (a plain read of the variable `a` stored into `b`) means a change made through one name is
     # visible through the other. The hardness graph gets an edge a -> b for it (b -> a comes from the stored read
     # itself), so nothing is copied. Only names that really are variables (keys of `out`) take part: a call that
@@ -419,6 +533,52 @@ def _assignments(stmts: list[Stmt]) -> tuple[dict[str, list[Expr]], bool, dict[s
             if a != b and a in out:
                 alias.setdefault(a, {})[b] = None
     return out, opaque, {a: list(bs) for a, bs in alias.items()}
+
+
+def _bound_names(roots) -> set[str]:
+    """Names bound inside the given expressions by their own blocks and lambdas (parameters and locals): a value
+    stored into a constant is read outside any method, so these are the only locals it may mention."""
+    names: set[str] = set()
+    for x in roots:
+        for t in _reads(x):
+            if t.block is not None:
+                names |= set(_plain_params(t.block))
+                names |= set(_assignments(default_stmts(t.block) + t.block.body)[0])
+    return names
+
+
+_EVALS = {"eval", "instance_eval", "class_eval", "module_eval"}
+_SENDERS = {"send", "public_send", "__send__"}
+
+
+def _could_assign_constant(t: Expr | None) -> bool:
+    """Could a write through target `t`, which `_target_roots` could not resolve, assign a constant? An index or
+    attribute writer is a method call and cannot; any other kind (a scope resolved through an expression, a target
+    kind nobody knows) could."""
+    if t is None:
+        return False
+    if t.kind == "call":
+        return False
+    if t.kind == "array" or (t.kind == "other" and t.value in _SPLAT_TARGETS):
+        return any(_target_roots(a) is None and _could_assign_constant(a) for a in t.args)
+    return True
+
+
+def _const_wild(stmts: list[Stmt]) -> bool:
+    """True when some write in `stmts` could assign a constant and cannot be read: a target the engine does not
+    resolve that could be a constant, a statement kind that writes through a target and is not known, or a string
+    evaluated as code. A write that cannot assign a constant (`self[:k] = 1`) does not count."""
+    for s in walk_stmts(stmts):
+        if s.kind in ("assign", "opassign", "loop") and s.target is not None:
+            if _target_roots(s.target) is None and _could_assign_constant(s.target):
+                return True
+        elif s.target is not None:
+            return True
+        for root in (s.target, s.expr, s.cond):
+            for e in _reads(root):
+                if e.kind == "call" and e.name in _EVALS and (e.args or e.block_pass is not None) and e.block is None:
+                    return True
+    return False
 
 
 def _const_assignments(project: RubyProject) -> tuple[dict[str, list[Expr]], bool]:
@@ -441,18 +601,23 @@ def _const_assignments(project: RubyProject) -> tuple[dict[str, list[Expr]], boo
             bodies += c.body + c.concern_included
         for m in methods:
             bodies += default_stmts(m) + m.body
-        assigned, opaque, _ = _assignments(bodies)
-        wild = wild or opaque
+        assigned, _opaque, _ = _assignments(bodies)
+        wild = wild or _const_wild(bodies)
         for name, exprs in assigned.items():
             last = name.rsplit("::", 1)[-1]
             if last[:1].isupper():
                 out.setdefault(last, []).extend(exprs)
         for st in walk_stmts(bodies):
             for e in stmt_exprs(st):
-                if e.kind == "call" and e.name == "const_set":
-                    first = e.args[0] if e.args else None
-                    lit = _lit_name(first) if first is not None and first.kind in ("sym", "str") else None
-                    out.setdefault(lit or "*", []).extend(e.args[1:])
+                if e.kind == "call" and e.name in _SENDERS and e.args and _lit_name(e.args[0]) == "const_set":
+                    args = e.args[1:]       # `Object.send(:const_set, :NAME, value)`
+                elif e.kind == "call" and e.name == "const_set":
+                    args = e.args
+                else:
+                    continue
+                first = args[0] if args else None
+                lit = _lit_name(first) if first is not None and first.kind in ("sym", "str") else None
+                out.setdefault(lit or "*", []).extend(args[1:])
     project.cache["deny_consts"] = (out, wild)
     return out, wild
 
@@ -748,6 +913,7 @@ class _Run:
         self._defaults = default_stmts(type("_D", (), {"defaults": defaults or {}})())
         self._assigned: dict[str, list[Expr]] = {}
         self._assign_opaque = False
+        self._recorded: set[str] = set()    # local names known to be bound by the caller (no value to follow)
         self._alias: dict[str, list[str]] = {}
         self.exit_hard = False          # an early exit under an auth-like condition was seen: all later calls are hard
         self._memo: dict = {}           # (_obj_key(expr), strict) -> (expr, verdict) of a single condition
@@ -1120,9 +1286,27 @@ class _Run:
         """Why a default value of a method / block is not inert (None when every default is a literal or a pure
         read). A default runs before the body, so a method with such a default is not provably side-effect free."""
         for name, e in getattr(owner, "defaults", {}).items():
-            if not self._pure(e):
+            if not (self._pure(e) or self._clock_default(e)):
                 return f"default value for parameter {name} (line {e.line}) that is not a literal or a pure read"
         return None
+
+    def _clock_default(self, e: Expr) -> bool:
+        """`Time.now`, `Time.current`, `Time.zone.now`, `Date.today`, `Date.current`, `DateTime.now`: reading the clock
+        has no effect. Only the bare call (no arguments, no block), and only when the project does not reopen the
+        class (a redefined `Time.now` could do anything)."""
+        if e.kind != "call" or e.args or e.kwargs or e.block is not None or e.block_pass is not None:
+            return False
+        r = e.receiver
+        if r is not None and r.kind == "call" and r.name == "zone" and not r.args and r.block is None and e.name == "now":
+            r = r.receiver
+            ok = r is not None and r.kind == "const" and str(r.value).lstrip(":") == "Time"
+        elif r is not None and r.kind == "const":
+            ok = (str(r.value).lstrip(":"), e.name) in _CLOCKS
+        else:
+            ok = False
+        if not ok:
+            return False
+        return str(r.value).lstrip(":") not in self.project.classes
 
     def _lookup_arg_pure(self, e: Expr) -> bool:
         return all(self._pure(a) for a in e.args + list(e.kwargs.values()))
@@ -1348,20 +1532,32 @@ class _Run:
         self._build(edges)
         return any(k in self._hard for k in edges)
 
-    def _scan(self, x: Expr, strict: bool) -> tuple[bool, list]:
-        """(directly hard, nodes the expression reads) for one expression."""
+    def _scan(self, x: Expr, strict: bool, rec: frozenset | set | None = None) -> tuple[bool, list]:
+        """(directly hard, nodes the expression reads) for one expression. `rec` is the set of local names the
+        scope of `x` binds without a value to follow (the parameters of a method it belongs to); None means the
+        scope of this run. A local that is read but was never recorded anywhere (not assigned, not a parameter, not
+        bound by a form the engine records) is hard, whatever the mode: the safe answer does not depend on a list
+        of the forms that bind names."""
         _Run.evals += 1
         if auth_like(expr_text(x)):
             return True, []
         edges: list = []
         for t in _reads(x):
+            if t.kind == "other" and t.value == _UNRECORDED.value:
+                return True, []             # a binding whose value could not be tied to anything
             if t.kind in _VAR_KINDS or t.kind == "const":
                 name = str(t.value)
                 if self._assign_opaque:
                     return True, []         # some write was not understood: every variable is unknown
                 if name in self._assigned:
                     edges.append(("v", name, strict))
-                elif strict and (t.kind in ("ivar", "cvar", "gvar") or (t.kind == "lvar" and name in self._params)):
+                elif t.kind == "lvar" and name in self._params:
+                    if strict:
+                        return True, []     # a parameter nothing in the method assigns (lenient: its caller's value)
+                elif t.kind == "lvar":
+                    if name not in self._recorded and name not in (rec if rec is not None else ()):
+                        return True, []     # bound somewhere, recorded nowhere
+                elif strict and t.kind in ("ivar", "cvar", "gvar"):
                     return True, []
                 elif t.kind == "const":
                     # not assigned here: every assignment of that name in the project (see _const_assignments)
@@ -1394,23 +1590,30 @@ class _Run:
                 return True, []
             roots = list(consts.get(name, ())) + list(consts.get("*", ()))
             aliases = []
+            scope = _bound_names(roots)
         elif kind == "v":
             if self._assign_opaque:
                 return True, []
             roots = list(self._assigned.get(name, ()))
             aliases = [("v", b, strict) for b in self._alias.get(name, ())]
+            scope = None
         else:
             aliases = []
             roots = []
+            scope = set()
             for m in self._callee_defs(name):
                 stmts = default_stmts(m) + m.body
                 if m.partial or auth_like(stmts_text(stmts)):
                     return True, []
+                got, opaque, _ = _assignments(stmts)
+                if opaque:
+                    return True, []         # a write in that method was not understood: its variables are unknown
+                scope |= set(got) | {p.lstrip("*&").rstrip(":") for p in m.params if p}
                 for st in walk_stmts(stmts):
                     roots.extend(r for r in (st.target, st.expr, st.cond) if r is not None)
         edges: list = []
         for x in roots:
-            direct, es = self._scan(x, strict)
+            direct, es = self._scan(x, strict, scope)
             if direct:
                 return True, []
             edges.extend(es)
@@ -1440,11 +1643,13 @@ class _Run:
             self._hard.add(k)
             queue.extend(r for r in self._g_rev.get(k, ()) if r not in self._hard)
 
-    def _body_hard(self, stmts: list[Stmt]) -> bool:
+    def _body_hard(self, stmts: list[Stmt], bound=()) -> bool:
         """The statements read leniently from outside, strictly inside: an ivar they read that they never assign
-        is hard (option lambdas and predicates, which have no caller-side assignments to look at)."""
+        is hard (option lambdas and predicates, which have no caller-side assignments to look at). `bound` are the
+        parameters their caller supplies (the controller handed to an option lambda): recorded, with no value."""
         sub = _Run(self.project, self.cls, 0, self.file)
         sub._assigned, sub._assign_opaque, sub._alias = _assignments(stmts)
+        sub._recorded = set(bound)
         roots = [r for st in walk_stmts(stmts) for r in (st.target, st.expr, st.cond) if r is not None]
         return sub._cond_hard(roots, strict=True)
 
@@ -1691,17 +1896,24 @@ def exprs_hard(project: RubyProject, cls: str | None, exprs, names=()) -> bool:
     method body, so an ivar they read without assigning it is hard."""
     run = _Run(project, cls, 0, "<args>")
     exprs = list(exprs)
+    # the locals the arguments' own blocks and lambdas bind: their parameters come from the framework (the
+    # controller), their assignments are followed
+    blocks = [t.block for x in exprs for t in _reads(x) if t.block is not None]
+    run._assigned, run._assign_opaque, run._alias = _assignments([st for b in blocks for st in default_stmts(b) + b.body])
+    run._recorded = {p for b in blocks for p in _plain_params(b)}
     if run._cond_hard(exprs, strict=False):
         return True
     for x in exprs:
         for t in _reads(x):
             lam = t.kind == "lambda" or (t.kind == "call" and t.name in ("lambda", "proc") and t.receiver is None)
-            if lam and t.block is not None and run._body_hard(default_stmts(t.block) + t.block.body):
+            if lam and t.block is not None and run._body_hard(default_stmts(t.block) + t.block.body,
+                                                              _plain_params(t.block)):
                 return True
     for n in names:
         for m in run._callee_defs(n):
             stmts = default_stmts(m) + m.body
-            if m.partial or auth_like(stmts_text(stmts)) or run._body_hard(stmts):
+            if m.partial or auth_like(stmts_text(stmts)) or run._body_hard(stmts, [p.lstrip("*&").rstrip(":")
+                                                                                   for p in m.params if p]):
                 return True
     return False
 

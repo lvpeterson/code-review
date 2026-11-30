@@ -1545,3 +1545,258 @@ def test_r4_a_path_helper_with_an_impure_default_is_not_pure(tmp_path):
     run = _run_for(tmp_path, "class A\n  def go_path(x = (session[:u] = 1))\n    '/x'\n  end\n  def ok_path(x = 1)\n    '/y'\n  end\nend\n")
     assert run._helper_pure("go_path") is False
     assert run._helper_pure("ok_path") is True
+
+
+# =====================================================================================================
+# Fix round 5 (D2): names Ruby binds without an assignment statement. Frontend: they are locals, so a later read
+# is an `lvar`. Engine: an lvar a condition reads is hard unless the engine recorded where its value comes from.
+# =====================================================================================================
+D2_RECORDED = [
+    "/(?<who>.+)/ =~ other_ok?.to_s\nbounce unless who",
+    "case other_ok?\nin {name:}\nend\nbounce unless name",
+    "case other_ok?\nin {name: n}\nend\nbounce unless n",
+    "case other_ok?\nin [a, *b]\nend\nbounce unless a",
+    "case other_ok?\nin [a, *b]\nend\nbounce unless b",
+    "case other_ok?\nin x\nend\nbounce unless x",
+    "other_ok? => x\nbounce unless x",
+    "other_ok? => {name:}\nbounce unless name",
+    "other_ok? in {name:}\nbounce unless name",
+    "case other_ok?\nin Integer => n\nend\nbounce unless n",
+    "case other_ok?\nin {name: String => nm}\nend\nbounce unless nm",
+    "case other_ok?\nin {name: String => nm} if nm\nend\nbounce unless nm",
+    "case other_ok?\nin [*, 5, *post]\nend\nbounce unless post",
+    "case other_ok?\nin {a: 1, **rest}\nend\nbounce unless rest",
+    "begin\n  other_ok?\nrescue => e\nend\nbounce unless e",
+    "begin\n  other_ok?\nrescue ArgumentError => e\nend\nbounce unless e",
+    "->(a) { bounce unless a }.call(other_ok?)",
+    "l = ->(a) { bounce unless a }\nl.call(other_ok?)",
+    "l = ->(a) { bounce unless a }\nl.(other_ok?)",
+    "l = ->(a) { bounce unless a }\nl[other_ok?]",
+    "pr = proc { |a| bounce unless a }\npr.call(other_ok?)",
+    "lm = lambda { |a| bounce unless a }\nlm.call(other_ok?)",
+    "pn = Proc.new { |a| bounce unless a }\npn.call(other_ok?)",
+    "->((a, b)) { bounce unless a }.call([other_ok?, 1])",
+    "l = ->((a, b)) { bounce unless b }\nl.call([1, other_ok?])",
+    "->(a, b: 1) { bounce unless b }.call(1, b: other_ok?)",
+]
+
+
+@pytest.mark.parametrize("body", D2_RECORDED)
+def test_r5_a_name_bound_by_ruby_follows_its_value(tmp_path, body):
+    assert cb_state(tmp_path, body, extra=_pred("session[:a]")).state == UNKNOWN, body
+
+
+@pytest.mark.parametrize("body", D2_RECORDED)
+def test_r5_the_same_forms_stay_soft_when_the_value_is_harmless(tmp_path, body):
+    assert cb_state(tmp_path, body, extra=_pred("params[:page]")).state == UNPROTECTED, body
+
+
+D2_UNTIED = [
+    "l = ->(a) { bounce unless a }\n[1].each(&l)",
+    "l = ->(a) { bounce unless a }\nl.curry.call(1)",
+    "l = ->(a) { bounce unless a }\nfoo(l)",
+    "->(a) { bounce unless a }",
+    "pr = proc { |a| bounce unless a }\nother_call(&pr)",
+]
+
+
+@pytest.mark.parametrize("body", D2_UNTIED)
+def test_r5_a_lambda_that_is_passed_around_has_unknown_parameters(tmp_path, body):
+    """The arguments of its calls cannot be tied to it, so reading a parameter is hard even with a harmless predicate."""
+    assert cb_state(tmp_path, body, extra=_pred("params[:page]")).state == UNKNOWN, body
+
+
+def test_r5_a_pinned_value_binds_nothing(tmp_path):
+    body = "case other_ok?\nin {name: ^limit}\nend\nbounce unless limit"
+    # `limit` is a method here, not a local: it is followed as one
+    soft = _pred("params[:page]") + "  def limit\n    params[:page]\n  end\n"
+    hard = _pred("params[:page]") + "  def limit\n    session[:a]\n  end\n"
+    assert cb_state(tmp_path, body, extra=soft).state == UNPROTECTED
+    assert cb_state(tmp_path, body, extra=hard, sub="h").state == UNKNOWN
+
+
+def test_r5_a_regex_on_the_right_binds_nothing(tmp_path):
+    body = "other_ok?.to_s =~ /(?<who>.+)/\nbounce unless who"
+    assert cb_state(tmp_path, body, extra=_pred("params[:page]") + "  def who\n    params[:page]\n  end\n").state == UNPROTECTED
+    assert cb_state(tmp_path, body, extra=_pred("params[:page]") + "  def who\n    session[:a]\n  end\n", sub="h").state == UNKNOWN
+
+
+def test_r5_option_lambda_parameters_are_the_frameworks(tmp_path):
+    """A plain parameter of an option lambda is recorded as supplied by the framework: harmless stays soft."""
+    for opt in ("if: ->(c) { c.params[:a] }", "if: lambda { |c| c.params[:a] }", "unless: proc { |c| params[:a] }"):
+        assert macro_state(tmp_path, f"  before_action :set_locale, {opt}\n").state == UNPROTECTED, opt
+
+
+def _project_for(tmp_path):
+    from languages.ruby.engine.project import get_project
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "a.rb").write_text("class A\nend\n", encoding="utf-8")
+    reset_cache()
+    return get_project(tmp_path)
+
+
+def test_r5_unrecorded_local_is_hard_in_strict_and_in_lenient_mode(tmp_path):
+    """Made-up IR: a name that something binds but nothing records. Whatever form binds it, reading it is hard."""
+    from languages.ruby.engine.ir import Expr, Stmt
+    p = _project_for(tmp_path)
+    ghost = Expr("lvar", 2, value="ghost")
+
+    def bounce(*args):
+        return Expr("call", 3, name="bounce", args=list(args))
+
+    def soft(stmts):
+        v, rs = deny.classify_block(p, None, stmts)
+        return v == deny.UNKNOWN and bool(getattr(rs, "soft", False))
+
+    # strict: an enclosing condition reads the name
+    assert not soft([Stmt("if", 2, cond=ghost, then=[Stmt("expr", 3, expr=bounce())])])
+    # lenient: the unresolved call's own argument reads the name
+    assert not soft([Stmt("expr", 3, expr=bounce(ghost))])
+    # control: the same shapes with the name recorded (assigned from a harmless value) stay soft
+    rec = Stmt("assign", 1, target=Expr("lvar", 1, value="ghost"), expr=Expr("int", 1, value=1))
+    assert soft([rec, Stmt("if", 2, cond=ghost, then=[Stmt("expr", 3, expr=bounce())])])
+    assert soft([rec, Stmt("expr", 3, expr=bounce(ghost))])
+
+
+def test_r5_a_pattern_form_the_frontend_never_saw_still_records_its_names(tmp_path):
+    """A made-up pattern node wrapping a binder: every lvar in a pattern (outside a pin or a guard) is recorded."""
+    from languages.ruby.engine.ir import Expr, Stmt
+    pat = Expr("other", 1, value="future_pattern", args=[Expr("lvar", 1, value="n")])
+    pin = Expr("other", 1, value="variable_reference_pattern", args=[Expr("lvar", 1, value="pinned")])
+    guard = Expr("other", 1, value="if_guard", args=[Expr("lvar", 1, value="g")])
+    clause = Stmt("if", 1, cond=Expr("array", 1, value="in", args=[pat, pin, guard]))
+    case = Stmt("case", 1, expr=Expr("call", 1, name="subject"), then=[clause])
+    got, opaque, _ = deny._assignments([case])
+    assert not opaque and set(got) == {"n"} and got["n"][0].name == "subject"
+
+
+# =====================================================================================================
+# Fix round 5 (D3): clock defaults, constants and writes that cannot assign one, the opaque check in `_scan`
+# =====================================================================================================
+CLOCKS = ["Time.now", "Time.current", "Time.zone.now", "Date.today", "Date.current", "DateTime.now", "::Time.now"]
+
+
+@pytest.mark.parametrize("clock", CLOCKS)
+def test_r5_a_clock_default_does_not_hide_an_inline_guard(tmp_path, clock):
+    ctrl = IDX + f"  def edit(t = {clock})\n    authenticate_user!\n  end\n"
+    assert resolve(tmp_path, action="edit", app="", ctrl=ctrl).state == PROTECTED
+
+
+@pytest.mark.parametrize("clock", CLOCKS)
+def test_r5_a_clock_default_on_an_unguarded_action_is_unprotected_not_unknown(tmp_path, clock):
+    ctrl = IDX + f"  def edit(t = {clock})\n    @x = 1\n  end\n"
+    assert resolve(tmp_path, action="edit", app="", ctrl=ctrl).state == UNPROTECTED
+
+
+@pytest.mark.parametrize("default", ["Time.now(1)", "Time.now { 1 }", "Time.at(0)", "Time.zone.now.utc", "Time.zone.local(1)",
+                                     "Date.parse('x')", "[1, 2].map(&:to_s)", "Time.now.to_s", "Date.today.foo",
+                                     "Time.zone.now(1)", "Time.now(in: 'x')"])
+def test_r5_other_calls_as_a_default_stay_as_they_were(tmp_path, default):
+    ctrl = IDX + f"  def edit(t = {default})\n    authenticate_user!\n  end\n"
+    assert resolve(tmp_path, action="edit", app="", ctrl=ctrl).state == UNKNOWN
+
+
+@pytest.mark.parametrize("cls", ["Time", "Date", "DateTime"])
+def test_r5_a_project_that_reopens_the_clock_class_is_not_trusted(tmp_path, cls):
+    clock = {"Time": "Time.now", "Date": "Date.today", "DateTime": "DateTime.now"}[cls]
+    reopened = f"class {cls}\n  def self.now\n    session[:user_id] = 1\n  end\nend\n"
+    ctrl = IDX + f"  def edit(t = {clock})\n    authenticate_user!\n  end\n"
+    got = resolve(tmp_path, action="edit", app="", ctrl=ctrl, extra_files={"lib/ext.rb": reopened}).state
+    assert got == UNKNOWN
+
+
+def test_r5_clock_defaults_in_sinatra_and_grape_route_blocks(tmp_path):
+    src = (BASE + "class App < Sinatra::Base\n  get '/a' do |t = Time.now|\n    halt 401 unless session[:uid]\n    'a'\n  end\n"
+           "  get '/b' do |t = Time.now(1)|\n    halt 401 unless session[:uid]\n    'b'\n  end\nend\n")
+    _, res = sin(tmp_path / "s", {"app.rb": src})
+    assert res["/a"].state == PROTECTED and res["/b"].state == UNKNOWN
+    gsrc = ("class API < Grape::API\n  get :a do |t = Date.today|\n    authenticate!\n    1\n  end\n"
+            "  get :b do |t = Date.parse('x')|\n    authenticate!\n    1\n  end\nend\n")
+    _, gres = grp(tmp_path / "g", {"Gemfile": "gem 'grape'\n", "app/api.rb": gsrc})
+    assert gres["/a"].state == PROTECTED and gres["/b"].state == UNKNOWN
+
+
+def test_r5_a_clock_default_on_an_identity_method_is_inert(tmp_path):
+    app = ("  before_action :must_be_in\n  def must_be_in\n    redirect_to('/login') unless current_user\n  end\n"
+           "  def current_user(t = Time.now)\n    @current_user ||= User.find_by(id: session[:user_id])\n  end\n")
+    assert resolve(tmp_path, app=app, ctrl=IDX).state == PROTECTED
+
+
+CONST_BODY = "bounce if params[:n].to_i > MAX"
+
+
+def _const_extra(more=""):
+    return f"  MAX = 5\n{more}"
+
+
+@pytest.mark.parametrize("write", ["self[:k] = 1", "h[:a] = 1", "foo.bar = 1", "@a = 1", "@@a = 1", "$a = 1",
+                                   "x, y = 1, 2", "a[0], b = 1, 2", "self.class.foo = 1", "foo().bar = 1",
+                                   "self[:k], z = 1, 2", "[1][0] = 2"])
+def test_r5_a_write_that_cannot_assign_a_constant_leaves_constants_soft(tmp_path, write):
+    extra = _const_extra(f"  def other_work\n    {write}\n  end\n")
+    assert cb_state(tmp_path, CONST_BODY, extra=extra).state == UNPROTECTED, write
+
+
+@pytest.mark.parametrize("write", ["OTHER = 1", "Foo::OTHER = 1", "OTHER ||= 1", "A, OTHER = 1, 2",
+                                   "(A, (B, OTHER)), C = [1, [2, 3]], 4", "const_set(:OTHER, 1)", "const_set(name, 1)",
+                                   "Object.const_set(:OTHER, 1)", "Object.send(:const_set, :OTHER, 1)"])
+def test_r5_a_constant_write_the_engine_understands_does_not_touch_other_constants(tmp_path, write):
+    extra = _const_extra(f"  def other_work\n    {write}\n  end\n")
+    assert cb_state(tmp_path, CONST_BODY, extra=extra).state == UNPROTECTED, write
+
+
+@pytest.mark.parametrize("write", ["eval('OTHER = 1')", "Object.class_eval('OTHER = 1')", "instance_eval(code)",
+                                   "Module.new.module_eval(code)", "self.class::OTHER = 1", "Foo.bar::OTHER = 1"])
+def test_r5_a_write_the_engine_cannot_read_keeps_every_constant_hard(tmp_path, write):
+    """A string evaluated as code, or a constant reached through an expression, could assign any constant."""
+    extra = _const_extra(f"  def other_work\n    {write}\n  end\n")
+    assert cb_state(tmp_path, CONST_BODY, extra=extra).state == UNKNOWN, write
+
+
+def test_r5_a_block_eval_is_not_a_string_eval(tmp_path):
+    extra = _const_extra("  def other_work\n    instance_eval { @a = 1 }\n  end\n")
+    assert cb_state(tmp_path, CONST_BODY, extra=extra).state == UNPROTECTED
+
+
+@pytest.mark.parametrize("call", ["Object.send(:const_set, :MAX, other_ok?)", "Object.public_send(:const_set, :MAX, other_ok?)",
+                                  "Object.__send__(:const_set, :MAX, other_ok?)", "const_set(:MAX, other_ok?)",
+                                  "const_set(name, other_ok?)", "Object.send(:const_set, name, other_ok?)"])
+def test_r5_const_set_is_followed_with_its_value(tmp_path, call):
+    hard = _const_extra(f"  def other_work\n    {call}\n  end\n") + _pred("session[:a]")
+    soft = _const_extra(f"  def other_work\n    {call}\n  end\n") + _pred("params[:page]")
+    assert cb_state(tmp_path, CONST_BODY, extra=hard).state == UNKNOWN, call
+    assert cb_state(tmp_path, CONST_BODY, extra=soft, sub="s").state == UNPROTECTED, call
+
+
+def test_r5_an_unknown_assignment_target_keeps_every_constant_hard(tmp_path):
+    """Made-up IR: a write through a target kind nobody knows could be anything, a constant included."""
+    from languages.ruby.engine.ir import Expr, Stmt
+    p = _project_for(tmp_path)
+    p.files["a.rb"].top.append(Stmt("assign", 9, target=Expr("brand_new_target", 9), expr=Expr("int", 9, value=1)))
+    p.files["a.rb"].top.append(Stmt("assign", 10, target=Expr("const", 10, value="MAX"), expr=Expr("int", 10, value=5)))
+    p.cache.pop("deny_consts", None)
+    assert deny._const_assignments(p)[1] is True
+    p2 = _project_for(tmp_path / "b")
+    p2.files["a.rb"].top.append(Stmt("assign", 9, target=Expr("call", 9, name="[]", receiver=Expr("self", 9),
+                                                              args=[Expr("sym", 9, value="k")]), expr=Expr("int", 9, value=1)))
+    p2.cache.pop("deny_consts", None)
+    assert deny._const_assignments(p2)[1] is False
+
+
+def test_r5_the_opaque_check_in_scan_is_reachable_and_tested(tmp_path):
+    """A method with a write the engine does not understand, reading a name that is a plain call (a binding form the
+    frontend never registered as a local). Without the check in `_scan` the read would be followed as a method that
+    does not exist and the answer would be soft."""
+    from languages.ruby.engine.ir import Expr, Stmt
+    p = _project_for(tmp_path)
+    opaque_write = Stmt("assign", 1, target=Expr("brand_new_target", 1), expr=Expr("int", 1, value=1))
+    cond = Stmt("if", 2, cond=Expr("call", 2, name="ghost"), then=[Stmt("expr", 3, expr=Expr("call", 3, name="bounce"))])
+    v, rs = deny.classify_block(p, None, [opaque_write, cond])
+    assert v == deny.UNKNOWN and not getattr(rs, "soft", False)
+    # the same method without the opaque write: `ghost` is an unknown method, nothing auth-like: soft
+    v2, rs2 = deny.classify_block(p, None, [cond])
+    assert v2 == deny.UNKNOWN and getattr(rs2, "soft", False)
+    # the same, read as the unresolved call's own argument (lenient)
+    arg = Stmt("expr", 3, expr=Expr("call", 3, name="bounce", args=[Expr("call", 3, name="ghost")]))
+    v3, rs3 = deny.classify_block(p, None, [opaque_write, arg])
+    assert v3 == deny.UNKNOWN and not getattr(rs3, "soft", False)

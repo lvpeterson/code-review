@@ -122,9 +122,20 @@ that is not one of those is always followed as a method, also when it is only st
 followed by `bounce unless y` follows `other_ok?`); a name that is both is followed both ways, and the harder answer
 wins. Assignment targets of any shape are handled (nested and splat multiple assignments give every name the whole
 right-hand side); a target the engine does not recognise makes the whole method opaque, and every variable read
-in it is then unknown. A constant read but not assigned in the method follows every assignment of that name in the
-project (matched by its last segment, so an ambiguous name follows every candidate); a constant the project never
-assigns is judged by its text only. Project predicates are followed (plain,
+in it is then unknown. Names that Ruby binds without an assignment statement are locals too, and take their value from
+where it comes from: a named capture (`/(?<who>.+)/ =~ text`, from `text`), the names of a pattern (`in {name:}`,
+`in {name: n}`, `in [a, *b]`, `in x`, `in Integer => n`, `=> x`, `value in pattern`, from the matched expression), the
+variable of `rescue => e` / `rescue Cls => e` (from the `begin` body) and the parameters of a lambda or proc literal
+(from the arguments of the `.call` / `.()` / `[]` / `yield` that runs it, direct or through the variable it was stored
+in). A lambda that is used any other way (passed on, returned, never called) has parameters the engine cannot tie to a
+value, and so does a binding form it has no rule for: a local that a condition reads and that was never recorded
+(not assigned, not a parameter, not bound by one of the forms above) is unknown in every mode, so the safe answer does
+not depend on a list of forms. A constant read but not assigned in the method follows every assignment of that name in
+the project (matched by its last segment, so an ambiguous name follows every candidate, and `const_set` also through
+`send(:const_set, ...)`); a constant the project never assigns is judged by its text only. A write the engine cannot
+read that could assign a constant (a target of an unknown kind, a constant reached through an expression, a string
+passed to `eval` / `instance_eval` / `class_eval` / `module_eval`) makes every constant unknown; a write that cannot
+assign a constant (`self[:k] = 1`, `h[:a] = 1`, `foo.bar = 1`) does not. Project predicates are followed (plain,
 `self.` / `self.class.` receivers, literal `send` / `public_send` / `try` / `method(:x)`, as an argument or receiver,
 and when named in an `if:` / `unless:` option as a symbol, string, array or lambda body); an option that names a
 method outside the project is judged by its text only. A read of an instance variable (or a method parameter) that
@@ -268,7 +279,9 @@ the first Ruby result. The engine records gaps for, among others:
   tested wherever the method body's text is, and a call, skip or authenticator that appears only in a default is seen
   by the callback walkers, so it can only move a route towards `unknown`, never to `protected` or `anonymous`. The
   taint rules of a later plan will use the same fields.
-  A default that is neither a literal nor a pure read (anything but `page = 1`, `q = params[:q]`, `opts = {}`) runs
+  A default that is neither a literal nor a pure read (anything but `page = 1`, `q = params[:q]`, `opts = {}`, or the
+  bare clock reads `Time.now`, `Time.current`, `Time.zone.now`, `Date.today`, `Date.current`, `DateTime.now`, with no
+  arguments or block and in a project that does not reopen that class) runs
   before the body: an action method or route block with one is `unknown` instead of `unprotected`, a guard behind it
   is not trusted, an identity method or path helper with one is not trusted, and a `use`, `draw` or
   `require 'sinatra'` found only in a default is recorded with a gap.

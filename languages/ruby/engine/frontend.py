@@ -2,6 +2,7 @@
 touches tree-sitter; see `ir.py` for the conventions the output follows."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import tree_sitter_ruby as tsrb
@@ -254,6 +255,7 @@ class _Lowerer:
                                     then=self.stmts(c.child_by_field_name("body"))))
             elif c.type == "in_clause":
                 pat = c.child_by_field_name("pattern")
+                self.bind_pattern(pat)
                 pats = [self.expr(pat)] if pat is not None else []
                 guard = c.child_by_field_name("guard")
                 if guard is not None:
@@ -371,6 +373,40 @@ class _Lowerer:
             return Expr("lvar", ln, value=name)
         return Expr("call", ln, name=name)
 
+    # -- names that Ruby binds without an assignment statement ------------
+    def pattern_names(self, n: Node | None) -> list[str]:
+        """Every name a pattern (`in` / `=>` / `in` test) binds: a bare identifier, `*rest` / `**rest`, `pat => name`
+        and a `key:` shorthand. A pinned reference (`^x`, `^(expr)`) reads and binds nothing. Anything else in
+        the subtree is looked through, so a pattern form that is not listed here still binds its identifiers."""
+        out: list[str] = []
+        stack = [n] if n is not None else []
+        while stack:
+            x = stack.pop()
+            if x.type in ("variable_reference_pattern", "expression_reference_pattern"):
+                continue
+            if x.type == "identifier":
+                out.append(self.text(x))
+                continue
+            if x.type == "keyword_pattern" and x.child_by_field_name("value") is None:
+                key = x.child_by_field_name("key")
+                if key is not None and key.type == "hash_key_symbol":
+                    out.append(self.text(key).rstrip(":"))
+                continue
+            stack.extend(x.named_children)
+        return out
+
+    def bind_pattern(self, n: Node | None) -> None:
+        for name in self.pattern_names(n):
+            self.locals[-1].add(name)
+
+    def bind_captures(self, regex: Node) -> None:
+        """`/(?<who>..)/ =~ text` assigns the local `who` (only for a literal regex on the left, without
+        interpolation)."""
+        if any(c.type == "interpolation" for c in regex.named_children):
+            return
+        for m in re.finditer(r"\(\?<([A-Za-z_]\w*)>", self.text(regex)):
+            self.locals[-1].add(m.group(1))
+
     def expr(self, n: Node | None) -> Expr:
         if n is None:
             return Expr("nil", 0)
@@ -450,6 +486,9 @@ class _Lowerer:
                         args=[self.expr(c) for c in self.kids(n) if c.id != obj.id])
         if t == "binary":
             op = n.child_by_field_name("operator")
+            left = n.child_by_field_name("left")
+            if op is not None and self.text(op) == "=~" and left is not None and left.type == "regex":
+                self.bind_captures(left)
             return Expr("call", ln, name=self.text(op) if op else "", receiver=self.expr(n.child_by_field_name("left")),
                         args=[self.expr(n.child_by_field_name("right"))])
         if t == "unary":
@@ -469,6 +508,13 @@ class _Lowerer:
                 return self.expr(k[0])
         if t == "splat_argument":
             return _other("splat", ln, [self.expr(c) for c in self.kids(n)])
+        if t in ("match_pattern", "test_pattern"):
+            self.bind_pattern(n.child_by_field_name("pattern"))
+        if t == "keyword_pattern" and n.child_by_field_name("value") is None:
+            key = n.child_by_field_name("key")
+            if key is not None and key.type == "hash_key_symbol":
+                name = self.text(key).rstrip(":")
+                return _other(t, ln, [Expr("sym", ln, value=name), Expr("lvar", ln, value=name)])
         if t == "ERROR":
             self.out.errors.append(ln)
         return _other(t, ln, [self.expr(c) for c in self.kids(n)])
