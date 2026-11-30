@@ -2586,3 +2586,59 @@ def test_a_library_call_does_not_hide_an_unlinked_app_like_name(tmp_path):
     src = ("from flask import Flask\nfrom db import connect\napp = Flask(__name__)\n"
            "def f(thing):\n    connect(thing.app)\n    thing.app.debug = True\n")
     assert flask(tmp_path, {"app.py": src})["app"].complete is False
+
+
+# -- fix round 5, item 8: an incomplete result is never silent -------------------------------------------
+
+def _incomplete_note(notes):
+    return [n for n in notes if "could not be confirmed" in n]
+
+
+def test_a_note_lists_every_incomplete_settings_view_flask_app_and_asgi_app(tmp_path):
+    p = proj(tmp_path, {
+        "proj/__init__.py": "", "proj/settings.py": "from extra import *\nDEBUG = False\n",
+        "proj/settings_dev.py": "from extra import *\n",
+        "flask_app.py": "from flask import Flask\napp = Flask(__name__)\napp.config.from_envvar('S')\n",
+        "done.py": "from flask import Flask\nok = Flask(__name__)\nok.config['A'] = 1\n",
+        "api.py": "from fastapi import FastAPI\napi = FastAPI(**opts)\n",
+        "tests/test_x.py": "from flask import Flask\nt = Flask(__name__)\nt.config.from_envvar('S')\n"})
+    notes = cm.config_notes(p)
+    assert len(notes) == 1
+    (n,) = _incomplete_note(notes)
+    assert "proj/settings.py:1" in n and "flask_app.py:2" in n and "api.py:2" in n
+    assert "done.py" not in n and "settings_dev" not in n and "test_x" not in n
+    assert "manual check" in n and "from_envvar at flask_app.py:3" in notes[0]
+
+
+def test_the_incomplete_note_lists_ten_and_counts_the_rest(tmp_path):
+    files = {f"a{i:02d}.py": "from flask import Flask\napp = Flask(__name__)\napp.config.from_envvar('S')\n" for i in range(13)}
+    (n,) = _incomplete_note(cm.config_notes(proj(tmp_path, files)))
+    assert n.count(".py:2") == 10 and "a09.py:2" in n and "a10.py:2" not in n and "3 more" in n
+
+
+def test_no_incomplete_note_when_everything_is_complete(tmp_path):
+    p = proj(tmp_path, {"app.py": "from flask import Flask\napp = Flask(__name__)\napp.config['A'] = 1\n",
+                        "settings.py": "DEBUG = False\n", "api.py": "from fastapi import FastAPI\napi = FastAPI()\n"})
+    assert cm.config_notes(p) == []
+
+
+def test_the_incomplete_note_reaches_the_owner_result_exactly_once(tmp_path):
+    import pytaint
+    files = {"requirements.txt": "flask\nfastapi\n",
+             "app.py": "from flask import Flask\napp = Flask(__name__)\napp.config.update(load_settings())\n",
+             "api.py": "from fastapi import FastAPI\napi = FastAPI(**opts)\n"}
+    results = pytaint.run_results(tmp_path, files, ["flask", "fastapi"])
+    hits = [(r.framework, n) for r in results for n in _incomplete_note(r.notes)]
+    assert len(hits) == 1 and hits[0][0] == "flask", hits
+    assert "app.py:2" in hits[0][1] and "api.py:2" in hits[0][1]
+    clean = pytaint.run_results(tmp_path / "ok", {"app.py": "from flask import Flask\napp = Flask(__name__)\n"}, ["flask"])
+    assert not [n for r in clean for n in _incomplete_note(r.notes)]
+
+
+def test_the_incomplete_note_for_a_django_project_reaches_the_django_result(tmp_path):
+    import pytaint
+    files = {"manage.py": "", "requirements.txt": "django\n", "proj/__init__.py": "",
+             "proj/settings.py": "from extra import *\nDEBUG = False\n"}
+    results = pytaint.run_results(tmp_path, files, ["django", "generic"])
+    hits = [(r.framework, n) for r in results for n in _incomplete_note(r.notes)]
+    assert len(hits) == 1 and hits[0][0] == "django" and "proj/settings.py:1" in hits[0][1], hits

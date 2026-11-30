@@ -4047,4 +4047,12 @@ def config_notes(project: PyProject) -> list:
         parts.append("Every Django settings module is named as a development module ("
                      + ", ".join(sorted(m.pf.rel.replace("\\", "/") for m in cands)[:5])
                      + "), so no production settings were read; settings checks are not run on them.")
+    incomplete = sorted({(v.file, 1) for v in django_settings(project) if not v.complete}
+                        | {(a.file, a.line) for a in flask_apps(project) + asgi_apps(project) if not a.complete})
+    if incomplete:
+        shown = ", ".join(f"{f}:{ln}" for f, ln in incomplete[:10])
+        more = f" and {len(incomplete) - 10} more" if len(incomplete) > 10 else ""
+        parts.append(f"Configuration could not be read completely for {len(incomplete)} Django settings module(s), "
+                     f"Flask app(s) or ASGI app(s): {shown}{more}. A setting that is missing for them could not be "
+                     "confirmed: it may be set where the engine could not read, so it needs a manual check.")
     return [" ".join(parts)] if parts else []

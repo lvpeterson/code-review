@@ -21,3 +21,13 @@ def run(tmp_path, files: dict, framework: str) -> list:
     analyzer.peer_frameworks = [analyzer.framework]  # "lambda" runs as aws_lambda
     results = _py.postprocess([analyzer.analyze()])
     return [f for r in results for f in r.findings]
+
+
+def run_results(tmp_path, files: dict, frameworks: list) -> list:
+    """Every named analyzer run on one tree (each knows the others, as in a scan), after postprocess."""
+    clear_project_cache()
+    make_tree(tmp_path, files)
+    analyzers = [_ANALYZERS[f](tmp_path) for f in frameworks]
+    for a in analyzers:
+        a.peer_frameworks = [x.framework for x in analyzers]
+    return _py.postprocess([a.analyze() for a in analyzers])
