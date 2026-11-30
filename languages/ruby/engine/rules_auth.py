@@ -8,7 +8,7 @@ import re
 
 from core.fsutil import read_text_safe
 from core.models import Finding, Route
-from languages.ruby.engine.auth import is_skip_callback_after
+from languages.ruby.engine.auth import ASSUMED_NOT_AUTH, is_skip_callback_after
 from languages.ruby.engine.findings import rb_finding
 from languages.ruby.engine.ir import Expr, Stmt
 from languages.ruby.engine.project import RubyProject
@@ -144,8 +144,15 @@ def auth_findings(project: RubyProject, routes: list[Route]) -> list[Finding]:
         if state == "unprotected":
             if not (by_design or _is_devise(r) or kind == "redirect" or admin_mount):
                 sev = "high" if verbs & _MUTATING else "medium"
+                desc = f"{_where(r)} has no authenticator applying to it."
+                assumed = [str(n)[len(ASSUMED_NOT_AUTH):].split(": ", 1)[0] for n in (a.get("notes") or [])
+                           if str(n).startswith(ASSUMED_NOT_AUTH)]
+                if assumed:
+                    desc += (f" This assumes {'; '.join(assumed[:3])}"
+                             f"{' and others' if len(assumed) > 3 else ''} (unresolved, nothing auth-like) do not "
+                             "enforce login; check the route by hand if one of them does.")
                 out.append(rb_finding("RB-AUTHN-001", sev, "Route without authentication",
-                                      f"{_where(r)} has no authenticator applying to it.", r.file, r.line, route=r))
+                                      desc, r.file, r.line, route=r))
         elif state == "unknown":
             out.append(rb_finding("RB-AUTHN-002", "medium", "Route authentication could not be determined",
                                   f"{_where(r)}: " + "; ".join(a.get("reasons") or ["unresolved"]),

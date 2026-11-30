@@ -169,3 +169,26 @@ LOG_LEVELS = {"debug", "info", "warn", "error", "fatal", "tagged"}
 # compared after hashing, so a client cannot supply one and `*_digest` is NOT accepted).
 SECRET_LOOKUP_KEYS = {"token", "api_token", "auth_token", "access_token", "authentication_token",
                       "api_key", "remember_token", "reset_password_token", "confirmation_token"}
+
+
+# -- Callback rule: what counts as "auth-like" text ----------------------------
+# An unresolved callback is only assumed not to authenticate when none of its text contains one of these
+# words (case-insensitive substring). The text is also tested with underscores removed, so `sign_in` and
+# `log_in` match `signin` and `login`.
+AUTH_LIKE_WORDS: tuple[str, ...] = (
+    "auth", "authorization", "authentication", "login", "logon", "signin", "session", "user", "current_user",
+    "policy", "permission", "role", "admin", "staff", "access", "acl", "token", "jwt", "oauth", "oidc",
+    "identity", "claim", "security", "guard", "require", "verify", "check_",
+)
+# Past-tense forms of listed words (signin, login). They are only matched against the text with underscores
+# removed, so `signed_in`, `logged_in` and `ensure_logged_in` count as auth-like. Kept apart on purpose so the
+# approved list above stays recognisable.
+AUTH_LIKE_PAST_FORMS: tuple[str, ...] = ("signedin", "loggedin")
+
+
+def auth_like(text: str) -> bool:
+    """True when `text` contains an auth-like word (see AUTH_LIKE_WORDS), with or without underscores."""
+    low = text.lower()
+    flat = low.replace("_", "")
+    return (any(w in low for w in AUTH_LIKE_WORDS)
+            or any(w in flat for w in AUTH_LIKE_WORDS + AUTH_LIKE_PAST_FORMS))

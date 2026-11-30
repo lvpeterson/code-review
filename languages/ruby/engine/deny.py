@@ -29,6 +29,7 @@ Reasons are strings "<file>:<line> <construct>".
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
 from core.fsutil import read_text_safe
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
@@ -52,6 +53,7 @@ from languages.ruby.engine.tables import (
     SESSION_USER_KEYS,
     SIGNED_IN_PRED_RE,
     USER_VALUE_RE,
+    auth_like,
 )
 
 DENIES, NEVER, UNKNOWN = "denies", "never", "unknown"
@@ -63,8 +65,16 @@ _WEAK_DENIES = {"redirect_to", "redirect", "raise", "fail"}
 _WEAK_CALL = "no identity test"
 
 
+class SoftReason(str):
+    """A reason an UNKNOWN verdict does not block the callback rule (an unresolved call with nothing auth-like
+    about it). Softness is typed and defaults to hard: formatting, joining, slicing or concatenating a
+    SoftReason yields a plain str, which blocks. Re-wrap explicitly wherever softness must survive."""
+    __slots__ = ()
+
+
 class Reasons(list):
     weak: int = 0
+    soft: bool = False      # UNKNOWN verdicts only: no deny anywhere and every unknown reason is a SoftReason
 
 
 def is_weak(rs) -> bool:
@@ -82,6 +92,11 @@ _AUTH_GEMS = "devise|clearance|sorcery|authlogic|rodauth|warden"
 _GEMFILE_RE = re.compile(r"""^\s*gem\s*\(?\s*['"](?:%s)['"]""" % _AUTH_GEMS)
 _LOCK_SPEC_RE = re.compile(r"^\s+(?:%s)\s+\(" % _AUTH_GEMS)
 _PASSWORD_LOOKUPS = {"authenticate", "authenticate_by"}
+
+
+# Receiver-less names that look like a redirect / halt / failure / render. Unresolved, they could be a deny
+# statement the engine does not recognise, so the callback rule never treats them as soft.
+_DENYISH_RE = re.compile(r"^(?:redirect|halt|error|throw|abort|deny|reject|forbid|fail|raise|render|head|respond|exit)")
 
 
 def _is_known_authenticator(name: str) -> bool:
@@ -246,6 +261,71 @@ def _etext(e: Expr | None) -> str:
 
 
 _VAR_KINDS = ("lvar", "ivar", "cvar", "gvar")
+
+
+def expr_text(e: Expr | None, with_block: bool = True) -> str:
+    """Every name, literal, keyword key and nested block statement under `e` as one string, for the
+    auth-like test of the callback rule. `with_block=False` leaves out the block of `e` itself (nested
+    blocks are always included)."""
+    out: list[str] = []
+
+    def ex(x: Expr | None, top: bool) -> None:
+        if x is None:
+            return
+        if x.name:
+            out.append(x.name)
+        if x.value is not None:
+            out.append(str(x.value))
+        out.extend(x.kwargs)
+        ex(x.receiver, False)
+        ex(x.block_pass, False)
+        for a in x.args + x.parts + list(x.kwargs.values()):
+            ex(a, False)
+        if x.block is not None and (with_block or not top):
+            out.extend(x.block.params)
+            out.append(stmts_text(x.block.body))
+
+    ex(e, True)
+    return " ".join(out)
+
+
+def stmts_text(stmts: list[Stmt]) -> str:
+    out: list[str] = []
+    for s in stmts:
+        out += [expr_text(s.target), expr_text(s.expr), expr_text(s.cond), s.op]
+        out += [stmts_text(s.then), stmts_text(s.orelse), stmts_text(s.ensure)]
+        for r in s.rescues:
+            out += [*r.classes, r.var or "", stmts_text(r.body)]
+    return " ".join(x for x in out if x)
+
+
+def _assignments(stmts: list[Stmt]) -> tuple[dict[str, list[Expr]], bool]:
+    """name -> every expression assigned to that local / ivar / cvar / gvar in `stmts` (blocks included), and
+    whether some assignment target could not be understood."""
+    out: dict[str, list[Expr]] = {}
+    opaque = False
+    for s in walk_stmts(stmts):
+        if s.kind not in ("assign", "opassign") or s.target is None:
+            continue
+        targets = s.target.args if s.target.kind == "array" else [s.target]
+        for t in targets:
+            if t.kind in _VAR_KINDS:
+                out.setdefault(str(t.value), [])
+                if s.expr is not None:
+                    out[str(t.value)].append(s.expr)
+            elif t.kind != "call":
+                opaque = True
+    return out, opaque
+
+
+def _reads(x: Expr | None):
+    """Every sub-expression of x, the statements of its blocks included."""
+    for t in expr_tree(x):
+        yield t
+        if t.block is not None:
+            for st in walk_stmts(t.block.body):
+                for r in (st.target, st.expr, st.cond):
+                    yield from expr_tree(r)
 
 
 def _custom_strategy_in(bodies: list[Stmt]) -> str:
@@ -505,7 +585,7 @@ def _absent_branch(s: Stmt) -> str | None:
 
 class _Run:
     def __init__(self, project: RubyProject, cls: str | None, depth: int, file: str,
-                 helpers: dict[str, MethodIR] | None = None):
+                 helpers: dict[str, MethodIR] | None = None, params: list[str] | None = None):
         # `helpers` (Sinatra / Grape resolvers only): the helper definitions in scope. None keeps the
         # Rails behaviour, where a `def` inside a `helpers do` block makes the name tricky.
         self.hmode = helpers is not None
@@ -522,6 +602,10 @@ class _Run:
         self.dirty: list[str] = []      # identity-changing / unknown code seen so far
         self._client_key = ""           # why the last lookup was rejected (client-supplied key)
         self._rec = 0                   # nesting of helper / identity body analysis
+        self._params = {p.lstrip("*&").rstrip(":") for p in (params or [])}
+        self._assigned: dict[str, list[Expr]] = {}
+        self._assign_opaque = False
+        self.exit_hard = False          # an early exit under an auth-like condition was seen: all later calls are hard
 
     def at(self, line: int, what: str) -> str:
         return f"{self.file}:{line} {what}"
@@ -597,7 +681,12 @@ class _Run:
             return ("unknown", f"authorizer {name} (authorization, not authentication)", [])
         if self._non_denying(name):
             return ("ok", name, [])
-        return ("unknown", f"unresolved call {name}", [])
+        what = f"unresolved call {name}"
+        if _DENYISH_RE.match(name):
+            return ("unknown", what, [])        # may be a deny / halt / redirect the engine does not model: hard
+        # Callback rule: soft only when nothing in the call's whole subtree is auth-like (the enclosing
+        # conditions are checked by the scan, which knows them).
+        return ("unknown", what if auth_like(expr_text(e)) else SoftReason(what), [])
 
     def _tricky(self, name: str) -> bool:
         idx = _index(self.project)
@@ -663,7 +752,10 @@ class _Run:
         if vs == {NEVER}:
             return ("ok", name, [])
         reasons = [r for v, rs in results if v != NEVER for r in rs]
-        return ("unknown", f"call to {name} (project method is unknown or definitions disagree)", reasons)
+        what = f"call to {name} (project method is unknown or definitions disagree)"
+        soft = not auth_like(name) and all(v == NEVER or (v == UNKNOWN and getattr(rs, "soft", False))
+                                           for v, rs in results)
+        return ("unknown", SoftReason(what) if soft else what, reasons)
 
     # -- prefix allowlist: only provably inert statements may precede a guard ----
     def _pure(self, e: Expr | None) -> bool:
@@ -1042,20 +1134,106 @@ class _Run:
         return br
 
     # -- full scan: every deny / unknown construct anywhere ---------------------
-    def scan_stmts(self, stmts: list[Stmt]) -> None:
+    def _cond_hard(self, items) -> bool:
+        """True when a condition (Expr, or plain text) is auth-like: its own text, every value assigned to a
+        local / ivar it reads, and the bodies of the project methods it calls. A read of an ivar (or of a
+        method parameter) that nothing in the method assigns cannot be seen through: hard."""
+        work = list(items)
+        seen_vars: set[str] = set()
+        seen_meths: set[str] = set()
+        while work:
+            x = work.pop()
+            if x is None:
+                continue
+            if isinstance(x, str):
+                if auth_like(x):
+                    return True
+                continue
+            if auth_like(expr_text(x)):
+                return True
+            for t in _reads(x):
+                name = None
+                if t.kind in _VAR_KINDS:
+                    name = str(t.value)
+                elif t.kind == "call" and t.receiver is None and not t.args and t.name in self._assigned:
+                    name = t.name
+                if name is not None:
+                    if self._assign_opaque:
+                        return True
+                    if name in seen_vars:
+                        continue
+                    seen_vars.add(name)
+                    rhs = self._assigned.get(name)
+                    if rhs is None:
+                        if t.kind != "lvar" or name in self._params:
+                            return True
+                    else:
+                        work.extend(rhs)
+                elif t.kind == "call" and t.receiver is None and t.name not in seen_meths:
+                    seen_meths.add(t.name)
+                    for m in self._identity_defs(t.name):
+                        if m.partial or auth_like(stmts_text(m.body)):
+                            return True
+                        for st in walk_stmts(m.body):
+                            work.extend(r for r in (st.target, st.expr, st.cond) if r is not None)
+        return False
+
+    def _exit_conds(self, s: Stmt) -> tuple[bool, list]:
+        """(s may leave the method early, the conditions that lead to such an exit)."""
+        if s.kind in _EXIT_KINDS:
+            return True, [s.expr] if s.expr is not None else []
+        exits, conds = False, []
+        if _expr_exits(s.target) or _expr_exits(s.expr) or _expr_exits(s.cond):
+            exits = True
+            conds += [x for x in (s.target, s.expr, s.cond) if x is not None]
+        child = False
+        for part in [s.then, s.orelse, s.ensure] + [r.body for r in s.rescues]:
+            for st in part:
+                ex, c = self._exit_conds(st)
+                if ex:
+                    child = True
+                    conds += c
+        if child:
+            exits = True
+            conds += [x for x in (s.cond, s.expr, s.target) if x is not None]
+            conds += [" ".join([*r.classes, r.var or ""]) for r in s.rescues]
+        return exits, conds
+
+    def _stmts_exit_hard(self, stmts: list[Stmt]) -> bool:
+        for st in stmts:
+            ex, conds = self._exit_conds(st)
+            if ex and self._cond_hard(conds):
+                return True
+        return False
+
+    def scan_stmts(self, stmts: list[Stmt], enc: bool = False) -> None:
         for s in stmts:
-            self.scan_stmt(s)
+            self.scan_stmt(s, enc)
+            if not self.exit_hard:
+                ex, conds = self._exit_conds(s)
+                if ex and self._cond_hard(conds):
+                    self.exit_hard = True
 
-    def scan_stmt(self, s: Stmt) -> None:
+    def scan_stmt(self, s: Stmt, enc: bool = False) -> None:
         for e in (s.target, s.expr, s.cond):
-            self.scan_expr(e)
-        self.scan_stmts(s.then)
-        self.scan_stmts(s.orelse)
-        self.scan_stmts(s.ensure)
+            self.scan_expr(e, enc)
+        inner = enc
+        if not inner:
+            if s.kind == "if":
+                inner = self._cond_hard([s.cond])
+            elif s.kind == "case":
+                inner = self._cond_hard([s.expr] + [c.cond for c in s.then])
+            elif s.kind == "loop":
+                inner = self._cond_hard([s.cond, s.target]) or self._stmts_exit_hard(s.then)
+            elif s.kind == "begin" and s.rescues:
+                inner = self._cond_hard([" ".join([*r.classes, r.var or ""]) for r in s.rescues])
+        self.scan_stmts(s.then, inner)
+        self.scan_stmts(s.orelse, inner)
+        self.scan_stmts(s.ensure, inner)
         for r in s.rescues:
-            self.scan_stmts(r.body)
+            self.scan_stmts(r.body, inner)
 
-    def scan_expr(self, e: Expr | None) -> None:
+    def scan_expr(self, e: Expr | None, enc: bool = False) -> None:
         if e is None:
             return
         if e.kind == "call":
@@ -1063,16 +1241,30 @@ class _Run:
             if kind == "deny":
                 self.denies.append(self.at(e.line, f"conditional deny: {what}"))
             elif kind == "unknown":
-                self.unknowns.append(self.at(e.line, what))
+                soft = (isinstance(what, SoftReason) and not enc and not self.exit_hard
+                        and all(isinstance(x, SoftReason) for x in extra))
+                where = self.at(e.line, what)       # a formatted reason is plain: re-wrap where softness holds
+                self.unknowns.append(SoftReason(where) if soft else where)
                 self.unknowns.extend(extra)
         elif e.kind == "other" and e.value == "super":
             self.unknowns.append(self.at(e.line, "super call"))
-        self.scan_expr(e.receiver)
-        self.scan_expr(e.block_pass)
-        for x in e.args + e.parts + list(e.kwargs.values()):
-            self.scan_expr(x)
+        self.scan_expr(e.receiver, enc)
+        self.scan_expr(e.block_pass, enc)
+        if e.kind == "call" and e.name in _AND | _OR and e.receiver is not None:
+            arg_enc = enc or self._cond_hard([e.receiver])
+            for x in e.args + e.parts + list(e.kwargs.values()):
+                self.scan_expr(x, arg_enc)
+        elif e.kind == "other" and e.value == "conditional" and len(e.args) == 3:
+            self.scan_expr(e.args[0], enc)
+            branch_enc = enc or self._cond_hard([e.args[0]])
+            for x in e.args[1:] + e.parts + list(e.kwargs.values()):
+                self.scan_expr(x, branch_enc)
+        else:
+            for x in e.args + e.parts + list(e.kwargs.values()):
+                self.scan_expr(x, enc)
         if e.block is not None:
-            self.scan_stmts(e.block.body)
+            # the call that owns a block (receiver, name, arguments, and every call around it) encloses the body
+            self.scan_stmts(e.block.body, enc or self._cond_hard([replace(e, block=None)]))
 
     # -- path analysis ------------------------------------------------------
     def top_deny(self, e: Expr | None) -> bool:
@@ -1178,6 +1370,7 @@ class _Run:
         return {_THROUGH, _EXIT}  # unknown statement kind: stay conservative
 
     def verdict(self, stmts: list[Stmt]) -> tuple[str, list[str]]:
+        self._assigned, self._assign_opaque = _assignments(stmts)
         outcome = self.seq(stmts)
         self.scan_stmts(stmts)
         if outcome == {_DENY}:
@@ -1189,7 +1382,11 @@ class _Run:
             out.weak = len(self.weak)
             return DENIES, out
         if self.denies or self.unknowns:
-            return UNKNOWN, list(self.denies) + list(self.unknowns)
+            out = Reasons(list(self.denies) + list(self.unknowns))
+            out.weak = 1        # as a plain list was: never trusted as an authenticator
+            # soft only with no deny anywhere and every unknown reason typed SoftReason
+            out.soft = not self.denies and all(isinstance(u, SoftReason) for u in self.unknowns)
+            return UNKNOWN, out
         return NEVER, []
 
 
@@ -1223,7 +1420,7 @@ def classify_method(project: RubyProject, cls: str | None, method: MethodIR,
     ctx = _context_unknown(project, cls, f, method.line)
     if ctx is not None:
         return UNKNOWN, ctx
-    return _Run(project, cls, depth, f, helpers).verdict(method.body)
+    return _Run(project, cls, depth, f, helpers, method.params).verdict(method.body)
 
 
 def classify_block(project: RubyProject, cls: str | None, block: Block | list[Stmt],
@@ -1237,5 +1434,6 @@ def classify_block(project: RubyProject, cls: str | None, block: Block | list[St
     ctx = _context_unknown(project, cls, f, line)
     if ctx is not None:
         return UNKNOWN, ctx
-    return _Run(project, cls, depth, f, helpers).verdict(stmts)
+    return _Run(project, cls, depth, f, helpers,
+                block.params if isinstance(block, Block) else None).verdict(stmts)
 

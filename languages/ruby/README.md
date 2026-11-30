@@ -13,7 +13,8 @@ arrive in later plans.
 The overriding rule is **never a false safe**: anything the engine cannot
 evaluate becomes `unknown` / `REVIEW` plus an analysis gap, never `protected`
 or clean, and never silently dropped. A parse error, an unresolvable route
-target, a dynamic class or a callback it cannot classify all end up there.
+target, a dynamic class or a callback it cannot classify all end up there (the one narrow exception, for a
+callback with nothing auth-like about it, is the callback rule below, and it can only make a route `unprotected`).
 
 ## How it is built
 
@@ -91,8 +92,37 @@ Every route has `Route.meta["auth"] = {"state", "source", "reasons", "notes",
 |---|---|---|
 | `protected` | an authenticator applies unconditionally | a known or project-defined authenticator that provably denies (Rails callback chain in Rails' order including concerns, `skip_*` with `only:` / `except:`; Sinatra `before` filters, route helpers and known auth middleware above the app; Grape `before` blocks and helpers; Devise `authenticate` route blocks; lambda constraints that check the session). `Route.auth_decorators` is set to the source. |
 | `anonymous` | an explicit opt-out | the only authenticators are skipped for the action, or the route is a stock Devise controller (no project class). `Route.explicit_access = "PermitAll"`. |
-| `unprotected` | nothing auth-like applies and nothing unknown applies | every callback, filter, constraint and middleware in scope was evaluated and none authenticates. |
-| `unknown` | cannot be decided | a lambda / proc / block callback, a conditional callback (`if:` / `unless:`), a callback whose method is not in the repo (gem concern), a project method that only sometimes denies, a dynamic class (`method_missing`, `define_method`), a callback declared in a block, a partial (syntax-error) class or file, a missing or unresolvable controller, a project that redefines the authenticator via a non-literal `alias` / `define_method`, a mounted Rack app with no authenticating route context, an unresolved resolver exception. Always paired with an analysis gap. |
+| `unprotected` | nothing auth-like applies and nothing unknown applies | every callback, filter, constraint and middleware in scope was evaluated and none authenticates, or the only unknowns are unresolved callbacks with nothing auth-like about them (callback rule below). |
+| `unknown` | cannot be decided | a lambda / proc / block callback, a conditional callback (`if:` / `unless:`), a callback whose method is not in the repo (gem concern), a project method that only sometimes denies -- each of these only when something about it is auth-like or it could deny (see the callback rule) --, a dynamic class (`method_missing`, `define_method`), a callback declared in a block, a partial (syntax-error) class or file, a missing or unresolvable controller, a project that redefines the authenticator via a non-literal `alias` / `define_method`, a mounted Rack app with no authenticating route context, an unresolved resolver exception. Always paired with an analysis gap. |
+
+### Callback rule: unresolved callbacks with nothing auth-like
+
+When the engine cannot resolve a callback (`before_action` / `around_action`, a concern hook, a Sinatra `before` filter,
+a Grape `before` / `before_validation` / `after_validation` filter), that callback does not turn an otherwise
+`unprotected` route into `unknown` as long as nothing about it is auth-like: its name, the methods it calls, and any
+block or arguments. This covers a named callback with no project definition, a callback whose project method is unknown
+only because of such unresolved calls, a literal block or lambda that never denies, a callback with `if:` / `unless:` /
+a non-literal `only:` / `except:` whose own verdict is "does not authenticate", an included or prepended module that is
+not in the project, and a literal Sinatra / Grape filter block. The text is auth-like when it contains, case-insensitively,
+any of: `auth`, `authorization`, `authentication`, `login`, `logon`, `signin`, `session`, `user`, `current_user`,
+`policy`, `permission`, `role`, `admin`, `staff`, `access`, `acl`, `token`, `jwt`, `oauth`, `oidc`, `identity`,
+`claim`, `security`, `guard`, `require`, `verify`, `check_`. The text is also tested with underscores removed, so
+`sign_in` and `log_in` match, and `signedin` / `loggedin` are matched as well (`signed_in`, `logged_in`,
+`ensure_logged_in`). The same test covers every condition around the unresolved call (`if`, `unless`, `case`, loops,
+`rescue` classes, the left side of `&&` / `||`, ternaries, the call owning a block), an early `return` / `next` under such a
+condition, and the values behind a local or instance variable used as a condition.
+
+Everything else stays `unknown`: a callback that may deny (any deny statement, `halt`, `error!`, `throw`, in the callback
+or a project method it calls), dynamic dispatch, `super`, partial or dynamic classes, redefined names, an opaque
+superclass, an auth-like callback, known authenticators and authorizers, route constraints that read identity, and every
+case where an authenticator was found but is not trusted. The rule never produces `protected` or `anonymous` and never
+changes which authenticators are trusted. Each assumed callback is listed in the route's notes as
+"assumed not to authenticate (unresolved, nothing auth-like): ...", and RB-AUTHN-001 names up to three of them and says
+the route should be checked by hand if one of them enforces login.
+
+Limit: a callback that does enforce login but has no auth-like text (an unusual name such as `gatekeeper`, defined in a gem
+or in a concern outside the repository) is missed, so its route is reported `unprotected` -- a false alarm,
+never "protected".
 
 Known authenticators come from a table (`engine/tables.py`: Devise
 `authenticate_<scope>!`, `http_basic_authenticate_with`, `authenticate_or_request_with_http_*`,
@@ -169,7 +199,8 @@ the first Ruby result. The engine records gaps for, among others:
 - A `skip_after_action` nested in a block, conditional or `with_options` still makes the controller's auth `unknown` (conservative); top-level ones do not.
 - Callbacks given as `method(:name)` objects and a `private_constant` /
   `module_function` / `protected` sym are handled conservatively; a gem
-  concern that is not in the repository makes the route `unknown`.
+  concern that is not in the repository makes the route `unknown` when its name is auth-like, and is assumed not to
+  authenticate otherwise (callback rule).
 - Heredocs that are nested or paired out of order, and default values of
   optional parameters, are not tracked (matters for later taint rules).
 - Authorization is recorded as evidence, not proven: `authorize` is trusted
@@ -181,9 +212,10 @@ the first Ruby result. The engine records gaps for, among others:
 - On large real applications nearly all routes were `unknown` in acceptance testing: custom route constraint objects that inspect identity or cannot be resolved,
   `define_method` / `alias_method` of common names anywhere in the project, `send` with a computed name in a shared
   concern, and callbacks that call framework-provided methods the engine does not model all leave routes `unknown`, and one
-  unresolvable global callback makes every route that inherits it `unknown`. `protected` is only reported when it is fully
-  provable, and that path is backed by synthetic fixtures. This is deliberate: the engine never reports `protected` or
-  `unprotected` for a route it cannot verify. The console prints a per-state route count (`auth states: ...`); the
+  unresolvable global callback with something auth-like about it makes every route that inherits it `unknown`.
+  `protected` is only reported when it is fully provable, and that path is backed by synthetic fixtures. This is
+  deliberate: the engine never reports `protected` for a route it cannot verify, and reports `unprotected` for an
+  unresolved callback only under the callback rule above. The console prints a per-state route count (`auth states: ...`); the
   JSON, HTML and SARIF reports carry every analysis gap.
 - A Grape API class that is mounted only from outside any Grape class body (for example inside an engine initializer block)
   is treated as a root: its routes get no mount path and none of the filters of the API it is really mounted into, and are

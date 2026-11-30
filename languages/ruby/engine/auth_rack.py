@@ -35,10 +35,11 @@ import re
 from types import SimpleNamespace
 
 from core.fsutil import read_text_safe
-from languages.ruby.engine.auth import (ANONYMOUS, PROTECTED, UNKNOWN, UNPROTECTED, AuthInfo,  # noqa: F401
-                                        _route_context)
-from languages.ruby.engine.deny import (DENIES, NEVER, classify_block, credential_block_checks, expr_tree, is_weak,
-                                        stmt_exprs, walk_stmts)
+from languages.ruby.engine.auth import (ANONYMOUS, ASSUMED_NOT_AUTH, PROTECTED, UNKNOWN, UNPROTECTED,  # noqa: F401
+                                        AuthInfo, _route_context, split_soft)
+from languages.ruby.engine.deny import (DENIES, NEVER, SoftReason, classify_block, credential_block_checks, expr_tree,
+                                        is_weak, stmt_exprs, walk_stmts)
+from languages.ruby.engine.deny import UNKNOWN as V_UNKNOWN
 from languages.ruby.engine.frontend import parse_source
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
 from languages.ruby.engine.project import RubyProject
@@ -166,11 +167,14 @@ def _finish(project: RubyProject, route, auth_src: list[str], reasons_auth: list
             notes: list[str]) -> AuthInfo:
     if auth_src:
         return AuthInfo(PROTECTED, auth_src[0], reasons_auth[:3], notes + [f"unresolved: {u}" for u in unknowns], [], [])
-    if unknowns:
+    hard, soft = split_soft(unknowns)
+    if hard:
         info = AuthInfo(UNKNOWN, "none", list(unknowns), notes, [], [])
         project.gap(getattr(route, "file", ""), getattr(route, "line", 0), f"auth state unknown: {unknowns[0]}")
         return info
-    return AuthInfo(UNPROTECTED, "none", ["no authenticator applies to this route"], notes, [], [])
+    # Callback rule: only soft filters (unresolved, nothing auth-like) remain
+    return AuthInfo(UNPROTECTED, "none", ["no authenticator applies to this route"],
+                    notes + [ASSUMED_NOT_AUTH + r for r in soft], [], [])
 
 
 # -- Sinatra pattern matching ---------------------------------------------
@@ -388,7 +392,8 @@ def resolve_sinatra(project: RubyProject, app, route) -> AuthInfo:
             auth_src.append(desc)
             reasons_auth += rs
         elif v != NEVER:
-            unknowns.append(f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown"))
+            msg = f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown")
+            unknowns.append(SoftReason(msg) if v == V_UNKNOWN and getattr(rs, "soft", False) else msg)
 
     # the route block itself
     hit = _prefix_guard(project, cls, route.block.body, route.file, helpers)
@@ -586,7 +591,8 @@ def resolve_grape(project: RubyProject, route, mount_ctx: dict | None = None) ->
             auth_src.append(desc)
             reasons_auth += rs
         elif v != NEVER:
-            unknowns.append(f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown"))
+            msg = f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown")
+            unknowns.append(SoftReason(msg) if v == V_UNKNOWN and getattr(rs, "soft", False) else msg)
 
     _scan_scope(project, route, auth_src, unknowns)
 

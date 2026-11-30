@@ -1,0 +1,673 @@
+"""Callback rule: an unresolved callback with nothing auth-like about it no longer turns an otherwise
+unprotected route into "unknown". The rule only moves UNKNOWN to UNPROTECTED; every invariant below
+keeps the route unknown (or unchanged)."""
+import textwrap
+from pathlib import Path
+
+import pytest
+from test_rb_auth_rails import IDX, resolve
+from test_rb_auth_sinatra_grape import BASE, grp, sin
+
+from enumerator import enumerate_target
+from languages.ruby.engine import deny, tables
+from languages.ruby.engine.auth import ANONYMOUS, PROTECTED, UNKNOWN, UNPROTECTED
+from languages.ruby.engine.project import reset_cache
+
+ROOT = Path(__file__).resolve().parent.parent
+PREFIX = "assumed not to authenticate (unresolved, nothing auth-like): "
+
+# The approved list, written out independently of the implementation.
+WORDS = ["auth", "authorization", "authentication", "login", "logon", "signin", "session", "user",
+         "current_user", "policy", "permission", "role", "admin", "staff", "access", "acl", "token", "jwt",
+         "oauth", "oidc", "identity", "claim", "security", "guard", "require", "verify", "check_"]
+
+
+@pytest.fixture(autouse=True)
+def _reset():
+    reset_cache()
+    yield
+    reset_cache()
+
+
+def cb_state(tmp_path, body, macro="before_action :cb", extra="", sub="a", **kw):
+    """Rails: ApplicationController declares `macro` and defines `cb` with `body`."""
+    body = textwrap.indent(textwrap.dedent(body), "    ")
+    app = f"  {macro}\n  def cb\n{body}\n  end\n{extra}"
+    return resolve(tmp_path / sub, app=app, ctrl=IDX, **kw)
+
+
+def macro_state(tmp_path, app, **kw):
+    return resolve(tmp_path / "m", app=app, ctrl=IDX, **kw)
+
+
+# -- the word list --------------------------------------------------------------
+def test_word_list_is_exactly_the_approved_one():
+    assert list(tables.AUTH_LIKE_WORDS) == WORDS
+
+
+@pytest.mark.parametrize("text", ["sign_in", "signed_in", "log_in", "logged_in", "ensure_logged_in", "logged_in?",
+                                  "signed_in?", "SignIn", "LOGGED_IN", "xLoGgEdIn"])
+def test_sign_in_family_is_auth_like(text):
+    assert tables.auth_like(text)
+
+
+@pytest.mark.parametrize("text", ["set_locale", "log_request", "track_visit", "", "load_post", "bounce"])
+def test_plain_text_is_not_auth_like(text):
+    assert not tables.auth_like(text)
+
+
+@pytest.mark.parametrize("w", WORDS)
+def test_every_word_matches_case_insensitively(w):
+    assert tables.auth_like(f"xx{w.upper()}xx")
+
+
+def test_rule_fires_for_a_plain_unresolved_callback(tmp_path):
+    a = macro_state(tmp_path, "  before_action :set_locale")
+    assert a.state == UNPROTECTED
+    assert a.source == "none"
+    assert [n for n in a.notes if n.startswith(PREFIX)], a.notes
+    assert "set_locale" in "".join(n for n in a.notes if n.startswith(PREFIX))
+
+
+@pytest.mark.parametrize("w", WORDS)
+def test_word_in_callback_name_stays_unknown(tmp_path, w):
+    assert macro_state(tmp_path, f"  before_action :zz_{w}_zz").state == UNKNOWN
+
+
+@pytest.mark.parametrize("w", WORDS)
+def test_word_in_unresolved_call_name_stays_unknown(tmp_path, w):
+    assert cb_state(tmp_path, f"zz_{w}_zz").state == UNKNOWN
+
+
+@pytest.mark.parametrize("w", WORDS)
+def test_word_in_unresolved_call_string_argument_stays_unknown(tmp_path, w):
+    assert cb_state(tmp_path, f"bounce 'zz {w} zz'").state == UNKNOWN
+
+
+@pytest.mark.parametrize("w", WORDS)
+def test_word_in_method_name_on_the_way_stays_unknown(tmp_path, w):
+    a = cb_state(tmp_path, f"zz_{w}_zz_helper", extra=f"  def zz_{w}_zz_helper\n    bounce\n  end\n")
+    assert a.state == UNKNOWN
+
+
+@pytest.mark.parametrize("w", WORDS)
+def test_word_in_macro_argument_stays_unknown(tmp_path, w):
+    assert macro_state(tmp_path, f"  before_action :set_locale, only: [:index, :zz_{w}_zz]").state == UNKNOWN
+
+
+@pytest.mark.parametrize("text", ["ensure_logged_in", "logged_in?", "signed_in?", "sign_in", "log_in",
+                                  "ensure_signed_in", "ensure_logged_in!"])
+def test_sign_in_family_callback_names_stay_unknown(tmp_path, text):
+    assert macro_state(tmp_path, f"  before_action :{text}").state == UNKNOWN
+
+
+@pytest.mark.parametrize("text", ["ensure_logged_in", "sign_in", "log_in", "ensure_signed_in"])
+def test_sign_in_family_unresolved_calls_stay_unknown(tmp_path, text):
+    assert cb_state(tmp_path, text).state == UNKNOWN
+
+
+# -- what becomes soft ------------------------------------------------------------
+def test_project_method_unknown_only_through_soft_calls(tmp_path):
+    a = cb_state(tmp_path, "bounce")
+    assert a.state == UNPROTECTED
+    assert any(n.startswith(PREFIX) and "cb" in n for n in a.notes)
+
+
+def test_two_hop_chain_is_soft(tmp_path):
+    a = cb_state(tmp_path, "helper_one", extra="  def helper_one\n    helper_two\n  end\n  def helper_two\n    bounce\n  end\n")
+    assert a.state == UNPROTECTED
+
+
+def test_method_that_never_denies_is_unprotected_without_a_note(tmp_path):
+    a = cb_state(tmp_path, "@x = 1")
+    assert a.state == UNPROTECTED
+    assert not [n for n in a.notes if n.startswith(PREFIX)]
+
+
+def test_one_note_per_callback(tmp_path):
+    a = macro_state(tmp_path, "  before_action :set_locale\n  before_action :track_visit")
+    assert a.state == UNPROTECTED
+    notes = [n for n in a.notes if n.startswith(PREFIX)]
+    assert len(notes) == 2
+    assert "set_locale" in notes[0] and "track_visit" in notes[1]
+
+
+def test_block_callback_that_never_denies_is_soft(tmp_path):
+    assert macro_state(tmp_path, "  before_action { @x = params[:a] }").state == UNPROTECTED
+
+
+def test_block_callback_with_soft_unknown_is_soft(tmp_path):
+    a = macro_state(tmp_path, "  before_action { bounce }")
+    assert a.state == UNPROTECTED
+    assert [n for n in a.notes if n.startswith(PREFIX)]
+
+
+def test_lambda_callback_soft(tmp_path):
+    assert macro_state(tmp_path, "  before_action -> { bounce }").state == UNPROTECTED
+    assert macro_state(tmp_path, "  before_action lambda { bounce }").state == UNPROTECTED
+
+
+@pytest.mark.parametrize("blk", [
+    "{ head :forbidden }",
+    "{ head :forbidden unless params[:a] }",
+    "{ render status: 401 }",
+    "{ redirect_to '/x' }",
+    "{ head :forbidden if params[:a]; bounce }",
+    "{ bounce_user }",
+    "{ authorize! :x }",
+    "{ send(params[:m]) }",
+    "{ render status: params[:s] }",
+])
+def test_block_callback_denies_or_hard_stays_unknown(tmp_path, blk):
+    assert macro_state(tmp_path, f"  before_action {blk}").state == UNKNOWN
+
+
+@pytest.mark.parametrize("arg", ["method(:foo)", "Foo.new", "some_proc", "proc(&blk)", "Class.new"])
+def test_non_literal_callback_stays_unknown(tmp_path, arg):
+    assert macro_state(tmp_path, f"  before_action {arg}").state == UNKNOWN
+
+
+def test_lambda_callback_with_auth_like_text_stays_unknown(tmp_path):
+    assert macro_state(tmp_path, "  before_action -> { bounce_it(current_user) }").state == UNKNOWN
+
+
+@pytest.mark.parametrize("opts, state", [
+    ("if: :cond?", UNPROTECTED),
+    ("unless: :cond?", UNPROTECTED),
+    ("if: -> { params[:a] }", UNPROTECTED),
+    ("only: ONLY_LIST", UNPROTECTED),
+    ("except: EXCEPT_LIST", UNPROTECTED),
+    ("only: [:index], if: :cond?", UNPROTECTED),
+    ("if: :admin?", UNKNOWN),
+    ("unless: :logged_in?", UNKNOWN),
+    ("if: -> { current_user }", UNKNOWN),
+    ("only: AUTH_ACTIONS", UNKNOWN),
+    ("except: [:login]", UNKNOWN),
+])
+def test_conditional_callback(tmp_path, opts, state):
+    a = macro_state(tmp_path, f"  before_action :set_locale, {opts}")
+    assert a.state == state
+
+
+def test_conditional_callback_with_project_method_never(tmp_path):
+    a = cb_state(tmp_path, "@x = 1", macro="before_action :cb, if: :cond?")
+    assert a.state == UNPROTECTED
+
+
+def test_conditional_known_authenticator_stays_unknown(tmp_path):
+    assert macro_state(tmp_path, "  before_action :authenticate_user!, if: :cond?").state == UNKNOWN
+
+
+def test_conditional_callback_that_denies_stays_unknown(tmp_path):
+    a = cb_state(tmp_path, "head :forbidden", macro="before_action :cb, if: :cond?")
+    assert a.state == UNKNOWN
+
+
+def test_conditional_callback_whose_method_is_an_authenticator_stays_unknown(tmp_path):
+    a = cb_state(tmp_path, "head :unauthorized unless current_user", macro="before_action :cb, if: :cond?")
+    assert a.state == UNKNOWN
+
+
+# -- concern hooks ------------------------------------------------------------------
+def test_included_module_outside_project_is_soft(tmp_path):
+    a = macro_state(tmp_path, "  include Trackable")
+    assert a.state == UNPROTECTED
+    assert any(n.startswith(PREFIX) and "Trackable" in n for n in a.notes)
+
+
+def test_prepended_module_outside_project_is_soft(tmp_path):
+    assert macro_state(tmp_path, "  prepend Trackable").state == UNPROTECTED
+
+
+@pytest.mark.parametrize("mod", ["Authenticatable", "Concerns::LoginHelper", "AdminTools", "SessionStuff",
+                                 "RequireThing", "UserScoped", "TokenAuth", "Guarded", "LoggedIn", "SignedIn"])
+def test_auth_like_module_name_stays_unknown(tmp_path, mod):
+    assert macro_state(tmp_path, f"  include {mod}").state == UNKNOWN
+
+
+def test_opaque_superclass_stays_unknown(tmp_path):
+    files = {"app/controllers/posts_controller.rb": "class PostsController < OpaqueBase\n" + IDX + "end\n"}
+    a = resolve(tmp_path, app="  before_action :set_locale", ctrl=IDX, extra_files=files)
+    assert a.state == UNKNOWN
+
+
+def test_soft_module_still_hides_trusted_authenticators(tmp_path):
+    a = macro_state(tmp_path, "  include Trackable\n  before_action :authenticate_user!")
+    assert a.state == UNKNOWN
+
+
+def test_soft_module_does_not_allow_anonymous(tmp_path):
+    ctrl = "  skip_before_action :authenticate_user!, only: [:index]\n" + IDX
+    a = resolve(tmp_path, "index", app="  include Trackable\n  before_action :authenticate_user!", ctrl=ctrl)
+    assert a.state == UNKNOWN
+
+
+def test_soft_module_with_hard_unresolved_callback_is_unknown(tmp_path):
+    assert macro_state(tmp_path, "  include Trackable\n  before_action :zz_admin_zz").state == UNKNOWN
+
+
+# -- invariants ----------------------------------------------------------------------
+def test_soft_callback_never_changes_a_protected_route(tmp_path):
+    a = macro_state(tmp_path, "  before_action :set_locale\n  before_action :authenticate_user!")
+    assert a.state == PROTECTED
+    assert a.source.startswith("before_action authenticate_user!")
+    assert not [n for n in a.notes if n.startswith(PREFIX)]
+
+
+def test_soft_callback_never_changes_an_anonymous_route(tmp_path):
+    ctrl = "  skip_before_action :authenticate_user!, only: [:index]\n" + IDX
+    a = resolve(tmp_path, "index", app="  before_action :set_locale\n  before_action :authenticate_user!", ctrl=ctrl)
+    assert a.state == ANONYMOUS
+    assert not [n for n in a.notes if n.startswith(PREFIX)]
+
+
+@pytest.mark.parametrize("app", [
+    "  before_action :set_locale",
+    "  before_action :set_locale\n  before_action :zz_admin_zz",
+    "  include Trackable\n  before_action :set_locale",
+    "  before_action { bounce }",
+    "  before_action :set_locale, if: :cond?",
+])
+def test_soft_only_scenarios_are_never_protected_or_anonymous(tmp_path, app):
+    assert macro_state(tmp_path, app).state in (UNPROTECTED, UNKNOWN)
+
+
+def test_identity_taint_keeps_later_authenticator_untrusted(tmp_path):
+    a = macro_state(tmp_path, "  before_action :become_visitor\n  before_action :authenticate_user!")
+    assert a.state == UNKNOWN
+
+
+def test_identity_family_callback_alone_is_hard(tmp_path):
+    assert macro_state(tmp_path, "  before_action :become_visitor").state == UNKNOWN
+
+
+def test_weak_deny_callback_stays_unknown(tmp_path):
+    assert cb_state(tmp_path, "redirect_to root_path").state == UNKNOWN
+
+
+def test_conditional_authenticator_stays_unknown(tmp_path):
+    assert macro_state(tmp_path, "  before_action :authenticate_user!, unless: :cond?").state == UNKNOWN
+
+
+def test_known_authenticator_override_that_is_a_noop_is_not_trusted(tmp_path):
+    a = macro_state(tmp_path, "  before_action :authenticate_user!\n  def authenticate_user!\n    true\n  end")
+    assert a.state in (UNPROTECTED, UNKNOWN) and a.source == "none"
+
+
+def test_route_constraint_that_is_not_understood_stays_unknown(tmp_path):
+    a = macro_state(tmp_path, "  before_action :set_locale",
+                    routes="constraints(lambda { |r| r.foo_bar }) do\n  resources :posts\nend")
+    assert a.state == UNKNOWN
+
+
+def test_dynamic_class_stays_unknown(tmp_path):
+    a = macro_state(tmp_path, "  before_action :set_locale\n  def method_missing(n, *a)\n    super\n  end")
+    assert a.state == UNKNOWN
+
+
+@pytest.mark.parametrize("body", [
+    "head :forbidden if params[:a]",
+    "raise 'x' if params[:a]",
+    "bounce\nhead :unauthorized if params[:a]",
+    "helper_deny",
+    "helper_halt",
+    "send(params[:m])",
+    "public_send(params[:m], 1)",
+    "eval(params[:c])",
+    "super",
+    "bounce\nsuper",
+    "render status: params[:s]",
+    "head params[:s]",
+    "throw :x",
+    "authorize! :x",
+    "policy_scope(X)",
+    "authenticate_or_request_with_http_basic { true }",
+    "redirect_back fallback_location: root_path",
+    "reject_request",
+    "abort_it",
+    "aliased_name",
+    "halt",
+])
+def test_always_hard(tmp_path, body):
+    extra = ("  def helper_deny\n    raise 'x' if params[:a]\n  end\n"
+             "  def helper_halt\n    head :forbidden if params[:a]\n  end\n"
+             "  alias_method :aliased_name, :cb_other\n  def cb_other\n    bounce\n  end\n")
+    assert cb_state(tmp_path, body, extra=extra).state == UNKNOWN
+
+
+def test_partial_method_stays_unknown(tmp_path):
+    a = macro_state(tmp_path, "  before_action :cb\n  def cb\n    foo_bar(\n  end")
+    assert a.state == UNKNOWN
+
+
+def test_recursion_cap_stays_unknown(tmp_path):
+    chain = "".join(f"  def h{i}\n    h{i + 1}\n  end\n" for i in range(1, 8)) + "  def h8\n    bounce\n  end\n"
+    assert cb_state(tmp_path, "h1", extra=chain).state == UNKNOWN
+
+
+def test_recursion_within_cap_is_soft(tmp_path):
+    chain = "  def h1\n    h2\n  end\n  def h2\n    bounce\n  end\n"
+    assert cb_state(tmp_path, "h1", extra=chain).state == UNPROTECTED
+
+
+# -- enclosing conditions and early exits ----------------------------------------------
+HARD_BODIES = [
+    "bounce unless current_user",
+    "bounce if current_user.nil?",
+    "if current_user\n  nil\nelse\n  bounce\nend",
+    "if params[:a]\n  nil\nelsif current_user\n  nil\nelse\n  bounce\nend",
+    "case current_user\nwhen nil\n  bounce\nend",
+    "case params[:a]\nwhen current_user\n  bounce\nend",
+    "case params[:a]\nwhen 1\n  nil\nwhen current_user\n  nil\nelse\n  bounce\nend",
+    "while current_user\n  bounce\nend",
+    "until current_user\n  bounce\nend",
+    "begin\n  bounce\nrescue AuthError\n  nil\nend",
+    "begin\n  nil\nrescue AuthError\n  bounce\nend",
+    "current_user && bounce",
+    "current_user || bounce",
+    "current_user and bounce",
+    "current_user or bounce",
+    "current_user ? bounce : nil",
+    "current_user ? nil : bounce",
+    "current_user.try { bounce }",
+    "current_user.try { other { bounce } }",
+    "current_user.try { other { third { bounce } } }",
+    "return if current_user\nbounce",
+    "return unless current_user\nbounce",
+    "unless current_user\n  return\nend\nbounce",
+    "[1].each do |i|\n  next if current_user\n  bounce\nend",
+    "[1].each do |i|\n  break if current_user\n  bounce\nend",
+    "if params[:a]\n  return if current_user\nend\nbounce",
+    "if params[:a]\n  if params[:b]\n    return unless current_user\n  end\nend\nbounce",
+    "current_user or return\nbounce",
+    "ok = current_user\nbounce unless ok",
+    "@ok = current_user\nbounce unless @ok",
+    "bounce unless @ok",
+    "a = current_user\nb = a\nbounce unless b",
+    "ok ||= current_user\nbounce unless ok",
+    "ok = current_user\nreturn unless ok\nbounce",
+    "bounce unless ok?",
+    "bounce(current_user)",
+    "bounce(token: 1)",
+    "bounce 'admin'",
+    "bounce :role",
+    "bounce Current::Session",
+    "bounce(&:user)",
+    "bounce { admin }",
+    "bounce(current_thing.admin_x)",
+    "bounce(x: session[:a])",
+]
+
+SOFT_BODIES = [
+    "bounce",
+    "bounce unless params[:a]",
+    "x = params[:a]\nbounce unless x",
+    "return if params[:a]\nbounce",
+    "if params[:a]\n  bounce\nend",
+    "[1].each { |i| bounce(i) }",
+    "@x = params[:a]\nbounce unless @x",
+    "case params[:a]\nwhen 1\n  bounce\nend",
+    "params[:a] && bounce",
+    "params[:a] ? bounce : nil",
+    "if params[:a]\n  return if params[:b]\nend\nbounce",
+    "while params[:a]\n  bounce\nend",
+    "begin\n  bounce\nrescue StandardError\n  nil\nend",
+]
+
+
+@pytest.mark.parametrize("body", HARD_BODIES)
+def test_auth_like_context_keeps_route_unknown(tmp_path, body):
+    extra = "  def ok?\n    current_user\n  end\n"
+    assert cb_state(tmp_path, body, extra=extra).state == UNKNOWN, body
+
+
+@pytest.mark.parametrize("body", SOFT_BODIES)
+def test_non_auth_context_is_soft(tmp_path, body):
+    extra = "  def ok?\n    current_user\n  end\n"
+    assert cb_state(tmp_path, body, extra=extra).state == UNPROTECTED, body
+
+
+def test_the_documented_example_stays_unknown(tmp_path):
+    assert cb_state(tmp_path, "bounce unless current_user", macro="before_action :cb").state == UNKNOWN
+
+
+# -- typed softness -----------------------------------------------------------------------
+def test_soft_reason_is_a_str_subclass_and_formatting_makes_it_hard():
+    s = deny.SoftReason("x")
+    assert isinstance(s, str) and isinstance(s, deny.SoftReason)
+    for derived in (f"{s}", s + "", "".join([s]), "; ".join([s, s]), str(s), s.lower(), s[:1], "%s" % s,
+                    "{}".format(s)):
+        assert not isinstance(derived, deny.SoftReason), derived
+
+
+def test_reasons_default_is_hard():
+    r = deny.Reasons()
+    assert r.soft is False and r.weak == 0
+    assert deny.Reasons(["a"]).soft is False
+
+
+def test_verdict_marks_only_all_soft_unknowns_soft(tmp_path):
+    from languages.ruby.engine.project import get_project
+    p = tmp_path
+    (p / "app").mkdir()
+    (p / "app" / "a.rb").write_text(
+        "class A\n  def soft\n    bounce\n  end\n  def hard\n    bounce\n    authorize! :x\n  end\n"
+        "  def denies\n    bounce\n    head :forbidden if @x\n  end\n  def never\n    @x = 1\n  end\nend\n",
+        encoding="utf-8")
+    reset_cache()
+    proj = get_project(p)
+    got = {}
+    for n in ("soft", "hard", "denies", "never"):
+        v, rs = deny.classify_method(proj, "A", proj.find_method("A", n))
+        got[n] = (v, getattr(rs, "soft", False))
+    assert got["soft"] == (deny.UNKNOWN, True)
+    assert got["hard"] == (deny.UNKNOWN, False)
+    assert got["denies"] == (deny.UNKNOWN, False)
+    assert got["never"][0] == deny.NEVER
+    v, rs = deny.classify_method(proj, "A", proj.find_method("A", "soft"))
+    assert all(isinstance(x, deny.SoftReason) for x in rs)
+    v, rs = deny.classify_method(proj, "A", proj.find_method("A", "hard"))
+    assert not all(isinstance(x, deny.SoftReason) for x in rs)
+
+
+# -- Sinatra / Grape -------------------------------------------------------------------------
+def sinatra(tmp_path, before, extra=""):
+    src = BASE + "class App < Sinatra::Base\n" + extra + before + "  get '/a' do\n    'a'\n  end\nend\n"
+    return sin(tmp_path, {"app.rb": src})[1]["/a"]
+
+
+def test_sinatra_soft_filter(tmp_path):
+    a = sinatra(tmp_path, "  before do\n    log_request\n  end\n")
+    assert a.state == UNPROTECTED
+    assert [n for n in a.notes if n.startswith(PREFIX)]
+
+
+def test_sinatra_two_filters_two_notes(tmp_path):
+    a = sinatra(tmp_path, "  before do\n    log_request\n  end\n  before do\n    track_it\n  end\n")
+    assert a.state == UNPROTECTED
+    assert len([n for n in a.notes if n.startswith(PREFIX)]) == 2
+
+
+@pytest.mark.parametrize("body", [
+    "check_it",
+    "log_request(current_user)",
+    "log_request unless session[:a]",
+    "halt 401 if params[:a]",
+    "error 403 if params[:a]",
+    "halt params[:s]",
+    "halt",
+    "throw :x",
+    "send(params[:m])",
+    "log_request\n    redirect '/x'",
+    "super",
+    "authorize! :x",
+    "return if current_user\n    log_request",
+])
+def test_sinatra_hard_filters(tmp_path, body):
+    assert sinatra(tmp_path, f"  before do\n    {body}\n  end\n").state == UNKNOWN
+
+
+def test_sinatra_helper_chain_soft_and_conflict_hard(tmp_path):
+    ok = sinatra(tmp_path, "  before do\n    helper_a\n  end\n",
+                 extra="  helpers do\n    def helper_a\n      log_request\n    end\n  end\n")
+    assert ok.state == UNPROTECTED
+    reset_cache()
+    bad = sinatra(tmp_path / "b", "  before do\n    helper_a\n  end\n",
+                  extra="  helpers do\n    def helper_a\n      log_request\n    end\n  end\n  def helper_a\n    1\n  end\n")
+    assert bad.state == UNKNOWN
+
+
+def test_sinatra_auth_like_helper_name_hard(tmp_path):
+    a = sinatra(tmp_path, "  before do\n    helper_admin\n  end\n",
+                extra="  helpers do\n    def helper_admin\n      log_request\n    end\n  end\n")
+    assert a.state == UNKNOWN
+
+
+def test_sinatra_soft_filter_does_not_change_protected(tmp_path):
+    a = sinatra(tmp_path, "  before do\n    log_request\n  end\n  before do\n    halt 401 unless session[:uid]\n  end\n")
+    assert a.state == PROTECTED
+    assert not [n for n in a.notes if n.startswith(PREFIX)]
+
+
+def test_sinatra_unresolved_middleware_and_conditions_stay_unknown(tmp_path):
+    src = BASE + "class App < Sinatra::Base\n  use mw_var\n  before do\n    log_request\n  end\n  get '/a' do\n    'a'\n  end\nend\n"
+    assert sin(tmp_path, {"app.rb": src})[1]["/a"].state == UNKNOWN
+    reset_cache()
+    src = BASE + ("class App < Sinatra::Base\n  before do\n    log_request\n  end\n"
+                  "  get '/a', foo: 'x' do\n    'a'\n  end\nend\n")
+    assert sin(tmp_path / "c", {"app.rb": src})[1]["/a"].state == UNKNOWN
+
+
+def test_sinatra_weak_deny_filter_stays_unknown(tmp_path):
+    assert sinatra(tmp_path, "  before do\n    redirect '/x'\n  end\n").state == UNKNOWN
+
+
+def grape(tmp_path, before, helpers=""):
+    src = f"class API < Grape::API\n{helpers}{before}  get :ping do\n    1\n  end\nend\n"
+    return grp(tmp_path, {"app/api.rb": src})[1]
+
+
+def test_grape_soft_filters(tmp_path):
+    for kind in ("before", "before_validation", "after_validation"):
+        reset_cache()
+        r = grape(tmp_path / kind, f"  {kind} do\n    log_request\n  end\n")
+        (a,) = r.values()
+        assert a.state == UNPROTECTED, kind
+        assert [n for n in a.notes if n.startswith(PREFIX)]
+
+
+@pytest.mark.parametrize("body", [
+    "check_it",
+    "log_request(current_user)",
+    "error!('x', 401) if params[:a]",
+    "error!('x', 403) if params[:a]",
+    "error!('x', params[:s])",
+    "error!('x', 400)",
+    "throw :x",
+    "send(params[:m])",
+    "authorize! :x",
+    "log_request unless headers['X']; return if current_user",
+])
+def test_grape_hard_filters(tmp_path, body):
+    (a,) = grape(tmp_path, f"  before do\n    {body}\n  end\n").values()
+    assert a.state == UNKNOWN
+
+
+def test_grape_non_literal_filter_stays_unknown(tmp_path):
+    (a,) = grape(tmp_path, "  before(&blk)\n").values()
+    assert a.state == UNKNOWN
+    reset_cache()
+    (a,) = grape(tmp_path / "b", "  before(&:log_request)\n").values()
+    assert a.state == UNKNOWN
+
+
+def test_grape_soft_filter_does_not_change_protected(tmp_path):
+    (a,) = grape(tmp_path, "  before { log_request }\n  before { authenticate! }\n").values()
+    assert a.state == PROTECTED
+
+
+# -- reporting -----------------------------------------------------------------------------------
+def _scan(root):
+    reset_cache()
+    results = enumerate_target(root, force_language="ruby")
+    return [f for res in results for f in res.findings]
+
+
+def _write(root, files):
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+
+def _rails_app(root, callbacks):
+    _write(root, {
+        "Gemfile": "gem 'rails'\n",
+        "config/routes.rb": "Rails.application.routes.draw do\n  resources :posts, only: [:create]\nend\n",
+        "app/controllers/application_controller.rb":
+            "class ApplicationController < ActionController::Base\n  protect_from_forgery with: :exception\n"
+            + "".join(f"  before_action :{c}\n" for c in callbacks) + "end\n",
+        "app/controllers/posts_controller.rb":
+            "class PostsController < ApplicationController\n  def create\n    @p = 1\n  end\nend\n",
+    })
+
+
+def test_finding_names_up_to_three_callbacks_and_asks_for_a_manual_check(tmp_path):
+    _rails_app(tmp_path, ["set_locale", "track_visit", "log_hit", "count_it"])
+    fs = [f for f in _scan(tmp_path) if f.check_id == "RB-AUTHN-001"]
+    assert len(fs) == 1
+    d = fs[0].description
+    named = [c for c in ("set_locale", "track_visit", "log_hit", "count_it") if c in d]
+    assert len(named) == 3, d
+    assert "by hand" in d and "login" in d
+
+
+def test_finding_without_soft_callbacks_is_unchanged(tmp_path):
+    _rails_app(tmp_path, [])
+    (f,) = [f for f in _scan(tmp_path) if f.check_id == "RB-AUTHN-001"]
+    assert "by hand" not in f.description
+
+
+def test_auth_like_callback_gives_unknown_finding_not_authn_001(tmp_path):
+    _rails_app(tmp_path, ["set_locale", "ensure_logged_in"])
+    ids = {f.check_id for f in _scan(tmp_path)}
+    assert "RB-AUTHN-001" not in ids and "RB-AUTHN-002" in ids
+
+
+def test_readme_documents_the_rule():
+    text = (ROOT / "languages" / "ruby" / "README.md").read_text(encoding="utf-8")
+    for w in WORDS + ["signedin", "loggedin"]:
+        assert w in text, w
+    assert "false alarm" in text and "never \"protected\"" in text
+
+
+# -- more shapes -------------------------------------------------------------------------------------
+@pytest.mark.parametrize("macro", ["around_action", "prepend_before_action", "append_before_action", "before_filter",
+                                   "prepend_around_action"])
+def test_callback_macro_forms_are_soft(tmp_path, macro):
+    assert macro_state(tmp_path, f"  {macro} :set_locale").state == UNPROTECTED
+
+
+def test_project_concern_hook_with_soft_callback(tmp_path):
+    files = {"app/controllers/concerns/trackable.rb":
+             "module Trackable\n  extend ActiveSupport::Concern\n  included do\n    before_action :track_it\n  end\nend\n"}
+    a = macro_state(tmp_path, "  include Trackable", extra_files=files)
+    assert a.state == UNPROTECTED
+    assert any("track_it" in n for n in a.notes if n.startswith(PREFIX))
+
+
+def test_warden_without_devise_stays_unknown(tmp_path):
+    a = cb_state(tmp_path, "warden.authenticate!", gem=False)
+    assert a.state == UNKNOWN
+
+
+def test_sinatra_out_of_scope_helper_stays_unknown(tmp_path):
+    src = (BASE + "class Other < Sinatra::Base\n  helpers do\n    def helper_z\n      log_request\n    end\n  end\nend\n"
+           "class App < Sinatra::Base\n  before do\n    helper_z\n  end\n  get '/a' do\n    'a'\n  end\nend\n")
+    assert sin(tmp_path, {"app.rb": src})[1]["/a"].state == UNKNOWN
+
+
+def test_soft_notes_keep_their_typed_reasons_out_of_the_final_unknown_reasons(tmp_path):
+    a = macro_state(tmp_path, "  before_action :set_locale\n  before_action :zz_admin_zz")
+    assert a.state == UNKNOWN
+    assert not [n for n in a.notes if n.startswith(PREFIX)]

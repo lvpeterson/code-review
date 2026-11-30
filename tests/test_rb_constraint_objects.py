@@ -72,7 +72,13 @@ def test_class_not_in_project(tmp_path):
 
 
 def test_callbacks_unknown_stays_unknown(tmp_path):
-    assert run(tmp_path, klass(API), app="  before_action :mystery_gem_method").state == UNKNOWN
+    # an unresolved callback with something auth-like about it keeps the route unknown
+    assert run(tmp_path, klass(API), app="  before_action :mystery_gem_authenticate").state == UNKNOWN
+
+
+def test_unresolved_callback_with_nothing_auth_like_is_assumed_not_to_authenticate(tmp_path):
+    # callback rule: the identity-free constraint object and a soft callback leave the route unprotected
+    assert run(tmp_path, klass(API), app="  before_action :mystery_gem_method").state == UNPROTECTED
 
 
 def test_partial_class_unknown(tmp_path):

@@ -32,14 +32,24 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field, replace
 
-from languages.ruby.engine.deny import (DENIES, NEVER, classify_block, classify_method, expr_tree, is_weak, stmt_exprs,
-                                        tri, walk_stmts)
+from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, Reasons, SoftReason, classify_block,
+                                        classify_method, expr_text, expr_tree, is_weak, stmt_exprs, tri, walk_stmts)
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, DYNAMIC_DISPATCH, IDENTITY_IVARS, IDENTITY_SETTERS,
-                                          KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS, PURE_METHODS, SESSION_USER_KEYS, SIGNED_IN_PRED_RE, USER_VALUE_RE)
+                                          KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS, PURE_METHODS, SESSION_USER_KEYS, SIGNED_IN_PRED_RE, USER_VALUE_RE,
+                                          auth_like)
 
 PROTECTED, ANONYMOUS, UNPROTECTED, UNKNOWN = "protected", "anonymous", "unprotected", "unknown"
+
+# Callback rule: a SoftReason among the unknown reasons of a route does not block "unprotected" (see
+# `resolve_rails`); each one is reported with this prefix so the finding can name it.
+ASSUMED_NOT_AUTH = "assumed not to authenticate (unresolved, nothing auth-like): "
+
+
+def split_soft(reasons: list[str]) -> tuple[list[str], list[str]]:
+    """(hard reasons, soft reasons): a reason blocks unless it is typed SoftReason."""
+    return ([r for r in reasons if not isinstance(r, SoftReason)], [r for r in reasons if isinstance(r, SoftReason)])
 
 # Ancestors with no ClassInfo that are known not to declare or skip callbacks.
 _BENIGN_OPAQUE = {
@@ -93,6 +103,9 @@ class _Ev:
     file: str
     line: int
     odd_name: bool = False       # a non-literal argument that may be a callback NAME (not a lambda / proc)
+    argtext: str = ""            # every name / literal / option key of the macro's arguments (callback rule)
+    blocks: list = field(default_factory=list)   # literal block / lambda / proc callbacks
+    opaque: bool = False         # a non-name argument that is not a literal block or lambda
 
 
 @dataclass
@@ -103,6 +116,9 @@ class _Cb:
     uncertain: str               # non-empty: why this callback may or may not apply
     file: str
     line: int
+    argtext: str = ""
+    blocks: list = field(default_factory=list)
+    opaque: bool = False
 
 
 def _sym(e: Expr) -> str | None:
@@ -145,6 +161,10 @@ def is_skip_callback_after(e: Expr) -> bool:
             and (_sym(pos[1]) or "").lstrip(":") == "after")
 
 
+def stmts_text_of(b: Block) -> str:
+    return expr_text(Expr("call", b.line, block=b))
+
+
 def _parse_basic_macro(e: Expr, file: str) -> _Ev:
     """`http_basic_authenticate_with name:, password:[, only:, except:, if:, unless:]` is an add-before
     authenticator. Without both name: and password: (or with a splat) it is not understood."""
@@ -176,14 +196,23 @@ def _parse(e: Expr, file: str) -> _Ev | None:
         else:
             pos.append(a)
     names, odd, odd_name = [], False, False
+    blocks: list[Block] = [e.block] if e.block is not None else []
+    opaque = False
     for a in pos:
         s = _sym(a)
         if s is None:
             odd = True
             if not (a.kind == "lambda" or (a.kind == "call" and a.name in ("lambda", "proc") and a.receiver is None)):
                 odd_name = True
+            if (a.kind == "lambda" or (a.kind == "call" and a.name in ("lambda", "proc") and a.receiver is None)) \
+                    and a.block is not None:
+                blocks.append(a.block)
+            else:
+                opaque = True
         else:
             names.append(s)
+    argtext = " ".join([expr_text(a) for a in e.args] + [f"{k} {expr_text(v)}" for k, v in e.kwargs.items()]
+                       + [expr_text(e.block_pass)] + [stmts_text_of(b) for b in blocks])
     cond = any(k in kw for k in ("if", "unless")) or any(k.startswith("<") for k in kw)
     prepend = bool(m and m.group(1) == "prepend") or (kw.get("prepend") is not None and kw["prepend"].kind == "true")
     if skip_after:
@@ -209,7 +238,8 @@ def _parse(e: Expr, file: str) -> _Ev | None:
     else:
         op, kind = "macro", "any"
     return _Ev(op, e.name, kind, prepend, names, odd, e.block is not None,
-               _name_set(kw.get("only")), _name_set(kw.get("except")), cond, file, e.line, odd_name)
+               _name_set(kw.get("only")), _name_set(kw.get("except")), cond, file, e.line, odd_name,
+               argtext, blocks, opaque)
 
 
 def _applies(ev: _Ev, action: str | None):
@@ -414,6 +444,17 @@ def _multi_include_hiding(project: RubyProject, cls: str) -> list[str]:
     return out
 
 
+def _soft_module(project: RubyProject, cls: str, name: str) -> bool:
+    """An opaque ancestor that is only ever included / prepended (never a superclass) and whose full name is
+    not auth-like."""
+    if auth_like(name):
+        return False
+    chain = [project.classes[x] for x in project.ancestors(cls) if x in project.classes]
+    if any(i.superclass == name for i in chain):
+        return False
+    return any(name in i.includes or name in i.prepends for i in chain)
+
+
 def _class_events(project: RubyProject, cls: str) -> tuple[list[_Ev], list[str]]:
     """Ordered class-level callback events (root first) and the reasons the
     replay cannot be trusted to be complete."""
@@ -427,7 +468,9 @@ def _class_events(project: RubyProject, cls: str) -> tuple[list[_Ev], list[str]]
         info = project.classes.get(a)
         if info is None:
             if a not in _BENIGN_OPAQUE:
-                hiding.append(f"ancestor {a} is not in the project: its callbacks and skips are not visible")
+                msg = f"ancestor {a} is not in the project: its callbacks and skips are not visible"
+                # Callback rule: an included / prepended module with nothing auth-like in its name is soft.
+                hiding.append(SoftReason(msg) if _soft_module(project, cls, a) else msg)
         elif info.partial:
             hiding.append(f"class {a} is partial (syntax error): callbacks may be missing")
     for owner, s in project.class_body(cls):
@@ -481,9 +524,9 @@ def _replay(evs: list[_Ev], action: str | None):
                 why = "if: / unless: option"
             elif ap is None:
                 why = "non-literal only: / except:"
-            cbs = [_Cb(n, ev.macro, ev.kind, why, ev.file, ev.line) for n in ev.names]
+            cbs = [_Cb(n, ev.macro, ev.kind, why, ev.file, ev.line, ev.argtext) for n in ev.names]
             if ev.odd or ev.block:
-                cbs.append(_Cb(None, ev.macro, ev.kind, why, ev.file, ev.line))
+                cbs.append(_Cb(None, ev.macro, ev.kind, why, ev.file, ev.line, ev.argtext, ev.blocks, ev.opaque))
             if ev.prepend:
                 active[0:0] = cbs
             else:
@@ -524,7 +567,10 @@ def _cb_verdict(project: RubyProject, cls: str, name: str, file: str, line: int)
         call = Stmt("expr", line, expr=Expr("call", line, name=name))
         v, rs = classify_block(project, cls, [call], file=file)
     else:
-        v, rs = "unknown", [f"{file}:{line} callback {name} has no project definition and is not a known authenticator"]
+        # soft (the caller still checks the name and the macro arguments for auth-like text)
+        v, rs = "unknown", Reasons([SoftReason(
+            f"{file}:{line} callback {name} has no project definition and is not a known authenticator")])
+        rs.weak, rs.soft = 1, True
     if v == DENIES and is_weak(rs):
         v, rs = "unknown", [f"{file}:{line} callback {name} denies without testing who the caller is"]
     out = ("auth" if v == DENIES else "none" if v == NEVER else "unknown", rs)
@@ -576,6 +622,25 @@ def _identity_taint(project: RubyProject, cls: str, name: str, depth: int = 0) -
                     if why:
                         return f"{name} -> {why}"
     return None
+
+
+def _soft_named(c: _Cb, v: str, rs, ctaint: str) -> bool:
+    """A named callback that does not block the callback rule: nothing auth-like in its name or macro
+    arguments, it does not establish an identity, and its verdict is "none" or soft-unknown (never "auth")."""
+    if ctaint or auth_like(c.name or "") or auth_like(c.argtext):
+        return False
+    return v == "none" or (v == "unknown" and bool(getattr(rs, "soft", False)))
+
+
+def _soft_block(project: RubyProject, cls: str, c: _Cb) -> bool:
+    """A literal block / lambda callback that never denies (or only through soft unresolved calls)."""
+    if c.opaque or not c.blocks or auth_like(c.argtext):
+        return False
+    for b in c.blocks:
+        v, rs = classify_block(project, cls, b, file=c.file)
+        if not (v == NEVER or (v == V_UNKNOWN and bool(getattr(rs, "soft", False)))):
+            return False
+    return True
 
 
 def _has_effect(s: Stmt) -> bool:
@@ -865,14 +930,17 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
         taint = ""
         for c in active:
             if c.name is None:
-                unknowns.append(f"{c.file}:{c.line} {c.macro} with a lambda / proc / block / non-literal callback")
+                msg = f"{c.file}:{c.line} {c.macro} with a lambda / proc / block / non-literal callback"
+                unknowns.append(SoftReason(msg) if _soft_block(project, cls, c) else msg)
                 continue
             desc = f"{c.macro} {c.name} ({c.file}:{c.line})"
+            ctaint = _identity_taint(project, cls, c.name) or ""
             if c.uncertain:
-                unknowns.append(f"{desc}: {c.uncertain}")
+                v, rs = _cb_verdict(project, cls, c.name, c.file, c.line)
+                msg = f"{desc}: {c.uncertain}"
+                unknowns.append(SoftReason(msg) if _soft_named(c, v, rs, ctaint) else msg)
                 if not taint:
-                    taint = _identity_taint(project, cls, c.name) or ""
-                    taint = f"{desc}: {taint}" if taint else ""
+                    taint = f"{desc}: {ctaint}" if ctaint else ""
                 continue
             v, rs = _cb_verdict(project, cls, c.name, c.file, c.line)
             if v == "auth" and taint:
@@ -882,10 +950,10 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
                 cls_auth.append(desc)
                 reasons_auth += rs
             elif v == "unknown":
-                unknowns.append(f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown"))
+                msg = f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown")
+                unknowns.append(SoftReason(msg) if _soft_named(c, v, rs, ctaint) else msg)
             if v != "auth" and not taint:
-                why = _identity_taint(project, cls, c.name)
-                taint = f"{desc}: {why}" if why else ""
+                taint = f"{desc}: {ctaint}" if ctaint else ""
         for c, sk in removed:
             if c.uncertain:
                 continue
@@ -925,14 +993,19 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
         if cls_auth:   # authenticator found, but a hidden skip cannot be ruled out
             unknowns.append(f"callback authenticator {cls_auth[0]} not trusted: " + hiding[0])
         first = "none"
+        hard_unk, soft_unk = split_soft(unknowns)
+        hard_hid, soft_hid = split_soft(hiding)
         if skipped and not hiding:
             state, reasons = ANONYMOUS, [f"authenticator skipped for {name}"]
-        elif unknowns or hiding:
+        elif hard_unk or hard_hid or (skipped and hiding):
+            # an authenticator found but not trusted, or skipped while something is hidden, never relaxes
             state, reasons = UNKNOWN, unknowns + hiding
             if not reasons:
                 reasons = ["authentication could not be determined"]
         else:
+            # Callback rule: only soft reasons (unresolved, nothing auth-like) remain -- UNKNOWN becomes UNPROTECTED
             state, reasons = UNPROTECTED, ["no authenticator applies to this action"]
+            notes += [ASSUMED_NOT_AUTH + r for r in soft_unk + soft_hid]
     info = AuthInfo(state, first if state == PROTECTED else "none", reasons, notes, authz, skipped)
     if state == UNKNOWN:
         project.gap(getattr(route, "file", ""), getattr(route, "line", 0), f"auth state unknown: {reasons[0]}")
