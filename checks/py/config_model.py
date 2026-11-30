@@ -74,7 +74,6 @@ _COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef) + _COMPS
 _SCOPE_TYPES = frozenset(_SCOPES)
 _MAX_DEPTH = 4
-_ATTR_WRITE = re.compile(r"^[ \t]*(?:del[ \t]+)?[A-Za-z_][\w.]*\.\w+[ \t]*(?:[-+*|&]?=(?!=)|$)|setattr\s*\(", re.M)
 _MAX_LEN = 10000  # longest str/list/tuple/dict/set a value may be
 _MAX_NODES = 20000  # most elements (counting shared ones each time) a value may hold
 _MAX_TREE_DEPTH = 30
@@ -243,7 +242,7 @@ class _Mod:
         self.node_scope: Optional[dict] = None  # id(node) -> scope it runs in
 
     def guard(self, name: str, v: Value) -> Value:
-        written = self.ctx.dirty_mod.get(self.name) if self.ctx is not None else None
+        written = self.ctx.module_taint(self.name) if self.ctx is not None else None
         if written and (name in written or "*" in written):
             return _unk(v)  # `module.NAME = ...` somewhere in the project
         if isinstance(v.value, _Ref):
@@ -327,10 +326,11 @@ class _Ctx:
         self.sources: list = []  # (file, line, reader) of config readers that cannot be read
         self.error: Optional[BaseException] = None  # a failure is never cached as success
         self.in_class: set = set()
-        self._dirty_mod: Optional[dict] = None
+        self._taint_mod: dict = {}
+        self._ridx: Optional[tuple] = None
         self._envw: Optional[tuple] = None
         self._parent_maps: dict = {}
-        self._dirty_cls: Optional[dict] = None
+        self._taint_cls: dict = {}
         self.attr_assign: dict = {}  # (id(class), attr) -> payloads assigned to self.attr
         self.self_writes: list = []  # (id(class) or None, group) of unlinked `self.config...` writes
         self._all_done = False
@@ -814,76 +814,74 @@ class _Ctx:
                 keys.extend(ks)
         return keys, False
 
-    @property
-    def dirty_mod(self) -> dict:
-        self._scan_attr_writes()
-        return self._dirty_mod
+    def ref_index(self) -> tuple:
+        """(per module: Name loads, Attribute loads and import aliases by identifier; identifier ->
+        modules that mention it). One pass over the project, used to find the uses of a target."""
+        if self._ridx is None:
+            idx: dict = {}
+            by_ident: dict = {}
+            dyn: list = []
+            for m in app_modules(self.project):
+                names: dict = {}
+                attrs: dict = {}
+                imports: dict = {}
+                has_dyn = False
+                for n in ast.walk(m.pf.tree):
+                    t = type(n)
+                    if t is ast.Name:
+                        if isinstance(n.ctx, ast.Load):
+                            names.setdefault(n.id, []).append(n)
+                    elif t is ast.Attribute:
+                        if isinstance(n.ctx, ast.Load):
+                            attrs.setdefault(n.attr, []).append(n)
+                    elif t is ast.Import or t is ast.ImportFrom:
+                        for a in n.names:
+                            if a.asname:
+                                imports.setdefault(a.name.split(".")[-1], set()).add(a.asname)
+                    elif t is ast.Call or t is ast.Subscript:
+                        has_dyn = has_dyn or (t is ast.Call and _dotted(n.func).rsplit(".", 1)[-1] in (
+                            "import_module", "__import__")) or (t is ast.Subscript and _dotted(n.value).endswith("modules"))
+                idx[m.name] = (names, attrs, imports)
+                for k in list(names) + list(attrs) + list(imports):
+                    by_ident.setdefault(k, []).append(m)
+                if has_dyn:
+                    dyn.append(m)
+            self._ridx = (idx, by_ident, dyn)
+        return self._ridx
 
-    @property
-    def dirty_cls(self) -> dict:
-        self._scan_attr_writes()
-        return self._dirty_cls
+    def module_taint(self, name: str) -> set:
+        """Names of module `name` that the project may change from outside it (a use of the module
+        that is not a known-safe one taints what that use could write; `*` is every name)."""
+        hit = self._taint_mod.get(name)
+        if hit is None:
+            hit = self._taint_mod[name] = _UseScan(self, "module", name).run()
+        return hit
 
-    def _scan_attr_writes(self) -> None:
-        """Every `X.NAME = ...`, `del X.NAME` and `setattr(X, ...)` in the project whose X is a
-        project module or class: that name (or every name, for an unreadable setattr) is unknown
-        wherever it is read, whatever the order of the code."""
-        if self._dirty_mod is not None:
-            return
-        self._dirty_mod, self._dirty_cls = {}, {}
-        project = self.project
-        for m in app_modules(project):
-            if not _ATTR_WRITE.search(m.pf.text):
-                continue
-            probe = _Ev(self, _Mod(m, None), lambda n: None)
-            stack = [(m.pf.tree, None)]
-            while stack:
-                n, cls = stack.pop()
-                if isinstance(n, ast.ClassDef):
-                    cls = n
-                target = name = None
-                if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)):
-                    target, name = n.value, n.attr
-                elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "setattr" \
-                        and len(n.args) >= 2:
-                    target, name = n.args[0], _str_const(n.args[1]) or "*"
-                if target is not None:
-                    self._record_attr_write(m, probe, target, name, cls)
-                for c in ast.iter_child_nodes(n):
-                    stack.append((c, cls))
-
-    def _record_attr_write(self, m, probe, target, name: str, cls) -> None:
-        d = _dotted(target)
-        if not d:
-            return
-        first, _, rest = d.partition(".")
-        if first in ("self", "cls") and not rest:
-            if cls is not None:
-                self._dirty_cls.setdefault(id(cls), set()).add(name)
-            return
-        sym = self.project.resolve(m.name, d)
-        if sym is not None and sym.kind == "class":
-            self._dirty_cls.setdefault(id(sym.node), set()).add(name)
-            return
-        bound = self.project.binding(m.name, first)
-        if bound is not None:
-            mod = self.project.module_for_import(m.name, bound + ("." + rest if rest else ""))
-            if mod is not None:
-                self._dirty_mod.setdefault(mod.name, set()).add(name)
-
-    def class_written(self, module: str, node: ast.ClassDef, seen: Optional[set] = None) -> set:
-        """Names written onto the class or one of its project bases from outside its body."""
+    def class_taint(self, module: str, node: ast.ClassDef, seen: Optional[set] = None) -> set:
+        """Likewise for a class and its project bases."""
         seen = seen if seen is not None else set()
         if id(node) in seen:
             return set()
         seen.add(id(node))
-        out = set(self.dirty_cls.get(id(node), ()))
+        own = self._taint_cls.get(id(node))
+        if own is None:
+            own = self._taint_cls[id(node)] = _UseScan(self, "class", module, node).run()
+        out = set(own)
         for b in node.bases:
             d = _dotted(b)
             sym = self.project.resolve(module, d) if d else None
             if sym is not None and sym.kind == "class" and isinstance(sym.node, ast.ClassDef):
-                out |= self.class_written(sym.module, sym.node, seen)
+                out |= self.class_taint(sym.module, sym.node, seen)
         return out
+
+    def is_library_call(self, modname: str, f, shadowed=lambda name: False) -> bool:
+        """Does a callee name an import from outside the project?"""
+        d = _dotted(f)
+        if not d or shadowed(d.split(".", 1)[0]) or self.project.resolve(modname, d) is not None:
+            return False
+        bound = self.project.binding(modname, d.split(".", 1)[0])
+        return bound is not None and self.project.module_for_import(modname, bound.split(".")[0]) is None \
+            and self.project.module(bound.rsplit(".", 1)[0]) is None
 
     def finish(self) -> None:
         """After every function has run: a `self.config[...]` write in a class that holds an app
@@ -902,6 +900,213 @@ class _ClassInfo:
         self.hist: dict = {}
         self.attrs: dict = {}
         self.complete = True
+
+
+_BENIGN_REF_CALLS = frozenset({"isinstance", "issubclass", "print", "repr", "str", "id", "hasattr", "getattr",
+                               "callable", "len", "bool", "hash"})
+
+
+class _UseScan:
+    """Every use, anywhere in the project, of a config class or config module. A known-safe use
+    (read an attribute, inherit, pass it to `from_object`, import it, build an instance, keep it
+    in a dict or list that is only indexed, hand it to a library) taints nothing. A store of an
+    attribute taints that name. Any other use taints every name (`*`)."""
+
+    def __init__(self, ctx: _Ctx, kind: str, mod: str, node: Optional[ast.ClassDef] = None):
+        self.ctx, self.kind, self.mod, self.node = ctx, kind, mod, node
+        self.project = ctx.project
+        self.name = node.name if kind == "class" else mod.rsplit(".", 1)[-1]
+        self.taint: set = set()
+        self._res: dict = {}
+
+    def run(self) -> set:
+        idx, by_ident, dyn = self.ctx.ref_index()
+        mods = {m.name: m for m in by_ident.get(self.name, [])}
+        if self.kind == "module":
+            mods.update((m.name, m) for m in dyn)
+        for m in mods.values():
+            self.scan(m, idx[m.name])
+            if "*" in self.taint:
+                break
+        home = self.project.module(self.mod) if self.kind == "class" else None
+        if home is not None and "*" not in self.taint:
+            self.class_methods(home, self.ctx._parents(home))
+        return self.taint
+
+    def is_target(self, m, d: str) -> bool:
+        key = (m.name, d)
+        hit = self._res.get(key)
+        if hit is None:
+            if self.kind == "class":
+                sym = self.project.resolve(m.name, d)
+                hit = sym is not None and sym.kind == "class" and sym.node is self.node
+            else:
+                first, _, rest = d.partition(".")
+                bound = self.project.binding(m.name, first)
+                target = self.project.module_for_import(m.name, bound + ("." + rest if rest else "")) \
+                    if bound is not None else None
+                hit = target is not None and target.name == self.mod
+            self._res[key] = hit
+        return hit
+
+    def scan(self, m, index: tuple) -> None:
+        names, attrs, imports = index
+        parents = self.ctx._parents(m)
+        probe = _Ev(self.ctx, _Mod(m, None), lambda n: None)
+        imported = {self.name} | imports.get(self.name, set())
+        aliases: set = set()
+        seen: set = set()
+        for _ in range(4):
+            grew = False
+            cands = [n for i in imported | aliases for n in names.get(i, ())] + list(attrs.get(self.name, ()))
+            if self.kind == "module":
+                cands += [n for n in ast.walk(m.pf.tree) if type(n) in (ast.Call, ast.Subscript)]
+            for n in cands:
+                if id(n) in seen or not self.is_ref(m, n, imported, aliases, probe):
+                    continue
+                seen.add(id(n))
+                taint, new = self.classify(n, parents, m, 0)
+                self.taint |= taint
+                if not new <= aliases:
+                    aliases |= new
+                    grew = True
+            if not grew or "*" in self.taint:
+                break
+
+    def is_ref(self, m, n, imported: set, aliases: set, probe) -> bool:
+        t = type(n)
+        if t is ast.Name:
+            return isinstance(n.ctx, ast.Load) and (n.id in aliases or (n.id in imported and self.is_target(m, n.id)))
+        if t is ast.Attribute:
+            return isinstance(n.ctx, ast.Load) and n.attr == self.name and self.is_target(m, _dotted(n) or "?")
+        if self.kind != "module":
+            return False
+        if t is ast.Call:
+            q = probe.qual(n.func)
+            if q in ("importlib.import_module", "__import__") and n.args:
+                s = _str_const(n.args[0])
+                tm = self.project.module(s) if s else None
+                return tm is not None and tm.name == self.mod
+        if t is ast.Subscript and probe.qual(n.value) == "sys.modules":
+            s = _str_const(n.slice)
+            tm = self.project.module(s) if s else None
+            return tm is not None and tm.name == self.mod
+        return False
+
+    def classify(self, n, parents: dict, m, depth: int) -> tuple:
+        """(names this use may write or '*', Names that now hold the target)."""
+        none: set = set()
+        p = parents.get(id(n))
+        a = p
+        while a is not None:
+            if isinstance(a, ast.Lambda):
+                return {"*"}, none
+            a = parents.get(id(a))
+        if p is None:
+            return {"*"}, none
+        if isinstance(p, ast.Attribute) and p.value is n:
+            return ({p.attr} if isinstance(p.ctx, (ast.Store, ast.Del)) else none), none
+        if isinstance(p, ast.Call):
+            if p.func is n:  # `C()`: an instance; calling a module is nothing we know
+                return self.classify(p, parents, m, depth) if self.kind == "class" else ({"*"}, none)
+            return self.call_use(p, n, m, parents, depth)
+        if isinstance(p, ast.keyword) or isinstance(p, ast.Starred):
+            call = parents.get(id(p))
+            if isinstance(call, ast.Starred):
+                call = parents.get(id(call))
+            return self.call_use(call, n, m, parents, depth) if isinstance(call, ast.Call) else ({"*"}, none)
+        if isinstance(p, ast.ClassDef):
+            return (none, none) if n in p.bases or any(k.value is n for k in p.keywords) else ({"*"}, none)
+        if isinstance(p, (ast.Assign, ast.AnnAssign)) and p.value is n:
+            ts = p.targets if isinstance(p, ast.Assign) else [p.target]
+            if all(isinstance(t, ast.Name) for t in ts):
+                return none, {t.id for t in ts}
+            return {"*"}, none
+        if isinstance(p, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
+            return self.container(p, m, parents, depth)
+        if isinstance(p, (ast.Expr, ast.Compare, ast.Assert, ast.FormattedValue)) or (
+                isinstance(p, ast.UnaryOp) and isinstance(p.op, ast.Not)) or (
+                isinstance(p, (ast.If, ast.While)) and p.test is n):
+            return none, none
+        return {"*"}, none
+
+    def container(self, p, m, parents: dict, depth: int) -> tuple:
+        """A dict or list holding the target: fine while it is only indexed."""
+        none: set = set()
+        gp = parents.get(id(p))
+        if isinstance(gp, ast.Subscript) and gp.value is p:
+            return self.classify(gp, parents, m, depth)
+        if isinstance(gp, ast.Assign) and gp.value is p and all(isinstance(t, ast.Name) for t in gp.targets):
+            names = {t.id for t in gp.targets}
+            taint, new = set(), set()
+            uses = self.ctx.ref_index()[0][m.name][0]
+            for u in [x for i in names for x in uses.get(i, ())]:
+                up = parents.get(id(u))
+                if not (isinstance(up, ast.Subscript) and up.value is u and isinstance(up.ctx, ast.Load)):
+                    return {"*"}, none
+                t2, n2 = self.classify(up, parents, m, depth)
+                taint |= t2
+                new |= n2
+            return taint, new
+        return {"*"}, none
+
+    def call_use(self, call: ast.Call, n, m, parents: dict, depth: int) -> tuple:
+        none: set = set()
+        f = call.func
+        d = _dotted(f)
+        if isinstance(f, ast.Attribute) and f.attr == "from_object":
+            return none, none
+        if d in ("setattr", "type.__setattr__", "object.__setattr__") and call.args and call.args[0] is n:
+            nm = _str_const(call.args[1]) if len(call.args) > 1 else None
+            return ({nm} if nm else {"*"}), none
+        if d in _BENIGN_REF_CALLS and not self.project.binding(m.name, d):
+            return none, none
+        if self.ctx.is_library_call(m.name, f):
+            return none, none
+        sym = self.project.resolve(m.name, d) if d else None
+        if sym is not None and sym.kind in ("function", "method") and depth < 3 \
+                and isinstance(sym.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return self.param_use(sym, call, n, depth)
+        return {"*"}, none
+
+    def param_use(self, sym, call: ast.Call, arg, depth: int) -> tuple:
+        """What a project function does with the target it is handed."""
+        fn = sym.node
+        a = fn.args
+        pos = a.posonlyargs + a.args
+        name = None
+        for i, x in enumerate(call.args):
+            if x is arg and i < len(pos):
+                name = pos[i].arg
+        for k in call.keywords:
+            if k.value is arg:
+                name = k.arg
+        mod = self.project.module(sym.module)
+        if name is None or mod is None:
+            return {"*"}, set()
+        parents = self.ctx._parents(mod)
+        names = {name}
+        for _ in range(2):
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id in names:
+                    names.update(t.id for t in n.targets if isinstance(t, ast.Name))
+        taint: set = set()
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Name) and n.id in names and isinstance(n.ctx, ast.Load):
+                t, _new = self.classify(n, parents, mod, depth + 1)
+                taint |= t
+        return taint, set()
+
+    def class_methods(self, m, parents: dict) -> None:
+        """`cls.NAME = ...` in a classmethod writes the class."""
+        for fn in self.node.body:
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.args.args and any(
+                    isinstance(d, ast.Name) and d.id == "classmethod" for d in fn.decorator_list):
+                first = fn.args.args[0].arg
+                for n in ast.walk(fn):
+                    if isinstance(n, ast.Name) and n.id == first and isinstance(n.ctx, ast.Load):
+                        t, _new = self.classify(n, parents, m, 1)
+                        self.taint |= t
 
 
 def _ctx(project: PyProject) -> _Ctx:
@@ -1023,7 +1228,7 @@ class _Ev:
 
     def _other_target(self, expr) -> bool:
         """A project class, or a project module other than this one: `setattr` on it is recorded
-        project-wide (see `_scan_attr_writes`) and does not touch this module's own names."""
+        project-wide (see `_UseScan`) and does not touch this module's own names."""
         d = _dotted(expr)
         if not d:
             return False
@@ -1063,7 +1268,9 @@ class _Ev:
                 return "namespace store"
             if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Subscript) \
                     and self.qual(n.value.value) == "sys.modules":
-                return "module attribute store"
+                other = self.project.module(_str_const(n.value.slice) or "")
+                if other is None or other.name == self.modname:  # another project module: see `_UseScan`
+                    return "module attribute store"
         return ""
 
     # -- literals and names --
@@ -2057,7 +2264,7 @@ class _Walk(_Ev):
         info = self.ctx.class_info(cref.module, cref.node, outer)
         if not info.complete:
             app.complete = False
-        written = self.ctx.class_written(cref.module, cref.node)
+        written = self.ctx.class_taint(cref.module, cref.node)
         attrs = dict(info.attrs)
         if "*" in written:
             app.complete = False
@@ -2080,10 +2287,11 @@ class _Walk(_Ev):
         if tmi is None or not tmi.done:
             app.complete = False
             return
-        if tmi.incomplete or "*" in self.ctx.dirty_mod.get(tmi.name, ()):
+        written = self.ctx.module_taint(tmi.name)
+        if tmi.incomplete or "*" in written:
             app.complete = False
         names = dict(tmi.exported())
-        for k in self.ctx.dirty_mod.get(tmi.name, ()):
+        for k in written:
             if k.isupper() and k not in names:
                 names[k] = Value("unknown", None, tmi.file, 0, None, tmi.name)
         for k, v in names.items():
@@ -2193,13 +2401,7 @@ class _Walk(_Ev):
         return bool(self._follow_method(_InstRef(cref), "__init__", c))
 
     def _is_library(self, f) -> bool:
-        """Does a callee name an import from outside the project?"""
-        d = _dotted(f)
-        if not d or self.shadowed(d.split(".", 1)[0]) or self.project.resolve(self.modname, d) is not None:
-            return False
-        bound = self.project.binding(self.modname, d.split(".", 1)[0])
-        return bound is not None and self.project.module_for_import(self.modname, bound.split(".")[0]) is None \
-            and self.project.module(bound.rsplit(".", 1)[0]) is None
+        return self.ctx.is_library_call(self.modname, f, self.shadowed)
 
     def _init_app(self, c: ast.Call) -> None:
         apps, _cfgs, other = self._app_values(c)
@@ -2585,7 +2787,7 @@ class _Walk(_Ev):
                 return
             for k, v in tmi.exported().items():
                 self.set(k, v)
-            if tmi.incomplete or self.cond or "*" in self.ctx.dirty_mod.get(tmi.name, ()):
+            if tmi.incomplete or self.cond or "*" in self.ctx.module_taint(tmi.name):
                 self.incomplete = True  # a conditional star import may add or replace names
             return
         tmi = self.ctx.module(target.name) if target is not None else None

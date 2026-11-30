@@ -1435,3 +1435,106 @@ def test_a_wrapper_that_cannot_be_read_or_that_escapes_makes_the_app_incomplete(
         assert apps["app"].complete is False, body
     apps = asgi(tmp_path / "ok", {"main.py": _AH + "import uvicorn\nw = CORSMiddleware(app)\nuvicorn.run(w)\n"})
     assert apps["app"].complete is True
+
+
+# -- fix round 2, step 5: config class and module escapes (finding 4) ---------------------------------
+
+_CFGC = "class C:\n    DEBUG = False\n    KEEP = 1\n"
+
+
+def _from_object_app(tmp_path, body, extra=None, name="DEBUG"):
+    files = {"cfg.py": _CFGC, "app.py": "from flask import Flask\nfrom cfg import C\nimport cfg\napp = Flask(__name__)\n" + body}
+    files.update(extra or {})
+    a = flask(tmp_path, files)["app"]
+    return a, a.values.get(name)
+
+
+@pytest.mark.parametrize("body", [
+    "C.DEBUG, other = True, 1\napp.config.from_object(C)\n",
+    "C.DEBUG = other = True\napp.config.from_object(C)\n",
+    "C.DEBUG: bool = True\napp.config.from_object(C)\n",
+    "if get():\n    C.DEBUG = True\napp.config.from_object(C)\n",
+    "x = 1; C.DEBUG = True\napp.config.from_object(C)\n",
+    "(C).DEBUG = True\napp.config.from_object(C)\n",
+    "CS = [C]\nCS[0].DEBUG = True\napp.config.from_object(C)\n",
+    "c = C\nc.DEBUG = True\napp.config.from_object(C)\n",
+    "def patch(k):\n    k.DEBUG = True\npatch(C)\napp.config.from_object(C)\n",
+    "i = C()\ni.DEBUG = True\napp.config.from_object(i)\n",
+    "C().DEBUG = True\napp.config.from_object(C)\n",
+    "type.__setattr__(C, 'DEBUG', True)\napp.config.from_object(C)\n",
+    "setattr(C, 'DEBUG', True)\napp.config.from_object(C)\n",
+    "C.DEBUG += 1\napp.config.from_object(C)\n",
+    "del C.DEBUG\napp.config.from_object(C)\n",
+    "cfg.C.DEBUG = True\napp.config.from_object(C)\n",
+    "stash = {'k': C}\nstash['k'].DEBUG = True\napp.config.from_object(C)\n",
+])
+def test_writes_to_a_config_class_in_any_form_make_the_name_unknown(tmp_path, body):
+    a, v = _from_object_app(tmp_path, body)
+    assert v is not None and v.state == "unknown", body
+    assert a.values["KEEP"].value == 1
+
+
+@pytest.mark.parametrize("body", [
+    "register(C)\napp.config.from_object(C)\n",
+    "def helper(k):\n    registry.add(k)\nhelper(C)\napp.config.from_object(C)\n",
+    "for k in (C,):\n    k.DEBUG = True\napp.config.from_object(C)\n",
+    "hold = [C]\nmore = hold\nhold.append(1)\nuse(hold)\napp.config.from_object(C)\n",
+    "def get():\n    return C\nget().DEBUG = True\napp.config.from_object(C)\n",
+])
+def test_a_config_class_that_escapes_is_unknown_everywhere(tmp_path, body):
+    a, v = _from_object_app(tmp_path, body)
+    assert v.state == "unknown" and a.values["KEEP"].state == "unknown", body
+
+
+def test_class_writes_from_another_module_and_a_classmethod(tmp_path):
+    a, v = _from_object_app(tmp_path, "app.config.from_object(C)\n", {"patch.py": "from cfg import C\nC.DEBUG = True\n"})
+    assert v.state == "unknown"
+    a, v = _from_object_app(tmp_path / "m", "app.config.from_object(C)\n", {
+        "cfg.py": "class C:\n    DEBUG = False\n    KEEP = 1\n    @classmethod\n    def enable(cls):\n        cls.DEBUG = True\n"})
+    assert v.state == "unknown"
+
+
+@pytest.mark.parametrize("body", [
+    "x = C.DEBUG\nprint(C.KEEP)\napp.config.from_object(C)\n",
+    "class Sub(C):\n    OTHER = 2\napp.config.from_object(C)\n",
+    "import dataclasses\nisinstance(1, C)\nrepr(C)\napp.config.from_object(C)\n",
+    "table = {'dev': C}\nchosen = table['dev']\napp.config.from_object(C)\n",
+    "inst = C()\nprint(inst.DEBUG)\napp.config.from_object(inst)\n",
+])
+def test_known_safe_uses_of_a_config_class_keep_it_trusted(tmp_path, body):
+    a, v = _from_object_app(tmp_path, body)
+    assert v is not None and (v.state, v.value) == ("const", False), body
+    assert a.values["KEEP"].value == 1
+
+
+def test_writes_to_a_config_module_in_any_form(tmp_path):
+    mods = {"conf.py": "DEBUG = False\nKEEP = 1\n"}
+    for i, body in enumerate([
+        "import conf\nconf.DEBUG, x = True, 1\n",
+        "import conf as c\nc.DEBUG = True\n",
+        "from . import conf\nconf.DEBUG = True\n",
+        "import conf\nm = conf\nm.DEBUG = True\n",
+        "import conf, importlib\nimportlib.import_module('conf').DEBUG = True\n",
+        "import conf\ndef patch(m):\n    m.DEBUG = True\npatch(conf)\n",
+        "import conf\nsetattr(conf, 'DEBUG', True)\n",
+        "import conf, sys\nsys.modules['conf'].DEBUG = True\n",
+    ]):
+        a = flask(tmp_path / str(i), {**mods, "app.py": "from flask import Flask\napp = Flask(__name__)\n" + body
+                                      + "app.config.from_object('conf')\n"})["app"]
+        assert a.values["DEBUG"].state == "unknown" and a.values["KEEP"].value == 1, body
+    v = settings(tmp_path / "dj", {"base.py": "DEBUG = False\nKEEP = 1\n",
+                                   "settings.py": "import base\nbase.DEBUG, x = True, 1\nfrom base import *\n"})["settings"]
+    assert v.get("DEBUG").state == "unknown" and v.get("KEEP").value == 1
+    v = settings(tmp_path / "dj2", {"base.py": "DEBUG = False\n",
+                                    "tweak.py": "import base\nbase.setup = 1\nbase.DEBUG = True\n",
+                                    "settings.py": "from base import *\n"})["settings"]
+    assert v.get("DEBUG").state == "unknown"
+
+
+def test_a_config_module_that_escapes_is_unknown_everywhere(tmp_path):
+    v = settings(tmp_path, {"base.py": "DEBUG = False\nKEEP = 1\n", "hook.py": "import base\nregister(base)\n",
+                            "settings.py": "from base import *\n"})["settings"]
+    assert v.get("DEBUG").state == "unknown" and v.get("KEEP").state == "unknown"
+    v = settings(tmp_path / "s", {"base.py": "DEBUG = False\n", "use.py": "import base\nprint(base.DEBUG)\nfrom base import DEBUG\n",
+                                  "settings.py": "from base import *\n"})["settings"]
+    assert v.get("DEBUG").state == "const" and v.get("DEBUG").value is False
