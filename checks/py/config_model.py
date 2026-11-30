@@ -64,7 +64,7 @@ _MAX_NODES = 20000  # most elements (counting shared ones each time) a value may
 _MAX_TREE_DEPTH = 30
 _MAX_EV_DEPTH = 100  # nested expressions
 _MAX_NEST = 60  # nested statements
-_INLINE_BUDGET = 10000  # statements run by inlined calls, per project
+_INLINE_BUDGET = 10000  # statements the calls inlined into one module or function may run
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _CHECKED = (ast.Call, ast.Subscript, ast.Attribute, ast.AugAssign)
 
@@ -303,10 +303,10 @@ class _Ctx:
         self.unresolved: set = set()  # app kinds some unlinkable write might affect
         self.sources: list = []  # (file, line, reader) of config readers that cannot be read
         self.error: Optional[BaseException] = None  # a failure is never cached as success
-        self.inline_stmts = 0
         self.in_class: set = set()
         self._dirty_mod: Optional[dict] = None
         self._envw: Optional[tuple] = None
+        self._parent_maps: dict = {}
         self._dirty_cls: Optional[dict] = None
         self.attr_assign: dict = {}  # (id(class), attr) -> payloads assigned to self.attr
         self.self_writes: list = []  # (id(class) or None, group) of unlinked `self.config...` writes
@@ -488,18 +488,33 @@ class _Ctx:
         node = fref.node
         if id(node) in caller.stack:
             return None  # recursion: the outer run already covers it
-        if caller.depth >= _MAX_DEPTH or self.inline_stmts > _INLINE_BUDGET:
-            self.unresolved.update(("flask", "asgi"))  # effects not run: any app may be affected
+        if caller.depth >= _MAX_DEPTH or caller.budget[0] <= 0:
+            self.skipped_call(fref, caller)
             return None
         mi = self.module(fref.module)
         if mi is None:
             return None
         w = _Walk(self, mi, "function", inline=True)
+        w.budget = caller.budget
         w.depth, w.stack = caller.depth + 1, caller.stack | {id(node)}
         w.outer = caller.mod_lookup if caller.mi is mi else (lambda n: self.mod_static(mi, n))
         w.bind_params(node, call, caller)
         w.block(node.body)
         return w
+
+    def skipped_call(self, fref: _FuncRef, caller: "_Walk") -> None:
+        """A call that was not run (too deep, or its entry point used up its budget): the apps it
+        could reach are the ones its module defines or holds in a module name."""
+        mi = self.module(fref.module)
+        for a in self.apps.values():
+            if a.mod == fref.module:
+                a.complete = False
+        vals = list(mi.final.values()) if mi is not None and mi.done else []
+        if caller.mi is mi:
+            vals += list(caller.vals.values())
+        for v in vals:
+            if isinstance(v.value, (_AppRef, _CfgRef)):
+                self.apps[v.value.key].complete = False
 
     def class_info(self, module: str, node: ast.ClassDef, outer: Optional[Callable] = None) -> "_ClassInfo":
         hit = self.classes.get(id(node))
@@ -618,55 +633,159 @@ class _Ctx:
 
     def env_writes(self) -> tuple:
         """(key -> ids of the statements writing it, whether some write has an unreadable key):
-        every `os.environ[k] = v`, `.setdefault/.update/.pop/.clear`, `os.putenv` and `del
-        os.environ[k]` of the non-test code, and anything that could write through an alias."""
-        if self._envw is not None:
-            return self._envw
+        `os.environ[k] = v`, `.setdefault/.update/.pop/.clear`, `os.putenv`, `del os.environ[k]`
+        of the non-test code, and what a project function that is handed the environment (or an
+        alias of it) does with it. Handing it to a library call, or reading it, is not a write."""
+        if self._envw is None:
+            keys: dict = {}
+            wild = False
+            for m in app_modules(self.project):
+                if "environ" in m.pf.text or "putenv" in m.pf.text:
+                    k, w = self._scan_environ(m)
+                    wild = wild or w
+                    for name, ids in k.items():
+                        keys.setdefault(name, []).extend(ids)
+            self._envw = (keys, wild)
+        return self._envw
+
+    def _parents(self, m) -> dict:
+        hit = self._parent_maps.get(m.name)
+        if hit is None:
+            hit = self._parent_maps[m.name] = {id(c): n for n in ast.walk(m.pf.tree) for c in ast.iter_child_nodes(n)}
+        return hit
+
+    def _scan_environ(self, m) -> tuple:
+        probe = _Ev(self, _Mod(m, None), lambda n: None)
+        aliases: set = set()
+        for _ in range(3):  # `e = os.environ; f = e`
+            for n in ast.walk(m.pf.tree):
+                if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None and (
+                        probe.is_environ(n.value) or (
+                            isinstance(n.value, ast.Name) and n.value.id in aliases)):
+                    for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                        if isinstance(t, ast.Name):
+                            aliases.add(t.id)
+
+        def is_env(e) -> bool:
+            return probe.is_environ(e) or (isinstance(e, ast.Name) and e.id in aliases)
+
         keys: dict = {}
         wild = False
-        benign = {"dict", "print", "list", "sorted", "len", "str", "repr", "isinstance"}
-        for m in app_modules(self.project):
-            if "environ" not in m.pf.text and "putenv" not in m.pf.text:
-                continue
-            probe = _Ev(self, _Mod(m, None), lambda n: None)
-            is_environ = lambda e: probe.qual(e) in ("os.environ", "environ")  # noqa: E731
-            for n in ast.walk(m.pf.tree):
-                if isinstance(n, ast.Call):
-                    q = probe.qual(n.func)
-                    if q in ("os.environ.setdefault", "os.environ.pop", "os.putenv", "os.unsetenv",
-                             "os.environ.__setitem__", "os.environ.__delitem__"):
-                        k = _str_const(n.args[0]) if n.args else None
-                        if k is None:
-                            wild = True
-                        else:
-                            keys.setdefault(k, []).append(id(n))
-                    elif q == "os.environ.update":
-                        pairs = _literal_keys(n)
-                        if pairs is None:
-                            wild = True
-                        else:
-                            for k in pairs:
-                                keys.setdefault(k, []).append(id(n))
-                    elif q in ("os.environ.clear", "os.environ.popitem"):
-                        wild = True
-                    elif q not in benign and any(is_environ(a.value if isinstance(a, ast.Starred) else a)
-                                                 for a in list(n.args) + [k.value for k in n.keywords]):
-                        wild = True  # the whole environment is handed to something
-                elif isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)):
-                    targets = n.targets if isinstance(n, (ast.Assign, ast.Delete)) else [n.target]
-                    for t in targets:
-                        if isinstance(t, ast.Subscript) and is_environ(t.value):
-                            k = _str_const(t.slice)
-                            if k is None:
-                                wild = True
-                            else:
-                                keys.setdefault(k, []).append(id(n))
-                        elif is_environ(t):
-                            wild = True
-                    if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None and is_environ(n.value):
-                        wild = True  # an alias of the environment
-        self._envw = (keys, wild)
-        return self._envw
+        parents = self._parents(m)
+        for n in ast.walk(m.pf.tree):
+            if isinstance(n, ast.Call) and probe.qual(n.func) in ("os.putenv", "os.unsetenv"):
+                k = _str_const(n.args[0]) if n.args else None
+                if k is None:
+                    wild = True
+                else:
+                    keys.setdefault(k, []).append(id(n))
+            elif isinstance(n, (ast.Name, ast.Attribute)) and is_env(n) and isinstance(getattr(n, "ctx", ast.Load()), ast.Load):
+                ks, w = self._environ_use(n, m, parents, is_env, probe, 0)
+                wild = wild or w
+                for k, i in ks:
+                    keys.setdefault(k, []).append(i)
+            elif isinstance(n, (ast.Name, ast.Attribute)) and is_env(n) and (
+                    isinstance(n, ast.Attribute) or probe.is_environ(n)):
+                wild = True  # the environment itself is rebound
+        return keys, wild
+
+    def _environ_use(self, n, m, parents: dict, is_env, probe, depth: int) -> tuple:
+        """How the environment (the node `n`) is used: ([(key, id of the writing statement)], wild)."""
+        p = parents.get(id(n))
+        if isinstance(p, ast.Attribute) and p.value is n:
+            gp = parents.get(id(p))
+            call = gp if isinstance(gp, ast.Call) and gp.func is p else None
+            if call is None:
+                return [], True
+            if p.attr in ("get", "items", "keys", "values", "copy", "__contains__", "__getitem__", "__iter__", "__len__"):
+                return [], False
+            if p.attr in ("setdefault", "pop", "__setitem__", "__delitem__"):
+                k = _str_const(call.args[0]) if call.args else None
+                return ([(k, id(call))], False) if k is not None else ([], True)
+            if p.attr == "update":
+                ks = _literal_keys(call)
+                return ([(k, id(call)) for k in ks], False) if ks is not None else ([], True)
+            return [], True
+        if isinstance(p, ast.Subscript) and p.value is n:
+            if isinstance(p.ctx, ast.Load):
+                return [], False
+            k = _str_const(p.slice)
+            st = p
+            while not isinstance(st, ast.stmt) and id(st) in parents:
+                st = parents[id(st)]
+            return ([(k, id(st))], False) if k is not None else ([], True)
+        if isinstance(p, ast.Dict) and any(k is None and v is n for k, v in zip(p.keys, p.values)):
+            return [], False  # `{**os.environ, ...}` copies it
+        if isinstance(p, ast.Starred):
+            p = parents.get(id(p))
+            if isinstance(p, (ast.List, ast.Tuple, ast.Set)):
+                return [], False  # `[*os.environ]` copies it
+        if isinstance(p, ast.keyword):
+            p = parents.get(id(p))
+        if isinstance(p, ast.Call) and p.func is not n:
+            return self._environ_callee(p, n, m, probe, depth)
+        if isinstance(p, (ast.Compare, ast.Expr, ast.For, ast.comprehension, ast.Assert)) or (
+                isinstance(p, ast.UnaryOp) and isinstance(p.op, ast.Not)) or (
+                isinstance(p, (ast.If, ast.While)) and p.test is n):
+            return [], False
+        if isinstance(p, (ast.Assign, ast.AnnAssign)) and p.value is n:
+            return ([], False) if all(isinstance(t, ast.Name) for t in (
+                p.targets if isinstance(p, ast.Assign) else [p.target])) else ([], True)
+        return [], True
+
+    def _environ_callee(self, call: ast.Call, arg, m, probe, depth: int) -> tuple:
+        d = _dotted(call.func)
+        root = d.split(".", 1)[0] if d else ""
+        project = self.project
+        if not d:
+            return [], True
+        sym = project.resolve(m.name, d)
+        if sym is not None and sym.kind in ("function", "method") and depth < 3 \
+                and isinstance(sym.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return self._environ_param(sym, call, arg, depth)
+        if sym is not None:
+            return [], True  # a project class or something else that is not followed
+        bound = project.binding(m.name, root)
+        if bound is not None and project.module_for_import(m.name, bound.split(".")[0]) is None \
+                and project.module(bound.rsplit(".", 1)[0]) is None:
+            return [], False  # a library function, class or method
+        if bound is None and d in ("dict", "print", "list", "sorted", "len", "str", "repr", "isinstance",
+                                   "set", "tuple", "bool", "iter", "next", "enumerate", "max", "min"):
+            return [], False
+        return [], True
+
+    def _environ_param(self, sym, call: ast.Call, arg, depth: int) -> tuple:
+        """What a project function does with the environment it is passed."""
+        fn = sym.node
+        a = fn.args
+        pos = a.posonlyargs + a.args
+        name = None
+        for i, x in enumerate(call.args):
+            if x is arg or (isinstance(x, ast.Starred) and x.value is arg):
+                name = pos[i].arg if i < len(pos) and not isinstance(x, ast.Starred) else None
+        for k in call.keywords:
+            if k.value is arg:
+                name = k.arg
+        if name is None:
+            return [], True
+        mod = self.project.module(sym.module)
+        if mod is None:
+            return [], True
+        inner = _Ev(self, _Mod(mod, None), lambda n: None)
+        names = {name}
+        for n in ast.walk(fn):  # `x = env`
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id in names:
+                names.update(t.id for t in n.targets if isinstance(t, ast.Name))
+        parents = self._parents(mod)
+        is_env = lambda e: isinstance(e, ast.Name) and e.id in names  # noqa: E731
+        keys: list = []
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Name) and n.id in names and isinstance(n.ctx, ast.Load):
+                ks, w = self._environ_use(n, mod, parents, is_env, inner, depth + 1)
+                if w:
+                    return [], True
+                keys.extend(ks)
+        return keys, False
 
     @property
     def dirty_mod(self) -> dict:
@@ -840,6 +959,12 @@ class _Ev:
 
     def envv(self, name: str, optional: bool, node) -> Value:
         return Value("env", EnvRef(name), self.file, getattr(node, "lineno", 0) or 0, node, self.modname, optional)
+
+    def is_environ(self, expr) -> bool:
+        """`os.environ`, however imported. A bare `environ` is the environment only when nothing
+        imports that name (django-environ's module is also called `environ`)."""
+        q = self.qual(expr)
+        return q == "os.environ" or (q == "environ" and self.project.binding(self.modname, "environ") is None)
 
     def shadowed(self, name: str) -> bool:
         """Is `name` something the code assigned or defined, not the import or builtin of that name?"""
@@ -1043,8 +1168,7 @@ class _Ev:
         return self.const("".join(parts), n)
 
     def _ev_Subscript(self, n):
-        q = self.qual(n.value)
-        if q in ("os.environ", "environ"):
+        if self.is_environ(n.value):
             k = self._const_str(n.slice)
             w = self._env_written(k, n)
             return w if w is not None else self.envv(k or "?", False, n)
@@ -1202,7 +1326,8 @@ class _Ev:
     def _ev_Call(self, n):
         f = n.func
         q = self.qual(f)
-        if q in ("os.environ.get", "os.getenv", "environ.get"):
+        if q in ("os.environ.get", "os.getenv") or (
+                q == "environ.get" and self.project.binding(self.modname, "environ") is None):
             return self._env_get(n)
         if q == "decouple.config":
             return self._decouple(n)
@@ -1456,6 +1581,7 @@ class _Walk(_Ev):
         self.local_apps: set = set()
         self.cls_group: Optional[str] = None  # "flask" / "asgi" when this is a method of an app subclass
         self.nest = 0
+        self.budget = [_INLINE_BUDGET]  # shared with the calls inlined from here
         self._inl: dict = {}
         self.cond = 0  # > 0 inside a branch, loop or try that may not run
         self.depth = 0
@@ -1552,7 +1678,7 @@ class _Walk(_Ev):
         try:
             for s in stmts:
                 if self.inline:
-                    self.ctx.inline_stmts += 1
+                    self.budget[0] -= 1
                 h = _HANDLERS.get(type(s))
                 if h is not None:
                     h(self, s)
@@ -2153,7 +2279,7 @@ class _Walk(_Ev):
         elif isinstance(t, ast.Attribute):
             self._attr_store(t, vnode, v, st)
         elif isinstance(t, ast.Subscript):
-            if self.kind == "module" and not self.cond and self.qual(t.value) in ("os.environ", "environ") \
+            if self.kind == "module" and not self.cond and self.is_environ(t.value) \
                     and v is not None:
                 k = self._const_str(t.slice)
                 if k is not None:
@@ -2461,7 +2587,7 @@ def _named_settings(project: PyProject) -> list:
                     and len(n.args) >= 2 and _str_const(n.args[0]) == "DJANGO_SETTINGS_MODULE":
                 val = _str_const(n.args[1])
             elif isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Subscript) \
-                    and probe.qual(n.targets[0].value) in ("os.environ", "environ") \
+                    and probe.is_environ(n.targets[0].value) \
                     and _str_const(n.targets[0].slice) == "DJANGO_SETTINGS_MODULE":
                 val = _str_const(n.value)
             target = project.module(val) if val else None

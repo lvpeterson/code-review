@@ -1184,3 +1184,98 @@ def test_ordinary_flask_factory_with_extensions_blueprint_and_cli(tmp_path):
 
 
 
+
+
+# -- fix round 2, step 2: items 6 and 7 ------------------------------------------------------------
+
+
+def _read_after(tmp_path, other, body="DEBUG = os.environ.get('D', 'd')\n"):
+    files = dict(other)
+    files["settings.py"] = "import os\n" + body
+    return settings(tmp_path, files)["settings"].get("DEBUG")
+
+
+def test_passing_the_environment_to_a_library_call_is_not_a_write(tmp_path):
+    for i, src in enumerate([
+        "import os, subprocess\nsubprocess.run(['x'], env=os.environ)\n",
+        "import os, subprocess\ne = os.environ\nsubprocess.Popen(['x'], env=e)\n",
+        "import os, json\njson.dumps(dict(os.environ))\nprint(os.environ.get('Z'))\nlist(os.environ)\n",
+        "from os import environ\nimport subprocess\nsubprocess.check_call(['x'], env={**environ, 'A': '1'})\n",
+    ]):
+        v = _read_after(tmp_path / str(i), {"cmd.py": src})
+        assert (v.state, v.value) == ("const", "d"), src
+
+
+def test_a_plain_alias_of_the_environment_is_the_environment(tmp_path):
+    for i, (src, state) in enumerate([
+        ("import os\ne = os.environ\ne['D'] = '1'\n", "unknown"),
+        ("import os\ne = os.environ\nee = e\nee.setdefault('D', '1')\n", "unknown"),
+        ("import os\ne = os.environ\ne['OTHER'] = '1'\n", "const"),
+        ("import os\ne = os.environ\ne.update(get())\n", "unknown"),
+    ]):
+        v = _read_after(tmp_path / str(i), {"cmd.py": src})
+        assert v.state == state, src
+
+
+def test_a_project_function_that_receives_the_environment(tmp_path):
+    base = "import os\n"
+    cases = [
+        ("def prep(env):\n    env['D'] = '1'\nprep(os.environ)\n", "unknown"),
+        ("def prep(env):\n    env['OTHER'] = '1'\nprep(os.environ)\n", "const"),
+        ("def prep(env):\n    env[key()] = '1'\nprep(os.environ)\n", "unknown"),
+        ("def prep(env):\n    return env.get('A')\nprep(os.environ)\n", "const"),
+        ("def prep(env):\n    store.append(env)\nprep(os.environ)\n", "unknown"),
+        ("def prep(env):\n    env.update({'D': '2'})\nprep(os.environ)\n", "unknown"),
+        ("def run(cb):\n    cb(os.environ)\n", "unknown"),
+    ]
+    for i, (src, state) in enumerate(cases):
+        v = _read_after(tmp_path / str(i), {"cmd.py": base + src})
+        assert v.state == state, src
+
+
+def test_ordinary_django_split_settings_with_environ_and_a_subprocess_command(tmp_path):
+    views = settings(tmp_path, {
+        "manage.py": ("import os\nimport sys\nif __name__ == '__main__':\n"
+                      "    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings.local')\n"
+                      "    from django.core.management import execute_from_command_line\n"
+                      "    execute_from_command_line(sys.argv)\n"),
+        "config/__init__.py": "", "config/settings/__init__.py": "",
+        "config/settings/base.py": ("import environ\nfrom pathlib import Path\nenv = environ.Env()\n"
+                                    "BASE_DIR = Path(__file__).resolve().parent.parent.parent\n"
+                                    "DEBUG = env.bool('DJANGO_DEBUG', default=False)\n"
+                                    "SECRET_KEY = env('DJANGO_SECRET_KEY', default='change-me-in-prod')\n"
+                                    "ALLOWED_HOSTS = env.list('DJANGO_ALLOWED_HOSTS', default=['example.com'])\n"
+                                    "INSTALLED_APPS = ['django.contrib.auth', 'app']\n"
+                                    "MIDDLEWARE = ['django.middleware.security.SecurityMiddleware']\n"),
+        "config/settings/production.py": ("from .base import *\nSECURE_SSL_REDIRECT = env.bool('DJANGO_SECURE_SSL_REDIRECT', default=True)\n"
+                                          "SESSION_COOKIE_SECURE = True\nMIDDLEWARE += ['whitenoise.middleware.WhiteNoiseMiddleware']\n"),
+        "config/settings/local.py": "from .base import *\nDEBUG = True\n",
+        "app/__init__.py": "", "app/management/__init__.py": "", "app/management/commands/__init__.py": "",
+        "app/management/commands/runall.py": ("import os\nimport subprocess\n\n"
+                                              "def handle():\n    subprocess.run(['echo'], env=os.environ)\n"
+                                              "    e = os.environ\n    subprocess.run(['env'], env=e)\n"),
+    })
+    assert set(views) == {"config.settings.production"}
+    v = views["config.settings.production"]
+    assert v.complete is True
+    assert (v.get("DEBUG").state, v.get("DEBUG").value) == ("const", False)
+    assert v.get("ALLOWED_HOSTS").value == ["example.com"] and v.get("ALLOWED_HOSTS").state == "const"
+    assert v.get("SECURE_SSL_REDIRECT").value is True and v.get("SESSION_COOKIE_SECURE").value is True
+    assert v.get("MIDDLEWARE").value == ["django.middleware.security.SecurityMiddleware",
+                                         "whitenoise.middleware.WhiteNoiseMiddleware"]
+
+
+def test_the_inline_budget_is_per_module_not_per_project(tmp_path):
+    helper = "def h(a):\n" + "".join(f"    z{i} = {i}\n" for i in range(120)) + "    a.config['X'] = 1\n"
+    files = {f"m{i}.py": ("from flask import Flask\napp = Flask(__name__)\n" + helper + "h(app)\n" * 5) for i in range(40)}
+    p = proj(tmp_path, files)
+    apps = cm.flask_apps(p)
+    assert len(apps) == 40 and all(a.complete and a.values["X"].value == 1 for a in apps)
+
+
+def test_hitting_the_budget_only_affects_what_the_skipped_call_can_reach(tmp_path):
+    heavy = ("from flask import Flask\napp = Flask(__name__)\ndef h(n):\n" + "".join(f"    z{i} = n\n" for i in range(200))
+             + "".join(f"V{i} = h({i})\n" for i in range(100)))
+    p = proj(tmp_path, {"heavy.py": heavy, "other.py": "from flask import Flask\napp = Flask(__name__)\nother = 1\n"})
+    by = {a.module: a for a in cm.flask_apps(p)}
+    assert by["heavy"].complete is False and by["other"].complete is True
