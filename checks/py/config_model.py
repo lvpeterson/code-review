@@ -84,14 +84,13 @@ class Value:
     line: int = 0
     node: Optional[ast.AST] = field(default=None, compare=False, repr=False)
     module: str = ""
+    optional: bool = False  # env only: the variable may be unset (`os.getenv("X")`), not required
 
 
 @dataclass(frozen=True)
 class EnvRef:
-    """What an `env` value reads: the variable, and whether it may be unset (`os.getenv("X")`)
-    rather than required (`os.environ["X"]`, `env("X")`)."""
+    """What an `env` value reads: the variable."""
     name: str
-    optional: bool
 
 
 @dataclass(frozen=True)
@@ -113,6 +112,7 @@ class _CfgRef(_Ref):
 @dataclass(frozen=True)
 class _ObjRef(_Ref):
     qualified: str
+    scheme: Optional[tuple] = None  # environ.Env: (open, ((name, has_default, default), ...))
 
 
 @dataclass(frozen=True)
@@ -146,7 +146,7 @@ def truthy(v: Value) -> Optional[bool]:
 
 
 def _same(a: Value, b: Value) -> bool:
-    return a.state == b.state and _eq(a.value, b.value)
+    return a.state == b.state and a.optional == b.optional and _eq(a.value, b.value)
 
 
 def _eq(x, y) -> bool:
@@ -310,6 +310,7 @@ class _Ctx:
         self.inline_stmts = 0
         self.in_class: set = set()
         self._dirty_mod: Optional[dict] = None
+        self._envw: Optional[tuple] = None
         self._dirty_cls: Optional[dict] = None
         self.attr_assign: dict = {}  # (id(class), attr) -> payloads assigned to self.attr
         self.self_writes: list = []  # (id(class) or None, group) of unlinked `self.config...` writes
@@ -588,6 +589,58 @@ class _Ctx:
                 self.class_info(mi.name, cn)
 
 
+    def env_writes(self) -> tuple:
+        """(key -> ids of the statements writing it, whether some write has an unreadable key):
+        every `os.environ[k] = v`, `.setdefault/.update/.pop/.clear`, `os.putenv` and `del
+        os.environ[k]` of the non-test code, and anything that could write through an alias."""
+        if self._envw is not None:
+            return self._envw
+        keys: dict = {}
+        wild = False
+        benign = {"dict", "print", "list", "sorted", "len", "str", "repr", "isinstance"}
+        for m in app_modules(self.project):
+            if "environ" not in m.pf.text and "putenv" not in m.pf.text:
+                continue
+            probe = _Ev(self, _Mod(m, None), lambda n: None)
+            is_environ = lambda e: probe.qual(e) in ("os.environ", "environ")  # noqa: E731
+            for n in ast.walk(m.pf.tree):
+                if isinstance(n, ast.Call):
+                    q = probe.qual(n.func)
+                    if q in ("os.environ.setdefault", "os.environ.pop", "os.putenv", "os.unsetenv",
+                             "os.environ.__setitem__", "os.environ.__delitem__"):
+                        k = _str_const(n.args[0]) if n.args else None
+                        if k is None:
+                            wild = True
+                        else:
+                            keys.setdefault(k, []).append(id(n))
+                    elif q == "os.environ.update":
+                        pairs = _literal_keys(n)
+                        if pairs is None:
+                            wild = True
+                        else:
+                            for k in pairs:
+                                keys.setdefault(k, []).append(id(n))
+                    elif q in ("os.environ.clear", "os.environ.popitem"):
+                        wild = True
+                    elif q not in benign and any(is_environ(a.value if isinstance(a, ast.Starred) else a)
+                                                 for a in list(n.args) + [k.value for k in n.keywords]):
+                        wild = True  # the whole environment is handed to something
+                elif isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)):
+                    targets = n.targets if isinstance(n, (ast.Assign, ast.Delete)) else [n.target]
+                    for t in targets:
+                        if isinstance(t, ast.Subscript) and is_environ(t.value):
+                            k = _str_const(t.slice)
+                            if k is None:
+                                wild = True
+                            else:
+                                keys.setdefault(k, []).append(id(n))
+                        elif is_environ(t):
+                            wild = True
+                    if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None and is_environ(n.value):
+                        wild = True  # an alias of the environment
+        self._envw = (keys, wild)
+        return self._envw
+
     @property
     def dirty_mod(self) -> dict:
         self._scan_attr_writes()
@@ -713,6 +766,21 @@ def _tokens(name: str) -> set:
     return {t.upper() for t in re.split(r"[^A-Za-z0-9]+|(?<=[a-z])(?=[A-Z])", name) if t}
 
 
+def _literal_keys(call: ast.Call) -> Optional[list]:
+    """The keys an `os.environ.update(...)` call sets, or None when they cannot be read."""
+    keys = []
+    for k in call.keywords:
+        if k.arg is None:
+            return None
+        keys.append(k.arg)
+    for a in call.args:
+        if isinstance(a, ast.Dict) and all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in a.keys):
+            keys.extend(k.value for k in a.keys)
+        else:
+            return None
+    return keys
+
+
 def _str_const(n) -> Optional[str]:
     return n.value if isinstance(n, ast.Constant) and isinstance(n.value, str) else None
 
@@ -728,6 +796,7 @@ class _Ev:
         self.unset = True  # an optional env read counts as unset (what ships) in total operations
         self.shadow: set = set()
         self._depth = 0
+        self.envw: dict = {}  # key -> (id of the write, value) of certain environment writes
         self.cls_node: Optional[ast.ClassDef] = None  # the class whose method this is
         self.self_name: Optional[str] = None
 
@@ -742,7 +811,7 @@ class _Ev:
         return self.mk("unknown", payload, node)
 
     def envv(self, name: str, optional: bool, node) -> Value:
-        return self.mk("env", EnvRef(name, optional), node)
+        return Value("env", EnvRef(name), self.file, getattr(node, "lineno", 0) or 0, node, self.modname, optional)
 
     def qual(self, expr: ast.AST) -> str:
         d = _dotted(expr)
@@ -940,8 +1009,9 @@ class _Ev:
     def _ev_Subscript(self, n):
         q = self.qual(n.value)
         if q in ("os.environ", "environ"):
-            k = _str_const(n.slice)
-            return self.envv(k or "?", False, n)
+            k = self._const_str(n.slice)
+            w = self._env_written(k, n)
+            return w if w is not None else self.envv(k or "?", False, n)
         base = n.value
         b = self.ev(base)
         if isinstance(b.value, _CfgRef):
@@ -951,6 +1021,25 @@ class _Ev:
         if b.state == "const" and i.state == "const":
             return self.const(b.value[i.value], n)
         return self.unk(n)
+
+    def _const_str(self, node) -> Optional[str]:
+        v = self.ev(node)
+        return v.value if v.state == "const" and isinstance(v.value, str) else None
+
+    def _env_written(self, key: Optional[str], node) -> Optional[Value]:
+        """What the code itself wrote into the environment: the written value where that is certain
+        (an unconditional module-level write, earlier in this module, that is the only write of the
+        key anywhere), unknown where something may have written it, None where nothing did."""
+        keys, wild = self.ctx.env_writes()
+        if wild or (keys and key is None):
+            return self.unk(node)
+        ids = keys.get(key) if key is not None else None
+        if not ids:
+            return None
+        rec = self.envw.get(key)
+        if rec is not None and rec[1] is not None and ids == [rec[0]]:
+            return self.const(rec[1], node)
+        return self.unk(node)
 
     def ev_slice(self, s) -> Value:
         if isinstance(s, ast.Slice):
@@ -963,7 +1052,7 @@ class _Ev:
     # -- operators --
 
     def _unset(self, v: Value) -> Value:
-        if self.unset and v.state == "env" and v.value.optional:
+        if self.unset and v.state == "env" and v.optional:
             return Value("const", None, v.file, v.line, v.node, v.module)
         return v
 
@@ -1104,6 +1193,8 @@ class _Ev:
         kind = self.ctx.app_kind(q) if q else None
         if kind:
             return self.unk(n, self._new_app(kind, n))
+        if q in _ENV_CLASSES:
+            return self.unk(n, _ObjRef(q, self._env_scheme(n)))
         return self.unk(n, _ObjRef(q) if q else None)
 
     def _new_app(self, kind: str, n: ast.Call):  # overridden by the walker
@@ -1113,8 +1204,11 @@ class _Ev:
         return self.unk(n)
 
     def _env_get(self, n):
-        name = self.ev(n.args[0]) if n.args else self.unk(n)
-        nm = name.value if name.state == "const" and isinstance(name.value, str) else "?"
+        key = self._const_str(n.args[0]) if n.args else None
+        w = self._env_written(key, n)
+        if w is not None:
+            return w
+        nm = key or "?"
         dflt = n.args[1] if len(n.args) > 1 else next((k.value for k in n.keywords if k.arg == "default"), None)
         if dflt is None or (isinstance(dflt, ast.Constant) and dflt.value is None):
             return self.envv(nm, True, n)
@@ -1141,9 +1235,24 @@ class _Ev:
             return [x.strip() for x in v.split(",")] if isinstance(v, str) else list(v)
         return v
 
+    def _env_scheme(self, n: ast.Call) -> tuple:
+        """`environ.Env(NAME=(cast, default), ...)`: (open, ((name, has_default, default), ...))."""
+        entries = []
+        for k in n.keywords:
+            if k.arg is None:
+                return (True, ())
+            v = k.value
+            if isinstance(v, (ast.Tuple, ast.List)) and len(v.elts) == 2:
+                entries.append((k.arg, True, self.ev(v.elts[1])))
+            elif isinstance(v, ast.Name) and v.id in ("bool", "int", "float", "str", "list", "tuple", "dict"):
+                entries.append((k.arg, False, None))  # a bare cast: no default
+            else:
+                entries.append((k.arg, True, self.unk(v)))  # not readable: it may carry a default
+        return (bool(n.args), tuple(entries))
+
     def _environ_obj(self, n):
         f = n.func
-        recv = None
+        recv = p = None
         if isinstance(f, ast.Attribute):
             p = self.ev(f.value).value
             if isinstance(p, _ObjRef) and p.qualified in _ENV_CLASSES:
@@ -1159,11 +1268,22 @@ class _Ev:
         if recv not in known:
             return self.unk(n)
         var = self._kw(n, "var", 0)
-        nm = _str_const(var) or "?"
+        nm = self._const_str(var) if var is not None else None
+        if self._env_written(nm, n) is not None:
+            return self.unk(n)  # the code wrote this variable (or may have): what is read is not the default
+        is_open, entries = p.scheme if p.scheme is not None else (False, ())
+        entry = next((e for e in entries if e[0] == nm), None) if nm is not None else None
+        if nm is None and (is_open or entries):
+            return self.unk(n)
         dpos = None if recv in ("__call__", "list", "get_value", "dict", "tuple") else 1
         dflt = self._kw(n, "default", dpos)
+        if dflt is None and entry is not None and entry[1]:
+            d = entry[2]
+            return self.const(d.value, n) if d.state == "const" else self.unk(n)
         if dflt is None:
-            return self.envv(nm, False, n)
+            return self.unk(n) if is_open and entry is None else self.envv(nm or "?", False, n)
+        if isinstance(dflt, ast.Constant) and dflt.value is None:
+            return self.envv(nm or "?", True, n)  # unset reads as None
         d = self.ev(dflt)
         if d.state != "const":
             return self.unk(n)
@@ -1173,10 +1293,16 @@ class _Ev:
         return self.const(d.value, n)  # django-environ returns an unparsed default as given
 
     def _decouple(self, n):
-        nm = _str_const(self._kw(n, "option", 0)) or "?"
+        opt = self._kw(n, "option", 0)
+        key = self._const_str(opt) if opt is not None else None
+        if self._env_written(key, n) is not None:
+            return self.unk(n)
+        nm = key or "?"
         dflt = self._kw(n, "default", 1)
         if dflt is None:
             return self.envv(nm, False, n)
+        if isinstance(dflt, ast.Constant) and dflt.value is None:
+            return self.envv(nm, True, n) if self._kw(n, "cast", 2) is None else self.unk(n)
         d = self.ev(dflt)
         if d.state != "const":
             return self.unk(n)
@@ -1525,7 +1651,24 @@ class _Walk(_Ev):
         v = self.lookup(f.id) if isinstance(f, ast.Name) else self._module_attr(f)
         return v.value if v is not None else None
 
+    def _env_flow(self, c: ast.Call) -> None:
+        """An unconditional module-level `os.environ.setdefault(k, v)` / `.update(k=v)`: from here
+        on, in this module, that key holds `v` (when nothing else writes it)."""
+        if self.kind != "module" or self.cond:
+            return
+        q = self.qual(c.func)
+        if q == "os.environ.setdefault" and len(c.args) == 2:
+            k, v = self._const_str(c.args[0]), self.ev(c.args[1])
+            if k is not None and k not in self.envw:
+                self.envw[k] = (id(c), v.value if v.state == "const" else None)
+        elif q == "os.environ.update":
+            for kw in c.keywords:
+                if kw.arg is not None:
+                    v = self.ev(kw.value)
+                    self.envw[kw.arg] = (id(c), v.value if v.state == "const" else None)
+
     def _call_effect(self, c: ast.Call) -> None:
+        self._env_flow(c)
         self._constructs_app(c)
         f = c.func
         if isinstance(f, ast.Attribute):
@@ -1992,6 +2135,11 @@ class _Walk(_Ev):
         elif isinstance(t, ast.Attribute):
             self._attr_store(t, vnode, v, st)
         elif isinstance(t, ast.Subscript):
+            if self.kind == "module" and not self.cond and self.qual(t.value) in ("os.environ", "environ") \
+                    and v is not None:
+                k = self._const_str(t.slice)
+                if k is not None:
+                    self.envw[k] = (id(st), v.value if v.state == "const" else None)
             self._subscript_store(t, vnode, v, st, False)
 
     def _subscript_store(self, t: ast.Subscript, vnode, v: Optional[Value], st, aug: bool) -> None:

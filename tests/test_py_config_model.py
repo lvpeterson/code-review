@@ -113,7 +113,7 @@ def test_truthy():
     assert cm.truthy(cm.Value("const", "False")) is True
     assert cm.truthy(cm.Value("const", "")) is False
     assert cm.truthy(cm.Value("const", [])) is False
-    assert cm.truthy(cm.Value("env", cm.EnvRef("X", False))) is None
+    assert cm.truthy(cm.Value("env", cm.EnvRef("X"))) is None
     assert cm.truthy(cm.Value("unknown")) is None
     assert cm.truthy(cm.Value("absent")) is None
 
@@ -990,3 +990,89 @@ def test_attribute_write_to_a_module_before_a_star_import(tmp_path):
     v = settings(tmp_path / "w", {"base.py": "DEBUG = False\n",
                                   "settings.py": "import base\nsetattr(base, name(), 1)\nfrom base import *\n"})["settings"]
     assert v.complete is False and v.get("DEBUG").state == "unknown"
+
+
+# -- fix round 1, step 4: findings 1 and 2, ruling B ------------------------------------------------
+
+
+def _setting(tmp_path, files, name="DEBUG"):
+    return settings(tmp_path, files)["settings"].get(name)
+
+
+@pytest.mark.parametrize("call,state,value", [
+    ('env("DEBUG")', "const", True),
+    ('env.bool("DEBUG")', "const", True),
+    ('env.bool("DEBUG", default=False)', "const", False),
+    ('env.bool("OTHER")', "env", None),
+    ('env("OTHER", default="x")', "const", "x"),
+    ('env.bool(name())', "unknown", None),
+])
+def test_django_environ_scheme_defaults(tmp_path, call, state, value):
+    v = _setting(tmp_path, {"settings.py": f"import environ\nenv = environ.Env(DEBUG=(bool, True), PLAIN=bool)\nDEBUG = {call}\n"})
+    assert v.state == state
+    if state == "const":
+        assert v.value == value
+
+
+def test_django_environ_scheme_from_another_module_and_unreadable_schemes(tmp_path):
+    v = _setting(tmp_path, {"envs.py": "import environ\nenv = environ.Env(DEBUG=(bool, True))\n",
+                            "settings.py": "from envs import env\nDEBUG = env.bool('DEBUG')\n"})
+    assert v.state == "const" and v.value is True
+    for i, scheme in enumerate(["**opts", "DEBUG=(bool, get())", "DEBUG=get()"]):
+        v = _setting(tmp_path / str(i), {"settings.py": f"import environ\nenv = environ.Env({scheme})\nDEBUG = env('DEBUG')\n"})
+        assert v.state == "unknown", scheme
+    v = _setting(tmp_path / "p", {"settings.py": "import environ\nenv = environ.Env(PLAIN=bool)\nDEBUG = env('DEBUG')\n"})
+    assert v.state == "env" and v.optional is False
+
+
+def test_values_the_code_writes_into_the_environment(tmp_path):
+    base = "import os\n"
+    cases = [
+        ("os.environ.setdefault('D', 'True')\nDEBUG = os.environ['D']\n", "const", "True"),
+        ("os.environ.setdefault('D', 'True')\nDEBUG = os.getenv('D')\n", "const", "True"),
+        ("os.environ['D'] = 'x'\nDEBUG = os.environ.get('D', 'd')\n", "const", "x"),
+        ("DEBUG = os.environ['D']\nos.environ.setdefault('D', 'True')\n", "unknown", None),
+        ("if get():\n    os.environ['D'] = 'x'\nDEBUG = os.environ['D']\n", "unknown", None),
+        ("def f():\n    os.environ['D'] = 'x'\nDEBUG = os.environ.get('D', 'd')\n", "unknown", None),
+        ("os.environ.update(D='1')\nDEBUG = os.environ.get('D', 'd')\n", "const", "1"),
+        ("os.putenv('D', '1')\nDEBUG = os.environ.get('D', 'd')\n", "unknown", None),
+        ("os.environ[name()] = 'x'\nDEBUG = os.environ.get('Z', 'd')\n", "unknown", None),
+        ("os.environ.update(extra())\nDEBUG = os.getenv('Z', 'd')\n", "unknown", None),
+        ("os.environ['Q'] = 'x'\nDEBUG = os.environ.get('Z', 'd')\n", "const", "d"),
+        ("os.environ['Q'] = 'x'\nDEBUG = os.environ.get(name(), 'd')\n", "unknown", None),
+    ]
+    for i, (body, state, value) in enumerate(cases):
+        v = _setting(tmp_path / str(i), {"settings.py": base + body})
+        assert (v.state, v.value) == (state, value), body
+
+
+def test_environment_writes_in_another_module_count(tmp_path):
+    files = {"wsgi.py": "import os\nos.environ.setdefault('DEBUG_FLAG', 'True')\n",
+             "settings.py": "import os\nDEBUG = os.environ.get('DEBUG_FLAG', 'False')\nOTHER = os.environ.get('NOT_WRITTEN', 'x')\n"}
+    v = settings(tmp_path, files)["settings"]
+    assert v.get("DEBUG").state == "unknown" and v.get("OTHER").value == "x"
+    files["manage.py"] = "import os\nos.environ[key()] = 'x'\n"
+    v = settings(tmp_path / "w", files)["settings"]
+    assert v.get("OTHER").state == "unknown"
+
+
+def test_decouple_and_environ_reads_of_a_written_key_are_unknown(tmp_path):
+    v = settings(tmp_path, {"settings.py": (
+        "import os, environ\nfrom decouple import config\nenv = environ.Env()\nos.environ['D'] = 'True'\n"
+        "A = config('D', default=False, cast=bool)\nB = env.bool('D', default=False)\n")})["settings"]
+    assert v.get("A").state == "unknown" and v.get("B").state == "unknown"
+
+
+def test_optional_environment_reads(tmp_path):
+    cases = [
+        ('os.getenv("X")', "env", True), ('os.environ.get("X")', "env", True), ('os.environ.get("X", None)', "env", True),
+        ('os.environ["X"]', "env", False), ('int(os.getenv("X"))', "env", False),
+        ('os.getenv("A") or os.getenv("B")', "env", True), ('config("X", default=None)', "env", True),
+        ('env("X", default=None)', "env", True), ('env("X")', "env", False), ('config("X")', "env", False),
+        ('bool(os.getenv("X"))', "const", False),
+    ]
+    for expr, state, optional in cases:
+        v = rv(tmp_path / str(abs(hash(expr))), expr)
+        assert (v.state, v.optional) == (state, optional if state == "env" else False), expr
+    v = rv(tmp_path / "copy", "Y", "Y = os.getenv('X')\n")
+    assert v.state == "env" and v.optional is True
