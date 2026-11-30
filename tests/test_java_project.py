@@ -1625,3 +1625,450 @@ def test_maven_modules_nested_too_deeply_are_noted(tmp_path, monkeypatch):
     model = fresh_model(tmp_path)
     assert any("nested deeper than 2 levels" in n for n in model.notes)
     assert {x.dir: x for x in model.modules}["a/b/c"].build_unreadable
+
+
+# == Task 1b, section A: what an edge does not bring with it =====================================================================
+
+from checks.javaengine import gradle as _gradle  # noqa: E402
+from checks.javaengine.project import Exclusion as _Ex  # noqa: E402
+
+_XG, _XA = "org.springframework.boot", "spring-boot-starter-security"
+
+
+def _x(group, artifact, certain=True, line=1):
+    return _Ex(group, artifact, certain, line)
+
+
+def _gtree(app, lib="", name="build.gradle", root="", extra=None):
+    files = {"settings.gradle": "include 'app', 'lib'", f"app/{name}": app, "lib/build.gradle": lib}
+    if root:
+        files["build.gradle"] = root
+    files.update(extra or {})
+    return files
+
+
+def _gmods(tmp_path, files):
+    write_tree(tmp_path, files)
+    return _mods(tmp_path)
+
+
+def _edge_of(tmp_path, build, name="build.gradle"):
+    return _gmods(tmp_path, _gtree(build, name=name))["app"]
+
+
+_EDGE_FORMS = {
+    "groovy-map": ("dependencies { implementation(project(':lib')) { exclude group: 'g', module: 'm' } }", "build.gradle",
+                   "lib", [_x("g", "m")]),
+    "groovy-reversed": ("dependencies { implementation(project(':lib')) { exclude module: 'm', group: 'g' } }", "build.gradle",
+                        "lib", [_x("g", "m")]),
+    "group-only": ("dependencies { implementation(project(':lib')) { exclude group: 'g' } }", "build.gradle", "lib", [_x("g", None)]),
+    "module-only": ("dependencies { implementation(project(':lib')) { exclude module: 'm' } }", "build.gradle", "lib",
+                    [_x(None, "m")]),
+    "command-form": ("dependencies { implementation project(':lib'), { exclude group: 'g', module: 'm' } }", "build.gradle",
+                     "lib", [_x("g", "m")]),
+    "parenthesised": ("dependencies { implementation(project(':lib')) { exclude(group: 'g', module: 'm') } }", "build.gradle",
+                      "lib", [_x("g", "m")]),
+    "map-literal": ("dependencies { implementation(project(':lib')) { exclude([group: 'g', module: 'm']) } }", "build.gradle",
+                    "lib", [_x("g", "m")]),
+    "kotlin-named": ('dependencies { implementation(project(":lib")) { exclude(group = "g", module = "m") } }',
+                     "build.gradle.kts", "lib", [_x("g", "m")]),
+    "kotlin-positional": ('dependencies { implementation(project(":lib")) { exclude("g", "m") } }', "build.gradle.kts", "lib",
+                          [_x("g", "m")]),
+    "kotlin-module-only": ('dependencies { implementation(project(":lib")) { exclude(module = "m") } }', "build.gradle.kts",
+                           "lib", [_x(None, "m")]),
+    "transitive-false": ("dependencies { implementation(project(':lib')) { transitive = false } }", "build.gradle", "lib",
+                         [_x(None, None)]),
+    "kotlin-is-transitive": ('dependencies { implementation(project(":lib")) { isTransitive = false } }', "build.gradle.kts",
+                             "lib", [_x(None, None)]),
+    "transitive-true": ("dependencies { implementation(project(':lib')) { transitive = true } }", "build.gradle", "lib", []),
+    "two-excludes": ("dependencies { implementation(project(':lib')) {\n exclude group: 'g', module: 'm'\n exclude group: 'h' } }",
+                     "build.gradle", "lib", [_x("g", "m", line=2), _x("h", None, line=3)]),
+    "non-literal-part": ("dependencies { implementation(project(':lib')) { exclude group: grp, module: 'm' } }", "build.gradle",
+                         "lib", [_x(None, "m", False)]),
+    "non-literal-all": ("dependencies { implementation(project(':lib')) { exclude group: \"$g\", module: \"$m\" } }",
+                        "build.gradle", "lib", [_x(None, None, False)]),
+    "unreadable": ("dependencies { implementation(project(':lib')) { exclude(spec) } }", "build.gradle", "lib",
+                   [_x(None, None, False)]),
+    "no-arguments": ("dependencies { implementation(project(':lib')) { exclude() } }", "build.gradle", "lib",
+                     [_x(None, None, False)]),
+    "extra-key": ("dependencies { implementation(project(':lib')) { exclude group: 'g', module: 'm', foo: 'x' } }", "build.gradle",
+                  "lib", [_x("g", "m", False)]),
+    "in-if": ("dependencies { implementation(project(':lib')) { if (x) { exclude group: 'g', module: 'm' } } }", "build.gradle",
+              "lib", [_x("g", "m", False)]),
+    "in-nested-block": ("dependencies { implementation(project(':lib')) { with(it) { exclude group: 'g', module: 'm' } } }",
+                        "build.gradle", "lib", [_x("g", "m", False)]),
+    "ext-on-a-string": ("dependencies { implementation 'k:art:1@jar' }", "build.gradle", "k:art", [_x(None, None)]),
+    "ext-kotlin": ('dependencies { implementation("k:art:1@aar") }', "build.gradle.kts", "k:art", [_x(None, None)]),
+    "ext-in-a-map": ("dependencies { implementation group: 'k', name: 'art', version: '1', ext: 'jar' }", "build.gradle", "k:art",
+                     [_x(None, None)]),
+    "plain-dependency": ("dependencies { implementation('k:art:1') { exclude group: 'g', module: 'm' } }", "build.gradle",
+                         "k:art", [_x("g", "m")]),
+    "typed-project": ("dependencies { implementation(projects.lib) { exclude group: 'g', module: 'm' } }", "build.gradle", "lib",
+                      [_x("g", "m")]),
+    "add-call": ("dependencies.add('implementation', project(':lib')) { exclude group: 'g', module: 'm' }", "build.gradle",
+                 "lib", [_x("g", "m", False)]),      # an `add` call is an uncertain edge, so is what it excludes
+    "near-test-config-body": ("dependencies { testImplementation(project(':lib')) { exclude group: 'g', module: 'm' } }",
+                              "build.gradle", "lib", None),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_EDGE_FORMS))
+def test_edge_exclusions_of_one_dependency(tmp_path, name):
+    build, fname, key, expected = _EDGE_FORMS[name]
+    app = _edge_of(tmp_path, build, fname)
+    if not expected:
+        assert app.edge_exclusions == {}
+    else:
+        assert app.edge_exclusions == {key: expected}
+    assert app.global_exclusions == []
+
+
+def test_the_four_confirmed_cases_record_their_exact_facts(tmp_path):
+    # 1: a Gradle project edge with exclude
+    mods = _gmods(tmp_path / "g1", _gtree(
+        f"dependencies {{ implementation(project(':lib')) {{ exclude group: '{_XG}', module: '{_XA}' }} }}",
+        lib=f"dependencies {{ implementation '{_XG}:{_XA}:3' }}"))
+    assert mods["app"].project_deps == ["lib"]
+    assert mods["app"].edge_exclusions == {"lib": [_x(_XG, _XA)]} and mods["app"].global_exclusions == []
+    assert _XA in _arts(mods["lib"].dependencies) and mods["lib"].edge_exclusions == {}
+    # 2: configurations.all { exclude }
+    mods = _gmods(tmp_path / "g2", _gtree(
+        f"configurations.all {{ exclude group: '{_XG}', module: '{_XA}' }}\ndependencies {{ implementation project(':lib') }}",
+        lib=f"dependencies {{ implementation '{_XG}:{_XA}:3' }}"))
+    assert mods["app"].project_deps == ["lib"] and mods["app"].edge_exclusions == {}
+    assert mods["app"].global_exclusions == [_x(_XG, _XA)] and mods["lib"].global_exclusions == []
+    # 3: Maven <exclusions> on a module dependency
+    exc = f"<exclusions><exclusion><groupId>{_XG}</groupId><artifactId>{_XA}</artifactId></exclusion></exclusions>"
+    mods = _gmods(tmp_path / "m3", {
+        "app/pom.xml": ("<project><groupId>com.example</groupId><artifactId>app</artifactId><dependencies><dependency>"
+                        "<groupId>com.example</groupId><artifactId>lib</artifactId>" + exc + "</dependency></dependencies></project>"),
+        "lib/pom.xml": ("<project><groupId>com.example</groupId><artifactId>lib</artifactId><dependencies><dependency>"
+                        f"<groupId>{_XG}</groupId><artifactId>{_XA}</artifactId></dependency></dependencies></project>")})
+    assert mods["app"].edge_exclusions == {"com.example:lib": [_x(_XG, _XA)]} and mods["app"].global_exclusions == []
+    # 4: an optional starter
+    mods = _gmods(tmp_path / "m4", {
+        "app/pom.xml": ("<project><groupId>com.example</groupId><artifactId>app</artifactId><dependencies><dependency>"
+                        "<groupId>com.example</groupId><artifactId>lib</artifactId></dependency></dependencies></project>"),
+        "lib/pom.xml": ("<project><groupId>com.example</groupId><artifactId>lib</artifactId><dependencies><dependency>"
+                        f"<groupId>{_XG}</groupId><artifactId>{_XA}</artifactId><optional>true</optional></dependency>"
+                        "</dependencies></project>")})
+    assert mods["lib"].optional_dependencies == [(_XG, _XA)] and _XA in _arts(mods["lib"].dependencies)
+    assert mods["app"].optional_dependencies == []
+
+
+_CONF = "exclude group: 'g', module: 'm'"
+_GLOBAL_FORMS = {
+    "all": ("configurations.all { %s }", "build.gradle", [_x("g", "m")]),
+    "configureEach": ("configurations.configureEach { %s }", "build.gradle", [_x("g", "m")]),
+    "container-all": ("configurations { all { %s } }", "build.gradle", [_x("g", "m")]),
+    "container-implementation": ("configurations { implementation { %s } }", "build.gradle", [_x("g", "m")]),
+    "dotted-runtimeClasspath": ("configurations.runtimeClasspath { %s }", "build.gradle", [_x("g", "m")]),
+    "dotted-api": ("configurations.api { %s }", "build.gradle", [_x("g", "m")]),
+    "dotted-compile": ("configurations.compile { %s }", "build.gradle", [_x("g", "m")]),
+    "dotted-runtime": ("configurations.runtime { %s }", "build.gradle", [_x("g", "m")]),
+    "dotted-runtimeOnly": ("configurations.runtimeOnly { %s }", "build.gradle", [_x("g", "m")]),
+    "statement-all": ("configurations.all.exclude group: 'g', module: 'm'", "build.gradle", [_x("g", "m")]),
+    "statement-spread": ("configurations.all*.exclude group: 'g', module: 'm'", "build.gradle", [_x("g", "m")]),
+    "statement-implementation": ("configurations.implementation.exclude group: 'g', module: 'm'", "build.gradle", [_x("g", "m")]),
+    "statement-runtimeClasspath": ("configurations.runtimeClasspath.exclude(group: 'g', module: 'm')", "build.gradle",
+                                   [_x("g", "m")]),
+    "kotlin-all": ('configurations.all { exclude(group = "g", module = "m") }', "build.gradle.kts", [_x("g", "m")]),
+    "kotlin-container": ('configurations { all { exclude(group = "g", module = "m") } }', "build.gradle.kts", [_x("g", "m")]),
+    "kotlin-implementation": ('configurations.implementation { exclude("g", "m") }', "build.gradle.kts", [_x("g", "m")]),
+    "config-transitive": ("configurations.all { transitive = false }", "build.gradle", [_x(None, None)]),
+    "kotlin-config-transitive": ("configurations.all { isTransitive = false }", "build.gradle.kts", [_x(None, None)]),
+    "other-name": ("configurations.developmentOnly { %s }", "build.gradle", [_x("g", "m", False)]),
+    "kotlin-other-name": ('configurations["custom"].exclude(group = "g", module = "m")', "build.gradle.kts", [_x("g", "m", False)]),
+    "named-call": ("configurations.named('implementation') { %s }", "build.gradle", [_x("g", "m", False)]),
+    "matching": ("configurations.matching { it.name == 'x' }.all { %s }", "build.gradle", [_x("g", "m", False)]),
+    "non-literal": ("configurations.all { exclude group: grp, module: 'm' }", "build.gradle", [_x(None, "m", False)]),
+    "if": ("if (x) { configurations.all { %s } }", "build.gradle", [_x("g", "m", False)]),
+    "afterEvaluate": ("afterEvaluate { configurations.all { %s } }", "build.gradle", [_x("g", "m", False)]),
+    "unplaceable": ("foo { %s }", "build.gradle", [_x("g", "m", False)]),
+    "receiver-unknown": ("something.exclude group: 'g', module: 'm'", "build.gradle", [_x("g", "m", False)]),
+    "plugin-callback": ("plugins.withType(JavaPlugin) { configurations.all { %s } }", "build.gradle", [_x("g", "m", False)]),
+    # near misses: test-only and compile-only configurations never reach the runtime classpath
+    "near-testImplementation": ("configurations.testImplementation { %s }", "build.gradle", []),
+    "near-testRuntimeClasspath": ("configurations.testRuntimeClasspath.exclude group: 'g', module: 'm'", "build.gradle", []),
+    "near-container-test": ("configurations { testImplementation { %s } }", "build.gradle", []),
+    "near-compileOnly": ("configurations.compileOnly { %s }", "build.gradle", []),
+    "near-compileClasspath": ("configurations.compileClasspath { %s }", "build.gradle", []),
+    "near-kotlin-test": ('configurations.testImplementation { exclude(group = "g", module = "m") }', "build.gradle.kts", []),
+    # near misses that are not dependency exclusions at all
+    "near-file-pattern": ("jar { exclude '**/*.properties' }", "build.gradle", []),
+    "near-kotlin-file-pattern": ('tasks.jar { exclude("META-INF/*.SF") }', "build.gradle.kts", []),
+    "near-excludes-name": ("configurations.all { excludes group: 'g', module: 'm' }", "build.gradle", []),
+    "near-excludeTags": ("test { excludeTags 'slow' }", "build.gradle", []),
+    "near-transitive-true": ("configurations.all { transitive = true }", "build.gradle", []),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_GLOBAL_FORMS))
+def test_module_wide_exclusions(tmp_path, name):
+    body, fname, expected = _GLOBAL_FORMS[name]
+    build = body % _CONF if "%s" in body else body
+    app = _edge_of(tmp_path, build, fname)
+    assert app.global_exclusions == expected, build
+    assert app.edge_exclusions == {}
+
+
+def test_global_exclusion_lines_are_one_based_per_token(tmp_path):
+    app = _edge_of(tmp_path, "\n\nconfigurations.all {\n  exclude group: 'g', module: 'm'\n  exclude module: 'n'\n}")
+    assert app.global_exclusions == [_x("g", "m", line=4), _x(None, "n", line=5)]
+
+
+_REPLACE_FORMS = {
+    "groovy-substitute": ("configurations.all { resolutionStrategy.dependencySubstitution { substitute module('g:m') using module('h:n:1') } }",
+                          "build.gradle", [_x("g", "m", False)]),
+    "kotlin-substitute": ('configurations.all { resolutionStrategy.dependencySubstitution { substitute(module("g:m")).using(module("h:n:1")) } }',
+                          "build.gradle.kts", [_x("g", "m", False)]),
+    "substitute-with-project": ("configurations.all { resolutionStrategy.dependencySubstitution { substitute module('g:m') using project(':lib') } }",
+                                "build.gradle", [_x("g", "m", False)]),
+    "substitute-project-side": ("configurations.all { resolutionStrategy.dependencySubstitution { substitute project(':lib') using module('h:n:1') } }",
+                                "build.gradle", [_x(None, None, False)]),
+    "substitute-non-literal": ("configurations.all { resolutionStrategy.dependencySubstitution { substitute module(x) using module('h:n:1') } }",
+                               "build.gradle", [_x(None, None, False)]),
+    "substitute-elsewhere": ("foo { substitute module('g:m') using module('h:n:1') }", "build.gradle", [_x("g", "m", False)]),
+    "eachDependency": ("configurations.all { resolutionStrategy.eachDependency { d -> if (d.requested.name == 'x') d.useTarget 'h:n:1' } }",
+                       "build.gradle", [_x(None, None, False)]),
+    "eachDependency-kotlin": ('configurations.all { resolutionStrategy.eachDependency { if (requested.name == "x") useTarget("h:n:1") } }',
+                              "build.gradle.kts", [_x(None, None, False)]),
+    "near-eachDependency-without-useTarget": ("configurations.all { resolutionStrategy.eachDependency { d -> println d } }",
+                                              "build.gradle", []),
+    "near-force": ("configurations.all { resolutionStrategy.force 'h:n:1' }", "build.gradle", []),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_REPLACE_FORMS))
+def test_replacement_is_an_uncertain_global_exclusion(tmp_path, name):
+    build, fname, expected = _REPLACE_FORMS[name]
+    app = _edge_of(tmp_path, build, fname)
+    assert app.global_exclusions == expected, build
+
+
+def test_a_project_reference_in_substitute_is_an_uncertain_edge_never_excluded(tmp_path):
+    for k, (build, fname) in enumerate([
+            ("configurations.all { resolutionStrategy.dependencySubstitution { substitute module('g:m') using project(':lib') } }",
+             "build.gradle"),
+            ("configurations.all { resolutionStrategy.dependencySubstitution { substitute project(':lib') using module('g:m:1') } }",
+             "build.gradle"),
+            ('configurations.all { resolutionStrategy.dependencySubstitution { substitute(module("g:m")).using(project(":lib")) } }',
+             "build.gradle.kts")]):
+        app = _gmods(tmp_path / str(k), _gtree(build, name=fname))["app"]
+        assert app.project_deps == [] and app.uncertain_project_deps == ["lib"], build
+    row = {r.name: r for r in _gradle.EXCLUSIONS}["substitute statement"]
+    assert "project" in row.shape.lower() and "uncertain" in row.shape.lower()
+
+
+_OWNERS = {
+    "allprojects": ("allprojects { configurations.all { %s } }", {"": [_x("g", "m")], "app": [_x("g", "m")], "lib": [_x("g", "m")]}),
+    "subprojects": ("subprojects { configurations.all { %s } }", {"": [], "app": [_x("g", "m")], "lib": [_x("g", "m")]}),
+    "project-block": ("project(':app') { configurations.all { %s } }", {"": [], "app": [_x("g", "m")], "lib": []}),
+    "project-block-dotted": ("project(':app') { configurations.runtimeClasspath.exclude group: 'g', module: 'm' }",
+                             {"": [], "app": [_x("g", "m")], "lib": []}),
+    "conditional": ("if (x) { configurations.all { %s } }", {"": [_x("g", "m", False)], "app": [_x("g", "m", False)],
+                                                              "lib": [_x("g", "m", False)]}),
+    "other-block": ("foo { configurations.all { %s } }", {"": [_x("g", "m", False)], "app": [_x("g", "m", False)],
+                                                          "lib": [_x("g", "m", False)]}),
+    "plain": ("configurations.all { %s }", {"": [_x("g", "m")], "app": [], "lib": []}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_OWNERS))
+def test_module_wide_exclusions_follow_ownership(tmp_path, name):
+    body, expected = _OWNERS[name]
+    mods = _gmods(tmp_path, _gtree("", root=body % _CONF if "%s" in body else body))
+    assert {d: m.global_exclusions for d, m in mods.items()} == expected
+
+
+def test_an_applied_script_makes_its_exclusions_uncertain(tmp_path):
+    mods = _gmods(tmp_path, _gtree("", root="apply from: 'gradle/x.gradle'",
+                                   extra={"gradle/x.gradle": "configurations.all { exclude group: 'g', module: 'm' }"}))
+    assert mods[""].global_exclusions == [_x("g", "m", False)]
+    assert mods["app"].global_exclusions == []
+
+
+def test_an_applied_script_makes_edge_exclusions_uncertain(tmp_path):
+    mods = _gmods(tmp_path, _gtree("", root="apply from: 'gradle/x.gradle'",
+                                   extra={"gradle/x.gradle": "dependencies { implementation(project(':lib')) { exclude group: 'g', module: 'm' } }"}))
+    assert mods[""].edge_exclusions == {"lib": [_x("g", "m", False)]}
+
+
+def test_allprojects_and_subprojects_deliver_edge_exclusions(tmp_path):
+    mods = _gmods(tmp_path, _gtree("", root=(
+        "subprojects { dependencies { implementation('k:art:1') { exclude group: 'g', module: 'm' } } }\n"
+        "allprojects { dependencies { implementation('j:art:1') { transitive = false } } }")))
+    assert mods["app"].edge_exclusions == {"k:art": [_x("g", "m", line=1)], "j:art": [_x(None, None, line=2)]}
+    assert mods["lib"].edge_exclusions == mods["app"].edge_exclusions
+    assert mods[""].edge_exclusions == {"j:art": [_x(None, None, line=2)]}
+
+
+def test_a_project_block_delivers_edge_exclusions_to_its_module(tmp_path):
+    mods = _gmods(tmp_path, _gtree("", root=(
+        "project(':app') { dependencies { implementation(project(':lib')) { exclude group: 'g', module: 'm' } } }")))
+    assert mods["app"].edge_exclusions == {"lib": [_x("g", "m")]}
+    assert mods["lib"].edge_exclusions == {} and mods[""].edge_exclusions == {}
+
+
+def test_a_conditional_block_makes_edge_exclusions_uncertain(tmp_path):
+    app = _edge_of(tmp_path, "if (x) { dependencies { implementation(project(':lib')) { exclude group: 'g', module: 'm' } } }")
+    assert app.edge_exclusions == {"lib": [_x("g", "m", False)]}
+    assert app.uncertain_project_deps == ["lib"] and app.project_deps == []
+
+
+def test_unbalanced_text_turns_every_exclude_token_into_an_entry(tmp_path):
+    root = ("configurations.all {\n  exclude group: 'g', module: 'm'\n  exclude module: 'n'\n"
+            "  transitive = false\n  foo.isTransitive = true\n")
+    mods = _gmods(tmp_path, _gtree("", root=root))
+    entries = mods[""].global_exclusions
+    assert [e.line for e in entries] == [2, 3, 4, 5]
+    assert all((e.group, e.artifact, e.certain) == (None, None, False) for e in entries)
+    assert mods[""].build_unreadable
+
+
+def test_unbalanced_text_counts_tokens_not_strings_or_comments(tmp_path):
+    root = "// exclude in a comment\nx = 'exclude in a string'\nfoo {\n  exclude group: 'g'\n"
+    entries = _gmods(tmp_path, _gtree("", root=root))[""].global_exclusions
+    assert [e.line for e in entries] == [4]
+
+
+def test_an_edge_exclusion_in_unbalanced_text_is_not_lost(tmp_path):
+    app = _edge_of(tmp_path, "dependencies { implementation(project(':lib')) { exclude group: 'g', module: 'm' ")
+    assert app.global_exclusions and all(not e.certain for e in app.global_exclusions)
+    assert app.build_unreadable
+
+
+def test_two_declarations_of_one_edge_with_different_exclusions_are_uncertain(tmp_path):
+    app = _edge_of(tmp_path, "dependencies {\n implementation(project(':lib')) { exclude group: 'g', module: 'm' }\n"
+                             " runtimeOnly project(':lib')\n}")
+    assert app.edge_exclusions == {"lib": [_x("g", "m", False, 2)]}
+    app = _edge_of(tmp_path / "same", "dependencies {\n implementation(project(':lib')) { exclude group: 'g', module: 'm' }\n"
+                                      " runtimeOnly(project(':lib')) { exclude group: 'g', module: 'm' }\n}")
+    assert [(e.group, e.artifact, e.certain) for e in app.edge_exclusions["lib"]] == [("g", "m", True)]
+
+
+def test_an_unresolved_project_edge_keeps_its_exclusions_as_uncertain_global(tmp_path):
+    app = _edge_of(tmp_path, "dependencies { implementation(project(':nope')) { exclude group: 'g', module: 'm' } }")
+    assert app.unresolved_project_deps == [":nope"]
+    assert app.global_exclusions == [_x("g", "m", False)] and app.edge_exclusions == {}
+
+
+def test_test_configuration_bodies_and_unknown_dependencies_are_handled(tmp_path):
+    app = _edge_of(tmp_path, "dependencies { testImplementation(project(':lib')) { exclude group: 'g', module: 'm' } }")
+    assert app.edge_exclusions == {} and app.global_exclusions == []
+    app = _edge_of(tmp_path / "unk", "dependencies { implementation(libs.x) { exclude group: 'g', module: 'm' } }")
+    assert app.edge_exclusions == {} and app.global_exclusions == [_x("g", "m", False)]
+
+
+# -- Maven ------------------------------------------------------------------------------------------------------------------
+
+def _mdep(g, a, extra=""):
+    return f"<dependency><groupId>{g}</groupId><artifactId>{a}</artifactId>{extra}</dependency>"
+
+
+def _mpom(art, deps="", parent="", extra=""):
+    return (f"<project>{parent}<groupId>com.example</groupId><artifactId>{art}</artifactId>{extra}"
+            f"<dependencies>{deps}</dependencies></project>")
+
+
+def _mexc(*pairs):
+    inner = "".join("<exclusion>" + (f"<groupId>{g}</groupId>" if g is not None else "")
+                    + (f"<artifactId>{a}</artifactId>" if a is not None else "") + "</exclusion>" for g, a in pairs)
+    return f"<exclusions>{inner}</exclusions>"
+
+
+_MAVEN_FORMS = {
+    "plain": ([("g", "m")], [("g", "m", True)]),
+    "wildcard-group": ([("*", "m")], [(None, "m", True)]),
+    "wildcard-artifact": ([("g", "*")], [("g", None, True)]),
+    "wildcard-both": ([("*", "*")], [(None, None, True)]),
+    "placeholder-group": ([("${grp}", "m")], [(None, "m", False)]),
+    "placeholder-artifact": ([("g", "${art}")], [("g", None, False)]),
+    "missing-group": ([(None, "m")], [(None, "m", False)]),
+    "missing-artifact": ([("g", None)], [("g", None, False)]),
+    "missing-both": ([(None, None)], [(None, None, False)]),
+    "two": ([("g", "m"), ("h", "n")], [("g", "m", True), ("h", "n", True)]),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_MAVEN_FORMS))
+def test_maven_exclusion_forms(tmp_path, name):
+    pairs, expected = _MAVEN_FORMS[name]
+    mods = _gmods(tmp_path, {"app/pom.xml": _mpom("app", _mdep("com.example", "lib", _mexc(*pairs))),
+                             "lib/pom.xml": _mpom("lib")})
+    got = mods["app"].edge_exclusions["com.example:lib"]
+    assert [(e.group, e.artifact, e.certain) for e in got] == expected
+    assert mods["app"].global_exclusions == []
+
+
+def test_maven_exclusion_lines_follow_the_pom(tmp_path):
+    pom = ("<project>\n<groupId>com.example</groupId><artifactId>app</artifactId>\n<dependencies>\n<dependency>\n"
+           "<groupId>com.example</groupId><artifactId>lib</artifactId>\n<exclusions>\n<exclusion><groupId>g</groupId>"
+           "<artifactId>m</artifactId></exclusion>\n<exclusion><groupId>h</groupId><artifactId>n</artifactId></exclusion>\n"
+           "</exclusions>\n</dependency>\n</dependencies>\n</project>")
+    mods = _gmods(tmp_path, {"app/pom.xml": pom, "lib/pom.xml": _mpom("lib")})
+    assert [(e.group, e.artifact, e.line) for e in mods["app"].edge_exclusions["com.example:lib"]] == [("g", "m", 7), ("h", "n", 8)]
+
+
+def test_maven_exclusions_in_a_comment_do_not_shift_lines(tmp_path):
+    pom = ("<project>\n<!-- <exclusion> -->\n<dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>\n"
+           "<exclusions>\n<exclusion><groupId>x</groupId><artifactId>y</artifactId></exclusion></exclusions></dependency>"
+           "</dependencies></project>")
+    mods = _gmods(tmp_path, {"app/pom.xml": pom})
+    assert [e.line for e in mods["app"].edge_exclusions["g:a"]] == [5]
+
+
+def test_maven_parent_dependencies_carry_their_edge_exclusions(tmp_path):
+    parent = ("<parent><groupId>com.example</groupId><artifactId>top</artifactId><version>1</version>"
+              "<relativePath>../pom.xml</relativePath></parent>")
+    mods = _gmods(tmp_path, {
+        "pom.xml": ("<project><groupId>com.example</groupId><artifactId>top</artifactId><modules><module>app</module>"
+                    "<module>lib</module></modules><dependencies>" + _mdep("com.example", "lib", _mexc(("g", "m")))
+                    + "</dependencies></project>"),
+        "app/pom.xml": _mpom("app", parent=parent), "lib/pom.xml": _mpom("lib", parent=parent)})
+    assert [(e.group, e.artifact, e.certain) for e in mods["app"].edge_exclusions["com.example:lib"]] == [("g", "m", True)]
+    assert mods["app"].inherited_dependencies and list(mods[""].edge_exclusions) == ["com.example:lib"]
+
+
+def test_maven_profile_and_special_type_exclusions_are_uncertain_and_test_scope_is_dropped(tmp_path):
+    pom = ("<project><groupId>com.example</groupId><artifactId>app</artifactId><profiles><profile><dependencies>"
+           + _mdep("com.example", "lib", _mexc(("g", "m"))) + "</dependencies></profile></profiles><dependencies>"
+           + _mdep("k", "other", "<type>pom</type>" + _mexc(("g", "m"))) + _mdep("t", "tested", "<scope>test</scope>" + _mexc(("g", "m")))
+           + "</dependencies></project>")
+    app = _gmods(tmp_path, {"app/pom.xml": pom})["app"]
+    assert {k: [(e.group, e.artifact, e.certain) for e in v] for k, v in app.edge_exclusions.items()} == {
+        "k:other": [("g", "m", False)], "com.example:lib": [("g", "m", False)]}
+
+
+def test_maven_dependency_management_exclusions_may_apply_to_a_declaration(tmp_path):
+    pom = ("<project><groupId>com.example</groupId><artifactId>app</artifactId><dependencyManagement><dependencies>"
+           + _mdep("com.example", "lib", _mexc(("g", "m"))) + "</dependencies></dependencyManagement><dependencies>"
+           + _mdep("com.example", "lib") + "</dependencies></project>")
+    app = _gmods(tmp_path, {"app/pom.xml": pom})["app"]
+    assert [(e.group, e.artifact, e.certain) for e in app.edge_exclusions["com.example:lib"]] == [("g", "m", False)]
+
+
+def test_maven_optional_forms(tmp_path):
+    deps = (_mdep("a", "yes", "<optional>true</optional>") + _mdep("a", "no", "<optional>false</optional>")
+            + _mdep("a", "holder", "<optional>${opt}</optional>") + _mdep("a", "none")
+            + _mdep("a", "upper", "<optional> TRUE </optional>") + _mdep("a", "testy", "<optional>true</optional><scope>test</scope>"))
+    app = _gmods(tmp_path, {"app/pom.xml": _mpom("app", deps)})["app"]
+    assert app.optional_dependencies == [("a", "yes"), ("a", "holder"), ("a", "upper")]
+    assert {"yes", "no", "holder", "none"} <= set(_arts(app.dependencies))
+
+
+def test_maven_optional_is_inherited_with_the_dependency(tmp_path):
+    parent = "<parent><groupId>com.example</groupId><artifactId>top</artifactId><version>1</version></parent>"
+    mods = _gmods(tmp_path, {
+        "pom.xml": ("<project><groupId>com.example</groupId><artifactId>top</artifactId><modules><module>app</module></modules>"
+                    "<dependencies>" + _mdep("a", "opt", "<optional>true</optional>") + "</dependencies></project>"),
+        "app/pom.xml": _mpom("app", parent=parent)})
+    assert mods[""].optional_dependencies == [("a", "opt")] and mods["app"].optional_dependencies == [("a", "opt")]
+
+
+def test_new_module_fields_have_defaults():
+    from checks.javaengine.project import Module
+    m = Module(name="x", dir="x", source_roots=[], build_file=None, dependencies=[])
+    assert m.edge_exclusions == {} and m.global_exclusions == [] and m.optional_dependencies == []
+    e = _Ex(None, None, False, 1)
+    assert (e.group, e.artifact, e.certain, e.line) == (None, None, False, 1)

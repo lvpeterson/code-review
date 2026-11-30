@@ -9,6 +9,7 @@ import os
 import posixpath
 import re
 import xml.etree.ElementTree as ET
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,6 +28,16 @@ _GRADLE_SCRIPTS = {"build.gradle.kts", "settings.gradle.kts"}
 _GRADLE_BUILD_NAMES = ("build.gradle.kts", "build.gradle")
 _MAX_MODULE_DEPTH = 100    # nested Maven <modules> beyond this are not followed
 _MAX_APPLY_DEPTH = 20     # `apply from` chains longer than this are not followed
+
+
+@dataclass(frozen=True)
+class Exclusion:
+    """A dependency exclusion: `group`/`artifact` None means any; `certain` False means it is
+    conditional, non-literal or may not apply."""
+    group: str | None
+    artifact: str | None
+    certain: bool
+    line: int
 
 
 @dataclass
@@ -61,6 +72,13 @@ class Module:
     # Why this module's build facts cannot be trusted (a build, settings, applied script or POM that
     # could not be read, parsed or balanced): its dependencies and security are unknown.
     build_unreadable: str | None = None
+    # Exclusions on one dependency edge, keyed by the module dir (a resolved project edge) or by
+    # "group:artifact"; only keys with at least one exclusion appear, in order of first appearance.
+    edge_exclusions: dict[str, list[Exclusion]] = field(default_factory=dict)
+    # Exclusions that apply to everything on the module's runtime classpath.
+    global_exclusions: list[Exclusion] = field(default_factory=list)
+    # (group, artifact) of Maven dependencies marked optional: they count for this module only.
+    optional_dependencies: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def effective_dependencies(self) -> list[tuple[str, str, str | None]]:
@@ -163,11 +181,34 @@ def _child_text(el: ET.Element, name: str) -> str | None:
     return None
 
 
+_EXCLUSION_TAG = re.compile(r"<(?:[\w.\-]+:)?exclusion(?=[\s/>])")
+_XML_HIDDEN = re.compile(r"<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>", re.S)
+
+
+def _tag_exclusion_lines(root: ET.Element, text: str) -> None:
+    """Put the 1-based source line on every <exclusion> element (as the `_line` attribute): the n-th
+    start tag in the text, comments and CDATA blanked out, is the n-th element in document order."""
+    cleaned = _XML_HIDDEN.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+    starts = [m.start() for m in _EXCLUSION_TAG.finditer(cleaned)]
+    elements = [e for e in root.iter() if isinstance(e.tag, str) and _local(e.tag) == "exclusion"]
+    if len(starts) != len(elements):
+        return
+    newlines = [i for i, ch in enumerate(cleaned) if ch == "\n"]
+    for el, start in zip(elements, starts):
+        el.set("_line", str(bisect_left(newlines, start) + 1))
+
+
 def _parse_pom(path: Path) -> ET.Element | None:
     try:
-        return ET.fromstring(read_text_safe(path))
+        text = read_text_safe(path)
+        root = ET.fromstring(text)
     except Exception:       # ParseError, but also anything odd in the text: the POM is unreadable
         return None
+    try:
+        _tag_exclusion_lines(root, text)
+    except Exception:       # the lines are only informative
+        pass
+    return root
 
 
 def _rel_join(base: str, sub: str) -> str | None:
@@ -190,9 +231,46 @@ def _pom_modules(pom: ET.Element) -> list[str]:
 
 
 _Dep = tuple[str, str, str | None]
+_ExclTuple = tuple["str | None", "str | None", bool, int]     # (group, artifact, certain, line)
 
 
-def _pom_dep_list(block: ET.Element, certain: list[_Dep], uncertain: list[_Dep]) -> None:
+@dataclass
+class _PomDep:
+    ga: tuple[str, str]       # (group, artifact) as declared; the group is "" when omitted
+    sure: bool                # a plain compile/runtime jar dependency outside any profile
+    excl: list                # _ExclTuple per <exclusion>
+    optional: bool            # <optional>true</optional>, or a ${...} value that could be true
+
+
+def _pom_exclusions(dep: ET.Element) -> list[_ExclTuple]:
+    """The <exclusions> of one dependency: `*` means any, a placeholder or a missing element is uncertain."""
+    out: list[_ExclTuple] = []
+    for exclusions in _children(dep, "exclusions"):
+        for ex in _children(exclusions, "exclusion"):
+            certain = True
+            parts: list[str | None] = []
+            for name in ("groupId", "artifactId"):
+                text = _child_text(ex, name)
+                if text is None or "${" in text:
+                    certain = False
+                    parts.append(None)
+                else:
+                    parts.append(None if text == "*" else text)
+            try:
+                line = int(ex.get("_line", "1"))
+            except ValueError:
+                line = 1
+            out.append((parts[0], parts[1], certain, line))
+    return out
+
+
+def _pom_optional(dep: ET.Element) -> bool:
+    text = (_child_text(dep, "optional") or "").lower()
+    return text == "true" or "${" in text
+
+
+def _pom_dep_list(block: ET.Element, certain: list[_Dep], uncertain: list[_Dep],
+                  infos: list[_PomDep] | None = None) -> None:
     for dep in _children(block, "dependency"):
         group = _child_text(dep, "groupId")
         artifact = _child_text(dep, "artifactId")
@@ -208,19 +286,34 @@ def _pom_dep_list(block: ET.Element, certain: list[_Dep], uncertain: list[_Dep])
         sure = (scope in (None, "compile", "runtime") and typ in ("", "jar")
                 and classifier not in ("tests", "test", "test-jar"))
         (certain if sure else uncertain).append(entry)
+        if infos is not None:
+            infos.append(_PomDep((entry[0], artifact), sure and certain is not uncertain,
+                                 _pom_exclusions(dep), _pom_optional(dep)))
 
 
-def _pom_dependencies(pom: ET.Element) -> tuple[list[_Dep], list[_Dep]]:
+def _pom_dependencies(pom: ET.Element, infos: list[_PomDep] | None = None) -> tuple[list[_Dep], list[_Dep]]:
     """(certain, uncertain): test scope is dropped, profile dependencies are uncertain."""
     certain: list[_Dep] = []
     uncertain: list[_Dep] = []
     for block in _children(pom, "dependencies"):
-        _pom_dep_list(block, certain, uncertain)
+        _pom_dep_list(block, certain, uncertain, infos)
     for profiles in _children(pom, "profiles"):
         for profile in _children(profiles, "profile"):
             for block in _children(profile, "dependencies"):
-                _pom_dep_list(block, uncertain, uncertain)
+                _pom_dep_list(block, uncertain, uncertain, infos)
     return certain, uncertain
+
+
+def _pom_managed(pom: ET.Element) -> dict[tuple[str, str], list[_ExclTuple]]:
+    """Exclusions in <dependencyManagement>, by (group, artifact): they may apply to a declaration."""
+    out: dict[tuple[str, str], list[_ExclTuple]] = {}
+    for mgmt in _children(pom, "dependencyManagement"):
+        for block in _children(mgmt, "dependencies"):
+            for dep in _children(block, "dependency"):
+                artifact = _child_text(dep, "artifactId")
+                if artifact:
+                    out.setdefault((_child_text(dep, "groupId") or "", artifact), []).extend(_pom_exclusions(dep))
+    return out
 
 
 def _pom_packaging(pom: ET.Element) -> str | None:
@@ -533,15 +626,29 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     artifact_ids: dict[str, str | None] = {d: posixpath.basename(d) or None for d in mod_dirs}
     external: dict[str, str | None] = {d: None for d in mod_dirs}
     pom_own: dict[str, tuple[list[_Dep], list[_Dep]]] = {}
+    pom_infos: dict[str, list[_PomDep]] = {}
+    pom_managed: dict[str, dict[tuple[str, str], list[_ExclTuple]]] = {}
+    # per module and edge key: one list of exclusions per declaration of that edge
+    decls: dict[str, dict[str, list[list[Exclusion]]]] = {d: {} for d in mod_dirs}
+    global_ex: dict[str, list[Exclusion]] = {d: [] for d in mod_dirs}
+    optional: dict[str, list[tuple[str, str]]] = {d: [] for d in mod_dirs}
+
+    def declare(target: str, key: str, excl: list, unc: bool) -> None:
+        decls[target].setdefault(key, []).append(
+            [Exclusion(g, a, bool(c) and not unc, line) for g, a, c, line in excl])
+
     for dir_rel, pom in poms.items():
         artifact_ids[dir_rel] = _child_text(pom, "artifactId") or artifact_ids[dir_rel]
-        pom_own[dir_rel] = _pom_dependencies(pom)
+        pom_infos[dir_rel] = []
+        pom_own[dir_rel] = _pom_dependencies(pom, pom_infos[dir_rel])
+        pom_managed[dir_rel] = _pom_managed(pom)
         own[dir_rel].extend(pom_own[dir_rel][0])
         uncertain[dir_rel].extend(pom_own[dir_rel][1])
         packaging[dir_rel] = _pom_packaging(pom)
         group_ids[dir_rel] = _pom_group_id(pom)
     for dir_rel, pom in poms.items():
         visited = {dir_rel}
+        chain = [dir_rel]
         cur = _pom_parent_dir(dir_rel, pom, poms)
         if cur is None:
             ext = _external_parent(pom)
@@ -551,28 +658,52 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                              "dependencies it adds are unknown")
         while cur is not None and cur not in visited:
             visited.add(cur)
+            chain.append(cur)
             inherited[dir_rel].extend(pom_own[cur][0])
             uncertain[dir_rel].extend(pom_own[cur][1])
             nxt = _pom_parent_dir(cur, poms[cur], poms)
             if nxt is None and external[dir_rel] is None:
                 external[dir_rel] = _external_parent(poms[cur])
             cur = nxt
+        managed: dict[tuple[str, str], list[_ExclTuple]] = {}
+        for d in chain:
+            for ga, excl in pom_managed[d].items():
+                managed.setdefault(ga, []).extend(excl)
+        for d in chain:                 # own dependencies first, then the ones inherited from the parents
+            for info in pom_infos[d]:
+                maybe = [(g, a, False, line) for g, a, _c, line in managed.get(info.ga, [])]
+                declare(dir_rel, f"{info.ga[0]}:{info.ga[1]}", list(info.excl) + maybe, not info.sure)
+                if info.optional and info.ga not in optional[dir_rel]:
+                    optional[dir_rel].append(info.ga)
 
     def deliver(target: str, c: gradle.Claim, bucket: str, bases: list[str]) -> None:
+        unc = bucket == "uncertain"
+        eff = list(c.excl) + list(c.shared or [])
+        if c.kind == "gexcl":
+            g, a, line = c.gexcl
+            global_ex[target].append(Exclusion(g, a, not unc, line))
+            return
+        lost: list = []         # exclusions of an edge that has no key: they stay, uncertain, module-wide
         if c.kind == "dep":
             {"own": own, "inherited": inherited, "uncertain": uncertain}[bucket][target].append(c.dep)
+            declare(target, f"{c.dep[0]}:{c.dep[1]}", eff, unc)
         elif c.kind == "unres":
             unresolved[target].append(c.text)
+            lost = eff
         else:
             kind, value = c.ref
             found = [resolve_project(b, kind, value) for b in bases]
             dirs = sorted({d for d in found if d is not None and d != target})
             if not any(found):
                 unresolved[target].append(value if kind == "path" else f"projects.{value}")
-            elif all(found) and len(set(found)) == 1 and bucket != "uncertain":
-                pdeps[target].extend(dirs)
+                lost = eff
             else:
-                pdeps_unc[target].extend(dirs)
+                sure = all(found) and len(set(found)) == 1 and not unc
+                (pdeps if sure else pdeps_unc)[target].extend(dirs)
+                for d in dirs:
+                    declare(target, d, eff, not sure)
+        for g, a, _c, line in lost:
+            global_ex[target].append(Exclusion(g, a, False, line))
 
     def below(decl: str) -> list[tuple[str, str]]:
         return [(m, r) for m in sorted(mod_dirs) if (r := relation(decl, m))]
@@ -664,7 +795,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             nonlit.setdefault(rel, []).extend(scan.nonlit)
         bases = bases_of(dir_rel)
         placements: dict[tuple, list] = {}
-        for c in scan.claims:
+        for c in scan.claims + scan.excls:
             if c.placed:
                 outer = extra_outer + c.heads
             else:
@@ -770,8 +901,23 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                                + uncertain[dir_rel]):
                     pdeps_unc[dir_rel].append(other)
 
+    def merge(lists: list[list[Exclusion]]) -> list[Exclusion]:
+        """One entry per (group, artifact); certain only when every declaration of the edge has it, certain."""
+        order: list[tuple] = []
+        for lst in lists:
+            for e in lst:
+                if (e.group, e.artifact) not in order:
+                    order.append((e.group, e.artifact))
+        out = []
+        for key in order:
+            first = next(e for lst in lists for e in lst if (e.group, e.artifact) == key)
+            every = all(any((e.group, e.artifact) == key and e.certain for e in lst) for lst in lists)
+            out.append(Exclusion(key[0], key[1], every, first.line))
+        return out
+
     modules: list[Module] = []
     for dir_rel in sorted(mod_dirs):
+        edge_ex = {k: merged for k, v in decls[dir_rel].items() if (merged := merge(v))}
         build_file = mod_dirs[dir_rel] or build_files.get(dir_rel)
         roots: list[str] = []
         prefix = f"{dir_rel}/" if dir_rel else ""
@@ -793,7 +939,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             uncertain_project_deps=sorted(set(pdeps_unc[dir_rel])),
             group_id=group_ids[dir_rel], packaging=packaging[dir_rel],
             external_parent=external[dir_rel], packaging_uncertain=packaging_unc[dir_rel],
-            build_unreadable=unreadable.get(dir_rel)))
+            build_unreadable=unreadable.get(dir_rel), edge_exclusions=edge_ex,
+            global_exclusions=global_ex[dir_rel], optional_dependencies=optional[dir_rel]))
     return modules, notes
 
 

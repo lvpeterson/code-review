@@ -33,7 +33,9 @@ of `substitute` and `exclude`, all covered below.
                                           `configurations.<n>.resolutionStrategy.force ARGS`  block; the second anywhere
  forcedModules statement   assignment     `resolutionStrategy.forcedModules = RHS` (same two  same as `force statement`
                                           chains)
- substitute statement      call           `substitute ARGS` (with a `.using(...)` tail)       inside a `dependencySubstitution { }`
+ substitute statement      call           `substitute ARGS` (with a `.using(...)` tail);      inside a `dependencySubstitution { }`
+                                          a `project(...)` or `projects.x` in it is NOT
+                                          excluded: it is an uncertain project edge
  exclude statement         call           `exclude ARGS`, `configurations.<n>.exclude ARGS`   the bare form in a dependency's own
                                                                                               closure or a `configurations` block;
                                                                                               the dotted form anywhere
@@ -87,7 +89,9 @@ EXCLUSIONS = (
     Exclusion("force statement", "call", "resolutionStrategy.force ARGS", "configurations block"),
     Exclusion("forcedModules statement", "assignment", "resolutionStrategy.forcedModules = RHS",
               "configurations block"),
-    Exclusion("substitute statement", "call", "substitute ARGS", "dependencySubstitution block"),
+    Exclusion("substitute statement", "call",
+              "substitute ARGS (a project(...) reference in it is an uncertain edge, never excluded)",
+              "dependencySubstitution block"),
     Exclusion("exclude statement", "call", "exclude ARGS | configurations.<name>.exclude ARGS",
               "dependency closure or configurations block"),
     Exclusion("test configuration", "configuration", "<test config> ARGS | add('<test config>', ARGS)",
@@ -564,6 +568,9 @@ class Claim:
     ref: tuple[str, str] | None = None   # ("path"|"typed", value)
     text: str = ""
     receiver: str | None = None     # project path named as the receiver (`project(':x').dependencies`)
+    excl: list = field(default_factory=list)       # own edge exclusions: (group, artifact, certain, line)
+    shared: list | None = None      # exclusions from the body of the statement (shared by its items)
+    gexcl: tuple | None = None      # kind "gexcl": (group, artifact, line) of a module-wide exclusion
 
 
 @dataclass
@@ -594,6 +601,7 @@ class BuildScan:
     ledger: dict = field(default_factory=dict)   # token pos -> "certain"|"uncertain"|"unresolved"|"excluded:<reason>"
     duplicates: int = 0                          # tokens claimed more than once (a bug when non-zero)
     issues: list = field(default_factory=list)   # notes the caller prefixes with the file name
+    excls: list = field(default_factory=list)    # module-wide exclusion claims (kind "gexcl"), placed like claims
 
 
 @dataclass
@@ -619,6 +627,12 @@ _DECL = frozenset({"def", "val", "var", "final", "fun", "class", "const", "latei
 _TASK_ORDER = frozenset({"dependsOn", "mustRunAfter", "shouldRunAfter", "finalizedBy"})
 _TASK_ROWS = {**{n: "task ordering" for n in _TASK_ORDER}, "evaluationDependsOn": "evaluationDependsOn"}
 _ASSIGN = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="})
+_FACT_NAMES = frozenset({"exclude", "transitive", "isTransitive", "setTransitive", "substitute", "useTarget"})
+_TRANSITIVE_NAMES = frozenset({"transitive", "isTransitive", "setTransitive"})
+# configurations whose exclusions reach the runtime classpath; test-only and compile-only ones never do
+_CERTAIN_CFG = frozenset({"all", "configureEach", "runtimeClasspath", "implementation", "api", "compile",
+                          "runtime", "runtimeOnly"})
+_COMPILE_ONLY_CFG = frozenset({"compileOnly", "compileOnlyApi", "compileClasspath", "annotationProcessor"})
 _MAP_KEYS = frozenset({"group", "name", "version", "classifier", "ext"})
 _REF_RECEIVERS = frozenset({"dependencies", "projectDir", "buildFileName", "apply", "pluginManager"})
 _OK_CONFIGS = frozenset({"default", "runtimeElements", "apiElements"})
@@ -809,6 +823,8 @@ class _Ctx:
     excluded: str | None = None
     exempt: bool = False           # configuration body of one dependency
     receiver: str | None = None
+    edge: list | None = None       # the exclusions of the dependency whose body this is (a sink for test configs)
+    edge_certain: bool = True      # False below a control statement or a nested block of that body
 
 
 @dataclass
@@ -1038,6 +1054,9 @@ class _Analyzer:
         self.ledger: dict[int, str] = {}
         self.dups = 0
         self._apply_seen: set[int] = set()
+        self._fact_seen: set[int] = set()
+        self.excls: list[Claim] = []
+        self._newlines: list[int] | None = None
 
     # -- bookkeeping --------------------------------------------------------------------------
     def _issue(self, msg: str) -> None:
@@ -1057,14 +1076,24 @@ class _Analyzer:
             if t.kind == "str" and t.inner:
                 self.leftover(Stmt(t.inner, [], False), 0, len(t.inner), ctx)
 
-    def _claim(self, kind: str, ctx: _Ctx, certain: bool, toks: list, pos: int, **kw) -> None:
+    def _claim(self, kind: str, ctx: _Ctx, certain: bool, toks: list, pos: int, **kw) -> Claim | None:
         self._inner(toks, ctx)
         if ctx.excluded:
             self._mark(toks, "excluded:" + ctx.excluded)
-            return
+            return None
         status = "unresolved" if kind == "unres" else ("certain" if certain else "uncertain")
         self._mark(toks, status)
-        self.claims.append(Claim(kind, certain, ctx.heads, ctx.placed, pos, receiver=ctx.receiver, **kw))
+        claim = Claim(kind, certain, ctx.heads, ctx.placed, pos, receiver=ctx.receiver, **kw)
+        if kind == "dep" and toks and toks[0].kind == "str" and "@" in toks[0].masked:
+            claim.excl.append((None, None, True, self._line(toks[0].pos)))      # `g:a:1@jar`: artifact only
+        self.claims.append(claim)
+        return claim
+
+    def _line(self, pos: int) -> int:
+        """1-based line of a text position."""
+        if self._newlines is None:
+            self._newlines = [i for i, ch in enumerate(self.text) if ch == "\n"]
+        return bisect_left(self._newlines, pos) + 1
 
     def src(self, T: list, lo: int, hi: int) -> str:
         return _src(self.text, T, lo, hi)
@@ -1080,9 +1109,9 @@ class _Analyzer:
     def _controlled(self, st: Stmt, ctx: _Ctx) -> None:
         T = st.toks
         if ctx.mode == "general":
-            c2 = replace(ctx, nested=True, heads=ctx.heads + ("?control",))
+            c2 = replace(ctx, nested=True, heads=ctx.heads + ("?control",), edge_certain=False)
         else:
-            c2 = replace(ctx, nested=True)
+            c2 = replace(ctx, nested=True, edge_certain=False)
         cuts = [0]
         depth = 0
         for i, t in enumerate(T):
@@ -1106,6 +1135,8 @@ class _Analyzer:
             return
         if ctx.mode == "deps":
             self._aliases(T)
+        if not ctx.excluded:
+            self._facts(st, ctx)
         if ctx.excluded:
             self.leftover(st, 0, len(T), ctx)
             return
@@ -1163,9 +1194,12 @@ class _Analyzer:
         if hi >= n:
             return
         if hi == n - 1 and T[hi].kind == "block":
-            if ctx.mode == "deps":
-                c2 = replace(ctx, nested=True, exempt=row.kind == "configuration")
-                self.walk(st.blocks[T[hi].index].stmts, c2)
+            if row.kind == "configuration":
+                # the body of a test or buildscript dependency: its exclusions never reach the runtime classpath
+                self.walk(st.blocks[T[hi].index].stmts,
+                          replace(ctx, nested=True, exempt=True, edge=[], edge_certain=True))
+            elif ctx.mode == "deps":
+                self.walk(st.blocks[T[hi].index].stmts, replace(ctx, nested=True, exempt=False))
             else:
                 self._block(st, hi, ctx)
         else:
@@ -1377,6 +1411,223 @@ class _Analyzer:
             elif name in ("plugin", "type") and lo < hi:
                 self._apply_plugin(S, lo, hi, receiver, ctx, pos)
 
+    # -- exclusions and replacements (facts for the project model) ------------------------------------
+    @staticmethod
+    def _cfg_class(name: str | None) -> str:
+        """How a configuration name counts: "certain" (the runtime classpath), "skip" (test-only and
+        compile-only) or "uncertain" (any other or unreadable name)."""
+        if name is None:
+            return "uncertain"
+        if name in _CERTAIN_CFG:
+            return "certain"
+        if is_test_config(name) or name in _COMPILE_ONLY_CFG:
+            return "skip"
+        return "uncertain"
+
+    @staticmethod
+    def _cfg_from_heads(heads: tuple) -> tuple[str | None, int | None]:
+        """(configuration name or None when unreadable, index of the `configurations` head) of the
+        innermost configuration block structure the statement sits in; (None, None) when it sits in none."""
+        for k, h in enumerate(heads):
+            if h == "configurations":
+                rest = heads[k + 1:]
+                return (rest[0] if len(rest) == 1 and _ID.fullmatch(rest[0]) else None), k
+            if h.startswith("configurations."):
+                name = h[len("configurations."):]
+                return (name if len(heads) == k + 1 and _ID.fullmatch(name) else None), k
+        return None, None
+
+    @staticmethod
+    def _owner_heads(heads: tuple) -> tuple:
+        """The heads that own a configuration-level fact: everything outside the configuration blocks."""
+        for k, h in enumerate(heads):
+            if h == "configurations" or h.startswith("configurations.") \
+                    or h.split(".", 1)[0] in ("resolutionStrategy", "eachDependency", "dependencySubstitution"):
+                return heads[:k]
+        return heads
+
+    @staticmethod
+    def _prefix(T: list, i: int) -> list[str] | None:
+        """Names of the dotted chain that starts the statement and ends right before T[i] (empty when T[i]
+        starts it), or None when T[i] is anywhere else (after an operator, a call or an index)."""
+        names: list[str] = []
+        j = i
+        while j >= 2 and T[j - 1].kind == "op" and T[j - 1].text in (".", "?.", "*.") and T[j - 2].kind == "id":
+            names.append(T[j - 2].name)
+            j -= 2
+        if j != 0:
+            return None
+        names.reverse()
+        return names
+
+    def _arg_range(self, T: list, i: int) -> tuple[int, int] | None:
+        """Token range of the own arguments of the call whose name is T[i], or None when T[i] is not called."""
+        n = len(T)
+        j = i + 1
+        if j >= n:
+            return j, j
+        t = T[j]
+        if _is_open(t, "("):
+            m = _match(T, j)
+            return (j + 1, m) if m is not None else (j + 1, n)
+        if t.kind == "block":
+            return j, j
+        if t.kind in ("op", "close", "semi", "nl"):
+            return None
+        return j, (n - 1 if T[n - 1].kind == "block" else n)
+
+    def _exclude_args(self, T: list, lo: int, hi: int) -> tuple[str | None, str | None, bool]:
+        """(group, module, certain) of the arguments of an `exclude` call; None means any."""
+        if lo >= hi:
+            return None, None, False
+        items = _split_commas(T, lo, hi)
+        if len(items) == 1:
+            a, b = items[0]
+            if _is_open(T[a], "[") and _match(T, a) == b - 1:
+                items = _split_commas(T, a + 1, b - 1)
+        got: dict[str, str | None] = {}
+        ok = True
+        positional = 0
+        for a, b in items:
+            pair = _as_pair(T, a, b)
+            if pair:
+                key, _, va, vb = pair
+                slot = "group" if key == "group" else ("module" if key in ("module", "name") else None)
+                tok = _plain_str(T, va, vb)
+            else:
+                slot = ("group", "module")[positional] if positional < 2 else None
+                positional += 1
+                tok = _plain_str(T, a, b)
+            if slot is None or slot in got:
+                ok = False
+                continue
+            if tok is None or not tok.value.strip():
+                ok = False
+                got[slot] = None
+            else:
+                got[slot] = None if tok.value.strip() == "*" else tok.value.strip()
+        if not got:
+            ok = False
+        return got.get("group"), got.get("module"), ok
+
+    def _file_pattern(self, T: list, lo: int, hi: int) -> bool:
+        """`exclude '**/*.xml'`: only plain strings, one of them a path or glob (a task's file exclude)."""
+        items = _split_commas(T, lo, hi)
+        if not items:
+            return False
+        toks = [_plain_str(T, a, b) for a, b in items if _as_pair(T, a, b) is None]
+        return len(toks) == len(items) and all(t is not None for t in toks) \
+            and any(("/" in t.value or "*" in t.value) for t in toks)
+
+    def _conditional(self, ctx: _Ctx) -> bool:
+        return "?control" in ctx.heads or (ctx.nested and ctx.edge is None)
+
+    def _emit_global(self, ctx: _Ctx, pos: int, g: str | None, m: str | None, certain: bool,
+                     owner: tuple | None) -> None:
+        """A module-wide exclusion. `owner` are the heads that own it, or None when it cannot be placed
+        (then it lands, uncertain, on the declaring module and the modules below)."""
+        placed = owner is not None
+        self.excls.append(Claim("gexcl", certain and placed and not self._conditional(ctx), owner or (), placed, pos,
+                                gexcl=(g, m, self._line(pos))))
+
+    def _record(self, ctx: _Ctx, T: list, i: int, g: str | None, m: str | None, ok: bool) -> None:
+        """Place one exclusion found at the token T[i] (an `exclude`, `transitive = false`, ...)."""
+        pos = T[i].pos
+        prefix = self._prefix(T, i)
+        bare = prefix is not None and (not prefix or prefix in (["it"], ["delegate"], ["this"]))
+        if bare and ctx.edge is not None:
+            ctx.edge.append((g, m, ok and ctx.edge_certain, self._line(pos)))
+            return
+        name: str | None = None
+        owner: tuple | None = None
+        if prefix is not None and prefix[:1] == ["configurations"]:
+            name = prefix[1] if len(prefix) == 2 else None
+            owner = self._owner_heads(ctx.heads)
+        elif bare:
+            name, k = self._cfg_from_heads(ctx.heads)
+            if k is not None and ctx.mode == "general":
+                owner = ctx.heads[:k]
+        if owner is None:
+            self._emit_global(ctx, pos, g, m, False, None)
+            return
+        cls = self._cfg_class(name)
+        if cls == "skip":
+            return
+        self._emit_global(ctx, pos, g, m, ok and cls == "certain", owner)
+
+    def _facts(self, st: Stmt, ctx: _Ctx) -> None:
+        """Record the exclusions and replacements of one statement: `exclude`, `transitive = false`,
+        `substitute` and `useTarget`. Each token is read once, wherever it is; one that cannot be placed
+        becomes an uncertain exclusion on the declaring module (nothing is dropped silently)."""
+        if self.unbalanced:
+            return
+        T = st.toks
+        for i, t in enumerate(T):
+            if t.kind != "id" or t.name not in _FACT_NAMES or t.pos in self._fact_seen:
+                continue
+            self._fact_seen.add(t.pos)
+            name = t.name
+            if name == "exclude":
+                rng = self._arg_range(T, i)
+                if rng is None:
+                    self._record(ctx, T, i, None, None, False)
+                    continue
+                g, m, ok = self._exclude_args(T, *rng)
+                prefix = self._prefix(T, i)
+                bare = prefix is not None and (not prefix or prefix in (["it"], ["delegate"], ["this"]))
+                if self._file_pattern(T, *rng) and not (bare and ctx.edge is not None) \
+                        and not (prefix is not None and prefix[:1] == ["configurations"]) \
+                        and self._cfg_from_heads(ctx.heads)[1] is None:
+                    continue            # a task's file exclude (`jar { exclude '**/*.xml' }`)
+                self._record(ctx, T, i, g, m, ok)
+            elif name in _TRANSITIVE_NAMES:
+                value = self._transitive_value(T, i)
+                if value is None:
+                    continue            # a read, not a setting
+                if value == "true":
+                    continue
+                self._record(ctx, T, i, None, None, value == "false")
+            elif name == "substitute":
+                g, m = self._substituted(T, i)
+                self._emit_global(ctx, t.pos, g, m, False, self._owner_heads(ctx.heads))
+            elif name == "useTarget":
+                self._emit_global(ctx, t.pos, None, None, False, self._owner_heads(ctx.heads))
+
+    def _transitive_value(self, T: list, i: int) -> str | None:
+        """"false", "true" or "?" for `transitive = v`, `transitive v`, `isTransitive = v`, `setTransitive(v)`;
+        None when the token is not a setting."""
+        n = len(T)
+        name = T[i].name
+        if i + 1 >= n:
+            return None
+        nxt = T[i + 1]
+        if nxt.kind == "op" and nxt.text == "=":
+            val = T[i + 2:]
+        elif _is_open(nxt, "(") and name == "setTransitive":
+            m = _match(T, i + 1)
+            val = T[i + 2:m] if m is not None else T[i + 2:]
+        elif name == "transitive" and nxt.kind in ("id", "str", "num"):
+            val = T[i + 1:]
+        else:
+            return None
+        if val and val[-1].kind == "block":
+            val = val[:-1]
+        if len(val) == 1 and val[0].kind == "id" and val[0].name in ("true", "false"):
+            return val[0].name
+        return "?"
+
+    def _substituted(self, T: list, i: int) -> tuple[str | None, str | None]:
+        """(group, artifact) of the `module('g:a')` that `substitute` replaces; (None, None) for any other form."""
+        j = i + 1
+        if j < len(T) and _is_open(T[j], "("):
+            j += 1
+        if j + 3 < len(T) and T[j].kind == "id" and T[j].name == "module" and _is_open(T[j + 1], "(") \
+                and T[j + 2].kind == "str" and not T[j + 2].interp and T[j + 3].text == ")":
+            parts = T[j + 2].value.split(":")
+            if len(parts) >= 2 and _PLAIN.fullmatch(parts[0]) and _PLAIN.fullmatch(parts[1]):
+                return parts[0], parts[1]
+        return None, None
+
     # -- add ------------------------------------------------------------------------------------
     def _add_index(self, T: list, ctx: _Ctx) -> int | None:
         for i, t in enumerate(T):
@@ -1428,7 +1679,13 @@ class _Analyzer:
                 self.leftover(st, items[0][0], items[0][1], c2)
                 start = items[0][1] + 1
             parsed = self._items(st, start, hi, c2)
-            self._run(st, parsed.ops, c2, False, True)
+            edge: list = []
+            self._run(st, parsed.ops, c2, False, True, edge)
+            if rest_from == len(T) - 1 and T[rest_from].kind == "block" and any(
+                    op[0] in ("dep", "ref", "unres") for op in parsed.ops):
+                self.walk(st.blocks[T[rest_from].index].stmts,
+                          replace(c2, nested=True, exempt=True, edge=edge, edge_certain=True))
+                return
         if rest_from < len(T):
             self.leftover(st, rest_from, len(T), c2)
 
@@ -1458,24 +1715,34 @@ class _Analyzer:
         has_items = any(op[0] in ("dep", "ref", "unres") for op in parsed.ops)
         certain = (ctx.mode == "deps" and not ctx.nested and name in _CERTAIN_CONFIGS and parsed.clean
                    and form_ok and has_items)
-        self._run(st, parsed.ops, ctx, certain, not ctx.exempt)
+        edge: list = []
+        self._run(st, parsed.ops, ctx, certain, not ctx.exempt, edge)
         if body is not None:
-            c2 = replace(ctx, nested=True, exempt=has_items)
+            if has_items:
+                c2 = replace(ctx, nested=True, exempt=True, edge=edge, edge_certain=True)
+            elif ctx.edge is not None:      # a call inside the body of a dependency: what it excludes is uncertain
+                c2 = replace(ctx, nested=True, exempt=False, edge_certain=False)
+            else:
+                c2 = replace(ctx, nested=True, exempt=False)
             self.walk(st.blocks[T[body].index].stmts, c2)
 
-    def _run(self, st: Stmt, ops: list, ctx: _Ctx, certain: bool, note: bool) -> None:
+    def _run(self, st: Stmt, ops: list, ctx: _Ctx, certain: bool, note: bool, edge: list | None = None) -> None:
         T = st.toks
+        last: Claim | None = None
         for op in ops:
             k = op[0]
             if k == "dep":
                 _, dep, ok, toks = op
-                self._claim("dep", ctx, certain and ok, toks, toks[0].pos, dep=dep)
+                last = self._claim("dep", ctx, certain and ok, toks, toks[0].pos, dep=dep, shared=edge)
             elif k == "ref":
                 _, ref, ok, toks = op
-                self._claim("ref", ctx, certain and ok, toks, toks[0].pos, ref=ref)
+                last = self._claim("ref", ctx, certain and ok, toks, toks[0].pos, ref=ref, shared=edge)
             elif k == "unres":
                 _, text, toks = op
-                self._claim("unres", ctx, False, toks, toks[0].pos, text=text)
+                last = self._claim("unres", ctx, False, toks, toks[0].pos, text=text, shared=edge)
+            elif k == "ext":
+                if last is not None:        # `ext: 'jar'` in a map: the artifact alone, no transitive dependencies
+                    last.excl.append((None, None, True, self._line(op[1])))
             elif k == "nonlit":
                 if note and not ctx.excluded:
                     self.nonlit.append(op[1])
@@ -1625,6 +1892,8 @@ class _Analyzer:
                 scans.append((d[key][0], d[key][1]))
         if g is not None and nm is not None and _PLAIN.fullmatch(g.value) and _PLAIN.fullmatch(nm.value):
             P.ops.append(("dep", (g.value, nm.value, version), ok, [g, nm]))
+            if "ext" in d:
+                P.ops.append(("ext", d["ext"][2].pos))
             P.clean = P.clean and ok
         else:
             P.clean = False
@@ -1703,10 +1972,10 @@ class _Analyzer:
         if ctx.excluded:
             c2 = ctx
         elif ctx.mode == "deps":
-            c2 = replace(ctx, nested=True, exempt=False)
+            c2 = replace(ctx, nested=True, exempt=False, edge_certain=False)
         else:
             head = "".join("{}" if x.kind == "block" else x.text for x in T[:i])
-            c2 = replace(ctx, heads=ctx.heads + (head,), receiver=None)
+            c2 = replace(ctx, heads=ctx.heads + (head,), receiver=None, edge_certain=False)
         self.walk(blk.stmts, c2)
 
     def _maps(self, st: Stmt, lo: int, hi: int, ctx: _Ctx) -> None:
@@ -1812,6 +2081,8 @@ class _Analyzer:
     def _ref(self, st: Stmt, i: int, end: int | None, ctx: _Ctx) -> None:
         T = st.toks
         tok = T[i]
+        if ctx.excluded == "substitute statement":
+            ctx = replace(ctx, excluded=None)      # a project reference in `substitute` is an uncertain edge
         if end is None or end - i > _SPAN_LIMIT:
             # unclosed or very long: only the `project` token is claimed; the strings are read on their own
             if ctx.excluded:
@@ -1835,6 +2106,8 @@ class _Analyzer:
     def _typed(self, st: Stmt, i: int, ids: list, ctx: _Ctx) -> None:
         T = st.toks
         tok = T[i]
+        if ctx.excluded == "substitute statement":
+            ctx = replace(ctx, excluded=None)
         if ctx.excluded:
             self._mark([tok], "excluded:" + ctx.excluded)
             return
@@ -1846,6 +2119,21 @@ class _Analyzer:
     # -- flat scans (nesting too deep): accounting only ---------------------------------------------------
     def flat(self, tokens: list) -> None:
         self.leftover(Stmt(tokens, [], False), 0, len(tokens), _Ctx())
+
+    def raw_exclusions(self, tokens: list) -> None:
+        """Unbalanced or too deep text: every `exclude`, `transitive`, `isTransitive`, `setTransitive`,
+        `substitute` and `useTarget` token is one uncertain module-wide exclusion (nothing is placed)."""
+        work = [tokens]
+        found: list[Token] = []
+        while work:
+            for t in work.pop():
+                if t.kind == "str":
+                    if t.inner:
+                        work.append(t.inner)
+                elif t.kind == "id" and t.name in _FACT_NAMES:
+                    found.append(t)
+        for t in sorted(found, key=lambda x: x.pos):
+            self.excls.append(Claim("gexcl", False, (), False, t.pos, gexcl=(None, None, self._line(t.pos))))
 
     def raw(self, text: str) -> None:
         """Everything the lexer may have cut off or never read: quoted coordinates, project references,
@@ -1891,13 +2179,14 @@ def scan_build(text: str, kotlin: bool = False, catalogs=("libs",)) -> BuildScan
         a.walk(build_tree(lexed.tokens), _Ctx())
     if not lexed.balanced:
         a.raw(text)        # the lexer may have lost sync: whatever it never read as a token is still seen
+        a.raw_exclusions(lexed.tokens)
     if not lexed.balanced:
         for c in a.claims:
             c.certain = False
             c.placed = False
         a.ledger = {k: ("uncertain" if v == "certain" else v) for k, v in a.ledger.items()}
     return BuildScan(a.claims, a.nonlit, sorted(a.aliases), a.applies, a.wars, lexed.balanced,
-                     a.ledger, a.dups, a.issues)
+                     a.ledger, a.dups, a.issues, a.excls)
 
 
 # -- settings files ---------------------------------------------------------------------------------
