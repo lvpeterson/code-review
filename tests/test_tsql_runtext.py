@@ -199,6 +199,11 @@ def test_oacreate_and_job_step_in_run_text():
     two = ex("N'EXEC msdb.dbo.sp_add_jobstep @job_name = N''j'', @command = N''x''; "
              "SELECT ''@subsystem = N''''TSQL'''''")
     assert conf(two, "TSQL-CMD-002") == ["REVIEW"]
+    # a @subsystem inside a comment is no subsystem: the real one still decides
+    hidden = ex("N'EXEC msdb.dbo.sp_add_jobstep /* @subsystem = N''TSQL'' */ @subsystem = N''PowerShell'', @command = N''x'''")
+    assert conf(hidden, "TSQL-CMD-002") == ["REVIEW"]
+    hidden = ex("N'EXEC msdb.dbo.sp_add_jobstep @job_name = N''j'' -- @subsystem = N''PowerShell''' + CHAR(10) + N', @subsystem = N''TSQL'''")
+    assert conf(hidden, "TSQL-CMD-002") == []
     split = ex("N'EXEC msdb.dbo.sp_add_job' + N'step @job_name = N''j'', @subsystem = N''PowerShell'''")
     assert conf(split, "TSQL-CMD-002") == ["REVIEW"]
 
