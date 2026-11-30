@@ -1218,9 +1218,13 @@ def test_exclusions_cover_only_the_own_arguments(tmp_path):
 
 def test_every_exclusion_row_has_cases():
     from checks.javaengine import gradle
-    assert {r.name for r in gradle.EXCLUSIONS} <= set(_EXCL_CASES) | set(_LIB_EDGE_CASES)
+    cases = {**_EXCL_CASES, **_LIB_EDGE_CASES}
+    assert {r.name for r in gradle.EXCLUSIONS} <= set(cases)
     for row in gradle.EXCLUSIONS:
         assert row.name and row.kind and row.shape and row.context
+        pos, near = cases[row.name]
+        assert len(near) >= 2, row.name                      # a longer chain and the wrong context, at least
+        assert pos or row.name == "pluginManagement", row.name   # (its positive case is a settings file)
 
 
 # -- fix round 5, item 2: apply in any call form ---------------------------------------------------
