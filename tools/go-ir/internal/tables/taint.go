@@ -1,6 +1,7 @@
 package tables
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -59,11 +60,18 @@ type Row struct {
 	// token.Valid) dominates its use
 	VerifiedBy string `json:"verified_by"`
 
-	// MaxMajor limits a version-less row: it matches an unversioned path (major 1) or a path with a /vM
-	// element, M <= MaxMajor. Nil means every major version.
+	// MaxMajor and MinMajor limit a version-less row: it matches a path whose major version V satisfies
+	// MinMajor <= V <= MaxMajor. An unversioned path is major 1; a path with a /vM element is major M.
+	// Nil means no limit on that side.
 	MaxMajor *int `json:"max_major"`
+	MinMajor *int `json:"min_major"`
 
 	Comment string `json:"$comment"`
+}
+
+// inRange reports whether the row's version limits admit a path of the given major version.
+func (r *Row) inRange(major int) bool {
+	return (r.MinMajor == nil || *r.MinMajor <= major) && (r.MaxMajor == nil || major <= *r.MaxMajor)
 }
 
 // Sections lists the section names Match accepts.
@@ -206,9 +214,10 @@ func (t *Taint) Match(section, pkg, recv, name string) (Row, bool) {
 }
 
 // MatchAll returns every row of the best-matching tier, in file order. Only sinks (one row per class and
-// condition) and identity (one row per yields) may list one API several times. A row with MaxMajor N is
-// skipped for a path of a later major version, and the lookup falls through to the next name tier and the
-// next candidate path.
+// condition) and identity (one row per yields) may list one API several times, and any section may list it
+// again for a different version range (the ranges of one key never overlap). A row with MaxMajor N is
+// skipped for a path of a later major version, a row with MinMajor N for an earlier one (an unversioned
+// path is major 1), and the lookup falls through to the next name tier and the next candidate path.
 func (t *Taint) MatchAll(section, pkg, recv, name string) []Row {
 	rows, ok := t.rows(section)
 	if !ok || pkg == "" {
@@ -221,7 +230,7 @@ func (t *Taint) MatchAll(section, pkg, recv, name string) []Row {
 		for _, k := range tries {
 			var out []Row
 			add := func(r Row) {
-				if r.MaxMajor == nil || majors[pi] <= *r.MaxMajor {
+				if r.inRange(majors[pi]) {
 					out = append(out, r)
 				}
 			}
@@ -259,4 +268,34 @@ func (t *Taint) MatchByName(section, recv, name string) []Row {
 		}
 	}
 	return out
+}
+
+// Validate checks every row's version limits: each must be at least 1 and MinMajor must not exceed MaxMajor.
+// Read calls it before the index is built.
+func (t *Taint) Validate() error {
+	for _, sec := range Sections {
+		rows, _ := t.rows(sec)
+		for i := range rows {
+			r := &rows[i]
+			for _, l := range []struct {
+				name string
+				v    *int
+			}{{"min_major", r.MinMajor}, {"max_major", r.MaxMajor}} {
+				if l.v != nil && *l.v < 1 {
+					return fmt.Errorf("%s row %s %s.%s: %s must be at least 1, got %d", sec, r.Pkg, derefOr(r.Recv), r.Name, l.name, *l.v)
+				}
+			}
+			if r.MinMajor != nil && r.MaxMajor != nil && *r.MinMajor > *r.MaxMajor {
+				return fmt.Errorf("%s row %s %s.%s: min_major %d is above max_major %d", sec, r.Pkg, derefOr(r.Recv), r.Name, *r.MinMajor, *r.MaxMajor)
+			}
+		}
+	}
+	return nil
+}
+
+func derefOr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }

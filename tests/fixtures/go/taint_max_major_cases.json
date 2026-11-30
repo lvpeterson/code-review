@@ -1,16 +1,26 @@
 {
-  "$comment": "max_major cases on a synthetic catalog, asserted identically by tests/test_go_taint_tables.py and tools/go-ir/internal/tables/taint_test.go. A row with max_major N matches an unversioned path (major 1) or a path with a /vM element, M <= N. expect is the $comment of the row that must match, or null.",
+  "$comment": "max_major and min_major cases on a synthetic catalog, asserted identically by tests/test_go_taint_tables.py and tools/go-ir/internal/tables/taint_test.go. A row with max_major N matches an unversioned path (major 1) or a path with a /vM element, M <= N; a row with min_major N matches a path with a /vM element, M >= N; a row with both matches M in between. The major of a path is its first /vN element (else 1), and a candidate made by removing /vN stands for N. expect is the $comment of the row that must match, or null.",
   "taint": {
     "sinks": [
       {"pkg": "example.com/lib", "recv": null, "name": "F", "class": "sql", "args": [0], "when": "always", "max_major": 2, "$comment": "lib-v1v2"},
       {"pkg": "example.com/lib/v3", "recv": null, "name": "F", "class": "sql", "args": [1], "when": "always", "$comment": "lib-v3-exact"},
       {"pkg": "example.com/lib/sub", "recv": null, "name": "G", "class": "sql", "args": [0], "when": "always", "max_major": 2, "$comment": "sub-v1v2"},
       {"pkg": "example.com/one", "recv": null, "name": "F", "class": "sql", "args": [0], "when": "always", "max_major": 1, "$comment": "one-v1"},
-      {"pkg": "example.com/open", "recv": null, "name": "F", "class": "sql", "args": [0], "when": "always", "$comment": "open-any"}
+      {"pkg": "example.com/open", "recv": null, "name": "F", "class": "sql", "args": [0], "when": "always", "$comment": "open-any"},
+      {"pkg": "example.com/mm", "recv": null, "name": "F", "class": "sql", "args": [0], "when": "always", "max_major": 2, "$comment": "mm-F-v1v2"},
+      {"pkg": "example.com/mm", "recv": null, "name": "F", "class": "sql", "args": [1], "when": "always", "min_major": 3, "$comment": "mm-F-v3up"},
+      {"pkg": "example.com/mm", "recv": null, "name": "G", "class": "sql", "args": [0], "when": "always", "min_major": 3, "$comment": "mm-G-v3up"},
+      {"pkg": "example.com/mm", "recv": null, "name": "H", "class": "sql", "args": [0], "when": "always", "min_major": 2, "max_major": 3, "$comment": "mm-H-v2v3"},
+      {"pkg": "example.com/mm", "recv": "T", "name": "M", "class": "sql", "args": [0], "when": "always", "min_major": 3, "$comment": "mm-T.M-v3up"},
+      {"pkg": "example.com/mm/sub", "recv": null, "name": "K", "class": "sql", "args": [0], "when": "always", "min_major": 3, "$comment": "sub-K-v3up"},
+      {"pkg": "example.com/ex", "recv": null, "name": "F", "class": "sql", "args": [0], "when": "always", "min_major": 3, "$comment": "ex-min3"},
+      {"pkg": "example.com/ex/v5", "recv": null, "name": "F", "class": "sql", "args": [1], "when": "always", "$comment": "ex-v5-exact"},
+      {"pkg": "example.com/ft", "recv": null, "name": "F", "class": "sql", "args": [0], "when": "always", "min_major": 3, "$comment": "ft-F-v3up"}
     ],
     "propagators": [
       {"pkg": "example.com/lib", "recv": null, "name": "F", "max_major": 2, "$comment": "prop-F-v1v2"},
-      {"pkg": "example.com/lib", "recv": "*", "name": "*", "$comment": "wild"}
+      {"pkg": "example.com/lib", "recv": "*", "name": "*", "$comment": "wild"},
+      {"pkg": "example.com/ft", "recv": "*", "name": "*", "$comment": "ft-wild"}
     ]
   },
   "cases": [
@@ -29,6 +39,50 @@
     {"section": "propagators", "pkg": "example.com/lib", "recv": null, "name": "F", "expect": "prop-F-v1v2"},
     {"section": "propagators", "pkg": "example.com/lib/v2", "recv": null, "name": "F", "expect": "prop-F-v1v2"},
     {"section": "propagators", "pkg": "example.com/lib/v3", "recv": null, "name": "F", "expect": "wild"},
-    {"section": "propagators", "pkg": "example.com/lib/v3", "recv": "T", "name": "M", "expect": "wild"}
+    {"section": "propagators", "pkg": "example.com/lib/v3", "recv": "T", "name": "M", "expect": "wild"},
+
+    {"$comment": "min_major: below the limit (unversioned, /v2), at it (/v3), above it (/v4, /v10); one API with a max_major row and a min_major row",
+     "section": "sinks", "pkg": "example.com/mm", "recv": null, "name": "F", "expect": "mm-F-v1v2"},
+    {"section": "sinks", "pkg": "example.com/mm/v2", "recv": null, "name": "F", "expect": "mm-F-v1v2"},
+    {"section": "sinks", "pkg": "example.com/mm/v3", "recv": null, "name": "F", "expect": "mm-F-v3up"},
+    {"section": "sinks", "pkg": "example.com/mm/v4", "recv": null, "name": "F", "expect": "mm-F-v3up"},
+    {"section": "sinks", "pkg": "example.com/mm/v10", "recv": null, "name": "F", "expect": "mm-F-v3up"},
+    {"section": "sinks", "pkg": "example.com/mm/v1", "recv": null, "name": "F", "expect": null},
+    {"section": "sinks", "pkg": "example.com/mm", "recv": null, "name": "G", "expect": null},
+    {"section": "sinks", "pkg": "example.com/mm/v2", "recv": null, "name": "G", "expect": null},
+    {"section": "sinks", "pkg": "example.com/mm/v3", "recv": null, "name": "G", "expect": "mm-G-v3up"},
+    {"section": "sinks", "pkg": "example.com/mm/v9", "recv": null, "name": "G", "expect": "mm-G-v3up"},
+    {"section": "sinks", "pkg": "example.com/mm/v10", "recv": null, "name": "G", "expect": "mm-G-v3up"},
+    {"section": "sinks", "pkg": "example.com/mm/v11", "recv": null, "name": "G", "expect": "mm-G-v3up"},
+    {"section": "sinks", "pkg": "example.com/mm/v3", "recv": "T", "name": "M", "expect": "mm-T.M-v3up"},
+    {"section": "sinks", "pkg": "example.com/mm/v2", "recv": "T", "name": "M", "expect": null},
+
+    {"$comment": "min_major and max_major on one row: 2 <= major <= 3",
+     "section": "sinks", "pkg": "example.com/mm", "recv": null, "name": "H", "expect": null},
+    {"section": "sinks", "pkg": "example.com/mm/v2", "recv": null, "name": "H", "expect": "mm-H-v2v3"},
+    {"section": "sinks", "pkg": "example.com/mm/v3", "recv": null, "name": "H", "expect": "mm-H-v2v3"},
+    {"section": "sinks", "pkg": "example.com/mm/v4", "recv": null, "name": "H", "expect": null},
+    {"section": "sinks", "pkg": "example.com/mm/v10", "recv": null, "name": "H", "expect": null},
+
+    {"$comment": "a /vN element before a subpackage: the major is that element, the candidate drops it",
+     "section": "sinks", "pkg": "example.com/mm/sub", "recv": null, "name": "K", "expect": null},
+    {"section": "sinks", "pkg": "example.com/mm/v2/sub", "recv": null, "name": "K", "expect": null},
+    {"section": "sinks", "pkg": "example.com/mm/v3/sub", "recv": null, "name": "K", "expect": "sub-K-v3up"},
+    {"section": "sinks", "pkg": "example.com/mm/v10/sub", "recv": null, "name": "K", "expect": "sub-K-v3up"},
+
+    {"$comment": "an exact /vN row still wins over a version-less min_major row, which serves the other majors",
+     "section": "sinks", "pkg": "example.com/ex/v5", "recv": null, "name": "F", "expect": "ex-v5-exact"},
+    {"section": "sinks", "pkg": "example.com/ex/v4", "recv": null, "name": "F", "expect": "ex-min3"},
+    {"section": "sinks", "pkg": "example.com/ex/v6", "recv": null, "name": "F", "expect": "ex-min3"},
+    {"section": "sinks", "pkg": "example.com/ex/v3", "recv": null, "name": "F", "expect": "ex-min3"},
+    {"section": "sinks", "pkg": "example.com/ex/v2", "recv": null, "name": "F", "expect": null},
+    {"section": "sinks", "pkg": "example.com/ex", "recv": null, "name": "F", "expect": null},
+
+    {"$comment": "falling through: a row skipped for its major leaves the package-wide propagator (or nothing)",
+     "section": "propagators", "pkg": "example.com/ft", "recv": null, "name": "F", "expect": "ft-wild"},
+    {"section": "propagators", "pkg": "example.com/ft/v3", "recv": null, "name": "F", "expect": "ft-wild"},
+    {"section": "sinks", "pkg": "example.com/ft/v2", "recv": null, "name": "F", "expect": null},
+    {"section": "sinks", "pkg": "example.com/ft/v3", "recv": null, "name": "F", "expect": "ft-F-v3up"},
+    {"section": "sinks", "pkg": "example.com/ft/v10", "recv": null, "name": "F", "expect": "ft-F-v3up"}
   ]
 }

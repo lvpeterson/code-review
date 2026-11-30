@@ -56,7 +56,7 @@ def _candidate_majors(import_path: str) -> list[tuple[str, int]]:
     """``pkg_candidates`` with the major version each candidate stands for.
 
     The path itself carries its own major (the first /vN element, else 1); a candidate made by removing
-    /vN stands for major N. A row's ``max_major`` is compared with this number.
+    /vN stands for major N. A row's ``min_major`` and ``max_major`` are compared with this number.
     """
     parts = import_path.split("/")
     own = next((int(p[1:]) for p in parts[1:] if is_version_element(p)), 1)
@@ -79,12 +79,32 @@ def _taint_rows(taint: dict, section: str) -> list[dict]:
     return taint["data_access"]["matchers"] if section == "data_access" else taint[section]
 
 
+def _check_version_range(section: str, row: dict) -> None:
+    """Reject a ``min_major`` or ``max_major`` that is not an integer >= 1, or a ``min_major`` above ``max_major``."""
+    for limit in ("min_major", "max_major"):
+        v = row.get(limit)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 1):
+            raise ValueError("%s row %s %s.%s: %s must be an integer >= 1, got %r"
+                             % (section, row.get("pkg"), row.get("recv"), row.get("name"), limit, v))
+    lo, hi = row.get("min_major"), row.get("max_major")
+    if lo is not None and hi is not None and lo > hi:
+        raise ValueError("%s row %s %s.%s: min_major %d is above max_major %d"
+                         % (section, row.get("pkg"), row.get("recv"), row.get("name"), lo, hi))
+
+
+def _in_version_range(row: dict, major: int) -> bool:
+    """A row matches when ``min_major <= major <= max_major``; either limit may be absent."""
+    lo, hi = row.get("min_major"), row.get("max_major")
+    return (lo is None or lo <= major) and (hi is None or major <= hi)
+
+
 def _build_taint_index(taint: dict) -> dict:
-    """section -> import path -> {(recv, name): [rows in file order]}."""
+    """section -> import path -> {(recv, name): [rows in file order]}. Raises ValueError for a bad version range."""
     index: dict = {}
     for section in TAINT_SECTIONS:
         by_pkg: dict = {}
         for row in _taint_rows(taint, section):
+            _check_version_range(section, row)
             by_pkg.setdefault(row["pkg"], {}).setdefault((row["recv"], row["name"]), []).append(row)
         index[section] = by_pkg
     return index
@@ -154,8 +174,11 @@ class Tables:
         """Every row of the best-matching tier, in file order.
 
         Only sinks (one row per class and condition) and identity (one row per ``yields``) may list
-        one API several times. A row with ``max_major`` N is skipped for a path of a later major
-        version, and the lookup falls through to the next name tier and the next candidate path.
+        one API several times, and any section may list it again for a different version range
+        (ranges of one key never overlap). A row with
+        ``max_major`` N is skipped for a path of a later major version, a row with ``min_major`` N for
+        an earlier one (an unversioned path is major 1), and the lookup falls through to the next
+        name tier and the next candidate path.
         """
         if section not in TAINT_SECTIONS:
             raise KeyError(section)
@@ -168,7 +191,7 @@ class Tables:
             if rows is None:
                 continue
             for key in ((recv, name), (recv, "*"), ("*", "*")):
-                hit = [r for r in rows.get(key, ()) if r.get("max_major") is None or major <= r["max_major"]]
+                hit = [r for r in rows.get(key, ()) if _in_version_range(r, major)]
                 if hit:
                     return hit
         return []

@@ -253,7 +253,7 @@ func TestTaintShapeAndDuplicates(t *testing.T) {
 		if len(rows) == 0 {
 			t.Fatalf("section %s empty", sec)
 		}
-		seen := map[dupKey]bool{}
+		seen := map[dupKey][]Row{}
 		var keys []string
 		for _, r := range rows {
 			k := dupKey{r.Pkg, str(r.Recv), r.Name, ""}
@@ -263,10 +263,13 @@ func TestTaintShapeAndDuplicates(t *testing.T) {
 			case "identity":
 				k.class = r.Yields
 			}
-			if seen[k] {
-				t.Errorf("duplicate %s row %+v", sec, k)
+			// two rows may share even this key only when their version ranges do not overlap
+			for _, o := range seen[k] {
+				if rangesOverlap(o, r) {
+					t.Errorf("duplicate %s row %+v (version ranges overlap)", sec, k)
+				}
 			}
-			seen[k] = true
+			seen[k] = append(seen[k], r)
 			keys = append(keys, fmt.Sprintf("%s\x00%s\x00%s", k.pkg, k.recv, k.name))
 			wild := r.Name == "*" || str(r.Recv) == "*"
 			if wild && (sec != "propagators" || r.Name != "*") {
@@ -402,7 +405,7 @@ func TestTaintLookupOrder(t *testing.T) {
 	tb := readTaint(t)
 	classify := func(r Row) string {
 		for _, sec := range []string{"sources", "sinks", "sanitizers", "propagators"} {
-			if _, ok := tb.Taint.Match(sec, r.Pkg, str(r.Recv), r.Name); ok {
+			if _, ok := tb.Taint.Match(sec, callPath(r), str(r.Recv), r.Name); ok {
 				return sec
 			}
 		}
@@ -909,6 +912,9 @@ func TestTaintMaxMajorLimitsVersionLessRows(t *testing.T) {
 	if err := json.Unmarshal(data, &f); err != nil {
 		t.Fatal(err)
 	}
+	if err := f.Taint.Validate(); err != nil {
+		t.Fatal(err)
+	}
 	for _, indexed := range []bool{true, false} {
 		tt := f.Taint
 		if indexed {
@@ -926,21 +932,18 @@ func TestTaintMaxMajorLimitsVersionLessRows(t *testing.T) {
 	}
 }
 
-func TestTaintMaxMajorInTheCatalog(t *testing.T) {
-	tb := readTaint(t)
-	for _, sec := range sections {
-		for _, r := range rowsOf(tb, sec) {
-			if r.MaxMajor != nil && (*r.MaxMajor < 1 || sec == "propagators") {
-				t.Errorf("bad max_major on %s %+v", sec, r)
-			}
-			if r.Pkg == "github.com/gofiber/fiber" && (r.MaxMajor == nil || *r.MaxMajor != 2) {
-				t.Errorf("version-less fiber row without max_major 2: %s %+v", sec, r)
-			}
-			if r.Pkg != "github.com/gofiber/fiber" && r.MaxMajor != nil {
-				t.Errorf("max_major outside the version-less fiber rows: %s %+v", sec, r)
-			}
+// isAbsentRootClient: the one other [V] fact about fiber v3 is that its root has no client functions, so those entries
+// (all expectations absent) may be labelled docs.
+func isAbsentRootClient(e sigEntry) bool {
+	if e.Recv != nil || !contains([]string{"Get", "Post", "Put", "Patch", "Delete", "Head"}, e.Name) {
+		return false
+	}
+	for _, x := range e.Expect {
+		if x["absent"] != true {
+			return false
 		}
 	}
+	return true
 }
 
 func TestTaintSignatureEvidenceLabels(t *testing.T) {
@@ -957,7 +960,7 @@ func TestTaintSignatureEvidenceLabels(t *testing.T) {
 	counts := map[string]int{}
 	for _, e := range f.Entries {
 		counts[e.Evidence]++
-		if e.Evidence == "docs" && (str(e.Recv) == "ValueBinder" || strings.Contains(e.Pkg, "v4/pgxpool") || (e.Pkg == "github.com/gofiber/fiber/v3" && str(e.Recv) != "Ctx" && str(e.Recv) != "Req" && str(e.Recv) != "Res") || e.Pkg == "github.com/gin-gonic/gin") {
+		if e.Evidence == "docs" && (str(e.Recv) == "ValueBinder" || strings.Contains(e.Pkg, "v4/pgxpool") || (e.Pkg == fiber+"/v3" && str(e.Recv) != "Ctx" && str(e.Recv) != "Req" && str(e.Recv) != "Res" && !isAbsentRootClient(e)) || (e.Pkg == fiber+"/v3/client" && (e.Recv != nil || e.Name != "Get" && e.Name != "Post")) || e.Pkg == "github.com/gin-gonic/gin") {
 			t.Errorf("%s: not marked [V] by name", e.label())
 		}
 	}
@@ -967,33 +970,33 @@ func TestTaintSignatureEvidenceLabels(t *testing.T) {
 	t.Logf("evidence labels: %v", counts)
 }
 
-// T3-m: max_major hides a version-less row from later majors, so the same section and name must exist at /v3,
-// except for names confirmed missing or changed in fiber v3.0.0.
+// T3-m, T3-q: max_major hides a version-less row from later majors, so the same section, path and name must exist
+// with min_major 3, except for names confirmed missing or changed in fiber v3.0.0.
 func TestTaintEveryFiberMaxMajorRowHasAV3Row(t *testing.T) {
 	tb := readTaint(t)
 	missingInV3 := map[string]bool{"AllParams": true, "ParamsInt": true, "QueryInt": true, "QueryBool": true, "QueryFloat": true,
 		"BodyParser": true, "CookieParser": true, "ParamsParser": true, "QueryParser": true, "ReqHeaderParser": true,
 		"RedirectBack": true, "RedirectToRoute": true, "Redirect": true, "Format": true}
 	root := map[string]bool{"Get": true, "Post": true, "Put": true, "Patch": true, "Delete": true, "Head": true}
-	type key struct{ sec, recv, name string }
+	type key struct{ sec, pkg, recv, name string }
 	v3 := map[key]bool{}
 	for _, sec := range sections {
 		for _, r := range rowsOf(tb, sec) {
-			if r.Pkg == "github.com/gofiber/fiber/v3" {
-				v3[key{sec, str(r.Recv), r.Name}] = true
+			if isFiber(r.Pkg) && r.MinMajor != nil && *r.MinMajor == 3 {
+				v3[key{sec, r.Pkg, str(r.Recv), r.Name}] = true
 			}
 		}
 	}
 	for _, sec := range sections {
 		for _, r := range rowsOf(tb, sec) {
-			if r.Pkg != "github.com/gofiber/fiber" || r.MaxMajor == nil || *r.MaxMajor != 2 {
+			if !isFiber(r.Pkg) || r.MaxMajor == nil || *r.MaxMajor != 2 {
 				continue
 			}
-			if r.Recv == nil && root[r.Name] || r.Recv != nil && missingInV3[r.Name] {
+			if r.Pkg == fiber && (r.Recv == nil && root[r.Name] || r.Recv != nil && missingInV3[r.Name]) {
 				continue
 			}
-			if !v3[key{sec, str(r.Recv), r.Name}] {
-				t.Errorf("version-less fiber row hidden from v3 without a /v3 row: %s %s.%s", sec, str(r.Recv), r.Name)
+			if !v3[key{sec, r.Pkg, str(r.Recv), r.Name}] {
+				t.Errorf("version-less fiber row hidden from v3 without a min_major 3 row: %s %s.%s", sec, str(r.Recv), r.Name)
 			}
 		}
 	}

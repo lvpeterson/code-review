@@ -42,6 +42,34 @@ def _key(r):
     return (r["pkg"], r["recv"], r["name"])
 
 
+FIBER = "github.com/gofiber/fiber"
+
+
+def _rng(r):
+    """The version range of a row: (min_major, max_major), each optional."""
+    return (r.get("min_major"), r.get("max_major"))
+
+
+def _ranges_overlap(a, b):
+    """True when two rows can match the same major version (min_major <= major <= max_major, both optional)."""
+    lo = max(a.get("min_major") or 1, b.get("min_major") or 1)
+    hi = min(a.get("max_major") or 10 ** 9, b.get("max_major") or 10 ** 9)
+    return lo <= hi
+
+
+def call_path(r):
+    """An import path a caller would use to reach a row: a row with min_major N is reached through /vN."""
+    n = r.get("min_major")
+    if not n:
+        return r["pkg"]
+    assert r["pkg"] == FIBER or r["pkg"].startswith(FIBER + "/"), r
+    return "%s/v%d%s" % (FIBER, n, r["pkg"][len(FIBER):])
+
+
+def _dup_key(sec, r):
+    return _key(r) + ((r["class"], r["when"]) if sec == "sinks" else (r["yields"],) if sec == "identity" else ())
+
+
 # ------------------------------------------------------------------ shape
 
 def test_taint_sections_present():
@@ -67,7 +95,7 @@ def test_every_row_is_a_matcher_with_its_section_fields():
     for sec in SECTIONS:
         assert rows(sec), sec
         for r in rows(sec):
-            allowed = {"pkg", "recv", "name", "$comment", "max_major"} | required[sec] | optional.get(sec, set())
+            allowed = {"pkg", "recv", "name", "$comment", "max_major", "min_major"} | required[sec] | optional.get(sec, set())
             assert {"pkg", "recv", "name"} | required[sec] <= set(r), (sec, r)
             assert set(r) <= allowed, (sec, r, set(r) - allowed)
             assert isinstance(r["pkg"], str) and r["pkg"], (sec, r)
@@ -98,13 +126,35 @@ def test_field_domains():
         assert isinstance(r["result"], int) and r["result"] >= 0, r
 
 
+def _duplicates(sec, rows_):
+    """Keys listed twice by rows whose version ranges overlap."""
+    by = {}
+    for r in rows_:
+        by.setdefault(_dup_key(sec, r), []).append(r)
+    return {k for k, group in by.items()
+            if any(_ranges_overlap(a, b) for i, a in enumerate(group) for b in group[i + 1:])}
+
+
 def test_no_duplicate_rows():
-    """One row per API in every section; a sink may list an API once per (class, condition), identity once per yields."""
+    """One row per API in every section; a sink may list an API once per (class, condition), identity once per yields.
+    Two rows may share even that key only when their version ranges do not overlap."""
     for sec in SECTIONS:
-        keys = [_key(r) + ((r["class"], r["when"]) if sec == "sinks" else (r["yields"],) if sec == "identity" else ())
-                for r in rows(sec)]
-        dup = {k for k in keys if keys.count(k) > 1}
+        dup = _duplicates(sec, rows(sec))
         assert not dup, (sec, dup)
+
+
+def test_the_duplicate_check_allows_only_disjoint_version_ranges():
+    base = {"pkg": "p", "recv": None, "name": "F", "class": "sql", "when": "always", "args": [0]}
+    old = dict(base, max_major=2)
+    new = dict(base, min_major=3)
+    assert not _duplicates("sinks", [old, new])
+    assert not _duplicates("sinks", [new, old])
+    assert not _duplicates("sinks", [dict(base, max_major=2), dict(base, min_major=3, max_major=4), dict(base, min_major=5)])
+    assert _duplicates("sinks", [old, dict(base)])                       # unlimited overlaps a limited row
+    assert _duplicates("sinks", [old, dict(base, max_major=2)])
+    assert _duplicates("sinks", [new, dict(base, min_major=4)])           # both reach every later major
+    assert _duplicates("sinks", [dict(base, max_major=3), new])           # 3 is in both ranges
+    assert not _duplicates("sinks", [old, dict(base, **{"class": "ssrf"})])  # another class is another key
 
 
 def test_an_api_with_two_sink_classes_returns_every_row():
@@ -118,12 +168,12 @@ def test_an_api_with_two_sink_classes_returns_every_row():
             assert all(r["args"] == args for r in both)
             assert t.taint_match("sinks", pkg, recv, name) == both[0]
     multi = {(r["pkg"], r["recv"], r["name"]) for r in rows("sinks")
-             if sum(1 for q in rows("sinks") if _key(q) == _key(r)) > 1}
+             if sum(1 for q in rows("sinks") if _key(q) == _key(r) and _rng(q) == _rng(r)) > 1}
     assert {k[2] for k in multi} == {"ParseFiles", "ParseGlob", "ParseFS", "Select"}
     for sec in SECTIONS:
         if sec in ("sinks", "identity"):
             continue
-        keys = [_key(r) for r in rows(sec)]
+        keys = [_key(r) + _rng(r) for r in rows(sec)]
         assert len(keys) == len(set(keys)), sec
     assert t.taint_match_all("sinks", "os", None, "NoSuchFunction") == []
     assert t.taint_match_all("sinks", None, None, "ParseFiles") == []
@@ -305,7 +355,7 @@ def test_lookup_order_never_lets_a_propagator_hide_another_section():
 
     for sec in ("sources", "sinks", "sanitizers"):
         for r in rows(sec):
-            assert classify(r["pkg"], r["recv"], r["name"]) == sec, r
+            assert classify(call_path(r), r["recv"], r["name"]) == sec, r
 
 
 def test_a_wildcard_package_with_a_sink_or_sanitizer_is_resolved_by_order():
@@ -343,7 +393,7 @@ def test_bind_style_sources_yield_a_pointee():
 def test_identity_never_overlaps_a_request_source():
     t = load_tables()
     for r in rows("identity"):
-        src = t.taint_match("sources", r["pkg"], r["recv"], r["name"])
+        src = t.taint_match("sources", call_path(r), r["recv"], r["name"])
         assert src is None, (r, src)
     names = {(r["recv"], r["name"]) for r in rows("identity")}
     for bad in (("Request", "Header"), ("Request", "Cookie"), ("Context", "Query"), ("Context", "Param"),
@@ -481,6 +531,7 @@ def _check_expect(e, x):
             assert r["when"] == x["when"], (label, r["when"])
         if "key" in x:
             assert r.get("key_arg") is not None and _param(e, r["key_arg"], "key_arg") == x["key"], (label, r)
+            assert r["key_arg"] == x["key_pos"], (label, "exact key position", r["key_arg"], x["key_pos"])
         elif sec == "sinks":
             assert r.get("key_arg") is None, (label, r)
     elif sec == "sources":
@@ -573,6 +624,18 @@ def test_a_version_row_never_loses_a_class_of_the_version_less_row():
             assert not lost, (pkg, recv, name, lost)
 
 
+def test_a_later_version_range_never_loses_a_class_of_an_earlier_range():
+    """The same rule for rows of one path with version ranges (fiber: max_major 2 rows and min_major 3 rows)."""
+    by = {}
+    for r in rows("sinks"):
+        by.setdefault(_key(r), []).append(r)
+    for key, group in by.items():
+        early = {x["class"] for x in group if x.get("max_major") is not None}
+        late = {x["class"] for x in group if x.get("min_major") is not None}
+        if early and late:
+            assert early <= late, (key, early - late)
+
+
 def test_signature_evidence_labels_use_three_values():
     labels = {e["evidence"] for e in SIGNATURES}
     assert labels == {"docs", "docs-summary", "unverified"}, labels
@@ -582,8 +645,15 @@ def test_signature_evidence_labels_use_three_values():
             assert e["recv"] != "ValueBinder", _ev(e)
             assert "v4/pgxpool" not in e["pkg"], _ev(e)
             if e["pkg"] == "github.com/gofiber/fiber/v3":
-                # v3.0.0 interfaces were read in full: Ctx, Req and Res only, never the concrete Default* types
-                assert e["recv"] in ("Ctx", "Req", "Res"), _ev(e)
+                # v3.0.0 interfaces were read in full: Ctx, Req and Res only, never the concrete Default* types.
+                # The one other [V] fact is that the root has no client functions (all expectations absent).
+                if e["recv"] is None and e["name"] in FIBER_ROOT_CLIENT:
+                    assert all(x.get("absent") for x in e["expect"]), _ev(e)
+                else:
+                    assert e["recv"] in ("Ctx", "Req", "Res"), _ev(e)
+            if e["pkg"] == "github.com/gofiber/fiber/v3/client":
+                # client.go was read in full: only the package functions Get and Post are [V]
+                assert e["recv"] is None and e["name"] in ("Get", "Post"), _ev(e)
             assert not (e["pkg"] == "github.com/gin-gonic/gin"), _ev(e)
 
 
@@ -613,37 +683,178 @@ def test_max_major_limits_version_less_rows(case):
         assert got["$comment"] == case["expect"], got
 
 
-def test_max_major_in_the_catalog_limits_fiber():
+def _fiber_rows():
+    return [(sec, r) for sec in SECTIONS for r in rows(sec) if r["pkg"] == FIBER or r["pkg"].startswith(FIBER + "/")]
+
+
+def test_version_limits_in_the_catalog_are_only_on_fiber_rows():
+    """Every fiber row (root or subpackage) is version-less and has exactly one limit: max_major 2 (v1 and v2) or
+    min_major 3 (v3 and later); no row carries a /vN path any more (T3-q). No other library has a limit."""
+    from languages.go.tables import is_version_element
     for sec in SECTIONS:
         for r in rows(sec):
-            if r["pkg"] == "github.com/gofiber/fiber":
-                assert r.get("max_major") == 2, (sec, r)
+            lim = ("min_major" in r, "max_major" in r)
+            if r["pkg"] == FIBER or r["pkg"].startswith(FIBER + "/"):
+                assert lim in ((True, False), (False, True)), (sec, r)
+                assert r.get("min_major") in (None, 3) and r.get("max_major") in (None, 2), (sec, r)
+                assert not any(is_version_element(p) for p in r["pkg"].split("/")), (sec, r)
             else:
-                assert "max_major" not in r, (sec, r)
+                assert lim == (False, False), (sec, r)
+
+
+def test_version_limits_are_positive_and_ordered():
+    for sec in SECTIONS:
+        for r in rows(sec):
+            lo, hi = r.get("min_major"), r.get("max_major")
+            assert lo is None or (isinstance(lo, int) and lo >= 1), (sec, r)
+            assert hi is None or (isinstance(hi, int) and hi >= 1), (sec, r)
+            assert lo is None or hi is None or lo <= hi, (sec, r)
+            if sec == "propagators":
+                assert lo is None, (sec, r)
+
+
+def test_the_loader_rejects_a_bad_version_range():
+    from languages.go.tables import _build_taint_index
+    base = {sec: [] for sec in LIST_SECTIONS}
+    base["data_access"] = {"matchers": [], "repository_prefixes": []}
+    row = {"pkg": "p", "recv": None, "name": "F", "class": "sql", "args": [0], "when": "always"}
+    for bad in (dict(row, min_major=3, max_major=2), dict(row, min_major=0), dict(row, max_major=0),
+                dict(row, min_major="3"), dict(row, min_major=True)):
+        with pytest.raises(ValueError):
+            _build_taint_index(dict(base, sinks=[bad]))
+    for good in (dict(row, min_major=3, max_major=3), dict(row, min_major=2), dict(row, max_major=1)):
+        _build_taint_index(dict(base, sinks=[good]))
 
 
 # names confirmed missing or changed in fiber v3.0.0 (the Ctx interface read in full), so version-less rows with
-# max_major 2 may stay without a /v3 row
+# max_major 2 may stay without a min_major 3 row
 FIBER_V3_MISSING = {"AllParams", "ParamsInt", "QueryInt", "QueryBool", "QueryFloat", "BodyParser", "CookieParser",
                     "ParamsParser", "QueryParser", "ReqHeaderParser", "RedirectBack", "RedirectToRoute",
                     "Redirect",   # takes no arguments in v3
                     "Format"}     # takes handlers in v3 (AutoFormat takes the body)
-FIBER_ROOT_CLIENT = {"Get", "Post", "Put", "Patch", "Delete", "Head"}
+FIBER_ROOT_CLIENT = {"Get", "Post", "Put", "Patch", "Delete", "Head"}   # the v2 root client, gone from the v3 root
 
 
 def test_every_fiber_max_major_row_has_a_v3_row():
-    """max_major hides a row from v3 apps: the same section and name must exist at /v3 (T3-m)."""
-    v3 = {(sec, r["recv"], r["name"]) for sec in SECTIONS for r in rows(sec)
-          if r["pkg"] == "github.com/gofiber/fiber/v3"}
+    """max_major hides a row from v3 apps: the same section and name must exist with min_major 3 (T3-m, T3-q)."""
+    v3 = {(sec, r["pkg"], r["recv"], r["name"]) for sec, r in _fiber_rows() if r.get("min_major") == 3}
     missing = []
-    for sec in SECTIONS:
-        for r in rows(sec):
-            if r["pkg"] != "github.com/gofiber/fiber" or r.get("max_major") != 2:
+    for sec, r in _fiber_rows():
+        if r.get("max_major") != 2:
+            continue
+        if r["pkg"] == FIBER and r["recv"] is None and r["name"] in FIBER_ROOT_CLIENT:
+            continue
+        if r["pkg"] == FIBER and r["recv"] is not None and r["name"] in FIBER_V3_MISSING:
+            continue
+        if (sec, r["pkg"], r["recv"], r["name"]) not in v3:
+            missing.append((sec, r["recv"], r["name"]))
+    assert not missing, "version-less fiber rows hidden from v3 without a min_major 3 row: %s" % missing
+
+
+def test_later_fiber_majors_give_the_v3_result():
+    """fiber/v4 and fiber/v10 (and a subpackage under them) match exactly what /v3 matches, in every section."""
+    t = load_tables()
+    pairs = {(sec, r["recv"], r["name"]) for sec, r in _fiber_rows()} | {(sec, "Ctx", "NoSuchName") for sec in SECTIONS}
+    assert len(pairs) > 250
+    for sec, recv, name in sorted(pairs, key=str):
+        want = t.taint_match_all(sec, FIBER + "/v3", recv, name)
+        for later in ("v4", "v10"):
+            assert t.taint_match_all(sec, FIBER + "/" + later, recv, name) == want, (sec, recv, name, later)
+        want_client = t.taint_match_all(sec, FIBER + "/v3/client", recv, name)
+        assert t.taint_match_all(sec, FIBER + "/v10/client", recv, name) == want_client, (sec, recv, name)
+    # and the rows exist: v3 and later find a source, a sink, an identity and a serializer
+    for sec, recv, name in (("sources", "Ctx", "Request"), ("sinks", "Ctx", "Writef"), ("identity", "Ctx", "Locals"),
+                            ("serializers", "Ctx", "JSON")):
+        for v in ("v3", "v4", "v10"):
+            assert t.taint_match_all(sec, FIBER + "/" + v, recv, name), (sec, recv, name, v)
+        assert t.taint_match_all(sec, FIBER + "/v1", recv, name) == []
+
+
+def test_the_same_fiber_lookup_for_v1_and_v2_and_v3():
+    t = load_tables()
+    for sec, recv, name in (("sources", "Ctx", "Params"), ("sinks", "Ctx", "SendFile"), ("sinks", "Ctx", "Redirect")):
+        assert t.taint_match_all(sec, FIBER, recv, name)
+        assert t.taint_match_all(sec, FIBER + "/v2", recv, name) == t.taint_match_all(sec, FIBER, recv, name)
+    assert t.taint_match("sinks", FIBER + "/v3", "Ctx", "Redirect") is None
+    assert t.taint_match("sinks", FIBER + "/v10", "Ctx", "Redirect") is None
+    assert t.taint_match("sinks", FIBER + "/v3", "Redirect", "To")["args"] == [0]
+    assert t.taint_match("sinks", FIBER, "Redirect", "To") is None
+
+
+# ------------------------------------------------------------------ fiber v3 client (T3-r)
+
+def test_fiber_v3_client_functions_and_methods_are_ssrf_sinks():
+    t = load_tables()
+    for recv in (None, "Client"):
+        for name in FIBER_ROOT_CLIENT:
+            for pkg in (FIBER + "/v3/client", FIBER + "/v4/client", FIBER + "/v10/client"):
+                got = t.taint_match_all("sinks", pkg, recv, name)
+                assert len(got) == 1, (pkg, recv, name, got)
+                assert got[0]["class"] == "ssrf" and got[0]["args"] == [0] and got[0]["when"] == "always", got
+                assert got[0]["pkg"] == FIBER + "/client" and got[0]["min_major"] == 3, got
+            assert t.taint_match_all("sinks", FIBER + "/client", recv, name) == [], (recv, name)
+            assert t.taint_match_all("sinks", FIBER + "/v2/client", recv, name) == [], (recv, name)
+
+
+def test_fiber_root_client_functions_stay_v1_and_v2_only():
+    t = load_tables()
+    for name in FIBER_ROOT_CLIENT:
+        for pkg in (FIBER, FIBER + "/v2"):
+            got = t.taint_match("sinks", pkg, None, name)
+            assert got and got["max_major"] == 2 and got["args"] == [0] and got["class"] == "ssrf", (pkg, name, got)
+        for pkg in (FIBER + "/v3", FIBER + "/v4"):
+            assert t.taint_match_all("sinks", pkg, None, name) == [], (pkg, name)
+    # evidence of the absence is labelled docs in the fixture, with the source named in its comment
+    absent = {e["name"]: e for e in SIGNATURES
+              if e["pkg"] == FIBER + "/v3" and e["recv"] is None and e["name"] in FIBER_ROOT_CLIENT}
+    assert set(absent) == FIBER_ROOT_CLIENT
+    for name, e in absent.items():
+        assert e["evidence"] == "docs", name
+        assert "api-signatures.md" in e["$comment"] and "no Get, Post" in e["$comment"], (name, e.get("$comment"))
+
+
+# ------------------------------------------------------------------ pgx (T3-t)
+
+def test_version_less_pgx_prepare_rows_keep_both_positions():
+    """v3 has no context (name 0, sql 1) and v4 and v5 have one (sql 2): the version-less rows list [1, 2]; the
+    /v4 and /v5 rows list [2] only. github.com/jackc/pgxpool is a path that does not exist, kept for v3 callers."""
+    t = load_tables()
+    for pkg, recv in (("github.com/jackc/pgx", "Conn"), ("github.com/jackc/pgx", "Tx"), ("github.com/jackc/pgx", "ConnPool"),
+                      ("github.com/jackc/pgxpool", "Tx")):
+        assert t.taint_match("sinks", pkg, recv, "Prepare")["args"] == [1, 2], (pkg, recv)
+    for pkg in ("github.com/jackc/pgx/v4", "github.com/jackc/pgx/v5", "github.com/jackc/pgx/v4/pgxpool",
+                "github.com/jackc/pgx/v5/pgxpool"):
+        recv = "Tx" if "pgxpool" in pkg else "Conn"
+        assert t.taint_match("sinks", pkg, recv, "Prepare")["args"] == [2], pkg
+
+
+# ------------------------------------------------------------------ every fiber sink row is pinned (T3-s)
+
+def _pinned_rows():
+    """Ids of the catalog sink rows that a fixture entry with exact positions reaches by lookup."""
+    t = load_tables()
+    pinned = set()
+    for e in SIGNATURES:
+        for x in e["expect"]:
+            if x["section"] != "sinks" or x.get("absent") or "pos" not in x:
                 continue
-            if r["recv"] is None and r["name"] in FIBER_ROOT_CLIENT:
-                continue
-            if r["recv"] is not None and r["name"] in FIBER_V3_MISSING:
-                continue
-            if (sec, r["recv"], r["name"]) not in v3:
-                missing.append((sec, r["recv"], r["name"]))
-    assert not missing, "version-less fiber rows hidden from v3 without a /v3 row: %s" % missing
+            for r in t.taint_match_all("sinks", e["pkg"], e["recv"], e["name"]):
+                if r["class"] == x["class"] and r["when"] == x["when"]:
+                    pinned.add(id(r))
+    return pinned
+
+
+def test_every_fiber_sink_row_has_a_fixture_entry_with_exact_positions():
+    pinned = _pinned_rows()
+    unpinned = [(r["pkg"], r.get("min_major"), r.get("max_major"), r["recv"], r["name"], r["class"], r["when"], r["args"])
+                for r in rows("sinks") if (r["pkg"] == FIBER or r["pkg"].startswith(FIBER + "/")) and id(r) not in pinned]
+    assert not unpinned, "fiber sink rows without a fixture entry that pins positions:\n" + "\n".join(map(str, unpinned))
+
+
+def test_every_third_party_sink_listed_by_name_with_several_positions_is_pinned():
+    """Rows with -1 or several positions whose API api-signatures.md lists by name (it lists no jinzhu gorm, logrus,
+    zap, mgo or pgx v3 API, so those are not here)."""
+    pinned = _pinned_rows()
+    listed = {("github.com/Masterminds/squirrel", None, "Case")}
+    got = {(r["pkg"], r["recv"], r["name"]) for r in rows("sinks") if id(r) in pinned}
+    assert listed <= got, listed - got

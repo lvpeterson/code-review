@@ -116,6 +116,9 @@ func Read(path string) (*Tables, error) {
 	if t.Frameworks == nil {
 		return nil, fmt.Errorf("parse tables %s: no frameworks", path)
 	}
+	if err := t.Taint.Validate(); err != nil {
+		return nil, fmt.Errorf("parse tables %s: %w", path, err)
+	}
 	t.Taint.buildIndex()
 	return &t, nil
 }
