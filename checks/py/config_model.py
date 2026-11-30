@@ -202,6 +202,11 @@ def _too_big(x) -> bool:
     return False
 
 
+def _soften(v: Value) -> Value:
+    """Not certain any more, but the readable value stays in `value`."""
+    return replace(v, state="unknown", optional=False) if v.state == "const" else _unk(v)
+
+
 def _unk(v: Value) -> Value:
     return Value("unknown", None, v.file, v.line, v.node, v.module)
 
@@ -308,6 +313,7 @@ def _join_snaps(snaps: list) -> tuple:
 class _FuncInfo:
     def __init__(self):
         self.param_writes: list = []
+        self.self_store: dict = {}
         self.done = False
         self.hist: dict = {}
         self.returns: list = []
@@ -505,10 +511,13 @@ class _Ctx:
             w.cls_node = owner
             args = node.args.posonlyargs + node.args.args
             w.self_name = args[0].arg if args else None
+            if node.name == "__init__":
+                w.self_store = {}
         w.bind_params(node, None, None)
         w.block(node.body)
         info.hist, info.returns, info.param_events, info.done = w.hist, w.returns, w.param_events, True
         info.param_writes = w.param_writes
+        info.self_store = w.self_store or {}
         return info
 
     def inline(self, fref: _FuncRef, call: ast.Call, caller: "_Walk", self_value: Optional[Value] = None,
@@ -573,8 +582,9 @@ class _Ctx:
                     "dataclasses.") for d in node.decorator_list):
             # a metaclass or decorator may rewrite the attributes
             info.complete = False
-            own = {k: _unk(v) for k, v in own.items()}
+            own = {k: _soften(v) for k, v in own.items()}
         merged: dict = {}
+        external = False
         for b in reversed(node.bases):
             d = _dotted(b)
             sym = self.project.resolve(module, d) if d else None
@@ -586,8 +596,14 @@ class _Ctx:
                 continue
             else:
                 info.complete = False
+                external = True
+        if external:
+            # a base from outside the project (pydantic BaseSettings...) may set or read its names
+            # from the environment or from itself
+            merged = {k: _soften(v) for k, v in merged.items()}
+            own = {k: _soften(v) for k, v in own.items()}
         merged.update(own)
-        if any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name in ("__init__", "__getattr__")
+        if any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == "__getattr__"
                for s in node.body):
             info.complete = False
         info.attrs, info.done = merged, mi.done
@@ -870,6 +886,48 @@ class _Ctx:
             hit = self._taint_mod[name] = _UseScan(self, "module", name).run()
         return hit
 
+    def inst_attrs(self, cref: _ClassRef) -> tuple:
+        """What an instance of a project class has beyond the class: (names its `__init__` sets with
+        a value that is certain, names some other method may set or `*`). Read for `from_object(inst)`."""
+        chain: list = []
+        todo = [(cref.module, cref.node)]
+        while todo and len(chain) < _MAX_NEST:
+            mod, node = todo.pop(0)
+            if any(n is node for _m, n in chain):
+                continue
+            chain.append((mod, node))
+            for b in node.bases:
+                d = _dotted(b)
+                sym = self.project.resolve(mod, d) if d else None
+                if sym is not None and sym.kind == "class" and isinstance(sym.node, ast.ClassDef):
+                    todo.append((sym.module, sym.node))
+        init = next(((m, n, f) for m, n in chain for f in n.body
+                     if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and f.name == "__init__"), None)
+        taint: set = set()
+        for mod, node in chain:
+            for f in node.body:
+                if not isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) or (init is not None and f is init[2]):
+                    continue
+                first = (f.args.posonlyargs + f.args.args)[:1]
+                if not first:
+                    continue
+                me = first[0].arg
+                for n in ast.walk(f):
+                    if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) \
+                            and isinstance(n.value, ast.Name) and n.value.id == me:
+                        taint.add(n.attr)
+                    elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "setattr" \
+                            and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id == me:
+                        taint.add(_str_const(n.args[1]) or "*" if len(n.args) > 1 else "*")
+        certain: dict = {}
+        if init is not None:
+            info = self.func_info(_FuncRef(init[0], "__init__", init[2]))
+            certain = {k: v for k, v in info.self_store.items() if k not in taint}
+            for n in ast.walk(init[2]):  # setattr(self, name, ...) in __init__
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "setattr":
+                    taint.add(_str_const(n.args[1]) or "*" if len(n.args) > 1 else "*")
+        return certain, taint
+
     def class_taint(self, module: str, node: ast.ClassDef, seen: Optional[set] = None) -> set:
         """Likewise for a class and its project bases."""
         seen = seen if seen is not None else set()
@@ -901,9 +959,7 @@ class _Ctx:
     def effective(self, group: str, apps: list) -> dict:
         """Each app's config values (Flask) or constructor arguments (ASGI) once opaque sources and
         writes that no app could be linked to are taken into account."""
-        def soften(v: Value) -> Value:
-            return replace(v, state="unknown", optional=False) if v.state == "const" else _unk(v)
-
+        soften = _soften
         out = {a.key: dict(a.vals if group == "flask" else a.kwargs) for a in apps}
         for a in apps:
             if a.opaque:
@@ -960,6 +1016,7 @@ class _UseScan:
         self.name = node.name if kind == "class" else mod.rsplit(".", 1)[-1]
         self.taint: set = set()
         self._res: dict = {}
+        self.exports: dict = {}  # module -> module-level names that hold the target or an instance
 
     def run(self) -> set:
         idx, by_ident, dyn = self.ctx.ref_index()
@@ -970,6 +1027,16 @@ class _UseScan:
             self.scan(m, idx[m.name])
             if "*" in self.taint:
                 break
+        for owner, names in list(self.exports.items()):  # `from cfg import inst` in another module
+            for m in app_modules(self.project):
+                if m.name == owner or "*" in self.taint:
+                    continue
+                names_ix, attrs_ix, imports_ix, _dyn = idx[m.name]
+                local = {i for n in names for i in {n} | imports_ix.get(n, set())
+                         if self.project.binding(m.name, i) == f"{owner}.{n}"}
+                via_module = [a for n in names for a in attrs_ix.get(n, ()) if self._attr_of_module(m, a, owner)]
+                if local or via_module:
+                    self.scan(m, idx[m.name], local, via_module)
         home = self.project.module(self.mod) if self.kind == "class" else None
         if home is not None and "*" not in self.taint:
             self.class_methods(home, self.ctx._parents(home))
@@ -991,16 +1058,24 @@ class _UseScan:
             self._res[key] = hit
         return hit
 
-    def scan(self, m, index: tuple) -> None:
+    def _attr_of_module(self, m, n, owner: str) -> bool:
+        d = _dotted(n.value)
+        first, _, rest = d.partition(".") if d else ("", "", "")
+        bound = self.project.binding(m.name, first) if first else None
+        target = self.project.module_for_import(m.name, bound + ("." + rest if rest else "")) if bound else None
+        return target is not None and target.name == owner
+
+    def scan(self, m, index: tuple, aliases0: Optional[set] = None, extra: Optional[list] = None) -> None:
         names, attrs, imports, dyn_nodes = index
         parents = self.ctx._parents(m)
         probe = _Ev(self.ctx, _Mod(m, None), lambda n: None)
         imported = {self.name} | imports.get(self.name, set())
-        aliases: set = set()
+        aliases: set = set(aliases0 or ())
         seen: set = set()
         for _ in range(4):
             grew = False
-            cands = [n for i in imported | aliases for n in names.get(i, ())] + list(attrs.get(self.name, ()))
+            cands = [n for i in imported | aliases for n in names.get(i, ())] + list(attrs.get(self.name, ())) \
+                + list(extra or ())
             if self.kind == "module":
                 cands += dyn_nodes
             for n in cands:
@@ -1020,7 +1095,10 @@ class _UseScan:
         if t is ast.Name:
             return isinstance(n.ctx, ast.Load) and (n.id in aliases or (n.id in imported and self.is_target(m, n.id)))
         if t is ast.Attribute:
-            return isinstance(n.ctx, ast.Load) and n.attr == self.name and self.is_target(m, _dotted(n) or "?")
+            if not isinstance(n.ctx, ast.Load):
+                return False
+            owner = next((o for o, ns in self.exports.items() if n.attr in ns and self._attr_of_module(m, n, o)), None)
+            return owner is not None or (n.attr == self.name and self.is_target(m, _dotted(n) or "?"))
         if self.kind != "module":
             return False
         if t is ast.Call:
@@ -1062,6 +1140,8 @@ class _UseScan:
         if isinstance(p, (ast.Assign, ast.AnnAssign)) and p.value is n:
             ts = p.targets if isinstance(p, ast.Assign) else [p.target]
             if all(isinstance(t, ast.Name) for t in ts):
+                if isinstance(parents.get(id(p)), ast.Module):
+                    self.exports.setdefault(m.name, set()).update(t.id for t in ts)
                 return none, {t.id for t in ts}
             return {"*"}, none
         if isinstance(p, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
@@ -1274,6 +1354,10 @@ class _Ev:
         d = _dotted(expr)
         if not d:
             return False
+        if isinstance(expr, ast.Name):  # an instance, app or library object is not this module
+            v = self.lookup(expr.id)
+            if v is not None and isinstance(v.value, (_InstRef, _ClassRef, _AppRef, _CfgRef, _ObjRef)):
+                return True
         sym = self.project.resolve(self.modname, d)
         if sym is not None and sym.kind == "class":
             return True
@@ -1858,6 +1942,7 @@ class _Walk(_Ev):
         self.incomplete = False
         self.param_events = False
         self.param_writes: list = []
+        self.self_store: Optional[dict] = None  # `self.X = v` stores of an __init__
         self.local_apps: set = set()
         self.cls_group: Optional[str] = None  # "flask" / "asgi" when this is a method of an app subclass
         self.nest = 0
@@ -2328,7 +2413,7 @@ class _Walk(_Ev):
             return None
         return self.project.module_for_import(self.modname, target + ("." + rest if rest else ""))
 
-    def _apply_class(self, app: _App, cref: _ClassRef) -> None:
+    def _apply_class(self, app: _App, cref: _ClassRef, inst: bool = False) -> None:
         if pyenv.is_dev_class(cref.name):
             return
         outer = self.mod_lookup if cref.module == self.modname and not self.mi.done else None
@@ -2339,10 +2424,17 @@ class _Walk(_Ev):
         attrs = dict(info.attrs)
         if "*" in written:
             app.complete = False
-            attrs = {k: _unk(v) for k, v in attrs.items()}
+            attrs = {k: _soften(v) for k, v in attrs.items()}
+        if inst:  # an instance: what its methods set on `self` counts too
+            certain, by_methods = self.ctx.inst_attrs(cref)
+            attrs.update({k: v for k, v in certain.items() if k.isupper()})
+            written = written | by_methods
+            if "*" in by_methods:
+                app.complete = False
+                attrs = {k: _soften(v) for k, v in attrs.items()}
         for k in written - {"*"}:
             if k.isupper():
-                attrs[k] = _unk(attrs[k]) if k in attrs else Value("unknown", None, self.file, 0, None, cref.module)
+                attrs[k] = _soften(attrs[k]) if k in attrs else Value("unknown", None, self.file, 0, None, cref.module)
         for k, v in attrs.items():
             self._cfg_set(app, k, v)
 
@@ -2403,10 +2495,11 @@ class _Walk(_Ev):
         m = self._module_of(arg) if isinstance(arg, (ast.Name, ast.Attribute)) else None
         v = self.ev(arg)
         p = v.value
-        if isinstance(p, _InstRef):
+        inst = isinstance(p, _InstRef)
+        if inst:
             p = p.cls
         if isinstance(p, _ClassRef):
-            self._apply_class(app, p)
+            self._apply_class(app, p, inst)
         elif m is not None and not isinstance(p, _Ref):
             self._apply_module(app, m)
         else:
@@ -2786,6 +2879,10 @@ class _Walk(_Ev):
     def _attr_store(self, t: ast.Attribute, vnode, v: Optional[Value], st) -> None:
         attr = t.attr
         if self.cls_node is not None and isinstance(t.value, ast.Name) and t.value.id == self.self_name:
+            if self.self_store is not None:
+                val = self.stamp(v, vnode, st) if v is not None and not self.cond else self.unk(st)
+                self.self_store[attr] = val if attr not in self.self_store or _same(self.self_store[attr], val) \
+                    else _unk(val)
             if not isinstance(v.value if v is not None else None, _ParamRef):
                 self.ctx.attr_assign.setdefault((id(self.cls_node), attr), []).append(
                     v.value if v is not None else None)

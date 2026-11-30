@@ -1655,3 +1655,48 @@ def test_an_unlinkable_asgi_debug_write(tmp_path):
                            "other.py": "def f(x):\n    x.app.debug = True\n"})
     a = apps["app"]
     assert a.kwargs["debug"].state == "unknown" and a.kwargs["title"].value == "t" and a.complete is False
+
+
+# -- fix round 3, step 2: config instances and bases from outside the project ------------------------
+
+_FH = "from flask import Flask\napp = Flask(__name__)\n"
+
+
+@pytest.mark.parametrize("files", [
+    {"cfg.py": "class C:\n    DEBUG = False\ninst = C()\n", "patch.py": "from cfg import inst\ninst.DEBUG = True\n",
+     "app.py": _FH + "from cfg import inst\napp.config.from_object(inst)\n"},
+    {"cfg.py": "class C:\n    DEBUG = False\ninst = C()\n", "patch.py": "import cfg\ncfg.inst.DEBUG = True\n",
+     "app.py": _FH + "from cfg import inst\napp.config.from_object(inst)\n"},
+    {"app.py": _FH + "class C:\n    DEBUG = False\ni = C()\ndef f():\n    i.DEBUG = True\napp.config.from_object(i)\n"},
+    {"app.py": _FH + "class C:\n    DEBUG = False\ni = C()\nsetattr(i, 'DEBUG', True)\napp.config.from_object(i)\n"},
+    {"app.py": _FH + "class C:\n    DEBUG = False\n    def go(self):\n        self.DEBUG = True\ni = C()\ni.go()\napp.config.from_object(i)\n"},
+    {"app.py": _FH + "class C:\n    DEBUG = False\n    def go(self):\n        setattr(self, 'DEBUG', True)\napp.config.from_object(C())\n"},
+    {"app.py": _FH + "class B:\n    def reset(self):\n        self.DEBUG = True\nclass C(B):\n    DEBUG = False\napp.config.from_object(C())\n"},
+    {"app.py": _FH + "class C:\n    DEBUG = False\n    def __init__(self, d):\n        self.DEBUG = d\napp.config.from_object(C(get()))\n"},
+    {"app.py": _FH + "class C:\n    DEBUG = False\n    def __init__(self):\n        if get():\n            self.DEBUG = True\napp.config.from_object(C())\n"},
+])
+def test_a_written_config_instance_is_unknown(tmp_path, files):
+    a = flask(tmp_path, files)["app"]
+    assert a.values["DEBUG"].state == "unknown", files
+
+
+def test_instance_init_sets_certain_values_and_a_class_ignores_them(tmp_path):
+    src = _FH + "class C:\n    DEBUG = False\n    KEEP = 1\n    def __init__(self):\n        self.DEBUG = True\n"
+    a = flask(tmp_path, {"app.py": src + "app.config.from_object(C())\n"})["app"]
+    assert (a.values["DEBUG"].state, a.values["DEBUG"].value, a.values["KEEP"].value) == ("const", True, 1)
+    a = flask(tmp_path / "c", {"app.py": src + "app.config.from_object(C)\n"})["app"]
+    assert (a.values["DEBUG"].state, a.values["DEBUG"].value) == ("const", False)
+    src = _FH + "class C:\n    DEBUG = False\n    def go(self):\n        self.DEBUG = True\n"
+    a = flask(tmp_path / "d", {"app.py": src + "app.config.from_object(C)\n"})["app"]
+    assert (a.values["DEBUG"].state, a.values["DEBUG"].value) == ("const", False)
+
+
+def test_classes_with_a_base_from_outside_the_project(tmp_path):
+    for i, tail in enumerate(["app.config.from_object(S)\n", "app.config.from_object(S())\n"]):
+        src = _FH + "from pydantic import BaseSettings\nclass S(BaseSettings):\n    DEBUG = False\n    KEEP = 1\n"
+        a = flask(tmp_path / str(i), {"app.py": src + tail})["app"]
+        assert a.complete is False
+        assert (a.values["DEBUG"].state, a.values["DEBUG"].value) == ("unknown", False)
+        assert (a.values["KEEP"].state, a.values["KEEP"].value) == ("unknown", 1)
+    a = flask(tmp_path / "plain", {"app.py": _FH + "class S(object):\n    DEBUG = False\napp.config.from_object(S)\n"})["app"]
+    assert a.complete is True and a.values["DEBUG"].state == "const"
