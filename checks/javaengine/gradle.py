@@ -388,6 +388,62 @@ class _Lexer:
         return toks, i
 
 
+def gradle_plugin_ids(text: str, kotlin: bool = False) -> tuple[list[str], bool]:
+    """(literal ids, whether an id is not a literal) of the `gradlePlugin { }` blocks of a build file. An id is literal
+    only when its whole value is one string with no interpolation: `id = "x"`, `id "x"`, `id("x")`, `id.set("x")`."""
+    T = tokenize(text, kotlin).tokens
+    n = len(T)
+    ids: list[str] = []
+    wild = False
+    for i, t in enumerate(T):
+        if not (t.kind == "id" and t.name == "gradlePlugin"):
+            continue
+        j = i + 1
+        while j < n and T[j].kind == "nl":
+            j += 1
+        if j >= n or not _is_open(T[j], "{"):
+            continue
+        end, depth = n, 0
+        for k in range(j, n):
+            if T[k].kind == "open" and T[k].text == "{":
+                depth += 1
+            elif T[k].kind == "close" and T[k].text == "}":
+                depth -= 1
+                if depth == 0:
+                    end = k
+                    break
+        for k in range(j + 1, end):
+            u = T[k]
+            if not (u.kind == "id" and u.name == "id") or (T[k - 1].kind == "op" and T[k - 1].text in (".", "?.")):
+                continue
+            m = k + 1
+            if m + 1 < end and T[m].kind == "op" and T[m].text == "." and T[m + 1].kind == "id" and T[m + 1].name == "set":
+                m += 2
+            if m < end and T[m].kind == "op" and T[m].text == "=":
+                m += 1
+            elif m < end and _is_open(T[m], "("):
+                m += 1
+            expr: list = []
+            depth = 0
+            while m < end:
+                x = T[m]
+                if x.kind == "open":
+                    depth += 1
+                elif x.kind == "close":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif depth == 0 and x.kind in ("nl", "semi"):
+                    break
+                expr.append(x)
+                m += 1
+            if len(expr) == 1 and expr[0].kind == "str" and not expr[0].interp and expr[0].closed and expr[0].value:
+                ids.append(expr[0].value)
+            else:
+                wild = True
+    return ids, wild
+
+
 def _strip_bom(text: str) -> str:
     return text[1:] if text.startswith("﻿") else text
 
@@ -660,6 +716,61 @@ def _file_spec_head(h: str) -> bool:
     return last in _FILE_SPEC_HEADS or bool(_FILE_SPEC_TYPED.match(h))
 
 
+_DECL_KEYWORDS = frozenset({"def", "val", "var", "final"})
+
+
+def _declared_names(tokens: list) -> set[str]:
+    """Every name the file declares anywhere, from tokens: `def`/`val`/`var` (also destructured and without a value),
+    typed locals, function and closure or lambda parameters, `for` variables. A name declared anywhere in the file is
+    never taken for a file-spec task: scope is ignored on purpose."""
+    out: set[str] = set()
+    work = [tokens]
+    while work:
+        T = work.pop()
+        n = len(T)
+        for i, t in enumerate(T):
+            if t.kind == "str":
+                if t.inner:
+                    work.append(t.inner)
+                continue
+            nxt = T[i + 1] if i + 1 < n else None
+            if t.kind == "id" and t.name in _DECL_KEYWORDS | {"fun"} and nxt is not None:
+                j = i + 1
+                while j < n and T[j].kind == "id" and T[j].name in _DECL_KEYWORDS:
+                    j += 1
+                if j < n and _is_open(T[j], "(") and t.name != "fun":
+                    m = _match(T, j)
+                    out.update(x.name for x in T[j + 1:m if m is not None else n] if x.kind == "id")
+                elif j < n and T[j].kind == "id":
+                    out.add(T[j].name)
+                    if j + 1 < n and T[j + 1].kind == "id":
+                        out.add(T[j + 1].name)                  # `final Type name`
+                    if j + 1 < n and _is_open(T[j + 1], "("):    # a function: its parameters
+                        m = _match(T, j + 1)
+                        out.update(x.name for x in T[j + 2:m if m is not None else n] if x.kind == "id")
+            elif t.kind == "op" and t.text == "->":
+                k = i - 1
+                while k >= 0 and (T[k].kind == "id" or (T[k].kind in ("open", "close") and T[k].text in "()")
+                                  or (T[k].kind == "op" and T[k].text in (",", ":", "?", "<", ">", "."))):
+                    if T[k].kind == "id":
+                        out.add(T[k].name)
+                    k -= 1
+            elif t.kind == "id" and t.name == "for" and nxt is not None and _is_open(nxt, "("):
+                k = i + 2
+                while k < n and not (T[k].kind == "id" and T[k].name == "in") and not (T[k].kind == "op" and T[k].text == ":"):
+                    if T[k].kind == "id":
+                        out.add(T[k].name)
+                    k += 1
+                    if k - i > 12:
+                        break
+            elif (t.kind == "id" and t.name[:1].isupper() or (t.kind == "op" and t.text == ">")) and nxt is not None \
+                    and nxt.kind == "id" and nxt.name not in ("in", "as", "is", "else", "if") and i + 2 <= n:
+                after = T[i + 2] if i + 2 < n else None
+                if after is None or after.kind in ("nl", "semi", "close") or (after.kind == "op" and after.text in ("=", ",", ":")):
+                    out.add(nxt.name)                            # a typed local: `Configuration copy`
+    return out
+
+
 def _dep_head(h: str) -> bool:
     return h.split("(")[0].split(".")[0].split("<")[0].strip() in _DEP_HEADS
 
@@ -669,7 +780,7 @@ _FACT_NAMES = frozenset({"exclude", "transitive", "isTransitive", "setTransitive
 _OWN_TASKS = frozenset({"jar", "bootJar", "war", "bootWar", "shadowJar", "test", "integrationTest", "processResources",
                         "processTestResources", "copy", "sync", "zip", "tar", "javadoc"})
 _PACKAGING = re.compile(r"\b(?:bootJar|bootWar|shadowJar|war|jar|Jar|War|BootJar|BootWar|ShadowJar)\b")
-_REMOVERS = frozenset({"removeAll", "removeIf", "clear", "remove"})
+_REMOVERS = frozenset({"removeAll", "removeIf", "clear", "remove", "retainAll"})
 _TRANSITIVE_NAMES = frozenset({"transitive", "isTransitive", "setTransitive"})
 # configurations whose exclusions reach the runtime classpath; test-only and compile-only ones never do
 _CERTAIN_CFG = frozenset({"all", "configureEach", "runtimeClasspath", "implementation", "api", "compile",
@@ -1144,6 +1255,9 @@ class _Analyzer:
         self._fact_seen: set[int] = set()
         self.excls: list[Claim] = []
         self.plugins: list[PluginUse] = []
+        self.declared: set[str] = set()
+        self._single: int | None = None       # position of the string of a single-string `exclude 'g:a'` just read
+        self._excl_str: set[int] = set()
         self._newlines: list[int] | None = None
 
     # -- bookkeeping --------------------------------------------------------------------------
@@ -1404,7 +1518,7 @@ class _Analyzer:
                     names.append(t.name)
             elif not (t.kind == "op" and t.text in (".", "::")):
                 return None
-        return names[-1] if names else None
+        return ".".join(names) if names else None
 
     def _apply_receiver(self, T: list, i: int) -> str | None:
         """Receiver of the `apply` token at T[i]: None (this project), ":" (root), a path, "?" (unreadable)."""
@@ -1661,6 +1775,7 @@ class _Analyzer:
 
     def _exclude_args(self, T: list, lo: int, hi: int) -> tuple[str | None, str | None, bool]:
         """(group, module, certain) of the arguments of an `exclude` call; None means any."""
+        self._single = None
         if lo >= hi:
             return None, None, False
         items = _split_commas(T, lo, hi)
@@ -1671,6 +1786,7 @@ class _Analyzer:
         if len(items) == 1 and _as_pair(T, *items[0]) is None:
             only = _plain_str(T, *items[0])
             if only is not None and ":" in only.value:      # `exclude 'g:a'`: group and artifact in one string
+                self._single = only.pos
                 g, m = (x.strip() for x in only.value.split(":")[:2])
                 return (None if g in ("", "*") else g), (None if m in ("", "*") else m), True
         got: dict[str, str | None] = {}
@@ -1747,7 +1863,7 @@ class _Analyzer:
         if items and all(t is not None for t in toks):
             return any((".jar" in t.value or "lib/" in t.value) and "security" in t.value.lower() for t in toks)
         text = self.text[ctx.span[0]:ctx.span[1]] if ctx.span else self.src(T, 0, len(T))
-        return any(w in text for w in ("jar", "lib", "security"))
+        return bool(re.search(r"\b(?:jar|lib|security)\b", text, re.I))
 
     def _conditional(self, ctx: _Ctx) -> bool:
         return "?control" in ctx.heads or (ctx.nested and ctx.edge is None)
@@ -1816,6 +1932,8 @@ class _Analyzer:
                     self._record(ctx, T, i, None, None, False)
                     continue
                 g, m, ok = self._exclude_args(T, *rng)
+                if self._single is not None:
+                    self._excl_str.add(self._single)
                 if self._is_file_filter(T, i, rng, ctx):
                     if self._removes_packaged_jar(T, i, rng, ctx):
                         self._emit_global(ctx, t.pos, None, None, False, None)
@@ -1834,7 +1952,8 @@ class _Analyzer:
             elif name == "useTarget":
                 self._emit_global(ctx, t.pos, None, None, False, self._owner_heads(ctx.heads))
             elif name == "withDependencies":
-                self._emit_global(ctx, t.pos, None, None, False, None)
+                if self._with_dependencies_removes(st, i):
+                    self._emit_global(ctx, t.pos, None, None, False, None)
         work = [t.inner for t in T if t.kind == "str" and t.inner]
         while work:                 # code inside `${...}`: whatever it excludes cannot be placed, so it is uncertain
             for t in work.pop():
@@ -1864,16 +1983,31 @@ class _Analyzer:
         """Inside `components { }`: a `withDependencies { }` that removes dependencies. (Outside `components`
         every `withDependencies` is recorded by `_facts`.) Other component rules add nothing."""
         T = st.toks
-        for i, t in enumerate(T[:-1] if not self.unbalanced else ()):
-            if t.kind == "id" and t.name == "withDependencies" and T[i + 1].kind == "block" and t.pos not in self._fact_seen:
-                body = st.blocks[T[i + 1].index].stmts
-                if any(x.kind == "id" and x.name in _REMOVERS for s2 in _walk_stmts(body) for x in s2.toks):
+        for i, t in enumerate(T if not self.unbalanced else ()):
+            if t.kind == "id" and t.name == "withDependencies" and t.pos not in self._fact_seen:
+                if self._with_dependencies_removes(st, i):
                     self._fact_seen.add(t.pos)
                     self._emit_global(ctx, t.pos, None, None, False, ctx.heads if ctx.placed else None)
 
+    def _with_dependencies_removes(self, st: Stmt, i: int) -> bool:
+        """True when the `withDependencies` at st.toks[i] removes dependencies, or its body cannot be read (a variable,
+        a method reference). A body that only adds dependencies adds nothing."""
+        T = st.toks
+        j = i + 1
+        blocks: list = []
+        if j < len(T) and T[j].kind == "block":
+            blocks = [T[j]]
+        elif j < len(T) and _is_open(T[j], "("):
+            m = _match(T, j)
+            blocks = [x for x in (T[j + 1:m] if m is not None else T[j + 1:]) if x.kind == "block"]
+        if not blocks:
+            return True
+        return any(x.kind == "id" and x.name in _REMOVERS for b in blocks for s2 in _walk_stmts(st.blocks[b.index].stmts)
+                   for x in s2.toks)
+
     def _declared(self, name: str) -> bool:
-        """True when the file declares a variable of that name (`def`, `val`, `var` or a typed local)."""
-        return bool(re.search(r"(?:\b(?:def|val|var)\s+|\b[A-Z][\w.]*(?:<[^>]*>)?\s+)" + re.escape(name) + r"\s*[=:]", self.text))
+        """True when the file declares a variable or parameter of that name anywhere (from tokens)."""
+        return name in self.declared
 
     def _in_dependency_management(self, ctx: _Ctx) -> bool:
         return any(h.split("(")[0].strip() == "dependencyManagement" for h in ctx.heads)
@@ -1884,7 +2018,7 @@ class _Analyzer:
         o = ctx.owners
         if len(o) < 2 or o[-1][0] != "entry" or o[-2][0] != "dependencySet":
             return None
-        entry = re.match(r"""^entry\s*\(\s*["']([^"'$]+)["']\s*\)$""", o[-1][1])
+        entry = re.match(r"""^entry\s*\(?\s*["']([^"'$]+)["']\s*\)?,?$""", o[-1][1])
         group = re.search(r"""\bgroup\s*[:=]\s*["']([^"'$]+)["']""", o[-2][1]) \
             or re.match(r"""^dependencySet\s*\(\s*["']([^"':$]+)[:"']""", o[-2][1])
         return f"{group.group(1)}:{entry.group(1)}" if entry and group else None
@@ -2254,6 +2388,9 @@ class _Analyzer:
                 self._claim("dep", ctx, False, [tok], pos, dep=dep)
 
     def _str(self, t: Token, ctx: _Ctx) -> None:
+        if t.pos in self._excl_str and t.pos not in self.ledger:
+            self._mark([t], "excluded:exclude statement")      # the `g:a` of `exclude 'g:a'` is no dependency
+            return
         kind, dep, _ = _coord(t)
         if t.pos not in self.ledger and kind in ("dep", "udep"):
             self._claim("dep", ctx, False, [t], t.pos, dep=dep)
@@ -2520,6 +2657,7 @@ def scan_build(text: str, kotlin: bool = False, catalogs=("libs",)) -> BuildScan
     text = _strip_bom(text)
     lexed = tokenize(text, kotlin)
     a = _Analyzer(text, frozenset(catalogs), lexed.balanced)
+    a.declared = _declared_names(lexed.tokens)
     if lexed.deep:
         a.issues.append(f"nesting is deeper than {_MAX_DEPTH} levels; the file is read as unbalanced")
         a.flat(lexed.tokens)

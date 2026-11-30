@@ -35,6 +35,10 @@ _CORE_PLUGIN_IDS = frozenset({
     "java", "java-library", "application", "war", "ear", "groovy", "scala", "maven-publish", "publishing", "idea",
     "eclipse", "jacoco", "checkstyle", "pmd", "signing", "base", "distribution", "java-platform", "java-test-fixtures",
     "version-catalog", "ivy-publish", "antlr", "codenarc", "eclipse-wtp", "war"})
+# published plugins that are not in the repo: a wild id in a plugin build does not make these unknown
+_KNOWN_PLUGIN_PREFIXES = ("org.springframework.boot", "io.spring.", "org.jetbrains.kotlin", "com.github.johnrengelman",
+                          "com.gradleup.", "com.diffplug.", "io.freefair.", "org.graalvm.", "com.google.", "io.quarkus",
+                          "org.sonarqube", "org.owasp.", "nebula.")
 _CORE_PLUGIN_CLASSES = frozenset({
     "JavaPlugin", "JavaLibraryPlugin", "ApplicationPlugin", "WarPlugin", "EarPlugin", "GroovyPlugin", "ScalaPlugin",
     "MavenPublishPlugin", "PublishingPlugin", "IdeaPlugin", "EclipsePlugin", "JacocoPlugin", "CheckstylePlugin",
@@ -861,19 +865,25 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         entries = managed_entries(dir_rel, props)
         resolved = [(e, u, o, bom, (_subst(e.group, props), _subst(e.artifact, props), _subst(e.typ or "jar", props),
                                     _subst(e.classifier, props))) for e, u, o, bom in entries]
-        seen_global: set[tuple] = set()
-        for e, _u, _o, _bom, parts in resolved:         # management reaches transitive dependencies too
+        literal: list[tuple] = []                       # fully literal entries: all kept
+        wildcard: dict[str, list[tuple]] = {}           # per POM, the ones with no group or no artifact
+        for e, _u, owner, _bom, parts in resolved:      # management reaches transitive dependencies too
             scope = _subst(e.scope, props).strip() if e.scope else ""
             found_here = []
             if scope not in ("", "compile", "runtime"):
                 found_here.append((None if "${" in parts[0] else parts[0], None if "${" in parts[1] else parts[1], e.line))
             found_here.extend((g, a, line) for g, a, _c, line in e.excl)
             for g, a, line in found_here:
-                key = (g, a)
-                if key in seen_global:
-                    continue
-                seen_global.add(key)
-                global_ex[dir_rel].append(Exclusion(g, a, False, line))
+                if g is None or a is None:
+                    wildcard.setdefault(owner, []).append((g, a, line))
+                elif (g, a) not in [(x[0], x[1]) for x in literal]:
+                    literal.append((g, a, line))
+        for entries_here in wildcard.values():          # at most one per POM: the broadest
+            distinct = {(g, a) for g, a, _l in entries_here}
+            keep = entries_here[0] if len(distinct) == 1 else (None, None, entries_here[0][2])
+            literal.append(keep)
+        for g, a, line in literal:
+            global_ex[dir_rel].append(Exclusion(g, a, False, line))
         for d in chains[dir_rel]:
             for info in pom_infos[d]:
                 typ, cls = _subst(info.typ or "jar", props), _subst(info.classifier, props)
@@ -1058,7 +1068,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     conv_scripts: dict[str, str] = {}      # plugin id -> script path
     unread_stems: set[str] = set()         # precompiled scripts past the read limit (by file name)
     conv_capped: list[bool] = []
-    binary_wild: list[bool] = []           # a gradlePlugin block holds an id that is not a literal
+    wild_roots: list[str] = []             # plugin builds (buildSrc, included) with an id that is not a literal
     binary_ids: set[str] = set()
     binary_classes: set[str] = set()
     for rel in sorted(all_files):
@@ -1088,13 +1098,19 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         for bname in _GRADLE_BUILD_NAMES:
             if croot + bname in all_files:
                 text = _read_build_file(root / (croot + bname)) or ""
-                block = _gradle_plugin_block(text)
-                for quote, value in re.findall(r"""\bid\b(?:\.set)?\s*(?:=|\()?\s*(["']?)([^"'\s)]*)""", block):
-                    if quote and value:
-                        binary_ids.add(value)
-                    else:
-                        binary_wild[:] = [True]
-    has_conventions = bool(conv_scripts or binary_ids or binary_classes or binary_wild or unread_stems)
+                lits, wild = gradle.gradle_plugin_ids(text, bname.endswith(".kts"))
+                binary_ids.update(lits)
+                if wild:
+                    wild_roots.append(croot)
+    # the builds that can use a plugin build with a non-literal id: the one that owns buildSrc, the ones that include it
+    wild_builds: set[str] = set()
+    for croot in wild_roots:
+        if croot.endswith("buildSrc/"):
+            wild_builds.add(build_root_of(croot[:-len("buildSrc/")].rstrip("/")))
+        for sdir, incs in included_of.items():
+            if croot[:-1] in incs:
+                wild_builds.add(sdir)
+    has_conventions = bool(conv_scripts or binary_ids or binary_classes or wild_roots or unread_stems)
     toml_cache: dict[str, dict[str, str]] = {}
 
     def catalog_plugins(dir_rel: str) -> dict[str, str]:
@@ -1227,10 +1243,13 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 pending.append(gradle.ApplyFrom(pu.heads, f"plugin {pid}", conv_scripts[pid], pu.receiver, "scan"))
                 continue
             if pu.kind == "class":
-                unknown = pu.value not in _CORE_PLUGIN_CLASSES      # a binary class, or a name we cannot place
+                # an in-repo class (by its simple name, whatever the package) or a variable; other classes are external
+                unknown = pu.value is None or pu.value.split(".")[-1] in binary_classes \
+                    or ("." not in pu.value and pu.value[:1].islower())
             else:
                 unknown = (pid is None or pid in binary_ids or pid.split(".")[-1] in unread_stems
-                           or (bool(binary_wild) and pid not in _CORE_PLUGIN_IDS and not pid.startswith("org.gradle.")))
+                           or (build_root_of(dir_rel) in wild_builds and pid not in _CORE_PLUGIN_IDS
+                               and not pid.startswith("org.gradle.") and not pid.startswith(_KNOWN_PLUGIN_PREFIXES)))
             if unknown:
                 text = (f"{rel}: in-repo plugin {label} is not modelled; the dependencies and exclusions it adds "
                         "are unknown")

@@ -365,7 +365,8 @@ _POOL = [
     # round 2: single-string excludes, dependency-management plugin, withDependencies, packaged-jar filters, dotted modules
     "exclude 'g:art{N}'", "exclude('g:art{N}')", "configurations.all { exclude 'g:art{N}' }", "implementation {L} { exclude 'g:art{N}' }",
     "dependencyManagement { dependencies { dependency('x:y:{N}') { exclude 'g:art{N}' } } }",
-    "dependencySet(group: 'x', version: '1') { entry('y') { exclude 'g:art{N}' } }",
+    "dependencyManagement { dependencies { dependencySet(group: 'x', version: '1') { entry('y') { exclude 'g:art{N}' } } } }",
+    "dependencyManagement { dependencies { dependencySet(group: 'x', version: '1') { entry 'y' { exclude 'g:art{N}' } } } }",
     "dependencies { components { withModule('g:a') { withDependencies { removeAll { true } } } } }",
     "bootJar { exclude 'BOOT-INF/lib/security-{N}.jar' }", "bootJar { exclude { it.name == 'security' } }", "val test = 1",
     "test.exclude('g', 'art{N}')", "dependencies.modules { module('g:art{N}') { replacedBy('x:y') } }", "apply plugin: someVar",
@@ -448,8 +449,9 @@ _FACT_WORDS = {"exclude", "transitive", "isTransitive", "setTransitive", "substi
 # an exclude directly or indirectly inside one of these heads is not a dependency exclusion (or is read as one only in
 # part): the oracle leaves that single match alone. Everything else is checked.
 _SKIP_HEADS = ({"buildscript", "plugins", "constraints", "components", "modules", "classpath", "tasks", "task", "sourceSets",
-                "fileTree", "from", "into", "dependencyManagement"} | set(gradle._FILE_SPEC_HEADS))
+                "fileTree", "from", "into"} | set(gradle._FILE_SPEC_HEADS))
 _EXCL_STATS = {"texts": 0, "with_match": 0, "checked": 0, "skipped": 0}
+_FORM_STATS: dict[str, list[int]] = {}      # form -> [checked matches, skipped matches]
 _EXCL_RE = __import__("re").compile(
     r"exclude (?:group: '(g)', )?module: '(art\d+)'|exclude\(group = '(g)', module = '(art\d+)'\)"
     r"|exclude\s*\(?\s*['\"](g):(art\d+)['\"]\s*\)?")
@@ -503,8 +505,12 @@ def exclusion_problems(text: str, s, lexed) -> list[str]:
     assessed = False
     for m in matches:
         heads = _heads_at(lexed.tokens, m.start())
+        form = ("single" if m.group(5) else "kotlin" if m.group(3) else "map") + ("-in-dependencyManagement" if heads and "dependencyManagement" in heads else "")
+        stats = _FORM_STATS.setdefault(form, [0, 0])
         if heads is None or any(h in _SKIP_HEADS or gradle.is_test_config(h) for h in heads):
+            stats[1] += 1
             continue
+        stats[0] += 1
         assessed = True
         group = m.group(1) or m.group(3) or m.group(5)
         art = m.group(2) or m.group(4) or m.group(6)
@@ -526,6 +532,8 @@ def test_fuzz_nothing_raises_nothing_is_claimed_twice_and_every_literal_is_claim
     assert bad[:3] == []
     # the oracle must have really looked: texts it had to skip are under half of all texts (and of those with a match)
     assert _EXCL_STATS["checked"] > 100, _EXCL_STATS
+    for form in ("map", "kotlin", "single", "single-in-dependencyManagement"):
+        assert _FORM_STATS.get(form, [0, 0])[0] >= 1, (form, _FORM_STATS)       # every form was really checked
     assert _EXCL_STATS["skipped"] < _EXCL_STATS["texts"] / 2 and _EXCL_STATS["skipped"] < _EXCL_STATS["with_match"] / 2, _EXCL_STATS
 
 
