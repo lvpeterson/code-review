@@ -120,6 +120,17 @@ def _post_exec_chain_tainted(match: re.Match, line_idx: int, view: FileView, fac
     return _report(view, parse_chain(view, span[0], span[1]))
 
 
+def _own_call(idx, pos: int, match: re.Match):
+    """The call the index has for the runner name `match` (no EXEC) at `pos`, only when that
+    call's own name is at exactly that position; a call that starts earlier and runs over
+    this name (`EXEC sp_pre` then a bare `sp_executesql` line) is not this runner's call."""
+    call = idx.call_at(pos)
+    if call is None or call.name != match.group().lower():
+        return None
+    end = pos + len(match.group())
+    return call if end in (call.args_start, call.args_start - 1) else None   # `]` or `"` closes it
+
+
 def _executed_ranges(match: re.Match, line_idx: int, view: FileView):
     """[(start, end, positional job step)] of the SQL text this trigger runs: the EXEC( )
     argument, or the statement arguments of the runner call; None when the index has no
@@ -129,7 +140,7 @@ def _executed_ranges(match: re.Match, line_idx: int, view: FileView):
     if match.group().upper().startswith("EXEC"):
         span = idx.exec_parens(pos)
         return [(span[0], span[1], False)] if span else None
-    call = idx.call_at(pos)
+    call = _own_call(idx, pos, match)
     if call is None or call.name not in RUNNERS:
         return None
     job = call.name in _JOB_STEPS
@@ -179,11 +190,13 @@ def _post_runs_variable(match: re.Match, line_idx: int, view: FileView, facts: P
     pos = _pos(match, line_idx, view)
     ranges = _executed_ranges(match, line_idx, view)
     if ranges is None:
-        call = idx.call_at(pos)
-        if call is not None:
-            return call.name.startswith("@")
         if match.group().upper().startswith("EXEC"):
+            call = idx.call_at(pos)
+            if call is not None:
+                return call.name.startswith("@")
             return True            # an EXEC( or EXEC @ the index did not take as a statement
+        if _own_call(idx, pos, match) is not None:
+            return False           # the index has this runner's call and read its arguments
         return idx.statement_head(pos) not in _GRANT_WORDS
     for start, end, positional in ranges:
         tag = idx.sole_operand(start, end)

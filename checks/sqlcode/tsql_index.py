@@ -688,7 +688,16 @@ class TsqlIndex:
         return a + 2 < b and toks[a + 2][1].strip('[]"') in _STRING_TYPES
 
     def _classify(self, a: int, b: int, self_var: str | None) -> str:
-        """lit_s, lit_n, null, self, var, quote, concat, cast_s or other, for tokens [a, b)."""
+        """lit_s, lit_n, null, self, var, quote, concat, cast_s or other, for tokens [a, b).
+        A trailing `COLLATE <name>` keeps the operand's shape but never makes it safer: a
+        string-shaped call becomes "cast_s" (a string, unsafe), anything else "other"."""
+        toks = self.toks
+        if b - a >= 4 and toks[b - 2][0] == "word" and toks[b - 2][1] == "COLLATE":
+            inner = self._classify_bare(a, b - 2, self_var)
+            return "cast_s" if inner in ("cast_s", "quote", "concat") else "other"
+        return self._classify_bare(a, b, self_var)
+
+    def _classify_bare(self, a: int, b: int, self_var: str | None) -> str:
         toks = self.toks
         n = b - a
         if n <= 0:

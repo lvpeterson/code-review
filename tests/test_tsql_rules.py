@@ -68,7 +68,11 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INJ-001", proc("  EXEC(COALESCE(N'a' + QUOTENAME(@p), @p));\n"), True),
     ("TSQL-INJ-001", proc("  EXEC(ISNULL(N'a' + QUOTENAME(@p), N''));\n"), False),
     ("TSQL-INJ-003", proc("  DECLARE @s NVARCHAR(MAX) = ISNULL(N'SELECT ' + QUOTENAME(@p), @p);\n  EXEC(@s);\n"), True),
-    ("TSQL-INJ-004", proc("  SELECT CASE WHEN 1 = 1 THEN 'x'\n  EXEC sp_executesql N'SELECT ' + @p\n"), True),
+    ("TSQL-INJ-002", proc("  SELECT CASE WHEN 1 = 1 THEN 'x'\n  EXEC sp_executesql N'SELECT ' + @p\n"), True),
+    ("TSQL-INJ-003", "DECLARE @s NVARCHAR(MAX) = N'SELECT ' + @p;\nEXECUTE (CASE WHEN\nEXEC(@s)\nGO\n", True),
+    ("TSQL-INJ-004", "SELECT CASE WHEN 1 = 1 THEN 'x'\nGRANT EXECUTE ON sp_executesql TO u1;\nGO\n", False),
+    ("TSQL-INJ-004", "SET @s = CAST(\nEXEC sp_pre\nsp_add_jobstep N'j', 1, N's', N'TSQL', @p;\nGO\n", True),
+    ("TSQL-INJ-002", proc("  EXEC((((N'x'\n  EXEC sp_executesql N'SELECT ' + @p\n"), True),
     ("TSQL-INJ-001", proc("  EXEC((((N'x'\n  EXEC('b' + @p)\n"), True),
     ("TSQL-INJ-001", proc("  EXEC(CAST('SELECT ' + @p AS NVARCHAR(MAX)));\n"), True),
     ("TSQL-INJ-001", proc("  DECLARE @i INT = 1;\n  EXEC(CAST(@i + 1 AS NVARCHAR(10)));\n"), False),
@@ -830,12 +834,26 @@ _RUNNER_NAMES = ["sp_executesql", "sp_prepare", "sp_prepexec", "sp_MSforeachdb",
 
 
 @pytest.mark.parametrize("name", _RUNNER_NAMES)
-@pytest.mark.parametrize("with_exec", [True, False])
-def test_runner_after_an_unclosed_case_is_kept_as_review(tmp_path, name, with_exec):
-    head = "EXEC " if with_exec else ""
-    text = proc(f"  SELECT CASE WHEN 1 = 1 THEN 'x'\n  {head}{name} N'SELECT ' + @p\n")
+def test_bare_runner_name_after_an_unclosed_case_is_kept_as_review(tmp_path, name):
+    # a bare name is not a statement start, so it stays in the CASE statement: no call
+    text = proc(f"  SELECT CASE WHEN 1 = 1 THEN 'x'\n  {name} N'SELECT ' + @p\n")
     got = {h.rule.id: h.confidence for h in hits(tmp_path, text)}
     assert "TSQL-INJ-004" in ids(tmp_path, text), (name, got)
+
+
+@pytest.mark.parametrize("name,args", [
+    ("sp_executesql", "N'SELECT ' + @p"),
+    ("sp_prepare", "@h OUTPUT, N'', N'SELECT ' + @p"),
+    ("sp_prepexec", "@h OUTPUT, N'', N'SELECT ' + @p"),
+    ("sp_MSforeachdb", "N'SELECT ' + @p"),
+    ("sp_MSforeachtable", "N'SELECT ' + @p"),
+    ("sp_add_jobstep", "@job_name = N'j', @command = N'SELECT ' + @p"),
+    ("sp_update_jobstep", "@job_name = N'j', @command = N'SELECT ' + @p"),
+])
+def test_exec_runner_after_an_unclosed_case_is_found_with_its_own_confirm(tmp_path, name, args):
+    text = proc(f"  SELECT CASE WHEN 1 = 1 THEN 'x'\n  EXEC {name} {args}\n")
+    got = {(h.rule.id, h.confidence, h.line_no) for h in hits(tmp_path, text)}
+    assert ("TSQL-INJ-002", "CONFIRM", 7) in got, (name, got)
 
 
 @pytest.mark.parametrize("stmt", [
@@ -855,7 +873,7 @@ def test_runner_name_in_a_grant_a_string_or_a_comment_does_not_fire(tmp_path, st
 #        ("conv", kind, chain) ("alt", fn, [chains]);  a chain is a list of nodes joined by +.
 def _g_chain(rng, depth):
     ops = [_g_op(rng, depth) for _ in range(rng.choice([1, 1, 2, 2, 3]))]
-    if len(ops) >= 2 and not any(o[0] in ("lit", "quote", "var") for o in ops):
+    if len(ops) >= 2 and not any(o[0] in ("lit", "quote", "var", "ccast") for o in ops):
         ops[0] = ("lit", "N'a '")
     return ops
 
@@ -863,7 +881,10 @@ def _g_chain(rng, depth):
 def _g_op(rng, depth):
     r = rng.random()
     if depth <= 0 or r < 0.4:
-        return rng.choice([("lit", "N'SELECT 1 '"), ("lit", "'x'"), ("quote",), ("var", "@p"), ("var", "@q")])
+        # ccast: a character CAST of an undeclared variable (with or without COLLATE) is a string
+        # anchor on its own; uvar (undeclared) and ncast (a non-character CAST) are unsafe leaves
+        return rng.choice([("lit", "N'SELECT 1 '"), ("lit", "'x'"), ("quote",), ("var", "@p"), ("var", "@q"),
+                           ("ccast", False), ("ccast", True), ("uvar",), ("ncast", "INT"), ("ncast", "DATE")])
     kind = rng.choice(["opaque", "conv", "conv", "alt", "alt", "alt", "paren"])
     if kind == "opaque":
         inner = _g_chain(rng, depth - 1)
@@ -871,7 +892,7 @@ def _g_op(rng, depth):
         text = wrap.format(_g_text(inner))
         return ("opaque", text, "+" in text)
     if kind == "conv":
-        return ("conv", rng.choice(["cast", "convert"]), _g_chain(rng, depth - 1))
+        return ("conv", rng.choice(["cast", "convert"]), _g_chain(rng, depth - 1), rng.random() < 0.4)
     if kind == "alt":
         fn = rng.choice(["ISNULL", "COALESCE"])
         values = [_g_chain(rng, depth - 1) for _ in range(2 if fn == "ISNULL" else rng.choice([2, 3]))]
@@ -898,7 +919,7 @@ def _g_alt_top(rng):
         if rng.random() < 0.5:
             node = ("alt", "COALESCE", [[("var", "@q")], [node], [("lit", "N''")]])
     if rng.random() < 0.3:
-        node = ("conv", rng.choice(["cast", "convert"]), [node])
+        node = ("conv", rng.choice(["cast", "convert"]), [node], rng.random() < 0.5)
     return [node]
 
 
@@ -916,11 +937,18 @@ def _g_op_text(o):
         return o[1]
     if k == "opaque":
         return o[1]
+    if k == "ccast":
+        return "CAST(@u AS NVARCHAR(MAX))" + (" COLLATE Latin1_General_CI_AS" if o[1] else "")
+    if k == "uvar":
+        return "@v"
+    if k == "ncast":
+        return f"CAST(@q AS {o[1]})"
     if k == "paren":
         return "(" + _g_text(o[1]) + ")"
     if k == "conv":
         t = _g_text(o[2])
-        return f"CAST({t} AS NVARCHAR(MAX))" if o[1] == "cast" else f"CONVERT(NVARCHAR(MAX), {t})"
+        text = f"CAST({t} AS NVARCHAR(MAX))" if o[1] == "cast" else f"CONVERT(NVARCHAR(MAX), {t})"
+        return text + (" COLLATE [Latin1_General_CI_AS]" if len(o) > 3 and o[3] else "")
     return o[1] + "(" + ", ".join(_g_text(v) for v in o[2]) + ")"
 
 
@@ -945,7 +973,7 @@ def _g_leaves(o):
     k = o[0]
     if k in ("lit", "quote"):
         return [_SAFE_LEAF], False
-    if k in ("var", "opaque", "paren"):
+    if k in ("var", "opaque", "paren", "ccast", "uvar", "ncast"):
         return [(True, False)], False
     if k == "conv":
         chain = _g_strip(o[2])
@@ -1016,3 +1044,83 @@ def test_strong_invariant_rule_and_confidence_follow_the_construction(tmp_path):
             else:
                 assert any(h.confidence == "CONFIRM" for h in hs), (form, expr, [(h.rule.id, h.confidence) for h in hs])
     assert min(counts.values()) >= 15, counts
+
+
+# -- Fix round 4 -----------------------------------------------------------------------------
+@pytest.mark.parametrize("coll", ["COLLATE Latin1_General_CI_AS", "COLLATE [Latin1_General_CI_AS]"])
+@pytest.mark.parametrize("expr", [
+    "CAST('x' AS NVARCHAR(MAX)) {c} + @z",
+    "@z + CONVERT(NVARCHAR(MAX), 'x') {c}",
+    "CAST(@z AS VARCHAR(10)) {c} + @y",
+    "QUOTENAME(@z) {c} + @y",
+])
+def test_collate_after_a_character_conversion_keeps_the_string_shape(tmp_path, coll, expr):
+    e = expr.format(c=coll)
+    for text in (proc(f"  EXEC({e});\n", params=""),
+                 proc(f"  DECLARE @s NVARCHAR(MAX) = {e};\n  EXEC(@s);\n", params="")):
+        got = {(h.rule.id, h.confidence) for h in hits(tmp_path, text) if h.rule.id in ("TSQL-INJ-001", "TSQL-INJ-003")}
+        assert got and {c for _r, c in got} == {"CONFIRM"}, (e, got)
+
+
+def test_collate_does_not_make_an_operand_safe_or_numeric_only(tmp_path):
+    for e in ("'a' + QUOTENAME(@p) COLLATE x", "'a' + @p COLLATE x", "'a' + CAST(@p AS NVARCHAR(10)) COLLATE x",
+              "'a' + CAST(@id AS NVARCHAR(10)) COLLATE [x]", "'a' + CAST(@id AS NVARCHAR(10)) COLLATE x + 'b'"):
+        text = proc(f"  DECLARE @id INT;\n  EXEC({e});\n")
+        conf, note = _conf(tmp_path, text, "TSQL-INJ-001")
+        assert conf == "CONFIRM" and NUM_NOTE not in note and tsql_rules.UNRESOLVED_NOTE not in note, e
+
+
+def test_a_non_character_cast_with_collate_is_not_a_string(tmp_path):
+    got = ids(tmp_path, proc("  EXEC(CAST(@p AS INT) COLLATE x);\n"))
+    assert "TSQL-INJ-001" not in got and "TSQL-INJ-004" in got
+
+
+_LATER = [
+    # (text, line -> rule that must be CONFIRM on that line)
+    ("DECLARE @s NVARCHAR(MAX) = N'SELECT ' + @p;\nEXECUTE (CASE WHEN\nEXEC(@s)\nGO\n", {3: "TSQL-INJ-003"}),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nEXEC sp_executesql N'SELECT ' + @p\nGO\n", {2: "TSQL-INJ-002"}),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nEXEC('SELECT ' + @p)\nGO\n", {2: "TSQL-INJ-001"}),
+    ("SELECT CASE WHEN 1 = 1 THEN\nDECLARE @s NVARCHAR(MAX) = N'a' + @p;\nEXEC(@s)\nGO\n", {3: "TSQL-INJ-003"}),
+    ("SELECT CASE WHEN @a = 1 THEN CASE WHEN 1 = 1 THEN 'x'\nEXEC('SELECT ' + @p)\nGO\n", {2: "TSQL-INJ-001"}),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nIF 1 = 1 EXEC('SELECT ' + @p)\nGO\n", {2: "TSQL-INJ-001"}),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nIF 1 = 1\nEXEC('SELECT ' + @p)\nGO\n", {3: "TSQL-INJ-001"}),
+    ("SELECT a FROM t ORDER BY CASE WHEN 1 = 1 THEN 'x'\nEXEC('SELECT ' + @p)\nGO\n", {2: "TSQL-INJ-001"}),
+    ("SET @x = CASE WHEN 1 = 1 THEN 'x'\nEXEC('SELECT ' + @p)\nGO\n", {2: "TSQL-INJ-001"}),
+    ("UPDATE t SET a = CASE WHEN 1 = 1 THEN 'x'\nEXEC('SELECT ' + @p)\nGO\n", {2: "TSQL-INJ-001"}),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nSET @n = 1\nEXEC('SELECT ' + @p)\nGO\n", {3: "TSQL-INJ-001"}),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nSELECT CASE WHEN 1 = 1 THEN 'y'\nEXEC('SELECT ' + @p)\nGO\n", {3: "TSQL-INJ-001"}),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nWHILE 1 = 1\nEXEC('SELECT ' + @p)\nGO\n", {3: "TSQL-INJ-001"}),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nEXEC('SELECT ' + @p)\nEXEC('SELECT ' + @q)\nGO\n",
+     {2: "TSQL-INJ-001", 3: "TSQL-INJ-001"}),
+]
+
+
+@pytest.mark.parametrize("text,want", _LATER)
+def test_every_line_after_an_unclosed_case_has_its_own_confirm(tmp_path, text, want):
+    got = {}
+    for h in hits(tmp_path, text):
+        if h.confidence == "CONFIRM":
+            got.setdefault(h.line_no, set()).update({h.rule.id, *h.also_matched})
+    for line, rid in want.items():
+        assert rid in got.get(line, set()), (line, rid, got)
+
+
+@pytest.mark.parametrize("verb,tail", [("GRANT", "TO u1"), ("DENY", "TO u1"), ("REVOKE", "FROM u1")])
+@pytest.mark.parametrize("name", _RUNNER_NAMES)
+@pytest.mark.parametrize("pre", ["", "SELECT CASE WHEN 1 = 1 THEN 'x'\n"])
+def test_grant_deny_revoke_never_fire_the_runner_fallback(tmp_path, verb, tail, name, pre):
+    got = ids(tmp_path, f"{pre}{verb} EXECUTE ON {name} {tail};\nGO\n")
+    assert "TSQL-INJ-004" not in got, (verb, name, pre)
+    got = ids(tmp_path, f"{pre}{verb} EXECUTE ON [sys].[{name}] {tail}\nGO\n")
+    assert "TSQL-INJ-004" not in got, (verb, name, pre)
+
+
+def test_the_fallback_fires_for_a_runner_after_a_call_with_another_name(tmp_path):
+    for name in _RUNNER_NAMES:
+        text = f"SET @s = CAST(\nEXEC sp_pre\n{name} N'j', 1, N's', N'TSQL', @p;\nGO\n"
+        assert "TSQL-INJ-004" in ids(tmp_path, text), name
+
+
+def test_the_fallback_is_skipped_when_the_index_has_the_call_at_that_name(tmp_path):
+    text = proc("  EXEC [sys].[sp_executesql] N'SELECT 1';\n  EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @command = N'SELECT 1';\n")
+    assert "TSQL-INJ-004" not in ids(tmp_path, text)

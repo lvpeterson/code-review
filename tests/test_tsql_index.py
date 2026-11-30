@@ -718,3 +718,33 @@ def test_growth_alternatives_in_isnull_and_coalesce():
     assert_growth(lambda n: "SET @z = ISNULL(N'a' + @p, @b);\n" * n, _build_only, **BIG_SIZES)
     assert_growth(lambda n: "SET @z = N'x'" + " + ISNULL(N'a' + @p, @b)" * n + ";\n", _build_only,
                   small=2000, big=8000, slack=0.1)
+
+
+# -- COLLATE keeps the shape and never makes an operand safer (fix round 4) --------------------
+@pytest.mark.parametrize("expr,shape,tainted", [
+    ("CAST('x' AS NVARCHAR(MAX)) COLLATE Latin1_General_CI_AS + @z", "string", True),
+    ("@z + CONVERT(NVARCHAR(10), @y) COLLATE [Latin1_General_CI_AS]", "string", True),
+    ("QUOTENAME(@z) COLLATE x + @y", "string", True),
+    ("CONCAT('a', @z) COLLATE x + @y", "string", True),
+    ("CAST(@z AS INT) COLLATE x + @y", "ambiguous", True),
+    ("@z COLLATE x + @y", "ambiguous", True),
+    ("CAST(@z AS NVARCHAR(10)) COLLATE x COLLATE y + @y", "ambiguous", True),
+])
+def test_collate_keeps_the_shape_and_is_never_safer(expr, shape, tainted):
+    c = chain_of(f"SET @s = {expr}", expr)
+    assert (c.shape, c.tainted) == (shape, tainted), (expr, c)
+
+
+def test_collate_on_a_conversion_is_not_numeric_only():
+    text = "DECLARE @id INT;\nSET @s = N'x' + CAST(@id AS NVARCHAR(10)) COLLATE x"
+    c = chain_of(text, "N'x' + CAST(@id AS NVARCHAR(10)) COLLATE x")
+    assert c.tainted and not c.numeric_only
+    c = chain_of(text.replace(" COLLATE x", ""), "N'x' + CAST(@id AS NVARCHAR(10))")
+    assert c.tainted and c.numeric_only
+
+
+def test_many_collates_in_a_row_do_not_recurse():
+    expr = "CAST(@z AS NVARCHAR(10))" + " COLLATE x" * 20000
+    text = f"SET @s = N'a' + {expr}"
+    c = chain_of(text, expr)
+    assert c.tainted

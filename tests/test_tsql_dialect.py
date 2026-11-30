@@ -958,3 +958,116 @@ def test_growth_splitter_unmatched_parentheses():
     assert_growth(lambda n: "(\n" * n + ")\n" * n, tsql_statement_spans, small=16000, big=64000, slack=0.1)
     assert_growth(lambda n: "((" * n + ")" * n, tsql_statement_spans, small=16000, big=64000, slack=0.1)
     assert_growth(lambda n: "EXEC(\nGO\n" * n, tsql_statement_spans, small=16000, big=64000, slack=0.1)
+
+
+# -- An unclosed CASE ends at a keyword that cannot be part of an expression (fix round 4) -----
+@pytest.mark.parametrize("text,want", [
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nEXEC sp_executesql N'SELECT ' + @p\n", ["SELECT", "EXEC"]),
+    ("DECLARE @s NVARCHAR(MAX) = N'SELECT ' + @p;\nEXECUTE (CASE WHEN\nEXEC(@s)\n", ["DECLARE", "EXECUTE", "EXEC"]),
+    ("SELECT CASE WHEN a = 1 THEN CASE WHEN b = 1 THEN 2\nEXEC('x')\n", ["SELECT", "EXEC"]),
+    ("SELECT CASE WHEN a = 1 THEN CASE WHEN b = 1 THEN 2 END\nEXEC('x')\n", ["SELECT", "EXEC"]),
+    ("SELECT CASE WHEN a = 1 THEN CASE WHEN b = 1 THEN 2 END END\nEXEC('x')\n", ["SELECT", "EXEC"]),
+    # CASE inside parentheses: never closed, parenthesis unmatched
+    ("SELECT (CASE WHEN a = 1 THEN 2\nEXEC('x')\n", ["SELECT", "EXEC"]),
+    # CASE inside parentheses: the parenthesis closes, the CASE does not
+    ("SELECT (CASE WHEN a = 1 THEN 2)\nEXEC('x')\n", ["SELECT", "EXEC"]),
+    # CASE inside parentheses, everything closed
+    ("SELECT (CASE WHEN a = 1 THEN 2 END)\nEXEC('x')\n", ["SELECT", "EXEC"]),
+    ("SELECT a FROM t ORDER BY CASE WHEN a = 1 THEN 1\nEXEC('x')\n", ["SELECT", "EXEC"]),
+    ("SELECT a FROM t ORDER BY CASE WHEN a = 1 THEN 1 ELSE 2 END\nEXEC('x')\n", ["SELECT", "EXEC"]),
+    ("SET @x = CASE WHEN 1 = 1 THEN 'x'\nSET @y = 2\nEXEC('x')\n", ["SET", "SET", "EXEC"]),
+    ("SET @x = CASE WHEN 1 = 1 THEN 'x'\nSET NOCOUNT ON\nEXEC('x')\n", ["SET", "SET", "EXEC"]),
+    ("SET @x = CASE WHEN 1 = 1 THEN 'x' END\nSET @y = 2\n", ["SET", "SET"]),
+    ("UPDATE t SET a = CASE WHEN 1 = 1 THEN 'x' ELSE 'y' END\nWHERE b = 1\n", ["UPDATE"]),
+    ("UPDATE t SET a = CASE WHEN 1 = 1 THEN 'x'\nWHERE b = 1\nEXEC('x')\n", ["UPDATE", "EXEC"]),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nIF 1 = 1 EXEC('x')\n", ["SELECT", "IF", "EXEC"]),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nIF 1 = 1\nEXEC('x')\n", ["SELECT", "IF", "EXEC"]),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nBEGIN\nEXEC('x')\nEND\n", ["SELECT", "BEGIN", "EXEC", "END"]),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nGRANT EXECUTE ON sp_executesql TO u1;\nPRINT 1\n",
+     ["SELECT", "GRANT", "PRINT"]),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nDENY EXECUTE ON p TO u1\nREVOKE EXECUTE ON p FROM u1\n",
+     ["SELECT", "DENY", "REVOKE"]),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nTHROW 50000, 'x', 1\nPRINT 1\n", ["SELECT", "THROW", "PRINT"]),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nDECLARE @a INT\nSELECT 1\n", ["SELECT", "DECLARE", "SELECT"]),
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nCREATE TABLE t (a INT)\n", ["SELECT", "CREATE"]),
+    # names are never keywords
+    ("SELECT CASE WHEN [exec] = 1 THEN @print WHEN \"delete\" = 2 THEN [insert] END\nPRINT 1\n", ["SELECT", "PRINT"]),
+    ("SELECT CASE WHEN [exec] = 1 THEN @print\nPRINT 1\n", ["SELECT", "PRINT"]),
+    ("SELECT CASE WHEN a = 1 THEN @if ELSE @set END, @begin = 1\n", ["SELECT"]),
+    ("SELECT CASE WHEN t.throw = 1 THEN 2 ELSE 3 END\nPRINT 1\n", ["SELECT", "PRINT"]),
+    ("SELECT CASE WHEN throw = 1 THEN declare ELSE deallocate END\nPRINT 1\n", ["SELECT", "PRINT"]),
+    ("SELECT CASE WHEN a = 1 THEN 2 END AS state, b AS message, c AS status FROM t\n", ["SELECT"]),
+    # UPDATE( and a column named like a non-reserved word do not end a CASE
+    ("SELECT CASE WHEN UPDATE(a) THEN 1 ELSE 0 END\nPRINT 1\n", ["SELECT", "PRINT"]),
+    ("SELECT CASE WHEN COLUMNS_UPDATED() > 0 THEN 1 END, state\nPRINT 1\n", ["SELECT", "PRINT"]),
+    # SET ends it only before @var or a session option
+    ("SELECT CASE WHEN 1 = 1 THEN 'x'\nSET @n = 1\n", ["SELECT", "SET"]),
+    ("UPDATE t SET a = CASE WHEN b = 1 THEN 2 END, c = 3\n", ["UPDATE"]),
+])
+def test_an_unclosed_case_ends_at_a_keyword_that_cannot_be_in_an_expression(text, want):
+    assert [re.match(r"\w+", w).group().upper() for w in stmts(text)] == want
+
+
+def _valid_case(rng, d=0):
+    """Valid T-SQL: every CASE has its END and every parenthesis is matched."""
+    atoms = ["a", "@p", "1", "'x'", "N'y'", "t.c", "[exec]", "\"print\"", "@declare", "UPDATE(a)", "throw"]
+
+    def value():
+        r = rng.random()
+        if d < 3 and r < 0.3:
+            return _valid_case(rng, d + 1)
+        if d < 3 and r < 0.45:
+            return "(" + _valid_case(rng, d + 1) + ")"
+        if r < 0.6:
+            return f"({rng.choice(atoms)} + {rng.choice(atoms)})"
+        return rng.choice(atoms)
+
+    branches = " ".join(f"WHEN {rng.choice(atoms)} = {rng.choice(atoms)} THEN {value()}"
+                        for _ in range(rng.randint(1, 3)))
+    els = f" ELSE {value()}" if rng.random() < 0.6 else ""
+    return f"CASE {branches}{els} END"
+
+
+_VALID_FORMS = [
+    "SELECT {c}", "SELECT {c} AS v, 1 FROM t", "SELECT a FROM t ORDER BY {c}", "SET @x = {c}",
+    "UPDATE t SET a = {c}, b = {c} WHERE x = 1", "SELECT @v = {c} FROM t", "PRINT {c}",
+    "DECLARE @v NVARCHAR(10) = {c}", "EXEC('a' + {c})", "IF {c} = 1 SELECT 1", "RETURN {c}",
+    "INSERT INTO t (a) SELECT {c}", "SELECT * FROM t WHERE a = {c}", "WHILE {c} = 1 BREAK",
+    "SELECT {c}, (SELECT {c} FROM u) FROM t", "MERGE t USING s ON t.a = {c} WHEN MATCHED THEN DELETE;",
+    "WITH c AS (SELECT {c} AS v) SELECT v FROM c", "SELECT COUNT({c}) FROM t GROUP BY {c}",
+    "SET @a = ISNULL({c}, 1)", "RAISERROR({c}, 16, 1)", "SELECT 1", "EXEC sp_executesql @s",
+    "GRANT SELECT ON t TO u", "BEGIN", "END", ";", "THROW", "DEALLOCATE c", "USE d", "TRUNCATE TABLE t",
+    "SET NOCOUNT ON", "DENY ALTER ON t TO u", "REVOKE SELECT ON t FROM u", "BEGIN TRY", "END CATCH",
+    "SELECT {c} UNION ALL SELECT {c}", "SELECT {c} FOR XML PATH('')", "CREATE TABLE t (a AS ({c}))",
+]
+
+
+def test_valid_texts_split_exactly_as_before_the_case_rule():
+    rng = random.Random(4242)
+    changed = []
+    for _ in range(2400):
+        pieces = []
+        for _ in range(rng.randint(1, 8)):
+            piece = rng.choice(_VALID_FORMS)
+            while "{c}" in piece:
+                piece = piece.replace("{c}", _valid_case(rng), 1)
+            pieces.append(piece)
+        sep = rng.choice([" ", "\n", " ; ", "\n\n"])
+        text = sep.join(pieces)
+        if rng.random() < 0.3:
+            text = text.replace(" ; ", "\nGO\n")
+        fm, _ = masked(text)
+        if tsql_dialect._statement_spans(fm, True, end_case=False) != tsql_statement_spans(fm):
+            changed.append(text)
+    assert not changed, (len(changed), changed[:3])
+
+
+def test_growth_splitter_many_unclosed_cases():
+    unit = "SELECT CASE WHEN a = 1 THEN 'x'\n"
+    for tail in ("", "EXEC('x')\n", "IF 1 = 1 PRINT 1\n", "SET @n = 1\n", "GRANT SELECT ON t TO u\n"):
+        assert_growth(lambda n, t=tail: (unit + t) * n, tsql_statement_spans, small=8000, big=32000, slack=0.1)
+    assert_growth(lambda n: "CASE WHEN a THEN " * n + "\nEXEC('x')\n", tsql_statement_spans,
+                  small=16000, big=64000, slack=0.1)
+    assert_growth(lambda n: "CASE WHEN a THEN " * n, tsql_statement_spans, small=16000, big=64000, slack=0.1)
+    assert_growth(lambda n: "SELECT (CASE WHEN a THEN\nEXEC('x'\n" * n, tsql_statement_spans,
+                  small=8000, big=32000, slack=0.1)

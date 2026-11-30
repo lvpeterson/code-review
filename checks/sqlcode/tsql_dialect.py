@@ -222,6 +222,17 @@ _ALWAYS = frozenset(
     "DENY DISABLE ENABLE".split())
 _DDL = frozenset(("CREATE", "ALTER", "DROP"))
 _DML = frozenset(("INSERT", "UPDATE", "DELETE", "MERGE"))
+# Keywords that cannot appear inside an expression: an open CASE at paren depth 0 ends at
+# one of them (and `SET` followed by an @variable or a session-only option).
+_CASE_ENDERS = frozenset(
+    "EXEC EXECUTE DECLARE PRINT RAISERROR THROW RETURN WHILE BREAK CONTINUE TRUNCATE USE "
+    "COMMIT ROLLBACK WAITFOR GOTO BACKUP RESTORE DBCC RECONFIGURE DEALLOCATE GRANT DENY "
+    "REVOKE CREATE ALTER DROP INSERT DELETE MERGE BEGIN IF".split())
+# Not reserved words: they can be column names, so they end a CASE only when what follows
+# does not continue an expression.
+_SOFT_ENDERS = frozenset(("THROW", "DECLARE", "DEALLOCATE"))
+_EXPR_WORDS = frozenset("END WHEN THEN ELSE AND OR IS IN NOT LIKE BETWEEN COLLATE ASC DESC".split())
+_EXPR_GAP = frozenset("=<>!+-*/%|&^.")
 _STATEMENT_KEYWORDS = (_ALWAYS | _DDL | _DML
                        | {"REVERT", "GRANT", "REVOKE", "IF", "FETCH", "EXEC", "EXECUTE",
                           "SELECT", "SET"})
@@ -283,6 +294,19 @@ def _starts(up: str, head: str, prev: str, body: bool, has_set: bool, nxt: str) 
     return False
 
 
+def _used_as_name(toks: list, idx: int, fm: str) -> bool:
+    """The non-reserved keyword at toks[idx] is followed by something that continues an
+    expression (an operator, ')' or ',' or END / WHEN / ...), so it is a column name."""
+    if idx + 1 >= len(toks):
+        return False
+    kind, up, s, _e = toks[idx + 1]
+    if kind == "punct" and up in (")", ","):
+        return True
+    if kind == "word" and up in _EXPR_WORDS:
+        return True
+    return any(ch in _EXPR_GAP for ch in fm[toks[idx][3]:s])
+
+
 def _unmatched_opens(toks: list) -> frozenset:
     """Token indexes of the '(' that no ')' closes before the next ';' or GO line, found
     in one pass with a stack (an extra ')' closes nothing). They do not count towards the
@@ -308,11 +332,12 @@ def _unmatched_opens(toks: list) -> frozenset:
 
 def tsql_statement_spans(fm: str) -> list[tuple[int, int]]:
     """Statement spans of the fully-masked text (see _statement_spans); a '(' that no ')'
-    closes before the next ';' or GO line does not hold the next statement in."""
-    return _statement_spans(fm, True)
+    closes before the next ';' or GO line does not hold the next statement in, and an
+    unclosed CASE ends at a keyword that cannot be part of an expression."""
+    return _statement_spans(fm, True, True)
 
 
-def _statement_spans(fm: str, pair_parens: bool) -> list[tuple[int, int]]:
+def _statement_spans(fm: str, pair_parens: bool, end_case: bool = True) -> list[tuple[int, int]]:
     """(start, end) spans of the statements in the fully-masked joined text, in order,
     non-overlapping, covering every character except the GO lines. T-SQL does not
     require ';', so statements also start at the keywords in the table of the plan (see
@@ -346,6 +371,16 @@ def _statement_spans(fm: str, pair_parens: bool) -> list[tuple[int, int]]:
             paren = case = ntok = solo = 0
             continue
         is_word = kind == "word"
+        if end_case and case and is_word and paren == 0 and fm[s - 1:s] != ".":
+            # an unclosed CASE ends at a keyword that cannot be part of an expression, before
+            # that keyword is handled (names in brackets, quotes or after @ are other kinds)
+            if up in _CASE_ENDERS:
+                if up not in _SOFT_ENDERS or not _used_as_name(toks, idx, fm):
+                    case = 0
+            elif up == "SET" and idx + 1 < count:
+                nxt_up = toks[idx + 1][1]
+                if nxt_up.startswith("@") or nxt_up in _SESSION_OPTIONS:
+                    case = 0
         split = False
         new_solo = 0
         if solo == 2 and is_word and up in _BLOCK_FOLLOW:
