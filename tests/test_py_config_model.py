@@ -1568,3 +1568,10 @@ def test_django_environ_overrides_and_environ_stores_are_environment_writes(tmp_
     for i, (pre, read, state) in enumerate(cases):
         v = _env_read(tmp_path / str(i), pre, read)
         assert v.state == state, (pre, read, v)
+
+
+def test_a_very_long_class_chain_is_capped_not_a_crash(tmp_path):
+    src = "".join(f"class C{i}(C{i - 1}):\n    A{i} = {i}\n" if i else "class C0:\n    DEBUG = False\n" for i in range(600))
+    src += "from flask import Flask\napp = Flask(__name__)\napp.config.from_object(C599)\n"
+    apps = flask(tmp_path, {"app.py": src})
+    assert apps["app"].complete is False

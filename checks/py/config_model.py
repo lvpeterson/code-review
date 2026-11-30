@@ -549,7 +549,7 @@ class _Ctx:
             return hit
         info = _ClassInfo()
         mi = self.module(module)
-        if mi is None or id(node) in self.in_class:
+        if mi is None or id(node) in self.in_class or len(self.in_class) >= _MAX_NEST:
             info.complete, info.done = False, mi is None  # a cycle of bases is not cached
             return info
         self.in_class.add(id(node))
@@ -603,7 +603,7 @@ class _Ctx:
         if hit != 0:
             return hit
         seen = seen if seen is not None else set()
-        if id(node) in seen:
+        if id(node) in seen or len(seen) >= _MAX_NEST:
             return None
         seen.add(id(node))
         kind = None
@@ -834,7 +834,7 @@ class _Ctx:
                 names: dict = {}
                 attrs: dict = {}
                 imports: dict = {}
-                has_dyn = False
+                dyn_nodes: list = []
                 for n in ast.walk(m.pf.tree):
                     t = type(n)
                     if t is ast.Name:
@@ -847,13 +847,13 @@ class _Ctx:
                         for a in n.names:
                             if a.asname:
                                 imports.setdefault(a.name.split(".")[-1], set()).add(a.asname)
-                    elif t is ast.Call or t is ast.Subscript:
-                        has_dyn = has_dyn or (t is ast.Call and _dotted(n.func).rsplit(".", 1)[-1] in (
-                            "import_module", "__import__")) or (t is ast.Subscript and _dotted(n.value).endswith("modules"))
-                idx[m.name] = (names, attrs, imports)
+                    elif (t is ast.Call and _dotted(n.func).rsplit(".", 1)[-1] in ("import_module", "__import__")) or (
+                            t is ast.Subscript and _dotted(n.value).endswith("modules")):
+                        dyn_nodes.append(n)  # a module reached by a name given as a string
+                idx[m.name] = (names, attrs, imports, dyn_nodes)
                 for k in list(names) + list(attrs) + list(imports):
                     by_ident.setdefault(k, []).append(m)
-                if has_dyn:
+                if dyn_nodes:
                     dyn.append(m)
             self._ridx = (idx, by_ident, dyn)
         return self._ridx
@@ -871,6 +871,8 @@ class _Ctx:
         seen = seen if seen is not None else set()
         if id(node) in seen:
             return set()
+        if len(seen) >= _MAX_NEST:
+            return {"*"}  # a chain of bases too long to follow
         seen.add(id(node))
         own = self._taint_cls.get(id(node))
         if own is None:
@@ -959,7 +961,7 @@ class _UseScan:
         return hit
 
     def scan(self, m, index: tuple) -> None:
-        names, attrs, imports = index
+        names, attrs, imports, dyn_nodes = index
         parents = self.ctx._parents(m)
         probe = _Ev(self.ctx, _Mod(m, None), lambda n: None)
         imported = {self.name} | imports.get(self.name, set())
@@ -969,7 +971,7 @@ class _UseScan:
             grew = False
             cands = [n for i in imported | aliases for n in names.get(i, ())] + list(attrs.get(self.name, ()))
             if self.kind == "module":
-                cands += [n for n in ast.walk(m.pf.tree) if type(n) in (ast.Call, ast.Subscript)]
+                cands += dyn_nodes
             for n in cands:
                 if id(n) in seen or not self.is_ref(m, n, imported, aliases, probe):
                     continue
