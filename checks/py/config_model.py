@@ -2592,6 +2592,8 @@ class _Walk(_Ev):
         out: list = [(self.modname, defaults[p.name], True)] if p.name in defaults else []
         unseen = self.cls_node is not None  # a method is called on objects: its callers are not listed
         for site in _callers(self.project).get(id(fn), ()):
+            if _test_caller(self.project, site.module):
+                continue
             arg = next((k.value for k in site.call.keywords if k.arg == p.name), None)
             if arg is None and p.name in names and names.index(p.name) < len(site.call.args):
                 arg = site.call.args[names.index(p.name)]
@@ -2719,23 +2721,19 @@ class _Walk(_Ev):
         return self._param_alts(app, self._param_of(a), read)
 
     def _param_object(self, app: _App, arg) -> bool:
-        """`from_object(config_class)` with a parameter: a project class or a dotted name. A development
-        class a caller passes is not part of what ships; a default that is one is."""
+        """`from_object(config_class)` with a parameter: a project class or a dotted name. The default
+        and a class a caller outside the tests passes are what ships, a development class included."""
         def read(mod, node, dflt):
             v = read_value(self.project, mod, node)
             if v.state == "const" and v.value is None:
                 return lambda: None  # nothing to apply, but still one of the ways it can go
             if v.state == "const" and isinstance(v.value, str):
-                if pyenv.is_dev_class(v.value.rpartition(".")[2]) and not dflt:
-                    return False
-                return lambda: self._object_by_name(app, v.value, dflt) or self._opaque(app)
+                return lambda: self._object_by_name(app, v.value, True) or self._opaque(app)
             d = _dotted(node)
             sym = self.project.resolve(mod, d) if d else None
             if sym is None or sym.kind != "class" or not isinstance(sym.node, ast.ClassDef):
                 return None
-            if pyenv.is_dev_class(sym.node.name) and not dflt:
-                return False
-            return lambda: self._apply_class(app, _ClassRef(sym.module, sym.node.name, sym.node), force=dflt)
+            return lambda: self._apply_class(app, _ClassRef(sym.module, sym.node.name, sym.node), force=True)
         return self._param_alts(app, self._param_of(arg) if isinstance(arg, ast.Name) else None, read)
 
     def _deployment(self, n, depth: int = 0) -> bool:
@@ -3457,6 +3455,13 @@ if hasattr(ast, "TryStar"):
 
 
 # -- public API -----------------------------------------------------------------------------------
+
+
+def _test_caller(project: PyProject, module: str) -> bool:
+    """A module whose calls do not ship: a test file, or the `tests.py` some layouts keep beside the code."""
+    m = project.module(module)
+    rel = str(m.pf.rel if m is not None else module).replace("\\", "/")
+    return pyenv.is_test_file(rel) or rel.rsplit("/", 1)[-1] == "tests.py"
 
 
 def _caller_aliases(tree) -> dict:

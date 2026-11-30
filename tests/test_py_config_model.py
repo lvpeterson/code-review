@@ -2078,11 +2078,26 @@ def test_a_dotted_string_default_that_is_a_dev_class_ships(tmp_path):
     assert a.complete is True and got["DEBUG"] == ("const", True) and got["SESSION_COOKIE_SECURE"] == ("const", False)
 
 
-def test_dev_and_test_classes_that_callers_pass_are_not_what_ships(tmp_path):
+def test_a_dev_class_a_caller_outside_the_tests_passes_counts_and_a_test_caller_does_not(tmp_path):
     a, got = _r4(tmp_path, _r4_factory(), {
         "run.py": "from app import create_app\nfrom config import DevConfig\napp = create_app(DevConfig)\n",
         "tests/test_app.py": "from app import create_app\nfrom config import ProdConfig\ncreate_app(ProdConfig)\n"})
-    assert a.complete is True and got["DEBUG"] == ("const", True) and got["SESSION_COOKIE_SECURE"] == ("const", True)
+    assert a.complete is True and got["DEBUG"] == ("const", True)
+    assert got["SESSION_COOKIE_SECURE"][0] == "unknown"  # Config says True, DevConfig False
+
+
+@pytest.mark.parametrize("name", ["tests.py", "tests/test_x.py", "pkg/tests.py"])
+def test_a_caller_in_a_test_file_is_not_counted(tmp_path, name):
+    a, got = _r4(tmp_path, _r4_factory(), {
+        name: "from app import create_app\nfrom config import DevConfig\napp = create_app(DevConfig)\n"})
+    assert a.complete is True and got["SESSION_COOKIE_SECURE"] == ("const", True)
+
+
+@pytest.mark.parametrize("arg", ["DevConfig", "'config.DevConfig'", "config_class=DevConfig", "config.DevConfig"])
+def test_a_dev_class_passed_by_a_non_test_caller_in_any_form_counts(tmp_path, arg):
+    a, got = _r4(tmp_path, _r4_factory(), {
+        "wsgi.py": f"import config\nfrom app import create_app\nfrom config import DevConfig\napp = create_app({arg})\n"})
+    assert a.complete is True and got["SESSION_COOKIE_SECURE"][0] == "unknown", arg
 
 
 # -- fix round 4, item 3: writes to the class through the instance -------------------------------------
