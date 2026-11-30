@@ -210,6 +210,13 @@ class Run:
             return t[end] == "\x00"
         return self.open_end
 
+    def where(self, off: int, end: int) -> tuple[str, bool]:
+        """Where the characters [off, end) of the text sit: ("code" | "nested" | "comment",
+        an unknown operand is directly beside them). The one place that answers this: `place`
+        and every rule that reads run text (CMD-001, CMD-002, PRIV-001, PRIV-002, INT-004
+        and the sp_configure guard) use it."""
+        return self.kind_at(off), self.beside(off, end)
+
     def statement(self, off: int) -> tuple[int, int]:
         """(start, end) of the statement of the masked text that holds `off`
         (`tsql_statement_spans`, once per run text)."""
@@ -1619,7 +1626,8 @@ class TsqlIndex:
         off = run.by_src.get(pos)
         if off is None:
             return None
-        return Place(run, off, run.kind_at(off), run.beside(off, min(off + length, len(run.text))))
+        kind, beside = run.where(off, min(off + length, len(run.text)))
+        return Place(run, off, kind, beside)
 
     def other_use(self, var: str, lo: int, hi: int) -> bool:
         """The variable is used in [lo, hi) other than as a declaration or parameter, the

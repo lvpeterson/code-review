@@ -389,14 +389,14 @@ def _find(run: Run, fam: _Family) -> dict[int, _Hit]:
         pos = src[off]
         if pos < 0 or pos in out:
             return
-        region = run.kind_at(off)
+        region, beside = run.where(off, end)
         if region != "code":
             state = region
         elif force:
             state = force
         elif tail:
             state = "partial"
-        elif run.beside(off, end):
+        elif beside:
             state = "beside"
         else:
             state = "ok"
@@ -421,7 +421,7 @@ def _find(run: Run, fam: _Family) -> dict[int, _Hit]:
         if rx is None:
             continue
         for m in rx.finditer(run.text):
-            if run.kind_at(m.start()) != "code":
+            if run.where(m.start(), m.end())[0] != "code":
                 tail = _tail(run, m.end()) if rx is fam.first_loose else ""
                 if rx is fam.first_loose and not tail:
                     continue

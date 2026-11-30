@@ -307,3 +307,12 @@ def test_the_position_map_points_at_the_same_characters():
         for s, t in zip(run.src, run.text):
             assert s < 0 or view.joined_cm[s] == t, (expr, s, t)
         assert all(run.by_src[s] == i for i, s in enumerate(run.src) if s >= 0 and run.src.index(s) == i)
+
+
+def test_a_chain_over_4000_characters_is_review_wherever_the_keyword_is():
+    long = " + N'x'" * 1500
+    for expr in ("N'DROP TABLE t'" + long + " + @p", "N'x'" + long + " + N'DROP TABLE t' + @p"):
+        assert conf(ex(expr), "TSQL-PRIV-002") == ["REVIEW"], expr[:30]
+    var = proc("  DECLARE @s NVARCHAR(MAX) = N'DROP TABLE t'" + long + " + @p;\n  EXEC(@s);\n")
+    assert conf(var, "TSQL-PRIV-002") == ["REVIEW"]
+    assert conf(ex("N'DROP TABLE t' + @p"), "TSQL-PRIV-002") == ["CONFIRM"]
