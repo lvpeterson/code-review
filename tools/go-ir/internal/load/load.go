@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/tools/go/packages"
@@ -22,7 +23,8 @@ import (
 	"github.com/appsec-review/go-ir/internal/facts"
 )
 
-// Program is the result of loading every module under a root.
+// Program is the result of loading every module under a root. It must not be
+// copied by value after first use (Aux holds a lock).
 type Program struct {
 	// Root is the absolute scan root.
 	Root string
@@ -45,6 +47,8 @@ type Program struct {
 	// Notes holds "load-failed <module dir>" for every module whose package
 	// load failed (its go.mod requires are then reported as unresolved).
 	Notes []string
+	// Aux is derived data owned by analysis packages; freed with the program.
+	Aux sync.Map
 }
 
 // Rel returns path relative to the scan root with forward slashes.

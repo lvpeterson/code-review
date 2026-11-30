@@ -6,7 +6,6 @@ import (
 	"go/types"
 	"os"
 	"strconv"
-	"sync"
 
 	"golang.org/x/tools/go/packages"
 
@@ -75,17 +74,22 @@ type progIndex struct {
 	byName map[string]map[string]*unit // package path -> declaration name -> first declaration
 }
 
-var (
-	indexMu sync.Mutex
-	indexes = map[*load.Program]*progIndex{}
-)
+// indexKey is the private key of the index in load.Program.Aux, so the index
+// lives and dies with its program.
+type indexKey struct{}
 
+// indexOf returns the program's index, building it on first use. Concurrent
+// first calls may each build one; exactly one is stored and every caller gets
+// it.
 func indexOf(prog *load.Program) *progIndex {
-	indexMu.Lock()
-	defer indexMu.Unlock()
-	if ix, ok := indexes[prog]; ok {
-		return ix
+	if v, ok := prog.Aux.Load(indexKey{}); ok {
+		return v.(*progIndex)
 	}
+	v, _ := prog.Aux.LoadOrStore(indexKey{}, buildIndex(prog))
+	return v.(*progIndex)
+}
+
+func buildIndex(prog *load.Program) *progIndex {
 	ix := &progIndex{byBody: map[*ast.BlockStmt]*unit{}, byObj: map[*types.Func]*unit{},
 		byName: map[string]map[string]*unit{}}
 	for _, p := range prog.Packages {
@@ -129,7 +133,6 @@ func indexOf(prog *load.Program) *progIndex {
 			})
 		}
 	}
-	indexes[prog] = ix
 	return ix
 }
 
