@@ -1327,3 +1327,64 @@ def test_r21_registered_strategies(js_mode, tmp_path_factory, name):
     assert (state == "protected") == ok, f"{name}: {state} {reasons}"
 
 
+# -- Ruling 22: verifier arguments --------------------------------------------------------------------
+
+_R4_T = "req.headers.authorization"
+_R4_V_PRE = ("const secret = new TextEncoder().encode('s');\n"
+             "function getKey(header, cb) { client.getSigningKey(header.kid, (e, key) => cb(null, key.getPublicKey())); }\n"
+             "function keyFromRequest(req) { return req.headers['x-key']; }\n")
+_R4_VERIFY = {
+    # protected
+    "options_allowlist": (f"jwt.verify({_R4_T}, k, {{ algorithms: ['HS256'], issuer: 'me', audience: 'a', subject: 's', maxAge: '1d', "
+                          f"complete: true, jwtid: 'j', nonce: 'n', typ: 'JWT' }}); next();", True),
+    "algorithm_singular": (f"jwt.verify({_R4_T}, k, {{ algorithm: 'HS256' }}); next();", True),
+    "token_or_empty_string": (f"jwt.verify({_R4_T} || '', k); next();", True),
+    "token_nullish_empty_string": (f"jwt.verify({_R4_T} ?? '', k); next();", True),
+    "token_local_or_empty": ("const t = req.headers.authorization || ''; jwt.verify(t, k); next();", True),
+    "key_resolver_first_party": (f"jwt.verify({_R4_T}, getKey, {{ algorithms: ['RS256'] }}, (err, d) => {{ if (err) return res.sendStatus(401); next(); }});", True),
+    "key_resolver_no_options": (f"jwt.verify({_R4_T}, getKey, (err, d) => {{ if (err) return res.sendStatus(401); next(); }});", True),
+    "key_resolver_literal": (f"jwt.verify({_R4_T}, (header, cb) => cb(null, k), {{}}, (err, d) => {{ if (err) return res.sendStatus(401); next(); }});", True),
+    "key_constant_local": (f"const key = process.env.JWT_SECRET; jwt.verify({_R4_T}, key); next();", True),
+    "key_two_definitions_constant": (f"let key = 'a'; if (process.env.X) {{ key = 'b'; }} jwt.verify({_R4_T}, key); next();", True),
+    # not protected
+    "key_local_header": (f"const s = req.headers['x-secret']; jwt.verify({_R4_T}, s); next();", False),
+    "key_local_body_destructured": (f"const {{ secret }} = req.body; jwt.verify({_R4_T}, secret); next();", False),
+    "key_local_concatenated": (f"const sec = req.query.s; const key = sec + 'x'; jwt.verify({_R4_T}, key); next();", False),
+    "key_two_locals_deep": (f"const a = req.query.s; const b = a; const c = b; jwt.verify({_R4_T}, c); next();", False),
+    "key_call_with_request": (f"jwt.verify({_R4_T}, keyFromRequest(req)); next();", False),
+    "key_two_definitions_one_from_request": (f"let key = 'a'; if (process.env.X) {{ key = req.query.k; }} jwt.verify({_R4_T}, key); next();", False),
+    "key_member_of_request_local": (f"const h2 = req.headers; jwt.verify({_R4_T}, h2['x-key']); next();", False),
+    "key_resolver_reads_request": (f"jwt.verify({_R4_T}, (header, cb) => cb(null, req.headers['x-key']), {{}}, (err, d) => {{ if (err) return res.sendStatus(401); next(); }});", False),
+    "clock_tolerance": (f"jwt.verify({_R4_T}, k, {{ clockTolerance: 99999999 }}); next();", False),
+    "ignore_not_before": (f"jwt.verify({_R4_T}, k, {{ ignoreNotBefore: true }}); next();", False),
+    "ignore_expiration_false": (f"jwt.verify({_R4_T}, k, {{ ignoreExpiration: false }}); next();", False),
+    "unknown_option": (f"jwt.verify({_R4_T}, k, {{ algorithms: ['HS256'], whatever: 1 }}); next();", False),
+    "empty_algorithms": (f"jwt.verify({_R4_T}, k, {{ algorithms: [] }}); next();", False),
+    "algorithm_none_singular": (f"jwt.verify({_R4_T}, k, {{ algorithm: 'none' }}); next();", False),
+    "algorithms_none_mixed_case": (f"jwt.verify({_R4_T}, k, {{ algorithms: ['HS256', 'None'] }}); next();", False),
+    "options_spread_unknown_key": (f"const o = {{ clockTolerance: 5 }}; jwt.verify({_R4_T}, k, {{ ...o, algorithms: ['HS256'] }}); next();", False),
+    "jose_clock_tolerance": (f"await jwtVerify({_R4_T}, secret, {{ clockTolerance: 1e9 }}); next();", False),
+    "jose_current_date": (f"await jwtVerify({_R4_T}, secret, {{ currentDate: new Date(0) }}); next();", False),
+    "jose_ok": (f"await jwtVerify({_R4_T}, secret, {{ issuer: 'me', audience: 'a', algorithms: ['HS256'] }}); next();", True),
+    "token_or_constant": (f"jwt.verify({_R4_T} || 'a.b.c', k); next();", False),
+    "token_empty_only": ("jwt.verify('' || '', k); next();", False),
+}
+
+
+def _r4_verify_bodies():
+    out = {}
+    for n, (body, _) in _R4_VERIFY.items():
+        asyn = "async " if "await " in body else ""
+        out[n] = _R4_V_PRE + f"{asyn}function requireAuth(req, res, next) {{ {body} }}\napp.use(requireAuth); app.get('/a', h);\n"
+    return out
+
+
+_R4_VERIFY_BODIES = _r4_verify_bodies()
+
+
+@pytest.mark.parametrize("name", sorted(_R4_VERIFY_BODIES))
+def test_r22_verifier_arguments(js_mode, tmp_path_factory, name):
+    state, reasons = _state_of(js_mode, tmp_path_factory, "r4_verify", _PRE3, "", _R4_VERIFY_BODIES, name)
+    assert (state == "protected") == _R4_VERIFY[name][1], f"{name}: {state} {reasons}"
+
+

@@ -296,6 +296,16 @@ class Flow:
                     self.cannot_track(fn.line, f"the parameter {p.name} is indexed or spread (a rest parameter?)")
                     break
 
+    def function_reads(self, ref, names) -> bool:
+        """Does the function `ref` mention one of `names` that it does not declare itself (a closure
+        over the request)? True when the function cannot be found."""
+        g = self.file.function(ref) if ref else None
+        if g is None:
+            return True
+        own = {q.name for q in g.params if q.name} | {
+            nm.get("id") for q in g.params for nm, _, _ in pattern_names(q.pattern)} | declared_names(g.body)
+        return any(n.get("k") == "name" and n.get("id") in names and n["id"] not in own for n in self._tree(g))
+
     # -- completions -------------------------------------------------------------------------
 
     def record_completion(self, e, p) -> None:

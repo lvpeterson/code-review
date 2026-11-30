@@ -58,6 +58,10 @@ def _literal(e) -> bool:
     return isinstance(e, dict) and e.get("k") in ("str", "num", "bool", "null") or is_undefined(e)
 
 
+def _empty_string(e) -> bool:
+    return isinstance(e, dict) and e.get("k") == "str" and e.get("v") == ""
+
+
 def _both(a, b):
     return f"{a} and {b}" if a and b else None
 
@@ -232,8 +236,31 @@ class Prover:
         if op == "+":
             return dl or dr if mode == "token" else (dl and (dr or _literal(right))) or (dr and _literal(left))
         if op in ("||", "??"):
-            return dl and (dr or (mode == "cmp" and _literal(right)))
+            # `x || ''` as a token: an empty token makes the verifier throw, so the fallback proves nothing
+            fallback = (mode == "cmp" and _literal(right)) or (mode == "token" and _empty_string(right))
+            return dl and (dr or fallback)
         return op == "&&" and dl and dr
+
+    def request_reaches(self, e, seen=()) -> bool:
+        """May the value of `e` come from the request? Any mention of the request (or of a name marked
+        as derived) counts. Locals are followed through every definition, and a local whose
+        definitions cannot all be listed counts as yes. A function literal counts when its body
+        mentions the request (a closure over it)."""
+        names = self.scope.req | self.scope.derived
+        for n in nodes(e):
+            k = n.get("k")
+            if k == "name":
+                if n.get("id") in names:
+                    return True
+                sym = n.get("sym")
+                got = self.f.locals.values(n) if sym and sym not in seen else None
+                if got is not None:
+                    vals, complete = got
+                    if not complete or any(self.request_reaches(v, seen + (sym,)) for v in vals):
+                        return True
+            elif k == "func" and self.f.function_reads(n.get("ref"), names):
+                return True
+        return False
 
     @staticmethod
     def _buffer_from(e) -> bool:

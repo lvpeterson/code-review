@@ -504,7 +504,7 @@ test_helpers = _make("helpers", HELPERS)
 VERIFY = [
     ("v_sync", "@T jwt.verify(token, K); next();", "P"),
     ("v_sync_options", "@T jwt.verify(token, K, { algorithms: ['HS256'] }); next();", "P"),
-    ("v_sync_ignore_false", "@T jwt.verify(token, K, { ignoreExpiration: false }); next();", "P"),
+    ("v_sync_ignore_false", "@T jwt.verify(token, K, { ignoreExpiration: false }); next();", "U"),  # round 4: options are an allowlist
     ("v_sync_var", "@T const payload = jwt.verify(token, K); next();", "P"),
     ("v_sync_assign", "@T req.user = jwt.verify(token, K); next();", "P"),
     ("v_sync_local_token", "const t = req.headers.authorization.split(' ')[1]; jwt.verify(t, K); next();", "P"),
@@ -513,7 +513,7 @@ VERIFY = [
     ("v_sync_awaited", "@T await jwt.verify(token, K); next();", "P"),
     ("v_jose", "@T await jwtVerify(token, secret); next();", "P"),
     ("v_hono", "@T await honoVerify(token, K); next();", "P"),
-    ("v_clerk", "@T await verifyToken(token, { secretKey: K }); next();", "P"),
+    ("v_clerk", "@T await verifyToken(token, { secretKey: K }); next();", "U"),  # round 4: `secretKey` is not an allowed option
     ("v_firebase", "@T await admin.auth().verifyIdToken(token); next();", "P"),
     ("v_firebase_get_auth", "@T await getAuth().verifyIdToken(token); next();", "P"),
     ("v_firebase_local", "@T const auth = getAuth(); await auth.verifyIdToken(token); next();", "P"),
@@ -555,6 +555,22 @@ VERIFY = [
     ("v_in_loop", "@T for (const x of req.xs) { jwt.verify(token, K); } next();", "U"),
     ("v_in_condition", "@T if (jwt.verify(token, K)) { next(); }", "U"),
     ("v_after_sink", "@T next(); jwt.verify(token, K);", "U"),
+    # round 4 (Ruling 22): token fallbacks, request-derived keys, the option allowlist, key resolvers
+    ("v_token_or_empty", "const t = req.headers.authorization || ''; jwt.verify(t, K); next();", "P"),
+    ("v_token_nullish_empty", "jwt.verify(req.headers.authorization ?? '', K); next();", "P"),
+    ("v_token_or_constant", "const t = req.headers.authorization || 'x'; jwt.verify(t, K); next();", "U"),
+    ("v_key_local_from_request", "@T const s = req.headers.k; jwt.verify(token, s); next();", "U"),
+    ("v_key_local_chain", "@T const a = req.query.k; const b = a; jwt.verify(token, b); next();", "U"),
+    ("v_key_two_definitions", "@T let s = K; if (req.q) { s = req.query.k; } jwt.verify(token, s); next();", "U"),
+    ("v_key_constant_local", "@T const s = process.env.SECRET; jwt.verify(token, s); next();", "P"),
+    ("v_option_allowed", "@T jwt.verify(token, K, { algorithms: ['HS256'], issuer: 'me', maxAge: '1h' }); next();", "P"),
+    ("v_option_clock_tolerance", "@T jwt.verify(token, K, { clockTolerance: 1e9 }); next();", "U"),
+    ("v_option_ignore_not_before", "@T jwt.verify(token, K, { ignoreNotBefore: true }); next();", "U"),
+    ("v_option_empty_algorithms", "@T jwt.verify(token, K, { algorithms: [] }); next();", "U"),
+    ("v_option_algorithm_none", "@T jwt.verify(token, K, { algorithm: 'none' }); next();", "U"),
+    ("v_resolver_literal", "@T jwt.verify(token, (h, cb) => cb(null, K), {}, (err, d) => { if (err) return @D; next(); });", "P"),
+    ("v_resolver_closure", "@T jwt.verify(token, (h, cb) => cb(null, req.headers.k), {}, (err, d) => { if (err) return @D; next(); });", "U"),
+    ("v_resolver_without_callback", "@T jwt.verify(token, (h, cb) => cb(null, K)); next();", "U"),
 ]
 test_verify = _make("verify", VERIFY)
 

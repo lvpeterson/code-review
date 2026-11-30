@@ -111,18 +111,26 @@ def _strings(f, e) -> list[str] | None:
     return out
 
 
+# The only options a verification may carry. Anything else (`ignoreExpiration`, `ignoreNotBefore`,
+# `clockTolerance`, `currentDate`, ...) can widen what the verifier accepts, so it is not one.
+ALLOWED_OPTIONS = frozenset({"algorithms", "algorithm", "issuer", "audience", "subject", "jwtid", "nonce",
+                             "maxAge", "complete", "typ"})
+
+
 def _options_ok(f, e) -> bool:
     sets = option_sets(f.model, f.rel, e, f.scope.fn)
     if not sets:
         return False
     for opts in sets:
-        if opts is None or UNREADABLE in opts:
-            return False
-        if "ignoreExpiration" in opts and literal_bool(opts["ignoreExpiration"]) is not False:
+        if opts is None or UNREADABLE in opts or any(key not in ALLOWED_OPTIONS for key in opts):
             return False
         if "algorithms" in opts:
             algs = _strings(f, opts["algorithms"])
-            if algs is None or any(a.lower() == "none" for a in algs):
+            if not algs or any(a.lower() == "none" for a in algs):
+                return False
+        if "algorithm" in opts:
+            alg = resolve_value(f.model, f.rel, opts["algorithm"], f.scope.fn)
+            if alg is None or alg[0].get("k") != "str" or alg[0].get("v", "").lower() in ("", "none"):
                 return False
     return True
 
@@ -143,12 +151,15 @@ def _token_expr(f, spec: Spec, arg):
 
 
 def _bad_key(f, a) -> bool:
+    """A key that is empty, or that may come from the request (followed through locals as the token
+    is). A function literal or first-party function used as the key resolver is fine unless it
+    reads the request."""
     k = a.get("k")
     if k == "str" and a.get("v") == "":
         return True
     if is_null(a) or is_undefined(a) or literal_bool(a) is False:
         return True
-    return f.pr.contains_request(a)
+    return f.pr.request_reaches(a)
 
 
 def _conditions(f, spec: Spec, args: list) -> bool:
@@ -226,7 +237,8 @@ def callback_form(f, call) -> int | None:
     if not args or args[-1].get("k") != "func":
         return None
     head = args[:-1]
-    if any(_is_callback(f, a) for a in head) or not _conditions(f, spec, head):
+    # the key position may hold a resolver function (a literal or a first-party function)
+    if any(_is_callback(f, a) for i, a in enumerate(head) if i != spec.key) or not _conditions(f, spec, head):
         return None
     return len(args) - 1
 
