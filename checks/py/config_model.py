@@ -48,6 +48,7 @@ _ENV_TOKENS = frozenset({"ENV", "ENVIRONMENT", "STAGE", "MODE", "PROFILE", "CONF
 _DEV_WORDS = frozenset({"dev", "develop", "development", "local", "test", "testing", "debug", "ci"})
 _PROD_WORDS = frozenset({"prod", "production", "live", "release"})
 _ARGV_DEV = frozenset({"test", "pytest", "runserver", "runserver_plus", "shell", "shell_plus"})
+_GROUP = {"flask": "flask", "fastapi": "asgi", "starlette": "asgi"}
 _FLASK_PROPS = {"secret_key": "SECRET_KEY", "debug": "DEBUG", "testing": "TESTING"}
 _ARITH = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
           ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow,
@@ -99,6 +100,12 @@ class _Ref:
 
 @dataclass(frozen=True)
 class _AppRef(_Ref):
+    key: tuple
+
+
+@dataclass(frozen=True)
+class _CfgRef(_Ref):
+    """`app.config` of the Flask app with this key (also through an alias or a helper's parameter)."""
     key: tuple
 
 
@@ -247,6 +254,7 @@ class _App:
         self.ext: set = set()
         self.kwargs: dict = {}
         self.mws: list = []
+        self.ctor_done = False
 
     def snap(self) -> tuple:
         return (dict(self.vals), self.complete, frozenset(self.ext), tuple(self.mws), dict(self.kwargs))
@@ -297,6 +305,8 @@ class _Ctx:
         self.error: Optional[BaseException] = None  # a failure is never cached as success
         self.inline_stmts = 0
         self.in_class: set = set()
+        self.attr_assign: dict = {}  # (id(class), attr) -> payloads assigned to self.attr
+        self.self_writes: list = []  # (id(class) or None, group) of unlinked `self.config...` writes
         self._all_done = False
 
     # -- modules --
@@ -437,7 +447,10 @@ class _Ctx:
         owner = mi.parent.get(id(node))
         if isinstance(owner, ast.ClassDef):
             k = self.class_kind(mi.name, owner)
-            w.cls_group = None if k is None else "flask" if k == "flask" else "asgi"
+            w.cls_group = _GROUP.get(k)
+            w.cls_node = owner
+            args = node.args.posonlyargs + node.args.args
+            w.self_name = args[0].arg if args else None
         w.bind_params(node, None, None)
         w.block(node.body)
         info.hist, info.returns, info.param_events, info.done = w.hist, w.returns, w.param_events, True
@@ -563,10 +576,21 @@ class _Ctx:
             return
         mods = [self.module(m.name) for m in app_modules(project)]
         for mi in [m for m in mods if m is not None]:
-            for fn in mi.funcs:
+            for fn in sorted(mi.funcs, key=lambda f: f.name != "__init__"):
                 self.func_info(_FuncRef(mi.name, fn.name, fn))
             for cn in mi.classes:
                 self.class_info(mi.name, cn)
+
+
+    def finish(self) -> None:
+        """After every function has run: a `self.config[...]` write in a class that holds an app
+        may be that app's."""
+        self.ensure_all()
+        for cid, group in self.self_writes:
+            for (c, _attr), payloads in self.attr_assign.items():
+                for p in payloads:
+                    if c == cid and isinstance(p, _AppRef) and group in ("any", _GROUP[self.apps[p.key].kind]):
+                        self.unresolved.add(_GROUP[self.apps[p.key].kind])
 
 
 class _ClassInfo:
@@ -627,6 +651,8 @@ class _Ev:
         self.unset = True  # an optional env read counts as unset (what ships) in total operations
         self.shadow: set = set()
         self._depth = 0
+        self.cls_node: Optional[ast.ClassDef] = None  # the class whose method this is
+        self.self_name: Optional[str] = None
 
     # value builders
     def mk(self, state: str, value, node) -> Value:
@@ -723,6 +749,14 @@ class _Ev:
         v = self._module_attr(n)
         if v is not None:
             return v
+        if isinstance(n.value, ast.Name) and n.value.id == self.self_name and self.cls_node is not None:
+            ps = self.ctx.attr_assign.get((id(self.cls_node), n.attr))
+            if ps and isinstance(ps[0], _Ref) and all(p == ps[0] for p in ps[1:]):
+                return self.unk(n, ps[0])
+        if n.attr == "config":
+            p = self.ev(n.value).value
+            if isinstance(p, _AppRef) and self.ctx.apps[p.key].kind == "flask":
+                return self.unk(n, _CfgRef(p.key))
         key = _FLASK_PROPS.get(n.attr)
         if key:
             p = self.ev(n.value).value
@@ -815,13 +849,10 @@ class _Ev:
             k = _str_const(n.slice)
             return self.envv(k or "?", False, n)
         base = n.value
-        if isinstance(base, ast.Attribute) and base.attr == "config":
-            p = self.ev(base.value).value
-            k = _str_const(n.slice)
-            if isinstance(p, _AppRef) and k is not None:
-                return self.ctx.apps[p.key].vals.get(k) or self.unk(n)
-            return self.unk(n)
         b = self.ev(base)
+        if isinstance(b.value, _CfgRef):
+            k = _str_const(n.slice)
+            return (self.ctx.apps[b.value.key].vals.get(k) if k is not None else None) or self.unk(n)
         i = self.ev_slice(n.slice)
         if b.state == "const" and i.state == "const":
             return self.const(b.value[i.value], n)
@@ -1402,8 +1433,8 @@ class _Walk(_Ev):
         f = c.func
         if isinstance(f, ast.Attribute):
             attr, recv = f.attr, f.value
-            if isinstance(recv, ast.Attribute) and recv.attr == "config" and attr in _CFG_METHODS:
-                self._config_call(recv.value, attr, c)
+            if attr in _CFG_METHODS and self._is_config(recv):
+                self._config_call(recv, attr, c)
                 return
             if attr == "add_middleware":
                 self._asgi_add(recv, c)
@@ -1423,7 +1454,7 @@ class _Walk(_Ev):
     def _new_app(self, kind: str, n: ast.Call):
         app = self.ctx.new_app(kind, n, self.mi)
         self.local_apps.add(app.key)
-        if kind != "flask" and not getattr(app, "ctor_done", False):
+        if kind != "flask" and not app.ctor_done:
             app.ctor_done = True
             self._asgi_ctor(app, n)
         return _AppRef(app.key)
@@ -1441,25 +1472,47 @@ class _Walk(_Ev):
             return self.unk(n, rets[0].value)
         return self.unk(n)
 
-    def _app_of(self, expr) -> tuple:
+    def _link(self, expr, group: str, named: bool = False) -> Optional[_App]:
+        """The app of `group` that `expr` is. When it cannot be linked, record what it might affect:
+        a parameter is covered by the calls that pass the app; anything else that could be an app
+        marks every app of the group incomplete."""
         v = self.ev(expr)
         p = v.value
-        if isinstance(p, _AppRef):
-            return "app", self.ctx.apps[p.key]
-        if isinstance(p, _ParamRef):
-            if self.standalone and p.name not in ("self", "cls"):
-                return "param", None
-            return "unknown", None
-        if v.state == "unknown" and (not isinstance(p, _Ref) or (
+        if isinstance(p, (_AppRef, _CfgRef)):
+            app = self.ctx.apps[p.key]
+            return app if group in ("any", _GROUP[app.kind]) else None
+        if isinstance(p, _ParamRef) and self.standalone and p.name not in ("self", "cls"):
+            self.param_events = True
+        elif v.state == "unknown" and (not isinstance(p, _Ref) or isinstance(p, _ParamRef) or (
                 isinstance(p, _ObjRef) and not p.qualified.rsplit(".", 1)[-1][:1].isupper())):
-            return "unknown", None  # an unresolved call's result (a function, not a constructor) may be an app
-        return "other", None
+            # an unresolved call's result (a function, not a constructor) may be an app
+            if self._may_be_app(expr, group, named):
+                self.ctx.unresolved.update(("flask", "asgi") if group == "any" else (group,))
+        return None
+
+    def _is_config(self, expr) -> bool:
+        """`x.config`, or a name bound to some app's config."""
+        if isinstance(expr, ast.Attribute):
+            return expr.attr == "config"
+        if isinstance(expr, ast.Name):
+            v = self.lookup(expr.id)
+            return v is not None and isinstance(v.value, _CfgRef)
+        return False
+
+    def _config_app(self, expr) -> Optional[_App]:
+        if isinstance(expr, ast.Attribute) and expr.attr == "config":
+            return self._link(expr.value, "flask")
+        return self._link(expr, "flask")
 
     def _may_be_app(self, expr, group: str, named: bool = False) -> bool:
-        """Could an unlinkable receiver be an app of `group`? `self.config[...]` is one only in a
-        method of an app subclass; a bare attribute store (`x.debug = ...`) only when the name says app."""
-        if _root_name(expr) in ("self", "cls"):
-            return self.cls_group == group
+        """Could an unlinkable receiver be an app of `group`? `self` is one only in a method of an
+        app subclass, or (checked at the end) of a class that holds an app; a bare attribute store
+        (`x.debug = ...`) only when the name says app."""
+        if isinstance(expr, ast.Name) and expr.id in ("self", "cls") and self.cls_node is not None:
+            if self.cls_group is not None and group in ("any", self.cls_group):
+                return True
+            self.ctx.self_writes.append((id(self.cls_node), group))
+            return False
         return self._appish(expr) if named else True
 
     @staticmethod
@@ -1467,14 +1520,10 @@ class _Walk(_Ev):
         last = expr.id if isinstance(expr, ast.Name) else expr.attr if isinstance(expr, ast.Attribute) else ""
         return bool(_tokens(last) & {"APP", "APPLICATION"})
 
-    def _flag(self, base, kind: str) -> None:
-        st, app = self._app_of(base)
-        if st == "app":
+    def _flag(self, base, group: str) -> None:
+        app = self._link(base, group)
+        if app is not None:
             app.complete = False
-        elif st == "param":
-            self.param_events = True
-        elif st == "unknown":
-            self.ctx.unresolved.add(kind)
 
     def _maybe(self, app: _App) -> bool:
         return not (self.inline or app.key in self.local_apps)
@@ -1527,15 +1576,8 @@ class _Walk(_Ev):
         return None
 
     def _config_call(self, base, attr: str, c: ast.Call) -> None:
-        st, app = self._app_of(base)
-        if st == "param":
-            self.param_events = True
-            return
-        if st == "unknown":
-            if self._may_be_app(base, "flask"):
-                self.ctx.unresolved.add("flask")
-            return
-        if st != "app" or app.kind != "flask":
+        app = self._config_app(base)
+        if app is None:
             return
         if attr in _UNREADABLE_SOURCES:
             app.complete = False
@@ -1649,7 +1691,9 @@ class _Walk(_Ev):
     # -- extensions and calls that receive an app --
 
     def _app_values(self, c: ast.Call) -> tuple:
-        apps, other = [], False
+        """The apps passed as arguments, the apps whose config is passed, and whether an
+        argument that looks like an app could not be linked."""
+        apps, cfgs, other = [], [], False
         for a in list(c.args) + [k.value for k in c.keywords]:
             if isinstance(a, ast.Starred):
                 a = a.value
@@ -1658,11 +1702,13 @@ class _Walk(_Ev):
             p = self.ev(a).value
             if isinstance(p, _AppRef):
                 apps.append(self.ctx.apps[p.key])
+            elif isinstance(p, _CfgRef):
+                cfgs.append(self.ctx.apps[p.key])
             elif isinstance(p, _ParamRef) and self.standalone:
                 self.param_events = True
             elif not isinstance(p, _Ref) and isinstance(a, (ast.Name, ast.Attribute)) and self._appish(a):
                 other = True
-        return apps, other
+        return apps, cfgs, other
 
     def _obj_name(self, v: Value) -> str:
         p = v.value
@@ -1675,7 +1721,7 @@ class _Walk(_Ev):
         return ""
 
     def _init_app(self, c: ast.Call) -> None:
-        apps, other = self._app_values(c)
+        apps, _cfgs, other = self._app_values(c)
         if other:
             self.ctx.unresolved.add("flask")
         name = self._obj_name(self.ev(c.func.value))
@@ -1688,10 +1734,11 @@ class _Walk(_Ev):
                 app.complete = False
 
     def _app_args(self, c: ast.Call) -> None:
-        apps, other = self._app_values(c)
+        apps, cfgs, other = self._app_values(c)
+        holders = apps + [a for a in cfgs if a not in apps]
         f = c.func
         p = self._callee_payload(f) if isinstance(f, (ast.Name, ast.Attribute)) else None
-        if not apps:
+        if not holders:
             if other:
                 self.ctx.unresolved.update(("flask", "asgi"))
             if isinstance(p, _FuncRef):
@@ -1704,10 +1751,10 @@ class _Walk(_Ev):
             return
         if isinstance(p, _FuncRef):
             if self.inline_call(p, c) is None:
-                for a in apps:
+                for a in holders:
                     a.complete = False
             return
-        if isinstance(f, ast.Attribute) and isinstance(self.ev(f.value).value, _AppRef):
+        if isinstance(f, ast.Attribute) and isinstance(self.ev(f.value).value, (_AppRef, _CfgRef)):
             return  # app.mount("/x", sub), app.register_blueprint(...): no effect on the receiver's config
         q = self.qual(f)
         if isinstance(p, _ClassRef):
@@ -1717,10 +1764,12 @@ class _Walk(_Ev):
             for a in apps:
                 if a.kind == "flask":
                     a.ext.add(q)
+                else:
+                    self._wrap_mw(a, c)
         elif q in _BENIGN_CALLS or q.startswith("logging."):
             return
         else:
-            for a in apps:
+            for a in holders:
                 a.complete = False
         if other:
             self.ctx.unresolved.add("flask")
@@ -1747,25 +1796,29 @@ class _Walk(_Ev):
             if not any((m.qualified, m.file, m.line) == site for m in app.mws):
                 app.mws.append(AsgiMiddleware(name, kws, self.file, line))
 
+    def _is_app_value(self, node, app: _App) -> bool:
+        if not isinstance(node, (ast.Name, ast.Attribute, ast.Call)):
+            return False
+        p = self.ev(node).value
+        return isinstance(p, _AppRef) and p.key == app.key
+
+    def _wrap_mw(self, app: _App, c: ast.Call) -> None:
+        """`Middleware(app, **options)` called directly: the app is wrapped by that middleware."""
+        kws = [k for k in c.keywords if not self._is_app_value(k.value, app)]
+        extra = any(isinstance(a, ast.Starred) or not self._is_app_value(a, app) for a in c.args)
+        self._mw(app, c.func, kws, extra, c.lineno, c)
+
     def _asgi_add(self, recv, c: ast.Call) -> None:
-        st, app = self._app_of(recv)
-        if st == "param":
-            self.param_events = True
-        elif st == "unknown":
-            self.ctx.unresolved.add("asgi")
-        elif st == "app" and app.kind != "flask":
+        app = self._link(recv, "asgi")
+        if app is not None:
             cls = c.args[0] if c.args and not isinstance(c.args[0], ast.Starred) else next(
                 (k.value for k in c.keywords if k.arg == "middleware_class"), None)
             self._mw(app, cls, [k for k in c.keywords if k.arg != "middleware_class"], len(c.args) > 1,
                      c.lineno, c)
 
     def _asgi_decorator(self, d: ast.Call, fn) -> None:
-        st, app = self._app_of(d.func.value)
-        if st == "param":
-            self.param_events = True
-        elif st == "unknown":
-            self.ctx.unresolved.add("asgi")
-        elif st == "app" and app.kind != "flask":
+        app = self._link(d.func.value, "asgi")
+        if app is not None:
             t = self.ev(d.args[0]) if d.args else self.unk(d)
             kws = {"type": self.stamp(t, d, fn)}
             name = f"{self.modname}.{fn.name}"
@@ -1833,50 +1886,44 @@ class _Walk(_Ev):
             self._subscript_store(t, vnode, v, st, False)
 
     def _subscript_store(self, t: ast.Subscript, vnode, v: Optional[Value], st, aug: bool) -> None:
-        base = t.value
-        if isinstance(base, ast.Attribute) and base.attr == "config":
-            kst, app = self._app_of(base.value)
-            if kst == "app" and app.kind == "flask":
-                k = _str_const(t.slice)
-                if k is None:
-                    app.complete = False
-                elif aug and v is None and vnode is not None:
-                    cur = app.vals.get(k)
-                    rhs = self.ev(vnode)
-                    r = self._arith(st, st.op, cur, rhs) if cur is not None else self.unk(st)
-                    self._cfg_set(app, k, self.stamp(r, vnode, st))
-                elif v is None or aug:
-                    self._cfg_set(app, k, self.unk(st))
-                else:
-                    self._cfg_set(app, k, self.stamp(v, vnode, st))
-            elif kst == "param":
-                self.param_events = True
-            elif kst == "unknown" and self._may_be_app(base.value, "flask"):
-                self.ctx.unresolved.add("flask")
+        if self._is_config(t.value):
+            app = self._config_app(t.value)
+            if app is None:
+                return
+            k = _str_const(t.slice)
+            if k is None:
+                app.complete = False
+            elif aug and v is None and vnode is not None:
+                cur = app.vals.get(k)
+                r = self._arith(st, st.op, cur, self.ev(vnode)) if cur is not None else self.unk(st)
+                self._cfg_set(app, k, self.stamp(r, vnode, st))
+            elif v is None or aug:
+                self._cfg_set(app, k, self.unk(st))
+            else:
+                self._cfg_set(app, k, self.stamp(v, vnode, st))
             return
         self.mutated(_root_name(t), st)
 
     def _attr_store(self, t: ast.Attribute, vnode, v: Optional[Value], st) -> None:
         attr = t.attr
+        if self.cls_node is not None and isinstance(t.value, ast.Name) and t.value.id == self.self_name:
+            self.ctx.attr_assign.setdefault((id(self.cls_node), attr), []).append(v.value if v is not None else None)
         if attr not in _FLASK_PROPS and attr not in ("config", "user_middleware", "middleware_stack"):
             return
-        kst, app = self._app_of(t.value)
-        if kst == "app":
-            if app.kind == "flask":
-                if attr == "config":
-                    app.complete = False
-                elif attr in _FLASK_PROPS:
-                    self._cfg_set(app, _FLASK_PROPS[attr], self.stamp(v if v is not None else self.unk(st), vnode, st))
-            elif attr == "debug":
-                app.kwargs["debug"] = self.stamp(v if v is not None else self.unk(st), vnode, st)
-            elif attr in ("user_middleware", "middleware_stack"):
+        group = "any" if attr == "debug" else "flask" if attr in _FLASK_PROPS or attr == "config" else "asgi"
+        app = self._link(t.value, group, named=True)
+        if app is None:
+            return
+        val = self.stamp(v if v is not None else self.unk(st), vnode, st)
+        if app.kind == "flask":
+            if attr == "config":
                 app.complete = False
-        elif kst == "param":
-            self.param_events = True
+            else:
+                self._cfg_set(app, _FLASK_PROPS[attr], val)
+        elif attr == "debug":
+            app.kwargs["debug"] = val
         else:
-            group = "flask" if attr in _FLASK_PROPS or attr == "config" else "asgi"
-            if kst == "unknown" and self._may_be_app(t.value, group, named=True):
-                self.ctx.unresolved.add(group)
+            app.complete = False
 
     def s_assign(self, s) -> None:
         self.effects([s])
@@ -2190,7 +2237,7 @@ def django_settings(project: PyProject) -> list:
 @_api
 def flask_apps(project: PyProject) -> list:
     ctx = _ctx(project)
-    ctx.ensure_all()
+    ctx.finish()
     out = []
     for a in ctx.apps.values():
         if a.kind != "flask" or pyenv.is_test_file(a.file):
@@ -2203,7 +2250,7 @@ def flask_apps(project: PyProject) -> list:
 @_api
 def asgi_apps(project: PyProject) -> list:
     ctx = _ctx(project)
-    ctx.ensure_all()
+    ctx.finish()
     out = []
     for a in ctx.apps.values():
         if a.kind == "flask" or pyenv.is_test_file(a.file):
@@ -2217,7 +2264,7 @@ def asgi_apps(project: PyProject) -> list:
 def config_notes(project: PyProject) -> list:
     """One note on configuration the engine could not read (config readers and settings files)."""
     ctx = _ctx(project)
-    ctx.ensure_all()
+    ctx.finish()
     parts = []
     seen: set = set()
     for f, line, reader in ctx.sources:

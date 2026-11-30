@@ -855,3 +855,74 @@ def test_many_calls_of_a_long_helper_are_bounded(tmp_path):
            + "".join(f"V{i} = h({i})\n" for i in range(2000)))
     p = proj(tmp_path, {"app.py": src})
     timed(lambda: cm.flask_apps(p), 2)
+
+
+# -- fix round 1, step 2: receiver linking (findings 3 and 5) ---------------------------------------
+
+
+def test_flask_config_alias_is_linked(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\napp = Flask(__name__)\nconfig = app.config\nconfig['DEBUG'] = True\n"
+        "cfg = app.config\ncfg.update(SECRET_KEY='x')\n")})
+    a = apps["app"]
+    assert a.complete and a.values["DEBUG"].value is True and a.values["SECRET_KEY"].value == "x"
+
+
+def test_flask_config_passed_to_a_helper(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\napp = Flask(__name__)\nother = Flask('o')\n"
+        "def setup(cfg):\n    cfg['DEBUG'] = True\nsetup(app.config)\n")})
+    assert apps["app"].complete and apps["app"].values["DEBUG"].value is True
+    assert "DEBUG" not in apps["other"].values
+    apps = flask(tmp_path / "x", {"app.py": (
+        "from flask import Flask\nimport thirdparty\napp = Flask(__name__)\nthirdparty.load(app.config)\n")})
+    assert apps["app"].complete is False
+
+
+def test_flask_app_held_on_self_is_linked_in_every_method(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\nclass Holder:\n"
+        "    def later(self):\n        self.app.config['LATER'] = 1\n"
+        "    def __init__(self):\n        self.app = Flask(__name__)\n        self.app.config['DEBUG'] = True\n")})
+    (a,) = apps.values()
+    assert a.complete and a.values["DEBUG"].value is True
+
+
+def test_self_config_is_exempt_only_when_the_class_holds_no_app(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\napp = Flask(__name__)\n"
+        "class Holder:\n    def __init__(self):\n        self.app = Flask('h')\n    def go(self):\n        self.config['x'] = 1\n")})
+    assert all(a.complete is False for a in apps.values())
+    apps = flask(tmp_path / "p", {"app.py": (
+        "from flask import Flask\napp = Flask(__name__)\nclass Plain:\n    def go(self):\n        self.config['x'] = 1\n")})
+    assert apps["app"].complete is True
+
+
+def test_asgi_app_held_on_self(tmp_path):
+    apps = asgi(tmp_path, {"main.py": (
+        "from fastapi import FastAPI\nfrom starlette.middleware.cors import CORSMiddleware\nclass H:\n"
+        "    def __init__(self):\n        self.app = FastAPI()\n        self.app.debug = True\n"
+        "    def more(self):\n        self.app.add_middleware(CORSMiddleware, allow_origins=['*'])\n")})
+    (a,) = apps.values()
+    assert a.complete and a.kwargs["debug"].value is True and len(a.middleware) == 1
+    apps = asgi(tmp_path / "u", {"main.py": (
+        "from fastapi import FastAPI\napp = FastAPI()\nclass H:\n    def go(self, thing):\n        thing.app.debug = True\n")})
+    assert apps["app"].complete is False
+
+
+def test_asgi_wrapping_middleware_is_recorded(tmp_path):
+    apps = asgi(tmp_path, {"main.py": (
+        "from fastapi import FastAPI\nfrom starlette.middleware.cors import CORSMiddleware\n"
+        "from starlette.middleware.trustedhost import TrustedHostMiddleware\n"
+        "app = FastAPI()\nCORSMiddleware(app, allow_origins=['*'])\n"
+        "wrapped = TrustedHostMiddleware(app, allowed_hosts=['a.example'])\n"
+        "wrapped.add_middleware(CORSMiddleware)\n")})
+    a = apps["app"]
+    quals = {m.qualified: m for m in a.middleware}
+    assert quals["starlette.middleware.cors.CORSMiddleware"].kwargs["allow_origins"].value == ["*"]
+    assert quals["starlette.middleware.trustedhost.TrustedHostMiddleware"].kwargs["allowed_hosts"].value == ["a.example"]
+    assert len(a.middleware) == 2  # the call on the wrapper is not a call on the app
+    apps = asgi(tmp_path / "w", {"main.py": (
+        "from fastapi import FastAPI\nfrom starlette.middleware.cors import CORSMiddleware\n"
+        "app = FastAPI()\napp = CORSMiddleware(app, *extra)\n")})
+    assert list(apps.values())[0].complete is False
