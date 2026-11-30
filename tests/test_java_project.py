@@ -3555,12 +3555,12 @@ def test_an_unknown_bare_prefix_is_not_a_file_filter(tmp_path):
 @pytest.mark.parametrize("build", [
     "bootJar { exclude 'BOOT-INF/lib/spring-security-core.jar' }",
     "bootWar { exclude '**/lib/*security*.jar' }",
-    "war { exclude 'WEB-INF/lib/security.jar' }",
-    "shadowJar { exclude 'org/springframework/security/**/lib/Security.jar' }",
-    "jar { exclude 'lib/security-x.jar' }",
+    "war { exclude 'WEB-INF/lib/spring-security-web.jar' }",
+    "shadowJar { exclude 'org/springframework/security/**' }",
+    "jar { from(zipTree(x))\n exclude 'lib/spring-security-core.jar' }",
     "bootJar { exclude { it.name.contains('security') } }",
     "bootJar { exclude(patterns)\n // lib }",
-    "jar { archiveFileName = 'app.jar'\n exclude(patterns) }",
+    "jar { archiveFileName = 'app.jar'\n from(configurations.runtimeClasspath)\n exclude(patterns) }",
     "tasks.named('bootJar') { exclude { f -> f.path.startsWith('BOOT-INF/lib') } }",
 ])
 def test_a_file_filter_that_removes_the_security_jar_from_the_packaged_app_is_recorded(tmp_path, build):
@@ -3796,15 +3796,16 @@ def test_an_entry_without_parentheses_gets_its_edge_exclusion(tmp_path, build, n
 
 # -- N6: whole words ----------------------------------------------------------------------------------------------------------------------
 
+# round 4: no word decides any more; a non-literal argument of a packaging filter always adds the wildcard (except the one-literal closure)
 @pytest.mark.parametrize("build,flag", [
-    ("bootJar { exclude(patterns)\n // libs\n }", False),
-    ("bootJar { exclude(patterns)\n // library\n }", False),
+    ("bootJar { exclude(patterns)\n // libs\n }", True),
+    ("bootJar { exclude(patterns)\n // library\n }", True),
     ("bootJar { exclude(patterns)\n // lib\n }", True),
     ("bootJar { exclude(patterns)\n // LIB\n }", True),
     ("bootJar { exclude(patterns)\n // Security\n }", True),
     ("bootJar { exclude(patterns)\n // a.jar\n }", True),
-    ("bootJar { exclude(patterns)\n // securityx\n }", False),
-    ("bootJar { exclude { it.name == 'libs' } }", False),
+    ("bootJar { exclude(patterns)\n // securityx\n }", True),
+    ("bootJar { exclude { it.name == 'libs' } }", False),   # a one-literal closure that matches no path
 ])
 def test_the_non_literal_filter_check_uses_whole_words_ignoring_case(tmp_path, build, flag):
     assert bool(_edge_of(tmp_path, build).global_exclusions) is flag, build
@@ -3819,6 +3820,7 @@ def test_mixed_positional_and_named_exclude_arguments_widen_to_any(tmp_path):
 
 # -- 1: identifier words in non-literal packaged-artifact filters --------------------------------------------------------------------
 
+# round 4: the identifier words no longer decide; every non-literal argument of a packaging filter adds the wildcard
 @pytest.mark.parametrize("build,flag", [
     ("bootJar { exclude(securityJar) }", True),
     ("bootJar { exclude(libsDir + '/x') }", True),
@@ -3827,12 +3829,12 @@ def test_mixed_positional_and_named_exclude_arguments_widen_to_any(tmp_path):
     ("bootJar { exclude(lib2) }", True),
     ("bootJar { exclude(jar-list) }", True),
     ("bootJar { exclude(patterns)\n val securityJar = 1\n }", True),
-    ("bootJar { exclude(patterns)\n val libsDir = 1\n }", False),
-    ("bootJar { exclude(patterns)\n val libraryPath = 1\n }", False),
-    ("bootJar { exclude(patterns)\n val jarvis = 1\n }", False),
-    ("bootJar { exclude(patterns) }", False),
+    ("bootJar { exclude(patterns)\n val libsDir = 1\n }", True),
+    ("bootJar { exclude(patterns)\n val libraryPath = 1\n }", True),
+    ("bootJar { exclude(patterns)\n val jarvis = 1\n }", True),
+    ("bootJar { exclude(patterns) }", True),
     ("bootJar { exclude(libs) }", True),
-    ("bootJar { exclude(library) }", False),
+    ("bootJar { exclude(library) }", True),
 ])
 def test_identifier_words_decide_the_non_literal_packaged_filter(tmp_path, build, flag):
     assert bool(_edge_of(tmp_path, build).global_exclusions) is flag, build
@@ -4063,3 +4065,257 @@ def test_inserting_any_extra_statement_into_an_add_only_body_adds_the_wildcard(t
                 assert _wd(tmp_path / f"c{b}_{e}_{v}", body) is True, body
                 checked += 1
     assert checked > 600
+
+
+# -- B: file filters on the packaged app --------------------------------------------------------------------------------------------------
+
+def _pk(tmp_path, build, kotlin=False):
+    return bool(_edge_of(tmp_path, build, "build.gradle.kts" if kotlin else "build.gradle").global_exclusions)
+
+
+_PK_HEADS = {
+    "bootJar": "bootJar { %s }", "bootWar": "bootWar { %s }", "war": "war { %s }", "shadowJar": "shadowJar { %s }",
+    "named": "tasks.named('bootJar') { %s }", "typed": "tasks.withType(BootJar) { %s }", "withType-closure": "tasks.withType(BootJar).configureEach { %s }",
+}
+_PK_HIT = [   # (head key or "*", pattern): the filter removes a security jar from the packaged app
+    ("*", "BOOT-INF/lib/spring-security-core-6.2.0.jar"), ("*", "BOOT-INF/lib/*.jar"), ("*", "BOOT-INF/lib/**"), ("*", "BOOT-INF/lib/"),
+    ("*", "**/*.jar"), ("*", "**/spring-security*"), ("*", "**/*security*"), ("*", "/BOOT-INF/lib/**"), ("*", "./BOOT-INF/lib/**"),
+    ("*", "boot-inf/lib/**"), ("*", "BOOT-INF/**"), ("*", "**"), ("*", "*"), ("*", "spring-security-core*.jar"), ("*", "*.jar"),
+    ("*", "BOOT-INF/lib/spring-boot-starter-security-6.2.0.jar"), ("*", "BOOT-INF/lib/spring-boot-starter-security-3.2.1.jar"),
+    ("*", "BOOT-INF/lib/spring-boot-?utoconfigure*.jar"), ("*", "**/spring-boot-autoconfigure*.jar"), ("*", "BOOT-INF/lib"),
+    ("*", "BOOT-INF/lib/spring-security-*.jar"), ("*", "**/spring-boot-security*.jar"), ("*", "lib/**"), ("*", "WEB-INF/lib/**"),
+    ("*", "WEB-INF/lib-provided/**"), ("*", "WEB-INF/lib/spring-security-web-6.2.0.jar"), ("*", "spring-security-config.jar"),
+    ("shadowJar", "org/springframework/security/web/FilterChainProxy.class"), ("shadowJar", "org/springframework/security/**"),
+    ("shadowJar", "**/FilterChainProxy.class"), ("shadowJar", "**/SecurityAutoConfiguration.class"),
+    ("shadowJar", "org/springframework/boot/autoconfigure/security/servlet/SecurityAutoConfiguration.class"),
+    ("shadowJar", "org/springframework/boot/autoconfigure/security/**"), ("shadowJar", "**/security/**"),
+]
+_PK_MISS = [
+    "META-INF/*.SF", "META-INF/*.RSA", "**/*.properties", "application-local.yml", "**/package-info.class",
+    "BOOT-INF/lib/spring-boot-devtools*.jar", "LICENSE*", "BOOT-INF/classes/**", "*.tmp", "BOOT-INF/lib/*.zip", "WEB-INF/lib/h2-*.jar",
+    "BOOT-INF/lib/dev-tools.jar", "security.properties", "**/lib/security/**", "META-INF/MANIFEST.MF", "**/*.txt", "docs/**",
+    "BOOT-INF/lib/spring-boot-starter-web-6.2.0.jar", "lib/*.txt", "**/*.md", "static/**",
+]
+
+
+def _pk_keys(key):
+    return list(_PK_HEADS) if key == "*" else [key]
+
+
+@pytest.mark.parametrize("key,pat", _PK_HIT)
+def test_a_literal_pattern_that_matches_a_security_jar_adds_the_wildcard(tmp_path, key, pat):
+    for k in _pk_keys(key):
+        assert _pk(tmp_path / k, _PK_HEADS[k] % f"exclude '{pat}'") is True, (k, pat)
+    assert _pk(tmp_path / "kt", f'tasks.bootJar {{ exclude("{pat}") }}', True) is (key == "*"), pat
+    assert _pk(tmp_path / "kts", f'tasks.named<ShadowJar>("shadowJar") {{ exclude("{pat}") }}', True) is True, pat
+
+
+@pytest.mark.parametrize("pat", _PK_MISS)
+def test_an_ordinary_literal_pattern_adds_nothing_on_every_packaging_head(tmp_path, pat):
+    for k, head in _PK_HEADS.items():
+        assert _pk(tmp_path / k, head % f"exclude '{pat}'") is False, (k, pat)
+        assert _pk(tmp_path / (k + "p"), head % f"exclude('{pat}')") is False, (k, pat)
+    assert _pk(tmp_path / "kt", f'tasks.bootJar {{ exclude("{pat}") }}', True) is False, pat
+    assert _pk(tmp_path / "ks", f'tasks.named<ShadowJar>("shadowJar") {{ exclude("{pat}", "{pat}x") }}', True) is False, pat
+
+
+def test_class_paths_are_only_compared_for_the_shadow_jar(tmp_path):
+    assert _pk(tmp_path / "a", "bootJar { exclude 'org/springframework/security/**' }") is False
+    assert _pk(tmp_path / "b", "shadowJar { exclude 'org/springframework/security/**' }") is True
+
+
+def test_several_and_listed_patterns_are_all_compared(tmp_path):
+    assert _pk(tmp_path / "a", "bootJar { exclude '*.tmp', 'BOOT-INF/lib/**' }") is True
+    assert _pk(tmp_path / "b", "bootJar { exclude(['*.tmp', 'BOOT-INF/lib/**']) }") is True
+    assert _pk(tmp_path / "c", "bootJar { exclude '*.tmp', '*.bak' }") is False
+    assert _pk(tmp_path / "d", 'bootJar { exclude(listOf("*.tmp", "BOOT-INF/lib/**")) }', True) is True
+    assert _pk(tmp_path / "e", "bootJar { exclude '*.tmp', pattern }") is True
+    assert _pk(tmp_path / "f", "bootJar { exclude '*.tmp'\n exclude 'LICENSE*' }") is False
+
+
+@pytest.mark.parametrize("build", [
+    "bootJar { exclude(securityjar) }", "bootJar { exclude(jars) }", "bootJar { exclude { true } }", "bootJar { exclude \"${dir}/a\" }",
+    "bootJar { exclude(*patterns) }", "bootJar { exclude(spec) }", "bootJar { exclude(it::foo) }", "bootJar { exclude({ true }) }",
+    "bootJar { exclude { it.isDirectory() } }", "bootJar { exclude { !it.name.endsWith('.tmp') } }",
+    "bootJar { exclude { it.name.endsWith('.jar') || it.name == 'x' } }", "bootJar { exclude { f -> f.name == 'x' && true } }",
+    "bootJar { exclude { it.name.toLowerCase().contains('x') } }", "bootJar { exclude { it.name == 'a'\n println 'x' } }",
+    "bootJar { exclude { it.name == other } }", "bootJar { exclude { it.name } }", "bootJar { exclude { it.size() > 1 } }",
+    "bootJar { exclude patterns }", "bootJar { exclude(patterns) { } }", "bootJar { exclude(pats + ['x']) }", "bootJar { exclude(foo()) }",
+    "shadowJar { exclude(patterns) }", "war { exclude(patterns) }", "bootWar { exclude { true } }", "tasks.named('bootJar') { exclude(x) }",
+    "tasks.withType(BootJar) { exclude { true } }", "bootJar.exclude(x)", "tasks.bootJar.exclude(x)", "bootJar { exclude('a', pats) }",
+])
+def test_a_non_literal_argument_on_a_packaging_head_adds_the_wildcard(tmp_path, build):
+    assert _pk(tmp_path, build) is True, build
+
+
+@pytest.mark.parametrize("build", [
+    'tasks.bootJar { exclude(patterns) }', 'tasks.named<BootJar>("bootJar") { exclude { true } }', 'tasks.withType<BootJar> { exclude(x) }',
+    'tasks.withType<BootJar>().configureEach { exclude(*x) }', 'tasks.withType<ShadowJar> { exclude("${d}/x") }',
+    'tasks.getByName<BootWar>("bootWar") { exclude(x) }', 'tasks.named("war") { exclude { true } }', 'bootJar { exclude(::foo) }',
+    'tasks.shadowJar { exclude(spec) }', 'tasks.bootJar { exclude { it.name.endsWith(".jar") } }',
+])
+def test_kotlin_non_literal_arguments_on_a_packaging_head_add_the_wildcard(tmp_path, build):
+    assert _pk(tmp_path, build, True) is True, build
+
+
+@pytest.mark.parametrize("closure,flag", [
+    ("it.name == 'libs'", False), ("it.name == 'spring-security-core-6.2.0.jar'", True), ("it.name.endsWith('.jar')", True),
+    ("it.name.endsWith('.tmp')", False), ("it.name.startsWith('spring-security')", True), ("it.name.startsWith('docs')", False),
+    ("it.name.contains('security')", True), ("it.name.contains('zzz')", False), ("it.path.startsWith('BOOT-INF/lib')", True),
+    ("it.path.startsWith('docs/')", False), ("it.path == 'BOOT-INF/lib/spring-security-core.jar'", True), ("it.path == 'a/b'", False),
+    ("it.file.name == 'spring-boot-autoconfigure-6.2.0.jar'", True), ("it.file.name == 'foo.jar'", False), ("name == 'foo.jar'", False),
+    ("name.endsWith('.jar')", True), ("path.contains('lib')", True), ("f -> f.name.endsWith('.jar')", True), ("f -> f.name == 'nope'", False),
+    ("f -> f.path.contains('nope')", False), ("it.name.matches('.*security.*')", True), ("it.name.matches('.*zzz.*')", False),
+    ("it.name =~ /security/", True), ("it.name =~ /zzz/", False), ("it.name =~ 'sec.*'", True), ("it.name =~ '^sec.*'", False),
+    ("it.name == 'x' || it.name == 'y'", True), ("!(it.name == 'x')", True), ("it.name.endsWith('.jar') && it.path.contains('x')", True),
+    ("it.name == 'x'\n it.name == 'y'", True), ("it.name.equals('x')", True), ("it.name.toLowerCase() == 'x'", True),
+    ("it.name == \"${x}\"", True), ("it.name == x", True), ("it.relativePath.pathString == 'x'", True), ("it.name.endsWith('.JAR')", True),
+])
+def test_a_closure_that_compares_the_name_or_path_with_one_literal_is_evaluated(tmp_path, closure, flag):
+    assert _pk(tmp_path, "bootJar { exclude { %s } }" % closure) is flag, closure
+    assert _pk(tmp_path / "w", "bootJar { exclude({ %s }) }" % closure) is flag, closure
+
+
+def test_kotlin_closures_that_compare_one_literal_are_evaluated(tmp_path):
+    assert _pk(tmp_path / "a", 'tasks.bootJar { exclude { it.name == "libs" } }', True) is False
+    assert _pk(tmp_path / "b", 'tasks.bootJar { exclude { it.name.endsWith(".jar") } }', True) is True
+    assert _pk(tmp_path / "c", 'tasks.bootJar { exclude { it.file.name.startsWith("docs") } }', True) is False
+    assert _pk(tmp_path / "d", 'tasks.bootJar { exclude { it.path.contains("BOOT-INF/lib") } }', True) is True
+    assert _pk(tmp_path / "e", 'tasks.bootJar { exclude { it.name == "x" || it.name == "y" } }', True) is True
+
+
+def test_the_older_closure_expectation_still_adds_nothing_because_the_comparison_matches_no_path(tmp_path):
+    assert _pk(tmp_path, "bootJar { exclude { it.name == 'libs' } }") is False
+
+
+_PK_WORD = ("from { configurations.runtimeClasspath.collect { zipTree(it) } }", "from(zipTree(x))", "from(sourceSets.main.runtimeClasspath)",
+            "from(configurations.compileClasspath)", "from(configurations.foo)")
+
+
+@pytest.mark.parametrize("packs", _PK_WORD)
+def test_the_plain_jar_counts_only_when_the_same_block_packs_dependencies(tmp_path, packs):
+    assert _pk(tmp_path / "a", "jar { %s\n exclude 'BOOT-INF/lib/**' }" % packs) is True, packs
+    assert _pk(tmp_path / "b", "jar { %s\n exclude(patterns) }" % packs) is True, packs
+    assert _pk(tmp_path / "c", "jar { %s\n exclude 'LICENSE*' }" % packs) is False, packs
+    assert _pk(tmp_path / "d", "jar { exclude 'BOOT-INF/lib/**' }\n jar { %s }" % packs) is False, packs
+    assert _pk(tmp_path / "e", "tasks.named('jar') { %s\n exclude '**/*.jar' }" % packs) is True, packs
+    assert _pk(tmp_path / "f", "task fatJar(type: Jar) { exclude 'BOOT-INF/lib/**' }") is True
+
+
+@pytest.mark.parametrize("build", [
+    "jar { exclude 'BOOT-INF/lib/**' }", "jar { exclude(patterns) }", "jar { exclude { true } }", "jar { archiveFileName = 'app.jar'\n exclude(patterns) }",
+    "jar { exclude 'lib/security-x.jar' }", "tasks.jar { exclude '**/*.jar' }", "jar.exclude(x)", "tasks.named('jar') { exclude(spec) }",
+    "jar { include 'x' }", "jar { exclude(libs) }",
+])
+def test_the_plain_jar_without_packed_dependencies_adds_nothing(tmp_path, build):
+    assert _pk(tmp_path, build) is False, build
+
+
+@pytest.mark.parametrize("build", [
+    "bootJar { include 'x' }", "bootJar { include('x') }", "bootJar { include '**/*.class' }", "bootJar { setIncludes(['x']) }",
+    "bootJar { includes = ['x'] }", "bootJar { includes = [] }", "shadowJar { include(patterns) }", "war { include 'WEB-INF/classes/**' }",
+    "bootWar { include 'x' }", "tasks.named('bootJar') { include 'x' }", "bootJar.include 'x'", "tasks.bootJar.include('x')",
+    "bootJar { setIncludes(x) }", "bootJar { includes = patterns }", "jar { from(zipTree(x))\n include 'x' }",
+])
+def test_include_on_a_packaging_head_adds_the_wildcard(tmp_path, build):
+    assert _pk(tmp_path, build) is True, build
+
+
+@pytest.mark.parametrize("build", [
+    'tasks.bootJar { include("x") }', 'tasks.bootJar { setIncludes(listOf("x")) }', 'tasks.named<BootJar>("bootJar") { include("a") }',
+    'tasks.bootJar { includes = listOf("x") }',
+])
+def test_kotlin_include_on_a_packaging_head_adds_the_wildcard(tmp_path, build):
+    assert _pk(tmp_path, build, True) is True, build
+
+
+@pytest.mark.parametrize("build,flag", [
+    ("bootJar { excludes = ['BOOT-INF/lib/**'] }", True), ("bootJar { excludes = ['*.tmp'] }", False), ("bootJar { setExcludes(['x.tmp']) }", False),
+    ("bootJar { setExcludes(['BOOT-INF/lib/**']) }", True), ("bootJar { excludes = patterns }", True), ("bootJar { setExcludes(patterns) }", True),
+    ("bootJar { excludes += ['**/*.jar'] }", True), ("bootJar { excludes += ['*.tmp'] }", False), ("bootJar { excludes.add('**/*.jar') }", True),
+    ("bootJar { excludes.add('*.tmp') }", False), ("bootJar { excludes << '**/*.jar' }", True), ("bootJar { excludes.addAll(x) }", True),
+    ("bootJar { rootSpec.exclude('BOOT-INF/lib/**') }", True), ("bootJar { rootSpec.exclude('*.tmp') }", False),
+    ("bootJar { rootSpec.exclude(x) }", True), ("bootJar.rootSpec.exclude('*.tmp')", False), ("bootJar.rootSpec.exclude('**/*.jar')", True),
+    ("shadowJar { excludes = ['org/springframework/security/**'] }", True),
+    ("bootJar { excludes = [] }", False),
+])
+def test_excludes_and_the_root_spec_follow_the_exclude_rules(tmp_path, build, flag):
+    assert _pk(tmp_path, build) is flag, build
+
+
+@pytest.mark.parametrize("build,flag", [
+    ('tasks.bootJar { setExcludes(listOf("BOOT-INF/lib/**")) }', True), ('tasks.bootJar { setExcludes(listOf("*.tmp")) }', False),
+    ('tasks.bootJar { excludes = mutableListOf("**/*.jar") }', True), ('tasks.bootJar { rootSpec.exclude("*.tmp") }', False),
+    ('tasks.bootJar { rootSpec.exclude("**/*.jar") }', True), ('tasks.bootJar { excludes = setOf(x) }', True),
+])
+def test_kotlin_excludes_and_the_root_spec_follow_the_exclude_rules(tmp_path, build, flag):
+    assert _pk(tmp_path, build, True) is flag, build
+
+
+@pytest.mark.parametrize("build,flag", [
+    ("bootJar { filesMatching('**/*.jar') { exclude() } }", True), ("bootJar { filesMatching('**/x') { it.exclude() } }", True),
+    ("bootJar { eachFile { exclude() } }", True), ("bootJar { eachFile { if (name.contains('security')) exclude() } }", True),
+    ("bootJar { eachFile { it.exclude() } }", True), ("bootJar { eachFile { d -> d.exclude() } }", True), ("bootJar { eachFile(action) }", True),
+    ("bootJar { filesMatching('**') { d -> if (x) { d.exclude() } } }", True), ("shadowJar { eachFile { exclude() } }", True),
+    ("war { eachFile { exclude() } }", True), ("tasks.named('bootJar') { eachFile { exclude() } }", True),
+    ("bootJar { filesMatching('**/*.properties') { filteringCharset = 'UTF-8' } }", False),
+    ("bootJar { eachFile { it.duplicatesStrategy = 'EXCLUDE' } }", False), ("bootJar { eachFile { println name } }", False),
+    ("jar { eachFile { exclude() } }", True), ("processResources { eachFile { exclude() } }", True),   # off the packaged app: the old, uncertain record
+    ("jar { from(zipTree(x))\n eachFile { exclude() } }", True),
+])
+def test_per_file_exclusion_on_a_packaging_head_adds_the_wildcard(tmp_path, build, flag):
+    assert _pk(tmp_path, build) is flag, build
+
+
+@pytest.mark.parametrize("build", [
+    'tasks.bootJar { eachFile { exclude() } }', 'tasks.bootJar { filesMatching("**/*.jar") { exclude() } }',
+    'tasks.bootJar { eachFile { if (name.contains("security")) exclude() } }',
+])
+def test_kotlin_per_file_exclusion_on_a_packaging_head_adds_the_wildcard(tmp_path, build):
+    assert _pk(tmp_path, build, True) is True, build
+
+
+@pytest.mark.parametrize("build,flag", [
+    ("bootJar { classpath = files() }", True), ("bootJar { classpath = classpath.filter { true } }", True), ("bootJar { classpath -= configurations.x }", True),
+    ("bootJar { setClasspath(files(x)) }", True), ("bootJar { classpath = classpath - files() }", True), ("bootJar { classpath = x }", True),
+    ("bootJar { classpath = sourceSets.main.runtimeClasspath.filter { true } }", True), ("bootJar { setClasspath(x) }", True),
+    ("war { classpath = files() }", True), ("bootWar { classpath -= x }", True), ("shadowJar { classpath = x }", True),
+    ("bootJar.classpath = files()", True), ("tasks.bootJar.classpath -= x", True), ("tasks.named('bootJar') { classpath = files() }", True),
+    ("bootJar { classpath = classpath }", False), ("bootJar { classpath = sourceSets.main.runtimeClasspath }", False),
+    ("bootJar { setClasspath(classpath) }", False), ("bootJar { setClasspath(sourceSets.main.runtimeClasspath) }", False),
+    ("bootJar { classpath += files('x') }", False), ("bootJar { classpath files('x') }", False),
+    ("test { classpath = files() }", False), ("javadoc { classpath = files() }", False), ("jar { classpath = files() }", False),
+    ("bootJar { classpath = sourceSets.main.runtimeClasspath + files('x') }", True),
+])
+def test_changing_the_classpath_of_a_packaging_head_adds_the_wildcard(tmp_path, build, flag):
+    assert _pk(tmp_path, build) is flag, build
+
+
+@pytest.mark.parametrize("build,flag", [
+    ('tasks.bootJar { classpath = files() }', True), ('tasks.bootJar { classpath -= files("x") }', True), ('tasks.bootJar { setClasspath(files("x")) }', True),
+    ('tasks.bootJar { classpath = classpath }', False), ('tasks.bootJar { classpath = sourceSets.main.get().runtimeClasspath }', True),
+    ('tasks.bootJar { setClasspath(sourceSets.main.runtimeClasspath) }', False), ('tasks.test { classpath = files() }', False),
+])
+def test_kotlin_changing_the_classpath_of_a_packaging_head(tmp_path, build, flag):
+    assert _pk(tmp_path, build, True) is flag, build
+
+
+@pytest.mark.parametrize("build", [
+    "bootJar { exclude { it.name == 'x' }.foo }", "bootWar { providedClasspath = files() }", "bootWar { providedClasspath -= x }",
+    "war { setProvidedClasspath(files(x)) }", "bootJar { exclude('a'); exclude(foo) }", "bootJar { exclude 'a'\n exclude(foo) }",
+    "bootJar { into('BOOT-INF/lib') { exclude 'spring-security*' } }", "bootJar { from('x') { exclude(foo) } }",
+    "afterEvaluate { bootJar { exclude(x) } }", "allprojects { bootJar { exclude(x) } }", "bootJar { exclude(\"BOOT-INF/lib/$n\") }",
+    "bootJar { exclude 'BOOT-INF/lib/spring-security-core-6.2.0.jar'.toUpperCase() }", "bootJar { exclude '**/spring-security-?ore*.jar' }",
+    "war { exclude 'WEB-INF' }", "war { exclude 'WEB-INF/lib-provided' }", "bootJar { exclude '**/*.JAR' }",
+])
+def test_more_shapes_of_packaging_filters_that_may_drop_the_security_jar(tmp_path, build):
+    assert _pk(tmp_path, build) is True, build
+
+
+@pytest.mark.parametrize("build", [
+    "bootJar { exclude 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA' }", "shadowJar { exclude 'META-INF/*.SF'\n mergeServiceFiles() }",
+    "bootJar { archiveFileName = 'app.jar'\n mainClass = 'x.Y'\n launchScript() }", "bootJar { layered { enabled = true } }",
+    "bootJar { filesMatching('**/*.yml') { expand(x) } }", "tasks.named('bootJar') { exclude '**/*.md' }",
+])
+def test_ordinary_packaging_blocks_add_nothing(tmp_path, build):
+    assert _pk(tmp_path, build) is False, build

@@ -59,6 +59,7 @@ import operator
 import re
 from bisect import bisect_left
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 
 Dep = tuple[str, str, "str | None"]
 
@@ -886,6 +887,211 @@ def _only_adds(stmts: list) -> bool:
     return True
 
 
+# -- file filters on the packaged app ------------------------------------------------------------------------------------------------
+# A filter is harmless only when its patterns are literals that match none of the security jars (or, for a shadow jar, the
+# security classes) that the packaged app holds. Everything else that can drop files counts as a removal.
+_PKG_STRONG = re.compile(r"\b(?:bootJar|bootWar|shadowJar|war|BootJar|BootWar|ShadowJar|War)\b")
+_PKG_SHADOW = re.compile(r"\b(?:shadowJar|ShadowJar)\b")
+_PKG_PLAIN_JAR = re.compile(r"\bjar\b")
+_PKG_JAR_TYPE = re.compile(r"\bJar\b")
+_PKG_PACKS = re.compile(r"\b(?:runtimeClasspath|compileClasspath|configurations|zipTree)\b")
+_PKG_DIRS = ("boot-inf/lib/", "web-inf/lib/", "web-inf/lib-provided/", "lib/", "")
+_PKG_JARS = ("spring-boot-starter-security", "spring-security-core", "spring-security-config", "spring-security-web",
+             "spring-boot-autoconfigure", "spring-boot-security")
+_PKG_CLASSES = ("org/springframework/security/web/filterchainproxy.class",
+                "org/springframework/boot/autoconfigure/security/servlet/securityautoconfiguration.class")
+_PKG_VERSION = re.compile(r"-\d[\w.\-]*(?=\.jar$)")
+_PKG_LISTERS = frozenset({"listOf", "setOf", "mutableListOf", "mutableSetOf", "arrayListOf", "arrayOf", "hashSetOf", "linkedSetOf"})
+_PKG_SAFE_CLASSPATH = frozenset({"classpath", "providedClasspath", "sourceSets.main.runtimeClasspath"})
+
+
+def _pkg_kind(head: str) -> tuple[str, bool] | None:
+    """(kind, merges classes) of a block head or a dotted prefix that names a packaging task, else None. `strong` heads
+    always package the app; the plain `jar` counts only when its own block packs dependencies (checked by the caller)."""
+    if _PKG_STRONG.search(head):
+        return "strong", bool(_PKG_SHADOW.search(head))
+    if _PKG_PLAIN_JAR.search(head):
+        return "weak", True
+    if _PKG_JAR_TYPE.search(head):
+        return "strong", True
+    return None
+
+
+@lru_cache(maxsize=None)
+def _pkg_subjects(classes: bool) -> tuple[str, ...]:
+    """Lower-case paths of the security jars (and classes) in a packaged app, with every parent directory."""
+    files: list[str] = []
+    for d in _PKG_DIRS:
+        for n in _PKG_JARS:
+            files += [f"{d}{n}-6.2.0.jar", f"{d}{n}.jar"]
+    if classes:
+        files += list(_PKG_CLASSES)
+    out: dict[str, None] = {}
+    for f in files:
+        parts = f.split("/")
+        for k in range(1, len(parts)):
+            out["/".join(parts[:k])] = None
+        out[f] = None
+    return tuple(out)
+
+
+@lru_cache(maxsize=None)
+def _seg_regex(p: str):
+    return re.compile("".join("[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c) for c in p), re.S)
+
+
+def _ant_match(ps: list, ss: list) -> bool:
+    memo: dict = {}
+
+    def go(i: int, j: int) -> bool:
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if i == len(ps):
+            r = j == len(ss)
+        elif ps[i] == "**":
+            r = any(go(i + 1, k) for k in range(j, len(ss) + 1))
+        elif j == len(ss):
+            r = False
+        else:
+            r = _seg_regex(ps[i]).fullmatch(ss[j]) is not None and go(i + 1, j + 1)
+        memo[key] = r
+        return r
+
+    return go(0, 0)
+
+
+def _pattern_hits(pattern: str, classes: bool) -> bool:
+    """True when the Ant pattern matches one of the security jars (or classes) of a packaged app. `*` and `?` stay in one
+    segment, `**` crosses segments, a trailing `/` means `/**`, a pattern without `/` meets file and directory names alone,
+    and a leading `/` or `./` is dropped. A version in a `.jar` name is replaced by the one in the table."""
+    p = pattern.strip().lower().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    p = re.sub(r"/+", "/", p).lstrip("/")
+    if not p:
+        return False
+    if p.endswith("/"):
+        p += "**"
+    variants = [p]
+    v = _PKG_VERSION.sub("-6.2.0", p)
+    if v != p:
+        variants.append(v)
+    subjects = _pkg_subjects(classes)
+    for pv in variants:
+        if "/" not in pv:
+            rx = _seg_regex(pv)
+            if any(rx.fullmatch(s.rsplit("/", 1)[-1]) for s in subjects):
+                return True
+        else:
+            ps = pv.split("/")
+            if any(_ant_match(ps, s.split("/")) for s in subjects):
+                return True
+    return False
+
+
+def _lit(t: Token) -> str:
+    v = t.value
+    return v if t.form in ("slashy", "dollar-slashy") else v.replace("\\\\", "\\")
+
+
+def _closure_hits(stmts: list, classes: bool) -> bool:
+    """A file-filter closure: True (it may drop a security jar) unless its whole body compares `name`, `file.name` or `path`
+    (also through `it.` or the closure's parameter) with one literal, and the comparison matches none of the paths."""
+    body = [s for s in stmts if s.toks]
+    if len(body) != 1 or body[0].blocks or body[0].controlled:
+        return True
+    T = list(body[0].toks)
+    if any(t.kind in ("block", "semi") for t in T):
+        return True
+    param = None
+    arrow = next((k for k, t in enumerate(T) if t.kind == "op" and t.text == "->"), None)
+    if arrow is not None:
+        if arrow != 1 or T[0].kind != "id":
+            return True
+        param = T[0].name
+        T = T[2:]
+        while T and T[0].kind == "nl":
+            T = T[1:]
+    chain: list[str] = []
+    k = 0
+    while k < len(T) and T[k].kind == "id":
+        chain.append(T[k].name)
+        if k + 2 <= len(T) - 1 and T[k + 1].kind == "op" and T[k + 1].text == "." and T[k + 2].kind == "id":
+            k += 2
+            continue
+        k += 1
+        break
+    rest = T[k:]
+    if not chain:
+        return True
+    mode = None
+    lit = None
+    if len(rest) == 2 and rest[0].kind == "op" and rest[0].text in ("==", "=~") and rest[1].kind == "str" and not rest[1].interp:
+        mode, lit = ("eq" if rest[0].text == "==" else "find"), _lit(rest[1])
+        subject = chain
+    elif chain[-1] in ("endsWith", "startsWith", "contains", "matches") and len(chain) >= 2:
+        subject = chain[:-1]
+        if len(rest) == 3 and _is_open(rest[0], "(") and rest[1].kind == "str" and not rest[1].interp and rest[2].kind == "close":
+            mode, lit = chain[-1], _lit(rest[1])
+        elif len(rest) == 1 and rest[0].kind == "str" and not rest[0].interp:
+            mode, lit = chain[-1], _lit(rest[0])
+    if mode is None or lit is None:
+        return True
+    if subject and subject[0] in ("it", param):
+        subject = subject[1:]
+    if subject in (["name"], ["file", "name"]):
+        whole = False
+    elif subject == ["path"]:
+        whole = True
+    else:
+        return True
+    lit = lit.lower()
+    for s in _pkg_subjects(classes):
+        s = s if whole else s.rsplit("/", 1)[-1]
+        if mode == "eq" and s == lit or mode == "endsWith" and s.endswith(lit) or mode == "startsWith" and s.startswith(lit) \
+                or mode == "contains" and lit in s:
+            return True
+        if mode in ("matches", "find"):
+            try:
+                if (re.fullmatch if mode == "matches" else re.search)(lit, s, re.I):
+                    return True
+            except re.error:
+                return True
+    return False
+
+
+def _pkg_item_hits(st, a: int, b: int, classes: bool) -> bool:
+    """One argument of a packaging file filter: a literal pattern, a list of them, or a closure."""
+    T = st.toks
+    tok = _plain_str(T, a, b)
+    if tok is not None:
+        return _pattern_hits(_lit(tok), classes)
+    if b - a == 1 and T[a].kind == "block":
+        return _closure_hits(st.blocks[T[a].index].stmts, classes)
+    if _is_open(T[a], "[") and _match(T, a) == b - 1:
+        return any(_pkg_item_hits(st, x, y, classes) for x, y in _split_commas(T, a + 1, b - 1))
+    if b - a >= 3 and T[a].kind == "id" and T[a].name in _PKG_LISTERS and _is_open(T[a + 1], "(") and _match(T, a + 1) == b - 1:
+        return any(_pkg_item_hits(st, x, y, classes) for x, y in _split_commas(T, a + 2, b - 1))
+    return True
+
+
+def _pkg_args_hit(st, lo: int, hi: int, classes: bool) -> bool:
+    """The own arguments T[lo:hi] of `exclude`, `setExcludes` and the like on a packaging task."""
+    T = st.toks
+    if any(t.kind == "block" for t in T[hi:]) or (lo >= hi and lo < len(T) and T[lo].kind == "block"):
+        if lo >= hi and lo == len(T) - 1 and T[lo].kind == "block":
+            return _closure_hits(st.blocks[T[lo].index].stmts, classes)
+        return True
+    return any(_pkg_item_hits(st, a, b, classes) for a, b in _split_commas(T, lo, hi))
+
+
+_PKG_NAMES = frozenset({"include", "setIncludes", "includes", "excludes", "setExcludes", "classpath", "setClasspath", "providedClasspath",
+                        "setProvidedClasspath", "eachFile", "filesMatching"})
+_PKG_CHILD_HEADS = frozenset({"from", "into", "with", "rename", "filter", "expand", "filesMatching", "filesNotMatching", "eachFile",
+                              "exclude", "include", "dependencies", "configurations"})
+
+
 def _dep_head(h: str) -> bool:
     return h.split("(")[0].split(".")[0].split("<")[0].strip() in _DEP_HEADS
 
@@ -894,7 +1100,6 @@ _FACT_NAMES = frozenset({"exclude", "transitive", "isTransitive", "setTransitive
                          "withDependencies"})
 _OWN_TASKS = frozenset({"jar", "bootJar", "war", "bootWar", "shadowJar", "test", "integrationTest", "processResources",
                         "processTestResources", "copy", "sync", "zip", "tar", "javadoc"})
-_PACKAGING = re.compile(r"\b(?:bootJar|bootWar|shadowJar|war|jar|Jar|War|BootJar|BootWar|ShadowJar)\b")
 _REMOVERS = frozenset({"removeAll", "removeIf", "clear", "remove", "retainAll"})
 _TRANSITIVE_NAMES = frozenset({"transitive", "isTransitive", "setTransitive"})
 # configurations whose exclusions reach the runtime classpath; test-only and compile-only ones never do
@@ -1096,6 +1301,7 @@ class _Ctx:
     span: tuple | None = None      # (start, end) of the innermost enclosing block, in the text
     edge: list | None = None       # the exclusions of the dependency whose body this is (a sink for test configs)
     edge_certain: bool = True      # False below a control statement or a nested block of that body
+    pkg: tuple = ()                # (kind, merges classes, start, end) of the enclosing packaging-task blocks
 
 
 @dataclass
@@ -1961,6 +2167,7 @@ class _Analyzer:
         prefix = self._prefix(T, i)
         if prefix is None or (prefix and prefix[:1] == ["configurations"]):
             return False
+        prefix = [n for n in prefix if n != "rootSpec"]          # `rootSpec.exclude(...)` is the task's own filter
         heads = [h for h in ctx.heads if h != "?control"]
         if prefix:
             names = prefix[1:] if prefix[0] == "project" and len(prefix) > 1 else prefix
@@ -1972,20 +2179,97 @@ class _Analyzer:
         base = heads[-1].split("(")[0].split("{")[0].strip()
         return not (_ID.fullmatch(base) and self._declared(base))
 
-    def _removes_packaged_jar(self, T: list, i: int, rng: tuple[int, int], ctx: _Ctx) -> bool:
-        """A file filter on the artifact that packages the app that may remove the security jar: a literal pattern
-        naming a `.jar` or `lib/` and `security`, or a non-literal one in a block that mentions jar, lib or security."""
-        prefix = self._prefix(T, i) or []
-        if not any(_PACKAGING.search(h) for h in [*ctx.heads, ".".join(prefix)]):
+    def _pkg_entries(self, T: list, i: int, ctx: _Ctx) -> list:
+        """(kind, merges classes, text of the block) of every packaging head around T[i]: its enclosing blocks and the dotted
+        prefix of the statement (whose 'block' is the whole file)."""
+        out = [(k, c, self.text[s:e]) for k, c, s, e in ctx.pkg]
+        prefix = [n for n in (self._prefix(T, i) or []) if n != "rootSpec"]
+        pk = _pkg_kind(".".join(prefix)) if prefix else None
+        if pk is not None:
+            out.append((pk[0], pk[1], self.text))
+        return out
+
+    def _pkg_info(self, T: list, i: int, ctx: _Ctx, direct: bool = False) -> bool | None:
+        """None when T[i] is not under a packaging task; else whether the filter merges classes (shadow-like). With
+        `direct`, only the innermost head (or the statement's own prefix) counts, not an enclosing one."""
+        entries = self._pkg_entries(T, i, ctx)
+        if direct:
+            prefix = [n for n in (self._prefix(T, i) or []) if n != "rootSpec"]
+            if prefix:
+                entries = entries[-1:] if _pkg_kind(".".join(prefix)) is not None else []
+            else:
+                heads = [h for h in ctx.heads if h != "?control"]
+                entries = entries[-1:] if heads and ctx.pkg and _pkg_kind(heads[-1]) is not None else []
+        live = [(k, c) for k, c, text in entries if k == "strong" or _PKG_PACKS.search(text)]
+        if not live:
+            return None
+        return any(c for _, c in live)
+
+    def _removes_packaged_jar(self, st: Stmt, i: int, rng: tuple[int, int], ctx: _Ctx) -> bool:
+        """A file filter on the artifact that packages the app that may remove the security jar: a literal pattern that
+        matches one of the jars (or, for a shadow jar, classes), or an argument that cannot be read."""
+        classes = self._pkg_info(st.toks, i, ctx)
+        if classes is None:
             return False
-        lo, hi = rng
-        items = _split_commas(T, lo, hi) if hi > lo else []
-        toks = [_plain_str(T, a, b) for a, b in items]
-        if items and all(t is not None for t in toks):
-            return any((".jar" in t.value or "lib/" in t.value) and "security" in t.value.lower() for t in toks)
-        text = self.text[ctx.span[0]:ctx.span[1]] if ctx.span else self.src(T, 0, len(T))
-        own = self.src(T, lo, hi) if hi > lo else ""
-        return bool(_words(text) & {"jar", "lib", "security"}) or bool(_words(own) & {"jar", "lib", "libs", "security"})
+        return _pkg_args_hit(st, rng[0], rng[1], classes)
+
+    def _per_file_exclude(self, T: list, i: int, ctx: _Ctx) -> bool:
+        """`exclude()` inside `eachFile { }` or `filesMatching(...) { }` of a packaging task drops files one by one."""
+        if not any(h.split("(")[0].split(".")[-1].strip() in ("eachFile", "filesMatching") for h in ctx.heads):
+            return False
+        return self._pkg_info(T, i, ctx) is not None
+
+    def _package_facts(self, st: Stmt, ctx: _Ctx) -> None:
+        """Statements on a packaging task that can drop files without an `exclude`: `include`, `setIncludes`, `includes`,
+        `excludes`, `setExcludes`, `classpath`, `setClasspath`, `eachFile` and `filesMatching`. Each that may remove a
+        security jar is an uncertain wildcard exclusion."""
+        T = st.toks
+        n = len(T)
+        for i, t in enumerate(T):
+            if t.kind != "id" or t.name not in _PKG_NAMES or self._prefix(T, i) is None:
+                continue
+            name = t.name
+            nxt = T[i + 1] if i + 1 < n else None
+            hit = False
+            if name in ("include", "setIncludes", "includes"):
+                if self._pkg_info(T, i, ctx, direct=True) is None:
+                    continue
+                hit = True
+            elif name in ("excludes", "setExcludes"):
+                classes = self._pkg_info(T, i, ctx)
+                if classes is None:
+                    continue
+                if name == "setExcludes":
+                    rng = self._arg_range(T, i)
+                    hit = rng is None or _pkg_args_hit(st, rng[0], rng[1], classes)
+                elif nxt is not None and nxt.kind == "op" and nxt.text in ("=", "+="):
+                    end = n - 1 if T[n - 1].kind == "block" else n
+                    hit = end <= i + 2 or _pkg_item_hits(st, i + 2, end, classes)
+                elif nxt is not None and nxt.kind == "op" and nxt.text == "<<" and i + 2 < n:
+                    hit = _pkg_item_hits(st, i + 2, n, classes)
+                elif nxt is not None and nxt.kind == "op" and nxt.text == "." and i + 3 < n and T[i + 2].kind == "id" \
+                        and T[i + 2].name in ("add", "addAll", "plus", "leftShift"):
+                    rng = self._arg_range(T, i + 2)
+                    hit = rng is None or _pkg_args_hit(st, rng[0], rng[1], classes)
+                else:
+                    continue
+            elif name in ("classpath", "setClasspath", "providedClasspath", "setProvidedClasspath"):
+                if self._pkg_info(T, i, ctx, direct=True) is None:
+                    continue
+                if name.startswith("set"):
+                    rng = self._arg_range(T, i)
+                    value = self.src(T, *rng) if rng is not None else None
+                elif nxt is not None and nxt.kind == "op" and nxt.text in ("=", "-="):
+                    value = self.src(T, i + 2, n) if nxt.text == "=" else None
+                else:
+                    continue
+                hit = value is None or "".join(value.split()) not in _PKG_SAFE_CLASSPATH
+            else:                       # eachFile, filesMatching
+                if self._pkg_info(T, i, ctx) is None:
+                    continue
+                hit = not any(x.kind == "block" for x in T[i:])
+            if hit:
+                self._emit_global(ctx, t.pos, None, None, False, None)
 
     def _conditional(self, ctx: _Ctx) -> bool:
         return "?control" in ctx.heads or (ctx.nested and ctx.edge is None)
@@ -2036,6 +2320,7 @@ class _Analyzer:
         if self.unbalanced:
             return
         T = st.toks
+        self._package_facts(st, ctx)
         for i, t in enumerate(T):
             if t.kind != "id" or t.name not in _FACT_NAMES or t.pos in self._fact_seen:
                 continue
@@ -2056,8 +2341,11 @@ class _Analyzer:
                 g, m, ok = self._exclude_args(T, *rng)
                 if self._single is not None:
                     self._excl_str.add(self._single)
+                if self._per_file_exclude(T, i, ctx):
+                    self._emit_global(ctx, t.pos, None, None, False, None)
+                    continue
                 if self._is_file_filter(T, i, rng, ctx):
-                    if self._removes_packaged_jar(T, i, rng, ctx):
+                    if self._removes_packaged_jar(st, i, rng, ctx):
                         self._emit_global(ctx, t.pos, None, None, False, None)
                     continue
                 self._record(ctx, T, i, g, m, ok)
@@ -2536,8 +2824,9 @@ class _Analyzer:
             if head in ("allprojects", "subprojects") and blk.stmts:
                 head, stmts, params = self._block_param(head, blk.stmts)
                 blk = Block(blk.start, blk.end, stmts, blk.closed)
+            pk = None if head.split("(")[0].split(".")[-1].strip() in _PKG_CHILD_HEADS else _pkg_kind(head)
             c2 = replace(ctx, heads=ctx.heads + (head,), receiver=None, edge_certain=False, params=ctx.params + params,
-                         span=(blk.start, blk.end))
+                         span=(blk.start, blk.end), pkg=ctx.pkg + (((*pk, blk.start, blk.end),) if pk else ()))
         self.walk(blk.stmts, c2)
 
     def _block_param(self, head: str, stmts: list) -> tuple[str, list, tuple]:
