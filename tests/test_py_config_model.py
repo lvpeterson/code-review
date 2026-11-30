@@ -926,3 +926,67 @@ def test_asgi_wrapping_middleware_is_recorded(tmp_path):
         "from fastapi import FastAPI\nfrom starlette.middleware.cors import CORSMiddleware\n"
         "app = FastAPI()\napp = CORSMiddleware(app, *extra)\n")})
     assert list(apps.values())[0].complete is False
+
+
+# -- fix round 1, step 3: findings 4 and 7 ---------------------------------------------------------
+
+
+def test_reads_in_the_same_module_respect_names_a_function_rebinds_or_mutates(tmp_path):
+    v = settings(tmp_path, {"settings.py": (
+        "DEBUG = False\nSECURE = not DEBUG\nCOPY = DEBUG\n"
+        "A = ['a']\nB = list(A)\nC = A + []\nD = A\n"
+        "def configure():\n    global DEBUG\n    DEBUG = True\n    A.append('*')\nconfigure()\n")})["settings"]
+    for name in ("DEBUG", "SECURE", "COPY", "A", "B", "C", "D"):
+        assert v.get(name).state == "unknown", name
+
+
+def test_attribute_write_to_a_class_makes_that_name_unknown(tmp_path):
+    cfg = "class C:\n    DEBUG = False\n    KEEP = 1\n"
+    for i, body in enumerate([
+        "C.DEBUG = True\napp.config.from_object(C)\n",
+        "app.config.from_object(C)\nC.DEBUG = True\n",
+        "setattr(C, 'DEBUG', True)\napp.config.from_object(C)\n",
+        "C.NEW = True\napp.config.from_object(C)\n",
+    ]):
+        apps = flask(tmp_path / str(i), {"cfg.py": cfg, "app.py": (
+            "from flask import Flask\nfrom cfg import C\napp = Flask(__name__)\n" + body)})
+        a = apps["app"]
+        name = "NEW" if "NEW" in body else "DEBUG"
+        assert a.values[name].state == "unknown", body
+        assert a.values["KEEP"].value == 1
+
+
+def test_attribute_write_to_a_class_from_another_module_and_inheritance(tmp_path):
+    apps = flask(tmp_path, {
+        "cfg.py": "class Base:\n    DEBUG = False\nclass C(Base):\n    X = 1\n",
+        "patch.py": "from cfg import Base\nBase.DEBUG = True\n",
+        "app.py": "from flask import Flask\nfrom cfg import C\napp = Flask(__name__)\napp.config.from_object(C)\n"})
+    assert apps["app"].values["DEBUG"].state == "unknown"
+
+
+def test_unreadable_setattr_on_a_class_makes_the_app_incomplete(tmp_path):
+    apps = flask(tmp_path, {"app.py": (
+        "from flask import Flask\nclass C:\n    DEBUG = False\nsetattr(C, name(), 1)\n"
+        "app = Flask(__name__)\napp.config.from_object(C)\n")})
+    assert apps["app"].complete is False and apps["app"].values["DEBUG"].state == "unknown"
+
+
+def test_attribute_write_to_a_module_makes_that_name_unknown(tmp_path):
+    for i, extra in enumerate(["import conf\nconf.DEBUG = True\napp.config.from_object(conf)\n",
+                               "import conf\nconf.DEBUG = True\napp.config.from_object('conf')\n",
+                               "import conf\napp.config.from_object('conf')\nconf.DEBUG = True\n"]):
+        apps = flask(tmp_path / str(i), {"conf.py": "DEBUG = False\nKEEP = 1\n", "app.py": (
+            "from flask import Flask\napp = Flask(__name__)\n" + extra)})
+        assert apps["app"].values["DEBUG"].state == "unknown", extra
+        assert apps["app"].values["KEEP"].value == 1
+
+
+def test_attribute_write_to_a_module_before_a_star_import(tmp_path):
+    for i, body in enumerate(["import base\nbase.DEBUG = True\nfrom base import *\n",
+                              "from base import *\nimport base\nbase.DEBUG = True\n",
+                              "from base import DEBUG\nimport base\nbase.DEBUG = True\n"]):
+        v = settings(tmp_path / str(i), {"base.py": "DEBUG = False\nKEEP = 1\n", "settings.py": body})["settings"]
+        assert v.get("DEBUG").state == "unknown", body
+    v = settings(tmp_path / "w", {"base.py": "DEBUG = False\n",
+                                  "settings.py": "import base\nsetattr(base, name(), 1)\nfrom base import *\n"})["settings"]
+    assert v.complete is False and v.get("DEBUG").state == "unknown"

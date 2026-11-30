@@ -62,6 +62,7 @@ _COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef) + _COMPS
 _SCOPE_TYPES = frozenset(_SCOPES)
 _MAX_DEPTH = 4
+_ATTR_WRITE = re.compile(r"^[ \t]*(?:del[ \t]+)?[A-Za-z_][\w.]*\.\w+[ \t]*(?:[-+*|&]?=(?!=)|$)|setattr\s*\(", re.M)
 _MAX_LEN = 10000  # longest str/list/tuple/dict/set a value may be
 _MAX_NODES = 20000  # most elements (counting shared ones each time) a value may hold
 _MAX_TREE_DEPTH = 30
@@ -224,6 +225,9 @@ class _Mod:
         self.node_scope: Optional[dict] = None  # id(node) -> scope it runs in
 
     def guard(self, name: str, v: Value) -> Value:
+        written = self.ctx.dirty_mod.get(self.name) if self.ctx is not None else None
+        if written and (name in written or "*" in written):
+            return _unk(v)  # `module.NAME = ...` somewhere in the project
         if isinstance(v.value, _Ref):
             return v
         if self.dyn_fn or name in self.tainted or (
@@ -305,6 +309,8 @@ class _Ctx:
         self.error: Optional[BaseException] = None  # a failure is never cached as success
         self.inline_stmts = 0
         self.in_class: set = set()
+        self._dirty_mod: Optional[dict] = None
+        self._dirty_cls: Optional[dict] = None
         self.attr_assign: dict = {}  # (id(class), attr) -> payloads assigned to self.attr
         self.self_writes: list = []  # (id(class) or None, group) of unlinked `self.config...` writes
         self._all_done = False
@@ -582,6 +588,77 @@ class _Ctx:
                 self.class_info(mi.name, cn)
 
 
+    @property
+    def dirty_mod(self) -> dict:
+        self._scan_attr_writes()
+        return self._dirty_mod
+
+    @property
+    def dirty_cls(self) -> dict:
+        self._scan_attr_writes()
+        return self._dirty_cls
+
+    def _scan_attr_writes(self) -> None:
+        """Every `X.NAME = ...`, `del X.NAME` and `setattr(X, ...)` in the project whose X is a
+        project module or class: that name (or every name, for an unreadable setattr) is unknown
+        wherever it is read, whatever the order of the code."""
+        if self._dirty_mod is not None:
+            return
+        self._dirty_mod, self._dirty_cls = {}, {}
+        project = self.project
+        for m in app_modules(project):
+            if not _ATTR_WRITE.search(m.pf.text):
+                continue
+            probe = _Ev(self, _Mod(m, None), lambda n: None)
+            stack = [(m.pf.tree, None)]
+            while stack:
+                n, cls = stack.pop()
+                if isinstance(n, ast.ClassDef):
+                    cls = n
+                target = name = None
+                if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                    target, name = n.value, n.attr
+                elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "setattr" \
+                        and len(n.args) >= 2:
+                    target, name = n.args[0], _str_const(n.args[1]) or "*"
+                if target is not None:
+                    self._record_attr_write(m, probe, target, name, cls)
+                for c in ast.iter_child_nodes(n):
+                    stack.append((c, cls))
+
+    def _record_attr_write(self, m, probe, target, name: str, cls) -> None:
+        d = _dotted(target)
+        if not d:
+            return
+        first, _, rest = d.partition(".")
+        if first in ("self", "cls") and not rest:
+            if cls is not None:
+                self._dirty_cls.setdefault(id(cls), set()).add(name)
+            return
+        sym = self.project.resolve(m.name, d)
+        if sym is not None and sym.kind == "class":
+            self._dirty_cls.setdefault(id(sym.node), set()).add(name)
+            return
+        bound = self.project.binding(m.name, first)
+        if bound is not None:
+            mod = self.project.module_for_import(m.name, bound + ("." + rest if rest else ""))
+            if mod is not None:
+                self._dirty_mod.setdefault(mod.name, set()).add(name)
+
+    def class_written(self, module: str, node: ast.ClassDef, seen: Optional[set] = None) -> set:
+        """Names written onto the class or one of its project bases from outside its body."""
+        seen = seen if seen is not None else set()
+        if id(node) in seen:
+            return set()
+        seen.add(id(node))
+        out = set(self.dirty_cls.get(id(node), ()))
+        for b in node.bases:
+            d = _dotted(b)
+            sym = self.project.resolve(module, d) if d else None
+            if sym is not None and sym.kind == "class" and isinstance(sym.node, ast.ClassDef):
+                out |= self.class_written(sym.module, sym.node, seen)
+        return out
+
     def finish(self) -> None:
         """After every function has run: a `self.config[...]` write in a class that holds an app
         may be that app's."""
@@ -691,6 +768,22 @@ class _Ev:
 
     # -- dynamic namespace writes --
 
+    def _other_target(self, expr) -> bool:
+        """A project class, or a project module other than this one: `setattr` on it is recorded
+        project-wide (see `_scan_attr_writes`) and does not touch this module's own names."""
+        d = _dotted(expr)
+        if not d:
+            return False
+        sym = self.project.resolve(self.modname, d)
+        if sym is not None and sym.kind == "class":
+            return True
+        first, _, rest = d.partition(".")
+        bound = self.project.binding(self.modname, first)
+        if bound is None:
+            return False
+        m = self.project.module_for_import(self.modname, bound + ("." + rest if rest else ""))
+        return m is not None and m.name != self.modname
+
     def dyn(self, n: ast.AST, fn_level: bool = False) -> str:
         names = ("globals",) if fn_level else _NS_CALLS
         if isinstance(n, ast.Call):
@@ -698,7 +791,8 @@ class _Ev:
             if isinstance(f, ast.Name) and f.id in ("exec", "execfile"):
                 return "exec"
             if not fn_level and isinstance(f, ast.Name) and f.id == "setattr" and not (
-                    n.args and isinstance(n.args[0], ast.Name) and n.args[0].id in ("self", "cls")):
+                    n.args and (self._other_target(n.args[0]) or (
+                        isinstance(n.args[0], ast.Name) and n.args[0].id in ("self", "cls")))):
                 return "setattr"
             if isinstance(f, ast.Attribute) and f.attr in _MUT:
                 if _is_ns_call(f.value, names) or (isinstance(f.value, ast.Attribute) and f.value.attr == "__dict__"):
@@ -1206,12 +1300,15 @@ class _Walk(_Ev):
     def _look(self, name: str) -> Optional[Value]:
         v = self.vals.get(name)
         if v is not None:
-            return v
+            # a module-level name a function rebinds or mutates, or another module writes to, is
+            # not what the straight-line code last set
+            return self.mi.guard(name, v) if self.kind == "module" else v
         return self.outer(name) if self.outer is not None else None
 
     def mod_lookup(self, name: str) -> Value:
         if self.kind == "module":
-            return self.vals.get(name) or Value("unknown", None, self.file, 0, None, self.modname)
+            v = self.vals.get(name)
+            return self.mi.guard(name, v) if v is not None else Value("unknown", None, self.file, 0, None, self.modname)
         return self.ctx.mod_static(self.mi, name)
 
     def set(self, name: str, v: Value) -> None:
@@ -1630,7 +1727,15 @@ class _Walk(_Ev):
         info = self.ctx.class_info(cref.module, cref.node, outer)
         if not info.complete:
             app.complete = False
-        for k, v in info.attrs.items():
+        written = self.ctx.class_written(cref.module, cref.node)
+        attrs = dict(info.attrs)
+        if "*" in written:
+            app.complete = False
+            attrs = {k: _unk(v) for k, v in attrs.items()}
+        for k in written - {"*"}:
+            if k.isupper():
+                attrs[k] = _unk(attrs[k]) if k in attrs else Value("unknown", None, self.file, 0, None, cref.module)
+        for k, v in attrs.items():
             self._cfg_set(app, k, v)
 
     def _apply_module(self, app: _App, m) -> None:
@@ -1645,9 +1750,13 @@ class _Walk(_Ev):
         if tmi is None or not tmi.done:
             app.complete = False
             return
-        if tmi.incomplete:
+        if tmi.incomplete or "*" in self.ctx.dirty_mod.get(tmi.name, ()):
             app.complete = False
-        for k, v in tmi.exported().items():
+        names = dict(tmi.exported())
+        for k in self.ctx.dirty_mod.get(tmi.name, ()):
+            if k.isupper() and k not in names:
+                names[k] = Value("unknown", None, tmi.file, 0, None, tmi.name)
+        for k, v in names.items():
             if k.isupper():
                 self._cfg_set(app, k, v)
 
@@ -1988,7 +2097,7 @@ class _Walk(_Ev):
                 return
             for k, v in tmi.exported().items():
                 self.set(k, v)
-            if tmi.incomplete or self.cond:
+            if tmi.incomplete or self.cond or "*" in self.ctx.dirty_mod.get(tmi.name, ()):
                 self.incomplete = True  # a conditional star import may add or replace names
             return
         tmi = self.ctx.module(target.name) if target is not None else None
