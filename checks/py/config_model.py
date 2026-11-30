@@ -125,6 +125,36 @@ class Value:
     node: Optional[ast.AST] = field(default=None, compare=False, repr=False)
     module: str = ""
     optional: bool = False  # env only: the variable may be unset (`os.getenv("X")`), not required
+    # unknown only: a list, tuple or dict whose shape (positions or keys) is fully known and only some
+    # element values could not be read. `full` has every element in place; an unreadable one is
+    # UNREADABLE, an environment read is ENV_READ. `value` is unchanged (the readable elements only).
+    full: object = field(default=None, compare=False, repr=False)
+    partial: bool = False
+
+
+class _Placeholder:
+    """Stands for an element of a partly readable container. It is equal to nothing but itself and
+    refuses truthiness, so code that meets one must handle it explicitly."""
+    __slots__ = ("label",)
+
+    def __init__(self, label: str):
+        self.label = label
+
+    def __repr__(self) -> str:
+        return f"<{self.label}>"
+
+    def __bool__(self) -> bool:
+        raise TypeError(f"{self.label} placeholder has no truth value")
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+UNREADABLE = _Placeholder("unreadable element")
+ENV_READ = _Placeholder("environment read")
 
 
 @dataclass(frozen=True)
@@ -202,7 +232,8 @@ def truthy(v: Value) -> Optional[bool]:
 
 
 def _same(a: Value, b: Value) -> bool:
-    return a.state == b.state and a.optional == b.optional and _eq(a.value, b.value)
+    return (a.state == b.state and a.optional == b.optional and a.partial == b.partial
+            and _eq(a.value, b.value) and (not a.partial or _eq(a.full, b.full)))
 
 
 def _eq(x, y) -> bool:
@@ -210,6 +241,8 @@ def _eq(x, y) -> bool:
         return type(x) is type(y) and len(x) == len(y) and all(_eq(p, q) for p, q in zip(x, y))
     if isinstance(x, dict) and isinstance(y, dict):
         return x.keys() == y.keys() and all(_eq(x[k], y[k]) for k in x)
+    if isinstance(x, _Placeholder) or isinstance(y, _Placeholder):
+        return x is y
     try:
         return type(x) is type(y) and bool(x == y)
     except Exception:
@@ -1543,8 +1576,16 @@ class _Ev:
                     return app.vals.get(key) or self.unk(n)
         return self.unk(n)
 
+    def _slot(self, v: Value):
+        """What an element that is not const is, in the `full` form of its container."""
+        if v.state == "env":
+            return ENV_READ
+        if v.state == "unknown" and v.partial:
+            return v.full
+        return UNREADABLE
+
     def _seq(self, elts, node, ctor):
-        out, ok = [], True
+        out, full, ok, shape = [], [], True, True
         for e in elts:
             if isinstance(e, ast.Starred):
                 v = self.ev(e.value)
@@ -1552,26 +1593,33 @@ class _Ev:
                     if len(out) + len(v.value) > _MAX_LEN:
                         return self.unk(node)
                     out.extend(v.value)
+                    full.extend(v.value)
                 else:
-                    ok = False
+                    ok = shape = False
                 continue
             v = self.ev(e)
             if v.state == "const":
                 out.append(v.value)
+                full.append(v.value)
             else:
                 ok = False
-            if len(out) > _MAX_LEN:
+                full.append(self._slot(v))
+            if len(out) > _MAX_LEN or len(full) > _MAX_LEN:
                 return self.unk(node)
         if ctor is set:
             try:
                 out = set(out)
             except TypeError:
                 return self.unk(node, None)
+            shape = False
         else:
             out = ctor(out)
-        if _too_big(out):
+        if _too_big(out) or (not ok and shape and _too_big(full)):
             return self.unk(node)
-        return self.mk("const" if ok else "unknown", out, node)
+        v = self.mk("const" if ok else "unknown", out, node)
+        if not ok and shape:
+            v = replace(v, partial=True, full=ctor(full))
+        return v
 
     def _ev_List(self, n):
         return self._seq(n.elts, n, list)
@@ -1583,7 +1631,7 @@ class _Ev:
         return self._seq(n.elts, n, set)
 
     def _ev_Dict(self, n):
-        out, ok = {}, True
+        out, full, ok, shape = {}, {}, True, True
         for k, vn in zip(n.keys, n.values):
             if k is None:
                 v = self.ev(vn)
@@ -1591,20 +1639,30 @@ class _Ev:
                     if len(out) + len(v.value) > _MAX_LEN:
                         return self.unk(n)
                     out.update(v.value)
+                    full.update(v.value)
                 else:
-                    ok = False
+                    ok = shape = False
                 continue
             kv, vv = self.ev(k), self.ev(vn)
-            if kv.state == "const" and vv.state == "const":
-                try:
+            if kv.state != "const":
+                ok = shape = False
+                continue
+            try:
+                if vv.state == "const":
                     out[kv.value] = vv.value
-                except TypeError:
+                    full[kv.value] = vv.value
+                else:
                     ok = False
-            else:
-                ok = False
-        if _too_big(out):
+                    full[kv.value] = self._slot(vv)
+                    out.pop(kv.value, None)
+            except TypeError:
+                ok = shape = False
+        if _too_big(out) or (not ok and shape and _too_big(full)):
             return self.unk(n)
-        return self.mk("const" if ok else "unknown", out, n)
+        v = self.mk("const" if ok else "unknown", out, n)
+        if not ok and shape:
+            v = replace(v, partial=True, full=full)
+        return v
 
     def _ev_JoinedStr(self, n):
         parts = []

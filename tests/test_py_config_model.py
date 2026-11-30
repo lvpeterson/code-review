@@ -2660,3 +2660,103 @@ def test_a_factory_that_is_only_called_or_imported_keeps_its_default(tmp_path):
     a = flask(tmp_path, {"app.py": _R5_FACTORY + "application = create_app()\n",
                          "wsgi.py": "from app import create_app\nimport app as m\nmk = create_app\nx = mk()\ny = m.create_app()\n"})["app"]
     assert a.complete is True and a.values["SESSION_COOKIE_SECURE"].state == "const"
+
+
+# -- partly readable containers and list changes (Task 3 fix round 1) -----------------------------------------------
+
+
+def _dj(tmp_path, body):
+    return settings(tmp_path, {"settings.py": "import os\n" + body})["settings"]
+
+
+def test_partial_list_keeps_every_element_in_place(tmp_path):
+    v = _dj(tmp_path, 'L = ["a", get(), os.environ["H"], "b"]\n').get("L")
+    assert v.state == "unknown" and v.partial is True
+    assert v.full == ["a", cm.UNREADABLE, cm.ENV_READ, "b"]
+    assert v.value == ["a", "b"]  # unchanged: readable elements only
+
+
+def test_partial_dict_keeps_keys_and_nested_containers(tmp_path):
+    body = ('BASE_DIR = get_base()\nLOGGING = {"version": 1, "disable_existing_loggers": False, '
+            '"handlers": {"f": {"class": "x", "filename": os.path.join(BASE_DIR, "x.log")}}}\n')
+    v = _dj(tmp_path, body).get("LOGGING")
+    assert v.state == "unknown" and v.partial is True
+    assert v.full["version"] == 1 and v.full["disable_existing_loggers"] is False
+    assert v.full["handlers"]["f"]["class"] == "x" and v.full["handlers"]["f"]["filename"] is cm.UNREADABLE
+
+
+def test_placeholders_equal_nothing_real_and_refuse_truthiness():
+    for p in (cm.UNREADABLE, cm.ENV_READ):
+        for real in (None, "", 0, False, [], {}, "*", "unreadable"):
+            assert p != real and not (p == real)
+        with pytest.raises(TypeError):
+            bool(p)
+    assert cm.UNREADABLE != cm.ENV_READ and cm.UNREADABLE == cm.UNREADABLE
+    assert cm.UNREADABLE not in ["a", None, ""] and "*" not in [cm.UNREADABLE]
+
+
+@pytest.mark.parametrize("expr", [
+    '["a"] + extra()', '[*get(), "a"]', '{**get(), "a": 1}', '{get(): 1}', '{"a": 1, **get()}',
+    '("a", *get())', 'get()',
+])
+def test_shapes_that_are_not_known_are_not_partial(tmp_path, expr):
+    v = _dj(tmp_path, f"L = {expr}\n").get("L")
+    assert v.state == "unknown" and v.partial is False and v.full is None
+
+
+def test_const_container_is_not_partial(tmp_path):
+    v = _dj(tmp_path, 'L = ["a", "b"]\n').get("L")
+    assert v.state == "const" and v.partial is False and v.full is None
+
+
+@pytest.mark.parametrize("expr", [
+    "len(L)", "L[0]", "L[1]", "L[0:1]", "L[::2]", '"a" in L', '"*" in L', "bool(L)", "not L",
+    'L + ["z"]', 'L == ["a", "b"]', "str(L)", 'list(L)', 'tuple(L)', 'sorted(L)', '",".join(L)',
+    "L * 2", "L[-1]", "L.copy()", "L and 1", "L or 1", "[x for x in L]", "set(L)", "L if L else 2",
+])
+def test_operations_on_a_partial_container_never_yield_a_const(tmp_path, expr):
+    v = _dj(tmp_path, f'L = ["a", get()]\nX = {expr}\n').get("X")
+    assert v.state != "const", (expr, v)
+
+
+def test_partial_dict_operations_never_yield_a_const(tmp_path):
+    for expr in ('D["k"]', 'D.get("k")', '"k" in D', "len(D)", "bool(D)", "list(D.values())", "dict(D)", "{**D}"):
+        v = _dj(tmp_path, f'D = {{"a": 1, "k": get()}}\nX = {expr}\n').get("X")
+        assert v.state != "const", (expr, v)
+
+
+def test_partial_survives_a_plain_alias_and_dies_on_a_change(tmp_path):
+    v = _dj(tmp_path, 'L = ["a", get()]\nM = L\n').get("M")
+    assert v.partial is True and v.full == ["a", cm.UNREADABLE]
+    for stmt in ('L.append(get())', 'L += [get()]', 'L.pop()', 'L[0] = get()', 'del L[0]', 'L.sort()'):
+        w = _dj(tmp_path, f'L = ["a", get()]\n{stmt}\n').get("L")
+        assert w.state == "unknown" and w.partial is False and w.full is None, stmt
+
+
+def test_partial_in_a_branch_join(tmp_path):
+    same = "if c():\n    L = ['a', f()]\nelse:\n    L = ['a', g()]\n"
+    v = _dj(tmp_path, same).get("L")
+    assert v.state == "unknown" and v.partial is True and v.full == ["a", cm.UNREADABLE]
+    other = "if c():\n    L = ['a', f()]\nelse:\n    L = ['a']\n"
+    v = _dj(tmp_path, other).get("L")
+    assert v.state == "unknown" and v.partial is False
+    shape = "if c():\n    L = ['a', f()]\nelse:\n    L = [f(), 'a']\n"
+    assert _dj(tmp_path, shape).get("L").partial is False
+    cond = "L = ['a', f()]\nif c():\n    L = ['a', 'b']\n"
+    assert _dj(tmp_path, cond).get("L").partial is False
+
+
+def test_partial_tuple_and_nested_list(tmp_path):
+    v = _dj(tmp_path, 'T = ("a", [1, get()], {"k": get()})\n').get("T")
+    assert v.partial is True and v.full == ("a", [1, cm.UNREADABLE], {"k": cm.UNREADABLE})
+
+
+def test_a_partial_value_assigned_to_an_unreadable_name_reads_nothing_extra(tmp_path):
+    v = _dj(tmp_path, 'from elsewhere import Q\nL = [Q, "a"]\n').get("L")
+    assert v.partial is True and v.full == [cm.UNREADABLE, "a"]
+
+
+def test_partial_value_exported_through_a_star_import(tmp_path):
+    files = {"base.py": 'import os\nL = ["a", get()]\n', "settings.py": "from base import *\n"}
+    v = settings(tmp_path, files)["settings"].get("L")
+    assert v.partial is True and v.full == ["a", cm.UNREADABLE]
