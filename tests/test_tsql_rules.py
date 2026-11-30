@@ -7,7 +7,7 @@ import pytest
 
 from checks.sqlcode import engine, tsql_rules
 from core.owasp_web import RULES as OWASP
-from tsql_cases import CASES, SPEC, hits, ids, one, proc
+from tsql_cases import CASES, CATEGORIES, SPEC, hits, ids, one, proc
 
 
 def test_spec_matches_rules():
@@ -15,7 +15,7 @@ def test_spec_matches_rules():
     for r in tsql_rules.RULES:
         sev, conf, owasp = SPEC[r.id]
         assert (r.severity, r.confidence, OWASP[r.id]) == (sev, conf, owasp), r.id
-        assert r.category == "SQL Injection"
+        assert r.category == CATEGORIES[r.id.split("-")[1]], r.id
         assert r.post_check in engine.POST_CHECKS and r.post_check.startswith("tsql_")
 
 

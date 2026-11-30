@@ -12,6 +12,11 @@ variable names are lower case with their `@`.
     index(view).exec_parens(pos)                    the span of an EXEC( ... ) argument
     index(view).is_executed(var, lo, hi), is_passed(var, lo, hi)
     index(view).declared_kind(var, lo, hi)
+    index(view).string_context(pos, lo, hi)         "code", "executed", "maybe" or "inert": what
+                                                    happens to the string literal that holds
+                                                    `pos` (see its docstring); string_route(pos)
+                                                    answers without the unit when it can
+    index(view).in_string(pos), string_span(pos), token_at(pos), arg_at(call, pos), range_vars
 
 Missing a real injection is the worst outcome, so anything that cannot be parsed is
 `tainted` with `conclusive=False`. Only a literal, the variable itself and exactly one
@@ -25,7 +30,7 @@ import dataclasses
 from typing import Callable, Literal
 
 from checks.sqlcode.engine import FileView, view_statement_spans
-from checks.sqlcode.tsql_dialect import tsql_block_bounds, tsql_tokens
+from checks.sqlcode.tsql_dialect import _BLOCK, _STATEMENT_KEYWORDS, tsql_block_bounds, tsql_tokens
 
 # Procedures a variable can be passed to without it being used as SQL, a path or a command.
 INERT_PROCS = frozenset({"sp_configure", "sp_addextendedproperty", "sp_addmessage",
@@ -55,6 +60,22 @@ RUNNERS = {
     "sp_update_jobstep": (("@command",), (4, 5)),
 }
 _MODULE_WORDS = frozenset(("PROC", "PROCEDURE", "FUNCTION"))
+# string_context: flags per string, the words that start a list or a condition, and the
+# wrappers and keywords that leave a parenthesis a plain grouping of the same text
+_OPAQUE = 1
+_UNPLACED = 2
+_MSG_HEADS = frozenset(("PRINT", "RAISERROR", "THROW"))
+_FILTER_HEADS = frozenset(("IF", "WHILE"))
+_LIST_WORDS = frozenset(("SELECT", "VALUES", "SET", "THEN", "ELSE", "OUTPUT"))
+_FILTER_WORDS = frozenset(("FROM", "WHERE", "ON", "HAVING", "WHEN", "JOIN"))
+_WRAP_FUNCS = frozenset(("CAST", "TRY_CAST", "CONVERT", "TRY_CONVERT", "ISNULL", "COALESCE",
+                         "CONCAT", "CONCAT_WS", "EXEC", "EXECUTE"))
+_GROUP_PREV = frozenset(("AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "IN", "LIKE", "IS", "ALL", "ANY",
+                         "SOME", "EXISTS", "WHERE", "ON", "HAVING", "SELECT", "VALUES", "SET", "FROM",
+                         "JOIN", "BETWEEN", "UNION", "CASE", "RETURN", "IF", "WHILE", "PRINT",
+                         "RAISERROR", "THROW", "OUTPUT"))
+# a statement that starts with anything else is a call the index may not have recorded
+_KNOWN_HEADS = (_STATEMENT_KEYWORDS | _BLOCK | {"WITH"}) - {"EXEC", "EXECUTE"}
 _MAX_CONCAT_DEPTH = 10      # nested CONCAT( CONCAT( ...
 _MAX_WRAP_DEPTH = 8         # nested CAST( ISNULL( ... ) ) wrappers looked into for a concatenation
 
@@ -77,6 +98,10 @@ class Chain:
     # TRY_CONVERT of a single variable declared (everywhere in its unit) as a whole number,
     # BIT, DECIMAL, NUMERIC, FLOAT, REAL, MONEY, SMALLMONEY or UNIQUEIDENTIFIER
     numeric_only: bool = False
+    # the text of the literals as it is at run time: literal operands that follow each other
+    # are joined with nothing (`'DR' + 'OP '` is `DROP `), and every operand that is not a
+    # literal is one space. `literals` joins every literal with a space instead.
+    joined: str = ""
 
 
 @dataclass(frozen=True)
@@ -99,6 +124,7 @@ class Call:
     pos: int          # the EXEC keyword, or the name when there is none
     args_start: int   # just after the name
     end: int          # the end of the statement
+    dots: int = 0     # dots in the name: 3 or more is a linked-server call (srv.db.dbo.p)
 
 
 _KINDS: dict[str, Callable[[Assignment], bool]] = {}
@@ -160,6 +186,11 @@ class TsqlIndex:
         self._executed: dict[str, list[int]] = {}
         self._passed: dict[str, list[int]] = {}
         self._memo: dict[tuple, Chain] = {}
+        self._name_dots = 0
+        self._st: tuple | None = None          # string tables (see string_context)
+        self._flow: tuple | None = None        # variable-to-variable flow tables
+        self._flow_sets: dict[tuple[int, int], set[str]] = {}
+        self._arg_starts: dict[int, list[int]] = {}
         self._qn = [t[2] for t in toks if t[0] == "word" and t[1] == "QUOTENAME"]
         n = len(toks)
         ptr = 0
@@ -448,6 +479,7 @@ class TsqlIndex:
         """(last name part, token index after the name) for a name of up to four parts at
         token i (`[master]..[xp_cmdshell]`), or a variable."""
         toks = self.toks
+        self._name_dots = 0
         if i >= tb:
             return None, i
         t = toks[i]
@@ -458,14 +490,17 @@ class TsqlIndex:
         last = t
         j = i + 1
         parts = 1
+        dots = 0
         while parts < 4 and j < tb and toks[j][0] in ("word", "ident"):
             gap = self.fm[toks[j - 1][3]:toks[j][2]]
             if "." in gap and not gap.strip(" \t\r\n."):
                 last = toks[j]
                 j += 1
                 parts += 1
+                dots += gap.count(".")
             else:
                 break
+        self._name_dots = dots
         return last[1].lower().strip('[]"'), j
 
     def _exec(self, ta: int, tb: int, b: int) -> None:
@@ -504,7 +539,7 @@ class TsqlIndex:
     def _call(self, pos: int, name: str, j: int, tb: int, b: int) -> None:
         toks = self.toks
         fm = self.fm
-        self.calls.append(Call(name, pos, toks[j - 1][3], b))
+        self.calls.append(Call(name, pos, toks[j - 1][3], b, self._name_dots))
         self._call_pos.append(pos)
         args: list[Arg] = []
         passed = name not in INERT_PROCS and name != "sp_executesql"
@@ -914,6 +949,7 @@ class TsqlIndex:
         all_num = True
         texts: list[str] = []
         lits: list[str] = []
+        rt: list[str] = []
         safe: list[bool] = []
         conv_vars: list[str] = []
         all_conv = True
@@ -936,9 +972,14 @@ class TsqlIndex:
                 st = toks[b - 1]
                 if st[0] == "str":
                     lits.append(cm[st[2] + 1:st[3] - 1].replace("''", "'"))
+                    rt.append(lits[-1])
+                else:
+                    rt.append(" ")
             elif tag in ("cast_s", "quote"):
+                rt.append(" ")
                 any_str = True
             elif tag in ("var", "self"):
+                rt.append(" ")
                 if lo is None:
                     lo, hi = self._unit(start_off)
                 kind = self._kind_at(toks[a][1].lower(), lo, hi, start_off)
@@ -947,7 +988,10 @@ class TsqlIndex:
                 elif kind != "numeric":
                     all_num = False
             elif tag == "other":
+                rt.append(" ")
                 all_num = False
+            else:
+                rt.append(" ")
         if appended and self_var and not any_str:
             if lo is None:
                 lo, hi = self._unit(start_off)
@@ -989,7 +1033,7 @@ class TsqlIndex:
             numeric_only = all(self._all_numonly(v, lo, hi) for v in names)
             self._last_conv = (names, lo, hi)
         chain = Chain(start_off, max(end_off, start_off), tuple(texts), shape, tainted,
-                      not inconclusive, " ".join(lits), tuple(safe), numeric_only)
+                      not inconclusive, " ".join(lits), tuple(safe), numeric_only, "".join(rt))
         return chain, end_ti
 
     def _conv_var(self, a: int, b: int) -> str | None:
@@ -1204,6 +1248,297 @@ class TsqlIndex:
 
     def has_quotename(self, lo: int, hi: int) -> bool:
         return _has(self._qn, lo, hi)
+
+    def range_vars(self, start: int, end: int) -> list[str]:
+        """Every variable (lower case, once each) that has a token in [start, end)."""
+        toks = self.toks
+        i = bisect.bisect_left(self.starts, start)
+        out: list[str] = []
+        seen: set[str] = set()
+        while i < len(toks) and toks[i][2] < end:
+            if _is_var(toks[i]):
+                v = toks[i][1].lower()
+                if v not in seen:
+                    seen.add(v)
+                    out.append(v)
+            i += 1
+        return out
+
+    def token_at(self, pos: int) -> tuple[str, str, int, int] | None:
+        """The token (kind, UPPER text, start, end) that covers `pos`, or None."""
+        i = bisect.bisect_right(self.starts, pos) - 1
+        if i >= 0 and self.toks[i][3] > pos:
+            return self.toks[i]
+        return None
+
+    # -- string contexts ----------------------------------------------------------------
+    def in_string(self, pos: int) -> bool:
+        """`pos` is inside a string literal (after its opening quote, up to and including
+        its closing quote, or to the end of the text for a string that never closes)."""
+        starts, ends = self._strings()[:2]
+        k = bisect.bisect_right(starts, pos) - 1
+        return k >= 0 and starts[k] < pos < ends[k]
+
+    def string_context(self, pos: int, lo: int, hi: int) -> Literal["code", "executed", "maybe", "inert"]:
+        """What happens to the string literal that holds offset `pos`; `lo`, `hi` are the
+        range of the unit (`common.unit_span`), which bounds the variables that count.
+
+        code      `pos` is not inside a string.
+        executed  the string is part of SQL text that is run: the argument of EXEC( ), the
+                  statement argument of a runner, or an assignment to a variable that the
+                  unit executes. A positional job-step command is also `executed` (the
+                  caller keeps it as REVIEW).
+        maybe     the string may be run, or the index cannot place it: an argument of a
+                  procedure that is not in INERT_PROCS (or of a linked-server call), a
+                  variable passed to one, a string inside a function, subquery, CASE or
+                  wrapper that is not CAST / CONVERT / ISNULL / COALESCE / CONCAT in run
+                  text, a string in a SELECT list or VALUES row when the unit runs a
+                  variable (a cursor can feed it), a variable that flows into another one
+                  that is run, anything cut short (an unclosed parenthesis, CASE or
+                  string), a statement starting with a name that is not a keyword.
+        inert     anywhere else: PRINT, RAISERROR and THROW messages, conditions, a
+                  value that is never run, the parameter values and declarations of
+                  sp_executesql, the arguments of INERT_PROCS.
+        Every answer is two or three bisects; the tables are built once per file."""
+        route = self.string_route(pos)
+        if route != "unit":
+            return route
+        a = self.assignment_at(pos)
+        if a is not None:
+            var = a.var
+            if self.is_executed(var, lo, hi):
+                return "maybe" if self._opaque_at(pos) else "executed"
+            if self.is_passed(var, lo, hi) or var in self._flow_set(lo, hi):
+                return "maybe"
+            return "inert"
+        return "maybe" if self._has_events(lo, hi) else "inert"
+
+    def string_route(self, pos: int) -> str:
+        """string_context for what does not depend on the unit: code, executed, maybe or
+        inert, or "unit" when the answer needs the variables of the unit (a value assigned
+        to a variable, or a value in a SELECT list or VALUES row). A caller that has to
+        look the unit up can ask this first and skip the lookup."""
+        starts, ends, flags, ctxs = self._strings()
+        k = bisect.bisect_right(starts, pos) - 1
+        if k < 0 or not (starts[k] < pos < ends[k]):
+            return "code"
+        fl = flags[k]
+        if fl & _UNPLACED:
+            return "maybe"
+        opaque = bool(fl & _OPAQUE)
+        span = self.exec_parens(pos)
+        if span is not None and span[0] <= pos <= span[1]:
+            return "maybe" if opaque else "executed"
+        call = self.call_at(pos)
+        if call is not None and pos >= call.args_start:
+            return self._call_context(call, pos, opaque)
+        if self.assignment_at(pos) is not None:
+            return "unit"
+        c = ctxs[k]
+        if c == 0:
+            return "inert"
+        return "unit" if c == 1 else "maybe"
+
+    def _opaque_at(self, pos: int) -> bool:
+        starts, _ends, flags, _ctxs = self._strings()
+        return bool(flags[bisect.bisect_right(starts, pos) - 1] & _OPAQUE)
+
+    def string_span(self, pos: int) -> tuple[int, int] | None:
+        """(start, end) of the string literal that holds `pos` (the quote that opens it to
+        just after the one that closes it), or None."""
+        starts, ends = self._strings()[:2]
+        k = bisect.bisect_right(starts, pos) - 1
+        if k >= 0 and starts[k] < pos < ends[k]:
+            return starts[k], ends[k]
+        return None
+
+    def arg_at(self, call: Call, pos: int) -> Arg | None:
+        """The argument of `call` whose text holds `pos`, or None."""
+        args = self._call_args.get(call.pos, [])
+        starts = self._arg_starts.get(call.pos)
+        if starts is None:
+            starts = self._arg_starts[call.pos] = [a.start for a in args]
+        i = bisect.bisect_right(starts, pos) - 1
+        if i >= 0 and pos < args[i].end:
+            return args[i]
+        return None
+
+    def _call_context(self, call: Call, pos: int, opaque: bool) -> str:
+        name = call.name
+        if name not in RUNNERS:
+            if call.dots >= 3:
+                return "maybe"                  # a linked server runs whatever it is given
+            return "inert" if name in INERT_PROCS else "maybe"
+        arg = self.arg_at(call, pos)
+        if arg is None:
+            return "maybe"
+        if any(x is arg for x in self._call_exec.get(call.pos, ())):
+            return "maybe" if opaque else "executed"
+        if name in ("sp_executesql", "sp_prepare", "sp_prepexec"):
+            return "inert"                       # a parameter declaration or value
+        if name in ("sp_add_jobstep", "sp_update_jobstep") and arg.name is not None:
+            return "inert"                       # @job_name, @step_name, @subsystem, ...
+        return "maybe"
+
+    def _strings(self) -> tuple:
+        """(starts, ends, flags, contexts) of the string tokens, in order. flags: _OPAQUE
+        (inside a function, subquery or CASE that is not a transparent wrapper) and
+        _UNPLACED (cut short, or outside every statement). contexts: 0 inert (a message, a
+        condition), 1 a value in a list (SELECT list, VALUES, SET) that may flow on, 2 the
+        statement starts with something that is not a keyword."""
+        st = self._st
+        if st is not None:
+            return st
+        toks = self.toks
+        fm = self.fm
+        s_starts: list[int] = []
+        s_ends: list[int] = []
+        unclosed: set[int] = set()
+        ordinal: dict[int, int] = {}
+        for i, t in enumerate(toks):
+            if t[0] == "str":
+                if not (t[3] - t[2] >= 2 and fm[t[3] - 1] == "'"):
+                    unclosed.add(len(s_starts))
+                ordinal[i] = len(s_starts)
+                s_starts.append(t[2])
+                s_ends.append(t[3])
+        flags = [_UNPLACED] * len(s_starts)       # a string outside every statement stays so
+        ctxs = [2] * len(s_starts)
+        n = len(toks)
+        ptr = 0
+        starts = self.starts
+        for a, b in view_statement_spans(self.view):
+            while ptr < n and starts[ptr] < a:
+                ptr += 1
+            ta = ptr
+            while ptr < n and starts[ptr] < b:
+                ptr += 1
+            if ptr > ta:
+                self._sweep(ta, ptr, ordinal, flags, ctxs, unclosed)
+        self._st = (s_starts, s_ends, flags, ctxs)
+        return self._st
+
+    def _sweep(self, ta: int, tb: int, ordinal: dict, flags: list, ctxs: list, unclosed: set) -> None:
+        """One statement: the clause (list or condition) and the transparent or opaque
+        parentheses around each string, and which strings follow a parenthesis or CASE that
+        the statement never closes."""
+        toks = self.toks
+        head = toks[ta]
+        hu = head[1] if head[0] == "word" else ""
+        msg = hu in _MSG_HEADS
+        unknown = hu not in _KNOWN_HEADS
+        cl = "filter" if hu in _FILTER_HEADS else "list"
+        stack: list[tuple[str, bool, int]] = []
+        case_stack: list[int] = []
+        opaque = 0
+        seen = 0
+        first = -1
+        for j in range(ta, tb):
+            kind, up = toks[j][0], toks[j][1]
+            if kind == "str":
+                k = ordinal[j]
+                if first < 0:
+                    first = k
+                seen += 1
+                flags[k] = (_OPAQUE if (opaque or case_stack) else 0) | (_UNPLACED if k in unclosed else 0)
+                ctxs[k] = 2 if unknown else (0 if (msg or cl == "filter") else 1)
+            elif kind == "punct":
+                if up == "(":
+                    tr = self._transparent(j, ta, tb)
+                    stack.append((cl, tr, seen))
+                    if not tr:
+                        opaque += 1
+                elif up == ")" and stack:
+                    cl, tr, _seen = stack.pop()
+                    if not tr:
+                        opaque -= 1
+            elif kind == "word":
+                if up == "CASE":
+                    case_stack.append(seen)
+                elif up == "END" and case_stack:
+                    case_stack.pop()
+                elif not msg:
+                    if up in _LIST_WORDS:
+                        cl = "list"
+                    elif up in _FILTER_WORDS:
+                        cl = "filter"
+        if first >= 0:
+            cut = seen
+            if stack:
+                cut = min(cut, stack[0][2])
+            if case_stack:
+                cut = min(cut, case_stack[0])
+            for k in range(first + cut, first + seen):
+                flags[k] |= _UNPLACED
+
+    def _transparent(self, j: int, ta: int, tb: int) -> bool:
+        """The parenthesis at token j only groups (or wraps with CAST, CONVERT, ISNULL,
+        COALESCE, CONCAT, EXEC): a string inside is part of the same text. A function call,
+        a subquery or anything unknown is not."""
+        toks = self.toks
+        if j + 1 < tb and toks[j + 1][0] == "word" and toks[j + 1][1] == "SELECT":
+            return False
+        if j <= ta:
+            return True
+        prev = toks[j - 1]
+        if self.fm[prev[3]:toks[j][2]].strip():
+            return True                          # an operator before it: (a + (b + c))
+        if prev[0] == "word":
+            return prev[1] in _WRAP_FUNCS or prev[1] in _GROUP_PREV
+        return prev[0] == "punct"
+
+    # -- variables that flow into run variables -------------------------------------------
+    def _flow_tables(self) -> tuple:
+        ft = self._flow
+        if ft is None:
+            ev = [(p, v) for d in (self._executed, self._passed) for v, ps in d.items() for p in ps]
+            ev.sort()
+            by_var: dict[str, tuple[list[int], list[int]]] = {}
+            for i, a in enumerate(self.assignments):
+                ps, xs = by_var.setdefault(a.var, ([], []))
+                ps.append(a.pos)
+                xs.append(i)
+            ft = self._flow = ([p for p, _v in ev], [v for _p, v in ev], by_var, {})
+        return ft
+
+    def _has_events(self, lo: int, hi: int) -> bool:
+        """The unit runs or passes some variable."""
+        return _has(self._flow_tables()[0], lo, hi)
+
+    def _rhs_vars(self, i: int, memo: dict) -> list[str]:
+        got = memo.get(i)
+        if got is None:
+            c = self.assignments[i].chain
+            toks = self.toks
+            j = bisect.bisect_left(self.starts, c.start)
+            got = memo[i] = []
+            while j < len(toks) and toks[j][2] < c.end:
+                if _is_var(toks[j]):
+                    got.append(toks[j][1].lower())
+                j += 1
+        return got
+
+    def _flow_set(self, lo: int, hi: int) -> set[str]:
+        """The variables that are run or passed in [lo, hi), and every variable that is
+        used on the right side of an assignment to one of them, again and again. Built
+        once per unit from the sorted run and pass positions and the assignments."""
+        key = (lo, hi)
+        got = self._flow_sets.get(key)
+        if got is None:
+            ev_pos, ev_var, by_var, memo = self._flow_tables()
+            got = {ev_var[i] for i in range(bisect.bisect_left(ev_pos, lo), bisect.bisect_left(ev_pos, hi))}
+            todo = list(got)
+            while todo:
+                ent = by_var.get(todo.pop())
+                if ent:
+                    ps, xs = ent
+                    for x in range(bisect.bisect_left(ps, lo), bisect.bisect_left(ps, hi)):
+                        for u in self._rhs_vars(xs[x], memo):
+                            if u not in got:
+                                got.add(u)
+                                todo.append(u)
+            self._flow_sets[key] = got
+        return got
 
 
 def _has(lst: list[int] | None, lo: int, hi: int) -> bool:

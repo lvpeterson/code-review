@@ -40,7 +40,16 @@ SPEC: dict[str, tuple[str, str, tuple]] = {
     "TSQL-INJ-003": ("HIGH", "CONFIRM", ("A05", "A03", "API8", "api_surface")),
     "TSQL-INJ-004": ("MEDIUM", "REVIEW", ("A05", "A03", "API8", "api_surface")),
     "TSQL-INJ-005": ("HIGH", "REVIEW", ("A05", "A03", "API8", "api_surface")),
+    "TSQL-CMD-001": ("HIGH", "CONFIRM", ("A05", "A03", "API8", "api_surface")),
+    "TSQL-CMD-002": ("HIGH", "REVIEW", ("A05", "A03", None, "api_surface")),
+    "TSQL-PRIV-001": ("HIGH", "CONFIRM", ("A05", "A03", None, "api_surface")),
+    "TSQL-PRIV-002": ("HIGH", "CONFIRM", ("A05", "A03", None, "api_surface")),
+    "TSQL-INT-004": ("HIGH", "CONFIRM", ("A08", "A08", None, "api_surface")),
 }
+
+# the category of each rule family (the part of the id between the dialect and the number)
+CATEGORIES = {"INJ": "SQL Injection", "CMD": "Command Execution", "PRIV": "Privilege Escalation",
+              "INT": "Code Integrity"}
 
 CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INJ-001", proc("  EXEC('SELECT * FROM t WHERE n = ''' + @p + '''');\n"), True),
@@ -99,6 +108,27 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INJ-005", proc("  SET @p = N'SELECT * FROM dbo.' + @p;\n"), True),
     ("TSQL-INJ-005", proc("  SET @p = N'SELECT * FROM ' + QUOTENAME(@p);\n"), False),
     ("TSQL-INJ-005", proc("  PRINT 'QUOTENAME';\n  SET @p = N'SELECT * FROM [' + @p + N']';\n"), True),
+    # -- Task 5: command execution, dynamic privileges and dynamic code -----------------
+    ("TSQL-CMD-001", proc("  EXEC [master]..[xp_cmdshell] @p;\n"), True),
+    ("TSQL-CMD-001", "xp_cmdshell 'dir'\nGO\n", True),
+    ("TSQL-CMD-001", proc("  DECLARE @c NVARCHAR(200) = N'xp_cmdshell ''dir''';\n  EXEC(@c);\n"), True),
+    ("TSQL-CMD-001", "EXEC sp_configure 'xp_cmdshell', 0;\nGO\n", False),
+    ("TSQL-CMD-001", proc("  PRINT 'xp_cmdshell is disabled';\n"), False),
+    ("TSQL-CMD-001", "DENY EXECUTE ON xp_cmdshell TO app;\nGO\n", False),
+    ("TSQL-CMD-002", proc("  EXEC sp_OACreate 'WScript.Shell', @o OUT;\n"), True),
+    ("TSQL-CMD-002", "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j',\n  @subsystem = N'PowerShell',\n  @command = N'x';\nGO\n", True),
+    ("TSQL-CMD-002", "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @subsystem = N'TSQL', @command = N'SELECT 1';\nGO\n", False),
+    ("TSQL-PRIV-001", proc("  EXEC('GRANT CONTROL TO ' + @p);\n"), True),
+    ("TSQL-PRIV-001", proc("  DECLARE @s NVARCHAR(200);\n  SET @s = N'ALTER ROLE db_owner ADD MEMBER ' + @p;\n  EXEC sp_executesql @s;\n"), True),
+    ("TSQL-PRIV-001", proc("  PRINT 'GRANT failed';\n"), False),
+    ("TSQL-PRIV-001", "GRANT SELECT ON t TO app;\nGO\n", False),
+    ("TSQL-PRIV-002", proc("  EXEC('DROP TABLE ' + @p);\n"), True),
+    ("TSQL-PRIV-002", "EXEC sp_MSforeachtable 'TRUNCATE TABLE ?';\nGO\n", True),
+    ("TSQL-PRIV-002", proc("  DROP TABLE #t;\n  RAISERROR('DROP TABLE failed', 16, 1);\n"), False),
+    ("TSQL-INT-004", proc("  EXEC('CREATE PROCEDURE ' + @p + ' AS SELECT 1');\n"), True),
+    ("TSQL-INT-004", proc("  DECLARE @s NVARCHAR(MAX) = N'CREATE OR ALTER FUNCTION ' + @p;\n  EXEC sp_executesql @s;\n"), True),
+    ("TSQL-INT-004", proc("  EXEC('CREATE PROCEDURE fixed AS SELECT 1');\n"), False),
+    ("TSQL-INT-004", proc("  EXEC('CREATE TABLE ' + @p);\n"), False),
 ]
 
 
@@ -125,3 +155,31 @@ def scan_only(rid):
 
 def first_positive(rid):
     return next(t for r, t, f in CASES if r == rid and f)
+
+
+def view_of(text):
+    """The engine's FileView of `text` (built as scan_file builds it)."""
+    lines = text.splitlines()
+    cm, cm_open = TSQL.mask(lines, False)
+    fm, fm_open = TSQL.mask(lines, True)
+    offsets, off = [], 0
+    for ln in cm:
+        offsets.append(off)
+        off += len(ln) + 1
+    return engine.FileView(fully_masked=fm, comment_masked=cm, joined_fm="\n".join(fm),
+                           joined_cm="\n".join(cm), offsets=offsets, dialect=TSQL,
+                           degraded=bool(cm_open or fm_open))
+
+
+def context_of(text, needle, nth=0):
+    """string_context at the `nth` occurrence of `needle` in the comments-masked text,
+    with the unit range of its line (as the rules ask for it)."""
+    from checks.sqlcode.common import unit_span
+    from checks.sqlcode.tsql_index import index
+    view = view_of(text)
+    pos = -1
+    for _ in range(nth + 1):
+        pos = view.joined_cm.index(needle, pos + 1)
+    line = max(0, view.joined_cm.count("\n", 0, pos))
+    lo, hi = unit_span(view, line)
+    return index(view).string_context(pos, lo, hi)
