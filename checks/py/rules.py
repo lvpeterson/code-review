@@ -1,0 +1,37 @@
+"""Registry and entry points of the Python configuration and API rules.
+
+A task that adds a rule appends it to the tuple of its kind:
+  CODE_RULES       (project) -> list[Finding]               run once, by the owner framework
+  FRAMEWORK_RULES  (project, routes, framework) -> list     run by each web framework analyzer
+  LAMBDA_RULES     (project, entry_points) -> list          run by the Lambda analyzer
+
+A Lambda rule sets `api_surface` itself (True when a handler that reaches the code has an API
+trigger by `lambda_analyzer._is_api_trigger`, else False); `stamp_api_surface` keeps it.
+"""
+from __future__ import annotations
+
+from checks.py import rulebase
+from checks.py.project import PyProject
+
+CODE_RULES: tuple = ()
+FRAMEWORK_RULES: tuple = ()
+LAMBDA_RULES: tuple = ()
+
+
+def code_findings(project: PyProject) -> list:
+    """Code-rule findings, computed once per project. The objects are shared: copy before changing."""
+    hit = project.__dict__.get("_code_findings")
+    if hit is None:
+        hit = rulebase.run(project, CODE_RULES)
+        for f in hit:
+            f._code_rule = True  # type: ignore[attr-defined]  # lets merge attribute and dedupe them
+        project.__dict__["_code_findings"] = hit
+    return list(hit)
+
+
+def framework_findings(project: PyProject, routes: list, framework: str) -> list:
+    return rulebase.run(project, FRAMEWORK_RULES, routes, framework)
+
+
+def lambda_rule_findings(project: PyProject, entry_points: list) -> list:
+    return rulebase.run(project, LAMBDA_RULES, entry_points)

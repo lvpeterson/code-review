@@ -25,12 +25,15 @@ def _is_api_trigger(ep: EntryPoint) -> bool:
 
 def stamp_api_surface(findings: list, entry_points: list) -> None:
     """True inside an API Gateway / function-URL handler's line range, False inside any other
-    handler, None (untouched) outside every handler."""
+    handler, None (untouched) outside every handler. A finding that already has an `api_surface`
+    (a Lambda rule sets its own) keeps it."""
     ranges: dict = {}
     for ep in entry_points:
         ranges.setdefault(str(ep.file).replace("\\", "/"), []).append(
             (ep.source_start_line or ep.line, ep.source_end_line or ep.line, _is_api_trigger(ep)))
     for i, f in enumerate(findings):
+        if f.api_surface is not None:
+            continue
         rows = ranges.get(str(f.file).replace("\\", "/"))
         if not rows:
             continue
@@ -52,8 +55,11 @@ class LambdaAnalyzer(BaseFrameworkAnalyzer):
     def analyze(self) -> ScanResult:
         findings, entry_points = aws_lambda.scan_project(self.target_path)
         notes = ["Lambda handlers are listed under Entry Points."] if entry_points else []
+        from checks.py.project import get_project
+        from checks.py.rules import lambda_rule_findings
+        rule_findings = lambda_rule_findings(get_project(self.target_path), entry_points)
         pl_findings, pl_notes = project_level(self.target_path, self.framework, self.peer_frameworks)
-        merged = dedupe(findings + pl_findings)
+        merged = dedupe(findings + rule_findings + pl_findings)
         stamp_api_surface(merged, entry_points)
         result = ScanResult(
             language=self.language,

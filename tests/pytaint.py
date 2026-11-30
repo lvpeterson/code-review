@@ -18,6 +18,6 @@ def run(tmp_path, files: dict, framework: str) -> list:
     clear_project_cache()
     make_tree(tmp_path, files)
     analyzer = _ANALYZERS[framework](tmp_path)
-    analyzer.peer_frameworks = [framework]
+    analyzer.peer_frameworks = [analyzer.framework]  # "lambda" runs as aws_lambda
     results = _py.postprocess([analyzer.analyze()])
     return [f for r in results for f in r.findings]

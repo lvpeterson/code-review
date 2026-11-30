@@ -28,6 +28,7 @@ from core.bodyscan import extract_request_field_names
 from core.fsutil import iter_files, read_text_safe
 from core.models import Finding, Route, ScanResult
 from checks.py.owner import append_project_level
+from checks.py.rules import framework_findings
 from checks.py.rules_taint import route_findings
 from core.registry import register
 from languages.python import _django_auth as dj
@@ -638,6 +639,7 @@ class DjangoAnalyzer(BaseFrameworkAnalyzer):
         findings += pyauth.never_denies_findings(guards, project)
         findings += _detect_debug_mode(self.target_path)
         findings += route_findings(project, routes, self.framework)
+        findings += framework_findings(project, routes, self.framework)
         # TODO: Django-specific checks -- e.g. missing @csrf_protect on
         # state-changing views, raw SQL via .raw()/extra() with unsanitized
         # input.

@@ -12,6 +12,12 @@ keeps one finding per (check_id, file, line) for the taint rule ids:
   (deduplicated, capped at 10 + "and N more"), and the route is re-picked.
 
 `collapse` does the same inside one finding list (used by the owner path).
+
+After that, `postprocess` runs the rule steps (see `_RULE_STEPS`): exact duplicates of code-rule
+findings collapse, route-less code findings inside a handler get that handler's route and API
+surface, a web finding yields to the Lambda id for the same line (`LMB_CONFIG`), and one note
+lists the rules that failed. They only touch findings marked `_code_rule` or the ids in
+`LMB_CONFIG`, none of which is a taint id, so the taint merge above is never undone by them.
 """
 from __future__ import annotations
 
@@ -20,6 +26,7 @@ from pathlib import Path
 
 from checks.py import taint_tables as T
 from checks.py import project as _project
+from checks.py import rulebase
 from checks.py.owner import OWNER_ORDER, owner_framework
 from checks.py.rules_taint import caller_text, dedupe_routes, pick_route, suppress_consume, with_callers
 
@@ -27,6 +34,11 @@ _TAINT_IDS = frozenset(T.all_rule_ids()) - {T.XSS_ENV_RULE}  # PY-XSS-002 comes 
 
 
 _LMB_WEB = T.lambda_web_rules()  # LMB-001 -> {"CMD-001"}, ...
+
+# Lambda id -> web ids it replaces on the same file and line. A task adds a pair when it first
+# emits the web id (the tests/owasp_inventory.py counts quoted ids as emitted). None of these is
+# a taint id: taint duplicates are handled by `_drop_lambda_duplicates`.
+LMB_CONFIG: dict = {"LMB-008": {"PY-CRY-006"}}
 
 
 def _drop_lambda_duplicates(py: list) -> None:
@@ -141,6 +153,7 @@ def postprocess(results: list) -> list:
         note = "Python result merge failed; findings may be duplicated across frameworks"
         if note not in target.notes:
             target.notes.append(note)
+    _rule_steps(py)
     return results
 
 
@@ -165,3 +178,120 @@ def _owner_notes(py: list) -> None:
                 continue
             target.notes[:] = [n for n in target.notes if not any(m in n for m in marks)]
             target.notes.append(note)
+
+
+# -- rule steps ---------------------------------------------------------------------------------
+
+
+def _posix(f) -> str:
+    return str(f.file).replace("\\", "/")
+
+
+def _is_code_finding(f) -> bool:
+    return bool(getattr(f, "_code_rule", False)) and f.check_id not in _TAINT_IDS
+
+
+def _collapse_code_duplicates(py: list) -> None:
+    """One code-rule finding per (check_id, file, line); the result earliest in OWNER_ORDER keeps it."""
+    seen: set = set()
+    for r in sorted(py, key=lambda r: _order(r.framework)):  # stable: ties keep scan order
+        keep = []
+        for f in r.findings:
+            if _is_code_finding(f):
+                k = (f.check_id, _posix(f), f.line)
+                if k in seen:
+                    continue
+                seen.add(k)
+            keep.append(f)
+        r.findings = keep
+
+
+def _attribute_code_findings(py: list) -> None:
+    """A route-less code finding inside a handler's source range gets that handler's route
+    (`pick_route` when several routes share the handler) and its API surface; inside a Lambda
+    handler it gets the surface `stamp_api_surface` gives. Findings are copied first: the
+    code-rule findings are cached on the project and shared. A finding that already carries an
+    `api_surface` (config findings, Lambda rules) keeps it."""
+    from languages.python.lambda_analyzer import stamp_api_surface
+    ranges: dict = {}
+    entry_points: list = []
+    for r in py:
+        entry_points.extend(r.entry_points)
+        for route in r.routes:
+            lo, hi = route.source_start_line, route.source_end_line
+            if lo is None or hi is None:
+                continue
+            ranges.setdefault(str(route.source_file or route.file).replace("\\", "/"), []).append((lo, hi, route))
+    for r in py:
+        out = list(r.findings)
+        lambda_idx: list = []
+        for i, f in enumerate(out):
+            if not _is_code_finding(f) or f.route is not None or f.api_surface is not None:
+                continue
+            hit = [rt for lo, hi, rt in ranges.get(_posix(f), ()) if lo <= f.line <= hi]
+            if not hit:
+                lambda_idx.append(i)
+                continue
+            route = pick_route(hit)
+            f = out[i] = copy.copy(f)
+            f.route = route
+            if "api_surface" in route.meta:
+                f.api_surface = route.meta.get("api_surface")
+        if lambda_idx and entry_points:
+            sub = [out[i] for i in lambda_idx]
+            stamp_api_surface(sub, entry_points)
+            for i, f in zip(lambda_idx, sub):
+                out[i] = f
+        r.findings = out
+
+
+def _apply_lmb_precedence(py: list) -> None:
+    """A web finding is dropped when its Lambda id is reported at the same file and line.
+    Never by file alone."""
+    web_ids = {w for ws in LMB_CONFIG.values() for w in ws}
+    gone: set = set()
+    for r in py:
+        for f in r.findings:
+            for web in LMB_CONFIG.get(f.check_id, ()):
+                gone.add((web, _posix(f), f.line))
+    if not gone:
+        return
+    for r in py:
+        r.findings = [f for f in r.findings
+                      if not (f.check_id in web_ids and (f.check_id, _posix(f), f.line) in gone)]
+
+
+def _failure_note(py: list) -> None:
+    """The failed-rule note, once, on the owner's result. Every analyzer of a scan shares the
+    cached project of its root, so the failures of all rule kinds are read from there; any
+    older copy of the note is replaced."""
+    names: set = set()
+    for root in {Path(r._taint_root).resolve() for r in py if getattr(r, "_taint_root", None) is not None}:
+        proj = _project._CACHE.get(root)
+        if proj is not None:
+            names |= rulebase.failed_rules(proj)
+    for r in py:
+        r.notes[:] = [n for n in r.notes if not n.startswith(rulebase.FAILURE_NOTE)]
+    if not names:
+        return
+    owner = owner_framework([r.framework for r in py])
+    target = next((r for r in py if r.framework == owner), py[0])
+    target.notes.append(rulebase.failure_note_for(names))
+
+
+def _rule_steps(py: list) -> None:
+    """The rule steps, each guarded on its own: a failing step keeps the findings of the steps
+    before it (and of the taint merge) and adds one note."""
+    for step in (_collapse_code_duplicates, _attribute_code_findings, _apply_lmb_precedence, _failure_note):
+        snapshot = [list(r.findings) for r in py]
+        try:
+            step(py)
+        except Exception:
+            for r, fs in zip(py, snapshot):
+                r.findings = fs
+            owner = owner_framework([r.framework for r in py])
+            target = next((r for r in py if r.framework == owner), py[0])
+            note = ("Python rule post-processing failed; code findings may be duplicated or lack their "
+                    "route and API surface")
+            if note not in target.notes:
+                target.notes.append(note)

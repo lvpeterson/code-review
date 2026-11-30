@@ -39,9 +39,11 @@ def project_level(root: Path, framework: str, peers: Optional[list[str]]) -> tup
         if env.is_test_file(pf.rel):
             found = [f for f in found if str(f.check_id).startswith("SECRET-")]
         findings.extend(found)
+    from checks.py.rules import code_findings
     from checks.py.rules_taint import project_findings
     from checks.py.summaries import get_summaries
     findings.extend(project_findings(project))
+    findings.extend(code_findings(project))  # only the owner emits them: once per scan
     cache = get_summaries(project)  # notes after the pass: the budget may have been hit during it
     notes = [n for n in (unparsed_note(unparsed), project.skipped_note(), cache.cut_off_note(),
                          cache.failed_note()) if n]
