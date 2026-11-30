@@ -402,9 +402,29 @@ def r2_operands(rng, rule, text, direct, kw):
     return ops
 
 
+def r2_paren(rng, ops):
+    """Fix round 3: some runs of operands are wrapped in plain parentheses (`(a + b)`, `((a))`,
+    `(N'x')`); only groups that hold a string literal or CHAR(n), which read as their contents, so the
+    run text and the expected result do not change."""
+    out, i = [], 0
+    while i < len(ops):
+        n = rng.randint(1, 3)
+        grp = ops[i:i + n]
+        if rng.random() < 0.3 and any(o.startswith(("N'", "CHAR(", "NCHAR(")) for o in grp):
+            inner = " + ".join(grp)
+            if rng.random() < 0.3:
+                inner = "(" + inner + ")"
+            out.append("(" + inner + ")")
+            i += n
+        else:
+            out.append(ops[i])
+            i += 1
+    return out
+
+
 def r2_join(rng, ops):
     style = rng.choice(["plus", "plus", "concat", "concat_ws"])
-    ops = ops or ["N''"]
+    ops = r2_paren(rng, ops or ["N''"])
     if style == "plus" or len(ops) == 1:
         return " + ".join(ops)
     if style == "concat":
