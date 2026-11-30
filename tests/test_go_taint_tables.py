@@ -1,0 +1,423 @@
+"""The taint catalog (top-level "taint" in go_tables.json) and its Python reader."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from languages.go.tables import load_tables
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURES = ROOT / "tests" / "fixtures" / "go"
+SCHEMA = json.loads((ROOT / "languages" / "go" / "data" / "facts.schema.json").read_text(encoding="utf-8"))
+CLASSES = set(SCHEMA["$defs"]["flow"]["properties"]["class"]["enum"])
+CASES = json.loads((FIXTURES / "taint_match_cases.json").read_text(encoding="utf-8"))["cases"]
+SPEC_APIS = json.loads((FIXTURES / "taint_spec_apis.json").read_text(encoding="utf-8"))["apis"]
+
+LIST_SECTIONS = ("sources", "sinks", "conversions", "sanitizers", "propagators", "identity", "persist",
+                 "serializers")
+SECTIONS = LIST_SECTIONS + ("data_access",)
+# every class except these two must have a sink or a conversion
+NO_SINK_CLASSES = {"object_id", "model_write"}
+PARSER_CLEANS = CLASSES - NO_SINK_CLASSES
+
+
+def taint():
+    return load_tables().taint
+
+
+def rows(section):
+    t = taint()
+    return t["data_access"]["matchers"] if section == "data_access" else t[section]
+
+
+def match(section, pkg, recv, name):
+    return load_tables().taint_match(section, pkg, recv, name)
+
+
+def _key(r):
+    return (r["pkg"], r["recv"], r["name"])
+
+
+# ------------------------------------------------------------------ shape
+
+def test_taint_sections_present():
+    t = taint()
+    assert set(t) - {"$comment"} == set(SECTIONS)
+    assert t["data_access"]["repository_prefixes"] == [
+        "Get", "Find", "Load", "Fetch", "Read", "Delete", "Remove", "Update"]
+
+
+def test_every_row_is_a_matcher_with_its_section_fields():
+    required = {
+        "sources": {"kind", "yields", "key_arg", "object_id"},
+        "sinks": {"class", "args", "when"},
+        "conversions": {"class"},
+        "sanitizers": {"result", "cleans"},
+        "propagators": set(),
+        "identity": {"yields", "key_arg"},
+        "data_access": {"args"},
+        "persist": {"args"},
+        "serializers": {"args"},
+    }
+    optional = {"sinks": {"writer_arg", "target_arg", "recv_tainted"}}
+    for sec in SECTIONS:
+        assert rows(sec), sec
+        for r in rows(sec):
+            allowed = {"pkg", "recv", "name", "$comment"} | required[sec] | optional.get(sec, set())
+            assert {"pkg", "recv", "name"} | required[sec] <= set(r), (sec, r)
+            assert set(r) <= allowed, (sec, r, set(r) - allowed)
+            assert isinstance(r["pkg"], str) and r["pkg"], (sec, r)
+            assert r["recv"] is None or (isinstance(r["recv"], str) and (r["recv"] == "*" or not r["recv"].startswith("*"))), (sec, r)
+            assert isinstance(r["name"], str) and r["name"], (sec, r)
+
+
+def test_field_domains():
+    for r in rows("sources"):
+        assert r["kind"] in ("request", "outbound"), r
+        assert r["yields"] in ("result", "field") or (r["yields"].startswith("arg:") and r["yields"][4:].isdigit()), r
+        assert r["key_arg"] is None or isinstance(r["key_arg"], int), r
+        assert isinstance(r["object_id"], bool), r
+    for r in rows("sinks"):
+        assert r["when"] in ("always", "string_only", "html_response", "response_writer", "shell_aware",
+                             "interface_target"), r
+        assert isinstance(r["args"], list) and all(isinstance(a, int) and a >= -1 for a in r["args"]), r
+        if r["when"] == "interface_target":
+            assert isinstance(r.get("target_arg"), int), r
+        if "writer_arg" in r:
+            assert r["when"] == "response_writer", r
+        assert r["args"] or r.get("recv_tainted"), r
+    for sec in ("data_access", "persist", "serializers"):
+        for r in rows(sec):
+            assert r["args"] and all(isinstance(a, int) and a >= -1 for a in r["args"]), (sec, r)
+    for r in rows("identity"):
+        assert r["yields"] in ("result", "field") or r["yields"].startswith("arg:"), r
+    for r in rows("sanitizers"):
+        assert isinstance(r["result"], int) and r["result"] >= 0, r
+
+
+def test_no_duplicate_rows():
+    """One row per API in every section; a sink may list an API once per class."""
+    for sec in SECTIONS:
+        keys = [_key(r) + ((r["class"],) if sec == "sinks" else ()) for r in rows(sec)]
+        dup = {k for k in keys if keys.count(k) > 1}
+        assert not dup, (sec, dup)
+
+
+def test_an_api_with_two_sink_classes_returns_every_row():
+    t = load_tables()
+    for pkg in ("text/template", "html/template"):
+        for recv, name, args in (("Template", "ParseFiles", [-1]), (None, "ParseFiles", [-1]),
+                                 ("Template", "ParseGlob", [0]), (None, "ParseGlob", [0]),
+                                 ("Template", "ParseFS", [-1]), (None, "ParseFS", [-1])):
+            both = t.taint_match_all("sinks", pkg, recv, name)
+            assert [r["class"] for r in both] == ["template", "path"], (pkg, recv, name, both)
+            assert all(r["args"] == args for r in both)
+            assert t.taint_match("sinks", pkg, recv, name) == both[0]
+    multi = {(r["pkg"], r["recv"], r["name"]) for r in rows("sinks")
+             if sum(1 for q in rows("sinks") if _key(q) == _key(r)) > 1}
+    assert {k[2] for k in multi} == {"ParseFiles", "ParseGlob", "ParseFS"}
+    assert t.taint_match_all("sinks", "os", None, "NoSuchFunction") == []
+    assert t.taint_match_all("sinks", None, None, "ParseFiles") == []
+    with pytest.raises(KeyError):
+        t.taint_match_all("nope", "os", None, "Open")
+
+
+def test_wildcards_only_in_propagators():
+    for sec in SECTIONS:
+        for r in rows(sec):
+            wild = r["name"] == "*" or r["recv"] == "*"
+            if sec != "propagators":
+                assert not wild, (sec, r)
+            elif wild:
+                # package-wide, or all methods of one type is not offered
+                assert r["name"] == "*" and r["recv"] in ("*", None), r
+
+
+def test_row_pkg_is_a_plain_import_path():
+    for sec in SECTIONS:
+        for r in rows(sec):
+            assert " " not in r["pkg"] and "*" not in r["pkg"] and not r["pkg"].endswith("/"), (sec, r)
+
+
+# ------------------------------------------------------------------ classes
+
+def test_every_class_is_a_schema_class():
+    used = {r["class"] for r in rows("sinks")} | {r["class"] for r in rows("conversions")}
+    used |= {c for r in rows("sanitizers") for c in r["cleans"]}
+    assert used <= CLASSES, used - CLASSES
+
+
+def test_every_class_but_the_object_classes_has_a_sink_or_conversion():
+    have = {r["class"] for r in rows("sinks")} | {r["class"] for r in rows("conversions")}
+    assert have == CLASSES - NO_SINK_CLASSES, (CLASSES - NO_SINK_CLASSES) ^ have
+    assert not {r["class"] for r in rows("sinks")} & NO_SINK_CLASSES
+
+
+def test_conversion_classes():
+    got = {r["name"]: r["class"] for r in rows("conversions") if r["pkg"] == "html/template"}
+    assert got == {"HTML": "xss_html", "JS": "xss_context", "JSStr": "xss_context", "URL": "xss_context",
+                   "Srcset": "xss_context", "HTMLAttr": "xss_context", "CSS": "xss_context"}
+    assert all(r["recv"] is None for r in rows("conversions"))
+
+
+# ------------------------------------------------------------------ sanitizers
+
+def test_no_sanitizer_cleans_the_object_classes():
+    for r in rows("sanitizers"):
+        assert not set(r["cleans"]) & NO_SINK_CLASSES, r
+        assert r["cleans"] and set(r["cleans"]) <= CLASSES, r
+
+
+def test_sanitizer_set_is_exactly_the_named_one():
+    got = {(r["pkg"], r["recv"], r["name"]): set(r["cleans"]) for r in rows("sanitizers")}
+    xss = {"xss_html", "xss_text_template", "xss_write"}
+    want = {}
+    for n in ("Atoi", "ParseInt", "ParseFloat", "ParseBool"):
+        want[("strconv", None, n)] = PARSER_CLEANS
+    want[("github.com/google/uuid", None, "Parse")] = PARSER_CLEANS
+    want[("html", None, "EscapeString")] = xss
+    want[("html/template", None, "HTMLEscapeString")] = xss
+    want[("text/template", None, "HTMLEscapeString")] = xss
+    want[("net/url", None, "QueryEscape")] = {"ssrf", "redirect"}
+    want[("net/url", None, "PathEscape")] = {"ssrf", "redirect"}
+    want[("path/filepath", None, "Base")] = {"path"}
+    for p in ("github.com/go-ldap/ldap", "gopkg.in/ldap.v3", "gopkg.in/ldap.v2"):
+        want[(p, None, "EscapeFilter")] = {"ldap"}
+    assert got == want
+
+
+def test_html_escape_does_not_clean_context_or_template_classes():
+    for pkg, name in (("html", "EscapeString"), ("html/template", "HTMLEscapeString"),
+                      ("text/template", "HTMLEscapeString")):
+        cleans = set(match("sanitizers", pkg, None, name)["cleans"])
+        assert "xss_context" not in cleans and "template" not in cleans and "sql" not in cleans
+        assert "xss_html" in cleans
+
+
+def test_url_escapes_clean_only_url_sinks():
+    for name in ("QueryEscape", "PathEscape"):
+        assert set(match("sanitizers", "net/url", None, name)["cleans"]) == {"ssrf", "redirect"}
+    assert "sql" not in match("sanitizers", "net/url", None, "QueryEscape")["cleans"]
+
+
+@pytest.mark.parametrize("pkg,name", [
+    ("path/filepath", "Clean"), ("path/filepath", "Join"), ("path", "Clean"), ("strings", "Replace"),
+    ("strings", "ReplaceAll"), ("strings", "NewReplacer"), ("fmt", "Sprintf"), ("net/url", "Parse"),
+    ("strings", "TrimSpace"), ("strconv", "Quote"), ("strconv", "ParseUint"), ("github.com/google/uuid", "MustParse"),
+    ("path/filepath", "IsLocal"), ("regexp", "MatchString"), ("net/url", "ParseRequestURI"),
+])
+def test_not_a_sanitizer(pkg, name):
+    assert match("sanitizers", pkg, None, name) is None
+
+
+# ------------------------------------------------------------------ lookups
+
+def _subset(row, expect):
+    for k, v in expect.items():
+        assert k in row, (k, row)
+        assert row[k] == v, (k, row[k], v, row)
+
+
+def _label(c):
+    return "%s:%s:%s.%s" % (c["section"], c["pkg"], c["recv"], c["name"])
+
+
+@pytest.mark.parametrize("case", CASES, ids=_label)
+def test_shared_lookup_cases(case):
+    got = match(case["section"], case["pkg"], case["recv"], case["name"])
+    if case["expect"] is None:
+        assert got is None, got
+    else:
+        assert got is not None, case
+        _subset(got, case["expect"])
+
+
+@pytest.mark.parametrize("api", SPEC_APIS, ids=lambda a: a["spec"] + "|" + _label(a))
+def test_every_spec_api_has_its_row(api):
+    got = match(api["section"], api["pkg"], api["recv"], api["name"])
+    if api["expect"] is None:
+        assert got is None, got
+    else:
+        assert got is not None, api["spec"]
+        _subset(got, api["expect"])
+
+
+def test_spec_names_each_section_the_spec_uses():
+    assert {a["section"] for a in SPEC_APIS} == set(SECTIONS)
+
+
+def test_lookup_requires_a_package():
+    assert match("sinks", None, "DB", "Query") is None
+    assert match("sinks", "", "DB", "Query") is None
+
+
+def test_unknown_section_is_an_error():
+    with pytest.raises(KeyError):
+        match("nope", "net/http", None, "Get")
+
+
+def test_exact_path_wins_over_the_version_less_row():
+    exact = match("sinks", "github.com/jackc/pgx/v5", "Conn", "Query")
+    loose = match("sinks", "github.com/jackc/pgx", "Conn", "Query")
+    assert exact["pkg"] == "github.com/jackc/pgx/v5" and exact["args"] == [1]
+    assert loose["pkg"] == "github.com/jackc/pgx" and loose["args"] == [0, 1]
+    # a later major with no row of its own falls back to the version-less row
+    assert match("sinks", "github.com/jackc/pgx/v9", "Conn", "Query")["args"] == [0, 1]
+
+
+def test_propagator_wildcards_come_after_exact_rows():
+    assert match("propagators", "net/http", None, "NewRequest")["name"] == "NewRequest"
+    assert match("propagators", "strings", "Builder", "String")["name"] == "*"
+    assert match("propagators", "strings", None, "Split")["recv"] in ("*", None)
+
+
+def test_by_name_lookup_lists_every_candidate():
+    rows_ = load_tables().taint_match_by_name("sinks", "DB", "Exec")
+    pkgs = {r["pkg"] for r in rows_}
+    assert {"database/sql", "gorm.io/gorm", "github.com/jinzhu/gorm"} <= pkgs
+    assert load_tables().taint_match_by_name("sinks", None, "Command")[0]["pkg"] == "os/exec"
+    assert load_tables().taint_match_by_name("propagators", None, "Join") == []
+
+
+# ------------------------------------------------------------------ design rules
+
+def test_lookup_order_never_lets_a_propagator_hide_another_section():
+    """Resolve every non-propagator row the way the engine does (source, sink, sanitizer, propagator)."""
+    t = load_tables()
+
+    def classify(pkg, recv, name):
+        for sec in ("sources", "sinks", "sanitizers", "propagators"):
+            if t.taint_match(sec, pkg, recv, name) is not None:
+                return sec
+        return None
+
+    for sec in ("sources", "sinks", "sanitizers"):
+        for r in rows(sec):
+            assert classify(r["pkg"], r["recv"], r["name"]) == sec, r
+
+
+def test_a_wildcard_package_with_a_sink_or_sanitizer_is_resolved_by_order():
+    """Packages that are propagators package-wide yet carry sinks or sanitizers (named on purpose)."""
+    wild = {r["pkg"] for r in rows("propagators") if r["name"] == "*"}
+    both = {r["pkg"] for sec in ("sources", "sinks", "sanitizers") for r in rows(sec)} & wild
+    assert both == {"fmt", "io", "io/ioutil", "path/filepath", "net/url", "strconv", "html", "html/template",
+                    "text/template", "encoding/gob", "archive/zip", "archive/tar", "mime/multipart",
+                    "gopkg.in/yaml.v2", "go.yaml.in/yaml/v2"}, both
+
+
+def test_object_id_is_only_for_path_parameter_reads():
+    allowed = {
+        "PathValue", "URLParam", "URLParamFromCtx", "URLParams", "Vars", "Param", "Params", "ParamValues",
+        "PathParam", "PathValues", "ByName", "Get", "AllParams", "ParamsInt", "ParamsParser", "BindUri",
+        "ShouldBindUri", "URI", "BindPathParams", "BindPathValues"}
+    for r in rows("sources"):
+        if r["object_id"]:
+            assert r["name"] in allowed, r
+            if r["name"] == "Get":
+                assert r["recv"] == "Params", r
+    # the reverse: a header, cookie, query or form read is never an object id source
+    for r in rows("sources"):
+        if r["name"] in ("Query", "QueryParam", "Cookie", "Cookies", "GetHeader", "FormValue", "PostForm", "Header"):
+            assert not r["object_id"], r
+
+
+def test_bind_style_sources_yield_a_pointee():
+    for r in rows("sources"):
+        if r["name"].startswith(("Bind", "ShouldBind", "MustBind")) and r["recv"] in ("Context", "DefaultBinder", "Binder"):
+            assert r["yields"].startswith("arg:"), r
+
+
+def test_identity_never_overlaps_a_request_source():
+    t = load_tables()
+    for r in rows("identity"):
+        src = t.taint_match("sources", r["pkg"], r["recv"], r["name"])
+        assert src is None, (r, src)
+    names = {(r["recv"], r["name"]) for r in rows("identity")}
+    for bad in (("Request", "Header"), ("Request", "Cookie"), ("Context", "Query"), ("Context", "Param"),
+                ("Context", "GetHeader"), ("Context", "QueryParam"), ("Ctx", "Params"), ("Ctx", "Get")):
+        assert bad not in names, bad
+
+
+def test_both_major_versions_where_plan_one_lists_both():
+    assert match("sinks", "github.com/gofiber/fiber/v3", "Ctx", "SendFile") is not None
+    assert match("sinks", "github.com/gofiber/fiber/v3", "DefaultCtx", "SendFile") is not None
+    assert match("sinks", "github.com/labstack/echo/v5", "Context", "File") is not None
+
+
+def test_database_sql_has_every_declaring_type():
+    for rc in ("DB", "Tx", "Conn"):
+        assert match("sinks", "database/sql", rc, "QueryContext") is not None
+        assert match("sinks", "database/sql", rc, "PrepareContext") is not None
+    for rc in ("DB", "Tx"):
+        assert match("sinks", "database/sql", rc, "Prepare")["args"] == [0]
+    assert match("sinks", "database/sql", "Stmt", "ExecContext") is None
+
+
+def test_sqlx_embedded_and_interface_receivers():
+    for rc in ("DB", "Tx", "Conn", "Queryer", "Ext", "QueryerContext", "ExtContext"):
+        assert any(r["recv"] == rc for r in rows("sinks") if r["pkg"] == "github.com/jmoiron/sqlx"), rc
+    # promoted sql.DB methods are matched on the declaring type, not on sqlx.DB
+    assert match("sinks", "github.com/jmoiron/sqlx", "DB", "QueryContext") is None
+    assert match("sinks", "github.com/jmoiron/sqlx", "DB", "Select")["args"] == [1]
+    assert match("sinks", "github.com/jmoiron/sqlx", "DB", "SelectContext")["args"] == [2]
+
+
+def test_pgx_receivers():
+    for p in ("github.com/jackc/pgx/v4", "github.com/jackc/pgx/v5"):
+        for rc in ("Conn", "Tx"):
+            assert match("sinks", p, rc, "Query")["args"] == [1]
+            assert match("sinks", p, rc, "Prepare")["args"] == [2]
+        assert match("sinks", p + "/pgxpool", "Pool", "Exec")["args"] == [1]
+        assert match("sinks", p + "/pgxpool", "Conn", "Exec")["args"] == [1]
+        assert match("sinks", p + "/pgxpool", "Tx", "Exec")["args"] == [1]
+
+
+def test_placeholder_arguments_are_never_sql_sinks():
+    """Only the query text is a sink: no database/sql, sqlx or pgx sink lists the variadic bound arguments."""
+    for r in rows("sinks"):
+        if r["pkg"] in ("database/sql", "github.com/jmoiron/sqlx", "github.com/jackc/pgx/v5",
+                        "github.com/jackc/pgx/v4"):
+            assert -1 not in r["args"], r
+    for r in rows("sinks"):
+        if r["pkg"] in ("gorm.io/gorm", "github.com/jinzhu/gorm") and r["recv"] == "DB" and r["name"] != "Distinct":
+            assert -1 not in r["args"], r
+
+
+def test_gorm_condition_methods_are_string_only_and_raw_exec_are_always():
+    for p in ("gorm.io/gorm", "github.com/jinzhu/gorm"):
+        for n in ("Raw", "Exec"):
+            assert match("sinks", p, "DB", n)["when"] == "always"
+        for n in ("Where", "Or", "Not", "Having", "Find", "First", "Order", "Group", "Select", "Joins", "Table"):
+            assert match("sinks", p, "DB", n)["when"] == "string_only", n
+        assert match("sinks", p, "DB", "Where")["args"] == [0]
+        assert match("sinks", p, "DB", "First")["args"] == [1]
+
+
+def test_persist_args():
+    assert match("persist", "gorm.io/gorm", "DB", "Updates")["args"] == [0]
+    assert match("persist", "go.mongodb.org/mongo-driver/v2/mongo", "Collection", "ReplaceOne")["args"] == [2]
+    assert match("persist", "github.com/jmoiron/sqlx", "Tx", "NamedExec")["args"] == [1]
+
+
+def test_wildcard_propagators_cover_the_required_packages():
+    t = load_tables()
+    for pkg, recv, name in (
+            ("strings", None, "ToLower"), ("bytes", "Buffer", "Write"), ("fmt", None, "Sprintf"),
+            ("fmt", None, "Sprint"), ("fmt", None, "Append"), ("fmt", None, "Errorf"), ("path", None, "Join"),
+            ("path/filepath", None, "Clean"), ("path/filepath", None, "Join"), ("net/url", None, "Parse"),
+            ("strconv", None, "Quote"), ("io", None, "ReadAll"), ("bufio", "Reader", "ReadString"),
+            ("encoding/json", None, "Unmarshal"), ("encoding/xml", None, "Unmarshal"),
+            ("encoding/base64", "Encoding", "DecodeString"), ("encoding/hex", None, "DecodeString"),
+            ("errors", None, "New"), ("regexp", "Regexp", "ReplaceAllString"), ("regexp", "Regexp", "FindString"),
+            ("slices", None, "Clone"), ("maps", None, "Clone"), ("text/template", None, "HTMLEscaper"),
+            ("html/template", None, "JSEscapeString"), ("context", None, "WithValue"), ("context", "Context", "Value"),
+            ("strings", "Builder", "WriteString"), ("bytes", "Buffer", "String")):
+        assert t.taint_match("propagators", pkg, recv, name) is not None, (pkg, recv, name)
+
+
+def test_json_keys_are_consistently_ordered():
+    """Rows within a section are sorted by (pkg, recv, name)."""
+    for sec in SECTIONS:
+        keys = [(r["pkg"], r["recv"] or "", r["name"]) for r in rows(sec)]
+        assert keys == sorted(keys), sec

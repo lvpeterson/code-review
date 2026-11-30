@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -27,6 +27,52 @@ def _matches(import_path: str, prefix: str) -> bool:
     return import_path == prefix or import_path.startswith(prefix + "/")
 
 
+def is_version_element(element: str) -> bool:
+    """True for a Go module major-version path element: v2, v3, ... v10 (never v0, v1 or v01)."""
+    digits = element[1:]
+    return (element[:1] == "v" and digits.isascii() and digits.isdigit()
+            and digits[0] != "0" and element != "v1")
+
+
+def pkg_candidates(import_path: str) -> list[str]:
+    """The import path itself, then the same path with one /vN element removed (each in turn).
+
+    A catalog row written without a version matches every major version of its package,
+    including a version that comes before a subpackage (``mongo-driver/v2/mongo``).
+    Paths without a /vN element (``gopkg.in/yaml.v2``) match only themselves; there is no
+    plain prefix matching.
+    """
+    parts = import_path.split("/")
+    out = [import_path]
+    for i in range(1, len(parts)):
+        if is_version_element(parts[i]):
+            cand = "/".join(parts[:i] + parts[i + 1:])
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
+TAINT_SECTIONS = ("sources", "sinks", "conversions", "sanitizers", "propagators", "identity", "data_access",
+                  "persist", "serializers")
+
+
+def _taint_rows(taint: dict, section: str) -> list[dict]:
+    if section not in TAINT_SECTIONS:
+        raise KeyError(section)
+    return taint["data_access"]["matchers"] if section == "data_access" else taint[section]
+
+
+def _build_taint_index(taint: dict) -> dict:
+    """section -> import path -> {(recv, name): [rows in file order]}."""
+    index: dict = {}
+    for section in TAINT_SECTIONS:
+        by_pkg: dict = {}
+        for row in _taint_rows(taint, section):
+            by_pkg.setdefault(row["pkg"], {}).setdefault((row["recv"], row["name"]), []).append(row)
+        index[section] = by_pkg
+    return index
+
+
 @dataclass(frozen=True)
 class Tables:
     frameworks: dict[str, dict]
@@ -36,6 +82,8 @@ class Tables:
     auth_stems: frozenset[str]
     weak_stems: frozenset[str]
     weak_context: frozenset[str]
+    taint: dict = field(default_factory=dict)
+    _taint_index: dict = field(default_factory=dict, repr=False, compare=False)
 
     def catalog_entry(self, import_path: str | None, symbol: str | None) -> dict | None:
         """Best catalog entry (longest import-path prefix wins), or None.
@@ -73,6 +121,49 @@ class Tables:
             return True
         return bool(words & self.weak_stems) and bool(set(toks) & self.weak_context)
 
+    def taint_match(self, section: str, pkg: str | None, recv: str | None, name: str) -> dict | None:
+        """The first catalog row for an API, or None (see ``taint_match_all`` for the rest).
+
+        ``recv`` is the type that declares the method, without ``*``; None for a function.
+        Rows on the exact import path win over version-less rows; within one path an exact
+        name wins over the ``*`` rows of a package-wide propagator. A call whose package is
+        unknown (``pkg`` None or empty) matches nothing: use ``taint_match_by_name``.
+        Raises KeyError for an unknown section.
+        """
+        rows = self.taint_match_all(section, pkg, recv, name)
+        return rows[0] if rows else None
+
+    def taint_match_all(self, section: str, pkg: str | None, recv: str | None, name: str) -> list[dict]:
+        """Every row of the best-matching tier, in file order.
+
+        Only sinks may list one API twice (with different classes, for example a template
+        file that is also a path). Every other section has at most one row per API.
+        """
+        if section not in TAINT_SECTIONS:
+            raise KeyError(section)
+        if not pkg:
+            return []
+        recv = recv or None
+        by_pkg = self._taint_index[section]
+        for path in pkg_candidates(pkg):
+            rows = by_pkg.get(path)
+            if rows is None:
+                continue
+            for key in ((recv, name), (recv, "*"), ("*", "*")):
+                hit = rows.get(key)
+                if hit:
+                    return list(hit)
+        return []
+
+    def taint_match_by_name(self, section: str, recv: str | None, name: str) -> list[dict]:
+        """Every row whose type and name equal the arguments, in any package (``*`` rows excluded).
+
+        For calls whose package did not resolve: the caller reports the result as a name-only match.
+        """
+        recv = recv or None
+        return [r for r in _taint_rows(self.taint, section)
+                if r["recv"] == recv and r["name"] == name]
+
     def framework_for_import(self, import_path: str) -> str | None:
         best: tuple[int, str] | None = None
         for fw, spec in self.frameworks.items():
@@ -94,4 +185,6 @@ def load_tables() -> Tables:
         auth_stems=frozenset(vocab["stems"]),
         weak_stems=frozenset(vocab["weak_stems"]),
         weak_context=frozenset(vocab["weak_context"]),
+        taint=data["taint"],
+        _taint_index=_build_taint_index(data["taint"]),
     )

@@ -15,6 +15,7 @@ type Tables struct {
 	MiddlewareCatalog  []CatalogEntry       `json:"middleware_catalog"`
 	BenignMiddleware   []ImportSymbol       `json:"benign_middleware"`
 	AuthNameVocabulary AuthVocabulary       `json:"auth_name_vocabulary"`
+	Taint              Taint                `json:"taint"`
 }
 
 // Framework describes how one framework registers routes and middleware.
@@ -115,5 +116,6 @@ func Read(path string) (*Tables, error) {
 	if t.Frameworks == nil {
 		return nil, fmt.Errorf("parse tables %s: no frameworks", path)
 	}
+	t.Taint.buildIndex()
 	return &t, nil
 }
