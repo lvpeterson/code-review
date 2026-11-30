@@ -1826,3 +1826,69 @@ def test_a_class_dict_write_taints_the_class(tmp_path):
 def test_the_namespace_of_this_module_reached_through_sys_modules_is_still_a_write(tmp_path):
     v = settings(tmp_path, {"settings.py": "import sys\nDEBUG = False\nsys.modules[__name__].__dict__['DEBUG'] = True\n"})["settings"]
     assert v.complete is False and v.get("DEBUG").state == "unknown"
+
+
+# -- fix round 3: ordinary projects, exact values ----------------------------------------------------
+
+
+def test_ordinary_flask_web_development_layout(tmp_path):
+    apps = flask(tmp_path, {
+        "config.py": _WEBDEV_CFG,
+        "app/__init__.py": ("from flask import Flask\nfrom flask_sqlalchemy import SQLAlchemy\nfrom flask_login import LoginManager\n"
+                            "from config import config\ndb = SQLAlchemy()\nlogin_manager = LoginManager()\n"
+                            "def create_app(config_name):\n    app = Flask(__name__)\n"
+                            "    app.config.from_object(config[config_name])\n    config[config_name].init_app(app)\n"
+                            "    db.init_app(app)\n    login_manager.init_app(app)\n"
+                            "    from .main import main as main_blueprint\n    app.register_blueprint(main_blueprint)\n"
+                            "    return app\n"),
+        "app/main/__init__.py": "from flask import Blueprint\nmain = Blueprint('main', __name__)\n",
+        "wsgi.py": "import os\nfrom app import create_app\napplication = create_app(os.getenv('FLASK_CONFIG') or 'default')\n",
+    })
+    (a,) = apps.values()
+    assert a.complete is True
+    assert {k: (v.state, v.value) for k, v in a.values.items() if v.state == "const"} == {
+        "SECRET_KEY": ("const", "hard to guess string"), "SQLALCHEMY_TRACK_MODIFICATIONS": ("const", False),
+        "FROM_INIT": ("const", 1)}
+    assert {k for k, v in a.values.items() if v.state == "unknown"} == {
+        "SESSION_COOKIE_SECURE", "DEBUG", "SQLALCHEMY_DATABASE_URI"}
+    assert {"flask_sqlalchemy.SQLAlchemy", "flask_login.LoginManager"} <= set(a.extensions)
+
+
+def test_ordinary_flask_app_with_celery(tmp_path):
+    apps = flask(tmp_path, {
+        "app.py": ("from flask import Flask\nfrom celery import Celery\n"
+                   "app = Flask(__name__)\napp.config['SECRET_KEY'] = 'k'\napp.config['CELERY_BROKER_URL'] = 'redis://x'\n"
+                   "def make_celery(app):\n    celery = Celery(app.import_name, broker=app.config['CELERY_BROKER_URL'])\n"
+                   "    celery.conf.update(app.config)\n    return celery\n"
+                   "celery = make_celery(app)\n")})
+    a = apps["app"]
+    assert a.complete is True
+    assert {k: (v.state, v.value) for k, v in a.values.items()} == {
+        "SECRET_KEY": ("const", "k"), "CELERY_BROKER_URL": ("const", "redis://x")}
+
+
+def test_ordinary_fastapi_app_with_an_exception_handler_installed_by_a_project_function(tmp_path):
+    apps = asgi(tmp_path, {
+        "errors.py": ("from fastapi import Request\nfrom fastapi.responses import JSONResponse\n"
+                      "def install(app):\n    async def on_error(request: Request, exc: ValueError):\n"
+                      "        return JSONResponse({'detail': 'bad'}, status_code=400)\n"
+                      "    app.add_exception_handler(ValueError, on_error)\n"),
+        "main.py": ("from fastapi import FastAPI\nfrom errors import install\n"
+                    "app = FastAPI(title='svc', docs_url=None)\ninstall(app)\n")})
+    a = apps["app"]
+    assert a.complete is True
+    assert (a.kwargs["title"].value, a.kwargs["docs_url"].value, a.middleware) == ("svc", None, [])
+
+
+def test_ordinary_django_settings_with_a_local_settings_import(tmp_path):
+    v = settings(tmp_path, {
+        "mysite/__init__.py": "",
+        "mysite/settings.py": ("import os\nSECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-abc123')\n"
+                               "DEBUG = os.environ.get('DEBUG', 'False') == 'True'\n"
+                               "ALLOWED_HOSTS = os.environ.get('ALLOWED_HOSTS', 'example.com').split(',')\n"
+                               "SESSION_COOKIE_SECURE = not DEBUG\n"
+                               "try:\n    from .local_settings import *\nexcept ImportError:\n    pass\n")})["mysite.settings"]
+    assert v.complete is False
+    got = {k: (v.get(k).state, v.get(k).value) for k in ("SECRET_KEY", "DEBUG", "ALLOWED_HOSTS", "SESSION_COOKIE_SECURE")}
+    assert got == {"SECRET_KEY": ("const", "django-insecure-abc123"), "DEBUG": ("const", False),
+                   "ALLOWED_HOSTS": ("const", ["example.com"]), "SESSION_COOKIE_SECURE": ("const", True)}

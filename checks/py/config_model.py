@@ -2723,6 +2723,7 @@ class _Walk(_Ev):
                 ok = [True]
 
                 def run(cref=None):
+                    self._inl.clear()  # each alternative runs the call afresh
                     ok[0] = ok[0] and bool(self._follow_class_method(cref, "init_app", c))
                 if len(picks) > 1:
                     self.alts([(lambda cr=cr: run(cr)) for cr, _f in picks])
