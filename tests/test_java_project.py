@@ -638,11 +638,13 @@ _PRESENT = {
     "enforcedPlatform": _wrap(f"dependencies {{ api(enforcedPlatform(\"{_SEC}\")) }}", name="build.gradle.kts"),
     "kts-compileOnly": _wrap(f'dependencies {{ "compileOnly"("{_SEC}") }}', name="build.gradle.kts"),
     "add-in-block": _wrap(f"dependencies {{ add('implementation', '{_SEC}') }}"),
+    # round 5: `classpath` is excluded only inside a valid buildscript block; elsewhere it is an
+    # unknown configuration and therefore uncertain (the round 1 brief dropped it everywhere)
+    "classpath": _wrap(f"dependencies {{ classpath '{_SEC}' }}"),
 }
 
 _ABSENT = {
     "test": f"dependencies {{ testImplementation '{_SEC}' }}",
-    "classpath": f"dependencies {{ classpath '{_SEC}' }}",
     "buildscript": f"buildscript {{ dependencies {{ classpath '{_SEC}' }} }}",
     "buildscript-impl": f"buildscript {{ dependencies {{ implementation '{_SEC}' }} }}",
     "constraints": f"dependencies {{ constraints {{ implementation '{_SEC}' }} }}",
@@ -939,6 +941,9 @@ _R4_PRESENT = {
     "multiline-notation": _wrap(f"dependencies {{ implementation(\n '{_SEC}',\n 'x:y:1'\n) }}", expect=_C),
     "trailing-comma": _wrap(f"dependencies {{ implementation('{_SEC}',) }}", expect=_C),
     "semicolons": _wrap(f"dependencies {{ api 'x:y:1'; implementation '{_SEC}' }}", expect=_C),
+    "kts-classpath": _wrap(f'dependencies {{ classpath("{_SEC}") }}', name="build.gradle.kts"),
+    # round 5: pluginManagement counts only in settings files
+    "pluginManagement-in-build": _wrap(f"pluginManagement {{ plugins {{ id '{_SEC}' }} }}"),
     "project-find-all": _wrap(f"subprojects.findAll {{ it.name == 'a' }}.each {{ dependencies {{ implementation '{_SEC}' }} }}"),
 }
 
@@ -948,8 +953,6 @@ _R4_ABSENT = {
     "substitute": f"configurations.all {{ resolutionStrategy.dependencySubstitution {{ substitute module('x:y') using module('{_SEC}') }} }}",
     "forcedModules": f"configurations.all {{ resolutionStrategy.forcedModules = ['{_SEC}'] }}",
     "plugins": f"plugins {{ id '{_SEC}' }}",
-    "pluginManagement": f"pluginManagement {{ plugins {{ id '{_SEC}' }} }}",
-    "kts-classpath": f'dependencies {{ classpath("{_SEC}") }}',
     "kts-test": f'dependencies {{ "testImplementation"("{_SEC}") }}',
     "testRuntimeOnly": f"dependencies {{ testRuntimeOnly '{_SEC}' }}",
     "testFixturesApi": f"dependencies {{ testFixturesApi '{_SEC}' }}",
@@ -1013,3 +1016,204 @@ def test_break_it_pass_round4_shapes(tmp_path):
     # slashy, kotlin raw and triple-quoted notations are still read
     m, mods = mods_of("forms", {"build.gradle": f"dependencies {{ implementation '''{_SEC}''' }}\ndef x = /{_SEC}/"})
     assert _ART in _arts(mods[""].dependencies) and _ART in _arts(mods[""].uncertain_dependencies)
+
+
+# -- fix round 5: exact exclusions ---------------------------------------------------------------
+# One case per row of the exclusion table at the top of gradle.py. "pos" shapes must vanish;
+# every near miss (a longer chain, or the same name in the wrong context) must keep the artifact.
+
+import pytest
+
+_S = _SEC
+_EXCL_CASES = {
+    "plugins": (
+        [f"plugins {{ id '{_S}' }}"],
+        [f"plugins.withType(JavaPlugin) {{ dependencies {{ implementation '{_S}' }} }}",
+         f"plugins.withId('java') {{ dependencies {{ implementation '{_S}' }} }}",
+         f"allprojects {{ plugins {{ id '{_S}' }} }}",
+         f"if (x) {{ plugins {{ id '{_S}' }} }}",
+         f"x.plugins {{ id '{_S}' }}"]),
+    "buildscript": (
+        [f"buildscript {{ dependencies {{ classpath '{_S}' }} }}",
+         f"allprojects {{ buildscript {{ dependencies {{ classpath '{_S}' }} }} }}",
+         f"project(':lib') {{ buildscript {{ dependencies {{ classpath '{_S}' }} }} }}"],
+        [f"x.buildscript {{ dependencies {{ implementation '{_S}' }} }}",
+         f"if (x) {{ buildscript {{ dependencies {{ implementation '{_S}' }} }} }}",
+         f"buildscript(x) {{ dependencies {{ implementation '{_S}' }} }}",
+         f"afterEvaluate {{ buildscript {{ dependencies {{ classpath '{_S}' }} }} }}"]),
+    "pluginManagement": (
+        [],   # the positive case is a settings file: see test_plugin_management_counts_only_in_settings_files
+        [f"pluginManagement {{ plugins {{ id '{_S}' }} }}",
+         f"x.pluginManagement {{ plugins {{ id '{_S}' }} }}"]),
+    "constraints": (
+        [f"dependencies {{ constraints {{ implementation '{_S}' }} }}",
+         f"dependencies.constraints {{ implementation '{_S}' }}"],
+        [f"constraints {{ implementation '{_S}' }}",
+         f"dependencies {{ x.constraints {{ implementation '{_S}' }} }}",
+         f"dependencies {{ constraints(x) {{ implementation '{_S}' }} }}",
+         f"dependencies {{ if (c) {{ constraints {{ implementation '{_S}' }} }} }}"]),
+    "components": (
+        [f"dependencies {{ components {{ withModule('{_S}') {{ }} }} }}"],
+        [f"components {{ withModule('{_S}') {{ }} }}",
+         f"dependencies {{ x.components {{ withModule('{_S}') {{ }} }} }}",
+         f"dependencies {{ components.all {{ w('{_S}') }} }}",
+         f"dependencies {{ components(x) {{ w('{_S}') }} }}"]),
+    "modules": (
+        [f"dependencies {{ modules {{ module('{_S}') {{ replacedBy('a:b') }} }} }}"],
+        [f"modules {{ module('{_S}') {{ }} }}",
+         f"dependencies {{ modules(x) {{ module('{_S}') {{ }} }} }}",
+         f"dependencies {{ foo.modules {{ module('{_S}') {{ }} }} }}"]),
+    "resolutionStrategy": (
+        [f"configurations.all {{ resolutionStrategy {{ force '{_S}' }} }}",
+         f"configurations.runtimeClasspath.resolutionStrategy {{ force '{_S}' }}"],
+        [f"resolutionStrategy {{ force '{_S}' }}",
+         f"foo.resolutionStrategy {{ force '{_S}' }}",
+         f"configurations.all {{ resolutionStrategy(x) {{ force '{_S}' }} }}",
+         f"configurations.all {{ if (c) {{ resolutionStrategy {{ force '{_S}' }} }} }}",
+         f"resolutionStrategy {{ dependencies {{ implementation '{_S}' }} }}"]),
+    "force statement": (
+        [f"configurations.all {{ resolutionStrategy.force '{_S}' }}",
+         f"configurations.all.resolutionStrategy.force '{_S}'"],
+        [f"force '{_S}'",
+         f"foo.force '{_S}'",
+         f"configurations.all {{ resolutionStrategy.force.bar '{_S}' }}",
+         f"configurations.all {{ resolutionStrategy.force('x:y:1') {{ dependencies {{ implementation '{_S}' }} }} }}"]),
+    "forcedModules statement": (
+        [f"configurations.all {{ resolutionStrategy.forcedModules = ['{_S}'] }}"],
+        [f"forcedModules = ['{_S}']",
+         f"x.forcedModules = ['{_S}']",
+         f"configurations.all {{ resolutionStrategy.forcedModules.add '{_S}' }}"]),
+    "substitute statement": (
+        [f"configurations.all {{ resolutionStrategy.dependencySubstitution {{ substitute module('x:y') using module('{_S}') }} }}"],
+        [f"substitute module('x:y') using module('{_S}')",
+         f"foo {{ substitute module('x:y') using module('{_S}') }}",
+         f"configurations.all {{ x.substitute module('x:y') using module('{_S}') }}"]),
+    "exclude statement": (
+        [f"dependencies {{ implementation('x:y:1') {{ exclude group: 'org.springframework.boot', name: '{_ART}' }} }}",
+         f"configurations.all {{ exclude group: 'org.springframework.boot', name: '{_ART}' }}"],
+        [f"exclude group: 'org.springframework.boot', name: '{_ART}'",
+         f"dependencies {{ exclude group: 'org.springframework.boot', name: '{_ART}' }}",
+         f"x.exclude(group: 'org.springframework.boot', name: '{_ART}')",
+         f"configurations.all {{ exclude(group: 'org.springframework.boot', name: 'x') {{ dependencies {{ implementation '{_S}' }} }} }}",
+         f"configurations.all {{ exclude.foo group: 'org.springframework.boot', name: '{_ART}' }}"]),
+    "test configuration": (
+        [f"dependencies {{ testImplementation '{_S}' }}",
+         f"dependencies.add('testImplementation', '{_S}')",
+         f"dependencies {{ integrationTestImplementation('{_S}') }}"],
+        [f"testImplementation '{_S}'",
+         f"dependencies {{ testImplementation.foo '{_S}' }}",
+         f"dependencies {{ testImplementation('x:y:1') {{ dependencies {{ implementation '{_S}' }} }} }}",
+         f"dependencies {{ testImplementation('x:y:1').foo('{_S}') }}",
+         f"dependencies {{ helper('testImplementation', '{_S}') }}"]),
+    "classpath": (
+        [f"buildscript {{ dependencies {{ classpath '{_S}' }} }}"],
+        [f"dependencies {{ classpath '{_S}' }}",
+         f"if (x) {{ dependencies {{ classpath '{_S}' }} }}",
+         f"dependencies.add('classpath', '{_S}')",
+         f"dependencies {{ classpath.foo '{_S}' }}"]),
+}
+
+
+def _all_art(mods):
+    out = []
+    for m in mods.values():
+        out += _arts(m.dependencies + m.inherited_dependencies + m.uncertain_dependencies)
+    return out
+
+
+def _excl_params():
+    for row, (pos, near) in _EXCL_CASES.items():
+        for k, b in enumerate(pos):
+            yield pytest.param(row, "pos", b, id=f"{row}-pos{k}")
+        for k, b in enumerate(near):
+            yield pytest.param(row, "near", b, id=f"{row}-near{k}")
+
+
+@pytest.mark.parametrize("row,kind,build", list(_excl_params()))
+def test_exclusion_table_rows_are_exact(tmp_path, row, kind, build):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": build}))
+    arts = _all_art(_mods(tmp_path))
+    if kind == "pos":
+        assert _ART not in arts, build
+    else:
+        assert _ART in arts, build
+
+
+def test_kotlin_exclusion_near_misses_keep_the_dependency(tmp_path):
+    for k, build in enumerate([
+            f'plugins.withType<JavaPlugin> {{ dependencies {{ implementation("{_S}") }} }}',
+            f'plugins.withType<JavaPlugin>() {{ dependencies {{ implementation("{_S}") }} }}',
+            f'configurations.all {{ resolutionStrategy.force("x:y:1") {{ dependencies {{ implementation("{_S}") }} }} }}']):
+        write_tree(tmp_path / str(k), dict(_SETTINGS, **{"build.gradle.kts": build}))
+        assert _ART in _all_art(_mods(tmp_path / str(k))), build
+    write_tree(tmp_path / "pos", dict(_SETTINGS, **{"build.gradle.kts": (
+        f'plugins {{ id("{_S}") }}\nconfigurations.all {{ resolutionStrategy.force("{_S}") }}\n'
+        f'configurations.all {{ resolutionStrategy.dependencySubstitution {{ substitute(module("x:y")).using(module("{_S}")) }} }}')}))
+    assert _ART not in _all_art(_mods(tmp_path / "pos"))
+
+
+def test_plugin_management_counts_only_in_settings_files(tmp_path):
+    write_tree(tmp_path, {"settings.gradle": f"pluginManagement {{ plugins {{ id '{_S}' }} }}\ninclude 'a', 'lib'",
+                          "a/build.gradle": "", "lib/build.gradle": ""})
+    mods = _mods(tmp_path)
+    assert sorted(mods) == ["", "a", "lib"] and _ART not in _all_art(mods)
+
+
+_LIB_EDGE_CASES = {
+    "block head": (
+        ["project(':lib') { }", "if (x) project(':lib') { }"],
+        ["foo.project(':lib') { }", "configure(project(':lib')) { }", "project(':lib').foo { }",
+         "foo(project(':lib')) { }"]),
+    "receiver": (
+        ["project(':lib').dependencies { implementation 'x:y:1' }", "project(':lib').projectDir = file('x')",
+         "def d = project(':lib').buildFileName", "project(':lib').dependencies.add('api', 'x:y:1')"],
+        ["foo.project(':lib').projectDir", "project(':lib').foo", "def p = [project(':lib').projectDir, project(':lib')]",
+         "x = project(':lib').dependencies; y = project(':lib')"]),
+    "task ordering": (
+        ["tasks.register('t') { dependsOn project(':lib') }", "task t { mustRunAfter(project(':lib').tasks.jar) }",
+         "task t { finalizedBy project(':lib') }", "task t { shouldRunAfter project(':lib') }",
+         "task t { dependsOn(projects.lib) }"],
+        ["dependsOn.foo(project(':lib'))", "foo(dependsOn, project(':lib'))", "dependsOn(x).bar(project(':lib'))",
+         "def dependsOn = project(':lib')", "task t { dependsOn(x); def p = project(':lib') }",
+         "foo(dependsOn(x), projects.lib)"]),
+    "evaluationDependsOn": (
+        ["evaluationDependsOn(project(':lib').path)", "rootProject.evaluationDependsOn(project(':lib').path)"],
+        ["evaluationDependsOn(':x').foo(project(':lib'))", "foo.evaluationDependsOnX(project(':lib'))",
+         "def e = evaluationDependsOn; def p = project(':lib')"]),
+}
+
+
+def _lib_edges(mods):
+    out = []
+    for m in mods.values():
+        out += m.project_deps + m.uncertain_project_deps + m.unresolved_project_deps
+    return [e for e in out if e in ("lib", ":lib", "projects.lib")]
+
+
+def _lib_params():
+    for row, (pos, near) in _LIB_EDGE_CASES.items():
+        for k, b in enumerate(pos):
+            yield pytest.param(row, "pos", b, id=f"{row}-pos{k}")
+        for k, b in enumerate(near):
+            yield pytest.param(row, "near", b, id=f"{row}-near{k}")
+
+
+@pytest.mark.parametrize("row,kind,build", list(_lib_params()))
+def test_reference_exclusions_are_exact(tmp_path, row, kind, build):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": build}))
+    edges = _lib_edges(_mods(tmp_path))
+    if kind == "pos":
+        assert edges == [], build
+    else:
+        assert edges, build
+
+
+def test_exclusions_cover_only_the_own_arguments(tmp_path):
+    # the dependency after an excluded call in the same statement, and one in its block, are kept
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": (
+        f"configurations.all {{ exclude(group: 'g', name: 'n').foo('{_S}') }}\n")}))
+    assert _ART in _all_art(_mods(tmp_path))
+    write_tree(tmp_path / "t", dict(_SETTINGS, **{"build.gradle": (
+        f"dependencies {{ testImplementation('x:y:1') {{ because 'z' }}\n implementation '{_S}' }}")}))
+    m = _mods(tmp_path / "t")[""]
+    assert _ART in _arts(m.dependencies) and "y" not in _arts(m.uncertain_dependencies)

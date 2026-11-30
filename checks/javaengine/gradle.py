@@ -1,19 +1,103 @@
 """Gradle build-file reading: one tokenizer for Groovy and Kotlin, statements, accounting.
 
 Build files are only read, never executed. Nothing here raises: text that cannot be matched
-(an unterminated string, an unbalanced bracket) marks the scan as unbalanced and is still
-accounted for, but nothing in it is certain.
+(an unterminated string, an unbalanced bracket, nesting deeper than `_MAX_DEPTH`) marks the scan
+as unbalanced and is still accounted for, but nothing in it is certain.
 
 Accounting is by token: every string literal (also inside `${...}`), group/name map and
 `project`/`projects.`/`findProject` token outside comments is claimed exactly once as certain,
 uncertain, unresolved or excluded for a named reason (see `BuildScan.ledger`).
+
+EXCLUSION TABLE. This table is the only place where something is excluded from accounting; the
+code looks every exclusion up here (`_MATCH` has one matcher per row). An exclusion covers only the
+tokens of its exact shape (a block, or the call's own arguments): never a longer chain such as
+`x.name { }` or `name.foo(...) { }`, never the rest of the statement and never a block the
+statement contains. The same name in another context is not excluded: what it holds stays
+uncertain. In unbalanced text only the complete `test configuration` statement is excluded.
+
+ name                      kind           exact shape                                         allowed context
+ ------------------------- -------------- --------------------------------------------------- --------------------------------------
+ plugins                   block          `plugins { }` (bare name, no arguments)             top level of a script
+ buildscript               block          `buildscript { }`                                   top level; directly in allprojects,
+                                                                                              subprojects or project(':x') blocks
+ pluginManagement          block          `pluginManagement { }`                              settings files only (never a build file)
+ constraints               block          `constraints { }`, `dependencies.constraints { }`   directly in `dependencies { }`; the
+                                                                                              dotted form anywhere
+ components                block          `components { }`                                    directly in `dependencies { }`
+ modules                   block          `modules { }`                                       directly in `dependencies { }`
+ resolutionStrategy        block          `resolutionStrategy { }`,                           the bare form inside a `configurations`
+                                          `configurations.<name>.resolutionStrategy { }`      block; the dotted form anywhere
+ force statement           call           `resolutionStrategy.force ARGS`,                    the first inside a `configurations`
+                                          `configurations.<n>.resolutionStrategy.force ARGS`  block; the second anywhere
+ forcedModules statement   assignment     `resolutionStrategy.forcedModules = RHS` (same two  same as `force statement`
+                                          chains)
+ substitute statement      call           `substitute ARGS` (with a `.using(...)` tail)       inside a `dependencySubstitution { }`
+ exclude statement         call           `exclude ARGS`, `configurations.<n>.exclude ARGS`   the bare form in a dependency's own
+                                                                                              closure or a `configurations` block;
+                                                                                              the dotted form anywhere
+ test configuration        configuration  `<test config> ARGS` (Kotlin: `"<cfg>"(ARGS)`),    directly or nested in `dependencies { }`
+                                          `add("<test config>", ARGS)`
+ classpath                 configuration  `classpath ARGS`                                    in `dependencies { }` of a valid
+                                                                                              `buildscript { }` only (elsewhere it is
+                                                                                              an unknown configuration: uncertain)
+ block head                reference      `project(':x') { }` as the start of a statement     anywhere
+ receiver                  reference      `project(':x').dependencies|projectDir|             anywhere; the call must start the chain
+                                          buildFileName`                                      (or follow rootProject/project/this)
+ task ordering             reference      references inside the own arguments of              anywhere
+                                          `dependsOn|mustRunAfter|shouldRunAfter|finalizedBy`
+ evaluationDependsOn       reference      references inside the own arguments of              anywhere
+                                          `evaluationDependsOn`
 """
 from __future__ import annotations
 
+import operator
 import re
+from bisect import bisect_left
 from dataclasses import dataclass, field, replace
 
 Dep = tuple[str, str, "str | None"]
+
+_MAX_DEPTH = 64        # nesting of brackets and `${` code; deeper text is read as unbalanced
+_MAX_STMT = 3000       # tokens in one statement; a longer one is accounted for but not understood
+_SPAN_LIMIT = 200      # tokens a project(...) argument list may span
+
+
+@dataclass(frozen=True)
+class Exclusion:
+    name: str
+    kind: str       # block | call | assignment | configuration | reference
+    shape: str
+    context: str
+
+
+EXCLUSIONS = (
+    Exclusion("plugins", "block", "plugins { }", "top level of a script"),
+    Exclusion("buildscript", "block", "buildscript { }",
+              "top level, or directly in allprojects, subprojects or a project block"),
+    Exclusion("pluginManagement", "block", "pluginManagement { }", "settings files only"),
+    Exclusion("constraints", "block", "constraints { } | dependencies.constraints { }",
+              "directly in dependencies { }; the dotted form anywhere"),
+    Exclusion("components", "block", "components { }", "directly in dependencies { }"),
+    Exclusion("modules", "block", "modules { }", "directly in dependencies { }"),
+    Exclusion("resolutionStrategy", "block",
+              "resolutionStrategy { } | configurations.<name>.resolutionStrategy { }",
+              "the bare form inside a configurations block"),
+    Exclusion("force statement", "call", "resolutionStrategy.force ARGS", "configurations block"),
+    Exclusion("forcedModules statement", "assignment", "resolutionStrategy.forcedModules = RHS",
+              "configurations block"),
+    Exclusion("substitute statement", "call", "substitute ARGS", "dependencySubstitution block"),
+    Exclusion("exclude statement", "call", "exclude ARGS | configurations.<name>.exclude ARGS",
+              "dependency closure or configurations block"),
+    Exclusion("test configuration", "configuration", "<test config> ARGS | add('<test config>', ARGS)",
+              "dependencies block"),
+    Exclusion("classpath", "configuration", "classpath ARGS", "dependencies block of a valid buildscript"),
+    Exclusion("block head", "reference", "project(':x') { }", "start of a statement"),
+    Exclusion("receiver", "reference", "project(':x').dependencies|projectDir|buildFileName",
+              "the call starts the chain"),
+    Exclusion("task ordering", "reference", "dependsOn|mustRunAfter|shouldRunAfter|finalizedBy ARGS",
+              "own arguments only"),
+    Exclusion("evaluationDependsOn", "reference", "evaluationDependsOn ARGS", "own arguments only"),
+)
 
 
 # -- tokens ---------------------------------------------------------------------------------
@@ -32,12 +116,16 @@ class Token:
     inner: list = field(default_factory=list)      # str: tokens of the code inside ${...}
     snippets: list = field(default_factory=list)   # str: raw text of each interpolation
     index: int = -1    # block: index into Stmt.blocks
+    seq: int = 0       # order of creation; strictly increasing along any token list
+    mate: object = None    # open: the matching close token
+    closed: bool = True    # str: the closing delimiter was found
 
 
 @dataclass
 class Lexed:
     tokens: list
     balanced: bool
+    deep: bool = False     # nesting deeper than _MAX_DEPTH: the tokens are flat, do not build a tree
 
 
 _OPS = sorted(["..<", "==~", "<=>", ">>>", "?.", "?:", "*.", "..", "->", "::", "=~", "==", "!=", "<=",
@@ -52,6 +140,7 @@ _EXPR_KW = frozenset({"return", "in", "is", "as", "case", "when", "if", "while",
 _FORMS = {"single": ("'", "'", False, False), "double": ('"', '"', True, False),
           "triple-single": ("'''", "'''", False, True), "triple-double": ('"""', '"""', True, True),
           "slashy": ("/", "/", True, False), "dollar-slashy": ("$/", "/$", True, True)}
+_SEQ = operator.attrgetter("seq")
 
 
 def _expr_start(prev: Token | None) -> bool:
@@ -66,6 +155,29 @@ class _Lexer:
         self.n = len(text)
         self.kotlin = kotlin
         self.ok = True
+        self.seq = 0
+        self.depth = 0
+        self.deep = False
+
+    def _add(self, toks: list, tok: Token) -> None:
+        tok.seq = self.seq
+        self.seq += 1
+        toks.append(tok)
+
+    def _skip_braces(self, k: int) -> int:
+        """Index of the `}` closing the `${` whose code starts at k (string-unaware), or n."""
+        t, n = self.t, self.n
+        depth = 1
+        while k < n:
+            c = t[k]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return k
+            k += 1
+        return n
 
     def _string(self, i: int, form: str) -> tuple[Token, int]:
         t, n = self.t, self.n
@@ -78,9 +190,11 @@ class _Lexer:
         inner: list[Token] = []
         interp = False
         end_value = None
+        closed = False
         while j < n:
             if t.startswith(closer, j):
                 end_value = j
+                closed = True
                 j += len(closer)
                 break
             c = t[j]
@@ -99,7 +213,14 @@ class _Lexer:
                 continue
             if c == "$" and interp_ok:
                 if t.startswith("${", j):
-                    toks, k = self.lex(j + 2, True)
+                    if self.depth >= _MAX_DEPTH:
+                        self.deep = True
+                        self.ok = False
+                        toks, k = [], self._skip_braces(j + 2)
+                    else:
+                        self.depth += 1
+                        toks, k = self.lex(j + 2, True)
+                        self.depth -= 1
                     if k < n and t[k] == "}":
                         snippets.append(t[j:k + 1])
                         inner.extend(toks)
@@ -130,7 +251,7 @@ class _Lexer:
         if end_value is None:
             end_value = j
         tok = Token("str", t[i:j], i, j, value=t[start:end_value], masked="".join(masked),
-                    form=form, interp=interp, inner=inner, snippets=snippets)
+                    form=form, interp=interp, inner=inner, snippets=snippets, closed=closed)
         return tok, j
 
     def _slashy(self, i: int, prev: Token | None) -> tuple[Token, int] | None:
@@ -141,19 +262,18 @@ class _Lexer:
         if not (_expr_start(prev) or (prev is not None and prev.kind == "id" and i > 0
                                       and t[i - 1] in " \t" and after not in (" ", "\t", "\n", "=", "\r", ""))):
             return None
-        eol = t.find("\n", i)
-        line = t[i + 1:eol if eol >= 0 else self.n]
-        k = 0
-        while k < len(line):
-            if line[k] == "\\" and line[k + 1:k + 2] == "/":
-                k += 2
+        # the closing slash is the next unescaped one on the same line; `find` bounded by that slash
+        # keeps this linear (copying the rest of a long line per candidate was quadratic)
+        j = i + 1
+        while True:
+            e = t.find("/", j)
+            if e < 0:
+                return None
+            if e > i + 1 and t[e - 1] == "\\":
+                j = e + 1
                 continue
-            if line[k] == "/":
-                break
-            k += 1
-        else:
-            return None
-        if k == 0:
+            break
+        if e == i + 1 or t.find("\n", i + 1, e) >= 0:
             return None
         ok = self.ok
         tok, j = self._string(i, "slashy")
@@ -170,7 +290,7 @@ class _Lexer:
         while i < n:
             c = t[i]
             if c == "\n":
-                toks.append(Token("nl", "\n", i, i + 1))
+                self._add(toks, Token("nl", "\n", i, i + 1))
                 i += 1
                 continue
             if c in " \t\r\f\v":
@@ -190,8 +310,8 @@ class _Lexer:
                     end = n
                 else:
                     end = e + 2
-                if "\n" in t[i:end]:
-                    toks.append(Token("nl", "\n", i, i))
+                if t.find("\n", i, end) >= 0:
+                    self._add(toks, Token("nl", "\n", i, i))
                 i = end
                 continue
             prev = toks[-1] if toks else None
@@ -201,49 +321,55 @@ class _Lexer:
                 else:
                     form = "double" if c == '"' else "single"
                 tok, i = self._string(i, form)
-                toks.append(tok)
+                self._add(toks, tok)
                 continue
             if not self.kotlin and (c == "/" or t.startswith("$/", i)):
                 got = self._slashy(i, prev)
                 if got:
-                    toks.append(got[0])
+                    self._add(toks, got[0])
                     i = got[1]
                     continue
             if c == "`":
                 e = t.find("`", i + 1)
                 nl = t.find("\n", i + 1)
                 if e > 0 and (nl < 0 or e < nl):
-                    toks.append(Token("id", t[i:e + 1], i, e + 1, name=t[i + 1:e]))
+                    self._add(toks, Token("id", t[i:e + 1], i, e + 1, name=t[i + 1:e]))
                     i = e + 1
                     continue
             m = _ID.match(t, i)
             if m:
-                toks.append(Token("id", m.group(0), i, m.end(), name=m.group(0)))
+                self._add(toks, Token("id", m.group(0), i, m.end(), name=m.group(0)))
                 i = m.end()
                 continue
             m = _NUM.match(t, i) if c.isdigit() else None
             if m:
-                toks.append(Token("num", m.group(0), i, m.end()))
+                self._add(toks, Token("num", m.group(0), i, m.end()))
                 i = m.end()
                 continue
             if c in "([{":
                 tok = Token("open", c, i, i + 1)
-                toks.append(tok)
+                self._add(toks, tok)
                 stack.append(tok)
+                self.depth += 1
+                if self.depth > _MAX_DEPTH:
+                    self.deep = True
+                    self.ok = False
                 i += 1
                 continue
             if c in ")]}":
                 if c == "}" and nested and not stack:
                     return toks, i
-                toks.append(Token("close", c, i, i + 1))
+                tok = Token("close", c, i, i + 1)
+                self._add(toks, tok)
                 if stack and _PAIR[stack[-1].text] == c:
-                    stack.pop()
+                    stack.pop().mate = tok
+                    self.depth -= 1
                 else:
                     self.ok = False
                 i += 1
                 continue
             if c == ";":
-                toks.append(Token("semi", ";", i, i + 1))
+                self._add(toks, Token("semi", ";", i, i + 1))
                 i += 1
                 continue
             for op in _OPS:
@@ -251,18 +377,25 @@ class _Lexer:
                     break
             else:
                 op = c
-            toks.append(Token("op", op, i, i + len(op)))
+            self._add(toks, Token("op", op, i, i + len(op)))
             i += len(op)
+        self.depth -= len(stack)
         if stack or nested:
             self.ok = False
         return toks, i
 
 
+def _strip_bom(text: str) -> str:
+    return text[1:] if text.startswith("﻿") else text
+
+
 def tokenize(text: str, kotlin: bool = False) -> Lexed:
-    """Tokens of Groovy or Kotlin build text (comments dropped). Never raises."""
-    lexer = _Lexer(text, kotlin)
+    """Tokens of Groovy or Kotlin build text (comments dropped). Never raises.
+
+    A leading byte order mark is dropped first: token positions are relative to the stripped text."""
+    lexer = _Lexer(_strip_bom(text), kotlin)
     toks, _ = lexer.lex(0, False)
-    return Lexed(toks, lexer.ok)
+    return Lexed(toks, lexer.ok and not lexer.deep, lexer.deep)
 
 
 # -- statements -------------------------------------------------------------------------------
@@ -280,6 +413,7 @@ class Stmt:
     toks: list            # a nested `{...}` is one "block" token (index into blocks)
     blocks: list
     controlled: bool = False
+    cache: dict = field(default_factory=dict)
 
 
 _CONTROL = frozenset({"if", "else", "for", "while", "when", "switch", "try", "catch", "finally", "do"})
@@ -292,16 +426,11 @@ def _is_open(t: Token, ch: str | None = None) -> bool:
 
 def _match(T: list, i: int) -> int | None:
     """Index of the `)`/`]` closing the `(`/`[` at T[i] (statement-level brackets only)."""
-    depth = 0
-    for j in range(i, len(T)):
-        t = T[j]
-        if t.kind == "open" and t.text in "([":
-            depth += 1
-        elif t.kind == "close" and t.text in ")]":
-            depth -= 1
-            if depth == 0:
-                return j
-    return None
+    mate = T[i].mate
+    if mate is None:
+        return None
+    j = bisect_left(T, mate.seq, i + 1, len(T), key=_SEQ)
+    return j if j < len(T) and T[j] is mate else None
 
 
 def _control_prefix_end(T: list) -> int:
@@ -337,18 +466,19 @@ def _needs_body(cur: list) -> bool:
     return False
 
 
-def _continues(cur: list, tokens: list, i: int) -> bool:
-    """True when the newline at tokens[i] does not end the statement `cur`."""
+def _continues(cur: list, tokens: list, j: int) -> bool:
+    """True when the newline run that ends before tokens[j] does not end the statement `cur`."""
+    if cur[0].kind == "id" and cur[0].name in ("import", "package"):
+        return False                       # an import or package line always ends at its newline
     last = cur[-1]
     if last.kind == "op" and last.text not in ("++", "--"):
-        return True
-    n = len(tokens)
-    j = i + 1
-    while j < n and tokens[j].kind == "nl":
-        j += 1
+        postfix = last.text == "?" or (last.text == "!" and len(cur) >= 2 and cur[-2].kind == "op"
+                                       and cur[-2].text == "!" and cur[-2].end == last.pos)
+        if not postfix:                    # `!!` and `?` after a value are postfix: no continuation
+            return True
     if _needs_body(cur):
         return True
-    if j >= n:
+    if j >= len(tokens):
         return False
     nxt = tokens[j]
     if nxt.kind == "op" and nxt.text not in ("!", "@", "++", "--", "~"):
@@ -380,7 +510,7 @@ def _parse(tokens: list, i: int, nested: bool) -> tuple[list, int, bool]:
             sub, j, closed = _parse(tokens, i + 1, True)
             end = tokens[j - 1].end if closed else (tokens[j - 1].end if j > i + 1 else t.end)
             blocks.append(Block(t.pos, end, sub, closed))
-            cur.append(Token("block", "{}", t.pos, end, index=len(blocks) - 1))
+            cur.append(Token("block", "{}", t.pos, end, index=len(blocks) - 1, seq=t.seq))
             i = j
             continue
         if k == "close" and t.text == "}":
@@ -396,8 +526,13 @@ def _parse(tokens: list, i: int, nested: bool) -> tuple[list, int, bool]:
             depth = max(0, depth - 1)
             cur.append(t)
         elif k == "nl":
-            if depth == 0 and cur and not _continues(cur, tokens, i):
+            j = i + 1
+            while j < n and tokens[j].kind == "nl":
+                j += 1
+            if depth == 0 and cur and not _continues(cur, tokens, j):
                 finish()
+            i = j          # the whole run of newlines is decided once (a long run was quadratic)
+            continue
         elif k == "semi":
             if depth == 0:
                 finish()
@@ -434,6 +569,16 @@ class ApplyFrom:
     heads: tuple[str, ...]
     written: str
     literal: str | None
+    receiver: str | None = None     # None: this module, ":": the root project, a path, "?": unreadable
+
+
+@dataclass
+class WarClaim:
+    """The `war` plugin applied (`plugins { war }`, `apply plugin: 'war'`, `apply<WarPlugin>()`)."""
+    heads: tuple[str, ...]
+    certain: bool
+    receiver: str | None = None
+    pos: int = 0
 
 
 @dataclass
@@ -442,10 +587,11 @@ class BuildScan:
     nonlit: list
     aliases: list
     applies: list
-    war: bool
+    wars: list
     balanced: bool
     ledger: dict = field(default_factory=dict)   # token pos -> "certain"|"uncertain"|"unresolved"|"excluded:<reason>"
     duplicates: int = 0                          # tokens claimed more than once (a bug when non-zero)
+    issues: list = field(default_factory=list)   # notes the caller prefixes with the file name
 
 
 @dataclass
@@ -455,14 +601,13 @@ class Settings:
     renames: dict = field(default_factory=dict)     # path tuple -> literal build file name
     included: list = field(default_factory=list)    # includeBuild directories as written
     issues: list = field(default_factory=list)
+    catalogs: list = field(default_factory=list)    # version catalog names other than `libs`
+    balanced: bool = True
 
 
 _PLAIN = re.compile(r"[A-Za-z0-9_.\-]+")
 _LETTER = re.compile(r"[A-Za-z]")
 _CERTAIN_CONFIGS = frozenset({"implementation", "api", "compile", "runtime", "runtimeOnly"})
-_EXCL_BLOCKS = frozenset({"buildscript", "plugins", "pluginManagement", "constraints", "resolutionStrategy",
-                          "modules", "components"})
-_EXCL_STMT = frozenset({"exclude", "force", "forcedModules", "substitute"})
 _NOTE_SKIP = frozenset({"attribute", "attributes", "because", "version", "capabilities",
                         "requireCapability", "exclude", "println", "print", "it"})
 _NONDEP_CALLS = frozenset({"files", "fileTree", "gradleApi", "localGroovy", "kotlin", "embeddedKotlin",
@@ -470,18 +615,21 @@ _NONDEP_CALLS = frozenset({"files", "fileTree", "gradleApi", "localGroovy", "kot
 _DECL = frozenset({"def", "val", "var", "final", "fun", "class", "const", "lateinit", "private", "public",
                    "protected", "static", "import", "package", "interface", "object", "enum"})
 _TASK_ORDER = frozenset({"dependsOn", "mustRunAfter", "shouldRunAfter", "finalizedBy"})
+_TASK_ROWS = {**{n: "task ordering" for n in _TASK_ORDER}, "evaluationDependsOn": "evaluationDependsOn"}
 _ASSIGN = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="})
 _MAP_KEYS = frozenset({"group", "name", "version", "classifier", "ext"})
 _REF_RECEIVERS = frozenset({"dependencies", "projectDir", "buildFileName"})
 _OK_CONFIGS = frozenset({"default", "runtimeElements", "apiElements"})
-_IGNORED_HEADS = frozenset({"buildscript", "plugins", "pluginManagement"})
 _PROJECT_HEAD = re.compile(r"""^project\(["']:?([\w:.\-/]*)["']\)$""")
+_QUOTED = re.compile(r"""(['"])([^'"\n\\]{3,300}?)\1""")
+_RAW_REF = re.compile(r"""\b(?:project|findProject)\s*\(\s*(?:path\s*[:=]\s*)?(['"])(:?[\w:.\-/]*)\1""")
+_RAW_TYPED = re.compile(r"\bprojects((?:\.[A-Za-z_]\w*)+)")
+_RAW_MAP = re.compile(r"""\b(?:group|name)\s*[:=]\s*(['"])([A-Za-z0-9_.\-]+)\1\s*,\s*(?:group|name)\s*[:=]\s*(['"])([A-Za-z0-9_.\-]+)\3""")
 
 
 def is_test_config(cfg: str) -> bool:
     return (cfg.startswith(("test", "androidTest"))
-            or cfg.endswith(("TestImplementation", "TestRuntimeOnly", "TestCompileOnly"))
-            or cfg == "classpath")
+            or cfg.endswith(("TestImplementation", "TestRuntimeOnly", "TestCompileOnly")))
 
 
 def camel(segment: str) -> str:
@@ -491,8 +639,6 @@ def camel(segment: str) -> str:
 
 def classify_heads(outer: tuple[str, ...]) -> tuple[str, str]:
     """How a dependencies block nested in the `outer` block heads is owned."""
-    if any(h in _IGNORED_HEADS for h in outer):
-        return "ignore", ""
     if not outer:
         return "own", ""
     if outer == ("allprojects",):
@@ -609,6 +755,8 @@ def _simple_ref(T: list, lo: int, hi: int) -> bool:
 def _project_args(T: list, lo: int, hi: int):
     """Arguments of project(...) between lo and hi (exclusive of the brackets):
     (path, configuration ok) when the path is one plain string, else None."""
+    if hi - lo > _SPAN_LIMIT:
+        return None
     parts = _split_commas(T, lo, hi)
     if not parts or len(parts) > 2:
         return None
@@ -665,18 +813,233 @@ class _Parsed:
     clean: bool = True
 
 
+# -- exclusion matchers (one per row of EXCLUSIONS) -------------------------------------------------
+# Statement rows: (analyzer, stmt, names, ci, ctx) -> (lo, hi) token range to exclude, or None.
+# Reference rows: (analyzer, stmt, i, end) -> True, i being the `project` token and end its `)`.
+
+def _top(c: _Ctx) -> bool:
+    return c.mode == "general" and not c.heads and not c.nested
+
+
+def _buildscript_ctx(c: _Ctx) -> bool:
+    if c.mode != "general" or c.nested:
+        return False
+    h = c.heads
+    return h == () or h in (("allprojects",), ("subprojects",)) or (len(h) == 1 and bool(_PROJECT_HEAD.match(h[0])))
+
+
+def _cfg_ctx(c: _Ctx) -> bool:
+    h = c.heads
+    if c.mode != "general" or not h:
+        return False
+    last = h[-1]
+    return last == "configurations" or last.startswith("configurations.") or (len(h) >= 2 and h[-2] == "configurations")
+
+
+def _direct_deps(c: _Ctx) -> bool:
+    return c.mode == "deps" and not c.nested and not c.exempt
+
+
+def _bare(T: list, name: str) -> bool:
+    return len(T) == 2 and T[0].kind == "id" and T[0].name == name and T[1].kind == "block"
+
+
+def _call_args(T: list, ci: int):
+    """Own arguments of the call whose name ends before T[ci]: (lo, hi) excluding a trailing block,
+    or None when something else follows the call (a longer chain) or T[ci] cannot start arguments."""
+    n = len(T)
+    end = n - 1 if n > ci and T[n - 1].kind == "block" else n
+    if ci >= end:
+        return ci, ci
+    t = T[ci]
+    if _is_open(t, "("):
+        m = _match(T, ci)
+        return (ci, end) if m is not None and m == end - 1 else None
+    if t.kind == "op":
+        return None
+    return ci, end
+
+
+def _x_plugins(a, st, names, ci, c):
+    return (0, len(st.toks)) if _bare(st.toks, "plugins") and _top(c) else None
+
+
+def _x_buildscript(a, st, names, ci, c):
+    return (0, len(st.toks)) if _bare(st.toks, "buildscript") and _buildscript_ctx(c) else None
+
+
+def _x_plugin_management(a, st, names, ci, c):
+    return None     # settings files only: `scan_settings` reads no dependencies, a build file never matches
+
+
+def _x_constraints(a, st, names, ci, c):
+    T = st.toks
+    if _bare(T, "constraints") and _direct_deps(c):
+        return 0, len(T)
+    if names == ["dependencies", "constraints"] and len(T) == 4 and T[3].kind == "block" and c.mode == "general":
+        return 0, len(T)
+    return None
+
+
+def _x_components(a, st, names, ci, c):
+    return (0, len(st.toks)) if _bare(st.toks, "components") and _direct_deps(c) else None
+
+
+def _x_modules(a, st, names, ci, c):
+    return (0, len(st.toks)) if _bare(st.toks, "modules") and _direct_deps(c) else None
+
+
+def _x_resolution_strategy(a, st, names, ci, c):
+    T = st.toks
+    if _bare(T, "resolutionStrategy") and _cfg_ctx(c):
+        return 0, len(T)
+    if len(names) == 3 and names[0] == "configurations" and names[2] == "resolutionStrategy" \
+            and len(T) == 6 and T[5].kind == "block":
+        return 0, len(T)
+    return None
+
+
+def _strategy_chain(names: list, last: str, c: _Ctx) -> bool:
+    return (names == ["resolutionStrategy", last] and _cfg_ctx(c)) or (
+        len(names) == 4 and names[0] == "configurations" and names[2:] == ["resolutionStrategy", last])
+
+
+def _x_force(a, st, names, ci, c):
+    return _call_args(st.toks, ci) if _strategy_chain(names, "force", c) else None
+
+
+def _x_forced_modules(a, st, names, ci, c):
+    T = st.toks
+    if _strategy_chain(names, "forcedModules", c) and ci < len(T) and T[ci].kind == "op" \
+            and T[ci].text in ("=", "+="):
+        return ci + 1, len(T)
+    return None
+
+
+def _x_substitute(a, st, names, ci, c):
+    if names == ["substitute"] and c.mode == "general" and c.heads \
+            and c.heads[-1].rsplit(".", 1)[-1] == "dependencySubstitution":
+        return ci, len(st.toks)
+    return None
+
+
+def _x_exclude(a, st, names, ci, c):
+    ok = (names == ["exclude"] and (c.exempt or _cfg_ctx(c))) or (
+        len(names) == 3 and names[0] == "configurations" and names[2] == "exclude")
+    return _call_args(st.toks, ci) if ok else None
+
+
+def _add_test_span(a, st, ctx):
+    """Own arguments of `add("<test config>", ...)` (a dependency handler call), or None."""
+    T = st.toks
+    ai = a._add_index(T, ctx)
+    if ai is None:
+        return None
+    lo, hi = ai + 1, len(T)
+    if lo < hi and _is_open(T[lo], "("):
+        m = _match(T, lo)
+        if m is None:
+            return None
+        hi = m + 1
+        items = _split_commas(T, lo + 1, m)
+    else:
+        items = _split_commas(T, lo, hi)
+    if len(items) < 2:
+        return None
+    first = _plain_str(T, *items[0])
+    if first is not None and is_test_config(first.value):
+        return lo, hi
+    return None
+
+
+def _x_test_config(a, st, names, ci, c):
+    T = st.toks
+    if c.mode == "deps" and len(names) == 1 and is_test_config(names[0]):
+        if a.unbalanced:    # only a complete statement: the name and its one literal on the same line
+            rest = T[ci:]
+            plain = (len(rest) == 1 and rest[0].kind == "str" and not rest[0].interp) or (
+                len(rest) == 3 and _is_open(rest[0], "(") and rest[1].kind == "str" and not rest[1].interp
+                and rest[2].text == ")")
+            return (ci, len(T)) if plain else None
+        return _call_args(T, ci)
+    if a.unbalanced:
+        return None
+    return _add_test_span(a, st, c)
+
+
+def _x_classpath(a, st, names, ci, c):
+    h = c.heads
+    if c.mode == "deps" and names == ["classpath"] and h and h[-1] == "buildscript" \
+            and _buildscript_ctx(_Ctx(heads=h[:-1])):
+        return _call_args(st.toks, ci)
+    return None
+
+
+def _chain_starts(T: list, i: int) -> bool:
+    """True when the `project` token at T[i] starts its chain (or follows rootProject/project/this)."""
+    if i == 0 or not (T[i - 1].kind == "op" and T[i - 1].text in (".", "?.")):
+        return True
+    return (i >= 2 and T[i - 2].kind == "id" and T[i - 2].name in ("rootProject", "project", "this")
+            and (i == 2 or not (T[i - 3].kind == "op" and T[i - 3].text in (".", "?."))))
+
+
+def _r_block_head(a, st, i, end):
+    T = st.toks
+    return i == _control_prefix_end(T) and end + 1 < len(T) and T[end + 1].kind == "block"
+
+
+def _r_receiver(a, st, i, end):
+    T = st.toks
+    return (end + 2 < len(T) and T[end + 1].kind == "op" and T[end + 1].text in (".", "?.")
+            and T[end + 2].kind == "id" and T[end + 2].name in _REF_RECEIVERS and _chain_starts(T, i))
+
+
+def _r_task_ordering(a, st, i, end):
+    return a._task_cover(st)[i] == "task ordering"
+
+
+def _r_evaluation_depends_on(a, st, i, end):
+    return a._task_cover(st)[i] == "evaluationDependsOn"
+
+
+_MATCH = {
+    "plugins": _x_plugins, "buildscript": _x_buildscript, "pluginManagement": _x_plugin_management,
+    "constraints": _x_constraints, "components": _x_components, "modules": _x_modules,
+    "resolutionStrategy": _x_resolution_strategy, "force statement": _x_force,
+    "forcedModules statement": _x_forced_modules, "substitute statement": _x_substitute,
+    "exclude statement": _x_exclude, "test configuration": _x_test_config,
+    "classpath": _x_classpath, "block head": _r_block_head, "receiver": _r_receiver,
+    "task ordering": _r_task_ordering, "evaluationDependsOn": _r_evaluation_depends_on,
+}
+assert set(_MATCH) == {row.name for row in EXCLUSIONS}, "every exclusion row needs exactly one matcher"
+_STMT_ROWS = tuple(r for r in EXCLUSIONS if r.kind != "reference")
+_REF_ROWS = tuple(r for r in EXCLUSIONS if r.kind == "reference")
+
+
+def _is_war_id(t: Token) -> bool:
+    return (t.kind == "id" and t.name == "war") or (t.kind == "str" and not t.interp and t.value == "war")
+
+
 class _Analyzer:
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, catalogs=frozenset({"libs"}), balanced: bool = True) -> None:
         self.text = text
+        self.catalogs = frozenset(catalogs) | {"libs"}
+        self.unbalanced = not balanced
         self.claims: list[Claim] = []
         self.nonlit: list[str] = []
         self.aliases: set[str] = set()
         self.applies: list[ApplyFrom] = []
-        self.war = False
+        self.wars: list[WarClaim] = []
+        self.issues: list[str] = []
         self.ledger: dict[int, str] = {}
         self.dups = 0
+        self._apply_seen: set[int] = set()
 
     # -- bookkeeping --------------------------------------------------------------------------
+    def _issue(self, msg: str) -> None:
+        if msg not in self.issues:
+            self.issues.append(msg)
+
     def _mark(self, toks: list, status: str) -> None:
         for t in toks:
             if t.pos in self.ledger:
@@ -737,8 +1100,14 @@ class _Analyzer:
         T = st.toks
         if not T:
             return
+        if ctx.mode == "deps":
+            self._aliases(T)
         if ctx.excluded:
             self.leftover(st, 0, len(T), ctx)
+            return
+        if len(T) > _MAX_STMT:
+            self._issue(f"a statement longer than {_MAX_STMT} tokens was not read; its contents are uncertain")
+            self.leftover(st, 0, len(T), replace(ctx, nested=True))
             return
         if T[0].kind == "id":
             names, ci = _chain(T)
@@ -746,18 +1115,16 @@ class _Analyzer:
             names, ci = [T[0].value], 1
         else:
             names, ci = [], 0
-        if ctx.mode == "deps":
-            self._aliases(T)
-        if names == ["plugins"] and ctx.heads == () and ctx.mode == "general":
-            self.war = self.war or any(self._has_war(b.stmts) for b in st.blocks)
-        reason = self._exclusion(T, names, ctx)
-        if reason:
-            self.leftover(st, 0, len(T), replace(ctx, excluded=reason))
+        self._apply_calls(st, ctx)
+        if _bare(T, "plugins"):
+            self._plugins_war(st, ctx)
+        hit = self._exclusion(st, names, ci, ctx)
+        if hit:
+            self._apply_exclusion(st, ctx, *hit)
             return
-        if names == ["apply"]:
-            self._apply(st, ci, ctx)
         ai = self._add_index(T, ctx)
         if ai is not None:
+            self._aliases(T)
             self._add(st, ctx, ai)
             return
         if ctx.mode == "general":
@@ -772,37 +1139,53 @@ class _Analyzer:
             return
         self._dep_statement(st, ctx, names, ci)
 
-    def _exclusion(self, T: list, names: list, ctx: _Ctx) -> str | None:
-        if not names:
-            return None
-        first = names[0]
-        if first in _EXCL_BLOCKS and (first == "resolutionStrategy" or any(t.kind == "block" for t in T)):
-            return first
-        if names[-1] in _EXCL_STMT:
-            return f"{names[-1]} statement"
-        if ctx.mode == "deps" and len(names) == 1 and is_test_config(first):
-            return "test configuration"
+    def _exclusion(self, st: Stmt, names: list, ci: int, ctx: _Ctx):
+        for row in _STMT_ROWS:
+            if self.unbalanced and row.name != "test configuration":
+                continue
+            span = _MATCH[row.name](self, st, names, ci, ctx)
+            if span is not None:
+                return row, span
         return None
 
-    def _has_war(self, stmts: list) -> bool:
-        for st in stmts:
-            for t in st.toks:
-                if (t.kind == "id" and t.name == "war") or (t.kind == "str" and t.masked == "war"):
-                    return True
-            if any(self._has_war(b.stmts) for b in st.blocks):
-                return True
-        return False
+    def _apply_exclusion(self, st: Stmt, ctx: _Ctx, row: Exclusion, span: tuple[int, int]) -> None:
+        T = st.toks
+        lo, hi = span
+        n = len(T)
+        if lo > 0:
+            self.leftover(st, 0, lo, ctx)
+        self.leftover(st, lo, hi, replace(ctx, excluded=row.name))
+        if hi >= n:
+            return
+        if hi == n - 1 and T[hi].kind == "block":
+            if ctx.mode == "deps":
+                c2 = replace(ctx, nested=True, exempt=row.kind == "configuration")
+                self.walk(st.blocks[T[hi].index].stmts, c2)
+            else:
+                self._block(st, hi, ctx)
+        else:
+            self.leftover(st, hi, n, ctx)
 
+    # -- aliases -------------------------------------------------------------------------------
     def _aliases(self, T: list) -> None:
-        for i, t in enumerate(T):
-            if t.kind == "id" and t.name == "libs" and i + 2 < len(T) and T[i + 1].text == "." \
-                    and T[i + 2].kind == "id" and T[i + 2].name != "plugins" \
-                    and (i == 1 or (T[i - 1].text == "(" and (i == 2 or T[i - 2].name in (
-                        "platform", "enforcedPlatform")))):
-                names = ["libs"]
+        work = [T]
+        while work:
+            toks = work.pop()
+            for i, t in enumerate(toks):
+                if t.kind == "str" and t.inner:
+                    work.append(t.inner)
+                    continue
+                if t.kind != "id" or t.name not in self.catalogs:
+                    continue
+                if i and toks[i - 1].kind == "op" and toks[i - 1].text in (".", "?.", "*."):
+                    continue
+                if not (i + 2 < len(toks) and toks[i + 1].kind == "op" and toks[i + 1].text == "."
+                        and toks[i + 2].kind == "id") or toks[i + 2].name in ("plugins", "versions"):
+                    continue
+                names = [t.name]
                 j = i + 1
-                while j + 1 < len(T) and T[j].text == "." and T[j + 1].kind == "id":
-                    names.append(T[j + 1].name)
+                while j + 1 < len(toks) and toks[j].kind == "op" and toks[j].text == "." and toks[j + 1].kind == "id":
+                    names.append(toks[j + 1].name)
                     j += 2
                 self.aliases.add(".".join(names))
 
@@ -825,28 +1208,169 @@ class _Analyzer:
             return (f"project('{path[1:] if path.startswith(':') else path}')",), path
         return None
 
-    # -- apply / add ----------------------------------------------------------------------------
-    def _apply(self, st: Stmt, ci: int, ctx: _Ctx) -> None:
+    # -- the war plugin and apply ------------------------------------------------------------------
+    def _war(self, ctx: _Ctx, certain: bool, receiver: str | None, pos: int) -> None:
+        certain = certain and not ctx.nested and "?control" not in ctx.heads and not self.unbalanced
+        self.wars.append(WarClaim(ctx.heads, certain, receiver, pos))
+
+    def _plugins_war(self, st: Stmt, ctx: _Ctx) -> None:
+        """`war` inside a `plugins { }` block. Only the plain forms at the top of a script are certain."""
         T = st.toks
-        lo, hi = ci, len(T)
-        if lo < hi and _is_open(T[lo], "("):
-            m = _match(T, lo)
-            if m is not None:
-                lo, hi = lo + 1, m
+        top = _top(ctx)
+        for s in st.blocks[T[1].index].stmts:
+            toks = s.toks
+            if not any(_is_war_id(t) for t in toks):
+                continue
+            rest: list = []
+            plain = False
+            if len(toks) == 1:
+                plain = _is_war_id(toks[0])
+            elif toks[0].kind == "id" and toks[0].name == "id":
+                if toks[1].kind == "str" and _is_war_id(toks[1]):
+                    plain, rest = True, toks[2:]
+                elif len(toks) >= 4 and _is_open(toks[1], "(") and _is_war_id(toks[2]) and toks[3].text == ")":
+                    plain, rest = True, toks[4:]
+            if any(t.kind == "id" and t.name == "apply" for t in rest):
+                plain = False          # `apply false`: declared, not applied
+            self._war(ctx, plain and top, None, toks[0].pos)
+
+    def _apply_receiver(self, T: list, i: int) -> str | None:
+        """Receiver of the `apply` token at T[i]: None (this project), ":" (root), a path, "?" (unreadable)."""
+        if i == 0:
+            return None
+        if not (T[i - 1].kind == "op" and T[i - 1].text in (".", "?.")):
+            return "?"
+        R = T[:i - 1]
+        if not R:
+            return "?"
+        if len(R) >= 4 and R[0].kind == "id" and R[0].name == "project" and _is_open(R[1], "(") \
+                and R[2].kind == "str" and not R[2].interp and R[3].text == ")":
+            tail = R[4:]
+            ok = not tail or (len(tail) == 2 and tail[0].text in (".", "?.") and tail[1].kind == "id"
+                              and tail[1].name == "pluginManager")
+            return R[2].value if ok and R[2].value.strip(":") else (":" if ok else "?")
+        words = []
+        for k, t in enumerate(R):
+            if k % 2 == 0 and t.kind == "id":
+                words.append(t.name)
+            elif k % 2 == 1 and t.kind == "op" and t.text in (".", "?."):
+                continue
+            else:
+                return "?"
+        if len(R) % 2 == 0:
+            return "?"
+        own = (["project"], ["this"], ["pluginManager"], ["project", "pluginManager"], ["this", "pluginManager"])
+        if words in own:
+            return None
+        if words in (["rootProject"], ["rootProject", "pluginManager"]):
+            return ":"
+        return "?"
+
+    def _is_war_plugin_ref(self, T: list, lo: int, hi: int) -> bool:
+        return any(t.kind == "id" and t.name == "WarPlugin" for t in T[lo:hi])
+
+    def _apply_calls(self, st: Stmt, ctx: _Ctx) -> None:
+        T = st.toks
+        n = len(T)
+        for i, t in enumerate(T):
+            if t.kind != "id" or t.name != "apply" or t.pos in self._apply_seen or i + 1 >= n:
+                continue
+            if i and not (T[i - 1].kind == "op" and T[i - 1].text in (".", "?.")):
+                continue
+            nxt = T[i + 1]
+            lo = hi = blk = None
+            generic = None
+            if _is_open(nxt, "("):
+                m = _match(T, i + 1)
+                lo, hi = i + 2, (m if m is not None else n)
+            elif nxt.kind == "block":
+                blk = nxt
+            elif nxt.kind == "op" and nxt.text == "<":
+                j = i + 2
+                while j < n and not (T[j].kind == "op" and T[j].text == ">"):
+                    j += 1
+                generic = (i + 2, j)
+                if j + 1 < n and _is_open(T[j + 1], "("):
+                    m = _match(T, j + 1)
+                    lo, hi = j + 2, (m if m is not None else n)
+            elif nxt.kind in ("id", "str") and not (i + 2 < n and T[i + 2].kind == "op" and T[i + 2].text in _ASSIGN):
+                end = n - 1 if T[n - 1].kind == "block" else n
+                lo, hi = i + 1, end
+            else:
+                continue
+            self._apply_seen.add(t.pos)
+            receiver = self._apply_receiver(T, i)
+            if generic is not None and self._is_war_plugin_ref(T, *generic):
+                self._war(ctx, True, receiver, t.pos)
+            if lo is not None:
+                self._apply_args(st, lo, hi, receiver, ctx, t.pos)
+            if blk is not None:
+                self._apply_block(st.blocks[blk.index], receiver, ctx, t.pos)
+
+    def _from_value(self, T: list, va: int, vb: int):
+        tok = _plain_str(T, va, vb)
+        if tok is None and vb - va == 4 and T[va].kind == "id" and T[va].name == "file" \
+                and _is_open(T[va + 1], "(") and T[va + 3].text == ")":
+            tok = _plain_str(T, va + 2, va + 3)
+        literal = tok.value if tok is not None and tok.value.strip() and "\\" not in tok.value else None
+        return literal
+
+    def _apply_args(self, st: Stmt, lo: int, hi: int, receiver, ctx: _Ctx, pos: int) -> None:
+        T = st.toks
+        pairs = []
         for a, b in _split_commas(T, lo, hi):
             pair = _as_pair(T, a, b)
-            if not pair:
-                continue
-            key, _, va, vb = pair
-            if key == "from":
-                tok = _plain_str(T, va, vb)
-                literal = tok.value if tok is not None and tok.value.strip() and "\\" not in tok.value else None
-                self.applies.append(ApplyFrom(ctx.heads, self.src(T, va, vb), literal))
-            elif key == "plugin":
-                tok = _plain_str(T, va, vb)
-                if tok is not None and tok.value == "war":
-                    self.war = True
+            pairs.append((pair, a, b))
+        for pair, a, b in pairs:
+            if pair and pair[0] == "to":
+                receiver = "?"
+        for pair, a, b in pairs:
+            if pair:
+                key, _, va, vb = pair
+                if key == "from":
+                    self.applies.append(ApplyFrom(ctx.heads, self.src(T, va, vb), self._from_value(T, va, vb), receiver))
+                elif key in ("plugin", "id"):
+                    self._apply_plugin(T, va, vb, receiver, ctx, pos)
+                elif key != "to":
+                    self._issue(f"apply argument not understood: {self.src(T, a, b)}")
+            elif b - a == 1 and T[a].kind == "block":
+                self._apply_block(st.blocks[T[a].index], receiver, ctx, pos)
+            else:
+                self._apply_plugin(T, a, b, receiver, ctx, pos)
 
+    def _apply_plugin(self, T: list, a: int, b: int, receiver, ctx: _Ctx, pos: int) -> None:
+        tok = _plain_str(T, a, b)
+        if tok is not None:
+            if tok.value == "war":
+                self._war(ctx, True, receiver, pos)
+            return
+        if self._is_war_plugin_ref(T, a, b):
+            self._war(ctx, True, receiver, pos)
+            return
+        self._war(ctx, False, receiver, pos)
+        self._issue(f"apply argument not understood: {self.src(T, a, b)}")
+
+    def _apply_block(self, blk: Block, receiver, ctx: _Ctx, pos: int) -> None:
+        if any(s.toks and s.toks[0].kind == "id" and s.toks[0].name in ("to", "target") for s in blk.stmts):
+            receiver = "?"
+        for s in blk.stmts:
+            S = s.toks
+            if not S or S[0].kind != "id":
+                continue
+            n = len(S)
+            lo, hi = 1, (n - 1 if S[n - 1].kind == "block" else n)
+            if lo < hi and _is_open(S[lo], "("):
+                m = _match(S, lo)
+                if m is not None:
+                    lo, hi = lo + 1, m
+            name = S[0].name
+            if name == "from" and lo < hi:
+                self.applies.append(ApplyFrom(ctx.heads, _src(self.text, S, lo, hi),
+                                              self._from_value(S, lo, hi), receiver))
+            elif name in ("plugin", "type") and lo < hi:
+                self._apply_plugin(S, lo, hi, receiver, ctx, pos)
+
+    # -- add ------------------------------------------------------------------------------------
     def _add_index(self, T: list, ctx: _Ctx) -> int | None:
         for i, t in enumerate(T):
             if t.kind != "id" or t.name != "add" or i + 1 >= len(T):
@@ -894,10 +1418,6 @@ class _Analyzer:
         if items:
             start = items[0][0]
             if len(items) >= 2:
-                first = _plain_str(T, *items[0])
-                if first is not None and is_test_config(first.value):
-                    self.leftover(st, lo, len(T), replace(c2, excluded="test configuration"))
-                    return
                 self.leftover(st, items[0][0], items[0][1], c2)
                 start = items[0][1] + 1
             parsed = self._items(st, start, hi, c2)
@@ -1008,8 +1528,7 @@ class _Analyzer:
                 if kind == "nonlit":
                     P.ops.append(("nonlit", self.src(T, lo, hi)))
                 P.clean = False
-                if t0.inner:
-                    P.ops.append(("scan", lo, hi, "", False))
+                P.ops.append(("scan", lo, hi, "", False))
             return
         if n == 1 and (t0.kind == "num" or (t0.kind == "id" and t0.name in ("true", "false", "null"))):
             P.clean = False
@@ -1036,7 +1555,7 @@ class _Analyzer:
             if ids:
                 P.ops.append(("ref", ("typed", ".".join(ids)), True, [t0]))
                 return
-        if t0.kind == "id" and t0.name == "libs" and n >= 3 and T[lo + 1].text == ".":
+        if t0.kind == "id" and t0.name in self.catalogs and n >= 3 and T[lo + 1].text == ".":
             P.clean = False
             return
         if _is_open(t0, "[") and _match(T, lo) == hi - 1:
@@ -1072,7 +1591,7 @@ class _Analyzer:
             P.ops.append(("scan", ilo, ihi, text, False))
             return
         g, nm = plain("group"), plain("name")
-        extra = set(d) - _MAP_KEYS
+        extra = sorted(set(d) - _MAP_KEYS)
         ok = not extra
         version = None
         scans: list[tuple[int, int]] = []
@@ -1133,7 +1652,7 @@ class _Analyzer:
                 nxt = T[i + 1] if i + 1 < hi else None
                 if t.name in ("project", "findProject") and nxt is not None and _is_open(nxt, "("):
                     m = _match(T, i + 1)
-                    self._ref(st, i, m if m is not None and m < hi else hi - 1, ctx)
+                    self._ref(st, i, m if m is not None and m < hi else None, ctx)
                 elif t.name == "projects" and nxt is not None and nxt.text == "." and i + 2 < hi \
                         and T[i + 2].kind == "id":
                     j = i + 2
@@ -1144,12 +1663,32 @@ class _Analyzer:
                     self._typed(st, i, ids, ctx)
             i += 1
 
+    def _raw_quoted(self, text: str, base: int, ctx: _Ctx) -> None:
+        """Quoted coordinates in raw text that the lexer did not read as strings (slashy and multi-line
+        strings, cut-off text): each one is an uncertain dependency."""
+        for m in _QUOTED.finditer(text):
+            pos = base + m.start()
+            if pos in self.ledger:
+                continue
+            content = m.group(2)
+            tok = Token("str", m.group(0), pos, pos + len(m.group(0)), value=content, masked=content, form="raw")
+            kind, dep, _ = _coord(tok)
+            if kind != "dep" and "$" in content:
+                parts = content.split(":")
+                if len(parts) >= 2 and _PLAIN.fullmatch(parts[1]) and _LETTER.search(parts[1]):
+                    kind, dep = "dep", ("", parts[1], None)
+            if kind == "dep":
+                self._claim("dep", ctx, False, [tok], pos, dep=dep)
+
     def _str(self, t: Token, ctx: _Ctx) -> None:
         kind, dep, _ = _coord(t)
         if t.pos not in self.ledger and kind in ("dep", "udep"):
             self._claim("dep", ctx, False, [t], t.pos, dep=dep)
         else:
             self._inner([t], ctx)
+        if (t.form in ("slashy", "dollar-slashy", "triple-single", "triple-double") or not t.closed) \
+                and len(t.value) > 3:
+            self._raw_quoted(t.value, t.pos + len(_FORMS[t.form][0]), ctx)
 
     def _block(self, st: Stmt, i: int, ctx: _Ctx) -> None:
         T = st.toks
@@ -1165,28 +1704,33 @@ class _Analyzer:
 
     def _maps(self, st: Stmt, lo: int, hi: int, ctx: _Ctx) -> None:
         T = st.toks
-        found = []
-        for i in range(lo, hi - 2):
+        found: list[list] = []          # [key, value start, value end]
+        stack: list[list[int]] = [[]]   # per bracket level: the entries waiting for their value end
+
+        def resolve(level: list[int], j: int) -> None:
+            for idx in level:
+                found[idx][2] = j
+            level.clear()
+
+        for i in range(lo, hi):
             t = T[i]
+            if t.kind == "open" and t.text in "([":
+                stack.append([])
+            elif t.kind == "close" and t.text in ")]":
+                resolve(stack[-1], i)
+                if len(stack) > 1:
+                    stack.pop()
+            elif t.kind == "op" and t.text == ",":
+                resolve(stack[-1], i)
+            if i >= hi - 2:
+                continue
             key = t.name if t.kind == "id" else (t.value if t.kind == "str" and not t.interp else None)
             if key not in ("group", "name", "version") or T[i + 1].kind != "op" or T[i + 1].text not in (":", "="):
                 continue
             if i > lo and T[i - 1].kind == "op" and T[i - 1].text in (".", "?.", "*."):
                 continue
-            depth = 0
-            j = i + 2
-            while j < hi:
-                u = T[j]
-                if u.kind == "open" and u.text in "([":
-                    depth += 1
-                elif u.kind == "close" and u.text in ")]":
-                    depth -= 1
-                    if depth < 0:
-                        break
-                elif u.kind == "op" and u.text == "," and depth == 0:
-                    break
-                j += 1
-            found.append((key, i + 2, j))
+            found.append([key, i + 2, hi])
+            stack[-1].append(len(found) - 1)
         maps: list[dict] = []
         cur: dict = {}
         for key, a, b in found:
@@ -1215,22 +1759,61 @@ class _Analyzer:
             else:
                 self._claim("dep", ctx, False, [n], n.pos, dep=("", n.value, ver))
 
-    def _ref_reason(self, T: list, i: int, end: int) -> str | None:
-        if end + 2 < len(T) and T[end + 1].kind == "op" and T[end + 1].text in (".", "?.") \
-                and T[end + 2].kind == "id" and T[end + 2].name in _REF_RECEIVERS:
-            return "receiver"
-        if i == _control_prefix_end(T) and end + 1 < len(T) and T[end + 1].kind == "block":
-            return "block head"
-        for t in T[:i]:
-            if t.kind == "id" and (t.name in _TASK_ORDER or t.name.startswith("evaluationDependsOn")):
-                return "task ordering"
+    def _task_cover(self, st: Stmt) -> list:
+        """Per token: the row ("task ordering" / "evaluationDependsOn") whose call's own arguments hold it."""
+        cover = st.cache.get("task")
+        if cover is not None:
+            return cover
+        T = st.toks
+        n = len(T)
+        cover = [None] * n
+        budget = 20 * n + 100
+        if not self.unbalanced:
+            for j, t in enumerate(T):
+                if t.kind != "id" or t.name not in _TASK_ROWS or j + 1 >= n:
+                    continue
+                if j and not (T[j - 1].kind == "op" and T[j - 1].text in (".", "?.")):
+                    continue
+                nxt = T[j + 1]
+                if _is_open(nxt, "("):
+                    m = _match(T, j + 1)
+                    if m is None:
+                        continue
+                    lo, hi = j + 2, m
+                elif nxt.kind in ("op", "close", "semi", "nl"):
+                    continue
+                else:
+                    lo, hi = j + 1, (n - 1 if T[n - 1].kind == "block" else n)
+                row = _TASK_ROWS[t.name]
+                for k in range(lo, hi):
+                    budget -= 1
+                    if budget < 0:
+                        break
+                    if cover[k] is None:
+                        cover[k] = row
+        st.cache["task"] = cover
+        return cover
+
+    def _ref_reason(self, st: Stmt, i: int, end: int) -> str | None:
+        if self.unbalanced:
+            return None
+        for row in _REF_ROWS:
+            if _MATCH[row.name](self, st, i, end):
+                return row.name
         return None
 
-    def _ref(self, st: Stmt, i: int, end: int, ctx: _Ctx) -> None:
+    def _ref(self, st: Stmt, i: int, end: int | None, ctx: _Ctx) -> None:
         T = st.toks
         tok = T[i]
+        if end is None or end - i > _SPAN_LIMIT:
+            # unclosed or very long: only the `project` token is claimed; the strings are read on their own
+            if ctx.excluded:
+                self._mark([tok], "excluded:" + ctx.excluded)
+            else:
+                self._claim("unres", ctx, False, [tok], tok.pos, text=self.src(T, i, min(i + 6, len(T))))
+            return
         strs = [t for t in T[i + 2:end] if t.kind == "str"]
-        reason = None if ctx.excluded else self._ref_reason(T, i, end)
+        reason = None if ctx.excluded else self._ref_reason(st, i, end)
         if ctx.excluded or reason:
             self._inner(strs, ctx)
             self._mark([tok] + strs, "excluded:" + (ctx.excluded or reason))
@@ -1247,57 +1830,131 @@ class _Analyzer:
         if ctx.excluded:
             self._mark([tok], "excluded:" + ctx.excluded)
             return
-        reason = None
-        for t in T[:i]:
-            if t.kind == "id" and (t.name in _TASK_ORDER or t.name.startswith("evaluationDependsOn")):
-                reason = "task ordering"
-        if reason:
-            self._mark([tok], "excluded:" + reason)
+        if not self.unbalanced and self._task_cover(st)[i]:
+            self._mark([tok], "excluded:" + self._task_cover(st)[i])
             return
         self._claim("ref", ctx, False, [tok], tok.pos, ref=("typed", ".".join(ids)))
 
+    # -- flat scans (nesting too deep): accounting only ---------------------------------------------------
+    def flat(self, tokens: list) -> None:
+        self.leftover(Stmt(tokens, [], False), 0, len(tokens), _Ctx())
 
-def scan_build(text: str, kotlin: bool = False) -> BuildScan:
-    """Read one Gradle build (or applied) script. Never raises."""
+    def raw(self, text: str) -> None:
+        """Everything the lexer may have cut off or never read: quoted coordinates, project references,
+        typed accessors and group/name maps in the raw text, each an uncertain claim."""
+        ctx = _Ctx()
+        self._raw_quoted(text, 0, ctx)
+        for m in _RAW_REF.finditer(text):
+            pos = m.start()
+            if pos not in self.ledger:
+                tok = Token("id", "project", pos, pos + 1, name="project")
+                self._claim("ref", ctx, False, [tok], pos, ref=("path", m.group(2)))
+        for m in _RAW_TYPED.finditer(text):
+            pos = m.start()
+            if pos not in self.ledger:
+                tok = Token("id", "projects", pos, pos + 1, name="projects")
+                self._claim("ref", ctx, False, [tok], pos, ref=("typed", m.group(1)[1:]))
+        for m in _RAW_MAP.finditer(text):
+            pos = m.start()
+            vals = {}
+            body = m.group(0)
+            for key in ("group", "name"):
+                km = re.search(r"\b" + key + r"""\s*[:=]\s*['"]([A-Za-z0-9_.\-]+)['"]""", body)
+                if km:
+                    vals[key] = km.group(1)
+            if len(vals) == 2 and pos not in self.ledger:
+                tok = Token("str", body, pos, pos + 1, value=body, masked=body)
+                self._claim("dep", ctx, False, [tok], pos, dep=(vals["group"], vals["name"], None))
+
+
+def scan_build(text: str, kotlin: bool = False, catalogs=("libs",)) -> BuildScan:
+    """Read one Gradle build (or applied) script. Never raises.
+
+    `catalogs` are the version catalog names whose `<name>.x.y` accessors are aliases."""
+    text = _strip_bom(text)
     lexed = tokenize(text, kotlin)
-    stmts = build_tree(lexed.tokens)
-    a = _Analyzer(text)
-    a.walk(stmts, _Ctx())
+    a = _Analyzer(text, frozenset(catalogs), lexed.balanced)
+    if lexed.deep:
+        a.issues.append(f"nesting is deeper than {_MAX_DEPTH} levels; the file is read as unbalanced")
+        a.flat(lexed.tokens)
+        a.raw(text)
+    else:
+        a.walk(build_tree(lexed.tokens), _Ctx())
     if not lexed.balanced:
         for c in a.claims:
             c.certain = False
             c.placed = False
         a.ledger = {k: ("uncertain" if v == "certain" else v) for k, v in a.ledger.items()}
-    return BuildScan(a.claims, a.nonlit, sorted(a.aliases), a.applies, a.war, lexed.balanced,
-                     a.ledger, a.dups)
+    return BuildScan(a.claims, a.nonlit, sorted(a.aliases), a.applies, a.wars, lexed.balanced,
+                     a.ledger, a.dups, a.issues)
 
 
 # -- settings files ---------------------------------------------------------------------------------
 
-def _all_stmts(stmts: list):
-    for st in stmts:
+def _walk_stmts(stmts: list):
+    stack = [list(reversed(stmts))]
+    while stack:
+        level = stack[-1]
+        if not level:
+            stack.pop()
+            continue
+        st = level.pop()
         yield st
-        for b in st.blocks:
-            yield from _all_stmts(b.stmts)
+        children = [s for b in reversed(st.blocks) for s in reversed(b.stmts)]
+        if children:
+            stack.append(children)
+
+
+def _catalog_names(stmts: list, out: Settings, issue) -> None:
+    for st in _walk_stmts(stmts):
+        T = st.toks
+        if not T or T[-1].kind != "block":
+            continue
+        names, ci = _chain(T)
+        if not names or names[-1] != "versionCatalogs" or ci != len(T) - 1:
+            continue
+        for s in st.blocks[T[-1].index].stmts:
+            S = s.toks
+            if not S or S[0].kind != "id":
+                continue
+            if S[0].name in ("create", "maybeCreate", "register") and len(S) >= 4 and _is_open(S[1], "("):
+                tok = _plain_str(S, 2, 3) if S[3].text == ")" else None
+                if tok is None:
+                    tok = S[2] if S[2].kind == "str" and not S[2].interp else None
+                if tok is not None and tok.value:
+                    if tok.value != "libs" and tok.value not in out.catalogs:
+                        out.catalogs.append(tok.value)
+                else:
+                    issue("a version catalog with a non-literal name is not resolved")
+            elif len(S) == 2 and S[1].kind == "block" and S[0].name not in ("create", "maybeCreate", "register"):
+                if S[0].name != "libs" and S[0].name not in out.catalogs:
+                    out.catalogs.append(S[0].name)
 
 
 def scan_settings(text: str, kotlin: bool = False) -> Settings:
-    """Includes, projectDir remaps, build file renames and includeBuild of a settings file."""
+    """Includes, projectDir remaps, build file renames, includeBuild and version catalogs of a settings file."""
     out = Settings()
+    text = _strip_bom(text)
     lexed = tokenize(text, kotlin)
+    out.balanced = lexed.balanced
 
     def issue(msg: str) -> None:
         if msg not in out.issues:
             out.issues.append(msg)
 
-    for st in _all_stmts(build_tree(lexed.tokens)):
+    if lexed.deep:
+        issue(f"nesting is deeper than {_MAX_DEPTH} levels; the file is read as unbalanced")
+        return out
+    tree = build_tree(lexed.tokens)
+    _catalog_names(tree, out, issue)
+    for st in _walk_stmts(tree):
         T = st.toks
         n = len(T)
         for i, t in enumerate(T):
             if t.kind != "id":
                 continue
             prev = T[i - 1] if i else None
-            if t.name in ("include", "includeBuild"):
+            if t.name in ("include", "includeBuild", "includeFlat"):
                 if prev is not None and prev.kind == "op" and prev.text in (".", "?.") \
                         and not (i >= 2 and T[i - 2].name == "settings"):
                     continue
@@ -1322,6 +1979,13 @@ def scan_settings(text: str, kotlin: bool = False) -> Settings:
                         parts = tuple(p for p in tok.value.split(":") if p)
                         if parts:
                             out.includes.append((parts, "/".join(parts)))
+                elif t.name == "includeFlat":
+                    shown = []
+                    for a, b in items:
+                        tok = _plain_str(T, a, b)
+                        shown.append(f"'{tok.value}'" if tok is not None else _src(text, T, a, b))
+                    issue(f"includeFlat {', '.join(shown)}: modules beside the build directory are not "
+                          "modelled; project references to them stay unresolved")
                 else:
                     tok = _plain_str(T, *items[0])
                     if tok is None:
@@ -1330,14 +1994,16 @@ def scan_settings(text: str, kotlin: bool = False) -> Settings:
                     else:
                         out.included.append(tok.value)
                         issue(f"includeBuild '{tok.value}': composite-build substitution is not modelled")
-            elif t.name in ("projectDir", "buildFileName") and prev is not None and prev.text == "." \
-                    and i + 1 < n and T[i + 1].kind == "op" and T[i + 1].text == "=":
+            elif t.name in ("projectDir", "buildFileName") and prev is not None and prev.kind == "op" \
+                    and prev.text in (".", "?.") and i + 1 < n and T[i + 1].kind == "op" and T[i + 1].text == "=":
                 prefix = T[:i - 1]
+                while prefix and prefix[-1].kind == "op" and prefix[-1].text == "!":
+                    prefix = prefix[:-1]           # findProject(':a')!!.projectDir
                 path = None
                 if len(prefix) >= 1 and prefix[-1].kind == "id" and prefix[-1].name == "rootProject" \
                         and t.name == "buildFileName":
                     path = ()
-                elif len(prefix) >= 4 and prefix[-4].kind == "id" and prefix[-4].name == "project" \
+                elif len(prefix) >= 4 and prefix[-4].kind == "id" and prefix[-4].name in ("project", "findProject") \
                         and _is_open(prefix[-3], "(") and prefix[-2].kind == "str" \
                         and not prefix[-2].interp and prefix[-1].text == ")":
                     path = tuple(p for p in prefix[-2].value.split(":") if p)

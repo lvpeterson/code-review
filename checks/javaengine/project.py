@@ -25,6 +25,7 @@ _TEST_ROOTS = ("src/test", "src/it", "src/integrationTest")
 _TEST_DIR_NAMES = {"test", "tests"}
 _GRADLE_SCRIPTS = {"build.gradle.kts", "settings.gradle.kts"}
 _GRADLE_BUILD_NAMES = ("build.gradle.kts", "build.gradle")
+_MAX_APPLY_DEPTH = 20     # `apply from` chains longer than this are not followed
 
 
 @dataclass
@@ -54,6 +55,11 @@ class Module:
     # `group:artifact` of a Maven <parent> outside the scan (a company parent may add
     # dependencies we cannot see); None when there is none or it is a well-known public one.
     external_parent: str | None = None
+    # A `war` plugin applied where we cannot tell whether it applies: packaging is then unknown.
+    packaging_uncertain: bool = False
+    # Why this module's build facts cannot be trusted (a build, settings, applied script or POM that
+    # could not be read, parsed or balanced): its dependencies and security are unknown.
+    build_unreadable: str | None = None
 
     @property
     def effective_dependencies(self) -> list[tuple[str, str, str | None]]:
@@ -159,7 +165,7 @@ def _child_text(el: ET.Element, name: str) -> str | None:
 def _parse_pom(path: Path) -> ET.Element | None:
     try:
         return ET.fromstring(read_text_safe(path))
-    except ET.ParseError:
+    except Exception:       # ParseError, but also anything odd in the text: the POM is unreadable
         return None
 
 
@@ -329,10 +335,15 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     poms: dict[str, ET.Element] = {}
     seen: set[str] = set()
     notes: list[str] = []
+    unreadable: dict[str, str] = {}      # module dir -> the note saying why its build facts are unknown
 
     def note(text: str) -> None:
         if text not in notes:
             notes.append(text)
+
+    def mark_unreadable(dirs, text: str) -> None:
+        for d in dirs:
+            unreadable.setdefault(d, text)
 
     def add_maven(dir_rel: str) -> None:
         pom_rel = f"{dir_rel}/pom.xml" if dir_rel else "pom.xml"
@@ -342,7 +353,9 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         mod_dirs[dir_rel] = pom_rel
         pom = _parse_pom(root / pom_rel)
         if pom is None:
-            notes.append(f"{pom_rel}: pom.xml could not be parsed; dependencies unknown")
+            text = f"{pom_rel}: pom.xml could not be parsed; dependencies unknown"
+            notes.append(text)
+            mark_unreadable([dir_rel], text)
             return
         poms[dir_rel] = pom
         for sub in _pom_modules(pom):
@@ -375,6 +388,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     build_paths: dict[str, dict[tuple[str, ...], str]] = {}  # settings dir -> path -> dir
     renames_of: dict[str, dict[tuple[str, ...], str]] = {}
     included_of: dict[str, list[str]] = {}
+    catalogs_of: dict[str, list[str]] = {}
+    settings_bad: dict[str, str] = {}    # settings dir -> note: every module of that build is unknown
     for sdir in sorted(settings_files, key=lambda d: (d.count("/") + 1 if d else 0, d)):
         if sdir and _fixture_dir(sdir, mod_dirs):
             del settings_files[sdir]
@@ -383,11 +398,22 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         text = _read_build_file(root / rel)
         paths = build_paths.setdefault(sdir, {})
         if text is None:
-            notes.append(f"{rel}: settings file could not be read; included modules unknown")
+            settings_bad[sdir] = f"{rel}: settings file could not be read; included modules unknown"
+            notes.append(settings_bad[sdir])
             continue
-        parsed = gradle.scan_settings(text, rel.endswith(".kts"))
+        try:
+            parsed = gradle.scan_settings(text, rel.endswith(".kts"))
+        except Exception as exc:
+            settings_bad[sdir] = (f"{rel}: could not be scanned ({type(exc).__name__}); "
+                                  "its dependencies are unknown")
+            notes.append(settings_bad[sdir])
+            continue
         for msg in parsed.issues:
             notes.append(f"{rel}: {msg}")
+        if not parsed.balanced:
+            settings_bad[sdir] = f"{rel}: settings file braces are unbalanced; included modules may be incomplete"
+            notes.append(settings_bad[sdir])
+        catalogs_of[sdir] = parsed.catalogs
         renames_of[sdir] = parsed.renames
         included = parsed.included
         for inc in included:
@@ -495,6 +521,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     pdeps_unc: dict[str, list[str]] = {d: [] for d in mod_dirs}
     unresolved: dict[str, list[str]] = {d: [] for d in mod_dirs}
     packaging: dict[str, str | None] = {d: None for d in mod_dirs}
+    packaging_unc: dict[str, bool] = {d: False for d in mod_dirs}
     group_ids: dict[str, str | None] = {d: None for d in mod_dirs}
     artifact_ids: dict[str, str | None] = {d: posixpath.basename(d) or None for d in mod_dirs}
     external: dict[str, str | None] = {d: None for d in mod_dirs}
@@ -562,23 +589,50 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                  "dependencies treated as uncertain")
         return [(dir_rel, "uncertain")] + [(t, "uncertain") for t, _ in below(dir_rel)]
 
+    # a settings file that cannot be trusted makes every module of its build unknown
+    for dir_rel in sorted(mod_dirs):
+        sd = build_root_of(dir_rel)
+        if sd in settings_bad and sd in settings_files:
+            mark_unreadable([dir_rel], settings_bad[sd])
+
+    def with_below(dir_rel: str) -> list[str]:
+        return [dir_rel] + [m for m, _ in below(dir_rel)]
+
+    def catalogs_for(dir_rel: str) -> tuple[str, ...]:
+        return ("libs", *catalogs_of.get(build_root_of(dir_rel), []))
+
+    def safe_scan(rel: str, raw: str, catalogs: tuple[str, ...], kts: bool):
+        """The scan of one build file, or the note saying why it could not be scanned."""
+        try:
+            return gradle.scan_build(raw, kts, catalogs)
+        except Exception as exc:        # a scanner bug must not take the whole project model down
+            return f"{rel}: could not be scanned ({type(exc).__name__}); its dependencies are unknown"
+
     build_files: dict[str, str] = {}
     gradle_scans: dict[str, tuple] = {}
     for dir_rel in sorted(mod_dirs):
         prefix = f"{dir_rel}/" if dir_rel else ""
         cands = (custom_build[dir_rel],) if dir_rel in custom_build else _GRADLE_BUILD_NAMES
         if dir_rel in custom_build and prefix + custom_build[dir_rel] not in all_files:
-            notes.append(f"{prefix}{custom_build[dir_rel]}: build file named by settings "
-                         "not found; dependencies unknown")
+            text = (f"{prefix}{custom_build[dir_rel]}: build file named by settings "
+                    "not found; dependencies unknown")
+            notes.append(text)
+            mark_unreadable(with_below(dir_rel), text)
         for cand in cands:
             if prefix + cand not in all_files:
                 continue
             build_files[dir_rel] = prefix + cand
             raw = _read_build_file(root / (prefix + cand))
             if raw is None:
-                notes.append(f"{prefix + cand}: build file could not be read; dependencies unknown")
+                text = f"{prefix + cand}: build file could not be read; dependencies unknown"
+                notes.append(text)
+                mark_unreadable(with_below(dir_rel), text)
                 break
-            scan = gradle.scan_build(raw, cand.endswith(".kts"))
+            scan = safe_scan(prefix + cand, raw, catalogs_for(dir_rel), cand.endswith(".kts"))
+            if isinstance(scan, str):
+                notes.append(scan)
+                mark_unreadable(with_below(dir_rel), scan)
+                break
             if scan.aliases:
                 notes.append(f"{prefix + cand}: version-catalog dependencies not "
                              f"resolved ({', '.join(scan.aliases)})")
@@ -586,11 +640,20 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             break
 
     nonlit: dict[str, list[str]] = {}
+    war_cert: set[str] = set()
+    war_unc: set[str] = set()
+
+    def project_dir(base_dir: str, path_text: str) -> str | None:
+        return build_paths.get(build_root_of(base_dir), {}).get(tuple(p for p in path_text.split(":") if p))
 
     def handle_scan(dir_rel: str, rel: str, scan: gradle.BuildScan, extra_outer: tuple[str, ...],
-                    forced: bool, visited: set[str]) -> None:
+                    forced: bool, visited: set[str], top: bool = True) -> None:
+        for msg in scan.issues:
+            note(f"{rel}: {msg}")
         if not scan.balanced:
-            note(f"{rel}: build file braces are unbalanced; dependencies treated as uncertain")
+            text = f"{rel}: build file braces are unbalanced; dependencies treated as uncertain"
+            note(text)
+            mark_unreadable(with_below(dir_rel) if top else [dir_rel], text)
         if scan.nonlit:
             nonlit.setdefault(rel, []).extend(scan.nonlit)
         bases = bases_of(dir_rel)
@@ -604,43 +667,86 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             if targets is None:
                 targets = placements[outer] = place(dir_rel, outer, rel)
             if not c.placed and c.receiver is not None:
-                owner = build_paths.get(build_root_of(dir_rel), {}).get(
-                    tuple(p for p in c.receiver.split(":") if p))
+                owner = project_dir(dir_rel, c.receiver)
                 if owner is not None:
                     targets = [(owner, "uncertain")]
             for target, bucket in targets:
                 deliver(target, c, bucket if c.certain and not forced else "uncertain", bases)
+        for w in scan.wars:
+            outer = extra_outer + w.heads
+            if w.receiver == "?":
+                targets = [(t, "uncertain") for t in with_below(dir_rel)]
+            elif w.receiver is not None:
+                owner = project_dir(dir_rel, w.receiver)
+                targets = [(owner, "own")] if owner is not None else [(t, "uncertain") for t in with_below(dir_rel)]
+            else:
+                targets = place(dir_rel, outer, rel)
+            for target, bucket in targets:
+                if w.certain and bucket in ("own", "inherited") and not forced and scan.balanced:
+                    war_cert.add(target)
+                else:
+                    war_unc.add(target)
         for ap in scan.applies:
             outer = extra_outer + ap.heads
-            if any(h in ("buildscript", "plugins", "pluginManagement") for h in outer):
-                continue
+            run_dir = dir_rel
+            if ap.receiver == "?":
+                outer = outer + ("?receiver",)
+            elif ap.receiver is not None:
+                owner = project_dir(dir_rel, ap.receiver)
+                if owner is None:
+                    outer = outer + ("?receiver",)
+                else:
+                    run_dir = owner
+
+            def failed(text: str) -> None:
+                note(text)
+                mark_unreadable([run_dir, dir_rel] + [t for t, _ in place(run_dir, outer, rel)], text)
+
             if ap.literal is None:
-                note(f"{rel}: apply from with a non-literal target not followed ({ap.written})")
+                failed(f"{rel}: apply from with a non-literal target not followed ({ap.written})")
                 continue
             target = ap.literal
             if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", target):
-                note(f"{rel}: apply from '{target}' not followed (remote script)")
+                failed(f"{rel}: apply from '{target}' not followed (remote script)")
                 continue
-            target_rel = _rel_join(dir_rel, target)
+            target_rel = _rel_join(run_dir, target)
             if target_rel is None:
-                note(f"{rel}: apply from '{target}' not followed (outside the scan root)")
+                failed(f"{rel}: apply from '{target}' not followed (outside the scan root)")
                 continue
             if target_rel not in all_files:
-                note(f"{rel}: apply from '{target}' not followed (file not found)")
+                failed(f"{rel}: apply from '{target}' not followed (file not found)")
                 continue
             if target_rel in visited:
                 continue
+            if len(visited) > _MAX_APPLY_DEPTH:
+                failed(f"{rel}: apply from '{target}' not followed (scripts nested deeper than "
+                       f"{_MAX_APPLY_DEPTH})")
+                continue
             raw = _read_build_file(root / target_rel)
             if raw is None:
-                note(f"{rel}: apply from '{target}' not followed (could not be read)")
+                failed(f"{rel}: apply from '{target}' not followed (could not be read)")
                 continue
-            handle_scan(dir_rel, target_rel, gradle.scan_build(raw, target_rel.endswith(".kts")),
-                        outer, True, visited | {target_rel})
+            sub = safe_scan(target_rel, raw, catalogs_for(run_dir), target_rel.endswith(".kts"))
+            if isinstance(sub, str):
+                failed(sub)
+                continue
+            if sub.aliases:
+                note(f"{target_rel}: version-catalog dependencies not resolved ({', '.join(sub.aliases)})")
+            if not sub.balanced:
+                mark_unreadable([run_dir, dir_rel] + [t for t, _ in place(run_dir, outer, rel)],
+                                f"{target_rel}: build file braces are unbalanced; dependencies treated as uncertain")
+            handle_scan(run_dir, target_rel, sub, outer, True, visited | {target_rel}, False)
 
     for dir_rel, (rel, scan) in gradle_scans.items():
-        if scan.war:
-            packaging[dir_rel] = "war"
         handle_scan(dir_rel, rel, scan, (), False, {rel})
+
+    for dir_rel in sorted(mod_dirs):
+        if dir_rel in war_cert:
+            packaging[dir_rel] = "war"
+        elif dir_rel in war_unc:
+            packaging_unc[dir_rel] = True
+            if packaging[dir_rel] != "war":
+                packaging[dir_rel] = None
 
     for rel, shown in nonlit.items():
         notes.append(f"{rel}: dependency notations not resolved: "
@@ -680,7 +786,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             unresolved_project_deps=sorted(set(unresolved[dir_rel])),
             uncertain_project_deps=sorted(set(pdeps_unc[dir_rel])),
             group_id=group_ids[dir_rel], packaging=packaging[dir_rel],
-            external_parent=external[dir_rel]))
+            external_parent=external[dir_rel], packaging_uncertain=packaging_unc[dir_rel],
+            build_unreadable=unreadable.get(dir_rel)))
     return modules, notes
 
 
