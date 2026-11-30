@@ -2,6 +2,14 @@
 from __future__ import annotations
 
 _FALSY_NAMES = {"undefined"}
+_TEST_DIRS = {"__tests__", "__mocks__", "test", "tests", "spec", "specs", "e2e", "cypress"}
+
+
+def is_test_file(rel: str) -> bool:
+    """Test code is not part of the product: what it does proves nothing about the running app."""
+    parts = rel.split("/")
+    name = parts[-1]
+    return any(p in _TEST_DIRS for p in parts[:-1]) or ".test." in name or ".spec." in name
 
 
 def nodes(node):

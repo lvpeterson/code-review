@@ -18,13 +18,14 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from checks.jsengine import flow
-from checks.jsengine.auth_tables import AUTH_NAME_HINT, table_class
+from checks.jsengine.auth_tables import AUTH_NAME_HINT, FAIL_CLOSED_STRATEGIES, table_class
 from checks.jsengine.bindings import origins, resolve_value
 from checks.jsengine.exprs import callee_name as _callee_name
 from checks.jsengine.exprs import literal_bool as _literal_bool
 from checks.jsengine.exprs import nodes as _nodes
 from checks.jsengine.exprs import prop_of as _prop_of
 from checks.jsengine.ir import FunctionIR, iter_calls
+from checks.jsengine.passport_reg import registrations
 from checks.jsengine.options import MAX_DEPTH as _MAX_DEPTH
 from checks.jsengine.options import UNREADABLE as _UNREADABLE
 from checks.jsengine.options import option_sets as _option_sets
@@ -122,6 +123,24 @@ def _strategies(model, file, expr, fn, depth=0) -> list[str] | None:
     return None
 
 
+def _weak_strategy(model, strategies: list[str]) -> str | None:
+    """Why a passport.authenticate over these strategy names may let a request through, else None.
+    Only the well-known fail-closed names and the names the project registers with a passport-*
+    package qualify (see passport_reg); everything else is weak."""
+    reg = registrations(model)
+    for name in strategies:
+        if name == "anonymous":
+            return "the anonymous strategy lets requests without credentials pass"
+        if name == "session":
+            return "the session strategy passes requests without a session on to the route"
+        if name in reg.bad or reg.bad_all:
+            return (f"the project registers the passport strategy {name!r} with something other than a "
+                    f"passport-* package, so it may let requests through")
+        if name not in FAIL_CLOSED_STRATEGIES and name not in reg.allowed:
+            return f"the passport strategy {name!r} is not known to fail closed"
+    return None
+
+
 def _weak_auth(model, origin) -> str | None:
     """Why a call of a table-listed auth middleware does not always deny, else None."""
     site = origin.site
@@ -161,8 +180,7 @@ def _weak_auth(model, origin) -> str | None:
             strategies = _strategies(model, origin.file, args[0], fn) if args else None
             if strategies is None:
                 return "the passport strategy could not be read"
-            if "anonymous" in strategies:
-                return "the anonymous strategy lets requests without credentials pass"
+            return _weak_strategy(model, strategies)
     return None
 
 

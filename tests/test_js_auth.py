@@ -1208,3 +1208,122 @@ def test_round3_pass_through_proven_by_the_path_is_protected(tmp_path, js_mode, 
 @pytest.mark.parametrize("name", sorted(_R3_NOW_UNKNOWN))
 def test_round3_unproven_pass_through_is_unknown(tmp_path, js_mode, name):
     assert _r2_state(tmp_path, _R3_NOW_UNKNOWN[name]) == "unknown", name
+
+
+# =============================================================================================
+# Round 4: proof sources (task-1-round4-rulings.md, Rulings 20-25).
+# Every case that registers a strategy or writes request state runs in a project of its own: the
+# guard and the write share the project. `_r4` returns (state, reasons) of the route `/a`.
+# =============================================================================================
+
+def _r4(js_mode, factory, name, files, hono=False):
+    root = factory.mktemp(f"r4_{name}"[:60] + f"_{js_mode}")
+    _w(root, files)
+    model = project.get_model(root)
+    routes, events = (routes_hono if hono else routes_express).discover(model)
+    st = {r.path: auth.resolve(model, r, events) for r in routes}["/a"]
+    return st.state, st.reasons
+
+
+_R4_HEAD = ("const express = require('express');\nconst app = express();\nconst h = (req, res) => res.json({});\n"
+            "const jwt = require('jsonwebtoken');\nconst k = 'k';\n")
+_R4_GUARDS = {
+    "user": "function requireAuth(req, res, next) { if (!req.user) return res.status(401).end(); next(); }\n",
+    "session": ("function requireAuth(req, res, next) { if (!req.session || !req.session.userId) "
+                "return res.status(401).end(); next(); }\n"),
+    "locals": "function requireAuth(req, res, next) { if (!res.locals.user) return res.status(401).end(); next(); }\n",
+    "auth_sub": "function requireAuth(req, res, next) { if (!req.auth || !req.auth.sub) return res.status(401).end(); next(); }\n",
+    "is_auth": "function requireAuth(req, res, next) { if (!req.isAuthenticated()) return res.status(401).end(); next(); }\n",
+}
+_R4_USE = "app.use(requireAuth);\napp.get('/a', h);\nrequire('./other');\n"
+_R4_LOGIN_PRE = ("const bcrypt = require('bcrypt');\nconst argon2 = require('argon2');\n"
+                 "const User = require('./user');\n")
+_R4_OTHER_PRE = "const jwt = require('jsonwebtoken');\nconst k = 'k';\n" + _R4_LOGIN_PRE
+
+
+def _r4_guard_project(guard, other, extra=None):
+    files = {"app.js": _R4_HEAD + _R4_GUARDS[guard] + _R4_USE, "other.js": _R4_OTHER_PRE + other,
+             "user.js": "module.exports = {};\n"}
+    files.update(extra or {})
+    return files
+
+
+# -- Ruling 21: passport strategies are an allowlist ----------------------------------------------
+
+_R4_FAIL_CLOSED = ["jwt", "local", "basic", "digest", "bearer", "oauth2", "openidconnect", "google", "github", "facebook",
+                   "twitter", "linkedin", "microsoft", "azure-ad", "auth0", "saml", "ldapauth", "headerapikey", "localapikey"]
+_R4_PP = _R4_HEAD + "const passport = require('passport');\n"
+
+
+@pytest.mark.parametrize("name", _R4_FAIL_CLOSED)
+def test_r21_listed_strategies_are_protective(js_mode, tmp_path_factory, name):
+    src = _R4_PP + f"app.get('/a', passport.authenticate('{name}', {{ session: false }}), h);\n"
+    state, reasons = _r4(js_mode, tmp_path_factory, f"pp_{name}", {"app.js": src})
+    assert state == "protected", (state, reasons)
+
+
+_R4_PP_WEAK = {
+    "session": "passport.authenticate('session')",
+    "session_in_array": "passport.authenticate(['jwt', 'session'])",
+    "anonymous": "passport.authenticate('anonymous')",
+    "anonymous_in_array": "passport.authenticate(['jwt', 'anonymous'])",
+    "unknown_name": "passport.authenticate('mystery')",
+    "custom_name": "passport.authenticate('custom')",
+    "unreadable_name": "passport.authenticate(process.env.STRATEGY)",
+    "no_arguments": "passport.authenticate()",
+    "listed_and_unknown": "passport.authenticate(['jwt', 'mystery'])",
+    "case_differs": "passport.authenticate('JWT')",
+    "options_only": "passport.authenticate({ session: false })",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R4_PP_WEAK))
+def test_r21_unlisted_or_weak_strategies_are_unknown(js_mode, tmp_path_factory, name):
+    src = _R4_PP + f"app.get('/a', {_R4_PP_WEAK[name]}, h);\n"
+    state, reasons = _r4(js_mode, tmp_path_factory, f"ppw_{name}", {"app.js": src})
+    assert state in _NOT_PROTECTED_SET, (state, reasons)
+
+
+def test_r21_koa_passport_is_an_allowlist_too(js_mode, tmp_path_factory):
+    for strategy, want in (("jwt", True), ("session", False), ("mystery", False)):
+        src = _R4_PP.replace("require('passport')", "require('koa-passport')") + \
+            f"app.get('/a', passport.authenticate('{strategy}'), h);\n"
+        state, reasons = _r4(js_mode, tmp_path_factory, f"koapp_{strategy}", {"app.js": src})
+        assert (state == "protected") == want, (strategy, state, reasons)
+
+
+_R4_REG = {
+    # (registration source in auth.js, strategy used by the route, protected?)
+    "package_class_unlisted_name": ("const { Strategy } = require('passport-jwt');\npassport.use('mine', new Strategy({}, () => {}));\n", "mine", True),
+    "package_class_local": ("const LocalStrategy = require('passport-local').Strategy;\npassport.use('staff', new LocalStrategy(() => {}));\n", "staff", True),
+    "package_import_form": ("import { Strategy as BearerStrategy } from 'passport-http-bearer';\npassport.use('tok', new BearerStrategy(() => {}));\n", "tok", True),
+    "variable_holding_package_instance": ("const { Strategy } = require('passport-jwt');\nconst s = new Strategy({}, () => {});\npassport.use('mine', s);\n", "mine", True),
+    "first_party_class": ("class Mine { authenticate() { this.pass(); } }\npassport.use('mine', new Mine());\n", "mine", False),
+    "first_party_class_listed_name": ("class Mine { authenticate() { this.pass(); } }\npassport.use('jwt', new Mine());\n", "jwt", False),
+    "first_party_overrides_local": ("class Mine { authenticate() { this.pass(); } }\npassport.use('local', new Mine());\n", "local", False),
+    "passport_custom": ("const { Strategy } = require('passport-custom');\npassport.use('mine', new Strategy((req, done) => done(null, {})));\n", "mine", False),
+    "passport_custom_listed_name": ("const { Strategy } = require('passport-custom');\npassport.use('jwt', new Strategy((req, done) => done(null, {})));\n", "jwt", False),
+    "passport_anonymous": ("const { Strategy } = require('passport-anonymous');\npassport.use('mine', new Strategy());\n", "mine", False),
+    "not_a_passport_package": ("const { Strategy } = require('some-strategy');\npassport.use('mine', new Strategy());\n", "mine", False),
+    "scoped_look_alike": ("const { Strategy } = require('@evil/passport-jwt');\npassport.use('mine', new Strategy());\n", "mine", False),
+    "session_even_if_registered": ("const { Strategy } = require('passport-jwt');\npassport.use('session', new Strategy({}, () => {}));\n", "session", False),
+    "dynamic_name_first_party": ("class Mine { authenticate() { this.pass(); } }\npassport.use(process.env.NAME, new Mine());\n", "jwt", False),
+    "unnamed_first_party": ("class Mine { constructor() { this.name = 'jwt'; } authenticate() { this.pass(); } }\npassport.use(new Mine());\n", "jwt", False),
+    "unnamed_package": ("const { Strategy } = require('passport-jwt');\npassport.use(new Strategy({}, () => {}));\n", "jwt", True),
+    "unresolved_value": ("passport.use('mine', makeStrategy());\n", "mine", False),
+    "registration_in_test_file": ("module.exports = 1;\n", "jwt", True),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R4_REG))
+def test_r21_registered_strategies(js_mode, tmp_path_factory, name):
+    reg, strategy, ok = _R4_REG[name]
+    app_src = _R4_PP + f"require('./auth');\napp.get('/a', passport.authenticate('{strategy}'), h);\n"
+    auth_src = "const passport = require('passport');\n" + reg
+    files = {"app.js": app_src, "auth.js": auth_src}
+    if name == "registration_in_test_file":
+        files["auth.test.js"] = "const passport = require('passport');\nclass Mine {}\npassport.use('jwt', new Mine());\n"
+    state, reasons = _r4(js_mode, tmp_path_factory, f"reg_{name}", files)
+    assert (state == "protected") == ok, f"{name}: {state} {reasons}"
+
+

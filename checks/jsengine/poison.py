@@ -15,19 +15,12 @@ from __future__ import annotations
 import re
 
 from checks.jsengine import verifiers
-from checks.jsengine.exprs import callee_name, chain, is_name, nodes
+from checks.jsengine.exprs import callee_name, chain, is_name, is_test_file, nodes
 
 _RAW = {"headers", "cookies", "signedCookies", "query", "body", "params", "rawHeaders", "rawBody"}
 _RAW_CALLS = {"get", "header", "cookie", "param", "query", "getHeader"}
 _DECODE = re.compile(r"(?i)^(\w*decode\w*|parse|atob|parse(token|jwt)\w*)$")
 _WRITE_CALLS = {"assign", "defineProperty", "defineProperties", "set"}
-_TEST_DIRS = {"__tests__", "__mocks__", "test", "tests", "spec", "specs", "e2e", "cypress"}
-
-
-def is_test_file(rel: str) -> bool:
-    parts = rel.split("/")
-    name = parts[-1]
-    return any(p in _TEST_DIRS for p in parts[:-1]) or ".test." in name or ".spec." in name
 
 
 class Poison:

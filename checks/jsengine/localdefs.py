@@ -105,6 +105,28 @@ class LocalIndex:
         return init
 
 
+    def values(self, ref: dict):
+        """(values, complete) for a local variable: every expression it may hold (its initialiser,
+        with destructuring followed, and the values of statement-level `x = v`), and whether those
+        are all of its definitions. None when `ref` is not a local variable of this file (an
+        import, a global, a parameter). Unlike `definition`, several definitions are fine."""
+        sym = ref.get("sym") or ""
+        rec = self.by_sym.get(sym)
+        if rec is None:
+            return None
+        fid, name, init, path, dflt = rec
+        vals = []
+        if init is not None:
+            v = init
+            for key in path:
+                if key is not None:
+                    v = member(v, key)
+            vals.append(v)
+        vals += self.assigns.get(sym, [])
+        complete = not dflt and None not in path and len(vals) == self.total(fid, name)
+        return vals, complete
+
+
 def index_for(model, rel: str) -> LocalIndex:
     cache = model.cache.setdefault("jsflow_locals", {})
     if rel not in cache:
