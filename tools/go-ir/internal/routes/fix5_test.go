@@ -1,6 +1,11 @@
 package routes
 
-import "testing"
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"testing"
+)
 
 // useConditional wraps a statement shape before r.Use(auth) and reports the Use's
 // conditional flag.
@@ -35,6 +40,13 @@ func TestEarlyExitInLabelledStatementsAndBareBlocks(t *testing.T) {
 		{"bare block no exit", "{\n log.Println(off)\n}", false},
 		{"func literal return in block", "{\n f := func() { return }\n f()\n}", false},
 		{"bare block goto", "{\n if off { goto end }\n}\nend:", true},
+		{"line comment after label", "outer: // c\n for _, x := range xs { if x { return } }", true},
+		{"block comment before statement", "outer:\n /* c */ for _, x := range xs { if x { return } }", true},
+		{"two comments after label", "outer: // c\n /* d */\n // e\n for _, x := range xs { if x { return } }", true},
+		{"comment before the colon", "outer /* c */ : for _, x := range xs { if x { return } }", true},
+		{"stacked labels", "l1:\n l2:\n for _, x := range xs { if x { return } }", true},
+		{"stacked labels with comment", "l1: // c\n /* d */ l2: // e\n for _, x := range xs { if x { return } }", true},
+		{"comment after label, break own label", "outer: // c\n for _, x := range xs { for { if x { break outer } } }", false},
 	} {
 		if got := useConditional(t, c.shape); got != c.want {
 			t.Errorf("%s: conditional = %v, want %v", c.name, got, c.want)
@@ -56,5 +68,27 @@ func TestUseInsideBlockAfterEarlyExit(t *testing.T) {
 			dump(t, r)
 			t.Errorf("%s: want one use with conditional=%v", c.name, c.want)
 		}
+	}
+}
+
+// A label with an empty body at the end of a block is rejected by the compiler
+// when unused, so this row is checked on the parsed AST only.
+func TestLabelWithEmptyBodyDoesNotLeave(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "x.go", "package main\nfunc f() {\n\t{ L: }\n\tM:\n}\n", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	ast.Inspect(f, func(c ast.Node) bool {
+		if l, ok := c.(*ast.LabeledStmt); ok {
+			n++
+			if exitsEarly(l) {
+				t.Errorf("label %s with an empty body must not leave the block", l.Label.Name)
+			}
+		}
+		return true
+	})
+	if n != 2 {
+		t.Fatalf("labelled statements = %d, want 2", n)
 	}
 }

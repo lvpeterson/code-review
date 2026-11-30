@@ -18,7 +18,7 @@ func main() {
 // a return inside a labelled loop can skip the Use below
 func setupLabelled() {
 	r := gin.New()
-outer:
+outer: // a comment after the label must not hide the loop below
 	for _, x := range xs {
 		if x {
 			return

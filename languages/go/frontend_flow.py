@@ -78,7 +78,9 @@ def exits_early(stmt: Node) -> bool:
     block that holds it."""
     own = declared_labels(stmt)
     while stmt.type == "labeled_statement":
-        inner = [ch for ch in stmt.named_children if ch.type != "label_name"]
+        # comments are named children of a labelled statement, before or after the
+        # colon; skip them (and the label) rather than take a child by position
+        inner = [ch for ch in stmt.named_children if ch.type not in ("label_name", "comment")]
         if not inner:
             return False
         stmt = inner[0]

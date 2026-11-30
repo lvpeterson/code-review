@@ -820,6 +820,14 @@ _EXIT_SHAPES = [
     ("bare block no exit", "{\n log.Println(off)\n}", False),
     ("func literal return in block", "{\n f := func() { return }\n f()\n}", False),
     ("bare block goto", "{\n if off { goto end }\n}\nend:", True),
+    ("line comment after label", "outer: // c\n for _, x := range xs { if x { return } }", True),
+    ("block comment before statement", "outer:\n /* c */ for _, x := range xs { if x { return } }", True),
+    ("two comments after label", "outer: // c\n /* d */\n // e\n for _, x := range xs { if x { return } }", True),
+    ("comment before the colon", "outer /* c */ : for _, x := range xs { if x { return } }", True),
+    ("stacked labels", "l1:\n l2:\n for _, x := range xs { if x { return } }", True),
+    ("stacked labels with comment", "l1: // c\n /* d */ l2: // e\n for _, x := range xs { if x { return } }", True),
+    ("comment after label, break own label",
+     "outer: // c\n for _, x := range xs { for { if x { break outer } } }", False),
 ]
 
 
@@ -1369,3 +1377,20 @@ def test_nil_argument_of_an_unrelated_call_is_not_a_default_mux_reference(tmp_pa
     assert [r.kind for r in f.routers.values()] == ["mux"]
     assert {r.router for r in f.routes} == {f.routes[0].router}
     assert [w.router for w in f.root_wrappers] == [f.routes[0].router]
+
+
+def test_label_with_empty_body_at_end_of_block_does_not_leave():
+    # parsed only: the compiler rejects an unused label, so no fixture can hold it
+    from tree_sitter import Parser
+
+    from languages.go.frontend_flow import exits_early
+    from languages.go.frontend_ts import _GO
+    tree = Parser(_GO).parse(b"package main\nfunc f() {\n\t{ L: }\n\tM:\n}\n")
+    labelled, stack = [], [tree.root_node]
+    while stack:
+        n = stack.pop()
+        if n.type == "labeled_statement":
+            labelled.append(n)
+        stack.extend(n.children)
+    assert len(labelled) == 2
+    assert all(exits_early(n) is False for n in labelled)

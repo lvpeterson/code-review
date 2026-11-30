@@ -66,8 +66,9 @@ holds the tree-sitter helpers those scans use.
 ## Known gaps after Plan 1
 
 - Early exits written as labelled loops or bare blocks are not modelled when
-  deciding whether a middleware denies; such a middleware is classified
-  conservatively (never counted as denying).
+  deciding whether a middleware denies (deny classification only; route
+  ordering and conditional `Use` do model them); such a middleware is
+  classified conservatively (never counted as denying).
 - A deny counts as credential-tied only when every term of its condition and
   of every enclosing condition (loops excluded) derives from credential data
   and the credential test reads as absent or invalid (`== ""`, `== nil`,
