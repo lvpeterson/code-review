@@ -840,10 +840,8 @@ def test_every_token_is_claimed_exactly_once(tmp_path):
             "tasks.x { dependsOn project(':q') }\n")
     scan = gradle.scan_build(text)
     assert scan.duplicates == 0
-    for needle in ("'g:a:1'", "'g:t:1'", "':p'", "'g:c:1'", "'g:n:1'", "'g:left:1'", "'h:i:1'"):
-        if needle in text:
-            assert text.index(needle) in scan.ledger or needle == needle
-    status = {text[p:p + 6]: s for p, s in scan.ledger.items()}
+    for needle in ("'g:a:1'", "'g:t:1'", "':p'", "'g:c:1'", "'g:n:1'", "'g:left:1'", "'h:i:1'", "':q'"):
+        assert needle in text and text.index(needle) in scan.ledger, needle     # claimed exactly once, at its token
     assert scan.ledger[text.index("'g:a:1'")] == "certain"
     assert scan.ledger[text.index("'g:t:1'")].startswith("excluded:")
     assert scan.ledger[text.index("'g:c:1'")] == "excluded:components"
@@ -852,7 +850,6 @@ def test_every_token_is_claimed_exactly_once(tmp_path):
     assert scan.ledger[text.index("'h:i:1'")] == "uncertain"
     assert scan.ledger[text.index("project(':q') { }")] == "excluded:block head"
     assert scan.ledger[text.index("project(':q') }")] == "excluded:task ordering"
-    assert status
 
 def test_settings_scan_reads_includes_remaps_and_issues(tmp_path):
     from checks.javaengine import gradle
@@ -1217,3 +1214,370 @@ def test_exclusions_cover_only_the_own_arguments(tmp_path):
         f"dependencies {{ testImplementation('x:y:1') {{ because 'z' }}\n implementation '{_S}' }}")}))
     m = _mods(tmp_path / "t")[""]
     assert _ART in _arts(m.dependencies) and "y" not in _arts(m.uncertain_dependencies)
+
+
+def test_every_exclusion_row_has_cases():
+    from checks.javaengine import gradle
+    assert {r.name for r in gradle.EXCLUSIONS} <= set(_EXCL_CASES) | set(_LIB_EDGE_CASES)
+    for row in gradle.EXCLUSIONS:
+        assert row.name and row.kind and row.shape and row.context
+
+
+# -- fix round 5, item 2: apply in any call form ---------------------------------------------------
+
+_APPLY_SCRIPT = {"gradle/s.gradle": f"dependencies {{ implementation '{_SEC}' }}"}
+
+
+@pytest.mark.parametrize("build", [
+    "apply from: 'gradle/s.gradle'",
+    "project.apply from: 'gradle/s.gradle'",
+    "rootProject.apply(from: 'gradle/s.gradle')",
+    "apply(from: 'gradle/s.gradle')",
+    "apply { from 'gradle/s.gradle' }",
+    "apply { from(\"gradle/s.gradle\") }",
+    "apply from: file('gradle/s.gradle')",
+    "project.apply { from 'gradle/s.gradle' }",
+    "project(':lib').apply from: 'gradle/s.gradle'",
+])
+def test_apply_from_in_any_call_form_follows_the_script(tmp_path, build):
+    files = dict(_SETTINGS, **{"build.gradle": build, "lib/gradle/s.gradle": _APPLY_SCRIPT["gradle/s.gradle"]},
+                 **_APPLY_SCRIPT)
+    write_tree(tmp_path, files)
+    mods = _mods(tmp_path)
+    owner = "lib" if "project(':lib')" in build else ""
+    assert _ART in _arts(mods[owner].uncertain_dependencies), build
+    assert _ART not in _arts(mods[owner].dependencies)
+
+
+def test_kotlin_apply_forms_follow_the_script(tmp_path):
+    for k, build in enumerate(['apply(from = "gradle/s.gradle")', 'apply { from("gradle/s.gradle") }',
+                               'project.apply(from = "gradle/s.gradle")']):
+        write_tree(tmp_path / str(k), dict(_SETTINGS, **{"build.gradle.kts": build}, **_APPLY_SCRIPT))
+        assert _ART in _arts(_mods(tmp_path / str(k))[""].uncertain_dependencies), build
+
+
+def test_apply_from_that_cannot_be_followed_is_noted(tmp_path):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": "project.apply from: \"$rootDir/x.gradle\"\n"
+                                                           "rootProject.apply(from: 'gone.gradle')"}))
+    m = fresh_model(tmp_path)
+    assert any("apply from with a non-literal target not followed" in n for n in m.notes)
+    assert any("gone.gradle' not followed (file not found)" in n for n in m.notes)
+    assert {x.dir: x for x in m.modules}[""].build_unreadable
+
+
+@pytest.mark.parametrize("name,build", [
+    ("bare", "apply plugin: 'war'"),
+    ("project", "project.apply plugin: 'war'"),
+    ("root", "rootProject.apply(plugin: 'war')"),
+    ("paren", "apply(plugin: 'war')"),
+    ("block", "apply { plugin 'war' }"),
+    ("block-paren", "apply { plugin('war') }"),
+    ("manager", "pluginManager.apply('war')"),
+    ("project-manager", "project.pluginManager.apply('war')"),
+    ("plugins", "plugins { id 'war' }"),
+    ("plugins-bare", "plugins { war }"),
+    ("plugins-version", "plugins { id 'war' version '1' }"),
+])
+def test_groovy_war_forms_set_war_packaging(tmp_path, name, build):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": build}))
+    m = _mods(tmp_path)[""]
+    assert m.packaging == "war" and not m.packaging_uncertain, name
+
+
+@pytest.mark.parametrize("build", [
+    'apply<WarPlugin>()', 'pluginManager.apply("war")', 'apply(plugin = "war")', 'apply { plugin("war") }',
+    'plugins { war }', 'plugins { id("war") }', 'project.apply<WarPlugin>()', 'apply { plugin(WarPlugin::class.java) }',
+])
+def test_kotlin_war_forms_set_war_packaging(tmp_path, build):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle.kts": build}))
+    m = _mods(tmp_path)[""]
+    assert m.packaging == "war" and not m.packaging_uncertain, build
+
+
+def test_war_applied_to_another_module_lands_there(tmp_path):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": "project(':lib').apply plugin: 'war'\n"
+                                                           "project(':a') { apply plugin: 'war' }"}))
+    mods = _mods(tmp_path)
+    assert mods["lib"].packaging == "war" and mods["a"].packaging == "war" and mods[""].packaging is None
+    write_tree(tmp_path / "all", dict(_SETTINGS, **{"build.gradle": "allprojects { apply plugin: 'war' }"}))
+    mods = _mods(tmp_path / "all")
+    assert all(m.packaging == "war" for m in mods.values())
+    write_tree(tmp_path / "sub", dict(_SETTINGS, **{"build.gradle": "subprojects { apply plugin: 'war' }"}))
+    mods = _mods(tmp_path / "sub")
+    assert mods["a"].packaging == "war" and mods[""].packaging is None
+
+
+@pytest.mark.parametrize("build", [
+    "if (x) apply plugin: 'war'",
+    "if (x) { apply plugin: 'war' }",
+    "apply plugin: pluginName",
+    "foo.each { it.apply plugin: 'war' }",
+    "apply plugin: 'war', to: target",
+    "plugins { id 'war' apply false }",
+    "afterEvaluate { apply plugin: 'war' }",
+    "if (x) { plugins { war } }",
+    "def p = 'war'\napply(plugin: p)",
+])
+def test_uncertain_war_leaves_packaging_unknown(tmp_path, build):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": build}))
+    m = _mods(tmp_path)[""]
+    assert m.packaging is None and m.packaging_uncertain, build
+
+
+def test_apply_with_an_unknown_argument_shape_is_noted(tmp_path):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": "apply weird\napply plugin: 'java'\napply foo: 'x'"}))
+    m = fresh_model(tmp_path)
+    notes = [n for n in m.notes if n.startswith("build.gradle: apply argument not understood")]
+    assert any("weird" in n for n in notes) and any("foo: 'x'" in n for n in notes)
+    assert not any("java" in n for n in notes)
+
+
+def test_apply_under_a_control_header_is_uncertain(tmp_path):
+    files = dict(_SETTINGS, **{"build.gradle": "if (x) project.apply from: 'gradle/s.gradle'"}, **_APPLY_SCRIPT)
+    write_tree(tmp_path, files)
+    m = _mods(tmp_path)[""]
+    assert _ART in _arts(m.uncertain_dependencies) and m.dependencies == []
+
+
+# -- item 3: never raise, never run away ------------------------------------------------------------
+
+_DEEP = {
+    "blocks": "{" * 500 + "}" * 500,
+    "ifs": "if (x) {\n" * 300 + "}\n" * 300,
+    "interp": 'def s = "' + "${" * 600 + "}" * 600 + '"',
+    "subprojects": "subprojects {\n" * 500 + "}\n" * 500,
+    "parens": "foo(" * 600 + ")" * 600,
+    "lists": "def l = " + "[" * 600 + "]" * 600,
+}
+
+
+@pytest.mark.parametrize("name", list(_DEEP))
+def test_deep_nesting_never_raises_and_loses_nothing(tmp_path, name):
+    text = _DEEP[name] + f"\ndependencies {{ implementation '{_SEC}' }}\n"
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": text}))
+    model = fresh_model(tmp_path)
+    mods = {x.dir: x for x in model.modules}
+    assert _ART in _arts(mods[""].uncertain_dependencies) and _ART not in _arts(mods[""].dependencies)
+    assert any(n.startswith("build.gradle: ") and "unbalanced" in n for n in model.notes)
+    assert any(n.startswith("build.gradle: nesting is deeper than") for n in model.notes)
+    assert mods[""].build_unreadable and "build.gradle" in mods[""].build_unreadable
+
+
+def test_a_scan_that_raises_gives_a_note_and_an_unreadable_module(tmp_path, monkeypatch):
+    from checks.javaengine import gradle
+    real = gradle.scan_build
+
+    def boom(text, kotlin=False, catalogs=("libs",)):
+        if "boom" in text:
+            raise ValueError("boom")
+        return real(text, kotlin, catalogs)
+
+    monkeypatch.setattr(gradle, "scan_build", boom)
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": "// boom\n", "a/build.gradle": f"dependencies {{ api '{_SEC}' }}"}))
+    model = fresh_model(tmp_path)
+    mods = {x.dir: x for x in model.modules}
+    note = "build.gradle: could not be scanned (ValueError); its dependencies are unknown"
+    assert note in model.notes and mods[""].build_unreadable == note
+    assert mods["a"].build_unreadable == note          # a failed parent build also decides its children
+    assert mods["lib"].build_unreadable == note
+    assert _ART in _arts(mods["a"].dependencies)
+
+
+def test_a_settings_scan_that_raises_marks_every_module_of_the_build(tmp_path, monkeypatch):
+    from checks.javaengine import gradle
+
+    def boom(text, kotlin=False):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(gradle, "scan_settings", boom)
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": ""}))
+    model = fresh_model(tmp_path)
+    note = "settings.gradle: could not be scanned (RuntimeError); its dependencies are unknown"
+    assert note in model.notes
+    assert all(m.build_unreadable == note for m in model.modules if m.dir == "")
+
+
+def test_unbalanced_settings_mark_every_module_of_the_build(tmp_path):
+    write_tree(tmp_path, {"settings.gradle": "include 'a'\nif (x) {\n", "a/build.gradle": "", "build.gradle": ""})
+    model = fresh_model(tmp_path)
+    mods = {x.dir: x for x in model.modules}
+    assert mods[""].build_unreadable and "settings.gradle" in mods[""].build_unreadable
+    assert mods["a"].build_unreadable == mods[""].build_unreadable
+
+
+def test_unreadable_unbalanced_and_unparsable_builds_set_build_unreadable(tmp_path, monkeypatch):
+    from checks.javaengine import project
+    write_tree(tmp_path, {"settings.gradle": "include 'ok', 'open', 'gone'\n",
+                          "ok/build.gradle": "dependencies { implementation 'g:a:1' }",
+                          "open/build.gradle": "dependencies { implementation 'g:a:1'\n",
+                          "gone/build.gradle": "x",
+                          "m/pom.xml": "<project><unclosed></project>",
+                          "n/pom.xml": "<project><artifactId>n</artifactId></project>"})
+    real = project._read_build_file
+
+    def reader(path):
+        return None if path.parent.name == "gone" else real(path)
+
+    monkeypatch.setattr(project, "_read_build_file", reader)
+    model = fresh_model(tmp_path)
+    mods = {x.dir: x for x in model.modules}
+    assert mods["ok"].build_unreadable is None and mods["n"].build_unreadable is None
+    assert "unbalanced" in mods["open"].build_unreadable
+    assert "could not be read" in mods["gone"].build_unreadable
+    assert "could not be parsed" in mods["m"].build_unreadable
+
+
+def test_a_failing_applied_script_marks_the_modules_it_applies_to(tmp_path):
+    write_tree(tmp_path, dict(_SETTINGS, **{
+        "build.gradle": "subprojects { apply from: 'bad.gradle' }\n", "bad.gradle": "dependencies {\n"}))
+    mods = _mods(tmp_path)
+    assert mods["a"].build_unreadable and "bad.gradle" in mods["a"].build_unreadable
+    assert mods["lib"].build_unreadable and mods[""].build_unreadable is None
+    write_tree(tmp_path / "t", dict(_SETTINGS, **{"build.gradle": "apply from: 'bad.gradle'\n", "bad.gradle": "dependencies {\n"}))
+    assert _mods(tmp_path / "t")[""].build_unreadable
+
+
+# -- item 4: every catalog alias is visible --------------------------------------------------------------
+
+def test_every_catalog_alias_is_listed_wherever_it_appears(tmp_path):
+    write_tree(tmp_path, {"build.gradle": (
+        "dependencies {\n add('implementation', libs.addone)\n implementation(libs.first, libs.second)\n"
+        " implementation platform(libs.bom)\n testImplementation(libs.testone)\n implementation(libs.one) { }\n"
+        " if (x) implementation libs.cond\n helper(libs.help)\n}\ndependencies.add('api', libs.loose)\n"
+        "dependencies { implementation(\"g:a:${libs.versions.v.get()}\") }\n")})
+    m = fresh_model(tmp_path)
+    (note,) = [n for n in m.notes if n.startswith("build.gradle: version-catalog dependencies not resolved")]
+    for alias in ("libs.addone", "libs.first", "libs.second", "libs.bom", "libs.testone", "libs.one", "libs.cond",
+                  "libs.help", "libs.loose"):
+        assert alias in note, alias
+    assert "versions" not in note
+
+
+def test_a_catalog_with_another_name_counts_when_settings_declares_it(tmp_path):
+    for k, (name, settings, build) in enumerate([
+            ("groovy", "dependencyResolutionManagement { versionCatalogs { deps { from(files('x.toml')) } } }",
+             "dependencies { implementation deps.sec\n implementation(deps.a, libs.b) }"),
+            ("create", "versionCatalogs { create('deps') { from(files('x.toml')) } }",
+             "dependencies { implementation deps.sec\n implementation(deps.a, libs.b) }")]):
+        write_tree(tmp_path / str(k), {"settings.gradle": settings, "build.gradle": build})
+        m = fresh_model(tmp_path / str(k))
+        note = [n for n in m.notes if "version-catalog" in n]
+        assert note and all(a in note[0] for a in ("deps.sec", "deps.a", "libs.b")), name
+        assert not any("notations not resolved" in n and "deps.sec" in n for n in m.notes), name
+    write_tree(tmp_path / "kts", {"settings.gradle.kts": 'versionCatalogs { create("deps") { from(files("x.toml")) } }',
+                                  "build.gradle.kts": "dependencies { implementation(deps.sec) }"})
+    note = [n for n in fresh_model(tmp_path / "kts").notes if "version-catalog" in n]
+    assert note and "deps.sec" in note[0]
+    # an undeclared name is an ordinary non-literal notation
+    write_tree(tmp_path / "undeclared", {"settings.gradle": "include 'a'", "build.gradle": "dependencies { implementation other.sec }",
+                                         "a/build.gradle": ""})
+    m = fresh_model(tmp_path / "undeclared")
+    assert not any("version-catalog" in n for n in m.notes)
+    assert any("notations not resolved: other.sec" in n for n in m.notes)
+
+
+# -- item 6: unbalanced text has no exclusions by block ------------------------------------------------------
+
+@pytest.mark.parametrize("build", [
+    f"buildscript {{\ndependencies {{ classpath '{_SEC}' }}\n",
+    f"plugins {{\n id 'java'\n\ndependencies {{ implementation '{_SEC}' }}\n",
+    f"buildscript {{ repositories {{ }}\ndependencies {{ implementation '{_SEC}' }}\n",
+    f"configurations.all {{ exclude group: 'org.springframework.boot', name: '{_ART}'\n",
+    f"configurations.all {{ resolutionStrategy {{ force '{_SEC}'\n",
+    f"dependencies {{ components {{ withModule('{_SEC}') {{ }} \n",
+    f"dependencies {{ constraints {{ implementation '{_SEC}'\n",
+    f"dependencies {{ testImplementation('x:y:1'\n implementation '{_SEC}'\n",
+    f"dependencies {{ testImplementation = 'x:y:1'\n implementation '{_SEC}'\n",
+])
+def test_unbalanced_text_has_no_exclusions_by_block(tmp_path, build):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": build}))
+    model = fresh_model(tmp_path)
+    m = {x.dir: x for x in model.modules}[""]
+    assert _ART in _arts(m.uncertain_dependencies) and m.dependencies == []
+    assert any("braces are unbalanced; dependencies treated as uncertain" in n for n in model.notes)
+    assert m.build_unreadable
+
+
+def test_unbalanced_text_excludes_only_a_complete_test_configuration_statement(tmp_path):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": (
+        f"dependencies {{\n testImplementation '{_S}'\n testImplementation(\"{_S}\")\n"
+        f" implementation 'g:keep:1'\n")}))
+    m = _mods(tmp_path)[""]
+    assert _ART not in _all_art({"": m}) and "keep" in _arts(m.uncertain_dependencies)
+
+
+def test_unbalanced_text_has_no_reference_exclusions(tmp_path):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": "task t { dependsOn project(':lib')\nproject(':a') { \n"}))
+    m = _mods(tmp_path)[""]
+    assert "lib" in m.uncertain_project_deps and "a" in m.uncertain_project_deps
+
+
+# -- items 7 to 9 ----------------------------------------------------------------------------------------------------
+
+def test_a_leading_byte_order_mark_is_ignored(tmp_path):
+    from checks.javaengine import gradle
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": "﻿dependencies { implementation '%s' }" % _SEC}))
+    (tmp_path / "settings.gradle").write_text("﻿include 'a', 'lib'", encoding="utf-8")
+    mods = _mods(tmp_path)
+    assert _ART in _arts(mods[""].dependencies) and "a" in mods
+    assert gradle.tokenize("﻿x").tokens[0].pos == 0
+    assert gradle.scan_settings("﻿include 'a'").includes == [(("a",), "a")]
+
+
+def test_import_and_package_lines_end_at_the_newline(tmp_path):
+    for k, (name, text, kts) in enumerate([
+            ("star", f"import org.gradle.api.*\ndependencies {{ implementation '{_SEC}' }}", False),
+            ("static", f"import static org.foo.Bar.*\npackage x\ndependencies {{ implementation '{_SEC}' }}", False),
+            ("kotlin-postfix", f'val s = foo!!\ndependencies {{ implementation("{_SEC}") }}', True),
+            ("kotlin-nullable", f'val s: String?\ndependencies {{ implementation("{_SEC}") }}', True),
+            ("kotlin-import", f'import java.io.*\nimport a.b.C as D\ndependencies {{ implementation("{_SEC}") }}', True)]):
+        write_tree(tmp_path / str(k), {"build.gradle.kts" if kts else "build.gradle": text})
+        m = _mods(tmp_path / str(k))[""]
+        assert _ART in _arts(m.dependencies), name
+
+
+def test_a_quoted_coordinate_inside_a_slashy_string_is_not_lost(tmp_path):
+    for k, text in enumerate([f"def v = a /x '{_SEC}' y/ b", f"def v = a /x \"{_SEC}\" y/ b",
+                              f"def v = $/x '{_SEC}' y/$", f"def v = '''x '{_SEC}' y'''"]):
+        write_tree(tmp_path / str(k), {"build.gradle": text})
+        m = _mods(tmp_path / str(k))[""]
+        assert _ART in _arts(m.uncertain_dependencies) and m.dependencies == [], text
+
+
+def test_a_stray_quote_does_not_hide_a_literal(tmp_path):
+    write_tree(tmp_path, {"build.gradle": f"x = ' foo '{_SEC}' bar\ndependencies {{ implementation 'g:ok:1' }}\n"})
+    m = _mods(tmp_path)[""]
+    assert _ART in _arts(m.uncertain_dependencies)
+
+
+# -- item 11: settings ------------------------------------------------------------------------------------------------
+
+def test_include_flat_is_noted_and_its_references_stay_unresolved(tmp_path):
+    write_tree(tmp_path, {"settings.gradle": "include 'a'\nincludeFlat 'flatmod', 'f2'",
+                          "build.gradle": "dependencies { implementation project(':flatmod') }",
+                          "a/build.gradle": "", "flatmod/build.gradle": ""})
+    model = fresh_model(tmp_path)
+    assert any("includeFlat 'flatmod', 'f2'" in n and "not modelled" in n for n in model.notes)
+    root = {x.dir: x for x in model.modules}[""]
+    assert root.project_deps == [] and ":flatmod" in root.unresolved_project_deps
+
+
+def test_find_project_remaps_work_like_project(tmp_path):
+    write_tree(tmp_path, {"settings.gradle": ("include 'a', 'b'\nfindProject(':a')?.projectDir = file('moved/a')\n"
+                                              "findProject(':b')!!.buildFileName = 'b.gradle'\n"),
+                          "build.gradle": "dependencies { implementation project(':a')\n api project(':b') }",
+                          "moved/a/build.gradle": "", "b/b.gradle": f"dependencies {{ api '{_SEC}' }}"})
+    mods = _mods(tmp_path)
+    assert mods[""].project_deps == ["b", "moved/a"]
+    assert _ART in _arts(mods["b"].dependencies)
+
+
+# -- item 12 ---------------------------------------------------------------------------------------------------------------
+
+def test_a_bare_name_version_stays_certain(tmp_path):
+    m = _one(tmp_path, "dependencies { implementation group: 'g', name: 'bare', version: ver\n"
+                       " implementation group: 'g', name: 'dotted', version: versions.sec\n"
+                       " implementation group: 'g', name: 'call', version: ver.get()\n"
+                       " implementation group: 'g', name: 'sum', version: ver + '1' }")
+    assert _arts(m.dependencies) == ["bare", "dotted"]
+    assert _arts(m.uncertain_dependencies) == ["call", "sum"]

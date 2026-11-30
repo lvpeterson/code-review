@@ -653,7 +653,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         if not scan.balanced:
             text = f"{rel}: build file braces are unbalanced; dependencies treated as uncertain"
             note(text)
-            mark_unreadable(with_below(dir_rel) if top else [dir_rel], text)
+            if top:     # an applied script marks the modules it applies to where it is applied
+                mark_unreadable(with_below(dir_rel), text)
         if scan.nonlit:
             nonlit.setdefault(rel, []).extend(scan.nonlit)
         bases = bases_of(dir_rel)
@@ -700,7 +701,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
 
             def failed(text: str) -> None:
                 note(text)
-                mark_unreadable([run_dir, dir_rel] + [t for t, _ in place(run_dir, outer, rel)], text)
+                mark_unreadable([t for t, _ in place(run_dir, outer, rel)], text)
 
             if ap.literal is None:
                 failed(f"{rel}: apply from with a non-literal target not followed ({ap.written})")
@@ -733,7 +734,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             if sub.aliases:
                 note(f"{target_rel}: version-catalog dependencies not resolved ({', '.join(sub.aliases)})")
             if not sub.balanced:
-                mark_unreadable([run_dir, dir_rel] + [t for t, _ in place(run_dir, outer, rel)],
+                mark_unreadable([t for t, _ in place(run_dir, outer, rel)],
                                 f"{target_rel}: build file braces are unbalanced; dependencies treated as uncertain")
             handle_scan(run_dir, target_rel, sub, outer, True, visited | {target_rel}, False)
 

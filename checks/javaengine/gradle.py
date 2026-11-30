@@ -14,6 +14,8 @@ tokens of its exact shape (a block, or the call's own arguments): never a longer
 `x.name { }` or `name.foo(...) { }`, never the rest of the statement and never a block the
 statement contains. The same name in another context is not excluded: what it holds stays
 uncertain. In unbalanced text only the complete `test configuration` statement is excluded.
+`module(...)` needs no row of its own: it occurs only in a `modules { }` block and in the arguments
+of `substitute` and `exclude`, all covered below.
 
  name                      kind           exact shape                                         allowed context
  ------------------------- -------------- --------------------------------------------------- --------------------------------------
@@ -42,7 +44,7 @@ uncertain. In unbalanced text only the complete `test configuration` statement i
                                                                                               an unknown configuration: uncertain)
  block head                reference      `project(':x') { }` as the start of a statement     anywhere
  receiver                  reference      `project(':x').dependencies|projectDir|             anywhere; the call must start the chain
-                                          buildFileName`                                      (or follow rootProject/project/this)
+                                          buildFileName|apply|pluginManager`                  (or follow rootProject/project/this)
  task ordering             reference      references inside the own arguments of              anywhere
                                           `dependsOn|mustRunAfter|shouldRunAfter|finalizedBy`
  evaluationDependsOn       reference      references inside the own arguments of              anywhere
@@ -92,7 +94,7 @@ EXCLUSIONS = (
               "dependencies block"),
     Exclusion("classpath", "configuration", "classpath ARGS", "dependencies block of a valid buildscript"),
     Exclusion("block head", "reference", "project(':x') { }", "start of a statement"),
-    Exclusion("receiver", "reference", "project(':x').dependencies|projectDir|buildFileName",
+    Exclusion("receiver", "reference", "project(':x').dependencies|projectDir|buildFileName|apply|pluginManager",
               "the call starts the chain"),
     Exclusion("task ordering", "reference", "dependsOn|mustRunAfter|shouldRunAfter|finalizedBy ARGS",
               "own arguments only"),
@@ -618,10 +620,12 @@ _TASK_ORDER = frozenset({"dependsOn", "mustRunAfter", "shouldRunAfter", "finaliz
 _TASK_ROWS = {**{n: "task ordering" for n in _TASK_ORDER}, "evaluationDependsOn": "evaluationDependsOn"}
 _ASSIGN = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="})
 _MAP_KEYS = frozenset({"group", "name", "version", "classifier", "ext"})
-_REF_RECEIVERS = frozenset({"dependencies", "projectDir", "buildFileName"})
+_REF_RECEIVERS = frozenset({"dependencies", "projectDir", "buildFileName", "apply", "pluginManager"})
 _OK_CONFIGS = frozenset({"default", "runtimeElements", "apiElements"})
 _PROJECT_HEAD = re.compile(r"""^project\(["']:?([\w:.\-/]*)["']\)$""")
-_QUOTED = re.compile(r"""(['"])([^'"\n\\]{3,300}?)\1""")
+# a quoted coordinate in raw text: the quotes are only looked at (never consumed), so a stray quote
+# cannot hide the literal after it
+_RAW_COORD = re.compile(r"""(?<=['"])([^'"\s:@\\]{1,200}:[^'"\s:@\\]{1,200}(?::[^'"\s\\]{0,200})?)(?=['"])""")
 _RAW_REF = re.compile(r"""\b(?:project|findProject)\s*\(\s*(?:path\s*[:=]\s*)?(['"])(:?[\w:.\-/]*)\1""")
 _RAW_TYPED = re.compile(r"\bprojects((?:\.[A-Za-z_]\w*)+)")
 _RAW_MAP = re.compile(r"""\b(?:group|name)\s*[:=]\s*(['"])([A-Za-z0-9_.\-]+)\1\s*,\s*(?:group|name)\s*[:=]\s*(['"])([A-Za-z0-9_.\-]+)\3""")
@@ -1663,15 +1667,15 @@ class _Analyzer:
                     self._typed(st, i, ids, ctx)
             i += 1
 
-    def _raw_quoted(self, text: str, base: int, ctx: _Ctx) -> None:
+    def _raw_coords(self, text: str, base: int, ctx: _Ctx) -> None:
         """Quoted coordinates in raw text that the lexer did not read as strings (slashy and multi-line
-        strings, cut-off text): each one is an uncertain dependency."""
-        for m in _QUOTED.finditer(text):
-            pos = base + m.start()
+        strings, cut-off or desynchronised text): each one is an uncertain dependency."""
+        for m in _RAW_COORD.finditer(text):
+            pos = base + m.start() - 1
             if pos in self.ledger:
                 continue
-            content = m.group(2)
-            tok = Token("str", m.group(0), pos, pos + len(m.group(0)), value=content, masked=content, form="raw")
+            content = m.group(1)
+            tok = Token("str", content, pos, pos + len(content) + 2, value=content, masked=content, form="raw")
             kind, dep, _ = _coord(tok)
             if kind != "dep" and "$" in content:
                 parts = content.split(":")
@@ -1688,7 +1692,7 @@ class _Analyzer:
             self._inner([t], ctx)
         if (t.form in ("slashy", "dollar-slashy", "triple-single", "triple-double") or not t.closed) \
                 and len(t.value) > 3:
-            self._raw_quoted(t.value, t.pos + len(_FORMS[t.form][0]), ctx)
+            self._raw_coords(t.value, t.pos + len(_FORMS[t.form][0]), ctx)
 
     def _block(self, st: Stmt, i: int, ctx: _Ctx) -> None:
         T = st.toks
@@ -1843,7 +1847,7 @@ class _Analyzer:
         """Everything the lexer may have cut off or never read: quoted coordinates, project references,
         typed accessors and group/name maps in the raw text, each an uncertain claim."""
         ctx = _Ctx()
-        self._raw_quoted(text, 0, ctx)
+        self._raw_coords(text, 0, ctx)
         for m in _RAW_REF.finditer(text):
             pos = m.start()
             if pos not in self.ledger:
@@ -1855,16 +1859,18 @@ class _Analyzer:
                 tok = Token("id", "projects", pos, pos + 1, name="projects")
                 self._claim("ref", ctx, False, [tok], pos, ref=("typed", m.group(1)[1:]))
         for m in _RAW_MAP.finditer(text):
-            pos = m.start()
+            first, second = m.start(2) - 1, m.start(4) - 1      # the quotes of the two values
+            if first in self.ledger or second in self.ledger:
+                continue
             vals = {}
-            body = m.group(0)
             for key in ("group", "name"):
-                km = re.search(r"\b" + key + r"""\s*[:=]\s*['"]([A-Za-z0-9_.\-]+)['"]""", body)
+                km = re.search(r"\b" + key + r"""\s*[:=]\s*['"]([A-Za-z0-9_.\-]+)['"]""", m.group(0))
                 if km:
                     vals[key] = km.group(1)
-            if len(vals) == 2 and pos not in self.ledger:
-                tok = Token("str", body, pos, pos + 1, value=body, masked=body)
-                self._claim("dep", ctx, False, [tok], pos, dep=(vals["group"], vals["name"], None))
+            if len(vals) == 2:
+                tok = Token("str", m.group(0), first, first + 1, value=m.group(0), masked=m.group(0))
+                tok2 = Token("str", m.group(0), second, second + 1, value=m.group(0), masked=m.group(0))
+                self._claim("dep", ctx, False, [tok, tok2], first, dep=(vals["group"], vals["name"], None))
 
 
 def scan_build(text: str, kotlin: bool = False, catalogs=("libs",)) -> BuildScan:
@@ -1877,9 +1883,10 @@ def scan_build(text: str, kotlin: bool = False, catalogs=("libs",)) -> BuildScan
     if lexed.deep:
         a.issues.append(f"nesting is deeper than {_MAX_DEPTH} levels; the file is read as unbalanced")
         a.flat(lexed.tokens)
-        a.raw(text)
     else:
         a.walk(build_tree(lexed.tokens), _Ctx())
+    if not lexed.balanced:
+        a.raw(text)        # the lexer may have lost sync: whatever it never read as a token is still seen
     if not lexed.balanced:
         for c in a.claims:
             c.certain = False

@@ -117,3 +117,267 @@ def test_scan_accounts_for_nested_interpolation_strings():
     s = scan_build('dependencies {\n implementation "g:a:${v("h:i:1")}"\n}\n')
     assert [(c.dep[:2], c.certain) for c in s.claims if c.kind == "dep"] == [(("h", "i"), False), (("g", "a"), True)]
     assert s.duplicates == 0 and sorted(s.ledger.values()) == ["certain", "uncertain"] and s.nonlit == []
+
+
+# -- fix round 5 ---------------------------------------------------------------------------------------------
+
+import json
+import os
+import random
+import subprocess
+import sys
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_a_leading_bom_is_dropped_and_positions_follow_the_stripped_text():
+    t = tokenize("﻿a = 'x'")
+    assert t.tokens[0].pos == 0 and t.tokens[0].text == "a"
+    (s,) = strs("﻿a = 'x'")
+    assert "﻿a = 'x'"[1:][s.pos:s.end] == "'x'"
+    assert scan_build("﻿dependencies { implementation 'g:a:1' }").claims[0].certain
+
+
+def test_matching_brackets_are_paired_by_the_lexer():
+    toks = tokenize("a(b[c], d)").tokens
+    opens = [t for t in toks if t.kind == "open"]
+    assert [(o.text, o.mate.text) for o in opens] == [("(", ")"), ("[", "]")]
+    seqs = [t.seq for t in toks]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+    assert tokenize("a(b").tokens[1].mate is None
+
+
+def test_deep_nesting_is_unbalanced_not_an_error():
+    for text in ("{" * 500 + "}" * 500, "if (x) {\n" * 300, '"' + "${" * 600, "foo(" * 5000, "[" * 5000):
+        assert tokenize(text).balanced is False and tokenize(text).deep is True
+        s = scan_build(text + "\n'g:deep:1'")
+        assert not s.balanced and any("nesting is deeper" in i for i in s.issues)
+        assert any(c.dep and c.dep[1] == "deep" for c in s.claims), text[:20]
+        gradle.scan_settings(text)
+    assert tokenize("{" * 60 + "}" * 60).deep is False
+
+
+def test_import_and_package_lines_end_at_their_newline_and_postfix_operators_do_not_continue():
+    s = scan_build("import a.b.*\ndependencies { implementation 'g:a:1' }\nimport c.D\npackage e\n")
+    assert s.claims[0].certain
+    s = scan_build('val x = y!!\ndependencies { implementation("g:a:1") }\nval z: String?\n', True)
+    assert s.claims[0].certain
+    s = scan_build("dependencies { implementation 'g:a:1' +\n '-x' }")
+    assert not s.claims[0].certain       # a binary operator still continues
+
+
+def test_slashy_candidates_do_not_rescan_the_line():
+    t0 = tokenize("def x = a /b/ c")
+    assert [s.value for s in t0.tokens if s.kind == "str"] == ["b"]
+    assert [s.value for s in strs("x = a /b\\/c/ d")] == ["b\\/c"]
+    assert strs("x = a //b") == [] and strs("x = a / b") == []
+
+
+def test_a_slashy_string_hiding_a_quoted_coordinate_is_accounted_for():
+    s = scan_build("def v = a /x 'g:sec:1' y/ b")
+    assert [(c.dep, c.certain) for c in s.claims] == [(("g", "sec", "1"), False)]
+    s = scan_build("def v = $/x \"g:sec:1\" y/$")
+    assert [(c.dep, c.certain) for c in s.claims] == [(("g", "sec", "1"), False)]
+    assert s.duplicates == 0
+
+
+def test_an_unterminated_string_still_accounts_for_the_text_after_it():
+    s = scan_build("x = ' foo 'g:sec:1' bar\ndependencies { implementation 'g:ok:1' }\n")
+    assert {c.dep[1] for c in s.claims} == {"sec", "ok"} and not s.balanced
+    assert not any(c.certain for c in s.claims)
+    s = scan_build('x = """ never closed\ndependencies { implementation \'g:sec:1\' }')
+    assert [c.dep[1] for c in s.claims] == ["sec"]
+    s = scan_build("/* never closed\ndependencies { implementation 'g:sec:1' }")
+    assert [c.dep[1] for c in s.claims] == ["sec"]
+
+
+def test_exclusion_table_rows_are_unique_and_described():
+    names = [r.name for r in gradle.EXCLUSIONS]
+    assert len(set(names)) == len(names) >= 15
+    assert all(r.kind in ("block", "call", "assignment", "configuration", "reference") for r in gradle.EXCLUSIONS)
+
+
+def test_exclusion_reasons_in_the_ledger_are_table_names():
+    names = {r.name for r in gradle.EXCLUSIONS}
+    text = ("plugins { id 'a:b:1' }\nbuildscript { dependencies { classpath 'a:c:1' } }\n"
+            "dependencies { testImplementation 'a:d:1'\n constraints { api 'a:e:1' }\n components { x('a:f:1') }\n"
+            " modules { y('a:g:1') } }\nconfigurations.all { resolutionStrategy.force 'a:h:1'\n exclude group: 'a', name: 'i'\n"
+            " resolutionStrategy.forcedModules = ['a:j:1']\n resolutionStrategy.dependencySubstitution { substitute module('a:k:1') } }\n"
+            "task t { dependsOn project(':p')\n evaluationDependsOn(project(':q').path) }\nproject(':r') { }\n"
+            "project(':s').projectDir = file('x')\n")
+    s = scan_build(text)
+    reasons = {v.split(":", 1)[1] for v in s.ledger.values() if v.startswith("excluded:")}
+    assert reasons <= names and len(reasons) >= 12, reasons
+
+
+def _run_child(code: str, *args: str, seed: str | None = None) -> str:
+    env = dict(os.environ)
+    if seed is not None:
+        env["PYTHONHASHSEED"] = seed
+    done = subprocess.run([sys.executable, "-c", code, *args], capture_output=True, text=True, env=env,
+                          cwd=str(_ROOT), timeout=30)
+    assert done.returncode == 0, done.stderr[-2000:]
+    return done.stdout
+
+
+_HASH_CHILD = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from checks.javaengine import gradle, project
+text = open(sys.argv[2], encoding='utf-8').read()
+print(repr(gradle.scan_build(text)))
+print(repr(gradle.scan_settings(text)))
+m = project.get_model(__import__('pathlib').Path(sys.argv[3]))
+print(repr([(x.dir, x.dependencies, x.inherited_dependencies, x.uncertain_dependencies, x.project_deps,
+             x.uncertain_project_deps, x.unresolved_project_deps, x.packaging, x.packaging_uncertain,
+             x.build_unreadable) for x in m.modules]))
+print(repr(m.notes))
+"""
+
+_HASH_TEXT = """include 'a', 'b'
+dependencies {
+  implementation group: 'g', name: 'one', zeta: 1, alpha: 2, changing: 3, transitive: false, version: v, classifier: x
+  implementation(libs.q, libs.b, libs.a, deps.z, deps.y)
+  kapt deps.proc
+  add('implementation', libs.m)
+}
+subprojects { dependencies { api 'g:two:1' } }
+apply plugin: 'war'
+apply foo: 1, bar: 2, baz: 3
+project(':a') { dependencies { implementation 'g:three:1' } }
+"""
+
+
+def test_the_scan_does_not_depend_on_the_hash_seed(tmp_path):
+    from javaengine_util import write_tree
+    text = tmp_path / "text.gradle"
+    text.write_text(_HASH_TEXT, encoding="utf-8")
+    root = tmp_path / "tree"
+    write_tree(root, {"settings.gradle": "include 'a', 'b'\nversionCatalogs { create('deps') { } }",
+                      "build.gradle": _HASH_TEXT, "a/build.gradle": "", "b/build.gradle": "dependencies { api libs.zz }"})
+    outputs = [_run_child(_HASH_CHILD, str(_ROOT), str(text), str(root), seed=seed) for seed in ("1", "2", "31337")]
+    assert outputs[0] == outputs[1] == outputs[2] and len(outputs[0]) > 500
+
+
+_PERF_CHILD = """
+import json, sys, time
+sys.path.insert(0, sys.argv[1])
+from checks.javaengine import gradle
+cases = {
+    "100k name tokens": "dependencies { implementation(" + "name: " * 100000 + ") }",
+    "50k nested project(": "dependencies { implementation(" + "project(" * 50000 + ") }",
+    "50k project() in one statement": "x = " + "project(':a') + " * 50000 + "1",
+    "1MB of ' /b '": "def x = 1" + " /b " * 250000,
+    "1MB of ' /b ' on later lines": "def x = a\\n" + " /b " * 250000 + "\\n",
+    "300k newlines after if": "if (x)" + "\\n" * 300000 + "foo 'g:a:1'",
+}
+out = {}
+for name, text in cases.items():
+    t0 = time.perf_counter()
+    gradle.scan_build(text)
+    out[name] = time.perf_counter() - t0
+print(json.dumps(out))
+"""
+
+
+def test_pathological_inputs_finish_quickly():
+    out = json.loads(_run_child(_PERF_CHILD, str(_ROOT)).strip().splitlines()[-1])
+    assert len(out) == 6
+    slow = {k: round(v, 2) for k, v in out.items() if v >= 5}
+    assert slow == {}, slow
+
+
+_POOL = [
+    "dependencies {", "}", "{", "(", ")", "[", "]", "if (x) {", "else {", "subprojects {", "allprojects {",
+    "buildscript {", "plugins {", "constraints {", "components {", "configurations.all {", "resolutionStrategy {",
+    "project(':lib') {", "afterEvaluate {", "modules {", "tasks.register('t') {", "if (x)", "else", "for (i in l)",
+    "implementation {L}", "testImplementation {L}", "classpath {L}", "api({L})", "compileOnly {L}", "add('implementation', {L})",
+    "add('testImplementation', {L})", "exclude group: 'g', name: 'art{N}'", "force {L}", "resolutionStrategy.force {L}",
+    "substitute module('a:b') using module('g:art{N}:1')", "apply from: 'x.gradle'", "apply plugin: 'war'",
+    "apply { from 'y.gradle' }", "dependsOn project(':lib')", "project(':lib')", "projects.lib", "libs.x", "deps.y",
+    "implementation platform({L})", "implementation group: 'g', name: 'art{N}', version: v", "def v = {L}",
+    "// 'g:cmt{N}:1'", "/* 'g:cmt{N}:1' */", '"""', "'''", '"', "'", "/", "${", "$/", "/$", "\n", "\n", ";", "=", "+", "?:",
+    "!!", "?", "\\", ",", ".", "->", "<", ">", "findProject(':lib')", "project(path: ':lib', configuration: 'x')",
+    "[{L}, {L}]", "implementation(group = 'g', name = 'art{N}')", "def s = /g:art{N}:1/", "def s = a /x {L} y/ b",
+    "plugins { id 'war' }", "pluginManager.apply('war')", "implementation {L} { exclude group: 'g', module: 'art{N}' }",
+]
+
+
+def _fuzz_text(rng: random.Random):
+    n = rng.randint(3, 16)
+    parts = []
+    counter = [0]
+
+    def lit():
+        counter[0] += 1
+        k = counter[0] + rng.randint(0, 9) * 100
+        form = rng.choice(["'g:art%d:1'", '"g:art%d:1"', "'g:art%d:1:tests'", '"g:art%d:${v}"', "'g:art%d'", "'''g:art%d:1'''"])
+        return form % k
+
+    for _ in range(n):
+        frag = rng.choice(_POOL)
+        while "{L}" in frag:
+            frag = frag.replace("{L}", lit(), 1)
+        if "{N}" in frag:
+            counter[0] += 1
+            frag = frag.replace("{N}", str(counter[0] + 5000))
+        parts.append(frag)
+        parts.append(rng.choice([" ", " ", "\n", "", " "]))
+    return "".join(parts)
+
+
+def _all_str_tokens(tokens):
+    work = list(tokens)
+    while work:
+        t = work.pop()
+        if t.kind == "str":
+            yield t
+            work.extend(t.inner)
+
+
+def check_fuzz_text(text: str, kotlin: bool = False) -> list[str]:
+    """Problems found scanning `text`: none expected."""
+    problems = []
+    try:
+        s = scan_build(text, kotlin)
+        gradle.scan_settings(text, kotlin)
+        again = scan_build(text, kotlin)
+    except BaseException as exc:      # noqa: BLE001 -- the point is that nothing raises
+        return [f"raised {type(exc).__name__}: {exc}"]
+    if s.duplicates:
+        problems.append("a token was claimed twice")
+    if s != again:
+        problems.append("not deterministic")
+    if not s.balanced and any(c.certain or c.placed for c in s.claims):
+        problems.append("unbalanced text placed a claim as certain or owned")
+    lexed = tokenize(text, kotlin)
+    toks = list(_all_str_tokens(lexed.tokens))
+    for t in toks:
+        kind = gradle._coord(t)[0]
+        if kind in ("dep", "udep") and t.pos not in s.ledger:
+            problems.append(f"coordinate token at {t.pos} not claimed: {t.text[:40]!r}")
+    # every inserted literal outside a comment must be claimed, unless a closed quoted string swallowed its quote
+    import re
+    for m in re.finditer(r"""(?<!['"])('''|\"\"\"|'|")g:art\d+[^'"\n]*\1(?!['"])""", text):
+        p = m.start()
+        if any(p + k in s.ledger for k in range(len(m.group(1)))) or (kotlin and m.group(1) == "'''"):
+            continue                # claimed (a raw match is keyed at the innermost quote); Kotlin has no '''
+        swallowed = any(t.pos < p < t.end and t.form in ("single", "double", "triple-single", "triple-double") and t.closed
+                        for t in toks)
+        commented = any(text.rfind(c, 0, p) > text.rfind("\n", 0, p) for c in ("//",)) or (
+            text.rfind("/*", 0, p) > text.rfind("*/", 0, p))
+        if not swallowed and not commented:
+            problems.append(f"literal at {p} lost: {m.group(0)!r}")
+    return problems
+
+
+def test_fuzz_nothing_raises_nothing_is_claimed_twice_and_every_literal_is_claimed():
+    rng = random.Random(20261130)
+    bad = []
+    for _ in range(2000):
+        text = _fuzz_text(rng)
+        problems = check_fuzz_text(text, rng.random() < 0.3)
+        if problems:
+            bad.append((text, problems))
+    assert bad[:3] == []
