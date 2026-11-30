@@ -231,7 +231,7 @@ print(repr(gradle.scan_settings(text)))
 m = project.get_model(__import__('pathlib').Path(sys.argv[3]))
 print(repr([(x.dir, x.dependencies, x.inherited_dependencies, x.uncertain_dependencies, x.project_deps,
              x.uncertain_project_deps, x.unresolved_project_deps, x.packaging, x.packaging_uncertain,
-             x.build_unreadable) for x in m.modules]))
+             x.build_unreadable, x.edge_exclusions, x.global_exclusions, x.optional_dependencies) for x in m.modules]))
 print(repr(m.notes))
 """
 
@@ -246,6 +246,16 @@ subprojects { dependencies { api 'g:two:1' } }
 apply plugin: 'war'
 apply foo: 1, bar: 2, baz: 3
 project(':a') { dependencies { implementation 'g:three:1' } }
+configurations.all { exclude group: 'g', module: 'm'
+  exclude module: 'n' }
+configurations.runtimeClasspath.exclude group: 'h'
+allprojects { p -> p.dependencies { implementation(project('b')) { exclude group: 'x', module: 'y'
+  transitive = false } } }
+dependencies { implementation 'g:ext:1@jar'
+  implementation(project(':b')) { exclude group: 'z' } }
+configurations.all { resolutionStrategy.dependencySubstitution { substitute module('s:t') using project(':b') } }
+configurations.all { resolutionStrategy.eachDependency { d -> d.useTarget 'u:v:1' } }
+apply from: "$rootDir/gradle/missing.gradle"
 """
 
 
@@ -254,10 +264,17 @@ def test_the_scan_does_not_depend_on_the_hash_seed(tmp_path):
     text = tmp_path / "text.gradle"
     text.write_text(_HASH_TEXT, encoding="utf-8")
     root = tmp_path / "tree"
+    pom_dep = ("<dependency><groupId>g</groupId><artifactId>{}</artifactId><optional>true</optional><exclusions>"
+               "<exclusion><groupId>x</groupId><artifactId>y</artifactId></exclusion>"
+               "<exclusion><groupId>*</groupId><artifactId>z</artifactId></exclusion></exclusions></dependency>")
     write_tree(root, {"settings.gradle": "include 'a', 'b'\nversionCatalogs { create('deps') { } }",
-                      "build.gradle": _HASH_TEXT, "a/build.gradle": "", "b/build.gradle": "dependencies { api libs.zz }"})
+                      "build.gradle": _HASH_TEXT, "a/build.gradle": "", "b/build.gradle": "dependencies { api libs.zz }",
+                      "m/pom.xml": "<project><artifactId>m</artifactId><dependencies>" + pom_dep.format("one") + pom_dep.format("two")
+                                   + "</dependencies></project>"})
     outputs = [_run_child(_HASH_CHILD, str(_ROOT), str(text), str(root), seed=seed) for seed in ("1", "2", "31337")]
     assert outputs[0] == outputs[1] == outputs[2] and len(outputs[0]) > 500
+    assert "edge_exclusions" not in outputs[0] and "Exclusion(" in outputs[0]      # the new facts are in what is compared
+    assert "('g', 'one')" in outputs[0]
 
 
 _PERF_CHILD = """
@@ -301,6 +318,15 @@ _POOL = [
     "!!", "?", "\\", ",", ".", "->", "<", ">", "findProject(':lib')", "project(path: ':lib', configuration: 'x')",
     "[{L}, {L}]", "implementation(group = 'g', name = 'art{N}')", "def s = /g:art{N}:1/", "def s = a /x {L} y/ b",
     "plugins { id 'war' }", "pluginManager.apply('war')", "implementation {L} { exclude group: 'g', module: 'art{N}' }",
+    "implementation(project(':lib')) { exclude group: 'g', module: 'art{N}' }", "configurations.all { exclude group: 'g', module: 'art{N}' }",
+    "configurations.all { transitive = false }", "exclude module: x", "exclude(group = 'g', module = 'art{N}')",
+    "project('lib')", "project('a:lib')", "implementation project('lib')", "implementation {L}@jar", "implementation(libs.x) { exclude group: 'g' }",
+    "apply from: \"$rootDir/gradle/x.gradle\"", "apply from: rootProject.file('x.gradle')", "apply from: new File(projectDir, 'y.gradle')",
+    "apply from: \"${rootDir}/z.gradle\"", "apply from: rootDir.resolve('w.gradle')", "apply from: file(\"$rootDir/v.gradle\")",
+    "configurations.all { resolutionStrategy.dependencySubstitution { substitute module('a:art{N}') using project(':lib') } }",
+    "configurations.all { resolutionStrategy.eachDependency { d -> d.useTarget 'g:art{N}:1' } }",
+    "allprojects { p ->", "p.dependencies {", "subprojects { project -> dependencies {", "apply plugin: 'org.gradle.war'",
+    "project(':lib').apply plugin: 'war'", "rootProject.apply(from: 'gradle/s.gradle')", "isTransitive = false", "setTransitive(false)",
 ]
 
 
@@ -352,6 +378,7 @@ def check_fuzz_text(text: str, kotlin: bool = False) -> list[str]:
     if not s.balanced and any(c.certain or c.placed for c in s.claims):
         problems.append("unbalanced text placed a claim as certain or owned")
     lexed = tokenize(text, kotlin)
+    problems += exclusion_problems(text, s, lexed)
     toks = list(_all_str_tokens(lexed.tokens))
     for t in toks:
         kind = gradle._coord(t)[0]
@@ -374,6 +401,45 @@ def check_fuzz_text(text: str, kotlin: bool = False) -> list[str]:
     return problems
 
 
+_FACT_WORDS = {"exclude", "transitive", "isTransitive", "setTransitive", "substitute", "useTarget"}
+_NO_EXCLUDE_CHECK = ("buildscript", "plugins", "constraints", "components", "modules", "testImplementation", '"""', "'''", "/",
+                     "$", "\\", "classpath")
+_CONTROL_WORDS = __import__("re").compile(r"(?:if|else|for|while|when|try|switch)")
+_EXCL_CHECKED = [0]
+
+
+def exclusion_problems(text: str, s, lexed) -> list[str]:
+    """Every `exclude` token is a fact: unbalanced text counts tokens, balanced text records the plain forms."""
+    problems = []
+    toks = []
+    work = [lexed.tokens]
+    while work:
+        for t in work.pop():
+            if t.kind == "str":
+                work.extend([t.inner] if t.inner else [])
+            elif t.kind == "id" and t.name in _FACT_WORDS:
+                toks.append(t)
+    if not lexed.balanced:
+        if len(s.excls) != len(toks):
+            problems.append(f"{len(toks)} exclusion tokens but {len(s.excls)} entries")
+        if any(c.certain or c.placed for c in s.excls):
+            problems.append("an exclusion of unbalanced text is certain or placed")
+        return problems
+    import re
+    if any(w in text for w in _NO_EXCLUDE_CHECK) or _CONTROL_WORDS.search(text) or text.count("'") % 2 or text.count('"') % 2:
+        return problems         # (an odd quote turns the text after it into a string: not an exclusion)
+    _EXCL_CHECKED[0] += 1
+    positions = {t.pos for t in toks if t.name == "exclude"}
+    facts = {c.gexcl[1] for c in s.excls if c.gexcl} | {e[1] for c in s.claims for e in c.excl + (c.shared or [])}
+    for m in re.finditer(r"exclude (?:group: 'g', )?module: '(art\d+)'|exclude\(group = 'g', module = '(art\d+)'\)", text):
+        art = m.group(1) or m.group(2)
+        if m.start() not in positions:
+            continue                    # the text is inside a string or a comment: not an exclusion
+        if art not in facts and None not in facts:
+            problems.append(f"exclusion of {art} lost")
+    return problems
+
+
 def test_fuzz_nothing_raises_nothing_is_claimed_twice_and_every_literal_is_claimed():
     rng = random.Random(20261130)
     bad = []
@@ -383,3 +449,39 @@ def test_fuzz_nothing_raises_nothing_is_claimed_twice_and_every_literal_is_claim
         if problems:
             bad.append((text, problems))
     assert bad[:3] == []
+    assert _EXCL_CHECKED[0] > 30, _EXCL_CHECKED[0]      # the exclusion accounting was really checked
+
+
+_BALANCED_POOL = [
+    "dependencies { implementation(project(':lib')) { exclude group: 'g', module: 'art{N}' } }",
+    "dependencies { implementation('k:a{N}:1') { exclude(group: 'g', module: 'art{N}') } }",
+    "configurations.all { exclude group: 'g', module: 'art{N}' }",
+    "configurations { implementation { exclude group: 'g', module: 'art{N}' } }",
+    "configurations.runtimeClasspath.exclude group: 'g', module: 'art{N}'",
+    "subprojects { configurations.all { exclude group: 'g', module: 'art{N}' } }",
+    "allprojects { p -> p.dependencies { implementation(project('lib')) { exclude group: 'g', module: 'art{N}' } } }",
+    "project(':lib') { dependencies { implementation('k:b{N}:1') { exclude group: 'g', module: 'art{N}' } } }",
+    "afterEvaluate { configurations.all { exclude group: 'g', module: 'art{N}' } }",
+    "foo { exclude group: 'g', module: 'art{N}' }",
+    "configurations.all { resolutionStrategy.dependencySubstitution { substitute module('g:art{N}') using project(':lib') } }",
+    "dependencies { implementation 'k:c{N}:1@jar' }", "dependencies { api project('a:lib') }", "dependencies { api projects.lib }",
+    "apply from: \"$rootDir/gradle/x.gradle\"", "apply from: new File(projectDir, 'y.gradle')", "apply plugin: 'org.gradle.war'",
+    "project(':lib').apply plugin: 'war'", "plugins { id 'java' }", "buildscript { dependencies { classpath 'k:d{N}:1' } }",
+    "// a comment", "def x = 1", "tasks.register('t') { dependsOn project(':lib') }",
+]
+
+
+def test_fuzz_balanced_builds_record_every_plain_exclusion_and_never_raise():
+    rng = random.Random(777)
+    checked = 0
+    for _ in range(600):
+        parts = []
+        for k in range(rng.randint(1, 6)):
+            parts.append(rng.choice(_BALANCED_POOL).replace("{N}", str(rng.randint(1, 9999))))
+        text = "\n".join(parts)
+        s = scan_build(text)
+        assert s.balanced and s.duplicates == 0, text
+        lexed = tokenize(text)
+        assert exclusion_problems(text, s, lexed) == [], text
+        checked += 1
+    assert checked == 600
