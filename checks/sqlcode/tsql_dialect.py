@@ -6,11 +6,16 @@ tsql_tokens()          the tokeniser over the fully-masked text, reused by the u
                        index code: yields (kind, UPPER text, start, end).
 tsql_statement_spans() the statement splitter (T-SQL needs no semicolons).
 GO_LINE_RE             a batch separator line.
+tsql_block_bounds()    the module (or loose batch part) holding a line; tsql_handler_block()
+                       and catch_spans() the CATCH bodies; TSQL is the DialectProfile.
 """
 from __future__ import annotations
 
+import bisect
 import re
 from typing import Iterator
+
+from checks.sqlcode.engine import DialectProfile
 
 # A line holding only GO, an optional count and an optional ';'. Run on masked text, so
 # `GO -- note` counts and a GO inside a string or comment (blanked) does not. The
@@ -371,3 +376,323 @@ def tsql_statement_spans(fm: str) -> list[tuple[int, int]]:
     if start < n:
         spans.append((start, n))
     return spans
+
+
+# -- Units, batches and CATCH blocks -------------------------------------------------
+# One table per file, built in a single pass over the tokens. Positions in the table are
+# offsets in the joined text; the lookups the engine makes are by line, so the line starts
+# are computed once and everything is found with bisect.
+_OPENS_NOTHING = frozenset(("TRAN", "TRANSACTION", "DISTRIBUTED", "DIALOG", "CONVERSATION"))
+_NOT_HEADER_PREV = frozenset(("GRANT", "DENY", "REVOKE", ","))
+
+
+class _Table:
+    """Everything the lookups need for one file (see _build)."""
+    __slots__ = ("lines", "count", "n", "line_starts", "firsts", "lasts", "oks", "shared",
+                 "catches", "catch_starts", "go_starts", "text_lines", "text", "batch_text")
+
+
+def _plain(toks: list, i: int, nt: int) -> bool:
+    """The BEGIN at toks[i] opens a block (it is not BEGIN TRAN / DISTRIBUTED / DIALOG ...)."""
+    if i + 1 < nt:
+        nk = toks[i + 1]
+        return not (nk[0] == "word" and nk[1] in _OPENS_NOTHING)
+    return True
+
+
+def _body_begin(toks: list, i: int, nt: int) -> bool:
+    """The BEGIN at toks[i] is a plain BEGIN (also BEGIN ATOMIC), the kind a module body
+    can open with: not BEGIN TRY / CATCH / TRAN / DISTRIBUTED / DIALOG / CONVERSATION."""
+    if i + 1 < nt:
+        nk = toks[i + 1]
+        return not (nk[0] == "word" and (nk[1] in _OPENS_NOTHING or nk[1] in ("TRY", "CATCH")))
+    return True
+
+
+def _build(lines: list[str]) -> _Table:
+    fm = "\n".join(lines)
+    n = len(fm)
+    toks = list(tsql_tokens(fm))
+    nt = len(toks)
+    line_starts: list[int] = []
+    off = 0
+    for ln in lines:
+        line_starts.append(off)
+        off += len(ln) + 1
+
+    units: list[tuple[int, int, bool]] = []   # (first token, end token exclusive, ok)
+    catches: list[list] = []                  # [body start, body end, ok], by start
+    go_idx: list[int] = []
+    stack: list[int] = []                     # -1 plain block / CASE, else a catches index
+    pending: list[int] = []                   # unclosed catches waiting for the batch end
+
+    # state of the current unit
+    cur = False
+    u_start = u_paren = u_depth = 0
+    u_close = -1
+    u_func = u_pend = u_bad = False
+    u_mode = 0            # 0 body not seen yet, 1 opens with BEGIN, 2 anything else
+
+    def finish(limit: int) -> None:
+        if u_mode == 1 and u_close >= 0 and not u_bad:
+            end = u_close + 1
+            if end < limit and toks[end][1] == ";" and toks[end][0] == "punct":
+                end += 1
+            units.append((u_start, end, True))
+        else:
+            units.append((u_start, limit, u_mode != 1))
+
+    def flush(batch_end: int) -> None:
+        for c in stack:
+            if c >= 0:
+                pending.append(c)
+        stack.clear()
+        if batch_end >= 0:
+            for c in pending:
+                catches[c][1] = batch_end
+                catches[c][2] = False
+            pending.clear()
+
+    prev_kind = prev_up = ""
+    for i in range(nt):
+        kind, up, s, e = toks[i]
+        if kind == "go":
+            if cur:
+                finish(i)
+                cur = False
+            flush(s)
+            go_idx.append(i)
+            prev_kind, prev_up = "go", ""
+            continue
+        if kind == "word":
+            if ((up == "CREATE" or up == "ALTER") and prev_up not in _NOT_HEADER_PREV
+                    and not (up == "ALTER" and prev_up == "OR")):
+                j = i + 1
+                if up == "CREATE" and j + 1 < nt and toks[j][1] == "OR" and toks[j + 1][1] == "ALTER":
+                    j += 2
+                if j < nt and toks[j][0] == "word" and toks[j][1] in _MODULE_TYPES:
+                    if cur:
+                        finish(i)
+                    flush(-1)
+                    cur = True
+                    u_start, u_paren, u_depth, u_close = i, 0, 0, -1
+                    u_func, u_pend, u_bad, u_mode = toks[j][1] == "FUNCTION", False, False, 0
+            # BEGIN / CASE / END for the CATCH stack
+            if up == "BEGIN":
+                nk = toks[i + 1] if i + 1 < nt else None
+                nxt = nk[1] if nk is not None and nk[0] == "word" else ""
+                if nxt == "CATCH":
+                    catches.append([nk[3], -1, False])
+                    stack.append(len(catches) - 1)
+                elif nxt not in _OPENS_NOTHING:
+                    stack.append(-1)
+            elif up == "CASE":
+                stack.append(-1)
+            elif up == "END":
+                nxt = toks[i + 1][1] if i + 1 < nt else ""
+                if nxt != "CONVERSATION" and stack:
+                    c = stack.pop()
+                    if c >= 0:
+                        catches[c][1] = s
+                        catches[c][2] = True
+        if cur:
+            if u_pend:                         # the token after the header's AS
+                u_pend = False
+                u_mode = 1 if (up == "BEGIN" and kind == "word" and _body_begin(toks, i, nt)) else 2
+            elif u_mode == 0:
+                if kind == "punct":
+                    if up == "(":
+                        u_paren += 1
+                    elif up == ")" and u_paren:
+                        u_paren -= 1
+                elif kind == "word":
+                    if u_func:
+                        if up == "RETURN":
+                            u_mode = 2
+                        elif up == "BEGIN" and _body_begin(toks, i, nt):
+                            u_mode = 1
+                    elif (up == "AS" and u_paren == 0 and prev_up not in ("EXEC", "EXECUTE")
+                          and prev_kind != "var"):
+                        u_pend = True
+            if u_mode == 1 and kind == "word":
+                if up == "BEGIN":
+                    if _plain(toks, i, nt):
+                        u_depth += 1
+                elif up == "CASE":
+                    u_depth += 1
+                elif up == "END":
+                    nxt = toks[i + 1][1] if i + 1 < nt else ""
+                    if nxt != "CONVERSATION":
+                        if u_depth:
+                            u_depth -= 1
+                            if u_depth == 0 and u_close < 0:
+                                u_close = i
+                        else:
+                            u_bad = True        # an END with nothing open, after the unit closed
+        prev_kind, prev_up = kind, up
+    if cur:
+        finish(nt)
+    flush(-1)
+    for c in pending:
+        catches[c][1] = n
+        catches[c][2] = False
+
+    # -- tile every line with a unit or the loose code of its batch
+    count = len(lines)
+    firsts: list[int] = []
+    lasts: list[int] = []
+    oks: list[bool] = []
+    shared: set[int] = set()
+    go_starts = [toks[g][2] for g in go_idx]
+
+    def line_of(offset: int) -> int:
+        return bisect.bisect_right(line_starts, offset) - 1
+
+    ui = 0
+    nu = len(units)
+    for k in range(len(go_idx) + 1):
+        bt0 = go_idx[k - 1] + 1 if k else 0
+        bt1 = go_idx[k] if k < len(go_idx) else nt
+        bl0 = line_of(go_starts[k - 1]) + 1 if k else 0
+        bl1 = line_of(go_starts[k]) - 1 if k < len(go_idx) else count - 1
+        raw: list[tuple[int, int, bool]] = []
+        cursor = bt0
+        while ui < nu and units[ui][0] < bt1:
+            st, en, ok = units[ui]
+            ui += 1
+            if st > cursor:
+                raw.append((cursor, st, True))
+            raw.append((st, en, ok))
+            cursor = en
+        if cursor < bt1:
+            raw.append((cursor, bt1, True))
+        pieces: list[list] = []
+        prev_last = -1
+        for a, b, ok in raw:
+            f = line_of(toks[a][2])
+            la = line_of(toks[b - 1][3] - 1)
+            if f <= prev_last:
+                shared.add(prev_last)          # a line holding two pieces: the earlier owns it
+                f = prev_last + 1
+            if f > la:
+                continue
+            pieces.append([f, la, ok])
+            prev_last = la
+        if pieces:
+            pieces[0][0] = bl0
+            for x in range(len(pieces) - 1):
+                pieces[x][1] = pieces[x + 1][0] - 1
+            pieces[-1][1] = bl1
+            for f, la, ok in pieces:
+                firsts.append(f)
+                lasts.append(la)
+                oks.append(ok)
+        elif bl0 <= bl1:
+            firsts.append(bl0)
+            lasts.append(bl1)
+            oks.append(True)
+        if k < len(go_idx):
+            g = line_of(go_starts[k])
+            firsts.append(g)
+            lasts.append(g)
+            oks.append(True)
+
+    t = _Table()
+    t.lines = lines
+    t.count = count
+    t.n = n
+    t.line_starts = line_starts
+    t.firsts = firsts
+    t.lasts = lasts
+    t.oks = oks
+    t.shared = shared
+    t.catches = [(a, b, ok) for a, b, ok in catches]
+    t.catch_starts = [c[0] for c in t.catches]
+    t.go_starts = go_starts
+    t.text_lines = None
+    t.text = ""
+    t.batch_text = {}
+    return t
+
+
+_state: dict = {"table": None}
+
+
+def _table_for(masked_lines: list[str]) -> _Table:
+    """The table of the file whose fully-masked lines are `masked_lines`. One is kept, with
+    a reference to the list it was built from (and its length), so a different list -- the
+    next file -- rebuilds it and an answer for one file is never given for another."""
+    t = _state["table"]
+    if t is None or t.lines is not masked_lines or t.count != len(masked_lines):
+        t = _state["table"] = _build(masked_lines)
+    return t
+
+
+def tsql_block_bounds(masked_lines: list[str], match_line_idx: int) -> tuple[int, int, bool]:
+    """(first, last, ok) line numbers, inclusive, of the module (procedure, function,
+    trigger or view) holding the line, or of the part of its GO batch that no module covers
+    (ok True). Every line of a file is inside its own bounds, and two lines have the same
+    bounds or bounds that do not overlap. A line that holds the end of one piece and the
+    start of the next belongs to the earlier piece, and is never ok (so nothing is
+    suppressed on it); a piece left with no line of its own is folded into the earlier one.
+    A module that opens with BEGIN and has no matching END (or has an END left over) runs
+    to its limit with ok False."""
+    t = _table_for(masked_lines)
+    k = bisect.bisect_right(t.firsts, match_line_idx) - 1
+    if k < 0 or match_line_idx > t.lasts[k]:
+        return match_line_idx, match_line_idx, True
+    return t.firsts[k], t.lasts[k], t.oks[k] and match_line_idx not in t.shared
+
+
+def catch_spans(view) -> list[tuple[int, int, bool]]:
+    """(body start, body end, ok) of every BEGIN CATCH block, as offsets in the joined
+    fully-masked text, sorted by start: the body runs from the end of CATCH to the start of
+    its matching END. An unclosed block runs to the end of its GO batch with ok False.
+    The list is shared (built once per file); callers must not change it."""
+    return _table_for(view.fully_masked).catches
+
+
+def tsql_handler_block(masked_lines: list[str], text_lines: list[str],
+                       match_line_idx: int) -> tuple[str, bool]:
+    """(text, ok): the comment-masked text of the first CATCH body that starts on the line.
+    When none does, the text of the whole batch holding the line (a superset of the rest
+    of it, built once per batch so a line costs O(log n)), with ok False -- a caller never
+    suppresses on a not-ok answer."""
+    t = _table_for(masked_lines)
+    if not 0 <= match_line_idx < t.count:
+        return "", False
+    if t.text_lines is not text_lines:
+        t.text_lines = text_lines
+        t.text = "\n".join(text_lines)
+    a = t.line_starts[match_line_idx]
+    b = a + len(masked_lines[match_line_idx])
+    k = bisect.bisect_left(t.catch_starts, a)
+    if k < len(t.catches) and t.catch_starts[k] <= b:
+        start, end, ok = t.catches[k]
+        return t.text[start:end], ok
+    g = bisect.bisect_left(t.go_starts, a)
+    text = t.batch_text.get(g)
+    if text is None:
+        start = 0
+        if g:
+            gs = t.go_starts[g - 1]
+            start = t.text.find("\n", gs) + 1 or t.n
+        end = t.go_starts[g] if g < len(t.go_starts) else t.n
+        text = t.batch_text[g] = t.text[start:end]
+    return text, False
+
+
+def _tsql_chain_contains_variable(text: str, start_idx: int) -> bool:
+    """Placeholder until the variable index (Task 4): every chain may hold a variable."""
+    return True
+
+
+TSQL = DialectProfile(
+    name="tsql",
+    mask=mask_tsql,
+    block_bounds=tsql_block_bounds,
+    handler_block=tsql_handler_block,
+    chain_contains_variable=_tsql_chain_contains_variable,
+    concat_op="+",
+    statement_spans=tsql_statement_spans,
+)
