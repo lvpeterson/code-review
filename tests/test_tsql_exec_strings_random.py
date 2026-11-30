@@ -286,3 +286,281 @@ def test_int_004_follows_the_construction_on_random_files():
             assert got == want, (kind, tag, tpl, lit, got, want, text)
             seen[kind, tuple(want)] += 1
     assert seen["E", ("CONFIRM",)] >= 100 and seen["P", ("REVIEW",)] >= 30 and seen["N", ("REVIEW",)] >= 20 and seen["I", ()] >= 60, seen
+
+
+# -- fix round 2: the run text is built from pieces of a known kind ------------------------
+# A file is a list of statements. Each builds the text of one run (R) from pieces whose kind
+# the builder knows: code, a literal of the run text (nested), a comment, an unknown operand
+# (written as "\x00" in R) and the keyword that the rule looks for, as a whole pair, as its first
+# part or as a bare name, with something known or unknown before and after it. R is cut at random
+# points into literals (a single character is sometimes CHAR(n) or NCHAR(n), a line break always)
+# and joined by `+`, CONCAT or CONCAT_WS: in one EXEC( ), in one variable that is run, in a variable
+# that is extended with `+=` and run, or passed to a procedure that may run it, or printed. The
+# expected confidence comes from the kind of each piece (the table in `oracle`), never from the
+# scanner or from mask_tsql: a keyword in code is CONFIRM unless an unknown operand is directly
+# beside it, the text ends (an open end) right after it or it is the first part of a pair followed
+# by an unknown operand; a keyword in a nested literal or in a comment is REVIEW; a keyword with a
+# word character before or after it is no keyword; text that is passed on is REVIEW; text that
+# never runs is silent. Fillers hold quotes and `--` in comments and in nested literals, and the
+# keywords of the other rules, which must never be reported.
+U = "\x00"
+R2_RULES = ["TSQL-PRIV-002", "TSQL-PRIV-001", "TSQL-CMD-001", "TSQL-CMD-002", "TSQL-INT-004"]
+DECOYS = {
+    "TSQL-PRIV-002": ["GRANT CONTROL TO u", "xp_cmdshell", "CREATE PROC p AS SELECT 1", "sp_OACreate"],
+    "TSQL-PRIV-001": ["DROP TABLE t", "xp_cmdshell", "CREATE PROC p AS SELECT 1", "sp_OACreate"],
+    "TSQL-CMD-001": ["DROP TABLE t", "GRANT CONTROL TO u", "CREATE PROC p AS SELECT 1", "sp_OACreate"],
+    "TSQL-CMD-002": ["DROP TABLE t", "GRANT CONTROL TO u", "xp_cmdshell", "CREATE PROC p AS SELECT 1"],
+    "TSQL-INT-004": ["DROP TABLE t", "GRANT CONTROL TO u", "xp_cmdshell", "sp_OACreate"],
+}
+# (kind, text of the keyword). pair: a whole keyword, a pair or a name; more: GRANT, which needs
+# what follows it; first: the first part of a pair; fixed_*: a whole text with its known result
+BODIES = {
+    "TSQL-PRIV-002": [("pair", "DROP TABLE"), ("pair", "TRUNCATE TABLE"), ("pair", "DROP VIEW"),
+                      ("first", "DROP"), ("first", "TRUNCATE")],
+    "TSQL-PRIV-001": [("more", "GRANT"), ("pair", "ALTER ROLE"), ("pair", "ALTER SERVER ROLE"),
+                      ("first", "ALTER"), ("first", "ALTER SERVER")],
+    "TSQL-CMD-001": [("pair", "EXEC xp_cmdshell"), ("pair", "EXEC master..xp_cmdshell"),
+                     ("fixed_none", "EXEC sp_configure 'xp_cmdshell', 1"),
+                     ("fixed_none", "EXEC sp_configure @configname = N'xp_cmdshell', @configvalue = 1"),
+                     ("fixed_none", "EXEC sp_configure xp_cmdshell, 1"),
+                     ("fixed_none", "GRANT EXECUTE ON xp_cmdshell TO u"),
+                     ("fixed_confirm", "EXEC sp_configure 'show advanced options', 1; EXEC xp_cmdshell 'dir'"),
+                     ("fixed_confirm", "EXEC sp_configure 'show advanced options', 1\nEXEC xp_cmdshell 'dir'"),
+                     ("fixed_review", "EXEC sp_configure 'x', 'xp_cmdshell'"),
+                     ("fixed_review", "EXEC sp_configure 'xp_cmdshell extra', 1")],
+    "TSQL-CMD-002": [("pair", "EXEC sp_OACreate"), ("pair", "EXEC msdb.dbo.sp_add_jobstep"),
+                     ("pair", "EXEC msdb.dbo.sp_update_jobstep")],
+    "TSQL-INT-004": [("pair", "CREATE PROC"), ("pair", "CREATE OR ALTER FUNCTION"), ("pair", "ALTER TRIGGER"),
+                     ("pair", "CREATE PROCEDURE"), ("first", "CREATE"), ("first", "CREATE OR"),
+                     ("first", "CREATE OR ALTER"), ("first", "ALTER")],
+}
+KNOWN = {"TSQL-PRIV-002": " QZK{k}", "TSQL-PRIV-001": " QZK{k} TO u", "TSQL-CMD-001": " 'dir QZK{k}'",
+         "TSQL-CMD-002": " @o OUT", "TSQL-INT-004": " QZK{k} AS SELECT 1"}
+# what follows the keyword in code: the end of the text, known text, an unknown operand right after
+# it, a space and then an unknown operand, a word character, a semicolon and more statements
+TAILS2 = ["end", "known", "U", "sU", "x", "semi"]
+LEFTS = ["", "", "U", "x"]            # a statement boundary, an unknown operand, a word character
+CODE_FILL = ["SELECT 1; ", "SELECT 'it''s' AS a; ", "PRINT 'x -- y'; ", "SELECT 'a /* b' + 'c'; ",
+             "IF 1 = 1 PRINT 'q'; ", "SELECT " + U + "; ", "SELECT 1 + " + U + "; ", "SELECT '--', 1; "]
+COMMENT_FILL = ["-- it's a comment\n", "-- it''s ' -- x\n", "/* it's */ ", "/* it's -- ' */ ",
+                "/* a /* nested */ it's */ ", "/* " + U + " */ ", "-- " + U + "\n"]
+SUBSYSTEMS2 = [("N'PowerShell'", True), ("N'CmdExec'", True), ("N'TSQL'", False),
+               ("N'ActiveScripting'", True), ("N'SSIS'", False)]
+
+
+def r2_filler(rng, rule, n, unknown_ok):
+    out = []
+    for _ in range(n):
+        c = rng.random()
+        d = rng.choice(DECOYS[rule])
+        if c < 0.25:
+            out.append(rng.choice(CODE_FILL))
+        elif c < 0.5:
+            out.append(rng.choice(COMMENT_FILL))
+        elif c < 0.65:
+            out.append(rng.choice(["SELECT '%s'; ", "SELECT 'a;%s'; ", "PRINT 'it''s %s -- x'; "]) % d.replace("'", "''"))
+        elif c < 0.8:
+            out.append(rng.choice(["/* %s */ ", "-- %s\n", "/* it's %s */ "]) % d)
+        else:
+            out.append(d + "; ")
+    return [f for f in out if unknown_ok or U not in f]
+
+
+def cut(rng, text):
+    """`text` cut into pieces at random points."""
+    n = rng.choice([0, 0, 1, 2, 3])
+    pts = sorted(rng.randrange(len(text) + 1) for _ in range(n))
+    out, last = [], 0
+    for p in pts + [len(text)]:
+        out.append(text[last:p])
+        last = p
+    return out
+
+
+def r2_operands(rng, rule, text, direct, kw):
+    """The source operands of the run text `text`: each text piece is a literal (a single
+    character is sometimes CHAR(n) or NCHAR(n), inside the keyword `kw` (a range) only when the
+    text runs directly, where the EXEC( finds a keyword that its own trigger cannot see; a line
+    break always is), each U one unknown operand."""
+    unk = ["@p", "@p2"] if rule == "TSQL-INT-004" else ["@p", "@p2", "QUOTENAME(@p)", "CAST(@n AS NVARCHAR(10))"]
+    ops, pos = [], 0
+    for si, seg in enumerate(text.split(U)):
+        if si:
+            ops.append(rng.choice(unk))
+            pos += 1
+        for line_no, line in enumerate(seg.split("\n")):
+            if line_no:
+                ops.append(f"{rng.choice(['CHAR', 'NCHAR'])}(10)")
+                pos += 1
+            for piece in cut(rng, line):
+                inside = kw[0] <= pos < kw[1]
+                if len(piece) == 1 and rng.random() < 0.25 and (direct or not inside):
+                    ops.append(f"{rng.choice(['CHAR', 'NCHAR'])}({ord(piece)})")
+                else:
+                    ops.append("N'" + piece.replace("'", "''") + "'")
+                pos += len(piece)
+    return ops
+
+
+def r2_join(rng, ops):
+    style = rng.choice(["plus", "plus", "concat", "concat_ws"])
+    ops = ops or ["N''"]
+    if style == "plus" or len(ops) == 1:
+        return " + ".join(ops)
+    if style == "concat":
+        return "CONCAT(" + ", ".join(ops) + ")"
+    return "CONCAT_WS(N'', " + ", ".join(ops) + ")"
+
+
+def oracle(rule, kind, left, tail, open_end, tainted, sub_danger):
+    """None, "CONFIRM" or "REVIEW" for a keyword in code, from the kind of its pieces."""
+    if kind.startswith("fixed"):
+        return {"fixed_none": None, "fixed_confirm": "CONFIRM", "fixed_review": "REVIEW"}[kind]
+    if left == "x" or tail == "x":
+        return None                                           # not a whole word
+    end_open = tail == "end" and open_end
+    if kind == "pair":
+        got = "REVIEW" if (left == "U" or tail == "U" or end_open) else "CONFIRM"
+    elif kind == "more":                                      # GRANT alone needs what follows it
+        got = "REVIEW" if (left == "U" or tail in ("U", "sU") or end_open) else "CONFIRM"
+    else:                                                     # the first part of a pair
+        if not (tail in ("U", "sU") or end_open):
+            return None
+        got = "REVIEW"
+    if rule == "TSQL-INT-004" and not tainted:
+        return None
+    if rule == "TSQL-CMD-002":
+        if sub_danger is False and got == "CONFIRM":
+            return None                                       # a job step with a safe @subsystem
+        got = "REVIEW"                                        # the rule itself is REVIEW
+    return got
+
+
+def r2_case(rng, rule, k):
+    """(statement lines, the marker of the line the hit is on, expected confidence or None, form,
+    region, kind, left, tail) for one random statement."""
+    region = rng.choice(["code"] * 6 + ["nested", "nested", "comment_block", "comment_line"])
+    kinds = BODIES[rule] if region == "code" else [b for b in BODIES[rule] if b[0] in ("pair", "fixed_review", "fixed_none")]
+    kind, kw = rng.choice(kinds)
+    form = rng.choice(["exec", "exec", "var", "var", "append", "maybe", "inert"] if rule != "TSQL-INT-004"
+                      else ["exec", "var"])
+    # INT-004 needs an unknown operand in the run text; some statements have none
+    unknown_ok = rule != "TSQL-INT-004" or rng.random() < 0.7
+    left = rng.choice(LEFTS) if rule in ("TSQL-PRIV-002", "TSQL-PRIV-001", "TSQL-INT-004") and region == "code" else ""
+    if (left == "U" and not unknown_ok) or (left == "x" and kw.startswith("CREATE OR ALTER")):
+        left = ""                     # `xCREATE OR ALTER FUNCTION` still holds the whole word ALTER FUNCTION
+    tail = rng.choice(TAILS2) if region == "code" and not kind.startswith("fixed") else "known"
+    if tail in ("U", "sU") and not unknown_ok:
+        tail = "known"
+    if kind.startswith("fixed"):
+        tail = "semi"
+    sub_danger = True
+    if tail == "known":
+        rest = " QZK{k}" if kind == "first" else KNOWN[rule]
+        if "jobstep" in kw:
+            sub, sub_danger = rng.choice(SUBSYSTEMS2)
+            rest = " @job_name = N'j', @subsystem = " + sub + ", @command = N'x'"
+        body = kw + rest.format(k=k)
+    else:
+        body = kw + {"end": "", "U": U, "sU": " " + U, "x": "x", "semi": "; "}[tail]
+    if region == "nested":
+        unit = "SELECT '" + body.replace("'", "''") + "'; "
+    elif region == "comment_block":
+        unit = "/* " + body + " */ "
+    elif region == "comment_line":
+        unit = "-- " + body + "\n"
+    else:
+        unit = {"": "", "U": U, "x": "x"}[left] + body
+        if tail in ("known", "U", "sU", "x"):
+            unit += "; "
+    prefix = r2_filler(rng, rule, rng.randint(0, 3), unknown_ok)
+    end_of_text = tail == "end" and region == "code"
+    suffix = [] if end_of_text else r2_filler(rng, rule, rng.randint(0, 2), unknown_ok)
+    units = prefix + [unit] + suffix
+    if rule == "TSQL-INT-004" and unknown_ok and not any(U in u for u in units):
+        units.insert(0 if end_of_text else len(units), "SELECT " + U + "; ")
+    kw_i = [i for i, u in enumerate(units) if u is unit][0]
+    # `append`: the run text is cut between units into assignments that extend one variable; a text
+    # that ends in the keyword ends its assignment (the open end is what follows it)
+    groups = [units]
+    if form == "append":
+        if len(units) == kw_i + 1:
+            units = units + ["SELECT 1; "]
+        points = {rng.randint(1, len(units) - 1) for _ in range(rng.randint(1, 2))}
+        if end_of_text:
+            points.add(kw_i + 1)
+        groups, last = [], 0
+        for c in sorted(points) + [len(units)]:
+            groups.append(units[last:c])
+            last = c
+    texts = ["".join(g) for g in groups]
+    # which assignment holds the keyword unit, and where it is in that text (for CHAR(n))
+    seen = 0
+    for gi, g in enumerate(groups):
+        if seen <= kw_i < seen + len(g):
+            break
+        seen += len(g)
+    unit_start = len("".join(groups[gi][:kw_i - seen]))
+    span = (unit_start, unit_start + len(unit))
+    marker = f"QZK{k}"
+    direct = form == "exec"
+    lines, hit_marker = [], marker
+    for j, t in enumerate(texts):
+        chain = r2_join(rng, r2_operands(rng, rule, t, direct, span if j == gi else (-1, -1)))
+        if form == "exec":
+            lines.append(f"  EXEC({chain}); -- {marker}")
+        elif form in ("var", "maybe", "inert"):
+            lines.append(f"  DECLARE @s{k} NVARCHAR(MAX) = {chain}; -- {marker}a")
+            hit_marker = f"{marker}a"
+        else:
+            op = f"DECLARE @s{k} NVARCHAR(MAX) =" if j == 0 else f"SET @s{k} +="
+            lines.append(f"  {op} {chain}; -- {marker}_{j}")
+            if j == gi:
+                hit_marker = f"{marker}_{j}"
+    run_line = {"var": f"  EXEC(@s{k}); -- {marker}b", "append": f"  EXEC sp_executesql @s{k}; -- {marker}b",
+                "maybe": f"  EXEC dbo.runner @s{k}; -- {marker}b", "inert": f"  PRINT @s{k}; -- {marker}b"}.get(form)
+    if run_line:
+        lines.append(run_line)
+        if form == "var" and rule == "TSQL-INT-004":
+            hit_marker = f"{marker}b"          # TSQL-INT-004 reports on the line that runs the text
+    tainted = any(U in t for t in texts)
+    if region != "code":
+        want = "REVIEW" if (rule != "TSQL-INT-004" or tainted) else None
+    else:
+        want = oracle(rule, kind, left, tail, form == "append", tainted, sub_danger)
+    if form == "maybe" and want is not None:
+        want = "REVIEW"
+    if form == "inert":
+        want = None
+    return lines, hit_marker, want, form, region, kind, left, tail
+
+
+def r2_file(rng, rule, n):
+    out, cases = [], []
+    for k in range(1, n + 1):
+        lines, marker, want, form, region, kind, left, tail = r2_case(rng, rule, k)
+        out.extend(lines)
+        cases.append((marker, want, form, region, kind, left, tail, "\n".join(lines)))
+    body = "\n".join(out) + "\n"
+    return ("CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200), @p2 NVARCHAR(50), @n INT\nAS\nBEGIN\n"
+            "  SET NOCOUNT ON;\n" + body + "END\nGO\n"), cases
+
+
+def test_run_text_built_from_pieces_of_known_kind_on_random_files():
+    seen = Counter()
+    for r_i, rule in enumerate(R2_RULES):
+        rng = random.Random(9100 + r_i)
+        for n in range(60):
+            text, cases = r2_file(rng, rule, 8)
+            outcome = scan_only(rule)(text)
+            lines = text.split("\n")
+            for marker, want, form, region, kind, left, tail, src in cases:
+                line = next(i for i, ln in enumerate(lines) if ln.endswith(f"-- {marker}")) + 1
+                got = sorted(h.confidence for h in outcome.hits if h.line_no == line)
+                assert got == ([want] if want else []), (rule, marker, form, region, kind, got, want, src)
+                seen[rule, want, region != "code"] += 1
+        for want in (("REVIEW", None) if rule == "TSQL-CMD-002" else ("CONFIRM", "REVIEW", None)):
+            assert seen[rule, want, False] + seen[rule, want, True] >= 25, (rule, want, seen)
+    # every region and form is built, for every rule
+    for rule in R2_RULES:
+        assert seen[rule, "REVIEW", True] >= 20, (rule, seen)

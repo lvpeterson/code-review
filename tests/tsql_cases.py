@@ -140,6 +140,11 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-PRIV-002", proc("  EXEC(CONCAT(N'DROP ', N'TABLE ', @p));\n"), True),
     ("TSQL-PRIV-002", proc("  EXEC('SELECT 1 AS DROPPED');\n  PRINT 'DROP ' + @p;\n"), False),
     ("TSQL-INT-004", proc("  DECLARE @s NVARCHAR(MAX) = N'CREATE ';\n  SET @s += N'PROC p AS ' + @p;\n  EXEC(@s);\n"), True),
+    # -- Task 5 fix round 2: one run text per chain --------------------------------------
+    ("TSQL-PRIV-002", proc("  EXEC(N'SELECT 1 AS x' + N'DROP TABLE t');\n"), False),
+    ("TSQL-PRIV-002", proc("  DECLARE @a NVARCHAR(20) = N'DROP ';\n  EXEC(@a);\n  EXEC dbo.run N'DROP', N'TABLE t';\n"), False),
+    ("TSQL-INT-004", proc("  EXEC(N'SELECT ''a -- b''; CREATE PROC q AS SELECT 1' + @p);\n"), True),
+    ("TSQL-INT-004", proc("  EXEC(N'CREATE OR ' + @p + N' PROC q AS SELECT 1');\n"), True),
 ]
 
 
