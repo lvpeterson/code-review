@@ -892,11 +892,15 @@ class _Analyzer:
             self.leftover(st, 0, ai, replace(ctx, placed=False, receiver=None, nested=True))
         items = _split_commas(T, lo, hi)
         if items:
-            first = _plain_str(T, *items[0])
-            if first is not None and is_test_config(first.value):
-                self.leftover(st, lo, len(T), replace(c2, excluded="test configuration"))
-                return
-            parsed = self._items(st, items[0][1] + 1, hi, c2)
+            start = items[0][0]
+            if len(items) >= 2:
+                first = _plain_str(T, *items[0])
+                if first is not None and is_test_config(first.value):
+                    self.leftover(st, lo, len(T), replace(c2, excluded="test configuration"))
+                    return
+                self.leftover(st, items[0][0], items[0][1], c2)
+                start = items[0][1] + 1
+            parsed = self._items(st, start, hi, c2)
             self._run(st, parsed.ops, c2, False, True)
         if rest_from < len(T):
             self.leftover(st, rest_from, len(T), c2)

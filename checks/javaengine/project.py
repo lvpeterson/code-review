@@ -591,7 +591,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                     forced: bool, visited: set[str]) -> None:
         if not scan.balanced:
             note(f"{rel}: build file braces are unbalanced; dependencies treated as uncertain")
-        nonlit.setdefault(rel, []).extend(scan.nonlit)
+        if scan.nonlit:
+            nonlit.setdefault(rel, []).extend(scan.nonlit)
         bases = bases_of(dir_rel)
         placements: dict[tuple, list] = {}
         for c in scan.claims:

@@ -981,3 +981,35 @@ def test_round4_wrappers_and_exclusions(tmp_path):
                 leaked.append(name)
                 break
     assert leaked == []
+
+
+def test_break_it_pass_round4_shapes(tmp_path):
+    def mods_of(name, files):
+        root = tmp_path / name
+        write_tree(root, dict(_SETTINGS, **files))
+        m = fresh_model(root)
+        return m, {x.dir: x for x in m.modules}
+    # a single-argument add (a Dependency object) is a dependency, not a configuration name
+    m, mods = mods_of("add1", {"build.gradle": f"configurations.implementation.dependencies.add(project.dependencies.create('{_SEC}'))"})
+    assert _ART in _arts(mods[""].uncertain_dependencies)
+    # files without a non-literal notation get no empty "not resolved" note
+    assert not any(n.endswith("dependency notations not resolved: ") for n in m.notes)
+    # project references: ternary, variable, interpolation, rootProject.project, testFixtures are uncertain edges
+    for name, build in {"tern": "dependencies { implementation(x ? project(':a') : project(':b')) }",
+                        "var": "def p = project(':a')", "interp": 'def s = "${project(\':a\').name}"',
+                        "root": "dependencies { implementation rootProject.project(':a') }",
+                        "fix": "dependencies { api(testFixtures(project(':a'))) }"}.items():
+        m, mods = mods_of("p-" + name, {"build.gradle": build})
+        assert mods[""].project_deps == [] and "a" in mods[""].uncertain_project_deps, name
+    # a block head, a project property and task ordering are not edges
+    m, mods = mods_of("heads", {"build.gradle": "def d = project(':a').projectDir\ntask t { dependsOn project(':b').tasks.jar }"})
+    assert mods[""].uncertain_project_deps == [] and mods[""].project_deps == []
+    # wrappers around allprojects/subprojects/project blocks
+    for name, build in {"if": f"if (x) subprojects {{ dependencies {{ implementation '{_SEC}' }} }}",
+                        "else": f"if (x) {{ }} else subprojects {{ dependencies {{ implementation '{_SEC}' }} }}",
+                        "nested": f"subprojects {{ project(':a') {{ dependencies {{ implementation '{_SEC}' }} }} }}"}.items():
+        m, mods = mods_of("w-" + name, {"build.gradle": build})
+        assert _ART in _arts(mods["a"].uncertain_dependencies) and mods["a"].inherited_dependencies == [], name
+    # slashy, kotlin raw and triple-quoted notations are still read
+    m, mods = mods_of("forms", {"build.gradle": f"dependencies {{ implementation '''{_SEC}''' }}\ndef x = /{_SEC}/"})
+    assert _ART in _arts(mods[""].dependencies) and _ART in _arts(mods[""].uncertain_dependencies)
