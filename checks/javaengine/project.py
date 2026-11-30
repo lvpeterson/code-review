@@ -51,6 +51,9 @@ class Module:
     uncertain_project_deps: list[str] = field(default_factory=list)
     group_id: str | None = None
     packaging: str | None = None  # "war" / "jar" / None
+    # `group:artifact` of a Maven <parent> outside the scan (a company parent may add
+    # dependencies we cannot see); None when there is none or it is a well-known public one.
+    external_parent: str | None = None
 
     @property
     def effective_dependencies(self) -> list[tuple[str, str, str | None]]:
@@ -301,19 +304,29 @@ def _strip_gradle_comments(text: str) -> str:
     return "".join(out)
 
 
-_PROJECT_REF = re.compile(r"""\bproject\s*\(\s*(?:path\s*[:=]\s*)?["']([\w:.\-/]*)["']""")
+_CALL_REF = re.compile(r"(?<![A-Za-z0-9_])(project|findProject)\s*\(")
+_LITERAL_ARG = re.compile(r"""^\s*(?:path\s*[:=]\s*)?(["'])([^"'\\$]*)\1\s*(?:,|$)""")
 _TYPED_REF = re.compile(r"""\bprojects\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)""")
 _DEPS_HEAD = re.compile(r"^(?:(?:project|rootProject)\.)?dependencies$")
 _PROJECT_HEAD = re.compile(r"""^project\(\s*["']:?([\w:.\-/]*)["']\s*\)$""")
 _IGNORED_HEADS = frozenset({"buildscript", "plugins", "pluginManagement"})
 _CONFIG_WORD = re.compile(r"""^\s*(?:"([\w.\-]+)"|'([\w.\-]+)'|`([\w.\-]+)`|([A-Za-z_]\w*))""")
+_CONTROL = re.compile(r"^(?:else\s+if|if|else|for|while|when|switch|try|catch|finally|do)\b\s*")
 _WAR_PLUGIN = re.compile(r"""(?<![\w.\-])`?war`?(?![\w.\-])""")
 _APPLY_WAR = re.compile(r"""\bapply\s*\(?\s*plugin\s*[:=]\s*["']war["']""")
+_APPLY_FROM = re.compile(r"""(?<![A-Za-z0-9_])apply\s*\(?\s*from\s*[:=]\s*([^\n;)}]*)""")
+_LITERAL_PATH = re.compile(r"""^\s*(["'])([^"'\\$]+)\1\s*$""")
 _PROJECT_DIR = re.compile(
     r"""\bproject\(\s*["']:?([\w:.\-/]*)["']\s*\)\s*\.projectDir\s*=\s*"""
     r"""(?:file\(\s*["']([^"']+)["']\s*\)"""
     r"""|(?:new\s+)?File\(\s*settingsDir\s*,\s*["']([^"']+)["']\s*\))""")
 _PROJECT_DIR_ANY = re.compile(r"\.projectDir\s*=")
+_BUILD_FILE_NAME = re.compile(
+    r"""(?:rootProject|project\(\s*["']:?([\w:.\-/]*)["']\s*\))\s*\.buildFileName\s*=\s*"""
+    r"""(["'])([^"'$\\]+)\2""")
+_BUILD_FILE_NAME_ANY = re.compile(r"\.buildFileName\s*=")
+_INCLUDE_BUILD = re.compile(r"""\bincludeBuild\s*\(?\s*["']([^"'$]+)["']""")
+_INCLUDE_BUILD_ANY = re.compile(r"\bincludeBuild\b")
 _INCLUDE_ANY = re.compile(r"""\binclude\b\s*\(?\s*([^\s"'(),;])""")
 
 
@@ -330,17 +343,41 @@ def _skip_string(text: str, i: int) -> int:
     return min(j + 1, n)
 
 
-def _scan_gradle(text: str):
-    """Brace-aware, string-aware scan of comment-stripped Gradle text.
+def _match_paren(text: str, i: int) -> int:
+    """Index just past the parenthesis that closes the one at text[i]."""
+    depth = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in "\"'":
+            i = _skip_string(text, i)
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
 
-    Returns (blocks, plugin_bodies, spans, balanced). `blocks` holds one
-    (outer_heads, body) per `dependencies` block; `spans` the (start, end) of every
-    dependencies/plugins/buildscript block, so the rest of the file can be examined."""
-    blocks: list[tuple[tuple[str, ...], str]] = []
-    plugin_bodies: list[str] = []
-    spans: list[tuple[int, int]] = []
+
+@dataclass
+class _Scan:
+    blocks: list            # (outer heads, body) per dependencies block
+    plugin_bodies: list
+    spans: list             # (start, end) of dependencies/plugins/buildscript blocks
+    balanced: bool
+    all_blocks: list        # (start, end, head) of every block
+
+    def heads_at(self, pos: int) -> tuple[str, ...]:
+        return tuple(h for s, e, h in sorted(self.all_blocks) if s < pos < e)
+
+
+def _scan_gradle(text: str) -> _Scan:
+    """Brace-aware, string-aware scan of comment-stripped Gradle text."""
+    scan = _Scan([], [], [], True, [])
     stack: list[tuple[str, int, int, int]] = []  # head, open index, saved paren, saved stmt
-    balanced = True
     paren = 0
     stmt = 0
     prev = -1
@@ -362,19 +399,20 @@ def _scan_gradle(text: str):
             paren, stmt, prev = 0, i + 1, -1
         elif c == "}":
             if not stack:
-                balanced = False
+                scan.balanced = False
                 stmt, prev = i + 1, -1
             else:
                 head, start, saved_paren, saved_stmt = stack.pop()
                 outer = tuple(h for h, _, _, _ in stack)
                 body = text[start + 1:i]
+                scan.all_blocks.append((start, i + 1, head))
                 if _DEPS_HEAD.match(head):
-                    spans.append((start, i + 1))
-                    blocks.append((outer, body))
+                    scan.spans.append((start, i + 1))
+                    scan.blocks.append((outer, body))
                 elif head in _IGNORED_HEADS:
-                    spans.append((start, i + 1))
+                    scan.spans.append((start, i + 1))
                     if head == "plugins" and not outer:
-                        plugin_bodies.append(body)
+                        scan.plugin_bodies.append(body)
                 paren = saved_paren
                 if saved_paren > 0:
                     stmt = saved_stmt  # a closure argument: the head continues after it
@@ -390,22 +428,25 @@ def _scan_gradle(text: str):
                 stmt = i + 1
         i += 1
     if stack:
-        balanced = False
-    return blocks, plugin_bodies, spans, balanced
+        scan.balanced = False
+    return scan
 
 
-def _statements(body: str) -> list[str]:
-    """Top-level statements of a block body, with nested `{...}` content removed."""
-    out: list[str] = []
+def _statements(body: str) -> list[tuple[str, list[str]]]:
+    """Top-level statements of a block body as (text without nested blocks, nested bodies)."""
+    out: list[tuple[str, list[str]]] = []
     cur: list[str] = []
+    nested: list[str] = []
     paren = depth = 0
+    nested_start = 0
     i, n = 0, len(body)
 
     def flush() -> None:
         stmt = "".join(cur).strip()
-        if stmt:
-            out.append(stmt)
+        if stmt or nested:
+            out.append((stmt, list(nested)))
         cur.clear()
+        nested.clear()
 
     while i < n:
         c = body[i]
@@ -421,10 +462,14 @@ def _statements(body: str) -> list[str]:
             paren = max(0, paren - 1)
         elif c == "{":
             depth += 1
+            if depth == 1:
+                nested_start = i + 1
             i += 1
             continue
         elif c == "}":
             depth = max(0, depth - 1)
+            if depth == 0:
+                nested.append(body[nested_start:i])
             i += 1
             continue
         elif depth == 0 and paren == 0 and (c == ";" or c == "\n"):
@@ -456,34 +501,81 @@ def _config_name(stmt: str) -> str | None:
     return cfg
 
 
-# An entry is ("dep", (group, artifact, version)) or ("proj", "path"|"typed", value).
+def _strip_control(stmt: str) -> tuple[str, bool]:
+    """Drop leading if/else/for/when/... prefixes; True when there was one."""
+    controlled = False
+    while True:
+        m = _CONTROL.match(stmt)
+        if not m:
+            return stmt.strip(), controlled
+        controlled = True
+        rest = stmt[m.end():]
+        if rest.startswith("("):
+            rest = rest[_match_paren(rest, 0):]
+        stmt = rest.lstrip()
+
+
+# An entry is ("dep", (group, artifact, version)), ("proj", "path"|"typed", value) or
+# ("unres", text as written) for a project reference that is not one string literal.
 _Entry = tuple
 
 
-def _statement_entries(stmt: str) -> list[_Entry]:
+def _map_dependency(stmt: str) -> _Dep | None:
+    found = {}
+    for key in ("group", "name", "version"):
+        m = re.search(r"""(?<![\w.])["']?%s["']?\s*[:=]\s*(["'])([^"']*)\1""" % key, stmt)
+        if m:
+            found[key] = m.group(2)
+    if "group" in found and "name" in found:
+        return (found["group"], found["name"], found.get("version") or None)
+    return None
+
+
+def _project_refs(stmt: str) -> list[_Entry]:
+    out: list[_Entry] = []
+    for m in _CALL_REF.finditer(stmt):
+        end = _match_paren(stmt, m.end() - 1)
+        lit = _LITERAL_ARG.match(stmt[m.end():max(m.end(), end - 1)]) if m.group(1) == "project" else None
+        if lit:
+            out.append(("proj", "path", lit.group(2)))
+        else:
+            out.append(("unres", stmt[m.start():end].strip()))
+    for m in _TYPED_REF.finditer(stmt):
+        out.append(("proj", "typed", m.group(1)))
+    return out
+
+
+def _statement_entries(stmt: str) -> tuple[list[_Entry], bool]:
+    """(entries, controlled): `controlled` when an if/else/... prefix guards the statement."""
+    stmt, controlled = _strip_control(stmt)
     cfg = _config_name(stmt)
-    if cfg is not None and _is_test_config(cfg):
-        return []
+    if cfg == "exclude" or (cfg is not None and _is_test_config(cfg)):
+        return [], controlled
     entries: list[_Entry] = []
-    for g, a, v in _MAP_NOTATION.findall(stmt):
-        entries.append(("dep", (g, a, v or None)))
+    mapped = _map_dependency(stmt)
+    if mapped:
+        entries.append(("dep", mapped))
     for g, a, v in _NOTATION.findall(stmt):
         entries.append(("dep", (g, a, v or None)))
-    for m in _PROJECT_REF.finditer(stmt):
-        entries.append(("proj", "path", m.group(1)))
-    for m in _TYPED_REF.finditer(stmt):
-        entries.append(("proj", "typed", m.group(1)))
-    return entries
+    entries.extend(_project_refs(stmt))
+    return entries, controlled
 
 
-def _gradle_dependencies(text: str) -> list[_Dep]:
-    """Non-test notations anywhere in `text` (used for isolated fragments and tests)."""
-    return [e[1] for stmt in _statements(text) for e in _statement_entries(stmt) if e[0] == "dep"]
-
-
-def _gradle_project_deps(text: str) -> list[str]:
-    return list(dict.fromkeys(e[2] for stmt in _statements(text)
-                              for e in _statement_entries(stmt) if e[0] == "proj"))
+def _block_entries(body: str, certain: bool = True, out: list | None = None) -> list:
+    """(entry, certain) for the statements of a dependencies body. Nested blocks are
+    uncertain, except the closure that configures one dependency and `constraints {}`."""
+    out = [] if out is None else out
+    for head, nested in _statements(body):
+        entries, controlled = _statement_entries(head)
+        out.extend((e, certain and not controlled) for e in entries)
+        if not nested:
+            continue
+        rest, _ = _strip_control(head)
+        if rest == "constraints" or (rest and rest[-1] in ")\"'"):
+            continue
+        for block in nested:
+            _block_entries(block, False, out)
+    return out
 
 
 def _outside_entries(text: str, spans: list[tuple[int, int]]) -> list[_Entry]:
@@ -495,8 +587,14 @@ def _outside_entries(text: str, spans: list[tuple[int, int]]) -> list[_Entry]:
                 chars[k] = " "
     out: list[_Entry] = []
     for line in "".join(chars).split("\n"):
-        out.extend(_statement_entries(line))
+        out.extend(_statement_entries(line)[0])
     return out
+
+
+def _loose_entries(text: str) -> list[_Entry]:
+    """Every entry of a file whose braces cannot be matched."""
+    flat = text.replace("{", "\n").replace("}", "\n")
+    return [e for stmt, _ in _statements(flat) for e in _statement_entries(stmt)[0]]
 
 
 def _classify_heads(outer: tuple[str, ...]) -> tuple[str, str]:
@@ -582,23 +680,54 @@ def _read_build_file(path: Path) -> str | None:
         return None
 
 
-def _gradle_settings(rel: str, base: str, text: str, notes: list[str]
-                     ) -> list[tuple[tuple[str, ...], str | None, str]]:
-    """`include`d projects of one settings file as (project path, dir relative to the
-    scan root or None when it escapes the root, dir as written)."""
+def _gradle_settings(rel: str, base: str, text: str, notes: list[str]):
+    """Parse one settings file: (includes, renames, included builds).
+
+    includes: (project path, dir relative to the scan root or None when it escapes the
+    root, dir as written); renames: project path -> literal build file name; included
+    builds: directories as written to `includeBuild`."""
     remaps: dict[tuple[str, ...], str] = {}
     for m in _PROJECT_DIR.finditer(text):
         parts = tuple(p for p in m.group(1).split(":") if p)
         remaps[parts] = m.group(2) or m.group(3)
     if len(_PROJECT_DIR_ANY.findall(text)) > len(_PROJECT_DIR.findall(text)):
         notes.append(f"{rel}: projectDir remap not understood; project locations may be wrong")
-    if any(not m.group(1) in "\"'" for m in _INCLUDE_ANY.finditer(text)):
+    if any(m.group(1) not in "\"'" for m in _INCLUDE_ANY.finditer(text)):
         notes.append(f"{rel}: include with a non-literal argument not resolved")
-    out = []
+    renames: dict[tuple[str, ...], str] = {}
+    for m in _BUILD_FILE_NAME.finditer(text):
+        renames[tuple(p for p in (m.group(1) or "").split(":") if p)] = m.group(3)
+    if len(_BUILD_FILE_NAME_ANY.findall(text)) > len(_BUILD_FILE_NAME.findall(text)):
+        notes.append(f"{rel}: buildFileName with a non-literal value not resolved; "
+                     "build files may be wrong")
+    included = [m.group(1) for m in _INCLUDE_BUILD.finditer(text)]
+    for name in included:
+        notes.append(f"{rel}: includeBuild '{name}': composite-build substitution is not modelled")
+    if len(_INCLUDE_BUILD_ANY.findall(text)) > len(included):
+        notes.append(f"{rel}: includeBuild with a non-literal argument not resolved; "
+                     "composite-build substitution is not modelled")
+    includes = []
     for path, default_dir in _gradle_includes(text):
         written = remaps.get(path, default_dir)
-        out.append((path, _rel_join(base, written), written))
-    return out
+        includes.append((path, _rel_join(base, written), written))
+    return includes, renames, included
+
+
+_WELL_KNOWN_PARENTS = (("org.springframework.boot", "spring-boot-starter-parent"),
+                       ("org.apache", "apache"))
+
+
+def _external_parent(pom: ET.Element) -> str | None:
+    """`group:artifact` of a <parent> that is not a well-known public one."""
+    for parent in _children(pom, "parent"):
+        artifact = _child_text(parent, "artifactId")
+        if not artifact:
+            return None
+        group = _child_text(parent, "groupId") or ""
+        if (group, artifact) in _WELL_KNOWN_PARENTS or group.startswith("io.quarkus"):
+            return None
+        return f"{group}:{artifact}" if group else artifact
+    return None
 
 
 def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], list[str]]:
@@ -606,6 +735,10 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     poms: dict[str, ET.Element] = {}
     seen: set[str] = set()
     notes: list[str] = []
+
+    def note(text: str) -> None:
+        if text not in notes:
+            notes.append(text)
 
     def add_maven(dir_rel: str) -> None:
         pom_rel = f"{dir_rel}/pom.xml" if dir_rel else "pom.xml"
@@ -646,19 +779,25 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         if dir_rel not in settings_files or name == "settings.gradle.kts":
             settings_files[dir_rel] = rel
     build_paths: dict[str, dict[tuple[str, ...], str]] = {}  # settings dir -> path -> dir
+    renames_of: dict[str, dict[tuple[str, ...], str]] = {}
+    included_of: dict[str, list[str]] = {}
     for sdir in sorted(settings_files, key=lambda d: (d.count("/") + 1 if d else 0, d)):
         if sdir and _fixture_dir(sdir, mod_dirs):
             del settings_files[sdir]
             continue
         rel = settings_files[sdir]
         text = _read_build_file(root / rel)
+        paths = build_paths.setdefault(sdir, {})
         if text is None:
             notes.append(f"{rel}: settings file could not be read; included modules unknown")
-            build_paths[sdir] = {}
             continue
         text = _strip_gradle_comments(text)
-        paths = build_paths.setdefault(sdir, {})
-        for path, dir_rel, written in _gradle_settings(rel, sdir, text, notes):
+        includes, renames_of[sdir], included = _gradle_settings(rel, sdir, text, notes)
+        for inc in included:
+            inc_dir = _rel_join(sdir, inc)
+            if inc_dir is not None and (root / inc_dir).is_dir():
+                included_of.setdefault(sdir, []).append(inc_dir)
+        for path, dir_rel, written in includes:
             if dir_rel is None:
                 notes.append(f"{rel}: included module '{written}' could not be resolved "
                              "(outside the scan root)")
@@ -697,30 +836,45 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     for sdir, paths in build_paths.items():
         if sdir in mod_dirs:
             paths.setdefault((), sdir)
-    path_of: dict[str, tuple[str, ...]] = {}
-    for sdir, paths in sorted(build_paths.items()):
-        for path, dir_rel in sorted(paths.items()):
-            path_of.setdefault(dir_rel, path)
     if "" not in build_paths and "" in mod_dirs:
-        path_of.setdefault("", ())  # no settings file: the scan root is still the root project
-        build_paths.setdefault("", {})[()] = ""
+        build_paths[""] = {(): ""}  # no settings file: the scan root is still the root project
+    dir_paths: dict[str, dict[str, tuple[str, ...]]] = {}
+    for sdir, paths in build_paths.items():
+        rev: dict[str, tuple[str, ...]] = {}
+        for path, d in sorted(paths.items()):
+            rev.setdefault(d, path)
+        dir_paths[sdir] = rev
+    custom_build: dict[str, str] = {}
+    for sdir, renames in renames_of.items():
+        for path, fname in renames.items():
+            d = build_paths.get(sdir, {}).get(path)
+            if d is not None:
+                custom_build[d] = fname
 
-    def project_path(dir_rel: str) -> tuple[str, ...]:
-        if dir_rel in path_of:
-            return path_of[dir_rel]
-        base = build_root_of(dir_rel)
-        rest = dir_rel[len(base) + 1:] if base else dir_rel
-        return tuple(p for p in rest.split("/") if p)
+    def bases_of(dir_rel: str) -> list[str]:
+        """Settings dirs whose project paths may name this module's references."""
+        bases = [build_root_of(dir_rel)]
+        for sdir in sorted(build_paths):
+            if sdir not in bases and dir_rel in dir_paths[sdir]:
+                bases.append(sdir)
+        return bases
 
     def relation(decl: str, other: str) -> str | None:
         """How `other` sits below the module `decl`: certain, uncertain or None."""
-        if decl == other or build_root_of(decl) != build_root_of(other):
+        if decl == other:
             return None
-        if decl in path_of and other in path_of:
-            a, b = path_of[decl], path_of[other]
-            return "certain" if len(b) > len(a) and b[:len(a)] == a else None
-        if decl == "" or other.startswith(decl + "/"):
-            return "uncertain"  # not a project of the same build as far as settings say
+        rd, ro = build_root_of(decl), build_root_of(other)
+        if rd == ro:
+            pd, po = dir_paths.get(rd, {}).get(decl), dir_paths.get(rd, {}).get(other)
+            if pd is not None and po is not None:
+                return "certain" if len(po) > len(pd) and po[:len(pd)] == pd else None
+            if decl == "" or other.startswith(decl + "/"):
+                return "uncertain"  # not a project of the same build as far as settings say
+            return None
+        # `other` has a settings file of its own, but the build of `decl` may still list it
+        pd, po = dir_paths.get(rd, {}).get(decl), dir_paths.get(rd, {}).get(other)
+        if pd is not None and po is not None and len(po) > len(pd) and po[:len(pd)] == pd:
+            return "uncertain"
         return None
 
     def resolve_project(base: str, kind: str, value: str) -> str | None:
@@ -742,6 +896,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     packaging: dict[str, str | None] = {d: None for d in mod_dirs}
     group_ids: dict[str, str | None] = {d: None for d in mod_dirs}
     artifact_ids: dict[str, str | None] = {d: posixpath.basename(d) or None for d in mod_dirs}
+    external: dict[str, str | None] = {d: None for d in mod_dirs}
     pom_own: dict[str, tuple[list[_Dep], list[_Dep]]] = {}
     for dir_rel, pom in poms.items():
         artifact_ids[dir_rel] = _child_text(pom, "artifactId") or artifact_ids[dir_rel]
@@ -753,29 +908,75 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
     for dir_rel, pom in poms.items():
         visited = {dir_rel}
         cur = _pom_parent_dir(dir_rel, pom, poms)
+        if cur is None:
+            ext = _external_parent(pom)
+            if ext:
+                external[dir_rel] = ext
+                notes.append(f"{mod_dirs[dir_rel]}: parent {ext} is not in the scan; "
+                             "dependencies it adds are unknown")
         while cur is not None and cur not in visited:
             visited.add(cur)
             inherited[dir_rel].extend(pom_own[cur][0])
             uncertain[dir_rel].extend(pom_own[cur][1])
-            cur = _pom_parent_dir(cur, poms[cur], poms)
+            nxt = _pom_parent_dir(cur, poms[cur], poms)
+            if nxt is None and external[dir_rel] is None:
+                external[dir_rel] = _external_parent(poms[cur])
+            cur = nxt
 
-    def deliver(target: str, entries: list[_Entry], bucket: str, base: str) -> None:
+    def deliver(target: str, entries: list[_Entry], bucket: str, bases: list[str]) -> None:
         for e in entries:
             if e[0] == "dep":
                 {"own": own, "inherited": inherited, "uncertain": uncertain}[bucket][target].append(e[1])
-                continue
-            dest = resolve_project(base, e[1], e[2])
-            if dest is None:
-                shown = e[2] if e[1] == "path" else f"projects.{e[2]}"
-                unresolved[target].append(shown)
-            elif dest != target:
-                (pdeps_unc if bucket == "uncertain" else pdeps)[target].append(dest)
+            elif e[0] == "unres":
+                unresolved[target].append(e[1])
+            else:
+                found = [resolve_project(b, e[1], e[2]) for b in bases]
+                dirs = sorted({d for d in found if d is not None and d != target})
+                if not any(found):
+                    unresolved[target].append(e[2] if e[1] == "path" else f"projects.{e[2]}")
+                elif all(found) and len(set(found)) == 1 and bucket != "uncertain":
+                    pdeps[target].extend(dirs)
+                else:
+                    pdeps_unc[target].extend(dirs)
+
+    def below(decl: str) -> list[tuple[str, str]]:
+        return [(m, r) for m in sorted(mod_dirs) if (r := relation(decl, m))]
+
+    def place(dir_rel: str, outer: tuple[str, ...], rel: str) -> list[tuple[str, str]]:
+        kind, arg = _classify_heads(outer)
+        if kind == "ignore":
+            return []
+        if kind == "own":
+            return [(dir_rel, "own")]
+        if kind in ("allprojects", "subprojects"):
+            out = [(dir_rel, "own")] if kind == "allprojects" else []
+            return out + [(t, "inherited" if r == "certain" else "uncertain")
+                          for t, r in below(dir_rel)]
+        if kind == "project":
+            target = build_paths.get(build_root_of(dir_rel), {}).get(
+                tuple(p for p in arg.split(":") if p))
+            if target is not None:
+                return [(target, "own")]
+            note(f"{rel}: project('{arg}') block matches no module; "
+                 "dependencies treated as uncertain")
+        return [(dir_rel, "uncertain")] + [(t, "uncertain") for t, _ in below(dir_rel)]
+
+    def contribute(dir_rel: str, rel: str, outer: tuple[str, ...], items: list,
+                   forced: bool) -> None:
+        bases = bases_of(dir_rel)
+        for target, bucket in place(dir_rel, outer, rel):
+            for entry, certain in items:
+                deliver(target, [entry], bucket if certain and not forced else "uncertain", bases)
 
     build_files: dict[str, str] = {}
     gradle_scans: dict[str, tuple] = {}
     for dir_rel in sorted(mod_dirs):
         prefix = f"{dir_rel}/" if dir_rel else ""
-        for cand in _GRADLE_BUILD_NAMES:
+        cands = (custom_build[dir_rel],) if dir_rel in custom_build else _GRADLE_BUILD_NAMES
+        if dir_rel in custom_build and prefix + custom_build[dir_rel] not in all_files:
+            notes.append(f"{prefix}{custom_build[dir_rel]}: build file named by settings "
+                         "not found; dependencies unknown")
+        for cand in cands:
             if prefix + cand not in all_files:
                 continue
             build_files[dir_rel] = prefix + cand
@@ -788,52 +989,66 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             if aliases:
                 notes.append(f"{prefix + cand}: version-catalog dependencies not "
                              f"resolved ({', '.join(aliases)})")
-            gradle_scans[dir_rel] = (prefix + cand, text) + _scan_gradle(text)
+            gradle_scans[dir_rel] = (prefix + cand, text, _scan_gradle(text))
             break
 
-    def below(decl: str) -> list[tuple[str, str]]:
-        return [(m, r) for m in sorted(mod_dirs) if (r := relation(decl, m))]
-
-    for dir_rel, (rel, text, blocks, plugin_bodies, spans, balanced) in gradle_scans.items():
-        base = build_root_of(dir_rel)
-        if _gradle_plugin_war(plugin_bodies, text):
-            packaging[dir_rel] = "war"
-        if not balanced:
-            notes.append(f"{rel}: build file braces are unbalanced; dependencies treated "
-                         "as uncertain")
-            loose = [e for stmt in _statements(text.replace("{", "\n").replace("}", "\n"))
-                     for e in _statement_entries(stmt)]
-            for target in [dir_rel] + [m for m, _ in below(dir_rel)]:
-                deliver(target, loose, "uncertain", base)
-            continue
-        for outer, body in blocks:
-            kind, arg = _classify_heads(outer)
-            entries = [e for stmt in _statements(body) for e in _statement_entries(stmt)]
-            if kind == "ignore":
-                continue
-            if kind == "own":
-                deliver(dir_rel, entries, "own", base)
-            elif kind in ("allprojects", "subprojects"):
-                if kind == "allprojects":
-                    deliver(dir_rel, entries, "own", base)
-                for target, rel_kind in below(dir_rel):
-                    deliver(target, entries, "inherited" if rel_kind == "certain" else "uncertain", base)
-            elif kind == "project":
-                target = build_paths.get(base, {}).get(tuple(p for p in arg.split(":") if p))
-                if target is not None:
-                    deliver(target, entries, "own", base)
-                else:
-                    notes.append(f"{rel}: project('{arg}') block matches no module; "
-                                 "dependencies treated as uncertain")
-                    for t in [dir_rel] + [m for m, _ in below(dir_rel)]:
-                        deliver(t, entries, "uncertain", base)
-            else:
-                for t in [dir_rel] + [m for m, _ in below(dir_rel)]:
-                    deliver(t, entries, "uncertain", base)
-        loose = _outside_entries(text, spans)
+    def handle_text(dir_rel: str, rel: str, text: str, scan: _Scan,
+                    extra_outer: tuple[str, ...], forced: bool, visited: set[str]) -> None:
+        if not scan.balanced:
+            note(f"{rel}: build file braces are unbalanced; dependencies treated as uncertain")
+            contribute(dir_rel, rel, ("?",), [(e, False) for e in _loose_entries(text)], True)
+            return
+        for outer, body in scan.blocks:
+            contribute(dir_rel, rel, extra_outer + outer, _block_entries(body), forced)
+        loose = _outside_entries(text, scan.spans)
         if loose:
-            for t in [dir_rel] + [m for m, _ in below(dir_rel)]:
-                deliver(t, loose, "uncertain", base)
+            contribute(dir_rel, rel, extra_outer + ("?",), [(e, False) for e in loose], True)
+        for m in _APPLY_FROM.finditer(text):
+            outer = extra_outer + scan.heads_at(m.start())
+            if any(h in _IGNORED_HEADS for h in outer):
+                continue
+            arg = m.group(1).strip()
+            lit = _LITERAL_PATH.match(arg)
+            if not lit:
+                note(f"{rel}: apply from with a non-literal target not followed ({arg})")
+                continue
+            target = lit.group(2)
+            if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", target):
+                note(f"{rel}: apply from '{target}' not followed (remote script)")
+                continue
+            target_rel = _rel_join(dir_rel, target)
+            if target_rel is None:
+                note(f"{rel}: apply from '{target}' not followed (outside the scan root)")
+                continue
+            if target_rel not in all_files:
+                note(f"{rel}: apply from '{target}' not followed (file not found)")
+                continue
+            if target_rel in visited:
+                continue
+            raw = _read_build_file(root / target_rel)
+            if raw is None:
+                note(f"{rel}: apply from '{target}' not followed (could not be read)")
+                continue
+            ttext = _strip_gradle_comments(raw)
+            handle_text(dir_rel, target_rel, ttext, _scan_gradle(ttext), outer, True,
+                        visited | {target_rel})
+
+    for dir_rel, (rel, text, scan) in gradle_scans.items():
+        if _gradle_plugin_war(scan.plugin_bodies, text):
+            packaging[dir_rel] = "war"
+        handle_text(dir_rel, rel, text, scan, (), False, {rel})
+
+    # includeBuild: an external dependency may be substituted by a module of that build.
+    for dir_rel in sorted(mod_dirs):
+        sdir = build_root_of(dir_rel)
+        for inc in included_of.get(sdir, []):
+            for other in sorted(mod_dirs):
+                if other == dir_rel or not (other == inc or other.startswith(inc + "/")):
+                    continue
+                aid = artifact_ids[other]
+                if aid and any(d[1] == aid for d in own[dir_rel] + inherited[dir_rel]
+                               + uncertain[dir_rel]):
+                    pdeps_unc[dir_rel].append(other)
 
     modules: list[Module] = []
     for dir_rel in sorted(mod_dirs):
@@ -856,7 +1071,8 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             uncertain_dependencies=uncertain[dir_rel],
             unresolved_project_deps=sorted(set(unresolved[dir_rel])),
             uncertain_project_deps=sorted(set(pdeps_unc[dir_rel])),
-            group_id=group_ids[dir_rel], packaging=packaging[dir_rel]))
+            group_id=group_ids[dir_rel], packaging=packaging[dir_rel],
+            external_parent=external[dir_rel]))
     return modules, notes
 
 

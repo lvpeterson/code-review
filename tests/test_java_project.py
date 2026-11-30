@@ -312,3 +312,121 @@ def test_gradle_subprojects_do_not_cross_into_a_nested_build(tmp_path):
     mods = _mods(tmp_path)
     assert _arts(mods["a"].inherited_dependencies) == ["spring-boot-starter-security"]
     assert mods["x/y"].inherited_dependencies == [] and mods["x/y"].uncertain_dependencies == []
+
+
+# -- fix round 1: a dependency or project edge is certain only when the build file proves it ----
+
+def test_non_literal_project_arguments_are_unresolved(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'a', 'b'", "build.gradle": "", "b/build.gradle": "",
+        "a/build.gradle": "dependencies {\n implementation project(':' + n)\n"
+                          " implementation project(':b' + suffix)\n implementation project(\":${n}\")\n"
+                          " implementation findProject(':b')\n}"})
+    a = _mods(tmp_path)["a"]
+    assert a.project_deps == []
+    assert sorted(a.unresolved_project_deps) == sorted([
+        "project(':' + n)", "project(':b' + suffix)", 'project(":${n}")', "findProject(':b')"])
+
+def test_literal_project_argument_forms_resolve(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'a', 'b', 'c'", "b/build.gradle": "", "c/build.gradle": "",
+        "a/build.gradle": "dependencies {\n implementation project(path: ':b', configuration: 'x')\n"
+                          " implementation(project(path = \":c\"))\n}"})
+    assert _mods(tmp_path)["a"].project_deps == ["b", "c"]
+
+def test_nested_blocks_in_dependencies_are_uncertain(tmp_path):
+    write_tree(tmp_path, {
+        "a/build.gradle": "dependencies {\n if (x) { implementation 'g:iff:1' }\n"
+                          " implementation('g:ok:1') { exclude group: 'x', name: 'y' }\n"
+                          " constraints { implementation 'g:con:1' }\n [1].each { implementation 'g:loop:1' }\n}",
+        "k/build.gradle.kts": 'dependencies {\n if (flag) {\n implementation("g:kif:1")\n }\n'
+                              ' when (x) { 1 -> implementation("g:kwhen:1") }\n implementation("g:kok:1")\n}'})
+    mods = _mods(tmp_path)
+    assert _arts(mods["a"].dependencies) == ["ok"]
+    assert _arts(mods["a"].uncertain_dependencies) == ["iff", "loop"]
+    assert _arts(mods["k"].dependencies) == ["kok"]
+    assert _arts(mods["k"].uncertain_dependencies) == ["kif", "kwhen"]
+
+def test_nested_settings_make_inherited_dependencies_uncertain(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'a', 'b'",
+        "build.gradle": "subprojects { dependencies { implementation 'g:sub:1' } }",
+        "a/settings.gradle": "include 'x'\ninclude 'b'\nproject(':b').projectDir = file('../b')",
+        "a/build.gradle": "dependencies { implementation project(':b')\n implementation project(':x')\n"
+                          " implementation project(':zzz') }",
+        "a/x/build.gradle": "", "b/build.gradle": ""})
+    a = _mods(tmp_path)["a"]
+    assert a.inherited_dependencies == [] and _arts(a.uncertain_dependencies) == ["sub"]
+    assert a.project_deps == ["b"]                      # the same module from both roots
+    assert a.uncertain_project_deps == ["a/x"]          # only the inner build knows it
+    assert a.unresolved_project_deps == [":zzz"]
+
+def test_map_notation_in_any_key_order(tmp_path):
+    write_tree(tmp_path, {"build.gradle": (
+        "dependencies {\n implementation name: 'n1', group: 'g1', version: '1'\n"
+        " implementation(version = '2', name = \"n2\", group = \"g2\")\n"
+        " implementation group: 'g3', version: '3', name: 'n3'\n}")})
+    assert _mods(tmp_path)[""].dependencies == [("g1", "n1", "1"), ("g2", "n2", "2"), ("g3", "n3", "3")]
+
+def test_one_line_control_flow_is_uncertain(tmp_path):
+    write_tree(tmp_path, {"build.gradle": (
+        "dependencies {\n if (x) implementation 'g:one:1'\n if (x) testImplementation 'g:two:1'\n"
+        " else implementation 'g:three:1'\n implementation 'g:plain:1'\n}")})
+    m = _mods(tmp_path)[""]
+    assert _arts(m.dependencies) == ["plain"] and _arts(m.uncertain_dependencies) == ["one", "three"]
+
+def test_apply_from_scripts_are_uncertain_and_noted(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'a'",
+        "build.gradle": "apply from: 'gradle/deps.gradle'\napply(from = 'missing.gradle')\n"
+                        "apply from: \"$rootDir/x.gradle\"\napply from: 'https://example.com/x.gradle'\n"
+                        "subprojects { apply from: 'gradle/sub.gradle' }",
+        "gradle/deps.gradle": "apply from: 'gradle/cycle.gradle'\ndependencies { implementation 'g:applied:1' }",
+        "gradle/cycle.gradle": "apply from: 'gradle/deps.gradle'\n",
+        "gradle/sub.gradle": "dependencies { implementation 'g:subapplied:1' }",
+        "a/build.gradle": ""})
+    m = fresh_model(tmp_path)
+    mods = {x.dir: x for x in m.modules}
+    assert _arts(mods[""].dependencies) == [] and "applied" in _arts(mods[""].uncertain_dependencies)
+    assert "subapplied" in _arts(mods["a"].uncertain_dependencies)
+    assert mods["a"].inherited_dependencies == []
+    notes = [n for n in m.notes if n.startswith("build.gradle:") and "apply from" in n]
+    assert len(notes) == 3
+
+def test_unfollowable_maven_parent_is_noted(tmp_path):
+    write_tree(tmp_path, {
+        "pom.xml": "<project><modules><module>a</module><module>boot</module><module>kid</module></modules></project>",
+        "a/pom.xml": "<project><parent><groupId>com.example</groupId><artifactId>corp-parent</artifactId></parent>"
+                     "<artifactId>a</artifactId></project>",
+        "boot/pom.xml": "<project><parent><groupId>org.springframework.boot</groupId>"
+                        "<artifactId>spring-boot-starter-parent</artifactId></parent><artifactId>boot</artifactId></project>",
+        "kid/pom.xml": "<project><parent><groupId>com.example</groupId><artifactId>a</artifactId>"
+                       "<relativePath>../a</relativePath></parent><artifactId>kid</artifactId></project>"})
+    m = fresh_model(tmp_path)
+    mods = {x.dir: x for x in m.modules}
+    assert "a/pom.xml: parent com.example:corp-parent is not in the scan; dependencies it adds are unknown" in m.notes
+    assert not any(n.startswith("boot/pom.xml") or n.startswith("kid/pom.xml") for n in m.notes)
+    assert mods["a"].external_parent == "com.example:corp-parent" and mods["boot"].external_parent is None
+    assert mods["kid"].external_parent == "com.example:corp-parent"   # through the in-repo parent
+
+def test_settings_can_rename_build_files(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'a', 'c'\nproject(':a').buildFileName = 'a.gradle'\n"
+                           "rootProject.buildFileName = 'root.gradle'\nproject(':c').buildFileName = name",
+        "root.gradle": "dependencies { implementation 'g:root:1' }",
+        "a/a.gradle": "dependencies { implementation 'g:ren:1' }", "c/build.gradle": ""})
+    m = fresh_model(tmp_path)
+    mods = {x.dir: x for x in m.modules}
+    assert _arts(mods["a"].dependencies) == ["ren"] and mods["a"].build_file == "a/a.gradle"
+    assert _arts(mods[""].dependencies) == ["root"]
+    assert any("settings.gradle" in n and "buildFileName" in n for n in m.notes)
+
+def test_include_build_is_noted_and_matching_artifacts_are_uncertain_edges(tmp_path):
+    write_tree(tmp_path, {
+        "settings.gradle": "include 'app'\nincludeBuild 'ext'",
+        "app/build.gradle": "dependencies { implementation 'com.example:ext-lib:1' }",
+        "ext/settings.gradle": "include 'ext-lib'", "ext/ext-lib/build.gradle": ""})
+    m = fresh_model(tmp_path)
+    app = {x.dir: x for x in m.modules}["app"]
+    assert app.uncertain_project_deps == ["ext/ext-lib"]
+    assert any(n.startswith("settings.gradle:") and "includeBuild" in n for n in m.notes)
