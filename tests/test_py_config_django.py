@@ -345,9 +345,9 @@ def test_unknown_middleware_is_review(tmp_path):
     assert [(x.severity, x.confidence) for x in f] == [("low", "REVIEW")]
 
 
-def test_partly_unreadable_middleware_is_review_even_when_classes_are_listed(tmp_path):
+def test_partly_unreadable_middleware_with_every_class_listed_is_clean(tmp_path):
     f = hits(scan(tmp_path, src(MIDDLEWARE=mw(SEC, SESS, CSRF, AUTHMW, XFO)[:-1] + ", extra()]")), "PY-CFG-003")
-    assert [(x.severity, x.confidence) for x in f] == [("low", "REVIEW")]
+    assert f == []
 
 
 def test_middleware_absent_is_review(tmp_path):
@@ -443,8 +443,8 @@ def cors(tmp_path, **over):
 @pytest.mark.parametrize("name", ["CORS_ALLOW_ALL_ORIGINS", "CORS_ORIGIN_ALLOW_ALL"])
 def test_cors_allow_all_severity_follows_credentials(tmp_path, name):
     cases = [("True", "high", None), ("False", "medium", None), (None, "medium", None),
-             ('os.getenv("C")', "medium", None), ("get_flag()", "high", "REVIEW"),
-             ('os.environ["C"]', "high", "REVIEW")]
+             ('os.getenv("C")', "medium", None), ("get_flag()", "medium", None),
+             ('os.environ["C"]', "medium", None)]
     for creds, sev, conf in cases:
         f = cors(tmp_path, **{name: "True", "CORS_ALLOW_CREDENTIALS": creds})
         assert [(x.severity, x.confidence) for x in f] == [(sev, conf)], creds
@@ -474,7 +474,8 @@ def test_cors_credentials_missing_in_incomplete_view_may_be_set(tmp_path):
     assert [(x.severity, x.confidence) for x in f] == [("medium", None)]
     f = hits(scan(tmp_path, src("from external_pkg import *\n", CORS_ALLOW_ALL_ORIGINS="True",
                                 CORS_ALLOW_CREDENTIALS=None, INSTALLED_APPS=CORS_APPS)), "CONFIG-002")
-    assert [(x.severity, x.confidence) for x in f] == [("high", "REVIEW")]
+    assert [(x.severity, x.confidence) for x in f] == [("medium", None)]
+    assert "high if" in f[0].description
 
 
 def test_cors_not_reported_when_corsheaders_is_visibly_not_installed(tmp_path):
@@ -678,7 +679,7 @@ def test_function_assignment_with_a_later_false_stays_review(tmp_path):
     (r"^(https?|ftp)://.*", ("medium", None)),
     (r"(?i)^HTTPS?://.*", ("medium", None)),
     (r"[\s\S]*", ("medium", None)),
-    (r"^https?://(?:[a-z]+\.)*example\.com$", ("low", "REVIEW")),
+    (r"^https?://(?:[a-z]+\.)*example\.com$", None),
     (r"((a)?)*", ("low", "REVIEW")),
     (r"(?=.).*", ("low", "REVIEW")),
     (r"^.?.?.?.?.?.?.?x", ("low", "REVIEW")),
@@ -725,3 +726,192 @@ def test_debug_true_in_a_settings_package_with_a_local_settings_import(tmp_path)
     found = scan(tmp_path, "DEBUG = True\n" + _LOCAL_TRY, files, routes=False)
     assert _debug_hits(found)
     assert all(h == ("medium", None) for h in _debug_hits(found))
+
+
+# -- fix round 1: partly readable containers ---------------------------------------------------------------------
+
+BASE = "from pathlib import Path\nBASE_DIR = Path(__file__).resolve().parent.parent"
+
+
+def log_hits(tmp_path, logging):
+    f = hits(scan(tmp_path, src(BASE, LOGGING=logging)), "PY-LOG-004", "LOGGING")
+    return [(x.severity, x.confidence) for x in f if "LOGGING_CONFIG" not in x.title]
+
+
+FILE_H = '{"f": {"class": "logging.FileHandler", "filename": os.path.join(BASE_DIR, "x.log")}}'
+
+
+@pytest.mark.parametrize("logging,expect", [
+    ('{"version": 1, "disable_existing_loggers": False, "handlers": ' + FILE_H + '}', []),
+    ('{"version": 1, "disable_existing_loggers": True, "handlers": ' + FILE_H + '}', []),
+    ('{"version": 1, "handlers": ' + FILE_H + '}', []),
+    ('{"version": 1, "disable_existing_loggers": True, "handlers": {}, "formatters": {"f": {"format": os.path.join(BASE_DIR, "a")}}}',
+     [("low", None)]),
+    ('{"version": 1, "disable_existing_loggers": False, "handlers": {}, "x": get()}', []),
+    ('{"version": 1, "handlers": {}, "x": get()}', [("low", "REVIEW")]),
+    ('{"version": 1, "x": get()}', [("low", "REVIEW")]),
+    ('{"version": 1, "disable_existing_loggers": get_flag(), "x": get()}', [("low", "REVIEW")]),
+    ('{"version": 1, "disable_existing_loggers": get_flag(), "handlers": ' + FILE_H + '}', []),
+    ('{"version": 1, "disable_existing_loggers": True, "handlers": get_handlers(), "x": get()}', [("low", "REVIEW")]),
+    ('{"version": 1, "disable_existing_loggers": os.environ["L"], "handlers": {}, "x": get()}', []),
+])
+def test_logging_with_unreadable_elements(tmp_path, logging, expect):
+    assert log_hits(tmp_path, logging) == expect
+
+
+def test_logging_with_a_star_unpack_stays_review(tmp_path):
+    assert log_hits(tmp_path, '{"version": 1, **extra()}') == [("low", "REVIEW")]
+
+
+@pytest.mark.parametrize("hosts,expect", [
+    ('["localhost", os.environ["H"]]', []),
+    ('["localhost", os.getenv("H")]', []),
+    ('["*", os.environ["H"]]', [("medium", None)]),
+    ('["a", get_host()]', [("low", "REVIEW")]),
+    ('["a", get_host(), os.environ["H"]]', [("low", "REVIEW")]),
+    ('["*", get_host()]', [("medium", None)]),
+    ('["a"] + more()', [("low", "REVIEW")]),
+])
+def test_allowed_hosts_with_unreadable_elements(tmp_path, hosts, expect):
+    f = hits(scan(tmp_path, src(ALLOWED_HOSTS=hosts)), "PY-CFG-001")
+    assert [(x.severity, x.confidence) for x in f] == expect
+
+
+def mwl(*items):
+    return "[" + ", ".join(i if i.endswith(")") or i.startswith("os.") else f'"{i}"' for i in items) + "]"
+
+
+def mw_hits(tmp_path, middleware, **over):
+    f = hits(scan(tmp_path, src(MIDDLEWARE=middleware, **over)), "PY-CFG-003")
+    return sorted((x.title.split()[-1] if "first" not in x.title else "first", x.severity, x.confidence) for x in f)
+
+
+def test_middleware_with_an_unreadable_element_is_review_only_for_classes_not_found(tmp_path):
+    ok = mwl(SEC, SESS, CSRF, AUTHMW, XFO, "extra()")
+    assert mw_hits(tmp_path, ok) == []
+    missing = mwl(SEC, SESS, CSRF, AUTHMW, "extra()")
+    assert mw_hits(tmp_path, missing) == [("XFrameOptionsMiddleware", "low", "REVIEW")]
+    env = mwl(SEC, SESS, CSRF, AUTHMW, 'os.environ["X"]')
+    assert mw_hits(tmp_path, env) == [("XFrameOptionsMiddleware", "low", "REVIEW")]
+    nothing_readable = mwl("extra()", "other()")
+    got = mw_hits(tmp_path, nothing_readable)
+    assert got and all(c == "REVIEW" for _, _, c in got)
+
+
+def test_security_middleware_first_place_needs_readable_earlier_elements(tmp_path):
+    assert mw_hits(tmp_path, mwl(SESS, SEC, CSRF, AUTHMW, XFO, "extra()")) == [("first", "low", None)]
+    assert mw_hits(tmp_path, mwl("extra()", SEC, SESS, CSRF, AUTHMW, XFO)) == []
+    assert mw_hits(tmp_path, mwl(SEC, SESS, CSRF, AUTHMW, XFO, "extra()")) == []
+
+
+def test_partial_installed_apps_with_auth_listed_still_requires_authentication_middleware(tmp_path):
+    f = mw_hits(tmp_path, mwl(SEC, SESS, CSRF, XFO), INSTALLED_APPS='["django.contrib.auth", get_app()]')
+    assert f == [("AuthenticationMiddleware", "medium", None)]
+    f = mw_hits(tmp_path, mwl(SEC, SESS, CSRF, XFO), INSTALLED_APPS='["myapp", get_app()]')
+    assert f == [("AuthenticationMiddleware", "low", "REVIEW")]
+
+
+def test_password_hashers_judge_the_first_element(tmp_path):
+    md5 = "django.contrib.auth.hashers.MD5PasswordHasher"
+    argon = "django.contrib.auth.hashers.Argon2PasswordHasher"
+
+    def run_h(value):
+        f = hits(scan(tmp_path, src(PASSWORD_HASHERS=value)), "PY-SESS-002", "PASSWORD_HASHERS")
+        return [(x.severity, x.confidence) for x in f]
+    assert run_h(f'["{md5}", make_hasher()]') == [("high", None)]
+    assert run_h(f'["{argon}", make_hasher()]') == []
+    assert run_h(f'[make_hasher(), "{md5}"]') == [("medium", "REVIEW")]
+    assert run_h(f'[os.environ["H"], "{md5}"]') == [("medium", "REVIEW")]
+
+
+def test_non_empty_validators_with_an_unreadable_element_are_clean(tmp_path):
+    value = '[{"NAME": os.path.join(BASE_DIR, "v")}, {"NAME": "x"}]'
+    f = hits(scan(tmp_path, src(BASE, AUTH_PASSWORD_VALIDATORS=value)), "PY-SESS-002", "AUTH_PASSWORD")
+    assert f == []
+
+
+# -- fix round 1: CORS regex judgement ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pattern,expect", [
+    (r"^https://.*", ("medium", None)),
+    (r"https://.*", ("medium", None)),
+    (r"^https://.*$", ("medium", None)),
+    (r"^http://.*$", ("medium", None)),
+    (r"^https://.*example\.com$", ("low", "REVIEW")),
+    (r"^https://.*example.com$", ("low", "REVIEW")),
+    (r"^https://.+example\.com$", ("low", "REVIEW")),
+    (r"^https://app\.example\.com", ("low", "REVIEW")),
+    (r"^https://[a-z]+example\.com$", ("low", "REVIEW")),
+    (r"^https?://([a-z0-9-]+\.)*example\.com$", None),
+    (r"^https://\w+\.example\.com$", None),
+    (r"^https://.*\.example\.com$", None),
+    (r"^https://app\.example\.com$", None),
+    (r"^https://app\.example\.com/?$", None),
+    (r"^https?://localhost:\d+$", None),
+    (r"^(https://a\.example\.com|https://b\.example\.com)$", None),
+    (r"^(https://a\.example\.com|https://b\.example\.com)", ("low", "REVIEW")),
+    (r"^(?:a+)+$", ("low", "REVIEW")),
+])
+def test_cors_regex_permissiveness(tmp_path, pattern, expect):
+    for name in ("CORS_ALLOWED_ORIGIN_REGEXES", "CORS_ORIGIN_REGEX_WHITELIST"):
+        f = cors(tmp_path, **{name: f"[{pattern!r}]"})
+        assert [(x.severity, x.confidence) for x in f] == ([expect] if expect else []), (name, pattern)
+
+
+def test_cors_regex_as_a_bare_string_is_one_pattern(tmp_path):
+    f = cors(tmp_path, CORS_ALLOWED_ORIGIN_REGEXES='r"^https://.*"')
+    assert [(x.severity, x.confidence) for x in f] == [("medium", None)]
+    assert cors(tmp_path, CORS_ALLOWED_ORIGIN_REGEXES='r"^https://app\\.example\\.com$"') == []
+
+
+def test_cors_regex_with_credentials_and_a_one_origin_match_is_high(tmp_path):
+    f = cors(tmp_path, CORS_ALLOWED_ORIGIN_REGEXES='[r"^https://.*"]', CORS_ALLOW_CREDENTIALS="True")
+    assert [(x.severity, x.confidence) for x in f] == [("high", None)]
+    f = cors(tmp_path, CORS_ALLOWED_ORIGIN_REGEXES='[r"^https://.*example\\.com$"]', CORS_ALLOW_CREDENTIALS="True")
+    assert [(x.severity, x.confidence) for x in f] == [("medium", "REVIEW")]
+
+
+def test_cors_regex_partial_list_judges_each_readable_element(tmp_path):
+    f = cors(tmp_path, CORS_ALLOWED_ORIGIN_REGEXES='[r"^https://app\\.example\\.com$", os.environ["R"]]')
+    assert f == []
+    f = cors(tmp_path, CORS_ALLOWED_ORIGIN_REGEXES='[r"^https://app\\.example\\.com$", get_re()]')
+    assert [(x.severity, x.confidence) for x in f] == [("low", "REVIEW")]
+
+
+# -- fix round 1: CORS credentials not confirmed, text ----------------------------------------------------------
+
+
+def test_cors_allow_all_with_unconfirmed_credentials_is_a_certain_medium_that_says_it_may_be_high(tmp_path):
+    for creds in ("get_flag()", 'os.environ["C"]'):
+        f = cors(tmp_path, CORS_ALLOW_ALL_ORIGINS="True", CORS_ALLOW_CREDENTIALS=creds)
+        assert [(x.severity, x.confidence) for x in f] == [("medium", None)]
+        assert "high if" in f[0].description
+    f = cors(tmp_path, CORS_ALLOW_ALL_ORIGINS="True", CORS_ALLOW_CREDENTIALS="False")
+    assert "high if" not in f[0].description
+
+
+def test_descriptions_have_no_double_period(tmp_path):
+    found = scan(tmp_path, src(DEBUG="True", CORS_ALLOW_ALL_ORIGINS="True", INSTALLED_APPS=CORS_APPS,
+                               SECURE_SSL_REDIRECT="False", MIDDLEWARE="build()"))
+    assert found
+    for f in mine(found):
+        assert ".." not in f.description, f.description
+
+
+def test_an_inherited_assignment_names_the_settings_module_even_for_one_view(tmp_path):
+    files = {"conf/__init__.py": "", "conf/settings/__init__.py": "",
+             "conf/settings/base.py": src(DEBUG="True"), "conf/settings/prod.py": "from .base import *\n"}
+    f = hits(run(tmp_path, files, "django"), "CONFIG-001")
+    assert len(f) == 1 and "conf.settings.prod" in f[0].description
+    own = hits(scan(tmp_path / "own", src(DEBUG="True")), "CONFIG-001")
+    assert "Affects settings module" not in own[0].description
+
+
+def test_ordinary_settings_with_base_dir_logging_and_env_host_are_clean(tmp_path):
+    source = src(
+        BASE,
+        LOGGING='{"version": 1, "disable_existing_loggers": False, "handlers": {"file": '
+                '{"class": "logging.FileHandler", "filename": os.path.join(BASE_DIR, "x.log")}}}',
+        ALLOWED_HOSTS='["localhost", os.environ["H"]]')
+    assert mine(scan(tmp_path, source)) == []

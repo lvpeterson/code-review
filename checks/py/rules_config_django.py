@@ -42,7 +42,8 @@ _KDF_WORDS = ("pbkdf", "bcrypt", "argon", "scrypt")
 _CORS_ALL = ("CORS_ALLOW_ALL_ORIGINS", "CORS_ORIGIN_ALLOW_ALL")
 _CORS_REGEX = ("CORS_ALLOWED_ORIGIN_REGEXES", "CORS_ORIGIN_REGEX_WHITELIST")
 _CORS_CREDS = "CORS_ALLOW_CREDENTIALS"
-_ORIGINS = ("https://evil.example", "http://a.b")
+_PROBES = ("https://evil.example", "http://evil.example")
+_BY_SHAPE = frozenset({"AUTH_PASSWORD_VALIDATORS"})  # judged by emptiness, which a partial list settles
 _MAX_AGE = 2592000
 _MAX_UPLOAD = 104857600
 
@@ -58,27 +59,29 @@ class _Report:
         self.items: dict = {}
 
     def add(self, view, rid: str, setting: str, severity: str, review: bool, title: str, desc: str,
-            value: Optional[cm.Value] = None, lower: Optional[bool] = None) -> None:
+            value: Optional[cm.Value] = None) -> None:
         if value is not None and value.state != "absent" and value.file and value.line:
             file, line = value.file, value.line
         else:
             file, line = view.file, 1
-        if review if lower is None else lower:
+        if review:
             severity = _LOWER[severity]
         key = (rid, setting, title, severity, review, desc, file, line)
-        self.items.setdefault(key, []).append(view.module)
+        inherited = file.replace("\\", "/") != str(view.file).replace("\\", "/")
+        self.items.setdefault(key, []).append((view.module, inherited))
 
     def findings(self) -> list:
         out = []
-        for (rid, setting, title, severity, review, desc, file, line), modules in self.items.items():
-            mods = sorted(set(modules))
-            if len(mods) > 1:
-                desc += f" Affects settings modules: {', '.join(mods)}."
+        for (rid, setting, title, severity, review, desc, file, line), views in self.items.items():
+            mods = sorted({m for m, _ in views})
+            if len(mods) > 1 or any(inh for _, inh in views):
+                plural = "s" if len(mods) > 1 else ""
+                desc = desc.rstrip(".") + f". Affects settings module{plural}: {', '.join(mods)}."
             if rid == "CONFIG-001":
-                f = config_checks.debug_mode_finding(file, line, desc)
+                f = config_checks.debug_mode_finding(file, line, desc.rstrip("."))
                 f.file = f.file.replace("\\", "/")
             elif rid == "CONFIG-002":
-                f = config_checks.cors_wildcard_finding(file, line, desc)
+                f = config_checks.cors_wildcard_finding(file, line, desc.rstrip("."))
                 f.file = f.file.replace("\\", "/")
             else:
                 f = py_finding(rid, severity, title, desc, file, line)
@@ -109,6 +112,20 @@ def _seq(x) -> Optional[list]:
     return list(x) if isinstance(x, (list, tuple)) else None
 
 
+def _slots(v: cm.Value) -> Optional[list]:
+    """The elements of a list or tuple setting in place. A partly readable one has placeholders
+    (`cm.is_placeholder`) where an element could not be read; None when the shape is not known."""
+    if v.state == "const":
+        return _seq(v.value)
+    if v.state == "unknown" and v.partial:
+        return _seq(v.full)
+    return None
+
+
+def _unread(items: list) -> bool:
+    return any(cm.is_placeholder(x) for x in items)
+
+
 def _why(v: cm.Value, name: str, kind: str) -> str:
     if kind == "missing":
         return f"{name} is not set in this settings module, and Django's default is insecure."
@@ -135,6 +152,8 @@ def _scalar(view, name: str, bad: Callable, *, none_bad: bool, missing_bad: bool
         return ("const", v, False) if bad(v.value) else None
     if v.state == "env":
         return ("none", v, True) if (v.optional and none_bad) else None
+    if v.partial and name in _BY_SHAPE and isinstance(v.full, (list, tuple)) and v.full:
+        return None  # the elements are not known, but there is at least one
     return ("unknown", v, True)
 
 
@@ -231,23 +250,28 @@ def _debug(rep: _Report, view) -> None:
 
 def _allowed_hosts(rep: _Report, view) -> None:
     v = view.get("ALLOWED_HOSTS")
+    title = "ALLOWED_HOSTS allows any host"
     if v.state in ("absent", "env"):
         return
-    items = v.value
-    star = ("*" in items) if isinstance(items, str) else (
-        isinstance(items, (list, tuple, set, frozenset)) and "*" in items)
+    items = _slots(v) if v.partial else v.value
+    if isinstance(items, str):
+        star = "*" in items
+    else:
+        star = isinstance(items, (list, tuple, set, frozenset)) and any(isinstance(x, str) and x == "*" for x in items)
     if v.state == "const":
         if star:
-            rep.add(view, "PY-CFG-001", "ALLOWED_HOSTS", "medium", False, "ALLOWED_HOSTS allows any host",
+            rep.add(view, "PY-CFG-001", "ALLOWED_HOSTS", "medium", False, title,
                     "ALLOWED_HOSTS contains '*', so the Host header is not validated (cache poisoning, "
                     "password-reset link poisoning).", v)
         return
     if star:
-        rep.add(view, "PY-CFG-001", "ALLOWED_HOSTS", "medium", False, "ALLOWED_HOSTS allows any host",
+        rep.add(view, "PY-CFG-001", "ALLOWED_HOSTS", "medium", False, title,
                 "ALLOWED_HOSTS contains '*' (the list could only be read in part), so the Host header is "
                 "not validated.", v)
+    elif v.partial and not any(x is cm.UNREADABLE for x in items):
+        return  # every element is a readable host or an environment read
     else:
-        rep.add(view, "PY-CFG-001", "ALLOWED_HOSTS", "medium", True, "ALLOWED_HOSTS allows any host",
+        rep.add(view, "PY-CFG-001", "ALLOWED_HOSTS", "medium", True, title,
                 "ALLOWED_HOSTS could not be read completely and may contain '*'.", v)
 
 
@@ -263,12 +287,16 @@ def _weak_hasher(path: str) -> bool:
 def _hashers(rep: _Report, view) -> None:
     v = view.get("PASSWORD_HASHERS")
     title = "PASSWORD_HASHERS stores passwords with a weak hash"
-    if v.state == "const":
-        items = _seq(v.value)
+    items = _slots(v)
+    if items is not None:
         first = items[0] if items else None
         if isinstance(first, str) and _weak_hasher(first):
             rep.add(view, "PY-SESS-002", "PASSWORD_HASHERS", "high", False, title,
                     f"The first hasher, {first}, is used for every new password hash and is fast or unsalted.", v)
+        elif cm.is_placeholder(first):
+            rep.add(view, "PY-SESS-002", "PASSWORD_HASHERS", "high", True, title,
+                    "The first entry of PASSWORD_HASHERS could not be read, so the hasher used for new "
+                    "passwords is not known.", v)
     elif v.state == "unknown":
         rep.add(view, "PY-SESS-002", "PASSWORD_HASHERS", "high", True, title,
                 "PASSWORD_HASHERS could not be read, so its first (default) hasher is not known.", v)
@@ -303,8 +331,11 @@ def _has(view, name: str, pred: Callable, absent_no: bool) -> str:
     v = view.get(name)
     if v.state == "absent":
         return "no" if (absent_no and view.complete) else "maybe"
-    if v.state == "const" and isinstance(v.value, (list, tuple)):
-        return "yes" if any(isinstance(e, str) and pred(e) for e in v.value) else "no"
+    items = _slots(v)
+    if items is not None:
+        if any(isinstance(e, str) and pred(e) for e in items):
+            return "yes"
+        return "maybe" if _unread(items) else "no"
     return "maybe"
 
 
@@ -326,78 +357,136 @@ def _middleware(rep: _Report, view) -> None:
         return
     if v.state == "env":
         return
-    entries = _seq(v.value) if v.state == "const" else None
+    entries = _slots(v)
     if entries is None:
         rep.add(view, rid, "MIDDLEWARE", "medium", True, "MIDDLEWARE could not be read",
                 "MIDDLEWARE could not be read completely, so SecurityMiddleware, CsrfViewMiddleware, "
                 "XFrameOptionsMiddleware and AuthenticationMiddleware could not be confirmed.", v)
         return
+    unread = _unread(entries)
     for path, severity in ((_SEC, "medium"), (_CSRF, "medium"), (_XFO, "low")):
         cls = path.rsplit(".", 1)[-1]
         state = _mw_state(entries, path)
         if state == "yes":
             continue
-        text = {"no": f"MIDDLEWARE does not include {path}.",
-                "maybe": f"MIDDLEWARE lists a class named {cls} from another module, not {path}; "
-                         "check that it does the same job."}[state]
+        if state == "no" and unread:
+            state, text = "maybe", (f"MIDDLEWARE does not list {path}, but an entry of the list could not be "
+                                    "read and may be it.")
+        else:
+            text = {"no": f"MIDDLEWARE does not include {path}.",
+                    "maybe": f"MIDDLEWARE lists a class named {cls} from another module, not {path}; "
+                             "check that it does the same job."}[state]
         rep.add(view, rid, "MIDDLEWARE", severity, state == "maybe", f"MIDDLEWARE does not include {cls}", text, v)
     state = _mw_state(entries, _AUTHMW)
     if state != "yes":
         apps = _has(view, "INSTALLED_APPS", _is_auth_app, True)
         if apps != "no":
-            review = state == "maybe" or apps == "maybe"
+            review = state == "maybe" or apps == "maybe" or unread
             text = (f"MIDDLEWARE does not include {_AUTHMW}, so request.user is not set"
                     + ("" if apps == "yes" else " (INSTALLED_APPS could not be read, so whether django.contrib.auth "
-                                                "is installed is not known)") + ".")
+                                                "is installed is not known)")
+                    + ("; an entry of the list could not be read and may be it" if unread else "") + ".")
             if state == "maybe":
                 text = (f"MIDDLEWARE lists a class named AuthenticationMiddleware from another module, not "
                         f"{_AUTHMW}; check that it does the same job.")
             rep.add(view, rid, "MIDDLEWARE", "medium", review, "MIDDLEWARE does not include AuthenticationMiddleware",
                     text, v)
-    if _mw_state(entries, _SEC) == "yes" and entries[0] != _SEC:
-        rep.add(view, rid, "MIDDLEWARE", "low", False, "MIDDLEWARE does not list SecurityMiddleware first",
-                "SecurityMiddleware is not the first entry, so earlier middleware handle requests before the "
-                "HTTPS redirect and security headers apply.", v)
+    if _mw_state(entries, _SEC) == "yes":
+        idx = entries.index(_SEC)
+        if idx > 0 and not _unread(entries[:idx]):
+            rep.add(view, rid, "MIDDLEWARE", "low", False, "MIDDLEWARE does not list SecurityMiddleware first",
+                    "SecurityMiddleware is not the first entry, so earlier middleware handle requests before the "
+                    "HTTPS redirect and security headers apply.", v)
 
 
 # -- CORS ---------------------------------------------------------------------------------------------------
 
 
-def _regex_matches_all(pattern) -> Optional[bool]:
-    """True when the pattern matches both probe origins, False when it does not, None when it
-    cannot be judged safely. The pattern comes from scanned code, so it is parsed, never run,
-    unless its shape rules out catastrophic backtracking."""
-    if not isinstance(pattern, str) or len(pattern) > 300:
-        return None
+def _parse(pattern: str):
     try:
         from re import _parser as sre  # type: ignore[attr-defined]
     except ImportError:  # Python 3.10
         import sre_parse as sre  # type: ignore[no-redef]
     try:
-        tree = sre.parse(pattern)
+        return sre.parse(pattern)
     except Exception:
         return None
-    stats = {"repeats": 0, "branches": 0}
-    if not _simple(tree, stats, False) or stats["repeats"] > 6 or stats["branches"] > 4:
-        return None
-    try:
-        rx = re.compile(pattern)
-        return all(rx.match(o) for o in _ORIGINS)
-    except Exception:
-        return None
+
+
+_REPEATS = ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT")
+
+
+def _in_class(av, ch: str) -> bool:
+    """Is `ch` in a parsed character class."""
+    hit, negate = False, False
+    for op, a in av:
+        name = str(op)
+        if name == "NEGATE":
+            negate = True
+        elif name == "LITERAL":
+            hit = hit or ord(ch) == a
+        elif name == "RANGE":
+            hit = hit or a[0] <= ord(ch) <= a[1]
+        elif name == "CATEGORY":
+            cat = str(a)
+            hit = hit or {
+                "CATEGORY_DIGIT": ch.isdigit(), "CATEGORY_NOT_DIGIT": not ch.isdigit(),
+                "CATEGORY_SPACE": ch.isspace(), "CATEGORY_NOT_SPACE": not ch.isspace(),
+                "CATEGORY_WORD": ch.isalnum() or ch == "_", "CATEGORY_NOT_WORD": not (ch.isalnum() or ch == "_"),
+            }.get(cat, True)
+        else:
+            hit = True  # a form not understood: assume it can match
+    return hit != negate
+
+
+def _flat(tree) -> list:
+    """The items of a parsed pattern, groups that are not repeated opened in place."""
+    out: list = []
+    for item in tree:
+        if str(item[0]) == "SUBPATTERN":
+            out.extend(_flat(item[1][-1]))
+        else:
+            out.append(item)
+    return out
+
+
+def _delimited(sub) -> bool:
+    """The body of a repeated group is a run of plain pieces in which every inner repeat is
+    followed by a literal the repeated piece cannot match (a label then a dot), so it cannot be
+    split in two ways and does not backtrack badly."""
+    items = _flat(sub)
+    for i, (op, av) in enumerate(items):
+        name = str(op)
+        if name in ("LITERAL", "IN", "CATEGORY"):
+            continue
+        if name in _REPEATS:
+            lo, hi, body = av
+            inner = _flat(body)
+            if len(inner) != 1 or str(inner[0][0]) not in ("LITERAL", "IN"):
+                return False
+            if i + 1 >= len(items) or str(items[i + 1][0]) != "LITERAL":
+                return False
+            sep = chr(items[i + 1][1])
+            piece = inner[0]
+            if (ord(sep) == piece[1]) if str(piece[0]) == "LITERAL" else _in_class(piece[1], sep):
+                return False
+            continue
+        return False
+    return True
 
 
 def _simple(tree, stats: dict, in_repeat: bool) -> bool:
-    """False for a shape that can backtrack badly: a repeat inside a repeat, an alternative or a
-    back reference inside one, a back reference or look-around anywhere, or wide alternations."""
+    """False for a shape that can backtrack badly: a repeat inside a repeat (unless the body is a
+    delimited run), an alternative or a back reference inside one, a back reference or look-around
+    anywhere, or wide alternations."""
     for op, av in tree:
         name = str(op)
-        if name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+        if name in _REPEATS:
             lo, hi, sub = av
             if in_repeat:
                 return False
             stats["repeats"] += 1
-            if not _simple(sub, stats, hi > 1):
+            if not _simple(sub, stats, hi > 1 and not _delimited(sub)):
                 return False
         elif name == "SUBPATTERN":
             if not _simple(av[-1], stats, in_repeat):
@@ -413,16 +502,99 @@ def _simple(tree, stats: dict, in_repeat: bool) -> bool:
     return True
 
 
-def _cors_severity(view) -> tuple:
-    """(severity, creds uncertain) for a certain CORS finding, by CORS_ALLOW_CREDENTIALS."""
+def _has_dot(tree) -> bool:
+    """Does the pattern spell a fixed domain: a literal dot."""
+    for op, av in tree:
+        name = str(op)
+        if name == "LITERAL" and av == 46:
+            return True
+        if name == "SUBPATTERN" and _has_dot(av[-1]):
+            return True
+        if name == "BRANCH" and any(_has_dot(b) for b in av[1]):
+            return True
+        if name in _REPEATS and _has_dot(av[2]):
+            return True
+    return False
+
+
+def _end_anchored(tree) -> bool:
+    items = _flat(tree)
+    if not items:
+        return False
+    op, av = items[-1]
+    if str(op) == "AT":
+        return str(av) in ("AT_END", "AT_END_STRING")
+    if str(op) == "BRANCH":
+        return all(_end_anchored(b) for b in av[1])
+    return False
+
+
+def _absorbs_letters(sub) -> bool:
+    items = _flat(sub)
+    if len(items) != 1:
+        return False
+    op, av = items[0]
+    name = str(op)
+    return name in ("ANY", "NOT_LITERAL") or (name == "IN" and _in_class(av, "a"))
+
+
+def _wild_before_literal(tree) -> bool:
+    """A repeat that can absorb letters sits directly before a literal letter or digit, with no
+    separator between them (a wildcard then example.com: `https://evilexample.com` matches)."""
+    items = _flat(tree)
+    for i, (op, av) in enumerate(items):
+        name = str(op)
+        if name == "BRANCH" and any(_wild_before_literal(b) for b in av[1]):
+            return True
+        if name in _REPEATS and i + 1 < len(items) and str(items[i + 1][0]) == "LITERAL":
+            if not chr(items[i + 1][1]).isalnum() or not _absorbs_letters(av[2]):
+                continue
+            return True
+    return False
+
+
+def _regex_verdict(pattern) -> str:
+    """bad: the pattern matches a probe origin on another site; review: it could not be judged
+    safely or has a loose shape; ok. The pattern comes from scanned code, so it is parsed, never
+    run, unless its shape rules out catastrophic backtracking; it is matched as django-cors-headers
+    does, with `re.match`."""
+    if not isinstance(pattern, str) or len(pattern) > 300:
+        return "review"
+    tree = _parse(pattern)
+    if tree is None:
+        return "review"
+    stats = {"repeats": 0, "branches": 0}
+    if not _simple(tree, stats, False) or stats["repeats"] > 6 or stats["branches"] > 4:
+        return "review"
+    try:
+        rx = re.compile(pattern)
+        if any(rx.match(o) for o in _PROBES):
+            return "bad"
+    except Exception:
+        return "review"
+    if (_has_dot(tree) and not _end_anchored(tree)) or _wild_before_literal(tree):
+        return "review"
+    return "ok"
+
+
+def _cors_credentials(view) -> tuple:
+    """(severity of a certain allow-all finding, credentials not confirmed): high only when
+    CORS_ALLOW_CREDENTIALS is readably true."""
     v = view.get(_CORS_CREDS)
     if v.state == "const":
         return ("high", False) if v.value else ("medium", False)
     if v.state == "absent":
-        return ("medium", False) if view.complete else ("high", True)
+        return ("medium", not view.complete)
     if v.state == "env" and v.optional:
         return ("medium", False)  # unset ships None
-    return ("high", True)  # unknown, or set from the environment: assume it may be true
+    return ("medium", True)  # unknown, or set from the environment
+
+
+def _cors_items(v: cm.Value):
+    """The patterns of a regex setting: a list, tuple or one bare string; None when not known."""
+    if v.state == "const" and isinstance(v.value, str):
+        return [v.value]
+    return _slots(v)
 
 
 def _cors(rep: _Report, view) -> None:
@@ -433,16 +605,17 @@ def _cors(rep: _Report, view) -> None:
     mws = _has(view, "MIDDLEWARE", lambda e: _is_cors(e), False)
     if apps == "no" and mws == "no":
         return  # django-cors-headers is not installed: the settings have no effect
-    severity, uncertain = _cors_severity(view)
+    severity, uncertain = _cors_credentials(view)
     title = "CORS allows requests from any origin"
     cred = (" CORS_ALLOW_CREDENTIALS is true, so any site can make authenticated requests."
-            if severity == "high" and not uncertain else
-            " CORS_ALLOW_CREDENTIALS could not be confirmed false, so this may be high." if uncertain else "")
+            if severity == "high" else
+            " CORS_ALLOW_CREDENTIALS could not be confirmed false: this is high if credentials are allowed."
+            if uncertain else "")
     for name in _CORS_ALL:
         v = view.get(name)
         if v.state == "const" and v.value:
-            rep.add(view, "CONFIG-002", name, severity, uncertain, title,
-                    f"{name} is true, so every origin is allowed.{cred}", v, lower=False)
+            rep.add(view, "CONFIG-002", name, severity, False, title,
+                    f"{name} is true, so every origin is allowed.{cred}", v)
         elif v.state == "unknown":
             rep.add(view, "CONFIG-002", name, severity, True, title,
                     f"{name} could not be read and may allow every origin.{cred}", v)
@@ -450,16 +623,24 @@ def _cors(rep: _Report, view) -> None:
         v = view.get(name)
         if v.state in ("absent", "env"):
             continue
-        items = _seq(v.value)
-        verdicts = [_regex_matches_all(p) for p in items] if items else []
-        if any(r is True for r in verdicts):
-            bad = [p for p, r in zip(items, verdicts) if r is True][0]
-            rep.add(view, "CONFIG-002", name, severity, uncertain, title,
-                    f"{name} has a pattern, {_show(bad)}, that matches any origin (it matches both "
-                    f"{_ORIGINS[0]} and {_ORIGINS[1]}).{cred}", v, lower=False)
-        elif v.state == "unknown" or any(r is None for r in verdicts):
+        items = _cors_items(v)
+        verdicts = []
+        for p in items or []:
+            if p is cm.ENV_READ:
+                verdicts.append("ok")
+            elif p is cm.UNREADABLE:
+                verdicts.append("review")
+            else:
+                verdicts.append(_regex_verdict(p))
+        if "bad" in verdicts:
+            bad = [p for p, r in zip(items, verdicts) if r == "bad"][0]
+            rep.add(view, "CONFIG-002", name, severity, False, title,
+                    f"{name} has a pattern, {_show(bad)}, that matches an origin on any other site "
+                    f"(it matches {_PROBES[0]}).{cred}", v)
+        elif "review" in verdicts or (v.state == "unknown" and not v.partial):
             rep.add(view, "CONFIG-002", name, severity, True, title,
-                    f"{name} could not be read or judged completely, so it may allow every origin.{cred}", v)
+                    f"{name} could not be read or judged completely, or has a pattern that may match origins "
+                    f"on other sites (no end anchor, or a wildcard in front of the domain).{cred}", v)
 
 
 # -- errors and logging -----------------------------------------------------------------------------------------
@@ -543,18 +724,46 @@ def _propagate(rep: _Report, view, project: PyProject) -> None:
 def _logging(rep: _Report, view) -> None:
     v = view.get("LOGGING")
     title = "LOGGING disables existing loggers without defining handlers"
-    if v.state == "const" and isinstance(v.value, dict):
-        d = v.value
-        if d.get("disable_existing_loggers"):
-            h = d.get("handlers")
-            if not (isinstance(h, dict) and h):
-                rep.add(view, "PY-LOG-004", "LOGGING", "low", False, title,
-                        "LOGGING sets disable_existing_loggers and defines no handlers, so log output (including "
-                        "security events) is dropped.", v)
-    elif v.state == "unknown":
+    d = v.value if v.state == "const" else v.full if (v.state == "unknown" and v.partial) else None
+    if not isinstance(d, dict):
+        if v.state == "unknown":
+            rep.add(view, "PY-LOG-004", "LOGGING", "low", True, title,
+                    "LOGGING could not be read completely, so whether it disables the existing loggers without "
+                    "defining handlers is not known.", v)
+        return
+    handlers = d.get("handlers", None)
+    if cm.is_placeholder(handlers):
+        h = "unknown"
+    elif isinstance(handlers, dict) and handlers:
+        h = "set"
+    elif handlers is None or isinstance(handlers, dict):
+        h = "empty"
+    else:
+        h = "unknown"
+    if h == "set":
+        return
+    if "disable_existing_loggers" not in d:
+        flag = "default"  # Django hands LOGGING to dictConfig, whose default is to disable the others
+    else:
+        flag = d["disable_existing_loggers"]
+    if flag is cm.ENV_READ:
+        return
+    if flag is cm.UNREADABLE or flag == "default":
+        if h == "empty":
+            rep.add(view, "PY-LOG-004", "LOGGING", "low", True, title,
+                    "LOGGING defines no handlers and disable_existing_loggers is not set to a readable value; "
+                    "it may disable the existing loggers, which drops their output.", v)
+        return
+    if not flag:
+        return
+    if h == "empty":
+        rep.add(view, "PY-LOG-004", "LOGGING", "low", False, title,
+                "LOGGING sets disable_existing_loggers and defines no handlers, so log output (including "
+                "security events) is dropped.", v)
+    else:
         rep.add(view, "PY-LOG-004", "LOGGING", "low", True, title,
-                "LOGGING could not be read completely, so whether it disables the existing loggers without "
-                "defining handlers is not known.", v)
+                "LOGGING sets disable_existing_loggers and its handlers could not be read, so whether log "
+                "output is dropped is not known.", v)
 
 
 def _logging_config(rep: _Report, view, project: PyProject) -> None:

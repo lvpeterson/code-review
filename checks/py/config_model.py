@@ -157,6 +157,10 @@ UNREADABLE = _Placeholder("unreadable element")
 ENV_READ = _Placeholder("environment read")
 
 
+def is_placeholder(x) -> bool:
+    return isinstance(x, _Placeholder)
+
+
 @dataclass(frozen=True)
 class EnvRef:
     """What an `env` value reads: the variable."""
