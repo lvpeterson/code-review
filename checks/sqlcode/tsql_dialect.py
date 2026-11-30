@@ -173,7 +173,13 @@ def tsql_tokens(fm: str) -> Iterator[tuple[str, str, int, int]]:
 _OBJECT_TYPES = frozenset(
     "TABLE VIEW PROC PROCEDURE FUNCTION TRIGGER INDEX DATABASE SCHEMA LOGIN USER ROLE "
     "SERVER ASSEMBLY CERTIFICATE SYMMETRIC ASYMMETRIC MASTER CREDENTIAL TYPE SYNONYM "
-    "SEQUENCE ENDPOINT STATISTICS EXTERNAL SECURITY".split())
+    "SEQUENCE ENDPOINT STATISTICS EXTERNAL SECURITY QUEUE COLUMNSTORE AUTHORIZATION "
+    "SERVICE CONTRACT MESSAGE ROUTE PARTITION FULLTEXT XML SPATIAL RULE DEFAULT "
+    "AGGREGATE EVENT RESOURCE WORKLOAD AVAILABILITY APPLICATION".split())
+_SESSION_OPTIONS = frozenset(
+    "NOCOUNT XACT_ABORT IDENTITY_INSERT ROWCOUNT TEXTSIZE DEADLOCK_PRIORITY LOCK_TIMEOUT "
+    "TRANSACTION LANGUAGE DATEFORMAT DATEFIRST CONTEXT_INFO NOEXEC FMTONLY PARSEONLY "
+    "STATISTICS".split())
 _DDL_NEXT = _OBJECT_TYPES | {"OR", "UNIQUE", "CLUSTERED", "NONCLUSTERED"}
 _ALWAYS = frozenset(
     "DECLARE PRINT RAISERROR THROW RETURN WHILE BREAK CONTINUE TRUNCATE USE COMMIT "
@@ -190,7 +196,8 @@ _BLOCK_FOLLOW = frozenset(("TRY", "CATCH", "TRAN", "TRANSACTION", "DISTRIBUTED",
                            "CONVERSATION"))
 _MODULE_TYPES = frozenset(("PROC", "PROCEDURE", "FUNCTION", "TRIGGER", "VIEW"))
 _SELECT_PREV = frozenset(("UNION", "ALL", "EXCEPT", "INTERSECT", "FOR"))
-_DML_PREV = frozenset(("THEN", "FOR", "AFTER", "OF", "ON", "BULK", ","))
+_DML_PREV = frozenset(("THEN", "FOR", "AFTER", "OF", "BULK", ","))
+_FK_ACTIONS = frozenset(("CASCADE", "NO", "SET"))
 _INSERT_BODY = frozenset(("SELECT", "VALUES", "EXEC", "DEFAULT"))
 
 
@@ -210,7 +217,9 @@ def _starts(up: str, head: str, prev: str, body: bool, has_set: bool, nxt: str) 
     if up == "REVOKE":
         return prev not in ("GRANT", "DENY")
     if up == "IF":
-        return prev not in _OBJECT_TYPES
+        return not (head in ("DROP", "ALTER")
+                    and (prev in _OBJECT_TYPES or prev in ("COLUMN", "CONSTRAINT"))
+                    and nxt == "EXISTS")
     if up == "FETCH":
         return prev not in ("ROW", "ROWS")
     if up in _DDL:
@@ -221,12 +230,18 @@ def _starts(up: str, head: str, prev: str, body: bool, has_set: bool, nxt: str) 
         return not (prev in _SELECT_PREV
                     or (head in ("INSERT", "WITH") or head in _GDR) and not body)
     if up in _DML:
-        if prev in _DML_PREV or (up == "UPDATE" and nxt == "("):
+        if (prev in _DML_PREV or (prev == "ON" and nxt in _FK_ACTIONS)
+                or (up == "UPDATE" and nxt == "(")):
             return False
         return not ((head == "WITH" or head in _GDR) and not body)
     if up == "SET":
-        return not ((head in ("UPDATE", "MERGE", "WITH", "ALTER") and not has_set)
-                    or prev in ("THEN", "UPDATE"))
+        if prev in ("THEN", "UPDATE", "DELETE"):
+            return False
+        if head in ("UPDATE", "MERGE", "WITH"):
+            return has_set
+        if head == "ALTER" and not has_set:
+            return nxt.startswith("@") or nxt in _SESSION_OPTIONS
+        return True
     return False
 
 
@@ -266,14 +281,14 @@ def tsql_statement_spans(fm: str) -> list[tuple[int, int]]:
         split = False
         new_solo = 0
         if solo == 2 and is_word and up in _BLOCK_FOLLOW:
-            solo = 1            # attached to the BEGIN / END statement
+            pass                # attached to the BEGIN / END / ELSE statement
         elif solo:
             split = True
             solo = 0
         if is_word and not split:
             if up in _BLOCK and case == 0:
                 split = True
-                new_solo = 2 if up != "ELSE" else 1
+                new_solo = 2
             elif up == "END" and case:
                 pass
             elif (paren == 0 and case == 0 and up in _STATEMENT_KEYWORDS
@@ -284,7 +299,7 @@ def tsql_statement_spans(fm: str) -> list[tuple[int, int]]:
                 else:
                     split = _starts(up, head, prev, body, has_set, nxt)
         elif is_word and split and case == 0 and up in _BLOCK:
-            new_solo = 2 if up != "ELSE" else 1
+            new_solo = 2
         if split and ntok:
             spans.append((start, s))
             start = s
