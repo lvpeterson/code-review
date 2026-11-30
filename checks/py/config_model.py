@@ -2591,13 +2591,7 @@ class _Walk(_Ev):
         defaults.update({x.arg: d for x, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
         out: list = [(self.modname, defaults[p.name], True)] if p.name in defaults else []
         unseen = self.cls_node is not None  # a method is called on objects: its callers are not listed
-        for site in call_sites(self.project):
-            d = _dotted(site.call.func)
-            if not d or d.rsplit(".", 1)[-1] != fn.name:
-                continue
-            sym = self.project.resolve(site.module, d)
-            if sym is None or sym.node is not fn:
-                continue
+        for site in _callers(self.project).get(id(fn), ()):
             arg = next((k.value for k in site.call.keywords if k.arg == p.name), None)
             if arg is None and p.name in names and names.index(p.name) < len(site.call.args):
                 arg = site.call.args[names.index(p.name)]
@@ -3463,6 +3457,59 @@ if hasattr(ast, "TryStar"):
 
 
 # -- public API -----------------------------------------------------------------------------------
+
+
+def _caller_aliases(tree) -> dict:
+    """`name = a.b.c` assignments of one module whose name is bound nowhere else: name -> dotted value."""
+    stores: dict = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            stores[n.id] = stores.get(n.id, 0) + 1
+    out: dict = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            d = _dotted(n.value)
+            if d and stores.get(n.targets[0].id) == 1:
+                out[n.targets[0].id] = d
+    return out
+
+
+def _callers(project: PyProject) -> dict:
+    """The call sites of every project function, keyed by the function node and built once per project:
+    a call is matched by what its callee name resolves to (an import alias, a module attribute or a
+    name assigned once from one of those), not by its spelling."""
+    hit = project.__dict__.get("_config_callers")
+    if hit is not None:
+        return hit
+    hit = project.__dict__["_config_callers"] = {}
+    aliases: dict = {}
+    resolved: dict = {}
+    for site in call_sites(project):
+        d = _dotted(site.call.func)
+        if not d:
+            continue
+        key = (site.module, d)
+        if key not in resolved:
+            sym = project.resolve(site.module, d)
+            if sym is None or sym.kind == "assign":
+                al = aliases.get(site.module)
+                if al is None:
+                    m = project.module(site.module)
+                    al = aliases[site.module] = _caller_aliases(m.pf.tree) if m is not None else {}
+                first, _, rest = d.partition(".")
+                for _hop in range(4):
+                    if first not in al:
+                        break
+                    d2 = al[first] + ("." + rest if rest else "")
+                    sym = project.resolve(site.module, d2)
+                    if sym is not None and sym.kind != "assign":
+                        break
+                    first, _, rest = d2.partition(".")
+            resolved[key] = sym.node if sym is not None and sym.kind in ("function", "method") else None
+        node = resolved[key]
+        if node is not None:
+            hit.setdefault(id(node), []).append(site)
+    return hit
 
 
 def _api(fn):

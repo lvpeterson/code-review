@@ -2202,3 +2202,35 @@ def test_param_writes_of_a_helper_in_a_test_module_are_checked_by_path(tmp_path)
     apps = _two(tmp_path / "x", other.replace("tests.test_util", "util"),
                 {"util.py": "def helper(app):\n    app.config['DEBUG'] = True\n"})
     assert apps["a"].values["DEBUG"].state == "unknown"
+
+
+# -- fix round 5, item 7: factory calls through an alias; the caller index ----------------------------
+
+_R5_FACTORY = ("from flask import Flask\ndef create_app(cfg=None):\n    app = Flask(__name__)\n"
+               "    app.config['SESSION_COOKIE_SECURE'] = True\n    app.config.update(cfg or {})\n    return app\n")
+
+
+@pytest.mark.parametrize("caller", [
+    "from app import create_app as mk\napplication = mk({'SESSION_COOKIE_SECURE': False})\n",
+    "import app as a\nf = a.create_app\napplication = f({'SESSION_COOKIE_SECURE': False})\n",
+    "import app as a\napplication = a.create_app({'SESSION_COOKIE_SECURE': False})\n",
+    "from app import create_app\nmk = create_app\napplication = mk({'SESSION_COOKIE_SECURE': False})\n",
+    "from app import create_app\nmk = create_app\ndef run():\n    return mk(cfg={'SESSION_COOKIE_SECURE': False})\n",
+])
+def test_a_factory_called_through_an_alias_counts_as_a_caller(tmp_path, caller):
+    a = flask(tmp_path, {"app.py": _R5_FACTORY, "wsgi.py": caller})["app"]
+    assert a.values["SESSION_COOKIE_SECURE"].state == "unknown", caller
+    assert a.complete is True
+
+
+def test_many_factories_and_callers_stay_fast(tmp_path):
+    files = {}
+    for i in range(400):
+        files[f"f{i}.py"] = _R5_FACTORY.replace("create_app", f"make{i}")
+    files["wsgi.py"] = "".join(f"from f{i} import make{i}\n" for i in range(400)) + "".join(
+        f"a{i} = make{i}({{'DEBUG': False}})\n" for i in range(400))
+    p = proj(tmp_path, files)
+    t = time.time()
+    apps = cm.flask_apps(p)
+    assert time.time() - t < 3
+    assert len(apps) == 400
