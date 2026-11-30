@@ -91,6 +91,12 @@ UNTERMINATED_NOTE = (
 MAX_CANDIDATES = 200
 CANDIDATE_CAP_NOTE = "Too many similar matches here to check each one; review this line by hand."
 
+UNPLACED_NOTE = "This match could not be checked automatically; review this line by hand."
+# A match that cannot be reproduced on the line slice is re-run on the whole
+# statement only when the statement is no longer than this (so the retry cannot
+# turn into a per-candidate copy of a huge statement).
+UNPLACED_RETRY_CHARS = 4 * MAX_LINE_CHARS
+
 SEV_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 
 
@@ -163,6 +169,17 @@ def find_chain_start_col(rule: Rule, match: re.Match) -> int:
 
 
 # -- Post checks (Rule.post_check) ---------------------------------------------
+class _MarkSet(set):
+    """unsound_lines that logs each line newly added while `log` is a list, so the
+    engine can undo exactly the marks a rejected candidate's gates made."""
+    log: list | None = None
+
+    def add(self, line):
+        if self.log is not None and line not in self:
+            self.log.append(line)
+        super().add(line)
+
+
 @dataclass
 class FileView:
     """Both masked views of one file, per-line and joined. Masking is
@@ -307,7 +324,7 @@ def view_statement_spans(view: FileView) -> list[tuple[int, int]]:
 
 def _statement_candidates(rx: re.Pattern, flat: str, offsets: list[int],
                           s: int, e: int, first: re.Match):
-    """Yield (line index, match) for each match of the pattern in the statement
+    """Yield (line index, match or None) for each match of the pattern in the statement
     [s, e), in order, each found by searching on from one character after the
     previous match start. Each match is re-run on text starting at the line of
     the match (at most MAX_LINE_CHARS characters from that line start, or up to
@@ -324,10 +341,11 @@ def _statement_candidates(rx: re.Pattern, flat: str, offsets: list[int],
         lead = " " * max(0, s - seg)
         cut = min(e, max(seg + MAX_LINE_CHARS, found.end() + 256))
         match = rx.search(lead + flat[max(s, seg):cut], col)
-        if match is None or match.start() != col:
+        if (match is None or match.start() != col) and e - seg <= UNPLACED_RETRY_CHARS:
             match = rx.search(lead + flat[max(s, seg):e], col)   # rare: needs more text
-        if match is not None and match.start() == col:
-            yield line_idx, match
+        # None: the match cannot be reproduced at a trusted column; the engine
+        # keeps it as a REVIEW hit on this line without running its gates.
+        yield line_idx, (match if match is not None and match.start() == col else None)
         found = rx.search(flat, found.start() + 1, e)
 
 
@@ -410,6 +428,7 @@ def scan_file(
         degraded=bool(cm_unterminated or fm_unterminated),
     )
     file_degraded = view.degraded or bool(long_idx)
+    marks = view.unsound_lines = _MarkSet()
     # A rejected candidate's unsound-unit mark is undone (it must not turn other
     # hits on that line into REVIEW), but the file stays reported as degraded.
     dropped_unsound = False
@@ -491,14 +510,18 @@ def scan_file(
                     # as REVIEW instead of dropping anything.
                     add_hit(rule, line_idx, CANDIDATE_CAP_NOTE, True)
                     break
-                had_mark = line_idx in view.unsound_lines
+                if match is None:
+                    add_hit(rule, line_idx, UNPLACED_NOTE, True)
+                    break
+                marks.log = []
                 keep, block_note, review = gate(rule, match, line_idx)
+                added, marks.log = marks.log, None
                 if keep:
                     add_hit(rule, line_idx, block_note, review)
                     break
                 rejected += 1
-                if not had_mark and line_idx in view.unsound_lines:
-                    view.unsound_lines.discard(line_idx)
+                for ln in added:       # a rejected candidate leaves no mark behind
+                    marks.discard(ln)
                     dropped_unsound = True
 
     return (findings, file_degraded or bool(view.unsound_lines) or dropped_unsound,

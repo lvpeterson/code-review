@@ -327,3 +327,79 @@ def test_many_candidates_on_one_long_line_scan_quickly(tmp_path, rep):
     t0 = time.process_time()
     scan(tmp_path, text)
     assert time.process_time() - t0 < 5
+
+
+# -- Fix round 1 ------------------------------------------------------------------
+def _lookbehind_rule(monkeypatch):
+    # The lookbehind sees ';' in the flat text but a blank in the re-run slice, so
+    # the match cannot be reproduced there.
+    def never(match, line_idx, view, facts):
+        raise AssertionError("gates must not run for an unplaced candidate")
+    return _temp_rule(monkeypatch, "plsql_test_unplaced", never,
+                      pattern=r"(?<=;) FOO", match_statement=True)
+
+
+def test_unplaced_candidate_is_kept_as_review_without_gates(tmp_path, monkeypatch):
+    rule = _lookbehind_rule(monkeypatch)
+    out = scan(tmp_path, "X;\nY; FOO;\n", [rule])
+    (hit,) = out.hits
+    assert hit.line_no == 2 and hit.confidence == "REVIEW"
+    assert engine.UNPLACED_NOTE in hit.block_note
+
+
+def test_unplaced_candidate_in_a_huge_statement_is_still_kept(tmp_path, monkeypatch):
+    rule = _lookbehind_rule(monkeypatch)
+    filler = "".join("a" * 19000 + "\n" for _ in range(8))
+    out = scan(tmp_path, "X; FOO\n" + filler + ";\n", [rule])
+    (hit,) = out.hits
+    assert hit.line_no == 1 and engine.UNPLACED_NOTE in hit.block_note
+
+
+def test_many_unplaced_candidates_grow_linearly(monkeypatch):
+    rule = _lookbehind_rule(monkeypatch)
+
+    def run(text):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            return scan(Path(d), text, [rule])
+    assert_growth(lambda n: "X; FOO;\n" * n, run)
+
+
+def test_rejected_candidate_marks_on_other_lines_are_undone(tmp_path, monkeypatch):
+    def mark_other_line(match, line_idx, view, facts):
+        view.unsound_lines.add(line_idx + 1)
+        return False
+    first = _temp_rule(monkeypatch, "plsql_test_other", mark_other_line)
+    second = engine.Rule("TEST-002", "Test", "LOW", "d", r"\bBAR\b")
+    out = scan(tmp_path, "FOO;\nBAR;\n", [first, second])
+    (hit,) = out.hits
+    assert hit.rule.id == "TEST-002" and hit.confidence == "CONFIRM"
+    assert out.degraded_files == [str(tmp_path / "x.sql")]
+
+
+def test_limit_reached_means_the_expression_ended_there():
+    view = make_view("x := a || b || c;\n")
+    start = view.joined_fm.index(":=") + 2
+    limit = view.joined_fm.index("c")
+    assert [o.strip() for o in common.top_level_operands(view, start, limit=limit)] == ["a", "b", ""]
+
+
+def test_limit_beyond_max_scan_is_unknown():
+    view = make_view("x := a || b || c;\n")
+    start = view.joined_fm.index(":=") + 2
+    assert common.top_level_operands(view, start, max_scan=4, limit=start + 12) is None
+
+
+def test_limit_inside_a_string_or_open_paren_is_unknown():
+    view = make_view("x := f(a || b) || 'abc';\n")
+    start = view.joined_fm.index(":=") + 2
+    assert common.top_level_operands(view, start, limit=view.joined_fm.index("a")) is None
+    assert common.top_level_operands(view, start, limit=view.joined_fm.index("'") + 2) is None
+
+
+def test_terminator_before_limit_still_wins():
+    view = make_view("x := a || b; y;\n")
+    start = view.joined_fm.index(":=") + 2
+    ops = common.top_level_operands(view, start, limit=len(view.joined_fm))
+    assert [o.strip() for o in ops] == ["a", "b"]

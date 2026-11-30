@@ -163,13 +163,17 @@ def top_level_operands(view: FileView, start: int, max_scan: int = 4000,
     unmatched ')' -- i.e. the end of an assignment's right-hand side or of a
     call's first argument. Parens are depth-tracked, so `HTF.ESCAPE_SC(a || b)`
     stays one operand. Returns None when the end isn't found within max_scan
-    characters (or before the absolute offset `limit`, when given): inconclusive.
+    characters: inconclusive. `limit` (an absolute offset) ends the expression
+    there: reaching it adds the last operand and returns the list, unless it falls
+    inside a string or an open parenthesis (None); running out of max_scan before
+    `limit` is None.
     """
     fm, cm = view.joined_fm, view.joined_cm
     op = view.dialect.concat_op
     end = min(len(fm), start + max_scan)
-    if limit is not None:
-        end = min(end, limit)
+    at_limit = limit is not None and limit <= end
+    if at_limit:
+        end = limit
     parts: list[str] = []
     depth = 0
     in_str = False
@@ -194,6 +198,9 @@ def top_level_operands(view: FileView, start: int, max_scan: int = 4000,
             seg = i
             continue
         i += 1
+    if at_limit and not in_str and depth == 0:
+        parts.append(cm[seg:limit])
+        return parts
     return None
 
 
