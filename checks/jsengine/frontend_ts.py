@@ -1097,6 +1097,9 @@ class _Lower:
 
     def st(self, n: Node) -> list[dict]:
         t = n.type
+        if t in ("break_statement", "continue_statement") and n.child_by_field_name("label") is not None:
+            # a labelled jump can leave a block early: keep it visible (flow.py proves nothing across it)
+            return [{"k": "expr", "line": self.line(n), "e": self.unk(n)}]
         if t in KNOWN_EMPTY:
             return []
         fn = getattr(self, "s_" + t, None)

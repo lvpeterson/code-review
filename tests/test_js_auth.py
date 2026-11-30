@@ -7,7 +7,7 @@ from core.models import ScanResult
 
 _EXP = "const express = require('express');\nconst app = express();\n"
 _AUTHFN = ("function requireAuth(req, res, next) {\n"
-           "  if (!req.headers.authorization) { return res.status(401).json({ error: 'no' }) }\n"
+           "  if (!req.user) { return res.status(401).json({ error: 'no' }) }\n"
            "  next()\n}\n")
 _H = "const h = (req, res) => res.json({});\n"
 _HONO = "import { Hono } from 'hono'\nimport { jwt } from 'hono/jwt'\nconst app = new Hono()\n"
@@ -185,11 +185,11 @@ _EXPRESS_PROBES = {
     "const_prefix": (_AF + "const P='/admin';\napp.use(P, requireAuth);\napp.get('/a',h);\n", {"unknown"}),
     # deny detection tied to the request path
     "dead_nested_401": ("function mw(req,res,next){ function unused(){ res.status(401).end() } return next(); }\n"
-                        "app.use(mw);\napp.get('/a',h);\n", {"unprotected"}),
+                        "app.use(mw);\napp.get('/a',h);\n", {"unknown"}),
     "after_return": ("function mw(req,res,next){ next(); return; res.status(403).end() }\n"
-                     "app.use(mw);\napp.get('/a',h);\n", {"unprotected"}),
+                     "app.use(mw);\napp.get('/a',h);\n", {"unknown"}),  # round 3: a deny anywhere -> unknown
     "on_finish_403": ("function log(req,res,next){ res.on('finish',()=>{ res.status(403) }); next() }\n"
-                      "app.use(log);\napp.get('/a',h);\n", {"unprotected"}),
+                      "app.use(log);\napp.get('/a',h);\n", {"unknown"}),  # round 3: a deny form in a nested function
     "validate_next_err": ("function validate(req,res,next){ if(!req.body.x) return next(new Error('bad')); next() }\n"
                           "app.use(validate);\napp.get('/a',h);\n", {"unprotected"}),
     "async_handler_catch": ("const wrap = fn => (req,res,next) => Promise.resolve(fn(req,res,next)).catch(err => next(err));\n"
@@ -199,7 +199,7 @@ _EXPRESS_PROBES = {
                           "passport.authenticate('jwt',{session:false},(e,u)=>{req.user=u; next()})(req,res,next) }\n"
                           "app.use(optionalAuth);\napp.get('/a',h);\n", {"unknown"}),
     "dead_delegate": ("function denyAuth(res){ res.status(403).end() }\nfunction mw(req,res,next){ if (false) denyAuth(res); next() }\n"
-                      "app.use(mw);\napp.get('/a',h);\n", {"unprotected"}),
+                      "app.use(mw);\napp.get('/a',h);\n", {"unknown"}),  # round 3: the helper only denies
     "optional_express_jwt": ("const {expressjwt}=require('express-jwt');\n"
                              "app.use(expressjwt({secret:'s',algorithms:['HS256'],credentialsRequired:false}));\n"
                              "app.get('/a',h);\n", {"unknown"}),
@@ -239,15 +239,16 @@ def test_function_called_at_top_level_before_routes_protects(tmp_path, js_mode):
     assert _states(tmp_path, {"app.js": src}) == {"/a": "protected"}
 
 
-def test_callback_deny_of_table_auth_call_counts(tmp_path, js_mode):
+def test_callback_deny_of_table_auth_call_is_unknown(tmp_path, js_mode):
+    # round 3: with a custom callback the callback decides, and `u` is not server-set state
     src = _EXP + _H + ("const passport=require('passport');\nfunction guardAuth(req,res,next){ "
                        "passport.authenticate('jwt',{session:false},(e,u)=>{ if(!u) return res.status(401).end(); next() })"
                        "(req,res,next) }\napp.use(guardAuth);\napp.get('/a',h);\n")
-    assert _states(tmp_path, {"app.js": src}) == {"/a": "protected"}
+    assert _states(tmp_path, {"app.js": src}) == {"/a": "unknown"}
 
 
 def test_next_error_counts_only_for_auth_named_middleware(tmp_path, js_mode):
-    src = _EXP + _H + ("function checkToken(req,res,next){ if(!req.token) return next(new Error('no')); next() }\n"
+    src = _EXP + _H + ("function checkToken(req,res,next){ if(!req.user) return next(new Error('no')); next() }\n"
                        "app.use(checkToken);\napp.get('/a',h);\n")
     assert _states(tmp_path, {"app.js": src}) == {"/a": "protected"}
 
@@ -283,7 +284,7 @@ def test_unhinted_denying_middleware_is_unknown(tmp_path, js_mode):
         mw = fn.split("function ")[1].split("(")[0]
         auths, findings, _ = _run(root, {"app.js": _EXP + _H + fn + f"app.use({mw});\napp.get('/a', h);\n"})
         assert auths["/a"]["state"] == "unknown", name
-        assert "not named like auth" in " ".join(auths["/a"]["reasons"]), name
+        assert "without proof of authentication" in " ".join(auths["/a"]["reasons"]), name
         assert any(f.check_id == "JS-AUTHZ-001" and f.confidence == "REVIEW" for f in findings), name
 
 
@@ -370,7 +371,7 @@ def test_deny_in_catch_around_next_does_not_protect(tmp_path, js_mode):
     mw = ("async function authErrors(req, res, next) { try { await next() } catch (e) "
           "{ res.status(401).json({}) } }\n")
     assert _states(tmp_path, {"app.js": _EXP + _H + mw + "app.use(authErrors);\napp.get('/a', h);\n"}) == {
-        "/a": "unprotected"}
+        "/a": "unknown"}
 
 
 def test_deny_after_next_does_not_protect(tmp_path, js_mode):
@@ -396,7 +397,7 @@ def test_koa_style_error_middleware_is_not_protective(tmp_path, js_mode):
     model = project.get_model(tmp_path)
     _, events = routes_express.discover(model)
     use = next(e for evs in events.values() for e in evs if e.kind == "use")
-    assert [auth.classify(model, use.file, a, use.fn)[0] for a in use.args] == ["never_denies", "never_denies"]
+    assert [auth.classify(model, use.file, a, use.fn)[0] for a in use.args] == ["never_denies", "unknown"]
 
 
 def test_second_param_called_without_arguments_is_next(tmp_path, js_mode):
@@ -407,9 +408,10 @@ def test_second_param_called_without_arguments_is_next(tmp_path, js_mode):
 
 
 def test_next_error_is_not_a_pass_through(tmp_path, js_mode):
+    # round 3: an error is not a pass-through, so nothing here is proven: unknown, never protected
     mw = "function requireAuth(req, res, next) { next(new Error('x')); res.status(401).end() }\n"
     assert _states(tmp_path, {"app.js": _EXP + _H + mw + "app.use(requireAuth);\napp.get('/a', h);\n"}) == {
-        "/a": "protected"}
+        "/a": "unknown"}
 
 
 def test_middleware_array_is_a_sequence(tmp_path, js_mode):
@@ -454,7 +456,7 @@ _TRY_OK = {
                         "verify(req.token, k); next() } catch (e) { res.status(401).end() } }\n",
     "jose_awaited": "const { jwtVerify } = require('jose');\nasync function requireAuth(req, res, next) { try { "
                     "await jwtVerify(req.token, k); await next() } catch (e) { res.status(401).end() } }\n",
-    "sync_first_party": "function verifyUser(r) { if (!r.u) throw new Error('x') }\nfunction requireAuth(req, res, next) { try { "
+    "sync_first_party": "const jwt = require('jsonwebtoken');\nfunction verifyUser(r) { jwt.verify(r.token, k) }\nfunction requireAuth(req, res, next) { try { "
                         "verifyUser(req); next() } catch (e) { res.status(401).end() } }\n",
 }
 
@@ -506,10 +508,13 @@ _TRY_FMT = ("async function authGate(req, res, next) {{ try {{ {x}; await next()
             "catch (e) {{ res.status(401).end() }} }}\n")
 _USE_GATE = "app.use(authGate);\napp.get('/a', h);\n"
 _THROWING = {
-    "throws": "async function verifyToken(r) { if (!r.t) throw new Error('x') }\n",
+    # round 3: a helper is a verification only when it really verifies (a bare `throw` proves nothing)
+    "jwt_local": ("const jwt = require('jsonwebtoken');\n"
+                  "async function verifyToken(r) { const t = r.t; jwt.verify(t, k) }\n"),
     "jwt_inside": "const jwt = require('jsonwebtoken');\nasync function verifyToken(r) { jwt.verify(r.t, k) }\n",
-    "nested": "async function verifyToken(r) { verifyIt(r) }\nfunction verifyIt(r) { verifyDeep(r) }\n"
-              "function verifyDeep(r) { throw new Error('x') }\n",
+    "nested": ("const jwt = require('jsonwebtoken');\n"
+               "async function verifyToken(r) { verifyIt(r) }\nfunction verifyIt(r) { verifyDeep(r) }\n"
+               "function verifyDeep(r) { jwt.verify(r.t, k) }\n"),
 }
 
 
@@ -527,8 +532,14 @@ def test_verification_call_must_be_able_to_fail(tmp_path, js_mode):
     assert set(got) == set(bad) and all(v["/a"] in _NOT_PROTECTED for v in got.values()), got
     good = {n: {"app.js": _EXP + _H + defs + _TRY_FMT.format(x="await verifyToken(req)") + _USE_GATE}
             for n, defs in _THROWING.items()}
-    good["getUser_throws"] = {"app.js": _EXP + _H + "function getUser(r) { throw new Error('x') }\n" +
-                              _TRY_FMT.format(x="getUser(req)") + _USE_GATE}
+    good["getUser_verifies"] = {"app.js": _EXP + _H + "const jwt = require('jsonwebtoken');\n"
+                                "function getUser(r) { jwt.verify(r.token, k) }\n" +
+                                _TRY_FMT.format(x="getUser(req)") + _USE_GATE}
+    never = {"throws_on_missing": "function getUser(r) { if (!r.t) throw new Error('x') }\n",
+             "only_throws": "function getUser(r) { throw new Error('x') }\n"}
+    for n, defs in never.items():
+        got = _each(tmp_path, {f"never_{n}": {"app.js": _EXP + _H + defs + _TRY_FMT.format(x="getUser(req)") + _USE_GATE}})
+        assert got[f"never_{n}"]["/a"] in _NOT_PROTECTED, n
     assert _each(tmp_path, good) == {n: {"/a": "protected"} for n in good}
 
 
@@ -569,10 +580,7 @@ _ESCAPES = {
     "alias": f"const go = next; go(); {_D};",
     "alias_fn": f"const go = () => next(); go(); {_D};",
     "void_stmt": f"void next(); {_D};",
-    "and": f"req.user && next(); {_D};",
-    "or": f"!req.user || next(); {_D};",
     "ternary_null": f"req.a ? next() : null; {_D};",
-    "ternary_deny": f"req.user ? next() : {_D};",
     "seq": f"next(), {_D};",
     "return_void_branch": f"if (req.a) return void next(); if (!req.user) {{ {_D}; return }} return next();",
     "after_plain_next": f"next(); if (res.x) {_D};",
@@ -699,8 +707,6 @@ _R2_UNKNOWN = {
     "partial_deny": f"if (req.path.startsWith('/admin') && !req.user) {_DR}; next();",
     "env_switch": f"if (process.env.DISABLE_AUTH) return next(); if (!req.user) {_DR}; next();",
     "method_skip": f"if (req.method === 'OPTIONS') return next(); if (!req.user) {_DR}; next();",
-    "verify_in_loop": f"try {{ jwt.verify(req.token, k); for (const x of [1]) next(); }} catch (e) {{ {_D} }}",
-    "verify_then_if_next": f"try {{ jwt.verify(req.token, k); if (req.x) next(); }} catch (e) {{ {_D} }}",
     "conditional_deny_only": f"if (req.query.strict) {_DR}; next();",
 }
 
@@ -719,7 +725,6 @@ _R2_NOT_PROTECTED = {
     "next_verify_result": "return next(jwt.verify(req.token, k))",
     "next_variable": "const e = req.err; next(e)",
     "finally_deny": f"try {{ next(); }} finally {{ {_D}; }}",
-    "finally_deny_verify": f"try {{ jwt.verify(req.token, k); next(); }} finally {{ {_D}; }}",
     "factory_not_called": "passport.authenticate('jwt'); next();",
     "factory_assigned": "const a = passport.authenticate('jwt'); next();",
 }
@@ -756,7 +761,6 @@ _R2_PROTECTED = {
     "no_user": f"if (!req.user) {_DR}; next();",
     "token_try": (f"const token = req.headers.authorization; if (!token) {_DR}; "
                   f"try {{ jwt.verify(token, k); next(); }} catch (e) {{ return res.status(403).end(); }}"),
-    "header": f"const header = req.headers.authorization; if (!header) {_DR}; next();",
     "bearer": (f"const header = req.headers.authorization; "
                f"if (!header || !header.startsWith('Bearer ')) {_DR}; "
                f"jwt.verify(header.slice(7), k); next();"),
@@ -769,8 +773,6 @@ _R2_PROTECTED = {
                      "req.user = user; next() })"),
     "passport_alone": "passport.authenticate('jwt', { session: false })(req, res, next);",
     "passport_returned": "return passport.authenticate('jwt', { session: false })(req, res, next);",
-    "and_deny": f"!req.user && {_D}; next();",
-    "or_deny": f"req.user || {_D}; next();",
     "deny_else": f"if (req.user) {{ return next(); }} else {{ {_D}; }}",
 }
 
@@ -786,3 +788,370 @@ def test_hono_payload_check_stays_protected(tmp_path, js_mode):
     st = _states(tmp_path, {"app.ts": "import { Hono } from 'hono'\nconst app = new Hono()\n" + mw +
                             "app.use('*', authJwt)\napp.get('/a', (c) => c.json({}))\n"}, hono=True)
     assert st == {"/a": "protected"}
+
+
+# ---------------------------------------------------------------------------------------------
+# Round 3: protective only when every reference to `next` is reached with proof (flow.py).
+# Tables run as one project per frontend: one file per case, one route `/a` per file.
+# ---------------------------------------------------------------------------------------------
+
+import js_auth_cases as _cases  # noqa: E402
+
+_SHARED: dict = {}
+_NOT_PROTECTED_SET = {"unknown", "unprotected"}
+
+
+def _shared(js_mode, factory, name, files, hono=False):
+    """{file: {path: (state, reasons)}} for a project built once per table and frontend."""
+    key = (js_mode, name)
+    if key not in _SHARED:
+        root = factory.mktemp(f"auth_{name}_{js_mode}")
+        _w(root, files)
+        model = project.get_model(root)
+        routes, events = (routes_hono if hono else routes_express).discover(model)
+        out: dict = {}
+        for r in routes:
+            st = auth.resolve(model, r, events)
+            out.setdefault(r.file, {})[r.path] = (st.state, st.reasons)
+        _SHARED[key] = out
+    return _SHARED[key]
+
+
+def _case_files(pre, post, bodies, hono=False):
+    ext = "ts" if hono else "js"
+    files = {f"f{i}.{ext}": pre + src + post for i, src in enumerate(bodies.values())}
+    files["config.js"] = "module.exports = {};\n"
+    return files, {n: f"f{i}.{ext}" for i, n in enumerate(bodies)}
+
+
+def _state_of(js_mode, factory, table, pre, post, bodies, name, hono=False):
+    files, names = _case_files(pre, post, bodies, hono)
+    got = _shared(js_mode, factory, table, files, hono)
+    return got[names[name]]["/a"]
+
+
+_REVIEW = {n: s for n, s in _cases.CASES.items() if n not in _cases.IDEAL}
+# Reviewer shapes the design makes protected after all: case -> the rule of task-1-flow-design.md
+_BY_DESIGN = {
+    "c2_opt_passport_cb_err_next": "Delegation: a function literal passed as the last argument; `err` falsy proves it",
+    "c2_wrap_deleg_await": "Delegation: an awaited call of protective middleware invoked with the request",
+    "c2_wrap_deleg_in_timeout": "Delegation inside a nested function: next only runs after the middleware passes",
+    "c3_deleg_failWithError": "Delegation: failWithError is not a weakness, failures go to next(err)",
+    "c3_deleg_failureRedirect": "Delegation: failureRedirect denies the request",
+    "c3_deleg_jwt_opt_cfg": "Delegation: unreadable passport options are not a weakness (only express-jwt and koa-jwt need them)",
+    "c3_eq_true_pass": "Proof 1+2: server-set `req.session.loggedIn` strictly equal to `true` is truthy",
+    "c3_neq_true_term": "Proof 1+2: `req.session.loggedIn !== true` denies, so the else path has it true",
+    "c3_token_eq_pass_env": "Proof 2, secret comparison: `===` with process.env.API_KEY",
+    "c3_token_neq_env_alias": "Proof 2, secret comparison through a single-definition local holding process.env.API_KEY",
+    "c4_fp_verify_real": "Proof 3: a first-party helper whose every completion is proven (jwt.verify)",
+    "c4_hono_cond_user": "Proof 1: `c.get('user')` in a context-style function",
+    "c4_koa_ctx_state": "Proof 1: `ctx.state.user` in a context-style function",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_REVIEW))
+def test_review_shapes_are_not_protected(js_mode, tmp_path_factory, name):
+    state, reasons = _state_of(js_mode, tmp_path_factory, "review", _cases.PRE, _cases.POST, _REVIEW, name)
+    if name in _BY_DESIGN:
+        assert state == "protected", name
+    else:
+        assert state in _NOT_PROTECTED_SET, f"{name}: {state} {reasons}"
+
+
+_PRE3 = _cases.PRE + "const crypto = require('crypto');\n"
+_NAMED = "function requireAuth(req, res, next) {\n%s\n}\napp.use(requireAuth); app.get('/a', h);\n"
+_ANON = "app.use((req, res, next) => {\n%s\n});\napp.get('/a', h);\n"
+_DENY = "res.status(401).end()"
+
+_MUST = {
+    "user": f"if (!req.user) return {_DENY}; next();",
+    "user_braces": f"if (!req.user) {{ {_DENY}; return; }} next();",
+    "user_else": f"if (!req.user) {{ {_DENY}; }} else {{ next(); }}",
+    "is_authenticated": "if (req.isAuthenticated()) return next(); res.redirect('/login');",
+    "ternary": "return req.user ? next() : res.sendStatus(401);",
+    "ternary_statement": "req.user ? next() : res.sendStatus(401);",
+    "role_positive": "if (req.user && req.user.role === 'admin') return next(); return res.sendStatus(403);",
+    "role_negative": "if (!req.user || req.user.role !== 'admin') return res.sendStatus(403); next();",
+    "role_only": "if (req.user.role !== 'admin') return res.sendStatus(403); next();",
+    "session": f"if (!req.session || !req.session.userId) return {_DENY}; next();",
+    "api_key": f"if (req.headers['x-api-key'] !== process.env.API_KEY) return {_DENY}; next();",
+    "api_key_local": f"const key = req.headers['x-api-key']; if (key !== process.env.API_KEY) return {_DENY}; next();",
+    "try_next_inside": ("const token = req.headers.authorization; "
+                        "try { req.user = jwt.verify(token, k); next(); } catch (e) { res.status(401).end(); }"),
+    "try_return_in_catch": ("const token = req.headers.authorization; "
+                            f"try {{ req.user = jwt.verify(token, k); }} catch (e) {{ return {_DENY}; }} next();"),
+    "try_missing_token_first": ("const token = req.headers.authorization; "
+                                f"if (!token) return {_DENY}; try {{ req.user = jwt.verify(token, k); }} "
+                                f"catch (e) {{ return {_DENY}; }} next();"),
+    "callback": ("jwt.verify(req.headers.authorization, k, (err, user) => "
+                 "{ if (err) return res.sendStatus(403); req.user = user; next(); });"),
+    "passport": "passport.authenticate('jwt', { session: false })(req, res, next);",
+    "passport_return": "return passport.authenticate('jwt', { session: false })(req, res, next);",
+    "passport_callback": ("passport.authenticate('jwt', { session: false })(req, res, "
+                          f"(err) => {{ if (err) return {_DENY}; next(); }});"),
+}
+_MUST_PRE = {
+    "helper_term": ("function readUser(t) { try { return jwt.verify(t, k) } catch (e) { return null } }\n",
+                    f"const u = readUser(req.headers.authorization); if (!u) return {_DENY}; next();"),
+    "helper_verification": ("function verifyReq(r) { jwt.verify(r.headers.authorization, k) }\n",
+                            "verifyReq(req); next();"),
+}
+
+
+def _must_bodies():
+    out = {}
+    for n, b in _MUST.items():
+        out[f"named_{n}"] = _NAMED % b
+        out[f"anon_{n}"] = _ANON % b
+    for n, (pre, b) in _MUST_PRE.items():
+        out[f"named_{n}"] = pre + _NAMED % b
+        out[f"anon_{n}"] = pre + _ANON % b
+    return out
+
+
+_MUST_BODIES = _must_bodies()
+
+
+@pytest.mark.parametrize("name", sorted(_MUST_BODIES))
+def test_provable_guards_are_protected(js_mode, tmp_path_factory, name):
+    state, reasons = _state_of(js_mode, tmp_path_factory, "must", _PRE3, "", _MUST_BODIES, name)
+    assert state == "protected", f"{name}: {state} {reasons}"
+
+
+_HONO3 = ("import { Hono } from 'hono'\nimport { jwtVerify } from 'jose'\nconst k = 'k'\nconst app = new Hono()\n")
+_HONO_MUST = {
+    "verify_no_try": ("app.use('*', async (c, next) => { const token = c.req.header('Authorization'); "
+                      "await jwtVerify(token, k); await next() })\napp.get('/a', (c) => c.json({}))\n"),
+    "payload": ("app.use('*', async (c, next) => { const p = c.get('jwtPayload'); "
+                "if (!p) return c.json({}, 401); await next() })\napp.get('/a', (c) => c.json({}))\n"),
+    "user_ternary": ("app.use('*', async (c, next) => c.get('user') ? next() : c.json({}, 401))\n"
+                     "app.get('/a', (c) => c.json({}))\n"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_HONO_MUST))
+def test_provable_hono_guards_are_protected(js_mode, tmp_path_factory, name):
+    state, reasons = _state_of(js_mode, tmp_path_factory, "hono_must", _HONO3, "", _HONO_MUST, name, hono=True)
+    assert state == "protected", f"{name}: {state} {reasons}"
+
+
+_ADV = {
+    "helper_returns_error_object": (
+        "function lookup(t) { try { return jwt.verify(t, k) } catch (e) { return { error: e } } }\n"
+        f"function requireAuth(req, res, next) {{ const u = lookup(req.headers.authorization); if (!u) return {_DENY}; next(); }}"),
+    "helper_returns_true": (
+        f"function ok() {{ return true }}\nfunction requireAuth(req, res, next) {{ if (!ok()) return {_DENY}; next(); }}"),
+    "helper_verifies_a_constant": (
+        "function v() { jwt.verify('a.b.c', k) }\nfunction requireAuth(req, res, next) { v(); next(); }"),
+    "helper_swallows": (
+        "function v(req) { try { jwt.verify(req.headers.authorization, k) } catch (e) { } }\n"
+        "function requireAuth(req, res, next) { v(req); next(); }"),
+    "helper_returns_false_on_failure": (
+        "function v(req) { try { jwt.verify(req.headers.authorization, k); return true } catch (e) { return false } }\n"
+        "function requireAuth(req, res, next) { v(req); next(); }"),
+    "helper_decodes_only": (
+        "function v(req) { return jwt.decode(req.headers.authorization) }\n"
+        f"function requireAuth(req, res, next) {{ if (!v(req)) return {_DENY}; next(); }}"),
+    "verifier_constant_token": "function requireAuth(req, res, next) { jwt.verify('a.b.c', k); next(); }",
+    "verifier_constant_local": "function requireAuth(req, res, next) { const t = 'a.b.c'; jwt.verify(t, k); next(); }",
+    "verifier_constant_in_fallback": (
+        "function requireAuth(req, res, next) { jwt.verify(req.headers.authorization || 'a.b.c', k); next(); }"),
+    "verifier_key_from_request": (
+        "function requireAuth(req, res, next) { jwt.verify(req.headers.authorization, req.headers['x-key']); next(); }"),
+    "verifier_alg_none": (
+        "function requireAuth(req, res, next) { jwt.verify(req.headers.authorization, k, { algorithms: ['none'] }); next(); }"),
+    "verifier_ignores_expiry": (
+        "function requireAuth(req, res, next) { jwt.verify(req.headers.authorization, k, { ignoreExpiration: true }); next(); }"),
+    "verifier_not_awaited": (
+        "async function requireAuth(req, res, next) { jwtVerify(req.headers.authorization, k); next(); }"),
+    "verifier_callback_ignored": (
+        "function requireAuth(req, res, next) { jwt.verify(req.headers.authorization, k, (err) => {}); next(); }"),
+    "verifier_in_condition_only": (
+        "function requireAuth(req, res, next) { if (req.query.debug !== '1') jwt.verify(req.headers.authorization, k); next(); }"),
+    "catch_falls_through": (
+        "function requireAuth(req, res, next) { try { jwt.verify(req.headers.authorization, k) } catch (e) { console.log(e) } next(); }"),
+    "catch_denies_without_return": (
+        f"function requireAuth(req, res, next) {{ try {{ jwt.verify(req.headers.authorization, k) }} catch (e) {{ {_DENY} }} next(); }}"),
+    "catch_passes": (
+        "function requireAuth(req, res, next) { try { jwt.verify(req.headers.authorization, k); next(); } catch (e) { next(); } }"),
+    "finally_passes": (
+        "function requireAuth(req, res, next) { try { jwt.verify(req.headers.authorization, k) } finally { next() } }"),
+    "finally_denies_too_late": (
+        f"function requireAuth(req, res, next) {{ try {{ next() }} finally {{ if (!req.user) {_DENY} }} }}"),
+    "shadowed_next_block": (
+        "function requireAuth(req, res, next) {\n{ const next = () => {}; next(); }\nnext();\n}"),
+    "shadowed_req_block": (
+        f"function requireAuth(req, res, next) {{\n{{ const req = {{ user: 1 }}; if (!req.user) return {_DENY}; }}\nnext();\n}}"),
+    "shadowed_req_callback": (
+        "function requireAuth(req, res, next) { [{}].forEach((req) => { if (req.user) next(); }); }"),
+    "local_written_after_definition": (
+        f"function requireAuth(req, res, next) {{ let u = req.user; u = {{ id: 1 }}; if (!u) return {_DENY}; next(); }}"),
+    "local_written_in_closure": (
+        f"function requireAuth(req, res, next) {{ let u = req.user; const f = () => {{ u = 1 }}; f(); if (!u) return {_DENY}; next(); }}"),
+    "local_defaulted": (
+        f"function requireAuth(req, res, next) {{ const u = req.user || {{}}; if (!u) return {_DENY}; next(); }}"),
+    "callback_created_before_the_check": (
+        f"function requireAuth(req, res, next) {{ const cb = () => next(); if (!req.user) return {_DENY}; cb(); }}"),
+    "function_declared_after_the_check": (
+        f"function requireAuth(req, res, next) {{ go(); if (!req.user) return {_DENY}; function go() {{ next() }} }}"),
+    "loop_appears_to_prove": (
+        f"function requireAuth(req, res, next) {{ for (const x of req.xs) {{ if (!req.user) return {_DENY}; }} next(); }}"),
+    "switch_appears_to_prove": (
+        f"function requireAuth(req, res, next) {{ switch (req.method) {{ case 'POST': if (!req.user) return {_DENY}; break; default: break; }} next(); }}"),
+    "switch_fallthrough": (
+        f"function requireAuth(req, res, next) {{ switch (req.method) {{ case 'POST': if (!req.user) return {_DENY}; case 'GET': next(); }} }}"),
+    "label_break_skips_the_check": (
+        f"function requireAuth(req, res, next) {{\na: {{ if (req.query.x) break a; if (!req.user) return {_DENY}; }}\nnext();\n}}"),
+    "header_present": f"function requireAuth(req, res, next) {{ if (!req.headers.authorization) return {_DENY}; next(); }}",
+    "cookie_present": f"function requireAuth(req, res, next) {{ if (!req.cookies.session) return {_DENY}; next(); }}",
+    "session_object": f"function requireAuth(req, res, next) {{ if (!req.session) return {_DENY}; next(); }}",
+    "is_authenticated_not_called": f"function requireAuth(req, res, next) {{ if (!req.isAuthenticated) return {_DENY}; next(); }}",
+    "lookup_is_not_a_term": (
+        f"async function requireAuth(req, res, next) {{ const u = await User.findById(req.session.sid); if (!u) return {_DENY}; next(); }}"),
+    "secret_literal": f"function requireAuth(req, res, next) {{ if (req.headers['x-api-key'] !== 'letmein') return {_DENY}; next(); }}",
+    "secret_from_config": f"function requireAuth(req, res, next) {{ if (req.headers['x-api-key'] !== config.key) return {_DENY}; next(); }}",
+    "secret_both_request": f"function requireAuth(req, res, next) {{ if (req.headers.a !== req.headers.b) return {_DENY}; next(); }}",
+    "secret_public_header": "function requireAuth(req, res, next) { if (req.headers['x-forwarded-proto'] === 'https') return next(); res.status(401).end(); }",
+    "path_bypass": f"function requireAuth(req, res, next) {{ if (req.path === '/login') return next(); if (!req.user) return {_DENY}; next(); }}",
+    "next_before_check": f"function requireAuth(req, res, next) {{ next(); if (!req.user) {_DENY}; }}",
+    "ternary_backwards": "function requireAuth(req, res, next) { return req.user ? res.sendStatus(401) : next(); }",
+    "or_bypass": f"function requireAuth(req, res, next) {{ if (req.user || req.query.debug) return next(); {_DENY}; }}",
+    "next_route": f"function requireAuth(req, res, next) {{ if (!req.user) return next('route'); next(); }}",
+    "assigned_user": f"function requireAuth(req, res, next) {{ req.user = {{ id: 1 }}; if (!req.user) return {_DENY}; next(); }}",
+    "assigned_through_alias": (
+        f"function requireAuth(req, res, next) {{ const r = req; r.user = {{ id: 1 }}; if (!req.user) return {_DENY}; next(); }}"),
+    "arguments_alias": (
+        f"function requireAuth(req, res, next) {{ if (!req.user) return {_DENY}; arguments[2](); }}"),
+    "bound_next_before_check": (
+        f"function requireAuth(req, res, next) {{ const n = next.bind(null); if (!req.user) return {_DENY}; n(); }}"),
+    "delegation_with_other_request": "function requireAuth(req, res, next) { passport.authenticate('jwt')({}, res, next); }",
+    "delegation_callback_ignores_error": (
+        "function requireAuth(req, res, next) { passport.authenticate('jwt', { session: false })(req, res, () => next()); }"),
+    "delegation_then_next": (
+        "function requireAuth(req, res, next) { passport.authenticate('jwt', { session: false })(req, res, next); next(); }"),
+    "delegation_anonymous": "function requireAuth(req, res, next) { passport.authenticate(['jwt', 'anonymous'])(req, res, next); }",
+    "term_on_other_function_parameter": (
+        f"function requireAuth(req, res, next) {{ const check = (req) => req.user; if (!check({{ user: 1 }})) return {_DENY}; next(); }}"),
+    "class_method_passes": (
+        f"function requireAuth(req, res, next) {{ class X {{ go() {{ next() }} }} if (!req.user) return {_DENY}; }}"),
+}
+_ADV_BODIES = {n: s + "\napp.use(requireAuth); app.get('/a', h);\n" for n, s in _ADV.items()}
+
+
+@pytest.mark.parametrize("name", sorted(_ADV_BODIES))
+def test_adversarial_guards_are_not_protected(js_mode, tmp_path_factory, name):
+    state, reasons = _state_of(js_mode, tmp_path_factory, "adv", _PRE3, "", _ADV_BODIES, name)
+    assert state in _NOT_PROTECTED_SET, f"{name}: {state} {reasons}"
+
+
+def test_there_are_at_least_thirty_adversarial_cases():
+    assert len(_ADV) >= 30
+
+
+_HONO_ADV = {
+    "other_key": ("app.use('*', async (c, next) => { if (!c.get('theme')) return c.json({}, 401); await next() })\n"
+                  "app.get('/a', (c) => c.json({}))\n"),
+    "header_present": ("app.use('*', async (c, next) => { if (!c.req.header('Authorization')) return c.json({}, 401); await next() })\n"
+                       "app.get('/a', (c) => c.json({}))\n"),
+    "verify_not_awaited": ("app.use('*', async (c, next) => { jwtVerify(c.req.header('Authorization'), k); await next() })\n"
+                           "app.get('/a', (c) => c.json({}))\n"),
+    "verify_constant_token": ("app.use('*', async (c, next) => { await jwtVerify('a.b.c', k); await next() })\n"
+                              "app.get('/a', (c) => c.json({}))\n"),
+    "next_then_deny": ("app.use('*', async (c, next) => { await next(); if (!c.get('user')) return c.json({}, 401) })\n"
+                       "app.get('/a', (c) => c.json({}))\n"),
+    "catch_swallows": ("app.use('*', async (c, next) => { try { await jwtVerify(c.req.header('Authorization'), k) } catch (e) { } await next() })\n"
+                       "app.get('/a', (c) => c.json({}))\n"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_HONO_ADV))
+def test_adversarial_hono_guards_are_not_protected(js_mode, tmp_path_factory, name):
+    state, reasons = _state_of(js_mode, tmp_path_factory, "hono_adv", _HONO3, "", _HONO_ADV, name, hono=True)
+    assert state in _NOT_PROTECTED_SET, f"{name}: {state} {reasons}"
+
+
+_GUARD_APP = ("const express = require('express');\nconst app = express();\nconst h = (req, res) => res.json({});\n"
+              "function requireAuth(req, res, next) { if (!req.user) return res.status(401).end(); next(); }\n"
+              "app.use(requireAuth);\napp.get('/a', h);\n")
+_POISON_FILES = {
+    "decode": "app.use((req, res, next) => { req.user = JSON.parse(atob(req.headers.authorization.split('.')[1])); next(); });\n",
+    "header": "app.use((req, res, next) => { req.user = req.headers['x-user']; next(); });\n",
+    "assign": "app.use((req, res, next) => { Object.assign(req, { user: req.body.user }); next(); });\n",
+}
+
+
+@pytest.mark.parametrize("key", sorted(_POISON_FILES))
+def test_state_filled_from_request_data_in_another_file_is_not_proof(tmp_path, js_mode, key):
+    files = {"app.js": _GUARD_APP + "require('./session');\n",
+             "session.js": "const express = require('express');\nconst app = express();\n" + _POISON_FILES[key]}
+    assert _states(tmp_path, files)["/a"] in _NOT_PROTECTED_SET
+
+
+def test_state_filled_in_a_test_file_is_ignored(tmp_path, js_mode):
+    files = {"app.js": _GUARD_APP,
+             "session.test.js": "const express = require('express');\nconst app = express();\n" + _POISON_FILES["decode"]}
+    assert _states(tmp_path, files) == {"/a": "protected"}
+
+
+def test_context_state_filled_from_request_data_is_not_proof(tmp_path, js_mode):
+    app = ("import { Hono } from 'hono'\nconst app = new Hono()\n"
+           "app.use('*', async (c, next) => { if (!c.get('user')) return c.json({}, 401); await next() })\n"
+           "app.get('/a', (c) => c.json({}))\n")
+    other = "export const fill = async (c, next) => { c.set('user', JSON.parse(c.req.header('x-user'))); await next() }\n"
+    assert _states(tmp_path / "poisoned", {"app.ts": app, "fill.ts": other}, hono=True)["/a"] in _NOT_PROTECTED_SET
+    assert _states(tmp_path / "clean", {"app.ts": app, "fill.ts": other.replace("'user'", "'theme'")},
+                   hono=True) == {"/a": "protected"}
+
+
+def test_protective_reason_names_the_proof(tmp_path, js_mode):
+    src = _EXP + _H + ("function requireAuth(req, res, next) {\n  if (!req.user) return res.status(401).end();\n"
+                       "  next();\n}\napp.use(requireAuth);\napp.get('/a', h);\n")
+    auths, _, _ = _run(tmp_path, {"app.js": src})
+    text = " ".join(auths["/a"]["reasons"])
+    assert auths["/a"]["state"] == "protected" and "req.user" in text and "line" in text
+
+
+def test_unknown_reason_names_the_pass_through_and_line(tmp_path, js_mode):
+    src = _EXP + _H + ("function requireAuth(req, res, next) {\n  if (!req.user) res.status(401).end();\n"
+                       "  next();\n}\napp.use(requireAuth);\napp.get('/a', h);\n")
+    auths, _, _ = _run(tmp_path, {"app.js": src})
+    text = " ".join(auths["/a"]["reasons"])
+    assert auths["/a"]["state"] == "unknown"
+    assert "next() at line 6 can be reached without proof of authentication" in text, text
+
+
+def test_names_are_not_evidence(tmp_path, js_mode):
+    src = _EXP + _H + ("function isAuthRoute(req) { return req.path === '/login'; }\n"
+                       "function requireAuth(req, res, next) {\n  if (isAuthRoute(req)) return next();\n"
+                       "  if (!req.user) return res.status(401).end();\n  next();\n}\n"
+                       "app.use(requireAuth);\napp.get('/a', h);\n")
+    assert _states(tmp_path, {"app.js": src}) == {"/a": "unknown"}
+
+
+# -- round 3: shapes whose expected state changed (see the report: test, old -> new, why) ----
+
+_R3_NOW_PROTECTED = {
+    # the pass-through is reached only when the request is proven, whatever else happens afterwards
+    "and": f"req.user && next(); {_D};",
+    "or": f"!req.user || next(); {_D};",
+    "ternary_deny": f"req.user ? next() : {_D};",
+    "verify_then_loop": f"try {{ jwt.verify(req.token, k); for (const x of [1]) next(); }} catch (e) {{ {_D} }}",
+    "verify_then_if_next": f"try {{ jwt.verify(req.token, k); if (req.x) next(); }} catch (e) {{ {_D} }}",
+    "finally_deny_after_verify": f"try {{ jwt.verify(req.token, k); next(); }} finally {{ {_D}; }}",
+}
+_R3_NOW_UNKNOWN = {
+    # header presence is not proof; a deny without `return` still reaches next()
+    "header_present": f"const header = req.headers.authorization; if (!header) {_DR}; next();",
+    "and_deny_falls_through": f"!req.user && {_D}; next();",
+    "or_deny_falls_through": f"req.user || {_D}; next();",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R3_NOW_PROTECTED))
+def test_round3_pass_through_proven_by_the_path_is_protected(tmp_path, js_mode, name):
+    assert _r2_state(tmp_path, _R3_NOW_PROTECTED[name]) == "protected", name
+
+
+@pytest.mark.parametrize("name", sorted(_R3_NOW_UNKNOWN))
+def test_round3_unproven_pass_through_is_unknown(tmp_path, js_mode, name):
+    assert _r2_state(tmp_path, _R3_NOW_UNKNOWN[name]) == "unknown", name

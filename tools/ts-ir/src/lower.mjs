@@ -415,7 +415,11 @@ export function lowerFile(ts, S, entry, rel) {
       }
       case K.Block: return [{ k: "block", line: line(n), body: stmts(n.statements) }];
       case K.LabeledStatement: return st(n.statement);
-      case K.BreakStatement: case K.ContinueStatement: case K.EmptyStatement: case K.DebuggerStatement:
+      case K.BreakStatement: case K.ContinueStatement:
+        // a labelled jump can leave a block early: keep it visible (flow.py proves nothing across it)
+        if (n.label) return [{ k: "expr", line: line(n), e: unk(n) }];
+        return [];
+      case K.EmptyStatement: case K.DebuggerStatement:
       case K.InterfaceDeclaration: case K.TypeAliasDeclaration: case K.ImportDeclaration:
       case K.ImportEqualsDeclaration: case K.ExportDeclaration: case K.NotEmittedStatement:
         return []; // known to carry no runtime code

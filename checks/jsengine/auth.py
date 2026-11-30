@@ -17,12 +17,18 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
+from checks.jsengine import flow
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, table_class
-from checks.jsengine.bindings import origins, resolve_objects, resolve_value
+from checks.jsengine.bindings import origins, resolve_value
+from checks.jsengine.exprs import callee_name as _callee_name
+from checks.jsengine.exprs import literal_bool as _literal_bool
+from checks.jsengine.exprs import nodes as _nodes
+from checks.jsengine.exprs import prop_of as _prop_of
 from checks.jsengine.ir import FunctionIR, iter_calls
-from checks.jsengine.mw_scan import GLOBALS as _GLOBALS
-from checks.jsengine.mw_scan import MAX_DEPTH as _MAX_DEPTH
-from checks.jsengine.mw_scan import Scan, literal_bool as _literal_bool, nodes as _nodes, root as _root
+from checks.jsengine.options import MAX_DEPTH as _MAX_DEPTH
+from checks.jsengine.options import UNREADABLE as _UNREADABLE
+from checks.jsengine.options import option_sets as _option_sets
+from checks.jsengine.options import plain_value as _plain_value
 from checks.jsengine.routes_express import RouterEvent, _text
 from core.models import Route
 from core.paths import join_path_segments
@@ -88,90 +94,11 @@ def _pkg(key: str) -> str:
 _STRICT_OPTION_PKGS = {"express-jwt", "koa-jwt"}
 _WEAK_KEYS = {"credentialsRequired": False, "passthrough": True}
 _PASSPORT_PKGS = {"passport", "koa-passport"}
-_UNREADABLE = "__unreadable__"
 
 
 def _top_fn(model, file: str):
     f = model.ir.get(file)
     return f.function(f.top) if f else None
-
-
-def _walk_parents(node, parent=None, grand=None):
-    """(node, parent, grandparent) for every dict under `node`; lists are transparent."""
-    if isinstance(node, dict):
-        yield node, parent, grand
-        for v in node.values():
-            if isinstance(v, (dict, list)):
-                yield from _walk_parents(v, node, parent)
-    elif isinstance(node, list):
-        for v in node:
-            yield from _walk_parents(v, parent, grand)
-
-
-def _plain_use(model, file, g: FunctionIR, n, parent, grand) -> bool:
-    """Is this reference to a variable only a member read, a spread source, or a direct
-    argument of a library call?"""
-    if not isinstance(parent, dict):
-        return False
-    if parent.get("k") == "member" and parent.get("obj") is n:
-        g_k = grand.get("k") if isinstance(grand, dict) else None
-        if g_k == "call" and grand.get("callee") is parent:
-            return False  # a method call on it may change it
-        if g_k in ("assign", "assignx") and grand.get("target") is parent:
-            return False
-        return not (g_k == "unary" and grand.get("op") in ("++", "--", "delete"))
-    if "k" not in parent and parent.get("spread") and parent.get("value") is n:
-        return True
-    if parent.get("k") == "spread" and isinstance(grand, dict) and grand.get("k") == "arr":
-        return True
-    if parent.get("k") == "call" and any(a is n for a in parent.get("args") or []):
-        found = origins(model, file, parent.get("callee") or {}, g)
-        return bool(found) and all(o.kind in ("npm", "call", "new") and o.key.startswith("npm:")
-                                   for o in found)
-    return False
-
-
-def _plain_value(model, file: str, name: dict) -> bool:
-    """A first-party variable is readable only when every reference to it in its file is a
-    plain use (see `_plain_use`); with its single definition (checked where the value is
-    resolved) that means nothing can have changed it. Anything else is unreadable, which
-    callers treat as weak. Changes made to an exported object from another file are not
-    seen: a documented limit."""
-    sym = name.get("sym")
-    f = model.ir.get(file)
-    if not sym or sym.startswith("npm:") or f is None:
-        return True
-    for g in f.functions:
-        for n, parent, grand in _walk_parents(g.body):
-            if n.get("k") == "name" and n.get("sym") == sym:
-                if not _plain_use(model, file, g, n, parent, grand):
-                    return False
-    return True
-
-
-def _option_sets(model, file, expr, fn, depth=0):
-    """Possible key -> value-expr maps of an options expression, spreads followed and the
-    last definition of a key winning; None for a map that could not be read in full. A
-    variable that is not plainly used yields the marker key `__unreadable__`."""
-    if expr.get("k") == "name" and not _plain_value(model, file, expr):
-        return [{_UNREADABLE: expr}]
-    out = []
-    for _, lit in resolve_objects(model, file, expr, fn):
-        if lit is None or lit.get("k") != "obj":
-            out.append(None)
-            continue
-        cur: list = [{}]
-        for pr in lit.get("props") or []:
-            if pr.get("spread"):
-                subs = _option_sets(model, file, pr.get("value") or {}, fn, depth + 1) \
-                    if depth < _MAX_DEPTH else [None]
-                cur = [None if c is None or sub is None else {**c, **sub} for c in cur for sub in subs]
-            elif pr.get("key") is None:
-                cur = [None for _ in cur]  # computed key: anything may be set
-            else:
-                cur = [None if c is None else {**c, pr["key"]: pr.get("value")} for c in cur]
-        out += cur
-    return out
 
 
 def _strategies(model, file, expr, fn, depth=0) -> list[str] | None:
@@ -257,32 +184,168 @@ def _first_party(model, o, f, rel):
     return h
 
 
-def _unprovable(f: FunctionIR) -> str | None:
-    """Why the own-body denies of `f` cannot be proven: it reads `arguments`, or a rest or
-    destructured parameter sits where `next` would be."""
-    body = list(_nodes(f.body))
-    if any(n.get("k") == "name" and n.get("id") == "arguments" for n in body):
-        return "it reads `arguments`"
-    if len(f.params) > 2 and f.params[2].name is None:
-        return "its third parameter is destructured"
-    for p in f.params[1:3]:
-        if p.name and any(
-                (n.get("k") == "member" and n.get("computed") is not None
-                 and (n.get("obj") or {}).get("id") == p.name)
-                or (n.get("k") == "spread" and (n.get("e") or {}).get("id") == p.name) for n in body):
-            return f"the parameter {p.name} is indexed or spread (a rest parameter?)"
+_DENY_STATUS = {401, 403}
+_DENY_NAMES = {"UNAUTHORIZED", "FORBIDDEN"}
+_THROW_NAME = re.compile(r"(?i)unauthori[sz]ed|forbidden|httpexception|auth")
+_THROW_MSG = re.compile(r"(?i)unauthori[sz]ed|forbidden")
+_LOGIN = re.compile(r"(?i)login|signin")
+_STATUS_CALLS = {"status", "sendStatus", "writeHead"}
+_BODY_CALLS = {"json", "text", "body", "html", "newResponse"}
+_GLOBALS = {"console", "JSON", "Math", "Object", "Array", "String", "Number", "Promise", "Date",
+            "Buffer", "process", "Boolean", "Error", "Symbol", "Reflect"}
+
+
+def _root(e) -> str | None:
+    """The leftmost identifier of a member, call, await or unary chain."""
+    while isinstance(e, dict):
+        k = e.get("k")
+        if k == "member":
+            e = e.get("obj")
+        elif k == "call":
+            e = e.get("callee")
+        elif k in ("await", "unary"):
+            e = e.get("e")
+        elif k == "name":
+            return e.get("id")
+        else:
+            return None
     return None
 
 
-def _next_only_in(model, rel: str, scan: Scan, f: FunctionIR, c: dict) -> bool:
-    """Is every reference to `next` in `f` an argument of call `c`, inside a function literal
-    passed directly to it, or the deny form `next(<error>)`?"""
-    allowed = {id(a) for a in c.get("args") or [] if a.get("k") == "name" and a.get("id") in scan.passes}
-    for a in c.get("args") or []:
-        g = model.ir[rel].function(a.get("ref")) if a.get("k") == "func" else None
-        if g is not None:
-            allowed |= {id(n) for n, _ in scan.all_refs(g)}
-    return all(id(n) in allowed or id(n) in scan.deny_ids for n, _ in scan.all_refs(f))
+def _is_deny_status(e) -> bool:
+    if not isinstance(e, dict):
+        return False
+    k = e.get("k")
+    if k == "num":
+        return e.get("v") in _DENY_STATUS
+    if k == "member":
+        return str(e.get("prop", "")).upper() in _DENY_NAMES
+    if k == "name":
+        return str(e.get("id", "")).upper() in _DENY_NAMES
+    return False
+
+
+def _strings(e):
+    for n in _nodes(e):
+        if n.get("k") == "str":
+            yield n.get("v", "")
+        elif n.get("k") == "tpl":
+            yield from (p for p in n.get("parts") or [] if isinstance(p, str))
+
+
+def _deny_hit(n: dict) -> str | None:
+    """A description when node `n` is a way to deny the request, else None."""
+    k = n.get("k")
+    args = n.get("args") or []
+    if k == "call":
+        callee = n.get("callee") or {}
+        prop = callee.get("prop") if callee.get("k") == "member" else None
+        if prop in _STATUS_CALLS and args and _is_deny_status(args[0]):
+            return f"{prop}(401/403)"
+        if prop in _BODY_CALLS and len(args) >= 2 and _is_deny_status(args[1]):
+            return f"{prop}(..., 401/403)"
+        if prop == "redirect" and any(_LOGIN.search(s) for a in args for s in _strings(a)):
+            return "redirect to a login page"
+    elif k == "new":
+        if _callee_name(n) == "Response":
+            for a in args:
+                for pr in (a.get("props") or []) if a.get("k") == "obj" else []:
+                    if pr.get("key") == "status" and _is_deny_status(pr.get("value")):
+                        return "Response with status 401/403"
+    elif k == "throw":
+        e = n.get("e") or {}
+        if e.get("k") in ("new", "call"):
+            eargs = e.get("args") or []
+            if (_THROW_NAME.search(_callee_name(e)) or any(_is_deny_status(a) for a in eargs)
+                    or any(_THROW_MSG.search(s) for a in eargs for s in _strings(a))):
+                return f"throw {_callee_name(e)}"
+    elif k == "assign":
+        t = n.get("target") or {}
+        if t.get("k") == "member" and _prop_of(t) == "statusCode" and _is_deny_status(n.get("value")):
+            return "statusCode = 401/403"
+    return None
+
+
+def _error_next(n, nexts, catch_params) -> bool:
+    """`next(<error construction | catch parameter>)`: a deny form of an auth-named function."""
+    c = n.get("callee") or {}
+    args = n.get("args") or []
+    if n.get("k") != "call" or c.get("k") != "name" or c.get("id") not in nexts or len(args) != 1:
+        return False
+    a = args[0]
+    name = _callee_name(a) if a.get("k") == "call" else ""
+    return (a.get("k") == "new" or name.endswith("Error") or name in ("createError", "createHttpError")
+            or (a.get("k") == "call" and _root(a.get("callee")) == "httpErrors")
+            or (a.get("k") == "name" and a.get("id") in catch_params))
+
+
+def _first_deny(model, rel, f: FunctionIR, nexts, hinted: bool):
+    """(line, description) of the first deny form anywhere in the function, nested functions included."""
+    found = list(flow.tree(model.ir[rel], f))
+    catch = {n["param"] for n in found if n.get("k") == "try" and n.get("param")}
+    hits = []
+    for n in found:
+        d = _deny_hit(n) or ("next(error)" if hinted and _error_next(n, nexts, catch) else None)
+        if d:
+            hits.append((n.get("line", 0), d))
+    return min(hits) if hits else None
+
+
+def _next_names(f: FunctionIR) -> set[str]:
+    """The parameters that are `next`: the one called next, the third of three, and the second of
+    two when it is called with no arguments (Hono and Koa)."""
+    nexts = {p.name for p in f.params if p.name == "next"}
+    if len(f.params) == 3 and f.params[2].name:
+        nexts.add(f.params[2].name)
+    if len(f.params) == 2 and f.params[1].name and any(
+            n.get("k") == "call" and (n.get("callee") or {}).get("k") == "name"
+            and n["callee"].get("id") == f.params[1].name and not n.get("args") for n in _nodes(f.body)):
+        nexts.add(f.params[1].name)
+    return nexts
+
+
+def _analyze_fn(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
+    memo = _memo(model, "jsauth_fn")
+    key = (rel, f.id)
+    if key in memo:
+        return memo[key]
+    memo[key] = _Cls("unknown", "recursive middleware", files=[rel])  # cycle guard
+    memo[key] = res = _analyze_fn_body(model, rel, f, depth)
+    return res
+
+
+def _first_party(model, o, f, rel):
+    t = model.ir.get(o.file)
+    h = t.function(o.key) if t else None
+    if h is None or (h.id == f.id and o.file == rel):
+        return None
+    return h
+
+
+def _delegate_hook(model, rel, f, depth, style):
+    """For flow.py: the argument positions of a call that receive `next` of a protective
+    middleware invoked with the request (`passport.authenticate('jwt')(req, res, next)`, a table
+    factory's result, or a first-party function that is itself protective)."""
+
+    def hook(call, g):
+        found = origins(model, rel, call.get("callee") or {}, g)
+        positions = None
+        for o in found:
+            if o.kind == "call" and o.key.startswith("npm:") and table_class(o.key) == "protective":
+                if _weak_auth(model, o) is not None:
+                    return ()
+                here = (1,) if style == "context" else (2,)
+            elif o.kind == "func" and depth < _MAX_DEPTH:
+                h = _first_party(model, o, f, rel)
+                if h is None or _analyze_fn(model, o.file, h, depth + 1).cls != "protective":
+                    return ()
+                here = tuple(i for i, p in enumerate(h.params) if p.name in _next_names(h))
+            else:
+                return ()
+            positions = here if positions is None else tuple(i for i in positions if i in here)
+        return positions or ()
+
+    return hook
 
 
 def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
@@ -291,72 +354,53 @@ def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
     base = rel.rsplit("/", 1)[-1]
     hinted = bool((f.name and AUTH_NAME_HINT.search(f.name)) or AUTH_NAME_HINT.search(base))
     names = [p.name for p in f.params if p.name]
-    nexts = {p.name for p in f.params if p.name == "next"}
-    if len(f.params) == 3 and f.params[2].name:
-        nexts.add(f.params[2].name)
-    if len(f.params) == 2 and f.params[1].name and any(
-            n.get("k") == "call" and (n.get("callee") or {}).get("k") == "name"
-            and n["callee"].get("id") == f.params[1].name and not n.get("args") for n in _nodes(f.body)):
-        nexts.add(f.params[1].name)  # (c, next) of Hono and (ctx, next) of Koa under another name
+    nexts = _next_names(f)
     if len(f.params) == 4:
         return _Cls("not_auth", f"{where} is an error-handling middleware (4 parameters); "
                                 f"it only runs after an error, so it cannot protect a route",
                     files=[rel])
     reqs = set(names) - nexts
-    files = [rel]
+    style = "context" if len(f.params) == 2 else "express"
+    env = flow.Env(style=style, req=frozenset(names[:1]),
+                   res=frozenset(names[1:2]) if style == "express" else frozenset(),
+                   delegate=_delegate_hook(model, rel, f, depth, style))
+    res = flow.run(model, rel, f, sinks=frozenset(nexts), env=env)
+    files = list(res.files)
 
-    scan = Scan(nexts, (model, rel, f), deny_next=hinted)
-    scan.block(f.body)
-    hits = list(scan.hits)
+    if res.sinks and not res.unproven:
+        why = ", ".join(dict.fromkeys(res.proofs))
+        return _Cls("protective", f"{where}: every next() call requires {why} (line {min(res.sink_lines)})",
+                    files=files)
 
-    # Delegation: a table auth factory invoked with the request, or a protective first-party
-    # function, counts only as an unconditional body-level statement while every other use
-    # of `next` is an argument of it. Any other use of such a call makes the class unknown.
-    uncond = {id(c) for c, ok, _ in scan.body_calls if ok}
-    event = {id(c): i for c, _, i in scan.body_calls}
-    delegated = weak = unproven = None
-    deleg_events: list[int] = []
     nested = [model.ir[rel].function(n.get("ref")) for n in _nodes(f.body) if n.get("k") == "func"]
-    for g in [f] + [x for x in nested if x is not None]:
+    scopes = [f] + [x for x in nested if x is not None]
+    weak = None
+    for g in scopes:
         for c in iter_calls(g):
             if c["k"] != "call" or not any(_root(a) in reqs for a in c.get("args") or []):
                 continue
-            if g is f and id(c) not in scan.seen_calls:
-                continue  # dead code
             callee = c.get("callee") or {}
             for o in origins(model, rel, callee, g):
-                target = None
                 if o.kind == "call" and o.key.startswith("npm:") and table_class(o.key) == "protective":
                     w = _weak_auth(model, o)
-                    if w is not None:
-                        weak = weak or f"calls {_text(callee)}: {w}"
-                        for a in (o.site or {}).get("args") or []:  # a callback of the auth call may deny
-                            cbf = model.ir[rel].function(a.get("ref")) if a.get("k") == "func" else None
-                            if cbf is not None:
-                                cb = Scan()
-                                cb.block(cbf.body)
-                                hits += cb.hits + cb.weak_hits
-                        continue
-                    target = f"delegates to {_text(callee)} ({o.key})"
-                elif o.kind == "func" and depth < _MAX_DEPTH and g is f:
-                    h = _first_party(model, o, f, rel)
-                    if h is None:
-                        continue
-                    sub = _analyze_fn(model, o.file, h, depth + 1)
-                    files += sub.files
-                    if sub.cls == "protective":
-                        target = f"delegates to {_text(callee)}: {sub.reason}"
-                if target is None:
-                    continue
-                if g is f and id(c) in uncond and _next_only_in(model, rel, scan, f, c):
-                    delegated = delegated or target
-                    deleg_events.append(event[id(c)])
-                else:
-                    unproven = unproven or (f"{_text(callee)} is not an unconditional statement, or `next` "
-                                            f"is used elsewhere in the function")
+                    weak = weak or (f"calls {_text(callee)}: {w}" if w else None)
+
+    cannot = [why for _, why in res.unproven if "cannot be tracked" in why]
+    if cannot:
+        return _Cls("unknown", f"{where} cannot be analysed: {cannot[0]}", files=files)
+    deny = _first_deny(model, rel, f, nexts, hinted)
+    if deny or weak or (res.delegations and res.unproven):
+        if res.unproven:
+            reason = res.unproven[0][1]
+        elif weak:
+            reason = weak
+        else:
+            reason = (f"denies with {deny[1]} (line {deny[0]}) but never passes the request on, so it "
+                      f"proves nothing about the routes behind it")
+        return _Cls("unknown", f"{where}: {reason}", files=files)
 
     unknown_call = None
-    for g in [f] + [x for x in nested if x is not None]:
+    for g in scopes:
         for c in iter_calls(g):
             if c["k"] != "call" or unknown_call:
                 continue
@@ -382,35 +426,6 @@ def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
                 elif o.kind in ("unknown", "method", "param"):
                     unknown_call = f"calls {_text(callee)} with the request ({o.kind}: {o.key})"
     files = list(dict.fromkeys(files))
-
-    why = _unprovable(f)
-    if why:
-        return _Cls("unknown", f"{where} cannot be analysed: {why}", files=files)
-    events = scan.denies + deleg_events
-    if scan.leaks and events and min(i for i, _ in scan.leaks) < max(events):
-        line = min(scan.leaks)[1]
-        return _Cls("unknown", f"{where} lets some requests through without the check (line {line})",
-                    files=files)
-    if delegated and not weak:
-        return _Cls("protective", f"{where} {delegated}", files=files)
-    if (hits or scan.weak_hits) and not hinted:
-        line, what = min(hits or scan.weak_hits)
-        return _Cls("unknown", f"{where} denies with {what} (line {line}) but is not named like "
-                               f"auth; verify it enforces authentication", files=files)
-    if hits:
-        line, what = min(hits)
-        return _Cls("protective", f"{where} denies requests ({what}, line {line})", files=files)
-    if scan.weak_hits:
-        line, what = min(scan.weak_hits)
-        return _Cls("unknown", f"{where} denies only for some requests ({what}, line {line})", files=files)
-    if scan.muted_hits:
-        line, what = min(scan.muted_hits)
-        return _Cls("unknown", f"{where} only denies after or alongside passing the request on "
-                               f"({what}, line {line})", files=files)
-    if unproven:
-        return _Cls("unknown", f"{where}: {unproven}", files=files)
-    if weak:
-        return _Cls("unknown", f"{where} {weak}", files=files)
     if unknown_call:
         return _Cls("unknown", f"{where} has no deny path and {unknown_call}", files=files)
     if hinted:
