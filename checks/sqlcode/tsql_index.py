@@ -140,6 +140,9 @@ class TsqlIndex:
         self._last_conv: tuple[tuple[str, ...], int, int] | None = None
         self._wrap_over = False
         self._wrap_unknown = False
+        self._alt: set[int] = set()
+        self._stmt_starts: list[int] = []
+        self._stmt_heads: list[str] = []
         self._match: dict[int, int] = {}
         self._commas: dict[int, list[int]] = {}
         self._as: dict[int, int] = {}
@@ -168,6 +171,8 @@ class TsqlIndex:
             while ptr < n and starts[ptr] < b:
                 ptr += 1
             if ptr > ta:
+                self._stmt_starts.append(a)
+                self._stmt_heads.append(self.toks[ta][1] if self.toks[ta][0] == "word" else "")
                 self._paren_tables(ta, ptr)
                 self._statement(ta, ptr, b)
         self._finalize()
@@ -714,10 +719,12 @@ class TsqlIndex:
                 return "cast_s"
         return "other"
 
-    def _wrapper_values(self, a: int, b: int) -> list[tuple[int, int]] | None:
-        """Token ranges of the values inside tokens [a, b) when they are exactly one CAST,
-        TRY_CAST, CONVERT, TRY_CONVERT, ISNULL or COALESCE call (with only a COLLATE after
-        it); None otherwise."""
+    def _wrapper_info(self, a: int, b: int) -> tuple[str, list[tuple[int, int]]] | None:
+        """(kind, value ranges) when tokens [a, b) are exactly one CAST, TRY_CAST, CONVERT,
+        TRY_CONVERT, ISNULL or COALESCE call (with only a COLLATE after it): kind "conv"
+        (the target is a character type; the value is the one range, style and length are
+        never values), "nonchar" (any other target: no values) or "alt" (ISNULL /
+        COALESCE: every value is an alternative); None otherwise."""
         toks = self.toks
         if b - a >= 3 and toks[b - 2][0] == "word" and toks[b - 2][1] == "COLLATE":
             b -= 2
@@ -728,12 +735,20 @@ class TsqlIndex:
         w = toks[a][1]
         if w in ("CAST", "TRY_CAST"):
             ai = self._as.get(o)
-            return [(o + 1, ai)] if ai is not None and ai > o + 1 else None
+            if ai is None or ai <= o + 1 or ai + 1 >= b - 1:
+                return None
+            if toks[ai + 1][1].strip('[]"') not in _STRING_TYPES:
+                return ("nonchar", [])
+            return ("conv", [(o + 1, ai)])
         if w in ("CONVERT", "TRY_CONVERT"):
             cs = self._commas.get(o)
-            return [(cs[0] + 1, cs[1] if len(cs) > 1 else b - 1)] if cs else None
+            if not cs:
+                return None
+            if toks[o + 1][1].strip('[]"') not in _STRING_TYPES:
+                return ("nonchar", [])
+            return ("conv", [(cs[0] + 1, cs[1] if len(cs) > 1 else b - 1)])
         if w in _UNWRAP_ARGS:
-            return self._arg_ranges(o)
+            return ("alt", self._arg_ranges(o))
         return None
 
     def _string_or_numeric(self, ops: list[tuple[int, int]], self_var: str | None) -> str:
@@ -757,45 +772,75 @@ class TsqlIndex:
                 numeric = False
         return "numeric" if numeric else "unknown"
 
-    def _unpack(self, a: int, b: int, self_var: str | None) -> list[tuple[int, int]] | None:
-        """For an operand that is exactly one conversion / ISNULL / COALESCE call: the
-        operands of the string concatenations among its values (looking through nested
-        wrappers, at most _MAX_WRAP_DEPTH deep, with a work list and no recursion); None
-        when no value is one. Arithmetic over unknown types sets _wrap_unknown; going past
-        the depth limit sets _wrap_over."""
-        work = [(a, b, 0)]
-        leaves: list[tuple[int, int]] = []
-        while work:
-            x, y, d = work.pop()
-            vals = self._wrapper_values(x, y)
-            if vals is None:
-                continue
-            if d >= _MAX_WRAP_DEPTH:
-                self._wrap_over = True
-                continue
-            for p, q in vals:
-                p, q = self._strip_parens(p, q)
-                if q <= p:
+    def _unpack(self, a: int, b: int, self_var: str | None) -> list[tuple[int, int, bool]] | None:
+        """For an operand that is exactly one wrapper call: its leaf operands, as
+        (start, end, alternative) token ranges, when some value inside it (at any nesting
+        depth up to _MAX_WRAP_DEPTH) is a string concatenation; None otherwise. The
+        operands of such a concatenation replace it; the other values of an ISNULL /
+        COALESCE are kept as alternatives (alternative=True). Two passes over a node
+        list (expand, then collect from the children up): no recursion. Arithmetic over
+        types that cannot be told apart from a concatenation sets _wrap_unknown; going
+        past the depth limit sets _wrap_over (the wrapper then stays one unsafe operand)."""
+        if self._wrapper_info(a, b) is None:
+            return None
+        # node: [x, y, depth, kind ("concat" | "wrap" | "plain"), children, leaves, found, altkind]
+        nodes: list[list] = [[a, b, 0, None, [], None, False, False]]
+        i = 0
+        while i < len(nodes):
+            node = nodes[i]
+            i += 1
+            x, y, d = node[0], node[1], node[2]
+            x, y = self._strip_parens(x, y)
+            node[0], node[1] = x, y
+            ops = self._split(x, y) if y > x else []
+            if len(ops) >= 2:
+                kind = self._string_or_numeric(ops, self_var)
+                if kind == "string":
+                    node[3], node[5], node[6] = "concat", [(p, q, False) for p, q in ops], True
                     continue
-                ops = self._split(p, q)
-                if len(ops) >= 2:
-                    kind = self._string_or_numeric(ops, self_var)
-                    if kind == "string":
-                        leaves.extend(ops)
-                    elif kind == "unknown":
-                        self._wrap_unknown = True
+                if kind == "unknown":
+                    self._wrap_unknown = True
+            else:
+                info = self._wrapper_info(x, y) if y > x else None
+                if info is not None and info[0] != "nonchar":
+                    if d >= _MAX_WRAP_DEPTH:
+                        self._wrap_over = True
+                    else:
+                        node[3], node[7] = "wrap", info[0] == "alt"
+                        for p, q in info[1]:
+                            nodes.append([p, q, d + 1, None, [], None, False, False])
+                            node[4].append(len(nodes) - 1)
+                        continue
+            node[3], node[5] = "plain", [(x, y, False)]
+        for k in range(len(nodes) - 1, -1, -1):
+            node = nodes[k]
+            if node[3] != "wrap":
+                continue
+            kids = [nodes[c] for c in node[4]]
+            if not any(c[6] for c in kids):
+                node[5] = [(node[0], node[1], False)]
+                continue
+            node[6] = True
+            out: list[tuple[int, int, bool]] = []
+            for c in kids:
+                if c[6]:
+                    out.extend(c[5])
                 else:
-                    work.append((p, q, d + 1))
-        return leaves or None
+                    out.extend((p, q, True) for p, q, _alt in c[5])      # an alternative value
+            node[5] = out
+        root = nodes[0]
+        return root[5] if root[6] else None
 
     def _flatten(self, a: int, b: int, self_var: str | None, out: list, depth: int) -> None:
         tag = self._classify(a, b, self_var)
         if tag in ("other", "cast_s"):
             leaves = self._unpack(a, b, self_var)
             if leaves:
-                for x, y in leaves:
+                for x, y, alt in leaves:
                     t = self._classify(x, y, self_var)
                     out.append((t if t != "concat" else "other", x, y))
+                    if alt:
+                        self._alt.add(x)
                 return
         if tag == "concat" and depth < _MAX_CONCAT_DEPTH:
             out.append(("concat", a, b))
@@ -834,6 +879,7 @@ class TsqlIndex:
         hi_ti = cap_ti if cap_ti >= 0 else end_ti
         inconclusive = not ok or cap_ti >= 0
         self._wrap_over = self._wrap_unknown = False
+        self._alt = set()
         flat: list[tuple[str, int, int]] = []
         subquery_plus = False
         if hi_ti > ti:
@@ -905,7 +951,7 @@ class TsqlIndex:
             inconclusive = True                 # nested too deep to look into: unsafe
         if not tainted and n_ops == 1 and ops[0][0] in ("other", "cast_s"):
             a, b = ops[0][1], ops[0][2]
-            if self._wrapper_values(a, b) is not None:
+            if self._wrapper_info(a, b) is not None:
                 # a conversion / ISNULL / COALESCE: only arithmetic over types we cannot
                 # tell apart from a concatenation is unresolved
                 if self._wrap_unknown:
@@ -920,8 +966,14 @@ class TsqlIndex:
         shape = "string" if any_str else ("numeric" if all_num and n_ops else "ambiguous")
         end_i = cap_ti if (cap_ti >= 0 and stop_at_cap) else end_ti
         end_off = toks[end_i - 1][3] if end_i > ti else start_off
+        base_inconclusive = inconclusive
+        # the only unsafe operands are ISNULL / COALESCE alternatives: not conclusive
+        if tainted and self._alt and not inconclusive:
+            bad = [o for o, sf in zip(ops, safe) if not sf]
+            if bad and all(o[1] in self._alt for o in bad):
+                inconclusive = True
         numeric_only = False
-        if tainted and not inconclusive and all_conv and conv_vars:
+        if tainted and not base_inconclusive and all_conv and conv_vars:
             if lo is None:
                 lo, hi = self._unit(start_off)
             names = tuple(sorted(set(conv_vars)))
@@ -971,6 +1023,11 @@ class TsqlIndex:
         if tag in ("lit_s", "lit_n", "null"):
             return "literal"
         return "quote" if tag == "quote" else "other"
+
+    def statement_head(self, pos: int) -> str:
+        """The first word (upper case) of the statement holding `pos`, or "" ."""
+        i = bisect.bisect_right(self._stmt_starts, pos) - 1
+        return self._stmt_heads[i] if i >= 0 else ""
 
     def executed_args(self, call: Call) -> list[Arg]:
         """The arguments of a runner call that hold SQL text (see RUNNERS); empty for any

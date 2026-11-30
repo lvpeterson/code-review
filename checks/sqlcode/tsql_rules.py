@@ -20,6 +20,8 @@ from checks.sqlcode.tsql_dialect import TSQL
 from checks.sqlcode.tsql_index import RUNNERS, Chain, index, parse_chain
 
 UNRESOLVED_NOTE = "The concatenation could not be fully resolved; confirm what reaches this string."
+JOB_STEP_NOTE = "This job step is passed by position; confirm which argument is @command."
+_JOB_STEPS = frozenset(("sp_add_jobstep", "sp_update_jobstep"))
 NUMERIC_NOTE = ("Only numeric or uniqueidentifier conversions are concatenated, which cannot carry a quote; "
                 "confirm the declared types.")
 
@@ -119,24 +121,33 @@ def _post_exec_chain_tainted(match: re.Match, line_idx: int, view: FileView, fac
 
 
 def _executed_ranges(match: re.Match, line_idx: int, view: FileView):
-    """[(start, end)] of the SQL text this trigger runs: the EXEC( ) argument, or the
-    statement arguments of the runner call; None when the index has no such statement."""
+    """[(start, end, positional job step)] of the SQL text this trigger runs: the EXEC( )
+    argument, or the statement arguments of the runner call; None when the index has no
+    such statement."""
     idx = index(view)
     pos = _pos(match, line_idx, view)
     if match.group().upper().startswith("EXEC"):
         span = idx.exec_parens(pos)
-        return [span] if span else None
+        return [(span[0], span[1], False)] if span else None
     call = idx.call_at(pos)
     if call is None or call.name not in RUNNERS:
         return None
-    return [(a.start, a.end) for a in idx.executed_args(call)]
+    job = call.name in _JOB_STEPS
+    return [(a.start, a.end, job and a.name is None) for a in idx.executed_args(call)]
+
+
+def _keep(view: FileView, positional: bool) -> bool:
+    """A finding from a job-step argument passed by position is always REVIEW."""
+    if positional:
+        view.review_note = JOB_STEP_NOTE
+    return True
 
 
 def _post_spexec_chain_tainted(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     """TSQL-INJ-002: the statement argument of a runner is a tainted chain."""
-    for start, end in _executed_ranges(match, line_idx, view) or ():
+    for start, end, positional in _executed_ranges(match, line_idx, view) or ():
         if _report(view, parse_chain(view, start, end)):
-            return True
+            return _keep(view, positional)
     return False
 
 
@@ -145,23 +156,25 @@ def _post_executed_var_tainted(match: re.Match, line_idx: int, view: FileView, f
     COALESCE / COLLATE) has a tainted assignment in the unit."""
     idx = index(view)
     lo = hi = None
-    for start, end in _executed_ranges(match, line_idx, view) or ():
+    for start, end, positional in _executed_ranges(match, line_idx, view) or ():
         for var in idx.executed_vars(start, end):
             if lo is None:
                 lo, hi = unit_span(view, line_idx)   # the whole file (marked) when the unit is a guess
             assignment = idx.tainted_assignment(var, lo, hi)
             if assignment is not None and _report(view, assignment.chain):
-                return True
+                return _keep(view, positional)
     return False
 
 
 _LITERAL_TAGS = frozenset(("lit_s", "lit_n", "null", "concat"))
+_GRANT_WORDS = frozenset(("GRANT", "DENY", "REVOKE"))
 
 
 def _post_runs_variable(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     """TSQL-INJ-004: EXEC @v (not EXEC @rc = proc), or the text run by EXEC( ) or a runner
     is one operand that is not a literal (a variable, a function call, a CASE, a subquery,
-    or anything that cannot be parsed)."""
+    or anything that cannot be parsed). A runner name with no call in the index (for
+    example after a CASE with no END) is kept, unless it is in a GRANT, DENY or REVOKE."""
     idx = index(view)
     pos = _pos(match, line_idx, view)
     ranges = _executed_ranges(match, line_idx, view)
@@ -169,12 +182,13 @@ def _post_runs_variable(match: re.Match, line_idx: int, view: FileView, facts: P
         call = idx.call_at(pos)
         if call is not None:
             return call.name.startswith("@")
-        # an EXEC( or EXEC @ the index did not take as a statement: keep it (this rule is REVIEW)
-        return match.group().upper().startswith("EXEC")
-    for start, end in ranges:
+        if match.group().upper().startswith("EXEC"):
+            return True            # an EXEC( or EXEC @ the index did not take as a statement
+        return idx.statement_head(pos) not in _GRANT_WORDS
+    for start, end, positional in ranges:
         tag = idx.sole_operand(start, end)
         if tag is not None and tag not in _LITERAL_TAGS:
-            return True
+            return _keep(view, positional)
     return False
 
 

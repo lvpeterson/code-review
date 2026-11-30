@@ -648,9 +648,9 @@ def test_assignment_matching_does_not_let_a_numeric_chain_hide_a_later_match():
 @pytest.mark.parametrize("expr,ops,tainted", [
     ("CAST(N'a' + @p AS NVARCHAR(MAX))", ("N'a'", "@p"), True),
     ("CONVERT(NVARCHAR(MAX), N'a' + @p)", ("N'a'", "@p"), True),
-    ("ISNULL(N'a' + @p, N'')", ("N'a'", "@p"), True),
+    ("ISNULL(N'a' + @p, N'')", ("N'a'", "@p", "N''"), True),
     ("COALESCE(N'a' + @p, N'b' + @q)", ("N'a'", "@p", "N'b'", "@q"), True),
-    ("ISNULL(CONVERT(NVARCHAR(MAX), N'a' + @p), N'')", ("N'a'", "@p"), True),
+    ("ISNULL(CONVERT(NVARCHAR(MAX), N'a' + @p), N'')", ("N'a'", "@p", "N''"), True),
     ("CAST(N'a' + @p AS NVARCHAR(MAX)) COLLATE Latin1_General_CI_AS", ("N'a'", "@p"), True),
     ("CAST(N'a' + QUOTENAME(@p) AS NVARCHAR(MAX))", ("N'a'", "QUOTENAME(@p)"), False),
     ("CAST(@i + 1 AS NVARCHAR(10))", ("CAST(@i + 1 AS NVARCHAR(10))",), False),
@@ -666,7 +666,7 @@ def test_wrapped_string_concatenations_are_unpacked(expr, ops, tainted):
 
 def test_wrapped_concatenation_among_other_operands_and_arithmetic_stays_arithmetic():
     v, ix = build("DECLARE @i INT;\nSET @z = N'x' + ISNULL(N'a' + @p, N'') + N'y';\n")
-    assert ix.assignments[0].chain.operands == ("N'x'", "N'a'", "@p", "N'y'")
+    assert ix.assignments[0].chain.operands == ("N'x'", "N'a'", "@p", "N''", "N'y'")
     v, ix = build("DECLARE @i INT;\nSET @z = N'x' + CAST(@i + 1 AS NVARCHAR(10));\n")
     c = ix.assignments[0].chain
     assert c.operands[1] == "CAST(@i + 1 AS NVARCHAR(10))" and c.conclusive and c.tainted
@@ -678,7 +678,7 @@ def test_wrapped_concatenation_among_other_operands_and_arithmetic_stays_arithme
 def test_unpacked_concatenation_keeps_the_numeric_only_rules():
     v, ix = build("DECLARE @i INT;\nSET @z = ISNULL(N'a' + CAST(@i AS NVARCHAR(10)), N'');\n")
     c = ix.assignments[0].chain
-    assert c.operands == ("N'a'", "CAST(@i AS NVARCHAR(10))") and c.numeric_only
+    assert c.operands == ("N'a'", "CAST(@i AS NVARCHAR(10))", "N''") and c.numeric_only
     v, ix = build("DECLARE @i INT;\nSET @z = ISNULL(N'a' + CAST(@i AS NVARCHAR(10)) + @p, N'');\n")
     assert not ix.assignments[0].chain.numeric_only
 
@@ -709,3 +709,12 @@ def test_growth_wrapped_concatenations_nested_and_repeated():
     assert_growth(lambda n: "SET @z = CAST(" * 1 + "ISNULL(" * n + "N'a' + @p" + ", N'')" * n + " AS NVARCHAR(9));\n",
                   _build_only, **BIG_SIZES)
     assert_growth(lambda n: "SET @z = ISNULL(N'a' + @p, N'');\n" * n, _build_only, **BIG_SIZES)
+
+
+def test_growth_alternatives_in_isnull_and_coalesce():
+    assert_growth(lambda n: "SET @z = COALESCE(N'a' + @p" + ", @b" * n + ");\n", _build_only, **BIG_SIZES)
+    assert_growth(lambda n: "SET @z = ISNULL(" * 1 + "ISNULL(" * 7 + "N'a' + @p, @b)" + ", @b)" * 6 + ", @b);\n" * 1 + "SET @y = 1;\n" * n,
+                  _build_only, **BIG_SIZES)
+    assert_growth(lambda n: "SET @z = ISNULL(N'a' + @p, @b);\n" * n, _build_only, **BIG_SIZES)
+    assert_growth(lambda n: "SET @z = N'x'" + " + ISNULL(N'a' + @p, @b)" * n + ";\n", _build_only,
+                  small=2000, big=8000, slack=0.1)

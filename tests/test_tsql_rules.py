@@ -65,6 +65,10 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INJ-004", proc("  EXEC(@p);\n"), True),
     ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT ' + @p;\n  EXEC((((((((((CAST(@sql AS NVARCHAR(MAX))))))))))));\n"), True),
     ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX) = N'SELECT ' + @p;\n  EXEC((((@sql);\n"), True),   # truncated: never closed
+    ("TSQL-INJ-001", proc("  EXEC(COALESCE(N'a' + QUOTENAME(@p), @p));\n"), True),
+    ("TSQL-INJ-001", proc("  EXEC(ISNULL(N'a' + QUOTENAME(@p), N''));\n"), False),
+    ("TSQL-INJ-003", proc("  DECLARE @s NVARCHAR(MAX) = ISNULL(N'SELECT ' + QUOTENAME(@p), @p);\n  EXEC(@s);\n"), True),
+    ("TSQL-INJ-004", proc("  SELECT CASE WHEN 1 = 1 THEN 'x'\n  EXEC sp_executesql N'SELECT ' + @p\n"), True),
     ("TSQL-INJ-001", proc("  EXEC((((N'x'\n  EXEC('b' + @p)\n"), True),
     ("TSQL-INJ-001", proc("  EXEC(CAST('SELECT ' + @p AS NVARCHAR(MAX)));\n"), True),
     ("TSQL-INJ-001", proc("  DECLARE @i INT = 1;\n  EXEC(CAST(@i + 1 AS NVARCHAR(10)));\n"), False),
@@ -695,7 +699,8 @@ def test_wrapped_concatenations_and_job_steps_are_reported_and_confirmed(tmp_pat
             assert got or not _flows(expr), (form, expr)
             checked += 1
             # a complete, string-shaped chain with an unsafe operand is CONFIRM
-            if _flows(expr) and nops >= 2 and has_str:
+            positional = "jobstep N'" in form or "jobstep NULL" in form      # always REVIEW
+            if _flows(expr) and nops >= 2 and has_str and not positional:
                 assert any(h.rule.id in ("TSQL-INJ-001", "TSQL-INJ-002") and h.confidence == "CONFIRM"
                            for h in hs), (form, expr, [(h.rule.id, h.confidence) for h in hs])
                 confirmed += 1
@@ -733,3 +738,281 @@ def test_job_step_positions_fire_for_chains_and_variables(tmp_path):
         assert "TSQL-INJ-002" in ids(tmp_path, proc("  " + form.format(e="N'SELECT ' + @p") + "\n"))
         text = proc("  DECLARE @c NVARCHAR(MAX) = N'SELECT ' + @p;\n  " + form.format(e="@c") + "\n")
         assert "TSQL-INJ-003" in ids(tmp_path, text)
+
+
+# -- Fix round 3: ISNULL / COALESCE alternatives, positional job steps, runner names ------------
+def _conf_of(tmp_path, text, rids=("TSQL-INJ-001", "TSQL-INJ-002", "TSQL-INJ-003")):
+    got = [h for h in hits(tmp_path, text) if h.rule.id in rids]
+    return {h.confidence for h in got}, got
+
+
+_ALT_CASES = [
+    # (expression, expected confidence of the chain finding)
+    ("ISNULL('x' + 'y', @b)", "REVIEW"),
+    ("ISNULL(@b, 'x' + 'y')", "REVIEW"),
+    ("COALESCE(QUOTENAME(@a) + 'x', @b, 'z')", "REVIEW"),
+    ("COALESCE(@b, QUOTENAME(@a) + 'x', 'z')", "REVIEW"),
+    ("COALESCE('z', @b, QUOTENAME(@a) + 'x')", "REVIEW"),
+    ("ISNULL(ISNULL(N'a' + QUOTENAME(@p), @b), '')", "REVIEW"),
+    ("ISNULL(@b, ISNULL(N'a' + QUOTENAME(@p), ''))", "REVIEW"),
+    ("ISNULL('', ISNULL(@b, N'a' + QUOTENAME(@p)))", "REVIEW"),
+    ("ISNULL(N'a' + QUOTENAME(@p), CAST(@b AS NVARCHAR(10)))", "REVIEW"),
+    ("ISNULL(CAST(@b AS NVARCHAR(10)), N'a' + QUOTENAME(@p))", "REVIEW"),
+    ("COALESCE(N'a' + QUOTENAME(@p), @p)", "REVIEW"),
+    ("COALESCE(@p, N'a' + QUOTENAME(@p))", "REVIEW"),
+    # an unsafe operand inside the concatenation stays conclusive
+    ("ISNULL(N'a' + @p, @b)", "CONFIRM"),
+    ("ISNULL(@b, N'a' + @p)", "CONFIRM"),
+    ("COALESCE(@b, N'a' + @p, N'')", "CONFIRM"),
+]
+
+
+@pytest.mark.parametrize("b_type", ["NVARCHAR(10)", "INT"])
+@pytest.mark.parametrize("expr,conf", _ALT_CASES)
+def test_isnull_and_coalesce_alternatives_are_kept(tmp_path, expr, conf, b_type):
+    decl = f"  DECLARE @a NVARCHAR(10), @b {b_type};\n"
+    direct = proc(decl + f"  EXEC({expr});\n")
+    got, hs = _conf_of(tmp_path, direct, ("TSQL-INJ-001",))
+    assert got, (expr, "no INJ-001")
+    if conf == "REVIEW":
+        assert got == {"REVIEW"}, (expr, b_type)
+    else:
+        assert got == {"CONFIRM"}, (expr, b_type)
+    var = proc(decl + f"  DECLARE @s NVARCHAR(MAX) = {expr};\n  EXEC(@s);\n")
+    got, hs = _conf_of(tmp_path, var, ("TSQL-INJ-003",))
+    assert got == ({"REVIEW"} if conf == "REVIEW" else {"CONFIRM"}), (expr, b_type)
+
+
+def test_cast_of_a_concatenation_to_a_number_is_only_inj_004(tmp_path):
+    got = ids(tmp_path, proc("  EXEC(CAST(N'a' + @p AS INT));\n"))
+    assert got & {"TSQL-INJ-001", "TSQL-INJ-002", "TSQL-INJ-003"} == set() and "TSQL-INJ-004" in got
+    got = ids(tmp_path, proc("  EXEC(CONVERT(INT, N'a' + @p, 1));\n"))
+    assert got & {"TSQL-INJ-001", "TSQL-INJ-003"} == set() and "TSQL-INJ-004" in got
+
+
+def test_safe_alternatives_do_not_fire(tmp_path):
+    assert "TSQL-INJ-001" not in ids(tmp_path, proc("  EXEC(ISNULL(N'a' + QUOTENAME(@p), N''));\n"))
+    assert "TSQL-INJ-001" not in ids(tmp_path, proc("  EXEC(COALESCE(N'a' + QUOTENAME(@p), N'b', N'c'));\n"))
+    assert "TSQL-INJ-001" not in ids(tmp_path, proc("  EXEC(CAST(N'a' + QUOTENAME(@p) AS NVARCHAR(MAX)));\n"))
+
+
+_JOB_NOTE = "This job step is passed by position; confirm which argument is @command."
+_POS_FORMS = [
+    "EXEC msdb.dbo.sp_add_jobstep N'j', 1, N's', N'TSQL', {e};",
+    "EXEC msdb.dbo.sp_update_jobstep NULL, N'j', 1, N's', N'TSQL', {e};",
+]
+
+
+@pytest.mark.parametrize("form", _POS_FORMS)
+def test_positional_job_step_findings_are_review_with_the_note(tmp_path, form):
+    for rid, body in [
+        ("TSQL-INJ-002", form.format(e="N'SELECT ' + @p")),
+        ("TSQL-INJ-003", "DECLARE @c NVARCHAR(MAX) = N'SELECT ' + @p;\n  " + form.format(e="@c")),
+        ("TSQL-INJ-004", form.format(e="@p")),
+    ]:
+        (h,) = [h for h in hits(tmp_path, proc("  " + body + "\n")) if h.rule.id == rid or rid in h.also_matched
+                if h.rule.id != "TSQL-INJ-005"][:1]
+        assert h.confidence == "REVIEW" and _JOB_NOTE in (h.block_note or ""), (rid, h.rule.id)
+
+
+def test_named_job_step_command_can_be_confirm_and_each_line_has_its_own_result(tmp_path):
+    text = proc("  DECLARE @c NVARCHAR(MAX) = N'SELECT ' + @p;\n"
+                "  EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @command = @c;\n"
+                "  EXEC msdb.dbo.sp_add_jobstep N'j', 1, N's', N'TSQL', @c;\n")
+    by_line = {h.line_no: h for h in hits(tmp_path, text) if h.rule.id == "TSQL-INJ-003"}
+    assert by_line[7].confidence == "CONFIRM" and _JOB_NOTE not in (by_line[7].block_note or "")
+    assert by_line[8].confidence == "REVIEW" and _JOB_NOTE in by_line[8].block_note
+
+
+# -- A runner name the index has no call for is kept as REVIEW ---------------------------------
+_RUNNER_NAMES = ["sp_executesql", "sp_prepare", "sp_prepexec", "sp_MSforeachdb", "sp_MSforeachtable",
+                 "sp_add_jobstep", "sp_update_jobstep"]
+
+
+@pytest.mark.parametrize("name", _RUNNER_NAMES)
+@pytest.mark.parametrize("with_exec", [True, False])
+def test_runner_after_an_unclosed_case_is_kept_as_review(tmp_path, name, with_exec):
+    head = "EXEC " if with_exec else ""
+    text = proc(f"  SELECT CASE WHEN 1 = 1 THEN 'x'\n  {head}{name} N'SELECT ' + @p\n")
+    got = {h.rule.id: h.confidence for h in hits(tmp_path, text)}
+    assert "TSQL-INJ-004" in ids(tmp_path, text), (name, got)
+
+
+@pytest.mark.parametrize("stmt", [
+    "GRANT EXECUTE ON sp_executesql TO public",
+    "DENY EXECUTE ON sp_MSforeachdb TO public",
+    "REVOKE EXECUTE ON sp_add_jobstep FROM public",
+    "PRINT 'sp_executesql'",
+    "-- sp_executesql",
+    "/* sp_prepare */",
+])
+def test_runner_name_in_a_grant_a_string_or_a_comment_does_not_fire(tmp_path, stmt):
+    assert not ids(tmp_path, proc(f"  {stmt}\n")) & {"TSQL-INJ-002", "TSQL-INJ-003", "TSQL-INJ-004"}
+
+
+# -- Strong seeded invariant: the expected result comes from how the text was built ----------
+# Nodes: ("lit", t) ("quote",) ("var", name) ("opaque", text, has_plus) ("paren", chain)
+#        ("conv", kind, chain) ("alt", fn, [chains]);  a chain is a list of nodes joined by +.
+def _g_chain(rng, depth):
+    ops = [_g_op(rng, depth) for _ in range(rng.choice([1, 1, 2, 2, 3]))]
+    if len(ops) >= 2 and not any(o[0] in ("lit", "quote", "var") for o in ops):
+        ops[0] = ("lit", "N'a '")
+    return ops
+
+
+def _g_op(rng, depth):
+    r = rng.random()
+    if depth <= 0 or r < 0.4:
+        return rng.choice([("lit", "N'SELECT 1 '"), ("lit", "'x'"), ("quote",), ("var", "@p"), ("var", "@q")])
+    kind = rng.choice(["opaque", "conv", "conv", "alt", "alt", "alt", "paren"])
+    if kind == "opaque":
+        inner = _g_chain(rng, depth - 1)
+        wrap = rng.choice(["REPLACE({}, 'a', 'b')", "dbo.f({})", "CASE WHEN 1 = 1 THEN {} ELSE N'b' END"])
+        text = wrap.format(_g_text(inner))
+        return ("opaque", text, "+" in text)
+    if kind == "conv":
+        return ("conv", rng.choice(["cast", "convert"]), _g_chain(rng, depth - 1))
+    if kind == "alt":
+        fn = rng.choice(["ISNULL", "COALESCE"])
+        values = [_g_chain(rng, depth - 1) for _ in range(2 if fn == "ISNULL" else rng.choice([2, 3]))]
+        return ("alt", fn, values)
+    return ("paren", _g_chain(rng, depth - 1))
+
+
+def _g_alt_top(rng):
+    """ISNULL / COALESCE with one concatenation among the values, in any position, plus
+    plain alternatives (safe or not), possibly nested and inside a CAST."""
+    fn = rng.choice(["ISNULL", "COALESCE"])
+    n = 2 if fn == "ISNULL" else rng.choice([2, 3])
+    pos = rng.randrange(n)
+    values = []
+    for i in range(n):
+        if i == pos:
+            values.append([("lit", "N'a '"), rng.choice([("quote",), ("lit", "'x'"), ("var", "@p")])])
+        else:
+            values.append([rng.choice([("lit", "N''"), ("var", "@q"), ("quote",), ("opaque", "dbo.f(@q)", False)])])
+    node = ("alt", fn, values)
+    if rng.random() < 0.4:
+        node = ("alt", rng.choice(["ISNULL", "COALESCE"]),
+                [[node], [rng.choice([("lit", "N''"), ("var", "@q")])]])
+        if rng.random() < 0.5:
+            node = ("alt", "COALESCE", [[("var", "@q")], [node], [("lit", "N''")]])
+    if rng.random() < 0.3:
+        node = ("conv", rng.choice(["cast", "convert"]), [node])
+    return [node]
+
+
+def _g_text(chain):
+    return " + ".join(_g_op_text(o) for o in chain)
+
+
+def _g_op_text(o):
+    k = o[0]
+    if k == "lit":
+        return o[1]
+    if k == "quote":
+        return "QUOTENAME(@p)"
+    if k == "var":
+        return o[1]
+    if k == "opaque":
+        return o[1]
+    if k == "paren":
+        return "(" + _g_text(o[1]) + ")"
+    if k == "conv":
+        t = _g_text(o[2])
+        return f"CAST({t} AS NVARCHAR(MAX))" if o[1] == "cast" else f"CONVERT(NVARCHAR(MAX), {t})"
+    return o[1] + "(" + ", ".join(_g_text(v) for v in o[2]) + ")"
+
+
+_SAFE_LEAF = (False, False)          # (unsafe, alternative)
+
+
+def _g_strip(chain):
+    """Outer parentheses around a whole value are removed."""
+    while len(chain) == 1 and chain[0][0] == "paren":
+        chain = chain[0][1]
+    return chain
+
+
+def _g_raw_leaf(o):
+    """A concatenation operand taken as it is (never unpacked further)."""
+    return _SAFE_LEAF if o[0] in ("lit", "quote") else (True, False)
+
+
+def _g_leaves(o):
+    """(leaves, found) of one operand: leaves are (unsafe, alt); found = a string
+    concatenation was unpacked somewhere inside the wrapper."""
+    k = o[0]
+    if k in ("lit", "quote"):
+        return [_SAFE_LEAF], False
+    if k in ("var", "opaque", "paren"):
+        return [(True, False)], False
+    if k == "conv":
+        chain = _g_strip(o[2])
+        if len(chain) >= 2:
+            return [_g_raw_leaf(x) for x in chain], True
+        return (_g_leaves(chain[0]) if chain[0][0] in ("conv", "alt") else ([(True, False)], False))
+    out, found = [], False
+    plain = []
+    for chain in map(_g_strip, o[2]):
+        if len(chain) >= 2:
+            out.extend(_g_raw_leaf(x) for x in chain)
+            found = True
+        elif chain[0][0] in ("conv", "alt"):
+            lv, f = _g_leaves(chain[0])
+            if f:
+                out.extend(lv)
+                found = True
+            else:
+                plain.append(chain[0])
+        else:
+            plain.append(chain[0])
+    if not found:
+        return [(True, False)], False
+    for x in plain:                                   # kept as alternatives
+        out.append((False, True) if x[0] in ("lit", "quote") else (True, True))
+    return out, True
+
+
+def _g_expect(chain):
+    """("none" | "review" | "confirm") for the INJ-001/002/003 finding, from the construction."""
+    chain = _g_strip(chain)
+    leaves = []
+    for o in chain:
+        lv, _f = _g_leaves(o)
+        leaves.extend(lv)
+    if len(chain) == 1 and len(leaves) == 1:
+        o = chain[0]
+        return "review" if (o[0] == "opaque" and o[2]) else "none"
+    if not any(unsafe for unsafe, _alt in leaves):
+        return "none"
+    return "confirm" if any(unsafe and not alt for unsafe, alt in leaves) else "review"
+
+
+_G_FORMS = [("TSQL-INJ-001", "EXEC({e});"), ("TSQL-INJ-002", "EXEC sp_executesql {e};"),
+            ("TSQL-INJ-002", "EXEC sp_executesql @stmt = {e};"),
+            ("TSQL-INJ-002", "EXEC sp_prepare @h OUTPUT, N'', {e};"),
+            ("TSQL-INJ-002", "EXEC sp_MSforeachdb {e};"),
+            ("TSQL-INJ-002", "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @command = {e};"),
+            ("TSQL-INJ-003", "DECLARE @s NVARCHAR(MAX) = {e};\n  EXEC(@s);")]
+
+
+def test_strong_invariant_rule_and_confidence_follow_the_construction(tmp_path):
+    rng = random.Random(31337)
+    counts = {"none": 0, "review": 0, "confirm": 0}
+    for n in range(180):
+        chain = _g_chain(rng, 3) if n % 3 == 0 else _g_alt_top(rng)
+        want = _g_expect(chain)
+        counts[want] += 1
+        expr = _g_text(chain)
+        for rid, form in _G_FORMS:
+            text = proc("  DECLARE @h INT;\n  " + form.format(e=expr) + "\n", params="@p NVARCHAR(200), @q NVARCHAR(10)")
+            hs = [h for h in hits(tmp_path, text) if h.rule.id in ("TSQL-INJ-001", "TSQL-INJ-002", "TSQL-INJ-003")
+                  or {"TSQL-INJ-001", "TSQL-INJ-002", "TSQL-INJ-003"} & set(h.also_matched)]
+            if want == "none":
+                assert not hs, (form, expr, [(h.rule.id, h.confidence) for h in hs])
+            elif want == "review":
+                assert hs and all(h.confidence == "REVIEW" for h in hs), (form, expr)
+            else:
+                assert any(h.confidence == "CONFIRM" for h in hs), (form, expr, [(h.rule.id, h.confidence) for h in hs])
+    assert min(counts.values()) >= 15, counts
