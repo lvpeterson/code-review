@@ -199,7 +199,8 @@ def test_case_counts_as_a_level_and_outer_parentheses_are_removed():
     c = chain_of("SET @s = ((N'a' + @p))", "((N'a' + @p))")
     assert c.operands == ("N'a'", "@p")
     c = chain_of("SET @s = (N'a' + @p) + N'b'", "(N'a' + @p) + N'b'")
-    assert c.operands == ("(N'a' + @p)", "N'b'")
+    # fix round 3: a plain parenthesis that holds a string literal is read as its contents
+    assert c.operands == ("N'a'", "@p", "N'b'") and c.tainted
 
 
 def test_concat_and_concat_ws_arguments_are_operands():

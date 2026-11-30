@@ -82,6 +82,7 @@ _GROUP_PREV = frozenset(("AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "IN", "LIKE
 # a statement that starts with anything else is a call the index may not have recorded
 _KNOWN_HEADS = (_STATEMENT_KEYWORDS | _BLOCK | {"WITH"}) - {"EXEC", "EXECUTE"}
 _MAX_CONCAT_DEPTH = 10      # nested CONCAT( CONCAT( ...
+_PAREN_LOOK = 64            # levels of plain parentheses looked into for a string literal
 _MAX_WRAP_DEPTH = 8         # nested CAST( ISNULL( ... ) ) wrappers looked into for a concatenation
 
 
@@ -1031,8 +1032,47 @@ class TsqlIndex:
         root = nodes[0]
         return root[5] if root[6] else None
 
+    def _paren_group(self, a: int, b: int) -> tuple[int, int] | None:
+        """The token range inside tokens [a, b) when they are exactly one plain parenthesis
+        (not a subquery, not empty, nothing after the closing parenthesis)."""
+        toks = self.toks
+        if (b - a >= 3 and toks[a][0] == "punct" and toks[a][1] == "(" and self._match.get(a) == b - 1
+                and not (toks[a + 1][0] == "word" and toks[a + 1][1] == "SELECT")):
+            return a + 1, b - 1
+        return None
+
+    def _has_string_literal(self, a: int, b: int) -> bool:
+        """Some operand of the `+` chain in [a, b) is a string literal (or CHAR(n)), or is a plain
+        parenthesis that holds one, looking through at most _PAREN_LOOK levels (deeper than that
+        counts as holding one: the caller then keeps the chain inconclusive)."""
+        todo = [(a, b, 0)]
+        while todo:
+            x0, y0, level = todo.pop()
+            for x, y in self._split(x0, y0):
+                if self._classify(x, y, None) == "lit_s":
+                    return True
+                inner = self._paren_group(x, y)
+                if inner is not None:
+                    if level >= _PAREN_LOOK:
+                        return True
+                    todo.append((inner[0], inner[1], level + 1))
+        return False
+
     def _flatten(self, a: int, b: int, self_var: str | None, out: list, depth: int) -> None:
         tag = self._classify(a, b, self_var)
+        if tag == "other":
+            # an operand in plain parentheses is read as its contents when they are a `+` chain with
+            # a string literal (arithmetic, subqueries, CASE and calls stay one operand); past the
+            # depth limit it stays one unsafe operand and the chain is inconclusive
+            inner = self._paren_group(a, b)
+            if inner is not None and self._has_string_literal(*inner):
+                if depth < _MAX_CONCAT_DEPTH:
+                    for p, q in self._split(*inner):
+                        self._flatten(p, q, self_var, out, depth + 1)
+                else:
+                    self._wrap_over = True
+                    out.append((tag, a, b))
+                return
         if tag in ("other", "cast_s"):
             leaves = self._unpack(a, b, self_var)
             if leaves:

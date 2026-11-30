@@ -316,3 +316,32 @@ def test_a_chain_over_4000_characters_is_review_wherever_the_keyword_is():
     var = proc("  DECLARE @s NVARCHAR(MAX) = N'DROP TABLE t'" + long + " + @p;\n  EXEC(@s);\n")
     assert conf(var, "TSQL-PRIV-002") == ["REVIEW"]
     assert conf(ex("N'DROP TABLE t' + @p"), "TSQL-PRIV-002") == ["CONFIRM"]
+
+
+# -- fix round 3: test gaps ---------------------------------------------------------------
+def test_the_trigger_join_allows_three_literal_boundaries():
+    text = proc("  DECLARE @x NVARCHAR(100) = N'D' + N'' + N'' + N'ROP TABLE t';\n  EXEC dbo.run @x;\n")
+    assert conf(text, "TSQL-PRIV-002") == ["REVIEW"]
+    ok = proc("  DECLARE @x NVARCHAR(100) = N'D' + N'' + N'' + N'ROP TABLE t';\n  EXEC(@x);\n")
+    assert conf(ok, "TSQL-PRIV-002") == ["CONFIRM"]
+    two = proc("  DECLARE @x NVARCHAR(100) = N'D' + N'' + N'ROP TABLE t';\n  EXEC dbo.run @x;\n")
+    assert conf(two, "TSQL-PRIV-002") == ["REVIEW"]
+
+
+COMMENTED = [
+    ("TSQL-PRIV-001", "N'SELECT 1 /* GRANT CONTROL TO u */'"),
+    ("TSQL-PRIV-001", "N'SELECT 1 -- ALTER ROLE r ADD MEMBER u'"),
+    ("TSQL-PRIV-001", "N'SELECT 1 /* ALTER /* x */ SERVER ROLE r ADD MEMBER u */'"),
+    ("TSQL-PRIV-002", "N'SELECT 1 /* DROP TABLE t */'"),
+    ("TSQL-PRIV-002", "N'SELECT 1 -- TRUNCATE TABLE t'"),
+    ("TSQL-PRIV-002", "N'/* /* */ DROP /* a */ VIEW v */ ' + @p"),
+    ("TSQL-INT-004", "N'/* CREATE PROC p AS SELECT 1 */ ' + @p"),
+    ("TSQL-INT-004", "N'SELECT 1 -- CREATE OR ALTER FUNCTION f() RETURNS INT AS RETURN 1' + CHAR(10) + @p"),
+    ("TSQL-INT-004", "N'/* ALTER TRIGGER tr ON t AS SELECT 1 */' + @p"),
+]
+
+
+@pytest.mark.parametrize("rid,expr", COMMENTED, ids=[f"{r}-{i}" for i, (r, _e) in enumerate(COMMENTED)])
+def test_a_keyword_pair_inside_a_comment_is_review(rid, expr):
+    assert conf(ex(expr), rid) == ["REVIEW"]
+    assert tsql_rules.COMMENT_NOTE in note(ex(expr), rid)

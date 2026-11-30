@@ -60,7 +60,7 @@ def _split_word(word: str) -> str:
 
 # What the engine looks for, as patterns on the source. The trigger for a keyword matches at its
 # first letter (where the hit is reported). A keyword the trigger cannot see in the source
-# (letters made with CHAR(n), a join over more than the bounds above, a piece in parentheses)
+# (letters made with CHAR(n), a join over more than the bounds above)
 # is found from the place where the text is run instead: EXEC( and the runners, which are also
 # the triggers of TSQL-INT-004. That trigger only passes for a keyword that the one at the
 # first letter cannot see, so a keyword that both can see is reported once, on its own line.
