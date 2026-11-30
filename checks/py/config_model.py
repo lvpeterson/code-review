@@ -2617,8 +2617,9 @@ class _Walk(_Ev):
         defaults = dict(zip(reversed(names), reversed(a.defaults)))
         defaults.update({x.arg: d for x, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
         out: list = [(self.modname, defaults[p.name], True)] if p.name in defaults else []
-        unseen = self.cls_node is not None  # a method is called on objects: its callers are not listed
-        for site in _callers(self.project).get(id(fn), ()):
+        callers = _callers(self.project)
+        unseen = self.cls_node is not None or id(fn) in callers[None]  # a method is called on objects, a function may be passed on: its callers are not all listed
+        for site in callers.get(id(fn), ()):
             if _test_caller(self.project, site.module):
                 continue
             arg = next((k.value for k in site.call.keywords if k.arg == p.name), None)
@@ -3809,56 +3810,76 @@ def _test_caller(project: PyProject, module: str) -> bool:
     return pyenv.is_test_file(rel) or rel.rsplit("/", 1)[-1] == "tests.py"
 
 
-def _caller_aliases(tree) -> dict:
-    """`name = a.b.c` assignments of one module whose name is bound nowhere else: name -> dotted value."""
+def _caller_aliases(tree) -> tuple:
+    """`name = a.b.c` assignments of one module whose name is bound nowhere else: (name -> dotted value,
+    ids of the value nodes)."""
     stores: dict = {}
     for n in ast.walk(tree):
         if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
             stores[n.id] = stores.get(n.id, 0) + 1
     out: dict = {}
+    values: set = set()
     for n in ast.walk(tree):
         if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
             d = _dotted(n.value)
             if d and stores.get(n.targets[0].id) == 1:
                 out[n.targets[0].id] = d
-    return out
+                values.add(id(n.value))
+    return out, values
 
 
 def _callers(project: PyProject) -> dict:
     """The call sites of every project function, keyed by the function node and built once per project:
-    a call is matched by what its callee name resolves to (an import alias, a module attribute or a
-    name assigned once from one of those), not by its spelling."""
+    a call is matched by what its name resolves to (an import alias, a module attribute or a name assigned
+    once from one of those), not by its spelling. `refs` (key None) holds the functions that are also
+    used as a value (`partial(f, ...)`, `{"k": f}`, `go(f)`): their calls cannot all be listed."""
     hit = project.__dict__.get("_config_callers")
     if hit is not None:
         return hit
-    hit = project.__dict__["_config_callers"] = {}
+    hit = project.__dict__["_config_callers"] = {None: set()}
     aliases: dict = {}
     resolved: dict = {}
-    for site in call_sites(project):
-        d = _dotted(site.call.func)
-        if not d:
-            continue
-        key = (site.module, d)
+
+    def alias_of(module: str) -> tuple:
+        al = aliases.get(module)
+        if al is None:
+            m = project.module(module)
+            al = aliases[module] = _caller_aliases(m.pf.tree) if m is not None else ({}, set())
+        return al
+
+    def target(module: str, d: str):
+        key = (module, d)
         if key not in resolved:
-            sym = project.resolve(site.module, d)
+            sym = project.resolve(module, d)
             if sym is None or sym.kind == "assign":
-                al = aliases.get(site.module)
-                if al is None:
-                    m = project.module(site.module)
-                    al = aliases[site.module] = _caller_aliases(m.pf.tree) if m is not None else {}
+                al = alias_of(module)
                 first, _, rest = d.partition(".")
                 for _hop in range(4):
-                    if first not in al:
+                    if first not in al[0]:
                         break
-                    d2 = al[first] + ("." + rest if rest else "")
-                    sym = project.resolve(site.module, d2)
+                    d2 = al[0][first] + ("." + rest if rest else "")
+                    sym = project.resolve(module, d2)
                     if sym is not None and sym.kind != "assign":
                         break
                     first, _, rest = d2.partition(".")
             resolved[key] = sym.node if sym is not None and sym.kind in ("function", "method") else None
-        node = resolved[key]
+        return resolved[key]
+
+    for site in call_sites(project):
+        d = _dotted(site.call.func)
+        node = target(site.module, d) if d else None
         if node is not None:
             hit.setdefault(id(node), []).append(site)
+    for mod in app_modules(project):
+        tree = mod.pf.tree
+        called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+        skip = called | alias_of(mod.name)[1]
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.Name, ast.Attribute)) and isinstance(n.ctx, ast.Load) and id(n) not in skip:
+                d = _dotted(n)
+                node = target(mod.name, d) if d else None
+                if node is not None:
+                    hit[None].add(id(node))
     return hit
 
 

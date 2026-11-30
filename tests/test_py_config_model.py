@@ -2642,3 +2642,21 @@ def test_the_incomplete_note_for_a_django_project_reaches_the_django_result(tmp_
     results = pytaint.run_results(tmp_path, files, ["django", "generic"])
     hits = [(r.framework, n) for r in results for n in _incomplete_note(r.notes)]
     assert len(hits) == 1 and hits[0][0] == "django" and "proj/settings.py:1" in hits[0][1], hits
+
+
+@pytest.mark.parametrize("caller", [
+    "import functools\nfrom app import create_app\napplication = functools.partial(create_app, {'SESSION_COOKIE_SECURE': False})()\n",
+    "from app import create_app\nF = {'a': create_app}\napplication = F['a']({'SESSION_COOKIE_SECURE': False})\n",
+    "import app as a\nrun = a.create_app\nfn = [run][0]\napplication = fn({'SESSION_COOKIE_SECURE': False})\n",
+    "from app import create_app\ndef go(f):\n    return f({'SESSION_COOKIE_SECURE': False})\napplication = go(create_app)\n",
+])
+def test_a_factory_used_as_a_value_makes_its_callers_unknown(tmp_path, caller):
+    a = flask(tmp_path, {"app.py": _R5_FACTORY, "wsgi.py": caller})["app"]
+    assert a.values["SESSION_COOKIE_SECURE"].state == "unknown", caller
+    assert a.complete is False
+
+
+def test_a_factory_that_is_only_called_or_imported_keeps_its_default(tmp_path):
+    a = flask(tmp_path, {"app.py": _R5_FACTORY + "application = create_app()\n",
+                         "wsgi.py": "from app import create_app\nimport app as m\nmk = create_app\nx = mk()\ny = m.create_app()\n"})["app"]
+    assert a.complete is True and a.values["SESSION_COOKIE_SECURE"].state == "const"
