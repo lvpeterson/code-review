@@ -192,6 +192,8 @@ _add(["PLSQL-SC-003"], "A03", "A06", "API9", "always")
 _add([f"PLSQL-INT-00{n}" for n in range(1, 5)], "A08", "A08", None)
 _add([f"PLSQL-LOG-00{n}" for n in range(1, 6)], "A09", "A09", None)
 _add(["PLSQL-CONSUME-001"], "A08", "A08", "API10", "always")
+# T-SQL (checks/sqlcode/tsql_rules.py).
+_add(["TSQL-INJ-001", "TSQL-INJ-002", "TSQL-INJ-003", "TSQL-INJ-004", "TSQL-INJ-005"], "A05", "A03", "API8")
 _add(["SQL-COV-001"], "A06", "A04", None)  # coverage gap, not a risk category; excluded from family coverage
 
 # ---------------------------------------------------------------------------

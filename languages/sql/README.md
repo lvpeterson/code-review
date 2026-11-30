@@ -193,6 +193,26 @@ finding; an Oracle-only repo never gets it.
 | PLSQL-DATA-001 | low (review) | `SELECT * FROM` |
 | PLSQL-DATA-002 | medium (review) | PII/financial column names (SSN, CARD_NUMBER, DOB, ...) |
 
+## T-SQL rules
+
+Run by `checks/sqlcode/tsql_rules.py` over the table in `checks/sqlcode/tsql_index.py`
+(built once per file; assignments, `+` chains, `EXEC` calls and the SQL text they run).
+These rules are not reported yet: T-SQL is not an analysed dialect until the analyzer
+is wired in. A chain counts as tainted when it joins a non-literal operand; only a
+literal, the variable itself and exactly one balanced `QUOTENAME(...)` call are safe
+(`QUOTENAME(@a) + @b`, `QUOTENAME(@a) COLLATE x` and `dbo.QUOTENAME(...)` are not). A chain
+the index cannot fully resolve, or whose type is unknown (`@a + @b` with neither
+declared), keeps the hit as REVIEW with the note "The concatenation could not be fully
+resolved; confirm what reaches this string."; a numeric chain is dropped.
+
+| ID | Sev | What |
+|---|---|---|
+| TSQL-INJ-001 | high | `EXEC( ... )` whose argument is a `+` / `CONCAT` chain with a non-safe operand |
+| TSQL-INJ-002 | high | the statement argument of `sp_executesql` is such a chain (`sp_executesql` cannot take an expression, so this only matches code that would not compile, such as snippets; INJ-003 covers the working form) |
+| TSQL-INJ-003 | high | `EXEC(@v)` / `sp_executesql [@stmt =] @v` where `@v` is assigned in the same unit (`SET`, `+=`, `SELECT @v = ...`, `UPDATE ... SET @v = ...`, `DECLARE @v T = ...`) from such a chain |
+| TSQL-INJ-004 | medium (review) | `EXEC(@v)`, `EXEC @v` (not `EXEC @rc = proc`) or `sp_executesql @v`: trace the variable |
+| TSQL-INJ-005 | high (review) | a literal ending in `FROM`, `INTO`, `UPDATE`, `JOIN` or `TABLE` (optionally followed by `[`, `"` or `schema.`) joined with `+` to a non-literal, in a unit with no `QUOTENAME` outside strings |
+
 ## Still manual
 
 - **Taint**: every rule here only detects that a pattern is present. PLSQL-INJ-001
@@ -234,6 +254,13 @@ finding; an Oracle-only repo never gets it.
 - **Statement string held as a package constant**: a SQL string defined as a
   constant in a package spec and executed in the body is not followed (the
   one-hop rule only follows an assignment inside the same unit).
+- **T-SQL: values copied through a second variable**: `SET @sql = @t` after `@t` was
+  built from user input, or `@cols` filled by `STRING_AGG(QUOTENAME(...))` and then
+  concatenated (reported by INJ-003, since `@cols` is a non-literal), are not followed.
+- **T-SQL: strings built by a function**: `SET @sql = REPLACE(@template, '{t}', @p)` is not a
+  `+` chain, so only TSQL-INJ-004 (review) reports the `EXEC(@sql)`.
+- **T-SQL: a `CASE` whose results are all literals** inside a chain (`N'... ' + CASE WHEN ... THEN N'A' ELSE N'B' END`)
+  is still reported; so is `CAST(@int AS NVARCHAR)`. Read the operand.
 - **Other dialects**: T-SQL and PL/pgSQL have no analyzer yet (see Detection).
 
 ## Rule id migration

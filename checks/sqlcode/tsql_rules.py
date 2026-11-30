@@ -1,0 +1,188 @@
+"""T-SQL rule set: the Rule list, the post-checks they name, and scan_project.
+The injection rules (TSQL-INJ-001..005) know EXEC( ), sp_executesql and the variables
+that feed them; the table behind them is in tsql_index.py. The engine is in engine.py
+and the profile in tsql_dialect.py.
+
+Patterns match only a short trigger (EXEC(, sp_executesql, a literal ending in FROM ...
+joined with +); everything else is a post-check answering from the index with bisect.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from checks.sqlcode.common import in_string, unit_span
+from checks.sqlcode.dialect import classify_project
+from checks.sqlcode.engine import (
+    POST_CHECKS, FileView, ProjectFacts, Rule, ScanOutcome, SqlHit, scan_files,
+)
+from checks.sqlcode.tsql_dialect import TSQL
+from checks.sqlcode.tsql_index import Chain, index, parse_chain
+
+UNRESOLVED_NOTE = "The concatenation could not be fully resolved; confirm what reaches this string."
+
+_EXEC_TRIGGER = r"\bEXEC(?:UTE)?\s*\("
+_SP_TRIGGER = r"\bsp_executesql\b"
+
+RULES: list[Rule] = [
+    # -- SQL Injection ----------------------------------------------------------------
+    Rule("TSQL-INJ-001", "SQL Injection", "HIGH",
+         "EXEC( ) with a concatenated, non-literal string",
+         "(?i)" + _EXEC_TRIGGER,
+         "Build the SQL with sp_executesql and parameters instead of concatenating values "
+         + "into EXEC( ); wrap any dynamic identifier in QUOTENAME().",
+         match_statement=True,
+         post_check="tsql_exec_chain_tainted",
+         block_note="A non-literal operand is concatenated into the string run by EXEC( )."),
+
+    Rule("TSQL-INJ-002", "SQL Injection", "HIGH",
+         "sp_executesql statement built by concatenation",
+         "(?i)" + _SP_TRIGGER,
+         "The statement argument of sp_executesql is a concatenation with a non-literal "
+         + "operand; pass the values as parameters and wrap identifiers in QUOTENAME(). "
+         + "(sp_executesql cannot take an expression, so this only matches code that "
+         + "would not compile; TSQL-INJ-003 covers the working two-statement form.)",
+         match_statement=True,
+         post_check="tsql_spexec_chain_tainted",
+         block_note="A non-literal operand is concatenated into the statement text of "
+                    + "sp_executesql."),
+
+    Rule("TSQL-INJ-003", "SQL Injection", "HIGH",
+         "Dynamic SQL variable built by concatenating a non-literal",
+         "(?i)" + _EXEC_TRIGGER + "|" + _SP_TRIGGER,
+         "The variable run by EXEC(@v) or sp_executesql is assigned, somewhere in this "
+         + "unit, from a + chain with a non-literal operand (the two-statement form of "
+         + "TSQL-INJ-001/002). Pass values as sp_executesql parameters and wrap dynamic "
+         + "identifiers in QUOTENAME().",
+         match_statement=True,
+         post_check="tsql_executed_var_tainted",
+         block_note="Assignment found in this unit that concatenates a non-literal into "
+                    + "this variable."),
+
+    Rule("TSQL-INJ-004", "SQL Injection", "MEDIUM",
+         "EXEC or sp_executesql run a variable (verify taint)",
+         r"(?i)\bEXEC(?:UTE)?\s*[(@]|" + _SP_TRIGGER,
+         "The SQL text is a variable, not a literal; trace every assignment to it and "
+         + "confirm no unsanitised input reaches it.",
+         confidence="REVIEW",
+         match_statement=True,
+         post_check="tsql_runs_variable"),
+
+    Rule("TSQL-INJ-005", "SQL Injection", "HIGH",
+         "Dynamic identifier built with + and no QUOTENAME",
+         # a literal ending in FROM / INTO / UPDATE / JOIN / TABLE (with an optional
+         # `[`, `"` or `schema.`) followed by +; the post-check reads what is joined on
+         r"(?i)\b(?:FROM|INTO|UPDATE|JOIN|TABLE)\s+(?:[\[\"]?\w+[\]\"]?\s*\.\s*)?[\[\"]?'\s*\+",
+         "Table and column names inserted dynamically must go through QUOTENAME() (or be "
+         + "checked against a list) to prevent identifier injection.",
+         confidence="REVIEW",
+         match_in_strings=True,
+         match_statement=True,
+         post_check="tsql_unquoted_identifier",
+         block_note="No QUOTENAME call found in this unit -- the dynamic identifier "
+                    + "appears unvalidated."),
+]
+
+
+# -- Post checks (Rule.post_check) ---------------------------------------------
+def _report(view: FileView, chain: Chain) -> bool:
+    """Keep a tainted chain. A chain that could not be resolved, or whose type is not
+    known, keeps the hit as REVIEW; a numeric chain cannot carry an injection."""
+    if not chain.tainted:
+        return False
+    if chain.shape == "numeric" and chain.conclusive:
+        return False
+    if not chain.conclusive or chain.shape == "ambiguous":
+        view.review_note = UNRESOLVED_NOTE
+    return True
+
+
+def _pos(match: re.Match, line_idx: int, view: FileView) -> int:
+    return view.offsets[line_idx] + match.start()
+
+
+def _post_exec_chain_tainted(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """TSQL-INJ-001: the EXEC( ) argument is a concatenation with a non-safe operand."""
+    span = index(view).exec_parens(_pos(match, line_idx, view))
+    if span is None:
+        return False
+    return _report(view, parse_chain(view, span[0], span[1]))
+
+
+def _post_spexec_chain_tainted(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """TSQL-INJ-002: the statement argument of sp_executesql is a tainted chain."""
+    idx = index(view)
+    call = idx.call_at(_pos(match, line_idx, view))
+    if call is None or call.name != "sp_executesql":
+        return False
+    arg = idx.arg(call, "@stmt", 0)
+    if arg is None:
+        return False
+    return _report(view, parse_chain(view, arg.start, arg.end))
+
+
+def _executed_text_var(match: re.Match, line_idx: int, view: FileView) -> str | None:
+    """The variable run by EXEC(@v) or sp_executesql [@stmt =] @v, else None."""
+    idx = index(view)
+    pos = _pos(match, line_idx, view)
+    if match.group().upper().startswith("EXEC"):
+        span = idx.exec_parens(pos)
+        return idx.sole_var(span[0], span[1]) if span else None
+    call = idx.call_at(pos)
+    if call is None or call.name != "sp_executesql":
+        return None
+    arg = idx.arg(call, "@stmt", 0)
+    return idx.sole_var(arg.start, arg.end) if arg else None
+
+
+def _post_executed_var_tainted(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """TSQL-INJ-003: the variable run here has a tainted assignment in the unit."""
+    var = _executed_text_var(match, line_idx, view)
+    if var is None:
+        return False
+    lo, hi = unit_span(view, line_idx)      # the whole file (marked) when the unit is a guess
+    assignment = index(view).tainted_assignment(var, lo, hi)
+    return assignment is not None and _report(view, assignment.chain)
+
+
+def _post_runs_variable(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """TSQL-INJ-004: EXEC(@v), EXEC @v (not EXEC @rc = proc) or sp_executesql @v."""
+    if _executed_text_var(match, line_idx, view) is not None:
+        return True
+    call = index(view).call_at(_pos(match, line_idx, view))
+    return call is not None and call.name.startswith("@")
+
+
+def _post_unquoted_identifier(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """TSQL-INJ-005: the keyword sits inside a literal that is joined with + to a
+    non-literal, and the unit has no QUOTENAME outside strings (a table of offsets)."""
+    pos = _pos(match, line_idx, view)
+    if not in_string(view, pos):
+        return False
+    idx = index(view)
+    if idx.operand_after(pos + len(match.group())) == "literal":
+        return False
+    lo, hi = unit_span(view, line_idx)
+    return not idx.has_quotename(lo, hi)
+
+
+POST_CHECKS.update({
+    "tsql_exec_chain_tainted":   _post_exec_chain_tainted,
+    "tsql_spexec_chain_tainted": _post_spexec_chain_tainted,
+    "tsql_executed_var_tainted": _post_executed_var_tainted,
+    "tsql_runs_variable":        _post_runs_variable,
+    "tsql_unquoted_identifier":  _post_unquoted_identifier,
+})
+
+
+def build_facts(paths: list[Path]) -> ProjectFacts:
+    """Project facts for the T-SQL rules (none until Task 7)."""
+    return ProjectFacts()
+
+
+def scan_paths(paths: list[Path]) -> ScanOutcome:
+    return scan_files(paths, RULES, TSQL, build_facts)
+
+
+def scan_project(root: Path) -> list[SqlHit]:
+    return scan_paths(classify_project(root).files_for("tsql")).hits

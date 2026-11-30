@@ -669,9 +669,63 @@ def tsql_handler_block(masked_lines: list[str], text_lines: list[str],
     return t.text[start:end], ok
 
 
-def _tsql_chain_contains_variable(text: str, start_idx: int) -> bool:
-    """Placeholder until the variable index (Task 4): every chain may hold a variable."""
+_CHAIN_STOP_WORDS = frozenset(("FROM", "WHERE", "GROUP", "ORDER", "UNION", "OPTION", "FOR"))
+_CHAIN_WINDOW = 4000
+
+
+def _literal_operand(toks: list) -> bool:
+    """The operand is built only from '..' / N'..' strings, numbers, NULL and CHAR(n) / NCHAR(n)."""
+    i = 0
+    n = len(toks)
+    while i < n:
+        kind, up = toks[i][0], toks[i][1]
+        if kind in ("str", "num") or (kind == "word" and up in ("N", "NULL")):
+            i += 1
+        elif (kind == "word" and up in ("CHAR", "NCHAR") and i + 3 < n and toks[i + 1][1] == "("
+              and toks[i + 2][0] == "num" and toks[i + 3][1] == ")"):
+            i += 4
+        else:
+            return False
     return True
+
+
+def _tsql_chain_contains_variable(text: str, start_idx: int) -> bool:
+    """True when the `+` chain that starts at start_idx of the comment-masked text holds an
+    operand that is not a literal. The chain ends at a depth-0 ',' ';' or unmatched ')',
+    a depth-0 FROM / WHERE / GROUP / ORDER / UNION / OPTION / FOR, or a GO line. A chain
+    that is not balanced or runs past 4,000 characters counts as holding one. (The rules
+    use the index in tsql_index.py, which also knows QUOTENAME and the variable itself.)"""
+    window = text[start_idx:start_idx + _CHAIN_WINDOW + 1]
+    paren = case = 0
+    cur: list = []
+    prev_e = 0
+    ended = False
+    for tok in tsql_tokens(window):
+        kind, up, s, e = tok
+        if paren == 0 and case == 0:
+            if ((kind == "punct" and up in (",", ";", ")")) or kind == "go"
+                    or (kind == "word" and up in _CHAIN_STOP_WORDS)):
+                ended = True
+                break
+            if cur and "+" in window[prev_e:s]:
+                if not _literal_operand(cur):
+                    return True
+                cur = []
+        if kind == "punct":
+            if up == "(":
+                paren += 1
+            elif up == ")" and paren:
+                paren -= 1
+        elif kind == "word":
+            if up == "CASE":
+                case += 1
+            elif up == "END" and case:
+                case -= 1
+        cur.append(tok)
+        prev_e = e
+    if not ended and (paren or case or len(window) > _CHAIN_WINDOW):
+        return True
+    return bool(cur) and not _literal_operand(cur)
 
 
 TSQL = DialectProfile(
