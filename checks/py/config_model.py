@@ -1254,15 +1254,37 @@ class _UseScan:
         return taint, set()
 
     def class_methods(self, m, parents: dict) -> None:
-        """`cls.NAME = ...` in a classmethod writes the class."""
+        """`cls.NAME = ...` in a classmethod writes the class, and so does `type(self).NAME = ...` or
+        `self.__class__.NAME = ...` (or `setattr` on either) in any method."""
         for fn in self.node.body:
-            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.args.args and any(
-                    isinstance(d, ast.Name) and d.id == "classmethod" for d in fn.decorator_list):
-                first = fn.args.args[0].arg
-                for n in ast.walk(fn):
-                    if isinstance(n, ast.Name) and n.id == first and isinstance(n.ctx, ast.Load):
-                        t, _new = self.classify(n, parents, m, 1)
-                        self.taint |= t
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not fn.args.args:
+                continue
+            first = fn.args.args[0].arg
+            is_cm = any(isinstance(d, ast.Name) and d.id == "classmethod" for d in fn.decorator_list)
+
+            def own_class(x) -> bool:
+                return (isinstance(x, ast.Attribute) and x.attr == "__class__" and isinstance(x.value, ast.Name)
+                        and x.value.id == first) or (
+                    isinstance(x, ast.Call) and isinstance(x.func, ast.Name) and x.func.id == "type"
+                    and len(x.args) == 1 and isinstance(x.args[0], ast.Name) and x.args[0].id == first)
+            for n in ast.walk(fn):
+                if is_cm and isinstance(n, ast.Name) and n.id == first and isinstance(n.ctx, ast.Load):
+                    t, _new = self.classify(n, parents, m, 1)
+                    self.taint |= t
+                elif own_class(n):
+                    t = parents.get(id(n))
+                    if isinstance(t, ast.Attribute) and t.value is n:
+                        if t.attr == "__dict__":
+                            self.taint.add("*")
+                        elif isinstance(t.ctx, (ast.Store, ast.Del)):
+                            self.taint.add(t.attr)
+                    elif isinstance(t, ast.Call) and t.func is n:
+                        continue  # `type(self)(...)`: a new instance
+                    elif isinstance(t, ast.Call) and isinstance(t.func, ast.Name) and t.args and t.args[0] is n                             and t.func.id == "setattr":
+                        self.taint.add(_str_const(t.args[1]) or "*" if len(t.args) > 1 else "*")
+                    elif not (isinstance(t, (ast.Compare, ast.Expr)) or (
+                            isinstance(t, ast.Call) and isinstance(t.func, ast.Name) and t.func.id in _BENIGN_REF_CALLS)):
+                        self.taint.add("*")  # kept in a name, returned, passed on: it may write
 
 
 def _ctx(project: PyProject) -> _Ctx:

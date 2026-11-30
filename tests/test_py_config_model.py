@@ -2083,3 +2083,57 @@ def test_dev_and_test_classes_that_callers_pass_are_not_what_ships(tmp_path):
         "run.py": "from app import create_app\nfrom config import DevConfig\napp = create_app(DevConfig)\n",
         "tests/test_app.py": "from app import create_app\nfrom config import ProdConfig\ncreate_app(ProdConfig)\n"})
     assert a.complete is True and got["DEBUG"] == ("const", True) and got["SESSION_COOKIE_SECURE"] == ("const", True)
+
+
+# -- fix round 4, item 3: writes to the class through the instance -------------------------------------
+
+def _r4_cls(tmp_path, body, use="Config", extra=""):
+    (a,) = flask(tmp_path, {
+        "config.py": f"class Base:\n    SAFE = 1\n{extra}class Config(Base):\n    DEBUG = False\n    SECRET_KEY = 'k'\n{body}",
+        "app.py": f"from flask import Flask\nfrom config import Config\napp = Flask(__name__)\napp.config.from_object({use})\n"}).values()
+    return a, {k: (v.state, v.value) for k, v in a.values.items()}
+
+
+@pytest.mark.parametrize("stmt", [
+    "self.__class__.DEBUG = True", "type(self).DEBUG = True", "setattr(type(self), 'DEBUG', True)",
+    "setattr(self.__class__, 'DEBUG', True)", "type(self).DEBUG = not type(self).DEBUG",
+])
+@pytest.mark.parametrize("use", ["Config", "Config()"])
+def test_a_method_that_writes_a_class_attribute_through_the_instance_makes_it_unknown(tmp_path, stmt, use):
+    a, got = _r4_cls(tmp_path, f"    def switch(self):\n        {stmt}\n", use)
+    assert a.complete is True
+    assert got["DEBUG"][0] == "unknown" and got["SECRET_KEY"] == ("const", "k")
+
+
+@pytest.mark.parametrize("stmt", ["setattr(type(self), name, True)", "setattr(self.__class__, name, v)"])
+def test_a_method_that_writes_an_unreadable_class_attribute_makes_the_result_incomplete(tmp_path, stmt):
+    a, got = _r4_cls(tmp_path, f"    def switch(self, name, v):\n        {stmt}\n")
+    assert a.complete is False
+    assert got["DEBUG"][0] == "unknown" and got["SECRET_KEY"][0] == "unknown"
+
+
+def test_a_base_class_method_writing_through_the_instance_reaches_the_subclass(tmp_path):
+    a, got = _r4_cls(tmp_path, "", extra="    def go(self):\n        type(self).DEBUG = True\n")
+    assert got["DEBUG"][0] == "unknown" and got["SECRET_KEY"] == ("const", "k") and a.complete is True
+
+
+def test_a_method_that_only_reads_the_class_through_the_instance_changes_nothing(tmp_path):
+    a, got = _r4_cls(tmp_path, "    def name(self):\n        return type(self).__name__ + str(self.__class__.DEBUG)\n")
+    assert a.complete is True and got["DEBUG"] == ("const", False)
+
+
+@pytest.mark.parametrize("body", [
+    "c = type(self)\n        c.DEBUG = True", "k = self.__class__\n        k.DEBUG = True",
+    "type(self).__dict__['DEBUG'] = True", "vars(type(self))['DEBUG'] = True",
+    "return type(self)",
+])
+def test_the_class_of_self_kept_or_passed_on_may_write_any_name(tmp_path, body):
+    a, got = _r4_cls(tmp_path, f"    def go(self):\n        {body}\n")
+    assert a.complete is False and got["DEBUG"][0] == "unknown"
+
+
+def test_the_class_of_self_used_to_build_or_compare_is_not_a_write(tmp_path):
+    a, got = _r4_cls(tmp_path, "    def copy(self):\n        return type(self)()\n"
+                               "    def same(self, o):\n        return type(self) is type(o) and isinstance(o, self.__class__)\n"
+                               "    def label(self):\n        return self.__class__.__name__ + getattr(self.__class__, 'DEBUG')\n")
+    assert a.complete is True and got["DEBUG"] == ("const", False)
