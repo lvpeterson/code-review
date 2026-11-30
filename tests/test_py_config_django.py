@@ -696,3 +696,32 @@ def test_cors_regex_shapes(tmp_path, pattern, expect):
 def test_hasher_names_by_word(tmp_path, hasher, flagged):
     f = hits(scan(tmp_path, src(PASSWORD_HASHERS=f'["{hasher}"]')), "PY-SESS-002", "PASSWORD_HASHERS")
     assert bool(f) is flagged
+
+
+# -- fix round 1: DEBUG stays a certain finding next to an optional local settings import ---------------------
+
+_LOCAL_TRY = "try:\n    from .local_settings import *\nexcept ImportError:\n    pass\n"
+
+
+def _debug_hits(found):
+    return [(f.severity, f.confidence) for f in found if f.check_id == "CONFIG-001"]
+
+
+def test_debug_true_with_a_missing_local_settings_import_is_certain(tmp_path):
+    source = "DEBUG = True\n" + _LOCAL_TRY
+    assert _debug_hits(scan(tmp_path, source, routes=False)) == [("medium", None)]
+
+
+def test_debug_true_with_a_present_local_settings_that_sets_false_is_certain(tmp_path):
+    files = {"local_settings.py": "DEBUG = False\n"}
+    found = scan(tmp_path, "DEBUG = True\n" + _LOCAL_TRY, files, routes=False)
+    assert _debug_hits(found) == [("medium", None)]
+
+
+def test_debug_true_in_a_settings_package_with_a_local_settings_import(tmp_path):
+    files = {"conf/__init__.py": "", "conf/settings/__init__.py": "from .base import *\n",
+             "conf/settings/base.py": "DEBUG = True\n" + _LOCAL_TRY,
+             "conf/settings/local_settings.py": "DEBUG = False\n"}
+    found = scan(tmp_path, "DEBUG = True\n" + _LOCAL_TRY, files, routes=False)
+    assert _debug_hits(found)
+    assert all(h == ("medium", None) for h in _debug_hits(found))
