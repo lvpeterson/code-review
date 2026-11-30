@@ -1538,3 +1538,33 @@ def test_a_config_module_that_escapes_is_unknown_everywhere(tmp_path):
     v = settings(tmp_path / "s", {"base.py": "DEBUG = False\n", "use.py": "import base\nprint(base.DEBUG)\nfrom base import DEBUG\n",
                                   "settings.py": "from base import *\n"})["settings"]
     assert v.get("DEBUG").state == "const" and v.get("DEBUG").value is False
+
+
+# -- fix round 2, step 6: django-environ's own writes (finding 2) ------------------------------------
+
+
+def _env_read(tmp_path, pre, read):
+    files = {"settings.py": f"import os\nimport environ\nenv = environ.Env()\n{pre}\nDEBUG = {read}\n"}
+    return settings(tmp_path, files)["settings"].get("DEBUG")
+
+
+def test_django_environ_overrides_and_environ_stores_are_environment_writes(tmp_path):
+    cases = [
+        ("environ.Env.read_env('.env', DEBUG='True')", "os.environ.get('DEBUG', 'False')", "unknown"),
+        ("env.read_env(DEBUG='True')", "env.bool('DEBUG', default=False)", "unknown"),
+        ("env.read_env('.env', overwrite=True, DEBUG='1')", "os.getenv('DEBUG', '0')", "unknown"),
+        ("env.read_env(**opts())", "os.environ.get('OTHER', 'x')", "unknown"),
+        ("env.ENVIRON['DEBUG'] = 'True'", "os.environ.get('DEBUG', 'False')", "unknown"),
+        ("environ.Env.ENVIRON['DEBUG'] = 'True'", "os.environ.get('DEBUG', 'False')", "unknown"),
+        ("env.ENVIRON.setdefault('DEBUG', 'True')", "env.bool('DEBUG', default=False)", "unknown"),
+        ("env.ENVIRON.update(extra())", "os.environ.get('OTHER', 'x')", "unknown"),
+        ("env.ENVIRON[name()] = '1'", "os.environ.get('OTHER', 'x')", "unknown"),
+        ("e2 = env.ENVIRON\ne2['DEBUG'] = 'True'", "os.environ.get('DEBUG', 'False')", "unknown"),
+        ("env.read_env('.env')", "os.environ.get('DEBUG', 'False')", "const"),
+        ("env.read_env('.env', overwrite=True)", "os.environ.get('DEBUG', 'False')", "const"),
+        ("env.read_env(DEBUG='True')", "os.environ.get('OTHER', 'x')", "const"),
+        ("print(env.ENVIRON.get('DEBUG'))", "os.environ.get('DEBUG', 'False')", "const"),
+    ]
+    for i, (pre, read, state) in enumerate(cases):
+        v = _env_read(tmp_path / str(i), pre, read)
+        assert v.state == state, (pre, read, v)

@@ -667,7 +667,7 @@ class _Ctx:
             keys: dict = {}
             wild = False
             for m in app_modules(self.project):
-                if "environ" in m.pf.text or "putenv" in m.pf.text:
+                if any(t in m.pf.text for t in ("environ", "putenv", "ENVIRON", "read_env")):
                     k, w = self._scan_environ(m)
                     wild = wild or w
                     for name, ids in k.items():
@@ -684,17 +684,20 @@ class _Ctx:
     def _scan_environ(self, m) -> tuple:
         probe = _Ev(self, _Mod(m, None), lambda n: None)
         aliases: set = set()
+
+        def base_env(e) -> bool:  # django-environ's `Env.ENVIRON` is `os.environ`
+            return probe.is_environ(e) or (isinstance(e, ast.Attribute) and e.attr == "ENVIRON")
+
         for _ in range(3):  # `e = os.environ; f = e`
             for n in ast.walk(m.pf.tree):
                 if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None and (
-                        probe.is_environ(n.value) or (
-                            isinstance(n.value, ast.Name) and n.value.id in aliases)):
+                        base_env(n.value) or (isinstance(n.value, ast.Name) and n.value.id in aliases)):
                     for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
                         if isinstance(t, ast.Name):
                             aliases.add(t.id)
 
         def is_env(e) -> bool:
-            return probe.is_environ(e) or (isinstance(e, ast.Name) and e.id in aliases)
+            return base_env(e) or (isinstance(e, ast.Name) and e.id in aliases)
 
         keys: dict = {}
         wild = False
@@ -706,6 +709,12 @@ class _Ctx:
                     wild = True
                 else:
                     keys.setdefault(k, []).append(id(n))
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "read_env":
+                for kw in n.keywords:  # `Env.read_env(path, KEY=value)` sets the overrides
+                    if kw.arg is None:
+                        wild = True
+                    elif kw.arg not in ("env_file", "overwrite", "parse_comments", "encoding"):
+                        keys.setdefault(kw.arg, []).append(id(n))
             elif isinstance(n, (ast.Name, ast.Attribute)) and is_env(n) and isinstance(getattr(n, "ctx", ast.Load()), ast.Load):
                 ks, w = self._environ_use(n, m, parents, is_env, probe, 0)
                 wild = wild or w
