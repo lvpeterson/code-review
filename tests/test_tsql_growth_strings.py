@@ -27,11 +27,26 @@ _S5_SHAPES = {
     "literals run directly": (2000, lambda n: "  EXEC('DROP TABLE ' + @p);\n  EXEC('CREATE PROC ' + @p);\n" * n,
                               ["TSQL-PRIV-002", "TSQL-INT-004"]),
     "calls that may run them": (4000, lambda n: "  EXEC dbo.run_ddl N'DROP TABLE t';\n" * n, ["TSQL-PRIV-002"]),
+    "strings in a function": (2000, lambda n: "  EXEC(REPLACE(N'DR' + N'OP TABLE t', N'a', N'b'));\n" * n, ["TSQL-PRIV-002"]),
     "keywords split over literals": (1000, lambda n: "  EXEC('DR' + 'OP ' + 'TABLE t' + @p);\n" * n, ["TSQL-PRIV-002"]),
     "strings that span lines": (4000, lambda n: "  EXEC('SELECT 1;\n    DROP\n   TABLE t');\n" * n, ["TSQL-PRIV-002"]),
     "job steps with a variable subsystem": (1000, lambda n: (
         "  DECLARE @sub NVARCHAR(20);\n" + "  SET @sub = N'TSQL';\n  EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @subsystem = @sub, @command = N'x';\n" * n),
         ["TSQL-CMD-002"]),
+    "partial keywords": (1000, lambda n: "  EXEC(N'DROP ' + @p);\n  DECLARE @s NVARCHAR(MAX) = N'CREATE ';\n  SET @s += @p;\n  EXEC(@s);\n" * n,
+                         ["TSQL-PRIV-002", "TSQL-INT-004"]),
+    "many CONCAT_WS arguments": (200, lambda n: ("  EXEC(CONCAT_WS(N'', N'DR', N'OP TABLE t'" + ", N'x'" * 20 + ", @p));\n") * n,
+                                 ["TSQL-PRIV-002"]),
+    "one long CONCAT, keyword first": (16000, lambda n: "  EXEC(CONCAT(N'DR', N'OP TABLE t'" + ",\n N'y'" * n + ", @p));\n  SELECT 1;\n",
+                                       ["TSQL-PRIV-002"]),
+    "one long CONCAT, keyword last": (16000, lambda n: "  EXEC(CONCAT(N'x'" + ",\n N'y'" * n + ", N'DR', N'OP TABLE t', @p));\n  SELECT 1;\n",
+                                      ["TSQL-PRIV-002"]),
+    "nested quotes": (1000, lambda n: ("  EXEC(N'" + "''a'' ; DROP TABLE t " * 20 + "');\n") * n, ["TSQL-PRIV-002"]),
+    "one long assignment run again and again": (2000, lambda n: (
+        "  DECLARE @s NVARCHAR(MAX) = N'x ' + @p" + "\n    + N'CREATE /* c */ PROC x AS ' + @p" * n + ";\n" + "  EXEC(@s);\n" * n), ["TSQL-INT-004"]),
+    "many other uses of @subsystem": (1000, lambda n: (
+        "  DECLARE @sub NVARCHAR(20) = N'TSQL';\n" + "  SELECT 1 FROM t WHERE c = @sub;\n" * n
+        + "  EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @subsystem = @sub, @command = N'x';\n" * n), ["TSQL-CMD-002"]),
     "parenthesis depth": (16000, lambda n: "  EXEC(" + "(\n" * n + "N'DROP TABLE t'" + ")\n" * n + ");\n", ["TSQL-PRIV-002"]),
 }
 

@@ -129,6 +129,17 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INT-004", proc("  DECLARE @s NVARCHAR(MAX) = N'CREATE OR ALTER FUNCTION ' + @p;\n  EXEC sp_executesql @s;\n"), True),
     ("TSQL-INT-004", proc("  EXEC('CREATE PROCEDURE fixed AS SELECT 1');\n"), False),
     ("TSQL-INT-004", proc("  EXEC('CREATE TABLE ' + @p);\n"), False),
+    ("TSQL-CMD-001", proc("  EXEC('EXEC sp_configure ''show advanced options''\nRECONFIGURE\nEXEC xp_cmdshell ''dir''');\n"), True),
+    ("TSQL-CMD-001", proc("  DECLARE @s NVARCHAR(100) = N'master..xp_cmdshell';\n  EXEC @s 'dir';\n"), True),
+    ("TSQL-CMD-001", proc("  EXEC('EXEC my_xp_cmdshell ''dir''');\n"), False),
+    ("TSQL-CMD-002", proc("  DECLARE @sub NVARCHAR(40) = N'TSQL';\n  FETCH c INTO @sub;\n  EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @subsystem = @sub, @command = N'SELECT 1';\n"), True),
+    ("TSQL-CMD-002", proc("  EXEC(CONCAT(N'EXEC sp_OA', N'Create ''x'', @o OUT'));\n"), True),
+    ("TSQL-PRIV-001", proc("  DECLARE @s NVARCHAR(MAX) = N'ALTER ';\n  SET @s += N'ROLE r ADD MEMBER ' + @p;\n  EXEC(@s);\n"), True),
+    ("TSQL-PRIV-002", proc("  DECLARE @s NVARCHAR(MAX) = N'DROP ';\n  SET @s += N'TABLE ' + @p;\n  EXEC(@s);\n"), True),
+    ("TSQL-PRIV-002", proc("  DECLARE @a NVARCHAR(20) = N'DROP ', @b NVARCHAR(20) = N'TABLE t';\n  EXEC(@a + @b);\n"), True),
+    ("TSQL-PRIV-002", proc("  EXEC(CONCAT(N'DROP ', N'TABLE ', @p));\n"), True),
+    ("TSQL-PRIV-002", proc("  EXEC('SELECT 1 AS DROPPED');\n  PRINT 'DROP ' + @p;\n"), False),
+    ("TSQL-INT-004", proc("  DECLARE @s NVARCHAR(MAX) = N'CREATE ';\n  SET @s += N'PROC p AS ' + @p;\n  EXEC(@s);\n"), True),
 ]
 
 

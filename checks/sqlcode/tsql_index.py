@@ -25,6 +25,7 @@ balanced QUOTENAME(...) call are safe operands.
 from __future__ import annotations
 
 import bisect
+import re
 from dataclasses import dataclass
 import dataclasses
 from typing import Callable, Literal
@@ -59,6 +60,7 @@ RUNNERS = {
     "sp_add_jobstep": (("@command",), (4, 5)),
     "sp_update_jobstep": (("@command",), (4, 5)),
 }
+_JOIN_GAP = re.compile(r"\s*[+,]\s*N?", re.I)
 _MODULE_WORDS = frozenset(("PROC", "PROCEDURE", "FUNCTION"))
 # string_context: flags per string, the words that start a list or a condition, and the
 # wrappers and keywords that leave a parenthesis a plain grouping of the same text
@@ -102,6 +104,20 @@ class Chain:
     # are joined with nothing (`'DR' + 'OP '` is `DROP `), and every operand that is not a
     # literal is one space. `literals` joins every literal with a space instead.
     joined: str = ""
+    # the text as it is at run time with "\x00" for each operand that is not a literal (and
+    # for a CONCAT_WS separator that is not one), and where each literal sits in it:
+    # segs = ((source start, source end, text start, quotes in the text before it), ...)
+    runtext: str = ""
+    segs: tuple = ()
+
+
+@dataclass(frozen=True)
+class RunText:
+    text: str
+    off: int
+    seg_start: int
+    nested: bool
+    open_end: bool
 
 
 @dataclass(frozen=True)
@@ -187,6 +203,10 @@ class TsqlIndex:
         self._passed: dict[str, list[int]] = {}
         self._memo: dict[tuple, Chain] = {}
         self._name_dots = 0
+        self._seps: list = []
+        self._dq: list[int] | None = None
+        self._uses: dict | None = None
+        self._grp: tuple | None = None
         self._st: tuple | None = None          # string tables (see string_context)
         self._flow: tuple | None = None        # variable-to-variable flow tables
         self._flow_sets: dict[tuple[int, int], set[str]] = {}
@@ -526,9 +546,12 @@ class TsqlIndex:
             op, _off = self._gap_op(j, tb, b)
             if op == "=":                             # EXEC @rc = name
                 j += 1
+        var_pos = toks[j][2] if j < tb else 0
         name, j = self._parse_name(j, tb)
         if name is None:
             return
+        if name.startswith("@"):
+            self._passed.setdefault(name, []).append(var_pos)     # EXEC @v: @v names the procedure
         self._call(pos, name, j, tb, b)
 
     def _bare_call(self, ta: int, tb: int, b: int) -> None:
@@ -888,7 +911,19 @@ class TsqlIndex:
                 return
         if tag == "concat" and depth < _MAX_CONCAT_DEPTH:
             out.append(("concat", a, b))
-            for x, y in self._split(a + 2, b - 1, comma=True):
+            args = self._split(a + 2, b - 1, comma=True)
+            sep = None
+            if self.toks[a][1] == "CONCAT_WS" and args:
+                # CONCAT_WS puts its first argument between the others
+                x, y = args[0]
+                st = self.toks[y - 1]
+                sep = (self.cm[st[2] + 1:st[3] - 1].replace("''", "'")
+                       if self._classify(x, y, self_var) == "lit_s" and st[0] == "str" else None)
+                args = args[1:]
+            for k, (x, y) in enumerate(args):
+                if k and self.toks[a][1] == "CONCAT_WS":
+                    self._seps.append(sep)
+                    out.append(("sep", -1, len(self._seps) - 1))
                 for p, q in self._split(x, y):
                     self._flatten(p, q, self_var, out, depth + 1)
             return
@@ -924,6 +959,7 @@ class TsqlIndex:
         inconclusive = not ok or cap_ti >= 0
         self._wrap_over = self._wrap_unknown = False
         self._alt = set()
+        self._seps = []
         flat: list[tuple[str, int, int]] = []
         subquery_plus = False
         if hi_ti > ti:
@@ -942,14 +978,13 @@ class TsqlIndex:
             else:
                 for x, y in self._split(a, b):
                     self._flatten(x, y, self_var, flat, 0)
-        ops = [e for e in flat if e[0] != "concat"]
-        uses_concat = len(ops) != len(flat)
+        ops = [e for e in flat if e[0] not in ("concat", "sep")]
+        uses_concat = any(e[0] == "concat" for e in flat)
         lo = hi = None
         any_str = uses_concat
         all_num = True
         texts: list[str] = []
         lits: list[str] = []
-        rt: list[str] = []
         safe: list[bool] = []
         conv_vars: list[str] = []
         all_conv = True
@@ -972,14 +1007,9 @@ class TsqlIndex:
                 st = toks[b - 1]
                 if st[0] == "str":
                     lits.append(cm[st[2] + 1:st[3] - 1].replace("''", "'"))
-                    rt.append(lits[-1])
-                else:
-                    rt.append(" ")
             elif tag in ("cast_s", "quote"):
-                rt.append(" ")
                 any_str = True
             elif tag in ("var", "self"):
-                rt.append(" ")
                 if lo is None:
                     lo, hi = self._unit(start_off)
                 kind = self._kind_at(toks[a][1].lower(), lo, hi, start_off)
@@ -988,10 +1018,7 @@ class TsqlIndex:
                 elif kind != "numeric":
                     all_num = False
             elif tag == "other":
-                rt.append(" ")
                 all_num = False
-            else:
-                rt.append(" ")
         if appended and self_var and not any_str:
             if lo is None:
                 lo, hi = self._unit(start_off)
@@ -1032,9 +1059,36 @@ class TsqlIndex:
             names = tuple(sorted(set(conv_vars)))
             numeric_only = all(self._all_numonly(v, lo, hi) for v in names)
             self._last_conv = (names, lo, hi)
+        runtext, segs = self._runtext(flat)
         chain = Chain(start_off, max(end_off, start_off), tuple(texts), shape, tainted,
-                      not inconclusive, " ".join(lits), tuple(safe), numeric_only, "".join(rt))
+                      not inconclusive, " ".join(lits), tuple(safe), numeric_only,
+                      runtext.replace("\x00", " "), runtext, segs)
         return chain, end_ti
+
+    def _runtext(self, flat: list) -> tuple[str, tuple]:
+        """The run-time text of the operands in `flat` (literals unescaped, "\x00" for
+        anything that is not a literal) and the literal positions in it."""
+        toks = self.toks
+        cm = self.cm
+        pieces: list[str] = []
+        segs: list[tuple[int, int, int, int]] = []
+        tl = quotes = 0
+        for tag, a, b in flat:
+            if tag == "concat":
+                continue
+            if tag == "sep":
+                sep = self._seps[b]
+                piece = "\x00" if sep is None else sep
+            elif tag == "lit_s" and toks[b - 1][0] == "str":
+                st = toks[b - 1]
+                piece = cm[st[2] + 1:st[3] - 1].replace("''", "'")
+                segs.append((st[2] + 1, st[3] - 1, tl, quotes))
+            else:
+                piece = "\x00"
+            pieces.append(piece)
+            tl += len(piece)
+            quotes += piece.count("'")
+        return "".join(pieces), tuple(segs)
 
     def _conv_var(self, a: int, b: int) -> str | None:
         """The variable when tokens [a, b) are exactly one CAST / TRY_CAST / CONVERT /
@@ -1248,6 +1302,117 @@ class TsqlIndex:
 
     def has_quotename(self, lo: int, hi: int) -> bool:
         return _has(self._qn, lo, hi)
+
+    def _pairs(self) -> list[int]:
+        """Sorted offsets of every `''` pair inside a string (each is one quote at run time)."""
+        dq = self._dq
+        if dq is None:
+            dq = self._dq = []
+            cm = self.cm
+            for t in self.toks:
+                if t[0] == "str":
+                    j = cm.find("'", t[2] + 1, t[3] - 1)
+                    while j >= 0:
+                        dq.append(j)
+                        j = cm.find("'", j + 2, t[3] - 1)
+        return dq
+
+    def run_text(self, pos: int) -> RunText:
+        """The run-time text around the string literal that holds `pos`: the whole chain
+        (the argument of EXEC( ), of a call, or the value assigned to a variable) with the
+        literals joined, CONCAT and CONCAT_WS arguments included, "\x00" for an operand that
+        is not a literal; `off` is where `pos` is in it, `seg_start` where its own literal
+        starts, `nested` whether an odd number of quotes comes before it (it is inside a
+        quoted literal of the run text: data, or nested dynamic SQL), `open_end` whether more
+        text may be added to the end of the chain elsewhere (an assignment, a call that is
+        not a runner). A string with no chain is its own text."""
+        chain = None
+        open_end = True
+        span = self.exec_parens(pos)
+        if span is not None and span[0] <= pos <= span[1]:
+            chain, open_end = self.chain(span[0], span[1], None, False), False
+        else:
+            call = self.call_at(pos)
+            if call is not None and pos >= call.args_start:
+                arg = self.arg_at(call, pos)
+                if arg is not None:
+                    chain = self.chain(arg.start, arg.end, None, False)
+                    open_end = not any(x is arg for x in self._call_exec.get(call.pos, ()))
+            else:
+                a = self.assignment_at(pos)
+                if a is not None:
+                    chain = a.chain
+        dq = self._pairs()
+        if chain is not None and chain.segs:
+            segs = chain.segs
+            i = bisect.bisect_right(segs, pos, key=lambda g: g[0]) - 1
+            if i >= 0 and segs[i][0] <= pos <= segs[i][1]:
+                src, _end, tstart, quotes = segs[i]
+                pairs = bisect.bisect_left(dq, pos) - bisect.bisect_left(dq, src)
+                return RunText(chain.runtext, tstart + (pos - src) - pairs, tstart,
+                               (quotes + pairs) % 2 == 1, open_end)
+        # no chain holds this literal (it is inside a function, subquery, CASE, a list): its own
+        # text, and the literals that follow it joined by + or a comma
+        starts, ends = self._strings()[:2]
+        k = bisect.bisect_right(starts, pos) - 1
+        if k < 0 or not (starts[k] < pos < ends[k]):
+            return RunText("", 0, 0, False, True)
+        grp, gq = self._groups()
+        cm = self.cm
+        pairs = bisect.bisect_left(dq, pos) - bisect.bisect_left(dq, starts[k] + 1)
+        pieces = [cm[starts[k] + 1:ends[k] - 1].replace("''", "'")]
+        off = pos - (starts[k] + 1) - pairs
+        total = len(pieces[0])
+        j = k + 1
+        while total < off + 700 and j < len(starts) and grp[j] == grp[k]:
+            pieces.append(cm[starts[j] + 1:ends[j] - 1].replace("''", "'"))
+            total += len(pieces[-1])
+            j += 1
+        return RunText("".join(pieces), off, 0, (gq[k] + pairs) % 2 == 1, True)
+
+    def _groups(self) -> tuple[list[int], list[int]]:
+        """For each string literal: the first literal of its group (literals joined only by
+        `+` or a comma, with an optional N) and the quotes at run time in the group before it."""
+        g = self._grp
+        if g is None:
+            starts, ends = self._strings()[:2]
+            dq = self._pairs()
+            fm = self.fm
+            grp: list[int] = []
+            gq: list[int] = []
+            q = 0
+            for k in range(len(starts)):
+                if k and _JOIN_GAP.fullmatch(fm, ends[k - 1], starts[k]) is not None:
+                    grp.append(grp[-1])
+                else:
+                    grp.append(k)
+                    q = 0
+                gq.append(q)
+                q += bisect.bisect_left(dq, ends[k]) - bisect.bisect_left(dq, starts[k] + 1)
+            g = self._grp = (grp, gq)
+        return g
+
+    def other_use(self, var: str, lo: int, hi: int) -> bool:
+        """The variable is used in [lo, hi) other than as a declaration or parameter, the
+        target of an assignment, or an argument of sp_add_jobstep / sp_update_jobstep (a
+        right side, FETCH INTO, OUTPUT, EXEC @v =, a condition, a call argument). One table
+        per file."""
+        uses = self._uses
+        if uses is None:
+            ok: set[int] = set()
+            for ps, _ks in self._decls.values():
+                ok.update(ps)
+            ok.update(a.pos for a in self.assignments)
+            for call in self.calls:
+                if call.name in ("sp_add_jobstep", "sp_update_jobstep"):
+                    for arg in self.args(call):
+                        for x in range(bisect.bisect_left(self.starts, arg.start), bisect.bisect_left(self.starts, arg.end)):
+                            ok.add(self.toks[x][2])
+            uses = self._uses = {}
+            for t in self.toks:
+                if _is_var(t) and t[2] not in ok:
+                    uses.setdefault(t[1].lower(), []).append(t[2])
+        return _has(uses.get(var), lo, hi)
 
     def range_vars(self, start: int, end: int) -> list[str]:
         """Every variable (lower case, once each) that has a token in [start, end)."""

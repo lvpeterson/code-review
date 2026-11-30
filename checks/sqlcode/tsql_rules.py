@@ -11,6 +11,7 @@ joined with +); everything else is a post-check answering from the index with bi
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from checks.sqlcode.common import in_string, unit_span
@@ -29,6 +30,8 @@ NUMERIC_NOTE = ("Only numeric or uniqueidentifier conversions are concatenated, 
 
 MAYBE_NOTE = "The string is passed to a procedure that may execute it."
 REFERENCE_NOTE = "The name appears here but not as a call the index can place; confirm whether it is run."
+PARTIAL_NOTE = "The rest of this statement is added separately; confirm what it does."
+NESTED_NOTE = "The keyword is inside a quoted literal in the run text; it may be data or nested dynamic SQL."
 NOT_START_NOTE = "The keyword is not at the start of a statement in this string; confirm that it is run."
 
 _EXEC_TRIGGER = r"\bEXEC(?:UTE)?\s*\("
@@ -39,7 +42,7 @@ _SP_TRIGGER = (r"\bsp_(?:executesql|prepare|prepexec|msforeachdb|msforeachtable"
 # Run-time text can be split over literals: 'DR' + 'OP TABLE ' is DROP TABLE. A trigger for
 # a word in a string lets a join (`' + N'`, any whitespace or masked comment around the +)
 # stand between any two letters; the post-check then reads the text with the joins removed.
-_JOIN = r"(?:'\s{0,30}\+\s{0,30}N?')?"
+_JOIN = r"(?:'\s{0,30}[+,]\s{0,30}N?')?"
 _BOUND = r"(?<![\w@$#])"
 
 
@@ -287,9 +290,8 @@ def _post_unquoted_identifier(match: re.Match, line_idx: int, view: FileView, fa
 
 # -- Strings: what happens to the text a keyword sits in (string_context) -----------
 _COMMENT_TOK = re.compile(r"/\*|\*/|--[^\n]*")
-_JOIN_RE = re.compile(r"'[ \t\r\n]{0,30}\+[ \t\r\n]{0,30}N?'", re.I)
-_WINDOW = 600            # characters of text read after a trigger
-_FRAGMENT = 300          # characters of the string read before it
+_WINDOW = 600            # characters of run text read after a trigger
+_FRAGMENT = 300          # characters of its own literal read before it
 
 
 def _strip_comments(text: str) -> str:
@@ -320,10 +322,29 @@ def _strip_comments(text: str) -> str:
     return "".join(out)
 
 
-def _runtime(view: FileView, pos: int, width: int = _WINDOW) -> str:
-    """The text from `pos` as it is at run time: the joins between literals and the
-    comments are removed (`'DR' + 'OP TABLE'` reads DROP TABLE)."""
-    return _strip_comments(_JOIN_RE.sub("", view.joined_cm[pos:pos + width]))
+@dataclass(frozen=True)
+class _Read:
+    """What follows a trigger in the run text (joined over the operands of its chain, comments
+    removed, "\\x00" for an operand that is not a literal), what comes before it in its own
+    literal, whether that starts a statement, whether it is inside a quoted literal of the run
+    text, and whether the text ends in the window with more allowed to be added elsewhere."""
+    text: str
+    frag: str
+    at_start: bool
+    nested: bool
+    open_end: bool
+
+
+def _read(view: FileView, pos: int) -> _Read:
+    rt = index(view).run_text(pos)
+    end = rt.off + _WINDOW
+    lo = max(rt.seg_start, rt.off - _FRAGMENT)
+    frag = _strip_comments(rt.text[lo:rt.off])
+    semi = frag.rfind(";")
+    at_start = lo == rt.seg_start
+    if semi >= 0:
+        frag, at_start = frag[semi + 1:], True
+    return _Read(_strip_comments(rt.text[rt.off:end]), frag, at_start, rt.nested, end >= len(rt.text) and rt.open_end)
 
 
 def _context(match: re.Match, line_idx: int, view: FileView) -> str:
@@ -370,42 +391,56 @@ def _post_executed_string(match: re.Match, line_idx: int, view: FileView, facts:
     return _gate(match, line_idx, view, False)
 
 
-def _fragment(view: FileView, pos: int) -> tuple[str, bool]:
-    """(the text of the string before `pos`, back to the last ';' with comments removed;
-    whether that is the start of a statement: the string start, or a ';', was reached)."""
-    span = index(view).string_span(pos)
-    if span is None:
-        return "", False
-    lo = max(span[0] + 1, pos - _FRAGMENT)
-    frag = _strip_comments(view.joined_cm[lo:pos])
-    semi = frag.rfind(";")
-    if semi >= 0:
-        return frag[semi + 1:], True
-    return frag, lo == span[0] + 1
-
-
 _QUAL = r"(?:[\[\"]?[\w$#@]*[\]\"]?\s*\.\s*){0,3}[\[\"]?"
 _CALL_PREFIX = re.compile(r"(?:\bEXEC(?:UTE)?\s+(?:@\w+\s*=\s*)?" + _QUAL + r"$)", re.I)
 _CALL_BARE = re.compile(r"\s*" + _QUAL + r"$", re.I)
-_SP_CONFIGURE = re.compile(r"\bsp_configure\b[^;,()]{0,80}$", re.I)
+# sp_configure's first argument (or @configname) is what the name follows, nothing else between
+_SP_CONFIGURE = re.compile(r"\bsp_configure\s+(?:@configname\s*=\s*)?N?('{0,2})\s*$", re.I)
 _GDR_FIRST = re.compile(r"\s*(?:GRANT|DENY|REVOKE)\b", re.I)
 _STMT_START = re.compile(r"(?:^|[)]|\b(?:BEGIN|ELSE|TRY|CATCH)\b)\s*$", re.I)
+_NAME_END = r"(?![\w@$#])"
 
 
-def _keyword_at(view: FileView, pos: int, word: str) -> bool:
-    """`word` (a regex) starts the run-time text at `pos`, and is not followed by a name
-    character."""
-    return re.match("(?:" + word + r")(?![\w@$#])", _runtime(view, pos), re.I) is not None
+def _word_at(read: _Read, word: str) -> bool:
+    """`word` (a regex) starts the run text, and no name character follows it."""
+    return re.match("(?:" + word + ")" + _NAME_END, read.text, re.I) is not None
+
+
+def _partial(read: _Read, first: str) -> bool:
+    """The run text starts with `first` (a regex for the first words of a keyword pair) and
+    what follows it is not known: an operand that is not a literal, or the end of a chain that
+    something else can add to."""
+    m = re.match("(?:" + first + ")" + _NAME_END, read.text, re.I)
+    if m is None:
+        return False
+    rest = read.text[m.end():].lstrip()
+    return rest.startswith("\x00") or (rest == "" and read.open_end)
+
+
+def _sp_configure_option(idx, pos: int, name: str) -> bool:
+    """The name in code is the first argument or @configname of sp_configure and nothing
+    else."""
+    call = idx.call_at(pos)
+    if call is None or call.name != "sp_configure" or call.dots >= 3 or pos < call.args_start:
+        return False
+    arg = idx.arg_at(call, pos)
+    if arg is None:
+        return False
+    args = idx.args(call)
+    if not ((args and args[0] is arg and arg.name is None) or arg.name == "@configname"):
+        return False
+    return idx.view.joined_cm[arg.start:arg.end].strip().strip("[]\"").lower() == name.lower()
 
 
 def _name_call(match: re.Match, line_idx: int, view: FileView, name: str) -> bool:
     """TSQL-CMD-001 and the sp_OACreate half of TSQL-CMD-002: `name` is called, in code
     or in text that is run. A GRANT, DENY or REVOKE of it and an sp_configure option do not
-    count; a reference that is not a call the index can place is kept as REVIEW."""
+    count; a reference that is not a call the index can place is kept as REVIEW. Text inside
+    a quoted literal of the run text is never dropped."""
     idx = index(view)
     pos = _pos(match, line_idx, view)
     ctx = _context(match, line_idx, view)
-    if ctx == "inert" or not _keyword_at(view, pos, name):
+    if ctx == "inert":
         return False
     if ctx == "code":
         tok = idx.token_at(pos)
@@ -416,18 +451,26 @@ def _name_call(match: re.Match, line_idx: int, view: FileView, name: str) -> boo
         call = idx.call_at(pos)
         if call is not None and call.name == name.lower() and call.pos <= pos < call.args_start:
             return True
-        if call is not None and pos >= call.args_start and call.name == "sp_configure" and call.dots < 3:
+        if _sp_configure_option(idx, pos, name):
             return False
         view.review_note = REFERENCE_NOTE
         return True
-    frag, at_start = _fragment(view, pos)
-    if at_start and _GDR_FIRST.match(frag):
+    read = _read(view, pos)
+    if not _word_at(read, re.escape(name)):
         return False
-    if _SP_CONFIGURE.search(frag):
+    guard = _SP_CONFIGURE.search(read.frag)
+    # the one quote that opens the option is not data: one quote before the name, once
+    nested = (not read.nested) if (guard is not None and len(guard.group(1)) == 1) else read.nested
+    if nested:
+        view.review_note = NESTED_NOTE
+        return True
+    if read.at_start and _GDR_FIRST.match(read.frag):
+        return False
+    if guard is not None:
         return False
     if ctx == "maybe":
         view.review_note = MAYBE_NOTE
-    elif not (_CALL_PREFIX.search(frag) or (at_start and _CALL_BARE.match(frag))):
+    elif not (_CALL_PREFIX.search(read.frag) or (read.at_start and _CALL_BARE.match(read.frag))):
         view.review_note = REFERENCE_NOTE
     else:
         _job_step_note(idx, pos, view)
@@ -470,7 +513,10 @@ register_kind("subsystem_assign", _subsystem_assign)
 def _subsystem_verdict(view: FileView, line_idx: int, call) -> str:
     """"danger", "unknown" or "safe" for the @subsystem of a job step: named, or any
     unnamed argument at position 3 or 4. A variable is followed to its assignments in the
-    unit: a dangerous literal, then anything that is not a literal, then only safe literals."""
+    unit: a dangerous literal, then anything that is not a literal, then only safe literals.
+    It is safe only when every use of it in the unit is a declaration, a literal assignment
+    or a job-step argument (a FETCH INTO, OUTPUT, EXEC @v =, a right side or a condition
+    keeps the hit)."""
     idx = index(view)
     args = idx.args(call)
     named = idx.arg(call, "@subsystem", None)
@@ -496,7 +542,9 @@ def _subsystem_verdict(view: FileView, line_idx: int, call) -> str:
             if lo is None:
                 lo, hi = unit_span(view, line_idx)
             var = text.lower()
-            if idx.assignment_matching(var, lo, hi, "subsystem_assign") is not None:
+            if idx.other_use(var, lo, hi):
+                verdicts.append("unknown")
+            elif idx.assignment_matching(var, lo, hi, "subsystem_assign") is not None:
                 verdicts.append("danger")
             elif idx.assignment_matching(var, lo, hi, "nonliteral_assign") is not None:
                 verdicts.append("unknown")
@@ -518,8 +566,7 @@ _SUBSYSTEM_TEXT = re.compile(r"@subsystem\s*=\s*N?'*\s*[\[\"]?(\w+)", re.I)
 def _post_cmd_002(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     """TSQL-CMD-002: sp_OACreate is called, or a job step runs CmdExec, PowerShell or
     ActiveScripting (a variable is followed; one that cannot be resolved stays)."""
-    word = re.sub(r"[^A-Za-z_]", "", match.group()).lower()
-    if word == "sp_oacreate":
+    if "jobstep" not in match.group().lower():
         return _name_call(match, line_idx, view, "sp_OACreate")
     idx = index(view)
     pos = _pos(match, line_idx, view)
@@ -534,28 +581,45 @@ def _post_cmd_002(match: re.Match, line_idx: int, view: FileView, facts: Project
             view.review_note = REFERENCE_NOTE
             return True
         return _subsystem_verdict(view, line_idx, call) != "safe"
+    read = _read(view, pos)
+    if not _word_at(read, r"sp_(?:add|update)_jobstep"):
+        return False
+    if read.nested:
+        view.review_note = NESTED_NOTE
+        return True
     if ctx == "maybe":
         view.review_note = MAYBE_NOTE
-    m = _SUBSYSTEM_TEXT.search(_runtime(view, pos))
+    m = _SUBSYSTEM_TEXT.search(read.text)
     return not (m is not None and m.group(1).lower() not in _SUBSYSTEMS)
 
 
-def _keyword_gate(match: re.Match, line_idx: int, view: FileView, word: str) -> bool:
-    """A statement keyword (a regex over the run-time text) in executed text. A keyword
-    that does not start a statement in the string is kept as REVIEW."""
+def _keyword_gate(match: re.Match, line_idx: int, view: FileView, word: str, first: str) -> bool:
+    """A statement keyword (`word`, a regex over the run text) in executed text. A keyword in
+    a quoted literal of the run text, a first word that ends the text and is followed by
+    something unknown (`first`), and a keyword that does not start a statement in its
+    string are kept as REVIEW with their note."""
     pos = _pos(match, line_idx, view)
-    if not _gate(match, line_idx, view, False) or not _keyword_at(view, pos, word):
+    if not _gate(match, line_idx, view, False):
         return False
-    if view.review_note is None:
-        frag, at_start = _fragment(view, pos)
-        if not ((at_start and not frag.strip()) or _STMT_START.search(frag)):
+    read = _read(view, pos)
+    partial = False
+    if not _word_at(read, word):
+        partial = _partial(read, first)
+        if not partial:
+            return False
+    if read.nested:
+        view.review_note = NESTED_NOTE
+    elif partial:
+        view.review_note = PARTIAL_NOTE
+    elif view.review_note is None:
+        if not ((read.at_start and not read.frag.strip()) or _STMT_START.search(read.frag)):
             view.review_note = NOT_START_NOTE
     return True
 
 
 def _post_priv_001(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     """TSQL-PRIV-001: GRANT, ALTER ROLE or ALTER SERVER ROLE in executed text."""
-    return _keyword_gate(match, line_idx, view, r"GRANT|ALTER\s+(?:SERVER\s+)?ROLE")
+    return _keyword_gate(match, line_idx, view, r"GRANT|ALTER\s+(?:SERVER\s+)?ROLE", "ALTER")
 
 
 _DROP_WORD = "DROP\\s+(?:" + "|".join(sorted(_OBJECT_TYPES)) + ")|TRUNCATE\\s+TABLE"
@@ -563,59 +627,105 @@ _DROP_WORD = "DROP\\s+(?:" + "|".join(sorted(_OBJECT_TYPES)) + ")|TRUNCATE\\s+TA
 
 def _post_priv_002(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     """TSQL-PRIV-002: DROP <object type> or TRUNCATE TABLE in executed text."""
-    return _keyword_gate(match, line_idx, view, _DROP_WORD)
+    return _keyword_gate(match, line_idx, view, _DROP_WORD, "DROP|TRUNCATE")
 
 
 # -- TSQL-INT-004 ---------------------------------------------------------------------
 _MODULE_RE = re.compile(r"\b(?:CREATE\s+(?:OR\s+ALTER\s+)?|ALTER\s+)(?:PROC|PROCEDURE|FUNCTION|TRIGGER|ASSEMBLY)\b",
                         re.I)
+_FIRST_UNKNOWN = re.compile(r"\b(?:CREATE\s+OR\s+ALTER|CREATE|ALTER)\s*\x00", re.I)
+_FIRST_END = re.compile(r"\b(?:CREATE\s+OR\s+ALTER|CREATE|ALTER)\s*$", re.I)
 
 
-def _has_module_ddl(chain: Chain) -> bool:
-    """The literals of the chain, as they are at run time, hold CREATE [OR ALTER] or ALTER
-    followed by PROC, PROCEDURE, FUNCTION, TRIGGER or ASSEMBLY (comments, line breaks and a
-    keyword split over two literals are seen through)."""
-    text = chain.joined
-    up = text.upper()
+def _ddl_state(chain: Chain) -> str | None:
+    """"plain" when the run text of the chain has CREATE [OR ALTER] or ALTER followed by PROC,
+    PROCEDURE, FUNCTION, TRIGGER or ASSEMBLY (comments, line breaks and a keyword split over
+    operands are seen through; an operand that is not a literal reads as a space), "nested"
+    when an odd number of quotes comes before it, "partial" when CREATE, CREATE OR ALTER or
+    ALTER is followed by an operand that is not a literal, None otherwise."""
+    up = chain.runtext.upper()
     if "CREATE" not in up and "ALTER" not in up:
-        return False
-    return _MODULE_RE.search(_strip_comments(text)) is not None
+        return None
+    t = _strip_comments(chain.runtext)
+    m = _MODULE_RE.search(t.replace("\x00", " "))
+    if m is not None:
+        return "nested" if t.count("'", 0, m.start()) % 2 else "plain"
+    m = _FIRST_UNKNOWN.search(t)
+    if m is not None:
+        return "nested" if t.count("'", 0, m.start()) % 2 else "partial"
+    return None
+
+
+def _ends_partial(chain: Chain) -> bool:
+    """The run text ends in CREATE, CREATE OR ALTER or ALTER (the rest is added by another
+    assignment)."""
+    return _FIRST_END.search(_strip_comments(chain.runtext)) is not None
 
 
 def _module_ddl(a: Assignment) -> bool:
-    return _has_module_ddl(a.chain)
+    return _ddl_state(a.chain) in ("plain", "nested")
 
 
 def _module_ddl_tainted(a: Assignment) -> bool:
-    return a.chain.tainted and _has_module_ddl(a.chain)
+    return a.chain.tainted and _ddl_state(a.chain) is not None
+
+
+def _module_partial_end(a: Assignment) -> bool:
+    return _ends_partial(a.chain)
 
 
 register_kind("module_ddl", _module_ddl)
 register_kind("module_ddl_tainted", _module_ddl_tainted)
+register_kind("module_partial_end", _module_partial_end)
+
+
+def _state(view: FileView, chain: Chain) -> str | None:
+    memo = view.cache.setdefault("ddl_state", {})
+    key = (chain.start, chain.end)
+    if key not in memo:
+        memo[key] = _ddl_state(chain)
+    return memo[key]
+
+
+def _int_report(view: FileView, chain: Chain, state: str | None) -> bool:
+    if not _report(view, chain):
+        return False
+    if state == "nested":
+        view.review_note = NESTED_NOTE
+    elif state == "partial":
+        view.review_note = PARTIAL_NOTE
+    return True
 
 
 def _post_dynamic_module(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     """TSQL-INT-004: the SQL text run here (EXEC( ) or any runner) is a tainted chain with a
     CREATE/ALTER of a module, directly or through a variable: one assignment that has both,
-    or a CREATE literal in one assignment and a tainted one in another (`SET @s = N'CREATE
-    PROC p AS '; SET @s += @body`), or `EXEC(@ddl + @body)`."""
+    or a CREATE literal (or a CREATE that ends the literal) in one assignment and a tainted
+    one in another (`SET @s = N'CREATE PROC p AS '; SET @s += @body`), or `EXEC(@ddl + @body)`.
+    CREATE or ALTER followed by an unknown operand, and a keyword inside a quoted literal,
+    are REVIEW."""
     idx = index(view)
     lo = hi = None
     for start, end, positional in _executed_ranges(match, line_idx, view) or ():
         chain = parse_chain(view, start, end)
-        if chain.tainted and _has_module_ddl(chain) and _report(view, chain):
+        st = _state(view, chain)
+        if chain.tainted and st and _int_report(view, chain, st):
             return _keep(view, positional)
         for var in idx.range_vars(start, end):
             if lo is None:
                 lo, hi = unit_span(view, line_idx)
             a = idx.assignment_matching(var, lo, hi, "module_ddl_tainted")
-            if a is not None and _report(view, a.chain):
+            if a is not None and _int_report(view, a.chain, _state(view, a.chain)):
                 return _keep(view, positional)
-            if idx.assignment_matching(var, lo, hi, "module_ddl") is not None:
+            d = idx.assignment_matching(var, lo, hi, "module_ddl")
+            partial_end = None if d is not None else idx.assignment_matching(var, lo, hi, "module_partial_end")
+            if d is not None or partial_end is not None:
                 t = idx.tainted_assignment(var, lo, hi)
-                if t is not None and _report(view, t.chain):
+                use = d if d is not None else partial_end
+                st = _state(view, use.chain) if d is not None else "partial"
+                if t is not None and _int_report(view, t.chain, st if st != "plain" else None):
                     return _keep(view, positional)
-                if chain.tainted and _report(view, chain):
+                if chain.tainted and _int_report(view, chain, st if st != "plain" else None):
                     return _keep(view, positional)
     return False
 
