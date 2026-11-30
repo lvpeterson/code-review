@@ -5,7 +5,6 @@ the scan root (the root module's dir is the empty string).
 """
 from __future__ import annotations
 
-import bisect
 import os
 import posixpath
 import re
@@ -15,7 +14,7 @@ from pathlib import Path
 
 from core.fsutil import _SKIP_DIRS, read_text_safe
 
-from checks.javaengine import frontend, ts
+from checks.javaengine import frontend, gradle, ts
 from checks.javaengine.config import Config, load_config
 from checks.javaengine.ir import FileIR, iter_types
 
@@ -266,709 +265,6 @@ def _pom_source_dir(pom: ET.Element) -> str | None:
     return None
 
 
-_NOTATION = re.compile(r"""["']([\w.\-]+):([\w.\-]+)(?::([^"':@]+))?(?:@\w+)?["']""")
-_MAP_NOTATION = re.compile(
-    r"""group\s*[:=]\s*["']([^"']+)["']\s*,\s*name\s*[:=]\s*["']([^"']+)["']"""
-    r"""(?:\s*,\s*version\s*[:=]\s*["']([^"']+)["'])?""")
-_INCLUDE = re.compile(r"""\binclude\s*\(?\s*((?:["'][^"']*["']\s*,?\s*)+)""")
-_QUOTED = re.compile(r"""["']([^"']*)["']""")
-
-
-_CATALOG = re.compile(
-    r"""(?:^|[{;])[ \t]*\w+[ \t]*\(?[ \t]*(?:(?:enforcedPlatform|platform)\([ \t]*)?"""
-    r"""(libs\.(?!plugins\b)[\w.\-]+)""", re.M)
-
-
-def _strip_gradle_comments(text: str) -> str:
-    """Drop // and /* */ comments, leaving string literals intact."""
-    out: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if text.startswith('"""', i) or text.startswith("'''", i):
-            end = text.find(text[i:i + 3], i + 3)
-            end = n if end < 0 else end + 3
-            out.append(text[i:end])
-            i = end
-        elif c in "\"'":
-            j = i + 1
-            while j < n and text[j] != c and text[j] != "\n":
-                j += 2 if text[j] == "\\" else 1
-            out.append(text[i:j + 1])
-            i = j + 1
-        elif text.startswith("//", i):
-            end = text.find("\n", i)
-            i = n if end < 0 else end
-        elif text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            end = n if end < 0 else end + 2
-            out.append("\n" * text.count("\n", i, end))
-            i = end
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
-
-
-_CALL_REF = re.compile(r"(?<![A-Za-z0-9_])(project|findProject)\s*\(")
-_LITERAL_ARG = re.compile(r"""^\s*(?:path\s*[:=]\s*)?(["'])([^"'\\$]*)\1\s*(?:,|$)""")
-_TYPED_REF = re.compile(r"""\bprojects\.([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)""")
-_DEPS_HEAD = re.compile(r"^(?:project\.)?dependencies$")
-_PROJECT_DEPS_HEAD = re.compile(r"""^project\(["']:?([\w:.\-/]*)["']\)\.dependencies$""")
-_OTHER_DEPS_HEAD = re.compile(r"^(\w+)\.dependencies$")
-_OWNER_RECEIVER = re.compile(r"""^project\(["']:?([\w:.\-/]*)["']\)\s*\.\s*dependencies\b""")
-_CONFIG_LIKE = re.compile(r"(?i)(?:implementation|api|compileonly|runtimeonly|compile|runtime"
-                          r"|providedcompile|providedruntime|developmentonly|annotationprocessor)$")
-_NON_DEP_CALLS = ("files(", "fileTree(", "gradleApi(", "localGroovy(", "kotlin(", "testFixtures(",
-                  "embeddedKotlin(", "project(", "findProject(", "projects.", "libs.")
-_IGNORED_KEYS = frozenset({"configuration", "classifier", "ext", "transitive", "changing", "path",
-                           "targetConfiguration"})
-_PLAIN = re.compile(r"^[\w.\-]+$")
-_LITERAL_STR = re.compile(r"""^(["'])([^"'$\\]*)\1$""")
-_PROJECT_HEAD = re.compile(r"""^project\(["']:?([\w:.\-/]*)["']\)$""")
-_IGNORED_HEADS = frozenset({"buildscript", "plugins", "pluginManagement"})
-# Blocks and statements whose literals are not dependencies of the module (named reasons).
-_EXCLUDED_HEADS = frozenset({"buildscript", "plugins", "pluginManagement", "constraints",
-                             "resolutionStrategy", "modules", "components"})
-_EXC_STMT = re.compile(r"^(?:[\w.]*\.)?(?:exclude|force|forcedModules|substitute|resolutionStrategy"
-                       r"|modules)\b")
-_REF_EXC_CALLS = re.compile(r"\b(?:dependsOn|mustRunAfter|shouldRunAfter|finalizedBy"
-                            r"|evaluationDependsOn\w*)\b")
-_REF_RECEIVER = re.compile(r"""^\s*\.\s*(?:dependencies|projectDir|buildFileName)\b""")
-_MAP_KEY = re.compile(r"""(?<![\w.])["']?(?:group|name)["']?\s*[:=]\s*["']""")
-_ADD_CALL = re.compile(r"(?<![\w])(?:dependencies\s*\.\s*)?add\s*\(")
-_CONFIG_WORD = re.compile(r"""^\s*(?:"([\w.\-]+)"|'([\w.\-]+)'|`([\w.\-]+)`|([A-Za-z_]\w*))""")
-_CONTROL = re.compile(r"^(?:else\s+if|if|else|for|while|when|switch|try|catch|finally|do)\b\s*")
-_WAR_PLUGIN = re.compile(r"""(?<![\w.\-])`?war`?(?![\w.\-])""")
-_APPLY_WAR = re.compile(r"""\bapply\s*\(?\s*plugin\s*[:=]\s*["']war["']""")
-_APPLY_FROM = re.compile(r"""(?<![A-Za-z0-9_])apply\s*\(?\s*from\s*[:=]\s*([^\n;)}]*)""")
-_LITERAL_PATH = re.compile(r"""^\s*(["'])([^"'\\$]+)\1\s*$""")
-_PROJECT_DIR = re.compile(
-    r"""\bproject\(\s*["']:?([\w:.\-/]*)["']\s*\)\s*\.projectDir\s*=\s*"""
-    r"""(?:file\(\s*["']([^"']+)["']\s*\)"""
-    r"""|(?:new\s+)?File\(\s*settingsDir\s*,\s*["']([^"']+)["']\s*\))""")
-_PROJECT_DIR_ANY = re.compile(r"\.projectDir\s*=")
-_BUILD_FILE_NAME = re.compile(
-    r"""(?:rootProject|project\(\s*["']:?([\w:.\-/]*)["']\s*\))\s*\.buildFileName\s*=\s*"""
-    r"""(["'])([^"'$\\]+)\2""")
-_BUILD_FILE_NAME_ANY = re.compile(r"\.buildFileName\s*=")
-_INCLUDE_BUILD = re.compile(r"""\bincludeBuild\s*\(?\s*["']([^"'$]+)["']""")
-_INCLUDE_BUILD_ANY = re.compile(r"\bincludeBuild\b")
-_INCLUDE_ANY = re.compile(r"""\binclude\b\s*\(?\s*([^\s"'(),;])""")
-
-
-def _skip_string(text: str, i: int) -> int:
-    """Index just past the string literal starting at text[i]."""
-    n = len(text)
-    q = text[i]
-    if text.startswith(q * 3, i):
-        end = text.find(q * 3, i + 3)
-        return n if end < 0 else end + 3
-    j = i + 1
-    while j < n and text[j] != q and text[j] != "\n":
-        j += 2 if text[j] == "\\" else 1
-    return min(j + 1, n)
-
-
-def _match_paren(text: str, i: int) -> int:
-    """Index just past the parenthesis that closes the one at text[i]."""
-    depth = 0
-    n = len(text)
-    while i < n:
-        c = text[i]
-        if c in "\"'":
-            i = _skip_string(text, i)
-            continue
-        if c == "(":
-            depth += 1
-        elif c == ")":
-            depth -= 1
-            if depth == 0:
-                return i + 1
-        i += 1
-    return n
-
-
-def _norm_head(head: str) -> str:
-    """Whitespace-normalised block head: `project (':lib')` equals `project(':lib')`."""
-    return re.sub(r"\s*([().])\s*", r"\1", " ".join(head.split()))
-
-
-@dataclass
-class _Scan:
-    blocks: list            # (outer heads, body, body offset) per dependencies block
-    plugin_bodies: list
-    spans: list             # (start, end) of dependencies/plugins/buildscript blocks
-    balanced: bool
-    all_blocks: list        # (start, end, head) of every block
-    bounds: list            # statement start positions, ascending
-
-    def heads_at(self, pos: int) -> tuple[str, ...]:
-        return tuple(h for s, e, h in sorted(self.all_blocks) if s < pos < e)
-
-    def clause_start(self, pos: int) -> int:
-        """Start of the statement (clause) holding `pos`."""
-        return self.bounds[max(0, bisect.bisect_right(self.bounds, pos) - 1)]
-
-
-def _scan_gradle(text: str) -> _Scan:
-    """Brace-aware, string-aware scan of comment-stripped Gradle text."""
-    scan = _Scan([], [], [], True, [], [0])
-    stack: list[tuple[str, int, int, int]] = []  # head, open index, saved paren, saved stmt
-    paren = 0
-    stmt = 0
-    prev = -1
-    i, n = 0, len(text)
-
-    def mark(pos: int) -> None:
-        if pos > scan.bounds[-1]:
-            scan.bounds.append(pos)
-
-    while i < n:
-        c = text[i]
-        if c in "\"'":
-            i = _skip_string(text, i)
-            continue
-        if c in "([":
-            paren += 1
-        elif c in ")]":
-            paren = max(0, paren - 1)
-        elif c == "{":
-            head = _norm_head(text[stmt:i])
-            if not head and prev >= 0:
-                head = _norm_head(text[prev:stmt])
-            stack.append((head, i, paren, stmt))
-            paren, stmt, prev = 0, i + 1, -1
-            mark(stmt)
-        elif c == "}":
-            if not stack:
-                scan.balanced = False
-                stmt, prev = i + 1, -1
-                mark(stmt)
-            else:
-                head, start, saved_paren, saved_stmt = stack.pop()
-                outer = tuple(h for h, _, _, _ in stack)
-                body = text[start + 1:i]
-                scan.all_blocks.append((start, i + 1, head))
-                if _DEPS_HEAD.match(head):
-                    scan.spans.append((start, i + 1))
-                    scan.blocks.append((outer, body, start + 1))
-                elif _PROJECT_DEPS_HEAD.match(head):
-                    scan.spans.append((start, i + 1))
-                    name = _PROJECT_DEPS_HEAD.match(head).group(1)
-                    scan.blocks.append((outer + (f"project('{name}')",), body, start + 1))
-                elif _OTHER_DEPS_HEAD.match(head):
-                    scan.spans.append((start, i + 1))
-                    scan.blocks.append(
-                        (outer + (_OTHER_DEPS_HEAD.match(head).group(1),), body, start + 1))
-                elif head in _IGNORED_HEADS:
-                    scan.spans.append((start, i + 1))
-                    if head == "plugins" and not outer:
-                        scan.plugin_bodies.append(body)
-                paren = saved_paren
-                if saved_paren > 0:
-                    stmt = saved_stmt  # a closure argument: the head continues after it
-                else:
-                    stmt, prev = i + 1, -1
-                    mark(stmt)
-        elif c == ";" and paren == 0:
-            stmt, prev = i + 1, -1
-            mark(stmt)
-        elif c == "\n" and paren == 0:
-            before = text[stmt:i].rstrip()
-            if before and not before.endswith(","):
-                prev, stmt = stmt, i + 1
-                mark(stmt)
-            elif not before:
-                stmt = i + 1
-                mark(stmt)
-        i += 1
-    if stack:
-        scan.balanced = False
-    return scan
-
-
-def _statements(body: str) -> list[tuple[str, list[tuple[str, int]], int]]:
-    """Top-level statements of a block body as (raw text with nested blocks blanked to
-    spaces, nested (body, offset) pairs, offset of the raw text in `body`)."""
-    out: list[tuple[str, list[tuple[str, int]], int]] = []
-    buf: list[str] = []
-    nested: list[tuple[str, int]] = []
-    paren = depth = 0
-    seg = 0
-    nested_start = 0
-    i, n = 0, len(body)
-
-    def flush(end: int) -> None:
-        nonlocal seg
-        raw = "".join(buf)
-        if raw.strip() or nested:
-            out.append((raw, list(nested), seg))
-        buf.clear()
-        nested.clear()
-        seg = end + 1
-
-    while i < n:
-        c = body[i]
-        if c in "\"'":
-            j = _skip_string(body, i)
-            buf.append(body[i:j] if depth == 0 else " " * (j - i))
-            i = j
-            continue
-        if depth == 0:
-            if c in "([":
-                paren += 1
-            elif c in ")]":
-                paren = max(0, paren - 1)
-        if c == "{":
-            depth += 1
-            if depth == 1:
-                nested_start = i + 1
-            buf.append(" ")
-            i += 1
-            continue
-        if c == "}":
-            if depth > 0:
-                depth -= 1
-                if depth == 0:
-                    nested.append((body[nested_start:i], nested_start))
-            buf.append(" ")
-            i += 1
-            continue
-        if depth == 0 and paren == 0 and (c == ";" or c == "\n"):
-            if c == ";" or not "".join(buf).rstrip().endswith(","):
-                flush(i)
-                i += 1
-                continue
-        buf.append(c if depth == 0 else " ")
-        i += 1
-    flush(n)
-    return out
-
-
-def _is_test_config(cfg: str) -> bool:
-    return (cfg.startswith(("test", "androidTest"))
-            or cfg.endswith(("TestImplementation", "TestRuntimeOnly", "TestCompileOnly"))
-            or cfg == "classpath")
-
-
-def _is_config_like(cfg: str, custom: frozenset | set = frozenset()) -> bool:
-    return not _is_test_config(cfg) and bool(_CONFIG_LIKE.search(cfg) or cfg in custom)
-
-
-def _config_name(stmt: str) -> str | None:
-    m = _CONFIG_WORD.match(stmt)
-    if not m:
-        return None
-    cfg = next(g for g in m.groups() if g)
-    if cfg == "add":  # add("testImplementation", "g:a:1"); a non-literal first argument stays "add"
-        rest = stmt[m.end():].lstrip()
-        first = _split_args(rest[1:] if rest.startswith("(") else rest)[0].strip()
-        q = re.match(r"""^(["'])([\w.\-]+)\1$""", first)
-        return q.group(2) if q else cfg
-    return cfg
-
-
-def _strip_control_pos(stmt: str) -> tuple[bool, int]:
-    """(controlled, offset of the statement proper): skips leading if/else/for/when/..."""
-    controlled = False
-    skip = 0
-    while True:
-        rest = stmt[skip:]
-        m = _CONTROL.match(rest.lstrip())
-        if not m:
-            return controlled, skip + (len(rest) - len(rest.lstrip()))
-        controlled = True
-        rest = rest.lstrip()[m.end():]
-        if rest.startswith("("):
-            rest = rest[_match_paren(rest, 0):]
-        skip = len(stmt) - len(rest)
-
-
-def _strip_control(stmt: str) -> tuple[str, bool]:
-    controlled, skip = _strip_control_pos(stmt)
-    return stmt[skip:].strip(), controlled
-
-
-# An entry is ("dep", dep, pos, pos), ("proj", "path"|"typed", value, pos, end), ("unres", text
-# as written, pos, end) for a project reference that is not one string literal, ("udep", dep,
-# None, None) for a dependency with an unknown group, or ("nonlit", text, None, None).
-_Entry = tuple
-
-
-def _logical_line(text: str, i: int) -> tuple[int, int]:
-    """Start and end of the logical line (lines joined after a trailing comma) around i."""
-    start = text.rfind("\n", 0, i) + 1
-    while start > 0 and text[:start - 1].rstrip().endswith(","):
-        start = text.rfind("\n", 0, start - 1) + 1
-    end = text.find("\n", i)
-    while end != -1 and text[start:end].rstrip().endswith(","):
-        end = text.find("\n", end + 1)
-    return start, len(text) if end == -1 else end
-
-
-def _map_dependency(stmt: str) -> _Dep | None:
-    found = {}
-    for key in ("group", "name", "version"):
-        value = r"[^\"']*" if key == "version" else r"[^\"'$]*"
-        m = re.search(r"""(?<![\w.])["']?%s["']?\s*[:=]\s*(["'])(%s)\1""" % (key, value), stmt)
-        if m:
-            found[key] = m.group(2)
-    if "group" in found and "name" in found:
-        return (found["group"], found["name"], found.get("version") or None)
-    return None
-
-
-def _literal_deps(text: str) -> list[tuple[int, _Dep]]:
-    """Every literal dependency in `text` by position: group:artifact[:version] strings and
-    group/name maps in any key order."""
-    out: dict[int, _Dep] = {}
-    for m in _NOTATION.finditer(text):
-        out[m.start()] = (m.group(1), m.group(2), m.group(3) or None)
-    seen: set[int] = set()
-    for m in _MAP_KEY.finditer(text):
-        ws, we = _logical_line(text, m.start())
-        if ws in seen:
-            continue
-        seen.add(ws)
-        dep = _map_dependency(text[ws:we])
-        if dep:
-            out[ws + min(k.start() for k in _MAP_KEY.finditer(text[ws:we]))] = dep
-    return sorted(out.items())
-
-
-def _ref_occurrences(text: str) -> list[_Entry]:
-    """Every project reference in `text`: project(...), findProject(...), projects.x."""
-    out: list[_Entry] = []
-    for m in _CALL_REF.finditer(text):
-        end = _match_paren(text, m.end() - 1)
-        lit = (_LITERAL_ARG.match(text[m.end():max(m.end(), end - 1)])
-               if m.group(1) == "project" else None)
-        if lit:
-            out.append(("proj", "path", lit.group(2), m.start(), end))
-        else:
-            out.append(("unres", text[m.start():end].strip(), m.start(), end))
-    for m in _TYPED_REF.finditer(text):
-        out.append(("proj", "typed", m.group(1), m.start(), m.end()))
-    return out
-
-
-def _shift(entry: _Entry, off: int) -> _Entry:
-    return entry[:-2] + (entry[-2] + off, entry[-1] + off)
-
-
-def _split_args(text: str) -> list[str]:
-    out: list[str] = []
-    cur: list[str] = []
-    depth = 0
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if c in "\"'":
-            j = _skip_string(text, i)
-            cur.append(text[i:j])
-            i = j
-            continue
-        if c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-        if c == "," and depth == 0:
-            out.append("".join(cur))
-            cur = []
-        else:
-            cur.append(c)
-        i += 1
-    out.append("".join(cur))
-    return out
-
-
-def _dependency_args(stmt: str) -> list[str] | None:
-    """Arguments of a statement that declares a dependency, or None when it is not one."""
-    m = _CONFIG_WORD.match(stmt)
-    if not m:
-        return None
-    cfg = next(g for g in m.groups() if g)
-    rest = stmt[m.end():].strip()
-    if not rest or not (rest[0] in "(\"'$_[" or rest[0].isalnum()):
-        return None  # `x = ...`, `a.b()`, a bare word
-    if rest[0] == "(":
-        end = _match_paren(rest, 0)
-        if not rest[end:].strip():
-            rest = rest[1:end - 1]
-    args = _split_args(rest)
-    return args[1:] if cfg == "add" else args
-
-
-def _classify_args(args: list[str]) -> list[_Entry]:
-    """Entries for the arguments that are not fully literal."""
-    out: list[_Entry] = []
-    mapped: dict[str, str] = {}
-    mapped_text: list[str] = []
-
-    def shown(text: str) -> str:
-        return re.sub(r"\s+", " ", text)
-
-    for raw in args:
-        arg = raw.strip()
-        if not arg or arg.startswith(_NON_DEP_CALLS):
-            continue
-        pm = re.match(r"^(?:platform|enforcedPlatform)\s*\((.*)\)$", arg, re.S)
-        if pm:
-            out.extend(_classify_args(_split_args(pm.group(1))))
-            continue
-        q = re.match(r"""^(["'])(.*)\1$""", arg, re.S)
-        if q:
-            body = q.group(2)
-            parts = body.split(":")
-            if len(parts) < 2:
-                if "$" in body:
-                    out.append(("nonlit", shown(arg), None, None))
-                continue
-            if _PLAIN.match(parts[0]) and _PLAIN.match(parts[1]):
-                continue  # fully literal group and artifact (the version may be interpolated)
-            if _PLAIN.match(parts[1]):
-                ver = parts[2].split("@")[0] if len(parts) > 2 and "$" not in parts[2] else None
-                out.append(("udep", ("", parts[1], ver or None), None, None))
-            out.append(("nonlit", shown(arg), None, None))
-            continue
-        k = re.match(r"""^["']?(\w+)["']?\s*[:=]\s*(.*)$""", arg, re.S)
-        if k:
-            if k.group(1) in ("group", "name", "version"):
-                mapped[k.group(1)] = k.group(2).strip()
-                mapped_text.append(arg)
-            elif k.group(1) not in _IGNORED_KEYS:
-                out.append(("nonlit", shown(arg), None, None))
-            continue
-        out.append(("nonlit", shown(arg), None, None))
-    if "group" in mapped or "name" in mapped:
-        group = _LITERAL_STR.match(mapped.get("group", ""))
-        name = _LITERAL_STR.match(mapped.get("name", ""))
-        if not (group and name):
-            if name:
-                version = _LITERAL_STR.match(mapped.get("version", ""))
-                out.append(("udep", ("", name.group(2), version.group(2) if version else None),
-                            None, None))
-            out.append(("nonlit", shown(", ".join(mapped_text)), None, None))
-    return out
-
-
-def _analyze(stmt: str, custom: frozenset | set = frozenset()) -> list[_Entry]:
-    """Non-literal notations of ONE statement: only a statement that starts with a
-    configuration-like name (or `add(<configuration>, ...)`) is analysed."""
-    cfg = _config_name(stmt)
-    if cfg is None or (cfg != "add" and not _is_config_like(cfg, custom)):
-        return []
-    args = _dependency_args(stmt)
-    return _classify_args(args) if args else []
-
-
-def _statement_entries(stmt: str, analyze: bool = False, custom: frozenset | set = frozenset(),
-                       base: int = 0) -> tuple[list[_Entry], bool]:
-    """(entries, controlled) of one statement whose first character sits at `base`;
-    `controlled` when an if/else/... prefix guards it."""
-    controlled, skip = _strip_control_pos(stmt)
-    rest = stmt[skip:]
-    off = base + skip
-    if _EXC_STMT.match(rest.strip()):
-        return [], controlled
-    cfg = _config_name(rest)
-    if cfg is not None and _is_test_config(cfg):
-        return [], controlled
-    entries: list[_Entry] = [("dep", d, off + p, off + p) for p, d in _literal_deps(rest)]
-    entries.extend(_shift(e, off) for e in _ref_occurrences(rest))
-    if analyze:
-        entries.extend(_analyze(rest.strip(), custom))
-    return entries, controlled
-
-
-_CERTAIN_CONFIGS = frozenset({"implementation", "api", "compile", "runtime", "runtimeOnly"})
-
-
-def _literal_args(args: list[str]) -> bool:
-    """True when every argument is a complete literal dependency (string notation, list of
-    them, group/name map, or one literal project reference); nothing else."""
-    mapped: dict[str, str] = {}
-    seen = False
-    for raw in args:
-        arg = raw.strip()
-        if not arg:
-            continue
-        seen = True
-        q = re.match(r"""^(["'])(.*)\1$""", arg, re.S)
-        if q:
-            parts = q.group(2).split(":")
-            if len(parts) >= 2 and _PLAIN.match(parts[0]) and _PLAIN.match(parts[1]):
-                continue
-            return False
-        if arg.startswith("[") and arg.endswith("]"):
-            if not _literal_args(_split_args(arg[1:-1])):
-                return False
-            continue
-        refs = _ref_occurrences(arg)
-        if refs:
-            e = refs[0]
-            if len(refs) == 1 and e[0] == "proj" and e[3] == 0 and e[4] == len(arg):
-                continue
-            return False
-        k = re.match(r"""^["']?(\w+)["']?\s*[:=]\s*(.*)$""", arg, re.S)
-        if k and k.group(1) in ("group", "name", "version"):
-            mapped[k.group(1)] = k.group(2).strip()
-            continue
-        if k and k.group(1) in _IGNORED_KEYS:
-            continue
-        return False
-    if mapped:
-        return bool(_LITERAL_STR.match(mapped.get("group", "")) and _LITERAL_STR.match(mapped.get("name", "")))
-    return seen
-
-
-def _certain_shape(stmt: str) -> bool:
-    """One of implementation/api/compile/runtime/runtimeOnly applied to complete literal
-    dependencies only. Anything else may not be on the production runtime classpath, or may
-    not be a dependency on what it names (a BOM), so it is never certain."""
-    m = _CONFIG_WORD.match(stmt)
-    if not m or next(g for g in m.groups() if g) not in _CERTAIN_CONFIGS:
-        return False
-    args = _dependency_args(stmt)
-    return bool(args) and _literal_args(args)
-
-
-def _block_entries(body: str, base: int = 0, certain: bool = True, out: list | None = None,
-                   custom: frozenset | set = frozenset()) -> list:
-    """(entry, certain) for the statements of a dependencies body at offset `base` in its
-    text. Every nested block is uncertain, except `constraints {}` (it adds nothing)."""
-    out = [] if out is None else out
-    for raw, nested, seg in _statements(body):
-        entries, controlled = _statement_entries(raw, True, custom, base + seg)
-        direct = certain and not controlled and _certain_shape(_strip_control(raw)[0])
-        out.extend((e, direct) for e in entries)
-        if not nested or _strip_control(raw)[0] == "constraints":
-            continue
-        for nbody, noff in nested:
-            _block_entries(nbody, base + noff, False, out, custom)
-    return out
-
-
-def _clause_excluded(clause: str) -> bool:
-    """A statement that names a test/classpath configuration, `exclude`, `force`, ..."""
-    c, _ = _strip_control(clause)
-    if _EXC_STMT.match(c):
-        return True
-    m = re.search(r"""\badd\s*\(\s*["']([\w.\-]+)["']""", c)
-    if m and _is_test_config(m.group(1)):
-        return True
-    cfg = _config_name(c)
-    return bool(cfg and _is_test_config(cfg))
-
-
-def _head_excluded(scan: _Scan, pos: int) -> bool:
-    return any((m := re.match(r"\w+", h)) and m.group(0) in _EXCLUDED_HEADS
-               for h in scan.heads_at(pos))
-
-
-def _dep_excluded(text: str, scan: _Scan, pos: int) -> bool:
-    return _head_excluded(scan, pos) or _clause_excluded(text[scan.clause_start(pos):pos])
-
-
-def _ref_excluded(text: str, scan: _Scan, pos: int, end: int) -> bool:
-    """Block heads, `.dependencies`/`.projectDir` receivers, task ordering, test configs."""
-    if _REF_RECEIVER.match(text[end:]):
-        return True
-    clause = text[scan.clause_start(pos):pos]
-    if not _strip_control(clause)[0] and re.match(r"\s*\{", text[end:]):
-        return True  # a block head is never a dependency
-    return (_head_excluded(scan, pos) or bool(_REF_EXC_CALLS.search(clause))
-            or _clause_excluded(clause))
-
-
-def _custom_configs(text: str, scan: _Scan) -> set[str]:
-    """Names declared under `configurations {}`."""
-    names: set[str] = set()
-    for s, e, head in scan.all_blocks:
-        if head not in ("configurations", "project.configurations"):
-            continue
-        body = text[s + 1:e - 1]
-        names.update(re.findall(r"""(?:create|register|maybeCreate|getByName)\(\s*["'](\w+)["']""",
-                                body))
-        for raw, _, _ in _statements(body):
-            m = re.match(r"\s*(\w+)\s*$", raw)
-            if m:
-                names.add(m.group(1))
-    return names
-
-
-def _loose_adds(text: str, scan: _Scan, custom) -> list[tuple[int, _Entry]]:
-    """Non-literal entries of `add(<configuration>, ...)` calls outside dependencies blocks."""
-    out: list[tuple[int, _Entry]] = []
-    for m in _ADD_CALL.finditer(text):
-        if any(s <= m.start() < e for s, e in scan.spans):
-            continue
-        add_at = m.start() + m.group(0).index("add")
-        stmt = text[add_at:_match_paren(text, m.end() - 1)]
-        if not m.group(0).startswith("dependencies") and _config_name(stmt) == "add":
-            continue  # some unrelated .add(...)
-        out.extend((m.start(), e) for e in _analyze(stmt, custom))
-    return out
-
-
-def _loose_nonlit(text: str, custom) -> list[tuple[int, _Entry]]:
-    """Non-literal entries of a file whose braces cannot be matched."""
-    flat = text.replace("{", "\n").replace("}", "\n")
-    return [(None, e) for raw, _, _ in _statements(flat)
-            for e in _analyze(_strip_control(raw)[0], custom)]
-
-
-def _entry_excluded(text: str, scan: _Scan, entry: _Entry) -> bool:
-    pos = entry[-2]
-    if pos is None:
-        return False
-    if entry[0] == "dep":
-        return _dep_excluded(text, scan, pos)
-    return _ref_excluded(text, scan, pos, entry[-1])
-
-
-def _classify_heads(outer: tuple[str, ...]) -> tuple[str, str]:
-    """How a dependencies block nested in `outer` heads is owned."""
-    if any(h in _IGNORED_HEADS for h in outer):
-        return "ignore", ""
-    if not outer:
-        return "own", ""
-    if outer == ("allprojects",):
-        return "allprojects", ""
-    if outer == ("subprojects",):
-        return "subprojects", ""
-    if len(outer) == 1:
-        m = _PROJECT_HEAD.match(outer[0])
-        if m:
-            return "project", m.group(1)
-    return "other", ""
-
-
-def _camel(segment: str) -> str:
-    parts = [p for p in re.split(r"[-_]", segment) if p]
-    return "".join(p if k == 0 else p[:1].upper() + p[1:] for k, p in enumerate(parts))
-
-
-def _gradle_plugin_war(plugin_bodies: list[str], text: str) -> bool:
-    return any(_WAR_PLUGIN.search(b) for b in plugin_bodies) or bool(_APPLY_WAR.search(text))
-
-
-def _catalog_aliases(text: str) -> list[str]:
-    return sorted(set(_CATALOG.findall(text)))
-
-
-def _gradle_includes(text: str) -> list[tuple[tuple[str, ...], str]]:
-    """`include` entries as (project path, default dir)."""
-    found: list[tuple[tuple[str, ...], str]] = []
-    for group in _INCLUDE.findall(text):
-        for raw in _QUOTED.findall(group):
-            parts = tuple(p for p in raw.strip().split(":") if p)
-            if parts:
-                found.append((parts, "/".join(parts)))
-    return found
-
-
 def _is_test_path(rel_in_module: str) -> bool:
     for root in _TEST_ROOTS:
         if rel_in_module == root or rel_in_module.startswith(root + "/"):
@@ -1009,39 +305,6 @@ def _read_build_file(path: Path) -> str | None:
         return path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return None
-
-
-def _gradle_settings(rel: str, base: str, text: str, notes: list[str]):
-    """Parse one settings file: (includes, renames, included builds).
-
-    includes: (project path, dir relative to the scan root or None when it escapes the
-    root, dir as written); renames: project path -> literal build file name; included
-    builds: directories as written to `includeBuild`."""
-    remaps: dict[tuple[str, ...], str] = {}
-    for m in _PROJECT_DIR.finditer(text):
-        parts = tuple(p for p in m.group(1).split(":") if p)
-        remaps[parts] = m.group(2) or m.group(3)
-    if len(_PROJECT_DIR_ANY.findall(text)) > len(_PROJECT_DIR.findall(text)):
-        notes.append(f"{rel}: projectDir remap not understood; project locations may be wrong")
-    if any(m.group(1) not in "\"'" for m in _INCLUDE_ANY.finditer(text)):
-        notes.append(f"{rel}: include with a non-literal argument not resolved")
-    renames: dict[tuple[str, ...], str] = {}
-    for m in _BUILD_FILE_NAME.finditer(text):
-        renames[tuple(p for p in (m.group(1) or "").split(":") if p)] = m.group(3)
-    if len(_BUILD_FILE_NAME_ANY.findall(text)) > len(_BUILD_FILE_NAME.findall(text)):
-        notes.append(f"{rel}: buildFileName with a non-literal value not resolved; "
-                     "build files may be wrong")
-    included = [m.group(1) for m in _INCLUDE_BUILD.finditer(text)]
-    for name in included:
-        notes.append(f"{rel}: includeBuild '{name}': composite-build substitution is not modelled")
-    if len(_INCLUDE_BUILD_ANY.findall(text)) > len(included):
-        notes.append(f"{rel}: includeBuild with a non-literal argument not resolved; "
-                     "composite-build substitution is not modelled")
-    includes = []
-    for path, default_dir in _gradle_includes(text):
-        written = remaps.get(path, default_dir)
-        includes.append((path, _rel_join(base, written), written))
-    return includes, renames, included
 
 
 _WELL_KNOWN_PARENTS = (("org.springframework.boot", "spring-boot-starter-parent"),
@@ -1122,12 +385,19 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         if text is None:
             notes.append(f"{rel}: settings file could not be read; included modules unknown")
             continue
-        text = _strip_gradle_comments(text)
-        includes, renames_of[sdir], included = _gradle_settings(rel, sdir, text, notes)
+        parsed = gradle.scan_settings(text, rel.endswith(".kts"))
+        for msg in parsed.issues:
+            notes.append(f"{rel}: {msg}")
+        renames_of[sdir] = parsed.renames
+        included = parsed.included
         for inc in included:
             inc_dir = _rel_join(sdir, inc)
             if inc_dir is not None and (root / inc_dir).is_dir():
                 included_of.setdefault(sdir, []).append(inc_dir)
+        includes = []
+        for ipath, default_dir in parsed.includes:
+            written = parsed.remaps.get(ipath, default_dir)
+            includes.append((ipath, _rel_join(sdir, written), written))
         for path, dir_rel, written in includes:
             if dir_rel is None:
                 notes.append(f"{rel}: included module '{written}' could not be resolved "
@@ -1214,7 +484,7 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             return paths.get(tuple(p for p in value.split(":") if p))
         segs = value.split(".")
         found = [d for p, d in paths.items()
-                 if p and len(p) == len(segs) and all(_camel(x) == y for x, y in zip(p, segs))]
+                 if p and len(p) == len(segs) and all(gradle.camel(x) == y for x, y in zip(p, segs))]
         return found[0] if len(found) == 1 else None
 
     # -- per-module facts --------------------------------------------------
@@ -1254,29 +524,27 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 external[dir_rel] = _external_parent(poms[cur])
             cur = nxt
 
-    def deliver(target: str, entries: list[_Entry], bucket: str, bases: list[str]) -> None:
-        for e in entries:
-            if e[0] == "dep":
-                {"own": own, "inherited": inherited, "uncertain": uncertain}[bucket][target].append(e[1])
-            elif e[0] == "udep":
-                uncertain[target].append(e[1])
-            elif e[0] == "unres":
-                unresolved[target].append(e[1])
+    def deliver(target: str, c: gradle.Claim, bucket: str, bases: list[str]) -> None:
+        if c.kind == "dep":
+            {"own": own, "inherited": inherited, "uncertain": uncertain}[bucket][target].append(c.dep)
+        elif c.kind == "unres":
+            unresolved[target].append(c.text)
+        else:
+            kind, value = c.ref
+            found = [resolve_project(b, kind, value) for b in bases]
+            dirs = sorted({d for d in found if d is not None and d != target})
+            if not any(found):
+                unresolved[target].append(value if kind == "path" else f"projects.{value}")
+            elif all(found) and len(set(found)) == 1 and bucket != "uncertain":
+                pdeps[target].extend(dirs)
             else:
-                found = [resolve_project(b, e[1], e[2]) for b in bases]
-                dirs = sorted({d for d in found if d is not None and d != target})
-                if not any(found):
-                    unresolved[target].append(e[2] if e[1] == "path" else f"projects.{e[2]}")
-                elif all(found) and len(set(found)) == 1 and bucket != "uncertain":
-                    pdeps[target].extend(dirs)
-                else:
-                    pdeps_unc[target].extend(dirs)
+                pdeps_unc[target].extend(dirs)
 
     def below(decl: str) -> list[tuple[str, str]]:
         return [(m, r) for m in sorted(mod_dirs) if (r := relation(decl, m))]
 
     def place(dir_rel: str, outer: tuple[str, ...], rel: str) -> list[tuple[str, str]]:
-        kind, arg = _classify_heads(outer)
+        kind, arg = gradle.classify_heads(outer)
         if kind == "ignore":
             return []
         if kind == "own":
@@ -1294,20 +562,6 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                  "dependencies treated as uncertain")
         return [(dir_rel, "uncertain")] + [(t, "uncertain") for t, _ in below(dir_rel)]
 
-    nonlit: dict[str, list[str]] = {}
-
-    def contribute(dir_rel: str, rel: str, outer: tuple[str, ...], items: list,
-                   forced: bool) -> None:
-        bases = bases_of(dir_rel)
-        if _classify_heads(outer)[0] != "ignore":
-            for entry, _ in items:
-                if entry[0] == "nonlit":
-                    nonlit.setdefault(rel, []).append(entry[1])
-        items = [(e, c) for e, c in items if e[0] != "nonlit"]
-        for target, bucket in place(dir_rel, outer, rel):
-            for entry, certain in items:
-                deliver(target, [entry], bucket if certain and not forced else "uncertain", bases)
-
     build_files: dict[str, str] = {}
     gradle_scans: dict[str, tuple] = {}
     for dir_rel in sorted(mod_dirs):
@@ -1324,63 +578,45 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             if raw is None:
                 notes.append(f"{prefix + cand}: build file could not be read; dependencies unknown")
                 break
-            text = _strip_gradle_comments(raw)
-            aliases = _catalog_aliases(text)
-            if aliases:
+            scan = gradle.scan_build(raw, cand.endswith(".kts"))
+            if scan.aliases:
                 notes.append(f"{prefix + cand}: version-catalog dependencies not "
-                             f"resolved ({', '.join(aliases)})")
-            gradle_scans[dir_rel] = (prefix + cand, text, _scan_gradle(text))
+                             f"resolved ({', '.join(scan.aliases)})")
+            gradle_scans[dir_rel] = (prefix + cand, scan)
             break
 
-    def handle_text(dir_rel: str, rel: str, text: str, scan: _Scan,
-                    extra_outer: tuple[str, ...], forced: bool, visited: set[str]) -> None:
-        custom = _custom_configs(text, scan)
-        placed: set[int] = set()
-        if scan.balanced:
-            for outer, body, off in scan.blocks:
-                items = [(e, c) for e, c in _block_entries(body, off, True, None, custom)
-                         if not _entry_excluded(text, scan, e)]
-                placed.update(e[-2] for e, _ in items if e[-2] is not None)
-                contribute(dir_rel, rel, extra_outer + outer, items, forced)
-            extra = _loose_adds(text, scan, custom)
-        else:
+    nonlit: dict[str, list[str]] = {}
+
+    def handle_scan(dir_rel: str, rel: str, scan: gradle.BuildScan, extra_outer: tuple[str, ...],
+                    forced: bool, visited: set[str]) -> None:
+        if not scan.balanced:
             note(f"{rel}: build file braces are unbalanced; dependencies treated as uncertain")
-            extra = _loose_nonlit(text, custom)
-        # Accounting: every literal dependency and project reference of the text is placed
-        # above, excluded for a named reason, or uncertain here (for this module and the
-        # modules below it).
-        leftovers: list[tuple[int | None, _Entry]] = [
-            (pos, ("dep", dep, pos, pos)) for pos, dep in _literal_deps(text)
-            if pos not in placed and not _dep_excluded(text, scan, pos)]
-        leftovers += [(e[-2], e) for e in _ref_occurrences(text)
-                      if e[-2] not in placed and not _ref_excluded(text, scan, e[-2], e[-1])]
-        leftovers += extra
+        nonlit.setdefault(rel, []).extend(scan.nonlit)
         bases = bases_of(dir_rel)
-        default = [t for t, _ in place(dir_rel, extra_outer + ("?",), rel)]
-        for owner_pos, entry in leftovers:
-            if entry[0] == "nonlit":
-                nonlit.setdefault(rel, []).append(entry[1])
-                continue
-            targets = default
-            if owner_pos is not None:  # project(':x').dependencies.add(...): x owns it
-                clause = _strip_control(text[scan.clause_start(owner_pos):owner_pos])[0]
-                om = _OWNER_RECEIVER.match(clause)
-                owner = (build_paths.get(build_root_of(dir_rel), {}).get(
-                    tuple(p for p in om.group(1).split(":") if p)) if om else None)
+        placements: dict[tuple, list] = {}
+        for c in scan.claims:
+            if c.placed:
+                outer = extra_outer + c.heads
+            else:
+                outer = extra_outer + ("?",)
+            targets = placements.get(outer)
+            if targets is None:
+                targets = placements[outer] = place(dir_rel, outer, rel)
+            if not c.placed and c.receiver is not None:
+                owner = build_paths.get(build_root_of(dir_rel), {}).get(
+                    tuple(p for p in c.receiver.split(":") if p))
                 if owner is not None:
-                    targets = [owner]
-            for target in targets:
-                deliver(target, [entry], "uncertain", bases)
-        for m in _APPLY_FROM.finditer(text):
-            outer = extra_outer + scan.heads_at(m.start())
-            if any(h in _IGNORED_HEADS for h in outer):
+                    targets = [(owner, "uncertain")]
+            for target, bucket in targets:
+                deliver(target, c, bucket if c.certain and not forced else "uncertain", bases)
+        for ap in scan.applies:
+            outer = extra_outer + ap.heads
+            if any(h in ("buildscript", "plugins", "pluginManagement") for h in outer):
                 continue
-            arg = m.group(1).strip()
-            lit = _LITERAL_PATH.match(arg)
-            if not lit:
-                note(f"{rel}: apply from with a non-literal target not followed ({arg})")
+            if ap.literal is None:
+                note(f"{rel}: apply from with a non-literal target not followed ({ap.written})")
                 continue
-            target = lit.group(2)
+            target = ap.literal
             if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", target):
                 note(f"{rel}: apply from '{target}' not followed (remote script)")
                 continue
@@ -1397,14 +633,13 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             if raw is None:
                 note(f"{rel}: apply from '{target}' not followed (could not be read)")
                 continue
-            ttext = _strip_gradle_comments(raw)
-            handle_text(dir_rel, target_rel, ttext, _scan_gradle(ttext), outer, True,
-                        visited | {target_rel})
+            handle_scan(dir_rel, target_rel, gradle.scan_build(raw, target_rel.endswith(".kts")),
+                        outer, True, visited | {target_rel})
 
-    for dir_rel, (rel, text, scan) in gradle_scans.items():
-        if _gradle_plugin_war(scan.plugin_bodies, text):
+    for dir_rel, (rel, scan) in gradle_scans.items():
+        if scan.war:
             packaging[dir_rel] = "war"
-        handle_text(dir_rel, rel, text, scan, (), False, {rel})
+        handle_scan(dir_rel, rel, scan, (), False, {rel})
 
     for rel, shown in nonlit.items():
         notes.append(f"{rel}: dependency notations not resolved: "
