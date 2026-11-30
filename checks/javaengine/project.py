@@ -331,9 +331,9 @@ def _pom_group_id(pom: ET.Element) -> str | None:
     return None
 
 
-def _pom_parent_dir(dir_rel: str, pom: ET.Element, poms: dict[str, ET.Element]) -> str | None:
-    """Dir of the module POM this POM names as its <parent>, or None. Only the
-    <relativePath> (default ../pom.xml) is followed, and the artifactId must match."""
+def _pom_parent_target(dir_rel: str, pom: ET.Element) -> tuple[str, str] | None:
+    """(dir, artifactId) the <parent> of this POM points at through its <relativePath> (default
+    ../pom.xml), or None when it points at no directory of the tree."""
     for parent in _children(pom, "parent"):
         artifact = _child_text(parent, "artifactId")
         if not artifact:
@@ -350,12 +350,17 @@ def _pom_parent_dir(dir_rel: str, pom: ET.Element, poms: dict[str, ET.Element]) 
             target = _rel_join(dir_rel, posixpath.dirname(rel) or ".")
         else:
             target = _rel_join(dir_rel, rel)
-        if target is None or target not in poms:
-            return None
-        if _child_text(poms[target], "artifactId") != artifact:
-            return None
-        return target
+        return (target, artifact) if target is not None else None
     return None
+
+
+def _pom_parent_dir(dir_rel: str, pom: ET.Element, poms: dict[str, ET.Element]) -> str | None:
+    """Dir of the module POM this POM names as its <parent>, or None. Only the
+    <relativePath> (default ../pom.xml) is followed, and the artifactId must match."""
+    got = _pom_parent_target(dir_rel, pom)
+    if got is None or got[0] not in poms:
+        return None
+    return got[0] if _child_text(poms[got[0]], "artifactId") == got[1] else None
 
 
 def _pom_source_dir(pom: ET.Element) -> str | None:
@@ -475,6 +480,53 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
 
     add_maven("")
 
+    def apply_settings(sdir: str, rel: str, top: gradle.Settings, kts: bool) -> None:
+        """Read the scripts a settings file applies (a literal path, or `$rootDir/...` and its kin): what they
+        include or remap is added to `top`. The module flag stays: nothing here is certain."""
+        seen = {rel}
+        queue = [(rel, top)]
+        while queue:
+            owner, cur = queue.pop(0)
+            for ap in cur.applies:
+                if ap.literal is None:
+                    notes.append(f"{owner}: apply from with a non-literal target not followed ({ap.written})")
+                    continue
+                if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", ap.literal):
+                    notes.append(f"{owner}: apply from '{ap.literal}' not followed (remote script)")
+                    continue
+                target = _rel_join(sdir, ap.literal)
+                if target is None:
+                    notes.append(f"{owner}: apply from '{ap.literal}' not followed (outside the scan root)")
+                    continue
+                if target not in all_files:
+                    notes.append(f"{owner}: apply from '{target}' not followed (file not found)")
+                    continue
+                if target in seen:
+                    continue
+                if len(seen) > _MAX_APPLY_DEPTH:
+                    notes.append(f"{owner}: apply from '{target}' not followed (more than {_MAX_APPLY_DEPTH} scripts)")
+                    continue
+                seen.add(target)
+                raw = _read_build_file(root / target)
+                if raw is None:
+                    notes.append(f"{owner}: apply from '{target}' not followed (could not be read)")
+                    continue
+                try:
+                    extra = gradle.scan_settings(raw, target.endswith(".kts"))
+                except Exception as exc:
+                    notes.append(f"{target}: could not be scanned ({type(exc).__name__}); its includes are unknown")
+                    continue
+                for msg in extra.issues:
+                    notes.append(f"{target}: {msg}")
+                if not extra.balanced:
+                    notes.append(f"{target}: braces are unbalanced; included modules may be incomplete")
+                top.includes.extend(extra.includes)
+                top.remaps.update(extra.remaps)
+                top.renames.update(extra.renames)
+                top.included.extend(extra.included)
+                top.catalogs.extend(c for c in extra.catalogs if c not in top.catalogs)
+                queue.append((target, extra))
+
     # settings.gradle(.kts) at the root and in subdirectories: each is its own build.
     settings_files: dict[str, str] = {}
     for rel in sorted(all_files):
@@ -509,6 +561,11 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                                   "its dependencies are unknown")
             notes.append(settings_bad[sdir])
             continue
+        if parsed.apply_tokens:
+            settings_bad.setdefault(sdir, f"{rel}: settings file uses apply (a script or plugin); the modules it includes "
+                                          "or remaps may be missing")
+            notes.append(settings_bad[sdir])
+            apply_settings(sdir, rel, parsed, rel.endswith(".kts"))
         for msg in parsed.issues:
             notes.append(f"{rel}: {msg}")
         if not parsed.balanced:
@@ -658,11 +715,19 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
         uncertain[dir_rel].extend(pom_own[dir_rel][1])
         packaging[dir_rel] = _pom_packaging(pom)
         group_ids[dir_rel] = _pom_group_id(pom)
+    broken = {d for d, rel in mod_dirs.items() if rel and d not in poms}    # a POM that could not be parsed
+
+    def broken_parent(dir_rel: str, pom: ET.Element) -> str | None:
+        """The POM of the local parent that cannot be parsed, if this POM names one."""
+        got = _pom_parent_target(dir_rel, pom)
+        return mod_dirs[got[0]] if got is not None and got[0] in broken else None
+
     for dir_rel, pom in poms.items():
         visited = {dir_rel}
         chain = [dir_rel]
         cur = _pom_parent_dir(dir_rel, pom, poms)
-        if cur is None:
+        bad = broken_parent(dir_rel, pom)
+        if cur is None and bad is None:
             ext = _external_parent(pom)
             if ext:
                 external[dir_rel] = ext
@@ -674,9 +739,15 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
             inherited[dir_rel].extend(pom_own[cur][0])
             uncertain[dir_rel].extend(pom_own[cur][1])
             nxt = _pom_parent_dir(cur, poms[cur], poms)
-            if nxt is None and external[dir_rel] is None:
+            bad = bad or broken_parent(cur, poms[cur])
+            if nxt is None and bad is None and external[dir_rel] is None:
                 external[dir_rel] = _external_parent(poms[cur])
             cur = nxt
+        if bad is not None:
+            text = (f"{mod_dirs[dir_rel]}: parent {bad} could not be parsed; "
+                    "the dependencies it adds are unknown")
+            notes.append(text)
+            mark_unreadable([dir_rel], text)
         managed: dict[tuple[str, str], list[_ExclTuple]] = {}
         for d in chain:
             for ga, excl in pom_managed[d].items():

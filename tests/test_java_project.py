@@ -2502,3 +2502,255 @@ def test_the_old_non_literal_note_still_covers_a_real_non_literal_target(tmp_pat
     m = fresh_model(tmp_path)
     assert any("apply from with a non-literal target not followed" in n for n in m.notes)
     assert {x.dir: x for x in m.modules}[""].build_unreadable
+
+
+# == Task 1b, section E: other gaps ===============================================================================================
+
+# -- E1: apply in a settings file ---------------------------------------------------------------------------------
+
+def _settings_tree(settings, name="settings.gradle", extra=None):
+    # b and x are directories without a build file: they are modules only when settings includes them
+    files = {name: settings, "a/build.gradle": "", "b/p.txt": "", "x/p.txt": "",
+             "gradle/extra.gradle": "include 'x'\nproject(':a').projectDir = file('a')"}
+    files.update(extra or {})
+    return files
+
+
+_SETTINGS_APPLIES = {
+    "from": ("include 'a', 'b'\napply from: 'gradle/extra.gradle'", "settings.gradle", True),
+    "from-root": ("include 'a', 'b'\napply from: \"$rootDir/gradle/extra.gradle\"", "settings.gradle", True),
+    "from-settings-dir": ("include 'a', 'b'\napply from: \"$settingsDir/gradle/extra.gradle\"", "settings.gradle", True),
+    "from-file": ("include 'a', 'b'\napply from: file('gradle/extra.gradle')", "settings.gradle", True),
+    "from-parens": ("include 'a', 'b'\napply(from: 'gradle/extra.gradle')", "settings.gradle", True),
+    "from-block": ("include 'a', 'b'\napply { from 'gradle/extra.gradle' }", "settings.gradle", True),
+    "kotlin-from": ('include("a", "b")\napply(from = "gradle/extra.gradle")', "settings.gradle.kts", True),
+    "kotlin-block": ('include("a", "b")\napply { from("gradle/extra.gradle") }', "settings.gradle.kts", True),
+    "kotlin-root": ('include("a", "b")\napply(from = "$rootDir/gradle/extra.gradle")', "settings.gradle.kts", True),
+    "plugin": ("include 'a', 'b'\napply plugin: 'com.example.plugin'", "settings.gradle", False),
+    "kotlin-plugin": ('include("a", "b")\napply<SomePlugin>()', "settings.gradle.kts", False),
+    "non-literal": ("include 'a', 'b'\napply from: scriptName", "settings.gradle", False),
+    "missing": ("include 'a', 'b'\napply from: 'gradle/gone.gradle'", "settings.gradle", False),
+    "conditional": ("include 'a', 'b'\nif (x) { apply from: 'gradle/extra.gradle' }", "settings.gradle", True),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_SETTINGS_APPLIES))
+def test_an_apply_in_settings_is_a_note_and_flags_every_module_of_the_build(tmp_path, name):
+    settings, fname, followed = _SETTINGS_APPLIES[name]
+    write_tree(tmp_path, _settings_tree(settings, fname))
+    model = fresh_model(tmp_path)
+    mods = {m.dir: m for m in model.modules}
+    assert any(n.startswith(fname) and "apply" in n for n in model.notes), model.notes
+    assert all(m.build_unreadable for m in mods.values()), {d: m.build_unreadable for d, m in mods.items()}
+    assert ("x" in mods) == followed        # the includes of a followable script are added, the flag is kept
+
+
+def test_a_nested_build_is_not_flagged_by_the_settings_of_another_build(tmp_path):
+    files = _settings_tree("include 'a'\napply plugin: 'p'")
+    files.update({"n/settings.gradle": "include 'm'", "n/m/build.gradle": "", "n/build.gradle": ""})
+    write_tree(tmp_path, files)
+    mods = _mods(tmp_path)
+    assert mods["a"].build_unreadable and mods[""].build_unreadable
+    assert mods["n"].build_unreadable is None and mods["n/m"].build_unreadable is None
+
+
+def test_the_remaps_of_an_applied_settings_script_are_additions(tmp_path):
+    files = _settings_tree("include 'a', 'b'\napply from: 'gradle/extra.gradle'",
+                           extra={"gradle/extra.gradle": "project(':b').projectDir = file('moved/b')\ninclude 'x'",
+                                  "moved/b/p.txt": "", "build.gradle": "dependencies { implementation project(':b') }"})
+    write_tree(tmp_path, files)
+    mods = _mods(tmp_path)
+    assert {"a", "moved/b", "x"} <= set(mods) and "b" not in mods
+    assert mods[""].project_deps == ["moved/b"]
+    assert all(m.build_unreadable for m in mods.values())
+
+
+def test_applied_settings_scripts_that_apply_each_other_are_read_once(tmp_path):
+    files = _settings_tree("include 'a'\napply from: 'gradle/one.gradle'",
+                           extra={"gradle/one.gradle": "apply from: 'gradle/two.gradle'\ninclude 'x'",
+                                  "gradle/two.gradle": "apply from: 'gradle/one.gradle'\ninclude 'b'"})
+    write_tree(tmp_path, files)
+    model = fresh_model(tmp_path)
+    mods = {m.dir: m for m in model.modules}
+    assert {"a", "x"} <= set(mods) and all(m.build_unreadable for m in mods.values())
+
+
+@pytest.mark.parametrize("settings", [
+    "include 'a', 'b'\n// apply from: 'gradle/extra.gradle'",
+    "include 'a', 'b'\nrootProject.name = 'apply from: x'",
+    "include 'a', 'b'\napplyFoo()",
+    "include 'a', 'b'\nplugins { id 'com.example.settings' }",
+    "include 'a', 'b'\n/* apply plugin: 'x' */",
+])
+def test_near_miss_settings_without_an_apply_are_not_flagged(tmp_path, settings):
+    write_tree(tmp_path, _settings_tree(settings))
+    model = fresh_model(tmp_path)
+    assert all(m.build_unreadable is None for m in model.modules), settings
+    assert "x" not in {m.dir for m in model.modules}
+
+
+# -- E2: a local parent POM that cannot be parsed ---------------------------------------------------------------------------
+
+_KID = ("<project><parent><groupId>com.example</groupId><artifactId>top</artifactId><version>1</version>"
+        "<relativePath>../pom.xml</relativePath></parent><artifactId>kid</artifactId></project>")
+
+
+def test_children_of_an_unparseable_local_parent_are_unreadable_with_a_note_naming_it(tmp_path):
+    write_tree(tmp_path, {"pom.xml": "<project><artifactId>top</artifactId><modules><module>kid</module></modules>",
+                          "kid/pom.xml": _KID})
+    model = fresh_model(tmp_path)
+    kid = {m.dir: m for m in model.modules}["kid"]
+    assert kid.build_unreadable and "pom.xml" in kid.build_unreadable and "could not be parsed" in kid.build_unreadable
+    assert any(n.startswith("kid/pom.xml") and "parent" in n and "pom.xml could not be parsed" in n for n in model.notes)
+    assert not any("kid/pom.xml: parent" in n and "is not in the scan" in n for n in model.notes)
+    assert kid.packaging_uncertain
+
+
+def test_a_broken_grandparent_makes_the_grandchild_unreadable(tmp_path):
+    mid = ("<project><parent><groupId>com.example</groupId><artifactId>top</artifactId><version>1</version>"
+           "<relativePath>../pom.xml</relativePath></parent><artifactId>mid</artifactId>"
+           "<modules><module>kid</module></modules></project>")
+    kid = _KID.replace("<artifactId>top</artifactId>", "<artifactId>mid</artifactId>")
+    write_tree(tmp_path, {"pom.xml": "<project><artifactId>top</artifactId><modules><module>mid</module></modules>",
+                          "mid/pom.xml": mid, "mid/kid/pom.xml": kid.replace("../pom.xml", "../pom.xml")})
+    mods = _mods(tmp_path)
+    assert mods["mid"].build_unreadable and mods["mid/kid"].build_unreadable
+
+
+def test_near_miss_a_missing_or_good_parent_is_not_a_parse_failure(tmp_path):
+    write_tree(tmp_path / "gone", {"kid/pom.xml": _KID.replace("../pom.xml", "../missing/pom.xml")})
+    model = fresh_model(tmp_path / "gone")
+    assert {m.dir: m for m in model.modules}["kid"].build_unreadable is None
+    assert any("is not in the scan" in n for n in model.notes)
+    write_tree(tmp_path / "good", {"pom.xml": "<project><artifactId>top</artifactId><modules><module>kid</module></modules></project>",
+                                   "kid/pom.xml": _KID})
+    mods = _mods(tmp_path / "good")
+    assert mods["kid"].build_unreadable is None and mods[""].build_unreadable is None
+
+
+def test_near_miss_an_unrelated_broken_pom_does_not_flag_a_sibling(tmp_path):
+    write_tree(tmp_path, {"pom.xml": "<project><artifactId>top</artifactId><modules><module>kid</module><module>bad</module></modules></project>",
+                          "kid/pom.xml": _KID, "bad/pom.xml": "<project><x>"})
+    mods = _mods(tmp_path)
+    assert mods["bad"].build_unreadable and mods["kid"].build_unreadable is None
+
+
+# -- E3: allprojects { p -> ... } ---------------------------------------------------------------------------------------------
+
+_PARAM_FORMS = {
+    "allprojects-param": ("allprojects { p -> p.dependencies { implementation 'g:x:1' } }", "build.gradle",
+                          {"": "dependencies", "a": "inherited", "lib": "inherited"}),
+    "subprojects-param": ("subprojects { project -> project.dependencies { implementation 'g:x:1' } }", "build.gradle",
+                          {"": None, "a": "inherited", "lib": "inherited"}),
+    "param-then-plain": ("subprojects { p -> dependencies { implementation 'g:x:1' } }", "build.gradle",
+                         {"": None, "a": "inherited", "lib": "inherited"}),
+    "multi-line": ("allprojects { p ->\n  p.dependencies {\n    implementation 'g:x:1'\n  }\n}", "build.gradle",
+                   {"": "dependencies", "a": "inherited", "lib": "inherited"}),
+    "kotlin": ('allprojects { p -> p.dependencies { implementation("g:x:1") } }', "build.gradle.kts",
+               {"": "dependencies", "a": "inherited", "lib": "inherited"}),
+    "kotlin-plain": ('subprojects { p -> dependencies { implementation("g:x:1") } }', "build.gradle.kts",
+                     {"": None, "a": "inherited", "lib": "inherited"}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_PARAM_FORMS))
+def test_a_block_with_one_parameter_counts_as_the_plain_block(tmp_path, name):
+    build, fname, expect = _PARAM_FORMS[name]
+    write_tree(tmp_path, dict(_SETTINGS, **{fname: build}))
+    mods = _mods(tmp_path)
+    for d, where in expect.items():
+        m = mods[d]
+        assert m.uncertain_dependencies == [], (name, d)
+        if where == "dependencies":
+            assert _arts(m.dependencies) == ["x"] and m.inherited_dependencies == [], (name, d)
+        elif where == "inherited":
+            assert _arts(m.inherited_dependencies) == ["x"] and m.dependencies == [], (name, d)
+        else:
+            assert m.dependencies == [] and m.inherited_dependencies == [], (name, d)
+
+
+_PARAM_UNCERTAIN = {
+    "reassigned": "allprojects { p -> p = other\n p.dependencies { implementation 'g:x:1' } }",
+    "reassigned-later": "allprojects { p -> p.dependencies { implementation 'g:x:1' }\n p = other }",
+    "reassigned-nested": "allprojects { p -> if (c) { p = other }\n p.dependencies { implementation 'g:x:1' } }",
+    "typed": "allprojects { Project p -> p.dependencies { implementation 'g:x:1' } }",
+    "two-params": "allprojects { p, q -> p.dependencies { implementation 'g:x:1' } }",
+    "parenthesised": "allprojects { (p) -> p.dependencies { implementation 'g:x:1' } }",
+    "another-name": "allprojects { q -> p.dependencies { implementation 'g:x:1' } }",
+    "implicit-it": "allprojects { it.dependencies { implementation 'g:x:1' } }",
+    "param-in-a-call": "allprojects { p -> foo(p).dependencies { implementation 'g:x:1' } }",
+    "other-receiver": "allprojects { p -> p.parent.dependencies { implementation 'g:x:1' } }",
+    "arrow-in-an-argument": "allprojects { foo(a -> b)\n dependencies { implementation 'g:x:1' } }",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_PARAM_UNCERTAIN))
+def test_any_other_block_form_keeps_its_contents_uncertain(tmp_path, name):
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": _PARAM_UNCERTAIN[name]}))
+    mods = _mods(tmp_path)
+    if name == "arrow-in-an-argument":      # not a parameter at all: the plain block, certain
+        assert _arts(mods["a"].inherited_dependencies) == ["x"]
+        return
+    for d, m in mods.items():
+        assert m.dependencies == [] and m.inherited_dependencies == [], (name, d)
+    assert any(_arts(m.uncertain_dependencies) == ["x"] for m in mods.values()), name
+
+
+# -- E4: caps and flat reading ----------------------------------------------------------------------------------------------
+
+def test_a_statement_with_more_than_200_apply_tokens_is_read_flat_and_noted(tmp_path):
+    many = "x = [" + ", ".join(["apply"] * 201) + "]"
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": many + "\ndependencies { implementation 'g:x:1' }"}))
+    model = fresh_model(tmp_path)
+    m = {x.dir: x for x in model.modules}[""]
+    assert any("more than 200 apply" in n for n in model.notes) and m.build_unreadable
+    assert _arts(m.dependencies) == ["x"]       # the rest of the file is still read
+
+
+def test_exactly_200_apply_tokens_are_read_normally(tmp_path):
+    many = "x = [" + ", ".join(["apply"] * 200) + "]"
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": many}))
+    model = fresh_model(tmp_path)
+    assert not any("more than 200 apply" in n for n in model.notes)
+
+
+def test_an_apply_argument_that_is_cut_short_is_noted_and_flags_the_module(tmp_path):
+    args = ", ".join(f"k{k}: {k}" for k in range(150))
+    write_tree(tmp_path, dict(_SETTINGS, **{"build.gradle": f"apply({args})"}))
+    model = fresh_model(tmp_path)
+    m = {x.dir: x for x in model.modules}[""]
+    assert m.build_unreadable and any("apply" in n and "not followed" in n for n in model.notes)
+    short = ", ".join(f"k{k}: {k}" for k in range(5))
+    write_tree(tmp_path / "ok", dict(_SETTINGS, **{"build.gradle": f"apply({short})"}))
+    assert {x.dir: x for x in fresh_model(tmp_path / "ok").modules}[""].build_unreadable is None
+
+
+def test_past_the_script_read_cap_the_rest_are_noted_and_flag_the_module(tmp_path, monkeypatch):
+    from checks.javaengine import project
+    monkeypatch.setattr(project, "_MAX_SCRIPT_READS", 3)
+    files = dict(_SETTINGS)
+    files["build.gradle"] = "\n".join(f"apply from: 'gradle/s{k}.gradle'" for k in range(5))
+    for k in range(5):
+        files[f"gradle/s{k}.gradle"] = f"dependencies {{ implementation 'g:s{k}:1' }}"
+    write_tree(tmp_path, files)
+    model = fresh_model(tmp_path)
+    m = {x.dir: x for x in model.modules}[""]
+    assert sorted(_arts(m.uncertain_dependencies)) == ["s0", "s1", "s2"]
+    assert m.build_unreadable and any("more than 3 scripts read" in n for n in model.notes)
+    monkeypatch.setattr(project, "_MAX_SCRIPT_READS", 5)
+    model = fresh_model(tmp_path)
+    assert {x.dir: x for x in model.modules}[""].build_unreadable is None
+
+
+# -- E5: the exclusion table has no row that can never match ------------------------------------------------------------------------
+
+def test_every_exclusion_row_can_match_and_the_ledger_names_a_table_row():
+    from checks.javaengine import gradle
+    names = {r.name for r in gradle.EXCLUSIONS}
+    assert "classpath" not in names and "pluginManagement" not in names
+    assert set(gradle._MATCH) == names
+    s = gradle.scan_build("buildscript { dependencies { classpath 'a:b:1' } }\n"
+                          "dependencies { classpath 'a:c:1' }\npluginManagement { plugins { id 'a:d:1' } }")
+    reasons = {v.split(":", 1)[1] for v in s.ledger.values() if v.startswith("excluded:")}
+    assert reasons == {"buildscript"} and reasons <= names
+    assert {c.dep[1] for c in s.claims} == {"c", "d"}      # outside a buildscript they are uncertain dependencies

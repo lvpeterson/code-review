@@ -15,14 +15,16 @@ tokens of its exact shape (a block, or the call's own arguments): never a longer
 statement contains. The same name in another context is not excluded: what it holds stays
 uncertain. In unbalanced text only the complete `test configuration` statement is excluded.
 `module(...)` needs no row of its own: it occurs only in a `modules { }` block and in the arguments
-of `substitute` and `exclude`, all covered below.
+of `substitute` and `exclude`, all covered below. There is no row for `pluginManagement { }` (settings files
+carry no dependencies, and in a build file it is not excluded: what it holds stays uncertain) and none for
+`classpath` (it sits inside `buildscript { }`, which is excluded as a whole; elsewhere it is an unknown
+configuration, so uncertain).
 
  name                      kind           exact shape                                         allowed context
  ------------------------- -------------- --------------------------------------------------- --------------------------------------
  plugins                   block          `plugins { }` (bare name, no arguments)             top level of a script
  buildscript               block          `buildscript { }`                                   top level; directly in allprojects,
                                                                                               subprojects or project(':x') blocks
- pluginManagement          block          `pluginManagement { }`                              settings files only (never a build file)
  constraints               block          `constraints { }`, `dependencies.constraints { }`   directly in `dependencies { }`; the
                                                                                               dotted form anywhere
  components                block          `components { }`                                    directly in `dependencies { }`
@@ -41,9 +43,6 @@ of `substitute` and `exclude`, all covered below.
                                                                                               the dotted form anywhere
  test configuration        configuration  `<test config> ARGS` (Kotlin: `"<cfg>"(ARGS)`),    directly or nested in `dependencies { }`
                                           `add("<test config>", ARGS)`
- classpath                 configuration  `classpath ARGS`                                    in `dependencies { }` of a valid
-                                                                                              `buildscript { }` only (elsewhere it is
-                                                                                              an unknown configuration: uncertain)
  block head                reference      `project(':x') { }` as the start of a statement     anywhere
  receiver                  reference      `project(':x').dependencies|projectDir|             anywhere; the call must start the chain
                                           buildFileName|apply|pluginManager`                  (or follow rootProject/project/this)
@@ -64,6 +63,7 @@ Dep = tuple[str, str, "str | None"]
 _MAX_DEPTH = 64        # nesting of brackets and `${` code; deeper text is read as unbalanced
 _MAX_STMT = 3000       # tokens in one statement; a longer one is accounted for but not understood
 _SPAN_LIMIT = 200      # tokens a project(...) argument list may span
+_MAX_APPLY_TOKENS = 200   # `apply` tokens in one statement; a statement with more is read flat
 
 
 @dataclass(frozen=True)
@@ -78,7 +78,6 @@ EXCLUSIONS = (
     Exclusion("plugins", "block", "plugins { }", "top level of a script"),
     Exclusion("buildscript", "block", "buildscript { }",
               "top level, or directly in allprojects, subprojects or a project block"),
-    Exclusion("pluginManagement", "block", "pluginManagement { }", "settings files only"),
     Exclusion("constraints", "block", "constraints { } | dependencies.constraints { }",
               "directly in dependencies { }; the dotted form anywhere"),
     Exclusion("components", "block", "components { }", "directly in dependencies { }"),
@@ -96,7 +95,6 @@ EXCLUSIONS = (
               "dependency closure or configurations block"),
     Exclusion("test configuration", "configuration", "<test config> ARGS | add('<test config>', ARGS)",
               "dependencies block"),
-    Exclusion("classpath", "configuration", "classpath ARGS", "dependencies block of a valid buildscript"),
     Exclusion("block head", "reference", "project(':x') { }", "start of a statement"),
     Exclusion("receiver", "reference", "project(':x').dependencies|projectDir|buildFileName|apply|pluginManager",
               "the call starts the chain"),
@@ -614,6 +612,8 @@ class Settings:
     issues: list = field(default_factory=list)
     catalogs: list = field(default_factory=list)    # version catalog names other than `libs`
     balanced: bool = True
+    apply_tokens: int = 0                           # `apply` tokens (not in comments or strings): each is an issue
+    applies: list = field(default_factory=list)     # ApplyFrom of the settings file (scripts it applies)
 
 
 _PLAIN = re.compile(r"[A-Za-z0-9_.\-]+")
@@ -824,6 +824,7 @@ class _Ctx:
     excluded: str | None = None
     exempt: bool = False           # configuration body of one dependency
     receiver: str | None = None
+    params: tuple = ()             # names of the project parameter of an enclosing `allprojects { p -> }`
     edge: list | None = None       # the exclusions of the dependency whose body this is (a sink for test configs)
     edge_certain: bool = True      # False below a control statement or a nested block of that body
 
@@ -887,10 +888,6 @@ def _x_plugins(a, st, names, ci, c):
 
 def _x_buildscript(a, st, names, ci, c):
     return (0, len(st.toks)) if _bare(st.toks, "buildscript") and _buildscript_ctx(c) else None
-
-
-def _x_plugin_management(a, st, names, ci, c):
-    return None     # settings files only: `scan_settings` reads no dependencies, a build file never matches
 
 
 def _x_constraints(a, st, names, ci, c):
@@ -988,14 +985,6 @@ def _x_test_config(a, st, names, ci, c):
     return _add_test_span(a, st, c)
 
 
-def _x_classpath(a, st, names, ci, c):
-    h = c.heads
-    if c.mode == "deps" and names == ["classpath"] and h and h[-1] == "buildscript" \
-            and _buildscript_ctx(_Ctx(heads=h[:-1])):
-        return _call_args(st.toks, ci)
-    return None
-
-
 def _chain_starts(T: list, i: int) -> bool:
     """True when the `project` token at T[i] starts its chain (or follows rootProject/project/this)."""
     if i == 0 or not (T[i - 1].kind == "op" and T[i - 1].text in (".", "?.")):
@@ -1024,12 +1013,12 @@ def _r_evaluation_depends_on(a, st, i, end):
 
 
 _MATCH = {
-    "plugins": _x_plugins, "buildscript": _x_buildscript, "pluginManagement": _x_plugin_management,
+    "plugins": _x_plugins, "buildscript": _x_buildscript,
     "constraints": _x_constraints, "components": _x_components, "modules": _x_modules,
     "resolutionStrategy": _x_resolution_strategy, "force statement": _x_force,
     "forcedModules statement": _x_forced_modules, "substitute statement": _x_substitute,
     "exclude statement": _x_exclude, "test configuration": _x_test_config,
-    "classpath": _x_classpath, "block head": _r_block_head, "receiver": _r_receiver,
+    "block head": _r_block_head, "receiver": _r_receiver,
     "task ordering": _r_task_ordering, "evaluationDependsOn": _r_evaluation_depends_on,
 }
 assert set(_MATCH) == {row.name for row in EXCLUSIONS}, "every exclusion row needs exactly one matcher"
@@ -1216,7 +1205,7 @@ class _Analyzer:
             self._add(st, ctx, ai)
             return
         if ctx.mode == "general":
-            dh = self._deps_head(T)
+            dh = self._deps_head(T, ctx.params)
             if dh is not None:
                 extra, receiver = dh
                 self.leftover(st, 0, len(T) - 1, ctx)
@@ -1280,7 +1269,7 @@ class _Analyzer:
                     j += 2
                 self.aliases.add(".".join(names))
 
-    def _deps_head(self, T: list):
+    def _deps_head(self, T: list, params: tuple = ()):
         if not T or T[-1].kind != "block":
             return None
         H = T[:-1]
@@ -1289,7 +1278,7 @@ class _Analyzer:
             return (), None
         if n == 3 and H[2].kind == "id" and H[2].name == "dependencies" and H[1].text in (".", "?.") \
                 and H[0].kind == "id":
-            return (() if H[0].name == "project" else (H[0].name,)), None
+            return (() if H[0].name == "project" or H[0].name in params else (H[0].name,)), None
         if n == 6 and H[0].kind == "id" and H[0].name == "project" and _is_open(H[1], "(") \
                 and H[2].kind == "str" and H[3].text == ")" and H[4].text == "." \
                 and H[5].kind == "id" and H[5].name == "dependencies":
@@ -1365,6 +1354,14 @@ class _Analyzer:
     def _apply_calls(self, st: Stmt, ctx: _Ctx) -> None:
         T = st.toks
         n = len(T)
+        if sum(1 for t in T if t.kind == "id" and t.name == "apply") > _MAX_APPLY_TOKENS:
+            # too many to read one by one: the statement is read flat, and what it applies is unknown
+            self._issue(f"a statement with more than {_MAX_APPLY_TOKENS} apply tokens was read flat; "
+                        "what it applies is not followed")
+            self.applies.append(ApplyFrom(ctx.heads, f"more than {_MAX_APPLY_TOKENS} apply tokens in one statement",
+                                          None, "?"))
+            self._war(ctx, False, "?", T[0].pos)
+            return
         for i, t in enumerate(T):
             if t.kind != "id" or t.name != "apply" or t.pos in self._apply_seen or i + 1 >= n:
                 continue
@@ -1381,6 +1378,8 @@ class _Analyzer:
                 while j < min(n, i + 24) and not (T[j].kind == "op" and T[j].text == ">"):
                     j += 1
                 generic = (i + 2, j)
+                if j >= min(n, i + 24) and not (j < n and T[j].kind == "op" and T[j].text == ">"):
+                    self.applies.append(ApplyFrom(ctx.heads, "apply with an unclosed type argument", None, "?"))
                 if j + 1 < n and _is_open(T[j + 1], "("):
                     m = _match(T, j + 1)
                     lo, hi = j + 2, (m if m is not None else n)
@@ -1390,9 +1389,12 @@ class _Analyzer:
             else:
                 continue
             self._apply_seen.add(t.pos)
-            if hi is not None:
-                hi = min(hi, lo + _SPAN_LIMIT)          # a huge or unclosed argument list stays bounded
             receiver = self._apply_receiver(T, i)
+            if hi is not None and hi > lo + _SPAN_LIMIT:
+                # a huge argument list is read only in part: say so, and mark what it may apply as unknown
+                self.applies.append(ApplyFrom(ctx.heads, f"apply with more than {_SPAN_LIMIT} argument tokens",
+                                              None, receiver))
+                hi = lo + _SPAN_LIMIT
             if generic is not None and self._is_war_plugin_ref(T, *generic):
                 self._war(ctx, True, receiver, t.pos)
             if lo is not None:
@@ -1723,7 +1725,7 @@ class _Analyzer:
                 return i
         return None
 
-    def _receiver(self, T: list, ai: int) -> tuple[str | None, str | None]:
+    def _receiver(self, T: list, ai: int, params: tuple = ()) -> tuple[str | None, str | None]:
         """(head, project path) of the receiver of `<receiver>.dependencies.add`."""
         if ai < 2:
             return None, None
@@ -1734,7 +1736,7 @@ class _Analyzer:
             return None, None
         core = prefix[:-1]
         if len(core) == 1 and core[0].kind == "id":
-            return (None, None) if core[0].name == "project" else (core[0].name, None)
+            return (None, None) if core[0].name == "project" or core[0].name in params else (core[0].name, None)
         if len(core) == 4 and core[0].kind == "id" and core[0].name == "project" and _is_open(core[1], "(") \
                 and core[2].kind == "str" and core[3].text == ")" and not core[2].interp:
             path = core[2].value
@@ -1743,7 +1745,7 @@ class _Analyzer:
 
     def _add(self, st: Stmt, ctx: _Ctx, ai: int) -> None:
         T = st.toks
-        head, path = self._receiver(T, ai)
+        head, path = self._receiver(T, ai, ctx.params)
         c2 = replace(ctx, placed=True, heads=ctx.heads + ((head,) if head else ()),
                      receiver=path or ctx.receiver)
         lo, hi = ai + 1, len(T)
@@ -2058,8 +2060,58 @@ class _Analyzer:
             c2 = replace(ctx, nested=True, exempt=False, edge_certain=False)
         else:
             head = "".join("{}" if x.kind == "block" else x.text for x in T[:i])
-            c2 = replace(ctx, heads=ctx.heads + (head,), receiver=None, edge_certain=False)
+            params: tuple = ()
+            if head in ("allprojects", "subprojects") and blk.stmts:
+                head, stmts, params = self._block_param(head, blk.stmts)
+                blk = Block(blk.start, blk.end, stmts, blk.closed)
+            c2 = replace(ctx, heads=ctx.heads + (head,), receiver=None, edge_certain=False, params=ctx.params + params)
         self.walk(blk.stmts, c2)
+
+    def _block_param(self, head: str, stmts: list) -> tuple[str, list, tuple]:
+        """`allprojects { p -> ... }`: (head, statements, parameter names). A block with one plain parameter that
+        is never reassigned is the plain block, and `p.dependencies { }` is its own `dependencies { }`. Any other
+        parameter form, or a reassigned parameter, gives the block an unplaceable head: its contents stay uncertain."""
+        first = stmts[0]
+        T0 = first.toks
+        depth = 0
+        arrow = None
+        for j, t in enumerate(T0):
+            if t.kind == "op" and t.text == "->" and depth == 0:
+                arrow = j
+                break
+            if t.kind == "open" and t.text == "(":
+                depth += 1
+            elif t.kind == "close" and t.text == ")":
+                depth = max(0, depth - 1)
+            elif not (t.kind == "id" or (t.kind == "op" and t.text == ",")):
+                break
+        if arrow is None:
+            return head, stmts, ()
+        if arrow != 1 or T0[0].kind != "id" or self._reassigned(stmts, T0[0].name):
+            return head + "(?params)", stmts, ()
+        rest = T0[2:]
+        if not rest:
+            return head, stmts[1:], (T0[0].name,)
+        controlled = rest[0].kind == "id" and rest[0].name in _CONTROL
+        return head, [Stmt(rest, first.blocks, controlled)] + stmts[1:], (T0[0].name,)
+
+    @staticmethod
+    def _reassigned(stmts: list, name: str) -> bool:
+        """True when `name` is assigned or declared again anywhere in the statements (nested blocks too)."""
+        for st in _walk_stmts(stmts):
+            T = st.toks
+            for i, t in enumerate(T):
+                if t.kind != "id" or t.name != name:
+                    continue
+                prev = T[i - 1] if i else None
+                if prev is not None and prev.kind == "op" and prev.text in (".", "?.", "*."):
+                    continue
+                if prev is not None and prev.kind == "id" and prev.name in ("def", "val", "var"):
+                    return True
+                nxt = T[i + 1] if i + 1 < len(T) else None
+                if nxt is not None and nxt.kind == "op" and nxt.text in _ASSIGN:
+                    return True
+        return False
 
     def _maps(self, st: Stmt, lo: int, hi: int, ctx: _Ctx) -> None:
         T = st.toks
@@ -2320,6 +2372,16 @@ def scan_settings(text: str, kotlin: bool = False) -> Settings:
     text = _strip_bom(text)
     lexed = tokenize(text, kotlin)
     out.balanced = lexed.balanced
+    work = [lexed.tokens]
+    while work:
+        for t in work.pop():
+            if t.kind == "str":
+                if t.inner:
+                    work.append(t.inner)
+            elif t.kind == "id" and t.name == "apply":
+                out.apply_tokens += 1
+    if out.apply_tokens:
+        out.applies = scan_build(text, kotlin).applies
 
     def issue(msg: str) -> None:
         if msg not in out.issues:
