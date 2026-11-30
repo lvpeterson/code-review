@@ -748,3 +748,9 @@ def test_many_collates_in_a_row_do_not_recurse():
     text = f"SET @s = N'a' + {expr}"
     c = chain_of(text, expr)
     assert c.tainted
+
+
+def test_growth_collate_after_operands():
+    assert_growth(lambda n: "SET @z = N'a' + CAST(@p AS NVARCHAR(10)) COLLATE x;\n" * n, _build_only, **BIG_SIZES)
+    assert_growth(lambda n: "SET @z = N'a'" + " + QUOTENAME(@p) COLLATE x" * n + ";\n", _build_only, **GROWTH_SIZES)
+    assert_growth(lambda n: "SET @z = CAST(@p AS NVARCHAR(10))" + " COLLATE x" * n + ";\n", _build_only, **BIG_SIZES)
