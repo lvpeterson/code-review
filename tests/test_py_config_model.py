@@ -2249,3 +2249,55 @@ def test_many_factories_and_callers_stay_fast(tmp_path):
     apps = cm.flask_apps(p)
     assert time.time() - t < 3
     assert len(apps) == 400
+
+
+# -- fix round 5, item 6: a None default with a fallback ---------------------------------------------
+
+def _r5_none(body, param="config_class=None"):
+    return (f"from flask import Flask\nfrom config import Config, ProdConfig, DevConfig\n\ndef create_app({param}):\n"
+            f"    app = Flask(__name__)\n{body}    return app\n")
+
+
+@pytest.mark.parametrize("body", [
+    "    app.config.from_object(config_class or Config)\n",
+    "    config_class = config_class or Config\n    app.config.from_object(config_class)\n",
+    "    if config_class is None:\n        config_class = Config\n    app.config.from_object(config_class)\n",
+    "    if not config_class:\n        config_class = Config\n    app.config.from_object(config_class)\n",
+    "    if config_class is None:\n        config_class = Config\n    else:\n        pass\n    app.config.from_object(config_class)\n",
+])
+def test_a_none_default_with_a_fallback_reads_the_fallback(tmp_path, body):
+    a, got = _r4(tmp_path, _r5_none(body), {"run.py": "from app import create_app\napp = create_app()\n"})
+    assert a.complete is True, body
+    assert got == {"SECRET_KEY": ("const", "k"), "DEBUG": ("const", True), "SESSION_COOKIE_SECURE": ("const", True)}, body
+
+
+@pytest.mark.parametrize("body", [
+    "    app.config.from_object(config_class or Config)\n",
+    "    config_class = config_class or Config\n    app.config.from_object(config_class)\n",
+    "    if config_class is None:\n        config_class = Config\n    app.config.from_object(config_class)\n",
+])
+def test_a_none_default_with_a_fallback_joins_the_callers(tmp_path, body):
+    a, got = _r4(tmp_path, _r5_none(body), {
+        "wsgi.py": "from app import create_app\nfrom config import ProdConfig\napp = create_app(ProdConfig)\n"})
+    assert a.complete is True
+    assert got["DEBUG"][0] == "unknown" and got["SECRET_KEY"] == ("const", "k"), body
+
+
+def test_a_fallback_that_is_a_dev_class_ships(tmp_path):
+    a, got = _r4(tmp_path, _r5_none("    app.config.from_object(config_class or DevConfig)\n"))
+    assert a.complete is True and got["SESSION_COOKIE_SECURE"] == ("const", False)
+
+
+@pytest.mark.parametrize("body", [
+    "    app.config.from_object(config_class or pick())\n",
+    "    if config_class is None:\n        config_class = pick()\n    app.config.from_object(config_class)\n",
+    "    config_class = config_class or Config\n    config_class = wrap(config_class)\n    app.config.from_object(config_class)\n",
+])
+def test_an_unreadable_fallback_is_not_read_as_safe(tmp_path, body):
+    a, got = _r4(tmp_path, _r5_none(body).replace("import Config,", "import pick, wrap, Config,"))
+    assert a.complete is False and got.get("DEBUG", ("unknown",))[0] == "unknown", body
+
+
+def test_a_fallback_with_no_default_and_no_caller_keeps_the_values_and_is_incomplete(tmp_path):
+    a, got = _r4(tmp_path, _r5_none("    app.config.from_object(config_class or Config)\n", "config_class"))
+    assert a.complete is False and got["DEBUG"] == ("const", True)

@@ -1187,6 +1187,8 @@ class _UseScan:
             return {"*"}, none
         if isinstance(p, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
             return self.container(p, m, parents, depth)
+        if isinstance(p, ast.BoolOp) and isinstance(p.op, ast.Or):  # `param or Config`: the value goes where the `or` goes
+            return self.classify(p, parents, m, depth)
         if isinstance(p, (ast.Expr, ast.Compare, ast.Assert, ast.FormattedValue)) or (
                 isinstance(p, ast.UnaryOp) and isinstance(p.op, ast.Not)) or (
                 isinstance(p, (ast.If, ast.While)) and p.test is n):
@@ -2684,16 +2686,63 @@ class _Walk(_Ev):
         v = self.lookup(n.id) if isinstance(n, ast.Name) else None
         return v if v is not None and isinstance(v.value, _ParamRef) else None
 
-    def _param_alts(self, app: _App, v: Optional[Value], read: Callable) -> bool:
+    def _param_fallbacks(self, name: str) -> Optional[tuple]:
+        """The other values a parameter is given inside its function (`name = name or X`, `if name is
+        None: name = X`, any other plain assignment) and whether all of them only replace a None.
+        None when `name` is not a parameter or is bound in some other way."""
+        fn = self.func_node
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return None
+        a = fn.args
+        if name not in [x.arg for x in a.posonlyargs + a.args + a.kwonlyargs]:
+            return None
+        assigns, none_only = [], set()
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) \
+                    and n.targets[0].id == name:
+                assigns.append(n)
+            elif isinstance(n, ast.If) and len(n.body) == 1 and all(isinstance(x, ast.Pass) for x in n.orelse) \
+                    and self._none_test(n.test, name):
+                none_only.add(id(n.body[0]))
+        targets = {id(x.targets[0]) for x in assigns}
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)) \
+                    and id(n) not in targets:
+                return None
+        out, none = [], True
+        for x in assigns:
+            v = x.value
+            if isinstance(v, ast.BoolOp) and isinstance(v.op, ast.Or) and isinstance(v.values[0], ast.Name) \
+                    and v.values[0].id == name:
+                out.extend(v.values[1:])
+            else:
+                out.append(v)
+                none = none and id(x) in none_only
+        return out, none
+
+    @staticmethod
+    def _none_test(t, name: str) -> bool:
+        """`name is None` or `not name`."""
+        if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not):
+            return isinstance(t.operand, ast.Name) and t.operand.id == name
+        return isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], ast.Is) \
+            and isinstance(t.left, ast.Name) and t.left.id == name and isinstance(t.comparators[0], ast.Constant) \
+            and t.comparators[0].value is None
+
+    def _param_alts(self, app: _App, v: Optional[Value], read: Callable, fallbacks=(), none_only: bool = False) -> bool:
         """A parameter used as a config source: its default and the argument at each call outside the
         tests are alternatives, joined. `read(module, node, is_default)` returns what applies one of
         them, False for one that is not part of what ships, or None when it cannot be read. If any cannot be read,
         or a call was not listed, every value is unknown (the readable ones stay in `value`) and the
         app is incomplete. False when the parameter has nothing to read."""
         srcs = self._param_sources(v) if v is not None else None
-        if srcs is None or not (srcs[0] or srcs[1]):
+        if srcs is None or not (srcs[0] or srcs[1] or fallbacks):
             return False
-        got = [read(*x) for x in srcs[0]]
+        ours = srcs[0]
+        if fallbacks and none_only:  # the fallback replaces a None: that source is not one of the ways it can go
+            ours = [x for x in ours if not (lambda r: r.state == "const" and r.value is None)(
+                read_value(self.project, x[0], x[1]))]
+        got = [read(*x) for x in ours] + [read(self.modname, f, True) for f in fallbacks]
         runs = [r for r in got if r]
         if len(runs) > 1:
             self.alts(runs)
@@ -2701,6 +2750,8 @@ class _Walk(_Ev):
             runs[0]()
         if srcs[1] or any(r is None for r in got):
             self._opaque(app)
+        elif not srcs[0]:  # nothing says what the parameter is: only the fallback is known
+            app.complete = False
         return True
 
     def _param_update(self, app: _App, attr: str, a) -> bool:
@@ -2734,7 +2785,17 @@ class _Walk(_Ev):
             if sym is None or sym.kind != "class" or not isinstance(sym.node, ast.ClassDef):
                 return None
             return lambda: self._apply_class(app, _ClassRef(sym.module, sym.node.name, sym.node), force=True)
-        return self._param_alts(app, self._param_of(arg) if isinstance(arg, ast.Name) else None, read)
+        v, fb, none_only = None, (), False
+        if isinstance(arg, ast.BoolOp) and isinstance(arg.op, ast.Or) and isinstance(arg.values[0], ast.Name):
+            v, fb, none_only = self._param_of(arg.values[0]), arg.values[1:], True
+        elif isinstance(arg, ast.Name):
+            v = self._param_of(arg)
+            cur = self.lookup(arg.id)
+            if v is None and (cur is None or cur.state == "unknown"):
+                got = self._param_fallbacks(arg.id)
+                if got is not None:
+                    v, (fb, none_only) = Value("unknown", _ParamRef(arg.id)), got
+        return self._param_alts(app, v, read, fb, none_only)
 
     def _deployment(self, n, depth: int = 0) -> bool:
         """Does a config source that cannot be read come only from the deployment: the environment,
@@ -2819,7 +2880,7 @@ class _Walk(_Ev):
             if not self._object_by_name(app, s):
                 self._opaque(app)
             return
-        if isinstance(arg, ast.Name) and self._param_object(app, arg):
+        if isinstance(arg, (ast.Name, ast.BoolOp)) and self._param_object(app, arg):
             return
         picks = self._dict_pick(arg) if isinstance(arg, ast.Subscript) else None
         if picks is not None:
