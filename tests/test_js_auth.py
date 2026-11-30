@@ -1388,3 +1388,97 @@ def test_r22_verifier_arguments(js_mode, tmp_path_factory, name):
     assert (state == "protected") == _R4_VERIFY[name][1], f"{name}: {state} {reasons}"
 
 
+# -- Ruling 24: secret comparison --------------------------------------------------------------------------
+
+_R4_CMP = {
+    # protected: a credential on the request side, a secret-named variable on the other
+    "api_key_header": ("req.headers['x-api-key'] !== process.env.API_KEY", True),
+    "authorization_bearer_template": ("req.headers.authorization !== `Bearer ${process.env.API_TOKEN}`", True),
+    "req_get": ("req.get('x-api-key') !== process.env.SERVICE_API_KEY", True),
+    "req_header_method": ("req.header('X-Auth-Token') !== process.env.AUTH_TOKEN", True),
+    "query_token": ("req.query.token !== process.env.WEBHOOK_SECRET", True),
+    "body_password": ("req.body.password !== process.env.ADMIN_PASSWORD", True),
+    "signature": ("req.headers['x-signature'] !== process.env.SIGNING_SECRET", True),
+    "cookie_token": ("req.cookies.authToken !== process.env.SESSION_TOKEN", True),
+    "access_key_named": ("req.headers['x-api-key'] !== process.env.ACCESS_KEY", True),
+    "aws_access_key_id": ("req.headers['x-api-key'] !== process.env.AWS_ACCESS_KEY_ID", True),
+    "private_key_env": ("req.headers['x-api-key'] !== process.env.PRIVATE_KEY", True),
+    "passwd_env": ("req.headers['x-token'] !== process.env.DB_PASSWD", True),
+    "credential_env": ("req.headers['x-token'] !== process.env.SERVICE_CREDENTIAL", True),
+    "via_local": ("key !== process.env.API_KEY", True),
+    # not protected: the request side is not a credential
+    "hostname": ("req.hostname !== process.env.API_SECRET", False),
+    "ip": ("req.ip !== process.env.API_TOKEN", False),
+    "url": ("req.url !== process.env.API_KEY", False),
+    "host_header": ("req.headers.host !== process.env.API_KEY", False),
+    "origin_header": ("req.headers.origin !== process.env.API_TOKEN", False),
+    "proto_header": ("req.headers['x-forwarded-proto'] !== process.env.API_SECRET", False),
+    "request_id": ("req.headers['x-request-id'] !== process.env.API_KEY", False),
+    "query_other": ("req.query.q !== process.env.API_KEY", False),
+    "body_name": ("req.body.name !== process.env.API_KEY", False),
+    "method": ("req.method !== process.env.API_KEY", False),
+    "get_host": ("req.get('host') !== process.env.API_KEY", False),
+    "local_of_host": ("host !== process.env.API_KEY", False),
+    # not protected: the variable is not a secret
+    "env_origin": ("req.headers['x-api-key'] !== process.env.API_ORIGIN", False),
+    "env_host": ("req.headers['x-api-key'] !== process.env.API_HOST", False),
+    "env_public_key": ("req.headers['x-api-key'] !== process.env.PUBLIC_KEY", False),
+    "env_next_public": ("req.headers['x-api-key'] !== process.env.NEXT_PUBLIC_API_KEY", False),
+    "env_publishable": ("req.headers['x-api-key'] !== process.env.STRIPE_PUBLISHABLE_KEY", False),
+    "env_site_key": ("req.headers['x-api-key'] !== process.env.RECAPTCHA_SITE_KEY", False),
+    "env_node_env": ("req.headers['x-api-key'] !== process.env.NODE_ENV", False),
+    "env_allowed_origin": ("req.headers['x-token'] !== process.env.ALLOWED_ORIGIN", False),
+    "env_public_token": ("req.headers['x-token'] !== process.env.PUBLIC_TOKEN", False),
+    "env_signing_region": ("req.headers['x-signature'] !== process.env.SIGNING_REGION", False),
+    "literal_only": ("req.headers['x-api-key'] !== 'letmein'", False),
+    "config_value": ("req.headers['x-api-key'] !== config.key", False),
+    "two_request_values": ("req.headers['x-api-key'] !== req.headers['x-other-key']", False),
+}
+
+
+def _r4_cmp_bodies():
+    out = {}
+    for n, (cond, _) in _R4_CMP.items():
+        pre = ""
+        if n == "via_local":
+            pre = "const key = req.headers['x-api-key']; "
+        if n == "local_of_host":
+            pre = "const host = req.headers.host; "
+        out[n] = (f"function requireAuth(req, res, next) {{ {pre}if ({cond}) return res.status(401).end(); next(); }}\n"
+                  "app.use(requireAuth); app.get('/a', h);\n")
+    return out
+
+
+_R4_CMP_BODIES = _r4_cmp_bodies()
+
+
+@pytest.mark.parametrize("name", sorted(_R4_CMP_BODIES))
+def test_r24_secret_comparison(js_mode, tmp_path_factory, name):
+    state, reasons = _state_of(js_mode, tmp_path_factory, "r4_cmp", _PRE3, "", _R4_CMP_BODIES, name)
+    assert (state == "protected") == _R4_CMP[name][1], f"{name}: {state} {reasons}"
+
+
+def test_r24_timing_safe_equal_needs_a_credential_and_a_secret(js_mode, tmp_path_factory):
+    tail = "app.use(requireAuth); app.get('/a', h);\n"
+    bodies = {
+        "ok": ("function requireAuth(req, res, next) { if (!crypto.timingSafeEqual(Buffer.from(req.headers['x-api-key'] || ''), "
+               "Buffer.from(process.env.API_KEY || ''))) return res.status(401).end(); next(); }\n" + tail),
+        "host": ("function requireAuth(req, res, next) { if (!crypto.timingSafeEqual(Buffer.from(req.headers.host), "
+                 "Buffer.from(process.env.API_KEY))) return res.status(401).end(); next(); }\n" + tail),
+        "env_not_secret": ("function requireAuth(req, res, next) { if (!crypto.timingSafeEqual(Buffer.from(req.headers['x-api-key']), "
+                           "Buffer.from(process.env.API_HOST))) return res.status(401).end(); next(); }\n" + tail),
+    }
+    got = {n: _state_of(js_mode, tmp_path_factory, "r4_timing", _PRE3, "", bodies, n)[0] for n in bodies}
+    assert got["host"] in _NOT_PROTECTED_SET and got["env_not_secret"] in _NOT_PROTECTED_SET, got
+
+
+def test_r24_hono_credential_header(js_mode, tmp_path_factory):
+    app_src = ("import { Hono } from 'hono'\nconst app = new Hono()\n"
+               "app.use('*', async (c, next) => { if (c.req.header('x-api-key') !== process.env.API_KEY) return c.json({}, 401); await next() })\n"
+               "app.get('/a', (c) => c.json({}))\n")
+    state, reasons = _r4(js_mode, tmp_path_factory, "hono_cred", {"app.ts": app_src}, hono=True)
+    assert state == "protected", (state, reasons)
+    state, reasons = _r4(js_mode, tmp_path_factory, "hono_nocred", {"app.ts": app_src.replace("x-api-key", "host")}, hono=True)
+    assert state in _NOT_PROTECTED_SET, (state, reasons)
+
+

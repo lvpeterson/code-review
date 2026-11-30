@@ -23,7 +23,13 @@ SESSION_KEYS = {"user", "userId", "user_id", "uid", "accountId", "authenticated"
                 "loggedIn", "isLoggedIn"}
 AUTH_KEYS = {"userId", "sub", "id", "user"}
 CONTEXT_KEYS = {"user", "userId", "jwtPayload"}
-_SECRET_ENV = re.compile(r"(?i)secret|key|token|pass|auth|cred|sign|hmac|bearer|api")
+# A secret comparison proves authentication only when the request side is a credential field and
+# the other side is an environment variable named like a secret (never a public one).
+_SECRET_ENV = re.compile(r"(?i)secret|token|password|passwd|credential|api_?key|access_?key|auth_?key|private_?key")
+_PUBLIC_ENV = re.compile(r"(?i)public|publishable|site_?key")
+_CREDENTIAL = re.compile(r"(?i)auth|api[-_]?key|token|secret|signature|password|credential")
+_FIELD_HOLDERS = {"headers", "cookies", "signedCookies", "query", "body"}
+_FIELD_METHODS = {("get",), ("header",), ("req", "header"), ("req", "query"), ("req", "cookie")}
 _CMP_WRAPPERS = {"String", "decodeURIComponent", "atob"}
 
 
@@ -292,7 +298,7 @@ class Prover:
         if k == "member":
             base, props = chain(e)
             if (is_name(base, "process") and len(props) == 2 and props[0] == "env" and props[1]
-                    and _SECRET_ENV.search(props[1])):
+                    and _SECRET_ENV.search(props[1]) and not _PUBLIC_ENV.search(props[1])):
                 return [props[1]]
             return None
         if k == "call" and self._buffer_from(e) and e.get("args"):
@@ -303,9 +309,47 @@ class Prover:
             return self.secret_env(d, seen + (sym,)) if d is not None and sym not in seen else None
         return None
 
+    def credential(self, e, seen=()) -> bool:
+        """Does the value of `e` come from a credential field of the request: a header, cookie,
+        query or body field whose literal name looks like one (`req.headers['x-api-key']`,
+        `req.get('authorization')`, `c.req.header('x-token')`), read directly, through a
+        single-definition local, or through plain wrappers (`.split(' ')[1]`, `String(x)`, `x || ''`)?
+        `req.hostname`, `req.ip`, `req.url`, `req.headers.host` and the like never count."""
+        if not isinstance(e, dict):
+            return False
+        k = e.get("k")
+        if k == "name":
+            d = self.f.locals.definition(e)
+            sym = e.get("sym")
+            return d is not None and sym not in seen and self.credential(d, seen + (sym,))
+        if k == "member":
+            base, props = chain(e)
+            if is_name(base) and base.get("id") in self.scope.req | self.scope.derived:
+                props = props[1:] if props[:1] == ("request",) else props
+                return len(props) >= 2 and props[0] in _FIELD_HOLDERS and isinstance(props[1], str) \
+                    and bool(_CREDENTIAL.search(props[1]))
+            return self.credential(e.get("obj"), seen)
+        if k in ("await", "assignx"):
+            return self.credential(e.get("e") if k == "await" else e.get("value"), seen)
+        if k == "bin" and e.get("op") in ("||", "??"):
+            return self.credential(e.get("l"), seen) and (self.credential(e.get("r"), seen) or _literal(e.get("r")))
+        if k == "call":
+            callee, args = e.get("callee") or {}, e.get("args") or []
+            wrapper = (callee.get("k") == "name" and callee.get("id") in _CMP_WRAPPERS) or self._buffer_from(e)
+            if wrapper:
+                return bool(args) and self.credential(args[0], seen)
+            if callee.get("k") == "member":
+                base, props = chain(callee)
+                if (is_name(base) and base.get("id") in self.scope.req | self.scope.derived
+                        and props in _FIELD_METHODS):
+                    return bool(args) and args[0].get("k") == "str" and bool(_CREDENTIAL.search(args[0].get("v", "")))
+                return self.credential(callee.get("obj"), seen)  # a method of a credential: .trim(), .split()
+            return False
+        return False
+
     def _secret_pair(self, a, b):
         envs = self.secret_env(b)
-        if envs and self.derived(a, "cmp") and not self.derived(b, "cmp"):
+        if envs and self.credential(a) and not self.derived(b, "cmp"):
             return f"{text(a)} matching process.env.{envs[0]} (assumed to be set)"
         return None
 
