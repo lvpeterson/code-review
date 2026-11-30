@@ -22,6 +22,9 @@ import { OAuth2Client } from 'google-auth-library';
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import crypto from 'crypto';
 import argon2 from 'argon2';
+import createError from 'http-errors';
+import createHttpError from 'http-errors';
+import httpErrors from 'http-errors';
 import { getSession } from 'next-auth/react';
 import { getOpts } from './opts';
 const K = 'secret';
@@ -204,11 +207,16 @@ test_expressions = _make("expressions", EXPRESSIONS)
 ERRORS = [
     ("err_new", "next(new Error('x'));", "N"),
     ("err_new_type", "next(new HttpError(401));", "N"),
-    ("err_call_name", "next(makeError('x'));", "N"),
+    ("err_call_name", "next(makeError('x'));", "U"),  # round 4: a name ending in Error is no longer enough
     ("err_create_error", "next(createError(401));", "N"),
     ("err_create_http", "next(createHttpError(401));", "N"),
     ("err_http_errors", "next(httpErrors.Unauthorized());", "N"),
     ("err_catch", "try { work(); } catch (err) { next(err); }", "N"),
+    ("err_catch_assigned", "try { work(); } catch (err) { err = undefined; next(err); }", "U"),
+    ("err_catch_assigned_in_closure", "try { work(); } catch (err) { const f = () => { err = null; }; f(); next(err); }", "U"),
+    ("err_http_errors_member_call", "next(httpErrors.createError(401));", "N"),
+    ("err_first_party_call", "next(handleErr(req));", "U"),
+    ("err_new_in_two_param_function", ("req, next", "next(new Error('x'));"), "U"),
     ("err_other_var", "const e = req.err; next(e);", "U"),
     ("err_route", "next('route');", "U"),
     ("err_router", "next('router');", "U"),
@@ -221,6 +229,27 @@ ERRORS = [
     ("err_arg_unproven_sink", "next(new Error(next()));", "U"),
 ]
 test_errors = _make("errors", ERRORS)
+
+# -- parameters that are assigned (round 4, Ruling 25) --------------------------------------------------------
+
+ASSIGNED = [
+    ("as_req", "req = { user: 1 }; if (!req.user) return @D; next();", "U"),
+    ("as_req_after", "if (!req.user) return @D; req = {}; next();", "U"),
+    ("as_req_closure", "const f = () => { req = {}; }; f(); if (!req.user) return @D; next();", "U"),
+    ("as_req_pattern", "[req] = [{ user: 1 }]; if (!req.user) return @D; next();", "U"),
+    ("as_req_compound", "req ||= {}; if (!req.user) return @D; next();", "U"),
+    ("as_req_incremented", "req++; if (!req.user) return @D; next();", "U"),
+    ("as_res", "res = {}; if (!res.locals.user) return @D; next();", "U"),
+    ("as_next", "if (!req.user) return @D; next = () => {}; next();", "U"),
+    ("as_next_closure", "if (!req.user) return @D; const f = () => { next = null; }; f(); next();", "U"),
+    ("as_other_variable", "let other = 1; other = 2; if (!req.user) return @D; next();", "P"),
+    ("as_property_only", "const o = {}; o.user = 1; if (!req.user) return @D; next();", "P"),
+    ("as_callback_err", "@T jwt.verify(token, K, (err, d) => { err = null; if (err) return @D; next(); });", "U"),
+    ("as_callback_err_closure", "@T jwt.verify(token, K, (err, d) => { const c = () => { err = null; }; c(); if (err) return @D; next(); });", "U"),
+    ("as_callback_decoded", "@T jwt.verify(token, K, (err, d) => { d = {}; if (!d) return @D; next(); });", "U"),
+    ("as_callback_untouched", "@T jwt.verify(token, K, (err, d) => { if (err) return @D; next(); });", "P"),
+]
+test_assigned = _make("assigned", ASSIGNED)
 
 
 def test_error_next_only_in_three_parameter_functions(js_mode, tmp_path_factory):

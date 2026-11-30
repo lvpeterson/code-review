@@ -35,11 +35,12 @@ from typing import Callable
 
 from checks.jsengine import poison, verifiers
 from checks.jsengine.bindings import origins
-from checks.jsengine.exprs import (callee_name, callee_root, chain, declared_names, falsy_literal, is_name,
+from checks.jsengine.exprs import (assigned_names, chain, declared_names, falsy_literal, is_name,
                                    literal_bool, nodes, pattern_names, unwrap_await)
 from checks.jsengine.ir import FunctionIR
 from checks.jsengine.localdefs import find_class, index_for
 from checks.jsengine.proof import Prover
+from checks.jsengine.throws import may_throw_nothing
 
 MAX_HELPER_DEPTH = 3
 MAX_NESTED = 40
@@ -55,8 +56,9 @@ class Env:
     derived  names that count as request data (a helper's parameters that received request data).
     terms    names that are terms (the `decoded` of a verifier callback).
     falsy_err  names of callback errors: falsy proves authentication.
-    delegate called with (call expression, enclosing function): the argument positions of that call
-             that receive `next` of a middleware that is protective and invoked with the request.
+    delegate called with (call expression, enclosing function): a `Delegation` (or just the tuple of
+             positions that receive `next`) for a call of a middleware that is protective and
+             invoked with the request, else nothing.
     poison   consult the project's poisoned state (False only while building that index).
     """
 
@@ -68,6 +70,16 @@ class Env:
     falsy_err: frozenset = frozenset()
     delegate: Callable | None = None
     poison: bool = True
+
+
+@dataclass(frozen=True)
+class Delegation:
+    """What a protective middleware that is called with the request looks like at the call site:
+    `req` is the argument position of its request (or context) parameter, which must receive the
+    caller's own request; `nexts` are the positions of its `next` parameter."""
+
+    nexts: tuple
+    req: int = 0
 
 
 @dataclass
@@ -108,26 +120,32 @@ class Scope:
     top: bool
 
 
-def tree(file, fn):
-    """Every node of `fn` including nested function literals and class bodies."""
-    seen, todo = set(), [fn]
+def tree_body(file, body, seen=None):
+    """Every node of the statements `body`, including nested function literals and class bodies."""
+    seen = set() if seen is None else seen
+    todo = [body]
     while todo:
-        g = todo.pop()
-        if g.id in seen:
-            continue
-        seen.add(g.id)
-        for n in nodes(g.body):
+        b = todo.pop()
+        for n in nodes(b):
             yield n
-            if n.get("k") == "func":
+            k = n.get("k")
+            if k == "func":
                 h = file.function(n.get("ref"))
-                if h is not None:
-                    todo.append(h)
-            elif n.get("k") == "class":
+                if h is not None and h.id not in seen:
+                    seen.add(h.id)
+                    todo.append(h.body)
+            elif k == "class":
                 c = find_class(file, n.get("ref"))
                 for fid in (c.methods if c else []):
                     h = file.function(fid)
-                    if h is not None:
-                        todo.append(h)
+                    if h is not None and h.id not in seen:
+                        seen.add(h.id)
+                        todo.append(h.body)
+
+
+def tree(file, fn):
+    """Every node of `fn` including nested function literals and class bodies."""
+    return tree_body(file, fn.body, {fn.id})
 
 
 def run(model, rel: str, fn: FunctionIR, *, sinks: frozenset, env: Env, proven=False,
@@ -146,6 +164,7 @@ class Flow:
         self.active: set = set()
         self.error_next = env.style == "express" and len(fn.params) == 3
         self._jumps: dict[int, bool] = {}
+        self._lost: dict = {}
         self.sink_syms, self.shadowed, self.name_level = self._sink_info()
         self.res = Result()
         self.scope: Scope
@@ -165,7 +184,9 @@ class Flow:
     def _pass(self, start) -> None:
         self.res = Result(files=[self.rel])
         fn = self.top_fn
-        hidden = declared_names(fn.body)
+        # a parameter that is assigned anywhere in the function (nested functions included) can hold
+        # anything: it is no longer the request, the context, an error or a decoded token
+        hidden = declared_names(fn.body) | self.lost(fn.id, fn.body)
         env = self.env
         self.scope = Scope(fn, env.req - hidden, env.res - hidden, env.derived - hidden, env.terms - hidden,
                            env.falsy_err - hidden, (), start, True)
@@ -278,10 +299,19 @@ class Flow:
     def cannot_track(self, line: int, why: str) -> None:
         self.res.unproven.append((line, f"the next callback cannot be tracked: {why}"))
 
+    def lost(self, key, body) -> set:
+        """The names assigned anywhere in `body` (nested functions included)."""
+        got = self._lost.get(key)
+        if got is None:
+            got = self._lost[key] = assigned_names(tree_body(self.file, body))
+        return got
+
     def _check_untrackable(self) -> None:
         if not self.sinks:
             return
         fn = self.top_fn
+        for name in sorted(self.lost(fn.id, fn.body) & set(self.sinks)):
+            self.cannot_track(fn.line, f"{name} is assigned, so the pass-throughs cannot be tracked")
         for n in self._tree(fn):
             if is_name(n, "arguments"):
                 self.cannot_track(n.get("line", 0), "the function uses `arguments`")
@@ -437,8 +467,10 @@ class Flow:
             saved = self.scope
             name = s.get("param") or ""
             hide = {name}
+            # a catch parameter that is assigned in the handler is no longer the caught error
+            kept = () if name in assigned_names(tree_body(self.file, s["catch"])) else (name,)
             self.scope = Scope(saved.fn, saved.req - hide, saved.res - hide, saved.derived - hide,
-                               saved.terms - hide, saved.falsy_err - hide, saved.catch + (name,),
+                               saved.terms - hide, saved.falsy_err - hide, saved.catch + kept,
                                saved.entry, saved.top)
             try:
                 falls, q = self.block(s["catch"], p)
@@ -523,15 +555,17 @@ class Flow:
     # -- calls ---------------------------------------------------------------------------------------
 
     def is_error_arg(self, a) -> bool:
-        """An argument that makes `next(x)` an error, never a pass-through to the route."""
+        """An argument that makes `next(x)` an error, never a pass-through to the route: a `new`
+        expression (always an object), a call that resolves to `http-errors` (its default export or
+        any member), or the parameter of the enclosing `catch` when nothing in the project throws or
+        rejects with nothing. Any other value may be undefined, which Express reads as "no error"."""
         k = a.get("k")
         if k == "new":
             return True
         if k == "call":
-            name = callee_name(a)
-            return name.endswith("Error") or name in ("createError", "createHttpError") \
-                or callee_root(a) == "httpErrors"
-        return k == "name" and a.get("id") in self.scope.catch
+            found = origins(self.model, self.rel, a, self.scope.fn)
+            return bool(found) and all(o.kind == "call" and o.key.startswith("npm:http-errors#") for o in found)
+        return k == "name" and a.get("id") in self.scope.catch and not may_throw_nothing(self.model)
 
     def call(self, e, p) -> None:
         callee, args = e.get("callee") or {}, e.get("args") or []
@@ -559,11 +593,23 @@ class Flow:
                 self.ev(a, p)
 
     def delegation(self, e) -> tuple:
+        """The argument positions of call `e` that receive this function's `next` for a protective
+        middleware, only when the callee gets the caller's own request in the position of its
+        request parameter (and no spread shifts the positions)."""
         hook = self.env.delegate
         args = e.get("args") or []
         if hook is None or not any(is_name(a) and a.get("id") in self.scope.req for a in args):
             return ()
-        return tuple(hook(e, self.scope.fn) or ())
+        d = hook(e, self.scope.fn)
+        if not d:
+            return ()
+        nexts, req = (d.nexts, d.req) if isinstance(d, Delegation) else (tuple(d), 0)
+        last = max((req,) + tuple(nexts))
+        if len(args) <= last or any(a.get("k") == "spread" for a in args[:last + 1]):
+            return ()
+        if not (is_name(args[req]) and args[req].get("id") in self.scope.req):
+            return ()
+        return tuple(nexts)
 
     # -- nested functions ---------------------------------------------------------------------------------
 
@@ -581,10 +627,12 @@ class Flow:
         own = [q.name for q in g.params]
         inner = declared_names(g.body)
         hidden = {n for n in own if n} | {nm.get("id") for q in g.params for nm, _, _ in pattern_names(q.pattern)} | inner
+        lost = self.lost(g.id, g.body)  # assigned in the callback: no longer what it was
+        hidden |= lost
         falsy, terms = s.falsy_err - hidden, s.terms - hidden
-        if falsy_idx is not None and falsy_idx < len(own) and own[falsy_idx] and own[falsy_idx] not in inner:
+        if falsy_idx is not None and falsy_idx < len(own) and own[falsy_idx] and own[falsy_idx] not in inner | lost:
             falsy = falsy | {own[falsy_idx]}
-        if term_idx is not None and term_idx < len(own) and own[term_idx] and own[term_idx] not in inner:
+        if term_idx is not None and term_idx < len(own) and own[term_idx] and own[term_idx] not in inner | lost:
             terms = terms | {own[term_idx]}
         self.ev([q.pattern for q in g.params], p)  # default values
         self.ev(g.decorators, p)

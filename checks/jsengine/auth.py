@@ -361,7 +361,8 @@ def _delegate_hook(model, rel, f, depth, style):
             else:
                 return ()
             positions = here if positions is None else tuple(i for i in positions if i in here)
-        return positions or ()
+        # the request is the callee's first parameter
+        return flow.Delegation(positions, 0) if positions else ()
 
     return hook
 

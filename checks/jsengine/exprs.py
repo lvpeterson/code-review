@@ -155,6 +155,18 @@ def declared_names(body) -> set[str]:
     return out
 
 
+def assigned_names(found) -> set[str]:
+    """Names that are assigned (`x = v`, `x += v`, `[x] = v`, `x++`) among the nodes `found`."""
+    out: set[str] = set()
+    for n in found:
+        k = n.get("k")
+        if k in ("assign", "assignx"):
+            out.update(nm.get("id") for nm, _, _ in pattern_names(n.get("target")))
+        elif k == "unary" and n.get("op") in ("++", "--") and is_name(n.get("e")):
+            out.add(n["e"].get("id"))
+    return out
+
+
 def pattern_names(p, path=(), default=False):
     """(name node, key path, has default) for each binding of a destructuring pattern; a None in
     the path means the position cannot be named (array item, rest, computed key)."""

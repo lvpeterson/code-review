@@ -17,7 +17,7 @@ import re
 
 from checks.jsengine import verifiers
 from checks.jsengine.bindings import origins
-from checks.jsengine.exprs import chain, is_name, is_null, is_undefined, literal_bool, nodes, text
+from checks.jsengine.exprs import chain, is_name, is_null, is_undefined, literal_bool, nodes, prop_of, text
 
 SESSION_KEYS = {"user", "userId", "user_id", "uid", "accountId", "authenticated", "isAuthenticated",
                 "loggedIn", "isLoggedIn"}
@@ -31,6 +31,12 @@ _CREDENTIAL = re.compile(r"(?i)auth|api[-_]?key|token|secret|signature|password|
 _FIELD_HOLDERS = {"headers", "cookies", "signedCookies", "query", "body"}
 _FIELD_METHODS = {("get",), ("header",), ("req", "header"), ("req", "query"), ("req", "cookie")}
 _CMP_WRAPPERS = {"String", "decodeURIComponent", "atob"}
+# State that is a plain flag: only `=== true` says anything about it (`loggedIn === 'false'` is truthy)
+_FLAGS = {"authenticated", "isAuthenticated", "loggedIn", "isLoggedIn"}
+# Strings that name an empty or non-authenticated value: equal to one of them proves nothing
+_NO_PROOF_STRINGS = {"false", "0", "null", "undefined", "guest", "anonymous", "public"}
+# A property that says the user IS a guest: a user object that has it truthy is not authenticated
+_GUEST = re.compile(r"(?i)guest|anonymous")
 
 
 def request_paths(path: tuple, style: str) -> bool:
@@ -54,7 +60,7 @@ def response_paths(path: tuple, style: str) -> bool:
 def _good_literal(e) -> bool:
     k = e.get("k") if isinstance(e, dict) else None
     if k == "str":
-        return e.get("v", "") != ""
+        return e.get("v", "") != "" and e["v"].lower() not in _NO_PROOF_STRINGS
     if k == "num":
         return isinstance(e.get("v"), (int, float)) and not isinstance(e.get("v"), bool) and e.get("v") != 0
     return k == "bool" and bool(e.get("v"))
@@ -122,14 +128,20 @@ class Prover:
         return text(e) if self.f.usable_state(path) else None
 
     def state_info(self, e, allow_call=True):
-        """(description, depth below the registered chain, is a call) for server-set state."""
-        cur, depth = e, 0
+        """(description, depth below the registered chain, is a call, name of the registered state) for
+        server-set state. A property below the state that says the user is a guest or anonymous
+        (`req.user.isGuest`) is never a term: when it is truthy the user IS a guest."""
+        cur, depth, below = e, 0, []
         for _ in range(16):
             d = self.registered(cur, allow_call)
             if d:
-                return d, depth, e.get("k") == "call"
+                if any(_GUEST.search(p or "") for p in below):
+                    return None
+                leaf = prop_of(cur) if cur.get("k") == "member" else prop_of(cur.get("callee") or {})
+                return d, depth, e.get("k") == "call", leaf
             k = cur.get("k")
             if k == "member":
+                below.append(prop_of(cur))
                 cur = cur.get("obj")
             elif k == "call" and allow_call:
                 cur = cur.get("callee")
@@ -143,7 +155,7 @@ class Prover:
     # -- terms -----------------------------------------------------------------------------
 
     def term_info(self, e, awaited=False, seen=(), allow_call=True):
-        """(description, depth, is a call) when `e` is a term, else None."""
+        """(description, depth, is a call, state name) when `e` is a term, else None."""
         if not isinstance(e, dict):
             return None
         k = e.get("k")
@@ -152,10 +164,10 @@ class Prover:
         if k == "unary" and e.get("op") == "!" and (e.get("e") or {}).get("k") == "unary" \
                 and e["e"].get("op") == "!":
             inner = self.term_info(e["e"].get("e"), awaited, seen, allow_call)
-            return (inner[0], 0, True) if inner and allow_call else None
+            return (inner[0], 0, True, None) if inner and allow_call else None
         if k == "name":
             if e.get("id") in self.scope.terms:
-                return e["id"], 0, False
+                return e["id"], 0, False, None
             d = self.f.locals.definition(e)
             sym = e.get("sym")
             if d is None or sym in seen:
@@ -166,15 +178,15 @@ class Prover:
             if got or k == "member" or not allow_call:
                 return got
             d = self.helper_term(e, awaited)
-            return (d, 0, True) if d else None
+            return (d, 0, True, None) if d else None
         if k == "bin" and allow_call:
             op = e.get("op")
             left = self.term_info(e.get("l"), False, seen)
             right = self.term_info(e.get("r"), False, seen)
             if op == "&&" and (left or right):
-                return (left or right)[0], 0, True
+                return (left or right)[0], 0, True, None
             if op in ("||", "??") and left and right:
-                return left[0], 0, True
+                return left[0], 0, True, None
         return None
 
     def term(self, e):
@@ -326,8 +338,7 @@ class Prover:
             base, props = chain(e)
             if is_name(base) and base.get("id") in self.scope.req | self.scope.derived:
                 props = props[1:] if props[:1] == ("request",) else props
-                return len(props) >= 2 and props[0] in _FIELD_HOLDERS and isinstance(props[1], str) \
-                    and bool(_CREDENTIAL.search(props[1]))
+                return len(props) >= 2 and props[0] in _FIELD_HOLDERS and isinstance(props[1], str)                     and bool(_CREDENTIAL.search(props[1]))
             return self.credential(e.get("obj"), seen)
         if k in ("await", "assignx"):
             return self.credential(e.get("e") if k == "await" else e.get("value"), seen)
@@ -423,14 +434,18 @@ class Prover:
 
     def _equals_literal(self, a, b, strict: bool):
         """`P === L` with P a property below a term (or a term call compared with `true`) and L a
-        non-empty string, non-zero number or `true`: P is not undefined, so the term exists."""
+        non-empty string, non-zero number or `true`: P is not undefined, so the term exists.
+        A plain flag (`loggedIn`, `authenticated`, ...) is compared with `true` only; strings that
+        mean "no" or "guest" (`'false'`, `'0'`, `'guest'`, ...) prove nothing."""
         if not _good_literal(b):
             return None
         info = self.term_info(a)
         if info is None:
             return None
-        desc, depth, is_call = info
+        desc, depth, is_call, leaf = info
         if depth == 0 and is_call:
+            return desc if literal_bool(b) is True else None
+        if depth == 0 and leaf in _FLAGS:
             return desc if literal_bool(b) is True else None
         if depth > 0 or strict:
             return desc

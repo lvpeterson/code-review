@@ -753,8 +753,9 @@ def test_next_with_an_error_construction_or_the_catch_parameter_still_denies(tmp
         "http_errors": "if (!req.user) return next(httpErrors.Unauthorized()); next();",
         "catch_param": "try { jwt.verify(req.token, k); next(); } catch (e) { next(e); }",
     }
+    pre = "const createError = require('http-errors');\nconst httpErrors = require('http-errors');\n"  # round 4: only http-errors counts
     for name, body in cases.items():
-        assert _r2_state(tmp_path / name, body) == "protected", name
+        assert _r2_state(tmp_path / name, body, pre=pre) == "protected", name
 
 
 _R2_PROTECTED = {
@@ -842,10 +843,9 @@ _SHARED_REVIEW = {n: s for n, s in _REVIEW.items() if n not in _ISOLATED}
 _BY_DESIGN_GROUPS = {
     "Invariant + Proof 1/2: a guard on server-set state (`req.user`, `req.user.x`, ...) dominates every next(); "
     "what else happens (any deny form, a bare return, a hang, next(<error>)) does not matter": [
-        "c2_deny_no_return_else_next", "c2_next_err_nonauth_new", "c2_next_err_ok2", "c2_next_new_nonerror",
+        "c2_deny_no_return_else_next", "c2_next_err_nonauth_new", "c2_next_new_nonerror",
         "c2_next_str_arg", "c2_pass_in_and", "c2_pass_in_ternary_stmt", "c2_path_exempt_return_noop",
-        "c2_perm_bool_flag", "c2_user_anonymous_eq", "c2_user_isGuest", "c2_user_isGuest_neg",
-        "c2_user_role_guest", "c3_comma_deny", "c3_deny_after_next_stmt_in_if", "c3_deny_and_session",
+        "c2_perm_bool_flag", "c2_user_anonymous_eq", "c3_comma_deny", "c3_deny_after_next_stmt_in_if", "c3_deny_and_session",
         "c3_deny_block_return_late", "c3_deny_flag_then_next_after_async", "c3_deny_neg_eq_null",
         "c3_deny_neq_str_term", "c3_deny_next_err_then_next_ret", "c3_deny_noreturn_after_if",
         "c3_deny_or_expired", "c3_deny_redirect_login_rel", "c3_deny_redirect_other",
@@ -1480,5 +1480,213 @@ def test_r24_hono_credential_header(js_mode, tmp_path_factory):
     assert state == "protected", (state, reasons)
     state, reasons = _r4(js_mode, tmp_path_factory, "hono_nocred", {"app.ts": app_src.replace("x-api-key", "host")}, hono=True)
     assert state in _NOT_PROTECTED_SET, (state, reasons)
+
+
+# -- Ruling 25: smaller proof rules -------------------------------------------------------------------------------
+
+_R4_GUARD_FN = "function guard(req, res, next) { if (!req.user) return res.status(401).end(); next(); }\n"
+_R4_DELEG = {
+    "positions_right": ("function requireAuth(req, res, next) { guard(req, res, next); }", True),
+    "positions_right_return": ("function requireAuth(req, res, next) { return guard(req, res, next); }", True),
+    "fake_first_argument": ("function requireAuth(req, res, next) { guard({}, req, next); }", False),
+    "swapped_request_and_response": ("function requireAuth(req, res, next) { guard(res, req, next); }", False),
+    "request_in_next_slot": ("function requireAuth(req, res, next) { guard(res, res, req); next(); }", False),
+    "next_in_wrong_slot": ("function requireAuth(req, res, next) { guard(req, next, res); }", False),
+    "other_request_object": ("function requireAuth(req, res, next) { guard(other, res, next); }", False),
+    "literal_without_error_check": ("function requireAuth(req, res, next) { guard(req, res, () => next()); }", False),
+    "extra_next_after": ("function requireAuth(req, res, next) { guard(req, res, next); next(); }", False),
+    "spread_before_positions": ("function requireAuth(req, res, next) { guard(...[req, res], next); }", False),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R4_DELEG))
+def test_r25_delegation_positions(js_mode, tmp_path_factory, name):
+    bodies = {n: _R4_GUARD_FN + b + "\napp.use(requireAuth); app.get('/a', h);\n" for n, (b, _) in _R4_DELEG.items()}
+    state, reasons = _state_of(js_mode, tmp_path_factory, "r4_deleg", _PRE3, "", bodies, name)
+    assert (state == "protected") == _R4_DELEG[name][1], f"{name}: {state} {reasons}"
+
+
+def test_r25_context_delegation_positions(js_mode, tmp_path_factory):
+    head = ("import { Hono } from 'hono'\nconst app = new Hono()\n"
+            "function cguard(c, next) { if (!c.get('user')) return c.json({}, 401); return next(); }\n")
+    tail = "\napp.use('*', mw)\napp.get('/a', (c) => c.json({}))\n"
+    ok = head + "const mw = async (c, next) => cguard(c, next)" + tail
+    bad_first = head + "const mw = async (c, next) => cguard({ get: () => 1 }, next)" + tail
+    bad_next = head + "const mw = async (c, next) => cguard(c, async () => { await next() })" + tail
+    assert _r4(js_mode, tmp_path_factory, "ctxdeleg_ok", {"app.ts": ok}, hono=True)[0] == "protected"
+    assert _r4(js_mode, tmp_path_factory, "ctxdeleg_bad1", {"app.ts": bad_first}, hono=True)[0] in _NOT_PROTECTED_SET
+    assert _r4(js_mode, tmp_path_factory, "ctxdeleg_bad2", {"app.ts": bad_next}, hono=True)[0] in _NOT_PROTECTED_SET
+
+
+_R4_ASSIGN = {
+    "request_reassigned": "function requireAuth(req, res, next) { req = { user: 1 }; if (!req.user) return res.status(401).end(); next(); }",
+    "request_reassigned_later": "function requireAuth(req, res, next) { if (!req.user) return res.status(401).end(); req = {}; next(); }",
+    "request_reassigned_in_closure": "function requireAuth(req, res, next) { const f = () => { req = { user: 1 }; }; f(); if (!req.user) return res.status(401).end(); next(); }",
+    "request_destructured_assign": "function requireAuth(req, res, next) { [req] = [{ user: 1 }]; if (!req.user) return res.status(401).end(); next(); }",
+    "request_incremented": "function requireAuth(req, res, next) { req++; if (!req.user) return res.status(401).end(); next(); }",
+    "next_reassigned": "function requireAuth(req, res, next) { if (!req.user) return res.status(401).end(); next = () => {}; next(); }",
+    "next_reassigned_in_closure": "function requireAuth(req, res, next) { if (!req.user) return res.status(401).end(); const f = () => { next = null; }; f(); next(); }",
+    "callback_err_reassigned": f"function requireAuth(req, res, next) {{ jwt.verify({_R4_T}, k, (err, d) => {{ err = null; if (err) return res.status(401).end(); next(); }}); }}",
+    "callback_err_reassigned_in_closure": f"function requireAuth(req, res, next) {{ jwt.verify({_R4_T}, k, (err, d) => {{ const clear = () => {{ err = null; }}; clear(); if (err) return res.status(401).end(); next(); }}); }}",
+    "callback_decoded_reassigned": f"function requireAuth(req, res, next) {{ jwt.verify({_R4_T}, k, (err, d) => {{ d = {{}}; if (!d) return res.status(401).end(); next(); }}); }}",
+    "catch_param_reassigned": f"function requireAuth(req, res, next) {{ try {{ jwt.verify({_R4_T}, k); }} catch (e) {{ e = undefined; return next(e); }} next(); }}",
+    "callback_err_ok": f"function requireAuth(req, res, next) {{ jwt.verify({_R4_T}, k, (err, d) => {{ if (err) return res.status(401).end(); next(); }}); }}",
+    "request_not_reassigned": "function requireAuth(req, res, next) { const other = { user: 1 }; if (!req.user) return res.status(401).end(); next(); }",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R4_ASSIGN))
+def test_r25_assigned_parameters_lose_their_meaning(js_mode, tmp_path_factory, name):
+    bodies = {n: b + "\napp.use(requireAuth); app.get('/a', h);\n" for n, b in _R4_ASSIGN.items()}
+    state, reasons = _state_of(js_mode, tmp_path_factory, "r4_assign", _PRE3, "", bodies, name)
+    ok = name in ("callback_err_ok", "request_not_reassigned")
+    assert (state == "protected") == ok, f"{name}: {state} {reasons}"
+
+
+_R4_NEXT_ERR_PRE = ("const createError = require('http-errors');\nconst httpErrors = require('http-errors');\n"
+                    "function handleError(e) { }\nfunction makeError(m) { return new Error(m); }\n")
+_R4_NEXT_ERR = {
+    # an error argument is never a pass-through: only the later next() needs the proof
+    "new_error": ("if (!req.user) return next(new Error('no')); next();", True),
+    "http_errors_default": ("if (!req.user) return next(createError(401)); next();", True),
+    "http_errors_member": ("if (!req.user) return next(httpErrors.Unauthorized()); next();", True),
+    "catch_parameter": (f"try {{ jwt.verify({_R4_T}, k); }} catch (e) {{ return next(e); }} next();", True),
+    "new_custom_class": ("if (!req.user) return next(new HttpError(401)); next();", True),
+    # anything else may be undefined: a pass-through
+    "first_party_error_named": (f"try {{ jwt.verify({_R4_T}, k); }} catch (e) {{ return next(handleError(e)); }} next();", False),
+    "name_ends_in_error": (f"try {{ jwt.verify({_R4_T}, k); }} catch (e) {{ return next(buildError(e)); }} next();", False),
+    "first_party_make_error": (f"try {{ jwt.verify({_R4_T}, k); }} catch (e) {{ return next(makeError('x')); }} next();", False),
+    "unrelated_variable": (f"const err = req.query.e; try {{ jwt.verify({_R4_T}, k); }} catch (e) {{ return next(err); }} next();", False),
+    "string_route": (f"try {{ jwt.verify({_R4_T}, k); }} catch (e) {{ return next('route'); }} next();", False),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R4_NEXT_ERR))
+def test_r25_next_error_arguments(js_mode, tmp_path_factory, name):
+    bodies = {n: _R4_NEXT_ERR_PRE + f"function requireAuth(req, res, next) {{ {b} }}\napp.use(requireAuth); app.get('/a', h);\n"
+              for n, (b, _) in _R4_NEXT_ERR.items()}
+    state, reasons = _state_of(js_mode, tmp_path_factory, "r4_nexterr", _PRE3, "", bodies, name)
+    assert (state == "protected") == _R4_NEXT_ERR[name][1], f"{name}: {state} {reasons}"
+
+
+_R4_FALSY_THROWS = {
+    "throw_undefined": "function f() { throw undefined; }\n",
+    "throw_null": "function f() { throw null; }\n",
+    "reject_empty": "function f() { return Promise.reject(); }\n",
+    "reject_undefined": "function f() { return Promise.reject(undefined); }\n",
+    "reject_null": "function f() { return Promise.reject(null); }\n",
+    "executor_reject_empty": "function f() { return new Promise((resolve, reject) => { reject(); }); }\n",
+    "executor_reject_null": "function f() { return new Promise((resolve, reject) => { reject(null); }); }\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R4_FALSY_THROWS))
+def test_r25_catch_parameter_may_be_undefined_when_the_project_throws_nothing(js_mode, tmp_path_factory, name):
+    mw = (f"function requireAuth(req, res, next) {{ try {{ jwt.verify({_R4_T}, k); }} catch (e) {{ return next(e); }} next(); }}\n"
+          "app.use(requireAuth); app.get('/a', h);\n")
+    files = {"app.js": _R4_HEAD + mw, "other.js": _R4_FALSY_THROWS[name]}
+    assert _r4(js_mode, tmp_path_factory, f"throws_{name}", files)[0] in _NOT_PROTECTED_SET
+    files["other.js"] = "function f() { throw new Error('x'); }\nfunction g() { return Promise.reject(new Error('y')); }\n"
+    assert _r4(js_mode, tmp_path_factory, f"throws_ok_{name}", files)[0] == "protected"
+    files = {"app.js": _R4_HEAD + mw, "other.test.js": _R4_FALSY_THROWS[name]}
+    assert _r4(js_mode, tmp_path_factory, f"throws_test_{name}", files)[0] == "protected"
+
+
+_R4_FLAGS = {
+    "authenticated_true": ("req.session.authenticated === true", True),
+    "logged_in_true": ("req.session.loggedIn === true", True),
+    "is_logged_in_true": ("req.session.isLoggedIn === true", True),
+    "is_authenticated_true": ("req.session.isAuthenticated === true", True),
+    "authenticated_false_string": ("req.session.authenticated === 'false'", False),
+    "authenticated_yes": ("req.session.authenticated === 'yes'", False),
+    "logged_in_one": ("req.session.loggedIn === 1", False),
+    "logged_in_string_true": ("req.session.loggedIn === 'true'", False),
+    "is_logged_in_zero_string": ("req.session.isLoggedIn === '0'", False),
+    "user_id_string": ("req.session.userId === 'abc'", True),
+    "user_id_false_string": ("req.session.userId === 'false'", False),
+    "user_id_zero_string": ("req.session.userId === '0'", False),
+    "user_id_null_string": ("req.session.userId === 'null'", False),
+    "user_id_undefined_string": ("req.session.userId === 'undefined'", False),
+    "user_id_guest": ("req.session.userId === 'guest'", False),
+    "user_id_anonymous": ("req.session.userId === 'Anonymous'", False),
+    "user_id_public": ("req.session.userId === 'PUBLIC'", False),
+    "user_id_false_capital": ("req.session.userId === 'False'", False),
+    "role_admin": ("req.user.role === 'admin'", True),
+    "role_guest": ("req.user.role === 'guest'", False),
+    "role_anonymous": ("req.user.role === 'anonymous'", False),
+    "role_public": ("req.user.role === 'public'", False),
+    "role_false": ("req.user.active === 'false'", False),
+    "level_zero_string": ("req.user.level === '0'", False),
+    "role_number": ("req.user.level === 2", True),
+    "role_not_guest": ("req.user.role !== 'guest'", False),
+    "role_not_admin": ("req.user.role !== 'admin'", False),  # true for any other role, so it proves nothing
+    "is_guest_true": ("req.user.isGuest === true", False),
+    "is_anonymous_true": ("req.user.isAnonymous === true", False),
+    "guest_flag": ("req.user.guest === true", False),
+    "is_guest_truthy": ("req.user.isGuest", False),
+    "anonymous_truthy": ("req.user.anonymous", False),
+    "method_on_user": ("req.user.hasRole('x')", True),
+}
+
+
+def _r4_flag_bodies():
+    out = {}
+    for n, (cond, ok) in _R4_FLAGS.items():
+        # the guard denies unless `cond`, so a proven `cond` has to prove authentication
+        out[n] = (f"function requireAuth(req, res, next) {{ if (!({cond})) return res.status(401).end(); next(); }}\n"
+                  "app.use(requireAuth); app.get('/a', h);\n")
+    return out
+
+
+_R4_FLAG_BODIES = _r4_flag_bodies()
+
+
+@pytest.mark.parametrize("name", sorted(_R4_FLAG_BODIES))
+def test_r25_flag_and_guest_comparisons(js_mode, tmp_path_factory, name):
+    state, reasons = _state_of(js_mode, tmp_path_factory, "r4_flags", _PRE3, "", _R4_FLAG_BODIES, name)
+    assert (state == "protected") == _R4_FLAGS[name][1], f"{name}: {state} {reasons}"
+
+
+_R4_FLAGS_DENY = {
+    # `if (cond) return 401; next()`: next() is reached when `cond` is false
+    "deny_not_admin": ("req.user.role !== 'admin'", True),
+    "deny_not_guest": ("req.user.role !== 'guest'", False),
+    "deny_not_anonymous": ("req.user.role !== 'Anonymous'", False),
+    "deny_not_public": ("req.user.role !== 'public'", False),
+    "deny_not_zero_string": ("req.user.level !== '0'", False),
+    "deny_not_false_string": ("req.user.active !== 'false'", False),
+    "deny_not_number": ("req.user.level !== 3", True),
+    "deny_authenticated_not_true": ("req.session.authenticated !== true", True),
+    "deny_authenticated_not_false_string": ("req.session.authenticated !== 'false'", False),
+    "deny_logged_in_loose_not_true": ("req.session.loggedIn != 'yes'", False),
+    "deny_is_guest_not_true": ("req.user.isGuest !== true", False),
+    "deny_user_id_not_value": ("req.session.userId !== 'abc'", True),
+    "deny_user_id_not_guest": ("req.session.userId !== 'guest'", False),
+}
+
+
+def _r4_flag_deny_bodies():
+    return {n: (f"function requireAuth(req, res, next) {{ if ({cond}) return res.status(401).end(); next(); }}\n"
+                "app.use(requireAuth); app.get('/a', h);\n") for n, (cond, _) in _R4_FLAGS_DENY.items()}
+
+
+_R4_FLAG_DENY_BODIES = _r4_flag_deny_bodies()
+
+
+@pytest.mark.parametrize("name", sorted(_R4_FLAG_DENY_BODIES))
+def test_r25_flag_comparisons_that_deny(js_mode, tmp_path_factory, name):
+    state, reasons = _state_of(js_mode, tmp_path_factory, "r4_flags_deny", _PRE3, "", _R4_FLAG_DENY_BODIES, name)
+    assert (state == "protected") == _R4_FLAGS_DENY[name][1], f"{name}: {state} {reasons}"
+
+
+def test_r25_negated_guest_check_proves_nothing(js_mode, tmp_path_factory):
+    tail = "app.use(requireAuth); app.get('/a', h);\n"
+    bodies = {
+        "not_guest_denies": "function requireAuth(req, res, next) { if (!req.user.isGuest) return res.status(401).end(); next(); }\n" + tail,
+        "not_guest_passes": "function requireAuth(req, res, next) { if (!req.user?.isGuest) return next(); res.status(401).end(); }\n" + tail,
+        "guest_only_passes": "function requireAuth(req, res, next) { if (req.user.isGuest) return next(); res.status(401).end(); }\n" + tail,
+    }
+    for n in bodies:
+        assert _state_of(js_mode, tmp_path_factory, "r4_guest", _PRE3, "", bodies, n)[0] in _NOT_PROTECTED_SET, n
 
 
