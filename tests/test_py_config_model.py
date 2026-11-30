@@ -1700,3 +1700,111 @@ def test_classes_with_a_base_from_outside_the_project(tmp_path):
         assert (a.values["KEEP"].state, a.values["KEEP"].value) == ("unknown", 1)
     a = flask(tmp_path / "plain", {"app.py": _FH + "class S(object):\n    DEBUG = False\napp.config.from_object(S)\n"})["app"]
     assert a.complete is True and a.values["DEBUG"].state == "const"
+
+
+# -- fix round 3, step 3: items 3 to 7 (common layouts) -----------------------------------------------
+
+_WEBDEV_CFG = (
+    "import os\nclass Config:\n    SECRET_KEY = os.environ.get('SECRET_KEY') or 'hard to guess string'\n"
+    "    SQLALCHEMY_TRACK_MODIFICATIONS = False\n    SESSION_COOKIE_SECURE = True\n"
+    "    @staticmethod\n    def init_app(app):\n        app.config['FROM_INIT'] = 1\n"
+    "class DevelopmentConfig(Config):\n    DEBUG = True\n    SESSION_COOKIE_SECURE = False\n"
+    "    SQLALCHEMY_DATABASE_URI = os.environ.get('DEV_DATABASE_URL') or 'sqlite:///dev.db'\n"
+    "class TestingConfig(Config):\n    TESTING = True\n"
+    "class ProductionConfig(Config):\n    SQLALCHEMY_DATABASE_URI = os.environ.get('DATABASE_URL')\n"
+    "config = {'development': DevelopmentConfig, 'testing': TestingConfig, 'production': ProductionConfig,\n"
+    "          'default': DevelopmentConfig}\n")
+_WEBDEV_APP = ("from flask import Flask\nfrom config import config\n"
+               "def create_app(config_name):\n    app = Flask(__name__)\n    app.config.from_object(config[config_name])\n"
+               "    config[config_name].init_app(app)\n    return app\n")
+
+
+def test_flask_web_development_layout_without_a_readable_name(tmp_path):
+    a = flask(tmp_path, {"config.py": _WEBDEV_CFG, "app.py": _WEBDEV_APP})["app"]
+    assert a.complete is True
+    got = {k: (v.state, v.value) for k, v in a.values.items()}
+    assert got["SECRET_KEY"] == ("const", "hard to guess string")
+    assert got["SESSION_COOKIE_SECURE"] == ("const", True)  # production only: dev and test classes are left out
+    assert got["SQLALCHEMY_TRACK_MODIFICATIONS"] == ("const", False)
+    assert got["SQLALCHEMY_DATABASE_URI"][0] == "env"
+    assert "DEBUG" not in got and "TESTING" not in got
+
+
+def test_flask_web_development_layout_with_a_default_that_selects_the_dev_class(tmp_path):
+    a = flask(tmp_path, {"config.py": _WEBDEV_CFG, "app.py": _WEBDEV_APP,
+                         "wsgi.py": "import os\nfrom app import create_app\n"
+                                    "application = create_app(os.getenv('FLASK_CONFIG') or 'default')\n"})["app"]
+    assert a.complete is True
+    got = {k: v.state for k, v in a.values.items()}
+    assert got["SECRET_KEY"] == "const" and got["SQLALCHEMY_TRACK_MODIFICATIONS"] == "const"
+    assert got["SESSION_COOKIE_SECURE"] == "unknown" and got["DEBUG"] == "unknown"
+    assert got["SQLALCHEMY_DATABASE_URI"] == "unknown"
+
+
+def test_a_literal_key_selects_one_class(tmp_path):
+    for key, want in (("production", True), ("default", False)):
+        a = flask(tmp_path / key, {"config.py": _WEBDEV_CFG, "app.py": (
+            f"from flask import Flask\nfrom config import config\napp = Flask(__name__)\napp.config.from_object(config['{key}'])\n")})["app"]
+        assert a.complete is True and a.values["SESSION_COOKIE_SECURE"].value is want
+    a = flask(tmp_path / "dev", {"config.py": _WEBDEV_CFG, "app.py": (
+        "from flask import Flask\nfrom config import config\napp = Flask(__name__)\napp.config.from_object(config['development'])\n")})["app"]
+    assert "DEBUG" not in a.values  # a dev class named outright is not production
+    a = flask(tmp_path / "missing", {"config.py": _WEBDEV_CFG, "app.py": (
+        "from flask import Flask\nfrom config import config\napp = Flask(__name__)\napp.config.from_object(config['nope'])\n")})["app"]
+    assert a.complete is False
+
+
+def test_a_dict_that_is_not_all_classes_stays_unreadable(tmp_path):
+    a = flask(tmp_path, {"app.py": (
+        "from flask import Flask\nclass A:\n    X = 1\ntable = {'a': A, 'b': make()}\napp = Flask(__name__)\n"
+        "app.config.from_object(table[name()])\n")})["app"]
+    assert a.complete is False
+
+
+def test_celery_conf_update_with_the_app_config_is_safe(tmp_path):
+    apps = flask(tmp_path, {"app.py": _FH + (
+        "from celery import Celery\ncelery = Celery(app.name)\ncelery.conf.update(app.config)\n"
+        "class Local:\n    pass\nl = Local()\nl.conf.update(app.config)\n")})
+    assert apps["app"].complete is False  # a method on a project object still follows the escape rule
+    apps = flask(tmp_path / "ok", {"app.py": _FH + (
+        "from celery import Celery\ncelery = Celery(app.name)\ncelery.conf.update(app.config)\n"
+        "celery.conf.broker_url = app.config['URL']\n")})
+    assert apps["app"].complete is True
+
+
+@pytest.mark.parametrize("body", [
+    "app.add_template_filter(f)\napp.add_template_global(f)\napp.add_template_test(f)\n",
+    "app.endpoint('x')(f)\napp.send_static_file('a')\nlist(app.iter_blueprints())\napp.make_shell_context()\n",
+    "app.select_jinja_autoescape('a')\napp.log_exception(None)\nk = app.app_ctx_globals_class\n",
+    "from prometheus_flask_exporter import PrometheusMetrics\nPrometheusMetrics(app).info('a', 'b')\n",
+])
+def test_more_known_safe_flask_uses(tmp_path, body):
+    assert flask(tmp_path, {"app.py": _FH + body})["app"].complete is True, body
+
+
+def test_more_known_safe_asgi_uses(tmp_path):
+    apps = asgi(tmp_path, {"main.py": (
+        "from fastapi import FastAPI\nfrom prometheus_fastapi_instrumentator import Instrumentator\napp = FastAPI()\n"
+        "def install(a):\n    a.add_exception_handler(ValueError, h)\n    a.openapi()\n    k = a.openapi_schema\n"
+        "install(app)\nInstrumentator().instrument(app).expose(app)\n")})
+    assert apps["app"].complete is True
+
+
+def test_session_properties_are_config_writes(tmp_path):
+    a = flask(tmp_path, {"app.py": _FH + (
+        "from datetime import timedelta\napp.permanent_session_lifetime = timedelta(days=1)\n"
+        "app.session_cookie_name = 'sid'\n")})["app"]
+    assert a.complete is True
+    assert (a.values["PERMANENT_SESSION_LIFETIME"].state, a.values["PERMANENT_SESSION_LIFETIME"].value) == ("const", 86400)
+    assert a.values["SESSION_COOKIE_NAME"].value == "sid"
+
+
+def test_a_missing_dev_named_settings_import_keeps_the_values_and_is_incomplete(tmp_path):
+    base = "DEBUG = False\nSECURE = True\n"
+    for i, mod in enumerate(["local_settings", "settings_local", "settings_dev"]):
+        v = settings(tmp_path / str(i), {"proj/__init__.py": "", "proj/settings.py": (
+            base + f"try:\n    from .{mod} import *\nexcept ImportError:\n    pass\n")})["proj.settings"]
+        assert v.complete is False and v.get("DEBUG").value is False and v.get("SECURE").state == "const", mod
+    v = settings(tmp_path / "other", {"proj/__init__.py": "", "proj/settings.py": (
+        base + "try:\n    from .site_settings import *\nexcept ImportError:\n    pass\n")})["proj.settings"]
+    assert v.complete is False and v.get("DEBUG").state == "unknown"

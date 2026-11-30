@@ -26,7 +26,7 @@ from typing import Callable, Optional
 from checks.py import env as pyenv
 from checks.py.callgraph import _dotted, enclosing_class, find_method
 from checks.py.project import PyProject
-from checks.py.rulebase import app_modules
+from checks.py.rulebase import app_modules, call_sites
 
 _KEY = "_config_model_ctx"
 _MUT = frozenset({"append", "insert", "remove", "extend", "update", "pop", "clear", "sort", "reverse",
@@ -53,15 +53,26 @@ _APP_METHODS = frozenset({
     "context_processor", "template_filter", "template_global", "template_test", "url_defaults",
     "url_value_preprocessor", "shell_context_processor", "url_for", "url_path_for", "test_client", "test_cli_runner",
     "test_request_context", "app_context", "request_context", "run", "make_response", "open_resource", "openapi",
-    "add_middleware", "middleware", "init_app", "wsgi_app", "handle_exception", "handle_user_exception"})
+    "add_middleware", "middleware", "init_app", "wsgi_app", "handle_exception", "handle_user_exception",
+    "add_exception_handler", "add_event_handler", "websocket_route", "host", "build_middleware_stack",
+    "add_template_filter", "add_template_global", "add_template_test", "endpoint", "send_static_file",
+    "iter_blueprints", "make_shell_context", "select_jinja_autoescape", "log_exception", "ensure_sync",
+    "async_to_sync", "create_url_adapter", "create_jinja_environment", "create_global_jinja_loader",
+    "dispatch_request", "do_teardown_appcontext", "do_teardown_request", "finalize_request",
+    "full_dispatch_request", "get_send_file_max_age", "handle_http_exception", "handle_url_build_error",
+    "inject_url_defaults", "make_default_options_response", "make_null_session", "open_instance_resource",
+    "preprocess_request", "process_response", "raise_routing_exception", "redirect", "should_ignore_error",
+    "trap_http_exception", "update_template_context", "after_this_request", "setup"})
 _APP_STORES = frozenset({
     "wsgi_app", "json_encoder", "json_decoder", "json_provider_class", "session_interface", "request_class",
     "response_class", "jinja_options", "jinja_env", "url_map", "test_client_class", "static_folder", "template_folder",
     "static_url_path", "root_path", "title", "version", "description", "openapi_url", "docs_url", "redoc_url",
-    "router", "state", "dependency_overrides", "exception_handlers", "extra", "openapi_schema", "cli"})
+    "router", "state", "dependency_overrides", "exception_handlers", "extra", "openapi_schema", "cli",
+    "app_ctx_globals_class", "jinja_loader", "config_class", "swagger_ui_oauth2_redirect_url"})
 _APP_UNSAFE_READS = frozenset({"__dict__", "user_middleware", "middleware_stack"})
 _CFG_READS = frozenset({"get", "items", "keys", "values", "copy", "get_namespace", "__contains__", "__getitem__"})
-_FLASK_PROPS = {"secret_key": "SECRET_KEY", "debug": "DEBUG", "testing": "TESTING"}
+_FLASK_PROPS = {"secret_key": "SECRET_KEY", "debug": "DEBUG", "testing": "TESTING",
+                "permanent_session_lifetime": "PERMANENT_SESSION_LIFETIME", "session_cookie_name": "SESSION_COOKIE_NAME"}
 _ARITH = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
           ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow,
           ast.BitOr: operator.or_, ast.BitAnd: operator.and_, ast.BitXor: operator.xor,
@@ -503,6 +514,7 @@ class _Ctx:
             info.done = True
             return info
         w = _Walk(self, mi, "function", standalone=True)
+        w.func_node = node
         w.outer = self._outer_for(mi, node)
         owner = mi.parent.get(id(node))
         if isinstance(owner, ast.ClassDef):
@@ -533,6 +545,7 @@ class _Ctx:
             return None
         w = _Walk(self, mi, "function", inline=True)
         w.budget = caller.budget
+        w.func_node = node
         w.depth, w.stack = caller.depth + 1, caller.stack | {id(node)}
         w.outer = caller.mod_lookup if caller.mi is mi else (lambda n: self.mod_static(mi, n))
         if cls_node is not None:
@@ -1944,6 +1957,7 @@ class _Walk(_Ev):
         self.param_writes: list = []
         self.self_store: Optional[dict] = None  # `self.X = v` stores of an __init__
         self.local_apps: set = set()
+        self.func_node: Optional[ast.AST] = None  # the function being run
         self.cls_group: Optional[str] = None  # "flask" / "asgi" when this is a method of an app subclass
         self.nest = 0
         self.budget = [_INLINE_BUDGET]  # shared with the calls inlined from here
@@ -2413,30 +2427,114 @@ class _Walk(_Ev):
             return None
         return self.project.module_for_import(self.modname, target + ("." + rest if rest else ""))
 
-    def _apply_class(self, app: _App, cref: _ClassRef, inst: bool = False) -> None:
-        if pyenv.is_dev_class(cref.name):
-            return
+    def _class_values(self, cref: _ClassRef, inst: bool = False) -> tuple:
+        """(the config names a class gives, whether they are all there is)."""
         outer = self.mod_lookup if cref.module == self.modname and not self.mi.done else None
         info = self.ctx.class_info(cref.module, cref.node, outer)
-        if not info.complete:
-            app.complete = False
+        complete = info.complete
         written = self.ctx.class_taint(cref.module, cref.node)
         attrs = dict(info.attrs)
         if "*" in written:
-            app.complete = False
+            complete = False
             attrs = {k: _soften(v) for k, v in attrs.items()}
         if inst:  # an instance: what its methods set on `self` counts too
             certain, by_methods = self.ctx.inst_attrs(cref)
             attrs.update({k: v for k, v in certain.items() if k.isupper()})
             written = written | by_methods
             if "*" in by_methods:
-                app.complete = False
+                complete = False
                 attrs = {k: _soften(v) for k, v in attrs.items()}
         for k in written - {"*"}:
             if k.isupper():
                 attrs[k] = _soften(attrs[k]) if k in attrs else Value("unknown", None, self.file, 0, None, cref.module)
+        return attrs, complete
+
+    def _apply_class(self, app: _App, cref: _ClassRef, inst: bool = False, force: bool = False) -> None:
+        if pyenv.is_dev_class(cref.name) and not force:
+            return
+        attrs, complete = self._class_values(cref, inst)
+        app.complete = app.complete and complete
         for k, v in attrs.items():
             self._cfg_set(app, k, v)
+
+    def _dict_classes(self, expr) -> Optional[dict]:
+        """`config` in `config[key]`: a dict literal of project classes under string keys."""
+        if not isinstance(expr, (ast.Name, ast.Attribute)):
+            return None
+        v = self.ev(expr)
+        node = v.node
+        mi = self.ctx.mods.get(v.module)
+        if not isinstance(node, ast.Dict) or (mi is not None and isinstance(expr, ast.Name) and expr.id in mi.tainted):
+            return None
+        out: dict = {}
+        for k, val in zip(node.keys, node.values):
+            d = _dotted(val)
+            sym = self.project.resolve(v.module, d) if d else None
+            if _str_const(k) is None or sym is None or sym.kind != "class" or not isinstance(sym.node, ast.ClassDef):
+                return None
+            out[_str_const(k)] = _ClassRef(sym.module, sym.node.name, sym.node)
+        return out
+
+    def _default_keys(self, v: Value) -> set:
+        """The names a parameter gets by default or at the call sites of its function that can be read."""
+        fn, p = self.func_node, v.value
+        if not isinstance(p, _ParamRef) or fn is None:
+            return set()
+        a = fn.args
+        pos = a.posonlyargs + a.args
+        names = [x.arg for x in pos]
+        keys: set = set()
+        defaults = dict(zip(reversed(names), reversed(a.defaults)))
+        defaults.update({x.arg: d for x, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None})
+        if p.name in defaults:
+            dv = self.ev(defaults[p.name])
+            if dv.state == "const" and isinstance(dv.value, str):
+                keys.add(dv.value)
+        for site in call_sites(self.project):
+            d = _dotted(site.call.func)
+            if not d or d.rsplit(".", 1)[-1] != fn.name:
+                continue
+            sym = self.project.resolve(site.module, d)
+            if sym is None or sym.node is not fn:
+                continue
+            arg = next((k.value for k in site.call.keywords if k.arg == p.name), None)
+            if arg is None and p.name in names and names.index(p.name) < len(site.call.args):
+                arg = site.call.args[names.index(p.name)]
+            if arg is not None:
+                av = read_value(self.project, site.module, arg)
+                if av.state == "const" and isinstance(av.value, str):
+                    keys.add(av.value)
+        return keys
+
+    def _dict_pick(self, sub: ast.Subscript) -> Optional[list]:
+        """The classes `config[key]` can be, as (class, forced): None when `config` is not a dict
+        of classes. A literal key is one class; an unreadable key is every class that is not a
+        development or test class, plus the ones a readable default key selects."""
+        table = self._dict_classes(sub.value)
+        if table is None:
+            return None
+        kv = self.ev(sub.slice)
+        if kv.state == "const" and isinstance(kv.value, str):
+            c = table.get(kv.value)
+            return [(c, kv.value == "default")] if c is not None else []
+        picks = [(c, False) for c in table.values() if not pyenv.is_dev_class(c.name)]
+        picks += [(table[k], True) for k in self._default_keys(kv) if k in table and pyenv.is_dev_class(table[k].name)]
+        seen: set = set()
+        return [(c, f) for c, f in picks if not (id(c.node) in seen or seen.add(id(c.node)))]
+
+    def _apply_picks(self, app: _App, picks: list) -> None:
+        if len(picks) == 1:
+            self._apply_class(app, picks[0][0], force=picks[0][1])
+            return
+        runs = [self._class_values(c) for c, _f in picks]
+        if not runs:
+            return
+        app.complete = app.complete and all(ok for _a, ok in runs)
+        for k in {k for a, _ok in runs for k in a}:
+            vs = [a.get(k) for a, _ok in runs]
+            first = next(v for v in vs if v is not None)
+            same = all(v is not None and _same(v, first) for v in vs)
+            self._cfg_set(app, k, first if same else _soften(first))
 
     def _apply_module(self, app: _App, m) -> None:
         if pyenv.is_dev_module(m.pf.rel):
@@ -2491,6 +2589,13 @@ class _Walk(_Ev):
                 self._apply_class(app, v.value)
             else:
                 self._opaque(app)
+            return
+        picks = self._dict_pick(arg) if isinstance(arg, ast.Subscript) else None
+        if picks is not None:
+            if picks:
+                self._apply_picks(app, picks)
+            else:
+                self._opaque(app)  # a literal key that is not in the dict
             return
         m = self._module_of(arg) if isinstance(arg, (ast.Name, ast.Attribute)) else None
         v = self.ev(arg)
@@ -2566,6 +2671,21 @@ class _Walk(_Ev):
                              owner.node if owner is not None else None)
         return w is not None
 
+    def _follow_class_method(self, cref: _ClassRef, attr: str, c: ast.Call) -> Optional[bool]:
+        """`Cls.attr(args)` for a static or class method of a project class."""
+        sym = self._class_symbol(cref)
+        m = find_method(self.project, sym, attr) if sym is not None else None
+        if m is None:
+            return None
+        deco = {d.id for d in m.node.decorator_list if isinstance(d, ast.Name)}
+        owner = enclosing_class(self.project, m)
+        selfv = Value("unknown", cref, self.file, c.lineno, c, self.modname) if "classmethod" in deco else None
+        if "staticmethod" not in deco and selfv is None:
+            return None  # an instance method called on the class
+        w = self.inline_call(_FuncRef(m.module, attr, m.node), c, selfv,
+                             owner.node if owner is not None and selfv is not None else None)
+        return w is not None
+
     def _follow_init(self, cref: _ClassRef, c: ast.Call) -> bool:
         """`Cls(app)`: run the project `__init__` with the app, so what it stores on `self` is known."""
         return bool(self._follow_method(_InstRef(cref), "__init__", c))
@@ -2573,10 +2693,34 @@ class _Walk(_Ev):
     def _is_library(self, f) -> bool:
         return self.ctx.is_library_call(self.modname, f, self.shadowed)
 
+    def _is_library_chain(self, expr) -> bool:
+        """`celery.conf`, `Instrumentator().instrument(app)`: a chain that starts at a library object."""
+        while isinstance(expr, (ast.Attribute, ast.Call, ast.Subscript)):
+            expr = expr.func if isinstance(expr, ast.Call) else expr.value
+        if not isinstance(expr, ast.Name):
+            return False
+        v = self.lookup(expr.id)
+        return (v is not None and isinstance(v.value, _ObjRef)) or self._is_library(expr)
+
     def _init_app(self, c: ast.Call) -> None:
         apps, _cfgs, other = self._app_values(c)
         if other:
             self.ctx.unresolved.add("flask")
+        if isinstance(c.func.value, ast.Subscript):
+            picks = self._dict_pick(c.func.value)
+            if picks is not None:  # `config[name].init_app(app)`: run it for every class that can be picked
+                ok = [True]
+
+                def run(cref=None):
+                    ok[0] = ok[0] and bool(self._follow_class_method(cref, "init_app", c))
+                if len(picks) > 1:
+                    self.alts([(lambda cr=cr: run(cr)) for cr, _f in picks])
+                elif picks:
+                    run(picks[0][0])
+                if not ok[0]:
+                    for app in apps:
+                        app.complete = False
+                return
         base = self.ev(c.func.value)
         name = self._obj_name(base)
         followed = self._follow_method(base.value, "init_app", c) if isinstance(base.value, _InstRef) else None
@@ -2632,7 +2776,7 @@ class _Walk(_Ev):
                     for a in holders:
                         a.complete = False
                 return
-            if isinstance(base, _ObjRef):
+            if isinstance(base, _ObjRef) or self._is_library_chain(f.value):
                 return  # a method of a library object
         elif q in _BENIGN_CALLS:
             return
@@ -2962,6 +3106,9 @@ class _Walk(_Ev):
             return
         if any(a.name == "*" for a in s.names):
             tmi = self.ctx.module(target.name) if target is not None else None
+            if target is None and absn and pyenv.is_dev_settings(absn.replace(".", "/") + ".py"):
+                self.incomplete = True  # a local settings module that is not part of the project
+                return
             if tmi is None or tmi is self.mi or not tmi.done:
                 self.havoc(s)  # external, unresolved or cyclic: may redefine anything
                 return
