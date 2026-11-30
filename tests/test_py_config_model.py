@@ -2483,3 +2483,71 @@ def test_the_changes_to_a_loaded_dict_apply_in_source_order(tmp_path):
     a, got = _r5_cfg(tmp_path / "b", "c = json.load(open('c.json'))\nc['DEBUG'] = True\nc.setdefault('DEBUG', False)\n"
                                      "app.config.update(c)")
     assert got["DEBUG"][0] == "unknown"
+
+
+# -- fix round 5, item 3: config files that are in the repo ---------------------------------------------
+
+_R5_FILE = "DEBUG = True\nSECRET_KEY = 'x'\nDEBUG_TB = 1\nmy_debug = 2\n"
+
+
+def _r5_file(tmp_path, stmt, files, head=_R4_HEAD, app="app.py"):
+    got = flask(tmp_path, {app: head + stmt + "\n", **files})
+    a = got["app"]
+    return a, {k: (v.state, v.value) for k, v in a.values.items()}
+
+
+@pytest.mark.parametrize("stmt,files", [
+    ("app.config.from_pyfile('settings.py')", {"settings.py": _R5_FILE}),
+    ("app.config.from_pyfile('settings.py', silent=True)", {"settings.py": _R5_FILE}),
+    ("app.config.from_pyfile('settings.py')", {"instance/settings.py": _R5_FILE}),
+    ("app.config.from_pyfile('settings.py')", {"pkg/settings.py": _R5_FILE}),
+    ("app.config.from_file('settings.toml', load=tomllib.load)", {"settings.toml": 'DEBUG = true\nSECRET_KEY = "x"\n'}),
+    ("app.config.from_json('settings.json')", {"settings.json": '{"DEBUG": true, "SECRET_KEY": "x"}'}),
+    ("c = json.load(open('settings.json'))\napp.config.update(c)", {"settings.json": '{"DEBUG": true, "SECRET_KEY": "x"}'}),
+    ("app.config.update(json.load(open('settings.json')))", {"settings.json": '{"DEBUG": true, "SECRET_KEY": "x"}'}),
+    ("with open('settings.yml') as f:\n    c = yaml.safe_load(f)\napp.config.update(c)",
+     {"settings.yml": "DEBUG: true\nSECRET_KEY: x\n"}),
+    ("app.config.from_mapping(tomllib.load(open('settings.toml', 'rb')))", {"settings.toml": 'DEBUG = true\nSECRET_KEY = "x"\n'}),
+    ("app.config.from_pyfile('conf/../settings.py')", {"settings.py": _R5_FILE}),
+])
+def test_a_config_file_in_the_repo_makes_the_keys_it_names_unknown(tmp_path, stmt, files):
+    a, got = _r5_file(tmp_path, stmt, files, app="pkg/app.py" if "pkg/settings.py" in files else "app.py")
+    assert a.complete is False, stmt
+    assert got["SESSION_COOKIE_SECURE"] == ("const", True)
+    assert got["DEBUG"] == ("unknown", None) and got["SECRET_KEY"] == ("unknown", None), stmt
+    assert "my_debug" not in got
+
+
+def test_a_key_the_file_names_keeps_the_earlier_readable_value(tmp_path):
+    a, got = _r5_file(tmp_path, "app.config['DEBUG'] = False\napp.config.from_pyfile('settings.py')",
+                      {"settings.py": _R5_FILE})
+    assert got["DEBUG"] == ("unknown", False) and got["DEBUG_TB"][0] == "unknown"
+    assert "my_debug" not in got
+
+
+@pytest.mark.parametrize("stmt,files", [
+    ("app.config.from_pyfile('missing.py')", {}),
+    ("app.config.from_pyfile('missing.py', silent=True)", {"settings.py": _R5_FILE}),
+    ("app.config.from_pyfile('../outside.py')", {}),
+    ("app.config.from_pyfile('/etc/app/settings.py')", {}),
+    ("app.config.from_pyfile(os.path.join(os.getcwd(), 'settings.py'))", {"settings.py": _R5_FILE}),
+    ("app.config.from_pyfile(name)", {"settings.py": _R5_FILE}),
+    ("app.config.from_pyfile(os.environ['CFG'])", {"settings.py": _R5_FILE}),
+    ("c = json.load(open('missing.json'))\napp.config.update(c)", {"settings.json": '{"DEBUG": true}'}),
+    ("c = json.load(open(os.environ['CFG']))\napp.config.update(c)", {"settings.json": '{"DEBUG": true}'}),
+])
+def test_a_file_that_is_not_in_the_repo_or_whose_path_cannot_be_read_stays_a_deployment_source(tmp_path, stmt, files):
+    a, got = _r5_file(tmp_path, stmt, files)
+    assert a.complete is False and got == {"SESSION_COOKIE_SECURE": ("const", True)}, stmt
+
+
+def test_a_config_file_is_matched_by_whole_words(tmp_path):
+    a, got = _r5_file(tmp_path, "app.config.from_pyfile('settings.py')",
+                      {"settings.py": "MY_DEBUG = 1\nDEBUGGER = 2\ndebug = 3\nDebug = 4\n"})
+    assert set(got) == {"SESSION_COOKIE_SECURE", "MY_DEBUG", "DEBUGGER"}
+
+
+def test_a_config_file_is_not_run(tmp_path):
+    a, got = _r5_file(tmp_path, "app.config.from_pyfile('settings.py')",
+                      {"settings.py": "raise SystemExit\nimport os\nos.system('x')\nVALUE = 1\n"})
+    assert a.complete is False and got["VALUE"] == ("unknown", None)

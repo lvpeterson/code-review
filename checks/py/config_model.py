@@ -21,6 +21,7 @@ import functools
 import operator
 import re
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Callable, Optional
 
 from checks.py import env as pyenv
@@ -48,6 +49,7 @@ _DICT_READS = frozenset({"get", "items", "keys", "values", "copy", "__contains__
                          "has_option", "getboolean", "getint", "getfloat"})
 _SAFE_CALLS = frozenset({"dict", "len", "list", "tuple", "set", "frozenset", "sorted", "str", "repr", "print", "bool",
                          "isinstance", "any", "all", "sum", "min", "max", "enumerate", "zip", "iter", "id", "type"})
+_UPPER_WORD = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*(?![A-Za-z0-9_])")
 _SETTINGS_INJECTORS = ("split_settings.", "django_heroku.")
 _CURRENT_APP = frozenset({"flask.current_app", "flask.globals.current_app"})
 _FLASK_CTORS = frozenset({"flask.Flask", "flask.app.Flask"})
@@ -2032,6 +2034,7 @@ class _Fx:
         self.changes: list = []  # (key, Value)
         self.wild = False  # something that cannot be read
         self.removed = False  # a key may have been taken out again
+        self.paths: list = []  # path nodes of the files the loaders read
 
 
 class _Walk(_Ev):
@@ -2517,6 +2520,10 @@ class _Walk(_Ev):
         if attr in _UNREADABLE_SOURCES:
             app.complete = False
             self.ctx.sources.append((self.file, c.lineno, attr))
+            path = c.args[0] if c.args else next((k.value for k in c.keywords if k.arg == "filename"), None)
+            keys = self._repo_keys(path, app) if path is not None and attr in ("from_pyfile", "from_file", "from_json") else None
+            if keys:  # the file is in the project: it ships
+                self._file_keys(app, keys, path)
         elif attr in ("update", "from_mapping"):
             pairs, bad = self._update_pairs(attr, c)
             for k, v in pairs:
@@ -2695,14 +2702,15 @@ class _Walk(_Ev):
         of them is unknown. Keys written after it are exact again."""
         app.complete = False
         fx = _Fx(max([getattr(a, "lineno", 0) or 0 for a in srcs] or [0]))
-        if not srcs or not all(self._deployment(a, 0, fx) for a in srcs) or fx.wild:
+        ok = bool(srcs) and all(self._deployment(a, 0, fx) for a in srcs) and not fx.wild
+        if not ok:
             app.vals = {k: _soften(v) for k, v in app.vals.items()}
-            if srcs and fx.wild:
-                for _o, k, v in sorted(fx.changes, key=lambda c: c[0]):
-                    self._cfg_set(app, k, _soften(v))
-            return
-        for _o, k, v in sorted(fx.changes, key=lambda c: c[0]):
-            self._cfg_set(app, k, _soften(v) if fx.removed else v)
+        for p in fx.paths:  # a config file that is in the project ships
+            keys = self._repo_keys(p, app)
+            if keys:
+                self._file_keys(app, keys, p)
+        for _o, k, v in sorted(fx.changes, key=lambda c: c[0]) if srcs else ():
+            self._cfg_set(app, k, v if ok and not fx.removed else _soften(v))
 
     def _param_of(self, n) -> Optional[Value]:
         """`cfg` or `cfg or {}` where `cfg` is a parameter that has no value in this run."""
@@ -2840,6 +2848,8 @@ class _Walk(_Ev):
                 elif isinstance(p, ast.AnnAssign) and p.target is n:
                     if p.value is not None:
                         out.append(("val", p.value, p))
+                elif isinstance(p, ast.withitem) and p.optional_vars is n:
+                    out.append(("val", p.context_expr, parents.get(id(p))))
                 elif isinstance(p, ast.NamedExpr) and p.target is n:
                     out.append(("val", p.value, parents.get(id(p))))
                 elif isinstance(p, ast.AugAssign) and p.target is n:
@@ -2993,6 +3003,57 @@ class _Walk(_Ev):
         for k, v in pairs:
             fx.changes.append((order, k, v if sure else _soften(v)))
 
+    def _loader_paths(self, n: ast.Call, q: str, parents: dict) -> list:
+        """The path arguments of the files a loader call reads: `open(...)` given to it (or bound to a
+        name it is given, as `with open(p) as f`), and the path of `dotenv_values(path)`."""
+        out: list = []
+        if q.startswith("dotenv") and n.args:
+            out.append(n.args[0])
+        for a in list(n.args) + [k.value for k in n.keywords]:
+            a = a.value if isinstance(a, ast.Starred) else a
+            while isinstance(a, ast.Call) and isinstance(a.func, ast.Attribute) and a.func.attr in ("read", "read_text"):
+                a = a.func.value
+            nodes = [a]
+            if isinstance(a, ast.Name):
+                nodes = [b[1] for b in self._bindings(self._scope(), a.id, parents) if b[0] == "val"]
+            for x in nodes:
+                if isinstance(x, ast.Call) and self.qual(x.func) in ("open", "io.open"):
+                    p = x.args[0] if x.args else next((k.value for k in x.keywords if k.arg == "file"), None)
+                    if p is not None:
+                        out.append(p)
+        return out
+
+    def _repo_keys(self, node, app: _App) -> Optional[set]:
+        """The upper-case words of a config file that is in the project, found by its path: the project
+        root, the folder of this module, the folder of the app, and an `instance` folder in each. None when
+        the path cannot be read, leads outside the project or names no file. The file is not parsed or run."""
+        v = self.ev(node)
+        if v.state != "const" or not isinstance(v.value, str) or not v.value or "\0" in v.value or len(v.value) > 1000:
+            return None
+        root = Path(self.project.root).resolve()
+        dirs = [root]
+        for f in (self.file, app.file):
+            dirs.append(root.joinpath(*[x for x in f.split("/")[:-1] if x]))
+        found = None
+        for d in dirs + [d / "instance" for d in dirs]:
+            try:
+                cand = (d / v.value).resolve()
+                cand.relative_to(root)
+                if not cand.is_file() or cand.stat().st_size > 2_000_000:
+                    continue
+                text = cand.read_text(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                continue
+            found = (found or set()) | set(_UPPER_WORD.findall(text))
+        return found
+
+    def _file_keys(self, app: _App, keys: set, node) -> None:
+        """A config file that ships: every key it names may be set by it."""
+        for k in sorted(keys):
+            cur = app.vals.get(k)
+            self._cfg_set(app, k, _soften(cur) if cur is not None else Value(
+                "unknown", None, self.file, getattr(node, "lineno", 0) or 0, node, self.modname))
+
     def _deployment(self, n, depth: int = 0, fx=None) -> bool:
         """Does a config source that cannot be read come only from the deployment: the environment,
         a library file or config loader, or a parameter that nothing gave a value? An empty dict or
@@ -3027,6 +3088,8 @@ class _Walk(_Ev):
         if isinstance(n, ast.Call):
             q = self.qual(n.func)
             if q in _DEPLOYMENT_LOADERS:
+                if fx is not None and (mod := self.project.module(self.modname)) is not None:
+                    fx.paths.extend(self._loader_paths(n, q, self.ctx._parents(mod)))
                 inline = q.endswith("loads") or q.startswith("yaml.")  # these take the text itself
                 return not (inline and n.args and isinstance(n.args[0], ast.Constant)
                             and isinstance(n.args[0].value, str))
