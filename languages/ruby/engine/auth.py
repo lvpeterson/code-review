@@ -33,7 +33,7 @@ import re
 from dataclasses import dataclass, field, replace
 
 from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, Reasons, SoftReason, classify_block,
-                                        classify_method, expr_text, expr_tree, is_weak, stmt_exprs, tri, walk_stmts)
+                                        classify_method, expr_tree, exprs_hard, is_weak, stmt_exprs, tri, walk_stmts)
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, DYNAMIC_DISPATCH, IDENTITY_IVARS, IDENTITY_SETTERS,
@@ -81,11 +81,12 @@ class AuthInfo:
     notes: list[str] = field(default_factory=list)
     authorization: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    assumed: list[str] = field(default_factory=list)    # callback rule: the callbacks assumed not to authenticate
 
     def as_meta(self) -> dict:
         return {"state": self.state, "source": self.source, "reasons": list(self.reasons),
                 "notes": list(self.notes) + [f"skipped: {s}" for s in self.skipped],
-                "authorization": list(self.authorization)}
+                "authorization": list(self.authorization), "assumed": list(self.assumed)}
 
 
 @dataclass
@@ -103,7 +104,8 @@ class _Ev:
     file: str
     line: int
     odd_name: bool = False       # a non-literal argument that may be a callback NAME (not a lambda / proc)
-    argtext: str = ""            # every name / literal / option key of the macro's arguments (callback rule)
+    argexprs: list = field(default_factory=list)  # the macro's arguments, option keys and blocks (callback rule)
+    optnames: list = field(default_factory=list)  # method names given in `if:` / `unless:` options
     blocks: list = field(default_factory=list)   # literal block / lambda / proc callbacks
     opaque: bool = False         # a non-name argument that is not a literal block or lambda
 
@@ -116,7 +118,8 @@ class _Cb:
     uncertain: str               # non-empty: why this callback may or may not apply
     file: str
     line: int
-    argtext: str = ""
+    argexprs: list = field(default_factory=list)
+    optnames: list = field(default_factory=list)
     blocks: list = field(default_factory=list)
     opaque: bool = False
 
@@ -161,8 +164,17 @@ def is_skip_callback_after(e: Expr) -> bool:
             and (_sym(pos[1]) or "").lstrip(":") == "after")
 
 
-def stmts_text_of(b: Block) -> str:
-    return expr_text(Expr("call", b.line, block=b))
+def _option_names(kw: dict[str, Expr]) -> list[str]:
+    """Method names given in `if:` / `unless:` as a symbol, a string or an array of them."""
+    out: list[str] = []
+    for k in ("if", "unless"):
+        v = kw.get(k)
+        if v is None:
+            continue
+        for x in (v.args if v.kind == "array" else [v]):
+            if x.kind in ("sym", "str") and isinstance(x.value, str):
+                out.append(x.value.lstrip(":"))
+    return out
 
 
 def _parse_basic_macro(e: Expr, file: str) -> _Ev:
@@ -211,8 +223,11 @@ def _parse(e: Expr, file: str) -> _Ev | None:
                 opaque = True
         else:
             names.append(s)
-    argtext = " ".join([expr_text(a) for a in e.args] + [f"{k} {expr_text(v)}" for k, v in e.kwargs.items()]
-                       + [expr_text(e.block_pass)] + [stmts_text_of(b) for b in blocks])
+    # everything the callback rule must judge: positional arguments, option keys and values, block-pass and the
+    # blocks themselves (wrapped in a call so their statements are read)
+    argexprs = (list(e.args) + [Expr("hash", e.line, kwargs=dict(e.kwargs))] + ([e.block_pass] if e.block_pass else [])
+                + [Expr("call", b.line, block=b) for b in blocks])
+    optnames = _option_names(kw)
     cond = any(k in kw for k in ("if", "unless")) or any(k.startswith("<") for k in kw)
     prepend = bool(m and m.group(1) == "prepend") or (kw.get("prepend") is not None and kw["prepend"].kind == "true")
     if skip_after:
@@ -239,7 +254,7 @@ def _parse(e: Expr, file: str) -> _Ev | None:
         op, kind = "macro", "any"
     return _Ev(op, e.name, kind, prepend, names, odd, e.block is not None,
                _name_set(kw.get("only")), _name_set(kw.get("except")), cond, file, e.line, odd_name,
-               argtext, blocks, opaque)
+               argexprs, optnames, blocks, opaque)
 
 
 def _applies(ev: _Ev, action: str | None):
@@ -470,7 +485,8 @@ def _class_events(project: RubyProject, cls: str) -> tuple[list[_Ev], list[str]]
             if a not in _BENIGN_OPAQUE:
                 msg = f"ancestor {a} is not in the project: its callbacks and skips are not visible"
                 # Callback rule: an included / prepended module with nothing auth-like in its name is soft.
-                hiding.append(SoftReason(msg) if _soft_module(project, cls, a) else msg)
+                hiding.append(SoftReason(msg, f"module {a} (not in the project)")
+                              if _soft_module(project, cls, a) else msg)
         elif info.partial:
             hiding.append(f"class {a} is partial (syntax error): callbacks may be missing")
     for owner, s in project.class_body(cls):
@@ -524,9 +540,10 @@ def _replay(evs: list[_Ev], action: str | None):
                 why = "if: / unless: option"
             elif ap is None:
                 why = "non-literal only: / except:"
-            cbs = [_Cb(n, ev.macro, ev.kind, why, ev.file, ev.line, ev.argtext) for n in ev.names]
+            cbs = [_Cb(n, ev.macro, ev.kind, why, ev.file, ev.line, ev.argexprs, ev.optnames) for n in ev.names]
             if ev.odd or ev.block:
-                cbs.append(_Cb(None, ev.macro, ev.kind, why, ev.file, ev.line, ev.argtext, ev.blocks, ev.opaque))
+                cbs.append(_Cb(None, ev.macro, ev.kind, why, ev.file, ev.line, ev.argexprs, ev.optnames, ev.blocks,
+                               ev.opaque))
             if ev.prepend:
                 active[0:0] = cbs
             else:
@@ -624,17 +641,17 @@ def _identity_taint(project: RubyProject, cls: str, name: str, depth: int = 0) -
     return None
 
 
-def _soft_named(c: _Cb, v: str, rs, ctaint: str) -> bool:
+def _soft_named(project: RubyProject, cls: str, c: _Cb, v: str, rs, ctaint: str) -> bool:
     """A named callback that does not block the callback rule: nothing auth-like in its name or macro
     arguments, it does not establish an identity, and its verdict is "none" or soft-unknown (never "auth")."""
-    if ctaint or auth_like(c.name or "") or auth_like(c.argtext):
+    if ctaint or auth_like(c.name or "") or exprs_hard(project, cls, c.argexprs, c.optnames):
         return False
     return v == "none" or (v == "unknown" and bool(getattr(rs, "soft", False)))
 
 
 def _soft_block(project: RubyProject, cls: str, c: _Cb) -> bool:
     """A literal block / lambda callback that never denies (or only through soft unresolved calls)."""
-    if c.opaque or not c.blocks or auth_like(c.argtext):
+    if c.opaque or not c.blocks or exprs_hard(project, cls, c.argexprs, c.optnames):
         return False
     for b in c.blocks:
         v, rs = classify_block(project, cls, b, file=c.file)
@@ -931,14 +948,15 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
         for c in active:
             if c.name is None:
                 msg = f"{c.file}:{c.line} {c.macro} with a lambda / proc / block / non-literal callback"
-                unknowns.append(SoftReason(msg) if _soft_block(project, cls, c) else msg)
+                unknowns.append(SoftReason(msg, f"{c.macro} block ({c.file}:{c.line})")
+                                if _soft_block(project, cls, c) else msg)
                 continue
             desc = f"{c.macro} {c.name} ({c.file}:{c.line})"
             ctaint = _identity_taint(project, cls, c.name) or ""
             if c.uncertain:
                 v, rs = _cb_verdict(project, cls, c.name, c.file, c.line)
                 msg = f"{desc}: {c.uncertain}"
-                unknowns.append(SoftReason(msg) if _soft_named(c, v, rs, ctaint) else msg)
+                unknowns.append(SoftReason(msg, desc) if _soft_named(project, cls, c, v, rs, ctaint) else msg)
                 if not taint:
                     taint = f"{desc}: {ctaint}" if ctaint else ""
                 continue
@@ -951,7 +969,7 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
                 reasons_auth += rs
             elif v == "unknown":
                 msg = f"{desc}: " + ("; ".join(rs[:2]) if rs else "unknown")
-                unknowns.append(SoftReason(msg) if _soft_named(c, v, rs, ctaint) else msg)
+                unknowns.append(SoftReason(msg, desc) if _soft_named(project, cls, c, v, rs, ctaint) else msg)
             if v != "auth" and not taint:
                 taint = f"{desc}: {ctaint}" if ctaint else ""
         for c, sk in removed:
@@ -984,6 +1002,7 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
     if hiding:
         notes += hiding
     trusted = ([] if hiding else cls_auth) + auth_src
+    assumed: list[str] = []
     if trusted:
         first = trusted[0]
         state = PROTECTED
@@ -1005,8 +1024,10 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
         else:
             # Callback rule: only soft reasons (unresolved, nothing auth-like) remain -- UNKNOWN becomes UNPROTECTED
             state, reasons = UNPROTECTED, ["no authenticator applies to this action"]
-            notes += [ASSUMED_NOT_AUTH + r for r in soft_unk + soft_hid]
-    info = AuthInfo(state, first if state == PROTECTED else "none", reasons, notes, authz, skipped)
+            assumed = [r.label for r in soft_unk + soft_hid]
+            # the soft module's raw hiding line is replaced by its assumed-callback note
+            notes = [n for n in notes if not any(n is h for h in soft_hid)] + [ASSUMED_NOT_AUTH + a for a in assumed]
+    info = AuthInfo(state, first if state == PROTECTED else "none", reasons, notes, authz, skipped, assumed)
     if state == UNKNOWN:
         project.gap(getattr(route, "file", ""), getattr(route, "line", 0), f"auth state unknown: {reasons[0]}")
     return info

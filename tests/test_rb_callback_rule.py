@@ -671,3 +671,183 @@ def test_soft_notes_keep_their_typed_reasons_out_of_the_final_unknown_reasons(tm
     a = macro_state(tmp_path, "  before_action :set_locale\n  before_action :zz_admin_zz")
     assert a.state == UNKNOWN
     assert not [n for n in a.notes if n.startswith(PREFIX)]
+
+
+# =====================================================================================================
+# Fix round 1: hidden-condition gaps (F1 value-position conditions, F2 stored values, F3 predicates,
+# F4 dynamic names, M1 memoisation, M3 structured descriptions)
+# =====================================================================================================
+OK_SESSION = "  def ok?\n    session[:a]\n  end\n  def self.ok?\n    session[:a]\n  end\n"
+OK_PLAIN = "  def ok?\n    params[:a]\n  end\n  def self.ok?\n    params[:a]\n  end\n"
+
+F1_HARD = [
+    "x = if session[:a] then 1 else bounce end",
+    "x = unless session[:a] then bounce end",
+    "x = case session[:a] when nil then bounce else 1 end",
+    "x = case session[:a]\nin nil then bounce\nelse 1\nend",
+    "puts(if session[:a] then 1 else bounce end)",
+    "x = (bounce if session[:a])",
+    "(bounce unless session[:a])",
+    "foo or (bounce unless session[:a])",
+    "x = begin\n  bounce\nrescue AuthError\n  1\nend",
+    "x = while !session[:a] do bounce end",
+    "x = until session[:a] do bounce end",
+    'x = "#{bounce unless session[:a]}"',
+    "u = session[:a]\nx = if u then 1 else bounce end",
+    "x = if ok? then 1 else bounce end",
+    "x = (return if session[:a])\nbounce",
+    "x = if params[:a] then (return if session[:b]) end\nbounce",
+]
+F1_SOFT = [
+    "x = if params[:page] then 1 else bounce end",
+    "x = (bounce if params[:a])",
+    "x = case params[:a] when nil then bounce else 1 end",
+    "puts(if params[:a] then 1 else bounce end)",
+    'x = "#{bounce unless params[:a]}"',
+    "x = begin\n  bounce\nrescue StandardError\n  1\nend",
+    "x = while !params[:a] do bounce end",
+    "foo or (bounce unless params[:a])",
+]
+F2_HARD = [
+    "h = {}\nh[:a] ||= session[:b]\nbounce unless h[:a]",
+    "h = {}\nh[:a] = session[:b]\nbounce unless h[:a]",
+    "@h = {}\n@h[:a] ||= session[:b]\nbounce unless @h[:a]",
+    "@h = {}\n@h[:a] = session[:b]\nbounce unless @h[:a]",
+    "self.foo = session[:a]\nbounce unless foo",
+    "self.foo = session[:a]\nbounce unless self.foo",
+    "for u in session.keys\nend\nbounce unless u",
+    "items = session[:items]\nitems.each { |it| bounce unless it }",
+    "a = []\nb = a\nb << session[:x]\nbounce unless a.any?",
+] + [f"a = {{}}\na.{m}(session[:x])\nbounce unless a.any?" for m in
+     ("push", "append", "concat", "merge!", "update", "store", "replace", "insert", "unshift", "prepend", "add")] + [
+    "a = []\na << session[:x]\nbounce unless a.any?",
+    "Current.thing = session[:a]\nbounce unless Current.thing",
+]
+F2_SOFT = [
+    "h = {}\nh[:a] ||= params[:b]\nbounce unless h[:a]",
+    "@h = {}\n@h[:a] = params[:b]\nbounce unless @h[:a]",
+    "self.foo = params[:a]\nbounce unless foo",
+    "a = []\na << params[:x]\nbounce unless a.any?",
+    "a = {}\na.merge!(params[:x])\nbounce unless a.any?",
+    "for u in params.keys\nend\nbounce unless u",
+    "items = params[:items]\nitems.each { |it| bounce unless it }",
+]
+F3_HARD = [
+    "bounce unless self.ok?",
+    "bounce unless self.class.ok?",
+    "bounce unless send(:ok?)",
+    "bounce unless public_send(:ok?)",
+    "bounce unless __send__(:ok?)",
+    "bounce unless try(:ok?)",
+    "bounce unless method(:ok?).call",
+    "bounce(ok?)",
+    "bounce(ok?.to_s)",
+    "ok?.then { bounce }",
+    "bounce(x: ok?)",
+    "bounce { ok? }",
+    "bounce unless self.send(:ok?)",
+]
+F3_SOFT = [
+    "bounce unless self.other?",
+    "bounce unless send(:other?)",
+    "bounce(other?)",
+]
+F4_HARD = [
+    "bounce unless instance_variable_get(:@a)",
+    "bounce(instance_variable_get(:@a))",
+    "instance_variable_set(:@a, 1)\nbounce unless @a",
+    "bounce unless binding.local_variable_get(:a)",
+    "bounce unless eval('x')",
+    "bounce unless instance_exec { 1 }",
+    "bounce(:a.to_proc)",
+    "bounce unless send(params[:m])",
+    "bounce unless method(params[:m]).call",
+    "bounce unless try(params[:m])",
+    "bounce(send(params[:m]))",
+    "bounce(method(params[:m]))",
+    "x = instance_variable_get(:@a)\nbounce unless x",
+]
+F4_SOFT = [
+    "bounce unless try(:foo)",
+    "bounce unless send(:foo)",
+    "x = params[:a].try { 1 }\nbounce unless x",
+]
+
+
+@pytest.mark.parametrize("body", F1_HARD + F2_HARD + F3_HARD + F4_HARD)
+def test_fix1_hidden_condition_stays_unknown(tmp_path, body):
+    assert cb_state(tmp_path, body, extra=OK_SESSION).state == UNKNOWN, body
+
+
+@pytest.mark.parametrize("body", F1_SOFT + F2_SOFT + F3_SOFT + F4_SOFT)
+def test_fix1_harmless_shape_stays_soft(tmp_path, body):
+    assert cb_state(tmp_path, body, extra=OK_PLAIN).state == UNPROTECTED, body
+
+
+@pytest.mark.parametrize("opt", [
+    "if: :ok?", "unless: :ok?", "if: 'ok?'", "if: [:other?, :ok?]", "if: -> { ok? }", "if: proc { ok? }",
+    "unless: lambda { ok? }", "if: -> { self.ok? }", "if: -> { send(:ok?) }",
+    "if: -> { instance_variable_get(:@a) }", "if: -> { send(params[:m]) }", "if: -> { binding }",
+    "if: -> { eval('x') }", "unless: -> { method(params[:m]).call }",
+])
+def test_fix1_option_predicates_are_followed(tmp_path, opt):
+    assert macro_state(tmp_path, f"  before_action :set_locale, {opt}\n{OK_SESSION}").state == UNKNOWN, opt
+
+
+@pytest.mark.parametrize("opt", ["if: :ok?", "unless: :ok?", "if: [:other?, :ok?]", "if: -> { ok? }",
+                                 "if: :undefined_pred?", "if: -> { params[:a] }"])
+def test_fix1_harmless_option_predicates_stay_soft(tmp_path, opt):
+    assert macro_state(tmp_path, f"  before_action :set_locale, {opt}\n{OK_PLAIN}").state == UNPROTECTED, opt
+
+
+def test_fix1_other_node_of_a_made_up_type_encloses_its_children(tmp_path):
+    from languages.ruby.engine.ir import Expr, Stmt
+    from languages.ruby.engine.project import get_project
+    reset_cache()
+    proj = get_project(tmp_path)
+
+    def verdict(cond_text):
+        cond = Expr("sym", 1, value=cond_text)      # carries text only: it is not an unresolved call itself
+        bounce = Expr("call", 1, name="bounce")
+        node = Expr("other", 1, value="made_up_node_type_xyz", args=[cond, bounce])
+        return deny.classify_block(proj, None, [Stmt("expr", 1, expr=node)], file="x.rb")
+
+    v, rs = verdict("page")
+    assert v == deny.UNKNOWN and rs.soft is True
+    v, rs = verdict("session_flag")
+    assert v == deny.UNKNOWN and rs.soft is False
+    node2 = Expr("other", 1, value="another_made_up_type", args=[Expr("call", 1, name="bounce")])
+    v, rs = deny.classify_block(proj, None, [Stmt("expr", 1, expr=node2)], file="x.rb")
+    assert rs.soft is True      # a single child has no siblings to be enclosed by
+
+
+def test_fix1_condition_evaluations_are_memoised(tmp_path):
+    chain = "\n".join(f"v{i} = v{i - 1} || foo{i}" if i else "v0 = foo" for i in range(600)) + "\nbounce unless v599"
+    deny._Run.evals = 0
+    a = cb_state(tmp_path, chain)
+    assert a.state == UNPROTECTED
+    assert 0 < deny._Run.evals < 6000, deny._Run.evals
+
+
+def test_fix1_assumed_callbacks_are_structured(tmp_path):
+    a = macro_state(tmp_path, "  include Trackable\n  before_action :set_locale")
+    assert a.state == UNPROTECTED
+    assert len(a.assumed) == 2
+    assert any("set_locale" in x for x in a.assumed) and any("Trackable" in x for x in a.assumed)
+    assert a.as_meta()["assumed"] == a.assumed
+    notes = [n for n in a.notes if n.startswith(PREFIX)]
+    assert sorted(n[len(PREFIX):] for n in notes) == sorted(a.assumed)
+    assert not [n for n in a.notes if n.startswith("ancestor")]       # the raw hiding line is not repeated
+    assert all(": callback" not in n for n in notes)                  # nor the long reason text
+
+
+def test_fix1_finding_reads_the_structured_list_not_the_notes(tmp_path):
+    from core.models import Route
+    from languages.ruby.engine import rules_auth
+    from languages.ruby.engine.project import get_project
+    r = Route(path="/x", methods=["POST"], file="a.rb", line=1, handler_name="h")
+    r.meta = {"auth": {"state": "unprotected", "source": "none", "reasons": [], "authorization": [],
+                       "notes": [PREFIX + "bogus: one"], "assumed": ["before_action real_one (a.rb:1)"]}}
+    reset_cache()
+    fs = [f for f in rules_auth.auth_findings(get_project(tmp_path), [r]) if f.check_id == "RB-AUTHN-001"]
+    assert fs and "real_one" in fs[0].description and "bogus" not in fs[0].description

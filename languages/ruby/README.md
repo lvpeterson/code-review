@@ -108,9 +108,26 @@ any of: `auth`, `authorization`, `authentication`, `login`, `logon`, `signin`, `
 `policy`, `permission`, `role`, `admin`, `staff`, `access`, `acl`, `token`, `jwt`, `oauth`, `oidc`, `identity`,
 `claim`, `security`, `guard`, `require`, `verify`, `check_`. The text is also tested with underscores removed, so
 `sign_in` and `log_in` match, and `signedin` / `loggedin` are matched as well (`signed_in`, `logged_in`,
-`ensure_logged_in`). The same test covers every condition around the unresolved call (`if`, `unless`, `case`, loops,
-`rescue` classes, the left side of `&&` / `||`, ternaries, the call owning a block), an early `return` / `next` under such a
-condition, and the values behind a local or instance variable used as a condition.
+`ensure_logged_in`). The same test covers everything that decides whether the unresolved call runs:
+every condition around it (`if`, `unless`, `case`, loops, `rescue` classes, the left side of `&&` / `||`, ternaries,
+the call owning a block and every call around that), the children of any expression node written as a value
+(`x = if ... then ... else bounce end`, `(bounce unless cond)`, `"#{...}"`, a node type the engine does not know: every
+child counts as enclosing its siblings), an early `return` / `next` / `break` under such a condition, the call's own
+receiver, arguments and options, and the values behind a variable used as a condition: whatever is assigned to it,
+stored into it (`h[:a] ||= x`, `self.foo = x`, `a << x` and the other mutating calls, a `for` iterable, block
+parameters taken from the call's receiver and arguments) or aliased to it. Project predicates are followed (plain,
+`self.` / `self.class.` receivers, literal `send` / `public_send` / `try` / `method(:x)`, as an argument or receiver,
+and when named in an `if:` / `unless:` option as a symbol, string, array or lambda body); an option that names a
+method outside the project is judged by its text only. A read of an instance variable (or a method parameter) that
+nothing in the method assigns cannot be followed and keeps the callback unknown. So does any use of
+`instance_variable_get`, `instance_variable_set`, `binding`, `eval`, `instance_eval`, `instance_exec`, `class_eval`,
+`to_proc`, or a non-literal `send` / `public_send` / `__send__` / `method` / `try` in those places.
+
+An unresolved receiver-less call whose name starts with `redirect`, `halt`, `error`, `throw`, `abort`, `deny`, `reject`,
+`forbid`, `fail`, `raise`, `render`, `head`, `respond` or `exit` is never assumed harmless (it may be a deny the engine
+does not model, such as `redirect_back`). A callback whose name matches the identity family (`become_*`, `impersonate*`,
+`switch_user`, `remember_me`, `restore_user`, `from_cookie` ...) may establish an identity from client input and also
+stays `unknown`.
 
 Everything else stays `unknown`: a callback that may deny (any deny statement, `halt`, `error!`, `throw`, in the callback
 or a project method it calls), dynamic dispatch, `super`, partial or dynamic classes, redefined names, an opaque
