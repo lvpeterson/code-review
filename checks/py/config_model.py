@@ -44,6 +44,7 @@ _DEPLOYMENT_SOURCES = frozenset({
 _DEPLOYMENT_METHODS = frozenset({"get", "items", "copy", "read", "read_text", "read_bytes", "keys", "values",
                                  "as_dict", "to_dict"})
 _SETTINGS_INJECTORS = ("split_settings.", "django_heroku.")
+_CURRENT_APP = frozenset({"flask.current_app", "flask.globals.current_app"})
 _FLASK_CTORS = frozenset({"flask.Flask", "flask.app.Flask"})
 _ASGI_CTORS = {"fastapi.FastAPI": "fastapi", "fastapi.applications.FastAPI": "fastapi",
                "starlette.applications.Starlette": "starlette"}
@@ -139,6 +140,16 @@ class _AppRef(_Ref):
 class _CfgRef(_Ref):
     """`app.config` of the Flask app with this key (also through an alias or a helper's parameter)."""
     key: tuple
+
+
+@dataclass(frozen=True)
+class _CurrentApp(_Ref):
+    """`flask.current_app`: the app of the request, which can be any of the project's apps."""
+
+
+@dataclass(frozen=True)
+class _CurrentCfg(_Ref):
+    """`flask.current_app.config`, also through a name or a helper's parameter."""
 
 
 @dataclass(frozen=True)
@@ -1280,7 +1291,8 @@ class _UseScan:
                             self.taint.add(t.attr)
                     elif isinstance(t, ast.Call) and t.func is n:
                         continue  # `type(self)(...)`: a new instance
-                    elif isinstance(t, ast.Call) and isinstance(t.func, ast.Name) and t.args and t.args[0] is n                             and t.func.id == "setattr":
+                    elif isinstance(t, ast.Call) and isinstance(t.func, ast.Name) and t.args and t.args[0] is n \
+                            and t.func.id == "setattr":
                         self.taint.add(_str_const(t.args[1]) or "*" if len(t.args) > 1 else "*")
                     elif not (isinstance(t, (ast.Compare, ast.Expr)) or (
                             isinstance(t, ast.Call) and isinstance(t.func, ast.Name) and t.func.id in _BENIGN_REF_CALLS)):
@@ -1471,6 +1483,9 @@ class _Ev:
 
     def _ev_Name(self, n):
         v = self.lookup(n.id)
+        if (v is None or (v.state == "unknown" and v.value is None and v.node is None)) \
+                and self.qual(n) in _CURRENT_APP:
+            return self.unk(n, _CurrentApp())
         return v if v is not None else self.unk(n)
 
     def _module_attr(self, n: ast.Attribute) -> Optional[Value]:
@@ -1491,6 +1506,8 @@ class _Ev:
         return v if v is not None else self.unk(n)
 
     def _ev_Attribute(self, n):
+        if n.attr == "current_app" and self.qual(n) in _CURRENT_APP:
+            return self.unk(n, _CurrentApp())
         v = self._module_attr(n)
         if v is not None:
             return v
@@ -1506,6 +1523,8 @@ class _Ev:
             p = self.ev(base).value
             if isinstance(p, _AppRef) and self.ctx.apps[p.key].kind == "flask":
                 return self.unk(n, _CfgRef(p.key))
+            if isinstance(p, _CurrentApp):
+                return self.unk(n, _CurrentCfg())
         key = _FLASK_PROPS.get(attr)
         if key:
             p = self.ev(base).value
@@ -1750,6 +1769,9 @@ class _Ev:
 
     def _ev_Call(self, n):
         f = n.func
+        if isinstance(f, ast.Attribute) and f.attr == "_get_current_object" \
+                and isinstance(self.ev(f.value).value, _CurrentApp):
+            return self.unk(n, _CurrentApp())
         q = self.qual(f)
         if q in ("os.environ.get", "os.getenv") or (
                 q == "environ.get" and self.project.binding(self.modname, "environ") is None):
@@ -2254,6 +2276,9 @@ class _Walk(_Ev):
         self._env_flow(c)
         self._constructs_app(c)
         f = c.func
+        if isinstance(f, ast.Name) and f.id == "setattr" and len(c.args) == 3 and self.qual(f) == "setattr" \
+                and self._setattr_app(c):
+            return
         if isinstance(f, ast.Attribute):
             attr, recv = f.attr, f.value
             if attr in _CFG_METHODS and self._is_config(recv):
@@ -2271,6 +2296,28 @@ class _Walk(_Ev):
             if attr in _MUT:
                 self.mutated(_root_name(recv), c)
         self._app_args(c)
+
+    def _setattr_app(self, c: ast.Call) -> bool:
+        """`setattr(app, "debug", v)` on a Flask app or `current_app` is `app.debug = v`; a name that is not
+        read may be any property. False when the target is not such an app."""
+        p = self.ev(c.args[0]).value
+        if not (isinstance(p, _CurrentApp) or (isinstance(p, _AppRef) and self.ctx.apps[p.key].kind == "flask")):
+            return False
+        name = _str_const(c.args[1])
+        if name is not None and name not in _FLASK_PROPS and name != "config":
+            return True  # not a property that maps onto config
+        if name is None:
+            if isinstance(p, _CurrentApp):
+                self.ctx.unresolved.add("flask")
+                self.note_write("flask", lambda: [("*", None)])
+            else:
+                app = self.ctx.apps[p.key]
+                app.complete = False
+                app.vals = {k: _soften(v) for k, v in app.vals.items()}
+            return True
+        t = ast.copy_location(ast.Attribute(value=c.args[0], attr=name, ctx=ast.Store()), c)
+        self._attr_store(t, c.args[2], self.ev(c.args[2]), c)
+        return True
 
     # -- apps: receiver linking --
 
@@ -2319,7 +2366,10 @@ class _Walk(_Ev):
         if isinstance(p, (_AppRef, _CfgRef)):
             app = self.ctx.apps[p.key]
             return app if group in ("any", _GROUP[app.kind]) else None
-        if isinstance(p, _ParamRef) and self.standalone and p.name not in ("self", "cls"):
+        if isinstance(p, (_CurrentApp, _CurrentCfg)):  # an app of the project, which one is not known
+            self.ctx.unresolved.add("flask")
+            self.note_write("flask", writes)
+        elif isinstance(p, _ParamRef) and self.standalone and p.name not in ("self", "cls"):
             self.param_events = True
             if writes is not None:
                 self.param_writes.extend(writes())
@@ -2339,7 +2389,7 @@ class _Walk(_Ev):
             return self.cls_node is not None and isinstance(self.ev(expr).value, _CfgRef)
         if isinstance(expr, ast.Name):
             v = self.lookup(expr.id)
-            return v is not None and isinstance(v.value, _CfgRef)
+            return v is not None and isinstance(v.value, (_CfgRef, _CurrentCfg))
         if isinstance(expr, ast.Call):  # getattr(app, "config"), a helper that returns it
             return isinstance(self.ev(expr).value, _CfgRef)
         return False
@@ -2817,9 +2867,14 @@ class _Walk(_Ev):
                 cfgs.append(self.ctx.apps[p.key])
             elif isinstance(p, _ParamRef) and self.standalone:
                 self.param_events = True
-            elif not isinstance(p, _Ref) and isinstance(a, (ast.Name, ast.Attribute)) and self._appish(a):
+            elif isinstance(p, (_CurrentApp, _CurrentCfg)) or (
+                    not isinstance(p, _Ref) and isinstance(a, (ast.Name, ast.Attribute)) and self._appish(a)):
                 other = True
         return apps, cfgs, other
+
+    def _has_current(self, c: ast.Call) -> bool:
+        return any(isinstance(self.ev(a.value if isinstance(a, ast.Starred) else a).value, (_CurrentApp, _CurrentCfg))
+                   for a in list(c.args) + [k.value for k in c.keywords])
 
     def _obj_name(self, v: Value) -> str:
         p = v.value
@@ -2937,8 +2992,10 @@ class _Walk(_Ev):
                     if info.param_events:
                         self.ctx.unresolved.update(("flask", "asgi"))
                         for key, val in info.param_writes:
-                            self.ctx.unlinked.append(("flask", key, val, p.module))
-                            self.ctx.unlinked.append(("asgi", key if key == "*" else key.lower(), val, p.module))
+                            self.ctx.unlinked.append(("flask", key, val, mi2.file))
+                            self.ctx.unlinked.append(("asgi", key if key == "*" else key.lower(), val, mi2.file))
+                    if self._has_current(c):
+                        self.inline_call(p, c)  # what it writes through `current_app`
                 elif mi2 is not None:
                     self.inline_call(p, c)  # same module, still running: run it with these arguments
             return

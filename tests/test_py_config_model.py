@@ -2137,3 +2137,68 @@ def test_the_class_of_self_used_to_build_or_compare_is_not_a_write(tmp_path):
                                "    def same(self, o):\n        return type(self) is type(o) and isinstance(o, self.__class__)\n"
                                "    def label(self):\n        return self.__class__.__name__ + getattr(self.__class__, 'DEBUG')\n")
     assert a.complete is True and got["DEBUG"] == ("const", False)
+
+
+# -- fix round 4, item 4: flask.current_app by its qualified name ------------------------------------
+
+@pytest.mark.parametrize("other", [
+    "from flask import current_app as ca\ndef f():\n    ca.debug = True\n",
+    "import flask\ndef f():\n    flask.current_app.debug = True\n",
+    "from flask import current_app as proxy\ndef f():\n    a = proxy\n    a.debug = True\n",
+    "from flask import current_app\ndef f():\n    c = current_app.config\n    c['DEBUG'] = True\n",
+    "from flask import current_app as ca\ndef f():\n    c = ca.config\n    c.update(DEBUG=True)\n",
+    "from flask import current_app as ca\ndef f():\n    c = ca.config\n    c.setdefault('DEBUG', True)\n",
+    "from flask import current_app\ndef helper(cfg):\n    cfg['DEBUG'] = True\ndef f():\n    helper(current_app.config)\n",
+    "from flask import current_app\nfrom util import helper\ndef f():\n    helper(current_app.config)\n",
+    "from flask import current_app as ca\ndef f():\n    setattr(ca, 'debug', True)\n",
+    "from flask import current_app as ca\ndef f():\n    x = ca._get_current_object()\n    x.debug = True\n",
+    "from flask import current_app as ca\ndef f():\n    x = ca._get_current_object()\n    x.config['DEBUG'] = True\n",
+    "from flask import current_app\ndef f():\n    setattr(current_app, 'DEBUG', True)\n    current_app.config['DEBUG'] = True\n",
+])
+def test_current_app_is_recognised_by_its_qualified_name(tmp_path, other):
+    apps = _two(tmp_path, other, {"util.py": "def helper(cfg):\n    cfg['DEBUG'] = True\n"})
+    for n in ("a", "b"):
+        v = apps[n].values["DEBUG"]
+        assert (v.state, v.value, apps[n].complete) == ("unknown", False, False), other
+        assert apps[n].values["KEEP"].state == "const"
+
+
+def test_an_unreadable_write_through_current_app_makes_every_value_unknown(tmp_path):
+    for i, other in enumerate([
+        "from flask import current_app as ca\ndef f(k):\n    c = ca.config\n    c[k] = 1\n",
+        "from flask import current_app as ca\ndef f(o):\n    c = ca.config\n    c.update(o)\n",
+        "from flask import current_app as ca\ndef f(n):\n    setattr(ca, n, 1)\n",
+    ]):
+        apps = _two(tmp_path / str(i), other)
+        for n in ("a", "b"):
+            assert all(v.state == "unknown" for v in apps[n].values.values()), other
+
+
+def test_current_app_reads_and_other_proxies_are_not_writes(tmp_path):
+    apps = _two(tmp_path, "from flask import current_app\nfrom celery import current_app as celery_app\n"
+                          "def f():\n    n = current_app.config['KEEP']\n    return current_app.debug, n, current_app.name\n")
+    assert apps["a"].values["DEBUG"].state == "const" and apps["a"].values["KEEP"].value == 1
+
+
+def test_current_app_in_a_test_module_does_not_count(tmp_path):
+    apps = _two(tmp_path, "def f():\n    pass\n", {
+        "tests/test_x.py": "from flask import current_app as ca\ndef f():\n    c = ca.config\n    c['DEBUG'] = True\n    ca.debug = True\n"})
+    assert apps["a"].values["DEBUG"].state == "const" and apps["a"].complete is True
+
+
+def test_a_helper_in_a_test_module_does_not_make_the_write_count_through_its_dotted_name(tmp_path):
+    # the file of a write is a path: `tests/test_util.py` is a test file, `test_util` alone is a name
+    apps = _two(tmp_path, "from flask import current_app\nfrom tests.test_util import helper\n"
+                          "def f():\n    helper(current_app.config)\n",
+                {"tests/__init__.py": "", "tests/test_util.py": "def helper(cfg):\n    cfg['DEBUG'] = True\n"})
+    assert apps["a"].values["DEBUG"].state == "const"
+
+
+def test_param_writes_of_a_helper_in_a_test_module_are_checked_by_path(tmp_path):
+    other = "from tests.test_util import helper\ndef f(x):\n    helper(x)\n"
+    helper = {"tests/__init__.py": "", "tests/test_util.py": "def helper(app):\n    app.config['DEBUG'] = True\n"}
+    apps = _two(tmp_path, other, helper)
+    assert apps["a"].values["DEBUG"].state == "const"
+    apps = _two(tmp_path / "x", other.replace("tests.test_util", "util"),
+                {"util.py": "def helper(app):\n    app.config['DEBUG'] = True\n"})
+    assert apps["a"].values["DEBUG"].state == "unknown"
