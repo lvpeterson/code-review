@@ -197,7 +197,7 @@ def _literal_bool(e) -> bool | None:
 _STRICT_OPTION_PKGS = {"express-jwt", "koa-jwt"}
 _WEAK_KEYS = {"credentialsRequired": False, "passthrough": True}
 _PASSPORT_PKGS = {"passport", "koa-passport"}
-_VERIFY_NAME = re.compile(r"(?i)verify|authenticate|authorize|getSession|getUser|introspect|"
+_VERIFY_NAME = re.compile(r"(?i)verify|authenticate|authorize|getSession$|getUser$|introspect|"
                           r"check(auth|token|session)|validate(token|session)")
 _JWT_VERIFY = {"npm:jsonwebtoken#verify", "npm:jsonwebtoken#default.verify"}
 
@@ -330,6 +330,41 @@ def _ordered(node):
             yield from _ordered(v)
 
 
+def _is_verification(model, rel, fn, c, awaited: bool, depth: int, seen: tuple) -> bool:
+    """A call that checks credentials and fails by throwing: a verification-named call that is
+    awaited, a callback-less jsonwebtoken verify, or a first-party function whose own body can
+    throw (async ones only when awaited). `decode` never matches the name."""
+    if not _VERIFY_NAME.search(_callee_name(c)):
+        return False
+    found = origins(model, rel, c.get("callee") or {}, fn)
+    first_party = False
+    for o in found:
+        if o.kind == "func":
+            first_party = True
+            t = model.ir.get(o.file)
+            h = t.function(o.key) if t else None
+            if h is not None and (awaited or not h.is_async) and _can_throw(model, o.file, h, depth, seen):
+                return True
+        elif o.key in _JWT_VERIFY and not any(
+                a.get("k") == "func" or (a.get("k") == "name" and any(
+                    x.kind == "func" for x in origins(model, rel, a, fn)))
+                for a in c.get("args") or []):
+            return True
+    return awaited and not first_party
+
+
+def _can_throw(model, rel, h: FunctionIR, depth: int, seen: tuple) -> bool:
+    """Does the body of first-party function `h` contain a throw or a verification call?"""
+    key = (rel, h.id)
+    if depth >= _MAX_DEPTH or key in seen:
+        return False
+    if any(n.get("k") == "throw" for n in _nodes(h.body)):
+        return True
+    awaited = {id(n["e"]) for n in _ordered(h.body) if n.get("k") == "await" and isinstance(n.get("e"), dict)}
+    return any(n.get("k") == "call" and _is_verification(model, rel, h, n, id(n) in awaited, depth + 1, seen + (key,))
+               for n in _ordered(h.body))
+
+
 class _Scan:
     """Own-body scan of one middleware function: the ways it can deny and the
     calls it makes at body level (an expression statement or a return). Nested
@@ -413,25 +448,7 @@ class _Scan:
         return None
 
     def _is_verification(self, c, awaited: bool) -> bool:
-        """A call that checks credentials and fails by throwing: awaited, a callback-less
-        jsonwebtoken verify, or a first-party non-async function (decode never counts)."""
-        if self.ctx is None or not _VERIFY_NAME.search(_callee_name(c)):
-            return False
-        if awaited:
-            return True
-        model, rel, fn = self.ctx
-        for o in origins(model, rel, c.get("callee") or {}, fn):
-            if o.kind == "func":
-                t = model.ir.get(o.file)
-                h = t.function(o.key) if t else None
-                if h is not None and not h.is_async:
-                    return True
-            elif o.key in _JWT_VERIFY and not any(
-                    a.get("k") == "func" or (a.get("k") == "name" and any(
-                        x.kind == "func" for x in origins(model, rel, a, fn)))
-                    for a in c.get("args") or []):
-                return True
-        return False
+        return self.ctx is not None and _is_verification(*self.ctx, c, awaited, 0, ())
 
     def stmt(self, s) -> bool:
         k = s.get("k")

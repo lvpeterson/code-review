@@ -442,9 +442,9 @@ _TRY_MW = {
                       "jwtVerify(req.token, k); await next() } catch (e) { res.status(401).end() } }\n",
     "jwt_callback": "const jwt = require('jsonwebtoken');\nfunction requireAuth(req, res, next) { try { "
                     "jwt.verify(req.token, k, (e, d) => {}); next() } catch (e) { res.status(401).end() } }\n",
-    "async_first_party_unawaited": "async function verifyUser(r) {}\nasync function requireAuth(req, res, next) { "
+    "async_first_party_unawaited": "async function verifyUser(r) { throw new Error('x') }\nasync function requireAuth(req, res, next) { "
                                    "try { verifyUser(req); await next() } catch (e) { res.status(401).end() } }\n",
-    "verify_after_next": "function verifyUser(r) {}\nfunction requireAuth(req, res, next) { try { "
+    "verify_after_next": "function verifyUser(r) { throw new Error('x') }\nfunction requireAuth(req, res, next) { try { "
                          "next(); verifyUser(req) } catch (e) { res.status(401).end() } }\n",
 }
 _TRY_OK = {
@@ -454,7 +454,7 @@ _TRY_OK = {
                         "verify(req.token, k); next() } catch (e) { res.status(401).end() } }\n",
     "jose_awaited": "const { jwtVerify } = require('jose');\nasync function requireAuth(req, res, next) { try { "
                     "await jwtVerify(req.token, k); await next() } catch (e) { res.status(401).end() } }\n",
-    "sync_first_party": "function verifyUser(r) {}\nfunction requireAuth(req, res, next) { try { "
+    "sync_first_party": "function verifyUser(r) { if (!r.u) throw new Error('x') }\nfunction requireAuth(req, res, next) { try { "
                         "verifyUser(req); next() } catch (e) { res.status(401).end() } }\n",
 }
 
@@ -500,3 +500,34 @@ def test_next_in_one_branch_followed_by_a_deny_does_not_protect(tmp_path, js_mod
              for n, mw in (("cond", cond), ("split", split), ("early", early))}
     got = {n: s["/a"] for n, s in _each(tmp_path, cases).items()}
     assert got == {"cond": "unprotected", "split": "protected", "early": "protected"}
+
+
+_TRY_FMT = ("async function authGate(req, res, next) {{ try {{ {x}; await next() }} "
+            "catch (e) {{ res.status(401).end() }} }}\n")
+_USE_GATE = "app.use(authGate);\napp.get('/a', h);\n"
+_THROWING = {
+    "throws": "async function verifyToken(r) { if (!r.t) throw new Error('x') }\n",
+    "jwt_inside": "const jwt = require('jsonwebtoken');\nasync function verifyToken(r) { jwt.verify(r.t, k) }\n",
+    "nested": "async function verifyToken(r) { verifyIt(r) }\nfunction verifyIt(r) { verifyDeep(r) }\n"
+              "function verifyDeep(r) { throw new Error('x') }\n",
+}
+
+
+def test_verification_call_must_be_able_to_fail(tmp_path, js_mode):
+    bad = {
+        "user_agent": ("function getUserAgent(r) { throw new Error('x') }\n", "await getUserAgent(req)"),
+        "session_id": ("function getSessionId(r) { throw new Error('x') }\n", "getSessionId(req)"),
+        "getUser_returns": ("function getUser(r) { return r.user }\n", "getUser(req)"),
+        "awaited_never_throws": ("async function verifyToken(r) { return r.t }\n", "await verifyToken(req)"),
+        "loop": ("function verifyA(r) { return verifyB(r) }\nfunction verifyB(r) { return verifyA(r) }\n",
+                 "verifyA(req)"),
+    }
+    cases = {n: {"app.js": _EXP + _H + defs + _TRY_FMT.format(x=x) + _USE_GATE} for n, (defs, x) in bad.items()}
+    got = _each(tmp_path / "bad", cases) if (tmp_path / "bad").mkdir() is None else {}
+    assert set(got) == set(bad) and all(v["/a"] in _NOT_PROTECTED for v in got.values()), got
+    good = {n: {"app.js": _EXP + _H + defs + _TRY_FMT.format(x="await verifyToken(req)") + _USE_GATE}
+            for n, defs in _THROWING.items()}
+    good["getUser_throws"] = {"app.js": _EXP + _H + "function getUser(r) { throw new Error('x') }\n" +
+                              _TRY_FMT.format(x="getUser(req)") + _USE_GATE}
+    (tmp_path / "good").mkdir()
+    assert _each(tmp_path / "good", good) == {n: {"/a": "protected"} for n in good}
