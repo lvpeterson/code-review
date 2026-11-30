@@ -331,7 +331,10 @@ class _Hit:
     tail: str
 
 
-_LOOSE = r"(?:\s|/\*(?:(?!\*/).)*\*/|--[^\n]*)+"      # words apart over any comment (raw text)
+# words apart over any comment (raw text). Each alternative is unambiguous, so a text can be
+# split in one way only: a block comment ends at its first `*/`, a line comment runs to the end
+# of its line or of the text (the lookahead stops `[^\n]*` from giving back characters).
+_LOOSE = r"(?:\s|/\*(?:(?!\*/).)*\*/|--[^\n]*(?=\n|\Z))+"
 _UNKNOWN_AFTER = re.compile(r"\s*(?:(\x00)|\Z)")
 
 
@@ -723,7 +726,8 @@ def _subsystem_verdict(view: FileView, line_idx: int, call) -> str:
     return "unknown" if "unknown" in verdicts else "safe"
 
 
-_SUBSYSTEM_TEXT = re.compile(r"@subsystem\s*=\s*N?'*\s*[\[\"]?(\w+)", re.I)
+# one way to split the blanks (the old `\s*N?'*\s*` could split a run of blanks in n ways: quadratic)
+_SUBSYSTEM_TEXT = re.compile(r"@subsystem\s*=\s*(?:N?'+\s*)?[\[\"]?(\w+)", re.I)
 
 
 def _post_cmd_002(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
