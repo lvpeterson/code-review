@@ -35,10 +35,12 @@ from dataclasses import dataclass, field, replace
 from languages.ruby.engine.deny import (DENIES, NEVER, UNKNOWN as V_UNKNOWN, Reasons, SoftReason, classify_block,
                                         default_problem,
                                         classify_method, expr_tree, exprs_hard, is_weak, stmt_exprs, tri, walk_stmts)
+from languages.ruby.engine.identity import (check_taint, guard_taint, method_taint, middleware_taint, rails_middleware_names,
+                                            stmts_taint)
 from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
-from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, DYNAMIC_DISPATCH, IDENTITY_IVARS, IDENTITY_SETTERS,
-                                          KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS, PURE_METHODS, SESSION_USER_KEYS, SIGNED_IN_PRED_RE, USER_VALUE_RE,
+from languages.ruby.engine.tables import (AUTHENTICATE_SCOPE_RE, DYNAMIC_DISPATCH, IDENTITY_SETTERS,
+                                          KNOWN_AUTHENTICATORS, KNOWN_AUTHORIZERS, PURE_METHODS, SIGNED_IN_PRED_RE, USER_VALUE_RE,
                                           auth_like)
 
 PROTECTED, ANONYMOUS, UNPROTECTED, UNKNOWN = "protected", "anonymous", "unprotected", "unknown"
@@ -592,55 +594,20 @@ def _cb_verdict(project: RubyProject, cls: str, name: str, file: str, line: int)
         rs.weak, rs.soft = 1, True
     if v == DENIES and is_weak(rs):
         v, rs = "unknown", [f"{file}:{line} callback {name} denies without testing who the caller is"]
+    elif v == DENIES and meth is not None:
+        # a default value runs before the check's body: one that may set the identity makes the check meaningless
+        why = check_taint(project, cls, meth, name)
+        if why:
+            v, rs = "unknown", [f"{file}:{line} callback {name} is not trusted: a default value may set the identity ({why})"]
     out = ("auth" if v == DENIES else "none" if v == NEVER else "unknown", rs)
     project.cache[key] = out
     return out
 
 
-_IDENTITY_FAMILY_RE = re.compile(
-    r"(?:sign_?in|log_?in|login|impersonat|become|switch_user|as_user|set_user|set_current|authenticate_from|"
-    r"from_token|from_session|from_cookie|remember_me|restore_user)")
-
-
-def _session_identity_target(t: Expr | None) -> bool:
-    if t is None or t.kind != "call" or t.name != "[]" or t.receiver is None:
-        return False
-    if t.receiver.kind != "call" or t.receiver.name != "session" or t.receiver.receiver is not None:
-        return False
-    k = t.args[0] if t.args else None
-    return k is None or k.kind not in ("sym", "str") or str(k.value) in SESSION_USER_KEYS
-
-
 def _identity_taint(project: RubyProject, cls: str, name: str, depth: int = 0) -> str | None:
-    """Why callback `name` may establish an identity from client input (None when it provably does not)."""
-    meth = project.find_method(cls, name)
-    if meth is None:
-        if name in KNOWN_AUTHENTICATORS or AUTHENTICATE_SCOPE_RE.match(name):
-            return None
-        if _IDENTITY_FAMILY_RE.search(name):
-            return f"{name} is an unresolved identity-family callback"
-        return None
-    if meth.partial:
-        return f"{name} is partially analyzed"
-    for st in walk_stmts(default_stmts(meth) + meth.body):
-        targets = [st.target] if st.kind in ("assign", "opassign") else []
-        for t in targets:
-            if t is not None and (t.kind == "ivar" and t.value in IDENTITY_IVARS
-                                  or t.kind == "call" and (t.name in IDENTITY_SETTERS or t.name + "=" in IDENTITY_SETTERS)
-                                  or _session_identity_target(t)):
-                return f"{name} assigns the signed-in identity"
-        for e in stmt_exprs(st):
-            if e.kind != "call":
-                continue
-            if e.name in IDENTITY_SETTERS or (e.name == "[]=" and _session_identity_target(
-                    Expr("call", e.line, name="[]", receiver=e.receiver, args=e.args[:1]))):
-                return f"{name} sets the signed-in identity ({e.name})"
-            if e.receiver is None and depth < 3 and e.name != name:
-                if project.find_method(cls, e.name) is not None or _IDENTITY_FAMILY_RE.search(e.name):
-                    why = _identity_taint(project, cls, e.name, depth + 1)
-                    if why:
-                        return f"{name} -> {why}"
-    return None
+    """Why callback `name` may establish an identity from client input (None when it provably does not). The rule
+    itself lives in identity.py and is shared with the Sinatra and Grape resolvers."""
+    return method_taint(project, cls, name)
 
 
 def _soft_named(project: RubyProject, cls: str, c: _Cb, v: str, rs, ctaint: str) -> bool:
@@ -674,14 +641,15 @@ def _has_effect(s: Stmt) -> bool:
     return False
 
 
-def _inline(project: RubyProject, cls: str | None, m: MethodIR) -> tuple[str, int] | None:
+def _inline(project: RubyProject, cls: str | None, m: MethodIR) -> tuple[str, int, int] | None:
+    """(file, line, index) of the statement after which every absent-user path has denied."""
     stmts = m.body
     for j in range(1, len(stmts) + 1):
         v, rs = classify_block(project, cls, stmts[:j], file=m.file)
         if v == DENIES:
             if is_weak(rs):
                 return None     # redirect / raise on every path, not an authentication check
-            return m.file, stmts[j - 1].line
+            return m.file, stmts[j - 1].line, j - 1
         if _has_effect(stmts[j - 1]):
             return None
     return None
@@ -947,11 +915,21 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
         active, removed, skip_unk = _replay(evs, name)
         unknowns += skip_unk
         taint = ""
+        mw = middleware_taint(project, rails_middleware_names(project))
+        if mw:
+            taint = mw
         for c in active:
             if c.name is None:
                 msg = f"{c.file}:{c.line} {c.macro} with a lambda / proc / block / non-literal callback"
                 unknowns.append(SoftReason(msg, f"{c.macro} block ({c.file}:{c.line})")
                                 if _soft_block(project, cls, c) else msg)
+                if not taint:
+                    # a literal block / lambda is read like a method (its defaults and body); a non-literal one cannot be
+                    for b in ([] if c.opaque else c.blocks):
+                        why = stmts_taint(project, cls, default_stmts(b) + b.body, f"{c.macro} block")
+                        if why:
+                            taint = f"{c.macro} block ({c.file}:{c.line}): {why}"
+                            break
                 continue
             desc = f"{c.macro} {c.name} ({c.file}:{c.line})"
             ctaint = _identity_taint(project, cls, c.name) or ""
@@ -986,6 +964,14 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
             if action.method.partial:
                 unknowns.append(f"{action.method.file}:{action.method.line} action method is partially analyzed")
             hit = _inline(project, cls, action.method)
+            if hit is not None and not taint:
+                # statements (and the defaults) before the guard run first; the guard statement itself is read only
+                # for a direct write, since a check may memoise the user it looks up
+                body = action.method.body
+                why = (stmts_taint(project, cls, default_stmts(action.method) + body[:hit[2]], "action")
+                       or guard_taint(project, cls, body[hit[2]:hit[2] + 1], "inline guard"))
+                if why:
+                    taint = f"{action.method.file}:{action.method.line} {why}"
             dflt = default_problem(project, cls, action.method)
             if dflt is not None:
                 # a default runs before the body: it may deny, authenticate or set the identity, and is never trusted
@@ -994,7 +980,7 @@ def resolve_rails(project: RubyProject, route, action) -> AuthInfo:
                     unknowns.append(f"inline guard {hit[0]}:{hit[1]} not trusted: {dflt}")
                     hit = None
             if hit is not None and taint:
-                unknowns.append(f"inline guard {hit[0]}:{hit[1]} not trusted: an earlier callback may establish "
+                unknowns.append(f"inline guard {hit[0]}:{hit[1]} not trusted: earlier code may establish "
                                 f"identity from client input ({taint})")
             elif hit is not None:
                 auth_src.append(f"inline {hit[0]}:{hit[1]}")

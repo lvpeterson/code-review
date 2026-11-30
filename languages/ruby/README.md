@@ -150,6 +150,41 @@ Limit: a callback that does enforce login but has no auth-like text (an unusual 
 or in a concern outside the repository) is missed, so its route is reported `unprotected` -- a false alarm,
 never "protected".
 
+### Identity set before a check (all three frameworks)
+
+A check is only trusted when nothing that runs before it on the same request may establish who the caller is. If an
+earlier callback, filter, middleware, parameter default or statement writes the identity, the check only tests what that
+earlier code put there, so the route is `unknown`, never `protected`. One rule (`engine/identity.py`) serves
+`resolve_rails`, `resolve_sinatra` and `resolve_grape`; each resolver walks the code in the order its framework runs it
+and keeps a running "may have set the identity" flag.
+
+What counts, in statements, in expressions (`foo((session[:user_id] = 1))`), in parameter defaults of methods, blocks and
+lambdas (positional, keyword, nested at any depth), in block and lambda callbacks, and in every project method or
+helper it calls (`self.` calls, literal `send(:name)` and calls on project classes included): an assignment to an
+identity ivar (`@user`, `@admin`, `@account` ..., and every ivar the project's `current_user`-style methods read), an
+identity setter (`self.user = x`), a session key that may hold the identity (`session[:user_id]`, `:uid`, a non-literal
+key, or a key whose text is auth-like such as `:logged_in`; also through `request.session`, `env['rack.session']` or a
+local alias of the session), `env['warden']`, multiple and nested assignments, `session.store` / `merge!` / `update`,
+`sign_in` / `login` / `set_user` and the other setters, a method that is only partially analysed, and an unresolved
+identity-family name. A target or node of a kind the engine does not recognise is looked through, so the rule does not
+depend on a list of forms. Harmless code before a check changes nothing: reading the session, `session[:locale] = ...`,
+a non-identity ivar, logging, an ordinary default.
+
+Order: Rails runs `prepend_` callbacks first, then the callbacks in declaration order (around callbacks are read as a
+whole, conditional ones and ones whose `only:` / `except:` cannot be decided count); the action's own defaults and
+statements before an inline guard come last. Sinatra: project middleware, then every earlier `before` filter that
+applies or may apply to the route (an undecidable pattern counts), inherited filters included, then the route block's
+defaults and statements before an inline guard. Grape: project middleware, then every `before` filter, then
+`before_validation`, then `after_validation` (declaration order inside one kind, outer and parent APIs first), then
+the endpoint. Code that runs after the check never makes it untrusted: `before_action :authenticate_user!` followed by a
+callback that sets the identity stays `protected`.
+
+A check's own parameter defaults (and those of the helpers it calls) are read too, since they run before its body. A
+project middleware class (not `Rack::Auth::Basic`, which does not read the session) that writes the identity makes every
+later check untrusted. Not read, so today's answer stays: a callback or filter with no project definition (only
+identity-family names count), a non-literal callback, dynamic dispatch with a non-literal name, `eval` of a string and
+`super`, writes to `cookies`, and middleware that is only declared in `config.ru` for a Rails app.
+
 Known authenticators come from a table (`engine/tables.py`: Devise
 `authenticate_<scope>!`, `http_basic_authenticate_with`, `authenticate_or_request_with_http_*`,
 `doorkeeper_authorize!`, `require_login`, `require_authentication`, and
