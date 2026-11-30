@@ -12,9 +12,10 @@ from __future__ import annotations
 
 from checks.py import rulebase
 from checks.py.project import PyProject
+from checks.py.rules_config_django import django_config
 
 CODE_RULES: tuple = ()
-FRAMEWORK_RULES: tuple = ()
+FRAMEWORK_RULES: tuple = (django_config,)
 LAMBDA_RULES: tuple = ()
 
 

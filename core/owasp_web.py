@@ -166,6 +166,11 @@ _add(["PY-XSS-002", "PY-XSS-003"], "A05", "A03", None)
 _add(["PY-LOG-001"], "A09", "A09", None)
 _add(["PY-RES-004"], "A06", "A04", "API4")
 _add(["PY-CONSUME-001"], "A08", "A08", "API10", "always")
+_add(["PY-CFG-001", "PY-CFG-002", "PY-CFG-003", "PY-CFG-004"], "A02", "A05", "API8")
+_add(["PY-SESS-002", "PY-SESS-003"], "A07", "A07", "API2")
+_add(["PY-ERR-004"], "A10", "A04", None)
+_add(["PY-LOG-004"], "A09", "A09", None)
+_add(["PY-RES-002"], "A06", "A04", "API4")
 # Oracle PL/SQL (checks/plsql.py). Stored code has no HTTP surface, so no
 # API tag is mapped.
 _add([f"INJ-{n}" for n in range(1, 7)], "A05", "A03", None)

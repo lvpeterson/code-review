@@ -16,7 +16,6 @@ from __future__ import annotations
 import ast
 from typing import Optional
 
-from checks import config as config_checks
 from checks import idor as idor_checks
 from checks.py import auth as pyauth
 from checks.py.callgraph import class_bases, find_method
@@ -25,14 +24,13 @@ from checks.py.project import PyProject, Symbol, get_project
 from checks.py.surface import return_kind
 from core.base import BaseFrameworkAnalyzer
 from core.bodyscan import extract_request_field_names
-from core.fsutil import iter_files, read_text_safe
 from core.models import Finding, Route, ScanResult
 from checks.py.owner import append_project_level
 from checks.py.rules import framework_findings
 from checks.py.rules_taint import route_findings
 from core.registry import register
 from languages.python import _django_auth as dj
-from languages.python._ast_utils import dotted_name, literal, parse_decorators, parse_source, source_range
+from languages.python._ast_utils import dotted_name, literal, parse_decorators, source_range
 
 _URL_FUNCS = {"path", "re_path", "url"}
 _HANDLERS = ("get", "post", "put", "patch", "delete", "head", "options")
@@ -563,30 +561,6 @@ def _roots(project: PyProject, urlmods: list) -> list:
     return [m for m in urlmods if m.name not in included] or list(urlmods)
 
 
-def _detect_debug_mode(target_path) -> list[Finding]:
-    """`DEBUG = True` in settings.py -- Django's debug page dumps full
-    stack traces, local variable values, and request data to any error.
-    """
-    findings: list[Finding] = []
-    for py_file in iter_files(target_path, (".py",)):
-        if py_file.name != "settings.py":
-            continue
-        text = read_text_safe(py_file)
-        tree = parse_source(text, str(py_file))
-        if tree is None:
-            continue
-        relative_file = str(py_file.relative_to(target_path))
-
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Assign):
-                continue
-            if not any(isinstance(t, ast.Name) and t.id == "DEBUG" for t in node.targets):
-                continue
-            if literal(node.value) is True:
-                findings.append(config_checks.debug_mode_finding(relative_file, node.lineno, "DEBUG = True"))
-    return findings
-
-
 @register("python", "django")
 class DjangoAnalyzer(BaseFrameworkAnalyzer):
     def __init__(self, target_path):
@@ -637,7 +611,6 @@ class DjangoAnalyzer(BaseFrameworkAnalyzer):
         findings += pyauth.missing_auth_findings(routes)
         project = get_project(self.target_path)
         findings += pyauth.never_denies_findings(guards, project)
-        findings += _detect_debug_mode(self.target_path)
         findings += route_findings(project, routes, self.framework)
         findings += framework_findings(project, routes, self.framework)
         # TODO: Django-specific checks -- e.g. missing @csrf_protect on
