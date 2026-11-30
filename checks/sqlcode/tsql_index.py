@@ -179,6 +179,7 @@ class Run:
                         j += 2 if (source[j] == "'" and j + 1 < e) else 1
                 elif kind != "E":
                     src.append(s if kind == "C" else -1)
+            src.extend([-1] * (len(self.text) - len(src)))     # never shorter than the text
         return src
 
     @property
@@ -1476,7 +1477,8 @@ class TsqlIndex:
         """Per variable, the positions that make the end of its text open: the target of a
         `+=` or of an assignment that uses the variable itself, and every use of a variable
         in a concatenation of two or more operands (an assignment, or what EXEC( ) and a
-        runner run). One table per file."""
+        runner run). A variable that is copied or appended into an open one is open too (a
+        worklist over the assignments, once per variable). One table per file."""
         t = self._open_t
         if t is None:
             t = self._open_t = {}
@@ -1501,6 +1503,23 @@ class TsqlIndex:
             for a, b in ranges:
                 if len(self.chain(a, b, None, False).operands) >= 2:
                     add(a, b)
+            by_target: dict[str, list[Assignment]] = {}
+            for asg in self.assignments:
+                by_target.setdefault(asg.var, []).append(asg)
+            todo = list(t)
+            seen = set(t)
+            while todo:
+                for asg in by_target.get(todo.pop(), ()):
+                    c = asg.chain
+                    i = bisect.bisect_left(starts, c.start)
+                    while i < len(toks) and toks[i][2] < c.end:
+                        if _is_var(toks[i]):
+                            v = toks[i][1].lower()
+                            t.setdefault(v, []).append(toks[i][2])
+                            if v not in seen:
+                                seen.add(v)
+                                todo.append(v)
+                        i += 1
             for ps in t.values():
                 ps.sort()
         return t

@@ -833,6 +833,9 @@ def _ddl_state(chain: Chain, open_end: bool = False) -> str | None:
     pair with an unknown operand beside it), "nested" (in a literal of the run text),
     "comment", or None. The first of these that applies in that order, on the run text of
     the chain (built once)."""
+    up = chain.runtext.upper()
+    if "CREATE" not in up and "ALTER" not in up:
+        return None
     hits = _hits(chain.run(open_end), _INT_4)
     if not hits:
         return None
@@ -847,6 +850,9 @@ def _ddl_state(chain: Chain, open_end: bool = False) -> str | None:
 def _ends_partial(chain: Chain) -> bool:
     """The run text of the chain, with an open end, ends in CREATE, CREATE OR ALTER or ALTER
     (the rest is added by another assignment)."""
+    up = chain.runtext.upper()
+    if "CREATE" not in up and "ALTER" not in up:
+        return False
     return any(h.tail == "end" for h in _hits(chain.run(True), _INT_4).values())
 
 

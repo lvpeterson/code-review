@@ -285,3 +285,25 @@ def test_place_returns_none_outside_a_string():
     from checks.sqlcode.tsql_index import index
     view = view_of(ex("N'x' + @p"))
     assert index(view).place(view.joined_cm.index("@p"), 2, 0) is None
+
+
+# -- the end is open when the text can be extended, also through a copy -----------------
+def test_a_variable_copied_into_an_extended_one_has_an_open_end():
+    text = proc("  DECLARE @s NVARCHAR(MAX) = N'DROP ', @t NVARCHAR(MAX);\n  SET @t = @s;\n  SET @t += @p;\n  EXEC(@t);\n")
+    assert conf(text, "TSQL-PRIV-002") == ["REVIEW"]
+    closed = proc("  DECLARE @s NVARCHAR(MAX) = N'DROP ', @t NVARCHAR(MAX);\n  SET @t = @s;\n  EXEC(@t);\n")
+    assert conf(closed, "TSQL-PRIV-002") == []
+
+
+def test_the_position_map_points_at_the_same_characters():
+    from checks.sqlcode.tsql_index import index
+    for expr in [e for e in SPLITS if "CHAR" not in e] + ["N'it''s -- ''x'' ' + @p + N'DROP TABLE t'",
+                                                          "CONCAT_WS(N'--', N'a''b', @p, N'''')"]:
+        view = view_of(ex(expr))
+        idx = index(view)
+        pos = next(p for p in range(view.joined_cm.index("EXEC("), len(view.joined_cm)) if idx.in_string(p))
+        run = idx.run_at(pos, 0)
+        assert run is not None and len(run.src) == len(run.text), expr
+        for s, t in zip(run.src, run.text):
+            assert s < 0 or view.joined_cm[s] == t, (expr, s, t)
+        assert all(run.by_src[s] == i for i, s in enumerate(run.src) if s >= 0 and run.src.index(s) == i)
