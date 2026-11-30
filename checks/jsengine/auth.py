@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from checks.jsengine.auth_tables import AUTH_NAME_HINT, table_class
-from checks.jsengine.bindings import origins
+from checks.jsengine.bindings import origins, resolve_objects, resolve_value
 from checks.jsengine.ir import FunctionIR, iter_calls
 from checks.jsengine.routes_express import RouterEvent, _text
 from core.models import Route
@@ -63,6 +63,23 @@ def _combine(items: list[_Cls]) -> _Cls:
     if "unknown" in classes or "protective" in classes:
         return _Cls("unknown", reason, never, files)  # alternatives disagree: nothing is proven
     return _Cls("never_denies", reason, never, files)
+
+
+def _sequence(items: list[_Cls]) -> _Cls:
+    """Middleware that run one after another: a protective one stops every request that
+    fails it, whatever follows; otherwise anything unproven keeps the result unproven."""
+    if not items:
+        return _Cls("not_auth", "no middleware")
+    if len(items) == 1:
+        return items[0]
+    never = [n for i in items for n in i.never]
+    files = list(dict.fromkeys(f for i in items for f in i.files))
+    reason = "; ".join(dict.fromkeys(i.reason for i in items))
+    classes = {i.cls for i in items}
+    for cls in ("protective", "unknown", "never_denies"):
+        if cls in classes:
+            return _Cls(cls, reason, never, files)
+    return _Cls("not_auth", reason, never, files)
 
 
 # -- expression helpers ---------------------------------------------------------
@@ -177,41 +194,196 @@ def _literal_bool(e) -> bool | None:
     return None
 
 
-def _weak_auth(site: dict | None) -> str | None:
+_STRICT_OPTION_PKGS = {"express-jwt", "koa-jwt"}
+_WEAK_KEYS = {"credentialsRequired": False, "passthrough": True}
+_PASSPORT_PKGS = {"passport", "koa-passport"}
+_VERIFY_NAME = re.compile(r"(?i)verify|authenticate|authorize|getSession|getUser|introspect|"
+                          r"check(auth|token|session)|validate(token|session)")
+_JWT_VERIFY = {"npm:jsonwebtoken#verify", "npm:jsonwebtoken#default.verify"}
+
+
+def _top_fn(model, file: str):
+    f = model.ir.get(file)
+    return f.function(f.top) if f else None
+
+
+def _mutated(model, file: str, name: dict) -> bool:
+    """Is the variable `name` changed after its declaration (a weak key assigned, a computed
+    key assigned, or Object.assign / defineProperty on it) anywhere in its file?"""
+    sym = name.get("sym")
+    f = model.ir.get(file)
+    if not sym or f is None:
+        return False
+
+    def is_var(e):
+        return isinstance(e, dict) and e.get("k") == "name" and e.get("sym") == sym
+
+    for g in f.functions:
+        for n in _nodes(g.body):
+            t = n.get("target") if n.get("k") == "assign" else None
+            if isinstance(t, dict) and t.get("k") == "member" and is_var(t.get("obj"))                     and (t.get("prop") in _WEAK_KEYS or t.get("prop") is None):
+                return True
+            if n.get("k") == "call" and (n.get("callee") or {}).get("k") == "member"                     and n["callee"].get("prop") in ("assign", "defineProperty", "defineProperties")                     and any(is_var(a) for a in (n.get("args") or [])[:1]):
+                return True
+    return False
+
+
+def _option_sets(model, file, expr, fn, depth=0):
+    """Possible key -> value-expr maps of an options expression, spreads followed and the
+    last definition of a key winning; None for a map that could not be read in full. A
+    variable changed after its declaration yields the marker key `__mutated__`."""
+    if expr.get("k") == "name" and _mutated(model, file, expr):
+        return [{"__mutated__": expr}]
+    out = []
+    for _, lit in resolve_objects(model, file, expr, fn):
+        if lit is None or lit.get("k") != "obj":
+            out.append(None)
+            continue
+        cur: list = [{}]
+        for pr in lit.get("props") or []:
+            if pr.get("spread"):
+                subs = _option_sets(model, file, pr.get("value") or {}, fn, depth + 1) \
+                    if depth < _MAX_DEPTH else [None]
+                cur = [None if c is None or sub is None else {**c, **sub} for c in cur for sub in subs]
+            elif pr.get("key") is None:
+                cur = [None for _ in cur]  # computed key: anything may be set
+            else:
+                cur = [None if c is None else {**c, pr["key"]: pr.get("value")} for c in cur]
+        out += cur
+    return out
+
+
+def _strategies(model, file, expr, fn, depth=0) -> list[str] | None:
+    """The strategy names of a passport.authenticate argument; None when not all literal."""
+    if depth > 3:
+        return None
+    r = resolve_value(model, file, expr, fn)
+    if r is None:
+        return None
+    e, f2, fn2 = r
+    if e.get("k") == "str":
+        return [e.get("v", "")]
+    if e.get("k") == "arr":
+        names: list[str] = []
+        for it in e.get("items") or []:
+            sub = _strategies(model, f2, it, fn2, depth + 1)
+            if sub is None:
+                return None
+            names += sub
+        return names
+    return None
+
+
+def _weak_auth(model, origin) -> str | None:
     """Why a call of a table-listed auth middleware does not always deny, else None."""
+    site = origin.site
     if not site or site.get("k") != "call":
         return None
-    for a in site.get("args") or []:
-        if a.get("k") == "obj":
-            for pr in a.get("props") or []:
-                if pr.get("key") == "credentialsRequired" and _literal_bool(pr.get("value")) is False:
-                    return "credentialsRequired is false, so requests without credentials pass"
+    pkg = _pkg(origin.key) if origin.key.startswith("npm:") else ""
+    strict = pkg in _STRICT_OPTION_PKGS
+    fn = _top_fn(model, origin.file)
+    args = site.get("args") or []
+    if fn is None:
+        if strict and args:
+            return "options could not be read"
+    else:
+        for a in args:
+            if a.get("k") == "func":
+                continue
+            for opts in _option_sets(model, origin.file, a.get("e") if a.get("k") == "spread" else a, fn):
+                if opts is None:
+                    if strict:
+                        return "options could not be read"
+                    continue
+                if "__mutated__" in opts:
+                    return "the options are modified after they are created"
+                for key, bad in _WEAK_KEYS.items():
+                    if key not in opts:
+                        continue
+                    v = _literal_bool(opts[key])
+                    if v is bad:
+                        return f"{key} is {str(bad).lower()}, so requests without credentials pass"
+                    if v is None and strict:
+                        return "options could not be read"
     callee = site.get("callee") or {}
-    if callee.get("k") == "member" and callee.get("prop") == "authenticate" and \
-            any(a.get("k") == "func" for a in site.get("args") or []):
-        return "passport.authenticate with a callback: the callback decides whether to deny"
+    if callee.get("k") == "member" and callee.get("prop") == "authenticate":
+        if any(a.get("k") == "func" for a in args):
+            return "passport.authenticate with a callback: the callback decides whether to deny"
+        if pkg in _PASSPORT_PKGS and fn is not None:
+            strategies = _strategies(model, origin.file, args[0], fn) if args else None
+            if strategies is None:
+                return "the passport strategy could not be read"
+            if "anonymous" in strategies:
+                return "the anonymous strategy lets requests without credentials pass"
     return None
+
+
+def _ordered(node):
+    """Pre-order walk in source order (callee before arguments)."""
+    if isinstance(node, dict):
+        yield node
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                yield from _ordered(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _ordered(v)
 
 
 class _Scan:
     """Own-body scan of one middleware function: the ways it can deny and the
     calls it makes at body level (an expression statement or a return). Nested
     function literals are never entered; code after an unconditional return or
-    throw, and the dead branch of a literal if, is skipped."""
+    throw, and the dead branch of a literal if, is skipped. Once a block has
+    unconditionally called `next` (a pass-through), what follows in that block
+    runs after the request was handled, so it is not a way to deny it; the same
+    holds for a `catch` around a `next` call unless a verification ran before it."""
 
-    def __init__(self, nexts: set[str]):
-        self.nexts = nexts
+    def __init__(self, nexts: set[str], passes: set[str] | None = None, ctx=None):
+        self.nexts = nexts  # next(<error>) is a deny for these (auth-hinted functions only)
+        self.passes = passes or set()  # names of the `next` parameter
+        self.ctx = ctx  # (model, rel, fn) to resolve verification calls, or None
         self.hits: list[tuple[int, str]] = []
         self.body_calls: list[dict] = []
+        self._muted = 0
+        self._leak = False  # a branch ended after calling next without leaving the function
 
     def block(self, stmts) -> bool:
         """Scan reachable statements; True when the block always leaves (return/throw)."""
+        muted = 0
+        left = False
+        outer = self._leak
         for s in stmts or []:
+            self._leak = False
             if self.stmt(s):
-                return True  # the rest of the block is dead code
-        return False
+                left = True  # the rest of the block is dead code
+                break
+            if self._passes_through(s) or self._leak:
+                self._muted += 1
+                muted += 1
+        self._muted -= muted
+        self._leak = outer or (muted > 0 and not left)
+        return left
+
+    def _passes_through(self, s) -> bool:
+        if s.get("k") not in ("expr", "return") or not s.get("e"):
+            return False
+        e = s["e"]
+        while isinstance(e, dict) and e.get("k") == "await":
+            e = e.get("e")
+        return isinstance(e, dict) and self._is_pass_call(e)
+
+    def _is_pass_call(self, e) -> bool:
+        """next() or next('route'|'router'); next(err) is not a pass-through."""
+        callee = e.get("callee") or {}
+        if e.get("k") != "call" or callee.get("k") != "name" or callee.get("id") not in self.passes:
+            return False
+        args = e.get("args") or []
+        return not args or (args[0].get("k") == "str" and args[0].get("v") in ("route", "router"))
 
     def hit(self, n):
+        if self._muted:
+            return
         d = _deny_hit(n, self.nexts)
         if d:
             self.hits.append((n.get("line", 0), d))
@@ -219,11 +391,47 @@ class _Scan:
     def expr(self, e, top=False):
         for n in _nodes(e):
             self.hit(n)
-        if top:
+        if top and not self._muted:
             while isinstance(e, dict) and e.get("k") == "await":
                 e = e.get("e")
             if isinstance(e, dict) and e.get("k") == "call":
                 self.body_calls.append(e)
+
+    def _verified_before_next(self, body) -> bool | None:
+        """None when `body` has no call of next; else whether a verification precedes it."""
+        awaited: set[int] = set()
+        before: list[tuple[dict, bool]] = []
+        for n in _ordered(body):
+            if n.get("k") == "await" and isinstance(n.get("e"), dict):
+                awaited.add(id(n["e"]))
+            if n.get("k") != "call":
+                continue
+            callee = n.get("callee") or {}
+            if callee.get("k") == "name" and callee.get("id") in self.passes:
+                return any(self._is_verification(c, aw) for c, aw in before)
+            before.append((n, id(n) in awaited))
+        return None
+
+    def _is_verification(self, c, awaited: bool) -> bool:
+        """A call that checks credentials and fails by throwing: awaited, a callback-less
+        jsonwebtoken verify, or a first-party non-async function (decode never counts)."""
+        if self.ctx is None or not _VERIFY_NAME.search(_callee_name(c)):
+            return False
+        if awaited:
+            return True
+        model, rel, fn = self.ctx
+        for o in origins(model, rel, c.get("callee") or {}, fn):
+            if o.kind == "func":
+                t = model.ir.get(o.file)
+                h = t.function(o.key) if t else None
+                if h is not None and not h.is_async:
+                    return True
+            elif o.key in _JWT_VERIFY and not any(
+                    a.get("k") == "func" or (a.get("k") == "name" and any(
+                        x.kind == "func" for x in origins(model, rel, a, fn)))
+                    for a in c.get("args") or []):
+                return True
+        return False
 
     def stmt(self, s) -> bool:
         k = s.get("k")
@@ -258,7 +466,12 @@ class _Scan:
                 self.block(c.get("body"))
         elif k == "try":
             self.block(s.get("body"))
+            # A catch around `next()` only reports what the rest of the chain threw, unless
+            # a verification ran first (`try { verify(t); next() } catch { 401 }`).
+            skip = self._verified_before_next(s.get("body")) is False
+            self._muted += skip
             self.block(s.get("catch"))
+            self._muted -= skip
             self.block(s.get("finally"))
         elif k == "block":
             return self.block(s.get("body"))
@@ -292,6 +505,10 @@ def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
     nexts = {p.name for p in f.params if p.name == "next"}
     if len(f.params) == 3 and f.params[2].name:
         nexts.add(f.params[2].name)
+    if len(f.params) == 2 and f.params[1].name and any(
+            n.get("k") == "call" and (n.get("callee") or {}).get("k") == "name"
+            and n["callee"].get("id") == f.params[1].name and not n.get("args") for n in _nodes(f.body)):
+        nexts.add(f.params[1].name)  # (c, next) of Hono and (ctx, next) of Koa under another name
     if len(f.params) == 4:
         return _Cls("not_auth", f"{where} is an error-handling middleware (4 parameters); "
                                 f"it only runs after an error, so it cannot protect a route",
@@ -300,7 +517,7 @@ def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
     files = [rel]
 
     # next(<arg>) is only a deny for functions that look like auth middleware.
-    scan = _Scan(nexts if hinted else set())
+    scan = _Scan(nexts if hinted else set(), nexts, (model, rel, f))
     scan.block(f.body)
     hits = list(scan.hits)
 
@@ -311,7 +528,7 @@ def _analyze_fn_body(model, rel: str, f: FunctionIR, depth: int) -> _Cls:
             if o.kind in ("npm", "call", "new") and o.key.startswith("npm:"):
                 if table_class(o.key) != "protective":
                     continue
-                w = _weak_auth(o.site)
+                w = _weak_auth(model, o)
                 if w is None:
                     delegated = delegated or f"delegates to {_text(callee)} ({o.key})"
                     continue
@@ -381,7 +598,7 @@ def _classify_origin(model, o, depth: int) -> _Cls:
     if o.kind in ("npm", "call", "new") and o.key.startswith("npm:"):
         tc = table_class(o.key)
         if tc == "protective":
-            w = _weak_auth(o.site)
+            w = _weak_auth(model, o)
             if w:
                 return _Cls("unknown", f"{o.key}: {w}")
             return _Cls("protective", f"{o.key} is a known auth middleware")
@@ -412,7 +629,7 @@ def _classify(model, file: str, expr: dict, fn: FunctionIR) -> _Cls:
         return memo[key]
     k = expr.get("k")
     if k == "arr":
-        res = _combine([_classify(model, file, i, fn) for i in expr.get("items") or []])
+        res = _sequence([_classify(model, file, i, fn) for i in expr.get("items") or []])
     elif k == "spread":
         res = _Cls("unknown", "spread middleware list")
     else:

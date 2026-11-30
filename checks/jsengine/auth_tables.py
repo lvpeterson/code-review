@@ -11,6 +11,7 @@ import re
 
 AUTH_MIDDLEWARE: frozenset[str] = frozenset({
     "npm:passport#default.authenticate",
+    "npm:koa-passport#default.authenticate",
     "npm:express-jwt#expressjwt",
     "npm:express-jwt#default",
     "npm:express-openid-connect#requiresAuth",

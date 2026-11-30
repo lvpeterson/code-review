@@ -521,6 +521,27 @@ def resolve_objects(model, file: str, expr: dict, fn: FunctionIR) -> list[tuple[
     return _eval(expr, file, fn, _Ctx(model), 0)
 
 
+def resolve_value(model, file: str, expr: dict, fn: FunctionIR):
+    """(expr, file, fn) of the value behind `expr`, following names through plain
+    single-initializer declarations; None when a name cannot be followed that way."""
+    ctx = _Ctx(model)
+    for _ in range(MAX_DEPTH):
+        if not isinstance(expr, dict):
+            return None
+        if expr.get("k") != "name":
+            return expr, file, fn
+        ps = _parse_sym(expr.get("sym"))
+        if not ps or ps[0] != "src" or ps[1] not in model.ir:
+            return None
+        key = (ps[2], ps[3])
+        idx = ctx.index(ps[1])
+        rec = idx.vars.get(key)
+        if rec is None or rec[2] or rec[1].get("init") is None or key in idx.opaque_writes                 or idx.assigns.get(key):
+            return None
+        fn, expr, file = rec[0], rec[1]["init"], ps[1]
+    return None
+
+
 def resolve_function(model, file: str, expr: dict, fn: FunctionIR):
     """(rel, function) when the expression's single origin is a first-party function."""
     found = origins(model, file, expr, fn)

@@ -302,3 +302,201 @@ def test_middleware_reassigned_in_an_expression_is_unknown(tmp_path, js_mode):
         "app.get('/a', mw, h);\napp.get('/b', m2, h);\n"})
     assert states["/a"] == "unknown"
     assert states["/b"] == "unknown"
+
+
+# -- task 1: weak options and strategies, denies that run after next() -----------------
+
+_EJWT = "const { expressjwt } = require('express-jwt');\n"
+_PASSPORT = "const passport = require('passport');\n"
+
+
+def _each(tmp_path, cases, hono=False):
+    """{name: {path: state}} for `cases` {name: files}, each in its own project."""
+    out = {}
+    for name, files in cases.items():
+        root = tmp_path / name
+        root.mkdir()
+        project.reset_cache()
+        out[name] = _states(root, files, hono)
+    return out
+
+
+def test_named_and_spread_weak_options_are_unknown(tmp_path, js_mode):
+    opts = "const opts = { secret: 's', credentialsRequired: false };\n"
+    cases = {
+        "named": {"app.js": _EXP + _EJWT + _H + opts + "app.get('/a', expressjwt(opts), h);\n"},
+        "spread": {"app.js": _EXP + _EJWT + _H + opts + "app.get('/a', expressjwt({ ...opts }), h);\n"},
+        "passthrough": {"app.js": _EXP + _EJWT + _H + "const o = { secret: 's', passthrough: true };\n"
+                        "app.get('/a', expressjwt({ ...o }), h);\n"},
+        "last_wins": {"app.js": _EXP + _EJWT + _H + "app.get('/a', expressjwt({ credentialsRequired: true, "
+                      "secret: 's', ...{ credentialsRequired: false } }), h);\n"},
+    }
+    for name, st in _each(tmp_path, cases).items():
+        assert st == {"/a": "unknown"}, name
+    strong = {"strong": {"app.js": _EXP + _EJWT + _H + "const o = { secret: 's', credentialsRequired: false };\n"
+                         "app.get('/a', expressjwt({ ...o, credentialsRequired: true }), h);\n"}}
+    assert _each(tmp_path, strong) == {"strong": {"/a": "protected"}}
+
+
+def test_unreadable_options_are_unknown(tmp_path, js_mode):
+    cases = {
+        "missing": {"app.js": _EXP + _EJWT + _H + "const { getOptions } = require('./missing');\n"
+                    "app.get('/a', expressjwt(getOptions()), h);\n"},
+        "var_key": {"app.js": _EXP + _EJWT + _H + "const cr = getFlag();\n"
+                    "app.get('/a', expressjwt({ secret: 's', credentialsRequired: cr }), h);\n"},
+    }
+    for name, st in _each(tmp_path, cases).items():
+        assert st == {"/a": "unknown"}, name
+    ok = {"ok": {"app.js": _EXP + _EJWT + _H + "app.get('/a', expressjwt({ secret: 's', "
+                 "algorithms: ['HS256'] }), h);\n"}}
+    assert _each(tmp_path, ok) == {"ok": {"/a": "protected"}}
+
+
+def test_anonymous_strategy_is_unknown(tmp_path, js_mode):
+    r = _EXP + _PASSPORT + _H
+    cases = {
+        "arr": {"app.js": r + "app.get('/a', passport.authenticate(['jwt', 'anonymous']), h);\n"},
+        "str": {"app.js": r + "app.get('/a', passport.authenticate('anonymous'), h);\n"},
+        "var": {"app.js": r + "const s = ['jwt', 'anonymous'];\napp.get('/a', passport.authenticate(s), h);\n"},
+        "opaque": {"app.js": r + "app.get('/a', passport.authenticate(pick()), h);\n"},
+    }
+    for name, st in _each(tmp_path, cases).items():
+        assert st == {"/a": "unknown"}, name
+    ok = {"ok": {"app.js": r + "app.get('/a', passport.authenticate('jwt'), h);\n"}}
+    assert _each(tmp_path, ok) == {"ok": {"/a": "protected"}}
+
+
+def test_deny_in_catch_around_next_does_not_protect(tmp_path, js_mode):
+    mw = ("async function authErrors(req, res, next) { try { await next() } catch (e) "
+          "{ res.status(401).json({}) } }\n")
+    assert _states(tmp_path, {"app.js": _EXP + _H + mw + "app.use(authErrors);\napp.get('/a', h);\n"}) == {
+        "/a": "unprotected"}
+
+
+def test_deny_after_next_does_not_protect(tmp_path, js_mode):
+    mw = "function authAfter(req, res, next) { next(); if (res.x) res.status(401) }\n"
+    assert _states(tmp_path, {"app.js": _EXP + _H + mw + "app.use(authAfter);\napp.get('/a', h);\n"}) == {
+        "/a": "unprotected"}
+
+
+def test_hono_deny_after_next_does_not_protect(tmp_path, js_mode):
+    mw = ("const authCheck = async (c, next) => { await next(); if (!c.get('u')) return c.json({}, 401) }\n"
+          "app.use('*', authCheck)\napp.get('/a', (c) => c.json({}))\n")
+    st = _states(tmp_path, {"app.ts": "import { Hono } from 'hono'\nconst app = new Hono()\n" + mw}, hono=True)
+    assert st == {"/a": "unprotected"}
+
+
+def test_koa_style_error_middleware_is_not_protective(tmp_path, js_mode):
+    _w(tmp_path, {
+        "auth.js": "async function koaErrors(ctx, next) { try { await next() } catch (e) { ctx.status = 401 } }\n"
+                   "async function honoErrors(c, next) { try { await next() } catch (e) { return c.json({}, 401) } }\n"
+                   "module.exports = { koaErrors, honoErrors };\n",
+        "app.js": _EXP + "const { koaErrors, honoErrors } = require('./auth');\napp.use(koaErrors, honoErrors);\n",
+    })
+    model = project.get_model(tmp_path)
+    _, events = routes_express.discover(model)
+    use = next(e for evs in events.values() for e in evs if e.kind == "use")
+    assert [auth.classify(model, use.file, a, use.fn)[0] for a in use.args] == ["never_denies", "never_denies"]
+
+
+def test_second_param_called_without_arguments_is_next(tmp_path, js_mode):
+    mw = "const authGate = async (c, go) => { await go(); return c.json({}, 401) }\n"
+    st = _states(tmp_path, {"app.ts": "import { Hono } from 'hono'\nconst app = new Hono()\n" + mw +
+                            "app.use('*', authGate)\napp.get('/a', (c) => c.json({}))\n"}, hono=True)
+    assert st == {"/a": "unprotected"}
+
+
+def test_next_error_is_not_a_pass_through(tmp_path, js_mode):
+    mw = "function requireAuth(req, res, next) { next(new Error('x')); res.status(401).end() }\n"
+    assert _states(tmp_path, {"app.js": _EXP + _H + mw + "app.use(requireAuth);\napp.get('/a', h);\n"}) == {
+        "/a": "protected"}
+
+
+def test_middleware_array_is_a_sequence(tmp_path, js_mode):
+    r = _EXP + _H + _AF + "const cors = require('cors');\nconst { x } = require('@internal/mw');\n"
+    cases = {
+        "json_then_auth": {"app.js": r + "app.get('/a', [express.json(), requireAuth], h);\n"},
+        "auth_then_unknown": {"app.js": r + "app.get('/a', [requireAuth, x], h);\n"},
+        "cors_unknown": {"app.js": r + "app.get('/a', [cors(), x], h);\n"},
+    }
+    got = {n: s["/a"] for n, s in _each(tmp_path, cases).items()}
+    assert got == {"json_then_auth": "protected", "auth_then_unknown": "protected", "cors_unknown": "unknown"}
+    root = tmp_path / "cls"
+    root.mkdir()
+    project.reset_cache()
+    _w(root, {"app.js": r + "app.use('/p', [express.json(), requireAuth]);\napp.use('/q', [cors(), x]);\n"})
+    model = project.get_model(root)
+    _, events = routes_express.discover(model)
+    uses = [e for evs in events.values() for e in evs if e.kind == "use"]
+    assert [auth.classify(model, u.file, u.args[0], u.fn)[0] for u in uses] == ["protective", "unknown"]
+
+
+_TRY_MW = {
+    "log": "function requireAuth(req, res, next) { try { log(req); next() } catch (e) { res.status(401).end() } }\n"
+           "function log(r) {}\n",
+    "log_awaited": "async function requireAuth(req, res, next) { try { log(req); await next() } catch (e) "
+                   "{ res.status(401).end() } }\nfunction log(r) {}\n",
+    "decode": "const jwt = require('jsonwebtoken');\nfunction requireAuth(req, res, next) { try { "
+              "jwt.decode(req.token); next() } catch (e) { res.status(401).end() } }\n",
+    "jose_unawaited": "const { jwtVerify } = require('jose');\nasync function requireAuth(req, res, next) { try { "
+                      "jwtVerify(req.token, k); await next() } catch (e) { res.status(401).end() } }\n",
+    "jwt_callback": "const jwt = require('jsonwebtoken');\nfunction requireAuth(req, res, next) { try { "
+                    "jwt.verify(req.token, k, (e, d) => {}); next() } catch (e) { res.status(401).end() } }\n",
+    "async_first_party_unawaited": "async function verifyUser(r) {}\nasync function requireAuth(req, res, next) { "
+                                   "try { verifyUser(req); await next() } catch (e) { res.status(401).end() } }\n",
+    "verify_after_next": "function verifyUser(r) {}\nfunction requireAuth(req, res, next) { try { "
+                         "next(); verifyUser(req) } catch (e) { res.status(401).end() } }\n",
+}
+_TRY_OK = {
+    "jwt_verify": "const jwt = require('jsonwebtoken');\nfunction requireAuth(req, res, next) { try { "
+                  "jwt.verify(req.token, k); next() } catch (e) { res.status(401).end() } }\n",
+    "jwt_named_import": "import { verify } from 'jsonwebtoken';\nfunction requireAuth(req, res, next) { try { "
+                        "verify(req.token, k); next() } catch (e) { res.status(401).end() } }\n",
+    "jose_awaited": "const { jwtVerify } = require('jose');\nasync function requireAuth(req, res, next) { try { "
+                    "await jwtVerify(req.token, k); await next() } catch (e) { res.status(401).end() } }\n",
+    "sync_first_party": "function verifyUser(r) {}\nfunction requireAuth(req, res, next) { try { "
+                        "verifyUser(req); next() } catch (e) { res.status(401).end() } }\n",
+}
+
+
+def _try_states(tmp_path, snippets):
+    cases = {n: {"app.js": _EXP + _H + mw + "app.use(requireAuth);\napp.get('/a', h);\n"}
+             for n, mw in snippets.items()}
+    return {n: s["/a"] for n, s in _each(tmp_path, cases).items()}
+
+
+def test_verify_in_try_with_deny_in_catch_still_protects(tmp_path, js_mode):
+    assert _try_states(tmp_path, _TRY_OK) == {n: "protected" for n in _TRY_OK}
+
+
+def test_catch_around_next_without_an_earlier_verification_does_not_protect(tmp_path, js_mode):
+    got = _try_states(tmp_path, _TRY_MW)
+    assert set(got) == set(_TRY_MW) and all(v in _NOT_PROTECTED for v in got.values()), got
+
+
+def test_options_changed_after_creation_or_imported_are_unknown(tmp_path, js_mode):
+    r = _EXP + _EJWT + _H
+    cases = {
+        "mutated": {"app.js": r + "const o = { secret: 's' };\no.credentialsRequired = false;\n"
+                    "app.get('/a', expressjwt(o), h);\n"},
+        "assign": {"app.js": r + "const o = { secret: 's' };\nObject.assign(o, { credentialsRequired: false });\n"
+                   "app.get('/a', expressjwt({ ...o }), h);\n"},
+        "imported": {"app.js": r + "const o = require('./opts');\napp.get('/a', expressjwt({ ...o }), h);\n",
+                     "opts.js": "module.exports = { secret: 's', credentialsRequired: false };\n"},
+        "computed": {"app.js": r + "app.get('/a', expressjwt({ secret: 's', ['credentialsRequired']: false }), h);\n"},
+        "spread_call": {"app.js": r + "app.get('/a', expressjwt({ secret: 's', ...getOpts() }), h);\n"},
+        "spread_strategy": {"app.js": _EXP + _PASSPORT + _H + "app.get('/a', passport.authenticate(...pick()), h);\n"},
+    }
+    for name, st in _each(tmp_path, cases).items():
+        assert st == {"/a": "unknown"}, name
+
+
+def test_next_in_one_branch_followed_by_a_deny_does_not_protect(tmp_path, js_mode):
+    cond = "function requireAuth(req, res, next) { if (a) next(); res.status(401).end() }\n"
+    split = "function requireAuth(req, res, next) { if (ok(req)) { next() } else { res.status(401).end() } }\n"
+    early = ("function requireAuth(req, res, next) { if (pub(req)) { return next() } "
+             "if (!req.user) { return res.status(401).end() } next() }\n")
+    cases = {n: {"app.js": _EXP + _H + mw + "app.use(requireAuth);\napp.get('/a', h);\n"}
+             for n, mw in (("cond", cond), ("split", split), ("early", early))}
+    got = {n: s["/a"] for n, s in _each(tmp_path, cases).items()}
+    assert got == {"cond": "unprotected", "split": "protected", "early": "protected"}
