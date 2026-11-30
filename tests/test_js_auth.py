@@ -247,7 +247,7 @@ def test_callback_deny_of_table_auth_call_counts(tmp_path, js_mode):
 
 
 def test_next_error_counts_only_for_auth_named_middleware(tmp_path, js_mode):
-    src = _EXP + _H + ("function checkToken(req,res,next){ if(!req.t) return next(new Error('no')); next() }\n"
+    src = _EXP + _H + ("function checkToken(req,res,next){ if(!req.token) return next(new Error('no')); next() }\n"
                        "app.use(checkToken);\napp.get('/a',h);\n")
     assert _states(tmp_path, {"app.js": src}) == {"/a": "protected"}
 
@@ -493,8 +493,8 @@ def test_options_changed_after_creation_or_imported_are_unknown(tmp_path, js_mod
 
 def test_next_in_one_branch_followed_by_a_deny_does_not_protect(tmp_path, js_mode):
     cond = "function requireAuth(req, res, next) { if (a) next(); res.status(401).end() }\n"
-    split = "function requireAuth(req, res, next) { if (ok(req)) { next() } else { res.status(401).end() } }\n"
-    early = ("function requireAuth(req, res, next) { if (pub(req)) { return next() } "
+    split = "function requireAuth(req, res, next) { if (req.user) { next() } else { res.status(401).end() } }\n"
+    early = ("function requireAuth(req, res, next) { if (req.isAuthenticated()) { return next() } "
              "if (!req.user) { return res.status(401).end() } next() }\n")
     cases = {n: {"app.js": _EXP + _H + mw + "app.use(requireAuth);\napp.get('/a', h);\n"}
              for n, mw in (("cond", cond), ("split", split), ("early", early))}
@@ -585,9 +585,9 @@ def test_next_escapes_mute_denies_and_leave_unknown(tmp_path, js_mode, name):
 
 
 _UNDERSTOOD = {
-    "return_next_then_deny": f"if (req.u) {{ return next() }} {_D};",
-    "next_else_deny": f"if (req.u) next(); else {_D};",
-    "early_deny": f"if (!req.u) return {_D}; next();",
+    "return_next_then_deny": f"if (req.user) {{ return next() }} {_D};",
+    "next_else_deny": f"if (req.user) next(); else {_D};",
+    "early_deny": f"if (!req.user) return {_D}; next();",
     "jwt_callback": ("if (req.token == null) return res.sendStatus(401); jwt.verify(req.token, k, "
                      "(err, user) => { if (err) return res.sendStatus(403); req.user = user; next() })"),
 }
@@ -659,3 +659,130 @@ def test_options_variable_only_read_or_passed_to_a_library_is_readable(tmp_path,
            "app.get('/a', expressjwt({ ...o }), h);\napp.get('/b', passport.authenticate(s), h);\n")
     assert _states(tmp_path, {"app.js": _EXP + _EJWT + _PASSPORT + _H + src}) == {
         "/a": "protected", "/b": "protected"}
+
+
+# -- fix round 2: next(<arg>), finally, switch, delegation, arguments, conditions ------------
+
+_R2_PRE = "const passport = require('passport');\nfunction noop() {}\n"
+_DR = f"return {_D}"
+
+
+def _r2_state(tmp_path, body, sig="req, res, next", pre="", mode=""):
+    return _mw_state(tmp_path, f"{_R2_PRE}{pre}{mode}function requireAuth({sig}) {{ {body} }}")
+
+
+_R2_UNKNOWN = {
+    # next(<arg>) other than an error construction or the catch parameter is an escape
+    "next_arg_between_deny": f"next(undefined); {_D};",
+    "loop_deny": f"for (const x of req.xs) {{ if (!x) {_DR}; }} next();",
+    "switch_fall_through": f"switch (req.m) {{ case 'GET': next(); case 'POST': {_D}; }}",
+    "switch_break_default": f"switch (req.m) {{ case 'GET': next(); break; default: {_D}; }}",
+    "switch_deny_then_next": f"switch (req.m) {{ case 'POST': {_DR}; }} next();",
+    "finally_next_after_deny": f"try {{ if (!req.user) {_DR}; }} finally {{ next(); }}",
+    "finally_next_catch": (f"try {{ if (!req.user) throw new Error('x'); }} catch (e) {{ {_D}; }} "
+                           f"finally {{ next(); }}"),
+    "finally_next_verify": f"try {{ jwt.verify(req.token, k); }} catch (e) {{ {_DR}; }} finally {{ next(); }}",
+    "arguments_call": f"arguments[2](); {_D};",
+    "arguments_destructure": f"const [, , n] = arguments; n(); {_D};",
+    "delegate_then_next": "passport.authenticate('jwt')(req, res, noop); next();",
+    "delegate_cond": "if (req.x) { passport.authenticate('jwt')(req, res, next); } else { next(); }",
+    "delegate_ternary": "req.x ? passport.authenticate('jwt')(req, res, next) : next();",
+    "delegate_after_bypass": "if (req.x) return next(); passport.authenticate('jwt')(req, res, next);",
+    "delegate_after_bypass_plain": "if (req.x) next(); passport.authenticate('jwt')(req, res, next);",
+    "next_then_delegate": "next(); passport.authenticate('jwt')(req, res, noop);",
+    "header_bypass": f"if (req.headers['x-skip']) {{ return next(); }} if (!req.user) {_DR}; next();",
+    "deny_and_header": f"if (!req.user && !req.headers['x-skip']) {_DR}; next();",
+    "deny_only_when_flag": f"if (req.query.strict) {{ if (!req.user) {_DR}; }} next();",
+    "optional_auth": (f"const token = req.headers.authorization; if (!token) return next(); "
+                      f"try {{ req.user = jwt.verify(token, k); next(); }} catch (e) {{ {_D}; }}"),
+    "skip_list": f"if (req.path.startsWith('/public')) return next(); if (!req.user) {_DR}; next();",
+    "partial_deny": f"if (req.path.startsWith('/admin') && !req.user) {_DR}; next();",
+    "env_switch": f"if (process.env.DISABLE_AUTH) return next(); if (!req.user) {_DR}; next();",
+    "method_skip": f"if (req.method === 'OPTIONS') return next(); if (!req.user) {_DR}; next();",
+    "verify_in_loop": f"try {{ jwt.verify(req.token, k); for (const x of [1]) next(); }} catch (e) {{ {_D} }}",
+    "verify_then_if_next": f"try {{ jwt.verify(req.token, k); if (req.x) next(); }} catch (e) {{ {_D} }}",
+    "conditional_deny_only": f"if (req.query.strict) {_DR}; next();",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R2_UNKNOWN))
+def test_round2_shapes_are_unknown(tmp_path, js_mode, name):
+    body = _R2_UNKNOWN[name]
+    sig = "req, res" if name.startswith("arguments") else "req, res, next"
+    assert _r2_state(tmp_path, body, sig) == "unknown", name
+
+
+_R2_NOT_PROTECTED = {
+    "next_undefined": "next(undefined)",
+    "next_null": "next(null)",
+    "next_spread": "next(...[])",
+    "next_verify_result": "return next(jwt.verify(req.token, k))",
+    "next_variable": "const e = req.err; next(e)",
+    "finally_deny": f"try {{ next(); }} finally {{ {_D}; }}",
+    "finally_deny_verify": f"try {{ jwt.verify(req.token, k); next(); }} finally {{ {_D}; }}",
+    "factory_not_called": "passport.authenticate('jwt'); next();",
+    "factory_assigned": "const a = passport.authenticate('jwt'); next();",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R2_NOT_PROTECTED))
+def test_round2_shapes_are_not_protected(tmp_path, js_mode, name):
+    assert _r2_state(tmp_path, _R2_NOT_PROTECTED[name]) in _NOT_PROTECTED, name
+
+
+def test_rest_and_destructured_next_position_are_unknown(tmp_path, js_mode):
+    cases = {
+        "rest": ("req, ...rest", f"const n = rest[0]; n(); {_D};"),
+        "destructured": ("req, res, { a }", f"if (!req.user) {_DR}; a();"),
+    }
+    for name, (sig, body) in cases.items():
+        assert _r2_state(tmp_path / name, body, sig) == "unknown", name
+
+
+def test_next_with_an_error_construction_or_the_catch_parameter_still_denies(tmp_path, js_mode):
+    cases = {
+        "new_error": "if (!req.user) return next(new Error('x')); next();",
+        "named_error": "if (!req.user) return next(new HttpError(401)); next();",
+        "error_call": "if (!req.user) return next(createError(401)); next();",
+        "http_errors": "if (!req.user) return next(httpErrors.Unauthorized()); next();",
+        "catch_param": "try { jwt.verify(req.token, k); next(); } catch (e) { next(e); }",
+    }
+    for name, body in cases.items():
+        assert _r2_state(tmp_path / name, body) == "protected", name
+
+
+_R2_PROTECTED = {
+    "is_authenticated": "if (req.isAuthenticated()) return next(); res.redirect('/login');",
+    "no_user": f"if (!req.user) {_DR}; next();",
+    "token_try": (f"const token = req.headers.authorization; if (!token) {_DR}; "
+                  f"try {{ jwt.verify(token, k); next(); }} catch (e) {{ return res.status(403).end(); }}"),
+    "header": f"const header = req.headers.authorization; if (!header) {_DR}; next();",
+    "bearer": (f"const header = req.headers.authorization; "
+               f"if (!header || !header.startsWith('Bearer ')) {_DR}; "
+               f"jwt.verify(header.slice(7), k); next();"),
+    "admin_role": f"if (req.user && req.user.role === 'admin') return next(); {_DR}",
+    "role_not_admin": f"if (req.user.role !== 'admin') {_DR}; next();",
+    "api_key": f"const apiKey = req.headers['x-api-key']; if (apiKey !== process.env.API_KEY) {_DR}; next();",
+    "session": f"if (!req.session || !req.session.userId) {_DR}; next();",
+    "jwt_callback": ("const token = req.headers.authorization; if (token == null) return res.sendStatus(401); "
+                     "jwt.verify(token, k, (err, user) => { if (err) return res.sendStatus(403); "
+                     "req.user = user; next() })"),
+    "passport_alone": "passport.authenticate('jwt', { session: false })(req, res, next);",
+    "passport_returned": "return passport.authenticate('jwt', { session: false })(req, res, next);",
+    "and_deny": f"!req.user && {_D}; next();",
+    "or_deny": f"req.user || {_D}; next();",
+    "deny_else": f"if (req.user) {{ return next(); }} else {{ {_D}; }}",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_R2_PROTECTED))
+def test_round2_understood_shapes_stay_protected(tmp_path, js_mode, name):
+    assert _r2_state(tmp_path, _R2_PROTECTED[name]) == "protected", name
+
+
+def test_hono_payload_check_stays_protected(tmp_path, js_mode):
+    mw = ("const authJwt = async (c, next) => { const p = c.get('jwtPayload'); "
+          "if (!p) return c.json({}, 401); await next() }\n")
+    st = _states(tmp_path, {"app.ts": "import { Hono } from 'hono'\nconst app = new Hono()\n" + mw +
+                            "app.use('*', authJwt)\napp.get('/a', (c) => c.json({}))\n"}, hono=True)
+    assert st == {"/a": "protected"}
