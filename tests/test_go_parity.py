@@ -36,6 +36,8 @@ EXPECTED_STATES = {
     "nethttp_defaultmux_server": {"/a": "unknown"},
     "nethttp_defaultmux_cond": {"/a": "unknown"},
     "nethttp_defaultmux_single": {"/a": "protected"},
+    # a return inside a labelled loop or bare block can skip the Use below it
+    "gin_exits": {"/labelled": "unknown", "/bare": "unknown", "/plain": "protected"},
 }
 
 

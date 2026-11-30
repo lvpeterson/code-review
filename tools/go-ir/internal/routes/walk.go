@@ -93,26 +93,55 @@ func (s *scan) walk(root ast.Node, st wstate, visit func(*ast.CallExpr, wstate))
 	}
 }
 
-// exitsEarly reports whether a branching statement can leave the enclosing
-// block (return, goto, break, continue; panics and exits do not count).
+// exitsEarly reports whether a branching statement, labelled statement or bare
+// block can leave the enclosing block (return, goto, break, continue; panics and
+// exits do not count).
 func exitsEarly(stmt ast.Stmt) bool {
+	labels := declaredLabels(stmt)
+	for {
+		l, ok := stmt.(*ast.LabeledStmt)
+		if !ok {
+			break
+		}
+		stmt = l.Stmt
+	}
 	switch stmt.(type) {
-	case *ast.IfStmt:
-		return leaves(stmt, false, false)
+	case *ast.IfStmt, *ast.BlockStmt:
+		return leaves(stmt, false, false, labels)
 	case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
-		return leaves(stmt, false, true)
+		return leaves(stmt, false, true, labels)
 	case *ast.ForStmt, *ast.RangeStmt:
-		return leaves(stmt, true, true)
+		return leaves(stmt, true, true, labels)
 	}
 	return false
 }
 
+// declaredLabels is the set of labels declared at or below n, function literals
+// excluded. A break or continue to one of them cannot leave n.
+func declaredLabels(n ast.Node) map[string]bool {
+	var out map[string]bool
+	ast.Inspect(n, func(c ast.Node) bool {
+		switch x := c.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.LabeledStmt:
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[x.Label.Name] = true
+		}
+		return true
+	})
+	return out
+}
+
 // leaves reports whether n contains a way out of the block around it. A
-// return or goto (or a labelled break/continue) always counts. An unlabelled
-// break only leaves its own loop, switch or select and a continue its own
-// loop, so those count only when no such construct (inBrk, inLoop) encloses
+// return or goto always counts, and so does a break or continue to a label not
+// in own (the labels declared inside the statement being looked at). An
+// unlabelled break only leaves its own loop, switch or select and a continue its
+// own loop, so those count only when no such construct (inBrk, inLoop) encloses
 // them below the statement being looked at.
-func leaves(n ast.Node, inLoop, inBrk bool) bool {
+func leaves(n ast.Node, inLoop, inBrk bool, own map[string]bool) bool {
 	found := false
 	ast.Inspect(n, func(c ast.Node) bool {
 		if found {
@@ -128,18 +157,20 @@ func leaves(n ast.Node, inLoop, inBrk bool) bool {
 			found = true
 		case *ast.BranchStmt:
 			switch {
-			case x.Tok == token.GOTO || x.Label != nil:
+			case x.Tok == token.GOTO:
 				found = true
+			case x.Label != nil:
+				found = !own[x.Label.Name]
 			case x.Tok == token.BREAK && !inBrk:
 				found = true
 			case x.Tok == token.CONTINUE && !inLoop:
 				found = true
 			}
 		case *ast.ForStmt, *ast.RangeStmt:
-			found = leaves(c, true, true)
+			found = leaves(c, true, true, own)
 			return false
 		case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
-			found = leaves(c, inLoop, true)
+			found = leaves(c, inLoop, true, own)
 			return false
 		}
 		return !found

@@ -807,6 +807,46 @@ def test_loop_exits_make_later_registrations_conditional(tmp_path):
     assert by["mw2"] is False and by["mw3"] is False and by["bare"] is False
 
 
+_EXIT_SHAPES = [
+    ("labelled loop return", "outer:\n for _, x := range xs { if x { return } }", True),
+    ("bare block return", "{\n if off { return }\n}", True),
+    ("nested bare blocks", "{ { if off { return } } }", True),
+    ("labelled switch return", "sw:\n switch { case off: return }", True),
+    ("labelled block return", "blk:\n {\n if off { return }\n }", True),
+    ("break to outer label from bare block",
+     "outer:\n for _, x := range xs {\n { if x { break outer } }\n }\n", False),
+    ("break to own label", "outer:\n for _, x := range xs { for { if x { break outer } } }", False),
+    ("continue own label", "outer:\n for _, x := range xs { if x { continue outer } }", False),
+    ("bare block no exit", "{\n log.Println(off)\n}", False),
+    ("func literal return in block", "{\n f := func() { return }\n f()\n}", False),
+    ("bare block goto", "{\n if off { goto end }\n}\nend:", True),
+]
+
+
+@pytest.mark.parametrize("name,shape,want", _EXIT_SHAPES, ids=[c[0] for c in _EXIT_SHAPES])
+def test_early_exit_in_labelled_statement_or_bare_block(tmp_path, name, shape, want):
+    _write(tmp_path, "main.go", (
+        'package main\n\nimport (\n\t"log"\n\n\t"github.com/gin-gonic/gin"\n)\n\nvar _ = log.Println\n\n'
+        "func main() {\n\tr := gin.Default()\n\txs := []bool{}\n\toff := false\n\t_, _ = xs, off\n"
+        + shape + '\n\tr.Use(auth)\n\tr.GET("/x", h)\n}\n\n'
+        "func h(c *gin.Context) {}\nfunc auth(c *gin.Context) {}\n"))
+    assert _by_name(_facts(tmp_path))["auth"] is want
+
+
+@pytest.mark.parametrize("name,body,want", [
+    ("bare block after exit", "{\n\t\tif off { return }\n\t\tr.Use(auth)\n\t}", True),
+    ("labelled block after exit", "blk:\n\t{\n\t\tif off { return }\n\t\tr.Use(auth)\n\t}", True),
+    ("plain bare block", "{\n\t\tr.Use(auth)\n\t}", False),
+])
+def test_use_inside_block_after_early_exit(tmp_path, name, body, want):
+    _write(tmp_path, "main.go", GIN + (
+        "func main() {\n\tr := gin.Default()\n\toff := false\n\t" + body +
+        '\n\tr.GET("/x", h)\n\t_ = off\n}\n\n'
+        "func h(c *gin.Context) {}\nfunc auth(c *gin.Context) {}\n"))
+    f = _facts(tmp_path)
+    assert len(f.middleware_uses) == 1 and f.middleware_uses[0].conditional is want
+
+
 def test_route_after_conditional_use_keeps_its_order(tmp_path):
     _write(tmp_path, "main.go", GIN + (
         "func main() {\n\tr := gin.Default()\n\tsetup(r, []bool{true})\n}\n\n"
