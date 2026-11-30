@@ -32,7 +32,7 @@ import re
 from dataclasses import replace
 
 from core.fsutil import read_text_safe
-from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt
+from languages.ruby.engine.ir import Block, Expr, MethodIR, Stmt, default_stmts
 from languages.ruby.engine.project import RubyProject
 from languages.ruby.engine.tables import (
     AUTHENTICATE_SCOPE_RE,
@@ -103,6 +103,12 @@ _PASSWORD_LOOKUPS = {"authenticate", "authenticate_by"}
 # Receiver-less names that look like a redirect / halt / failure / render. Unresolved, they could be a deny
 # statement the engine does not recognise, so the callback rule never treats them as soft.
 _DENYISH_RE = re.compile(r"^(?:redirect|halt|error|throw|abort|deny|reject|forbid|fail|raise|render|head|respond|exit)")
+
+
+def _obj_key(o) -> int:
+    """Cache key of an IR / temporary object. A cache entry always keeps the object it describes and is only used
+    when it `is` the object asked about, so a recycled id can never hand out another object's answer."""
+    return id(o)
 
 
 def _is_known_authenticator(name: str) -> bool:
@@ -208,7 +214,7 @@ def walk_stmts(stmts):
         for root in (s.target, s.expr, s.cond):
             for e in expr_tree(root):
                 if e.block is not None:
-                    yield from walk_stmts(e.block.body)
+                    yield from walk_stmts(default_stmts(e.block) + e.block.body)
         yield from walk_stmts(s.then)
         yield from walk_stmts(s.orelse)
         yield from walk_stmts(s.ensure)
@@ -289,7 +295,7 @@ def expr_text(e: Expr | None, with_block: bool = True) -> str:
             ex(a, False)
         if x.block is not None and (with_block or not top):
             out.extend(x.block.params)
-            out.append(stmts_text(x.block.body))
+            out.append(stmts_text(default_stmts(x.block) + x.block.body))
 
     ex(e, True)
     return " ".join(out)
@@ -455,7 +461,7 @@ def _index(project: RubyProject) -> _Index:
             bodies += c.body + c.concern_included
         for m in methods:
             idx.defs.setdefault(m.name, []).append(m)
-            bodies += m.body
+            bodies += default_stmts(m) + m.body
             for st in walk_stmts(m.body):
                 if st.kind in ("assign", "opassign") and st.target is not None and st.target.kind == "ivar":
                     idx.ivar_assigns.setdefault(str(st.target.value), []).append((st.expr, m))
@@ -667,7 +673,8 @@ class _Run:
     evals = 0       # condition-expression evaluations (counted by the memoisation test)
 
     def __init__(self, project: RubyProject, cls: str | None, depth: int, file: str,
-                 helpers: dict[str, MethodIR] | None = None, params: list[str] | None = None):
+                 helpers: dict[str, MethodIR] | None = None, params: list[str] | None = None,
+                 defaults: dict[str, Expr] | None = None):
         # `helpers` (Sinatra / Grape resolvers only): the helper definitions in scope. None keeps the
         # Rails behaviour, where a `def` inside a `helpers do` block makes the name tricky.
         self.hmode = helpers is not None
@@ -676,7 +683,7 @@ class _Run:
         self.cls = cls
         self.depth = depth
         self.file = file
-        self._eff: dict[int, tuple[str, str, list[str]]] = {}
+        self._eff: dict[int, tuple[Expr, tuple[str, str, list[str]]]] = {}
         self.flow_reasons: list[str] = []
         self.weak: list[str] = []       # deny hits not tied to an identity test (see Reasons)
         self.denies: list[str] = []
@@ -685,11 +692,17 @@ class _Run:
         self._client_key = ""           # why the last lookup was rejected (client-supplied key)
         self._rec = 0                   # nesting of helper / identity body analysis
         self._params = {p.lstrip("*&").rstrip(":") for p in (params or [])}
+        self._defaults = default_stmts(type("_D", (), {"defaults": defaults or {}})())
         self._assigned: dict[str, list[Expr]] = {}
         self._assign_opaque = False
         self.exit_hard = False          # an early exit under an auth-like condition was seen: all later calls are hard
-        self._safe: set = set()         # variable / method nodes proven free of auth-like text
-        self._memo: dict = {}           # id(expr), strict -> verdict of a single condition
+        self._memo: dict = {}           # (_obj_key(expr), strict) -> (expr, verdict) of a single condition
+        # hardness graph: node = ("v", variable, strict) | ("m", method, strict); edges = what its text reads
+        self._g_edges: dict = {}
+        self._g_direct: dict = {}
+        self._g_rev: dict = {}
+        self._hard: set = set()
+        self._owner_exprs: dict = {}    # block owners without their block, kept for the whole run
 
     def at(self, line: int, what: str) -> str:
         return f"{self.file}:{line} {what}"
@@ -697,10 +710,11 @@ class _Run:
     # -- per-call effect ----------------------------------------------------
     def effect(self, e: Expr) -> tuple[str, str, list[str]]:
         """("deny" | "unknown" | "ok", construct, extra reasons)."""
-        r = self._eff.get(id(e))
-        if r is None:
-            r = self._eff[id(e)] = self._effect(e)
-        return r
+        k = _obj_key(e)
+        ent = self._eff.get(k)
+        if ent is None or ent[0] is not e:      # the entry keeps `e`; a recycled id can never match another object
+            ent = self._eff[k] = (e, self._effect(e))
+        return ent[1]
 
     def _effect(self, e: Expr) -> tuple[str, str, list[str]]:
         name = e.name
@@ -1236,95 +1250,133 @@ class _Run:
         variable it reads, the bodies of the project methods it follows (plain, `self.` / `self.class.`
         receivers, literal `send` / `try` / `method(:x)`), and any dynamic construct (instance_variable_get,
         eval, binding, a non-literal send / method / try ...). `strict` also makes a read of an ivar (or of a
-        method parameter) that nothing in the method assigns hard. Nodes already proven clean are skipped."""
+        method parameter) that nothing in the method assigns hard.
+
+        Hardness is computed once per run over a graph (see _build): the answer for a node never depends on the
+        order of the queries."""
         key = None
         if len(items) == 1 and isinstance(items[0], Expr):
-            key = (id(items[0]), strict)
-            if key in self._memo:
-                return self._memo[key]
+            key = (_obj_key(items[0]), strict)
+            ent = self._memo.get(key)
+            if ent is not None and ent[0] is items[0]:
+                return ent[1]
         res = self._cond_hard_run(items, strict)
         if key is not None:
-            self._memo[key] = res
+            self._memo[key] = (items[0], res)
         return res
 
     def _cond_hard_run(self, items, strict: bool) -> bool:
-        work = list(items)
-        seen: set = set()
-
-        def push_method(name: str) -> bool:
-            node = ("m", name)
-            if node in seen or node in self._safe:
-                return False
-            seen.add(node)
-            for m in self._callee_defs(name):
-                if m.partial or auth_like(stmts_text(m.body)):
-                    return True
-                for st in walk_stmts(m.body):
-                    work.extend(r for r in (st.target, st.expr, st.cond) if r is not None)
-            return False
-
-        def push_var(name: str) -> bool:
-            node = ("v", name, strict)
-            if node in seen or node in self._safe:
-                return False
-            seen.add(node)
-            if self._assign_opaque:
-                return True
-            work.extend(self._assigned.get(name, ()))
-            return False
-
-        while work:
-            x = work.pop()
+        edges: list = []
+        for x in items:
             if x is None:
                 continue
             if isinstance(x, str):
                 if auth_like(x):
                     return True
                 continue
-            _Run.evals += 1
-            if auth_like(expr_text(x)):
+            direct, es = self._scan(x, strict)
+            if direct:
                 return True
-            for t in _reads(x):
-                if t.kind in _VAR_KINDS or t.kind == "const":
-                    name = str(t.value)
-                    if name not in self._assigned:
-                        if strict and (t.kind in ("ivar", "cvar", "gvar") or (t.kind == "lvar" and name in self._params)):
-                            return True
-                        continue
-                    if push_var(name):
-                        return True
-                    continue
-                if t.kind != "call":
-                    continue
-                n = t.name
-                if n in _F4_NAMES:
-                    return True
-                if n in _DISPATCH_FOLLOW:
-                    first = t.args[0] if t.args else None
-                    if first is not None and first.kind in ("sym", "str") and isinstance(first.value, str):
-                        if push_method(first.value):
-                            return True
-                    elif not (n in ("try", "try!") and not t.args):
-                        return True         # a non-literal send / method / try
-                if self._self_rooted(t.receiver):
-                    if not t.args and n in self._assigned:
-                        if push_var(n):
-                            return True
-                    elif push_method(n):
-                        return True
-        self._safe |= seen
-        return False
+            edges.extend(es)
+        self._build(edges)
+        return any(k in self._hard for k in edges)
 
-    def names_hard(self, names) -> bool:
-        """True when a project method named in an `if:` / `unless:` option is auth-like (see _cond_hard)."""
-        items: list = []
-        for n in names:
-            for m in self._callee_defs(n):
-                if m.partial or auth_like(stmts_text(m.body)):
-                    return True
-                for st in walk_stmts(m.body):
-                    items.extend(r for r in (st.target, st.expr, st.cond) if r is not None)
-        return self._cond_hard(items, strict=False) if items else False
+    def _scan(self, x: Expr, strict: bool) -> tuple[bool, list]:
+        """(directly hard, nodes the expression reads) for one expression."""
+        _Run.evals += 1
+        if auth_like(expr_text(x)):
+            return True, []
+        edges: list = []
+        for t in _reads(x):
+            if t.kind in _VAR_KINDS or t.kind == "const":
+                name = str(t.value)
+                if name in self._assigned:
+                    edges.append(("v", name, strict))
+                elif strict and (t.kind in ("ivar", "cvar", "gvar") or (t.kind == "lvar" and name in self._params)):
+                    return True, []
+                continue
+            if t.kind != "call":
+                continue
+            n = t.name
+            if n in _F4_NAMES:
+                return True, []
+            if n in _DISPATCH_FOLLOW:
+                first = t.args[0] if t.args else None
+                if first is not None and first.kind in ("sym", "str") and isinstance(first.value, str):
+                    edges.append(("m", first.value, strict))
+                elif not (n in ("try", "try!") and not t.args):
+                    return True, []         # a non-literal send / method / try
+            if self._self_rooted(t.receiver):
+                if not t.args and n in self._assigned:
+                    edges.append(("v", n, strict))
+                else:
+                    edges.append(("m", n, strict))
+        return False, edges
+
+    def _expand(self, key) -> tuple[bool, list]:
+        kind, name, strict = key
+        if kind == "v":
+            if self._assign_opaque:
+                return True, []
+            roots = list(self._assigned.get(name, ()))
+        else:
+            roots = []
+            for m in self._callee_defs(name):
+                stmts = default_stmts(m) + m.body
+                if m.partial or auth_like(stmts_text(stmts)):
+                    return True, []
+                for st in walk_stmts(stmts):
+                    roots.extend(r for r in (st.target, st.expr, st.cond) if r is not None)
+        edges: list = []
+        for x in roots:
+            direct, es = self._scan(x, strict)
+            if direct:
+                return True, []
+            edges.extend(es)
+        return False, list(dict.fromkeys(edges))
+
+    def _build(self, keys) -> None:
+        """Build every node reachable from `keys` once, then propagate hardness backwards along the edges
+        (cycles included)."""
+        stack = [k for k in keys if k not in self._g_edges]
+        new: list = []
+        while stack:
+            k = stack.pop()
+            if k in self._g_edges:
+                continue
+            direct, es = self._expand(k)
+            self._g_edges[k], self._g_direct[k] = es, direct
+            new.append(k)
+            for e in es:
+                self._g_rev.setdefault(e, []).append(k)
+                if e not in self._g_edges:
+                    stack.append(e)
+        queue = [k for k in new if self._g_direct[k] or any(e in self._hard for e in self._g_edges[k])]
+        while queue:
+            k = queue.pop()
+            if k in self._hard:
+                continue
+            self._hard.add(k)
+            queue.extend(r for r in self._g_rev.get(k, ()) if r not in self._hard)
+
+    def _body_hard(self, stmts: list[Stmt]) -> bool:
+        """The statements read leniently from outside, strictly inside: an ivar they read that they never assign
+        is hard (option lambdas and predicates, which have no caller-side assignments to look at)."""
+        sub = _Run(self.project, self.cls, 0, self.file)
+        sub._assigned, sub._assign_opaque = _assignments(stmts)
+        roots = [r for st in walk_stmts(stmts) for r in (st.target, st.expr, st.cond) if r is not None]
+        return sub._cond_hard(roots, strict=True)
+
+    def _stmts_hard(self, stmts: list[Stmt]) -> bool:
+        roots = [r for st in walk_stmts(stmts) for r in (st.target, st.expr, st.cond) if r is not None]
+        return self._cond_hard(roots)
+
+    def _owner_expr(self, e: Expr) -> Expr:
+        """`e` without its block (the call that owns the block), built once and kept for the run."""
+        ent = self._owner_exprs.get(_obj_key(e))
+        if ent is None or ent[0] is not e:
+            ent = self._owner_exprs[_obj_key(e)] = (e, replace(e, block=None))
+        return ent[1]
 
     def _exit_conds(self, s: Stmt) -> tuple[bool, list]:
         """(s may leave the method early, the conditions that lead to such an exit)."""
@@ -1375,11 +1427,14 @@ class _Run:
                 inner = self._cond_hard([s.cond, s.target]) or self._stmts_exit_hard(s.then)
             elif s.kind == "begin" and s.rescues:
                 inner = self._cond_hard([" ".join([*r.classes, r.var or ""]) for r in s.rescues])
+        after = inner
+        if s.kind == "begin" and not after and (s.rescues or s.orelse or s.ensure):
+            after = self._stmts_hard(s.then)        # the begin body encloses its rescue / else / ensure bodies
         self.scan_stmts(s.then, inner)
-        self.scan_stmts(s.orelse, inner)
-        self.scan_stmts(s.ensure, inner)
+        self.scan_stmts(s.orelse, after)
+        self.scan_stmts(s.ensure, after)
         for r in s.rescues:
-            self.scan_stmts(r.body, inner)
+            self.scan_stmts(r.body, after)
 
     def scan_expr(self, e: Expr | None, enc: bool = False) -> None:
         if e is None:
@@ -1414,7 +1469,7 @@ class _Run:
                 self.scan_expr(x, enc)
         if e.block is not None:
             # the call that owns a block (receiver, name, arguments, and every call around it) encloses the body
-            self.scan_stmts(e.block.body, enc or self._cond_hard([replace(e, block=None)]))
+            self.scan_stmts(e.block.body, enc or self._cond_hard([self._owner_expr(e)]))
 
     # -- path analysis ------------------------------------------------------
     def top_deny(self, e: Expr | None) -> bool:
@@ -1520,9 +1575,10 @@ class _Run:
         return {_THROUGH, _EXIT}  # unknown statement kind: stay conservative
 
     def verdict(self, stmts: list[Stmt]) -> tuple[str, list[str]]:
-        self._assigned, self._assign_opaque = _assignments(stmts)
+        self._assigned, self._assign_opaque = _assignments(self._defaults + stmts)
         outcome = self.seq(stmts)
         self.scan_stmts(stmts)
+        self.scan_stmts(self._defaults)     # defaults are only scanned: they never decide the path outcome
         if outcome == {_DENY}:
             seen: list[str] = []
             for r in self.flow_reasons:
@@ -1541,10 +1597,25 @@ class _Run:
 
 
 def exprs_hard(project: RubyProject, cls: str | None, exprs, names=()) -> bool:
-    """True when macro arguments / options (Exprs) or project methods named in them are auth-like or use a dynamic
-    construct. Used for callback declarations, which have no method body to take assignments from."""
+    """True when macro arguments / options (Exprs) or the project methods named in them are auth-like or use a
+    dynamic construct. Used for callback declarations, which have no method body to take assignments from: the
+    arguments are read leniently, but a literal lambda option and each named project predicate are read like a
+    method body, so an ivar they read without assigning it is hard."""
     run = _Run(project, cls, 0, "<args>")
-    return run.names_hard(names) or run._cond_hard(list(exprs), strict=False)
+    exprs = list(exprs)
+    if run._cond_hard(exprs, strict=False):
+        return True
+    for x in exprs:
+        for t in _reads(x):
+            lam = t.kind == "lambda" or (t.kind == "call" and t.name in ("lambda", "proc") and t.receiver is None)
+            if lam and t.block is not None and run._body_hard(default_stmts(t.block) + t.block.body):
+                return True
+    for n in names:
+        for m in run._callee_defs(n):
+            stmts = default_stmts(m) + m.body
+            if m.partial or auth_like(stmts_text(stmts)) or run._body_hard(stmts):
+                return True
+    return False
 
 
 def _default_file(project: RubyProject, cls: str | None) -> str:
@@ -1577,7 +1648,7 @@ def classify_method(project: RubyProject, cls: str | None, method: MethodIR,
     ctx = _context_unknown(project, cls, f, method.line)
     if ctx is not None:
         return UNKNOWN, ctx
-    return _Run(project, cls, depth, f, helpers, method.params).verdict(method.body)
+    return _Run(project, cls, depth, f, helpers, method.params, method.defaults).verdict(method.body)
 
 
 def classify_block(project: RubyProject, cls: str | None, block: Block | list[Stmt],
@@ -1591,6 +1662,6 @@ def classify_block(project: RubyProject, cls: str | None, block: Block | list[St
     ctx = _context_unknown(project, cls, f, line)
     if ctx is not None:
         return UNKNOWN, ctx
-    return _Run(project, cls, depth, f, helpers,
-                block.params if isinstance(block, Block) else None).verdict(stmts)
+    return _Run(project, cls, depth, f, helpers, block.params if isinstance(block, Block) else None,
+                block.defaults if isinstance(block, Block) else None).verdict(stmts)
 

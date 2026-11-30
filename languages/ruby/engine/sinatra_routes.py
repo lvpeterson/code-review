@@ -287,7 +287,8 @@ class _Collector:
                     self.app.helpers.append(MethodIR(
                         owner=self.app.name, name=x.name, singleton=False, params=list(x.block.params),
                         body=x.block.body, file=file, line=x.line, end_line=x.block.end_line,
-                        visibility="public", partial=False))
+                        visibility="public", partial=False,
+                        defaults=dict(x.block.defaults)))
                 elif x.kind == "call" and x.receiver is None and x.name == "include":
                     for a in x.args:
                         if a.kind == "const":

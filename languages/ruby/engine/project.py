@@ -60,6 +60,8 @@ def _walk_exprs(stmts, out_names: set[str]) -> None:
             blk(e.block)
 
     def blk(b: Block) -> None:
+        for d in b.defaults.values():
+            ex(d)
         for s in b.body:
             st(s)
 
@@ -183,7 +185,8 @@ class RubyProject:
                 if e is not None and e.kind == "lambda" and e.value == "def" and e.block is not None:
                     out.append(MethodIR(owner=d.name, name=e.name, singleton=False, params=list(e.block.params),
                                         body=e.block.body, file=d.file, line=e.line, end_line=e.block.end_line,
-                                        visibility="public", partial=d.partial))
+                                        visibility="public", partial=d.partial,
+                                        defaults=dict(e.block.defaults)))
                 visit(s.then)
                 visit(s.orelse)
 

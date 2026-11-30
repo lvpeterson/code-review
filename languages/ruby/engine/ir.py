@@ -54,6 +54,8 @@ class Block:
     body: list["Stmt"]
     line: int
     end_line: int
+    # optional / keyword parameter -> default value expression (plain names, no `:` marker)
+    defaults: dict[str, "Expr"] = field(default_factory=dict)
 
 
 @dataclass
@@ -91,6 +93,7 @@ class MethodIR:
     end_line: int
     visibility: str
     partial: bool
+    defaults: dict[str, "Expr"] = field(default_factory=dict)   # see Block.defaults
 
 
 @dataclass
@@ -122,3 +125,10 @@ class FileIR:
     top_methods: list[MethodIR] = field(default_factory=list)
     errors: list[int] = field(default_factory=list)
     partial_regions: list[tuple[int, int]] = field(default_factory=list)
+
+
+def default_stmts(owner) -> list[Stmt]:
+    """The default values of a method's or block's parameters as `name = default` statements (a default counts as
+    assigned to its parameter). They are fresh objects; the default expressions are the IR's own."""
+    return [Stmt("assign", e.line, target=Expr("lvar", e.line, value=name), expr=e)
+            for name, e in getattr(owner, "defaults", {}).items()]

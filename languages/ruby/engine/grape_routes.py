@@ -354,7 +354,8 @@ class _Walker:
             if x.kind == "lambda" and x.value == "def" and x.block is not None:
                 added.append(MethodIR(owner=self.api, name=x.name, singleton=False, params=list(x.block.params),
                                       body=x.block.body, file=self.file, line=x.line,
-                                      end_line=x.block.end_line, visibility="public", partial=False))
+                                      end_line=x.block.end_line, visibility="public", partial=False,
+                                      defaults=dict(x.block.defaults)))
             elif x.kind == "call" and x.receiver is None and x.name == "include":
                 for a in x.args:
                     if a.kind == "const":

@@ -851,3 +851,238 @@ def test_fix1_finding_reads_the_structured_list_not_the_notes(tmp_path):
     reset_cache()
     fs = [f for f in rules_auth.auth_findings(get_project(tmp_path), [r]) if f.check_id == "RB-AUTHN-001"]
     assert fs and "real_one" in fs[0].description and "bogus" not in fs[0].description
+
+
+# =====================================================================================================
+# Fix round 2: cache identity (C1, C2), graph performance (C3), default parameters (I1), lenient ivars in
+# options (I2), begin / rescue statements (I3)
+# =====================================================================================================
+def _expr(name, *args, **kw):
+    from languages.ruby.engine.ir import Expr
+    return Expr("call", 1, name=name, args=list(args), **kw)
+
+
+def _run_for(tmp_path, source="class A\n  def ok?\n    @flag\n  end\nend\n", cls="A"):
+    from languages.ruby.engine.project import get_project
+    (tmp_path / "app").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "app" / "a.rb").write_text(source, encoding="utf-8")
+    reset_cache()
+    return deny._Run(get_project(tmp_path), cls, 0, "app/a.rb")
+
+
+# -- C1: the filler case and forced id reuse ---------------------------------------------------------
+@pytest.mark.parametrize("fillers", [0, 1, 2, 10, 200])
+def test_r2_filler_statements_do_not_change_the_verdict(tmp_path, fillers):
+    filler = "\n".join(f"[{i}].each {{ 1 }}" for i in range(fillers))
+    body = (filler + "\n" if fillers else "") + "[session[:a]].each { bounce }"
+    assert cb_state(tmp_path, body).state == UNKNOWN
+
+
+@pytest.mark.parametrize("fillers", [0, 1, 2, 10, 200])
+def test_r2_filler_statements_keep_a_harmless_body_soft(tmp_path, fillers):
+    filler = "\n".join(f"[{i}].each {{ 1 }}" for i in range(fillers))
+    body = (filler + "\n" if fillers else "") + "[params[:a]].each { bounce }"
+    assert cb_state(tmp_path, body).state == UNPROTECTED
+
+
+def test_r2_forced_id_reuse_cannot_change_a_condition_verdict(tmp_path, monkeypatch):
+    monkeypatch.setattr(deny, "_obj_key", lambda o: 0)          # every object collides in every cache
+    for fillers in (0, 3):
+        filler = "\n".join(f"[{i}].each {{ 1 }}" for i in range(fillers))
+        body = (filler + "\n" if fillers else "") + "[session[:a]].each { bounce }"
+        assert cb_state(tmp_path, body, sub=f"h{fillers}").state == UNKNOWN
+        soft = (filler + "\n" if fillers else "") + "[params[:a]].each { bounce }"
+        assert cb_state(tmp_path, soft, sub=f"s{fillers}").state == UNPROTECTED
+
+
+def test_r2_forced_id_reuse_cannot_change_an_effect_answer(tmp_path, monkeypatch):
+    monkeypatch.setattr(deny, "_obj_key", lambda o: 0)
+    run = _run_for(tmp_path)
+    deny_call, other = _expr("redirect_to"), _expr("foo_bar")
+    assert run.effect(deny_call)[0] == "deny"
+    assert run.effect(other)[0] == "unknown"        # not the cached "deny" of the other expression
+    assert run.effect(deny_call)[0] == "deny"
+    fresh = _run_for(tmp_path / "x")
+    assert fresh.effect(other)[0] == "unknown"
+    assert fresh.effect(deny_call)[0] == "deny"
+
+
+def test_r2_cache_entries_hold_their_objects(tmp_path):
+    run = _run_for(tmp_path)
+    e = _expr("foo_bar")
+    run.effect(e)
+    assert any(ent[0] is e for ent in run._eff.values())
+    run._cond_hard([e])
+    assert any(ent[0] is e for ent in run._memo.values())
+
+
+# -- C2: every cached fact is keyed by everything it depends on ------------------------------------------
+def test_r2_lenient_then_strict_equals_strict_alone(tmp_path):
+    ok = _expr("ok?")
+    first = _run_for(tmp_path / "a")
+    lenient = first._cond_hard([ok], strict=False)
+    strict_after = first._cond_hard([_expr("ok?")], strict=True)
+    alone = _run_for(tmp_path / "b")._cond_hard([_expr("ok?")], strict=True)
+    both = _run_for(tmp_path / "c")
+    strict_first = both._cond_hard([_expr("ok?")], strict=True)
+    lenient_after = both._cond_hard([_expr("ok?")], strict=False)
+    assert lenient is False and lenient_after is False
+    assert strict_after is True and alone is True and strict_first is True
+
+
+# -- C3: graph hardness, linear work -------------------------------------------------------------------------
+def _chain(n, source):
+    return "\n".join(f"v{i} = v{i - 1} || foo{i}" if i else f"v0 = {source}" for i in range(n)) + f"\nbounce unless v{n - 1}"
+
+
+def _evals(tmp_path, n, source):
+    deny._Run.evals = 0
+    state = cb_state(tmp_path / f"c{n}{source[:2]}", _chain(n, source)).state
+    return deny._Run.evals, state
+
+
+@pytest.mark.parametrize("source, state", [("session[:a]", UNKNOWN), ("params[:a]", UNPROTECTED)])
+def test_r2_chain_work_is_linear(tmp_path, source, state):
+    counts = {}
+    for n in (300, 600, 1200):
+        counts[n], got = _evals(tmp_path, n, source)
+        assert got == state, n
+    assert counts[1200] < 6 * counts[300], counts
+    assert counts[600] < 3 * counts[300], counts
+    assert counts[1200] < 30 * 1200, counts
+
+
+def test_r2_graph_hardness_is_order_independent_with_cycles(tmp_path):
+    body = "a = b\nb = a\nb = session[:x]\nbounce unless a"
+    assert cb_state(tmp_path, body).state == UNKNOWN
+    assert cb_state(tmp_path, "a = b\nb = a\nb = params[:x]\nbounce unless a", sub="s").state == UNPROTECTED
+    assert cb_state(tmp_path, "bounce(b)\nb = session[:x]\nbounce unless a\na = b", sub="o").state == UNKNOWN
+
+
+# -- I1: default parameter values ------------------------------------------------------------------------------
+def test_r2_frontend_fills_defaults(tmp_path):
+    from languages.ruby.engine.frontend import parse_source
+    f = parse_source("class A\n  def m(a, b = foo, c: bar, d:, *e, &f)\n    [1].each { |x, y = baz| x }\n"
+                     "    l = ->(p = qux, q: quux) { p }\n  end\nend\n", "a.rb")
+    m = f.classes[0].methods[0]
+    assert set(m.defaults) == {"b", "c"}
+    assert m.defaults["b"].name == "foo" and m.defaults["c"].name == "bar"
+    stmts = m.body
+    blk = stmts[0].expr.block
+    assert set(blk.defaults) == {"y"}
+    lam = stmts[1].expr.block
+    assert set(lam.defaults) == {"p", "q"}
+
+
+def test_r2_walk_stmts_visits_block_defaults():
+    from languages.ruby.engine.frontend import parse_source
+    f = parse_source("def m\n  [1].each { |x, y = hidden_call| x }\nend\n", "a.rb")
+    names = {e.name for s in deny.walk_stmts(f.top_methods[0].body) for e in deny.stmt_exprs(s) if e.kind == "call"}
+    assert "hidden_call" in names
+
+
+I1_HARD = [
+    ("bounce unless ok?", "  def ok?(x = session[:a])\n    x\n  end\n"),
+    ("bounce unless ok?", "  def ok?(x: session[:a])\n    x\n  end\n"),
+    ("bounce unless ok?", "  def ok?(x = nil, y = session[:a])\n    x || y\n  end\n"),
+    ("bounce unless ok?", "  def ok?(x = other_ok?)\n    x\n  end\n  def other_ok?\n    session[:a]\n  end\n"),
+    ("[1].each { |i, x = session[:a]| bounce unless x }", ""),
+    ("l = ->(x = session[:a]) { bounce unless x }\nl.call", ""),
+    ("bounce unless ok?", "  def ok?(x = current_account_thing)\n    x\n  end\n  def current_account_thing\n    session[:a]\n  end\n"),
+]
+I1_SOFT = [
+    ("bounce unless ok?", "  def ok?(x = params[:a])\n    x\n  end\n"),
+    ("bounce unless ok?", "  def ok?(x: params[:a])\n    x\n  end\n"),
+    ("[1].each { |i, x = params[:a]| bounce unless x }", ""),
+]
+
+
+@pytest.mark.parametrize("body, extra", I1_HARD)
+def test_r2_default_values_count_as_assigned(tmp_path, body, extra):
+    assert cb_state(tmp_path, body, extra=extra).state == UNKNOWN
+
+
+@pytest.mark.parametrize("body, extra", I1_SOFT)
+def test_r2_harmless_defaults_stay_soft(tmp_path, body, extra):
+    assert cb_state(tmp_path, body, extra=extra).state == UNPROTECTED
+
+
+@pytest.mark.parametrize("sig", ["x = authorize!(:y)", "x = redirect_to('/')", "x = head(:forbidden)",
+                                 "x: authorize!(:y)"])
+def test_r2_a_call_hidden_in_a_default_is_seen(tmp_path, sig):
+    a = macro_state(tmp_path, f"  before_action :cb\n  def cb({sig})\n    1\n  end")
+    assert a.state == UNKNOWN
+
+
+def test_r2_a_harmless_call_in_a_default_stays_soft(tmp_path):
+    a = macro_state(tmp_path, "  before_action :cb\n  def cb(x = params[:a])\n    1\n  end")
+    assert a.state == UNPROTECTED
+
+
+def test_r2_a_deny_in_a_default_never_makes_a_callback_an_authenticator(tmp_path):
+    a = macro_state(tmp_path, "  before_action :cb\n  def cb(x = head(:unauthorized))\n    1\n  end")
+    assert a.state != PROTECTED and a.source == "none"
+
+
+# -- I2: unassigned ivars read by options are hard ----------------------------------------------------------------
+I2_HARD = [
+    ("if: :flagged?", "  def flagged?\n    @flag\n  end\n"),
+    ("unless: :flagged?", "  def flagged?\n    @flag\n  end\n"),
+    ("if: [:other?, :flagged?]", "  def flagged?\n    @flag\n  end\n"),
+    ("if: -> { @flag }", ""),
+    ("if: proc { @flag }", ""),
+    ("unless: lambda { @@flag }", ""),
+    ("if: -> { $flag }", ""),
+    ("if: :flagged?", "  def flagged?\n    @@flag\n  end\n"),
+    ("if: -> { flagged? }", "  def flagged?\n    @flag\n  end\n"),
+]
+I2_SOFT = [
+    ("if: :flagged?", "  def flagged?\n    @flag = params[:a]\n    @flag\n  end\n"),
+    ("if: -> { @flag = params[:a]; @flag }", ""),
+    ("if: -> { x = params[:a]; x }", ""),
+    ("if: ->(c) { c.foo }", ""),
+    ("if: -> { [1].any? { |b| b } }", ""),
+    ("if: :flagged?", "  def flagged?\n    x = params[:a]\n    x\n  end\n"),
+]
+
+
+@pytest.mark.parametrize("opt, extra", I2_HARD)
+def test_r2_option_ivar_reads_are_hard(tmp_path, opt, extra):
+    assert macro_state(tmp_path, f"  before_action :set_locale, {opt}\n{extra}").state == UNKNOWN, opt
+
+
+@pytest.mark.parametrize("opt, extra", I2_SOFT)
+def test_r2_option_reads_of_assigned_values_stay_soft(tmp_path, opt, extra):
+    assert macro_state(tmp_path, f"  before_action :set_locale, {opt}\n{extra}").state == UNPROTECTED, opt
+
+
+# -- I3: begin / rescue statements ----------------------------------------------------------------------------------
+I3_HARD = [
+    "begin\n  session[:a]\nrescue => e\n  bounce\nend",
+    "begin\n  session[:a]\nrescue StandardError\n  nil\nelse\n  bounce\nend",
+    "begin\n  session[:a]\nensure\n  bounce\nend",
+    "begin\n  nil\nrescue => auth_err\n  bounce\nend",
+    "begin\n  nil\nrescue AuthError\n  bounce\nend",
+    "begin\n  x = session[:a]\nrescue => e\n  bounce\nend",
+    "session[:a]\nrescue => e\n  bounce",
+    "session[:a]\nrescue StandardError\n  nil\nelse\n  bounce",
+    "[1].each do |i|\n  session[:a]\nrescue => e\n  bounce\nend",
+    "begin\n  begin\n    session[:a]\n  rescue => e\n    bounce\n  end\nrescue => e2\n  nil\nend",
+]
+I3_SOFT = [
+    "begin\n  params[:a]\nrescue => e\n  bounce\nend",
+    "begin\n  params[:a]\nrescue StandardError\n  nil\nelse\n  bounce\nend",
+    "begin\n  params[:a]\nensure\n  bounce\nend",
+    "params[:a]\nrescue => e\n  bounce",
+    "[1].each do |i|\n  params[:a]\nrescue => e\n  bounce\nend",
+]
+
+
+@pytest.mark.parametrize("body", I3_HARD)
+def test_r2_begin_body_encloses_rescue_else_and_ensure(tmp_path, body):
+    assert cb_state(tmp_path, body).state == UNKNOWN, body
+
+
+@pytest.mark.parametrize("body", I3_SOFT)
+def test_r2_harmless_begin_forms_stay_soft(tmp_path, body):
+    assert cb_state(tmp_path, body).state == UNPROTECTED, body

@@ -125,6 +125,18 @@ class _Lowerer:
                 out.append(self.text(c))
         return out
 
+    def param_defaults(self, n: Node | None) -> dict[str, Expr]:
+        """Optional and keyword parameters with a default value: plain name -> lowered default expression."""
+        out: dict[str, Expr] = {}
+        for c in self.kids(n):
+            if c.type in ("optional_parameter", "keyword_parameter"):
+                nm, v = c.child_by_field_name("name"), c.child_by_field_name("value")
+                if nm is not None and v is not None:
+                    out[self.text(nm)] = self.expr(v)
+            elif c.type == "destructured_parameter":
+                out.update(self.param_defaults(c))
+        return out
+
     @staticmethod
     def _plain(params: list[str]) -> set[str]:
         return {p.lstrip("*&").rstrip(":") for p in params}
@@ -287,13 +299,15 @@ class _Lowerer:
 
     # -- expressions -----------------------------------------------------
     def block(self, n: Node, params_node: Node | None = None) -> Block:
-        params = self.params(params_node if params_node is not None else n.child_by_field_name("parameters"))
+        pnode = params_node if params_node is not None else n.child_by_field_name("parameters")
+        params = self.params(pnode)
         self.locals.append(set(self.locals[-1]) | self._plain(params))
         try:
+            defaults = self.param_defaults(pnode)
             body = self.stmts(n.child_by_field_name("body"))
         finally:
             self.locals.pop()
-        return Block(params, body, _line(n), _end_line(n))
+        return Block(params, body, _line(n), _end_line(n), defaults)
 
     def interp_inner(self, n: Node) -> Expr:
         k = self.kids(n)
@@ -475,11 +489,12 @@ class _Lowerer:
         plist = self.params(params)
         self.locals.append(self._plain(plist))
         try:
+            defaults = self.param_defaults(params)
             body = self.stmts(n.child_by_field_name("body"))
         finally:
             self.locals.pop()
         return Expr("lambda", _line(n), value="def", name=self.text(nm) if nm else "",
-                    block=Block(plist, body, _line(n), _end_line(n)))
+                    block=Block(plist, body, _line(n), _end_line(n), defaults))
 
     def call(self, n: Node) -> Expr:
         ln = _line(n)
@@ -507,16 +522,18 @@ class _Lowerer:
     # -- methods and classes ---------------------------------------------
     def method(self, n: Node, owner: str, singleton: bool, vis: str) -> MethodIR:
         nm = n.child_by_field_name("name")
-        plist = self.params(n.child_by_field_name("parameters"))
+        pnode = n.child_by_field_name("parameters")
+        plist = self.params(pnode)
         self.locals.append(self._plain(plist))
         try:
+            defaults = self.param_defaults(pnode)
             body = self.stmts(n.child_by_field_name("body"))
         finally:
             self.locals.pop()
         partial = n.has_error or any(_line(n) <= d <= _end_line(n) for d in self.degraded)
         return MethodIR(owner=owner, name=self.text(nm) if nm else "", singleton=singleton or n.type == "singleton_method",
                         params=plist, body=body, file=self.rel, line=_line(n), end_line=_end_line(n),
-                        visibility=vis, partial=partial)
+                        visibility=vis, partial=partial, defaults=defaults)
 
     def walk_top(self, children: list[Node], prefix: str) -> None:
         for c in children:
