@@ -2983,3 +2983,53 @@ def test_a_positional_kotlin_exclude_in_an_alias_dependency_body_is_recorded(tmp
     assert [(e.group, e.artifact, e.certain) for e in app.global_exclusions] == [("g", None, False)]
     keyed = _edge_of(tmp_path / "keyed", 'dependencies { implementation("k:art:1") { exclude("g", "*") } }', "build.gradle.kts")
     assert keyed.edge_exclusions == {"k:art": [_x("g", None)]}
+
+
+# -- I1: a plain relative script inside allprojects/subprojects/project blocks, per target project -------------------------------------
+
+_EXC_SCRIPT = "configurations.all { exclude group: 'g', module: 'm' }"
+_DEP_SCRIPT = "dependencies { implementation 'g:plain:1' }"
+
+
+@pytest.mark.parametrize("apply_text", [
+    "apply from: 'gradle/x.gradle'", "apply from: file('gradle/x.gradle')", "apply(from: 'gradle/x.gradle')",
+    "apply { from 'gradle/x.gradle' }", "project.apply from: 'gradle/x.gradle'"])
+@pytest.mark.parametrize("wrapper", ["subprojects { %s }", "allprojects { %s }", "project(':app') { %s }"])
+def test_a_relative_script_is_read_from_the_target_and_from_the_declaring_script(tmp_path, wrapper, apply_text):
+    root = wrapper % apply_text
+    # only the module's own script has the exclude
+    mods = _gmods(tmp_path / "mod", _gtree("", root=root, extra={"gradle/x.gradle": _DEP_SCRIPT, "app/gradle/x.gradle": _EXC_SCRIPT,
+                                                              "lib/gradle/x.gradle": _DEP_SCRIPT}))
+    assert [(e.group, e.artifact, e.certain) for e in mods["app"].global_exclusions] == [("g", "m", False)]
+    assert "plain" in _arts(mods["app"].uncertain_dependencies)       # the declaring script too: both exist and differ
+    assert mods["app"].build_unreadable is None
+    # the reverse: only the declaring script has the exclude
+    rev = _gmods(tmp_path / "rev", _gtree("", root=root, extra={"gradle/x.gradle": _EXC_SCRIPT, "app/gradle/x.gradle": _DEP_SCRIPT,
+                                                              "lib/gradle/x.gradle": _DEP_SCRIPT}))
+    assert [(e.group, e.artifact, e.certain) for e in rev["app"].global_exclusions] == [("g", "m", False)]
+    assert "plain" in _arts(rev["app"].uncertain_dependencies) and rev["app"].build_unreadable is None
+
+
+def test_only_one_script_exists_it_is_read_and_neither_is_a_note_and_a_flag(tmp_path):
+    mods = _gmods(tmp_path / "decl", _gtree("", root="subprojects { apply from: 'gradle/x.gradle' }",
+                                            extra={"gradle/x.gradle": _EXC_SCRIPT}))
+    assert mods["app"].build_unreadable is None and mods["lib"].build_unreadable is None
+    assert [e.certain for e in mods["app"].global_exclusions] == [False]
+    own = _gmods(tmp_path / "own", _gtree("", root="subprojects { apply from: 'gradle/x.gradle' }",
+                                          extra={"app/gradle/x.gradle": _EXC_SCRIPT, "lib/gradle/x.gradle": _DEP_SCRIPT}))
+    assert [e.certain for e in own["app"].global_exclusions] == [False] and own["lib"].global_exclusions == []
+    none = _gmods(tmp_path / "none", _gtree("", root="subprojects { apply from: 'gradle/x.gradle' }",
+                                            extra={"app/gradle/x.gradle": _EXC_SCRIPT}))
+    assert none["app"].build_unreadable is None and none["lib"].build_unreadable and none[""].build_unreadable is None
+
+
+def test_a_relative_script_at_the_top_of_a_build_file_is_unchanged(tmp_path):
+    mods = _gmods(tmp_path, _gtree("apply from: 'gradle/x.gradle'", extra={"app/gradle/x.gradle": _EXC_SCRIPT,
+                                                                           "gradle/x.gradle": _DEP_SCRIPT}))
+    assert mods["app"].global_exclusions and "plain" not in _arts(mods["app"].uncertain_dependencies)
+
+
+def test_a_root_file_script_in_a_block_is_still_the_root_one(tmp_path):
+    mods = _gmods(tmp_path, _gtree("", root="subprojects { apply from: rootProject.file('gradle/x.gradle') }",
+                                   extra={"gradle/x.gradle": _DEP_SCRIPT, "app/gradle/x.gradle": _EXC_SCRIPT}))
+    assert mods["app"].global_exclusions == [] and "plain" in _arts(mods["app"].uncertain_dependencies)

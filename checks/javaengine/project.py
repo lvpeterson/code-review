@@ -996,6 +996,15 @@ def _discover_modules(root: Path, all_files: set[str]) -> tuple[list[Module], li
                 runs = [(run_dir, _rel_join(b, target), outer) for b in roots]
             elif ap.base == "project" and gradle.classify_heads(outer)[0] != "own":
                 runs = [(t, _rel_join(t, target), ()) for t, _ in place(run_dir, outer, rel)]
+            elif ap.base is None and gradle.classify_heads(outer)[0] != "own":
+                # a plain relative path in an allprojects, subprojects or project block: Gradle may read it from
+                # each target project, or from the declaring script's directory. Both are read when both exist.
+                runs = []
+                decl_path = _rel_join(run_dir, target)
+                for t, _ in place(run_dir, outer, rel):
+                    own_path = _rel_join(t, target)
+                    found = [x for x in dict.fromkeys((own_path, decl_path)) if x is not None and x in all_files]
+                    runs.extend((t, x, ()) for x in found) if found else runs.append((t, own_path or decl_path, ()))
             else:
                 runs = [(run_dir, _rel_join(run_dir, target), outer)]
             for rd, target_rel, o in runs:
