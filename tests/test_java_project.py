@@ -1019,6 +1019,7 @@ def test_break_it_pass_round4_shapes(tmp_path):
 # One case per row of the exclusion table at the top of gradle.py. "pos" shapes must vanish;
 # every near miss (a longer chain, or the same name in the wrong context) must keep the artifact.
 
+import re
 import pytest
 
 _S = _SEC
@@ -3839,11 +3840,12 @@ def test_identifier_words_decide_the_non_literal_packaged_filter(tmp_path, build
 
 # -- 2: withDependencies bodies -------------------------------------------------------------------------------------------------------
 
+# round 4: a body is harmless only when it fits the grammar; a trailing closure, println, logger, each and if are no longer harmless
 @pytest.mark.parametrize("body,flag", [
     ("add('x:y')", False), ("add 'x:y'", False), ("addLater(p)", False), ("addAll(list)", False),
-    ("add('x:y') { because 'r' }", False), ("add(project(':p'))", False), ("add(module('x:y'))", False),
-    ("add('x:y') { version { strictly '1' } }", False), ("println 'x'", False), ("logger.lifecycle('x')", False),
-    ("it.each { d -> add(d.name) }", False), ("if (it.size() > 1) add('x:y')", False),
+    ("add('x:y') { because 'r' }", True), ("add(project(':p'))", False), ("add(module('x:y'))", False),
+    ("add('x:y') { version { strictly '1' } }", True), ("println 'x'", True), ("logger.lifecycle('x')", True),
+    ("it.each { d -> add(d.name) }", True), ("if (it.size() > 1) add('x:y')", True),
     ("helper(it)", True), ("it -= x", True), ("dependencies.set(x)", True), ("x = 1", True), ("it.clear()", True),
     ("it.removeIf { true }", True), ("mystery()", True), ("it << x", True), ("add('x:y'); strip(it)", True),
 ])
@@ -3964,3 +3966,100 @@ def test_an_unknown_id_is_unreadable_in_the_owning_build_and_fine_in_an_independ
 def test_a_coordinate_string_among_other_exclude_arguments_widens_to_any(tmp_path):
     app = _edge_of(tmp_path, "dependencies { implementation('k:art:1') { exclude 'g:a', foo } }")
     assert app.edge_exclusions == {"k:art": [_x(None, None, False)]}
+
+
+# == Task 1b fix round 4 =================================================================================================================
+
+# -- A: withDependencies is harmless only when every statement fits a short grammar ------------------------------------------------------
+
+def _wd(tmp_path, body, kotlin=False, outside=False):
+    head = "foo { withDependencies { %s } }" if outside else "dependencies { components { withModule('g:a') { withDependencies { %s } } } }"
+    name = "build.gradle.kts" if kotlin else "build.gradle"
+    return bool(_edge_of(tmp_path, head % body, name).global_exclusions)
+
+
+_WD_HARMLESS = [
+    "", "add('x:y')", "add 'x:y'", "it.add('x:y')", "it.add 'x:y'", "this.add('x:y')", "dependencies.add('x:y')",
+    "addLater(p)", "it.addLater(provider(x))", "addAll(list)", "it.addAll(['a:b', 'c:d'])",
+    "add(project(':p'))", "add(module('x:y'))", "add(platform('x:y'))", "add(enforcedPlatform('x:y'))",
+    "add(create('x:y'))", "add(of('x:y'))", "add(a.b.c)", "add(\"${a.b}:y\")", "add 'x:y', 'z:w'", "add 'x:y'; add 'a:b'",
+    "add('x:y')\n add('a:b')", "deps -> deps.add('x:y')", "DependencySet deps -> deps.addAll(x)", "deps ->\n deps.add('x:y')",
+    "add(group: 'x', name: 'y')", "add project(':p')", "add('x:y' + v)", "add(\n'x:y'\n)", "addAll([\n'a:b',\n'c:d'\n])",
+]
+
+
+@pytest.mark.parametrize("body", _WD_HARMLESS)
+def test_a_with_dependencies_body_that_fits_the_grammar_adds_nothing(tmp_path, body):
+    assert _wd(tmp_path, body) is False, body
+    assert _wd(tmp_path / "o", body, outside=True) is False, body
+
+
+@pytest.mark.parametrize("body", [
+    "add('x:y', \"a\")", "it.add(\"x:y\")", "add(project(\":p\"))", "deps -> deps.add(\"x:y\")", "dependencies.addAll(xs)",
+    "add(platform(\"x:y\"))", "add(module(\"x:y\"))", "it.addLater(provider(x))",
+])
+def test_kotlin_bodies_that_fit_the_grammar_add_nothing(tmp_path, body):
+    assert _wd(tmp_path, body, kotlin=True) is False, body
+
+
+@pytest.mark.parametrize("body", [
+    "it.remove dep", "it.remove(dep)", "remove(dep)", "d.remove 'x:y'", "it.each { d -> d.remove 'x:y' }", "it.forEach(it::remove)",
+    "log.removeAll { true }", "it.removeAll { true }", "it.clear()", "it.removeIf { true }", "it.retainAll { false }",
+    "helper(it)", "it -= x", "it << x", "dependencies.set(x)", "x = 1", "set(x)", "mystery()", "add('x:y'); strip(it)",
+    "println 'x'", "logger.lifecycle('x')", "if (it.size() > 1) add('x:y')", "it.each { d -> add(d.name) }",
+    "add('x:y') { because 'r' }", "add('x:y') { version { strictly '1' } }", "add(it::foo)", "add(x = 1)", "add(a += 1)",
+    "add(foo())", "add(it.names())", "add(project(':p').remove())", "add(x) add(y)", "add('x:y') as Foo", "add(helper('x:y'))",
+    "add(x -> y)", "add({ -> 1 })", "add({ it })", "foo.add('x:y')", "it.add('x:y').remove('a:b')", "it.add('x:y') = 1",
+    "return it", "def d = it", "val d = it", "for (d in it) { }", "while (true) { }", "addAll(it.collect { it })",
+    "add(\"${helper()}\")", "add(\"${a.remove()}\")", "it.addAll(it.findAll { true })", "add 'a'\n remove 'a'", "deps ->\n deps.remove(x)",
+    "add\n", "it.add", "it.remove", "add (x) (y)", "add(a) { }", "add(a) ?: b", "add(a ? b : c)", "add(a!!)", "add(a, b::c)",
+    "add(new Foo())", "add(a as String)", "add(a) if (b)", "add(a.b = c)", "add(a == b)", "add(!a)", "add(a && b)",
+])
+def test_a_with_dependencies_body_that_does_not_fit_the_grammar_adds_the_wildcard(tmp_path, body):
+    assert _wd(tmp_path, body) is True, body
+    assert _wd(tmp_path / "o", body, outside=True) is True, body
+
+
+@pytest.mark.parametrize("kbody", [
+    "it.remove(dep)", "it.forEach(it::remove)", "deps.removeAll { true }", "it.clear()", "x += 1", "add(\"x:y\") { because(\"r\") }",
+    "add(foo())", "add(it::foo)", "println(\"x\")", "deps -> deps.remove(x)", "add(a!!)",
+])
+def test_kotlin_bodies_outside_the_grammar_add_the_wildcard(tmp_path, kbody):
+    assert _wd(tmp_path, kbody, kotlin=True) is True, kbody
+
+
+def test_a_with_dependencies_argument_that_is_not_a_closure_adds_the_wildcard(tmp_path):
+    for k, b in enumerate(["withDependencies(action)", "withDependencies(this::strip)", "withDependencies(x, { it.add('a:b') })",
+                           "withDependencies action", "withDependencies(Action { it.remove(x) })"]):
+        got = _gx(_edge_of(tmp_path / str(k), "dependencies { components { all { %s } } }" % b))
+        assert got == [(None, None, False)], b
+
+
+def test_with_dependencies_comments_do_not_matter(tmp_path):
+    assert _wd(tmp_path, "// it.remove(x)\n add('x:y') /* it.clear() */") is False
+    assert _wd(tmp_path / "b", "add('x:y')\n // it.clear()\n it.clear()") is True
+
+
+_WD_BASES = ["add('x:y')", "it.add 'x:y'", "addAll(list)", "add(project(':p'))", "this.addLater(p)", "dependencies.add(module('x:y'))",
+             "add 'x:y', 'z:w'", "deps -> deps.add('x:y')", "add('x:y'); add('a:b')", "add('x:y')\n addAll(l)", "add(platform('x:y'))",
+             "it.addAll(['a:b'])"]
+_WD_EXTRAS = ["it.remove(dep)", "it.remove dep", "d.remove 'x:y'", "it.forEach(it::remove)", "log.removeAll { true }", "it.clear()",
+              "it.removeIf { true }", "helper(it)", "it -= x", "x = 1", "println 'x'", "if (c) add('a:b')", "it.each { d -> add(d) }",
+              "set(x)", "dependencies.retainAll { false }"]
+
+
+def test_inserting_any_extra_statement_into_an_add_only_body_adds_the_wildcard(tmp_path):
+    checked = 0
+    for b, base in enumerate(_WD_BASES):
+        assert _wd(tmp_path / f"base{b}", base) is False, base
+        for e, extra in enumerate(_WD_EXTRAS):
+            variants = [extra + "\n" + base, base + "\n" + extra, base + "; " + extra]
+            parts = re.split(r"\n|; ", base)
+            if len(parts) > 1:
+                variants.append("\n".join([parts[0], extra, *parts[1:]]))
+            if base.startswith(("add(", "addAll(")):      # inside: an argument that is a call the grammar does not know
+                variants.append(base.replace("(", "(foo(), ", 1))
+            for v, body in enumerate(variants):
+                assert _wd(tmp_path / f"c{b}_{e}_{v}", body) is True, body
+                checked += 1
+    assert checked > 600

@@ -796,39 +796,93 @@ def _words(text: str) -> set[str]:
     return {w.lower() for w in re.split(r"[^A-Za-z]+", text) if w}
 
 
-# calls in a `withDependencies { }` body that only add dependencies or inspect them
-_ADDING_CALLS = frozenset({"add", "addLater", "addAll", "because", "create", "project", "module", "version", "println", "print",
-                           "strictly", "require", "prefer", "reject", "each", "forEach", "size", "isEmpty", "contains", "any",
-                           "find", "findAll"})
-_INSPECTING_OPS = frozenset({".", "?.", "*.", ",", ":", "->", "+", "==", "!=", "&&", "||", "!", "?", "::", "?:", "<", ">", "<=", ">="})
+# `withDependencies { }` bodies: a body adds nothing only when it is empty or when every statement has the form
+#   [receiver "."] verb args      receiver: it | this | dependencies | a declared parameter;  verb: add | addLater | addAll
+# with arguments made only of strings, numbers, names, property chains and a few known calls. Anything else removes
+# or may remove dependencies, so it counts as a removal.
+_WD_VERBS = frozenset({"add", "addLater", "addAll"})
+_WD_CALLS = frozenset({"create", "project", "module", "platform", "enforcedPlatform", "provider", "of"})
+_WD_ARG_OPS = frozenset({".", "?.", ",", ":", "+"})
+_WD_RECEIVERS = frozenset({"it", "this", "dependencies"})
+_WD_PARAM_OPS = frozenset({".", ",", ":", "<", ">", "?"})
+
+
+def _wd_args_ok(T: list, lo: int, hi: int) -> bool:
+    """True when T[lo:hi] holds only what a `withDependencies` argument may hold (see above)."""
+    depth = 0
+    prev = None
+    for k in range(lo, hi):
+        t = T[k]
+        if t.kind == "nl":
+            if depth == 0:
+                return False
+            prev = None
+            continue
+        if t.kind in ("block", "semi"):
+            return False
+        if t.kind == "op":
+            if t.text not in _WD_ARG_OPS:
+                return False
+        elif t.kind == "open":
+            if t.text not in "([":
+                return False
+            depth += 1
+        elif t.kind == "close":
+            depth -= 1
+            if depth < 0:
+                return False
+        else:
+            if prev is not None and prev.kind in ("id", "str", "num", "close"):
+                return False                    # two values side by side: a command call or a cast
+            if t.kind == "str":
+                if t.inner and not _wd_args_ok(t.inner, 0, len(t.inner)):
+                    return False
+            elif t.kind == "id":
+                nxt = T[k + 1] if k + 1 < hi else None
+                if nxt is not None and _is_open(nxt, "(") and t.name not in _WD_CALLS:
+                    return False
+        prev = t
+    return depth == 0
+
+
+def _wd_statement_ok(T: list, params: frozenset) -> bool:
+    n = len(T)
+    if n == 0:
+        return True
+    i = 0
+    if n >= 3 and T[0].kind == "id" and T[0].name in _WD_RECEIVERS | params and T[1].kind == "op" and T[1].text == ".":
+        i = 2
+    if i >= n or T[i].kind != "id" or T[i].name not in _WD_VERBS or i + 1 >= n:
+        return False
+    j = i + 1
+    if _is_open(T[j], "("):
+        m = _match(T, j)
+        return m is not None and m == n - 1 and _wd_args_ok(T, j, n)
+    if T[j].kind in ("str", "id", "num") or _is_open(T[j], "["):
+        return _wd_args_ok(T, j, n)
+    return False
 
 
 def _only_adds(stmts: list) -> bool:
-    """True when every call and operator in the statements (nested blocks and `${...}` code too) is known to only add
-    or inspect: anything else (a helper call, `-=`, `set(...)`, an assignment) is not."""
-    work = [st.toks for st in _walk_stmts(stmts)]
-    while work:
-        T = work.pop()
-        for i, t in enumerate(T):
-            if t.kind == "str":
-                if t.inner:
-                    work.append(t.inner)
-            elif t.kind == "op":
-                if t.text not in _INSPECTING_OPS:
+    """True when the body of a `withDependencies` is empty or every statement of it has the grammar form above."""
+    params: frozenset = frozenset()
+    for k, st in enumerate(stmts):
+        T = list(st.toks)
+        if st.blocks or any(t.kind == "block" for t in T):
+            return False
+        if k == 0:
+            arrow = next((x for x, t in enumerate(T) if t.kind == "op" and t.text == "->"), None)
+            if arrow is not None:
+                head = T[:arrow]
+                if not head or not all(t.kind == "id" or (t.kind == "op" and t.text in _WD_PARAM_OPS)
+                                       or (t.kind in ("open", "close") and t.text in "()") for t in head):
                     return False
-            elif t.kind == "id":
-                if t.name in _CONTROL or t.name in ("true", "false", "null", "it", "this", "return"):
-                    continue
-                nxt = T[i + 1] if i + 1 < len(T) else None
-                called = nxt is not None and (_is_open(nxt, "(") or nxt.kind == "block"
-                                              or (i == 0 and nxt.kind in ("str", "id", "num")))
-                if not called:
-                    continue
-                j = i
-                while j >= 2 and T[j - 1].kind == "op" and T[j - 1].text in (".", "?.") and T[j - 2].kind == "id":
-                    j -= 2
-                if t.name not in _ADDING_CALLS and T[j].name not in ("logger", "log"):
-                    return False
+                params = frozenset(t.name for t in head if t.kind == "id")
+                T = T[arrow + 1:]
+                while T and T[0].kind == "nl":
+                    T = T[1:]
+        if not _wd_statement_ok(T, params):
+            return False
     return True
 
 
@@ -2067,7 +2121,9 @@ class _Analyzer:
             blocks = [T[j]]
         elif j < len(T) and _is_open(T[j], "("):
             m = _match(T, j)
-            blocks = [x for x in (T[j + 1:m] if m is not None else T[j + 1:]) if x.kind == "block"]
+            inside = T[j + 1:m] if m is not None else T[j + 1:]
+            if len(inside) == 1 and inside[0].kind == "block":      # `withDependencies({ ... })`: nothing else is read
+                blocks = [inside[0]]
         if not blocks:
             return True
         return not all(_only_adds(st.blocks[b.index].stmts) for b in blocks)
