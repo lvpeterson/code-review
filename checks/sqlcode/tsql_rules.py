@@ -16,10 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from checks.sqlcode.common import in_string, unit_span
-from checks.sqlcode import tsql_access, tsql_errors
+from checks.sqlcode import tsql_access, tsql_errors, tsql_settings
 from checks.sqlcode.dialect import classify_project
 from checks.sqlcode.engine import (
-    POST_CHECKS, FileView, ProjectFacts, Rule, ScanOutcome, SqlHit, build_file_view, scan_files,
+    POST_CHECKS, FileView, ProjectFacts, Rule, ScanOutcome, SqlHit, build_file_view, scan_files, view_statement_spans,
 )
 from checks.sqlcode.files import read_sql_text
 from checks.sqlcode.tsql_dialect import _OBJECT_TYPES, TSQL
@@ -80,6 +80,17 @@ _T_CRED = (_BOUND + "(?:" + "|".join(_split_word(w) for w in ("PASSWORD", "OLD_P
 # sp_set_session_context in a string (the project facts)
 _T_SSC = _BOUND + _split_word("sp_set_session_context")
 _SP_NONJOB = r"\bsp_(?:executesql|prepare|prepexec|msforeachdb|msforeachtable)\b"
+# Task 8: the keywords of the settings, auditing and cryptography rules (the head of a statement, a procedure or a call)
+_T_SPCFG = _BOUND + _split_word("sp_configure")
+_T_TRACE = _BOUND + _split_word("sp_trace_setstatus")
+_T_ALTER = _BOUND + _split_word("ALTER")
+_T_DROP_ALTER = _BOUND + "(?:" + _split_word("DROP") + "|" + _split_word("ALTER") + ")"
+_T_CREATE = _BOUND + _split_word("CREATE")
+_T_HASH = _BOUND + _split_word("HASHBYTES")
+_T_PWDFN = _BOUND + "(?:" + _split_word("PWDENCRYPT") + "|" + _split_word("PWDCOMPARE") + ")"
+_T_PASSPHRASE = _BOUND + "(?:" + _split_word("ENCRYPTBYPASSPHRASE") + "|" + _split_word("DECRYPTBYPASSPHRASE") + ")"
+_T_PASSWORD = _BOUND + _split_word("PASSWORD")
+_T_ENCBY = _BOUND + "(?:" + _split_word("ENCRYPTION") + "|" + _split_word("DECRYPTION") + ")"
 _SITE = _EXEC_TRIGGER + "|" + _SP_TRIGGER
 _SITE_NONJOB = _EXEC_TRIGGER + "|" + _SP_NONJOB
 
@@ -315,6 +326,89 @@ RULES: list[Rule] = [
          match_statement=True,
          post_check="tsql_check_policy_off",
          block_note="CHECK_POLICY or CHECK_EXPIRATION is OFF in CREATE or ALTER LOGIN."),
+
+    # -- Server settings, auditing and cryptography (tsql_settings.py; the drivers are below): every pattern is
+    # one short keyword, and the condition is read from one masked statement, in code and in executed text -----
+    Rule("TSQL-CFG-001", "Security Misconfiguration", "HIGH",
+         "sp_configure turns on a dangerous server option, or turns off clr strict security",
+         "(?i)" + _T_SPCFG + "|" + _SITE,
+         "Leave xp_cmdshell, clr enabled, Ole Automation Procedures, Ad Hoc Distributed Queries, external "
+         + "scripts enabled, cross db ownership chaining and remote admin connections off, and clr strict "
+         + "security on; each one widens what a SQL injection or a stolen login can reach.",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_cfg_001",
+         block_note="sp_configure sets a dangerous option to 1 (or clr strict security to 0)."),
+
+    Rule("TSQL-CFG-002", "Security Misconfiguration", "HIGH",
+         "ALTER DATABASE sets TRUSTWORTHY ON or DB_CHAINING ON",
+         "(?i)" + _T_ALTER + "|" + _SITE,
+         "A trustworthy database lets its owner's code reach the whole server, and database chaining skips "
+         + "permission checks across databases; sign the modules that need server rights with a certificate "
+         + "instead, and leave both off.",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_cfg_002",
+         block_note="TRUSTWORTHY or DB_CHAINING is set ON in ALTER DATABASE."),
+
+    Rule("TSQL-CFG-003", "Security Misconfiguration", "HIGH",
+         "The sa login is enabled or its password is set",
+         "(?i)" + _T_ALTER + "|" + _SITE,
+         "Keep sa disabled and do not use it; use a named login with only the rights it needs.",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_cfg_003",
+         block_note="ALTER LOGIN sa enables the login or sets its password."),
+
+    Rule("TSQL-LOG-001", "Audit & Logging", "HIGH",
+         "A server audit or an audit specification is dropped or turned off",
+         "(?i)" + _T_DROP_ALTER + "|" + _SITE,
+         "Do not drop an audit or turn it off from application or deployment code; changes to auditing should "
+         + "be made by a separate, reviewed process, and the audit itself should record them.",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_log_001",
+         block_note="A server audit or audit specification is dropped, or altered with STATE = OFF."),
+
+    Rule("TSQL-LOG-002", "Audit & Logging", "HIGH",
+         "A trace is stopped or deleted, or the default trace or C2 audit mode is turned off",
+         "(?i)" + _T_TRACE + "|" + _T_SPCFG + "|" + _SITE,
+         "Do not stop a trace or turn off the default trace or C2 audit mode from application code; the trace "
+         + "is how changes to the server are recorded.",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_log_002",
+         block_note="sp_trace_setstatus sets status 0 or 2, or sp_configure turns the default trace or C2 audit mode off."),
+
+    Rule("TSQL-CRYPTO-001", "Cryptography", "HIGH",
+         "HASHBYTES with a broken hash (MD2, MD4, MD5, SHA, SHA1)",
+         "(?i)" + _T_HASH + "|" + _SITE,
+         "MD2, MD4, MD5, SHA and SHA1 are broken for security use; use SHA2_256 or SHA2_512 (and a slow, "
+         + "salted hash for passwords).",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_crypto_001",
+         block_note="HASHBYTES is called with MD2, MD4, MD5, SHA or SHA1."),
+
+    Rule("TSQL-CRYPTO-002", "Cryptography", "HIGH",
+         "CREATE SYMMETRIC KEY with a weak algorithm (DES, DESX, TRIPLE_DES, RC2, RC4)",
+         "(?i)" + _T_CREATE + "|" + _SITE,
+         "DES, DESX, Triple DES, RC2 and RC4 are weak or deprecated; create the key with ALGORITHM = AES_256.",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_crypto_002",
+         block_note="CREATE SYMMETRIC KEY uses a weak algorithm."),
+
+    Rule("TSQL-CRYPTO-003", "Cryptography", "MEDIUM",
+         "Passphrase or key password written in the code",
+         "(?i)" + _T_PASSPHRASE + "|" + _T_ENCBY + "|" + _T_PASSWORD + "|" + _SITE,
+         "Do not write the passphrase or the password of a key or certificate in the code: read it from a "
+         + "secrets store at run time, or protect the key with a certificate or the master key.",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_crypto_003",
+         block_note="A literal is the passphrase of ENCRYPTBYPASSPHRASE or DECRYPTBYPASSPHRASE, or the password of a key or certificate."),
+
+    Rule("TSQL-CRYPTO-004", "Cryptography", "MEDIUM",
+         "PWDENCRYPT or PWDCOMPARE (undocumented, weak password hash)",
+         "(?i)" + _T_PWDFN + "|" + _SITE,
+         "PWDENCRYPT and PWDCOMPARE are undocumented, use an old hash and can change between versions; hash "
+         + "passwords in the application with a slow, salted algorithm.",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_crypto_004",
+         block_note="PWDENCRYPT or PWDCOMPARE is called."),
 ]
 
 
@@ -1397,6 +1491,253 @@ def _post_cred_secret(match: re.Match, line_idx: int, view: FileView, facts: Pro
     return _judge_cred(view, run, hit, ctx)
 
 
+# -- Server settings, auditing and cryptography ------------------------------------------------------------
+# Each rule has the families of its keywords (the head of the statement, the procedure or the function) and one
+# judge per family (tsql_settings.py), which reads the masked statement that holds the keyword: the statement of
+# the file (code) or the statement of the run text (executed text), so the two cannot disagree. Where the
+# keyword sits (code, a nested literal, a comment, beside an unknown operand, after a cut) decides the
+# confidence, as for the earlier executed-text rules; the judge decides whether the condition holds.
+_SPCFG = _Family("spcfg", "sp_configure", _T_SPCFG, words=(("SP_CONFIGURE",),))
+_TRACE = _Family("trace", "sp_trace_setstatus", _T_TRACE, words=(("SP_TRACE_SETSTATUS",),))
+_ALTER_DB = _Family("alter_db", "ALTER~DATABASE", _T_ALTER, "ALTER", words=(("ALTER", "DATABASE"),))
+_ALTER_LOGIN = _Family("alter_login", "ALTER~LOGIN", _T_ALTER, "ALTER", words=(("ALTER", "LOGIN"),))
+_AUDIT = _Family("audit", "(?:DROP|ALTER)~(?:SERVER~AUDIT(?:~SPECIFICATION)?|DATABASE~AUDIT~SPECIFICATION)",
+                 _T_DROP_ALTER, "(?:DROP|ALTER)(?:~(?:SERVER(?:~AUDIT)?|DATABASE(?:~AUDIT)?))?",
+                 words=tuple((v, *w) for v in ("DROP", "ALTER")
+                             for w in (("SERVER", "AUDIT"), ("SERVER", "AUDIT", "SPECIFICATION"),
+                                       ("DATABASE", "AUDIT", "SPECIFICATION"))))
+_SYMKEY = _Family("symkey", "CREATE~SYMMETRIC~KEY", _T_CREATE, "CREATE(?:~SYMMETRIC)?",
+                  words=(("CREATE", "SYMMETRIC", "KEY"),))
+_HASHBYTES = _Family("hashbytes", "HASHBYTES", _T_HASH, words=(("HASHBYTES",),))
+_PWDFN = _Family("pwdfn", "PWDENCRYPT|PWDCOMPARE", _T_PWDFN, words=(("PWDENCRYPT",), ("PWDCOMPARE",)))
+_PASSPHRASE = _Family("passphrase", "ENCRYPTBYPASSPHRASE|DECRYPTBYPASSPHRASE", _T_PASSPHRASE,
+                      words=(("ENCRYPTBYPASSPHRASE",), ("DECRYPTBYPASSPHRASE",)))
+_ENCBY = _Family("encby", "(?:EN|DE)CRYPTION~BY~PASSWORD", _T_ENCBY, "(?:EN|DE)CRYPTION(?:~BY)?",
+                 words=(("ENCRYPTION", "BY", "PASSWORD"), ("DECRYPTION", "BY", "PASSWORD")))
+_PASSWORD = _Family("password", "PASSWORD", _T_PASSWORD, words=(("PASSWORD",),))
+
+_SPECS = {
+    "cfg_001": ((_SPCFG, lambda t, off, end: tsql_settings.configure(t, end, tsql_settings.CFG1_BAD)),),
+    "cfg_002": ((_ALTER_DB, lambda t, off, end: tsql_settings.alter_database(t, end)),),
+    "cfg_003": ((_ALTER_LOGIN, lambda t, off, end: tsql_settings.alter_login(t, end)),),
+    "log_001": ((_AUDIT, tsql_settings.audit),),
+    "log_002": ((_TRACE, lambda t, off, end: tsql_settings.trace_status(t, end)),
+                (_SPCFG, lambda t, off, end: tsql_settings.configure(t, end, tsql_settings.LOG2_BAD))),
+    "crypto_001": ((_HASHBYTES, tsql_settings.hashbytes),),
+    "crypto_002": ((_SYMKEY, lambda t, off, end: tsql_settings.create_symmetric_key(t, end)),),
+    "crypto_003": ((_PASSPHRASE, tsql_settings.passphrase), (_ENCBY, lambda t, off, end: tsql_settings.encryption_by(
+        t, end - 8, end)), (_PASSWORD, tsql_settings.with_password)),
+    "crypto_004": ((_PWDFN, tsql_settings.pwd_call),),
+}
+
+
+def _ends_in_semicolon(cm: str, hi: int) -> bool:
+    i = hi - 1
+    while i >= 0 and cm[i] in " \t\r\n":
+        i -= 1
+    return i >= 0 and cm[i] == ";"
+
+
+def _run_text(run: Run, off: int) -> tsql_settings.Text:
+    """The statement of the run text that holds `off`, as a Text for the judges."""
+    lo, hi = run.statement(off)
+    last = run.memo.get("set_last")
+    if last is None:
+        last = run.memo["set_last"] = len(run.cm.rstrip())
+    cuts = run.memo.get("set_cuts")
+    if cuts is None:
+        cuts = run.memo["set_cuts"] = frozenset(run.cuts)
+    open_end = run.open_end and hi >= last and not _ends_in_semicolon(run.cm, hi)
+    return tsql_settings.Text(run.cm, run.fm, lo, hi, open_end, cuts, run.comment_nul, run.memo)
+
+
+def _code_text(view: FileView, pos: int) -> tsql_settings.Text:
+    """The statement of the file that holds `pos` (the engine's statement spans, found with bisect)."""
+    spans = view_statement_spans(view)
+    starts = view.cache.get("tsql_set_starts")
+    if starts is None:
+        starts = view.cache["tsql_set_starts"] = [a for a, _b in spans]
+    i = bisect.bisect_right(starts, pos) - 1
+    lo, hi = spans[i] if i >= 0 and pos < spans[i][1] else (pos, pos)
+    return tsql_settings.Text(view.joined_cm, view.joined_fm, lo, hi, cache=view.cache)
+
+
+def _confirmed_later_in_code(t: tsql_settings.Text, end: int, specs) -> bool:
+    """A keyword of the rule after `end` in the same statement of the file whose judge says HIT. The engine keeps
+    the first candidate that passes, so a REVIEW hit must not hide a CONFIRM one that follows it (one look
+    ahead for each statement that has a REVIEW hit: the engine stops there). The keywords are looked for in the
+    fully masked text, so a word in a literal or a comment is not one."""
+    for fam, judge in specs:
+        for m in fam.pair.finditer(t.fm, end, t.hi):
+            if judge(t, m.start(), m.end()) == tsql_settings.HIT:
+                return True
+    return False
+
+
+def _settings_code(view: FileView, pos: int, specs) -> bool:
+    """The keyword at `pos` in code: the first family whose keyword is there decides."""
+    for fam, judge in specs:
+        m = fam.pair.match(view.joined_cm, pos)
+        if m is None:
+            continue
+        t = _code_text(view, pos)
+        verdict = judge(t, pos, m.end())
+        if verdict is None:
+            return False
+        if verdict[0] and not _confirmed_later_in_code(t, m.end(), specs):
+            view.review_note = verdict[1]
+        return True
+    return False
+
+
+def _ok_hits(run: Run, fam: _Family):
+    """(sorted offsets, hits) of the keywords of `fam` in code of the run text with nothing unknown beside them."""
+    got = run.memo.get(("set_ok", fam.key))
+    if got is None:
+        hs = sorted((h.off, h) for h in _hits(run, fam).values() if h.state == "ok")
+        got = run.memo[("set_ok", fam.key)] = ([o for o, _h in hs], [h for _o, h in hs])
+    return got
+
+
+def _confirmed_later_in_run(run: Run, t: tsql_settings.Text, hit: _Hit, specs):
+    """The keyword of the rule after `hit` in the same statement of the run text whose judge says HIT, or None
+    (see _confirmed_later_in_code)."""
+    for fam, judge in specs:
+        offs, hs = _ok_hits(run, fam)
+        i = bisect.bisect_right(offs, hit.off)
+        while i < len(offs) and offs[i] < t.hi:
+            if judge(t, hs[i].off, hs[i].end) == tsql_settings.HIT:
+                return hs[i]
+            i += 1
+    return None
+
+
+def _settings_run(view: FileView, run: Run, hit: _Hit, ctx: str, judge, specs=()) -> bool:
+    """The keyword `hit` of the run text. In a nested literal, a comment or as the first part of a pair it is kept
+    as REVIEW without reading further; otherwise the judge reads its statement. No finding from a run text that
+    starts after a cut (what comes before it was not read). A REVIEW hit gives way to a CONFIRM one that follows
+    it in the same statement."""
+    if hit.state in ("partial", "nested", "comment"):
+        return _where_note(view, run, hit)
+    t = _run_text(run, hit.off)
+    verdict = judge(t, hit.off, hit.end)
+    if verdict is not None and verdict[0]:
+        later = _confirmed_later_in_run(run, t, hit, specs)
+        if later is not None:
+            hit, verdict = later, tsql_settings.HIT
+    if verdict is None:
+        return _after_cut(view, run)
+    _where_note(view, run, hit)
+    if verdict[0]:
+        _note(view, verdict[1])
+    if ctx == "maybe":
+        _note(view, MAYBE_NOTE)
+    return True
+
+
+def _lead(fam: _Family) -> re.Pattern:
+    """A pattern for the first word of each keyword of `fam`. Every hit of the family in a run text that has no cut
+    holds one of them (a pair, the first part of a pair, a keyword split over literals: the run text joins the
+    literals), so a text without one has no hit and the family is not searched in it."""
+    return re.compile("|".join(sorted({re.escape(w[0]) for w in fam.words})), re.I)
+
+
+_SETTINGS_FAMILIES = (_SPCFG, _TRACE, _ALTER_DB, _ALTER_LOGIN, _AUDIT, _SYMKEY, _HASHBYTES, _PWDFN, _PASSPHRASE,
+                      _ENCBY, _PASSWORD)
+_LEADS = {fam.key: _lead(fam) for fam in _SETTINGS_FAMILIES}
+
+
+def _site_table(match: re.Match, line_idx: int, view: FileView) -> dict:
+    """What this EXEC( or runner runs, for the nine rules together: {family key: [(run, hit, positional job step)]}, the
+    hits of each family that the rule's own trigger cannot see in the source (see _site_hits), made once for each
+    place. A family that cannot be in the run text (no cut, and none of its first words) is not searched."""
+    pos = _pos(match, line_idx, view)
+    cache = view.cache.setdefault("tsql_set_sites", {})
+    got = cache.get(pos)
+    if got is None:
+        got = cache[pos] = {}
+        cm = view.joined_cm
+        for start, end, positional in _executed_ranges(match, line_idx, view) or ():
+            chain = parse_chain(view, start, end)
+            if not chain.segs:
+                continue
+            run = chain.run(False)
+            for fam in _SETTINGS_FAMILIES:
+                if not run.cuts and _LEADS[fam.key].search(run.text) is None:
+                    continue
+                key = ("unseen", fam.key)
+                unseen = run.memo.get(key)
+                if unseen is None:
+                    unseen = run.memo[key] = [h for p, h in _hits(run, fam).items() if fam.visible.match(cm, p) is None]
+                if unseen:
+                    got.setdefault(fam.key, []).extend((run, h, positional) for h in unseen)
+    return got
+
+
+def _settings_post(match: re.Match, line_idx: int, view: FileView, specs) -> bool:
+    if _is_site(match):
+        table = _site_table(match, line_idx, view)
+        for fam, judge in specs:
+            for run, hit, positional in table.get(fam.key, ()):
+                view.review_note = None
+                if _settings_run(view, run, hit, "executed", judge, specs):
+                    return _keep(view, positional)
+        return False
+    pos = _pos(match, line_idx, view)
+    ctx = _context(match, line_idx, view)
+    if ctx == "inert":
+        return False
+    if ctx == "code":
+        return _settings_code(view, pos, specs)
+    for fam, judge in specs:
+        run, hit = _find_hit(match, line_idx, view, fam)
+        if run is None:
+            view.review_note = UNRESOLVED_NOTE
+            return True
+        if hit is None:
+            continue
+        if ctx == "executed":
+            _job_step_note(index(view), pos, view)
+        return _settings_run(view, run, hit, ctx, judge, specs)
+    return False
+
+
+def _post_cfg_001(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["cfg_001"])
+
+
+def _post_cfg_002(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["cfg_002"])
+
+
+def _post_cfg_003(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["cfg_003"])
+
+
+def _post_log_001(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["log_001"])
+
+
+def _post_log_002(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["log_002"])
+
+
+def _post_crypto_001(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["crypto_001"])
+
+
+def _post_crypto_002(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["crypto_002"])
+
+
+def _post_crypto_003(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["crypto_003"])
+
+
+def _post_crypto_004(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["crypto_004"])
+
+
 POST_CHECKS.update({
     "tsql_exec_as_header":       tsql_access.post_exec_as_header,
     "tsql_exec_as_statement":    tsql_access.post_exec_as_statement,
@@ -1423,6 +1764,15 @@ POST_CHECKS.update({
     "tsql_error_text":           tsql_errors.post_error_text,
     "tsql_begin_tran":           tsql_errors.post_begin_tran,
     "tsql_secret_output":        tsql_errors.post_secret_output,
+    "tsql_cfg_001":              _post_cfg_001,
+    "tsql_cfg_002":              _post_cfg_002,
+    "tsql_cfg_003":              _post_cfg_003,
+    "tsql_log_001":              _post_log_001,
+    "tsql_log_002":              _post_log_002,
+    "tsql_crypto_001":           _post_crypto_001,
+    "tsql_crypto_002":           _post_crypto_002,
+    "tsql_crypto_003":           _post_crypto_003,
+    "tsql_crypto_004":           _post_crypto_004,
 })
 
 

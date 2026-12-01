@@ -34,15 +34,53 @@ def test_long_line_is_fast(rid):
     assert time.process_time() - t0 < 1
 
 
-def test_all_rules_together_grow_linearly():
-    block = "".join(t for r, t, f in CASES if f)
+# Task 8: with 32 rules the one test over every positive case took 19 s of its 20 s ceiling (12.5 s with 23 rules; the
+# engine searches the text once for each rule and statement), so it is split by rule group: each group is scanned
+# with its own rules over its own cases, with the sizes, the ceiling and the slack the one test had (x100 and x400,
+# ceiling 20, slack 0.25), and one shorter test runs every rule together.
+GROUPS = {
+    "injection, commands and integrity": ("INJ", "CMD", "PRIV", "INT"),
+    "errors and logging": ("EXC", "LOG"),
+    "access and credentials": ("AUTHZ", "CRED"),
+    "settings, audit and cryptography": ("CFG", "CRYPTO"),
+}
+GROUP_OF_ID = {"TSQL-LOG-001": "settings, audit and cryptography", "TSQL-LOG-002": "settings, audit and cryptography",
+               "TSQL-LOG-003": "errors and logging"}
 
+
+def group_of(rid):
+    if rid in GROUP_OF_ID:
+        return GROUP_OF_ID[rid]
+    (name,) = [g for g, fams in GROUPS.items() if rid.split("-")[1] in fams]
+    return name
+
+
+def _scan_with(rules):
     def run(text):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "x.sql"
             p.write_text(text, encoding="utf-8")
-            return engine.scan_files([p], tsql_rules.RULES, TSQL, tsql_rules.build_facts)
-    assert_growth(lambda n: block * n, run, small=100, big=400, slack=0.25, ceiling=20)
+            return engine.scan_files([p], rules, TSQL, tsql_rules.build_facts)
+    return run
+
+
+def test_every_rule_and_every_case_is_in_exactly_one_group():
+    assert {group_of(r.id) for r in tsql_rules.RULES} == set(GROUPS)
+    assert sorted(r.id for g in GROUPS for r in tsql_rules.RULES if group_of(r.id) == g) == sorted(r.id for r in tsql_rules.RULES)
+    assert all(rid in SPEC for rid, _t, _f in CASES)
+
+
+@pytest.mark.parametrize("group", sorted(GROUPS))
+def test_each_rule_group_grows_linearly(group):
+    block = "".join(t for r, t, f in CASES if f and group_of(r) == group)
+    rules = [r for r in tsql_rules.RULES if group_of(r.id) == group]
+    assert block and rules
+    assert_growth(lambda n: block * n, _scan_with(rules), small=100, big=400, slack=0.25, ceiling=20)
+
+
+def test_all_rules_together_grow_linearly():
+    block = "".join(t for r, t, f in CASES if f)
+    assert_growth(lambda n: block * n, _scan_with(tsql_rules.RULES), small=25, big=100, slack=0.25, ceiling=20)
 
 
 # -- Growth of the new lookups -----------------------------------------------------

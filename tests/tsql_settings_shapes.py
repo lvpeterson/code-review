@@ -1,0 +1,119 @@
+"""Task 8: the shapes and the keywords of the growth tests for the settings, auditing and cryptography rules (TSQL-CFG-001..003, TSQL-LOG-001..002,
+TSQL-CRYPTO-001..004), in code and in executed text, and timing of hostile input for each new regex.
+
+A scan of 4x the input must not take much more than 8x the time (assert_growth, which counts the smaller run as at
+least 0.032 s and adds `slack`). Every shape names the table or the lookup it guards: a version that reads the
+statement, the argument list or the run text once for each hit (the slow versions are timed in the task report)
+fails it. Lines stay under 20,000 characters (a longer line is not scanned), so a long statement is written over
+many lines. The sizes are chosen so that the bigger run takes about 0.2 s or more."""
+from __future__ import annotations
+
+import time
+
+from tsql_cases import proc, scan_only
+
+
+def lines(n, make):
+    return "".join(make(i) for i in range(n))
+
+
+def csv(n, make, per_line=8):
+    """n items joined by commas, `per_line` to a line"""
+    items = [make(i) for i in range(n)]
+    return ",\n  ".join(", ".join(items[k:k + per_line]) for k in range(0, n, per_line))
+
+
+def ex(sql: str) -> str:
+    """One EXEC('...') with every quote of `sql` doubled."""
+    return "EXEC(N'" + sql.replace("'", "''") + "');\n"
+
+
+# shape name -> (rule, text of size n, small n): one table lookup or one pass for each statement or run text
+SHAPES = {
+    # -- CFG-001 (and the sp_configure half of LOG-002) ------------------------------------------------------------
+    "cfg1 many calls": ("TSQL-CFG-001", lambda n: lines(n, lambda i: "EXEC sp_configure 'xp_cmdshell', 1;\n"), 3000),
+    "cfg1 many safe calls then one": ("TSQL-CFG-001", lambda n: lines(n, lambda i: "EXEC sp_configure 'xp_cmdshell', 0;\n") + "EXEC sp_configure 'clr enabled', 1;\n", 3000),
+    "cfg1 many executed": ("TSQL-CFG-001", lambda n: lines(n, lambda i: ex("sp_configure 'clr enabled', 1")), 2000),
+    "cfg1 one statement many calls": ("TSQL-CFG-001", lambda n: "sp_configure 'max server memory (MB)', 1\n" * n + "EXEC sp_configure 'xp_cmdshell', 1;\n", 3000),
+    "cfg1 one run text many calls": ("TSQL-CFG-001", lambda n: "EXEC(N'" + "EXEC sp_configure ''xp_cmdshell'', 0;\n" * n + "EXEC sp_configure ''clr enabled'', 1;');\n", 2500),
+    "cfg1 blanks after the call": ("TSQL-CFG-001", lambda n: lines(n, lambda i: "EXEC sp_configure 'xp_cmdshell', 1" + " " * 600 + "\n"), 400),
+    "cfg1 long argument lists": ("TSQL-CFG-001", lambda n: lines(n, lambda i: "EXEC sp_configure 'xp_cmdshell', 1" + ", 1" * 200 + ";\n"), 400),
+    "cfg1 unknown operands": ("TSQL-CFG-001", lambda n: proc(lines(n, lambda i: "  EXEC('sp_configure ''xp_cmdshell'', ' + @p);\n")), 1500),
+    # -- CFG-002 ------------------------------------------------------------------------------------------------------
+    "cfg2 many databases": ("TSQL-CFG-002", lambda n: lines(n, lambda i: f"ALTER DATABASE d{i} SET TRUSTWORTHY OFF;\n"), 3000),
+    "cfg2 one long option list": ("TSQL-CFG-002", lambda n: "ALTER DATABASE d SET\n  " + csv(n, lambda i: "AUTO_CLOSE OFF") + ",\n  TRUSTWORTHY ON;\nGO\n", 6000),
+    "cfg2 many safe lists then one": ("TSQL-CFG-002", lambda n: lines(n, lambda i: "ALTER DATABASE d SET RECOVERY SIMPLE, TRUSTWORTHY OFF;\n") + "ALTER DATABASE e SET DB_CHAINING ON;\n", 2500),
+    "cfg2 many executed": ("TSQL-CFG-002", lambda n: lines(n, lambda i: ex("ALTER DATABASE d SET TRUSTWORTHY ON")), 2000),
+    "cfg2 one run text with many heads": ("TSQL-CFG-002", lambda n: "EXEC(N'" + "ALTER DATABASE d SET TRUSTWORTHY OFF;\n" * n + "ALTER DATABASE e SET TRUSTWORTHY ON;');\n", 2500),
+    "cfg2 head in many literals": ("TSQL-CFG-002", lambda n: "PRINT N'" + "ALTER DATABASE d SET TRUSTWORTHY ON ' + \n" * n + "N'x';\n", 3000),
+    # -- CFG-003 ------------------------------------------------------------------------------------------------------
+    "cfg3 many logins": ("TSQL-CFG-003", lambda n: lines(n, lambda i: f"ALTER LOGIN l{i} ENABLE;\n"), 3000),
+    "cfg3 one long with list": ("TSQL-CFG-003", lambda n: "ALTER LOGIN sa WITH\n  " + csv(n, lambda i: "CHECK_POLICY = ON") + ",\n  PASSWORD = 'x1';\nGO\n", 6000),
+    "cfg3 many executed": ("TSQL-CFG-003", lambda n: lines(n, lambda i: ex("ALTER LOGIN sa ENABLE")), 2000),
+    "cfg3 many disables": ("TSQL-CFG-003", lambda n: lines(n, lambda i: "ALTER LOGIN sa DISABLE;\n") + "ALTER LOGIN sa ENABLE;\n", 3000),
+    # -- LOG-001 ------------------------------------------------------------------------------------------------------
+    "log1 many drops": ("TSQL-LOG-001", lambda n: lines(n, lambda i: f"DROP SERVER AUDIT a{i};\n"), 3000),
+    "log1 many safe alters then one": ("TSQL-LOG-001", lambda n: lines(n, lambda i: "ALTER SERVER AUDIT a WITH (STATE = ON);\n") + "ALTER SERVER AUDIT a WITH (STATE = OFF);\n", 3000),
+    "log1 one long with list": ("TSQL-LOG-001", lambda n: "ALTER SERVER AUDIT a WITH (\n  " + csv(n, lambda i: "QUEUE_DELAY = 1000") + ",\n  STATE = OFF);\nGO\n", 6000),
+    "log1 many executed": ("TSQL-LOG-001", lambda n: lines(n, lambda i: ex("DROP DATABASE AUDIT SPECIFICATION s")), 2000),
+    "log1 other drops": ("TSQL-LOG-001", lambda n: lines(n, lambda i: f"DROP TABLE t{i}; DROP SERVER ROLE r{i};\n") + "DROP SERVER AUDIT a;\n", 2500),
+    # -- LOG-002 ------------------------------------------------------------------------------------------------------
+    "log2 many traces": ("TSQL-LOG-002", lambda n: lines(n, lambda i: f"EXEC sp_trace_setstatus {i}, 0;\n"), 3000),
+    "log2 many safe then one": ("TSQL-LOG-002", lambda n: lines(n, lambda i: f"EXEC sp_trace_setstatus {i}, 1;\n") + "EXEC sp_trace_setstatus 1, 2;\n", 3000),
+    "log2 many config": ("TSQL-LOG-002", lambda n: lines(n, lambda i: "EXEC sp_configure 'default trace enabled', 0;\n"), 3000),
+    "log2 many executed": ("TSQL-LOG-002", lambda n: lines(n, lambda i: ex("sp_trace_setstatus 1, 0")), 2000),
+    "log2 blanks after the call": ("TSQL-LOG-002", lambda n: lines(n, lambda i: "EXEC sp_trace_setstatus 1, 0" + " " * 600 + "\n"), 400),
+    # -- CRYPTO-001 ---------------------------------------------------------------------------------------------------
+    "crypto1 many calls": ("TSQL-CRYPTO-001", lambda n: lines(n, lambda i: "SELECT HASHBYTES('MD5', c) FROM t;\n"), 3000),
+    "crypto1 many safe then one": ("TSQL-CRYPTO-001", lambda n: lines(n, lambda i: "SELECT HASHBYTES('SHA2_256', c) FROM t;\n") + "SELECT HASHBYTES('MD5', c);\n", 3000),
+    "crypto1 many calls in one statement": ("TSQL-CRYPTO-001", lambda n: "SELECT\n" + "".join(f"  HASHBYTES('SHA2_256', c{i}),\n" for i in range(n)) + "  HASHBYTES('MD5', c)\nFROM t;\nGO\n", 3000),
+    "crypto1 deeply nested calls": ("TSQL-CRYPTO-001", lambda n: "SELECT " + "HASHBYTES('SHA2_256',\n" * n + "c" + ")\n" * n + ";\nGO\n", 3000),
+    "crypto1 long first arguments": ("TSQL-CRYPTO-001", lambda n: lines(n, lambda i: "SELECT HASHBYTES(" + "(" * 300 + "'SHA2_256'" + ")" * 300 + ", c);\n"), 150),
+    "crypto1 many executed": ("TSQL-CRYPTO-001", lambda n: lines(n, lambda i: ex("SELECT HASHBYTES('MD5', c)")), 2000),
+    # -- CRYPTO-002 ---------------------------------------------------------------------------------------------------
+    "crypto2 many keys": ("TSQL-CRYPTO-002", lambda n: lines(n, lambda i: f"CREATE SYMMETRIC KEY k{i} WITH ALGORITHM = DES ENCRYPTION BY CERTIFICATE c;\n"), 3000),
+    "crypto2 many safe then one": ("TSQL-CRYPTO-002", lambda n: lines(n, lambda i: "CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c;\n") + "CREATE SYMMETRIC KEY j WITH ALGORITHM = RC4 ENCRYPTION BY CERTIFICATE c;\n", 3000),
+    "crypto2 one long option list": ("TSQL-CRYPTO-002", lambda n: "CREATE SYMMETRIC KEY k WITH\n  " + csv(n, lambda i: f"IDENTITY_VALUE = 'i{i}'") + ",\n  ALGORITHM = DES;\nGO\n", 6000),
+    "crypto2 many other creates": ("TSQL-CRYPTO-002", lambda n: lines(n, lambda i: f"CREATE TABLE t{i} (a INT);\n") + "CREATE SYMMETRIC KEY k WITH ALGORITHM = DES;\n", 3000),
+    "crypto2 many executed": ("TSQL-CRYPTO-002", lambda n: lines(n, lambda i: ex("CREATE SYMMETRIC KEY k WITH ALGORITHM = DES ENCRYPTION BY CERTIFICATE c")), 1500),
+    # -- CRYPTO-003 ---------------------------------------------------------------------------------------------------
+    "crypto3 many calls": ("TSQL-CRYPTO-003", lambda n: lines(n, lambda i: "SELECT ENCRYPTBYPASSPHRASE(N'k1', c) FROM t;\n"), 3000),
+    "crypto3 many safe calls then one": ("TSQL-CRYPTO-003", lambda n: lines(n, lambda i: "SELECT ENCRYPTBYPASSPHRASE(@k, N'x') FROM t;\n") + "SELECT ENCRYPTBYPASSPHRASE(N'k1', c);\n", 3000),
+    "crypto3 many calls in one statement": ("TSQL-CRYPTO-003", lambda n: "SELECT\n" + "".join(f"  ENCRYPTBYPASSPHRASE(@k, c{i}),\n" for i in range(n)) + "  ENCRYPTBYPASSPHRASE(N'k1', c)\nFROM t;\nGO\n", 3000),
+    "crypto3 long first arguments": ("TSQL-CRYPTO-003", lambda n: lines(n, lambda i: "SELECT ENCRYPTBYPASSPHRASE(" + " + ".join(["@k"] * 60) + ", c);\n"), 300),
+    "crypto3 many passwords": ("TSQL-CRYPTO-003", lambda n: lines(n, lambda i: "OPEN SYMMETRIC KEY k DECRYPTION BY PASSWORD = 'x1';\n"), 3000),
+    "crypto3 many placeholders then one": ("TSQL-CRYPTO-003", lambda n: "ALTER CERTIFICATE c WITH PRIVATE KEY (\n" + "  DECRYPTION BY PASSWORD = '$(P)',\n" * n + "  ENCRYPTION BY PASSWORD = 'x1');\nGO\n", 6000),
+    "crypto3 many master keys": ("TSQL-CRYPTO-003", lambda n: lines(n, lambda i: "CREATE MASTER KEY ENCRYPTION BY PASSWORD = 'x1';\n") + "OPEN SYMMETRIC KEY k DECRYPTION BY PASSWORD = 'x1';\n", 3000),
+    "crypto3 many executed": ("TSQL-CRYPTO-003", lambda n: lines(n, lambda i: ex("OPEN SYMMETRIC KEY k DECRYPTION BY PASSWORD = 'x1'")), 1500),
+    "crypto3 many with passwords": ("TSQL-CRYPTO-003", lambda n: lines(n, lambda i: "CREATE LOGIN l WITH PASSWORD = 'p1';\n"), 3000),
+    # -- CRYPTO-004 ---------------------------------------------------------------------------------------------------
+    "crypto4 many calls": ("TSQL-CRYPTO-004", lambda n: lines(n, lambda i: "SELECT PWDENCRYPT(c) FROM t;\n"), 3000),
+    "crypto4 many names": ("TSQL-CRYPTO-004", lambda n: lines(n, lambda i: "SELECT my_pwdencrypt(c), PWDENCRYPT_x(c), pwdencrypt FROM t;\n") + "SELECT PWDCOMPARE(c, d);\n", 3000),
+    "crypto4 many executed": ("TSQL-CRYPTO-004", lambda n: lines(n, lambda i: ex("SELECT PWDENCRYPT(c)")), 2000),
+}
+
+
+# the shapes whose small run was under 0.09 s are scaled up, so that a quadratic version clearly fails (see the report)
+SCALE = {'cfg1 blanks after the call': 2, 'cfg1 many calls': 2, 'cfg1 one run text many calls': 3,
+         'cfg1 one statement many calls': 2, 'cfg2 head in many literals': 2, 'cfg2 one long option list': 2,
+         'cfg3 many disables': 2, 'cfg3 many logins': 2, 'cfg3 one long with list': 2, 'crypto1 deeply nested calls': 4,
+         'crypto1 many calls in one statement': 2, 'crypto2 many other creates': 2, 'crypto2 one long option list': 2,
+         'crypto3 many calls in one statement': 2, 'log1 many drops': 2, 'log1 one long with list': 2,
+         'log2 many traces': 2}
+
+
+LIMIT = 0.5
+
+
+def timed(rid, text):
+    t = time.process_time()
+    scan_only(rid)(text)
+    return time.process_time() - t
+
+
+KEYWORD_TEXTS = {
+    "TSQL-CFG-001": "sp_configure", "TSQL-CFG-002": "ALTER DATABASE", "TSQL-CFG-003": "ALTER LOGIN",
+    "TSQL-LOG-001": "DROP SERVER AUDIT", "TSQL-LOG-002": "sp_trace_setstatus", "TSQL-CRYPTO-001": "HASHBYTES",
+    "TSQL-CRYPTO-002": "CREATE SYMMETRIC KEY", "TSQL-CRYPTO-003": "ENCRYPTION BY PASSWORD",
+    "TSQL-CRYPTO-004": "PWDENCRYPT",
+}

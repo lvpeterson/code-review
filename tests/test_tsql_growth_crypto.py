@@ -1,0 +1,65 @@
+"""Task 8: growth tests for the cryptography rules (TSQL-CRYPTO-001..004), in code and in executed text, and the timing
+of hostile input for each keyword (the other rules of the task are in test_tsql_growth_settings.py; the shapes are in
+tsql_settings_shapes.py). A scan of 4x the input must not take much more than 8x the time (assert_growth, which counts
+the smaller run as at least 0.032 s and adds `slack`)."""
+from __future__ import annotations
+
+import pytest
+
+from sql_growth import assert_growth
+from tsql_cases import proc, scan_only
+from tsql_settings_shapes import KEYWORD_TEXTS, LIMIT, SCALE, SHAPES, timed
+
+RULES = ("TSQL-CRYPTO-001", "TSQL-CRYPTO-002", "TSQL-CRYPTO-003", "TSQL-CRYPTO-004")
+MINE = sorted(n for n, (r, _m, _s) in SHAPES.items() if r in RULES)
+KEYWORDS = sorted(r for r in KEYWORD_TEXTS if r in RULES)
+
+
+@pytest.mark.parametrize("name", MINE)
+def test_shape_grows_linearly(name):
+    rid, make, small = SHAPES[name]
+    small *= SCALE.get(name, 1)
+    assert_growth(make, scan_only(rid), small=small, big=4 * small, slack=0.1)
+
+
+def test_every_rule_has_shapes_in_code_and_in_executed_text():
+    for rid in RULES:
+        names = [n for n, (r, _m, _s) in SHAPES.items() if r == rid]
+        assert any("executed" in n or "run text" in n for n in names), rid
+        assert any("executed" not in n and "run text" not in n for n in names), rid
+        assert len(names) >= 3, rid
+
+
+@pytest.mark.parametrize("rid", KEYWORDS)
+def test_the_rules_own_keyword_repeated_with_comment_markers_blanks_and_quotes(rid):
+    kw = KEYWORD_TEXTS[rid]
+    texts = [
+        (kw + " -- a ") * 3000,
+        (kw + " /* ") * 3000,
+        (kw + " /* a */ ") * 3000,
+        kw + " " * 19000,
+        (kw + " '") * 3000,
+        "EXEC(N'" + (kw.replace(" ", "''' + N'' ") + " ") * 500 + "' + @p);",
+        "EXEC(N'" + (kw + " -- a ") * 800 + "' + @p);",
+        "EXEC(N'" + kw + " " * 3500 + "' + @p);",
+    ]
+    for text in texts:
+        assert timed(rid, proc("  " + text.replace("\n", " ")[:19000] + "\n")) < LIMIT, (rid, text[:40])
+
+
+@pytest.mark.parametrize("rid", KEYWORDS)
+def test_the_rules_own_keyword_repeated_in_one_statement_over_many_lines(rid):
+    kw = KEYWORD_TEXTS[rid]
+    for sep in ("\n", " -- c\n", " /* c */\n", " (\n", " ,\n", " '\n"):
+        text = "SELECT\n" + (kw + sep) * 4000
+        assert timed(rid, text) < 2 * LIMIT, (rid, sep)
+
+
+@pytest.mark.parametrize("rid", KEYWORDS)
+def test_unclosed_brackets_and_quotes_after_the_keyword_are_cheap(rid):
+    kw = KEYWORD_TEXTS[rid]
+    for opener in ("[", '"', "[[", "['"):
+        text = (kw + " " + opener * 4000 + "\n") * 6
+        assert timed(rid, text) < LIMIT, (rid, opener)
+        text = kw + " " + (opener + " x ") * 4000
+        assert timed(rid, text[:19000]) < LIMIT, (rid, opener)

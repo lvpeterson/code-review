@@ -65,11 +65,21 @@ SPEC: dict[str, tuple[str, str, tuple]] = {
     "TSQL-CRED-001": ("HIGH", "CONFIRM", ("A07", "A07", "API2", "api_surface")),
     "TSQL-CRED-002": ("HIGH", "CONFIRM", ("A07", "A07", "API2", "api_surface")),
     "TSQL-CRED-003": ("MEDIUM", "CONFIRM", ("A07", "A07", "API2", "api_surface")),
+    "TSQL-CFG-001": ("HIGH", "CONFIRM", ("A02", "A05", "API8", "api_surface")),
+    "TSQL-CFG-002": ("HIGH", "CONFIRM", ("A02", "A05", "API8", "api_surface")),
+    "TSQL-CFG-003": ("HIGH", "CONFIRM", ("A02", "A05", "API8", "api_surface")),
+    "TSQL-LOG-001": ("HIGH", "CONFIRM", ("A09", "A09", None, "api_surface")),
+    "TSQL-LOG-002": ("HIGH", "CONFIRM", ("A09", "A09", None, "api_surface")),
+    "TSQL-CRYPTO-001": ("HIGH", "CONFIRM", ("A04", "A02", None, "api_surface")),
+    "TSQL-CRYPTO-002": ("HIGH", "CONFIRM", ("A04", "A02", None, "api_surface")),
+    "TSQL-CRYPTO-003": ("MEDIUM", "CONFIRM", ("A04", "A02", None, "api_surface")),
+    "TSQL-CRYPTO-004": ("MEDIUM", "CONFIRM", ("A04", "A02", None, "api_surface")),
 }
 
 # the category of each rule family (the part of the id between the dialect and the number)
 CATEGORIES = {"INJ": "SQL Injection", "CMD": "Command Execution", "PRIV": "Privilege Escalation",
-              "INT": "Code Integrity", "EXC": "Exception Handling", "LOG": "Audit & Logging"}
+              "INT": "Code Integrity", "EXC": "Exception Handling", "LOG": "Audit & Logging",
+              "CFG": "Security Misconfiguration", "CRYPTO": "Cryptography"}
 # the rules whose category is not the one of their family (Task 7: the families AUTHZ and CRED hold
 # several categories)
 CATEGORY_BY_ID = {"TSQL-AUTHZ-001": "Execution Context", "TSQL-AUTHZ-002": "Grants", "TSQL-AUTHZ-003": "Grants",
@@ -236,6 +246,31 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-CRED-002", proc("  IF @token = 'bearer' SELECT 1 FROM t WHERE @token = 'b';\n", params="@token NVARCHAR(50) = ''"), False),
     ("TSQL-CRED-003", "ALTER LOGIN app WITH\n  CHECK_EXPIRATION = OFF;\nGO\n", True),
     ("TSQL-CRED-003", "CREATE LOGIN app WITH PASSWORD = '$(P)', CHECK_POLICY = ON;\nGO\n", False),
+    # -- Task 8: server settings, auditing and cryptography (the brief's rows) -------------------------------
+    ("TSQL-CFG-001", "EXEC sp_configure 'show advanced options', 1; RECONFIGURE; EXEC sp_configure 'xp_cmdshell', 1;\nGO\n", True),
+    ("TSQL-CFG-001", "sp_configure @configvalue = 0,\n  @configname = N'clr strict security'\nGO\n", True),
+    ("TSQL-CFG-001", proc("  EXEC('sp_configure ''clr enabled'', 1');\n"), True),
+    ("TSQL-CFG-001", "EXEC sp_configure 'xp_cmdshell', 0;\nEXEC sp_configure 'clr strict security', 1;\nPRINT 'sp_configure ''xp_cmdshell'', 1';\nGO\n", False),
+    ("TSQL-CFG-002", "ALTER DATABASE CURRENT\n  SET RECOVERY SIMPLE, TRUSTWORTHY ON;\nGO\n", True),
+    ("TSQL-CFG-002", "ALTER DATABASE d SET DB_CHAINING ON\nGO\n", True),
+    ("TSQL-CFG-002", "ALTER DATABASE d SET TRUSTWORTHY OFF;\nGO\n", False),
+    ("TSQL-CFG-003", "ALTER LOGIN [sa]\n  ENABLE;\nGO\n", True),
+    ("TSQL-CFG-003", "ALTER LOGIN sa DISABLE;\nALTER LOGIN sales ENABLE;\nGO\n", False),
+    ("TSQL-LOG-001", "ALTER SERVER AUDIT a\n  WITH (STATE = OFF);\nGO\n", True),
+    ("TSQL-LOG-001", "DROP DATABASE AUDIT SPECIFICATION s\nGO\n", True),
+    ("TSQL-LOG-001", "ALTER SERVER AUDIT a WITH (STATE = ON);\nGO\n", False),
+    ("TSQL-LOG-002", "EXEC sp_trace_setstatus @traceid = 1, @status = 0;\nGO\n", True),
+    ("TSQL-LOG-002", "EXEC sp_configure 'default trace enabled', 0;\nGO\n", True),
+    ("TSQL-LOG-002", "EXEC sp_trace_setstatus 2, 1;\nEXEC sp_configure 'c2 audit mode', 1;\nGO\n", False),
+    ("TSQL-CRYPTO-001", proc("  SELECT HASHBYTES(N'sha1', @p);\n"), True),
+    ("TSQL-CRYPTO-001", proc("  SELECT HASHBYTES('SHA2_256', @p);\n"), False),
+    ("TSQL-CRYPTO-002", "CREATE SYMMETRIC KEY k WITH\n  ALGORITHM = TRIPLE_DES\n  ENCRYPTION BY CERTIFICATE c;\nGO\n", True),
+    ("TSQL-CRYPTO-002", "CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c;\nGO\n", False),
+    ("TSQL-CRYPTO-003", proc("  SELECT ENCRYPTBYPASSPHRASE(N'key1', @p);\n"), True),
+    ("TSQL-CRYPTO-003", "OPEN SYMMETRIC KEY k\n  DECRYPTION BY PASSWORD = 'x1';\nGO\n", True),
+    ("TSQL-CRYPTO-003", proc("  SELECT ENCRYPTBYPASSPHRASE(@k, 'plain');\n"), False),
+    ("TSQL-CRYPTO-004", proc("  SELECT PWDENCRYPT(@p);\n"), True),
+    ("TSQL-CRYPTO-004", proc("  SELECT 'PWDENCRYPT(x)' AS t;\n"), False),
 ]
 
 
