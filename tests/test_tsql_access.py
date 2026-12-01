@@ -130,10 +130,176 @@ def test_readonly_context_keys(tmp_path, text, keys):
     assert _facts(tmp_path, f=text).values["readonly_context_keys"] == keys
 
 
-def test_name_built_with_char_removes_every_key(tmp_path):
+def test_name_built_with_char_is_read_and_removes_its_own_key(tmp_path):
     name = " + ".join(f"CHAR({ord(c)})" for c in "sp_set_session_context")
-    text = "EXEC sp_set_session_context N'a', 1, 1;\nEXEC('EXEC ' + " + name + " + ' N''b'', 1, 1');\n"
-    assert _facts(tmp_path, f=text).values["readonly_context_keys"] == set()
+    text = ("EXEC sp_set_session_context N'a', 1, 1;\nEXEC sp_set_session_context N'b', 1, 1;\n"
+            "EXEC('EXEC ' + " + name + " + ' N''b'', 1, 1');\n")
+    assert _facts(tmp_path, f=text).values["readonly_context_keys"] == {"a"}
+
+
+# -- fix round 1: executed text that is not fully known removes every key -----------------------------------
+RO = "EXEC sp_set_session_context N'role', 1, 1;\n"
+UNKNOWN_TEXT = [
+    # the four reproductions
+    "DECLARE @a nvarchar(100)=N'EXEC sp_set_', @b nvarchar(100)=N'session_context N''role'', 1'; EXEC(@a + @b);",
+    "DECLARE @a nvarchar(100)=N'EXEC sp_set_'; SET @a += N'session_context N''role'', 1'; EXEC(@a);",
+    "CREATE PROC p @q nvarchar(max) AS EXEC(@q);",
+    "CREATE PROC p @q nvarchar(max) AS EXEC(N'EXEC sp_set_' + @q);",
+    # a variable that can change
+    "CREATE PROC p @q nvarchar(max) = N'SELECT 1' AS EXEC(@q);",
+    "CREATE PROC p @q nvarchar(max) AS BEGIN SET @q = N'SELECT 1'; EXEC(@q); END",
+    "CREATE FUNCTION f (@q nvarchar(max) = N'SELECT 1') RETURNS int AS BEGIN DECLARE @r int; SET @q = N'SELECT 2'; EXEC(@q); RETURN 1; END",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; SET @s = N'SELECT 2'; EXEC(@s);",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; SET @s += N' x'; EXEC(@s);",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; SET @s = @s + N' x'; EXEC(@s);",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; EXEC dbo.more @s OUTPUT; EXEC(@s);",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; EXEC sp_executesql N'SET @o = 1', N'@o int OUTPUT', @o = @s OUTPUT; EXEC(@s);",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; FETCH NEXT FROM c INTO @s; EXEC(@s);",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; EXEC @s = dbo.p; EXEC(@s);",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; UPDATE t SET @s = col; EXEC(@s);",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; SELECT @s = col FROM t; EXEC(@s);",
+    "DECLARE @s nvarchar(100); EXEC(@s);",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'\nGO\nEXEC(@s)\nGO\n",
+    "DECLARE @s nvarchar(100) = @x; EXEC(@s);",
+    "DECLARE @s nvarchar(100) = N'SELECT ' + @x; EXEC(@s);",
+    "DECLARE @s nvarchar(100) = N'SELECT ' + QUOTENAME(@x); EXEC(@s);",
+    # text that cannot be read in full
+    "EXEC(N'SELECT 1",
+    "EXEC(N'SELECT 1' /* never closed",
+    "EXEC(N'SELECT 1' + @x);",
+    "EXEC(CAST(@x AS nvarchar(100)));",
+    "EXEC(N'SELECT ' + " + " + ".join(["N'" + "x" * 90 + "'"] * 50) + ");",
+    "EXEC((((((((((((N'SELECT 1'))))))))))));EXEC(@x);",
+    # every runner and EXEC ... AT
+    "CREATE PROC p @q nvarchar(max) AS EXEC sp_executesql @q;",
+    "CREATE PROC p @q nvarchar(max) AS EXEC sp_executesql @stmt = @q;",
+    "EXEC sp_executesql @x;",
+    "DECLARE @h int; EXEC sp_prepare @h OUTPUT, N'@a int', @q;",
+    "DECLARE @h int; EXEC sp_prepexec @h OUTPUT, N'@a int', @q;",
+    "EXEC sp_MSforeachdb @q;",
+    "EXEC sp_MSforeachtable @command1 = @q;",
+    "EXEC sp_MSforeachdb N'EXEC sp_set_session_context N''?'', 1, 1';",
+    "EXEC sp_MSforeachtable N'SELECT 1', @precommand = @q;",
+    "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @command = @c;",
+    "EXEC msdb.dbo.sp_add_jobstep N'j', 1, N's', N'TSQL', @c;",
+    "EXEC msdb.dbo.sp_update_jobstep @job_name = N'j', @step_id = 1, @command = @c;",
+    "EXEC (@q) AT srv;",
+    "EXEC (N'SELECT ' + @q) AT srv;",
+    # an EXEC the index did not read as a statement (it follows a comma): what it runs is not known
+    "SELECT 1,\nEXEC(N'EXEC sp_set_session_context N''x'', 1, 1');",
+    "SELECT 1 WITH EXEC (@q);",
+    "EXEC @p;",
+    "CREATE PROC p @p sysname AS EXEC @p 1;",
+    "DECLARE @p sysname = N'dbo.a'; SET @p = @x; EXEC @p;",
+    "WITH x AS (SELECT 1 AS a) SELECT * FROM x; EXEC(@q);",
+]
+KNOWN_TEXT = [
+    "EXEC(N'SELECT 1');",
+    "EXEC('SELECT ' + '1');",
+    "EXEC(CONCAT(N'SELECT ', N'1'));",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s nvarchar(100); SET @s = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s nvarchar(100) = N'SELECT ' + N'1'; EXEC sp_executesql @s;",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; EXEC sp_executesql @stmt = @s;",
+    "DECLARE @h int; EXEC sp_prepare @h OUTPUT, N'@a int', N'SELECT @a';",
+    "EXEC sp_MSforeachdb N'SELECT DB_NAME()';",
+    "EXEC sp_MSforeachtable @command1 = N'PRINT 1';",
+    "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @subsystem = N'TSQL', @command = N'SELECT 1';",
+    "EXEC (N'SELECT 1') AT srv;",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; EXEC (@s) AT srv;",
+    "DECLARE @p sysname = N'dbo.other'; EXEC @p;",
+    "SELECT 1;",
+    "DECLARE @s nvarchar(100) = N'SELECT 1'; EXEC(@s); EXEC(@s);",
+    "GRANT EXECUTE ON dbo.p TO app; EXEC dbo.p @x = 1; CREATE PROC q WITH EXECUTE AS OWNER AS SELECT 1;",
+]
+
+
+@pytest.mark.parametrize("text", UNKNOWN_TEXT)
+def test_executed_text_that_is_not_known_removes_every_key(tmp_path, text):
+    assert _facts(tmp_path, a=RO + text + "\n").values["readonly_context_keys"] == set()
+    assert _has(tmp_path, TEST, "TSQL-AUTHZ-004", a=RO + text + "\n")
+
+
+@pytest.mark.parametrize("text", KNOWN_TEXT)
+def test_executed_text_that_is_known_keeps_the_keys(tmp_path, text):
+    assert _facts(tmp_path, a=RO + text + "\n").values["readonly_context_keys"] == {"role"}
+    assert not _has(tmp_path, TEST, "TSQL-AUTHZ-004", a=RO + text + "\n")
+
+
+def test_known_text_in_a_variable_does_not_count_in_another_unit(tmp_path):
+    known = "DECLARE @s nvarchar(100) = N'SELECT 1'; EXEC(@s);\nGO\n"
+    other = "EXEC(@s);\nGO\n"
+    assert _facts(tmp_path, a=RO + known).values["readonly_context_keys"] == {"role"}
+    assert _facts(tmp_path, a=RO + known + other).values["readonly_context_keys"] == set()
+
+
+def test_known_text_removes_only_the_keys_its_calls_set(tmp_path):
+    ro = RO + "EXEC sp_set_session_context N'other', 1, 1;\n"
+    for text, keys in [
+        ("EXEC(N'EXEC sp_set_session_context N''role'', 1, 1');", {"other"}),
+        ("DECLARE @s nvarchar(200) = N'EXEC sp_set_session_context N''other'', 1';\nEXEC(@s);", {"role"}),
+        ("EXEC sp_executesql N'EXEC sys.sp_set_session_context @key = N''ROLE '', @value = 1';", {"other"}),
+        ("EXEC(N'EXEC sp_set_session_context @k, 1, 1');", set()),
+        ("EXEC(N'EXEC(N''EXEC sp_set_session_context N''''role'''', 1, 1'')');", set()),
+    ]:
+        assert _facts(tmp_path, a=ro + text + "\n").values["readonly_context_keys"] == keys, text
+
+
+# -- fix round 1: removal ignores case and the blanks around a key; the lookup stays exact -----------------
+@pytest.mark.parametrize("writable", ["N'ROLE'", "N'Role'", "N'role '", "N' role'", "N'  ROLE  '", "'role\t'"])
+def test_a_writable_key_that_differs_in_case_or_blanks_removes_the_key(tmp_path, writable):
+    rw = f"EXEC sp_set_session_context {writable}, N'v';\n"
+    assert _facts(tmp_path, a=RO, b=rw).values["readonly_context_keys"] == set()
+    assert _has(tmp_path, TEST, "TSQL-AUTHZ-004", a=RO, b=rw)
+
+
+def test_a_writable_key_in_a_string_and_a_read_only_key_with_other_blanks(tmp_path):
+    text = "EXEC(N'EXEC sp_set_session_context N''Role '', N''v''');\n"
+    assert _facts(tmp_path, a=RO, b=text).values["readonly_context_keys"] == set()
+    ro2 = "EXEC sp_set_session_context N'ro 2', 1, 1;\nEXEC sp_set_session_context N'ro3', 1, 1;\n"
+    rw2 = "EXEC sp_set_session_context N'RO 2', 1;\n"
+    assert _facts(tmp_path, a=ro2, b=rw2).values["readonly_context_keys"] == {"ro3"}
+
+
+def test_the_lookup_is_exact(tmp_path):
+    ro = "EXEC sp_set_session_context N'Role', 1, 1;\n"
+    for call in ["N'role'", "N'ROLE'", "N' Role'", "N'Role '"]:
+        text = f"IF SESSION_CONTEXT({call}) = 1 SELECT 1;\nGO\n"
+        assert _has(tmp_path, text, "TSQL-AUTHZ-004", a=ro)
+    assert not _has(tmp_path, "IF SESSION_CONTEXT(N'Role') = 1 SELECT 1;\nGO\n", "TSQL-AUTHZ-004", a=ro)
+
+
+# -- fix round 1: HASHED in executed text, and errors in the analysis of a file -----------------------------------
+@pytest.mark.parametrize("text", [
+    "EXEC(N'CREATE LOGIN a WITH PASSWORD = 0x0200ABCD HASHED');",
+    "EXEC(N'CREATE LOGIN a WITH PASSWORD = ''abc'' HASHED');",
+    "EXEC(N'ALTER LOGIN a WITH PASSWORD = N''abc'' HASHED');",
+    "DECLARE @s nvarchar(200) = N'CREATE LOGIN a WITH PASSWORD = 0x0200ABCD HASHED'; EXEC(@s);",
+    "DECLARE @s nvarchar(200) = N'CREATE LOGIN a WITH PASSWORD = ''abc'' HASHED'; EXEC(@s);",
+    "DECLARE @s nvarchar(200) = N'CREATE LOGIN a WITH PASSWORD = 0x0200ABCD HASHED'; EXEC sp_executesql @s;",
+])
+def test_a_hash_in_executed_text_is_review(tmp_path, text):
+    got = [h for h in _alone(tmp_path, "TSQL-CRED-001", text + "\nGO\n", {}) if h.rule.id == "TSQL-CRED-001"]
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+    assert tsql_access_note() in got[0].block_note
+
+
+def tsql_access_note():
+    from checks.sqlcode import tsql_access
+    return tsql_access.HASHED_NOTE
+
+
+def test_an_error_in_the_analysis_of_a_file_is_raised(tmp_path, monkeypatch):
+    p = tmp_path / "x.sql"
+    p.write_text("SELECT 1;\n", encoding="utf-8")
+
+    def boom(view, acc):
+        raise RuntimeError("analysis failed")
+    monkeypatch.setattr(tsql_rules, "_file_facts", boom)
+    with pytest.raises(RuntimeError):
+        tsql_rules.build_facts([p])
+    with pytest.raises(RuntimeError):
+        engine.scan_files([p], tsql_rules.RULES, TSQL, tsql_rules.build_facts)
 
 
 @pytest.mark.parametrize("text", [

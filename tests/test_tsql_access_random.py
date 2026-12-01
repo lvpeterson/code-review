@@ -548,27 +548,47 @@ def call_text(rng, key, read_only):
     return prefix + name + " " + ", ".join(args)
 
 
-def facts_file(rng):
+def nm(key):
+    """What removal compares: the key without the blanks around it, in lower case (the test's own copy)."""
+    return key.strip().lower()
+
+
+def vary(rng, key):
+    """The same key spelled with other case and other blanks around it."""
+    k = "".join(rng.choice([c.upper(), c.lower()]) for c in key)
+    return rng.choice(["", " ", "  ", "\t"]) + k + rng.choice(["", " ", "  "])
+
+
+POISON = {"varkey", "exec_var", "epvar_bad", "incomplete", "unknown_text"}
+
+
+def facts_file(rng, safe=False):
     """One file: its text and what it does to the project: (keys set read-only, keys that are set some other way,
     removes every key, makes the project incomplete)."""
     text = []
     ro, rw, all_gone, incomplete = set(), set(), False, False
+    uid = [0]
     for _ in range(rng.randint(1, 5)):
         ev = rng.choice(["ro", "ro", "ro", "rw0", "rwleft", "rwvar", "varkey", "comment", "inert", "exec", "exec_var",
-                         "grant", "epvar_ok", "epvar_bad", "filler", "incomplete"])
+                         "grant", "epvar_ok", "epvar_bad", "filler", "incomplete", "known_lit", "known_lit", "known_call",
+                         "known_call", "unknown_text", "rw_variant"])
+        if safe and ev in POISON:
+            ev = "ro"
         key = rng.choice(KEYS)
+        uid[0] += 1
+        v = f"@v{uid[0]}"
         if ev == "ro":
             text.append(call_text(rng, key, "1") + ";")
             ro.add(key)
         elif ev == "rw0":
             text.append(call_text(rng, key, "0") + ";")
-            rw.add(key)
+            rw.add(nm(key))
         elif ev == "rwleft":
             text.append(call_text(rng, key, None) + ";")
-            rw.add(key)
+            rw.add(nm(key))
         elif ev == "rwvar":
             text.append(call_text(rng, key, "@ro") + ";")
-            rw.add(key)
+            rw.add(nm(key))
         elif ev == "varkey":
             text.append("EXEC sp_set_session_context @key = @k, @value = N'v', @read_only = 1;")
             all_gone = True
@@ -580,7 +600,7 @@ def facts_file(rng):
         elif ev == "exec":
             inner = "EXEC sys.sp_set_session_context N'" + esc(key) + "', N'v', 1"
             text.append("EXEC(N'" + esc(inner) + "');")
-            rw.add(key)
+            rw.add(nm(key))
         elif ev == "exec_var":
             text.append("EXEC(N'EXEC sys.sp_set_session_context @k, N''v'', 1');")
             all_gone = True
@@ -596,15 +616,53 @@ def facts_file(rng):
             text.append(rng.choice(["PRINT 'never closed", "/* never closed", "SELECT 1 " + "x" * 20100]))
             incomplete = True
             break
+        elif ev == "known_lit":
+            text.append(rng.choice([
+                "EXEC(N'SELECT 1');", f"DECLARE {v} nvarchar(50) = N'SELECT 1'; EXEC({v});",
+                f"DECLARE {v} nvarchar(50); SET {v} = N'SELECT ' + N'1'; EXEC sp_executesql {v};",
+                "EXEC(N'SELECT ' + CHAR(49));", "EXEC (N'SELECT 1') AT srv;", "EXEC sp_MSforeachdb N'SELECT 1';",
+                f"DECLARE {v} nvarchar(50) = N'SELECT 1'; EXEC ({v}) AT srv;",
+                "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @command = N'SELECT 1';"]))
+        elif ev == "known_call":
+            k = vary(rng, key)
+            inner = "EXEC sys.sp_set_session_context N'" + esc(k) + "', N'v', " + rng.choice(["1", "0"])
+            how = rng.choice(["direct", "var", "split", "runner", "char", "at"])
+            if how == "direct":
+                text.append("EXEC(N'" + esc(inner) + "');")
+            elif how == "var":
+                text.append(f"DECLARE {v} nvarchar(300) = N'" + esc(inner) + f"'; EXEC({v});")
+            elif how == "split":
+                cut = len("EXEC sys.sp_set_")
+                text.append("EXEC(N'" + esc(inner[:cut]) + "' + N'" + esc(inner[cut:]) + "');")
+            elif how == "runner":
+                text.append("EXEC sp_executesql N'" + esc(inner) + "';")
+            elif how == "char":
+                name = " + ".join(f"CHAR({ord(c)})" for c in "sp_set_session_context")
+                text.append("EXEC(N'EXEC ' + " + name + " + N' N''" + esc(esc(k)) + "'', N''v'', 1');")
+            else:
+                text.append("EXEC (N'" + esc(inner) + "') AT srv;")
+            rw.add(nm(key))
+        elif ev == "unknown_text":
+            text.append(rng.choice([
+                "EXEC(N'SELECT ' + @unk);", "EXEC sp_executesql @unk;", "EXEC (@unk) AT srv;",
+                f"DECLARE {v} nvarchar(50) = N'EXEC sp_set_'; SET {v} += @unk; EXEC({v});",
+                f"DECLARE {v}a nvarchar(50) = N'SELECT ', {v}b nvarchar(50) = N'1'; EXEC({v}a + {v}b);",
+                f"DECLARE {v} nvarchar(50) = N'SELECT 1'; SET {v} = N'SELECT 2'; EXEC({v});",
+                f"DECLARE {v} nvarchar(50) = N'SELECT 1'; EXEC dbo.more {v} OUTPUT; EXEC({v});",
+                f"DECLARE {v} nvarchar(50); EXEC({v});", "EXEC sp_MSforeachdb @unk;",
+                "EXEC sp_MSforeachdb N'EXEC sp_set_session_context N''?'', 1, 1';",
+                "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @command = @unk;",
+                f"CREATE PROC p{uid[0]} @q nvarchar(max) AS EXEC(@q);"]))
+            all_gone = True
+        elif ev == "rw_variant":
+            text.append(call_text(rng, vary(rng, key), rng.choice([None, "0", "@ro"])) + ";")
+            rw.add(nm(key))
         else:
             text.append("SELECT 1;")
     return "\n".join(text) + "\n", ro, rw, all_gone, incomplete
 
 
-@pytest.mark.parametrize("seed", range(10))
-def test_random_projects_readonly_context_keys(tmp_path, seed):
-    rng = random.Random(900 + seed)
-    files = [facts_file(rng) for _ in range(rng.randint(1, 6))]
+def check_project(tmp_path, files):
     paths = []
     for n, (text, _ro, _rw, _g, _i) in enumerate(files):
         p = tmp_path / f"f{n}.sql"
@@ -614,7 +672,7 @@ def test_random_projects_readonly_context_keys(tmp_path, seed):
     rw = set().union(*(f[2] for f in files))
     all_gone = any(f[3] for f in files)
     incomplete = any(f[4] for f in files)
-    want = set() if all_gone else ro - rw
+    want = set() if all_gone else {k for k in ro if nm(k) not in rw}
     facts = tsql_rules.build_facts(paths)
     assert facts.values["readonly_context_keys"] == want
     assert bool(facts.values.get("incomplete")) is incomplete
@@ -625,3 +683,24 @@ def test_random_projects_readonly_context_keys(tmp_path, seed):
     lines = {h.line_no for h in out.hits if h.file.endswith("probe.sql")}
     wanted = {n + 1 for n, k in enumerate(KEYS) if incomplete or k not in want}
     assert lines == wanted
+    return want
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_random_projects_readonly_context_keys(tmp_path, seed):
+    rng = random.Random(900 + seed)
+    check_project(tmp_path, [facts_file(rng) for _ in range(rng.randint(1, 6))])
+
+
+def test_random_projects_with_only_text_the_scanner_can_read_keep_their_keys(tmp_path):
+    """Projects with no unknown text, no unreadable file and no variable key: known executed text, comments,
+    inert strings, writable calls. The check must stay off for the keys that stay read-only, so that the
+    suppression is not switched off by accident."""
+    kept = 0
+    for seed in range(40):
+        rng = random.Random(5000 + seed)
+        d = tmp_path / f"p{seed}"
+        d.mkdir()
+        want = check_project(d, [facts_file(rng, safe=True) for _ in range(rng.randint(1, 5))])
+        kept += bool(want)
+    assert kept >= 30, kept

@@ -1449,20 +1449,35 @@ _IGNORABLE = re.compile(r"\s*(?:GRANT|DENY|REVOKE)\b", re.I)
 
 
 class _Keys:
-    """The keys of the project: key -> every call that could set it uses @read_only = 1 so far."""
+    """The keys of the project. A call with a literal key and @read_only = 1 gives the key (spelled exactly, in
+    `ro`); a call that sets a key some other way, or that runs in text, removes it. Removal compares the keys
+    with casefold() and without the blanks around them (an `N'ROLE '` removes `role`): we cannot confirm how SQL
+    Server compares keys, so we take the safe side. The lookup of a key in the rules stays exact."""
 
     def __init__(self):
-        self.keys: dict[str, bool] = {}
+        self.ro: dict[str, set[str]] = {}          # removal form -> the spellings that were set read-only
+        self.removed: set[str] = set()
         self.all_gone = False
+
+    @staticmethod
+    def form(key: str) -> str:
+        return key.strip().casefold()
 
     def add(self, key: str | None, read_only: bool) -> None:
         if key is None:
             self.all_gone = True
+        elif read_only:
+            self.ro.setdefault(self.form(key), set()).add(key)
         else:
-            self.keys[key] = self.keys.get(key, True) and read_only
+            self.removed.add(self.form(key))
+
+    def remove(self, key: str) -> None:
+        self.removed.add(self.form(key))
 
     def result(self) -> set[str]:
-        return set() if self.all_gone else {k for k, ok in self.keys.items() if ok}
+        if self.all_gone:
+            return set()
+        return {k for f, ks in self.ro.items() if f not in self.removed for k in ks}
 
 
 def _context_pos(view: FileView, pos: int, line_idx: int) -> str:
@@ -1492,17 +1507,40 @@ def _run_call_key(run: Run, hit: _Hit) -> str | None:
     return None
 
 
+def _note_call(run: Run, hit: _Hit, acc: _Keys) -> None:
+    """One mention of sp_set_session_context in a run text (`hit`, from _hits): a call in text that is run is
+    never trusted, so the key it sets is removed (every key when it cannot be read: no literal key, a name
+    beside an unknown operand, in a nested literal or after a cut). A name in a comment is nothing, unless an
+    unknown operand can end the comment; a GRANT, DENY or REVOKE of the procedure is not a call."""
+    if hit.state == "comment":
+        if run.comment_nul(0, len(run.text)):
+            acc.all_gone = True
+        return
+    if hit.state != "ok":
+        acc.all_gone = True
+        return
+    start, _end = run.statement(hit.off)
+    if _IGNORABLE.match(run.fm, start, hit.off) and not run.comment_nul(start, hit.off) and not run.after_cut:
+        return
+    key = _run_call_key(run, hit)
+    if key is None:
+        acc.all_gone = True
+    else:
+        acc.remove(key)
+
+
 def _string_mentions(view: FileView, idx, acc: _Keys) -> None:
-    """Step 3: the name inside a string literal (the source trigger finds it, also split over literals)."""
+    """Step 3, for a string that may be run (`maybe`: an argument of a procedure the scanner does not know, a value
+    that a cursor or another variable can feed into text that is run): only text that may call sp_set_session_context
+    counts. The source trigger finds the name, also split over literals."""
     cm = view.joined_cm
     for m in _SSC_RE.finditer(cm):
         pos = m.start()
         if not in_string(view, pos):
             continue
         line_idx = bisect.bisect_right(view.offsets, pos) - 1
-        ctx = _context_pos(view, pos, line_idx)
-        if ctx == "inert":
-            continue
+        if _context_pos(view, pos, line_idx) != "maybe":
+            continue                           # inert: nothing; executed: step 4 reads the whole text
         run = idx.run_at(pos, line_idx)
         if run is None or pos not in run.by_src:
             acc.all_gone = True
@@ -1512,38 +1550,36 @@ def _string_mentions(view: FileView, idx, acc: _Keys) -> None:
             if run.after_cut:
                 acc.all_gone = True
             continue
-        if hit.state == "comment":
-            if run.comment_nul(0, len(run.text)):
-                acc.all_gone = True            # an unknown operand can end the comment
-            continue
-        if hit.state != "ok":
-            acc.all_gone = True                # nested, beside an unknown operand, or cut
-            continue
-        start, _end = run.statement(hit.off)
-        if _IGNORABLE.match(run.fm, start, hit.off) and not run.comment_nul(start, hit.off) and not run.after_cut:
-            continue                           # GRANT EXECUTE ON sp_set_session_context ...
-        key = _run_call_key(run, hit)
-        if key is None:
-            acc.all_gone = True
-        else:
-            acc.keys[key] = False              # a call in text that is run is never trusted
+        _note_call(run, hit, acc)
 
 
-def _run_sites(view: FileView, idx, acc: _Keys) -> None:
-    """Step 4: a name in the text of an EXEC( or runner that the source trigger does not see."""
-    ranges = list(idx._ex_span)
+def _executed_texts(view: FileView, idx, acc: _Keys) -> None:
+    """Step 4: every text that is run must be fully known (tsql_access.known_chain), or every key is removed: an
+    unknown text could set any key. The places: EXEC( ) (also `EXEC (...) AT srv`), every runner of RUNNERS
+    (sp_executesql, sp_prepare, sp_prepexec, sp_MSforeachdb and sp_MSforeachtable, the job-step command), and
+    EXEC @proc (all its values must be literals). The `?` of sp_MSforeachdb and sp_MSforeachtable is replaced by
+    a name when they run, so a text with one is not known. A fully known text removes the keys its own calls set,
+    read with the same Run as the rules (a name made with CHAR(n) or a split literal is found there)."""
+    if view.degraded or tsql_access.stray_exec(view):
+        acc.all_gone = True                    # a string or comment that never closes: the text is not read in full
+        return
+    ranges = [(a, b, False) for a, b in idx._ex_span]
     for call in idx.calls:
         if call.name in RUNNERS:
-            ranges.extend((a.start, a.end) for a in idx.executed_args(call))
-    cm = view.joined_cm
-    for s, e in ranges:
-        chain = parse_chain(view, s, e)
-        if not chain.segs or ("session_context" not in chain.runtext.lower() and not chain.cuts):
-            continue
-        run = chain.run(False)
-        if any(_SSC.visible.match(cm, pos) is None for pos in _hits(run, _SSC)):
+            placeholder = call.name in ("sp_msforeachdb", "sp_msforeachtable")
+            ranges.extend((x.start, x.end, placeholder) for x in idx.executed_args(call))
+    seen: set[int] = set()
+    for s, e, placeholder in ranges:
+        chain = tsql_access.known_chain(view, s, e)
+        if chain is None or (placeholder and "?" in chain.runtext):
             acc.all_gone = True
             return
+        if id(chain) in seen:
+            continue
+        seen.add(id(chain))
+        run = chain.run(False)
+        for hit in _hits(run, _SSC).values():
+            _note_call(run, hit, acc)
 
 
 def _file_facts(view: FileView, acc: _Keys) -> None:
@@ -1555,7 +1591,7 @@ def _file_facts(view: FileView, acc: _Keys) -> None:
         if texts is None or any("session_context" in t.lower() for t in texts):
             acc.all_gone = True                # EXEC @proc may run sp_set_session_context
     _string_mentions(view, idx, acc)
-    _run_sites(view, idx, acc)
+    _executed_texts(view, idx, acc)
 
 
 # The views of the files that build_facts has loaded are kept for the scan (ProjectFacts.views), so that a file is

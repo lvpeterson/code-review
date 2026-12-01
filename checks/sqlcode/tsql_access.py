@@ -434,7 +434,7 @@ def _var_state(view: FileView, b, var: str, line_idx: int) -> tuple[str, str | N
     ent = _assigns(view).get(var)
     if not ent:
         return "unknown", None
-    positions, _assign_list, texts, nonlit, priv = ent
+    positions, _assign_list, texts, nonlit, priv, _known = ent
     a0 = bisect.bisect_left(positions, lo)
     a1 = bisect.bisect_left(positions, hi)
     if a0 == a1 or nonlit[a1] - nonlit[a0]:
@@ -458,13 +458,14 @@ def _assigns(view: FileView) -> dict[str, tuple]:
     if got is None:
         got = {}
         for a in sorted(_base(view).idx.assignments, key=lambda x: x.pos):
-            ent = got.setdefault(a.var, ([], [], [], [0], [0]))
+            ent = got.setdefault(a.var, ([], [], [], [0], [0], [0]))
             t = chain_text(a.chain)
             ent[0].append(a.pos)
             ent[1].append(a)
             ent[2].append(t)
             ent[3].append(ent[3][-1] + (t is None))
             ent[4].append(ent[4][-1] + (t is not None and _privileged(t)))
+            ent[5].append(ent[5][-1] + _chain_known(a.chain))
         view.cache["tsql_acc_assigns"] = got
     return got
 
@@ -1166,3 +1167,59 @@ def variable_texts(view: FileView, var: str) -> list[str] | None:
     if ent[3][-1]:
         return None
     return ent[2]
+
+
+# -- executed text that is fully known (the project facts) --------------------------------------------------
+def _chain_known(chain) -> bool:
+    """One conclusive chain, not cut at the length limit, whose run text has no unknown operand (a NUL): only
+    literals, CHAR(n) / NCHAR(n) with a literal number, literal CONCAT arguments and NULL."""
+    return bool(chain.operands) and chain.conclusive and chain.cut < 0 and "\x00" not in chain.runtext
+
+
+def known_chain(view: FileView, start: int, end: int):
+    """The chain of the SQL text that the expression [start, end) of an EXEC( ) or a runner runs, when that text is
+    fully known, else None. Fully known: the expression is one chain of literals (_chain_known), or it is one
+    variable whose only assignment in the unit of the statement is such a chain and nothing else can change it:
+    no second assignment (`+=`, SET, SELECT @v = col, UPDATE ... SET @v, a loop), no parameter of the module (with or
+    without a default), no OUTPUT argument, FETCH INTO or `EXEC @v =`, and an assignment in another unit does not
+    count. A declaration with no value has no assignment and is not known. A unit that cannot be found is not known."""
+    b = _base(view)
+    chain = parse_chain(view, start, end)
+    if _chain_known(chain):
+        return chain
+    var = b.idx.sole_var(start, end)
+    if var is None:
+        return None
+    line_idx = max(bisect.bisect_right(view.offsets, start) - 1, 0)
+    lo, hi = unit_span(view, line_idx)
+    if line_idx in view.unsound_lines:
+        return None
+    ps = _param_vars(view).get(var)
+    ws = _writes(view).get(var)
+    ent = _assigns(view).get(var)
+    if (ps and _has(ps, lo, hi)) or (ws and _has(ws, lo, hi)) or not ent:
+        return None
+    a0 = bisect.bisect_left(ent[0], lo)
+    a1 = bisect.bisect_left(ent[0], hi)
+    if a1 - a0 != 1 or ent[5][a1] - ent[5][a0] != 1:
+        return None
+    return ent[1][a0].chain
+
+
+def stray_exec(view: FileView) -> bool:
+    """An EXEC or EXECUTE that is not the start of its statement, is not `EXECUTE AS` (a module header) and is not
+    in a GRANT, DENY or REVOKE (a permission): the index did not read what it runs."""
+    b = _base(view)
+    toks = b.toks
+    for i, (kind, up, _s, _e) in enumerate(toks):
+        if kind != "word" or up not in ("EXEC", "EXECUTE"):
+            continue
+        k = _stmt_of(b, i)
+        if k is None:
+            return True
+        if b.st_ta[k] == i or (i + 1 < b.nt and toks[i + 1][0] == "word" and toks[i + 1][1] == "AS"):
+            continue
+        if toks[b.st_ta[k]][0] == "word" and toks[b.st_ta[k]][1] in _GDR:
+            continue
+        return True
+    return False
