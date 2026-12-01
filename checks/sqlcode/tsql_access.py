@@ -29,7 +29,7 @@ import re
 from checks.sqlcode.common import SECRET_NAME_RE, unit_span
 from checks.sqlcode.engine import FileView, ProjectFacts
 from checks.sqlcode.tsql_errors import _base, _clean, _stmt_of, _tok_at
-from checks.sqlcode.tsql_index import Assignment, index, parse_chain
+from checks.sqlcode.tsql_index import RUNNERS, Assignment, index, parse_chain
 
 # -- notes ---------------------------------------------------------------------------------------------
 ROLE_VARIABLE_NOTE = ("The role is passed in a variable that is not one literal in this unit; confirm that it "
@@ -1137,15 +1137,15 @@ def session_calls(view: FileView) -> list[tuple[str | None, bool]]:
         if k is None:
             out.append((None, False))
             continue
-        if b.toks[b.st_ta[k]][0] == "word" and b.toks[b.st_ta[k]][1] in _GDR:
-            continue
+        if _securable(b, i, k):
+            continue                              # GRANT EXECUTE ON sys.sp_set_session_context TO x
         if not _call_position(b, i, k):
             out.append((None, False))
             continue
         args = _arg_list(b, i + 1, b.st_tb[k])
         key_arg = _pick(args, "@key", 0)
         ro_arg = _pick(args, "@read_only", 2)
-        key = _range_text(view, b, key_arg.a, key_arg.e) if key_arg is not None else None
+        key = plain_key(view, b, key_arg.a, key_arg.e) if key_arg is not None else None
         ro = ro_arg is not None and ro_arg.e - ro_arg.a == 1 and b.toks[ro_arg.a][0] == "num" \
             and b.toks[ro_arg.a][1] == "1"
         out.append((key, bool(ro)))
@@ -1170,10 +1170,130 @@ def variable_texts(view: FileView, var: str) -> list[str] | None:
 
 
 # -- executed text that is fully known (the project facts) --------------------------------------------------
+def _utf16(text: str) -> int:
+    """The length of the text in UTF-16 code units, which is what NVARCHAR counts (a character outside the BMP
+    is two)."""
+    return len(text) + sum(1 for ch in text if ord(ch) > 0xFFFF)
+
+
+# A CR that no LF follows, and the other characters that Python's splitlines ends a line at (VT, FF, FS, GS, RS,
+# NEL, LS, PS). In the source the scan splits lines at all of them, so a `--` comment ends there at the latest and
+# nothing can hide in it. A run text is split at LF only (Run), so a `--` comment in it goes on past them, while we
+# cannot confirm that SQL Server does the same: a text that has one is not fully known (a call could be hiding
+# after it). CR followed by LF is an ordinary line end, also when the CR ends one literal and the LF starts the next.
+_ODD_EOL = re.compile(r"\r(?!\n)|[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+_CONCAT_LIMIT = 4000        # a concatenation of literals that is not MAX is cut here (8,000 for varchar; we use the lower)
+
+
 def _chain_known(chain) -> bool:
     """One conclusive chain, not cut at the length limit, whose run text has no unknown operand (a NUL): only
-    literals, CHAR(n) / NCHAR(n) with a literal number, literal CONCAT arguments and NULL."""
-    return bool(chain.operands) and chain.conclusive and chain.cut < 0 and "\x00" not in chain.runtext
+    literals, CHAR(n) / NCHAR(n) with a literal number, literal CONCAT arguments and NULL. Not known: a text with
+    a line end that is not LF (see _ODD_EOL), and a concatenation of two or more operands that is over 4,000
+    characters (SQL Server cuts a concatenation that is not MAX there)."""
+    text = chain.runtext
+    if not chain.operands or not chain.conclusive or chain.cut >= 0 or "\x00" in text:
+        return False
+    if _ODD_EOL.search(text) is not None:
+        return False
+    return not (len(chain.operands) >= 2 and _utf16(text) > _CONCAT_LIMIT)
+
+
+def _read_type(b, j: int, tb: int):
+    """(token after the type, (name in lower case, length)) of the type that starts at token j (after an optional AS).
+    The length is an int, "max" or None (not written); a name with a schema, a length that is not one number or MAX,
+    or anything else is ("?", ...)."""
+    toks = b.toks
+    if j < tb and toks[j][0] == "word" and toks[j][1] == "AS":
+        j += 1
+    if j >= tb or toks[j][0] not in ("word", "ident"):
+        return j, ("?", None)
+    name = _clean(toks[j][1]).lower()
+    k = j + 1
+    while k < tb and toks[k][0] in ("word", "ident") and "." in _gap(b, k - 1) \
+            and not _gap(b, k - 1).strip(" \t\r\n."):
+        name = "?"                                   # a type with a schema is a user-defined type
+        k += 1
+    length: object = None
+    if k < tb and toks[k][0] == "punct" and toks[k][1] == "(":
+        close = b.idx.paren_close(k)
+        if close < 0:
+            return tb, ("?", None)
+        inner = toks[k + 1:close]
+        if len(inner) == 1 and inner[0][0] == "word" and inner[0][1] == "MAX":
+            length = "max"
+        elif len(inner) == 1 and inner[0][0] == "num" and inner[0][1].isdigit():
+            length = int(inner[0][1])
+        else:
+            length = "?"
+        k = close + 1
+    return k, (name, length)
+
+
+def _declared_types(view: FileView) -> dict:
+    """var -> (token starts, [(type name, length)]) of its DECLARE statements (see _read_type). One pass over the
+    DECLARE statements, made once. The parameters of a module are not here: a variable that is a parameter in its
+    unit is never known."""
+    got = view.cache.get("tsql_acc_decl")
+    if got is None:
+        b = _base(view)
+        toks = b.toks
+        got = {}
+        for k in range(len(b.st_ta)):
+            ta, tb = b.st_ta[k], b.st_tb[k]
+            if toks[ta][0] != "word" or toks[ta][1] != "DECLARE":
+                continue
+            depth = 0
+            expect = True                          # a variable that starts a declaration may come here
+            j = ta + 1
+            while j < tb:
+                t = toks[j]
+                if t[0] == "var" and depth == 0 and expect and t[1][:1] == "@":
+                    j, info = _read_type(b, j + 1, tb)
+                    ent = got.setdefault(t[1].lower(), ([], []))
+                    ent[0].append(t[2])
+                    ent[1].append(info)
+                    expect = False
+                    continue
+                if t[0] == "punct":
+                    if t[1] == "(":
+                        depth += 1
+                    elif t[1] == ")" and depth:
+                        depth -= 1
+                    elif t[1] == "," and depth == 0:
+                        expect = True
+                j += 1
+        view.cache["tsql_acc_decl"] = got
+    return got
+
+
+def _holds(info, need: int, ascii_only: bool) -> bool:
+    """The declared type can hold a text of `need` UTF-16 code units: nvarchar, nchar and sysname (nvarchar(128)); varchar
+    and char only for plain ASCII text (other characters can change). A name with no length is 1 character. Any other
+    type (a user-defined type, xml, text, ntext, sql_variant ...) cannot be shown to."""
+    name, length = info
+    if name == "sysname":
+        name, length = "nvarchar", 128
+    if name in ("nvarchar", "nchar"):
+        pass
+    elif name in ("varchar", "char"):
+        if not ascii_only:
+            return False
+    else:
+        return False
+    if length == "?":
+        return False
+    if length == "max":
+        return name in ("nvarchar", "varchar")
+    return need <= (1 if length is None else length)
+
+
+def _need(view: FileView, chain) -> tuple[int, bool]:
+    """(UTF-16 length, plain ASCII) of the run text of a chain, once for each chain."""
+    memo = view.cache.setdefault("tsql_acc_need", {})
+    got = memo.get(id(chain))
+    if got is None:
+        got = memo[id(chain)] = (_utf16(chain.runtext), chain.runtext.isascii())
+    return got
 
 
 def known_chain(view: FileView, start: int, end: int):
@@ -1182,7 +1302,9 @@ def known_chain(view: FileView, start: int, end: int):
     variable whose only assignment in the unit of the statement is such a chain and nothing else can change it:
     no second assignment (`+=`, SET, SELECT @v = col, UPDATE ... SET @v, a loop), no parameter of the module (with or
     without a default), no OUTPUT argument, FETCH INTO or `EXEC @v =`, and an assignment in another unit does not
-    count. A declaration with no value has no assignment and is not known. A unit that cannot be found is not known."""
+    count. A declaration with no value has no assignment and is not known. The variable must be declared once in the
+    unit with a type that can hold the whole text (`MAX`, or a length at least as long: _holds), because it cuts the
+    text at its length. A unit that cannot be found is not known."""
     b = _base(view)
     chain = parse_chain(view, start, end)
     if _chain_known(chain):
@@ -1203,7 +1325,71 @@ def known_chain(view: FileView, start: int, end: int):
     a1 = bisect.bisect_left(ent[0], hi)
     if a1 - a0 != 1 or ent[5][a1] - ent[5][a0] != 1:
         return None
-    return ent[1][a0].chain
+    decl = _declared_types(view).get(var)
+    if not decl:
+        return None
+    d0 = bisect.bisect_left(decl[0], lo)
+    d1 = bisect.bisect_left(decl[0], hi)
+    if d1 - d0 != 1:
+        return None
+    need, plain = _need(view, ent[1][a0].chain)
+    return ent[1][a0].chain if _holds(decl[1][d0], need, plain) else None
+
+
+_PLAIN_LITERAL = re.compile(r"N?'(?:[^']|'')*'", re.I)
+KEY_MAX = 128
+
+
+def literal_key(seg: str) -> str | None:
+    """The key in `seg` (comment-masked source text) when it is one plain literal (`N'k'` or `'k'`, nothing else)
+    of at most 128 characters; None for a concatenation, CAST, COLLATE, a longer literal or anything else."""
+    seg = seg.strip()
+    if _PLAIN_LITERAL.fullmatch(seg) is None:
+        return None
+    key = seg[seg.index("'") + 1:-1].replace("''", "'")
+    return key if len(key) <= KEY_MAX else None
+
+
+def plain_key(view: FileView, b, a: int, e: int) -> str | None:
+    """literal_key of the tokens [a, e) of an argument."""
+    if e <= a:
+        return None
+    return literal_key(view.joined_cm[b.toks[a][2]:b.toks[e - 1][3]])
+
+
+def _securable(b, i: int, k: int) -> bool:
+    """The name at token i is the securable of a GRANT, DENY or REVOKE (`ON name`, `ON OBJECT::name`): a permission,
+    not a call. A name after TO or FROM (a principal) is not."""
+    toks = b.toks
+    if toks[b.st_ta[k]][0] != "word" or toks[b.st_ta[k]][1] not in _GDR:
+        return False
+    q = _qualified_start(b, i)
+    if q >= 1 and toks[q - 1][0] == "word" and toks[q - 1][1] == "ON":
+        return True
+    return q >= 2 and toks[q - 1][0] == "word" and toks[q - 1][1] == "OBJECT" and toks[q - 2][1] == "ON"
+
+
+def unread_runner(view: FileView) -> bool:
+    """A runner (RUNNERS) or sp_set_session_context appears in code and the index does not read it as a call, for
+    example `CREATE PROC p @q NVARCHAR(MAX) AS sp_executesql @q`, after IF, ELSE, a label or BEGIN, in an unclosed
+    parenthesis or CASE, bracketed (`[sp_executesql]`), quoted or qualified: the text it runs was not looked at.
+    A name that is only a permission in a GRANT, DENY or REVOKE (the securable) is not a call. A name in a string or
+    comment is not a token. A column, alias or table that has the name is counted too, which is safe. One pass."""
+    b = _base(view)
+    called = {c.args_start for c in b.idx.calls}      # where the name of each call the index has ends
+    for i, (kind, up, _s, e) in enumerate(b.toks):
+        if kind not in ("word", "ident"):
+            continue
+        name = _clean(up).lower()
+        if name not in RUNNERS and name != "sp_set_session_context":
+            continue
+        if e in called:
+            continue
+        k = _stmt_of(b, i)
+        if k is not None and _securable(b, i, k):
+            continue
+        return True
+    return False
 
 
 def stray_exec(view: FileView) -> bool:

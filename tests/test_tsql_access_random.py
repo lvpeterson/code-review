@@ -559,7 +559,7 @@ def vary(rng, key):
     return rng.choice(["", " ", "  ", "\t"]) + k + rng.choice(["", " ", "  "])
 
 
-POISON = {"varkey", "exec_var", "epvar_bad", "incomplete", "unknown_text"}
+POISON = {"varkey", "exec_var", "epvar_bad", "incomplete", "unknown_text", "bare_runner", "eol_text", "key_form"}
 
 
 def facts_file(rng, safe=False):
@@ -571,7 +571,8 @@ def facts_file(rng, safe=False):
     for _ in range(rng.randint(1, 5)):
         ev = rng.choice(["ro", "ro", "ro", "rw0", "rwleft", "rwvar", "varkey", "comment", "inert", "exec", "exec_var",
                          "grant", "epvar_ok", "epvar_bad", "filler", "incomplete", "known_lit", "known_lit", "known_call",
-                         "known_call", "unknown_text", "rw_variant"])
+                         "known_call", "unknown_text", "rw_variant", "bare_runner", "granted_runner", "eol_text", "crlf_text",
+                         "declared_length", "declared_length", "key_form"])
         if safe and ev in POISON:
             ev = "ro"
         key = rng.choice(KEYS)
@@ -654,6 +655,68 @@ def facts_file(rng, safe=False):
                 "EXEC msdb.dbo.sp_add_jobstep @job_name = N'j', @command = @unk;",
                 f"CREATE PROC p{uid[0]} @q nvarchar(max) AS EXEC(@q);"]))
             all_gone = True
+        elif ev == "bare_runner":
+            runner = rng.choice(["sp_executesql", "sp_MSforeachdb", "sys.sp_executesql", "[sp_executesql]", "sp_prepexec",
+                                 "[sys].[sp_executesql]"])
+            after = rng.choice([" ", "\n"])
+            text.append(f"CREATE PROC p{uid[0]} @q nvarchar(max) AS{after}{runner} @q;")
+            all_gone = True
+        elif ev == "granted_runner":
+            text.append(rng.choice(["GRANT EXECUTE ON sys.sp_executesql TO app;", "DENY EXECUTE ON OBJECT::sp_prepare TO app;",
+                                    "REVOKE EXECUTE ON [sp_MSforeachdb] FROM app;", "PRINT 'sp_executesql @q'; -- sp_prepexec"]))
+        elif ev == "eol_text":
+            odd = rng.choice(["CHAR(13)", "NCHAR(13)", "CHAR(11)", "CHAR(12)", "CHAR(28)", "CHAR(29)", "CHAR(30)",
+                              "NCHAR(133)", "NCHAR(8232)", "NCHAR(8233)"])
+            if rng.random() < 0.7:
+                text.append(f"EXEC(N'-- x' + {odd} + N'EXEC sp_set_session_context N''{esc(esc(key))}'', 1, 0');")
+            else:
+                text.append(f"DECLARE {v} nvarchar(max) = N'-- x' + {odd} + N'SELECT 1'; EXEC({v});")
+            all_gone = True
+        elif ev == "crlf_text":
+            text.append(rng.choice(["EXEC(N'-- x' + CHAR(13) + CHAR(10) + N'SELECT 1');",
+                                    "EXEC(N'-- x' + CHAR(13) + N'' + CHAR(10) + N'SELECT 1');",
+                                    "EXEC(N'-- x' + CHAR(10) + N'SELECT 1');"]))
+        elif ev == "declared_length":
+            n_text = rng.randint(8, 40 if safe else 60)
+            body = "SELECT " + "x" * (n_text - 7)
+            kind = rng.choice(["nvarchar", "nvarchar", "varchar", "nchar", "sysname", "max", "none"])
+            if safe and kind == "none":
+                kind = "max"
+            if kind == "max":
+                typ, holds = "nvarchar(max)", True
+            elif kind == "none":
+                typ, holds = "nvarchar", False
+            elif kind == "sysname":
+                typ, holds = "sysname", True
+            else:
+                size = n_text + rng.choice([0, 1, 20] if safe else [-3, -1, 0, 0, 1, 20])
+                typ, holds = f"{kind}({size})", size >= n_text
+            text.append(f"DECLARE {v} {typ} = N'{body}'; EXEC({v});")
+            if not holds:
+                all_gone = True
+        elif ev == "key_form":
+            form = rng.choice(["plain", "plain128", "concat", "cast", "long129", "collate", "exec_concat"])
+            if form == "plain":
+                text.append("EXEC sp_set_session_context N'plain k', 1, 1;")
+                ro.add("plain k")
+            elif form == "plain128":
+                text.append("EXEC sp_set_session_context N'" + "z" * 128 + "', 1, 1;")
+                ro.add("z" * 128)
+            elif form == "concat":
+                text.append("EXEC sp_set_session_context N'a' + N'b', 1, 1;")
+                all_gone = True
+            elif form == "cast":
+                text.append("EXEC sp_set_session_context CAST(N'a' AS nvarchar(5)), 1, 1;")
+                all_gone = True
+            elif form == "long129":
+                text.append("EXEC sp_set_session_context N'" + "z" * 129 + "', 1, 1;")
+                all_gone = True
+            elif form == "collate":
+                text.append("EXEC sp_set_session_context N'a' COLLATE Latin1_General_CI_AS, 1, 1;")
+                all_gone = True
+            else:
+                text.append("EXEC(N'EXEC sp_set_session_context N''a'' + N''b'', 1, 1');")
+                all_gone = True
         elif ev == "rw_variant":
             text.append(call_text(rng, vary(rng, key), rng.choice([None, "0", "@ro"])) + ";")
             rw.add(nm(key))

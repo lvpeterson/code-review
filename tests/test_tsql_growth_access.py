@@ -116,6 +116,10 @@ FACT_SHAPES = {
     "n executed texts through variables": lambda n: lines(n, lambda i: f"DECLARE @s{i} NVARCHAR(MAX) = N'SELECT {i}';\nEXEC(@s{i});\n"),
     "n units with the same variable": lambda n: lines(n, lambda i: f"DECLARE @s NVARCHAR(MAX) = N'SELECT {i}';\nEXEC(@s);\nGO\n"),
     "n assignments to one variable": lambda n: "DECLARE @s NVARCHAR(MAX) = N'SELECT 0';\n" + lines(n, lambda i: f"SET @s = N'SELECT {i}';\n") + "EXEC(@s);\n",
+    # the text of the variable is as long as the number of times it is run: nothing may be read again for each use
+    # (the text stays under 4,000 characters at the big size: a longer chain is cut, so it would not be known)
+    "one variable executed n times": lambda n: "DECLARE @s NVARCHAR(MAX) = N'" + "x" * n + "';\n" + "EXEC(@s);\n" * n,
+    "n runner calls the index reads": lambda n: lines(n, lambda i: f"EXEC sp_executesql N'SELECT {i}', N'@a int', @a = 1;\n") + "GRANT EXECUTE ON sp_executesql TO app;\n",
     "n runners with known text": lambda n: lines(n, lambda i: f"EXEC sp_executesql N'SELECT {i}';\n"),
     "n known texts with a call": lambda n: lines(n, lambda i: f"EXEC(N'EXEC sp_set_session_context N''k{i}'', N''v'', 0');\n"),
     "executed variables": lambda n: lines(n, lambda i: f"DECLARE @s NVARCHAR(MAX) = N'EXEC sp_set_session_context N''k{i}'', N''v'', 1';\nEXEC(@s);\n"),
@@ -129,7 +133,7 @@ FACT_SHAPES = {
 
 
 FACT_SIZES = {"calls in comments": 12000, "calls passed to another procedure": 6000, "one long call": 24000,
-              "procedure variables": 12000, "n assignments to one variable": 6000, "n units with the same variable": 4000, "n runners with known text": 3000, "strings that only mention the name": 12000}
+              "procedure variables": 12000, "n assignments to one variable": 6000, "n units with the same variable": 4000, "n runners with known text": 3000, "one variable executed n times": 900, "strings that only mention the name": 12000}
 
 
 @pytest.mark.parametrize("name", sorted(FACT_SHAPES))

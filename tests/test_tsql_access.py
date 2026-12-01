@@ -192,6 +192,74 @@ UNKNOWN_TEXT = [
     "CREATE PROC p @p sysname AS EXEC @p 1;",
     "DECLARE @p sysname = N'dbo.a'; SET @p = @x; EXEC @p;",
     "WITH x AS (SELECT 1 AS a) SELECT * FROM x; EXEC(@q);",
+] + [
+    # fix round 2, 1: a runner (or sp_set_session_context) the index does not read as a call
+    "CREATE PROC p @q NVARCHAR(MAX) AS sp_executesql @q;",
+    "CREATE PROC p @q NVARCHAR(MAX) AS\nsp_executesql @q;",
+    "CREATE PROC p @q NVARCHAR(MAX) AS sp_MSforeachdb @q;",
+    "CREATE PROC p @q NVARCHAR(MAX) AS sys.sp_executesql @q;",
+    "CREATE PROC p @q NVARCHAR(MAX) AS [sp_executesql] @q;",
+    "CREATE PROC p @q NVARCHAR(MAX) AS [sys].[sp_executesql] @q;",
+    "CREATE PROC p @q NVARCHAR(MAX) AS \"sp_executesql\" @q;",
+    "CREATE PROC p AS sp_MSforeachtable N'SELECT 1';",
+    "CREATE PROC p @h int AS sp_prepare @h OUTPUT, N'', N'SELECT 1';",
+    "CREATE PROC p AS sp_add_jobstep N'j', 1, N's', N'TSQL', N'SELECT 1';",
+    "CREATE PROC p AS sp_set_session_context N'role', 1, 1;",
+    "IF 1 = 1 sp_executesql N'SELECT 1';",
+    "IF 1 = 1 SELECT 1 ELSE sp_executesql @q;",
+    "lbl: sp_executesql N'SELECT 1';",
+    "BEGIN sp_executesql @q END",
+    "SELECT CASE WHEN 1 = 1 THEN sp_executesql END;",
+    "SELECT CASE WHEN 1 = 1 THEN 2 ELSE sp_executesql",
+    "SELECT * FROM (SELECT sp_executesql",
+    "SELECT 1 FROM sp_executesql;",
+    "GRANT EXECUTE ON dbo.p TO sp_executesql;",
+    "SELECT 1 WHERE (sp_prepexec @x",
+    # 2: line ends in the text that is run
+    "EXEC(N'-- x' + CHAR(13) + N'EXEC sp_set_session_context N''role'', 1, 0');",
+    "EXEC(N'-- x' + NCHAR(13) + N'EXEC sp_set_session_context N''role'', 1, 0');",
+    "EXEC(N'-- x' + CHAR(13));",
+    "EXEC(N'SELECT 1' + CHAR(13) + N'SELECT 2');",
+    "DECLARE @s nvarchar(200) = N'-- x' + CHAR(13) + N'SELECT 1'; EXEC(@s);",
+    "EXEC(N'-- x' + CHAR(11) + N'SELECT 1');",
+    "EXEC(N'-- x' + CHAR(12) + N'SELECT 1');",
+    "EXEC(N'-- x' + CHAR(28) + N'SELECT 1');",
+    "EXEC(N'-- x' + CHAR(29) + N'SELECT 1');",
+    "EXEC(N'-- x' + CHAR(30) + N'SELECT 1');",
+    "EXEC(N'-- x' + NCHAR(133) + N'SELECT 1');",
+    "EXEC(N'-- x' + NCHAR(8232) + N'SELECT 1');",
+    "EXEC(N'-- x' + NCHAR(8233) + N'SELECT 1');",
+    # 3: a variable that is too short for its text, or not a type that can be shown to hold it
+    "DECLARE @s NVARCHAR(10) = N'SELECT 1 FROM t'; EXEC(@s);",
+    "DECLARE @s NVARCHAR(40) = N'EXEC sp_set_session_context N''role'', 1, 1'; EXEC(@s);",
+    "DECLARE @s NVARCHAR(14) = N'SELECT 1 FROM t'; EXEC(@s);",
+    "DECLARE @s NVARCHAR = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s NCHAR(5) = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s VARCHAR(5) = 'SELECT 1'; EXEC(@s);",
+    "DECLARE @s VARCHAR(100) = N'SELECT ''" + chr(233) + "'''; EXEC(@s);",
+    "DECLARE @s SYSNAME = N'" + "x" * 129 + "'; EXEC(@s);",
+    "DECLARE @s NVARCHAR(10) = N'" + chr(0x1F600) * 6 + "'; EXEC(@s);",
+    "DECLARE @s XML = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s NTEXT = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s dbo.mytype = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s sql_variant = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s NVARCHAR(abc) = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s NVARCHAR(MAX) = N'SELECT 1'; DECLARE @s NVARCHAR(MAX); EXEC(@s);",
+    "EXEC(N'" + "a" * 3000 + "' + N'" + "b" * 1500 + "');",
+    "EXEC(N'" + "a" * 4000 + "' + N'b');",
+    "DECLARE @s NVARCHAR(MAX) = N'" + "a" * 3000 + "' + N'" + "b" * 1500 + "'; EXEC(@s);",
+    "EXEC(CONCAT(N'" + "a" * 3000 + "', N'" + "b" * 1500 + "'));",
+    # 4: keys that are not one plain literal of at most 128 characters
+    "EXEC sp_set_session_context N'ro' + N'le', 1, 1;",
+    "EXEC sp_set_session_context CAST(N'other' AS nvarchar(10)), 1, 1;",
+    "EXEC sp_set_session_context N'other' COLLATE Latin1_General_CI_AS, 1, 1;",
+    "EXEC sp_set_session_context N'" + "k" * 129 + "', 1, 1;",
+    "EXEC sp_set_session_context @key = (N'other'), @value = 1;",
+    "EXEC sp_set_session_context CONCAT(N'ot', N'her'), 1, 1;",
+    "EXEC sp_set_session_context CONVERT(nvarchar(10), N'other'), 1, 1;",
+    "EXEC(N'EXEC sp_set_session_context N''ro'' + N''le'', 1, 1');",
+    "EXEC(N'EXEC sp_set_session_context CAST(N''other'' AS nvarchar(10)), 1, 1');",
+    "EXEC(N'EXEC sp_set_session_context N''" + "k" * 129 + "'', 1, 1');",
 ]
 KNOWN_TEXT = [
     "EXEC(N'SELECT 1');",
@@ -211,6 +279,34 @@ KNOWN_TEXT = [
     "SELECT 1;",
     "DECLARE @s nvarchar(100) = N'SELECT 1'; EXEC(@s); EXEC(@s);",
     "GRANT EXECUTE ON dbo.p TO app; EXEC dbo.p @x = 1; CREATE PROC q WITH EXECUTE AS OWNER AS SELECT 1;",
+    # fix round 2: a runner named as a permission, or in a string or comment, is not a call
+    "GRANT EXECUTE ON sp_executesql TO app;",
+    "GRANT EXECUTE ON OBJECT::sys.sp_executesql TO app;",
+    "DENY EXECUTE ON [sys].[sp_prepare] TO app;",
+    "REVOKE EXECUTE ON sp_MSforeachdb FROM app;",
+    "GRANT EXECUTE ON sys.sp_set_session_context TO app;",
+    "PRINT 'sp_executesql @q'; -- sp_executesql @q",
+    "SELECT 'sp_set_session_context' AS n; /* sp_prepexec */ SELECT 1;",
+    # line ends that are ordinary: CRLF (also when the CR ends one literal and the LF starts the next)
+    "EXEC(N'-- x' + CHAR(13) + CHAR(10) + N'SELECT 1');",
+    "EXEC(N'-- x' + CHAR(13) + N'' + CHAR(10) + N'SELECT 1');",
+    "EXEC(N'-- x' + CHAR(10) + N'SELECT 1');",
+    # a variable that can hold the whole text
+    "DECLARE @s NVARCHAR(8) = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s NVARCHAR(40) = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s NVARCHAR(MAX) = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s [nvarchar](20) = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s NCHAR(8) = N'SELECT 1'; EXEC(@s);",
+    "DECLARE @s SYSNAME = N'" + "x" * 128 + "'; EXEC(@s);",
+    "DECLARE @s VARCHAR(8) = 'SELECT 1'; EXEC(@s);",
+    "DECLARE @s VARCHAR(MAX) = 'SELECT 1'; EXEC(@s);",
+    "DECLARE @s NVARCHAR(10) = N'" + chr(0x1F600) * 5 + "'; EXEC(@s);",
+    "DECLARE @a INT, @s NVARCHAR(8) = N'SELECT 1', @b INT; EXEC(@s);",
+    "EXEC(N'" + "a" * 5000 + "');",
+    "EXEC(N'" + "a" * 3000 + "' + N'" + "b" * 900 + "');",
+    # a bare runner that the index does read (a statement of its own after ELSE or BEGIN) and whose text is known
+    "BEGIN sp_executesql N'SELECT 1' END",
+    "IF 1 = 1 SELECT 1 ELSE sp_executesql N'SELECT 1';",
 ]
 
 
@@ -224,6 +320,48 @@ def test_executed_text_that_is_not_known_removes_every_key(tmp_path, text):
 def test_executed_text_that_is_known_keeps_the_keys(tmp_path, text):
     assert _facts(tmp_path, a=RO + text + "\n").values["readonly_context_keys"] == {"role"}
     assert not _has(tmp_path, TEST, "TSQL-AUTHZ-004", a=RO + text + "\n")
+
+
+def test_a_unit_that_cannot_be_found_makes_its_text_not_known(tmp_path):
+    """Without an END the unit of the module cannot be found (unit_span falls back to the whole file), so a variable
+    that looks known there is not."""
+    text = "CREATE PROC p AS\nBEGIN\nDECLARE @s nvarchar(100) = N'SELECT 1';\nEXEC(@s)\nGO\n"
+    assert _facts(tmp_path, a=RO + "\nGO\n" + text).values["readonly_context_keys"] == set()
+    ok = "CREATE PROC p AS\nBEGIN\nDECLARE @s nvarchar(100) = N'SELECT 1';\nEXEC(@s)\nEND\nGO\n"
+    assert _facts(tmp_path, a=RO + "\nGO\n" + ok).values["readonly_context_keys"] == {"role"}
+
+
+@pytest.mark.parametrize("sep", ["\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_a_line_end_in_the_source_ends_a_comment_for_the_scan(tmp_path, sep):
+    """The scan splits the source at every character Python's splitlines does, so a call after a `--` comment and
+    such a character is code to it (and is found): nothing hides there."""
+    text = "-- c" + sep + "EXEC sp_set_session_context N'role', 1, 0;\n"
+    assert _facts(tmp_path, a=RO, b=text).values["readonly_context_keys"] == set()
+
+
+def test_key_of_128_characters_is_a_key_and_one_longer_is_not(tmp_path):
+    ok = "EXEC sp_set_session_context N'" + "k" * 128 + "', 1, 1;\n"
+    assert _facts(tmp_path, a=ok).values["readonly_context_keys"] == {"k" * 128}
+    assert _facts(tmp_path, a=RO + ok.replace("k" * 128, "k" * 129)).values["readonly_context_keys"] == set()
+
+
+def test_a_text_through_a_wide_enough_variable_keeps_the_check_off_and_a_short_one_does_not(tmp_path):
+    """The text in the variable is cut at the declared length: a call at the end of it could lose `, 1` and set
+    the key. A text that fits is fully known (no call: the key stays read-only); one character too short is not."""
+    fits = "DECLARE @s NVARCHAR(15) = N'SELECT 1 FROM t'; EXEC(@s);\n"
+    short = fits.replace("(15)", "(14)")
+    assert not _has(tmp_path, TEST, "TSQL-AUTHZ-004", a=RO, b=fits)
+    assert _has(tmp_path, TEST, "TSQL-AUTHZ-004", a=RO, b=short)
+
+
+def test_the_text_that_the_short_variable_cuts_is_not_why_the_check_was_reported(tmp_path):
+    """3a7fb77 reported NVARCHAR(40) because the text calls the procedure with the key (a call in text that is run
+    removes its key whatever @read_only says), not because the variable is short; a text with no call shows it."""
+    with_call = "DECLARE @s NVARCHAR(100) = N'EXEC sp_set_session_context N''role'', 1, 1'; EXEC(@s);\n"
+    assert _has(tmp_path, TEST, "TSQL-AUTHZ-004", a=RO, b=with_call)
+    assert _facts(tmp_path, a=RO, b=with_call).values["readonly_context_keys"] == set()
+    other = with_call.replace("role", "other")
+    assert _facts(tmp_path, a=RO, b=other).values["readonly_context_keys"] == {"role"}
 
 
 def test_known_text_in_a_variable_does_not_count_in_another_unit(tmp_path):

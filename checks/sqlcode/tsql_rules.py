@@ -1501,7 +1501,7 @@ def _run_call_key(run: Run, hit: _Hit) -> str | None:
             seg = run.cm[a:e]
             if "\x00" in seg:
                 return None
-            return tsql_access.operand_text(seg)
+            return tsql_access.literal_key(seg)
         if name is None:
             plain += 1
     return None
@@ -1560,7 +1560,7 @@ def _executed_texts(view: FileView, idx, acc: _Keys) -> None:
     EXEC @proc (all its values must be literals). The `?` of sp_MSforeachdb and sp_MSforeachtable is replaced by
     a name when they run, so a text with one is not known. A fully known text removes the keys its own calls set,
     read with the same Run as the rules (a name made with CHAR(n) or a split literal is found there)."""
-    if view.degraded or tsql_access.stray_exec(view):
+    if view.degraded or tsql_access.stray_exec(view) or tsql_access.unread_runner(view):
         acc.all_gone = True                    # a string or comment that never closes: the text is not read in full
         return
     ranges = [(a, b, False) for a, b in idx._ex_span]
