@@ -28,6 +28,10 @@ SAFE = [
     "EXEC xp_logevent 60000, 'x', 'ERROR';", "INSERT INTO dbo.error_log (m) VALUES (1);",
     "INSERT INTO audit_trail SELECT 1;", "EXEC dbo.sp_ErrorLog;", "RAISERROR('x', @sev, 1);",
     "EXEC srv.db.dbo.usp_TraceIt;", "RAISERROR('x %s', 11, 1, @a);", "THROW",
+    "RAISERROR('x', CAST(16 AS INT), 1);", "RAISERROR('x', ((16)), 1);", "RAISERROR('x', - -16, 1);",
+    "RAISERROR('x', 10, 1) WITH NOWAIT, LOG;", "INSERT INTO dbo.ErrorLog (m) VALUES (1);",
+    "INSERT INTO [dbo].[AuditTrail] SELECT 1;", "EXEC dbo.[Log Error];", "EXEC dbo.LOGError;",
+    "EXEC dbo.usp_HandleError;", "IF @x = 1 THROW;",
 ]
 UNSAFE = [
     "ROLLBACK;", "PRINT 'THROW;';", "RAISERROR('x', 10, 1);", "EXEC dbo.catalog_sync;", "SET @a = 1;",
@@ -36,7 +40,15 @@ UNSAFE = [
     "RAISERROR('x', (5), 1);", "IF @@TRANCOUNT > 0 ROLLBACK;", "DECLARE @z INT = 1;", "EXEC dbo.LOGERROR;",
     "EXEC sp_executesql N'x';", "SELECT 'RAISERROR(''x'', 16, 1)';", "SELECT 1 AS throw;",
     "INSERT INTO t SELECT ERROR_MESSAGE();", "EXEC dbo.login;", "SELECT NULL AS x;", "RETURN @rc;",
+    "RAISERROR('x', -16, 1);", "RAISERROR('x', CAST(10 AS INT), 1);", "RAISERROR('x', ((0)), 1);",
+    "RAISERROR('x', 10, 1) WITH SETERROR;", "EXEC audit.DoIt;", "EXEC dbo.usp_Log2;", "EXEC dbo.usp_logerror;",
+    "INSERT INTO dbo.UserLogins VALUES (1);", "INSERT INTO dbo.Catalog VALUES (1);", "INSERT INTO #log VALUES (1);",
+    "SELECT throw FROM t;", "EXEC dbo.syslog;", "EXEC dbo.Logistics;", "EXEC @p;", "EXEC('INSERT INTO error_log VALUES (1)');",
 ]
+# a nested TRY inside the body: what it holds and what that does to the block around it (a THROW or a
+# RAISERROR there is caught by the nested CATCH; logging there is still logging)
+TRY_BODIES = [("SELECT 1;", None), ("THROW;", "raise"), ("RAISERROR('x', 16, 1);", "raise"),
+              ("EXEC dbo.usp_LogError;", "log"), ("INSERT INTO dbo.error_log VALUES (1);", "log")]
 # (text, contains a RETURN that always runs)
 EMPTY = [("", F), (";", F), ("SELECT NULL;", F), ("SELECT NULL", F), ("RETURN;", T), ("RETURN 0;", T),
          ("RETURN (-1);", T), ("RETURN", T), ("SELECT NULL; RETURN 1;", T), ("RETURN -1", T)]
@@ -61,7 +73,7 @@ class Block:
             elif r < 0.78:
                 self.parts.append(("R", rng.random() < 0.5))
             elif r < 0.88 and depth < 3:
-                self.parts.append(("K", Block(rng, depth + 1)))
+                self.parts.append(("K", Block(rng, depth + 1), rng.choice(TRY_BODIES)))
             elif r < 0.94:
                 self.parts.append(("C", rng.choice(DECOYS)))
             else:
@@ -89,13 +101,15 @@ class Block:
                     dead = True
             elif kind == "K":
                 empty = False
+                safe = safe or (p[2][1] == "log" and not dead)
         return empty, not safe
 
 
 def render(rng, block, lines, level, found):
     pad = "  " * level
     lines.append(pad + "BEGIN CATCH")
-    found.append((len(lines), block))
+    entry = [len(lines), block, None]
+    found.append(entry)
     for p in block.parts:
         kind = p[0]
         if kind in ("S", "E"):
@@ -109,10 +123,11 @@ def render(rng, block, lines, level, found):
             lines.append(pad + ("  IF @x = 1 RETURN;" if p[1] else "  RETURN;"))
         else:
             lines.append(pad + "  BEGIN TRY")
-            lines.append(pad + "    SELECT 1;")
+            lines.append(pad + "    " + p[2][0])
             lines.append(pad + "  END TRY")
             render(rng, p[1], lines, level + 1, found)
     lines.append(pad + "END CATCH")
+    entry[2] = len(lines)
 
 
 def build(seed):
@@ -123,30 +138,36 @@ def build(seed):
         lines += ["  BEGIN TRY", "    SELECT 1;", "  END TRY"]
         render(rng, Block(rng, 0), lines, 1, found)
     lines += ["END", "GO", ""]
-    return "\n".join(lines), found
+    if rng.random() < 0.3:
+        # cut the file at a line: a block whose END CATCH is gone cannot be read
+        lines = lines[:rng.randint(4, len(lines) - 1)]
+    cut = len(lines)
+    return "\n".join(lines), [(ln, block, end is None or end > cut) for ln, block, end in found if ln <= cut]
 
 
 @pytest.mark.parametrize("seed", range(80))
 def test_random_catch_blocks(seed):
     text, found = build(seed)
     got = {rid: lines_of(rid, text) for rid in ("TSQL-EXC-001", "TSQL-EXC-002")}
-    for ln, block in found:
-        want1, want2 = block.expected()
+    for ln, block, unclosed in found:
+        want1, want2 = (True, True) if unclosed else block.expected()      # an unclosed block is kept
         assert (ln in got["TSQL-EXC-001"]) is want1, (seed, ln, text)
         assert (ln in got["TSQL-EXC-002"]) is want2, (seed, ln, text)
-    allowed = {ln for ln, _ in found}
+    allowed = {ln for ln, _b, _u in found}
     assert got["TSQL-EXC-001"] <= allowed and got["TSQL-EXC-002"] <= allowed
 
 
 def test_random_catch_blocks_reach_every_outcome():
     seen = {}
     nested = 0
+    cut = 0
     for seed in range(80):
         _text, found = build(seed)
-        for _ln, block in found:
+        for _ln, block, unclosed in found:
             seen[block.expected()] = seen.get(block.expected(), 0) + 1
             nested += any(p[0] == "K" for p in block.parts)
-    assert set(seen) == {(T, T), (F, T), (F, F)} and min(seen.values()) >= 20 and nested >= 20, (seen, nested)
+            cut += unclosed
+    assert set(seen) == {(T, T), (F, T), (F, F)} and min(seen.values()) >= 20 and nested >= 20 and cut >= 10, (seen, nested, cut)
 
 
 # -- error text ------------------------------------------------------------------------------
@@ -169,7 +190,19 @@ OUT_TEMPLATES = [
     ("SELECT 'x {c}';", F), ("PRINT 'x {c}';", F), ("-- SELECT {c};", F), ("RAISERROR({c}, 16, 1);", F),
     ("SELECT x FROM t WHERE y IN (SELECT {c});", F), ("SELECT @m = {c}, @n = 1;", F),
     ("UPDATE t SET a = {c};", F), ("SELECT x FROM t ORDER BY {c};", F),
+    ("SELECT CASE WHEN CASE WHEN 1 = 1 THEN 1 END = 1 THEN {c} END;", T),
+    ("SELECT CASE WHEN 1 = 1 THEN CASE WHEN 2 = 2 THEN {c} END END;", T),
+    ("SELECT CASE WHEN 1 = 1 THEN CASE WHEN {c} IS NULL THEN 1 END END;", F),
+    ("SELECT CASE WHEN 1 = 1 THEN 'a' END + {c};", T), ("SELECT LEFT({c}, 10) AS m;", T), ("SELECT UPPER(REPLACE({c}, 'a', 'b'));", T),
+    ("SELECT CHARINDEX('a', {c});", F), ("SELECT DATALENGTH({c});", F), ("UPDATE t SET @e = {c};", T),
+    ("SELECT @e = {c} FROM t;", T), ("SELECT @e = CONVERT(NVARCHAR(100), {c}), @m = 1;", T),
+    ("SELECT x FROM t WHERE EXISTS (SELECT 1 WHERE {c} IS NOT NULL);", F), ("SELECT * FROM t JOIN u ON u.a = {c};", F),
+    ("DECLARE c CURSOR FOR SELECT {c};", F), ("SELECT (SELECT TOP 1 {c}) AS m;", T), ("PRINT ({c});", T),
 ]
+# the value may reach the caller or may not: a function the scanner does not know, a derived table, a CTE
+MAYBE_TEMPLATES = ["SELECT SOUNDEX({c});", "SELECT dbo.fn_mask({c});", "SELECT m FROM (SELECT {c} AS m) d;",
+                   "SELECT * FROM t CROSS APPLY (SELECT {c} AS m) a;", "PRINT dbo.fn_mask({c});", "SELECT IIF(1 = 1, {c}, 'x');",
+                   ";WITH q AS (SELECT {c} AS m) SELECT m FROM q;", "SELECT @e = m FROM (SELECT {c} AS m) d;"]
 
 
 @pytest.mark.parametrize("seed", range(60))
@@ -180,6 +213,8 @@ def test_random_error_text_statements(seed):
         row = []
         for _ in range(rng.choice([1, 1, 1, 2])):
             tpl, returned = rng.choice(OUT_TEMPLATES)
+            if rng.random() < 0.15:
+                tpl, returned = rng.choice(MAYBE_TEMPLATES), T          # kept, as REVIEW
             if rng.random() < 0.2:
                 c, returned = rng.choice(OTHER), False       # not one of the three calls
             else:
@@ -212,7 +247,17 @@ SECRET_TEMPLATES = [
     ("PRINT LEN({s});", F), ("SELECT {s};", F), ("SET @a = {s};", F), ("PRINT 'a {s}';", F), ("-- PRINT {s};", F),
     ("INSERT INTO app_log (m) SELECT 1 FROM t JOIN u ON u.a = {s};", F), ("EXEC dbo.usp_Do {s};", F),
     ("INSERT INTO #log (m) VALUES ({s});", F), ("INSERT INTO app_log (m) SELECT COUNT(*) FROM t WHERE y = {s};", F),
+    ("INSERT INTO dbo.AuditLog (m) VALUES ({s});", T), ("INSERT INTO [dbo].[ErrorLog] SELECT {s};", T),
+    ("INSERT INTO dbo.TraceEvents (m) VALUES (1), ({s});", T), ("INSERT INTO dbo.UserLogins (m) VALUES ({s});", F),
+    ("INSERT INTO dbo.Catalog VALUES ({s});", F), ("INSERT INTO app_log (m) SELECT 'x' AS token, {s};", T),
+    ("INSERT INTO app_log (m) SELECT 'x' AS token;", F), ("INSERT INTO audit_log (m) SELECT t.m FROM tokens t;", F),
+    ("PRINT HASHBYTES('SHA2_256', {s});", F), ("PRINT CASE WHEN {s} IS NULL THEN 'n' ELSE 'y' END;", F),
+    ("PRINT CASE WHEN 1 = 1 THEN {s} END;", T), ("RAISERROR('a %s %s', 16, 1, @a, {s});", T),
+    ("INSERT INTO app_log (m) VALUES (CASE WHEN {s} IS NULL THEN 1 END);", F),
+    ("INSERT INTO app_log (m) SELECT CASE WHEN 1 = 1 THEN {s} END;", T),
 ]
+MAYBE_SECRET = ["PRINT SOUNDEX({s});", "PRINT dbo.fn_mask({s});", "INSERT INTO app_log (m) SELECT dbo.fn_clean({s});",
+                "INSERT INTO app_log (m) SELECT m FROM (SELECT {s} AS m) d;", "RAISERROR('x %s', 16, 1, dbo.fn_mask({s}));"]
 SECRETS = ["@password", "@user_token", "@api_key", "@secret", "@pwd", "@passwd", "@db_apikey"]
 PLAIN = ["@password_hash", "@token_len", "@pwd_mask", "@masked_token", "@x", "@name", "@secret_hashed"]
 
@@ -225,6 +270,8 @@ def test_random_secret_statements(seed):
         row = []
         for _ in range(rng.choice([1, 1, 1, 2])):
             tpl, leaks = rng.choice(SECRET_TEMPLATES)
+            if rng.random() < 0.1:
+                tpl, leaks = rng.choice(MAYBE_SECRET), T                # kept, as REVIEW
             if rng.random() < 0.25:
                 s, leaks = rng.choice(PLAIN), False          # a name that is not a secret
             else:
@@ -242,3 +289,68 @@ def test_random_secret_statements(seed):
 
 def test_random_secret_templates_reach_both_outcomes():
     assert {r for _t, r in SECRET_TEMPLATES} == {T, F} and sum(r for _t, r in SECRET_TEMPLATES) >= 12
+
+
+# -- BEGIN TRAN ----------------------------------------------------------------------------------
+# a module is built from parts; each BEGIN TRAN is on its own line. It is safe when the module has a
+# BEGIN TRY (anywhere) or the last SET XACT_ABORT before it in the module is ON; words in strings and
+# comments, other options, other modules and a setting after the BEGIN TRAN do not count.
+TRAN_FORMS = ["BEGIN TRAN;", "BEGIN TRANSACTION;", "BEGIN TRAN t1;", "BEGIN TRAN t1 WITH MARK 'x';",
+              "BEGIN DISTRIBUTED TRAN;", "BEGIN DISTRIBUTED TRANSACTION;", "begin tran", "BEGIN TRANSACTION @n;"]
+SET_FORMS = [("SET XACT_ABORT ON;", T), ("SET XACT_ABORT OFF;", F), ("SET NOCOUNT, XACT_ABORT ON;", T),
+             ("SET XACT_ABORT, NOCOUNT ON;", T), ("SET NOCOUNT, XACT_ABORT OFF;", F), ("set xact_abort on", T),
+             ("SET XACT_ABORT\n    ON;", T)]
+NOISE = ["SET NOCOUNT ON;", "PRINT 'SET XACT_ABORT ON';", "-- SET XACT_ABORT ON", "/* BEGIN TRY */", "DECLARE @xact_abort INT;",
+         "SET @x = 1;", "SET XACT_ABORT_X ON;", "COMMIT TRAN;", "ROLLBACK TRANSACTION;", "SAVE TRAN s;", "PRINT 'BEGIN TRY';",
+         "SELECT 1 AS tran;", "UPDATE t SET a = 1;", "PRINT 'BEGIN TRAN';"]
+TRY_TEXT = "BEGIN TRY SELECT 1 END TRY BEGIN CATCH THROW; END CATCH"
+
+
+def build_tran(seed):
+    rng = random.Random(seed * 2750159 + 5)
+    lines = []
+    expect = {}
+    for m in range(rng.randint(1, 3)):
+        lines += [f"CREATE PROC p{m} AS", "BEGIN"]
+        n = rng.randint(2, 9)
+        parts = []
+        for _ in range(n):
+            r = rng.random()
+            if r < 0.3:
+                parts.append(("tran", rng.choice(TRAN_FORMS)))
+            elif r < 0.5:
+                parts.append(("set",) + rng.choice(SET_FORMS))
+            elif r < 0.55:
+                parts.append(("try", TRY_TEXT))
+            else:
+                parts.append(("noise", rng.choice(NOISE)))
+        has_try = any(p[0] == "try" for p in parts)
+        on = False
+        for p in parts:
+            if p[0] == "set":
+                on = p[2]
+                lines += ["  " + t for t in p[1].split("\n")]
+            elif p[0] == "tran":
+                lines.append("  " + p[1])
+                expect[len(lines)] = not (has_try or on)       # True: the rule reports it
+            else:
+                lines.append("  " + p[1])
+        lines += ["END", "GO"]
+    return "\n".join(lines) + "\n", expect
+
+
+@pytest.mark.parametrize("seed", range(80))
+def test_random_begin_tran(seed):
+    text, expect = build_tran(seed)
+    got = lines_of("TSQL-EXC-004", text)
+    for ln, want in expect.items():
+        assert (ln in got) is want, (seed, ln, text)
+    assert got <= set(expect), (seed, text)
+
+
+def test_random_begin_tran_reaches_both_outcomes():
+    seen = {T: 0, F: 0}
+    for seed in range(80):
+        for want in build_tran(seed)[1].values():
+            seen[want] += 1
+    assert min(seen.values()) >= 40, seen
