@@ -156,7 +156,7 @@ def test_many_modules_with_out_parameters():
     def make(n):
         return "".join(f"CREATE PROC p{i} @e NVARCHAR(100) OUTPUT AS\nBEGIN\n  SET @e = ERROR_MESSAGE();\nEND\nGO\n"
                        for i in range(n))
-    assert_growth(make, scan("TSQL-EXC-003"), small=1000, big=4000, slack=0.1)
+    assert_growth(make, scan("TSQL-EXC-003"), small=2000, big=8000, slack=0.1)
 
 
 def test_one_module_with_many_parameters_and_assignments():
