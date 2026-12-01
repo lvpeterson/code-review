@@ -10,16 +10,18 @@ joined with +); everything else is a post-check answering from the index with bi
 """
 from __future__ import annotations
 
+import bisect
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from checks.sqlcode.common import in_string, unit_span
-from checks.sqlcode import tsql_errors
+from checks.sqlcode import tsql_access, tsql_errors
 from checks.sqlcode.dialect import classify_project
 from checks.sqlcode.engine import (
-    POST_CHECKS, FileView, ProjectFacts, Rule, ScanOutcome, SqlHit, scan_files,
+    POST_CHECKS, FileView, ProjectFacts, Rule, ScanOutcome, SqlHit, build_file_view, scan_files,
 )
+from checks.sqlcode.files import read_sql_text
 from checks.sqlcode.tsql_dialect import _OBJECT_TYPES, TSQL
 from checks.sqlcode.tsql_index import (
     JOIN as _JOIN, RUNNERS, Assignment, Chain, Run, index, parse_chain, register_kind, split_word as _split_word,
@@ -70,6 +72,13 @@ _T_OA = _BOUND + _split_word("sp_OACreate")
 _T_JOB = _BOUND + _split_word("sp_add_jobstep") + "|" + _BOUND + _split_word("sp_update_jobstep")
 _T_PRIV1 = _BOUND + "(?:" + _split_word("GRANT") + "|" + _split_word("ALTER") + ")"
 _T_PRIV2 = _BOUND + "(?:" + _split_word("DROP") + "|" + _split_word("TRUNCATE") + ")"
+# TSQL-CRED-001: the words that introduce a secret (PASSWORD also ends OLD_PASSWORD, but the lookbehind of
+# _BOUND stops a match after `_`), the sp_addlinkedsrvlogin that takes it by position, and @rmtpassword
+_T_CRED = (_BOUND + "(?:" + "|".join(_split_word(w) for w in ("PASSWORD", "OLD_PASSWORD", "SECRET",
+                                                               "sp_addlinkedsrvlogin"))
+           + "|@" + _split_word("rmtpassword") + ")")
+# sp_set_session_context in a string (the project facts)
+_T_SSC = _BOUND + _split_word("sp_set_session_context")
 _SP_NONJOB = r"\bsp_(?:executesql|prepare|prepexec|msforeachdb|msforeachtable)\b"
 _SITE = _EXEC_TRIGGER + "|" + _SP_TRIGGER
 _SITE_NONJOB = _EXEC_TRIGGER + "|" + _SP_NONJOB
@@ -228,6 +237,84 @@ RULES: list[Rule] = [
          + "value, never the secret.",
          post_check="tsql_secret_output",
          block_note="A secret-named operand is in the output of this statement."),
+
+    # -- Access control and credentials (tsql_access.py; the executed-text half of CRED-001 and the
+    # project facts are below): each pattern is one short word, the post-check answers from tables ---
+    Rule("TSQL-AUTHZ-001", "Execution Context", "MEDIUM",
+         "Module header runs as OWNER, SELF or a named user (EXECUTE AS)",
+         r"(?i)\bEXEC(?:UTE)?\s+AS\b",
+         "A module that runs EXECUTE AS OWNER, SELF or a named user gives every caller that user's "
+         + "permissions inside the module; keep the module small, validate every parameter, and prefer "
+         + "EXECUTE AS CALLER with a permission granted to a role.",
+         confidence="REVIEW",
+         match_statement=True,
+         post_check="tsql_exec_as_header",
+         block_note="EXECUTE AS in the header of a procedure, function, trigger or queue is not CALLER."),
+
+    Rule("TSQL-AUTHZ-002", "Grants", "HIGH",
+         "GRANT to public or guest -- exposed to every login or user",
+         r"(?i)\bGRANT\b",
+         "A permission granted to public is held by every login and database user, and guest is open to "
+         + "any login; grant to a role or a named principal and revoke the grant from public.",
+         match_statement=True,
+         post_check="tsql_grant_public",
+         block_note="public or guest is in the TO list of this GRANT."),
+
+    Rule("TSQL-AUTHZ-003", "Grants", "HIGH",
+         "Member added to a privileged role, or CONTROL SERVER, IMPERSONATE ANY LOGIN or ALTER ANY LOGIN granted",
+         r"(?i)\b(?:GRANT|MEMBER|sp_addrolemember|sp_addsrvrolemember)\b",
+         "sysadmin, securityadmin, db_owner and db_securityadmin can take over the server or the database, "
+         + "and so can CONTROL SERVER, IMPERSONATE ANY LOGIN and ALTER ANY LOGIN; give an application account "
+         + "only the object permissions it needs.",
+         match_statement=True,
+         post_check="tsql_privileged_grant",
+         block_note="A privileged role gets a member, or a server-level permission is granted here."),
+
+    Rule("TSQL-AUTHZ-004", "Client-Controlled Identity", "HIGH",
+         "Access decision on a value the client controls (APP_NAME, HOST_NAME, CONTEXT_INFO, SESSION_CONTEXT)",
+         r"(?i)\b(?:APP_NAME|HOST_NAME|CONTEXT_INFO|SESSION_CONTEXT)\b",
+         "The client sets the application name, the host name, CONTEXT_INFO and SESSION_CONTEXT keys that are "
+         + "not read-only; do not decide access from them. Use USER_NAME(), IS_MEMBER() or a SESSION_CONTEXT "
+         + "key that only trusted code sets with @read_only = 1.",
+         confidence="REVIEW",
+         post_check="tsql_context_call",
+         block_note="The call is in a condition (IF, WHILE, WHERE, HAVING, ON, CASE, IIF, NULLIF, CHECK)."),
+
+    Rule("TSQL-AUTHZ-005", "Execution Context", "MEDIUM",
+         "EXECUTE AS USER or LOGIN without a REVERT after it, or with WITH NO REVERT",
+         r"(?i)\bEXEC(?:UTE)?\s+AS\b",
+         "A session that stays impersonated keeps the other user's permissions; REVERT after the work, "
+         + "or use a module with EXECUTE AS. WITH NO REVERT cannot be undone in the session.",
+         confidence="REVIEW",
+         match_statement=True,
+         post_check="tsql_exec_as_statement",
+         block_note="No REVERT statement after this EXECUTE AS in its unit, or WITH NO REVERT."),
+
+    Rule("TSQL-CRED-001", "Hardcoded Credentials", "HIGH",
+         "Hardcoded secret in DDL (login, user, credential, linked server, master key)",
+         "(?i)" + _T_CRED + "|" + _SITE,
+         "Do not write passwords in scripts: read them from a secrets store at deployment (a SQLCMD "
+         + "variable such as $(AppPassword) is not a secret), and rotate any that were committed.",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_cred_secret",
+         block_note="A literal secret is written in this DDL or in the SQL text that is run."),
+
+    Rule("TSQL-CRED-002", "Hardcoded Credentials", "HIGH",
+         "Secret-named variable, parameter default or argument set to a literal",
+         r"(?i)@[\w$#@]{0,200}?(?:password|passwd|pwd|secret|token|api_?key)",
+         "Do not give a password, token or key a literal value in code: read it from a secrets store "
+         + "at run time, and rotate any that were committed.",
+         post_check="tsql_secret_literal",
+         block_note="A secret-named variable gets a non-empty literal here."),
+
+    Rule("TSQL-CRED-003", "Password Policy", "MEDIUM",
+         "Login with CHECK_POLICY or CHECK_EXPIRATION turned OFF",
+         r"(?i)\bCHECK_(?:POLICY|EXPIRATION)\b",
+         "Leave CHECK_POLICY and CHECK_EXPIRATION ON so that Windows password rules and expiry apply to "
+         + "the SQL login.",
+         match_statement=True,
+         post_check="tsql_check_policy_off",
+         block_note="CHECK_POLICY or CHECK_EXPIRATION is OFF in CREATE or ALTER LOGIN."),
 ]
 
 
@@ -1087,7 +1174,238 @@ def _post_dynamic_module(match: re.Match, line_idx: int, view: FileView, facts: 
     return False
 
 
+# -- TSQL-CRED-001 in executed text ------------------------------------------------------------------
+# The keywords (see _T_CRED) in the run text of a chain; the value after each is read from the same masked
+# text and never past the end of its run-text statement (Run.statement).
+_CRED = _Family("cred", "PASSWORD|OLD_PASSWORD|SECRET|@rmtpassword|sp_addlinkedsrvlogin", _T_CRED,
+                words=(("PASSWORD",), ("OLD_PASSWORD",), ("SECRET",), ("@RMTPASSWORD",), ("SP_ADDLINKEDSRVLOGIN",)))
+# CREATE or ALTER of a login, user, application role, credential or master key at the start of a statement
+# (comments are blank in `fm`). One `\s*` and fixed words with single `\s+` between them: linear.
+_CRED_HEAD = re.compile(r"\s*(?:CREATE|ALTER)\s+(?:LOGIN|USER|APPLICATION\s+ROLE|(?:DATABASE\s+SCOPED\s+)?CREDENTIAL"
+                        r"|MASTER\s+KEY)\b", re.I)
+_FIRST_WORD = re.compile(r"\s*([A-Za-z_@#][\w$#@]*)")
+VALUE_NOTE = ("The value of the secret is not fully known (an unknown operand or the end of the text is in "
+              "it, or it is a hash); confirm that it is not a literal secret.")
+HEAD_NOTE = ("The statement that this keyword belongs to is not known here (an unknown operand or the text "
+             "before it is missing); confirm that it is DDL for a login, user, credential or master key.")
+
+
+def _statement_words() -> frozenset:
+    from checks.sqlcode.tsql_dialect import _BLOCK, _STATEMENT_KEYWORDS
+    return frozenset(_STATEMENT_KEYWORDS | _BLOCK)
+
+
+_STMT_WORDS = _statement_words()
+
+
+def _nul_offsets(run: Run) -> list[int]:
+    got = run.memo.get("cred_nuls")
+    if got is None:
+        got = []
+        i = run.text.find("\x00")
+        while i >= 0:
+            got.append(i)
+            i = run.text.find("\x00", i + 1)
+        run.memo["cred_nuls"] = got
+    return got
+
+
+def _has_nul(run: Run, lo: int, hi: int) -> bool:
+    nuls = _nul_offsets(run)
+    n = bisect.bisect_left(nuls, lo)
+    return n < len(nuls) and nuls[n] < hi or run.comment_nul(lo, hi)
+
+
+def _note(view: FileView, text: str) -> None:
+    if view.review_note is None:
+        view.review_note = text
+
+
+def _cred_head(run: Run, hit: _Hit, kw: str, start: int) -> str:
+    """"known" (the keyword belongs to DDL for a login, user, application role, credential or master key, or
+    to a call of sp_addlinkedsrvlogin), "unknown" (an unknown operand, or text that was not read, could be
+    its statement) or "other" (a statement that is something else: SELECT, UPDATE, DECLARE ...)."""
+    off = hit.off
+    if kw == "sp_addlinkedsrvlogin":
+        if _CALL_HEAD.fullmatch(run.fm, start, off) or _CALL_PREFIX.search(run.fm, max(start, off - _NEAR), off):
+            return "known"
+        return "unknown" if _has_nul(run, start, off) else "other"
+    if kw == "@rmtpassword":
+        calls = run.memo.get("cred_calls")
+        if calls is None:
+            calls = run.memo["cred_calls"] = sorted(
+                h.off for h in _hits(run, _CRED).values()
+                if h.state in ("ok", "beside") and run.cm[h.off:h.end].lower() == "sp_addlinkedsrvlogin")
+        n = bisect.bisect_left(calls, start)
+        if n < len(calls) and calls[n] < off:
+            return "known"
+        return "unknown" if _has_nul(run, start, off) else "other"
+    m = _CRED_HEAD.match(run.fm, start, off)
+    if m is not None:
+        return "unknown" if run.comment_nul(start, m.end()) else "known"
+    if _has_nul(run, start, off):
+        return "unknown"
+    w = _FIRST_WORD.match(run.fm, start, off)
+    if w is not None and w.group(1).upper() in _STMT_WORDS:
+        return "other"
+    return "unknown"
+
+
+def _cred_value(run: Run, hit: _Hit, kw: str, stmt_end: int) -> str:
+    """The verdict (tsql_access.value_verdict) of the value of the keyword in the run text, in code of the run
+    text: after `=` (blanks and comments between are skipped), or the fifth argument of sp_addlinkedsrvlogin.
+    An unknown operand between the keyword and its `=`, or a comment with one between `=` and the value,
+    turns a known secret into "mixed"; an unknown piece that stands for text that was not read is "open"."""
+    cm = run.cm
+    last = run.memo.get("cred_last")
+    if last is None:
+        last = run.memo["cred_last"] = len(cm.rstrip())
+    cuts = run.memo.get("cred_cuts")
+    if cuts is None:
+        cuts = run.memo["cred_cuts"] = frozenset(run.cuts)
+    open_end = run.open_end and stmt_end >= last and cm[:stmt_end].rstrip()[-1:] != ";"
+    if kw == "sp_addlinkedsrvlogin":
+        args, complete = tsql_access.split_args(run.fm, cm, hit.end, stmt_end)
+        plain = 0
+        for name, a, e in args:
+            if name == "@rmtpassword" or (name is None and plain == 4):
+                v = tsql_access.value_verdict(cm, a, e, False, cuts, True)
+                return "mixed" if v in ("secret", "hashed") and _has_nul(run, hit.end, a) else v
+            if name is None:
+                plain += 1
+        return "none" if complete else "mixed"
+    q = hit.end
+    while q < stmt_end and cm[q] in " \t\r\n\x00":
+        if cm[q] == "\x00" and q in cuts:
+            return "open"
+        q += 1
+    if q >= stmt_end:
+        return "open" if open_end and not _has_nul(run, hit.end, q) else "none"
+    if cm[q] != "=" or cm[q + 1:q + 2] == "=":
+        return "none"
+    p = q + 1
+    while p < stmt_end and cm[p] in " \t\r\n":
+        p += 1
+    v = tsql_access.value_verdict(cm, p, stmt_end, open_end, cuts, kw == "@rmtpassword")
+    if v in ("secret", "hashed", "mixed", "open") and (_has_nul(run, hit.end, q) or run.comment_nul(q + 1, p)):
+        return "mixed"
+    return v
+
+
+def _cred_value_in(seg: str) -> str:
+    """The verdict of `= value` at the start of `seg`, the text after a keyword that is inside a nested literal
+    or a comment of the run text (quotes un-doubled once there)."""
+    m = re.match(r"\s*=(?!=)", seg)
+    if m is None:
+        return "none"
+    return tsql_access.value_verdict(seg, m.end(), len(seg))
+
+
+_COMMENT_END = re.compile(r"\n|\*/")
+
+
+def _cred_nested(view: FileView, run: Run, hit: _Hit) -> bool:
+    """The keyword is in a nested literal or a comment of the run text: REVIEW when a literal secret (or a
+    value that could be one) follows it; sp_addlinkedsrvlogin there is always REVIEW (its arguments cannot
+    be told apart in a literal)."""
+    kw = run.text[hit.off:hit.end].lower()
+    if kw == "sp_addlinkedsrvlogin":
+        return _where_note(view, run, hit)
+    if hit.state == "nested":
+        _q, close = run.literal_span(hit.off)
+        seg = run.cm[hit.end:min(close, hit.end + 700)].replace("''", "'")
+    else:
+        stop = _COMMENT_END.search(run.text, hit.end, hit.end + 700)
+        seg = run.text[hit.end:stop.start() if stop else min(len(run.text), hit.end + 700)]
+    if _cred_value_in(seg) in ("none", "empty", "placeholder"):
+        return False
+    return _where_note(view, run, hit)
+
+
+def _judge_cred(view: FileView, run: Run, hit: _Hit, ctx: str) -> bool:
+    """TSQL-CRED-001 for one keyword of the run text. No hit: a known empty value or `$(Name)` placeholder,
+    a value made only of unknown operands, no `=` and value, a statement that is something else. In code of the
+    run text with the statement known and nothing unknown beside the keyword: normal confidence. REVIEW: the
+    keyword in a nested literal or a comment, an unknown operand beside it, the statement not known (a text
+    that continues elsewhere), a value that mixes known text and unknown operands or is cut or open, a hash, a
+    `maybe` string, an inconclusive chain."""
+    if hit.state == "partial":
+        return _where_note(view, run, hit)
+    if hit.state in ("nested", "comment"):
+        return _cred_nested(view, run, hit)
+    kw = run.cm[hit.off:hit.end].lower()
+    start, stmt_end = run.statement(hit.off)
+    verdict = _cred_value(run, hit, kw, stmt_end)
+    if verdict in ("none", "empty", "placeholder"):
+        return False
+    head = _cred_head(run, hit, kw, start)
+    if head == "other":
+        return _after_cut(view, run)
+    _where_note(view, run, hit)
+    if head == "unknown":
+        _note(view, HEAD_NOTE)
+    if verdict == "hashed":
+        _note(view, tsql_access.HASHED_NOTE)
+    elif verdict in ("mixed", "open"):
+        _note(view, VALUE_NOTE)
+    if ctx == "maybe":
+        _note(view, MAYBE_NOTE)
+    return True
+
+
+def _site_hits(match: re.Match, line_idx: int, view: FileView, fam: _Family):
+    """Every keyword of `fam` in the text that this EXEC( or runner runs directly that the rule's own trigger
+    cannot see in the source (see _site_hit), as (run, hit, positional job step)."""
+    for start, end, positional in _executed_ranges(match, line_idx, view) or ():
+        chain = parse_chain(view, start, end)
+        if not chain.segs:
+            continue
+        run = chain.run(False)
+        key = ("unseen", fam.key)
+        unseen = run.memo.get(key)
+        if unseen is None:
+            cm = view.joined_cm
+            unseen = run.memo[key] = [h for pos, h in _hits(run, fam).items()
+                                      if fam.visible.match(cm, pos) is None]
+        for h in unseen:
+            yield run, h, positional
+
+
+def _post_cred_secret(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """TSQL-CRED-001: a literal secret in DDL, in code (tsql_access.cred_code) or in the SQL text that is run
+    (_judge_cred), or at a run site for a keyword the source trigger cannot see."""
+    if _is_site(match):
+        for run, hit, positional in _site_hits(match, line_idx, view, _CRED):
+            view.review_note = None
+            if _judge_cred(view, run, hit, "executed"):
+                return _keep(view, positional)
+        return False
+    pos = _pos(match, line_idx, view)
+    ctx = _context(match, line_idx, view)
+    if ctx == "inert":
+        return False
+    if ctx == "code":
+        return tsql_access.cred_code(view, line_idx, pos)
+    run, hit = _find_hit(match, line_idx, view, _CRED)
+    if run is None:
+        view.review_note = UNRESOLVED_NOTE
+        return True
+    if hit is None:
+        return False
+    if ctx == "executed":
+        _job_step_note(index(view), pos, view)
+    return _judge_cred(view, run, hit, ctx)
+
+
 POST_CHECKS.update({
+    "tsql_exec_as_header":       tsql_access.post_exec_as_header,
+    "tsql_exec_as_statement":    tsql_access.post_exec_as_statement,
+    "tsql_grant_public":         tsql_access.post_grant_public,
+    "tsql_privileged_grant":     tsql_access.post_privileged_grant,
+    "tsql_context_call":         tsql_access.post_context_call,
+    "tsql_cred_secret":          _post_cred_secret,
+    "tsql_secret_literal":       tsql_access.post_secret_literal,
+    "tsql_check_policy_off":     tsql_access.post_check_policy_off,
     "tsql_live":                 _post_live,
     "tsql_executed_string":      _post_executed_string,
     "tsql_cmd_name":             _post_cmd_name,
@@ -1108,9 +1426,171 @@ POST_CHECKS.update({
 })
 
 
+# -- Project facts ---------------------------------------------------------------------------------------
+# values["readonly_context_keys"]: each SESSION_CONTEXT key (spelled exactly) that every call of
+# sp_set_session_context in the project that could set it sets with a literal key and @read_only = 1.
+# values["incomplete"] = {"1"}: a file could not be read, has a line the scan does not read, or ends inside a
+# string or comment, so a call could be hidden; nothing is suppressed project-wide then (the rules check it).
+# Every file is read and masked once, by engine.load_file_view (the code the scan uses), and read through the
+# same index. The calls are found in four places:
+#   1. in code: the name as a token (tsql_access.session_calls): the key must be one literal and @read_only
+#      exactly 1 (named, or the third argument); a mention that is not a call removes every key;
+#   2. EXEC @proc: a variable that is not assigned only literals without `session_context` removes every key;
+#   3. in a string that is executed, or may be (string_context): the call is read from the run text and the
+#      key it sets is removed (a call in text that is run cannot be trusted, whatever @read_only says); a call
+#      that cannot be read (no literal key, an unknown operand beside the name, a name in a doubly nested
+#      literal) removes every key. A name only in a comment or an inert string does not count;
+#   4. a name the source trigger cannot see in an EXEC( or a runner (built with CHAR(n) or over more joins
+#      than the trigger reads) removes every key.
+# A name built from an unknown operand (N'sp_set_' + @x) is not found: a limit.
+_SSC = _Family("ssc", "sp_set_session_context", _T_SSC, words=(("SP_SET_SESSION_CONTEXT",),))
+_SSC_RE = re.compile(_T_SSC, re.I)
+_IGNORABLE = re.compile(r"\s*(?:GRANT|DENY|REVOKE)\b", re.I)
+
+
+class _Keys:
+    """The keys of the project: key -> every call that could set it uses @read_only = 1 so far."""
+
+    def __init__(self):
+        self.keys: dict[str, bool] = {}
+        self.all_gone = False
+
+    def add(self, key: str | None, read_only: bool) -> None:
+        if key is None:
+            self.all_gone = True
+        else:
+            self.keys[key] = self.keys.get(key, True) and read_only
+
+    def result(self) -> set[str]:
+        return set() if self.all_gone else {k for k, ok in self.keys.items() if ok}
+
+
+def _context_pos(view: FileView, pos: int, line_idx: int) -> str:
+    """string_context of the string that holds `pos` (see _context, which takes a match)."""
+    idx = index(view)
+    route = idx.string_route(pos)
+    if route != "unit":
+        return route
+    lo, hi = unit_span(view, line_idx)
+    return idx.string_context(pos, lo, hi)
+
+
+def _run_call_key(run: Run, hit: _Hit) -> str | None:
+    """The literal key of the sp_set_session_context call that begins at `hit` in the run text: the argument
+    @key or the first one written without a name, when it is one literal with nothing unknown in it."""
+    _start, stmt_end = run.statement(hit.off)
+    args, _complete = tsql_access.split_args(run.fm, run.cm, hit.end, stmt_end)
+    plain = 0
+    for name, a, e in args:
+        if name == "@key" or (name is None and plain == 0 and not any(n == "@key" for n, _a, _e in args)):
+            seg = run.cm[a:e]
+            if "\x00" in seg:
+                return None
+            return tsql_access.operand_text(seg)
+        if name is None:
+            plain += 1
+    return None
+
+
+def _string_mentions(view: FileView, idx, acc: _Keys) -> None:
+    """Step 3: the name inside a string literal (the source trigger finds it, also split over literals)."""
+    cm = view.joined_cm
+    for m in _SSC_RE.finditer(cm):
+        pos = m.start()
+        if not in_string(view, pos):
+            continue
+        line_idx = bisect.bisect_right(view.offsets, pos) - 1
+        ctx = _context_pos(view, pos, line_idx)
+        if ctx == "inert":
+            continue
+        run = idx.run_at(pos, line_idx)
+        if run is None or pos not in run.by_src:
+            acc.all_gone = True
+            continue
+        hit = _hits(run, _SSC).get(pos)
+        if hit is None:
+            if run.after_cut:
+                acc.all_gone = True
+            continue
+        if hit.state == "comment":
+            if run.comment_nul(0, len(run.text)):
+                acc.all_gone = True            # an unknown operand can end the comment
+            continue
+        if hit.state != "ok":
+            acc.all_gone = True                # nested, beside an unknown operand, or cut
+            continue
+        start, _end = run.statement(hit.off)
+        if _IGNORABLE.match(run.fm, start, hit.off) and not run.comment_nul(start, hit.off) and not run.after_cut:
+            continue                           # GRANT EXECUTE ON sp_set_session_context ...
+        key = _run_call_key(run, hit)
+        if key is None:
+            acc.all_gone = True
+        else:
+            acc.keys[key] = False              # a call in text that is run is never trusted
+
+
+def _run_sites(view: FileView, idx, acc: _Keys) -> None:
+    """Step 4: a name in the text of an EXEC( or runner that the source trigger does not see."""
+    ranges = list(idx._ex_span)
+    for call in idx.calls:
+        if call.name in RUNNERS:
+            ranges.extend((a.start, a.end) for a in idx.executed_args(call))
+    cm = view.joined_cm
+    for s, e in ranges:
+        chain = parse_chain(view, s, e)
+        if not chain.segs or ("session_context" not in chain.runtext.lower() and not chain.cuts):
+            continue
+        run = chain.run(False)
+        if any(_SSC.visible.match(cm, pos) is None for pos in _hits(run, _SSC)):
+            acc.all_gone = True
+            return
+
+
+def _file_facts(view: FileView, acc: _Keys) -> None:
+    idx = index(view)
+    for key, read_only in tsql_access.session_calls(view):
+        acc.add(key, read_only)
+    for var in tsql_access.procedure_variables(view):
+        texts = tsql_access.variable_texts(view, var)
+        if texts is None or any("session_context" in t.lower() for t in texts):
+            acc.all_gone = True                # EXEC @proc may run sp_set_session_context
+    _string_mentions(view, idx, acc)
+    _run_sites(view, idx, acc)
+
+
+# The views of the files that build_facts has loaded are kept for the scan (ProjectFacts.views), so that a file is
+# read, masked and indexed once instead of twice. A view with its index takes about 80 bytes for each character of
+# source, so what is kept is bounded: the first view is always kept (the scan needs a view of that size anyway),
+# and later ones only while all kept views together stay within this many characters of source text (about
+# 160 MB); a file past the bound is loaded again by the scan. The scan takes a view out of the dict when it
+# scans the file, so a kept view is used once.
+KEEP_VIEWS_CHARS = 2_000_000
+
+
 def build_facts(paths: list[Path]) -> ProjectFacts:
-    """Project facts for the T-SQL rules (none until Task 7)."""
-    return ProjectFacts()
+    """Project facts for the T-SQL rules: see the comment above. Linear in the size of the files."""
+    facts = ProjectFacts()
+    acc = _Keys()
+    incomplete = False
+    kept = 0
+    for path in paths:
+        try:
+            text = read_sql_text(path)
+        except Exception:
+            incomplete = True                  # unreadable: a call could be in it
+            continue
+        # any other error (masking, the index, the analysis) is raised, as the scan raises it
+        view, lines, long_idx = build_file_view(text, TSQL)
+        if not facts.views or kept + len(view.joined_cm) <= KEEP_VIEWS_CHARS:
+            kept += len(view.joined_cm)
+            facts.views[str(path)] = (view, lines, long_idx)
+        if long_idx or view.degraded or "\ufffd" in text:
+            incomplete = True                  # a line the scan skips, an open string or comment, bad bytes
+        _file_facts(view, acc)
+    facts.values["readonly_context_keys"] = acc.result()
+    if incomplete:
+        facts.values["incomplete"] = {"1"}
+    return facts
 
 
 def scan_paths(paths: list[Path]) -> ScanOutcome:

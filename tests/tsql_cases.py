@@ -57,11 +57,25 @@ SPEC: dict[str, tuple[str, str, tuple]] = {
     "TSQL-EXC-003": ("MEDIUM", "CONFIRM", ("A10", "A05", "API8", "api_surface")),
     "TSQL-EXC-004": ("MEDIUM", "REVIEW", ("A10", "A04", None, "api_surface")),
     "TSQL-LOG-003": ("MEDIUM", "CONFIRM", ("A09", "A09", None, "api_surface")),
+    "TSQL-AUTHZ-001": ("MEDIUM", "REVIEW", ("A01", "A01", "API5", "api_surface")),
+    "TSQL-AUTHZ-002": ("HIGH", "CONFIRM", ("A01", "A01", "API5", "api_surface")),
+    "TSQL-AUTHZ-003": ("HIGH", "CONFIRM", ("A01", "A01", "API5", "api_surface")),
+    "TSQL-AUTHZ-004": ("HIGH", "REVIEW", ("A01", "A01", "API5", "api_surface")),
+    "TSQL-AUTHZ-005": ("MEDIUM", "REVIEW", ("A01", "A01", "API5", "api_surface")),
+    "TSQL-CRED-001": ("HIGH", "CONFIRM", ("A07", "A07", "API2", "api_surface")),
+    "TSQL-CRED-002": ("HIGH", "CONFIRM", ("A07", "A07", "API2", "api_surface")),
+    "TSQL-CRED-003": ("MEDIUM", "CONFIRM", ("A07", "A07", "API2", "api_surface")),
 }
 
 # the category of each rule family (the part of the id between the dialect and the number)
 CATEGORIES = {"INJ": "SQL Injection", "CMD": "Command Execution", "PRIV": "Privilege Escalation",
               "INT": "Code Integrity", "EXC": "Exception Handling", "LOG": "Audit & Logging"}
+# the rules whose category is not the one of their family (Task 7: the families AUTHZ and CRED hold
+# several categories)
+CATEGORY_BY_ID = {"TSQL-AUTHZ-001": "Execution Context", "TSQL-AUTHZ-002": "Grants", "TSQL-AUTHZ-003": "Grants",
+                  "TSQL-AUTHZ-004": "Client-Controlled Identity", "TSQL-AUTHZ-005": "Execution Context",
+                  "TSQL-CRED-001": "Hardcoded Credentials", "TSQL-CRED-002": "Hardcoded Credentials",
+                  "TSQL-CRED-003": "Password Policy"}
 
 CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INJ-001", proc("  EXEC('SELECT * FROM t WHERE n = ''' + @p + '''');\n"), True),
@@ -190,6 +204,38 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-LOG-003", proc("  PRINT 'password reset sent';\n"), False),
     ("TSQL-LOG-003", proc("  INSERT INTO user_logins (t) VALUES (@token);\n"), False),
     ("TSQL-LOG-003", proc("  PRINT @password_hash;\n"), False),
+    # -- Task 7: access control and credentials (the brief's rows, then more forms) --------------------
+    ("TSQL-AUTHZ-001", proc("  SELECT 1;\n", opts="\nWITH RECOMPILE,\n  EXECUTE AS OWNER"), True),
+    ("TSQL-AUTHZ-001", proc("  SELECT 1;\n", opts=" WITH EXECUTE AS N'svc'"), True),
+    ("TSQL-AUTHZ-001", proc("  SELECT 1;\n", opts=" WITH EXECUTE AS CALLER"), False),
+    ("TSQL-AUTHZ-001", "EXECUTE AS USER = 'x';\nREVERT;\nGO\n", False),
+    ("TSQL-AUTHZ-002", "GRANT EXECUTE ON dbo.p\n  TO app, [public]\nGO\n", True),
+    ("TSQL-AUTHZ-002", "GRANT CONNECT TO guest;\nGO\n", True),
+    ("TSQL-AUTHZ-002", "GRANT SELECT ON dbo.[public] TO app;\nREVOKE SELECT ON t FROM public;\nDENY SELECT ON t TO public;\nGO\n", False),
+    ("TSQL-AUTHZ-002", "GRANT SELECT ON t TO public_reader;\nGO\n", False),
+    ("TSQL-AUTHZ-003", "ALTER SERVER ROLE [sysadmin]\n  ADD MEMBER [app];\nGO\n", True),
+    ("TSQL-AUTHZ-003", "sp_addsrvrolemember @loginame = N'app', @rolename = N'sysadmin'\nGO\n", True),
+    ("TSQL-AUTHZ-003", "EXEC sp_addrolemember 'db_owner', 'app';\nGO\n", True),
+    ("TSQL-AUTHZ-003", "GRANT VIEW SERVER STATE, CONTROL SERVER TO app;\nGO\n", True),
+    ("TSQL-AUTHZ-003", "ALTER ROLE db_owner DROP MEMBER app;\nDENY CONTROL SERVER TO app;\nALTER ROLE db_datareader ADD MEMBER app;\nGO\n", False),
+    ("TSQL-AUTHZ-004", proc("  IF APP_NAME() = 'admin' SELECT 1;\n"), True),
+    ("TSQL-AUTHZ-004", proc("  SELECT a FROM t\n  WHERE owner =\n    SESSION_CONTEXT(N'uid');\n"), True),
+    ("TSQL-AUTHZ-004", proc("  DECLARE @h SYSNAME = HOST_NAME();\n  INSERT INTO t (h) VALUES (HOST_NAME());\n"), False),
+    ("TSQL-AUTHZ-005", proc("  EXECUTE AS USER = 'svc';\n  SELECT 1;\n"), True),
+    ("TSQL-AUTHZ-005", proc("  REVERT;\n  EXEC AS LOGIN = N'svc'\n"), True),
+    ("TSQL-AUTHZ-005", proc("  EXECUTE AS USER = 'svc' WITH NO REVERT;\n  REVERT;\n"), True),
+    ("TSQL-AUTHZ-005", proc("  EXECUTE AS USER = 'svc';\n  SELECT 1;\n  REVERT;\n"), False),
+    ("TSQL-CRED-001", "CREATE LOGIN app\n  WITH PASSWORD = N'S3cret!', CHECK_POLICY = ON;\nGO\n", True),
+    ("TSQL-CRED-001", "EXEC sp_addlinkedsrvlogin @rmtsrvname = 's',\n  @rmtpassword = 'x1';\nGO\n", True),
+    ("TSQL-CRED-001", "CREATE DATABASE SCOPED CREDENTIAL c WITH IDENTITY = 'i', SECRET = 'abc';\nGO\n", True),
+    ("TSQL-CRED-001", "CREATE LOGIN app WITH PASSWORD = '$(AppPassword)';\nGO\n", False),
+    ("TSQL-CRED-001", proc("  DECLARE @s NVARCHAR(MAX) = N'CREATE LOGIN x WITH PASSWORD = ''' + @p + N'''';\n  EXEC(@s);\n"), False),
+    ("TSQL-CRED-002", proc("  DECLARE @db_password NVARCHAR(50) = N'hunter2';\n"), True),
+    ("TSQL-CRED-002", proc("  SELECT 1;\n", params="@api_key NVARCHAR(50) = 'abc123'"), True),
+    ("TSQL-CRED-002", proc("  EXEC dbo.connect_to @server = 's', @password = N'x1';\n"), True),
+    ("TSQL-CRED-002", proc("  IF @token = 'bearer' SELECT 1 FROM t WHERE @token = 'b';\n", params="@token NVARCHAR(50) = ''"), False),
+    ("TSQL-CRED-003", "ALTER LOGIN app WITH\n  CHECK_EXPIRATION = OFF;\nGO\n", True),
+    ("TSQL-CRED-003", "CREATE LOGIN app WITH PASSWORD = '$(P)', CHECK_POLICY = ON;\nGO\n", False),
 ]
 
 

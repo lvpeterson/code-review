@@ -121,8 +121,12 @@ class SqlHit:
 
 @dataclass
 class ProjectFacts:
-    """Cross-file facts a post-check may consult. Empty for now."""
+    """Cross-file facts a post-check may consult (values), and the files a dialect's build_facts has
+    already loaded: `views` maps str(path) to what load_file_view returned, and scan_file takes its
+    view from there (once) instead of reading and masking the file again. A dialect that keeps views
+    bounds their size; a file that is not in it is loaded as usual."""
     values: dict[str, set[str]] = field(default_factory=dict)
+    views: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -380,26 +384,16 @@ def _candidate_groups(rule: Rule, rx: re.Pattern, view: FileView, use_cm: bool,
 
 
 # -- Scanner -------------------------------------------------------------------
-def scan_file(
-    path:    Path,
-    rules:   list[Rule],
-    dialect: DialectProfile,
-    facts:   ProjectFacts,
-) -> tuple[list[SqlHit], bool, bool, bool]:
-    """Returns (hits, degraded, unterminated, long_lines). degraded is True when
-    masking ended unterminated, any block/handler/post-check unit lookup was not
-    ok, or a line was over MAX_LINE_CHARS (such a line is not pattern-matched);
-    unterminated is True when masking ended inside a literal or comment.
+def load_file_view(path: Path, dialect: DialectProfile) -> tuple[FileView, list[str], set[int]]:
+    """read_sql_text, then build_file_view. Raises when the file cannot be read, and when masking fails."""
+    return build_file_view(read_sql_text(path), dialect)
 
-    Per rule, every match on a line (or in a statement) is tried in order and the
-    first one that passes every gate (literal-chain check, post-check, block
-    check) is reported: at most one hit per rule and line or statement."""
-    findings: list[SqlHit] = []
-    try:
-        text = read_sql_text(path)
-    except Exception:
-        return findings, False, False, False
 
+def build_file_view(text: str, dialect: DialectProfile) -> tuple[FileView, list[str], set[int]]:
+    """(view, lines, long_idx) of the text of a file, exactly as the scan reads it: the two masks of the
+    dialect, the joined texts and the offsets. `long_idx` holds the lines over MAX_LINE_CHARS, which the scan
+    never matches. An error in masking is not caught. The scan and the project facts of a dialect both
+    build their view here, so they see the same text."""
     lines = text.splitlines()
     long_idx = {i for i, ln in enumerate(lines) if len(ln) > MAX_LINE_CHARS}
 
@@ -418,16 +412,45 @@ def scan_file(
     for cml in comment_masked:
         cm_offsets.append(_off)
         _off += len(cml) + 1
-    joined_cm = "\n".join(comment_masked)
     view = FileView(
         fully_masked=fully_masked,
         comment_masked=comment_masked,
         joined_fm="\n".join(fully_masked),
-        joined_cm=joined_cm,
+        joined_cm="\n".join(comment_masked),
         offsets=cm_offsets,
         dialect=dialect,
         degraded=bool(cm_unterminated or fm_unterminated),
     )
+    return view, lines, long_idx
+
+
+def scan_file(
+    path:    Path,
+    rules:   list[Rule],
+    dialect: DialectProfile,
+    facts:   ProjectFacts,
+) -> tuple[list[SqlHit], bool, bool, bool]:
+    """Returns (hits, degraded, unterminated, long_lines). degraded is True when
+    masking ended unterminated, any block/handler/post-check unit lookup was not
+    ok, or a line was over MAX_LINE_CHARS (such a line is not pattern-matched);
+    unterminated is True when masking ended inside a literal or comment.
+
+    Per rule, every match on a line (or in a statement) is tried in order and the
+    first one that passes every gate (literal-chain check, post-check, block
+    check) is reported: at most one hit per rule and line or statement."""
+    findings: list[SqlHit] = []
+    kept = facts.views.pop(str(path), None)
+    if kept is None:
+        try:
+            text = read_sql_text(path)
+        except Exception:                      # an unreadable file is skipped, as it always was
+            return findings, False, False, False
+        kept = build_file_view(text, dialect)  # an error in masking is raised
+    view, lines, long_idx = kept
+    cm_offsets = view.offsets
+    joined_cm = view.joined_cm
+    comment_masked = view.comment_masked
+    fully_masked = view.fully_masked
     file_degraded = view.degraded or bool(long_idx)
     marks = view.unsound_lines = _MarkSet()
     # A rejected candidate's unsound-unit mark is undone (it must not turn other
