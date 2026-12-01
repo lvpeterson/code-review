@@ -20,9 +20,8 @@ import pytest
 
 from checks.sqlcode import engine, tsql_rules
 from checks.sqlcode.tsql_dialect import TSQL
-from tsql_cases import proc, rule_by_id, scan_only
+from tsql_cases import LIMIT, is_cut, proc, rule_by_id, scan_only
 
-LIMIT = 4000
 BASE = {"TSQL-CMD-002": "REVIEW"}          # every other rule is CONFIRM on plain text
 
 
@@ -47,9 +46,6 @@ KEYWORDS = [
     ("TSQL-INT-004", "ALTER PROCEDURE p AS SELECT 1", 0, 15),
     ("TSQL-INT-004", "CREATE TRIGGER tr ON t AFTER INSERT AS SELECT 1", 0, 14),
 ]
-
-TOKEN = re.compile(r"N(?=')|'(?:[^']|'')*'|@\w+|\w+|[()+,;]")
-
 
 def build(form, items):
     """(prefix, expression, suffix, offsets of the items in the expression). The expression is the
@@ -89,11 +85,6 @@ def build(form, items):
         expr += p
         pos += len(p)
     return pre, expr + wrap[1], suf, offs
-
-
-def is_cut(expr):
-    """Some token of the chain starts after the limit (counted from the start of the chain)."""
-    return any(m.start() > LIMIT for m in TOKEN.finditer(expr))
 
 
 def layouts(text, k0, k1, rid):
@@ -245,40 +236,6 @@ def test_a_word_cut_in_two_by_the_group_limit_is_a_hit(n):
         assert conf(case_body(items), rid) != [], (n, rid, items[:1][0][-6:])
 
 
-# -- a REVOKE, GRANT, DENY or sp_configure that a comment with an unknown operand cannot be told to excuse
-@pytest.mark.parametrize("lead", ["REVOKE", "GRANT", "DENY"])
-def test_an_excuse_stopped_by_a_comment_with_an_unknown_operand_is_review_even_after_exec(lead):
-    body = f"  EXEC(N'{lead} EXEC /* ' + @p + N' */ xp_cmdshell TO u');\n"
-    assert conf(body, "TSQL-CMD-001") == ["REVIEW"]
-    (h,) = scan_only("TSQL-CMD-001")(proc(body)).hits
-    assert "confirm" in (h.block_note or "").lower()
-
-
-def test_a_call_with_a_comment_that_holds_an_unknown_operand_and_no_excuse_stays_confirm():
-    assert conf("  EXEC(N'EXEC /* ' + @p + N' */ xp_cmdshell ''dir''');\n", "TSQL-CMD-001") == ["CONFIRM"]
-    assert conf("  EXEC /* @p */ xp_cmdshell 'dir';\n", "TSQL-CMD-001") == ["CONFIRM"]
-
-
-LONG = "x" * 70                                     # a comment longer than 40 characters
-
-
-@pytest.mark.parametrize("expr,want", [
-    (f"N'EXEC sp_configure /* {LONG} ' + @p + N' */ xp_cmdshell, 1'", ["REVIEW"]),
-    (f"N'EXEC sp_configure /* {LONG} */ xp_cmdshell, 1'", []),
-    (f"N'GRANT /* {LONG} ' + @p + N' */ EXECUTE ON xp_cmdshell TO u'", ["REVIEW"]),
-    (f"N'GRANT /* {LONG} */ EXECUTE ON xp_cmdshell TO u'", []),
-    (f"N'REVOKE EXECUTE ON /* {LONG} ' + @p + N' */ xp_cmdshell FROM u'", ["REVIEW"]),
-    (f"N'DENY EXECUTE /* {LONG} */ ON xp_cmdshell TO u'", []),
-    (f"N'REVOKE EXEC /* {LONG} ' + @p + N' */ xp_cmdshell TO u'", ["REVIEW"]),
-    (f"N'/* {LONG} ' + @p + N' */ GRANT EXECUTE ON xp_cmdshell TO u'", []),           # before the GRANT word
-    (f"N'/* {LONG} ' + @p + N' */ DENY EXECUTE ON xp_cmdshell TO u'", []),
-    (f"N'/* ' + @p + N' */ REVOKE EXECUTE ON xp_cmdshell FROM u'", []),
-    (f"N'SELECT 1; /* ' + @p + N' */ GRANT EXECUTE ON xp_cmdshell TO u'", []),
-])
-def test_comment_gap_longer_than_forty_characters_and_the_grant_gap_starts_after_the_word(expr, want):
-    assert conf(f"  EXEC({expr});\n", "TSQL-CMD-001") == want, expr
-
-
 # -- an excuse never applies to text that the cut could change ------------------------------------
 def crossing(n, pieces):
     """(body, the first piece is read and the second is not): `N'<n blanks>' + p0 + p1` as EXEC( )."""
@@ -305,12 +262,17 @@ def test_sp_configure_and_grant_names_cut_by_the_limit_are_never_excused():
     assert n_cut >= 100
 
 
-def test_an_excuse_that_is_wholly_after_the_cut_applies_to_the_text_it_is_in():
-    # the pieces after the cut are the text of the source, joined with nothing between them
+def test_an_excuse_in_text_after_the_cut_is_not_applied_what_comes_before_it_was_not_read():
+    # the text before the literals after the cut could open a quote or a comment, so a GRANT or an
+    # sp_configure there excuses nothing: REVIEW with a note (a text wholly inside the limit is excused)
     body, _ = crossing(4100, NAMES[0])
-    assert conf(body, "TSQL-CMD-001") == []
+    assert conf(body, "TSQL-CMD-001") == ["REVIEW"]
     body = f"  EXEC(N'{SP * 4100}' + N'GRANT EXECUTE ON xp_cmdshell TO u');\n"
-    assert conf(body, "TSQL-CMD-001") == []
+    assert conf(body, "TSQL-CMD-001") == ["REVIEW"]
+    (h,) = scan_only("TSQL-CMD-001")(proc(body)).hits
+    assert "not read" in (h.block_note or "")
+    for text in ("GRANT EXECUTE ON xp_cmdshell TO u", "EXEC sp_configure ''xp_cmdshell'', 0"):
+        assert conf(f"  EXEC(N'{SP * 3000}' + N'{text}');\n", "TSQL-CMD-001") == []
 
 
 JOB_STEPS = (["EXEC msdb.dbo.sp_add_jobstep @subsystem = N'Cmd", "Exec'"],
@@ -332,10 +294,13 @@ def test_a_job_step_value_cut_by_the_limit_is_a_hit():
     assert n_cut >= 100
 
 
-def test_a_job_step_whose_text_is_wholly_after_the_cut_is_read_as_it_is():
-    for pieces, want in ((JOB_STEPS[0], ["REVIEW"]), (JOB_STEPS[3], [])):
-        body = f"  EXEC(N'{SP * 4100}' + {lit(pieces[0])} + {lit(pieces[1])});\n"
-        assert conf(body, "TSQL-CMD-002") == want, pieces
+def test_a_job_step_with_a_safe_value_in_text_after_the_cut_is_kept():
+    # a dangerous value is a hit anywhere; a safe one after the cut is kept as REVIEW (what is before it is
+    # not known), and inside the limit it is not reported
+    for n, pieces, want in ((4100, JOB_STEPS[0], ["REVIEW"]), (4100, JOB_STEPS[3], ["REVIEW"]),
+                            (3000, JOB_STEPS[3], [])):
+        body = f"  EXEC(N'{SP * n}' + {lit(pieces[0])} + {lit(pieces[1])});\n"
+        assert conf(body, "TSQL-CMD-002") == want, (n, pieces)
 
 
 # -- everything else that shortens the text that is read ---------------------------------------
@@ -372,3 +337,76 @@ def test_an_unbalanced_end_is_never_a_closed_end(rid, text):
 ])
 def test_a_job_step_value_that_is_only_an_unknown_operand_after_the_quote_is_kept(expr):
     assert conf(f"  EXEC({expr});\n", "TSQL-CMD-002") == ["REVIEW"], expr
+
+
+# -- a keyword spelled with CHAR(n): only the run site sees it, and the cut can fall anywhere in it ---
+def chars(word):
+    return [("raw", f"CHAR({ord(c)})") for c in word]
+
+
+CHAR_CASES = [
+    ("TSQL-PRIV-002", "DROP", " TABLE t"),
+    ("TSQL-PRIV-001", "GRANT", " CONTROL TO u"),
+    ("TSQL-CMD-001", "xp_cmdshell", " 'dir'"),
+    ("TSQL-CMD-001", "EXEC xp_cmdshell", " 'dir'"),
+    ("TSQL-INT-004", "CREATE", " PROC p AS SELECT 1"),
+]
+
+
+@pytest.mark.parametrize("form", ["direct", "concat", "paren"])
+@pytest.mark.parametrize("rid,word,rest", CHAR_CASES, ids=[c[1].replace(" ", "_") for c in CHAR_CASES])
+def test_a_keyword_spelled_with_char_is_a_hit_whatever_token_the_cut_falls_on(rid, word, rest, form):
+    tail = [("var", "@p")] if rid == "TSQL-INT-004" else []
+    mk = lambda f: [("lit", " " * f)] + chars(word) + [("lit", rest)] + tail
+    bodies, cuts, seen = [], [], []                         # seen: the first letter is read (see the limit below)
+    for f in (0, 800):                                      # wholly inside the limit
+        pre, expr, suf, _ = build(form, mk(f))
+        bodies.append(pre + expr + suf)
+        cuts.append(is_cut(expr))
+        seen.append(True)
+    for d in range(1, len(word) + 2):                       # aim at each CHAR(n) and at the literal after
+        _, _, _, offs0 = build(form, mk(0))
+        for delta in range(-12, 3):
+            f = LIMIT + delta - offs0[d]
+            pre, expr, suf, offs = build(form, mk(f))
+            if f >= 0:
+                bodies.append(pre + expr + suf)
+                cuts.append(is_cut(expr))
+                # a keyword that is only after the cut, spelled with CHAR(n) from its first letter, is not
+                # read at all (README: limits); one whose first letter is read must be a hit
+                k = word.index("xp_cmdshell") if "xp_cmdshell" in word else 0      # the keyword's first letter
+                seen.append(offs[1 + k] + len(mk(f)[1 + k][1]) <= LIMIT)
+    assert any(cuts) and not all(cuts) and sum(seen) > 20
+    got = scan_modules(rid, bodies)
+    bad = [(i, c, g) for i, (c, g, s) in enumerate(zip(cuts, got, seen))
+           if s and g != (["REVIEW"] if c else [BASE.get(rid, "CONFIRM")])]
+    assert not bad, bad[:10]
+
+
+# -- a keyword wholly after the cut, split over literals that the source joins in other ways -----------
+AFTER_FORMS = [
+    "EXEC(N'{F}' + {a} + {b});",
+    "EXEC(N'{F}' + ({a}) + ({b}));",
+    "EXEC(N'{F}' + ({a} + {b}));",
+    "EXEC(N'{F}' + (({a})) + (({b})));",
+    "EXEC(N'{F}' + CONCAT({a}, {b}));",
+    "EXEC(N'{F}' + CONCAT({a}) + CONCAT({b}));",
+    "EXEC(N'{F}' + CONCAT_WS(N'', {a}, {b}));",
+    "EXEC(N'{F}' + {a} /* c */ + {b});",
+    "EXEC(N'{F}' + ({a}) /* c */ + /* d */ ({b}));",
+    "EXEC(N'{F}' + @p + {a} + {b});",
+    "DECLARE @s NVARCHAR(MAX) = N'{F}' + ({a}) + ({b}); EXEC(@s);",
+    "DECLARE @s NVARCHAR(MAX) = N''; SET @s += N'{F}' + ({a}) + ({b}); EXEC sp_executesql @s;",
+    "EXEC sp_executesql N'{F}' + ({a}) + ({b});",
+]
+
+
+@pytest.mark.parametrize("rid,text,k0,k1", KEYWORDS, ids=[f"{k[0][5:]}-{k[1][:18].replace(' ', '_')}" for k in KEYWORDS])
+def test_a_keyword_wholly_after_the_cut_is_a_hit_however_its_literals_are_joined(rid, text, k0, k1):
+    bodies = []
+    for i in range(max(1, k0 + 1), min(len(text), k1)):
+        for form in AFTER_FORMS:
+            bodies.append("  " + form.format(F=SP * 4100, a=lit(text[:i]), b=lit(text[i:])) + "\n")
+    got = scan_modules(rid, bodies)
+    bad = [(b[:12], b[-80:], g) for b, g in zip(bodies, got) if g != ["REVIEW"]]
+    assert not bad, bad[:6]

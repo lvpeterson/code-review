@@ -7,6 +7,7 @@ over a text, for growth tests) and first_positive (the first positive case of a 
 """
 from __future__ import annotations
 
+import re
 import tempfile
 from pathlib import Path
 
@@ -146,6 +147,16 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INT-004", proc("  EXEC(N'SELECT ''a -- b''; CREATE PROC q AS SELECT 1' + @p);\n"), True),
     ("TSQL-INT-004", proc("  EXEC(N'CREATE OR ' + @p + N' PROC q AS SELECT 1');\n"), True),
 ]
+
+
+LIMIT = 4000       # MAX_CHAIN_CHARS, as the tests know it: nothing here reads it from the scanner
+_TOKEN = re.compile(r"N(?=')|'(?:[^']|'')*'|@\w+|\w+|[()+,;]")
+
+
+def is_cut(expr):
+    """The chain whose text is `expr` (from its first character) is cut at the limit when some token
+    of it starts after the limit. A test-side tokenizer over the text as it was built."""
+    return any(m.start() > LIMIT for m in _TOKEN.finditer(expr))
 
 
 def rule_by_id(rid):

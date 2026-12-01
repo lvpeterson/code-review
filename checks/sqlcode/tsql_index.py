@@ -168,11 +168,15 @@ class Run:
     source position of character i (-1 for "\x00") and `by_src` the reverse. An unknown
     operand is assumed not to open or close a literal or a comment."""
     __slots__ = ("text", "open_end", "conclusive", "cm", "fm", "unterminated", "_pieces", "_source",
-                 "_src", "_by_src", "_spans", "_span_starts", "_quotes", "_cnul", "memo", "loose", "cuts")
+                 "_src", "_by_src", "_spans", "_span_starts", "_quotes", "_cnul", "memo", "loose", "cuts",
+                 "after_cut")
 
     def __init__(self, text: str, pieces: tuple, source: str, open_end: bool, conclusive: bool,
-                 loose: bool = False, cuts: tuple = ()):
+                 loose: bool = False, cuts: tuple = (), after_cut: bool = False):
         self.text = text
+        # the text starts after a cut or a group limit: what comes before it was not read, and could
+        # open a literal or a comment, so nothing here may excuse a keyword (see _after_cut in the rules)
+        self.after_cut = after_cut
         self.cuts = cuts                # offsets where text that was not read would go on (see Chain)
         lines = text.split("\n")
         self.cm = "\n".join(mask_tsql(lines, False)[0])
@@ -1227,9 +1231,6 @@ class TsqlIndex:
         toks = self.toks
         end_ti, ok, cap_ti = self._extent(ti, limit, start_off, stop_at_cap, False)
         hi_ti = cap_ti if cap_ti >= 0 else end_ti
-        if (cap_ti > ti and toks[cap_ti][0] == "str" and toks[cap_ti - 1][0] == "word"
-                and toks[cap_ti - 1][1] == "N" and toks[cap_ti - 1][3] == toks[cap_ti][2]):
-            hi_ti = cap_ti - 1          # the limit fell between the N and its literal: the N is not read
         inconclusive = not ok or cap_ti >= 0
         self._wrap_over = self._wrap_unknown = False
         self._alt = set()
@@ -1254,6 +1255,11 @@ class TsqlIndex:
                 parts = self._split(a, b)
                 for n, (x, y) in enumerate(parts):
                     self._flatten(x, y, self_var, flat, 0, cap_ti >= 0 and n == len(parts) - 1)
+        if cap_ti >= 0 and flat and flat[-1][0] in ("other", "cast_s", "quote"):
+            # the limit fell inside the last operand (a call that is not closed, a bare CHAR, the N of a
+            # literal that was cut off): it is
+            # text that was not read, not an operand that is unknown
+            self._unread.add(flat[-1][1])
         ops = [e for e in flat if e[0] not in ("concat", "sep")]
         uses_concat = any(e[0] == "concat" for e in flat)
         lo = hi = None
@@ -1340,7 +1346,7 @@ class TsqlIndex:
         cut, tail_kw = -1, False
         if cap_ti >= 0:
             # the limit cut the chain: the text goes on after the last token that was read
-            cut = toks[hi_ti - 1][3] if hi_ti > ti else start_off
+            cut = toks[cap_ti - 1][3] if cap_ti > ti else start_off
             tail_kw = self._keyword_after(cut, limit)
         chain = Chain(start_off, max(end_off, start_off), tuple(texts), shape, tainted,
                       not inconclusive, " ".join(lits), tuple(safe), numeric_only,
@@ -1745,11 +1751,12 @@ class TsqlIndex:
         # no chain holds this literal (it is inside a function, a subquery, a CASE, a list): its
         # own text, joined with the literals around it that only `+` or a comma separates
         conclusive = chain.conclusive if chain is not None else True
+        after = chain is not None and 0 <= chain.cut <= pos          # in the part of a cut chain that was not read
         grp = self._group_table()
-        key = (grp[k], conclusive)
+        key = (grp[k], conclusive, after)
         run = self._own.get(key)
         if run is None:
-            run = self._own[key] = self._group_run(grp, grp[k], conclusive)
+            run = self._own[key] = self._group_run(grp, grp[k], conclusive, after)
         return run
 
     def _group_table(self) -> list[int]:
@@ -1770,8 +1777,13 @@ class TsqlIndex:
                 size += ends[k] - starts[k]
         return g
 
-    def _group_run(self, grp: list[int], first: int, conclusive: bool) -> Run:
+    def _group_run(self, grp: list[int], first: int, conclusive: bool, after: bool = False) -> Run:
         starts, ends = self._strings()[:2]
+        # the group starts at the size limit of the one before it (a gap that joins them), or in the part
+        # of a cut chain that was not read: what comes before it is not known
+        after = after or (first > 0 and _JOIN_GAP.fullmatch(self.fm, ends[first - 1], starts[first]) is not None)
+        if after:
+            conclusive = False
         cm = self.cm
         texts: list[str] = []
         pieces: list[tuple[str, int, int, int]] = []
@@ -1786,7 +1798,7 @@ class TsqlIndex:
             k += 1
         # the group ended at the size limit, not at a gap: the next literal is joined to it all the same
         cut = k < len(starts) and _JOIN_GAP.fullmatch(self.fm, ends[k - 1], starts[k]) is not None
-        return Run("".join(texts), tuple(pieces), cm, True, conclusive, True, (tl,) if cut else ())
+        return Run("".join(texts), tuple(pieces), cm, True, conclusive, True, (tl,) if cut else (), after)
 
     def place(self, pos: int, length: int = 1, line_idx: int | None = None) -> Place | None:
         """Where the source position `pos` sits in its run text: the Run, the offset in

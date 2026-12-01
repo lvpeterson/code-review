@@ -14,7 +14,7 @@ from collections import Counter
 
 from checks.sqlcode.common import unit_span
 from checks.sqlcode.tsql_index import index
-from tsql_cases import scan_only, view_of
+from tsql_cases import LIMIT, is_cut, scan_only, view_of
 
 T, F = True, False
 
@@ -454,9 +454,9 @@ def r2_paren(rng, ops):
     return out
 
 
-def r2_join(rng, ops):
+def r2_join(rng, ops, paren=True):
     style = rng.choice(["plus", "plus", "concat", "concat_ws"])
-    ops = r2_paren(rng, ops or ["N''"])
+    ops = r2_paren(rng, ops or ["N''"]) if paren else (ops or ["N''"])
     if style == "plus" or len(ops) == 1:
         return " + ".join(ops)
     if style == "concat":
@@ -500,9 +500,13 @@ def oracle(rule, kind, left, tail, open_end, tainted, sub_danger, inner_u=False)
     return got
 
 
-def r2_case(rng, rule, k):
+def r2_case(rng, rule, k, long=False):
     """(statement lines, the marker of the line the hit is on, expected confidence or None, form,
-    region, kind, left, tail) for one random statement."""
+    region, kind, left, tail, the chain of the keyword is cut at the limit) for one random statement.
+    Fix round 5, `long`: a run of blanks of random length (3,880 to 4,080 characters) comes before the
+    keyword, so the limit falls before, inside or after it; whether the chain is cut is worked out by
+    `tsql_cases.is_cut` from the text as it was built. No CHAR(n) letters inside the keyword (a keyword
+    spelled with them after the cut is not read: README, limits), and parentheses only before the blanks."""
     region = rng.choice(["code"] * 6 + ["nested", "nested", "comment_block", "comment_line"])
     kinds = BODIES[rule] if region == "code" else [b for b in BODIES[rule] if b[0] in ("pair", "fixed_review", "fixed_none")]
     kind, kw = rng.choice(kinds)
@@ -567,7 +571,7 @@ def r2_case(rng, rule, k):
     prefix = r2_filler(rng, rule, rng.randint(0, 3), unknown_ok)
     end_of_text = tail in ("end", "endU", "endC") and region == "code"
     suffix = [] if end_of_text else r2_filler(rng, rule, rng.randint(0, 2), unknown_ok)
-    units = prefix + [unit] + suffix
+    units = prefix + ([" " * rng.randint(LIMIT - 120, LIMIT + 80)] if long else []) + [unit] + suffix
     if rule == "TSQL-INT-004" and unknown_ok and not any(U in u for u in units):
         units.insert(0 if end_of_text else len(units), "SELECT " + U + "; ")
     kw_i = [i for i, u in enumerate(units) if u is unit][0]
@@ -594,10 +598,19 @@ def r2_case(rng, rule, k):
     unit_start = len("".join(groups[gi][:kw_i - seen]))
     span = (unit_start, unit_start + len(unit))
     marker = f"QZK{k}"
-    direct = form == "exec"
+    direct = form == "exec" and not long
     lines, hit_marker = [], marker
+    chain_cut = False
     for j, t in enumerate(texts):
-        chain = r2_join(rng, r2_operands(rng, rule, t, direct, span if j == gi else (-1, -1)))
+        ops = r2_operands(rng, rule, t, direct, span if j == gi else (-1, -1))
+        if long:
+            # no parentheses after the blanks: the text after the cut is read as groups of literals that
+            # only `+` or a comma separates (README, limits)
+            chain = r2_join(rng, ops, paren=False)
+        else:
+            chain = r2_join(rng, ops)
+        if j == gi:
+            chain_cut = is_cut(chain if form == "exec" else " " + chain + ";")
         if form == "exec":
             lines.append(f"  EXEC({chain}); -- {marker}")
         elif form in ("var", "maybe", "inert"):
@@ -624,15 +637,15 @@ def r2_case(rng, rule, k):
     if form == "inert":
         want = None
     # the kind carries a mark when the words of the pair are apart over a comment with an unknown operand
-    return lines, hit_marker, want, form, region, kind + ("/innerU" if inner_u else ""), left, tail
+    return lines, hit_marker, want, form, region, kind + ("/innerU" if inner_u else ""), left, tail, chain_cut
 
 
-def r2_file(rng, rule, n):
+def r2_file(rng, rule, n, long=False):
     out, cases = [], []
     for k in range(1, n + 1):
-        lines, marker, want, form, region, kind, left, tail = r2_case(rng, rule, k)
+        lines, marker, want, form, region, kind, left, tail, chain_cut = r2_case(rng, rule, k, long)
         out.extend(lines)
-        cases.append((marker, want, form, region, kind, left, tail, "\n".join(lines)))
+        cases.append((marker, want, form, region, kind, left, tail, "\n".join(lines), chain_cut))
     body = "\n".join(out) + "\n"
     return ("CREATE OR ALTER PROCEDURE dbo.p @p NVARCHAR(200), @p2 NVARCHAR(50), @n INT\nAS\nBEGIN\n"
             "  SET NOCOUNT ON;\n" + body + "END\nGO\n"), cases
@@ -646,7 +659,7 @@ def test_run_text_built_from_pieces_of_known_kind_on_random_files():
             text, cases = r2_file(rng, rule, 8)
             outcome = scan_only(rule)(text)
             lines = text.split("\n")
-            for marker, want, form, region, kind, left, tail, src in cases:
+            for marker, want, form, region, kind, left, tail, src, _cut in cases:
                 line = next(i for i, ln in enumerate(lines) if ln.endswith(f"-- {marker}")) + 1
                 got = sorted(h.confidence for h in outcome.hits if h.line_no == line)
                 assert got == ([want] if want else []), (rule, marker, form, region, kind, got, want, src)
@@ -656,3 +669,34 @@ def test_run_text_built_from_pieces_of_known_kind_on_random_files():
     # every region and form is built, for every rule
     for rule in R2_RULES:
         assert seen[rule, "REVIEW", True] >= 20, (rule, seen)
+
+
+# -- fix round 5: long texts that cross the limit ------------------------------------------------
+def test_long_run_text_that_crosses_the_limit_follows_the_construction_on_random_files():
+    """A run of blanks before the keyword puts the 4,000-character limit before, inside or after it.
+    If the chain of the keyword is cut (worked out from the text as built), the hit must be REVIEW
+    whenever the full text has one (its confidence cannot be known: the text goes on); if it is not
+    cut, the confidence is the construction's; a text with no hit may be silent or REVIEW when cut,
+    and is silent when not."""
+    seen = Counter()
+    for r_i, rule in enumerate(R2_RULES):
+        rng = random.Random(5500 + r_i)
+        for n in range(60):
+            text, cases = r2_file(rng, rule, 8, long=True)
+            outcome = scan_only(rule)(text)
+            lines = text.split("\n")
+            for marker, want, form, region, kind, left, tail, src, cut in cases:
+                line = next(i for i, ln in enumerate(lines) if ln.endswith(f"-- {marker}")) + 1
+                got = sorted(h.confidence for h in outcome.hits if h.line_no == line)
+                if cut and want:
+                    ok = got == ["REVIEW"]
+                elif cut:
+                    ok = got in ([], ["REVIEW"])
+                else:
+                    ok = got == ([want] if want else [])
+                assert ok, (rule, marker, form, region, kind, cut, got, want, src[:60] + "..." + src[-80:])
+                seen[rule, "cut" if cut else "inside", want is not None, tuple(got)] += 1
+    for rule in R2_RULES:
+        cut_hits = sum(v for k, v in seen.items() if k[0] == rule and k[1] == "cut" and k[2])
+        inside = sum(v for k, v in seen.items() if k[0] == rule and k[1] == "inside")
+        assert cut_hits >= 40 and inside >= 40, (rule, cut_hits, inside)

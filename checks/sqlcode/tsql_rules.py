@@ -37,6 +37,8 @@ NESTED_NOTE = "The keyword is inside a quoted literal in the run text; it may be
 COMMENT_NOTE = ("The keyword is inside a comment in the run text; an unknown operand could end the comment, "
                 "so confirm whether it runs.")
 NOT_START_NOTE = "The keyword is not at the start of a statement in this string; confirm that it is run."
+AFTER_CUT_NOTE = ("The text before this was not read (the chain is cut at the length limit), so nothing is "
+                  "excused here (GRANT, DENY, REVOKE, sp_configure, a safe job-step value); confirm what this text is.")
 EXCUSE_NOTE = ("A comment with an unknown operand sits between GRANT, DENY, REVOKE or sp_configure and the "
                "name, so it is not known that the name is only granted or configured; confirm whether it is called.")
 
@@ -398,13 +400,19 @@ def _word_start(cm: str, i: int) -> int:
 
 
 def _cut_hits(run: Run, fam: _Family, c: int, out: dict[int, _Hit]) -> None:
+    """See _cut_words: on the comment-masked text (code, also across a comment) and on the raw text
+    (a keyword that is itself inside a comment)."""
+    _cut_words(run, run.cm, fam, c, out)
+    _cut_words(run, run.text, fam, c, out)
+
+
+def _cut_words(run: Run, cm: str, fam: _Family, c: int, out: dict[int, _Hit]) -> None:
     """The text before `c` (the offset of an unknown piece that stands for text that was not read:
     the cut at the length limit, an operand nested too deep) may end half way through a keyword of
     the family: its last words, the last of them cut short, are the start of a keyword (`DR`, `DROP TA`,
     `ALTER SERVER R`, `xp_cmd`). What was not read can finish it, so that is a partial hit at the
     keyword's first character, where the trigger of the source matches. At most four words are read
     back from `c`, never past a character that is not a blank or a word character."""
-    cm = run.cm
     words: list[str] = []
     starts: list[int] = []
     k = c
@@ -551,7 +559,12 @@ def _find_hit(match: re.Match, line_idx: int, view: FileView, fam: _Family):
     run = index(view).run_at(pos, line_idx)
     if run is None or pos not in run.by_src:
         return None, None
-    return run, _hits(run, fam).get(pos)
+    hit = _hits(run, fam).get(pos)
+    if hit is None and run.after_cut:
+        # the trigger of the source matched in text after a cut, where what joins the letters (parentheses,
+        # CHAR(n), CONCAT) was not read: it is not known that this is no keyword
+        return None, None
+    return run, hit
 
 
 _SITE_WORD = re.compile(r"exec(?:ute)?|sp_(?:executesql|prepare|prepexec|msforeachdb|msforeachtable"
@@ -683,6 +696,15 @@ def _name_call(match: re.Match, line_idx: int, view: FileView, fam: _Family, nam
     return _judge_name(view, idx, run, hit, name, ctx, pos, False)
 
 
+def _after_cut(view: FileView, run: Run) -> bool:
+    """An excuse would drop this hit: keep it (REVIEW, with its note) when the run text starts after a
+    cut, because what comes before it could change what the text is. False: the excuse applies."""
+    if run.after_cut:
+        view.review_note = AFTER_CUT_NOTE
+        return True
+    return False
+
+
 def _judge_name(view: FileView, idx, run: Run, hit: _Hit, name: str, ctx: str, pos: int | None,
                 positional: bool) -> bool:
     """The name `hit` in the run text: nested, comment, or with an unknown operand beside it
@@ -692,7 +714,7 @@ def _judge_name(view: FileView, idx, run: Run, hit: _Hit, name: str, ctx: str, p
     if hit.state == "nested":
         cfg = _configure_option_in(run, hit, name)
         if cfg:
-            return False
+            return _after_cut(view, run)
         blocked = cfg is None
     if _where_note(view, run, hit):
         return True
@@ -700,11 +722,11 @@ def _judge_name(view: FileView, idx, run: Run, hit: _Hit, name: str, ctx: str, p
     g = _GDR_FIRST.match(run.fm, start, hit.off)
     if g is not None:
         if not run.comment_nul(g.end(), hit.off):
-            return False
+            return _after_cut(view, run)
         blocked = True
     cfg = _configure_option_in(run, hit, name)
     if cfg:
-        return False
+        return _after_cut(view, run)
     if blocked or cfg is None:
         view.review_note = EXCUSE_NOTE      # kept: it is REVIEW even when the name looks like a call
         return True
@@ -866,7 +888,9 @@ def _judge_jobstep(view: FileView, run: Run, hit: _Hit, ctx: str) -> bool:
     # and the value that holds an unknown operand (it can end the comment and add more), and
     # no unknown operand right after the word (`N'Cmd' + @p` is `Cmd` and more)
     nxt = run.cm[m.end():m.end() + 1]
-    return run.comment_nul(m.start(), m.end()) or nxt == "\x00"
+    if run.comment_nul(m.start(), m.end()) or nxt == "\x00":
+        return True
+    return _after_cut(view, run)
 
 
 def _keyword_gate(match: re.Match, line_idx: int, view: FileView, fam: _Family) -> bool:

@@ -332,3 +332,44 @@ def test_a_literal_without_the_n_prefix_in_parentheses_is_unpacked():
     assert conf(var("'DR' + ('OP TABLE t')"), "TSQL-PRIV-002") == ["CONFIRM"]
     assert conf(var("'DR' + ('OP TABLE t')"), "TSQL-INJ-003") == []
     assert conf(ex("'DROP ' + ('TABLE ' + @p)"), "TSQL-INJ-001") == ["CONFIRM"]
+
+
+# -- fix round 5: the excuses, the gap length and where the GRANT gap starts
+
+
+def conf5(body, rid):
+    return conf(proc(body), rid)
+
+
+# -- a REVOKE, GRANT, DENY or sp_configure that a comment with an unknown operand cannot be told to excuse
+@pytest.mark.parametrize("lead", ["REVOKE", "GRANT", "DENY"])
+def test_an_excuse_stopped_by_a_comment_with_an_unknown_operand_is_review_even_after_exec(lead):
+    body = f"  EXEC(N'{lead} EXEC /* ' + @p + N' */ xp_cmdshell TO u');\n"
+    assert conf5(body, "TSQL-CMD-001") == ["REVIEW"]
+    (h,) = scan_only("TSQL-CMD-001")(proc(body)).hits
+    assert "confirm" in (h.block_note or "").lower()
+
+
+def test_a_call_with_a_comment_that_holds_an_unknown_operand_and_no_excuse_stays_confirm():
+    assert conf5("  EXEC(N'EXEC /* ' + @p + N' */ xp_cmdshell ''dir''');\n", "TSQL-CMD-001") == ["CONFIRM"]
+    assert conf5("  EXEC /* @p */ xp_cmdshell 'dir';\n", "TSQL-CMD-001") == ["CONFIRM"]
+
+
+LONG = "x" * 70                                     # a comment longer than 40 characters
+
+
+@pytest.mark.parametrize("expr,want", [
+    (f"N'EXEC sp_configure /* {LONG} ' + @p + N' */ xp_cmdshell, 1'", ["REVIEW"]),
+    (f"N'EXEC sp_configure /* {LONG} */ xp_cmdshell, 1'", []),
+    (f"N'GRANT /* {LONG} ' + @p + N' */ EXECUTE ON xp_cmdshell TO u'", ["REVIEW"]),
+    (f"N'GRANT /* {LONG} */ EXECUTE ON xp_cmdshell TO u'", []),
+    (f"N'REVOKE EXECUTE ON /* {LONG} ' + @p + N' */ xp_cmdshell FROM u'", ["REVIEW"]),
+    (f"N'DENY EXECUTE /* {LONG} */ ON xp_cmdshell TO u'", []),
+    (f"N'REVOKE EXEC /* {LONG} ' + @p + N' */ xp_cmdshell TO u'", ["REVIEW"]),
+    (f"N'/* {LONG} ' + @p + N' */ GRANT EXECUTE ON xp_cmdshell TO u'", []),           # before the GRANT word
+    (f"N'/* {LONG} ' + @p + N' */ DENY EXECUTE ON xp_cmdshell TO u'", []),
+    (f"N'/* ' + @p + N' */ REVOKE EXECUTE ON xp_cmdshell FROM u'", []),
+    (f"N'SELECT 1; /* ' + @p + N' */ GRANT EXECUTE ON xp_cmdshell TO u'", []),
+])
+def test_comment_gap_longer_than_forty_characters_and_the_grant_gap_starts_after_the_word(expr, want):
+    assert conf5(f"  EXEC({expr});\n", "TSQL-CMD-001") == want, expr
