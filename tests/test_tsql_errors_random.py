@@ -21,6 +21,20 @@ def lines_of(rid, text):
     return set(h.line_no for h in scan_only(rid)(text).hits)
 
 
+def confidences(rid, text):
+    """{line: confidence} of the hits of one rule (the first statement of a line that passes is the one reported)"""
+    return {h.line_no: h.confidence for h in scan_only(rid)(text).hits}
+
+
+def expected_confidence(row):
+    """From the statements of a line, in order: the confidence of the first one that is a hit, or None.
+    A row item is (text, hit, weak): weak says the hit is for review (a function, derived table or CTE in between)."""
+    for _t, hit, weak in row:
+        if hit:
+            return "REVIEW" if weak else "CONFIRM"
+    return None
+
+
 # -- CATCH blocks --------------------------------------------------------------------------
 SAFE = [
     "THROW;", "THROW 50000, 'x', 1;", "RAISERROR('x', 16, 1);", "RAISERROR(@m, ERROR_SEVERITY(), ERROR_STATE());",
@@ -213,21 +227,22 @@ def test_random_error_text_statements(seed):
         row = []
         for _ in range(rng.choice([1, 1, 1, 2])):
             tpl, returned = rng.choice(OUT_TEMPLATES)
+            weak = False
             if rng.random() < 0.15:
-                tpl, returned = rng.choice(MAYBE_TEMPLATES), T          # kept, as REVIEW
+                tpl, returned, weak = rng.choice(MAYBE_TEMPLATES), T, True      # kept, as REVIEW
             if rng.random() < 0.2:
                 c, returned = rng.choice(OTHER), False       # not one of the three calls
             else:
                 c = rng.choice(CALLS)
-            row.append((tpl.replace("{c}", c), returned))
+            row.append((tpl.replace("{c}", c), returned, weak))
             if tpl.startswith("--"):
                 break                                        # a comment ends the line
         rows.append(row)
-    text = proc("".join("    " + " ".join(t for t, _ in row) + "\n" for row in rows), params="@e NVARCHAR(4000) OUTPUT")
-    got = lines_of("TSQL-EXC-003", text)
+    text = proc("".join("    " + " ".join(t for t, _h, _w in row) + "\n" for row in rows), params="@e NVARCHAR(4000) OUTPUT")
+    got = confidences("TSQL-EXC-003", text)
     for i, row in enumerate(rows):
-        assert (6 + i in got) is any(r for _t, r in row), (seed, 6 + i, row, text)
-    assert got <= {6 + i for i in range(len(rows))}
+        assert got.get(6 + i) == expected_confidence(row), (seed, 6 + i, row, text)
+    assert set(got) <= {6 + i for i in range(len(rows))}
 
 
 def test_random_error_text_templates_reach_both_outcomes():
@@ -270,21 +285,22 @@ def test_random_secret_statements(seed):
         row = []
         for _ in range(rng.choice([1, 1, 1, 2])):
             tpl, leaks = rng.choice(SECRET_TEMPLATES)
+            weak = False
             if rng.random() < 0.1:
-                tpl, leaks = rng.choice(MAYBE_SECRET), T                # kept, as REVIEW
+                tpl, leaks, weak = rng.choice(MAYBE_SECRET), T, True            # kept, as REVIEW
             if rng.random() < 0.25:
                 s, leaks = rng.choice(PLAIN), False          # a name that is not a secret
             else:
                 s = rng.choice(SECRETS)
-            row.append((tpl.replace("{s}", s), leaks))
+            row.append((tpl.replace("{s}", s), leaks, weak))
             if tpl.startswith("--"):
                 break                                        # a comment ends the line
         rows.append(row)
-    text = proc("".join("  " + " ".join(t for t, _ in row) + "\n" for row in rows))
-    got = lines_of("TSQL-LOG-003", text)
+    text = proc("".join("  " + " ".join(t for t, _h, _w in row) + "\n" for row in rows))
+    got = confidences("TSQL-LOG-003", text)
     for i, row in enumerate(rows):
-        assert (6 + i in got) is any(r for _t, r in row), (seed, 6 + i, row, text)
-    assert got <= {6 + i for i in range(len(rows))}
+        assert got.get(6 + i) == expected_confidence(row), (seed, 6 + i, row, text)
+    assert set(got) <= {6 + i for i in range(len(rows))}
 
 
 def test_random_secret_templates_reach_both_outcomes():
