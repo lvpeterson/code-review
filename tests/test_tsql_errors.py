@@ -423,6 +423,10 @@ ERR3 = [
     ("    SELECT CASE WHEN 1 = 1 THEN ERROR_MESSAGE() ELSE 'x' END;\n", "", T),
     ("    SELECT CASE WHEN 1 = 2 THEN 'x' ELSE ERROR_MESSAGE() END;\n", "", T),
     ("    SELECT CASE WHEN ERROR_NUMBER() = 1 THEN ERROR_MESSAGE() END;\n", "", T),
+    ("    SELECT CASE WHEN CASE WHEN 1 = 1 THEN 1 END = 1 THEN ERROR_MESSAGE() END;\n", "", T),   # the inner END closes the inner CASE
+    ("    SELECT CASE WHEN 1 = 1 THEN CASE WHEN 2 = 2 THEN ERROR_MESSAGE() END END;\n", "", T),
+    ("    SELECT CASE WHEN 1 = 1 THEN 'a' END + ERROR_MESSAGE();\n", "", T),
+    ("    SELECT CASE WHEN 1 = 1 THEN 'a' ELSE 'b' END, ERROR_MESSAGE();\n", "", T),
     ("    SELECT (SELECT ERROR_MESSAGE()) AS m;\n", "", T),
     ("    SELECT (ERROR_MESSAGE());\n", "", T),
     ("    SELECT ERROR_MESSAGE() UNION ALL SELECT 'x';\n", "", T),
@@ -485,6 +489,8 @@ ERR3 = [
     ("    SELECT CASE WHEN ERROR_MESSAGE() LIKE '%a%' THEN 'a' ELSE 'b' END;\n", "", F),
     ("    SELECT CASE ERROR_LINE() WHEN 1 THEN 'a' ELSE 'b' END;\n", "", F),
     ("    SELECT CASE WHEN CASE WHEN 1 = 1 THEN ERROR_MESSAGE() END = 'x' THEN 1 END;\n", "", F),
+    ("    SELECT CASE WHEN 1 = 1 THEN CASE WHEN ERROR_MESSAGE() IS NULL THEN 1 END END;\n", "", F),
+    ("    SELECT CASE WHEN 1 = 1 THEN 1 END, CASE WHEN ERROR_LINE() = 1 THEN 1 END;\n", "", F),
     ("    IF ERROR_MESSAGE() IS NULL PRINT 'x';\n", "", F),
     ("    IF ERROR_LINE() > 1\n      PRINT 'x';\n", "", F),
     ("    WHILE ERROR_LINE() < 0 PRINT 'x';\n", "", F),
@@ -508,6 +514,9 @@ ERR3 = [
     # kept, but for review: the text may reach the caller or may not
     ("    SELECT dbo.fn_Mask(ERROR_MESSAGE());\n", "", "review"),
     ("    PRINT dbo.fn_Mask(ERROR_MESSAGE());\n", "", "review"),
+    ("    SELECT SOUNDEX(ERROR_MESSAGE());\n", "", "review"),                  # a function that is not in the table of the scanner
+    ("    SELECT IIF(1 = 1, ERROR_MESSAGE(), 'x');\n", "", "review"),
+    ("    PRINT SOUNDEX(ERROR_MESSAGE());\n", "", "review"),
     ("    SELECT m FROM (SELECT ERROR_MESSAGE() AS m) d;\n", "", "review"),
     ("    ;WITH c AS (SELECT ERROR_MESSAGE() AS m)\n    SELECT m FROM c;\n", "", "review"),
     ("    SELECT * FROM t CROSS APPLY (SELECT ERROR_MESSAGE() AS m) a;\n", "", "review"),
@@ -815,6 +824,8 @@ SECRET = [
     # for review: a function between the secret and the output may hide it, or the name is a call
     ("  PRINT dbo.fn_mask(@password);\n", "review"),
     ("  PRINT dbo.get_password();\n", "review"),
+    ("  PRINT SOUNDEX(@password);\n", "review"),
+    ("  INSERT INTO audit_log (m) SELECT IIF(1 = 1, @token, 'x');\n", "review"),
     ("  INSERT INTO audit_log (m) SELECT dbo.fn_clean(@token);\n", "review"),
     ("  INSERT INTO audit_log (m) SELECT m FROM (SELECT @token AS m) d;\n", "review"),
     ("  RAISERROR('x %s', 16, 1, dbo.fn_mask(@password));\n", "review"),
