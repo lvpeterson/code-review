@@ -112,6 +112,11 @@ CATCH_BODIES = [
     ("    RAISERROR('x', 10, 1);\n", F, T),
     ("    RAISERROR('x', 0, 1);\n", F, T),
     ("    RAISERROR('x', -1, 1);\n", F, T),
+    ("    RAISERROR('x', -16, 1);\n", F, T),                 # below 0 is read as 0
+    ("    RAISERROR('x', - -16, 1);\n", F, F),
+    ("    RAISERROR('x', 0x10, 1);\n", F, F),
+    ("    RAISERROR('x', 0x0A, 1);\n", F, T),
+    ("    RAISERROR('x', 16.0, 1);\n", F, F),                # not a whole-number literal: read as effective
     ("    RAISERROR('x', (10), 1);\n", F, T),
     ("    RAISERROR('x', ((0)), 1);\n", F, T),
     ("    RAISERROR('x', CAST(10 AS INT), 1);\n", F, T),
