@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 import dataclasses
 from typing import Callable, Literal
 
-from checks.sqlcode.common import unit_span
+from checks.sqlcode.common import in_string, unit_span
 from checks.sqlcode.engine import FileView, view_statement_spans
 from checks.sqlcode.tsql_dialect import (
     _BLOCK, _STATEMENT_KEYWORDS, mask_tsql, tsql_block_bounds, tsql_statement_spans, tsql_tokens,
@@ -85,6 +85,25 @@ _MAX_CONCAT_DEPTH = 10      # nested CONCAT( CONCAT( ...
 _PAREN_LOOK = 64            # levels of plain parentheses looked into for a string literal
 _MAX_WRAP_DEPTH = 8         # nested CAST( ISNULL( ... ) ) wrappers looked into for a concatenation
 
+# Run-time text can be split over literals: 'DR' + 'OP TABLE ' is DROP TABLE. A pattern for a word in
+# a string lets a join stand between any two letters: up to three literal boundaries (`' + N'`,
+# `', '`, `' + N'' + N'`), each with up to 120 characters that are not quotes or letters (white
+# space, masked comments, `+`, `,`, parentheses, digits) or the words N, CHAR, NCHAR, CONCAT and
+# CONCAT_WS (`' + CHAR(79) + '`, `', CONCAT('`). A gap cannot contain a quote, so each group has
+# one way to match: bounded 3 x 120.
+JOIN = r"(?:'(?:[^'A-Za-z]|\b(?:N|N?CHAR|CONCAT(?:_WS)?)\b){0,120}'){0,3}"
+
+
+def split_word(word: str) -> str:
+    """A pattern for `word` that lets a join stand between any two letters (see JOIN)."""
+    return JOIN.join(re.escape(c) for c in word)
+
+
+# CREATE or ALTER, written in one piece or split over literals: the words INT-004 looks for in the
+# part of a cut chain that is not read (see TsqlIndex._keyword_after)
+_CREATE_ALTER = re.compile(r"(?<![\w@$#])(?:" + split_word("CREATE") + "|" + split_word("ALTER") + r")(?![\w@$#])",
+                           re.I)
+
 
 @dataclass(frozen=True)
 class Chain:
@@ -118,6 +137,14 @@ class Chain:
     segs: tuple = ()
     # the right side uses the variable it assigns (`@s = @s + ...`) or is `+=`
     extends: bool = False
+    # reading stopped at MAX_CHAIN_CHARS: the source offset where it stopped (-1: it did not). The
+    # text does not end there, so the run text ends in one unknown piece. `cuts` are the offsets in
+    # the run text where unknown pieces stand for text that exists but was not read (the cut, and an
+    # operand nested deeper than the limit); a keyword that is only partly before one is a partial
+    # hit. `tail_kw`: the part after the cut holds CREATE or ALTER in a string (INT-004).
+    cut: int = -1
+    cuts: tuple = ()
+    tail_kw: bool = False
     source: str = field(default="", compare=False, repr=False)
     _runs: dict = field(default_factory=dict, init=False, compare=False, repr=False)
 
@@ -125,7 +152,8 @@ class Chain:
         """The run text of this chain (see Run), built once for each `open_end`."""
         r = self._runs.get(open_end)
         if r is None:
-            r = self._runs[open_end] = Run(self.runtext, self.segs, self.source, open_end, self.conclusive)
+            r = self._runs[open_end] = Run(self.runtext, self.segs, self.source, open_end, self.conclusive,
+                                           False, self.cuts)
         return r
 
 
@@ -140,11 +168,12 @@ class Run:
     source position of character i (-1 for "\x00") and `by_src` the reverse. An unknown
     operand is assumed not to open or close a literal or a comment."""
     __slots__ = ("text", "open_end", "conclusive", "cm", "fm", "unterminated", "_pieces", "_source",
-                 "_src", "_by_src", "_spans", "_span_starts", "_quotes", "_cnul", "memo", "loose")
+                 "_src", "_by_src", "_spans", "_span_starts", "_quotes", "_cnul", "memo", "loose", "cuts")
 
     def __init__(self, text: str, pieces: tuple, source: str, open_end: bool, conclusive: bool,
-                 loose: bool = False):
+                 loose: bool = False, cuts: tuple = ()):
         self.text = text
+        self.cuts = cuts                # offsets where text that was not read would go on (see Chain)
         lines = text.split("\n")
         self.cm = "\n".join(mask_tsql(lines, False)[0])
         fm, self.unterminated = mask_tsql(lines, True)
@@ -336,6 +365,8 @@ class TsqlIndex:
         self._wrap_over = False
         self._wrap_unknown = False
         self._alt: set[int] = set()
+        self._unread: set[int] = set()
+        self._kw_t: tuple[list[int], list[int]] | None = None
         self._stmt_starts: list[int] = []
         self._stmt_heads: list[str] = []
         self._match: dict[int, int] = {}
@@ -1026,6 +1057,7 @@ class TsqlIndex:
                 if info is not None and info[0] != "nonchar":
                     if d >= _MAX_WRAP_DEPTH:
                         self._wrap_over = True
+                        self._unread.add(x)
                     else:
                         node[3], node[7] = "wrap", info[0] == "alt"
                         for p, q in info[1]:
@@ -1079,7 +1111,37 @@ class TsqlIndex:
                     todo.append((inner[0], inner[1], level + 1))
         return False
 
-    def _flatten(self, a: int, b: int, self_var: str | None, out: list, depth: int) -> None:
+    def _open_group(self, a: int, b: int) -> int:
+        """The token index of the `(` that the cut left open, when tokens [a, b) start with a plain
+        `(` or with CONCAT( / CONCAT_WS( and nothing before b closes it; -1 otherwise."""
+        toks = self.toks
+        i = a
+        if toks[a][0] == "word" and toks[a][1] in ("CONCAT", "CONCAT_WS") and a + 1 < b:
+            i = a + 1
+        if toks[i][0] != "punct" or toks[i][1] != "(" or self._match.get(i, b) < b:
+            return -1
+        if i == a and i + 1 < b and toks[i + 1][0] == "word" and toks[i + 1][1] == "SELECT":
+            return -1
+        return i
+
+    def _flatten(self, a: int, b: int, self_var: str | None, out: list, depth: int, tail: bool = False) -> None:
+        """Flatten tokens [a, b) into `out`. `tail`: this is the last operand of a chain that the limit
+        cut, so a parenthesis or CONCAT( that is still open at the cut is read as far as it goes."""
+        if tail:
+            i = self._open_group(a, b)
+            if i >= 0:
+                if depth >= _MAX_CONCAT_DEPTH:
+                    self._wrap_over = True
+                    self._unread.add(a)
+                    out.append(("other", a, b))
+                elif i == a:
+                    ops = self._split(a + 1, b)
+                    for n, (p, q) in enumerate(ops):
+                        self._flatten(p, q, self_var, out, depth + 1, n == len(ops) - 1)
+                else:
+                    out.append(("concat", a, b))
+                    self._concat_args(a, b, b, self_var, out, depth, True)
+                return
         tag = self._classify(a, b, self_var)
         if tag == "other":
             # an operand in plain parentheses is read as its contents when they are a `+` chain with
@@ -1092,6 +1154,7 @@ class TsqlIndex:
                         self._flatten(p, q, self_var, out, depth + 1)
                 else:
                     self._wrap_over = True
+                    self._unread.add(a)
                     out.append((tag, a, b))
                 return
         if tag in ("other", "cast_s"):
@@ -1105,28 +1168,37 @@ class TsqlIndex:
                 return
         if tag == "concat" and depth < _MAX_CONCAT_DEPTH:
             out.append(("concat", a, b))
-            args = self._split(a + 2, b - 1, comma=True)
-            sep = None
-            if self.toks[a][1] == "CONCAT_WS" and args:
-                # CONCAT_WS puts its first argument between the others: a literal, a CHAR(n) or
-                # unknown; (text, piece kind, source start, source end)
-                x, y = args[0]
-                st = self.toks[y - 1]
-                if self._classify(x, y, self_var) == "lit_s" and st[0] == "str":
-                    end = st[3] - 1 if self._closed(st) else st[3]
-                    sep = (self.cm[st[2] + 1:end].replace("''", "'"), "L", st[2] + 1, end)
-                else:
-                    ch = self._char_value(x, y)
-                    sep = None if ch is None else (ch, "C", self.toks[x][2], self.toks[x][2])
-                args = args[1:]
-            for k, (x, y) in enumerate(args):
-                if k and self.toks[a][1] == "CONCAT_WS":
-                    self._seps.append(sep)
-                    out.append(("sep", -1, len(self._seps) - 1))
-                for p, q in self._split(x, y):
-                    self._flatten(p, q, self_var, out, depth + 1)
+            self._concat_args(a, b, b - 1, self_var, out, depth, False)
             return
+        if tag == "concat":
+            self._unread.add(a)              # nested deeper than the limit: not read
         out.append((tag if tag != "concat" else "other", a, b))
+
+    def _concat_args(self, a: int, b: int, end: int, self_var: str | None, out: list, depth: int,
+                     tail: bool) -> None:
+        """The operands of the CONCAT or CONCAT_WS call at token a, whose arguments end at token
+        `end` (the `)`, or b when the cut left it open: then the last operand is read as a tail)."""
+        args = self._split(a + 2, end, comma=True)
+        sep = None
+        if self.toks[a][1] == "CONCAT_WS" and args:
+            # CONCAT_WS puts its first argument between the others: a literal, a CHAR(n) or
+            # unknown; (text, piece kind, source start, source end)
+            x, y = args[0]
+            st = self.toks[y - 1]
+            if self._classify(x, y, self_var) == "lit_s" and st[0] == "str":
+                e = st[3] - 1 if self._closed(st) else st[3]
+                sep = (self.cm[st[2] + 1:e].replace("''", "'"), "L", st[2] + 1, e)
+            else:
+                ch = self._char_value(x, y)
+                sep = None if ch is None else (ch, "C", self.toks[x][2], self.toks[x][2])
+            args = args[1:]
+        for k, (x, y) in enumerate(args):
+            if k and self.toks[a][1] == "CONCAT_WS":
+                self._seps.append(sep)
+                out.append(("sep", -1, len(self._seps) - 1))
+            ops = self._split(x, y)
+            for n, (p, q) in enumerate(ops):
+                self._flatten(p, q, self_var, out, depth + 1, tail and k == len(args) - 1 and n == len(ops) - 1)
 
     def _unit(self, pos: int) -> tuple[int, int]:
         view = self.view
@@ -1155,9 +1227,13 @@ class TsqlIndex:
         toks = self.toks
         end_ti, ok, cap_ti = self._extent(ti, limit, start_off, stop_at_cap, False)
         hi_ti = cap_ti if cap_ti >= 0 else end_ti
+        if (cap_ti > ti and toks[cap_ti][0] == "str" and toks[cap_ti - 1][0] == "word"
+                and toks[cap_ti - 1][1] == "N" and toks[cap_ti - 1][3] == toks[cap_ti][2]):
+            hi_ti = cap_ti - 1          # the limit fell between the N and its literal: the N is not read
         inconclusive = not ok or cap_ti >= 0
         self._wrap_over = self._wrap_unknown = False
         self._alt = set()
+        self._unread = set()
         self._seps = []
         flat: list[tuple[str, int, int]] = []
         subquery_plus = False
@@ -1175,8 +1251,9 @@ class TsqlIndex:
                 subquery_plus = self._has_plus(k, list_end)
                 flat.append(("other", a, b))
             else:
-                for x, y in self._split(a, b):
-                    self._flatten(x, y, self_var, flat, 0)
+                parts = self._split(a, b)
+                for n, (x, y) in enumerate(parts):
+                    self._flatten(x, y, self_var, flat, 0, cap_ti >= 0 and n == len(parts) - 1)
         ops = [e for e in flat if e[0] not in ("concat", "sep")]
         uses_concat = any(e[0] == "concat" for e in flat)
         lo = hi = None
@@ -1258,12 +1335,36 @@ class TsqlIndex:
             names = tuple(sorted(set(conv_vars)))
             numeric_only = all(self._all_numonly(v, lo, hi) for v in names)
             self._last_conv = (names, lo, hi)
-        runtext, segs = self._runtext(flat)
+        runtext, segs, cuts = self._runtext(flat, cap_ti >= 0)
         extends = appended or any(e[0] == "self" for e in flat)
+        cut, tail_kw = -1, False
+        if cap_ti >= 0:
+            # the limit cut the chain: the text goes on after the last token that was read
+            cut = toks[hi_ti - 1][3] if hi_ti > ti else start_off
+            tail_kw = self._keyword_after(cut, limit)
         chain = Chain(start_off, max(end_off, start_off), tuple(texts), shape, tainted,
                       not inconclusive, " ".join(lits), tuple(safe), numeric_only,
-                      runtext.replace("\x00", " "), runtext, segs, extends, self.cm)
+                      runtext.replace("\x00", " "), runtext, segs, extends, cut, cuts, tail_kw, self.cm)
         return chain, end_ti
+
+    def _keyword_after(self, lo: int, hi: int) -> bool:
+        """CREATE or ALTER (in one piece or split over literals) is written in a string of the
+        source in (lo, hi) or crosses lo. One table per file (the matches of one pattern over the
+        comment-masked text that lie in a string) and a bisect: the part of a cut chain that is not
+        read is never scanned per chain."""
+        t = self._kw_t
+        if t is None:
+            starts: list[int] = []
+            ends: list[int] = []
+            view = self.view
+            for m in _CREATE_ALTER.finditer(self.cm):
+                if in_string(view, m.start()):
+                    starts.append(m.start())
+                    ends.append(m.end())
+            t = self._kw_t = (starts, ends)
+        starts, ends = t
+        i = bisect.bisect_right(ends, lo)
+        return i < len(starts) and starts[i] < hi
 
     def _closed(self, st) -> bool:
         """The string token ends in its closing quote (it is not cut short by the end of the text)."""
@@ -1286,14 +1387,17 @@ class TsqlIndex:
             return None
         return chr(n)
 
-    def _runtext(self, flat: list) -> tuple[str, tuple]:
+    def _runtext(self, flat: list, cut: bool = False) -> tuple[str, tuple, tuple]:
         """The run-time text of the operands in `flat` (literals unescaped, CHAR(n) as its
-        character, "\x00" for anything else that is not a literal) and its pieces
-        (kind, source start, source end, text start); see Chain.segs."""
+        character, "\x00" for anything else that is not a literal), its pieces
+        (kind, source start, source end, text start; see Chain.segs) and the offsets of the
+        unknown pieces that stand for text that was not read (see Chain.cuts). `cut`: the limit
+        cut the chain, so the text ends in one more unknown piece."""
         toks = self.toks
         cm = self.cm
         pieces: list[str] = []
         segs: list[tuple[str, int, int, int]] = []
+        cuts: list[int] = []
         tl = 0
         for tag, a, b in flat:
             if tag == "concat":
@@ -1316,10 +1420,16 @@ class TsqlIndex:
                 piece, seg = "", ("E", -1, -1, tl)          # NULL adds nothing to the text
             else:
                 piece, seg = "\x00", ("U", -1, -1, tl)
+                if a in self._unread:
+                    cuts.append(tl)
             pieces.append(piece)
             segs.append(seg)
             tl += len(piece)
-        return "".join(pieces), tuple(segs)
+        if cut:
+            cuts.append(tl)
+            pieces.append("\x00")
+            segs.append(("U", -1, -1, tl))
+        return "".join(pieces), tuple(segs), tuple(cuts)
 
     def _conv_var(self, a: int, b: int) -> str | None:
         """The variable when tokens [a, b) are exactly one CAST / TRY_CAST / CONVERT /
@@ -1674,7 +1784,9 @@ class TsqlIndex:
             texts.append(text)
             tl += len(text)
             k += 1
-        return Run("".join(texts), tuple(pieces), cm, True, conclusive, True)
+        # the group ended at the size limit, not at a gap: the next literal is joined to it all the same
+        cut = k < len(starts) and _JOIN_GAP.fullmatch(self.fm, ends[k - 1], starts[k]) is not None
+        return Run("".join(texts), tuple(pieces), cm, True, conclusive, True, (tl,) if cut else ())
 
     def place(self, pos: int, length: int = 1, line_idx: int | None = None) -> Place | None:
         """Where the source position `pos` sits in its run text: the Run, the offset in

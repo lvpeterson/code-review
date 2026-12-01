@@ -20,7 +20,9 @@ from checks.sqlcode.engine import (
     POST_CHECKS, FileView, ProjectFacts, Rule, ScanOutcome, SqlHit, scan_files,
 )
 from checks.sqlcode.tsql_dialect import _OBJECT_TYPES, TSQL
-from checks.sqlcode.tsql_index import RUNNERS, Assignment, Chain, Run, index, parse_chain, register_kind
+from checks.sqlcode.tsql_index import (
+    JOIN as _JOIN, RUNNERS, Assignment, Chain, Run, index, parse_chain, register_kind, split_word as _split_word,
+)
 
 UNRESOLVED_NOTE = "The concatenation could not be fully resolved; confirm what reaches this string."
 JOB_STEP_NOTE = "This job step is passed by position; confirm which argument is @command."
@@ -35,6 +37,8 @@ NESTED_NOTE = "The keyword is inside a quoted literal in the run text; it may be
 COMMENT_NOTE = ("The keyword is inside a comment in the run text; an unknown operand could end the comment, "
                 "so confirm whether it runs.")
 NOT_START_NOTE = "The keyword is not at the start of a statement in this string; confirm that it is run."
+EXCUSE_NOTE = ("A comment with an unknown operand sits between GRANT, DENY, REVOKE or sp_configure and the "
+               "name, so it is not known that the name is only granted or configured; confirm whether it is called.")
 
 _EXEC_TRIGGER = r"\bEXEC(?:UTE)?\s*\("
 # every procedure that runs SQL text (RUNNERS in tsql_index.py)
@@ -49,13 +53,7 @@ _SP_TRIGGER = (r"\bsp_(?:executesql|prepare|prepexec|msforeachdb|msforeachtable"
 # `', CONCAT('`). It matches at the first letter, which is the source position of the keyword;
 # the post-check then decides from the run text, so a join that is not one (separate call
 # arguments, an operand the run text cannot join) rejects the trigger.
-_JOIN = r"(?:'(?:[^'A-Za-z]|\b(?:N|N?CHAR|CONCAT(?:_WS)?)\b){0,120}'){0,3}"
 _BOUND = r"(?<![\w@$#])"
-
-
-def _split_word(word: str) -> str:
-    """A pattern for `word` that lets a join stand between any two letters (see _JOIN)."""
-    return _JOIN.join(re.escape(c) for c in word)
 
 
 # What the engine looks for, as patterns on the source. The trigger for a keyword matches at its
@@ -343,9 +341,11 @@ class _Family:
     between two words: a whole keyword or pair, and the first part of a pair. `more`: the
     keyword alone is not enough (GRANT), so what follows it decides."""
 
-    def __init__(self, key: str, whole: str, trigger: str, first: str | None = None, more: str | None = None):
+    def __init__(self, key: str, whole: str, trigger: str, first: str | None = None, more: str | None = None,
+                 words: tuple = ()):
         flags = re.I | re.S
         self.key = key
+        self.words = words             # every keyword as its upper-case words (see _cut_hits)
         self.more = re.compile(more, re.I) if more else None   # keywords that need what follows
         self.visible = re.compile(trigger, re.I)       # the rule's trigger at the first letter
         before, after = r"(?<![\w@$#])(?:", r")(?![\w@$#])"
@@ -361,13 +361,18 @@ class _Family:
 
 _MODULE_TYPES = "(?:PROCEDURE|PROC|FUNCTION|TRIGGER|ASSEMBLY)"
 _DROP_TYPES = "(?:" + "|".join(sorted(_OBJECT_TYPES, key=lambda t: (-len(t), t))) + ")"
-_PRIV_1 = _Family("priv1", "GRANT|ALTER~(?:SERVER~)?ROLE", _T_PRIV1, "ALTER(?:~SERVER)?", more="GRANT")
-_PRIV_2 = _Family("priv2", "DROP~" + _DROP_TYPES + "|TRUNCATE~TABLE", _T_PRIV2, "DROP|TRUNCATE")
+_MODULES = ("PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "ASSEMBLY")
+_PRIV_1 = _Family("priv1", "GRANT|ALTER~(?:SERVER~)?ROLE", _T_PRIV1, "ALTER(?:~SERVER)?", more="GRANT",
+                  words=(("GRANT",), ("ALTER", "ROLE"), ("ALTER", "SERVER", "ROLE")))
+_PRIV_2 = _Family("priv2", "DROP~" + _DROP_TYPES + "|TRUNCATE~TABLE", _T_PRIV2, "DROP|TRUNCATE",
+                  words=tuple(("DROP", t) for t in sorted(_OBJECT_TYPES)) + (("TRUNCATE", "TABLE"),))
 _INT_4 = _Family("int4", "CREATE~(?:OR~ALTER~)?" + _MODULE_TYPES + "|ALTER~" + _MODULE_TYPES,
-                 _EXEC_TRIGGER, "CREATE(?:~OR(?:~ALTER)?)?|ALTER")
-_XP_CMDSHELL = _Family("xp_cmdshell", "xp_cmdshell", _T_XP)
-_SP_OACREATE = _Family("sp_oacreate", "sp_OACreate", _T_OA)
-_JOBSTEP = _Family("jobstep", "sp_(?:add|update)_jobstep", _T_JOB)
+                 _EXEC_TRIGGER, "CREATE(?:~OR(?:~ALTER)?)?|ALTER",
+                 words=tuple(w for t in _MODULES for w in (("CREATE", t), ("CREATE", "OR", "ALTER", t), ("ALTER", t))))
+_XP_CMDSHELL = _Family("xp_cmdshell", "xp_cmdshell", _T_XP, words=(("XP_CMDSHELL",),))
+_SP_OACREATE = _Family("sp_oacreate", "sp_OACreate", _T_OA, words=(("SP_OACREATE",),))
+_JOBSTEP = _Family("jobstep", "sp_(?:add|update)_jobstep", _T_JOB,
+                   words=(("SP_ADD_JOBSTEP",), ("SP_UPDATE_JOBSTEP",)))
 
 
 def _tail(run: Run, end: int) -> str:
@@ -383,6 +388,52 @@ def _tail(run: Run, end: int) -> str:
     elif run.open_end:
         return "end"
     return "unknown" if run.comment_nul(end, stop) else ""
+
+
+def _word_start(cm: str, i: int) -> int:
+    """Where the run of word characters that ends at `i` starts."""
+    while i > 0 and (cm[i - 1].isalnum() or cm[i - 1] in "_@$#"):
+        i -= 1
+    return i
+
+
+def _cut_hits(run: Run, fam: _Family, c: int, out: dict[int, _Hit]) -> None:
+    """The text before `c` (the offset of an unknown piece that stands for text that was not read:
+    the cut at the length limit, an operand nested too deep) may end half way through a keyword of
+    the family: its last words, the last of them cut short, are the start of a keyword (`DR`, `DROP TA`,
+    `ALTER SERVER R`, `xp_cmd`). What was not read can finish it, so that is a partial hit at the
+    keyword's first character, where the trigger of the source matches. At most four words are read
+    back from `c`, never past a character that is not a blank or a word character."""
+    cm = run.cm
+    words: list[str] = []
+    starts: list[int] = []
+    k = c
+    while len(words) < 4:
+        j = _word_start(cm, k)
+        if j == k:
+            break
+        words.insert(0, cm[j:k].upper())
+        starts.insert(0, j)
+        m = j
+        while m > 0 and cm[m - 1].isspace():
+            m -= 1
+        if m == j:
+            break
+        k = m
+    for s in range(len(words)):
+        seq = words[s:]
+        n = len(seq)
+        head = tuple(seq[:-1])
+        for kw in fam.words:
+            if n > len(kw) or head != kw[:n - 1] or not kw[n - 1].startswith(seq[-1]):
+                continue
+            if n == len(kw) and seq[-1] == kw[-1]:
+                continue                        # the whole keyword, not the start of one
+            off = starts[s]
+            pos = run.src[off]
+            if pos >= 0 and pos not in out:
+                out[pos] = _Hit(off, c, "partial", "unknown")
+            break
 
 
 def _find(run: Run, fam: _Family) -> dict[int, _Hit]:
@@ -435,6 +486,8 @@ def _find(run: Run, fam: _Family) -> dict[int, _Hit]:
                 if rx is fam.first_loose and not tail:
                     continue
                 add(m, tail)
+    for c in run.cuts:
+        _cut_hits(run, fam, c, out)
     return out
 
 
@@ -572,19 +625,24 @@ def _sp_configure_option(idx, pos: int, name: str) -> bool:
     return idx.view.joined_cm[arg.start:arg.end].strip().strip("[]\"").lower() == name.lower()
 
 
-def _configure_option_in(run: Run, hit: _Hit, name: str) -> bool:
+def _configure_option_in(run: Run, hit: _Hit, name: str) -> bool | None:
     """In run text: the name is the first argument or @configname of sp_configure, bare or as
-    the whole content of one literal, with nothing else between them."""
+    the whole content of one literal, with nothing else between them (True). None: it would be, but
+    a comment between them holds an unknown operand, which can end the comment and put anything there."""
     if hit.state == "ok":
         m = _SPCFG_NAME.search(run.fm, max(0, hit.off - _NEAR), hit.off)
-        return m is not None and not run.comment_nul(m.start(), hit.off)
+        if m is None:
+            return False
+        return None if run.comment_nul(m.start(), hit.off) else True
     if hit.state != "nested":
         return False
     q, close = run.literal_span(hit.off)
     if run.cm[q + 1:close].strip().strip("[]\"").lower() != name.lower():
         return False
     m = _SPCFG_LITERAL.search(run.fm, max(0, q - _NEAR), q)
-    return m is not None and not run.comment_nul(m.start(), q)
+    if m is None:
+        return False
+    return None if run.comment_nul(m.start(), q) else True
 
 
 def _name_call(match: re.Match, line_idx: int, view: FileView, fam: _Family, name: str) -> bool:
@@ -630,16 +688,26 @@ def _judge_name(view: FileView, idx, run: Run, hit: _Hit, name: str, ctx: str, p
     """The name `hit` in the run text: nested, comment, or with an unknown operand beside it
     (REVIEW, never dropped); a GRANT, DENY or REVOKE of it, or an sp_configure option (dropped);
     a call (kept), otherwise a reference that may not be a call (REVIEW)."""
-    if hit.state == "nested" and _configure_option_in(run, hit, name):
-        return False
+    blocked = False                  # an excuse that a comment with an unknown operand stops
+    if hit.state == "nested":
+        cfg = _configure_option_in(run, hit, name)
+        if cfg:
+            return False
+        blocked = cfg is None
     if _where_note(view, run, hit):
         return True
     start, _end = run.statement(hit.off)
     g = _GDR_FIRST.match(run.fm, start, hit.off)
-    if g is not None and not run.comment_nul(g.end(), hit.off):
+    if g is not None:
+        if not run.comment_nul(g.end(), hit.off):
+            return False
+        blocked = True
+    cfg = _configure_option_in(run, hit, name)
+    if cfg:
         return False
-    if _configure_option_in(run, hit, name):
-        return False
+    if blocked or cfg is None:
+        view.review_note = EXCUSE_NOTE      # kept: it is REVIEW even when the name looks like a call
+        return True
     if ctx == "maybe":
         view.review_note = MAYBE_NOTE
     elif not (_CALL_PREFIX.search(run.fm, max(start, hit.off - _NEAR), hit.off)
@@ -736,7 +804,9 @@ def _subsystem_verdict(view: FileView, line_idx: int, call) -> str:
 
 
 # one way to split the blanks (the old `\s*N?'*\s*` could split a run of blanks in n ways: quadratic)
-_SUBSYSTEM_TEXT = re.compile(r"@subsystem\s*=\s*(?:N?'+\s*)?[\[\"]?(\w+)", re.I)
+# a value that starts with `N'` and then has no word (an unknown operand, the end of the text) is no value: `(?!N?')`
+# stops the N of `N'` from being read as the value
+_SUBSYSTEM_TEXT = re.compile(r"@subsystem\s*=\s*(?:N?'+\s*[\[\"]?|(?!N?')[\[\"]?)(\w+)", re.I)
 
 
 def _post_cmd_002(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
@@ -852,18 +922,17 @@ def _ddl_state(chain: Chain, open_end: bool = False) -> str | None:
     pair with an unknown operand beside it), "nested" (in a literal of the run text),
     "comment", or None. The first of these that applies in that order, on the run text of
     the chain (built once)."""
+    run = chain.run(open_end)
     up = chain.runtext.upper()
-    if "CREATE" not in up and "ALTER" not in up:
+    if "CREATE" not in up and "ALTER" not in up and not run.cuts and not chain.tail_kw:
         return None
-    hits = _hits(chain.run(open_end), _INT_4)
-    if not hits:
-        return None
-    states = {h.state for h in hits.values()}
+    states = {h.state for h in _hits(run, _INT_4).values()}
     for want, name in (("ok", "plain"), ("partial", "partial"), ("beside", "partial"),
                        ("nested", "nested"), ("comment", "comment")):
         if want in states:
             return name
-    return None
+    # CREATE or ALTER written after the cut, where the text is not read: it may be a module
+    return "partial" if chain.tail_kw else None
 
 
 def _ends_partial(chain: Chain) -> bool:
