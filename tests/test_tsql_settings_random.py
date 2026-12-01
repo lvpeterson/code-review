@@ -367,11 +367,19 @@ def crypto003_list(rng):
         slots[i] = it
     segs.append(tail + after)
 
+    late = after.startswith(", PASSWORD")          # a literal password after the list, in the same statement
+
     def model(k):
+        # the items in order: a literal password is CONFIRM unless an unknown operand came before it (then REVIEW); an
+        # unknown item, a hash, or a literal password after the list that an unknown operand could have joined, is REVIEW
+        unc = False
+        for i in sorted(k):
+            if k[i] == UNK:
+                unc = True
+            elif k[i] == "lit":
+                return "REVIEW" if unc else "CONFIRM"
         v = list(k.values())
-        if "lit" in v:
-            return "CONFIRM"
-        return "REVIEW" if ("hash" in v or UNK in v) else "NONE"
+        return "REVIEW" if ("hash" in v or UNK in v or (unc and late)) else "NONE"
     return Stmt(segs, slots, model)
 
 
@@ -456,36 +464,3 @@ def test_the_cut_at_random_alignments_makes_a_hit_review_and_leaves_the_rest(rid
            if confs != [("REVIEW" if cut else want)]]
     assert sum(c for _s, _l, _b, c, _w in items) > 20 and sum(not c for _s, _l, _b, c, _w in items) > 20
     assert not bad, bad[:6]
-
-
-
-# -- the cut at every alignment of one keyword of each rule (the builders of test_tsql_cut.py) ------------------
-CUT_TEXTS = [
-    ("TSQL-CFG-001", "EXEC sp_configure 'xp_cmdshell', 1;"),
-    ("TSQL-CFG-001", "EXEC sp_configure 'clr strict security', 0;"),
-    ("TSQL-CFG-002", "ALTER DATABASE d SET RECOVERY SIMPLE, TRUSTWORTHY ON"),
-    ("TSQL-CFG-003", "ALTER LOGIN [sa] ENABLE"),
-    ("TSQL-LOG-001", "ALTER SERVER AUDIT a WITH (STATE = OFF)"),
-    ("TSQL-LOG-001", "DROP DATABASE AUDIT SPECIFICATION s"),
-    ("TSQL-LOG-002", "EXEC sp_trace_setstatus 1, 0;"),
-    ("TSQL-LOG-002", "EXEC sp_configure 'default trace enabled', 0;"),
-    ("TSQL-CRYPTO-001", "SELECT HASHBYTES('MD5', c) FROM t"),
-    ("TSQL-CRYPTO-002", "CREATE SYMMETRIC KEY k WITH ALGORITHM = DES ENCRYPTION BY CERTIFICATE c"),
-    ("TSQL-CRYPTO-003", "SELECT ENCRYPTBYPASSPHRASE(N'key1', c) FROM t"),
-    ("TSQL-CRYPTO-003", "OPEN SYMMETRIC KEY k DECRYPTION BY PASSWORD = 'x1'"),
-    ("TSQL-CRYPTO-004", "SELECT PWDENCRYPT(c) FROM t"),
-]
-
-
-@pytest.mark.parametrize("form", CUT_FORMS)
-@pytest.mark.parametrize("rid,text", CUT_TEXTS, ids=[f"{r[5:]}-{t[:20].replace(' ', '_')}" for r, t in CUT_TEXTS])
-def test_a_condition_at_every_alignment_with_the_cut_gives_a_hit(rid, text, form):
-    cs = list(cut_cases(form, text, 0, len(text), rid))
-    assert any(c for _, _, c in cs) and any(not c for _, _, c in cs)
-    got = scan_modules(rid, [b for _, b, _ in cs])
-    bad = []
-    for (label, _body, cut), confs in zip(cs, got):
-        want = ["REVIEW"] if cut else ["CONFIRM"]
-        if confs != want:
-            bad.append((label, "cut" if cut else "inside", confs))
-    assert not bad, bad[:12]

@@ -92,6 +92,11 @@ SHAPES = {
     "crypto3 one executed long list": ("TSQL-CRYPTO-003", lambda n: "EXEC(N'CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY\n" + ",\n".join(f"CERTIFICATE c{i}" for i in range(n)) + ",\nPASSWORD = ''x1'';');\nGO\n", 4000),
     "cfg1 many partial names": ("TSQL-CFG-001", lambda n: lines(n, lambda i: "EXEC sp_configure 'cmdshell', 1;\n"), 3000),
     "cfg1 many executed partial names": ("TSQL-CFG-001", lambda n: lines(n, lambda i: ex("sp_configure 'strict', 0")), 2000),
+    "crypto3 many encryption by clauses in one statement": ("TSQL-CRYPTO-003", lambda n: "ALTER CERTIFICATE c WITH PRIVATE KEY (\n" + "  ENCRYPTION BY CERTIFICATE a,\n  DECRYPTION BY SYMMETRIC KEY b,\n" * n + "  ENCRYPTION BY PASSWORD = 'x1');\nGO\n", 1500),
+    "crypto3 many lists in one statement": ("TSQL-CRYPTO-003", lambda n: "CREATE CERTIFICATE c\n" + "ENCRYPTION BY CERTIFICATE a, PASSWORD = '$(P)', CERTIFICATE b\nWITH SUBJECT = 's'\n" * n + "ENCRYPTION BY CERTIFICATE a, PASSWORD = 'x1'\nGO\n", 1500),
+    "crypto3 many lists in one run text": ("TSQL-CRYPTO-003", lambda n: "EXEC(N'" + "ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE a, PASSWORD = ''$(P)'', CERTIFICATE b;\n" * n + "ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE a, PASSWORD = ''x1'';');\nGO\n", 1500),
+    "crypto3 one very long list of escaped names": ("TSQL-CRYPTO-003", lambda n: "CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY\n  " + ",\n  ".join("CERTIFICATE [a]]b" + str(i) + "]" for i in range(n)) + ",\n  PASSWORD = 'x1';\nGO\n", 6000),
+    "crypto3 a list with an unknown operand in each item": ("TSQL-CRYPTO-003", lambda n: proc("  EXEC('CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c' + @p + ',\n" * 1 + "  ' + @p + ', ".join(["CERTIFICATE d" + str(i) for i in range(min(n, 1))]) + "');\n") * n, 1200),
     "crypto3 many with passwords": ("TSQL-CRYPTO-003", lambda n: lines(n, lambda i: "CREATE LOGIN l WITH PASSWORD = 'p1';\n"), 3000),
     # -- CRYPTO-004 ---------------------------------------------------------------------------------------------------
     "crypto4 many calls": ("TSQL-CRYPTO-004", lambda n: lines(n, lambda i: "SELECT PWDENCRYPT(c) FROM t;\n"), 3000),
@@ -101,7 +106,7 @@ SHAPES = {
 
 
 # the shapes whose small run was under 0.09 s are scaled up, so that a quadratic version clearly fails (see the report)
-SCALE = {'crypto3 one long mechanism list': 2, 'crypto3 one long list of placeholders': 2, 'crypto3 one executed long list': 2, 'cfg1 blanks after the call': 2, 'cfg1 many calls': 2, 'cfg1 one run text many calls': 3,
+SCALE = {'crypto3 many encryption by clauses in one statement': 3, 'crypto3 many lists in one statement': 2, 'crypto3 one very long list of escaped names': 2, 'crypto3 one long mechanism list': 2, 'crypto3 one long list of placeholders': 2, 'crypto3 one executed long list': 2, 'cfg1 blanks after the call': 2, 'cfg1 many calls': 2, 'cfg1 one run text many calls': 3,
          'cfg1 one statement many calls': 2, 'cfg2 head in many literals': 2, 'cfg2 one long option list': 2,
          'cfg3 many disables': 2, 'cfg3 many logins': 2, 'cfg3 one long with list': 2, 'crypto1 deeply nested calls': 4,
          'crypto1 many calls in one statement': 2, 'crypto2 many other creates': 2, 'crypto2 one long option list': 2,

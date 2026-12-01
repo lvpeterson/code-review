@@ -22,7 +22,7 @@ from checks.sqlcode.engine import (
     POST_CHECKS, FileView, ProjectFacts, Rule, ScanOutcome, SqlHit, build_file_view, scan_files, view_statement_spans,
 )
 from checks.sqlcode.files import read_sql_text
-from checks.sqlcode.tsql_dialect import _OBJECT_TYPES, TSQL
+from checks.sqlcode.tsql_dialect import _OBJECT_TYPES, TSQL, tsql_tokens
 from checks.sqlcode.tsql_index import (
     JOIN as _JOIN, RUNNERS, Assignment, Chain, Run, index, parse_chain, register_kind, split_word as _split_word,
 )
@@ -1547,7 +1547,32 @@ def _run_text(run: Run, off: int) -> tsql_settings.Text:
     if cuts is None:
         cuts = run.memo["set_cuts"] = frozenset(run.cuts)
     open_end = run.open_end and hi >= last and not _ends_in_semicolon(run.cm, hi)
-    return tsql_settings.Text(run.cm, run.fm, lo, hi, open_end, cuts, run.comment_nul, run.memo)
+    return tsql_settings.Text(run.cm, run.fm, lo, hi, open_end, cuts, run.comment_nul, run.memo,
+                              lambda: _run_table(run))
+
+
+def _run_table(run: Run) -> tsql_settings.Table:
+    """The tokens of the run text (tsql_tokens of its fully masked text, once), with `=` and the unknown operands
+    merged in, also the ones inside comments (the NUL that `cm` shows as a blank)."""
+    tb = run.memo.get("set_table")
+    if tb is None:
+        text, cm = run.text, run.cm
+        nuls = []
+        i = text.find("\x00")
+        while i >= 0:
+            if cm[i] != "\x00" and run.fm[i] != "\x00":
+                nuls.append(i)
+            i = text.find("\x00", i + 1)
+        tb = run.memo["set_table"] = tsql_settings.build_table(run.fm, cm, list(tsql_tokens(run.fm)), nuls)
+    return tb
+
+
+def _code_table(view: FileView) -> tsql_settings.Table:
+    """The tokens of the file (the index's table, once), with `=` and the unknown operands merged in."""
+    tb = view.cache.get("tsql_set_table")
+    if tb is None:
+        tb = view.cache["tsql_set_table"] = tsql_settings.build_table(view.joined_fm, view.joined_cm, index(view).toks)
+    return tb
 
 
 def _code_text(view: FileView, pos: int) -> tsql_settings.Text:
@@ -1558,7 +1583,13 @@ def _code_text(view: FileView, pos: int) -> tsql_settings.Text:
         starts = view.cache["tsql_set_starts"] = [a for a, _b in spans]
     i = bisect.bisect_right(starts, pos) - 1
     lo, hi = spans[i] if i >= 0 and pos < spans[i][1] else (pos, pos)
-    return tsql_settings.Text(view.joined_cm, view.joined_fm, lo, hi, cache=view.cache)
+    return tsql_settings.Text(view.joined_cm, view.joined_fm, lo, hi, cache=view.cache, table_fn=lambda: _code_table(view))
+
+
+# A REVIEW hit looks at no more than this many other matches of the rule's trigger (in its statement, on its line): the
+# engine itself keeps the next match after 200 that failed, so a statement or a line with more has no better answer than
+# REVIEW anyway, and the look ahead stays linear. Past the limit the hit stays REVIEW (never nothing).
+LOOK_AHEAD = 24
 
 
 def _confirmed_later_in_code(t: tsql_settings.Text, end: int, specs) -> bool:
@@ -1567,7 +1598,9 @@ def _confirmed_later_in_code(t: tsql_settings.Text, end: int, specs) -> bool:
     ahead for each statement that has a REVIEW hit: the engine stops there). The keywords are looked for in the
     fully masked text, so a word in a literal or a comment is not one."""
     for fam, judge in specs:
-        for m in fam.pair.finditer(t.fm, end, t.hi):
+        for k, m in enumerate(fam.pair.finditer(t.fm, end, t.hi)):
+            if k >= LOOK_AHEAD:
+                break
             if judge(t, m.start(), m.end()) == tsql_settings.HIT:
                 return True
     return False
@@ -1604,7 +1637,8 @@ def _confirmed_later_in_run(run: Run, t: tsql_settings.Text, hit: _Hit, specs):
     for fam, judge in specs:
         offs, hs = _ok_hits(run, fam)
         i = bisect.bisect_right(offs, hit.off)
-        while i < len(offs) and offs[i] < t.hi:
+        stop = min(len(offs), i + LOOK_AHEAD)
+        while i < stop and offs[i] < t.hi:
             if judge(t, hs[i].off, hs[i].end) == tsql_settings.HIT:
                 return hs[i]
             i += 1
@@ -1673,7 +1707,43 @@ def _site_table(match: re.Match, line_idx: int, view: FileView) -> dict:
     return got
 
 
+_PATTERNS: dict = {}
+
+
+def _line_confirms(match: re.Match, line_idx: int, view: FileView, specs) -> bool:
+    """Another match of the rule's trigger on this line, in this statement or in another one, is a CONFIRM hit. The engine
+    reports the first match of a statement that passes, and `dedup` keeps one hit for each line, so a REVIEW hit that comes
+    first (a partial option name, an unknown operand, a value that is neither 0 nor 1 ...) would take the place of a
+    CONFIRM one on the same line: it becomes that CONFIRM. The matches of the line are judged once for each rule and line
+    (the result is kept in view.cache), not once for each REVIEW hit."""
+    key = ("tsql_set_line", id(specs), line_idx)
+    confirms = view.cache.get(key)
+    if confirms is None:
+        confirms = view.cache[key] = []
+        rx = _PATTERNS.get(id(specs))
+        if rx is None:
+            (name,) = [k for k, v in _SPECS.items() if v is specs]
+            (rule,) = [r for r in RULES if r.post_check == "tsql_" + name]
+            rx = _PATTERNS[id(specs)] = re.compile(rule.pattern, re.I)
+        saved = view.review_note
+        for k, m in enumerate(rx.finditer(view.comment_masked[line_idx])):
+            if k >= LOOK_AHEAD:
+                break
+            view.review_note = None
+            if _settings_core(m, line_idx, view, specs) and view.review_note is None:
+                confirms.append(m.start())
+        view.review_note = saved
+    return any(c != match.start() for c in confirms)
+
+
 def _settings_post(match: re.Match, line_idx: int, view: FileView, specs) -> bool:
+    kept = _settings_core(match, line_idx, view, specs)
+    if kept and view.review_note is not None and _line_confirms(match, line_idx, view, specs):
+        view.review_note = None
+    return kept
+
+
+def _settings_core(match: re.Match, line_idx: int, view: FileView, specs) -> bool:
     if _is_site(match):
         table = _site_table(match, line_idx, view)
         for fam, judge in specs:

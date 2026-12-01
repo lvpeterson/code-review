@@ -21,6 +21,7 @@ loops that read arguments stop at a cap; every other regex is anchored on fixed 
 """
 from __future__ import annotations
 
+import bisect
 import re
 
 from checks.sqlcode.tsql_access import HASHED_NOTE, PLACEHOLDER, split_args, value_verdict
@@ -51,11 +52,13 @@ class Text:
     """One statement of masked text: `cm` and `fm` (same length; the statement is [lo, hi)), `open` (more
     text can be added after the statement), `cuts` (offsets of the unknown pieces that stand for text
     that was not read) and `comment_nul(a, b)`: an unknown operand sits in a comment in [a, b)."""
-    __slots__ = ("cm", "fm", "lo", "hi", "open", "cuts", "comment_nul", "cache")
+    __slots__ = ("cm", "fm", "lo", "hi", "open", "cuts", "comment_nul", "cache", "table_fn", "_table")
 
     def __init__(self, cm: str, fm: str, lo: int, hi: int, open_end: bool = False, cuts=frozenset(),
-                 comment_nul=None, cache=None):
+                 comment_nul=None, cache=None, table_fn=None):
         self.cm, self.fm, self.lo, self.hi = cm, fm, lo, hi
+        self.table_fn = table_fn
+        self._table = None
         self.open = open_end
         self.cuts = cuts
         self.comment_nul = comment_nul or (lambda a, b: False)
@@ -64,6 +67,31 @@ class Text:
     def unknown(self, a: int, b: int) -> bool:
         """An unknown operand is in [a, b) of the statement, also inside a comment."""
         return self.fm.find("\x00", a, b) >= 0 or self.comment_nul(a, b)
+
+    @property
+    def table(self) -> Table:
+        """The token Table of the text that holds the statement (made once by the driver)."""
+        if self._table is None:
+            self._table = self.table_fn()
+        return self._table
+
+    def tokens(self, a: int, b: int) -> _Slice:
+        """The tokens that start in [a, b) (found with bisect; nothing is copied)."""
+        tb = self.table
+        i0 = bisect.bisect_left(tb.starts, a)
+        return _Slice(tb.toks, i0, bisect.bisect_left(tb.starts, b) - i0)
+
+    def secret_password_in(self, a: int, b: int) -> bool:
+        """A `PASSWORD = '<secret literal>'` starts in [a, b)."""
+        pw = self.table.pw
+        i = bisect.bisect_left(pw, a)
+        return i < len(pw) and pw[i] < b
+
+    def previous_word(self, pos: int) -> str:
+        """The upper-case text of the token before the one that starts at `pos` (a word), or ''."""
+        tb = self.table
+        i = bisect.bisect_left(tb.starts, pos) - 1
+        return tb.toks[i][1] if i >= 0 and tb.toks[i][0] == "word" else ""
 
     def cut_in(self, a: int, b: int) -> bool:
         """Text that was not read (the cut at the length limit) stands in [a, b): it can hold anything, also the
@@ -90,34 +118,73 @@ class Text:
 
 
 # -- tokens ----------------------------------------------------------------------------------------------
-# word, variable, number, identifier in [..] or "..", the quote of a literal, an unknown operand, punctuation.
-# Why it is linear: the alternatives start with different characters, no group nests a quantifier, and an
-# identifier is looked for only up to 128 characters (the longest name SQL Server accepts) on its own line, so
-# a `[` that no `]` closes costs 128 steps and not the rest of the line (the masker already keeps a closed
-# identifier whole; an unclosed one is text).
-_TOK = re.compile(r"([^\W\d][\w$#@]*)|([@#]+[\w$#@]*)|(\d[\w.]*)|(\[[^\]\n]{0,128}\]|\"[^\"\n]{0,128}\")|(')|(\x00)|([;(),=])")
-_KINDS = (None, "word", "var", "num", "ident", "str", "nul", "punct")
+# The tokens are those of tsql_tokens (the one lexer of the scanner: `[a]]b]` and `"a""b"` are one name, and no name is
+# ever cut). It returns neither `=` nor the unknown operand (the NUL character of a run text), so a Table merges them in,
+# in order: a `=` or a NUL of the fully masked text that is not inside a token, and the NUL of a comment (a comment
+# that holds an unknown operand counts as one). A Table is made once for a file or for a run text; a statement is a
+# range of it, found with bisect, so reading a statement never copies it and never re-reads the lexer.
+_EXTRA = re.compile(r"[=\x00]")
+_KINDS = {"word": "word", "var": "var", "num": "num", "ident": "ident", "str": "str", "punct": "punct", "go": "go"}
 
 
-def tokens(fm: str, a: int, b: int) -> list[tuple[str, str, int, int]]:
-    """(kind, UPPER text, start, end) of the tokens of fm[a:b]. A literal is one "str" token (its content is
-    blank in fm); an operator other than `=` is skipped."""
+class Table:
+    """toks: (kind, UPPER text, start, end) of the tokens, with ("punct", "=") and ("nul", NUL) merged in; starts: the
+    start of each; pw: the start of each PASSWORD token that is followed by `=` and a literal that is a secret (not
+    empty and not a placeholder, or empty: see value_verdict), for the look ahead of a list that holds an unknown
+    operand."""
+    __slots__ = ("toks", "starts", "pw")
+
+
+def build_table(fm: str, cm: str, base, comment_nuls=()) -> Table:
+    """The Table of the fully masked text `fm` (cm: the comment-masked text) from its tokens `base`; `comment_nuls`
+    are the offsets of the unknown operands inside comments."""
+    marks = [(m.start(), fm[m.start()]) for m in _EXTRA.finditer(fm)]
+    if comment_nuls:
+        marks = sorted(marks + [(p, "\x00") for p in comment_nuls])
     out = []
-    pos = a
-    search = _TOK.search
-    while True:
-        m = search(fm, pos, b)
-        if m is None:
-            return out
-        k = m.lastindex
-        s, e = m.span()
-        if k == 5:
-            j = fm.find("'", e, b)
-            e = b if j < 0 else j + 1
-            out.append(("str", "'", s, e))
-        else:
-            out.append((_KINDS[k], m.group().upper(), s, e))
-        pos = e
+    bi, nb = 0, len(base)
+    for pos, ch in marks:
+        while bi < nb and base[bi][3] <= pos:
+            out.append(base[bi])
+            bi += 1
+        if bi < nb and base[bi][2] <= pos:
+            continue                              # inside a token (a name that holds an unknown operand)
+        out.append(("nul", "\x00", pos, pos + 1) if ch == "\x00" else ("punct", "=", pos, pos + 1))
+    out.extend(base[bi:])
+    tb = Table()
+    tb.toks = out
+    tb.starts = [x[2] for x in out]
+    pw = []
+    for k in range(len(out) - 2):
+        x = out[k]
+        if x[0] == "word" and x[1] == "PASSWORD" and out[k + 1][1] == "=" and out[k + 2][0] == "str":
+            if value_verdict(cm, out[k + 1][3], out[k + 2][3]) in ("secret", "empty"):
+                pw.append(x[2])
+    tb.pw = pw
+    return tb
+
+
+class _Slice:
+    """The tokens of a Table from index i0, n of them, as a sequence (no copy)."""
+    __slots__ = ("seq", "i0", "n")
+
+    def __init__(self, seq, i0: int, n: int):
+        self.seq, self.i0, self.n = seq, i0, n
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self.seq[self.i0 + k] for k in range(*i.indices(self.n))]
+        if i < 0:
+            i += self.n
+        if not 0 <= i < self.n:
+            raise IndexError(i)
+        return self.seq[self.i0 + i]
+
+    def __iter__(self):
+        return iter(self.seq[self.i0:self.i0 + self.n]) if self.n < 64 else (self.seq[self.i0 + k] for k in range(self.n))
 
 
 def _skip(cm: str, i: int, hi: int) -> int:
@@ -242,6 +309,8 @@ def configure(t: Text, end: int, bad: dict[str, int]):
     that is neither 0 nor 1 are REVIEW. A call without a value shows it and is nothing."""
     p = _after_name(t, end)
     positional, named, odd, complete = _arguments(t, p)
+    if not complete:
+        return review(ARG_NOTE)          # more than LIST_CAP characters of arguments: what is past it is not read
     if not positional and not named:
         return review(OPEN_NOTE) if t.open or not complete else None
     name_arg = named.get("@configname")
@@ -308,6 +377,8 @@ def trace_status(t: Text, end: int):
     definition. The documented order is (@traceid, @status); the status 1 starts a trace and is nothing."""
     p = _after_name(t, end)
     positional, named, odd, complete = _arguments(t, p)
+    if not complete:
+        return review(ARG_NOTE)          # more than LIST_CAP characters of arguments: what is past it is not read
     if not positional and not named:
         return review(OPEN_NOTE) if t.open or not complete else None
     status = named.get("@status")
@@ -325,7 +396,7 @@ def trace_status(t: Text, end: int):
     if any(n not in ("@traceid", "@status") for n in named):
         odd = True
     if status is None:
-        if odd or t.cm.find("\x00", end, t.hi) >= 0 or t.comment_nul(end, t.hi):
+        if odd or not complete or t.cm.find("\x00", end, t.hi) >= 0 or t.comment_nul(end, t.hi):
             return review(ARG_NOTE)
         return review(OPEN_NOTE) if t.open else None
     if odd or not complete or t.comment_nul(end, status[1]):
@@ -347,12 +418,15 @@ def trace_status(t: Text, end: int):
     return review(VALUE_NOTE)
 
 
+_OTHER_ALTERS = frozenset(("MODIFY", "ADD", "REMOVE", "COLLATE", "REBUILD"))
+
+
 # -- statements that start with the keyword ---------------------------------------------------------------------
 def alter_database(t: Text, end: int):
     """ALTER DATABASE name SET ... with TRUSTWORTHY ON or DB_CHAINING ON in the option list (any position, any
     depth; an OFF entry does not hide an ON one). A name or an option that is an unknown operand, or an open
     end, is REVIEW when nothing decides it."""
-    toks = tokens(t.fm, end, t.hi)
+    toks = t.tokens(end, t.hi)
     seen_set = False
     maybe = False
     before = 0
@@ -367,11 +441,11 @@ def alter_database(t: Text, end: int):
             if kind == "word" and up == "SET":
                 seen_set = True
                 continue
+            if kind == "word" and up in _OTHER_ALTERS:
+                return None               # MODIFY, ADD, REMOVE, COLLATE ...: not the SET form
             if kind == "nul" and not (before == 0 and n > 1):
                 maybe = True              # more text than the name before SET
             before += 1
-            if before > 12:
-                return None
             continue
         if kind == "nul":
             maybe = True
@@ -396,7 +470,7 @@ def alter_login(t: Text, end: int):
     """ALTER LOGIN sa (also [sa] and "sa", any case) with ENABLE or WITH PASSWORD (any value, a placeholder too:
     the rule is about the use of sa). DISABLE, DEFAULT_DATABASE and the like are not a hit. A name that is or
     holds an unknown operand may be sa."""
-    toks = tokens(t.fm, end, t.hi)
+    toks = t.tokens(end, t.hi)
     if not toks:
         return review(OPEN_NOTE) if t.open else None
     kind, up, s, e = toks[0]
@@ -423,7 +497,7 @@ def audit(t: Text, off: int, end: int):
     decides it the other way: a statement has one STATE."""
     if t.cm[off:off + 4].upper() == "DROP":
         return HIT
-    toks = tokens(t.fm, end, t.hi)
+    toks = t.tokens(end, t.hi)
     n = len(toks)
     maybe = saw_on = False
     for i in range(1, n):                 # the first token is the name of the audit
@@ -459,7 +533,7 @@ def create_symmetric_key(t: Text, end: int):
     and the other options). A strong algorithm decides it the other way (a key has one). An algorithm that is
     neither (an unknown operand, a name the scanner does not know) is REVIEW; no ALGORITHM at all is nothing
     unless text may follow."""
-    toks = tokens(t.fm, end, t.hi)
+    toks = t.tokens(end, t.hi)
     n = len(toks)
     maybe = strong = False
     for i, (kind, up, s, e) in enumerate(toks):
@@ -573,9 +647,11 @@ def hashbytes(t: Text, off: int, end: int):
     if r[0] == "unk":
         return review(ARG_NOTE)
     _tag, a, e, ended = r
+    if not ended:
+        return review(ARG_NOTE)          # more than ARG_CAP characters (or an open end): what is past it is not read
     text = _text(t, a, e)
     if not text:
-        return None if ended else review(ARG_NOTE)
+        return None
     inner = _strip_parens(t, a, e)
     if _LITERAL.fullmatch(inner):
         if not ended:
@@ -609,11 +685,10 @@ def pwd_call(t: Text, off: int, end: int):
 
 # -- the text of a passphrase ----------------------------------------------------------------------------------
 # Why these regexes are linear: _NUMBER and _FUNC are anchored (fullmatch / match) and each part is a character
-# class or fixed text with at most one run in a row; _COLLATE is looked for only in the last 160 characters
-# of an operand (a type name or a collation is at most 128), so a long run of blanks inside the operand costs
-# 160 steps and not its length squared.
+# class or fixed text with at most one run in a row; _COLLATE starts at the fixed word COLLATE (a blank run is
+# read only after that word), so it has no per-position cost on blanks.
 _NUMBER = re.compile(r"[+-]?\d+(?:\.\d*)?|0[xX][0-9A-Fa-f]+")
-_COLLATE = re.compile(r"\s+COLLATE\s+[\w.]+\Z", re.I)
+_COLLATE = re.compile(r"\bCOLLATE\s+[\w.]+\Z", re.I)
 _FUNC = re.compile(r"([A-Za-z_]\w*)\s*\(")
 _FIRST = frozenset(("UPPER", "LOWER", "LTRIM", "RTRIM", "TRIM", "REVERSE", "LEFT", "RIGHT", "SUBSTRING",
                     "REPLACE", "NULLIF"))
@@ -710,9 +785,11 @@ def _operand(t: Text, a: int, e: int, depth: int, acc: _Acc) -> None:
     if a >= e:
         return
     text = cm[a:e]
-    m = _COLLATE.search(text, max(0, len(text) - 160))
+    m = _COLLATE.search(text)
     if m is not None:
-        e -= len(m.group())
+        e = a + m.start()
+        while e > a and cm[e - 1] in BLANKS:
+            e -= 1
         text = cm[a:e]
     if not text.strip("\x00"):
         acc.unk += 1
@@ -746,7 +823,7 @@ def _operand(t: Text, a: int, e: int, depth: int, acc: _Acc) -> None:
     if text.upper() == "NULL":
         return
     if depth >= _MAX_DEPTH:
-        acc.other += 1
+        acc.cut = True                    # nested deeper than is read: what is inside is not known, so it is REVIEW
         return
     if text[0] == "(" and _close(fm, a, e) == e - 1:
         _walk(t, a + 1, e - 1, depth + 1, acc)
@@ -823,12 +900,9 @@ def passphrase(t: Text, off: int, end: int):
 
 
 # -- ENCRYPTION BY PASSWORD / DECRYPTION BY PASSWORD ---------------------------------------------------------------
-# Why these are linear: _WITH_BEFORE is looked for in a window of _NEAR (80) characters before the keyword, and the
-# two others are anchored at the start of the statement with fixed words and one `\s+` between them.
-_WITH_BEFORE = re.compile(r"\bWITH\s*\Z", re.I)
+# Why these are linear: both are anchored at the start of the statement with fixed words and one `\s+` between them.
 _MASTER_DDL = re.compile(r"\s*(?:CREATE|ALTER)\s+MASTER\s+KEY\b", re.I)
 _OPEN_SYMMETRIC = re.compile(r"\s*OPEN\s+SYMMETRIC\s+KEY\b", re.I)
-_NEAR = 80
 
 
 def _password_value(t: Text, end: int):
@@ -871,78 +945,83 @@ def encryption_by(t: Text, off: int, end: int):
     order, so a PASSWORD counts at any place of the list: the first literal one is the hit, a placeholder or a variable
     before it does not hide it. The list goes on after a `,` that a mechanism follows and ends at anything else (the
     next clause, `)`, `;`, the end of the statement), so a PASSWORD that belongs to another clause or statement
-    (`WITH SUBJECT = 's', PASSWORD = 'x'`, `CREATE LOGIN ... WITH PASSWORD`) is not in it. An unknown operand where a
-    mechanism would be, or text that may be added after the last item, is REVIEW when nothing decided. CREATE MASTER KEY
-    and ALTER MASTER KEY belong to TSQL-CRED-001."""
+    (`WITH SUBJECT = 's', PASSWORD = 'x'`, `CREATE LOGIN ... WITH PASSWORD`) is not in it. The list has no length limit:
+    its tokens are read from the Table, each list once (the result is kept for the statement), and a list never goes
+    past its own end, so any number of lists in a statement is read in time linear in the statement.
+    An unknown operand in the list, right after an item, or where the clause could end (a text or a comment that
+    holds one) makes what follows uncertain: a literal PASSWORD that follows in the list or later in the statement is
+    REVIEW, never CONFIRM and never nothing. CREATE MASTER KEY and ALTER MASTER KEY belong to TSQL-CRED-001."""
     if _MASTER_DDL.match(t.fm, t.lo, off) is not None:
         return None
-    # The list is read in windows (1,500 characters, then twice as many): a statement with many ENCRYPTION BY clauses
-    # (WITH PRIVATE KEY (DECRYPTION BY ..., ENCRYPTION BY ...)) is not tokenised to its end for each one.
-    window = 1500
-    while True:
-        limit = min(t.hi, end + window)
-        got = _mechanism_list(t, end, limit)
-        if got is not _MORE:
-            return got
-        window *= 2
+    key = ("set_list", end)
+    got = t.cache.get(key, key)
+    if got is key:
+        got = t.cache[key] = _mechanism_list(t, end)
+    return got
 
 
-_MORE = object()
-
-
-def _mechanism_list(t: Text, end: int, limit: int):
-    """The list that starts at `end`, read up to `limit`; _MORE when the window ends before the list does."""
-    toks = tokens(t.fm, end, limit)
+def _mechanism_list(t: Text, end: int):
+    toks = t.tokens(end, t.hi)
     n = len(toks)
     i = 0
-    maybe = False
+    maybe = unc = False          # an item of unknown kind or text that may be added; an unknown operand was met
     found = None
     last = end
     while True:
-        if limit < t.hi and i >= n - 1:
-            return _MORE
         if i >= n:
             if t.unsure(last):
                 maybe = True
             break
         kind, up, _s, _e = toks[i]
         if kind == "nul":
-            maybe = True                   # an unknown operand is an item of unknown kind
+            maybe = unc = True                 # an unknown operand is an item of unknown kind
             i += 1
         elif kind != "word" or up not in _MECHANISM_WORDS:
-            break                          # the next clause
+            break                              # the next clause
         elif up == "PASSWORD":
             v = _password_value(t, toks[i][3])
             if v == HIT:
-                return HIT
-            if v is not None and found is None:
+                if not unc:
+                    return HIT
+                if found is None:
+                    found = review(ARG_NOTE)   # a literal after an unknown operand: REVIEW
+            elif v is not None and found is None:
                 found = v
             i += 1
             if i < n and toks[i][0] == "punct" and toks[i][1] == "=":
                 i += 1
                 if i < n and toks[i][0] != "punct":
-                    i += 1                 # the value: a literal, a variable, a number, an unknown operand
+                    unc = unc or toks[i][0] == "nul"
+                    i += 1                     # the value: a literal, a variable, a number, an unknown operand
         else:
             plain_master = False
             while i < n and toks[i][0] == "word" and toks[i][1] in _MECHANISM_WORDS and toks[i][1] != "PASSWORD":
                 plain_master = toks[i][1] == "KEY" and i > 0 and toks[i - 1][1] in ("MASTER",)
                 i += 1
             if not plain_master and i < n and toks[i][0] in _NAME_KINDS:
-                i += 1                     # the name
-        last = toks[i - 1][3]
+                unc = unc or toks[i][0] == "nul"
+                i += 1                         # the name
+        while i < n and toks[i][0] == "nul":
+            unc = True                         # right after an item: the clause could end here, or go on
+            i += 1
+        last = toks[i - 1][3] if i else end
         if i < n and toks[i][0] == "punct" and toks[i][1] == ",":
             i += 1
             continue
         if i < n:
-            break                          # something else follows: the list is over
+            break                              # something else follows: the list is over
     if found is not None:
         return found
+    if unc:
+        nxt = toks[i][2] if i < n else t.hi
+        if t.secret_password_in(nxt, t.hi):
+            return review(ARG_NOTE)            # a literal password follows an unknown operand: not known to be in the list
     return review(OPEN_NOTE if t.open else ARG_NOTE) if maybe else None
 
 
 def with_password(t: Text, off: int, end: int):
     """`WITH PASSWORD = value` of OPEN SYMMETRIC KEY ... DECRYPTION BY CERTIFICATE or ASYMMETRIC KEY (the password
     of the private key). Any other statement with WITH PASSWORD (CREATE LOGIN, CREATE USER) is TSQL-CRED-001's."""
-    if _WITH_BEFORE.search(t.fm, max(t.lo, off - _NEAR), off) is None or _OPEN_SYMMETRIC.match(t.fm, t.lo, off) is None:
+    if t.previous_word(off) != "WITH" or _OPEN_SYMMETRIC.match(t.fm, t.lo, off) is None:
         return None
     return _password_value(t, end)
