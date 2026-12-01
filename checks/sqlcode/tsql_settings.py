@@ -82,7 +82,9 @@ class Text:
         i0 = bisect.bisect_left(tb.starts, a)
         head = None
         if i0 > 0 and tb.toks[i0 - 1][3] > a and ZERO in tb.toks[i0 - 1][1]:
-            head = ("nul", ZERO, a, tb.toks[i0 - 1][3])        # an unknown operand touches the end of the keyword
+            prev = tb.toks[i0 - 1]                             # an unknown operand touches the end of the keyword: what is of
+            rest = prev[1][a - prev[2]:]                       # the glued token after it is the first token of the judge
+            head = (("word" if rest.strip(ZERO) else "nul"), rest if rest.strip(ZERO) else ZERO, a, prev[3])
         return _Slice(tb.toks, i0, bisect.bisect_left(tb.starts, b) - i0, head)
 
     def secret_password_in(self, a: int, b: int) -> bool:
@@ -95,6 +97,9 @@ class Text:
         """The token before the one that starts at `pos`, or None."""
         tb = self.table
         i = bisect.bisect_left(tb.starts, pos) - 1
+        if i >= 0 and tb.toks[i][3] > pos:
+            k, up, a, _b = tb.toks[i]      # a token that holds `pos` (the keyword is glued to an unknown operand): its part before
+            return (k, up[:pos - a], a, pos)
         return tb.toks[i] if i >= 0 else None
 
     def cut_in(self, a: int, b: int) -> bool:
@@ -153,23 +158,39 @@ def wild_match(text: str, target: str) -> bool:
     return True
 
 
+def loose_match(text: str, target: str) -> bool:
+    """wild_match for a word outside quotes. There an unknown operand can also hold blanks, other words, a comment start and
+    statement ends, so the word is also kept when its first known part starts the target or its last known part ends it
+    (`sa<NUL>x`, which can be `sa ENABLE --x`, and `x<NUL>sa`, which can be `x; ALTER LOGIN sa`)."""
+    if wild_match(text, target):
+        return True
+    parts = text.split("\x00")
+    first, last = parts[0], parts[-1]
+    if bool(first) and target.startswith(first) or bool(last) and target.endswith(last):
+        return True
+    return any(p and target in p for p in parts)       # the target is whole in a known part (`sa<NUL>ENABLE`)
+
+
 def kw(tok, word: str) -> int:
-    """2: the token is the word; 1: it holds an unknown operand and can be the word; 0: it is not. Only a word counts
-    (an identifier in brackets is a name, not a keyword); an unknown operand alone is a token of its own kind."""
+    """2: the token is the word; 1: it holds an unknown operand and can be the word (loose_match); 0: it is not. Only a
+    word counts (an identifier in brackets is a name, not a keyword); an unknown operand alone is a token of its own kind."""
     if tok[0] != "word":
         return 0
     if "\x00" not in tok[1]:
         return 2 if tok[1] == word else 0
-    return 1 if wild_match(tok[1], word) else 0
+    return 1 if loose_match(tok[1], word) else 0
 
 
 def name_kw(tok, word: str) -> int:
-    """The same for a name (a word, or an identifier in brackets or quotes, whose brackets are taken off)."""
+    """The same for a name. A name in brackets or quotes is matched by wild_match (the operand does not close the quotes). A
+    name outside quotes that holds an unknown operand, or touches one, may be the word: always 1."""
     if tok[0] not in ("word", "ident"):
         return 0
     text = tok[1].strip('[]"')
     if "\x00" not in text:
         return 2 if text == word else 0
+    if tok[0] == "word":
+        return 1
     return 1 if wild_match(text, word) else 0
 
 
@@ -210,7 +231,7 @@ def build_table(fm: str, cm: str, base, comment_nuls=()) -> Table:
     pw = []
     for k in range(len(out) - 2):
         x = out[k]
-        if (x[0] == "nul" or kw(x, "PASSWORD")) and out[k + 1][1] == "=" and out[k + 2][0] == "str":
+        if (x[0] == "nul" or (x[0] == "word" and "\x00" in x[1]) or kw(x, "PASSWORD")) and out[k + 1][1] == "=" and out[k + 2][0] == "str":
             if value_verdict(cm, out[k + 1][3], out[k + 2][3]) in ("secret", "empty"):
                 pw.append(x[2])        # a PASSWORD, a word that can be one, or an unknown operand (it can be anything)
     tb.pw = pw
@@ -533,10 +554,10 @@ def alter_database(t: Text, end: int):
                 maybe = maybe or m == 1
                 continue
             if level(tok, _OTHER_ALTERS) == 2:
-                return None                   # MODIFY, ADD, REMOVE, COLLATE ...: not the SET form
+                return review(ARG_NOTE) if maybe else None     # MODIFY, ADD, REMOVE, COLLATE ...: not the SET form (unless the name hides it)
             if level(tok, _OTHER_ALTERS) == 1 or (kind == "nul" and not (before == 0 and n > 1)):
                 maybe = True                  # may be one of them, or more text than the name before SET
-            elif kind in ("word", "ident") and ZERO in up and (before > 0 or ZERO in up[1:]):
+            elif kind in ("word", "ident") and ZERO in up and (kind == "word" or before > 0 or ZERO in up[1:]):
                 maybe = True                  # a name with an unknown operand after its first character (as a NUL after it was)
             before += 1
             continue
@@ -560,6 +581,8 @@ def alter_database(t: Text, end: int):
                 maybe = True
             elif j >= n and (t.unsure(end)):
                 maybe = True
+    if not seen_set and any(x[0] == "nul" for x in toks):
+        maybe = True                          # an operand where the name is may hold `d SET ...` (nothing was said of SET)
     if t.unsure(end):
         maybe = True
     return review(OPEN_NOTE if t.open else ARG_NOTE) if maybe else None
@@ -575,12 +598,14 @@ def alter_login(t: Text, end: int):
         return review(OPEN_NOTE) if t.open else None
     tok0 = toks[0]
     unknown_name = tok0[0] == "nul"
+    fm = t.fm
+    touch = (tok0[3] < t.hi and fm[tok0[3]] == ZERO) or (tok0[2] > t.lo and fm[tok0[2] - 1] == ZERO)   # an operand right beside the name
     if not unknown_name:
         m = name_kw(tok0, "SA")
         if not m:
-            return None
-        unknown_name = m == 1
-    maybe = False
+            return review(ARG_NOTE) if touch else None      # outside quotes the operand may be `; ALTER LOGIN sa ENABLE --`
+        unknown_name = m == 1 or touch
+    maybe = touch or (tok0[0] == "word" and ZERO in tok0[1]) or (tok0[0] == "nul" and len(toks) == 1)   # outside quotes the operand may hold `sa ENABLE --` or a statement end
     for tok in toks[1:]:
         if tok[0] == "nul" or (ZERO in tok[1] and tok[0] in ("word", "ident")):
             maybe = True
@@ -606,6 +631,8 @@ def audit(t: Text, off: int, end: int):
     toks = t.tokens(end, t.hi)
     n = len(toks)
     maybe = saw_on = False
+    if n and toks[0][0] == "word" and ZERO in toks[0][1]:
+        maybe = True                      # a name outside quotes with an operand in it or beside it may hold `STATE = OFF`
     for i in range(1, n):                 # the first token is the name of the audit
         tok = toks[i]
         if tok[0] == "nul" or (ZERO in tok[1] and tok[0] in ("word", "ident")):
@@ -638,11 +665,12 @@ _WEAK_ALGORITHMS = frozenset(("DES", "DESX", "TRIPLE_DES", "TRIPLE_DES_3KEY", "R
 _STRONG_ALGORITHMS = frozenset(("AES_128", "AES_192", "AES_256"))
 
 
-def _algorithm_level(name: str, algorithms) -> int:
-    """2: the name is one of the algorithms; 1: it holds an unknown operand and can be one; 0."""
+def _algorithm_level(name: str, algorithms, quoted: bool = False) -> int:
+    """2: the name is one of the algorithms; 1: it holds an unknown operand and can be one (outside quotes: loose_match); 0."""
     if "\x00" not in name:
         return 2 if name in algorithms else 0
-    return 1 if any(wild_match(name, a) for a in algorithms) else 0
+    match = wild_match if quoted else loose_match
+    return 1 if any(match(name, a) for a in algorithms) else 0
 
 
 def create_symmetric_key(t: Text, end: int):
@@ -660,7 +688,7 @@ def create_symmetric_key(t: Text, end: int):
             if not (i == 0 and n > 1):
                 maybe = True              # the first token is the name of the key
             continue
-        if ZERO in tok[1] and kind in ("word", "ident") and (i > 0 or ZERO in tok[1][1:]):
+        if ZERO in tok[1] and kind in ("word", "ident") and (kind == "word" or i > 0 or ZERO in tok[1][1:]):
             maybe = True                  # an unknown operand in a word may add anything beside it
         alg = kw(tok, "ALGORITHM")
         if alg:
@@ -672,7 +700,8 @@ def create_symmetric_key(t: Text, end: int):
                     continue
                 k2, u2 = toks[j][0], _name(toks[j][1])
                 if k2 in ("word", "ident"):
-                    weak, good = _algorithm_level(u2, _WEAK_ALGORITHMS), _algorithm_level(u2, _STRONG_ALGORITHMS)
+                    quoted = k2 == "ident"
+                    weak, good = _algorithm_level(u2, _WEAK_ALGORITHMS, quoted), _algorithm_level(u2, _STRONG_ALGORITHMS, quoted)
                     if weak == 2 and alg == 2:
                         return review(QUALIFIED_NOTE) if k2 == "ident" else HIT
                     if good == 2 and alg == 2:
@@ -1092,6 +1121,7 @@ def _mechanism_list(t: Text, end: int):
     n = len(toks)
     i = 0
     maybe = unc = False          # an item of unknown kind or text that may be added; an unknown operand was met
+    unc_at = t.hi                # where the first of them starts (a PASSWORD word that holds one is looked for from there)
     found = None
     last = end
     while True:
@@ -1103,6 +1133,7 @@ def _mechanism_list(t: Text, end: int):
         kind, up, _s, _e = tok
         if kind == "nul":
             maybe = unc = True                 # an unknown operand is an item of unknown kind
+            unc_at = min(unc_at, tok[2])
             i += 1
         elif "\x00" in up and kind in ("word", "ident"):
             # a word or name that holds an unknown operand: it may be a mechanism, or part of the list; it is not clearly
@@ -1110,6 +1141,7 @@ def _mechanism_list(t: Text, end: int):
             if kind == "word" and level(tok, _MECH_ALL) == 0:
                 break                          # it cannot be a mechanism: the next clause
             maybe = unc = True
+            unc_at = min(unc_at, tok[2])
             i += 1
         elif kind != "word" or up not in _MECHANISM_WORDS:
             break                              # the next clause
@@ -1126,7 +1158,9 @@ def _mechanism_list(t: Text, end: int):
             if i < n and toks[i][0] == "punct" and toks[i][1] == "=":
                 i += 1
                 if i < n and toks[i][0] != "punct":
-                    unc = unc or "\x00" in toks[i][1]
+                    if "\x00" in toks[i][1]:
+                        unc = True
+                        unc_at = min(unc_at, toks[i][2])
                     i += 1                     # the value: a literal, a variable, a number, an unknown operand
         else:
             plain_master = False
@@ -1134,12 +1168,18 @@ def _mechanism_list(t: Text, end: int):
                 plain_master = toks[i][1] == "KEY" and i > 0 and toks[i - 1][1] in ("MASTER",)
                 i += 1
             if not plain_master and i < n and toks[i][0] in _NAME_KINDS:
-                unc = unc or "\x00" in toks[i][1]      # a name that holds an unknown operand can end here
+                if "\x00" in toks[i][1]:
+                    unc = True                 # a name that holds an unknown operand can end here
+                    unc_at = min(unc_at, toks[i][2])
                 i += 1                         # the name
         while i < n and toks[i][0] == "nul":
             unc = True                         # right after an item: the clause could end here, or go on
+            unc_at = min(unc_at, toks[i][2])
             i += 1
         last = toks[i - 1][3] if i else end
+        if i < n and toks[i][0] == "word" and "\x00" in toks[i][1]:
+            unc = True                         # right after an item, a word that holds an operand: it may hold `, PASSWORD`
+            unc_at = min(unc_at, toks[i][2])
         if i < n and toks[i][0] == "punct" and toks[i][1] == ",":
             i += 1
             continue
@@ -1148,8 +1188,7 @@ def _mechanism_list(t: Text, end: int):
     if found is not None:
         return found
     if unc:
-        nxt = toks[i][2] if i < n else t.hi
-        if t.secret_password_in(nxt, t.hi):
+        if t.secret_password_in(unc_at, t.hi):
             return review(ARG_NOTE)            # a literal password follows an unknown operand: not known to be in the list
     return review(OPEN_NOTE if t.open else ARG_NOTE) if maybe else None
 

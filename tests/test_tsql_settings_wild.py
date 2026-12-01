@@ -90,7 +90,7 @@ FORMS = [
     (C3, [BASE + "CERTIFICATE c, PASS", "WORD = @p"], "REVIEW"),
     (C3, [BASE + "CERTIFICATE c, PASSWORD = '", "'"], "NONE"),
     (C3, [BASE + "CERTIFICATE c, PASSWORD = 'x", "'"], "REVIEW"),
-    (C3, [BASE + "CERTIFICATE c WI", "TH SUBJECT = 's', PASSWORD = 'x1'"], "NONE"),
+    (C3, [BASE + "CERTIFICATE c WI", "TH SUBJECT = 's', PASSWORD = 'x1'"], "REVIEW"),   # changed in the correction: the operand in the word after an item may hold `, ` (the list goes on) and the PASSWORD is a literal
     (C3, ["OPEN SYMMETRIC KEY k DECRYPTION BY CERTIFICATE c WI", "TH PASSWORD = 'x1'"], "REVIEW"),
     (C3, ["OPEN SYMMETRIC KEY k DECRYPTION BY CERTIFICATE c WITH PASSWORD = '", "'"], "NONE"),
     # an unknown operand and an empty password, a comma, a comment

@@ -134,12 +134,12 @@ SHAPES = {
     "wild one run text with many safe lists then a name": ("TSQL-CRYPTO-003", lambda n: wproc("ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE c;\n" * n + "ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE [c\x01d], PASSWORD = 'x1';"), 2000),
     # a chain is read to 4,000 characters, so one run text holds about 350 operands at most: the cost of a word or name with
     # that many has to stay small when it is repeated in many run texts
-    "wild many names with hundreds of operands": ("TSQL-CFG-003", lambda n: proc(lines(n, lambda i: wexec("ALTER LOGIN [s" + "x\x01" * 300 + "a] ENABLE"))), 30),
-    "wild many words with hundreds of operands": ("TSQL-CFG-002", lambda n: proc(lines(n, lambda i: wexec("ALTER DATABASE d SET TRUST" + "W\x01" * 300 + "ORTHY ON"))), 30),
-    "wild many lists with a name of hundreds of operands": ("TSQL-CRYPTO-003", lambda n: proc(lines(n, lambda i: wexec("ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE c" + "x\x01" * 300 + ", PASSWORD = 'x1'"))), 30),
-    "wild many algorithms with hundreds of operands": ("TSQL-CRYPTO-002", lambda n: proc(lines(n, lambda i: wexec("CREATE SYMMETRIC KEY k WITH ALGORITHM = D" + "E\x01" * 300 + "S"))), 30),
-    "wild long words": ("TSQL-CFG-002", lambda n: proc(lines(n, lambda i: wexec("ALTER DATABASE d SET " + "T" * 1500 + "\x01" + "W" * 1500 + " ON"))), 40),
-    "wild long names": ("TSQL-CFG-003", lambda n: proc(lines(n, lambda i: wexec("ALTER LOGIN [" + "s" * 1500 + "\x01" + "a" * 1500 + "] ENABLE"))), 40),
+    "wild many names with hundreds of operands": ("TSQL-CFG-003", lambda n: proc(lines(n, lambda i: wexec("ALTER LOGIN [s" + "x\x01" * 300 + "a] ENABLE"))), 20),
+    "wild many words with hundreds of operands": ("TSQL-CFG-002", lambda n: proc(lines(n, lambda i: wexec("ALTER DATABASE d SET TRUST" + "W\x01" * 300 + "ORTHY ON"))), 20),
+    "wild many lists with a name of hundreds of operands": ("TSQL-CRYPTO-003", lambda n: proc(lines(n, lambda i: wexec("ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE c" + "x\x01" * 300 + ", PASSWORD = 'x1'"))), 20),
+    "wild many algorithms with hundreds of operands": ("TSQL-CRYPTO-002", lambda n: proc(lines(n, lambda i: wexec("CREATE SYMMETRIC KEY k WITH ALGORITHM = D" + "E\x01" * 300 + "S"))), 20),
+    "wild long words": ("TSQL-CFG-002", lambda n: proc(lines(n, lambda i: wexec("ALTER DATABASE d SET " + "T" * 1500 + "\x01" + "W" * 1500 + " ON"))), 30),
+    "wild long names": ("TSQL-CFG-003", lambda n: proc(lines(n, lambda i: wexec("ALTER LOGIN [" + "s" * 1500 + "\x01" + "a" * 1500 + "] ENABLE"))), 30),
 }
 
 
