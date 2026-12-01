@@ -197,6 +197,9 @@ _add(["TSQL-INJ-001", "TSQL-INJ-002", "TSQL-INJ-003", "TSQL-INJ-004", "TSQL-INJ-
 _add(["TSQL-CMD-001"], "A05", "A03", "API8")
 _add(["TSQL-CMD-002", "TSQL-PRIV-001", "TSQL-PRIV-002"], "A05", "A03", None)
 _add(["TSQL-INT-004"], "A08", "A08", None)
+_add(["TSQL-EXC-001", "TSQL-EXC-002", "TSQL-EXC-004"], "A10", "A04", None)
+_add(["TSQL-EXC-003"], "A10", "A05", "API8")
+_add(["TSQL-LOG-003"], "A09", "A09", None)
 _add(["SQL-COV-001"], "A06", "A04", None)  # coverage gap, not a risk category; excluded from family coverage
 
 # ---------------------------------------------------------------------------

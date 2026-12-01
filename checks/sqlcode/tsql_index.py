@@ -591,6 +591,19 @@ class TsqlIndex:
         c = self._match.get(j, -1)
         return c if c < tb else -1
 
+    def paren_close(self, j: int) -> int:
+        """Index of the ')' that closes the '(' at token j inside its own statement, or -1 when
+        none does (a '(' is never closed by a ')' of a later statement). One dict lookup."""
+        return self._match.get(j, -1)
+
+    def paren_commas(self, j: int) -> list[int]:
+        """Token indexes of the depth-1 commas of the '(' at token j (also of an unclosed one)."""
+        return self._commas.get(j, [])
+
+    def paren_as(self, j: int) -> int:
+        """Index of the last depth-1 AS inside the '(' at token j, or -1."""
+        return self._as.get(j, -1)
+
     def _after_paren(self, j: int, tb: int) -> int:
         """Index just after the parenthesis group opened at token j (tb when unclosed)."""
         c = self._paren_close(j, tb)

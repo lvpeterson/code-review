@@ -35,6 +35,12 @@ def ids(tmp_path, text, **others):
     return {i for h in hits(tmp_path, text, **others) for i in (h.rule.id, *h.also_matched)}
 
 
+def catch(body):
+    """A module whose TRY runs SELECT 1 and whose CATCH holds `body` (lines of code, each ending in a newline)."""
+    return ("CREATE OR ALTER PROCEDURE dbo.p AS\nBEGIN\n  SET NOCOUNT ON;\n  SET XACT_ABORT ON;\n"
+            "  BEGIN TRY\n    SELECT 1;\n  END TRY\n  BEGIN CATCH\n" + body + "  END CATCH\nEND\nGO\n")
+
+
 SPEC: dict[str, tuple[str, str, tuple]] = {
     "TSQL-INJ-001": ("HIGH", "CONFIRM", ("A05", "A03", "API8", "api_surface")),
     "TSQL-INJ-002": ("HIGH", "CONFIRM", ("A05", "A03", "API8", "api_surface")),
@@ -46,11 +52,16 @@ SPEC: dict[str, tuple[str, str, tuple]] = {
     "TSQL-PRIV-001": ("HIGH", "CONFIRM", ("A05", "A03", None, "api_surface")),
     "TSQL-PRIV-002": ("HIGH", "CONFIRM", ("A05", "A03", None, "api_surface")),
     "TSQL-INT-004": ("HIGH", "CONFIRM", ("A08", "A08", None, "api_surface")),
+    "TSQL-EXC-001": ("HIGH", "CONFIRM", ("A10", "A04", None, "api_surface")),
+    "TSQL-EXC-002": ("HIGH", "REVIEW", ("A10", "A04", None, "api_surface")),
+    "TSQL-EXC-003": ("MEDIUM", "CONFIRM", ("A10", "A05", "API8", "api_surface")),
+    "TSQL-EXC-004": ("MEDIUM", "REVIEW", ("A10", "A04", None, "api_surface")),
+    "TSQL-LOG-003": ("MEDIUM", "CONFIRM", ("A09", "A09", None, "api_surface")),
 }
 
 # the category of each rule family (the part of the id between the dialect and the number)
 CATEGORIES = {"INJ": "SQL Injection", "CMD": "Command Execution", "PRIV": "Privilege Escalation",
-              "INT": "Code Integrity"}
+              "INT": "Code Integrity", "EXC": "Exception Handling", "LOG": "Audit & Logging"}
 
 CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INJ-001", proc("  EXEC('SELECT * FROM t WHERE n = ''' + @p + '''');\n"), True),
@@ -146,6 +157,39 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-PRIV-002", proc("  DECLARE @a NVARCHAR(20) = N'DROP ';\n  EXEC(@a);\n  EXEC dbo.run N'DROP', N'TABLE t';\n"), False),
     ("TSQL-INT-004", proc("  EXEC(N'SELECT ''a -- b''; CREATE PROC q AS SELECT 1' + @p);\n"), True),
     ("TSQL-INT-004", proc("  EXEC(N'CREATE OR ' + @p + N' PROC q AS SELECT 1');\n"), True),
+    # -- Task 6: error handling and secrets in output ---------------------------------------
+    # (the first positive of each rule is a script of a few lines, so the shared growth test of every
+    # rule, which repeats it 4,000 times, stays cheap)
+    ("TSQL-EXC-001", "BEGIN TRY SELECT 1 END TRY BEGIN CATCH END CATCH\nGO\n", True),
+    ("TSQL-EXC-002", "BEGIN TRY SELECT 1 END TRY BEGIN CATCH ROLLBACK END CATCH\nGO\n", True),
+    ("TSQL-EXC-003", "BEGIN TRY SELECT 1 END TRY BEGIN CATCH PRINT ERROR_MESSAGE() END CATCH\nGO\n", True),
+    ("TSQL-EXC-004", "BEGIN TRAN\nCOMMIT\nGO\n", True),
+    ("TSQL-LOG-003", "PRINT @password\nGO\n", True),
+    ("TSQL-EXC-001", catch("    -- ignore\n"), True),
+    ("TSQL-EXC-001", catch("    SELECT NULL; RETURN 0;\n"), True),
+    ("TSQL-EXC-001", catch("    THROW;\n"), False),
+    ("TSQL-EXC-002", catch("    ROLLBACK;\n"), True),
+    ("TSQL-EXC-002", catch("    RAISERROR('failed', 10, 1);\n"), True),
+    ("TSQL-EXC-002", catch("    PRINT 'will not THROW';\n"), True),
+    ("TSQL-EXC-002", catch("    EXEC dbo.catalog_sync;\n"), True),
+    ("TSQL-EXC-002", catch("    BEGIN TRY SELECT 1 END TRY BEGIN CATCH THROW; END CATCH\n"), True),
+    ("TSQL-EXC-002", catch("    RAISERROR('failed (a, b)', 16, 1);\n"), False),
+    ("TSQL-EXC-002", catch("    EXEC dbo.usp_LogError;\n"), False),
+    ("TSQL-EXC-002", catch("    INSERT INTO dbo.error_log (m) VALUES (ERROR_MESSAGE());\n"), False),
+    ("TSQL-EXC-003", catch("    ROLLBACK\n    SELECT 1 AS ok,\n      ERROR_MESSAGE() AS err\n"), True),
+    ("TSQL-EXC-003", catch("    PRINT ERROR_MESSAGE();\n"), True),
+    ("TSQL-EXC-003", "CREATE PROC p @e NVARCHAR(4000) OUTPUT AS\nBEGIN TRY SELECT 1 END TRY\nBEGIN CATCH SET @e = ERROR_MESSAGE(); END CATCH\nGO\n", True),
+    ("TSQL-EXC-003", catch("    DECLARE @m NVARCHAR(4000);\n    SELECT @m = ERROR_MESSAGE();\n    THROW;\n"), False),
+    ("TSQL-EXC-003", catch("    INSERT INTO dbo.error_log (m)\n    SELECT ERROR_MESSAGE();\n"), False),
+    ("TSQL-EXC-004", "CREATE PROC p AS\nBEGIN\n  BEGIN TRAN;\n  UPDATE t SET a = 1;\n  COMMIT;\nEND\nGO\n", True),
+    ("TSQL-EXC-004", "CREATE PROC p AS\nBEGIN\n  PRINT 'SET XACT_ABORT ON';\n  BEGIN TRANSACTION;\n  COMMIT;\nEND\nGO\n", True),
+    ("TSQL-EXC-004", proc("  BEGIN TRAN;\n  COMMIT;\n"), False),
+    ("TSQL-LOG-003", proc("  PRINT 'pw ' + @user_password;\n"), True),
+    ("TSQL-LOG-003", proc("  INSERT INTO dbo.audit_trail (m)\n  SELECT @api_token;\n"), True),
+    ("TSQL-LOG-003", proc("  RAISERROR('bad %s', 16, 1, @secret);\n"), True),
+    ("TSQL-LOG-003", proc("  PRINT 'password reset sent';\n"), False),
+    ("TSQL-LOG-003", proc("  INSERT INTO user_logins (t) VALUES (@token);\n"), False),
+    ("TSQL-LOG-003", proc("  PRINT @password_hash;\n"), False),
 ]
 
 

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from checks.sqlcode.common import in_string, unit_span
+from checks.sqlcode import tsql_errors
 from checks.sqlcode.dialect import classify_project
 from checks.sqlcode.engine import (
     POST_CHECKS, FileView, ProjectFacts, Rule, ScanOutcome, SqlHit, scan_files,
@@ -181,6 +182,52 @@ RULES: list[Rule] = [
          match_in_strings=True, match_statement=True,
          post_check="tsql_priv_002",
          block_note="The SQL text run here drops an object or truncates a table."),
+
+    # -- Error handling and secrets in output (tsql_errors.py): the pattern is one short word and the
+    # post-check answers from tables built once per file --------------------------------------------
+    Rule("TSQL-EXC-001", "Exception Handling", "HIGH",
+         "Empty CATCH block -- swallows every error",
+         r"(?i)\bCATCH\b",
+         "A CATCH block that does nothing hides failures and security events; re-raise with THROW, "
+         + "or log the error and then re-raise.",
+         post_check="tsql_catch_empty",
+         block_note="The CATCH body is empty once comments, `;`, `SELECT NULL` and `RETURN` are removed."),
+
+    Rule("TSQL-EXC-002", "Exception Handling", "HIGH",
+         "CATCH block without THROW, RAISERROR or error logging",
+         r"(?i)\bCATCH\b",
+         "Catching an error without re-raising or logging it hides the failure; add THROW, a RAISERROR "
+         + "with a severity of 11 or more, or a call that logs the error (a procedure with log, error, "
+         + "audit or trace as a word in its name, xp_logevent, RAISERROR ... WITH LOG, or an INSERT into a "
+         + "log table).",
+         confidence="REVIEW",
+         post_check="tsql_catch_unsafe",
+         block_note="No THROW, effective RAISERROR or logging was found in this CATCH body."),
+
+    Rule("TSQL-EXC-003", "Exception Handling", "MEDIUM",
+         "Error text returned to the caller (SELECT, PRINT or an OUTPUT parameter)",
+         r"(?i)(?<![\w@$#.])ERROR_(?:MESSAGE|PROCEDURE|LINE)(?![\w@$#])",
+         "Return a generic message to the caller and log the detail (ERROR_MESSAGE(), ERROR_PROCEDURE(), "
+         + "ERROR_LINE()) on the server; database error text discloses schema, object and query details.",
+         post_check="tsql_error_text",
+         block_note="ERROR_MESSAGE(), ERROR_PROCEDURE() or ERROR_LINE() reaches the caller here."),
+
+    Rule("TSQL-EXC-004", "Exception Handling", "MEDIUM",
+         "BEGIN TRAN in a unit with neither TRY/CATCH nor SET XACT_ABORT ON",
+         r"(?i)\bBEGIN\b",
+         "Without TRY/CATCH or SET XACT_ABORT ON, a run-time error can leave the transaction open with "
+         + "its locks held; set XACT_ABORT ON before BEGIN TRAN, or wrap the transaction in TRY/CATCH.",
+         confidence="REVIEW",
+         post_check="tsql_begin_tran",
+         block_note="No BEGIN TRY and no SET XACT_ABORT ON before it in this unit."),
+
+    Rule("TSQL-LOG-003", "Audit & Logging", "MEDIUM",
+         "Secret written to the output, a message or a log table",
+         r"(?i)(?<![\w@$#.])(?:PRINT|RAISERROR|THROW|INSERT)(?![\w@$#])",
+         "Passwords, tokens and keys end up readable in logs and output; log an identifier or a masked "
+         + "value, never the secret.",
+         post_check="tsql_secret_output",
+         block_note="A secret-named operand is in the output of this statement."),
 ]
 
 
@@ -1053,6 +1100,11 @@ POST_CHECKS.update({
     "tsql_executed_var_tainted": _post_executed_var_tainted,
     "tsql_runs_variable":        _post_runs_variable,
     "tsql_unquoted_identifier":  _post_unquoted_identifier,
+    "tsql_catch_empty":          tsql_errors.post_catch_empty,
+    "tsql_catch_unsafe":         tsql_errors.post_catch_unsafe,
+    "tsql_error_text":           tsql_errors.post_error_text,
+    "tsql_begin_tran":           tsql_errors.post_begin_tran,
+    "tsql_secret_output":        tsql_errors.post_secret_output,
 })
 
 
