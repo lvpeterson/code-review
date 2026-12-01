@@ -46,6 +46,7 @@ SAFE = [
     "RAISERROR('x', 10, 1) WITH NOWAIT, LOG;", "INSERT INTO dbo.ErrorLog (m) VALUES (1);",
     "INSERT INTO [dbo].[AuditTrail] SELECT 1;", "EXEC dbo.[Log Error];", "EXEC dbo.LOGError;",
     "EXEC dbo.usp_HandleError;", "IF @x = 1 THROW;",
+    ";WITH c AS (SELECT 1 AS a) INSERT INTO dbo.error_log (m) SELECT 1 FROM c;",
 ]
 UNSAFE = [
     "ROLLBACK;", "PRINT 'THROW;';", "RAISERROR('x', 10, 1);", "EXEC dbo.catalog_sync;", "SET @a = 1;",
@@ -57,6 +58,7 @@ UNSAFE = [
     "RAISERROR('x', -16, 1);", "RAISERROR('x', CAST(10 AS INT), 1);", "RAISERROR('x', ((0)), 1);",
     "RAISERROR('x', 10, 1) WITH SETERROR;", "EXEC audit.DoIt;", "EXEC dbo.usp_Log2;", "EXEC dbo.usp_logerror;",
     "INSERT INTO dbo.UserLogins VALUES (1);", "INSERT INTO dbo.Catalog VALUES (1);", "INSERT INTO #log VALUES (1);",
+    ";WITH c AS (SELECT 1 AS a) INSERT INTO orders (m) SELECT 1 FROM c;", "INSERT INTO @log VALUES (1);",
     "SELECT throw FROM t;", "EXEC dbo.syslog;", "EXEC dbo.Logistics;", "EXEC @p;", "EXEC('INSERT INTO error_log VALUES (1)');",
 ]
 # a nested TRY inside the body: what it holds and what that does to the block around it (a THROW or a
@@ -91,7 +93,7 @@ class Block:
             elif r < 0.94:
                 self.parts.append(("C", rng.choice(DECOYS)))
             else:
-                self.parts.append(("S", "IF @x = 1 " + rng.choice([s for s in SAFE if s != "THROW"]), True))
+                self.parts.append(("S", "IF @x = 1 " + rng.choice([s for s in SAFE if s != "THROW" and not s.startswith(";")]), True))
 
     def expected(self):
         """(EXC-001, EXC-002). Empty: every part is nothing. No re-raise or logging: no safe statement
@@ -209,7 +211,9 @@ OUT_TEMPLATES = [
     ("SELECT CASE WHEN 1 = 1 THEN CASE WHEN {c} IS NULL THEN 1 END END;", F),
     ("SELECT CASE WHEN 1 = 1 THEN 'a' END + {c};", T), ("SELECT LEFT({c}, 10) AS m;", T), ("SELECT UPPER(REPLACE({c}, 'a', 'b'));", T),
     ("SELECT CHARINDEX('a', {c});", F), ("SELECT DATALENGTH({c});", F), ("UPDATE t SET @e = {c};", T),
-    ("SELECT @e = {c} FROM t;", T), ("SELECT @e = CONVERT(NVARCHAR(100), {c}), @m = 1;", T),
+    ("SELECT @e = {c} FROM t;", T),
+    (";WITH c AS (SELECT 1 AS a) SELECT {c} AS m FROM c;", T), (";WITH c AS (SELECT 1 AS a) INSERT INTO t (m) SELECT {c} FROM c;", F),
+    (";WITH c AS (SELECT 1 AS a) SELECT @m = {c} FROM c;", F), (";WITH c AS (SELECT 1 AS a) SELECT @e = {c} FROM c;", T), ("SELECT @e = CONVERT(NVARCHAR(100), {c}), @m = 1;", T),
     ("SELECT x FROM t WHERE EXISTS (SELECT 1 WHERE {c} IS NOT NULL);", F), ("SELECT * FROM t JOIN u ON u.a = {c};", F),
     ("DECLARE c CURSOR FOR SELECT {c};", F), ("SELECT (SELECT TOP 1 {c}) AS m;", T), ("PRINT ({c});", T),
 ]
@@ -261,7 +265,15 @@ SECRET_TEMPLATES = [
     ("INSERT INTO user_logins (m) VALUES ({s});", F), ("INSERT INTO app_log (password) VALUES (1);", F),
     ("PRINT LEN({s});", F), ("SELECT {s};", F), ("SET @a = {s};", F), ("PRINT 'a {s}';", F), ("-- PRINT {s};", F),
     ("INSERT INTO app_log (m) SELECT 1 FROM t JOIN u ON u.a = {s};", F), ("EXEC dbo.usp_Do {s};", F),
-    ("INSERT INTO #log (m) VALUES ({s});", F), ("INSERT INTO app_log (m) SELECT COUNT(*) FROM t WHERE y = {s};", F),
+    ("INSERT INTO #log (m) VALUES ({s});", T), ("INSERT INTO app_log (m) SELECT COUNT(*) FROM t WHERE y = {s};", F),
+    (";WITH c AS (SELECT 1 AS a) INSERT INTO app_log (m) SELECT {s} FROM c;", T),
+    (";WITH c AS (SELECT 1 AS a), d AS (SELECT 2 AS b) INSERT INTO audit_log (m) SELECT {s} FROM c, d;", T),
+    (";WITH c AS (SELECT 1 AS a) INSERT INTO app_log (m) SELECT x FROM c WHERE y = {s};", F),
+    (";WITH c AS (SELECT 1 AS a) INSERT INTO users (m) SELECT {s} FROM c;", F),
+    (";WITH c AS (SELECT 1 AS a) INSERT INTO app_log (m) VALUES ({s});", T),
+    ("INSERT INTO #audit_log (m) VALUES ({s});", T), ("INSERT INTO @log (m) VALUES ({s});", T),
+    ("INSERT INTO tempdb..#log SELECT {s};", T), ("INSERT INTO #results (m) VALUES ({s});", F),
+    ("INSERT TOP (5) INTO app_log (m) SELECT {s};", T), ("INSERT app_log SELECT {s};", T),
     ("INSERT INTO dbo.AuditLog (m) VALUES ({s});", T), ("INSERT INTO [dbo].[ErrorLog] SELECT {s};", T),
     ("INSERT INTO dbo.TraceEvents (m) VALUES (1), ({s});", T), ("INSERT INTO dbo.UserLogins (m) VALUES ({s});", F),
     ("INSERT INTO dbo.Catalog VALUES ({s});", F), ("INSERT INTO app_log (m) SELECT 'x' AS token, {s};", T),

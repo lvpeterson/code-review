@@ -808,8 +808,8 @@ SECRET = [
     ("  INSERT INTO audit_log_token (m) VALUES (@x);\n", F),
     ("  INSERT INTO dbo.users (password) VALUES (@password);\n", F),
     ("  INSERT INTO dbo.users VALUES (@password);\n", F),
-    ("  INSERT INTO #log VALUES (@token);\n", F),
-    ("  INSERT INTO @log VALUES (@token);\n", F),
+    ("  INSERT INTO #log VALUES (@token);\n", T),
+    ("  INSERT INTO @log VALUES (@token);\n", T),
     ("  SELECT @password;\n", F),
     ("  SET @x = @password;\n", F),
     ("  EXEC dbo.usp_Do @password;\n", F),
@@ -933,3 +933,79 @@ def test_hostile_repeated_pieces_are_fast(piece):
         t0 = time.process_time()
         run(rid, text)
         assert time.process_time() - t0 < 2, (rid, piece)
+
+
+# -- fix round 1: WITH ... INSERT, temporary log tables ----------------------------------------
+WITH_SECRET = [
+    ("  WITH c AS (SELECT 1 AS a) INSERT INTO audit_log (m) SELECT @token FROM c;\n", T),
+    ("  WITH c AS (SELECT 1 AS a) INSERT INTO audit_log (m) SELECT password FROM users;\n", T),
+    ("  ;WITH c AS (SELECT 1 AS a) INSERT INTO audit_log (m) SELECT @token FROM c;\n", T),
+    ("  ;WITH c AS (SELECT 1 AS a), d AS (SELECT 2 AS b) INSERT INTO audit_log (m) SELECT @token FROM c, d;\n", T),
+    ("  ;WITH c (a, b) AS (SELECT 1, 2) INSERT INTO audit_log (m) SELECT @token FROM c;\n", T),
+    ("  ;WITH c AS (\n    SELECT 1 AS a\n  )\n  INSERT INTO\n    audit_log (m)\n  SELECT\n    @token\n  FROM c;\n", T),
+    ("  ;WITH c AS (SELECT 1 AS a) INSERT INTO audit_log (m) VALUES (@token);\n", T),
+    ("  ;WITH c AS (SELECT 1 AS a) INSERT INTO audit_log (m) SELECT x FROM c WHERE y = @token;\n", F),
+    ("  ;WITH c AS (SELECT 1 AS a) INSERT INTO user_logins (m) SELECT @token FROM c;\n", F),
+    ("  ;WITH c AS (SELECT @token AS a) INSERT INTO audit_log (m) SELECT a FROM c;\n", "review"),
+    ("  ;WITH c AS (SELECT 1 AS a) INSERT INTO audit_log (m) SELECT 'x' AS token FROM c;\n", F),
+    ("  ;WITH c AS (SELECT m FROM audit_log) INSERT INTO c (m) VALUES (@token);\n", F),     # a CTE as the target: not covered
+    ("  INSERT TOP (5) INTO audit_log (m) SELECT @token;\n", T),
+    ("  INSERT TOP 5 PERCENT INTO audit_log (m) SELECT @token;\n", T),
+    ("  INSERT audit_log SELECT @token;\n", T),
+    ("  INSERT INTO audit_log WITH (TABLOCK) (m) SELECT @token;\n", T),
+    ("  INSERT INTO audit_log (m) OUTPUT inserted.m INTO @t SELECT @token;\n", T),
+    ("  IF @x = 1 INSERT INTO audit_log (m) SELECT @token;\n", T),
+    ("  IF @x = 1 INSERT INTO audit_log (m) VALUES (@token);\n", T),
+    ("  INSERT INTO audit_log (m) OUTPUT @token SELECT 1;\n", F),       # a secret in OUTPUT: not covered
+    ("  MERGE audit_log AS t USING (SELECT 1 AS a) AS s ON 1 = 0 WHEN NOT MATCHED THEN INSERT (m) VALUES (@token);\n", F),
+    # temporary tables and table variables are log tables for this rule
+    ("  INSERT INTO #audit_log (m) VALUES (@password);\n", T),
+    ("  INSERT INTO ##audit_log (m) VALUES (@password);\n", T),
+    ("  INSERT INTO tempdb..#log (m) VALUES (@password);\n", T),
+    ("  INSERT INTO @log (m) VALUES (@password);\n", T),
+    ("  INSERT INTO #log SELECT @token;\n", T),
+    ("  INSERT INTO #results (m) VALUES (@password);\n", F),
+    ("  INSERT INTO @t (m) VALUES (@password);\n", F),
+]
+
+
+@pytest.mark.parametrize("body,want", WITH_SECRET)
+def test_with_insert_and_temporary_log_tables(body, want):
+    out = run("TSQL-LOG-003", proc(body))
+    if want is True:
+        assert [h.confidence for h in out.hits] == ["CONFIRM"], out.hits
+    elif want == "review":
+        assert [h.confidence for h in out.hits] == ["REVIEW"], out.hits
+    else:
+        assert not out.hits
+
+
+# EXC-003 and the assignment checks through a WITH statement
+WITH_ERR = [
+    (";WITH c AS (SELECT 1 AS a) SELECT ERROR_MESSAGE() AS m FROM c;", "", "CONFIRM"),
+    (";WITH c AS (SELECT 1 AS a) SELECT ERROR_MESSAGE();", "", "CONFIRM"),
+    (";WITH c AS (SELECT 1 AS a) INSERT INTO t (m) SELECT ERROR_MESSAGE() FROM c;", "", None),
+    (";WITH c AS (SELECT 1 AS a) INSERT INTO t (m) VALUES (ERROR_MESSAGE());", "", None),
+    (";WITH c AS (SELECT 1 AS a) SELECT @m = ERROR_MESSAGE() FROM c;", "", None),
+    (";WITH c AS (SELECT 1 AS a) SELECT @e = ERROR_MESSAGE() FROM c;", OUT, "CONFIRM"),
+    (";WITH c AS (SELECT 1 AS a) SELECT ERROR_MESSAGE() AS m INTO #t FROM c;", "", None),
+    (";WITH c AS (SELECT 1 AS a) UPDATE t SET @e = ERROR_MESSAGE() FROM c;", OUT, "CONFIRM"),
+]
+
+
+@pytest.mark.parametrize("body,params,want", WITH_ERR)
+def test_with_statements_and_error_text(body, params, want):
+    out = run("TSQL-EXC-003", err3_text("    " + body + "\n", params))
+    assert [h.confidence for h in out.hits] == ([want] if want else [])
+
+
+def test_with_insert_into_log_table_is_logging_for_exc_002():
+    body = "    ;WITH c AS (SELECT 1 AS a) INSERT INTO dbo.error_log (m) SELECT 1 FROM c;\n"
+    assert not fires("TSQL-EXC-002", catch(body))
+    assert fires("TSQL-EXC-002", catch(body.replace("error_log", "orders")))
+
+
+def test_temporary_tables_are_not_logging_for_exc_002_but_are_for_log_003():
+    for t in ("#log", "##audit_log", "tempdb..#log", "@log"):
+        assert fires("TSQL-EXC-002", catch(f"    INSERT INTO {t} (m) VALUES (1);\n")), t
+        assert fires("TSQL-LOG-003", proc(f"  INSERT INTO {t} (m) VALUES (@password);\n")), t

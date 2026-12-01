@@ -151,11 +151,11 @@ def _name_parts(b: _Base, j: int, limit: int) -> tuple[list[str], int]:
     parts: list[str] = []
     while j < limit and len(parts) < 4:
         t = toks[j]
-        if t[0] not in ("word", "ident") and not (t[0] == "var" and not parts):
-            break
+        if t[0] not in ("word", "ident") and not (t[0] == "var" and (not parts or t[1][:1] == "#")):
+            break                                        # (a variable only first; `tempdb..#log` ends in #log)
         parts.append(_clean(fm[t[2]:t[3]]))
         j += 1
-        if j < limit and toks[j][0] in ("word", "ident"):
+        if j < limit and (toks[j][0] in ("word", "ident") or (toks[j][0] == "var" and toks[j][1][:1] == "#")):
             gap = fm[toks[j - 1][3]:toks[j][2]]
             if "." in gap and not gap.strip(" \t\r\n."):
                 continue
@@ -249,11 +249,12 @@ def _insert_name(b: _Base, i: int) -> list[str] | None:
 _CAMEL_GAP = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
-def _log_table(parts: list[str] | None) -> bool:
+def _log_table(parts: list[str] | None, temporary: bool = False) -> bool:
     """A permanent table that is a log table by is_log_table (LOG, LOGS, AUDIT or TRACE as a segment of its
     name) or by its CamelCase words (ErrorLog, AuditTrail: is_log_table alone reads them as one segment).
-    A temporary table or a table variable keeps nothing."""
-    if not parts or parts[-1][:1] in "#@":
+    A temporary table or a table variable keeps nothing, so it is not logging (EXC-002); it is still a log
+    table for the secret rule (`temporary`: LOG-003 reads `#audit_log`, `tempdb..#log` and `@log` too)."""
+    if not parts or (not temporary and parts[-1][:1] in "#@"):
         return False
     name = ".".join(parts)
     return is_log_table(name) or is_log_table(_CAMEL_GAP.sub("_", name))
@@ -763,7 +764,7 @@ def _analyze(b: _Base, k: int, want: dict[int, str]) -> _Stmt:
                     f.var = None
                     f.top = False
                     if f is root:
-                        if head == "INSERT":
+                        if (root.main or head) == "INSERT":      # INSERT ... SELECT, also after WITH cte AS (...)
                             root.insert_select = True
                         elif head == "WITH" and root.main is None:
                             root.main = "SELECT"
@@ -965,7 +966,7 @@ def post_secret_output(match: re.Match, line_idx: int, view: FileView, facts: Pr
     hi = bisect.bisect_left(it.sec, b.st_tb[k])
     if lo >= hi:
         return False
-    if head == "INSERT" and not _log_table(_insert_name(b, i)):
+    if head == "INSERT" and not _log_table(_insert_name(b, i), True):
         return False
     info = _statement(view, b, k)
     if b.st_ta[k] != i and info.main_i != i:
