@@ -84,44 +84,78 @@ def comment_form(s: str, rng: random.Random) -> str:
 OPTION_TARGETS = {"xp_cmdshell": 1, "clr enabled": 1, "ole automation procedures": 1, "ad hoc distributed queries": 1,
                   "external scripts enabled": 1, "cross db ownership chaining": 1, "remote admin connections": 1,
                   "clr strict security": 0}
-NAMES_CFG = [  # (text of the name argument, kind)
-    ("'xp_cmdshell'", "t1"), ("N'XP_CMDSHELL'", "t1"), ("' xp_cmdshell '", "t1"), ("'xp_cmd'", "t1"), ("'clr e'", "t1"),
-    ("'Ole Auto'", "t1"), ("'ad hoc'", "t1"), ("'external scripts enabled'", "t1"), ("'cross db'", "t1"),
-    ("'remote admin'", "t1"), ("xp_cmdshell", "t1"), ("\"xp_cmdshell\"", "t1"),
-    ("'clr strict security'", "t0"), ("'clr strict'", "t0"), ("N'CLR Strict Security'", "t0"),
-    ("'clr'", "amb01"), ("'remote'", "amb1"),
-    ("'show advanced options'", "n"), ("'max degree of parallelism'", "n"), ("'remote access'", "n"),
-    ("'clr enabled2'", "n"), ("'backup compression default'", "n"), ("@n", "var"),
-]
+LOG2_TARGETS = {"default trace enabled": 0, "c2 audit mode": 0}
 VALUES_CFG = [("1", "one"), ("'1'", "one"), ("N'1'", "one"), ("01", "one"), ("0", "zero"), ("'0'", "zero"), ("N'0'", "zero"),
               ("@v", "var"), ("2", "other"), ("-1", "other"), ("0x1", "odd1"), ("1.0", "odd1"), ("0x0", "odd0")]
+OTHER_NAMES = ["show advanced options", "max degree of parallelism", "remote access", "backup compression default",
+               "xp_cmdshell2", "clr enabled2", "optimize for ad hoc workloads", "cost threshold for parallelism"]
 
 
-def cfg_model(bad_one: str, bad_zero: str):
-    """The model of sp_configure for the rule: `bad_one` is the kind of name whose bad value is 1, `bad_zero` the kind
-    whose bad value is 0 ('t1' / 't0' for CFG-001, 'l0' for LOG-002); an ambiguous kind may mean either."""
-    def model(k):
-        n, v = k["name"], k["value"]
-        if n == UNK:
-            return "NONE" if v == "var" else "REVIEW"
-        if v == UNK:
-            return "NONE" if n in ("n", "var") or n == "amb_none" else "REVIEW"
-        if n == "var" or n == "n" or v == "var":
+def name_kind(inner, targets):
+    """The kind of an option name written as `inner` (the model of the task: the full name of a target, ignoring case and
+    surrounding blanks, is full:<bad value>; any other text that is part of a target name is part:<bad values of the
+    targets that hold it>; anything else, and an empty name, is n)."""
+    name = inner.strip().lower()
+    if name in targets:
+        return "full:%d" % targets[name]
+    if name:
+        vals = sorted({targets[t] for t in targets if name in t})
+        if vals:
+            return "part:" + "".join(str(v) for v in vals)
+    return "n"
+
+
+def random_name(rng, targets):
+    """(text of the argument, kind): a full target name, a random part of a target name (every length, any place), another
+    option, a variable, or blanks."""
+    r = rng.random()
+    if r < 0.2:
+        inner = rng.choice(list(targets))
+    elif r < 0.7:
+        full = rng.choice(list(targets))
+        length = rng.randrange(1, len(full) + 1)
+        start = rng.randrange(0, len(full) - length + 1)
+        inner = full[start:start + length]
+    elif r < 0.8:
+        return "@n", "var"
+    elif r < 0.85:
+        inner = rng.choice(["", "   "])
+    else:
+        inner = rng.choice(OTHER_NAMES)
+    shown = rng.choice([inner, inner.upper(), " " + inner + " ", inner.title()])
+    arg = rng.choice(["'%s'" % shown, "N'%s'" % shown])
+    return arg, name_kind(shown, targets)
+
+
+def number_of(kind):
+    return {"one": (1, True), "zero": (0, True), "other": (2, True), "odd1": (1, False), "odd0": (0, False)}[kind]
+
+
+def name_model(k):
+    """The expected result of sp_configure for a name kind and a value kind (UNK for an unknown operand)."""
+    n, v = k["name"], k["value"]
+    if n == UNK:                           # the name may be any target: CFG-001 has targets bad at 0 and at 1, LOG-002 only at 0
+        if v == "var":
             return "NONE"
-        if n == bad_one:
-            return {"one": "CONFIRM", "zero": "NONE", "other": "REVIEW", "odd1": "REVIEW", "odd0": "NONE"}[v]
-        if n == bad_zero:
-            return {"zero": "CONFIRM", "one": "NONE", "other": "REVIEW", "odd0": "REVIEW", "odd1": "NONE"}[v]
-        if n == "amb01":                   # 'clr': clr enabled (bad 1) or clr strict security (bad 0)
-            return {"one": "REVIEW", "zero": "REVIEW", "other": "REVIEW", "odd1": "REVIEW", "odd0": "REVIEW"}[v]
-        if n == "amb1":                    # 'remote': remote admin connections (bad 1) and others
-            return {"one": "REVIEW", "zero": "NONE", "other": "REVIEW", "odd1": "REVIEW", "odd0": "NONE"}[v]
-        raise AssertionError(n)
-    return model
+        return "NONE" if k.get("log") and v in ("one", "odd1") else "REVIEW"
+    if v == UNK:
+        return "NONE" if n in ("n", "var") else "REVIEW"
+    if n in ("n", "var") or v == "var":
+        return "NONE"
+    num, plain = number_of(v)
+    what, _, bads = n.partition(":")
+    if what == "full":
+        if num == int(bads):
+            return "CONFIRM" if plain else "REVIEW"
+        return "NONE" if num in (0, 1) else "REVIEW"
+    # a part of a name: REVIEW when a target that holds it is unsafe at this value, and for an unusual value
+    if num in (0, 1):
+        return "REVIEW" if str(num) in bads else "NONE"
+    return "REVIEW"
 
 
 def cfg001(rng):
-    name = rng.choice(NAMES_CFG)
+    name = random_name(rng, OPTION_TARGETS)
     value = rng.choice(VALUES_CFG)
     head = rng.choice(["EXEC sp_configure ", "EXECUTE sp_configure ", "exec SP_CONFIGURE ", "sp_configure ",
                        "EXEC master.dbo.sp_configure ", "EXEC [sp_configure] ", "EXEC @rc = sp_configure "])
@@ -135,35 +169,14 @@ def cfg001(rng):
         segs = [head, "@configvalue = ", v, ", @configname = ", n]
     else:
         segs = [head, n, ", @configvalue = ", v]
-    return Stmt(segs, {0: name, 1: value}, lambda k: cfg_model("t1", "t0")({"name": k[0], "value": k[1]}))
-
-
-NAMES_LOG2 = [("'default trace enabled'", "l0"), ("N'Default Trace Enabled'", "l0"), ("'default trace'", "l0"),
-              ("'c2 audit mode'", "l0"), ("'c2'", "l0"), ("' c2 audit mode '", "l0"), ("c2", "l0"),
-              ("'default'", "amb0"), ("'show advanced options'", "n"), ("'xp_cmdshell'", "n"), ("@n", "var")]
-
-
-def log2_model(k):
-    n, v = k["name"], k["value"]
-    if n == UNK:                           # either audit option, bad at 0: a value of 1 is nothing
-        return "REVIEW" if v in ("zero", "odd0", "other") else "NONE"
-    if v == UNK:
-        return "NONE" if n in ("n", "var") else "REVIEW"
-    if n in ("n", "var") or v == "var":
-        return "NONE"
-    base ={"zero": "CONFIRM", "one": "NONE", "other": "REVIEW", "odd0": "REVIEW", "odd1": "NONE"}[v]
-    if n == "l0":
-        return base
-    if n == "amb0":                        # 'default' also starts two other options: a hit is only REVIEW
-        return "REVIEW" if base != "NONE" else "NONE"
-    raise AssertionError(n)
+    return Stmt(segs, {0: name, 1: value}, lambda k: name_model({"name": k[0], "value": k[1]}))
 
 
 def log002_config(rng):
-    name = rng.choice(NAMES_LOG2)
+    name = random_name(rng, LOG2_TARGETS)
     value = rng.choice(VALUES_CFG)
     segs = [rng.choice(["EXEC sp_configure ", "sp_configure ", "EXEC master..sp_configure "]), 0, ", ", 1]
-    return Stmt(segs, {0: name, 1: value}, lambda k: log2_model({"name": k[0], "value": k[1]}))
+    return Stmt(segs, {0: name, 1: value}, lambda k: name_model({"name": k[0], "value": k[1], "log": True}))
 
 
 def log002_trace(rng):
@@ -332,6 +345,36 @@ def crypto003_ddl(rng):
     return Stmt(segs, {0: val}, model)
 
 
+def crypto003_list(rng):
+    """ENCRYPTION BY <mechanism list>: certificates, keys and passwords in any order; the model is the list that was built."""
+    pool = [("CERTIFICATE c", "n"), ("CERTIFICATE [c d]", "n"), ("ASYMMETRIC KEY a", "n"), ("SYMMETRIC KEY \"s\"", "n"),
+            ("PASSWORD = 'x1'", "lit"), ("PASSWORD = N'x1'", "lit"), ("PASSWORD = N''", "lit"), ("PASSWORD = '$(P)'", "ph"),
+            ("PASSWORD = @pw", "var"), ("PASSWORD = 0x0102", "hash")]
+    items = [rng.choice(pool) for _ in range(rng.randrange(1, 6))]
+    head, tail = rng.choice([("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY ", ""),
+                             ("ALTER SYMMETRIC KEY k ADD ENCRYPTION BY ", ""),
+                             ("ALTER SYMMETRIC KEY k DROP ENCRYPTION BY ", ""),
+                             ("CREATE CERTIFICATE c ENCRYPTION BY ", " WITH SUBJECT = 's'"),
+                             ("CREATE ASYMMETRIC KEY a WITH ALGORITHM = RSA_2048 ENCRYPTION BY ", ""),
+                             ("OPEN SYMMETRIC KEY k DECRYPTION BY ", "")])
+    after = rng.choice(["", "", "\nCREATE LOGIN l WITH PASSWORD = 'z1'", "\nSELECT 1 AS PASSWORD",
+                        ", PASSWORD = 'z1'" if tail else ""])
+    segs, slots = [head], {}
+    for i, it in enumerate(items):
+        if i:
+            segs.append(rng.choice([", ", ",\n  ", " , "]))
+        segs.append(i)
+        slots[i] = it
+    segs.append(tail + after)
+
+    def model(k):
+        v = list(k.values())
+        if "lit" in v:
+            return "CONFIRM"
+        return "REVIEW" if ("hash" in v or UNK in v) else "NONE"
+    return Stmt(segs, slots, model)
+
+
 def crypto004(rng):
     name = rng.choice([("PWDENCRYPT", "call"), ("pwdcompare", "call"), ("PwdEncrypt", "call"), ("dbo.PWDENCRYPT", "qual"),
                        ("[PWDCOMPARE]", "qual"), ("my_pwdencrypt", "no"), ("PWDENCRYPT_x", "no"), ("x_pwdcompare", "no")])
@@ -347,7 +390,7 @@ BUILDERS = {
     "TSQL-LOG-002": [log002_config, log002_trace],
     "TSQL-CRYPTO-001": [crypto001],
     "TSQL-CRYPTO-002": [crypto002],
-    "TSQL-CRYPTO-003": [crypto003_function, crypto003_ddl],
+    "TSQL-CRYPTO-003": [crypto003_function, crypto003_ddl, crypto003_list],
     "TSQL-CRYPTO-004": [crypto004],
 }
 N = 70

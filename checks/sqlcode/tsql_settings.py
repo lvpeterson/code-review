@@ -34,7 +34,7 @@ ARG_NOTE = ("An argument or option here is not fully known (an unknown operand, 
             "text) or the scanner cannot read it; confirm what is set.")
 VALUE_NOTE = ("The value is not 0 or 1, or is written in a form the scanner does not rely on; confirm what "
               "SQL Server sets.")
-AMBIGUOUS_NOTE = "The option name is shortened and matches more than one option; confirm which one is set."
+AMBIGUOUS_NOTE = "The option name is only part of a name (SQL Server accepts any unique part); confirm which option it is."
 QUALIFIED_NOTE = ("The name is qualified or bracketed, so it may not be the built-in; confirm that this is "
                   "the built-in function.")
 PLACEHOLDER_NOTE = ("The passphrase is a SQLCMD placeholder, which is written into the module text when the "
@@ -130,34 +130,7 @@ def _name(up: str) -> str:
     return up.strip('[]"')
 
 
-# -- the options of sp_configure ---------------------------------------------------------------------------
-_OPTIONS = tuple(sorted(o.lower() for o in (
-    "access check cache bucket count", "access check cache quota", "Ad Hoc Distributed Queries",
-    "ADR cleaner retry timeout (min)", "ADR Preallocation Factor", "affinity I/O mask", "affinity mask",
-    "affinity64 I/O mask", "affinity64 mask", "Agent XPs", "allow polybase export", "allow updates",
-    "automatic soft-NUMA disabled", "backup checksum default", "backup compression algorithm",
-    "backup compression default", "blocked process threshold (s)", "c2 audit mode", "clr enabled",
-    "clr strict security", "column encryption enclave type", "common criteria compliance enabled",
-    "contained database authentication", "cost threshold for parallelism", "cross db ownership chaining",
-    "cursor threshold", "Database Mail XPs", "default full-text language", "default language",
-    "default trace enabled", "disallow results from triggers", "EKM provider enabled",
-    "external scripts enabled", "filestream access level", "fill factor (%)", "ft crawl bandwidth (max)",
-    "ft crawl bandwidth (min)", "ft notify bandwidth (max)", "ft notify bandwidth (min)",
-    "hadoop connectivity", "hardware offload config", "hardware offload enabled", "hardware offload mode",
-    "index create memory (KB)", "in-doubt xact resolution", "lightweight pooling", "locks",
-    "max degree of parallelism", "max full-text crawl range", "max server memory (MB)",
-    "max text repl size (B)", "max worker threads", "media retention", "min memory per query (KB)",
-    "min server memory (MB)", "nested triggers", "network packet size (B)", "Ole Automation Procedures",
-    "open objects", "optimize for ad hoc workloads", "PH timeout (s)", "polybase enabled",
-    "polybase network encryption", "precompute rank", "priority boost", "query governor cost limit",
-    "query wait (s)", "recovery interval (min)", "remote access", "remote admin connections",
-    "remote data archive", "remote login timeout (s)", "remote proc trans", "remote query timeout (s)",
-    "Replication XPs", "scan for startup procs", "server trigger recursion", "set working set size",
-    "show advanced options", "SMO and DMO XPs", "tempdb metadata memory-optimized", "transform noise words",
-    "two digit year cutoff", "user connections", "user instance timeout", "user instances enabled",
-    "user options", "version high part of SQL Server", "version low part of SQL Server", "xp_cmdshell")))
-_EXACT = frozenset(_OPTIONS)
-
+# -- the options of sp_configure: only the target options are known (no list of the others) ----------------------
 # the value of each option that is the problem (TSQL-CFG-001, TSQL-LOG-002)
 CFG1_BAD = {"xp_cmdshell": 1, "clr enabled": 1, "ole automation procedures": 1, "ad hoc distributed queries": 1,
             "external scripts enabled": 1, "cross db ownership chaining": 1, "remote admin connections": 1,
@@ -218,13 +191,6 @@ def _option_name(s: str):
     return ("unk",)
 
 
-def _matching(name: str) -> list[str]:
-    """The options a (shortened) name can mean: SQL Server takes the start of an option name."""
-    if name in _EXACT:
-        return [name]
-    return [o for o in _OPTIONS if o.startswith(name)]
-
-
 def _arguments(t: Text, p: int):
     """(positional, named, odd, complete) of the arguments of the procedure call whose arguments start at p:
     positional is the list of (start, end) written without a name, named a dict name -> (start, end); odd: a
@@ -268,9 +234,10 @@ def _extendable(t: Text, a: int, e: int) -> bool:
 
 def configure(t: Text, end: int, bad: dict[str, int]):
     """sp_configure `option`, `value` (also @configname and @configvalue, in any order, mixed with positional
-    ones) for the options of `bad`. The option name is read as SQL Server reads it (case and the blanks around
-    it do not count, the start of a name is enough): a name that can only mean one option is that option, a
-    shorter one that matches that option and another one is REVIEW. Value 1 (or 0 for `clr strict security`
+    ones) for the options of `bad`. The full name of a target (case and the blanks around it do not count) is that
+    option; any other non-empty text that is part of a target name may be that option (SQL Server accepts any
+    unique part, and the other options are not known): REVIEW when a target that holds it is unsafe at the value.
+    Value 1 (or 0 for `clr strict security`
     and the audit options) in the form of a whole number, quoted or not, is the hit; 0x1, 1.0 and a value
     that is neither 0 nor 1 are REVIEW. A call without a value shows it and is nothing."""
     p = _after_name(t, end)
@@ -297,16 +264,21 @@ def configure(t: Text, end: int, bad: dict[str, int]):
         return review(ARG_NOTE)
     kind = _option_name(_text(t, *name_arg))
     if kind[0] == "name":
-        found = _matching(kind[1])
-        targets = [o for o in found if o in bad]
-        if not targets:
-            return None
-        ambiguous = len(found) > 1
+        name = kind[1]
+        if not name:
+            return None                    # an empty name, or blanks: no option
+        if name in bad:
+            targets, partial = [name], False   # the full name wins, whatever else contains it
+        else:
+            # SQL Server takes any unique part of an option name; the other options are not known, so any text that is
+            # part of a target name may be that target (or a newer option): REVIEW when one of them is unsafe
+            targets, partial = [o for o in bad if name in o], True
+            if not targets:
+                return None
     elif kind[0] == "var":
         return None
     else:
-        targets = list(bad)
-        ambiguous = True
+        targets, partial = list(bad), True
     stop = value_arg[1] if value_arg is not None else t.hi
     if odd or not complete or t.comment_nul(end, stop):
         return review(ARG_NOTE)
@@ -323,7 +295,7 @@ def configure(t: Text, end: int, bad: dict[str, int]):
         return review(ARG_NOTE)
     _tag, n, plain = val
     if any(bad[o] == n for o in targets):
-        if ambiguous:
+        if partial:
             return review(ARG_NOTE if kind[0] == "unk" else AMBIGUOUS_NOTE)
         return HIT if plain else review(VALUE_NOTE)
     if n not in (0, 1):
@@ -888,13 +860,84 @@ def _password_value(t: Text, end: int):
     return None
 
 
+_MECHANISM_WORDS = frozenset(("CERTIFICATE", "ASYMMETRIC", "SYMMETRIC", "SERVER", "SERVICE", "MASTER", "KEY", "PASSWORD"))
+_NAME_KINDS = ("word", "ident", "var", "nul", "num")
+
+
 def encryption_by(t: Text, off: int, end: int):
-    """`ENCRYPTION BY PASSWORD = value` or `DECRYPTION BY PASSWORD = value` (`end` is the end of PASSWORD) of a key
-    or a certificate: CREATE, ALTER, OPEN, BACKUP and RESTORE. CREATE MASTER KEY and ALTER MASTER KEY belong to
-    TSQL-CRED-001."""
+    """`ENCRYPTION BY <mechanism> [, ...n]` or `DECRYPTION BY <mechanism> [, ...n]` of a key or a certificate (`end` is
+    the end of BY): CREATE, ALTER (ADD and DROP), OPEN, BACKUP and RESTORE. The mechanisms are `CERTIFICATE name`,
+    `[ASYMMETRIC | SYMMETRIC] KEY name`, `SERVER CERTIFICATE name`, `SERVICE MASTER KEY` and `PASSWORD = value`, in any
+    order, so a PASSWORD counts at any place of the list: the first literal one is the hit, a placeholder or a variable
+    before it does not hide it. The list goes on after a `,` that a mechanism follows and ends at anything else (the
+    next clause, `)`, `;`, the end of the statement), so a PASSWORD that belongs to another clause or statement
+    (`WITH SUBJECT = 's', PASSWORD = 'x'`, `CREATE LOGIN ... WITH PASSWORD`) is not in it. An unknown operand where a
+    mechanism would be, or text that may be added after the last item, is REVIEW when nothing decided. CREATE MASTER KEY
+    and ALTER MASTER KEY belong to TSQL-CRED-001."""
     if _MASTER_DDL.match(t.fm, t.lo, off) is not None:
         return None
-    return _password_value(t, end)
+    # The list is read in windows (1,500 characters, then twice as many): a statement with many ENCRYPTION BY clauses
+    # (WITH PRIVATE KEY (DECRYPTION BY ..., ENCRYPTION BY ...)) is not tokenised to its end for each one.
+    window = 1500
+    while True:
+        limit = min(t.hi, end + window)
+        got = _mechanism_list(t, end, limit)
+        if got is not _MORE:
+            return got
+        window *= 2
+
+
+_MORE = object()
+
+
+def _mechanism_list(t: Text, end: int, limit: int):
+    """The list that starts at `end`, read up to `limit`; _MORE when the window ends before the list does."""
+    toks = tokens(t.fm, end, limit)
+    n = len(toks)
+    i = 0
+    maybe = False
+    found = None
+    last = end
+    while True:
+        if limit < t.hi and i >= n - 1:
+            return _MORE
+        if i >= n:
+            if t.unsure(last):
+                maybe = True
+            break
+        kind, up, _s, _e = toks[i]
+        if kind == "nul":
+            maybe = True                   # an unknown operand is an item of unknown kind
+            i += 1
+        elif kind != "word" or up not in _MECHANISM_WORDS:
+            break                          # the next clause
+        elif up == "PASSWORD":
+            v = _password_value(t, toks[i][3])
+            if v == HIT:
+                return HIT
+            if v is not None and found is None:
+                found = v
+            i += 1
+            if i < n and toks[i][0] == "punct" and toks[i][1] == "=":
+                i += 1
+                if i < n and toks[i][0] != "punct":
+                    i += 1                 # the value: a literal, a variable, a number, an unknown operand
+        else:
+            plain_master = False
+            while i < n and toks[i][0] == "word" and toks[i][1] in _MECHANISM_WORDS and toks[i][1] != "PASSWORD":
+                plain_master = toks[i][1] == "KEY" and i > 0 and toks[i - 1][1] in ("MASTER",)
+                i += 1
+            if not plain_master and i < n and toks[i][0] in _NAME_KINDS:
+                i += 1                     # the name
+        last = toks[i - 1][3]
+        if i < n and toks[i][0] == "punct" and toks[i][1] == ",":
+            i += 1
+            continue
+        if i < n:
+            break                          # something else follows: the list is over
+    if found is not None:
+        return found
+    return review(OPEN_NOTE if t.open else ARG_NOTE) if maybe else None
 
 
 def with_password(t: Text, off: int, end: int):

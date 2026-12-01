@@ -126,10 +126,10 @@ def test_a_call_passed_to_an_unknown_procedure_is_review():
     assert result("TSQL-CFG-001", proc("  RAISERROR('sp_configure ''xp_cmdshell'', 1', 10, 1);\n")) == "NONE"
 
 
-def test_a_shortened_option_name_that_could_mean_two_options_is_review():
+def test_a_part_of_an_option_name_is_review():
     assert result("TSQL-CFG-001", "EXEC sp_configure 'clr', 1\nGO\n") == "REVIEW"
-    assert result("TSQL-CFG-001", "EXEC sp_configure 'clr e', 1\nGO\n") == "CONFIRM"
-    assert result("TSQL-CFG-001", "EXEC sp_configure 'xp_cmd', 1\nGO\n") == "CONFIRM"
+    assert result("TSQL-CFG-001", "EXEC sp_configure 'clr e', 1\nGO\n") == "REVIEW"
+    assert result("TSQL-CFG-001", "EXEC sp_configure 'xp_cmd', 1\nGO\n") == "REVIEW"
     assert result("TSQL-LOG-002", "EXEC sp_configure 'default', 0\nGO\n") == "REVIEW"
 
 
@@ -319,3 +319,93 @@ def test_a_call_followed_by_a_long_blank_run_is_read_to_its_end(n):
     assert result("TSQL-CFG-001", wrapped_exec("EXEC sp_configure 'xp_cmdshell', 1" + gap + "RECONFIGURE\nGO\n")) == "CONFIRM"
     assert result("TSQL-LOG-002", "EXEC sp_trace_setstatus 1, 0" + gap + "RECONFIGURE\nGO\n") == "CONFIRM"
     assert result("TSQL-CFG-001", "EXEC sp_configure 'xp_cmdshell', 0" + gap + "RECONFIGURE\nGO\n") == "NONE"
+
+
+# -- Fix round 1: mechanism lists and parts of option names ------------------------------------------------------
+LISTS = [
+    # (text, expected in code, expected in EXEC) -- the password is not the first item of the list
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c, PASSWORD = 'secret1';\nGO\n", "CONFIRM"),
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c, PASSWORD = N'secret1', SYMMETRIC KEY s;\nGO\n", "CONFIRM"),
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY PASSWORD = '$(P)', PASSWORD = 'secret1'\nGO\n", "CONFIRM"),
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY PASSWORD = @p, CERTIFICATE c, PASSWORD = 'secret1'\nGO\n", "CONFIRM"),
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY\n  ASYMMETRIC KEY [a b],\n  /* c */ PASSWORD /* d */ =\n  'secret1'\nGO\n", "CONFIRM"),
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY \"c\", [PASSWORD2] = 'x', PASSWORD = 'secret1'\nGO\n", "NONE"),
+    ("ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE c, PASSWORD = 'secret1'\nGO\n", "CONFIRM"),
+    ("ALTER SYMMETRIC KEY k DROP ENCRYPTION BY CERTIFICATE c, PASSWORD = 'secret1'\nGO\n", "CONFIRM"),
+    ("CREATE ASYMMETRIC KEY a WITH ALGORITHM = RSA_2048 ENCRYPTION BY PASSWORD = '$(P)'\nGO\n", "NONE"),
+    ("CREATE CERTIFICATE c ENCRYPTION BY PASSWORD = 'secret1' WITH SUBJECT = 's'\nGO\n", "CONFIRM"),
+    ("ALTER CERTIFICATE c WITH PRIVATE KEY (DECRYPTION BY PASSWORD = '$(P)', ENCRYPTION BY PASSWORD = 'secret1')\nGO\n", "CONFIRM"),
+    ("BACKUP CERTIFICATE c TO FILE = 'f' WITH PRIVATE KEY (FILE = 'k', ENCRYPTION BY PASSWORD = @p, DECRYPTION BY PASSWORD = 'secret1')\nGO\n", "CONFIRM"),
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c, CERTIFICATE d\nGO\n", "NONE"),
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY PASSWORD = @p, CERTIFICATE c\nGO\n", "NONE"),
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c;\nCREATE LOGIN l WITH PASSWORD = 'secret1';\nGO\n", "NONE"),
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c\nCREATE LOGIN l WITH PASSWORD = 'secret1'\nGO\n", "NONE"),
+    ("CREATE CERTIFICATE c ENCRYPTION BY CERTIFICATE d WITH SUBJECT = 's', PASSWORD = 'secret1'\nGO\n", "NONE"),
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c, PASSWORD = 'secret1'\nCREATE MASTER KEY ENCRYPTION BY PASSWORD = 'x'\nGO\n", "CONFIRM"),
+    ("CREATE MASTER KEY ENCRYPTION BY CERTIFICATE c, PASSWORD = 'secret1'\nGO\n", "NONE"),
+    ("ALTER MASTER KEY ADD ENCRYPTION BY PASSWORD = 'secret1'\nGO\n", "NONE"),
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c, PASSWORD = 'secret1'", "CONFIRM"),
+    ("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c, PASSWORD = 0x0102\nGO\n", "REVIEW"),
+]
+
+
+@pytest.mark.parametrize("text,want", LISTS)
+def test_mechanism_lists_in_code(text, want):
+    assert result("TSQL-CRYPTO-003", text) == want
+
+
+@pytest.mark.parametrize("text,want", LISTS)
+def test_mechanism_lists_in_executed_text(text, want):
+    assert result("TSQL-CRYPTO-003", wrapped_exec(text)) == want
+
+
+def test_mechanism_lists_with_unknown_operands_splits_and_cuts():
+    base = "CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c, PASSWORD = "
+    assert result("TSQL-CRYPTO-003", proc("  EXEC('" + base + "''secret1''');\n")) == "CONFIRM"
+    assert result("TSQL-CRYPTO-003", proc("  EXEC('" + base + "''sec' + 'ret1''');\n")) == "CONFIRM"
+    assert result("TSQL-CRYPTO-003", proc("  EXEC('" + base + "''sec' + @p + '''');\n")) == "REVIEW"
+    assert result("TSQL-CRYPTO-003", proc("  EXEC('" + base + "' + @p);\n")) == "NONE"
+    assert result("TSQL-CRYPTO-003", proc("  EXEC('CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c, ' + @p);\n")) == "REVIEW"
+    assert result("TSQL-CRYPTO-003", proc("  EXEC('CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c, PASS' + 'WORD = ''secret1''');\n")) == "CONFIRM"
+    open_end = proc("  DECLARE @s NVARCHAR(MAX) = N'CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c';\n  SET @s += @p;\n  EXEC(@s);\n")
+    assert result("TSQL-CRYPTO-003", open_end) == "REVIEW"
+
+
+PARTS = [
+    # (name argument, value, expected): the full name has normal confidence; a part of a target name is REVIEW when a
+    # target name that holds it is unsafe at that value; text that is part of no target name is nothing
+    ("'xp_cmdshell'", "1", "CONFIRM"), ("N'  XP_CmdShell '", "1", "CONFIRM"), ("'xp_cmdshell'", "0", "NONE"),
+    ("'xp_cmd'", "1", "REVIEW"), ("'xp_cmd'", "0", "NONE"), ("'cmdshell'", "1", "REVIEW"), ("'shell'", "1", "REVIEW"),
+    ("'external'", "1", "REVIEW"), ("'external scripts'", "1", "REVIEW"), ("'external'", "0", "NONE"),
+    ("'clr'", "1", "REVIEW"), ("'clr'", "0", "REVIEW"), ("'strict'", "1", "NONE"), ("'strict'", "0", "REVIEW"),
+    ("'clr strict'", "0", "REVIEW"), ("'clr strict security'", "0", "CONFIRM"), ("'clr strict security'", "1", "NONE"),
+    ("'trace'", "0", "NONE"), ("'max degree of parallelism'", "1", "NONE"), ("'xp_cmdshell2'", "1", "NONE"),
+    ("''", "1", "NONE"), ("'   '", "1", "NONE"), ("'xp_cmdshell'", "2", "REVIEW"), ("'xp_cmd'", "2", "REVIEW"),
+    ("'xp_cmd'", "@v", "NONE"), ("'remote admin connections'", "1", "CONFIRM"), ("'remote admin'", "1", "REVIEW"),
+    ("'access'", "1", "NONE"), ("'chaining'", "1", "REVIEW"), ("'ole'", "1", "REVIEW"), ("'ole automation procedures'", "1", "CONFIRM"),
+]
+
+
+@pytest.mark.parametrize("name,value,want", PARTS)
+def test_option_name_parts_in_code(name, value, want):
+    assert result("TSQL-CFG-001", f"EXEC sp_configure {name}, {value}\nGO\n") == want
+
+
+@pytest.mark.parametrize("name,value,want", PARTS)
+def test_option_name_parts_in_executed_text(name, value, want):
+    assert result("TSQL-CFG-001", wrapped_exec(f"EXEC sp_configure {name}, {value}\nGO\n")) == want
+
+
+@pytest.mark.parametrize("name,value,want", [("'default trace enabled'", "0", "CONFIRM"), ("'default trace'", "0", "REVIEW"),
+                                             ("'c2 audit mode'", "0", "CONFIRM"), ("'c2'", "0", "REVIEW"), ("'audit'", "0", "REVIEW"),
+                                             ("'audit'", "1", "NONE"), ("'trace'", "0", "REVIEW"), ("'default'", "0", "REVIEW"),
+                                             ("'cmdshell'", "0", "NONE"), ("''", "0", "NONE")])
+def test_option_name_parts_of_the_audit_options(name, value, want):
+    assert result("TSQL-LOG-002", f"EXEC sp_configure {name}, {value}\nGO\n") == want
+    assert result("TSQL-LOG-002", wrapped_exec(f"EXEC sp_configure {name}, {value}\nGO\n")) == want
+
+
+def test_a_name_with_a_known_part_and_an_unknown_operand_is_review():
+    assert result("TSQL-CFG-001", proc("  EXEC('sp_configure ''xp_' + @p + ''', 1');\n")) == "REVIEW"
+    assert result("TSQL-CFG-001", proc("  EXEC('sp_configure ''' + @p + ''', 1');\n")) == "REVIEW"
+    assert result("TSQL-CFG-001", proc("  EXEC('sp_configure ' + @p + ', 1');\n")) == "REVIEW"

@@ -1512,8 +1512,8 @@ _HASHBYTES = _Family("hashbytes", "HASHBYTES", _T_HASH, words=(("HASHBYTES",),))
 _PWDFN = _Family("pwdfn", "PWDENCRYPT|PWDCOMPARE", _T_PWDFN, words=(("PWDENCRYPT",), ("PWDCOMPARE",)))
 _PASSPHRASE = _Family("passphrase", "ENCRYPTBYPASSPHRASE|DECRYPTBYPASSPHRASE", _T_PASSPHRASE,
                       words=(("ENCRYPTBYPASSPHRASE",), ("DECRYPTBYPASSPHRASE",)))
-_ENCBY = _Family("encby", "(?:EN|DE)CRYPTION~BY~PASSWORD", _T_ENCBY, "(?:EN|DE)CRYPTION(?:~BY)?",
-                 words=(("ENCRYPTION", "BY", "PASSWORD"), ("DECRYPTION", "BY", "PASSWORD")))
+_ENCBY = _Family("encby", "(?:EN|DE)CRYPTION~BY", _T_ENCBY, "(?:EN|DE)CRYPTION",
+                 words=(("ENCRYPTION", "BY"), ("DECRYPTION", "BY")))
 _PASSWORD = _Family("password", "PASSWORD", _T_PASSWORD, words=(("PASSWORD",),))
 
 _SPECS = {
@@ -1525,8 +1525,7 @@ _SPECS = {
                 (_SPCFG, lambda t, off, end: tsql_settings.configure(t, end, tsql_settings.LOG2_BAD))),
     "crypto_001": ((_HASHBYTES, tsql_settings.hashbytes),),
     "crypto_002": ((_SYMKEY, lambda t, off, end: tsql_settings.create_symmetric_key(t, end)),),
-    "crypto_003": ((_PASSPHRASE, tsql_settings.passphrase), (_ENCBY, lambda t, off, end: tsql_settings.encryption_by(
-        t, end - 8, end)), (_PASSWORD, tsql_settings.with_password)),
+    "crypto_003": ((_PASSPHRASE, tsql_settings.passphrase), (_ENCBY, tsql_settings.encryption_by), (_PASSWORD, tsql_settings.with_password)),
     "crypto_004": ((_PWDFN, tsql_settings.pwd_call),),
 }
 
