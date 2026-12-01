@@ -121,6 +121,9 @@ def _facts(tmp_path, **files):
     ("EXEC sp_set_session_context N'a', 1, 1;\nDECLARE @p SYSNAME = N'dbo.other';\nEXEC @p 1;\n", {"a"}),
     ("EXEC sp_set_session_context N'a', 1, 1;\nCREATE PROC q @p SYSNAME AS EXEC @p 1;\n", set()),
     ("EXEC sp_set_session_context N'a', 1, 1;\nEXEC sp_help sp_set_session_context;\n", set()),
+    # a name in a comment of the text that is run is not a call, unless an unknown operand can end the comment
+    ("EXEC sp_set_session_context N'a', 1, 1;\nEXEC(N'SELECT 1 /* sp_set_session_context N''a'', 1 */');\n", {"a"}),
+    ("EXEC sp_set_session_context N'a', 1, 1;\nEXEC(N'SELECT 1 /* sp_set_session_context ' + @x + N' */');\n", set()),
     ("EXEC sp_set_session_context N'a', 1, 1;\nSELECT 1 AS sp_set_session_context_count;\n", {"a"}),
 ])
 def test_readonly_context_keys(tmp_path, text, keys):

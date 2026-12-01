@@ -59,6 +59,7 @@ SHAPES = {
     "authz5 n execute as then n revert": ("TSQL-AUTHZ-005", lambda n: proc(EXEC_AS * n + "  REVERT;\n" * n), 3000),
     "authz5 n execute as then n revert then one": ("TSQL-AUTHZ-005", lambda n: proc(EXEC_AS * n + "  REVERT;\n" * n + EXEC_AS), 3000),
     "authz5 n execute as no revert": ("TSQL-AUTHZ-005", lambda n: proc(EXEC_AS * n), 3000),
+    "authz5 revert and execute as alternate": ("TSQL-AUTHZ-005", lambda n: proc("  REVERT;\n" + EXEC_AS * 1 + ("  REVERT;\n" + EXEC_AS) * n), 3000),
     "authz5 revert before": ("TSQL-AUTHZ-005", lambda n: proc("  REVERT;\n" * n + EXEC_AS), 10000),
     "authz5 many units": ("TSQL-AUTHZ-005", lambda n: lines(n, lambda i: f"EXECUTE AS USER = 'u{i}';\nSELECT 1;\nGO\n"), 3000),
     "authz5 reverts that are not": ("TSQL-AUTHZ-005", lambda n: proc("  SELECT 1 AS [revert];\n  PRINT 'REVERT';\n" * n + EXEC_AS), 3000),
