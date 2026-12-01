@@ -28,6 +28,15 @@ def ex(sql: str) -> str:
     return "EXEC(N'" + sql.replace("'", "''") + "');\n"
 
 
+def wexec(sql: str) -> str:
+    """One EXEC('...') of `sql`; each \x01 in it is an unknown operand (`' + @p + '`, put on a line of its own)."""
+    return "  EXEC('" + sql.replace("'", "''").replace("\x01", "' + @p +\n  '") + "');\n"
+
+
+def wproc(sql: str) -> str:
+    return proc(wexec(sql))
+
+
 # shape name -> (rule, text of size n, small n): one table lookup or one pass for each statement or run text
 SHAPES = {
     # -- CFG-001 (and the sp_configure half of LOG-002) ------------------------------------------------------------
@@ -102,6 +111,35 @@ SHAPES = {
     "crypto4 many calls": ("TSQL-CRYPTO-004", lambda n: lines(n, lambda i: "SELECT PWDENCRYPT(c) FROM t;\n"), 3000),
     "crypto4 many names": ("TSQL-CRYPTO-004", lambda n: lines(n, lambda i: "SELECT my_pwdencrypt(c), PWDENCRYPT_x(c), pwdencrypt FROM t;\n") + "SELECT PWDCOMPARE(c, d);\n", 3000),
     "crypto4 many executed": ("TSQL-CRYPTO-004", lambda n: lines(n, lambda i: ex("SELECT PWDENCRYPT(c)")), 2000),
+    # -- an unknown operand inside a word or a name (fix round 3) --------------------------------------------------------
+    "wild one name with many operands": ("TSQL-CRYPTO-003", lambda n: wproc("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c" + "x\x01" * n + ", PASSWORD = 'x1'"), 6000),
+    "wild one word with many operands": ("TSQL-CFG-002", lambda n: wproc("ALTER DATABASE d SET TRUST" + "W\x01" * n + "ORTHY ON"), 6000),
+    "wild one login name with many operands": ("TSQL-CFG-003", lambda n: wproc("ALTER LOGIN [s" + "x\x01" * n + "a] ENABLE"), 6000),
+    "wild one algorithm with many operands": ("TSQL-CRYPTO-002", lambda n: wproc("CREATE SYMMETRIC KEY k WITH ALGORITHM = D" + "E\x01" * n + "S"), 6000),
+    "wild one option literal with many operands": ("TSQL-CFG-001", lambda n: wproc("EXEC sp_configure 'xp_" + "c\x01" * n + "md', 1"), 6000),
+    "wild one statement with many names": ("TSQL-CRYPTO-003", lambda n: wproc("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY " + ", ".join("CERTIFICATE c\x01" + str(i) for i in range(n)) + ", PASSWORD = 'x1'"), 3000),
+    "wild many statements with a name": ("TSQL-CFG-003", lambda n: proc(lines(n, lambda i: wexec("ALTER LOGIN s\x01a ENABLE"))), 500),
+    "wild many statements with a word": ("TSQL-CFG-002", lambda n: proc(lines(n, lambda i: wexec("ALTER DATABASE d SET TRUST\x01WORTHY OFF"))), 500),
+    "wild many statements with a state": ("TSQL-LOG-001", lambda n: proc(lines(n, lambda i: wexec("ALTER SERVER AUDIT a WITH (ST\x01TE = ON)"))), 500),
+    "wild many statements with an algorithm": ("TSQL-CRYPTO-002", lambda n: proc(lines(n, lambda i: wexec("CREATE SYMMETRIC KEY k WITH ALGORITHM = D\x01S"))), 500),
+    "wild many statements with a hash": ("TSQL-CRYPTO-001", lambda n: proc(lines(n, lambda i: wexec("SELECT HASHBYTES('M\x01D5', c)"))), 550),
+    "wild many statements with an option": ("TSQL-CFG-001", lambda n: proc(lines(n, lambda i: wexec("EXEC sp_configure 'xp_\x01shell', 1"))), 550),
+    "wild many statements with a password word": ("TSQL-CRYPTO-003", lambda n: proc(lines(n, lambda i: wexec("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE c, PASS\x01WORD = 'x1'"))), 400),
+    "wild one list with a name in every item": ("TSQL-CRYPTO-003", lambda n: wproc("CREATE SYMMETRIC KEY k WITH ALGORITHM = AES_256 ENCRYPTION BY\n  " + ",\n  ".join("CERTIFICATE [c\x01" + str(i) + "]" for i in range(n)) + ",\n  PASSWORD = 'x1'"), 2000),
+    "wild one run text with many statements with a name": ("TSQL-CFG-003", lambda n: wproc("".join("ALTER LOGIN s\x01a ENABLE;\n" for i in range(n))), 4000),
+    "wild one run text with many statements with a word": ("TSQL-CRYPTO-003", lambda n: wproc("".join("ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE c, PASS\x01WORD = 'x1';\n" for i in range(n))), 2000),
+    "wild one run text with many statements with an option": ("TSQL-CFG-001", lambda n: wproc("".join("EXEC sp_configure 'xp_\x01shell', 1;\n" for i in range(n))), 4000),
+    "wild one run text with many safe statements then a name": ("TSQL-CFG-003", lambda n: wproc("ALTER LOGIN bob ENABLE;\n" * n + "ALTER LOGIN s\x01a ENABLE;"), 2000),
+    "wild one run text with many safe statements then a word": ("TSQL-CFG-002", lambda n: wproc("ALTER DATABASE d SET TRUSTWORTHY OFF;\n" * n + "ALTER DATABASE d SET TRUST\x01WORTHY OFF;"), 2000),
+    "wild one run text with many safe lists then a name": ("TSQL-CRYPTO-003", lambda n: wproc("ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE c;\n" * n + "ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE [c\x01d], PASSWORD = 'x1';"), 2000),
+    # a chain is read to 4,000 characters, so one run text holds about 350 operands at most: the cost of a word or name with
+    # that many has to stay small when it is repeated in many run texts
+    "wild many names with hundreds of operands": ("TSQL-CFG-003", lambda n: proc(lines(n, lambda i: wexec("ALTER LOGIN [s" + "x\x01" * 300 + "a] ENABLE"))), 30),
+    "wild many words with hundreds of operands": ("TSQL-CFG-002", lambda n: proc(lines(n, lambda i: wexec("ALTER DATABASE d SET TRUST" + "W\x01" * 300 + "ORTHY ON"))), 30),
+    "wild many lists with a name of hundreds of operands": ("TSQL-CRYPTO-003", lambda n: proc(lines(n, lambda i: wexec("ALTER SYMMETRIC KEY k ADD ENCRYPTION BY CERTIFICATE c" + "x\x01" * 300 + ", PASSWORD = 'x1'"))), 30),
+    "wild many algorithms with hundreds of operands": ("TSQL-CRYPTO-002", lambda n: proc(lines(n, lambda i: wexec("CREATE SYMMETRIC KEY k WITH ALGORITHM = D" + "E\x01" * 300 + "S"))), 30),
+    "wild long words": ("TSQL-CFG-002", lambda n: proc(lines(n, lambda i: wexec("ALTER DATABASE d SET " + "T" * 1500 + "\x01" + "W" * 1500 + " ON"))), 40),
+    "wild long names": ("TSQL-CFG-003", lambda n: proc(lines(n, lambda i: wexec("ALTER LOGIN [" + "s" * 1500 + "\x01" + "a" * 1500 + "] ENABLE"))), 40),
 }
 
 

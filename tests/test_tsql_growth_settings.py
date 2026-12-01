@@ -68,3 +68,17 @@ def test_unclosed_brackets_and_quotes_after_the_keyword_are_cheap(rid):
         assert timed(rid, text) < LIMIT, (rid, opener)
         text = kw + " " + (opener + " x ") * 4000
         assert timed(rid, text[:19000]) < LIMIT, (rid, opener)
+
+
+HUNDREDS = [n for n in MINE if "hundreds of operands" in n]
+
+
+@pytest.mark.parametrize("name", HUNDREDS)
+def test_a_word_or_name_with_hundreds_of_operands_costs_little_when_repeated(name):
+    """A chain is read to 4,000 characters, so a run text holds about 350 operands at most. The growth test above counts the
+    repetitions; this one holds the cost of each run text (a version that did work for each pair of operands of a name
+    takes about 3 times as long as this one; the ceiling is 2x what it takes)."""
+    rid, make, _small = SHAPES[name]
+    text = make(100)
+    best = min(timed(rid, text) for _ in range(3))
+    assert best < 1.0, (name, best)

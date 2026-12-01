@@ -28,6 +28,7 @@ from checks.sqlcode.tsql_access import HASHED_NOTE, PLACEHOLDER, split_args, val
 
 BLANKS = " \t\r\n"
 HIT = (False, "")
+ZERO = chr(0)             # the unknown operand in a masked text
 ARG_CAP = 400                 # characters read for the first argument of a call
 LIST_CAP = 1500               # characters read for the arguments of a procedure (split_args)
 
@@ -79,7 +80,10 @@ class Text:
         """The tokens that start in [a, b) (found with bisect; nothing is copied)."""
         tb = self.table
         i0 = bisect.bisect_left(tb.starts, a)
-        return _Slice(tb.toks, i0, bisect.bisect_left(tb.starts, b) - i0)
+        head = None
+        if i0 > 0 and tb.toks[i0 - 1][3] > a and ZERO in tb.toks[i0 - 1][1]:
+            head = ("nul", ZERO, a, tb.toks[i0 - 1][3])        # an unknown operand touches the end of the keyword
+        return _Slice(tb.toks, i0, bisect.bisect_left(tb.starts, b) - i0, head)
 
     def secret_password_in(self, a: int, b: int) -> bool:
         """A `PASSWORD = '<secret literal>'` starts in [a, b)."""
@@ -87,11 +91,11 @@ class Text:
         i = bisect.bisect_left(pw, a)
         return i < len(pw) and pw[i] < b
 
-    def previous_word(self, pos: int) -> str:
-        """The upper-case text of the token before the one that starts at `pos` (a word), or ''."""
+    def previous_token(self, pos: int):
+        """The token before the one that starts at `pos`, or None."""
         tb = self.table
         i = bisect.bisect_left(tb.starts, pos) - 1
-        return tb.toks[i][1] if i >= 0 and tb.toks[i][0] == "word" else ""
+        return tb.toks[i] if i >= 0 else None
 
     def cut_in(self, a: int, b: int) -> bool:
         """Text that was not read (the cut at the length limit) stands in [a, b): it can hold anything, also the
@@ -127,6 +131,53 @@ _EXTRA = re.compile(r"[=\x00]")
 _KINDS = {"word": "word", "var": "var", "num": "num", "ident": "ident", "str": "str", "punct": "punct", "go": "go"}
 
 
+def wild_match(text: str, target: str) -> bool:
+    """Some text can replace every unknown operand (NUL) of `text` so that it is `target`: an unknown operand stands for any
+    text, also none. The known parts are compared in order: the first part is a prefix of the target, the last a suffix,
+    each part between them is found after the one before (leftmost, which leaves the most room for the rest). Linear in
+    the lengths (str.find); there is no pattern that can backtrack. `s<NUL>a` can be `sa`, a lone NUL can be anything,
+    `sa<NUL>x` cannot be `sa`. Without an unknown operand it is plain equality."""
+    if "\x00" not in text:
+        return text == target
+    parts = text.split("\x00")
+    first, last = parts[0], parts[-1]
+    if len(first) + len(last) > len(target) or not target.startswith(first) or not target.endswith(last):
+        return False
+    pos, stop = len(first), len(target) - len(last)
+    for mid in parts[1:-1]:
+        if mid:
+            j = target.find(mid, pos, stop)
+            if j < 0:
+                return False
+            pos = j + len(mid)
+    return True
+
+
+def kw(tok, word: str) -> int:
+    """2: the token is the word; 1: it holds an unknown operand and can be the word; 0: it is not. Only a word counts
+    (an identifier in brackets is a name, not a keyword); an unknown operand alone is a token of its own kind."""
+    if tok[0] != "word":
+        return 0
+    if "\x00" not in tok[1]:
+        return 2 if tok[1] == word else 0
+    return 1 if wild_match(tok[1], word) else 0
+
+
+def name_kw(tok, word: str) -> int:
+    """The same for a name (a word, or an identifier in brackets or quotes, whose brackets are taken off)."""
+    if tok[0] not in ("word", "ident"):
+        return 0
+    text = tok[1].strip('[]"')
+    if "\x00" not in text:
+        return 2 if text == word else 0
+    return 1 if wild_match(text, word) else 0
+
+
+def level(tok, words) -> int:
+    """The best kw level of the token over `words`."""
+    return max((kw(tok, w) for w in words), default=0)
+
+
 class Table:
     """toks: (kind, UPPER text, start, end) of the tokens, with ("punct", "=") and ("nul", NUL) merged in; starts: the
     start of each; pw: the start of each PASSWORD token that is followed by `=` and a literal that is a secret (not
@@ -151,40 +202,75 @@ def build_table(fm: str, cm: str, base, comment_nuls=()) -> Table:
             continue                              # inside a token (a name that holds an unknown operand)
         out.append(("nul", "\x00", pos, pos + 1) if ch == "\x00" else ("punct", "=", pos, pos + 1))
     out.extend(base[bi:])
+    if marks:
+        out = _glue(out)
     tb = Table()
     tb.toks = out
     tb.starts = [x[2] for x in out]
     pw = []
     for k in range(len(out) - 2):
         x = out[k]
-        if x[0] == "word" and x[1] == "PASSWORD" and out[k + 1][1] == "=" and out[k + 2][0] == "str":
+        if (x[0] == "nul" or kw(x, "PASSWORD")) and out[k + 1][1] == "=" and out[k + 2][0] == "str":
             if value_verdict(cm, out[k + 1][3], out[k + 2][3]) in ("secret", "empty"):
-                pw.append(x[2])
+                pw.append(x[2])        # a PASSWORD, a word that can be one, or an unknown operand (it can be anything)
     tb.pw = pw
     return tb
 
 
-class _Slice:
-    """The tokens of a Table from index i0, n of them, as a sequence (no copy)."""
-    __slots__ = ("seq", "i0", "n")
+def _glue(out):
+    """A word or number and the unknown operands that touch it (no blank between them) are one token of kind "word" whose
+    text holds the NULs (`CERT<NUL>IFICATE`, `s<NUL>a`); unknown operands that touch only each other are one "nul"
+    token. A token without an unknown operand is not changed."""
+    res = []
+    k, n = 0, len(out)
+    while k < n:
+        x = out[k]
+        if x[0] in ("word", "num", "nul"):
+            j = k + 1
+            while j < n and out[j][0] in ("word", "num", "nul") and out[j][2] == out[j - 1][3]:
+                j += 1
+            kinds = {o[0] for o in out[k:j]}
+            if "nul" in kinds and len(kinds) > 1:
+                res.append(("word", "".join(o[1] for o in out[k:j]), x[2], out[j - 1][3]))
+            elif "nul" in kinds:
+                res.append(("nul", "\x00", x[2], out[j - 1][3]))
+            else:
+                res.extend(out[k:j])
+            k = j
+        else:
+            res.append(x)
+            k += 1
+    return res
 
-    def __init__(self, seq, i0: int, n: int):
-        self.seq, self.i0, self.n = seq, i0, n
+
+class _Slice:
+    """The tokens of a Table from index i0, n of them, as a sequence (no copy). `head` is a token put in front of them (an
+    unknown operand that touches the end of the keyword: it is glued to the keyword in the table, so it starts before the
+    range, and the judge must still see it)."""
+    __slots__ = ("seq", "i0", "n", "head")
+
+    def __init__(self, seq, i0: int, n: int, head=None):
+        self.seq, self.i0, self.n, self.head = seq, i0, n, head
 
     def __len__(self) -> int:
-        return self.n
+        return self.n + (self.head is not None)
 
     def __getitem__(self, i):
         if isinstance(i, slice):
-            return [self.seq[self.i0 + k] for k in range(*i.indices(self.n))]
+            return [self[k] for k in range(*i.indices(len(self)))]
+        n = len(self)
         if i < 0:
-            i += self.n
-        if not 0 <= i < self.n:
+            i += n
+        if not 0 <= i < n:
             raise IndexError(i)
+        if self.head is not None:
+            if i == 0:
+                return self.head
+            i -= 1
         return self.seq[self.i0 + i]
 
     def __iter__(self):
-        return iter(self.seq[self.i0:self.i0 + self.n]) if self.n < 64 else (self.seq[self.i0 + k] for k in range(self.n))
+        return (self[k] for k in range(len(self)))
 
 
 def _skip(cm: str, i: int, hi: int) -> int:
@@ -418,46 +504,59 @@ def trace_status(t: Text, end: int):
     return review(VALUE_NOTE)
 
 
-_OTHER_ALTERS = frozenset(("MODIFY", "ADD", "REMOVE", "COLLATE", "REBUILD"))
+_OTHER_ALTERS = ("MODIFY", "ADD", "REMOVE", "COLLATE", "REBUILD")
 
 
 # -- statements that start with the keyword ---------------------------------------------------------------------
 def alter_database(t: Text, end: int):
     """ALTER DATABASE name SET ... with TRUSTWORTHY ON or DB_CHAINING ON in the option list (any position, any
     depth; an OFF entry does not hide an ON one). A name or an option that is an unknown operand, or an open
-    end, is REVIEW when nothing decides it."""
+    end, is REVIEW when nothing decides it. A word that holds an unknown operand and can be SET, an option or ON is
+    REVIEW (see wild_match)."""
     toks = t.tokens(end, t.hi)
-    seen_set = False
+    seen_set = wild_set = False
     maybe = False
     before = 0
     n = len(toks)
     i = 0
     while i < n:
-        kind, up, s, _e = toks[i]
+        tok = toks[i]
+        kind, up = tok[0], tok[1]
         i += 1
         if not seen_set:
             if kind == "punct" and up == ";":
                 return None
-            if kind == "word" and up == "SET":
+            m = kw(tok, "SET")
+            if m:
                 seen_set = True
+                wild_set = wild_set or m == 1     # a word that can be SET: what follows is read as the option list, and a hit is REVIEW
+                maybe = maybe or m == 1
                 continue
-            if kind == "word" and up in _OTHER_ALTERS:
-                return None               # MODIFY, ADD, REMOVE, COLLATE ...: not the SET form
-            if kind == "nul" and not (before == 0 and n > 1):
-                maybe = True              # more text than the name before SET
+            if level(tok, _OTHER_ALTERS) == 2:
+                return None                   # MODIFY, ADD, REMOVE, COLLATE ...: not the SET form
+            if level(tok, _OTHER_ALTERS) == 1 or (kind == "nul" and not (before == 0 and n > 1)):
+                maybe = True                  # may be one of them, or more text than the name before SET
+            elif kind in ("word", "ident") and ZERO in up and (before > 0 or ZERO in up[1:]):
+                maybe = True                  # a name with an unknown operand after its first character (as a NUL after it was)
             before += 1
             continue
         if kind == "nul":
             maybe = True
-        elif kind == "word" and up in ("TRUSTWORTHY", "DB_CHAINING"):
+            continue
+        if ZERO in up and kind in ("word", "ident"):
+            maybe = True                      # an unknown operand in a word may add anything beside it
+        o = level(tok, ("TRUSTWORTHY", "DB_CHAINING"))
+        if o:
             j = i
             if j < n and toks[j][0] == "punct" and toks[j][1] == "=":
                 j += 1
-                if j < n and toks[j][0] == "word" and toks[j][1] == "ON":
+                if j < n and kw(toks[j], "ON"):
                     return review(ARG_NOTE)       # `TRUSTWORTHY = ON` is not the syntax of the option
-            if j < n and toks[j][0] == "word" and toks[j][1] == "ON" and j == i:
-                return HIT
-            if j < n and toks[j][0] == "nul":
+            if j == i and j < n and kw(toks[j], "ON"):
+                if o == 2 and kw(toks[j], "ON") == 2:
+                    return review(ARG_NOTE) if wild_set else HIT
+                maybe = True                  # an unknown operand in the option or in ON
+            elif j < n and toks[j][0] == "nul":
                 maybe = True
             elif j >= n and (t.unsure(end)):
                 maybe = True
@@ -469,23 +568,29 @@ def alter_database(t: Text, end: int):
 def alter_login(t: Text, end: int):
     """ALTER LOGIN sa (also [sa] and "sa", any case) with ENABLE or WITH PASSWORD (any value, a placeholder too:
     the rule is about the use of sa). DISABLE, DEFAULT_DATABASE and the like are not a hit. A name that is or
-    holds an unknown operand may be sa."""
+    holds an unknown operand (`[s<NUL>a]`, `<NUL>`) may be sa, and a word that holds one may be ENABLE or PASSWORD:
+    REVIEW."""
     toks = t.tokens(end, t.hi)
     if not toks:
         return review(OPEN_NOTE) if t.open else None
-    kind, up, s, e = toks[0]
-    fm = t.fm
-    glued = (e < t.hi and fm[e] == "\x00") or (s > t.lo and fm[s - 1] == "\x00")
-    unknown_name = kind == "nul" or glued
+    tok0 = toks[0]
+    unknown_name = tok0[0] == "nul"
     if not unknown_name:
-        if kind not in ("word", "ident") or _name(up) != "SA":
+        m = name_kw(tok0, "SA")
+        if not m:
             return None
+        unknown_name = m == 1
     maybe = False
-    for kind, up, s, e in toks[1:]:
-        if kind == "nul":
+    for tok in toks[1:]:
+        if tok[0] == "nul" or (ZERO in tok[1] and tok[0] in ("word", "ident")):
             maybe = True
-        elif kind == "word" and up in ("ENABLE", "PASSWORD"):
+        if tok[0] == "nul":
+            continue
+        m = level(tok, ("ENABLE", "PASSWORD"))
+        if m == 2:
             return review(ARG_NOTE) if unknown_name else HIT
+        if m == 1:
+            maybe = True
     if t.unsure(end):
         maybe = True
     return review(ARG_NOTE) if maybe else None
@@ -494,28 +599,33 @@ def alter_login(t: Text, end: int):
 def audit(t: Text, off: int, end: int):
     """DROP or ALTER of SERVER AUDIT, SERVER AUDIT SPECIFICATION or DATABASE AUDIT SPECIFICATION: a DROP is the
     hit, an ALTER only with STATE = OFF anywhere in it (in a WITH list or beside other options). `STATE = ON`
-    decides it the other way: a statement has one STATE."""
+    decides it the other way: a statement has one STATE. A word that holds an unknown operand and can be STATE,
+    OFF or ON is REVIEW."""
     if t.cm[off:off + 4].upper() == "DROP":
         return HIT
     toks = t.tokens(end, t.hi)
     n = len(toks)
     maybe = saw_on = False
     for i in range(1, n):                 # the first token is the name of the audit
-        kind, up, s, e = toks[i]
-        if kind == "nul":
+        tok = toks[i]
+        if tok[0] == "nul" or (ZERO in tok[1] and tok[0] in ("word", "ident")):
             maybe = True
-        elif kind == "word" and up == "STATE":
+        if tok[0] == "nul":
+            continue
+        st = kw(tok, "STATE")
+        if st:
             j = i + 1
             if j < n and toks[j][0] == "punct" and toks[j][1] == "=":
                 j += 1
                 if j < n and toks[j][0] == "word":
-                    if toks[j][1] == "OFF":
+                    off_m, on_m = kw(toks[j], "OFF"), kw(toks[j], "ON")
+                    if off_m == 2 and st == 2:
                         return HIT
-                    if toks[j][1] == "ON":
-                        saw_on = True     # a later STATE = OFF is still the hit (the scan goes on)
+                    if on_m == 2 and st == 2:
+                        saw_on = True         # a later STATE = OFF is still the hit (the scan goes on)
                 if j < n and toks[j][0] == "nul":
                     maybe = True
-            elif j < n and toks[j][0] == "word" and toks[j][1] == "OFF":
+            elif j < n and kw(toks[j], "OFF"):
                 return review(ARG_NOTE)       # `STATE OFF` without `=` is not the syntax
     if saw_on:
         return None                       # a statement has one STATE: whatever else is unknown, it is ON
@@ -528,19 +638,32 @@ _WEAK_ALGORITHMS = frozenset(("DES", "DESX", "TRIPLE_DES", "TRIPLE_DES_3KEY", "R
 _STRONG_ALGORITHMS = frozenset(("AES_128", "AES_192", "AES_256"))
 
 
+def _algorithm_level(name: str, algorithms) -> int:
+    """2: the name is one of the algorithms; 1: it holds an unknown operand and can be one; 0."""
+    if "\x00" not in name:
+        return 2 if name in algorithms else 0
+    return 1 if any(wild_match(name, a) for a in algorithms) else 0
+
+
 def create_symmetric_key(t: Text, end: int):
     """CREATE SYMMETRIC KEY ... ALGORITHM = <weak algorithm> (the clause may come after KEY_SOURCE, IDENTITY_VALUE
     and the other options). A strong algorithm decides it the other way (a key has one). An algorithm that is
     neither (an unknown operand, a name the scanner does not know) is REVIEW; no ALGORITHM at all is nothing
-    unless text may follow."""
+    unless text may follow. A word that holds an unknown operand and can be ALGORITHM or a weak or a strong algorithm
+    is REVIEW."""
     toks = t.tokens(end, t.hi)
     n = len(toks)
     maybe = strong = False
-    for i, (kind, up, s, e) in enumerate(toks):
+    for i, tok in enumerate(toks):
+        kind = tok[0]
         if kind == "nul":
             if not (i == 0 and n > 1):
                 maybe = True              # the first token is the name of the key
-        elif kind == "word" and up == "ALGORITHM":
+            continue
+        if ZERO in tok[1] and kind in ("word", "ident") and (i > 0 or ZERO in tok[1][1:]):
+            maybe = True                  # an unknown operand in a word may add anything beside it
+        alg = kw(tok, "ALGORITHM")
+        if alg:
             j = i + 1
             if j < n and toks[j][0] == "punct" and toks[j][1] == "=":
                 j += 1
@@ -549,11 +672,12 @@ def create_symmetric_key(t: Text, end: int):
                     continue
                 k2, u2 = toks[j][0], _name(toks[j][1])
                 if k2 in ("word", "ident"):
-                    if u2 in _WEAK_ALGORITHMS:
+                    weak, good = _algorithm_level(u2, _WEAK_ALGORITHMS), _algorithm_level(u2, _STRONG_ALGORITHMS)
+                    if weak == 2 and alg == 2:
                         return review(QUALIFIED_NOTE) if k2 == "ident" else HIT
-                    if u2 in _STRONG_ALGORITHMS:
+                    if good == 2 and alg == 2:
                         strong = True     # a later weak ALGORITHM is still the hit (the scan goes on)
-                    else:
+                    elif good or not weak:
                         maybe = True
                 elif k2 == "nul":
                     maybe = True
@@ -960,6 +1084,9 @@ def encryption_by(t: Text, off: int, end: int):
     return got
 
 
+_MECH_ALL = tuple(sorted(_MECHANISM_WORDS))
+
+
 def _mechanism_list(t: Text, end: int):
     toks = t.tokens(end, t.hi)
     n = len(toks)
@@ -972,9 +1099,17 @@ def _mechanism_list(t: Text, end: int):
             if t.unsure(last):
                 maybe = True
             break
-        kind, up, _s, _e = toks[i]
+        tok = toks[i]
+        kind, up, _s, _e = tok
         if kind == "nul":
             maybe = unc = True                 # an unknown operand is an item of unknown kind
+            i += 1
+        elif "\x00" in up and kind in ("word", "ident"):
+            # a word or name that holds an unknown operand: it may be a mechanism, or part of the list; it is not clearly
+            # part of it, so it is an item of unknown kind (a literal password after it is REVIEW)
+            if kind == "word" and level(tok, _MECH_ALL) == 0:
+                break                          # it cannot be a mechanism: the next clause
+            maybe = unc = True
             i += 1
         elif kind != "word" or up not in _MECHANISM_WORDS:
             break                              # the next clause
@@ -991,7 +1126,7 @@ def _mechanism_list(t: Text, end: int):
             if i < n and toks[i][0] == "punct" and toks[i][1] == "=":
                 i += 1
                 if i < n and toks[i][0] != "punct":
-                    unc = unc or toks[i][0] == "nul"
+                    unc = unc or "\x00" in toks[i][1]
                     i += 1                     # the value: a literal, a variable, a number, an unknown operand
         else:
             plain_master = False
@@ -999,7 +1134,7 @@ def _mechanism_list(t: Text, end: int):
                 plain_master = toks[i][1] == "KEY" and i > 0 and toks[i - 1][1] in ("MASTER",)
                 i += 1
             if not plain_master and i < n and toks[i][0] in _NAME_KINDS:
-                unc = unc or toks[i][0] == "nul"
+                unc = unc or "\x00" in toks[i][1]      # a name that holds an unknown operand can end here
                 i += 1                         # the name
         while i < n and toks[i][0] == "nul":
             unc = True                         # right after an item: the clause could end here, or go on
@@ -1022,6 +1157,9 @@ def _mechanism_list(t: Text, end: int):
 def with_password(t: Text, off: int, end: int):
     """`WITH PASSWORD = value` of OPEN SYMMETRIC KEY ... DECRYPTION BY CERTIFICATE or ASYMMETRIC KEY (the password
     of the private key). Any other statement with WITH PASSWORD (CREATE LOGIN, CREATE USER) is TSQL-CRED-001's."""
-    if t.previous_word(off) != "WITH" or _OPEN_SYMMETRIC.match(t.fm, t.lo, off) is None:
+    prev = t.previous_token(off)
+    w = kw(prev, "WITH") if prev is not None else 0
+    if not w or _OPEN_SYMMETRIC.match(t.fm, t.lo, off) is None:
         return None
-    return _password_value(t, end)
+    got = _password_value(t, end)
+    return review(ARG_NOTE) if w == 1 and got == HIT else got        # a word with an unknown operand that can be WITH
