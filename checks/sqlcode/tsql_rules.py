@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from checks.sqlcode.common import in_string, unit_span
-from checks.sqlcode import tsql_access, tsql_errors, tsql_settings
+from checks.sqlcode import tsql_access, tsql_errors, tsql_settings, tsql_supply
 from checks.sqlcode.dialect import classify_project
 from checks.sqlcode.engine import (
     POST_CHECKS, FileView, ProjectFacts, Rule, ScanOutcome, SqlHit, build_file_view, scan_files, view_statement_spans,
@@ -91,6 +91,17 @@ _T_PWDFN = _BOUND + "(?:" + _split_word("PWDENCRYPT") + "|" + _split_word("PWDCO
 _T_PASSPHRASE = _BOUND + "(?:" + _split_word("ENCRYPTBYPASSPHRASE") + "|" + _split_word("DECRYPTBYPASSPHRASE") + ")"
 _T_PASSWORD = _BOUND + _split_word("PASSWORD")
 _T_ENCBY = _BOUND + "(?:" + _split_word("ENCRYPTION") + "|" + _split_word("DECRYPTION") + ")"
+# Task 9: the keywords of the supply chain and code integrity rules
+_T_CA = _BOUND + "(?:" + _split_word("CREATE") + "|" + _split_word("ALTER") + ")"
+_T_DISABLE = _BOUND + "(?:" + _split_word("DISABLE") + "|" + _split_word("NOCHECK") + ")"
+_T_TRUSTED = _BOUND + _split_word("sp_add_trusted_assembly")
+_T_EXTSCRIPT = _BOUND + _split_word("sp_execute_external_script")
+# the procedures of TSQL-SC-004 that are called by name (the other forms are statements: SETUSER, RAISERROR n 'text',
+# CREATE ENDPOINT ... FOR SOAP)
+_DEPRECATED_NAMES = ("sp_makewebtask", "sp_addlogin", "sp_password", "sp_grantlogin", "sp_change_users_login")
+_T_DEPRECATED = _BOUND + "(?:" + "|".join(_split_word(n) for n in _DEPRECATED_NAMES) + ")"
+_T_SETUSER = _BOUND + _split_word("SETUSER")
+_T_RAISERROR = _BOUND + _split_word("RAISERROR")
 _SITE = _EXEC_TRIGGER + "|" + _SP_TRIGGER
 _SITE_NONJOB = _EXEC_TRIGGER + "|" + _SP_NONJOB
 
@@ -409,6 +420,100 @@ RULES: list[Rule] = [
          match_in_strings=True, match_statement=True,
          post_check="tsql_crypto_004",
          block_note="PWDENCRYPT or PWDCOMPARE is called."),
+
+    # -- Supply chain and code integrity (tsql_supply.py; the drivers are below). SC-005 is the dynamic case of
+    # SC-003 (a rule has one severity): it comes first, and wins the line by its severity ------------------------
+    Rule("TSQL-SC-005", "Supply Chain", "HIGH",
+         "sp_execute_external_script runs a script built from input",
+         r"(?i)(?<![\w@$#])sp_execute_external_script(?![\w@$#])",
+         "Do not build the @script of sp_execute_external_script from input: the script runs R, Python or Java "
+         + "code on the server. Pass the values as @params and keep the script text fixed.",
+         match_statement=True,
+         post_check="tsql_sc_005",
+         block_note="A non-literal operand is joined into the @script of sp_execute_external_script."),
+
+    Rule("TSQL-SC-001", "Supply Chain", "HIGH",
+         "CREATE or ALTER ASSEMBLY with PERMISSION_SET = UNSAFE or EXTERNAL_ACCESS",
+         "(?i)" + _T_CA + "|" + _SITE,
+         "An UNSAFE or EXTERNAL_ACCESS assembly runs code with rights beyond the database (files, network, the "
+         + "process itself); use SAFE, or sign the assembly and grant the permission to a login made from its "
+         + "certificate or key instead of making the database TRUSTWORTHY.",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_sc_001",
+         block_note="PERMISSION_SET is UNSAFE or EXTERNAL_ACCESS in this CREATE or ALTER ASSEMBLY."),
+
+    Rule("TSQL-SC-002", "Supply Chain", "MEDIUM",
+         "sp_add_trusted_assembly adds an assembly to the list of trusted assemblies",
+         "(?i)" + _T_TRUSTED + "|" + _SITE,
+         "An assembly on the trusted list is loaded without a signature or a TRUSTWORTHY database under "
+         + "clr strict security; confirm who owns the hash, and prefer signing the assembly.",
+         confidence="REVIEW",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_sc_002",
+         block_note="sp_add_trusted_assembly is called here, directly or in SQL text that is run."),
+
+    Rule("TSQL-SC-003", "Supply Chain", "MEDIUM",
+         "sp_execute_external_script runs R, Python or Java code on the server",
+         "(?i)" + _T_EXTSCRIPT + "|" + _SITE,
+         "External scripts run outside the database engine under their own account and load packages "
+         + "from outside; confirm that the script text is fixed, the packages are pinned and the permission "
+         + "EXECUTE ANY EXTERNAL SCRIPT is held only by the accounts that need it.",
+         confidence="REVIEW",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_sc_003",
+         block_note="sp_execute_external_script is called here, directly or in SQL text that is run."),
+
+    # Status of each feature of SC-004 (from memory of the SQL Server documentation, NOT re-checked online):
+    #   CREATE ENDPOINT ... FOR SOAP   native SOAP/HTTP endpoints were removed in SQL Server 2012
+    #   sp_makewebtask                 removed (the Web Assistant procedures, gone in later versions)
+    #   RAISERROR <number> '<text>'    the form without parentheses was removed in SQL Server 2012
+    #   SETUSER                        deprecated since SQL Server 2005; use EXECUTE AS
+    #   sp_addlogin                    deprecated since SQL Server 2005; use CREATE LOGIN
+    #   sp_password                    deprecated since SQL Server 2005; use ALTER LOGIN
+    #   sp_grantlogin                  deprecated since SQL Server 2005; use CREATE LOGIN
+    #   sp_change_users_login          deprecated; use ALTER USER
+    Rule("TSQL-SC-004", "Supply Chain", "MEDIUM",
+         "Removed or deprecated feature (SOAP endpoint, sp_makewebtask, SETUSER, sp_addlogin, sp_password, "
+         + "sp_grantlogin, sp_change_users_login, RAISERROR <number> '<text>')",
+         "(?i)" + _T_DEPRECATED + "|" + _T_CA + "|" + _T_SETUSER + "|" + _T_RAISERROR + "|" + _SITE,
+         "Replace the feature: CREATE LOGIN, ALTER LOGIN, ALTER USER and EXECUTE AS replace the old security "
+         + "procedures, RAISERROR ('text', 16, 1) or THROW replaces the old RAISERROR form, and SOAP endpoints "
+         + "and sp_makewebtask no longer exist in current versions.",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_sc_004",
+         block_note="A removed or deprecated feature is used here."),
+
+    Rule("TSQL-INT-001", "Code Integrity", "MEDIUM",
+         "Module header has the ENCRYPTION option (the source is hidden from review)",
+         r"(?i)(?<![\w@$#.])ENCRYPTION(?![\w@$#])",
+         "WITH ENCRYPTION only hides the text of the module (and is easy to undo): it does not protect data and "
+         + "it keeps the code from review and from comparison with source control; keep the source in version "
+         + "control and remove the option.",
+         confidence="REVIEW",
+         post_check="tsql_int_001",
+         block_note="WITH ENCRYPTION is an option in the header of this procedure, function, trigger or view."),
+
+    Rule("TSQL-INT-002", "Code Integrity", "MEDIUM",
+         "CREATE ASSEMBLY loads a binary or a path that is not signed in this project",
+         "(?i)" + _T_CA + "|" + _SITE,
+         "An assembly loaded from 0x... or a file path can be swapped without notice; sign it (ADD SIGNATURE TO "
+         + "ASSEMBLY, or a certificate or key made from the assembly with a login made from it) and keep the "
+         + "hash on the trusted list.",
+         confidence="REVIEW",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_int_002",
+         block_note="CREATE ASSEMBLY (or ALTER ASSEMBLY ... FROM) loads an assembly that is not signed in this project."),
+
+    Rule("TSQL-INT-003", "Code Integrity", "MEDIUM",
+         "DISABLE TRIGGER or NOCHECK CONSTRAINT turns off an integrity check",
+         "(?i)" + _T_DISABLE + "|" + _SITE,
+         "A disabled trigger or constraint lets rows in without the checks (and audit) that the schema relies "
+         + "on; enable it again in the same unit of work (ENABLE TRIGGER, WITH CHECK CHECK CONSTRAINT) and do "
+         + "not leave it off.",
+         confidence="REVIEW",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_int_003",
+         block_note="A trigger is disabled or a constraint is set to NOCHECK here, in code or in SQL text that is run."),
 ]
 
 
@@ -886,32 +991,43 @@ def _configure_option_in(run: Run, hit: _Hit, name: str) -> bool | None:
     return None if run.comment_nul(m.start(), q) else True
 
 
-def _name_call(match: re.Match, line_idx: int, view: FileView, fam: _Family, name: str) -> bool:
-    """TSQL-CMD-001 and the sp_OACreate half of TSQL-CMD-002: `name` is called, in code
-    or in text that is run. A GRANT, DENY or REVOKE of it and an sp_configure option do not
-    count; a reference that is not a call the index can place is kept as REVIEW. A name in a
-    nested literal, in a comment or with an unknown operand beside it is never dropped."""
+def _hit_name(run: Run, hit: _Hit, names: tuple) -> str:
+    """Which of `names` the keyword `hit` of the run text is (the first when its text is none of them)."""
+    got = run.cm[hit.off:hit.end].strip().strip("[]\"").lower()
+    return got if got in names else names[0]
+
+
+def _name_call(match: re.Match, line_idx: int, view: FileView, fam: _Family, name) -> bool:
+    """TSQL-CMD-001, the sp_OACreate half of TSQL-CMD-002 and the procedure rules of Task 9: `name` (or one of the
+    names, when it is a tuple of lower-case names) is called, in code or in text that is run. A GRANT, DENY or
+    REVOKE of it and an sp_configure option do not count; a reference that is not a call the index can place is
+    kept as REVIEW. A name in a nested literal, in a comment or with an unknown operand beside it is never dropped."""
     idx = index(view)
+    names = (name.lower(),) if isinstance(name, str) else name
     if _is_site(match):
         found = _site_hit(match, line_idx, view, fam)
         if found is None:
             return False
         run, hit, positional = found
-        return _judge_name(view, idx, run, hit, name, "executed", None, positional)
+        return _judge_name(view, idx, run, hit, _hit_name(run, hit, names), "executed", None, positional)
     pos = _pos(match, line_idx, view)
     ctx = _context(match, line_idx, view)
     if ctx == "inert":
         return False
     if ctx == "code":
         tok = idx.token_at(pos)
-        if tok is None or tok[1] not in (name.upper(), "[" + name.upper() + "]", '"' + name.upper() + '"'):
+        if tok is None:
+            return False
+        word = tok[1][1:-1] if tok[1][:1] in "[\"" and tok[1][-1:] in "]\"" and len(tok[1]) > 2 else tok[1]
+        word = word.lower()
+        if word not in names:
             return False
         if idx.statement_head(pos) in _GRANT_WORDS:
             return False
         call = idx.call_at(pos)
-        if call is not None and call.name == name.lower() and call.pos <= pos < call.args_start:
+        if call is not None and call.name == word and call.pos <= pos < call.args_start:
             return True
-        if _sp_configure_option(idx, pos, name):
+        if _sp_configure_option(idx, pos, word):
             return False
         view.review_note = REFERENCE_NOTE
         return True
@@ -921,7 +1037,7 @@ def _name_call(match: re.Match, line_idx: int, view: FileView, fam: _Family, nam
         return True
     if hit is None:
         return False
-    return _judge_name(view, idx, run, hit, name, ctx, pos, False)
+    return _judge_name(view, idx, run, hit, _hit_name(run, hit, names), ctx, pos, False)
 
 
 def _after_cut(view: FileView, run: Run) -> bool:
@@ -1515,8 +1631,28 @@ _PASSPHRASE = _Family("passphrase", "ENCRYPTBYPASSPHRASE|DECRYPTBYPASSPHRASE", _
 _ENCBY = _Family("encby", "(?:EN|DE)CRYPTION~BY", _T_ENCBY, "(?:EN|DE)CRYPTION",
                  words=(("ENCRYPTION", "BY"), ("DECRYPTION", "BY")))
 _PASSWORD = _Family("password", "PASSWORD", _T_PASSWORD, words=(("PASSWORD",),))
+# Task 9 (tsql_supply.py): the statement keywords read like the ones above; the procedures called by name are read by
+# _name_call like xp_cmdshell
+_ASSEMBLY = _Family("assembly", "(?:CREATE|ALTER)~ASSEMBLY", _T_CA, "CREATE|ALTER",
+                    words=(("CREATE", "ASSEMBLY"), ("ALTER", "ASSEMBLY")))
+_DISABLE = _Family("disable", "DISABLE~TRIGGER|NOCHECK~CONSTRAINT", _T_DISABLE, "DISABLE|NOCHECK",
+                   words=(("DISABLE", "TRIGGER"), ("NOCHECK", "CONSTRAINT")))
+_ENDPOINT = _Family("endpoint", "(?:CREATE|ALTER)~ENDPOINT", _T_CA, "CREATE|ALTER",
+                    words=(("CREATE", "ENDPOINT"), ("ALTER", "ENDPOINT")))
+_SETUSER = _Family("setuser", "SETUSER", _T_SETUSER, words=(("SETUSER",),))
+_RAISERROR = _Family("raiserror", "RAISERROR", _T_RAISERROR, words=(("RAISERROR",),))
+_TRUSTED = _Family("trusted", "sp_add_trusted_assembly", _T_TRUSTED, words=(("SP_ADD_TRUSTED_ASSEMBLY",),))
+_EXTSCRIPT = _Family("extscript", "sp_execute_external_script", _T_EXTSCRIPT,
+                     words=(("SP_EXECUTE_EXTERNAL_SCRIPT",),))
+_DEPRECATED = _Family("deprecated", "(?:" + "|".join(_DEPRECATED_NAMES) + ")", _T_DEPRECATED,
+                      words=tuple((n.upper(),) for n in _DEPRECATED_NAMES))
 
 _SPECS = {
+    "sc_001": ((_ASSEMBLY, lambda t, off, end: tsql_supply.assembly_permission(t, end)),),
+    "sc_004": ((_SETUSER, tsql_supply.setuser), (_RAISERROR, tsql_supply.old_raiserror),
+               (_ENDPOINT, tsql_supply.endpoint_soap)),
+    "int_002": ((_ASSEMBLY, tsql_supply.assembly_load),),
+    "int_003": ((_DISABLE, tsql_supply.disable_check),),
     "cfg_001": ((_SPCFG, lambda t, off, end: tsql_settings.configure(t, end, tsql_settings.CFG1_BAD)),),
     "cfg_002": ((_ALTER_DB, lambda t, off, end: tsql_settings.alter_database(t, end)),),
     "cfg_003": ((_ALTER_LOGIN, lambda t, off, end: tsql_settings.alter_login(t, end)),),
@@ -1676,7 +1812,7 @@ def _lead(fam: _Family) -> re.Pattern:
 
 
 _SETTINGS_FAMILIES = (_SPCFG, _TRACE, _ALTER_DB, _ALTER_LOGIN, _AUDIT, _SYMKEY, _HASHBYTES, _PWDFN, _PASSPHRASE,
-                      _ENCBY, _PASSWORD)
+                      _ENCBY, _PASSWORD, _ASSEMBLY, _DISABLE, _ENDPOINT, _SETUSER, _RAISERROR)
 _LEADS = {fam.key: _lead(fam) for fam in _SETTINGS_FAMILIES}
 
 
@@ -1710,7 +1846,7 @@ def _site_table(match: re.Match, line_idx: int, view: FileView) -> dict:
 _PATTERNS: dict = {}
 
 
-def _line_confirms(match: re.Match, line_idx: int, view: FileView, specs) -> bool:
+def _line_confirms(match: re.Match, line_idx: int, view: FileView, specs, core=None) -> bool:
     """Another match of the rule's trigger on this line, in this statement or in another one, is a CONFIRM hit. The engine
     reports the first match of a statement that passes, and `dedup` keeps one hit for each line, so a REVIEW hit that comes
     first (a partial option name, an unknown operand, a value that is neither 0 nor 1 ...) would take the place of a
@@ -1730,15 +1866,17 @@ def _line_confirms(match: re.Match, line_idx: int, view: FileView, specs) -> boo
             if k >= LOOK_AHEAD:
                 break
             view.review_note = None
-            if _settings_core(m, line_idx, view, specs) and view.review_note is None:
+            if (core or _settings_core)(m, line_idx, view, specs) and view.review_note is None:
                 confirms.append(m.start())
         view.review_note = saved
     return any(c != match.start() for c in confirms)
 
 
-def _settings_post(match: re.Match, line_idx: int, view: FileView, specs) -> bool:
-    kept = _settings_core(match, line_idx, view, specs)
-    if kept and view.review_note is not None and _line_confirms(match, line_idx, view, specs):
+def _settings_post(match: re.Match, line_idx: int, view: FileView, specs, core=None) -> bool:
+    """`core` is the rule's own judge of one match (it defaults to _settings_core: a rule whose triggers are also
+    procedure names, like TSQL-SC-004, passes one that reads those first)."""
+    kept = (core or _settings_core)(match, line_idx, view, specs)
+    if kept and view.review_note is not None and _line_confirms(match, line_idx, view, specs, core):
         view.review_note = None
     return kept
 
@@ -1807,6 +1945,76 @@ def _post_crypto_004(match: re.Match, line_idx: int, view: FileView, facts: Proj
     return _settings_post(match, line_idx, view, _SPECS["crypto_004"])
 
 
+# -- Task 9: supply chain and code integrity (tsql_supply.py) --------------------------------------------------
+def _post_sc_001(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["sc_001"])
+
+
+def _post_sc_002(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """sp_add_trusted_assembly is called, in code or in text that is run."""
+    return _name_call(match, line_idx, view, _TRUSTED, "sp_add_trusted_assembly")
+
+
+def _post_sc_003(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """sp_execute_external_script is called, in code or in text that is run. TSQL-SC-005 is the same call with a
+    script built from input; it has the higher severity, so it takes the line and this rule is listed under it."""
+    return _name_call(match, line_idx, view, _EXTSCRIPT, "sp_execute_external_script")
+
+
+def _sc4_core(match: re.Match, line_idx: int, view: FileView, specs) -> bool:
+    """TSQL-SC-004: a procedure called by name (the five of _DEPRECATED_NAMES), then the statement forms
+    (SETUSER, RAISERROR <number> '<text>', CREATE ENDPOINT ... FOR SOAP)."""
+    if _name_call(match, line_idx, view, _DEPRECATED, _DEPRECATED_NAMES):
+        return True
+    return _settings_core(match, line_idx, view, specs)
+
+
+def _post_sc_004(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["sc_004"], _sc4_core)
+
+
+def _post_sc_005(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """TSQL-SC-005: the @script argument (named, or the second argument by position) of sp_execute_external_script
+    is a chain with a non-literal operand, or a variable that has a tainted assignment in the unit (the same
+    reading as TSQL-INJ-002 and TSQL-INJ-003 have of their statement argument)."""
+    idx = index(view)
+    call = _own_call(idx, _pos(match, line_idx, view), match)
+    if call is None:
+        return False
+    arg = idx.arg(call, "@script", 1)
+    if arg is None:
+        return False
+    if _report(view, parse_chain(view, arg.start, arg.end)):
+        return True
+    lo = hi = None
+    for var in idx.executed_vars(arg.start, arg.end):
+        if lo is None:
+            lo, hi = unit_span(view, line_idx)
+        assignment = idx.tainted_assignment(var, lo, hi)
+        if assignment is not None and _report(view, assignment.chain):
+            return True
+    return False
+
+
+def _post_int_001(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return tsql_supply.encryption_option(view, _pos(match, line_idx, view))
+
+
+def _post_int_002(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """The names in values["signed_assemblies"] hide the hit, and only when every file of the project was read
+    (values["incomplete"] is not set); the judge reads them from tsql_supply while this post-check runs."""
+    signed = None if facts.values.get("incomplete") else frozenset(facts.values.get("signed_assemblies") or ())
+    tsql_supply.use_signed(signed)
+    try:
+        return _settings_post(match, line_idx, view, _SPECS["int_002"])
+    finally:
+        tsql_supply.use_signed(None)
+
+
+def _post_int_003(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["int_003"])
+
+
 POST_CHECKS.update({
     "tsql_exec_as_header":       tsql_access.post_exec_as_header,
     "tsql_exec_as_statement":    tsql_access.post_exec_as_statement,
@@ -1842,6 +2050,14 @@ POST_CHECKS.update({
     "tsql_crypto_002":           _post_crypto_002,
     "tsql_crypto_003":           _post_crypto_003,
     "tsql_crypto_004":           _post_crypto_004,
+    "tsql_sc_001":               _post_sc_001,
+    "tsql_sc_002":               _post_sc_002,
+    "tsql_sc_003":               _post_sc_003,
+    "tsql_sc_004":               _post_sc_004,
+    "tsql_sc_005":               _post_sc_005,
+    "tsql_int_001":              _post_int_001,
+    "tsql_int_002":              _post_int_002,
+    "tsql_int_003":              _post_int_003,
 })
 
 
@@ -2026,6 +2242,7 @@ def build_facts(paths: list[Path]) -> ProjectFacts:
     """Project facts for the T-SQL rules: see the comment above. Linear in the size of the files."""
     facts = ProjectFacts()
     acc = _Keys()
+    signed = tsql_supply.Signed()
     incomplete = False
     kept = 0
     for path in paths:
@@ -2042,7 +2259,9 @@ def build_facts(paths: list[Path]) -> ProjectFacts:
         if long_idx or view.degraded or "\ufffd" in text:
             incomplete = True                  # a line the scan skips, an open string or comment, bad bytes
         _file_facts(view, acc)
+        signed.add_file(view)
     facts.values["readonly_context_keys"] = acc.result()
+    facts.values["signed_assemblies"] = signed.result()
     if incomplete:
         facts.values["incomplete"] = {"1"}
     return facts

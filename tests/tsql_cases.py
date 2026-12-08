@@ -74,12 +74,20 @@ SPEC: dict[str, tuple[str, str, tuple]] = {
     "TSQL-CRYPTO-002": ("HIGH", "CONFIRM", ("A04", "A02", None, "api_surface")),
     "TSQL-CRYPTO-003": ("MEDIUM", "CONFIRM", ("A04", "A02", None, "api_surface")),
     "TSQL-CRYPTO-004": ("MEDIUM", "CONFIRM", ("A04", "A02", None, "api_surface")),
+    "TSQL-SC-001": ("HIGH", "CONFIRM", ("A03", "A08", None, "api_surface")),
+    "TSQL-SC-002": ("MEDIUM", "REVIEW", ("A03", "A08", None, "api_surface")),
+    "TSQL-SC-003": ("MEDIUM", "REVIEW", ("A03", "A08", None, "api_surface")),
+    "TSQL-SC-004": ("MEDIUM", "CONFIRM", ("A03", "A06", "API9", "always")),
+    "TSQL-SC-005": ("HIGH", "CONFIRM", ("A03", "A08", None, "api_surface")),
+    "TSQL-INT-001": ("MEDIUM", "REVIEW", ("A08", "A08", None, "api_surface")),
+    "TSQL-INT-002": ("MEDIUM", "REVIEW", ("A08", "A08", None, "api_surface")),
+    "TSQL-INT-003": ("MEDIUM", "REVIEW", ("A08", "A08", None, "api_surface")),
 }
 
 # the category of each rule family (the part of the id between the dialect and the number)
 CATEGORIES = {"INJ": "SQL Injection", "CMD": "Command Execution", "PRIV": "Privilege Escalation",
               "INT": "Code Integrity", "EXC": "Exception Handling", "LOG": "Audit & Logging",
-              "CFG": "Security Misconfiguration", "CRYPTO": "Cryptography"}
+              "CFG": "Security Misconfiguration", "CRYPTO": "Cryptography", "SC": "Supply Chain"}
 # the rules whose category is not the one of their family (Task 7: the families AUTHZ and CRED hold
 # several categories)
 CATEGORY_BY_ID = {"TSQL-AUTHZ-001": "Execution Context", "TSQL-AUTHZ-002": "Grants", "TSQL-AUTHZ-003": "Grants",
@@ -271,6 +279,26 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-CRYPTO-003", proc("  SELECT ENCRYPTBYPASSPHRASE(@k, 'plain');\n"), False),
     ("TSQL-CRYPTO-004", proc("  SELECT PWDENCRYPT(@p);\n"), True),
     ("TSQL-CRYPTO-004", proc("  SELECT 'PWDENCRYPT(x)' AS t;\n"), False),
+    # -- Task 9: supply chain and integrity (the brief's rows) -----------------------------------------------
+    ("TSQL-SC-001", "CREATE ASSEMBLY a FROM 'a.dll'\n  WITH PERMISSION_SET = UNSAFE;\nGO\n", True),
+    ("TSQL-SC-001", "ALTER ASSEMBLY a WITH PERMISSION_SET = SAFE;\nGO\n", False),
+    ("TSQL-SC-002", "EXEC sys.sp_add_trusted_assembly @hash = 0x01;\nGO\n", True),
+    ("TSQL-SC-002", "EXEC sys.sp_drop_trusted_assembly @hash = 0x01;\nGO\n", False),
+    ("TSQL-SC-003", proc("  EXEC sp_execute_external_script @language = N'R', @script = N'x <- 1';\n"), True),
+    ("TSQL-SC-003", proc("  PRINT 'sp_execute_external_script';\n"), False),
+    ("TSQL-SC-004", "EXEC sp_addlogin 'app', 'x';\nGO\n", True),
+    ("TSQL-SC-004", proc("  RAISERROR 50001 'failed';\n"), True),
+    ("TSQL-SC-004", "CREATE ENDPOINT e STATE = STARTED\n  AS HTTP (PATH = '/x')\n  FOR SOAP ();\nGO\n", True),
+    ("TSQL-SC-004", proc("  RAISERROR('failed', 16, 1);\n  RAISERROR (50001, 16, 1);\n"), False),
+    ("TSQL-SC-005", proc("  DECLARE @s NVARCHAR(MAX) = N'x <- ' + @p;\n  EXEC sp_execute_external_script\n    @language = N'R',\n    @script = @s;\n"), True),
+    ("TSQL-SC-005", proc("  DECLARE @s NVARCHAR(MAX) = N'x <- 1';\n  EXEC sp_execute_external_script @language = N'R', @script = @s;\n"), False),
+    ("TSQL-INT-001", proc("  SELECT 1;\n", opts="\nWITH RECOMPILE,\n  ENCRYPTION"), True),
+    ("TSQL-INT-001", "BACKUP DATABASE d TO DISK = 'x' WITH ENCRYPTION (ALGORITHM = AES_256);\nALTER DATABASE d SET ENCRYPTION ON;\nGO\n", False),
+    ("TSQL-INT-002", "CREATE ASSEMBLY [Lib]\n  FROM 0x4D5A;\nGO\n", True),
+    ("TSQL-INT-002", "ALTER ASSEMBLY lib WITH PERMISSION_SET = SAFE;\nGO\n", False),
+    ("TSQL-INT-003", "DISABLE TRIGGER trg\n  ON dbo.t;\nGO\n", True),
+    ("TSQL-INT-003", "ALTER TABLE t NOCHECK CONSTRAINT ALL\nGO\n", True),
+    ("TSQL-INT-003", "ENABLE TRIGGER trg ON dbo.t;\nALTER TABLE t WITH CHECK CHECK CONSTRAINT ALL;\nGO\n", False),
 ]
 
 

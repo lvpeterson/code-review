@@ -42,10 +42,10 @@ GROUPS = {
     "injection, commands and integrity": ("INJ", "CMD", "PRIV", "INT"),
     "errors and logging": ("EXC", "LOG"),
     "access and credentials": ("AUTHZ", "CRED"),
-    "settings, audit and cryptography": ("CFG", "CRYPTO"),
+    "settings, audit, cryptography and supply chain": ("CFG", "CRYPTO", "SC"),
 }
-GROUP_OF_ID = {"TSQL-LOG-001": "settings, audit and cryptography", "TSQL-LOG-002": "settings, audit and cryptography",
-               "TSQL-LOG-003": "errors and logging"}
+_SETTINGS_GROUP = "settings, audit, cryptography and supply chain"
+GROUP_OF_ID = {"TSQL-LOG-001": _SETTINGS_GROUP, "TSQL-LOG-002": _SETTINGS_GROUP, "TSQL-LOG-003": "errors and logging"}
 
 
 def group_of(rid):
