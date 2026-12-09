@@ -29,6 +29,10 @@ LANGUAGE_MODULES = {
 }
 
 
+# Packages that read the shared .NET project model (checks.dnl.project).
+_DOTNET_PACKAGES = ("dotnet", "dotnet_legacy")
+
+
 def enumerate_target(
     target_path: Path,
     force_language: str | None = None,
@@ -47,6 +51,7 @@ def enumerate_target(
 
 def _enumerate(target_path, force_language, force_framework, allow_degraded) -> list[ScanResult]:
     results: list[ScanResult] = []
+    prepared = False
 
     if force_language:
         module = LANGUAGE_MODULES.get(force_language)
@@ -61,21 +66,28 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
         if not module.detector.detect_language(target_path):
             continue
         frameworks = module.detector.detect_frameworks(target_path)
-        _run_frameworks(target_path, language_name, frameworks, results, allow_degraded)
+        # One preparation (one helper run) serves every .NET package in this scan.
+        prepared = _run_frameworks(target_path, language_name, frameworks, results, allow_degraded, prepared) or prepared
 
     tag_results(results)
     return results
 
 
 def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str], results: list[ScanResult],
-                    allow_degraded: bool = False) -> None:
+                    allow_degraded: bool = False, prepared: bool = False) -> bool:
+    """Run the analyzers of one language. Returns True when the shared .NET model is
+    prepared (here or by an earlier call), so the caller does not prepare it again."""
     if not frameworks:
         print(f"[{language_name}] language detected but no known framework matched -- skipping deep-dive")
-        return
+        return False
 
-    if language_name == "dotnet_legacy":
+    if language_name in _DOTNET_PACKAGES and not prepared:
         # Fail fast (PreflightError -> CLI exit 2) before any analyzer runs.
         project.prepare(target_path, allow_degraded)
+        prepared = True
+    if language_name in _DOTNET_PACKAGES:
+        # The analyzers route work to a framework that actually runs (see languages/dotnet/analyzers).
+        project.get_model(target_path).cache.setdefault("running", {})[language_name] = list(frameworks)
 
     if language_name == "sql":
         set_reporting(frameworks)   # the dialects that report: a hit is merged only with these
@@ -88,3 +100,4 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
 
         analyzer = analyzer_cls(target_path)
         results.append(analyzer.analyze())
+    return prepared and language_name in _DOTNET_PACKAGES
