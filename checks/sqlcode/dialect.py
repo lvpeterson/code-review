@@ -450,11 +450,21 @@ PLSQL = DialectProfile(
 
 
 # -- Per-file dialect classification -------------------------------------------
-# Dialects with an analyzer. Plan 4 adds "ords".
-ANALYZED_DIALECTS: frozenset[str] = frozenset({"plsql", "tsql"})
+# Dialects with an analyzer. "ords" is a layer on top of "plsql": a file with ORDS calls is both.
+ANALYZED_DIALECTS: frozenset[str] = frozenset({"plsql", "tsql", "ords"})
 
-# Display names, for the coverage finding.
-DIALECT_NAMES: dict[str, str] = {"plsql": "Oracle PL/SQL", "tsql": "T-SQL"}
+# Display names, for the coverage finding, and the order they are listed in.
+DIALECT_NAMES: dict[str, str] = {"plsql": "Oracle PL/SQL", "tsql": "T-SQL", "ords": "ORDS"}
+DIALECT_ORDER: tuple[str, ...] = ("plsql", "tsql", "ords")
+
+# A dialect that is a layer on another one: it never makes a file "mixed" and is never inherited
+# by the unmarked files of a repo.
+LAYER_DIALECTS: frozenset[str] = frozenset({"ords"})
+
+# ORDS calls. Matched on text with comments and string contents blanked, like the T-SQL markers.
+_ORDS_MARKERS = re.compile(
+    r"(?i)(?<![\w$#])(?:ORDS\s*\.\s*(?:DEFINE_|ENABLE_|CREATE_ROLE\b|CREATE_PRIVILEGE_MAPPING\b)|ORDS_SERVICES\s*\.)"
+)
 
 # Extensions that are Oracle-specific on their own (package spec/body,
 # standalone function/procedure/trigger/type files), no content check needed.
@@ -571,8 +581,11 @@ def _markers_in(text: str, suffix: str) -> set[str]:
     if (suffix in _ORACLE_ONLY_EXTENSIONS or _PLSQL_MARKERS.search(text)
             or _ORACLE_EXTRA_MARKERS.search(text)):
         found.add("plsql")
-    if _TSQL_MARKERS.search(_blank_strings(text)):
+    blanked = _blank_strings(text)
+    if _TSQL_MARKERS.search(blanked):
         found.add("tsql")
+    if _ORDS_MARKERS.search(blanked):
+        found.update(("plsql", "ords"))     # an ORDS script is an Oracle script
     return found
 
 
@@ -643,7 +656,7 @@ def inspect_file(path: Path) -> tuple[set[str], str | None]:
 
 def classify_file(path: Path) -> set[str]:
     """Dialects this file's own content or extension marks it as: a subset
-    of {"plsql", "tsql"}. Empty when nothing marks it (it may still inherit
+    of {"plsql", "tsql", "ords"}. Empty when nothing marks it (it may still inherit
     a dialect from the rest of the repo, see classify_project)."""
     return _markers_in(read_sql_text(path), path.suffix.lower())
 
@@ -700,7 +713,7 @@ def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozense
             marked[rel] = m
         else:
             unmarked.append(rel)
-    repo_dialects = set().union(*marked.values()) if marked else set()
+    repo_dialects = (set().union(*marked.values()) if marked else set()) - LAYER_DIALECTS
 
     by_file: dict[Path, frozenset[str]] = {}
     inferred: set[Path] = set()
@@ -708,7 +721,7 @@ def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozense
     unknown: set[Path] = set(foreign)   # a script from another database is always listed
     for rel, m in marked.items():
         by_file[rel] = frozenset(m)
-        if len(m) > 1:
+        if len(m - LAYER_DIALECTS) > 1:
             mixed.add(rel)
         if m - ANALYZED_DIALECTS:
             # Recognised as SQL by its markers, but (part of) it has no

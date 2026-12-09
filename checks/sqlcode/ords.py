@@ -234,8 +234,10 @@ def _paren_map(masked: str) -> dict[int, int]:
     return pairs
 
 
-def _split_args(masked: str, a: int, b: int) -> list[tuple[int, int]]:
-    """Top-level comma-separated pieces of masked[a:b], as spans with blanks trimmed."""
+def _split_args(masked: str, a: int, b: int, raw: str | None = None) -> list[tuple[int, int]]:
+    """Top-level comma-separated pieces of masked[a:b], as spans with blanks trimmed. A piece that is
+    blank only because it is a "quoted identifier" (the raw text has a double quote there) is kept, as a
+    dynamic value: it is an argument, and dropping it would shift every later positional one."""
     out: list[tuple[int, int]] = []
     depth = 0
     start = a
@@ -251,12 +253,15 @@ def _split_args(masked: str, a: int, b: int) -> list[tuple[int, int]]:
     out.append((start, b))
     trimmed = []
     for x, y in out:
+        x0, y0 = x, y
         while x < y and masked[x].isspace():
             x += 1
         while y > x and masked[y - 1].isspace():
             y -= 1
         if y > x:
             trimmed.append((x, y))
+        elif raw is not None and '"' in raw[x0:y0]:
+            trimmed.append((x0, y0))
     return trimmed
 
 
@@ -301,7 +306,7 @@ def _parse_text(text: str) -> OrdsFile:
         order = POSITIONAL[proc]
         args: dict[str, OrdsValue] = {}
         index = 0
-        for a, b in _split_args(masked, open_p + 1, body_end):
+        for a, b in _split_args(masked, open_p + 1, body_end, text):
             nm = _NAMED.match(masked, a, b)
             if nm:
                 key = nm.group(1).lower()
@@ -310,7 +315,8 @@ def _parse_text(text: str) -> OrdsFile:
                 va = nm.end()
                 while va < b and masked[va].isspace():
                     va += 1
-                if va >= b:
+                if va >= b:                        # `p_x => "name"`: given, but not readable
+                    args[key] = OrdsValue(None, True, None)
                     continue
                 args[key] = _value(masked, lits, va, b)
             else:

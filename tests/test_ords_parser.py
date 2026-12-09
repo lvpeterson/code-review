@@ -370,3 +370,11 @@ def test_module_has_no_em_dash_or_control_bytes():
         raw = path.read_bytes()
         assert b"\xe2\x80\x94" not in raw
         assert not re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", raw), path
+
+
+def test_quoted_identifier_argument_is_dynamic_and_keeps_positions():
+    from checks.sqlcode.ords import parse_ords_text
+    (c,) = parse_ords_text("ORDS.DEFINE_HANDLER('m', \"pat\", 'GET', 'plsql/block', 'x');").handlers()
+    assert c.args["pattern"].dynamic and c.args["method"].text == "GET" and c.args["source"].text == "x"
+    (c,) = parse_ords_text("ORDS.DEFINE_HANDLER(p_module_name => 'm', p_pattern => \"pat\");").handlers()
+    assert c.args["pattern"].dynamic and c.args["module_name"].text == "m"

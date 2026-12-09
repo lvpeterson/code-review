@@ -355,3 +355,17 @@ def test_package_spec_never_closed_is_degraded(tmp_path):
 
 def test_a_column_named_wrapped_does_not_classify_as_oracle(tmp_path):
     assert dialect.classify_file(w(tmp_path, "c.sql", "CREATE TABLE t (wrapped NUMBER);\n")) == set()
+
+
+def test_ords_is_an_analyzed_dialect_layered_on_plsql(tmp_path):
+    assert dialect.ANALYZED_DIALECTS == frozenset({"plsql", "tsql", "ords"}) and dialect.DIALECT_NAMES["ords"] == "ORDS"
+    o = w(tmp_path, "o.sql", "BEGIN\n  ORDS.DEFINE_MODULE(p_module_name => 'm', p_base_path => '/m/');\nEND;\n/\n")
+    c = dialect.classify_project(tmp_path)
+    assert c.by_file[o] == frozenset({"plsql", "ords"}) and o in c.files_for("ords") and o in c.files_for("plsql")
+    assert o not in c.mixed and c.frameworks() == ["ords", "plsql"]
+
+
+def test_ords_text_in_a_string_or_comment_is_not_a_marker(tmp_path):
+    t = w(tmp_path, "t.sql", TSQL + "PRINT 'ORDS.DEFINE_HANDLER(';\n-- ORDS.ENABLE_SCHEMA(TRUE);\n")
+    c = dialect.classify_project(tmp_path)
+    assert c.by_file[t] == frozenset({"tsql"}) and c.files_for("ords") == []

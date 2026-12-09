@@ -222,7 +222,7 @@ def test_mysql_dump_alone_is_listed_and_still_scanned_with_the_tsql_rules(tmp_pa
     assert c.frameworks() == ["tsql", "unsupported"]
     f = _cov(tmp_path)
     assert "dump.sql (MySQL; also scanned with the T-SQL rules)" in f.description
-    assert "(supported: Oracle PL/SQL, T-SQL)" in f.description
+    assert "(supported: Oracle PL/SQL, T-SQL, ORDS)" in f.description
 
 
 def test_mysql_dump_in_a_tsql_repo_is_listed_and_the_tsql_file_is_not(tmp_path):

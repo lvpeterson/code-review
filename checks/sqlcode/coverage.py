@@ -6,7 +6,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from checks.sqlcode.dialect import ANALYZED_DIALECTS, DIALECT_NAMES, classify_project, foreign_dialect
+from checks.sqlcode.dialect import (ANALYZED_DIALECTS, DIALECT_NAMES, DIALECT_ORDER, classify_project,
+                                    foreign_dialect)
 from checks.sqlcode.files import read_sql_text
 from core.models import Finding
 
@@ -15,7 +16,7 @@ _MAX_LISTED = 50
 
 def _names(dialects) -> str:
     """"Oracle PL/SQL", "T-SQL" or "Oracle PL/SQL and T-SQL": the display names, in id order."""
-    names = [DIALECT_NAMES[d] for d in sorted(dialects)]
+    names = [DIALECT_NAMES[d] for d in DIALECT_ORDER if d in dialects]
     return " and ".join(names) if len(names) < 3 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
@@ -45,7 +46,7 @@ def coverage_findings(root: Path) -> list[Finding]:
         rel = str(path.relative_to(root))
         hint = _hint(path, c.by_file.get(path, frozenset()))
         lines.append(f"{rel} ({hint})" if hint else rel)
-    supported = ", ".join(DIALECT_NAMES[d] for d in sorted(ANALYZED_DIALECTS))
+    supported = ", ".join(DIALECT_NAMES[d] for d in DIALECT_ORDER if d in ANALYZED_DIALECTS)
     desc = (f"Dialect unknown or not analyzed by this scanner (supported: {supported}). Files: "
             + "; ".join(lines))
     if len(files) > _MAX_LISTED:
