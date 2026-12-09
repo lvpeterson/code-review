@@ -270,3 +270,51 @@ def test_source_with_no_source_type_uses_block_start(tmp_path):
                    "    p_source => q'[BEGIN EXECUTE IMMEDIATE 'x' || :p; END;]');\n") + TAIL
     w(tmp_path, "m.sql", text)
     assert len(inj(run(tmp_path))) == 1
+
+
+def _split(res):
+    p = [f for f in res["plsql"].findings if f.check_id.startswith("PLSQL-INJ")] if "plsql" in res else []
+    o = [f for f in res["ords"].findings if f.check_id.startswith("PLSQL-INJ")] if "ords" in res else []
+    return p, o
+
+
+def test_code_after_literal_on_closing_line_reported_by_plsql(tmp_path):
+    text = (HEAD + "  ORDS.DEFINE_HANDLER(p_module_name => 'hr', p_pattern => 'emp/:id', p_method => 'get',\n"
+            "    p_source_type => ORDS.source_type_query,\n"
+            "    p_source => q'[select 1 from dual]'); EXECUTE IMMEDIATE 'x' || v;\n" + TAIL)
+    w(tmp_path, "m.sql", text)
+    p, o = _split(run(tmp_path))
+    assert [f.line for f in p] == [file_line(text, "'x' || v")] and o == []
+
+
+def test_code_before_literal_on_opening_line_reported_by_plsql(tmp_path):
+    text = (HEAD + "  EXECUTE IMMEDIATE 'x' || v; ORDS.DEFINE_HANDLER(p_module_name => 'hr', p_pattern => 'emp/:id',"
+            " p_method => 'get', p_source_type => ORDS.source_type_query, p_source => q'[select 1 from dual]');"+"\n" + TAIL)
+    w(tmp_path, "m.sql", text)
+    p, o = _split(run(tmp_path))
+    assert [f.line for f in p] == [file_line(text, "'x' || v")] and o == []
+
+
+def test_one_line_source_sink_reported_once_by_ords(tmp_path):
+    text = HEAD + handler("q'[BEGIN EXECUTE IMMEDIATE 'x' || :p; END;]'") + TAIL
+    w(tmp_path, "m.sql", text)
+    p, o = _split(run(tmp_path))
+    assert p == [] and len(o) == 1 and o[0].route is not None
+
+
+def test_multiline_source_sinks_on_boundary_lines_once_each_by_ords(tmp_path):
+    src = ("q'[BEGIN EXECUTE IMMEDIATE 'a' || :p;\n    NULL;\n    EXECUTE IMMEDIATE 'b' || :q; END;]'")
+    text = HEAD + handler(src) + TAIL
+    w(tmp_path, "m.sql", text)
+    p, o = _split(run(tmp_path))
+    assert p == [] and sorted(f.line for f in o) == [file_line(text, "'a'"), file_line(text, "'b'")]
+    assert all(f.route is not None for f in o)
+
+
+def test_forced_plsql_keeps_boundary_hits(tmp_path):
+    text = (HEAD + "  ORDS.DEFINE_HANDLER(p_module_name => 'hr', p_pattern => 'emp/:id', p_method => 'get',\n"
+            "    p_source_type => ORDS.source_type_query,\n"
+            "    p_source => q'[select 1 from dual]'); EXECUTE IMMEDIATE 'x' || v;\n" + TAIL)
+    w(tmp_path, "m.sql", text)
+    p, o = _split(run(tmp_path, force="plsql"))
+    assert [f.line for f in p] == [file_line(text, "'x' || v")]

@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from checks.sqlcode import engine, ords, plsql_rules, tsql_rules
+from checks.sqlcode.files import read_sql_text
 from checks.sqlcode.dialect import PLSQL, Classification
 from core.models import Finding, ScanResult
 
@@ -114,25 +115,46 @@ def scan_dialect(classification: Classification, dialect: str, root: Path) -> en
     return out
 
 
+def _outside_source_hits(path: Path, spans: list[tuple[int, int]]) -> set[tuple[str, int]]:
+    """(rule id, line) of the PL/SQL hits of the file once every literal `p_source` is blanked out: the hits
+    whose match lies outside the literals (code before or after one on its boundary lines included)."""
+    text = "\n".join(read_sql_text(path).splitlines())
+    chars = list(text)
+    for a, b in spans:
+        for i in range(max(a, 0), min(b, len(chars))):
+            if chars[i] != "\n":
+                chars[i] = " "
+    hits, _d, _u, _l = engine.scan_text("".join(chars), str(path), plsql_rules.RULES, PLSQL, engine.ProjectFacts())
+    return {(h.rule.id, h.line_no) for h in hits}
+
+
 def _without_embedded(hits: list[engine.SqlHit], classification: Classification) -> list[engine.SqlHit]:
-    """Drop the PL/SQL hits on the lines of an ORDS handler's literal `p_source`: the ORDS analyzer scans
-    that source on its own and reports its hits under the handler's route. A line is dropped when it
-    overlaps the source (the line that opens or closes the literal too, whose other text is the call itself).
-    Only called when the ORDS analyzer reports in this run; a forced `--framework plsql` keeps every hit."""
+    """Drop the PL/SQL hits that lie inside an ORDS handler's literal `p_source`: the ORDS analyzer scans
+    that source on its own and reports its hits under the handler's route. A hit on a line the literal
+    overlaps is kept when it still fires with the literal blanked out (code on the line before the literal
+    starts or after it closes). Only called when the ORDS analyzer reports in this run; a forced
+    `--framework plsql` keeps every hit."""
     ords_files = {str(p) for p in classification.files_for("ords")}
     if not ords_files:
         return hits
-    spans: dict[str, list[tuple[int, int]]] = {}
+    line_spans: dict[str, list[tuple[int, int]]] = {}
+    outside: dict[str, set[tuple[str, int]]] = {}
     kept = []
     for h in hits:
         if h.file in ords_files:
-            if h.file not in spans:
+            if h.file not in line_spans:
                 try:
-                    spans[h.file] = ords.source_line_spans(Path(h.file))
+                    line_spans[h.file] = ords.source_line_spans(Path(h.file))
                 except OSError:
-                    spans[h.file] = []
-            if any(a <= h.line_no <= b for a, b in spans[h.file]):
-                continue
+                    line_spans[h.file] = []
+            if any(a <= h.line_no <= b for a, b in line_spans[h.file]):
+                if h.file not in outside:
+                    try:
+                        outside[h.file] = _outside_source_hits(Path(h.file), ords.source_spans(Path(h.file)))
+                    except OSError:
+                        outside[h.file] = set()
+                if (h.rule.id, h.line_no) not in outside[h.file]:
+                    continue
         kept.append(h)
     return kept
 
