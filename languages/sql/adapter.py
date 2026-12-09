@@ -86,6 +86,18 @@ def scan_run():
         _RUN.reset(token)
 
 
+_REPORTING = "reporting"
+
+
+def set_reporting(frameworks) -> None:
+    """Record which dialect analyzers report in this scan run. A hit is merged away for the
+    other dialect's hit only when that other analyzer runs too (a forced --framework runs
+    one); outside a scan_run, or before this is called, both are assumed to report."""
+    run = _RUN.get()
+    if run is not None:
+        run[_REPORTING] = set(frameworks)
+
+
 def scan_dialect(classification: Classification, dialect: str, root: Path) -> engine.ScanOutcome:
     """The scan of every file of `dialect`. Inside a scan_run the outcome is made once per
     root and dialect, so the other dialect's analyzer reads it for the files they share."""
@@ -109,7 +121,9 @@ def findings_for(root: Path, classification: Classification, dialect: str,
     other = "tsql" if dialect == "plsql" else "plsql"
     shared = set(classification.files_for("plsql")) & set(classification.files_for("tsql"))
     hits = outcome.hits
-    if shared:
+    run = _RUN.get()
+    reporting = run.get(_REPORTING) if run is not None else None
+    if shared and (reporting is None or other in reporting):
         other_hits = [h for h in scan_dialect(classification, other, root).hits if Path(h.file) in shared]
         hits = engine.merge_by_family(hits, other_hits)
     return [hit_to_finding(h, str(Path(h.file).relative_to(root))) for h in hits]

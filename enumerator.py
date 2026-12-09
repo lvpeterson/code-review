@@ -10,7 +10,7 @@ import languages  # noqa: F401  (import triggers analyzer registration)
 from core.models import ScanResult
 from core.owasp_web import tag_results
 from core.registry import get_analyzer
-from languages.sql.adapter import scan_run
+from languages.sql.adapter import scan_run, set_reporting
 from languages import crypto, dotnet, dotnet_legacy, go, infra, java, javascript, python, ruby, sql
 
 # Maps a language name to its package (which exposes .detector).
@@ -76,6 +76,9 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
     if language_name == "dotnet_legacy":
         # Fail fast (PreflightError -> CLI exit 2) before any analyzer runs.
         project.prepare(target_path, allow_degraded)
+
+    if language_name == "sql":
+        set_reporting(frameworks)   # the dialects that report: a hit is merged only with these
 
     for framework in frameworks:
         analyzer_cls = get_analyzer(language_name, framework)
