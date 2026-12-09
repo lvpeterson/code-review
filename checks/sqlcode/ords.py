@@ -39,8 +39,10 @@ from checks.sqlcode.files import read_sql_text
 POSITIONAL: dict[str, tuple[str, ...]] = {
     "define_module": ("module_name", "base_path", "items_per_page", "status", "comments", "origins_allowed"),
     "define_template": ("module_name", "pattern", "priority", "etag_type", "etag_query", "comments"),
-    "define_handler": ("module_name", "pattern", "method", "source_type", "items_per_page",
-                       "mimes_allowed", "comments", "source"),
+    # p_source follows p_source_type (ORDS package: module_name, pattern, method, source_type, source,
+    # items_per_page, mimes_allowed, comments).
+    "define_handler": ("module_name", "pattern", "method", "source_type", "source", "items_per_page",
+                       "mimes_allowed", "comments"),
     "define_service": ("module_name", "base_path", "pattern", "method", "source_type", "source",
                        "items_per_page", "status", "etag_type", "etag_query", "mimes_allowed", "comments"),
     "define_privilege": ("privilege_name", "roles", "patterns", "modules", "label", "description", "comments"),

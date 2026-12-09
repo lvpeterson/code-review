@@ -43,8 +43,8 @@ def test_named_handler_with_q_quote(tmp_path):
 
 
 def test_positional_and_doubled_quotes(tmp_path):
-    p = write(tmp_path, "BEGIN ORDS.define_handler('hr', 'emp/:id', 'GET', ORDS.source_type_plsql, 0, NULL, "
-              "'it''s a note', 'BEGIN htp.p(''it''''s''); END;'); END;\n")
+    p = write(tmp_path, "BEGIN ORDS.define_handler('hr', 'emp/:id', 'GET', ORDS.source_type_plsql, "
+              "'BEGIN htp.p(''it''''s''); END;', 0, NULL, 'it''s a note'); END;\n")
     h = parse_ords(p).handlers()[0]
     check(h, "define_handler", {"module_name": "hr", "pattern": "emp/:id", "method": "GET", "items_per_page": "0",
                                 "mimes_allowed": "NULL", "comments": "it's a note",
@@ -156,7 +156,7 @@ def test_three_modules_in_one_script_with_slash_lines(tmp_path):
 
 
 # -- Realistic definitions (each must be read) -------------------------------------------------------
-H = "'m', 'p/:id', 'GET', ORDS.source_type_query, 25, NULL, NULL, 'select 1 from t'"
+H = "'m', 'p/:id', 'GET', ORDS.source_type_query, 'select 1 from t', 25, NULL, NULL"
 POSITIVE = [
     ("module-named", "BEGIN ORDS.DEFINE_MODULE(p_module_name=>'hr', p_base_path=>'/hr/', p_items_per_page=>25, p_status=>'PUBLISHED'); END;\n/",
      "define_module", {"module_name": "hr", "base_path": "/hr/", "items_per_page": "25", "status": "PUBLISHED"}),
@@ -305,7 +305,8 @@ def test_cache_follows_the_file(tmp_path):
 def test_positional_table_is_sane():
     for proc, order in POSITIONAL.items():
         assert len(set(order)) == len(order) and not any(o.startswith("p_") for o in order), proc
-    assert POSITIONAL["define_handler"][:4] == ("module_name", "pattern", "method", "source_type")
+    assert POSITIONAL["define_handler"][:6] == ("module_name", "pattern", "method", "source_type", "source",
+                                                "items_per_page")
     assert POSITIONAL["define_privilege"][:4] == ("privilege_name", "roles", "patterns", "modules")
 
 
@@ -334,7 +335,7 @@ def test_growth_many_handlers():
 
 
 def test_growth_many_positional_handlers():
-    h = "ORDS.define_handler('m', 'p/:id', 'GET', ORDS.source_type_query, 25, NULL, 'c''c', 'select ''x'' from t');\n"
+    h = "ORDS.define_handler('m', 'p/:id', 'GET', ORDS.source_type_query, 'select ''x'' from t', 25, NULL, 'c''c');\n"
     assert_growth(lambda n: h * n, _scan, small=1000, big=4000, slack=0.25)
 
 
