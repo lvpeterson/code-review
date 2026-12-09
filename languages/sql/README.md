@@ -77,10 +77,11 @@ contents, as they always did.
   `ADD MEMBER FUNCTION|PROCEDURE|CONSTRUCTOR|MAP|ORDER`), `EXECUTE AS`, and
   the statements and functions only SQL Server has: `CREATE|ALTER ASSEMBLY`,
   `HASHBYTES`, `BULK INSERT`, `SET DB_CHAINING`, `OPENROWSET`, `OPENQUERY`,
-  `SETUSER`, `DISABLE TRIGGER`, `NOCHECK CONSTRAINT`, `RAISERROR`,
+  `SETUSER`, `DISABLE TRIGGER x ON ...`, `NOCHECK CONSTRAINT`, `RAISERROR`,
   `ENCRYPTBYKEY`/`DECRYPTBY...`, `ERROR_MESSAGE()` and the like. The full
   list is `_TSQL_MARKERS` in `dialect.py`. A statement that is valid in both
-  dialects (`GRANT SELECT ON t TO PUBLIC;`) marks nothing and takes the
+  dialects (`GRANT SELECT ON t TO PUBLIC;`, PostgreSQL's `ALTER TABLE t
+  DISABLE TRIGGER x`, `ALTER DATABASE d SET ...`) marks nothing and takes the
   dialect of the repo.
 - A file with markers of both dialects is classified as both (mixed) and is
   scanned by both rule sets.

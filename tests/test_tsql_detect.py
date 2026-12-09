@@ -76,7 +76,28 @@ def test_oracle_repo_file_with_only_a_tsql_statement_is_tsql(tmp_path, text):
 
 
 @pytest.mark.parametrize("text", [
-    "@x INT\n", "@x AS NVARCHAR(10)\n", "@t TABLE (a INT)\n", "@when DATETIME2\n", "@s SYSNAME\n", "@b BIT\n",
+    "ALTER TABLE t DISABLE TRIGGER ALL;\n",                        # also PostgreSQL
+    "ALTER DATABASE app SET search_path TO x;\n",                  # also PostgreSQL
+    "@@install.sql\n@utils.sql\nCREATE OR REPLACE PACKAGE p AS END;\n",   # SQL*Plus runs scripts with @ and @@
+    "SELECT * FROM emp@remote_db WHERE hire_date > SYSDATE;\n",
+    "SELECT * FROM emp@remote_db DATE;\n",
+    "SET SERVEROUTPUT ON\nGRANT SELECT ON t TO PUBLIC;\n",
+])
+def test_statements_valid_in_other_dialects_do_not_mark_tsql(tmp_path, text):
+    assert "tsql" not in dialect.classify_file(w(tmp_path, "s.sql", text))
+
+
+@pytest.mark.parametrize("text", [
+    "DISABLE TRIGGER trg ON dbo.t;\n",
+    "disable trigger [dbo].[trg] on database;\n",
+    "ALTER TABLE t NOCHECK CONSTRAINT ALL;\n",
+])
+def test_statements_only_sql_server_has_mark_tsql(tmp_path, text):
+    assert "tsql" in dialect.classify_file(w(tmp_path, "s.sql", text))
+
+
+@pytest.mark.parametrize("text", [
+    "@x INT\n","@x AS NVARCHAR(10)\n", "@t TABLE (a INT)\n", "@when DATETIME2\n", "@s SYSNAME\n", "@b BIT\n",
 ])
 def test_variable_followed_by_a_type_is_a_marker(tmp_path, text):
     assert "tsql" in dialect.classify_file(w(tmp_path, "v.sql", "SELECT 1;\n" + text))
