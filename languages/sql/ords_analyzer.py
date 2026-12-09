@@ -29,6 +29,7 @@ from checks.sqlcode.files import read_sql_text
 from checks.sqlcode.ords import OrdsCall, OrdsValue, parse_ords
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
+from core.owasp_web import owasp_for
 from core.registry import register
 from languages.sql.adapter import hit_to_finding
 
@@ -422,7 +423,10 @@ class OrdsAnalyzer(BaseFrameworkAnalyzer):
             for rule_id, conf, line, message, route in _ords.check_rules_routed(parse_ords(path), facts, got):
                 findings.append(Finding(
                     check_id=rule_id, severity=_ords.SEVERITY[rule_id], title=_ords.TITLES[rule_id],
-                    description=message, file=rel, line=line, route=route, confidence=conf))
+                    description=message, file=rel, line=line, route=route, confidence=conf,
+                    # An ORDS.ENABLE_* call has no route, but AutoREST is an API surface: tag it here
+                    # (the tagger skips findings that already carry tags).
+                    owasp=owasp_for(rule_id, True) if route is None else {}))
         return findings
 
     _embedded_notes: list[str] | None = None

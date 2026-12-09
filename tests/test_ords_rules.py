@@ -434,7 +434,8 @@ def test_findings_carry_route_tags_and_severity(tmp_path):
     assert got["ORDS-RES-001"].owasp["api2023"].startswith("API4")
     assert got["ORDS-RES-001"].owasp["2025"].startswith("A06") and got["ORDS-RES-001"].owasp["2021"].startswith("A04")
     assert got["ORDS-CFG-001"].owasp["2025"].startswith("A02") and got["ORDS-CFG-001"].owasp["2021"].startswith("A05")
-    assert "api2023" not in got["ORDS-CFG-001"].owasp            # file-level: no route, so no API tag
+    assert got["ORDS-CFG-001"].owasp["api2023"].startswith("API8")   # file-level, but AutoREST is an API surface
+    assert got["ORDS-EXPOSE-001"].owasp["api2023"].startswith("API3")
     assert got["ORDS-EXPOSE-001"].owasp["2025"].startswith("A01")
 
 
@@ -493,3 +494,18 @@ def test_auth_any_unknown_flag_alone_makes_review(tmp_path):
     assert [h[1] for h in check_rules(parse_ords(p), facts, got) if h[0] == "ORDS-AUTH-001"] == ["CONFIRM"]
     facts.any_unknown = True
     assert [h[1] for h in check_rules(parse_ords(p), facts, got) if h[0] == "ORDS-AUTH-001"] == ["REVIEW"]
+
+
+def test_file_level_findings_carry_the_exact_owasp_lists(tmp_path):
+    from core.owasp_web import owasp_for
+    t = script("BEGIN ORDS.ENABLE_OBJECT(p_enabled => TRUE, p_schema => 'HR', p_object => 'EMP', "
+               "p_object_type => 'TABLE', p_auto_rest_auth => FALSE); END;")
+    result = scan(tmp_path, {"a.sql": t})
+    got = {f.check_id: f for f in result.findings if f.check_id.startswith("ORDS-")}
+    assert set(got) == {"ORDS-CFG-001", "ORDS-EXPOSE-001"}
+    assert got["ORDS-CFG-001"].owasp == owasp_for("ORDS-CFG-001", True)
+    assert got["ORDS-EXPOSE-001"].owasp == owasp_for("ORDS-EXPOSE-001", True)
+    assert set(got["ORDS-CFG-001"].owasp) == {"2025", "2021", "api2023"}
+    assert got["ORDS-CFG-001"].owasp["api2023"].startswith("API8")
+    assert got["ORDS-EXPOSE-001"].owasp["api2023"].startswith("API3")
+    assert got["ORDS-CFG-001"].route is None and got["ORDS-EXPOSE-001"].route is None
