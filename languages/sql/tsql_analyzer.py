@@ -25,7 +25,7 @@ class TsqlAnalyzer(BaseFrameworkAnalyzer):
     def _scan(self) -> engine.ScanOutcome:
         """Scan once per analyzer instance; baseline checks and analyze() share it."""
         if self._outcome is None:
-            self._outcome = adapter.scan_dialect(classify_project(self.target_path), "tsql")
+            self._outcome = adapter.scan_dialect(classify_project(self.target_path), "tsql", self.target_path)
         return self._outcome
 
     def find_routes(self) -> list[Route]:

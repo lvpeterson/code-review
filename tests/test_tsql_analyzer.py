@@ -287,3 +287,52 @@ def test_merge_random_never_loses_an_id_and_reports_each_group_once():
             if len(hs) == 2 and len({engine.SEV_ORDER[h.rule.severity] for h in hs}) == 1:
                 assert win.rule.id.startswith("PLSQL-")
             assert {win.rule.id, *win.also_matched} == {h.rule.id for h in hs}
+
+
+# -- no scan reuse across runs ------------------------------------------------------------------
+def _key(fs):
+    return sorted((f.file, f.line, f.check_id) for f in fs)
+
+
+def test_absolute_then_relative_path_gives_the_same_findings(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    repo = tmp_path / "repo"
+    w(repo, "p.sql", INJ)
+    w(repo, "pkg.pkb", ORA_INJ)
+    w(repo, "grants.sql", PUBLIC)
+    dialect.classify_project.cache_clear()
+    first = [f for r in enumerate_target(repo) if r.language == "sql" for f in r.findings]
+    monkeypatch.chdir(tmp_path)      # restored by monkeypatch
+    again = [f for r in enumerate_target(Path("repo")) if r.language == "sql" for f in r.findings]
+    assert first and _key(first) == _key(again)
+    assert os.getcwd() == str(tmp_path)
+
+
+def test_a_changed_file_is_scanned_again_in_the_next_run(tmp_path):
+    w(tmp_path, "p.sql", INJ)
+    before = findings(tmp_path)
+    assert any(f.check_id == "TSQL-INJ-001" for f in before)
+    w(tmp_path, "p.sql", proc("  SELECT 1;\n"))
+    dialect.classify_project.cache_clear()
+    after = [f for r in enumerate_target(tmp_path) if r.language == "sql" for f in r.findings]
+    assert not any(f.check_id == "TSQL-INJ-001" for f in after)
+
+
+def test_rule_results_are_not_kept_between_runs_even_with_classification_cached(tmp_path):
+    w(tmp_path, "p.sql", INJ)
+    dialect.classify_project.cache_clear()
+    first = [f for r in enumerate_target(tmp_path) if r.language == "sql" for f in r.findings]
+    w(tmp_path, "p.sql", proc("  SELECT 1;\n"))     # classification stays cached; the scan must not
+    second = [f for r in enumerate_target(tmp_path) if r.language == "sql" for f in r.findings]
+    assert first and not any(f.check_id == "TSQL-INJ-001" for f in second)
+
+
+def test_combined_report_lists_one_finding_per_file_line_and_family(tmp_path):
+    w(tmp_path, "pkg.pkb", ORA_INJ)
+    w(tmp_path, "p.sql", INJ)
+    w(tmp_path, "grants.sql", PUBLIC)
+    fs = findings(tmp_path)
+    shared = [f for f in fs if f.file == "grants.sql"]
+    assert len(shared) == 1
+    assert "also matched: TSQL-AUTHZ-002" in shared[0].title and shared[0].check_id == "PLSQL-AUTHZ-003"

@@ -10,6 +10,7 @@ import languages  # noqa: F401  (import triggers analyzer registration)
 from core.models import ScanResult
 from core.owasp_web import tag_results
 from core.registry import get_analyzer
+from languages.sql.adapter import scan_run
 from languages import crypto, dotnet, dotnet_legacy, go, infra, java, javascript, python, ruby, sql
 
 # Maps a language name to its package (which exposes .detector).
@@ -40,6 +41,11 @@ def enumerate_target(
     framework within a language (e.g. a Flask app growing FastAPI services
     alongside it) -- all matches run, each as its own ScanResult.
     """
+    with scan_run():
+        return _enumerate(target_path, force_language, force_framework, allow_degraded)
+
+
+def _enumerate(target_path, force_language, force_framework, allow_degraded) -> list[ScanResult]:
     results: list[ScanResult] = []
 
     if force_language:

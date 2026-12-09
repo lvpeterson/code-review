@@ -50,7 +50,15 @@ def test_every_positive_case_that_creates_no_module_is_marked_tsql(tmp_path):
     assert not missing, missing
 
 
+def test_marker_check_fails_on_text_that_is_not_tsql(tmp_path):
+    # The marker test above only means something if classify_file can say "not T-SQL":
+    # plain ANSI SQL and Oracle text must not be marked tsql.
+    for n, text in enumerate(["SELECT a, b FROM t WHERE a = 1;\n", ORA]):
+        assert "tsql" not in dialect.classify_file(w(tmp_path, f"n{n}.sql", text))
+
+
 def test_shared_sql_entries_are_real_and_explained():
+    assert SHARED_SQL == {}, "an entry needs a reason; the loop below checks it"
     for key, why in SHARED_SQL.items():
         assert why.strip()
         assert any(key in t for _, t, pos in CASES if pos), key

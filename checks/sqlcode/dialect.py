@@ -667,10 +667,6 @@ class Classification:
     inferred: frozenset[Path]
     mixed: frozenset[Path]
     unknown: frozenset[Path]
-    # Scan outcomes by dialect name, filled by languages/sql/adapter.scan_dialect so that the
-    # two analyzers of a mixed repo share one scan per dialect. It lives as long as the cached
-    # classification does, so clearing that cache clears it too.
-    scans: dict = field(default_factory=dict, compare=False, repr=False)
 
     def files_for(self, dialect: str) -> list[Path]:
         if dialect not in ANALYZED_DIALECTS:
@@ -685,7 +681,7 @@ class Classification:
 
 
 @lru_cache(maxsize=8)
-def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozenset, dict]:
+def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozenset]:
     """Classification keyed by paths relative to the resolved root."""
     marked: dict[Path, set[str]] = {}
     unmarked: list[Path] = []
@@ -734,7 +730,7 @@ def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozense
             by_file[rel] = frozenset()
             if rel in foreign or sql_shaped(resolved_root / rel):
                 unknown.add(rel)
-    return by_file, frozenset(inferred), frozenset(mixed), frozenset(unknown), {}
+    return by_file, frozenset(inferred), frozenset(mixed), frozenset(unknown)
 
 
 def classify_project(root: Path) -> Classification:
@@ -744,13 +740,12 @@ def classify_project(root: Path) -> Classification:
     another database (see foreign_dialect) is always in `unknown`, besides
     being scanned by every dialect it has."""
     resolved = Path(root).resolve()
-    by_file, inferred, mixed, unknown, scans = _classify(resolved)
+    by_file, inferred, mixed, unknown = _classify(resolved)
     return Classification(
         by_file={root / rel: d for rel, d in by_file.items()},
         inferred=frozenset(root / p for p in inferred),
         mixed=frozenset(root / p for p in mixed),
         unknown=frozenset(root / p for p in unknown),
-        scans=scans,
     )
 
 

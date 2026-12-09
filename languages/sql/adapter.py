@@ -1,6 +1,6 @@
 """What the SQL dialect analyzers share: turning an engine hit into a Finding, the scan notes
 (degraded, over-long and unreadable files, inferred and mixed dialects), one scan per dialect
-per target, and the combined report for files that two dialects scan.
+per run, and the combined report for files that two dialects scan.
 
 A file is scanned by every dialect it has. When two dialects scan the same file (an unmarked
 file in a repo with both dialects, or a file with both kinds of marker), the report shows one
@@ -8,6 +8,8 @@ hit per (file, line, family): see engine.merge_by_family.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from checks.sqlcode import engine, plsql_rules, tsql_rules
@@ -69,16 +71,34 @@ def add_scan_notes(result: ScanResult, outcome: engine.ScanOutcome, classificati
             f"mixed dialect markers: {path.relative_to(root)}")
 
 
-def scan_dialect(classification: Classification, dialect: str) -> engine.ScanOutcome:
-    """The scan of every file of `dialect`, made once per classification: the analyzer of the
-    other dialect reads the same outcome for the files they share."""
-    out = classification.scans.get(dialect)
-    if out is None:
-        if dialect == "plsql":
-            out = engine.scan_files(classification.files_for("plsql"), plsql_rules.RULES, PLSQL)
-        else:
-            out = tsql_rules.scan_paths(classification.files_for("tsql"))
-        classification.scans[dialect] = out
+_RUN: ContextVar[dict | None] = ContextVar("sql_scan_run", default=None)
+
+
+@contextmanager
+def scan_run():
+    """One scan run (one enumerate_target call): the analyzers of the two dialects share one
+    scan per dialect inside it. Nothing is kept after it ends, so a later scan of the same
+    directory (another path spelling, changed files) always scans fresh."""
+    token = _RUN.set({})
+    try:
+        yield
+    finally:
+        _RUN.reset(token)
+
+
+def scan_dialect(classification: Classification, dialect: str, root: Path) -> engine.ScanOutcome:
+    """The scan of every file of `dialect`. Inside a scan_run the outcome is made once per
+    root and dialect, so the other dialect's analyzer reads it for the files they share."""
+    run = _RUN.get()
+    key = (str(root), dialect)
+    if run is not None and key in run:
+        return run[key]
+    if dialect == "plsql":
+        out = engine.scan_files(classification.files_for("plsql"), plsql_rules.RULES, PLSQL)
+    else:
+        out = tsql_rules.scan_paths(classification.files_for("tsql"))
+    if run is not None:
+        run[key] = out
     return out
 
 
@@ -90,6 +110,6 @@ def findings_for(root: Path, classification: Classification, dialect: str,
     shared = set(classification.files_for("plsql")) & set(classification.files_for("tsql"))
     hits = outcome.hits
     if shared:
-        other_hits = [h for h in scan_dialect(classification, other).hits if Path(h.file) in shared]
+        other_hits = [h for h in scan_dialect(classification, other, root).hits if Path(h.file) in shared]
         hits = engine.merge_by_family(hits, other_hits)
     return [hit_to_finding(h, str(Path(h.file).relative_to(root))) for h in hits]
