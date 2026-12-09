@@ -318,3 +318,37 @@ def test_forced_plsql_keeps_boundary_hits(tmp_path):
     w(tmp_path, "m.sql", text)
     p, o = _split(run(tmp_path, force="plsql"))
     assert [f.line for f in p] == [file_line(text, "'x' || v")]
+
+
+def _hr_handler(src, tail=""):
+    return (HEAD + "  ORDS.DEFINE_HANDLER(p_module_name => 'hr', p_pattern => 'emp/:id', p_method => 'get',\n"
+            "    p_source_type => ORDS.source_type_plsql,\n"
+            f"    p_source => {src}){tail};\n" + TAIL)
+
+
+def test_outside_rule_folded_into_inside_hit_is_kept_on_closing_line(tmp_path):
+    text = _hr_handler("q'[BEGIN NULL;\n EXECUTE IMMEDIATE 'k' || :p; END;]'", "; EXECUTE IMMEDIATE v")
+    w(tmp_path, "m.sql", text)
+    p, o = _split(run(tmp_path))
+    last = file_line(text, "END;]'")
+    assert [(f.check_id, f.line) for f in p] == [("PLSQL-INJ-004", last)]
+    assert [(f.check_id, f.line) for f in o if f.line == last] == [("PLSQL-INJ-001", last)]
+    assert all(f.route is not None for f in o) and all(f.route is None for f in p)
+
+
+def test_outside_rule_folded_into_inside_hit_is_kept_on_opening_line(tmp_path):
+    text = (HEAD + "  EXECUTE IMMEDIATE v; ORDS.DEFINE_HANDLER(p_module_name => 'hr', p_pattern => 'emp/:id',"
+            " p_method => 'get', p_source_type => ORDS.source_type_plsql,"
+            " p_source => q'[BEGIN EXECUTE IMMEDIATE 'k' || :p;\n NULL; END;]');\n" + TAIL)
+    w(tmp_path, "m.sql", text)
+    p, o = _split(run(tmp_path))
+    first = file_line(text, "EXECUTE IMMEDIATE v")
+    assert [(f.check_id, f.line) for f in p] == [("PLSQL-INJ-004", first)]
+    assert [(f.check_id, f.line) for f in o] == [("PLSQL-INJ-001", first)]
+
+
+def test_kept_boundary_hit_also_matched_excludes_inside_only_rules(tmp_path):
+    text = _hr_handler("q'[BEGIN NULL;\n EXECUTE IMMEDIATE 'k' || :p; END;]'", "; EXECUTE IMMEDIATE v")
+    w(tmp_path, "m.sql", text)
+    p, _o = _split(run(tmp_path))
+    assert len(p) == 1 and "PLSQL-INJ-001" not in p[0].title and "PLSQL-INJ-001" not in str(p[0].__dict__)
