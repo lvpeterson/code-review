@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
-from checks.sqlcode import engine, plsql_rules, tsql_rules
+from checks.sqlcode import engine, ords, plsql_rules, tsql_rules
 from checks.sqlcode.dialect import PLSQL, Classification
 from core.models import Finding, ScanResult
 
@@ -114,6 +114,29 @@ def scan_dialect(classification: Classification, dialect: str, root: Path) -> en
     return out
 
 
+def _without_embedded(hits: list[engine.SqlHit], classification: Classification) -> list[engine.SqlHit]:
+    """Drop the PL/SQL hits on the lines of an ORDS handler's literal `p_source`: the ORDS analyzer scans
+    that source on its own and reports its hits under the handler's route. A line is dropped when it
+    overlaps the source (the line that opens or closes the literal too, whose other text is the call itself).
+    Only called when the ORDS analyzer reports in this run; a forced `--framework plsql` keeps every hit."""
+    ords_files = {str(p) for p in classification.files_for("ords")}
+    if not ords_files:
+        return hits
+    spans: dict[str, list[tuple[int, int]]] = {}
+    kept = []
+    for h in hits:
+        if h.file in ords_files:
+            if h.file not in spans:
+                try:
+                    spans[h.file] = ords.source_line_spans(Path(h.file))
+                except OSError:
+                    spans[h.file] = []
+            if any(a <= h.line_no <= b for a, b in spans[h.file]):
+                continue
+        kept.append(h)
+    return kept
+
+
 def findings_for(root: Path, classification: Classification, dialect: str,
                  outcome: engine.ScanOutcome) -> list[Finding]:
     """The findings of one dialect's analyzer: its hits, with the hits of the other dialect on
@@ -123,6 +146,8 @@ def findings_for(root: Path, classification: Classification, dialect: str,
     hits = outcome.hits
     run = _RUN.get()
     reporting = run.get(_REPORTING) if run is not None else None
+    if dialect == "plsql" and (reporting is None or "ords" in reporting):
+        hits = _without_embedded(hits, classification)
     if shared and (reporting is None or other in reporting):
         other_hits = [h for h in scan_dialect(classification, other, root).hits if Path(h.file) in shared]
         hits = engine.merge_by_family(hits, other_hits)

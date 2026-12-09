@@ -359,3 +359,23 @@ def source_spans(path: Path) -> list[tuple[int, int]]:
     """Spans of every literal `p_source` of a call in the file, in file order."""
     return [v.span for c in parse_ords(path).calls
             if (v := c.args.get("source")) is not None and not v.dynamic and v.span is not None]
+
+
+@lru_cache(maxsize=256)
+def _newlines_cached(path: str, mtime_ns: int, size: int) -> tuple[int, ...]:
+    text = "\n".join(read_sql_text(Path(path)).splitlines())
+    return tuple(i for i, ch in enumerate(text) if ch == "\n")
+
+
+def span_lines(path: Path, span: tuple[int, int]) -> tuple[int, int]:
+    """(first, last) 1-based line of a span (an offset pair into the parser's text) in the file. The last
+    line is the one holding the span's final character (the line of `start` for an empty span)."""
+    st = Path(path).stat()
+    nl = _newlines_cached(str(path), st.st_mtime_ns, st.st_size)
+    a, b = span
+    return bisect_right(nl, a - 1) + 1, bisect_right(nl, max(a, b - 1) - 1) + 1
+
+
+def source_line_spans(path: Path) -> list[tuple[int, int]]:
+    """The (first, last) line of every literal `p_source` of the file."""
+    return [span_lines(path, s) for s in source_spans(path)]

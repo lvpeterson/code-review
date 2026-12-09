@@ -21,13 +21,16 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
+from checks.sqlcode import engine as _engine
 from checks.sqlcode import ords as _ords
-from checks.sqlcode.dialect import classify_project
+from checks.sqlcode import plsql_rules
+from checks.sqlcode.dialect import PLSQL, classify_project
 from checks.sqlcode.files import read_sql_text
 from checks.sqlcode.ords import OrdsCall, OrdsValue, parse_ords
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.registry import register
+from languages.sql.adapter import hit_to_finding
 
 DYNAMIC = "<dynamic>"
 UNKNOWN_MODULE = "<unknown module>"
@@ -245,12 +248,17 @@ def _join(base: str, pattern: str) -> str:
     return base.rstrip("/") + "/" + pattern.lstrip("/")
 
 
+def handler_calls(path: Path) -> list[OrdsCall]:
+    """The `define_handler` and `define_service` calls of the file, in line order (one Route each)."""
+    parsed = parse_ords(path)
+    return sorted(parsed.handlers() + parsed.services(), key=lambda c: c.line)
+
+
 def routes(path: Path, root: Path, facts: OrdsFacts) -> list[Route]:
     """One Route per `define_handler` and per `define_service` of the file. Raises OSError when the file
     cannot be read."""
-    parsed = parse_ords(path)
     rel = str(Path(path).relative_to(root))
-    calls = sorted(parsed.handlers() + parsed.services(), key=lambda c: c.line)
+    calls = handler_calls(path)
     out: list[Route] = []
     for call in calls:
         module = _literal(call.args.get("module_name"))
@@ -297,11 +305,45 @@ def routes(path: Path, root: Path, facts: OrdsFacts) -> list[Route]:
     return out
 
 
+# -- Embedded source ----------------------------------------------------------------------------------
+_BLOCK_START = re.compile(r"\s*(?:begin|declare|<<)", re.IGNORECASE)
+
+
+def _is_plsql_block(call: OrdsCall, source: str) -> bool:
+    """A source is a PL/SQL block when its source type says so; with no readable source type, when it
+    starts like a block."""
+    st = _literal(call.args.get("source_type"))
+    if st is not None and st.strip():
+        return "plsql" in st.lower()
+    return _BLOCK_START.match(source) is not None
+
+
+def embedded_hits(path: Path, call: OrdsCall) -> tuple[list[_engine.SqlHit], bool] | None:
+    """(hits, degraded) of the literal `p_source` of one handler, scanned with the PL/SQL rules, with the
+    lines of the real file. None when there is no literal source (a dynamic or absent one is not scanned).
+    The source is wrapped so the rules see a unit: BEGIN .. END; for a PL/SQL block, `;` after a query. The
+    wrapper adds no line to a hit: the first source line is the line where the literal's contents start."""
+    v = call.args.get("source")
+    if v is None or v.dynamic or v.text is None or v.span is None:
+        return None
+    first, _last = _ords.span_lines(path, v.span)
+    source = v.text
+    if _is_plsql_block(call, source):
+        text, offset = "BEGIN\n" + source + "\nEND;\n", first - 2
+    else:
+        text, offset = source + ";\n", first - 1
+    last = first + source.count("\n")
+    hits, degraded, _unterminated, long_lines = _engine.scan_text(
+        text, str(path), plsql_rules.RULES, PLSQL, _engine.ProjectFacts(), offset)
+    return [h for h in hits if first <= h.line_no <= last], degraded or long_lines
+
+
 # -- Analyzer -----------------------------------------------------------------------------------------
 @register("sql", "ords")
 class OrdsAnalyzer(BaseFrameworkAnalyzer):
     _facts: OrdsFacts | None = None
     _notes: list[str] | None = None
+    _pairs: list[tuple[Path, OrdsCall, Route]] | None = None
 
     def _ords_files(self) -> list[Path]:
         return classify_project(self.target_path).files_for("ords")
@@ -315,6 +357,7 @@ class OrdsAnalyzer(BaseFrameworkAnalyzer):
         facts = self.facts()
         notes: list[str] = []
         found: list[Route] = []
+        pairs: list[tuple[Path, OrdsCall, Route]] = []
         root = self.target_path
         for name in facts.unreadable:
             notes.append(f"{Path(name).relative_to(root)}: the ORDS file could not be read; its routes and "
@@ -334,6 +377,8 @@ class OrdsAnalyzer(BaseFrameworkAnalyzer):
                 if r.meta.get("dynamic"):
                     notes.append(f"ORDS handler with a dynamic pattern, base path or source: {r.file}:{r.line}")
             found.extend(got)
+            pairs.extend(zip([path] * len(got), handler_calls(path), got))
+        self._pairs = pairs
         for p in facts.privileges:
             if p.unknown:
                 notes.append("ORDS privilege with a dynamic name, pattern or module list (a route may be "
@@ -345,9 +390,32 @@ class OrdsAnalyzer(BaseFrameworkAnalyzer):
         return found
 
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
-        return []
+        """The PL/SQL rules over each handler's literal source, reported under that handler's route."""
+        findings: list[Finding] = []
+        notes: list[str] = []
+        root = self.target_path
+        for path, call, route in self._pairs or []:
+            try:
+                got = embedded_hits(path, call)
+            except OSError:
+                continue                    # find_routes already noted an unreadable file
+            if got is None:
+                continue
+            hits, degraded = got
+            if degraded:
+                notes.append(f"{route.file}:{route.line}: the ORDS handler source has an unterminated literal "
+                             "or comment, or a line too long to match; its hits are marked REVIEW")
+            for h in hits:
+                f = hit_to_finding(h, str(path.relative_to(root)))
+                f.route = route
+                findings.append(f)
+        self._embedded_notes = notes
+        return findings
+
+    _embedded_notes: list[str] | None = None
 
     def analyze(self) -> ScanResult:
         result = super().analyze()
         result.notes.extend(self._notes or [])
+        result.notes.extend(self._embedded_notes or [])
         return result

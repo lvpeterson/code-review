@@ -458,6 +458,39 @@ def scan_file(
     dialect: DialectProfile,
     facts:   ProjectFacts,
 ) -> tuple[list[SqlHit], bool, bool, bool]:
+    """Read the file (or take its kept view), then scan it: see `_scan_view`."""
+    kept = facts.views.pop(str(path), None)
+    if kept is None:
+        try:
+            text = read_sql_text(path)
+        except Exception:                      # an unreadable file is skipped, as it always was ...
+            facts.unreadable.append(str(path))  # ... and said so: the analyzers add a scan note
+            return [], False, False, False
+        kept = build_file_view(text, dialect)  # an error in masking is raised
+    return _scan_view(kept, str(path), rules, dialect, facts, 0)
+
+
+def scan_text(
+    text:        str,
+    label:       str,
+    rules:       list[Rule],
+    dialect:     DialectProfile,
+    facts:       ProjectFacts,
+    line_offset: int = 0,
+) -> tuple[list[SqlHit], bool, bool, bool]:
+    """Scan a piece of text as if it were the file `label` (the label names the file in each hit and its
+    extension picks the rules). Hit lines are `line_offset` plus the line inside `text`."""
+    return _scan_view(build_file_view(text, dialect), label, rules, dialect, facts, line_offset)
+
+
+def _scan_view(
+    kept:        tuple,
+    label:       str,
+    rules:       list[Rule],
+    dialect:     DialectProfile,
+    facts:       ProjectFacts,
+    line_offset: int,
+) -> tuple[list[SqlHit], bool, bool, bool]:
     """Returns (hits, degraded, unterminated, long_lines). degraded is True when
     masking ended unterminated, any block/handler/post-check unit lookup was not
     ok, or a line was over MAX_LINE_CHARS (such a line is not pattern-matched);
@@ -467,14 +500,6 @@ def scan_file(
     first one that passes every gate (literal-chain check, post-check, block
     check) is reported: at most one hit per rule and line or statement."""
     findings: list[SqlHit] = []
-    kept = facts.views.pop(str(path), None)
-    if kept is None:
-        try:
-            text = read_sql_text(path)
-        except Exception:                      # an unreadable file is skipped, as it always was ...
-            facts.unreadable.append(str(path))  # ... and said so: the analyzers add a scan note
-            return findings, False, False, False
-        kept = build_file_view(text, dialect)  # an error in masking is raised
     view, lines, long_idx = kept
     cm_offsets = view.offsets
     joined_cm = view.joined_cm
@@ -533,15 +558,15 @@ def scan_file(
                 block_note = f"{lead} {block_note}" if block_note else lead
         findings.append(SqlHit(
             rule=rule,
-            file=str(path),
-            line_no=line_idx + 1,
+            file=label,
+            line_no=line_idx + 1 + line_offset,
             line=lines[line_idx].rstrip(),
             confidence=confidence,
             block_note=block_note,
         ))
 
     for rule in rules:
-        if not any(str(path).lower().endswith(ext) for ext in rule.file_exts):
+        if not any(label.lower().endswith(ext) for ext in rule.file_exts):
             continue
 
         # Which masked view to trigger against:
