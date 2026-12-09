@@ -25,7 +25,7 @@ next call starts, never at the end of the file, so thousands of unclosed calls s
 from __future__ import annotations
 
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -379,3 +379,209 @@ def span_lines(path: Path, span: tuple[int, int]) -> tuple[int, int]:
 def source_line_spans(path: Path) -> list[tuple[int, int]]:
     """The (first, last) line of every literal `p_source` of the file."""
     return [span_lines(path, s) for s in source_spans(path)]
+
+
+# -- Rules --------------------------------------------------------------------------------------------
+# Each rule returns (rule_id, confidence, line, message). The handler rules (AUTH, AUTHZ, RES) belong to a
+# route; the file-level rules (CFG, EXPOSE) belong to an ORDS.ENABLE_* call and have no route.
+#
+# Linearity: the only regexes below are `_BIND` (one `:` and an identifier, a fixed tail), `_WHERE` /
+# `_OWA` (a fixed word between two one-character lookarounds), `_SYS_CTX` (fixed words and short
+# literals) and `_ZERO` (a sign, digits, an optional fraction). None nests an unbounded repeat inside
+# another; each is run once over the (masked) text of one handler source.
+SEVERITY = {
+    "ORDS-AUTH-001": "high",
+    "ORDS-AUTHZ-001": "medium",
+    "ORDS-CFG-001": "high",
+    "ORDS-EXPOSE-001": "medium",
+    "ORDS-RES-001": "medium",
+}
+TITLES = {
+    "ORDS-AUTH-001": "ORDS handler with no privilege protecting it",
+    "ORDS-AUTHZ-001": "ORDS path parameter used in a WHERE clause with no caller identity check",
+    "ORDS-CFG-001": "ORDS AutoREST enabled with authorization turned off",
+    "ORDS-EXPOSE-001": "ORDS AutoREST exposes a table or view",
+    "ORDS-RES-001": "ORDS collection handler with pagination turned off",
+}
+
+_PATH_BIND = re.compile(r"(?<![\w$#]):([A-Za-z_][\w$#]*)|\{([A-Za-z_][\w$#]*)\}")
+_BIND = re.compile(r"(?<![\w$#:]):([A-Za-z_][\w$#]*)")
+_WHERE = re.compile(r"(?<![\w$#.])WHERE(?![\w$#])", re.IGNORECASE)
+_OWA = re.compile(r"(?<![\w$#.])OWA_UTIL(?![\w$#])", re.IGNORECASE)
+_SYS_CTX = re.compile(r"(?<![\w$#])SYS_CONTEXT\s*\(\s*'APEX\$SESSION'\s*,\s*'APP_USER'\s*\)", re.IGNORECASE)
+_ZERO = re.compile(r"[+-]?0+(?:\.0*)?")
+_COLLECTION_CONSTS = frozenset({"ords.source_type_collection_feed", "ords.source_type_collection_query",
+                                "ords.source_type_query"})
+_COLLECTION_LITERALS = frozenset({"json/collection", "json/query"})
+CONFIRM, REVIEW = "CONFIRM", "REVIEW"
+
+
+def _calls_in_order(ofile: OrdsFile) -> list[OrdsCall]:
+    """The calls that make one route each, in the order `ords_analyzer.routes` lists them."""
+    return sorted(ofile.handlers() + ofile.services(), key=lambda c: c.line)
+
+
+def _named(call: OrdsCall, key: str) -> bool:
+    """True when the call spells the argument as `p_<key> =>` (code, not a comment or string)."""
+    masked, _ = _lex(call.text)
+    return re.search(r"(?<![\w$#])p_" + re.escape(key) + r"\s*=>", masked, re.IGNORECASE) is not None
+
+
+def _tri(v: OrdsValue | None) -> str:
+    """true | false | omitted | dynamic | str_true | str_false | other for a boolean argument."""
+    if v is None:
+        return "omitted"
+    if v.dynamic or v.text is None:
+        return "dynamic"
+    t = v.text.strip().upper()
+    if v.span is None:
+        return {"TRUE": "true", "FALSE": "false"}.get(t, "other")
+    return {"TRUE": "str_true", "FALSE": "str_false"}.get(t, "other")
+
+
+def _code(text: str, keep_strings: bool = False) -> str:
+    """The text with comments and quoted identifiers blanked; string contents blanked too unless asked."""
+    masked, lits = _lex(text)
+    if not keep_strings:
+        return masked
+    chars = list(masked)
+    for lit in lits.values():
+        chars[lit.start:lit.end] = text[lit.start:lit.end]
+    return "".join(chars)
+
+
+def _auth_confidence(facts, route) -> str:
+    """CONFIRM only when the project defines privileges, every one of them was read, and the route is fully
+    known. A privilege mapping (ORDS.CREATE_PRIVILEGE_MAPPING) adds a pattern to a privilege by name; when
+    no ORDS.DEFINE_PRIVILEGE of that name is in the scanned files, the privilege (and so its module list)
+    is defined elsewhere: the route may be protected by it, so the hit is REVIEW."""
+    if route.meta.get("dynamic") or not facts.privileges or facts.any_unknown:
+        return REVIEW
+    if any(p.unknown for p in facts.privileges):
+        return REVIEW
+    defined = {p.name for p in facts.privileges if not getattr(p, "mapping", False)}
+    if any(getattr(p, "mapping", False) and p.name not in defined for p in facts.privileges):
+        return REVIEW
+    return CONFIRM
+
+
+def _auth_hits(facts, routes) -> list[tuple]:
+    out = []
+    for r in routes:
+        if r.auth_decorators:
+            continue
+        conf = _auth_confidence(facts, r)
+        method = r.methods[0] if r.methods else "?"
+        why = ("no privilege defined in the scanned files covers it" if conf == CONFIRM else
+               "no privilege covers it, but a privilege (or this route) could not be fully read, or none is "
+               "defined in the scanned files, so one defined elsewhere may protect it")
+        out.append(("ORDS-AUTH-001", conf, r.line,
+                    f"ORDS handler {method} {r.path} has no protecting privilege: {why}. Define a "
+                    "privilege (ORDS.DEFINE_PRIVILEGE with p_patterns or p_modules) that covers it.", r))
+    return out
+
+
+def _authz_hits(calls: list[OrdsCall], by_call: dict) -> list[tuple]:
+    out = []
+    for call in calls:
+        src, pat = call.args.get("source"), call.args.get("pattern")
+        if src is None or src.dynamic or src.text is None or pat is None or pat.dynamic or not pat.text:
+            continue                                 # not readable: the route is already a dynamic note
+        names = {(a or b).lower() for a, b in _PATH_BIND.findall(pat.text)}
+        if not names:
+            continue
+        code = _code(src.text)
+        if re.search(r"(?<![\w$#:]):current_user(?![\w$#])", code, re.IGNORECASE) or _OWA.search(code) \
+                or _SYS_CTX.search(_code(src.text, keep_strings=True)):
+            continue
+        wheres = [m.start() for m in _WHERE.finditer(code)]
+        if not wheres:
+            continue
+        semis = [i for i, ch in enumerate(code) if ch == ";"]
+        used = None
+        for m in _BIND.finditer(code):
+            if m.group(1).lower() not in names:
+                continue
+            k = bisect_right(wheres, m.start()) - 1
+            if k < 0:
+                continue
+            w = wheres[k]
+            j = bisect_left(semis, w)
+            if j < len(semis) and semis[j] < m.start():
+                continue                             # a statement ended between the WHERE and the bind
+            used = m.group(1)
+            break
+        if used is None:
+            continue
+        out.append(("ORDS-AUTHZ-001", REVIEW, call.line,
+                    f"ORDS handler source filters on the path parameter :{used} in a WHERE clause and has no "
+                    "predicate on the caller (:current_user, SYS_CONTEXT('APEX$SESSION','APP_USER') or "
+                    "OWA_UTIL) in the same source: any caller who can reach the route may read another "
+                    "user's row (BOLA). Limit of this check: an identity check inside a package the source "
+                    "calls is not seen, so this is a guess to review, not a finding to trust.",
+                    by_call.get(id(call))))
+    return out
+
+
+def _cfg_expose_hits(ofile: OrdsFile) -> list[tuple]:
+    out = []
+    for call in ofile.enables():
+        enabled = _tri(call.args.get("enabled"))
+        if enabled == "false":
+            continue                                 # this call switches REST off
+        unsure = enabled not in ("omitted", "true")
+        what = "ORDS.ENABLE_OBJECT" if call.proc == "enable_object" else "ORDS.ENABLE_SCHEMA"
+        auth = _tri(call.args.get("auto_rest_auth"))
+        if auth in ("false", "str_false"):
+            conf = CONFIRM if auth == "false" and not unsure else REVIEW
+            out.append(("ORDS-CFG-001", conf, call.line,
+                        f"{what} with p_auto_rest_auth => FALSE: AutoREST requests need no authentication. "
+                        "Leave it TRUE (or omit it) and protect the objects with a privilege.", None))
+        if call.proc == "enable_object":
+            ot = call.args.get("object_type")
+            kind = None if ot is None else ("?" if ot.dynamic or ot.text is None else ot.text.strip().upper())
+            if kind is None or kind in ("TABLE", "VIEW", "?", "NULL"):
+                shown = "the default TABLE" if kind is None else ("an object type that could not be read"
+                                                                  if kind in ("?", "NULL") else kind)
+                out.append(("ORDS-EXPOSE-001", REVIEW, call.line,
+                            f"ORDS.ENABLE_OBJECT exposes a table or view ({shown}): AutoREST serves every "
+                            "column and the full set of CRUD methods. Expose a defined handler or a view "
+                            "with only the needed columns, and protect it with a privilege.", None))
+    return out
+
+
+def _res_hits(calls: list[OrdsCall], by_call: dict) -> list[tuple]:
+    out = []
+    for call in calls:
+        st, ipp = call.args.get("source_type"), call.args.get("items_per_page")
+        if st is None or st.dynamic or st.text is None or ipp is None or ipp.dynamic or ipp.text is None:
+            continue
+        t = st.text.strip().lower()
+        if not (t in _COLLECTION_LITERALS if st.span is not None else t in _COLLECTION_CONSTS):
+            continue
+        if not _ZERO.fullmatch(ipp.text.strip()):
+            continue
+        # define_service's positional order is the least certain one: only a named argument is CONFIRM.
+        uncertain = call.proc == "define_service" and not (_named(call, "source_type") and _named(call, "items_per_page"))
+        conf = REVIEW if uncertain or ipp.span is not None else CONFIRM
+        out.append(("ORDS-RES-001", conf, call.line,
+                    "ORDS collection handler with p_items_per_page => 0: one request returns every row (no "
+                    "pagination). Set a limit (for example 25) so a caller cannot pull the whole table.",
+                    by_call.get(id(call))))
+    return out
+
+
+def check_rules_routed(ofile: OrdsFile, facts, routes) -> list[tuple]:
+    """(rule_id, confidence, line, message, route or None) for every ORDS rule hit of one file. `routes` are
+    the file's routes in `ords_analyzer.routes` order (one per define_handler / define_service call);
+    `facts` is the project's `OrdsFacts`. Handler rules carry their route, the ENABLE_* rules do not."""
+    calls = _calls_in_order(ofile)
+    by_call = {id(c): r for c, r in zip(calls, routes)} if len(calls) == len(routes) else {}
+    hits = _auth_hits(facts, routes) + _authz_hits(calls, by_call) + _cfg_expose_hits(ofile) \
+        + _res_hits(calls, by_call)
+    return sorted(hits, key=lambda h: (h[2], h[0]))
+
+
+def check_rules(ofile: OrdsFile, facts, routes) -> list[tuple[str, str, int, str]]:
+    """(rule_id, confidence, line, message) for every ORDS rule hit of one file (see check_rules_routed)."""
+    return [h[:4] for h in check_rules_routed(ofile, facts, routes)]

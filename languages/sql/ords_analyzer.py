@@ -47,6 +47,7 @@ class Privilege:
     unknown: bool = False          # the name, a pattern or the module list could not be read
     file: str = ""                 # where it is defined (absolute path as given), for notes
     line: int = 0
+    mapping: bool = False          # a CREATE_PRIVILEGE_MAPPING (one pattern added to a privilege by name)
 
 
 @dataclass
@@ -166,7 +167,7 @@ def _mappings(text: str, file: str) -> list[Privilege]:
         name = name_v.text if not name_v.dynamic and name_v.text and name_v.span else None
         pat = pat_v.text if not pat_v.dynamic and pat_v.text is not None and pat_v.span else None
         out.append(Privilege(name or DYNAMIC, [pat] if pat is not None else [], [],
-                             name is None or pat is None or open_p not in pairs, file, line))
+                             name is None or pat is None or open_p not in pairs, file, line, True))
     return out
 
 
@@ -344,6 +345,7 @@ class OrdsAnalyzer(BaseFrameworkAnalyzer):
     _facts: OrdsFacts | None = None
     _notes: list[str] | None = None
     _pairs: list[tuple[Path, OrdsCall, Route]] | None = None
+    _file_routes: list[tuple[Path, list[Route]]] | None = None
 
     def _ords_files(self) -> list[Path]:
         return classify_project(self.target_path).files_for("ords")
@@ -358,6 +360,7 @@ class OrdsAnalyzer(BaseFrameworkAnalyzer):
         notes: list[str] = []
         found: list[Route] = []
         pairs: list[tuple[Path, OrdsCall, Route]] = []
+        file_routes: list[tuple[Path, list[Route]]] = []
         root = self.target_path
         for name in facts.unreadable:
             notes.append(f"{Path(name).relative_to(root)}: the ORDS file could not be read; its routes and "
@@ -378,7 +381,9 @@ class OrdsAnalyzer(BaseFrameworkAnalyzer):
                     notes.append(f"ORDS handler with a dynamic pattern, base path or source: {r.file}:{r.line}")
             found.extend(got)
             pairs.extend(zip([path] * len(got), handler_calls(path), got))
+            file_routes.append((path, got))
         self._pairs = pairs
+        self._file_routes = file_routes
         for p in facts.privileges:
             if p.unknown:
                 notes.append("ORDS privilege with a dynamic name, pattern or module list (a route may be "
@@ -390,7 +395,8 @@ class OrdsAnalyzer(BaseFrameworkAnalyzer):
         return found
 
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
-        """The PL/SQL rules over each handler's literal source, reported under that handler's route."""
+        """The PL/SQL rules over each handler's literal source, reported under that handler's route, then the
+        ORDS rules (handler rules carry the route; ORDS-CFG-001 and ORDS-EXPOSE-001 are file-level)."""
         findings: list[Finding] = []
         notes: list[str] = []
         root = self.target_path
@@ -410,6 +416,13 @@ class OrdsAnalyzer(BaseFrameworkAnalyzer):
                 f.route = route
                 findings.append(f)
         self._embedded_notes = notes
+        facts = self.facts()
+        for path, got in self._file_routes or []:
+            rel = str(path.relative_to(root))
+            for rule_id, conf, line, message, route in _ords.check_rules_routed(parse_ords(path), facts, got):
+                findings.append(Finding(
+                    check_id=rule_id, severity=_ords.SEVERITY[rule_id], title=_ords.TITLES[rule_id],
+                    description=message, file=rel, line=line, route=route, confidence=conf))
         return findings
 
     _embedded_notes: list[str] | None = None

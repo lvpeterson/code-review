@@ -226,6 +226,14 @@ _add(["TSQL-XSS-001"], "A05", "A03", None)
 _add(["TSQL-DATA-001"], "A06", "A04", "API3")
 _add(["TSQL-DATA-002"], "A04", "A02", None)
 _add(["TSQL-CONSUME-001"], "A08", "A08", "API10", "always")
+# ORDS (checks/sqlcode/ords.py). Every API tag is api_surface: the handler rules carry their route;
+# ORDS-CFG-001 and ORDS-EXPOSE-001 sit on an ORDS.ENABLE_* call, which has no route, so they only
+# carry the web tags.
+_add(["ORDS-AUTH-001"], "A01", "A01", "API5")
+_add(["ORDS-AUTHZ-001"], "A01", "A01", "API1")
+_add(["ORDS-CFG-001"], "A02", "A05", "API8")
+_add(["ORDS-EXPOSE-001"], "A01", "A01", "API3")
+_add(["ORDS-RES-001"], "A06", "A04", "API4")
 _add(["SQL-COV-001"], "A06", "A04", None)  # coverage gap, not a risk category; excluded from family coverage
 
 # ---------------------------------------------------------------------------

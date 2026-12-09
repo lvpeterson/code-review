@@ -274,7 +274,7 @@ entry in SARIF. Infrastructure and crypto rules additionally keep their
   the finding sits on an **API surface**. A finding is on an API surface
   when its route says so (`Route.meta["api_surface"]`: Spring
   `@RestController`, ASP.NET Core `[ApiController]` or a minimal-API route,
-  dotnet_legacy Web API/WCF/ASMX), otherwise when the scan's framework only
+  dotnet_legacy Web API/WCF/ASMX, ORDS handlers), otherwise when the scan's framework only
   serves APIs (`fastapi`, `gin`, `hono`), otherwise not. Flask, Express,
   Rails, Sinatra, Django, net/http and Spring `@Controller` mix pages and
   JSON, so they are not guessed from the name.
@@ -312,7 +312,7 @@ javascript/hono, go/gin, dotnet). dotnet_legacy has its own table in
 | go | 6 | A01 A05 | A02 A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
 | ruby | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 | dotnet | 82 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
-| sql | 101 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API7 API9 API10 | API1 API2 API3 API4 API5 API8 |
+| sql | 106 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API7 API8 API9 API10 | none |
 | infra | 155 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API5 API8 | API1 API2 API3 API4 API6 API7 API9 API10 |
 | crypto | 47 | A01 A03 A04 A07 A08 A09 | A02 A05 A06 A10 | API10 | API1 API2 API3 API4 API5 API6 API7 API8 API9 |
 | sca | 1 | A03 | A01 A02 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |

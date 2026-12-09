@@ -12,8 +12,6 @@ def missing_for(rules, family, na):
 
 @pytest.mark.parametrize("family", sorted(inv.FULL_COVERAGE_FAMILIES))
 def test_family_covers_every_category_or_marks_it_not_applicable(family):
-    if family == "sql":
-        pytest.xfail("sql reaches full coverage in Plan 4 (ORDS)")  # removed in Plan 4
     assert missing_for(RULES, family, NOT_APPLICABLE) == []
 
 def test_no_code_is_both_covered_and_not_applicable():

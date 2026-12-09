@@ -63,7 +63,7 @@ CORE_NEVER_EMITTED = {"DNL-INT-004", "DNL-XXE-002", "DNL-SESS-006", "DNL-SESS-00
 # Families whose analyzers can mark a finding as sitting on an API surface
 # (see core.owasp_web.api_surface_for); the rest only get API tags from
 # "always" rules.
-API_CAPABLE = {"python", "java", "javascript", "go", "dotnet"}
+API_CAPABLE = {"python", "java", "javascript", "go", "dotnet", "sql"}
 
 FAMILIES = ["python", "java", "javascript", "go", "ruby", "dotnet", "sql", "infra", "crypto", "sca"]
 
