@@ -229,6 +229,8 @@ class FlowSpec:
     validator_re: re.Pattern     # a validator call, ending at its opening '('
     guard_after_re: re.Pattern   # text right after a variable that validates it (`IS JSON`)
     ident_re: re.Pattern         # one identifier token
+    lead_re: re.Pattern | None = None   # a statement opening that is not its head (`WITH`, `;WITH`): the head is a sink
+                                        # when sink_re matches anywhere in such a statement, uses in the CTE included
 
 
 class _UnitIndex:
@@ -264,8 +266,26 @@ class _UnitIndex:
             view = self.view
             ln = bisect.bisect_right(view.offsets, pos) - 1
             start, text = statement_text(view, ln, col=pos - view.offsets[ln])
-            hit = self._sink[pos] = self.spec.sink_re.search(text, 0, pos - start) is not None
+            hit = self.spec.sink_re.search(text, 0, pos - start) is not None
+            if not hit and self.spec.lead_re is not None:
+                hit = self._lead_sink(pos)
+            self._sink[pos] = hit
         return hit
+
+    def _lead_sink(self, pos: int) -> bool:
+        """The statement holding `pos` opens with the spec's lead (WITH) and has a sink anywhere (memo per statement)."""
+        view = self.view
+        spans = statement_spans(view)
+        i = bisect.bisect_right(_statement_starts(view), pos) - 1
+        if i < 0 or pos >= spans[i][1]:
+            return False
+        s, e = spans[i]
+        memo = view.cache.setdefault(("lead_memo", self.spec.key), {})
+        r = memo.get(s)
+        if r is None:
+            r = memo[s] = (self.spec.lead_re.match(view.joined_fm, s, e) is not None
+                           and self.spec.sink_re.search(view.joined_fm, s, e) is not None)
+        return r
 
 
 class _VarIndex:

@@ -39,6 +39,12 @@ SHAPES = {
         (lambda n: proc(D + CALL + "  INSERT INTO t VALUES (" + ", ".join(["TRY_CAST(@r AS INT)"] * n) + ");\n"), 500, 2000),
     ("TSQL-CONSUME-001", "one call, many uses in one sink"):
         (lambda n: proc(D + CALL + "  INSERT INTO t VALUES (\n" + ",\n".join(["@r"] * n) + ");\n"), 2000, 8000),
+    ("TSQL-CONSUME-001", "one call, many CTE uses before the sink"):
+        (lambda n: proc(D + CALL + "  WITH " + ",\n".join(f"c{i} AS (SELECT v FROM OPENJSON(@r) WITH (v INT))" for i in range(n))
+                        + "\n  INSERT INTO t SELECT v FROM c0;\n"), 2000, 8000),
+    ("TSQL-CONSUME-001", "many CTE statements, one sink each"):
+        (lambda n: proc(D + CALL + "  ;WITH c AS (SELECT v FROM OPENJSON(@r) WITH (v INT)) INSERT INTO t SELECT v FROM c;\n" * n),
+         1000, 4000),
     ("TSQL-CONSUME-001", "many calls, no sink"):
         (lambda n: proc(D + CALL * n + "  SELECT @r;\n" * n), 1000, 4000),
     ("TSQL-CONSUME-001", "validator words, brackets and dots"):

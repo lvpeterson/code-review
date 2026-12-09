@@ -2223,8 +2223,9 @@ _CONSUME_VALIDATOR_RE = re.compile(r"(?i)(?<![\w@$#])(?:ISJSON|TRY_CAST|TRY_CONV
                                    r"|(?:(?:\[[^\]\n]{1,128}\]|[\w$#]{1,128})\s*\.\s*)?\[?(?:VALIDATE_\w*|IS_VALID\w*)\]?)\s*\(")
 _CONSUME_IDENT_RE = re.compile(r"[@\w$#]+")
 _NO_GUARD_AFTER_RE = re.compile(r"(?!)")          # T-SQL has no `IS JSON` predicate that validates a variable
+_CONSUME_LEAD_RE = re.compile(r"(?i)[\s;]*WITH(?![\w@$#])")     # `WITH c AS (...) INSERT ...`, `;WITH`: the head comes later
 _CONSUME_SPEC = FlowSpec("tsql-consume", _CONSUME_SINK_RE, _CONSUME_VALIDATOR_RE, _NO_GUARD_AFTER_RE,
-                         _CONSUME_IDENT_RE)
+                         _CONSUME_IDENT_RE, _CONSUME_LEAD_RE)
 _RESPONSE_NAME = re.compile(r"@response\s*=\s*", re.I)
 _REST_NAME = "sp_invoke_external_rest_endpoint"
 _RESPONSE_POSITION = 6        # sp_invoke_external_rest_endpoint @url, @payload, @headers, @method, @timeout, @credential, @response
