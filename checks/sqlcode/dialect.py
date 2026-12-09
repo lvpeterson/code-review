@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import bisect
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -450,8 +450,11 @@ PLSQL = DialectProfile(
 
 
 # -- Per-file dialect classification -------------------------------------------
-# Dialects with an analyzer. Plan 3 adds "tsql", Plan 4 "ords".
-ANALYZED_DIALECTS: frozenset[str] = frozenset({"plsql"})
+# Dialects with an analyzer. Plan 4 adds "ords".
+ANALYZED_DIALECTS: frozenset[str] = frozenset({"plsql", "tsql"})
+
+# Display names, for the coverage finding.
+DIALECT_NAMES: dict[str, str] = {"plsql": "Oracle PL/SQL", "tsql": "T-SQL"}
 
 # Extensions that are Oracle-specific on their own (package spec/body,
 # standalone function/procedure/trigger/type files), no content check needed.
@@ -472,19 +475,76 @@ _ORACLE_EXTRA_MARKERS = re.compile(
     r"|DBMS_FGA\s*\.|DBMS_RLS\s*\.)"
 )
 
+# T-SQL markers. They are matched on text with comments AND string contents blanked
+# (see _blank_strings), so a word in a string ("EXEC sp_executesql" inside an Oracle
+# message) never marks a file; a marker that needs a string value (an sp_configure
+# option) matches on the procedure name instead. Every pattern is one fixed word, or
+# fixed words joined by \s+, so none can backtrack: a start position either fails at its
+# first word or reads a run that ends at the next word. Oracle matching is unchanged
+# (it keeps seeing string contents).
+_TSQL_TYPES = (
+    r"N?VARCHAR|N?CHAR|N?TEXT|INT|INTEGER|BIGINT|SMALLINT|TINYINT|BIT|SYSNAME"
+    r"|DATETIME2|DATETIMEOFFSET|DATETIME|SMALLDATETIME|DATE|TIME|DECIMAL|NUMERIC"
+    r"|MONEY|SMALLMONEY|FLOAT|REAL|VARBINARY|BINARY|UNIQUEIDENTIFIER|TABLE|XML"
+    r"|SQL_VARIANT|CURSOR|ROWVERSION|TIMESTAMP"
+)
+# The system functions of SQL Server. @@name is limited to this list because SQL*Plus
+# runs a script with a line that starts with @@file.
+_TSQL_GLOBALS = (
+    r"ROWCOUNT|ERROR|TRANCOUNT|IDENTITY|VERSION|SERVERNAME|SERVICENAME|SPID|FETCH_STATUS"
+    r"|NESTLEVEL|CURSOR_ROWS|LANGUAGE|PROCID|LOCK_TIMEOUT|MAX_CONNECTIONS|DBTS|OPTIONS"
+    r"|TEXTSIZE|DATEFIRST|TIMETICKS|TOTAL_ERRORS|TOTAL_READ|TOTAL_WRITE|CONNECTIONS"
+    r"|CPU_BUSY|IDLE|IO_BUSY|PACK_RECEIVED|PACK_SENT|PACKET_ERRORS|MICROSOFTVERSION|REMSERVER"
+)
+_TSQL_PROCS = (
+    r"executesql|configure|OA\w+|addrolemember|addsrvrolemember|dropsrvrolemember|droprolemember"
+    r"|addlogin|droplogin|password|change_users_login|send_dbmail|invoke_external_rest_endpoint"
+    r"|execute_external_script|addlinkedserver|addlinkedsrvlogin|droplinkedsrvlogin|addextendedproc"
+    r"|dropextendedproc|msforeachtable|msforeachdb|prepare|prepexec|unprepare|serveroption"
+    r"|add_job\w*|update_job\w*|start_job|add_jobstep|update_jobstep|trace_\w+|setapprole"
+    r"|grantdbaccess|revokedbaccess|dbfixedrolepermission|helpsrvrolemember|helprolemember"
+)
 _TSQL_MARKERS = re.compile(
-    r"(?im)(?:\bsp_executesql\b|\bDECLARE\s+@|\bSET\s+@|^[ \t]*GO[ \t]*\r?$"
-    r"|\bBEGIN\s+TRY\b|\bBEGIN\s+CATCH\b|\[dbo\]\.|\bsp_configure\b"
-    r"|\bWITH\s+ENCRYPTION\b|\bCREATE\s+OR\s+ALTER\b|\bxp_\w+"
-    r"|NVARCHAR\s*\(\s*MAX\s*\)|(?:CREATE|ALTER)\s+LOGIN\b|\bSERVER\s+AUDIT\b"
-    r"|\bSET\s+TRUSTWORTHY\b|\bsp_add(?:srv)?rolemember\b|\bADD\s+MEMBER\b(?!\s+(?:FUNCTION|PROCEDURE|CONSTRUCTOR|MAP|ORDER)\b)"
-    r"|\bEXECUTE\s+AS\b)"
+    # Words are factored by their first word under one \b, so a position inside a word or a run
+    # of blanks fails at once; only the start of a word tries the branches.
+    r"(?im)(?:\b(?:"
+    r"sp_(?:" + _TSQL_PROCS + r")\b|xp_\w+"
+    r"|DECLARE\s+@"
+    r"|SET\s+(?:@|TRUSTWORTHY\b|NOCOUNT\b|XACT_ABORT\b)"
+    r"|BEGIN\s+(?:TRY|CATCH)\b"
+    r"|WITH\s+(?:ENCRYPTION\b|\(\s*NOLOCK\b)"
+    r"|CREATE\s+(?:OR\s+ALTER\b|LOGIN\b|ASSEMBLY\b|SYMMETRIC\s+KEY\b|ASYMMETRIC\s+KEY\b|CERTIFICATE\b"
+    r"|MASTER\s+KEY\b|CREDENTIAL\b|ENDPOINT\b|SERVER\s+ROLE\b|USER\s+\S+\s+WITHOUT\s+LOGIN\b)"
+    r"|ALTER\s+(?:LOGIN\b|ASSEMBLY\b|AUTHORIZATION\b|DATABASE\s+\S+\s+SET\b|SERVER\s+(?:ROLE|CONFIGURATION)\b)"
+    r"|EXECUTE\s+AS\b|SERVER\s+AUDIT\b"
+    r"|ADD\s+MEMBER\b(?!\s+(?:FUNCTION|PROCEDURE|CONSTRUCTOR|MAP|ORDER)\b)"
+    r"|NVARCHAR\s*\(\s*MAX\s*\)"
+    r"|BULK\s+INSERT\b|DISABLE\s+TRIGGER\b|NOCHECK\s+CONSTRAINT\b|OPEN\s+SYMMETRIC\s+KEY\b"
+    r"|DATABASE\s+SCOPED\s+CREDENTIAL\b"
+    r"|HASHBYTES\b|DB_CHAINING\b|OPENROWSET\b|OPENQUERY\b|OPENDATASOURCE\b|SETUSER\b|RAISERROR\b"
+    r"|CONTEXT_INFO\b|CHECK_(?:POLICY|EXPIRATION)\b|PWD(?:ENCRYPT|COMPARE)\b"
+    r"|(?:ENCRYPT|DECRYPT)BY(?:KEY|PASSPHRASE|CERT|ASYMKEY)\b"
+    r"|(?:SUSER_S?NAME|ORIGINAL_LOGIN|APP_NAME|HOST_NAME|SESSION_CONTEXT"
+    r"|ERROR_(?:MESSAGE|NUMBER|PROCEDURE|LINE|SEVERITY|STATE)|TRY_(?:CONVERT|CAST))\s*\("
+    r")"
+    r"|\[dbo\]\."
+    r"|^[ \t]*GO(?:[ \t]+\d+)?[ \t]*(?:;[ \t]*)?\r?$"
+    # @@name, limited to the system functions, and a variable followed by a type; a SQL*Plus
+    # line "@script" and a link name "t@lnk" are not one
+    r"|(?<![\w@])@@(?:" + _TSQL_GLOBALS + r")\b"
+    r"|(?<!\w)@\w+[ \t]+(?:AS[ \t]+)?(?:" + _TSQL_TYPES + r")\b)"
 )
 
 # One linear pass, string-aware (a -- or /* inside a '...' literal is kept),
 # so classifying a multi-megabyte dump stays fast.
 _COMMENT_OR_STRING_RE = re.compile(
     r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|/\*.*?(?:\*/|\Z)""", re.DOTALL)
+# Foreign-dialect view of a text: the same pass, plus backtick names. Linear for the same
+# reason: every alternative starts with its own character, and one that never closes
+# can only be the last of its kind (a later quote of the same kind would close it).
+_FOREIGN_STRIP_RE = re.compile(
+    r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|--[^\n]*|/\*.*?(?:\*/|\Z)""", re.DOTALL)
+_STRING_RE = re.compile(r"""'(?:[^']|'')*'""")
 
 
 def _strip_comments(text: str) -> str:
@@ -495,17 +555,89 @@ def _strip_comments(text: str) -> str:
         lambda m: m.group() if m.group()[0] in "'\"" else " ", text)
 
 
+def _blank_strings(text: str) -> str:
+    """Blank the contents of '...' literals (the quotes stay) in text whose comments
+    are already blanked. Used for the T-SQL markers only."""
+    return _STRING_RE.sub(lambda m: "'" + " " * (len(m.group()) - 2) + "'", text)
+
+
 def _markers_in(text: str, suffix: str) -> set[str]:
     """Markers are matched on comment-masked text so a word in a comment
-    ("-- ported from Oracle EXECUTE IMMEDIATE") never classifies a file."""
+    ("-- ported from Oracle EXECUTE IMMEDIATE") never classifies a file. The Oracle
+    markers see string contents (as they always did); the T-SQL markers do not."""
     text = _strip_comments(text)
     found: set[str] = set()
     if (suffix in _ORACLE_ONLY_EXTENSIONS or _PLSQL_MARKERS.search(text)
             or _ORACLE_EXTRA_MARKERS.search(text)):
         found.add("plsql")
-    if _TSQL_MARKERS.search(text):
+    if _TSQL_MARKERS.search(_blank_strings(text)):
         found.add("tsql")
     return found
+
+
+# -- Foreign dialects (MySQL, PL/pgSQL) ----------------------------------------------------------
+# A script written for another database may still hold a marker of ours (a MySQL dump
+# says SET @x) or inherit a dialect from the repo. It is reported as not analysed
+# whatever else it is. Matched on text with comments and string contents blanked.
+_MYSQL_MARKERS = re.compile(
+    r"(?im)(?:^[ \t]*DELIMITER[ \t]+\S|\bDEFINER\s*=|\bENGINE\s*=|\bAUTO_INCREMENT\b"
+    r"|\bON\s+DUPLICATE\s+KEY\b|`|'[ ]*'[ \t]*@[ \t]*'[ ]*')"
+)
+# LANGUAGE plpgsql, or $$ / $tag$ quoting. $$ must not be followed by a word character
+# (Oracle's $$PLSQL_UNIT) and neither may follow a word character or another $ (v$x$y).
+_PGSQL_MARKERS = re.compile(
+    r"(?i)(?:\bLANGUAGE\s+'?plpgsql\b|(?<![\w$])\$\$(?![\w$])|(?<![\w$])\$[A-Za-z_]\w*\$)"
+)
+
+
+def _foreign_blank(m: re.Match) -> str:
+    t = m.group()
+    c = t[0]
+    if c == "'":
+        if t[1:-1].strip().lower() == "plpgsql":
+            return t                      # LANGUAGE 'plpgsql': the one string that matters
+        return "'" + " " * (len(t) - 2) + "'"
+    if c == '"':
+        return '"' + " " * (len(t) - 2) + '"'
+    if c == "`":
+        return "`" + " " * (len(t) - 2) + "`"
+    return " "
+
+
+# Every foreign marker holds one of these words (or `, $ or '@' between two quotes) in the raw text,
+# whatever is blanked. A large dump with none of them skips the blanking pass, which costs a
+# callback per string.
+_FOREIGN_WORDS = ("delimiter", "definer", "engine", "auto_increment", "duplicate", "plpgsql", "`", "$")
+_ACCOUNT_RAW_RE = re.compile(r"'[ \t]*@[ \t]*'")
+
+
+def _may_be_foreign(text: str) -> bool:
+    low = text.lower()
+    return any(w in low for w in _FOREIGN_WORDS) or ("@" in low and _ACCOUNT_RAW_RE.search(low) is not None)
+
+
+def foreign_dialect(text: str) -> str | None:
+    """"MySQL", "PL/pgSQL" or None: whether `text` is written for another database.
+    Looks at the text with comments and string contents blanked, so a word of that
+    dialect in a message or a comment is only a word. MySQL wins when both show."""
+    if not _may_be_foreign(text):
+        return None
+    blanked = _FOREIGN_STRIP_RE.sub(_foreign_blank, text.lstrip("\ufeff"))
+    if _MYSQL_MARKERS.search(blanked):
+        return "MySQL"
+    if _PGSQL_MARKERS.search(blanked):
+        return "PL/pgSQL"
+    return None
+
+
+def inspect_text(text: str, suffix: str) -> tuple[set[str], str | None]:
+    """(markers, foreign dialect) of the text of one file."""
+    return _markers_in(text, suffix), foreign_dialect(text)
+
+
+def inspect_file(path: Path) -> tuple[set[str], str | None]:
+    """(markers, foreign dialect) of a file, read once. Raises OSError when it cannot be read."""
+    return inspect_text(read_sql_text(path), path.suffix.lower())
 
 
 def classify_file(path: Path) -> set[str]:
@@ -534,6 +666,10 @@ class Classification:
     inferred: frozenset[Path]
     mixed: frozenset[Path]
     unknown: frozenset[Path]
+    # Scan outcomes by dialect name, filled by languages/sql/adapter.scan_dialect so that the
+    # two analyzers of a mixed repo share one scan per dialect. It lives as long as the cached
+    # classification does, so clearing that cache clears it too.
+    scans: dict = field(default_factory=dict, compare=False, repr=False)
 
     def files_for(self, dialect: str) -> list[Path]:
         if dialect not in ANALYZED_DIALECTS:
@@ -548,18 +684,21 @@ class Classification:
 
 
 @lru_cache(maxsize=8)
-def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozenset]:
+def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozenset, dict]:
     """Classification keyed by paths relative to the resolved root."""
     marked: dict[Path, set[str]] = {}
     unmarked: list[Path] = []
     unreadable: list[Path] = []
+    foreign: set[Path] = set()
     for path in iter_sql_files(resolved_root):
         rel = path.relative_to(resolved_root)
         try:
-            m = classify_file(path)
+            m, other = inspect_file(path)
         except OSError:
             unreadable.append(rel)
             continue
+        if other:
+            foreign.add(rel)
         if m:
             marked[rel] = m
         else:
@@ -569,7 +708,7 @@ def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozense
     by_file: dict[Path, frozenset[str]] = {}
     inferred: set[Path] = set()
     mixed: set[Path] = set()
-    unknown: set[Path] = set()
+    unknown: set[Path] = set(foreign)   # a script from another database is always listed
     for rel, m in marked.items():
         by_file[rel] = frozenset(m)
         if len(m) > 1:
@@ -592,22 +731,25 @@ def _classify(resolved_root: Path) -> tuple[dict, frozenset, frozenset, frozense
                 unknown.add(rel)
         else:
             by_file[rel] = frozenset()
-            if sql_shaped(resolved_root / rel):
+            if rel in foreign or sql_shaped(resolved_root / rel):
                 unknown.add(rel)
-    return by_file, frozenset(inferred), frozenset(mixed), frozenset(unknown)
+    return by_file, frozenset(inferred), frozenset(mixed), frozenset(unknown), {}
 
 
 def classify_project(root: Path) -> Classification:
     """Per-file dialect classification of every SQL file under root, cached
     per resolved root. Unmarked files inherit the repo's single marked
-    dialect (both, flagged mixed, if the repo has both)."""
+    dialect (both, flagged mixed, if the repo has both). A script written for
+    another database (see foreign_dialect) is always in `unknown`, besides
+    being scanned by every dialect it has."""
     resolved = Path(root).resolve()
-    by_file, inferred, mixed, unknown = _classify(resolved)
+    by_file, inferred, mixed, unknown, scans = _classify(resolved)
     return Classification(
         by_file={root / rel: d for rel, d in by_file.items()},
         inferred=frozenset(root / p for p in inferred),
         mixed=frozenset(root / p for p in mixed),
         unknown=frozenset(root / p for p in unknown),
+        scans=scans,
     )
 
 

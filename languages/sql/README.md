@@ -1,14 +1,19 @@
-# SQL: plsql (Oracle)
+# SQL: plsql (Oracle) and tsql (SQL Server)
 
 No route extraction -- stored code has no routes of its own; it's reached
 through whatever calls it (an app's JDBC/ORM call, a scheduler job, a DB
-link, another package). Every finding is project-wide (`route=None`), so
+link, another procedure). Every finding is project-wide (`route=None`), so
 it all lands in the HTML report's **Findings** tab, in `--sarif`, and in
 `--fail-on`.
 
-The rules and engine live in `checks/sqlcode/`. `plsql_analyzer.py` is only
-the adapter from `SqlHit` to `core.models.Finding`. To scan only the
-PL/SQL in a mixed repo, use `--language sql`.
+Two dialects have an analyzer: Oracle PL/SQL (`plsql_analyzer.py`, rules
+`PLSQL-*`) and T-SQL (`tsql_analyzer.py`, rules `TSQL-*`). The rules and
+engine live in `checks/sqlcode/`. `adapter.py` is what the two share: it
+turns a `SqlHit` into a `core.models.Finding` (`hit_to_finding`), adds the
+scan notes (`add_scan_notes`), runs each dialect's scan once per target
+(`scan_dialect`) and builds the combined report for files that both dialects
+scan (`findings_for`). Neither analyzer has routes. To scan only the SQL in
+a repo that also holds other languages, use `--language sql`.
 
 ## Detection
 
@@ -16,17 +21,41 @@ PL/SQL in a mixed repo, use `--language sql`.
 .prc .trg .typ` file exists (case-insensitive), or a `.txt` file whose
 contents look like SQL. Code often arrives as `.txt` (pasted from a ticket,
 emailed, exported from a DB client), but a `.txt` is only scanned if a line
-*starts* with a real statement shape: `CREATE [OR REPLACE] PROCEDURE|
-FUNCTION|PACKAGE|TRIGGER|TYPE <name>` followed by `(`/`IS`/`AS`/`AUTHID`/
-`RETURN`/trigger timing, a line that's only `BEGIN` or `DECLARE`,
-`EXECUTE IMMEDIATE`, or `GRANT ... TO ...;`. So `requirements.txt`,
-licenses and prose READMEs are skipped
-(`checks/sqlcode/files.py:looks_like_sql()`). Snippets from `.txt` files are still
-highlighted as SQL in the HTML report.
+*starts* with a real statement shape (`checks/sqlcode/files.py:looks_like_sql()`):
+
+- Oracle: `CREATE [OR REPLACE] PROCEDURE|FUNCTION|PACKAGE|TRIGGER|TYPE
+  <name>` followed by `(`/`IS`/`AS`/`AUTHID`/`RETURN`/trigger timing, a line
+  that's only `BEGIN` or `DECLARE`, `EXECUTE IMMEDIATE`, or `GRANT ... TO
+  ...;`.
+- T-SQL: `EXEC[UTE] sp_configure`, `ALTER SYSTEM SET`, `CREATE|ALTER LOGIN
+  <name>` followed by `WITH`, `FROM`, `ENABLE` or `DISABLE`, `CREATE|ALTER
+  SERVER AUDIT`, `ALTER DATABASE <name> SET`, `CREATE [OR ALTER]
+  PROC[EDURE] <name>` followed by `(`, a `@parameter`, `AS`, `WITH` or the
+  end of the line, a line that's only `BEGIN TRY`, a line that's only
+  upper-case `GO`, and `AUDIT` or `NOAUDIT` followed by up to 300 characters
+  and a `;`. `GO`, `AUDIT` and the first word of the `CREATE|ALTER` forms are
+  case-sensitive in the one spelling that prose uses (`Go`, `Audit the logs
+  weekly.` and `Create login pages` do not match; `go` also does not, `audit`
+  does).
+
+So `requirements.txt`, licenses and prose READMEs are skipped. Every pattern
+is anchored at a line start and holds no unbounded span: a blank run ends at
+the next word, names hold no blanks, and the `AUDIT` span is at most 300
+characters, so a hostile file costs time linear in its size (growth tests in
+`tests/test_tsql_detect.py`). Snippets from `.txt` files are still highlighted
+as SQL in the HTML report. The report uses the `sql` lexer for both dialects:
+Pygments' `tsql` lexer would need the scan's framework passed to every
+snippet renderer and would have to override the lexer chosen from the file
+name (`.sql` already maps to `sql`), so the choice stays `sql`.
 
 The dialect is classified **per file** (`checks/sqlcode/dialect.py`,
 `classify_project`), not per repo. Markers are matched on text with `--` and
-`/* */` comments blanked, so a word in a comment never classifies a file:
+`/* */` comments blanked, so a word in a comment never classifies a file. The
+**T-SQL** markers are also matched with the contents of `'...'` strings
+blanked, so `'EXEC sp_executesql'` in an Oracle message never marks a file
+(a marker that needs a string value, such as an `sp_configure` option,
+matches on the procedure name instead). The Oracle markers still see string
+contents, as they always did.
 
 - **Oracle markers**: an Oracle-only extension (`.pls .pkb .pks .pck .fnc
   .prc .trg .typ`), or `EXECUTE IMMEDIATE`, `AUTHID`, `CREATE PACKAGE`,
@@ -35,37 +64,93 @@ The dialect is classified **per file** (`checks/sqlcode/dialect.py`,
   `DBMS_NETWORK_ACL_ADMIN`, `CREATE LIBRARY`, `CREATE JAVA`, a `CREATE ...
   WRAPPED` header, `CREATE|ALTER PROFILE`, `ACCOUNT UNLOCK`, `IDENTIFIED BY`,
   `DBMS_FGA.`, `DBMS_RLS.`.
-- **T-SQL markers**: `sp_executesql`, `DECLARE @`, `SET @`, a `GO` line,
-  `BEGIN TRY`/`BEGIN CATCH`, `[dbo].`, `sp_configure`, `WITH ENCRYPTION`,
-  `CREATE OR ALTER`, `xp_*`, `NVARCHAR(MAX)`, `CREATE|ALTER LOGIN`,
-  `SERVER AUDIT`, `SET TRUSTWORTHY`, `sp_addrolemember`/`sp_addsrvrolemember`,
-  `ADD MEMBER` (but not Oracle's `ADD MEMBER FUNCTION|PROCEDURE|CONSTRUCTOR|
-  MAP|ORDER`), `EXECUTE AS`.
-- A file with markers of both dialects is classified as both (mixed).
+- **T-SQL markers**: `sp_executesql`, `DECLARE @`, `SET @`, a variable
+  followed by a type (`@x [AS] NVARCHAR|INT|BIT|SYSNAME|DATETIME2|TABLE ...`;
+  a SQL*Plus `@script` line and a link name `t@lnk` are not one), the system
+  functions `@@ROWCOUNT`, `@@ERROR`, `@@TRANCOUNT` and so on (a closed list,
+  because SQL*Plus runs a script with `@@file`), a `GO` line with or without
+  a count, `BEGIN TRY`/`BEGIN CATCH`, `[dbo].`, `sp_configure`,
+  `WITH ENCRYPTION`, `CREATE OR ALTER`, `xp_*`, the SQL Server system
+  procedures (`sp_OA*`, `sp_send_dbmail`, `sp_addrolemember`,
+  `sp_invoke_external_rest_endpoint`, ...), `NVARCHAR(MAX)`, `CREATE|ALTER
+  LOGIN`, `SERVER AUDIT`, `SET TRUSTWORTHY`, `ADD MEMBER` (but not Oracle's
+  `ADD MEMBER FUNCTION|PROCEDURE|CONSTRUCTOR|MAP|ORDER`), `EXECUTE AS`, and
+  the statements and functions only SQL Server has: `CREATE|ALTER ASSEMBLY`,
+  `HASHBYTES`, `BULK INSERT`, `SET DB_CHAINING`, `OPENROWSET`, `OPENQUERY`,
+  `SETUSER`, `DISABLE TRIGGER`, `NOCHECK CONSTRAINT`, `RAISERROR`,
+  `ENCRYPTBYKEY`/`DECRYPTBY...`, `ERROR_MESSAGE()` and the like. The full
+  list is `_TSQL_MARKERS` in `dialect.py`. A statement that is valid in both
+  dialects (`GRANT SELECT ON t TO PUBLIC;`) marks nothing and takes the
+  dialect of the repo.
+- A file with markers of both dialects is classified as both (mixed) and is
+  scanned by both rule sets.
 - **Inheritance**: a file with no markers takes the dialect of the rest of
   the repo when the marked files agree on exactly one; when they disagree it
-  is treated as both (inferred and mixed). The Oracle analyzer notes every
-  inferred or mixed file it scans.
-- The Oracle rules run only on files classified as Oracle. A T-SQL file is
-  never run through them: the injection rules don't know `sp_executesql`,
+  is treated as both (inferred and mixed). Both analyzers note every
+  inferred or mixed file they scan.
+- **Each marked file is scanned by its own rules only**: the Oracle rules
+  never run on a T-SQL file (the injection rules don't know `sp_executesql`,
   `EXEC(@sql)` or PL/pgSQL's `EXECUTE`, and running them anyway would look
-  like a clean bill of health.
+  like a clean bill of health), and the T-SQL rules never run on an Oracle file.
+- **The combined report**: a file that both analyzers scan (an unmarked file
+  in a repo with both dialects, or a file with both kinds of marker) runs
+  both rule sets, but the report shows one hit per (file, line, family),
+  where the family is the second part of the id (`AUTHZ` in
+  `PLSQL-AUTHZ-003` and `TSQL-AUTHZ-002`). `engine.merge_by_family(mine,
+  other)` returns the hits of `mine` to report: the higher severity wins, a
+  tie goes to Oracle, and the winner lists the other hit's ids (and the ids
+  already folded into it) in `also_matched`, so its title reads `[also
+  matched: TSQL-AUTHZ-002]` and no id disappears. Each analyzer calls it with
+  its own hits first; the scan of the other dialect is the same one that
+  dialect's analyzer uses (made once per target and kept on the
+  classification), so both sides agree on who wins. A file only one dialect
+  scans is never touched.
+- **Foreign dialects**: a script written for another database is always
+  listed in `SQL-COV-001`, even when a T-SQL or Oracle marker matched it
+  (a MySQL dump says `SET @x = 1;`) or it inherited a dialect from the repo.
+  It is still scanned by every dialect it was given, and the hint says so.
+  `dialect.foreign_dialect(text)` looks at the text with comments and
+  string contents blanked and returns `"MySQL"` or `"PL/pgSQL"` or `None`:
+  - MySQL: a `DELIMITER` line, `DEFINER =`, `ENGINE =`, `AUTO_INCREMENT`,
+    `ON DUPLICATE KEY`, a backtick-quoted name, or an `'user'@'host'`
+    account.
+  - PL/pgSQL: `LANGUAGE plpgsql` (quoted or not), or `$$` / `$tag$` quoting
+    (Oracle's `$$PLSQL_UNIT` and names such as `v$session` are not).
+
+  A MySQL version comment (`/*!40101 ... */`) is a comment here, so a dump
+  made only of those is not seen as MySQL.
 
 Files no analyzer fully covers are reported as one `SQL-COV-001` finding
-(medium, `REVIEW`) listing up to 50 of them, with a hint where the content
-suggests MySQL (`DELIMITER`, `DEFINER=`, `ENGINE=`), T-SQL or PL/pgSQL:
+(medium, `REVIEW`) listing up to 50 of them, under "(supported: Oracle
+PL/SQL, T-SQL)":
 
 - unmarked files in a repo with no known dialect;
-- T-SQL files (recognised, but no analyzer yet);
-- mixed-marker files, and inferred files in a repo with both dialects: these
-  are still scanned by the Oracle rules and listed as "partially analyzed:
-  T-SQL not analyzed yet".
+- files written for another database, with the hint `MySQL` or `PL/pgSQL`;
+  when a dialect also scans the file the hint names it, for example
+  `MySQL; also scanned with the T-SQL rules` or `PL/pgSQL; also scanned with
+  the Oracle PL/SQL and T-SQL rules`;
+- files that could not be read (`unreadable`).
 
-A `.txt` counts only if it looks like SQL; any other SQL file counts if
+A T-SQL file that mentions `ENGINE =` only in a string or a comment is not
+listed. A `.txt` counts only if it looks like SQL; any other SQL file counts if
 anything but whitespace is left after comments are removed (so a
 `CREATE TABLE`, `TRUNCATE` or `WITH ... SELECT` script is reported, and empty
 or comment-only files are not). The `unsupported` framework carries the
-finding; an Oracle-only repo never gets it.
+finding; a repo of Oracle and T-SQL files only never gets it.
+
+Both analyzers report, as scan notes, every file they could not read (it is
+skipped, and the note says so), every file with a line over 20,000
+characters (that line is not pattern-matched), every file with an
+unterminated string or comment, and every file whose unit structure could not
+be parsed; nothing is skipped silently.
+
+The regexes in `dialect.py` and `files.py` are linear: every string, comment
+and backtick pattern starts with its own character and, when it never closes,
+can only be the last of its kind; the T-SQL marker pattern factors the first
+word under one `\b`, so a position inside a word or a blank run fails at once;
+the others are fixed words joined by `\s+`. `tests/test_tsql_detect.py` times
+`classify_file`, `foreign_dialect` and `looks_like_sql` on 4,000 and 16,000
+lines of blanks, `@`, backticks, `$`, `'` and `AUDIT`.
 
 ## How matching works
 
@@ -75,6 +160,34 @@ finding; an Oracle-only repo never gets it.
   (`PLSQL-CRED-001`, `PLSQL-CRED-003`, `PLSQL-CRYPTO-004`, `PLSQL-AUTHZ-005`) and the `||`-chain rules. So
   `'EXECUTE IMMEDIATE ...'` inside a log message can't fire `PLSQL-INJ-*`, but
   rules can still tell a literal was there.
+- **T-SQL masking** (`mask_tsql`, `tsql_dialect.py`): `--` comments and
+  nesting `/* */` comments are blanked, and so are the contents of `'...'`
+  strings (strings span lines, `''` is the escape). `[..]` and `".."` names
+  stay visible, with `' ; ( ) , + - /` inside them replaced by `_` so a name
+  can neither open a string or comment nor split a statement. Lengths never
+  change, so one offset is valid in every view. The classification markers
+  above use a lighter regex pass with the same two blanking rules (they do
+  not need names or nesting); `mask_tsql` is what the rules use.
+- **T-SQL statement splitting** (`tsql_statement_spans`): T-SQL needs no `;`,
+  so a statement also starts at a statement keyword (`SELECT`, `INSERT`,
+  `EXEC`, `SET`, `DECLARE`, ...) and ends at the next one, at a `;`, or at a
+  `GO` line. A `(` that no `)` closes before the next `;` or `GO` does not
+  hold the next statement in, and an unclosed `CASE` ends at a keyword that
+  cannot be part of an expression. Rules that can wrap over lines set
+  `match_statement=True`.
+- **T-SQL units** (`tsql_block_bounds`): a unit is a module (`CREATE` or
+  `ALTER` of a procedure, function, trigger or view) and runs to the next
+  `GO`, the next module header, or the end of the file -- SQL Server treats
+  all of that as the module, not only the text up to its last `END`. Code
+  outside a module is one unit per part of a batch that no module covers.
+  `CATCH` bodies are found once per file (`catch_spans`).
+- **T-SQL index** (`tsql_index.index(view)`): assignments, `+` chains, `EXEC`
+  calls and the SQL text they run, in one table per file kept on
+  `view.cache`; every lookup is a binary search, so no check scans a unit
+  or the file per hit. The rules' own patterns match one short word
+  (`EXEC(`, `GRANT`, `CATCH`); the post-checks answer the rest from the index.
+  The per-topic helpers are `tsql_access.py`, `tsql_errors.py`,
+  `tsql_settings.py`, `tsql_supply.py` and `tsql_network.py`.
 - **First surviving match**: for each rule the engine tries every match on a
   line (or, for `match_statement` rules, in a statement) in order, each search
   restarting one character after the previous match start, and reports the
@@ -197,8 +310,7 @@ finding; an Oracle-only repo never gets it.
 
 Run by `checks/sqlcode/tsql_rules.py` over the table in `checks/sqlcode/tsql_index.py`
 (built once per file; assignments, `+` chains, `EXEC` calls and the SQL text they run).
-These rules are not reported yet: T-SQL is not an analysed dialect until the analyzer
-is wired in. A chain counts as tainted when it joins a non-literal operand; only a
+They run on every file classified as T-SQL (see Detection). A chain counts as tainted when it joins a non-literal operand; only a
 literal, the variable itself and exactly one balanced `QUOTENAME(...)` call are safe
 (`QUOTENAME(@a) + @b`, `QUOTENAME(@a) COLLATE x` and `dbo.QUOTENAME(...)` are not). A chain
 the index cannot fully resolve, or whose type is unknown (`@a + @b` with neither
@@ -370,7 +482,19 @@ resolved; confirm what reaches this string."; a numeric chain is dropped. A chai
 - **T-SQL: text added elsewhere**: run text is not rebuilt across assignments. `SET @s = N'DROP '; SET @s += N'TABLE '` is kept as REVIEW at the first literal (the rest is unknown), not read as DROP TABLE; a word split over two assignments, a procedure name split over assignments, and text added by a `FETCH`, an `OUTPUT` parameter or a table are not followed. The open end is a table of the variable's uses in the unit (extended, or one operand of a concatenation); a variable that is copied (`SET @t = @s`) and run is kept as REVIEW by the flow rule, not by the open end. `QUOTENAME(...)`, `CAST(...)`, any function, subquery, `CASE` and arithmetic in parentheses are unknown operands (an operand in plain parentheses is not: see "Run text"); only `CHAR(n)` and `NCHAR(n)` with a literal number (CHAR up to 127) are read.
 - **T-SQL: error text copied and returned later**: `SELECT @m = ERROR_MESSAGE()` then `SELECT @m` (or `SET @out = @m`, or a copy in a temporary table) is not followed: EXC-003 only reads the statement that holds the call. `RAISERROR(ERROR_MESSAGE(), ...)` and `THROW 50000, ERROR_MESSAGE(), 1` hand the same text to the caller and are not flagged (as for `RAISE_APPLICATION_ERROR` above); text inside a string run with `EXEC(...)` is not read.
 - **T-SQL: what counts as logging and as output**: EXC-002 does not follow a logging call that is itself in dynamic SQL, a function call such as `SELECT dbo.fn_log(...)`, or an `UPDATE` or `MERGE` of a log table; `RETURN` makes later code dead only at the top level of the body (a branch that returns in both arms is not seen, nor a `GOTO` label); a `RAISERROR` severity that is an expression is taken as effective. LOG-003 does not look at a secret passed to a logging procedure (`EXEC usp_Log @password`), written by `UPDATE` or `MERGE`, selected to the client, or copied to a variable that is printed later. EXC-004 is by unit and by position, not by control flow: a `SET XACT_ABORT ON` inside an `IF` counts, and the setting of an earlier batch of a script does not, although the session keeps it.
-- **Other dialects**: T-SQL and PL/pgSQL have no analyzer yet (see Detection).
+- **Other dialects**: MySQL and PL/pgSQL have no analyzer; such a file is listed in
+  `SQL-COV-001` (see Detection), and scanned too if it has an Oracle or T-SQL marker,
+  which can only find what those dialects share. A MySQL dump made only of `/*!... */`
+  version comments is not seen as MySQL.
+- **Combined report**: in a file that both dialects scan, a hit is matched with the other
+  dialect's only by (file, line, family). Two hits of one family on one line that mean
+  different things are shown as one, with both ids in the title; read the line.
+- **Classification by markers**: a T-SQL script with none of the markers (a plain
+  `SELECT ... FROM ...` file, or `GRANT` statements) takes the dialect of the repo, so in a
+  repo with only Oracle files it is scanned with the Oracle rules; add a `GO` line or a
+  `DECLARE @x` to such a script, or put it in a T-SQL repo. A prose `.txt` line that starts
+  like a statement (`CREATE PROCEDURE docs`, `CREATE SERVER AUDIT trail`) makes the `.txt`
+  count as SQL; the file is then scanned or listed.
 
 ## Rule id migration
 

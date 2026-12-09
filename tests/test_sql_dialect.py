@@ -39,33 +39,37 @@ def test_unmarked_only_repo_is_reported_unsupported(tmp_path):
     assert f.check_id == "SQL-COV-001" and f.confidence == "REVIEW" and f.severity == "medium"
     assert "grants.sql" in f.description
 
-def test_tsql_files_are_reported_until_analyzed(tmp_path):
+def test_tsql_files_are_analyzed_and_not_reported_as_a_gap(tmp_path):
     w(tmp_path, "p.sql", TSQL)
-    assert detector.detect_frameworks(tmp_path) == ["unsupported"]
-    (f,) = [f for r in enumerate_target(tmp_path) for f in r.findings if f.check_id == "SQL-COV-001"]
-    assert "T-SQL" in f.description
+    assert detector.detect_frameworks(tmp_path) == ["tsql"]
+    assert not [f for r in enumerate_target(tmp_path) for f in r.findings if f.check_id == "SQL-COV-001"]
 
 def test_empty_or_comment_only_sql_is_not_reported(tmp_path):
     w(tmp_path, "empty.sql", ""); w(tmp_path, "notes.sql", "-- nothing here\n")
     assert dialect.classify_project(tmp_path).frameworks() == []
 
-def test_mixed_repo_runs_oracle_on_oracle_files_only(tmp_path):
+def test_mixed_repo_runs_each_dialect_on_its_own_files_only(tmp_path):
     w(tmp_path, "pkg.pkb", ORA); t = w(tmp_path, "p.sql", TSQL)
     c = dialect.classify_project(tmp_path)
-    assert t not in c.files_for("plsql")
-    assert c.frameworks() == ["plsql", "unsupported"]
+    assert t not in c.files_for("plsql") and t in c.files_for("tsql")
+    assert c.frameworks() == ["plsql", "tsql"]
 
 def test_wrapped_header_is_oracle_but_a_comment_word_is_not(tmp_path):
     assert dialect.classify_file(w(tmp_path, "a.sql", "CREATE OR REPLACE PACKAGE BODY p WRAPPED\na000000\n")) == {"plsql"}
     assert dialect.classify_file(w(tmp_path, "b.sql", "-- the file is wrapped later\nSELECT 1 FROM t;\n")) == set()
 
-def test_plsql_findings_only_come_from_oracle_files_in_a_mixed_repo(tmp_path):
+def test_each_dialect_scans_its_own_files_only_in_a_mixed_repo(tmp_path):
     w(tmp_path, "pkg.pkb", "CREATE OR REPLACE PROCEDURE p(x VARCHAR2) AUTHID DEFINER IS\nBEGIN\n  EXECUTE IMMEDIATE 'SELECT ' || x;\nEND;\n")
     w(tmp_path, "t.sql", TSQL)
     results = [r for r in enumerate_target(tmp_path) if r.language == "sql"]
-    assert sorted(r.framework for r in results) == ["plsql", "unsupported"]
-    ids = {f.check_id for r in results for f in r.findings}
-    assert "PLSQL-INJ-001" in ids and "SQL-COV-001" in ids
+    assert sorted(r.framework for r in results) == ["plsql", "tsql"]
+    by_file = {}
+    for r in results:
+        for f in r.findings:
+            by_file.setdefault(f.file, set()).add(f.check_id)
+    assert "PLSQL-INJ-001" in by_file["pkg.pkb"] and not any(i.startswith("TSQL-") for i in by_file["pkg.pkb"])
+    assert by_file["t.sql"] and all(i.startswith("TSQL-") for i in by_file["t.sql"])
+    assert "SQL-COV-001" not in {i for ids in by_file.values() for i in ids}
 
 
 def test_comments_do_not_mark_a_dialect(tmp_path):
@@ -98,22 +102,21 @@ def test_any_unmarked_statement_only_repo_is_reported(tmp_path, sql):
     assert "1 SQL file was" in f.title
 
 
-def test_mixed_marker_file_is_scanned_and_listed_as_partial(tmp_path):
+def test_mixed_marker_file_is_scanned_by_both_and_not_listed(tmp_path):
     m = w(tmp_path, "both.sql", ORA + "GO\nDECLARE @x INT;\n")
     c = dialect.classify_project(tmp_path)
-    assert m in c.files_for("plsql") and m in c.mixed and m in c.unknown
-    assert c.frameworks() == ["plsql", "unsupported"]
-    (f,) = [f for r in enumerate_target(tmp_path) for f in r.findings if f.check_id == "SQL-COV-001"]
-    assert "partially analyzed: T-SQL not analyzed yet" in f.description
+    assert m in c.files_for("plsql") and m in c.files_for("tsql") and m in c.mixed and m not in c.unknown
+    assert c.frameworks() == ["plsql", "tsql"]
+    assert not [f for r in enumerate_target(tmp_path) for f in r.findings if f.check_id == "SQL-COV-001"]
 
 
-def test_inferred_file_in_mixed_repo_is_listed_as_partial(tmp_path):
+def test_inferred_file_in_mixed_repo_is_scanned_by_both_and_not_listed(tmp_path):
     w(tmp_path, "pkg.pkb", ORA); w(tmp_path, "p.sql", TSQL)
     plain = w(tmp_path, "grants.sql", PLAIN)
     c = dialect.classify_project(tmp_path)
-    assert plain in c.files_for("plsql") and plain in c.inferred and plain in c.unknown
-    (f,) = [f for r in enumerate_target(tmp_path) for f in r.findings if f.check_id == "SQL-COV-001"]
-    assert "grants.sql (partially analyzed: T-SQL not analyzed yet)" in f.description
+    assert plain in c.files_for("plsql") and plain in c.files_for("tsql")
+    assert plain in c.inferred and plain in c.mixed and plain not in c.unknown
+    assert not [f for r in enumerate_target(tmp_path) for f in r.findings if f.check_id == "SQL-COV-001"]
 
 
 def test_coverage_hints_mysql_before_tsql_and_pgsql(tmp_path):
@@ -245,7 +248,7 @@ def test_utf16_tsql_file_is_not_inherited_as_plsql(tmp_path):
     (tmp_path / "t.sql").write_bytes(TSQL.encode("utf-16"))   # LE + BOM
     c = dialect.classify_project(tmp_path)
     assert tmp_path / "t.sql" not in c.files_for("plsql")
-    assert tmp_path / "t.sql" in c.unknown
+    assert tmp_path / "t.sql" in c.files_for("tsql") and tmp_path / "t.sql" not in c.unknown
     assert c.by_file[tmp_path / "t.sql"] == frozenset({"tsql"})
 
 

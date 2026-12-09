@@ -176,7 +176,7 @@ checks/                    heuristics that build Finding objects from Route data
   binding.py                      MASS-001/SORT-001 -- request-binding shape checks (Spring only)
   sqli.py                          SQLI-001 -- SQL/JPQL built via string concatenation (Spring only)
   aop.py                            PROXY-001 -- AOP proxy self-invocation bypass (Spring only)
-  sqlcode/                           SQL engine package: dialect profiles, per-file dialect classification, SQL-COV-001 coverage, Oracle PL/SQL rules (see languages/sql/README.md)
+  sqlcode/                           SQL engine package: dialect profiles, per-file dialect classification, SQL-COV-001 coverage, Oracle PL/SQL and T-SQL rules (see languages/sql/README.md)
   hcl.py                             dependency-free, line-accurate HCL block parser + jsonencode()/heredoc policy loader
   terraform.py                       TF-* -- AWS Terraform misconfigurations, supply chain, state, inline policies, GitLab OIDC trust
   tf_resolve.py                      substitutes var./local./module inputs (tfvars > caller > default) before TF rules run
@@ -217,9 +217,10 @@ Currently implemented (route extraction + baseline checks):
   2025/2021/API tags) -- see
   `languages/dotnet_legacy/README.md`.
 - **ruby**: rails, sinatra
-- **sql**: plsql (Oracle). No routes: every finding is project-wide and
-  goes in the Findings tab. T-SQL/PL/pgSQL files are detected but have no
-  analyzer yet.
+- **sql**: plsql (Oracle), tsql (SQL Server). No routes: every finding is
+  project-wide and goes in the Findings tab. Each file is classified by its
+  own markers; MySQL and PL/pgSQL scripts are detected but have no analyzer
+  and are listed as SQL-COV-001 -- see `languages/sql/README.md`.
 - **infra** (no routes, Infrastructure tab): terraform, gitlab_ci,
   iam_policy, shell, repo_files -- see `languages/infra/README.md`.
 - **crypto** (no routes, Infrastructure tab): java (JCA + Bouncy Castle

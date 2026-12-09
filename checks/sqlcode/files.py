@@ -36,6 +36,22 @@ _SQL_SNIFF_RE = re.compile(
     r"|(?:BEGIN|DECLARE)[ \t]*\r?$"
     r"|EXECUTE\s+IMMEDIATE\b"
     r"|GRANT\s+[^;\n]+\s+TO\s+[^;\n]+;"
+    # T-SQL (all on one line, with [ \t] between the words, so a chunk cut at a line
+    # break never splits one). Each branch starts with a fixed word at the line start; the
+    # name classes hold no blank, so a name cannot trade characters with the blanks around it,
+    # and only the AUDIT branch counts (at most 300 characters, after a first character that
+    # is not a blank). `GO` and `AUDIT` are case-sensitive in the forms prose does not use
+    # ("Go", "Audit the logs"), because those are ordinary words.
+    r"|EXEC(?:UTE)?[ \t]+sp_configure\b"
+    r"|(?-i:ALTER|alter)[ \t]+SYSTEM[ \t]+SET\b"
+    r"|(?-i:CREATE|create|ALTER|alter)[ \t]+LOGIN[ \t]+[\w\[\]\".$#\\@-]+[ \t]+(?:WITH|FROM|ENABLE|DISABLE)\b"
+    r"|(?-i:CREATE|create|ALTER|alter)[ \t]+SERVER[ \t]+AUDIT\b"
+    r"|(?-i:ALTER|alter)[ \t]+DATABASE[ \t]+[\w\[\]\".$#-]+[ \t]+SET\b"
+    r"|CREATE[ \t]+(?:OR[ \t]+ALTER[ \t]+)?PROC(?:EDURE)?[ \t]+[\w\[\]\".$#]+"
+    r"(?:[ \t]*\(|[ \t]+@\w|[ \t]+(?:AS|WITH)\b|[ \t]*\r?$)"
+    r"|BEGIN[ \t]+TRY[ \t]*\r?$"
+    r"|(?-i:GO)[ \t]*\r?$"
+    r"|(?-i:AUDIT|audit|NOAUDIT|noaudit)[ \t]+[^ \t;\n][^;\n]{0,299};"
     r")"
 )
 

@@ -3,10 +3,11 @@
 checks.sqlcode.files.iter_sql_files; which dialect each file is, by
 checks.sqlcode.dialect.classify_project.
 
-"Framework" here means SQL dialect -- the only thing that changes which
-rules apply. Dialects without an analyzer (and files no marker identifies in
-a repo with no known dialect) are reported as "unsupported", which runs the
-SQL-COV-001 coverage finding instead of silently scanning nothing.
+"Framework" here means SQL dialect ("plsql", "tsql") -- the only thing that
+changes which rules apply. Files written for another database (MySQL,
+PL/pgSQL) and files no marker identifies in a repo with no known dialect are
+reported as "unsupported", which runs the SQL-COV-001 coverage finding
+instead of silently scanning nothing.
 """
 from __future__ import annotations
 

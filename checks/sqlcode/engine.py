@@ -10,6 +10,7 @@ into a core.models.Finding. The rule sets live next to this file
 from __future__ import annotations
 
 import bisect
+import dataclasses
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -127,6 +128,8 @@ class ProjectFacts:
     bounds their size; a file that is not in it is loaded as usual."""
     values: dict[str, set[str]] = field(default_factory=dict)
     views: dict = field(default_factory=dict)
+    # Files the scan could not read (str(path)); scan_files copies them to ScanOutcome.unreadable_files.
+    unreadable: list = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -153,6 +156,8 @@ class ScanOutcome:
     unterminated_files: list[str] = field(default_factory=list)
     # Subset of degraded_files with at least one line over MAX_LINE_CHARS.
     long_line_files: list[str] = field(default_factory=list)
+    # Files the scan could not read: skipped, and reported by the analyzers as a scan note.
+    unreadable_files: list[str] = field(default_factory=list)
 
 
 def find_chain_start_col(rule: Rule, match: re.Match) -> int:
@@ -443,7 +448,8 @@ def scan_file(
     if kept is None:
         try:
             text = read_sql_text(path)
-        except Exception:                      # an unreadable file is skipped, as it always was
+        except Exception:                      # an unreadable file is skipped, as it always was ...
+            facts.unreadable.append(str(path))  # ... and said so: the analyzers add a scan note
             return findings, False, False, False
         kept = build_file_view(text, dialect)  # an error in masking is raised
     view, lines, long_idx = kept
@@ -574,4 +580,45 @@ def scan_files(
         if was_unterminated:
             unterminated.append(str(path))
     return ScanOutcome(hits=dedup(all_findings), degraded_files=degraded,
-                       unterminated_files=unterminated, long_line_files=long_lines)
+                       unterminated_files=unterminated, long_line_files=long_lines,
+                       unreadable_files=list(facts.unreadable))
+
+
+# -- Files that two dialects scan -----------------------------------------------------------
+def _family(hit: SqlHit) -> str:
+    """The family of a hit: the second part of its rule id (PLSQL-AUTHZ-003 -> AUTHZ)."""
+    parts = hit.rule.id.split("-")
+    return parts[1] if len(parts) > 2 else hit.rule.id
+
+
+def _rank(hit: SqlHit) -> tuple:
+    """Sort key of the hit that stays: higher severity first, a tie to Oracle (PLSQL- ids),
+    then the id, so that exactly one of two hits is the winner."""
+    return (SEV_ORDER[hit.rule.severity], 0 if hit.rule.id.startswith("PLSQL-") else 1, hit.rule.id)
+
+
+def merge_by_family(mine: list[SqlHit], other: list[SqlHit]) -> list[SqlHit]:
+    """The hits of `mine` to report when another dialect has scanned the same files. The report
+    shows one hit per (file, line, family); of two hits in one group, the higher severity wins
+    and a tie goes to Oracle. A winner lists the ids of the other side's hits (and the ids
+    already folded into them) in also_matched, so no id disappears; a loser is left out, and
+    the other analyzer reports its ids when it runs this with the sides swapped. A hit with no
+    partner is returned as it is. Neither list is changed: a winner with partners is a copy."""
+    groups: dict[tuple, list[SqlHit]] = defaultdict(list)
+    for h in other:
+        groups[(h.file, h.line_no, _family(h))].append(h)
+    out: list[SqlHit] = []
+    for h in mine:
+        partners = groups.get((h.file, h.line_no, _family(h)))
+        if not partners:
+            out.append(h)
+            continue
+        if _rank(h) > min(_rank(p) for p in partners):
+            continue                            # the other side's hit is the one reported
+        ids = list(h.also_matched)
+        for p in partners:
+            for rid in (p.rule.id, *p.also_matched):
+                if rid != h.rule.id and rid not in ids:
+                    ids.append(rid)
+        out.append(dataclasses.replace(h, also_matched=ids))
+    return out

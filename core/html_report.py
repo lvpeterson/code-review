@@ -37,6 +37,10 @@ _METHOD_ORDER = {"GET": 0, "POST": 1, "PUT": 2, "PATCH": 3, "DELETE": 4, "OPTION
 # as this report's palette, so its token colors blend in once we force the
 # background transparent below and let our own --surface show through.
 _PYGMENTS_STYLE = "night-owl"
+# SQL (Oracle PL/SQL and T-SQL alike) uses the "sql" lexer. Pygments' "tsql" lexer would need the
+# scan's framework passed to every snippet renderer (the lexer is chosen from the language and the
+# file name only) and would have to override the lexer that a .sql file name already gives, so
+# the T-SQL snippets keep "sql".
 _LEXER_NAME_BY_LANGUAGE = {"python": "python", "java": "java", "javascript": "javascript", "sql": "sql"}
 
 

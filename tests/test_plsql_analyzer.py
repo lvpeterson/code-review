@@ -358,3 +358,21 @@ def test_non_sql_txt_files_are_ignored(tmp_path):
     )
     assert not detector.detect_language(tmp_path)
     assert _ids(tmp_path) == []
+
+
+def test_a_file_the_scan_cannot_read_is_a_note_not_a_silent_skip(tmp_path, monkeypatch):
+    from checks.sqlcode import engine
+    src = "CREATE OR REPLACE PROCEDURE p AUTHID CURRENT_USER IS\nBEGIN\n  NULL;\nEXCEPTION WHEN OTHERS THEN RAISE;\nEND;\n"
+    _write(tmp_path, "bad.pkb", src)
+    _write(tmp_path, "ok.pkb", src)
+    real = engine.read_sql_text
+
+    def fake(path):
+        if path.name == "bad.pkb":
+            raise PermissionError("denied")
+        return real(path)
+
+    monkeypatch.setattr(engine, "read_sql_text", fake)
+    (res,) = [r for r in enumerate_target(tmp_path) if r.language == "sql"]
+    assert any(n.startswith("bad.pkb: the file could not be read and was not scanned") for n in res.notes)
+    assert not any(n.startswith("ok.pkb") for n in res.notes)
