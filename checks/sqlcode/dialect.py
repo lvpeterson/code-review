@@ -11,6 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from checks.sqlcode.engine import DialectProfile
+from checks.sqlcode.ords import masked_text as ords_masked_text
 from checks.sqlcode.files import iter_sql_files, looks_like_sql, read_sql_text
 
 # -- Comment / string masking --------------------------------------------------
@@ -576,6 +577,7 @@ def _markers_in(text: str, suffix: str) -> set[str]:
     """Markers are matched on comment-masked text so a word in a comment
     ("-- ported from Oracle EXECUTE IMMEDIATE") never classifies a file. The Oracle
     markers see string contents (as they always did); the T-SQL markers do not."""
+    raw = text
     text = _strip_comments(text)
     found: set[str] = set()
     if (suffix in _ORACLE_ONLY_EXTENSIONS or _PLSQL_MARKERS.search(text)
@@ -584,7 +586,9 @@ def _markers_in(text: str, suffix: str) -> set[str]:
     blanked = _blank_strings(text)
     if _TSQL_MARKERS.search(blanked):
         found.add("tsql")
-    if _ORDS_MARKERS.search(blanked):
+    # The ORDS lexer knows q'[..]' quotes, which the apostrophe blanking above does not: one with an
+    # odd number of apostrophes would flip the parity and hide every later call. Cheap word test first.
+    if "ords" in raw.lower() and _ORDS_MARKERS.search(ords_masked_text(raw.lstrip("\ufeff"))):
         found.update(("plsql", "ords"))     # an ORDS script is an Oracle script
     return found
 

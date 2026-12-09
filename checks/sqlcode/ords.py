@@ -211,6 +211,11 @@ def _lex(t: str) -> tuple[str, dict[int, _Lit]]:
     return "".join(out), lits
 
 
+def masked_text(text: str) -> str:
+    """`text` with comments, quoted identifiers and string / q-quote contents blanked (same length)."""
+    return _lex(text)[0]
+
+
 # `ORDS.name(` / `ORDS_SERVICES.name(`, case-insensitive; not preceded by a word character, so
 # `MY_ORDS.define_handler(` is not read. Whitespace runs between tokens are disjoint, so a start costs
 # only its own run.

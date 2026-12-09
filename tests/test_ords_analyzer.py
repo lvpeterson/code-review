@@ -448,3 +448,31 @@ def test_no_ords_calls_means_no_routes_and_no_notes(tmp_path):
     w(tmp_path, "e.sql", "BEGIN\n  ORDS.ENABLE_SCHEMA(p_enabled => TRUE);\n  ORDS.CREATE_ROLE('r');\nEND;\n/\n")
     a = OrdsAnalyzer(tmp_path)
     assert a.find_routes() == [] and a._notes == []
+
+
+# -- the marker reads q-quotes ---------------------------------------------------------------------------
+_CALLS = ("BEGIN\n  ORDS.DEFINE_MODULE(p_module_name => 'm', p_base_path => '/m/');\n"
+          "  ORDS.DEFINE_TEMPLATE(p_module_name => 'm', p_pattern => 'x');\n"
+          "  ORDS.DEFINE_HANDLER(p_module_name => 'm', p_pattern => 'x', p_method => 'GET',"
+          " p_source_type => 'x', p_source => 'select 1 from dual');\nEND;\n/\n")
+
+
+@pytest.mark.parametrize("lit", [
+    "q'[it's]'", "q'{a'b'c}'", "q'!x'!'", "Q'(it's)'", "nq'<a'b'c>'", "q'#it's#'",
+])
+def test_odd_apostrophe_q_literal_before_ords_calls_keeps_ords(tmp_path, lit):
+    early = "DECLARE v VARCHAR2(100) := " + lit + ";\nBEGIN NULL; END;\n/\n"
+    out, _ = one_route(tmp_path, early + _CALLS)
+    assert "ords" in dialect.classify_file(tmp_path / "mod.sql")
+    assert len(out) == 1 and out[0].path.endswith("/m/x")
+
+
+@pytest.mark.parametrize("text", [
+    "SELECT q'[ORDS.DEFINE_HANDLER(a)]' FROM dual;\n",
+    "SELECT q'{ORDS.ENABLE_SCHEMA(TRUE)}' FROM dual;\n",
+    "SELECT q'[it's]' FROM dual; -- ORDS.DEFINE_MODULE(x)\n",
+    "SELECT q'[it's]' FROM dual; /* ORDS.CREATE_ROLE('r') */\n",
+    "SELECT q'!a'b!' FROM dual;\nSELECT 'ORDS_SERVICES.define_module(' FROM dual;\n",
+])
+def test_ords_text_in_q_quote_or_comment_is_not_ords(tmp_path, text):
+    assert "ords" not in dialect.classify_file(w(tmp_path, "o.sql", text))
