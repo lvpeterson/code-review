@@ -49,27 +49,26 @@ POSITIONAL: dict[str, tuple[str, ...]] = {
     "enable_object": ("enabled", "schema", "object", "object_type", "object_alias", "auto_rest_auth"),
 }
 
-# DEFINE_PRIVILEGE overloads by the number of positional arguments (7, 6 or 5).
-_PRIVILEGE_OVERLOADS: dict[int, tuple[str, ...]] = {
-    7: POSITIONAL["define_privilege"],
-    6: ("privilege_name", "roles", "patterns", "label", "description", "comments"),
-    5: ("privilege_name", "roles", "label", "description", "comments"),
-}
+# DEFINE_PRIVILEGE overloads (ORDS 24.4): (name, roles, patterns, modules, label, description, comments),
+# (name, roles, patterns, label, description, comments), (name, roles, label, description, comments).
 AMBIGUOUS = "ambiguous"
 
 
 def positional_order(proc: str, n_positional: int, has_named: bool = False) -> tuple[str, ...]:
     """The parameter order for `n_positional` positional arguments. Only `define_privilege` depends on the
-    count. With 7, 6 or 5 positional arguments (and no named one) the overload is known; with 3 or 4, or with
-    a named argument after 3 or more, the next parameter could be `patterns`, `modules` or `label`, so
-    that position is `ambiguous` (the caller treats the call as not understood)."""
+    count. Trailing parameters have defaults, so the count alone settles the overload only for 7 positional
+    arguments (and no named one). With 6, the 4th could be `modules` (overload 1) or `label` (overload 2);
+    with 3 to 5, or with a named argument after 3 or more, the 3rd could be `patterns` or `label`. That
+    position is `ambiguous` (the caller treats the call as not understood, so it never covers a route)."""
     if proc != "define_privilege":
         return POSITIONAL[proc]
-    if n_positional >= 3 and (has_named or n_positional == 3):
-        return POSITIONAL[proc][:2] + (AMBIGUOUS,)
-    if n_positional == 4:
+    if n_positional >= 7 and not has_named:
+        return POSITIONAL[proc]
+    if n_positional == 6 and not has_named:
         return POSITIONAL[proc][:3] + (AMBIGUOUS,)
-    return _PRIVILEGE_OVERLOADS.get(min(n_positional, 7), POSITIONAL[proc])
+    if n_positional >= 3:
+        return POSITIONAL[proc][:2] + (AMBIGUOUS,)
+    return POSITIONAL[proc]
 
 
 # ORDS_SERVICES.* is the older package. Only names that are the same procedure as in ORDS.* are read

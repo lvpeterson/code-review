@@ -404,10 +404,6 @@ def test_define_service_positional_names(tmp_path):
 @pytest.mark.parametrize("call,expect", [
     ("ORDS.DEFINE_PRIVILEGE('p','r','/a/*','mod','L','D','C');",
      {"patterns": "/a/*", "modules": "mod", "label": "L", "description": "D", "comments": "C"}),
-    ("ORDS.DEFINE_PRIVILEGE('p','r','/a/*','L','D','C');",
-     {"patterns": "/a/*", "label": "L", "description": "D", "comments": "C"}),
-    ("ORDS.DEFINE_PRIVILEGE('p','r','L','D','C');",
-     {"label": "L", "description": "D", "comments": "C"}),
 ])
 def test_define_privilege_overload_chosen_by_argument_count(tmp_path, call, expect):
     a, _c = _args(tmp_path, call)
@@ -423,6 +419,8 @@ def test_define_privilege_overload_chosen_by_argument_count(tmp_path, call, expe
 @pytest.mark.parametrize("call", [
     "ORDS.DEFINE_PRIVILEGE('p','r','/a/*','x');",            # 4th: modules or label
     "ORDS.DEFINE_PRIVILEGE('p','r','x');",                   # 3rd: patterns or label
+    "ORDS.DEFINE_PRIVILEGE('p','r','/a/*','L','D','C');",    # 6: 4th is modules (overload 1) or label (2)
+    "ORDS.DEFINE_PRIVILEGE('p','r','L','D','C');",           # 5: 3rd is patterns or label
     "ORDS.DEFINE_PRIVILEGE('p','r','/a/*','m','L', p_description => 'D');",
 ])
 def test_define_privilege_ambiguous_positional_is_marked(tmp_path, call):

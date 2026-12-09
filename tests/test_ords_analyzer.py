@@ -286,9 +286,6 @@ def test_positional_privilege_and_two_privileges(tmp_path):
 
 @pytest.mark.parametrize("args,covers_route", [
     ("'a.priv', owa.vc_arr('r'), owa.vc_arr('/hr/*'), owa.vc_arr('hr'), 'L', 'D', 'C'", True),   # 7: modules
-    ("'a.priv', owa.vc_arr('r'), owa.vc_arr('/hr/*'), 'L', 'D', 'C'", True),                     # 6: patterns
-    ("'a.priv', owa.vc_arr('r'), owa.vc_arr('/nope/*'), 'L', 'D', 'C'", False),                  # 6: other route
-    ("'a.priv', owa.vc_arr('r'), 'L', 'D', 'C'", False),                                         # 5: no patterns
 ])
 def test_privilege_overload_by_argument_count(tmp_path, args, covers_route):
     priv = f"BEGIN\n  ORDS.DEFINE_PRIVILEGE({args});\nEND;\n/\n"
@@ -300,6 +297,10 @@ def test_privilege_overload_by_argument_count(tmp_path, args, covers_route):
 @pytest.mark.parametrize("args", [
     "'a.priv', owa.vc_arr('r'), owa.vc_arr('/hr/*'), owa.vc_arr('hr')",   # 4th: modules or label
     "'a.priv', owa.vc_arr('r'), owa.vc_arr('/hr/*')",                      # 3rd: patterns or label
+    # 6: 4th is modules (overload 1, trailing default) or label (overload 2) -- the re-review's false CONFIRM
+    "'a.priv', owa.vc_arr('r'), owa.vc_arr('/nope/*'), owa.vc_arr('hr'), 'D', 'C'",
+    "'a.priv', owa.vc_arr('r'), owa.vc_arr('/hr/*'), 'L', 'D', 'C'",
+    "'a.priv', owa.vc_arr('r'), owa.vc_arr('hr'), 'D', 'C'",              # 5: 3rd is patterns or label
 ])
 def test_ambiguous_positional_privilege_is_unknown_and_never_covers(tmp_path, args):
     priv = f"BEGIN\n  ORDS.DEFINE_PRIVILEGE({args});\nEND;\n/\n"
