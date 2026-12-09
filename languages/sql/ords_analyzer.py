@@ -69,11 +69,15 @@ _ARRAY_CTOR = re.compile(
 _NULLISH = re.compile(r"NULL", re.IGNORECASE)
 
 
-def _pieces(masked: str, lits: dict, text: str, open_p: int, body_end: int, order: tuple[str, ...]):
+def _pieces(masked: str, lits: dict, text: str, open_p: int, body_end: int, order: "tuple[str, ...] | str"):
     """{parameter: (a, b)} for the arguments of one call, by name or position (same rules as the parser)."""
     out: dict[str, tuple[int, int]] = {}
     index = 0
-    for a, b in _ords._split_args(masked, open_p + 1, body_end, text):
+    spans = _ords._split_args(masked, open_p + 1, body_end, text)
+    if isinstance(order, str):                  # a procedure name: its order depends on the argument count
+        named = sum(1 for a, b in spans if _ords._NAMED.match(masked, a, b))
+        order = _ords.positional_order(order, len(spans) - named, named > 0)
+    for a, b in spans:
         nm = _ords._NAMED.match(masked, a, b)
         if nm:
             key = nm.group(1).lower()
@@ -134,7 +138,9 @@ def _privilege_from_call(call: OrdsCall, file: str) -> Privilege:
         pairs = _ords._paren_map(masked)
         open_p = m.end() - 1
         end = pairs.get(open_p, len(masked))
-        pieces = _pieces(masked, lits, call.text, open_p, end, _ords.POSITIONAL["define_privilege"])
+        pieces = _pieces(masked, lits, call.text, open_p, end, "define_privilege")
+        if _ords.AMBIGUOUS in pieces or _ords.AMBIGUOUS in call.args:
+            unknown = True                       # 3 or 4 positional arguments: modules or label, not known
         for key, sink in (("patterns", patterns), ("modules", modules)):
             if key in pieces:
                 vals, unk = _array(masked, lits, call.text, *pieces[key])

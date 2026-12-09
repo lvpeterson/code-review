@@ -278,10 +278,36 @@ def test_module_match_is_case_sensitive():
 
 
 def test_positional_privilege_and_two_privileges(tmp_path):
-    priv = ("BEGIN\n  ORDS.DEFINE_PRIVILEGE('a.priv', owa.vc_arr('r'), owa.vc_arr('/hr/*'), NULL);\n"
-            "  ORDS.DEFINE_PRIVILEGE('b.priv', NULL, owa.vc_arr('/nope/*'), owa.vc_arr('hr'));\nEND;\n/\n")
+    priv = ("BEGIN\n  ORDS.DEFINE_PRIVILEGE('a.priv', owa.vc_arr('r'), owa.vc_arr('/hr/*'), NULL, 'L', 'D', 'C');\n"
+            "  ORDS.DEFINE_PRIVILEGE('b.priv', NULL, owa.vc_arr('/nope/*'), owa.vc_arr('hr'), 'L', 'D', 'C');\nEND;\n/\n")
     (r,), facts = one_route(tmp_path, MODULE, {"p.sql": priv})
     assert r.auth_decorators == ["a.priv", "b.priv"] and not facts.any_unknown
+
+
+@pytest.mark.parametrize("args,covers_route", [
+    ("'a.priv', owa.vc_arr('r'), owa.vc_arr('/hr/*'), owa.vc_arr('hr'), 'L', 'D', 'C'", True),   # 7: modules
+    ("'a.priv', owa.vc_arr('r'), owa.vc_arr('/hr/*'), 'L', 'D', 'C'", True),                     # 6: patterns
+    ("'a.priv', owa.vc_arr('r'), owa.vc_arr('/nope/*'), 'L', 'D', 'C'", False),                  # 6: other route
+    ("'a.priv', owa.vc_arr('r'), 'L', 'D', 'C'", False),                                         # 5: no patterns
+])
+def test_privilege_overload_by_argument_count(tmp_path, args, covers_route):
+    priv = f"BEGIN\n  ORDS.DEFINE_PRIVILEGE({args});\nEND;\n/\n"
+    (r,), facts = one_route(tmp_path, MODULE, {"p.sql": priv})
+    assert not facts.any_unknown
+    assert (r.auth_decorators == ["a.priv"]) is covers_route
+
+
+@pytest.mark.parametrize("args", [
+    "'a.priv', owa.vc_arr('r'), owa.vc_arr('/hr/*'), owa.vc_arr('hr')",   # 4th: modules or label
+    "'a.priv', owa.vc_arr('r'), owa.vc_arr('/hr/*')",                      # 3rd: patterns or label
+])
+def test_ambiguous_positional_privilege_is_unknown_and_never_covers(tmp_path, args):
+    priv = f"BEGIN\n  ORDS.DEFINE_PRIVILEGE({args});\nEND;\n/\n"
+    (r,), facts = one_route(tmp_path, MODULE, {"p.sql": priv})
+    assert facts.any_unknown and r.auth_decorators == []
+    out = enumerate_target(tmp_path)
+    hits = [f for x in out if x.framework == "ords" for f in x.findings if f.check_id == "ORDS-AUTH-001"]
+    assert len(hits) == 1 and "review" in str(hits[0].confidence).lower(), [str(h.confidence) for h in hits]
 
 
 def test_privilege_mapping_covers(tmp_path):

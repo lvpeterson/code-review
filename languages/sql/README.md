@@ -445,8 +445,8 @@ mixed) when, with comments and string contents blanked, it calls
 `ORDS.CREATE_PRIVILEGE_MAPPING` or `ORDS_SERVICES.*`. The parser has its own
 lexer (the PL/SQL masker does not know `q'[...]'` quotes) and skips SQL*Plus
 `PROMPT` and `REM` lines. Arguments are read by name (`p_pattern => ...`) or by
-position; the positional orders of `ENABLE_*` and `DEFINE_*` were written from
-memory and have not been re-checked against Oracle's documentation.
+position; the positional orders of `ENABLE_*` and `DEFINE_*` were checked
+against the ORDS 24.4 PL/SQL package reference.
 
 **Routes.** One `Route` per `DEFINE_HANDLER` (and per `DEFINE_SERVICE`, which
 is module, template and handler in one call): `path` is the module base path
@@ -499,9 +499,17 @@ other three carry the route. Every API tag is `api_surface`.
   its own source.
 - `ORDS_SERVICES.*` (the pre-3.0 package) is handled only where a name maps one
   to one to its `ORDS.*` equivalent; nothing else about it is special-cased.
-- The positional argument orders of `ENABLE_*` and `DEFINE_*` come from memory,
-  not from a re-check against Oracle's documentation (`DEFINE_HANDLER` was
-  corrected once by hand). Prefer named arguments in scripts you scan.
+- The positional argument orders of `ENABLE_*` and `DEFINE_*` were checked
+  against the ORDS 24.4 PL/SQL package reference. `DEFINE_PRIVILEGE` has three
+  overloads, chosen by the number of positional arguments (7: with modules; 6:
+  patterns, no modules; 5: neither). With 3 or 4 positional arguments, or a
+  named argument after 3 or more, the third or fourth parameter could be
+  patterns, modules or label, so the privilege is unknown: it never covers a
+  route and ORDS-AUTH-001 is REVIEW. Prefer named arguments in scripts you scan.
+- `q'..'` literals outside ORDS handler sources are not understood by the
+  PL/SQL masker (an existing limit of the Oracle rules). Inside an ORDS file
+  the handler sources are blanked before the PL/SQL scan, so an apostrophe in
+  a source does not change how the rest of the file is read.
 - Definitions made at run time (built strings run by `EXECUTE IMMEDIATE`) are
   not read.
 

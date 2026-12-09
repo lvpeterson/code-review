@@ -32,27 +32,48 @@ from pathlib import Path
 
 from checks.sqlcode.files import read_sql_text
 
-# Parameter order of each procedure, for positional arguments. NOT re-checked online (no web access when this
-# was written): written from the ORDS PL/SQL package reference as remembered. Least certain: `define_service`
-# (the position of p_source) and `define_module` (the tail after p_status). A consumer that depends on a
-# position beyond the first three of those two should treat it as a REVIEW at most.
+# Parameter order of each procedure, for positional arguments; checked against the ORDS 24.4 PL/SQL package
+# reference. `define_privilege` has three overloads: the order below is the longest one, and
+# `positional_order` picks the right one by the number of positional arguments.
 POSITIONAL: dict[str, tuple[str, ...]] = {
-    "define_module": ("module_name", "base_path", "items_per_page", "status", "comments", "origins_allowed"),
+    "define_module": ("module_name", "base_path", "items_per_page", "status", "comments"),
     "define_template": ("module_name", "pattern", "priority", "etag_type", "etag_query", "comments"),
-    # p_source follows p_source_type (ORDS package: module_name, pattern, method, source_type, source,
-    # items_per_page, mimes_allowed, comments).
     "define_handler": ("module_name", "pattern", "method", "source_type", "source", "items_per_page",
                        "mimes_allowed", "comments"),
     "define_service": ("module_name", "base_path", "pattern", "method", "source_type", "source",
-                       "items_per_page", "status", "etag_type", "etag_query", "mimes_allowed", "comments"),
+                       "items_per_page", "status", "etag_type", "etag_query", "mimes_allowed",
+                       "module_comments", "template_comments", "handler_comments"),
     "define_privilege": ("privilege_name", "roles", "patterns", "modules", "label", "description", "comments"),
     "create_role": ("role_name",),
     "enable_schema": ("enabled", "schema", "url_mapping_type", "url_mapping_pattern", "auto_rest_auth"),
     "enable_object": ("enabled", "schema", "object", "object_type", "object_alias", "auto_rest_auth"),
 }
 
+# DEFINE_PRIVILEGE overloads by the number of positional arguments (7, 6 or 5).
+_PRIVILEGE_OVERLOADS: dict[int, tuple[str, ...]] = {
+    7: POSITIONAL["define_privilege"],
+    6: ("privilege_name", "roles", "patterns", "label", "description", "comments"),
+    5: ("privilege_name", "roles", "label", "description", "comments"),
+}
+AMBIGUOUS = "ambiguous"
+
+
+def positional_order(proc: str, n_positional: int, has_named: bool = False) -> tuple[str, ...]:
+    """The parameter order for `n_positional` positional arguments. Only `define_privilege` depends on the
+    count. With 7, 6 or 5 positional arguments (and no named one) the overload is known; with 3 or 4, or with
+    a named argument after 3 or more, the next parameter could be `patterns`, `modules` or `label`, so
+    that position is `ambiguous` (the caller treats the call as not understood)."""
+    if proc != "define_privilege":
+        return POSITIONAL[proc]
+    if n_positional >= 3 and (has_named or n_positional == 3):
+        return POSITIONAL[proc][:2] + (AMBIGUOUS,)
+    if n_positional == 4:
+        return POSITIONAL[proc][:3] + (AMBIGUOUS,)
+    return _PRIVILEGE_OVERLOADS.get(min(n_positional, 7), POSITIONAL[proc])
+
+
 # ORDS_SERVICES.* is the older package. Only names that are the same procedure as in ORDS.* are read
-# (user-approved cut); the set is the same eight names. Not re-checked online.
+# (user-approved cut); the set is the same eight names.
 _SERVICES_NAMES = frozenset(POSITIONAL)
 
 _MODULE_PROCS = ("define_module",)
@@ -308,10 +329,12 @@ def _parse_text(text: str) -> OrdsFile:
             body_end = close_p
             call_end = close_p + 1
         covered = call_end
-        order = POSITIONAL[proc]
+        pieces = _split_args(masked, open_p + 1, body_end, text)
+        n_named = sum(1 for a, b in pieces if _NAMED.match(masked, a, b))
+        order = positional_order(proc, len(pieces) - n_named, n_named > 0)
         args: dict[str, OrdsValue] = {}
         index = 0
-        for a, b in _split_args(masked, open_p + 1, body_end, text):
+        for a, b in pieces:
             nm = _NAMED.match(masked, a, b)
             if nm:
                 key = nm.group(1).lower()
@@ -328,6 +351,8 @@ def _parse_text(text: str) -> OrdsFile:
                 if index < len(order):
                     args[order[index]] = _value(masked, lits, a, b)
                 index += 1
+        if AMBIGUOUS in args:                      # keep that it was given, never what it was read as
+            args[AMBIGUOUS] = OrdsValue(None, True, None)
         last_char = max(call_end - 1, m.start())
         calls.append(OrdsCall(
             proc=proc, args=args,
@@ -561,7 +586,8 @@ def _res_hits(calls: list[OrdsCall], by_call: dict) -> list[tuple]:
             continue
         if not _ZERO.fullmatch(ipp.text.strip()):
             continue
-        # define_service's positional order is the least certain one: only a named argument is CONFIRM.
+        # A positional define_service is kept as REVIEW (its order was once unverified; now checked, the
+        # downgrade is only conservative): only a named source_type and items_per_page are CONFIRM.
         uncertain = call.proc == "define_service" and not (_named(call, "source_type") and _named(call, "items_per_page"))
         conf = REVIEW if uncertain or ipp.span is not None else CONFIRM
         out.append(("ORDS-RES-001", conf, call.line,

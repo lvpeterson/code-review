@@ -160,9 +160,9 @@ H = "'m', 'p/:id', 'GET', ORDS.source_type_query, 'select 1 from t', 25, NULL, N
 POSITIVE = [
     ("module-named", "BEGIN ORDS.DEFINE_MODULE(p_module_name=>'hr', p_base_path=>'/hr/', p_items_per_page=>25, p_status=>'PUBLISHED'); END;\n/",
      "define_module", {"module_name": "hr", "base_path": "/hr/", "items_per_page": "25", "status": "PUBLISHED"}),
-    ("module-positional", "ORDS.DEFINE_MODULE('hr', '/hr/', 10, 'NOT_PUBLISHED', 'c', '*');",
+    ("module-positional", "ORDS.DEFINE_MODULE('hr', '/hr/', 10, 'NOT_PUBLISHED', 'c');",
      "define_module", {"module_name": "hr", "base_path": "/hr/", "items_per_page": "10", "status": "NOT_PUBLISHED",
-                       "comments": "c", "origins_allowed": "*"}),
+                       "comments": "c"}),
     ("template-positional", "BEGIN ORDS.define_template('hr', 'emp/:id', 5); END;", "define_template",
      {"module_name": "hr", "pattern": "emp/:id", "priority": "5"}),
     ("handler-positional-eight", f"BEGIN ORDS.define_handler({H}); END;\n/", "define_handler",
@@ -176,8 +176,8 @@ POSITIVE = [
      "define_service", {"base_path": "/m/", "source": "select 2"}),
     ("privilege-named", "BEGIN ORDS.DEFINE_PRIVILEGE(p_privilege_name=>'priv', p_roles=>'r', p_patterns=>'/hr/*', p_label=>'L', p_description=>'D'); END;",
      "define_privilege", {"privilege_name": "priv", "roles": "r", "patterns": "/hr/*", "label": "L"}),
-    ("privilege-positional", "ORDS.define_privilege('priv', 'role1', '/emp/*', 'hr');", "define_privilege",
-     {"privilege_name": "priv", "roles": "role1", "patterns": "/emp/*", "modules": "hr"}),
+    ("privilege-positional", "ORDS.define_privilege('priv', 'role1', '/emp/*', 'hr', 'L', 'D', 'C');", "define_privilege",
+     {"privilege_name": "priv", "roles": "role1", "patterns": "/emp/*", "modules": "hr", "label": "L"}),
     ("privilege-dynamic-patterns", "ORDS.define_privilege(p_privilege_name=>'p', p_patterns=>v_pat);", "define_privilege",
      {"privilege_name": "p", "patterns": DYN}),
     ("privilege-patterns-chain", "ORDS.define_privilege(p_privilege_name=>'p', p_patterns=>'/a/' || v || '/*');", "define_privilege",
@@ -378,3 +378,61 @@ def test_quoted_identifier_argument_is_dynamic_and_keeps_positions():
     assert c.args["pattern"].dynamic and c.args["method"].text == "GET" and c.args["source"].text == "x"
     (c,) = parse_ords_text("ORDS.DEFINE_HANDLER(p_module_name => 'm', p_pattern => \"pat\");").handlers()
     assert c.args["pattern"].dynamic and c.args["module_name"].text == "m"
+
+
+# -- Branch fix: positional orders checked against the ORDS 24.4 package reference ---------------------------
+def _args(tmp_path, call):
+    f = parse_ords(write(tmp_path, call + "\n"))
+    return {k: v.text for k, v in f.calls[0].args.items() if not v.dynamic}, f.calls[0]
+
+
+def test_define_module_has_no_origins_allowed():
+    assert POSITIONAL["define_module"] == ("module_name", "base_path", "items_per_page", "status", "comments")
+
+
+def test_define_service_positional_names(tmp_path):
+    a, _c = _args(tmp_path, "ORDS.DEFINE_SERVICE('m','/m/','p','GET',ORDS.source_type_query,'select 1',7,'PUBLISHED',"
+                            "'ETAG','q','mime','mc','tc','hc');")
+    assert POSITIONAL["define_service"] == ("module_name", "base_path", "pattern", "method", "source_type",
+                                            "source", "items_per_page", "status", "etag_type", "etag_query",
+                                            "mimes_allowed", "module_comments", "template_comments",
+                                            "handler_comments")
+    assert a["module_comments"] == "mc" and a["template_comments"] == "tc" and a["handler_comments"] == "hc"
+    assert a["mimes_allowed"] == "mime" and a["source"] == "select 1"
+
+
+@pytest.mark.parametrize("call,expect", [
+    ("ORDS.DEFINE_PRIVILEGE('p','r','/a/*','mod','L','D','C');",
+     {"patterns": "/a/*", "modules": "mod", "label": "L", "description": "D", "comments": "C"}),
+    ("ORDS.DEFINE_PRIVILEGE('p','r','/a/*','L','D','C');",
+     {"patterns": "/a/*", "label": "L", "description": "D", "comments": "C"}),
+    ("ORDS.DEFINE_PRIVILEGE('p','r','L','D','C');",
+     {"label": "L", "description": "D", "comments": "C"}),
+])
+def test_define_privilege_overload_chosen_by_argument_count(tmp_path, call, expect):
+    a, _c = _args(tmp_path, call)
+    for k, v in expect.items():
+        assert a[k] == v, (k, a)
+    assert "ambiguous" not in a
+    if "modules" not in expect:
+        assert "modules" not in a
+    if "patterns" not in expect:
+        assert "patterns" not in a
+
+
+@pytest.mark.parametrize("call", [
+    "ORDS.DEFINE_PRIVILEGE('p','r','/a/*','x');",            # 4th: modules or label
+    "ORDS.DEFINE_PRIVILEGE('p','r','x');",                   # 3rd: patterns or label
+    "ORDS.DEFINE_PRIVILEGE('p','r','/a/*','m','L', p_description => 'D');",
+])
+def test_define_privilege_ambiguous_positional_is_marked(tmp_path, call):
+    _a, c = _args(tmp_path, call)
+    assert "ambiguous" in c.args and c.args["ambiguous"].dynamic
+
+
+def test_define_privilege_named_and_short_forms_are_not_ambiguous(tmp_path):
+    for call in ("ORDS.DEFINE_PRIVILEGE(p_privilege_name=>'p', p_roles=>'r', p_patterns=>'/a/*');",
+                 "ORDS.DEFINE_PRIVILEGE('p', 'r', p_patterns=>'/a/*');",
+                 "ORDS.DEFINE_PRIVILEGE('p');"):
+        _a, c = _args(tmp_path, call)
+        assert "ambiguous" not in c.args, call

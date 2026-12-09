@@ -115,10 +115,10 @@ def scan_dialect(classification: Classification, dialect: str, root: Path) -> en
     return out
 
 
-def _outside_source_hits(path: Path, spans: list[tuple[int, int]]) -> dict[int, list[engine.SqlHit]]:
-    """The PL/SQL hits of the file once every literal `p_source` is blanked out (the hits whose match lies
-    outside the literals, code before or after one on its boundary lines included), deduped like the main
-    scan, by line."""
+def _outside_source_hits(path: Path, spans: list[tuple[int, int]]) -> list[engine.SqlHit]:
+    """The PL/SQL hits of an ORDS file scanned with every literal `p_source` blanked out (same length,
+    newlines kept), deduped like the main scan. The PL/SQL masker does not know `q'[..]'` quotes, so an
+    apostrophe inside a handler source would otherwise change how all the later code is read."""
     text = "\n".join(read_sql_text(path).splitlines())
     chars = list(text)
     for a, b in spans:
@@ -126,44 +126,38 @@ def _outside_source_hits(path: Path, spans: list[tuple[int, int]]) -> dict[int, 
             if chars[i] != "\n":
                 chars[i] = " "
     hits, _d, _u, _l = engine.scan_text("".join(chars), str(path), plsql_rules.RULES, PLSQL, engine.ProjectFacts())
-    by_line: dict[int, list[engine.SqlHit]] = {}
-    for h in engine.dedup(hits, prefer_confirm=PLSQL.name == "tsql", keep_apart=PLSQL.keep_apart):
-        by_line.setdefault(h.line_no, []).append(h)
-    return by_line
+    return engine.dedup(hits, prefer_confirm=PLSQL.name == "tsql", keep_apart=PLSQL.keep_apart)
 
 
 def _without_embedded(hits: list[engine.SqlHit], classification: Classification) -> list[engine.SqlHit]:
-    """Drop the PL/SQL hits that lie inside an ORDS handler's literal `p_source`: the ORDS analyzer scans
-    that source on its own and reports its hits under the handler's route. On a line the literal overlaps,
-    the main scan's hit is replaced by the hits of a rescan with the literal blanked out (code on the line
-    before the literal starts or after it closes), so a rule that only fired outside the literal is not lost
-    when it was folded into a hit from inside. Only called when the ORDS analyzer reports in this run; a
+    """The PL/SQL hits of an ORDS file that has handler sources: the file's hits come from a scan of its
+    text with every literal `p_source` blanked out. A handler source is scanned on its own by the ORDS
+    analyzer and reported under its route, so the PL/SQL copy has no hit inside it; blanking also keeps the
+    PL/SQL masker (which does not understand `q'[..]'`) from misreading the code after a source. Code on a
+    line a literal touches is still scanned. Only called when the ORDS analyzer reports in this run; a
     forced `--framework plsql` keeps every hit."""
-    ords_files = {str(p) for p in classification.files_for("ords")}
-    if not ords_files:
+    rescans: dict[str, list[engine.SqlHit]] = {}
+    for p in classification.files_for("ords"):
+        try:
+            spans = ords.source_spans(p)
+            if spans:
+                rescans[str(p)] = _outside_source_hits(p, spans)
+        except OSError:
+            continue
+    if not rescans:
         return hits
-    line_spans: dict[str, list[tuple[int, int]]] = {}
-    outside: dict[str, dict[int, list[engine.SqlHit]]] = {}
-    emitted: set[tuple[str, int]] = set()
-    kept = []
+    kept: list[engine.SqlHit] = []
+    done: set[str] = set()
     for h in hits:
-        if h.file in ords_files:
-            if h.file not in line_spans:
-                try:
-                    line_spans[h.file] = ords.source_line_spans(Path(h.file))
-                except OSError:
-                    line_spans[h.file] = []
-            if any(a <= h.line_no <= b for a, b in line_spans[h.file]):
-                if h.file not in outside:
-                    try:
-                        outside[h.file] = _outside_source_hits(Path(h.file), ords.source_spans(Path(h.file)))
-                    except OSError:
-                        outside[h.file] = {}
-                if (h.file, h.line_no) not in emitted:
-                    emitted.add((h.file, h.line_no))
-                    kept.extend(outside[h.file].get(h.line_no, []))
-                continue
+        if h.file in rescans:
+            if h.file not in done:
+                done.add(h.file)
+                kept.extend(rescans[h.file])
+            continue
         kept.append(h)
+    for f, hs in rescans.items():
+        if f not in done:
+            kept.extend(hs)
     return kept
 
 

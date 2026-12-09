@@ -352,3 +352,45 @@ def test_kept_boundary_hit_also_matched_excludes_inside_only_rules(tmp_path):
     w(tmp_path, "m.sql", text)
     p, _o = _split(run(tmp_path))
     assert len(p) == 1 and "PLSQL-INJ-001" not in p[0].title and "PLSQL-INJ-001" not in str(p[0].__dict__)
+
+
+# -- Branch fix: a q-quoted handler source with an odd number of apostrophes must not hide later code ------
+LATER = ("CREATE OR REPLACE PROCEDURE later(p_x VARCHAR2) IS\nBEGIN\n"
+         "  EXECUTE IMMEDIATE 'delete from t where c = ' || p_x;\n"
+         "EXCEPTION WHEN OTHERS THEN NULL;\nEND;\n/\n")
+
+
+def _apos_file(word):
+    return ("BEGIN\n  ORDS.DEFINE_MODULE(p_module_name => 'm', p_base_path => '/m/');\n"
+            "  ORDS.DEFINE_HANDLER(\n    p_module_name => 'm', p_pattern => 'a', p_method => 'GET',\n"
+            "    p_source_type => ORDS.source_type_plsql,\n    p_source => q'[\nBEGIN\n"
+            f"  -- {word} forget\n  htp.p('x');\nEND;\n]');\nEND;\n/\n" + LATER)
+
+
+def _plsql_view(res):
+    return sorted((f.check_id, f.line, str(f.confidence)) for f in res["plsql"].findings)
+
+
+def test_apostrophe_in_handler_source_does_not_hide_later_findings(tmp_path):
+    clean = tmp_path / "clean"
+    odd = tmp_path / "odd"
+    w(clean, "i.sql", _apos_file("do not"))
+    w(odd, "i.sql", _apos_file("don't"))
+    a, b = run(clean), run(odd)
+    ids = [(c, l, cf) for c, l, cf in _plsql_view(b) if c in ("PLSQL-INJ-001", "PLSQL-EXC-001")]
+    assert sorted(c for c, _l, _cf in ids) == ["PLSQL-EXC-001", "PLSQL-INJ-001"], ids
+    # same findings as the file without the apostrophe, each once, at the same confidence
+    assert _plsql_view(a) == _plsql_view(b)
+
+
+def test_two_procedures_after_odd_apostrophe_source(tmp_path):
+    text = _apos_file("don't") + LATER.replace("later", "later2")
+    w(tmp_path, "i.sql", text)
+    ids = sorted(f.check_id for f in run(tmp_path)["plsql"].findings)
+    assert ids.count("PLSQL-EXC-001") == 2 and ids.count("PLSQL-INJ-001") == 2, ids
+
+
+def test_forced_plsql_with_odd_apostrophe_is_unchanged(tmp_path):
+    w(tmp_path, "i.sql", _apos_file("don't"))
+    ids = [f.check_id for f in run(tmp_path, force="plsql")["plsql"].findings]
+    assert "PLSQL-EXC-001" not in ids      # the PL/SQL masker's existing limit; forced plsql is not changed
