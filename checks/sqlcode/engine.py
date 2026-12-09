@@ -146,6 +146,8 @@ class DialectProfile:
     concat_op: str
     # (fully-masked joined text) -> sorted, non-overlapping (start, end) statement spans
     statement_spans: Callable[[str], list[tuple[int, int]]]
+    # Pairs of rule ids (frozensets) that dedup never folds into one hit.
+    keep_apart: frozenset = frozenset()
 
 
 @dataclass
@@ -301,13 +303,19 @@ def apply_block_check(
 
 
 # ── Deduplication ─────────────────────────────────────────────────────────────
-def dedup(findings: list[SqlHit]) -> list[SqlHit]:
+def dedup(findings: list[SqlHit], prefer_confirm: bool = False,
+          keep_apart: frozenset = frozenset()) -> list[SqlHit]:
     """
     When multiple rules fire on the exact same (file, line), keep only the
     highest-severity one and record the extra rule IDs on that hit's
     also_matched (shown via SqlHit.title). Never mutates the shared Rule --
     appending to rule.description here used to leak "[also matched: ...]"
     into every later hit of that rule and into the SARIF rule descriptors.
+    With prefer_confirm (T-SQL), a CONFIRM hit is always primary over a REVIEW hit, whatever
+    the severities; the sort is stable, so within one confidence the order is still severity,
+    then the rule order. Without it (Oracle) the order is severity only, as before.
+    keep_apart is a set of frozenset({id, id}) pairs that are never folded into one hit (two
+    rules that carry different OWASP tags and can share a line): both are reported.
     """
     grouped: dict[tuple, list[SqlHit]] = defaultdict(list)
     for f in findings:
@@ -315,10 +323,25 @@ def dedup(findings: list[SqlHit]) -> list[SqlHit]:
 
     result = []
     for _, group in grouped.items():
-        group.sort(key=lambda f: SEV_ORDER[f.rule.severity])
-        primary = group[0]
-        primary.also_matched = [g.rule.id for g in group[1:]]
-        result.append(primary)
+        if prefer_confirm:
+            # Rank by the confidence of the first hit of each rule: later hits of one rule on the
+            # line (past a look-ahead) keep the order they always had.
+            first: dict[str, str] = {}
+            for f in group:
+                first.setdefault(f.rule.id, f.confidence)
+            group.sort(key=lambda f: (first[f.rule.id] != "CONFIRM", SEV_ORDER[f.rule.severity]))
+        else:
+            group.sort(key=lambda f: SEV_ORDER[f.rule.severity])
+        primaries: list[SqlHit] = []
+        for g in group:
+            home = next((p for p in primaries
+                         if frozenset((p.rule.id, g.rule.id)) not in keep_apart), None)
+            if home is None:
+                g.also_matched = []
+                primaries.append(g)
+            else:
+                home.also_matched.append(g.rule.id)
+        result.extend(primaries)
     return result
 
 
@@ -579,7 +602,8 @@ def scan_files(
             degraded.append(str(path))
         if was_unterminated:
             unterminated.append(str(path))
-    return ScanOutcome(hits=dedup(all_findings), degraded_files=degraded,
+    return ScanOutcome(hits=dedup(all_findings, prefer_confirm=dialect.name == "tsql",
+                                 keep_apart=dialect.keep_apart), degraded_files=degraded,
                        unterminated_files=unterminated, long_line_files=long_lines,
                        unreadable_files=list(facts.unreadable))
 

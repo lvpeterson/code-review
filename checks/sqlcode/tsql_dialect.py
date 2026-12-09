@@ -802,4 +802,7 @@ TSQL = DialectProfile(
     chain_contains_variable=_tsql_chain_contains_variable,
     concat_op="+",
     statement_spans=tsql_statement_spans,
+    # NET-001 (SSRF: A10, API7) and CONSUME-001 (A08, API10) can share the line of a one-line
+    # call; their tags differ, so both are reported rather than one hiding the other's tags.
+    keep_apart=frozenset({frozenset({"TSQL-NET-001", "TSQL-CONSUME-001"})}),
 )

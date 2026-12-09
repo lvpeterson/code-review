@@ -226,11 +226,13 @@ def test_consume_001_is_reported_on_the_line_of_response_and_net_001_on_the_name
     assert "sp_invoke_external_rest_endpoint" in lines[by["TSQL-NET-001"].line_no - 1]
 
 
-def test_consume_001_is_primary_on_a_call_written_on_one_line(tmp_path):
+def test_consume_001_and_net_001_are_both_reported_on_a_call_written_on_one_line(tmp_path):
+    # their OWASP tags differ (A08/API10 and A10/API7), so dedup keeps them apart (keep_apart)
     text = proc("  DECLARE @r NVARCHAR(MAX);\n  EXEC sp_invoke_external_rest_endpoint @url = @u, @response = @r OUTPUT;\n"
                 "  INSERT INTO t (v) VALUES (@r);\n")
-    (h,) = [h for h in hits(tmp_path, text) if h.rule.id in ("TSQL-CONSUME-001", "TSQL-NET-001")]
-    assert h.rule.id == "TSQL-CONSUME-001" and h.also_matched == ["TSQL-NET-001"]
+    got = [h for h in hits(tmp_path, text) if h.rule.id in ("TSQL-CONSUME-001", "TSQL-NET-001")]
+    assert sorted(h.rule.id for h in got) == ["TSQL-CONSUME-001", "TSQL-NET-001"]
+    assert all(h.also_matched == [] for h in got)
     ruleids = [r.id for r in tsql_rules.RULES]
     assert ruleids.index("TSQL-CONSUME-001") < ruleids.index("TSQL-NET-001")
 

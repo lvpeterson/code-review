@@ -1079,11 +1079,60 @@ def _hit_name(run: Run, hit: _Hit, names: tuple) -> str:
     return got if got in names else names[0]
 
 
-def _name_call(match: re.Match, line_idx: int, view: FileView, fam: _Family, name) -> bool:
+PREFIX_NOTE = ("The name has a prefix that is not sys, master or dbo; confirm it is the system procedure "
+               "and not a procedure of that name in another schema or database.")
+_SYSTEM_PREFIXES = frozenset(("sys", "master", "dbo"))
+_PREFIX_WINDOW = 400
+
+
+def _foreign_prefix(before: str, prefixes: frozenset) -> bool:
+    """`before` is the text in front of a procedure name, in the same statement. True when the name has a
+    schema or database prefix (`a.`, `a.b.`, `a..`, brackets or quotes allowed) with a part that is not in
+    `prefixes`. Read backwards from the end over a bounded window; an empty part (`master..`) is the default
+    schema and counts as allowed."""
+    t = before[-_PREFIX_WINDOW:]
+    if t[-1:] in ("[", '"'):
+        t = t[:-1]                               # the position is inside the quoted name itself
+    end = len(t)
+    parts = []
+    while True:
+        j = end
+        while j > 0 and t[j - 1].isspace():
+            j -= 1
+        if j == 0 or t[j - 1] != ".":
+            break
+        j -= 1                                   # the dot
+        while j > 0 and t[j - 1].isspace():
+            j -= 1
+        if j > 0 and t[j - 1] in "]\"":
+            q = "[" if t[j - 1] == "]" else '"'
+            k = t.rfind(q, 0, j - 1)
+            if k < 0:
+                return True                      # unreadable prefix: keep it as REVIEW
+            parts.append(t[k + 1:j - 1].strip().lower())
+            end = k
+        else:
+            k = j
+            while k > 0 and (t[k - 1].isalnum() or t[k - 1] in "_$#@"):
+                k -= 1
+            parts.append(t[k:j].lower())
+            end = k
+    return any(p and p not in prefixes for p in parts)
+
+
+def _prefix_review(view: FileView, before: str, prefixes) -> None:
+    """A prefix that is not one of `prefixes` makes the hit REVIEW (unless it already has a note)."""
+    if prefixes is not None and view.review_note is None and _foreign_prefix(before, prefixes):
+        view.review_note = PREFIX_NOTE
+
+
+def _name_call(match: re.Match, line_idx: int, view: FileView, fam: _Family, name, prefixes=None) -> bool:
     """TSQL-CMD-001, the sp_OACreate half of TSQL-CMD-002 and the procedure rules of Task 9: `name` (or one of the
     names, when it is a tuple of lower-case names) is called, in code or in text that is run. A GRANT, DENY or
     REVOKE of it and an sp_configure option do not count; a reference that is not a call the index can place is
-    kept as REVIEW. A name in a nested literal, in a comment or with an unknown operand beside it is never dropped."""
+    kept as REVIEW. A name in a nested literal, in a comment or with an unknown operand beside it is never dropped.
+    `prefixes` (a set of lower-case names, or None for no check): a call with another schema or database
+    in front of the name is REVIEW with PREFIX_NOTE."""
     idx = index(view)
     names = (name.lower(),) if isinstance(name, str) else name
     if _is_site(match):
@@ -1091,7 +1140,8 @@ def _name_call(match: re.Match, line_idx: int, view: FileView, fam: _Family, nam
         if found is None:
             return False
         run, hit, positional = found
-        return _judge_name(view, idx, run, hit, _hit_name(run, hit, names), "executed", None, positional)
+        return _judge_name(view, idx, run, hit, _hit_name(run, hit, names), "executed", None, positional,
+                           prefixes)
     pos = _pos(match, line_idx, view)
     ctx = _context(match, line_idx, view)
     if ctx == "inert":
@@ -1108,6 +1158,7 @@ def _name_call(match: re.Match, line_idx: int, view: FileView, fam: _Family, nam
             return False
         call = idx.call_at(pos)
         if call is not None and call.name == word and call.pos <= pos < call.args_start:
+            _prefix_review(view, view.joined_fm[max(0, pos - _PREFIX_WINDOW):pos], prefixes)
             return True
         if _sp_configure_option(idx, pos, word):
             return False
@@ -1119,7 +1170,7 @@ def _name_call(match: re.Match, line_idx: int, view: FileView, fam: _Family, nam
         return True
     if hit is None:
         return False
-    return _judge_name(view, idx, run, hit, _hit_name(run, hit, names), ctx, pos, False)
+    return _judge_name(view, idx, run, hit, _hit_name(run, hit, names), ctx, pos, False, prefixes)
 
 
 def _after_cut(view: FileView, run: Run) -> bool:
@@ -1132,7 +1183,7 @@ def _after_cut(view: FileView, run: Run) -> bool:
 
 
 def _judge_name(view: FileView, idx, run: Run, hit: _Hit, name: str, ctx: str, pos: int | None,
-                positional: bool) -> bool:
+                positional: bool, prefixes=None) -> bool:
     """The name `hit` in the run text: nested, comment, or with an unknown operand beside it
     (REVIEW, never dropped); a GRANT, DENY or REVOKE of it, or an sp_configure option (dropped);
     a call (kept), otherwise a reference that may not be a call (REVIEW)."""
@@ -1165,6 +1216,7 @@ def _judge_name(view: FileView, idx, run: Run, hit: _Hit, name: str, ctx: str, p
         view.review_note = JOB_STEP_NOTE
     elif pos is not None:
         _job_step_note(idx, pos, view)
+    _prefix_review(view, run.fm[start:hit.off], prefixes)
     return True
 
 
@@ -2066,7 +2118,7 @@ def _post_sc_003(match: re.Match, line_idx: int, view: FileView, facts: ProjectF
 def _sc4_core(match: re.Match, line_idx: int, view: FileView, specs) -> bool:
     """TSQL-SC-004: a procedure called by name (the five of _DEPRECATED_NAMES), then the statement forms
     (SETUSER, RAISERROR <number> '<text>', CREATE ENDPOINT ... FOR SOAP)."""
-    if _name_call(match, line_idx, view, _DEPRECATED, _DEPRECATED_NAMES):
+    if _name_call(match, line_idx, view, _DEPRECATED, _DEPRECATED_NAMES, _SYSTEM_PREFIXES):
         return True
     return _settings_core(match, line_idx, view, specs)
 
