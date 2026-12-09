@@ -1,14 +1,16 @@
-# SQL: plsql (Oracle) and tsql (SQL Server)
+# SQL: plsql (Oracle), tsql (SQL Server) and ords (Oracle REST Data Services)
 
-No route extraction -- stored code has no routes of its own; it's reached
-through whatever calls it (an app's JDBC/ORM call, a scheduler job, a DB
-link, another procedure). Every finding is project-wide (`route=None`), so
-it all lands in the HTML report's **Findings** tab, in `--sarif`, and in
-`--fail-on`.
+Stored code has no routes of its own; it's reached through whatever calls it
+(an app's JDBC/ORM call, a scheduler job, a DB link, another procedure). So
+`plsql` and `tsql` findings are project-wide (`route=None`) and land in the HTML
+report's **Findings** tab, in `--sarif`, and in `--fail-on`. The one exception
+is `ords` (see "ORDS" below): an ORDS install script defines REST handlers, and
+each one is a route.
 
-Two dialects have an analyzer: Oracle PL/SQL (`plsql_analyzer.py`, rules
-`PLSQL-*`) and T-SQL (`tsql_analyzer.py`, rules `TSQL-*`). The rules and
-engine live in `checks/sqlcode/`. `adapter.py` is what the two share: it
+Two dialects have a stored-code analyzer: Oracle PL/SQL (`plsql_analyzer.py`, rules
+`PLSQL-*`) and T-SQL (`tsql_analyzer.py`, rules `TSQL-*`); `ords_analyzer.py`
+(rules `ORDS-*`) is a layer on top of the Oracle one. The rules and
+engine live in `checks/sqlcode/`. `adapter.py` is what they share: it
 turns a `SqlHit` into a `core.models.Finding` (`hit_to_finding`), adds the
 scan notes (`add_scan_notes`), runs each dialect's scan once per target
 (`scan_dialect`) and builds the combined report for files that both dialects
@@ -429,6 +431,79 @@ resolved; confirm what reaches this string."; a numeric chain is dropped. A chai
 
 - **Network, files, mail, data exposure and responses (TSQL-NET-001..003, TSQL-XSS-001, TSQL-DATA-001/002, TSQL-CONSUME-001; all REVIEW).** NET-001 `sp_invoke_external_rest_endpoint` (read like `xp_cmdshell`: any prefix, `EXEC @rc =`, brackets, a bare name) and `sp_OAMethod` with the method `open` or `send` in a unit where `sp_OACreate` makes an object whose ProgID starts `MSXML2.`, `Microsoft.XMLHTTP` or `WinHttp.` (a ProgID that is not a literal, or that is made in text with no literal ProgID, keeps the hit with a note; a method that is not a literal is read the same way; no `sp_OACreate` in the unit is no hit). NET-002 `OPENDATASOURCE(`, `OPENROWSET(` whose first argument does not start with `BULK`, and `OPENQUERY(` only inside text that a tainted chain builds and runs (in code, or in text of literals only, it is no hit; a run text that no chain made, a cut or an open end is REVIEW). NET-003 `BULK INSERT`, `OPENROWSET(BULK ...`, and `xp_dirtree`, `xp_fileexist`, `xp_subdirs`. NET-001..003 also fire in executed text. XSS-001 `sp_send_dbmail` whose `@body_format` is `HTML` (the named argument of that call, any case, `N''`; a value that is not a literal is REVIEW with a note) and whose `@body` is a chain with a non-literal operand or a variable with a tainted assignment in the unit (the reading of SC-005); arguments passed by position are read for both orders of the parameters (with and without `@from_address` and `@reply_to`) and the hit says so. DATA-001 `SELECT *` (also `alias.*`, with `ALL`, `DISTINCT`, `TOP n`, `TOP (n)`, `PERCENT`, `WITH TIES`), and a `*` or `name.*` that starts any item of the select list (`SELECT a, *`, `SELECT a, b.* FROM t b JOIN u ...`; the items are found by the commas at the top level, up to `FROM`, `INTO` or `;`, at most 400 tokens), but not `a * 2`, `COUNT(*)` or `EXISTS (SELECT * ...)`, and `SELECT *` in a string is not read. DATA-002 a name from `PII_COLUMNS` as a whole word (a letter or digit on either side ends it, `_` does not: `customer_ssn` is a hit, `ssnumber` is not; strings and comments are masked). CONSUME-001 (`always`) the variable that receives `@response` (named, or the seventh argument by position) is used after the call in `EXEC(...)`, `sp_executesql`, `INSERT`, `UPDATE` or `MERGE` with no validator (`ISJSON(`, `TRY_CAST(`, `TRY_CONVERT(`, `TRY_PARSE(`, `VALIDATE_*(`, `IS_VALID*(`, with an optional schema) in the same sink or before it; `OPENJSON` and `JSON_VALUE` do not validate. It is reported on the line of `@response`, NET-001 on the line of the name; on one line both are reported (they carry different tags: NET-001 A10 and API7, CONSUME-001 A08 and API10), neither folded into the other.
 - **Limits (network and responses).** A keyword split by an unknown operand is not seen (`sp_invoke_external_' + @p`, `OPENDATA' + @p`, `xp_dir' + @p`). `sp_OAMethod` is tied to the unit, not to the object: any HTTP `sp_OACreate` in the unit makes every `open` and `send` in it a hit, and an object passed in from another unit is not followed. OPENQUERY( with a variable as its second argument in code is not a hit. XSS-001 does not treat `QUOTENAME` as unsafe (it is not an HTML encoder, but the chain reading counts it as safe, as for SQL), and a body that is a bare parameter (`@body = @p`) is not a chain; the body of a `@query` is not read. DATA-001 does not follow an `EXISTS` that wraps another SELECT after `UNION` (`EXISTS (SELECT * ... UNION SELECT * ...)` reports the second one), and `SELECT *` in text that is run is not read. DATA-002 is a name, not a check of the column's protection. The position of `@response` (7th) and of `@body` and `@body_format` was not re-checked online.
+
+## ORDS
+
+Oracle REST Data Services publishes PL/SQL and SQL as REST endpoints. The
+endpoints are defined in the database by calls to the `ORDS` package, so an
+install script is the only place a static scan can see them. Parser and rules
+are in `checks/sqlcode/ords.py`, routes and the scan in `ords_analyzer.py`.
+
+**Detection.** A file is `ords` (and `plsql` with it; `ords` never makes a repo
+mixed) when, with comments and string contents blanked, it calls
+`ORDS.DEFINE_*`, `ORDS.ENABLE_*`, `ORDS.CREATE_ROLE`,
+`ORDS.CREATE_PRIVILEGE_MAPPING` or `ORDS_SERVICES.*`. The parser has its own
+lexer (the PL/SQL masker does not know `q'[...]'` quotes) and skips SQL*Plus
+`PROMPT` and `REM` lines. Arguments are read by name (`p_pattern => ...`) or by
+position; the positional orders of `ENABLE_*` and `DEFINE_*` were written from
+memory and have not been re-checked against Oracle's documentation.
+
+**Routes.** One `Route` per `DEFINE_HANDLER` (and per `DEFINE_SERVICE`, which
+is module, template and handler in one call): `path` is the module base path
+plus the template pattern, `methods` is `p_method`, `auth_decorators` lists the
+privileges that cover it, and `meta["api_surface"]` is true (so API 2023 tags
+apply) with `meta["ords_source_type"]`. Routes show in the report like any web
+framework's. A privilege is project-wide: one defined in another file still
+covers a route. It covers a route when a pattern matches the route path
+(`*` stands for any characters, so `/hr/*` covers everything under `/hr/`; there is no other wildcard; case is significant, as in ORDS) or its
+module list names the route's module; `CREATE_PRIVILEGE_MAPPING` adds a pattern
+to a privilege by name.
+
+**Embedded scanning.** A literal `p_source` (often `q'[...]'`) is unescaped,
+scanned with the PL/SQL rules as an anonymous block and the hit lines are mapped
+back to the file, so the findings carry the handler's route and its API tag. A
+rule that sees inside strings could report the same hit from both sides; the
+**ORDS copy wins**: with the ORDS analyzer in the run, a PL/SQL hit on a line
+wholly inside a `p_source` literal is dropped, and on a line a literal only
+touches the PL/SQL hit comes from a rescan with the literals blanked. With
+`--framework plsql` alone nothing is dropped.
+
+**Dynamic definitions.** A handler whose `p_pattern`, `p_base_path` or
+`p_source` is not a plain literal (a variable, a `||` chain) is still a route,
+with `<dynamic>` for the unreadable part, a REVIEW note on the route and a scan
+note; its source is not scanned as embedded code (the PL/SQL rules see the
+concatenation itself). A handler whose module is defined nowhere gets
+`<unknown module>`. A privilege whose name, patterns or modules are dynamic is
+*unknown*: it covers nothing, and `ORDS-AUTH-001` becomes REVIEW because a
+route may be protected by something the scan cannot read.
+
+| ID | Sev | Conf | What | OWASP 2025 / 2021 / API |
+|---|---|---|---|---|
+| ORDS-AUTH-001 | high | CONFIRM when some privilege is defined but none covers the route; REVIEW when none is defined anywhere, a privilege is unknown or the route is dynamic | handler no privilege protects (in `core.allowlist.MISSING_AUTH_IDS`, so the intentionally-public allowlist works) | A01 / A01 / API5 |
+| ORDS-AUTHZ-001 | medium | REVIEW | path bind (`:id`) in a `WHERE` with no predicate on a caller identity (`:current_user`, `SYS_CONTEXT('APEX$SESSION','APP_USER')`, `OWA_UTIL`) in the same source | A01 / A01 / API1 |
+| ORDS-CFG-001 | high | CONFIRM | `ENABLE_SCHEMA` / `ENABLE_OBJECT` with `p_auto_rest_auth => FALSE` | A02 / A05 / API8 |
+| ORDS-EXPOSE-001 | medium | REVIEW | `ENABLE_OBJECT` on a table or view: AutoREST exposes every column and full CRUD | A01 / A01 / API3 |
+| ORDS-RES-001 | medium | CONFIRM | collection handler (`ORDS.source_type_collection_feed` or `_query`) with `p_items_per_page => 0` (no paging limit) | A06 / A04 / API4 |
+
+`ORDS-CFG-001` and `ORDS-EXPOSE-001` are file-level findings (no route); the
+other three carry the route. Every API tag is `api_surface`.
+
+**Limits.**
+
+- `ORDS-AUTHZ-001` is a guess, so it is always REVIEW. An identity check made
+  inside a package the handler calls is not seen, so a handler that does
+  `emp_pkg.get(:id)` is not flagged, and one that checks the caller only there
+  is not told apart from one that checks nothing.
+- Package code is not linked to the handlers that call it: a finding in a
+  package body stays project-wide, and the handler that reaches it shows only
+  its own source.
+- `ORDS_SERVICES.*` (the pre-3.0 package) is handled only where a name maps one
+  to one to its `ORDS.*` equivalent; nothing else about it is special-cased.
+- The positional argument orders of `ENABLE_*` and `DEFINE_*` come from memory,
+  not from a re-check against Oracle's documentation (`DEFINE_HANDLER` was
+  corrected once by hand). Prefer named arguments in scripts you scan.
+- Definitions made at run time (built strings run by `EXECUTE IMMEDIATE`) are
+  not read.
 
 ## Still manual
 

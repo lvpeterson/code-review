@@ -227,10 +227,16 @@ Currently implemented (route extraction + baseline checks):
   2025/2021/API tags) -- see
   `languages/dotnet_legacy/README.md`.
 - **ruby**: rails, sinatra
-- **sql**: plsql (Oracle), tsql (SQL Server). No routes: every finding is
-  project-wide and goes in the Findings tab. Each file is classified by its
-  own markers; MySQL and PL/pgSQL scripts are detected but have no analyzer
-  and are listed as SQL-COV-001 -- see `languages/sql/README.md`.
+- **sql**: plsql (Oracle), tsql (SQL Server), ords (Oracle REST Data
+  Services). plsql and tsql have no routes: every finding is project-wide and
+  goes in the Findings tab. Each file is classified by its own markers; MySQL
+  and PL/pgSQL scripts are detected but have no analyzer and are listed as
+  SQL-COV-001. ords reads install scripts (`ORDS.DEFINE_*`, `ORDS.ENABLE_*`):
+  every handler becomes a route (an API surface, so API 2023 tags apply), its
+  `p_source` is scanned with the PL/SQL rules under that route, and five
+  `ORDS-*` rules cover unprotected handlers, AutoREST without authentication,
+  exposed tables, unpaged collections and unchecked path binds -- see
+  `languages/sql/README.md`.
 - **infra** (no routes, Infrastructure tab): terraform, gitlab_ci,
   iam_policy, shell, repo_files -- see `languages/infra/README.md`.
 - **crypto** (no routes, Infrastructure tab): java (JCA + Bouncy Castle
