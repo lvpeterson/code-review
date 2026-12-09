@@ -48,7 +48,7 @@ EXCUSE_NOTE = ("A comment with an unknown operand sits between GRANT, DENY, REVO
 _EXEC_TRIGGER = r"\bEXEC(?:UTE)?\s*\("
 # every procedure that runs SQL text (RUNNERS in tsql_index.py)
 _SP_TRIGGER = (r"\bsp_(?:executesql|prepare|prepexec|msforeachdb|msforeachtable"
-               r"|add_jobstep|update_jobstep)\b")
+               r"|add_jobstep|update_jobstep|sqlexec|cursoropen|cursorprepare|cursorprepexec)\b")
 
 # Run-time text can be split over literals: 'DR' + 'OP TABLE ' is DROP TABLE. The engine only
 # sees the source, so a trigger for a word in a string lets a join stand between any two
@@ -79,7 +79,8 @@ _T_CRED = (_BOUND + "(?:" + "|".join(_split_word(w) for w in ("PASSWORD", "OLD_P
            + "|@" + _split_word("rmtpassword") + ")")
 # sp_set_session_context in a string (the project facts)
 _T_SSC = _BOUND + _split_word("sp_set_session_context")
-_SP_NONJOB = r"\bsp_(?:executesql|prepare|prepexec|msforeachdb|msforeachtable)\b"
+_SP_NONJOB = (r"\bsp_(?:executesql|prepare|prepexec|msforeachdb|msforeachtable"
+              r"|sqlexec|cursoropen|cursorprepare|cursorprepexec)\b")
 # Task 8: the keywords of the settings, auditing and cryptography rules (the head of a statement, a procedure or a call)
 _T_SPCFG = _BOUND + _split_word("sp_configure")
 _T_TRACE = _BOUND + _split_word("sp_trace_setstatus")
@@ -983,7 +984,7 @@ def _find_hit(match: re.Match, line_idx: int, view: FileView, fam: _Family):
 
 
 _SITE_WORD = re.compile(r"exec(?:ute)?|sp_(?:executesql|prepare|prepexec|msforeachdb|msforeachtable"
-                        r"|add_jobstep|update_jobstep)")
+                        r"|add_jobstep|update_jobstep|sqlexec|cursoropen|cursorprepare|cursorprepexec)")
 
 
 def _is_site(match: re.Match) -> bool:
@@ -2494,7 +2495,7 @@ def _string_mentions(view: FileView, idx, acc: _Keys) -> None:
         _note_call(run, hit, acc)
 
 
-def _executed_texts(view: FileView, idx, acc: _Keys) -> None:
+def _executed_texts(view: FileView, idx, acc: _Keys, signed=None) -> None:
     """Step 4: every text that is run must be fully known (tsql_access.known_chain), or every key is removed: an
     unknown text could set any key. The places: EXEC( ) (also `EXEC (...) AT srv`), every runner of RUNNERS
     (sp_executesql, sp_prepare, sp_prepexec, sp_MSforeachdb and sp_MSforeachtable, the job-step command), and
@@ -2503,6 +2504,8 @@ def _executed_texts(view: FileView, idx, acc: _Keys) -> None:
     read with the same Run as the rules (a name made with CHAR(n) or a split literal is found there)."""
     if view.degraded or tsql_access.stray_exec(view) or tsql_access.unread_runner(view):
         acc.all_gone = True                    # a string or comment that never closes: the text is not read in full
+        if signed is not None:
+            signed.unknown_text()
         return
     ranges = [(a, b, False) for a, b in idx._ex_span]
     for call in idx.calls:
@@ -2514,16 +2517,20 @@ def _executed_texts(view: FileView, idx, acc: _Keys) -> None:
         chain = tsql_access.known_chain(view, s, e)
         if chain is None or (placeholder and "?" in chain.runtext):
             acc.all_gone = True
+            if signed is not None:
+                signed.unknown_text()          # the text could drop a signature, a key or a login
             return
         if id(chain) in seen:
             continue
         seen.add(id(chain))
+        if signed is not None:
+            signed.add_text(view, s, chain.runtext)
         run = chain.run(False)
         for hit in _hits(run, _SSC).values():
             _note_call(run, hit, acc)
 
 
-def _file_facts(view: FileView, acc: _Keys) -> None:
+def _file_facts(view: FileView, acc: _Keys, signed=None) -> None:
     idx = index(view)
     for key, read_only in tsql_access.session_calls(view):
         acc.add(key, read_only)
@@ -2532,7 +2539,7 @@ def _file_facts(view: FileView, acc: _Keys) -> None:
         if texts is None or any("session_context" in t.lower() for t in texts):
             acc.all_gone = True                # EXEC @proc may run sp_set_session_context
     _string_mentions(view, idx, acc)
-    _executed_texts(view, idx, acc)
+    _executed_texts(view, idx, acc, signed)
 
 
 # The views of the files that build_facts has loaded are kept for the scan (ProjectFacts.views), so that a file is
@@ -2564,7 +2571,7 @@ def build_facts(paths: list[Path]) -> ProjectFacts:
             facts.views[str(path)] = (view, lines, long_idx)
         if long_idx or view.degraded or "\ufffd" in text:
             incomplete = True                  # a line the scan skips, an open string or comment, bad bytes
-        _file_facts(view, acc)
+        _file_facts(view, acc, signed)
         signed.add_file(view)
     facts.values["readonly_context_keys"] = acc.result()
     facts.values["signed_assemblies"] = signed.result()

@@ -431,7 +431,7 @@ def test_an_error_in_the_analysis_of_a_file_is_raised(tmp_path, monkeypatch):
     p = tmp_path / "x.sql"
     p.write_text("SELECT 1;\n", encoding="utf-8")
 
-    def boom(view, acc):
+    def boom(view, acc, signed=None):
         raise RuntimeError("analysis failed")
     monkeypatch.setattr(tsql_rules, "_file_facts", boom)
     with pytest.raises(RuntimeError):

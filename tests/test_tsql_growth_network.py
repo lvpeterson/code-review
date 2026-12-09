@@ -100,6 +100,12 @@ SHAPES = {
         (lambda n: proc("  " + "SELECT * FROM t; " * n + "\n"), 250, 1000),
     ("TSQL-DATA-001", "long blank runs and qualifiers after SELECT"):
         (lambda n: proc(("  SELECT" + " " * 40 + "a." * 20 + "b\n") * n), 500, 2000),
+    ("TSQL-DATA-001", "many select lists with a wildcard at the end"):
+        (lambda n: proc("  SELECT a, b, c, d, e, f, g, h, * FROM t;\n" * n), 2000, 8000),
+    ("TSQL-DATA-001", "many select lists with no FROM (the walk stops at 400 tokens)"):
+        (lambda n: proc("  SELECT a, b, c, d, e, f, g, h\n" * n), 1000, 4000),
+    ("TSQL-DATA-001", "many multiplications and counts in a list"):
+        (lambda n: proc("  SELECT a * 2, COUNT(*), (b * c), f(x, y) * 2 FROM t;\n" * n), 2000, 8000),
     ("TSQL-DATA-002", "many names"):
         (lambda n: proc("  SELECT ssn, dob, cvv FROM t;\n" * n), 2000, 8000),
 }
@@ -115,6 +121,10 @@ def test_shape_grows_linearly(rid, shape):
     ("TSQL-DATA-001", lambda n: proc("  SELECT" + " " * n + "a FROM t;\n")),
     ("TSQL-DATA-001", lambda n: proc("  SELECT TOP " + "(" * n + "1" + ")" * n + " * FROM t;\n")),
     ("TSQL-DATA-001", lambda n: proc("  SELECT " + "a." * n + "* FROM t;\n")),
+    ("TSQL-DATA-001", lambda n: proc("  SELECT " + "a, " * n + "b FROM t;\n")),
+    ("TSQL-DATA-001", lambda n: proc("  SELECT " + "(a), " * (n // 2) + "b FROM t;\n")),
+    ("TSQL-DATA-001", lambda n: proc("  SELECT " + "(" * n + "a" + ")" * n + ", b FROM t;\n")),
+    ("TSQL-DATA-001", lambda n: proc("  SELECT a," + " " * n + "b FROM t;\n")),
     ("TSQL-DATA-001", lambda n: proc("  IF EXISTS " + "(" * n + "SELECT * FROM t" + ")" * n + " PRINT 1;\n")),
     ("TSQL-NET-001", lambda n: proc("  EXEC sp_OACreate" + " " * n + "'MSXML2.XMLHTTP', @o OUT;\n  EXEC sp_OAMethod @o, 'send';\n")),
     ("TSQL-NET-002", lambda n: proc("  SELECT a FROM OPENROWSET(" + " " * n + "BULK 'x', SINGLE_CLOB) AS r;\n")),

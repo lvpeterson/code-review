@@ -57,6 +57,12 @@ RUNNERS = {
     "sp_executesql": (("@stmt",), (0,)),
     "sp_prepare": (("@stmt",), (2,)),         # position 0 is always the output handle
     "sp_prepexec": (("@stmt",), (2,)),
+    # the cursor procedures: sp_cursoropen @cursor OUTPUT, @stmt, ...; sp_cursorprepare @handle OUTPUT, @params, @stmt, ...;
+    # sp_cursorprepexec @handle OUTPUT, @cursor OUTPUT, @params, @stmt, ...; sp_sqlexec (undocumented) takes the text first
+    "sp_cursoropen": (("@stmt",), (1,)),
+    "sp_cursorprepare": (("@stmt",), (2,)),
+    "sp_cursorprepexec": (("@stmt",), (3,)),
+    "sp_sqlexec": ((), (0,)),
     "sp_msforeachdb": (("@command1", "@command2", "@command3", "@precommand", "@postcommand"), (0,)),
     "sp_msforeachtable": (("@command1", "@command2", "@command3", "@precommand", "@postcommand"), (0,)),
     # @job_id or @job_name may come first, so the command is at position 4 or 5
@@ -816,7 +822,9 @@ class TsqlIndex:
         self._call_args[pos] = args
         spec = RUNNERS.get(name)
         if spec is not None:
-            if name == "sp_executesql":
+            if name == "sp_sqlexec":
+                sel = args[:1]                      # the first argument, whatever it is called
+            elif name == "sp_executesql":
                 sel = [a for a in args if a.name == "@stmt"][:1] or args[:1]
             else:
                 sel = [a for i, a in enumerate(args)
@@ -953,12 +961,24 @@ class TsqlIndex:
     def _classify(self, a: int, b: int, self_var: str | None) -> str:
         """lit_s, lit_n, null, self, var, quote, concat, cast_s or other, for tokens [a, b).
         A trailing `COLLATE <name>` keeps the operand's shape but never makes it safer: a
-        string-shaped call becomes "cast_s" (a string, unsafe), anything else "other"."""
+        string-shaped call becomes "cast_s" (a string, unsafe), anything else "other"; but a QUOTENAME call stays
+        "quote" with COLLATE and in plain parentheses."""
         toks = self.toks
+        if self._is_quote(a, b):
+            return "quote"                      # `(QUOTENAME(@t))`, `QUOTENAME(@t) COLLATE x`: still quoted
         if b - a >= 4 and toks[b - 2][0] == "word" and toks[b - 2][1] == "COLLATE":
             inner = self._classify_bare(a, b - 2, self_var)
             return "cast_s" if inner in ("cast_s", "quote", "concat") else "other"
         return self._classify_bare(a, b, self_var)
+
+    def _is_quote(self, a: int, b: int) -> bool:
+        """One QUOTENAME call, in plain parentheses (any depth) and with a trailing `COLLATE <name>` (COLLATE does not
+        undo QUOTENAME). Other plain parenthesised operands keep their old kind."""
+        toks = self.toks
+        a, b = self._strip_parens(a, b)
+        if b - a >= 4 and toks[b - 2][0] == "word" and toks[b - 2][1] == "COLLATE":
+            a, b = self._strip_parens(a, b - 2)
+        return b - a >= 4 and toks[a][1] == "QUOTENAME" and self._classify_bare(a, b, None) == "quote"
 
     def _classify_bare(self, a: int, b: int, self_var: str | None) -> str:
         toks = self.toks

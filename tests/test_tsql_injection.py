@@ -270,14 +270,25 @@ def _operand(rng, depth):
     if kind == "case":
         return f"CASE WHEN @p = 'a' THEN {inner} ELSE N'b' END", False
     if kind == "paren":
-        return f"({inner})", False
+        return f"({inner})", _only_quote(inner)
     if kind == "collate":
-        return f"{inner} COLLATE Latin1_General_CI_AS", False
+        return f"{inner} COLLATE Latin1_General_CI_AS", _only_quote(inner)
     if kind == "dbo":
         return f"dbo.f({inner})", False
     if kind == "concat":
         return f"CONCAT({inner}, N'x')", False
     return f"(SELECT TOP 1 {inner} FROM t)", False
+
+
+def _only_quote(text):
+    """QUOTENAME(@p) alone, in plain parentheses or with COLLATE, is still a quoted name (branch fix wave, B)."""
+    while True:
+        if text.endswith(" COLLATE Latin1_General_CI_AS"):
+            text = text[:-len(" COLLATE Latin1_General_CI_AS")]
+        elif text.startswith("(") and text.endswith(")") and text.count("(") == text.count(")"):
+            text = text[1:-1]
+        else:
+            return text == "QUOTENAME(@p)"
 
 
 def _expr(rng, depth):
@@ -828,7 +839,7 @@ def test_collate_after_a_character_conversion_keeps_the_string_shape(tmp_path, c
 
 
 def test_collate_does_not_make_an_operand_safe_or_numeric_only(tmp_path):
-    for e in ("'a' + QUOTENAME(@p) COLLATE x", "'a' + @p COLLATE x", "'a' + CAST(@p AS NVARCHAR(10)) COLLATE x",
+    for e in ("'a' + @p COLLATE x", "'a' + CAST(@p AS NVARCHAR(10)) COLLATE x",
               "'a' + CAST(@id AS NVARCHAR(10)) COLLATE [x]", "'a' + CAST(@id AS NVARCHAR(10)) COLLATE x + 'b'"):
         text = proc(f"  DECLARE @id INT;\n  EXEC({e});\n")
         conf, note = _conf(tmp_path, text, "TSQL-INJ-001")

@@ -47,3 +47,8 @@ def test_signed_assembly_facts_grow_linearly_on_blanks_and_many_from_keys():
     assert_growth(lambda n: "FROM" + " " * (n * 50) + "CERTIFICATEX", run, small=1000, big=4000, slack=0.1)
     assert_growth(lambda n: "FROM CERTIFICATE ASSEMBLY " * n, run, small=1000, big=4000, slack=0.1)
     assert_growth(lambda n: "ADD SIGNATURE TO ASSEMBLY::a BY CERTIFICATE c; " * n, run, small=500, big=2000, slack=0.1)
+    assert_growth(lambda n: "DROP CERTIFICATE k; DROP LOGIN l; DROP SIGNATURE FROM ASSEMBLY::a BY CERTIFICATE c; " * n,
+                  run, small=500, big=2000, slack=0.1)
+    assert_growth(lambda n: "DROP" + " " * (n * 50) + "CERTIFICATEX", run, small=1000, big=4000, slack=0.1)
+    assert_growth(lambda n: "USE d; CREATE ASSEMBLY a FROM 0x00; ADD SIGNATURE TO ASSEMBLY::a BY CERTIFICATE c; " * n,
+                  run, small=500, big=2000, slack=0.1)

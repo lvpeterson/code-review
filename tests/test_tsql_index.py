@@ -167,7 +167,6 @@ def test_chain_is_not_tainted_for_literals_self_and_one_quotename_call():
 
 @pytest.mark.parametrize("expr", [
     "N'a' + QUOTENAME(@p) + @p",
-    "N'a' + QUOTENAME(@p) COLLATE x",
     "N'a' + dbo.QUOTENAME(@p)",
     "N'a' + QUOTENAME(@p) + QUOTENAME(@q) + (@r)",
     "N'a' + QUOTENAME(@p)(1)",

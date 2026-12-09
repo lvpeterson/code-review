@@ -194,7 +194,7 @@ def test_data_forms(rid, pos, neg):
 
 
 def test_data_001_in_a_select_list_only_the_wildcard_counts(tmp_path):
-    assert ids(tmp_path, proc("  SELECT a, * FROM t;\n")) & {"TSQL-DATA-001"} == set()   # not directly after SELECT
+    assert "TSQL-DATA-001" in ids(tmp_path, proc("  SELECT a, * FROM t;\n"))   # any item of the list
     assert "TSQL-DATA-001" in ids(tmp_path, proc("  SELECT * FROM t WHERE a = 1;\n"))
 
 

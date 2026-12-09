@@ -497,7 +497,7 @@ _TSQL_GLOBALS = (
     r"|CPU_BUSY|IDLE|IO_BUSY|PACK_RECEIVED|PACK_SENT|PACKET_ERRORS|MICROSOFTVERSION|REMSERVER"
 )
 _TSQL_PROCS = (
-    r"executesql|configure|OA\w+|addrolemember|addsrvrolemember|dropsrvrolemember|droprolemember"
+    r"executesql|sqlexec|cursoropen|cursorprepare|cursorprepexec|configure|OA\w+|addrolemember|addsrvrolemember|dropsrvrolemember|droprolemember"
     r"|addlogin|droplogin|password|change_users_login|send_dbmail|invoke_external_rest_endpoint"
     r"|execute_external_script|addlinkedserver|addlinkedsrvlogin|droplinkedsrvlogin|addextendedproc"
     r"|dropextendedproc|msforeachtable|msforeachdb|prepare|prepexec|unprepare|serveroption"

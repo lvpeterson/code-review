@@ -201,6 +201,7 @@ _NAME = re.compile(r"[A-Za-z_@#$][\w@#$]*|\[[^\]]{0,128}\]|\"[^\"]{0,128}\"")
 _NUMBER = re.compile(r"[\w@#$.]+")
 _BLANKS = " \t\r\n\f\v"
 _PAREN_CAP = 200
+_LIST_CAP = 400                     # tokens of a select list that are read
 
 
 def _skip(fm: str, i: int) -> int:
@@ -220,7 +221,9 @@ def select_star(view: FileView, pos: int):
     TOP @n, PERCENT, WITH TIES; and it is not the `SELECT *` of `EXISTS (SELECT * ...)` (the parentheses may be
     doubled, and comments may stand between the words). The text read is the fully masked text of the file, one word
     at a time with the blanks skipped by hand (a regex with several optional blank runs in a row is polynomial on a long
-    run of blanks); at most four qualifying names and 200 characters of a TOP( ) are read."""
+    run of blanks); at most four qualifying names and 200 characters of a TOP( ) are read. A `*` or `name.*` at the start of any
+    item of the select list counts (the items are found by the commas at depth 0, up to FROM, INTO or `;`, at most 400
+    tokens); `a * 2` and `COUNT(*)` are not at the start of an item."""
     fm = view.joined_fm
     n = len(fm)
     idx = index(view)
@@ -264,6 +267,31 @@ def select_star(view: FileView, pos: int):
             q = _skip(fm, p + 4)
             if _word(fm, q) == "TIES":
                 p = _skip(fm, q + 4)
+    if _star_item(fm, p, n):
+        return True
+    # the other items of the select list: the text after each comma at depth 0, up to the first FROM, INTO or `;`
+    # at depth 0 (the tokens carry the commas and the parentheses; `*` and `.` are not tokens)
+    match = idx._match
+    nt = len(toks)
+    t = bisect.bisect_left(starts, p)
+    stop = min(nt, t + _LIST_CAP)
+    while t < stop:
+        kind, up, _s, e = toks[t]
+        if kind == "punct":
+            if up == "(":
+                t = match.get(t, nt)
+            elif up == ";":
+                return False
+            elif up == "," and _star_item(fm, _skip(fm, e), n):
+                return True
+        elif kind == "word" and up in ("FROM", "INTO", "GO"):
+            return False
+        t += 1
+    return False
+
+
+def _star_item(fm: str, p: int, n: int) -> bool:
+    """`*` or `name.*` (up to four names) at p, where an item of the select list starts."""
     for _ in range(4):
         if p >= n:
             return False

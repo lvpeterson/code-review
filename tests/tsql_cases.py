@@ -117,7 +117,7 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INJ-001", proc("  EXEC('SELECT * FROM ' + QUOTENAME(@p));\n"), False),
     ("TSQL-INJ-001", proc("  PRINT 'EXEC(''a'' + @p)'; -- EXEC('a' + @p)\n"), False),
     ("TSQL-INJ-001", proc("  EXEC('SELECT ' + QUOTENAME(@p) + @p);\n"), True),
-    ("TSQL-INJ-001", proc("  EXEC('SELECT ' + QUOTENAME(@p) COLLATE x);\n"), True),
+    ("TSQL-INJ-001", proc("  EXEC('SELECT ' + QUOTENAME(@p) COLLATE x);\n"), False),   # COLLATE does not undo QUOTENAME (branch fix wave B)
     ("TSQL-INJ-002", proc("  EXEC sp_executesql N'SELECT ' + @p;\n"), True),
     ("TSQL-INJ-002", proc("  EXEC [sys].[sp_executesql] @stmt = N'SELECT @x', @params = N'@x INT', @x = 1;\n"), False),
     ("TSQL-INJ-003", proc("  DECLARE @sql NVARCHAR(MAX)\n  SET @sql = N'SELECT ' + @p\n  EXEC(@sql)\n"), True),
