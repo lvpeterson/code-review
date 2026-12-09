@@ -82,18 +82,31 @@ SPEC: dict[str, tuple[str, str, tuple]] = {
     "TSQL-INT-001": ("MEDIUM", "REVIEW", ("A08", "A08", None, "api_surface")),
     "TSQL-INT-002": ("MEDIUM", "REVIEW", ("A08", "A08", None, "api_surface")),
     "TSQL-INT-003": ("MEDIUM", "REVIEW", ("A08", "A08", None, "api_surface")),
+    "TSQL-NET-001": ("MEDIUM", "REVIEW", ("A01", "A10", "API7", "always")),
+    "TSQL-NET-002": ("MEDIUM", "REVIEW", ("A01", "A10", "API7", "always")),
+    "TSQL-NET-003": ("MEDIUM", "REVIEW", ("A01", "A01", None, "api_surface")),
+    "TSQL-XSS-001": ("MEDIUM", "REVIEW", ("A05", "A03", None, "api_surface")),
+    "TSQL-DATA-001": ("LOW", "REVIEW", ("A06", "A04", "API3", "api_surface")),
+    "TSQL-DATA-002": ("MEDIUM", "REVIEW", ("A04", "A02", None, "api_surface")),
+    "TSQL-CONSUME-001": ("MEDIUM", "REVIEW", ("A08", "A08", "API10", "always")),
 }
 
 # the category of each rule family (the part of the id between the dialect and the number)
 CATEGORIES = {"INJ": "SQL Injection", "CMD": "Command Execution", "PRIV": "Privilege Escalation",
               "INT": "Code Integrity", "EXC": "Exception Handling", "LOG": "Audit & Logging",
-              "CFG": "Security Misconfiguration", "CRYPTO": "Cryptography", "SC": "Supply Chain"}
+              "CFG": "Security Misconfiguration", "CRYPTO": "Cryptography", "SC": "Supply Chain",
+              "NET": "File & Network Access", "XSS": "Web Output", "DATA": "Data Exposure",
+              "CONSUME": "Untrusted API Consumption"}
 # the rules whose category is not the one of their family (Task 7: the families AUTHZ and CRED hold
 # several categories)
 CATEGORY_BY_ID = {"TSQL-AUTHZ-001": "Execution Context", "TSQL-AUTHZ-002": "Grants", "TSQL-AUTHZ-003": "Grants",
                   "TSQL-AUTHZ-004": "Client-Controlled Identity", "TSQL-AUTHZ-005": "Execution Context",
                   "TSQL-CRED-001": "Hardcoded Credentials", "TSQL-CRED-002": "Hardcoded Credentials",
                   "TSQL-CRED-003": "Password Policy"}
+
+# the call of sp_invoke_external_rest_endpoint that the rows of Task 10 build on
+REST = ("  DECLARE @r NVARCHAR(MAX);\n  EXEC sp_invoke_external_rest_endpoint\n    @url = N'https://api.example.com/x',\n"
+        "    @response = @r OUTPUT;\n")
 
 CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INJ-001", proc("  EXEC('SELECT * FROM t WHERE n = ''' + @p + '''');\n"), True),
@@ -299,6 +312,28 @@ CASES: list[tuple[str, str, bool]] = [
     ("TSQL-INT-003", "DISABLE TRIGGER trg\n  ON dbo.t;\nGO\n", True),
     ("TSQL-INT-003", "ALTER TABLE t NOCHECK CONSTRAINT ALL\nGO\n", True),
     ("TSQL-INT-003", "ENABLE TRIGGER trg ON dbo.t;\nALTER TABLE t WITH CHECK CHECK CONSTRAINT ALL;\nGO\n", False),
+    # -- Task 10: network, mail, data exposure and external responses (the brief's rows) ------------------------
+    ("TSQL-NET-001", proc(REST), True),
+    ("TSQL-NET-001", proc("  EXEC sp_OACreate 'MSXML2.ServerXMLHTTP', @o OUT;\n  EXEC sp_OAMethod @o, 'send';\n"), True),
+    ("TSQL-NET-001", proc("  EXEC sp_OACreate 'Scripting.FileSystemObject', @o OUT;\n  EXEC sp_OAMethod @o, 'open';\n"), False),
+    ("TSQL-NET-002", proc("  SELECT a FROM OPENROWSET('MSOLEDBSQL', 'x', 'SELECT 1');\n"), True),
+    ("TSQL-NET-002", proc("  DECLARE @s NVARCHAR(MAX) = N'SELECT a FROM OPENQUERY(srv, ''' + @p + N''')';\n  EXEC(@s);\n"), True),
+    ("TSQL-NET-002", proc("  SELECT a FROM OPENQUERY(srv, 'SELECT 1');\n  SELECT a FROM OPENROWSET(\n    BULK 'x', SINGLE_CLOB) AS b;\n"), False),
+    ("TSQL-NET-003", "BULK INSERT dbo.t\n  FROM 'x.csv';\nGO\n", True),
+    ("TSQL-NET-003", proc("  EXEC master.sys.xp_dirtree @p;\n"), True),
+    ("TSQL-NET-003", proc("  INSERT INTO dbo.bulk_items (a) VALUES (1);\n"), False),
+    ("TSQL-XSS-001", proc("  DECLARE @h NVARCHAR(MAX) = N'<p>' + @p;\n  EXEC msdb.dbo.sp_send_dbmail @recipients = 'a@example.com',\n    @body = @h,\n    @body_format = 'HTML';\n"), True),
+    ("TSQL-XSS-001", proc("  DECLARE @h NVARCHAR(MAX) = N'<p>' + @p;\n  EXEC msdb.dbo.sp_send_dbmail @body = @h, @body_format = 'TEXT';\n"), False),
+    ("TSQL-XSS-001", proc("  DECLARE @h NVARCHAR(MAX) = N'<p>ok</p>';\n  EXEC msdb.dbo.sp_send_dbmail @body = @h, @body_format = 'HTML';\n"), False),
+    ("TSQL-DATA-001", proc("  SELECT DISTINCT TOP (10) * FROM t;\n"), True),
+    ("TSQL-DATA-001", proc("  IF EXISTS (SELECT * FROM t) SELECT COUNT(*), a * 2 FROM t GROUP BY a;\n"), False),
+    ("TSQL-DATA-002", proc("  SELECT SSN FROM t;\n"), True),
+    ("TSQL-DATA-002", proc("  PRINT 'SSN';\n"), False),
+    ("TSQL-CONSUME-001", proc(REST + "  INSERT INTO t (v)\n  SELECT v FROM OPENJSON(@r) WITH (v INT);\n"), True),
+    ("TSQL-CONSUME-001", proc(REST + "  DECLARE @s NVARCHAR(MAX) = N'x' + @r\n  EXEC(@r)\n"), True),
+    ("TSQL-CONSUME-001", proc(REST + "  IF ISJSON(@r) = 1\n    INSERT INTO t (v) VALUES (@r);\n"), False),
+    ("TSQL-CONSUME-001", proc(REST + "  INSERT INTO t (v) VALUES (LEN(@other));\n"), False),
+    ("TSQL-CONSUME-001", proc(REST + "  IF ISJSON(@other) = 1\n    INSERT INTO t (v) VALUES (@r);\n"), True),
 ]
 
 

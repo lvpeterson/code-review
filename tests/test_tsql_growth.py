@@ -41,7 +41,7 @@ def test_long_line_is_fast(rid):
 GROUPS = {
     "injection, commands and integrity": ("INJ", "CMD", "PRIV", "INT"),
     "errors and logging": ("EXC", "LOG"),
-    "access and credentials": ("AUTHZ", "CRED"),
+    "access, credentials, network and data exposure": ("AUTHZ", "CRED", "NET", "XSS", "DATA", "CONSUME"),
     "settings, audit, cryptography and supply chain": ("CFG", "CRYPTO", "SC"),
 }
 _SETTINGS_GROUP = "settings, audit, cryptography and supply chain"

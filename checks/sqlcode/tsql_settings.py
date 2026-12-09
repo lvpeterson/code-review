@@ -53,11 +53,12 @@ class Text:
     """One statement of masked text: `cm` and `fm` (same length; the statement is [lo, hi)), `open` (more
     text can be added after the statement), `cuts` (offsets of the unknown pieces that stand for text
     that was not read) and `comment_nul(a, b)`: an unknown operand sits in a comment in [a, b)."""
-    __slots__ = ("cm", "fm", "lo", "hi", "open", "cuts", "comment_nul", "cache", "table_fn", "_table")
+    __slots__ = ("cm", "fm", "lo", "hi", "open", "cuts", "comment_nul", "cache", "table_fn", "_table", "source")
 
     def __init__(self, cm: str, fm: str, lo: int, hi: int, open_end: bool = False, cuts=frozenset(),
-                 comment_nul=None, cache=None, table_fn=None):
+                 comment_nul=None, cache=None, table_fn=None, source: str = "code"):
         self.cm, self.fm, self.lo, self.hi = cm, fm, lo, hi
+        self.source = source           # "code", or what the run text is made of: plain, tainted, numeric or unknown
         self.table_fn = table_fn
         self._table = None
         self.open = open_end

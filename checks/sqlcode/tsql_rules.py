@@ -15,8 +15,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from checks.sqlcode.common import in_string, unit_span
-from checks.sqlcode import tsql_access, tsql_errors, tsql_settings, tsql_supply
+from checks.sqlcode.common import PII_COLUMNS, FlowSpec, in_string, reaches_unvalidated_sink, unit_span
+from checks.sqlcode import tsql_access, tsql_errors, tsql_network, tsql_settings, tsql_supply
 from checks.sqlcode.dialect import classify_project
 from checks.sqlcode.engine import (
     POST_CHECKS, FileView, ProjectFacts, Rule, ScanOutcome, SqlHit, build_file_view, scan_files, view_statement_spans,
@@ -102,7 +102,17 @@ _DEPRECATED_NAMES = ("sp_makewebtask", "sp_addlogin", "sp_password", "sp_grantlo
 _T_DEPRECATED = _BOUND + "(?:" + "|".join(_split_word(n) for n in _DEPRECATED_NAMES) + ")"
 _T_SETUSER = _BOUND + _split_word("SETUSER")
 _T_RAISERROR = _BOUND + _split_word("RAISERROR")
-_SITE = _EXEC_TRIGGER + "|" + _SP_TRIGGER
+# Task 10: the keywords of the network, mail and file rules (NET-001..003) and the plain names of the others
+_NET_FILE_NAMES = ("xp_dirtree", "xp_fileexist", "xp_subdirs")
+_T_REST = _BOUND + _split_word("sp_invoke_external_rest_endpoint")
+_T_OAMETHOD = _BOUND + _split_word("sp_OAMethod")
+_T_OPENDS = _BOUND + _split_word("OPENDATASOURCE")
+_T_OPENROWSET = _BOUND + _split_word("OPENROWSET")
+_T_OPENQUERY = _BOUND + _split_word("OPENQUERY")
+_T_BULK = _BOUND + _split_word("BULK")
+_T_FILEFN = _BOUND + "(?:" + "|".join(_split_word(n) for n in _NET_FILE_NAMES) + ")"
+_NOT_WORD = r"(?<![\w@$#])"
+_SITE =_EXEC_TRIGGER + "|" + _SP_TRIGGER
 _SITE_NONJOB = _EXEC_TRIGGER + "|" + _SP_NONJOB
 
 
@@ -514,6 +524,78 @@ RULES: list[Rule] = [
          match_in_strings=True, match_statement=True,
          post_check="tsql_int_003",
          block_note="A trigger is disabled or a constraint is set to NOCHECK here, in code or in SQL text that is run."),
+
+    # -- Network, mail, data exposure and external responses (tsql_network.py; the drivers are below).
+    # CONSUME-001 comes before NET-001: on a call written on one line it is the primary hit ---------------------
+    Rule("TSQL-CONSUME-001", "Untrusted API Consumption", "MEDIUM",
+         "The response of sp_invoke_external_rest_endpoint reaches EXEC, sp_executesql, INSERT, UPDATE or MERGE unvalidated",
+         "(?i)" + _NOT_WORD + "@response(?![\\w@$#])|" + _NOT_WORD + "sp_invoke_external_rest_endpoint(?![\\w@$#])",
+         "Treat the @response of an external call as untrusted input: check it (ISJSON, TRY_CAST, TRY_CONVERT, "
+         + "TRY_PARSE or a validation function) before it is run as SQL or written to a table, and read it with "
+         + "OPENJSON with a typed schema.",
+         confidence="REVIEW",
+         match_statement=True,
+         post_check="tsql_consume_001",
+         block_note="The variable that receives @response is used in EXEC, sp_executesql, INSERT, UPDATE or MERGE "
+                    + "with no validation before it."),
+
+    Rule("TSQL-NET-001", "File & Network Access", "MEDIUM",
+         "Outbound HTTP call (sp_invoke_external_rest_endpoint, or an HTTP object made with sp_OACreate)",
+         "(?i)" + _T_REST + "|" + _T_OAMETHOD + "|" + _SITE,
+         "Outbound HTTP from the database bypasses the controls of the application tier; confirm that the URL is "
+         + "fixed or checked against an allow-list (not built from input) and that the credential is minimal.",
+         confidence="REVIEW",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_net_001",
+         block_note="An outbound HTTP call is made here, directly or in SQL text that is run."),
+
+    Rule("TSQL-NET-002", "File & Network Access", "MEDIUM",
+         "OPENDATASOURCE, OPENROWSET (not BULK) or OPENQUERY in SQL text built from input reaches another server",
+         "(?i)" + _T_OPENDS + "|" + _T_OPENROWSET + "|" + _T_OPENQUERY + "|" + _SITE,
+         "Ad hoc connections and linked-server queries leave the database; confirm that the server, provider and "
+         + "connection string are fixed, not built from input, and that ad hoc distributed queries are needed.",
+         confidence="REVIEW",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_net_002",
+         block_note="A connection to another server is made here, in code or in SQL text that is run."),
+
+    Rule("TSQL-NET-003", "File & Network Access", "MEDIUM",
+         "BULK INSERT, OPENROWSET(BULK ...) or xp_dirtree, xp_fileexist, xp_subdirs reads files",
+         "(?i)" + _T_BULK + "|" + _T_OPENROWSET + "|" + _T_FILEFN + "|" + _SITE,
+         "These read files or directories as the SQL Server service account; confirm that the path is fixed or "
+         + "checked, and that the account can reach only the folder that is needed.",
+         confidence="REVIEW",
+         match_in_strings=True, match_statement=True,
+         post_check="tsql_net_003",
+         block_note="A file or a directory is read here, in code or in SQL text that is run."),
+
+    Rule("TSQL-XSS-001", "Web Output", "MEDIUM",
+         "sp_send_dbmail sends an HTML body built from input",
+         "(?i)" + _NOT_WORD + "sp_send_dbmail(?![\\w@$#])",
+         "The HTML body of a mail is output: HTML-encode every value that is joined into it (there is no built-in "
+         + "encoder; REPLACE the five characters & < > \" '), or send the mail as TEXT.",
+         confidence="REVIEW",
+         match_statement=True,
+         post_check="tsql_xss_001",
+         block_note="@body_format is HTML and @body is built from a non-literal operand."),
+
+    Rule("TSQL-DATA-001", "Data Exposure", "LOW",
+         "SELECT * (every column, also the ones added later)",
+         "(?i)" + _NOT_WORD + "SELECT(?![\\w@$#])",
+         "SELECT * returns every column, including the ones that are added later; name the columns that are "
+         + "needed so that a new sensitive column is not exposed by accident.",
+         confidence="REVIEW",
+         post_check="tsql_data_001",
+         block_note="SELECT * (or SELECT alias.*) outside an EXISTS test."),
+
+    Rule("TSQL-DATA-002", "Data Exposure", "MEDIUM",
+         "A column that holds personal or financial data is used (SSN, card number, date of birth, account number ...)",
+         "(?i)(?<![A-Za-z0-9])(?:" + PII_COLUMNS + ")(?![A-Za-z0-9])",
+         "Sensitive personal and financial columns should be encrypted (Always Encrypted, column encryption) or "
+         + "masked (dynamic data masking); confirm the column is protected and who can read it.",
+         confidence="REVIEW",
+         post_check="tsql_data_002",
+         block_note="A name from the list of personal or financial columns is used."),
 ]
 
 
@@ -1647,7 +1729,23 @@ _EXTSCRIPT = _Family("extscript", "sp_execute_external_script", _T_EXTSCRIPT,
 _DEPRECATED = _Family("deprecated", "(?:" + "|".join(_DEPRECATED_NAMES) + ")", _T_DEPRECATED,
                       words=tuple((n.upper(),) for n in _DEPRECATED_NAMES))
 
+# Task 10 (tsql_network.py): the procedures called by name are read by _name_call; the others like the keywords above
+_REST = _Family("rest", "sp_invoke_external_rest_endpoint", _T_REST, words=(("SP_INVOKE_EXTERNAL_REST_ENDPOINT",),))
+_FILEFN = _Family("filefn", "(?:" + "|".join(_NET_FILE_NAMES) + ")", _T_FILEFN,
+                  words=tuple((n.upper(),) for n in _NET_FILE_NAMES))
+_OAMETHOD = _Family("oamethod", "sp_OAMethod", _T_OAMETHOD, words=(("SP_OAMETHOD",),))
+_OPENDS = _Family("opends", "OPENDATASOURCE", _T_OPENDS, words=(("OPENDATASOURCE",),))
+_OPENROWSET = _Family("openrowset", "OPENROWSET", _T_OPENROWSET, words=(("OPENROWSET",),))
+_OPENQUERY = _Family("openquery", "OPENQUERY", _T_OPENQUERY, words=(("OPENQUERY",),))
+_BULKINS = _Family("bulkins", "BULK~INSERT", _T_BULK, "BULK", words=(("BULK", "INSERT"),))
+
 _SPECS = {
+    "net_001": ((_OAMETHOD, tsql_network.oamethod),),
+    "net_002": ((_OPENDS, tsql_network.call_follows),
+                (_OPENROWSET, lambda t, off, end: tsql_network.openrowset(t, off, end, False)),
+                (_OPENQUERY, tsql_network.openquery)),
+    "net_003": ((_BULKINS, tsql_network.bulk_insert),
+                (_OPENROWSET, lambda t, off, end: tsql_network.openrowset(t, off, end, True))),
     "sc_001": ((_ASSEMBLY, lambda t, off, end: tsql_supply.assembly_permission(t, end)),),
     "sc_004": ((_SETUSER, tsql_supply.setuser), (_RAISERROR, tsql_supply.old_raiserror),
                (_ENDPOINT, tsql_supply.endpoint_soap)),
@@ -1683,8 +1781,11 @@ def _run_text(run: Run, off: int) -> tsql_settings.Text:
     if cuts is None:
         cuts = run.memo["set_cuts"] = frozenset(run.cuts)
     open_end = run.open_end and hi >= last and not _ends_in_semicolon(run.cm, hi)
+    source = run.memo.get("chain", "unknown")        # a run text that no chain made (literals joined as a guess): unknown
+    if source == "plain" and (not run.conclusive or run.cuts or run.open_end):
+        source = "unknown"                           # text that was not read, or that more text can be added to
     return tsql_settings.Text(run.cm, run.fm, lo, hi, open_end, cuts, run.comment_nul, run.memo,
-                              lambda: _run_table(run))
+                              lambda: _run_table(run), source)
 
 
 def _run_table(run: Run) -> tsql_settings.Table:
@@ -1812,7 +1913,8 @@ def _lead(fam: _Family) -> re.Pattern:
 
 
 _SETTINGS_FAMILIES = (_SPCFG, _TRACE, _ALTER_DB, _ALTER_LOGIN, _AUDIT, _SYMKEY, _HASHBYTES, _PWDFN, _PASSPHRASE,
-                      _ENCBY, _PASSWORD, _ASSEMBLY, _DISABLE, _ENDPOINT, _SETUSER, _RAISERROR)
+                      _ENCBY, _PASSWORD, _ASSEMBLY, _DISABLE, _ENDPOINT, _SETUSER, _RAISERROR,
+                      _OAMETHOD, _OPENDS, _OPENROWSET, _OPENQUERY, _BULKINS)
 _LEADS = {fam.key: _lead(fam) for fam in _SETTINGS_FAMILIES}
 
 
@@ -1984,6 +2086,13 @@ def _post_sc_005(match: re.Match, line_idx: int, view: FileView, facts: ProjectF
     arg = idx.arg(call, "@script", 1)
     if arg is None:
         return False
+    return _tainted_arg(view, line_idx, arg)
+
+
+def _tainted_arg(view: FileView, line_idx: int, arg) -> bool:
+    """The argument is a chain with a non-literal operand, or holds a variable that has a tainted assignment in the
+    unit (the reading of TSQL-SC-005, and of @body in TSQL-XSS-001)."""
+    idx = index(view)
     if _report(view, parse_chain(view, arg.start, arg.end)):
         return True
     lo = hi = None
@@ -2013,6 +2122,143 @@ def _post_int_002(match: re.Match, line_idx: int, view: FileView, facts: Project
 
 def _post_int_003(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
     return _settings_post(match, line_idx, view, _SPECS["int_003"])
+
+
+# -- Task 10: network, mail, data exposure and external responses (tsql_network.py) -----------------------------
+def _net1_core(match: re.Match, line_idx: int, view: FileView, specs) -> bool:
+    """TSQL-NET-001: sp_invoke_external_rest_endpoint is called (read like xp_cmdshell), or sp_OAMethod calls open or
+    send in a unit that makes an HTTP object (the judge of tsql_network)."""
+    if _name_call(match, line_idx, view, _REST, "sp_invoke_external_rest_endpoint"):
+        return True
+    return _settings_core(match, line_idx, view, specs)
+
+
+def _net3_core(match: re.Match, line_idx: int, view: FileView, specs) -> bool:
+    """TSQL-NET-003: xp_dirtree, xp_fileexist or xp_subdirs is called, then BULK INSERT and OPENROWSET(BULK."""
+    if _name_call(match, line_idx, view, _FILEFN, _NET_FILE_NAMES):
+        return True
+    return _settings_core(match, line_idx, view, specs)
+
+
+def _post_net_001(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """The state of the unit (does it make an HTTP object) is asked by the judge of sp_OAMethod only, and made from a
+    table that is built once for each file."""
+    tsql_network.use_unit(lambda: tsql_network.unit_state(view, line_idx))
+    try:
+        return _settings_post(match, line_idx, view, _SPECS["net_001"], _net1_core)
+    finally:
+        tsql_network.use_unit(None)
+
+
+def _post_net_002(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["net_002"])
+
+
+def _post_net_003(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    return _settings_post(match, line_idx, view, _SPECS["net_003"], _net3_core)
+
+
+FORMAT_NOTE = "@body_format is not a literal; confirm that the mail is not sent as HTML."
+POSITIONAL_NOTE = ("@body and @body_format are passed by position; the order of the parameters of sp_send_dbmail "
+                   "differs between versions, so confirm which argument is the body and which is the format.")
+_DBMAIL_BODY = (5, 7)           # the position of @body: after @subject, with or without @from_address and @reply_to
+_DBMAIL_FORMAT = (6, 8)
+
+
+def _literal_value(view: FileView, arg) -> str | None:
+    """The text of an argument that is one literal (N'' too), or None."""
+    text = view.joined_cm[arg.start:arg.end].strip()
+    return tsql_network._unquote(text) if tsql_network._LITERAL.fullmatch(text) else None
+
+
+def _post_xss_001(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """TSQL-XSS-001: the @body_format of this sp_send_dbmail call is HTML (the named argument, any case, N'' too; a
+    value that is not a literal is not known, so it is kept as REVIEW) and its @body is a chain with a non-literal
+    operand or a variable that has a tainted assignment in the unit (the reading of TSQL-SC-005). Arguments written
+    by position are read for both orders of the parameters, and the hit is REVIEW."""
+    idx = index(view)
+    call = _own_call(idx, _pos(match, line_idx, view), match)
+    if call is None:
+        return False
+    args = idx.args(call)
+    fmt = idx.arg(call, "@body_format", None)
+    body = idx.arg(call, "@body", None)
+    formats = [fmt] if fmt is not None else [args[i] for i in _DBMAIL_FORMAT if i < len(args) and args[i].name is None]
+    bodies = [body] if body is not None else [args[i] for i in _DBMAIL_BODY if i < len(args) and args[i].name is None]
+    positional = (fmt is None and bool(formats)) or (body is None and bool(bodies))
+    unknown = False
+    html = False
+    for f in formats:
+        value = _literal_value(view, f)
+        if value is None:
+            unknown = True
+        elif value.strip().upper() == "HTML":
+            html = True
+    if not (html or unknown):
+        return False
+    for b in bodies:
+        if _tainted_arg(view, line_idx, b):
+            if positional:
+                view.review_note = POSITIONAL_NOTE
+            elif unknown and not html and view.review_note is None:
+                view.review_note = FORMAT_NOTE
+            return True
+    return False
+
+
+def _post_data_001(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """TSQL-DATA-001: SELECT * (or alias.*), with ALL, DISTINCT or TOP, outside EXISTS (SELECT * ...)."""
+    return tsql_network.select_star(view, _pos(match, line_idx, view))
+
+
+def _post_data_002(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """TSQL-DATA-002: a name from the list of personal or financial columns (in code; strings and comments are masked)."""
+    return True
+
+
+# CONSUME-001: the sinks, the validators and the guards of the response (the index is in common.py)
+_CONSUME_SINK_RE = re.compile(r"(?i)(?<![\w@$#])(?:EXEC(?:UTE)?\s*\(|sp_executesql(?![\w@$#])"
+                              r"|(?:INSERT|UPDATE|MERGE)(?![\w@$#]))")
+_CONSUME_VALIDATOR_RE = re.compile(r"(?i)(?<![\w@$#])(?:ISJSON|TRY_CAST|TRY_CONVERT|TRY_PARSE"
+                                   r"|(?:(?:\[[^\]\n]{1,128}\]|[\w$#]{1,128})\s*\.\s*)?\[?(?:VALIDATE_\w*|IS_VALID\w*)\]?)\s*\(")
+_CONSUME_IDENT_RE = re.compile(r"[@\w$#]+")
+_NO_GUARD_AFTER_RE = re.compile(r"(?!)")          # T-SQL has no `IS JSON` predicate that validates a variable
+_CONSUME_SPEC = FlowSpec("tsql-consume", _CONSUME_SINK_RE, _CONSUME_VALIDATOR_RE, _NO_GUARD_AFTER_RE,
+                         _CONSUME_IDENT_RE)
+_RESPONSE_NAME = re.compile(r"@response\s*=\s*", re.I)
+_REST_NAME = "sp_invoke_external_rest_endpoint"
+_RESPONSE_POSITION = 6        # sp_invoke_external_rest_endpoint @url, @payload, @headers, @method, @timeout, @credential, @response
+_VARIABLE = re.compile(r"@[\w$#@]+")
+
+
+def _post_consume_001(match: re.Match, line_idx: int, view: FileView, facts: ProjectFacts) -> bool:
+    """TSQL-CONSUME-001: the variable that gets the @response (named, or the seventh argument by position) of
+    sp_invoke_external_rest_endpoint is used by a later sink statement in the same unit (EXEC( ), sp_executesql,
+    INSERT, UPDATE, MERGE) without being validated; the search starts at the end of the call
+    (common.reaches_unvalidated_sink: a validator inside the sink covers that use; a validator call outside a sink, between
+    the call and the use, covers it too, wherever it sits in the branches). The hit is on the line of `@response`."""
+    idx = index(view)
+    pos = _pos(match, line_idx, view)
+    cm = view.joined_cm
+    if match.group()[:1] == "@":
+        call = idx.call_at(pos)
+        if call is None or call.name != _REST_NAME or pos < call.args_start:
+            return False
+        arg = idx.arg(call, "@response", None)
+        if arg is None or pos >= arg.start or _RESPONSE_NAME.fullmatch(cm, pos, arg.start) is None:
+            return False
+    else:
+        call = _own_call(idx, pos, match)
+        if call is None or idx.arg(call, "@response", None) is not None:
+            return False
+        args = idx.args(call)
+        if len(args) <= _RESPONSE_POSITION or args[_RESPONSE_POSITION].name is not None:
+            return False
+        arg = args[_RESPONSE_POSITION]
+    var = cm[arg.start:arg.end].strip()
+    if _VARIABLE.fullmatch(var) is None:
+        return False
+    return reaches_unvalidated_sink(view, line_idx, call.end, var, _CONSUME_SPEC)
 
 
 POST_CHECKS.update({
@@ -2058,6 +2304,13 @@ POST_CHECKS.update({
     "tsql_int_001":              _post_int_001,
     "tsql_int_002":              _post_int_002,
     "tsql_int_003":              _post_int_003,
+    "tsql_net_001":              _post_net_001,
+    "tsql_net_002":              _post_net_002,
+    "tsql_net_003":              _post_net_003,
+    "tsql_xss_001":              _post_xss_001,
+    "tsql_data_001":             _post_data_001,
+    "tsql_data_002":             _post_data_002,
+    "tsql_consume_001":          _post_consume_001,
 })
 
 

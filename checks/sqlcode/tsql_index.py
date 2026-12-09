@@ -154,6 +154,9 @@ class Chain:
         if r is None:
             r = self._runs[open_end] = Run(self.runtext, self.segs, self.source, open_end, self.conclusive,
                                            False, self.cuts)
+            # what the chain is made of, for the rules that read only a tainted one (TSQL-NET-002: OPENQUERY)
+            r.memo["chain"] = ("plain" if not self.tainted or (self.shape == "numeric" and self.conclusive)
+                               else "numeric" if self.numeric_only else "tainted")
         return r
 
 

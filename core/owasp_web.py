@@ -208,6 +208,12 @@ _add(["TSQL-CRYPTO-001", "TSQL-CRYPTO-002", "TSQL-CRYPTO-003", "TSQL-CRYPTO-004"
 _add(["TSQL-SC-001", "TSQL-SC-002", "TSQL-SC-003", "TSQL-SC-005"], "A03", "A08", None)
 _add(["TSQL-SC-004"], "A03", "A06", "API9", "always")
 _add(["TSQL-INT-001", "TSQL-INT-002", "TSQL-INT-003"], "A08", "A08", None)
+_add(["TSQL-NET-001", "TSQL-NET-002"], "A01", "A10", "API7", "always")
+_add(["TSQL-NET-003"], "A01", "A01", None)
+_add(["TSQL-XSS-001"], "A05", "A03", None)
+_add(["TSQL-DATA-001"], "A06", "A04", "API3")
+_add(["TSQL-DATA-002"], "A04", "A02", None)
+_add(["TSQL-CONSUME-001"], "A08", "A08", "API10", "always")
 _add(["SQL-COV-001"], "A06", "A04", None)  # coverage gap, not a risk category; excluded from family coverage
 
 # ---------------------------------------------------------------------------
