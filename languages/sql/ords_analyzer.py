@@ -221,31 +221,45 @@ def _pattern_re(pattern: str) -> re.Pattern:
 
 
 def _norm_pattern(p: str) -> str:
+    """The pattern with a leading `/` (ORDS reads `a/b` as `/a/b`). A trailing `/` is kept: it is part of the
+    path."""
     if not p.startswith(("/", "*")):
         p = "/" + p
-    if not p.endswith("*"):
-        p = p.rstrip("/") or "/"
     return p
 
 
-def covers(priv: Privilege, route_path: str, module: str | None) -> bool:
-    """True when the privilege is known to protect the route: one of its patterns matches the route
-    path (`*` stands for any characters; case-sensitive like ORDS), or the route's module is in its
-    module list. An unknown privilege is never said to cover: see OrdsFacts.any_unknown. A pattern is not
-    matched against a path with a `<dynamic>` or `<unknown module>` part (its real value is not known)."""
+def _slash_variants(s: str) -> set[str]:
+    stripped = s.rstrip("/") or "/"
+    return {s, stripped, stripped.rstrip("/") + "/"}
+
+
+def coverage(priv: Privilege, route_path: str, module: str | None) -> str | None:
+    """How the privilege covers the route: "exact" (its module list holds the route's module, or a pattern
+    matches the route path as written: `*` stands for any characters, case-sensitive like ORDS), "slash" (a
+    pattern matches only after a trailing `/` is added or removed on the route or the pattern side: ORDS may
+    not treat those as one path, so this is not coverage), or None. An unknown privilege is never said to
+    cover: see OrdsFacts.any_unknown. A pattern is not matched against a path with a `<dynamic>` or
+    `<unknown module>` part (its real value is not known)."""
     if priv.unknown:
-        return False
+        return None
     if module is not None and module in priv.modules:
-        return True
+        return "exact"
     if DYNAMIC in route_path or UNKNOWN_MODULE in route_path:
-        return False
-    stripped = route_path.rstrip("/") or "/"
-    candidates = {route_path, stripped, stripped.rstrip("/") + "/"}
+        return None
+    slash = False
+    routes_ = _slash_variants(route_path)
     for pat in priv.patterns:
-        rx = _pattern_re(_norm_pattern(pat))
-        if any(rx.fullmatch(c) for c in candidates):
-            return True
-    return False
+        norm = _norm_pattern(pat)
+        if _pattern_re(norm).fullmatch(route_path):
+            return "exact"
+        if not slash:
+            slash = any(_pattern_re(v).fullmatch(r) for v in _slash_variants(norm) for r in routes_)
+    return "slash" if slash else None
+
+
+def covers(priv: Privilege, route_path: str, module: str | None) -> bool:
+    """True when the privilege is known to protect the route (an exact coverage, see `coverage`)."""
+    return coverage(priv, route_path, module) == "exact"
 
 
 # -- Routes -------------------------------------------------------------------------------------------
@@ -295,9 +309,14 @@ def routes(path: Path, root: Path, facts: OrdsFacts) -> list[Route]:
         st = _literal(call.args.get("source_type"))
         dynamic = dyn_path or method is None or unknown_module or dyn_source or module is None
         covering: list[str] = []
+        slash_only: list[str] = []
         for priv in facts.privileges:
-            if covers(priv, route_path, module) and priv.name not in covering:
+            kind = coverage(priv, route_path, module)
+            if kind == "exact" and priv.name not in covering:
                 covering.append(priv.name)
+            elif kind == "slash" and priv.name not in slash_only:
+                slash_only.append(priv.name)
+        slash_only = [n for n in slash_only if n not in covering]
         out.append(Route(
             path=route_path,
             methods=[method.upper() if method is not None else DYNAMIC],
@@ -308,7 +327,8 @@ def routes(path: Path, root: Path, facts: OrdsFacts) -> list[Route]:
             raw_snippet=call.text[:_SNIPPET_MAX],
             meta={"api_surface": True, "ords_source_type": st, "dynamic": dynamic,
                   "dynamic_path": dyn_path or unknown_module or module is None,
-                  "unknown_module": unknown_module, "ords_service": is_service},
+                  "unknown_module": unknown_module, "ords_service": is_service,
+                  "slash_only_privileges": slash_only},
         ))
     return out
 

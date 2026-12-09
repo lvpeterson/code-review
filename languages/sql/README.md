@@ -457,7 +457,11 @@ framework's. A privilege is project-wide: one defined in another file still
 covers a route. It covers a route when a pattern matches the route path
 (`*` stands for any characters, so `/hr/*` covers everything under `/hr/`; there is no other wildcard; case is significant, as in ORDS) or its
 module list names the route's module; `CREATE_PRIVILEGE_MAPPING` adds a pattern
-to a privilege by name.
+to a privilege by name. The match must be exact, trailing `/` included: a
+pattern `/api/emp` does not cover the route `/api/emp/`, nor `/api/emp/` the
+route `/api/emp`, nor `/api/emp/*` the route `/api/emp`. Such a slash-only
+match is not coverage, and the route's `ORDS-AUTH-001` is REVIEW, naming the
+privilege (whether ORDS treats the two paths as one is not decided here).
 
 **Embedded scanning.** A literal `p_source` (often `q'[...]'`) is unescaped,
 scanned with the PL/SQL rules as an anonymous block and the hit lines are mapped
@@ -479,7 +483,7 @@ route may be protected by something the scan cannot read.
 
 | ID | Sev | Conf | What | OWASP 2025 / 2021 / API |
 |---|---|---|---|---|
-| ORDS-AUTH-001 | high | CONFIRM when some privilege is defined but none covers the route; REVIEW when none is defined anywhere, a privilege is unknown or the route is dynamic | handler no privilege protects (in `core.allowlist.MISSING_AUTH_IDS`, so the intentionally-public allowlist works) | A01 / A01 / API5 |
+| ORDS-AUTH-001 | high | CONFIRM when some privilege is defined but none covers the route; REVIEW when none is defined anywhere, a privilege is unknown, the route is dynamic, or a pattern differs from the route only by a trailing `/` | handler no privilege protects (in `core.allowlist.MISSING_AUTH_IDS`, so the intentionally-public allowlist works) | A01 / A01 / API5 |
 | ORDS-AUTHZ-001 | medium | REVIEW | path bind (`:id`) in a `WHERE` with no predicate on a caller identity (`:current_user`, `SYS_CONTEXT('APEX$SESSION','APP_USER')`, `OWA_UTIL`) in the same source | A01 / A01 / API1 |
 | ORDS-CFG-001 | high | CONFIRM | `ENABLE_SCHEMA` / `ENABLE_OBJECT` with `p_auto_rest_auth => FALSE` | A02 / A05 / API8 |
 | ORDS-EXPOSE-001 | medium | REVIEW | `ENABLE_OBJECT` on a table or view: AutoREST exposes every column and full CRUD | A01 / A01 / API3 |
@@ -501,11 +505,12 @@ other three carry the route. Every API tag is `api_surface`.
   to one to its `ORDS.*` equivalent; nothing else about it is special-cased.
 - The positional argument orders of `ENABLE_*` and `DEFINE_*` were checked
   against the ORDS 24.4 PL/SQL package reference. `DEFINE_PRIVILEGE` has three
-  overloads, chosen by the number of positional arguments (7: with modules; 6:
-  patterns, no modules; 5: neither). With 3 or 4 positional arguments, or a
-  named argument after 3 or more, the third or fourth parameter could be
-  patterns, modules or label, so the privilege is unknown: it never covers a
-  route and ORDS-AUTH-001 is REVIEW. Prefer named arguments in scripts you scan.
+  overloads (with modules, 7 parameters; patterns without modules, 6; neither,
+  5) whose later parameters differ in order. A call with 7 positional arguments
+  and no named one is read in full; with 3 to 6 positional arguments (or 7 plus
+  a named one) the overload is ambiguous, so the privilege
+  is unknown: it never covers a route and ORDS-AUTH-001 is REVIEW. Prefer named
+  arguments in scripts you scan.
 - `q'..'` literals outside ORDS handler sources are not understood by the
   PL/SQL masker (an existing limit of the Oracle rules). Inside an ORDS file
   the handler sources are blanked before the PL/SQL scan, so an apostrophe in

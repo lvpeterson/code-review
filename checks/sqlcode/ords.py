@@ -481,6 +481,8 @@ def _auth_confidence(facts, route) -> str:
     is defined elsewhere: the route may be protected by it, so the hit is REVIEW."""
     if route.meta.get("dynamic") or not facts.privileges or facts.any_unknown:
         return REVIEW
+    if route.meta.get("slash_only_privileges"):
+        return REVIEW                    # a pattern differs from the route only by a trailing `/`
     if any(p.unknown for p in facts.privileges):
         return REVIEW
     defined = {p.name for p in facts.privileges if not getattr(p, "mapping", False)}
@@ -496,9 +498,13 @@ def _auth_hits(facts, routes) -> list[tuple]:
             continue
         conf = _auth_confidence(facts, r)
         method = r.methods[0] if r.methods else "?"
+        slash = r.meta.get("slash_only_privileges") or []
         why = ("no privilege defined in the scanned files covers it" if conf == CONFIRM else
                "no privilege covers it, but a privilege (or this route) could not be fully read, or none is "
                "defined in the scanned files, so one defined elsewhere may protect it")
+        if slash:
+            why = ("a pattern of privilege " + ", ".join(f"'{n}'" for n in slash) + " differs from the "
+                   "route only by a trailing `/`, which ORDS may or may not treat as the same path")
         out.append(("ORDS-AUTH-001", conf, r.line,
                     f"ORDS handler {method} {r.path} has no protecting privilege: {why}. Define a "
                     "privilege (ORDS.DEFINE_PRIVILEGE with p_patterns or p_modules) that covers it.", r))

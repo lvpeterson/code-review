@@ -257,7 +257,7 @@ def test_privilege_in_another_file_covers_the_route(tmp_path):
 
 @pytest.mark.parametrize("pattern,covered", [
     ("/hr/*", True), ("/hr/employees/:id", True), ("/hr/employees/*", True), ("/*", True), ("*", True),
-    ("/hr/emp*/:id", True), ("/hr/employees/:id/", True), ("hr/employees/:id", True),
+    ("/hr/emp*/:id", True), ("/hr/employees/:id/", False), ("hr/employees/:id", True),
     ("/HR/*", False), ("/hr/employees", False), ("/hr/dept/*", False), ("/other/*", False), ("/hr/employees/:idx", False),
 ])
 def test_pattern_matching(pattern, covered):
@@ -364,6 +364,68 @@ def test_dynamic_route_is_not_pattern_covered_but_module_covers():
 
 def test_unknown_privilege_never_covers():
     assert not covers(Privilege("p", ["/*"], ["m"], True), "/a", "m")
+
+
+# -- trailing slash: a slash-only match is not coverage ----------------------------------------------------
+@pytest.mark.parametrize("pattern,route,expected", [
+    ("/api/emp", "/api/emp/", False),
+    ("/api/emp/", "/api/emp", False),
+    ("/api/emp/*", "/api/emp", False),
+    ("/api/emp/", "/api/emp/", True),
+    ("/api/emp*", "/api/emp/", True),
+    ("/api/*", "/api/emp/", True),
+    ("/api/emp", "/api/emp", True),
+])
+def test_covers_trailing_slash_is_exact_only(pattern, route, expected):
+    assert covers(Privilege("p", [pattern], [], False), route, None) is expected
+
+
+@pytest.mark.parametrize("pattern,route,kind", [
+    ("/api/emp", "/api/emp/", "slash"),
+    ("/api/emp/", "/api/emp", "slash"),
+    ("/api/emp/*", "/api/emp", "slash"),
+    ("/api/emp/", "/api/emp/", "exact"),
+    ("/api/emp", "/api/emp", "exact"),
+    ("/other", "/api/emp", None),
+])
+def test_coverage_kind(pattern, route, kind):
+    assert oa.coverage(Privilege("p", [pattern], [], False), route, None) == kind
+
+
+def _slash_project(tmp_path, pattern, route_pattern):
+    mod = ("BEGIN\n  ORDS.DEFINE_MODULE('m', '/api/');\n"
+           f"  ORDS.DEFINE_HANDLER('m', '{route_pattern}', 'GET', 'plsql/block', 'begin null; end;');\nEND;\n/\n")
+    priv = (f"BEGIN\n  ORDS.DEFINE_PRIVILEGE(p_privilege_name => 'e.priv', p_roles => owa.vc_arr('r'),\n"
+            f"    p_patterns => owa.vc_arr('{pattern}'));\nEND;\n/\n")
+    w(tmp_path, "mod.sql", mod)
+    w(tmp_path, "priv.sql", priv)
+    out = enumerate_target(tmp_path)
+    return [f for x in out if x.framework == "ords" for f in x.findings if f.check_id == "ORDS-AUTH-001"]
+
+
+@pytest.mark.parametrize("pattern,route_pattern", [("/api/emp", "emp/"), ("/api/emp/", "emp")])
+def test_slash_only_match_is_review_not_confirm(tmp_path, pattern, route_pattern):
+    hits = _slash_project(tmp_path, pattern, route_pattern)
+    assert len(hits) == 1
+    assert "review" in str(hits[0].confidence).lower()
+    assert "trailing `/`" in hits[0].description and "e.priv" in hits[0].description
+
+
+def test_exact_match_has_no_auth_finding(tmp_path):
+    assert _slash_project(tmp_path, "/api/emp/", "emp/") == []
+
+
+def test_uncovered_route_without_slash_match_stays_confirm(tmp_path):
+    hits = _slash_project(tmp_path, "/nope/*", "emp")
+    assert len(hits) == 1 and "review" not in str(hits[0].confidence).lower()
+    assert "trailing" not in hits[0].description
+
+
+def test_exact_and_slash_only_privileges_is_covered(tmp_path):
+    (r,), _ = one_route(tmp_path, MODULE, {"p.sql": (
+        "BEGIN\n  ORDS.DEFINE_PRIVILEGE(p_privilege_name => 'a', p_patterns => owa.vc_arr('/hr/employees/:id'));\n"
+        "  ORDS.DEFINE_PRIVILEGE(p_privilege_name => 'b', p_patterns => owa.vc_arr('/hr/employees/:id/'));\nEND;\n/\n")})
+    assert r.auth_decorators == ["a"] and r.meta["slash_only_privileges"] == ["b"]
 
 
 # -- unreadable files ------------------------------------------------------------------------------------
