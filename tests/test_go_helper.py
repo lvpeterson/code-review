@@ -431,3 +431,39 @@ def test_run_facts_schema_1_document_is_a_mismatch(tmp_path, monkeypatch):
     out = helper.PreflightOutcome(Path("go-ir"), "go", [], None)
     with pytest.raises(PreflightError, match="facts schema mismatch"):
         helper.run_facts(out, tmp_path)
+
+
+def _taint_seconds_arg(tmp_path, monkeypatch, value):
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        if cmd[1:3] == ["env", "-json"]:
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"schema_version": 2}), "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    if value is None:
+        monkeypatch.delenv(helper.TAINT_SECONDS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(helper.TAINT_SECONDS_ENV, value)
+    helper.run_facts(helper.PreflightOutcome(Path("go-ir"), "go", [], None), tmp_path)
+    cmd = calls[-1]
+    return cmd[cmd.index("--taint-seconds") + 1]
+
+
+@pytest.mark.parametrize("value, expected, warns", [
+    (None, "300", False),   # unset: the default, silently
+    ("", "300", True),
+    ("x", "300", True),
+    ("-1", "300", True),
+    ("1.5", "300", True),
+    ("60 ", "300", True),
+    ("0", "0", False),      # unlimited
+    ("60", "60", False),
+    ("99999999999999999999", "10000000", False),  # clamped, never overflows the helper's int
+])
+def test_run_facts_passes_the_taint_budget(tmp_path, monkeypatch, capsys, value, expected, warns):
+    assert _taint_seconds_arg(tmp_path, monkeypatch, value) == expected
+    err = capsys.readouterr().err
+    assert (helper.TAINT_SECONDS_ENV in err) is warns

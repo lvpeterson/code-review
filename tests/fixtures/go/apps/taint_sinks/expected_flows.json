@@ -1,0 +1,477 @@
+[
+  {
+    "class": "sql",
+    "source": {
+      "kind": "request",
+      "api": "(echo.Context).QueryParam",
+      "file": "echoapp/handlers.go",
+      "line": 13
+    },
+    "sink": {
+      "api": "(*sql.DB).Query",
+      "file": "echoapp/handlers.go",
+      "line": 14,
+      "arg": 0,
+      "function": "example.test/taint_sinks/echoapp.VulnSQL"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name"
+  },
+  {
+    "class": "xss_write",
+    "source": {
+      "kind": "request",
+      "api": "(echo.Context).QueryParam",
+      "file": "echoapp/handlers.go",
+      "line": 19
+    },
+    "sink": {
+      "api": "(echo.Context).HTML",
+      "file": "echoapp/handlers.go",
+      "line": 20,
+      "arg": 1,
+      "function": "example.test/taint_sinks/echoapp.VulnXSS"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name"
+  },
+  {
+    "class": "redirect",
+    "source": {
+      "kind": "request",
+      "api": "(echo.Context).QueryParam",
+      "file": "echoapp/handlers.go",
+      "line": 30
+    },
+    "sink": {
+      "api": "(echo.Context).Redirect",
+      "file": "echoapp/handlers.go",
+      "line": 31,
+      "arg": 1,
+      "function": "example.test/taint_sinks/echoapp.VulnRedirect"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name"
+  },
+  {
+    "class": "sql",
+    "source": {
+      "kind": "request",
+      "api": "(*fiber.Ctx).Query",
+      "file": "fiberapp/handlers.go",
+      "line": 13
+    },
+    "sink": {
+      "api": "(*sql.DB).Query",
+      "file": "fiberapp/handlers.go",
+      "line": 14,
+      "arg": 0,
+      "function": "example.test/taint_sinks/fiberapp.VulnSQL"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name"
+  },
+  {
+    "class": "xss_write",
+    "source": {
+      "kind": "request",
+      "api": "(*fiber.Ctx).Query",
+      "file": "fiberapp/handlers.go",
+      "line": 19
+    },
+    "sink": {
+      "api": "(*fiber.Ctx).SendString",
+      "file": "fiberapp/handlers.go",
+      "line": 20,
+      "arg": 0,
+      "function": "example.test/taint_sinks/fiberapp.VulnXSS"
+    },
+    "via_unknown": false,
+    "detail": "content_type_unknown",
+    "resolution": "name"
+  },
+  {
+    "class": "redirect",
+    "source": {
+      "kind": "request",
+      "api": "(*fiber.Ctx).Query",
+      "file": "fiberapp/handlers.go",
+      "line": 30
+    },
+    "sink": {
+      "api": "(*fiber.Ctx).Redirect",
+      "file": "fiberapp/handlers.go",
+      "line": 31,
+      "arg": 0,
+      "function": "example.test/taint_sinks/fiberapp.VulnRedirect"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name"
+  },
+  {
+    "class": "sql",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Query",
+      "file": "ginapp/handlers.go",
+      "line": 13
+    },
+    "sink": {
+      "api": "(*sql.DB).Query",
+      "file": "ginapp/handlers.go",
+      "line": 14,
+      "arg": 0,
+      "function": "example.test/taint_sinks/ginapp.VulnSQL"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name"
+  },
+  {
+    "class": "xss_write",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Query",
+      "file": "ginapp/handlers.go",
+      "line": 18
+    },
+    "sink": {
+      "api": "(*gin.Context).String",
+      "file": "ginapp/handlers.go",
+      "line": 19,
+      "arg": 2,
+      "function": "example.test/taint_sinks/ginapp.VulnXSS"
+    },
+    "via_unknown": false,
+    "detail": "content_type_unknown",
+    "resolution": "name"
+  },
+  {
+    "class": "redirect",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Query",
+      "file": "ginapp/handlers.go",
+      "line": 29
+    },
+    "sink": {
+      "api": "(*gin.Context).Redirect",
+      "file": "ginapp/handlers.go",
+      "line": 30,
+      "arg": 1,
+      "function": "example.test/taint_sinks/ginapp.VulnRedirect"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name"
+  },
+  {
+    "class": "sql",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 39
+    },
+    "sink": {
+      "api": "(*sql.DB).Query",
+      "file": "nethttp/handlers.go",
+      "line": 40,
+      "arg": 0,
+      "function": "example.test/taint_sinks/nethttp.VulnSQL"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "type"
+  },
+  {
+    "class": "command",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 49
+    },
+    "sink": {
+      "api": "exec.Command",
+      "file": "nethttp/handlers.go",
+      "line": 50,
+      "arg": 1,
+      "function": "example.test/taint_sinks/nethttp.VulnCommand"
+    },
+    "via_unknown": false,
+    "detail": "shell",
+    "resolution": "type"
+  },
+  {
+    "class": "nosql",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 59
+    },
+    "sink": {
+      "api": "(*mongo.Collection).Find",
+      "file": "nethttp/handlers.go",
+      "line": 60,
+      "arg": 1,
+      "function": "example.test/taint_sinks/nethttp.VulnNoSQL"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name"
+  },
+  {
+    "class": "ldap",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 69
+    },
+    "sink": {
+      "api": "ldap.NewSearchRequest",
+      "file": "nethttp/handlers.go",
+      "line": 70,
+      "arg": 6,
+      "function": "example.test/taint_sinks/nethttp.VulnLDAP"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name"
+  },
+  {
+    "class": "template",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 81
+    },
+    "sink": {
+      "api": "(*template.Template).Parse",
+      "file": "nethttp/handlers.go",
+      "line": 82,
+      "arg": 0,
+      "function": "example.test/taint_sinks/nethttp.VulnTemplate"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "type"
+  },
+  {
+    "class": "xss_html",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 91
+    },
+    "sink": {
+      "api": "html/template.HTML",
+      "file": "nethttp/handlers.go",
+      "line": 92,
+      "arg": 0,
+      "function": "example.test/taint_sinks/nethttp.VulnXSSHTML"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "type"
+  },
+  {
+    "class": "xss_context",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 101
+    },
+    "sink": {
+      "api": "html/template.JS",
+      "file": "nethttp/handlers.go",
+      "line": 102,
+      "arg": 0,
+      "function": "example.test/taint_sinks/nethttp.VulnXSSContext"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "type"
+  },
+  {
+    "class": "xss_text_template",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 111
+    },
+    "sink": {
+      "api": "(*template.Template).Execute",
+      "file": "nethttp/handlers.go",
+      "line": 112,
+      "arg": 1,
+      "function": "example.test/taint_sinks/nethttp.VulnTextTemplate"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "type"
+  },
+  {
+    "class": "xss_write",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 121
+    },
+    "sink": {
+      "api": "fmt.Fprint",
+      "file": "nethttp/handlers.go",
+      "line": 122,
+      "arg": 1,
+      "function": "example.test/taint_sinks/nethttp.VulnWrite"
+    },
+    "via_unknown": false,
+    "detail": "content_type_unknown",
+    "resolution": "type"
+  },
+  {
+    "class": "path",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 132
+    },
+    "sink": {
+      "api": "os.Open",
+      "file": "nethttp/handlers.go",
+      "line": 133,
+      "arg": 0,
+      "function": "example.test/taint_sinks/nethttp.VulnPath"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "type"
+  },
+  {
+    "class": "redirect",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 142
+    },
+    "sink": {
+      "api": "http.Redirect",
+      "file": "nethttp/handlers.go",
+      "line": 143,
+      "arg": 2,
+      "function": "example.test/taint_sinks/nethttp.VulnRedirect"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "type"
+  },
+  {
+    "class": "redirect",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 147
+    },
+    "sink": {
+      "api": "(http.Header).Set",
+      "file": "nethttp/handlers.go",
+      "line": 148,
+      "arg": 1,
+      "function": "example.test/taint_sinks/nethttp.VulnRedirectHeader"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "type"
+  },
+  {
+    "class": "ssrf",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 158
+    },
+    "sink": {
+      "api": "http.Get",
+      "file": "nethttp/handlers.go",
+      "line": 159,
+      "arg": 0,
+      "function": "example.test/taint_sinks/nethttp.VulnSSRF"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "type"
+  },
+  {
+    "class": "log",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 168
+    },
+    "sink": {
+      "api": "log.Printf",
+      "file": "nethttp/handlers.go",
+      "line": 169,
+      "arg": 1,
+      "function": "example.test/taint_sinks/nethttp.VulnLog"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "type"
+  },
+  {
+    "class": "deser",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/handlers.go",
+      "line": 178
+    },
+    "sink": {
+      "api": "yaml.Unmarshal",
+      "file": "nethttp/handlers.go",
+      "line": 180,
+      "arg": 0,
+      "function": "example.test/taint_sinks/nethttp.VulnDeser"
+    },
+    "via_unknown": true,
+    "detail": null,
+    "resolution": "name"
+  },
+  {
+    "class": "sql",
+    "source": {
+      "kind": "outbound",
+      "api": "(*http.Response).Body",
+      "file": "nethttp/handlers.go",
+      "line": 195
+    },
+    "sink": {
+      "api": "(*sql.DB).Exec",
+      "file": "nethttp/handlers.go",
+      "line": 196,
+      "arg": 0,
+      "function": "example.test/taint_sinks/nethttp.VulnOutbound"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "type"
+  }
+]

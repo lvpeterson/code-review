@@ -2,7 +2,7 @@
 
 Go front end for the Go analyzers. A Go program built on `go/packages` that
 prints facts (routers, routes, middleware, functions) as JSON; the Python
-package under `languages/go/` consumes them. Fact schema v1.
+package under `languages/go/` consumes them. Fact schema v2.
 
 CLI contract: `go-ir probe` and `go-ir facts --root R --tables T [--skip DIR]...`
 print one JSON document on stdout (fact schema v1, `languages/go/data/facts.schema.json`);
@@ -16,7 +16,7 @@ Commands:
 
 - `go-ir probe` -- prints `{"schema_version": 1, "go_version": "...", "ok": true}`;
   exit 3 if `go env GOVERSION` fails.
-- `go-ir facts --root R --tables T [--skip DIR]...` -- loads every Go module under
+- `go-ir facts --root R --tables T [--skip DIR]... [--taint-seconds N] [--taint-steps N]` -- loads every Go module under
   R (`go.mod` outside `vendor/`, `testdata/` and hidden directories; one load
   from R when it has a `go.work`) with `go/packages` and prints the fact
   document: modules, functions, unresolved modules (imports that did not
@@ -79,6 +79,43 @@ limited (`types unresolved`) and a note says `taint limited to single functions
 in: <packages>`. A package that still cannot be built (syntax errors) has all
 its functions limited. A panic while creating, building or collecting one
 package limits and names only that package (`analysis failed`).
+
+## Taint flows, sink conditions and budgets
+
+`facts` also prints `flows` and `limited_functions` (`internal/taint`). `taint.Emit` turns the engine's flows into
+fact flows, sorted by sink file, sink line, class, source file and source line. Each catalog sink row has a `when`
+condition; a flow is removed only when the condition is PROVEN not to apply, and whatever cannot be decided keeps
+the flow:
+
+- `string_only` (gorm, squirrel): applies when the first condition argument is a string, or an interface whose
+  value is not provably something else (a struct, map, number).
+- `map_keys` (squirrel `SetMap`): only the keys are SQL; a map literal with constant keys is dropped.
+- `select_columns` (gorm `Select`): the variadic arguments are bound when the constant first argument has as many
+  `?` as there are arguments, or `@name` placeholders.
+- `shell_aware` (`os/exec`): never removes a flow; `detail: "shell"` when the program is `sh`, `bash`, `cmd`,
+  `powershell` or `pwsh` and a non-constant argument follows a constant `-c`, `/c` or `-Command`.
+- `html_response`: dropped only when the same function sets a constant non-HTML content type (`Header().Set`,
+  gin `Header`, fiber `Set`/`Type`) on every path before the write, nothing wrote to the response before it and
+  nothing in between passes the response to other code. A constant HTML type keeps the flow with `detail: null`;
+  anything else (none, another function, not constant) keeps it with `detail: "content_type_unknown"`.
+  `Add` and `Del` of Content-Type never count; a type set by the call itself (`Blob`, `Data`) proves nothing,
+  because the frameworks keep an earlier header.
+- `response_writer` (`fmt.Fprint*`, `io.WriteString`, `text/template` `Execute*`): dropped when the writer is
+  provably a file, buffer or builder. `fmt.Fprint*` and `io.WriteString` must also pass `html_response`.
+- `interface_target` (`gob`, `yaml.v2`): kept when the target type holds an interface at any depth (or has its own
+  decoder); an undetermined target keeps the flow with `via_unknown`; every kept yaml flow is `via_unknown`.
+- `nosql_filter` (mongo, mgo): dropped only for a literal document (map, list or struct) with constant keys, no
+  `$where`, `$expr`, `$function` or `$accumulator` key at any depth, and only scalar values.
+- `location_header`: a constant header name other than `Location` drops the flow; a name that is not constant keeps
+  it with `via_unknown`.
+
+`--taint-seconds N` (default 300, 0 is unlimited) is the time budget per module (a scan root with several modules
+gets N seconds for each); `--taint-steps N` (default 0, unlimited) limits solver steps and is meant for tests.
+`languages/go/helper.py` passes 300, or `CODE_REVIEW_GO_TAINT_SECONDS` when it is a whole number of 0 or more;
+anything else falls back to 300 with a warning. When a budget runs out, the flows already found are kept, every
+function in an unfinished component and its callers is listed in `limited_functions` (`taint budget reached`) and
+one note names their packages. A panic in the build or the solver does the same with the reason `analysis failed`.
+Routes and auth facts are still printed and the exit code stays 0.
 
 ## Tests
 

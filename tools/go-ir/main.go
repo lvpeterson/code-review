@@ -11,11 +11,16 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
+
+	"golang.org/x/tools/go/ssa"
 
 	"github.com/appsec-review/go-ir/internal/facts"
 	"github.com/appsec-review/go-ir/internal/load"
 	"github.com/appsec-review/go-ir/internal/routes"
+	"github.com/appsec-review/go-ir/internal/ssair"
 	"github.com/appsec-review/go-ir/internal/tables"
+	"github.com/appsec-review/go-ir/internal/taint"
 )
 
 func main() {
@@ -62,17 +67,25 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 // runFacts prints the fact document for the modules under --root. Load
 // problems become diagnostics; the exit code is 0 unless the command line or
 // the tables file is unusable.
-func runFacts(args []string) int {
+func runFacts(args []string) int { return runFactsTo(os.Stdout, args, nil) }
+
+// defaultTaintSeconds is the taint budget of one module when --taint-seconds is not given.
+const defaultTaintSeconds = 300
+
+// runFactsTo is runFacts with the output stream and a fault hook (tests only) as parameters.
+func runFactsTo(out io.Writer, args []string, fault func(fn *ssa.Function, n int)) int {
 	fs := flag.NewFlagSet("facts", flag.ContinueOnError)
 	root := fs.String("root", "", "scan root")
 	tablesPath := fs.String("tables", "", "path to go_tables.json")
 	var skip multiFlag
 	fs.Var(&skip, "skip", "directory (relative to root) to leave out; repeatable")
+	taintSeconds := fs.Int("taint-seconds", defaultTaintSeconds, "taint time budget per module in seconds (0 is unlimited)")
+	taintSteps := fs.Int("taint-steps", 0, "taint step budget (0 is unlimited; for tests)")
 	if err := fs.Parse(args); err != nil {
 		return 64
 	}
-	if *root == "" || *tablesPath == "" {
-		fmt.Fprintln(os.Stderr, "usage: go-ir facts --root R --tables T [--skip DIR]...")
+	if *root == "" || *tablesPath == "" || *taintSeconds < 0 || *taintSteps < 0 {
+		fmt.Fprintln(os.Stderr, "usage: go-ir facts --root R --tables T [--skip DIR]... [--taint-seconds N] [--taint-steps N]")
 		return 64
 	}
 	tbl, err := tables.Read(*tablesPath)
@@ -89,6 +102,8 @@ func runFacts(args []string) int {
 	funcs := prog.Functions()
 	rs := routes.Extract(prog, tbl)
 	notes := append(append([]string{}, prog.Notes...), rs.Notes...)
+	tout := analyzeTaint(prog, tbl, *taintSeconds, *taintSteps, fault)
+	notes = append(notes, tout.Notes...)
 	doc := facts.Document{
 		SchemaVersion:     facts.SchemaVersion,
 		Producer:          "go-ir",
@@ -102,12 +117,46 @@ func runFacts(args []string) int {
 		MiddlewareUses:    orEmpty(rs.Uses),
 		RootWrappers:      orEmpty(rs.Wrappers),
 		Notes:             orEmpty(notes),
+		Flows:             tout.Flows,
+		LimitedFunctions:  tout.Limited,
 	}
-	if err := writeDocument(os.Stdout, doc); err != nil {
+	if err := writeDocument(out, doc); err != nil {
 		fmt.Fprintf(os.Stderr, "go-ir: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// taintBudget turns the flags into a budget. The time limit is per module: a scan root with several modules
+// gets that many times the seconds, because one analysis covers them all.
+func taintBudget(seconds, steps, modules int) taint.Budget {
+	b := taint.Budget{Steps: steps}
+	if seconds > 0 {
+		if modules < 1 {
+			modules = 1
+		}
+		b.Deadline = time.Now().Add(time.Duration(seconds) * time.Duration(modules) * time.Second)
+	}
+	return b
+}
+
+// analyzeTaint builds the SSA program and runs the taint engine. Whatever goes wrong in either, the facts that
+// do not depend on it (routes, auth) are still printed: the failure becomes limited functions and a note.
+func analyzeTaint(prog *load.Program, tbl *tables.Tables, seconds, steps int, fault func(fn *ssa.Function, n int)) (out taint.Output) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			out = taint.Output{Notes: []string{fmt.Sprintf("taint analysis failed: %v", rec)}}
+			for _, f := range prog.Functions() {
+				out.Limited = append(out.Limited, facts.LimitedFunction{Function: f.ID, File: f.File, StartLine: f.StartLine,
+					EndLine: f.EndLine, Reason: "analysis failed"})
+			}
+		}
+	}()
+	r := ssair.Build(prog)
+	// the clock starts when the engine does: building the SSA program is not part of the taint budget
+	out = taint.Analyze(r, tbl, taint.Options{Budget: taintBudget(seconds, steps, len(prog.Modules)), BeforeAnalyze: fault})
+	out.Notes = append(append([]string{}, r.Notes...), out.Notes...)
+	return out
 }
 
 // writeDocument encodes the fact document with every array present, never null.

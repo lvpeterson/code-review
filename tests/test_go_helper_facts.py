@@ -224,3 +224,47 @@ def test_helper_router_creation_seq_is_on_the_same_counter(go_helper, apps):
     use = doc["middleware_uses"][0]
     assert root["seq"] is not None and group["seq"] is not None
     assert root["seq"] < routes["/health"]["seq"] < group["seq"] < use["seq"] < routes["/orders/:id"]["seq"]
+
+
+def _taint_sinks_flows(doc):
+    keep = lambda f: {  # noqa: E731 - the part of a flow that expected_flows.json pins (hops are not)
+        "class": f["class"],
+        "source": {k: f["source"][k] for k in ("kind", "api", "file", "line")},
+        "sink": {k: f["sink"][k] for k in ("api", "file", "line", "arg", "function")},
+        "via_unknown": f["via_unknown"], "detail": f["detail"], "resolution": f["resolution"],
+    }
+    return [keep(f) for f in doc["flows"]]
+
+
+def test_taint_sinks_flows_match_expected_and_validate(go_helper, apps):
+    doc = _facts(go_helper, apps / "taint_sinks")
+    jsonschema.validate(doc, SCHEMA)
+    expected = json.loads((apps / "taint_sinks" / "expected_flows.json").read_text(encoding="utf-8"))
+    assert _taint_sinks_flows(doc) == expected
+    assert doc["limited_functions"] == []
+    assert not any(".Safe" in (f["sink"]["function"] or "") for f in doc["flows"])
+    assert doc["routes"], "route facts are still emitted"
+    assert _taint_sinks_flows(_facts(go_helper, apps / "taint_sinks")) == expected  # same output twice
+
+
+def test_taint_budget_keeps_routes_and_exits_zero(go_helper, apps):
+    import subprocess
+    root = apps / "taint_sinks"
+    cmd = [str(go_helper), "facts", "--root", str(root), "--tables", str(helper.TABLES_PATH)]
+    full = json.loads(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout)
+    proc = subprocess.run(cmd + ["--taint-steps", "1"], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    doc = json.loads(proc.stdout)
+    jsonschema.validate(doc, SCHEMA)
+    for key in ("routes", "routers", "middleware_uses", "root_wrappers"):
+        assert doc[key] == full[key]
+    assert doc["limited_functions"]
+    assert {f["reason"] for f in doc["limited_functions"]} == {"taint budget reached"}
+    assert len([n for n in doc["notes"] if n.startswith("taint budget reached in: ")]) == 1
+
+
+def test_taint_nodeps_flows_are_all_by_name(go_helper, apps):
+    doc = _facts(go_helper, apps / "taint_nodeps")
+    jsonschema.validate(doc, SCHEMA)
+    assert doc["flows"]
+    assert {f["resolution"] for f in doc["flows"]} == {"name"}

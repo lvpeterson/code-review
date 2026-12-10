@@ -30,6 +30,10 @@ DEGRADED_REASON = (
     "(no types, single-function data flow); findings may be incomplete and are marked REVIEW."
 )
 
+TAINT_SECONDS_ENV = "CODE_REVIEW_GO_TAINT_SECONDS"
+DEFAULT_TAINT_SECONDS = 300
+_MAX_TAINT_SECONDS = 10**7  # about 115 days: keeps the value inside the helper's int
+
 _SKIP_DIRS = {"vendor", "testdata", ".git", "node_modules"}
 _STRIP_ENV = ("GOINSECURE", "GONOSUMDB", "GONOSUMCHECK", "GOPRIVATE", "GONOPROXY")
 
@@ -309,6 +313,24 @@ def preflight(target: Path, allow_degraded: bool) -> PreflightOutcome:
     return PreflightOutcome(binary, go, dirs, reason)
 
 
+def taint_seconds(environ: Mapping[str, str] | None = None) -> int:
+    """Per-module taint budget in seconds for `go-ir facts --taint-seconds`.
+
+    CODE_REVIEW_GO_TAINT_SECONDS counts when it is a whole number of 0 or more (0 is unlimited). An unset
+    variable gives the default silently; anything else (empty, text, negative, a decimal) gives the default
+    with a warning on stderr.
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get(TAINT_SECONDS_ENV)
+    if raw is None:
+        return DEFAULT_TAINT_SECONDS
+    if re.fullmatch(r"[0-9]+", raw):
+        return min(int(raw), _MAX_TAINT_SECONDS)
+    print(f"warning: {TAINT_SECONDS_ENV}={raw!r} is not a whole number of seconds (0 or more); "
+          f"using {DEFAULT_TAINT_SECONDS}.", file=sys.stderr)
+    return DEFAULT_TAINT_SECONDS
+
+
 def run_facts(outcome: PreflightOutcome, target: Path, timeout: int = 1800) -> dict:
     """Run `go-ir facts` hermetically on target and return the decoded fact document."""
     if outcome.binary is None or outcome.go is None:
@@ -332,7 +354,8 @@ def run_facts(outcome: PreflightOutcome, target: Path, timeout: int = 1800) -> d
     try:
         with tempfile.TemporaryDirectory(prefix="go-ir-cache-") as gocache:
             env = hermetic_env(os.environ, Path(gocache), host, use_workspace, vendored)
-            cmd = [str(Path(outcome.binary).resolve()), "facts", "--root", str(target), "--tables", str(TABLES_PATH)]
+            cmd = [str(Path(outcome.binary).resolve()), "facts", "--root", str(target), "--tables", str(TABLES_PATH),
+                   "--taint-seconds", str(taint_seconds())]
             for d in outcome.degraded_dirs:
                 cmd += ["--skip", d]
             proc = subprocess.run(cmd, env=env, cwd=target, capture_output=True, timeout=timeout)
