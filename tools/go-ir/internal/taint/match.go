@@ -82,6 +82,9 @@ func namedOf(t types.Type) *types.Named {
 
 // pointerish reports whether values of the type share their contents when copied.
 func pointerish(t types.Type) bool {
+	if isReflectValue(t) {
+		return true // a reflect.Value stands for the thing it points at: its setters write there
+	}
 	switch types.Unalias(t).Underlying().(type) {
 	case *types.Pointer, *types.Slice, *types.Map, *types.Chan, *types.Interface, *types.Signature:
 		return true
@@ -107,6 +110,12 @@ func isNumericClean(t types.Type) bool {
 		return false
 	}
 	return true
+}
+
+// isIntegerType reports whether the type is an integer type, byte and rune included.
+func isIntegerType(t types.Type) bool {
+	b, ok := types.Unalias(t).Underlying().(*types.Basic)
+	return ok && b.Info()&types.IsInteger != 0
 }
 
 func isErrorType(t types.Type) bool {
@@ -210,4 +219,10 @@ func fieldName(t types.Type, i int) string {
 		return st.Field(i).Name()
 	}
 	return ""
+}
+
+// isReflectValue reports whether t is reflect.Value.
+func isReflectValue(t types.Type) bool {
+	n, ok := types.Unalias(t).(*types.Named)
+	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "reflect" && n.Obj().Name() == "Value"
 }

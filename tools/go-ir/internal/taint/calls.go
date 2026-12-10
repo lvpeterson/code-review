@@ -59,7 +59,7 @@ func (a *fa) evalCall(c ssa.CallInstruction, blk *ssa.BasicBlock) {
 		if len(t.Blocks) > 0 {
 			a.applyBody(c, t, args, argTypes, valFact, res)
 		} else {
-			a.applyNoBody(c, a.w.identify(t), args, argTypes, res)
+			a.noBody(c, a.w.identify(t), args, argTypes, res)
 		}
 	}
 	if len(site.targets) == 0 {
@@ -67,7 +67,7 @@ func (a *fa) evalCall(c ssa.CallInstruction, blk *ssa.BasicBlock) {
 		if common.IsInvoke() {
 			id = a.w.identifyObj(common.Method)
 		}
-		a.applyNoBody(c, id, args, argTypes, res)
+		a.noBody(c, id, args, argTypes, res)
 	}
 	if site.ifaceUnknown {
 		a.unknownEffect(c, false, args, argTypes, res)
@@ -175,7 +175,14 @@ func (a *fa) readAtSub(ls *LabelSet, sub string) []placed {
 }
 
 func (a *fa) combine(m, l *Label, rec hopRec) *Label {
-	nl := &Label{Origin: m.Origin, Cleaned: m.Cleaned | l.Cleaned, ViaUnknown: m.ViaUnknown || l.ViaUnknown, Stub: m.Stub || l.Stub, hops: m.hops}
+	// m is what the caller passes, l is what the callee does with it. Cleaning that only came from an integer
+	// type in the caller does not count where the callee turned the value back into text, a byte or a rune.
+	hardL := l.Cleaned &^ l.soft
+	hard := ((m.Cleaned &^ m.soft) &^ l.unclean) | hardL
+	soft := (((m.soft &^ l.drop) &^ l.unclean) | l.soft) &^ hard
+	drop := ((m.drop &^ l.soft) | l.drop) &^ hard
+	unclean := ((m.unclean &^ hardL) | l.unclean) &^ hard
+	nl := &Label{Origin: m.Origin, Cleaned: hard | soft, soft: soft, drop: drop, unclean: unclean, ViaUnknown: m.ViaUnknown || l.ViaUnknown, Stub: m.Stub || l.Stub, hops: m.hops}
 	nl.hops = push(nl.hops, rec.file, rec.line, rec.note)
 	for _, h := range l.hops.forward() {
 		nl.hops = push(nl.hops, h.file, h.line, h.note)
@@ -229,9 +236,13 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 			continue
 		}
 		ls := a.subst(sum.Writes[p], exp, rec)
-		for _, loc := range a.ptrsOf(all[p]) {
-			a.storeLabels(loc, ls)
+		var pt types.Type
+		if p < len(t.Params) {
+			pt = t.Params[p].Type()
+		} else {
+			pt = t.FreeVars[p-len(t.Params)].Type()
 		}
+		a.writeBack(all[p], pt, ls)
 	}
 	for _, g := range sum.sortedGlobals() {
 		a.storeLabels(Loc{a.globalObj(g), ""}, a.subst(sum.Globals[g], exp, rec))
@@ -241,8 +252,42 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 		if idx >= len(exp) {
 			continue
 		}
+		ssaArg := e.Pt.SSAArg
+		if idx < len(args) {
+			ssaArg = idx
+		}
+		pt := a.w.relocate(e.Pt, c, a.fn, ssaArg)
 		for _, pm := range a.readAtSub(exp[idx], e.L.Origin.Sub) {
-			a.deliver(a.combine(pm.l, e.L, rec), e.Pt)
+			a.deliver(a.combine(pm.l, e.L, rec), pt)
+		}
+	}
+}
+
+// writeBack stores what a callee wrote below a parameter into what the caller passed. A pointer-like argument
+// is written at its targets. A struct passed by value cannot be written itself, but the pointers inside it
+// (a map, a slice, a *string field) can: the labels under each such path go to that path's targets.
+func (a *fa) writeBack(f *Fact, t types.Type, ls *LabelSet) {
+	if pointerish(t) {
+		for _, loc := range a.ptrsOf(f) {
+			a.storeLabels(loc, ls)
+		}
+		return
+	}
+	for _, q := range f.ptrPaths() {
+		if q == "" {
+			continue
+		}
+		sub := &LabelSet{}
+		ls.each(func(p string, l *Label) {
+			if pathUnder(p, q) {
+				sub.Add(relTo(p, q), l)
+			}
+		})
+		if sub.empty() {
+			continue
+		}
+		for _, loc := range f.P[q].sorted() {
+			a.storeLabels(loc, sub)
 		}
 	}
 }
@@ -269,7 +314,24 @@ func (a *fa) checkSink(pt *SinkPoint, f *Fact) {
 
 // ---- calls to functions without a body: the catalog ----
 
-func (a *fa) applyNoBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTypes []types.Type, res []*Fact) {
+// noBody applies a call without a body. The numeric results of a call the catalog knows are cleaned for good
+// (an integer parsed or counted from text); those of any other call are only cleaned as integer-typed values.
+func (a *fa) noBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTypes []types.Type, res []*Fact) {
+	tmp := make([]*Fact, len(res))
+	for i := range tmp {
+		tmp[i] = &Fact{}
+	}
+	matched := a.applyNoBody(c, id, args, argTypes, tmp)
+	rt := a.resTypes(c)
+	for i, f := range tmp {
+		if matched && i < len(rt) && isNumericClean(rt[i]) {
+			f = f.cleaned(numericClean)
+		}
+		res[i].join(f)
+	}
+}
+
+func (a *fa) applyNoBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTypes []types.Type, res []*Fact) bool {
 	matched := false
 	if id.ok {
 		off := 0
@@ -297,7 +359,7 @@ func (a *fa) applyNoBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTy
 		// uncleaned.
 		if props := t.MatchAll("propagators", id.pkg, id.recv, id.name); len(props) > 0 && !sanitized {
 			matched = true
-			a.propagate(id.stub, args, argTypes, res)
+			a.propagate(c, id, args, argTypes, res)
 		}
 		for _, row := range t.MatchAll("identity", id.pkg, id.recv, id.name) {
 			matched = true
@@ -317,6 +379,7 @@ func (a *fa) applyNoBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTy
 	if !matched {
 		a.unknownEffect(c, id.stub, args, argTypes, res)
 	}
+	return matched
 }
 
 func (a *fa) resTypes(c ssa.CallInstruction) []types.Type {
@@ -449,29 +512,69 @@ func (f *Fact) withFlags(unknown, stub bool) *Fact {
 }
 
 // propagate: every argument and the receiver flow into the results and into the targets of pointer arguments.
-func (a *fa) propagate(stub bool, args []*Fact, argTypes []types.Type, res []*Fact) {
+func (a *fa) propagate(c ssa.CallInstruction, id calleeID, args []*Fact, argTypes []types.Type, res []*Fact) {
 	all := &Fact{}
 	for _, f := range args {
 		all.join(a.collapse(f))
 	}
-	all = all.withFlags(false, stub)
-	a.flowInto(all, args, argTypes, res)
+	all = a.restoreFor(all, argTypes).withFlags(false, id.stub)
+	// An unescape or decode gives back what its paired escape cleaned.
+	switch id.pkg {
+	case "html":
+		all = all.uncleaned(classesOf([]string{"xss_html", "xss_text_template", "xss_write"}))
+	case "net/url":
+		all = all.uncleaned(classesOf([]string{"ssrf", "redirect"}))
+	}
+	a.flowInto(c, all, args, argTypes, res)
 }
 
-func (a *fa) flowInto(all *Fact, args []*Fact, argTypes []types.Type, res []*Fact) {
+func (a *fa) flowInto(c ssa.CallInstruction, all *Fact, args []*Fact, argTypes []types.Type, res []*Fact) {
+	rts := a.resTypes(c)
+	for i, r := range res {
+		r.join(all)
+		if i < len(rts) {
+			a.valueResult(c, i, r, rts[i], args, argTypes)
+		}
+	}
 	if all.empty() {
 		return
 	}
-	for _, r := range res {
-		r.join(all)
-	}
 	for i, f := range args {
-		if i < len(argTypes) && pointerish(argTypes[i]) {
+		if i >= len(argTypes) {
+			continue
+		}
+		if pointerish(argTypes[i]) {
 			// A pointer whose target is unknown is skipped: nothing could read the store back.
 			for _, loc := range f.P[""].sorted() {
 				a.storeFact(loc, all)
 			}
+			continue
 		}
+		// A struct passed by value shares what its pointer fields point at.
+		for _, q := range f.ptrPaths() {
+			for _, loc := range f.P[q].sorted() {
+				a.storeFact(loc, all)
+			}
+		}
+	}
+}
+
+// valueResult keeps a reflect.Value tied to what it was made from: a result that is a reflect.Value, or made
+// from one, points where the arguments point; a Value with no origin (reflect.New) gets an object of its own.
+func (a *fa) valueResult(c ssa.CallInstruction, i int, r *Fact, rt types.Type, args []*Fact, argTypes []types.Type) {
+	resValue := isReflectValue(rt)
+	hasPtr := false
+	for j, f := range args {
+		if j >= len(argTypes) || !pointerish(rt) || !pointerish(argTypes[j]) || !(resValue || isReflectValue(argTypes[j])) {
+			continue
+		}
+		for _, loc := range f.P[""].sorted() {
+			r.addPtr("", loc)
+			hasPtr = true
+		}
+	}
+	if call, ok := c.(*ssa.Call); ok && resValue && !hasPtr && len(r.P[""]) == 0 {
+		r.addPtr("", Loc{a.allocObj(call, i+1), ""})
 	}
 }
 
@@ -482,5 +585,16 @@ func (a *fa) unknownEffect(c ssa.CallInstruction, stub bool, args []*Fact, argTy
 	for _, f := range args {
 		all.join(a.collapse(f))
 	}
-	a.flowInto(all.withFlags(true, stub), args, argTypes, res)
+	a.flowInto(c, a.restoreFor(all, argTypes).withFlags(true, stub), args, argTypes, res)
+}
+
+// restoreFor undoes the soft cleaning of integer-typed data that goes through a call that could turn it back
+// into text (fmt.Sprintf("%c", n)). Calls that only take strings cannot.
+func (a *fa) restoreFor(all *Fact, argTypes []types.Type) *Fact {
+	for _, t := range argTypes {
+		if !isStringType(t) {
+			return all.restored()
+		}
+	}
+	return all
 }

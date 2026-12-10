@@ -48,6 +48,8 @@ type Flow struct {
 	SinkFn *ssa.Function   `json:"-"`
 	Site   ssa.Instruction `json:"-"`
 	SSAArg int
+
+	srcCol int // column of the source, for a total order
 }
 
 // Result is the outcome of a run.
@@ -87,6 +89,12 @@ func (v *Values) Labels(x ssa.Value) []Label {
 
 type budgetPanic struct{}
 
+// hooks lets tests inject faults into one run; the zero value is the production run. It is a per-run value.
+type hooks struct {
+	// beforeAnalyze runs before each function is analysed (n counts from 1).
+	beforeAnalyze func(fn *ssa.Function, n int)
+}
+
 type siteInfo struct {
 	targets      []*ssa.Function
 	ifaceUnknown bool
@@ -95,6 +103,11 @@ type siteInfo struct {
 type flowKey struct {
 	o  *Origin
 	pt *SinkPoint
+}
+
+type relKey struct {
+	pt   *SinkPoint
+	site ssa.Instruction
 }
 
 type sinkKey struct {
@@ -109,6 +122,10 @@ type world struct {
 	r *ssair.Result
 	t *tables.Tables
 	b Budget
+	h hooks
+
+	analyses int
+	relPts   map[relKey]*SinkPoint
 
 	steps int
 
@@ -140,8 +157,8 @@ type world struct {
 	panicText string
 }
 
-func newWorld(r *ssair.Result, t *tables.Tables, b Budget) *world {
-	return &world{r: r, t: t, b: b, origins: map[string]*Origin{}, sinkPts: map[sinkKey]*SinkPoint{},
+func newWorld(r *ssair.Result, t *tables.Tables, b Budget, h hooks) *world {
+	return &world{r: r, t: t, b: b, h: h, relPts: map[relKey]*SinkPoint{}, origins: map[string]*Origin{}, sinkPts: map[sinkKey]*SinkPoint{},
 		flows: map[flowKey]*Flow{}, sums: map[*ssa.Function]*Summary{}, vals: map[*ssa.Function]map[ssa.Value][]Label{},
 		ptrPathCache: map[types.Type][]string{}, anchored: map[string]bool{}, globalInit: map[*ssa.Global]ssa.Value{},
 		modPkgs: map[*types.Package]bool{}, nodeIdx: map[*ssa.Function]int{}, sites: map[ssa.CallInstruction]*siteInfo{},
@@ -150,8 +167,10 @@ func newWorld(r *ssair.Result, t *tables.Tables, b Budget) *world {
 }
 
 // Run analyses every function of r and returns the flows found. It never modifies r.
-func Run(r *ssair.Result, t *tables.Tables, b Budget) *Result {
-	w := newWorld(r, t, b)
+func Run(r *ssair.Result, t *tables.Tables, b Budget) *Result { return run(r, t, b, hooks{}) }
+
+func run(r *ssair.Result, t *tables.Tables, b Budget, h hooks) *Result {
+	w := newWorld(r, t, b, h)
 	w.solve()
 	res := &Result{Facts: &Values{m: w.vals}, Panic: w.panicText}
 	res.Flows = w.sortedFlows()
@@ -190,7 +209,35 @@ func (w *world) solve() {
 					w.forced[fn] = true
 				}
 			}
+			w.forceCallers()
 			return
+		}
+	}
+}
+
+// forceCallers marks every function that calls a forced function, however far up: its summary depends on
+// the unfinished one.
+func (w *world) forceCallers() {
+	rev := make([][]int, len(w.nodes))
+	for i, outs := range w.edges {
+		for _, j := range outs {
+			rev[j] = append(rev[j], i)
+		}
+	}
+	var work []int
+	for fn := range w.forced {
+		if i, ok := w.nodeIdx[fn]; ok && i >= 0 {
+			work = append(work, i)
+		}
+	}
+	for len(work) > 0 {
+		j := work[len(work)-1]
+		work = work[:len(work)-1]
+		for _, i := range rev[j] {
+			if fn := w.nodes[i]; !w.forced[fn] {
+				w.forced[fn] = true
+				work = append(work, i)
+			}
 		}
 	}
 }
@@ -255,6 +302,10 @@ func (w *world) solveComp(comp []*ssa.Function) {
 
 func (w *world) analyze(fn *ssa.Function) bool {
 	w.checkBudget()
+	w.analyses++
+	if w.h.beforeAnalyze != nil {
+		w.h.beforeAnalyze(fn, w.analyses)
+	}
 	a := newFA(w, fn)
 	ns := a.run()
 	old := w.summary(fn)
@@ -378,7 +429,7 @@ func (w *world) sourceLabel(kind, api string, in ssa.Instruction, fn *ssa.Functi
 		return &Label{Origin: o, Stub: stub}
 	}
 	fid, cl := w.declPoint(fn)
-	o := w.intern(&Origin{Kind: OriginSource, SourceKind: kind, API: api, Name: name, File: file, Line: line,
+	o := w.intern(&Origin{Kind: OriginSource, SourceKind: kind, API: api, Name: name, File: file, Line: line, Col: col,
 		Function: fid, ClosureLine: cl, key: key})
 	return &Label{Origin: o, Stub: stub}
 }
@@ -404,6 +455,25 @@ func (w *world) sinkPoint(fn *ssa.Function, site ssa.Instruction, row tables.Row
 		When: row.When, Row: row, Stub: stub, Site: site, SSAArg: ssaArg}
 	w.sinkPts[k] = pt
 	return pt
+}
+
+// relocate gives a sink point that sits in synthetic code (a bound method value, a method expression, a
+// promoted method) the position of the user call that entered it. A call that has no position itself leaves
+// the point as it is: the caller of that code relocates it.
+func (w *world) relocate(pt *SinkPoint, c ssa.CallInstruction, fn *ssa.Function, ssaArg int) *SinkPoint {
+	if pt.Pos.IsValid() || !c.Pos().IsValid() {
+		return pt
+	}
+	site := c.(ssa.Instruction)
+	k := relKey{pt, site}
+	if n, ok := w.relPts[k]; ok {
+		return n
+	}
+	n := *pt
+	n.File, n.Line, _ = w.point(c.Pos())
+	n.Fn, n.Pos, n.Site, n.SSAArg = fn, c.Pos(), site, ssaArg
+	w.relPts[k] = &n
+	return &n
 }
 
 // ---- flows ----
@@ -440,7 +510,7 @@ func (w *world) addFlow(l *Label, pt *SinkPoint) {
 		Source: facts.FlowSource{Kind: o.SourceKind, Name: o.Name, API: o.API, File: o.File, Line: o.Line,
 			Function: o.Function, ClosureLine: o.ClosureLine},
 		Sink:       facts.FlowSink{Arg: arg, API: pt.API, File: pt.File, Line: pt.Line, Function: fid, ClosureLine: cl},
-		Resolution: "type", ViaUnknown: l.ViaUnknown, When: pt.When, Row: pt.Row, SinkFn: pt.Fn, Site: pt.Site, SSAArg: pt.SSAArg,
+		Resolution: "type", ViaUnknown: l.ViaUnknown, srcCol: o.Col, When: pt.When, Row: pt.Row, SinkFn: pt.Fn, Site: pt.Site, SSAArg: pt.SSAArg,
 	}
 	if l.Stub || pt.Stub {
 		f.Resolution = "name"
@@ -456,39 +526,103 @@ func (w *world) sortedFlows() []Flow {
 	for _, f := range w.flows {
 		out = append(out, *f)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := &out[i], &out[j]
-		switch {
-		case a.Sink.File != b.Sink.File:
-			return a.Sink.File < b.Sink.File
-		case a.Sink.Line != b.Sink.Line:
-			return a.Sink.Line < b.Sink.Line
-		case a.Class != b.Class:
-			return a.Class < b.Class
-		case a.Source.File != b.Source.File:
-			return a.Source.File < b.Source.File
-		case a.Source.Line != b.Source.Line:
-			return a.Source.Line < b.Source.Line
-		case a.Sink.API != b.Sink.API:
-			return a.Sink.API < b.Sink.API
-		case a.Source.API != b.Source.API:
-			return a.Source.API < b.Source.API
-		case a.SSAArg != b.SSAArg:
-			return a.SSAArg < b.SSAArg
-		}
-		return a.Sink.Arg != nil && b.Sink.Arg != nil && *a.Sink.Arg < *b.Sink.Arg
-	})
+	sort.SliceStable(out, func(i, j int) bool { return cmpFlow(&out[i], &out[j]) < 0 })
 	return out
 }
 
+func cmpInt(a, b int) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
+func cmpStr(a, b string) int { return strings.Compare(a, b) }
+
+func cmpStrPtr(a, b *string) int {
+	switch {
+	case a == nil && b == nil:
+		return 0
+	case a == nil:
+		return -1
+	case b == nil:
+		return 1
+	}
+	return strings.Compare(*a, *b)
+}
+
+func cmpIntPtr(a, b *int) int {
+	switch {
+	case a == nil && b == nil:
+		return 0
+	case a == nil:
+		return -1
+	case b == nil:
+		return 1
+	}
+	return cmpInt(*a, *b)
+}
+
+func cmpBool(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case !a:
+		return -1
+	}
+	return 1
+}
+
+// cmpFlow is a total order over every field a flow emits, so the output never depends on map order.
+func cmpFlow(a, b *Flow) int {
+	cs := []int{
+		cmpStr(a.Sink.File, b.Sink.File), cmpInt(a.Sink.Line, b.Sink.Line), cmpStr(a.Class, b.Class),
+		cmpStr(a.Sink.API, b.Sink.API), cmpIntPtr(a.Sink.Arg, b.Sink.Arg), cmpInt(a.SSAArg, b.SSAArg),
+		cmpStrPtr(a.Sink.Function, b.Sink.Function), cmpIntPtr(a.Sink.ClosureLine, b.Sink.ClosureLine),
+		cmpStr(a.Source.File, b.Source.File), cmpInt(a.Source.Line, b.Source.Line), cmpInt(a.srcCol, b.srcCol),
+		cmpStr(a.Source.Kind, b.Source.Kind), cmpStr(a.Source.API, b.Source.API), cmpStrPtr(a.Source.Name, b.Source.Name),
+		cmpStrPtr(a.Source.Function, b.Source.Function), cmpIntPtr(a.Source.ClosureLine, b.Source.ClosureLine),
+		cmpStr(a.Resolution, b.Resolution), cmpBool(a.ViaUnknown, b.ViaUnknown), cmpStr(a.When, b.When),
+		cmpInt(len(a.Hops), len(b.Hops)),
+	}
+	for _, c := range cs {
+		if c != 0 {
+			return c
+		}
+	}
+	for i := range a.Hops {
+		x, y := a.Hops[i], b.Hops[i]
+		if c := cmpStr(x.File, y.File); c != 0 {
+			return c
+		}
+		if c := cmpInt(x.Line, y.Line); c != 0 {
+			return c
+		}
+		if c := cmpStr(x.Note, y.Note); c != 0 {
+			return c
+		}
+	}
+	if a.Site != nil && b.Site != nil {
+		return cmpInt(int(a.Site.Pos()), int(b.Site.Pos()))
+	}
+	return 0
+}
+
 // limited lists the declared functions that did not finish. A declaration is limited when any of its SSA
-// functions (the body, closures, instances) did not finish.
+// functions (the body, closures, instances) did not finish. Code at package level has no declaration: a
+// closure in a package-level variable is listed under that variable and the rest of the package initializer
+// as <package>.init.
 func (w *world) limited() []facts.LimitedFunction {
 	reason := w.stop
 	if reason == "" {
 		reason = reasonBudget
 	}
 	unfinished := map[string]bool{}
+	extra := map[string]facts.LimitedFunction{}
+	inits := map[string]ssair.PackageInit{}
 	universe := map[*ssa.Function]bool{}
 	for _, fn := range w.r.Funcs {
 		universe[fn] = true
@@ -510,13 +644,18 @@ func (w *world) limited() []facts.LimitedFunction {
 		}
 		if id, _ := w.r.DeclID(fn); id != "" {
 			unfinished[id] = true
+			continue
 		}
+		w.listPackageLevel(fn, reason, inits, extra)
 	}
 	var out []facts.LimitedFunction
 	for _, d := range w.r.Declarations() {
 		if unfinished[d.ID] {
 			out = append(out, facts.LimitedFunction{Function: d.ID, File: d.File, StartLine: d.StartLine, EndLine: d.EndLine, Reason: reason})
 		}
+	}
+	for _, lf := range extra {
+		out = append(out, lf)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
@@ -529,6 +668,53 @@ func (w *world) limited() []facts.LimitedFunction {
 		return a.Function < b.Function
 	})
 	return out
+}
+
+// listPackageLevel attributes an unfinished function that has no declaration (a package-level closure or the
+// package initializer) to something a reader can find.
+func (w *world) listPackageLevel(fn *ssa.Function, reason string, inits map[string]ssair.PackageInit, extra map[string]facts.LimitedFunction) {
+	root := fn
+	for {
+		if o := root.Origin(); o != nil {
+			root = o
+		}
+		if root.Parent() == nil {
+			break
+		}
+		root = root.Parent()
+	}
+	if root.Pkg == nil || root.Synthetic != "package initializer" {
+		return // a wrapper or thunk: it has no code of its own, and its callers are listed
+	}
+	path := root.Pkg.Pkg.Path()
+	pi, ok := inits[path]
+	if !ok {
+		pi = w.r.PackageInit(path)
+		inits[path] = pi
+	}
+	add := func(id, file string, start, end int) {
+		extra[id+"@"+file] = facts.LimitedFunction{Function: id, File: file, StartLine: start, EndLine: end, Reason: reason}
+	}
+	if fn != root && fn.Pos().IsValid() {
+		for _, sp := range pi.Specs {
+			if sp.Pos <= fn.Pos() && fn.Pos() < sp.End {
+				add(sp.ID, sp.File, sp.StartLine, sp.EndLine)
+				return
+			}
+		}
+	}
+	id := path + ".init"
+	switch {
+	case len(pi.Specs) == 0:
+		add(id, pi.File, 1, 1)
+	default:
+		first, last := pi.Specs[0], pi.Specs[len(pi.Specs)-1]
+		end := last.EndLine
+		if last.File != first.File {
+			end = first.EndLine
+		}
+		add(id, first.File, first.StartLine, end)
+	}
 }
 
 // ---- call graph ----

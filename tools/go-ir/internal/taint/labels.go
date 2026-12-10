@@ -149,6 +149,7 @@ type Origin struct {
 	Name        *string // constant parameter or header key, when known
 	File        string
 	Line        int
+	Col         int
 	Function    *string
 	ClosureLine *int
 	VerifiedBy  string // identity rows: "err_or_valid" or ""
@@ -210,13 +211,23 @@ type Label struct {
 	// Stub is true when the label depends on a bundled stub symbol (resolution "name").
 	Stub bool
 
-	hops *hop
+	// soft is the part of Cleaned that only comes from the value having an integer type (a byte or rune
+	// converted to an int, say). It is undone when the value is turned back into text, a byte or a rune, so
+	// rebuilt data keeps its taint. drop (parameter labels only) says that the function undoes soft cleaning
+	// on the way to where the label is used, so a caller's soft cleaning must not count there.
+	soft ClassSet
+	drop ClassSet
+	// unclean (parameter labels only) is the set of classes whose cleaning the function undoes (an unescape).
+	unclean ClassSet
+	hops    *hop
 }
 
 type lkey struct {
-	o     *Origin
-	c     ClassSet
-	flags uint8
+	o          *Origin
+	c          ClassSet
+	soft, drop ClassSet
+	unc        ClassSet
+	flags      uint8
 }
 
 func keyOf(l *Label) lkey {
@@ -227,7 +238,7 @@ func keyOf(l *Label) lkey {
 	if l.Stub {
 		f |= 2
 	}
-	return lkey{l.Origin, l.Cleaned, f}
+	return lkey{l.Origin, l.Cleaned, l.soft, l.drop, l.unclean, f}
 }
 
 func lkeyLess(a, b lkey) bool {
@@ -237,16 +248,70 @@ func lkeyLess(a, b lkey) bool {
 	if a.c != b.c {
 		return a.c < b.c
 	}
+	if a.soft != b.soft {
+		return a.soft < b.soft
+	}
+	if a.drop != b.drop {
+		return a.drop < b.drop
+	}
+	if a.unc != b.unc {
+		return a.unc < b.unc
+	}
 	return a.flags < b.flags
 }
 
 // withCleaned returns the label cleaned for more classes.
 func (l *Label) withCleaned(c ClassSet) *Label {
-	if l.Cleaned|c == l.Cleaned {
+	if l.Cleaned|c == l.Cleaned && l.soft&c == 0 {
 		return l
 	}
 	n := *l
 	n.Cleaned |= c
+	n.soft &^= c
+	n.unclean &^= c
+	return &n
+}
+
+// withUncleaned removes the cleaning for the classes: the function turns escaped data back into raw data.
+func (l *Label) withUncleaned(c ClassSet) *Label {
+	if l.Cleaned&c == 0 && (l.Origin.Kind != OriginParam || l.unclean&c == c) {
+		return l
+	}
+	n := *l
+	n.Cleaned &^= c
+	n.soft &^= c
+	if l.Origin.Kind == OriginParam {
+		n.unclean |= c
+	}
+	return &n
+}
+
+// withSoft cleans the label for the classes of an integer-typed value. Classes that are already cleaned stay
+// as they are.
+func (l *Label) withSoft(c ClassSet) *Label {
+	c &^= l.Cleaned
+	if c == 0 {
+		return l
+	}
+	n := *l
+	n.Cleaned |= c
+	n.soft |= c
+	n.drop &^= c
+	return &n
+}
+
+// restored undoes the soft cleaning of a label that is turned back into text, a byte or a rune.
+func (l *Label) restored() *Label {
+	needDrop := l.Origin.Kind == OriginParam && l.drop&numericClean != numericClean
+	if l.soft == 0 && !needDrop {
+		return l
+	}
+	n := *l
+	n.Cleaned &^= l.soft
+	n.soft = 0
+	if l.Origin.Kind == OriginParam {
+		n.drop |= numericClean
+	}
 	return &n
 }
 
@@ -439,5 +504,35 @@ func (f *Fact) cleaned(c ClassSet) *Fact {
 	}
 	out := &Fact{P: f.P}
 	f.L.each(func(p string, l *Label) { out.L.Add(p, l.withCleaned(c)) })
+	return out
+}
+
+// cleanedSoft returns a copy whose labels are cleaned for the classes of an integer-typed value, softly.
+func (f *Fact) cleanedSoft(c ClassSet) *Fact {
+	if f.empty() || c == 0 {
+		return f
+	}
+	out := &Fact{P: f.P}
+	f.L.each(func(p string, l *Label) { out.L.Add(p, l.withSoft(c)) })
+	return out
+}
+
+// restored returns a copy whose labels have lost their soft cleaning.
+func (f *Fact) restored() *Fact {
+	if f.empty() {
+		return f
+	}
+	out := &Fact{P: f.P}
+	f.L.each(func(p string, l *Label) { out.L.Add(p, l.restored()) })
+	return out
+}
+
+// uncleaned returns a copy whose labels have lost their cleaning for the classes.
+func (f *Fact) uncleaned(c ClassSet) *Fact {
+	if f.empty() || c == 0 {
+		return f
+	}
+	out := &Fact{P: f.P}
+	f.L.each(func(p string, l *Label) { out.L.Add(p, l.withUncleaned(c)) })
 	return out
 }

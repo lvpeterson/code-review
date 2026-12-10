@@ -71,6 +71,9 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 	case *ssa.Convert:
 		x := a.get(in.X, blk)
 		a.convSink(in, in.X, x)
+		if isIntegerType(in.X.Type()) && !isNumericClean(in.Type()) {
+			x = x.restored() // an integer turned back into a byte, rune or text carries the taint again
+		}
 		_, toSlice := types.Unalias(in.Type()).Underlying().(*types.Slice)
 		_, fromSlice := types.Unalias(in.X.Type()).Underlying().(*types.Slice)
 		switch {
@@ -181,7 +184,7 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 			}
 			f := a.get(r, blk)
 			if i < res.Len() && isNumericClean(res.At(i).Type()) {
-				f = f.cleaned(numericClean)
+				f = f.cleanedSoft(numericClean)
 			}
 			if a.rets[i].join(f) {
 				a.changed = true

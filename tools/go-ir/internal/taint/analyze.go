@@ -113,7 +113,7 @@ func (a *fa) set(v ssa.Value, f *Fact) {
 		return
 	}
 	if isNumericClean(v.Type()) {
-		f = f.cleaned(numericClean)
+		f = f.cleanedSoft(numericClean)
 	}
 	cur := a.facts[v]
 	if cur == nil {
@@ -139,7 +139,7 @@ func (a *fa) setTuple(v ssa.Value, i int, f *Fact) {
 		a.tuples[v] = ts
 	}
 	if !f.empty() && isNumericClean(tt.At(i).Type()) {
-		f = f.cleaned(numericClean)
+		f = f.cleanedSoft(numericClean)
 	}
 	if ts[i].join(f) {
 		a.changed = true
