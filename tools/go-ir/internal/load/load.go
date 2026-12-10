@@ -21,6 +21,7 @@ import (
 	"golang.org/x/tools/go/packages"
 
 	"github.com/appsec-review/go-ir/internal/facts"
+	"github.com/appsec-review/go-ir/internal/stubs"
 )
 
 // Program is the result of loading every module under a root. It must not be
@@ -54,7 +55,29 @@ type Program struct {
 	Notes []string
 	// Aux is derived data owned by analysis packages; freed with the program.
 	Aux sync.Map
+
+	universe map[*packages.Package]*Universe
 }
+
+// Universe is the set of packages of one go/packages load, by import path.
+// Packages of one load share their *types.Package values, so anything that
+// is type-checked again against them (stubs, re-checked module packages) must
+// take its standard library packages from the same Universe.
+type Universe struct {
+	byPath map[string]*packages.Package
+}
+
+// Package returns the loaded non-test package with the given import path, or
+// nil.
+func (u *Universe) Package(importPath string) *packages.Package {
+	if u == nil {
+		return nil
+	}
+	return u.byPath[importPath]
+}
+
+// UniverseOf returns the load that produced a module package, or nil.
+func (p *Program) UniverseOf(pkg *packages.Package) *Universe { return p.universe[pkg] }
 
 // Rel returns path relative to the scan root with forward slashes.
 func (p *Program) Rel(path string) string {
@@ -76,7 +99,8 @@ func Load(root string, skip []string) (*Program, error) {
 	if st, err := os.Stat(abs); err != nil || !st.IsDir() {
 		return nil, fmt.Errorf("root %s is not a directory", root)
 	}
-	prog := &Program{Root: abs, TestFiles: map[string]bool{}, Fset: token.NewFileSet()}
+	prog := &Program{Root: abs, TestFiles: map[string]bool{}, Fset: token.NewFileSet(),
+		universe: map[*packages.Package]*Universe{}}
 	skipList := normalizeSkip(skip)
 
 	dirs, err := discoverModules(abs, skipList)
@@ -181,9 +205,20 @@ func Load(root string, skip []string) (*Program, error) {
 			Env:   Env(ws),
 			Fset:  prog.Fset,
 		}
-		return packages.Load(cfg, u.patterns...)
+		// The standard packages the bundled stubs import are loaded with the
+		// target, so stubs and target share one *types.Package for each.
+		return packages.Load(cfg, append(append([]string{}, u.patterns...), stubs.StdImports()...)...)
 	}
 	accept := func(pkgs []*packages.Package) {
+		uni := &Universe{byPath: map[string]*packages.Package{}}
+		packages.Visit(pkgs, nil, func(p *packages.Package) {
+			if strings.Contains(p.ID, " [") || strings.HasSuffix(p.ID, ".test") || p.PkgPath == "" {
+				return
+			}
+			if _, dup := uni.byPath[p.PkgPath]; !dup {
+				uni.byPath[p.PkgPath] = p
+			}
+		})
 		// Unresolved imports can sit anywhere in the dependency graph.
 		packages.Visit(pkgs, nil, func(p *packages.Package) {
 			collectUnresolved(p, isThirdParty, requires, unresolved)
@@ -203,6 +238,7 @@ func Load(root string, skip []string) (*Program, error) {
 			if !isModulePackage(p, abs, skipList) {
 				continue
 			}
+			prog.universe[p] = uni
 			key := plainID(p.ID)
 			prev, seen := pkgByKey[key]
 			if !seen {

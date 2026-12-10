@@ -19,7 +19,6 @@ import (
 
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
-	"golang.org/x/tools/go/ssa/ssautil"
 
 	"github.com/appsec-review/go-ir/internal/facts"
 	"github.com/appsec-review/go-ir/internal/load"
@@ -38,8 +37,7 @@ const yieldSynthetic = "range-over-func yield"
 type Result struct {
 	// Prog is the SSA program. Dependencies have no bodies.
 	Prog *ssa.Program
-	// Packages holds the SSA package of every well-typed plain module
-	// package that was built.
+	// Packages holds the SSA package of every module package that was built.
 	Packages []*ssa.Package
 	// Funcs lists every built function with a body that has source in a
 	// module package: declared functions and methods, anonymous functions,
@@ -51,6 +49,9 @@ type Result struct {
 	Limited []facts.LimitedFunction
 	// Notes names the packages that were limited, for the facts notes.
 	Notes []string
+	// Stubbed holds the bundled stub packages some module package was
+	// type-checked against. A flow that depends on one is by name only.
+	Stubbed map[*types.Package]bool
 
 	src *load.Program
 }
@@ -60,62 +61,115 @@ type Result struct {
 type hooks struct {
 	// buildPackage builds one SSA package; nil means pkg.Build().
 	buildPackage func(*ssa.Package)
+	// createPackage runs before the SSA package of a module package is
+	// created, collectPackage before its functions are collected, and
+	// declID before the declaration of a function is looked up.
+	createPackage  func(path string)
+	collectPackage func(*ssa.Package)
+	declID         func(*ssa.Function)
 }
 
-// Build builds SSA for the plain variant of every module package of p.
+// Build builds SSA for every module package of p, type-checking the packages
+// whose imports do not resolve again against bundled stubs (see recheck).
 func Build(p *load.Program) *Result { return build(p, hooks{}) }
 
+type attempt struct {
+	prog   *ssa.Program
+	sps    []*ssa.Package // aligned with rechecker.order; nil: not created
+	funcs  []*ssa.Function
+	ids    map[*ssa.Function]string
+	faults map[int]string // package index -> panic text
+	global string         // a panic that names no package
+}
+
 func build(p *load.Program, h hooks) *Result {
-	r := &Result{src: p}
-	failed := map[*packages.Package]string{} // plain package -> panic text
-	var prog *ssa.Program
-	var ssapkgs []*ssa.Package
-	// Each pass builds every package one at a time with panics recovered. A
-	// panic leaves the program half built, so the whole program is created
-	// again with the failed packages' bodies removed. Every pass adds at
-	// least one failed package, so the loop ends.
-	for {
-		prog, ssapkgs = create(p.Plain, failed)
-		added := false
-		for i, sp := range ssapkgs {
-			pkg := p.Plain[i]
-			if sp == nil || failed[pkg] != "" {
-				continue
-			}
-			if msg, panicked := safeBuild(h, sp); panicked {
-				failed[pkg] = msg
-				added = true
-			}
-		}
-		if !added {
+	rc := recheck(p)
+	r := &Result{src: p, Stubbed: rc.stubbed}
+	failed := map[int]string{}
+	var at *attempt
+	// Each pass creates the whole program again with the failed packages'
+	// bodies removed, so a panic never leaves a half-built program behind.
+	// Every pass adds at least one failed package, so the loop ends.
+	for pass := 0; ; pass++ {
+		at = r.attempt(p, h, rc, failed)
+		if len(at.faults) == 0 && at.global == "" {
 			break
 		}
-	}
-	r.Prog = prog
-
-	fileReason := map[string]string{}
-	built := map[*ssa.Package]bool{}
-	for i, pkg := range p.Plain {
-		sp := ssapkgs[i]
-		switch {
-		case failed[pkg] != "":
-			r.Notes = append(r.Notes, fmt.Sprintf("ssa: %s: %s: %s", pkg.PkgPath, reasonFailed, failed[pkg]))
-			markFiles(p, fileReason, pkg, reasonFailed)
-		case sp == nil:
-			r.Notes = append(r.Notes, fmt.Sprintf("ssa: %s: %s", pkg.PkgPath, reasonTypes))
-			markFiles(p, fileReason, pkg, reasonTypes)
-		default:
-			built[sp] = true
-			r.Packages = append(r.Packages, sp)
+		if at.global != "" {
+			// A panic outside any one package: nothing can be trusted.
+			for i := range rc.order {
+				if failed[i] == "" {
+					failed[i] = at.global
+				}
+			}
+			if pass > len(rc.order)+1 {
+				at = &attempt{prog: ssa.NewProgram(p.Fset, ssa.InstantiateGenerics),
+					sps: make([]*ssa.Package, len(rc.order)), ids: map[*ssa.Function]string{}}
+				break
+			}
+			continue
+		}
+		for i, msg := range at.faults {
+			failed[i] = msg
 		}
 	}
-	r.Funcs = collect(prog, r.Packages)
+	r.Prog = at.prog
+
+	fileReason := map[string]string{}
+	prunedIDs := map[string]bool{}
+	var limitedPkgs []string
+	for i, u := range rc.order {
+		pkg := u.pkg
+		sp := at.sps[i]
+		limited := false
+		switch {
+		case failed[i] != "":
+			r.Notes = append(r.Notes, fmt.Sprintf("ssa: %s: %s: %s", pkg.PkgPath, reasonFailed, failed[i]))
+			markFiles(p, fileReason, pkg, reasonFailed)
+			limited = true
+		case u.unbuildable || sp == nil:
+			note := fmt.Sprintf("ssa: %s: %s", pkg.PkgPath, reasonTypes)
+			if u.why != "" {
+				note += ": " + u.why
+			}
+			r.Notes = append(r.Notes, note)
+			markFiles(p, fileReason, pkg, reasonTypes)
+			limited = true
+		default:
+			r.Packages = append(r.Packages, sp)
+			for id := range u.pruned {
+				prunedIDs[id] = true
+			}
+			if u.limitedPkg() {
+				r.Notes = append(r.Notes, fmt.Sprintf("ssa: %s: %d declarations without a body, %d package-level initialisers and %d type members cut after type errors",
+					pkg.PkgPath, len(u.pruned), u.initCut, u.fieldCut))
+				limited = true
+			}
+		}
+		if limited {
+			limitedPkgs = append(limitedPkgs, pkg.PkgPath)
+		}
+	}
+	if len(limitedPkgs) > 0 {
+		sort.Strings(limitedPkgs)
+		r.Notes = append(r.Notes, "taint limited to single functions in: "+strings.Join(limitedPkgs, ", "))
+	}
+	var stubPaths []string
+	for sp := range rc.stubbed {
+		stubPaths = append(stubPaths, sp.Path())
+	}
+	if len(stubPaths) > 0 {
+		sort.Strings(stubPaths)
+		r.Notes = append(r.Notes, "ssa: bundled stubs used for unresolved imports: "+strings.Join(stubPaths, ", "))
+	}
+	r.Notes = append(r.Notes, rc.notes...)
+	r.Funcs = at.funcs
 	r.sortFuncs()
 
 	// Every declaration of Program.Functions() is built or limited.
 	covered := map[string]bool{}
 	for _, fn := range r.Funcs {
-		if id, _ := r.DeclID(fn); id != "" {
+		if id := at.ids[fn]; id != "" {
 			covered[id] = true
 		}
 	}
@@ -124,6 +178,9 @@ func build(p *load.Program, h hooks) *Result {
 			continue
 		}
 		reason := fileReason[f.File]
+		if reason == "" && prunedIDs[f.ID] {
+			reason = reasonTypes
+		}
 		if reason == "" {
 			// Built package, no body: an uninstantiated generic function or
 			// a package without a plain variant. Listed, not dropped.
@@ -148,42 +205,145 @@ func build(p *load.Program, h hooks) *Result {
 	return r
 }
 
-// create makes the SSA program for the plain packages with ssautil.Packages.
-// The bodies of the failed packages are left out by hiding their syntax for
-// the duration of the call.
-func create(plain []*packages.Package, failed map[*packages.Package]string) (*ssa.Program, []*ssa.Package) {
-	type saved struct {
-		syntax []*ast.File
-		info   *types.Info
-	}
-	hidden := map[*packages.Package]saved{}
-	for _, pkg := range plain {
-		if failed[pkg] != "" {
-			hidden[pkg] = saved{pkg.Syntax, pkg.TypesInfo}
-			pkg.Syntax, pkg.TypesInfo = nil, nil
-		}
-	}
+func firstLine(rec any) string { return strings.SplitN(fmt.Sprint(rec), "\n", 2)[0] }
+
+// try runs f and reports a panic as text.
+func try(f func()) (msg string, panicked bool) {
 	defer func() {
-		for pkg, s := range hidden {
-			pkg.Syntax, pkg.TypesInfo = s.syntax, s.info
+		if rec := recover(); rec != nil {
+			panicked, msg = true, firstLine(rec)
 		}
 	}()
-	return ssautil.Packages(plain, ssa.InstantiateGenerics)
+	f()
+	return "", false
+}
+
+// attempt creates, builds and collects the SSA program once. Every step that
+// can panic runs under try; the package at fault is named in faults.
+func (r *Result) attempt(p *load.Program, h hooks, rc *rechecker, failed map[int]string) (at *attempt) {
+	at = &attempt{faults: map[int]string{}, ids: map[*ssa.Function]string{}}
+	if msg, bad := try(func() { r.attemptInner(p, h, rc, failed, at) }); bad {
+		if len(at.faults) == 0 {
+			at.global = msg
+		}
+	}
+	return at
+}
+
+func (r *Result) attemptInner(p *load.Program, h hooks, rc *rechecker, failed map[int]string, at *attempt) {
+	prog := ssa.NewProgram(p.Fset, ssa.InstantiateGenerics)
+	at.prog = prog
+	r.Prog = prog
+	at.sps = make([]*ssa.Package, len(rc.order))
+	mod := map[*types.Package]bool{}
+	for _, u := range rc.order {
+		if u.types != nil && !u.unbuildable {
+			mod[u.types] = true
+		}
+	}
+	// Dependencies from type information only; every import of a module
+	// package is created, because the builder needs them all.
+	created := map[*types.Package]bool{}
+	var deps func(list []*types.Package)
+	deps = func(list []*types.Package) {
+		for _, q := range list {
+			if created[q] || mod[q] {
+				continue
+			}
+			created[q] = true
+			prog.CreatePackage(q, nil, nil, true)
+			deps(q.Imports())
+		}
+	}
+	for _, u := range rc.order {
+		if u.types != nil && !u.unbuildable {
+			deps(u.types.Imports())
+		}
+	}
+	for i, u := range rc.order {
+		if u.types == nil || u.unbuildable {
+			continue
+		}
+		path := u.pkg.PkgPath
+		msg, bad := try(func() {
+			if h.createPackage != nil && failed[i] == "" {
+				h.createPackage(path)
+			}
+			if failed[i] != "" {
+				at.sps[i] = prog.CreatePackage(u.types, nil, nil, true)
+			} else {
+				at.sps[i] = prog.CreatePackage(u.types, u.files, u.info, true)
+			}
+		})
+		if bad {
+			at.faults[i] = msg
+			return
+		}
+	}
+	for i, sp := range at.sps {
+		if sp == nil || failed[i] != "" {
+			continue
+		}
+		if msg, bad := safeBuild(h, sp); bad {
+			at.faults[i] = msg
+		}
+	}
+	if len(at.faults) > 0 {
+		return
+	}
+	var built []*ssa.Package
+	idx := map[*ssa.Package]int{}
+	for i, sp := range at.sps {
+		if sp != nil && failed[i] == "" {
+			built = append(built, sp)
+			idx[sp] = i
+		}
+	}
+	var funcs []*ssa.Function
+	if _, bad := try(func() { funcs = collect(h, prog, built) }); bad {
+		// Find the package whose collection panics.
+		for _, sp := range built {
+			if msg, bad := try(func() { collect(h, prog, []*ssa.Package{sp}) }); bad {
+				at.faults[idx[sp]] = msg
+				return
+			}
+		}
+		panic("collecting functions failed in no single package")
+	}
+	at.funcs = funcs
+	for _, fn := range funcs {
+		var id string
+		if msg, bad := try(func() {
+			if h.declID != nil {
+				h.declID(fn)
+			}
+			id, _ = r.DeclID(fn)
+		}); bad {
+			root := fn
+			for root.Parent() != nil {
+				root = root.Parent()
+			}
+			if o := root.Origin(); o != nil {
+				root = o
+			}
+			if i, ok := idx[root.Pkg]; ok {
+				at.faults[i] = msg
+				return
+			}
+			panic(msg)
+		}
+		at.ids[fn] = id
+	}
 }
 
 func safeBuild(h hooks, sp *ssa.Package) (msg string, panicked bool) {
-	defer func() {
-		if rec := recover(); rec != nil {
-			panicked = true
-			msg = strings.SplitN(fmt.Sprint(rec), "\n", 2)[0]
+	return try(func() {
+		if h.buildPackage != nil {
+			h.buildPackage(sp)
+		} else {
+			sp.Build()
 		}
-	}()
-	if h.buildPackage != nil {
-		h.buildPackage(sp)
-	} else {
-		sp.Build()
-	}
-	return "", false
+	})
 }
 
 func markFiles(p *load.Program, into map[string]string, pkg *packages.Package, reason string) {
@@ -203,9 +363,12 @@ func markFiles(p *load.Program, into map[string]string, pkg *packages.Package, r
 // packages: package members, declared methods (also of types nothing
 // converts to an interface), and whatever those reference (anonymous
 // functions, generic instances).
-func collect(prog *ssa.Program, pkgs []*ssa.Package) []*ssa.Function {
+func collect(h hooks, prog *ssa.Program, pkgs []*ssa.Package) []*ssa.Function {
 	mine := map[*ssa.Package]bool{}
 	for _, sp := range pkgs {
+		if h.collectPackage != nil {
+			h.collectPackage(sp)
+		}
 		mine[sp] = true
 	}
 	seen := map[*ssa.Function]bool{}

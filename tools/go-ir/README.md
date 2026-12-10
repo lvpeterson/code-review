@@ -55,6 +55,31 @@ Synthetic apps for the tests live under `tests/fixtures/go/apps/`; each has
 stub vendor packages (real import paths, only the symbols the app uses) so it
 type-checks offline.
 
+## Bundled stubs and the SSA build
+
+`internal/ssair` builds SSA for the module packages. A module package whose
+imports do not resolve (a library that is not vendored or downloaded) is
+type-checked again, in dependency order, with this importer: a re-checked module
+package; a loaded package that has source (a real package always wins); a
+bundled stub from `internal/stubs/_src`; an empty package. A module package
+that imports a re-checked one is re-checked too, so every type has one identity.
+The stubs are declaration-only stand-ins written by hand from each library's
+public API (bodies are `panic("stub")`, no library code is copied) for the
+libraries named in the taint catalog; a path with another major version has no
+stub. They are never used for route or auth facts, and a flow that depends on one
+is by name only. `stubs.StdImports()` is added to the load patterns so stubs and
+the target share one `*types.Package` per standard package.
+
+After that check, on a copy of the syntax (the loaded one is never changed), a
+function whose span holds a type error, or whose types mention an invalid type
+or an invalid package-level type, loses its body (or its declaration, when its
+signature is bad); bad package-level initialisers become declarations without a
+value; a bad constant group is dropped whole. Every such function is listed as
+limited (`types unresolved`) and a note says `taint limited to single functions
+in: <packages>`. A package that still cannot be built (syntax errors) has all
+its functions limited. A panic while creating, building or collecting one
+package limits and names only that package (`analysis failed`).
+
 ## Tests
 
 Go is not required on the dev machine. The Docker loop builds `golang:1.26`

@@ -294,39 +294,53 @@ func TestEveryDeclaredFunctionIsBuiltOrLimited(t *testing.T) {
 }
 
 func TestIllTypedPackageIsLimited(t *testing.T) {
-	prog, r := buildApp(t, appDir(t, "nodeps"))
+	// A package with syntax errors cannot be type-checked again or pruned:
+	// every function is listed.
+	prog, r := buildApp(t, appDir(t, "broken"))
 	lim := limitedByID(r)
-	for _, id := range []string{"example.test/nodeps.main", "example.test/nodeps.health"} {
+	for _, id := range []string{"example.test/broken.main", "example.test/broken.run"} {
 		l, ok := lim[id]
 		if !ok {
 			t.Fatalf("%s not limited; limited = %v", id, r.Limited)
 		}
-		if l.Reason != "types unresolved" || l.File != "main.go" || l.StartLine == 0 || l.EndLine < l.StartLine {
+		if l.Reason != "types unresolved" || l.StartLine == 0 || l.EndLine < l.StartLine {
 			t.Errorf("%s: %+v", id, l)
 		}
 	}
 	if len(r.Funcs) != 0 {
-		t.Errorf("ill-typed package produced %d functions", len(r.Funcs))
+		t.Errorf("unbuildable package produced %d functions", len(r.Funcs))
 	}
 	if len(prog.Functions()) != len(r.Limited) {
 		t.Errorf("limited %d of %d declared functions", len(r.Limited), len(prog.Functions()))
 	}
 }
 
+func TestMissingLibraryIsStubbedNotLimited(t *testing.T) {
+	// nodeps imports gin, which is not available: the bundled stub makes the
+	// package well typed.
+	_, r := buildApp(t, appDir(t, "nodeps"))
+	if len(r.Limited) != 0 {
+		t.Errorf("limited: %v", r.Limited)
+	}
+	if fn := funcByID(t, r, "example.test/nodeps.health"); len(fn.Blocks) == 0 {
+		t.Error("health has no body")
+	}
+}
+
 func TestIllTypedPackageDoesNotHideItsNeighbours(t *testing.T) {
 	_, r := buildApp(t, dir(t, "testdata", "mixed"))
 	lim := limitedByID(r)
-	for _, id := range []string{"example.test/mixed/bad.Run", "example.test/mixed/bad.Helper", "example.test/mixed/usesbad.Call"} {
-		if l, ok := lim[id]; !ok || l.Reason != "types unresolved" {
-			t.Errorf("%s: limited = %+v (%v)", id, l, ok)
+	if l, ok := lim["example.test/mixed/bad.Run"]; !ok || l.Reason != "types unresolved" {
+		t.Errorf("bad.Run: limited = %+v (%v)", l, ok)
+	}
+	if len(lim) != 1 {
+		t.Errorf("limited = %v, want only bad.Run", r.Limited)
+	}
+	// The sibling of the bad function, and its importer, are built.
+	for _, id := range []string{"example.test/mixed/bad.Helper", "example.test/mixed/usesbad.Call", "example.test/mixed/good.Add"} {
+		if fn := funcByID(t, r, id); len(fn.Blocks) == 0 {
+			t.Errorf("%s has no body", id)
 		}
-	}
-	good := funcByID(t, r, "example.test/mixed/good.Add")
-	if len(good.Blocks) == 0 {
-		t.Error("well-typed package has no body")
-	}
-	if _, ok := lim["example.test/mixed/good.Add"]; ok {
-		t.Error("well-typed function listed as limited")
 	}
 }
 
