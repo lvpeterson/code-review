@@ -38,6 +38,9 @@ type Document struct {
 // requires an array.
 func (d *Document) Normalize() {
 	d.Modules = orEmpty(d.Modules)
+	for i := range d.Modules {
+		d.Modules[i].Requires = orEmpty(d.Modules[i].Requires)
+	}
 	d.UnresolvedModules = orEmpty(d.UnresolvedModules)
 	d.Diagnostics = orEmpty(d.Diagnostics)
 	d.Functions = orEmpty(d.Functions)

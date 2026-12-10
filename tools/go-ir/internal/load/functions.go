@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 
+	"golang.org/x/tools/go/packages"
+
 	"github.com/appsec-review/go-ir/internal/facts"
 )
 
@@ -15,10 +17,39 @@ import (
 // files are left out; test and plain package variants never duplicate a
 // declaration.
 func (p *Program) Functions() []facts.Function {
+	return p.functionsOf(p.Packages)
+}
+
+// FunctionsOf lists the declarations of the given packages the way Functions
+// does for the loaded ones.
+func (p *Program) FunctionsOf(pkgs ...*packages.Package) []facts.Function {
+	return p.functionsOf(pkgs)
+}
+
+// DeclID returns the function id of a declaration in package pkgPath: the
+// Plan 1 id used by Functions. A package may declare many init functions and
+// blank functions, so those carry their file and line.
+func (p *Program) DeclID(pkgPath string, fd *ast.FuncDecl) string {
+	id := pkgPath + "." + fd.Name.Name
+	hasRecv := false
+	if fd.Recv != nil && len(fd.Recv.List) > 0 {
+		if name := receiverName(fd.Recv.List[0].Type); name != "" {
+			hasRecv = true
+			id = "(" + pkgPath + "." + name + ")." + fd.Name.Name
+		}
+	}
+	if !hasRecv && (fd.Name.Name == "init" || fd.Name.Name == "_") {
+		start := p.Fset.PositionFor(fd.Pos(), false)
+		id += "#" + p.Rel(start.Filename) + ":" + strconv.Itoa(start.Line)
+	}
+	return id
+}
+
+func (p *Program) functionsOf(pkgs []*packages.Package) []facts.Function {
 	out := []facts.Function{}
 	seen := map[string]bool{}
 	sources := map[string][]byte{}
-	for _, pkg := range p.Packages {
+	for _, pkg := range pkgs {
 		for _, file := range pkg.Syntax {
 			tf := p.Fset.File(file.Pos())
 			if tf == nil || p.TestFiles[tf.Name()] {
@@ -39,19 +70,14 @@ func (p *Program) Functions() []facts.Function {
 				if !ok || fd.Body == nil {
 					continue
 				}
-				id := pkg.PkgPath + "." + fd.Name.Name
+				id := p.DeclID(pkg.PkgPath, fd)
 				var recv *string
 				if fd.Recv != nil && len(fd.Recv.List) > 0 {
 					if name := receiverName(fd.Recv.List[0].Type); name != "" {
 						recv = &name
-						id = "(" + pkg.PkgPath + "." + name + ")." + fd.Name.Name
 					}
 				}
 				start := p.Fset.PositionFor(fd.Pos(), false)
-				if recv == nil && (fd.Name.Name == "init" || fd.Name.Name == "_") {
-					// A package may declare many of these; ids must stay unique.
-					id += "#" + p.Rel(tf.Name()) + ":" + strconv.Itoa(start.Line)
-				}
 				end := p.Fset.PositionFor(fd.End(), false)
 				key := id + "@" + tf.Name() + ":" + strconv.Itoa(start.Line)
 				if seen[key] {

@@ -34,6 +34,11 @@ type Program struct {
 	// variant of a package replaces its plain variant; external _test
 	// packages are kept. Files ending in _test.go are listed in TestFiles.
 	Packages []*packages.Package
+	// Plain holds the non-test variant of every module package, sorted by
+	// import path: the variant the importing packages were type-checked
+	// against. A package that has _test.go files appears here without them
+	// and in Packages with them. External _test packages are not listed.
+	Plain []*packages.Package
 	// Fset is the file set the packages were parsed with.
 	Fset *token.FileSet
 	// TestFiles is the set of absolute _test.go paths that were loaded.
@@ -134,6 +139,7 @@ func Load(root string, skip []string) (*Program, error) {
 	unresolved := map[string]bool{}
 	diagSeen := map[string]bool{}
 	pkgByKey := map[string]*packages.Package{}
+	plainByKey := map[string]*packages.Package{}
 	var pkgOrder []string
 
 	std, stdErr := stdLister()
@@ -202,6 +208,9 @@ func Load(root string, skip []string) (*Program, error) {
 			if !seen {
 				pkgOrder = append(pkgOrder, key)
 			}
+			if !strings.Contains(p.ID, " [") && plainByKey[key] == nil {
+				plainByKey[key] = p
+			}
 			// A test variant is a superset of the plain variant.
 			if !seen || (strings.Contains(p.ID, " [") && !strings.Contains(prev.ID, " [")) {
 				pkgByKey[key] = p
@@ -235,6 +244,9 @@ func Load(root string, skip []string) (*Program, error) {
 	for _, key := range pkgOrder {
 		p := pkgByKey[key]
 		prog.Packages = append(prog.Packages, p)
+		if pl := plainByKey[key]; pl != nil {
+			prog.Plain = append(prog.Plain, pl)
+		}
 		for _, list := range [][]string{p.GoFiles, p.CompiledGoFiles} {
 			for _, f := range list {
 				if strings.HasSuffix(f, "_test.go") {

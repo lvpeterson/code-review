@@ -304,3 +304,46 @@ func TestRepeatedInitFunctionsGetUniqueIDs(t *testing.T) {
 		t.Fatalf("init and blank functions = %d, want 3 (diagnostics: %v)", n, prog.Diagnostics)
 	}
 }
+
+func TestPlainHoldsTheNonTestVariantOfEveryPackage(t *testing.T) {
+	hermetic(t)
+	prog, err := Load(appDir(t, "taint_layers"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var repoTest, repoPlain bool
+	for _, p := range prog.Packages {
+		if strings.HasSuffix(p.PkgPath, "/repository") {
+			// Packages keeps the test variant (it lists the _test.go files).
+			repoTest = strings.Contains(p.ID, " [")
+		}
+	}
+	for _, p := range prog.Plain {
+		if strings.Contains(p.ID, " [") {
+			t.Errorf("Plain holds a test variant: %s", p.ID)
+		}
+		for _, f := range p.GoFiles {
+			if strings.HasSuffix(f, "_test.go") {
+				t.Errorf("Plain %s lists test file %s", p.ID, f)
+			}
+		}
+		if strings.HasSuffix(p.PkgPath, "/repository") {
+			repoPlain = true
+		}
+	}
+	if !repoTest || !repoPlain {
+		t.Fatalf("repository: test variant in Packages = %v, plain variant in Plain = %v", repoTest, repoPlain)
+	}
+	if len(prog.Plain) != 4 {
+		var ids []string
+		for _, p := range prog.Plain {
+			ids = append(ids, p.ID)
+		}
+		t.Fatalf("Plain = %v, want main, handler, repository and service", ids)
+	}
+	for i := 1; i < len(prog.Plain); i++ {
+		if prog.Plain[i-1].PkgPath >= prog.Plain[i].PkgPath {
+			t.Fatalf("Plain not sorted: %s, %s", prog.Plain[i-1].PkgPath, prog.Plain[i].PkgPath)
+		}
+	}
+}
