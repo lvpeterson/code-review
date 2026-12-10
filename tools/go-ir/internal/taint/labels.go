@@ -1,0 +1,443 @@
+// Package taint is the summary-based taint engine over SSA.
+//
+// Taint is carried by labels. A label has an origin (a catalog source, an identity row or a parameter of the
+// function being summarised), the set of classes it is cleaned for, a via_unknown flag, a resolution flag and a
+// chain of hops. Labels sit at access paths inside a value: "" is the whole value (and everything below it),
+// "f2/[]" is element of field 2, and a path never has more than three steps (a longer path is cut, so the label
+// covers everything below). Dereferencing a pointer does not add a step.
+//
+// Nothing here is package-level state: every table lives in a per-run world.
+package taint
+
+import (
+	"sort"
+	"strings"
+
+	"golang.org/x/tools/go/ssa"
+)
+
+// ClassSet is a set of taint classes, one bit per class of the fact schema.
+type ClassSet uint32
+
+const (
+	bitPath       ClassSet = 1 << 9
+	bitRedirect   ClassSet = 1 << 10
+	bitObjectID   ClassSet = 1 << 14
+	bitModelWrite ClassSet = 1 << 15
+	allClasses    ClassSet = 1<<16 - 1
+	// numericClean is what a constant or a number is clean for: every class except object_id and model_write.
+	numericClean = allClasses &^ (bitObjectID | bitModelWrite)
+
+	// Pseudo bits used only inside a guard accumulator: the three checks of a redirect prefix test.
+	pseudoSlash      ClassSet = 1 << 16
+	pseudoNoDouble   ClassSet = 1 << 17
+	pseudoNoBackslsh ClassSet = 1 << 18
+	pseudoAll                 = pseudoSlash | pseudoNoDouble | pseudoNoBackslsh
+)
+
+func classBit(name string) ClassSet {
+	switch name {
+	case "sql":
+		return 1 << 0
+	case "command":
+		return 1 << 1
+	case "nosql":
+		return 1 << 2
+	case "ldap":
+		return 1 << 3
+	case "template":
+		return 1 << 4
+	case "xss_html":
+		return 1 << 5
+	case "xss_context":
+		return 1 << 6
+	case "xss_text_template":
+		return 1 << 7
+	case "xss_write":
+		return 1 << 8
+	case "path":
+		return bitPath
+	case "redirect":
+		return bitRedirect
+	case "ssrf":
+		return 1 << 11
+	case "log":
+		return 1 << 12
+	case "deser":
+		return 1 << 13
+	case "object_id":
+		return bitObjectID
+	case "model_write":
+		return bitModelWrite
+	}
+	return 0
+}
+
+func classesOf(names []string) ClassSet {
+	var s ClassSet
+	for _, n := range names {
+		s |= classBit(n)
+	}
+	return s
+}
+
+// ---- access paths ----
+
+const maxDepth = 3
+
+// trunc cuts a path to at most maxDepth steps.
+func trunc(p string) string {
+	n := 0
+	for i := 0; i < len(p); i++ {
+		if p[i] == '/' {
+			n++
+			if n == maxDepth {
+				return p[:i]
+			}
+		}
+	}
+	return p
+}
+
+func joinPath(a, b string) string {
+	switch {
+	case a == "":
+		return trunc(b)
+	case b == "":
+		return trunc(a)
+	}
+	return trunc(a + "/" + b)
+}
+
+// pathUnder reports whether p is q or lies below it.
+func pathUnder(p, q string) bool {
+	return q == "" || p == q || strings.HasPrefix(p, q+"/")
+}
+
+// relTo returns p relative to q; p must be under q.
+func relTo(p, q string) string {
+	switch {
+	case q == "":
+		return p
+	case p == q:
+		return ""
+	}
+	return p[len(q)+1:]
+}
+
+// ---- origins and labels ----
+
+// OriginKind says what a label stands for.
+type OriginKind int
+
+const (
+	// OriginSource is a catalog source (request or outbound data).
+	OriginSource OriginKind = iota
+	// OriginIdentity is a catalog identity row (an authenticated principal or claim).
+	OriginIdentity
+	// OriginParam is a parameter or free variable of the function being summarised.
+	OriginParam
+)
+
+// Origin is where tainted data comes from. Origins are interned per run: compare them by pointer.
+type Origin struct {
+	Kind OriginKind
+
+	// Sources and identity rows.
+	SourceKind  string // "request" or "outbound" (sources only)
+	API         string
+	Name        *string // constant parameter or header key, when known
+	File        string
+	Line        int
+	Function    *string
+	ClosureLine *int
+	VerifiedBy  string // identity rows: "err_or_valid" or ""
+
+	// Parameters: the function, the parameter index (free variables come after the parameters) and the
+	// path below the parameter this origin stands for.
+	Fn    *ssa.Function
+	Index int
+	Sub   string
+
+	key string
+}
+
+type hop struct {
+	file string
+	line int
+	note string
+	prev *hop
+	n    int
+}
+
+func (h *hop) length() int {
+	if h == nil {
+		return 0
+	}
+	return h.n
+}
+
+const maxHops = 20
+
+// push adds a hop to a chain. Repeating the last hop is skipped, and a chain keeps its first maxHops hops.
+func push(h *hop, file string, line int, note string) *hop {
+	if h != nil && h.file == file && h.line == line && h.note == note {
+		return h
+	}
+	if h.length() >= maxHops {
+		return h
+	}
+	return &hop{file: file, line: line, note: note, prev: h, n: h.length() + 1}
+}
+
+// forward lists a chain oldest first.
+func (h *hop) forward() []*hop {
+	out := make([]*hop, h.length())
+	for x := h; x != nil; x = x.prev {
+		out[x.n-1] = x
+	}
+	return out
+}
+
+// Label is one piece of taint. Labels are immutable once made.
+type Label struct {
+	Origin *Origin
+	// Path is where in its value the label sits (set on the labels Values.Labels returns).
+	Path string
+	// Cleaned is the set of classes the label is no longer dangerous for.
+	Cleaned    ClassSet
+	ViaUnknown bool
+	// Stub is true when the label depends on a bundled stub symbol (resolution "name").
+	Stub bool
+
+	hops *hop
+}
+
+type lkey struct {
+	o     *Origin
+	c     ClassSet
+	flags uint8
+}
+
+func keyOf(l *Label) lkey {
+	var f uint8
+	if l.ViaUnknown {
+		f |= 1
+	}
+	if l.Stub {
+		f |= 2
+	}
+	return lkey{l.Origin, l.Cleaned, f}
+}
+
+func lkeyLess(a, b lkey) bool {
+	if a.o.key != b.o.key {
+		return a.o.key < b.o.key
+	}
+	if a.c != b.c {
+		return a.c < b.c
+	}
+	return a.flags < b.flags
+}
+
+// withCleaned returns the label cleaned for more classes.
+func (l *Label) withCleaned(c ClassSet) *Label {
+	if l.Cleaned|c == l.Cleaned {
+		return l
+	}
+	n := *l
+	n.Cleaned |= c
+	return &n
+}
+
+func (l *Label) withFlags(unknown, stub bool) *Label {
+	if (!unknown || l.ViaUnknown) && (!stub || l.Stub) {
+		return l
+	}
+	n := *l
+	n.ViaUnknown = n.ViaUnknown || unknown
+	n.Stub = n.Stub || stub
+	return &n
+}
+
+// LabelSet holds labels by access path, one label per (origin, cleaned set, flags) at each path. The shortest
+// hop chain wins.
+type LabelSet struct {
+	m map[string]map[lkey]*Label
+}
+
+// Add inserts a label at a path (cut to three steps) and reports whether the set changed.
+func (s *LabelSet) Add(path string, l *Label) bool {
+	path = trunc(path)
+	if s.m == nil {
+		s.m = map[string]map[lkey]*Label{}
+	}
+	b := s.m[path]
+	if b == nil {
+		b = map[lkey]*Label{}
+		s.m[path] = b
+	}
+	k := keyOf(l)
+	old, ok := b[k]
+	if !ok {
+		b[k] = l
+		return true
+	}
+	if l.hops.length() < old.hops.length() {
+		b[k] = l
+		return true
+	}
+	return false
+}
+
+func (s *LabelSet) empty() bool { return s == nil || len(s.m) == 0 }
+
+func (s *LabelSet) size() int {
+	n := 0
+	if s != nil {
+		for _, b := range s.m {
+			n += len(b)
+		}
+	}
+	return n
+}
+
+// each visits the labels in a fixed order: by path, then origin, cleaned set and flags.
+func (s *LabelSet) each(f func(path string, l *Label)) {
+	if s == nil {
+		return
+	}
+	paths := make([]string, 0, len(s.m))
+	for p := range s.m {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		b := s.m[p]
+		keys := make([]lkey, 0, len(b))
+		for k := range b {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool { return lkeyLess(keys[i], keys[j]) })
+		for _, k := range keys {
+			f(p, b[k])
+		}
+	}
+}
+
+// join adds every label of o and reports whether s changed.
+func (s *LabelSet) join(o *LabelSet) bool {
+	changed := false
+	o.each(func(p string, l *Label) {
+		if s.Add(p, l) {
+			changed = true
+		}
+	})
+	return changed
+}
+
+// ---- locations and facts ----
+
+type objKind int
+
+const (
+	objAlloc objKind = iota
+	objParam
+	objGlobal
+	objUnknown
+)
+
+// Obj is an abstract object: an allocation site, the memory behind a parameter, a package-level variable or
+// the catch-all for stores through pointers whose target is unknown.
+type Obj struct {
+	id     int
+	kind   objKind
+	param  int
+	global *ssa.Global
+}
+
+// Loc is a place inside an object.
+type Loc struct {
+	O    *Obj
+	Path string
+}
+
+// LocSet is a set of locations.
+type LocSet map[Loc]struct{}
+
+func locLess(a, b Loc) bool {
+	if a.O.id != b.O.id {
+		return a.O.id < b.O.id
+	}
+	return a.Path < b.Path
+}
+
+func (s LocSet) sorted() []Loc {
+	out := make([]Loc, 0, len(s))
+	for l := range s {
+		out = append(out, l)
+	}
+	sort.Slice(out, func(i, j int) bool { return locLess(out[i], out[j]) })
+	return out
+}
+
+// Fact is what the analysis knows about a value (or about the contents of an object): labels at paths, and for
+// each path that holds a pointer the locations it may point to.
+type Fact struct {
+	L LabelSet
+	P map[string]LocSet
+}
+
+func (f *Fact) addPtr(path string, loc Loc) bool {
+	path = trunc(path)
+	if f.P == nil {
+		f.P = map[string]LocSet{}
+	}
+	s := f.P[path]
+	if s == nil {
+		s = LocSet{}
+		f.P[path] = s
+	}
+	if _, ok := s[loc]; ok {
+		return false
+	}
+	s[loc] = struct{}{}
+	return true
+}
+
+func (f *Fact) ptrPaths() []string {
+	out := make([]string, 0, len(f.P))
+	for p := range f.P {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// join adds everything in o and reports whether f changed.
+func (f *Fact) join(o *Fact) bool {
+	if o == nil {
+		return false
+	}
+	changed := f.L.join(&o.L)
+	for _, p := range o.ptrPaths() {
+		for _, loc := range o.P[p].sorted() {
+			if f.addPtr(p, loc) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func (f *Fact) empty() bool { return f == nil || (f.L.empty() && len(f.P) == 0) }
+
+// cleaned returns a copy whose labels are cleaned for more classes.
+func (f *Fact) cleaned(c ClassSet) *Fact {
+	if f.empty() || c == 0 {
+		return f
+	}
+	out := &Fact{P: f.P}
+	f.L.each(func(p string, l *Label) { out.L.Add(p, l.withCleaned(c)) })
+	return out
+}

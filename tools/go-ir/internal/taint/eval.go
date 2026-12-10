@@ -1,0 +1,293 @@
+package taint
+
+import (
+	"go/token"
+	"go/types"
+	"strconv"
+
+	"golang.org/x/tools/go/ssa"
+)
+
+func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
+	switch in := in.(type) {
+	case *ssa.Alloc:
+		a.set(in, ptrFact(a.allocObj(in, 0)))
+	case *ssa.MakeSlice:
+		a.set(in, ptrFact(a.allocObj(in, 0)))
+	case *ssa.MakeMap:
+		a.set(in, ptrFact(a.allocObj(in, 0)))
+	case *ssa.MakeChan:
+		a.set(in, ptrFact(a.allocObj(in, 0)))
+	case *ssa.MakeClosure:
+		o := a.allocObj(in, 0)
+		for i, b := range in.Bindings {
+			a.storeFact(Loc{o, "fv" + strconv.Itoa(i)}, a.get(b, blk))
+		}
+		a.set(in, ptrFact(o))
+	case *ssa.Phi:
+		for i, e := range in.Edges {
+			var pred *ssa.BasicBlock
+			if i < len(blk.Preds) {
+				pred = blk.Preds[i]
+			}
+			a.set(in, a.get(e, pred))
+		}
+	case *ssa.Call:
+		a.evalCall(in, blk)
+	case *ssa.Go:
+		a.evalCall(in, blk)
+	case *ssa.Defer:
+		a.evalCall(in, blk)
+	case *ssa.BinOp:
+		switch in.Op {
+		case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
+			// a comparison yields a bool, which carries no data
+		case token.SHL, token.SHR:
+			a.set(in, a.get(in.X, blk))
+		default:
+			f := &Fact{}
+			f.join(a.get(in.X, blk))
+			f.join(a.get(in.Y, blk))
+			a.set(in, f)
+		}
+	case *ssa.UnOp:
+		switch in.Op {
+		case token.MUL:
+			a.set(in, a.elem(a.get(in.X, blk), "", in.Type(), true))
+		case token.ARROW:
+			ch := a.get(in.X, blk)
+			if in.CommaOk {
+				a.setTuple(in, 0, a.elem(ch, "[]", tupleElem(in.Type(), 0), true))
+			} else {
+				a.set(in, a.elem(ch, "[]", in.Type(), true))
+			}
+		default:
+			a.set(in, a.get(in.X, blk))
+		}
+	case *ssa.ChangeType:
+		x := a.get(in.X, blk)
+		a.convSink(in, in.X, x)
+		a.set(in, x)
+	case *ssa.Convert:
+		x := a.get(in.X, blk)
+		a.convSink(in, in.X, x)
+		_, toSlice := types.Unalias(in.Type()).Underlying().(*types.Slice)
+		_, fromSlice := types.Unalias(in.X.Type()).Underlying().(*types.Slice)
+		switch {
+		case isStringType(in.Type()) && fromSlice:
+			a.set(in, a.collapse(x))
+		case toSlice && isStringType(in.X.Type()):
+			o := a.allocObj(in, 0)
+			a.storeFact(Loc{o, "[]"}, a.collapse(x))
+			a.set(in, ptrFact(o))
+		default:
+			a.set(in, x)
+		}
+	case *ssa.MultiConvert:
+		a.set(in, a.get(in.X, blk))
+	case *ssa.ChangeInterface:
+		a.set(in, a.get(in.X, blk))
+	case *ssa.SliceToArrayPointer:
+		a.set(in, a.get(in.X, blk))
+	case *ssa.MakeInterface:
+		a.set(in, a.get(in.X, blk))
+	case *ssa.Slice:
+		a.set(in, a.get(in.X, blk))
+	case *ssa.TypeAssert:
+		x := a.get(in.X, blk)
+		if in.CommaOk {
+			a.setTuple(in, 0, x)
+		} else {
+			a.set(in, x)
+		}
+	case *ssa.Extract:
+		a.set(in, a.tuple(in.Tuple, in.Index))
+	case *ssa.Field:
+		out := a.strip(a.get(in.X, blk), fieldStep(in.Field))
+		a.fieldSource(in, in.X, in.Field, out)
+		a.set(in, out)
+	case *ssa.FieldAddr:
+		x := a.get(in.X, blk)
+		step := fieldStep(in.Field)
+		out := a.strip(x, step)
+		for _, loc := range x.P[""].sorted() {
+			out.addPtr("", Loc{loc.O, joinPath(loc.Path, step)})
+		}
+		a.fieldSource(in, in.X, in.Field, out)
+		a.set(in, out)
+	case *ssa.Index:
+		a.set(in, a.strip(a.get(in.X, blk), "[]"))
+	case *ssa.IndexAddr:
+		x := a.get(in.X, blk)
+		out := a.strip(x, "[]")
+		for _, loc := range x.P[""].sorted() {
+			out.addPtr("", Loc{loc.O, joinPath(loc.Path, "[]")})
+		}
+		a.set(in, out)
+	case *ssa.Lookup:
+		_, isMap := types.Unalias(in.X.Type()).Underlying().(*types.Map)
+		x := a.get(in.X, blk)
+		if in.CommaOk {
+			a.setTuple(in, 0, a.elem(x, "[]", tupleElem(in.Type(), 0), isMap))
+		} else {
+			a.set(in, a.elem(x, "[]", in.Type(), isMap))
+		}
+	case *ssa.Range:
+		a.set(in, a.get(in.X, blk))
+	case *ssa.Next:
+		it := a.get(in.Iter, blk)
+		if in.IsString {
+			a.setTuple(in, 2, a.elem(it, "[]", nil, false))
+		} else {
+			a.setTuple(in, 1, a.elem(it, "[k]", tupleElem(in.Type(), 1), true))
+			a.setTuple(in, 2, a.elem(it, "[]", tupleElem(in.Type(), 2), true))
+		}
+	case *ssa.Select:
+		k := 2
+		for _, st := range in.States {
+			ch := a.get(st.Chan, blk)
+			if st.Dir == types.SendOnly {
+				x := a.get(st.Send, blk)
+				for _, loc := range a.ptrsOf(ch) {
+					a.storeFact(Loc{loc.O, joinPath(loc.Path, "[]")}, x)
+				}
+				continue
+			}
+			a.setTuple(in, k, a.elem(ch, "[]", tupleElem(in.Type(), k), true))
+			k++
+		}
+	case *ssa.Store:
+		addr, val := a.get(in.Addr, blk), a.get(in.Val, blk)
+		for _, loc := range a.ptrsOf(addr) {
+			a.storeFact(loc, val)
+		}
+	case *ssa.MapUpdate:
+		m := a.get(in.Map, blk)
+		k, v := a.get(in.Key, blk), a.get(in.Value, blk)
+		for _, loc := range a.ptrsOf(m) {
+			a.storeFact(Loc{loc.O, joinPath(loc.Path, "[]")}, v)
+			a.storeFact(Loc{loc.O, joinPath(loc.Path, "[k]")}, k)
+		}
+	case *ssa.Send:
+		ch, x := a.get(in.Chan, blk), a.get(in.X, blk)
+		for _, loc := range a.ptrsOf(ch) {
+			a.storeFact(Loc{loc.O, joinPath(loc.Path, "[]")}, x)
+		}
+	case *ssa.Return:
+		res := a.fn.Signature.Results()
+		for i, r := range in.Results {
+			if i >= len(a.rets) {
+				break
+			}
+			f := a.get(r, blk)
+			if i < res.Len() && isNumericClean(res.At(i).Type()) {
+				f = f.cleaned(numericClean)
+			}
+			if a.rets[i].join(f) {
+				a.changed = true
+			}
+		}
+	}
+}
+
+// tupleElem is the type of element i of a tuple type, or nil.
+func tupleElem(t types.Type, i int) types.Type {
+	if tt, ok := t.(*types.Tuple); ok && i < tt.Len() {
+		return tt.At(i).Type()
+	}
+	return nil
+}
+
+// fieldSource adds the label of a catalog source that reads a field (such as (*http.Request).URL).
+func (a *fa) fieldSource(in ssa.Instruction, base ssa.Value, field int, out *Fact) {
+	n := namedOf(base.Type())
+	if n == nil || n.Obj().Pkg() == nil {
+		return
+	}
+	pkg, recv := n.Obj().Pkg().Path(), n.Obj().Name()
+	name := fieldName(base.Type(), field)
+	if name == "" {
+		return
+	}
+	var rows []int
+	all := a.w.t.Taint.MatchAll("sources", pkg, recv, name)
+	for i, r := range all {
+		if r.Yields == "field" {
+			rows = append(rows, i)
+		}
+	}
+	if len(rows) == 0 {
+		return
+	}
+	if pkg == "net/http" && recv == "Request" && a.fromNewRequest(base, 0) {
+		return // a request this function built to send is not a request from a client
+	}
+	api := "(" + n.Obj().Pkg().Name() + "." + recv + ")." + name
+	if _, isPtr := types.Unalias(base.Type()).(*types.Pointer); isPtr {
+		api = "(*" + n.Obj().Pkg().Name() + "." + recv + ")." + name
+	}
+	stub := a.w.r.Stubbed[n.Obj().Pkg()]
+	for _, i := range rows {
+		out.L.Add("", a.w.sourceLabel(all[i].Kind, api, in, a.fn, nil, stub))
+	}
+}
+
+// fromNewRequest reports whether a *http.Request value is, on every path, one that http.NewRequest* built in
+// this function (possibly passed through WithContext or Clone).
+func (a *fa) fromNewRequest(v ssa.Value, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch x := v.(type) {
+	case *ssa.Extract:
+		if call, ok := x.Tuple.(*ssa.Call); ok && x.Index == 0 {
+			return a.isNewRequest(call, depth)
+		}
+	case *ssa.Call:
+		return a.isNewRequest(x, depth)
+	case *ssa.Phi:
+		for _, e := range x.Edges {
+			if !a.fromNewRequest(e, depth+1) {
+				return false
+			}
+		}
+		return len(x.Edges) > 0
+	}
+	return false
+}
+
+func (a *fa) isNewRequest(call *ssa.Call, depth int) bool {
+	sc := call.Call.StaticCallee()
+	if sc == nil {
+		return false
+	}
+	id := a.w.identify(sc)
+	if !id.ok || id.pkg != "net/http" {
+		return false
+	}
+	switch {
+	case id.recv == "" && (id.name == "NewRequest" || id.name == "NewRequestWithContext"):
+		return true
+	case id.recv == "Request" && (id.name == "WithContext" || id.name == "Clone") && len(call.Call.Args) > 0:
+		return a.fromNewRequest(call.Call.Args[0], depth+1)
+	}
+	return false
+}
+
+// convSink checks a conversion to a catalog conversion type (such as template.JS) as a sink.
+func (a *fa) convSink(in ssa.Value, x ssa.Value, f *Fact) {
+	n, ok := types.Unalias(in.Type()).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil || f.empty() {
+		return
+	}
+	rows := a.w.t.Taint.MatchAll("conversions", n.Obj().Pkg().Path(), "", n.Obj().Name())
+	for _, r := range rows {
+		bit := classBit(r.Class)
+		if bit == 0 {
+			continue
+		}
+		api := n.Obj().Pkg().Path() + "." + n.Obj().Name()
+		pt := a.w.sinkPoint(a.fn, in.(ssa.Instruction), r, bit, api, 0, 0, a.w.r.Stubbed[n.Obj().Pkg()])
+		a.checkSink(pt, f)
+	}
+}
