@@ -67,6 +67,14 @@ type hooks struct {
 	createPackage  func(path string)
 	collectPackage func(*ssa.Package)
 	declID         func(*ssa.Function)
+	// recheckUnit, makePlan and apply run at the start of that step of the
+	// type check again of one package; stub runs before a bundled stub is
+	// type-checked; recheckAll runs once outside any package.
+	recheckUnit func(path string)
+	makePlan    func(path string)
+	apply       func(path string)
+	stub        func(path string)
+	recheckAll  func()
 }
 
 // Build builds SSA for every module package of p, type-checking the packages
@@ -83,13 +91,15 @@ type attempt struct {
 }
 
 func build(p *load.Program, h hooks) *Result {
-	rc := recheck(p)
+	rc := recheckWith(p, h)
 	r := &Result{src: p, Stubbed: rc.stubbed}
 	failed := map[int]string{}
 	var at *attempt
 	// Each pass creates the whole program again with the failed packages'
 	// bodies removed, so a panic never leaves a half-built program behind.
-	// Every pass adds at least one failed package, so the loop ends.
+	// Every pass adds at least one failed package; the loop is also bounded
+	// to one pass per package + 1, after which every package not yet failed
+	// is limited as analysis failed.
 	for pass := 0; ; pass++ {
 		at = r.attempt(p, h, rc, failed)
 		if len(at.faults) == 0 && at.global == "" {
@@ -102,15 +112,20 @@ func build(p *load.Program, h hooks) *Result {
 					failed[i] = at.global
 				}
 			}
-			if pass > len(rc.order)+1 {
-				at = &attempt{prog: ssa.NewProgram(p.Fset, ssa.InstantiateGenerics),
-					sps: make([]*ssa.Package, len(rc.order)), ids: map[*ssa.Function]string{}}
-				break
+		} else {
+			for i, msg := range at.faults {
+				failed[i] = msg
 			}
-			continue
 		}
-		for i, msg := range at.faults {
-			failed[i] = msg
+		if pass >= len(rc.order) {
+			for i := range rc.order {
+				if failed[i] == "" {
+					failed[i] = "repeated faults, build stopped"
+				}
+			}
+			at = &attempt{prog: ssa.NewProgram(p.Fset, ssa.InstantiateGenerics),
+				sps: make([]*ssa.Package, len(rc.order)), ids: map[*ssa.Function]string{}}
+			break
 		}
 	}
 	r.Prog = at.prog
@@ -123,6 +138,10 @@ func build(p *load.Program, h hooks) *Result {
 		sp := at.sps[i]
 		limited := false
 		switch {
+		case u.fault != "":
+			r.Notes = append(r.Notes, fmt.Sprintf("ssa: %s: %s: type check again failed: %s", pkg.PkgPath, reasonFailed, u.fault))
+			markFiles(p, fileReason, pkg, reasonFailed)
+			limited = true
 		case failed[i] != "":
 			r.Notes = append(r.Notes, fmt.Sprintf("ssa: %s: %s: %s", pkg.PkgPath, reasonFailed, failed[i]))
 			markFiles(p, fileReason, pkg, reasonFailed)

@@ -75,6 +75,30 @@ func TestNodepsHandlerBuilds(t *testing.T) {
 }
 
 func TestStubNeverReplacesRealPackage(t *testing.T) {
+	// The importer path: the module is re-checked (gorm is missing) while the
+	// vendored gin sits beside it and resolves. The re-checked package must
+	// import the loaded gin, never the bundled stub of it.
+	pprog, pr := buildApp(t, dir(t, "testdata", "partial"))
+	if stubbedPaths(pr)["github.com/gin-gonic/gin"] != nil {
+		t.Fatal("the vendored gin was replaced by a stub")
+	}
+	if stubbedPaths(pr)["gorm.io/gorm"] == nil {
+		t.Fatalf("the importer did not run for the missing package: %v", pr.Notes)
+	}
+	real := pprog.Plain[0].Imports["github.com/gin-gonic/gin"]
+	if real == nil || real.Types == nil {
+		t.Fatal("no loaded gin")
+	}
+	var imported *types.Package
+	for _, q := range pr.Packages[0].Pkg.Imports() {
+		if q.Path() == "github.com/gin-gonic/gin" {
+			imported = q
+		}
+	}
+	if imported != real.Types {
+		t.Fatalf("the re-checked package imports %v, not the loaded gin %v", imported, real.Types)
+	}
+	// A well-typed module: nothing is stubbed either.
 	// The gin fixture vendors a (small) real gin: it resolves, so nothing is
 	// stubbed and the types come from the vendored files.
 	prog, r := buildApp(t, appDir(t, "gin"))
@@ -253,6 +277,13 @@ func TestBadPackageLevelInitialisersBecomeDeclarations(t *testing.T) {
 
 func TestImporterOfRecheckedPackageIsRechecked(t *testing.T) {
 	prog := loadProg(t, dir(t, "testdata", "chain"))
+	// go/packages calls an importer ill typed when a dependency is; the
+	// closure rule must not rely on that flag, so clear it for b.
+	for _, pkg := range prog.Plain {
+		if pkg.PkgPath == "example.test/chain/b" {
+			pkg.IllTyped, pkg.Errors = false, nil
+		}
+	}
 	rc := recheck(prog)
 	byPath := map[string]*unit{}
 	for _, u := range rc.order {
@@ -474,3 +505,118 @@ func TestRouteFactsUnchangedByStubsForNodeps(t *testing.T) {
 }
 
 var _ = packages.NeedName
+
+const twobad = "example.test/twobad"
+
+func assertOnlyPackageFailed(t *testing.T, r *Result, failedPkg, failedFn string) {
+	t.Helper()
+	lim := limitedByID(r)
+	if l, ok := lim[failedFn]; !ok || l.Reason != "analysis failed" {
+		t.Fatalf("%s: %+v (%v); limited = %v", failedFn, l, ok, r.Limited)
+	}
+	for id, l := range lim {
+		if strings.HasPrefix(id, failedPkg+".") && l.Reason != "analysis failed" {
+			t.Errorf("%s limited as %q", id, l.Reason)
+		}
+		if !strings.HasPrefix(id, failedPkg+".") && !strings.HasSuffix(id, "/q.Bad") {
+			t.Errorf("%s limited by another package's panic: %+v", id, l)
+		}
+	}
+	noted := false
+	for _, n := range r.Notes {
+		noted = noted || (strings.Contains(n, failedPkg) && strings.Contains(n, "analysis failed"))
+	}
+	if !noted {
+		t.Errorf("no note names %s: %v", failedPkg, r.Notes)
+	}
+}
+
+func TestPanicInRecheckStepLimitsOnlyThatPackage(t *testing.T) {
+	steps := map[string]func(path string) hooks{
+		"recheckUnit": func(path string) hooks {
+			return hooks{recheckUnit: func(p string) {
+				if p == path {
+					panic("injected unit failure")
+				}
+			}}
+		},
+		"makePlan": func(path string) hooks {
+			return hooks{makePlan: func(p string) {
+				if p == path {
+					panic("injected plan failure")
+				}
+			}}
+		},
+		"apply": func(path string) hooks {
+			return hooks{apply: func(p string) {
+				if p == path {
+					panic("injected apply failure")
+				}
+			}}
+		},
+	}
+	for name, mk := range steps {
+		t.Run(name, func(t *testing.T) {
+			prog := loadProg(t, dir(t, "testdata", "twobad"))
+			r := build(prog, mk(twobad+"/p"))
+			// q is pruned as usual (Bad limited, Good built); p is limited whole.
+			assertOnlyPackageFailed(t, r, twobad+"/p", twobad+"/p.Good")
+			lim := limitedByID(r)
+			if l := lim[twobad+"/p.Bad"]; l.Reason != "analysis failed" {
+				t.Errorf("p.Bad: %+v", l)
+			}
+			if l := lim[twobad+"/q.Bad"]; l.Reason != "types unresolved" {
+				t.Errorf("q.Bad: %+v", l)
+			}
+			for _, id := range []string{twobad + "/q.Good", twobad + "/g.Good", twobad + "/x.Where", twobad + "/y.New"} {
+				if fn := funcByID(t, r, id); len(fn.Blocks) == 0 {
+					t.Errorf("%s lost its body", id)
+				}
+			}
+		})
+	}
+}
+
+func TestPanicInStubLimitsOnlyThePackageThatNeedsIt(t *testing.T) {
+	prog := loadProg(t, dir(t, "testdata", "twobad"))
+	r := build(prog, hooks{stub: func(path string) {
+		if path == "gorm.io/gorm" {
+			panic("injected stub failure")
+		}
+	}})
+	lim := limitedByID(r)
+	if l := lim[twobad+"/x.Where"]; l.Reason != "analysis failed" {
+		t.Fatalf("x.Where: %+v; limited = %v", l, r.Limited)
+	}
+	for _, id := range []string{twobad + "/y.New", twobad + "/g.Good", twobad + "/p.Good", twobad + "/q.Good"} {
+		if fn := funcByID(t, r, id); len(fn.Blocks) == 0 {
+			t.Errorf("%s lost its body", id)
+		}
+	}
+	for id := range lim {
+		if id != twobad+"/x.Where" && id != twobad+"/p.Bad" && id != twobad+"/q.Bad" {
+			t.Errorf("%s limited by the stub panic", id)
+		}
+	}
+	named := false
+	for _, n := range r.Notes {
+		named = named || (strings.Contains(n, twobad+"/x") && strings.Contains(n, "analysis failed") && strings.Contains(n, "gorm.io/gorm"))
+	}
+	if !named {
+		t.Errorf("no note names the package and stub: %v", r.Notes)
+	}
+}
+
+func TestPanicOutsideAnyPackageInRecheckLimitsTheCheckedSet(t *testing.T) {
+	prog := loadProg(t, dir(t, "testdata", "twobad"))
+	r := build(prog, hooks{recheckAll: func() { panic("injected global failure") }})
+	lim := limitedByID(r)
+	for _, id := range []string{twobad + "/p.Bad", twobad + "/p.Good", twobad + "/q.Bad", twobad + "/q.Good", twobad + "/x.Where", twobad + "/y.New"} {
+		if l := lim[id]; l.Reason != "analysis failed" {
+			t.Errorf("%s: %+v", id, l)
+		}
+	}
+	if fn := funcByID(t, r, twobad+"/g.Good"); len(fn.Blocks) == 0 {
+		t.Error("g.Good (never re-checked) lost its body")
+	}
+}

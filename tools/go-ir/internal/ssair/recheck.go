@@ -31,6 +31,10 @@ type unit struct {
 
 	// rechecked is true when the package was type-checked again here.
 	rechecked bool
+	// fault is the text of a panic that stopped the re-check of this package:
+	// the package is unbuildable and its functions are limited as analysis
+	// failed.
+	fault string
 	// unbuildable means no usable types: every function is limited.
 	unbuildable bool
 	why         string
@@ -64,6 +68,18 @@ type rechecker struct {
 	empties map[stubKey]*types.Package
 	stubbed map[*types.Package]bool
 	notes   []string
+	// stubFaults holds the panic text of a stub that failed to build.
+	stubFaults map[stubKey]string
+	h          hooks
+}
+
+// fail marks u as stopped by a panic. Only this package is affected.
+func (r *rechecker) fail(u *unit, msg string) {
+	u.rechecked = true
+	u.fault, u.unbuildable, u.why = msg, true, ""
+	u.types, u.info, u.files = nil, nil, nil
+	u.pruned = map[string]bool{}
+	u.initCut, u.fieldCut = 0, 0
 }
 
 // recheck type-checks again every ill-typed plain module package, and every
@@ -71,13 +87,17 @@ type rechecker struct {
 // check uses, in order: a re-checked module package; a loaded package that
 // has source (its own types, error-free or not: a real package always
 // wins); a bundled stub; an empty package.
-func recheck(p *load.Program) *rechecker {
+func recheck(p *load.Program) *rechecker { return recheckWith(p, hooks{}) }
+
+func recheckWith(p *load.Program, h hooks) *rechecker {
 	r := &rechecker{
-		p:       p,
-		units:   map[*packages.Package]*unit{},
-		stubs:   map[stubKey]*stubEntry{},
-		empties: map[stubKey]*types.Package{},
-		stubbed: map[*types.Package]bool{},
+		p:          p,
+		units:      map[*packages.Package]*unit{},
+		stubs:      map[stubKey]*stubEntry{},
+		empties:    map[stubKey]*types.Package{},
+		stubbed:    map[*types.Package]bool{},
+		stubFaults: map[stubKey]string{},
+		h:          h,
 	}
 	for _, pkg := range p.Plain {
 		u := &unit{pkg: pkg, types: pkg.Types, files: pkg.Syntax, info: pkg.TypesInfo, pruned: map[string]bool{}}
@@ -85,6 +105,22 @@ func recheck(p *load.Program) *rechecker {
 		r.order = append(r.order, u)
 	}
 	need := map[*packages.Package]bool{}
+	needDone := false
+	// A panic that belongs to no one package limits every package of the
+	// re-checked set (all of them while that set is not known yet).
+	if msg, bad := try(func() { r.recheckAll(need, &needDone) }); bad {
+		for _, pkg := range p.Plain {
+			if !needDone || need[pkg] {
+				r.fail(r.units[pkg], msg)
+			}
+		}
+	}
+	sort.Strings(r.notes)
+	return r
+}
+
+func (r *rechecker) recheckAll(need map[*packages.Package]bool, needDone *bool) {
+	p := r.p
 	visiting := map[*packages.Package]bool{}
 	var mark func(pkg *packages.Package) bool
 	mark = func(pkg *packages.Package) bool {
@@ -103,6 +139,10 @@ func recheck(p *load.Program) *rechecker {
 	}
 	for _, pkg := range p.Plain {
 		mark(pkg)
+	}
+	*needDone = true
+	if r.h.recheckAll != nil {
+		r.h.recheckAll()
 	}
 	// Dependency order: a package is checked after the module packages it
 	// imports.
@@ -124,18 +164,22 @@ func recheck(p *load.Program) *rechecker {
 			}
 		}
 		if need[pkg] {
-			r.recheckUnit(r.units[pkg])
+			u := r.units[pkg]
+			if msg, bad := try(func() { r.recheckUnit(u) }); bad {
+				r.fail(u, msg)
+			}
 		}
 	}
 	for _, pkg := range p.Plain {
 		visit(pkg)
 	}
-	sort.Strings(r.notes)
-	return r
 }
 
 func (r *rechecker) recheckUnit(u *unit) {
 	u.rechecked = true
+	if r.h.recheckUnit != nil {
+		r.h.recheckUnit(u.pkg.PkgPath)
+	}
 	pkg := u.pkg
 	u.types, u.info = nil, nil
 	for _, e := range pkg.Errors {
@@ -151,11 +195,15 @@ func (r *rechecker) recheckUnit(u *unit) {
 	files := pkg.Syntax
 	for round := 0; ; round++ {
 		tpkg, info, errs := r.check(u, files)
+		if u.fault != "" { // a bundled stub this package needs failed
+			r.fail(u, u.fault)
+			return
+		}
 		if len(errs) == 0 {
 			u.types, u.info, u.files = tpkg, info, files
 			return
 		}
-		pl := r.makePlan(files, info, tpkg, errs)
+		pl := r.makePlan(u, files, info, tpkg, errs)
 		if pl.empty() || round == maxPruneRounds-1 {
 			u.unbuildable, u.why = true, errs[0].Error()
 			u.pruned = map[string]bool{}
@@ -246,7 +294,11 @@ func (m *moduleImporter) Import(path string) (*types.Package, error) {
 	} else if d := uni.Package(path); d != nil && hasSource(d) && d.Types != nil {
 		return d.Types, nil
 	}
-	if sp := m.r.stub(uni, path); sp != nil {
+	sp := m.r.stub(uni, path)
+	if msg := m.r.stubFaults[stubKey{uni, path}]; msg != "" {
+		m.u.fault = fmt.Sprintf("bundled stub %s failed: %s", path, msg)
+	}
+	if sp != nil {
 		m.r.stubbed[sp] = true
 		return sp, nil
 	}
@@ -294,9 +346,23 @@ func (r *rechecker) stub(uni *load.Universe, path string) *types.Package {
 	}
 	e := &stubEntry{}
 	r.stubs[k] = e // also stops a stub import cycle
+	var res *types.Package
+	if msg, bad := try(func() { res = r.stubInner(uni, path, e) }); bad {
+		e.pkg = nil
+		r.stubFaults[k] = msg
+		r.notes = append(r.notes, fmt.Sprintf("ssa: stub %s failed: %s", path, msg))
+		return nil
+	}
+	return res
+}
+
+func (r *rechecker) stubInner(uni *load.Universe, path string, e *stubEntry) *types.Package {
 	files, ok := stubs.Lookup(path)
 	if !ok {
 		return nil
+	}
+	if r.h.stub != nil {
+		r.h.stub(path)
 	}
 	names := make([]string, 0, len(files))
 	for n := range files {
@@ -345,7 +411,11 @@ func (s stubImporter) Import(path string) (*types.Package, error) {
 	if d := s.uni.Package(path); d != nil && hasSource(d) && d.Types != nil {
 		return d.Types, nil
 	}
-	if sp := s.r.stub(s.uni, path); sp != nil {
+	sp := s.r.stub(s.uni, path)
+	if msg := s.r.stubFaults[stubKey{s.uni, path}]; msg != "" {
+		panic(fmt.Sprintf("stub import %s failed: %s", path, msg)) // caught by the stub that needs it
+	}
+	if sp != nil {
 		s.r.stubbed[sp] = true
 		return sp, nil
 	}
@@ -462,7 +532,10 @@ func (s *typeScan) mentions1(t types.Type) bool {
 	return false
 }
 
-func (r *rechecker) makePlan(files []*ast.File, info *types.Info, tpkg *types.Package, errs []types.Error) *plan {
+func (r *rechecker) makePlan(u *unit, files []*ast.File, info *types.Info, tpkg *types.Package, errs []types.Error) *plan {
+	if r.h.makePlan != nil {
+		r.h.makePlan(u.pkg.PkgPath)
+	}
 	pl := &plan{
 		dropDecl: map[*ast.FuncDecl]bool{}, dropBody: map[*ast.FuncDecl]bool{},
 		dropSpec: map[ast.Spec]bool{}, clearVals: map[*ast.ValueSpec]bool{},
@@ -603,6 +676,9 @@ func (r *rechecker) planGen(pl *plan, d *ast.GenDecl, info *types.Info, sc *type
 // apply returns a copy of files with the plan's cuts made. The input is not
 // touched. Cut functions are recorded in u.pruned.
 func (r *rechecker) apply(u *unit, files []*ast.File, pl *plan) []*ast.File {
+	if r.h.apply != nil {
+		r.h.apply(u.pkg.PkgPath)
+	}
 	for fd := range pl.dropDecl {
 		u.pruned[r.p.DeclID(u.pkg.PkgPath, fd)] = true
 	}
