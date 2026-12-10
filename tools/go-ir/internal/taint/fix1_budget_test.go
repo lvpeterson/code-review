@@ -103,8 +103,79 @@ func TestFix1ForcedCallersAreLimited(t *testing.T) {
 		t.Fatalf("limited by the build: %v %v", l.r.Limited, l.prog.Diagnostics)
 	}
 	p := "example.test/fix1/cases/i8limit."
-	want := []string{p + "caller", p + "s5", p + "top"}
+	// C-1: s6 reads g5, which the forced s5 writes, so it is limited too.
+	want := []string{p + "caller", p + "s5", p + "s6", p + "top"}
 	if got := idsOf(l.res); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("limited = %v, want %v", got, want)
+	}
+}
+
+const i8bSrc = `package i8reader
+
+import (
+	"database/sql"
+	"net/http"
+)
+
+var db *sql.DB
+
+var g1, g2, g3, g4, g5 string
+
+func s6() { db.Query(g5) } // @sink
+
+func up1() { s6() }
+
+func up2() { up1() }
+
+func s5() { g5 = g4 }
+
+func s4() { g4 = g3 }
+
+func s3() { g3 = g2 }
+
+func s2() { g2 = g1 }
+
+func s1(r *http.Request) { g1 = r.FormValue("q") } // @src
+
+func caller() { s5() }
+
+func top() { caller() }
+`
+
+// C-1: after the pass limit, a function that reads a cell written by a forced function is not final either,
+// and neither is any function that calls it. Each is listed as limited unless its flow was found.
+func TestFix2ReadersOfForcedWritersAreLimited(t *testing.T) {
+	l := buildModule(t, "i8b", map[string]string{"go.mod": fix1GoMod, "cases/i8reader/x.go": i8bSrc}, Budget{})
+	if len(l.r.Limited) != 0 {
+		t.Fatalf("limited by the build: %v %v", l.r.Limited, l.prog.Diagnostics)
+	}
+	p := "example.test/fix1/cases/i8reader."
+	found := len(gotKeys(l.res, "cases/i8reader/")) > 0
+	if found {
+		return
+	}
+	listed := map[string]bool{}
+	for _, id := range idsOf(l.res) {
+		listed[id] = true
+	}
+	for _, fn := range []string{"s5", "caller", "top", "s6", "up1", "up2"} {
+		if !listed[p+fn] {
+			t.Errorf("%s is neither a flow nor listed as limited: %v", fn, idsOf(l.res))
+		}
+	}
+}
+
+// The chain of i8Src: s6 reads the cell written by the forced s5.
+func TestFix2ChainReaderIsLimitedOrFound(t *testing.T) {
+	l := buildModule(t, "i8c", map[string]string{"go.mod": fix1GoMod, "cases/i8limit/x.go": i8Src}, Budget{})
+	if len(gotKeys(l.res, "cases/i8limit/")) > 0 {
+		return
+	}
+	listed := false
+	for _, id := range idsOf(l.res) {
+		listed = listed || id == "example.test/fix1/cases/i8limit.s6"
+	}
+	if !listed {
+		t.Errorf("s6 is neither a flow nor listed as limited: %v", idsOf(l.res))
 	}
 }

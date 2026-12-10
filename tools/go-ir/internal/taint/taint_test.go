@@ -439,7 +439,8 @@ func TestGlobalCellsStopAtFourPasses(t *testing.T) {
 		}
 		ids = append(ids, lf.Function)
 	}
-	want := []string{"example.test/flows/cases/passcap.s5"}
+	// C-1: s6 reads the cell the forced s5 writes, so it is limited too.
+	want := []string{"example.test/flows/cases/passcap.s6", "example.test/flows/cases/passcap.s5"}
 	if strings.Join(ids, ",") != strings.Join(want, ",") {
 		t.Errorf("limited = %v, want %v", ids, want)
 	}

@@ -215,8 +215,9 @@ func (w *world) solve() {
 	}
 }
 
-// forceCallers marks every function that calls a forced function, however far up: its summary depends on
-// the unfinished one.
+// forceCallers closes the forced set to a fixpoint over both dependencies: a function that calls a forced
+// function depends on its summary, and a function that reads a package-level cell written by a forced function
+// depends on a cell that is not final. Repeated until nothing new is added.
 func (w *world) forceCallers() {
 	rev := make([][]int, len(w.nodes))
 	for i, outs := range w.edges {
@@ -224,20 +225,80 @@ func (w *world) forceCallers() {
 			rev[j] = append(rev[j], i)
 		}
 	}
-	var work []int
+	var work []*ssa.Function
 	for fn := range w.forced {
-		if i, ok := w.nodeIdx[fn]; ok && i >= 0 {
-			work = append(work, i)
+		work = append(work, fn)
+	}
+	add := func(fn *ssa.Function) {
+		if !w.forced[fn] {
+			w.forced[fn] = true
+			work = append(work, fn)
 		}
 	}
 	for len(work) > 0 {
-		j := work[len(work)-1]
+		fn := work[len(work)-1]
 		work = work[:len(work)-1]
-		for _, i := range rev[j] {
-			if fn := w.nodes[i]; !w.forced[fn] {
-				w.forced[fn] = true
-				work = append(work, i)
+		if i, ok := w.nodeIdx[fn]; ok && i >= 0 {
+			for _, c := range rev[i] {
+				add(w.nodes[c])
 			}
+		}
+		for _, g := range w.writtenGlobals(fn) {
+			for rd := range w.greaders[g] {
+				add(rd)
+			}
+		}
+	}
+}
+
+// writtenGlobals lists the package-level variables fn may write: those its summary already carries, and every
+// one it touches other than by a plain load (a store through it or a field or element of it, a call argument).
+// A cell nothing has been stored into yet is not in the summary, but a reader of it still depends on fn.
+func (w *world) writtenGlobals(fn *ssa.Function) []*ssa.Global {
+	set := map[*ssa.Global]bool{}
+	if s := w.sums[fn]; s != nil {
+		for _, g := range s.sortedGlobals() {
+			set[g] = true
+		}
+	}
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			var ops []*ssa.Value
+			ops = in.Operands(ops)
+			for _, op := range ops {
+				if op == nil || *op == nil {
+					continue
+				}
+				if g := globalRoot(*op); g != nil {
+					if u, ok := in.(*ssa.UnOp); ok && u.Op == token.MUL && u.X == ssa.Value(g) {
+						continue
+					}
+					set[g] = true
+				}
+			}
+		}
+	}
+	return sortedGlobalKeys(set)
+}
+
+// globalRoot returns the package-level variable v is, or is a field or element of.
+func globalRoot(v ssa.Value) *ssa.Global {
+	for {
+		switch x := v.(type) {
+		case *ssa.Global:
+			return x
+		case *ssa.FieldAddr:
+			v = x.X
+		case *ssa.IndexAddr:
+			v = x.X
+		case *ssa.ChangeType:
+			v = x.X
+		case *ssa.Convert:
+			v = x.X
+		case *ssa.Slice:
+			v = x.X
+		default:
+			return nil
 		}
 	}
 }
