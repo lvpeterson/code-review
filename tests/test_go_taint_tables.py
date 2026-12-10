@@ -851,10 +851,19 @@ def test_every_fiber_sink_row_has_a_fixture_entry_with_exact_positions():
     assert not unpinned, "fiber sink rows without a fixture entry that pins positions:\n" + "\n".join(map(str, unpinned))
 
 
-def test_every_third_party_sink_listed_by_name_with_several_positions_is_pinned():
-    """Rows with -1 or several positions whose API api-signatures.md lists by name (it lists no jinzhu gorm, logrus,
-    zap, mgo or pgx v3 API, so those are not here)."""
+def _outside_the_standard_library(pkg):
+    """The one rule in both languages: the first path element of a standard library package has no dot."""
+    return "." in pkg.split("/")[0]
+
+
+def test_every_third_party_sink_with_several_positions_has_a_fixture_entry_with_exact_positions():
+    """Every sink row outside the standard library whose args hold -1 or more than one position is reached by a fixture
+    entry that pins its exact positions (matched by API, class, when and version range through the lookup). No list of
+    APIs or libraries, no allow-list; the fixture entries of unlisted APIs are labelled unverified."""
     pinned = _pinned_rows()
-    listed = {("github.com/Masterminds/squirrel", None, "Case")}
-    got = {(r["pkg"], r["recv"], r["name"]) for r in rows("sinks") if id(r) in pinned}
-    assert listed <= got, listed - got
+    unpinned = [(r["pkg"], r.get("min_major"), r.get("max_major"), r["recv"], r["name"], r["class"], r["when"], r["args"])
+                for r in rows("sinks")
+                if _outside_the_standard_library(r["pkg"]) and (-1 in r["args"] or len(r["args"]) > 1)
+                and id(r) not in pinned]
+    assert not unpinned, "%d third-party sink rows with several positions and no fixture entry that pins them:\n%s" % (
+        len(unpinned), "\n".join(map(str, unpinned)))

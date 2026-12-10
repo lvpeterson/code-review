@@ -387,23 +387,32 @@ func TestTaintEveryFiberSinkRowHasAFixtureEntryWithExactPositions(t *testing.T) 
 	}
 }
 
-// T3-s: so does every third-party sink row with -1 or several positions whose API api-signatures.md lists by name
-// (it lists no jinzhu gorm, logrus, zap, mgo or pgx v3 API).
-func TestTaintEveryListedThirdPartySinkWithSeveralPositionsIsPinned(t *testing.T) {
+// outsideStdlib is the one rule in both languages: the first path element of a standard library package has no dot.
+func outsideStdlib(pkg string) bool {
+	first, _, _ := strings.Cut(pkg, "/")
+	return strings.Contains(first, ".")
+}
+
+// T3-s: so does every sink row outside the standard library whose args hold -1 or several positions (matched by API,
+// class, when and version range through the lookup). No list of APIs or libraries, no allow-list.
+func TestTaintEveryThirdPartySinkWithSeveralPositionsHasAFixtureEntryWithExactPositions(t *testing.T) {
 	tb := readTaint(t)
 	pinned := pinnedRows(t, tb)
-	for _, want := range []string{"github.com/Masterminds/squirrel||Case"} {
-		found := false
-		for i, r := range tb.Taint.Sinks {
-			if r.Pkg+"|"+str(r.Recv)+"|"+r.Name == want {
-				found = true
-				if !pinned[i] {
-					t.Errorf("%s is not pinned", want)
-				}
+	missing := 0
+	for i, r := range tb.Taint.Sinks {
+		several := len(r.Args) > 1
+		for _, a := range r.Args {
+			if a == -1 {
+				several = true
 			}
 		}
-		if !found {
-			t.Errorf("%s has no row", want)
+		if outsideStdlib(r.Pkg) && several && !pinned[i] {
+			missing++
+			t.Errorf("sink row with several positions and no fixture entry that pins them: %s min=%v max=%v %s.%s %s/%s %v",
+				r.Pkg, r.MinMajor, r.MaxMajor, str(r.Recv), r.Name, r.Class, r.When, r.Args)
 		}
+	}
+	if missing > 0 {
+		t.Errorf("%d rows are not pinned", missing)
 	}
 }
