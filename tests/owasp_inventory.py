@@ -21,6 +21,11 @@ crypto, plus "sca" for the --sca osv-scanner path in main.py):
      transitively (checks/secrets.py -> shell/terraform/... -> infra).
   4. main.py is the "sca" family. EXCLUDED_EDGES lists imports that exist
      only to correlate data, not to emit the importee's rules.
+  5. DNL- ids are not in the scan above (dotnet_legacy owns them), except
+     those in checks/dnl modules reachable by imports, transitively within
+     checks/dnl, from languages/dotnet/*.py: they count for dotnet
+     (dnl_ids_for_dotnet). Modules reached only from languages/dotnet_legacy
+     do not count.
 """
 from __future__ import annotations
 
@@ -43,13 +48,22 @@ NOT_RULE_IDS: frozenset[str] = frozenset()
 
 # Imports that correlate data rather than emit the importee's rules: the
 # Lambda scanner asks tf_graph which role a handler runs as (LMB-019) but
-# never emits POL-* itself.
-EXCLUDED_EDGES = {("aws_lambda", "tf_graph")}
+# never emits POL-* itself. rules_crypto borrows rules_config's regexes for
+# hardcoded credentials but never emits the Web.config rules (DNL-CFG-*);
+# rules_logging borrows its package / config-file regexes the same way.
+# rules_deser_xml imports rules_taint lazily and rules_resources imports rules_object; Core runs both
+# (taint and object rules are wired into languages/dotnet/analyzers.py), so those edges are NOT excluded.
+EXCLUDED_EDGES = {("aws_lambda", "tf_graph"), ("rules_crypto", "rules_config"), ("rules_logging", "rules_config")}
+
+# Ids inside modules Core does run that do not fire on conventional SDK projects (see
+# languages/dotnet/CARRIED_RULES.md for the edge layouts, e.g. a stray .aspx inside an SDK project
+# directory, or a user type named like OWIN's AuthenticationManager): they do not count towards the dotnet row.
+CORE_NEVER_EMITTED = {"DNL-INT-004", "DNL-XXE-002", "DNL-SESS-006", "DNL-SESS-007", "DNL-LOG-002"}
 
 # Families whose analyzers can mark a finding as sitting on an API surface
 # (see core.owasp_web.api_surface_for); the rest only get API tags from
 # "always" rules.
-API_CAPABLE = {"python", "java", "javascript", "go", "dotnet"}
+API_CAPABLE = {"python", "java", "javascript", "go", "dotnet", "sql"}
 
 FAMILIES = ["python", "java", "javascript", "go", "ruby", "dotnet", "sql", "infra", "crypto", "sca"]
 
@@ -122,9 +136,61 @@ def rule_ids() -> set[str]:
     return {i for i in _scan()[0] if not i.startswith("DNL-")}
 
 
+def _dnl_imports(path: Path) -> set[str]:
+    """Module stems of checks/dnl that `path` imports (absolute or relative)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    in_dnl = "dnl" in path.relative_to(ROOT).parts
+    out: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.level and in_dnl:
+                if node.module:
+                    out.add(node.module.split(".")[0])
+                else:
+                    out.update(a.name for a in node.names)
+            elif node.module == "checks.dnl":
+                out.update(a.name for a in node.names)
+            elif node.module and node.module.startswith("checks.dnl."):
+                out.add(node.module.split(".")[2])
+        elif isinstance(node, ast.Import):
+            out.update(a.name.split(".")[2] for a in node.names
+                       if a.name.startswith("checks.dnl.") and a.name.count(".") >= 2)
+    return out
+
+
+def dnl_ids_for_dotnet() -> set[str]:
+    """DNL- id literals in checks/dnl modules reachable by imports from
+    languages/dotnet/*.py (the dotnet package; dotnet_legacy is not a root)."""
+    dnl_dir = ROOT / "checks" / "dnl"
+    available = {p.stem: p for p in dnl_dir.glob("*.py")}
+    todo: list[str] = []
+    for src in (ROOT / "languages" / "dotnet").glob("*.py"):
+        todo.extend(m for m in _dnl_imports(src) if m in available)
+    seen: set[str] = set()
+    ids: set[str] = set()
+    while todo:
+        mod = todo.pop()
+        if mod in seen:
+            continue
+        seen.add(mod)
+        text = available[mod].read_text(encoding="utf-8")
+        ids.update(m.group(1) for m in _LITERAL.finditer(text)
+                   if m.group(1).startswith("DNL-") and ID_SHAPE.match(m.group(1)))
+        todo.extend(m for m in _dnl_imports(available[mod])
+                    if m in available and m != mod and (mod, m) not in EXCLUDED_EDGES)
+    return ids - CORE_NEVER_EMITTED
+
+
 def _lang_of(rel: str) -> str | None:
     parts = rel.split("/")
     return parts[1] if parts[0] == "languages" and len(parts) > 2 else None
+
+
+def _module_of(rel: str) -> str:
+    """checks/foo.py -> "foo"; checks/<pkg>/bar.py -> "<pkg>" (the name the
+    import parser already records for `from checks.<pkg>...` imports)."""
+    parts = rel.split("/")
+    return parts[1] if len(parts) > 2 else Path(rel).stem
 
 
 def _module_families(module: str, seen: frozenset[str] = frozenset()) -> set[str]:
@@ -138,7 +204,7 @@ def _module_families(module: str, seen: frozenset[str] = frozenset()) -> set[str
         elif rel == "main.py":
             fams.add("sca")
         elif rel.startswith("checks/"):
-            stem = Path(rel).stem
+            stem = _module_of(rel)
             if stem != module and stem not in seen:
                 fams |= _module_families(stem, seen | {module})
     return fams
@@ -146,6 +212,8 @@ def _module_families(module: str, seen: frozenset[str] = frozenset()) -> set[str
 
 def families_of(rid: str) -> set[str]:
     """Language families that can emit `rid`."""
+    if rid.startswith("DNL-"):
+        return {"dotnet"} if rid in dnl_ids_for_dotnet() else set()
     _, imports, names = _scan()
     fams: set[str] = set()
     for rel, func in _scan()[0][rid]:
@@ -155,7 +223,7 @@ def families_of(rid: str) -> set[str]:
         elif rel == "main.py":
             fams.add("sca")
         elif rel.startswith("checks/"):
-            module = Path(rel).stem
+            module = _module_of(rel)
             by_func = set()
             if func and not func.startswith("_"):
                 by_func = {_lang_of(r) for r, n in names.items()
@@ -176,26 +244,73 @@ def _codes(codes) -> str:
     return " ".join(sorted(codes, key=lambda c: int("".join(ch for ch in c if ch.isdigit())))) or "none"
 
 
-def coverage_rows(rules: dict) -> list[str]:
-    """One markdown row per language family: how many rules it can emit and
-    which Web 2025 / API 2023 categories at least one of them maps to.
+# Families that must cover every Web 2025 and API 2023 category, except those
+# listed for them in core.owasp_web.NOT_APPLICABLE
+# (tests/test_owasp_family_coverage.py).
+FULL_COVERAGE_FAMILIES: set[str] = {"sql"}
+
+NA_TABLE_HEADER = (
+    "| Family | List | Category | Why not applicable |\n"
+    "|---|---|---|---|"
+)
+
+
+@lru_cache(maxsize=1)
+def _family_map() -> dict[str, frozenset[str]]:
+    """Families of every id the coverage table counts (the scanned ids plus the DNL- ids
+    dotnet runs), worked out once: the table asks for each family in turn."""
+    dnl = dnl_ids_for_dotnet()
+    out = {rid: frozenset(families_of(rid)) for rid in rule_ids()}
+    out.update({rid: frozenset({"dotnet"}) for rid in dnl})
+    return out
+
+
+def covered_codes(rules: dict, family: str) -> tuple[set[str], set[str]]:
+    """(Web 2025 codes, API 2023 codes) the family can emit.
 
     An API 2023 tag only reaches a finding when the rule is "always" or the
     family can mark an API surface (API_CAPABLE), so a rule that is
-    "api_surface" only counts for those families.
+    "api_surface" only counts for those families. Coverage-only ids
+    (containing -COV-) are not counted.
     """
+    ids = [r for r, fams in _family_map().items() if family in fams and r in rules and "-COV-" not in r]
+    web = {rules[i][0] for i in ids}
+    api = {rules[i][2] for i in ids if rules[i][2] and (rules[i][3] == "always" or family in API_CAPABLE)}
+    return web, api
+
+
+def na_rows(na: dict) -> list[str]:
+    """One markdown row per (family, code) in `na`, families in FAMILIES order."""
     from core.owasp_web import TITLES
 
-    by_family: dict[str, list[str]] = {f: [] for f in FAMILIES}
-    for rid in sorted(rule_ids()):
-        for fam in families_of(rid):
-            by_family[fam].append(rid)
     rows = []
     for fam in FAMILIES:
-        ids = [i for i in by_family[fam] if i in rules]
-        web = {rules[i][0] for i in ids}
-        api = {rules[i][2] for i in ids if rules[i][2] and (rules[i][3] == "always" or fam in API_CAPABLE)}
-        web_gaps = set(TITLES["2025"]) - web
-        api_gaps = set(TITLES["api2023"]) - api
-        rows.append(f"| {fam} | {len(ids)} | {_codes(web)} | {_codes(web_gaps)} | {_codes(api)} | {_codes(api_gaps)} |")
+        for code, why in na.get(fam, {}).items():
+            lst, key = ("Web 2025", "2025") if code in TITLES["2025"] else ("API 2023", "api2023")
+            rows.append(f"| {fam} | {lst} | {code} {TITLES[key][code]} | {why} |")
+    return rows
+
+
+def coverage_rows(rules: dict, na: dict | None = None) -> list[str]:
+    """One markdown row per language family: how many rules it can emit and
+    which Web 2025 / API 2023 categories at least one of them maps to.
+    Codes marked not applicable for the family (`na`, default
+    core.owasp_web.NOT_APPLICABLE) do not count as gaps.
+    """
+    from core.owasp_web import NOT_APPLICABLE, TITLES
+
+    if na is None:
+        na = NOT_APPLICABLE
+    counts: dict[str, int] = {f: 0 for f in FAMILIES}
+    for rid, fams in _family_map().items():
+        if rid in rules:
+            for fam in fams:
+                counts[fam] += 1
+    rows = []
+    for fam in FAMILIES:
+        web, api = covered_codes(rules, fam)
+        skip = set(na.get(fam, {}))
+        web_gaps = set(TITLES["2025"]) - web - skip
+        api_gaps = set(TITLES["api2023"]) - api - skip
+        rows.append(f"| {fam} | {counts[fam]} | {_codes(web)} | {_codes(web_gaps)} | {_codes(api)} | {_codes(api_gaps)} |")
     return rows

@@ -56,3 +56,14 @@ def go_helper() -> str:
 def apps() -> Path:
     """Synthetic Go apps (stub vendor trees) used by the go-ir helper tests."""
     return REPO_ROOT / "tests" / "fixtures" / "go" / "apps"
+
+
+@pytest.fixture
+def pinned_today(monkeypatch):
+    """Pin the run date of the ASP.NET Core SCA (end-of-support comparison) so the tests that depend on
+    which target frameworks are past end of support do not shift as the calendar moves."""
+    import datetime
+    from checks.dnl import rules_sca_core
+    day = datetime.date(2026, 11, 16)
+    monkeypatch.setattr(rules_sca_core, "_today", lambda: day)
+    return day

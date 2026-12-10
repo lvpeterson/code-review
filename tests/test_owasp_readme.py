@@ -37,3 +37,10 @@ def test_every_family_has_rules():
     rows = inv.coverage_rows(RULES)
     assert [r.split("|")[1].strip() for r in rows] == inv.FAMILIES
     assert all(int(r.split("|")[2]) > 0 for r in rows)
+
+
+def test_readme_not_applicable_table_matches():
+    text = README.read_text(encoding="utf-8")
+    start, end = text.index("<!-- owasp-na:start -->"), text.index("<!-- owasp-na:end -->")
+    rows = [ln for ln in text[start:end].splitlines() if ln.startswith("|")]
+    assert rows == inv.NA_TABLE_HEADER.splitlines() + inv.na_rows(owasp_web.NOT_APPLICABLE)

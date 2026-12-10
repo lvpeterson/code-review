@@ -56,6 +56,21 @@ TITLES: dict[str, dict[str, str]] = {
 
 _YEARS = {"2025": "2025", "2021": "2021", "api2023": "2023"}
 
+# family -> {category code (Web 2025 "A05" or API 2023 "API6"): why a static
+# rule cannot reach it}. Listed codes drop out of that family's coverage gaps;
+# families in tests/owasp_inventory.FULL_COVERAGE_FAMILIES must cover every
+# other category.
+NOT_APPLICABLE: dict[str, dict[str, str]] = {
+    "sql": {
+        "API6": (
+            "Abuse of a business flow (scripted purchasing, booking, sign-up) is "
+            "controlled at the application or edge; neither stored code nor an "
+            "ORDS handler definition carries a signal a static rule could use "
+            "without guessing which procedures are sensitive flows."
+        ),
+    },
+}
+
 # id -> (code2025, code2021, api code or None, api_mode)
 RULES: dict[str, tuple[str, str, Optional[str], str]] = {}
 
@@ -66,15 +81,27 @@ def _add(ids, c25, c21, api, mode="api_surface"):
 
 
 _add([f"DNL-CFG-00{n}" for n in range(1, 8)], "A02", "A05", "API8")
+_add(["DNL-CFG-008", "DNL-CFG-009"], "A02", "A05", "API8")
+_add(["DNL-CFG-010", "DNL-CFG-011", "DNL-CFG-013", "DNL-CFG-014", "DNL-CFG-015"], "A02", "A05", "API8")
+_add(["DNL-CFG-012"], "A02", "A05", "API8")
 _add(["DNL-XSS-002"], "A05", "A03", None)
 _add([f"DNL-SESS-00{n}" for n in range(1, 5)], "A07", "A07", "API2")
 _add(["DNL-SESS-005"], "A04", "A02", "API2")
+_add(["DNL-SESS-009"], "A07", "A07", "API2")
+_add(["DNL-SESS-010", "DNL-SESS-011"], "A07", "A07", "API2")
 _add(["DNL-INT-001", "DNL-INT-002"], "A08", "A08", None)
 _add(["DNL-SEC-001", "DNL-SEC-002"], "A07", "A07", "API2")
+_add(["DNL-SEC-004"], "A07", "A07", "API2")
+_add(["DNL-SEC-005", "DNL-SEC-006", "DNL-SEC-007"], "A07", "A07", "API2")
 _add(["DNL-INV-001"], "A02", "A05", "API9", "always")
+_add(["DNL-INV-003", "DNL-INV-004"], "A02", "A05", "API9", "always")
+_add(["DNL-CRY-009"], "A04", "A02", None)
 _add(["DNL-RES-001"], "A06", "A04", "API4")
+_add(["DNL-RES-004", "DNL-RES-005"], "A06", "A04", "API4")
 _add([f"DNL-AUTHZ-00{n}" for n in range(1, 5)], "A01", "A01", "API5")
+_add(["DNL-AUTHZ-008"], "A01", "A01", "API5")
 _add(["DNL-CSRF-001"], "A01", "A01", None)
+_add(["DNL-CSRF-002"], "A01", "A01", None)
 # Taint-analysis rules (Plan 2).
 _add([f"DNL-INJ-00{n}" for n in range(1, 7)], "A05", "A03", "API8")
 _add(["DNL-XSS-001", "DNL-XSS-003", "DNL-XSS-004"], "A05", "A03", None)
@@ -108,7 +135,7 @@ _add(["DNL-RES-002", "DNL-RES-003"], "A06", "A04", "API4")
 _add(["DNL-INV-002"], "A02", "A05", "API9", "always")
 _add(["DNL-CONSUME-001", "DNL-CONSUME-002"], "A08", "A08", "API10", "always")
 # Offline SCA rules (Plan 4).
-_add(["DNL-SCA-001", "DNL-SCA-002", "DNL-SCA-004"], "A03", "A06", None)
+_add(["DNL-SCA-001", "DNL-SCA-002", "DNL-SCA-004", "DNL-SCA-006"], "A03", "A06", None)
 _add(["DNL-SCA-003"], "A03", "A06", "API9", "always")
 _add(["DNL-SCA-005"], "A03", "A08", None)
 
@@ -157,18 +184,59 @@ _add(["LMB-011"], "A07", "A07", None)                        # secret in config,
 _add(["LMB-012"], "A10", "A05", "API8")                      # as DNL-ERR-002
 _add(["LMB-014"], "A07", "A07", "API2")
 _add(["LMB-015"], "A02", "A05", "API8")                      # as DNL-CFG-007
-# Oracle PL/SQL (checks/plsql.py). Stored code has no HTTP surface, so no
-# API tag is mapped.
-_add([f"INJ-{n}" for n in range(1, 7)], "A05", "A03", None)
-_add(["EXC-1", "EXC-2", "EXC-3"], "A10", "A04", None)        # as DNL-ERR-003
-_add([f"AUTHZ-{n}" for n in range(1, 6)], "A01", "A01", None)
-_add(["CRED-1", "CRED-2", "CRED-3"], "A07", "A07", None)
-_add(["NET-1"], "A01", "A10", None)                          # outbound UTL_HTTP: SSRF-shaped
-_add(["NET-2", "PRIV-3", "SYN-1"], "A01", "A01", None)
-_add(["NET-3", "PRIV-1", "PRIV-2", "XSS-1", "XSS-2"], "A05", "A03", None)
-_add(["NET-4", "DATA-2"], "A04", "A02", None)
-_add([f"CRYPTO-{n}" for n in range(1, 5)], "A04", "A02", None)
-_add(["PRAGMA-1", "DATA-1"], "A06", "A04", None)
+# Oracle PL/SQL (checks/sqlcode/plsql_rules.py). API tags only reach findings on an API
+# surface (ORDS, Plan 4) unless marked always.
+_add([f"PLSQL-INJ-00{n}" for n in range(1, 7)], "A05", "A03", "API8")
+_add(["PLSQL-EXC-001", "PLSQL-EXC-002", "PLSQL-EXC-003"], "A10", "A04", None)        # as DNL-ERR-003
+_add([f"PLSQL-AUTHZ-00{n}" for n in range(1, 6)], "A01", "A01", "API5")
+_add(["PLSQL-CRED-001", "PLSQL-CRED-002", "PLSQL-CRED-003"], "A07", "A07", "API2")
+_add(["PLSQL-NET-001"], "A01", "A10", "API7", "always")                          # outbound UTL_HTTP: SSRF-shaped
+_add(["PLSQL-NET-002", "PLSQL-PRIV-003", "PLSQL-SYN-001"], "A01", "A01", None)
+_add(["PLSQL-NET-003", "PLSQL-PRIV-001", "PLSQL-PRIV-002", "PLSQL-XSS-001", "PLSQL-XSS-002"], "A05", "A03", None)
+_add(["PLSQL-NET-004", "PLSQL-DATA-002"], "A04", "A02", None)
+_add([f"PLSQL-CRYPTO-00{n}" for n in range(1, 5)], "A04", "A02", None)
+_add(["PLSQL-TXN-001"], "A06", "A04", None)
+_add(["PLSQL-DATA-001"], "A06", "A04", "API3")
+_add(["PLSQL-EXC-004"], "A10", "A05", "API8")
+_add(["PLSQL-AUTHZ-006"], "A01", "A01", "API1")
+_add(["PLSQL-CRED-004"], "A07", "A07", "API2")
+_add([f"PLSQL-CFG-00{n}" for n in range(1, 4)], "A02", "A05", "API8")
+_add(["PLSQL-SC-001", "PLSQL-SC-002"], "A03", "A08", None)
+_add(["PLSQL-SC-003"], "A03", "A06", "API9", "always")
+_add([f"PLSQL-INT-00{n}" for n in range(1, 5)], "A08", "A08", None)
+_add([f"PLSQL-LOG-00{n}" for n in range(1, 6)], "A09", "A09", None)
+_add(["PLSQL-CONSUME-001"], "A08", "A08", "API10", "always")
+# T-SQL (checks/sqlcode/tsql_rules.py).
+_add(["TSQL-INJ-001", "TSQL-INJ-002", "TSQL-INJ-003", "TSQL-INJ-004", "TSQL-INJ-005"], "A05", "A03", "API8")
+_add(["TSQL-CMD-001"], "A05", "A03", "API8")
+_add(["TSQL-CMD-002", "TSQL-PRIV-001", "TSQL-PRIV-002"], "A05", "A03", None)
+_add(["TSQL-INT-004"], "A08", "A08", None)
+_add(["TSQL-EXC-001", "TSQL-EXC-002", "TSQL-EXC-004"], "A10", "A04", None)
+_add(["TSQL-EXC-003"], "A10", "A05", "API8")
+_add(["TSQL-LOG-003"], "A09", "A09", None)
+_add(["TSQL-AUTHZ-001", "TSQL-AUTHZ-002", "TSQL-AUTHZ-003", "TSQL-AUTHZ-004", "TSQL-AUTHZ-005"], "A01", "A01", "API5")
+_add(["TSQL-CRED-001", "TSQL-CRED-002", "TSQL-CRED-003"], "A07", "A07", "API2")
+_add(["TSQL-CFG-001", "TSQL-CFG-002", "TSQL-CFG-003"], "A02", "A05", "API8")
+_add(["TSQL-LOG-001", "TSQL-LOG-002"], "A09", "A09", None)
+_add(["TSQL-CRYPTO-001", "TSQL-CRYPTO-002", "TSQL-CRYPTO-003", "TSQL-CRYPTO-004"], "A04", "A02", None)
+_add(["TSQL-SC-001", "TSQL-SC-002", "TSQL-SC-003", "TSQL-SC-005"], "A03", "A08", None)
+_add(["TSQL-SC-004"], "A03", "A06", "API9", "always")
+_add(["TSQL-INT-001", "TSQL-INT-002", "TSQL-INT-003"], "A08", "A08", None)
+_add(["TSQL-NET-001", "TSQL-NET-002"], "A01", "A10", "API7", "always")
+_add(["TSQL-NET-003"], "A01", "A01", None)
+_add(["TSQL-XSS-001"], "A05", "A03", None)
+_add(["TSQL-DATA-001"], "A06", "A04", "API3")
+_add(["TSQL-DATA-002"], "A04", "A02", None)
+_add(["TSQL-CONSUME-001"], "A08", "A08", "API10", "always")
+# ORDS (checks/sqlcode/ords.py). Every API tag is api_surface: the handler rules carry their route;
+# ORDS-CFG-001 and ORDS-EXPOSE-001 sit on an ORDS.ENABLE_* call, which has no route: the ORDS analyzer
+# tags them with api_surface=True itself (AutoREST is an API surface).
+_add(["ORDS-AUTH-001"], "A01", "A01", "API5")
+_add(["ORDS-AUTHZ-001"], "A01", "A01", "API1")
+_add(["ORDS-CFG-001"], "A02", "A05", "API8")
+_add(["ORDS-EXPOSE-001"], "A01", "A01", "API3")
+_add(["ORDS-RES-001"], "A06", "A04", "API4")
+_add(["SQL-COV-001"], "A06", "A04", None)  # coverage gap, not a risk category; excluded from family coverage
 
 # ---------------------------------------------------------------------------
 # Infrastructure rules (Terraform, IAM policy JSON, GitLab CI, shell, repo
