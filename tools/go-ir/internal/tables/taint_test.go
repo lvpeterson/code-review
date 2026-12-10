@@ -687,7 +687,7 @@ func sortedStrings(v any) []string {
 }
 
 func posList(v any) []int {
-	var out []int
+	out := []int{}
 	if l, ok := v.([]any); ok {
 		for _, x := range l {
 			out = append(out, int(x.(float64)))
@@ -770,6 +770,14 @@ func checkExpect(t *testing.T, tb *Tables, e sigEntry, x map[string]any) {
 				t.Errorf("%s: target_arg %v, want %s", label, r.TargetArg, w)
 			}
 			posIs("target", r.TargetArg, x["target_pos"])
+		}
+		if sec == "sinks" {
+			if _, ok := x["writer"]; !ok && r.WriterArg != nil {
+				t.Errorf("%s: unexpected writer_arg %d", label, *r.WriterArg)
+			}
+			if _, ok := x["target"]; !ok && r.TargetArg != nil {
+				t.Errorf("%s: unexpected target_arg %d", label, *r.TargetArg)
+			}
 		}
 	case "sources", "identity":
 		if sec == "sources" {

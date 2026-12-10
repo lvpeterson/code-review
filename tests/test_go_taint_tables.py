@@ -566,8 +566,10 @@ def _check_expect(e, x):
         raise AssertionError(sec)
     for field, k in (("writer_arg", "writer"), ("target_arg", "target")):
         if sec == "sinks" and k in x:
-            assert _param(e, r[field], field) == x[k], (label, r)
+            assert r.get(field) is not None and _param(e, r[field], field) == x[k], (label, r)
             assert r[field] == x[k + "_pos"], (label, "exact position", field, r[field], x[k + "_pos"])
+        elif sec == "sinks":
+            assert r.get(field) is None, (label, "unexpected " + field, r)
 
 
 @pytest.mark.parametrize("entry", SIGNATURES, ids=_ev)
@@ -856,14 +858,24 @@ def _outside_the_standard_library(pkg):
     return "." in pkg.split("/")[0]
 
 
-def test_every_third_party_sink_with_several_positions_has_a_fixture_entry_with_exact_positions():
-    """Every sink row outside the standard library whose args hold -1 or more than one position is reached by a fixture
-    entry that pins its exact positions (matched by API, class, when and version range through the lookup). No list of
-    APIs or libraries, no allow-list; the fixture entries of unlisted APIs are labelled unverified."""
+def test_every_third_party_sink_row_has_a_fixture_entry_with_exact_positions():
+    """Every sink row outside the standard library, single-position rows included, is reached by a fixture entry that
+    pins its exact positions (matched by API, class, when and version range through the lookup). The check itself
+    compares args, key_arg, writer_arg and target_arg (an absent field must be absent in the row too). No list of APIs
+    or libraries, no allow-list; the fixture entries of unlisted APIs are labelled unverified."""
     pinned = _pinned_rows()
     unpinned = [(r["pkg"], r.get("min_major"), r.get("max_major"), r["recv"], r["name"], r["class"], r["when"], r["args"])
                 for r in rows("sinks")
-                if _outside_the_standard_library(r["pkg"]) and (-1 in r["args"] or len(r["args"]) > 1)
-                and id(r) not in pinned]
-    assert not unpinned, "%d third-party sink rows with several positions and no fixture entry that pins them:\n%s" % (
+                if _outside_the_standard_library(r["pkg"]) and id(r) not in pinned]
+    assert not unpinned, "%d third-party sink rows without a fixture entry that pins them:\n%s" % (
         len(unpinned), "\n".join(map(str, unpinned)))
+
+
+def test_net_http_header_set_and_add_pin_the_location_key_argument():
+    """Header.Set and Header.Add (key, value): the key is parameter 0, the value parameter 1 is the tainted position."""
+    for name in ("Set", "Add"):
+        got = load_tables().taint_match_all("sinks", "net/http", "Header", name)
+        assert len(got) == 1, (name, got)
+        r = got[0]
+        assert (r["class"], r["when"], r["args"], r["key_arg"]) == ("redirect", "location_header", [1], 0), (name, r)
+        assert r.get("target_arg") is None and r.get("writer_arg") is None, (name, r)

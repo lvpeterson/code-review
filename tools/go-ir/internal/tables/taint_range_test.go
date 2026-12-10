@@ -393,26 +393,38 @@ func outsideStdlib(pkg string) bool {
 	return strings.Contains(first, ".")
 }
 
-// T3-s: so does every sink row outside the standard library whose args hold -1 or several positions (matched by API,
-// class, when and version range through the lookup). No list of APIs or libraries, no allow-list.
-func TestTaintEveryThirdPartySinkWithSeveralPositionsHasAFixtureEntryWithExactPositions(t *testing.T) {
+// T3-s: so does every sink row outside the standard library, single-position rows included (matched by API, class,
+// when and version range through the lookup). checkExpect compares args, key_arg, writer_arg and target_arg, an absent
+// field must be absent in the row too. No list of APIs or libraries, no allow-list.
+func TestTaintEveryThirdPartySinkRowHasAFixtureEntryWithExactPositions(t *testing.T) {
 	tb := readTaint(t)
 	pinned := pinnedRows(t, tb)
 	missing := 0
 	for i, r := range tb.Taint.Sinks {
-		several := len(r.Args) > 1
-		for _, a := range r.Args {
-			if a == -1 {
-				several = true
-			}
-		}
-		if outsideStdlib(r.Pkg) && several && !pinned[i] {
+		if outsideStdlib(r.Pkg) && !pinned[i] {
 			missing++
-			t.Errorf("sink row with several positions and no fixture entry that pins them: %s min=%v max=%v %s.%s %s/%s %v",
+			t.Errorf("sink row without a fixture entry that pins it: %s min=%v max=%v %s.%s %s/%s %v",
 				r.Pkg, r.MinMajor, r.MaxMajor, str(r.Recv), r.Name, r.Class, r.When, r.Args)
 		}
 	}
 	if missing > 0 {
 		t.Errorf("%d rows are not pinned", missing)
+	}
+}
+
+// Header.Set and Header.Add (key, value): the key is parameter 0, the value at position 1 is the tainted one.
+func TestTaintNetHTTPHeaderSetAndAddPinTheLocationKeyArgument(t *testing.T) {
+	tb := readTaint(t)
+	for _, name := range []string{"Set", "Add"} {
+		rows := tb.Taint.MatchAll("sinks", "net/http", "Header", name)
+		if len(rows) != 1 {
+			t.Errorf("Header.%s: %d rows, want 1", name, len(rows))
+			continue
+		}
+		r := rows[0]
+		if r.Class != "redirect" || r.When != "location_header" || !reflect.DeepEqual(r.Args, []int{1}) ||
+			r.KeyArg == nil || *r.KeyArg != 0 || r.TargetArg != nil || r.WriterArg != nil {
+			t.Errorf("Header.%s: %+v", name, r)
+		}
 	}
 }
