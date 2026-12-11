@@ -105,6 +105,25 @@ holds the tree-sitter helpers those scans use.
   incomplete (unknown) in the degraded front end; the helper may resolve it to
   protected.
 
+## Known misses in ownership facts (Plan 2)
+
+The taint facts label how an object lookup is tied to the caller (`identity`).
+`query` and `compare` mean an ownership check was found, so a wrong one hides a
+missing check. These shapes are still labelled `query` when they should be
+`unknown`:
+
+- Helper, `jinzhu/gorm` only: a raw SQL query chained through `.DB()` after a
+  lookup by id, such as `db.First(&d, id).DB().QueryRow("SELECT n FROM quota
+  WHERE owner_id = ?", uid)`. The unrelated filter is credited to the lookup.
+- Degraded front end only: `UPDATE ... SET ... FROM` in raw SQL, such as
+  `UPDATE docs SET x = 1 FROM users u WHERE docs.id = ? AND u.id = ?`. The
+  filter on the joined table is credited to the updated one.
+
+By design, a gorm condition never counts as an ownership filter: callbacks,
+sessions and shared handles can change the query out of sight, so the label is
+`unknown` even when the filter is right. Raw SQL counts only as one whole
+statement on one table with `column = placeholder` terms joined by `AND`.
+
 ## What still needs a human
 
 - Ownership checks behind an id parameter (IDOR-001 only flags the parameter).
