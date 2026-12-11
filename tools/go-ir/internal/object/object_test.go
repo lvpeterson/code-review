@@ -1,0 +1,252 @@
+package object
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/appsec-review/go-ir/internal/facts"
+	"github.com/appsec-review/go-ir/internal/load"
+	"github.com/appsec-review/go-ir/internal/ssair"
+	"github.com/appsec-review/go-ir/internal/tables"
+	"github.com/appsec-review/go-ir/internal/taint"
+)
+
+func hermetic(t *testing.T) {
+	t.Helper()
+	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOTOOLCHAIN", "local")
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOENV", "off")
+	t.Setenv("GOMODCACHE", t.TempDir())
+}
+
+func loadTables(t *testing.T) *tables.Tables {
+	t.Helper()
+	tb, err := tables.Read(filepath.Join("..", "..", "..", "..", "languages", "go", "data", "go_tables.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tb
+}
+
+func appRoot(t *testing.T, app string) string {
+	t.Helper()
+	root, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "tests", "fixtures", "go", "apps", app))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// run is the whole pipeline of one module: load, SSA, taint, object facts.
+type run struct {
+	r   *ssair.Result
+	out taint.Output
+	res Result
+}
+
+func runDir(t *testing.T, root string) *run {
+	t.Helper()
+	hermetic(t)
+	prog, err := load.Load(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := ssair.Build(prog)
+	tb := loadTables(t)
+	out := taint.Analyze(r, tb, taint.Options{})
+	return &run{r: r, out: out, res: Run(r, out.Result, tb)}
+}
+
+// short names the function of a fact: the part after the last dot of its id.
+func short(id *string) string {
+	if id == nil {
+		return "<package>"
+	}
+	return (*id)[strings.LastIndex(*id, ".")+1:]
+}
+
+func orNil(p *string) string {
+	if p == nil {
+		return "-"
+	}
+	return *p
+}
+
+// line describes an object flow for the exact comparison.
+func line(f facts.Flow) string {
+	id := "-"
+	if f.Identity != nil {
+		id = *f.Identity
+	}
+	return fmt.Sprintf("%s | %s | %s | id=%s type=%s via=%v | %s", short(f.Sink.Function), f.Class, f.Sink.API, id, orNil(f.Type), f.ViaUnknown, f.Source.API)
+}
+
+func lines(fl []facts.Flow) []string {
+	var out []string
+	for _, f := range fl {
+		out = append(out, line(f))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func diff(got, want []string) string {
+	var sb strings.Builder
+	count := func(x []string) map[string]int {
+		m := map[string]int{}
+		for _, s := range x {
+			m[s]++
+		}
+		return m
+	}
+	g, w := count(got), count(want)
+	for _, s := range got {
+		if g[s] > w[s] {
+			fmt.Fprintf(&sb, "  unexpected: %s\n", s)
+			g[s]--
+		}
+	}
+	for _, s := range want {
+		if w[s] > g[s] {
+			fmt.Fprintf(&sb, "  missing:    %s\n", s)
+			w[s]--
+		}
+	}
+	return sb.String()
+}
+
+// The object flows of the fixture, one line each. The handler names say what each case is.
+func wantFixtureFlows() []string {
+	g := "(*gin.Context).Param"
+	return []string{
+		// identity query
+		"QueryOwner | object_id | (*gorm.DB).Where | id=query type=- via=false | " + g,
+		"QueryChainForward | object_id | (*gorm.DB).Where | id=query type=- via=false | " + g,
+		"QueryChainBack | object_id | (*gorm.DB).First | id=query type=- via=false | " + g,
+		// the identity is only in an Or: nothing proven
+		"QueryOr | object_id | (*gorm.DB).Or | id=none type=- via=false | " + g,
+		// identity compare, proven
+		"CompareRead | object_id | (*gorm.DB).First | id=compare type=- via=false | " + g,
+		"CompareDelete | object_id | (*gorm.DB).First | id=compare type=- via=false | " + g,
+		"CompareDelete | object_id | (*gorm.DB).Delete | id=compare type=- via=false | " + g,
+		// near misses
+		"LogOnly | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"AfterResponse | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"DeleteThenCompare | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"DeleteThenCompare | object_id | (*gorm.DB).Delete | id=unknown type=- via=false | " + g,
+		"AbortNoReturn | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"CheckViaCall | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"NoCheck | object_id | (*gorm.DB).First | id=none type=- via=false | " + g,
+		// a check in one of two callers
+		"show | object_id | (*gorm.DB).First | id=compare type=- via=false | " + g,
+		"show | object_id | (*gorm.DB).First | id=none type=- via=false | " + g,
+		// an integer id still flows
+		"AtoiID | object_id | (*gorm.DB).First | id=none type=- via=false | " + g,
+		// names
+		"NotIDs | object_id | (*gorm.DB).Where | id=none type=- via=false | (*gin.Context).Query",
+		"BoundFields | object_id | (*gorm.DB).Where | id=none type=- via=false | (*gin.Context).ShouldBindJSON",
+		// tokens
+		"JWTVerified | object_id | (*gorm.DB).First | id=compare type=- via=false | " + g,
+		"JWTNoCheck | object_id | (*gorm.DB).First | id=none type=- via=false | " + g,
+		"JWTUnverified | object_id | (*gorm.DB).First | id=none type=- via=false | " + g,
+		// repository calls
+		"ShowByName | object_id | (nethttp.Store).GetUser | id=none type=- via=true | (*http.Request).PathValue",
+		"GetOrder | object_id | (*sql.DB).QueryRow | id=none type=- via=false | (*http.Request).PathValue",
+		// model writes
+		"BindSave | model_write | (*gorm.DB).Save | id=- type=example.test/taint_objects/models.User via=false | (*gin.Context).ShouldBindJSON",
+		"BindMapUpdates | model_write | (*gorm.DB).Updates | id=- type=map via=false | (*gin.Context).ShouldBindJSON",
+		"BindSelect | model_write | (*gorm.DB).Save | id=- type=example.test/taint_objects/models.User via=true | (*gin.Context).ShouldBindJSON",
+		"BindOmit | model_write | (*gorm.DB).Create | id=- type=example.test/taint_objects/models.User via=true | (*gin.Context).ShouldBindJSON",
+		"BindSlice | model_write | (*gorm.DB).Create | id=- type=example.test/taint_objects/models.User via=false | (*gin.Context).ShouldBindJSON",
+		"BindAccount | model_write | (*gorm.DB).Create | id=- type=example.test/taint_objects/models.Account via=false | (*gin.Context).ShouldBindJSON",
+		"FormMapUpdates | model_write | (*gorm.DB).Updates | id=- type=map via=false | (*gin.Context).PostFormMap",
+		"LoadSave | object_id | (*gorm.DB).First | id=none type=- via=false | " + g,
+		"DecodeSave | model_write | (*gorm.DB).Save | id=- type=example.test/taint_objects/models.User via=false | (*http.Request).Body",
+	}
+}
+
+func TestFixtureObjectFlowsAreExact(t *testing.T) {
+	rn := runDir(t, appRoot(t, "taint_objects"))
+	if len(rn.out.Limited) != 0 {
+		t.Fatalf("limited functions: %v", rn.out.Limited)
+	}
+	got := lines(rn.res.Flows)
+	want := wantFixtureFlows()
+	sort.Strings(want)
+	if d := diff(got, want); d != "" {
+		t.Errorf("object flows differ (got %d, want %d):\n%s", len(got), len(want), d)
+	}
+}
+
+// expected_flows.json pins every flow of the fixture (all classes) with its identity and type.
+func TestFixtureMatchesExpectedFlowsJSON(t *testing.T) {
+	rn := runDir(t, appRoot(t, "taint_objects"))
+	all := append(append([]facts.Flow(nil), rn.out.Flows...), rn.res.Flows...)
+	taint.SortFlows(all)
+	type pin struct {
+		Class  string `json:"class"`
+		Source struct {
+			Kind string  `json:"kind"`
+			API  string  `json:"api"`
+			Name *string `json:"name"`
+			File string  `json:"file"`
+			Line int     `json:"line"`
+		} `json:"source"`
+		Sink struct {
+			API      string  `json:"api"`
+			File     string  `json:"file"`
+			Line     int     `json:"line"`
+			Arg      *int    `json:"arg"`
+			Function *string `json:"function"`
+		} `json:"sink"`
+		ViaUnknown bool    `json:"via_unknown"`
+		Detail     *string `json:"detail"`
+		Resolution string  `json:"resolution"`
+		Identity   *string `json:"identity"`
+		Type       *string `json:"type"`
+	}
+	b, err := json.Marshal(all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []pin
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(appRoot(t, "taint_objects"), "expected_flows.json")
+	if os.Getenv("GO_IR_WRITE_EXPECTED") == "1" {
+		out, _ := json.MarshalIndent(got, "", "  ")
+		if err := os.WriteFile(path, append(out, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []pin
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	gj, _ := json.MarshalIndent(got, "", " ")
+	wj, _ := json.MarshalIndent(want, "", " ")
+	if string(gj) != string(wj) {
+		t.Errorf("flows differ from expected_flows.json (got %d, want %d)", len(got), len(want))
+	}
+}
+
+func TestFixtureOutputIsDeterministic(t *testing.T) {
+	a := runDir(t, appRoot(t, "taint_objects"))
+	b := runDir(t, appRoot(t, "taint_objects"))
+	aj, _ := json.Marshal(a.res)
+	bj, _ := json.Marshal(b.res)
+	if string(aj) != string(bj) {
+		t.Error("two runs differ")
+	}
+}

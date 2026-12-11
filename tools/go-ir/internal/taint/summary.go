@@ -25,6 +25,8 @@ type SinkPoint struct {
 	// Row is the catalog row.
 	Row  tables.Row
 	Stub bool
+	// ByName is true for a sink chosen by the name of a function without a body (a repository call).
+	ByName bool
 	// Site is the call or conversion instruction and SSAArg the index of the argument among its operands.
 	Site   ssa.Instruction
 	SSAArg int

@@ -1,0 +1,1316 @@
+package object
+
+import (
+	"go/constant"
+	"go/token"
+	"go/types"
+	"sort"
+	"strings"
+	"unicode"
+
+	"golang.org/x/tools/go/ssa"
+
+	"github.com/appsec-review/go-ir/internal/facts"
+	"github.com/appsec-review/go-ir/internal/taint"
+)
+
+// The identity of an object_id flow says whether the request is tied to the caller's own identity on the path
+// that reaches the data-access call. The answer is the least safe over every call chain the data can take to
+// the call: none < unknown < compare < query. A check counts only when it is proven on that chain.
+
+type level int
+
+const (
+	lvNone level = iota
+	lvUnknown
+	lvCompare
+	lvQuery
+)
+
+func (l level) String() string {
+	switch l {
+	case lvQuery:
+		return "query"
+	case lvCompare:
+		return "compare"
+	case lvUnknown:
+		return "unknown"
+	}
+	return "none"
+}
+
+const (
+	maxFrames = 8  // callers followed above the sink function
+	maxChains = 32 // call chains followed for one flow
+	maxWalk   = 8  // depth of value walks
+)
+
+type kind int
+
+const (
+	kData  kind = iota // the id (or what was loaded with it)
+	kIdent             // the caller's identity
+)
+
+// frame is one function of a call chain and the instruction in it through which the data goes on toward the
+// sink: the sink call itself in the first frame, the call (or closure creation) that passes the data down in the
+// others.
+type frame struct {
+	fn *ssa.Function
+	at ssa.Instruction
+}
+
+// flowCtx is the analysis of one flow.
+type flowCtx struct {
+	c       *ctx
+	f       *taint.Flow
+	sink    ssa.CallInstruction
+	fluent  []ssa.CallInstruction // the data-access calls chained with the sink, sink first
+	write   bool                  // the data-access chain changes or deletes
+	blocked bool                  // an Or or OrWhere call sits in the chain: identity in other calls proves nothing
+	verCach map[verKey]bool
+	roots   map[*ssa.Alloc][]ssa.CallInstruction // local variables a data-access call fills, with those calls
+}
+
+type verKey struct {
+	o   *taint.Origin
+	use ssa.Instruction
+}
+
+// identityOf computes the identity value of an object_id flow. A failure to analyse gives none.
+func (c *ctx) identityOf(f *taint.Flow) (res level) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			res = lvNone
+		}
+	}()
+	site, ok := f.Site.(ssa.CallInstruction)
+	if !ok || site == nil || f.SinkFn == nil || f.Origin == nil || site.Parent() != f.SinkFn {
+		return lvNone
+	}
+	fc := &flowCtx{c: c, f: f, sink: site, verCach: map[verKey]bool{}}
+	fc.buildFluent()
+	chains, truncated := fc.chains()
+	if len(chains) == 0 {
+		return lvNone
+	}
+	res = lvQuery
+	for _, ch := range chains {
+		if l := fc.evalChain(ch); l < res {
+			res = l
+		}
+	}
+	if truncated && res > lvUnknown {
+		res = lvUnknown
+	}
+	return res
+}
+
+// ---- value and label helpers ----
+
+func (c *ctx) labels(v ssa.Value) []taint.Label {
+	if c.tr == nil || c.tr.Facts == nil || v == nil {
+		return nil
+	}
+	return c.tr.Facts.Labels(v)
+}
+
+// argAt returns the value a call (or a closure creation) passes for parameter j of fn (free variables of a
+// closure come after its parameters).
+func argAt(k ssa.Instruction, fn *ssa.Function, j int) (ssa.Value, bool) {
+	switch x := k.(type) {
+	case *ssa.MakeClosure:
+		idx := j - len(fn.Params)
+		if idx >= 0 && idx < len(x.Bindings) {
+			return x.Bindings[idx], true
+		}
+	case ssa.CallInstruction:
+		cc := x.Common()
+		if cc.IsInvoke() {
+			if j == 0 {
+				return cc.Value, true
+			}
+			j--
+		}
+		if j >= 0 && j < len(cc.Args) {
+			return cc.Args[j], true
+		}
+	}
+	return nil, false
+}
+
+// ---- call chains ----
+
+// chains lists the call chains through which the flow's data reaches the sink call, from the sink function up
+// to a function where the source label itself is present. Chains that never carry the data are not listed.
+func (fc *flowCtx) chains() (out [][]frame, truncated bool) {
+	start, ok := operand(fc.sink.Common(), fc.f.SSAArg)
+	if !ok {
+		return nil, false
+	}
+	var walk func(frames []frame, v ssa.Value)
+	walk = func(frames []frame, v ssa.Value) {
+		if len(out) >= maxChains {
+			truncated = true
+			return
+		}
+		fr := frames[len(frames)-1]
+		direct := false
+		params := map[int]bool{}
+		for _, l := range fc.c.labels(v) {
+			switch {
+			case l.Origin == fc.f.Origin:
+				direct = true
+			case l.Origin.Kind == taint.OriginParam && l.Origin.Fn == fr.fn:
+				params[l.Origin.Index] = true
+			}
+		}
+		if direct {
+			out = append(out, append([]frame(nil), frames...))
+		}
+		if len(params) == 0 {
+			return
+		}
+		if len(frames) >= maxFrames {
+			truncated = true
+			return
+		}
+		idx := make([]int, 0, len(params))
+		for j := range params {
+			idx = append(idx, j)
+		}
+		sort.Ints(idx)
+		for _, j := range idx {
+			if j < len(fr.fn.Params) {
+				for _, k := range fc.c.tr.Callers(fr.fn) {
+					g := k.Parent()
+					if g == nil || inFrames(frames, g) {
+						continue
+					}
+					if av, ok := argAt(k, fr.fn, j); ok {
+						walk(append(frames[:len(frames):len(frames)], frame{g, k}), av)
+					}
+				}
+				continue
+			}
+			parent := fr.fn.Parent()
+			if parent == nil || inFrames(frames, parent) {
+				continue
+			}
+			for _, b := range parent.Blocks {
+				for _, in := range b.Instrs {
+					if mc, ok := in.(*ssa.MakeClosure); ok && mc.Fn == ssa.Value(fr.fn) {
+						if av, ok := argAt(mc, fr.fn, j); ok {
+							walk(append(frames[:len(frames):len(frames)], frame{parent, mc}), av)
+						}
+					}
+				}
+			}
+		}
+	}
+	walk([]frame{{fn: fc.f.SinkFn, at: fc.sink}}, start)
+	return out, truncated
+}
+
+func inFrames(frames []frame, g *ssa.Function) bool {
+	for _, f := range frames {
+		if f.fn == g {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- relation of a value to the data, to the identity ----
+
+// rel reports whether a value in frame i carries the flow's data (kData) or a verified identity (kIdent). A
+// parameter label is followed up the chain through the call that passes it. use is the instruction where the
+// value is used, for the check of a verified identity.
+func (fc *flowCtx) rel(frames []frame, i int, v ssa.Value, k kind, use ssa.Instruction, depth int) bool {
+	if v == nil || depth > maxFrames+1 {
+		return false
+	}
+	if k == kData && fc.fromLoaded(frames, i, v, use, 0) {
+		return true
+	}
+	for _, l := range fc.c.labels(v) {
+		o := l.Origin
+		switch o.Kind {
+		case taint.OriginSource:
+			if k == kData && o == fc.f.Origin {
+				return true
+			}
+		case taint.OriginIdentity:
+			if k == kIdent && fc.verified(o, use) {
+				return true
+			}
+		case taint.OriginParam:
+			if i+1 >= len(frames) || o.Fn != frames[i].fn {
+				continue
+			}
+			up := frames[i+1].at
+			if av, ok := argAt(up, o.Fn, o.Index); ok && fc.rel(frames, i+1, av, k, up, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ---- the loaded object ----
+
+// findRoots records the local variables a data-access call fills: an allocation passed (as a pointer, possibly
+// inside an interface) to a call of the chain, or to any other call of the sink function that also takes the
+// data (a load with the same id before a delete). The slice of a variadic argument list is not one.
+func (fc *flowCtx) findRoots() {
+	fc.roots = map[*ssa.Alloc][]ssa.CallInstruction{}
+	add := func(call ssa.CallInstruction, skipRecv bool) {
+		ops := operands(call.Common())
+		if skipRecv && fc.c.calleeOf(call.Common()).hasRecv && len(ops) > 0 {
+			ops = ops[1:]
+		}
+		for _, v := range ops {
+			for {
+				if mi, ok := v.(*ssa.MakeInterface); ok {
+					v = mi.X
+					continue
+				}
+				if ct, ok := v.(*ssa.ChangeType); ok {
+					v = ct.X
+					continue
+				}
+				break
+			}
+			if al, ok := v.(*ssa.Alloc); ok && al.Comment != "varargs" {
+				fc.roots[al] = append(fc.roots[al], call)
+			}
+		}
+	}
+	inChain := map[ssa.CallInstruction]bool{}
+	for _, call := range fc.fluent {
+		inChain[call] = true
+		add(call, true)
+	}
+	for _, b := range fc.f.SinkFn.Blocks {
+		for _, in := range b.Instrs {
+			call, ok := in.(ssa.CallInstruction)
+			if !ok || inChain[call] {
+				continue
+			}
+			if n := fc.c.calleeOf(call.Common()); !n.ok || fc.c.modPkgs[n.tpkg] {
+				continue // a function with a body is followed elsewhere
+			}
+			for _, v := range operands(call.Common()) {
+				if fc.hasDataLabel(v) {
+					add(call, true)
+					break
+				}
+			}
+		}
+	}
+}
+
+// hasDataLabel reports whether a value carries the label of the flow's source itself.
+func (fc *flowCtx) hasDataLabel(v ssa.Value) bool {
+	for _, l := range fc.c.labels(v) {
+		if l.Origin == fc.f.Origin {
+			return true
+		}
+	}
+	return false
+}
+
+// fromLoaded reports whether v is made from the object the data-access call loaded: in the sink function, a
+// value read from a variable the call filled (and read where the call can have run before it), or the call's
+// result; in a caller, the result of the call that went down the chain. Anything else is not the loaded object.
+func (fc *flowCtx) fromLoaded(frames []frame, i int, v ssa.Value, use ssa.Instruction, depth int) bool {
+	if v == nil || depth > maxWalk {
+		return false
+	}
+	if fc.roots == nil {
+		fc.findRoots()
+	}
+	switch x := v.(type) {
+	case *ssa.Alloc:
+		if i != 0 {
+			return false
+		}
+		for _, call := range fc.roots[x] {
+			if use == nil || reachable(call, use) {
+				return true
+			}
+		}
+		return false
+	case *ssa.Call:
+		if i == 0 {
+			return ssa.CallInstruction(x) == fc.sink
+		}
+		return ssa.CallInstruction(x) == frames[i].at
+	case *ssa.FieldAddr:
+		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+	case *ssa.Field:
+		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+	case *ssa.IndexAddr:
+		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+	case *ssa.Index:
+		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+	case *ssa.UnOp:
+		return x.Op == token.MUL && fc.fromLoaded(frames, i, x.X, use, depth+1)
+	case *ssa.Convert:
+		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+	case *ssa.ChangeType:
+		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+	case *ssa.MakeInterface:
+		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+	case *ssa.Extract:
+		return fc.fromLoaded(frames, i, x.Tuple, use, depth+1)
+	case *ssa.Slice:
+		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+	case *ssa.Phi:
+		if len(x.Edges) == 0 {
+			return false
+		}
+		for _, e := range x.Edges {
+			if !fc.fromLoaded(frames, i, e, use, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// ---- verified identity ----
+
+// verified reports whether an identity origin counts at a use. An origin of a verified parse counts only where
+// a check for success (err == nil, or token.Valid) of the parse dominates the use, in the function of the parse.
+func (fc *flowCtx) verified(o *taint.Origin, use ssa.Instruction) bool {
+	if o.VerifiedBy == "" {
+		return true
+	}
+	if o.VerifiedBy != "err_or_valid" || o.At == nil || use == nil || o.At.Parent() != use.Parent() {
+		return false
+	}
+	k := verKey{o, use}
+	if v, ok := fc.verCach[k]; ok {
+		return v
+	}
+	v := successDominates(o.At, use)
+	fc.verCach[k] = v
+	return v
+}
+
+// successDominates reports whether a branch on the success of the call (its error is nil, or the token it
+// returned is valid) has a success edge that dominates the use.
+func successDominates(call ssa.Instruction, use ssa.Instruction) bool {
+	c, ok := call.(*ssa.Call)
+	if !ok {
+		return false
+	}
+	errs := map[ssa.Value]bool{}
+	valid := map[ssa.Value]bool{} // pointers to a token whose Valid field is read
+	tuple, isTuple := c.Type().(*types.Tuple)
+	if !isTuple {
+		if isErrorType(c.Type()) {
+			errs[c] = true
+		}
+	} else {
+		for _, r := range *c.Referrers() {
+			e, ok := r.(*ssa.Extract)
+			if !ok || e.Tuple != ssa.Value(c) || e.Index >= tuple.Len() {
+				continue
+			}
+			if isErrorType(e.Type()) {
+				errs[e] = true
+			} else {
+				valid[e] = true
+			}
+		}
+	}
+	for _, b := range c.Parent().Blocks {
+		if len(b.Instrs) == 0 {
+			continue
+		}
+		ifi, ok := b.Instrs[len(b.Instrs)-1].(*ssa.If)
+		if !ok || len(b.Succs) != 2 {
+			continue
+		}
+		cond, flip := stripNot(ifi.Cond)
+		succ := -1
+		switch x := cond.(type) {
+		case *ssa.BinOp:
+			if x.Op != token.EQL && x.Op != token.NEQ {
+				break
+			}
+			if (errs[x.X] && isNilConst(x.Y)) || (errs[x.Y] && isNilConst(x.X)) {
+				if x.Op == token.EQL {
+					succ = 0
+				} else {
+					succ = 1
+				}
+			}
+		case *ssa.UnOp:
+			if x.Op == token.MUL {
+				if fa, ok := x.X.(*ssa.FieldAddr); ok && valid[fa.X] && fieldNamed(fa, "Valid") {
+					succ = 0
+				}
+			}
+		case *ssa.Field:
+			if valid[x.X] && fieldNamedF(x, "Valid") {
+				succ = 0
+			}
+		}
+		if succ < 0 {
+			continue
+		}
+		if flip {
+			succ = 1 - succ
+		}
+		if edgeDom(b, succ, use) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripNot(v ssa.Value) (ssa.Value, bool) {
+	flip := false
+	for {
+		u, ok := v.(*ssa.UnOp)
+		if !ok || u.Op != token.NOT {
+			return v, flip
+		}
+		flip = !flip
+		v = u.X
+	}
+}
+
+func isNilConst(v ssa.Value) bool {
+	c, ok := v.(*ssa.Const)
+	return ok && c.IsNil()
+}
+
+func structOf(t types.Type) *types.Struct {
+	t = types.Unalias(t)
+	if p, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(p.Elem())
+	}
+	s, _ := t.Underlying().(*types.Struct)
+	return s
+}
+
+func fieldNamed(fa *ssa.FieldAddr, name string) bool {
+	st := structOf(fa.X.Type())
+	return st != nil && fa.Field < st.NumFields() && st.Field(fa.Field).Name() == name && isBool(st.Field(fa.Field).Type())
+}
+
+func fieldNamedF(f *ssa.Field, name string) bool {
+	st := structOf(f.X.Type())
+	return st != nil && f.Field < st.NumFields() && st.Field(f.Field).Name() == name && isBool(st.Field(f.Field).Type())
+}
+
+func isBool(t types.Type) bool {
+	b, ok := types.Unalias(t).Underlying().(*types.Basic)
+	return ok && b.Info()&types.IsBoolean != 0
+}
+
+// ---- control flow helpers ----
+
+func indexIn(in ssa.Instruction) int {
+	for i, x := range in.Block().Instrs {
+		if x == in {
+			return i
+		}
+	}
+	return -1
+}
+
+// edgeDom reports whether the edge from b to its successor idx dominates the use: every path to the use goes
+// through that edge.
+func edgeDom(b *ssa.BasicBlock, idx int, use ssa.Instruction) bool {
+	if idx < 0 || idx >= len(b.Succs) || use == nil || use.Block() == nil {
+		return false
+	}
+	s := b.Succs[idx]
+	if len(b.Succs) == 2 && b.Succs[1-idx] == s {
+		return false
+	}
+	if !s.Dominates(use.Block()) {
+		return false
+	}
+	for _, p := range s.Preds {
+		if p != b && !s.Dominates(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// leavesWithout reports whether the code from block bad never reaches block ok.
+func leavesWithout(bad, ok *ssa.BasicBlock) bool {
+	if bad == ok {
+		return false
+	}
+	seen := map[*ssa.BasicBlock]bool{bad: true}
+	work := []*ssa.BasicBlock{bad}
+	for len(work) > 0 {
+		b := work[len(work)-1]
+		work = work[:len(work)-1]
+		for _, s := range b.Succs {
+			if s == ok {
+				return false
+			}
+			if !seen[s] {
+				seen[s] = true
+				work = append(work, s)
+			}
+		}
+	}
+	return true
+}
+
+// reachable reports whether r can run after at.
+func reachable(at, r ssa.Instruction) bool {
+	ab, rb := at.Block(), r.Block()
+	if ab == nil || rb == nil {
+		return true
+	}
+	if ab == rb && indexIn(at) < indexIn(r) {
+		return true
+	}
+	seen := map[*ssa.BasicBlock]bool{}
+	work := append([]*ssa.BasicBlock(nil), ab.Succs...)
+	for len(work) > 0 {
+		b := work[len(work)-1]
+		work = work[:len(work)-1]
+		if seen[b] {
+			continue
+		}
+		seen[b] = true
+		if b == rb {
+			return true
+		}
+		work = append(work, b.Succs...)
+	}
+	return false
+}
+
+// ---- the data-access chain ----
+
+func receiver(c ssa.CallInstruction) ssa.Value {
+	v, _ := operand(c.Common(), 0)
+	return v
+}
+
+// buildFluent finds the calls chained with the sink call: the calls that produced its receiver (back, through
+// plain values only), and the calls in the same block that take its result as their receiver (forward).
+func (fc *flowCtx) buildFluent() {
+	seen := map[ssa.CallInstruction]bool{fc.sink: true}
+	fc.fluent = []ssa.CallInstruction{fc.sink}
+	back := fc.sink
+	for len(fc.fluent) < 24 {
+		pc, ok := receiver(back).(*ssa.Call)
+		if !ok || seen[pc] || (!pc.Common().IsInvoke() && pc.Common().StaticCallee() == nil) {
+			break
+		}
+		seen[pc] = true
+		fc.fluent = append(fc.fluent, pc)
+		back = pc
+	}
+	fwd := fc.sink
+	for len(fc.fluent) < 24 {
+		v, ok := fwd.(ssa.Value)
+		if !ok {
+			break
+		}
+		var next ssa.CallInstruction
+		for _, r := range *v.Referrers() {
+			cc, ok := r.(ssa.CallInstruction)
+			if !ok || seen[cc] || cc.Block() != fc.sink.Block() {
+				continue
+			}
+			if rv := receiver(cc); rv == v {
+				next = cc
+				break
+			}
+		}
+		if next == nil {
+			break
+		}
+		seen[next] = true
+		fc.fluent = append(fc.fluent, next)
+		fwd = next
+	}
+	for _, call := range fc.fluent {
+		n := fc.c.calleeOf(call.Common())
+		name := n.name
+		if n.ok && isOrName(name) {
+			fc.blocked = true
+		}
+		if n.ok && writeCall(n, call) {
+			fc.write = true
+		}
+	}
+	// a flow whose sink is not an identifiable call is treated as a write: the stricter rule
+	if !fc.c.calleeOf(fc.sink.Common()).ok {
+		fc.write = true
+	}
+}
+
+func isOrName(name string) bool {
+	switch name {
+	case "Or", "OrWhere", "OrNot":
+		return true
+	}
+	return false
+}
+
+// writeCall reports whether a data-access call changes or deletes data (or may: SQL text that is not a
+// constant SELECT).
+func writeCall(n callee, call ssa.CallInstruction) bool {
+	switch n.pkg {
+	case "database/sql", "github.com/jmoiron/sqlx", "github.com/jackc/pgx", "github.com/jackc/pgx/v4", "github.com/jackc/pgx/v5",
+		"github.com/jackc/pgxpool", "github.com/jackc/pgx/pgxpool", "github.com/jackc/pgx/v4/pgxpool", "github.com/jackc/pgx/v5/pgxpool":
+		if strings.HasPrefix(n.name, "Exec") || strings.HasPrefix(n.name, "MustExec") || strings.HasPrefix(n.name, "NamedExec") {
+			return true
+		}
+		for _, v := range call.Common().Args {
+			if s, ok := constStr(v); ok {
+				ls := strings.ToLower(strings.TrimLeftFunc(s, unicode.IsSpace))
+				if strings.HasPrefix(ls, "select") || strings.HasPrefix(ls, "with") {
+					return false
+				}
+				return true
+			}
+		}
+		if strings.HasPrefix(n.name, "Query") || strings.HasPrefix(n.name, "Get") || strings.HasPrefix(n.name, "Select") {
+			return true // the text is not a constant: it may change data
+		}
+		return false
+	}
+	for _, p := range []string{"Delete", "Remove", "Update", "Save", "Create", "Insert", "Upsert", "Replace", "Exec", "Drop", "BulkWrite",
+		"Set", "Put", "Patch", "Write", "Store", "FindOneAndUpdate", "FindOneAndDelete", "FindOneAndReplace", "Truncate", "Clear", "Add", "Append"} {
+		if strings.HasPrefix(n.name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func constStr(v ssa.Value) (string, bool) {
+	for {
+		switch x := v.(type) {
+		case *ssa.MakeInterface:
+			v = x.X
+			continue
+		case *ssa.ChangeType:
+			v = x.X
+			continue
+		}
+		break
+	}
+	c, ok := v.(*ssa.Const)
+	if !ok || c.Value == nil || c.Value.Kind() != constant.String {
+		return "", false
+	}
+	return constant.StringVal(c.Value), true
+}
+
+// ---- evaluating one chain ----
+
+func (fc *flowCtx) evalChain(frames []frame) level {
+	if fc.queryHit(frames) {
+		return lvQuery
+	}
+	best := lvNone
+	for i := range frames {
+		if l := fc.evalFrame(frames, i); l > best {
+			best = l
+		}
+	}
+	return best
+}
+
+// queryHit: an identity value reaches the data-access call (or a call chained with it).
+func (fc *flowCtx) queryHit(frames []frame) bool {
+	for n, call := range fc.fluent {
+		if n > 0 && (fc.blocked || isOrName(fc.c.calleeOf(call.Common()).name)) {
+			continue
+		}
+		ops := operands(call.Common())
+		if fc.c.calleeOf(call.Common()).hasRecv && len(ops) > 0 {
+			ops = ops[1:] // the receiver is the chain itself
+		}
+		for _, v := range ops {
+			if fc.rel(frames, 0, v, kIdent, call, 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// evalFrame looks at the comparisons and calls of one function of the chain.
+func (fc *flowCtx) evalFrame(frames []frame, i int) level {
+	fr := frames[i]
+	best := lvNone
+	releases := fc.releases(frames, i)
+	for _, b := range fr.fn.Blocks {
+		if len(b.Instrs) == 0 || len(b.Succs) != 2 {
+			continue
+		}
+		ifi, ok := b.Instrs[len(b.Instrs)-1].(*ssa.If)
+		if !ok {
+			continue
+		}
+		a, bb, equalOnTrue, ok := parseCompare(ifi.Cond)
+		if !ok {
+			continue
+		}
+		if !((fc.rel(frames, i, a, kIdent, ifi, 0) && fc.rel(frames, i, bb, kData, ifi, 0)) ||
+			(fc.rel(frames, i, bb, kIdent, ifi, 0) && fc.rel(frames, i, a, kData, ifi, 0))) {
+			continue
+		}
+		okIdx := 1
+		if equalOnTrue {
+			okIdx = 0
+		}
+		if fc.checkValid(frames, i, b, okIdx, releases) {
+			return lvCompare
+		}
+		best = lvUnknown
+	}
+	if best < lvUnknown && fc.callBranched(frames, i) {
+		best = lvUnknown
+	}
+	return best
+}
+
+// checkValid applies the rules of a compare: the unequal side leaves without reaching the equal side, and the
+// equal edge comes before everything that releases the object (and, for a change or delete, before the sink).
+func (fc *flowCtx) checkValid(frames []frame, i int, b *ssa.BasicBlock, okIdx int, releases []ssa.Instruction) bool {
+	if !leavesWithout(b.Succs[1-okIdx], b.Succs[okIdx]) {
+		return false
+	}
+	at := frames[i].at
+	if fc.write && !edgeDom(b, okIdx, at) {
+		return false
+	}
+	if !fc.write && i > 0 && !edgeDom(b, okIdx, at) {
+		// the data was handed to a callee: the check after the call counts only when nothing below released
+		// or changed the object (a return to the caller is how it comes back)
+		for j := 0; j < i; j++ {
+			for _, r := range fc.releases(frames, j) {
+				if _, isRet := r.(*ssa.Return); !isRet && reachable(frames[j].at, r) {
+					return false
+				}
+			}
+		}
+	}
+	for _, r := range releases {
+		if r != at && reachable(at, r) && !edgeDom(b, okIdx, r) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseCompare reads a branch condition that compares two values for equality: the operands, and whether the
+// condition is true when they are equal.
+func parseCompare(cond ssa.Value) (a, b ssa.Value, equalOnTrue bool, ok bool) {
+	v, flip := stripNot(cond)
+	switch x := v.(type) {
+	case *ssa.BinOp:
+		if x.Op != token.EQL && x.Op != token.NEQ {
+			return nil, nil, false, false
+		}
+		if call, k, isCall := constTimeCompare(x); isCall {
+			cc := call.Common()
+			if len(cc.Args) != 2 {
+				return nil, nil, false, false
+			}
+			a, b = cc.Args[0], cc.Args[1]
+			equalOnTrue = (x.Op == token.EQL) == (k == 1)
+		} else {
+			a, b = x.X, x.Y
+			equalOnTrue = x.Op == token.EQL
+		}
+	case *ssa.Call:
+		cc := x.Common()
+		sc := cc.StaticCallee()
+		if sc == nil || len(cc.Args) != 2 || sc.Pkg == nil {
+			return nil, nil, false, false
+		}
+		switch sc.Pkg.Pkg.Path() + "." + sc.Name() {
+		case "strings.EqualFold", "bytes.Equal", "reflect.DeepEqual", "slices.Equal", "bytes.EqualFold":
+			a, b, equalOnTrue = cc.Args[0], cc.Args[1], true
+		default:
+			return nil, nil, false, false
+		}
+	default:
+		return nil, nil, false, false
+	}
+	if flip {
+		equalOnTrue = !equalOnTrue
+	}
+	return a, b, equalOnTrue, true
+}
+
+// constTimeCompare recognises subtle.ConstantTimeCompare(a, b) == 1 (or 0).
+func constTimeCompare(x *ssa.BinOp) (*ssa.Call, int64, bool) {
+	for _, p := range [][2]ssa.Value{{x.X, x.Y}, {x.Y, x.X}} {
+		call, ok := p[0].(*ssa.Call)
+		k, ok2 := p[1].(*ssa.Const)
+		if !ok || !ok2 || k.Value == nil || k.Value.Kind() != constant.Int {
+			continue
+		}
+		sc := call.Common().StaticCallee()
+		if sc == nil || sc.Pkg == nil || sc.Pkg.Pkg.Path() != "crypto/subtle" || sc.Name() != "ConstantTimeCompare" {
+			continue
+		}
+		n, exact := constant.Int64Val(k.Value)
+		if exact && (n == 0 || n == 1) {
+			return call, n, true
+		}
+	}
+	return nil, 0, false
+}
+
+// callBranched: a call that takes both an identity value and the data, and whose result decides a branch.
+func (fc *flowCtx) callBranched(frames []frame, i int) bool {
+	fr := frames[i]
+	skip := map[ssa.CallInstruction]bool{}
+	if i == 0 {
+		for _, c := range fc.fluent {
+			skip[c] = true
+		}
+	}
+	for _, b := range fr.fn.Blocks {
+		for _, in := range b.Instrs {
+			c, ok := in.(*ssa.Call)
+			if !ok || skip[c] || ssa.Instruction(c) == fr.at {
+				continue
+			}
+			hasID, hasData := false, false
+			for _, v := range operands(c.Common()) {
+				hasID = hasID || fc.rel(frames, i, v, kIdent, c, 0)
+				hasData = hasData || fc.rel(frames, i, v, kData, c, 0)
+			}
+			if hasID && hasData && branchedOn(c, 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// branchedOn reports whether the value (or something computed from it a few steps on) is a branch condition.
+func branchedOn(v ssa.Value, depth int) bool {
+	if depth > 4 || v.Referrers() == nil {
+		return false
+	}
+	for _, r := range *v.Referrers() {
+		switch x := r.(type) {
+		case *ssa.If:
+			return true
+		case *ssa.Extract, *ssa.UnOp, *ssa.BinOp, *ssa.Phi, *ssa.Convert, *ssa.ChangeType:
+			if val, ok := x.(ssa.Value); ok && branchedOn(val, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ---- release points ----
+
+// releases lists the instructions of frame i that can hand the loaded object (or anything made from it) on:
+// a return that carries it, a call that may write it to a response or change it, a closure that captures it.
+func (fc *flowCtx) releases(frames []frame, i int) []ssa.Instruction {
+	fr := frames[i]
+	skip := map[ssa.Instruction]bool{fr.at: true}
+	if i == 0 {
+		for _, c := range fc.fluent {
+			skip[c] = true
+		}
+	}
+	var out []ssa.Instruction
+	for _, b := range fr.fn.Blocks {
+		for _, in := range b.Instrs {
+			if skip[in] {
+				continue
+			}
+			switch x := in.(type) {
+			case *ssa.Return:
+				for _, r := range x.Results {
+					if !isErrorType(r.Type()) && fc.relRelease(frames, i, r, x, 0) {
+						out = append(out, x)
+						break
+					}
+				}
+			case *ssa.MakeClosure:
+				for _, bv := range x.Bindings {
+					if fc.relRelease(frames, i, bv, x, 0) {
+						out = append(out, x)
+						break
+					}
+				}
+			case ssa.CallInstruction:
+				if !fc.releasingCall(x) {
+					continue
+				}
+				for k, v := range operands(x.Common()) {
+					if k == 0 && fc.libraryHandle(x, v) {
+						continue
+					}
+					if fc.relRelease(frames, i, v, in, 0) {
+						out = append(out, in)
+						break
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// libraryHandle reports whether v is the receiver of a method call and a value of a named type of a library
+// (a request context, a response writer, a database handle) whose only link to the data is through labels an
+// unknown call left on it. Such a handle is not the loaded object, so a call on it hands nothing on.
+func (fc *flowCtx) libraryHandle(c ssa.CallInstruction, v ssa.Value) bool {
+	if !fc.c.calleeOf(c.Common()).hasRecv {
+		return false
+	}
+	t := v.Type()
+	if p, ok := types.Unalias(t).(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	n, ok := types.Unalias(t).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil || fc.c.modPkgs[n.Obj().Pkg()] {
+		return false
+	}
+	ls := fc.c.labels(v)
+	for _, l := range ls {
+		if l.Origin == fc.f.Origin && !l.ViaUnknown {
+			return false // the data itself, not a trace of it
+		}
+	}
+	return true
+}
+
+// relRelease reports whether a value carries the data in a way that matters when it is handed on: an error and
+// a message made from one do not, and the elements of a map or slice literal are looked at one by one.
+func (fc *flowCtx) relRelease(frames []frame, i int, v ssa.Value, use ssa.Instruction, depth int) bool {
+	if v == nil || depth > maxWalk {
+		return false
+	}
+	for {
+		switch x := v.(type) {
+		case *ssa.MakeInterface:
+			v = x.X
+			continue
+		case *ssa.ChangeType:
+			v = x.X
+			continue
+		case *ssa.ChangeInterface:
+			v = x.X
+			continue
+		}
+		break
+	}
+	if isErrorType(v.Type()) {
+		return false
+	}
+	if call, ok := v.(*ssa.Call); ok {
+		cc := call.Common()
+		if cc.IsInvoke() && cc.Method.Name() == "Error" && len(cc.Args) == 0 && isErrorType(cc.Value.Type()) {
+			return false
+		}
+	}
+	switch x := v.(type) {
+	case *ssa.MakeMap:
+		if x.Referrers() != nil {
+			for _, r := range *x.Referrers() {
+				if mu, ok := r.(*ssa.MapUpdate); ok && mu.Map == ssa.Value(x) {
+					if fc.relRelease(frames, i, mu.Value, use, depth+1) || fc.relRelease(frames, i, mu.Key, use, depth+1) {
+						return true
+					}
+				} else if !ok {
+					return fc.rel(frames, i, v, kData, use, 0) // the map goes elsewhere: take its labels
+				}
+			}
+			return false
+		}
+	case *ssa.Slice:
+		if al, ok := x.X.(*ssa.Alloc); ok && al.Referrers() != nil {
+			if elems, ok := arrayElements(al); ok {
+				for _, e := range elems {
+					if fc.relRelease(frames, i, e, use, depth+1) {
+						return true
+					}
+				}
+				return false
+			}
+		}
+	}
+	return fc.rel(frames, i, v, kData, use, 0)
+}
+
+// arrayElements returns the values stored into the elements of a local array (a variadic argument list or a
+// slice literal). It reports false when the array is used in any other way.
+func arrayElements(al *ssa.Alloc) ([]ssa.Value, bool) {
+	var out []ssa.Value
+	for _, r := range *al.Referrers() {
+		switch x := r.(type) {
+		case *ssa.IndexAddr:
+			for _, rr := range *x.Referrers() {
+				st, ok := rr.(*ssa.Store)
+				if !ok || st.Addr != ssa.Value(x) {
+					return nil, false
+				}
+				out = append(out, st.Val)
+			}
+		case *ssa.Slice:
+		default:
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// releasingCall reports whether a call may write what it is given to a response, store it or change it. A call
+// of a function with a body is followed by the analysis, but what it does with the data is out of sight here,
+// so it counts. The standard library counts only where the catalog knows a response write or a serializer;
+// logging and plain value functions do not.
+func (fc *flowCtx) releasingCall(c ssa.CallInstruction) bool {
+	cc := c.Common()
+	if _, ok := cc.Value.(*ssa.Builtin); ok {
+		return false
+	}
+	if len(fc.c.tr.Targets(c)) > 0 {
+		return true
+	}
+	n := fc.c.calleeOf(cc)
+	if !n.ok {
+		return true
+	}
+	t := &fc.c.t.Taint
+	for _, row := range t.MatchAll("sinks", n.pkg, n.recv, n.name) {
+		switch row.Class {
+		case "log":
+			return false
+		case "xss_html", "xss_context", "xss_text_template", "xss_write", "template", "redirect":
+			return true
+		}
+	}
+	if len(t.MatchAll("serializers", n.pkg, n.recv, n.name)) > 0 || len(t.MatchAll("persist", n.pkg, n.recv, n.name)) > 0 {
+		return true
+	}
+	if !fc.c.modPkgs[n.tpkg] && isStdPath(n.pkg) {
+		return false
+	}
+	return true
+}
+
+func isStdPath(p string) bool {
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '/':
+			return true
+		case '.':
+			return false
+		}
+	}
+	return true
+}
+
+// ---- the object_id flow ----
+
+// objectID turns an object_id engine flow into a fact, or nil when its source is not an id.
+func (c *ctx) objectID(f *taint.Flow) *facts.Flow {
+	if !c.idSource(f) {
+		return nil
+	}
+	ff := c.base(f)
+	id := c.identityOf(f).String()
+	ff.Identity = &id
+	return ff
+}
+
+// base copies the parts of an engine flow every object fact has.
+func (c *ctx) base(f *taint.Flow) *facts.Flow {
+	hops := make([]facts.Hop, len(f.Hops))
+	copy(hops, f.Hops)
+	return &facts.Flow{Class: f.Class, Source: f.Source, Sink: f.Sink, Hops: hops, Resolution: f.Resolution, ViaUnknown: f.ViaUnknown}
+}
+
+// ---- id-like names ----
+
+// isIDName reports whether a name contains the whole word id, ids, uid, uuid or guid (words split at an
+// underscore, a hyphen or a lower-to-upper camel boundary, as in checks/idor.py).
+func isIDName(name string) bool {
+	var words []string
+	var cur []rune
+	rs := []rune(name)
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for i, r := range rs {
+		if r == '_' || r == '-' {
+			flush()
+			continue
+		}
+		if i > 0 && unicode.IsUpper(r) && (unicode.IsLower(rs[i-1]) || unicode.IsDigit(rs[i-1])) {
+			flush()
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	for _, w := range words {
+		switch w {
+		case "id", "ids", "uid", "uuid", "guid":
+			return true
+		}
+	}
+	return false
+}
+
+// idSource decides whether a flow's source is an id: a path parameter, or a named value or bound field whose
+// name is id-like. A source whose name cannot be told is kept.
+func (c *ctx) idSource(f *taint.Flow) bool {
+	o := f.Origin
+	if o == nil {
+		return true
+	}
+	if o.ObjectID {
+		return true
+	}
+	if f.Source.Name != nil {
+		return isIDName(*f.Source.Name)
+	}
+	if o.Bind {
+		names, complete := c.boundFieldNames(f)
+		if complete && len(names) > 0 {
+			for _, n := range names {
+				if isIDName(n) {
+					return true
+				}
+			}
+			return false
+		}
+		return true
+	}
+	api := strings.ToLower(f.Source.API)
+	return !strings.Contains(api, "header") && !strings.Contains(api, "cookie")
+}
+
+// boundFieldNames collects the names (and tag names) of the struct fields a sink argument is read from. It is
+// complete only when every value that makes up the argument is a constant, a field read or a call without a
+// body of such values; any other value makes it incomplete.
+func (c *ctx) boundFieldNames(f *taint.Flow) (names []string, complete bool) {
+	site, ok := f.Site.(ssa.CallInstruction)
+	if !ok || site == nil {
+		return nil, false
+	}
+	v, ok := operand(site.Common(), f.SSAArg)
+	if !ok {
+		return nil, false
+	}
+	set := map[string]bool{}
+	complete = true
+	seen := map[ssa.Value]bool{}
+	var walk func(v ssa.Value, depth int)
+	walk = func(v ssa.Value, depth int) {
+		if v == nil || !complete {
+			return
+		}
+		if depth > maxWalk+4 || seen[v] {
+			if depth > maxWalk+4 {
+				complete = false
+			}
+			return
+		}
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.Const:
+		case *ssa.FieldAddr:
+			addFieldNames(set, x.X.Type(), x.Field)
+		case *ssa.Field:
+			addFieldNames(set, x.X.Type(), x.Field)
+		case *ssa.UnOp:
+			if x.Op == token.MUL {
+				if al, ok := x.X.(*ssa.Alloc); ok {
+					for _, r := range *al.Referrers() {
+						if st, ok := r.(*ssa.Store); ok && st.Addr == ssa.Value(al) {
+							walk(st.Val, depth+1)
+						}
+					}
+					return
+				}
+			}
+			walk(x.X, depth+1)
+		case *ssa.Convert:
+			walk(x.X, depth+1)
+		case *ssa.ChangeType:
+			walk(x.X, depth+1)
+		case *ssa.MakeInterface:
+			walk(x.X, depth+1)
+		case *ssa.ChangeInterface:
+			walk(x.X, depth+1)
+		case *ssa.TypeAssert:
+			walk(x.X, depth+1)
+		case *ssa.Extract:
+			walk(x.Tuple, depth+1)
+		case *ssa.Phi:
+			for _, e := range x.Edges {
+				walk(e, depth+1)
+			}
+		case *ssa.BinOp:
+			walk(x.X, depth+1)
+			walk(x.Y, depth+1)
+		case *ssa.Slice:
+			if al, ok := x.X.(*ssa.Alloc); ok {
+				if elems, ok := arrayElements(al); ok {
+					for _, e := range elems {
+						walk(e, depth+1)
+					}
+					return
+				}
+			}
+			complete = false
+		case *ssa.Call:
+			cc := x.Common()
+			if sc := cc.StaticCallee(); sc != nil && len(sc.Blocks) == 0 {
+				for _, a := range operands(cc) {
+					walk(a, depth+1)
+				}
+				return
+			}
+			complete = false
+		default:
+			complete = false
+		}
+	}
+	walk(v, 0)
+	return sortedKeys(set), complete
+}
+
+// addFieldNames records the name and the tag names of field idx of the struct behind t.
+func addFieldNames(set map[string]bool, t types.Type, idx int) {
+	st := structOf(t)
+	if st == nil || idx < 0 || idx >= st.NumFields() {
+		return
+	}
+	set[st.Field(idx).Name()] = true
+	tag := st.Tag(idx)
+	for _, key := range []string{"json", "form", "uri", "query", "param", "params", "xml", "yaml", "mapstructure", "header"} {
+		if v, ok := lookupTag(tag, key); ok {
+			if name := strings.Split(v, ",")[0]; name != "" && name != "-" {
+				set[name] = true
+			}
+		}
+	}
+}

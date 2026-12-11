@@ -45,6 +45,8 @@ type Flow struct {
 	Row  tables.Row
 	// SinkFn is the function that contains the sink, Site the call or conversion, and SSAArg the index of the
 	// sink argument among the call's arguments (receiver first for a method call).
+	// Origin is the source label's origin (object flows use it to find the labels of the same data).
+	Origin *Origin         `json:"-"`
 	SinkFn *ssa.Function   `json:"-"`
 	Site   ssa.Instruction `json:"-"`
 	SSAArg int
@@ -54,12 +56,19 @@ type Flow struct {
 
 // Result is the outcome of a run.
 type Result struct {
+	// Flows holds the flows of every class except object_id and model_write.
 	Flows []Flow
+	// ObjectFlows holds the object_id and model_write flows (data-access and persist sinks): the object package
+	// turns them into facts, so they never reach Emit.
+	ObjectFlows []Flow
 	// Limited lists the declared functions whose analysis did not finish (budget or failure), with the reason.
 	Limited []facts.LimitedFunction
 	Facts   *Values
 	// Panic is the first line of a panic that stopped the run, if any.
 	Panic string
+
+	w       *world // only for the call graph accessors
+	callers map[*ssa.Function][]ssa.CallInstruction
 }
 
 // Values gives access to the labels of SSA values after a run.
@@ -132,6 +141,7 @@ type world struct {
 	origins      map[string]*Origin
 	sinkPts      map[sinkKey]*SinkPoint
 	flows        map[flowKey]*Flow
+	objFlows     map[flowKey]*Flow
 	sums         map[*ssa.Function]*Summary
 	vals         map[*ssa.Function]map[ssa.Value][]Label
 	ptrPathCache map[types.Type][]string
@@ -159,7 +169,7 @@ type world struct {
 
 func newWorld(r *ssair.Result, t *tables.Tables, b Budget, h hooks) *world {
 	return &world{r: r, t: t, b: b, h: h, relPts: map[relKey]*SinkPoint{}, origins: map[string]*Origin{}, sinkPts: map[sinkKey]*SinkPoint{},
-		flows: map[flowKey]*Flow{}, sums: map[*ssa.Function]*Summary{}, vals: map[*ssa.Function]map[ssa.Value][]Label{},
+		flows: map[flowKey]*Flow{}, objFlows: map[flowKey]*Flow{}, sums: map[*ssa.Function]*Summary{}, vals: map[*ssa.Function]map[ssa.Value][]Label{},
 		ptrPathCache: map[types.Type][]string{}, anchored: map[string]bool{}, globalInit: map[*ssa.Global]ssa.Value{},
 		modPkgs: map[*types.Package]bool{}, nodeIdx: map[*ssa.Function]int{}, sites: map[ssa.CallInstruction]*siteInfo{},
 		gcells: map[*ssa.Global]*LabelSet{}, gdirty: map[*ssa.Global]bool{}, greaders: map[*ssa.Global]map[*ssa.Function]bool{},
@@ -172,8 +182,9 @@ func Run(r *ssair.Result, t *tables.Tables, b Budget) *Result { return run(r, t,
 func run(r *ssair.Result, t *tables.Tables, b Budget, h hooks) *Result {
 	w := newWorld(r, t, b, h)
 	w.solve()
-	res := &Result{Facts: &Values{m: w.vals}, Panic: w.panicText}
-	res.Flows = w.sortedFlows()
+	res := &Result{Facts: &Values{m: w.vals}, Panic: w.panicText, w: w}
+	res.Flows = w.sortedFlows(w.flows)
+	res.ObjectFlows = w.sortedFlows(w.objFlows)
 	res.Limited = w.limited()
 	return res
 }
@@ -480,7 +491,7 @@ func (w *world) declPoint(fn *ssa.Function) (*string, *int) {
 	return idp, clp
 }
 
-func (w *world) sourceLabel(kind, api string, in ssa.Instruction, fn *ssa.Function, name *string, stub bool) *Label {
+func (w *world) sourceLabel(kind, api string, in ssa.Instruction, fn *ssa.Function, name *string, stub bool, row tables.Row) *Label {
 	file, line, col := w.point(in.Pos())
 	key := fmt.Sprintf("s|%s|%s|%s:%d:%d|", kind, api, file, line, col)
 	if name != nil {
@@ -491,7 +502,7 @@ func (w *world) sourceLabel(kind, api string, in ssa.Instruction, fn *ssa.Functi
 	}
 	fid, cl := w.declPoint(fn)
 	o := w.intern(&Origin{Kind: OriginSource, SourceKind: kind, API: api, Name: name, File: file, Line: line, Col: col,
-		Function: fid, ClosureLine: cl, key: key})
+		Function: fid, ClosureLine: cl, key: key, At: in, ObjectID: row.ObjectID, Bind: strings.HasPrefix(row.Yields, "arg:")})
 	return &Label{Origin: o, Stub: stub}
 }
 
@@ -503,7 +514,7 @@ func (w *world) identityOrigin(row tables.Row, api string, in ssa.Instruction, f
 	}
 	fid, cl := w.declPoint(fn)
 	return w.intern(&Origin{Kind: OriginIdentity, API: api, File: file, Line: line, Function: fid, ClosureLine: cl,
-		VerifiedBy: row.VerifiedBy, key: key})
+		VerifiedBy: row.VerifiedBy, key: key, At: in})
 }
 
 func (w *world) sinkPoint(fn *ssa.Function, site ssa.Instruction, row tables.Row, bit ClassSet, api string, disp, ssaArg int, stub bool) *SinkPoint {
@@ -544,7 +555,11 @@ func (w *world) addFlow(l *Label, pt *SinkPoint) {
 		return
 	}
 	k := flowKey{l.Origin, pt}
-	old := w.flows[k]
+	store := w.flows
+	if pt.Bit == bitObjectID || pt.Bit == bitModelWrite {
+		store = w.objFlows
+	}
+	old := store[k]
 	if old != nil {
 		better := false
 		switch {
@@ -571,7 +586,7 @@ func (w *world) addFlow(l *Label, pt *SinkPoint) {
 		Source: facts.FlowSource{Kind: o.SourceKind, Name: o.Name, API: o.API, File: o.File, Line: o.Line,
 			Function: o.Function, ClosureLine: o.ClosureLine},
 		Sink:       facts.FlowSink{Arg: arg, API: pt.API, File: pt.File, Line: pt.Line, Function: fid, ClosureLine: cl},
-		Resolution: "type", ViaUnknown: l.ViaUnknown, srcCol: o.Col, When: pt.When, Row: pt.Row, SinkFn: pt.Fn, Site: pt.Site, SSAArg: pt.SSAArg,
+		Resolution: "type", ViaUnknown: l.ViaUnknown || pt.ByName, Origin: o, srcCol: o.Col, When: pt.When, Row: pt.Row, SinkFn: pt.Fn, Site: pt.Site, SSAArg: pt.SSAArg,
 	}
 	if l.Stub || pt.Stub {
 		f.Resolution = "name"
@@ -579,12 +594,12 @@ func (w *world) addFlow(l *Label, pt *SinkPoint) {
 	for _, h := range l.hops.forward() {
 		f.Hops = append(f.Hops, facts.Hop{File: h.file, Line: h.line, Note: h.note})
 	}
-	w.flows[k] = f
+	store[k] = f
 }
 
-func (w *world) sortedFlows() []Flow {
-	out := make([]Flow, 0, len(w.flows))
-	for _, f := range w.flows {
+func (w *world) sortedFlows(m map[flowKey]*Flow) []Flow {
+	out := make([]Flow, 0, len(m))
+	for _, f := range m {
 		out = append(out, *f)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return cmpFlow(&out[i], &out[j]) < 0 })

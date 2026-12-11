@@ -231,7 +231,7 @@ func (a *fa) fieldSource(in ssa.Instruction, base ssa.Value, field int, out *Fac
 	}
 	stub := a.w.r.Stubbed[n.Obj().Pkg()]
 	for _, i := range rows {
-		out.L.Add("", a.w.sourceLabel(all[i].Kind, api, in, a.fn, nil, stub))
+		out.L.Add("", a.w.sourceLabel(all[i].Kind, api, in, a.fn, nil, stub, all[i]))
 	}
 }
 

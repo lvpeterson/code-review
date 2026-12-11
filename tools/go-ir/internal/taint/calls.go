@@ -258,7 +258,7 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 		}
 		pt := a.w.relocate(e.Pt, c, a.fn, ssaArg)
 		for _, pm := range a.readAtSub(exp[idx], e.L.Origin.Sub) {
-			a.deliver(a.combine(pm.l, e.L, rec), pt)
+			a.deliver(a.combine(pm.l, e.L, rec), pt, pm.path)
 		}
 	}
 }
@@ -293,9 +293,12 @@ func (a *fa) writeBack(f *Fact, t types.Type, ls *LabelSet) {
 }
 
 // deliver records that a label reaches a sink.
-func (a *fa) deliver(l *Label, pt *SinkPoint) {
+func (a *fa) deliver(l *Label, pt *SinkPoint, path string) {
 	if l.Cleaned&pt.Bit != 0 {
 		return
+	}
+	if pt.Bit == bitModelWrite && path != "" {
+		return // only the whole object counts: copying selected fields into another value is not a write of the request
 	}
 	switch l.Origin.Kind {
 	case OriginSource:
@@ -309,7 +312,7 @@ func (a *fa) checkSink(pt *SinkPoint, f *Fact) {
 	if f.empty() {
 		return
 	}
-	a.expand(f).each(func(_ string, l *Label) { a.deliver(l, pt) })
+	a.expand(f).each(func(p string, l *Label) { a.deliver(l, pt, p) })
 }
 
 // ---- calls to functions without a body: the catalog ----
@@ -349,6 +352,9 @@ func (a *fa) applyNoBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTy
 		for _, row := range t.MatchAll("sinks", id.pkg, id.recv, id.name) {
 			matched = true
 			a.applySink(c, id, row, args, off)
+		}
+		if a.applyObjectSinks(c, id, args, off) {
+			matched = true
 		}
 		sanitized := false
 		for _, row := range t.MatchAll("sanitizers", id.pkg, id.recv, id.name) {
@@ -410,7 +416,7 @@ func (a *fa) keyName(row tables.Row, args []*Fact, off int, c ssa.CallInstructio
 }
 
 func (a *fa) applySource(c ssa.CallInstruction, id calleeID, row tables.Row, args []*Fact, off int, res []*Fact) {
-	l := a.w.sourceLabel(row.Kind, id.api, c, a.fn, a.keyName(row, args, off, c), id.stub)
+	l := a.w.sourceLabel(row.Kind, id.api, c, a.fn, a.keyName(row, args, off, c), id.stub, row)
 	switch {
 	case row.Yields == "result" || row.Yields == "":
 		for i, t := range a.resTypes(c) {

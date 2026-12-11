@@ -113,6 +113,13 @@ func Emit(r *ssair.Result, res *Result, t *tables.Tables) []facts.Flow {
 		}
 		out = append(out, ff)
 	}
+	SortFlows(out)
+	return out
+}
+
+// SortFlows orders fact flows by sink file, sink line, class, source file and source line. The sort is stable,
+// so flows that tie keep their order.
+func SortFlows(out []facts.Flow) {
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := &out[i], &out[j]
 		if a.Sink.File != b.Sink.File {
@@ -129,6 +136,17 @@ func Emit(r *ssair.Result, res *Result, t *tables.Tables) []facts.Flow {
 		}
 		return a.Source.Line < b.Source.Line
 	})
+}
+
+// LimitAll adds every declared function to the limited list with the reason and adds one note. It is for a
+// failure of a later stage (the object facts) that cannot say which functions it covered.
+func LimitAll(r *ssair.Result, out Output, reason, text string) Output {
+	var lim []facts.LimitedFunction
+	for _, d := range r.Declarations() {
+		lim = append(lim, facts.LimitedFunction{Function: d.ID, File: d.File, StartLine: d.StartLine, EndLine: d.EndLine, Reason: reason})
+	}
+	out.Limited = mergeLimited(out.Limited, lim)
+	out.Notes = append(out.Notes, limitNote(r, reason, lim, text))
 	return out
 }
 
@@ -145,6 +163,9 @@ type Output struct {
 	Flows   []facts.Flow
 	Limited []facts.LimitedFunction
 	Notes   []string
+	// Result is the engine's own result (nil when the run failed outside the engine): the object package reads
+	// the object flows and the labels of values from it.
+	Result *Result
 }
 
 // Analyze runs the taint engine and Emit under a guard. A budget that runs out or a panic keeps the flows
@@ -159,6 +180,7 @@ func Analyze(r *ssair.Result, t *tables.Tables, o Options) (out Output) {
 		}
 	}()
 	res = run(r, t, o.Budget, hooks{beforeAnalyze: o.BeforeAnalyze})
+	out.Result = res
 	out.Flows = Emit(r, res, t)
 	out.Limited = mergeLimited(r.Limited, res.Limited)
 	if len(res.Limited) > 0 {

@@ -154,6 +154,13 @@ type Origin struct {
 	ClosureLine *int
 	VerifiedBy  string // identity rows: "err_or_valid" or ""
 
+	// Sources and identity rows: the call that creates the label (its Parent is the function that reads it).
+	// ObjectID is true for a catalog source marked as a path-parameter read; Bind for a source that fills the
+	// pointee of an argument (a bind call). Yields is the row's yields value.
+	At       ssa.Instruction
+	ObjectID bool
+	Bind     bool
+
 	// Parameters: the function, the parameter index (free variables come after the parameters) and the
 	// path below the parameter this origin stands for.
 	Fn    *ssa.Function

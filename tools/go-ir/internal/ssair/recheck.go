@@ -306,8 +306,10 @@ func (m *moduleImporter) Import(path string) (*types.Package, error) {
 }
 
 // hasSource reports whether a loaded package was found on disk.
+// A package go list could not find has no name; go/packages may still attach the file named in its error (a file
+// of the importer) to it, so a package without a name has no source.
 func hasSource(p *packages.Package) bool {
-	return len(p.GoFiles)+len(p.CompiledGoFiles)+len(p.Syntax) > 0
+	return p.Name != "" && len(p.GoFiles)+len(p.CompiledGoFiles)+len(p.Syntax) > 0
 }
 
 // empty returns a complete package with no members, one per path and load.

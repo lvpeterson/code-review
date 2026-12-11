@@ -17,6 +17,7 @@ import (
 
 	"github.com/appsec-review/go-ir/internal/facts"
 	"github.com/appsec-review/go-ir/internal/load"
+	"github.com/appsec-review/go-ir/internal/object"
 	"github.com/appsec-review/go-ir/internal/routes"
 	"github.com/appsec-review/go-ir/internal/ssair"
 	"github.com/appsec-review/go-ir/internal/tables"
@@ -118,6 +119,8 @@ func runFactsTo(out io.Writer, args []string, fault func(fn *ssa.Function, n int
 		RootWrappers:      orEmpty(rs.Wrappers),
 		Notes:             orEmpty(notes),
 		Flows:             tout.Flows,
+		Structs:           tout.Structs,
+		Responses:         tout.Responses,
 		LimitedFunctions:  tout.Limited,
 	}
 	if err := writeDocument(out, doc); err != nil {
@@ -125,6 +128,13 @@ func runFactsTo(out io.Writer, args []string, fault func(fn *ssa.Function, n int
 		return 1
 	}
 	return 0
+}
+
+// analysis is the taint output plus the object facts built from it.
+type analysis struct {
+	taint.Output
+	Structs   []facts.Struct
+	Responses []facts.Response
 }
 
 // taintBudget turns the flags into a budget. The time limit is per module: a scan root with several modules
@@ -142,10 +152,10 @@ func taintBudget(seconds, steps, modules int) taint.Budget {
 
 // analyzeTaint builds the SSA program and runs the taint engine. Whatever goes wrong in either, the facts that
 // do not depend on it (routes, auth) are still printed: the failure becomes limited functions and a note.
-func analyzeTaint(prog *load.Program, tbl *tables.Tables, seconds, steps int, fault func(fn *ssa.Function, n int)) (out taint.Output) {
+func analyzeTaint(prog *load.Program, tbl *tables.Tables, seconds, steps int, fault func(fn *ssa.Function, n int)) (out analysis) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			out = taint.Output{Notes: []string{fmt.Sprintf("taint analysis failed: %v", rec)}}
+			out = analysis{Output: taint.Output{Notes: []string{fmt.Sprintf("taint analysis failed: %v", rec)}}}
 			for _, f := range prog.Functions() {
 				out.Limited = append(out.Limited, facts.LimitedFunction{Function: f.ID, File: f.File, StartLine: f.StartLine,
 					EndLine: f.EndLine, Reason: "analysis failed"})
@@ -154,8 +164,26 @@ func analyzeTaint(prog *load.Program, tbl *tables.Tables, seconds, steps int, fa
 	}()
 	r := ssair.Build(prog)
 	// the clock starts when the engine does: building the SSA program is not part of the taint budget
-	out = taint.Analyze(r, tbl, taint.Options{Budget: taintBudget(seconds, steps, len(prog.Modules)), BeforeAnalyze: fault})
+	out.Output = taint.Analyze(r, tbl, taint.Options{Budget: taintBudget(seconds, steps, len(prog.Modules)), BeforeAnalyze: fault})
 	out.Notes = append(append([]string{}, r.Notes...), out.Notes...)
+	return addObjects(r, tbl, out)
+}
+
+// addObjects adds the object facts. A failure keeps the taint facts, drops the object facts and lists every
+// function as limited (the object analysis cannot say which it covered), so nothing passes as clean.
+func addObjects(r *ssair.Result, tbl *tables.Tables, in analysis) (out analysis) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			out = in
+			out.Output = taint.LimitAll(r, in.Output, "analysis failed", fmt.Sprintf("object analysis: %v", rec))
+		}
+	}()
+	res := object.Run(r, in.Result, tbl)
+	out = in
+	out.Flows = append(append([]facts.Flow(nil), in.Flows...), res.Flows...)
+	taint.SortFlows(out.Flows)
+	out.Structs, out.Responses = res.Structs, res.Responses
+	out.Notes = append(append([]string(nil), in.Notes...), res.Notes...)
 	return out
 }
 

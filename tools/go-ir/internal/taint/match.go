@@ -20,6 +20,7 @@ type calleeID struct {
 	variadic bool
 	nparams  int // parameters without the receiver
 	stub     bool
+	tpkg     *types.Package
 }
 
 func (w *world) identifyObj(obj *types.Func) calleeID {
@@ -31,7 +32,7 @@ func (w *world) identifyObj(obj *types.Func) calleeID {
 		return calleeID{}
 	}
 	id := calleeID{ok: true, pkg: obj.Pkg().Path(), name: obj.Name(), variadic: sig.Variadic(), nparams: sig.Params().Len(),
-		stub: w.r.Stubbed[obj.Pkg()]}
+		stub: w.r.Stubbed[obj.Pkg()], tpkg: obj.Pkg()}
 	pkgName := obj.Pkg().Name()
 	if rv := sig.Recv(); rv != nil {
 		id.hasRecv = true
