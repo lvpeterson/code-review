@@ -27,7 +27,10 @@ from languages.go.frontend_common import (_assign_pairs, _bare, _imports, _is_ge
 from languages.go.frontend_flow import after_early_exit
 from languages.go.frontend_frameworks import (_GROUP_KINDS, _SUPPORTED, FrameworkOps,
                                               _router_origin, _type_origin)
+from languages.go.frontend_objects import extract_objects
 from languages.go.frontend_servers import ServerOps
+from languages.go.frontend_taint import Index as _TaintIndex
+from languages.go.frontend_taint import analyze as _analyze_taint
 from languages.go.tables import load_tables
 
 PRODUCER = "frontend_ts"
@@ -742,14 +745,31 @@ class _Scan(FrameworkOps, ServerOps):
         self._propagate_incomplete()
         self._clear_cross_function_seq()
         self._finish_grpc()
+        flows, structs, responses, limited = self._taint(files)
         return {
             "schema_version": 2, "producer": PRODUCER, "go_version": None,
             "modules": self.modules, "unresolved_modules": [], "diagnostics": self.diagnostics,
             "functions": list(self.tbl.functions.values()), "routers": self.routers,
             "routes": self.routes, "middleware_uses": self.uses,
             "root_wrappers": self.wrappers, "notes": self.notes,
-            "flows": [], "structs": [], "responses": [], "limited_functions": [],
+            "flows": flows, "structs": structs, "responses": responses, "limited_functions": limited,
         }
+
+    def _taint(self, files: list) -> tuple[list, list, list, list]:
+        """Single-function flows and object facts (``frontend_taint``, ``frontend_objects``). A failure of the
+        whole analysis lists every function as limited instead of reporting nothing."""
+        try:
+            index = _TaintIndex(files)
+            flows, limited, diags = _analyze_taint(index)
+            self.diagnostics.extend(diags)
+            structs, responses = extract_objects(self.root, self.dirs, index=index)
+            return flows, structs, responses, limited
+        except Exception as exc:  # never raise: degrade to a diagnostic and limited functions
+            self.diagnostics.append(f"taint analysis failed ({type(exc).__name__})")
+            limited = [{"function": f["id"], "file": f["file"], "start_line": f["start_line"],
+                        "end_line": f["end_line"], "reason": "analysis failed"}
+                       for f in self.tbl.functions.values()]
+            return [], [], [], limited
 
 
 def extract_facts(root: Path, dirs: list[str] | None = None) -> dict:

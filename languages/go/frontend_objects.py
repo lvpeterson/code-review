@@ -1,0 +1,293 @@
+"""Degraded Go front end: struct and response facts (no types).
+
+``extract_objects`` lists the module structs that a request bind, a ``persist`` or ``data_access`` call or a
+``serializers`` call uses, plus the structs their fields refer to (3 levels), and one response fact per serialized
+struct. Types come from declared variables, parameters, fields, composite literals and the result types of
+functions of the same package.
+
+A serialized value whose struct cannot be named (an untyped variable, a call result, a map built elsewhere) is
+reported against EVERY persisted struct of the scan, never dropped: a response that may leak a persisted model
+must not disappear because the front end could not see its type. Literals and values the syntax shows are
+strings or numbers are not reported.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from tree_sitter import Node
+
+from languages.go.frontend_common import _line, _str, _t, _walk
+from languages.go.frontend_taint import (Decl, DeclAnalyzer, FileInfo, Index, PkgInfo, TRef, _Budget, _strip)
+
+_MAX_DEPTH = 3
+_TAG_RE = re.compile(r'(\w+):"((?:[^"\\]|\\.)*)"')
+_PERSIST_TAGS = ("gorm", "db", "bson")
+
+
+def _tags(fd: Node) -> dict[str, str]:
+    tag = fd.child_by_field_name("tag")
+    if tag is None:
+        return {}
+    raw = _str(tag)
+    if raw is None:
+        raw = _t(tag).strip('`"')
+    return {k: v for k, v in _TAG_RE.findall(raw)}
+
+
+class _Objects:
+    def __init__(self, index: Index):
+        self.ix = index
+        self.persisted_targets: set = set()
+        self.used: set = set()                 # (dir, name)
+
+    # -- struct lookup
+    def struct_node(self, dirname: str, name: str):
+        pkg = self.ix.pkgs.get(dirname)
+        ent = pkg.types.get(name) if pkg else None
+        if ent is None:
+            return None
+        ty = ent[0].child_by_field_name("type")
+        return (ent[0], ent[1], pkg) if ty is not None and ty.type == "struct_type" else None
+
+    def refs(self, da: DeclAnalyzer, node: Node | None, depth: int = 0) -> tuple[set, bool]:
+        """(structs found, unresolved) for a value."""
+        found: set = set()
+        if node is None:
+            return found, False
+        n = _strip(node)
+        t = n.type
+        if t in ("interpreted_string_literal", "raw_string_literal", "int_literal", "float_literal",
+                 "rune_literal", "true", "false", "nil", "binary_expression"):
+            return found, False
+        if t == "composite_literal":
+            tn = n.child_by_field_name("type")
+            tr = da.underlying(da.tref(tn)) if tn is not None else None
+            if tr is not None and tr.kind == "local" and self.struct_node(tr.a, tr.b):
+                return {(tr.a, tr.b)}, False
+            if tr is not None and tr.kind in ("slice", "map") and tr.elem is not None:
+                f, u = self._peel(da, tr)
+                if not u:
+                    return f, False                    # typed elements: structs or basic values
+            return self._literal_elements(da, n, depth)
+        tr = da.type_of(n)
+        if tr is None and t == "call_expression":
+            c = da.callee(n)
+            if c.name in ("Error", "String") and c.kind in ("method", "dyn"):
+                return found, False
+            if c.kind == "pkgfunc" and "." not in (c.pkg or "").split("/")[0]:
+                return found, False                    # a standard-library function result
+        return self._peel(da, tr)
+
+    def _literal_elements(self, da: DeclAnalyzer, n: Node, depth: int) -> tuple[set, bool]:
+        found: set = set()
+        unres = False
+        if depth >= _MAX_DEPTH:
+            return found, True
+        body = n.child_by_field_name("body")
+        if body is None:
+            return found, False
+        for el in body.named_children:
+            val = el
+            if el.type == "keyed_element":
+                val = el.child_by_field_name("value")
+            if val is not None and val.type == "literal_element" and val.named_children:
+                val = val.named_children[0]
+            if val is None:
+                continue
+            if val.type == "literal_value":
+                f, u = self._literal_elements(da, _Wrap(val), depth + 1)
+            else:
+                f, u = self.refs(da, val, depth + 1)
+            found |= f
+            unres = unres or u
+        return found, unres
+
+    def _peel(self, da: DeclAnalyzer, tr: TRef | None) -> tuple[set, bool]:
+        depth = 0
+        while tr is not None and depth < 6:
+            tr = da.underlying(tr)
+            if tr.kind in ("slice", "map"):
+                tr = tr.elem
+                depth += 1
+                continue
+            break
+        if tr is None:
+            return set(), True
+        if tr.kind == "local":
+            if self.struct_node(tr.a, tr.b):
+                return {(tr.a, tr.b)}, False
+            return set(), False
+        if tr.kind == "basic":
+            return set(), False
+        return set(), True
+
+
+class _Wrap:
+    """A literal_value body standing in for a composite literal (``child_by_field_name("body")``)."""
+
+    def __init__(self, body: Node):
+        self.body = body
+
+    def child_by_field_name(self, name: str):
+        return self.body if name == "body" else None
+
+
+def _struct_id(dirname: str, name: str) -> str:
+    return f"{dirname}.{name}"
+
+
+def extract_objects(root: Path, dirs: list[str] | None = None,
+                    index: Index | None = None) -> tuple[list[dict], list[dict]]:
+    """``(structs, responses)`` (schema v2) of the Go sources under ``root`` without type information."""
+    ix = index or Index.load(Path(root), dirs)
+    ob = _Objects(ix)
+    sites: list = []
+    for d in ix.decls:
+        try:
+            da = DeclAnalyzer(ix, d)
+            da.prepare()
+        except (_Budget, RecursionError, Exception):
+            continue
+        for n in da.nodes:
+            if n.type not in ("call_expression", "type_conversion_expression"):
+                continue
+            try:
+                _visit_call(ob, da, n, sites)
+            except Exception:
+                continue
+    persisted_ids = _persisted(ob)
+    responses: list = []
+    seen = set()
+    for da, n, row, c, found, unres in sites:
+        structs = set(found)
+        if unres:
+            structs |= persisted_ids
+        for sid in sorted(structs):
+            ob.used.add(sid)
+            point = da._point(n, da.api_name(c, row))
+            key = (da.fi.rel, point["line"], point["closure_line"], point["api"], sid)
+            if key in seen:
+                continue
+            seen.add(key)
+            responses.append({"api": point["api"], "file": point["file"], "line": point["line"],
+                              "function": point["function"], "closure_line": point["closure_line"],
+                              "type": _struct_id(*sid), "resolution": "name"})
+    structs = _build_structs(ob)
+    responses.sort(key=lambda r: (r["file"], r["line"], r["api"], r["type"]))
+    return structs, responses
+
+
+def _visit_call(ob: _Objects, da: DeclAnalyzer, n: Node, sites: list) -> None:
+    c = da.callee(n)
+    if c.kind not in ("pkgfunc", "method"):
+        return
+    args = da._arg_nodes(n)
+    for row in da.rows(c, "sources"):
+        y = row["yields"]
+        if y.startswith("arg:") and int(y[4:]) < len(args):
+            found, _ = ob.refs(da, args[int(y[4:])])
+            ob.used |= found
+    for sec in ("persist", "data_access"):
+        for row in da.rows(c, sec):
+            for pos in da._positions(row["args"], len(args), None):
+                found, _ = ob.refs(da, args[pos])
+                ob.used |= found
+                ob.persisted_targets |= found
+    for row in da.rows(c, "serializers"):
+        found: set = set()
+        unres = False
+        for pos in da._positions(row["args"], len(args), None):
+            f, u = ob.refs(da, args[pos])
+            found |= f
+            unres = unres or u
+        ob.used |= found
+        sites.append((da, n, row, c, found, unres))
+
+
+def _field_ref(ob: _Objects, tn: Node, fi: FileInfo, pkg: PkgInfo, da_cache: dict) -> str | None:
+    da = da_cache.get(pkg.dir)
+    if da is None:
+        first = pkg.files[0]
+        da = DeclAnalyzer(ob.ix, Decl(first.tree.root_node, first, pkg, None, "", None))
+        da_cache[pkg.dir] = da
+    tr = da.tref(tn, fi, pkg)
+    found, _ = ob._peel(da, tr)
+    return _struct_id(*sorted(found)[0]) if found else None
+
+
+def _has_persist_marks(spec: Node, fi: FileInfo, pkg: PkgInfo) -> bool:
+    ty = spec.child_by_field_name("type")
+    for fd in _walk(ty):
+        if fd.type != "field_declaration":
+            continue
+        tags = _tags(fd)
+        if any(k in tags for k in _PERSIST_TAGS):
+            return True
+        if not fd.children_by_field_name("name"):
+            tn = fd.child_by_field_name("type")
+            if tn is not None and tn.type == "qualified_type" and _t(tn.child_by_field_name("name")) == "Model":
+                alias = _t(tn.child_by_field_name("package"))
+                if "gorm" in fi.imports.get(alias, alias):
+                    return True
+    return False
+
+
+def _persisted(ob: _Objects) -> set:
+    """Struct ids of every persisted struct in the scan: marked by tag or ``gorm.Model``, or used as a target."""
+    out: set = set()
+    for pkg in ob.ix.pkgs.values():
+        for name, (spec, fi) in pkg.types.items():
+            sn = ob.struct_node(pkg.dir, name)
+            if sn is not None and ((pkg.dir, name) in ob.persisted_targets or _has_persist_marks(spec, fi, pkg)):
+                out.add((pkg.dir, name))
+    return out
+
+
+def _build_structs(ob: _Objects) -> list[dict]:
+    persisted = _persisted(ob)
+    cache: dict = {}
+    wanted: dict = {}
+    frontier = sorted(ob.used)
+    for level in range(_MAX_DEPTH + 1):
+        nxt: list = []
+        for sid in frontier:
+            if sid in wanted:
+                continue
+            sn = ob.struct_node(*sid)
+            if sn is None:
+                continue
+            wanted[sid] = sn
+            spec, fi, pkg = sn
+            for fd in _walk(spec.child_by_field_name("type")):
+                if fd.type == "field_declaration":
+                    tn = fd.child_by_field_name("type")
+                    ref = _field_ref(ob, tn, fi, pkg, cache) if tn is not None else None
+                    if ref is not None:
+                        d, _, nm = ref.rpartition(".")
+                        nxt.append((d, nm))
+        frontier = sorted(set(nxt))
+    out: list = []
+    for sid in sorted(wanted):
+        spec, fi, pkg = wanted[sid]
+        fields = []
+        for fd in _walk(spec.child_by_field_name("type")):
+            if fd.type != "field_declaration":
+                continue
+            tn = fd.child_by_field_name("type")
+            tags = _tags(fd)
+            jname = tags.get("json")
+            jhidden = jname is not None and jname.split(",")[0] == "-" and "," not in jname
+            jval = None if jname is None or jhidden else (jname.split(",")[0] or None)
+            bhidden = jhidden or tags.get("binding") == "-"
+            names = [_t(x) for x in fd.children_by_field_name("name")]
+            embedded = not names
+            if embedded:
+                names = [re.split(r"[\[\s]", _t(tn).lstrip("*"))[0].rsplit(".", 1)[-1]] if tn is not None else []
+            ref = _field_ref(ob, tn, fi, pkg, cache) if tn is not None else None
+            for nm in names:
+                fields.append({"name": nm, "json": jval, "json_hidden": jhidden, "binding_hidden": bhidden,
+                               "type_ref": ref, "embedded": embedded})
+        out.append({"id": _struct_id(*sid), "name": sid[1], "file": fi.rel, "line": _line(spec),
+                    "persisted": sid in persisted, "resolution": "name", "fields": fields})
+    return out
