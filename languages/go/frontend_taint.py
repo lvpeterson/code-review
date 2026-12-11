@@ -40,7 +40,8 @@ _SECTIONS = ("sources", "sinks", "conversions", "sanitizers", "propagators", "id
              "persist", "serializers")
 _MAX_PASSES = 40
 _GORM_PKGS = ("gorm.io/gorm", "github.com/jinzhu/gorm")
-_GORM_FILTERS = frozenset({"Where", "Not", "Or", "First", "Find", "Take", "Last", "Delete"})
+_NEGATING = re.compile(r"\bOR\b|\bNOT\b|<>|!=", re.I)
+_GORM_FILTERS = frozenset({"Where", "First", "Find", "Take", "Last", "Delete"})
 _RAW_SQL_PKGS = frozenset({"database/sql", "github.com/jmoiron/sqlx", "github.com/jackc/pgx", "github.com/jackc/pgx/pgxpool",
                            "github.com/jackc/pgx/v4", "github.com/jackc/pgx/v4/pgxpool", "github.com/jackc/pgx/v5",
                            "github.com/jackc/pgx/v5/pgxpool", "github.com/jackc/pgxpool"})
@@ -1623,7 +1624,7 @@ class DeclAnalyzer:
         elif c.kind in ("local", "dyn"):
             self._object_flows(n, c, args, [{"args": [-1], "pkg": "", "recv": None, "name": c.name}], False)
 
-    def _filter_positions(self, c: Callee, args: list, row: dict, known: bool) -> set:
+    def _filter_positions(self, n: Node, c: Callee, args: list, row: dict, known: bool) -> set:
         """Argument positions of this data-access call that are provably a filter (a WHERE condition).
 
         Anything else -- a value being written, a context, a call outside the catalog, a name-only match -- is
@@ -1632,7 +1633,24 @@ class DeclAnalyzer:
             return set()
         pkg, name = row["pkg"], row["name"]
         if pkg in _GORM_PKGS:
-            return set(range(len(args))) if name in _GORM_FILTERS else set()
+            if name not in _GORM_FILTERS:
+                return set()
+            top = n
+            while top.parent is not None and top.parent.type in ("selector_expression", "call_expression"):
+                top = top.parent
+            if re.search(r"\.(Or|Not)\s*\(", _t(top)):
+                return set()                # a chain with Or/Not is not provably a restricting filter
+            for a in args:
+                cs = self.const_str(a)
+                if cs is not None and _NEGATING.search(cs):
+                    return set()
+            ci = 0 if name == "Where" else 1       # Find/First/...(&dest, cond, args...)
+            if ci < len(args):
+                ac = _strip(args[ci])
+                if ac is not None and self.const_str(ac) is None and ac.type in (
+                        "identifier", "binary_expression", "call_expression", "selector_expression"):
+                    return set()            # a condition whose text is not a constant
+            return set(range(len(args)))
         if pkg in _RAW_SQL_PKGS:
             return self._sql_where_positions(args)
         return set()
@@ -1646,6 +1664,8 @@ class DeclAnalyzer:
             return set()
         wh = [m.start() for m in re.finditer(r"\bWHERE\b", q, re.I)]
         if len(wh) != 1:
+            return set()
+        if _NEGATING.search(q[wh[0]:]):
             return set()
         tail = q[wh[0]:]
         end = re.search(r"\b(LIMIT|OFFSET|ORDER\s+BY|GROUP\s+BY|HAVING|RETURNING|ON\s+CONFLICT|FOR\s+UPDATE|UNION|SET)\b",
@@ -1667,7 +1687,7 @@ class DeclAnalyzer:
         seen = set()
         for row in rows:
             ident_unk: bool | None = None
-            for i in self._filter_positions(c, args, row, known):
+            for i in self._filter_positions(n, c, args, row, known):
                 if i >= len(argsets):
                     continue
                 for (o, _cl), info in argsets[i].items():

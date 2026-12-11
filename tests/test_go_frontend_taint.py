@@ -1623,3 +1623,132 @@ def test_identity_query_only_when_the_identity_is_provably_a_filter(tmp_path):
     assert got == {"GormWhere": "query", "GormUpdateValue": "unknown", "GormUpdatesValue": "unknown", "GormModelValue": "unknown", "LocalCall": "unknown", "Squirrel": "unknown", "Mgo": "unknown",
                    "RawWhere": "query", "RawWhereDollar": "query", "RawSetValue": "unknown",
                    "RawContextValue": "unknown", "RawNoLiteral": "unknown"}
+
+
+IDENT3 = """package main
+
+import (
+	stdsql "database/sql"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+var sdb *stdsql.DB
+
+func RawOr(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	sdb.Query("SELECT * FROM docs WHERE id = ? OR owner = ?", id, uid)
+}
+
+func RawOrParen(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	sdb.Query("SELECT * FROM docs WHERE id = ? AND (owner = ? or public = 1)", id, uid)
+}
+
+func RawOrDollar(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	sdb.Query("SELECT * FROM docs WHERE id = $1 OR owner = $2", id, uid)
+}
+
+func RawNe(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	sdb.Query("SELECT * FROM docs WHERE id = ? AND owner <> ?", id, uid)
+}
+
+func RawBang(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	sdb.Query("SELECT * FROM docs WHERE id = ? AND owner != ?", id, uid)
+}
+
+func RawNot(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	sdb.Query("SELECT * FROM docs WHERE id = ? AND NOT owner = ?", id, uid)
+}
+
+func RawOwnerOnly(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	sdb.Query("SELECT * FROM docs WHERE id = ? AND author = ?", id, uid)
+}
+
+func GormWhereOr(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	var d Doc
+	db.Where("id = ? OR owner = ?", id, uid).First(&d)
+}
+
+func GormFindOr(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	var d Doc
+	db.Find(&d, "id = ? OR owner = ?", id, uid)
+}
+
+func GormNot(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	var d Doc
+	db.Not("id = ? AND owner = ?", id, uid).Find(&d)
+}
+
+func GormOrCall(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	var d Doc
+	db.Where("id = ?", id).Or("owner = ?", uid).First(&d)
+}
+
+func GormNotCall(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	var d Doc
+	db.Where("id = ?", id).Not("owner = ?", uid).First(&d)
+}
+
+func GormNe(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	var d Doc
+	db.Where("id = ? AND owner <> ?", id, uid).First(&d)
+}
+
+func GormAnd(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	var d Doc
+	db.Where("id = ? AND owner = ?", id, uid).First(&d)
+}
+
+func GormFindAnd(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	var d Doc
+	db.Find(&d, "id = ? AND owner = ?", id, uid)
+}
+
+type Doc struct{ ID, Owner string }
+"""
+
+
+def test_identity_in_or_not_or_negative_context_is_not_a_filter(tmp_path):
+    flows = _flows(tmp_path, {"main.go": IDENT3})
+    lines = IDENT3.splitlines()
+    got = {}
+    for f in flows:
+        if f["class"] == "object_id":
+            ln = f["sink"]["line"]
+            fn = next(lines[i].split("(")[0][5:] for i in range(ln - 1, -1, -1) if lines[i].startswith("func "))
+            got[fn] = f["identity"]
+    unknown = ("RawOr", "RawOrParen", "RawOrDollar", "RawNe", "RawBang", "RawNot", "GormWhereOr", "GormFindOr",
+               "GormNot", "GormOrCall", "GormNotCall", "GormNe")
+    want = {k: "unknown" for k in unknown}
+    want.update({"RawOwnerOnly": "query", "GormAnd": "query", "GormFindAnd": "query"})
+    assert got == want
