@@ -12,7 +12,7 @@ import pytest
 
 from languages.go.facts import SCHEMA_PATH, load_facts
 from languages.go.frontend_objects import extract_objects
-from languages.go.frontend_taint import extract_flows
+from languages.go.frontend_taint import analyze_scan, extract_flows
 from languages.go.frontend_ts import extract_facts
 
 FIXTURES = Path(__file__).parent / "fixtures" / "go" / "apps"
@@ -1429,3 +1429,72 @@ func free[T any](r *http.Request, b *Box[T]) {
         ("sql", _line_of(src, 'r.FormValue("a")'), "request", False),
         ("sql", _line_of(src, 'r.FormValue("b")'), "request", False),
         ("sql", _line_of(src, 'r.FormValue("c")'), "request", False)]
+
+
+# --------------------------------------------------------------------------
+# fix round 1: object ids to non-catalog calls, hop cap, wide integer types, dot imports, work cap
+
+def test_object_id_for_a_non_catalog_package_function_and_method(tmp_path):
+    src = _go('"github.com/gin-gonic/gin"\n"example.test/svc"',
+              'var s *svc.Service\nfunc h(c *gin.Context) {\n\tsvc.Get(c.Param("id"))\n'
+              '\ts.Find(c.Param("id"))\n}')
+    flows = _flows(tmp_path, {"main.go": src})
+    oid = sorted((f["sink"]["line"], f["sink"]["arg"], f["identity"], f["via_unknown"])
+                 for f in flows if f["class"] == "object_id")
+    assert oid == [(_line_of(src, "svc.Get("), 0, "unknown", True), (_line_of(src, "s.Find("), 0, "unknown", True)]
+
+
+def test_hops_are_capped_at_twenty_and_the_document_validates(tmp_path):
+    lines = ['\ta1 :=\n\t\tr.FormValue("x")'] + [f"\ta{i} := a{i - 1}" for i in range(2, 36)]
+    src = _go('"net/http"\nstdsql "database/sql"',
+              "var db *stdsql.DB\nfunc h(w http.ResponseWriter, r *http.Request) {\n" + "\n".join(lines)
+              + "\n\tdb.Query(a35)\n}")
+    flows = _flows(tmp_path, {"main.go": src})
+    sql = [f for f in flows if f["class"] == "sql"]
+    assert len(sql) == 1 and len(sql[0]["hops"]) == 20
+    _doc(tmp_path)
+
+
+@pytest.mark.parametrize("ty", ["byte", "rune", "uint8", "int32"])
+def test_byte_like_parameters_are_not_clean(tmp_path, ty):
+    src = _go('stdsql "database/sql"', f'func f(db *stdsql.DB, b {ty}) {{\n\tdb.Query("S" + string(b))\n}}')
+    assert _sig(_flows(tmp_path, {"main.go": src}), with_unk=True) == [("sql", "unproven", 8, True)]
+
+
+def test_an_int_parameter_is_clean(tmp_path):
+    src = _go('stdsql "database/sql"', 'func f(db *stdsql.DB, n int) {\n\tdb.Query("S" + string(n))\n}')
+    assert _flows(tmp_path, {"main.go": src}) == []
+
+
+def test_dot_imports_resolve_package_members(tmp_path):
+    src = _go('"net/http"\n. "os/exec"\n. "database/sql"',
+              'var db *DB\nfunc h(w http.ResponseWriter, r *http.Request) {\n'
+              '\tCommand("sh", "-c", r.FormValue("a"))\n\tdb.Query("S" + r.FormValue("b"))\n}\n'
+              'func p(name string) {\n\tCommand(name)\n}')
+    flows = _flows(tmp_path, {"main.go": src})
+    assert _sig(flows) == sorted([("command", "request", _line_of(src, 'Command("sh"')),
+                                  ("sql", "request", _line_of(src, "db.Query(")),
+                                  ("command", "unproven", _line_of(src, "Command(name)"))])
+
+
+def _big_decl(n):
+    """n tainted values all folded into one accumulator that is copied n times: quadratic in n."""
+    lines = ['\tacc := ""'] + [f'\tx{i} := r.FormValue("k{i}")\n\tacc = acc + x{i}\n\tm{i} := acc' for i in range(n)]
+    return _go('"net/http"\nstdsql "database/sql"',
+               "var db *stdsql.DB\nfunc h(w http.ResponseWriter, r *http.Request, p string) {\n" + "\n".join(lines)
+               + '\n\tdb.Query("S" + p)\n\tdb.Query(acc)\n}')
+
+
+def test_work_cap_keeps_a_flow_at_the_sink_and_is_fast(tmp_path):
+    import time
+    src = _big_decl(1800)
+    t0 = time.time()
+    _write(tmp_path, {"main.go": src})
+    flows, limited, _d = analyze_scan(tmp_path)
+    assert time.time() - t0 < 10
+    assert [x["reason"] for x in limited] == ["taint budget reached"]
+    sinks = {f["sink"]["line"] for f in flows if f["class"] == "sql"}
+    assert sinks == {_line_of(src, 'db.Query("S" + p)'), _line_of(src, "db.Query(acc)")}
+    assert all(f["resolution"] == "name" and f["via_unknown"] for f in flows if f["source"]["kind"] == "unproven")
+    assert [f for f in flows if f["source"]["api"] == "work cap reached"]
+    _doc(tmp_path)

@@ -41,6 +41,7 @@ _SECTIONS = ("sources", "sinks", "conversions", "sanitizers", "propagators", "id
 _MAX_PASSES = 40
 _MAX_NODES = 150_000
 _MAX_HOPS = 20
+_MAX_STEPS = 3_000_000       # merged taint entries per declaration and phase (solve, check): a work cap, not time
 
 _ID_WORDS = {"id", "ids", "uid", "uuid", "guid"}
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -186,6 +187,18 @@ def _recv_type(node: Node) -> str | None:
     return None
 
 
+def _dot_imports(root: Node) -> tuple:
+    out: list = []
+    for n in _walk(root):
+        if n.type != "import_spec":
+            continue
+        name = n.child_by_field_name("name")
+        path = _str(n.child_by_field_name("path"))
+        if name is not None and _t(name) == "." and path and path not in out:
+            out.append(path)
+    return tuple(out)
+
+
 class Index:
     """Packages (one per directory), declarations and the catalog name indexes of one scan."""
 
@@ -197,6 +210,8 @@ class Index:
         self.diagnostics: list[str] = []
         self.by_name: dict[str, dict[str, list]] = {}
         self.recv_names: set = set()
+        # import paths of ``import . "path"`` per file (members are used without a qualifier)
+        self.dots: dict[str, tuple] = {f.rel: _dot_imports(f.tree.root_node) for f in self.files}
         self._build_name_index()
         for f in self.files:
             self.pkgs.setdefault(f.pkg, PkgInfo(f.pkg)).files.append(f)
@@ -248,7 +263,7 @@ class Index:
     # -- package indexes
     def _index_pkg(self, pkg: PkgInfo) -> None:
         for fi in pkg.files:
-            for imp in fi.imports.values():
+            for imp in (*fi.imports.values(), *self.dots.get(fi.rel, ())):
                 pkg.cand_paths.update(pkg_candidates(imp))
             root = fi.tree.root_node
             for node in root.named_children:
@@ -348,6 +363,10 @@ class _Budget(Exception):
     pass
 
 
+class _WorkCap(_Budget):
+    """The per-declaration step budget ran out."""
+
+
 def _strip(n: Node | None) -> Node | None:
     """Parentheses, ``&`` and ``*`` removed."""
     while n is not None:
@@ -416,6 +435,21 @@ class DeclAnalyzer:
         self.litvals: dict[str, list] = {}     # name -> func literals assigned to it
         self._lit_active: set = set()
         self._const_depth = 0
+        self.steps = 0
+        self.step_limit: int | None = _MAX_STEPS
+
+    def _tick(self, k: int) -> None:
+        self.steps += k
+        if self.step_limit is not None and self.steps > self.step_limit:
+            raise _WorkCap()
+
+    def _m(self, dst: dict, src: dict, *a, **kw) -> bool:
+        self._tick(len(src) + 1)
+        return _tmerge(dst, src, *a, **kw)
+
+    def _u(self, *sets: dict) -> dict:
+        self._tick(sum(len(x) for x in sets) + 1)
+        return _union(*sets)
 
     # ---------------------------------------------------------------- setup
     def prepare(self) -> None:
@@ -453,6 +487,9 @@ class DeclAnalyzer:
                 return TRef("local", pkg.dir, name)
             if name in _BASIC_TYPES:
                 return TRef("basic", name)
+            hits = [p for p in self.ix.dots.get(fi.rel, ()) if (_default_name(p), name) in self.ix.recv_names]
+            if len(hits) == 1:
+                return TRef("ext", hits[0], name)
             return None
         if t == "qualified_type":
             alias = _t(tn.child_by_field_name("package"))
@@ -831,6 +868,9 @@ class DeclAnalyzer:
         ent = self.pkg.funcs.get(name)
         if ent is not None:
             return Callee("local", name, local_decl=ent, text=text)
+        for path in self.ix.dots.get(self.fi.rel, ()):             # ``import . "os/exec"; Command(x)``
+            if any(self.tables.taint_match_all(s, path, None, name) for s in _SECTIONS):
+                return Callee("pkgfunc", name, path, text=text)
         return Callee("dyn", name, text=text)
 
     def _selector_callee(self, fn: Node, text: str) -> Callee:
@@ -935,7 +975,7 @@ class DeclAnalyzer:
         if t == "binary_expression":
             if _t(n.child_by_field_name("operator")) in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
                 return {}
-            return _union(self.ev(n.child_by_field_name("left")), self.ev(n.child_by_field_name("right")))
+            return self._u(self.ev(n.child_by_field_name("left")), self.ev(n.child_by_field_name("right")))
         if t == "unary_expression":
             if _t(n.child_by_field_name("operator")) == "!":
                 return {}
@@ -951,7 +991,7 @@ class DeclAnalyzer:
             return self._ev_literal_body(n, None)
         if t in _TYPE_NODES:
             return {}
-        return _union(*[self.ev(c) for c in n.named_children])
+        return self._u(*[self.ev(c) for c in n.named_children])
 
     def _ev_ident(self, n: Node) -> dict:
         name = _t(n)
@@ -965,6 +1005,14 @@ class DeclAnalyzer:
             return {}
         if name in self.pkg.vars:
             return self._unproven(f"package variable {name}", n)
+        for path in self.ix.dots.get(self.fi.rel, ()):             # a dot-imported source variable
+            rows = self.tables.taint_match_all("sources", path, None, name)
+            if rows:
+                out: dict = {}
+                for r in rows:
+                    _tadd(out, (self._origin(r["kind"], f"{_default_name(path)}.{name}", n, None,
+                                             bool(r.get("object_id"))), frozenset()), (), False)
+                return out
         return self._unproven(f"unresolved name {name}", n, unk=True)
 
     def _ev_composite(self, n: Node) -> dict:
@@ -989,11 +1037,11 @@ class DeclAnalyzer:
                             and _t(k) not in self.pkg.consts:
                         pass                       # a field name
                     else:
-                        _tmerge(out, self._ev_element(k))
+                        self._m(out, self._ev_element(k))
                 if val is not None:
-                    _tmerge(out, self._ev_element(val))
+                    self._m(out, self._ev_element(val))
             else:
-                _tmerge(out, self._ev_element(el))
+                self._m(out, self._ev_element(el))
         return out
 
     def _ev_element(self, el: Node) -> dict:
@@ -1014,11 +1062,11 @@ class DeclAnalyzer:
                                          bool(r.get("object_id"))), frozenset()), (), False)
             if rows or "." not in path.split("/")[0]:
                 return out
-            _tmerge(out, self._unproven(f"package variable {_t(x)}.{fname}", n))
+            self._m(out, self._unproven(f"package variable {_t(x)}.{fname}", n))
             return out
         base = self.ev(x)
         tr = self.underlying(self.type_of(x))
-        out = _union(base)
+        out = self._u(base)
         c = Callee("method", fname, recv_node=x, text=_t(n)[:80])
         local_field = False
         if tr is not None and tr.kind == "ext":
@@ -1048,7 +1096,7 @@ class DeclAnalyzer:
         if rid is not None and rid in self.bound and _is_id_like(fname):
             _tadd(out, (self._origin("request", f"bound field {fname}", n, fname, True), frozenset()), (), False)
         if not found and (local_field or tr is None or tr.kind == "local" or tr.kind in ("map", "slice", "other")):
-            _tmerge(out, self._unproven(f"struct field {fname}", n, unk=tr is None))
+            self._m(out, self._unproven(f"struct field {fname}", n, unk=tr is None))
         return out
 
     # ---------------------------------------------------------------- calls
@@ -1064,7 +1112,7 @@ class DeclAnalyzer:
                 if r.type == "return_statement":
                     for e in r.named_children:
                         for x in (e.named_children if e.type == "expression_list" else [e]):
-                            _tmerge(out, self.ev(x))
+                            self._m(out, self.ev(x))
             return out
         finally:
             self._lit_active.discard(lit.id)
@@ -1074,9 +1122,9 @@ class DeclAnalyzer:
         args = self._arg_nodes(n)
         raw: dict = {}
         for a in args:
-            _tmerge(raw, self.ev(a))
+            self._m(raw, self.ev(a))
         if c.recv_node is not None:
-            _tmerge(raw, self.ev(c.recv_node))
+            self._m(raw, self.ev(c.recv_node))
         ce = CallEval(raw)
         if c.kind in ("conv", "builtin"):
             return ce
@@ -1084,11 +1132,11 @@ class DeclAnalyzer:
             ce.raw = {}
             return ce
         if c.kind == "lit":
-            _tmerge(raw, self._lit_returned(c.lit))
+            self._m(raw, self._lit_returned(c.lit))
             return ce
         if c.kind in ("local", "dyn"):
             for lit in self.litvals.get(c.name, ()) if c.kind == "dyn" else ():
-                _tmerge(raw, self._lit_returned(lit))
+                self._m(raw, self._lit_returned(lit))
             self._noncatalog(ce, c, n)
             return ce
         # pkgfunc and method
@@ -1118,13 +1166,13 @@ class DeclAnalyzer:
             _tadd(raw, (self._origin("identity", self.api_name(c, r), n, kname), frozenset()), (),
                   bool(r.get("verified_by")))
         if c.name_only:
-            _tmerge(raw, base, unk=True)
+            self._m(raw, base, unk=True)
         self._id_key_reads(raw, c, args, n)
         san = self.rows(c, "sanitizers") if self.exact(c, "sanitizers") else []
         if san:
             cl = frozenset(san[0]["cleans"])
             ce.cleaned = {}
-            _tmerge(ce.cleaned, base, clean=cl)
+            self._m(ce.cleaned, base, clean=cl)
             ce.clean_idx = san[0]["result"]
         if not self.in_catalog(c):
             self._noncatalog(ce, c, n)
@@ -1161,10 +1209,10 @@ class DeclAnalyzer:
     def _noncatalog(self, ce: CallEval, c: Callee, n: Node) -> None:
         if self._clean_value(n):
             return
-        ce.raw = _union(ce.raw)
+        ce.raw = self._u(ce.raw)
         for k, info in ce.raw.items():
             info.unk = True
-        _tmerge(ce.raw, self._unproven(f"result of {c.text}", n, unk=True))
+        self._m(ce.raw, self._unproven(f"result of {c.text}", n, unk=True))
 
     # ---------------------------------------------------------------- taint pass
     def solve(self) -> None:
@@ -1190,8 +1238,8 @@ class DeclAnalyzer:
         extra = ts
         if target.type == "index_expression":
             k = self.ev(target.child_by_field_name("index"))
-            extra = _union(ts, k)
-        if _tmerge(cur, extra, hop=self._hop(n, name)):
+            extra = self._u(ts, k)
+        if self._m(cur, extra, hop=self._hop(n, name)):
             self.changed = True
 
     def _transfer(self, n: Node) -> None:
@@ -1217,7 +1265,7 @@ class DeclAnalyzer:
                     for l in ls:
                         self._assign(l, r, ts, n)
             else:
-                ts = _union(*[self.ev(r) for r in rs])
+                ts = self._u(*[self.ev(r) for r in rs])
                 for l in ls:
                     self._assign(l, right, ts, n)
         elif t == "var_spec":
@@ -1340,11 +1388,11 @@ class DeclAnalyzer:
                 name = _root_ident(a)
                 if name is None:
                     continue
-                others = _union(recv, *[s for j, s in enumerate(argsets) if j != i])
+                others = self._u(recv, *[s for j, s in enumerate(argsets) if j != i])
                 if not others:
                     continue
                 cur = self.env.setdefault(name, {})
-                if _tmerge(cur, others, hop=self._hop(n, name)):
+                if self._m(cur, others, hop=self._hop(n, name)):
                     self.changed = True
                 reqs = {o: True for (o, _c) in others if o.kind == "request"}
                 if reqs and _strip(a).type == "identifier":
@@ -1353,8 +1401,8 @@ class DeclAnalyzer:
         if c.kind in ("method", "local") and c.recv_node is not None and c.recv_node.type == "identifier":
             name = _t(c.recv_node)
             if name in self.declared:
-                ts = _union(*argsets)
-                if ts and _tmerge(self.env.setdefault(name, {}), ts, hop=self._hop(n, name)):
+                ts = self._u(*argsets)
+                if ts and self._m(self.env.setdefault(name, {}), ts, hop=self._hop(n, name)):
                     self.changed = True
 
     # ---------------------------------------------------------------- flows
@@ -1399,9 +1447,33 @@ class DeclAnalyzer:
             "detail": detail, "identity": identity, "type": type_})
 
     def check(self) -> None:
+        self.steps = 0
         for n in self.nodes:
             if n.type in ("call_expression", "type_conversion_expression"):
                 self._check_call(n)
+
+    def cap_fallback(self) -> None:
+        """After the work cap: every catalog sink call of an unproven class becomes an unproven flow."""
+        self.step_limit = None
+        for n in self.nodes:
+            if n.type not in ("call_expression", "type_conversion_expression"):
+                continue
+            c = self.callee(n)
+            if c.kind not in ("pkgfunc", "method"):
+                continue
+            args = self._arg_nodes(n)
+            rows = list(self.rows(c, "sinks"))
+            if c.kind == "pkgfunc":
+                rows += [{"class": r["class"], "args": [0], "writer_arg": None, "pkg": r["pkg"], "recv": r["recv"],
+                          "name": r["name"]} for r in self.rows(c, "conversions")]
+            for row in rows:
+                cls = row["class"]
+                if cls not in UNPROVEN_CLASSES:
+                    continue
+                pos = self._positions(row["args"], len(args), row.get("writer_arg"))
+                o = self._origin("unproven", "work cap reached", n)
+                self._emit(cls, o, Info((), True), self._point(n, self.api_name(c, row), pos[0] if pos else None),
+                           True, None)
 
     def _check_call(self, n: Node) -> None:
         c = self.callee(n)
@@ -1621,9 +1693,21 @@ def analyze(index: Index, only: set | None = None) -> tuple[list, list, list]:
             continue
         try:
             da = DeclAnalyzer(index, d)
-            da.prepare()
-            da.solve()
-            da.check()
+            try:
+                da.prepare()
+                try:
+                    da.solve()
+                except _WorkCap:
+                    da.check()       # a partial solution still holds real taint (it only grows); own step budget
+                    raise
+                da.check()
+            except _WorkCap:
+                # keep the request flows found so far and report every unproven-class sink, never drop the declaration
+                try:
+                    da.cap_fallback()
+                except Exception:
+                    raise _Budget()
+                _limit(limited, d, "taint budget reached")
             flows.extend(da.flows)
         except (_Budget, RecursionError) as exc:
             reason = "taint budget reached" if isinstance(exc, _Budget) else "analysis failed"
