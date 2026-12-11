@@ -1198,8 +1198,8 @@ func placeholderInWhere(q string, toks []placeholder, j int) bool {
 	if w < 0 || findWord(q[w+len("where"):], "where") >= 0 {
 		return false
 	}
-	if strings.ContainsAny(q, "#\\") || strings.Contains(q, "--") || strings.Contains(q, "/*") {
-		return false // a comment or an escape can hide quote marks from the scan: not plain
+	if strings.ContainsAny(q, "#\\[") || strings.Contains(q, "--") || strings.Contains(q, "/*") {
+		return false // a comment, an escape or a bracket identifier can hide quote marks from the scan: not plain
 	}
 	if !plainHead(q[:w]) {
 		return false
@@ -1856,7 +1856,7 @@ func isIdent(t string) bool {
 // operation, no subquery, no second statement. Anything else (WITH, UNION, a comma between tables, UPDATE ...
 // FROM, DELETE ... USING, a parenthesis) is not plain.
 func plainHead(head string) bool {
-	if strings.ContainsAny(head, "#\\") || strings.Contains(head, "--") || strings.Contains(head, "/*") {
+	if strings.ContainsAny(head, "#\\[") || strings.Contains(head, "--") || strings.Contains(head, "/*") {
 		return false
 	}
 	h, ok := blankQuotes(strings.TrimSpace(head))

@@ -253,6 +253,19 @@ func wantFixtureFlows() []string {
 		"SQLWithHead | object_id | (*sql.DB).QueryRow | id=unknown type=- via=false | (*http.Request).PathValue",
 		"SQLHashComment | object_id | (*sql.DB).QueryRow | id=unknown type=- via=false | (*http.Request).PathValue",
 		"SQLBackslashDash | object_id | (*sql.DB).QueryRow | id=unknown type=- via=false | (*http.Request).PathValue",
+		"SQLBracket | object_id | (*sql.DB).QueryRow | id=unknown type=- via=false | (*http.Request).PathValue",
+		"RootPhiWrite | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"RootFieldWrite | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"RootDeepWrite | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"RootUnsafeWrite | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"RootReflectWrite | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"RootGoWrite | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"helperDeepW | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"helperPhi | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"RootClosureCapture | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"RootDeferWrite | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"RootIfaceUse | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"plainDeepB | object_id | (*gorm.DB).First | id=query type=- via=false | " + g,
 		"SQLSetAndWhere | object_id | (*sql.DB).Exec | id=unknown type=- via=false | (*http.Request).PathValue",
 		// id words: uid, uuid, ownerGuid and post_ids flow; fluid and guidance do not
 		"IDWords | object_id | (*gorm.DB).Where | id=none type=- via=false | (*gin.Context).Query",
@@ -414,5 +427,65 @@ func main() { http.HandleFunc("/a/{id}", H); _ = http.ListenAndServe(":8080", ni
 	}
 	if got := idOf(build(true)); got != "unknown" {
 		t.Errorf("with a limited package: identity = %s, want unknown", got)
+	}
+}
+
+// A file excluded by build constraints can hold the only widening write of a global: no root is plain then.
+func TestBuildTagExcludedFileMakesRootsUnknown(t *testing.T) {
+	const handler = `package main
+
+import (
+	"net/http"
+
+	"example.test/bt/q"
+)
+
+type User struct{ ID uint }
+
+func H(w http.ResponseWriter, r *http.Request) {
+	var u User
+	uid, _ := r.Context().Value("uid").(string)
+	q.DB.Where("owner_id = ?", uid).First(&u, r.PathValue("id"))
+	_, _ = w.Write(nil)
+}
+
+func main() { http.HandleFunc("/a/{id}", H); _ = http.ListenAndServe(":8080", nil) }
+`
+	build := func(extra string, body string) string {
+		dir := t.TempDir()
+		w := func(name, body string) {
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w("go.mod", "module example.test/bt\n\ngo 1.26\n\nrequire gorm.io/gorm v1.25.12\n")
+		w("main.go", handler)
+		w("q/q.go", "package q\n\nimport \"gorm.io/gorm\"\n\nvar DB, _ = gorm.Open(nil)\n")
+		if extra != "" {
+			w(extra, body)
+		}
+		return dir
+	}
+	idOf := func(dir string) string {
+		rn := runDir(t, dir)
+		for _, f := range rn.res.Flows {
+			if f.Class == "object_id" && f.Identity != nil {
+				return *f.Identity
+			}
+		}
+		return "<no flow>"
+	}
+	const widen = "package q\n\nfunc init() { DB = DB.Or(\"public = 1\") }\n"
+	if got := idOf(build("", "")); got != "query" {
+		t.Fatalf("control: identity = %s, want query", got)
+	}
+	if got := idOf(build("q/widen.go", "//go:build windows\n\n"+widen)); got != "unknown" {
+		t.Errorf("tag-excluded file: identity = %s, want unknown", got)
+	}
+	if got := idOf(build("q/widen_windows.go", widen)); got != "unknown" {
+		t.Errorf("suffix-excluded file: identity = %s, want unknown", got)
 	}
 }

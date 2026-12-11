@@ -15,6 +15,11 @@ import (
 //     callers are not all visible, a method, a closure or a generic function never counts), through calls that
 //     cannot add an OR (a fixed list of methods; Or, Not, Scopes, Clauses and any other call do not count).
 //
+// A root is plain only by an allowlist of uses: every use of the loaded variable or of the parameter is the
+// receiver of a gorm chain call, or an argument to a module function whose parameter is plain by the same rule.
+// A store, a field or element address, a Phi or copy, a conversion, a closure capture, a go or defer statement,
+// a call to a function outside the module and any other use makes the root not plain, whatever it does.
+//
 // Anything else (a local, a Phi, a range or type-switch binding, an address-taken value, a struct field, a
 // function result) is not a proven plain chain.
 
@@ -46,7 +51,6 @@ type progIndex struct {
 	callers    map[*ssa.Function][]ssa.CallInstruction
 	asValue    map[*ssa.Function]bool
 	globalUses map[*ssa.Global][]ssa.Instruction
-	written    map[ssa.Value]bool // values stored through (Store.Addr) or whose field or element is addressed
 }
 
 func (c *ctx) index() *progIndex {
@@ -57,7 +61,6 @@ func (c *ctx) index() *progIndex {
 		callers:    map[*ssa.Function][]ssa.CallInstruction{},
 		asValue:    map[*ssa.Function]bool{},
 		globalUses: map[*ssa.Global][]ssa.Instruction{},
-		written:    map[ssa.Value]bool{},
 	}
 	seen := map[*ssa.Function]bool{}
 	var scan func(fn *ssa.Function)
@@ -77,14 +80,6 @@ func (c *ctx) index() *progIndex {
 							ix.callers[sc] = append(ix.callers[sc], cc)
 						}
 					}
-				}
-				switch x := in.(type) {
-				case *ssa.Store:
-					ix.written[x.Addr] = true
-				case *ssa.FieldAddr:
-					ix.written[x.X] = true
-				case *ssa.IndexAddr:
-					ix.written[x.X] = true
 				}
 				var buf [8]*ssa.Value
 				gseen := map[*ssa.Global]bool{}
@@ -157,7 +152,7 @@ func (c *ctx) globalPlain(g *ssa.Global, depth int, seen map[*ssa.Parameter]bool
 	for _, in := range c.index().globalUses[g] {
 		switch x := in.(type) {
 		case *ssa.UnOp:
-			if x.Op != token.MUL || x.X != ssa.Value(g) || c.writtenThrough(x) {
+			if x.Op != token.MUL || x.X != ssa.Value(g) || !c.usesPlain(x, depth+1, seen) {
 				return false
 			}
 		case *ssa.Store:
@@ -197,9 +192,6 @@ func (c *ctx) initPlain(v ssa.Value, depth int, seen map[*ssa.Parameter]bool) bo
 // seen, each of which passes a plain value.
 func (c *ctx) paramPlain(p *ssa.Parameter, depth int, seen map[*ssa.Parameter]bool) bool {
 	fn := p.Parent()
-	if c.writtenThrough(p) {
-		return false
-	}
 	if fn == nil || fn.Parent() != nil || fn.Synthetic != "" || fn.Signature.Recv() != nil || fn.Origin() != nil || fn.TypeParams().Len() > 0 {
 		return false
 	}
@@ -207,6 +199,9 @@ func (c *ctx) paramPlain(p *ssa.Parameter, depth int, seen map[*ssa.Parameter]bo
 		return true // a cycle of calls: the other call sites decide
 	}
 	seen[p] = true
+	if !c.usesPlain(p, depth+1, seen) {
+		return false
+	}
 	ix := c.index()
 	callers := ix.callers[fn]
 	if ix.asValue[fn] || len(callers) == 0 {
@@ -247,9 +242,9 @@ func (fc *flowCtx) plainChain() bool {
 }
 
 // partial: some function of the module has no analysed body (a package that failed to type-check, a limited
-// function), so a write that widens a root may be invisible: no root counts as plain.
+// function), or a package has Go files its build constraints leave out (a widening write may sit in one), so a write that widens a root may be invisible: no root counts as plain.
 func (c *ctx) partial() bool {
-	if len(c.r.Limited) > 0 || (c.tr != nil && len(c.tr.Limited) > 0) {
+	if c.r.HasIgnoredFiles() || len(c.r.Limited) > 0 || (c.tr != nil && len(c.tr.Limited) > 0) {
 		return true
 	}
 	for _, n := range c.r.Notes {
@@ -260,35 +255,64 @@ func (c *ctx) partial() bool {
 	return false
 }
 
-// writtenThrough: the handle v (a loaded package variable or a parameter) is stored through, has a field or
-// element addressed, or is passed to a module function that does so with that parameter.
-func (c *ctx) writtenThrough(v ssa.Value) bool {
-	ix := c.index()
-	if ix.written[v] {
+// rootMethod: the gorm methods a plain root may be the receiver of. Or, Not and the like build a new statement
+// from the root and do not change it; Use and Callback (which register code that runs on every query) are not
+// listed.
+func rootMethod(name string) bool {
+	if isChainMethod(name) || isFinisher(name) {
 		return true
+	}
+	switch name {
+	case "Or", "Not", "Joins", "InnerJoins", "Scopes", "Clauses", "Begin", "Transaction", "AutoMigrate":
+		return true
+	}
+	return false
+}
+
+// usesPlain: every use of the root value v (a loaded package variable or a parameter) is on the allowlist: the
+// receiver of a gorm method (and not also another argument of it), or an argument to a function of the module
+// whose parameter is plain. Debug references do not count. Any other referrer (Store, FieldAddr, IndexAddr, Phi,
+// conversion, MakeInterface, MakeClosure, go, defer, an interface call, a function outside the module) is not
+// allowed.
+func (c *ctx) usesPlain(v ssa.Value, depth int, seen map[*ssa.Parameter]bool) bool {
+	if depth > 12 {
+		return false
 	}
 	refs := v.Referrers()
 	if refs == nil {
-		return false
+		return true
 	}
 	for _, r := range *refs {
-		cc, ok := r.(ssa.CallInstruction)
-		if !ok {
-			continue
-		}
-		common := cc.Common()
-		fn := common.StaticCallee()
-		if fn == nil || common.IsInvoke() {
-			continue
-		}
-		for i, a := range common.Args {
-			if a != v || i >= len(fn.Params) {
+		switch x := r.(type) {
+		case *ssa.DebugRef:
+		case *ssa.Call:
+			cc := x.Common()
+			if cc.IsInvoke() || cc.Value == v {
+				return false
+			}
+			if n := c.calleeOf(cc); n.ok && n.hasRecv && n.recv == "DB" && strings.Contains(n.pkg, "gorm") && !c.modPkgs[n.tpkg] {
+				if !rootMethod(n.name) || len(cc.Args) == 0 || cc.Args[0] != v {
+					return false
+				}
+				for _, a := range cc.Args[1:] {
+					if a == v {
+						return false
+					}
+				}
 				continue
 			}
-			if ix.written[fn.Params[i]] {
-				return true
+			fn := cc.StaticCallee()
+			if fn == nil || fn.Pkg == nil || !c.modPkgs[fn.Pkg.Pkg] || len(fn.Blocks) == 0 || len(fn.Params) != len(cc.Args) {
+				return false
 			}
+			for i, a := range cc.Args {
+				if a == v && !c.paramPlain(fn.Params[i], depth+1, seen) {
+					return false
+				}
+			}
+		default:
+			return false
 		}
 	}
-	return false
+	return true
 }

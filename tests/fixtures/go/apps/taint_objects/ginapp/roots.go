@@ -18,7 +18,9 @@ var laterDB *gorm.DB
 // SetLaterDB assigns laterDB.
 func SetLaterDB(db *gorm.DB) { laterDB = db }
 
-func init() { SetLaterDB(rootDB) }
+var seedDB, _ = gorm.Open(nil)
+
+func init() { SetLaterDB(seedDB) }
 
 type holder struct{ db *gorm.DB }
 
@@ -73,6 +75,9 @@ func RootParamOr(c *gin.Context) {
 	ownedByOrParam(c, rootDB.Or("public = 1"), c.Param("id"), c.GetString("uid"))
 }
 
+// mixedDB is passed on by both callers of ownedByMixed.
+var mixedDB, _ = gorm.Open(nil)
+
 func ownedByMixed(c *gin.Context, tx *gorm.DB, id, uid string) {
 	var u models.User
 	tx.Where("owner_id = ?", uid).First(&u, id)
@@ -81,12 +86,15 @@ func ownedByMixed(c *gin.Context, tx *gorm.DB, id, uid string) {
 
 // RootMixedPlain and RootMixedOr call one helper: one call site is widened.
 func RootMixedPlain(c *gin.Context) {
-	ownedByMixed(c, rootDB, c.Param("id"), c.GetString("uid"))
+	ownedByMixed(c, mixedDB, c.Param("id"), c.GetString("uid"))
 }
 
 func RootMixedOr(c *gin.Context) {
-	ownedByMixed(c, rootDB.Not("owner_id = ?", "x"), c.Param("id"), c.GetString("uid"))
+	ownedByMixed(c, mixedDB.Not("owner_id = ?", "x"), c.Param("id"), c.GetString("uid"))
 }
+
+// escapeDB is passed to a helper that is also used as a value.
+var escapeDB, _ = gorm.Open(nil)
 
 func ownedByValue(c *gin.Context, tx *gorm.DB, id, uid string) {
 	var u models.User
@@ -96,7 +104,7 @@ func ownedByValue(c *gin.Context, tx *gorm.DB, id, uid string) {
 
 // RootParamEscapes passes the plain variable, but the helper is also taken as a value: callers are unknown.
 func RootParamEscapes(c *gin.Context) {
-	ownedByValue(c, rootDB, c.Param("id"), c.GetString("uid"))
+	ownedByValue(c, escapeDB, c.Param("id"), c.GetString("uid"))
 }
 
 var ownedByValueRef = ownedByValue
@@ -153,13 +161,16 @@ func RootAddr(c *gin.Context, db *gorm.DB) {
 	c.JSON(http.StatusOK, u)
 }
 
+// mergeDB is only used in RootPhi: a use in a Phi keeps a variable from being plain.
+var mergeDB, _ = gorm.Open(nil)
+
 // RootPhi widens one edge of a local (G6).
 func RootPhi(c *gin.Context) {
 	uid := c.GetString("uid")
 	var u models.User
-	q := rootDB
+	q := mergeDB
 	if c.Query("all") != "" {
-		q = rootDB.Or("public = 1")
+		q = mergeDB.Or("public = 1")
 	}
 	q.Where("owner_id = ?", uid).First(&u, c.Param("id"))
 	c.JSON(http.StatusOK, u)
@@ -201,6 +212,8 @@ func RootSideOr(c *gin.Context) {
 	c.JSON(http.StatusOK, u)
 }
 
+var sideDB, _ = gorm.Open(nil)
+
 func ownedBySide(c *gin.Context, tx *gorm.DB, id, uid string) {
 	var u models.User
 	tx.Where("owner_id = ?", uid).First(&u, id)
@@ -209,7 +222,7 @@ func ownedBySide(c *gin.Context, tx *gorm.DB, id, uid string) {
 
 // RootParamSideOr widens the statement it passes in place, after building it.
 func RootParamSideOr(c *gin.Context) {
-	tx := rootDB.Where("tenant = ?", "t")
+	tx := sideDB.Where("tenant = ?", "t")
 	tx.Or("public = 1")
 	ownedBySide(c, tx, c.Param("id"), c.GetString("uid"))
 }
@@ -223,6 +236,9 @@ func RootCallResult(c *gin.Context) {
 	widened().Where("owner_id = ?", uid).First(&u, c.Param("id"))
 	c.JSON(http.StatusOK, u)
 }
+
+// methodDB is passed to a method: not a function whose callers are all seen.
+var methodDB, _ = gorm.Open(nil)
 
 type ownerLoader struct{}
 
@@ -239,9 +255,9 @@ type loader interface {
 // RootMethodIface calls a method statically with a plain handle and through an interface with a widened one:
 // the interface call is not among the call sites seen.
 func RootMethodIface(c *gin.Context) {
-	ownerLoader{}.load(c, rootDB, c.Param("id"), c.GetString("uid"))
+	ownerLoader{}.load(c, methodDB, c.Param("id"), c.GetString("uid"))
 	var l loader = ownerLoader{}
-	l.load(c, rootDB.Or("public = 1"), c.Param("id"), c.GetString("uid"))
+	l.load(c, methodDB.Or("public = 1"), c.Param("id"), c.GetString("uid"))
 }
 
 // ptrDB is assigned once, in its declaration, but its pointee is replaced through the loaded pointer.

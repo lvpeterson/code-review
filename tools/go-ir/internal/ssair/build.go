@@ -529,3 +529,19 @@ func dropDependencySyntax(p *load.Program) {
 		}
 	})
 }
+
+// HasIgnoredFiles reports whether any module package has Go files that the build constraints (tags, file name
+// suffixes) leave out of this build: code the analysis never saw.
+func (r *Result) HasIgnoredFiles() bool {
+	if r == nil || r.src == nil {
+		return false
+	}
+	for _, list := range [][]*packages.Package{r.src.Packages, r.src.Plain} {
+		for _, p := range list {
+			if len(p.IgnoredFiles) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}

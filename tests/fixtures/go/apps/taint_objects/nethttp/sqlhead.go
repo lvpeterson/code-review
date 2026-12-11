@@ -143,3 +143,10 @@ func SQLBackslashDash(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 	_ = db.QueryRow("SELECT '\\'' , ' from docs ' FROM docs JOIN shares ON shares.doc = docs.id -- '\nWHERE docs.id = ? AND owner = ?", r.PathValue("id"), sqlUID(r)).Scan(&name)
 	_, _ = w.Write([]byte(name))
 }
+
+// SQLBracket: T-SQL bracket identifiers hold quote marks that hide a UNION over another table.
+func SQLBracket(w http.ResponseWriter, r *http.Request, db *sql.DB) {
+	var name string
+	_ = db.QueryRow("SELECT [a'] FROM shares UNION SELECT [b'] FROM docs WHERE docs.id = ? AND owner = ?", r.PathValue("id"), sqlUID(r)).Scan(&name)
+	_, _ = w.Write([]byte(name))
+}
