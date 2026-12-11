@@ -40,7 +40,82 @@ _SECTIONS = ("sources", "sinks", "conversions", "sanitizers", "propagators", "id
              "persist", "serializers")
 _MAX_PASSES = 40
 _GORM_PKGS = ("gorm.io/gorm", "github.com/jinzhu/gorm")
-_NEGATING = re.compile(r"\bOR\b|\bNOT\b|<>|!=", re.I)
+_ESC1 = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
+_QID = r"(?:[A-Za-z_][A-Za-z0-9_]*|`[A-Za-z_][A-Za-z0-9_]*`|\"[A-Za-z_][A-Za-z0-9_]*\")"
+_CONJ = re.compile(r"(?:" + _QID + r"\.)?" + _QID + r"[ \t\r\n\f\v]*=[ \t\r\n\f\v]*(\?|\$[1-9][0-9]*)", re.A)
+_AND = re.compile(r"[ \t\r\n\f\v]+AND[ \t\r\n\f\v]+", re.I | re.A)
+_SQL_TAIL = re.compile(r"[ \t\r\n\f\v]*(?:ORDER[ \t\r\n\f\v]+BY|GROUP[ \t\r\n\f\v]+BY|LIMIT|OFFSET|FOR[ \t\r\n\f\v]+UPDATE|RETURNING)\b",
+                       re.I | re.A)
+_TAIL_BAD = re.compile(r"\b(?:UNION|INTERSECT|EXCEPT|SELECT|WHERE|JOIN|OR|AND|NOT)\b", re.I)
+# gorm chain calls that cannot widen or narrow the row filter; Where/First/... are parsed on top of this
+_GORM_NEUTRAL = frozenset({"Model", "Table", "Select", "Order", "Limit", "Offset", "WithContext", "Debug", "Preload",
+                           "Scan", "Count", "Pluck", "Rows", "Row", "Update", "Updates", "UpdateColumn", "UpdateColumns"})
+
+
+_GORM_TERMINAL = frozenset({"First", "Find", "Take", "Last", "Delete", "Scan", "Count", "Pluck", "Rows", "Row",
+                            "Update", "Updates", "UpdateColumn", "UpdateColumns"})
+
+
+def _go_unquote(body: str) -> str | None:
+    """Decode the inside of a Go interpreted string literal; None when it is not valid."""
+    out = bytearray()
+    i, n = 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch != "\\":
+            out += ch.encode("utf-8")
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            return None
+        e = body[i]
+        if e in _ESC1:
+            out.append(_ESC1[e])
+            i += 1
+        elif e == "x" and re.fullmatch(r"[0-9A-Fa-f]{2}", body[i + 1:i + 3]):
+            out.append(int(body[i + 1:i + 3], 16))
+            i += 3
+        elif e in "01234567" and re.fullmatch(r"[0-7]{3}", body[i:i + 3]) and int(body[i:i + 3], 8) < 256:
+            out.append(int(body[i:i + 3], 8))
+            i += 3
+        elif e in "uU":
+            w = 4 if e == "u" else 8
+            h = body[i + 1:i + 1 + w]
+            if not re.fullmatch(r"[0-9A-Fa-f]{%d}" % w, h) or int(h, 16) > 0x10FFFF or 0xD800 <= int(h, 16) < 0xE000:
+                return None
+            out += chr(int(h, 16)).encode("utf-8")
+            i += 1 + w
+        else:
+            return None
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _and_eq_placeholders(text: str) -> list | None:
+    """Placeholders of ``col = ? AND col = ?``; None for anything else (the filter allowlist)."""
+    t = text.strip(" \t\r\n\f\v")
+    if t.startswith("(") and t.endswith(")"):
+        t = t[1:-1].strip(" \t\r\n\f\v")
+    ph = []
+    for part in _AND.split(t):
+        m = _CONJ.fullmatch(part)
+        if m is None:
+            return None
+        ph.append(m.group(1))
+    if len({p[0] for p in ph}) != 1:
+        return None
+    return ph
+
+
+def _ph_positions(ph: list, base: int, nargs: int) -> set:
+    """Argument indexes of the placeholders; ``base`` is the index of the condition argument."""
+    if ph[0] == "?":
+        return {base + 1 + k for k in range(len(ph))} if base + 1 + len(ph) == nargs else set()
+    nums = [int(p[1:]) for p in ph]
+    return {base + k for k in nums} if max(nums) + base < nargs else set()
 _GORM_FILTERS = frozenset({"Where", "First", "Find", "Take", "Last", "Delete"})
 _RAW_SQL_PKGS = frozenset({"database/sql", "github.com/jmoiron/sqlx", "github.com/jackc/pgx", "github.com/jackc/pgx/pgxpool",
                            "github.com/jackc/pgx/v4", "github.com/jackc/pgx/v4/pgxpool", "github.com/jackc/pgx/v5",
@@ -774,23 +849,24 @@ class DeclAnalyzer:
             self._set_type(nm, trefs[i])
 
     # ---------------------------------------------------------------- constants
-    def const_str(self, n: Node | None, depth: int = 0) -> str | None:
+    def const_str(self, n: Node | None, depth: int = 0, decode: bool = False) -> str | None:
+        """Constant string value of ``n``; ``decode`` applies Go escape rules to interpreted literals."""
         if n is None or depth > 6:
             return None
         s = _str(n)
         if s is not None:
-            return s
+            return _go_unquote(s) if decode and n.type == "interpreted_string_literal" else s
         if n.type == "parenthesized_expression" and n.named_child_count == 1:
-            return self.const_str(n.named_children[0], depth + 1)
+            return self.const_str(n.named_children[0], depth + 1, decode)
         if n.type == "identifier":
             name = _t(n)
             if name in self.declared:
                 return None
             val = self.pkg.consts.get(name)
-            return self.const_str(val, depth + 1) if val is not None else None
+            return self.const_str(val, depth + 1, decode) if val is not None else None
         if n.type == "binary_expression" and _t(n.child_by_field_name("operator")) == "+":
-            a = self.const_str(n.child_by_field_name("left"), depth + 1)
-            b = self.const_str(n.child_by_field_name("right"), depth + 1)
+            a = self.const_str(n.child_by_field_name("left"), depth + 1, decode)
+            b = self.const_str(n.child_by_field_name("right"), depth + 1, decode)
             return a + b if a is not None and b is not None else None
         return None
 
@@ -1635,52 +1711,131 @@ class DeclAnalyzer:
         if pkg in _GORM_PKGS:
             if name not in _GORM_FILTERS:
                 return set()
-            top = n
-            while top.parent is not None and top.parent.type in ("selector_expression", "call_expression"):
-                top = top.parent
-            if re.search(r"\.(Or|Not)\s*\(", _t(top)):
-                return set()                # a chain with Or/Not is not provably a restricting filter
-            for a in args:
-                cs = self.const_str(a)
-                if cs is not None and _NEGATING.search(cs):
-                    return set()
-            ci = 0 if name == "Where" else 1       # Find/First/...(&dest, cond, args...)
-            if ci < len(args):
-                ac = _strip(args[ci])
-                if ac is not None and self.const_str(ac) is None and ac.type in (
-                        "identifier", "binary_expression", "call_expression", "selector_expression"):
-                    return set()            # a condition whose text is not a constant
-            return set(range(len(args)))
+            return self._gorm_positions(n, args, name)
         if pkg in _RAW_SQL_PKGS:
             return self._sql_where_positions(args)
         return set()
+
+    def _gorm_chain(self, n: Node) -> tuple | None:
+        """(base, [(method, call)]) of the one expression that holds call ``n``, or None."""
+        top = n
+        while True:
+            sel = top.parent
+            if sel is None or sel.type != "selector_expression" or sel.child_by_field_name("operand") != top:
+                break
+            up = sel.parent
+            if up is None or up.type != "call_expression" or up.child_by_field_name("function") != sel:
+                break
+            top = up
+        calls = []
+        cur = top
+        while True:
+            cur = _strip(cur) if cur is not None and cur.type == "parenthesized_expression" else cur
+            if cur is None:
+                return None
+            if cur.type == "call_expression":
+                fn = cur.child_by_field_name("function")
+                if fn is None or fn.type != "selector_expression":
+                    return None
+                calls.append((_t(fn.child_by_field_name("field")), cur))
+                cur = fn.child_by_field_name("operand")
+            elif cur.type == "selector_expression":
+                cur = cur.child_by_field_name("operand")
+            else:
+                break
+        calls.reverse()
+        return cur, calls
+
+    def _assigned_from_call(self, name: str) -> bool:
+        for x in self.nodes:
+            if x.type in ("short_var_declaration", "assignment_statement"):
+                left, right = x.child_by_field_name("left"), x.child_by_field_name("right")
+                if left is None or right is None:
+                    continue
+                ls = left.named_children
+                rs = right.named_children
+                for i, l in enumerate(ls):
+                    if l.type == "identifier" and _t(l) == name:
+                        r = rs[i] if len(rs) == len(ls) else None
+                        if r is None or _strip(r).type != "selector_expression" and _strip(r).type != "identifier":
+                            return True
+            elif x.type == "var_spec":
+                names = [_t(c) for c in x.children_by_field_name("name")]
+                val = x.child_by_field_name("value")
+                if name in names and val is not None and any(
+                        _strip(v).type == "call_expression" for v in val.named_children):
+                    return True
+        return False
+
+    def _gorm_positions(self, n: Node, args: list, name: str) -> set:
+        """Filter positions of a gorm Where/First/Find/... call: the whole chain must be one expression, built
+        only from known neutral calls and Where/First/... calls whose condition is ``col = ? [AND ...]``."""
+        ch = self._gorm_chain(n)
+        if ch is None:
+            return set()
+        base, calls = ch
+        if not calls or calls[-1][0] not in _GORM_TERMINAL:
+            return set()                    # a builder stored in a variable or passed on
+        if base is None or base.type != "identifier" or self._assigned_from_call(_t(base)):
+            return set()                    # a chain continued from a local query variable is not provable
+        mine: set | None = None
+        for mname, call in calls:
+            cargs = self._arg_nodes(call)
+            if mname in _GORM_FILTERS:
+                ci = 0 if mname == "Where" else 1
+                if ci >= len(cargs):
+                    if mname == "Where":
+                        return set()
+                    pos: set = set()
+                else:
+                    if any(_t(a).endswith("...") for a in cargs[ci:]):
+                        return set()
+                    cond = self.const_str(cargs[ci], decode=True)
+                    ph = _and_eq_placeholders(cond) if cond is not None else None
+                    if ph is None:
+                        return set()
+                    pos = _ph_positions(ph, ci, len(cargs))
+                    if not pos:
+                        return set()
+                if call == n:
+                    mine = pos
+            elif mname not in _GORM_NEUTRAL:
+                return set()
+        return mine or set()
 
     def _sql_where_positions(self, args: list) -> set:
         qi = next((i for i, a in enumerate(args) if self.const_str(a) is not None), None)
         if qi is None or qi > 2 or any(_t(a).endswith("...") for a in args[qi + 1:]):
             return set()
-        q = self.const_str(args[qi])
-        if re.search(r"['\"`]|--|/\*|:[A-Za-z_]|@[A-Za-z_]", q):
+        q = self.const_str(args[qi], decode=True)
+        if q is None or re.search(r"['\x00#]|--|/\*", q):
             return set()
-        wh = [m.start() for m in re.finditer(r"\bWHERE\b", q, re.I)]
+        wh = [m for m in re.finditer(r"\bWHERE\b", q, re.I | re.A)]
         if len(wh) != 1:
             return set()
-        if _NEGATING.search(q[wh[0]:]):
+        head, tail = q[:wh[0].start()], q[wh[0].end():]
+        if re.search(r"[\"`|&]|:[A-Za-z_]|@[A-Za-z_]", head):
             return set()
-        tail = q[wh[0]:]
-        end = re.search(r"\b(LIMIT|OFFSET|ORDER\s+BY|GROUP\s+BY|HAVING|RETURNING|ON\s+CONFLICT|FOR\s+UPDATE|UNION|SET)\b",
-                        tail, re.I)
+        end = _SQL_TAIL.search(tail)
         if end:
+            rest = tail[end.start():]
             tail = tail[:end.start()]
-        head = q[:wh[0]]
-        if "?" in q:
-            if "$" in q:
+            if re.search(r"[^\sA-Za-z0-9_.,*]", rest) or _TAIL_BAD.search(rest):
+                return set()
+        ph = _and_eq_placeholders(tail)
+        if ph is None:
+            return set()
+        if ph[0] == "?":
+            if "$" in head:
                 return set()
             first = head.count("?")
-            return {qi + 1 + first + k for k in range(tail.count("?"))}
-        if "$" in q:
-            return {qi + int(m) for m in re.findall(r"\$(\d+)", tail)}
-        return set()
+            if len(args) - (qi + 1) != first + len(ph):
+                return set()
+            return {qi + 1 + first + k for k in range(len(ph))}
+        if "?" in head:
+            return set()
+        nums = [int(p[1:]) for p in ph]
+        return {qi + k for k in nums} if qi + max(nums) < len(args) else set()
 
     def _object_flows(self, n: Node, c: Callee, args: list, rows: list, known: bool) -> None:
         argsets = [self.ev(a) for a in args]

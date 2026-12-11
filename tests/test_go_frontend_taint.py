@@ -1752,3 +1752,86 @@ def test_identity_in_or_not_or_negative_context_is_not_a_filter(tmp_path):
     want = {k: "unknown" for k in unknown}
     want.update({"RawOwnerOnly": "query", "GormAnd": "query", "GormFindAnd": "query"})
     assert got == want
+
+
+_ALLOW_HDR = '''package main
+
+import (
+	stdsql "database/sql"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+var sdb *stdsql.DB
+
+type Doc struct{ ID, Owner string }
+
+const condOr = "id = ? OR owner = ?"
+
+func H(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	%s
+}
+'''
+
+_ALLOW_CASES = {
+    # (statement, expected identity)
+    "xor": ('sdb.Query("SELECT * FROM docs WHERE id = ? XOR owner = ?", id, uid)', "unknown"),
+    "pipes": ('sdb.Query("SELECT * FROM docs WHERE id = ? || owner = ?", id, uid)', "unknown"),
+    "distinct_from": ('sdb.Query("SELECT * FROM docs WHERE id = $1 AND owner IS DISTINCT FROM $2", id, uid)', "unknown"),
+    "gt": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND owner > ?", id, uid)', "unknown"),
+    "le": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND owner <= ?", id, uid)', "unknown"),
+    "like": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND owner LIKE ?", id, uid)', "unknown"),
+    "in": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND owner IN (?)", id, uid)', "unknown"),
+    "between": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND owner BETWEEN ? AND ?", id, uid, uid)', "unknown"),
+    "is_null": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND owner IS NULL AND x = ?", id, uid)', "unknown"),
+    "func": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND lower(owner) = ?", id, uid)', "unknown"),
+    "subquery": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND owner = (SELECT ?)", id, uid)', "unknown"),
+    "comment": ('sdb.Query("SELECT * FROM docs WHERE id = ? /* x */ AND owner = ?", id, uid)', "unknown"),
+    "escaped_or": ('sdb.Query("SELECT * FROM docs WHERE id = ?\\n\\tOr\\towner = ?", id, uid)', "unknown"),
+    "escaped_hex_or": ('sdb.Query("SELECT * FROM docs WHERE id = ?\\x20\\x4fR owner = ?", id, uid)', "unknown"),
+    "raw_multiline_or": ('sdb.Query(`SELECT * FROM docs\nWHERE id = ?\n  oR owner = ?`, id, uid)', "unknown"),
+    "concat_or": ('sdb.Query("SELECT * FROM docs WHERE id = ? " + "OR owner = ?", id, uid)', "unknown"),
+    "union_tail": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND owner = ? UNION SELECT * FROM docs", id, uid)', "unknown"),
+    "gorm_split_or": ('var d Doc\n\tq := db.Where("id = ? AND owner = ?", id, uid)\n\tq.Or("public = ?", true).First(&d)', "unknown"),
+    "gorm_split_plain": ('var d Doc\n\tq := db.Where("id = ? AND owner = ?", id, uid)\n\tq.First(&d)', "unknown"),
+    "gorm_chained_where_or": ('var d Doc\n\tdb.Where("id = ?", id).Where("owner = ? or public", uid).First(&d)', "unknown"),
+    "gorm_map": ('var d Doc\n\tdb.Where(map[string]interface{}{"id": id, "owner": uid}).First(&d)', "unknown"),
+    "gorm_struct": ('var d Doc\n\tdb.Where(&Doc{ID: id, Owner: uid}).First(&d)', "unknown"),
+    "gorm_in": ('var d Doc\n\tdb.Where("id = ? AND owner IN ?", id, []string{uid, c.Query("o")}).First(&d)', "unknown"),
+    "gorm_scopes": ('var d Doc\n\tdb.Scopes(pub).Where("id = ? AND owner = ?", id, uid).First(&d)', "unknown"),
+    "gorm_or_before": ('var d Doc\n\tdb.Or("public = 1").Where("id = ? AND owner = ?", id, uid).First(&d)', "unknown"),
+    "gorm_const_or": ('var d Doc\n\tdb.Where(condOr, id, uid).First(&d)', "unknown"),
+    "gorm_not_in": ('var d Doc\n\tdb.Find(&d, "id = ? and owner not in (?)", id, uid)', "unknown"),
+    "gorm_gt": ('var d Doc\n\tdb.Where("id = ? AND owner > ?", id, uid).First(&d)', "unknown"),
+    # positive controls
+    "raw_and": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND owner_id = ?", id, uid)', "query"),
+    "raw_and_newline": ('sdb.Query("SELECT * FROM docs WHERE id = ?\\n AND owner = ?", id, uid)', "query"),
+    "raw_order_by": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND owner = ? ORDER BY x LIMIT 5", id, uid)', "query"),
+    "raw_subselect_head": ('sdb.Query("SELECT * FROM (SELECT * FROM docs) d WHERE d.id = ? AND d.owner = ?", id, uid)', "query"),
+    "raw_quoted_dollar": ('sdb.Query("SELECT * FROM docs WHERE id = $1 and owner = $2", id, uid)', "query"),
+    "gorm_and": ('var d Doc\n\tdb.Where("id = ? AND owner_id = ?", id, uid).First(&d)', "query"),
+    "gorm_first_cond": ('var d Doc\n\tdb.First(&d, "id = ? AND owner_id = ?", id, uid)', "query"),
+    "gorm_find_and": ('var d Doc\n\tdb.Find(&d, "id = ? AND `owner` = ?", id, uid)', "query"),
+    "gorm_paren": ('var d Doc\n\tdb.Where("(id = ? AND owner = ?)", id, uid).First(&d)', "query"),
+}
+
+
+def _allow_identity(tmp_path, stmt):
+    flows = _flows(tmp_path, {"main.go": _ALLOW_HDR % stmt})
+    return sorted({f["identity"] for f in flows if f["class"] == "object_id"})
+
+
+@pytest.mark.parametrize("key", list(_ALLOW_CASES))
+def test_identity_query_only_for_and_joined_equality_filters(tmp_path, key):
+    stmt, want = _ALLOW_CASES[key]
+    assert _allow_identity(tmp_path, stmt) == [want], key
+
+
+def test_go_unquote_decodes_escapes():
+    from languages.go.frontend_taint import _go_unquote
+    assert _go_unquote("a\\n\\tOr\\x20b\\u0041\\101") == "a\n\tOr bAA"
+    assert _go_unquote("\\q") is None and _go_unquote("\\'") is None and _go_unquote("\\xZZ") is None
+    assert _go_unquote("\\xff") is None
