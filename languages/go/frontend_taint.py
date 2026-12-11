@@ -57,15 +57,6 @@ _HEAD_OK = (
     re.compile(r"[ \t\r\n\f\v]*UPDATE" + _WS + _TBL + _WS + r"SET" + _WS + r"[^();]+", re.I | re.A),
     re.compile(r"[ \t\r\n\f\v]*DELETE" + _WS + r"FROM" + _WS + _TBL + r"[ \t\r\n\f\v]*", re.I | re.A),
 )
-# gorm chain calls that cannot widen or narrow the row filter; Where/First/... are parsed on top of this
-_GORM_NEUTRAL = frozenset({"Model", "Table", "Select", "Order", "Limit", "Offset", "WithContext", "Debug", "Preload",
-                           "Scan", "Count", "Pluck", "Rows", "Row", "Update", "Updates", "UpdateColumn", "UpdateColumns"})
-
-
-_GORM_TERMINAL = frozenset({"First", "Find", "Take", "Last", "Delete", "Scan", "Count", "Pluck", "Rows", "Row",
-                            "Update", "Updates", "UpdateColumn", "UpdateColumns"})
-
-
 def _go_unquote(body: str) -> str | None:
     """Decode the inside of a Go interpreted string literal; None when it is not valid."""
     out = bytearray()
@@ -120,13 +111,6 @@ def _and_eq_placeholders(text: str) -> list | None:
     return ph
 
 
-def _ph_positions(ph: list, base: int, nargs: int) -> set:
-    """Argument indexes of the placeholders; ``base`` is the index of the condition argument."""
-    if ph[0] == "?":
-        return {base + 1 + k for k in range(len(ph))} if base + 1 + len(ph) == nargs else set()
-    nums = [int(p[1:]) for p in ph]
-    return {base + k for k in nums} if max(nums) + base < nargs else set()
-_GORM_FILTERS = frozenset({"Where", "First", "Find", "Take", "Last", "Delete"})
 _RAW_SQL_PKGS = frozenset({"database/sql", "github.com/jmoiron/sqlx", "github.com/jackc/pgx", "github.com/jackc/pgx/pgxpool",
                            "github.com/jackc/pgx/v4", "github.com/jackc/pgx/v4/pgxpool", "github.com/jackc/pgx/v5",
                            "github.com/jackc/pgx/v5/pgxpool", "github.com/jackc/pgxpool"})
@@ -1719,103 +1703,10 @@ class DeclAnalyzer:
             return set()
         pkg, name = row["pkg"], row["name"]
         if pkg in _GORM_PKGS:
-            if name not in _GORM_FILTERS:
-                return set()
-            return self._gorm_positions(n, args, name)
+            return set()                    # a gorm query never proves an owner filter: the result is unknown
         if pkg in _RAW_SQL_PKGS:
             return self._sql_where_positions(args)
         return set()
-
-    def _gorm_chain(self, n: Node) -> tuple | None:
-        """(base, [(method, call)]) of the one expression that holds call ``n``, or None."""
-        top = n
-        while True:
-            sel = top.parent
-            if sel is None or sel.type != "selector_expression" or sel.child_by_field_name("operand") != top:
-                break
-            up = sel.parent
-            if up is None or up.type != "call_expression" or up.child_by_field_name("function") != sel:
-                break
-            top = up
-        calls = []
-        cur = top
-        while True:
-            cur = _strip(cur) if cur is not None and cur.type == "parenthesized_expression" else cur
-            if cur is None:
-                return None
-            if cur.type == "call_expression":
-                fn = cur.child_by_field_name("function")
-                if fn is None or fn.type != "selector_expression":
-                    return None
-                calls.append((_t(fn.child_by_field_name("field")), cur))
-                cur = fn.child_by_field_name("operand")
-            elif cur.type == "selector_expression":
-                cur = cur.child_by_field_name("operand")
-            else:
-                break
-        calls.reverse()
-        return cur, calls
-
-    def _locally_bound(self, name: str) -> bool:
-        """True when ``name`` is bound inside this declaration by anything other than a parameter or receiver:
-        ``:=``, ``=``, ``var``, a range clause, a type-switch alias, a receive, or a result name."""
-        for x in self.nodes:
-            t = x.type
-            if t in ("short_var_declaration", "assignment_statement", "range_clause", "receive_statement"):
-                left = x.child_by_field_name("left")
-                if left is not None and any(_t(i) == name for i in _walk(left) if i.type == "identifier"):
-                    return True
-            elif t == "var_spec" or t == "const_spec":
-                if any(_t(c) == name for c in x.children_by_field_name("name")):
-                    return True
-            elif t == "type_switch_statement":
-                alias = x.child_by_field_name("alias")
-                if alias is not None and any(_t(i) == name for i in _walk(alias) if i.type == "identifier"):
-                    return True
-            elif t == "inc_dec_statement":
-                continue
-        res = self.node.child_by_field_name("result")
-        if res is not None and res.type == "parameter_list":
-            for p in res.named_children:
-                if any(_t(c) == name for c in p.children_by_field_name("name")):
-                    return True
-        return False
-
-    def _gorm_positions(self, n: Node, args: list, name: str) -> set:
-        """Filter positions of a gorm Where/First/Find/... call: the whole chain must be one expression, built
-        only from known neutral calls and Where/First/... calls whose condition is ``col = ? [AND ...]``."""
-        ch = self._gorm_chain(n)
-        if ch is None:
-            return set()
-        base, calls = ch
-        if not calls or calls[-1][0] not in _GORM_TERMINAL:
-            return set()                    # a builder stored in a variable or passed on
-        if base is None or base.type != "identifier" or self._locally_bound(_t(base)):
-            return set()                    # only a parameter, a field of one, or a package variable is provable
-        mine: set | None = None
-        for mname, call in calls:
-            cargs = self._arg_nodes(call)
-            if mname in _GORM_FILTERS:
-                ci = 0 if mname == "Where" else 1
-                if ci >= len(cargs):
-                    if mname == "Where":
-                        return set()
-                    pos: set = set()
-                else:
-                    if any(_t(a).endswith("...") for a in cargs[ci:]):
-                        return set()
-                    cond = self.const_str(cargs[ci], decode=True)
-                    ph = _and_eq_placeholders(cond) if cond is not None else None
-                    if ph is None:
-                        return set()
-                    pos = _ph_positions(ph, ci, len(cargs))
-                    if not pos:
-                        return set()
-                if call == n:
-                    mine = pos
-            elif mname not in _GORM_NEUTRAL:
-                return set()
-        return mine or set()
 
     def _sql_where_positions(self, args: list) -> set:
         qi = next((i for i, a in enumerate(args) if self.const_str(a) is not None), None)

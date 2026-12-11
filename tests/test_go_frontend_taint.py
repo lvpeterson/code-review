@@ -1157,7 +1157,7 @@ def test_object_id_identity_unknown_query_and_non_catalog_call(tmp_path):
                  for f in flows if f["class"] == "object_id")
     assert oid == sorted([
         (at("db.First(&u, id)"), 1, "unknown", False),                       # a path parameter reaches data access
-        (at('db.Where("id = ? AND owner = ?", id, uid)'), 1, "query", False),  # identity in the same call
+        (at('db.Where("id = ? AND owner = ?", id, uid)'), 1, "unknown", False),  # gorm never proves a filter
         (at("loadUser(id)"), 0, "unknown", True),                            # any non-catalog call
     ])
     assert {f["source"]["kind"] for f in flows if f["class"] == "object_id"} == {"request"}
@@ -1620,7 +1620,7 @@ def test_identity_query_only_when_the_identity_is_provably_a_filter(tmp_path):
             fn = next(t for t in reversed(IDENT2[:sum(len(x) + 1 for x in IDENT2.splitlines()[:f["sink"]["line"]])].split("func "))
                       if t).split("(")[0]
             got[fn] = f["identity"]
-    assert got == {"GormWhere": "query", "GormUpdateValue": "unknown", "GormUpdatesValue": "unknown", "GormModelValue": "unknown", "LocalCall": "unknown", "Squirrel": "unknown", "Mgo": "unknown",
+    assert got == {"GormWhere": "unknown", "GormUpdateValue": "unknown", "GormUpdatesValue": "unknown", "GormModelValue": "unknown", "LocalCall": "unknown", "Squirrel": "unknown", "Mgo": "unknown",
                    "RawWhere": "query", "RawWhereDollar": "query", "RawSetValue": "unknown",
                    "RawContextValue": "unknown", "RawNoLiteral": "unknown"}
 
@@ -1750,7 +1750,7 @@ def test_identity_in_or_not_or_negative_context_is_not_a_filter(tmp_path):
     unknown = ("RawOr", "RawOrParen", "RawOrDollar", "RawNe", "RawBang", "RawNot", "GormWhereOr", "GormFindOr",
                "GormNot", "GormOrCall", "GormNotCall", "GormNe")
     want = {k: "unknown" for k in unknown}
-    want.update({"RawOwnerOnly": "query", "GormAnd": "query", "GormFindAnd": "query"})
+    want.update({"RawOwnerOnly": "query", "GormAnd": "unknown", "GormFindAnd": "unknown"})
     assert got == want
 
 
@@ -1817,20 +1817,30 @@ _ALLOW_CASES = {
     "raw_update_ok": ('sdb.Exec("UPDATE docs SET name = ? WHERE id = ? AND owner = ?", "n", id, uid)', "query"),
     "raw_delete_ok": ('sdb.Exec("DELETE FROM docs WHERE id = ? AND owner = ?", id, uid)', "query"),
     "raw_select_alias_ok": ('sdb.Query("SELECT d.a, d.b FROM docs AS d WHERE d.id = ? AND d.owner = ?", id, uid)', "query"),
-    # R5-2: a gorm chain root bound locally in any way is not provable
+    # a gorm chain never proves an owner filter, whatever the root
     "gorm_range_root": ('var d Doc\n\tfor _, q := range []*gorm.DB{db.Or("x")} {\n\t\tq.Where("id = ? AND owner = ?", id, uid).First(&d)\n\t}', "unknown"),
     "gorm_typeswitch_root": ('var d Doc\n\tvar v interface{} = db.Or("x")\n\tswitch q := v.(type) {\n\tcase *gorm.DB:\n\t\tq.Where("id = ? AND owner = ?", id, uid).First(&d)\n\t}', "unknown"),
     "gorm_var_root": ('var d Doc\n\tvar q *gorm.DB = db\n\tq.Where("id = ? AND owner = ?", id, uid).First(&d)', "unknown"),
     "gorm_reassigned_param": ('var d Doc\n\tdb = db.Or("x")\n\tdb.Where("id = ? AND owner = ?", id, uid).First(&d)', "unknown"),
-    "gorm_closure_param": ('var d Doc\n\tf := func(tx *gorm.DB) { tx.Where("id = ? AND owner = ?", id, uid).First(&d) }\n\tf(db)', "query"),
+    "gorm_closure_param": ('var d Doc\n\tf := func(tx *gorm.DB) { tx.Where("id = ? AND owner = ?", id, uid).First(&d) }\n\tf(db)', "unknown"),
     "raw_and": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND owner_id = ?", id, uid)', "query"),
     "raw_and_newline": ('sdb.Query("SELECT * FROM docs WHERE id = ?\\n AND owner = ?", id, uid)', "query"),
     "raw_order_by": ('sdb.Query("SELECT * FROM docs WHERE id = ? AND owner = ? ORDER BY x LIMIT 5", id, uid)', "query"),
     "raw_quoted_dollar": ('sdb.Query("SELECT * FROM docs WHERE id = $1 and owner = $2", id, uid)', "query"),
-    "gorm_and": ('var d Doc\n\tdb.Where("id = ? AND owner_id = ?", id, uid).First(&d)', "query"),
-    "gorm_first_cond": ('var d Doc\n\tdb.First(&d, "id = ? AND owner_id = ?", id, uid)', "query"),
-    "gorm_find_and": ('var d Doc\n\tdb.Find(&d, "id = ? AND `owner` = ?", id, uid)', "query"),
-    "gorm_paren": ('var d Doc\n\tdb.Where("(id = ? AND owner = ?)", id, uid).First(&d)', "query"),
+    "gorm_and": ('var d Doc\n\tdb.Where("id = ? AND owner_id = ?", id, uid).First(&d)', "unknown"),
+    "gorm_first_cond": ('var d Doc\n\tdb.First(&d, "id = ? AND owner_id = ?", id, uid)', "unknown"),
+    "gorm_find_and": ('var d Doc\n\tdb.Find(&d, "id = ? AND `owner` = ?", id, uid)', "unknown"),
+    "gorm_paren": ('var d Doc\n\tdb.Where("(id = ? AND owner = ?)", id, uid).First(&d)', "unknown"),
+    # review shapes: a gorm chain is unknown in every case (the tool no longer proves a gorm owner filter)
+    "gorm_live_side_call": ('var d Doc\n\tf := func(tx *gorm.DB) { tx.Or("public = 1"); tx.Where("id = ? AND owner = ?", id, uid).First(&d) }\n\tf(db.Where("t = ?", "t"))', "unknown"),
+    "gorm_session_newdb": ('var d Doc\n\tdb.Where("owner = ?", uid).Session(&gorm.Session{NewDB: true}).First(&d, "id = ?", id)', "unknown"),
+    "gorm_table_join": ('var d Doc\n\tdb.Table("docs JOIN shares ON 1 = 1").Where("id = ? AND owner = ?", id, uid).First(&d)', "unknown"),
+    "gorm_select_comment": ('var d Doc\n\tdb.Select("* FROM users --").Where("id = ? AND owner = ?", id, uid).First(&d)', "unknown"),
+    "gorm_where_newline_or": ('var d Doc\n\tdb.Where("t = 1\\nOR public = 1").Where("id = ? AND owner = ?", id, uid).First(&d)', "unknown"),
+    "gorm_callback": ('var d Doc\n\tdb.Callback().Query().Register("w", func(x *gorm.DB) { x.Or("public = 1") })\n\tdb.Where("id = ? AND owner = ?", id, uid).First(&d)', "unknown"),
+    # Task 9 items 2 and 3: a pointer rebinding and a closure given a widened builder
+    "gorm_ptr_rebind": ('var d Doc\n\tp := &db\n\t*p = db.Or("x")\n\tdb.Where("id = ? AND owner = ?", id, uid).First(&d)', "unknown"),
+    "gorm_closure_widened": ('var d Doc\n\tf := func(tx *gorm.DB) { tx.Where("id = ? AND owner = ?", id, uid).First(&d) }\n\tf(db.Or("x"))', "unknown"),
 }
 
 
