@@ -121,4 +121,11 @@ func (db *DB) Transaction(fc func(tx *DB) error, opts ...*sql.TxOptions) error {
 func (db *DB) Begin(opts ...*sql.TxOptions) *DB                                { panic("stub") }
 func (db *DB) Commit() *DB                                                     { panic("stub") }
 func (db *DB) Rollback() *DB                                                   { panic("stub") }
+func (db *DB) Callback() *callbacks                                            { panic("stub") }
 func (db *DB) AutoMigrate(dst ...interface{}) error                            { panic("stub") }
+
+type callbacks struct{}
+type processor struct{}
+
+func (c *callbacks) Query() *processor                        { panic("stub") }
+func (p *processor) Register(name string, fn func(*DB)) error { panic("stub") }

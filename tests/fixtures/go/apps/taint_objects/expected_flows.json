@@ -2042,7 +2042,7 @@
     "via_unknown": false,
     "detail": null,
     "resolution": "name",
-    "identity": "query",
+    "identity": "unknown",
     "type": null
   },
   {
@@ -2086,7 +2086,7 @@
     "via_unknown": false,
     "detail": null,
     "resolution": "name",
-    "identity": "query",
+    "identity": "unknown",
     "type": null
   },
   {
@@ -2130,7 +2130,7 @@
     "via_unknown": false,
     "detail": null,
     "resolution": "name",
-    "identity": "query",
+    "identity": "unknown",
     "type": null
   },
   {
@@ -2152,7 +2152,7 @@
     "via_unknown": false,
     "detail": null,
     "resolution": "name",
-    "identity": "query",
+    "identity": "unknown",
     "type": null
   },
   {
@@ -2790,7 +2790,7 @@
     "via_unknown": false,
     "detail": null,
     "resolution": "name",
-    "identity": "query",
+    "identity": "unknown",
     "type": null
   },
   {
@@ -3626,7 +3626,7 @@
     "via_unknown": false,
     "detail": null,
     "resolution": "name",
-    "identity": "query",
+    "identity": "unknown",
     "type": null
   },
   {
@@ -3644,6 +3644,270 @@
       "line": 160,
       "arg": 1,
       "function": "example.test/taint_objects/ginapp.plainDeepB"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name",
+    "identity": null,
+    "type": null
+  },
+  {
+    "class": "object_id",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Param",
+      "name": "id",
+      "file": "ginapp/roots5.go",
+      "line": 25
+    },
+    "sink": {
+      "api": "(*gorm.DB).First",
+      "file": "ginapp/roots5.go",
+      "line": 19,
+      "arg": 1,
+      "function": "example.test/taint_objects/ginapp.sideOnLive"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name",
+    "identity": "unknown",
+    "type": null
+  },
+  {
+    "class": "sql",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Param",
+      "name": "id",
+      "file": "ginapp/roots5.go",
+      "line": 25
+    },
+    "sink": {
+      "api": "(*gorm.DB).First",
+      "file": "ginapp/roots5.go",
+      "line": 19,
+      "arg": 1,
+      "function": "example.test/taint_objects/ginapp.sideOnLive"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name",
+    "identity": null,
+    "type": null
+  },
+  {
+    "class": "object_id",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Param",
+      "name": "id",
+      "file": "ginapp/roots5.go",
+      "line": 31
+    },
+    "sink": {
+      "api": "(*gorm.DB).First",
+      "file": "ginapp/roots5.go",
+      "line": 31,
+      "arg": 1,
+      "function": "example.test/taint_objects/ginapp.ShapeSessionNewDB"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name",
+    "identity": "unknown",
+    "type": null
+  },
+  {
+    "class": "sql",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Param",
+      "name": "id",
+      "file": "ginapp/roots5.go",
+      "line": 31
+    },
+    "sink": {
+      "api": "(*gorm.DB).First",
+      "file": "ginapp/roots5.go",
+      "line": 31,
+      "arg": 1,
+      "function": "example.test/taint_objects/ginapp.ShapeSessionNewDB"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name",
+    "identity": null,
+    "type": null
+  },
+  {
+    "class": "object_id",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Param",
+      "name": "id",
+      "file": "ginapp/roots5.go",
+      "line": 38
+    },
+    "sink": {
+      "api": "(*gorm.DB).First",
+      "file": "ginapp/roots5.go",
+      "line": 38,
+      "arg": 1,
+      "function": "example.test/taint_objects/ginapp.ShapeTableJoin"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name",
+    "identity": "unknown",
+    "type": null
+  },
+  {
+    "class": "sql",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Param",
+      "name": "id",
+      "file": "ginapp/roots5.go",
+      "line": 38
+    },
+    "sink": {
+      "api": "(*gorm.DB).First",
+      "file": "ginapp/roots5.go",
+      "line": 38,
+      "arg": 1,
+      "function": "example.test/taint_objects/ginapp.ShapeTableJoin"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name",
+    "identity": null,
+    "type": null
+  },
+  {
+    "class": "object_id",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Param",
+      "name": "id",
+      "file": "ginapp/roots5.go",
+      "line": 45
+    },
+    "sink": {
+      "api": "(*gorm.DB).First",
+      "file": "ginapp/roots5.go",
+      "line": 45,
+      "arg": 1,
+      "function": "example.test/taint_objects/ginapp.ShapeSelectComment"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name",
+    "identity": "unknown",
+    "type": null
+  },
+  {
+    "class": "sql",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Param",
+      "name": "id",
+      "file": "ginapp/roots5.go",
+      "line": 45
+    },
+    "sink": {
+      "api": "(*gorm.DB).First",
+      "file": "ginapp/roots5.go",
+      "line": 45,
+      "arg": 1,
+      "function": "example.test/taint_objects/ginapp.ShapeSelectComment"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name",
+    "identity": null,
+    "type": null
+  },
+  {
+    "class": "object_id",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Param",
+      "name": "id",
+      "file": "ginapp/roots5.go",
+      "line": 52
+    },
+    "sink": {
+      "api": "(*gorm.DB).First",
+      "file": "ginapp/roots5.go",
+      "line": 52,
+      "arg": 1,
+      "function": "example.test/taint_objects/ginapp.ShapeWhereNewlineOr"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name",
+    "identity": "unknown",
+    "type": null
+  },
+  {
+    "class": "sql",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Param",
+      "name": "id",
+      "file": "ginapp/roots5.go",
+      "line": 52
+    },
+    "sink": {
+      "api": "(*gorm.DB).First",
+      "file": "ginapp/roots5.go",
+      "line": 52,
+      "arg": 1,
+      "function": "example.test/taint_objects/ginapp.ShapeWhereNewlineOr"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name",
+    "identity": null,
+    "type": null
+  },
+  {
+    "class": "object_id",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Param",
+      "name": "id",
+      "file": "ginapp/roots5.go",
+      "line": 65
+    },
+    "sink": {
+      "api": "(*gorm.DB).First",
+      "file": "ginapp/roots5.go",
+      "line": 65,
+      "arg": 1,
+      "function": "example.test/taint_objects/ginapp.ShapeCallback"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "name",
+    "identity": "unknown",
+    "type": null
+  },
+  {
+    "class": "sql",
+    "source": {
+      "kind": "request",
+      "api": "(*gin.Context).Param",
+      "name": "id",
+      "file": "ginapp/roots5.go",
+      "line": 65
+    },
+    "sink": {
+      "api": "(*gorm.DB).First",
+      "file": "ginapp/roots5.go",
+      "line": 65,
+      "arg": 1,
+      "function": "example.test/taint_objects/ginapp.ShapeCallback"
     },
     "via_unknown": false,
     "detail": null,

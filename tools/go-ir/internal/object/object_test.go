@@ -207,12 +207,12 @@ func wantFixtureFlows() []string {
 		"GormGreater | object_id | (*gorm.DB).Where | id=unknown type=- via=false | " + g,
 		"SplitChain | object_id | (*gorm.DB).Where | id=unknown type=- via=false | " + g,
 		"GormExtraArg | object_id | (*gorm.DB).Where | id=unknown type=- via=false | " + g,
-		// gorm chain roots: query only on a package variable assigned once, or a parameter every caller gives such a chain
-		"RootGlobal | object_id | (*gorm.DB).First | id=query type=- via=false | " + g,
-		"RootGlobalChain | object_id | (*gorm.DB).First | id=query type=- via=false | " + g,
-		"ownedByParam | object_id | (*gorm.DB).First | id=query type=- via=false | " + g,
-		"ownedByParam | object_id | (*gorm.DB).First | id=query type=- via=false | " + g,
-		"RootLocalAlias | object_id | (*gorm.DB).First | id=query type=- via=false | " + g,
+		// gorm chains never prove a filter: every case is unknown, whatever the root
+		"RootGlobal | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"RootGlobalChain | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"ownedByParam | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"ownedByParam | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"RootLocalAlias | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"RootLater | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"ownedByOrParam | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"ownedByMixed | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
@@ -233,6 +233,13 @@ func wantFixtureFlows() []string {
 		"ownedBySide | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"load | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"load | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		// gorm shapes that widen a statement (live side call, NewDB session, Table join, Select comment, newline OR, Callback)
+		"sideOnLive | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"ShapeSessionNewDB | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"ShapeTableJoin | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"ShapeSelectComment | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"ShapeWhereNewlineOr | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"ShapeCallback | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		// raw SQL: the whole statement is plain
 		"SQLCommaJoinTight | object_id | (*sql.DB).QueryRow | id=unknown type=- via=false | (*http.Request).PathValue",
 		"SQLUnionLead | object_id | (*sql.DB).QueryRow | id=unknown type=- via=false | (*http.Request).PathValue",
@@ -265,7 +272,7 @@ func wantFixtureFlows() []string {
 		"RootClosureCapture | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"RootDeferWrite | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"RootIfaceUse | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
-		"plainDeepB | object_id | (*gorm.DB).First | id=query type=- via=false | " + g,
+		"plainDeepB | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"SQLSetAndWhere | object_id | (*sql.DB).Exec | id=unknown type=- via=false | (*http.Request).PathValue",
 		// id words: uid, uuid, ownerGuid and post_ids flow; fluid and guidance do not
 		"IDWords | object_id | (*gorm.DB).Where | id=none type=- via=false | (*gin.Context).Query",
@@ -370,7 +377,7 @@ func TestIDWords(t *testing.T) {
 	}
 }
 
-// A package that fails to type-check can hold the only widening write of a global: no root is plain then.
+// A gorm chain is unknown with or without a package that fails to type-check.
 func TestLimitedPackageMakesRootsUnknown(t *testing.T) {
 	const handler = `package main
 
@@ -422,15 +429,15 @@ func main() { http.HandleFunc("/a/{id}", H); _ = http.ListenAndServe(":8080", ni
 		}
 		return "<no flow>"
 	}
-	if got := idOf(build(false)); got != "query" {
-		t.Fatalf("control: identity = %s, want query", got)
+	if got := idOf(build(false)); got != "unknown" {
+		t.Fatalf("control: identity = %s, want unknown (a gorm chain never proves a filter)", got)
 	}
 	if got := idOf(build(true)); got != "unknown" {
 		t.Errorf("with a limited package: identity = %s, want unknown", got)
 	}
 }
 
-// A file excluded by build constraints can hold the only widening write of a global: no root is plain then.
+// A gorm chain is unknown with or without a build-excluded file.
 func TestBuildTagExcludedFileMakesRootsUnknown(t *testing.T) {
 	const handler = `package main
 
@@ -479,8 +486,8 @@ func main() { http.HandleFunc("/a/{id}", H); _ = http.ListenAndServe(":8080", ni
 		return "<no flow>"
 	}
 	const widen = "package q\n\nfunc init() { DB = DB.Or(\"public = 1\") }\n"
-	if got := idOf(build("", "")); got != "query" {
-		t.Fatalf("control: identity = %s, want query", got)
+	if got := idOf(build("", "")); got != "unknown" {
+		t.Fatalf("control: identity = %s, want unknown (a gorm chain never proves a filter)", got)
 	}
 	if got := idOf(build("q/widen.go", "//go:build windows\n\n"+widen)); got != "unknown" {
 		t.Errorf("tag-excluded file: identity = %s, want unknown", got)

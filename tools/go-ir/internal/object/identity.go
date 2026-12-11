@@ -68,7 +68,6 @@ type flowCtx struct {
 	fluent  []ssa.CallInstruction // the data-access calls chained with the sink, sink first
 	write   bool                  // the data-access chain changes or deletes
 	blocked bool                  // an Or or OrWhere call sits in the chain: identity in other calls proves nothing
-	unplain bool                  // a gorm chain whose root or calls are not proven plain: identity in it is not a proven filter
 	verCach map[verKey]bool
 	roots   map[*ssa.Alloc][]ssa.CallInstruction // local variables a data-access call fills, with those calls
 	split   bool                                 // the chain is not one expression: a call's result is used twice
@@ -764,11 +763,6 @@ func (fc *flowCtx) buildFluent() {
 	if !fc.c.calleeOf(fc.sink.Common()).ok {
 		fc.write = true
 	}
-	// a gorm chain is plain only when its root and every call in it are proven so: otherwise an OR may sit in
-	// a part of the chain this analysis does not see
-	if sn := fc.c.calleeOf(fc.sink.Common()); sn.ok && sn.hasRecv && strings.Contains(sn.pkg, "gorm") && !fc.plainChain() {
-		fc.unplain = true
-	}
 }
 
 func isOrName(name string) bool {
@@ -859,8 +853,7 @@ const (
 )
 
 // queryHit: an identity value reaches the data-access call (or a call chained with it). It counts as a query
-// only where it is provably a filter: the condition arguments of a gorm Where, First, Find or Delete, or a
-// placeholder in the WHERE clause of a constant SQL text. An identity that is a value written by the statement,
+// only where it is provably a filter: a placeholder in the WHERE clause of a constant SQL text. An identity that is a value written by the statement,
 // rides in a context, or sits where nothing proves a filter gives qMaybe.
 func (fc *flowCtx) queryHit(frames []frame) qhit {
 	best := qNone
@@ -877,7 +870,7 @@ func (fc *flowCtx) queryHit(frames []frame) qhit {
 			if !fc.rel(frames, 0, v, kIdent, call, 0) {
 				continue
 			}
-			if !fc.blocked && !fc.unplain && !fc.split && !isContextType(v.Type()) && fc.filterOperand(frames, call, nd, ops, k) {
+			if !fc.blocked && !fc.split && !isContextType(v.Type()) && fc.filterOperand(frames, call, nd, ops, k) {
 				return qFilter
 			}
 			best = qMaybe
@@ -914,59 +907,9 @@ func isSQLPkg(p string) bool {
 func (fc *flowCtx) filterOperand(frames []frame, call ssa.CallInstruction, nd callee, ops []ssa.Value, k int) bool {
 	switch {
 	case strings.Contains(nd.pkg, "gorm"):
-		first := -1 // index of the condition text
-		switch nd.name {
-		case "Where":
-			first = 0
-		case "First", "Take", "Last", "Find", "Delete", "FirstOrInit", "FirstOrCreate":
-			first = 1
-		case "Raw", "Exec":
-			return fc.sqlFilter(frames, call, ops, k)
-		}
-		// the text must be a constant, and the identity one of the arguments bound to its placeholders
-		if first < 0 || first >= len(ops) || k != first+1 {
-			return false
-		}
-		q, ok := constStr(ops[first])
-		if !ok || !allConjuncts(asciiLower(q)) {
-			return false
-		}
-		toks, ok := placeholders(asciiLower(q))
-		if !ok {
-			return false
-		}
-		return fc.identityElementBelow(frames, call, ops[k], len(toks))
+		return false // a gorm query never proves an owner filter: the result is unknown
 	case isSQLPkg(nd.pkg):
 		return fc.sqlFilter(frames, call, ops, k)
-	}
-	return false
-}
-
-// identityElementBelow: v is a variadic argument list with an identity value at an index below n.
-func (fc *flowCtx) identityElementBelow(frames []frame, call ssa.CallInstruction, v ssa.Value, n int) bool {
-	sl, ok := v.(*ssa.Slice)
-	if !ok {
-		return false
-	}
-	al, ok := sl.X.(*ssa.Alloc)
-	if !ok || al.Comment != "varargs" {
-		return false
-	}
-	elems, ok := indexedElements(al)
-	if !ok {
-		return false
-	}
-	for j, e := range elems {
-		for {
-			if mi, ok := e.(*ssa.MakeInterface); ok {
-				e = mi.X
-				continue
-			}
-			break
-		}
-		if j < n && fc.rel(frames, 0, e, kIdent, call, 0) {
-			return true
-		}
 	}
 	return false
 }
