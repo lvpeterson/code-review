@@ -68,6 +68,7 @@ type flowCtx struct {
 	fluent  []ssa.CallInstruction // the data-access calls chained with the sink, sink first
 	write   bool                  // the data-access chain changes or deletes
 	blocked bool                  // an Or or OrWhere call sits in the chain: identity in other calls proves nothing
+	unplain bool                  // a gorm chain whose root or calls are not proven plain: identity in it is not a proven filter
 	verCach map[verKey]bool
 	roots   map[*ssa.Alloc][]ssa.CallInstruction // local variables a data-access call fills, with those calls
 	split   bool                                 // the chain is not one expression: a call's result is used twice
@@ -763,6 +764,11 @@ func (fc *flowCtx) buildFluent() {
 	if !fc.c.calleeOf(fc.sink.Common()).ok {
 		fc.write = true
 	}
+	// a gorm chain is plain only when its root and every call in it are proven so: otherwise an OR may sit in
+	// a part of the chain this analysis does not see
+	if sn := fc.c.calleeOf(fc.sink.Common()); sn.ok && sn.hasRecv && strings.Contains(sn.pkg, "gorm") && !fc.plainChain() {
+		fc.unplain = true
+	}
 }
 
 func isOrName(name string) bool {
@@ -871,7 +877,7 @@ func (fc *flowCtx) queryHit(frames []frame) qhit {
 			if !fc.rel(frames, 0, v, kIdent, call, 0) {
 				continue
 			}
-			if !fc.blocked && !fc.split && !isContextType(v.Type()) && fc.filterOperand(frames, call, nd, ops, k) {
+			if !fc.blocked && !fc.unplain && !fc.split && !isContextType(v.Type()) && fc.filterOperand(frames, call, nd, ops, k) {
 				return qFilter
 			}
 			best = qMaybe
@@ -1190,6 +1196,9 @@ func placeholderInWhere(q string, toks []placeholder, j int) bool {
 	q = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(q), ";"))
 	w := findWord(q, "where")
 	if w < 0 || findWord(q[w+len("where"):], "where") >= 0 {
+		return false
+	}
+	if !plainHead(q[:w]) {
 		return false
 	}
 	start, end := w+len("where"), len(q)
@@ -1794,4 +1803,100 @@ func addFieldNames(set map[string]bool, t types.Type, idx int) {
 			}
 		}
 	}
+}
+
+// blankQuotes replaces every quoted segment of a SQL text by one letter. It reports false when a quote is not
+// closed.
+func blankQuotes(s string) (string, bool) {
+	var sb strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != '\'' && c != '"' && c != '`' {
+			sb.WriteByte(c)
+			continue
+		}
+		j := strings.IndexByte(s[i+1:], c)
+		if j < 0 {
+			return "", false
+		}
+		sb.WriteByte('q')
+		i += j + 1
+	}
+	return sb.String(), true
+}
+
+// isSQLKeyword: a word that may not be a table name or an alias: it starts a join, a set operation or a clause.
+func isSQLKeyword(t string) bool {
+	switch t {
+	case "join", "left", "right", "inner", "outer", "cross", "full", "natural", "union", "intersect", "except", "where",
+		"on", "using", "group", "order", "limit", "select", "from", "lateral", "for", "offset", "having", "window", "fetch",
+		"set", "as", "with", "returning", "only", "values":
+		return true
+	}
+	return false
+}
+
+func isIdent(t string) bool {
+	if t == "" || (t[0] >= '0' && t[0] <= '9') || isSQLKeyword(t) {
+		return false
+	}
+	for i := 0; i < len(t); i++ {
+		if !isWordByte(t[i]) && t[i] != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// plainHead reports whether the text before the WHERE (lower case) is exactly SELECT <columns> FROM <table>
+// [alias], UPDATE <table> SET <assignments> or DELETE FROM <table>: one table, no join of any kind, no set
+// operation, no subquery, no second statement. Anything else (WITH, UNION, a comma between tables, UPDATE ...
+// FROM, DELETE ... USING, a parenthesis) is not plain.
+func plainHead(head string) bool {
+	h, ok := blankQuotes(strings.TrimSpace(head))
+	if !ok || strings.ContainsAny(h, "();") || strings.Contains(h, "--") || strings.Contains(h, "/*") {
+		return false
+	}
+	banned := func(s string, words ...string) bool {
+		for _, w := range words {
+			if findWord(s, w) >= 0 {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case strings.HasPrefix(h, "select ") || strings.HasPrefix(h, "select\t") || strings.HasPrefix(h, "select\n"):
+		rest := h[len("select"):]
+		f := findWord(rest, "from")
+		if f < 0 {
+			return false
+		}
+		cols, tail := rest[:f], rest[f+len("from"):]
+		if strings.TrimSpace(cols) == "" || strings.ContainsAny(cols, "?$@:") ||
+			banned(cols, "select", "from", "union", "intersect", "except", "join", "where", "with") {
+			return false
+		}
+		t := strings.Fields(tail)
+		switch len(t) {
+		case 1:
+			return isIdent(t[0])
+		case 2:
+			return isIdent(t[0]) && isIdent(t[1])
+		case 3:
+			return isIdent(t[0]) && t[1] == "as" && isIdent(t[2])
+		}
+		return false
+	case strings.HasPrefix(h, "update"):
+		t := strings.Fields(h[len("update"):])
+		if len(t) < 3 || !isIdent(t[0]) || t[1] != "set" {
+			return false
+		}
+		set := strings.Join(t[2:], " ")
+		return !banned(set, "from", "join", "using", "select", "union", "intersect", "except", "with", "where")
+	case strings.HasPrefix(h, "delete"):
+		t := strings.Fields(h)
+		return len(t) == 3 && t[0] == "delete" && t[1] == "from" && isIdent(t[2])
+	}
+	return false
 }

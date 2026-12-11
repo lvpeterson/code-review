@@ -33,6 +33,7 @@ type ctx struct {
 	t       *tables.Tables
 	modPkgs map[*types.Package]bool
 	funcs   map[*ssa.Function]bool
+	idx     *progIndex
 }
 
 // Run builds the object facts. tr may be nil (the taint run failed): then only structs and responses are
