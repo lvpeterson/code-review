@@ -39,6 +39,11 @@ UNPROVEN_CLASSES = frozenset({"sql", "command", "nosql", "ldap", "template", "pa
 _SECTIONS = ("sources", "sinks", "conversions", "sanitizers", "propagators", "identity", "data_access",
              "persist", "serializers")
 _MAX_PASSES = 40
+_GORM_PKGS = ("gorm.io/gorm", "github.com/jinzhu/gorm")
+_GORM_FILTERS = frozenset({"Where", "Not", "Or", "First", "Find", "Take", "Last", "Delete"})
+_RAW_SQL_PKGS = frozenset({"database/sql", "github.com/jmoiron/sqlx", "github.com/jackc/pgx", "github.com/jackc/pgx/pgxpool",
+                           "github.com/jackc/pgx/v4", "github.com/jackc/pgx/v4/pgxpool", "github.com/jackc/pgx/v5",
+                           "github.com/jackc/pgx/v5/pgxpool", "github.com/jackc/pgxpool"})
 _MAX_NODES = 150_000
 _MAX_HOPS = 20
 _MAX_STEPS = 3_000_000       # merged taint entries per declaration and phase (solve, check): a work cap, not time
@@ -1222,7 +1227,7 @@ class DeclAnalyzer:
                 self._transfer(n)
             if not self.changed:
                 return
-        raise _Budget()
+        raise _WorkCap()         # the pass limit is a budget like the step cap: keep what is found, never drop
 
     def _hop(self, n: Node, name: str) -> tuple:
         return (self.fi.rel, _line(n), f"assigned to {name}")
@@ -1618,15 +1623,56 @@ class DeclAnalyzer:
         elif c.kind in ("local", "dyn"):
             self._object_flows(n, c, args, [{"args": [-1], "pkg": "", "recv": None, "name": c.name}], False)
 
+    def _filter_positions(self, c: Callee, args: list, row: dict, known: bool) -> set:
+        """Argument positions of this data-access call that are provably a filter (a WHERE condition).
+
+        Anything else -- a value being written, a context, a call outside the catalog, a name-only match -- is
+        not provable, so an identity there never makes ``identity: "query"``."""
+        if not known or c.name_only or not row.get("pkg"):
+            return set()
+        pkg, name = row["pkg"], row["name"]
+        if pkg in _GORM_PKGS:
+            return set(range(len(args))) if name in _GORM_FILTERS else set()
+        if pkg in _RAW_SQL_PKGS:
+            return self._sql_where_positions(args)
+        return set()
+
+    def _sql_where_positions(self, args: list) -> set:
+        qi = next((i for i, a in enumerate(args) if self.const_str(a) is not None), None)
+        if qi is None or qi > 2 or any(_t(a).endswith("...") for a in args[qi + 1:]):
+            return set()
+        q = self.const_str(args[qi])
+        if re.search(r"['\"`]|--|/\*|:[A-Za-z_]|@[A-Za-z_]", q):
+            return set()
+        wh = [m.start() for m in re.finditer(r"\bWHERE\b", q, re.I)]
+        if len(wh) != 1:
+            return set()
+        tail = q[wh[0]:]
+        end = re.search(r"\b(LIMIT|OFFSET|ORDER\s+BY|GROUP\s+BY|HAVING|RETURNING|ON\s+CONFLICT|FOR\s+UPDATE|UNION|SET)\b",
+                        tail, re.I)
+        if end:
+            tail = tail[:end.start()]
+        head = q[:wh[0]]
+        if "?" in q:
+            if "$" in q:
+                return set()
+            first = head.count("?")
+            return {qi + 1 + first + k for k in range(tail.count("?"))}
+        if "$" in q:
+            return {qi + int(m) for m in re.findall(r"\$(\d+)", tail)}
+        return set()
+
     def _object_flows(self, n: Node, c: Callee, args: list, rows: list, known: bool) -> None:
         argsets = [self.ev(a) for a in args]
-        ident_unk: bool | None = None
-        for s in argsets:
-            for (o, _cl), info in s.items():
-                if o.kind == "identity":
-                    ident_unk = info.unk if ident_unk is None else (ident_unk or info.unk)
         seen = set()
         for row in rows:
+            ident_unk: bool | None = None
+            for i in self._filter_positions(c, args, row, known):
+                if i >= len(argsets):
+                    continue
+                for (o, _cl), info in argsets[i].items():
+                    if o.kind == "identity":
+                        ident_unk = info.unk if ident_unk is None else (ident_unk or info.unk)
             for pos in self._positions(row["args"], len(args), None):
                 for (o, _cl), info in argsets[pos].items():
                     if o.kind != "request" or not o.idlike or (pos, o) in seen:

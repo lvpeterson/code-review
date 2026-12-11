@@ -1497,4 +1497,129 @@ def test_work_cap_keeps_a_flow_at_the_sink_and_is_fast(tmp_path):
     assert sinks == {_line_of(src, 'db.Query("S" + p)'), _line_of(src, "db.Query(acc)")}
     assert all(f["resolution"] == "name" and f["via_unknown"] for f in flows if f["source"]["kind"] == "unproven")
     assert [f for f in flows if f["source"]["api"] == "work cap reached"]
+    # the request-source flow found before the cap is kept, not only the unproven fallback
+    assert [f for f in flows if f["class"] == "sql" and f["source"]["kind"] == "request"
+            and f["sink"]["line"] == _line_of(src, "db.Query(acc)")]
     _doc(tmp_path)
+
+
+def test_pass_limit_is_a_budget_like_the_work_cap(tmp_path):
+    rev = [f"\ta{i} := a{i + 1}" for i in range(1, 60)]
+    src = _go('"net/http"\nstdsql "database/sql"',
+              'var db *stdsql.DB\nfunc h(w http.ResponseWriter, r *http.Request, p string) {\n\ta60 := r.FormValue("x")\n'
+              + "\n".join(rev) + '\n\tdb.Query("S" + p)\n\tdb.Query(a1)\n}')
+    _write(tmp_path, {"main.go": src})
+    flows, limited, _d = analyze_scan(tmp_path)
+    assert [x["reason"] for x in limited] == ["taint budget reached"]
+    assert {f["sink"]["line"] for f in flows if f["class"] == "sql"} == {
+        _line_of(src, 'db.Query("S" + p)'), _line_of(src, "db.Query(a1)")}
+    assert all(f["via_unknown"] for f in flows if f["source"]["kind"] == "unproven")
+    _doc(tmp_path)
+
+
+IDENT2 = """package main
+
+import (
+	"context"
+	stdsql "database/sql"
+
+	sq "github.com/Masterminds/squirrel"
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+	"gopkg.in/mgo.v2"
+)
+
+var sdb *stdsql.DB
+var col *mgo.Collection
+
+func GormWhere(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("order_id")
+	var o Doc
+	db.Where("id = ? AND owner = ?", id, uid).First(&o)
+}
+
+func GormUpdateValue(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	db.Where("id = ?", id).Update("owner_id", uid)
+}
+
+func GormUpdatesValue(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	db.Where("id = ?", id).Updates(map[string]any{"owner_id": uid})
+}
+
+func GormModelValue(c *gin.Context, db *gorm.DB) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	db.Model(&Doc{ID: id, Owner: uid}).Update("note", "x")
+}
+
+func LocalCall(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	loadDoc(id, uid)
+}
+
+func Squirrel(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	sq.Select("*").From("docs").Where("id = ? AND owner = ?", id, uid)
+}
+
+func Mgo(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	col.Find(map[string]string{"id": id, "owner": uid})
+}
+
+func RawWhere(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	sdb.Exec("UPDATE docs SET note = note WHERE id = ? AND owner = ?", id, uid)
+}
+
+func RawWhereDollar(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	sdb.Query("SELECT * FROM docs WHERE owner = $2 AND id = $1", id, uid)
+}
+
+func RawSetValue(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	sdb.Exec("UPDATE docs SET editor = ? WHERE id = ?", uid, id)
+}
+
+func RawContextValue(c *gin.Context) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	ctx := context.WithValue(context.Background(), "u", uid)
+	sdb.QueryRowContext(ctx, "SELECT * FROM docs WHERE id = ?", id)
+}
+
+func RawNoLiteral(c *gin.Context, q string) {
+	uid := c.GetString("userID")
+	id := c.Query("doc_id")
+	sdb.Exec(q, id, uid)
+}
+
+type Doc struct{ ID, Owner string }
+
+func loadDoc(id, owner string) {}
+"""
+
+
+def test_identity_query_only_when_the_identity_is_provably_a_filter(tmp_path):
+    flows = _flows(tmp_path, {"main.go": IDENT2})
+    got = {}
+    for f in flows:
+        if f["class"] == "object_id":
+            fn = next(t for t in reversed(IDENT2[:sum(len(x) + 1 for x in IDENT2.splitlines()[:f["sink"]["line"]])].split("func "))
+                      if t).split("(")[0]
+            got[fn] = f["identity"]
+    assert got == {"GormWhere": "query", "GormUpdateValue": "unknown", "GormUpdatesValue": "unknown", "GormModelValue": "unknown", "LocalCall": "unknown", "Squirrel": "unknown", "Mgo": "unknown",
+                   "RawWhere": "query", "RawWhereDollar": "query", "RawSetValue": "unknown",
+                   "RawContextValue": "unknown", "RawNoLiteral": "unknown"}
