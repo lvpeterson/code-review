@@ -200,12 +200,38 @@ type respOp struct {
 	class ctClass
 }
 
-func (e *emitter) isStdPkg(p string) bool {
-	first := p
-	if i := strings.IndexByte(p, '/'); i >= 0 {
-		first = p[:i]
+// stdCommit reports whether a call is to a standard-library function known to write to a response, or to wrap it,
+// without ever changing its headers. The package must be one the loader did not take from the scanned modules and
+// not a bundled stub: the shape of the import path says nothing (a module may be called `myapp`). Any other call
+// that receives the response, its header map or a value made from them is unknown.
+func (e *emitter) stdCommit(id calleeID) bool {
+	if id.stub || id.hasRecv {
+		return false
 	}
-	return !strings.Contains(first, ".")
+	for _, sp := range e.r.Packages {
+		if sp.Pkg != nil && sp.Pkg.Path() == id.pkg {
+			return false
+		}
+	}
+	switch id.pkg {
+	case "fmt":
+		switch id.name {
+		case "Fprint", "Fprintf", "Fprintln", "Sprint", "Sprintf", "Sprintln", "Errorf":
+			return true
+		}
+	case "io":
+		switch id.name {
+		case "WriteString", "Copy", "CopyN", "CopyBuffer":
+			return true
+		}
+	case "bufio":
+		return id.name == "NewWriter" || id.name == "NewWriterSize"
+	case "encoding/json", "encoding/xml":
+		return id.name == "NewEncoder" || id.name == "Marshal" || id.name == "MarshalIndent"
+	case "strconv", "strings", "bytes":
+		return true
+	}
+	return false
 }
 
 // benignHTTP are net/http functions that cannot make a response HTML.
@@ -294,7 +320,7 @@ func (c *condCtx) classifyCall(ci ssa.CallInstruction) respOp {
 		return c.headerCall(op, id, cc, 0)
 	case strings.HasPrefix(id.pkg, "github.com/gofiber/fiber") && id.name == "Type" && id.hasRecv:
 		return c.fiberType(op, id, cc)
-	case c.e.isStdPkg(id.pkg):
+	case c.e.stdCommit(id):
 		op.kind = opCommit
 		return op
 	case id.hasRecv && quietMethods(id.name) && (strings.Contains(id.pkg, "gin-gonic/gin") || strings.Contains(id.pkg, "labstack/echo") ||

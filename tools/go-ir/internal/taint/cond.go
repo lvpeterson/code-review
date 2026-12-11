@@ -293,11 +293,20 @@ func (c *condCtx) stringOnly() decision {
 		return decision{}
 	}
 	for _, t := range ts {
-		if mayBeString(t) {
+		if mayBeString(t) || isGormClause(t) {
 			return decision{}
 		}
 	}
 	return decision{drop: true}
+}
+
+// isGormClause: a value from gorm's clause package (Expr, NamedExpr, ...) carries SQL text in a string field.
+func isGormClause(t types.Type) bool {
+	n, ok := types.Unalias(deref(t)).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil {
+		return false
+	}
+	return strings.HasPrefix(n.Obj().Pkg().Path(), "gorm.io/gorm/clause")
 }
 
 // ---- map_keys ----
