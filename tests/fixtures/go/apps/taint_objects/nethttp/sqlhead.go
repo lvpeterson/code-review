@@ -129,3 +129,17 @@ func SQLUnionLead(w http.ResponseWriter, r *http.Request, db *sql.DB) {
 	_ = db.QueryRow("SELECT 1 UNION SELECT name FROM docs WHERE id = ? AND owner = ?", r.PathValue("id"), sqlUID(r)).Scan(&name)
 	_, _ = w.Write([]byte(name))
 }
+
+// SQLHashComment: a MySQL # comment with a quote hides the JOIN from the quote scan.
+func SQLHashComment(w http.ResponseWriter, r *http.Request, db *sql.DB) {
+	var name string
+	_ = db.QueryRow("SELECT name #'\nFROM docs JOIN shares ON shares.doc = docs.id #' from docs\nWHERE docs.id = ? AND owner = ?", r.PathValue("id"), sqlUID(r)).Scan(&name)
+	_, _ = w.Write([]byte(name))
+}
+
+// SQLBackslashDash: a backslash escape and a -- comment hide the JOIN.
+func SQLBackslashDash(w http.ResponseWriter, r *http.Request, db *sql.DB) {
+	var name string
+	_ = db.QueryRow("SELECT '\\'' , ' from docs ' FROM docs JOIN shares ON shares.doc = docs.id -- '\nWHERE docs.id = ? AND owner = ?", r.PathValue("id"), sqlUID(r)).Scan(&name)
+	_, _ = w.Write([]byte(name))
+}

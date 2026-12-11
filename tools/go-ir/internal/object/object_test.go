@@ -228,6 +228,8 @@ func wantFixtureFlows() []string {
 		"RootScopes | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"RootSideOr | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"RootCallResult | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"RootPointeeWrite | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"ownedByWritten | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"ownedBySide | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"load | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
 		"load | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
@@ -249,6 +251,8 @@ func wantFixtureFlows() []string {
 		"SQLSubColumn | object_id | (*sql.DB).QueryRow | id=unknown type=- via=false | (*http.Request).PathValue",
 		"SQLSemicolon | object_id | (*sql.DB).Exec | id=unknown type=- via=false | (*http.Request).PathValue",
 		"SQLWithHead | object_id | (*sql.DB).QueryRow | id=unknown type=- via=false | (*http.Request).PathValue",
+		"SQLHashComment | object_id | (*sql.DB).QueryRow | id=unknown type=- via=false | (*http.Request).PathValue",
+		"SQLBackslashDash | object_id | (*sql.DB).QueryRow | id=unknown type=- via=false | (*http.Request).PathValue",
 		"SQLSetAndWhere | object_id | (*sql.DB).Exec | id=unknown type=- via=false | (*http.Request).PathValue",
 		// id words: uid, uuid, ownerGuid and post_ids flow; fluid and guidance do not
 		"IDWords | object_id | (*gorm.DB).Where | id=none type=- via=false | (*gin.Context).Query",
@@ -350,5 +354,65 @@ func TestIDWords(t *testing.T) {
 		if isIDName(n) {
 			t.Errorf("%q should not be an id name", n)
 		}
+	}
+}
+
+// A package that fails to type-check can hold the only widening write of a global: no root is plain then.
+func TestLimitedPackageMakesRootsUnknown(t *testing.T) {
+	const handler = `package main
+
+import (
+	"net/http"
+
+	"gorm.io/gorm"
+
+	"example.test/lim/q"
+)
+
+type User struct{ ID uint }
+
+func H(w http.ResponseWriter, r *http.Request) {
+	var u User
+	uid, _ := r.Context().Value("uid").(string)
+	q.DB.Where("owner_id = ?", uid).First(&u, r.PathValue("id"))
+	_, _ = w.Write(nil)
+}
+
+var _ *gorm.DB
+
+func main() { http.HandleFunc("/a/{id}", H); _ = http.ListenAndServe(":8080", nil) }
+`
+	build := func(withBad bool) string {
+		dir := t.TempDir()
+		w := func(name, body string) {
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w("go.mod", "module example.test/lim\n\ngo 1.26\n\nrequire gorm.io/gorm v1.25.12\n")
+		w("main.go", handler)
+		w("q/q.go", "package q\n\nimport \"gorm.io/gorm\"\n\nvar DB, _ = gorm.Open(nil)\n")
+		if withBad {
+			w("bad/bad.go", "package bad\n\nimport \"example.test/lim/q\"\n\nfunc Widen() {\n\tq.DB = q.DB.Or(\"public = 1\")\n\tvar x int = \"s\"\n\t_ = x\n}\n")
+		}
+		return dir
+	}
+	idOf := func(dir string) string {
+		rn := runDir(t, dir)
+		for _, f := range rn.res.Flows {
+			if f.Class == "object_id" && f.Identity != nil {
+				return *f.Identity
+			}
+		}
+		return "<no flow>"
+	}
+	if got := idOf(build(false)); got != "query" {
+		t.Fatalf("control: identity = %s, want query", got)
+	}
+	if got := idOf(build(true)); got != "unknown" {
+		t.Errorf("with a limited package: identity = %s, want unknown", got)
 	}
 }

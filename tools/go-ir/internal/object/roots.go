@@ -46,6 +46,7 @@ type progIndex struct {
 	callers    map[*ssa.Function][]ssa.CallInstruction
 	asValue    map[*ssa.Function]bool
 	globalUses map[*ssa.Global][]ssa.Instruction
+	written    map[ssa.Value]bool // values stored through (Store.Addr) or whose field or element is addressed
 }
 
 func (c *ctx) index() *progIndex {
@@ -56,6 +57,7 @@ func (c *ctx) index() *progIndex {
 		callers:    map[*ssa.Function][]ssa.CallInstruction{},
 		asValue:    map[*ssa.Function]bool{},
 		globalUses: map[*ssa.Global][]ssa.Instruction{},
+		written:    map[ssa.Value]bool{},
 	}
 	seen := map[*ssa.Function]bool{}
 	var scan func(fn *ssa.Function)
@@ -75,6 +77,14 @@ func (c *ctx) index() *progIndex {
 							ix.callers[sc] = append(ix.callers[sc], cc)
 						}
 					}
+				}
+				switch x := in.(type) {
+				case *ssa.Store:
+					ix.written[x.Addr] = true
+				case *ssa.FieldAddr:
+					ix.written[x.X] = true
+				case *ssa.IndexAddr:
+					ix.written[x.X] = true
 				}
 				var buf [8]*ssa.Value
 				gseen := map[*ssa.Global]bool{}
@@ -107,7 +117,7 @@ func (c *ctx) index() *progIndex {
 // plainRoot reports whether v, the receiver of a gorm chain (or a value passed to a parameter that is), is a
 // handle whose history is visible and cannot hold an OR.
 func (c *ctx) plainRoot(v ssa.Value, depth int, seen map[*ssa.Parameter]bool) bool {
-	if v == nil || depth > 12 {
+	if v == nil || depth > 12 || c.partial() {
 		return false
 	}
 	switch x := v.(type) {
@@ -147,7 +157,7 @@ func (c *ctx) globalPlain(g *ssa.Global, depth int, seen map[*ssa.Parameter]bool
 	for _, in := range c.index().globalUses[g] {
 		switch x := in.(type) {
 		case *ssa.UnOp:
-			if x.Op != token.MUL || x.X != ssa.Value(g) {
+			if x.Op != token.MUL || x.X != ssa.Value(g) || c.writtenThrough(x) {
 				return false
 			}
 		case *ssa.Store:
@@ -187,6 +197,9 @@ func (c *ctx) initPlain(v ssa.Value, depth int, seen map[*ssa.Parameter]bool) bo
 // seen, each of which passes a plain value.
 func (c *ctx) paramPlain(p *ssa.Parameter, depth int, seen map[*ssa.Parameter]bool) bool {
 	fn := p.Parent()
+	if c.writtenThrough(p) {
+		return false
+	}
 	if fn == nil || fn.Parent() != nil || fn.Synthetic != "" || fn.Signature.Recv() != nil || fn.Origin() != nil || fn.TypeParams().Len() > 0 {
 		return false
 	}
@@ -231,4 +244,51 @@ func (fc *flowCtx) plainChain() bool {
 		}
 	}
 	return true
+}
+
+// partial: some function of the module has no analysed body (a package that failed to type-check, a limited
+// function), so a write that widens a root may be invisible: no root counts as plain.
+func (c *ctx) partial() bool {
+	if len(c.r.Limited) > 0 || (c.tr != nil && len(c.tr.Limited) > 0) {
+		return true
+	}
+	for _, n := range c.r.Notes {
+		if strings.HasPrefix(n, "taint limited to single functions") {
+			return true
+		}
+	}
+	return false
+}
+
+// writtenThrough: the handle v (a loaded package variable or a parameter) is stored through, has a field or
+// element addressed, or is passed to a module function that does so with that parameter.
+func (c *ctx) writtenThrough(v ssa.Value) bool {
+	ix := c.index()
+	if ix.written[v] {
+		return true
+	}
+	refs := v.Referrers()
+	if refs == nil {
+		return false
+	}
+	for _, r := range *refs {
+		cc, ok := r.(ssa.CallInstruction)
+		if !ok {
+			continue
+		}
+		common := cc.Common()
+		fn := common.StaticCallee()
+		if fn == nil || common.IsInvoke() {
+			continue
+		}
+		for i, a := range common.Args {
+			if a != v || i >= len(fn.Params) {
+				continue
+			}
+			if ix.written[fn.Params[i]] {
+				return true
+			}
+		}
+	}
+	return false
 }

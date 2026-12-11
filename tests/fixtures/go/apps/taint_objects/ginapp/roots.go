@@ -243,3 +243,34 @@ func RootMethodIface(c *gin.Context) {
 	var l loader = ownerLoader{}
 	l.load(c, rootDB.Or("public = 1"), c.Param("id"), c.GetString("uid"))
 }
+
+// ptrDB is assigned once, in its declaration, but its pointee is replaced through the loaded pointer.
+var ptrDB, _ = gorm.Open(nil)
+
+func widenPtr() { *ptrDB = *ptrDB.Or("public = 1") }
+
+// RootPointeeWrite starts on a variable whose pointee is overwritten with a widened chain.
+func RootPointeeWrite(c *gin.Context) {
+	widenPtr()
+	uid := c.GetString("uid")
+	var u models.User
+	ptrDB.Where("owner_id = ?", uid).First(&u, c.Param("id"))
+	c.JSON(http.StatusOK, u)
+}
+
+// wideDB is plain by its declaration, but widenParam overwrites its pointee.
+var wideDB, _ = gorm.Open(nil)
+
+func widenParam(db *gorm.DB) { *db = *db.Or("public = 1") }
+
+func ownedByWritten(c *gin.Context, tx *gorm.DB, id, uid string) {
+	var u models.User
+	tx.Where("owner_id = ?", uid).First(&u, id)
+	c.JSON(http.StatusOK, u)
+}
+
+// RootParamPointeeWrite passes the plain variable to a helper that overwrites its pointee.
+func RootParamPointeeWrite(c *gin.Context) {
+	widenParam(wideDB)
+	ownedByWritten(c, wideDB, c.Param("id"), c.GetString("uid"))
+}
