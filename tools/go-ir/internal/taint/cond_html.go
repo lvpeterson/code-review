@@ -204,7 +204,14 @@ type respOp struct {
 // without ever changing its headers. The package must be one the loader did not take from the scanned modules and
 // not a bundled stub: the shape of the import path says nothing (a module may be called `myapp`). Any other call
 // that receives the response, its header map or a value made from them is unknown.
-func (e *emitter) stdCommit(id calleeID) bool {
+func (e *emitter) stdCommit(id calleeID, cc *ssa.CallCommon) bool {
+	if !e.stdCommitName(id) {
+		return false
+	}
+	return argsCannotRunUserCode(id, cc)
+}
+
+func (e *emitter) stdCommitName(id calleeID) bool {
 	if id.stub || id.hasRecv {
 		return false
 	}
@@ -232,6 +239,105 @@ func (e *emitter) stdCommit(id calleeID) bool {
 		return true
 	}
 	return false
+}
+
+// writerArgs is how many leading arguments of an allowlisted function are the writer (the response itself or a
+// writer made from it). Every other argument must be of a type that cannot run user code.
+func writerArgs(id calleeID) int {
+	switch id.pkg {
+	case "fmt":
+		if strings.HasPrefix(id.name, "Fprint") {
+			return 1
+		}
+	case "io":
+		if id.name == "WriteString" || id.name == "Copy" || id.name == "CopyN" || id.name == "CopyBuffer" {
+			return 1
+		}
+	case "bufio", "encoding/json", "encoding/xml":
+		if id.name == "NewWriter" || id.name == "NewWriterSize" || id.name == "NewEncoder" {
+			return 1
+		}
+	}
+	return 0
+}
+
+// argsCannotRunUserCode is true when every argument after the writer is a basic value or []byte (a type with no
+// methods), so the call cannot reach a String, Error, MarshalJSON, Read or similar user method. A variadic ...any
+// is followed into the values stored in it. Anything else (interface, error, struct, pointer, map, func, other
+// slice) is treated as able to run user code.
+func argsCannotRunUserCode(id calleeID, cc *ssa.CallCommon) bool {
+	if cc == nil || cc.IsInvoke() {
+		return false
+	}
+	for i, a := range cc.Args {
+		if i < writerArgs(id) {
+			continue
+		}
+		if !plainArg(a) {
+			return false
+		}
+	}
+	return true
+}
+
+func plainType(t types.Type) bool {
+	if n, ok := t.(*types.Named); ok && n.NumMethods() > 0 {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return u.Kind() != types.UnsafePointer && u.Info()&types.IsUntyped == 0
+	case *types.Slice:
+		b, ok := u.Elem().Underlying().(*types.Basic)
+		return ok && b.Kind() == types.Byte
+	}
+	return false
+}
+
+func plainArg(v ssa.Value) bool {
+	if sl, ok := v.Type().Underlying().(*types.Slice); ok {
+		if _, isIface := sl.Elem().Underlying().(*types.Interface); isIface {
+			return plainVariadic(v)
+		}
+	}
+	return plainType(v.Type())
+}
+
+// plainVariadic checks the ...any slice a variadic call builds: nil, or an array filled only by stores of
+// basic values converted to an interface.
+func plainVariadic(v ssa.Value) bool {
+	if c, ok := v.(*ssa.Const); ok {
+		return c.IsNil()
+	}
+	sl, ok := v.(*ssa.Slice)
+	if !ok {
+		return false
+	}
+	al, ok := sl.X.(*ssa.Alloc)
+	if !ok {
+		return false
+	}
+	for _, r := range *al.Referrers() {
+		switch r := r.(type) {
+		case *ssa.Slice, *ssa.DebugRef:
+		case *ssa.IndexAddr:
+			for _, rr := range *r.Referrers() {
+				switch rr := rr.(type) {
+				case *ssa.DebugRef:
+				case *ssa.Store:
+					mi, ok := rr.Val.(*ssa.MakeInterface)
+					if rr.Addr != ssa.Value(r) || !ok || !plainType(mi.X.Type()) {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // benignHTTP are net/http functions that cannot make a response HTML.
@@ -320,7 +426,7 @@ func (c *condCtx) classifyCall(ci ssa.CallInstruction) respOp {
 		return c.headerCall(op, id, cc, 0)
 	case strings.HasPrefix(id.pkg, "github.com/gofiber/fiber") && id.name == "Type" && id.hasRecv:
 		return c.fiberType(op, id, cc)
-	case c.e.stdCommit(id):
+	case c.e.stdCommit(id, cc):
 		op.kind = opCommit
 		return op
 	case id.hasRecv && quietMethods(id.name) && (strings.Contains(id.pkg, "gin-gonic/gin") || strings.Contains(id.pkg, "labstack/echo") ||
@@ -436,6 +542,14 @@ func (c *condCtx) htmlResponse() decision {
 		return unknown
 	}
 	c.root = root
+	// the write itself is a std call that formats its arguments: a Stringer, error or Marshaler among them
+	// may run user code that sets the type
+	if sc, ok := c.call.(*ssa.Call); ok && sc.Common().StaticCallee() != nil {
+		id := c.w.identify(sc.Common().StaticCallee())
+		if id.ok && c.e.stdCommitName(id) && !argsCannotRunUserCode(id, sc.Common()) {
+			return unknown
+		}
+	}
 	fn := c.call.Parent()
 	if fn == nil || len(fn.Blocks) == 0 {
 		return unknown
