@@ -47,6 +47,16 @@ _AND = re.compile(r"[ \t\r\n\f\v]+AND[ \t\r\n\f\v]+", re.I | re.A)
 _SQL_TAIL = re.compile(r"[ \t\r\n\f\v]*(?:ORDER[ \t\r\n\f\v]+BY|GROUP[ \t\r\n\f\v]+BY|LIMIT|OFFSET|FOR[ \t\r\n\f\v]+UPDATE|RETURNING)\b",
                        re.I | re.A)
 _TAIL_BAD = re.compile(r"\b(?:UNION|INTERSECT|EXCEPT|SELECT|WHERE|JOIN|OR|AND|NOT)\b", re.I)
+_WS = r"[ \t\r\n\f\v]+"
+_TBL = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?"
+_HEAD_WORDS = re.compile(r"\b(?:UNION|INTERSECT|EXCEPT|SELECT|WHERE|JOIN|WITH|VALUES|RETURNING)\b", re.I | re.A)
+# the whole statement before WHERE: one plain SELECT .. FROM t, UPDATE t SET .., or DELETE FROM t -- nothing else
+_HEAD_OK = (
+    re.compile(r"[ \t\r\n\f\v]*SELECT" + _WS + r"[^?$();]+?" + _WS + r"FROM" + _WS + _TBL + r"(?:" + _WS + r"(?:AS" + _WS +
+               r")?[A-Za-z_][A-Za-z0-9_]*)?[ \t\r\n\f\v]*", re.I | re.A),
+    re.compile(r"[ \t\r\n\f\v]*UPDATE" + _WS + _TBL + _WS + r"SET" + _WS + r"[^();]+", re.I | re.A),
+    re.compile(r"[ \t\r\n\f\v]*DELETE" + _WS + r"FROM" + _WS + _TBL + r"[ \t\r\n\f\v]*", re.I | re.A),
+)
 # gorm chain calls that cannot widen or narrow the row filter; Where/First/... are parsed on top of this
 _GORM_NEUTRAL = frozenset({"Model", "Table", "Select", "Order", "Limit", "Offset", "WithContext", "Debug", "Preload",
                            "Scan", "Count", "Pluck", "Rows", "Row", "Update", "Updates", "UpdateColumn", "UpdateColumns"})
@@ -1746,24 +1756,28 @@ class DeclAnalyzer:
         calls.reverse()
         return cur, calls
 
-    def _assigned_from_call(self, name: str) -> bool:
+    def _locally_bound(self, name: str) -> bool:
+        """True when ``name`` is bound inside this declaration by anything other than a parameter or receiver:
+        ``:=``, ``=``, ``var``, a range clause, a type-switch alias, a receive, or a result name."""
         for x in self.nodes:
-            if x.type in ("short_var_declaration", "assignment_statement"):
-                left, right = x.child_by_field_name("left"), x.child_by_field_name("right")
-                if left is None or right is None:
-                    continue
-                ls = left.named_children
-                rs = right.named_children
-                for i, l in enumerate(ls):
-                    if l.type == "identifier" and _t(l) == name:
-                        r = rs[i] if len(rs) == len(ls) else None
-                        if r is None or _strip(r).type != "selector_expression" and _strip(r).type != "identifier":
-                            return True
-            elif x.type == "var_spec":
-                names = [_t(c) for c in x.children_by_field_name("name")]
-                val = x.child_by_field_name("value")
-                if name in names and val is not None and any(
-                        _strip(v).type == "call_expression" for v in val.named_children):
+            t = x.type
+            if t in ("short_var_declaration", "assignment_statement", "range_clause", "receive_statement"):
+                left = x.child_by_field_name("left")
+                if left is not None and any(_t(i) == name for i in _walk(left) if i.type == "identifier"):
+                    return True
+            elif t == "var_spec" or t == "const_spec":
+                if any(_t(c) == name for c in x.children_by_field_name("name")):
+                    return True
+            elif t == "type_switch_statement":
+                alias = x.child_by_field_name("alias")
+                if alias is not None and any(_t(i) == name for i in _walk(alias) if i.type == "identifier"):
+                    return True
+            elif t == "inc_dec_statement":
+                continue
+        res = self.node.child_by_field_name("result")
+        if res is not None and res.type == "parameter_list":
+            for p in res.named_children:
+                if any(_t(c) == name for c in p.children_by_field_name("name")):
                     return True
         return False
 
@@ -1776,8 +1790,8 @@ class DeclAnalyzer:
         base, calls = ch
         if not calls or calls[-1][0] not in _GORM_TERMINAL:
             return set()                    # a builder stored in a variable or passed on
-        if base is None or base.type != "identifier" or self._assigned_from_call(_t(base)):
-            return set()                    # a chain continued from a local query variable is not provable
+        if base is None or base.type != "identifier" or self._locally_bound(_t(base)):
+            return set()                    # only a parameter, a field of one, or a package variable is provable
         mine: set | None = None
         for mname, call in calls:
             cargs = self._arg_nodes(call)
@@ -1815,6 +1829,11 @@ class DeclAnalyzer:
             return set()
         head, tail = q[:wh[0].start()], q[wh[0].end():]
         if re.search(r"[\"`|&]|:[A-Za-z_]|@[A-Za-z_]", head):
+            return set()
+        if not any(r.fullmatch(head) for r in _HEAD_OK):
+            return set()                    # the whole statement is allowlisted, not just the WHERE condition
+        body = re.sub(r"^[ \t\r\n\f\v]*(?:SELECT|UPDATE|DELETE)", "", head, flags=re.I | re.A)
+        if _HEAD_WORDS.search(body):
             return set()
         end = _SQL_TAIL.search(tail)
         if end:
