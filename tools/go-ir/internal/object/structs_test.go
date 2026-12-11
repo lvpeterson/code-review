@@ -26,6 +26,7 @@ func TestFixtureStructs(t *testing.T) {
 	rn := runDir(t, appRoot(t, "taint_objects"))
 	const m = "example.test/taint_objects/models."
 	want := []string{
+		"example.test/taint_objects/ginapp.DTO | DTO | persisted=false res=type | Name json=name jh=false bh=false ref=- emb=false",
 		m + "Account | Account | persisted=true res=type | ID json=id jh=false bh=false ref=- emb=false; UserID json=user_id jh=false bh=false ref=- emb=false",
 		m + "Address | Address | persisted=false res=type | City json=city jh=false bh=false ref=- emb=false",
 		m + "Profile | Profile | persisted=false res=type | Address json=address jh=false bh=false ref=" + m + "Address emb=false; Owner json=owner jh=false bh=false ref=" + m + "User emb=false; Tags json=tags jh=false bh=false ref=" + m + "Tag emb=false",
@@ -51,6 +52,7 @@ func TestFixtureStructs(t *testing.T) {
 func TestFixtureResponses(t *testing.T) {
 	rn := runDir(t, appRoot(t, "taint_objects"))
 	const m = "example.test/taint_objects/models."
+	const dto = "example.test/taint_objects/ginapp.DTO"
 	byFn := map[string][]string{}
 	for _, r := range rn.res.Responses {
 		byFn[short(r.Function)] = append(byFn[short(r.Function)], r.Type)
@@ -62,7 +64,8 @@ func TestFixtureResponses(t *testing.T) {
 	}
 	special := map[string][]string{
 		"RespUser": {m + "User"}, "RespPointer": {m + "User"}, "RespH": {m + "User"},
-		"RespDTO": {m + "UserInput"}, "RespNested": {m + "Profile"}, "ShowByName": {m + "User"},
+		"RespDTO": {m + "UserInput"}, "NetEarly": {m + "User", m + "User"}, "LeakOnMismatch": {m + "User", m + "User"},
+		"DTOOut": {dto}, "DTOEarly": {dto}, "PtrDTO": {dto}, "IDCompareDTO": {dto}, "DTOFall": {dto}, "ReturnDTO": {dto}, "RespNested": {m + "Profile"}, "ShowByName": {m + "User"},
 	}
 	for fn, want := range special {
 		if strings.Join(byFn[fn], ",") != strings.Join(want, ",") {

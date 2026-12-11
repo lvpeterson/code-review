@@ -70,6 +70,8 @@ type flowCtx struct {
 	blocked bool                  // an Or or OrWhere call sits in the chain: identity in other calls proves nothing
 	verCach map[verKey]bool
 	roots   map[*ssa.Alloc][]ssa.CallInstruction // local variables a data-access call fills, with those calls
+	split   bool                                 // the chain is not one expression: a call's result is used twice
+	wide    bool                                 // fromLoaded also follows every value computed from the loaded object
 }
 
 type verKey struct {
@@ -324,60 +326,127 @@ func (fc *flowCtx) hasDataLabel(v ssa.Value) bool {
 // value read from a variable the call filled (and read where the call can have run before it), or the call's
 // result; in a caller, the result of the call that went down the chain. Anything else is not the loaded object.
 func (fc *flowCtx) fromLoaded(frames []frame, i int, v ssa.Value, use ssa.Instruction, depth int) bool {
-	if v == nil || depth > maxWalk {
+	limit := maxWalk
+	if fc.wide {
+		limit = maxWalk + 8
+	}
+	if v == nil || depth > limit {
 		return false
 	}
 	if fc.roots == nil {
 		fc.findRoots()
 	}
+	rec := func(x ssa.Value) bool { return fc.fromLoaded(frames, i, x, use, depth+1) }
 	switch x := v.(type) {
 	case *ssa.Alloc:
-		if i != 0 {
-			return false
+		if i == 0 {
+			for _, call := range fc.roots[x] {
+				if use == nil || reachable(call, use) {
+					return true
+				}
+			}
 		}
-		for _, call := range fc.roots[x] {
-			if use == nil || reachable(call, use) {
-				return true
+		return fc.wide && fc.allocDerived(frames, i, x, use, depth)
+	case *ssa.Call:
+		if i == 0 && ssa.CallInstruction(x) == fc.sink {
+			return true
+		}
+		if i > 0 && ssa.CallInstruction(x) == frames[i].at {
+			return true
+		}
+		if fc.wide {
+			for _, o := range operands(x.Common()) {
+				if rec(o) {
+					return true
+				}
 			}
 		}
 		return false
-	case *ssa.Call:
-		if i == 0 {
-			return ssa.CallInstruction(x) == fc.sink
-		}
-		return ssa.CallInstruction(x) == frames[i].at
 	case *ssa.FieldAddr:
-		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+		return rec(x.X)
 	case *ssa.Field:
-		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+		return rec(x.X)
 	case *ssa.IndexAddr:
-		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+		return rec(x.X)
 	case *ssa.Index:
-		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+		return rec(x.X)
 	case *ssa.UnOp:
-		return x.Op == token.MUL && fc.fromLoaded(frames, i, x.X, use, depth+1)
+		return (x.Op == token.MUL || fc.wide) && rec(x.X)
 	case *ssa.Convert:
-		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+		return rec(x.X)
 	case *ssa.ChangeType:
-		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+		return rec(x.X)
 	case *ssa.MakeInterface:
-		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+		return rec(x.X)
 	case *ssa.Extract:
-		return fc.fromLoaded(frames, i, x.Tuple, use, depth+1)
+		return rec(x.Tuple)
 	case *ssa.Slice:
-		return fc.fromLoaded(frames, i, x.X, use, depth+1)
+		return rec(x.X)
 	case *ssa.Phi:
 		if len(x.Edges) == 0 {
 			return false
 		}
 		for _, e := range x.Edges {
-			if !fc.fromLoaded(frames, i, e, use, depth+1) {
+			if fc.wide {
+				if rec(e) {
+					return true
+				}
+			} else if !rec(e) {
 				return false
 			}
 		}
-		return true
+		return !fc.wide
+	case *ssa.BinOp:
+		return fc.wide && (rec(x.X) || rec(x.Y))
+	case *ssa.ChangeInterface:
+		return fc.wide && rec(x.X)
+	case *ssa.TypeAssert:
+		return fc.wide && rec(x.X)
+	case *ssa.Lookup:
+		return fc.wide && (rec(x.X) || rec(x.Index))
 	}
 	return false
+}
+
+// allocDerived reports whether a local variable that is not filled by a data-access call holds something made
+// from the loaded object: a value stored into it (or into one of its fields or elements), or a call that takes
+// its address together with such a value.
+func (fc *flowCtx) allocDerived(frames []frame, i int, al *ssa.Alloc, use ssa.Instruction, depth int) bool {
+	var viaAddr func(a ssa.Value, d int) bool
+	viaAddr = func(a ssa.Value, d int) bool {
+		refs := a.Referrers()
+		if refs == nil || d > 4 {
+			return false
+		}
+		for _, r := range *refs {
+			switch y := r.(type) {
+			case *ssa.Store:
+				if y.Addr == a && fc.fromLoaded(frames, i, y.Val, use, depth+1) {
+					return true
+				}
+			case *ssa.FieldAddr:
+				if viaAddr(y, d+1) {
+					return true
+				}
+			case *ssa.IndexAddr:
+				if viaAddr(y, d+1) {
+					return true
+				}
+			case *ssa.Slice:
+				if viaAddr(y, d+1) {
+					return true
+				}
+			case ssa.CallInstruction:
+				for _, o := range operands(y.Common()) {
+					if o != a && fc.fromLoaded(frames, i, o, use, depth+1) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	return viaAddr(al, 0)
 }
 
 // ---- verified identity ----
@@ -546,24 +615,37 @@ func edgeDom(b *ssa.BasicBlock, idx int, use ssa.Instruction) bool {
 	return true
 }
 
-// leavesWithout reports whether the code from block bad never reaches block ok.
-func leavesWithout(bad, ok *ssa.BasicBlock) bool {
-	if bad == ok {
-		return false
-	}
-	seen := map[*ssa.BasicBlock]bool{bad: true}
-	work := []*ssa.BasicBlock{bad}
+// blocksFrom returns the blocks the code from start can run in (start included).
+func blocksFrom(start *ssa.BasicBlock) map[*ssa.BasicBlock]bool {
+	seen := map[*ssa.BasicBlock]bool{start: true}
+	work := []*ssa.BasicBlock{start}
 	for len(work) > 0 {
 		b := work[len(work)-1]
 		work = work[:len(work)-1]
 		for _, s := range b.Succs {
-			if s == ok {
-				return false
-			}
 			if !seen[s] {
 				seen[s] = true
 				work = append(work, s)
 			}
+		}
+	}
+	return seen
+}
+
+// leavesWithout reports whether the unequal side (bad) of a compare leaves the function without sharing any
+// code with the equal side (ok), and without reaching the call through which the data goes on (at). Two sides
+// that merge again are not a guard, whatever each of them does before.
+func leavesWithout(bad, ok *ssa.BasicBlock, at ssa.Instruction) bool {
+	if bad == ok || at == nil || at.Block() == nil {
+		return false
+	}
+	badSide, okSide := blocksFrom(bad), blocksFrom(ok)
+	if badSide[at.Block()] {
+		return false
+	}
+	for b := range badSide {
+		if okSide[b] {
+			return false
 		}
 	}
 	return true
@@ -641,6 +723,32 @@ func (fc *flowCtx) buildFluent() {
 		fc.fluent = append(fc.fluent, next)
 		fwd = next
 	}
+	inChain := map[ssa.Instruction]bool{}
+	for _, call := range fc.fluent {
+		inChain[call] = true
+		if call.Block() != fc.sink.Block() {
+			fc.split = true
+		}
+	}
+	for _, call := range fc.fluent {
+		v, ok := call.(ssa.Value)
+		if !ok || v.Referrers() == nil {
+			continue
+		}
+		uses, next := 0, 0
+		for _, r := range *v.Referrers() {
+			if _, dbg := r.(*ssa.DebugRef); dbg {
+				continue
+			}
+			uses++
+			if inChain[r] {
+				next++
+			}
+		}
+		if next > 0 && uses != 1 {
+			fc.split = true
+		}
+	}
 	for _, call := range fc.fluent {
 		n := fc.c.calleeOf(call.Common())
 		name := n.name
@@ -659,7 +767,7 @@ func (fc *flowCtx) buildFluent() {
 
 func isOrName(name string) bool {
 	switch name {
-	case "Or", "OrWhere", "OrNot":
+	case "Or", "OrWhere", "OrNot", "Not":
 		return true
 	}
 	return false
@@ -719,10 +827,14 @@ func constStr(v ssa.Value) (string, bool) {
 // ---- evaluating one chain ----
 
 func (fc *flowCtx) evalChain(frames []frame) level {
-	if fc.queryHit(frames) {
+	q := fc.queryHit(frames)
+	if q == qFilter {
 		return lvQuery
 	}
 	best := lvNone
+	if q == qMaybe {
+		best = lvUnknown
+	}
 	for i := range frames {
 		if l := fc.evalFrame(frames, i); l > best {
 			best = l
@@ -731,23 +843,382 @@ func (fc *flowCtx) evalChain(frames []frame) level {
 	return best
 }
 
-// queryHit: an identity value reaches the data-access call (or a call chained with it).
-func (fc *flowCtx) queryHit(frames []frame) bool {
+// qhit is what the data-access call (and the calls chained with it) say about the identity.
+type qhit int
+
+const (
+	qNone   qhit = iota // no identity value reaches the calls
+	qMaybe              // an identity value reaches a call, but not provably in a filter
+	qFilter             // an identity value is provably in a filter condition of the query
+)
+
+// queryHit: an identity value reaches the data-access call (or a call chained with it). It counts as a query
+// only where it is provably a filter: the condition arguments of a gorm Where, First, Find or Delete, or a
+// placeholder in the WHERE clause of a constant SQL text. An identity that is a value written by the statement,
+// rides in a context, or sits where nothing proves a filter gives qMaybe.
+func (fc *flowCtx) queryHit(frames []frame) qhit {
+	best := qNone
 	for n, call := range fc.fluent {
-		if n > 0 && (fc.blocked || isOrName(fc.c.calleeOf(call.Common()).name)) {
+		nd := fc.c.calleeOf(call.Common())
+		if n > 0 && (fc.blocked || isOrName(nd.name)) {
 			continue
 		}
 		ops := operands(call.Common())
-		if fc.c.calleeOf(call.Common()).hasRecv && len(ops) > 0 {
+		if nd.hasRecv && len(ops) > 0 {
 			ops = ops[1:] // the receiver is the chain itself
 		}
-		for _, v := range ops {
-			if fc.rel(frames, 0, v, kIdent, call, 0) {
-				return true
+		for k, v := range ops {
+			if !fc.rel(frames, 0, v, kIdent, call, 0) {
+				continue
 			}
+			if !fc.blocked && !fc.split && !isContextType(v.Type()) && fc.filterOperand(frames, call, nd, ops, k) {
+				return qFilter
+			}
+			best = qMaybe
+		}
+	}
+	return best
+}
+
+// isContextType reports whether a type has the method set of a context.Context.
+func isContextType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	ms := types.NewMethodSet(t)
+	for _, m := range []string{"Deadline", "Done", "Err", "Value"} {
+		if ms.Lookup(nil, m) == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func isSQLPkg(p string) bool {
+	switch p {
+	case "database/sql", "github.com/jmoiron/sqlx", "github.com/jackc/pgx", "github.com/jackc/pgx/v4", "github.com/jackc/pgx/v5",
+		"github.com/jackc/pgxpool", "github.com/jackc/pgx/pgxpool", "github.com/jackc/pgx/v4/pgxpool", "github.com/jackc/pgx/v5/pgxpool":
+		return true
+	}
+	return false
+}
+
+// filterOperand reports whether operand k of a data-access call (receiver excluded) is provably a filter
+// condition of the statement.
+func (fc *flowCtx) filterOperand(frames []frame, call ssa.CallInstruction, nd callee, ops []ssa.Value, k int) bool {
+	switch {
+	case strings.Contains(nd.pkg, "gorm"):
+		first := -1 // index of the condition text
+		switch nd.name {
+		case "Where":
+			first = 0
+		case "First", "Take", "Last", "Find", "Delete", "FirstOrInit", "FirstOrCreate":
+			first = 1
+		case "Raw", "Exec":
+			return fc.sqlFilter(frames, call, ops, k)
+		}
+		// the text must be a constant, and the identity one of the arguments bound to its placeholders
+		if first < 0 || first >= len(ops) || k != first+1 {
+			return false
+		}
+		q, ok := constStr(ops[first])
+		if !ok || !allConjuncts(asciiLower(q)) {
+			return false
+		}
+		toks, ok := placeholders(asciiLower(q))
+		if !ok {
+			return false
+		}
+		return fc.identityElementBelow(frames, call, ops[k], len(toks))
+	case isSQLPkg(nd.pkg):
+		return fc.sqlFilter(frames, call, ops, k)
+	}
+	return false
+}
+
+// identityElementBelow: v is a variadic argument list with an identity value at an index below n.
+func (fc *flowCtx) identityElementBelow(frames []frame, call ssa.CallInstruction, v ssa.Value, n int) bool {
+	sl, ok := v.(*ssa.Slice)
+	if !ok {
+		return false
+	}
+	al, ok := sl.X.(*ssa.Alloc)
+	if !ok || al.Comment != "varargs" {
+		return false
+	}
+	elems, ok := indexedElements(al)
+	if !ok {
+		return false
+	}
+	for j, e := range elems {
+		for {
+			if mi, ok := e.(*ssa.MakeInterface); ok {
+				e = mi.X
+				continue
+			}
+			break
+		}
+		if j < n && fc.rel(frames, 0, e, kIdent, call, 0) {
+			return true
 		}
 	}
 	return false
+}
+
+func isStringish(v ssa.Value) bool {
+	for {
+		switch x := v.(type) {
+		case *ssa.MakeInterface:
+			v = x.X
+			continue
+		case *ssa.ChangeType:
+			v = x.X
+			continue
+		}
+		break
+	}
+	b, ok := types.Unalias(v.Type()).Underlying().(*types.Basic)
+	return ok && b.Info()&types.IsString != 0
+}
+
+// sqlFilter: operand k carries an identity into a statement whose text is a constant: it must be a placeholder in
+// the WHERE clause.
+func (fc *flowCtx) sqlFilter(frames []frame, call ssa.CallInstruction, ops []ssa.Value, k int) bool {
+	qi := -1
+	var q string
+	for j, v := range ops {
+		if s, ok := constStr(v); ok {
+			qi, q = j, s
+			break
+		}
+	}
+	if qi < 0 || k <= qi {
+		return false
+	}
+	lq := asciiLower(q)
+	toks, ok := placeholders(lq)
+	if !ok {
+		return false
+	}
+	inWhere := func(j int) bool { return placeholderInWhere(lq, toks, j) }
+	v := ops[k]
+	if sl, ok := v.(*ssa.Slice); ok {
+		al, ok := sl.X.(*ssa.Alloc)
+		if !ok || al.Comment != "varargs" {
+			return false
+		}
+		elems, ok := indexedElements(al)
+		if !ok {
+			return false
+		}
+		hit := false
+		for j, e := range elems {
+			for {
+				if mi, ok := e.(*ssa.MakeInterface); ok {
+					e = mi.X
+					continue
+				}
+				break
+			}
+			if fc.rel(frames, 0, e, kIdent, call, 0) {
+				if !inWhere(j) {
+					return false
+				}
+				hit = true
+			}
+		}
+		return hit
+	}
+	return inWhere(k - qi - 1)
+}
+
+// indexedElements returns the values stored into the constant-indexed elements of a variadic argument array.
+func indexedElements(al *ssa.Alloc) (map[int]ssa.Value, bool) {
+	out := map[int]ssa.Value{}
+	for _, r := range *al.Referrers() {
+		switch x := r.(type) {
+		case *ssa.IndexAddr:
+			c, ok := x.Index.(*ssa.Const)
+			if !ok || c.Value == nil || c.Value.Kind() != constant.Int {
+				return nil, false
+			}
+			n, _ := constant.Int64Val(c.Value)
+			for _, rr := range *x.Referrers() {
+				st, ok := rr.(*ssa.Store)
+				if !ok || st.Addr != ssa.Value(x) {
+					return nil, false
+				}
+				out[int(n)] = st.Val
+			}
+		case *ssa.Slice:
+		default:
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 32
+		}
+	}
+	return string(b)
+}
+
+func isWordByte(c byte) bool {
+	return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')
+}
+
+// findWord returns the index of the first whole-word occurrence of w in s (both lower case), or -1.
+func findWord(s, w string) int {
+	for from := 0; from <= len(s)-len(w); {
+		p := strings.Index(s[from:], w)
+		if p < 0 {
+			return -1
+		}
+		p += from
+		if (p == 0 || !isWordByte(s[p-1])) && (p+len(w) == len(s) || !isWordByte(s[p+len(w)])) {
+			return p
+		}
+		from = p + 1
+	}
+	return -1
+}
+
+type placeholder struct{ pos, n int } // n is the argument index
+
+// placeholders lists the positional placeholders (? and $n) of a lower-case SQL text outside quotes. It reports
+// false when the text has named placeholders, whose arguments cannot be told.
+func placeholders(q string) ([]placeholder, bool) {
+	var out []placeholder
+	var quote byte
+	nq := 0
+	for i := 0; i < len(q); i++ {
+		c := q[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case '?':
+			out = append(out, placeholder{i, nq})
+			nq++
+		case '$':
+			j, n := i+1, 0
+			for j < len(q) && q[j] >= '0' && q[j] <= '9' {
+				n = n*10 + int(q[j]-'0')
+				j++
+			}
+			if j == i+1 || n == 0 {
+				return nil, false
+			}
+			out = append(out, placeholder{i, n - 1})
+		case '@':
+			return nil, false
+		case ':':
+			if i+1 < len(q) && q[i+1] == ':' {
+				i++
+			} else if i+1 < len(q) && (q[i+1] == '_' || (q[i+1] >= 'a' && q[i+1] <= 'z')) {
+				return nil, false
+			}
+		}
+	}
+	return out, true
+}
+
+// allConjuncts reports whether a condition text (lower case) is a list of conjuncts joined by AND, each exactly
+// column = placeholder. Anything else (OR, NOT, XOR, ||, comparisons other than =, IN, LIKE, subqueries,
+// parentheses, functions) is not.
+func allConjuncts(c string) bool {
+	c = strings.TrimSpace(c)
+	if c == "" {
+		return false
+	}
+	for {
+		p := findWord(c, "and")
+		part := c
+		if p >= 0 {
+			part = c[:p]
+		}
+		if !isColumnEqPlaceholder(strings.TrimSpace(part)) {
+			return false
+		}
+		if p < 0 {
+			return true
+		}
+		c = c[p+len("and"):]
+	}
+}
+
+func isColumnEqPlaceholder(s string) bool {
+	i := 0
+	for i < len(s) && (isWordByte(s[i]) || s[i] == '.') {
+		i++
+	}
+	if i == 0 || (s[0] >= '0' && s[0] <= '9') {
+		return false
+	}
+	rest := strings.TrimSpace(s[i:])
+	if !strings.HasPrefix(rest, "=") {
+		return false
+	}
+	rest = strings.TrimSpace(rest[1:])
+	if rest == "?" {
+		return true
+	}
+	if len(rest) < 2 || rest[0] != '$' {
+		return false
+	}
+	for _, ch := range []byte(rest[1:]) {
+		if ch < '0' || ch > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// placeholderInWhere: argument j is used (everywhere it is used) in the WHERE clause of the text, and that clause
+// (up to an optional LIMIT n) is a list of column = placeholder conjuncts. The text has one WHERE.
+func placeholderInWhere(q string, toks []placeholder, j int) bool {
+	q = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(q), ";"))
+	w := findWord(q, "where")
+	if w < 0 || findWord(q[w+len("where"):], "where") >= 0 {
+		return false
+	}
+	start, end := w+len("where"), len(q)
+	if p := findWord(q[start:], "limit"); p >= 0 {
+		num := strings.TrimSpace(q[start+p+len("limit"):])
+		for _, ch := range []byte(num) {
+			if ch < '0' || ch > '9' {
+				return false
+			}
+		}
+		if num == "" {
+			return false
+		}
+		end = start + p
+	}
+	if !allConjuncts(q[start:end]) {
+		return false
+	}
+	found := false
+	for _, t := range toks {
+		if t.n != j {
+			continue
+		}
+		if t.pos < start || t.pos >= end {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 // evalFrame looks at the comparisons and calls of one function of the chain.
@@ -789,10 +1260,10 @@ func (fc *flowCtx) evalFrame(frames []frame, i int) level {
 // checkValid applies the rules of a compare: the unequal side leaves without reaching the equal side, and the
 // equal edge comes before everything that releases the object (and, for a change or delete, before the sink).
 func (fc *flowCtx) checkValid(frames []frame, i int, b *ssa.BasicBlock, okIdx int, releases []ssa.Instruction) bool {
-	if !leavesWithout(b.Succs[1-okIdx], b.Succs[okIdx]) {
+	at := frames[i].at
+	if !leavesWithout(b.Succs[1-okIdx], b.Succs[okIdx], at) {
 		return false
 	}
-	at := frames[i].at
 	if fc.write && !edgeDom(b, okIdx, at) {
 		return false
 	}
@@ -1036,7 +1507,7 @@ func (fc *flowCtx) relRelease(frames []frame, i int, v ssa.Value, use ssa.Instru
 						return true
 					}
 				} else if !ok {
-					return fc.rel(frames, i, v, kData, use, 0) // the map goes elsewhere: take its labels
+					return fc.relWide(frames, i, v, use) // the map goes elsewhere: take its labels
 				}
 			}
 			return false
@@ -1053,6 +1524,16 @@ func (fc *flowCtx) relRelease(frames []frame, i int, v ssa.Value, use ssa.Instru
 			}
 		}
 	}
+	return fc.relWide(frames, i, v, use)
+}
+
+// relWide is rel for the data with every value computed from the loaded object counted as the object: a struct
+// literal, a pointer to one, the result of a call that takes it, a sum of strings. Handing such a value on is a
+// release (more releases only make a check harder to prove, never easier).
+func (fc *flowCtx) relWide(frames []frame, i int, v ssa.Value, use ssa.Instruction) bool {
+	old := fc.wide
+	fc.wide = true
+	defer func() { fc.wide = old }()
 	return fc.rel(frames, i, v, kData, use, 0)
 }
 

@@ -168,6 +168,50 @@ func wantFixtureFlows() []string {
 		"FormMapUpdates | model_write | (*gorm.DB).Updates | id=- type=map via=false | (*gin.Context).PostFormMap",
 		"LoadSave | object_id | (*gorm.DB).First | id=none type=- via=false | " + g,
 		"DecodeSave | model_write | (*gorm.DB).Save | id=- type=example.test/taint_objects/models.User via=false | (*http.Request).Body",
+		// a compare whose mismatch side does not leave, or whose object is released by a value made from it
+		"ElseLog | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"ElseNoRelease | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"DTOOut | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"PtrDTO | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"SprintfOut | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"loadDTO | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"IDCompareDTO | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"DTOFall | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"LeakOnMismatch | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		// guards of the compare rule
+		"NestedGuard | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"NonDomDelete | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"NonDomDelete | object_id | (*gorm.DB).Delete | id=unknown type=- via=false | " + g,
+		"showAfter | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"CompareBeforeLoad | object_id | (*gorm.DB).First | id=none type=- via=false | " + g,
+		"PhiPick | object_id | (*gorm.DB).First | id=none type=- via=false | " + g,
+		"loadChecked | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"NetEarly | object_id | (*gorm.DB).First | id=unknown type=- via=false | (*http.Request).PathValue",
+		"OrderCompare | object_id | (*gorm.DB).First | id=none type=- via=false | " + g,
+		// the least safe of several paths
+		"fetchTwo | object_id | (*gorm.DB).First | id=none type=- via=false | " + g,
+		"deepSink | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		// query: only an identity proven in a filter
+		"EditorOnly | object_id | (*gorm.DB).Where | id=unknown type=- via=false | " + g,
+		"ExecEditor | object_id | (*sql.DB).Exec | id=unknown type=- via=false | (*http.Request).PathValue",
+		"CtxRide | object_id | (*sql.DB).QueryRowContext | id=unknown type=- via=false | (*http.Request).PathValue",
+		"SQLQuery | object_id | (*sql.DB).QueryRow | id=query type=- via=false | (*http.Request).PathValue",
+		"SQLOr | object_id | (*sql.DB).QueryRow | id=unknown type=- via=false | (*http.Request).PathValue",
+		// an identity in an OR, a NOT or an inequality is not a filter
+		"GormOrString | object_id | (*gorm.DB).Where | id=unknown type=- via=false | " + g,
+		"OrChain | object_id | (*gorm.DB).Where | id=unknown type=- via=false | " + g,
+		"NotChain | object_id | (*gorm.DB).Where | id=none type=- via=false | " + g,
+		"GormNotEqual | object_id | (*gorm.DB).Where | id=unknown type=- via=false | " + g,
+		"DTOEarly | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"WrongSide | object_id | (*gorm.DB).First | id=unknown type=- via=false | " + g,
+		"GormGreater | object_id | (*gorm.DB).Where | id=unknown type=- via=false | " + g,
+		"SplitChain | object_id | (*gorm.DB).Where | id=unknown type=- via=false | " + g,
+		"GormExtraArg | object_id | (*gorm.DB).Where | id=unknown type=- via=false | " + g,
+		// id words: uid, uuid, ownerGuid and post_ids flow; fluid and guidance do not
+		"IDWords | object_id | (*gorm.DB).Where | id=none type=- via=false | (*gin.Context).Query",
+		"IDWords | object_id | (*gorm.DB).Where | id=none type=- via=false | (*gin.Context).Query",
+		"IDWords | object_id | (*gorm.DB).Where | id=none type=- via=false | (*gin.Context).Query",
+		"IDWords | object_id | (*gorm.DB).Where | id=none type=- via=false | (*gin.Context).Query",
 	}
 }
 
@@ -248,5 +292,20 @@ func TestFixtureOutputIsDeterministic(t *testing.T) {
 	bj, _ := json.Marshal(b.res)
 	if string(aj) != string(bj) {
 		t.Error("two runs differ")
+	}
+}
+
+func TestIDWords(t *testing.T) {
+	yes := []string{"id", "ids", "uid", "uuid", "guid", "ownerGuid", "post_ids", "user-id", "ownerUUID", "UserID"}
+	no := []string{"width", "valid", "fluid", "guidance", "grid", "uidx", "identity", "", "paid"}
+	for _, n := range yes {
+		if !isIDName(n) {
+			t.Errorf("%q should be an id name", n)
+		}
+	}
+	for _, n := range no {
+		if isIDName(n) {
+			t.Errorf("%q should not be an id name", n)
+		}
 	}
 }

@@ -16,6 +16,8 @@ import (
 // applyObjectSinks registers the object sinks of one call to a function without a body.
 // It reports whether the call is a persist call: it only stores what it is given, so it is known and must not
 // be treated as an unknown call (which would mix the stored object into the database handle and back).
+// A persist call's results therefore no longer carry taint from its arguments or receiver; its own model_write
+// flow is still emitted at the call.
 func (a *fa) applyObjectSinks(c ssa.CallInstruction, id calleeID, args []*Fact, off int) (persist bool) {
 	t := &a.w.t.Taint
 	byRow := false
