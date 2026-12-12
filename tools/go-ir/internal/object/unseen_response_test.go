@@ -181,9 +181,9 @@ func SliceOnlySerialized(w http.ResponseWriter, r *http.Request) {
 func TestUnseenContentsAreUnknown(t *testing.T) {
 	dir := t.TempDir()
 	files := map[string]string{
-		"go.mod":                          "module example.test/ur\n\ngo 1.22\n\nrequire example.test/kit v1.0.0\n",
+		"go.mod":                         "module example.test/ur\n\ngo 1.22\n\nrequire example.test/kit v1.0.0\n",
 		"a.go":                           unseenSrc,
-		"vendor/modules.txt":              "# example.test/kit v1.0.0\n## explicit; go 1.22\nexample.test/kit\n",
+		"vendor/modules.txt":             "# example.test/kit v1.0.0\n## explicit; go 1.22\nexample.test/kit\n",
 		"vendor/example.test/kit/kit.go": unseenKit,
 	}
 	for name, body := range files {
