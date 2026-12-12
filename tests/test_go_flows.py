@@ -169,3 +169,46 @@ def test_select_is_deterministic_and_total():
     fl = [_flow(src_line=i % 3, hops=i % 2) for i in range(6)]
     assert _sel(fl) == _sel(list(reversed(fl)))
     assert _sel([]) == []
+
+
+def _outcome(f):
+    """What the report does with a flow, as a severity: 1 silent, 2 REVIEW, 3 a finding."""
+    review = bool(flows.review_causes(f))
+    if f.cls == "object_id":
+        if f.identity == "none":
+            return 2 if review else 3
+        if f.identity == "unknown":
+            return 2
+        return 2 if review else 1
+    return 2 if review else 3
+
+
+def test_review_causes_are_stable_keys():
+    assert flows.review_causes(_flow()) == []
+    f = _flow(resolution="name", via_unknown=True, kind="unproven", detail="content_type_unknown")
+    assert flows.review_causes(f) == ["name", "via_unknown", "unproven", "content_type_unknown"]
+    assert flows.review_causes(_flow(detail="shell")) == []
+
+
+def test_select_never_picks_a_flow_safer_than_the_worst_one():
+    import itertools
+    for cls in ("object_id", "sql"):
+        idents = ["none", "unknown", "compare", "query"] if cls == "object_id" else [None]
+        space = [(i, r, v, k, c) for i in idents for r in ("type", "name") for v in (False, True)
+                 for k in ("request", "unproven") for c in (False, True)]
+
+        def mk(s):
+            return _flow(cls=cls, identity=s[0], resolution=s[1], via_unknown=s[2], kind=s[3],
+                         detail="content_type_unknown" if s[4] else None)
+        for a, b in itertools.combinations(space, 2):
+            fa, fb = mk(a), mk(b)
+            for pair in ([fa, fb], [fb, fa]):
+                chosen = _sel(pair)[0][0]
+                assert _outcome(chosen) >= max(_outcome(fa), _outcome(fb)), (cls, a, b)
+
+
+def test_select_object_id_clean_compare_does_not_hide_a_review_query_flow():
+    clean = _flow(cls="object_id", identity="compare")
+    review = _flow(cls="object_id", identity="query", via_unknown=True)
+    assert _sel([clean, review])[0][0] is review
+    assert _sel([review, clean])[0][0] is review

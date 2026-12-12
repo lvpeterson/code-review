@@ -30,6 +30,7 @@ from languages.go.frontend_frameworks import (_GROUP_KINDS, _SUPPORTED, Framewor
 from languages.go.frontend_objects import extract_objects
 from languages.go.frontend_servers import ServerOps
 from languages.go.frontend_taint import Index as _TaintIndex
+from languages.go.frontend_taint import _DROPPED
 from languages.go.frontend_taint import analyze as _analyze_taint
 from languages.go.tables import load_tables
 
@@ -763,6 +764,7 @@ class _Scan(FrameworkOps, ServerOps):
             flows, limited, diags = _analyze_taint(index)
             self.diagnostics.extend(diags)
             structs, responses = extract_objects(self.root, self.dirs, index=index)
+            limited = [{k: v for k, v in x.items() if k != _DROPPED} for x in limited]   # internal key
             return flows, structs, responses, limited
         except Exception as exc:  # never raise: degrade to a diagnostic and limited functions
             self.diagnostics.append(f"taint analysis failed ({type(exc).__name__})")

@@ -133,6 +133,7 @@ func build(p *load.Program, h hooks) *Result {
 	fileReason := map[string]string{}
 	prunedIDs := map[string]bool{}
 	var limitedPkgs []string
+	var limitedPkgObjs []*packages.Package
 	for i, u := range rc.order {
 		pkg := u.pkg
 		sp := at.sps[i]
@@ -167,6 +168,7 @@ func build(p *load.Program, h hooks) *Result {
 		}
 		if limited {
 			limitedPkgs = append(limitedPkgs, pkg.PkgPath)
+			limitedPkgObjs = append(limitedPkgObjs, pkg)
 		}
 	}
 	if len(limitedPkgs) > 0 {
@@ -204,6 +206,20 @@ func build(p *load.Program, h hooks) *Result {
 			// Built package, no body: an uninstantiated generic function or
 			// a package without a plain variant. Listed, not dropped.
 			reason = reasonFailed
+		}
+		r.Limited = append(r.Limited, facts.LimitedFunction{
+			Function: f.ID, File: f.File, StartLine: f.StartLine, EndLine: f.EndLine, Reason: reason,
+		})
+	}
+	// package-level initialisers of a limited package are not analysed either: list them per file
+	var inits []facts.Function
+	if len(limitedPkgObjs) > 0 { // PackageInitDecls() without packages means all of them
+		inits = p.PackageInitDecls(limitedPkgObjs...)
+	}
+	for _, f := range inits {
+		reason := fileReason[f.File]
+		if reason == "" {
+			reason = reasonTypes
 		}
 		r.Limited = append(r.Limited, facts.LimitedFunction{
 			Function: f.ID, File: f.File, StartLine: f.StartLine, EndLine: f.EndLine, Reason: reason,

@@ -784,12 +784,21 @@ func (w *world) listPackageLevel(fn *ssa.Function, reason string, inits map[stri
 	case len(pi.Specs) == 0:
 		add(id, pi.File, 1, 1)
 	default:
-		first, last := pi.Specs[0], pi.Specs[len(pi.Specs)-1]
-		end := last.EndLine
-		if last.File != first.File {
-			end = first.EndLine
+		// one entry per file that holds specs: the rerun of a file never covers another file's initialisers
+		for i := 0; i < len(pi.Specs); {
+			j := i
+			for j+1 < len(pi.Specs) && pi.Specs[j+1].File == pi.Specs[i].File {
+				j++
+			}
+			end := pi.Specs[i].EndLine
+			for _, sp := range pi.Specs[i : j+1] {
+				if sp.EndLine > end {
+					end = sp.EndLine
+				}
+			}
+			add(id, pi.Specs[i].File, pi.Specs[i].StartLine, end)
+			i = j + 1
 		}
-		add(id, first.File, first.StartLine, end)
 	}
 }
 

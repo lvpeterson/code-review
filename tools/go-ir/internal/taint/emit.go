@@ -145,6 +145,7 @@ func LimitAll(r *ssair.Result, out Output, reason, text string) Output {
 	for _, d := range r.Declarations() {
 		lim = append(lim, facts.LimitedFunction{Function: d.ID, File: d.File, StartLine: d.StartLine, EndLine: d.EndLine, Reason: reason})
 	}
+	lim = append(lim, ssair.PackageInitLimited(r, reason)...)
 	out.Limited = mergeLimited(out.Limited, lim)
 	out.Notes = append(out.Notes, limitNote(r, reason, lim, text))
 	return out
@@ -195,6 +196,7 @@ func failedAll(r *ssair.Result, reason, text string) Output {
 	for _, d := range r.Declarations() {
 		lim = append(lim, facts.LimitedFunction{Function: d.ID, File: d.File, StartLine: d.StartLine, EndLine: d.EndLine, Reason: reason})
 	}
+	lim = append(lim, ssair.PackageInitLimited(r, reason)...)
 	lim = mergeLimited(r.Limited, lim)
 	return Output{Limited: lim, Notes: []string{limitNote(r, reason, lim, text)}}
 }

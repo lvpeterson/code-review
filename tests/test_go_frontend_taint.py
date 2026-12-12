@@ -1860,3 +1860,15 @@ def test_go_unquote_decodes_escapes():
     assert _go_unquote("a\\n\\tOr\\x20b\\u0041\\101") == "a\n\tOr bAA"
     assert _go_unquote("\\q") is None and _go_unquote("\\'") is None and _go_unquote("\\xZZ") is None
     assert _go_unquote("\\xff") is None
+
+
+def test_fact_document_never_emits_the_no_flows_key(tmp_path, monkeypatch):
+    import languages.go.frontend_taint as ft
+
+    monkeypatch.setattr(ft, "_MAX_NODES", 20)
+    _write(tmp_path, {"main.go": TWO})
+    _flows, limited, _d = analyze_scan(tmp_path)
+    assert limited and all(x.get(ft._DROPPED) for x in limited)       # the model sees it
+    doc = _doc(tmp_path)
+    assert all(set(x) == {"function", "file", "start_line", "end_line", "reason"}
+               for x in doc["limited_functions"])

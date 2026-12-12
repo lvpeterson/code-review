@@ -160,6 +160,10 @@ func analyzeTaint(prog *load.Program, tbl *tables.Tables, seconds, steps int, fa
 				out.Limited = append(out.Limited, facts.LimitedFunction{Function: f.ID, File: f.File, StartLine: f.StartLine,
 					EndLine: f.EndLine, Reason: "analysis failed"})
 			}
+			for _, f := range prog.PackageInitDecls() {
+				out.Limited = append(out.Limited, facts.LimitedFunction{Function: f.ID, File: f.File, StartLine: f.StartLine,
+					EndLine: f.EndLine, Reason: "analysis failed"})
+			}
 		}
 	}()
 	r := ssair.Build(prog)

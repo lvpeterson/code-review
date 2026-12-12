@@ -246,7 +246,11 @@ func TestReceiverWithInvalidFieldIsLimited(t *testing.T) {
 	if len(funcByID(t, r, "example.test/badrecv.Plain").Blocks) == 0 {
 		t.Error("Plain lost its body")
 	}
-	if len(lim) != 2 {
+	// the two functions and the package's own initialisers (listed per file, review fix I3)
+	if l, ok := lim["example.test/badrecv.init"]; !ok || l.Reason != "types unresolved" || l.File != "recv.go" {
+		t.Errorf("package initialisers: %+v (%v)", l, ok)
+	}
+	if len(lim) != 3 {
 		t.Errorf("limited = %v", r.Limited)
 	}
 }

@@ -434,6 +434,11 @@ class Callee:
     name_only: bool = False         # rows came from the name fallback
 
 
+# Key of a limited entry whose declaration produced no flows at all (the node budget, or a work cap whose
+# fallback failed). It tells ``model`` that the declaration was not analysed; the fact document drops it.
+_DROPPED = "no_flows"
+
+
 class _Budget(Exception):
     pass
 
@@ -1843,6 +1848,7 @@ def analyze(index: Index, only: set | None = None) -> tuple[list, list, list]:
         except (_Budget, RecursionError) as exc:
             reason = "taint budget reached" if isinstance(exc, _Budget) else "analysis failed"
             _limit(limited, d, reason)
+            limited[-1][_DROPPED] = True    # no flows were kept (the fact document never emits this key)
         except Exception as exc:  # never raise: report the declaration as limited
             diags.append(f"{d.fi.rel}: taint analysis error in {d.fn_id or d.name} ({type(exc).__name__})")
             _limit(limited, d, "analysis failed")

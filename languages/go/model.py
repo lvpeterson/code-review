@@ -138,7 +138,7 @@ def _rerun_limited(root: Path, limited: list[LimitedFunction]) -> tuple[list, li
                 ranges.setdefault(key, []).append((lf.start_line, lf.end_line))
     flows, fe_limited, _diags = frontend_taint.analyze_scan(root, dirs, only, index=ix)
     for x in fe_limited:
-        if x["reason"] == "analysis failed":
+        if x["reason"] == "analysis failed" or x.get(frontend_taint._DROPPED):
             missed.extend(lf_of.get((x["file"], x["start_line"]), []))
     keep = []
     for fl in flows:

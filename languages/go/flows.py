@@ -39,11 +39,41 @@ def _rule_key(f: Flow) -> tuple:
     return key
 
 
+def review_causes(f: Flow) -> list[str]:
+    """Why a flow is REVIEW rather than proven, as stable short keys (empty: proven). Flow selection and
+    the checks that report flows share this one definition."""
+    causes = []
+    if f.resolution == "name":
+        causes.append("name")
+    if f.via_unknown:
+        causes.append("via_unknown")
+    if f.source.kind == "unproven":
+        causes.append("unproven")
+    if f.detail == "content_type_unknown":
+        causes.append("content_type_unknown")
+    return causes
+
+
+def _outcome_rank(f: Flow) -> int:
+    """For an object id, by what the report does with it: a finding first (0, or 1 with a REVIEW cause),
+    then REVIEW (2), then a flow the identity check lets through (3 with a REVIEW cause, else 4). A safe
+    identity never hides a flow that would be reported."""
+    if f.cls != "object_id":
+        return 0
+    review = bool(review_causes(f))
+    if f.identity == "none":
+        return 1 if review else 0
+    if f.identity == "unknown":
+        return 2
+    return 3 if review else 4
+
+
 def _quality(f: Flow) -> tuple:
     """Smaller is better. Every REVIEW cause ranks below a proven flow, so a REVIEW flow never
-    replaces one that is proven. For an object id the least safe identity comes before all of it."""
+    replaces one that is proven. For an object id the outcome comes before all of it."""
     ident = _IDENTITY_RANK.get(f.identity, 0) if f.cls == "object_id" else 0
     return (
+        _outcome_rank(f),
         ident,
         f.via_unknown,
         f.resolution != "type",

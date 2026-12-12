@@ -24,6 +24,16 @@ func (r *Result) Position(pos token.Pos) (file string, line int) {
 // Declarations returns the declared functions of the loaded program (id, file and line range).
 func (r *Result) Declarations() []facts.Function { return r.src.Functions() }
 
+// PackageInitLimited lists the package-level initialisers of every loaded package as limited functions, one
+// "<package>.init" entry per file, for a failure that cannot say which code it covered.
+func PackageInitLimited(r *Result, reason string) []facts.LimitedFunction {
+	var out []facts.LimitedFunction
+	for _, f := range r.src.PackageInitDecls() {
+		out = append(out, facts.LimitedFunction{Function: f.ID, File: f.File, StartLine: f.StartLine, EndLine: f.EndLine, Reason: reason})
+	}
+	return out
+}
+
 // VarInit is a package-level variable declaration with an initialiser: the code the package initializer runs.
 type VarInit struct {
 	// ID is "<package path>.<first name>" (a blank name carries its file and line).

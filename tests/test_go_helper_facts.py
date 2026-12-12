@@ -303,3 +303,25 @@ def test_limited_function_found_by_the_real_helper_is_rerun(go_helper, tmp_path,
         == [(13, "name")], (m.notes, m.facts.flows)
     assert m.degraded is None, m.notes
     model.clear_cache()
+
+
+def test_package_variables_in_a_second_file_are_listed_and_rerun(go_helper, tmp_path, monkeypatch):
+    import subprocess
+    from languages.go import model
+    (tmp_path / "go.mod").write_text("module example.test/app\n\ngo 1.26\n", encoding="utf-8")
+    (tmp_path / "a.go").write_text(
+        'package main\n\nvar a1 = 1\n\nfunc main() {}\n', encoding="utf-8")
+    (tmp_path / "b.go").write_text(
+        'package main\n\nimport (\n\t"database/sql"\n\t"net/http"\n)\n\nvar db *sql.DB\n\n'
+        'var h = func(r *http.Request) {\n\tdb.Query("S" + r.FormValue("a"))\n}\n', encoding="utf-8")
+    cmd = [str(go_helper), "facts", "--root", str(tmp_path), "--tables", str(helper.TABLES_PATH),
+           "--taint-steps", "1"]
+    doc = json.loads(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout)
+    inits = {x["file"] for x in doc["limited_functions"] if x["function"].endswith(".init")}
+    assert inits == {"a.go", "b.go"}, doc["limited_functions"]
+    monkeypatch.setattr(model, "preflight", lambda t, a: _outcome(go_helper))
+    monkeypatch.setattr(model, "run_facts", lambda o, t: doc)
+    model.clear_cache()
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert [(f.sink.file, f.sink.line) for f in m.facts.flows if f.cls == "sql"] == [("b.go", 11)], m.notes
+    model.clear_cache()

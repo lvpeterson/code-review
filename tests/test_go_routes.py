@@ -374,7 +374,7 @@ def test_front_end_analysis_failed_degrades_but_budget_does_not(tmp_path, monkey
 
     monkeypatch.setattr(model.frontend_taint, "analyze_scan", with_reason("taint budget reached"))
     m = model.prepare(tmp_path, allow_degraded=False)
-    assert m.degraded is None and [f.sink.line for f in m.facts.flows] == [11]
+    assert m.degraded is None and {f.sink.line for f in m.facts.flows} == {11}
     model.clear_cache()
     monkeypatch.setattr(model.frontend_taint, "analyze_scan", with_reason("analysis failed"))
     m = model.prepare(tmp_path, allow_degraded=False)
@@ -458,3 +458,39 @@ def test_missing_struct_for_a_flow_never_crashes(tmp_path, monkeypatch):
     _helper_with(monkeypatch, [], flows=[fl])
     m = model.prepare(tmp_path, allow_degraded=False)
     assert m.facts.flows[0].type == "example.test/app.Gone" and m.facts.structs == {}
+
+
+def test_front_end_node_budget_with_no_flows_is_a_miss(tmp_path, monkeypatch):
+    from languages.go import frontend_taint as ft
+    _write(tmp_path, "main.go", _VULN)
+    _helper_with(monkeypatch, [_lim("example.test/app.limited", "main.go", 10, 12)])
+    monkeypatch.setattr(ft, "_MAX_NODES", 5)
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert m.degraded == _INCOMPLETE
+    assert any("example.test/app.limited" in n and "not analysed" in n for n in m.notes)
+
+
+def test_front_end_work_cap_keeps_flows_and_does_not_degrade(tmp_path, monkeypatch):
+    from languages.go import frontend_taint as ft
+    _write(tmp_path, "main.go", _VULN)
+    _helper_with(monkeypatch, [_lim("example.test/app.limited", "main.go", 10, 12)])
+    real = ft.DeclAnalyzer.solve
+
+    def capped(self):
+        raise ft._WorkCap()
+    monkeypatch.setattr(ft.DeclAnalyzer, "solve", capped)
+    m = model.prepare(tmp_path, allow_degraded=False)
+    monkeypatch.setattr(ft.DeclAnalyzer, "solve", real)
+    assert m.degraded is None and {f.sink.line for f in m.facts.flows} == {11}
+
+
+def test_limited_init_in_a_second_file_is_rerun(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", "package main\n\nfunc main() {}\n")
+    src = ('package main\n\nimport (\n\t"database/sql"\n\t"net/http"\n)\n\nvar db *sql.DB\n\n'
+           'var h = func(w http.ResponseWriter, r *http.Request) {\n'
+           '\tdb.Query("S" + r.FormValue("a"))\n}\n')
+    _write(tmp_path, "other.go", src)
+    _helper_with(monkeypatch, [_lim("example.test/app.init", "other.go", 10, 12)])
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert [(f.sink.file, f.sink.line) for f in m.facts.flows] == [("other.go", 11)]
+    assert m.degraded is None

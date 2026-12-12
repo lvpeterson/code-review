@@ -3,6 +3,7 @@ package load
 import (
 	"fmt"
 	"go/ast"
+	"go/token"
 	"os"
 	"sort"
 	"strconv"
@@ -133,3 +134,62 @@ func receiverName(expr ast.Expr) string {
 	}
 }
 
+
+// PackageInitDecls lists the package-level variable initialisers of the packages (the loaded ones when none
+// are given): one entry per package and file that holds a variable with an initialiser, named "<package
+// path>.init" and spanning that file's first to last such declaration. Package-level code has no declaration
+// of its own in Functions, so a failure path that lists every function lists these too, and nothing at
+// package level is left unnamed. Test files are left out.
+func (p *Program) PackageInitDecls(pkgs ...*packages.Package) []facts.Function {
+	if len(pkgs) == 0 {
+		pkgs = p.Packages
+	}
+	var out []facts.Function
+	seen := map[string]bool{}
+	for _, pkg := range pkgs {
+		for _, file := range pkg.Syntax {
+			tf := p.Fset.File(file.Pos())
+			if tf == nil || p.TestFiles[tf.Name()] {
+				continue
+			}
+			first, last := 0, 0
+			for _, decl := range file.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					continue
+				}
+				for _, sp := range gd.Specs {
+					vs, ok := sp.(*ast.ValueSpec)
+					if !ok || len(vs.Values) == 0 {
+						continue
+					}
+					s := p.Fset.PositionFor(vs.Pos(), false).Line
+					e := p.Fset.PositionFor(vs.End(), false).Line
+					if first == 0 || s < first {
+						first = s
+					}
+					if e > last {
+						last = e
+					}
+				}
+			}
+			if first == 0 {
+				continue
+			}
+			rel := p.Rel(tf.Name())
+			id := pkg.PkgPath + ".init"
+			if seen[id+"@"+rel] {
+				continue
+			}
+			seen[id+"@"+rel] = true
+			out = append(out, facts.Function{ID: id, Name: "init", File: rel, StartLine: first, EndLine: last})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].File != out[j].File {
+			return out[i].File < out[j].File
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
