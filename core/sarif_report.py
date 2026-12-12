@@ -114,7 +114,9 @@ def build_sarif(results: list[ScanResult], route_none_only: bool = False, exclud
     for finding in all_findings:
         rules.setdefault(finding.check_id, _rule(finding.check_id, finding))
 
-    degraded = next((r.degraded for r in results if r.degraded), None)
+    # Analyzers of one scan repeat the same reasons and notes: keep each once, in order.
+    degraded = "; ".join(dict.fromkeys(r.degraded for r in results if r.degraded))
+    notes = list(dict.fromkeys(n for r in results for n in r.notes))
     sarif = {
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
         "version": "2.1.0",
@@ -133,6 +135,12 @@ def build_sarif(results: list[ScanResult], route_none_only: bool = False, exclud
     }
     if degraded:
         sarif["runs"][0]["properties"] = {"degraded": degraded}
+    if notes:
+        # What the scan could not analyse: without this a SARIF-only reader would take silence for clean.
+        sarif["runs"][0]["invocations"] = [{
+            "executionSuccessful": True,
+            "toolExecutionNotifications": [{"level": "warning", "message": {"text": n}} for n in notes],
+        }]
     return sarif
 
 
