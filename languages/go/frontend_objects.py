@@ -17,7 +17,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from languages.go.frontend_common import _line, _str, _t, _walk
+from languages.go.frontend_common import _import_dirs_match, _is_std, _line, _str, _t, _walk
 from languages.go.frontend_taint import (Decl, DeclAnalyzer, FileInfo, Index, PkgInfo, TRef, _Budget, _strip)
 
 _MAX_DEPTH = 3
@@ -89,7 +89,7 @@ class _Objects:
             c = da.callee(n)
             if c.name in ("Error", "String") and c.kind in ("method", "dyn"):
                 return found, False
-            if c.kind == "pkgfunc" and "." not in (c.pkg or "").split("/")[0]:
+            if c.kind == "pkgfunc" and c.pkg and _is_std(c.pkg) and not self._import_pkgs(c.pkg):
                 return found, False                    # a standard-library function result
         return self._peel(da, tr)
 
@@ -187,11 +187,7 @@ class _Objects:
 
     def _import_pkgs(self, path: str) -> list:
         """The scanned packages an import path can name: those whose directory is a trailing part of the path."""
-        out = []
-        for d, pkg in self.ix.pkgs.items():
-            if d != "." and (path == d or path.endswith("/" + d)):
-                out.append(pkg)
-        return out
+        return [pkg for d, pkg in self.ix.pkgs.items() if _import_dirs_match(d, path)]
 
     def _qualified_hidden(self, tn: Node, fi: FileInfo, tparams: set, depth: int, seen: set,
                           args: Node | None = None) -> bool:
@@ -256,12 +252,6 @@ class _Objects:
 _BASIC_NAMES = frozenset({"bool", "string", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16",
                           "uint32", "uint64", "uintptr", "byte", "rune", "float32", "float64", "complex64",
                           "complex128"})
-_STD_ROOTS = frozenset({
-    "archive", "bufio", "bytes", "cmp", "compress", "container", "context", "crypto", "database", "debug", "embed",
-    "encoding", "errors", "expvar", "flag", "fmt", "go", "hash", "html", "image", "index", "io", "iter", "log",
-    "maps", "math", "mime", "net", "os", "path", "plugin", "reflect", "regexp", "runtime", "slices", "sort",
-    "strconv", "strings", "structs", "sync", "syscall", "testing", "text", "time", "unicode", "unique", "unsafe",
-    "weak"})
 # standard-library types that can hold or produce any value (interfaces and containers of anything)
 _STD_ANY = frozenset({
     ("encoding/json", "RawMessage"), ("encoding/json", "Marshaler"), ("encoding/json", "Unmarshaler"),
@@ -288,12 +278,6 @@ _KNOWN_PLAIN = frozenset({
     ("go.mongodb.org/mongo-driver/bson/primitive", "ObjectID"), ("go.mongodb.org/mongo-driver/v2/bson", "ObjectID"),
     ("github.com/shopspring/decimal", "Decimal"),
 })
-
-
-def _is_std(path: str) -> bool:
-    """A standard-library import path: its first element is a GOROOT package directory. Decided by name, not by
-    the lack of a dot (a private module path such as ``corp/kit`` has none)."""
-    return path.split("/")[0] in _STD_ROOTS
 
 
 def _type_params(spec: Node) -> set:

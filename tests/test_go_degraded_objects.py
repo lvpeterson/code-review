@@ -190,3 +190,74 @@ def test_a_noise_a_function_less_file_that_gave_a_response_is_named(tmp_path, mo
            'var H = func(c *gin.Context) {\n\tc.JSON(200, T{})\n}\n\ntype T struct{ V any }\n')
     m = _scan(tmp_path, monkeypatch, {"main.go": STD, "vars.go": src})
     assert "vars.go" in _excluded(m)
+
+
+# -- fix 4: context values and dotless module paths ----------------------------------
+
+CTX = ('package main\n\nimport (\n\t"context"\n\t"database/sql"\n\t"net/http"\n)\n\n'
+       'var DB *sql.DB\n\n'
+       'func List(ctx context.Context) {\n'                                                       # 11
+       '\tschema, _ := ctx.Value("schema").(string)\n\tDB.Query("SELECT * FROM " + schema + ".t")\n}\n\n'   # 12,13
+       'func Derived(ctx context.Context) {\n\tc2 := context.WithValue(ctx, "k", "v")\n'
+       '\ts, _ := c2.Value("schema").(string)\n\tDB.Query("SELECT * FROM " + s)\n}\n\n'              # 18,19
+       'func Quiet(ctx context.Context) {\n\tDB.QueryContext(ctx, "SELECT 1")\n}\n\n'
+       'func Quiet2(ctx context.Context) {\n\tc2, cancel := context.WithCancel(ctx)\n\tdefer cancel()\n'
+       '\tDB.QueryContext(c2, "SELECT 1")\n}\n\n'
+       'func main() {}\n')
+
+
+def test_fix4_a_context_value_is_an_unproven_origin_and_the_context_itself_stays_clean(tmp_path):
+    got = _unproven(tmp_path, CTX)
+    assert (_line(CTX, 'DB.Query("SELECT * FROM " + schema'), "unproven") in got
+    assert (_line(CTX, 'DB.Query("SELECT * FROM " + s)'), "unproven") in got
+    for text in ('DB.QueryContext(ctx,', 'DB.QueryContext(c2,'):
+        ln = _line(CTX, text)
+        assert not [k for (l, k) in got if l == ln], text
+
+
+MOD = {"go.mod": "module myapp\n\ngo 1.22\n",
+       "resp/r.go": 'package resp\n\ntype Envelope struct {\n\tData any\n}\n\n'
+                    'func OK(v any) Envelope { return Envelope{Data: v} }\n',
+       "dom/d.go": 'package dom\n\ntype User struct {\n\tID int\n\tPasswordHash string\n}\n',
+       "main.go": 'package main\n\nimport (\n\t"fmt"\n\t"strings"\n\n\t"example.test/private/bus"\n'
+                  '\t"github.com/gin-gonic/gin"\n\t"myapp/dom"\n\t"myapp/resp"\n)\n\n'
+                  'func load() *dom.User { return &dom.User{} }\n\n'
+                  'func A1(c *gin.Context) { bus.P(1); c.JSON(200, resp.OK(load())) }\n'
+                  'func S1(c *gin.Context) { bus.P(1); c.JSON(200, strings.Split("a", "b")) }\n'
+                  'func S2(c *gin.Context) { bus.P(1); c.JSON(200, fmt.Sprint(1)) }\n'
+                  'func main() { g := gin.New(); g.GET("/a", A1); g.GET("/s", S1); g.GET("/t", S2); g.GET("/u", S3) }\n'}
+
+
+@pytest.mark.parametrize("module", ["myapp", "net"])
+def test_fix4_a_result_of_a_dotless_module_package_is_not_a_standard_library_result(tmp_path, module):
+    for name, src in MOD.items():
+        _write(tmp_path, name, src.replace("myapp", module))
+    _structs, responses = extract_objects(tmp_path)
+    by = {r["function"].split(".")[-1]: r for r in responses}
+    assert by["A1"]["type"] is None                 # resp.OK(load()) hides the user behind an envelope
+    assert not {"S1", "S2"} & set(by)         # standard-library results only: no response fact, stays quiet
+
+
+STATE = {"go.mod": "module myapp\n\ngo 1.22\n",
+         "state/s.go": 'package state\n\nvar Cmd string\n',
+         "lim/l.go": 'package lim\n\nimport (\n\t"net/http"\n\n\t"example.test/private/bus"\n\t"myapp/state"\n)\n\n'
+                     'func Set(w http.ResponseWriter, r *http.Request) { bus.P(1); state.Cmd = r.FormValue("c") }\n',
+         "main.go": 'package main\n\nimport (\n\t"net/http"\n\t"os"\n\t"os/exec"\n\n\t"myapp/lim"\n\t"myapp/state"\n)\n\n'
+                    'func Run(w http.ResponseWriter, r *http.Request) {\n\texec.Command("sh", "-c", state.Cmd).Run()\n'
+                    '\texec.Command("sh", "-c", os.Args[0]).Run()\n}\n\n'
+                    'func main() {\n\thttp.HandleFunc("/s", lim.Set)\n\thttp.HandleFunc("/r", Run)\n}\n'}
+
+
+@pytest.mark.parametrize("module", ["myapp", "net"])      # a module named like a standard-library root
+def test_fix4_a_package_variable_of_a_dotless_module_package_is_followed(tmp_path, module):
+    for name, src in STATE.items():
+        _write(tmp_path, name, src.replace("myapp", module))
+    flows = analyze_scan(tmp_path, None, None, None, True)[0]
+    assert any(f["sink"]["line"] == 13 for f in flows)
+    assert not any(f["sink"]["line"] == 14 for f in flows)      # os.Args stays a standard-library variable
+
+
+def test_fix4_is_std_and_an_import_that_resolves_to_a_scanned_package(tmp_path):
+    from languages.go import frontend_common
+    assert frontend_common._is_std("net/http") and frontend_common._is_std("os")
+    assert not frontend_common._is_std("myapp/resp") and not frontend_common._is_std("corp/kit")

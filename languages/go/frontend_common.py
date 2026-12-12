@@ -147,3 +147,22 @@ def _is_generated(src: bytes) -> bool:
         if _GEN_RE.match(s):
             return True
     return False
+
+
+_STD_ROOTS = frozenset({
+    "archive", "bufio", "bytes", "cmp", "compress", "container", "context", "crypto", "database", "debug", "embed",
+    "encoding", "errors", "expvar", "flag", "fmt", "go", "hash", "html", "image", "index", "io", "iter", "log",
+    "maps", "math", "mime", "net", "os", "path", "plugin", "reflect", "regexp", "runtime", "slices", "sort",
+    "strconv", "strings", "structs", "sync", "syscall", "testing", "text", "time", "unicode", "unique", "unsafe",
+    "weak"})
+
+
+def _is_std(path: str) -> bool:
+    """A standard-library import path: its first element is a GOROOT package directory. Decided by name, not by
+    the lack of a dot (a private module path such as ``corp/kit`` has none)."""
+    return path.split("/")[0] in _STD_ROOTS
+
+
+def _import_dirs_match(d: str, path: str) -> bool:
+    """A scanned package directory ``d`` that an import path can name (``d`` is a trailing part of the path)."""
+    return d != "." and (path == d or path.endswith("/" + d))

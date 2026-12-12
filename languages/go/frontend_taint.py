@@ -30,7 +30,8 @@ import tree_sitter_go as tsgo
 from tree_sitter import Language, Node, Parser
 
 from languages.go.files import is_skipped, iter_go_files
-from languages.go.frontend_common import _default_name, _imports, _is_generated, _line, _str, _t, _walk
+from languages.go.frontend_common import (_default_name, _import_dirs_match, _imports, _is_generated, _is_std, _line,
+                                         _str, _t, _walk)
 from languages.go.tables import Tables, load_tables, pkg_candidates
 
 _GO = Language(tsgo.language())
@@ -630,6 +631,9 @@ class DeclAnalyzer:
             if tn is None:
                 tn = call.child_by_field_name("function")
             return [self.tref(tn)] if tn is not None else []
+        if c.kind == "pkgfunc" and c.pkg == "context" and c.name.startswith("With"):
+            ctx = TRef("ext", "context", "Context")             # a context derived from another one
+            return [ctx] if c.name in ("WithValue", "WithoutCancel") else [ctx, TRef("other")]
         if c.kind == "clean" and c.name in ("new", "make"):
             args = self._arg_nodes(call)
             if args and args[0].type in _TYPE_NODES:
@@ -1148,7 +1152,7 @@ class DeclAnalyzer:
             for r in rows:
                 _tadd(out, (self._origin(r["kind"], f"{_default_name(path)}.{fname}", n, None,
                                          bool(r.get("object_id"))), frozenset()), (), False)
-            if rows or "." not in path.split("/")[0]:
+            if rows or (_is_std(path) and not any(_import_dirs_match(d, path) for d in self.ix.pkgs)):
                 return out
             self._m(out, self._unproven(f"package variable {_t(x)}.{fname}", n))
             return out
@@ -1229,6 +1233,10 @@ class DeclAnalyzer:
                 self._m(raw, self._lit_returned(lit))
             self._noncatalog(ce, c, n)
             return ce
+        if c.name == "Value" and c.recv_node is not None and len(args) == 1 and not raw:
+            tr = self.underlying(self.type_of(c.recv_node))
+            if tr is not None and tr.kind == "ext" and (tr.a, tr.b) == ("context", "Context"):
+                self._m(raw, self._unproven(f"context value {_t(n)[:40]}", n))   # a context carries values set elsewhere
         # pkgfunc and method
         srcs = self.rows(c, "sources")
         ids = self.rows(c, "identity")

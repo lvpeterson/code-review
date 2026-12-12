@@ -117,6 +117,10 @@ functions are named in the notes too, with those that gave no flows marked "not 
   route using them gets `REVIEW`); ssh; the coder/nhooyr websocket package; fiber v3 client APIs other than
   Get, Post, Put, Patch, Delete and Head; fasthttp response writers and `RequestCtx` fields have no rows.
 - A Go module with no web framework gets no Go rules at all.
+- An array element changed after its container was stored (`a[0] = in; a[0]["u"] = load(); Encode(in)`) is not
+  followed.
+- In the degraded front end, an import whose path ends like a scanned package (`github.com/acme/shared/models`
+  against a local `models`) is judged by the local one.
 - A sink the helper proved safe through all its callers can still be `REVIEW`: the front end runs over every
   function and keeps its unproven flows where the helper has none at that sink.
 - GO-AUTHZ-005 follows embedded structs, not structs nested through a named field; GO-AUTHZ-006 follows
