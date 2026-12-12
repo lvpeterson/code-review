@@ -1542,20 +1542,8 @@ func (fc *flowCtx) releasingCall(c ssa.CallInstruction) bool {
 	if len(t.MatchAll("serializers", n.pkg, n.recv, n.name)) > 0 || len(t.MatchAll("persist", n.pkg, n.recv, n.name)) > 0 {
 		return true
 	}
-	if !fc.c.modPkgs[n.tpkg] && isStdPath(n.pkg) {
+	if !fc.c.modPkgs[n.tpkg] && fc.c.r.IsStandard(n.pkg) {
 		return false
-	}
-	return true
-}
-
-func isStdPath(p string) bool {
-	for i := 0; i < len(p); i++ {
-		switch p[i] {
-		case '/':
-			return true
-		case '.':
-			return false
-		}
 	}
 	return true
 }

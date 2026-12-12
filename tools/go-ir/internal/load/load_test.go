@@ -293,7 +293,7 @@ func TestRepeatedInitFunctionsGetUniqueIDs(t *testing.T) {
 	want := map[string]bool{
 		"example.test/multi.init#a.go:3": true,
 		"example.test/multi.init#b.go:3": true,
-		"example.test/multi._#b.go:5": true,
+		"example.test/multi._#b.go:5":    true,
 	}
 	for id := range want {
 		if !ids[id] {
@@ -344,6 +344,40 @@ func TestPlainHoldsTheNonTestVariantOfEveryPackage(t *testing.T) {
 	for i := 1; i < len(prog.Plain); i++ {
 		if prog.Plain[i-1].PkgPath >= prog.Plain[i].PkgPath {
 			t.Fatalf("Plain not sorted: %s, %s", prog.Plain[i-1].PkgPath, prog.Plain[i].PkgPath)
+		}
+	}
+}
+
+func TestIsStandardIsDecidedByTheLoader(t *testing.T) {
+	hermetic(t)
+	dir := t.TempDir()
+	files := map[string]string{
+		"go.mod":                       "module example.test/std\n\ngo 1.22\n\nrequire (\n\tcorp/kit v1.0.0\n\texample.test/dot v1.0.0\n)\n",
+		"a.go":                         "package app\n\nimport (\n\t\"net/http\"\n\n\t\"corp/kit\"\n\t\"example.test/dot\"\n)\n\nvar _ = http.StatusOK\nvar _ = kit.X\nvar _ = dot.X\n",
+		"vendor/modules.txt":           "# corp/kit v1.0.0\n## explicit; go 1.22\ncorp/kit\n# example.test/dot v1.0.0\n## explicit; go 1.22\nexample.test/dot\n",
+		"vendor/corp/kit/k.go":         "package kit\n\nconst X = 1\n",
+		"vendor/example.test/dot/d.go": "package dot\n\nconst X = 1\n",
+	}
+	for name, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prog, err := Load(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"net/http": true, "encoding/json": true, "fmt": true, "unsafe": true,
+		"corp/kit": false, "example.test/dot": false, "example.test/std": false, "no/such/pkg": false,
+	}
+	for path, w := range want {
+		if got := prog.IsStandard(path); got != w {
+			t.Errorf("IsStandard(%q) = %v, want %v", path, got, w)
 		}
 	}
 }

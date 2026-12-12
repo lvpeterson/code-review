@@ -1,6 +1,7 @@
 package object
 
 import (
+	"go/token"
 	"go/types"
 	"reflect"
 	"sort"
@@ -455,9 +456,30 @@ func (c *ctx) contentsEscape(v ssa.Value, depth int) bool {
 	}
 	for _, r := range *refs {
 		switch x := r.(type) {
-		case *ssa.DebugRef, *ssa.Lookup, *ssa.Range:
+		case *ssa.DebugRef:
+		case *ssa.Lookup:
+			// a map value read out may be a container that is changed behind the walk's back
+			if mutableType(x.Type()) && c.aliasMutates(x, depth+1) {
+				return true
+			}
+		case *ssa.Range:
+			if c.aliasMutates(x, depth+1) {
+				return true
+			}
 		case *ssa.MapUpdate:
-			if x.Value == v || x.Key == v { // the value is itself stored into a map
+			if x.Key == v {
+				return true
+			}
+			if x.Value == v {
+				// put inside a literal that is written in place: the outer value's own uses decide, and the
+				// walk of the outer value looks at what the inner one holds
+				if _, lit := x.Map.(*ssa.MakeMap); !lit || c.contentsEscape(x.Map, depth+1) {
+					return true
+				}
+			}
+		case *ssa.Store:
+			// put into an element of a local array literal (a slice literal's element)
+			if x.Val != v || !c.arrayLiteralQuiet(x.Addr, depth+1) {
 				return true
 			}
 		case *ssa.MakeInterface:
@@ -485,8 +507,157 @@ func (c *ctx) contentsEscape(v ssa.Value, depth int) bool {
 			if _, isAlloc := x.X.(*ssa.Alloc); !isAlloc && c.contentsEscape(x, depth+1) {
 				return true
 			}
-		case *ssa.IndexAddr, *ssa.Field, *ssa.FieldAddr, *ssa.Index:
-			// an element of a slice literal: its write is read by arrayElements
+		case *ssa.IndexAddr:
+			// a write through the slice or array pointer is not seen by the walk of the literal, unless the
+			// value written is plain; reads are quiet
+			if x.X == v && c.indexAddrWrites(x, depth+1) {
+				return true
+			}
+		case *ssa.Field, *ssa.FieldAddr, *ssa.Index:
+		case ssa.CallInstruction:
+			if !c.readOnlyUse(x, v) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// arrayLiteralQuiet reports whether a store address is an element of a local array whose every slice is quiet:
+// the way the elements of a slice literal such as []gin.H{{"a": 1}} are written.
+func (c *ctx) arrayLiteralQuiet(addr ssa.Value, depth int) bool {
+	ia, ok := addr.(*ssa.IndexAddr)
+	if !ok {
+		return false
+	}
+	al, ok := ia.X.(*ssa.Alloc)
+	if !ok || al.Referrers() == nil {
+		return false
+	}
+	for _, r := range *al.Referrers() {
+		switch x := r.(type) {
+		case *ssa.DebugRef, *ssa.IndexAddr:
+		case *ssa.Slice:
+			if c.contentsEscape(x, depth+1) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// indexAddrWrites reports whether an element address of a slice is used to write a value that cannot be named
+// (anything but a constant, a number, a string, an error), or in any way but a load.
+func (c *ctx) indexAddrWrites(ia *ssa.IndexAddr, depth int) bool {
+	refs := ia.Referrers()
+	if refs == nil {
+		return false
+	}
+	for _, r := range *refs {
+		switch x := r.(type) {
+		case *ssa.DebugRef:
+		case *ssa.UnOp:
+			if x.Op != token.MUL {
+				return true
+			}
+			if mutableType(x.Type()) && c.aliasMutates(x, depth+1) {
+				return true
+			}
+		case *ssa.Store:
+			if x.Addr != ssa.Value(ia) || !plainValue(x.Val) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// plainValue reports whether a stored value holds nothing a response could leak: a constant, a basic value
+// (also converted to an interface) or an error.
+func plainValue(v ssa.Value) bool {
+	switch x := v.(type) {
+	case *ssa.Const:
+		return true
+	case *ssa.MakeInterface:
+		if _, ok := x.X.(*ssa.Const); ok {
+			return true
+		}
+		_, basic := types.Unalias(x.X.Type()).Underlying().(*types.Basic)
+		return basic
+	case *ssa.ChangeInterface:
+		return isErrorType(x.X.Type())
+	}
+	return isErrorType(v.Type())
+}
+
+// mutableType reports whether a value of the type may be a container whose contents can be changed through the
+// value: a map, a slice, a pointer, a channel, an interface other than error, or an aggregate of them.
+func mutableType(t types.Type) bool {
+	return mutableTypeDepth(t, 0)
+}
+
+func mutableTypeDepth(t types.Type, depth int) bool {
+	t = types.Unalias(t)
+	if depth > 3 {
+		return true
+	}
+	if isErrorType(t) {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Map, *types.Slice, *types.Pointer, *types.Chan, *types.Interface:
+		return true
+	case *types.Array:
+		return mutableTypeDepth(u.Elem(), depth+1)
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if mutableTypeDepth(u.Field(i).Type(), depth+1) {
+				return true
+			}
+		}
+	case *types.Tuple:
+		for i := 0; i < u.Len(); i++ {
+			if mutableTypeDepth(u.At(i).Type(), depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// aliasMutates reports whether a container read out of another one (a map lookup, an element load, a range
+// value) is written to, stored, or handed to a call that is not a read-only one: a change the walk of the
+// outer literal cannot see.
+func (c *ctx) aliasMutates(v ssa.Value, depth int) bool {
+	if depth > maxWalk {
+		return true
+	}
+	refs := v.Referrers()
+	if refs == nil {
+		return false
+	}
+	for _, r := range *refs {
+		switch x := r.(type) {
+		case *ssa.DebugRef:
+		case *ssa.MapUpdate:
+			return true
+		case *ssa.Store:
+			return true
+		case *ssa.IndexAddr:
+			if x.X == v && c.indexAddrWrites(x, depth+1) {
+				return true
+			}
+		case *ssa.Lookup, *ssa.UnOp, *ssa.TypeAssert, *ssa.Extract, *ssa.Next, *ssa.MakeInterface, *ssa.ChangeType,
+			*ssa.ChangeInterface, *ssa.Convert, *ssa.Phi, *ssa.Field, *ssa.Index, *ssa.Slice:
+			if val, ok := r.(ssa.Value); ok && mutableType(val.Type()) && c.aliasMutates(val, depth+1) {
+				return true
+			}
 		case ssa.CallInstruction:
 			if !c.readOnlyUse(x, v) {
 				return true
@@ -592,7 +763,15 @@ func (c *ctx) staticStructs(t types.Type, set map[string]*types.Named) bool {
 // t itself or the element of a plain container is not looked at here: the value walk of followStructs
 // follows those.
 func (c *ctx) hiddenField(t types.Type) bool {
-	seen := map[*types.Named]bool{}
+	// every named type is visited once per way of reaching it (as a field or not), whatever its underlying
+	// kind: recursive maps, slices, pointers, functions, channels, interfaces and generic instances end here.
+	// steps is the backstop for instances that are new every time.
+	type visit struct {
+		n       *types.Named
+		inField bool
+	}
+	seen := map[visit]bool{}
+	steps := 0
 	var walk func(t types.Type, inField bool, depth int) bool
 	structHidden := func(st *types.Struct, depth int) bool {
 		if depth > structLevels {
@@ -607,18 +786,26 @@ func (c *ctx) hiddenField(t types.Type) bool {
 	}
 	walk = func(t types.Type, inField bool, depth int) bool {
 		t = types.Unalias(t)
+		if steps++; steps > 20000 {
+			return true
+		}
 		switch x := t.(type) {
 		case *types.TypeParam:
 			return inField
 		case *types.Named:
 			if st, ok := x.Underlying().(*types.Struct); ok {
-				// the standard library is exempt (time.Time and the like); a struct of the module or of
-				// any other package is followed
-				if pk := x.Obj().Pkg(); pk == nil || (!c.modPkgs[pk] && isStdPath(pk.Path())) || seen[x] {
+				// the standard library is exempt (time.Time and the like), by the loader's word; a struct of
+				// the module or of any other package is followed
+				if pk := x.Obj().Pkg(); pk == nil || (!c.modPkgs[pk] && c.r.IsStandard(pk.Path())) || seen[visit{x, false}] {
 					return false
 				}
-				seen[x] = true
+				seen[visit{x, false}] = true
 				return structHidden(st, depth)
+			}
+			if k := (visit{x, inField}); seen[k] {
+				return false
+			} else {
+				seen[k] = true
 			}
 			if _, ok := x.Underlying().(*types.Interface); ok {
 				return inField && !isErrorType(t)

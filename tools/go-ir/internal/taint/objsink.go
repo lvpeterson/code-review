@@ -55,7 +55,7 @@ func (a *fa) isRepositoryCall(id calleeID) bool {
 	if !id.ok || id.tpkg == nil || !isRepoName(id.name, a.w.t.Taint.DataAccess.RepositoryPrefixes) {
 		return false
 	}
-	if !a.w.modPkgs[id.tpkg] && isStdPath(id.pkg) {
+	if !a.w.modPkgs[id.tpkg] && a.w.r.IsStandard(id.pkg) {
 		return false
 	}
 	t := &a.w.t.Taint
@@ -82,17 +82,4 @@ func isRepoName(name string, prefixes []string) bool {
 		}
 	}
 	return false
-}
-
-// isStdPath reports whether an import path looks like a standard library package (no dot in its first element).
-func isStdPath(p string) bool {
-	for i := 0; i < len(p); i++ {
-		switch p[i] {
-		case '/':
-			return true
-		case '.':
-			return false
-		}
-	}
-	return true
 }

@@ -21,6 +21,10 @@ func (r *Result) Position(pos token.Pos) (file string, line int) {
 	return r.src.Rel(p.Filename), p.Line
 }
 
+// IsStandard reports whether an import path is a standard library package, by the loader (module information and
+// GOROOT), never by the look of the path.
+func (r *Result) IsStandard(path string) bool { return r.src != nil && r.src.IsStandard(path) }
+
 // Declarations returns the declared functions of the loaded program (id, file and line range).
 func (r *Result) Declarations() []facts.Function { return r.src.Functions() }
 
