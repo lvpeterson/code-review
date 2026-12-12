@@ -351,8 +351,10 @@ func (l *Label) withFlags(unknown, stub bool) *Label {
 // maxLabelSet is how many labels one label set may hold. A set that grows past it stops the analysis of the
 // function that is building it (see tooBig): the function is listed as limited and its callers treat a call to it
 // as an unknown call. A real program needs a few hundred labels at most; the sets that pass this bound come from a
-// pointer cycle in a struct that is unrolled to the path depth and then multiplied again in every caller.
-const maxLabelSet = 4096
+// pointer cycle in a struct that is unrolled to the path depth and then multiplied again in every caller. On two
+// real programs of 427 and 1502 functions the bound 6144 limits 8 and 2 functions and the helper takes about a
+// minute; 4096 limits 9 of the first, 8192 takes close to three minutes.
+const maxLabelSet = 6144
 
 // tooBig is the panic value of a label set that passed maxLabelSet. The analysis of one function recovers it.
 type tooBig struct{}
