@@ -137,17 +137,26 @@ def _struct_id(dirname: str, name: str) -> str:
     return f"{dirname}.{name}"
 
 
-def extract_objects(root: Path, dirs: list[str] | None = None,
-                    index: Index | None = None) -> tuple[list[dict], list[dict]]:
-    """``(structs, responses)`` (schema v2) of the Go sources under ``root`` without type information."""
+def extract_objects(root: Path, dirs: list[str] | None = None, index: Index | None = None,
+                    only: set | None = None, failed: list | None = None) -> tuple[list[dict], list[dict]]:
+    """``(structs, responses)`` (schema v2) of the Go sources under ``root`` without type information.
+
+    ``only`` limits the visited declarations to those that start at ``(file, line)``. A declaration that
+    cannot be prepared, or one of whose calls cannot be read, is never silently clean: its ``(file, line)``
+    is appended to ``failed`` (when given) and the caller names it."""
     ix = index or Index.load(Path(root), dirs)
     ob = _Objects(ix)
     sites: list = []
     for d in ix.decls:
+        key = (d.fi.rel, d.node.start_point[0] + 1)
+        if only is not None and key not in only:
+            continue
         try:
             da = DeclAnalyzer(ix, d)
             da.prepare()
         except (_Budget, RecursionError, Exception):
+            if failed is not None:
+                failed.append(key)
             continue
         for n in da.nodes:
             if n.type not in ("call_expression", "type_conversion_expression"):
@@ -155,6 +164,8 @@ def extract_objects(root: Path, dirs: list[str] | None = None,
             try:
                 _visit_call(ob, da, n, sites)
             except Exception:
+                if failed is not None and key not in failed:
+                    failed.append(key)
                 continue
     persisted_ids = _persisted(ob)
     responses: list = []

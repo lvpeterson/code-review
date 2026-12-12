@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import NamedTuple
 
-from languages.go import detector, frontend_taint, frontend_ts
+from languages.go import detector, frontend_objects, frontend_taint, frontend_ts
 from languages.go.facts import SCHEMA_VERSION, Facts, FactsError, LimitedFunction, load_facts, merge_facts
 from languages.go.helper import preflight, run_facts
 
@@ -98,15 +99,25 @@ def _find_decls(by_file: dict, lf: LimitedFunction) -> list:
     return found
 
 
-def _rerun_limited(root: Path, limited: list[LimitedFunction]) -> tuple[list, list[str], bool]:
-    """Front-end single-function flows for the functions the helper did not fully analyse.
+class Rerun(NamedTuple):
+    flows: list
+    notes: list
+    incomplete: bool
+    structs: list       # front-end structs (schema dicts) used by the limited functions
+    responses: list     # front-end responses inside limited declarations, with helper function ids
 
-    Returns ``(flows, notes, incomplete)``. ``incomplete`` is true when a limited function could not be
-    analysed by the front end either (not found, unreadable or unparsable file, analysis failed): it is
-    named in a note and never treated as clean."""
+
+def _rerun_limited(root: Path, limited: list[LimitedFunction]) -> Rerun:
+    """Front-end single-function flows, structs and responses for the functions the helper did not fully
+    analyse (the helper emits no structs or responses from functions limited as ``types unresolved`` or
+    ``analysis failed``).
+
+    ``incomplete`` is true when a limited function could not be analysed by the front end either (not
+    found, unreadable or unparsable file, analysis failed, objects not extractable): it is named in a
+    note and never treated as clean."""
     lims = [x for x in limited if not x.file.endswith("_test.go")]   # the front end never reads tests
     if not lims:
-        return [], [], False
+        return Rerun([], [], False, [], [])
     dirs = sorted({x.file.rpartition("/")[0] or "." for x in lims})
     ix = frontend_taint.Index.load(root, dirs)
     bad_files = {d.rpartition(": ")[0] for d in ix.diagnostics
@@ -140,6 +151,15 @@ def _rerun_limited(root: Path, limited: list[LimitedFunction]) -> tuple[list, li
     for x in fe_limited:
         if x["reason"] == "analysis failed" or x.get(frontend_taint._DROPPED):
             missed.extend(lf_of.get((x["file"], x["start_line"]), []))
+    failed_objs: list = []
+    structs, responses = frontend_objects.extract_objects(root, dirs, index=ix, only=only, failed=failed_objs)
+    for key in failed_objs:
+        missed.extend(lf_of.get(key, []))
+    spans = [(x.file, x.start_line, x.end_line) for x in lims]
+    responses = [r for r in responses
+                 if any(r["file"] == f and lo <= r["line"] <= hi for f, lo, hi in spans)]
+    for r in responses:
+        r["function"] = helper_id.get(r["function"])
     keep = []
     for fl in flows:
         for end in ("source", "sink"):
@@ -162,15 +182,77 @@ def _rerun_limited(root: Path, limited: list[LimitedFunction]) -> tuple[list, li
     if miss_names:
         notes.append(f"single-function checks could not analyse {len(miss_names)} limited function(s) "
                      f"(not analysed): {_listed(miss_names)}")
-    return keep, notes, bool(miss_names)
+    return Rerun(keep, notes, bool(miss_names), structs, responses)
 
 
-def _flow_objects(raw: list) -> list:
+def _fe_facts(flows=(), structs=(), responses=()) -> Facts:
     doc = {"schema_version": SCHEMA_VERSION, "producer": frontend_ts.PRODUCER, "go_version": None,
            "modules": [], "unresolved_modules": [], "diagnostics": [], "functions": [], "routers": [],
-           "routes": [], "middleware_uses": [], "root_wrappers": [], "notes": [], "flows": raw,
-           "structs": [], "responses": [], "limited_functions": []}
-    return load_facts(doc).flows
+           "routes": [], "middleware_uses": [], "root_wrappers": [], "notes": [], "flows": list(flows),
+           "structs": list(structs), "responses": list(responses), "limited_functions": []}
+    return load_facts(doc)
+
+
+def _add_rerun_objects(facts: Facts, rr: Rerun) -> Facts:
+    """Add the front end's flows, responses and structs for limited functions. A front-end struct is
+    matched to a helper struct by file and line: the helper's struct is kept (never replaced) and only
+    becomes persisted when the front end sees a limited function persist it. A response the helper
+    already has (same file, line and type) is not added twice."""
+    fe = _fe_facts(rr.flows, rr.structs, rr.responses)
+    by_pos = {(s.file, s.line): s.id for s in facts.structs.values()}
+    ids: dict[str, str] = {}
+    for s in fe.structs.values():
+        ids[s.id] = by_pos.get((s.file, s.line), s.id)
+    structs = dict(facts.structs)
+    for s in fe.structs.values():
+        target = ids[s.id]
+        if target in facts.structs:
+            if s.persisted and not facts.structs[target].persisted:
+                structs[target] = replace(facts.structs[target], persisted=True)
+        elif target not in structs:
+            fields = [replace(f, type_ref=ids.get(f.type_ref, f.type_ref)) for f in s.fields]
+            structs[target] = replace(s, fields=fields)
+    have = {(r.file, r.line, r.type) for r in facts.responses}
+    responses = list(facts.responses)
+    for r in fe.responses:
+        r = replace(r, type=ids.get(r.type, r.type))
+        if (r.file, r.line, r.type) not in have:
+            have.add((r.file, r.line, r.type))
+            responses.append(r)
+    return replace(facts, flows=facts.flows + fe.flows, structs=structs, responses=responses)
+
+
+def _in(span, file: str, line: int) -> bool:
+    return span.file == file and span.start_line <= line <= span.end_line
+
+
+def _front_end_limit_notes(fe: Facts) -> list[str]:
+    """Name the functions the front end could not fully analyse. One that gave no flow was not analysed."""
+    lims = [x for x in fe.limited_functions if not x.file.endswith("_test.go")]
+    if not lims:
+        return []
+
+    def has_flow(x) -> bool:
+        return any(_in(x, f.sink.file, f.sink.line) or _in(x, f.source.file, f.source.line)
+                   for f in fe.flows)
+
+    def name(x) -> str:
+        return f"{x.function} ({x.file}:{x.start_line})"
+
+    notes = [f"Go front end limited its analysis of {len(lims)} function(s) ({_reasons(lims)}): "
+             + _listed([name(x) for x in lims])]
+    bare = [x for x in lims if not has_flow(x)]
+    if bare:
+        notes.append(f"Go front end gave no flows for {len(bare)} limited function(s), so they were "
+                     "not analysed: " + _listed([name(x) for x in bare]))
+    return notes
+
+
+def _reasons(lims) -> str:
+    out: dict[str, int] = {}
+    for x in lims:
+        out[x.reason] = out.get(x.reason, 0) + 1
+    return ", ".join(f"{r}: {n}" for r, n in sorted(out.items()))
 
 
 def prepare(target: Path, allow_degraded: bool) -> GoModel:
@@ -181,6 +263,7 @@ def prepare(target: Path, allow_degraded: bool) -> GoModel:
     degraded = outcome.reason
     if outcome.binary is None:
         facts = load_facts(frontend_ts.extract_facts(root))
+        rerun_notes_all.extend(_front_end_limit_notes(facts))
     else:
         facts = load_facts(run_facts(outcome, root))
         failed = [n[len(_LOAD_FAILED):] for n in facts.notes if n.startswith(_LOAD_FAILED)]
@@ -195,17 +278,19 @@ def prepare(target: Path, allow_degraded: bool) -> GoModel:
             )
         if facts.limited_functions:
             try:
-                raw, rerun_notes, incomplete = _rerun_limited(root, facts.limited_functions)
-                facts = replace(facts, flows=facts.flows + _flow_objects(raw))
-                rerun_notes_all.extend(rerun_notes)
-                if incomplete:
+                rr = _rerun_limited(root, facts.limited_functions)
+                facts = _add_rerun_objects(facts, rr)
+                rerun_notes_all.extend(rr.notes)
+                if rr.incomplete:
                     degraded = _combine(degraded, _INCOMPLETE)
             except Exception as ex:
                 rerun_notes_all.append(f"single-function checks failed for limited functions: {ex}")
                 degraded = _combine(degraded, _INCOMPLETE)
         if dirs:
             try:
-                facts = merge_facts(facts, load_facts(frontend_ts.extract_facts(root, dirs)))
+                fe = load_facts(frontend_ts.extract_facts(root, dirs))
+                facts = merge_facts(facts, fe)
+                rerun_notes_all.extend(_front_end_limit_notes(fe))
             except FactsError as ex:
                 merge_note = f"front-end facts for {', '.join(dirs)} could not be merged: {ex}"
                 degraded = _combine(degraded, "Go modules not analysed (fact merge failed): "
