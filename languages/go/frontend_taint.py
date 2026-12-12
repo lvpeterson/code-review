@@ -164,6 +164,7 @@ class Origin:
     function: str | None
     closure: int | None
     idlike: bool = False
+    src: bool = False        # an unproven framework-parameter origin read through a catalog request source
 
 
 class Info:
@@ -1173,6 +1174,8 @@ class DeclAnalyzer:
                 found = True
                 _tadd(out, (self._origin(r["kind"], self.api_name(c, r), n, None, bool(r.get("object_id"))),
                             frozenset()), (), c.name_only)
+                if r["kind"] == "request" and not c.name_only:
+                    self._mark_src(out, x)
             for r in self.rows(c, "identity"):
                 if r["yields"] != "field" or c.name_only:
                     continue
@@ -1245,6 +1248,9 @@ class DeclAnalyzer:
             if _tadd(raw, (o, frozenset()), (), c.name_only):
                 pass
             ce.origins.append(o)
+        if not c.name_only and c.recv_node is not None and \
+                any(r["yields"] == "result" and r["kind"] == "request" for r in srcs):
+            self._mark_src(raw, c.recv_node)
         for r in ids:
             if r["yields"] != "result" or c.name_only:
                 continue                    # an identity value is proven by import alias or declared type only
@@ -1605,10 +1611,19 @@ class DeclAnalyzer:
                         self._emit(cls, o, info, self._point(n, api, pos), True, detail)
                         break
 
+    def _mark_src(self, d: dict, recv: Node) -> None:
+        """A catalog request source was read from ``recv``: the unproven origin of a framework parameter in ``d``
+        is now only the request object read itself (the helper reports that flow), so it is marked. A value read
+        any other way from the same object (a context store, ``Context()``) keeps the plain origin."""
+        mine = {o for (o, _cl) in self.ev(recv)}
+        for (o, cl) in list(d):
+            if o in mine and o.kind == "unproven" and not o.src and o.api.startswith(("parameter ", "receiver ")):
+                d[(replace(o, src=True), cl)] = d.pop((o, cl))
+
     def _framework_param(self, o: Origin) -> bool:
         """The origin is a parameter or receiver of a type the catalog knows (``*http.Request``, ``*gin.Context``):
         the values read from it are the request sources, not an unknown caller's value."""
-        if not o.api.startswith(("parameter ", "receiver ")):
+        if not o.src or not o.api.startswith(("parameter ", "receiver ")):
             return False
         tr = self.types.get(o.api.split(" ", 1)[1])
         tr = self.underlying(tr) if isinstance(tr, TRef) else None

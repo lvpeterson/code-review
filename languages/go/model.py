@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple
@@ -195,10 +196,13 @@ def _rerun(root: Path, facts: Facts, skip: list[str]) -> Rerun:
     # file with only variables, types or routes registered in init as well.
     seen_files = {f.file for f in facts.functions.values()} | {x.file for x in facts.limited_functions}
     excluded_files: list[str] = []
+    sure_files: set = set()                           # excluded for a function the helper does not know
     for d in live:
         key = (d.fi.rel, _decl_lines(d)[0])
         unknown_func = d.node.type in _FUNC_DECLS and key not in known and key not in limited_keys
         if unknown_func or d.fi.rel not in seen_files:
+            if unknown_func:
+                sure_files.add(d.fi.rel)
             if d.fi.rel not in excluded_files:
                 excluded_files.append(d.fi.rel)
     for d in live:
@@ -301,14 +305,38 @@ def _rerun(root: Path, facts: Facts, skip: list[str]) -> Rerun:
         notes.insert(0, f"taint limited to single functions for {len(lims)} function(s) in: {_listed(dirs)}; "
                         f"limited functions: {_listed([_name(x.function, x.file, x.start_line) for x in lims])}. "
                         + _NOT_FOLLOWED)
-    if excluded_files:
-        notes.append(f"Go files excluded from the build or not loaded by the helper ({len(excluded_files)}): "
-                     f"{_listed(excluded_files)}; they were analysed by the front end only and their routes are "
+    # A file the helper shows no function of is named only when something says it was left out of the build (a
+    # constraint, a GOOS or GOARCH suffix, cgo) or when it gave a flow or a response: a plain file of package
+    # variables and types is not noise worth a note.
+    gave = {fl["sink"]["file"] for fl in keep} | {fl["source"]["file"] for fl in keep} | \
+        {r["file"] for r in responses}
+    by_rel = {d.fi.rel: d.fi for d in live}
+    named = [f for f in excluded_files if f in sure_files or f in gave or _build_constrained(by_rel[f])]
+    if named:
+        notes.append(f"Go files excluded from the build or not loaded by the helper ({len(named)}): "
+                     f"{_listed(named)}; they were analysed by the front end only and their routes are "
                      "not listed. " + _NOT_FOLLOWED)
     if missed:
         notes.append(f"single-function checks could not analyse {len(missed)} function(s) "
                      f"(not analysed): {_listed(missed)}")
     return Rerun(keep, notes, incomplete or bool(missed), structs, responses)
+
+
+_GOOS = ("aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "js", "linux", "nacl",
+         "netbsd", "openbsd", "plan9", "solaris", "wasip1", "windows", "zos")
+_GOARCH = ("386", "amd64", "amd64p32", "arm", "armbe", "arm64", "arm64be", "loong64", "mips", "mipsle", "mips64",
+           "mips64le", "mips64p32", "mips64p32le", "ppc", "ppc64", "ppc64le", "riscv", "riscv64", "s390", "s390x",
+           "sparc", "sparc64", "wasm")
+_CONSTRAINT = re.compile(rb"^[ \t]*//[ \t]*(?:go:build|\+build)\b", re.M)
+_CGO = re.compile(rb'^[ \t]*import[ \t]+"C"|^[ \t]*"C"[ \t]*$', re.M)
+
+
+def _build_constrained(fi) -> bool:
+    """The file has a build constraint, a GOOS or GOARCH name suffix, or imports ``C``."""
+    stem = fi.rel.rsplit("/", 1)[-1][:-3].split("_")
+    if len(stem) > 1 and (stem[-1] in _GOOS or stem[-1] in _GOARCH):
+        return True
+    return bool(_CONSTRAINT.search(fi.src) or _CGO.search(fi.src))
 
 
 def _fe_facts(flows=(), structs=(), responses=()) -> Facts:

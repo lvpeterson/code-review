@@ -40,6 +40,20 @@ class _Objects:
         self.ix = index
         self.persisted_targets: set = set()
         self.used: set = set()                 # (dir, name)
+        self._aliases: dict | None = None
+
+    def _alias(self, pkg: PkgInfo, name: str):
+        """(type_alias node, FileInfo) of ``type name = ...`` in the package (the index keeps only type specs)."""
+        if self._aliases is None:
+            self._aliases = {}
+            for p in self.ix.pkgs.values():
+                for fi in p.files:
+                    for top in fi.tree.root_node.named_children:
+                        if top.type == "type_declaration":
+                            for sp in top.named_children:
+                                if sp.type == "type_alias":
+                                    self._aliases.setdefault((p.dir, _t(sp.child_by_field_name("name"))), (sp, fi))
+        return self._aliases.get((pkg.dir, name))
 
     # -- struct lookup
     def struct_node(self, dirname: str, name: str):
@@ -127,8 +141,12 @@ class _Objects:
     def hidden(self, sid: tuple) -> bool:
         """True when the struct, or a struct its fields lead to (``_MAX_DEPTH`` levels down), has a field of
         interface or type-parameter type (``error`` excepted): a stored struct may travel inside it, so the value
-        serialized from this struct cannot be fully named. The rule of the helper's hiddenField, on syntax."""
-        return self._struct_hidden(sid, 0, set())
+        serialized from this struct cannot be fully named. The rule of the helper's hiddenField, on syntax.
+        A failure while judging means hidden."""
+        try:
+            return self._struct_hidden(sid, 0, set())
+        except Exception:                          # RecursionError included: never lose the run, never say "clean"
+            return True
 
     def _struct_hidden(self, sid: tuple, depth: int, seen: set) -> bool:
         if depth > _MAX_DEPTH or sid in seen:
@@ -146,9 +164,54 @@ class _Objects:
         for fd in (st.named_children[0].named_children if st is not None and st.named_children else []):
             if fd.type == "field_declaration":
                 tn = fd.child_by_field_name("type")
-                if tn is not None and self._type_hidden(tn, fi, pkg, tparams, depth + 1, seen):
+                if tn is None or self._type_hidden(tn, fi, pkg, tparams, depth + 1, seen):
                     return True
         return False
+
+    def _named_hidden(self, pkg: PkgInfo, name: str, depth: int, seen: set) -> bool:
+        """A named type of a scanned package. Every named type is tracked in ``seen`` (a type that leads back to
+        itself adds nothing the first visit did not judge)."""
+        ent = pkg.types.get(name) or self._alias(pkg, name)
+        if ent is None:
+            return True                              # not declared where it should be: cannot be judged
+        key = (pkg.dir, name)
+        if key in seen:
+            return False
+        ty = ent[0].child_by_field_name("type")
+        if ty is None:
+            return True
+        if ty.type == "struct_type":
+            return self._struct_hidden(key, depth, seen)
+        seen.add(key)
+        return self._type_hidden(ty, ent[1], pkg, _type_params(ent[0]), depth, seen)
+
+    def _import_pkgs(self, path: str) -> list:
+        """The scanned packages an import path can name: those whose directory is a trailing part of the path."""
+        out = []
+        for d, pkg in self.ix.pkgs.items():
+            if d != "." and (path == d or path.endswith("/" + d)):
+                out.append(pkg)
+        return out
+
+    def _qualified_hidden(self, tn: Node, fi: FileInfo, tparams: set, depth: int, seen: set,
+                          args: Node | None = None) -> bool:
+        alias = _t(tn.child_by_field_name("package"))
+        name = _t(tn.child_by_field_name("name"))
+        path = fi.imports.get(alias) if fi is not None else None
+        if path is None:
+            return True                              # an import the file does not show: unresolvable
+        pkgs = self._import_pkgs(path)
+        if pkgs:
+            have = [p for p in pkgs if name in p.types or self._alias(p, name)]
+            return not have or any(self._named_hidden(p, name, depth, seen) for p in have)
+        if _is_std(path):
+            if (path, name) in _STD_ANY:
+                return True
+            if args is not None:                      # a generic type of the standard library: by its arguments
+                return any(self._type_hidden(a, fi, self.ix.pkgs.get(fi.pkg), tparams, depth, seen)
+                           for a in args.named_children)
+            return False
+        return (path, name) not in _KNOWN_PLAIN       # another module, or not a package of the scan
 
     def _type_hidden(self, tn: Node, fi: FileInfo, pkg: PkgInfo, tparams: set, depth: int, seen: set) -> bool:
         t = tn.type
@@ -158,19 +221,13 @@ class _Objects:
             name = _t(tn)
             if name in tparams:
                 return True
-            if name == "any" and name not in pkg.types:
-                return True
+            if name in pkg.types or self._alias(pkg, name):
+                return self._named_hidden(pkg, name, depth, seen)
             if name == "error":
                 return False
-            ent = pkg.types.get(name)
-            if ent is None:
-                return False
-            ty = ent[0].child_by_field_name("type")
-            if ty is None:
-                return False
-            if ty.type == "struct_type":
-                return self._struct_hidden((pkg.dir, name), depth, seen)
-            return self._type_hidden(ty, ent[1], pkg, _type_params(ent[0]), depth, seen)
+            return name not in _BASIC_NAMES            # `any`, `comparable`, a dot-imported or unknown name
+        if t == "qualified_type":
+            return self._qualified_hidden(tn, fi, tparams, depth, seen)
         if t == "struct_type":
             return depth <= _MAX_DEPTH and self._fields_hidden(tn, fi, pkg, tparams, depth, seen)
         if t == "generic_type":
@@ -179,18 +236,64 @@ class _Objects:
             if args is not None and any(self._type_hidden(a, fi, pkg, tparams, depth, seen)
                                         for a in args.named_children):
                 return True
-            return base is not None and self._type_hidden(base, fi, pkg, tparams, depth, seen)
+            if base is None:
+                return True
+            if base.type == "qualified_type":
+                return self._qualified_hidden(base, fi, tparams, depth, seen, args)
+            return self._type_hidden(base, fi, pkg, tparams, depth, seen)
         if t in ("pointer_type", "slice_type", "array_type", "implicit_length_array_type", "parenthesized_type",
                  "type_elem"):
             inner = tn.child_by_field_name("element") or (tn.named_children[-1] if tn.named_children else None)
-            return inner is not None and self._type_hidden(inner, fi, pkg, tparams, depth, seen)
-        if t == "map_type":
+            return inner is None or self._type_hidden(inner, fi, pkg, tparams, depth, seen)
+        if t in ("map_type", "channel_type"):
             v = tn.child_by_field_name("value")
-            return v is not None and self._type_hidden(v, fi, pkg, tparams, depth, seen)
-        if t == "channel_type":
-            v = tn.child_by_field_name("value")
-            return v is not None and self._type_hidden(v, fi, pkg, tparams, depth, seen)
-        return False
+            return v is None or self._type_hidden(v, fi, pkg, tparams, depth, seen)
+        if t == "function_type":
+            return False                              # a func cannot be serialized
+        return True                                   # a node kind this function does not know
+
+
+_BASIC_NAMES = frozenset({"bool", "string", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16",
+                          "uint32", "uint64", "uintptr", "byte", "rune", "float32", "float64", "complex64",
+                          "complex128"})
+_STD_ROOTS = frozenset({
+    "archive", "bufio", "bytes", "cmp", "compress", "container", "context", "crypto", "database", "debug", "embed",
+    "encoding", "errors", "expvar", "flag", "fmt", "go", "hash", "html", "image", "index", "io", "iter", "log",
+    "maps", "math", "mime", "net", "os", "path", "plugin", "reflect", "regexp", "runtime", "slices", "sort",
+    "strconv", "strings", "structs", "sync", "syscall", "testing", "text", "time", "unicode", "unique", "unsafe",
+    "weak"})
+# standard-library types that can hold or produce any value (interfaces and containers of anything)
+_STD_ANY = frozenset({
+    ("encoding/json", "RawMessage"), ("encoding/json", "Marshaler"), ("encoding/json", "Unmarshaler"),
+    ("encoding", "TextMarshaler"), ("encoding", "BinaryMarshaler"), ("encoding/gob", "GobEncoder"),
+    ("sync", "Map"), ("sync", "Pool"), ("sync/atomic", "Value"), ("container/list", "List"),
+    ("container/list", "Element"), ("container/ring", "Ring"), ("container/heap", "Interface"),
+    ("context", "Context"), ("fmt", "Stringer"), ("fmt", "Formatter"), ("fmt", "State"), ("io", "Reader"),
+    ("io", "Writer"), ("io", "ReadWriter"), ("io", "Closer"), ("io", "ReadCloser"), ("io", "WriteCloser"),
+    ("io", "ReadWriteCloser"), ("io", "Seeker"), ("io", "ReaderAt"), ("io", "WriterAt"),
+    ("reflect", "Value"), ("reflect", "Type"), ("sort", "Interface"), ("expvar", "Var"),
+    ("database/sql", "Scanner"), ("database/sql/driver", "Valuer"), ("database/sql/driver", "Value"),
+    ("net", "Addr"), ("net", "Conn"), ("net", "Listener"), ("net/http", "ResponseWriter"),
+    ("net/http", "Handler"), ("net/http", "RoundTripper"), ("net/http", "File"), ("io/fs", "FS"),
+    ("io/fs", "File"), ("io/fs", "FileInfo"), ("os", "FileInfo"), ("html/template", "HTML"),
+    ("text/template", "Template"), ("log/slog", "Value"), ("log/slog", "Handler"), ("log/slog", "Attr"),
+    ("iter", "Seq"), ("iter", "Seq2"), ("runtime", "Error"), ("go/ast", "Node"), ("go/ast", "Expr"),
+})
+
+
+# third-party types that hold plain data only (an embedded ``gorm.Model`` is on nearly every persisted struct)
+_KNOWN_PLAIN = frozenset({
+    ("gorm.io/gorm", "Model"), ("gorm.io/gorm", "DeletedAt"), ("github.com/jinzhu/gorm", "Model"),
+    ("github.com/google/uuid", "UUID"), ("github.com/gofrs/uuid", "UUID"),
+    ("go.mongodb.org/mongo-driver/bson/primitive", "ObjectID"), ("go.mongodb.org/mongo-driver/v2/bson", "ObjectID"),
+    ("github.com/shopspring/decimal", "Decimal"),
+})
+
+
+def _is_std(path: str) -> bool:
+    """A standard-library import path: its first element is a GOROOT package directory. Decided by name, not by
+    the lack of a dot (a private module path such as ``corp/kit`` has none)."""
+    return path.split("/")[0] in _STD_ROOTS
 
 
 def _type_params(spec: Node) -> set:
