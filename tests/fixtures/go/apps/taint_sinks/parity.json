@@ -1,0 +1,131 @@
+{
+  "safe": [
+    {
+      "class": "sql",
+      "file": "nethttp/handlers.go",
+      "line": 45
+    },
+    {
+      "class": "command",
+      "file": "nethttp/handlers.go",
+      "line": 55
+    },
+    {
+      "class": "nosql",
+      "file": "nethttp/handlers.go",
+      "line": 65
+    },
+    {
+      "class": "ldap",
+      "file": "nethttp/handlers.go",
+      "line": 76
+    },
+    {
+      "class": "template",
+      "file": "nethttp/handlers.go",
+      "line": 87
+    },
+    {
+      "class": "xss_html",
+      "file": "nethttp/handlers.go",
+      "line": 97
+    },
+    {
+      "class": "xss_context",
+      "file": "nethttp/handlers.go",
+      "line": 107
+    },
+    {
+      "class": "xss_text_template",
+      "file": "nethttp/handlers.go",
+      "line": 117
+    },
+    {
+      "class": "xss_write",
+      "file": "nethttp/handlers.go",
+      "line": 128
+    },
+    {
+      "class": "path",
+      "file": "nethttp/handlers.go",
+      "line": 138
+    },
+    {
+      "class": "redirect",
+      "file": "nethttp/handlers.go",
+      "line": 153
+    },
+    {
+      "class": "redirect",
+      "file": "nethttp/handlers.go",
+      "line": 154
+    },
+    {
+      "class": "ssrf",
+      "file": "nethttp/handlers.go",
+      "line": 164
+    },
+    {
+      "class": "log",
+      "file": "nethttp/handlers.go",
+      "line": 174
+    },
+    {
+      "class": "deser",
+      "file": "nethttp/handlers.go",
+      "line": 186
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/handlers.go",
+      "line": 205
+    },
+    {
+      "class": "xss_write",
+      "file": "ginapp/handlers.go",
+      "line": 25
+    },
+    {
+      "class": "redirect",
+      "file": "ginapp/handlers.go",
+      "line": 35
+    },
+    {
+      "class": "redirect",
+      "file": "ginapp/handlers.go",
+      "line": 36
+    },
+    {
+      "class": "xss_write",
+      "file": "echoapp/handlers.go",
+      "line": 26
+    },
+    {
+      "class": "redirect",
+      "file": "echoapp/handlers.go",
+      "line": 36
+    },
+    {
+      "class": "redirect",
+      "file": "echoapp/handlers.go",
+      "line": 37
+    },
+    {
+      "class": "xss_write",
+      "file": "fiberapp/handlers.go",
+      "line": 26
+    },
+    {
+      "class": "redirect",
+      "file": "fiberapp/handlers.go",
+      "line": 36
+    },
+    {
+      "class": "redirect",
+      "file": "fiberapp/handlers.go",
+      "line": 37
+    }
+  ],
+  "degraded_misses": [],
+  "at_call": []
+}

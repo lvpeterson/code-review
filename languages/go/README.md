@@ -59,7 +59,7 @@ was matched by name, or the route is flagged degraded. All three map to Web
 ## Taint rules (`rules_taint.py`)
 
 One finding per selected flow (one flow per rule, sink location and API; the others are counted as
-"+n more sources"). Rules: GO-INJ-001..005 (SQL, command, NoSQL, LDAP, template), GO-XSS-001..003,
+"+n more sources"; the report shows the source, every hop as `file:line (note)`, and the sink). Rules: GO-INJ-001..005 (SQL, command, NoSQL, LDAP, template), GO-XSS-001..003,
 GO-PATH-001, GO-REDIR-001, GO-SSRF-001, GO-LOG-001, GO-DESER-001, and GO-CONSUME-001 (a value read from an
 outbound call reaches a SQL, command, path, redirect or template sink). A flow is `REVIEW` when it was matched
 by name, passes through a call that could not be analysed, has an unproven source, an unknown content type,
@@ -122,7 +122,16 @@ functions are named in the notes too, with those that gave no flows marked "not 
 - In the degraded front end, an import whose path ends like a scanned package (`github.com/acme/shared/models`
   against a local `models`) is judged by the local one.
 - A sink the helper proved safe through all its callers can still be `REVIEW`: the front end runs over every
-  function and keeps its unproven flows where the helper has none at that sink.
+  function and keeps its unproven flows where the helper has none at that sink. In the synthetic taint apps no
+  safe sink gets such a REVIEW (a test pins the count at 0 per app).
+- Only one path is shown per sink: when the same request value reaches a sink directly and through a service
+  layer, the flow is reported once, with the best path's hops.
+- The front end judges one function at a time. A request id that reaches a data access inside a helper function
+  is reported (REVIEW) at the call where the id leaves the handler, not at the data access the helper makes; the
+  helper reports the data access. The two agree on the route and the rule, not on the line.
+- In the degraded front end every flow is by name, so `GO-INJ-003`, `GO-INJ-004`, `GO-XSS-003`, `GO-DESER-001`,
+  `GO-AUTHZ-005` and `GO-AUTHZ-006` are `REVIEW` there; with the helper they are proven only where the library's
+  types resolve. In the synthetic apps (which use stub libraries) these six rules only ever appear as `REVIEW`.
 - GO-AUTHZ-005 follows embedded structs, not structs nested through a named field; GO-AUTHZ-006 follows
   nesting up to 3 levels only; an embedded type from a library (such as `gorm.Model`) is not read.
 - A route whose id is read by a helper function (not the handler) has no flow attributed to it, so it gets
@@ -191,6 +200,9 @@ statement on one table with `column = placeholder` terms joined by `AND`.
 ## What still needs a human
 
 - Ownership checks behind an id parameter whose flow is `REVIEW`, and routes whose data access is not modelled.
+- Every function listed as limited (a note names them with file and line): its flows are single-function REVIEW
+  flows, and a value that crosses it is REVIEW, so the sink must be read by hand.
+- A scan with `--allow-degraded` and no Go: every taint and object finding is `REVIEW`.
 - Auth enforced outside the code (gateway, reverse proxy, service mesh).
 - Routers the catalog does not know (listed in the model notes).
 - Findings marked `REVIEW`: name-matched, degraded or unproven.

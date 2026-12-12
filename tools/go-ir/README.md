@@ -5,7 +5,7 @@ prints facts (routers, routes, middleware, functions) as JSON; the Python
 package under `languages/go/` consumes them. Fact schema v2.
 
 CLI contract: `go-ir probe` and `go-ir facts --root R --tables T [--skip DIR]...`
-print one JSON document on stdout (fact schema v1, `languages/go/data/facts.schema.json`);
+print one JSON document on stdout (fact schema v2, `languages/go/data/facts.schema.json`);
 diagnostics go in the document, not the exit code. Exit codes: 0 success, 1 the JSON
 could not be written, 2 the tables or root could not be read or loaded, 3 Go
 could not be queried (`probe`), 64 usage error. The helper runs hermetically (no
@@ -14,7 +14,7 @@ network, no target code executed); Python builds that environment in
 
 Commands:
 
-- `go-ir probe` -- prints `{"schema_version": 1, "go_version": "...", "ok": true}`;
+- `go-ir probe` -- prints `{"schema_version": 2, "go_version": "...", "ok": true}`;
   exit 3 if `go env GOVERSION` fails.
 - `go-ir facts --root R --tables T [--skip DIR]... [--taint-seconds N] [--taint-steps N]` -- loads every Go module under
   R (`go.mod` outside `vendor/`, `testdata/` and hidden directories; one load
@@ -117,6 +117,18 @@ function in an unfinished component and its callers is listed in `limited_functi
 one note names their packages. A panic in the build or the solver does the same with the reason `analysis failed`.
 Routes and auth facts are still printed and the exit code stays 0.
 
+### What a limited function means
+
+A limited function is one the helper did not (fully) analyse: `types unresolved` (a type error, or an import that
+is neither vendored nor stubbed), `taint budget reached` (the time or step budget ran out in its component or in a
+callee) or `analysis failed` (a panic). The helper prints no flow that starts or ends in it, and it prints no
+flow into an analysed callee whose only callers are limited. The Python side never treats that as "safe": it runs
+the single-function front end over the limited function, adds its flows as `unproven` or by-name REVIEW flows, and
+names the function in a scan note. A value that crosses a limited function in either direction is REVIEW. The
+default budget is 300 seconds per module, enough for every synthetic app in `tests/fixtures/go/apps` in about two
+seconds each; a service whose scan runs out of budget reports the unfinished functions as limited rather than
+failing, and `CODE_REVIEW_GO_TAINT_SECONDS` raises or lowers it (0 is unlimited).
+
 ## Tests
 
 Go is not required on the dev machine. The Docker loop builds `golang:1.26`
@@ -127,7 +139,11 @@ with Python and runs the Go tests plus pytest with the network disabled:
 
 `tests/test_go_parity.py` runs every synthetic app through the helper and the
 degraded front end and checks that neither producer calls a route protected
-where the other disagrees.
+where the other disagrees. `tests/test_go_taint_parity.py` does the same for the
+`taint_*` apps and their flows: the helper must find exactly the sinks in the app's
+hand-kept `expected_flows.json` and none of the safe ones in `parity.json`, the
+front end must find every one of them (as `request` or `unproven`), and the real
+scan and HTML report must show every rule, its OWASP tags and every hop.
 
 Go-dependent pytest tests carry the `needs_go` marker and skip when `go` is
 not on PATH.

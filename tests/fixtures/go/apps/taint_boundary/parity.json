@@ -1,0 +1,43 @@
+{
+  "safe": [
+    {
+      "class": "sql",
+      "file": "repo/repo.go",
+      "line": 15
+    },
+    {
+      "class": "sql",
+      "file": "repo/repo.go",
+      "line": 17
+    }
+  ],
+  "degraded_misses": [],
+  "at_call": [
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "repo/repo.go",
+        "line": 15
+      },
+      "reported_at": [
+        {
+          "file": "web/web.go",
+          "line": 21
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "repo/repo.go",
+        "line": 17
+      },
+      "reported_at": [
+        {
+          "file": "web/web.go",
+          "line": 27
+        }
+      ]
+    }
+  ]
+}
