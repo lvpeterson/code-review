@@ -38,6 +38,7 @@ def _hidden(tmp_path, field, extra="", dom=DOM):
     src = HEAD + extra + f'type Env struct {{\n\t{field}\n}}\n\nfunc H(c *gin.Context) {{\n\tc.JSON(200, Env{{}})\n}}\n'
     _write(tmp_path, "web/web.go", src)
     _write(tmp_path, "dom/dom.go", dom)
+    _write(tmp_path, "go.mod", "module example.test/app\n\ngo 1.24\n")
     _structs, responses = extract_objects(tmp_path)
     return any(r["type"] is None for r in responses if r["function"].endswith("H"))
 
@@ -350,6 +351,7 @@ def test_a_partly_resolved_value_keeps_its_struct_and_one_review(tmp_path):
 
 
 def test_a_struct_of_another_scanned_package_resolves(tmp_path):
+    _write(tmp_path, "go.mod", "module example.test/app\n\ngo 1.24\n")
     _write(tmp_path, "models/models.go", 'package models\n\ntype User struct {\n\tID uint\n\tPass string `gorm:"column:p"`\n}\n\n'
            'type Note struct {\n\tID uint\n\tTok string `gorm:"column:t"`\n}\n')
     _write(tmp_path, "web/web.go", 'package web\n\nimport (\n\t"encoding/json"\n\t"net/http"\n\n\t"example.test/app/models"\n)\n\n'

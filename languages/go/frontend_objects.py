@@ -17,7 +17,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from languages.go.frontend_common import _import_dirs_match, _is_std, _line, _str, _t, _walk
+from languages.go.frontend_common import _is_std, _line, _str, _t, _walk
 from languages.go.frontend_taint import (Decl, DeclAnalyzer, FileInfo, Index, PkgInfo, TRef, _Budget, _strip)
 
 _MAX_DEPTH = 3
@@ -118,30 +118,38 @@ class _Objects:
         return found, unres
 
     def _peel(self, da: DeclAnalyzer, tr: TRef | None) -> tuple[set, bool]:
-        depth = 0
-        while tr is not None and depth < 6:
+        hops = 0
+        while tr is not None and hops < 12:
+            hops += 1
             tr = da.underlying(tr)
             if tr.kind in ("slice", "map"):
                 tr = tr.elem
-                depth += 1
+                continue
+            if tr.kind == "local" and not self.struct_node(tr.a, tr.b):
+                # a local type that is not a struct: followed to what it names; an interface, a func, a channel or a
+                # name that cannot be read is an unknown value, never "nothing"
+                pkg = self.ix.pkgs.get(tr.a)
+                ent = pkg.types.get(tr.b) if pkg else None
+                ty = ent[0].child_by_field_name("type") if ent else None
+                if ty is None:
+                    return set(), True
+                tr = da.tref(ty, ent[1], pkg)
                 continue
             break
-        if tr is None:
+        if tr is None or hops >= 12:
             return set(), True
         if tr.kind == "local":
-            if self.struct_node(tr.a, tr.b):
-                return {(tr.a, tr.b)}, False
-            return set(), False
+            return {(tr.a, tr.b)}, False
         if tr.kind == "basic":
             return set(), False
         if tr.kind == "ext" and not _is_std(tr.a):
             # a type of another scanned package (``models.User``): named when exactly one scanned package that the
-            # import path can name declares a struct of that name; any other case stays unresolved
+            # import path names (through a scanned module path) declares a struct of that name; any other case stays
+            # unresolved
             declared = [p for p in self._import_pkgs(tr.a) if tr.b in p.types]
             if len(declared) == 1 and self.struct_node(declared[0].dir, tr.b):
                 return {(declared[0].dir, tr.b)}, False
         return set(), True
-
 
     # -- fields that hide a value
     def hidden(self, sid: tuple) -> bool:
@@ -192,8 +200,8 @@ class _Objects:
         return self._type_hidden(ty, ent[1], pkg, _type_params(ent[0]), depth, seen)
 
     def _import_pkgs(self, path: str) -> list:
-        """The scanned packages an import path can name: those whose directory is a trailing part of the path."""
-        return [pkg for d, pkg in self.ix.pkgs.items() if _import_dirs_match(d, path)]
+        """The scanned package an import path names (through the path of a scanned module only)."""
+        return self.ix.import_pkgs(path)
 
     def _qualified_hidden(self, tn: Node, fi: FileInfo, tparams: set, depth: int, seen: set,
                           args: Node | None = None) -> bool:

@@ -30,6 +30,7 @@ from languages.go.frontend_frameworks import (_GROUP_KINDS, _SUPPORTED, Framewor
 from languages.go.frontend_objects import extract_objects
 from languages.go.frontend_servers import ServerOps
 from languages.go.frontend_taint import Index as _TaintIndex
+from languages.go.frontend_taint import load_modules as _load_taint_modules
 from languages.go.frontend_taint import _DROPPED
 from languages.go.frontend_taint import _limit as _limit_decl
 from languages.go.frontend_taint import analyze as _analyze_taint
@@ -768,7 +769,9 @@ class _Scan(FrameworkOps, ServerOps):
                     for f in self.tbl.functions.values()]
 
         try:
-            index = _TaintIndex(files)
+            mods, mdiags = _load_taint_modules(self.root)
+            index = _TaintIndex(files, modules=mods)
+            self.diagnostics.extend(d for d in mdiags if d not in self.diagnostics)
             flows, limited, diags = _analyze_taint(index)
             self.diagnostics.extend(diags)
             limited = [{k: v for k, v in x.items() if k != _DROPPED} for x in limited]   # internal key

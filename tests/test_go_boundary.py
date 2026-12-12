@@ -189,7 +189,8 @@ P5_MODELS = 'package models\n\ntype User struct {\n\tID uint\n\tPasswordHash str
 def test_p5_response_of_a_struct_persisted_by_the_helper_side_is_not_lost(tmp_path, monkeypatch):
     st = dict(USER_STRUCT, fields=[{"name": "PasswordHash", "json": None, "json_hidden": False,
                                     "binding_hidden": False, "type_ref": None, "embedded": False}])
-    m = _scan(tmp_path, monkeypatch, {"web/web.go": P5_WEB, "models/models.go": P5_MODELS},
+    m = _scan(tmp_path, monkeypatch, {"web/web.go": P5_WEB, "models/models.go": P5_MODELS,
+                                              "go.mod": "module example.test/app\n\ngo 1.24\n"},
               limited=[_lim("example.test/app/web.Get", "web/web.go", 9, 13)], structs=[st])
     assert [(r.line, r.type) for r in m.facts.responses] == [(12, st["id"])]
     assert m.facts.structs[st["id"]].persisted is True

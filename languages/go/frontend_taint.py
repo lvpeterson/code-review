@@ -29,8 +29,8 @@ from pathlib import Path
 import tree_sitter_go as tsgo
 from tree_sitter import Language, Node, Parser
 
-from languages.go.files import is_skipped, iter_go_files
-from languages.go.frontend_common import (_default_name, _import_dirs_match, _imports, _is_generated, _is_std, _line,
+from languages.go.files import is_skipped, iter_go_files, iter_go_mods
+from languages.go.frontend_common import (_default_name, _imports, _is_generated, _is_std, _line, _parse_gomod,
                                          _str, _t, _walk)
 from languages.go.tables import Tables, load_tables, pkg_candidates
 
@@ -279,12 +279,33 @@ def _dot_imports(root: Node) -> tuple:
     return tuple(out)
 
 
+def load_modules(root: Path) -> tuple[list[dict], list[str]]:
+    """``(modules, diagnostics)``: path and directory of every readable go.mod under ``root`` (vendored and
+    skipped directories excepted). An unreadable go.mod is a diagnostic, never a module."""
+    mods: list[dict] = []
+    diags: list[str] = []
+    for p in iter_go_mods(root):
+        rel = p.relative_to(root)
+        if is_skipped(rel):
+            continue
+        try:
+            mod = _parse_gomod(p.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            diags.append(f"{rel.as_posix()}: unreadable")
+            continue
+        mods.append({"path": mod["path"], "dir": rel.parent.as_posix() or "."})
+    return mods, diags
+
+
 class Index:
     """Packages (one per directory), declarations and the catalog name indexes of one scan."""
 
-    def __init__(self, files: list, tables: Tables | None = None):
+    def __init__(self, files: list, tables: Tables | None = None, modules: list | None = None):
         self.tables = tables or load_tables()
         self.files = list(files)
+        # (module path, directory relative to the root) of every readable go.mod; an import path names a scanned
+        # package only through one of them. Without any, no import names a scanned package (the answer is unknown).
+        self.modules: list[dict] = list(modules or [])
         self.pkgs: dict[str, PkgInfo] = {}
         self.decls: list[Decl] = []
         self.diagnostics: list[str] = []
@@ -323,9 +344,26 @@ class Index:
                 diags.append(f"{rel.as_posix()}: syntax error")
             files.append(FileInfo(rel.as_posix(), rel.parent.as_posix() or ".", src, tree,
                                   _imports(tree.root_node)))
-        idx = cls(files)
-        idx.diagnostics.extend(diags)
+        mods, mdiags = load_modules(root)
+        idx = cls(files, modules=mods)
+        idx.diagnostics.extend(diags + mdiags)
         return idx
+
+    def import_pkgs(self, path: str) -> list:
+        """The scanned package an import path names: the path must lie under the path of a scanned module (the
+        longest such module path wins) and its directory in that module must be a scanned package. Never by a
+        directory suffix: a third-party path that ends in the same directory names nothing here."""
+        best = None
+        for m in self.modules:
+            mp = m.get("path") or ""
+            if mp and (path == mp or path.startswith(mp + "/")) and (best is None or len(mp) > len(best["path"])):
+                best = m
+        if best is None:
+            return []
+        rest = path[len(best["path"]):].strip("/")
+        d = "/".join(x for x in (best["dir"], rest) if x and x != ".") or "."
+        pkg = self.pkgs.get(d)
+        return [pkg] if pkg is not None else []
 
     # -- catalog name index
     def _build_name_index(self) -> None:
@@ -1160,7 +1198,7 @@ class DeclAnalyzer:
             for r in rows:
                 _tadd(out, (self._origin(r["kind"], f"{_default_name(path)}.{fname}", n, None,
                                          bool(r.get("object_id"))), frozenset()), (), False)
-            if rows or (_is_std(path) and not any(_import_dirs_match(d, path) for d in self.ix.pkgs)):
+            if rows or (_is_std(path) and not self.ix.import_pkgs(path)):
                 return out
             self._m(out, self._unproven(f"package variable {_t(x)}.{fname}", n))
             return out

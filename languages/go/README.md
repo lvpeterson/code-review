@@ -130,8 +130,9 @@ functions are named in the notes too, with those that gave no flows marked "not 
 - A Go module with no web framework gets no Go rules at all.
 - An array element changed after its container was stored (`a[0] = in; a[0]["u"] = load(); Encode(in)`) is not
   followed.
-- In the degraded front end, an import whose path ends like a scanned package (`github.com/acme/shared/models`
-  against a local `models`) is judged by the local one.
+- In the degraded front end, an import names a scanned package only through the path of a scanned module (go.mod);
+  a path that merely ends like a scanned directory, or any import when no go.mod is readable, is an unknown type
+  (`REVIEW`).
 - A sink the helper proved safe through all its callers can still be `REVIEW`: the front end runs over every
   function and keeps its unproven flows where the helper has none at that sink. In the synthetic taint apps no
   safe sink gets such a REVIEW (a test pins the count at 0 per app).

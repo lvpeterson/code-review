@@ -163,6 +163,3 @@ def _is_std(path: str) -> bool:
     return path.split("/")[0] in _STD_ROOTS
 
 
-def _import_dirs_match(d: str, path: str) -> bool:
-    """A scanned package directory ``d`` that an import path can name (``d`` is a trailing part of the path)."""
-    return d != "." and (path == d or path.endswith("/" + d))

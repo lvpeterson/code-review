@@ -240,6 +240,8 @@ def test_sanitizer_set_is_exactly_the_named_one():
     want[("net/url", None, "QueryEscape")] = {"ssrf", "redirect"}
     want[("net/url", None, "PathEscape")] = {"ssrf", "redirect"}
     want[("path/filepath", None, "Base")] = {"path"}
+    want[("path", None, "Ext")] = {"path"}
+    want[("path/filepath", None, "Ext")] = {"path"}
     for p in ("github.com/go-ldap/ldap", "gopkg.in/ldap.v3", "gopkg.in/ldap.v2"):
         want[(p, None, "EscapeFilter")] = {"ldap"}
     assert got == want
@@ -363,7 +365,7 @@ def test_a_wildcard_package_with_a_sink_or_sanitizer_is_resolved_by_order():
     wild = {r["pkg"] for r in rows("propagators") if r["name"] == "*"}
     both = {r["pkg"] for sec in ("sources", "sinks", "sanitizers") for r in rows(sec)} & wild
     assert both == {"fmt", "io", "io/ioutil", "path/filepath", "net/url", "strconv", "html", "html/template",
-                    "text/template", "encoding/gob", "archive/zip", "archive/tar", "mime/multipart",
+                    "text/template", "path", "encoding/gob", "archive/zip", "archive/tar", "mime/multipart",
                     "gopkg.in/yaml.v2", "go.yaml.in/yaml/v2"}, both
 
 
