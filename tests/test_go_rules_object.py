@@ -703,3 +703,14 @@ def test_b5_json_dash_does_not_hide_a_field_from_an_xml_response(tmp_path):
     install(tmp_path, responses=[r], structs=structs, routes=[id_route(path="/x")])
     [x] = obj(run(tmp_path), "GO-AUTHZ-006")
     assert "Password" in x.description
+
+
+def test_003_unnamed_unmarked_source_is_review_and_a_named_one_stays_firm(tmp_path):
+    body = flow(identity="none")
+    body.source.name = None
+    body.source.api = "(*http.Request).Body"
+    firm = flow(identity="none", sink_line=21)
+    install(tmp_path, [body, firm])
+    got = {f.line: f for f in obj(run(tmp_path), "GO-AUTHZ-003")}
+    assert got[20].confidence == "REVIEW" and "may not be an object id" in got[20].description
+    assert got[21].confidence is None

@@ -208,8 +208,6 @@ def test_unproven_flow_for_a_parameter_in_each_class(tmp_path, cls):
 NO_UNPROVEN = {
     "log": ('lg "log"', "func f(p string) {\n\tlg.Print(p)\n}"),
     "xss_write": ('f "fmt"\n"net/http"', "func g(w http.ResponseWriter, p string) {\n\tf.Fprint(w, p)\n}"),
-    "xss_html": ('tpl "html/template"', "func f(p string) {\n\t_ = tpl.HTML(p)\n}"),
-    "xss_context": ('tpl "html/template"', "func f(p string) {\n\t_ = tpl.JS(p)\n}"),
     "xss_text_template": ('tt "text/template"\n"net/http"',
                           "var t *tt.Template\nfunc f(w http.ResponseWriter, p string) {\n\tt.Execute(w, p)\n}"),
     "deser": ('yml "gopkg.in/yaml.v2"', "func f(p string) {\n\tvar m map[string]interface{}\n"
@@ -221,6 +219,38 @@ NO_UNPROVEN = {
 def test_classes_that_need_a_request_source_have_no_unproven_flow(tmp_path, cls):
     imports, body = NO_UNPROVEN[cls]
     assert _flows(tmp_path, {"main.go": _go(imports, body)}) == []
+
+
+HTML_CONVERSIONS = """package main
+
+import "html/template"
+
+type V struct{}
+
+func Named(s string) template.HTML { return template.HTML(s) }
+
+func (v *V) Meth(s string) template.JS { return template.JS(s) }
+
+var fm = template.FuncMap{
+	"raw": func(s string) template.HTML { return template.HTML(s) },
+}
+
+const k = "<i>"
+
+func Lit() template.HTML { return template.HTML("<b>x</b>") }
+
+func Const() template.HTML { return template.HTML(k) }
+
+func Esc(s string) template.HTML { return template.HTML(template.HTMLEscapeString(s)) }
+"""
+
+
+def test_html_conversions_of_a_parameter_are_unproven_flows(tmp_path):
+    flows = _flows(tmp_path, {"main.go": HTML_CONVERSIONS})
+    assert _sig(flows, with_unk=True) == [
+        ("xss_context", "unproven", _line_of(HTML_CONVERSIONS, "Meth"), True),
+        ("xss_html", "unproven", _line_of(HTML_CONVERSIONS, "Named"), True),
+        ("xss_html", "unproven", _line_of(HTML_CONVERSIONS, '"raw"'), True)]
 
 
 UNPROVEN_ORIGINS = """package main
@@ -1276,7 +1306,7 @@ def test_structs_and_responses(tmp_path):
     assert all(r["resolution"] == "name" and r["closure_line"] is None for r in responses)
 
 
-def test_a_response_of_unknown_type_is_reported_for_every_persisted_struct(tmp_path):
+def test_a_response_of_unknown_type_is_one_typeless_response_for_the_call(tmp_path):
     src = OBJECTS + """
 func Mystery(c *gin.Context) {
 	c.JSON(200, loadAnything())
@@ -1291,8 +1321,8 @@ func Msg(c *gin.Context) {
 """
     _write(tmp_path, {"main.go": src})
     _, responses = extract_objects(tmp_path)
-    mystery = sorted(r["type"] for r in responses if r["function"] == "..Mystery")
-    assert mystery == ["..Tagged", "..User"]
+    mystery = sorted(str(r["type"]) for r in responses if r["function"] == "..Mystery")
+    assert mystery == ["None"]                 # one REVIEW for the call, not one per persisted struct
     assert not [r for r in responses if r["function"] == "..Msg"]
 
 

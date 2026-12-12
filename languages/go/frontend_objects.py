@@ -134,6 +134,12 @@ class _Objects:
             return set(), False
         if tr.kind == "basic":
             return set(), False
+        if tr.kind == "ext" and not _is_std(tr.a):
+            # a type of another scanned package (``models.User``): named when exactly one scanned package that the
+            # import path can name declares a struct of that name; any other case stays unresolved
+            declared = [p for p in self._import_pkgs(tr.a) if tr.b in p.types]
+            if len(declared) == 1 and self.struct_node(declared[0].dir, tr.b):
+                return {(declared[0].dir, tr.b)}, False
         return set(), True
 
 
@@ -312,8 +318,9 @@ def extract_objects(root: Path, dirs: list[str] | None = None, index: Index | No
 
     ``persist_all`` makes the persisted set cover every declaration of the index, not only those in ``only``
     (a struct is persisted when any code persists it); ``persisted_extra`` adds ``(dir, name)`` pairs known
-    to be persisted elsewhere (the helper's facts). A value whose struct cannot be named, with no persisted
-    struct to name instead, gives a response with ``type: None``."""
+    to be persisted elsewhere (the helper's facts). A value whose struct cannot be named (or that may hold one
+    inside a field of interface type) gives ONE response with ``type: None`` per call, next to the structs that
+    were resolved; it is never expanded into every persisted struct of the scan."""
     ix = index or Index.load(Path(root), dirs)
     ob = _Objects(ix)
     ob.persisted_targets |= set(persisted_extra)
@@ -339,15 +346,12 @@ def extract_objects(root: Path, dirs: list[str] | None = None, index: Index | No
                 if failed is not None and not outside and key not in failed:
                     failed.append(key)
                 continue
-    persisted_ids = _persisted(ob)
     responses: list = []
     seen = set()
     for da, n, row, c, found, unres in sites:
-        structs: list = sorted(set(found) | (persisted_ids if unres else set()))
-        if unres and not structs:
-            structs = [None]                       # nothing to name: the rule reports the call as REVIEW
-        elif any(ob.hidden(sid) for sid in found):
-            structs.append(None)                   # a field that may hold a stored struct: REVIEW as well
+        structs: list = sorted(set(found))
+        if unres or any(ob.hidden(sid) for sid in found):
+            structs.append(None)                   # one type-less response: the rule reports the call as REVIEW
         for sid in structs:
             if sid is not None:
                 ob.used.add(sid)

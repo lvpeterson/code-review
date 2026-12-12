@@ -63,7 +63,7 @@ def _flow(cls="sql", kind="request", sink=(("a.go", 5, "(*sql.DB).Query")), hops
     from languages.go.facts import Hop
     return Flow(
         cls=cls,
-        source=FlowSource(kind=kind, name=None, api="s", file=src_file, line=src_line, function=None,
+        source=FlowSource(kind=kind, name="id" if cls == "object_id" else None, api="s", file=src_file, line=src_line, function=None,
                           closure_line=None),
         sink=FlowSink(arg=0, api=sink[2], file=sink[0], line=sink[1], function=None, closure_line=None),
         hops=[Hop("a.go", 2, "h")] * hops, resolution=resolution, via_unknown=via_unknown, detail=detail,
@@ -212,3 +212,34 @@ def test_select_object_id_clean_compare_does_not_hide_a_review_query_flow():
     review = _flow(cls="object_id", identity="query", via_unknown=True)
     assert _sel([clean, review])[0][0] is review
     assert _sel([review, clean])[0][0] is review
+
+
+# -- Fix 1, B4: an object id whose source is neither named like an id nor marked as one is REVIEW
+
+def _oid(name=None, api="(*http.Request).Body", kind="request"):
+    f = _flow(cls="object_id", kind=kind, identity="none")
+    f.source.name = name
+    f.source.api = api
+    return f
+
+
+def test_unnamed_unmarked_object_id_source_is_review():
+    for api in ("(*http.Request).Body", "(*http.Request).URL", "(*http.Request).BasicAuth",
+                "(*gin.Context).MustBindWith", "(*gin.Context).Bind"):
+        assert flows.review_causes(_oid(api=api)) == ["object_source"], api
+    assert flows.review_causes(_oid(name="page", api="(*http.Request).FormValue")) == ["object_source"]
+
+
+def test_named_id_like_or_marked_object_id_source_stays_firm():
+    assert flows.review_causes(_oid(name="id", api="(*http.Request).FormValue")) == []
+    assert flows.review_causes(_oid(name="req.OrgID", api="(*gin.Context).Bind")) == []
+    assert flows.review_causes(_oid(api="(*http.Request).PathValue")) == []          # the catalog marks it
+    assert flows.review_causes(_oid(api="(gin.Context).Param")) == []
+    assert flows.review_causes(_oid(api="mux.Vars")) == []
+
+
+def test_the_source_rule_applies_only_to_request_object_ids():
+    assert flows.review_causes(_oid(kind="outbound")) == []
+    f = _flow(cls="sql")
+    f.source.api = "(*http.Request).Body"
+    assert flows.review_causes(f) == []

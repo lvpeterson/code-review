@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from languages.go import detector, frontend_objects, frontend_taint, frontend_ts
-from languages.go.frontend_common import _line
+from languages.go.frontend_common import _is_generated, _line
 from languages.go.facts import SCHEMA_VERSION, Facts, FactsError, LimitedFunction, load_facts, merge_facts
 from languages.go.helper import preflight, run_facts
 
@@ -130,6 +130,16 @@ def _skipped(file: str, skip: list[str]) -> bool:
     return any(_under(file, d) for d in skip)
 
 
+def _generated_file(root: Path, rel: str, cache: dict) -> bool:
+    """True when the file starts with the standard "Code generated ... DO NOT EDIT" marker."""
+    if rel not in cache:
+        try:
+            cache[rel] = _is_generated((root / rel).read_bytes())
+        except OSError:
+            cache[rel] = False
+    return cache[rel]
+
+
 def _name(fn: str | None, file: str, line: int) -> str:
     return f"{fn or 'package var'} ({file}:{line})"
 
@@ -151,6 +161,12 @@ def _rerun(root: Path, facts: Facts, skip: list[str]) -> Rerun:
     if "." in skip:
         return Rerun([], [], False, [], [])
     lims = [x for x in facts.limited_functions if not x.file.endswith("_test.go")]   # the front end never reads tests
+    # A function of a generated file ("Code generated ... DO NOT EDIT") is never read by the front end: it is
+    # named in a note of its own and does not make the scan incomplete. Another reason still does.
+    gen_cache: dict[str, bool] = {}
+    is_gen = [_generated_file(root, x.file, gen_cache) for x in lims]
+    gen_lims = [x for x, g in zip(lims, is_gen) if g]
+    lims = [x for x, g in zip(lims, is_gen) if not g]
     ix = frontend_taint.Index.load(root, None)
     bad_files = {d.rpartition(": ")[0] for d in ix.diagnostics
                  if d.endswith(": unreadable") or d.endswith(": syntax error")}
@@ -316,6 +332,9 @@ def _rerun(root: Path, facts: Facts, skip: list[str]) -> Rerun:
         notes.append(f"Go files excluded from the build or not loaded by the helper ({len(named)}): "
                      f"{_listed(named)}; they were analysed by the front end only and their routes are "
                      "not listed. " + _NOT_FOLLOWED)
+    if gen_lims:
+        gen_files = sorted({x.file for x in gen_lims})
+        notes.append(f"generated, not analysed: {len(gen_lims)} function(s) in {_listed(gen_files)}")
     if missed:
         notes.append(f"single-function checks could not analyse {len(missed)} function(s) "
                      f"(not analysed): {_listed(missed)}")

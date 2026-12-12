@@ -15,7 +15,7 @@ What it never does is call something safe that it cannot prove safe:
   constant placeholder count for ``select_columns``. Everything else keeps the flow (``html_response`` keeps it with
   ``detail: content_type_unknown``; ``nosql_filter`` and ``interface_target`` always keep it with ``via_unknown``).
 * ``unproven`` flows report a sink argument that depends on a parameter, receiver or struct field, package variable
-  or the result of a call outside the catalog, for the eight classes that do not need a request source.
+  or the result of a call outside the catalog, for the classes that do not need a request source (the html/template conversions included).
 
 Cross-function flow is not tracked. An analysis failure in a declaration is reported in ``limited_functions``
 (reason ``analysis failed``), never silently skipped.
@@ -38,7 +38,8 @@ _GO = Language(tsgo.language())
 
 # origins of a persisted value that whoever calls the function (or sets the variable) may fill from a request
 _WRITE_ORIGINS = ("parameter ", "receiver ", "result of ", "package variable ")
-UNPROVEN_CLASSES = frozenset({"sql", "command", "nosql", "ldap", "template", "path", "redirect", "ssrf"})
+UNPROVEN_CLASSES = frozenset({"sql", "command", "nosql", "ldap", "template", "path", "redirect", "ssrf", "xss_html",
+                              "xss_context"})
 _SECTIONS = ("sources", "sinks", "conversions", "sanitizers", "propagators", "identity", "data_access",
              "persist", "serializers")
 _MAX_PASSES = 40
@@ -634,6 +635,10 @@ class DeclAnalyzer:
         if c.kind == "pkgfunc" and c.pkg == "context" and c.name.startswith("With"):
             ctx = TRef("ext", "context", "Context")             # a context derived from another one
             return [ctx] if c.name in ("WithValue", "WithoutCancel") else [ctx, TRef("other")]
+        if c.kind == "builtin" and c.name == "append":
+            args = self._arg_nodes(call)                       # append has the type of its first argument
+            tr = self.type_of(args[0]) if args else None
+            return [tr] if tr is not None else []
         if c.kind == "clean" and c.name in ("new", "make"):
             args = self._arg_nodes(call)
             if args and args[0].type in _TYPE_NODES:
@@ -676,6 +681,9 @@ class DeclAnalyzer:
             if base is not None and base.kind in ("slice", "map"):
                 return base.elem
             return None
+        if t == "slice_expression":
+            base = self.underlying(self.type_of(n.child_by_field_name("operand")))
+            return base if base is not None and base.kind == "slice" else None
         if t == "call_expression":
             res = self.result_trefs(n)
             return res[0] if res else None

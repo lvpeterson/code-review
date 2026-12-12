@@ -261,3 +261,98 @@ def test_fix4_is_std_and_an_import_that_resolves_to_a_scanned_package(tmp_path):
     from languages.go import frontend_common
     assert frontend_common._is_std("net/http") and frontend_common._is_std("os")
     assert not frontend_common._is_std("myapp/resp") and not frontend_common._is_std("corp/kit")
+
+
+# -- Fix 1, B2: an unresolved response value is ONE type-less response per call, not one per stored struct
+
+B2_SRC = '''package web
+
+import (
+	"encoding/json"
+	"net/http"
+
+	"gorm.io/gorm"
+)
+
+type User struct {
+	ID       uint
+	Password string `gorm:"column:password"`
+}
+
+type Note struct {
+	ID    uint
+	Token string `gorm:"column:token"`
+}
+
+var db *gorm.DB
+
+func get() []User { return nil }
+
+func Param(w http.ResponseWriter, r *http.Request, v interface{}) {
+	json.NewEncoder(w).Encode(v)
+}
+
+func Appended(w http.ResponseWriter, r *http.Request) {
+	us := append([]User{}, User{})
+	json.NewEncoder(w).Encode(us)
+}
+
+func Sliced(w http.ResponseWriter, r *http.Request) {
+	us := get()
+	json.NewEncoder(w).Encode(us[1:])
+}
+
+func Made(w http.ResponseWriter, r *http.Request) {
+	us := make([]Note, 0)
+	db.Find(&us)
+	json.NewEncoder(w).Encode(us)
+}
+
+func News(w http.ResponseWriter, r *http.Request) {
+	n := new(Note)
+	json.NewEncoder(w).Encode(n)
+}
+
+func Ranged(w http.ResponseWriter, r *http.Request) {
+	for _, u := range get() {
+		json.NewEncoder(w).Encode(u)
+	}
+}
+
+func Mixed(w http.ResponseWriter, r *http.Request, v interface{}) {
+	json.NewEncoder(w).Encode([]interface{}{v, User{}})
+}
+'''
+
+
+def _b2(tmp_path):
+    _write(tmp_path, "web/web.go", B2_SRC)
+    _structs, responses = extract_objects(tmp_path)
+    out: dict = {}
+    for r in responses:
+        out.setdefault(r["function"].rsplit(".", 1)[-1], []).append(r["type"])
+    return out
+
+
+def test_unresolved_response_value_is_one_typeless_response(tmp_path):
+    got = _b2(tmp_path)
+    assert got["Param"] == [None]
+
+
+def test_easy_shapes_resolve_to_their_struct(tmp_path):
+    got = _b2(tmp_path)
+    assert got["Appended"] == ["web.User"] and got["Sliced"] == ["web.User"]
+    assert got["Made"] == ["web.Note"] and got["News"] == ["web.Note"] and got["Ranged"] == ["web.User"]
+
+
+def test_a_partly_resolved_value_keeps_its_struct_and_one_review(tmp_path):
+    assert sorted(_b2(tmp_path)["Mixed"], key=str) == [None, "web.User"]
+
+
+def test_a_struct_of_another_scanned_package_resolves(tmp_path):
+    _write(tmp_path, "models/models.go", 'package models\n\ntype User struct {\n\tID uint\n\tPass string `gorm:"column:p"`\n}\n\n'
+           'type Note struct {\n\tID uint\n\tTok string `gorm:"column:t"`\n}\n')
+    _write(tmp_path, "web/web.go", 'package web\n\nimport (\n\t"encoding/json"\n\t"net/http"\n\n\t"example.test/app/models"\n)\n\n'
+           'func Get(w http.ResponseWriter, r *http.Request) {\n\tvar u []*models.User\n\tjson.NewEncoder(w).Encode(u)\n}\n')
+    _structs, responses = extract_objects(tmp_path)
+    assert [r["type"] for r in responses] == ["models.User"]

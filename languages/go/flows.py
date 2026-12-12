@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import re
+from functools import lru_cache
 from typing import NamedTuple
 
+from checks.idor import _is_id_like
 from languages.go.facts import Facts, Flow, RouteFact
+from languages.go.frontend_common import _default_name
+from languages.go.tables import load_tables
 
 # A flow of one of these classes is judged by the same rule as the first one (see the plan's rule tables).
 _RULE_GROUP = {"xss_html": "xss_html", "xss_context": "xss_html"}
@@ -41,6 +46,31 @@ def _rule_key(f: Flow) -> tuple:
     return key
 
 
+_API = re.compile(r"^(?:\(\*?([\w.]+)\.(\w+)\)|([\w.]+))\.(\w+)$")
+
+
+@lru_cache(maxsize=1)
+def _marked_object_sources() -> frozenset:
+    """(package default name, receiver type or None, name) of every catalog source that is marked object_id."""
+    rows = load_tables().taint["sources"]
+    return frozenset((_default_name(r["pkg"]), r["recv"], r["name"]) for r in rows if r.get("object_id"))
+
+
+def _object_source_known(f: Flow) -> bool:
+    """True when an object-id flow's source says why it is an object id: a name that is id-like (the last part
+    of a dotted bound-field name counts), or a catalog source marked ``object_id`` (a path parameter). A whole
+    body, URL, BasicAuth or bound struct is neither: whether it holds an id is a guess."""
+    name = f.source.name
+    if name and _is_id_like(name.rsplit(".", 1)[-1]):
+        return True
+    m = _API.match(f.source.api or "")
+    if m is None:
+        return False
+    if m.group(1) is not None:
+        return (m.group(1).rsplit(".", 1)[-1], m.group(2), m.group(4)) in _marked_object_sources()
+    return (m.group(3).rsplit(".", 1)[-1], None, m.group(4)) in _marked_object_sources()
+
+
 def review_causes(f: Flow) -> list[str]:
     """Why a flow is REVIEW rather than proven, as stable short keys (empty: proven). Flow selection and
     the checks that report flows share this one definition."""
@@ -53,6 +83,8 @@ def review_causes(f: Flow) -> list[str]:
         causes.append("unproven")
     if f.detail == "content_type_unknown":
         causes.append("content_type_unknown")
+    if f.cls == "object_id" and f.source.kind == "request" and not _object_source_known(f):
+        causes.append("object_source")
     return causes
 
 
@@ -158,6 +190,8 @@ _CAUSE_TEXT = {
     "via_unknown": "the value passes through a call that could not be analysed",
     "unproven": "untrusted input was not proven to reach the sink",
     "content_type_unknown": "the response content type could not be determined",
+    "object_source": "the value read from the request has no id-like name and is not a path parameter, so it "
+                     "may not be an object id",
 }
 
 

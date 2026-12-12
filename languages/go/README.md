@@ -70,7 +70,8 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
 - **GO-AUTHZ-003** (medium) -- an id from the request reaches a data access. `identity: none` is reported,
   `unknown` is `REVIEW` (an ownership check may exist but could not be proven; a gorm filter is never taken
   as proof), `compare` and `query` are let through unless the flow has a REVIEW cause (matched by name, through
-  an unanalysed call, unproven source). Several routes often share one repository call: the finding names the
+  an unanalysed call, unproven source, or a source that is neither named like an id nor a catalog path
+  parameter: a whole `Body`, `URL`, `BasicAuth` or bound struct is `REVIEW` even with `identity: none`). Several routes often share one repository call: the finding names the
   other routes (at most 10) whose own flow is reportable or REVIEW. Every route with an id-like path, query or
   body parameter is accounted for parameter by parameter: a parameter is covered when a flow of the route has a
   source name equal to it (case, `_` and `-` ignored; a flow with an unknown name covers a parameter only when
@@ -88,7 +89,9 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
   `*Secret` or `APIKey`. One finding per (response, struct), naming the fields. A struct missing from the
   facts is `REVIEW`. A DTO that is not stored is not reported. A response whose type the helper cannot name
   (an interface parameter such as `writeJSON(w, v any)`, an `any` field or a type parameter inside a known
-  response struct, down to 3 levels) has a null type and gives one `REVIEW` finding per call site; generic
+  response struct, down to 3 levels) has a null type and gives one `REVIEW` finding per call site (the degraded
+  front end does the same: it never lists every stored struct for one unresolved value, and resolves
+  `make`, `new`, `append`, slice expressions, range variables and structs of another scanned package); generic
   envelopes are resolved through their type arguments, anonymous structs are followed, and values that
   cannot hold a stored struct (constants, strings, numbers, maps of those, errors) give nothing. In an XML
   response `json:"-"` hides nothing.
@@ -108,6 +111,14 @@ either is named in a note and makes the scan degraded. In a degraded scan, the f
 functions are named in the notes too, with those that gave no flows marked "not analysed".
 
 ## Known gaps (taint and object rules)
+
+- `template.HTML(x)` and the other `html/template` conversions (`JS`, `CSS`, `URL` ...) of a function's own
+  parameter, receiver, package variable or foreign call result give an `unproven` flow (`REVIEW`) in both
+  modes, as do the other classes that need no request source; literals, constants and values already escaped
+  stay silent. `GO-XSS-001` can therefore be `REVIEW` for a helper that is only ever called with safe values.
+- Functions of generated files (`Code generated ... DO NOT EDIT`) are never read by the front end. The helper's
+  limited functions in them are named in a note of their own ("generated, not analysed") and do not make the
+  scan degraded; a function in any other file that fails still does.
 
 - gRPC messages are not sources; values stored in an object by one request and read in another are not
   traced.
