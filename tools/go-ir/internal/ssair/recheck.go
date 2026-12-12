@@ -585,6 +585,11 @@ func (r *rechecker) makePlan(u *unit, files []*ast.File, info *types.Info, tpkg 
 				if _, isPkg := info.Uses[x].(*types.PkgName); isPkg {
 					return true
 				}
+				// a builtin (make, append, len ...) has an invalid type of its own as well; what it is
+				// applied to is judged by the types of the arguments and of the call
+				if _, isBuiltin := info.Uses[x].(*types.Builtin); isBuiltin {
+					return true
+				}
 				if o := info.Uses[x]; o != nil && sc.mentions(o.Type()) {
 					found = true
 				} else if o := info.Defs[x]; o != nil && sc.mentions(o.Type()) {

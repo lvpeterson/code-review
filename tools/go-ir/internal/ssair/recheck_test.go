@@ -624,3 +624,22 @@ func TestPanicOutsideAnyPackageInRecheckLimitsTheCheckedSet(t *testing.T) {
 		t.Error("g.Good (never re-checked) lost its body")
 	}
 }
+
+func TestBuiltinsDoNotLimitAFunction(t *testing.T) {
+	_, r := buildApp(t, dir(t, "testdata", "builtins"))
+	lim := limitedByID(r)
+	for _, n := range []string{"MakeAppend", "LenCap", "NewMin", "Panicky"} {
+		id := "example.test/builtins." + n
+		if l, ok := lim[id]; ok {
+			t.Errorf("%s is limited: %+v", n, l)
+		}
+		if len(funcByID(t, r, id).Blocks) == 0 {
+			t.Errorf("%s lost its body", n)
+		}
+	}
+	for _, n := range []string{"CallsLib", "LenOfVar", "AppendLib", "ParamType", "MakeOfLib"} {
+		if l, ok := lim["example.test/builtins."+n]; !ok || l.Reason != "types unresolved" {
+			t.Errorf("%s must be limited: %+v (%v)", n, l, ok)
+		}
+	}
+}
