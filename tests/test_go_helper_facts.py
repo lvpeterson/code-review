@@ -268,3 +268,38 @@ def test_taint_nodeps_flows_are_all_by_name(go_helper, apps):
     jsonschema.validate(doc, SCHEMA)
     assert doc["flows"]
     assert {f["resolution"] for f in doc["flows"]} == {"name"}
+
+
+_GENERICS_SRC = (
+    'package main\n\nimport (\n\t"database/sql"\n\t"net/http"\n)\n\nvar db *sql.DB\n\ntype S struct{}\n\n'
+    'func (s *S) m(r *http.Request) { db.Query("S" + r.FormValue("a")) }\n\n'
+    'func g[T any](r *http.Request, v T) { db.Query("S" + r.FormValue("a")) }\n\n'
+    'func init() { db.Query("S") }\n\n'
+    'var (\n\tx = 1\n\th = func(r *http.Request) { db.Query("S" + r.FormValue("a")) }\n)\n\n'
+    'func main() {}\n')
+
+
+def test_function_start_lines_agree_with_the_front_end(go_helper, tmp_path):
+    (tmp_path / "go.mod").write_text("module example.test/app\n\ngo 1.26\n", encoding="utf-8")
+    (tmp_path / "main.go").write_text(_GENERICS_SRC, encoding="utf-8")
+    real = {(f["file"], f["start_line"]) for f in _facts(go_helper, tmp_path)["functions"]}
+    fe = {(f["file"], f["start_line"]) for f in extract_facts(tmp_path)["functions"]}
+    assert real and real == fe
+
+
+def test_limited_function_found_by_the_real_helper_is_rerun(go_helper, tmp_path, monkeypatch):
+    from languages.go import model
+    (tmp_path / "go.mod").write_text("module example.test/app\n\ngo 1.26\n", encoding="utf-8")
+    (tmp_path / "main.go").write_text(
+        'package main\n\nimport (\n\t"database/sql"\n\t"net/http"\n\t"example.test/missing"\n)\n\n'
+        'var db *sql.DB\n\nfunc h(r *http.Request) {\n\tmissing.F()\n'
+        '\tdb.Query("S" + r.FormValue("a"))\n}\n\nfunc main() {}\n', encoding="utf-8")
+    monkeypatch.setattr(model, "preflight", lambda t, a: _outcome(go_helper))
+    model.clear_cache()
+    m = model.prepare(tmp_path, allow_degraded=False)
+    limited = {(x.function, x.start_line) for x in m.facts.limited_functions}
+    assert limited, m.notes
+    assert [(f.sink.line, f.resolution) for f in m.facts.flows if f.cls == "sql" and f.resolution == "name"] \
+        == [(13, "name")], (m.notes, m.facts.flows)
+    assert m.degraded is None, m.notes
+    model.clear_cache()

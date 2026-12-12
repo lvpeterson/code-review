@@ -226,3 +226,235 @@ def test_drop_dirs_removes_flows_touching_a_failed_module():
     assert set(out.structs) == {"ok.T", "n.T"}
     assert [r.file for r in out.responses] == ["ok/r.go"]
     assert [x.file for x in out.limited_functions] == ["ok/l.go"]
+
+
+# --------------------------------------------------------------------------
+# single-function checks for the helper's limited functions
+
+_INCOMPLETE = "Go taint analysis is incomplete: single-function checks failed."
+_VULN = ('package main\n\nimport (\n\t"database/sql"\n\t"net/http"\n)\n\nvar db *sql.DB\n\n'
+         'func limited(w http.ResponseWriter, r *http.Request) {\n'          # line 10
+         '\tdb.Query("SELECT " + r.FormValue("a"))\n}\n\n'                   # sink line 11
+         'func fine(w http.ResponseWriter, r *http.Request) {\n'             # line 14
+         '\tdb.Query("SELECT " + r.FormValue("b"))\n}\n')                    # sink line 15
+
+
+def _lim(function, file, start, end, reason="types unresolved"):
+    return {"function": function, "file": file, "start_line": start, "end_line": end,
+            "reason": reason}
+
+
+def _helper_with(monkeypatch, limited, flows=(), notes=(), degraded_dirs=(), reason=None):
+    doc = _helper_doc(notes=list(notes))
+    doc["limited_functions"] = list(limited)
+    doc["flows"] = list(flows)
+    _fake_helper(monkeypatch, doc, degraded_dirs=degraded_dirs, reason=reason)
+
+
+def test_limited_function_gets_front_end_flow_with_helper_id(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    _helper_with(monkeypatch, [_lim("example.test/app.limited", "main.go", 10, 12)])
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert [(f.cls, f.source.kind, f.sink.line, f.resolution) for f in m.facts.flows] == \
+        [("sql", "request", 11, "name")]
+    f = m.facts.flows[0]
+    assert f.sink.function == "example.test/app.limited"
+    assert f.source.function == "example.test/app.limited"
+    assert m.degraded is None
+    assert "taint limited to single functions for 1 function(s) in: ." in m.notes
+
+
+def test_function_that_is_not_limited_gets_no_front_end_flow(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    _helper_with(monkeypatch, [])
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert m.facts.flows == []
+    assert not any(n.startswith("taint limited") for n in m.notes)
+
+
+def test_flow_function_id_without_helper_match_becomes_null(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    # the limited function sits at a package-level var spec: flows there have no function
+    src = ('package main\n\nimport (\n\t"database/sql"\n\t"net/http"\n)\n\nvar db *sql.DB\n\n'
+           'var h = func(w http.ResponseWriter, r *http.Request) {\n'
+           '\tdb.Query("S" + r.FormValue("a"))\n}\n')
+    _write(tmp_path, "main.go", src)
+    _helper_with(monkeypatch, [_lim("example.test/app.h", "main.go", 10, 12)])
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert [(f.sink.line, f.sink.function, f.sink.closure_line) for f in m.facts.flows] == [(11, None, 10)]
+    assert m.degraded is None
+
+
+def test_front_end_flow_ids_are_never_left_in_facts(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    _helper_with(monkeypatch, [_lim("example.test/app.limited", "main.go", 10, 12)])
+    m = model.prepare(tmp_path, allow_degraded=False)
+    for f in m.facts.flows:
+        assert f.sink.function in (None, "example.test/app.limited")
+        assert f.source.function in (None, "example.test/app.limited")
+
+
+def test_rerun_failure_notes_and_degrades(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    _helper_with(monkeypatch, [_lim("example.test/app.limited", "main.go", 10, 12)])
+
+    def boom(*a, **k):
+        raise RuntimeError("kaput")
+    monkeypatch.setattr(model.frontend_taint, "analyze_scan", boom)
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert "single-function checks failed for limited functions: kaput" in m.notes
+    assert m.degraded == _INCOMPLETE
+
+
+def test_rerun_failure_combines_with_existing_degraded_reason(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    _helper_with(monkeypatch, [_lim("example.test/app.limited", "main.go", 10, 12)],
+                 notes=["load-failed other"], degraded_dirs=["new"], reason="earlier reason.")
+    monkeypatch.setattr(model.frontend_taint, "analyze_scan",
+                        lambda *a, **k: (_ for _ in ()).throw(ValueError("x")))
+    m = model.prepare(tmp_path, allow_degraded=True)
+    assert m.degraded.startswith("earlier reason.") and m.degraded.endswith(_INCOMPLETE)
+
+
+def test_note_truncates_directories_after_ten(tmp_path, monkeypatch):
+    lims = []
+    for i in range(13):
+        _write(tmp_path, f"d{i:02d}/main.go", _VULN)
+        lims.append(_lim(f"example.test/app.limited{i}", f"d{i:02d}/main.go", 10, 12))
+    _helper_with(monkeypatch, lims)
+    m = model.prepare(tmp_path, allow_degraded=False)
+    note = next(n for n in m.notes if n.startswith("taint limited"))
+    assert note.startswith("taint limited to single functions for 13 function(s) in: d00, d01")
+    assert "d09" in note and "d10" not in note and note.endswith("and 3 more")
+    assert m.degraded is None
+
+
+def test_limited_function_the_front_end_cannot_find_degrades(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    lims = [_lim("example.test/app.gone", "main.go", 40, 42),
+            _lim("example.test/app.nofile", "missing.go", 1, 3),
+            _lim("example.test/app.limited", "main.go", 10, 12)]
+    _helper_with(monkeypatch, lims)
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert m.degraded == _INCOMPLETE
+    note = next(n for n in m.notes if "not analysed" in n)
+    assert "example.test/app.gone" in note and "example.test/app.nofile" in note
+    assert "example.test/app.limited" not in note
+    assert [f.sink.line for f in m.facts.flows] == [11]      # the found one is still analysed
+
+
+def test_incomplete_list_truncates_after_ten(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    lims = [_lim(f"example.test/app.g{i:02d}", "main.go", 40 + i, 41 + i) for i in range(12)]
+    _helper_with(monkeypatch, lims)
+    m = model.prepare(tmp_path, allow_degraded=False)
+    note = next(n for n in m.notes if "not analysed" in n)
+    assert "g09" in note and "g10" not in note and note.endswith("and 2 more")
+
+
+def test_limited_function_in_unparsable_file_degrades(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN + "\nfunc broken( {\n")
+    _helper_with(monkeypatch, [_lim("example.test/app.limited", "main.go", 10, 12)])
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert m.degraded == _INCOMPLETE
+    assert any("main.go" in n and "not analysed" in n for n in m.notes)
+
+
+def test_front_end_analysis_failed_degrades_but_budget_does_not(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    _helper_with(monkeypatch, [_lim("example.test/app.limited", "main.go", 10, 12)])
+    real = model.frontend_taint.analyze_scan
+
+    def with_reason(reason):
+        def run(*a, **k):
+            flows, _lim_, diags = real(*a, **k)
+            return flows, [{"function": "main.limited", "file": "main.go", "start_line": 10,
+                            "end_line": 12, "reason": reason}], diags
+        return run
+
+    monkeypatch.setattr(model.frontend_taint, "analyze_scan", with_reason("taint budget reached"))
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert m.degraded is None and [f.sink.line for f in m.facts.flows] == [11]
+    model.clear_cache()
+    monkeypatch.setattr(model.frontend_taint, "analyze_scan", with_reason("analysis failed"))
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert m.degraded == _INCOMPLETE and any("example.test/app.limited" in n for n in m.notes)
+
+
+def test_pure_front_end_scan_reruns_nothing(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    monkeypatch.setattr(helper, "find_go", lambda: None)
+    calls = []
+    real = model.frontend_taint.analyze_scan
+    monkeypatch.setattr(model.frontend_taint, "analyze_scan",
+                        lambda *a, **k: calls.append(1) or real(*a, **k))
+    m = model.prepare(tmp_path, allow_degraded=True)
+    assert calls == []
+    assert [f.sink.line for f in m.facts.flows] == [11, 15]       # the front end's own full scan
+
+
+def test_degraded_dir_never_has_both_producers_flows(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    helper_flow = _flow("main.go", "main.go")
+    helper_flow["sink"]["line"] = 11
+    _helper_with(monkeypatch, [_lim("example.test/app.limited", "main.go", 10, 12)],
+                 flows=[helper_flow], notes=["load-failed ."])
+    m = model.prepare(tmp_path, allow_degraded=False)
+    # the helper's facts for "." are dropped (flow and limited function); the front end covers it all
+    assert all(f.resolution == "name" for f in m.facts.flows)
+    assert [f.sink.line for f in m.facts.flows] == [11, 15]
+    assert not any(n.startswith("taint limited") for n in m.notes)
+
+
+@pytest.mark.parametrize("src,start,end,fid,sink", [
+    # method with a receiver
+    ('package main\n\nimport (\n\t"database/sql"\n\t"net/http"\n)\n\nvar db *sql.DB\n\ntype S struct{}\n\n'
+     'func (s *S) h(w http.ResponseWriter, r *http.Request) {\n\tdb.Query("S" + r.FormValue("a"))\n}\n',
+     12, 14, "example.test/app.(*S).h", 13),
+    # generic function
+    ('package main\n\nimport (\n\t"database/sql"\n\t"net/http"\n)\n\nvar db *sql.DB\n\n'
+     'func h[T any](w http.ResponseWriter, r *http.Request, v T) {\n\tdb.Query("S" + r.FormValue("a"))\n}\n',
+     10, 12, "example.test/app.h", 11),
+    # package-level var, one line
+    ('package main\n\nimport (\n\t"database/sql"\n\t"net/http"\n)\n\nvar db *sql.DB\n\n'
+     'var h = func(r *http.Request) { db.Query("S" + r.FormValue("a")) }\n',
+     10, 10, "example.test/app.h", 10),
+    # spec inside a var group: the helper's line is the spec, the front end's is the group
+    ('package main\n\nimport (\n\t"database/sql"\n\t"net/http"\n)\n\nvar db *sql.DB\n\n'
+     'var (\n\tother = 1\n\th = func(r *http.Request) {\n\t\tdb.Query("S" + r.FormValue("a"))\n\t}\n)\n',
+     12, 14, "example.test/app.h", 13),
+    # user init function
+    ('package main\n\nimport (\n\t"database/sql"\n\t"net/http"\n)\n\nvar db *sql.DB\n\n'
+     'func init() {\n\tvar r *http.Request\n\tdb.Query("S" + r.FormValue("a"))\n}\n',
+     10, 13, "example.test/app.init", 12),
+])
+def test_start_line_mapping_matches_what_the_helper_emits(tmp_path, monkeypatch, src, start, end, fid, sink):
+    _write(tmp_path, "main.go", src)
+    _helper_with(monkeypatch, [_lim(fid, "main.go", start, end)])
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert m.degraded is None, m.notes
+    assert [f.sink.line for f in m.facts.flows] == [sink]
+
+
+def test_package_initializer_without_code_is_not_a_miss(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", "package main\n\nfunc main() {}\n")
+    _helper_with(monkeypatch, [_lim("example.test/app.init", "main.go", 1, 1)])
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert m.degraded is None
+
+
+def test_limited_function_in_test_file_is_not_a_miss(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    _write(tmp_path, "main_test.go", "package main\n\nfunc TestX() {}\n")
+    _helper_with(monkeypatch, [_lim("example.test/app.TestX", "main_test.go", 3, 3)])
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert m.degraded is None and m.facts.flows == []
+
+
+def test_missing_struct_for_a_flow_never_crashes(tmp_path, monkeypatch):
+    _write(tmp_path, "main.go", _VULN)
+    fl = _flow("main.go", "main.go")
+    fl["class"], fl["type"] = "model_write", "example.test/app.Gone"
+    _helper_with(monkeypatch, [], flows=[fl])
+    m = model.prepare(tmp_path, allow_degraded=False)
+    assert m.facts.flows[0].type == "example.test/app.Gone" and m.facts.structs == {}
