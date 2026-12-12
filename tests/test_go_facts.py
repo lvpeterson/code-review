@@ -187,3 +187,13 @@ def test_duplicate_struct_id_in_a_document_is_rejected():
     doc["structs"].append(json.loads(json.dumps(doc["structs"][0])))
     with pytest.raises(FactsError, match="duplicate struct id"):
         load_facts(doc)
+
+
+def test_response_type_may_be_null():
+    doc = _doc("flows.json")
+    doc["responses"][0]["type"] = None
+    jsonschema.validate(doc, json.loads(SCHEMA_PATH.read_text()))
+    assert load_facts(doc).responses[0].type is None
+    doc["responses"][0]["type"] = 5
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(doc, json.loads(SCHEMA_PATH.read_text()))

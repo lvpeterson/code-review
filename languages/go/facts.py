@@ -179,7 +179,7 @@ class ResponseFact:
     line: int
     function: str | None
     closure_line: int | None
-    type: str
+    type: str | None
     resolution: str
 
 

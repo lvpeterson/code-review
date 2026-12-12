@@ -847,7 +847,10 @@
           ]
         },
         "type": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "resolution": {
           "enum": [
