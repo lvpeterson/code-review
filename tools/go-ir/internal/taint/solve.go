@@ -23,6 +23,10 @@ import (
 type Budget struct {
 	Steps    int
 	Deadline time.Time
+	// Passes is how many rounds the run may take over the whole program while package-level variables still
+	// change; zero means the default of four. The command line asks for more: a cell that is fed through a long
+	// chain of functions needs a round for each link.
+	Passes int
 }
 
 const (
@@ -76,7 +80,7 @@ type Values struct {
 	m map[*ssa.Function]map[ssa.Value][]Label
 }
 
-// Labels returns the labels of a value (all paths), sorted.
+// Labels returns the labels of a value (all paths), sorted. The slice is shared: callers must not change it.
 func (v *Values) Labels(x ssa.Value) []Label {
 	if v == nil || x == nil {
 		return nil
@@ -93,7 +97,7 @@ func (v *Values) Labels(x ssa.Value) []Label {
 	if fn == nil {
 		return nil
 	}
-	return append([]Label(nil), v.m[fn][x]...)
+	return v.m[fn][x]
 }
 
 type budgetPanic struct{}
@@ -137,6 +141,8 @@ type world struct {
 	relPts   map[relKey]*SinkPoint
 
 	steps int
+	// pulses counts work inside a call substitution, which checks the deadline (not the step count) now and then.
+	pulses int
 
 	origins      map[string]*Origin
 	sinkPts      map[sinkKey]*SinkPoint
@@ -213,7 +219,7 @@ func (w *world) solve() {
 		if len(w.gdirty) == 0 {
 			return
 		}
-		if pass >= maxPasses {
+		if pass >= w.maxPasses() {
 			// Package-level cells that still change: the functions that read them are not finished.
 			for _, g := range sortedGlobalKeys(w.gdirty) {
 				for fn := range w.greaders[g] {
@@ -323,12 +329,27 @@ func sortedGlobalKeys(m map[*ssa.Global]bool) []*ssa.Global {
 	return out
 }
 
+func (w *world) maxPasses() int {
+	if w.b.Passes > 0 {
+		return w.b.Passes
+	}
+	return maxPasses
+}
+
 func (w *world) tick() {
 	w.steps++
 	if w.b.Steps > 0 && w.steps > w.b.Steps {
 		panic(budgetPanic{})
 	}
 	if w.steps&255 == 0 {
+		w.checkDeadline()
+	}
+}
+
+// pulse is called for every label a call substitution makes, so a huge substitution cannot run past the deadline.
+func (w *world) pulse() {
+	w.pulses++
+	if w.pulses&1023 == 0 {
 		w.checkDeadline()
 	}
 }
@@ -432,6 +453,7 @@ func (s *LabelSet) addNew(path string, l *Label) bool {
 		return false
 	}
 	b[k] = l
+	s.ord = nil
 	return true
 }
 
@@ -456,13 +478,21 @@ func (w *world) intern(o *Origin) *Origin {
 
 func (w *world) paramOrigin(fn *ssa.Function, idx int, sub string) *Origin {
 	sub = trunc(sub)
-	return w.intern(&Origin{Kind: OriginParam, Fn: fn, Index: idx, Sub: sub,
-		key: fmt.Sprintf("p|%s|%d|%d|%s", fn.String(), fn.Pos(), idx, sub)})
+	key := fmt.Sprintf("p|%s|%d|%d|%s", fn.String(), fn.Pos(), idx, sub)
+	if o, ok := w.origins[key]; ok {
+		return o
+	}
+	o := &Origin{Kind: OriginParam, Fn: fn, Index: idx, Sub: sub, key: key}
+	o.root = o
+	if sub != "" {
+		o.root = w.paramOrigin(fn, idx, "")
+	}
+	return w.intern(o)
 }
 
 // specialize narrows a parameter label to a part of the parameter; other labels are unchanged.
 func (w *world) specialize(l *Label, extra string) *Label {
-	if l.Origin.Kind != OriginParam || extra == "" {
+	if l.Origin.Kind != OriginParam || extra == "" || l.spread {
 		return l
 	}
 	n := *l

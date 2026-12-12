@@ -182,7 +182,7 @@ func (a *fa) combine(m, l *Label, rec hopRec) *Label {
 	soft := (((m.soft &^ l.drop) &^ l.unclean) | l.soft) &^ hard
 	drop := ((m.drop &^ l.soft) | l.drop) &^ hard
 	unclean := ((m.unclean &^ hardL) | l.unclean) &^ hard
-	nl := &Label{Origin: m.Origin, Cleaned: hard | soft, soft: soft, drop: drop, unclean: unclean, ViaUnknown: m.ViaUnknown || l.ViaUnknown, Stub: m.Stub || l.Stub, hops: m.hops}
+	nl := &Label{Origin: m.Origin, Cleaned: hard | soft, soft: soft, drop: drop, unclean: unclean, ViaUnknown: m.ViaUnknown || l.ViaUnknown, Stub: m.Stub || l.Stub, spread: m.spread || l.spread, hops: m.hops}
 	nl.hops = push(nl.hops, rec.file, rec.line, rec.note)
 	for _, h := range l.hops.forward() {
 		nl.hops = push(nl.hops, h.file, h.line, h.note)
@@ -190,21 +190,67 @@ func (a *fa) combine(m, l *Label, rec hopRec) *Label {
 	return nl
 }
 
-// subst replaces the parameter labels of a callee's label set by what the caller passed.
-func (a *fa) subst(ls *LabelSet, exp []*LabelSet, rec hopRec) *LabelSet {
+// substCtx is the substitution of one call: the callee's labels are replaced by what the caller passed. What
+// the caller passed is read once per (argument, part of it), and a pair of labels is combined once, however many
+// of the callee's results, writes and sinks mention them. The results are the same as without the caches.
+type substCtx struct {
+	a     *fa
+	exp   []*LabelSet
+	rec   hopRec
+	reads map[readKey][]placed
+	comb  map[[2]*Label]*Label
+}
+
+type readKey struct {
+	idx int
+	sub string
+}
+
+func (a *fa) newSubst(exp []*LabelSet, rec hopRec) *substCtx {
+	return &substCtx{a: a, exp: exp, rec: rec, reads: map[readKey][]placed{}, comb: map[[2]*Label]*Label{}}
+}
+
+func (c *substCtx) read(idx int, sub string) []placed {
+	k := readKey{idx, sub}
+	r, ok := c.reads[k]
+	if !ok {
+		r = c.a.readAtSub(c.exp[idx], sub)
+		c.reads[k] = r
+	}
+	return r
+}
+
+func (c *substCtx) combine(m, l *Label) *Label {
+	k := [2]*Label{m, l}
+	n, ok := c.comb[k]
+	if !ok {
+		n = c.a.combine(m, l, c.rec)
+		c.comb[k] = n
+	}
+	return n
+}
+
+// subst replaces the parameter labels of a callee's label set by what the caller passed. A spread callee label
+// puts everything the caller passed at the label's own path: the data may be anywhere below it.
+func (c *substCtx) subst(ls *LabelSet) *LabelSet {
 	out := &LabelSet{}
 	ls.each(func(vp string, l *Label) {
 		if l.Origin.Kind != OriginParam {
 			n := *l
-			n.hops = push(l.hops, rec.file, rec.line, rec.note)
+			n.hops = push(l.hops, c.rec.file, c.rec.line, c.rec.note)
 			out.Add(vp, &n)
 			return
 		}
-		if l.Origin.Index >= len(exp) {
+		if l.Origin.Index >= len(c.exp) {
 			return
 		}
-		for _, pm := range a.readAtSub(exp[l.Origin.Index], l.Origin.Sub) {
-			out.Add(joinPath(vp, pm.path), a.combine(pm.l, l, rec))
+		for _, pm := range c.read(l.Origin.Index, l.Origin.Sub) {
+			c.a.w.pulse()
+			p := joinPath(vp, pm.path)
+			if l.spread {
+				p = vp
+			}
+			out.Add(p, c.combine(pm.l, l))
 		}
 	})
 	return out
@@ -226,16 +272,17 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 		exp[i] = a.expand(f)
 	}
 	rec := a.hopAt(c, t)
+	sc := a.newSubst(exp, rec)
 	for i := range sum.Results {
 		if i < len(res) {
-			res[i].L.join(a.subst(&sum.Results[i], exp, rec))
+			res[i].L.join(sc.subst(&sum.Results[i]))
 		}
 	}
 	for _, p := range sum.sortedWrites() {
 		if p >= len(all) {
 			continue
 		}
-		ls := a.subst(sum.Writes[p], exp, rec)
+		ls := sc.subst(sum.Writes[p])
 		var pt types.Type
 		if p < len(t.Params) {
 			pt = t.Params[p].Type()
@@ -245,7 +292,7 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 		a.writeBack(all[p], pt, ls)
 	}
 	for _, g := range sum.sortedGlobals() {
-		a.storeLabels(Loc{a.globalObj(g), ""}, a.subst(sum.Globals[g], exp, rec))
+		a.storeLabels(Loc{a.globalObj(g), ""}, sc.subst(sum.Globals[g]))
 	}
 	for _, e := range sum.sortedSinks() {
 		idx := e.L.Origin.Index
@@ -257,8 +304,13 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 			ssaArg = idx
 		}
 		pt := a.w.relocate(e.Pt, c, a.fn, ssaArg)
-		for _, pm := range a.readAtSub(exp[idx], e.L.Origin.Sub) {
-			a.deliver(a.combine(pm.l, e.L, rec), pt, pm.path)
+		for _, pm := range sc.read(idx, e.L.Origin.Sub) {
+			a.w.pulse()
+			dp := pm.path
+			if e.L.spread {
+				dp = ""
+			}
+			a.deliver(sc.combine(pm.l, e.L), pt, dp)
 		}
 	}
 }

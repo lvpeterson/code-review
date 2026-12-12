@@ -72,6 +72,17 @@ type flowCtx struct {
 	roots   map[*ssa.Alloc][]ssa.CallInstruction // local variables a data-access call fills, with those calls
 	split   bool                                 // the chain is not one expression: a call's result is used twice
 	wide    bool                                 // fromLoaded also follows every value computed from the loaded object
+	// loadedFail remembers the shallowest depth at which fromLoaded found nothing for a value: looking again
+	// with less depth left cannot find more, so the walk is skipped. Without it a wide walk is exponential.
+	loadedFail map[loadedKey]int
+}
+
+type loadedKey struct {
+	at   ssa.Instruction
+	i    int
+	v    ssa.Value
+	use  ssa.Instruction
+	wide bool
 }
 
 type verKey struct {
@@ -235,6 +246,8 @@ func (fc *flowCtx) rel(frames []frame, i int, v ssa.Value, k kind, use ssa.Instr
 	if k == kData && fc.fromLoaded(frames, i, v, use, 0) {
 		return true
 	}
+	// Many labels can name the same parameter (one per part of it): the argument is followed once.
+	followed := map[int]bool{}
 	for _, l := range fc.c.labels(v) {
 		o := l.Origin
 		switch o.Kind {
@@ -250,6 +263,10 @@ func (fc *flowCtx) rel(frames []frame, i int, v ssa.Value, k kind, use ssa.Instr
 			if i+1 >= len(frames) || o.Fn != frames[i].fn {
 				continue
 			}
+			if followed[o.Index] {
+				continue
+			}
+			followed[o.Index] = true
 			up := frames[i+1].at
 			if av, ok := argAt(up, o.Fn, o.Index); ok && fc.rel(frames, i+1, av, k, up, depth+1) {
 				return true
@@ -326,6 +343,30 @@ func (fc *flowCtx) hasDataLabel(v ssa.Value) bool {
 // value read from a variable the call filled (and read where the call can have run before it), or the call's
 // result; in a caller, the result of the call that went down the chain. Anything else is not the loaded object.
 func (fc *flowCtx) fromLoaded(frames []frame, i int, v ssa.Value, use ssa.Instruction, depth int) bool {
+	if v == nil {
+		return false
+	}
+	var at ssa.Instruction
+	if i >= 0 && i < len(frames) {
+		at = frames[i].at
+	}
+	k := loadedKey{at, i, v, use, fc.wide}
+	if d, ok := fc.loadedFail[k]; ok && depth >= d {
+		return false
+	}
+	if fc.fromLoadedWalk(frames, i, v, use, depth) {
+		return true
+	}
+	if fc.loadedFail == nil {
+		fc.loadedFail = map[loadedKey]int{}
+	}
+	if d, ok := fc.loadedFail[k]; !ok || depth < d {
+		fc.loadedFail[k] = depth
+	}
+	return false
+}
+
+func (fc *flowCtx) fromLoadedWalk(frames []frame, i int, v ssa.Value, use ssa.Instruction, depth int) bool {
 	limit := maxWalk
 	if fc.wide {
 		limit = maxWalk + 8

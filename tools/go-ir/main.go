@@ -70,6 +70,10 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 // the tables file is unusable.
 func runFacts(args []string) int { return runFactsTo(os.Stdout, args, nil) }
 
+// defaultTaintPasses is how many rounds over the program the taint engine may take for package-level variables
+// that keep changing. A variable fed through a chain of functions needs one round per link.
+const defaultTaintPasses = 12
+
 // defaultTaintSeconds is the taint budget of one module when --taint-seconds is not given.
 const defaultTaintSeconds = 300
 
@@ -140,7 +144,7 @@ type analysis struct {
 // taintBudget turns the flags into a budget. The time limit is per module: a scan root with several modules
 // gets that many times the seconds, because one analysis covers them all.
 func taintBudget(seconds, steps, modules int) taint.Budget {
-	b := taint.Budget{Steps: steps}
+	b := taint.Budget{Steps: steps, Passes: defaultTaintPasses}
 	if seconds > 0 {
 		if modules < 1 {
 			modules = 1
