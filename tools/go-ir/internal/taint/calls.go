@@ -468,6 +468,10 @@ func (a *fa) keyName(row tables.Row, args []*Fact, off int, c ssa.CallInstructio
 }
 
 func (a *fa) applySource(c ssa.CallInstruction, id calleeID, row tables.Row, args []*Fact, off int, res []*Fact) {
+	if cc := c.Common(); id.hasRecv && id.pkg == "net/http" && id.recv == "Request" && !cc.IsInvoke() && len(cc.Args) > 0 &&
+		a.fromResponseRequest(cc.Args[0], 0) {
+		row.Kind = "outbound" // read from the request a client sent, see fromResponseRequest
+	}
 	l := a.w.sourceLabel(row.Kind, id.api, c, a.fn, a.keyName(row, args, off, c), id.stub, row)
 	switch {
 	case row.Yields == "result" || row.Yields == "":

@@ -225,14 +225,51 @@ func (a *fa) fieldSource(in ssa.Instruction, base ssa.Value, field int, out *Fac
 	if pkg == "net/http" && recv == "Request" && a.fromNewRequest(base, 0) {
 		return // a request this function built to send is not a request from a client
 	}
+	outgoing := pkg == "net/http" && recv == "Request" && a.fromResponseRequest(base, 0)
 	api := "(" + n.Obj().Pkg().Name() + "." + recv + ")." + name
 	if _, isPtr := types.Unalias(base.Type()).(*types.Pointer); isPtr {
 		api = "(*" + n.Obj().Pkg().Name() + "." + recv + ")." + name
 	}
 	stub := a.w.r.Stubbed[n.Obj().Pkg()]
 	for _, i := range rows {
-		out.L.Add("", a.w.sourceLabel(all[i].Kind, api, in, a.fn, nil, stub, all[i]))
+		row := all[i]
+		if outgoing {
+			row.Kind = "outbound"
+		}
+		out.L.Add("", a.w.sourceLabel(row.Kind, api, in, a.fn, nil, stub, row))
 	}
+}
+
+// fromResponseRequest reports whether a *http.Request value is, on every path, the Request field of an
+// http.Response. That request is the one the client sent (the last one, after redirects): what is read from it is
+// outbound data, not data from a client of this server.
+func (a *fa) fromResponseRequest(v ssa.Value, depth int) bool {
+	if depth > 8 || v == nil {
+		return false
+	}
+	isField := func(t types.Type, i int) bool {
+		n := namedOf(t)
+		return n != nil && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "net/http" && n.Obj().Name() == "Response" &&
+			fieldName(t, i) == "Request"
+	}
+	switch x := v.(type) {
+	case *ssa.UnOp:
+		if f, ok := x.X.(*ssa.FieldAddr); ok && x.Op == token.MUL {
+			return isField(f.X.Type(), f.Field)
+		}
+	case *ssa.Field:
+		return isField(x.X.Type(), x.Field)
+	case *ssa.ChangeType:
+		return a.fromResponseRequest(x.X, depth+1)
+	case *ssa.Phi:
+		for _, e := range x.Edges {
+			if !a.fromResponseRequest(e, depth+1) {
+				return false
+			}
+		}
+		return len(x.Edges) > 0
+	}
+	return false
 }
 
 // fromNewRequest reports whether a *http.Request value is, on every path, one that http.NewRequest* built in
