@@ -580,6 +580,11 @@ func (r *rechecker) makePlan(u *unit, files []*ast.File, info *types.Info, tpkg 
 			}
 			switch x := x.(type) {
 			case *ast.Ident:
+				// a package name has no type of its own: an unresolved import is judged by what the
+				// code does with it (a selector on it has an invalid type), not by the mention
+				if _, isPkg := info.Uses[x].(*types.PkgName); isPkg {
+					return true
+				}
 				if o := info.Uses[x]; o != nil && sc.mentions(o.Type()) {
 					found = true
 				} else if o := info.Defs[x]; o != nil && sc.mentions(o.Type()) {
