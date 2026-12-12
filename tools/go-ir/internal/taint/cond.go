@@ -69,7 +69,11 @@ func (e *emitter) site(f *Flow) (*condCtx, bool) {
 		return nil, false
 	}
 	if !id.ok || id.api != f.Sink.API {
-		return nil, false
+		// A write through an interface that resolved to a concrete writer (a gzip.Writer behind an io.Writer): the
+		// sink is the concrete method, the call is the interface call with the same operands.
+		if !(cc.IsInvoke() && f.When == whenWriter && id.ok && id.name == f.Row.Name) {
+			return nil, false
+		}
 	}
 	c := &condCtx{w: e.w, e: e, f: f, call: call, cc: cc, id: id}
 	if id.hasRecv {
@@ -507,6 +511,15 @@ func otherWriters(k string) bool {
 	case "os.File", "bytes.Buffer", "strings.Builder":
 		return true
 	}
+	// a hash: hash.Hash and the digests of the crypto packages
+	if strings.HasPrefix(k, "hash.") || strings.HasPrefix(k, "hash/") {
+		return true
+	}
+	for _, p := range []string{"crypto/md5.", "crypto/sha1.", "crypto/sha256.", "crypto/sha512.", "crypto/sha3.", "crypto/hmac."} {
+		if strings.HasPrefix(k, p) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -527,30 +540,90 @@ func isDiscard(v ssa.Value) bool {
 	return ok && g.Pkg != nil && (g.Pkg.Pkg.Path() == "io" || g.Pkg.Pkg.Path() == "io/ioutil") && g.Name() == "Discard"
 }
 
-// writerIsResponse: false only when the writer argument is provably a file, buffer or builder (or io.Discard).
-// A row without a writer argument writes to its receiver, which is a response writer by definition.
-func (c *condCtx) writerIsResponse() bool {
+// writerIsRecv, as the writer_arg of a row, says the row writes to its receiver (a wrapped writer such as a
+// gzip.Writer, or any io.Writer) and not to an argument.
+const writerIsRecv = -1
+
+// writerValue returns the value a row writes to: the writer argument, or the receiver.
+func (c *condCtx) writerValue() (ssa.Value, bool) {
 	row := c.f.Row
 	if row.WriterArg == nil {
-		return true
+		return nil, false
 	}
-	v, ok := c.arg(*row.WriterArg)
-	if !ok {
-		return true
+	if *row.WriterArg == writerIsRecv {
+		return c.recv()
 	}
-	if isDiscard(v) {
-		return false
-	}
-	ts, ok := dynTypes(v, 0)
-	if !ok || len(ts) == 0 {
-		return true
-	}
-	for _, t := range ts {
-		if !provablyOtherWriter(t) {
-			return true
-		}
+	return c.arg(*row.WriterArg)
+}
+
+// wrapsWriter lists the functions that make a writer that writes to their first argument.
+func wrapsWriter(pkg, name string) bool {
+	switch pkg {
+	case "bufio":
+		return name == "NewWriter" || name == "NewWriterSize"
+	case "compress/gzip", "compress/zlib":
+		return name == "NewWriter" || name == "NewWriterLevel" || name == "NewWriterLevelDict"
+	case "compress/flate":
+		return name == "NewWriter" || name == "NewWriterDict"
 	}
 	return false
+}
+
+// responseShaped reports whether a type has the methods of an http.ResponseWriter.
+func responseShaped(t types.Type) bool {
+	ms := types.NewMethodSet(t)
+	if _, isIface := t.Underlying().(*types.Interface); !isIface {
+		ms = types.NewMethodSet(types.NewPointer(t))
+	}
+	for _, n := range []string{"Header", "Write", "WriteHeader"} {
+		found := false
+		for i := 0; i < ms.Len(); i++ {
+			if ms.At(i).Obj().Name() == n {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// writerDecision decides the response_writer condition: false only when the writer is provably a file, buffer,
+// builder or hash (or io.Discard). A row without a writer argument writes to its receiver, which is a response
+// writer by definition. A row that writes to its receiver (a wrapped writer, any io.Writer) is firm when the
+// writer is made from a response writer of the function, and unknown (via_unknown) otherwise: it may hold one.
+func (c *condCtx) writerDecision() decision {
+	row := c.f.Row
+	if row.WriterArg == nil {
+		return decision{}
+	}
+	v, ok := c.writerValue()
+	if !ok {
+		return decision{}
+	}
+	if isDiscard(v) || provablyOtherWriter(v.Type()) {
+		return decision{drop: true}
+	}
+	ts, ok := dynTypes(v, 0)
+	if ok && len(ts) > 0 {
+		other := true
+		for _, t := range ts {
+			if !provablyOtherWriter(t) {
+				other = false
+			}
+		}
+		if other {
+			return decision{drop: true}
+		}
+	}
+	if *row.WriterArg != writerIsRecv && !(row.Pkg == "io" && row.Recv == nil && strings.HasPrefix(row.Name, "Copy")) {
+		return decision{}
+	}
+	if r, ok := rootOf(v, 0); ok && responseShaped(r.base.Type()) {
+		return decision{}
+	}
+	return decision{via: true}
 }
 
 // ---- interface_target ----

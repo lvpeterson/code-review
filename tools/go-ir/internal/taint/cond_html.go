@@ -146,8 +146,16 @@ func rootOf(v ssa.Value, depth int) (wroot, bool) {
 			return wroot{base: fv, path: "*"}, true
 		}
 		return rootOf(x.X, depth+1)
+	case *ssa.Extract:
+		if call, ok := x.Tuple.(*ssa.Call); ok && x.Index == 0 {
+			return rootOf(call, depth+1)
+		}
 	case *ssa.Call:
 		cc := x.Common()
+		if sc := cc.StaticCallee(); sc != nil && sc.Pkg != nil && sc.Signature.Recv() == nil && len(cc.Args) > 0 &&
+			wrapsWriter(sc.Pkg.Pkg.Path(), sc.Name()) {
+			return rootOf(cc.Args[0], depth+1) // gzip.NewWriter(w) writes to w
+		}
 		recv, name, ok := callRecv(cc)
 		if !ok {
 			return wroot{}, false
@@ -231,8 +239,8 @@ func (e *emitter) stdCommitName(id calleeID) bool {
 		case "WriteString", "Copy", "CopyN", "CopyBuffer":
 			return true
 		}
-	case "bufio":
-		return id.name == "NewWriter" || id.name == "NewWriterSize"
+	case "bufio", "compress/gzip", "compress/zlib", "compress/flate":
+		return wrapsWriter(id.pkg, id.name)
 	case "encoding/json", "encoding/xml":
 		return id.name == "NewEncoder" || id.name == "Marshal" || id.name == "MarshalIndent"
 	case "strconv", "strings", "bytes":
@@ -253,8 +261,12 @@ func writerArgs(id calleeID) int {
 		if id.name == "WriteString" || id.name == "Copy" || id.name == "CopyN" || id.name == "CopyBuffer" {
 			return 1
 		}
-	case "bufio", "encoding/json", "encoding/xml":
-		if id.name == "NewWriter" || id.name == "NewWriterSize" || id.name == "NewEncoder" {
+	case "bufio", "compress/gzip", "compress/zlib", "compress/flate":
+		if wrapsWriter(id.pkg, id.name) {
+			return 1
+		}
+	case "encoding/json", "encoding/xml":
+		if id.name == "NewEncoder" {
 			return 1
 		}
 	}
@@ -533,7 +545,7 @@ func (c *condCtx) htmlResponse() decision {
 	}
 	var rv ssa.Value
 	if c.f.Row.WriterArg != nil {
-		rv, _ = c.arg(*c.f.Row.WriterArg)
+		rv, _ = c.writerValue()
 	} else {
 		rv, _ = c.recv()
 	}

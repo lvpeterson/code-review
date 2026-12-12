@@ -405,6 +405,11 @@ func (a *fa) applyNoBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTy
 			matched = true
 			a.applySink(c, id, row, args, off)
 		}
+		// Writes through a writer that may wrap a response writer. Unlike a catalog row these do not count as a
+		// match: the call still has its effect on the writer (the unknown call), as before.
+		for _, row := range writerSinks(id) {
+			a.applySink(c, id, row, args, off)
+		}
 		if a.applyObjectSinks(c, id, args, off) {
 			matched = true
 		}

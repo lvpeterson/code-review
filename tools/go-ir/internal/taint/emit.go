@@ -78,13 +78,16 @@ func (e *emitter) decide(f *Flow) (d decision) {
 	case whenHTMLResp:
 		return c.htmlResponse()
 	case whenWriter:
-		if !c.writerIsResponse() {
-			return decision{drop: true}
+		wd := c.writerDecision()
+		if wd.drop {
+			return wd
 		}
 		if htmlChecked(f) {
-			return c.htmlResponse()
+			d := c.htmlResponse()
+			d.via = d.via || wd.via
+			return d
 		}
-		return decision{}
+		return wd
 	}
 	return decision{}
 }

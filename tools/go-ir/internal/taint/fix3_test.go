@@ -103,14 +103,17 @@ func (x rd) Read(p []byte) (int, error) {
 
 func write(w http.ResponseWriter, r *http.Request, src io.Reader) {
 	w.Header().Set("Content-Type", "application/json")
-	io.Copy(w, src)
+	io.Copy(w, src) // @c1
 	fmt.Fprint(w, r.FormValue("q")) // @s1
 }
 
 func Handler(w http.ResponseWriter, r *http.Request) {
 	write(w, r, rd{w: w})
 }
-`, []ew{{"xss_write", "s1", "s1", false, "content_type_unknown", "type"}}},
+`, []ew{{"xss_write", "s1", "s1", false, "content_type_unknown", "type"},
+			// io.Copy is a write of its source reader now. The reader holds the response, and the engine does not
+			// order statements: the data written by the Fprint below reaches it.
+			{"xss_write", "s1", "c1", false, "content_type_unknown", "type"}}},
 		{"j5string", `package j5string
 
 import (
