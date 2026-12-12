@@ -52,14 +52,16 @@ func Run(r *ssair.Result, tr *taint.Result, t *tables.Tables) Result {
 			if f.Source.Kind != "request" {
 				continue
 			}
-			var ff *facts.Flow
+			var ffs []*facts.Flow
 			switch f.Class {
 			case "object_id":
-				ff = c.objectID(f)
+				ffs = c.objectID(f)
 			case "model_write":
-				ff = c.modelWrite(f)
+				if ff := c.modelWrite(f); ff != nil {
+					ffs = append(ffs, ff)
+				}
 			}
-			if ff != nil {
+			for _, ff := range ffs {
 				out.Flows = append(out.Flows, *ff)
 			}
 		}

@@ -1874,7 +1874,7 @@
     "source": {
       "kind": "request",
       "api": "(*gin.Context).ShouldBindJSON",
-      "name": null,
+      "name": "user_id",
       "file": "ginapp/identity.go",
       "line": 195
     },

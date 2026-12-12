@@ -1593,14 +1593,88 @@ func (fc *flowCtx) releasingCall(c ssa.CallInstruction) bool {
 // ---- the object_id flow ----
 
 // objectID turns an object_id engine flow into a fact, or nil when its source is not an id.
-func (c *ctx) objectID(f *taint.Flow) *facts.Flow {
+func (c *ctx) objectID(f *taint.Flow) []*facts.Flow {
 	if !c.idSource(f) {
 		return nil
 	}
-	ff := c.base(f)
 	id := c.identityOf(f).String()
-	ff.Identity = &id
-	return ff
+	// A bound body names the field the sink argument is read from, one flow per field.
+	var named []string
+	if f.Source.Name == nil && f.Origin != nil && (f.Origin.Bind || strings.Contains(f.Source.API, "Body")) {
+		for _, bf := range c.boundFields(f) {
+			if isIDName(bf.display) || anyIDName(bf.names) {
+				named = append(named, bf.display)
+			}
+		}
+	}
+	if len(named) == 0 {
+		ff := c.base(f)
+		ff.Identity = &id
+		return []*facts.Flow{ff}
+	}
+	var out []*facts.Flow
+	for _, n := range named {
+		n := n
+		ff := c.base(f)
+		ff.Source.Name = &n
+		ff.Identity = &id
+		out = append(out, ff)
+	}
+	return out
+}
+
+func anyIDName(names []string) bool {
+	for _, n := range names {
+		if isIDName(n) {
+			return true
+		}
+	}
+	return false
+}
+
+// boundField is a struct field a sink argument is read from: the name it is shown by (its json or other tag name
+// when it has one, else the field name) and every name it goes by.
+type boundField struct {
+	display string
+	names   []string
+}
+
+// boundFields lists the fields the sink argument of a flow is read from, sorted by display name. It is empty when
+// the argument is not made of plain field reads (see boundFieldNames).
+func (c *ctx) boundFields(f *taint.Flow) []boundField {
+	byDisp := map[string]boundField{}
+	_, complete := c.boundWalk(f, func(t types.Type, idx int) {
+		st := structOf(t)
+		if st == nil || idx < 0 || idx >= st.NumFields() {
+			return
+		}
+		set := map[string]bool{}
+		addFieldNames(set, t, idx)
+		disp := st.Field(idx).Name()
+		tag := st.Tag(idx)
+		for _, key := range []string{"json", "form", "uri", "query", "param", "params", "xml", "yaml", "mapstructure", "header"} {
+			if v, ok := lookupTag(tag, key); ok {
+				if name := strings.Split(v, ",")[0]; name != "" && name != "-" {
+					disp = name
+					break
+				}
+			}
+		}
+		byDisp[disp] = boundField{display: disp, names: sortedKeys(set)}
+	})
+	if !complete {
+		return nil
+	}
+	keys := make([]string, 0, len(byDisp))
+	for k := range byDisp {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]boundField, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, byDisp[k])
+	}
+	return out
 }
 
 // base copies the parts of an engine flow every object fact has.
@@ -1677,15 +1751,26 @@ func (c *ctx) idSource(f *taint.Flow) bool {
 // complete only when every value that makes up the argument is a constant, a field read or a call without a
 // body of such values; any other value makes it incomplete.
 func (c *ctx) boundFieldNames(f *taint.Flow) (names []string, complete bool) {
+	set := map[string]bool{}
+	_, complete = c.boundWalk(f, func(t types.Type, idx int) { addFieldNames(set, t, idx) })
+	if !complete {
+		return nil, false
+	}
+	return sortedKeys(set), true
+}
+
+// boundWalk walks the values the sink argument of a flow is made of and calls rec for every struct field read
+// among them. It is complete only when every value is a constant, a field read or a call without a body of such
+// values.
+func (c *ctx) boundWalk(f *taint.Flow, rec func(t types.Type, idx int)) (_ struct{}, complete bool) {
 	site, ok := f.Site.(ssa.CallInstruction)
 	if !ok || site == nil {
-		return nil, false
+		return struct{}{}, false
 	}
 	v, ok := operand(site.Common(), f.SSAArg)
 	if !ok {
-		return nil, false
+		return struct{}{}, false
 	}
-	set := map[string]bool{}
 	complete = true
 	seen := map[ssa.Value]bool{}
 	var walk func(v ssa.Value, depth int)
@@ -1703,9 +1788,9 @@ func (c *ctx) boundFieldNames(f *taint.Flow) (names []string, complete bool) {
 		switch x := v.(type) {
 		case *ssa.Const:
 		case *ssa.FieldAddr:
-			addFieldNames(set, x.X.Type(), x.Field)
+			rec(x.X.Type(), x.Field)
 		case *ssa.Field:
-			addFieldNames(set, x.X.Type(), x.Field)
+			rec(x.X.Type(), x.Field)
 		case *ssa.UnOp:
 			if x.Op == token.MUL {
 				if al, ok := x.X.(*ssa.Alloc); ok {
@@ -1761,7 +1846,7 @@ func (c *ctx) boundFieldNames(f *taint.Flow) (names []string, complete bool) {
 		}
 	}
 	walk(v, 0)
-	return sortedKeys(set), complete
+	return struct{}{}, complete
 }
 
 // addFieldNames records the name and the tag names of field idx of the struct behind t.

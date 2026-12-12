@@ -2,6 +2,8 @@ package taint
 
 import (
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -147,6 +149,115 @@ func Build(w http.ResponseWriter, r *http.Request) {
 		}
 		if n := strings.Count(got, "sql:request:"); n != 2 {
 			t.Errorf("%s: %d request flows, want 2: %s", name, n, got)
+		}
+	}
+}
+
+// ---- A3 (fix round 2): the names of keyed reads ----
+
+const fixcNamesSrc = `package names
+
+import (
+	"database/sql"
+	"net/http"
+	"net/url"
+)
+
+var db *sql.DB
+
+func key(r *http.Request, k string) string { return r.URL.Query().Get(k) }
+
+func key2(r *http.Request, k string) string { return key(r, k) }
+
+func first(v url.Values, k string) string { return v.Get(k) }
+
+func QGet(w http.ResponseWriter, r *http.Request) {
+	db.Query(r.URL.Query().Get("id")) // @qget
+}
+
+func QIdx(w http.ResponseWriter, r *http.Request) {
+	db.Query(r.URL.Query()["id"][0]) // @qidx
+}
+
+func FormGet(w http.ResponseWriter, r *http.Request) {
+	db.Query(r.Form.Get("fid")) // @formget
+}
+
+func FormIdx(w http.ResponseWriter, r *http.Request) {
+	db.Query(r.Form["fidx"][0]) // @formidx
+}
+
+func PostFormGet(w http.ResponseWriter, r *http.Request) {
+	db.Query(r.PostForm.Get("pid")) // @postget
+}
+
+func HeaderGet(w http.ResponseWriter, r *http.Request) {
+	db.Query(r.Header.Get("X-Account-Id")) // @hdr
+}
+
+func Helper(w http.ResponseWriter, r *http.Request) {
+	db.Query(key(r, "order_id")) // @helper
+}
+
+func Helper2(w http.ResponseWriter, r *http.Request) {
+	db.Query(first(r.URL.Query(), "oid2")) // @helper2
+}
+
+func Deep(w http.ResponseWriter, r *http.Request) {
+	db.Query(key2(r, "deep_id")) // @deep
+}
+
+func Variable(w http.ResponseWriter, r *http.Request) {
+	k := r.FormValue("k")
+	db.Query(r.URL.Query().Get(k)) // @variable
+}
+
+func Both(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	db.Query(q.Get("a") + q.Get("b")) // @both
+}
+
+func Mixed(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	k := r.FormValue("k")
+	db.Query(q.Get("a") + q.Get(k)) // @mixed
+}
+
+func Whole(w http.ResponseWriter, r *http.Request) {
+	db.Query(r.URL.Query().Encode()) // @whole
+}
+`
+
+func TestFixCKeyedReadsAreNamed(t *testing.T) {
+	l := buildModule(t, "names", map[string]string{"go.mod": fix1GoMod, "cases/names/x.go": fixcNamesSrc}, Budget{})
+	line := func(marker string) int {
+		n, err := strconv.Atoi(strings.Split(l.marker["names"][marker], ":")[1])
+		if err != nil {
+			t.Fatalf("marker %s: %v", marker, err)
+		}
+		return n
+	}
+	names := map[int][]string{}
+	for _, f := range l.res.Flows {
+		if f.Class != "sql" || !strings.HasPrefix(f.Sink.File, "cases/names/") || f.Source.Kind != "request" {
+			continue
+		}
+		n := "<nil>"
+		if f.Source.Name != nil {
+			n = *f.Source.Name
+		}
+		names[f.Sink.Line] = append(names[f.Sink.Line], n)
+	}
+	want := map[string][]string{
+		"qget": {"id"}, "qidx": {"id"}, "formget": {"fid"}, "formidx": {"fidx"}, "postget": {"pid"}, "hdr": {"X-Account-Id"},
+		"helper": {"order_id"}, "helper2": {"oid2"}, "deep": {"deep_id"},
+		"variable": {"<nil>", "k"}, "both": {"a", "b"}, "mixed": {"<nil>", "a", "k"}, "whole": {"<nil>"},
+	}
+	for m, w := range want {
+		got := append([]string(nil), names[line(m)]...)
+		sort.Strings(got)
+		if strings.Join(got, ",") != strings.Join(w, ",") {
+			t.Errorf("%s: source names %v, want %v", m, got, w)
 		}
 	}
 }

@@ -471,6 +471,11 @@ func (w *world) publishGlobals(s *Summary) {
 			if l.Origin.Kind == OriginParam {
 				return
 			}
+			if l.kp != 0 || l.kc != "" {
+				n := *l // a key of this function means nothing in a cell every function reads
+				n.kp, n.kc = 0, ""
+				l = &n
+			}
 			gc := w.gcells[g]
 			if gc == nil {
 				gc = &LabelSet{}
@@ -584,6 +589,23 @@ func (w *world) sourceLabel(kind, api string, in ssa.Instruction, fn *ssa.Functi
 	o := w.intern(&Origin{Kind: OriginSource, SourceKind: kind, API: api, Name: name, File: file, Line: line, Col: col,
 		Function: fid, ClosureLine: cl, key: key, At: in, ObjectID: row.ObjectID, Bind: strings.HasPrefix(row.Yields, "arg:")})
 	return &Label{Origin: o, Stub: stub}
+}
+
+// namedOrigin returns the origin of a source read by a constant key: the same source, with the key as its name.
+// An origin that has a name already is returned as it is.
+func (w *world) namedOrigin(o *Origin, name string) *Origin {
+	if o.Name != nil {
+		return o
+	}
+	key := o.key + "|k=" + name
+	if n, ok := w.origins[key]; ok {
+		return n
+	}
+	c := *o
+	c.Name = &name
+	c.key = key
+	c.root = &c
+	return w.intern(&c)
 }
 
 func (w *world) identityOrigin(row tables.Row, api string, in ssa.Instruction, fn *ssa.Function) *Origin {

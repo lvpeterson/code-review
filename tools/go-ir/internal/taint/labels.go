@@ -228,7 +228,13 @@ type Label struct {
 	drop ClassSet
 	// unclean (parameter labels only) is the set of classes whose cleaning the function undoes (an unescape).
 	unclean ClassSet
-	hops   *hop
+	// kc and kp say that the data was read by a key (Values.Get, a map lookup) and, once the label is applied to
+	// a source, name that source: kc is the constant key, kp is 1 + the index of a parameter of the function being
+	// summarised that holds the key. At most one is set. A call that passes a constant there names the data (see
+	// world.namedOrigin); the name is never guessed. Source labels take the name at once when the key is a constant.
+	kc   string
+	kp   uint8
+	hops *hop
 }
 
 type lkey struct {
@@ -237,6 +243,8 @@ type lkey struct {
 	soft, drop ClassSet
 	unc        ClassSet
 	flags      uint8
+	kp         uint8
+	kc         string
 }
 
 func keyOf(l *Label) lkey {
@@ -247,7 +255,7 @@ func keyOf(l *Label) lkey {
 	if l.Stub {
 		f |= 2
 	}
-	return lkey{l.Origin, l.Cleaned, l.soft, l.drop, l.unclean, f}
+	return lkey{l.Origin, l.Cleaned, l.soft, l.drop, l.unclean, f, l.kp, l.kc}
 }
 
 func lkeyLess(a, b lkey) bool {
@@ -266,7 +274,13 @@ func lkeyLess(a, b lkey) bool {
 	if a.unc != b.unc {
 		return a.unc < b.unc
 	}
-	return a.flags < b.flags
+	if a.flags != b.flags {
+		return a.flags < b.flags
+	}
+	if a.kp != b.kp {
+		return a.kp < b.kp
+	}
+	return a.kc < b.kc
 }
 
 // withCleaned returns the label cleaned for more classes.

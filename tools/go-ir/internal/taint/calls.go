@@ -174,7 +174,7 @@ func (a *fa) readAtSub(ls *LabelSet, sub string) []placed {
 	return out
 }
 
-func (a *fa) combine(m, l *Label, rec hopRec) *Label {
+func (a *fa) combine(m, l *Label, rec hopRec, keys []keySpec) *Label {
 	// m is what the caller passes, l is what the callee does with it. Cleaning that only came from an integer
 	// type in the caller does not count where the callee turned the value back into text, a byte or a rune.
 	hardL := l.Cleaned &^ l.soft
@@ -182,7 +182,8 @@ func (a *fa) combine(m, l *Label, rec hopRec) *Label {
 	soft := (((m.soft &^ l.drop) &^ l.unclean) | l.soft) &^ hard
 	drop := ((m.drop &^ l.soft) | l.drop) &^ hard
 	unclean := ((m.unclean &^ hardL) | l.unclean) &^ hard
-	nl := &Label{Origin: m.Origin, Cleaned: hard | soft, soft: soft, drop: drop, unclean: unclean, ViaUnknown: m.ViaUnknown || l.ViaUnknown, Stub: m.Stub || l.Stub, hops: m.hops}
+	nl := &Label{Origin: m.Origin, Cleaned: hard | soft, soft: soft, drop: drop, unclean: unclean, ViaUnknown: m.ViaUnknown || l.ViaUnknown, Stub: m.Stub || l.Stub, kp: m.kp, kc: m.kc, hops: m.hops}
+	a.w.applyKeyOf(nl, l, keys)
 	nl.hops = push(nl.hops, rec.file, rec.line, rec.note)
 	for _, h := range l.hops.forward() {
 		nl.hops = push(nl.hops, h.file, h.line, h.note)
@@ -199,6 +200,8 @@ type substCtx struct {
 	rec   hopRec
 	reads map[readKey][]placed
 	comb  map[[2]*Label]*Label
+	// keys says, per argument, the constant string or the parameter of the caller it is (see keySpec).
+	keys []keySpec
 }
 
 type readKey struct {
@@ -224,7 +227,7 @@ func (c *substCtx) combine(m, l *Label) *Label {
 	k := [2]*Label{m, l}
 	n, ok := c.comb[k]
 	if !ok {
-		n = c.a.combine(m, l, c.rec)
+		n = c.a.combine(m, l, c.rec, c.keys)
 		c.comb[k] = n
 	}
 	return n
@@ -237,6 +240,9 @@ func (c *substCtx) subst(ls *LabelSet) *LabelSet {
 		if l.Origin.Kind != OriginParam {
 			n := *l
 			n.hops = push(l.hops, c.rec.file, c.rec.line, c.rec.note)
+			if l.kp != 0 {
+				c.a.w.applyKey(&n, keyOfLabel(l, c.keys))
+			}
 			out.Add(vp, &n)
 			return
 		}
@@ -273,6 +279,7 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 	}
 	rec := a.hopAt(c, t)
 	sc := a.newSubst(exp, rec)
+	sc.keys = a.argKeys(c, len(all))
 	for i := range sum.Results {
 		if i < len(res) && !bailed {
 			res[i].L.join(sc.subst(&sum.Results[i]))
@@ -419,6 +426,7 @@ func (a *fa) applyNoBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTy
 		if props := t.MatchAll("propagators", id.pkg, id.recv, id.name); len(props) > 0 && !sanitized {
 			matched = true
 			a.propagate(c, id, args, argTypes, res)
+			a.nameKeyedCall(c, id, res)
 		}
 		for _, row := range t.MatchAll("identity", id.pkg, id.recv, id.name) {
 			matched = true
@@ -439,6 +447,26 @@ func (a *fa) applyNoBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTy
 		a.unknownEffect(c, id.stub, args, argTypes, res)
 	}
 	return matched
+}
+
+// nameKeyedCall names what Values.Get and Header.Get read: the constant key (or the key parameter a caller may
+// make constant) is the name of the source. The key is the argument after the receiver.
+func (a *fa) nameKeyedCall(c ssa.CallInstruction, id calleeID, res []*Fact) {
+	if !id.hasRecv {
+		return
+	}
+	switch id.pkg + "." + id.recv + "." + id.name {
+	case "net/url.Values.Get", "net/http.Header.Get", "net/http.Header.Values", "net/textproto.MIMEHeader.Get", "net/textproto.MIMEHeader.Values":
+	default:
+		return
+	}
+	cc := c.Common()
+	if cc.IsInvoke() || len(cc.Args) < 2 {
+		return
+	}
+	for _, r := range res {
+		*r = *a.keyed(r, cc.Args[1])
+	}
 }
 
 func (a *fa) resTypes(c ssa.CallInstruction) []types.Type {

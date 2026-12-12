@@ -130,10 +130,19 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 	case *ssa.Lookup:
 		_, isMap := types.Unalias(in.X.Type()).Underlying().(*types.Map)
 		x := a.get(in.X, blk)
+		keyed := isMap && isKeyedMapType(in.X.Type())
 		if in.CommaOk {
-			a.setTuple(in, 0, a.elem(x, "[]", tupleElem(in.Type(), 0), isMap))
+			f := a.elem(x, "[]", tupleElem(in.Type(), 0), isMap)
+			if keyed {
+				f = a.keyed(f, in.Index)
+			}
+			a.setTuple(in, 0, f)
 		} else {
-			a.set(in, a.elem(x, "[]", in.Type(), isMap))
+			f := a.elem(x, "[]", in.Type(), isMap)
+			if keyed {
+				f = a.keyed(f, in.Index)
+			}
+			a.set(in, f)
 		}
 	case *ssa.Range:
 		a.set(in, a.get(in.X, blk))
@@ -377,4 +386,129 @@ func isResponseRequestField(t types.Type, i int) bool {
 	n := namedOf(t)
 	return n != nil && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "net/http" && n.Obj().Name() == "Response" &&
 		fieldName(t, i) == "Request"
+}
+
+// ---- keyed reads: the name of what a lookup by a constant key reads ----
+
+// keySpec is what a key argument is: a constant string (c), or the parameter number p (1-based) of the function
+// being analysed, or neither.
+type keySpec struct {
+	c *string
+	p uint8
+}
+
+func (a *fa) keySpecOf(v ssa.Value) keySpec {
+	if s, ok := constString(v); ok {
+		return keySpec{c: &s}
+	}
+	for {
+		switch x := v.(type) {
+		case *ssa.ChangeType:
+			v = x.X
+			continue
+		case *ssa.MakeInterface:
+			v = x.X
+			continue
+		case *ssa.Parameter:
+			for i, p := range a.fn.Params {
+				if p == x && i < 250 {
+					return keySpec{p: uint8(i + 1)}
+				}
+			}
+		}
+		return keySpec{}
+	}
+}
+
+// argKeys lists the key spec of every argument of a call, in the order of the callee's parameters.
+func (a *fa) argKeys(c ssa.CallInstruction, n int) []keySpec {
+	cc := c.Common()
+	out := make([]keySpec, n)
+	off := 0
+	if cc.IsInvoke() {
+		off = 1
+	}
+	for i, x := range cc.Args {
+		if i+off < n {
+			out[i+off] = a.keySpecOf(x)
+		}
+	}
+	return out
+}
+
+// keyOfLabel is the key a label of a callee was read by, in the caller's terms: the constant itself, or what the
+// caller passed for the key parameter.
+func keyOfLabel(l *Label, keys []keySpec) keySpec {
+	if l.kc != "" {
+		s := l.kc
+		return keySpec{c: &s}
+	}
+	if i := int(l.kp) - 1; i >= 0 && i < len(keys) {
+		return keys[i]
+	}
+	return keySpec{}
+}
+
+// applyKey puts a key on a label that has none: a source label with a constant key gets the name; a parameter
+// label keeps the constant until a caller applies it to a source; a key that is a parameter of the function
+// being analysed stays pending (kp). A label that was read by a key already, or has a name, is left as it is.
+// With no usable key the label stays unnamed.
+func (w *world) applyKey(l *Label, k keySpec) {
+	l.kc, l.kp = "", 0
+	switch {
+	case k.c != nil && *k.c != "":
+		if l.Origin.Kind == OriginSource {
+			l.Origin = w.namedOrigin(l.Origin, *k.c)
+		} else if l.Origin.Kind == OriginParam {
+			l.kc = *k.c
+		}
+	case k.p != 0 && (l.Origin.Kind == OriginSource || l.Origin.Kind == OriginParam):
+		l.kp = k.p
+	}
+}
+
+// applyKeyOf resolves the key of the callee's label l on the label nl that combine made from the caller's label
+// m: m must not be named or keyed already.
+func (w *world) applyKeyOf(nl, l *Label, keys []keySpec) {
+	if (l.kc == "" && l.kp == 0) || nl.kc != "" || nl.kp != 0 || nl.Origin.Name != nil {
+		return
+	}
+	w.applyKey(nl, keyOfLabel(l, keys))
+}
+
+// keyed gives the labels of a value read from a request by a key the name of that key: the key is a constant, or
+// a parameter that a caller may make constant. Labels that have a name already, and labels of other origins, are
+// left alone; so is everything when the key is neither.
+func (a *fa) keyed(f *Fact, key ssa.Value) *Fact {
+	if f.empty() {
+		return f
+	}
+	ks := a.keySpecOf(key)
+	if ks.c == nil && ks.p == 0 {
+		return f
+	}
+	out := &Fact{P: f.P}
+	f.L.each(func(p string, l *Label) {
+		if (l.Origin.Kind != OriginSource && l.Origin.Kind != OriginParam) || l.Origin.Name != nil || l.kp != 0 || l.kc != "" {
+			out.L.Add(p, l)
+			return
+		}
+		n := *l
+		a.w.applyKey(&n, ks)
+		out.L.Add(p, &n)
+	})
+	return out
+}
+
+// isKeyedMapType reports whether a map type holds request data by key: url.Values, http.Header, MIMEHeader.
+func isKeyedMapType(t types.Type) bool {
+	n := namedOf(t)
+	if n == nil || n.Obj().Pkg() == nil {
+		return false
+	}
+	switch n.Obj().Pkg().Path() + "." + n.Obj().Name() {
+	case "net/url.Values", "net/http.Header", "net/textproto.MIMEHeader":
+		return true
+	}
+	return false
 }

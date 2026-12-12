@@ -3,6 +3,8 @@ package object
 import (
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 )
 
@@ -60,6 +62,93 @@ func TestFixCViaUnknownIdentityProvesNothing(t *testing.T) {
 		}
 		if got != c.want {
 			t.Errorf("%s: identity = %s, want %s", name, got, c.want)
+		}
+	}
+}
+
+// A source that is a decoded body names the field the sink argument is read from: the json tag when there is
+// one, else the field name. Several fields make several flows. What is not a plain field read stays unnamed.
+func TestFixCBoundFieldNames(t *testing.T) {
+	const src = `package main
+
+import (
+	"database/sql"
+	"encoding/json"
+	"net/http"
+)
+
+var db *sql.DB
+
+type req struct {
+	AccountID string ` + "`json:\"account_id\"`" + `
+	OwnerID   string
+	Note      string
+}
+
+func Tagged(w http.ResponseWriter, r *http.Request) {
+	var q req
+	json.NewDecoder(r.Body).Decode(&q)
+	db.Exec("DELETE FROM a WHERE id = ?", q.AccountID) // @tagged
+}
+
+func Plain(w http.ResponseWriter, r *http.Request) {
+	var q req
+	json.NewDecoder(r.Body).Decode(&q)
+	db.Exec("DELETE FROM a WHERE id = ?", q.OwnerID) // @plain
+}
+
+func Both(w http.ResponseWriter, r *http.Request) {
+	var q req
+	json.NewDecoder(r.Body).Decode(&q)
+	db.Exec("DELETE FROM a WHERE id = ?", q.AccountID+q.OwnerID) // @both
+}
+
+func Computed(w http.ResponseWriter, r *http.Request) {
+	var q req
+	json.NewDecoder(r.Body).Decode(&q)
+	db.Exec("DELETE FROM a WHERE id = ?", pick(&q)) // @computed
+}
+
+func pick(q *req) string { return q.AccountID }
+
+func main() {
+	http.HandleFunc("/t", Tagged)
+	http.HandleFunc("/p", Plain)
+	http.HandleFunc("/b", Both)
+	http.HandleFunc("/c", Computed)
+	_ = http.ListenAndServe(":8080", nil)
+}
+`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.test/bf\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	names := map[int][]string{}
+	for _, fl := range runDir(t, dir).res.Flows {
+		if fl.Class != "object_id" {
+			continue
+		}
+		n := "<nil>"
+		if fl.Source.Name != nil {
+			n = *fl.Source.Name
+		}
+		names[fl.Sink.Line] = append(names[fl.Sink.Line], n)
+	}
+	lines := map[string]int{}
+	for i, l := range strings.Split(src, "\n") {
+		if k := strings.Index(l, "// @"); k >= 0 {
+			lines[l[k+4:]] = i + 1
+		}
+	}
+	want := map[string]string{"tagged": "account_id", "plain": "OwnerID", "both": "OwnerID,account_id", "computed": "<nil>"}
+	for m, w := range want {
+		got := append([]string(nil), names[lines[m]]...)
+		sort.Strings(got)
+		if strings.Join(got, ",") != w {
+			t.Errorf("%s: source names %v, want %s", m, got, w)
 		}
 	}
 }
