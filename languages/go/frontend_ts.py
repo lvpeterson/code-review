@@ -31,6 +31,7 @@ from languages.go.frontend_objects import extract_objects
 from languages.go.frontend_servers import ServerOps
 from languages.go.frontend_taint import Index as _TaintIndex
 from languages.go.frontend_taint import _DROPPED
+from languages.go.frontend_taint import _limit as _limit_decl
 from languages.go.frontend_taint import analyze as _analyze_taint
 from languages.go.tables import load_tables
 
@@ -757,22 +758,38 @@ class _Scan(FrameworkOps, ServerOps):
         }
 
     def _taint(self, files: list) -> tuple[list, list, list, list]:
-        """Single-function flows and object facts (``frontend_taint``, ``frontend_objects``). A failure of the
-        whole analysis lists every function as limited instead of reporting nothing."""
+        """Single-function flows and object facts (``frontend_taint``, ``frontend_objects``). The two parts
+        fail separately: a failure of the flow analysis lists every function as limited; a failure of the
+        object extraction keeps the flows and lists every function as limited too. A declaration whose
+        objects cannot be read is listed as limited, never silently skipped."""
+        def all_limited() -> list:
+            return [{"function": f["id"], "file": f["file"], "start_line": f["start_line"],
+                     "end_line": f["end_line"], "reason": "analysis failed"}
+                    for f in self.tbl.functions.values()]
+
         try:
             index = _TaintIndex(files)
             flows, limited, diags = _analyze_taint(index)
             self.diagnostics.extend(diags)
-            structs, responses = extract_objects(self.root, self.dirs, index=index)
             limited = [{k: v for k, v in x.items() if k != _DROPPED} for x in limited]   # internal key
-            return flows, structs, responses, limited
         except Exception as exc:  # never raise: degrade to a diagnostic and limited functions
             self.diagnostics.append(f"taint analysis failed ({type(exc).__name__})")
-            limited = [{"function": f["id"], "file": f["file"], "start_line": f["start_line"],
-                        "end_line": f["end_line"], "reason": "analysis failed"}
-                       for f in self.tbl.functions.values()]
-            return [], [], [], limited
-
+            return [], [], [], all_limited()
+        try:
+            failed: list = []
+            structs, responses = extract_objects(self.root, self.dirs, index=index, failed=failed)
+        except Exception as exc:
+            self.diagnostics.append(f"object analysis failed ({type(exc).__name__})")
+            have = {(x["file"], x["start_line"]) for x in limited}
+            limited += [x for x in all_limited() if (x["file"], x["start_line"]) not in have]
+            return flows, [], [], limited
+        have = {(x["file"], x["start_line"]) for x in limited}
+        for d in index.decls:
+            key = (d.fi.rel, d.node.start_point[0] + 1)
+            if key in failed and key not in have:
+                have.add(key)
+                _limit_decl(limited, d, "analysis failed")
+        return flows, structs, responses, limited
 
 def extract_facts(root: Path, dirs: list[str] | None = None) -> dict:
     """Fact document (schema v2) for the Go sources under ``root``.

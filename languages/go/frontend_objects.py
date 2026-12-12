@@ -138,44 +138,53 @@ def _struct_id(dirname: str, name: str) -> str:
 
 
 def extract_objects(root: Path, dirs: list[str] | None = None, index: Index | None = None,
-                    only: set | None = None, failed: list | None = None) -> tuple[list[dict], list[dict]]:
+                    only: set | None = None, failed: list | None = None, persist_all: bool = False,
+                    persisted_extra=()) -> tuple[list[dict], list[dict]]:
     """``(structs, responses)`` (schema v2) of the Go sources under ``root`` without type information.
 
     ``only`` limits the visited declarations to those that start at ``(file, line)``. A declaration that
     cannot be prepared, or one of whose calls cannot be read, is never silently clean: its ``(file, line)``
-    is appended to ``failed`` (when given) and the caller names it."""
+    is appended to ``failed`` (when given) and the caller names it.
+
+    ``persist_all`` makes the persisted set cover every declaration of the index, not only those in ``only``
+    (a struct is persisted when any code persists it); ``persisted_extra`` adds ``(dir, name)`` pairs known
+    to be persisted elsewhere (the helper's facts). A value whose struct cannot be named, with no persisted
+    struct to name instead, gives a response with ``type: None``."""
     ix = index or Index.load(Path(root), dirs)
     ob = _Objects(ix)
+    ob.persisted_targets |= set(persisted_extra)
     sites: list = []
     for d in ix.decls:
         key = (d.fi.rel, d.node.start_point[0] + 1)
-        if only is not None and key not in only:
+        outside = only is not None and key not in only
+        if outside and not persist_all:
             continue
         try:
             da = DeclAnalyzer(ix, d)
             da.prepare()
         except (_Budget, RecursionError, Exception):
-            if failed is not None:
+            if failed is not None and not outside:
                 failed.append(key)
             continue
         for n in da.nodes:
             if n.type not in ("call_expression", "type_conversion_expression"):
                 continue
             try:
-                _visit_call(ob, da, n, sites)
+                _visit_call(ob, da, n, sites, persist_only=outside)
             except Exception:
-                if failed is not None and key not in failed:
+                if failed is not None and not outside and key not in failed:
                     failed.append(key)
                 continue
     persisted_ids = _persisted(ob)
     responses: list = []
     seen = set()
     for da, n, row, c, found, unres in sites:
-        structs = set(found)
-        if unres:
-            structs |= persisted_ids
-        for sid in sorted(structs):
-            ob.used.add(sid)
+        structs: list = sorted(set(found) | (persisted_ids if unres else set()))
+        if unres and not structs:
+            structs = [None]                       # nothing to name: the rule reports the call as REVIEW
+        for sid in structs:
+            if sid is not None:
+                ob.used.add(sid)
             point = da._point(n, da.api_name(c, row))
             key = (da.fi.rel, point["line"], point["closure_line"], point["api"], sid)
             if key in seen:
@@ -183,18 +192,18 @@ def extract_objects(root: Path, dirs: list[str] | None = None, index: Index | No
             seen.add(key)
             responses.append({"api": point["api"], "file": point["file"], "line": point["line"],
                               "function": point["function"], "closure_line": point["closure_line"],
-                              "type": _struct_id(*sid), "resolution": "name"})
+                              "type": _struct_id(*sid) if sid is not None else None, "resolution": "name"})
     structs = _build_structs(ob)
-    responses.sort(key=lambda r: (r["file"], r["line"], r["api"], r["type"]))
+    responses.sort(key=lambda r: (r["file"], r["line"], r["api"], r["type"] or ""))
     return structs, responses
 
 
-def _visit_call(ob: _Objects, da: DeclAnalyzer, n: Node, sites: list) -> None:
+def _visit_call(ob: _Objects, da: DeclAnalyzer, n: Node, sites: list, persist_only: bool = False) -> None:
     c = da.callee(n)
     if c.kind not in ("pkgfunc", "method"):
         return
     args = da._arg_nodes(n)
-    for row in da.rows(c, "sources"):
+    for row in da.rows(c, "sources") if not persist_only else ():
         y = row["yields"]
         if y.startswith("arg:") and int(y[4:]) < len(args):
             found, _ = ob.refs(da, args[int(y[4:])])
@@ -203,8 +212,11 @@ def _visit_call(ob: _Objects, da: DeclAnalyzer, n: Node, sites: list) -> None:
         for row in da.rows(c, sec):
             for pos in da._positions(row["args"], len(args), None):
                 found, _ = ob.refs(da, args[pos])
-                ob.used |= found
+                if not persist_only:
+                    ob.used |= found
                 ob.persisted_targets |= found
+    if persist_only:
+        return
     for row in da.rows(c, "serializers"):
         found: set = set()
         unres = False

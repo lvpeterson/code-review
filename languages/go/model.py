@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from languages.go import detector, frontend_objects, frontend_taint, frontend_ts
+from languages.go.frontend_common import _line
 from languages.go.facts import SCHEMA_VERSION, Facts, FactsError, LimitedFunction, load_facts, merge_facts
 from languages.go.helper import preflight, run_facts
 
@@ -103,86 +104,188 @@ class Rerun(NamedTuple):
     flows: list
     notes: list
     incomplete: bool
-    structs: list       # front-end structs (schema dicts) used by the limited functions
-    responses: list     # front-end responses inside limited declarations, with helper function ids
+    structs: list       # front-end structs (schema dicts) used by the full-set declarations
+    responses: list     # front-end responses inside full-set declarations, with helper function ids
 
 
-def _rerun_limited(root: Path, limited: list[LimitedFunction]) -> Rerun:
-    """Front-end single-function flows, structs and responses for the functions the helper did not fully
-    analyse (the helper emits no structs or responses from functions limited as ``types unresolved`` or
-    ``analysis failed``).
+_NOT_FOLLOWED = ("Values passed to or returned by them were not followed for XSS, logging, deserialization "
+                 "and object ids.")
 
-    ``incomplete`` is true when a limited function could not be analysed by the front end either (not
-    found, unreadable or unparsable file, analysis failed, objects not extractable): it is named in a
+
+def _skipped(file: str, skip: list[str]) -> bool:
+    return any(_under(file, d) for d in skip)
+
+
+def _name(fn: str | None, file: str, line: int) -> str:
+    return f"{fn or 'package var'} ({file}:{line})"
+
+
+def _rerun(root: Path, facts: Facts, skip: list[str]) -> Rerun:
+    """Front-end single-function flows, structs and responses next to the helper's facts.
+
+    The front end runs over EVERY declaration (one parse of the tree) and its flows are kept as follows:
+
+    * limited functions (the helper did not fully analyse them) and functions the helper never loaded (files
+      excluded by a build constraint): every flow, and their responses and structs;
+    * every other function: only ``unproven`` flows whose (class, sink file, sink line) has no helper flow.
+      The helper follows values it analysed; what crosses into a function it could not analyse, or arrives
+      from code nobody calls, stays a REVIEW flow here.
+
+    ``skip`` lists module dirs the front end covers with its own facts (load failed). ``incomplete`` is true
+    when a full-set declaration, or a whole part, could not be analysed by the front end: it is named in a
     note and never treated as clean."""
-    lims = [x for x in limited if not x.file.endswith("_test.go")]   # the front end never reads tests
-    if not lims:
+    if "." in skip:
         return Rerun([], [], False, [], [])
-    dirs = sorted({x.file.rpartition("/")[0] or "." for x in lims})
-    ix = frontend_taint.Index.load(root, dirs)
+    lims = [x for x in facts.limited_functions if not x.file.endswith("_test.go")]   # the front end never reads tests
+    ix = frontend_taint.Index.load(root, None)
     bad_files = {d.rpartition(": ")[0] for d in ix.diagnostics
                  if d.endswith(": unreadable") or d.endswith(": syntax error")}
     by_file: dict[str, list] = {}
     for d in ix.decls:
         by_file.setdefault(d.fi.rel, []).append(d)
-    only: set = set()
-    helper_id: dict[str, str] = {}      # front-end function id -> helper function id
-    ranges: dict[tuple, list[tuple[int, int]]] = {}   # package-level declaration -> limited line ranges
+    known = {(f.file, f.start_line): fid for fid, f in facts.functions.items()}
+    helper_id: dict[tuple, str] = {}                  # (file, front-end function id) -> helper function id
+    ranges: dict[str, list[tuple[int, int]]] = {}     # file -> line ranges whose flows are all kept
+    full: set = set()                                 # (file, line) of the declarations kept whole
+    names: dict[tuple, list[str]] = {}                # full-set declaration -> display names
     lf_of: dict[tuple, list[LimitedFunction]] = {}
-    missed: list[LimitedFunction] = []
+    missed: list[str] = []
+    limited_keys: set = set()
+
+    def miss(name: str) -> None:
+        if name not in missed:
+            missed.append(name)
+
     for lf in lims:
         decls = _find_decls(by_file, lf)
         if not decls:
             if lf.function.endswith(".init") and lf.start_line == lf.end_line == 1:
                 continue    # the implicit package initializer of a package without initializers
-            missed.append(lf)
+            miss(_name(lf.function, lf.file, lf.start_line))
             continue
         if lf.file in bad_files:
-            missed.append(lf)
+            miss(_name(lf.function, lf.file, lf.start_line))
         for d in decls:
             key = (d.fi.rel, _decl_lines(d)[0])
-            only.add(key)
+            full.add(key)
+            limited_keys.add(key)
             lf_of.setdefault(key, []).append(lf)
+            names.setdefault(key, []).append(_name(lf.function, lf.file, lf.start_line))
             if d.fn_id and d.node.type in _FUNC_DECLS:
-                helper_id[d.fn_id] = lf.function
+                helper_id[(d.fi.rel, d.fn_id)] = lf.function
+                ranges.setdefault(d.fi.rel, []).append(_decl_lines(d))
             else:
-                ranges.setdefault(key, []).append((lf.start_line, lf.end_line))
-    flows, fe_limited, _diags = frontend_taint.analyze_scan(root, dirs, only, index=ix)
+                ranges.setdefault(d.fi.rel, []).append((lf.start_line, lf.end_line))
+    live = [d for d in ix.decls if not _skipped(d.fi.rel, skip)]
+    excluded_files: list[str] = []
+    for d in live:
+        key = (d.fi.rel, _decl_lines(d)[0])
+        if d.node.type in _FUNC_DECLS and key not in known and key not in limited_keys:
+            if d.fi.rel not in excluded_files:
+                excluded_files.append(d.fi.rel)
+    for d in live:
+        key = (d.fi.rel, _decl_lines(d)[0])
+        if key in limited_keys:
+            continue
+        if d.fi.rel in excluded_files:
+            full.add(key)
+            ranges.setdefault(d.fi.rel, []).append(_decl_lines(d))
+            names.setdefault(key, []).append(_name(d.fn_id or d.name, d.fi.rel, key[1]))
+        elif d.fn_id and key in known:
+            helper_id[(d.fi.rel, d.fn_id)] = known[key]
+    rest = {(d.fi.rel, _decl_lines(d)[0]) for d in live} - full
+    rest_names = [_name(d.fn_id or d.name, d.fi.rel, _decl_lines(d)[0]) for d in live
+                  if (d.fi.rel, _decl_lines(d)[0]) in rest]
+    full_names = [n for k in sorted(names) for n in names[k]]
+    notes: list[str] = []
+    incomplete = False
+
+    # -- flows
+    flows: list = []
+    fe_limited: list = []
+    try:
+        if full:
+            flows, fe_limited, _diags = frontend_taint.analyze_scan(root, None, full, index=ix)
+    except Exception as ex:
+        notes.append(f"single-function flow checks failed for limited functions: {ex} (not analysed: "
+                     f"{_listed(full_names + rest_names if rest else full_names)})")
+        incomplete = True
+        flows = []
+        rest = set() if rest else rest
     for x in fe_limited:
         if x["reason"] == "analysis failed" or x.get(frontend_taint._DROPPED):
-            missed.extend(lf_of.get((x["file"], x["start_line"]), []))
-    failed_objs: list = []
-    structs, responses = frontend_objects.extract_objects(root, dirs, index=ix, only=only, failed=failed_objs)
-    for key in failed_objs:
-        missed.extend(lf_of.get(key, []))
-    spans = [(x.file, x.start_line, x.end_line) for x in lims]
-    responses = [r for r in responses
-                 if any(r["file"] == f and lo <= r["line"] <= hi for f, lo, hi in spans)]
-    for r in responses:
-        r["function"] = helper_id.get(r["function"])
+            for n in names.get((x["file"], x["start_line"]), []):
+                miss(n)
+    unproven: list = []
+    if rest:
+        try:
+            more, _l, _d = frontend_taint.analyze_scan(root, None, rest, index=ix)
+            have = {(f.cls, f.sink.file, f.sink.line) for f in facts.flows}
+            unproven = [fl for fl in more if fl["source"]["kind"] == "unproven"
+                        and (fl["class"], fl["sink"]["file"], fl["sink"]["line"]) not in have]
+        except Exception as ex:
+            notes.append(f"single-function flow checks failed for the other functions: {ex} (not analysed: "
+                         f"{_listed(rest_names)})")
+            incomplete = True
+
+    # -- objects (structs and responses of the full set; persisted over the whole index)
+    structs: list = []
+    responses: list = []
+    if full:
+        failed_objs: list = []
+        pos = {(s.file, s.line) for s in facts.structs.values() if s.persisted}
+        extra = {(pkg.dir, name) for pkg in ix.pkgs.values() for name, (spec, fi) in pkg.types.items()
+                 if (fi.rel, _line(spec)) in pos}
+        try:
+            structs, responses = frontend_objects.extract_objects(
+                root, None, index=ix, only=full, failed=failed_objs, persist_all=True, persisted_extra=extra)
+        except Exception as ex:
+            notes.append(f"single-function object checks failed for limited functions: {ex} (responses and "
+                         f"structs not analysed: {_listed(full_names)})")
+            incomplete = True
+        for key in failed_objs:
+            for n in names.get(key, []):
+                miss(n)
+        spans = [(f, lo, hi) for f, rs in ranges.items() for lo, hi in rs]
+        responses = [r for r in responses if any(r["file"] == f and lo <= r["line"] <= hi for f, lo, hi in spans)]
+        for r in responses:
+            r["function"] = helper_id.get((r["file"], r["function"]))
+
+    # -- merge: the helper's ids for functions and structs
+    struct_ids: dict[str, str] = {}
+    by_pos = {(s.file, s.line): s.id for s in facts.structs.values()}
+    for pkg in ix.pkgs.values():
+        for name, (spec, fi) in pkg.types.items():
+            sid = by_pos.get((fi.rel, _line(spec)))
+            if sid:
+                struct_ids[f"{pkg.dir}.{name}"] = sid
     keep = []
     for fl in flows:
+        sink = fl["sink"]
+        if any(sink["file"] == f and lo <= sink["line"] <= hi for f, lo, hi in
+               [(f, lo, hi) for f, rs in ranges.items() for lo, hi in rs]):
+            keep.append(fl)
+    for fl in keep + unproven:
         for end in ("source", "sink"):
             pt = fl[end]
-            pt["function"] = helper_id.get(pt["function"])
-        keep.append(fl)
-    if ranges:
-        # a package-level declaration can hold specs the helper did finish: only the limited ones count
-        inside = [fl for fl in keep if fl["sink"]["function"] is not None
-                  or any(lo <= fl["sink"]["line"] <= hi
-                         for k, rs in ranges.items() if k[0] == fl["sink"]["file"] for lo, hi in rs)]
-        keep = inside
-    notes = []
-    notes.append(f"taint limited to single functions for {len(lims)} function(s) in: " + _listed(dirs))
-    miss_names = []
-    for lf in missed:
-        name = f"{lf.function} ({lf.file}:{lf.start_line})"
-        if name not in miss_names:
-            miss_names.append(name)
-    if miss_names:
-        notes.append(f"single-function checks could not analyse {len(miss_names)} limited function(s) "
-                     f"(not analysed): {_listed(miss_names)}")
-    return Rerun(keep, notes, bool(miss_names), structs, responses)
+            pt["function"] = helper_id.get((pt["file"], pt["function"]))
+        if fl["type"] is not None:
+            fl["type"] = struct_ids.get(fl["type"], fl["type"])
+    keep += unproven
+
+    if lims:
+        dirs = sorted({x.file.rpartition("/")[0] or "." for x in lims})
+        notes.insert(0, f"taint limited to single functions for {len(lims)} function(s) in: {_listed(dirs)}; "
+                        f"limited functions: {_listed([_name(x.function, x.file, x.start_line) for x in lims])}. "
+                        + _NOT_FOLLOWED)
+    if excluded_files:
+        notes.append(f"Go files excluded from the build or not loaded by the helper ({len(excluded_files)}): "
+                     f"{_listed(excluded_files)}; they were analysed by the front end only and their routes are "
+                     "not listed. " + _NOT_FOLLOWED)
+    if missed:
+        notes.append(f"single-function checks could not analyse {len(missed)} limited function(s) "
+                     f"(not analysed): {_listed(missed)}")
+    return Rerun(keep, notes, incomplete or bool(missed), structs, responses)
 
 
 def _fe_facts(flows=(), structs=(), responses=()) -> Facts:
@@ -276,16 +379,15 @@ def prepare(target: Path, allow_degraded: bool) -> GoModel:
                 "Go modules analysed without the helper (load failed): "
                 f"{', '.join(failed)}; their findings are marked REVIEW.",
             )
-        if facts.limited_functions:
-            try:
-                rr = _rerun_limited(root, facts.limited_functions)
-                facts = _add_rerun_objects(facts, rr)
-                rerun_notes_all.extend(rr.notes)
-                if rr.incomplete:
-                    degraded = _combine(degraded, _INCOMPLETE)
-            except Exception as ex:
-                rerun_notes_all.append(f"single-function checks failed for limited functions: {ex}")
+        try:
+            rr = _rerun(root, facts, dirs)
+            facts = _add_rerun_objects(facts, rr)
+            rerun_notes_all.extend(rr.notes)
+            if rr.incomplete:
                 degraded = _combine(degraded, _INCOMPLETE)
+        except Exception as ex:
+            rerun_notes_all.append(f"single-function checks failed for limited functions: {ex}")
+            degraded = _combine(degraded, _INCOMPLETE)
         if dirs:
             try:
                 fe = load_facts(frontend_ts.extract_facts(root, dirs))

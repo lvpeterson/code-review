@@ -1778,19 +1778,29 @@ class DeclAnalyzer:
         selects = bool(re.search(r"\.(Select|Omit)\(", chain))
         for pos in self._positions(row["args"], len(args), None):
             a = _strip(args[pos])
-            if a is None or a.type != "identifier" or _t(a) not in self.bound:
+            if a is None:
                 continue
-            name = _t(a)
-            tr = self.underlying(self.type_of(a))
             ty: str | None = None
+            tr = self.underlying(self.type_of(a))
             if tr is not None and tr.kind == "map":
                 ty = "map"
             elif tr is not None and tr.kind == "local":
                 ty = f"{tr.a}.{tr.b}"
-            for o in self.bound[name]:
+            bound = self.bound.get(_t(a), ()) if a.type == "identifier" and _t(a) in self.bound else ()
+            for o in bound:
                 info = Info((), False)
                 self._emit("model_write", o, info, self._point(n, self.api_name(c, row), pos),
                            selects or ty is None or c.name_only, None, type_=ty)
+            if bound:
+                continue
+            # The value written comes from a parameter (also a callback's) or a call result this function
+            # cannot trace: whoever calls it may pass a request body (an unproven flow). A field copied
+            # out of another value is not reported here.
+            for (o, _cl), info in self.ev(args[pos]).items():
+                if o.kind == "unproven" and o.api.startswith(("parameter ", "result of ")):
+                    self._emit("model_write", o, info, self._point(n, self.api_name(c, row), pos),
+                               True, None, type_=ty)
+                    break
 
 
 # --------------------------------------------------------------------------
