@@ -398,7 +398,7 @@ func (c *ctx) followStructs(v ssa.Value) (out []*types.Named, unresolved bool) {
 				follow(e, depth)
 			}
 		case *ssa.MakeMap:
-			if x.Referrers() == nil {
+			if x.Referrers() == nil || c.contentsEscape(x, 0) {
 				unresolved = true
 				return
 			}
@@ -412,7 +412,7 @@ func (c *ctx) followStructs(v ssa.Value) (out []*types.Named, unresolved bool) {
 			}
 		case *ssa.Slice:
 			al, ok := x.X.(*ssa.Alloc)
-			if !ok {
+			if !ok || c.contentsEscape(x, 0) {
 				unresolved = true
 				return
 			}
@@ -438,6 +438,97 @@ func (c *ctx) followStructs(v ssa.Value) (out []*types.Named, unresolved bool) {
 		out = append(out, set[id])
 	}
 	return out, unresolved
+}
+
+// contentsEscape reports whether a map or slice value may be changed, or its contents read by someone else, in a
+// way the walk of its literal cannot see: it is passed to a call that is not a serializer or a read-only builtin,
+// stored, captured by a closure, sent, returned, placed inside another value, or used in any other way that is
+// not a plain read. Writing an element in place (a map update or an indexed store) and passing it to a
+// serializer, directly or through a conversion to an interface, are the quiet uses.
+func (c *ctx) contentsEscape(v ssa.Value, depth int) bool {
+	if depth > maxWalk {
+		return true
+	}
+	refs := v.Referrers()
+	if refs == nil {
+		return false
+	}
+	for _, r := range *refs {
+		switch x := r.(type) {
+		case *ssa.DebugRef, *ssa.Lookup, *ssa.Range:
+		case *ssa.MapUpdate:
+			if x.Value == v || x.Key == v { // the value is itself stored into a map
+				return true
+			}
+		case *ssa.MakeInterface:
+			if c.contentsEscape(x, depth+1) {
+				return true
+			}
+		case *ssa.ChangeType:
+			if c.contentsEscape(x, depth+1) {
+				return true
+			}
+		case *ssa.ChangeInterface:
+			if c.contentsEscape(x, depth+1) {
+				return true
+			}
+		case *ssa.Convert:
+			if c.contentsEscape(x, depth+1) {
+				return true
+			}
+		case *ssa.Phi:
+			if c.contentsEscape(x, depth+1) {
+				return true
+			}
+		case *ssa.Slice:
+			// the slice of a local array: its own uses are looked at by the caller; a slice of a slice
+			if _, isAlloc := x.X.(*ssa.Alloc); !isAlloc && c.contentsEscape(x, depth+1) {
+				return true
+			}
+		case *ssa.IndexAddr, *ssa.Field, *ssa.FieldAddr, *ssa.Index:
+			// an element of a slice literal: its write is read by arrayElements
+		case ssa.CallInstruction:
+			if !c.readOnlyUse(x, v) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// readOnlyUse reports whether a call that receives a map or slice only reads it: a serializer of the catalog, a
+// log call, or the builtins len, cap and delete.
+func (c *ctx) readOnlyUse(call ssa.CallInstruction, v ssa.Value) bool {
+	cc := call.Common()
+	if _, isGo := call.(*ssa.Go); isGo {
+		return false
+	}
+	if b, ok := cc.Value.(*ssa.Builtin); ok {
+		switch b.Name() {
+		case "len", "cap", "delete", "print", "println":
+			return true
+		}
+		return false
+	}
+	if cc.IsInvoke() && cc.Value == v {
+		return false
+	}
+	n := c.calleeOf(cc)
+	if !n.ok {
+		return false
+	}
+	t := &c.t.Taint
+	if len(t.MatchAll("serializers", n.pkg, n.recv, n.name)) > 0 {
+		return true
+	}
+	for _, row := range t.MatchAll("sinks", n.pkg, n.recv, n.name) {
+		if row.Class == "log" {
+			return true
+		}
+	}
+	return false
 }
 
 // staticStructs adds the module structs a type stands for (through pointers, slices, arrays, maps and
@@ -521,7 +612,9 @@ func (c *ctx) hiddenField(t types.Type) bool {
 			return inField
 		case *types.Named:
 			if st, ok := x.Underlying().(*types.Struct); ok {
-				if !c.modPkgs[x.Obj().Pkg()] || seen[x] {
+				// the standard library is exempt (time.Time and the like); a struct of the module or of
+				// any other package is followed
+				if pk := x.Obj().Pkg(); pk == nil || (!c.modPkgs[pk] && isStdPath(pk.Path())) || seen[x] {
 					return false
 				}
 				seen[x] = true
