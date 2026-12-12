@@ -6,7 +6,7 @@ from checks import idor as idor_checks
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.registry import register
-from languages.go import rules_auth
+from languages.go import rules_auth, rules_taint
 from languages.go.auth import AuthVerdict, resolve
 from languages.go.dangerous_sinks import detect_dangerous_sinks
 from languages.go.facts import RouteFact
@@ -55,6 +55,8 @@ class GoAnalyzer(BaseFrameworkAnalyzer):
         model = get_model(self.target_path)
         findings = rules_auth.check(
             model, self._triples, self.framework, self._orphans, self._is_owner(model))
+        findings += rules_taint.check(
+            model, self._triples, self.framework, self._orphans, self._is_owner(model))
         findings += idor_checks.check_id_param_routes(routes)
         # Interim (removed in Plan 2): the dangerous-sink scan runs once per
         # scan, from whichever Go analyzer runs first.
@@ -69,6 +71,8 @@ class GoAnalyzer(BaseFrameworkAnalyzer):
         result.notes = list(model.notes) + [
             f"Go {fw} routes reported under {self.framework} (framework not detected)"
             for fw in self._orphans]
+        if self._is_owner(model):
+            result.notes += rules_taint.notes(model)
         result.degraded = model.degraded
         return result
 

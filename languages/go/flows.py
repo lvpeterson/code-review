@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 from languages.go.facts import Facts, Flow, RouteFact
 
 # A flow of one of these classes is judged by the same rule as the first one (see the plan's rule tables).
@@ -88,13 +90,76 @@ def _quality(f: Flow) -> tuple:
     )
 
 
+def _group_key(f: Flow) -> tuple:
+    return (_rule_key(f), f.sink.file, f.sink.line, f.sink.api)
+
+
 def select(flows: list[Flow]) -> list[tuple[Flow, int]]:
     """One flow per (rule key, sink file, sink line, sink api), with the number of others merged."""
     groups: dict[tuple, list[Flow]] = {}
     for f in flows:
-        groups.setdefault((_rule_key(f), f.sink.file, f.sink.line, f.sink.api), []).append(f)
+        groups.setdefault(_group_key(f), []).append(f)
     out = []
     for key in sorted(groups, key=lambda k: (k[1], k[2], k[3], repr(k[0]))):
         members = groups[key]
         out.append((min(members, key=_quality), len(members) - 1))
     return out
+
+
+# --------------------------------------------------------------------------
+# Shared by the taint rules (rules_taint) and the object rules (rules_object)
+
+class Selected(NamedTuple):
+    flow: Flow
+    merged: int       # other flows folded into this one
+    shell: bool       # this flow or a merged one reaches a shell
+
+
+def selection(model) -> list[Selected]:
+    """`select` over ALL flows of the model, once per model (cached in model.cache). Every rules
+    module reads this list, so a flow is chosen the same way whichever analyzer reports it."""
+    cached = model.cache.get("flow_selection")
+    if cached is not None:
+        return cached
+    flows = model.facts.flows
+    shell_keys = {_group_key(f) for f in flows if f.detail == "shell"}
+    out = [Selected(f, n, f.detail == "shell" or _group_key(f) in shell_keys)
+           for f, n in select(flows)]
+    model.cache["flow_selection"] = out
+    return out
+
+
+def flow_route(f: Flow, facts: Facts) -> RouteFact | None:
+    """The route of a flow: that of its source, else that of its sink."""
+    return route_for(f.source, facts) or route_for(f.sink, facts)
+
+
+def where(p) -> str:
+    return f"{p.api} at {p.file}:{p.line}"
+
+
+def path_text(f: Flow) -> str:
+    """The flow as text: source, every hop as file:line, sink."""
+    hops = " -> ".join(f"{h.file}:{h.line} ({h.note})" for h in f.hops)
+    return (f"Source: {where(f.source)}. "
+            + (f"Path: {hops}. " if hops else "Path: the value reaches the sink directly. ")
+            + f"Sink: {where(f.sink)}.")
+
+
+_CAUSE_TEXT = {
+    "name": "a call was matched by name only, not by type",
+    "via_unknown": "the value passes through a call that could not be analysed",
+    "unproven": "untrusted input was not proven to reach the sink",
+    "content_type_unknown": "the response content type could not be determined",
+}
+
+
+def review_text(model, f: Flow) -> str:
+    """Why a flow is REVIEW, as one sentence ('' when it is proven)."""
+    why = ([f"the analysis is degraded ({model.degraded})"] if model.degraded else [])
+    why += [_CAUSE_TEXT[c] for c in review_causes(f) if c in _CAUSE_TEXT]
+    return ("REVIEW, verify by hand: " + "; ".join(why) + ".") if why else ""
+
+
+def is_review(model, f: Flow) -> bool:
+    return bool(model.degraded) or bool(review_causes(f))
