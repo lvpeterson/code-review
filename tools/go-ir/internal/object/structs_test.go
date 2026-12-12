@@ -31,7 +31,7 @@ func TestFixtureStructs(t *testing.T) {
 		m + "Address | Address | persisted=false res=type | City json=city jh=false bh=false ref=- emb=false",
 		m + "Profile | Profile | persisted=false res=type | Address json=address jh=false bh=false ref=" + m + "Address emb=false; Owner json=owner jh=false bh=false ref=" + m + "User emb=false; Tags json=tags jh=false bh=false ref=" + m + "Tag emb=false",
 		m + "Tag | Tag | persisted=false res=type | Label json=label jh=false bh=false ref=- emb=false",
-		m + "User | User | persisted=true res=name | Model json=- jh=false bh=false ref=- emb=true; Name json=name jh=false bh=false ref=- emb=false; Email json=email jh=false bh=false ref=- emb=false; OwnerID json=owner_id jh=false bh=false ref=- emb=false; Role json=role jh=false bh=false ref=- emb=false; Secret json=- jh=true bh=true ref=- emb=false",
+		m + "User | User | persisted=true res=name | Model json=- jh=false bh=false ref=- emb=true; Name json=name jh=false bh=false ref=- emb=false; Email json=email jh=false bh=false ref=- emb=false; OwnerID json=owner_id jh=false bh=false ref=- emb=false; Role json=role jh=false bh=false ref=- emb=false; PasswordHash json=password_hash jh=false bh=false ref=- emb=false; Secret json=- jh=true bh=true ref=- emb=false",
 		m + "UserInput | UserInput | persisted=false res=type | Name json=name jh=false bh=false ref=- emb=false; Email json=email jh=false bh=false ref=- emb=false; Role json=role jh=false bh=true ref=- emb=false",
 	}
 	var got []string

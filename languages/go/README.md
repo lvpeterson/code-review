@@ -108,6 +108,9 @@ functions are named in the notes too, with those that gave no flows marked "not 
   route using them gets `REVIEW`); ssh; the coder/nhooyr websocket package; fiber v3 client APIs other than
   Get, Post, Put, Patch, Delete and Head; fasthttp response writers and `RequestCtx` fields have no rows.
 - A Go module with no web framework gets no Go rules at all.
+- With the helper, a value that is neither proven to come from a request nor a constant (such as the parameter of
+  a function nothing in the program calls) is not a source; the degraded front end reports it as `REVIEW`. The
+  retired CMD-001, PATH-001 and SSRF-001 reported such calls.
 - GO-AUTHZ-005 follows embedded structs, not structs nested through a named field; GO-AUTHZ-006 follows
   nesting up to 3 levels only; an embedded type from a library (such as `gorm.Model`) is not read.
 - A route whose id is read by a helper function (not the handler) has no flow attributed to it, so it gets

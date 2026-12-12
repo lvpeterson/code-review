@@ -10,6 +10,7 @@ type User struct {
 	Email   string `json:"email"`
 	OwnerID string `json:"owner_id"`
 	Role    string `json:"role"`
+	PasswordHash string `json:"password_hash"`
 	Secret  string `json:"-"`
 }
 
