@@ -217,7 +217,7 @@ func (c *ctx) structsAndResponses() ([]facts.Struct, []facts.Response, []string)
 		if a.API != b.API {
 			return a.API < b.API
 		}
-		return a.Type < b.Type
+		return strOrEmpty(a.Type) < strOrEmpty(b.Type)
 	})
 	var notes []string
 	if s.unknown > 0 {
@@ -274,7 +274,10 @@ func (s *scan) call(fn *ssa.Function, call ssa.CallInstruction) {
 		for _, v := range argValues(cc, n, row.Args) {
 			named, unresolved := s.c.followStructs(v)
 			if unresolved {
+				// a value whose struct cannot be named (an interface parameter, an any field, a type
+				// parameter): one response with a null type per call site, so a rule can judge it
 				s.unknown++
+				s.addResponse(fn, call, n, nil)
 			}
 			for _, nm := range named {
 				s.addRoot(nm, "")
@@ -299,16 +302,22 @@ func (s *scan) addRoot(n *types.Named, format string) {
 	}
 }
 
+// addResponse records a response; nm is nil when the type of the value cannot be named.
 func (s *scan) addResponse(fn *ssa.Function, call ssa.CallInstruction, n callee, nm *types.Named) {
 	file, line := s.c.point(call)
-	id := structID(nm)
+	var tp *string
+	id := ""
+	if nm != nil {
+		id = structID(nm)
+		tp = &id
+	}
 	key := file + "|" + errf("%08d", line) + "|" + n.api + "|" + id
 	fid, cl := s.c.declPoint(fn)
 	res := "type"
 	if n.stub {
 		res = "name"
 	}
-	s.responses[key] = facts.Response{API: n.api, File: file, Line: line, Function: fid, ClosureLine: cl, Type: id, Resolution: res}
+	s.responses[key] = facts.Response{API: n.api, File: file, Line: line, Function: fid, ClosureLine: cl, Type: tp, Resolution: res}
 }
 
 // bindFormat names the encoding a bind call reads, from its package and name.
@@ -368,6 +377,9 @@ func (c *ctx) followStructs(v ssa.Value) (out []*types.Named, unresolved bool) {
 		if depth > valueLevels {
 			unresolved = true
 			return
+		}
+		if c.hiddenField(v.Type()) {
+			unresolved = true
 		}
 		if !c.staticStructs(v.Type(), set) {
 			return
@@ -449,10 +461,20 @@ func (c *ctx) staticStructs(t types.Type, set map[string]*types.Named) bool {
 					}
 					set[structID(o)] = o
 				}
+				// a generic envelope stands for what it is instantiated with
+				if targs := n.TypeArgs(); targs != nil {
+					for i := 0; i < targs.Len(); i++ {
+						walk(targs.At(i), depth+1)
+					}
+				}
 				return
 			}
 		}
 		switch u := t.Underlying().(type) {
+		case *types.Struct: // an anonymous struct
+			for i := 0; i < u.NumFields(); i++ {
+				walk(u.Field(i).Type(), depth+1)
+			}
 		case *types.Pointer:
 			walk(u.Elem(), depth+1)
 		case *types.Slice:
@@ -464,11 +486,69 @@ func (c *ctx) staticStructs(t types.Type, set map[string]*types.Named) bool {
 		case *types.Chan:
 			walk(u.Elem(), depth+1)
 		case *types.Interface:
-			need = true
+			if !isErrorType(t) { // an error holds no stored struct
+				need = true
+			}
 		}
 	}
 	walk(t, 0)
 	return need
+}
+
+// hiddenField reports whether a struct reachable from t (a module struct, an anonymous struct or a generic
+// instance, down to structLevels levels) has a field whose type is an interface other than error, or a type
+// parameter: the value in it cannot be named, so a stored struct may travel inside it. An interface that is
+// t itself or the element of a plain container is not looked at here: the value walk of followStructs
+// follows those.
+func (c *ctx) hiddenField(t types.Type) bool {
+	seen := map[*types.Named]bool{}
+	var walk func(t types.Type, inField bool, depth int) bool
+	structHidden := func(st *types.Struct, depth int) bool {
+		if depth > structLevels {
+			return false
+		}
+		for i := 0; i < st.NumFields(); i++ {
+			if walk(st.Field(i).Type(), true, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	walk = func(t types.Type, inField bool, depth int) bool {
+		t = types.Unalias(t)
+		switch x := t.(type) {
+		case *types.TypeParam:
+			return inField
+		case *types.Named:
+			if st, ok := x.Underlying().(*types.Struct); ok {
+				if !c.modPkgs[x.Obj().Pkg()] || seen[x] {
+					return false
+				}
+				seen[x] = true
+				return structHidden(st, depth)
+			}
+			if _, ok := x.Underlying().(*types.Interface); ok {
+				return inField && !isErrorType(t)
+			}
+			return walk(x.Underlying(), inField, depth)
+		case *types.Struct:
+			return structHidden(x, depth)
+		case *types.Interface:
+			return inField && !isErrorType(t)
+		case *types.Pointer:
+			return walk(x.Elem(), inField, depth)
+		case *types.Slice:
+			return walk(x.Elem(), inField, depth)
+		case *types.Array:
+			return walk(x.Elem(), inField, depth)
+		case *types.Map:
+			return walk(x.Elem(), inField, depth)
+		case *types.Chan:
+			return walk(x.Elem(), inField, depth)
+		}
+		return false
+	}
+	return walk(t, false, 0)
 }
 
 // buildStructs lists the roots and the structs their fields refer to, three levels down.
@@ -629,4 +709,11 @@ func (s *scan) fromStub(t types.Type) bool {
 	}
 	walk(t, 0)
 	return found
+}
+
+func strOrEmpty(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }

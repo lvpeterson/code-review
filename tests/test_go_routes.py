@@ -6,6 +6,7 @@ from languages.go.auth import AuthVerdict, resolve
 from languages.go.facts import load_facts
 from languages.go.routes import display_methods, full_path, to_route
 from languages.go.tables import load_tables
+from tests import go_fake
 from tests.test_go_auth import facts, ref, route, router
 
 
@@ -131,7 +132,7 @@ def _fake_helper(monkeypatch, doc, degraded_dirs=(), reason=None):
     from pathlib import Path
     outcome = helper.PreflightOutcome(Path("go-ir"), "go", list(degraded_dirs), reason)
     monkeypatch.setattr(model, "preflight", lambda target, allow: outcome)
-    monkeypatch.setattr(model, "run_facts", lambda out, target: doc)
+    monkeypatch.setattr(model, "run_facts", lambda out, target: go_fake.with_functions(doc, target))
 
 
 def test_model_notes_unresolved_and_unrecognised(tmp_path, monkeypatch):
@@ -261,7 +262,7 @@ def test_limited_function_gets_front_end_flow_with_helper_id(tmp_path, monkeypat
     assert f.sink.function == "example.test/app.limited"
     assert f.source.function == "example.test/app.limited"
     assert m.degraded is None
-    assert "taint limited to single functions for 1 function(s) in: ." in m.notes
+    assert any(n.startswith("taint limited to single functions for 1 function(s) in: .;") for n in m.notes)
 
 
 def test_function_that_is_not_limited_gets_no_front_end_flow(tmp_path, monkeypatch):
@@ -302,7 +303,8 @@ def test_rerun_failure_notes_and_degrades(tmp_path, monkeypatch):
         raise RuntimeError("kaput")
     monkeypatch.setattr(model.frontend_taint, "analyze_scan", boom)
     m = model.prepare(tmp_path, allow_degraded=False)
-    assert "single-function checks failed for limited functions: kaput" in m.notes
+    assert any(n.startswith("single-function flow checks failed for limited functions: kaput")
+               and "example.test/app.limited (main.go:10)" in n for n in m.notes)
     assert m.degraded == _INCOMPLETE
 
 
@@ -325,7 +327,7 @@ def test_note_truncates_directories_after_ten(tmp_path, monkeypatch):
     m = model.prepare(tmp_path, allow_degraded=False)
     note = next(n for n in m.notes if n.startswith("taint limited"))
     assert note.startswith("taint limited to single functions for 13 function(s) in: d00, d01")
-    assert "d09" in note and "d10" not in note and note.endswith("and 3 more")
+    assert "d09 and 3 more;" in note and "d10" not in note.split(";")[0]
     assert m.degraded is None
 
 
@@ -481,7 +483,10 @@ def test_front_end_work_cap_keeps_flows_and_does_not_degrade(tmp_path, monkeypat
     monkeypatch.setattr(ft.DeclAnalyzer, "solve", capped)
     m = model.prepare(tmp_path, allow_degraded=False)
     monkeypatch.setattr(ft.DeclAnalyzer, "solve", real)
-    assert m.degraded is None and {f.sink.line for f in m.facts.flows} == {11}
+    assert m.degraded is None
+    # the capped limited function keeps its request flow; the helper-analysed one, which the cap also hit,
+    # gets an unproven flow because the helper has none there
+    assert {(f.sink.line, f.source.kind) for f in m.facts.flows} == {(11, "request"), (11, "unproven"), (15, "unproven")}
 
 
 def test_limited_init_in_a_second_file_is_rerun(tmp_path, monkeypatch):
@@ -494,3 +499,16 @@ def test_limited_init_in_a_second_file_is_rerun(tmp_path, monkeypatch):
     m = model.prepare(tmp_path, allow_degraded=False)
     assert [(f.sink.file, f.sink.line) for f in m.facts.flows] == [("other.go", 11)]
     assert m.degraded is None
+
+
+@pytest.mark.parametrize("path,names", [
+    ("/tail/{orderId...}", ["orderId"]), ("/star/*file_id", ["file_id"]),
+    ("/req/{id:[0-9]{3}}", ["id"]), ("/c/{id:[a-f0-9]{8}}", ["id"]),
+    ("/a/{x}/b/{y...}", ["x", "y"]), ("/f/{$}", []), ("/s/{$}/{id}", ["id"]),
+    ("/e/:id?", ["id"]), ("/e/:order_id<int>/:slug", ["order_id", "slug"]),
+    ("/f/:file.:ext", ["file", "ext"]), ("/w/*", []), ("/w/+", []), ("/g/:a/*rest", ["a", "rest"]),
+    ("/h/{id:[0-9]+}/x/{n}", ["id", "n"]), ("/open/{id", ["id"]), ("/plain/path", []),
+    ("/u/:id<regex(\\d+)>", ["id"])])
+def test_go_path_param_names(path, names):
+    from languages.go.routes import path_param_names
+    assert path_param_names(path) == names

@@ -53,7 +53,11 @@ def test_model_write_findings(findings):
 
 
 def test_response_findings(findings):
-    r = _by(findings, "GO-AUTHZ-006")
+    allr = _by(findings, "GO-AUTHZ-006")
+    # RespAny (resp.go:42) writes a value of unknown type: one REVIEW at that call site
+    unk = [f for f in allr if f.file == "ginapp/resp.go" and f.line == 42]
+    assert len(unk) == 1 and unk[0].confidence == "REVIEW" and "could not be determined" in unk[0].description
+    r = [f for f in allr if f not in unk]
     assert r and all("PasswordHash" in f.description for f in r)
     assert all("Secret" not in f.description for f in r)    # json:"-" is exempt
     direct = [f for f in r if f.file == "ginapp/resp.go" and f.line == 14]

@@ -72,9 +72,13 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
   as proof), `compare` and `query` are let through unless the flow has a REVIEW cause (matched by name, through
   an unanalysed call, unproven source). Several routes often share one repository call: the finding names the
   other routes (at most 10) whose own flow is reportable or REVIEW. Every route with an id-like path, query or
-  body parameter is accounted for: with no `object_id` flow at all (handler not resolved, handler limited, or the
-  id never seen reaching a modelled data access) it gets one `REVIEW` finding saying which. Data layers the
-  scanner does not model look exactly like the last case.
+  body parameter is accounted for parameter by parameter: a parameter is covered when a flow of the route has a
+  source name equal to it (case, `_` and `-` ignored; a flow with an unknown name covers a parameter only when
+  the route has a single id-like one). Uncovered parameters (handler not resolved, handler limited, or the id
+  never seen reaching a modelled data access) give one `REVIEW` finding on the route naming them. Data layers
+  the scanner does not model look exactly like the last case. Path parameters are read with a Go-only
+  extractor (`{name}`, `{name...}`, `{name:regex}`, `:name`, `:name?`, `:name<int>`, `*name`). A handler
+  served by several routes accounts for all of them, and the finding lists the other routes.
 - **GO-AUTHZ-005** (medium) -- a request body bound to a struct (embedded structs included) with a field that is
   not excluded from binding and is named `Role*`, `IsAdmin`, `Admin`, `Permissions`, `Balance`, `OwnerID`,
   `UserID`, `Verified` or `Password*`; a bind into a map is always reported; a struct missing from the facts is
@@ -82,7 +86,12 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
 - **GO-AUTHZ-006** (medium) -- a response whose struct is stored (`persisted`), or that nests a stored struct
   within 3 levels, with a field that is not hidden from JSON and is named `Password*`, `*Hash`, `*Token`,
   `*Secret` or `APIKey`. One finding per (response, struct), naming the fields. A struct missing from the
-  facts is `REVIEW`. A DTO that is not stored is not reported.
+  facts is `REVIEW`. A DTO that is not stored is not reported. A response whose type the helper cannot name
+  (an interface parameter such as `writeJSON(w, v any)`, an `any` field or a type parameter inside a known
+  response struct, down to 3 levels) has a null type and gives one `REVIEW` finding per call site; generic
+  envelopes are resolved through their type arguments, anonymous structs are followed, and values that
+  cannot hold a stored struct (constants, strings, numbers, maps of those, errors) give nothing. In an XML
+  response `json:"-"` hides nothing.
 
 All three map to Web 2025/2021 A01 and API1 (003) or A06/A04 and API3 (005, 006). Ownership is as for the taint
 rules: the analyzer of a route reports its findings; the first analyzer also reports those without a route.
@@ -108,13 +117,13 @@ functions are named in the notes too, with those that gave no flows marked "not 
   route using them gets `REVIEW`); ssh; the coder/nhooyr websocket package; fiber v3 client APIs other than
   Get, Post, Put, Patch, Delete and Head; fasthttp response writers and `RequestCtx` fields have no rows.
 - A Go module with no web framework gets no Go rules at all.
-- With the helper, a value that is neither proven to come from a request nor a constant (such as the parameter of
-  a function nothing in the program calls) is not a source; the degraded front end reports it as `REVIEW`. The
-  retired CMD-001, PATH-001 and SSRF-001 reported such calls.
+- A sink the helper proved safe through all its callers can still be `REVIEW`: the front end runs over every
+  function and keeps its unproven flows where the helper has none at that sink.
 - GO-AUTHZ-005 follows embedded structs, not structs nested through a named field; GO-AUTHZ-006 follows
   nesting up to 3 levels only; an embedded type from a library (such as `gorm.Model`) is not read.
 - A route whose id is read by a helper function (not the handler) has no flow attributed to it, so it gets
   the "no object access seen" `REVIEW` as well as the flow's own finding.
+- `any` fields of a response struct deeper than 3 levels are not looked at.
 
 ## Known gaps after Plan 1
 

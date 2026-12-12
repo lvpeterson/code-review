@@ -98,3 +98,52 @@ def to_route(rf: RouteFact, facts: Facts, verdict: "AuthVerdict", degraded: bool
         source_end_line=fn.end_line if fn else None,
         meta=meta,
     )
+
+
+_PARAM_NAME = re.compile(r"[A-Za-z_][\w-]*")
+_COLON_NAME = re.compile(r"[A-Za-z_]\w*")
+
+
+def path_param_names(path: str) -> list[str]:
+    """Parameter names of a Go route path, in order. Handles ``{name}``, ``{name...}``, ``{name:regex}``
+    (balanced braces, so a regex with ``{3}`` is one parameter), ``{$}`` (no parameter), ``:name`` with
+    echo and fiber suffixes (``:id?``, ``:id<int>``) and gin's ``*name`` catch-all. An unnamed ``*`` or
+    ``+`` is not a parameter. Unlike ``core.paths``, which other languages share."""
+    names: list[str] = []
+    i, n = 0, len(path)
+    while i < n:
+        c = path[i]
+        if c == "{":
+            depth, j = 1, i + 1
+            while j < n and depth:
+                depth += (path[j] == "{") - (path[j] == "}")
+                j += 1
+            inner = path[i + 1:j - 1] if depth == 0 else path[i + 1:]
+            m = _PARAM_NAME.match(inner.lstrip("*"))
+            if m:
+                names.append(m.group(0))
+            i = j
+        elif c == ":" and i + 1 < n:
+            m = _COLON_NAME.match(path, i + 1)
+            if m:
+                names.append(m.group(0))
+                i = m.end()
+                if i < n and path[i] == "<":          # fiber constraint: skip to the closing '>'
+                    depth = 0
+                    while i < n:
+                        depth += (path[i] == "<") - (path[i] == ">")
+                        i += 1
+                        if depth == 0:
+                            break
+            else:
+                i += 1
+        elif c == "*" and i + 1 < n:
+            m = _COLON_NAME.match(path, i + 1)
+            if m:
+                names.append(m.group(0))
+                i = m.end()
+            else:
+                i += 1
+        else:
+            i += 1
+    return names

@@ -570,3 +570,136 @@ def test_no_retired_id_in_a_degraded_go_scan(tmp_path, monkeypatch):
 def test_no_retired_id_in_a_hand_built_helper_result(tmp_path):
     install(tmp_path, [flow(identity="none")])
     assert not {x.check_id for x in run(tmp_path).findings} & set(RETIRED)
+
+
+# -- fix round 1, part B: every id parameter, every response type ---------------------
+
+def named(f, name):
+    f.source.name = name
+    return f
+
+
+def _two_id_route():
+    return id_route(path="/two/:org_id/:doc_id")
+
+
+def test_b1_two_ids_one_seen_is_review_naming_the_other(tmp_path):
+    install(tmp_path, [named(flow(identity="compare"), "org_id")], routes=[_two_id_route()])
+    [x] = obj(run(tmp_path))
+    assert (x.check_id, x.confidence) == ("GO-AUTHZ-003", "REVIEW")
+    assert "doc_id" in x.description and "org_id" not in x.description
+
+
+def test_b1_two_ids_both_seen_is_quiet(tmp_path):
+    install(tmp_path, [named(flow(identity="compare", src_line=10), "org_id"),
+                       named(flow(identity="compare", src_line=11, sink_line=21), "doc_id")],
+            routes=[_two_id_route()])
+    assert obj(run(tmp_path)) == []
+
+
+@pytest.mark.parametrize("name", ["OrgID", "orgId", "ORG_ID", "org-id", "req.OrgID", "in.Org_Id"])
+def test_b1_name_forms_of_the_producers_cover_the_parameter(tmp_path, name):
+    r = id_route(path="/o/:org_id")
+    install(tmp_path, [named(flow(identity="compare"), name)], routes=[r])
+    assert obj(run(tmp_path)) == []
+
+
+def test_b1_unnamed_flow_covers_a_single_id_parameter(tmp_path):
+    install(tmp_path, [named(flow(identity="compare"), None)])
+    assert obj(run(tmp_path)) == []
+
+
+def test_b1_unnamed_flow_does_not_cover_several_id_parameters(tmp_path):
+    install(tmp_path, [named(flow(identity="compare"), None)], routes=[_two_id_route()])
+    [x] = obj(run(tmp_path))
+    assert x.confidence == "REVIEW" and "org_id" in x.description and "doc_id" in x.description
+
+
+def test_b1_unnamed_flow_does_not_cover_the_one_a_named_flow_missed(tmp_path):
+    install(tmp_path, [named(flow(identity="compare", src_line=10), "org_id"),
+                       named(flow(identity="compare", src_line=11, sink_line=21), None)],
+            routes=[_two_id_route()])
+    [x] = obj(run(tmp_path))
+    assert "doc_id" in x.description and "org_id" not in x.description
+
+
+def test_b1_query_id_is_accounted_for_separately_from_the_path_id(tmp_path):
+    r = id_route(path="/x/:id")
+    r["extra_params"] = ["user_id"]
+    install(tmp_path, [named(flow(identity="compare"), "id")], routes=[r])
+    [x] = obj(run(tmp_path))
+    assert "user_id" in x.description
+
+
+@pytest.mark.parametrize("path,name", [
+    ("/tail/{orderId...}", "orderId"), ("/star/*file_id", "file_id"),
+    ("/req/{id:[0-9]{3}}", "id"), ("/c/{id:[a-f0-9]{8}}", "id"),
+    ("/e/:id?", "id"), ("/e/:order_id<int>", "order_id"), ("/e/:tenant_id/x", "tenant_id")])
+def test_b2_id_parameters_in_every_go_style_are_accounted_for(tmp_path, path, name):
+    install(tmp_path, routes=[id_route(path=path)])
+    [x] = obj(run(tmp_path))
+    assert x.confidence == "REVIEW" and name in x.description
+
+
+def test_b3_response_of_null_type_is_review_per_call_site(tmp_path):
+    install(tmp_path, responses=[resp(None, line=30), resp(None, line=31)], routes=[id_route(path="/x")])
+    found = obj(run(tmp_path), "GO-AUTHZ-006")
+    assert [(x.line, x.confidence) for x in found] == [(30, "REVIEW"), (31, "REVIEW")]
+    assert "could not be determined" in found[0].description and found[0].route.path == "/x"
+
+
+def test_b3_null_type_response_without_route_is_reported_by_the_owner(tmp_path):
+    install(tmp_path, responses=[resp(None, fn="writeJSON")], routes=[id_route(path="/x")])
+    [x] = obj(run(tmp_path), "GO-AUTHZ-006")
+    assert x.confidence == "REVIEW" and x.route is None
+
+
+def test_b3_duplicate_null_type_response_gives_one_finding(tmp_path):
+    install(tmp_path, responses=[resp(None), resp(None)], routes=[id_route(path="/x")])
+    assert len(obj(run(tmp_path), "GO-AUTHZ-006")) == 1
+
+
+def _shared_handler_routes():
+    r2 = id_route(path="/b/:id", methods=("POST",))
+    r2["line"] = 7
+    return [id_route(path="/a/:id"), r2]
+
+
+def test_b5_handler_on_two_routes_accounts_for_both(tmp_path):
+    install(tmp_path, [flow(identity="none")], routes=_shared_handler_routes())
+    found = obj(run(tmp_path))
+    assert len(found) == 1 and "no data-access" not in found[0].description
+    assert "POST /b/:id" in found[0].description
+
+
+def test_b5_handler_on_two_routes_safe_flow_accounts_for_both(tmp_path):
+    install(tmp_path, [flow(identity="compare")], routes=_shared_handler_routes())
+    assert obj(run(tmp_path)) == []
+
+
+def test_b5_response_finding_lists_the_other_route(tmp_path):
+    install(tmp_path, responses=[resp("example.test/app.User")],
+            structs=[struct("example.test/app.User", [fld("Password")], persisted=True)],
+            routes=_shared_handler_routes())
+    [x] = obj(run(tmp_path), "GO-AUTHZ-006")
+    assert "POST /b/:id" in x.description
+
+
+def test_b5_unknown_write_type_text_does_not_say_none(tmp_path):
+    f = flow(cls="model_write", identity=None, typ=None)
+    install(tmp_path, [f], routes=[id_route(path="/x")])
+    [x] = obj(run(tmp_path), "GO-AUTHZ-005")
+    assert "None" not in x.description and x.confidence == "REVIEW"
+
+
+def test_b5_json_dash_does_not_hide_a_field_from_an_xml_response(tmp_path):
+    structs = [struct("example.test/app.User", [fld("Password", jh=True)], persisted=True)]
+    r = resp("example.test/app.User")
+    install(tmp_path, responses=[r], structs=structs, routes=[id_route(path="/x")])
+    assert obj(run(tmp_path), "GO-AUTHZ-006") == []
+    model.clear_cache()
+    r = resp("example.test/app.User")
+    r.api = "(*gin.Context).XML"
+    install(tmp_path, responses=[r], structs=structs, routes=[id_route(path="/x")])
+    [x] = obj(run(tmp_path), "GO-AUTHZ-006")
+    assert "Password" in x.description

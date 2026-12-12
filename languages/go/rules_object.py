@@ -16,12 +16,11 @@ from __future__ import annotations
 
 from checks.idor import _is_id_like
 from core.models import Finding, Route
-from core.paths import extract_path_param_names
 from languages.go import flows as fl
 from languages.go.auth import AuthVerdict, resolve
 from languages.go.facts import Facts, Flow, RouteFact, StructFact
 from languages.go.model import GoModel
-from languages.go.routes import display_methods, full_path, to_route
+from languages.go.routes import display_methods, full_path, path_param_names, to_route
 from languages.go.tables import load_tables
 
 _MAX_ROUTES = 10
@@ -95,8 +94,26 @@ def _listed(items: list[str]) -> str:
     return f"{text} and {rest} more" if rest > 0 else text
 
 
+def _handler_routes(rf: RouteFact, facts: Facts) -> list[RouteFact]:
+    """Every route served by the handler of ``rf`` (``rf`` first). ``flows.route_for`` returns only the first
+    one, so a handler on several routes would leave the others looking unaccounted for."""
+    if rf.handler is None:
+        return [rf]
+    return [rf] + [r for r in facts.routes if r is not rf and r.handler == rf.handler]
+
+
+def _also_text(rf: RouteFact | None, facts: Facts) -> str:
+    if rf is None:
+        return ""
+    others = _handler_routes(rf, facts)[1:]
+    if not others:
+        return ""
+    return " The same handler also serves: " + _listed([_route_label(r, facts) for r in others]) + "."
+
+
 def _object_flows_by_route(model: GoModel) -> dict[int, list[Flow]]:
-    """ALL request-side ``object_id`` flows of each route (not only the selected ones)."""
+    """ALL request-side ``object_id`` flows of each route (not only the selected ones). A flow of a handler
+    that serves several routes counts for each of them."""
     cached = model.cache.get("object_flows_by_route")
     if cached is not None:
         return cached
@@ -106,7 +123,8 @@ def _object_flows_by_route(model: GoModel) -> dict[int, list[Flow]]:
             continue
         rf = fl.flow_route(f, model.facts)
         if rf is not None:
-            out.setdefault(id(rf), []).append(f)
+            for r in _handler_routes(rf, model.facts):
+                out.setdefault(id(r), []).append(f)
     model.cache["object_flows_by_route"] = out
     return out
 
@@ -124,9 +142,24 @@ def _judge(f: Flow) -> str | None:
 
 
 def _id_params(rf: RouteFact, facts: Facts) -> list[str]:
-    path = [n for n in extract_path_param_names(full_path(rf, facts)) if _is_id_like(n)]
+    path = [n for n in path_param_names(full_path(rf, facts)) if _is_id_like(n)]
     extra = [n for n in rf.extra_params if _is_id_like(n) and n not in path]
-    return path + extra
+    return list(dict.fromkeys(path + extra))
+
+
+def _key(name: str) -> str:
+    """A parameter or source name for comparison: the last part of a dotted name, case, ``_`` and ``-``
+    ignored (producers emit the literal key, a bound field or ``req.OrgID``)."""
+    return _norm(name.rsplit(".", 1)[-1])
+
+
+def _uncovered(params: list[str], flows: list[Flow]) -> list[str]:
+    """The id parameters no flow of the route is known to carry. A flow whose source name is unknown covers
+    a parameter only when the route has a single id-like parameter."""
+    named = {_key(f.source.name) for f in flows if f.source.name}
+    if len(params) == 1 and any(not f.source.name for f in flows):
+        return []
+    return [p for p in params if _key(p) not in named]
 
 
 def _why_no_flow(rf: RouteFact, model: GoModel) -> str:
@@ -145,9 +178,16 @@ def _why_no_flow(rf: RouteFact, model: GoModel) -> str:
             "scanner does not model (an ORM, a service or a gRPC client) looks the same")
 
 
-def _route_review(model: GoModel, rf: RouteFact, route: Route | None, params: list[str]) -> Finding:
+def _route_review(model: GoModel, rf: RouteFact, route: Route | None, params: list[str],
+                  seen: bool) -> Finding:
+    if seen:
+        why = ("the handler's other object ids were followed to a data access, but this one was never "
+               "seen reaching one; a data layer the scanner does not model (an ORM, a service or a gRPC "
+               "client) looks the same")
+    else:
+        why = _why_no_flow(rf, model)
     desc = (f"The route takes an object id ({', '.join(params)}) but no object access with an ownership "
-            f"check could be judged: {_why_no_flow(rf, model)}. Verify by hand that the handler checks "
+            f"check could be judged for it: {why}. Verify by hand that the handler checks "
             "that the caller may access the referenced object.")
     if model.degraded:
         desc += f" The analysis is degraded ({model.degraded})."
@@ -167,6 +207,8 @@ def _object_finding(model: GoModel, sel: fl.Selected, route: Route | None, rf: R
     if sel.merged:
         parts.append(f"+{sel.merged} more source(s) reach this sink.")
     other_rfs: list[RouteFact] = []
+    if rf is not None:
+        other_rfs += _handler_routes(rf, model.facts)[1:]
     for g in sel.folded:
         if g.cls != "object_id" or g.source.kind == "outbound" or _judge(g) is None:
             continue
@@ -244,6 +286,10 @@ def _write_finding(model: GoModel, sel: fl.Selected, route: Route | None) -> Fin
     elif found:
         parts.append(f"A request body is bound to {f.type}, which has field(s) a client must not set: "
                      + ", ".join(found) + ".")
+    elif f.type is None:
+        unknown_only = True
+        parts.append("A request body is bound to a value whose struct type could not be determined, so "
+                     "its fields could not be checked.")
     elif missing:
         unknown_only = True
         parts.append(f"A request body is bound to {f.type}, whose definition (or an embedded struct, "
@@ -255,6 +301,9 @@ def _write_finding(model: GoModel, sel: fl.Selected, route: Route | None) -> Fin
     parts.append(fl.path_text(f))
     if sel.merged:
         parts.append(f"+{sel.merged} more source(s) reach this sink.")
+    also = _also_text(fl.flow_route(f, facts), facts).strip()
+    if also:
+        parts.append(also)
     review = fl.review_text(model, f)
     struct = facts.structs.get(f.type) if f.type else None
     if struct is not None and struct.resolution == "name" and not review:
@@ -273,10 +322,11 @@ def _write_finding(model: GoModel, sel: fl.Selected, route: Route | None) -> Fin
 # --------------------------------------------------------------------------
 # GO-AUTHZ-006
 
-def _response_structs(facts: Facts, root: str) -> tuple[list[tuple[StructFact, list[str]]], list[str]]:
+def _response_structs(facts: Facts, root: str, xml: bool = False
+                      ) -> tuple[list[tuple[StructFact, list[str]]], list[str]]:
     """The structs a response reaches within three levels that are persisted and have a secret field
     that is not json-hidden, and the ids that are missing from the facts. A json-hidden field is not
-    followed."""
+    followed. In an XML response a ``json:"-"`` tag hides nothing."""
     leaks: list[tuple[StructFact, list[str]]] = []
     missing: list[str] = []
     seen = {root}
@@ -289,13 +339,14 @@ def _response_structs(facts: Facts, root: str) -> tuple[list[tuple[StructFact, l
                 missing.append(sid)
                 continue
             if st.persisted:
-                names = [_label(f) for f in st.fields if sensitive_for_response(f) and not f.json_hidden]
+                names = [_label(f) for f in st.fields
+                         if sensitive_for_response(f) and (xml or not f.json_hidden)]
                 if names:
                     leaks.append((st, names))
             if depth == _RESPONSE_LEVELS:
                 continue
             for f in st.fields:
-                if f.type_ref and not f.json_hidden and f.type_ref not in seen:
+                if f.type_ref and (xml or not f.json_hidden) and f.type_ref not in seen:
                     seen.add(f.type_ref)
                     nxt.append(f.type_ref)
         level = nxt
@@ -311,7 +362,25 @@ def _response_findings(model: GoModel, own: _Owner) -> list[Finding]:
         if not own.owns(rf):
             continue
         route = None
-        leaks, missing = _response_structs(facts, r.type)
+        if r.type is None:
+            key = (r.file, r.line, r.closure_line, None)
+            if key in seen:
+                continue
+            seen.add(key)
+            why = ["the type of the value could not be determined"]
+            if model.degraded:
+                why.append(f"the analysis is degraded ({model.degraded})")
+            out.append(Finding(
+                check_id="GO-AUTHZ-006", severity="medium",
+                title="Response exposes secret fields of a stored model",
+                description=(f"{fl.where(r)} serializes a value whose struct type could not be determined "
+                             "(an interface parameter, an any field or a type parameter), so whether it "
+                             "holds a stored struct with secret fields could not be checked. " + _REVIEW
+                             + "; ".join(why) + "." + _also_text(rf, facts)),
+                file=r.file, line=r.line, route=own.route(rf), confidence="REVIEW"))
+            continue
+        xml = "xml" in r.api.lower()
+        leaks, missing = _response_structs(facts, r.type, xml)
         base = (r.file, r.line, r.closure_line, r.api, r.type)
         items = [(st.id, st, names) for st, names in leaks] + [(sid, None, None) for sid in missing]
         for sid, st, names in items:
@@ -333,6 +402,9 @@ def _response_findings(model: GoModel, own: _Owner) -> list[Finding]:
                     why.append(f"the analysis is degraded ({model.degraded})")
                 if r.resolution == "name" or st.resolution == "name":
                     why.append("the response or struct was matched by name only")
+                if xml:
+                    names_note = " (an XML response: a json:\"-\" tag does not hide a field)"
+                    text += names_note
             else:
                 text = (f"{where} serializes {r.type}; the struct {sid} is not in the facts, so its "
                         "fields could not be checked.")
@@ -341,6 +413,7 @@ def _response_findings(model: GoModel, own: _Owner) -> list[Finding]:
                     why.append(f"the analysis is degraded ({model.degraded})")
             if why:
                 text += " " + _REVIEW + "; ".join(why) + "."
+            text += _also_text(rf, facts)
             out.append(Finding(
                 check_id="GO-AUTHZ-006", severity="medium",
                 title="Response exposes secret fields of a stored model",
@@ -372,10 +445,14 @@ def check(model: GoModel, routes: list[tuple[RouteFact, Route, AuthVerdict]], fr
             out.append(finding)
     by_route = _object_flows_by_route(model)
     for rf in facts.routes:
-        if not own.owns(rf) or by_route.get(id(rf)):
+        if not own.owns(rf):
             continue
         params = _id_params(rf, facts)
-        if params:
-            out.append(_route_review(model, rf, own.route(rf), params))
+        if not params:
+            continue
+        flows = by_route.get(id(rf)) or []
+        missing = _uncovered(params, flows) if flows else params
+        if missing:
+            out.append(_route_review(model, rf, own.route(rf), missing, bool(flows)))
     out += _response_findings(model, own)
     return out

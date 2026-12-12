@@ -238,7 +238,7 @@ type Response struct {
 	Line        int     `json:"line"`
 	Function    *string `json:"function"`
 	ClosureLine *int    `json:"closure_line"`
-	Type        string  `json:"type"`
+	Type        *string `json:"type"` // null: the value written could not be named
 	Resolution  string  `json:"resolution"`
 }
 

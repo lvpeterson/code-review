@@ -55,7 +55,7 @@ func TestFixtureResponses(t *testing.T) {
 	const dto = "example.test/taint_objects/ginapp.DTO"
 	byFn := map[string][]string{}
 	for _, r := range rn.res.Responses {
-		byFn[short(r.Function)] = append(byFn[short(r.Function)], r.Type)
+		byFn[short(r.Function)] = append(byFn[short(r.Function)], strOrEmpty(r.Type))
 		// gin is a bundled stub (resolution name); encoding/json is the real package (resolution type)
 		okAPI := (r.API == "(*gin.Context).JSON" && r.Resolution == "name") || (r.API == "(*json.Encoder).Encode" && r.Resolution == "type")
 		if !okAPI || r.File == "" || r.Line == 0 {
@@ -65,14 +65,14 @@ func TestFixtureResponses(t *testing.T) {
 	special := map[string][]string{
 		"RespUser": {m + "User"}, "RespPointer": {m + "User"}, "RespH": {m + "User"},
 		"RespDTO": {m + "UserInput"}, "NetEarly": {m + "User", m + "User"}, "LeakOnMismatch": {m + "User", m + "User"},
-		"DTOOut": {dto}, "DTOEarly": {dto}, "PtrDTO": {dto}, "IDCompareDTO": {dto}, "DTOFall": {dto}, "ReturnDTO": {dto}, "RespNested": {m + "Profile"}, "ShowByName": {m + "User"},
+		"RespAny": {""}, "DTOOut": {dto}, "DTOEarly": {dto}, "PtrDTO": {dto}, "IDCompareDTO": {dto}, "DTOFall": {dto}, "ReturnDTO": {dto}, "RespNested": {m + "Profile"}, "ShowByName": {m + "User"},
 	}
 	for fn, want := range special {
 		if strings.Join(byFn[fn], ",") != strings.Join(want, ",") {
 			t.Errorf("%s: got %v, want %v", fn, byFn[fn], want)
 		}
 	}
-	for _, fn := range []string{"RespAny", "RespNoStruct"} {
+	for _, fn := range []string{"RespNoStruct"} {
 		if len(byFn[fn]) != 0 {
 			t.Errorf("%s: got %v, want none", fn, byFn[fn])
 		}
