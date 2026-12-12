@@ -195,7 +195,7 @@ CASES = [
     ("python", "fastapi", {"main.py": FASTAPI}, True, "IDOR-001", False),
     ("java", "spring", {"src/main/java/demo/OrderController.java": SPRING}, True, "IDOR-001", False),
     ("javascript", "express", {"app.js": EXPRESS}, False, "IDOR-001", False),
-    ("go", "gin", {"main.go": GIN}, True, "IDOR-001", False),
+    ("go", "gin", {"main.go": GIN}, True, "GO-AUTHZ-003", False),
     ("ruby", "sinatra", {"app.rb": SINATRA}, False, "IDOR-001", False),
     ("dotnet", "controllers", {"Controllers/OrdersController.cs": ASPNET}, True, "DNL-AUTHZ-001", True),
 ]

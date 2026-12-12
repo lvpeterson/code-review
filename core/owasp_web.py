@@ -153,6 +153,10 @@ _add(["AUTH-006"], "A07", "A07", "API2")                    # cookie flags, as D
 _add(["IDOR-001"], "A01", "A01", "API1")
 # Go (languages/go): function-level authorization, as AUTH-001.
 _add(["GO-AUTHZ-001", "GO-AUTHZ-004", "GO-AUTHZ-007"], "A01", "A01", "API5")
+# Go object-level rules (languages/go/rules_object.py): object id as IDOR (API1); model write and
+# response exposure as mass assignment / excessive exposure (API3), as MASS-001.
+_add(["GO-AUTHZ-003"], "A01", "A01", "API1")
+_add(["GO-AUTHZ-005", "GO-AUTHZ-006"], "A06", "A04", "API3")
 # Go taint rules (languages/go/rules_taint.py), as the shared injection, XSS, path, redirect,
 # SSRF, deserialization and logging rows. GO-CONSUME-001 is unsafe consumption of APIs (API10).
 _add([f"GO-INJ-00{n}" for n in range(1, 6)], "A05", "A03", "API8")

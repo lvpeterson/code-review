@@ -172,7 +172,7 @@ checks/                    heuristics that build Finding objects from Route data
   validation.py               VALID-001/002 -- Bean Validation wiring (Spring only)
   xml.py                       XML-001 -- XXE-adjacent produces/consumes detection (Spring only)
   deserialization.py            DESER-001 -- unsafe Jackson polymorphic typing (Spring only)
-  injection.py                   CMD-001/PATH-001/SSRF-001/REDIRECT-001 -- dangerous-sink checks (Java, JS/TS, Go)
+  injection.py                   CMD-001/PATH-001/SSRF-001/REDIRECT-001 -- dangerous-sink checks (Java, JS/TS; Go has its own taint rules)
   binding.py                      MASS-001/SORT-001 -- request-binding shape checks (Spring only)
   sqli.py                          SQLI-001 -- SQL/JPQL built via string concatenation (Spring only)
   aop.py                            PROXY-001 -- AOP proxy self-invocation bypass (Spring only)
@@ -315,7 +315,7 @@ javascript/hono, go (gin, echo, fiber, grpc), dotnet). dotnet_legacy has its own
 | python | 28 | A01 A02 A04 A05 A06 A07 A08 A09 A10 | A03 | API1 API2 API4 API5 API7 API8 API10 | API3 API6 API9 |
 | java | 21 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
 | javascript | 7 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
-| go | 22 | A01 A05 A08 A09 | A02 A03 A04 A06 A07 A10 | API1 API5 API7 API8 API10 | API2 API3 API4 API6 API9 |
+| go | 20 | A01 A05 A06 A08 A09 | A02 A03 A04 A07 A10 | API1 API3 API5 API7 API8 API10 | API2 API4 API6 API9 |
 | ruby | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 | dotnet | 82 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | sql | 106 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API7 API8 API9 API10 | none |
@@ -383,7 +383,7 @@ relative to the route decorator.
 The tree-sitter grammars are prebuilt wheels (no JDK/Node/Ruby
 toolchain needed on the machine actually running this tool; Go needs its
 toolchain only for the full-fidelity `go-ir` helper) -- every
-`languages/<lang>/_ts_utils.py` (go, ruby) is the same trivial node-text/walk-helper
+`languages/<lang>/_ts_utils.py` (ruby) is the same trivial node-text/walk-helper
 pattern duplicated per language rather than shared, matching this repo's
 existing convention (`_ast_utils.py` is the one deliberately shared module,
 for Python specifically).
@@ -431,8 +431,8 @@ you to verify by hand.
   in noise. Also splits on hyphens (`order-id`) and camelCase boundaries,
   not just underscores.
 - Every dangerous-sink-style check across this tool (command/path/SSRF/
-  open-redirect for Java, JS/TS, and Go -- see `languages/java/README.md`,
-  `languages/javascript/README.md`, `languages/go/README.md`; SQL
+  open-redirect for Java and JS/TS -- see `languages/java/README.md`,
+  `languages/javascript/README.md`; Go reports these through flow rules, see `languages/go/README.md`; SQL
   injection is Spring-only) is **presence-only**: it flags that a
   dangerous API was called with a non-literal (or, for SQL specifically,
   concatenated) argument, not that user input actually reaches it. That

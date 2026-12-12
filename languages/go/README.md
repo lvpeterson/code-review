@@ -56,12 +56,62 @@ Every finding is `REVIEW` when the model is degraded, the route or middleware
 was matched by name, or the route is flagged degraded. All three map to Web
 2025 A01 / Web 2021 A01 / API5.
 
-## Interim (until Plan 2)
+## Taint rules (`rules_taint.py`)
 
-`dangerous_sinks.py` (CMD-001, PATH-001, SSRF-001, REDIRECT-001) still scans
-`.go` files with tree-sitter; the first Go analyzer to run executes it once.
-Every analyzer also runs the shared IDOR-001 heuristic on its routes. `_ts_utils.py`
-holds the tree-sitter helpers those scans use.
+One finding per selected flow (one flow per rule, sink location and API; the others are counted as
+"+n more sources"). Rules: GO-INJ-001..005 (SQL, command, NoSQL, LDAP, template), GO-XSS-001..003,
+GO-PATH-001, GO-REDIR-001, GO-SSRF-001, GO-LOG-001, GO-DESER-001, and GO-CONSUME-001 (a value read from an
+outbound call reaches a SQL, command, path, redirect or template sink). A flow is `REVIEW` when it was matched
+by name, passes through a call that could not be analysed, has an unproven source, an unknown content type,
+or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 and IDOR-001 are gone from Go.
+
+## Object rules (`rules_object.py`)
+
+- **GO-AUTHZ-003** (medium) -- an id from the request reaches a data access. `identity: none` is reported,
+  `unknown` is `REVIEW` (an ownership check may exist but could not be proven; a gorm filter is never taken
+  as proof), `compare` and `query` are let through unless the flow has a REVIEW cause (matched by name, through
+  an unanalysed call, unproven source). Several routes often share one repository call: the finding names the
+  other routes (at most 10) whose own flow is reportable or REVIEW. Every route with an id-like path, query or
+  body parameter is accounted for: with no `object_id` flow at all (handler not resolved, handler limited, or the
+  id never seen reaching a modelled data access) it gets one `REVIEW` finding saying which. Data layers the
+  scanner does not model look exactly like the last case.
+- **GO-AUTHZ-005** (medium) -- a request body bound to a struct (embedded structs included) with a field that is
+  not excluded from binding and is named `Role*`, `IsAdmin`, `Admin`, `Permissions`, `Balance`, `OwnerID`,
+  `UserID`, `Verified` or `Password*`; a bind into a map is always reported; a struct missing from the facts is
+  `REVIEW`. Names are matched on the Go field name or the json tag name, ignoring case, `_` and `-`.
+- **GO-AUTHZ-006** (medium) -- a response whose struct is stored (`persisted`), or that nests a stored struct
+  within 3 levels, with a field that is not hidden from JSON and is named `Password*`, `*Hash`, `*Token`,
+  `*Secret` or `APIKey`. One finding per (response, struct), naming the fields. A struct missing from the
+  facts is `REVIEW`. A DTO that is not stored is not reported.
+
+All three map to Web 2025/2021 A01 and API1 (003) or A06/A04 and API3 (005, 006). Ownership is as for the taint
+rules: the analyzer of a route reports its findings; the first analyzer also reports those without a route.
+
+## Stubs and limited functions
+
+The helper type-checks third-party packages against bundled stubs when the real source is not available; a
+call or type found only through a stub is matched by name (`resolution: "name"`, `REVIEW`). A function the
+helper cannot analyse (`types unresolved`, `taint budget reached`, `analysis failed`) is listed in
+`limited_functions`. For those, the front end re-runs the single-function taint and the object extraction:
+its flows, responses and (only when the helper lacks them) structs are added with helper function ids, and a
+struct the limited function persists becomes `persisted`. A limited function the front end cannot analyse
+either is named in a note and makes the scan degraded. In a degraded scan, the front end's own limited
+functions are named in the notes too, with those that gave no flows marked "not analysed".
+
+## Known gaps (taint and object rules)
+
+- gRPC messages are not sources; values stored in an object by one request and read in another are not
+  traced.
+- No rule for XXE (the Go standard library does not resolve external entities) or header injection (the
+  standard library rejects newlines in header values). `GO-DES-001` is in Plan 3.
+- `exec.Cmd` values built field by field; `clause.Expr{SQL: ...}`; the ORMs bun, xorm and ent have no rows (an id
+  route using them gets `REVIEW`); ssh; the coder/nhooyr websocket package; fiber v3 client APIs other than
+  Get, Post, Put, Patch, Delete and Head; fasthttp response writers and `RequestCtx` fields have no rows.
+- A Go module with no web framework gets no Go rules at all.
+- GO-AUTHZ-005 follows embedded structs, not structs nested through a named field; GO-AUTHZ-006 follows
+  nesting up to 3 levels only; an embedded type from a library (such as `gorm.Model`) is not read.
+- A route whose id is read by a helper function (not the handler) has no flow attributed to it, so it gets
+  the "no object access seen" `REVIEW` as well as the flow's own finding.
 
 ## Known gaps after Plan 1
 
@@ -99,8 +149,6 @@ holds the tree-sitter helpers those scans use.
 - Routers whose parent link cannot be followed (unlinked routers) with
   middleware in the same framework make that framework's other routes
   unknown, so they are reported as `REVIEW`; this is broad on purpose.
-- CMD-001, PATH-001, SSRF-001, REDIRECT-001 and IDOR-001 are interim
-  presence-only checks until Plan 2 moves them onto the fact model.
 - A chi router created with `With(...)` and passed to another function is
   incomplete (unknown) in the degraded front end; the helper may resolve it to
   protected.
@@ -126,7 +174,8 @@ statement on one table with `column = placeholder` terms joined by `AND`.
 
 ## What still needs a human
 
-- Ownership checks behind an id parameter (IDOR-001 only flags the parameter).
+- Ownership checks behind an id parameter whose flow is `REVIEW`, and routes whose data access is not modelled.
 - Auth enforced outside the code (gateway, reverse proxy, service mesh).
 - Routers the catalog does not know (listed in the model notes).
-- No SQL injection, CORS or configuration checks yet.
+- Findings marked `REVIEW`: name-matched, degraded or unproven.
+- CORS and configuration checks.

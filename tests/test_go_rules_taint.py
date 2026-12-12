@@ -269,8 +269,8 @@ def test_route_of_a_framework_neither_running_nor_orphan_is_still_reported_once(
 def test_selection_runs_once_over_all_flows_and_is_cached(tmp_path, monkeypatch):
     m = _two_fw(tmp_path, [flow("sql", fn="h"), flow("sql", fn="he", src_line=11)])
     calls = []
-    real = flows_mod.select
-    monkeypatch.setattr(flows_mod, "select", lambda fl: calls.append(len(fl)) or real(fl))
+    real = flows_mod.select_groups
+    monkeypatch.setattr(flows_mod, "select_groups", lambda fl: calls.append(len(fl)) or real(fl))
     run(tmp_path, "gin")
     run(tmp_path, "echo")
     assert calls == [2]

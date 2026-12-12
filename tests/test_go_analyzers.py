@@ -150,18 +150,21 @@ def test_no_old_shared_auth_id_from_go(tmp_path, monkeypatch):
     assert not _ids(res, "AUTH-001")
 
 
-def test_dangerous_sinks_run_once_per_scan(tmp_path, monkeypatch):
+def test_retired_interim_ids_are_never_emitted_and_the_sink_is_reported_once(tmp_path, monkeypatch):
     gin_src = (
         'package main\n\nimport (\n\t"os/exec"\n\n\t"github.com/gin-gonic/gin"\n)\n\n'
         "func run(c *gin.Context) {\n"
         '\texec.Command("sh", "-c", c.Query("x"))\n}\n\n'
         'func main() { r := gin.Default(); r.GET("/r", run) }\n')
     nethttp = ('package main\n\nimport "net/http"\n\n'
-               'func init() { http.HandleFunc("/h", hh) }\n\n'
+               'func init() { http.HandleFunc("/h/{id}", hh) }\n\n'
                "func hh(w http.ResponseWriter, r *http.Request) {}\n")
     res = _scan(tmp_path, {"go.mod": GIN_MOD, "main.go": gin_src, "h.go": nethttp}, monkeypatch)
     assert {r.framework for r in res if r.language == "go"} >= {"gin", "net_http"}
-    assert len(_ids(res, "CMD-001")) == 1
+    for rid in ("CMD-001", "PATH-001", "SSRF-001", "REDIRECT-001", "IDOR-001"):
+        assert not _ids(res, rid), rid
+    assert len(_ids(res, "GO-INJ-002")) == 1
+    assert [f.route.path for f in _ids(res, "GO-AUTHZ-003")] == ["/h/{id}"]    # the id route is accounted for
 
 
 def test_preflight_error_without_flag(tmp_path, monkeypatch):

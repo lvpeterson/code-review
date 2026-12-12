@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from checks import idor as idor_checks
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.registry import register
-from languages.go import rules_auth, rules_taint
+from languages.go import rules_auth, rules_object, rules_taint
 from languages.go.auth import AuthVerdict, resolve
-from languages.go.dangerous_sinks import detect_dangerous_sinks
 from languages.go.facts import RouteFact
 from languages.go.model import get_model
 from languages.go.routes import to_route
@@ -57,12 +55,8 @@ class GoAnalyzer(BaseFrameworkAnalyzer):
             model, self._triples, self.framework, self._orphans, self._is_owner(model))
         findings += rules_taint.check(
             model, self._triples, self.framework, self._orphans, self._is_owner(model))
-        findings += idor_checks.check_id_param_routes(routes)
-        # Interim (removed in Plan 2): the dangerous-sink scan runs once per
-        # scan, from whichever Go analyzer runs first.
-        if not model.cache.get("sinks_done"):
-            model.cache["sinks_done"] = True
-            findings += detect_dangerous_sinks(self.target_path)
+        findings += rules_object.check(
+            model, self._triples, self.framework, self._orphans, self._is_owner(model))
         return findings
 
     def analyze(self) -> ScanResult:

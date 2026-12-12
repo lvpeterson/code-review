@@ -94,16 +94,22 @@ def _group_key(f: Flow) -> tuple:
     return (_rule_key(f), f.sink.file, f.sink.line, f.sink.api)
 
 
-def select(flows: list[Flow]) -> list[tuple[Flow, int]]:
-    """One flow per (rule key, sink file, sink line, sink api), with the number of others merged."""
+def select_groups(flows: list[Flow]) -> list[tuple[Flow, list[Flow]]]:
+    """One flow per (rule key, sink file, sink line, sink api), with the others folded into it."""
     groups: dict[tuple, list[Flow]] = {}
     for f in flows:
         groups.setdefault(_group_key(f), []).append(f)
     out = []
     for key in sorted(groups, key=lambda k: (k[1], k[2], k[3], repr(k[0]))):
         members = groups[key]
-        out.append((min(members, key=_quality), len(members) - 1))
+        best = min(members, key=_quality)
+        out.append((best, [m for m in members if m is not best]))
     return out
+
+
+def select(flows: list[Flow]) -> list[tuple[Flow, int]]:
+    """One flow per (rule key, sink file, sink line, sink api), with the number of others merged."""
+    return [(f, len(rest)) for f, rest in select_groups(flows)]
 
 
 # --------------------------------------------------------------------------
@@ -113,6 +119,7 @@ class Selected(NamedTuple):
     flow: Flow
     merged: int       # other flows folded into this one
     shell: bool       # this flow or a merged one reaches a shell
+    folded: tuple = ()  # the flows merged into this one (the object rules name their routes)
 
 
 def selection(model) -> list[Selected]:
@@ -123,8 +130,8 @@ def selection(model) -> list[Selected]:
         return cached
     flows = model.facts.flows
     shell_keys = {_group_key(f) for f in flows if f.detail == "shell"}
-    out = [Selected(f, n, f.detail == "shell" or _group_key(f) in shell_keys)
-           for f, n in select(flows)]
+    out = [Selected(f, len(rest), f.detail == "shell" or _group_key(f) in shell_keys, tuple(rest))
+           for f, rest in select_groups(flows)]
     model.cache["flow_selection"] = out
     return out
 
