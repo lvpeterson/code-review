@@ -239,7 +239,7 @@ func (e *emitter) stdCommitName(id calleeID) bool {
 		case "WriteString", "Copy", "CopyN", "CopyBuffer":
 			return true
 		}
-	case "bufio", "compress/gzip", "compress/zlib", "compress/flate":
+	case "bufio", "compress/gzip", "compress/zlib", "compress/flate", "text/tabwriter":
 		return wrapsWriter(id.pkg, id.name)
 	case "encoding/json", "encoding/xml":
 		return id.name == "NewEncoder" || id.name == "Marshal" || id.name == "MarshalIndent"
@@ -261,7 +261,7 @@ func writerArgs(id calleeID) int {
 		if id.name == "WriteString" || id.name == "Copy" || id.name == "CopyN" || id.name == "CopyBuffer" {
 			return 1
 		}
-	case "bufio", "compress/gzip", "compress/zlib", "compress/flate":
+	case "bufio", "compress/gzip", "compress/zlib", "compress/flate", "text/tabwriter":
 		if wrapsWriter(id.pkg, id.name) {
 			return 1
 		}

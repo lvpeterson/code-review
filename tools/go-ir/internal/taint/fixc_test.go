@@ -261,3 +261,118 @@ func TestFixCKeyedReadsAreNamed(t *testing.T) {
 		}
 	}
 }
+
+// ---- A4 (fix round 2): writes that reach a response writer through other shapes ----
+
+const fixcWritersSrc = `package a4w
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"text/tabwriter"
+)
+
+type logW struct{ n int }
+
+func (l *logW) Write(p []byte) (int, error) { l.n += len(p); return len(p), nil }
+
+func bufWriteTo(w http.ResponseWriter, r *http.Request) {
+	var b bytes.Buffer
+	b.WriteString(r.FormValue("a"))
+	b.WriteTo(w) // @s1
+}
+
+func readerWriteTo(w http.ResponseWriter, r *http.Request) {
+	rd := strings.NewReader(r.FormValue("b"))
+	rd.WriteTo(w) // @s2
+}
+
+func ifaceWriterTo(w http.ResponseWriter, r *http.Request) {
+	var wt io.WriterTo = strings.NewReader(r.FormValue("c"))
+	wt.WriteTo(w) // @s3
+}
+
+func tabWrite(w http.ResponseWriter, r *http.Request) {
+	tw := tabwriter.NewWriter(w, 0, 8, 1, ' ', 0)
+	tw.Write([]byte(r.FormValue("d"))) // @s4
+	tw.Flush()
+}
+
+func tabFprint(w http.ResponseWriter, r *http.Request) {
+	tw := tabwriter.NewWriter(w, 0, 8, 1, ' ', 0)
+	fmt.Fprint(tw, r.FormValue("e")) // @s5
+	tw.Flush()
+}
+
+func multi(w http.ResponseWriter, r *http.Request) {
+	mw := io.MultiWriter(w, &logW{})
+	mw.Write([]byte(r.FormValue("f"))) // @s6
+}
+
+func fileBuf(w http.ResponseWriter, r *http.Request) {
+	f, _ := os.Create("/tmp/x")
+	bw := bufio.NewWriter(f)
+	bw.WriteString(r.FormValue("g")) // @c1
+	bw.Flush()
+}
+
+func fileTab(w http.ResponseWriter, r *http.Request) {
+	f, _ := os.Create("/tmp/y")
+	tw := tabwriter.NewWriter(f, 0, 8, 1, ' ', 0)
+	fmt.Fprint(tw, r.FormValue("h")) // @c2
+	tw.Flush()
+}
+
+func bufToFile(w http.ResponseWriter, r *http.Request) {
+	var b bytes.Buffer
+	b.WriteString(r.FormValue("i"))
+	f, _ := os.Create("/tmp/z")
+	b.WriteTo(f) // @c3
+}
+
+func main() {
+	http.HandleFunc("/1", bufWriteTo)
+	http.HandleFunc("/2", readerWriteTo)
+	http.HandleFunc("/3", ifaceWriterTo)
+	http.HandleFunc("/4", tabWrite)
+	http.HandleFunc("/5", tabFprint)
+	http.HandleFunc("/6", multi)
+	http.HandleFunc("/7", fileBuf)
+	http.HandleFunc("/8", fileTab)
+	http.HandleFunc("/9", bufToFile)
+	http.ListenAndServe(":8080", nil)
+}
+`
+
+func TestFixCMoreWriterSinks(t *testing.T) {
+	l := buildModule(t, "a4w", map[string]string{"go.mod": fix1GoMod, "cases/a4w/x.go": fixcWritersSrc}, Budget{})
+	byLine := map[int][]string{}
+	for _, f := range Emit(l.r, l.res, l.tb) {
+		if f.Class == "xss_write" && strings.HasPrefix(f.Sink.File, "cases/a4w/") {
+			byLine[f.Sink.Line] = append(byLine[f.Sink.Line], fmt.Sprintf("unknown=%v", f.ViaUnknown))
+		}
+	}
+	line := func(m string) int {
+		n, err := strconv.Atoi(strings.Split(l.marker["a4w"][m], ":")[1])
+		if err != nil {
+			t.Fatalf("marker %s: %v", m, err)
+		}
+		return n
+	}
+	for m, want := range map[string]string{"s1": "unknown=false", "s2": "unknown=false", "s3": "unknown=false", "s4": "unknown=false",
+		"s5": "unknown=false", "s6": "unknown=true"} {
+		if got := strings.Join(byLine[line(m)], ","); got != want {
+			t.Errorf("%s: flows %q, want %q", m, got, want)
+		}
+	}
+	for _, m := range []string{"c1", "c2", "c3"} {
+		if got := byLine[line(m)]; len(got) != 0 {
+			t.Errorf("%s writes to a file but has flows %v", m, got)
+		}
+	}
+}

@@ -561,12 +561,41 @@ func wrapsWriter(pkg, name string) bool {
 	switch pkg {
 	case "bufio":
 		return name == "NewWriter" || name == "NewWriterSize"
+	case "text/tabwriter":
+		return name == "NewWriter"
 	case "compress/gzip", "compress/zlib":
 		return name == "NewWriter" || name == "NewWriterLevel" || name == "NewWriterLevelDict"
 	case "compress/flate":
 		return name == "NewWriter" || name == "NewWriterDict"
 	}
 	return false
+}
+
+// unwrapWriter follows the constructors that make a writer around another (bufio.NewWriter(f)) and the
+// conversions to an interface, and returns the innermost writer; the value itself when it is none of them.
+func unwrapWriter(v ssa.Value) ssa.Value {
+	for i := 0; i < 8; i++ {
+		switch x := v.(type) {
+		case *ssa.MakeInterface:
+			v = x.X
+			continue
+		case *ssa.ChangeInterface:
+			v = x.X
+			continue
+		case *ssa.ChangeType:
+			v = x.X
+			continue
+		case *ssa.Call:
+			cc := x.Common()
+			if sc := cc.StaticCallee(); sc != nil && sc.Pkg != nil && sc.Signature.Recv() == nil && len(cc.Args) > 0 &&
+				wrapsWriter(sc.Pkg.Pkg.Path(), sc.Name()) {
+				v = cc.Args[0]
+				continue
+			}
+		}
+		return v
+	}
+	return v
 }
 
 // responseShaped reports whether a type has the methods of an http.ResponseWriter.
@@ -605,6 +634,23 @@ func (c *condCtx) writerDecision() decision {
 	if isDiscard(v) || provablyOtherWriter(v.Type()) {
 		return decision{drop: true}
 	}
+	// A writer made around another one (bufio, gzip, tabwriter) writes where that one writes: a file stays a file.
+	if inner := unwrapWriter(v); inner != v {
+		if isDiscard(inner) || provablyOtherWriter(inner.Type()) {
+			return decision{drop: true}
+		}
+		if ts, ok := dynTypes(inner, 0); ok && len(ts) > 0 {
+			other := true
+			for _, t := range ts {
+				if !provablyOtherWriter(t) {
+					other = false
+				}
+			}
+			if other {
+				return decision{drop: true}
+			}
+		}
+	}
 	ts, ok := dynTypes(v, 0)
 	if ok && len(ts) > 0 {
 		other := true
@@ -617,7 +663,7 @@ func (c *condCtx) writerDecision() decision {
 			return decision{drop: true}
 		}
 	}
-	if *row.WriterArg != writerIsRecv && !(row.Pkg == "io" && row.Recv == nil && strings.HasPrefix(row.Name, "Copy")) {
+	if *row.WriterArg != writerIsRecv && !(row.Pkg == "io" && row.Recv == nil && strings.HasPrefix(row.Name, "Copy")) && row.Name != "WriteTo" {
 		return decision{}
 	}
 	if r, ok := rootOf(v, 0); ok && responseShaped(r.base.Type()) {

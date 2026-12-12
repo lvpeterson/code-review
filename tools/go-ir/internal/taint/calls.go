@@ -69,6 +69,19 @@ func (a *fa) evalCall(c ssa.CallInstruction, blk *ssa.BasicBlock) {
 		}
 		a.noBody(c, id, args, argTypes, res)
 	}
+	if common.IsInvoke() && len(site.targets) > 0 {
+		// A write through an interface that resolved to code of the program only: the writers of the standard
+		// library behind it are not among the targets, so the interface method itself is the sink.
+		bodies := true
+		for _, t := range site.targets {
+			bodies = bodies && len(t.Blocks) > 0
+		}
+		if id := a.w.identifyObj(common.Method); bodies && id.ok {
+			for _, row := range writerSinks(id) {
+				a.applySink(c, id, row, args, 1)
+			}
+		}
+	}
 	if site.ifaceUnknown {
 		a.unknownEffect(c, false, args, argTypes, res)
 	}
