@@ -1,0 +1,96 @@
+package taint
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// ---- A1 (fix round 2): no widening; a function whose label sets grow past the bound is limited ----
+
+func fixcStruct(sb *strings.Builder, n int) {
+	sb.WriteString("type Big struct {\n")
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(sb, "\tF%d string\n", i)
+	}
+	sb.WriteString("}\n\n")
+}
+
+// A callee that copies more fields than the bound allows is named as limited ("taint budget reached"), and only
+// it: the caller sees an unknown call, so the flow is found, as unknown, wherever it ends up.
+func TestFixCBigCalleeIsLimitedCallersSeeUnknown(t *testing.T) {
+	for _, field := range []int{7, 300} {
+		n := maxLabelSet + 40
+		var sb strings.Builder
+		sb.WriteString("package big\n\nimport (\n\t\"database/sql\"\n\t\"net/http\"\n)\n\nvar db *sql.DB\n\n")
+		fixcStruct(&sb, n)
+		sb.WriteString("func fill(src *Big, dst *Big) {\n")
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&sb, "\tdst.F%d = src.F%d\n", i, i)
+		}
+		sb.WriteString("}\n\nfunc H(w http.ResponseWriter, r *http.Request) {\n\tvar a, b Big\n\ta.F7 = r.FormValue(\"q\") // @src\n\tfill(&a, &b)\n")
+		fmt.Fprintf(&sb, "\tdb.Query(b.F%d) // @sink\n}\n", field)
+		l := buildModule(t, "big", map[string]string{"go.mod": fix1GoMod, "cases/big/x.go": sb.String()}, Budget{})
+		if len(l.res.Limited) != 1 || !strings.HasSuffix(l.res.Limited[0].Function, "fill") || l.res.Limited[0].Reason != "taint budget reached" {
+			t.Fatalf("field %d: limited = %+v, want only fill", field, l.res.Limited)
+		}
+		m := l.marker["big"]
+		found := false
+		for _, k := range gotKeys(l.res, "cases/big/") {
+			if strings.Contains(k, m["src"]) && strings.Contains(k, m["sink"]) && strings.HasPrefix(k, "sql") {
+				found = true
+				if !strings.Contains(k, "unknown=true") {
+					t.Errorf("field %d: flow through a limited callee is firm: %s", field, k)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("field %d: flow lost, got %v", field, gotKeys(l.res, "cases/big/"))
+		}
+	}
+}
+
+const fixcFields = 600 // above the old widening bound of 512, far below the new one
+
+// Cleaning, unescaping and by-value structs through a callee with many fields are exact, not widened.
+func TestFixCManyFieldsUnescapeStillFlows(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("package many\n\nimport (\n\t\"fmt\"\n\t\"html\"\n\t\"net/http\"\n)\n\n")
+	fixcStruct(&sb, fixcFields)
+	sb.WriteString("func merge(p *Big) *Big {\n\tr := &Big{}\n\tr.F0 = html.UnescapeString(p.F0)\n")
+	for i := 1; i < fixcFields; i++ {
+		fmt.Fprintf(&sb, "\tr.F%d = p.F%d\n", i, i)
+	}
+	sb.WriteString("\treturn r\n}\n\nfunc H(w http.ResponseWriter, r *http.Request) {\n")
+	sb.WriteString("\tq := html.EscapeString(r.FormValue(\"q\")) // @src\n\tres := merge(&Big{F0: q})\n\tfmt.Fprint(w, res.F0) // @sink\n}\n")
+	l := buildModule(t, "many", map[string]string{"go.mod": fix1GoMod, "cases/many/x.go": sb.String()}, Budget{})
+	if len(l.res.Limited) != 0 {
+		t.Fatalf("limited: %+v", l.res.Limited)
+	}
+	m := l.marker["many"]
+	for _, k := range gotKeys(l.res, "cases/many/") {
+		if strings.HasPrefix(k, "xss_write") && strings.Contains(k, m["src"]) && strings.Contains(k, m["sink"]) {
+			return
+		}
+	}
+	t.Errorf("unescaped data written to the response: flow lost, got %v", gotKeys(l.res, "cases/many/"))
+}
+
+func TestFixCManyFieldsByValueStructStillWritesBack(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("package many\n\nimport (\n\t\"database/sql\"\n\t\"net/http\"\n)\n\nvar db *sql.DB\n\n")
+	fixcStruct(&sb, fixcFields)
+	sb.WriteString("type Box struct{ M *Big }\n\nfunc fill(src *Big, dst Box) {\n")
+	for i := 0; i < fixcFields; i++ {
+		fmt.Fprintf(&sb, "\tdst.M.F%d = src.F%d\n", i, i)
+	}
+	sb.WriteString("}\n\nfunc H(w http.ResponseWriter, r *http.Request) {\n\tvar a Big\n\ta.F3 = r.FormValue(\"q\") // @src\n\tout := &Big{}\n\tfill(&a, Box{M: out})\n\tdb.Query(out.F3) // @sink\n}\n")
+	l := buildModule(t, "many", map[string]string{"go.mod": fix1GoMod, "cases/many/x.go": sb.String()}, Budget{})
+	m := l.marker["many"]
+	for _, k := range gotKeys(l.res, "cases/many/") {
+		if strings.HasPrefix(k, "sql") && strings.Contains(k, m["src"]) && strings.Contains(k, m["sink"]) {
+			return
+		}
+	}
+	t.Errorf("copy into a struct passed by value: flow lost, got %v", gotKeys(l.res, "cases/many/"))
+}

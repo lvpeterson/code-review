@@ -169,6 +169,8 @@ type world struct {
 
 	done      map[*ssa.Function]bool
 	forced    map[*ssa.Function]bool
+	// bailed holds the functions whose analysis stopped because a label set grew too big (see tooBig).
+	bailed map[*ssa.Function]bool
 	stop      string
 	panicText string
 }
@@ -179,7 +181,7 @@ func newWorld(r *ssair.Result, t *tables.Tables, b Budget, h hooks) *world {
 		ptrPathCache: map[types.Type][]string{}, anchored: map[string]bool{}, globalInit: map[*ssa.Global]ssa.Value{},
 		modPkgs: map[*types.Package]bool{}, nodeIdx: map[*ssa.Function]int{}, sites: map[ssa.CallInstruction]*siteInfo{},
 		gcells: map[*ssa.Global]*LabelSet{}, gdirty: map[*ssa.Global]bool{}, greaders: map[*ssa.Global]map[*ssa.Function]bool{},
-		done: map[*ssa.Function]bool{}, forced: map[*ssa.Function]bool{}}
+		done: map[*ssa.Function]bool{}, forced: map[*ssa.Function]bool{}, bailed: map[*ssa.Function]bool{}}
 }
 
 // Run analyses every function of r and returns the flows found. It never modifies r.
@@ -395,17 +397,59 @@ func (w *world) solveComp(comp []*ssa.Function) {
 
 func (w *world) analyze(fn *ssa.Function) bool {
 	w.checkBudget()
+	if w.bailed[fn] {
+		return false
+	}
 	w.analyses++
 	if w.h.beforeAnalyze != nil {
 		w.h.beforeAnalyze(fn, w.analyses)
 	}
 	a := newFA(w, fn)
-	ns := a.run()
+	changed, big := w.runFA(a)
+	if !big {
+		return changed
+	}
+	// A label set of this function passed maxLabelSet: stop analysing it. It is listed as limited and its
+	// callers treat a call to it as unknown. What it found before it stopped is real and stays: flows, the
+	// parameter-to-sink effects (a caller still delivers its data to them), the package-level cells it filled.
+	// Results, writes and stores into package-level variables are not kept: the unknown call stands for them.
+	w.bailed[fn] = true
+	w.forced[fn] = true
+	delete(w.vals, fn)
 	old := w.summary(fn)
-	changed := old.merge(ns)
-	w.vals[fn] = a.export()
-	w.publishGlobals(ns)
-	return changed
+	part := newSummary(len(old.Results))
+	part.Sinks = a.sum.Sinks
+	atLimit(func() { old.merge(part) })
+	old.Results, old.Writes, old.Globals = make([]LabelSet, len(old.Results)), map[int]*LabelSet{}, map[*ssa.Global]*LabelSet{}
+	atLimit(func() { w.publishGlobals(a.partialGlobals()) })
+	return true
+}
+
+// runFA analyses one function and folds the result into its summary, the values and the package-level cells; big
+// is true when a label set of it grew past maxLabelSet on the way.
+func (w *world) runFA(a *fa) (changed, big bool) {
+	big = atLimit(func() {
+		ns := a.run()
+		old := w.summary(a.fn)
+		changed = old.merge(ns)
+		w.vals[a.fn] = a.export()
+		w.publishGlobals(ns)
+	})
+	return changed, big
+}
+
+// atLimit runs f and reports whether a label set passed maxLabelSet in it (the tooBig panic). Other panics go on.
+func atLimit(f func()) (big bool) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if _, ok := rec.(tooBig); !ok {
+				panic(rec)
+			}
+			big = true
+		}
+	}()
+	f()
+	return false
 }
 
 func (w *world) summary(fn *ssa.Function) *Summary {
@@ -452,7 +496,11 @@ func (s *LabelSet) addNew(path string, l *Label) bool {
 	if _, ok := b[k]; ok {
 		return false
 	}
+	if s.n >= maxLabelSet {
+		panic(tooBig{})
+	}
 	b[k] = l
+	s.n++
 	s.ord = nil
 	return true
 }
@@ -492,7 +540,7 @@ func (w *world) paramOrigin(fn *ssa.Function, idx int, sub string) *Origin {
 
 // specialize narrows a parameter label to a part of the parameter; other labels are unchanged.
 func (w *world) specialize(l *Label, extra string) *Label {
-	if l.Origin.Kind != OriginParam || extra == "" || l.spread {
+	if l.Origin.Kind != OriginParam || extra == "" {
 		return l
 	}
 	n := *l

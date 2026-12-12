@@ -256,7 +256,8 @@ func (fc *flowCtx) rel(frames []frame, i int, v ssa.Value, k kind, use ssa.Instr
 				return true
 			}
 		case taint.OriginIdentity:
-			if k == kIdent && fc.verified(o, use) {
+			// An identity that went through a call nobody can see into may be anything: it proves nothing.
+			if k == kIdent && !l.ViaUnknown && fc.verified(o, use) {
 				return true
 			}
 		case taint.OriginParam:

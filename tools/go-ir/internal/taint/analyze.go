@@ -436,3 +436,22 @@ func (a *fa) export() map[ssa.Value][]Label {
 	}
 	return out
 }
+
+// partialGlobals is what a function that was stopped (see tooBig) had stored into package-level variables so far,
+// as a summary that only holds those cells. A cell that is itself too big is left out: the function is limited.
+func (a *fa) partialGlobals() *Summary {
+	out := newSummary(0)
+	gs := make([]*ssa.Global, 0, len(a.gobjs))
+	for g := range a.gobjs {
+		gs = append(gs, g)
+	}
+	sort.Slice(gs, func(i, j int) bool { return gs[i].String() < gs[j].String() })
+	for _, g := range gs {
+		atLimit(func() {
+			if ls := a.expandOpt(ptrFact(a.gobjs[g]), false); !ls.empty() {
+				out.Globals[g] = ls
+			}
+		})
+	}
+	return out
+}

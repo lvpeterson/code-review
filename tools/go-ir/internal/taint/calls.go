@@ -182,7 +182,7 @@ func (a *fa) combine(m, l *Label, rec hopRec) *Label {
 	soft := (((m.soft &^ l.drop) &^ l.unclean) | l.soft) &^ hard
 	drop := ((m.drop &^ l.soft) | l.drop) &^ hard
 	unclean := ((m.unclean &^ hardL) | l.unclean) &^ hard
-	nl := &Label{Origin: m.Origin, Cleaned: hard | soft, soft: soft, drop: drop, unclean: unclean, ViaUnknown: m.ViaUnknown || l.ViaUnknown, Stub: m.Stub || l.Stub, spread: m.spread || l.spread, hops: m.hops}
+	nl := &Label{Origin: m.Origin, Cleaned: hard | soft, soft: soft, drop: drop, unclean: unclean, ViaUnknown: m.ViaUnknown || l.ViaUnknown, Stub: m.Stub || l.Stub, hops: m.hops}
 	nl.hops = push(nl.hops, rec.file, rec.line, rec.note)
 	for _, h := range l.hops.forward() {
 		nl.hops = push(nl.hops, h.file, h.line, h.note)
@@ -230,8 +230,7 @@ func (c *substCtx) combine(m, l *Label) *Label {
 	return n
 }
 
-// subst replaces the parameter labels of a callee's label set by what the caller passed. A spread callee label
-// puts everything the caller passed at the label's own path: the data may be anywhere below it.
+// subst replaces the parameter labels of a callee's label set by what the caller passed.
 func (c *substCtx) subst(ls *LabelSet) *LabelSet {
 	out := &LabelSet{}
 	ls.each(func(vp string, l *Label) {
@@ -246,11 +245,7 @@ func (c *substCtx) subst(ls *LabelSet) *LabelSet {
 		}
 		for _, pm := range c.read(l.Origin.Index, l.Origin.Sub) {
 			c.a.w.pulse()
-			p := joinPath(vp, pm.path)
-			if l.spread {
-				p = vp
-			}
-			out.Add(p, c.combine(pm.l, l))
+			out.Add(joinPath(vp, pm.path), c.combine(pm.l, l))
 		}
 	})
 	return out
@@ -260,6 +255,11 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 	if len(args) != len(t.Params) {
 		a.unknownEffect(c, false, args, argTypes, res)
 		return
+	}
+	// A callee whose analysis was stopped (tooBig) is an unknown call; only the sink effects it had found stay.
+	bailed := a.w.bailed[t]
+	if bailed {
+		a.unknownEffect(c, false, args, argTypes, res)
 	}
 	sum := a.w.summary(t)
 	all := make([]*Fact, len(args), len(args)+len(t.FreeVars))
@@ -274,7 +274,7 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 	rec := a.hopAt(c, t)
 	sc := a.newSubst(exp, rec)
 	for i := range sum.Results {
-		if i < len(res) {
+		if i < len(res) && !bailed {
 			res[i].L.join(sc.subst(&sum.Results[i]))
 		}
 	}
@@ -306,11 +306,7 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 		pt := a.w.relocate(e.Pt, c, a.fn, ssaArg)
 		for _, pm := range sc.read(idx, e.L.Origin.Sub) {
 			a.w.pulse()
-			dp := pm.path
-			if e.L.spread {
-				dp = ""
-			}
-			a.deliver(sc.combine(pm.l, e.L), pt, dp)
+			a.deliver(sc.combine(pm.l, e.L), pt, pm.path)
 		}
 	}
 }

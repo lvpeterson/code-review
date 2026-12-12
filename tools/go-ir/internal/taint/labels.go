@@ -228,10 +228,6 @@ type Label struct {
 	drop ClassSet
 	// unclean (parameter labels only) is the set of classes whose cleaning the function undoes (an unescape).
 	unclean ClassSet
-	// spread (parameter labels only) says the data may be anywhere below the label's path, not only at the same
-	// place as in the parameter, so reading a part of the value must not narrow the label to a part of the
-	// parameter. Widened labels (see LabelSet.Add) and what a call makes of them are spread.
-	spread bool
 	hops   *hop
 }
 
@@ -250,9 +246,6 @@ func keyOf(l *Label) lkey {
 	}
 	if l.Stub {
 		f |= 2
-	}
-	if l.spread {
-		f |= 4
 	}
 	return lkey{l.Origin, l.Cleaned, l.soft, l.drop, l.unclean, f}
 }
@@ -341,14 +334,14 @@ func (l *Label) withFlags(unknown, stub bool) *Label {
 	return &n
 }
 
-// maxParamLabels is how many parameter labels one label set may hold before its biggest parameter is widened.
-const maxParamLabels = 512
+// maxLabelSet is how many labels one label set may hold. A set that grows past it stops the analysis of the
+// function that is building it (see tooBig): the function is listed as limited and its callers treat a call to it
+// as an unknown call. A real program needs a few hundred labels at most; the sets that pass this bound come from a
+// pointer cycle in a struct that is unrolled to the path depth and then multiplied again in every caller.
+const maxLabelSet = 4096
 
-// paramID names a parameter (or free variable) of a function.
-type paramID struct {
-	fn  *ssa.Function
-	idx int
-}
+// tooBig is the panic value of a label set that passed maxLabelSet. The analysis of one function recovers it.
+type tooBig struct{}
 
 type slot struct {
 	path string
@@ -357,50 +350,18 @@ type slot struct {
 }
 
 // LabelSet holds labels by access path, one label per (origin, cleaned set, flags) at each path. The shortest
-// hop chain wins.
-//
-// Widening bounds the size. A set that holds more than maxParamLabels parameter labels gives up the detail of
-// its biggest parameter: every label of that parameter is replaced by one label for the whole parameter at the
-// whole value, cleaned for nothing, via_unknown and spread. That label stands for every outcome of the labels
-// it replaced: where they reach a sink it reaches it too (nothing is cleaned), what a caller passes in is
-// found whatever part of the parameter was meant (the whole parameter), it sits at the root and covers every
-// path, and narrowing is switched off (spread). The only thing given up is certainty: the result is REVIEW
-// (via_unknown), never a missing flow. Later labels of a widened parameter are absorbed by it.
-//
-// Dominance between labels of one slot (a label that is at least as bad as another for every caller) is not
-// used. On the worst real sets, cleaned, soft, drop, unclean and the flags took one or two values; what
-// multiplied was the part of the parameter (Sub) times the path, and two such labels only stand for the same
-// data when both are moved by the same extra steps, which was 11 percent of that set.
+// hop chain wins. A set never holds more than maxLabelSet labels: the Add that would pass the bound panics with
+// tooBig, so no label is ever merged, widened or dropped to stay under it.
 type LabelSet struct {
 	m map[string]map[lkey]*Label
 	// ord is the sorted view that each uses; nil when it is stale.
-	ord    []slot
-	nparam int
-	wide   map[paramID]bool
-}
-
-func pid(l *Label) paramID { return paramID{l.Origin.Fn, l.Origin.Index} }
-
-// isWidened says the label is the label that widening makes (and a merge may bring in).
-func (l *Label) isWidened(path string) bool {
-	return l.Origin.Kind == OriginParam && l.spread && l.ViaUnknown && path == "" && l.Origin.Sub == "" &&
-		l.Cleaned == 0 && l.soft == 0 && l.drop == 0 && l.unclean == 0
+	ord []slot
+	n   int
 }
 
 // Add inserts a label at a path (cut to three steps) and reports whether the set changed.
 func (s *LabelSet) Add(path string, l *Label) bool {
 	path = trunc(path)
-	param := l.Origin.Kind == OriginParam
-	if param {
-		id := pid(l)
-		if s.wide[id] {
-			return false
-		}
-		if l.isWidened(path) {
-			s.widenParam(id, l)
-			return true
-		}
-	}
 	if s.m == nil {
 		s.m = map[string]map[lkey]*Label{}
 	}
@@ -412,14 +373,12 @@ func (s *LabelSet) Add(path string, l *Label) bool {
 	k := keyOf(l)
 	old, ok := b[k]
 	if !ok {
-		b[k] = l
-		s.ord = nil
-		if param {
-			s.nparam++
-			if s.nparam > maxParamLabels {
-				s.widenBiggest()
-			}
+		if s.n >= maxLabelSet {
+			panic(tooBig{})
 		}
+		b[k] = l
+		s.n++
+		s.ord = nil
 		return true
 	}
 	if l.hops.length() < old.hops.length() {
@@ -430,95 +389,13 @@ func (s *LabelSet) Add(path string, l *Label) bool {
 	return false
 }
 
-// widenBiggest widens the parameter with the most labels, and again until the set is at half the limit.
-func (s *LabelSet) widenBiggest() {
-	for s.nparam > maxParamLabels/2 {
-		count := map[paramID]int{}
-		for _, b := range s.m {
-			for _, l := range b {
-				if l.Origin.Kind == OriginParam {
-					count[pid(l)]++
-				}
-			}
-		}
-		var best paramID
-		n := 0
-		for id, c := range count {
-			if s.wide[id] {
-				continue // already one label
-			}
-			if c > n || (c == n && paramIDLess(id, best)) {
-				best, n = id, c
-			}
-		}
-		if n == 0 {
-			return
-		}
-		s.widenParam(best, nil)
-	}
-}
-
-func paramIDLess(a, b paramID) bool {
-	if a.idx != b.idx {
-		return a.idx < b.idx
-	}
-	return a.fn.String() < b.fn.String()
-}
-
-// widenParam replaces every label of a parameter by the widened label. given is the widened label when the
-// caller already has one (a merge); it is made from the labels it replaces otherwise.
-func (s *LabelSet) widenParam(id paramID, given *Label) {
-	var root *Origin
-	var hops *hop
-	stub := false
-	have := false
-	for _, e := range s.sorted() {
-		l := e.l
-		if l.Origin.Kind != OriginParam || pid(l) != id {
-			continue
-		}
-		root = l.Origin.root
-		stub = stub || l.Stub
-		if !have || l.hops.length() < hops.length() {
-			hops, have = l.hops, true
-		}
-		delete(s.m[e.path], e.k)
-		if len(s.m[e.path]) == 0 {
-			delete(s.m, e.path)
-		}
-		s.nparam--
-	}
-	w := given
-	if w == nil {
-		w = &Label{Origin: root, ViaUnknown: true, Stub: stub, spread: true, hops: hops}
-	}
-	if s.wide == nil {
-		s.wide = map[paramID]bool{}
-	}
-	s.wide[id] = true
-	if s.m == nil {
-		s.m = map[string]map[lkey]*Label{}
-	}
-	b := s.m[""]
-	if b == nil {
-		b = map[lkey]*Label{}
-		s.m[""] = b
-	}
-	b[keyOf(w)] = w
-	s.nparam++
-	s.ord = nil
-}
-
 func (s *LabelSet) empty() bool { return s == nil || len(s.m) == 0 }
 
 func (s *LabelSet) size() int {
-	n := 0
-	if s != nil {
-		for _, b := range s.m {
-			n += len(b)
-		}
+	if s == nil {
+		return 0
 	}
-	return n
+	return s.n
 }
 
 // sorted returns the labels in a fixed order: by path, then origin, cleaned set and flags. The order is kept
