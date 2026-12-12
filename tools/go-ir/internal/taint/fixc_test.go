@@ -94,3 +94,59 @@ func TestFixCManyFieldsByValueStructStillWritesBack(t *testing.T) {
 	}
 	t.Errorf("copy into a struct passed by value: flow lost, got %v", gotKeys(l.res, "cases/many/"))
 }
+
+// ---- A2 (fix round 2): the request of an http.Response is outbound only if the program never stores one ----
+
+const fixcRespHead = `package a2
+
+import (
+	"database/sql"
+	"net/http"
+)
+
+var db *sql.DB
+
+func Out(w http.ResponseWriter, r *http.Request) {
+	resp, _ := http.Get("https://example.test/x")
+	db.Query(resp.Request.FormValue("a")) // line 12: read from a response of a client call
+}
+
+`
+
+// Any store of a request into the Request field of an http.Response (a literal, an assignment, through an
+// embedded struct) makes the program keep the request kind for every read of that field.
+func TestFixCResponseRequestStoredStaysRequest(t *testing.T) {
+	cases := map[string]string{
+		"literal": `func Build(w http.ResponseWriter, r *http.Request) {
+	resp := &http.Response{Request: r}
+	db.Query(resp.Request.FormValue("q")) // line 17
+}
+`,
+		"assign": `func Build(w http.ResponseWriter, r *http.Request) {
+	var resp http.Response
+	resp.Request = r
+	db.Query(resp.Request.FormValue("q")) // line 18
+}
+`,
+		"embedded": `type wrap struct{ *http.Response }
+
+func Build(w http.ResponseWriter, r *http.Request) {
+	x := wrap{&http.Response{Request: r}}
+	db.Query(x.Request.FormValue("q")) // line 19
+}
+`,
+	}
+	for name, body := range cases {
+		l := fixaModule(t, "a2", fixcRespHead+body)
+		got := strings.Join(fixaFlows(l, "a2"), " ")
+		if strings.Contains(got, "sql:outbound:") {
+			t.Errorf("%s: an outbound flow although the program stores a request into a response: %s", name, got)
+		}
+		if !strings.Contains(got, "sql:request:12:") {
+			t.Errorf("%s: the client response is not a request flow (whole program rule): %s", name, got)
+		}
+		if n := strings.Count(got, "sql:request:"); n != 2 {
+			t.Errorf("%s: %d request flows, want 2: %s", name, n, got)
+		}
+	}
+}

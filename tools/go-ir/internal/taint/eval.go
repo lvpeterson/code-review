@@ -243,8 +243,12 @@ func (a *fa) fieldSource(in ssa.Instruction, base ssa.Value, field int, out *Fac
 // fromResponseRequest reports whether a *http.Request value is, on every path, the Request field of an
 // http.Response. That request is the one the client sent (the last one, after redirects): what is read from it is
 // outbound data, not data from a client of this server.
+//
+// That holds only while the program never stores a request into that field (a literal, an assignment, through an
+// embedded struct): a response built around the request of a client carries incoming data. One such store anywhere
+// in the program turns the rule off for the whole program (see responseRequestStored).
 func (a *fa) fromResponseRequest(v ssa.Value, depth int) bool {
-	if depth > 8 || v == nil {
+	if depth > 8 || v == nil || a.w.responseRequestStored() {
 		return false
 	}
 	isField := func(t types.Type, i int) bool {
@@ -330,4 +334,47 @@ func (a *fa) convSink(in ssa.Value, x ssa.Value, f *Fact) {
 		pt := a.w.sinkPoint(a.fn, in.(ssa.Instruction), r, bit, api, 0, 0, a.w.r.Stubbed[n.Obj().Pkg()])
 		a.checkSink(pt, f)
 	}
+}
+
+// responseRequestStored reports whether any function of the program stores something other than nil into the
+// Request field of an http.Response. It looks at every function once.
+func (w *world) responseRequestStored() bool {
+	if w.respStored != 0 {
+		return w.respStored > 0
+	}
+	w.respStored = -1
+	seen := map[*ssa.Function]bool{}
+	var fns []*ssa.Function
+	for _, fn := range w.r.Funcs {
+		fns = append(fns, fn)
+	}
+	fns = append(fns, w.nodes...)
+	for _, fn := range fns {
+		if fn == nil || seen[fn] {
+			continue
+		}
+		seen[fn] = true
+		for _, b := range fn.Blocks {
+			for _, in := range b.Instrs {
+				st, ok := in.(*ssa.Store)
+				if !ok {
+					continue
+				}
+				if c, isConst := st.Val.(*ssa.Const); isConst && c.IsNil() {
+					continue
+				}
+				if f, ok := st.Addr.(*ssa.FieldAddr); ok && isResponseRequestField(f.X.Type(), f.Field) {
+					w.respStored = 1
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isResponseRequestField(t types.Type, i int) bool {
+	n := namedOf(t)
+	return n != nil && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "net/http" && n.Obj().Name() == "Response" &&
+		fieldName(t, i) == "Request"
 }
