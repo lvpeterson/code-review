@@ -68,3 +68,32 @@ def test_file_outside_the_build_is_analysed_and_named(scan):
 def test_limited_functions_are_named_with_file_and_line(scan):
     note = next(n for r in scan for n in r.notes if n.startswith("taint limited to single functions for"))
     assert "web.Direct (web/web.go:14)" in note and "lim.Current (lim/lim.go:7)" in note
+
+
+# -- fix round 2, part A --------------------------------------------------------------
+
+def test_r1_generic_and_receiver_writes_are_reviewed_although_an_analysed_caller_binds_a_safe_type(scan):
+    for line in (7, 11):            # SaveT[T] (analysed caller binds Safe), (*Rec).Save
+        w = _at(scan, "GO-AUTHZ-005", "repo/more.go", line)
+        assert len(w) == 1 and w[0].confidence == "REVIEW", line
+
+
+def test_r2_outbound_value_from_an_analysed_caller_does_not_hide_the_limited_callers_request_value(scan):
+    s = _at(scan, "GO-SSRF-001", "repo/more.go", 13)
+    assert len(s) == 1 and s[0].confidence == "REVIEW"
+
+
+def test_r3_value_of_a_limited_callee_next_to_request_taint_is_reviewed(scan):
+    c = _at(scan, "GO-INJ-002", "handlers/more.go", 19)
+    assert len(c) >= 1 and all(f.confidence == "REVIEW" for f in c)
+
+
+def test_r5_file_with_only_a_package_variable_outside_the_build_is_analysed_and_named(scan):
+    assert len(_at(scan, "GO-INJ-002", "tagged/c_windows.go", 11)) == 1
+    note = next(n for r in scan for n in r.notes if "excluded from the build" in n)
+    assert "tagged/c_windows.go" in note
+
+
+def test_r7_nested_any_field_in_a_limited_handler_gives_a_response_review(scan):
+    r = _at(scan, "GO-AUTHZ-006", "web/more.go", 23)
+    assert len(r) >= 1 and all(f.confidence == "REVIEW" for f in r)

@@ -123,6 +123,83 @@ class _Objects:
         return set(), True
 
 
+    # -- fields that hide a value
+    def hidden(self, sid: tuple) -> bool:
+        """True when the struct, or a struct its fields lead to (``_MAX_DEPTH`` levels down), has a field of
+        interface or type-parameter type (``error`` excepted): a stored struct may travel inside it, so the value
+        serialized from this struct cannot be fully named. The rule of the helper's hiddenField, on syntax."""
+        return self._struct_hidden(sid, 0, set())
+
+    def _struct_hidden(self, sid: tuple, depth: int, seen: set) -> bool:
+        if depth > _MAX_DEPTH or sid in seen:
+            return False
+        sn = self.struct_node(*sid)
+        if sn is None:
+            return False
+        seen.add(sid)
+        spec, fi, pkg = sn
+        tparams = _type_params(spec)
+        return self._fields_hidden(spec.child_by_field_name("type"), fi, pkg, tparams, depth, seen)
+
+    def _fields_hidden(self, st: Node | None, fi: FileInfo, pkg: PkgInfo, tparams: set, depth: int,
+                       seen: set) -> bool:
+        for fd in (st.named_children[0].named_children if st is not None and st.named_children else []):
+            if fd.type == "field_declaration":
+                tn = fd.child_by_field_name("type")
+                if tn is not None and self._type_hidden(tn, fi, pkg, tparams, depth + 1, seen):
+                    return True
+        return False
+
+    def _type_hidden(self, tn: Node, fi: FileInfo, pkg: PkgInfo, tparams: set, depth: int, seen: set) -> bool:
+        t = tn.type
+        if t == "interface_type":
+            return True
+        if t == "type_identifier":
+            name = _t(tn)
+            if name in tparams:
+                return True
+            if name == "any" and name not in pkg.types:
+                return True
+            if name == "error":
+                return False
+            ent = pkg.types.get(name)
+            if ent is None:
+                return False
+            ty = ent[0].child_by_field_name("type")
+            if ty is None:
+                return False
+            if ty.type == "struct_type":
+                return self._struct_hidden((pkg.dir, name), depth, seen)
+            return self._type_hidden(ty, ent[1], pkg, _type_params(ent[0]), depth, seen)
+        if t == "struct_type":
+            return depth <= _MAX_DEPTH and self._fields_hidden(tn, fi, pkg, tparams, depth, seen)
+        if t == "generic_type":
+            base = tn.child_by_field_name("type")
+            args = tn.child_by_field_name("type_arguments")
+            if args is not None and any(self._type_hidden(a, fi, pkg, tparams, depth, seen)
+                                        for a in args.named_children):
+                return True
+            return base is not None and self._type_hidden(base, fi, pkg, tparams, depth, seen)
+        if t in ("pointer_type", "slice_type", "array_type", "implicit_length_array_type", "parenthesized_type",
+                 "type_elem"):
+            inner = tn.child_by_field_name("element") or (tn.named_children[-1] if tn.named_children else None)
+            return inner is not None and self._type_hidden(inner, fi, pkg, tparams, depth, seen)
+        if t == "map_type":
+            v = tn.child_by_field_name("value")
+            return v is not None and self._type_hidden(v, fi, pkg, tparams, depth, seen)
+        if t == "channel_type":
+            v = tn.child_by_field_name("value")
+            return v is not None and self._type_hidden(v, fi, pkg, tparams, depth, seen)
+        return False
+
+
+def _type_params(spec: Node) -> set:
+    tp = spec.child_by_field_name("type_parameters")
+    if tp is None:
+        return set()
+    return {_t(nm) for d in tp.named_children for nm in d.children_by_field_name("name")}
+
+
 class _Wrap:
     """A literal_value body standing in for a composite literal (``child_by_field_name("body")``)."""
 
@@ -182,6 +259,8 @@ def extract_objects(root: Path, dirs: list[str] | None = None, index: Index | No
         structs: list = sorted(set(found) | (persisted_ids if unres else set()))
         if unres and not structs:
             structs = [None]                       # nothing to name: the rule reports the call as REVIEW
+        elif any(ob.hidden(sid) for sid in found):
+            structs.append(None)                   # a field that may hold a stored struct: REVIEW as well
         for sid in structs:
             if sid is not None:
                 ob.used.add(sid)

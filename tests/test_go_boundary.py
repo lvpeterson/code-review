@@ -137,11 +137,12 @@ def test_p5_persist_call_fed_by_a_parameter_or_untraced_value_is_an_unproven_mod
     assert w.type == LOCAL_STRUCT["id"]     # the helper's struct id, so the rule finds its fields
 
 
-def test_unproven_model_write_is_dropped_where_the_helper_has_a_write_flow(tmp_path, monkeypatch):
+def test_unproven_model_write_is_kept_where_the_helper_has_a_write_flow(tmp_path, monkeypatch):
     m = _scan(tmp_path, monkeypatch, {"repo/repo.go": WRITE, "models/models.go": MODELS},
               structs=[USER_STRUCT], flows=[_hflow("model_write", "repo/repo.go", 10, ftype=USER_STRUCT["id"])])
+    # a helper model_write flow never suppresses the unproven one (fix 2, R1)
     assert sorted((f.sink.line, f.source.kind) for f in m.facts.flows if f.cls == "model_write") == \
-        [(10, "request"), (12, "unproven"), (16, "unproven"), (22, "unproven"), (28, "unproven")]
+        [(10, "request"), (10, "unproven"), (12, "unproven"), (16, "unproven"), (22, "unproven"), (28, "unproven")]
 
 
 def test_front_end_model_write_of_a_parameter_alone(tmp_path):
@@ -291,3 +292,243 @@ def test_limited_note_names_a_single_function_with_file_and_line(tmp_path, monke
     m = _scan(tmp_path, monkeypatch, {"main.go": LIMITED_SRC}, limited=[LIM])
     note = next(n for n in m.notes if n.startswith("taint limited"))
     assert "example.test/app.limited (main.go:10)" in note and "for 1 function(s) in: ." in note
+
+
+# ======================================================================================
+# Fix round 2, part A: only a reported helper flow may replace an unproven one
+# ======================================================================================
+
+# -- R1, R2: the predicate ------------------------------------------------------------
+
+def _flow(cls, kind):
+    doc = _helper_doc()
+    doc["flows"] = [_hflow(cls, "a.go", 1, kind=kind)]
+    return load_facts(doc).flows[0]
+
+
+@pytest.mark.parametrize("cls,kind,expect", [
+    ("sql", "request", True), ("command", "request", True), ("xss_html", "request", True),
+    ("log", "request", True), ("ssrf", "request", True),
+    ("model_write", "request", False),      # no rule reports a model_write flow on its own
+    ("object_id", "request", False),        # the object rules decide, and the class is in the key
+    ("sql", "outbound", False),             # an outbound value into a class the rules do not report
+    ("ssrf", "outbound", False),
+    ("sql", "unproven", False), ("sql", "identity", False),
+])
+def test_r1_r2_only_a_request_flow_of_a_reported_class_replaces_an_unproven_one(cls, kind, expect):
+    assert model._replaces_unproven(_flow(cls, kind)) is expect
+
+
+def test_r1_r2_reported_classes_are_the_ones_the_taint_rules_report():
+    from languages.go import rules_taint
+    assert model._REPORTED_REQUEST_CLASSES == frozenset(rules_taint._RULES)
+
+
+R1_SRC = ('package repo\n\nimport (\n\t"net/http"\n\n\t"gorm.io/gorm"\n)\n\nvar DB *gorm.DB\n\n'
+          'func Save[T any](v *T) { DB.Create(v) }\n\n'                                           # 11
+          'func Fetch(u string) { http.Get(u) }\n')                                              # 13
+
+
+def test_r1_generic_write_with_a_helper_model_write_flow_stays_unproven(tmp_path, monkeypatch):
+    m = _scan(tmp_path, monkeypatch, {"repo/repo.go": R1_SRC},
+              flows=[_hflow("model_write", "repo/repo.go", 11, ftype="example.test/app/models.Safe")])
+    assert ("model_write", "unproven", "repo/repo.go", 11) in _sig(m)
+
+
+def test_r2_outbound_helper_flow_does_not_hide_an_unproven_ssrf(tmp_path, monkeypatch):
+    m = _scan(tmp_path, monkeypatch, {"repo/repo.go": R1_SRC},
+              flows=[_hflow("ssrf", "repo/repo.go", 13, kind="outbound")])
+    assert ("ssrf", "unproven", "repo/repo.go", 13) in _sig(m)
+
+
+def test_r1_object_id_helper_flow_is_not_in_the_filter_key():
+    # an unproven flow is never an object_id flow, so nothing of that class can be hidden by the filter
+    assert model._replaces_unproven(_flow("object_id", "request")) is False
+
+
+# -- R3: the unproven candidate next to request taint ------------------------------------
+
+R3_SRC = ('package main\n\nimport (\n\t"net/http"\n\t"os/exec"\n\n\t"example.test/app/lim"\n)\n\n'
+          'func pick(s string) string { return lim.Current() }\n\n'                                # 10
+          'func A(w http.ResponseWriter, r *http.Request) {\n'                                    # 12
+          '\texec.Command("sh", "-c", pick(r.FormValue("k"))).Run()\n}\n\n'                       # 13
+          'func B(w http.ResponseWriter, r *http.Request) {\n'                                    # 16
+          '\tcmd := r.FormValue("k")\n\tcmd = lim.Current()\n'
+          '\texec.Command("sh", "-c", cmd).Run()\n}\n')                                           # 19
+R3_LIM = 'package lim\n\nimport "example.test/private/bus"\n\nvar last string\n\nfunc Current() string { bus.Publish("x"); return last }\n'
+
+
+def test_r3_unproven_candidate_is_kept_next_to_request_taint_in_a_non_limited_function(tmp_path, monkeypatch):
+    m = _scan(tmp_path, monkeypatch, {"main.go": R3_SRC, "lim/lim.go": R3_LIM},
+              limited=[_lim("example.test/app/lim.Current", "lim/lim.go", 7, 7)])
+    got = _sig(m, "unproven")
+    assert ("command", "unproven", "main.go", 19) in got
+    assert ("command", "unproven", "main.go", 13) in got
+
+
+def test_r3_pure_front_end_scan_gains_no_unproven_duplicate(tmp_path):
+    _write(tmp_path, "main.go", R3_SRC)
+    _write(tmp_path, "lim/lim.go", R3_LIM)
+    flows = frontend_taint.extract_flows(tmp_path)
+    assert [f["source"]["kind"] for f in flows if f["sink"]["line"] == 19] == ["request"]
+
+
+R3_WRITE = ('package repo\n\nimport (\n\t"encoding/json"\n\t"net/http"\n\n\t"gorm.io/gorm"\n)\n\nvar DB *gorm.DB\n\n'
+            'type U struct{ Role string }\n\n'
+            'func Save(w http.ResponseWriter, r *http.Request, p *U) {\n'                          # 14
+            '\tvar u U\n\tjson.NewDecoder(r.Body).Decode(&u)\n\tu = *p\n\tDB.Create(&u)\n}\n')       # 18
+
+
+def test_r3_model_write_of_a_bound_value_also_gets_the_unproven_candidate(tmp_path, monkeypatch):
+    m = _scan(tmp_path, monkeypatch, {"repo/repo.go": R3_WRITE})
+    assert ("model_write", "unproven", "repo/repo.go", 18) in _sig(m)
+
+
+# -- R4: receivers and fields ---------------------------------------------------------
+
+R4_SRC = ('package repo\n\nimport "gorm.io/gorm"\n\nvar DB *gorm.DB\n\n'
+          'type Inner struct{ Role string }\n\n'
+          'type Rec struct {\n\tInner Inner\n\tRole  string\n}\n\n'                                # 9
+          'func (u *Rec) Ptr() { DB.Create(u) }\n\n'                                              # 15
+          'func (u Rec) Val() { DB.Create(&u) }\n\n'                                              # 17
+          'func (u *Rec) Star() { DB.Create(*u) }\n\n'                                            # 19
+          'func (u *Rec) Field() { DB.Create(u.Inner) }\n\n'                                      # 21
+          'func Param(u *Rec) { DB.Create(u.Inner) }\n\n'                                         # 23
+          'type Repo[T any] struct{ x int }\n\n'
+          'func (r *Repo[T]) Gen(v *T) { DB.Create(v) }\n\n'                                      # 27
+          'func (r Repo[T]) GenRecv() { DB.Create(&r) }\n\n'                                      # 29
+          'var Shared Rec\n\n'
+          'func Pkg() { DB.Create(&Shared) }\n')                                                 # 33
+
+
+def test_r4_receiver_parameter_and_field_writes_are_unproven_model_writes(tmp_path):
+    _write(tmp_path, "repo.go", R4_SRC)
+    got = sorted((f["sink"]["line"], f["source"]["kind"]) for f in frontend_taint.extract_flows(tmp_path)
+                 if f["class"] == "model_write")
+    assert got == [(n, "unproven") for n in (14, 16, 18, 20, 22, 26, 28, 32)]
+
+
+def test_r4_qualified_package_variable_is_an_unproven_model_write(tmp_path):
+    _write(tmp_path, "lim/lim.go", 'package lim\n\ntype Rec struct{ Role string }\n\nvar Last Rec\n')
+    _write(tmp_path, "repo/repo.go", 'package repo\n\nimport (\n\t"gorm.io/gorm"\n\n\t"example.test/app/lim"\n)\n\n'
+                                     'var DB *gorm.DB\n\nfunc Save() { DB.Create(&lim.Last) }\n')
+    got = [(f["sink"]["file"], f["sink"]["line"], f["source"]["kind"]) for f in frontend_taint.extract_flows(tmp_path)
+           if f["class"] == "model_write"]
+    assert got == [("repo/repo.go", 11, "unproven")]
+
+
+# -- R5: excluded files, per file -------------------------------------------------------
+
+R5_VAR = ('package tagged\n\nimport (\n\t"net/http"\n\t"os/exec"\n)\n\n'
+          'var Run = func(w http.ResponseWriter, r *http.Request) {\n'                             # 8
+          '\texec.Command("sh", "-c", r.FormValue("q")).Run()\n}\n')                                # 9
+
+
+def test_r5_file_with_only_a_package_variable_is_excluded_named_and_kept(tmp_path, monkeypatch):
+    m = _scan(tmp_path, monkeypatch, {"main.go": STD, "tagged/a_windows.go": R5_VAR})
+    assert ("command", "request", "tagged/a_windows.go", 9) in _sig(m)
+    note = next(n for n in m.notes if "excluded from the build" in n)
+    assert "tagged/a_windows.go" in note and "main.go" not in note
+
+
+def test_r5_file_with_a_known_function_is_not_excluded(tmp_path, monkeypatch):
+    src = R5_VAR + '\nfunc Other() {}\n'
+    m = _scan(tmp_path, monkeypatch, {"main.go": STD, "tagged/b.go": src})
+    assert not any("excluded from the build" in n for n in m.notes)
+    assert ("command", "request", "tagged/b.go", 9) not in _sig(m)
+
+
+def test_r5_file_known_only_by_a_limited_init_entry_is_not_excluded(tmp_path, monkeypatch):
+    m = _scan(tmp_path, monkeypatch, {"main.go": STD, "tagged/b.go": R5_VAR},
+              limited=[_lim("example.test/app/tagged.init", "tagged/b.go", 8, 10)])
+    assert not any("excluded from the build" in n for n in m.notes)
+
+
+# -- R6: a failure in the other functions ------------------------------------------------
+
+def test_r6_failed_declaration_among_the_other_functions_is_named_and_degrades(tmp_path, monkeypatch):
+    real = frontend_taint.DeclAnalyzer.solve
+
+    def boom(self):
+        if self.fn_id and self.fn_id.endswith("SQLDirect"):
+            raise RecursionError("injected")
+        return real(self)
+    monkeypatch.setattr(frontend_taint.DeclAnalyzer, "solve", boom)
+    m = _scan(tmp_path, monkeypatch, {"repo/repo.go": REPO, "web/web.go": WEB}, limited=[WEB_LIM])
+    assert m.degraded == _INCOMPLETE
+    note = next(n for n in m.notes if "could not analyse" in n)
+    assert "SQLDirect@10 (repo/repo.go:10)" in note
+
+
+def test_r6_work_cap_declaration_keeps_its_conservative_flows_and_does_not_degrade(tmp_path, monkeypatch):
+    real = frontend_taint.DeclAnalyzer.solve
+
+    def cap(self):
+        if self.fn_id and self.fn_id.endswith("SQLDirect"):
+            raise frontend_taint._WorkCap()
+        return real(self)
+    monkeypatch.setattr(frontend_taint.DeclAnalyzer, "solve", cap)
+    m = _scan(tmp_path, monkeypatch, {"repo/repo.go": REPO, "web/web.go": WEB}, limited=[WEB_LIM])
+    assert ("sql", "unproven", "repo/repo.go", 10) in _sig(m)
+    assert m.degraded is None
+
+
+# -- R7: a response struct with a hidden field ---------------------------------------
+
+R7_ENV = ('package web\n\nimport "github.com/gin-gonic/gin"\n\n'
+          'type Env struct {\n\tCode int\n\tData any\n}\n\n'                                       # 5
+          'func load() any { return nil }\n\n'
+          'func H(c *gin.Context) {\n\tc.JSON(200, Env{Code: 1, Data: load()})\n}\n')               # 12,13
+
+
+def _resp(doc):
+    return sorted(((r["line"], r["type"]) for r in doc["responses"]), key=lambda x: (x[0], x[1] or ""))
+
+
+def test_r7_pure_front_end_struct_with_an_any_field_also_gives_a_null_type_response(tmp_path):
+    _write(tmp_path, "web.go", R7_ENV)
+    got = _resp(frontend_ts.extract_facts(tmp_path))
+    assert (13, None) in got and any(l == 13 and t and t.endswith("Env") for l, t in got)
+
+
+@pytest.mark.parametrize("fields,hidden", [
+    ("V any", True), ("V interface{ M() }", True), ("V error", False), ("V string", False),
+    ("V []any", True), ("V map[string]any", True), ("V *any", True), ("V func()", False),
+    ("V T", True),                                  # a type parameter of the struct
+    ("V Named", True),                              # a named interface
+    ("V Plain", False),
+])
+def test_r7_field_types_that_hide_a_value(tmp_path, fields, hidden):
+    tp = "[T any]" if fields == "V T" else ""
+    ty = "[int]" if fields == "V T" else ""
+    src = ('package web\n\nimport "github.com/gin-gonic/gin"\n\n'
+           'type Named interface{ M() }\n\ntype Plain struct{ N int }\n\n'
+           f'type Env{tp} struct {{\n\t{fields}\n}}\n\n'
+           f'func H(c *gin.Context) {{\n\tc.JSON(200, Env{ty}{{}})\n}}\n')
+    _write(tmp_path, "web.go", src)
+    got = _resp(frontend_ts.extract_facts(tmp_path))
+    line = next(i for i, t in enumerate(src.split("\n"), 1) if "c.JSON" in t)
+    assert ((line, None) in got) is hidden
+
+
+def _chain(depth_of_any):
+    names = ["Root", "L1", "L2", "L3", "L4"]
+    out = ""
+    for i, n in enumerate(names):
+        body = "V any" if i == depth_of_any else (f"Next {names[i + 1]}" if i + 1 < len(names) else "N int")
+        out += f"type {n} struct {{\n\t{body}\n}}\n\n"
+    return ('package web\n\nimport "github.com/gin-gonic/gin"\n\n' + out
+            + 'func H(c *gin.Context) {\n\tvar r Root\n\tc.JSON(200, r)\n}\n')
+
+
+@pytest.mark.parametrize("depth,hidden", [(0, True), (2, True), (3, True), (4, False)])
+def test_r7_hidden_field_is_followed_three_levels_down(tmp_path, depth, hidden):
+    _write(tmp_path, "web.go", _chain(depth))
+    got = _resp(frontend_ts.extract_facts(tmp_path))
+    assert any(t is None for _l, t in got) is hidden
+
+
+def test_r7_limited_function_gets_the_null_type_response_too(tmp_path, monkeypatch):
+    m = _scan(tmp_path, monkeypatch, {"web/web.go": R7_ENV.replace("package web", "package web")},
+              limited=[_lim("example.test/app/web.H", "web/web.go", 12, 14)])
+    assert any(r.line == 13 and r.type is None for r in m.facts.responses)

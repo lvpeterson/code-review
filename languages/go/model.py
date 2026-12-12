@@ -16,6 +16,19 @@ _LOAD_FAILED = "load-failed "
 _INCOMPLETE = "Go taint analysis is incomplete: single-function checks failed."
 _LIST_MAX = 10
 _FUNC_DECLS = ("function_declaration", "method_declaration")
+# Classes whose request flows the taint rules always report (languages.go.rules_taint._RULES). A test keeps
+# the two in step.
+_REPORTED_REQUEST_CLASSES = frozenset({
+    "sql", "command", "nosql", "ldap", "template", "xss_html", "xss_context", "xss_text_template", "xss_write",
+    "path", "redirect", "ssrf", "log", "deser"})
+
+
+def _replaces_unproven(flow) -> bool:
+    """True when a helper flow may stand in for the front end's unproven flow at the same (class, file, line):
+    only a flow that gives a finding on its own, i.e. a request source and a class whose request flows are always
+    reported. A model_write, object_id or outbound flow, or a flow of a class no rule reports, never does: the
+    object rules judge those by type and by what they find, and an outbound value is reported for a few classes only."""
+    return flow.source.kind == "request" and flow.cls in _REPORTED_REQUEST_CLASSES
 
 
 @dataclass
@@ -177,10 +190,15 @@ def _rerun(root: Path, facts: Facts, skip: list[str]) -> Rerun:
             else:
                 ranges.setdefault(d.fi.rel, []).append((lf.start_line, lf.end_line))
     live = [d for d in ix.decls if not _skipped(d.fi.rel, skip)]
+    # A file the helper shows no sign of having loaded: no function of it, and no limited entry (a package
+    # initializer entry included). The facts list no loaded files, so this is judged per file, and it holds for a
+    # file with only variables, types or routes registered in init as well.
+    seen_files = {f.file for f in facts.functions.values()} | {x.file for x in facts.limited_functions}
     excluded_files: list[str] = []
     for d in live:
         key = (d.fi.rel, _decl_lines(d)[0])
-        if d.node.type in _FUNC_DECLS and key not in known and key not in limited_keys:
+        unknown_func = d.node.type in _FUNC_DECLS and key not in known and key not in limited_keys
+        if unknown_func or d.fi.rel not in seen_files:
             if d.fi.rel not in excluded_files:
                 excluded_files.append(d.fi.rel)
     for d in live:
@@ -196,6 +214,8 @@ def _rerun(root: Path, facts: Facts, skip: list[str]) -> Rerun:
     rest = {(d.fi.rel, _decl_lines(d)[0]) for d in live} - full
     rest_names = [_name(d.fn_id or d.name, d.fi.rel, _decl_lines(d)[0]) for d in live
                   if (d.fi.rel, _decl_lines(d)[0]) in rest]
+    rest_fn = {(d.fi.rel, _decl_lines(d)[0]): known.get((d.fi.rel, _decl_lines(d)[0])) or d.fn_id or d.name for d in live
+               if (d.fi.rel, _decl_lines(d)[0]) in rest}
     full_names = [n for k in sorted(names) for n in names[k]]
     notes: list[str] = []
     incomplete = False
@@ -219,8 +239,11 @@ def _rerun(root: Path, facts: Facts, skip: list[str]) -> Rerun:
     unproven: list = []
     if rest:
         try:
-            more, _l, _d = frontend_taint.analyze_scan(root, None, rest, index=ix)
-            have = {(f.cls, f.sink.file, f.sink.line) for f in facts.flows}
+            more, more_lim, _d = frontend_taint.analyze_scan(root, None, rest, index=ix, with_unproven=True)
+            for x in more_lim:
+                if x["reason"] == "analysis failed" or x.get(frontend_taint._DROPPED):
+                    miss(_name(rest_fn.get((x["file"], x["start_line"])), x["file"], x["start_line"]))
+            have = {(f.cls, f.sink.file, f.sink.line) for f in facts.flows if _replaces_unproven(f)}
             unproven = [fl for fl in more if fl["source"]["kind"] == "unproven"
                         and (fl["class"], fl["sink"]["file"], fl["sink"]["line"]) not in have]
         except Exception as ex:
@@ -283,7 +306,7 @@ def _rerun(root: Path, facts: Facts, skip: list[str]) -> Rerun:
                      f"{_listed(excluded_files)}; they were analysed by the front end only and their routes are "
                      "not listed. " + _NOT_FOLLOWED)
     if missed:
-        notes.append(f"single-function checks could not analyse {len(missed)} limited function(s) "
+        notes.append(f"single-function checks could not analyse {len(missed)} function(s) "
                      f"(not analysed): {_listed(missed)}")
     return Rerun(keep, notes, incomplete or bool(missed), structs, responses)
 

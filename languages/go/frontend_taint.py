@@ -35,6 +35,8 @@ from languages.go.tables import Tables, load_tables, pkg_candidates
 
 _GO = Language(tsgo.language())
 
+# origins of a persisted value that whoever calls the function (or sets the variable) may fill from a request
+_WRITE_ORIGINS = ("parameter ", "receiver ", "result of ", "package variable ")
 UNPROVEN_CLASSES = frozenset({"sql", "command", "nosql", "ldap", "template", "path", "redirect", "ssrf"})
 _SECTIONS = ("sources", "sinks", "conversions", "sanitizers", "propagators", "identity", "data_access",
              "persist", "serializers")
@@ -495,7 +497,11 @@ class CallEval:
 class DeclAnalyzer:
     """Taint of one declaration and its func literals."""
 
-    def __init__(self, index: Index, decl: Decl):
+    def __init__(self, index: Index, decl: Decl, with_unproven: bool = False):
+        # with_unproven: also emit the unproven candidate at a sink whose argument carries request taint too
+        # (the model keeps only the unproven flows of functions the helper analysed; a request flow of the front
+        # end would be dropped there, and the callee's own value must not vanish with it)
+        self.with_unproven = with_unproven
         self.ix = index
         self.tables = index.tables
         self.decl = decl
@@ -1591,11 +1597,22 @@ class DeclAnalyzer:
             reqs = [x for x in cands if x[1].kind in ("request", "outbound") and cls not in x[2]]
             for pos, o, _cl, info in reqs:
                 self._emit(cls, o, info, self._point(n, api, pos), unk_name or cunk, detail)
-            if not reqs and cls in UNPROVEN_CLASSES:
+            if (self.with_unproven or not reqs) and cls in UNPROVEN_CLASSES:
                 for pos, o, _cl, info in cands:
                     if o.kind == "unproven" and cls not in _cl:
+                        if reqs and self._framework_param(o):
+                            continue            # only the request object itself: its taint is the request flow
                         self._emit(cls, o, info, self._point(n, api, pos), True, detail)
                         break
+
+    def _framework_param(self, o: Origin) -> bool:
+        """The origin is a parameter or receiver of a type the catalog knows (``*http.Request``, ``*gin.Context``):
+        the values read from it are the request sources, not an unknown caller's value."""
+        if not o.api.startswith(("parameter ", "receiver ")):
+            return False
+        tr = self.types.get(o.api.split(" ", 1)[1])
+        tr = self.underlying(tr) if isinstance(tr, TRef) else None
+        return tr is not None and tr.kind == "ext" and (_default_name(tr.a), tr.b) in self.ix.recv_names
 
     def _decide(self, row: dict, c: Callee, args: list, n: Node):
         """(detail, via_unknown) for a sink row, or None when the syntax proves the row does not apply."""
@@ -1791,13 +1808,13 @@ class DeclAnalyzer:
                 info = Info((), False)
                 self._emit("model_write", o, info, self._point(n, self.api_name(c, row), pos),
                            selects or ty is None or c.name_only, None, type_=ty)
-            if bound:
+            if bound and not self.with_unproven:
                 continue
             # The value written comes from a parameter (also a callback's) or a call result this function
             # cannot trace: whoever calls it may pass a request body (an unproven flow). A field copied
             # out of another value is not reported here.
             for (o, _cl), info in self.ev(args[pos]).items():
-                if o.kind == "unproven" and o.api.startswith(("parameter ", "result of ")):
+                if o.kind == "unproven" and o.api.startswith(_WRITE_ORIGINS):
                     self._emit("model_write", o, info, self._point(n, self.api_name(c, row), pos),
                                True, None, type_=ty)
                     break
@@ -1828,7 +1845,7 @@ def _dedupe(flows: list) -> list:
     return res
 
 
-def analyze(index: Index, only: set | None = None) -> tuple[list, list, list]:
+def analyze(index: Index, only: set | None = None, with_unproven: bool = False) -> tuple[list, list, list]:
     """(flows, limited_functions, diagnostics) for the declarations of an index."""
     flows: list = []
     limited: list = []
@@ -1838,7 +1855,7 @@ def analyze(index: Index, only: set | None = None) -> tuple[list, list, list]:
         if only is not None and (d.fi.rel, start) not in only:
             continue
         try:
-            da = DeclAnalyzer(index, d)
+            da = DeclAnalyzer(index, d, with_unproven)
             try:
                 da.prepare()
                 try:
@@ -1873,9 +1890,9 @@ def _limit(limited: list, d: Decl, reason: str) -> None:
 
 
 def analyze_scan(root: Path, dirs: list[str] | None = None, only: set | None = None,
-                 index: Index | None = None) -> tuple[list, list, list]:
+                 index: Index | None = None, with_unproven: bool = False) -> tuple[list, list, list]:
     ix = index or Index.load(Path(root), dirs)
-    flows, limited, diags = analyze(ix, only)
+    flows, limited, diags = analyze(ix, only, with_unproven)
     return flows, limited, (ix.diagnostics if index is None else []) + diags
 
 
