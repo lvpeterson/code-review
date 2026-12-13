@@ -365,14 +365,7 @@ func (w *world) responseRequestStored() bool {
 		seen[fn] = true
 		for _, b := range fn.Blocks {
 			for _, in := range b.Instrs {
-				st, ok := in.(*ssa.Store)
-				if !ok {
-					continue
-				}
-				if c, isConst := st.Val.(*ssa.Const); isConst && c.IsNil() {
-					continue
-				}
-				if f, ok := st.Addr.(*ssa.FieldAddr); ok && isResponseRequestField(f.X.Type(), f.Field) {
+				if w.storesResponseRequest(in) {
 					w.respStored = 1
 					return true
 				}
@@ -380,6 +373,54 @@ func (w *world) responseRequestStored() bool {
 		}
 	}
 	return false
+}
+
+// storesResponseRequest reports whether an instruction may put a request into the Request field of an
+// http.Response: any use of the address of that field other than a direct load or a nil store (an argument, a
+// stored pointer, a phi, a closure binding), a call of http.ReadResponse with a request, or a conversion between
+// http.Response (or a pointer to it) and another type, which gives another type's field the same memory.
+func (w *world) storesResponseRequest(in ssa.Instruction) bool {
+	switch x := in.(type) {
+	case *ssa.FieldAddr:
+		if !isResponseRequestField(x.X.Type(), x.Field) {
+			return false
+		}
+		for _, r := range *x.Referrers() {
+			switch u := r.(type) {
+			case *ssa.UnOp:
+				if u.Op == token.MUL && u.X == ssa.Value(x) {
+					continue
+				}
+			case *ssa.Store:
+				if c, isConst := u.Val.(*ssa.Const); isConst && c.IsNil() && u.Addr == ssa.Value(x) {
+					continue
+				}
+			}
+			return true
+		}
+	case *ssa.ChangeType:
+		return isResponseType(x.X.Type()) != isResponseType(x.Type()) ||
+			(isResponseType(x.X.Type()) && !types.Identical(x.X.Type(), x.Type()))
+	case *ssa.Call:
+		if sc := x.Call.StaticCallee(); sc != nil && sc.Pkg != nil && sc.Pkg.Pkg.Path() == "net/http" && sc.Name() == "ReadResponse" &&
+			sc.Signature.Recv() == nil {
+			if len(x.Call.Args) < 2 {
+				return true
+			}
+			c, isConst := x.Call.Args[1].(*ssa.Const)
+			return !(isConst && c.IsNil())
+		}
+	}
+	return false
+}
+
+// isResponseType reports whether t is http.Response or a pointer to it.
+func isResponseType(t types.Type) bool {
+	if p, ok := types.Unalias(t).(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	n, ok := types.Unalias(t).(*types.Named)
+	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "net/http" && n.Obj().Name() == "Response"
 }
 
 func isResponseRequestField(t types.Type, i int) bool {

@@ -102,11 +102,14 @@ func TestFixCManyFieldsByValueStructStillWritesBack(t *testing.T) {
 const fixcRespHead = `package a2
 
 import (
+	"bufio"
 	"database/sql"
 	"net/http"
 )
 
 var db *sql.DB
+
+var _ *bufio.Reader
 
 func Out(w http.ResponseWriter, r *http.Request) {
 	resp, _ := http.Get("https://example.test/x")
@@ -137,6 +140,27 @@ func Build(w http.ResponseWriter, r *http.Request) {
 	db.Query(x.Request.FormValue("q")) // line 19
 }
 `,
+		"ptrstore": `func set(p **http.Request, r *http.Request) { *p = r }
+
+func Build(w http.ResponseWriter, r *http.Request) {
+	var resp http.Response
+	set(&resp.Request, r)
+	db.Query(resp.Request.FormValue("q"))
+}
+`,
+		"readresponse": `func Build(w http.ResponseWriter, r *http.Request) {
+	resp, _ := http.ReadResponse(bufio.NewReader(r.Body), r)
+	db.Query(resp.Request.FormValue("q"))
+}
+`,
+		"convert": `type R http.Response
+
+func Build(w http.ResponseWriter, r *http.Request) {
+	var resp http.Response
+	(*R)(&resp).Request = r
+	db.Query(resp.Request.FormValue("q"))
+}
+`,
 	}
 	for name, body := range cases {
 		l := fixaModule(t, "a2", fixcRespHead+body)
@@ -144,7 +168,7 @@ func Build(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(got, "sql:outbound:") {
 			t.Errorf("%s: an outbound flow although the program stores a request into a response: %s", name, got)
 		}
-		if !strings.Contains(got, "sql:request:12:") {
+		if !strings.Contains(got, "sql:request:15:") {
 			t.Errorf("%s: the client response is not a request flow (whole program rule): %s", name, got)
 		}
 		if n := strings.Count(got, "sql:request:"); n != 2 {
