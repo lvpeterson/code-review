@@ -338,6 +338,22 @@ func fileTab(w http.ResponseWriter, r *http.Request) {
 	tw.Flush()
 }
 
+func wrapReset(w http.ResponseWriter, r *http.Request) {
+	f, _ := os.Create("/tmp/x")
+	bw := bufio.NewWriter(f)
+	bw.Reset(w)
+	fmt.Fprint(bw, r.FormValue("j")) // @r1
+	bw.Flush()
+}
+
+func wrapBuf(w http.ResponseWriter, r *http.Request) {
+	var b bytes.Buffer
+	bw := bufio.NewWriter(&b)
+	fmt.Fprint(bw, r.FormValue("k")) // @r2
+	bw.Flush()
+	w.Write(b.Bytes())
+}
+
 func bufToFile(w http.ResponseWriter, r *http.Request) {
 	var b bytes.Buffer
 	b.WriteString(r.FormValue("i"))
@@ -355,6 +371,8 @@ func main() {
 	http.HandleFunc("/7", fileBuf)
 	http.HandleFunc("/8", fileTab)
 	http.HandleFunc("/9", bufToFile)
+	http.HandleFunc("/10", wrapReset)
+	http.HandleFunc("/11", wrapBuf)
 	http.ListenAndServe(":8080", nil)
 }
 `
@@ -375,12 +393,12 @@ func TestFixCMoreWriterSinks(t *testing.T) {
 		return n
 	}
 	for m, want := range map[string]string{"s1": "unknown=false", "s2": "unknown=false", "s3": "unknown=false", "s4": "unknown=false",
-		"s5": "unknown=false", "s6": "unknown=true"} {
+		"s5": "unknown=false", "s6": "unknown=true", "r1": "unknown=false", "r2": "unknown=false", "c1": "unknown=true", "c2": "unknown=false"} {
 		if got := strings.Join(byLine[line(m)], ","); got != want {
 			t.Errorf("%s: flows %q, want %q", m, got, want)
 		}
 	}
-	for _, m := range []string{"c1", "c2", "c3"} {
+	for _, m := range []string{"c3"} {
 		if got := byLine[line(m)]; len(got) != 0 {
 			t.Errorf("%s writes to a file but has flows %v", m, got)
 		}
