@@ -882,6 +882,10 @@ func (fc *flowCtx) evalChain(frames []frame) level {
 			best = l
 		}
 	}
+	// Weak evidence of a check the analysis does not follow: a finding becomes a review, nothing more.
+	if best == lvNone && fc.weakEvidence(frames) {
+		best = lvUnknown
+	}
 	return best
 }
 
