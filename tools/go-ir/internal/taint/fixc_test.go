@@ -428,3 +428,35 @@ func TestFixCMoreWriterSinks(t *testing.T) {
 		}
 	}
 }
+
+// A stopped function loses its stores into package variables made after the stop (here Conf.ID, written after
+// the copy that stops it). Whatever reads such a variable is listed as limited or keeps a flow.
+func TestFixCStoppedWriterOfGlobalMakesReadersLimited(t *testing.T) {
+	n := maxLabelSet + 40
+	var sb strings.Builder
+	sb.WriteString("package big\n\nimport (\n\t\"database/sql\"\n\t\"net/http\"\n)\n\nvar db *sql.DB\n\nvar Conf struct{ ID, H string }\n\n")
+	fixcStruct(&sb, n)
+	sb.WriteString("func setR(src *Big, dst *Big, r *http.Request) {\n")
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&sb, "\tdst.F%d = src.F%d\n", i, i)
+	}
+	sb.WriteString("\tConf.ID = r.FormValue(\"id\")\n}\n\nfunc Set(w http.ResponseWriter, r *http.Request) {\n\tvar a, b Big\n\tsetR(&a, &b, r)\n}\n\n")
+	sb.WriteString("func Read(w http.ResponseWriter, r *http.Request) {\n\tdb.Exec(\"DELETE FROM t WHERE id = ?\", Conf.ID) // @sink\n}\n")
+	l := buildModule(t, "big", map[string]string{"go.mod": fix1GoMod, "cases/big/x.go": sb.String()}, Budget{})
+	listed := false
+	for _, lf := range l.res.Limited {
+		if strings.HasSuffix(lf.Function, "Read") {
+			listed = true
+		}
+	}
+	m := l.marker["big"]
+	found := false
+	for _, k := range gotKeys(l.res, "cases/big/") {
+		if strings.HasPrefix(k, "sql") && strings.Contains(k, m["sink"]) {
+			found = true
+		}
+	}
+	if !listed && !found {
+		t.Errorf("reader of a variable a stopped function writes is neither limited nor a flow: limited %+v", l.res.Limited)
+	}
+}

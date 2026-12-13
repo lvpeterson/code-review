@@ -212,6 +212,9 @@ func (w *world) solve() {
 			}
 		}
 	}()
+	// A function that was stopped lost the stores into package variables it makes after the stop: whatever reads
+	// a variable it (or anything it passes one to) may write is not final, in every round, so it is listed.
+	defer w.forceBailedReaders()
 	w.checkBudget()
 	w.buildGraph()
 	for pass := 1; ; pass++ {
@@ -234,6 +237,22 @@ func (w *world) solve() {
 			return
 		}
 	}
+}
+
+// forceBailedReaders forces the readers of every package variable a stopped function may write (see
+// writtenGlobals), and what depends on them, as forceCallers does for the pass limit.
+func (w *world) forceBailedReaders() {
+	if len(w.bailed) == 0 {
+		return
+	}
+	for fn := range w.bailed {
+		for _, g := range w.writtenGlobals(fn) {
+			for rd := range w.greaders[g] {
+				w.forced[rd] = true
+			}
+		}
+	}
+	w.forceCallers()
 }
 
 // forceCallers closes the forced set to a fixpoint over both dependencies: a function that calls a forced
@@ -259,7 +278,8 @@ func (w *world) forceCallers() {
 	for len(work) > 0 {
 		fn := work[len(work)-1]
 		work = work[:len(work)-1]
-		if i, ok := w.nodeIdx[fn]; ok && i >= 0 {
+		// The callers of a stopped function see an unknown call, which stands for it: they are not unfinished.
+		if i, ok := w.nodeIdx[fn]; ok && i >= 0 && !w.bailed[fn] {
 			for _, c := range rev[i] {
 				add(w.nodes[c])
 			}
