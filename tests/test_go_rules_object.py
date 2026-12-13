@@ -295,7 +295,9 @@ def test_admin_words_are_matched(tmp_path, name):
 
 
 @pytest.mark.parametrize("name", ["Auth", "Administration", "Adminlike", "RequireLogin", "OptionalAdmin", "MaybeAdmin",
-                                  "NotAdmin", "NonAdmin", "NoAdmin", "TryAdmin", "SetAdmin", "LogAdmin", "IsAdmin"])
+                                  "NotAdmin", "NonAdmin", "NoAdmin", "TryAdmin", "SetAdmin", "LogAdmin", "IsAdmin", "AdminLogger",
+                                  "AdminLogging", "AdminSession", "AdminContext", "LoadAdmin", "AdminCORS", "AdminHeader",
+                                  "AdminAudit"])
 def test_other_names_keep_the_plain_finding(tmp_path, name):
     x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated(name)])
     assert x.confidence is None and ADMIN_TEXT not in x.description
@@ -406,6 +408,46 @@ def test_unknown_review_text_covers_helpers_rows_and_administrators(tmp_path):
     [x] = obj(run(tmp_path))
     assert "ownership check may exist but could not be proven" in x.description
     assert "helper function" in x.description and "administrator check" in x.description
+
+
+# review fix F3: a root wrapper counts only when every server of the router is wrapped by an administrator gate
+
+def _wrap(*names, conditional=False, line=3):
+    return {"router": "m", "middleware": [mwref(n, resolution="name") for n in names],
+            "conditional": conditional, "file": "main.go", "line": line}
+
+
+def _install_served(tmp_path, wrappers):
+    r = id_route(rtr="m", fw="net_http")
+    f = mkfacts([router("m", "net_http", "mux")], [r], wrappers=wrappers)
+    f.flows = [flow(identity="none")]
+    root = tmp_path.resolve()
+    m = GoModel(root=root, facts=f, degraded=None, notes=[])
+    m.cache["enumerated"] = ["net_http"]
+    model._CACHE[root] = m
+    found = [x for x in obj(run(tmp_path, "net_http"), "GO-AUTHZ-003") if x.title.startswith("Object accessed")]
+    assert len(found) == 1
+    return found[0]
+
+
+def test_admin_wrapper_on_every_server_counts(tmp_path):
+    x = _install_served(tmp_path, [_wrap("RequireAdmin"), _wrap("RequireAdmin", line=4)])
+    assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
+
+
+def test_admin_wrapper_next_to_a_bare_server_keeps_the_plain_finding(tmp_path):
+    x = _install_served(tmp_path, [_wrap("RequireAdmin"), _wrap(line=4)])
+    assert x.confidence is None and ADMIN_TEXT not in x.description
+
+
+def test_admin_wrapper_next_to_a_login_only_wrapper_keeps_the_plain_finding(tmp_path):
+    x = _install_served(tmp_path, [_wrap("RequireAdmin"), _wrap("RequireLogin", line=4)])
+    assert x.confidence is None
+
+
+def test_admin_wrapper_next_to_a_conditional_wrapper_keeps_the_plain_finding(tmp_path):
+    x = _install_served(tmp_path, [_wrap("RequireAdmin"), _wrap("RequireAdmin", conditional=True, line=4)])
+    assert x.confidence is None
 
 
 # ownership

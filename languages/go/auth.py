@@ -229,7 +229,8 @@ def resolve(route: RouteFact, facts: Facts, tables: Tables) -> AuthVerdict:
 
 
 _ADMIN_WORDS = {"admin", "administrator", "superuser", "sysadmin", "superadmin"}
-_NOT_A_GATE_WORDS = {"optional", "maybe", "not", "non", "no", "try", "set", "log", "is"}
+_NOT_A_GATE_WORDS = {"optional", "maybe", "not", "non", "no", "try", "set", "log", "is", "logger", "logging",
+                     "session", "context", "load", "cors", "header", "audit"}
 
 
 def _name_words(name: str) -> set[str]:
@@ -268,8 +269,27 @@ def admin_gate(route: RouteFact, facts: Facts, tables: Tables | None = None) -> 
     if any(not r.endswith(" is applied conditionally") for r in reasons):
         return None
     for e in entries:
-        if e.conditional or _classify_reason(e.ref, tables)[0] in ("never_denies", "benign", "fail_open"):
-            continue
-        if _admin_named(e.ref):
+        if _admin_entry(e, tables):
+            if e.where in ROOT_KINDS and not _every_server_gated(route, facts, tables):
+                return None
             return e.ref.name
     return None
+
+
+def _admin_entry(e: _Entry, tables: Tables) -> bool:
+    return (not e.conditional and _classify_reason(e.ref, tables)[0] not in ("never_denies", "benign", "fail_open")
+            and _admin_named(e.ref))
+
+
+def _every_server_gated(route: RouteFact, facts: Facts, tables: Tables) -> bool:
+    """The router is served through several wrappers (one per serve call): each of them must carry an
+    unconditional administrator entry, else a bare server (or one with another wrapper) is open to everyone."""
+    if route.router is None:
+        return False
+    chain, _ = router_chain(route.router, facts)
+    ids = {r.id for r in chain}
+    for w in facts.root_wrappers:
+        if w.router in ids and not (not w.conditional and any(
+                _admin_entry(_Entry(m, "wrapper"), tables) for m in w.middleware)):
+            return False
+    return True
