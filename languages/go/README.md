@@ -133,6 +133,17 @@ functions are named in the notes too, with those that gave no flows marked "not 
 - In the degraded front end, an import names a scanned package only through the path of a scanned module (go.mod);
   a path that merely ends like a scanned directory, or any import when no go.mod is readable, is an unknown type
   (`REVIEW`).
+- A function whose data flow grows too large is stopped and listed as limited (`taint budget reached`), and so are
+  the functions that read a package variable it may write. Its callers are not listed: when it takes the whole
+  request and returns data from it, an object id or an XSS value in the caller gives no finding. The note that
+  names the stopped function says that returned values were not followed.
+- An object id decoded from a form value whose own name is not id-like
+  (`json.Unmarshal([]byte(r.FormValue("filter")), &f)`, then `f.ID`) gives no finding. The same value read with
+  `r.URL.Query().Get` or from a header is `REVIEW`.
+- A writer made around a file, a buffer or a hash (`bufio.NewWriter(f)`) is not looked through: a request value
+  written to it is `GO-XSS-003` `REVIEW`, because the writer can be reset to a response later.
+- `GO-AUTHZ-003` can be a false finding when the ownership check sits in a helper function that returns a bool, when
+  the caller's id comes from a user row loaded for the session, or on a route only an administrator can reach.
 - A sink the helper proved safe through all its callers can still be `REVIEW`: the front end runs over every
   function and keeps its unproven flows where the helper has none at that sink. In the synthetic taint apps no
   safe sink gets such a REVIEW (a test pins the count at 0 per app).
