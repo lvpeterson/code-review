@@ -12,6 +12,7 @@ import (
 const weakHead = `package main
 
 import (
+	"context"
 	"errors"
 	"log"
 
@@ -35,6 +36,7 @@ var db *gorm.DB
 var adminOnly bool
 
 var _ = errors.New
+var _ = context.Background
 var _ = log.Println
 
 func isOwner(c *gin.Context, cf *Conf) bool { return cf.UserID == c.GetString("uid") }
@@ -266,6 +268,62 @@ func chainB(c *gin.Context, id string) {
 	}
 	c.JSON(200, cf)`, want: "none,none"},
 
+		// ---- review fix F1: a handle, a context or a request value is not the caller's row ----
+		"w2_handle_receiver": {body: `	g := c.MustGet("db").(*gorm.DB)
+	var post Conf
+	g.First(&post, "id = ?", c.Param("post_id"))
+	var cm Conf
+	g.Where("post_id = ?", post.ID).First(&cm, "id = ?", c.Param("id"))
+	g.Delete(&cm)`, want: "none,none"},
+		"w2_handle_helpers": {extra: `func getPost(g *gorm.DB, id string) *Conf {
+	var p Conf
+	g.First(&p, id)
+	return &p
+}
+func getComment(g *gorm.DB, postID, id string) *Conf {
+	var cm Conf
+	g.Where("post_id = ?", postID).First(&cm, id)
+	return &cm
+}
+`, body: `	g := c.MustGet("db").(*gorm.DB)
+	post := getPost(g, c.Param("post_id"))
+	cm := getComment(g, post.ID, c.Param("id"))
+	c.JSON(200, cm)`, want: "none,none"},
+		"w2_handle_compare": {body: `	g := c.MustGet("db").(*gorm.DB)
+	var post Conf
+	g.First(&post, "id = ?", c.Param("post_id"))
+	var cf Conf
+	g.First(&cf, c.Param("id"))
+	if cf.UserID != post.ID {
+		return
+	}
+	c.JSON(200, cf)`, want: "none,none"},
+		"w2_ctx_operand": {extra: `func loadCtx(ctx context.Context, id string) *Conf {
+	var p Conf
+	_ = ctx
+	db.First(&p, id)
+	return &p
+}
+`, body: `	ctx := context.WithValue(context.Background(), "uid", c.GetString("uid"))
+	post := loadCtx(ctx, c.Param("post_id"))
+	var cm Conf
+	db.Where("post_id = ?", post.ID).First(&cm, c.Param("id"))
+	c.JSON(200, cm)`, want: "none,none"},
+		"w2_row_by_other_request_value": {body: `	other, _ := userByBoth(c.GetString("uid"), c.Query("owner_id"))
+	var cf Conf
+	db.Where("user_id = ?", other.ID).First(&cf, c.Param("id"))
+	c.JSON(200, cf)`, want: "none,unknown"},
+		// the caller's id passed in a variadic list still counts
+		"w2_variadic_load": {extra: `func rowBy(g *gorm.DB, args ...interface{}) *Conf {
+	var u Conf
+	g.Where("id = ?", args...).First(&u)
+	return &u
+}
+`, body: `	user := rowBy(db, c.GetString("uid"))
+	var cf Conf
+	db.Where("user_id = ?", user.ID).First(&cf, c.Param("id"))
+	c.JSON(200, cf)`, want: "unknown"},
+
 		// ---- W3: an administrator check in code ----
 		"w3_func": {body: `	if !isAdmin(c) {
 		c.AbortWithStatus(403)
@@ -316,6 +374,19 @@ func chainB(c *gin.Context, id string) {
 		return
 	}
 ` + loadCf + `	c.JSON(200, cf)`, want: "none"},
+		// review fix F2: the administrator branch comes after the load or the change
+		"w3_view_split": {body: loadCf + `	if isAdmin(c) {
+		c.JSON(200, gin.H{"conf": cf, "all": true})
+		return
+	}
+	c.JSON(200, cf)`, want: "none"},
+		"w3_delete_before": {body: `	id := c.Param("id")
+	db.Delete(&Conf{}, id)
+	if isAdmin(c) {
+		c.JSON(200, "ok")
+		return
+	}
+	c.Status(204)`, want: "none"},
 		"w3_failing_side_continues": {body: `	if isAdmin(c) {
 		log.Println("admin")
 	}

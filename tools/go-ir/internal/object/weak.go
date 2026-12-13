@@ -321,18 +321,104 @@ func (fc *flowCtx) callerRowField(frames []frame, i int, v ssa.Value) bool {
 		return false
 	}
 	for _, call := range fc.loadingCalls(base, 0) {
+		cc := call.Common()
+		ops := operands(cc)
+		skipFirst := cc.IsInvoke() || fc.c.calleeOf(cc).hasRecv
 		ok := false
 		bad := false
-		for _, o := range operands(call.Common()) {
-			if fc.rel(frames, i, o, kIdent, call, 0) {
-				ok = true
-			}
-			if fc.hasDataAnywhere(frames, i, o, call) {
+		for k, o := range ops {
+			// any request value, of any origin, makes the row one the caller may not own
+			if fc.hasDataAnywhere(frames, i, o, call) || fc.hasRequestLabel(frames, i, o, 0) {
 				bad = true
+			}
+			if k == 0 && skipFirst {
+				continue // the receiver is a handle, not a key
+			}
+			for _, e := range keyElems(o) {
+				if isKeyType(e.Type()) && fc.rel(frames, i, e, kIdent, call, 0) {
+					ok = true
+				}
 			}
 		}
 		if ok && !bad && !fc.hasDataAnywhere(frames, i, v, call) {
 			return true
+		}
+	}
+	return false
+}
+
+// keyElems lists the values an operand stands for: the elements of a variadic list, else the operand with
+// interface conversions undone.
+func keyElems(v ssa.Value) []ssa.Value {
+	if sl, ok := v.(*ssa.Slice); ok {
+		if al, ok := sl.X.(*ssa.Alloc); ok && al.Comment == "varargs" {
+			var out []ssa.Value
+			if m, ok := indexedElements(al); ok {
+				keys := make([]int, 0, len(m))
+				for k := range m {
+					keys = append(keys, k)
+				}
+				sort.Ints(keys)
+				for _, k := range keys {
+					out = append(out, keyElems(m[k])...)
+				}
+			}
+			return out
+		}
+	}
+	for {
+		switch x := v.(type) {
+		case *ssa.MakeInterface:
+			v = x.X
+			continue
+		case *ssa.ChangeType:
+			v = x.X
+			continue
+		}
+		return []ssa.Value{v}
+	}
+}
+
+// isKeyType: a value that can be an id: a string, an integer, a byte array or a byte slice (a uuid is one).
+// A handle, a context or any pointer, interface or struct is not.
+func isKeyType(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return u.Info()&(types.IsString|types.IsInteger) != 0
+	case *types.Array:
+		return isByte(u.Elem())
+	case *types.Slice:
+		return isByte(u.Elem())
+	}
+	return false
+}
+
+func isByte(t types.Type) bool {
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && b.Kind() == types.Byte
+}
+
+// hasRequestLabel reports whether a value carries a label of any request source, directly or through the
+// parameters the chain passes it down in.
+func (fc *flowCtx) hasRequestLabel(frames []frame, i int, v ssa.Value, depth int) bool {
+	if v == nil || depth > maxFrames+1 {
+		return false
+	}
+	followed := map[int]bool{}
+	for _, l := range fc.c.labels(v) {
+		o := l.Origin
+		switch o.Kind {
+		case taint.OriginSource:
+			return true
+		case taint.OriginParam:
+			if i+1 >= len(frames) || o.Fn != frames[i].fn || followed[o.Index] {
+				continue
+			}
+			followed[o.Index] = true
+			up := frames[i+1].at
+			if av, ok := argAt(up, o.Fn, o.Index); ok && fc.hasRequestLabel(frames, i+1, av, depth+1) {
+				return true
+			}
 		}
 	}
 	return false
@@ -489,6 +575,7 @@ func adminNamed(v ssa.Value, depth int) bool {
 
 func (fc *flowCtx) weakAdmin(frames []frame, i int) bool {
 	fr := frames[i]
+	releases := fc.releases(frames, i)
 	for _, b := range fr.fn.Blocks {
 		if len(b.Instrs) == 0 || len(b.Succs) != 2 {
 			continue
@@ -506,7 +593,7 @@ func (fc *flowCtx) weakAdmin(frames []frame, i int) bool {
 			adminIdx = 1
 		}
 		bad, good := b.Succs[1-adminIdx], b.Succs[adminIdx]
-		if leavesWithout(bad, good, fr.at) {
+		if fc.checkValid(frames, i, b, adminIdx, releases) {
 			return true
 		}
 		if bad != good && fc.compareBelow(frames, i, bad) {
