@@ -17,7 +17,7 @@ from __future__ import annotations
 from checks.idor import _is_id_like
 from core.models import Finding, Route
 from languages.go import flows as fl
-from languages.go.auth import AuthVerdict, resolve
+from languages.go.auth import AuthVerdict, admin_gate, resolve
 from languages.go.facts import Facts, Flow, RouteFact, StructFact
 from languages.go.model import GoModel
 from languages.go.routes import display_methods, full_path, path_param_names, to_route
@@ -197,6 +197,30 @@ def _route_review(model: GoModel, rf: RouteFact, route: Route | None, params: li
         description=desc, file=rf.file, line=rf.line, route=route, confidence="REVIEW")
 
 
+def _admin_only(model: GoModel, sel: fl.Selected, rf: RouteFact | None) -> list[str] | None:
+    """The names of the administrator middleware when EVERY route that reaches the sink has one, else None.
+    The routes are those of the flow, of its handler and of every flow folded into it; a flow with no known
+    route leaves the finding as it is."""
+    if rf is None:
+        return None
+    facts = model.facts
+    routes = _handler_routes(rf, facts)
+    for g in sel.folded:
+        grf = fl.flow_route(g, facts)
+        if grf is None:
+            return None
+        routes += [r for r in _handler_routes(grf, facts) if not any(r is x for x in routes)]
+    tables = load_tables()
+    names: list[str] = []
+    for r in routes:
+        name = admin_gate(r, facts, tables)
+        if name is None:
+            return None
+        if name not in names:
+            names.append(name)
+    return names
+
+
 def _object_finding(model: GoModel, sel: fl.Selected, route: Route | None, rf: RouteFact | None) -> Finding | None:
     f = sel.flow
     verdict = _judge(f)
@@ -225,10 +249,17 @@ def _object_finding(model: GoModel, sel: fl.Selected, route: Route | None, rf: R
     why = []
     if f.identity not in ("none", "compare", "query"):
         why.append("an ownership check may exist but could not be proven (a gorm filter such as Where or "
-                   "Scopes is never taken as proof of ownership)")
+                   "Scopes is never taken as proof of ownership; a check in a helper function, a user row read "
+                   "from the database or an administrator check in code is not proven either)")
     if model.degraded:
         why.append(f"the analysis is degraded ({model.degraded})")
     why += [fl._CAUSE_TEXT[c] for c in fl.review_causes(f) if c in fl._CAUSE_TEXT]
+    if not why and verdict == "finding":
+        names = _admin_only(model, sel, rf)
+        if names:
+            plural = len(names) > 1
+            why.append(f"the route appears to be limited to administrators by {', '.join(names)}, which "
+                       f"{'were' if plural else 'was'} matched by name; verify that it rejects everyone else")
     if why:
         parts.append(_REVIEW + "; ".join(why) + ".")
     review = bool(why)

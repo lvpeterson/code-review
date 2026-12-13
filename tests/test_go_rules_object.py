@@ -8,7 +8,7 @@ from languages.go import model
 from languages.go.facts import (Flow, FlowSink, FlowSource, Hop, LimitedFunction, ResponseFact,
                                 StructFact, StructField)
 from languages.go.model import GoModel
-from tests.test_go_auth import facts as mkfacts, route, router
+from tests.test_go_auth import facts as mkfacts, ref as mwref, route, router, use
 
 
 @pytest.fixture(autouse=True)
@@ -260,6 +260,152 @@ def test_merged_flow_of_a_route_without_selected_route_is_listed(tmp_path):
     install(tmp_path, [f1, f2])
     found = obj(run(tmp_path))
     assert len(found) == 1 and "GET /x/:id" in found[0].description
+
+
+# administrator-only routes (W4)
+
+ADMIN_TEXT = "appears to be limited to administrators by"
+
+
+def _gated(name="AdminOnly", **kw):
+    """A route whose middleware list holds one name-only middleware (resolution name, no behaviour)."""
+    r = id_route(mw=[mwref(name, resolution="name", **kw)])
+    return r
+
+
+def _plain_or_review(tmp_path, flows, **kw):
+    install(tmp_path, flows, **kw)
+    found = [x for x in obj(run(tmp_path), "GO-AUTHZ-003") if x.title.startswith("Object accessed")]
+    assert len(found) == 1
+    return found[0]
+
+
+def test_admin_middleware_by_name_makes_the_finding_a_review(tmp_path):
+    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated()])
+    assert x.confidence == "REVIEW"
+    assert ADMIN_TEXT in x.description and "AdminOnly" in x.description
+    assert "matched by name" in x.description and "rejects everyone else" in x.description
+
+
+@pytest.mark.parametrize("name", ["AdminOnly", "RequireAdmin", "admin_required", "superuser", "sysadmin", "SuperAdmin",
+                                  "AdministratorOnly", "pkg.AdminGuard", "ADMIN"])
+def test_admin_words_are_matched(tmp_path, name):
+    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated(name)])
+    assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
+
+
+@pytest.mark.parametrize("name", ["Auth", "Administration", "Adminlike", "RequireLogin", "OptionalAdmin", "MaybeAdmin",
+                                  "NotAdmin", "NonAdmin", "NoAdmin", "TryAdmin", "SetAdmin", "LogAdmin", "IsAdmin"])
+def test_other_names_keep_the_plain_finding(tmp_path, name):
+    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated(name)])
+    assert x.confidence is None and ADMIN_TEXT not in x.description
+
+
+@pytest.mark.parametrize("beh", ["never_denies", "fail_open"])
+def test_admin_middleware_that_never_denies_keeps_the_plain_finding(tmp_path, beh):
+    r = id_route(mw=[mwref("AdminOnly", behaviour=beh)])
+    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[r])
+    assert x.confidence is None
+
+
+def test_admin_middleware_symbol_or_function_counts(tmp_path):
+    r = id_route(mw=[mwref("m1", resolution="name", symbol="RequireAdmin", function="x.m1")])
+    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[r])
+    assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
+    r = id_route(mw=[mwref("m1", function="app.AdminOnly")])
+    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[r])
+    assert x.confidence == "REVIEW"
+
+
+def test_admin_middleware_on_the_group_counts(tmp_path):
+    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[id_route()],
+                         routers=[router("g", mw=[mwref("AdminOnly", resolution="name")])])
+    assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
+
+
+def _install_with_use(tmp_path, u):
+    r = id_route(seq=5)
+    f = mkfacts([router("g")], [r], [u])
+    f.flows = [flow(identity="none")]
+    root = tmp_path.resolve()
+    m = GoModel(root=root, facts=f, degraded=None, notes=[])
+    m.cache["enumerated"] = ["gin"]
+    model._CACHE[root] = m
+    [x] = obj(run(tmp_path), "GO-AUTHZ-003")
+    return x
+
+
+def test_admin_middleware_from_a_use_before_the_route_counts(tmp_path):
+    x = _install_with_use(tmp_path, use(rtr="g", mw=mwref("AdminOnly", resolution="name"), seq=1))
+    assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
+
+
+def test_conditional_admin_middleware_keeps_the_plain_finding(tmp_path):
+    x = _install_with_use(tmp_path, use(rtr="g", mw=mwref("AdminOnly", resolution="name"), seq=1, conditional=True))
+    assert x.confidence is None
+
+
+def test_every_route_of_the_handler_must_be_gated(tmp_path):
+    r2 = id_route(path="/y/:id")
+    r2["line"] = 9
+    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated(), r2])
+    assert x.confidence is None
+    r2 = _gated("AdminOnly")
+    r2["path"], r2["line"] = "/y/:id", 9
+    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated(), r2])
+    assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
+
+
+def test_every_folded_flow_route_must_be_gated(tmp_path):
+    r2 = id_route(path="/y/:id", handler="h2")
+    r2["line"] = 9
+    f1 = flow(identity="none", fn="h", src_line=10)
+    f2 = flow(identity="none", fn="h2", src_line=11)
+    x = _plain_or_review(tmp_path, [f1, f2], routes=[_gated(), r2])
+    assert x.confidence is None
+    r2 = _gated()
+    r2["path"], r2["handler"], r2["line"] = "/y/:id", "h2", 9
+    x = _plain_or_review(tmp_path, [f1, f2], routes=[_gated(), r2])
+    assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
+
+
+def test_folded_flow_without_a_route_keeps_the_plain_finding(tmp_path):
+    f1 = flow(identity="none", fn="h", src_line=10)
+    f2 = flow(identity="none", fn="repo", src_line=11)
+    x = _plain_or_review(tmp_path, [f1, f2], routes=[_gated()])
+    assert x.confidence is None
+
+
+def test_flow_without_a_route_keeps_the_plain_finding(tmp_path):
+    x = _plain_or_review(tmp_path, [flow(identity="none", fn="repo")], routes=[_gated()])
+    assert x.confidence is None
+
+
+def test_incomplete_router_chain_keeps_the_plain_finding(tmp_path):
+    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated()],
+                         routers=[router("g", complete=False)])
+    assert x.confidence is None
+
+
+def test_admin_gate_does_not_touch_other_identities(tmp_path):
+    install(tmp_path, [flow(identity="unknown")], routes=[_gated()])
+    [x] = obj(run(tmp_path), "GO-AUTHZ-003")
+    assert x.confidence == "REVIEW" and ADMIN_TEXT not in x.description
+    for ident in ("compare", "query"):
+        install(tmp_path, [flow(identity=ident)], routes=[_gated()])
+        assert obj(run(tmp_path), "GO-AUTHZ-003") == []
+
+
+def test_admin_gate_in_a_degraded_scan_does_not_hide_the_degraded_text(tmp_path):
+    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated()], degraded="front end only")
+    assert x.confidence == "REVIEW" and "front end only" in x.description and ADMIN_TEXT not in x.description
+
+
+def test_unknown_review_text_covers_helpers_rows_and_administrators(tmp_path):
+    install(tmp_path, [flow(identity="unknown")])
+    [x] = obj(run(tmp_path))
+    assert "ownership check may exist but could not be proven" in x.description
+    assert "helper function" in x.description and "administrator check" in x.description
 
 
 # ownership

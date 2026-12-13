@@ -7,6 +7,7 @@ route "unknown" unless something in the chain unconditionally denies.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from languages.go.facts import Facts, MiddlewareRef, RouteFact
@@ -225,3 +226,50 @@ def resolve(route: RouteFact, facts: Facts, tables: Tables) -> AuthVerdict:
     if all_reasons:
         return AuthVerdict("unknown", None, refs, all_reasons)
     return AuthVerdict("unprotected", None, refs, [])
+
+
+_ADMIN_WORDS = {"admin", "administrator", "superuser", "sysadmin", "superadmin"}
+_NOT_A_GATE_WORDS = {"optional", "maybe", "not", "non", "no", "try", "set", "log", "is"}
+
+
+def _name_words(name: str) -> set[str]:
+    """Words of a name, split at ``_``, ``-``, ``.`` and a lower-to-upper camel boundary, lower case."""
+    out: set[str] = set()
+    for part in re.split(r"[_\-.\s]+", name):
+        cur = ""
+        for i, ch in enumerate(part):
+            if i and ch.isupper() and (part[i - 1].islower() or part[i - 1].isdigit()):
+                out.add(cur.lower())
+                cur = ""
+            cur += ch
+        if cur:
+            out.add(cur.lower())
+    return out
+
+
+def _admin_named(ref: MiddlewareRef) -> bool:
+    """The name (or symbol, or function) has an administrator word and none that says the check is not
+    a gate (optional, maybe, not, ...). Only the last part of a dotted name counts."""
+    words: set[str] = set()
+    for text in (ref.name, ref.symbol, ref.function):
+        if text:
+            words |= _name_words(text.rsplit(".", 1)[-1])
+    return bool(words & _ADMIN_WORDS) and not words & _NOT_A_GATE_WORDS
+
+
+def admin_gate(route: RouteFact, facts: Facts, tables: Tables | None = None) -> str | None:
+    """The name of a middleware that appears to limit a route to administrators, or None. It is a match by
+    name: the middleware must be applied unconditionally, must not be classed never_denies, benign or
+    fail_open, and the router chain must be fully known and served only through its wrappers. Anything else
+    that makes the route's auth state uncertain (an incomplete router, a bare server next to a wrapped
+    one, an unknown order) gives None."""
+    tables = tables or load_tables()
+    entries, reasons = _chain(route, facts)
+    if any(not r.endswith(" is applied conditionally") for r in reasons):
+        return None
+    for e in entries:
+        if e.conditional or _classify_reason(e.ref, tables)[0] in ("never_denies", "benign", "fail_open"):
+            continue
+        if _admin_named(e.ref):
+            return e.ref.name
+    return None

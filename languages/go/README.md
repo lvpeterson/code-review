@@ -69,7 +69,9 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
 
 - **GO-AUTHZ-003** (medium) -- an id from the request reaches a data access. `identity: none` is reported,
   `unknown` is `REVIEW` (an ownership check may exist but could not be proven; a gorm filter is never taken
-  as proof), `compare` and `query` are let through unless the flow has a REVIEW cause (matched by name, through
+  as proof; weak evidence also gives `unknown` where `none` would be reported: a helper function that ties the data
+  to an identity, the caller's id read from a row loaded with the caller's identity, an administrator check in
+  code, and a route limited to administrators by a middleware matched by name), `compare` and `query` are let through unless the flow has a REVIEW cause (matched by name, through
   an unanalysed call, unproven source, or a source that is neither named like an id nor a catalog path
   parameter: a whole `Body`, `URL`, `BasicAuth` or bound struct is `REVIEW` even with `identity: none`). Several routes often share one repository call: the finding names the
   other routes (at most 10) whose own flow is reportable or REVIEW. Every route with an id-like path, query or
