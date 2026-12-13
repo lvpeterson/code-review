@@ -157,6 +157,36 @@ def test_schema_rejects_bad_flow_shapes():
         jsonschema.validate(doc, schema)
 
 
+def _object_flow_index(doc):
+    return next(i for i, fl in enumerate(doc["flows"]) if fl["class"] == "object_id")
+
+
+def test_flow_entries_are_optional_and_validated():
+    doc = _doc("flows.json")
+    assert all(fl.entries is None for fl in load_facts(doc).flows)
+    i = _object_flow_index(doc)
+    doc["flows"][i]["entries"] = [{"function": "app.H", "called": False}, {"function": "app.G", "called": True}]
+    jsonschema.validate(doc, json.loads(SCHEMA_PATH.read_text()))
+    got = load_facts(doc).flows[i].entries
+    assert [(e.function, e.called) for e in got] == [("app.H", False), ("app.G", True)]
+    doc["flows"][i]["entries"] = None
+    jsonschema.validate(doc, json.loads(SCHEMA_PATH.read_text()))
+    assert load_facts(doc).flows[i].entries is None
+
+
+@pytest.mark.parametrize("bad", [{"function": "a"}, {"function": 1, "called": True},
+                                 {"function": "a", "called": "no"}, "a", {"function": "a", "called": True, "x": 1}])
+def test_bad_flow_entries_are_rejected(bad):
+    doc = _doc("flows.json")
+    i = _object_flow_index(doc)
+    doc["flows"][i]["entries"] = [bad]
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(doc, json.loads(SCHEMA_PATH.read_text()))
+    if not (isinstance(bad, dict) and set(bad) > {"function", "called"}):
+        with pytest.raises(FactsError, match=r"flows\[%d\]\.entries" % i):
+            load_facts(doc)
+
+
 def test_schema_v1_is_rejected():
     doc = _doc("minimal.json", schema_version=1)
     with pytest.raises(FactsError, match="schema_version"):

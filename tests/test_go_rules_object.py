@@ -5,7 +5,7 @@ from core.owasp_web import owasp_for
 from core.registry import get_analyzer
 from languages.go import analyzers as _an  # noqa: F401
 from languages.go import model
-from languages.go.facts import (Flow, FlowSink, FlowSource, Hop, LimitedFunction, ResponseFact,
+from languages.go.facts import (Flow, FlowEntry, FlowSink, FlowSource, Hop, LimitedFunction, ResponseFact,
                                 StructFact, StructField)
 from languages.go.model import GoModel
 from tests.test_go_auth import facts as mkfacts, ref as mwref, route, router, use
@@ -20,14 +20,20 @@ def _clean_cache():
 
 def flow(cls="object_id", kind="request", fn="h", sink_line=20, sink_api="(*gorm.DB).First", src_line=10,
          resolution="type", via_unknown=False, detail=None, identity="none", typ=None, closure=None,
-         src_file="main.go"):
+         src_file="main.go", entries=None):
     return Flow(
         cls=cls,
         source=FlowSource(kind=kind, name="id", api="(*gin.Context).Param", file=src_file, line=src_line,
                           function=fn, closure_line=closure),
         sink=FlowSink(arg=1, api=sink_api, file="main.go", line=sink_line, function=fn,
                       closure_line=closure),
-        hops=[], resolution=resolution, via_unknown=via_unknown, detail=detail, identity=identity, type=typ)
+        hops=[], resolution=resolution, via_unknown=via_unknown, detail=detail, identity=identity, type=typ,
+        entries=entries)
+
+
+def ent(*spec):
+    """Entries of a flow: ``"h"`` is an entry nobody calls, ``"h+"`` one that is called."""
+    return [FlowEntry(function=x.rstrip("+"), called=x.endswith("+")) for x in spec]
 
 
 def fld(name, json=None, jh=False, bh=False, ref=None, emb=False):
@@ -281,7 +287,7 @@ def _plain_or_review(tmp_path, flows, **kw):
 
 
 def test_admin_middleware_by_name_makes_the_finding_a_review(tmp_path):
-    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated()])
+    x = _plain_or_review(tmp_path, [flow(identity="none", entries=ent("h"))], routes=[_gated()])
     assert x.confidence == "REVIEW"
     assert ADMIN_TEXT in x.description and "AdminOnly" in x.description
     assert "matched by name" in x.description and "rejects everyone else" in x.description
@@ -290,7 +296,7 @@ def test_admin_middleware_by_name_makes_the_finding_a_review(tmp_path):
 @pytest.mark.parametrize("name", ["AdminOnly", "RequireAdmin", "admin_required", "superuser", "sysadmin", "SuperAdmin",
                                   "AdministratorOnly", "pkg.AdminGuard", "ADMIN"])
 def test_admin_words_are_matched(tmp_path, name):
-    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated(name)])
+    x = _plain_or_review(tmp_path, [flow(identity="none", entries=ent("h"))], routes=[_gated(name)])
     assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
 
 
@@ -299,28 +305,28 @@ def test_admin_words_are_matched(tmp_path, name):
                                   "AdminLogging", "AdminSession", "AdminContext", "LoadAdmin", "AdminCORS", "AdminHeader",
                                   "AdminAudit"])
 def test_other_names_keep_the_plain_finding(tmp_path, name):
-    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated(name)])
+    x = _plain_or_review(tmp_path, [flow(identity="none", entries=ent("h"))], routes=[_gated(name)])
     assert x.confidence is None and ADMIN_TEXT not in x.description
 
 
 @pytest.mark.parametrize("beh", ["never_denies", "fail_open"])
 def test_admin_middleware_that_never_denies_keeps_the_plain_finding(tmp_path, beh):
     r = id_route(mw=[mwref("AdminOnly", behaviour=beh)])
-    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[r])
+    x = _plain_or_review(tmp_path, [flow(identity="none", entries=ent("h"))], routes=[r])
     assert x.confidence is None
 
 
 def test_admin_middleware_symbol_or_function_counts(tmp_path):
     r = id_route(mw=[mwref("m1", resolution="name", symbol="RequireAdmin", function="x.m1")])
-    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[r])
+    x = _plain_or_review(tmp_path, [flow(identity="none", entries=ent("h"))], routes=[r])
     assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
     r = id_route(mw=[mwref("m1", function="app.AdminOnly")])
-    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[r])
+    x = _plain_or_review(tmp_path, [flow(identity="none", entries=ent("h"))], routes=[r])
     assert x.confidence == "REVIEW"
 
 
 def test_admin_middleware_on_the_group_counts(tmp_path):
-    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[id_route()],
+    x = _plain_or_review(tmp_path, [flow(identity="none", entries=ent("h"))], routes=[id_route()],
                          routers=[router("g", mw=[mwref("AdminOnly", resolution="name")])])
     assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
 
@@ -328,7 +334,7 @@ def test_admin_middleware_on_the_group_counts(tmp_path):
 def _install_with_use(tmp_path, u):
     r = id_route(seq=5)
     f = mkfacts([router("g")], [r], [u])
-    f.flows = [flow(identity="none")]
+    f.flows = [flow(identity="none", entries=ent("h"))]
     root = tmp_path.resolve()
     m = GoModel(root=root, facts=f, degraded=None, notes=[])
     m.cache["enumerated"] = ["gin"]
@@ -350,19 +356,19 @@ def test_conditional_admin_middleware_keeps_the_plain_finding(tmp_path):
 def test_every_route_of_the_handler_must_be_gated(tmp_path):
     r2 = id_route(path="/y/:id")
     r2["line"] = 9
-    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated(), r2])
+    x = _plain_or_review(tmp_path, [flow(identity="none", entries=ent("h"))], routes=[_gated(), r2])
     assert x.confidence is None
     r2 = _gated("AdminOnly")
     r2["path"], r2["line"] = "/y/:id", 9
-    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated(), r2])
+    x = _plain_or_review(tmp_path, [flow(identity="none", entries=ent("h"))], routes=[_gated(), r2])
     assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
 
 
 def test_every_folded_flow_route_must_be_gated(tmp_path):
     r2 = id_route(path="/y/:id", handler="h2")
     r2["line"] = 9
-    f1 = flow(identity="none", fn="h", src_line=10)
-    f2 = flow(identity="none", fn="h2", src_line=11)
+    f1 = flow(identity="none", fn="h", src_line=10, entries=ent("h"))
+    f2 = flow(identity="none", fn="h2", src_line=11, entries=ent("h2"))
     x = _plain_or_review(tmp_path, [f1, f2], routes=[_gated(), r2])
     assert x.confidence is None
     r2 = _gated()
@@ -372,19 +378,19 @@ def test_every_folded_flow_route_must_be_gated(tmp_path):
 
 
 def test_folded_flow_without_a_route_keeps_the_plain_finding(tmp_path):
-    f1 = flow(identity="none", fn="h", src_line=10)
-    f2 = flow(identity="none", fn="repo", src_line=11)
+    f1 = flow(identity="none", fn="h", src_line=10, entries=ent("h"))
+    f2 = flow(identity="none", fn="repo", src_line=11, entries=ent("repo"))
     x = _plain_or_review(tmp_path, [f1, f2], routes=[_gated()])
     assert x.confidence is None
 
 
 def test_flow_without_a_route_keeps_the_plain_finding(tmp_path):
-    x = _plain_or_review(tmp_path, [flow(identity="none", fn="repo")], routes=[_gated()])
+    x = _plain_or_review(tmp_path, [flow(identity="none", fn="repo", entries=ent("repo"))], routes=[_gated()])
     assert x.confidence is None
 
 
 def test_incomplete_router_chain_keeps_the_plain_finding(tmp_path):
-    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated()],
+    x = _plain_or_review(tmp_path, [flow(identity="none", entries=ent("h"))], routes=[_gated()],
                          routers=[router("g", complete=False)])
     assert x.confidence is None
 
@@ -399,7 +405,7 @@ def test_admin_gate_does_not_touch_other_identities(tmp_path):
 
 
 def test_admin_gate_in_a_degraded_scan_does_not_hide_the_degraded_text(tmp_path):
-    x = _plain_or_review(tmp_path, [flow(identity="none")], routes=[_gated()], degraded="front end only")
+    x = _plain_or_review(tmp_path, [flow(identity="none", entries=ent("h"))], routes=[_gated()], degraded="front end only")
     assert x.confidence == "REVIEW" and "front end only" in x.description and ADMIN_TEXT not in x.description
 
 
@@ -420,7 +426,7 @@ def _wrap(*names, conditional=False, line=3):
 def _install_served(tmp_path, wrappers):
     r = id_route(rtr="m", fw="net_http")
     f = mkfacts([router("m", "net_http", "mux")], [r], wrappers=wrappers)
-    f.flows = [flow(identity="none")]
+    f.flows = [flow(identity="none", entries=ent("h"))]
     root = tmp_path.resolve()
     m = GoModel(root=root, facts=f, degraded=None, notes=[])
     m.cache["enumerated"] = ["net_http"]
@@ -447,6 +453,70 @@ def test_admin_wrapper_next_to_a_login_only_wrapper_keeps_the_plain_finding(tmp_
 
 def test_admin_wrapper_next_to_a_conditional_wrapper_keeps_the_plain_finding(tmp_path):
     x = _install_served(tmp_path, [_wrap("RequireAdmin"), _wrap("RequireAdmin", conditional=True, line=4)])
+    assert x.confidence is None
+
+
+# review fix F4: the functions that can start the flow decide, not the route of the source line
+
+def _pub(handler="pub", path="/p/:id"):
+    r = id_route(path=path, handler=handler)
+    r["line"] = 9
+    return r
+
+
+def test_flow_without_a_route_is_judged_by_its_entries(tmp_path):
+    x = _plain_or_review(tmp_path, [flow(identity="none", fn="withid", entries=ent("h"))], routes=[_gated()])
+    assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
+
+
+def test_a_public_route_that_calls_the_admin_handler_keeps_the_plain_finding(tmp_path):
+    f = flow(identity="none", entries=ent("h+", "pub"))
+    x = _plain_or_review(tmp_path, [f], routes=[_gated(), _pub()])
+    assert x.confidence is None and ADMIN_TEXT not in x.description
+
+
+def test_a_gated_caller_route_does_not_change_the_result(tmp_path):
+    g = _gated()
+    g["handler"], g["line"] = "pub", 9
+    f = flow(identity="none", entries=ent("h+", "pub"))
+    x = _plain_or_review(tmp_path, [f], routes=[_gated(), g])
+    assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
+
+
+def test_an_uncalled_entry_that_is_no_handler_keeps_the_plain_finding(tmp_path):
+    f = flow(identity="none", entries=ent("h+", "setup"))
+    x = _plain_or_review(tmp_path, [f], routes=[_gated()])
+    assert x.confidence is None
+
+
+def test_a_called_entry_that_is_no_handler_is_not_a_route(tmp_path):
+    f = flow(identity="none", entries=ent("h", "helper+"))
+    x = _plain_or_review(tmp_path, [f], routes=[_gated()])
+    assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
+
+
+@pytest.mark.parametrize("entries", [None, []])
+def test_missing_or_empty_entries_keep_the_plain_finding(tmp_path, entries):
+    x = _plain_or_review(tmp_path, [flow(identity="none", entries=entries)], routes=[_gated()])
+    assert x.confidence is None
+
+
+def test_entries_only_called_and_without_a_route_keep_the_plain_finding(tmp_path):
+    x = _plain_or_review(tmp_path, [flow(identity="none", fn="repo", entries=ent("helper+"))], routes=[_gated()])
+    assert x.confidence is None
+
+
+def test_a_folded_flow_without_entries_keeps_the_plain_finding(tmp_path):
+    f1 = flow(identity="none", fn="h", src_line=10, entries=ent("h"))
+    f2 = flow(identity="none", fn="h", src_line=11, entries=None)
+    x = _plain_or_review(tmp_path, [f1, f2], routes=[_gated()])
+    assert x.confidence is None
+
+
+def test_a_folded_flow_with_a_public_entry_keeps_the_plain_finding(tmp_path):
+    f1 = flow(identity="none", fn="h", src_line=10, entries=ent("h"))
+    f2 = flow(identity="none", fn="h", src_line=11, entries=ent("pub"))
+    x = _plain_or_review(tmp_path, [f1, f2], routes=[_gated(), _pub()])
     assert x.confidence is None
 
 

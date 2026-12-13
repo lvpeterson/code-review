@@ -729,6 +729,28 @@
             "string",
             "null"
           ]
+        },
+        "entries": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "function",
+              "called"
+            ],
+            "properties": {
+              "function": {
+                "type": "string"
+              },
+              "called": {
+                "type": "boolean"
+              }
+            }
+          }
         }
       }
     },

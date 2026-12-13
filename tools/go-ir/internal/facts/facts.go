@@ -208,6 +208,16 @@ type Flow struct {
 	Detail     *string    `json:"detail"`
 	Identity   *string    `json:"identity"`
 	Type       *string    `json:"type"`
+	// Entries: for an object_id flow whose identity is none, the functions that can start the flow (the one that
+	// holds the flow and, over module callers, those above it). Absent when not fully known.
+	Entries []FlowEntry `json:"entries,omitempty"`
+}
+
+// FlowEntry is a function that can start an object_id flow: Called is false when no function of the module
+// calls it (a handler registered with a router, a callback, an entry point).
+type FlowEntry struct {
+	Function string `json:"function"`
+	Called   bool   `json:"called"`
 }
 
 // StructField is one field of a struct fact.

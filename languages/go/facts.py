@@ -139,6 +139,12 @@ class FlowSink:
 
 
 @dataclass
+class FlowEntry:
+    function: str
+    called: bool
+
+
+@dataclass
 class Flow:
     cls: str  # JSON key "class"
     source: FlowSource
@@ -149,6 +155,8 @@ class Flow:
     detail: str | None
     identity: str | None
     type: str | None
+    # object_id flows with identity "none": the functions that can start the flow (None: not known)
+    entries: list[FlowEntry] | None = None
 
 
 @dataclass
@@ -255,6 +263,24 @@ _RESPONSE_KEYS = ("api", "file", "line", "function", "closure_line", "type", "re
 _LIMITED_KEYS = ("function", "file", "start_line", "end_line", "reason")
 
 
+def _entries(x: dict, what: str) -> list[FlowEntry] | None:
+    e = x.get("entries")
+    if e is None:
+        return None
+    if not isinstance(e, list):
+        raise FactsError(f"{what}: 'entries' must be a list or null")
+    out = []
+    for i, d in enumerate(e):
+        w = f"{what}.entries[{i}]"
+        if not isinstance(d, dict):
+            raise FactsError(f"{w}: must be an object")
+        _need(d, ("function", "called"), w)
+        if not isinstance(d["function"], str) or not isinstance(d["called"], bool):
+            raise FactsError(f"{w}: 'function' must be a string and 'called' a boolean")
+        out.append(FlowEntry(function=d["function"], called=d["called"]))
+    return out
+
+
 def _ref(d: dict, what: str) -> MiddlewareRef:
     _need(d, _REF_KEYS, what)
     return MiddlewareRef(**{k: d[k] for k in _REF_KEYS})
@@ -348,6 +374,7 @@ def load_facts(doc: dict) -> Facts:
             source=FlowSource(**{k: x["source"][k] for k in _SOURCE_KEYS}),
             sink=FlowSink(**{k: x["sink"][k] for k in _SINK_KEYS}),
             hops=hops,
+            entries=_entries(x, w),
             **{k: x[k] for k in _FLOW_KEYS[4:]},
         ))
 

@@ -198,18 +198,31 @@ def _route_review(model: GoModel, rf: RouteFact, route: Route | None, params: li
 
 
 def _admin_only(model: GoModel, sel: fl.Selected, rf: RouteFact | None) -> list[str] | None:
-    """The names of the administrator middleware when EVERY route that reaches the sink has one, else None.
-    The routes are those of the flow, of its handler and of every flow folded into it; a flow with no known
-    route leaves the finding as it is."""
-    if rf is None:
-        return None
+    """The names of the administrator middleware when EVERY route that can start the flow has one, else
+    None. For the flow and for every flow folded into it: the routes of its handler (where its route is
+    known) and the routes of every function in its ``entries`` (the functions that can start it). A flow
+    without a list of entries, an entry nobody calls that is no route's handler, or no route at all leaves
+    the finding as it is."""
     facts = model.facts
-    routes = _handler_routes(rf, facts)
-    for g in sel.folded:
-        grf = fl.flow_route(g, facts)
-        if grf is None:
+    routes: list[RouteFact] = []
+
+    def add(rs: list[RouteFact]) -> None:
+        routes.extend(r for r in rs if not any(r is x for x in routes))
+
+    for g in [sel.flow, *sel.folded]:
+        grf = rf if g is sel.flow else fl.flow_route(g, facts)
+        if grf is not None:
+            add(_handler_routes(grf, facts))
+        entries = g.entries
+        if not entries:
             return None
-        routes += [r for r in _handler_routes(grf, facts) if not any(r is x for x in routes)]
+        for e in entries:
+            served = [r for r in facts.routes if r.handler is not None and r.handler == e.function]
+            if not e.called and not served:
+                return None
+            add(served)
+    if not routes:
+        return None
     tables = load_tables()
     names: list[str] = []
     for r in routes:

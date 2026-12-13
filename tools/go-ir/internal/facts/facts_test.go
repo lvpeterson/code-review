@@ -47,3 +47,14 @@ func TestNormalizeKeepsRouteMethodsNullAndEncodesMiddlewareAsArray(t *testing.T)
 		t.Fatalf("middleware encoded as null: %s", got)
 	}
 }
+
+func TestFlowEntriesAreOmittedUnlessKnown(t *testing.T) {
+	got := encode(t, Document{Flows: []Flow{{Class: "object_id"}}})
+	if strings.Contains(got, `"entries"`) {
+		t.Fatalf("a flow without entries must not carry the key: %s", got)
+	}
+	got = encode(t, Document{Flows: []Flow{{Class: "object_id", Entries: []FlowEntry{{Function: "a.H", Called: false}}}}})
+	if !strings.Contains(got, `"entries":[{"function":"a.H","called":false}]`) {
+		t.Fatalf("entries missing: %s", got)
+	}
+}

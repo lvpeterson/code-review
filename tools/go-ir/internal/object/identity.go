@@ -91,21 +91,27 @@ type verKey struct {
 }
 
 // identityOf computes the identity value of an object_id flow. A failure to analyse gives none.
-func (c *ctx) identityOf(f *taint.Flow) (res level) {
+func (c *ctx) identityOf(f *taint.Flow) level {
+	res, _ := c.identityEntries(f)
+	return res
+}
+
+// identityEntries is identityOf and, for a none, the functions that can start the flow (nil when not fully known).
+func (c *ctx) identityEntries(f *taint.Flow) (res level, entries []facts.FlowEntry) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			res = lvNone
+			res, entries = lvNone, nil
 		}
 	}()
 	site, ok := f.Site.(ssa.CallInstruction)
 	if !ok || site == nil || f.SinkFn == nil || f.Origin == nil || site.Parent() != f.SinkFn {
-		return lvNone
+		return lvNone, nil
 	}
 	fc := &flowCtx{c: c, f: f, sink: site, verCach: map[verKey]bool{}}
 	fc.buildFluent()
 	chains, truncated := fc.chains()
 	if len(chains) == 0 {
-		return lvNone
+		return lvNone, nil
 	}
 	res = lvQuery
 	for _, ch := range chains {
@@ -116,7 +122,10 @@ func (c *ctx) identityOf(f *taint.Flow) (res level) {
 	if truncated && res > lvUnknown {
 		res = lvUnknown
 	}
-	return res
+	if res == lvNone && !truncated {
+		entries = fc.entries(chains)
+	}
+	return res, entries
 }
 
 // ---- value and label helpers ----
@@ -1601,7 +1610,8 @@ func (c *ctx) objectID(f *taint.Flow) []*facts.Flow {
 	if !c.idSource(f) {
 		return nil
 	}
-	id := c.identityOf(f).String()
+	lv, entries := c.identityEntries(f)
+	id := lv.String()
 	// A bound body names the field the sink argument is read from, one flow per field.
 	var named []string
 	if f.Source.Name == nil && f.Origin != nil && (f.Origin.Bind || strings.Contains(f.Source.API, "Body")) {
@@ -1623,6 +1633,7 @@ func (c *ctx) objectID(f *taint.Flow) []*facts.Flow {
 	if len(named) == 0 {
 		ff := c.base(f)
 		ff.Identity = &id
+		ff.Entries = entries
 		return []*facts.Flow{ff}
 	}
 	var out []*facts.Flow
@@ -1631,6 +1642,7 @@ func (c *ctx) objectID(f *taint.Flow) []*facts.Flow {
 		ff := c.base(f)
 		ff.Source.Name = &n
 		ff.Identity = &id
+		ff.Entries = entries
 		out = append(out, ff)
 	}
 	return out
