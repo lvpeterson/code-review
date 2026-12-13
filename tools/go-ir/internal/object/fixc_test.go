@@ -83,6 +83,20 @@ type req struct {
 	AccountID string ` + "`json:\"account_id\"`" + `
 	OwnerID   string
 	Note      string
+	RefID     string ` + "`json:\"ref\"`" + `
+	Label     string ` + "`json:\"label\"`" + `
+}
+
+func TagOther(w http.ResponseWriter, r *http.Request) {
+	var q req
+	json.NewDecoder(r.Body).Decode(&q)
+	db.Exec("DELETE FROM a WHERE id = ?", q.RefID) // @tagother
+}
+
+func NoId(w http.ResponseWriter, r *http.Request) {
+	var q req
+	json.NewDecoder(r.Body).Decode(&q)
+	db.Exec("DELETE FROM a WHERE id = ?", q.Label) // @noid
 }
 
 func Tagged(w http.ResponseWriter, r *http.Request) {
@@ -143,7 +157,7 @@ func main() {
 			lines[l[k+4:]] = i + 1
 		}
 	}
-	want := map[string]string{"tagged": "account_id", "plain": "OwnerID", "both": "OwnerID,account_id", "computed": "<nil>"}
+	want := map[string]string{"tagged": "account_id", "plain": "OwnerID", "both": "OwnerID,account_id", "computed": "<nil>", "tagother": "RefID", "noid": "<nil>"}
 	for m, w := range want {
 		got := append([]string(nil), names[lines[m]]...)
 		sort.Strings(got)

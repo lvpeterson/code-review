@@ -1602,8 +1602,17 @@ func (c *ctx) objectID(f *taint.Flow) []*facts.Flow {
 	var named []string
 	if f.Source.Name == nil && f.Origin != nil && (f.Origin.Bind || strings.Contains(f.Source.API, "Body")) {
 		for _, bf := range c.boundFields(f) {
-			if isIDName(bf.display) || anyIDName(bf.names) {
+			// The id-like name is the one shown: AccountID `json:"account"` is AccountID. When neither is
+			// id-like the name stays null.
+			if isIDName(bf.display) {
 				named = append(named, bf.display)
+			} else {
+				for _, n := range bf.names {
+					if isIDName(n) {
+						named = append(named, n)
+						break
+					}
+				}
 			}
 		}
 	}
@@ -1686,37 +1695,8 @@ func (c *ctx) base(f *taint.Flow) *facts.Flow {
 
 // ---- id-like names ----
 
-// isIDName reports whether a name contains the whole word id, ids, uid, uuid or guid (words split at an
-// underscore, a hyphen or a lower-to-upper camel boundary, as in checks/idor.py).
-func isIDName(name string) bool {
-	var words []string
-	var cur []rune
-	rs := []rune(name)
-	flush := func() {
-		if len(cur) > 0 {
-			words = append(words, strings.ToLower(string(cur)))
-			cur = cur[:0]
-		}
-	}
-	for i, r := range rs {
-		if r == '_' || r == '-' {
-			flush()
-			continue
-		}
-		if i > 0 && unicode.IsUpper(r) && (unicode.IsLower(rs[i-1]) || unicode.IsDigit(rs[i-1])) {
-			flush()
-		}
-		cur = append(cur, r)
-	}
-	flush()
-	for _, w := range words {
-		switch w {
-		case "id", "ids", "uid", "uuid", "guid":
-			return true
-		}
-	}
-	return false
-}
+// isIDName reports whether a name is id-like (see taint.IsIDName).
+func isIDName(name string) bool { return taint.IsIDName(name) }
 
 // idSource decides whether a flow's source is an id: a path parameter, or a named value or bound field whose
 // name is id-like. A source whose name cannot be told is kept.

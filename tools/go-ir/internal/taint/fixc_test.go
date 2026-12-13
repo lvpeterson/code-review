@@ -226,6 +226,16 @@ func Mixed(w http.ResponseWriter, r *http.Request) {
 func Whole(w http.ResponseWriter, r *http.Request) {
 	db.Query(r.URL.Query().Encode()) // @whole
 }
+
+func Filter(w http.ResponseWriter, r *http.Request) {
+	db.Query(r.URL.Query().Get("filter")) // @filter
+}
+
+func Rekey(w http.ResponseWriter, r *http.Request) {
+	v := url.Values{}
+	v.Set("ref", r.URL.Path)
+	db.Query(v.Get("ref")) // @rekey
+}
 `
 
 func TestFixCKeyedReadsAreNamed(t *testing.T) {
@@ -249,9 +259,9 @@ func TestFixCKeyedReadsAreNamed(t *testing.T) {
 		names[f.Sink.Line] = append(names[f.Sink.Line], n)
 	}
 	want := map[string][]string{
-		"qget": {"id"}, "qidx": {"id"}, "formget": {"fid"}, "formidx": {"fidx"}, "postget": {"pid"}, "hdr": {"X-Account-Id"},
-		"helper": {"order_id"}, "helper2": {"oid2"}, "deep": {"deep_id"},
-		"variable": {"<nil>", "k"}, "both": {"a", "b"}, "mixed": {"<nil>", "a", "k"}, "whole": {"<nil>"},
+		"qget": {"id"}, "qidx": {"id"}, "formget": {"<nil>"}, "formidx": {"<nil>"}, "postget": {"<nil>"}, "filter": {"<nil>"}, "rekey": {"<nil>"}, "hdr": {"X-Account-Id"},
+		"helper": {"order_id"}, "helper2": {"<nil>"}, "deep": {"deep_id"},
+		"variable": {"<nil>", "k"}, "both": {"<nil>"}, "mixed": {"<nil>", "k"}, "whole": {"<nil>"},
 	}
 	for m, w := range want {
 		got := append([]string(nil), names[line(m)]...)

@@ -452,11 +452,12 @@ func keyOfLabel(l *Label, keys []keySpec) keySpec {
 // applyKey puts a key on a label that has none: a source label with a constant key gets the name; a parameter
 // label keeps the constant until a caller applies it to a source; a key that is a parameter of the function
 // being analysed stays pending (kp). A label that was read by a key already, or has a name, is left as it is.
-// With no usable key the label stays unnamed.
+// With no usable key the label stays unnamed. A constant key that is not id-like (an outer "filter" around
+// data that holds an id of another name) names nothing: the flow stays, with a null name.
 func (w *world) applyKey(l *Label, k keySpec) {
 	l.kc, l.kp = "", 0
 	switch {
-	case k.c != nil && *k.c != "":
+	case k.c != nil && *k.c != "" && IsIDName(*k.c):
 		if l.Origin.Kind == OriginSource {
 			l.Origin = w.namedOrigin(l.Origin, *k.c)
 		} else if l.Origin.Kind == OriginParam {
