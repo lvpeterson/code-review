@@ -144,8 +144,13 @@ functions are named in the notes too, with those that gave no flows marked "not 
   `r.URL.Query().Get` or from a header is `REVIEW`.
 - A writer made around a file, a buffer or a hash (`bufio.NewWriter(f)`) is not looked through: a request value
   written to it is `GO-XSS-003` `REVIEW`, because the writer can be reset to a response later.
-- `GO-AUTHZ-003` can be a false finding when the ownership check sits in a helper function that returns a bool, when
-  the caller's id comes from a user row loaded for the session, or on a route only an administrator can reach.
+- An ownership check in a helper function, a caller id read from the caller's own loaded row and an administrator
+  check are recognised only as weak evidence: `GO-AUTHZ-003` is `REVIEW`, never let through. It can still be a
+  false finding when the owner filter is added by a query builder that keeps its conditions in fields, when the
+  administrator test compares a role string (`c.GetString("role") != "admin"`), or when the administrator
+  middleware cannot be tied to every function that starts the flow.
+- An administrator route is matched by the middleware name. If the same handler is also registered for everyone
+  through a table loop the scanner cannot resolve, the finding is `REVIEW` with the administrator text.
 - A sink the helper proved safe through all its callers can still be `REVIEW`: the front end runs over every
   function and keeps its unproven flows where the helper has none at that sink. In the synthetic taint apps no
   safe sink gets such a REVIEW (a test pins the count at 0 per app).

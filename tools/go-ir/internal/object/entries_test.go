@@ -49,6 +49,43 @@ func pong(c *gin.Context, n int) { ping(c, n+1) }
 `, body: "\tping(c, 0)", want: "none H:false,ping:true,pong:true"},
 		"too_many_callers": {extra: "func target(c *gin.Context) {\n\tvar cf Conf\n\tdb.First(&cf, c.Param(\"id\"))\n}\n" + many,
 			body: "\ttarget(c)", want: "none -"},
+		"method_handler": {extra: `type API struct{}
+func (a *API) GetDoc(c *gin.Context) {
+	var cf Conf
+	db.First(&cf, c.Param("id"))
+}
+func Reg(r *gin.Engine, a *API) { r.GET("/docs/:id", a.GetDoc) }
+`, body: "\tc.Status(200)", want: "none GetDoc:false"},
+		"method_handler_called_by_a_public_one": {extra: `type API struct{}
+func (a *API) GetDoc(c *gin.Context) {
+	var cf Conf
+	db.First(&cf, c.Param("id"))
+}
+func (a *API) PublicDoc(c *gin.Context) { a.GetDoc(c) }
+func Reg(r *gin.Engine, a *API) { r.GET("/admin/:id", a.GetDoc); r.GET("/docs/:id", a.PublicDoc) }
+`, body: "\tc.Status(200)", want: "none GetDoc:false,PublicDoc:false"},
+		"method_with_closure_helper": {extra: `type API struct{}
+func withID(c *gin.Context, name string, f func(string)) { f(c.Param(name)) }
+func (a *API) DeleteDoc(c *gin.Context) { withID(c, "id", func(id string) { db.Delete(&Conf{}, id) }) }
+func Reg(r *gin.Engine, a *API) { r.DELETE("/docs/:id", a.DeleteDoc) }
+`, body: "\tc.Status(200)", want: "none DeleteDoc:false"},
+		"interface_caller": {extra: `type Getter interface{ GetDoc(c *gin.Context) }
+type API struct{}
+func (a *API) GetDoc(c *gin.Context) {
+	var cf Conf
+	db.First(&cf, c.Param("id"))
+}
+func PublicDoc(c *gin.Context) { var g Getter = &API{}; g.GetDoc(c) }
+func Reg(r *gin.Engine, a *API) { r.GET("/admin/:id", a.GetDoc) }
+`, body: "\tc.Status(200)", want: "none GetDoc:false,PublicDoc:false"},
+		"literal_run_outside_the_module": {extra: `func TxDoc(c *gin.Context) {
+	db.Transaction(func(tx *gorm.DB) error {
+		var cf Conf
+		return tx.First(&cf, c.Param("id")).Error
+	})
+}
+func PublicDoc(c *gin.Context) { TxDoc(c) }
+`, body: "\tc.Status(200)", want: "none PublicDoc:false,TxDoc:true"},
 		"not_none": {body: "\tvar cf Conf\n\tdb.First(&cf, c.Param(\"id\"))\n\tif !isOwner(c, &cf) {\n\t\treturn\n\t}", want: "unknown -"},
 	}
 	names := make([]string, 0, len(cases))

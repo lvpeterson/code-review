@@ -44,18 +44,22 @@ func (fc *flowCtx) entries(chains [][]frame) (out []facts.FlowEntry) {
 		if id == "" {
 			return nil
 		}
-		callers := fc.c.tr.Callers(fn)
-		// a declaration and its literals share one id: it counts as called only when all of them are
-		if prev, ok := called[id]; ok {
-			called[id] = prev && len(callers) > 0
-		} else {
-			called[id] = len(callers) > 0
+		callers, external, ok := fc.realCallers(fn)
+		if !ok {
+			return nil
 		}
-		for _, k := range callers {
-			g := k.Parent()
-			if g == nil {
-				return nil
-			}
+		// A declaration and its literals share one id: it counts as called only when all of them are, and only
+		// by functions of the module.
+		isCalled := len(callers) > 0 && !external
+		if prev, ok := called[id]; ok {
+			isCalled = isCalled && prev
+		}
+		called[id] = isCalled
+		// A literal can be run by code outside the module: whoever calls the function it is made in starts it.
+		if p := fn.Parent(); p != nil {
+			callers = append(callers, p)
+		}
+		for _, g := range callers {
 			if !seen[g] {
 				seen[g] = true
 				queue = append(queue, g)
@@ -74,6 +78,39 @@ func (fc *flowCtx) entries(chains [][]frame) (out []facts.FlowEntry) {
 		out = append(out, facts.FlowEntry{Function: id, Called: called[id]})
 	}
 	return out
+}
+
+// realCallers lists the functions that call fn. A wrapper the compiler makes (a method value, a promoted or
+// interface method) has no declaration: its callers stand for it. external is true when such a wrapper has no
+// caller in the module, so something outside (a router) runs it. ok is false when the list is not fully known.
+func (fc *flowCtx) realCallers(fn *ssa.Function) (out []*ssa.Function, external, ok bool) {
+	seen := map[*ssa.Function]bool{fn: true}
+	work := []*ssa.Function{fn}
+	for n := 0; n < len(work); n++ {
+		if len(work) > maxEntryFuncs {
+			return nil, false, false
+		}
+		callers := fc.c.tr.Callers(work[n])
+		if n > 0 && len(callers) == 0 {
+			external = true
+		}
+		for _, k := range callers {
+			g := k.Parent()
+			if g == nil {
+				return nil, false, false
+			}
+			id, _ := fc.c.r.DeclID(g)
+			if id != "" || g.Synthetic == "" {
+				out = append(out, g) // a function without an id that is no wrapper ends the walk in entries
+				continue
+			}
+			if !seen[g] {
+				seen[g] = true
+				work = append(work, g)
+			}
+		}
+	}
+	return out, external, true
 }
 
 // chainStart is where a chain begins: the function a closure was made in, for the outermost closure frame
