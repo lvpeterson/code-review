@@ -972,3 +972,33 @@ def test_003_unnamed_unmarked_source_is_review_and_a_named_one_stays_firm(tmp_pa
     got = {f.line: f for f in obj(run(tmp_path), "GO-AUTHZ-003")}
     assert got[20].confidence == "REVIEW" and "may not be an object id" in got[20].description
     assert got[21].confidence is None
+
+
+def _unresolved(r, name="DeleteDoc"):
+    r["handler"], r["handler_name"] = None, name
+    return r
+
+
+DELETE_DOC = "(example.test/app/api.API).DeleteDoc"
+
+
+def test_an_unresolved_admin_handler_is_matched_by_its_name(tmp_path):
+    f = flow(identity="none", fn="withid", entries=ent(DELETE_DOC))
+    x = _plain_or_review(tmp_path, [f], routes=[_unresolved(_gated())])
+    assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
+
+
+def test_an_unresolved_public_handler_with_the_same_name_keeps_the_plain_finding(tmp_path):
+    f = flow(identity="none", fn="withid", entries=ent(DELETE_DOC))
+    x = _plain_or_review(tmp_path, [f], routes=[_unresolved(_gated()), _unresolved(_pub())])
+    assert x.confidence is None
+    resolved = _gated()
+    resolved["handler"] = DELETE_DOC
+    x = _plain_or_review(tmp_path, [f], routes=[resolved, _unresolved(_pub())])
+    assert x.confidence is None
+
+
+def test_an_unresolved_admin_handler_with_another_name_keeps_the_plain_finding(tmp_path):
+    f = flow(identity="none", fn="withid", entries=ent(DELETE_DOC))
+    x = _plain_or_review(tmp_path, [f], routes=[_unresolved(_gated(), "GetDoc")])
+    assert x.confidence is None

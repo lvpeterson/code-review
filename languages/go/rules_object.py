@@ -197,6 +197,14 @@ def _route_review(model: GoModel, rf: RouteFact, route: Route | None, params: li
         description=desc, file=rf.file, line=rf.line, route=route, confidence="REVIEW")
 
 
+def _serves(r: RouteFact, function: str) -> bool:
+    """Whether the route runs the function. A handler that was not resolved is compared by its bare name: every
+    route with that name counts, so one of them without the middleware keeps the finding plain."""
+    if r.handler is not None:
+        return r.handler == function
+    return r.handler_name.rsplit(".", 1)[-1] == function.rsplit(".", 1)[-1]
+
+
 def _admin_only(model: GoModel, sel: fl.Selected, rf: RouteFact | None) -> list[str] | None:
     """The names of the administrator middleware when EVERY route that can start the flow has one, else
     None. For the flow and for every flow folded into it: the routes of its handler (where its route is
@@ -217,7 +225,7 @@ def _admin_only(model: GoModel, sel: fl.Selected, rf: RouteFact | None) -> list[
         if not entries:
             return None
         for e in entries:
-            served = [r for r in facts.routes if r.handler is not None and r.handler == e.function]
+            served = [r for r in facts.routes if _serves(r, e.function)]
             if not e.called and not served:
                 return None
             add(served)
