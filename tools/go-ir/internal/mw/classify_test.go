@@ -1245,3 +1245,24 @@ func main() {}
 	want(t, w.classify(t, "OptionalAdmin", "gin"), "unknown", false, "a helper further down may deny")
 	want(t, w.classify(t, "Loop", "gin"), "never_denies", false, "")
 }
+
+// Outside gin the chain goes on whatever a helper writes: a middleware that always calls next never denies.
+func TestDenyInAHelperDoesNotStopANetHTTPChain(t *testing.T) {
+	w := httpApp(t, `
+func requireLogin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		check(w, r)
+		next.ServeHTTP(w, r)
+	})
+}
+func check(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") == "" {
+		reject(w)
+	}
+}
+func reject(w http.ResponseWriter) { http.Error(w, "no", 401) }
+`)
+	if got := w.classify(t, "requireLogin", "net_http"); got.Behaviour != "never_denies" {
+		t.Fatalf("got %+v, want never_denies", got)
+	}
+}

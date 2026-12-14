@@ -154,7 +154,8 @@ functions are named in the notes too, with those that gave no flows marked "not 
   is also registered for everyone in a way the scanner cannot resolve (a table loop, a variable, a registration
   helper, a registry), when a public handler passes it as a value to code outside the module
   (`http.StripPrefix("/x", http.HandlerFunc(a.GetDoc)).ServeHTTP(w, r)`), or when a function cut for type errors
-  calls it under another name (a function kept in a field). The finding stays definite, although only
+  calls it under another name (a function kept in a field) or is the only place that puts its type behind the
+  interface a public handler uses. The finding stays definite, although only
   administrators reach the data, when the handler is a `ServeHTTP` method or not resolved, or when a function
   cut for type errors names a function of the flow (the one that registers the routes does).
 - When a package-level variable without a declared type loses its only value to a type error, the type check of

@@ -85,7 +85,8 @@ func Classify(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *
 		return Result{"unknown", an.readsCreds, "deny exit not conditioned on request data"}
 	case an.early != "":
 		return Result{"unknown", an.readsCreds, an.early}
-	case (an.nextFound || framework == "gin") && a.deniesBelow(a.u, a.u.body, maxDenyDepth, map[*unit]int{}):
+	// Only gin: an abort further down stops the chain. Elsewhere a middleware that always calls next never denies.
+	case framework == "gin" && a.deniesBelow(a.u, a.u.body, maxDenyDepth, map[*unit]int{}):
 		return Result{"unknown", an.readsCreds, "a helper further down may deny"}
 	case an.nextFound || framework == "gin":
 		return Result{"never_denies", an.readsCreds, ""}
