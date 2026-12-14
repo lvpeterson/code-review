@@ -197,12 +197,8 @@ def _route_review(model: GoModel, rf: RouteFact, route: Route | None, params: li
         description=desc, file=rf.file, line=rf.line, route=route, confidence="REVIEW")
 
 
-def _serves(r: RouteFact, function: str) -> bool:
-    """Whether the route runs the function. A handler that was not resolved is compared by its bare name: every
-    route with that name counts, so one of them without the middleware keeps the finding plain."""
-    if r.handler is not None:
-        return r.handler == function
-    return r.handler_name.rsplit(".", 1)[-1] == function.rsplit(".", 1)[-1]
+def _bare(name: str) -> str:
+    return name.rsplit(".", 1)[-1]
 
 
 def _admin_only(model: GoModel, sel: fl.Selected, rf: RouteFact | None) -> list[str] | None:
@@ -210,9 +206,12 @@ def _admin_only(model: GoModel, sel: fl.Selected, rf: RouteFact | None) -> list[
     None. For the flow and for every flow folded into it: the routes of its handler (where its route is
     known) and the routes of every function in its ``entries`` (the functions that can start it). A flow
     without a list of entries, an entry nobody calls that is no route's handler, or no route at all leaves
-    the finding as it is."""
+    the finding as it is. A route whose handler was not resolved is never taken as the administrator route of a
+    function with the same name; it may still be a public one, so it needs the middleware too. A ``ServeHTTP``
+    method can be registered through a value of its type, which names no function, so its routes are not known."""
     facts = model.facts
     routes: list[RouteFact] = []
+    tables = load_tables()
 
     def add(rs: list[RouteFact]) -> None:
         routes.extend(r for r in rs if not any(r is x for x in routes))
@@ -225,13 +224,16 @@ def _admin_only(model: GoModel, sel: fl.Selected, rf: RouteFact | None) -> list[
         if not entries:
             return None
         for e in entries:
-            served = [r for r in facts.routes if _serves(r, e.function)]
-            if not e.called and not served:
+            bare = _bare(e.function)
+            served = [r for r in facts.routes if r.handler == e.function]
+            if bare == "ServeHTTP" or not e.called and not served:
+                return None
+            if any(r.handler is None and _bare(r.handler_name) == bare and admin_gate(r, facts, tables) is None
+                   for r in facts.routes):
                 return None
             add(served)
     if not routes:
         return None
-    tables = load_tables()
     names: list[str] = []
     for r in routes:
         name = admin_gate(r, facts, tables)

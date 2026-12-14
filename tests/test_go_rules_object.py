@@ -982,10 +982,26 @@ def _unresolved(r, name="DeleteDoc"):
 DELETE_DOC = "(example.test/app/api.API).DeleteDoc"
 
 
-def test_an_unresolved_admin_handler_is_matched_by_its_name(tmp_path):
+def _resolved(r, function=DELETE_DOC):
+    r["handler"], r["handler_name"] = function, function.rsplit(".", 1)[-1]
+    return r
+
+
+def test_an_unresolved_admin_handler_is_never_matched_by_its_name(tmp_path):
+    """An administrator route to some other function with the same name says nothing about this one."""
     f = flow(identity="none", fn="withid", entries=ent(DELETE_DOC))
     x = _plain_or_review(tmp_path, [f], routes=[_unresolved(_gated())])
+    assert x.confidence is None
+    x = _plain_or_review(tmp_path, [f], routes=[_resolved(_gated())])
     assert x.confidence == "REVIEW" and ADMIN_TEXT in x.description
+
+
+def test_a_serve_http_method_keeps_the_plain_finding(tmp_path):
+    """Its type can be registered as a value, which names no function."""
+    fn = "(example.test/app/api.Docs).ServeHTTP"
+    f = flow(identity="none", fn="withid", entries=ent(fn))
+    x = _plain_or_review(tmp_path, [f], routes=[_resolved(_gated(), fn), _unresolved(_pub(), "docs")])
+    assert x.confidence is None
 
 
 def test_an_unresolved_public_handler_with_the_same_name_keeps_the_plain_finding(tmp_path):
