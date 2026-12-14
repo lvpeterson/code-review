@@ -129,7 +129,7 @@ functions are named in the notes too, with those that gave no flows marked "not 
 - `exec.Cmd` values built field by field; `clause.Expr{SQL: ...}`; the ORMs bun, xorm and ent have no rows (an id
   route using them gets `REVIEW`); ssh; the coder/nhooyr websocket package; fiber v3 client APIs other than
   Get, Post, Put, Patch, Delete and Head; fasthttp response writers and `RequestCtx` fields have no rows.
-- A Go module with no web framework gets no Go rules at all.
+- A Go module with no web framework gets no Go rules at all. The reports say so (`LANG-COV-001`, `REVIEW`).
 - An array element changed after its container was stored (`a[0] = in; a[0]["u"] = load(); Encode(in)`) is not
   followed.
 - In the degraded front end, an import names a scanned package only through the path of a scanned module (go.mod);
