@@ -172,7 +172,7 @@ checks/                    heuristics that build Finding objects from Route data
   validation.py               VALID-001/002 -- Bean Validation wiring (Spring only)
   xml.py                       XML-001 -- XXE-adjacent produces/consumes detection (Spring only)
   deserialization.py            DESER-001 -- unsafe Jackson polymorphic typing (Spring only)
-  injection.py                   CMD-001/PATH-001/SSRF-001/REDIRECT-001 -- dangerous-sink checks (Java, JS/TS, Go)
+  injection.py                   CMD-001/PATH-001/SSRF-001/REDIRECT-001 -- dangerous-sink checks (Java, JS/TS; Go has its own taint rules)
   binding.py                      MASS-001/SORT-001 -- request-binding shape checks (Spring only)
   sqli.py                          SQLI-001 -- SQL/JPQL built via string concatenation (Spring only)
   aop.py                            PROXY-001 -- AOP proxy self-invocation bypass (Spring only)
@@ -204,7 +204,7 @@ Currently implemented (route extraction + baseline checks):
   event-taint into sinks)
 - **java**: spring
 - **javascript**: express, nextjs, hono
-- **go**: gin, net_http
+- **go**: gin, echo, fiber, chi, gorilla_mux, net_http, grpc (facts from the `go-ir` helper when Go is installed, a degraded tree-sitter front end with `--allow-degraded`; see `languages/go/README.md`)
 - **dotnet**: controllers, razorpages, minimalapi, config, deps (ASP.NET Core on modern .NET, on the
   shared C# engine; SDK projects, loose Core files and the modern build of multi-targeted projects;
   PROTECTED / ANONYMOUS / UNPROTECTED / UNKNOWN authorization per route, fail-closed;
@@ -305,7 +305,7 @@ and the shared secret scanner counts for python (Lambda), infra and crypto.
 `sca` is the `--sca` osv-scanner path in `main.py`. An API 2023 category
 counts only if the tag can actually be emitted for that family (an "always"
 rule, or a family with an API-surface signal: python/fastapi, java,
-javascript/hono, go/gin, dotnet). dotnet_legacy has its own table in
+javascript/hono, go (gin, echo, fiber, grpc), dotnet). dotnet_legacy has its own table in
 `languages/dotnet_legacy/README.md` (every category covered).
 `tests/test_owasp_readme.py` fails if this table drifts from `RULES`.
 
@@ -315,7 +315,7 @@ javascript/hono, go/gin, dotnet). dotnet_legacy has its own table in
 | python | 28 | A01 A02 A04 A05 A06 A07 A08 A09 A10 | A03 | API1 API2 API4 API5 API7 API8 API10 | API3 API6 API9 |
 | java | 21 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
 | javascript | 7 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
-| go | 6 | A01 A05 | A02 A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
+| go | 20 | A01 A05 A06 A08 A09 | A02 A03 A04 A07 A10 | API1 API3 API5 API7 API8 API10 | API2 API4 API6 API9 |
 | ruby | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 | dotnet | 82 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | sql | 106 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API7 API8 API9 API10 | none |
@@ -372,14 +372,18 @@ relative to the route decorator.
 - **javascript**: `tree-sitter` with the `tree-sitter-javascript`/
   `tree-sitter-typescript` grammars -- prebuilt wheels, no Node.js or
   compiler required either.
-- **go**: `tree-sitter-go`.
+- **go**: the `go-ir` helper (`tools/go-ir`, built on `go/packages`) produces the fact model
+  and needs Go 1.26+ on PATH. `tree-sitter-go` only drives the degraded front end,
+  used when Go is missing or too old and the scan was started with `--allow-degraded`
+  (its findings are marked REVIEW). See `languages/go/README.md`.
 - **dotnet** / **dotnet_legacy**: the Roslyn helper (`tools/roslyn-ir`); `tree-sitter-c-sharp`
   only for the `--allow-degraded` fallback.
 - **ruby**: `tree-sitter-ruby`.
 
-The tree-sitter grammars are prebuilt wheels (no JDK/Node/Go/Ruby
-toolchain needed on the machine actually running this tool) -- every
-`languages/<lang>/_ts_utils.py` (go, ruby) is the same trivial node-text/walk-helper
+The tree-sitter grammars are prebuilt wheels (no JDK/Node/Ruby
+toolchain needed on the machine actually running this tool; Go needs its
+toolchain only for the full-fidelity `go-ir` helper) -- every
+`languages/<lang>/_ts_utils.py` (ruby) is the same trivial node-text/walk-helper
 pattern duplicated per language rather than shared, matching this repo's
 existing convention (`_ast_utils.py` is the one deliberately shared module,
 for Python specifically).
@@ -427,8 +431,8 @@ you to verify by hand.
   in noise. Also splits on hyphens (`order-id`) and camelCase boundaries,
   not just underscores.
 - Every dangerous-sink-style check across this tool (command/path/SSRF/
-  open-redirect for Java, JS/TS, and Go -- see `languages/java/README.md`,
-  `languages/javascript/README.md`, `languages/go/README.md`; SQL
+  open-redirect for Java and JS/TS -- see `languages/java/README.md`,
+  `languages/javascript/README.md`; Go reports these through flow rules, see `languages/go/README.md`; SQL
   injection is Spring-only) is **presence-only**: it flags that a
   dangerous API was called with a non-literal (or, for SQL specifically,
   concatenated) argument, not that user input actually reaches it. That

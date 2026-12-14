@@ -1,0 +1,6 @@
+# google.golang.org/grpc v1.65.0
+## explicit; go 1.26
+google.golang.org/grpc
+google.golang.org/grpc/codes
+google.golang.org/grpc/reflection
+google.golang.org/grpc/status

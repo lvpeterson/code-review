@@ -1,0 +1,82 @@
+{
+  "singlePath": [
+    "denies",
+    null
+  ],
+  "returnsNext": [
+    "unknown",
+    "factory has multiple return paths"
+  ],
+  "errNoReturn": [
+    "fail_open",
+    null
+  ],
+  "credNoReturn": [
+    "fail_open",
+    null
+  ],
+  "otherNoReturn": [
+    "unknown",
+    "deny falls through to next"
+  ],
+  "denyAfterNext": [
+    "never_denies",
+    null
+  ],
+  "viaMaybe": [
+    "unknown",
+    "helper denies on some paths only"
+  ],
+  "viaAlways": [
+    "denies",
+    null
+  ],
+  "labelled": [
+    "unknown",
+    "labelled control flow is not modelled"
+  ],
+  "switchInit": [
+    "unknown",
+    "call in a loop or switch header is not modelled"
+  ],
+  "benignInit": [
+    "never_denies",
+    null
+  ],
+  "viaMaybeFall": [
+    "unknown",
+    "helper denies on some paths only"
+  ],
+  "presenceConjunction": [
+    "unknown",
+    "deny condition is conjunctive, path-scoped or inverted"
+  ],
+  "pathScoped": [
+    "unknown",
+    "deny condition is conjunctive, path-scoped or inverted"
+  ],
+  "methodScoped": [
+    "unknown",
+    "deny condition is conjunctive, path-scoped or inverted"
+  ],
+  "presenceDeny": [
+    "unknown",
+    "deny condition is conjunctive, path-scoped or inverted"
+  ],
+  "basicTerms": [
+    "denies",
+    null
+  ],
+  "optionsBypass": [
+    "unknown",
+    "requests can pass before the credential check at main.go:238"
+  ],
+  "optionalAuth": [
+    "unknown",
+    "requests can pass before the credential check at main.go:254"
+  ],
+  "healthBypass": [
+    "unknown",
+    "requests can pass before the credential check at main.go:269"
+  ]
+}

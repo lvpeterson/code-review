@@ -1,0 +1,1346 @@
+// Package mw classifies middleware, gRPC interceptors and route handlers: does
+// the body pass control on, can it deny, and is a denial tied to credential
+// data. It is the typed twin of the front end's name-resolved classifier
+// (languages/go/frontend_classify.py) and follows the same algorithm so the
+// two agree on the same code; type information only widens what can be
+// resolved (helpers in other packages, constant status codes and keys).
+package mw
+
+import (
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"golang.org/x/tools/go/packages"
+
+	"github.com/appsec-review/go-ir/internal/load"
+	"github.com/appsec-review/go-ir/internal/tables"
+)
+
+// Result is the verdict for one middleware body. Behaviour is "" when the body
+// was not analysed (not in the program): the fact then carries null and the
+// Python side consults its catalog.
+type Result struct {
+	Behaviour        string // denies | never_denies | fail_open | unknown | ""
+	ReadsCredentials bool
+	Reason           string
+}
+
+const scopedReason = "deny condition is conjunctive, path-scoped or inverted"
+
+var (
+	reqRE        = regexp.MustCompile(`Header|Cookie|Query|FormValue|PostForm|Authorization|BasicAuth|[Bb]earer|[Tt]oken|[Ss]ession|[Jj][Ww][Tt]|[Aa]pi[_-]?[Kk]ey`)
+	credRE       = regexp.MustCompile(`Authorization|\.Cookies?\(|BasicAuth\(`)
+	nilCmpRE     = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*(!=|==)\s*nil`)
+	credFixedRE  = regexp.MustCompile(`Authorization|\.Cookies?\(|BasicAuth\(|[Bb]earer`)
+	credAccessRE = regexp.MustCompile(`(?:Header\.(?:Get|Values)|GetHeader|Query\(\)\.Get|Query|Form\.Get|FormValue|PostForm|Cookie|Param|` +
+		`\b(?:md|meta|metadata)\.(?:Get|Values))\(\s*"([^"]*)"`)
+	authCalleeRE = regexp.MustCompile(`(?i)auth|token|session|jwt|permission|acl|login|credential`)
+)
+
+// Classify classifies a middleware body. Library or otherwise absent bodies
+// (nil, or not part of the program) give the zero Result. A factory returning a
+// handler literal is classified on that literal.
+func Classify(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *load.Program,
+	t *tables.Tables, framework string) Result {
+	a := newAnalyzer(body, fn, pkg, prog, t, framework)
+	if a == nil {
+		return Result{}
+	}
+	an := a.analyze(true)
+	switch {
+	case an.unmodelled != "":
+		return Result{"unknown", an.readsCreds, an.unmodelled}
+	case an.factory:
+		return Result{"unknown", an.readsCreds, "factory has multiple return paths"}
+	case an.fallOpen:
+		return Result{"fail_open", an.readsCreds, ""}
+	case an.fallThrough:
+		return Result{"unknown", an.readsCreds, "deny falls through to next"}
+	case an.writerThrough:
+		return Result{"unknown", an.readsCreds, "gin response without Abort continues the chain"}
+	case an.uncertain:
+		return Result{"unknown", an.readsCreds, "helper denies on some paths only"}
+	case an.denyData:
+		if an.failOpen {
+			return Result{"fail_open", an.readsCreds, ""}
+		}
+		if an.bypass != "" {
+			return Result{"unknown", an.readsCreds, an.bypass}
+		}
+		return Result{"denies", an.readsCreds, ""}
+	case an.denyScoped:
+		if an.failOpen {
+			return Result{"fail_open", an.readsCreds, ""}
+		}
+		return Result{"unknown", an.readsCreds, scopedReason}
+	case an.denyGeneral:
+		return Result{"unknown", an.readsCreds, "deny not tied to credentials"}
+	case an.denyOther:
+		return Result{"unknown", an.readsCreds, "deny exit not conditioned on request data"}
+	case an.early != "":
+		return Result{"unknown", an.readsCreds, an.early}
+	// Only gin: an abort further down stops the chain. Elsewhere a middleware that always calls next never denies.
+	case framework == "gin" && a.deniesBelow(a.u, a.u.body, maxDenyDepth, map[*unit]int{}):
+		return Result{"unknown", an.readsCreds, "a helper further down may deny"}
+	case an.nextFound || framework == "gin":
+		return Result{"never_denies", an.readsCreds, ""}
+	}
+	return Result{"unknown", an.readsCreds, "no next call found"}
+}
+
+// ClassifyHandler gives a route handler's own auth: "denies", "none" or
+// "unknown" (also for a body that is not in the program).
+func ClassifyHandler(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *load.Program,
+	t *tables.Tables, framework string) string {
+	a := newAnalyzer(body, fn, pkg, prog, t, framework)
+	if a == nil {
+		return "unknown"
+	}
+	an := a.analyze(false)
+	switch {
+	case an.unmodelled != "" || an.uncertain:
+		return "unknown"
+	case an.denyData:
+		return "denies"
+	case an.denyScoped || an.denyGeneral || an.denyOther || an.authCalls:
+		return "unknown"
+	}
+	return "none"
+}
+
+type analysis struct {
+	denyData, denyGeneral, denyOther bool
+	denyScoped                       bool // a credential deny whose condition is conjunctive, path-scoped or inverted
+	early                            string
+	bypass                           string // requests can pass before the credential check (reason text)
+	nextFound, failOpen              bool
+	readsCreds, authCalls            bool
+	factory                          bool   // more than one way a factory can return its handler
+	fallOpen, fallThrough            bool   // a deny call without return reaches next
+	writerThrough                    bool   // gin: a response without Abort
+	uncertain                        bool   // a deny helper that only denies on some paths
+	unmodelled                       string // a construct the walk does not model
+}
+
+type param struct{ name, typ string }
+
+type nextForm struct{ pname, form, mname string }
+
+type posVal struct {
+	pos token.Pos
+	v   bool
+}
+
+// state is one path through the body: next reached, deny done, a condition read
+// request data, a condition read credentials, passed an err-non-nil branch; db
+// is a deny before next with dc/de the credential/err context of that deny; u an
+// uncertain deny (a helper that denies only on some of its paths); w a gin
+// response written without Abort (wc/we its context). ic: the innermost branch
+// condition is a credential absence/invalid test; x: an enclosing branch
+// condition is not wholly credential-derived; k: the first deny was
+// credential-tied (ic and not x at that point).
+type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k bool }
+
+func (q state) apply(nx, dn, un, wr bool) state {
+	if wr && !q.w {
+		q.w, q.wc, q.we = true, q.c, q.e
+	}
+	if dn && !q.n {
+		if !q.db {
+			q.dc, q.de = q.c, q.e
+		}
+		q.db = true
+	}
+	if un && !q.d && !dn {
+		q.u = true
+	}
+	if dn && !q.d {
+		q.k = q.ic && !q.x
+	}
+	q.n, q.d = q.n || nx, q.d || dn
+	return q
+}
+
+type analyzer struct {
+	idx     *progIndex
+	t       *tables.Tables
+	fw      string
+	spec    tables.Framework
+	u       *unit
+	fd      *fileData
+	info    *types.Info
+	imports map[string]string
+
+	forms    []nextForm
+	ctxNames map[string]bool
+	tainted  map[string]bool
+	cassign  map[string][]posVal
+	eassign  map[string][]posVal
+	denyMemo map[*unit]int
+	exits    []state
+	exitAt   []token.Pos // source position of each exit (the return, or the end of the body)
+	prog     *load.Program
+	unmodelled string
+	minKind    int // 2 in a gin middleware (aborts only), else 1
+	byp      struct{ open, through, writer bool }
+}
+
+func newAnalyzer(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *load.Program,
+	t *tables.Tables, framework string) *analyzer {
+	if prog == nil || t == nil {
+		return nil
+	}
+	spec, ok := t.Frameworks[framework]
+	if !ok {
+		return nil
+	}
+	idx := indexOf(prog)
+	var u *unit
+	if body != nil {
+		u = idx.byBody[body]
+	}
+	if u == nil && fn != nil {
+		u = idx.byObj[fn.Origin()]
+	}
+	if u == nil || u.body == nil {
+		return nil
+	}
+	return &analyzer{idx: idx, t: t, fw: framework, spec: spec, u: u, fd: u.file, info: u.info(),
+		imports: u.file.imports, denyMemo: map[*unit]int{}, prog: prog}
+}
+
+// params lists every named parameter, receiver and result in the function and
+// in the literals and function types nested inside it.
+func (u *unit) params() []param {
+	var out []param
+	add := func(l *ast.FieldList) {
+		if l == nil {
+			return
+		}
+		for _, f := range l.List {
+			if _, dots := f.Type.(*ast.Ellipsis); dots {
+				continue
+			}
+			ty := types.ExprString(f.Type)
+			for _, nm := range f.Names {
+				out = append(out, param{nm.Name, ty})
+			}
+		}
+	}
+	ast.Inspect(u.node, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncDecl:
+			add(x.Recv)
+		case *ast.FuncType:
+			add(x.Params)
+			add(x.Results)
+		}
+		return true
+	})
+	return out
+}
+
+func (a *analyzer) nextForms(params []param) []nextForm {
+	var forms []nextForm
+	for _, p := range params {
+		alias, tname, _ := strings.Cut(strings.TrimLeft(p.typ, "*"), ".")
+		for _, nc := range a.spec.NextCalls {
+			pk, ty, _ := strings.Cut(nc.ParamType, ".")
+			path, ok := a.imports[alias]
+			if tname == ty && ok && defaultName(path) == pk {
+				mname := ""
+				if nc.Name != nil {
+					mname = *nc.Name
+				}
+				forms = append(forms, nextForm{p.name, nc.Form, mname})
+			}
+		}
+	}
+	return forms
+}
+
+func (a *analyzer) isNext(call *ast.CallExpr) bool {
+	for _, f := range a.forms {
+		switch f.form {
+		case "call":
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == f.pname {
+				return true
+			}
+		case "method":
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == f.mname {
+				opx := a.fd.text(sel.X)
+				if opx == f.pname || strings.HasSuffix(opx, "."+f.pname) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// levels lists the function bodies a factory runs through before target: the
+// unit itself and each literal enclosing target (target excluded).
+func (a *analyzer) levels(target ast.Node) []ast.Node {
+	var stack, found []ast.Node
+	ast.Inspect(a.u.node, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		if found != nil {
+			return false
+		}
+		if n == target {
+			found = append([]ast.Node{}, stack...)
+			return false
+		}
+		stack = append(stack, n)
+		return true
+	})
+	out := []ast.Node{a.u.node}
+	for _, n := range found {
+		if _, lit := n.(*ast.FuncLit); lit && n != a.u.node {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// returnPaths counts the returns of one level, not looking into nested
+// literals; a return of the wrapped handler itself counts as a second path.
+func (a *analyzer) returnPaths(lvl ast.Node) int {
+	n := 0
+	ast.Inspect(lvl, func(x ast.Node) bool {
+		if _, lit := x.(*ast.FuncLit); lit && x != lvl {
+			return false
+		}
+		if r, ok := x.(*ast.ReturnStmt); ok {
+			n++
+			for _, res := range r.Results {
+				if id, ok := res.(*ast.Ident); ok {
+					for _, f := range a.forms {
+						if f.pname == id.Name {
+							n++
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+	return n
+}
+
+// hasOwnNext: n calls the next function itself, not only inside a literal
+// nested in it.
+func hasOwnNext(a *analyzer, n ast.Node) bool {
+	found := false
+	ast.Inspect(n, func(x ast.Node) bool {
+		if _, lit := x.(*ast.FuncLit); lit && x != n {
+			return false
+		}
+		if c, ok := x.(*ast.CallExpr); ok && a.isNext(c) {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+func hasNext(a *analyzer, n ast.Node) bool {
+	found := false
+	ast.Inspect(n, func(x ast.Node) bool {
+		if c, ok := x.(*ast.CallExpr); ok && a.isNext(c) {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// walkExprs visits n in source order but not the field name of a selector
+// (which is not a variable), mirroring identifier nodes of the syntax tree.
+func walkExprs(n ast.Node, f func(ast.Node) bool) {
+	ast.Inspect(n, func(x ast.Node) bool {
+		if x == nil || !f(x) {
+			return false
+		}
+		if sel, ok := x.(*ast.SelectorExpr); ok {
+			walkExprs(sel.X, f)
+			return false
+		}
+		return true
+	})
+}
+
+func latest(tbl map[string][]posVal, name string, pos token.Pos) (val, ok bool) {
+	for _, e := range tbl[name] {
+		if e.pos > pos {
+			break
+		}
+		val, ok = e.v, true
+	}
+	return
+}
+
+func record(tbl map[string][]posVal, name string, pos token.Pos, v bool) {
+	l := append(tbl[name], posVal{pos, v})
+	sort.SliceStable(l, func(i, j int) bool { return l[i].pos < l[j].pos })
+	tbl[name] = l
+}
+
+func (a *analyzer) listText(exprs []ast.Expr) string {
+	if len(exprs) == 0 {
+		return ""
+	}
+	return a.fd.rangeText(exprs[0], exprs[len(exprs)-1])
+}
+
+func (a *analyzer) readsRequest(exprs []ast.Expr) bool {
+	if reqRE.MatchString(a.listText(exprs)) {
+		return true
+	}
+	found := false
+	for _, e := range exprs {
+		walkExprs(e, func(x ast.Node) bool {
+			switch y := x.(type) {
+			case *ast.Ident:
+				if a.tainted[y.Name] {
+					found = true
+				}
+			case *ast.CallExpr:
+				for _, arg := range y.Args {
+					if id, ok := arg.(*ast.Ident); ok && a.ctxNames[id.Name] {
+						found = true
+					}
+				}
+			}
+			return !found
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+func credText(text string) bool {
+	if credFixedRE.MatchString(text) {
+		return true
+	}
+	for _, m := range credAccessRE.FindAllStringSubmatch(text, -1) {
+		if nameIsCred(m[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *analyzer) readsCred(exprs []ast.Expr) bool {
+	if len(exprs) == 0 {
+		return false
+	}
+	if credText(a.listText(exprs)) {
+		return true
+	}
+	pos := exprs[0].Pos()
+	found := false
+	for _, e := range exprs {
+		walkExprs(e, func(x ast.Node) bool {
+			switch y := x.(type) {
+			case *ast.Ident:
+				if v, ok := latest(a.cassign, y.Name, pos); ok && v {
+					found = true
+				}
+			case *ast.CallExpr:
+				if a.callReadsCred(y) {
+					found = true
+				}
+			}
+			return !found
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *analyzer) bareName(fun ast.Expr) string {
+	if sel, ok := fun.(*ast.SelectorExpr); ok {
+		return sel.Sel.Name
+	}
+	return a.fd.text(fun)
+}
+
+func (a *analyzer) callReadsCred(call *ast.CallExpr) bool {
+	name := a.bareName(call.Fun)
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+		if id, ok := sel.X.(*ast.Ident); ok {
+			if path, imp := a.imports[id.Name]; imp {
+				if hasCatalogEntry(a.t, path, name) || looksLikeAuth(a.t, id.Name) {
+					return true
+				}
+			}
+		}
+	}
+	if looksLikeAuth(a.t, name) {
+		return true
+	}
+	if authCalleeRE.MatchString(name) {
+		for _, arg := range call.Args {
+			if id, ok := arg.(*ast.Ident); ok && a.ctxNames[id.Name] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *analyzer) isAuthStatus(fd *fileData, info *types.Info, e ast.Expr) bool {
+	text := fd.text(e)
+	if text == "401" || text == "403" {
+		return true
+	}
+	for _, suf := range []string{"StatusUnauthorized", "StatusForbidden", "codes.Unauthenticated", "codes.PermissionDenied"} {
+		if strings.HasSuffix(text, suf) {
+			return true
+		}
+	}
+	if tv, ok := info.Types[e]; ok && tv.Value != nil && tv.Value.Kind() == constant.Int {
+		if v, exact := constant.Int64Val(tv.Value); exact && (v == 401 || v == 403) {
+			return true
+		}
+	}
+	return false
+}
+
+// denyKind: 0 not a deny, 1 a deny that only writes a response, 2 a deny that
+// also stops the chain (gin Abort family, from the "aborts" table flag).
+func (a *analyzer) denyKind(call *ast.CallExpr, fd *fileData, info *types.Info) int {
+	var op ast.Expr
+	var name string
+	switch f := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		op, name = f.X, f.Sel.Name
+	case *ast.Ident:
+		name = f.Name
+	default:
+		return 0
+	}
+	isPkg, pkgName := false, ""
+	if id, ok := op.(*ast.Ident); ok {
+		if path, imp := fd.imports[id.Name]; imp {
+			isPkg, pkgName = true, defaultName(path)
+		}
+	}
+	for _, d := range a.spec.DenyCalls {
+		if d.Name != name {
+			continue
+		}
+		var ok bool
+		switch d.ReceiverKind {
+		case "package":
+			ok = isPkg && pkgName == d.Receiver
+		case "type":
+			ok = op != nil && !isPkg
+		default:
+			ok = op == nil
+		}
+		if !ok {
+			continue
+		}
+		hit := true
+		switch {
+		case d.Kind == "redirect":
+		case d.StatusArg != nil:
+			hit = *d.StatusArg < len(call.Args) && a.isAuthStatus(fd, info, call.Args[*d.StatusArg])
+		case d.Status != nil:
+			hit = *d.Status == 401 || *d.Status == 403
+		}
+		switch {
+		case !hit:
+			return 0
+		case d.Aborts:
+			return 2
+		}
+		return 1
+	}
+	return 0
+}
+
+// isDenyCall: a deny that counts in this analysis. In a gin middleware only the
+// Abort family denies; a plain writer does not stop the chain.
+func (a *analyzer) isDenyCall(call *ast.CallExpr, fd *fileData, info *types.Info) bool {
+	return a.denyKind(call, fd, info) >= a.minKind
+}
+
+// isWriter: a gin middleware writing a response without aborting.
+func (a *analyzer) isWriter(call *ast.CallExpr) bool {
+	return a.minKind == 2 && a.denyKind(call, a.fd, a.info) == 1
+}
+
+
+func (a *analyzer) denyValue(sel *ast.SelectorExpr) bool {
+	id, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	path, imp := a.imports[id.Name]
+	if !imp {
+		return false
+	}
+	for _, d := range a.spec.DenyValues {
+		if d.Name == sel.Sel.Name && d.Receiver == defaultName(path) {
+			return true
+		}
+	}
+	return false
+}
+
+// calleeTarget resolves the declaration a call reaches: through the types when
+// they resolve (any package of the program), else by name in the same package.
+func (a *analyzer) calleeTarget(call *ast.CallExpr) *unit { return a.targetFrom(a.u, call) }
+
+// targetFrom is calleeTarget for a call written in from.
+func (a *analyzer) targetFrom(from *unit, call *ast.CallExpr) *unit {
+	pkgPath, info := "", from.info()
+	if from.pkg != nil {
+		pkgPath = from.pkg.PkgPath
+	}
+	byName := func(name string) *unit { return a.idx.byName[pkgPath][name] }
+	switch f := call.Fun.(type) {
+	case *ast.Ident:
+		if obj := info.Uses[f]; obj != nil {
+			if fn, ok := obj.(*types.Func); ok {
+				return a.idx.byObj[fn.Origin()]
+			}
+			return nil
+		}
+		return byName(f.Name)
+	case *ast.SelectorExpr:
+		if sel := info.Selections[f]; sel != nil {
+			if fn, ok := sel.Obj().(*types.Func); ok {
+				return a.idx.byObj[fn.Origin()]
+			}
+			return nil
+		}
+		if obj := info.Uses[f.Sel]; obj != nil {
+			if fn, ok := obj.(*types.Func); ok {
+				return a.idx.byObj[fn.Origin()]
+			}
+			return nil
+		}
+		if id, ok := f.X.(*ast.Ident); ok {
+			if _, imp := from.file.imports[id.Name]; imp {
+				return nil
+			}
+		}
+		return byName(f.Sel.Name)
+	}
+	return nil
+}
+
+// maxDenyDepth is how many calls below a middleware a deny is looked for.
+const maxDenyDepth = 4
+
+// deniesBelow: some function reached from n by at most depth calls holds a deny call (those of the middleware
+// itself are modelled). It proves nothing about when the deny happens; it only says that "never denies" is not
+// proven. seen holds the calls left when a function was last looked at.
+func (a *analyzer) deniesBelow(u *unit, n ast.Node, depth int, seen map[*unit]int) bool {
+	found := false
+	ast.Inspect(n, func(x ast.Node) bool {
+		call, ok := x.(*ast.CallExpr)
+		if !ok || found {
+			return !found
+		}
+		if u != a.u && a.isDenyCall(call, u.file, u.info()) {
+			found = true
+			return false
+		}
+		if t := a.targetFrom(u, call); t != nil && t.body != nil && t != a.u && depth > seen[t] {
+			seen[t] = depth
+			found = a.deniesBelow(t, t.body, depth-1, seen)
+		}
+		return !found
+	})
+	return found
+}
+
+// calleeDenies: 0 the callee does not deny, 1 every path of the callee denies,
+// 2 it denies only on some paths (the calling branch is then uncertain).
+func (a *analyzer) calleeDenies(call *ast.CallExpr) int {
+	target := a.calleeTarget(call)
+	if target == nil || target.decl == nil || target == a.u {
+		return 0
+	}
+	if v, ok := a.denyMemo[target]; ok {
+		return v
+	}
+	info := target.info()
+	anyDeny := false
+	ast.Inspect(target.decl, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok && a.isDenyCall(c, target.file, info) {
+			anyDeny = true
+		}
+		return !anyDeny
+	})
+	v := 0
+	if anyDeny {
+		v = 2
+		def, esc := a.pathBlock(target.decl.Body.List, target.file, info)
+		if def && !esc {
+			v = 1
+		}
+	}
+	a.denyMemo[target] = v
+	return v
+}
+
+func (a *analyzer) hasDeny(n ast.Node, fd *fileData, info *types.Info) bool {
+	found := false
+	ast.Inspect(n, func(x ast.Node) bool {
+		switch y := x.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			if a.isDenyCall(y, fd, info) {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// pathBlock: does every path through stmts deny before it leaves (def), and
+// can some path leave (return) without having denied (esc).
+func (a *analyzer) pathBlock(stmts []ast.Stmt, fd *fileData, info *types.Info) (def, esc bool) {
+	for _, s := range stmts {
+		d, e := a.pathStmt(s, fd, info)
+		esc = esc || e
+		if d {
+			return true, esc
+		}
+	}
+	return false, esc
+}
+
+func (a *analyzer) pathStmt(s ast.Stmt, fd *fileData, info *types.Info) (def, esc bool) {
+	switch x := s.(type) {
+	case *ast.IfStmt:
+		if x.Init != nil && a.hasDeny(x.Init, fd, info) {
+			return true, false
+		}
+		cd, ce := a.pathBlock(x.Body.List, fd, info)
+		var ad, ae bool
+		switch alt := x.Else.(type) {
+		case *ast.IfStmt:
+			ad, ae = a.pathStmt(alt, fd, info)
+		case *ast.BlockStmt:
+			ad, ae = a.pathBlock(alt.List, fd, info)
+		}
+		return cd && ad, ce || ae
+	case *ast.BlockStmt:
+		return a.pathBlock(x.List, fd, info)
+	case *ast.LabeledStmt:
+		return a.pathStmt(x.Stmt, fd, info)
+	case *ast.ReturnStmt:
+		if a.hasDeny(x, fd, info) {
+			return true, false
+		}
+		return false, true
+	case *ast.ForStmt:
+		_, e := a.pathBlock(x.Body.List, fd, info)
+		return false, e
+	case *ast.RangeStmt:
+		_, e := a.pathBlock(x.Body.List, fd, info)
+		return false, e
+	case *ast.SwitchStmt:
+		return false, a.pathCases(x.Body, fd, info)
+	case *ast.TypeSwitchStmt:
+		return false, a.pathCases(x.Body, fd, info)
+	case *ast.SelectStmt:
+		return false, a.pathCases(x.Body, fd, info)
+	}
+	return a.hasDeny(s, fd, info), false
+}
+
+func (a *analyzer) pathCases(b *ast.BlockStmt, fd *fileData, info *types.Info) bool {
+	esc := false
+	for _, body := range caseBodies(b) {
+		if _, e := a.pathBlock(body, fd, info); e {
+			esc = true
+		}
+	}
+	return esc
+}
+
+func (a *analyzer) effects(s ast.Node) (nx, dn, un, wr bool) {
+	ast.Inspect(s, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			nx = nx || a.isNext(x)
+			dn = dn || a.isDenyCall(x, a.fd, a.info)
+			wr = wr || a.isWriter(x)
+			switch a.calleeDenies(x) {
+			case 1:
+				dn = true
+			case 2:
+				un = true
+			}
+		case *ast.SelectorExpr:
+			dn = dn || a.denyValue(x)
+		}
+		return true
+	})
+	return
+}
+
+// header notes a call with an effect (next, deny) in the header of a loop or
+// switch: the walk does not model it, so the verdict is unknown.
+func (a *analyzer) header(nodes ...ast.Node) {
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if nx, dn, un, wr := a.effects(n); nx || dn || un || wr {
+			a.unmodelled = "call in a loop or switch header is not modelled"
+		}
+	}
+}
+
+// bypassReason: the earliest exit that reaches next (or, in gin, leaves the chain
+// running) without a deny, when a deny exit lies after it in source order. Requests
+// on that path skip every later credential check. A pass inside a branch whose own
+// condition is a credential test leaves the later deny non-credential-tied already,
+// so no exception is needed here. Err-branch passes are the fail_open case and are
+// left to it.
+func (a *analyzer) bypassReason(implicitNext bool) string {
+	var first token.Pos
+	for i, st := range a.exits {
+		if st.d || st.e || !(st.n || implicitNext) {
+			continue
+		}
+		pos := a.exitAt[i]
+		for j, dn := range a.exits {
+			if !dn.n && dn.d && a.exitAt[j] > pos && (first == 0 || pos < first) {
+				first = pos
+			}
+		}
+	}
+	if first == 0 {
+		return ""
+	}
+	if a.fd == nil || a.fd.tf == nil { // no file to name: stay conservative
+		return "requests can pass before the credential check"
+	}
+	return "requests can pass before the credential check at " + a.prog.Rel(a.fd.tf.Name()) + ":" +
+		strconv.Itoa(a.fd.tf.Line(first))
+}
+
+func (a *analyzer) noteExit(st state) {
+	if st.w && !st.d { // gin: a response without Abort leaves the chain running
+		if st.wc || st.we {
+			a.byp.open = true
+		} else {
+			a.byp.writer = true
+		}
+	}
+	if st.n && st.db {
+		if st.dc || st.de {
+			a.byp.open = true
+		} else {
+			a.byp.through = true
+		}
+	}
+}
+
+func addState(list []state, s state) []state {
+	for _, x := range list {
+		if x == s {
+			return list
+		}
+	}
+	return append(list, s)
+}
+
+func union(a, b []state) []state {
+	out := append([]state{}, a...)
+	for _, s := range b {
+		out = addState(out, s)
+	}
+	return out
+}
+
+func mapStates(in []state, f func(state) state) []state {
+	var out []state
+	for _, s := range in {
+		out = addState(out, f(s))
+	}
+	return out
+}
+
+func (a *analyzer) block(stmts []ast.Stmt, states []state) []state {
+	for _, s := range stmts {
+		if len(states) == 0 {
+			break
+		}
+		states = a.stmt(s, states)
+	}
+	return states
+}
+
+func (a *analyzer) branches(states []state, bodies ...[]ast.Stmt) []state {
+	out := append([]state{}, states...)
+	for _, b := range bodies {
+		out = union(out, a.block(b, append([]state{}, states...)))
+	}
+	return out
+}
+
+// branchesX is branches for case bodies: poison marks the bodies as enclosed by a
+// condition that is not credential-derived (the mark is dropped after a body).
+func (a *analyzer) branchesX(states []state, poison bool, bodies ...[]ast.Stmt) []state {
+	out := append([]state{}, states...)
+	for _, b := range bodies {
+		for _, st := range states {
+			run := st
+			run.x = st.x || poison
+			for _, q := range a.block(b, []state{run}) {
+				q.x = st.x
+				out = addState(out, q)
+			}
+		}
+	}
+	return out
+}
+
+// switchClean: the switch tag (or, tagless, every case expression) is credential-derived.
+func (a *analyzer) switchClean(x *ast.SwitchStmt) bool {
+	if x.Tag != nil {
+		return a.readsCred([]ast.Expr{x.Tag})
+	}
+	n := 0
+	for _, c := range x.Body.List {
+		cc, ok := c.(*ast.CaseClause)
+		if !ok || len(cc.List) == 0 {
+			continue
+		}
+		n++
+		if !a.readsCred(cc.List) {
+			return false
+		}
+	}
+	return n > 0
+}
+
+func unparenExpr(e ast.Expr) ast.Expr {
+	for {
+		p, ok := e.(*ast.ParenExpr)
+		if !ok {
+			return e
+		}
+		e = p.X
+	}
+}
+
+func isLenCall(e ast.Expr) bool {
+	c, ok := unparenExpr(e).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	id, ok := c.Fun.(*ast.Ident)
+	return ok && id.Name == "len"
+}
+
+func (a *analyzer) isErrVar(name string, pos token.Pos, reads bool) bool {
+	if tracked, ok := latest(a.eassign, name, pos); ok {
+		return tracked
+	}
+	_, seen := a.eassign[name]
+	return !seen && reads && strings.Contains(strings.ToLower(name), "err")
+}
+
+// leafPolarity: "abs" when the leaf is true on an absent or invalid credential,
+// "pres" when it is true on a present or valid one, "" when not known.
+func (a *analyzer) leafPolarity(e ast.Expr, reads bool) string {
+	b, ok := e.(*ast.BinaryExpr)
+	if !ok {
+		return "pres" // a bare boolean (ok, valid, validate(tok)) is true when valid
+	}
+	left, right := unparenExpr(b.X), unparenExpr(b.Y)
+	switch b.Op {
+	case token.EQL, token.NEQ:
+		eq := b.Op == token.EQL
+		for _, pair := range [][2]ast.Expr{{left, right}, {right, left}} {
+			val, lit := pair[0], pair[1]
+			lt := a.fd.text(lit)
+			if lt == `""` || lt == "``" || lt == "nil" {
+				if id, isID := val.(*ast.Ident); isID && lt == "nil" && a.isErrVar(id.Name, b.Pos(), reads) {
+					if eq {
+						return "pres"
+					}
+					return "abs"
+				}
+				if eq {
+					return "abs"
+				}
+				return "pres"
+			}
+		}
+		if (isLenCall(left) && a.fd.text(right) == "0") || (isLenCall(right) && a.fd.text(left) == "0") {
+			if eq {
+				return "abs"
+			}
+			return "pres"
+		}
+		if eq {
+			return "pres"
+		}
+		return "abs"
+	case token.GTR, token.GEQ, token.LSS, token.LEQ:
+		if lit, isLit := right.(*ast.BasicLit); isLit && lit.Kind == token.INT && isLenCall(left) {
+			if b.Op == token.GTR || b.Op == token.GEQ {
+				return "pres"
+			}
+			return "abs"
+		}
+	}
+	return ""
+}
+
+// condInfo: every term credential-derived, the true branch means a credential is
+// absent or invalid, the false branch means the same.
+func (a *analyzer) condInfo(e ast.Expr, reads bool) (all, absTrue, absFalse bool) {
+	e = unparenExpr(e)
+	switch x := e.(type) {
+	case *ast.UnaryExpr:
+		if x.Op == token.NOT {
+			c, t, f := a.condInfo(x.X, reads)
+			return c, f, t
+		}
+	case *ast.BinaryExpr:
+		if x.Op == token.LAND || x.Op == token.LOR {
+			lc, lt, lf := a.condInfo(x.X, reads)
+			rc, rt, rf := a.condInfo(x.Y, reads)
+			return lc && rc, lt && rt, lf && rf
+		}
+	}
+	pol := a.leafPolarity(e, reads)
+	return a.readsCred([]ast.Expr{e}), pol == "abs", pol == "pres"
+}
+
+func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
+	switch x := s.(type) {
+	case *ast.IfStmt:
+		return a.ifStmt(x, states)
+	case *ast.BlockStmt:
+		return a.block(x.List, states)
+	case *ast.ForStmt:
+		a.header(x.Init, x.Cond, x.Post)
+		return a.branches(states, x.Body.List)
+	case *ast.RangeStmt:
+		a.header(x.X)
+		return a.branches(states, x.Body.List)
+	case *ast.SwitchStmt:
+		a.header(x.Init, x.Tag)
+		return a.branchesX(states, !a.switchClean(x), caseBodies(x.Body)...)
+	case *ast.TypeSwitchStmt:
+		a.header(x.Init, x.Assign)
+		return a.branchesX(states, true, caseBodies(x.Body)...)
+	case *ast.SelectStmt:
+		return a.branchesX(states, true, caseBodies(x.Body)...)
+	case *ast.LabeledStmt:
+		switch x.Stmt.(type) {
+		case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt,
+			*ast.BlockStmt, *ast.IfStmt:
+			a.unmodelled = "labelled control flow is not modelled"
+			return states
+		}
+		return a.stmt(x.Stmt, states)
+	case *ast.ReturnStmt:
+		nx, dn, un, wr := a.effects(s)
+		for _, q := range states {
+			q = q.apply(nx, dn, un, wr)
+			a.noteExit(q)
+			a.exits = append(a.exits, q)
+			a.exitAt = append(a.exitAt, x.Pos())
+		}
+		return nil
+	}
+	nx, dn, un, wr := a.effects(s)
+	if es, ok := s.(*ast.ExprStmt); ok && strings.HasPrefix(a.fd.text(es), "panic(") {
+		return nil
+	}
+	return mapStates(states, func(q state) state { return q.apply(nx, dn, un, wr) })
+}
+
+func caseBodies(b *ast.BlockStmt) [][]ast.Stmt {
+	var out [][]ast.Stmt
+	if b == nil {
+		return out
+	}
+	for _, c := range b.List {
+		switch cc := c.(type) {
+		case *ast.CaseClause:
+			out = append(out, cc.Body)
+		case *ast.CommClause:
+			out = append(out, cc.Body)
+		}
+	}
+	return out
+}
+
+func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
+	if s.Init != nil {
+		states = a.stmt(s.Init, states)
+	}
+	cond := []ast.Expr{s.Cond}
+	ctext := a.fd.text(s.Cond)
+	reads := a.readsRequest(cond)
+	creds := a.readsCred(cond)
+	hasNe, hasEq := false, false
+	for _, m := range nilCmpRE.FindAllStringSubmatch(ctext, -1) {
+		vname, op := m[1], m[2]
+		isErr := false
+		if tracked, ok := latest(a.eassign, vname, s.Cond.Pos()); ok {
+			isErr = tracked
+		} else if _, seen := a.eassign[vname]; !seen {
+			isErr = reads && strings.Contains(strings.ToLower(vname), "err")
+		}
+		if isErr {
+			hasNe, hasEq = hasNe || op == "!=", hasEq || op == "=="
+		}
+	}
+	mixed := (hasNe && strings.Contains(ctext, "&&")) || (hasEq && strings.Contains(ctext, "||"))
+	errCons := hasNe || (hasEq && mixed)
+	errOther := hasEq || (hasNe && mixed)
+	allCred, absCons, absElse := a.condInfo(s.Cond, reads)
+	var out []state
+	for _, st := range states {
+		base := st
+		base.g, base.c, base.x = st.g || reads, st.c || creds, st.x || !allCred
+		ci := base
+		ci.e, ci.ic = st.e || errCons, allCred && absCons
+		cons := a.block(s.Body.List, []state{ci})
+		io := base
+		io.e, io.ic = st.e || errOther, allCred && absElse
+		var other []state
+		switch alt := s.Else.(type) {
+		case nil:
+			o := st
+			o.e = st.e || errOther
+			other = []state{o}
+		case *ast.IfStmt:
+			other = a.ifStmt(alt, []state{io})
+		case *ast.BlockStmt:
+			other = a.block(alt.List, []state{io})
+		}
+		for _, q := range union(cons, other) {
+			q.ic, q.x = st.ic, st.x
+			out = addState(out, q)
+		}
+	}
+	return out
+}
+
+func (a *analyzer) analyze(middleware bool) analysis {
+	var an analysis
+	params := a.u.params()
+	a.forms = a.nextForms(params)
+	a.ctxNames = map[string]bool{}
+	for _, p := range params {
+		if strings.Contains(p.typ, "Request") || strings.Contains(p.typ, "Context") {
+			a.ctxNames[p.name] = true
+		}
+	}
+	var work ast.Node = a.u.node
+	body := a.u.body
+	if middleware {
+		var lits []*ast.FuncLit
+		ast.Inspect(a.u.node, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.FuncLit); ok && n != a.u.node && hasOwnNext(a, lit) {
+				lits = append(lits, lit)
+			}
+			return true
+		})
+		if len(lits) > 0 {
+			chosen := lits[0]
+			work, body = chosen, chosen.Body
+			// a factory is analysed on the literal it returns only when that is
+			// its single way out: no second literal, no returning the wrapped
+			// handler, no early returns around the literal
+			if len(lits) > 1 || hasOwnNext(a, a.u.node) {
+				an.factory = true
+			}
+			for _, lvl := range a.levels(chosen) {
+				if a.returnPaths(lvl) != 1 {
+					an.factory = true
+				}
+			}
+		}
+	}
+	an.nextFound = hasNext(a, work)
+	implicitNext := a.fw == "gin" && middleware // fiber stops without c.Next()
+	a.minKind = 1
+	if implicitNext {
+		a.minKind = 2
+	}
+
+	// request-data taint through locals
+	a.tainted = map[string]bool{}
+	for i := 0; i < 5; i++ {
+		before := len(a.tainted)
+		eachAssign(work, func(names []string, right []ast.Expr, _ token.Pos) {
+			if a.readsRequest(right) {
+				for _, nm := range names {
+					a.tainted[nm] = true
+				}
+			}
+		})
+		if len(a.tainted) == before {
+			break
+		}
+	}
+
+	// credential tracking: the latest assignment before a use wins
+	a.cassign, a.eassign = map[string][]posVal{}, map[string][]posVal{}
+	eachAssign(work, func(names []string, right []ast.Expr, end token.Pos) {
+		if len(right) == 0 || len(names) == 0 {
+			return
+		}
+		cred := a.readsCred(right)
+		_, single := right[0].(*ast.CallExpr)
+		single = single && len(right) == 1
+		for i, nm := range names {
+			record(a.cassign, nm, end, cred)
+			record(a.eassign, nm, end, cred && single && i == len(names)-1)
+		}
+	})
+
+	a.exits, a.exitAt = nil, nil
+	a.byp.open, a.byp.through, a.byp.writer = false, false, false
+	a.unmodelled = ""
+	ends := a.block(body.List, []state{{}})
+	for _, st := range ends {
+		a.noteExit(st) // explicit next only: an implicit next follows an abort
+		q := st
+		q.n = st.n || (implicitNext && !st.d)
+		a.exits = append(a.exits, q)
+		a.exitAt = append(a.exitAt, body.Rbrace)
+		if middleware && !(st.n || implicitNext) && !st.d {
+			an.early = "falls off the end without calling next"
+			if a.fw == "fiber" {
+				an.early = "fiber middleware ends without Next"
+			}
+		}
+	}
+	for _, st := range a.exits {
+		switch {
+		case !st.n && st.d && st.k:
+			an.denyData = true
+		case !st.n && st.d && st.c:
+			an.denyScoped = true
+		case !st.n && st.d && st.g:
+			an.denyGeneral = true
+		case !st.n && st.d:
+			an.denyOther = true
+		case !st.n && !st.d && an.early == "":
+			an.early = "early return without calling next"
+			if a.fw == "fiber" {
+				an.early = "fiber middleware ends without Next"
+			}
+		}
+	}
+	for _, st := range a.exits {
+		if st.u {
+			an.uncertain = true
+		}
+	}
+	if middleware {
+		an.bypass = a.bypassReason(implicitNext)
+	}
+	an.fallOpen, an.fallThrough, an.writerThrough = a.byp.open, a.byp.through, a.byp.writer
+	an.unmodelled = a.unmodelled
+	if an.denyData || an.denyScoped {
+		for _, st := range a.exits {
+			if st.n && !st.d && st.e {
+				an.failOpen = true
+			}
+		}
+	}
+
+	an.readsCreds = credRE.MatchString(a.fd.text(a.u.node))
+	ast.Inspect(a.u.node, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+			if id, ok := sel.X.(*ast.Ident); ok {
+				if path, imp := a.imports[id.Name]; imp {
+					if hasCatalogEntry(a.t, path, sel.Sel.Name) {
+						an.readsCreds = true
+					}
+					if looksLikeAuth(a.t, id.Name) {
+						an.authCalls = true
+					}
+				}
+			}
+		}
+		if looksLikeAuth(a.t, a.bareName(call.Fun)) {
+			an.authCalls = true
+		}
+		return true
+	})
+	return an
+}
+
+// eachAssign calls f for every assignment, short declaration and var
+// declaration with a value under n, in source order.
+func eachAssign(n ast.Node, f func(names []string, right []ast.Expr, end token.Pos)) {
+	ast.Inspect(n, func(x ast.Node) bool {
+		switch y := x.(type) {
+		case *ast.AssignStmt:
+			var names []string
+			for _, l := range y.Lhs {
+				names = append(names, exprKey(l))
+			}
+			f(names, y.Rhs, y.End())
+		case *ast.GenDecl:
+			if y.Tok != token.VAR {
+				return true
+			}
+			for _, spec := range y.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok || len(vs.Values) == 0 {
+					continue
+				}
+				var names []string
+				for _, id := range vs.Names {
+					names = append(names, id.Name)
+				}
+				f(names, vs.Values, vs.End())
+			}
+		}
+		return true
+	})
+}
+
+// exprKey names an assignment target: the identifier, or the expression text
+// for a field or index target (never matched by a variable name).
+func exprKey(e ast.Expr) string {
+	if id, ok := e.(*ast.Ident); ok {
+		return id.Name
+	}
+	return types.ExprString(e)
+}

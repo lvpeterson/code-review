@@ -1,0 +1,176 @@
+"""GO-AUTHZ rules over the Go fact model.
+
+GO-AUTHZ-001  route with no auth found (unprotected) or not decidable (unknown)
+GO-AUTHZ-004  auth-looking middleware that never denies a request
+GO-AUTHZ-007  gRPC server whose interceptor chain denies nothing
+
+Unknown is never clean: unknown auth is reported at confidence "REVIEW", and
+so is every finding produced from degraded or name-matched facts.
+"""
+
+from __future__ import annotations
+
+from core.models import Finding, Route
+from languages.go.auth import NON_DENYING, AuthVerdict, classify
+from languages.go.facts import MiddlewareRef, RouteFact
+from languages.go.model import GoModel
+from languages.go.tables import load_tables
+
+_SENSITIVE = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _severity(rf: RouteFact) -> str:
+    if rf.methods is None or _SENSITIVE & {m.upper() for m in rf.methods}:
+        return "medium"
+    return "low"
+
+
+def _review(model: GoModel, *flags: bool) -> str | None:
+    return "REVIEW" if model.degraded or any(flags) else None
+
+
+def _route_findings(model: GoModel,
+                    routes: list[tuple[RouteFact, Route, AuthVerdict]]) -> list[Finding]:
+    out: list[Finding] = []
+    for rf, route, verdict in routes:
+        if verdict.state == "protected":
+            continue
+        unknown = verdict.state == "unknown"
+        confidence = _review(model, unknown, rf.resolution == "name",
+                             bool(route.meta.get("degraded")))
+        if unknown:
+            why = "; ".join(verdict.reasons) or "auth could not be determined"
+            title = "Auth on route could not be determined"
+            description = (
+                "The auth middleware chain for this route could not be fully resolved, so "
+                "it is not known whether the route is protected. Verify by hand. "
+                f"Reasons: {why}."
+            )
+        else:
+            title = "No auth middleware found on route"
+            description = (
+                "No middleware, wrapper or handler check that rejects unauthenticated "
+                "requests was found on this route. Confirm whether it is intentionally "
+                "public; if not, check for auth enforced elsewhere (gateway, reverse proxy)."
+            )
+            if confidence == "REVIEW":
+                description += (
+                    " The facts behind this result are degraded or name-matched; "
+                    + (f"{model.degraded} " if model.degraded else "")
+                    + "verify the route's middleware."
+                )
+        out.append(Finding(
+            check_id="GO-AUTHZ-001", severity=_severity(rf), title=title,
+            description=description, file=route.file, line=route.line, route=route,
+            confidence=confidence,
+        ))
+    return out
+
+
+def _mw_refs(model: GoModel):
+    """(framework, ref) for every middleware reference in the facts."""
+    f = model.facts
+    for r in f.routers.values():
+        for m in r.middleware:
+            yield r.framework, m
+    for u in f.middleware_uses:
+        rt = f.routers.get(u.router)
+        yield (rt.framework if rt else None), u.middleware
+    for w in f.root_wrappers:
+        rt = f.routers.get(w.router)
+        for m in w.middleware:
+            yield (rt.framework if rt else None), m
+    for rf in f.routes:
+        for m in rf.middleware:
+            yield rf.framework, m
+
+
+def _allowed(fw, frameworks: set | None, own_unknown: bool) -> bool:
+    if frameworks is None:
+        return True
+    return fw in frameworks or (fw is None and own_unknown)
+
+
+def _middleware_findings(model: GoModel, frameworks: set | None,
+                         own_unknown: bool) -> list[Finding]:
+    tables = load_tables()
+    seen: set = set()
+    out: list[Finding] = []
+    for fw, ref in _mw_refs(model):
+        if not _allowed(fw, frameworks, own_unknown):
+            continue
+        if ref.function is None and ref.import_path is not None:
+            continue  # catalog middleware: no definition of ours to point at
+        if classify(ref, tables) != "never_denies":
+            continue
+        if not (tables.looks_like_auth(ref.name) or ref.reads_credentials):
+            continue
+        fn = model.facts.functions.get(ref.function) if ref.function else None
+        file, line = (fn.file, fn.start_line) if fn else (ref.file, ref.line)
+        key = ("f", ref.function) if ref.function else ("n", ref.name, file, line)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(Finding(
+            check_id="GO-AUTHZ-004", severity="medium",
+            title=f"Auth-looking middleware {ref.name} never rejects a request",
+            description=(
+                f"{ref.name} looks like an authentication or authorization middleware"
+                + (" (it reads request credentials)" if ref.reads_credentials else "")
+                + ", but no path through it rejects the request: it always passes control "
+                "on. Routes that rely on it are not protected."
+                + (f" Analysis note: {ref.reason}." if ref.reason else "")
+            ),
+            file=file, line=line,
+            confidence=_review(model, ref.resolution == "name"),
+        ))
+    return out
+
+
+def _grpc_findings(model: GoModel, frameworks: set | None) -> list[Finding]:
+    if frameworks is not None and "grpc" not in frameworks:
+        return []
+    tables = load_tables()
+    f = model.facts
+    out: list[Finding] = []
+    for r in f.routers.values():
+        if r.framework != "grpc" or r.kind != "grpc_server":
+            continue
+        if not any(rt.router == r.id for rt in f.routes):
+            continue
+        wrappers = [w for w in f.root_wrappers if w.router == r.id]
+        refs = [(m, w.conditional) for w in wrappers for m in w.middleware]
+        if any(not cond and classify(m, tables) == "denies" for m, cond in refs):
+            continue
+        known = r.complete and all(
+            not cond and classify(m, tables) in NON_DENYING for m, cond in refs)
+        confidence = _review(model, not known, r.resolution == "name")
+        if known:
+            detail = ("The interceptor chain is fully known and none of its interceptors "
+                      "rejects a request." if refs else "No interceptor is registered.")
+        else:
+            detail = ("The interceptor chain could not be fully resolved, or an interceptor "
+                      "is conditional or not analysed; verify by hand.")
+        out.append(Finding(
+            check_id="GO-AUTHZ-007", severity="high",
+            title="gRPC server has no interceptor that rejects unauthenticated calls",
+            description=(
+                "Every method on this gRPC server is reachable without credentials unless "
+                f"each handler checks them itself. {detail}"
+            ),
+            file=r.file, line=r.line, confidence=confidence,
+        ))
+    return out
+
+
+def check(model: GoModel, routes: list[tuple[RouteFact, Route, AuthVerdict]],
+          framework: str | None = None, extra_frameworks: tuple | set = (),
+          own_unknown: bool = False) -> list[Finding]:
+    """Findings for ``routes`` plus the model-level middleware and gRPC
+    findings of ``framework`` and ``extra_frameworks`` (every framework when
+    ``framework`` is None). ``own_unknown`` also takes middleware whose router
+    is missing from the facts (framework unknown)."""
+    frameworks = None if framework is None else {framework, *extra_frameworks}
+    return (_route_findings(model, routes)
+            + _middleware_findings(model, frameworks, own_unknown)
+            + _grpc_findings(model, frameworks))

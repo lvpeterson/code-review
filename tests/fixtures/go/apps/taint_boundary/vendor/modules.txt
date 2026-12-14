@@ -1,0 +1,3 @@
+# gorm.io/gorm v1.25.12
+## explicit; go 1.26
+gorm.io/gorm

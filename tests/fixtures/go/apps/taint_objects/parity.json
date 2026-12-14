@@ -1,0 +1,491 @@
+{
+  "safe": [
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 300
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 307
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 308
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 309
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 310
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 311
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 312
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 320
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 328
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 336
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 344
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 381
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 389
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 390
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/guards.go",
+      "line": 399
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/identity.go",
+      "line": 22
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/identity.go",
+      "line": 30
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/identity.go",
+      "line": 46
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/identity.go",
+      "line": 183
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/identity.go",
+      "line": 184
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/identity.go",
+      "line": 185
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/identity.go",
+      "line": 197
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/identity.go",
+      "line": 198
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/roots.go",
+      "line": 56
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/roots.go",
+      "line": 93
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/roots.go",
+      "line": 209
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/roots.go",
+      "line": 225
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/roots5.go",
+      "line": 25
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/write.go",
+      "line": 41
+    },
+    {
+      "class": "sql",
+      "file": "ginapp/write.go",
+      "line": 88
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/guards.go",
+      "line": 44
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/guards.go",
+      "line": 52
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/guards.go",
+      "line": 60
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/handlers.go",
+      "line": 40
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 23
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 29
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 35
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 42
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 49
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 56
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 62
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 68
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 75
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 82
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 89
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 96
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 102
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 109
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 122
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 129
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 136
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 143
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/sqlhead.go",
+      "line": 150
+    }
+  ],
+  "degraded_misses": [],
+  "at_call": [
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/guards.go",
+        "line": 88
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/guards.go",
+          "line": 99
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/guards.go",
+        "line": 170
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/guards.go",
+          "line": 177
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/guards.go",
+        "line": 215
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/guards.go",
+          "line": 227
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/guards.go",
+        "line": 245
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/guards.go",
+          "line": 265
+        },
+        {
+          "file": "ginapp/guards.go",
+          "line": 267
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/guards.go",
+        "line": 273
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/guards.go",
+          "line": 293
+        },
+        {
+          "file": "ginapp/guards.go",
+          "line": 294
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/identity.go",
+        "line": 149
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/identity.go",
+          "line": 160
+        },
+        {
+          "file": "ginapp/identity.go",
+          "line": 165
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/roots.go",
+        "line": 45
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/roots.go",
+          "line": 51
+        },
+        {
+          "file": "ginapp/roots.go",
+          "line": 56
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/roots.go",
+        "line": 69
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/roots.go",
+          "line": 75
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/roots.go",
+        "line": 83
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/roots.go",
+          "line": 89
+        },
+        {
+          "file": "ginapp/roots.go",
+          "line": 93
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/roots.go",
+        "line": 101
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/roots.go",
+          "line": 107
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/roots.go",
+        "line": 219
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/roots.go",
+          "line": 227
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/roots.go",
+        "line": 247
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/roots.go",
+          "line": 258
+        },
+        {
+          "file": "ginapp/roots.go",
+          "line": 260
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/roots.go",
+        "line": 284
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/roots.go",
+          "line": 291
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "ginapp/roots5.go",
+        "line": 19
+      },
+      "reported_at": [
+        {
+          "file": "ginapp/roots5.go",
+          "line": 25
+        }
+      ]
+    },
+    {
+      "class": "object_id",
+      "sink": {
+        "file": "nethttp/handlers.go",
+        "line": 40
+      },
+      "reported_at": [
+        {
+          "file": "nethttp/handlers.go",
+          "line": 47
+        }
+      ]
+    }
+  ]
+}

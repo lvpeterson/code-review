@@ -1,0 +1,704 @@
+package taint
+
+import (
+	"go/types"
+	"strconv"
+	"strings"
+
+	"golang.org/x/tools/go/ssa"
+
+	"github.com/appsec-review/go-ir/internal/tables"
+)
+
+type hopRec struct {
+	file string
+	line int
+	note string
+}
+
+func (a *fa) hopAt(c ssa.CallInstruction, callee *ssa.Function) hopRec {
+	file, line := a.w.r.Position(c.Pos())
+	return hopRec{file, line, "call " + funcName(callee)}
+}
+
+// refObject reports whether a call result of this type gets an object of its own (so stores through it have a
+// target). Interfaces and function values keep their labels in the value itself.
+func refObject(t types.Type) bool {
+	switch types.Unalias(t).Underlying().(type) {
+	case *types.Pointer, *types.Slice, *types.Map, *types.Chan:
+		return true
+	}
+	return false
+}
+
+func (a *fa) evalCall(c ssa.CallInstruction, blk *ssa.BasicBlock) {
+	common := c.Common()
+	call, _ := c.(*ssa.Call)
+	rt := common.Signature().Results()
+	res := make([]*Fact, rt.Len())
+	for i := range res {
+		res[i] = &Fact{}
+	}
+	if b, ok := common.Value.(*ssa.Builtin); ok {
+		a.builtin(call, b, common, blk, res)
+		return
+	}
+	var args []*Fact
+	var argTypes []types.Type
+	valFact := a.get(common.Value, blk)
+	if common.IsInvoke() {
+		args = append(args, valFact)
+		argTypes = append(argTypes, common.Value.Type())
+	}
+	for _, x := range common.Args {
+		args = append(args, a.get(x, blk))
+		argTypes = append(argTypes, x.Type())
+	}
+	site := a.w.siteOf(c)
+	for _, t := range site.targets {
+		if len(t.Blocks) > 0 {
+			a.applyBody(c, t, args, argTypes, valFact, res)
+		} else {
+			a.noBody(c, a.w.identify(t), args, argTypes, res)
+		}
+	}
+	if len(site.targets) == 0 {
+		var id calleeID
+		if common.IsInvoke() {
+			id = a.w.identifyObj(common.Method)
+		}
+		a.noBody(c, id, args, argTypes, res)
+	}
+	if common.IsInvoke() && len(site.targets) > 0 {
+		// A write through an interface that resolved to code of the program only: the writers of the standard
+		// library behind it are not among the targets, so the interface method itself is the sink.
+		bodies := true
+		for _, t := range site.targets {
+			bodies = bodies && len(t.Blocks) > 0
+		}
+		if id := a.w.identifyObj(common.Method); bodies && id.ok {
+			for _, row := range writerSinks(id) {
+				a.applySink(c, id, row, args, 1)
+			}
+		}
+	}
+	if site.ifaceUnknown {
+		a.unknownEffect(c, false, args, argTypes, res)
+	}
+	if call == nil {
+		return
+	}
+	switch rt.Len() {
+	case 0:
+	case 1:
+		a.set(call, a.materialize(call, 0, res[0], rt.At(0).Type()))
+	default:
+		for i := range res {
+			a.setTuple(call, i, a.materialize(call, i, res[i], rt.At(i).Type()))
+		}
+	}
+}
+
+// materialize gives a pointer, slice, map or channel result an object of its own that holds its contents.
+func (a *fa) materialize(call *ssa.Call, i int, f *Fact, t types.Type) *Fact {
+	if !refObject(t) {
+		return f
+	}
+	o := a.allocObj(call, i+1)
+	a.storeFact(Loc{o, ""}, &Fact{L: f.L})
+	out := ptrFact(o)
+	out.join(&Fact{P: f.P})
+	return out
+}
+
+func (a *fa) builtin(call *ssa.Call, b *ssa.Builtin, common *ssa.CallCommon, blk *ssa.BasicBlock, res []*Fact) {
+	var args []*Fact
+	for _, x := range common.Args {
+		args = append(args, a.get(x, blk))
+	}
+	switch b.Name() {
+	case "append":
+		if len(args) == 0 || call == nil {
+			return
+		}
+		out := &Fact{}
+		out.join(args[0])
+		o := a.allocObj(call, 0)
+		out.addPtr("", Loc{o, ""})
+		for k := 1; k < len(args); k++ {
+			_, isSlice := types.Unalias(common.Args[k].Type()).Underlying().(*types.Slice)
+			ef := a.elem(args[k], "[]", nil, isSlice)
+			for _, loc := range out.P[""].sorted() {
+				a.storeFact(Loc{loc.O, joinPath(loc.Path, "[]")}, ef)
+			}
+		}
+		a.set(call, out)
+	case "copy":
+		if len(args) == 2 {
+			_, isSlice := types.Unalias(common.Args[1].Type()).Underlying().(*types.Slice)
+			ef := a.elem(args[1], "[]", nil, isSlice)
+			for _, loc := range a.ptrsOf(args[0]) {
+				a.storeFact(Loc{loc.O, joinPath(loc.Path, "[]")}, ef)
+			}
+		}
+	case "min", "max":
+		f := &Fact{}
+		for _, x := range args {
+			f.join(x)
+		}
+		if call != nil {
+			a.set(call, f)
+		}
+	case "ssa:wrapnilchk":
+		if len(args) > 0 && call != nil {
+			a.set(call, args[0])
+		}
+	}
+}
+
+// ---- calls to functions with a body ----
+
+// freeVarFact returns what closure value f holds in captured variable j.
+func (a *fa) freeVarFact(f *Fact, j int) *Fact {
+	step := "fv" + strconv.Itoa(j)
+	out := a.strip(f, step)
+	for _, loc := range f.P[""].sorted() {
+		out.join(a.readLoc(Loc{loc.O, joinPath(loc.Path, step)}))
+	}
+	return out
+}
+
+type placed struct {
+	path string
+	l    *Label
+}
+
+// readAtSub returns the labels of a parameter's contents at path sub, positioned relative to it.
+func (a *fa) readAtSub(ls *LabelSet, sub string) []placed {
+	var out []placed
+	ls.each(func(q string, m *Label) {
+		switch {
+		case pathUnder(q, sub):
+			out = append(out, placed{relTo(q, sub), m})
+		case pathUnder(sub, q):
+			out = append(out, placed{"", a.w.specialize(m, relTo(sub, q))})
+		}
+	})
+	return out
+}
+
+func (a *fa) combine(m, l *Label, rec hopRec, keys []keySpec) *Label {
+	// m is what the caller passes, l is what the callee does with it. Cleaning that only came from an integer
+	// type in the caller does not count where the callee turned the value back into text, a byte or a rune.
+	hardL := l.Cleaned &^ l.soft
+	hard := ((m.Cleaned &^ m.soft) &^ l.unclean) | hardL
+	soft := (((m.soft &^ l.drop) &^ l.unclean) | l.soft) &^ hard
+	drop := ((m.drop &^ l.soft) | l.drop) &^ hard
+	unclean := ((m.unclean &^ hardL) | l.unclean) &^ hard
+	nl := &Label{Origin: m.Origin, Cleaned: hard | soft, soft: soft, drop: drop, unclean: unclean, ViaUnknown: m.ViaUnknown || l.ViaUnknown, Stub: m.Stub || l.Stub, kp: m.kp, kc: m.kc, hops: m.hops}
+	a.w.applyKeyOf(nl, l, keys)
+	nl.hops = push(nl.hops, rec.file, rec.line, rec.note)
+	for _, h := range l.hops.forward() {
+		nl.hops = push(nl.hops, h.file, h.line, h.note)
+	}
+	return nl
+}
+
+// substCtx is the substitution of one call: the callee's labels are replaced by what the caller passed. What
+// the caller passed is read once per (argument, part of it), and a pair of labels is combined once, however many
+// of the callee's results, writes and sinks mention them. The results are the same as without the caches.
+type substCtx struct {
+	a     *fa
+	exp   []*LabelSet
+	rec   hopRec
+	reads map[readKey][]placed
+	comb  map[[2]*Label]*Label
+	// keys says, per argument, the constant string or the parameter of the caller it is (see keySpec).
+	keys []keySpec
+}
+
+type readKey struct {
+	idx int
+	sub string
+}
+
+func (a *fa) newSubst(exp []*LabelSet, rec hopRec) *substCtx {
+	return &substCtx{a: a, exp: exp, rec: rec, reads: map[readKey][]placed{}, comb: map[[2]*Label]*Label{}}
+}
+
+func (c *substCtx) read(idx int, sub string) []placed {
+	k := readKey{idx, sub}
+	r, ok := c.reads[k]
+	if !ok {
+		r = c.a.readAtSub(c.exp[idx], sub)
+		c.reads[k] = r
+	}
+	return r
+}
+
+func (c *substCtx) combine(m, l *Label) *Label {
+	k := [2]*Label{m, l}
+	n, ok := c.comb[k]
+	if !ok {
+		n = c.a.combine(m, l, c.rec, c.keys)
+		c.comb[k] = n
+	}
+	return n
+}
+
+// subst replaces the parameter labels of a callee's label set by what the caller passed.
+func (c *substCtx) subst(ls *LabelSet) *LabelSet {
+	out := &LabelSet{}
+	ls.each(func(vp string, l *Label) {
+		if l.Origin.Kind != OriginParam {
+			n := *l
+			n.hops = push(l.hops, c.rec.file, c.rec.line, c.rec.note)
+			if l.kp != 0 {
+				c.a.w.applyKey(&n, keyOfLabel(l, c.keys))
+			}
+			out.Add(vp, &n)
+			return
+		}
+		if l.Origin.Index >= len(c.exp) {
+			return
+		}
+		for _, pm := range c.read(l.Origin.Index, l.Origin.Sub) {
+			c.a.w.pulse()
+			out.Add(joinPath(vp, pm.path), c.combine(pm.l, l))
+		}
+	})
+	return out
+}
+
+func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, argTypes []types.Type, valFact *Fact, res []*Fact) {
+	if len(args) != len(t.Params) {
+		a.unknownEffect(c, false, args, argTypes, res)
+		return
+	}
+	// A callee whose analysis was stopped (tooBig) is an unknown call; only the sink effects it had found stay.
+	bailed := a.w.bailed[t]
+	if bailed {
+		a.unknownEffect(c, false, args, argTypes, res)
+	}
+	sum := a.w.summary(t)
+	all := make([]*Fact, len(args), len(args)+len(t.FreeVars))
+	copy(all, args)
+	for j := range t.FreeVars {
+		all = append(all, a.freeVarFact(valFact, j))
+	}
+	exp := make([]*LabelSet, len(all))
+	for i, f := range all {
+		exp[i] = a.expand(f)
+	}
+	rec := a.hopAt(c, t)
+	sc := a.newSubst(exp, rec)
+	sc.keys = a.argKeys(c, len(all))
+	for i := range sum.Results {
+		if i < len(res) && !bailed {
+			res[i].L.join(sc.subst(&sum.Results[i]))
+		}
+	}
+	for _, p := range sum.sortedWrites() {
+		if p >= len(all) {
+			continue
+		}
+		ls := sc.subst(sum.Writes[p])
+		var pt types.Type
+		if p < len(t.Params) {
+			pt = t.Params[p].Type()
+		} else {
+			pt = t.FreeVars[p-len(t.Params)].Type()
+		}
+		a.writeBack(all[p], pt, ls)
+	}
+	for _, g := range sum.sortedGlobals() {
+		a.storeLabels(Loc{a.globalObj(g), ""}, sc.subst(sum.Globals[g]))
+	}
+	for _, e := range sum.sortedSinks() {
+		idx := e.L.Origin.Index
+		if idx >= len(exp) {
+			continue
+		}
+		ssaArg := e.Pt.SSAArg
+		if idx < len(args) {
+			ssaArg = idx
+		}
+		pt := a.w.relocate(e.Pt, c, a.fn, ssaArg)
+		for _, pm := range sc.read(idx, e.L.Origin.Sub) {
+			a.w.pulse()
+			a.deliver(sc.combine(pm.l, e.L), pt, pm.path)
+		}
+	}
+}
+
+// writeBack stores what a callee wrote below a parameter into what the caller passed. A pointer-like argument
+// is written at its targets. A struct passed by value cannot be written itself, but the pointers inside it
+// (a map, a slice, a *string field) can: the labels under each such path go to that path's targets.
+func (a *fa) writeBack(f *Fact, t types.Type, ls *LabelSet) {
+	if pointerish(t) {
+		for _, loc := range a.ptrsOf(f) {
+			a.storeLabels(loc, ls)
+		}
+		return
+	}
+	for _, q := range f.ptrPaths() {
+		if q == "" {
+			continue
+		}
+		sub := &LabelSet{}
+		ls.each(func(p string, l *Label) {
+			if pathUnder(p, q) {
+				sub.Add(relTo(p, q), l)
+			}
+		})
+		if sub.empty() {
+			continue
+		}
+		for _, loc := range f.P[q].sorted() {
+			a.storeLabels(loc, sub)
+		}
+	}
+}
+
+// deliver records that a label reaches a sink.
+func (a *fa) deliver(l *Label, pt *SinkPoint, path string) {
+	if l.Cleaned&pt.Bit != 0 {
+		return
+	}
+	if pt.Bit == bitModelWrite && path != "" {
+		return // only the whole object counts: copying selected fields into another value is not a write of the request
+	}
+	switch l.Origin.Kind {
+	case OriginSource:
+		a.w.addFlow(l, pt)
+	case OriginParam:
+		a.sum.addSink(l, pt)
+	}
+}
+
+func (a *fa) checkSink(pt *SinkPoint, f *Fact) {
+	if f.empty() {
+		return
+	}
+	a.expand(f).each(func(p string, l *Label) { a.deliver(l, pt, p) })
+}
+
+// ---- calls to functions without a body: the catalog ----
+
+// noBody applies a call without a body. The numeric results of a call the catalog knows are cleaned for good
+// (an integer parsed or counted from text); those of any other call are only cleaned as integer-typed values.
+func (a *fa) noBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTypes []types.Type, res []*Fact) {
+	tmp := make([]*Fact, len(res))
+	for i := range tmp {
+		tmp[i] = &Fact{}
+	}
+	matched := a.applyNoBody(c, id, args, argTypes, tmp)
+	rt := a.resTypes(c)
+	for i, f := range tmp {
+		if matched && i < len(rt) && isNumericClean(rt[i]) {
+			f = f.cleaned(numericClean)
+		}
+		res[i].join(f)
+	}
+}
+
+func (a *fa) applyNoBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTypes []types.Type, res []*Fact) bool {
+	matched := false
+	if id.ok {
+		off := 0
+		if id.hasRecv {
+			off = 1
+		}
+		t := &a.w.t.Taint
+		for _, row := range t.MatchAll("sources", id.pkg, id.recv, id.name) {
+			if row.Yields == "field" {
+				continue
+			}
+			matched = true
+			a.applySource(c, id, row, args, off, res)
+		}
+		for _, row := range t.MatchAll("sinks", id.pkg, id.recv, id.name) {
+			matched = true
+			a.applySink(c, id, row, args, off)
+		}
+		// Writes through a writer that may wrap a response writer. Unlike a catalog row these do not count as a
+		// match: the call still has its effect on the writer (the unknown call), as before.
+		for _, row := range writerSinks(id) {
+			a.applySink(c, id, row, args, off)
+		}
+		if a.applyObjectSinks(c, id, args, off) {
+			matched = true
+		}
+		sanitized := false
+		for _, row := range t.MatchAll("sanitizers", id.pkg, id.recv, id.name) {
+			matched, sanitized = true, true
+			a.applySanitizer(id, row, args, res)
+		}
+		// A sanitizer decides what reaches the result: a package-wide propagator must not add the data back
+		// uncleaned.
+		if props := t.MatchAll("propagators", id.pkg, id.recv, id.name); len(props) > 0 && !sanitized {
+			matched = true
+			a.propagate(c, id, args, argTypes, res)
+			a.nameKeyedCall(c, id, res)
+		}
+		for _, row := range t.MatchAll("identity", id.pkg, id.recv, id.name) {
+			matched = true
+			a.applyIdentity(c, id, row, args, off, res)
+		}
+		if !matched && id.hasRecv && strings.HasPrefix(id.pkg, "github.com/valyala/fasthttp") {
+			// Whatever is read through a request object of fasthttp is as tainted as the object.
+			matched = true
+			if len(args) > 0 {
+				all := a.collapse(args[0])
+				for _, r := range res {
+					r.join(all.cleaned(0))
+				}
+			}
+		}
+	}
+	if !matched {
+		a.unknownEffect(c, id.stub, args, argTypes, res)
+	}
+	return matched
+}
+
+// nameKeyedCall names what Values.Get and Header.Get read: the constant key (or the key parameter a caller may
+// make constant) is the name of the source. The key is the argument after the receiver.
+func (a *fa) nameKeyedCall(c ssa.CallInstruction, id calleeID, res []*Fact) {
+	if !id.hasRecv {
+		return
+	}
+	switch id.pkg + "." + id.recv + "." + id.name {
+	case "net/url.Values.Get", "net/http.Header.Get", "net/http.Header.Values", "net/textproto.MIMEHeader.Get", "net/textproto.MIMEHeader.Values":
+	default:
+		return
+	}
+	cc := c.Common()
+	if cc.IsInvoke() || len(cc.Args) < 2 {
+		return
+	}
+	for _, r := range res {
+		*r = *a.keyed(r, cc.Args[1])
+	}
+}
+
+func (a *fa) resTypes(c ssa.CallInstruction) []types.Type {
+	rt := c.Common().Signature().Results()
+	out := make([]types.Type, rt.Len())
+	for i := range out {
+		out[i] = rt.At(i).Type()
+	}
+	return out
+}
+
+func (a *fa) keyName(row tables.Row, args []*Fact, off int, c ssa.CallInstruction) *string {
+	if row.KeyArg == nil {
+		return nil
+	}
+	common := c.Common()
+	i := *row.KeyArg
+	if !common.IsInvoke() {
+		i += off // a static method call lists the receiver among its arguments
+	}
+	if i < 0 || i >= len(common.Args) {
+		return nil
+	}
+	if s, ok := constString(common.Args[i]); ok {
+		return &s
+	}
+	return nil
+}
+
+func (a *fa) applySource(c ssa.CallInstruction, id calleeID, row tables.Row, args []*Fact, off int, res []*Fact) {
+	if cc := c.Common(); id.hasRecv && id.pkg == "net/http" && id.recv == "Request" && !cc.IsInvoke() && len(cc.Args) > 0 &&
+		a.fromResponseRequest(cc.Args[0], 0) {
+		row.Kind = "outbound" // read from the request a client sent, see fromResponseRequest
+	}
+	l := a.w.sourceLabel(row.Kind, id.api, c, a.fn, a.keyName(row, args, off, c), id.stub, row)
+	switch {
+	case row.Yields == "result" || row.Yields == "":
+		for i, t := range a.resTypes(c) {
+			if !isErrorType(t) {
+				res[i].L.Add("", l)
+			}
+		}
+	case strings.HasPrefix(row.Yields, "arg:"):
+		n, err := strconv.Atoi(row.Yields[4:])
+		if err != nil || n+off >= len(args) {
+			return
+		}
+		ls := &LabelSet{}
+		ls.Add("", l)
+		for _, loc := range a.ptrsOf(args[n+off]) {
+			a.storeLabels(loc, ls)
+		}
+	}
+}
+
+func (a *fa) applyIdentity(c ssa.CallInstruction, id calleeID, row tables.Row, args []*Fact, off int, res []*Fact) {
+	l := &Label{Origin: a.w.identityOrigin(row, id.api, c, a.fn), Stub: id.stub}
+	switch {
+	case row.Yields == "result" || row.Yields == "":
+		for i, t := range a.resTypes(c) {
+			if !isErrorType(t) {
+				res[i].L.Add("", l)
+			}
+		}
+	case strings.HasPrefix(row.Yields, "arg:"):
+		n, err := strconv.Atoi(row.Yields[4:])
+		if err != nil || n+off >= len(args) {
+			return
+		}
+		ls := &LabelSet{}
+		ls.Add("", l)
+		for _, loc := range a.ptrsOf(args[n+off]) {
+			a.storeLabels(loc, ls)
+		}
+	}
+}
+
+func (a *fa) applySink(c ssa.CallInstruction, id calleeID, row tables.Row, args []*Fact, off int) {
+	bit := classBit(row.Class)
+	if bit == 0 {
+		return
+	}
+	check := func(pos, disp int) {
+		if pos < 0 || pos >= len(args) {
+			return
+		}
+		pt := a.w.sinkPoint(a.fn, c, row, bit, id.api, disp, pos, id.stub)
+		a.checkSink(pt, args[pos])
+	}
+	for _, ai := range row.Args {
+		switch {
+		case ai >= 0:
+			check(off+ai, ai)
+		case id.variadic:
+			check(off+id.nparams-1, id.nparams-1)
+		default:
+			for k := 0; off+k < len(args); k++ {
+				check(off+k, k)
+			}
+		}
+	}
+	if row.RecvTainted && id.hasRecv {
+		check(0, -2)
+	}
+}
+
+func (a *fa) applySanitizer(id calleeID, row tables.Row, args []*Fact, res []*Fact) {
+	all := &Fact{}
+	for _, f := range args {
+		all.join(a.collapse(f))
+	}
+	cleans := classesOf(row.Cleans)
+	idx := 0
+	if row.Result != nil {
+		idx = *row.Result
+	}
+	for i, r := range res {
+		f := all.withFlags(false, id.stub)
+		if i == idx {
+			f = f.cleaned(cleans)
+		}
+		r.join(f)
+	}
+}
+
+// withFlags returns a copy of a root-level fact whose labels carry the flags.
+func (f *Fact) withFlags(unknown, stub bool) *Fact {
+	if f.empty() || (!unknown && !stub) {
+		return f
+	}
+	out := &Fact{P: f.P}
+	f.L.each(func(p string, l *Label) { out.L.Add(p, l.withFlags(unknown, stub)) })
+	return out
+}
+
+// propagate: every argument and the receiver flow into the results and into the targets of pointer arguments.
+func (a *fa) propagate(c ssa.CallInstruction, id calleeID, args []*Fact, argTypes []types.Type, res []*Fact) {
+	all := &Fact{}
+	for _, f := range args {
+		all.join(a.collapse(f))
+	}
+	all = a.restoreFor(all, argTypes).withFlags(false, id.stub)
+	// An unescape or decode gives back what its paired escape cleaned.
+	switch id.pkg {
+	case "html":
+		all = all.uncleaned(classesOf([]string{"xss_html", "xss_text_template", "xss_write"}))
+	case "net/url":
+		all = all.uncleaned(classesOf([]string{"ssrf", "redirect"}))
+	}
+	a.flowInto(c, all, args, argTypes, res)
+}
+
+func (a *fa) flowInto(c ssa.CallInstruction, all *Fact, args []*Fact, argTypes []types.Type, res []*Fact) {
+	rts := a.resTypes(c)
+	for i, r := range res {
+		r.join(all)
+		if i < len(rts) {
+			a.valueResult(c, i, r, rts[i], args, argTypes)
+		}
+	}
+	if all.empty() {
+		return
+	}
+	for i, f := range args {
+		if i >= len(argTypes) {
+			continue
+		}
+		if pointerish(argTypes[i]) {
+			// A pointer whose target is unknown is skipped: nothing could read the store back.
+			for _, loc := range f.P[""].sorted() {
+				a.storeFact(loc, all)
+			}
+			continue
+		}
+		// A struct passed by value shares what its pointer fields point at.
+		for _, q := range f.ptrPaths() {
+			for _, loc := range f.P[q].sorted() {
+				a.storeFact(loc, all)
+			}
+		}
+	}
+}
+
+// valueResult keeps a reflect.Value tied to what it was made from: a result that is a reflect.Value, or made
+// from one, points where the arguments point; a Value with no origin (reflect.New) gets an object of its own.
+func (a *fa) valueResult(c ssa.CallInstruction, i int, r *Fact, rt types.Type, args []*Fact, argTypes []types.Type) {
+	resValue := isReflectValue(rt)
+	hasPtr := false
+	for j, f := range args {
+		if j >= len(argTypes) || !pointerish(rt) || !pointerish(argTypes[j]) || !(resValue || isReflectValue(argTypes[j])) {
+			continue
+		}
+		for _, loc := range f.P[""].sorted() {
+			r.addPtr("", loc)
+			hasPtr = true
+		}
+	}
+	if call, ok := c.(*ssa.Call); ok && resValue && !hasPtr && len(r.P[""]) == 0 {
+		r.addPtr("", Loc{a.allocObj(call, i+1), ""})
+	}
+}
+
+// unknownEffect: a call nothing is known about passes its arguments and receiver to its results and to what
+// its pointer arguments point to, marked via_unknown.
+func (a *fa) unknownEffect(c ssa.CallInstruction, stub bool, args []*Fact, argTypes []types.Type, res []*Fact) {
+	all := &Fact{}
+	for _, f := range args {
+		all.join(a.collapse(f))
+	}
+	a.flowInto(c, a.restoreFor(all, argTypes).withFlags(true, stub), args, argTypes, res)
+}
+
+// restoreFor undoes the soft cleaning of integer-typed data that goes through a call that could turn it back
+// into text (fmt.Sprintf("%c", n)). Calls that only take strings cannot.
+func (a *fa) restoreFor(all *Fact, argTypes []types.Type) *Fact {
+	for _, t := range argTypes {
+		if !isStringType(t) {
+			return all.restored()
+		}
+	}
+	return all
+}

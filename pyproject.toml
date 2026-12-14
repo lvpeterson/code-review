@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "appsec-review"
 version = "0.1.0"
-description = "Baseline appsec code review scaffold -- framework-aware route/auth discovery for Flask, FastAPI, Django, Spring, Express, Next.js, Gin/net-http, ASP.NET Core, .NET Framework (MVC 5, Web API 2, WebForms), Rails/Sinatra, PL/SQL, AWS Lambda, plus IaC (Terraform, GitLab CI, IAM policy JSON, shell) and Java/PHP crypto review mapped to the OWASP Infrastructure Top 10"
+description = "Baseline appsec code review scaffold -- framework-aware route/auth discovery for Flask, FastAPI, Django, Spring, Express, Next.js, Go (Gin, Echo, Fiber, chi, gorilla/mux, net/http, gRPC), ASP.NET Core, .NET Framework (MVC 5, Web API 2, WebForms), Rails/Sinatra, PL/SQL, AWS Lambda, plus IaC (Terraform, GitLab CI, IAM policy JSON, shell) and Java/PHP crypto review mapped to the OWASP Infrastructure Top 10"
 requires-python = ">=3.10"
 dependencies = [
     "javalang==0.13.0",
@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "jsonschema"]
 
 [project.scripts]
 appsec-review = "main:main"
@@ -46,7 +46,9 @@ packages = [
 
 [tool.setuptools.package-data]
 "checks.dnl" = ["data/*.json"]
+"languages.go" = ["data/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = ["needs_go: requires the Go toolchain (skipped when go is not on PATH)"]

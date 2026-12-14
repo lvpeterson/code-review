@@ -151,6 +151,21 @@ _add(["AUTH-003"], "A01", "A01", None)                      # CSRF, as DNL-CSRF-
 _add(["AUTH-004"], "A02", "A05", "API8")                    # exposed actuator endpoints = misconfig
 _add(["AUTH-006"], "A07", "A07", "API2")                    # cookie flags, as DNL-SESS-001/002
 _add(["IDOR-001"], "A01", "A01", "API1")
+# Go (languages/go): function-level authorization, as AUTH-001.
+_add(["GO-AUTHZ-001", "GO-AUTHZ-004", "GO-AUTHZ-007"], "A01", "A01", "API5")
+# Go object-level rules (languages/go/rules_object.py): object id as IDOR (API1); model write and
+# response exposure as mass assignment / excessive exposure (API3), as MASS-001.
+_add(["GO-AUTHZ-003"], "A01", "A01", "API1")
+_add(["GO-AUTHZ-005", "GO-AUTHZ-006"], "A06", "A04", "API3")
+# Go taint rules (languages/go/rules_taint.py), as the shared injection, XSS, path, redirect,
+# SSRF, deserialization and logging rows. GO-CONSUME-001 is unsafe consumption of APIs (API10).
+_add([f"GO-INJ-00{n}" for n in range(1, 6)], "A05", "A03", "API8")
+_add([f"GO-XSS-00{n}" for n in range(1, 4)], "A05", "A03", None)
+_add(["GO-PATH-001", "GO-REDIR-001"], "A01", "A01", None)
+_add(["GO-SSRF-001"], "A01", "A10", "API7", "always")
+_add(["GO-DESER-001"], "A08", "A08", None)
+_add(["GO-CONSUME-001"], "A08", "A08", "API10", "always")
+_add(["GO-LOG-001"], "A09", "A09", None)
 # Mass assignment: API3 (object property level). The web categories follow
 # DNL-AUTHZ-006/007 (over-posting) -> Insecure Design; CWE-915 is also
 # listed under A08, but the DNL precedent is kept so one risk reads the same.
@@ -352,7 +367,7 @@ def owasp_for(check_id: str, api_surface: bool = False) -> dict[str, str]:
 # MVC, ASP.NET MVC, net/http) are too vague to guess from the name; those
 # analyzers either stamp Route.meta["api_surface"] (Spring: @RestController,
 # ASP.NET Core: [ApiController] or a minimal-API route) or stay False.
-API_FRAMEWORKS = frozenset({"fastapi", "gin", "hono"})
+API_FRAMEWORKS = frozenset({"fastapi", "gin", "hono", "echo", "fiber", "grpc"})
 
 
 def api_surface_for(result, finding) -> bool:

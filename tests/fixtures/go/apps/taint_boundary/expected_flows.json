@@ -1,0 +1,155 @@
+[
+  {
+    "class": "command",
+    "source": {
+      "kind": "request",
+      "file": "handlers/handlers.go",
+      "line": 19
+    },
+    "sink": {
+      "file": "handlers/handlers.go",
+      "line": 19
+    }
+  },
+  {
+    "class": "model_write",
+    "source": {
+      "kind": "request",
+      "file": "handlers/more.go",
+      "line": 24
+    },
+    "sink": {
+      "file": "repo/more.go",
+      "line": 7
+    }
+  },
+  {
+    "class": "ssrf",
+    "source": {
+      "kind": "outbound",
+      "file": "handlers/more.go",
+      "line": 30
+    },
+    "sink": {
+      "file": "repo/more.go",
+      "line": 13
+    }
+  },
+  {
+    "class": "command",
+    "source": {
+      "kind": "unproven",
+      "file": "handlers/handlers.go",
+      "line": 13
+    },
+    "sink": {
+      "file": "handlers/handlers.go",
+      "line": 13
+    },
+    "via": "scan"
+  },
+  {
+    "class": "command",
+    "source": {
+      "kind": "unproven",
+      "file": "handlers/more.go",
+      "line": 19
+    },
+    "sink": {
+      "file": "handlers/more.go",
+      "line": 19
+    },
+    "via": "scan"
+  },
+  {
+    "class": "command",
+    "source": {
+      "kind": "request",
+      "file": "tagged/a_windows.go",
+      "line": 8
+    },
+    "sink": {
+      "file": "tagged/a_windows.go",
+      "line": 8
+    },
+    "via": "scan"
+  },
+  {
+    "class": "command",
+    "source": {
+      "kind": "request",
+      "file": "tagged/c_windows.go",
+      "line": 11
+    },
+    "sink": {
+      "file": "tagged/c_windows.go",
+      "line": 11
+    },
+    "via": "scan"
+  },
+  {
+    "class": "sql",
+    "source": {
+      "kind": "unproven",
+      "file": "repo/repo.go",
+      "line": 13
+    },
+    "sink": {
+      "file": "repo/repo.go",
+      "line": 13
+    },
+    "via": "scan"
+  },
+  {
+    "class": "model_write",
+    "source": {
+      "kind": "unproven",
+      "file": "repo/more.go",
+      "line": 11
+    },
+    "sink": {
+      "file": "repo/more.go",
+      "line": 11
+    },
+    "via": "scan"
+  },
+  {
+    "class": "model_write",
+    "source": {
+      "kind": "unproven",
+      "file": "repo/repo.go",
+      "line": 19
+    },
+    "sink": {
+      "file": "repo/repo.go",
+      "line": 19
+    },
+    "via": "scan"
+  },
+  {
+    "class": "object_id",
+    "source": {
+      "kind": "request",
+      "file": "web/web.go",
+      "line": 21
+    },
+    "sink": {
+      "file": "repo/repo.go",
+      "line": 15
+    },
+    "via": "scan"
+  },
+  {
+    "class": "object_id",
+    "source": {
+      "kind": "request",
+      "file": "web/web.go",
+      "line": 27
+    },
+    "sink": {
+      "file": "repo/repo.go",
+      "line": 17
+    },
+    "via": "scan"
+  }
+]

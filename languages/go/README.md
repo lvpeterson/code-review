@@ -1,138 +1,248 @@
-# Go: gin, net_http
+# Go: net_http, gin, echo, chi, gorilla_mux, fiber, grpc
 
-Route extraction uses `tree-sitter-go`. `_ts_utils.py` is the same trivial
-node-text/walk-helper pattern duplicated per language (not shared) as every
-other tree-sitter-based analyzer in this repo -- plus one Go-specific
-helper, `bare_name()`, that both `gin_analyzer.py` and `net_http_analyzer.py`
-use to resolve a receiver-method call-site reference (`s.getOrder`) down to
-the method's own bare name (`getOrder`), matching how the function/method
-index below is keyed.
+Go analysis runs on a fact model: routers, routes, middleware uses, root
+wrappers and functions (schema v2, `data/facts.schema.json`). One framework
+analyzer per framework is registered (`analyzers.py`); each reports its
+framework's routes and GO-AUTHZ findings from that shared model.
 
-## Detection
+## Fact producers
 
-`detector.py` checks `go.mod` text for `"gin-gonic/gin"` → gin. Any `.go`
-file containing `.HandleFunc(` or `http.NewServeMux` → net_http. **Not
-mutually exclusive** -- a real app commonly uses gin for its main API plus
-a raw net/http health-check or pprof endpoint, and both get their own
-section in the report. TODO in source: gorilla/mux, echo, fiber aren't
-detected yet.
+- **go-ir helper** (`tools/go-ir`, a Go program on `go/packages`): used when Go
+  1.26 or newer is on PATH. Types resolve imports, receivers and middleware, so
+  facts carry `resolution: "type"`. Run hermetically (no network, no target code
+  executed). See `tools/go-ir/README.md`.
+- **Degraded front end** (`frontend_ts.py`, tree-sitter-go): used when Go is not
+  installed, a module needs a newer Go, or its packages fail to load, and the
+  scan was started with `--allow-degraded`. Routers are matched by import alias
+  and declarations (`resolution: "name"`). Without `--allow-degraded` a missing
+  or too-old Go is a preflight error (exit 2).
 
-## Gin
+`model.py` merges the two when only some modules are degraded; `model.degraded`
+holds the reason and every Go `ScanResult` carries it (`ScanResult.degraded`)
+plus the model notes (broken files, unresolved modules, unrecognised routers).
 
-- **Router confirmation**: only identifiers proven to be assigned from
-  `gin.Default()`/`gin.New()` are trusted as a gin router -- an arbitrary
-  struct's own `.GET`/`.POST` method (e.g. an HTTP client wrapper) is never
-  mistaken for a route registration, unlike net/http's looser matching
-  below.
-- **Routes**: `<confirmedRouter>.<GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS>(path, ...handlers)`.
-- **Handler resolution**: a project-wide index of both top-level function
-  declarations **and** receiver methods (`func (s *Server) getOrder(...)`)
-  -- keyed by bare method name via `bare_name()`, so a handler passed as
-  `s.getOrder` (extremely common once handlers live on a struct holding
-  dependencies, e.g. a DB connection) resolves to its real body just like a
-  plain function reference would. Middleware args go through the same
-  `bare_name()` resolution, so `s.authMiddleware` matches
-  `KNOWN_AUTH_INDICATORS`'s `authMiddleware` too, not just a bare
-  `authMiddleware` reference.
-- **Auth**: `auth_decorators` = every middleware arg before the final
-  handler, **plus** a body-text scan of the resolved handler for any known
-  indicator called *inside* the function (not just passed as a router-chain
-  middleware arg) -- the union of both is what other frameworks here don't
-  do (most only check one or the other). `KNOWN_AUTH_INDICATORS =
-  {authMiddleware, AuthMiddleware, requireAuth, AuthRequired, JWTAuth,
-  requireToken, RequireToken}` (same set reused verbatim by net/http below).
-- **extra_param_names**: `c.Query(...)`/`c.PostForm(...)` via
-  `core/bodyscan.py`.
-- **No global-auth detection, no CONFIG checks.**
-- **Known gap (TODO in source)**: `router.Group("/api")` prefix nesting
-  (gin's version of Express's sub-router mounting) **is not resolved** --
-  routes registered on a group report only their bare sub-path, missing the
-  group's prefix entirely. If a codebase uses `.Group()`, treat every
-  gin route's reported path as potentially incomplete until verified.
+## Auth resolution
 
-## net/http
+`auth.py` resolves each route to protected, unprotected or unknown by walking
+the effective middleware chain: group and router middleware, `Use` calls
+(order-sensitive for gin, fiber and echo groups), root wrappers (net/http,
+chi, gorilla wrappers, gRPC interceptors), route-level middleware and the
+handler's own check. Middleware behaviour comes from the catalog
+(`data/go_tables.json`), then from the producer's analysis, then name
+heuristics. Unknown is never clean: an unclassified middleware, an incomplete
+router, a conditional or order-unknown registration makes the route unknown
+unless something unconditionally denies.
 
-- **Routes**: any `<x>.HandleFunc(path, handler)` call -- matches both
-  `http.HandleFunc` (package-level) and `mux.HandleFunc` on a `ServeMux`,
-  with **no router-confirmation step** (unlike gin's veto pattern above --
-  any object with this exact method name qualifies).
-- **Method extraction, three-tier fallback**: (1) Go 1.22+ `"GET /path"`
-  prefix syntax split directly; (2) sniff `r.Method == "GET"`-style
-  comparisons in the resolved handler body; (3) default to
-  `["GET","POST","PUT","PATCH","DELETE"]` if neither yields anything,
-  rather than under-reporting.
-- **Auth**: body-text scan of the resolved handler, **plus** handler-arg
-  unwrapping -- `HandleFunc(path, handler)` has no separate middleware-chain
-  argument position the way gin's variadic call does, but wrapping the
-  handler is net/http's idiomatic equivalent
-  (`mux.HandleFunc("/db", n.requireToken(n.handleCreateDB))`).
-  `_unwrap_handler_arg()` recurses through arbitrarily stacked wrapping
-  (`log(requireToken(handler))` unwraps fully), resolving the real handler
-  name for indexing and capturing each wrapper's name as an
-  `auth_decorator` -- the same role gin's middleware-chain args play. Same
-  `KNOWN_AUTH_INDICATORS` set as gin.
-- **extra_param_names**: `.URL.Query().Get(...)` via `core/bodyscan.py`,
-  scanned off the unwrapped handler's real body.
-- **No global-auth detection, no CONFIG checks.**
-- **Remaining gap**: only a wrapping *call* is unwrapped -- middleware
-  applied via a separately-built `http.Handler` chain assigned to a
-  variable first (`h := authMiddleware(handleCreateDB); mux.Handle("/db",
-  h)`) isn't traced back to the `HandleFunc`/`Handle` call that registers
-  it, since that's a different statement this tool doesn't connect.
+Catalog middleware that takes a `Skipper`, `Next`, `ErrorHandler` or
+`ContinueOnIgnoredError` option (echo `BasicAuth`/`KeyAuth`/`JWT`, fiber
+`basicauth`/`keyauth`/`jwt`) is treated as denying; the option itself is not
+analysed (a skipper can let requests through). The caveat appears in the
+auth reasons only.
 
-## Dangerous sinks (CMD-001/PATH-001/SSRF-001/REDIRECT-001)
+## Rules (`rules_auth.py`)
 
-One shared module, `languages/go/dangerous_sinks.py` (built on the same
-`_ts_utils.py` helpers gin/net_http already share), called from both
-frameworks' `run_baseline_checks`. Presence-only, same philosophy as every
-other dangerous-sink check in this tool: flags a call with a non-literal
-argument, never a real taint trace.
+- **GO-AUTHZ-001** -- route with no auth found (confidence none) or not
+  decidable (`REVIEW`, description lists the reasons). `medium` for
+  POST/PUT/PATCH/DELETE or any-method routes, `low` otherwise. Suppressed by
+  `--allow-path` like AUTH-001.
+- **GO-AUTHZ-004** -- an auth-looking middleware (by name, or one that reads
+  credentials) that never rejects a request, reported once per function at its
+  definition. `medium`.
+- **GO-AUTHZ-007** -- gRPC server with at least one method and no denying
+  interceptor. `high`; `REVIEW` when the interceptor chain is unknown or
+  conditional.
 
-- **CMD-001**: `exec.Command(...)`/`exec.CommandContext(...)` flagged when
-  *any* argument is non-literal -- covers both a non-literal program name
-  and the classic `exec.Command("sh", "-c", userInput)` gadget, since
-  either position being attacker-controlled is worth a look. Go's
-  `os/exec` doesn't invoke a shell by default, unlike Java's
-  `Runtime.exec`, so the risk is specifically the program/args themselves,
-  not implicit shell interpretation.
-- **PATH-001**: `os.Open/ReadFile/WriteFile/Create/Remove` with a
-  non-literal first argument.
-- **SSRF-001**: `http.Get/Post/PostForm` (URL is the 1st arg),
-  `http.NewRequest` (URL is the 2nd arg, after the method string),
-  `http.NewRequestWithContext` (URL is the 3rd arg, after ctx and method)
-  -- three different argument positions for the same "is the URL literal"
-  check, since the stdlib's own signatures differ.
-- **REDIRECT-001**: two distinct call shapes, matched by object name:
-  `http.Redirect(w, r, url, code)` (net/http package-level func, url is
-  the 3rd arg) and gin's `c.Redirect(code, url)` (url is the 2nd arg,
-  since gin has no separate writer/request args to thread through).
-- **Not covered**: any HTTP client other than the stdlib's own `http.Get/
-  Post/PostForm/NewRequest*` (a third-party client like `resty` or
-  `go-resty` isn't recognized), and SQL injection -- no
-  `fmt.Sprintf`-built-query check exists for Go at all.
+Every finding is `REVIEW` when the model is degraded, the route or middleware
+was matched by name, or the route is flagged degraded. All three map to Web
+2025 A01 / Web 2021 A01 / API5.
+
+## Taint rules (`rules_taint.py`)
+
+One finding per selected flow (one flow per rule, sink location and API; the others are counted as
+"+n more sources"; the report shows the source, every hop as `file:line (note)`, and the sink). Rules: GO-INJ-001..005 (SQL, command, NoSQL, LDAP, template), GO-XSS-001..003,
+GO-PATH-001, GO-REDIR-001, GO-SSRF-001, GO-LOG-001, GO-DESER-001, and GO-CONSUME-001 (a value read from an
+outbound call reaches a SQL, command, path, redirect or template sink). A flow is `REVIEW` when it was matched
+by name, passes through a call that could not be analysed, has an unproven source, an unknown content type,
+or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 and IDOR-001 are gone from Go.
+
+## Object rules (`rules_object.py`)
+
+- **GO-AUTHZ-003** (medium) -- an id from the request reaches a data access. `identity: none` is reported,
+  `unknown` is `REVIEW` (an ownership check may exist but could not be proven; a gorm filter is never taken
+  as proof; weak evidence also gives `unknown` where `none` would be reported: a helper function that ties the data
+  to an identity, the caller's id read from a row loaded with the caller's identity, an administrator check in
+  code, and a route limited to administrators by a middleware matched by name), `compare` and `query` are let through unless the flow has a REVIEW cause (matched by name, through
+  an unanalysed call, unproven source, or a source that is neither named like an id nor a catalog path
+  parameter: a whole `Body`, `URL`, `BasicAuth` or bound struct is `REVIEW` even with `identity: none`). Several routes often share one repository call: the finding names the
+  other routes (at most 10) whose own flow is reportable or REVIEW. Every route with an id-like path, query or
+  body parameter is accounted for parameter by parameter: a parameter is covered when a flow of the route has a
+  source name equal to it (case, `_` and `-` ignored; a flow with an unknown name covers a parameter only when
+  the route has a single id-like one). Uncovered parameters (handler not resolved, handler limited, or the id
+  never seen reaching a modelled data access) give one `REVIEW` finding on the route naming them. Data layers
+  the scanner does not model look exactly like the last case. Path parameters are read with a Go-only
+  extractor (`{name}`, `{name...}`, `{name:regex}`, `:name`, `:name?`, `:name<int>`, `*name`). A handler
+  served by several routes accounts for all of them, and the finding lists the other routes.
+- **GO-AUTHZ-005** (medium) -- a request body bound to a struct (embedded structs included) with a field that is
+  not excluded from binding and is named `Role*`, `IsAdmin`, `Admin`, `Permissions`, `Balance`, `OwnerID`,
+  `UserID`, `Verified` or `Password*`; a bind into a map is always reported; a struct missing from the facts is
+  `REVIEW`. Names are matched on the Go field name or the json tag name, ignoring case, `_` and `-`.
+- **GO-AUTHZ-006** (medium) -- a response whose struct is stored (`persisted`), or that nests a stored struct
+  within 3 levels, with a field that is not hidden from JSON and is named `Password*`, `*Hash`, `*Token`,
+  `*Secret` or `APIKey`. One finding per (response, struct), naming the fields. A struct missing from the
+  facts is `REVIEW`. A DTO that is not stored is not reported. A response whose type the helper cannot name
+  (an interface parameter such as `writeJSON(w, v any)`, an `any` field or a type parameter inside a known
+  response struct, down to 3 levels) has a null type and gives one `REVIEW` finding per call site (the degraded
+  front end does the same: it never lists every stored struct for one unresolved value, and resolves
+  `make`, `new`, `append`, slice expressions, range variables and structs of another scanned package); generic
+  envelopes are resolved through their type arguments, anonymous structs are followed, and values that
+  cannot hold a stored struct (constants, strings, numbers, maps of those, errors) give nothing. In an XML
+  response `json:"-"` hides nothing.
+
+All three map to Web 2025/2021 A01 and API1 (003) or A06/A04 and API3 (005, 006). Ownership is as for the taint
+rules: the analyzer of a route reports its findings; the first analyzer also reports those without a route.
+
+## Stubs and limited functions
+
+The helper type-checks third-party packages against bundled stubs when the real source is not available; a
+call or type found only through a stub is matched by name (`resolution: "name"`, `REVIEW`). A function the
+helper cannot analyse (`types unresolved`, `taint budget reached`, `analysis failed`) is listed in
+`limited_functions`. For those, the front end re-runs the single-function taint and the object extraction:
+its flows, responses and (only when the helper lacks them) structs are added with helper function ids, and a
+struct the limited function persists becomes `persisted`. A limited function the front end cannot analyse
+either is named in a note and makes the scan degraded. In a degraded scan, the front end's own limited
+functions are named in the notes too, with those that gave no flows marked "not analysed".
+
+## Known gaps (taint and object rules)
+
+- `template.HTML(x)` and the other `html/template` conversions (`JS`, `CSS`, `URL` ...) of a function's own
+  parameter, receiver, package variable or foreign call result give an `unproven` flow (`REVIEW`) in both
+  modes, as do the other classes that need no request source; literals, constants and values already escaped
+  stay silent. `GO-XSS-001` can therefore be `REVIEW` for a helper that is only ever called with safe values.
+- Functions of generated files (`Code generated ... DO NOT EDIT`) are never read by the front end. The helper's
+  limited functions in them are named in a note of their own ("generated, not analysed") and do not make the
+  scan degraded; a function in any other file that fails still does.
+
+- gRPC messages are not sources; values stored in an object by one request and read in another are not
+  traced.
+- No rule for XXE (the Go standard library does not resolve external entities) or header injection (the
+  standard library rejects newlines in header values). `GO-DES-001` is in Plan 3.
+- `exec.Cmd` values built field by field; `clause.Expr{SQL: ...}`; the ORMs bun, xorm and ent have no rows (an id
+  route using them gets `REVIEW`); ssh; the coder/nhooyr websocket package; fiber v3 client APIs other than
+  Get, Post, Put, Patch, Delete and Head; fasthttp response writers and `RequestCtx` fields have no rows.
+- A Go module with no web framework gets no Go rules at all.
+- An array element changed after its container was stored (`a[0] = in; a[0]["u"] = load(); Encode(in)`) is not
+  followed.
+- In the degraded front end, an import names a scanned package only through the path of a scanned module (go.mod);
+  a path that merely ends like a scanned directory, or any import when no go.mod is readable, is an unknown type
+  (`REVIEW`).
+- A function whose data flow grows too large is stopped and listed as limited (`taint budget reached`), and so are
+  the functions that read a package variable it may write. Its callers are not listed: when it takes the whole
+  request and returns data from it, an object id or an XSS value in the caller gives no finding. The note that
+  names the stopped function says that returned values were not followed.
+- An object id decoded from a form value whose own name is not id-like
+  (`json.Unmarshal([]byte(r.FormValue("filter")), &f)`, then `f.ID`) gives no finding. The same value read with
+  `r.URL.Query().Get` or from a header is `REVIEW`.
+- A writer made around a file, a buffer or a hash (`bufio.NewWriter(f)`) is not looked through: a request value
+  written to it is `GO-XSS-003` `REVIEW`, because the writer can be reset to a response later.
+- An ownership check in a helper function, a caller id read from the caller's own loaded row and an administrator
+  check are recognised only as weak evidence: `GO-AUTHZ-003` is `REVIEW`, never let through. It can still be a
+  false finding when the owner filter is added by a query builder that keeps its conditions in fields, when the
+  administrator test compares a role string (`c.GetString("role") != "admin"`), or when the administrator
+  middleware cannot be tied to every function that starts the flow.
+- An administrator route is matched by the middleware name, and its handler must be resolved to the function. The
+  finding is `REVIEW` with the administrator text, although others can start the flow too, when the same function
+  is also registered for everyone in a way the scanner cannot resolve (a table loop, a variable, a registration
+  helper, a registry), when a public handler passes it as a value to code outside the module
+  (`http.StripPrefix("/x", http.HandlerFunc(a.GetDoc)).ServeHTTP(w, r)`), or when a function cut for type errors
+  calls it under another name (a function kept in a field) or is the only place that puts its type behind the
+  interface a public handler uses. The finding stays definite, although only
+  administrators reach the data, when the handler is a `ServeHTTP` method or not resolved, or when a function
+  cut for type errors names a function of the flow (the one that registers the routes does).
+- When a package-level variable without a declared type loses its only value to a type error, the type check of
+  its package can fail: all its functions are then limited (`types unresolved`) and judged by the front end.
+- A sink the helper proved safe through all its callers can still be `REVIEW`: the front end runs over every
+  function and keeps its unproven flows where the helper has none at that sink. In the synthetic taint apps no
+  safe sink gets such a REVIEW (a test pins the count at 0 per app).
+- Only one path is shown per sink: when the same request value reaches a sink directly and through a service
+  layer, the flow is reported once, with the best path's hops.
+- The front end judges one function at a time. A request id that reaches a data access inside a helper function
+  is reported (REVIEW) at the call where the id leaves the handler, not at the data access the helper makes; the
+  helper reports the data access. The two agree on the route and the rule, not on the line.
+- In the degraded front end every flow is by name, so `GO-INJ-003`, `GO-INJ-004`, `GO-XSS-003`, `GO-DESER-001`,
+  `GO-AUTHZ-005` and `GO-AUTHZ-006` are `REVIEW` there; with the helper they are proven only where the library's
+  types resolve. In the synthetic apps (which use stub libraries) these six rules only ever appear as `REVIEW`.
+- GO-AUTHZ-005 follows embedded structs, not structs nested through a named field; GO-AUTHZ-006 follows
+  nesting up to 3 levels only; an embedded type from a library (such as `gorm.Model`) is not read.
+- A route whose id is read by a helper function (not the handler) has no flow attributed to it, so it gets
+  the "no object access seen" `REVIEW` as well as the flow's own finding.
+- `any` fields of a response struct deeper than 3 levels are not looked at.
+
+## Known gaps after Plan 1
+
+- Early exits written as labelled loops or bare blocks are not modelled when
+  deciding whether a middleware denies (deny classification only; route
+  ordering and conditional `Use` do model them); such a middleware is
+  classified conservatively (never counted as denying).
+- A deny counts as credential-tied only when every term of its condition and
+  of every enclosing condition (loops excluded) derives from credential data
+  and the credential test reads as absent or invalid (`== ""`, `== nil`,
+  `len(..) == 0`, `!ok`, `err != nil` from a parse or verify call). A
+  non-credential conjunct or disjunct, a non-credential enclosing branch
+  (including the `else` of one), or a presence test (`!= ""`, `!= nil`)
+  makes the middleware or handler unknown with the reason "deny condition is
+  conjunctive, path-scoped or inverted".
+- A middleware with an exit that reaches next (gin: also a bare return or falling
+  off the end) without a deny, placed before a deny exit in source order, is
+  `unknown` with the reason "requests can pass before the credential check at
+  <file>:<line>" (the line of that exit), never `denies`. This covers the
+  OPTIONS, health-path and optional-auth shapes (`if tok == "" { next; return }`).
+  A pass inside an err branch stays the `fail_open` case. The check is positional:
+  it does not prove the pass is reachable.
+- A router served by more than one `http.Serve*` call is protected by a root
+  wrapper only when every serve call is wrapped with a denying middleware: a
+  bare serve is recorded as a root wrapper with an empty middleware list and
+  the route is unknown ("also served without the wrapper at <file>:<line>").
+  A bare default-mux serve (`ListenAndServe`, `ListenAndServeTLS`, `Serve` or
+  `ServeTLS` with a nil handler, or an `http.Server` literal whose Handler is unset
+  or nil) is recorded the same way on the router the package-level `http.HandleFunc`
+  routes use. A server value built outside the function that serves it is not
+  followed (a note is recorded).
+- In the degraded front end, credential taint follows source order, not the
+  control-flow graph (the helper runs the same algorithm over the same
+  source order; the parity test checks that the two do not disagree on safety).
+- Routers whose parent link cannot be followed (unlinked routers) with
+  middleware in the same framework make that framework's other routes
+  unknown, so they are reported as `REVIEW`; this is broad on purpose.
+- A chi router created with `With(...)` and passed to another function is
+  incomplete (unknown) in the degraded front end; the helper may resolve it to
+  protected.
+
+## Known misses in ownership facts (Plan 2)
+
+The taint facts label how an object lookup is tied to the caller (`identity`).
+`query` and `compare` mean an ownership check was found, so a wrong one hides a
+missing check. These shapes are still labelled `query` when they should be
+`unknown`:
+
+- Helper, `jinzhu/gorm` only: a raw SQL query chained through `.DB()` after a
+  lookup by id, such as `db.First(&d, id).DB().QueryRow("SELECT n FROM quota
+  WHERE owner_id = ?", uid)`. The unrelated filter is credited to the lookup.
+- Degraded front end only: `UPDATE ... SET ... FROM` in raw SQL, such as
+  `UPDATE docs SET x = 1 FROM users u WHERE docs.id = ? AND u.id = ?`. The
+  filter on the joined table is credited to the updated one.
+
+By design, a gorm condition never counts as an ownership filter: callbacks,
+sessions and shared handles can change the query out of sight, so the label is
+`unknown` even when the filter is right. Raw SQL counts only as one whole
+statement on one table with `column = placeholder` terms joined by `AND`.
 
 ## What still needs a human
 
-- **Ownership-check tracing** -- IDOR-001 flags the id-like param exists,
-  never whether the handler actually checks ownership.
-- **No global-auth-mechanism detection for either framework** -- unlike
-  Flask/FastAPI/Django/Express/Spring, there's no equivalent check here at
-  all. If auth is enforced entirely via a global middleware chain, **every
-  route without an explicit per-route indicator will be flagged**, and
-  you'll need to manually confirm the global mechanism's coverage yourself
-  -- there's no caveat auto-attached to the finding the way other languages
-  get.
-- **gin's `.Group()` prefix is unresolved** -- verify every gin route's
-  actual mounted path by hand if the codebase uses route groups; the
-  reported path may be missing a prefix.
-- **net/http's wrapped-middleware chains are unwrapped only at the
-  `HandleFunc(path, wrapper(handler))` call site itself** -- a chain built
-  as a separate statement first (`h := authMiddleware(handleCreateDB);
-  mux.Handle("/db", h)`) isn't traced back to it, and `mux.Handle` (as
-  opposed to `HandleFunc`) isn't recognized as a route registration at all;
-  check either pattern by hand if the codebase uses them.
-- **No SQL injection check** -- unlike Spring's SQLI-001, `fmt.Sprintf`-built
-  SQL isn't detected; trace it by hand. CMD-001/PATH-001/SSRF-001/
-  REDIRECT-001 *are* covered now -- see above.
-- **No CONFIG checks** for either -- no CORS-wildcard, no debug-mode
-  equivalent, no framework-version detection.
+- Ownership checks behind an id parameter whose flow is `REVIEW`, and routes whose data access is not modelled.
+- Every function listed as limited (a note names them with file and line): its flows are single-function REVIEW
+  flows, and a value that crosses it is REVIEW, so the sink must be read by hand.
+- A scan with `--allow-degraded` and no Go: every taint and object finding is `REVIEW`.
+- Auth enforced outside the code (gateway, reverse proxy, service mesh).
+- Routers the catalog does not know (listed in the model notes).
+- Findings marked `REVIEW`: name-matched, degraded or unproven.
+- CORS and configuration checks.

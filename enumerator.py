@@ -7,6 +7,7 @@ from pathlib import Path
 
 from checks.dnl import project
 import languages  # noqa: F401  (import triggers analyzer registration)
+from languages.go import model as go_model
 from core.models import ScanResult
 from core.owasp_web import tag_results
 from core.registry import get_analyzer
@@ -88,6 +89,11 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
     if language_name in _DOTNET_PACKAGES:
         # The analyzers route work to a framework that actually runs (see languages/dotnet/analyzers).
         project.get_model(target_path).cache.setdefault("running", {})[language_name] = list(frameworks)
+
+    if language_name == "go":
+        # Same fail-fast contract: PreflightError -> CLI exit 2.
+        go_model.prepare(target_path, allow_degraded).cache["enumerated"] = [
+            fw for fw in frameworks if get_analyzer(language_name, fw) is not None]
 
     if language_name == "sql":
         set_reporting(frameworks)   # the dialects that report: a hit is merged only with these
