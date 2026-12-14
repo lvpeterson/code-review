@@ -13,6 +13,7 @@ package ssair
 import (
 	"fmt"
 	"go/ast"
+	"go/token"
 	"go/types"
 	"sort"
 	"strings"
@@ -54,6 +55,53 @@ type Result struct {
 	Stubbed map[*types.Package]bool
 
 	src *load.Program
+	// cutNames holds every identifier of the source that was not built (see NamedInCutCode).
+	cutNames map[string]bool
+}
+
+// NamedInCutCode reports whether source that has no built body names name: a limited function, or a
+// package-level value of a package that lost some. Such code calls nothing in the program, so the callers of a
+// function it names are not fully known.
+func (r *Result) NamedInCutCode(name string) bool { return r.cutNames[name] }
+
+// indexCutCode fills cutNames. all holds the packages of which nothing was built.
+func (r *Result) indexCutCode(rc *rechecker, all map[*packages.Package]bool) {
+	r.cutNames = map[string]bool{}
+	limited := map[string]bool{}
+	for _, l := range r.Limited {
+		limited[l.Function] = true
+	}
+	add := func(n ast.Node) {
+		ast.Inspect(n, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				r.cutNames[id.Name] = true
+			}
+			return true
+		})
+	}
+	for _, u := range rc.order {
+		for _, f := range u.pkg.Syntax {
+			if tf := r.src.Fset.File(f.Pos()); tf == nil || r.src.TestFiles[tf.Name()] {
+				continue
+			}
+			for _, d := range f.Decls {
+				switch d := d.(type) {
+				case *ast.FuncDecl:
+					if d.Body != nil && (all[u.pkg] || limited[r.src.DeclID(u.pkg.PkgPath, d)]) {
+						add(d.Body)
+					}
+				case *ast.GenDecl:
+					if d.Tok == token.VAR && (all[u.pkg] || u.initCut > 0) {
+						for _, sp := range d.Specs {
+							for _, v := range sp.(*ast.ValueSpec).Values {
+								add(v)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 // hooks lets tests inject faults; the zero value is the production build.
@@ -132,6 +180,7 @@ func build(p *load.Program, h hooks) *Result {
 
 	fileReason := map[string]string{}
 	prunedIDs := map[string]bool{}
+	unbuilt := map[*packages.Package]bool{}
 	var limitedPkgs []string
 	var limitedPkgObjs []*packages.Package
 	for i, u := range rc.order {
@@ -167,6 +216,7 @@ func build(p *load.Program, h hooks) *Result {
 			}
 		}
 		if limited {
+			unbuilt[pkg] = u.fault != "" || failed[i] != "" || u.unbuildable || sp == nil
 			limitedPkgs = append(limitedPkgs, pkg.PkgPath)
 			limitedPkgObjs = append(limitedPkgObjs, pkg)
 		}
@@ -211,6 +261,7 @@ func build(p *load.Program, h hooks) *Result {
 			Function: f.ID, File: f.File, StartLine: f.StartLine, EndLine: f.EndLine, Reason: reason,
 		})
 	}
+	r.indexCutCode(rc, unbuilt)
 	// package-level initialisers of a limited package are not analysed either: list them per file
 	var inits []facts.Function
 	if len(limitedPkgObjs) > 0 { // PackageInitDecls() without packages means all of them

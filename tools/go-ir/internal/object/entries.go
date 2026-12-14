@@ -12,7 +12,8 @@ const maxEntryFuncs = 64 // functions followed above the start of the flow
 
 // entries lists the functions that can start a flow whose chains are all given: for each chain the function
 // the flow's data comes in at, and every function above it over the callers of the module. It is nil when the
-// list is not fully known: no chain, a function without a declaration, more than maxEntryFuncs functions.
+// list is not fully known: no chain, a function without a declaration, a function of the chains or above them
+// that source without a built body names (it may call it), more than maxEntryFuncs functions.
 func (fc *flowCtx) entries(chains [][]frame) (out []facts.FlowEntry) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -25,6 +26,11 @@ func (fc *flowCtx) entries(chains [][]frame) (out []facts.FlowEntry) {
 	seen := map[*ssa.Function]bool{}
 	var queue []*ssa.Function
 	for _, ch := range chains {
+		for _, f := range ch {
+			if fc.inCutCode(f.fn) {
+				return nil
+			}
+		}
 		s := chainStart(ch)
 		if s == nil {
 			return nil
@@ -41,7 +47,7 @@ func (fc *flowCtx) entries(chains [][]frame) (out []facts.FlowEntry) {
 		}
 		fn := queue[n]
 		id, _ := fc.c.r.DeclID(fn)
-		if id == "" {
+		if id == "" || fc.inCutCode(fn) {
 			return nil
 		}
 		callers, external, ok := fc.realCallers(fn)
@@ -78,6 +84,11 @@ func (fc *flowCtx) entries(chains [][]frame) (out []facts.FlowEntry) {
 		out = append(out, facts.FlowEntry{Function: id, Called: called[id]})
 	}
 	return out
+}
+
+// inCutCode reports whether source without a built body names fn, so that its callers are not all known.
+func (fc *flowCtx) inCutCode(fn *ssa.Function) bool {
+	return fn.Object() != nil && fc.c.r.NamedInCutCode(fn.Object().Name())
 }
 
 // realCallers lists the functions that call fn. A wrapper the compiler makes (a method value, a promoted or

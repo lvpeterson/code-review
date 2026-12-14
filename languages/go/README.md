@@ -149,8 +149,16 @@ functions are named in the notes too, with those that gave no flows marked "not 
   false finding when the owner filter is added by a query builder that keeps its conditions in fields, when the
   administrator test compares a role string (`c.GetString("role") != "admin"`), or when the administrator
   middleware cannot be tied to every function that starts the flow.
-- An administrator route is matched by the middleware name. If the same handler is also registered for everyone
-  through a table loop the scanner cannot resolve, the finding is `REVIEW` with the administrator text.
+- An administrator route is matched by the middleware name, and its handler must be resolved to the function. The
+  finding is `REVIEW` with the administrator text, although others can start the flow too, when the same function
+  is also registered for everyone in a way the scanner cannot resolve (a table loop, a variable, a registration
+  helper, a registry), when a public handler passes it as a value to code outside the module
+  (`http.StripPrefix("/x", http.HandlerFunc(a.GetDoc)).ServeHTTP(w, r)`), or when a function cut for type errors
+  calls it under another name (a function kept in a field). The finding stays definite, although only
+  administrators reach the data, when the handler is a `ServeHTTP` method or not resolved, or when a function
+  cut for type errors names a function of the flow (the one that registers the routes does).
+- When a package-level variable without a declared type loses its only value to a type error, the type check of
+  its package can fail: all its functions are then limited (`types unresolved`) and judged by the front end.
 - A sink the helper proved safe through all its callers can still be `REVIEW`: the front end runs over every
   function and keeps its unproven flows where the helper has none at that sink. In the synthetic taint apps no
   safe sink gets such a REVIEW (a test pins the count at 0 per app).

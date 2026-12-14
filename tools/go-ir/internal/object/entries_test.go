@@ -122,3 +122,61 @@ func PublicDoc(c *gin.Context) { TxDoc(c) }
 		}
 	}
 }
+
+// A function whose body was cut for type errors has no calls in the program: when its source names a function
+// of the walk, the entries are not known.
+func TestFlowEntriesWithACutCaller(t *testing.T) {
+	const head = `type API struct{}
+func (a *API) GetDoc(c *gin.Context) { a.load(c) }
+func (a *API) load(c *gin.Context) {
+	var cf Conf
+	db.First(&cf, c.Param("id"))
+}
+func Reg(r *gin.Engine, a *API) { r.GET("/docs/:id", a.GetDoc) }
+`
+	cases := map[string]struct{ extra, want string }{
+		"no_cut_function":     {"", "none GetDoc:false,load:true"},
+		"cut_public_caller":   {"func (a *API) PublicDoc(c *gin.Context) { metrics.Inc(\"x\"); a.load(c) }\n", "none -"},
+		"cut_handler_caller":  {"func PublicDoc(c *gin.Context) { metrics.Inc(\"x\"); (&API{}).GetDoc(c) }\n", "none -"},
+		"cut_package_literal": {"var PublicDoc gin.HandlerFunc = func(c *gin.Context) { metrics.Inc(\"x\"); (&API{}).load(c) }\n", "none -"},
+		"cut_caller_below_the_source": {`func (a *API) UserDelete(c *gin.Context) { metrics.Inc("x"); a.remove(c.Param("id")) }
+`, "none -"},
+		"cut_and_unrelated": {"func Other(c *gin.Context) { metrics.Inc(\"x\"); c.Status(200) }\n", "none GetDoc:false,load:true"},
+	}
+	for name, c := range cases {
+		dir := t.TempDir()
+		head := head
+		if name == "cut_caller_below_the_source" {
+			head = `type API struct{}
+func (a *API) AdminDelete(c *gin.Context) { a.remove(c.Param("id")) }
+func (a *API) remove(id string) { db.Delete(&Conf{}, id) }
+func Reg(r *gin.Engine, a *API) { r.DELETE("/docs/:id", a.AdminDelete) }
+`
+		}
+		src := strings.Replace(weakHead, "import (", "import (\n\t\"example.org/none/metrics\"", 1) + head + c.extra
+		if !strings.Contains(c.extra, "metrics") {
+			src = weakHead + head
+		}
+		writeTree(t, dir, map[string]string{
+			"go.mod":  "module example.test/weak\n\ngo 1.26\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n\tgorm.io/gorm v1.25.12\n)\n",
+			"main.go": src,
+		})
+		got := ""
+		for _, fl := range runDir(t, dir).res.Flows {
+			if fl.Class != "object_id" || fl.Identity == nil {
+				continue
+			}
+			var es []string
+			for _, e := range fl.Entries {
+				es = append(es, fmt.Sprintf("%s:%v", short(&e.Function), e.Called))
+			}
+			got = *fl.Identity + " " + strings.Join(es, ",")
+			if len(es) == 0 {
+				got += "-"
+			}
+		}
+		if got != c.want {
+			t.Errorf("%s: entries = %s, want %s", name, got, c.want)
+		}
+	}
+}
