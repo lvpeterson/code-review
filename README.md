@@ -69,6 +69,12 @@ to be unauthenticated" doesn't mean "safe to have no ownership check" or
 severity exists anywhere in the scan -- for wiring this into CI so a build
 actually fails on new findings instead of just printing them.
 
+A language that is present but uses no framework this scanner knows gets no
+framework rules. Every report then carries one `LANG-COV-001` finding for that
+language (medium, `REVIEW`), so a scan that analysed nothing does not look
+clean, and `--fail-on medium` or stricter fails on it. A few stray scripts or
+static `.js` files beside a covered application are enough to raise it.
+
 ### `--sarif`: for GitHub Code Scanning / VS Code's SARIF Viewer
 
 Writes every finding across the whole scan (route-tied and project-wide
@@ -164,6 +170,7 @@ core/
   allowlist.py                 --allow-path glob suppression of AUTH-001
   rulescan.py                  line-regex rule engine + comment masking for the file-oriented (no-route) analyzers
   owasp_isr.py                 check id -> OWASP Top 10 Infrastructure Security Risks (2024) category
+  coverage.py                  LANG-COV-001 -- a language that is present but that no analyzer covers
   owasp_web.py                 check id -> OWASP Web 2025 / Web 2021 / API 2023 categories + the central tag_results() fill
 checks/                    heuristics that build Finding objects from Route data
   idor.py                    IDOR-001 -- id-like path or query/body params (all languages)

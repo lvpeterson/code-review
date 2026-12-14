@@ -8,6 +8,7 @@ from pathlib import Path
 from checks.dnl import project
 import languages  # noqa: F401  (import triggers analyzer registration)
 from languages.go import model as go_model
+from core.coverage import not_analysed
 from core.models import ScanResult
 from core.owasp_web import tag_results
 from core.registry import get_analyzer
@@ -74,12 +75,21 @@ def _enumerate(target_path, force_language, force_framework, allow_degraded) -> 
     return results
 
 
+def _report_not_analysed(results: list[ScanResult], target_path: Path, language_name: str,
+                         framework: str | None = None) -> None:
+    """Put the skip in the results: the console line alone leaves every report file empty."""
+    result = not_analysed(target_path, language_name, framework)
+    if result is not None:
+        results.append(result)
+
+
 def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str], results: list[ScanResult],
                     allow_degraded: bool = False, prepared: bool = False) -> bool:
     """Run the analyzers of one language. Returns True when the shared .NET model is
     prepared (here or by an earlier call), so the caller does not prepare it again."""
     if not frameworks:
         print(f"[{language_name}] language detected but no known framework matched -- skipping deep-dive")
+        _report_not_analysed(results, target_path, language_name)
         return False
 
     if language_name in _DOTNET_PACKAGES and not prepared:
@@ -102,6 +112,7 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
         analyzer_cls = get_analyzer(language_name, framework)
         if analyzer_cls is None:
             print(f"[{language_name}/{framework}] detected but no analyzer registered yet")
+            _report_not_analysed(results, target_path, language_name, framework)
             continue
 
         analyzer = analyzer_cls(target_path)
