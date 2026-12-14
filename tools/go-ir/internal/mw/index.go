@@ -92,7 +92,7 @@ func indexOf(prog *load.Program) *progIndex {
 func buildIndex(prog *load.Program) *progIndex {
 	ix := &progIndex{byBody: map[*ast.BlockStmt]*unit{}, byObj: map[*types.Func]*unit{},
 		byName: map[string]map[string]*unit{}}
-	for _, p := range prog.Packages {
+	for _, p := range prog.Variants() {
 		for _, f := range p.Syntax {
 			tf := prog.Fset.File(f.Pos())
 			if tf == nil || prog.TestFiles[tf.Name()] {

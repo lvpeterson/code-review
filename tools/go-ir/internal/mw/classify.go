@@ -85,6 +85,8 @@ func Classify(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *
 		return Result{"unknown", an.readsCreds, "deny exit not conditioned on request data"}
 	case an.early != "":
 		return Result{"unknown", an.readsCreds, an.early}
+	case (an.nextFound || framework == "gin") && a.deniesBelow(a.u, a.u.body, maxDenyDepth, map[*unit]int{}):
+		return Result{"unknown", an.readsCreds, "a helper further down may deny"}
 	case an.nextFound || framework == "gin":
 		return Result{"never_denies", an.readsCreds, ""}
 	}
@@ -603,15 +605,18 @@ func (a *analyzer) denyValue(sel *ast.SelectorExpr) bool {
 
 // calleeTarget resolves the declaration a call reaches: through the types when
 // they resolve (any package of the program), else by name in the same package.
-func (a *analyzer) calleeTarget(call *ast.CallExpr) *unit {
-	pkgPath := ""
-	if a.u.pkg != nil {
-		pkgPath = a.u.pkg.PkgPath
+func (a *analyzer) calleeTarget(call *ast.CallExpr) *unit { return a.targetFrom(a.u, call) }
+
+// targetFrom is calleeTarget for a call written in from.
+func (a *analyzer) targetFrom(from *unit, call *ast.CallExpr) *unit {
+	pkgPath, info := "", from.info()
+	if from.pkg != nil {
+		pkgPath = from.pkg.PkgPath
 	}
 	byName := func(name string) *unit { return a.idx.byName[pkgPath][name] }
 	switch f := call.Fun.(type) {
 	case *ast.Ident:
-		if obj := a.info.Uses[f]; obj != nil {
+		if obj := info.Uses[f]; obj != nil {
 			if fn, ok := obj.(*types.Func); ok {
 				return a.idx.byObj[fn.Origin()]
 			}
@@ -619,26 +624,52 @@ func (a *analyzer) calleeTarget(call *ast.CallExpr) *unit {
 		}
 		return byName(f.Name)
 	case *ast.SelectorExpr:
-		if sel := a.info.Selections[f]; sel != nil {
+		if sel := info.Selections[f]; sel != nil {
 			if fn, ok := sel.Obj().(*types.Func); ok {
 				return a.idx.byObj[fn.Origin()]
 			}
 			return nil
 		}
-		if obj := a.info.Uses[f.Sel]; obj != nil {
+		if obj := info.Uses[f.Sel]; obj != nil {
 			if fn, ok := obj.(*types.Func); ok {
 				return a.idx.byObj[fn.Origin()]
 			}
 			return nil
 		}
 		if id, ok := f.X.(*ast.Ident); ok {
-			if _, imp := a.imports[id.Name]; imp {
+			if _, imp := from.file.imports[id.Name]; imp {
 				return nil
 			}
 		}
 		return byName(f.Sel.Name)
 	}
 	return nil
+}
+
+// maxDenyDepth is how many calls below a middleware a deny is looked for.
+const maxDenyDepth = 4
+
+// deniesBelow: some function reached from n by at most depth calls holds a deny call (those of the middleware
+// itself are modelled). It proves nothing about when the deny happens; it only says that "never denies" is not
+// proven. seen holds the calls left when a function was last looked at.
+func (a *analyzer) deniesBelow(u *unit, n ast.Node, depth int, seen map[*unit]int) bool {
+	found := false
+	ast.Inspect(n, func(x ast.Node) bool {
+		call, ok := x.(*ast.CallExpr)
+		if !ok || found {
+			return !found
+		}
+		if u != a.u && a.isDenyCall(call, u.file, u.info()) {
+			found = true
+			return false
+		}
+		if t := a.targetFrom(u, call); t != nil && t.body != nil && t != a.u && depth > seen[t] {
+			seen[t] = depth
+			found = a.deniesBelow(t, t.body, depth-1, seen)
+		}
+		return !found
+	})
+	return found
 }
 
 // calleeDenies: 0 the callee does not deny, 1 every path of the callee denies,

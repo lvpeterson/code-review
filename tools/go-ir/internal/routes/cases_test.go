@@ -665,3 +665,26 @@ func TestNetHTTPConditionalHandlerKeepsBareDefaultMuxServe(t *testing.T) {
 		}
 	}
 }
+
+// A package with tests is loaded twice, with two sets of objects. A handler of such a package is still its
+// declaration; a function outside the module and an interface method are no declaration.
+func TestHandlerOfAPackageWithTestsIsResolved(t *testing.T) {
+	r := app(t, "nethttp", map[string]string{
+		"go.mod":          "module example.test/twice\n\ngo 1.26\n",
+		"api/api.go":      "package api\n\nimport \"net/http\"\n\ntype API struct{}\n\nfunc (a *API) GetDoc(w http.ResponseWriter, r *http.Request) {}\nfunc Plain(w http.ResponseWriter, r *http.Request) {}\n",
+		"api/api_test.go": "package api\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { Plain(nil, nil) }\n",
+		"main.go": "package main\n\nimport (\n\t\"net/http\"\n\t\"net/http/pprof\"\n\n\t\"example.test/twice/api\"\n)\n\n" +
+			"type getter interface{ GetDoc(http.ResponseWriter, *http.Request) }\n\n" +
+			"func main() {\n\ta := &api.API{}\n\tvar g getter = a\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"/m\", a.GetDoc)\n" +
+			"\tmux.HandleFunc(\"/f\", api.Plain)\n\tmux.HandleFunc(\"/i\", g.GetDoc)\n\tmux.HandleFunc(\"/p\", pprof.Index)\n\thttp.ListenAndServe(\":1\", mux)\n}\n",
+	})
+	for path, want := range map[string]string{"/m": "(example.test/twice/api.API).GetDoc", "/f": "example.test/twice/api.Plain", "/i": "", "/p": ""} {
+		got := ""
+		if h := routeByPath(t, r, path).Handler; h != nil {
+			got = *h
+		}
+		if got != want {
+			t.Errorf("%s: handler = %q, want %q", path, got, want)
+		}
+	}
+}

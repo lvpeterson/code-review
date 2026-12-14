@@ -1207,3 +1207,41 @@ func normal(c *gin.Context) {
 		t.Fatalf("normal = %+v, want denies", got)
 	}
 }
+
+// A middleware whose helpers deny further down, or in a condition, is not proven to never deny.
+func TestMiddlewareThatDeniesSeveralCallsDownIsUnknown(t *testing.T) {
+	w := build(t, "gin", map[string]string{"main.go": `package main
+
+import "github.com/gin-gonic/gin"
+
+type Auth struct{}
+
+func (a *Auth) RequireAdmin(c *gin.Context) { a.evaluateOr401(c) }
+func (a *Auth) OptionalAdmin(c *gin.Context) {
+	if !a.evaluate(c) {
+		c.Next()
+	}
+}
+func (a *Auth) evaluateOr401(c *gin.Context) {
+	if !a.evaluate(c) {
+		a.abort401(c)
+	}
+}
+func (a *Auth) evaluate(c *gin.Context) bool {
+	if c.GetHeader("X-Origin") != "" {
+		a.abort401(c)
+		return true
+	}
+	return c.GetHeader("Authorization") != ""
+}
+func (a *Auth) abort401(c *gin.Context) { c.AbortWithStatus(401) }
+func (a *Auth) Loop(c *gin.Context)     { a.ping(c) }
+func (a *Auth) ping(c *gin.Context)     { a.pong(c) }
+func (a *Auth) pong(c *gin.Context)     { a.ping(c) }
+
+func main() {}
+`})
+	want(t, w.classify(t, "RequireAdmin", "gin"), "unknown", false, "a helper further down may deny")
+	want(t, w.classify(t, "OptionalAdmin", "gin"), "unknown", false, "a helper further down may deny")
+	want(t, w.classify(t, "Loop", "gin"), "never_denies", false, "")
+}

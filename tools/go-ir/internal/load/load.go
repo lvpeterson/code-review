@@ -24,6 +24,12 @@ import (
 	"github.com/appsec-review/go-ir/internal/stubs"
 )
 
+// Variants lists the loaded packages with the plain variants first. A package with tests is there twice, with
+// two sets of syntax and type objects; a reference from another package names an object of the plain one.
+func (p *Program) Variants() []*packages.Package {
+	return append(append([]*packages.Package{}, p.Plain...), p.Packages...)
+}
+
 // Program is the result of loading every module under a root. It must not be
 // copied by value after first use (Aux holds a lock).
 type Program struct {

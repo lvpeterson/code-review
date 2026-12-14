@@ -228,7 +228,10 @@ func (s *scan) note(format string, args ...any) {
 // indexing
 
 func (s *scan) index() {
-	for _, p := range s.prog.Packages {
+	for _, p := range s.prog.Variants() {
+		if _, dup := s.pkgByPath[p.PkgPath]; dup {
+			continue
+		}
 		pi := &pkgInfo{path: p.PkgPath, info: p.TypesInfo, byName: map[string]*funcInfo{},
 			methods: map[string][]*funcInfo{}, typ: p.Types, pp: p}
 		if pi.info == nil {
@@ -245,9 +248,6 @@ func (s *scan) index() {
 			s.fileByTok[tf.Name()] = fi
 		}
 		if len(pi.files) == 0 {
-			continue
-		}
-		if _, dup := s.pkgByPath[pi.path]; dup {
 			continue
 		}
 		s.pkgs = append(s.pkgs, pi)
