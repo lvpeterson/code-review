@@ -1,4 +1,4 @@
-"""Go crypto and TLS configuration rules: GO-CRY-003, 005, 006, 007, 008.
+"""Go crypto and TLS configuration rules: GO-CRY-001 to 008.
 
 The rules read the watch facts (``calls`` and ``composites``) and never skip one because a type did not resolve.
 A finding is definite (``confidence=None``) only when the fact was resolved by the type checker or the deciding
@@ -14,7 +14,7 @@ from core.models import Finding
 from languages.go import watch
 from languages.go.facts import CallFact, CompositeFact, Value
 from languages.go.model import GoModel
-from languages.go.tables import _tokens, load_tables
+from languages.go.tables import _tokens, load_tables, pkg_candidates
 
 REVIEW = watch.REVIEW
 
@@ -363,6 +363,147 @@ def _check_hashing(model: GoModel) -> list[Finding]:
     return out
 
 
+# -- weak hashes ------------------------------------------------------------------------------------------------
+_HASH_SENSITIVE = frozenset({"password", "passwd", "pwd", "passphrase", "token", "tokens", "signature", "sig",
+                             "secret", "credential", "credentials", "otp", "apikey"})
+_HASH_BENIGN = frozenset({"etag", "checksum", "cache", "fingerprint", "dedupe", "dedup", "gravatar", "avatar",
+                          "integrity"})
+_RAND_TOKENS = frozenset({"token", "id", "key", "nonce", "password", "passwd", "pwd", "secret", "otp", "salt", "uuid",
+                          "guid", "session", "csrf", "sid", "apikey", "credential", "iv"})
+
+
+def _name_tokens(names) -> set[str]:
+    out: set[str] = set()
+    for n in names:
+        out.update(_tokens(n))
+    return out
+
+
+def _fn_name(c) -> str:
+    """The last element of the enclosing function's name (``pkg.(*T).newToken`` gives ``newToken``)."""
+    return (c.function or "").rpartition(".")[2]
+
+
+def _sensitive_in(names, vocab) -> list[str]:
+    return [n for n in names if vocab & set(_tokens(n))]
+
+
+def _check_hashes(model: GoModel) -> list[Finding]:
+    out: list[Finding] = []
+    unclassified: dict[tuple, CallFact] = {}
+    for c in watch.calls_for(model, "GO-CRY-001"):
+        what = f"{c.pkg.rpartition('/')[2]}.{c.name}"
+        direct = [n for a in c.args for n in a.names] + list(c.assigned_to)
+        hit = _sensitive_in(direct, _HASH_SENSITIVE)
+        fn_hit = _sensitive_in([_fn_name(c)], _HASH_SENSITIVE) if not hit else []
+        if hit or fn_hit:
+            algo = "MD5" if c.pkg == "crypto/md5" else "SHA1"
+            title = f"{algo} used for a password, token or signature"
+            where = f"a value named `{hit[0]}`" if hit else f"the function `{_fn_name(c)}`, whose name suggests it"
+            detail = (f"`{what}` hashes {where}; {algo} is broken for this use (collisions, fast brute force). Use "
+                      f"HMAC-SHA-256 or SHA-256 for tokens and signatures and bcrypt, scrypt or argon2 for passwords.")
+            conf = None if (c.resolution == "type" and hit) else REVIEW
+            note = ("" if conf is None else
+                    " It is REVIEW because the call was matched by import path and name only." if c.resolution != "type"
+                    else " It is REVIEW because only the name of the enclosing function suggests a password, token or signature.")
+            out.append(_make("GO-CRY-001", "medium", title, detail, c, conf, note))
+            continue
+        if _name_tokens(direct + [_fn_name(c)]) & _HASH_BENIGN:
+            continue
+        key = (c.file, c.function) if c.function else (c.file, c.line)
+        unclassified.setdefault(key, c)
+    for c in unclassified.values():
+        algo = "MD5" if c.pkg == "crypto/md5" else "SHA1"
+        out.append(_make("GO-CRY-001", "low", f"{algo} used (purpose not known)",
+                         f"`{c.pkg.rpartition('/')[2]}.{c.name}` is used in `{_fn_name(c) or 'package scope'}` and the "
+                         f"scanner could not tell what it is for. It is fine for an ETag or a cache key, and not for a "
+                         f"password, token or signature. REVIEW: check what the hash protects.", c, REVIEW))
+    return out
+
+
+# -- math/rand --------------------------------------------------------------------------------------------------
+def _check_rand(model: GoModel) -> list[Finding]:
+    out: list[Finding] = []
+    for c in watch.calls_for(model, "GO-CRY-002"):
+        direct = list(c.assigned_to)
+        if c.name in ("Read", "Shuffle", "Perm"):
+            direct += [n for a in c.args for n in a.names]
+        hit = _sensitive_in(direct, _RAND_TOKENS)
+        fn_hit = [] if hit else _sensitive_in([_fn_name(c)], _RAND_TOKENS)
+        if not hit and not fn_hit:
+            continue
+        what = f"{c.pkg.rpartition('/')[2]}.{c.name}" if not c.recv else f"(*rand.Rand).{c.name}"
+        where = f"`{hit[0]}`" if hit else f"the function `{_fn_name(c)}`"
+        conf = None if c.resolution == "type" else REVIEW
+        out.append(_make("GO-CRY-002", "medium", "math/rand used for a token, id or key",
+                         f"`{what}` is a predictable generator, and its value goes to {where}. Anyone who sees a few "
+                         f"outputs can predict the next ones. Use crypto/rand for tokens, ids, keys, nonces, "
+                         f"passwords, one-time codes and salts.", c, conf,
+                         " It is REVIEW because the call was matched by import path and name only; the type checker "
+                         "did not resolve it."))
+    return out
+
+
+# -- hardcoded keys ---------------------------------------------------------------------------------------------
+_KEY_CALLS = {                      # (pkg, recv, name) -> (argument index, title, what the key is for)
+    ("crypto/aes", None, "NewCipher"): (0, "Hardcoded encryption key (aes.NewCipher)", "an AES key"),
+    ("crypto/hmac", None, "New"): (1, "Hardcoded HMAC key (hmac.New)", "an HMAC key"),
+    ("golang.org/x/crypto/chacha20poly1305", None, "New"): (0, "Hardcoded encryption key (chacha20poly1305)", "a ChaCha20-Poly1305 key"),
+    ("golang.org/x/crypto/chacha20poly1305", None, "NewX"): (0, "Hardcoded encryption key (chacha20poly1305)", "a ChaCha20-Poly1305 key"),
+    ("github.com/golang-jwt/jwt", "Token", "SignedString"): (0, "Hardcoded JWT signing key (SignedString)", "a JWT signing key"),
+    ("github.com/dgrijalva/jwt-go", "Token", "SignedString"): (0, "Hardcoded JWT signing key (SignedString)", "a JWT signing key"),
+}
+_BYTES_LITERAL = re.compile(r'^(?:\[\]byte|string)\(\s*(?:"(?:[^"\\\n]|\\.)*"|`[^`]*`)\s*\)$')
+
+
+def _key_row(c: CallFact):
+    for (pkg, recv, name), row in _KEY_CALLS.items():
+        if c.name == name and (c.recv or None) == recv and pkg in pkg_candidates(c.pkg or ""):
+            return row
+    return None
+
+
+def _written_here(v: Value) -> bool:
+    return watch._is_literal(v) or bool(_BYTES_LITERAL.match(v.text.strip()))
+
+
+def _hardcoded(v: Value) -> tuple[bool, str]:
+    """(True, redacted description of the value) when ``v`` is a constant key."""
+    if v.const is not None:
+        return True, watch.redact(v.const)
+    if v.kind == "composite" and v.items and all(i.const is not None for i in v.items):
+        return True, f"a byte list of {len(v.items)} constant values"
+    return False, ""
+
+
+def _check_keys_hardcoded(model: GoModel) -> list[Finding]:
+    degraded = bool(model.degraded)
+    out = []
+    seen: set[tuple] = set()
+    for c in watch.calls_for(model, "GO-CRY-004"):
+        row = _key_row(c)
+        if row is None or (c.file, c.line, c.name, c.closure_line) in seen:
+            continue        # the front end gives one fact per candidate receiver package (golang-jwt and jwt-go)
+        seen.add((c.file, c.line, c.name, c.closure_line))
+        idx, title, what = row
+        v = _arg(c, idx)
+        if v is None or v.kind == "nil":
+            continue
+        is_const, shown_value = _hardcoded(v)
+        if not is_const:
+            continue
+        spot = _written_here(v) or (v.kind == "composite" and all(_written_here(i) or watch._is_literal(i) for i in v.items))
+        conf = None if (c.resolution == "type" or (not degraded and spot)) else REVIEW
+        out.append(_make("GO-CRY-004", "high", title,
+                         f"`{c.name}` is given {what} that is a constant in the source ({watch.shown(v)}; {shown_value}). "
+                         f"Anyone with the code or the binary has the key. Load it from the environment or a secret "
+                         f"store at start-up.", c, conf,
+                         " It is REVIEW because the call was matched by import path and name only and the key is not a "
+                         "literal written at that spot."))
+    return out
+
+
 def check_project(model: GoModel) -> list[Finding]:
-    """Findings of GO-CRY-003, 005, 006, 007 and 008 over the whole project."""
-    return _check_tls(model) + _check_cipher(model) + _check_keys(model) + _check_hashing(model)
+    """Findings of GO-CRY-001 to 008 over the whole project."""
+    return (_check_hashes(model) + _check_rand(model) + _check_keys_hardcoded(model)
+            + _check_tls(model) + _check_cipher(model) + _check_keys(model) + _check_hashing(model))

@@ -121,9 +121,28 @@ that spot in a run that is not degraded; anything else is `REVIEW` with the reas
 - **GO-CRY-008** (medium) -- bcrypt cost below 10, scrypt N below 32768, argon2 memory below 19456 KiB, and
   `sha256`/`sha512` `Sum*` of a value named like a password.
 
+- **GO-CRY-001** (medium) -- `md5.Sum`, `md5.New`, `sha1.Sum`, `sha1.New` whose argument or assigned name holds a
+  password, token or signature word. A call that names only an ETag, checksum, cache key or fingerprint is not
+  reported. Any other md5 or sha1 use is one `REVIEW` finding per function, at low severity; a function whose own name
+  suggests a password or token is `REVIEW` at medium.
+- **GO-CRY-002** (medium) -- `math/rand` and `math/rand/v2` calls (functions and `*rand.Rand` methods) whose assigned
+  name, or whose enclosing function name, holds token, id, key, nonce, password, secret, otp, salt, uuid, session or
+  csrf (and the argument of `Read`, `Shuffle` and `Perm`). `shuffleCards` or a dice roll is not reported.
+- **GO-CRY-004** (high) -- `aes.NewCipher`, `hmac.New` (key is argument 1), `chacha20poly1305.New` and `NewX`, and a
+  JWT `Token.SignedString` (golang-jwt and jwt-go) given a constant key: a literal, `[]byte("...")`, a named constant,
+  a package-level `[]byte` that is set once, or a list of constant bytes. A key from `os.Getenv` or a function
+  parameter is not reported. The description gives the first 2 characters and the length of the key, never the key.
+
 Every setting of a field is judged on its own. An unsafe setting that a later assignment to the same variable seems
 to undo is reported at `REVIEW` (the assignment may be on another path). Two closures of one function never share a
 variable. Web 2025 / 2021 / API: GO-CRY-003, 005, 007, 008 map to A04 / A02 / none; GO-CRY-006 to A08 / A08 / API10.
+
+Known gaps (hashes, randomness and keys): a key that is a local variable holding a literal
+(`key := []byte("...")` inside the function), a key passed in as a function parameter (the caller's constant is not
+followed), a key built by a function, a hash fed through `h.Write` after `md5.New()` (reported only as `REVIEW`),
+a `math/rand` value stored in a field (`s.Token = fmt.Sprint(rand.Int())`) in a function that is not named for it, and
+keys given to other JWT or cipher libraries. Weak hashes in packages other than md5 and sha1 (for example `crc32` for
+a signature) are not looked at.
 
 Known gaps: `MaxVersion` below TLS 1.2, `PreferServerCipherSuites`, `x509` verification options other than the two
 above, `sha256.New()` fed a password through `Write`, other plain hashes (md5, sha1) used for passwords, pbkdf2
@@ -131,6 +150,25 @@ iteration counts, and an IV or nonce built by a counter or another function (rep
 `io.ReadFull` is a watched call and the producers treat a watched call as read-only, so a package-level `[]byte`
 that holds a constant initialiser and is later filled only by `io.ReadFull` is still read as that constant (a
 possible false positive, never a miss).
+
+## Configuration rules: credentials (`rules_session.py`)
+
+- **GO-SEC-001** (high) -- a constant string stored under a credential-like name (`watch.secret_names`: password,
+  secret, token, apikey, privatekey, signingkey, hmackey, dsn and the like): a package, local or `const` value, a struct
+  field in a literal, a key of a `map[string]...` literal, or a connection string with a password in it
+  (`://user:pass@`, `user:pass@tcp(...)`, `user=... password=...`) given to `sql.Open`, `sqlx`, `pgx` or a gorm driver.
+  The description names the variable and shows the first 2 characters and the length of the value, never the value.
+  Placeholders are not reported (`""`, `<password>`, `${VAR}`, `xxxx`, `changeme`, the shared test in
+  `checks.secrets.is_placeholder`). The names card, ssn, cookie and authorization exist for the logging rule and are
+  ignored here. A name that ends in a word that describes a secret (`passwordField`, `tokenURL`, `secretName`) is not
+  reported. A value that looks like an environment variable name (`DB_PASSWORD`) or a sentence is `REVIEW`. A `dsn`
+  value is reported only when it holds a password, and a DSN constant that is also passed to `sql.Open` is reported
+  once, where it is declared. Values in `_test.go` files never arrive. Web 2025 / 2021 / API: A07 / A07 / API2.
+
+Known gaps (credentials): `m["password"] = "x"` (an index assignment is not an assignment fact), a credential built
+by concatenation or `fmt.Sprintf` with a literal part, a credential in a struct literal of an unkeyed field, a key
+that is only named in a comment, and a hardcoded token whose name has no credential word (`Authorization` is
+ignored on purpose). A password a name-suffix rule hides (`passwordName`) is not seen.
 
 ## Stubs and limited functions
 

@@ -1,0 +1,86 @@
+[
+ {
+  "rule": "GO-SEC-001",
+  "file": "main.go",
+  "line": 17,
+  "confidence": null
+ },
+ {
+  "rule": "GO-SEC-001",
+  "file": "main.go",
+  "line": 21,
+  "confidence": null
+ },
+ {
+  "rule": "GO-SEC-001",
+  "file": "main.go",
+  "line": 29,
+  "confidence": null
+ },
+ {
+  "rule": "GO-SEC-001",
+  "file": "main.go",
+  "line": 30,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CRY-001",
+  "file": "main.go",
+  "line": 35,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CRY-001",
+  "file": "main.go",
+  "line": 38,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-CRY-002",
+  "file": "main.go",
+  "line": 43,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CRY-002",
+  "file": "main.go",
+  "line": 51,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CRY-004",
+  "file": "main.go",
+  "line": 56,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CRY-004",
+  "file": "main.go",
+  "line": 59,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CRY-004",
+  "file": "main.go",
+  "line": 60,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CRY-004",
+  "file": "main.go",
+  "line": 62,
+  "confidence": null
+ },
+ {
+  "rule": "GO-SEC-001",
+  "file": "main.go",
+  "line": 67,
+  "confidence": null
+ },
+ {
+  "rule": "GO-SEC-001",
+  "file": "main.go",
+  "line": 70,
+  "confidence": null
+ }
+]

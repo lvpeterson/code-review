@@ -107,3 +107,29 @@ def objects_by_var(composites: list[CompositeFact]) -> dict[VarKey, dict[str, Va
     """The fields of one value, merged by ``(file, function, closure_line, var)``: the last setting of a field wins
     (``cfg := &tls.Config{}; cfg.InsecureSkipVerify = true``). A fact with no variable is not merged."""
     return {k: {f: sets[-1][0] for f, sets in fields.items()} for k, fields in facts_by_var(composites).items()}
+
+
+def map_composites(model: GoModel) -> list[CompositeFact]:
+    """The composite facts of ``map[string]...`` literals (the producers emit only those with a secret-named key).
+    They carry no ``watch.types`` row, so ``composites_for`` never returns them."""
+    return [c for c in model.facts.composites if c.type_name == "map"]
+
+
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+
+def redact(value: object) -> str:
+    """A secret for a description: its first 2 characters and its length, never the value. A value of 2 characters
+    or fewer shows no characters at all."""
+    s = str(value)
+    head = f"starts with `{s[:2]}`, " if len(s) > 2 else ""
+    return f"{head}{len(s)} characters"
+
+
+def shown(v: Value) -> str:
+    """How to name an expression in a description without printing a secret: its text when that is only a name (an
+    identifier or a selector), else a generic phrase (the text of a literal would be the secret)."""
+    t = v.text.strip()
+    if _IDENT.match(t) and v.kind != "nil":
+        return f"`{t}`"
+    return "a literal expression" if v.const is not None else "an expression"

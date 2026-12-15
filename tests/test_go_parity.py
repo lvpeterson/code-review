@@ -25,7 +25,7 @@ EXPECTED_DEGRADED = {
     "nogomod": "load failed",
 }
 # Apps whose fixture declares no routes at all (verified against the helper facts).
-EXPECTED_NO_ROUTES = {"broken", "config_crypto", "newergo", "nodots", "nogomod", "watch_shapes", "workspace", "wsfail"}
+EXPECTED_NO_ROUTES = {"broken", "config_crypto", "config_secrets", "newergo", "nodots", "nogomod", "watch_shapes", "workspace", "wsfail"}
 # Apps whose route states are fixed by hand, by full path (both producers must give them).
 EXPECTED_STATES = {
     # one mux (and a mounted sub-mux) served both wrapped and bare; a second mux only wrapped
