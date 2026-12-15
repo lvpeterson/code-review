@@ -379,6 +379,18 @@ def test_f4_an_unmatched_receiver_with_mixed_parsers_in_the_file_is_review(findi
     one(findings, 11, "GO-JWT-001", "REVIEW", "parser_unmatched.go")
 
 
+def test_f4_a_variable_reassigned_in_the_function_is_not_matched_to_one_parser(findings):
+    one(findings, 8, "GO-JWT-001", "REVIEW", "parser_reassigned.go")   # p was built safe, then p = q (unsafe)
+
+
+def test_f4_a_variable_assigned_in_both_branches_is_not_matched_to_one_parser(findings):
+    one(findings, 10, "GO-JWT-001", "REVIEW", "parser_branches.go")    # the else branch is safe, the if branch is not
+
+
+def test_f4_a_variable_assigned_once_still_matches_its_safe_parser(findings):
+    none_at(findings, 6, "GO-JWT-001", "parser_single.go")
+
+
 def _run_with(resolution, degraded, lines):
     facts = _facts()
     facts.calls = [replace(c, resolution=resolution) if c.line in lines and c.file == "session.go" else c

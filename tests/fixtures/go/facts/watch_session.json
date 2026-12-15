@@ -3177,6 +3177,265 @@
    "function": "x.f",
    "closure_line": null,
    "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [
+    {
+     "kind": "other",
+     "text": "jwt.WithValidMethods([]string{\"HS256\"})",
+     "const": null,
+     "items": [],
+     "names": [
+      "jwt",
+      "WithValidMethods"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "p"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_reassigned.go",
+   "line": 5,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [],
+   "assigned_to": [
+    "q"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_reassigned.go",
+   "line": 6,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": "Parser",
+   "name": "Parse",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      8,
+      8
+     ]
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_reassigned.go",
+   "line": 8,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [],
+   "assigned_to": [
+    "p"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_branches.go",
+   "line": 6,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [
+    {
+     "kind": "other",
+     "text": "jwt.WithValidMethods([]string{\"HS256\"})",
+     "const": null,
+     "items": [],
+     "names": [
+      "jwt",
+      "WithValidMethods"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "p"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_branches.go",
+   "line": 8,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": "Parser",
+   "name": "Parse",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      10,
+      10
+     ]
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_branches.go",
+   "line": 10,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [
+    {
+     "kind": "other",
+     "text": "jwt.WithValidMethods([]string{\"HS256\"})",
+     "const": null,
+     "items": [],
+     "names": [
+      "jwt",
+      "WithValidMethods"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "p"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_single.go",
+   "line": 5,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": "Parser",
+   "name": "Parse",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      6,
+      6
+     ]
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_single.go",
+   "line": 6,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
   }
  ],
  "composites": [

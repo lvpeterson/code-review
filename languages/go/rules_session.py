@@ -491,20 +491,50 @@ _JWT_PKGS = ("github.com/golang-jwt/jwt", "github.com/dgrijalva/jwt-go")
 _PARSE_RECV = re.compile(r"\b([A-Za-z_]\w*)\s*\.\s*(?:Parse|ParseWithClaims)\s*\(")
 
 
+_ASSIGN_OP = re.compile(r"(?<![!<>=+\-*/%&|^:])(:?=)(?!=)")
+_FUNC_START = re.compile(r"^func\b")
+
+
 def _receiver_var(model: GoModel, c: CallFact) -> str | None:
     """The variable a ``Parser`` method is called on (``p`` in ``p.Parse(...)``), read from the call's line, or None
     when the line cannot be read or holds no single such call."""
-    cache = model.cache.setdefault("session_src", {})
-    if c.file not in cache:
-        try:
-            cache[c.file] = (model.root / c.file).read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            cache[c.file] = None
-    lines = cache[c.file]
+    lines = _source_lines(model, c.file)
     if lines is None or not 1 <= c.line <= len(lines):
         return None
     found = {m.group(1) for m in _PARSE_RECV.finditer(_COMMENT.sub("", lines[c.line - 1]))}
     return found.pop() if len(found) == 1 else None
+
+
+def _source_lines(model: GoModel, file: str) -> list[str] | None:
+    cache = model.cache.setdefault("session_src", {})
+    if file not in cache:
+        try:
+            cache[file] = (model.root / file).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            cache[file] = None
+    return cache[file]
+
+
+def _assignments_in_function(model: GoModel, c: CallFact, var: str) -> int:
+    """How many statements assign ``var`` (``:=``, ``=``, or a ``var`` line with an initialiser) in the function that
+    holds the call, read from the source: from the nearest ``func`` line above the call (or the top of the file) to
+    the next line that starts with ``}``."""
+    lines = _source_lines(model, c.file) or []
+    start = min(max(c.line - 1, 0), len(lines))
+    while start > 0 and not _FUNC_START.match(lines[start]):
+        start -= 1
+    end = min(max(c.line - 1, 0), len(lines) - 1)
+    while end < len(lines) - 1 and not lines[end].startswith("}"):
+        end += 1
+    name = re.compile(rf"(?<![\w.]){re.escape(var)}(?!\w)")
+    count = 0
+    for line in lines[start:end + 1]:
+        code = _COMMENT.sub("", line)
+        for m in _ASSIGN_OP.finditer(code):
+            lhs = code[max(code.rfind("{", 0, m.start()), code.rfind(";", 0, m.start())) + 1:m.start()]
+            if name.search(lhs):
+                count += 1
+    return count
 
 
 def _parser_valid_in_file(model: GoModel, c: CallFact) -> bool | str | None:
@@ -513,7 +543,9 @@ def _parser_valid_in_file(model: GoModel, c: CallFact) -> bool | str | None:
     the file (it comes from somewhere else).
 
     The receiver is matched to the nearest earlier ``NewParser`` call or ``Parser`` literal assigned to the same
-    variable in the same function. When it cannot be matched, True needs every parser in the file to be safe.
+    variable in the same function, but only when that variable is assigned once in the function: a variable assigned
+    again (a branch, or a later assignment from anything) is not matched. When it cannot be matched, True needs every
+    parser in the file to be safe.
     """
     built: list[tuple[int, bool, list[str], bool]] = []        # (line, lists valid methods, variables, same function)
     for x in model.facts.calls:
@@ -526,8 +558,8 @@ def _parser_valid_in_file(model: GoModel, c: CallFact) -> bool | str | None:
     if not built:
         return None
     var = _receiver_var(model, c)
-    if var is not None:
-        near = [b for b in built if var in b[2] and b[3] and b[0] <= c.line]
+    if var is not None and _assignments_in_function(model, c, var) == 1:
+        near =[b for b in built if var in b[2] and b[3] and b[0] <= c.line]
         if near:
             return max(near, key=lambda b: b[0])[1]
     safe = [b[1] for b in built]
