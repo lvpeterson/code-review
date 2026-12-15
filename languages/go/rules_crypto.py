@@ -326,7 +326,8 @@ def _low(model: GoModel, c: CallFact, idx: int, what: str, minimum: int, unit: s
         return [_make("GO-CRY-008", "medium", title, _no_arg(c, what), c, REVIEW)]
     n = _num(v)
     by_name = False
-    if n is None and names and len(v.names) == 2 and v.names[-1] in names:
+    if (n is None and names and len(v.names) == 2 and v.names[-1] in names
+            and re.sub(r"\s+", "", v.text) == f"{v.names[0]}.{v.names[-1]}"):
         n, by_name = names[v.names[-1]], True       # bcrypt.MinCost and friends: the front end has no values
     if n is None:
         return [_make("GO-CRY-008", "medium", title,

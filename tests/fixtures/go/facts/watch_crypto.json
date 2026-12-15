@@ -2004,6 +2004,135 @@
    "function": "x.f",
    "closure_line": null,
    "resolution": "name"
+  },
+  {
+   "pkg": "golang.org/x/crypto/bcrypt",
+   "recv": null,
+   "name": "GenerateFromPassword",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "bcrypt.DefaultCost-8",
+     "const": null,
+     "items": [],
+     "names": [
+      "bcrypt",
+      "DefaultCost"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 130,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "golang.org/x/crypto/bcrypt",
+   "recv": null,
+   "name": "GenerateFromPassword",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "bcrypt.MinCost+1",
+     "const": null,
+     "items": [],
+     "names": [
+      "bcrypt",
+      "MinCost"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 131,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "golang.org/x/crypto/bcrypt",
+   "recv": null,
+   "name": "GenerateFromPassword",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "bcrypt.DefaultCost",
+     "const": null,
+     "items": [],
+     "names": [
+      "bcrypt",
+      "DefaultCost"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 132,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
   }
  ],
  "composites": [

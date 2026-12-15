@@ -246,6 +246,17 @@ def test_unknown_bcrypt_cost_and_min_cost_by_name_are_review(findings):
     assert "constant name" in f.description
 
 
+def test_a_bcrypt_cost_expression_naming_a_constant_is_review_not_safe(findings):
+    f = one(findings, 130, "GO-CRY-008", "REVIEW")      # bcrypt.DefaultCost-8, not the constant itself
+    assert "could not tell" in f.description
+    f = one(findings, 131, "GO-CRY-008", "REVIEW")      # bcrypt.MinCost+1
+    assert "could not tell" in f.description
+
+
+def test_plain_bcrypt_default_cost_by_name_is_not_reported(findings):
+    none_at(findings, 132)
+
+
 def test_scrypt_n_below_32768_is_reported(findings):
     f = one(findings, 110, "GO-CRY-008", None)
     assert "scrypt N is 16384" in f.description
