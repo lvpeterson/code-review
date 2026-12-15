@@ -1,6 +1,9 @@
 package tables
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestReadRepoTables(t *testing.T) {
 	tb, err := Read("../../../../languages/go/data/go_tables.json")
@@ -33,5 +36,39 @@ func TestReadRepoTables(t *testing.T) {
 		if len(fw.ImportPaths) == 0 {
 			t.Errorf("%s has no import paths", name)
 		}
+	}
+}
+
+func TestWatchMatchingFollowsThePythonReader(t *testing.T) {
+	tb, err := Read("../../../../languages/go/data/go_tables.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &tb.Watch
+	for _, p := range []string{"github.com/golang-jwt/jwt", "github.com/golang-jwt/jwt/v4", "github.com/golang-jwt/jwt/v5"} {
+		if _, ok := w.Call(p, "", "Parse"); !ok {
+			t.Errorf("%s Parse: no row", p)
+		}
+	}
+	for _, c := range [][3]string{{"github.com/other/jwt", "", "Parse"}, {"github.com/golang-jwt/jwt/v5", "Parser", "Parse"},
+		{"github.com/golang-jwt/jwt/v5", "", "Other"}, {"", "", "Parse"}} {
+		if _, ok := w.Call(c[0], c[1], c[2]); ok {
+			t.Errorf("%v matched", c)
+		}
+	}
+	if r, ok := w.Type("crypto/tls", "Config"); !ok || len(r.Rules) == 0 {
+		t.Errorf("tls.Config row = %+v %v", r, ok)
+	}
+	if _, ok := w.Type("example.com/tls", "Config"); ok {
+		t.Error("foreign tls.Config matched")
+	}
+	for name, want := range map[string]bool{"dbPassword": true, "API_KEY": true, "apiKey": true, "private_key": true, "AuthToken": true,
+		"passwordless": false, "tokenizer": false, "keyboard": false, "": false, "count": false} {
+		if got := w.IsSecretName(name); got != want {
+			t.Errorf("IsSecretName(%q) = %v", name, got)
+		}
+	}
+	if got := strings.Join(NameTokens("HTTPServerAPI_key2x"), ","); got != "http,server,api,key,2,x" {
+		t.Errorf("tokens = %s", got)
 	}
 }

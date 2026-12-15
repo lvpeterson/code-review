@@ -113,5 +113,9 @@ def test_secret_names_match_on_tokens():
 
 def test_shipped_watch_table_has_the_three_sections():
     w = load_tables().watch
-    assert w["calls"] == [] and w["types"] == []
+    assert {(r["pkg"], r["name"]) for r in w["calls"]} >= {
+        ("crypto/aes", "NewCipher"), ("golang.org/x/crypto/bcrypt", "GenerateFromPassword"),
+        ("crypto/rand", "Read"), ("net/http", "Error"), ("github.com/golang-jwt/jwt", "Parse")}
+    assert {(r["pkg"], r["name"]) for r in w["types"]} >= {("crypto/tls", "Config"), ("net/http", "Transport")}
+    assert all(r["rules"] and all(x.startswith("GO-") for x in r["rules"]) for r in w["calls"] + w["types"])
     assert {"password", "apikey", "api_key", "dsn", "ssn", "card"} <= set(w["secret_names"])

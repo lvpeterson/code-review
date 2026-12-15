@@ -325,3 +325,18 @@ def test_package_variables_in_a_second_file_are_listed_and_rerun(go_helper, tmp_
     m = model.prepare(tmp_path, allow_degraded=False)
     assert [(f.sink.file, f.sink.line) for f in m.facts.flows if f.cls == "sql"] == [("b.go", 11)], m.notes
     model.clear_cache()
+
+
+def test_watch_shapes_facts_match_expected_and_validate(go_helper, apps):
+    doc = _facts(go_helper, apps / "watch_shapes")
+    jsonschema.validate(doc, SCHEMA)
+    expected = json.loads((apps / "watch_shapes" / "expected_watch.json").read_text(encoding="utf-8"))
+    assert {k: doc[k] for k in expected} == expected
+    assert not any("watch facts" in n for n in doc["notes"])
+    # the test file, the testdata directory and the generated file emit nothing
+    files = {f["file"] for k in expected for f in doc[k]}
+    assert files == {"main.go"}
+    # the unresolved third-party call is still emitted, matched by import path and name
+    unresolved = [c for c in doc["calls"] if c["pkg"] == "github.com/dgrijalva/jwt-go"]
+    assert [c["resolution"] for c in unresolved] == ["name"]
+    assert _facts(go_helper, apps / "watch_shapes")["calls"] == doc["calls"]  # same output twice

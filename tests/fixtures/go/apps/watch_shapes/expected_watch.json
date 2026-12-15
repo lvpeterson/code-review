@@ -1,0 +1,571 @@
+{
+  "calls": [
+    {
+      "pkg": "crypto/aes",
+      "recv": null,
+      "name": "NewCipher",
+      "args": [
+        {
+          "kind": "const",
+          "text": "signingKey",
+          "const": "k1",
+          "items": [],
+          "names": [
+            "signingKey"
+          ],
+          "type": "[]byte",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      ],
+      "assigned_to": [],
+      "error_ignored": true,
+      "in_go": false,
+      "deferred": false,
+      "file": "main.go",
+      "line": 33,
+      "function": "example.test/watch_shapes.keys",
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "pkg": "crypto/aes",
+      "recv": null,
+      "name": "NewCipher",
+      "args": [
+        {
+          "kind": "other",
+          "text": "rotated",
+          "const": null,
+          "items": [],
+          "names": [
+            "rotated"
+          ],
+          "type": "[]byte",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      ],
+      "assigned_to": [],
+      "error_ignored": true,
+      "in_go": false,
+      "deferred": false,
+      "file": "main.go",
+      "line": 34,
+      "function": "example.test/watch_shapes.keys",
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "pkg": "crypto/rand",
+      "recv": null,
+      "name": "Read",
+      "args": [
+        {
+          "kind": "other",
+          "text": "b",
+          "const": null,
+          "items": [],
+          "names": [
+            "b"
+          ],
+          "type": "[]byte",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      ],
+      "assigned_to": [
+        "_",
+        "_"
+      ],
+      "error_ignored": true,
+      "in_go": false,
+      "deferred": false,
+      "file": "main.go",
+      "line": 39,
+      "function": "example.test/watch_shapes.errors",
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "pkg": "crypto/rand",
+      "recv": null,
+      "name": "Read",
+      "args": [
+        {
+          "kind": "other",
+          "text": "b",
+          "const": null,
+          "items": [],
+          "names": [
+            "b"
+          ],
+          "type": "[]byte",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      ],
+      "assigned_to": [
+        "_",
+        "err"
+      ],
+      "error_ignored": false,
+      "in_go": false,
+      "deferred": false,
+      "file": "main.go",
+      "line": 40,
+      "function": "example.test/watch_shapes.errors",
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "pkg": "net/http",
+      "recv": null,
+      "name": "Error",
+      "args": [
+        {
+          "kind": "other",
+          "text": "w",
+          "const": null,
+          "items": [],
+          "names": [
+            "w"
+          ],
+          "type": "net/http.ResponseWriter",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        },
+        {
+          "kind": "other",
+          "text": "fmt.Sprintf(\"%v\", err)",
+          "const": null,
+          "items": [],
+          "names": [
+            "fmt",
+            "Sprintf",
+            "err"
+          ],
+          "type": "string",
+          "error_text": true,
+          "returns": null,
+          "span": null
+        },
+        {
+          "kind": "const",
+          "text": "500",
+          "const": "500",
+          "items": [],
+          "names": [],
+          "type": "int",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      ],
+      "assigned_to": [],
+      "error_ignored": false,
+      "in_go": false,
+      "deferred": false,
+      "file": "main.go",
+      "line": 41,
+      "function": "example.test/watch_shapes.errors",
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "pkg": "net/http",
+      "recv": null,
+      "name": "Error",
+      "args": [
+        {
+          "kind": "other",
+          "text": "w",
+          "const": null,
+          "items": [],
+          "names": [
+            "w"
+          ],
+          "type": "net/http.ResponseWriter",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        },
+        {
+          "kind": "other",
+          "text": "err.Error()",
+          "const": null,
+          "items": [],
+          "names": [
+            "err",
+            "Error"
+          ],
+          "type": "string",
+          "error_text": true,
+          "returns": null,
+          "span": null
+        },
+        {
+          "kind": "const",
+          "text": "500",
+          "const": "500",
+          "items": [],
+          "names": [],
+          "type": "int",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      ],
+      "assigned_to": [],
+      "error_ignored": false,
+      "in_go": false,
+      "deferred": false,
+      "file": "main.go",
+      "line": 42,
+      "function": "example.test/watch_shapes.errors",
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "pkg": "github.com/golang-jwt/jwt/v5",
+      "recv": null,
+      "name": "Parse",
+      "args": [
+        {
+          "kind": "other",
+          "text": "raw",
+          "const": null,
+          "items": [],
+          "names": [
+            "raw"
+          ],
+          "type": "string",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        },
+        {
+          "kind": "func",
+          "text": "func(t *jwt.Token) (any, error) { return key, nil }",
+          "const": null,
+          "items": [],
+          "names": [
+            "key"
+          ],
+          "type": "func(t *github.com/golang-jwt/jwt/v5.Token) (any, error)",
+          "error_text": false,
+          "returns": null,
+          "span": [
+            48,
+            48
+          ]
+        }
+      ],
+      "assigned_to": [],
+      "error_ignored": true,
+      "in_go": false,
+      "deferred": false,
+      "file": "main.go",
+      "line": 48,
+      "function": "example.test/watch_shapes.tokens",
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "pkg": "github.com/dgrijalva/jwt-go",
+      "recv": null,
+      "name": "Parse",
+      "args": [
+        {
+          "kind": "other",
+          "text": "raw",
+          "const": null,
+          "items": [],
+          "names": [
+            "raw"
+          ],
+          "type": "string",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        },
+        {
+          "kind": "nil",
+          "text": "nil",
+          "const": null,
+          "items": [],
+          "names": [],
+          "type": "untyped nil",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      ],
+      "assigned_to": [],
+      "error_ignored": true,
+      "in_go": false,
+      "deferred": false,
+      "file": "main.go",
+      "line": 49,
+      "function": "example.test/watch_shapes.tokens",
+      "closure_line": null,
+      "resolution": "name"
+    }
+  ],
+  "composites": [
+    {
+      "pkg": "crypto/tls",
+      "type_name": "Config",
+      "origin": "literal",
+      "var": null,
+      "fields": {
+        "InsecureSkipVerify": {
+          "kind": "const",
+          "text": "skip",
+          "const": "true",
+          "items": [],
+          "names": [
+            "skip"
+          ],
+          "type": "bool",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        },
+        "MinVersion": {
+          "kind": "const",
+          "text": "tls.VersionTLS10",
+          "const": "769",
+          "items": [],
+          "names": [
+            "tls",
+            "VersionTLS10"
+          ],
+          "type": "uint16",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      },
+      "file": "main.go",
+      "line": 25,
+      "function": "example.test/watch_shapes.tlsShapes",
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "pkg": "crypto/tls",
+      "type_name": "Config",
+      "origin": "literal",
+      "var": "cfg",
+      "fields": {},
+      "file": "main.go",
+      "line": 26,
+      "function": "example.test/watch_shapes.tlsShapes",
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "pkg": "crypto/tls",
+      "type_name": "Config",
+      "origin": "assign",
+      "var": "cfg",
+      "fields": {
+        "InsecureSkipVerify": {
+          "kind": "const",
+          "text": "true",
+          "const": "true",
+          "items": [],
+          "names": [],
+          "type": "bool",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      },
+      "file": "main.go",
+      "line": 27,
+      "function": "example.test/watch_shapes.tlsShapes",
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "pkg": "net/http",
+      "type_name": "Transport",
+      "origin": "literal",
+      "var": null,
+      "fields": {
+        "TLSClientConfig": {
+          "kind": "composite",
+          "text": "&tls.Config{InsecureSkipVerify: true}",
+          "const": null,
+          "items": [],
+          "names": [
+            "tls",
+            "Config"
+          ],
+          "type": "*crypto/tls.Config",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      },
+      "file": "main.go",
+      "line": 28,
+      "function": "example.test/watch_shapes.tlsShapes",
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "pkg": "crypto/tls",
+      "type_name": "Config",
+      "origin": "literal",
+      "var": "TLSClientConfig",
+      "fields": {
+        "InsecureSkipVerify": {
+          "kind": "const",
+          "text": "true",
+          "const": "true",
+          "items": [],
+          "names": [],
+          "type": "bool",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      },
+      "file": "main.go",
+      "line": 28,
+      "function": "example.test/watch_shapes.tlsShapes",
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "pkg": null,
+      "type_name": "map",
+      "origin": "literal",
+      "var": null,
+      "fields": {
+        "password": {
+          "kind": "const",
+          "text": "\"x\"",
+          "const": "x",
+          "items": [],
+          "names": [],
+          "type": "string",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      },
+      "file": "main.go",
+      "line": 56,
+      "function": "example.test/watch_shapes.tokens",
+      "closure_line": null,
+      "resolution": "type"
+    }
+  ],
+  "compares": [
+    {
+      "op": "==",
+      "left": {
+        "kind": "other",
+        "text": "token",
+        "const": null,
+        "items": [],
+        "names": [
+          "token"
+        ],
+        "type": "string",
+        "error_text": false,
+        "returns": null,
+        "span": null
+      },
+      "right": {
+        "kind": "other",
+        "text": "string(expected)",
+        "const": null,
+        "items": [],
+        "names": [
+          "expected"
+        ],
+        "type": "string",
+        "error_text": false,
+        "returns": null,
+        "span": null
+      },
+      "file": "main.go",
+      "line": 53,
+      "function": "example.test/watch_shapes.tokens",
+      "closure_line": null,
+      "resolution": "type"
+    }
+  ],
+  "assigns": [
+    {
+      "target": "apiKey",
+      "scope": "package",
+      "value": {
+        "kind": "const",
+        "text": "\"abc123\"",
+        "const": "abc123",
+        "items": [],
+        "names": [],
+        "type": "untyped string",
+        "error_text": false,
+        "returns": null,
+        "span": null
+      },
+      "file": "main.go",
+      "line": 14,
+      "function": null,
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "target": "signingKey",
+      "scope": "package",
+      "value": {
+        "kind": "const",
+        "text": "[]byte(\"k1\")",
+        "const": "k1",
+        "items": [],
+        "names": [],
+        "type": "[]byte",
+        "error_text": false,
+        "returns": null,
+        "span": null
+      },
+      "file": "main.go",
+      "line": 18,
+      "function": null,
+      "closure_line": null,
+      "resolution": "type"
+    },
+    {
+      "target": "dbPassword",
+      "scope": "local",
+      "value": {
+        "kind": "const",
+        "text": "\"hunter2\"",
+        "const": "hunter2",
+        "items": [],
+        "names": [],
+        "type": "string",
+        "error_text": false,
+        "returns": null,
+        "span": null
+      },
+      "file": "main.go",
+      "line": 50,
+      "function": "example.test/watch_shapes.tokens",
+      "closure_line": null,
+      "resolution": "type"
+    }
+  ]
+}

@@ -3782,8 +3782,18 @@
   },
   "watch": {
     "$comment": "calls and types: rows the producers emit as call and composite facts; each rule task adds its own rows. secret_names: name tokens (or two adjacent tokens joined) that mark a credential-like identifier",
-    "calls": [],
-    "types": [],
+    "calls": [
+      {"pkg": "crypto/aes", "recv": null, "name": "NewCipher", "rules": ["GO-CRY-004"]},
+      {"pkg": "golang.org/x/crypto/bcrypt", "recv": null, "name": "GenerateFromPassword", "rules": ["GO-CRY-008"]},
+      {"pkg": "crypto/rand", "recv": null, "name": "Read", "rules": ["GO-ERR-001"]},
+      {"pkg": "net/http", "recv": null, "name": "Error", "rules": ["GO-ERR-002"]},
+      {"pkg": "github.com/golang-jwt/jwt", "recv": null, "name": "Parse", "rules": ["GO-JWT-001"]},
+      {"pkg": "github.com/dgrijalva/jwt-go", "recv": null, "name": "Parse", "rules": ["GO-JWT-001"]}
+    ],
+    "types": [
+      {"pkg": "crypto/tls", "name": "Config", "rules": ["GO-CRY-005", "GO-CRY-006"]},
+      {"pkg": "net/http", "name": "Transport", "rules": ["GO-CRY-006"]}
+    ],
     "secret_names": [
       "password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "credential",
       "privatekey", "signingkey", "hmackey", "dsn", "sessionkey", "authorization",

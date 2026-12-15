@@ -16,6 +16,7 @@ type Tables struct {
 	BenignMiddleware   []ImportSymbol       `json:"benign_middleware"`
 	AuthNameVocabulary AuthVocabulary       `json:"auth_name_vocabulary"`
 	Taint              Taint                `json:"taint"`
+	Watch              Watch                `json:"watch"`
 }
 
 // Framework describes how one framework registers routes and middleware.
@@ -120,5 +121,6 @@ func Read(path string) (*Tables, error) {
 		return nil, fmt.Errorf("parse tables %s: %w", path, err)
 	}
 	t.Taint.buildIndex()
+	t.Watch.buildIndex()
 	return &t, nil
 }

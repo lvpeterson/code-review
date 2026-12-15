@@ -22,6 +22,7 @@ import (
 	"github.com/appsec-review/go-ir/internal/ssair"
 	"github.com/appsec-review/go-ir/internal/tables"
 	"github.com/appsec-review/go-ir/internal/taint"
+	"github.com/appsec-review/go-ir/internal/watch"
 )
 
 func main() {
@@ -109,6 +110,8 @@ func runFactsTo(out io.Writer, args []string, fault func(fn *ssa.Function, n int
 	notes := append(append([]string{}, prog.Notes...), rs.Notes...)
 	tout := analyzeTaint(prog, tbl, *taintSeconds, *taintSteps, fault)
 	notes = append(notes, tout.Notes...)
+	wf := runWatch(prog, tbl)
+	notes = append(notes, wf.notes...)
 	doc := facts.Document{
 		SchemaVersion:     facts.SchemaVersion,
 		Producer:          "go-ir",
@@ -126,16 +129,37 @@ func runFactsTo(out io.Writer, args []string, fault func(fn *ssa.Function, n int
 		Structs:           tout.Structs,
 		Responses:         tout.Responses,
 		LimitedFunctions:  tout.Limited,
-		Calls:             []facts.Call{},
-		Composites:        []facts.Composite{},
-		Compares:          []facts.Compare{},
-		Assigns:           []facts.Assign{},
+		Calls:             wf.calls,
+		Composites:        wf.comps,
+		Compares:          wf.cmps,
+		Assigns:           wf.asg,
 	}
 	if err := writeDocument(out, doc); err != nil {
 		fmt.Fprintf(os.Stderr, "go-ir: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// watchFacts is the output of the watch emitter.
+type watchFacts struct {
+	calls []facts.Call
+	comps []facts.Composite
+	cmps  []facts.Compare
+	asg   []facts.Assign
+	notes []string
+}
+
+// runWatch extracts the watched calls, composites, comparisons and secret assignments. A panic yields no
+// watch facts and the note "watch facts failed: <err>"; the other facts are still printed.
+func runWatch(prog *load.Program, tbl *tables.Tables) (out watchFacts) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			out = watchFacts{notes: []string{fmt.Sprintf("watch facts failed: %v", rec)}}
+		}
+	}()
+	out.calls, out.comps, out.cmps, out.asg = watch.Run(prog, tbl)
+	return out
 }
 
 // analysis is the taint output plus the object facts built from it.
