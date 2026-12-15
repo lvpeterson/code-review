@@ -484,6 +484,8 @@ def prepare(target: Path, allow_degraded: bool) -> GoModel:
     notes.extend(n for n in facts.notes if not n.startswith(_LOAD_FAILED))
     for path in detector.unrecognised_routers(root):
         notes.append(f"unrecognised Go router {path}: its routes are not listed")
+    if any(n.startswith("watch facts failed") for n in notes):
+        degraded = _combine(degraded, "Go config rules incomplete: watch facts failed.")
     model = GoModel(root=root, facts=facts, degraded=degraded, notes=notes)
     _CACHE[root] = model
     return model

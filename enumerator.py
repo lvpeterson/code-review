@@ -103,7 +103,7 @@ def _run_frameworks(target_path: Path, language_name: str, frameworks: list[str]
     if language_name == "go":
         # Same fail-fast contract: PreflightError -> CLI exit 2.
         go_model.prepare(target_path, allow_degraded).cache["enumerated"] = [
-            fw for fw in frameworks if get_analyzer(language_name, fw) is not None]
+            fw for fw in frameworks if fw != "config" and get_analyzer(language_name, fw) is not None]
 
     if language_name == "sql":
         set_reporting(frameworks)   # the dialects that report: a hit is merged only with these

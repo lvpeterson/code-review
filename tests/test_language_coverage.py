@@ -26,8 +26,8 @@ def _cov(results):
 
 
 @pytest.mark.parametrize("language, files, location", [
-    ("go", {"go.mod": "module example.test/w\n\ngo 1.22\n", "main.go": GO_MAIN}, "go.mod"),
-    ("go", {"cmd/b.go": GO_MAIN, "cmd/a.go": GO_MAIN}, "cmd/a.go"),
+    ("ruby", {"Gemfile": "source 'https://rubygems.org'\n", "lib/a.rb": "puts 1\n"}, "Gemfile"),
+    ("ruby", {"cmd/b.rb": "puts 2\n", "cmd/a.rb": "puts 1\n"}, "cmd/a.rb"),
     ("python", {"tool.py": "print(1)\n"}, "tool.py"),
     ("java", {"pom.xml": "<project/>", "src/App.java": "class App {}\n"}, "pom.xml"),
     ("javascript", {"package.json": '{"dependencies": {"koa": "2"}}', "a.js": "let a = 1\n"}, "package.json"),
@@ -74,8 +74,8 @@ def test_forced_language_with_no_files_is_reported(tmp_path):
 
 def test_every_output_says_so_and_fail_on_medium_fails(tmp_path):
     app = tmp_path / "app"
-    _write(app, "go.mod", "module example.test/w\n\ngo 1.22\n")
-    _write(app, "main.go", GO_MAIN)
+    _write(app, "Gemfile", "source 'https://rubygems.org'\n")
+    _write(app, "main.rb", "puts 1\n")
     out = {kind: tmp_path / f"out.{kind}" for kind in ("json", "html", "sarif")}
     run = subprocess.run(
         [sys.executable, "main.py", str(app), "--fail-on", "medium"]
@@ -85,7 +85,7 @@ def test_every_output_says_so_and_fail_on_medium_fails(tmp_path):
     assert "LANG-COV-001" in run.stdout
     assert json.loads(out["json"].read_text(encoding="utf-8"))[0]["findings"][0]["check_id"] == "LANG-COV-001"
     html = out["html"].read_text(encoding="utf-8")
-    assert "go / unsupported" in html and "LANG-COV-001" in html
+    assert "ruby / unsupported" in html and "LANG-COV-001" in html
     sarif = json.loads(out["sarif"].read_text(encoding="utf-8"))["runs"][0]
     assert sarif["results"][0]["ruleId"] == "LANG-COV-001"
     assert "not analysed" in sarif["invocations"][0]["toolExecutionNotifications"][0]["message"]["text"]
@@ -97,3 +97,21 @@ def test_route_tab_does_not_read_as_an_empty_clean_result(tmp_path):
     html = render_html(results, tmp_path)
     assert results[0].notes[0] in html
     assert build_sarif(results)["runs"][0]["invocations"]
+
+
+def test_go_module_without_a_web_framework_gets_the_config_result_and_no_coverage_finding(tmp_path):
+    from languages.go import helper, model
+    _write(tmp_path, "go.mod", "module example.test/w\n\ngo 1.22\n")
+    _write(tmp_path, "main.go", GO_MAIN)
+    model.clear_cache()
+    mp = pytest.MonkeyPatch()
+    mp.setattr(helper, "find_go", lambda: None)
+    try:
+        results = enumerate_target(tmp_path, allow_degraded=True)
+    finally:
+        mp.undo()
+        model.clear_cache()
+    assert [(r.language, r.framework) for r in results if r.language == "go"] == [("go", "config")]
+    assert _cov(results) == []
+    ((go,),) = [[r for r in results if r.language == "go"]]
+    assert go.routes == [] and go.degraded
