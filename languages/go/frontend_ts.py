@@ -34,6 +34,7 @@ from languages.go.frontend_taint import load_modules as _load_taint_modules
 from languages.go.frontend_taint import _DROPPED
 from languages.go.frontend_taint import _limit as _limit_decl
 from languages.go.frontend_taint import analyze as _analyze_taint
+from languages.go.frontend_watch import package_scope, watch_facts
 from languages.go.tables import load_tables
 
 PRODUCER = "frontend_ts"
@@ -749,6 +750,7 @@ class _Scan(FrameworkOps, ServerOps):
         self._clear_cross_function_seq()
         self._finish_grpc()
         flows, structs, responses, limited = self._taint(files)
+        watch = self._watch(files)
         return {
             "schema_version": 3, "producer": PRODUCER, "go_version": None,
             "modules": self.modules, "unresolved_modules": [], "diagnostics": self.diagnostics,
@@ -756,8 +758,35 @@ class _Scan(FrameworkOps, ServerOps):
             "routes": self.routes, "middleware_uses": self.uses,
             "root_wrappers": self.wrappers, "notes": self.notes,
             "flows": flows, "structs": structs, "responses": responses, "limited_functions": limited,
-            "calls": [], "composites": [], "compares": [], "assigns": [],
+            "calls": watch[0], "composites": watch[1], "compares": watch[2], "assigns": watch[3],
         }
+
+    def _watch(self, files: list) -> tuple[list, list, list, list]:
+        """Watched calls, composites, secret comparisons and secret-named literal assignments
+        (``frontend_watch``), every one by name. A file that fails is named in a diagnostic, never skipped
+        silently."""
+        out: tuple[list, list, list, list] = ([], [], [], [])
+        by_dir: dict[str, list] = {}
+        for f in files:
+            by_dir.setdefault(f.pkg, []).append(f)
+        fids: dict[str, dict[int, str]] = {}
+        for fid, (node, f) in self.tbl.nodes.items():
+            fids.setdefault(f.rel, {})[node.start_byte] = fid
+        for pkg, group in by_dir.items():
+            try:
+                scope = package_scope([(f.tree.root_node, f.imports) for f in group], self.tables)
+            except Exception as exc:  # never raise: degrade to a diagnostic
+                self.diagnostics.append(f"{pkg}: watch analysis failed ({type(exc).__name__})")
+                continue
+            for f in group:
+                try:
+                    res = watch_facts(f.tree, f.src, f.rel, f.imports, self.tables, scope=scope, fids=fids.get(f.rel))
+                except Exception as exc:
+                    self.diagnostics.append(f"{f.rel}: watch analysis failed ({type(exc).__name__})")
+                    continue
+                for acc, got in zip(out, res):
+                    acc.extend(got)
+        return out
 
     def _taint(self, files: list) -> tuple[list, list, list, list]:
         """Single-function flows and object facts (``frontend_taint``, ``frontend_objects``). The two parts

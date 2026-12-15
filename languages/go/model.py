@@ -76,6 +76,10 @@ def _drop_dirs(facts: Facts, failed: list[str], all_dirs: list[str]) -> Facts:
         structs={i: s for i, s in facts.structs.items() if not dead(s.file)},
         responses=[r for r in facts.responses if not dead(r.file)],
         limited_functions=[x for x in facts.limited_functions if not dead(x.file)],
+        calls=[x for x in facts.calls if not dead(x.file)],
+        composites=[x for x in facts.composites if not dead(x.file)],
+        compares=[x for x in facts.compares if not dead(x.file)],
+        assigns=[x for x in facts.assigns if not dead(x.file)],
         notes=[n for n in facts.notes if not n.startswith(_LOAD_FAILED)],
     )
 
