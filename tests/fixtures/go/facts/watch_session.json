@@ -1,0 +1,3560 @@
+{
+ "schema_version": 3,
+ "calls": [
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "SetCookie",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"sid\"",
+     "const": "sid",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"v\"",
+     "const": "v",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "60",
+     "const": 60,
+     "items": [],
+     "names": [],
+     "type": "int",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"/\"",
+     "const": "/",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"\"",
+     "const": "",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "false",
+     "const": false,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 23,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "SetCookie",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"sid\"",
+     "const": "sid",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"v\"",
+     "const": "v",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "60",
+     "const": 60,
+     "items": [],
+     "names": [],
+     "type": "int",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"/\"",
+     "const": "/",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"\"",
+     "const": "",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 24,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "SetCookie",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"sid\"",
+     "const": "sid",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"v\"",
+     "const": "v",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "60",
+     "const": 60,
+     "items": [],
+     "names": [],
+     "type": "int",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"/\"",
+     "const": "/",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"\"",
+     "const": "",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "cfg.Secure",
+     "const": null,
+     "items": [],
+     "names": [
+      "cfg",
+      "Secure"
+     ],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 25,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "SetCookie",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"sid\"",
+     "const": "sid",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 26,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "SetCookie",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"sid\"",
+     "const": "sid",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"v\"",
+     "const": "v",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "60",
+     "const": 60,
+     "items": [],
+     "names": [],
+     "type": "int",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"/\"",
+     "const": "/",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"\"",
+     "const": "",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "false",
+     "const": false,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 29,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "SetCookie",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"sid\"",
+     "const": "sid",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"v\"",
+     "const": "v",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "60",
+     "const": 60,
+     "items": [],
+     "names": [],
+     "type": "int",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"/\"",
+     "const": "/",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"\"",
+     "const": "",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "false",
+     "const": false,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 30,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "recv": null,
+   "name": "NewCookieStore",
+   "args": [
+    {
+     "kind": "const",
+     "text": "[]byte(\"fx-sess-key-0001\")",
+     "const": "fx-sess-key-0001",
+     "items": [],
+     "names": [],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 31,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "recv": null,
+   "name": "NewCookieStore",
+   "args": [
+    {
+     "kind": "const",
+     "text": "[]byte(\"\")",
+     "const": "",
+     "items": [],
+     "names": [],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 32,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "recv": null,
+   "name": "NewCookieStore",
+   "args": [
+    {
+     "kind": "other",
+     "text": "[]byte(os.Getenv(\"K\"))",
+     "const": null,
+     "items": [],
+     "names": [
+      "os",
+      "Getenv"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "[]byte(os.Getenv(\"K\"))",
+     "const": null,
+     "items": [],
+     "names": [
+      "os",
+      "Getenv"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 33,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "recv": null,
+   "name": "NewCookieStore",
+   "args": [
+    {
+     "kind": "other",
+     "text": "[]byte(os.Getenv(\"K\"))",
+     "const": null,
+     "items": [],
+     "names": [
+      "os",
+      "Getenv"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 34,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/securecookie",
+   "recv": null,
+   "name": "New",
+   "args": [
+    {
+     "kind": "const",
+     "text": "[]byte(\"fx-hash-key-0001\")",
+     "const": "fx-hash-key-0001",
+     "items": [],
+     "names": [],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "[]byte(os.Getenv(\"K\"))",
+     "const": null,
+     "items": [],
+     "names": [
+      "os",
+      "Getenv"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 36,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/securecookie",
+   "recv": null,
+   "name": "New",
+   "args": [
+    {
+     "kind": "other",
+     "text": "[]byte(os.Getenv(\"K\"))",
+     "const": null,
+     "items": [],
+     "names": [
+      "os",
+      "Getenv"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": "untyped nil",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 37,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/securecookie",
+   "recv": null,
+   "name": "New",
+   "args": [
+    {
+     "kind": "other",
+     "text": "[]byte(os.Getenv(\"K\"))",
+     "const": null,
+     "items": [],
+     "names": [
+      "os",
+      "Getenv"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "[]byte(os.Getenv(\"K\"))",
+     "const": null,
+     "items": [],
+     "names": [
+      "os",
+      "Getenv"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 38,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "recv": null,
+   "name": "NewCookieStore",
+   "args": [
+    {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": "untyped nil",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 39,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "recv": null,
+   "name": "NewCookieStore",
+   "args": [
+    {
+     "kind": "const",
+     "text": "sessionSecret",
+     "const": "fx-named-key",
+     "items": [],
+     "names": [
+      "sessionSecret"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 40,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "recv": null,
+   "name": "NewFilesystemStore",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"/tmp\"",
+     "const": "/tmp",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "[]byte(\"fx-fs-key-00001\")",
+     "const": "fx-fs-key-00001",
+     "items": [],
+     "names": [],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 41,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-contrib/sessions/cookie",
+   "recv": null,
+   "name": "NewStore",
+   "args": [
+    {
+     "kind": "const",
+     "text": "[]byte(\"fx-gin-key-0001\")",
+     "const": "fx-gin-key-0001",
+     "items": [],
+     "names": [],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 42,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "recv": null,
+   "name": "NewFilesystemStore",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"/tmp\"",
+     "const": "/tmp",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "[]byte(os.Getenv(\"K\"))",
+     "const": null,
+     "items": [],
+     "names": [
+      "os",
+      "Getenv"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "[]byte(os.Getenv(\"K\"))",
+     "const": null,
+     "items": [],
+     "names": [
+      "os",
+      "Getenv"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 43,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "recv": null,
+   "name": "NewCookieStore",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 44,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "recv": null,
+   "name": "NewCookieStore",
+   "args": [
+    {
+     "kind": "const",
+     "text": "[]byte(\"fx-sess-key-0002\")",
+     "const": "fx-sess-key-0002",
+     "items": [],
+     "names": [],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 45,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "github.com/gorilla/securecookie",
+   "recv": null,
+   "name": "New",
+   "args": [
+    {
+     "kind": "other",
+     "text": "[]byte(os.Getenv(\"K\"))",
+     "const": null,
+     "items": [],
+     "names": [
+      "os",
+      "Getenv"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 46,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "bytes",
+   "recv": null,
+   "name": "Equal",
+   "args": [
+    {
+     "kind": "other",
+     "text": "apiKey",
+     "const": null,
+     "items": [],
+     "names": [
+      "apiKey"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "got",
+     "const": null,
+     "items": [],
+     "names": [
+      "got"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 64,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "strings",
+   "recv": null,
+   "name": "Compare",
+   "args": [
+    {
+     "kind": "other",
+     "text": "userToken",
+     "const": null,
+     "items": [],
+     "names": [
+      "userToken"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "want",
+     "const": null,
+     "items": [],
+     "names": [
+      "want"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 65,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "bytes",
+   "recv": null,
+   "name": "Equal",
+   "args": [
+    {
+     "kind": "other",
+     "text": "apiKey",
+     "const": null,
+     "items": [],
+     "names": [
+      "apiKey"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": "untyped nil",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 66,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "bytes",
+   "recv": null,
+   "name": "Equal",
+   "args": [
+    {
+     "kind": "other",
+     "text": "a",
+     "const": null,
+     "items": [],
+     "names": [
+      "a"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "b",
+     "const": null,
+     "items": [],
+     "names": [
+      "b"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 67,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "bytes",
+   "recv": null,
+   "name": "Equal",
+   "args": [
+    {
+     "kind": "other",
+     "text": "secretKey",
+     "const": null,
+     "items": [],
+     "names": [
+      "secretKey"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "got",
+     "const": null,
+     "items": [],
+     "names": [
+      "got"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 68,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "bytes",
+   "recv": null,
+   "name": "Equal",
+   "args": [
+    {
+     "kind": "other",
+     "text": "tokenName",
+     "const": null,
+     "items": [],
+     "names": [
+      "tokenName"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "got",
+     "const": null,
+     "items": [],
+     "names": [
+      "got"
+     ],
+     "type": "[]byte",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 69,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "Parse",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      70,
+      72
+     ]
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 70,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "Parse",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      73,
+      77
+     ]
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 73,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "Parse",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      78,
+      78
+     ]
+    },
+    {
+     "kind": "other",
+     "text": "jwt.WithValidMethods([]string{\"HS256\"})",
+     "const": null,
+     "items": [],
+     "names": [
+      "jwt",
+      "WithValidMethods"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 78,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "ParseWithClaims",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "claims",
+     "const": null,
+     "items": [],
+     "names": [
+      "claims"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "keyFunc",
+     "const": null,
+     "items": [],
+     "names": [
+      "keyFunc"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 80,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/dgrijalva/jwt-go",
+   "recv": null,
+   "name": "Parse",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      82,
+      84
+     ]
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 82,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v4",
+   "recv": null,
+   "name": "ParseWithClaims",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "c",
+     "const": null,
+     "items": [],
+     "names": [
+      "c"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      85,
+      88
+     ]
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 85,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "Parse",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      200,
+      202
+     ]
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 89,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "Parse",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      70,
+      72
+     ]
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 90,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [
+    {
+     "kind": "other",
+     "text": "jwt.WithValidMethods([]string{\"HS256\"})",
+     "const": null,
+     "items": [],
+     "names": [
+      "jwt",
+      "WithValidMethods"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_ok.go",
+   "line": 5,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": "Parser",
+   "name": "Parse",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      11,
+      11
+     ]
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_ok.go",
+   "line": 11,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_bad.go",
+   "line": 5,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": "Parser",
+   "name": "Parse",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      11,
+      11
+     ]
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_bad.go",
+   "line": 11,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": "Parser",
+   "name": "Parse",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "func",
+     "text": "func(t *jwt.Token) (interface{}, error) {...}",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      11,
+      11
+     ]
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "parser_other.go",
+   "line": 11,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": "Parser",
+   "name": "ParseUnverified",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "claims",
+     "const": null,
+     "items": [],
+     "names": [
+      "claims"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 95,
+   "function": "app.handle",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": "Parser",
+   "name": "ParseUnverified",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "claims",
+     "const": null,
+     "items": [],
+     "names": [
+      "claims"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 96,
+   "function": "app.helper",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": "Parser",
+   "name": "ParseUnverified",
+   "args": [
+    {
+     "kind": "other",
+     "text": "s",
+     "const": null,
+     "items": [],
+     "names": [
+      "s"
+     ],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "claims",
+     "const": null,
+     "items": [],
+     "names": [
+      "claims"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 97,
+   "function": "app.handle",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "github.com/lestrrat-go/jwx/v2/jws",
+   "recv": null,
+   "name": "WithInsecureNoSignature",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 110,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/lestrrat-go/jwx/v2/jws",
+   "recv": null,
+   "name": "WithInsecureNoSignature",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 111,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v4",
+   "recv": "MapClaims",
+   "name": "VerifyExpiresAt",
+   "args": [
+    {
+     "kind": "other",
+     "text": "now",
+     "const": null,
+     "items": [],
+     "names": [
+      "now"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "false",
+     "const": false,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 120,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v4",
+   "recv": "MapClaims",
+   "name": "VerifyExpiresAt",
+   "args": [
+    {
+     "kind": "other",
+     "text": "now",
+     "const": null,
+     "items": [],
+     "names": [
+      "now"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 121,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v4",
+   "recv": "StandardClaims",
+   "name": "VerifyExpiresAt",
+   "args": [
+    {
+     "kind": "other",
+     "text": "now",
+     "const": null,
+     "items": [],
+     "names": [
+      "now"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "req",
+     "const": null,
+     "items": [],
+     "names": [
+      "req"
+     ],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 122,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/dgrijalva/jwt-go",
+   "recv": "MapClaims",
+   "name": "VerifyExpiresAt",
+   "args": [
+    {
+     "kind": "other",
+     "text": "now",
+     "const": null,
+     "items": [],
+     "names": [
+      "now"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "false",
+     "const": false,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "session.go",
+   "line": 123,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "mint.go",
+   "line": 130,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewWithClaims",
+   "args": [
+    {
+     "kind": "other",
+     "text": "jwt.SigningMethodHS256",
+     "const": null,
+     "items": [],
+     "names": [
+      "jwt.SigningMethodHS256"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "composite",
+     "text": "jwt.MapClaims{\"sub\": id}",
+     "const": null,
+     "items": [],
+     "names": [
+      "jwt",
+      "MapClaims"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "mint.go",
+   "line": 131,
+   "function": "x.mint",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "time",
+   "recv": "Time",
+   "name": "Add",
+   "args": [
+    {
+     "kind": "const",
+     "text": "time.Hour * 24 * 365",
+     "const": 31536000000000000,
+     "items": [],
+     "names": [],
+     "type": "time.Duration",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "mint.go",
+   "line": 132,
+   "function": "x.mint",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "time",
+   "recv": "Time",
+   "name": "Add",
+   "args": [
+    {
+     "kind": "const",
+     "text": "time.Hour",
+     "const": 3600000000000,
+     "items": [],
+     "names": [],
+     "type": "time.Duration",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "mint.go",
+   "line": 133,
+   "function": "x.mint",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [
+    {
+     "kind": "other",
+     "text": "jwt.WithExpirationRequired()",
+     "const": null,
+     "items": [],
+     "names": [
+      "jwt",
+      "WithExpirationRequired"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "mint.go",
+   "line": 134,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v4",
+   "recv": null,
+   "name": "NewParser",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "mint.go",
+   "line": 135,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "time",
+   "recv": "Time",
+   "name": "Add",
+   "args": [
+    {
+     "kind": "const",
+     "text": "time.Hour * 24 * 365",
+     "const": 31536000000000000,
+     "items": [],
+     "names": [],
+     "type": "time.Duration",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "mint.go",
+   "line": 136,
+   "function": "x.other",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "svc2/p.go",
+   "line": 140,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "svc3/p.go",
+   "line": 143,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewWithClaims",
+   "args": [
+    {
+     "kind": "other",
+     "text": "m",
+     "const": null,
+     "items": [],
+     "names": [
+      "m"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "composite",
+     "text": "jwt.MapClaims{\"exp\": exp}",
+     "const": null,
+     "items": [],
+     "names": [
+      "jwt",
+      "MapClaims"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "svc3/m.go",
+   "line": 144,
+   "function": "x.m",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "svc4/p.go",
+   "line": 145,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewWithClaims",
+   "args": [
+    {
+     "kind": "other",
+     "text": "m",
+     "const": null,
+     "items": [],
+     "names": [
+      "m"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "claims",
+     "const": null,
+     "items": [],
+     "names": [
+      "claims"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "svc4/m.go",
+   "line": 146,
+   "function": "x.m",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewParser",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "svc5/p.go",
+   "line": 147,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "NewWithClaims",
+   "args": [
+    {
+     "kind": "other",
+     "text": "m",
+     "const": null,
+     "items": [],
+     "names": [
+      "m"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "composite",
+     "text": "jwt.RegisteredClaims{Subject: s}",
+     "const": null,
+     "items": [],
+     "names": [
+      "jwt",
+      "RegisteredClaims"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "svc5/m.go",
+   "line": 148,
+   "function": "x.m",
+   "closure_line": null,
+   "resolution": "name"
+  }
+ ],
+ "composites": [
+  {
+   "pkg": "net/http",
+   "type_name": "Cookie",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "Name": {
+     "kind": "const",
+     "text": "\"sid\"",
+     "const": "sid",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 10,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "type_name": "Cookie",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "Secure": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    "HttpOnly": {
+     "kind": "const",
+     "text": "false",
+     "const": false,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 11,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "type_name": "Cookie",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "Secure": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    "HttpOnly": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 12,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "type_name": "Cookie",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "Secure": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    "HttpOnly": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    "SameSite": {
+     "kind": "const",
+     "text": "http.SameSiteNoneMode",
+     "const": 4,
+     "items": [],
+     "names": [
+      "http",
+      "SameSiteNoneMode"
+     ],
+     "type": "net/http.SameSite",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 13,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "type_name": "Cookie",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "Secure": {
+     "kind": "const",
+     "text": "false",
+     "const": false,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    "HttpOnly": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    "SameSite": {
+     "kind": "const",
+     "text": "http.SameSiteNoneMode",
+     "const": 4,
+     "items": [],
+     "names": [
+      "http",
+      "SameSiteNoneMode"
+     ],
+     "type": "net/http.SameSite",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 14,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gofiber/fiber/v2",
+   "type_name": "Cookie",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "HTTPOnly": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    "SameSite": {
+     "kind": "const",
+     "text": "\"None\"",
+     "const": "None",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 15,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "type_name": "Options",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "Path": {
+     "kind": "const",
+     "text": "\"/\"",
+     "const": "/",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 16,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "type_name": "Cookie",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "Secure": {
+     "kind": "other",
+     "text": "cfg.Secure",
+     "const": null,
+     "items": [],
+     "names": [
+      "cfg",
+      "Secure"
+     ],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    "HttpOnly": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 17,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "type_name": "Cookie",
+   "origin": "literal",
+   "var": "c",
+   "fields": {
+    "Secure": {
+     "kind": "const",
+     "text": "false",
+     "const": false,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    "HttpOnly": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 18,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "type_name": "Cookie",
+   "origin": "assign",
+   "var": "c",
+   "fields": {
+    "Secure": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 19,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "type_name": "Cookie",
+   "origin": "literal",
+   "var": "c2",
+   "fields": {
+    "Secure": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    "HttpOnly": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 20,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "type_name": "Cookie",
+   "origin": "assign",
+   "var": "c2",
+   "fields": {
+    "Secure": {
+     "kind": "const",
+     "text": "false",
+     "const": false,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 21,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "type_name": "Cookie",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "Name": {
+     "kind": "const",
+     "text": "\"sid\"",
+     "const": "sid",
+     "items": [],
+     "names": [],
+     "type": "string",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 22,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "github.com/gin-contrib/sessions",
+   "type_name": "Options",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "Secure": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    "HttpOnly": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 27,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "type_name": "Cookie",
+   "origin": "assign",
+   "var": "c3",
+   "fields": {
+    "Secure": {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": "bool",
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "session.go",
+   "line": 28,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  }
+ ],
+ "compares": [
+  {
+   "op": "==",
+   "left": {
+    "kind": "other",
+    "text": "token",
+    "const": null,
+    "items": [],
+    "names": [
+     "token"
+    ],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "other",
+    "text": "expected",
+    "const": null,
+    "items": [],
+    "names": [
+     "expected"
+    ],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 50,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "op": "!=",
+   "left": {
+    "kind": "other",
+    "text": "password",
+    "const": null,
+    "items": [],
+    "names": [
+     "password"
+    ],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "const",
+    "text": "\"\"",
+    "const": "",
+    "items": [],
+    "names": [],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 51,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "op": "==",
+   "left": {
+    "kind": "other",
+    "text": "token",
+    "const": null,
+    "items": [],
+    "names": [
+     "token"
+    ],
+    "type": "[]byte",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "nil",
+    "text": "nil",
+    "const": null,
+    "items": [],
+    "names": [],
+    "type": "untyped nil",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 52,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "op": "==",
+   "left": {
+    "kind": "other",
+    "text": "secret",
+    "const": null,
+    "items": [],
+    "names": [
+     "secret"
+    ],
+    "type": null,
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "other",
+    "text": "stored",
+    "const": null,
+    "items": [],
+    "names": [
+     "stored"
+    ],
+    "type": null,
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 53,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "op": "==",
+   "left": {
+    "kind": "other",
+    "text": "len(token)",
+    "const": null,
+    "items": [],
+    "names": [
+     "token"
+    ],
+    "type": "int",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "const",
+    "text": "16",
+    "const": 16,
+    "items": [],
+    "names": [],
+    "type": "int",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 54,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "op": "==",
+   "left": {
+    "kind": "other",
+    "text": "tokenType",
+    "const": null,
+    "items": [],
+    "names": [
+     "tokenType"
+    ],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "const",
+    "text": "\"bearer\"",
+    "const": "bearer",
+    "items": [],
+    "names": [],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 55,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "op": "==",
+   "left": {
+    "kind": "other",
+    "text": "token.Valid",
+    "const": null,
+    "items": [],
+    "names": [
+     "token",
+     "Valid"
+    ],
+    "type": "bool",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "const",
+    "text": "true",
+    "const": true,
+    "items": [],
+    "names": [],
+    "type": "bool",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 56,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "op": "==",
+   "left": {
+    "kind": "other",
+    "text": "adminPassword",
+    "const": null,
+    "items": [],
+    "names": [
+     "adminPassword"
+    ],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "other",
+    "text": "req.Password",
+    "const": null,
+    "items": [],
+    "names": [
+     "req",
+     "Password"
+    ],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 57,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "op": "!=",
+   "left": {
+    "kind": "other",
+    "text": "input",
+    "const": null,
+    "items": [],
+    "names": [
+     "input"
+    ],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "other",
+    "text": "cfg.APIKey",
+    "const": null,
+    "items": [],
+    "names": [
+     "cfg",
+     "APIKey"
+    ],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 58,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "op": "==",
+   "left": {
+    "kind": "other",
+    "text": "req.TokenURL",
+    "const": null,
+    "items": [],
+    "names": [
+     "req",
+     "TokenURL"
+    ],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "other",
+    "text": "u",
+    "const": null,
+    "items": [],
+    "names": [
+     "u"
+    ],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 59,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "op": "==",
+   "left": {
+    "kind": "other",
+    "text": "err",
+    "const": null,
+    "items": [],
+    "names": [
+     "err"
+    ],
+    "type": "error",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "nil",
+    "text": "nil",
+    "const": null,
+    "items": [],
+    "names": [],
+    "type": "untyped nil",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 60,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "op": "==",
+   "left": {
+    "kind": "other",
+    "text": "count",
+    "const": null,
+    "items": [],
+    "names": [
+     "count"
+    ],
+    "type": "int",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "const",
+    "text": "3",
+    "const": 3,
+    "items": [],
+    "names": [],
+    "type": "int",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 61,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "op": "==",
+   "left": {
+    "kind": "other",
+    "text": "sessionToken",
+    "const": null,
+    "items": [],
+    "names": [
+     "sessionToken"
+    ],
+    "type": "example.test/auth.Token",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "other",
+    "text": "want",
+    "const": null,
+    "items": [],
+    "names": [
+     "want"
+    ],
+    "type": "example.test/auth.Token",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 62,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "op": "==",
+   "left": {
+    "kind": "other",
+    "text": "password",
+    "const": null,
+    "items": [],
+    "names": [
+     "password"
+    ],
+    "type": "string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "right": {
+    "kind": "const",
+    "text": "\"admin\"",
+    "const": "admin",
+    "items": [],
+    "names": [],
+    "type": "untyped string",
+    "error_text": false,
+    "returns": null,
+    "span": null
+   },
+   "file": "session.go",
+   "line": 63,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  }
+ ],
+ "assigns": [],
+ "producer": "frontend_ts",
+ "go_version": null,
+ "modules": [
+  {
+   "dir": ".",
+   "path": "example.test/root",
+   "go": "1.26",
+   "toolchain": null,
+   "requires": [],
+   "producer": "frontend_ts"
+  },
+  {
+   "dir": "svc2",
+   "path": "example.test/svc2",
+   "go": "1.26",
+   "toolchain": null,
+   "requires": [],
+   "producer": "frontend_ts"
+  },
+  {
+   "dir": "svc3",
+   "path": "example.test/svc3",
+   "go": "1.26",
+   "toolchain": null,
+   "requires": [],
+   "producer": "frontend_ts"
+  },
+  {
+   "dir": "svc4",
+   "path": "example.test/svc4",
+   "go": "1.26",
+   "toolchain": null,
+   "requires": [],
+   "producer": "frontend_ts"
+  },
+  {
+   "dir": "svc5",
+   "path": "example.test/svc5",
+   "go": "1.26",
+   "toolchain": null,
+   "requires": [],
+   "producer": "frontend_ts"
+  }
+ ],
+ "unresolved_modules": [],
+ "diagnostics": [],
+ "functions": [
+  {
+   "id": "app.mint",
+   "name": "mint",
+   "receiver": null,
+   "file": "session.go",
+   "start_line": 100,
+   "end_line": 103,
+   "body": "func mint() {\n\tt.SignedString(jwt.UnsafeAllowNoneSignatureType)\n\t_ = 1\n}"
+  },
+  {
+   "id": "app.note",
+   "name": "note",
+   "receiver": null,
+   "file": "session.go",
+   "start_line": 105,
+   "end_line": 107,
+   "body": "func note() {\n\t// jwt.UnsafeAllowNoneSignatureType is not used\n}"
+  },
+  {
+   "id": "app.handle",
+   "name": "handle",
+   "receiver": null,
+   "file": "session.go",
+   "start_line": 93,
+   "end_line": 98,
+   "body": "func handle() {}"
+  }
+ ],
+ "routers": [],
+ "routes": [
+  {
+   "router": "app.r",
+   "framework": "net_http",
+   "methods": null,
+   "path": "/me",
+   "handler": "app.handle",
+   "handler_name": "handle",
+   "middleware": [],
+   "seq": 0,
+   "file": "session.go",
+   "line": 94,
+   "resolution": "type",
+   "snippet": "r.HandleFunc(\"/me\", handle)",
+   "handler_auth": "unknown",
+   "response_kind": null,
+   "extra_params": []
+  }
+ ],
+ "middleware_uses": [],
+ "root_wrappers": [],
+ "notes": [],
+ "flows": [],
+ "structs": [],
+ "responses": [],
+ "limited_functions": []
+}

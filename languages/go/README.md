@@ -170,6 +170,44 @@ by concatenation or `fmt.Sprintf` with a literal part, a credential in a struct 
 that is only named in a comment, and a hardcoded token whose name has no credential word (`Authorization` is
 ignored on purpose). A password a name-suffix rule hides (`passwordName`) is not seen.
 
+## Configuration rules: cookies, sessions, comparison, JWT (`rules_session.py`)
+
+Same confidence rules as above (definite only when type-resolved or the deciding value is a literal written at that
+spot; everything else `REVIEW`; a degraded run is all `REVIEW`). Web 2025 / 2021 / API: A07 / A07 / API2 for all five.
+
+- **GO-SESS-001** (medium) -- an `http.Cookie` (also echo), `fiber.Cookie`, gorilla/sessions or gin-contrib `Options`
+  literal without `Secure: true` or without `HttpOnly: true`, as one finding naming the missing flags, and
+  `SameSite: None` without Secure. A flag set to false by a later assignment (`ck.Secure = false`) is reported at the
+  assignment; a false that a later assignment seems to undo is `REVIEW`. gin `c.SetCookie` with argument 5 (secure) or
+  6 (httpOnly) false. A flag that comes from a variable is `REVIEW`.
+- **GO-SESS-002** (high) -- `sessions.NewCookieStore`, `NewFilesystemStore`, gin-contrib `cookie.NewStore` or
+  `securecookie.New` with an empty, nil or constant key (a literal, `[]byte("...")`, a named constant). A hash key
+  with no encryption key is `REVIEW` (the scanner cannot tell what the session holds). The key is never printed.
+- **GO-SESS-003** (medium) -- `==` or `!=` where a side is named like a secret (`watch.secret_names`; names that end in
+  a describing word such as `tokenType` or `TokenURL` are skipped), and `bytes.Equal`, `bytes.Compare`,
+  `strings.Compare` and `strings.EqualFold` over such names. Comparisons with `""`, `nil`, a number, a bool or a
+  `len(...)`, and values the type checker knows are not strings, are not reported. A value of an unknown or named
+  type, or any value in a degraded run, is `REVIEW`. `subtle.ConstantTimeCompare` and `hmac.Equal` are fine.
+- **GO-JWT-001** (high) -- `Parse` or `ParseWithClaims` (functions and `Parser` methods of golang-jwt v4 and v5 and
+  jwt-go) with a func-literal keyfunc whose source lines never read `.Method`, and no `WithValidMethods`. A named
+  keyfunc is `REVIEW`. A `Parser` method call is judged with the parsers built in its own file: one with
+  `WithValidMethods` makes it safe, none in the file makes it `REVIEW`. `ParseUnverified` in a route handler is
+  reported, elsewhere `REVIEW`. `jwt.UnsafeAllowNoneSignatureType` inside any function body and
+  `jws.WithInsecureNoSignature` anywhere are reported.
+- **GO-JWT-002** (medium) -- v4 or jwt-go `VerifyExpiresAt(_, false)`; a v5 `jwt.NewParser(...)` without
+  `WithExpirationRequired` in a module that also calls `NewWithClaims` with a claims literal that has no `exp` or
+  `ExpiresAt` (claims held in a variable make it `REVIEW`); a `time.Time.Add` of more than 30 days in a function that
+  calls `NewWithClaims` is `REVIEW` (helper only: the front end cannot evaluate `time.Hour * 24 * 365`).
+
+Known gaps (sessions and JWT): a cookie built for an outgoing request (`AddCookie`) is reported like a response
+cookie; cookie flags set by middleware configuration (fiber `session.Config`, gin-contrib `Options` set through
+`store.Options(...)`); a keyfunc that checks the method in a helper function it calls (reported); a keyfunc that
+checks `token.Header["alg"]` instead of `.Method` (reported); `UnsafeAllowNoneSignatureType` in a package-level
+variable (only function bodies are read); `lestrrat-go/jwx` and `go-jose` parsing options other than
+`WithInsecureNoSignature`; `ParseUnverified` whose result is used in a helper that is called from a handler;
+`jwt.Parse` with `WithExpirationRequired` missing (only `NewParser` is judged); a comparison hidden inside a helper
+(`isValid(token, expected)`).
+
 ## Stubs and limited functions
 
 The helper type-checks third-party packages against bundled stubs when the real source is not available; a

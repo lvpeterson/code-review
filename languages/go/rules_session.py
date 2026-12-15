@@ -1,4 +1,5 @@
-"""Go credential, session and JWT rules over the watch facts: GO-SEC-001 (hardcoded credentials).
+"""Go credential, session and JWT rules over the watch facts: GO-SEC-001 (hardcoded credentials), GO-SESS-001..003
+(cookies, session keys, secret comparison) and GO-JWT-001, 002 (JWT configuration).
 
 A credential is a constant string stored under a credential-like name (``watch.secret_names``): a package or local
 constant or variable, a struct field in a literal, a ``map`` literal key, or a connection string with a password in
@@ -169,4 +170,478 @@ def check_project(model: GoModel) -> list[Finding]:
     out = _check_assigns(model, seen)
     out += _check_maps(model)
     out += _check_dsns(model, seen)
+    out += (_check_cookie_values(model) + _check_gin_cookies(model) + _check_session_keys(model)
+            + _check_comparisons(model) + _check_jwt_parse(model) + _check_jwt_unverified(model)
+            + _check_jwt_none(model) + _check_jwt_expiry(model))
+    return out
+
+
+# ===================================================================================================================
+# Cookies, sessions, secret comparison and JWT: GO-SESS-001..003, GO-JWT-001, GO-JWT-002
+# ===================================================================================================================
+from languages.go import flows as _flows                      # noqa: E402
+from languages.go.facts import CallFact, CompositeFact          # noqa: E402
+from languages.go.model import _owner                            # noqa: E402
+from languages.go.rules_crypto import _arg, _bool, _hardcoded, _num, _written_here   # noqa: E402
+from languages.go.tables import pkg_candidates                   # noqa: E402
+
+_SPELLINGS = {"Secure": ("Secure",), "HttpOnly": ("HttpOnly", "HTTPOnly")}
+
+
+def _short(pkg: str | None) -> str:
+    parts = [p for p in (pkg or "").split("/") if p]
+    while parts and re.fullmatch(r"v\d+", parts[-1]):
+        parts.pop()
+    return parts[-1] if parts else ""
+
+
+def _is_same_site_none(v: Value) -> bool:
+    t = v.text.replace(" ", "")
+    return "SameSiteNone" in t or "SameSite=None" in t or (isinstance(v.const, str) and v.const.lower() == "none")
+
+
+# -- GO-SESS-001 --------------------------------------------------------------------------------------------------
+def _flag_problem(flag: str, group: list[CompositeFact], degraded: bool):
+    """``(kind, fact, conf, detail)`` for one flag of one cookie or options value, or None when it is true.
+
+    kind is ``"false"`` (set to false), ``"absent"`` (a literal that never sets it) or ``"unknown"`` (set from
+    something that is not a constant). Every setting is judged on its own, as for ``tls.Config``: a false that a
+    later assignment seems to undo is still reported, at REVIEW.
+    """
+    settings = [(f.fields[n], f) for f in group for n in _SPELLINGS[flag] if n in f.fields]
+    literal = next((f for f in group if f.origin == "literal"), None)
+    if not settings:
+        if literal is None:
+            return None
+        conf = None if (literal.resolution == "type" and not degraded) else REVIEW
+        return "absent", literal, conf, f"`{flag}` is not set (the default is false)"
+    bad = [(i, v, f) for i, (v, f) in enumerate(settings) if _bool(v) is False]
+    if bad:
+        i, v, f = bad[-1]
+        conf = watch.confidence(f, v, degraded=degraded)
+        detail = f"`{flag}` is set to false"
+        if any(_bool(x) is not False for x, _ in settings[i + 1:]):
+            conf = REVIEW
+            detail += " (a later assignment sets it again, and the scanner cannot tell which one is in force)"
+        return "false", f, conf, detail
+    unknown = [(v, f) for v, f in settings if _bool(v) is None]
+    if unknown:
+        v, f = unknown[-1]
+        return "unknown", f, REVIEW, f"`{flag}` is set from `{v.text}`, which is not a constant the scanner can read"
+    return None
+
+
+def _check_cookie_values(model: GoModel) -> list[Finding]:
+    degraded = bool(model.degraded)
+    groups: dict = {}
+    for c in sorted(watch.composites_for(model, "GO-SESS-001"), key=lambda c: (c.origin != "literal", c.line)):
+        key = watch._var_key(c) if c.var else ("solo", c.file, c.line, c.closure_line, id(c))
+        groups.setdefault(key, []).append(c)
+    out = []
+    for group in groups.values():
+        first = group[0]
+        problems = {fl: _flag_problem(fl, group, degraded) for fl in _SPELLINGS}
+        problems = {fl: p for fl, p in problems.items() if p}
+        same_site = [f.fields["SameSite"] for f in group if "SameSite" in f.fields]
+        none_site = bool(same_site) and _is_same_site_none(same_site[-1])
+        if not problems:
+            continue
+        if none_site and "Secure" in problems:
+            problems["Secure"] = (*problems["Secure"][:3], problems["Secure"][3] + ", and SameSite is None, which browsers "
+                                  "accept only on a Secure cookie")
+        conf = None if any(p[2] is None for p in problems.values()) else REVIEW
+        line_fact = min((p[1] for p in problems.values()), key=lambda f: f.line)
+        what = f"{_short(first.pkg)}.{first.type_name}"
+        details = "; ".join(p[3] for p in problems.values())
+        names = ", ".join(f"`{fl}`" for fl in problems)
+        note = ""
+        if conf == REVIEW:
+            note = (" It is REVIEW because " + ("a flag is set from a value that is not a constant"
+                    if any(p[0] == "unknown" for p in problems.values()) else
+                    "this run is degraded or the type was matched by import path and name only, or a later setting may "
+                    "undo it") + ".")
+        out.append(watch.finding(
+            "GO-SESS-001", "medium", f"Cookie without {' and '.join(problems)} ({what})",
+            f"A `{what}` value is missing the flags {names}: {details}. A cookie without Secure travels over plain HTTP, "
+            f"and one without HttpOnly can be read by script (XSS). Set both to true.{note}", line_fact, conf))
+    return out
+
+
+def _check_gin_cookies(model: GoModel) -> list[Finding]:
+    degraded = bool(model.degraded)
+    out = []
+    for c in watch.calls_for(model, "GO-SESS-001"):
+        if c.name != "SetCookie":
+            continue
+        if not c.args and c.recv:
+            out.append(watch.finding(
+                "GO-SESS-001", "medium", "Cookie flags not readable (SetCookie)",
+                "`SetCookie` is used as a function value, so its Secure and HttpOnly arguments could not be read.", c,
+                REVIEW))
+            continue
+        if len(c.args) < 7:
+            continue                                   # echo's SetCookie(*http.Cookie): the literal is judged itself
+        problems, conf_list = [], []
+        for idx, flag in ((5, "Secure"), (6, "HttpOnly")):
+            v = c.args[idx]
+            b = _bool(v)
+            if b is True:
+                continue
+            if b is False:
+                problems.append(f"argument {idx} (`{flag}`) is false")
+                conf_list.append(watch.confidence(c, v, degraded=degraded))
+            else:
+                problems.append(f"argument {idx} (`{flag}`) is `{v.text}`, which is not a constant")
+                conf_list.append(REVIEW)
+        if not problems:
+            continue
+        conf = None if None in conf_list else REVIEW
+        out.append(watch.finding(
+            "GO-SESS-001", "medium", "Cookie without Secure or HttpOnly (gin SetCookie)",
+            f"`SetCookie` sets a cookie with " + " and ".join(problems) + ". A cookie without Secure travels over plain "
+            "HTTP, and one without HttpOnly can be read by script (XSS)."
+            + ("" if conf is None else " It is REVIEW because a flag is not a literal written at that spot, or the "
+               "call was matched by import path and name only."), c, conf))
+    return out
+
+
+# -- GO-SESS-002 --------------------------------------------------------------------------------------------------
+def _check_session_keys(model: GoModel) -> list[Finding]:
+    degraded = bool(model.degraded)
+    out, seen = [], set()
+    for c in watch.calls_for(model, "GO-SESS-002"):
+        if (c.file, c.line, c.name, c.closure_line) in seen:
+            continue
+        seen.add((c.file, c.line, c.name, c.closure_line))
+        first = 1 if c.name == "NewFilesystemStore" else 0
+        keys = c.args[first:]
+        what = f"{_short(c.pkg)}.{c.name}"
+        bad, conf = None, None
+        for i, v in enumerate(keys):
+            if i > 1 and c.name == "New":
+                break
+            if v.kind == "nil" or (isinstance(v.const, str) and v.const == ""):
+                if c.name == "New" and i == 1:
+                    continue                           # no block key: judged below
+                bad = f"key {i} is empty"
+                spot = v.kind == "nil" or _written_here(v)
+                conf = None if (c.resolution == "type" or (not degraded and spot)) else REVIEW
+                break
+            hard, shown_value = _hardcoded(v)
+            if hard:
+                bad = f"key {i} is a constant in the source ({watch.shown(v)}; {shown_value})"
+                conf = None if (c.resolution == "type" or (not degraded and _written_here(v))) else REVIEW
+                break
+        if bad is None and not keys:
+            bad, conf = "no key is given", (None if not degraded else REVIEW)
+        if bad:
+            out.append(watch.finding(
+                "GO-SESS-002", "high", f"Session or cookie key hardcoded or empty ({what})",
+                f"`{what}` is given a key that is not secret: {bad}. Anyone with the code or the binary can forge or "
+                f"read the cookies. Load the keys from the environment or a secret store."
+                + ("" if conf is None else " It is REVIEW because the call was matched by import path and name only "
+                   "and the key is not a literal written at that spot."), c, conf))
+            continue
+        one_key = (c.name == "New" and (len(c.args) == 1 or (len(c.args) > 1 and c.args[1].kind == "nil"))) or \
+                  (c.name != "New" and len(keys) == 1)
+        if one_key:
+            out.append(watch.finding(
+                "GO-SESS-002", "high", f"Session cookie signed but not encrypted ({what})",
+                f"`{what}` is given a hash key only, with no encryption key. The cookie value is signed but can be read "
+                f"by the user. This is a problem only when the session holds identity or secrets. It is REVIEW because "
+                f"the scanner cannot tell what the session stores.", c, REVIEW))
+    return out
+
+
+# -- GO-SESS-003 --------------------------------------------------------------------------------------------------
+_NON_STRING = frozenset({"int", "int8", "int16", "int32", "int64", "uint", "uint16", "uint32", "uint64", "uintptr",
+                         "float32", "float64", "complex64", "complex128", "bool", "error", "rune", "time.Time",
+                         "time.Duration", "untyped int", "untyped float", "untyped bool", "untyped rune", "untyped nil"})
+_STRING_LIKE = frozenset({"string", "[]byte", "[]uint8", "untyped string"})
+
+
+def _secret_ident(v: Value) -> str | None:
+    """The secret-like name in an expression (``cfg.Password`` gives ``Password``), or None."""
+    t = load_tables()
+    for n in reversed(v.names):
+        if t.is_secret_name(n) and not _describes_a_secret(n):
+            return n
+    return None
+
+
+def _type_state(v: Value) -> str:
+    """``"string"`` (known string or bytes), ``"other"`` (known and not a string) or ``"unknown"``."""
+    ty = v.type
+    if ty is None:
+        return "unknown"
+    if ty in _STRING_LIKE or re.fullmatch(r"\[\d+\](?:byte|uint8)", ty):
+        return "string"
+    if ty in _NON_STRING:
+        return "other"
+    return "unknown"
+
+
+def _empty_or_nil(v: Value) -> bool:
+    return v.kind == "nil" or (isinstance(v.const, str) and v.const == "")
+
+
+_NUMBER_OR_BOOL = re.compile(r"^(?:[+-]?(?:0[xXbBoO])?[0-9][0-9_.]*(?:[eE][+-]?\d+)?|true|false)$")
+
+
+def _non_string_const(v: Value) -> bool:
+    """A number or a bool (the front end gives a literal's constant as text, so the source text is read too), or a
+    length: not a comparison of two strings."""
+    t = v.text.strip()
+    return ((v.const is not None and not isinstance(v.const, str)) or bool(_NUMBER_OR_BOOL.match(t))
+            or t.startswith(("len(", "cap(")))
+
+
+def _compare_finding(fact, what: str, secret_v: Value, other: Value, name: str, degraded: bool) -> Finding | None:
+    if _empty_or_nil(secret_v) or _empty_or_nil(other) or _non_string_const(secret_v) or _non_string_const(other):
+        return None                                    # an emptiness check, or not a string comparison
+    states = {_type_state(secret_v), _type_state(other)}
+    if "other" in states:
+        return None
+    sure = states == {"string"} or (_type_state(secret_v) == "string")
+    conf = None if (fact.resolution == "type" and sure and not degraded) else REVIEW
+    return watch.finding(
+        "GO-SESS-003", "medium", "Secret compared without a constant-time function",
+        f"{what} compares `{name}` with a plain comparison. It stops at the first byte that differs, so the time it "
+        f"takes tells an attacker how much of a guess is right. Compare secrets, tokens, MACs and password hashes "
+        f"with `subtle.ConstantTimeCompare` or `hmac.Equal`."
+        + ("" if conf is None else " It is REVIEW because the type of the value is not known to be a string or bytes, "
+           "or this run has no type information."), fact, conf)
+
+
+def _check_comparisons(model: GoModel) -> list[Finding]:
+    degraded = bool(model.degraded)
+    out = []
+    for c in model.facts.compares:
+        for sv, ov in ((c.left, c.right), (c.right, c.left)):
+            name = _secret_ident(sv)
+            if name is None:
+                continue
+            f = _compare_finding(c, f"The `{c.op}` comparison", sv, ov, name, degraded)
+            if f is not None:
+                out.append(f)
+            break
+    seen = set()
+    for c in watch.calls_for(model, "GO-SESS-003"):
+        if (c.file, c.line, c.name, c.closure_line) in seen or len(c.args) < 2:
+            continue
+        seen.add((c.file, c.line, c.name, c.closure_line))
+        a, b = c.args[0], c.args[1]
+        for sv, ov in ((a, b), (b, a)):
+            name = _secret_ident(sv)
+            if name is None:
+                continue
+            f = _compare_finding(c, f"`{_short(c.pkg)}.{c.name}`", sv, ov, name, degraded)
+            if f is not None:
+                out.append(f)
+            break
+    return out
+
+
+# -- GO-JWT-001 ---------------------------------------------------------------------------------------------------
+_KEYFUNC_INDEX = {"Parse": 1, "ParseWithClaims": 2}
+_METHOD_READ = re.compile(r"\.Method\b")
+_COMMENT = re.compile(r"//[^\n]*")
+_NONE_ALG = re.compile(r"\bUnsafeAllowNoneSignatureType\b")
+
+
+def _span_source(model: GoModel, file: str, span: list[int] | None) -> str | None:
+    if not span or len(span) != 2:
+        return None
+    cache = model.cache.setdefault("session_src", {})
+    if file not in cache:
+        try:
+            cache[file] = (model.root / file).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            cache[file] = None
+    lines = cache[file]
+    if lines is None or span[0] < 1 or span[1] > len(lines):
+        return None
+    return _COMMENT.sub("", "\n".join(lines[span[0] - 1:span[1]]))
+
+
+def _parser_valid_in_file(model: GoModel, c: CallFact) -> bool | None:
+    """For a ``Parser`` method call: True when a parser built in the same file lists valid methods, False when one is
+    built there without, None when no parser is built in the file (it comes from somewhere else)."""
+    seen = False
+    for x in model.facts.calls:
+        if x.file == c.file and x.name == "NewParser" and x.pkg and any(
+                p in pkg_candidates(x.pkg) for p in ("github.com/golang-jwt/jwt", "github.com/dgrijalva/jwt-go")):
+            seen = True
+            if any("WithValidMethods" in a.text for a in x.args):
+                return True
+    for x in model.facts.composites:
+        if x.file == c.file and x.type_name == "Parser":
+            seen = True
+            if "ValidMethods" in x.fields:
+                return True
+    return False if seen else None
+
+
+def _check_jwt_parse(model: GoModel) -> list[Finding]:
+    degraded = bool(model.degraded)
+    out, seen = [], set()
+    for c in watch.calls_for(model, "GO-JWT-001"):
+        if c.name not in _KEYFUNC_INDEX or (c.file, c.line, c.name, c.closure_line) in seen:
+            continue
+        seen.add((c.file, c.line, c.name, c.closure_line))
+        idx = _KEYFUNC_INDEX[c.name]
+        what = f"{_short(c.pkg)}.{'Parser.' if c.recv else ''}{c.name}"
+        if len(c.args) <= idx:
+            out.append(watch.finding(
+                "GO-JWT-001", "high", f"JWT keyfunc not readable ({what})",
+                f"`{what}` is used without its arguments in view, so the keyfunc could not be read.", c, REVIEW))
+            continue
+        if any("WithValidMethods" in a.text for a in c.args[idx + 1:]):
+            continue
+        origin = _parser_valid_in_file(model, c) if c.recv else False
+        if origin is True:
+            continue
+        kf = c.args[idx]
+        conf, why = REVIEW, ""
+        src = _span_source(model, c.file, kf.span) if kf.kind == "func" else None
+        if kf.kind == "func" and src is not None:
+            if _METHOD_READ.search(src):
+                continue
+            conf = None if not degraded else REVIEW
+            if origin is None and c.recv:
+                conf, why = REVIEW, " It is REVIEW because the parser is built in another file and may list valid methods."
+        elif kf.kind == "func":
+            why = " It is REVIEW because the source of the keyfunc could not be read."
+        else:
+            why = (f" It is REVIEW because the keyfunc is `{kf.text}`, a function the scanner did not read; check that "
+                   f"it rejects tokens whose signing method is not the expected one.")
+        out.append(watch.finding(
+            "GO-JWT-001", "high", f"JWT signing method not checked ({what})",
+            f"`{what}` is given a keyfunc that never reads `token.Method`, and no `WithValidMethods` option. The token "
+            f"chooses its own algorithm, so an attacker can switch to `none`, or to HS256 using a public key as the "
+            f"secret. Check `token.Method` in the keyfunc or pass `jwt.WithValidMethods`.{why}", c, conf))
+    return out
+
+
+def _check_jwt_unverified(model: GoModel) -> list[Finding]:
+    degraded = bool(model.degraded)
+    out, seen = [], set()
+    for c in watch.calls_for(model, "GO-JWT-001"):
+        if c.name != "ParseUnverified" or (c.file, c.line, c.closure_line) in seen:
+            continue
+        seen.add((c.file, c.line, c.closure_line))
+        route = _flows.route_for(c, model.facts)
+        conf = None if (route is not None and c.resolution == "type" and not degraded) else REVIEW
+        where = (f"in a route handler ({route.path})" if route is not None else
+                 "outside any route handler the scanner found")
+        out.append(watch.finding(
+            "GO-JWT-001", "high", "JWT parsed without verifying the signature (ParseUnverified)",
+            f"`ParseUnverified` is called {where}. It reads the claims without checking the signature, so anyone can "
+            f"forge them. Use `Parse` with a keyfunc."
+            + ("" if conf is None else " It is REVIEW because the call is not in a route handler the scanner could "
+               "tie to a route, or this run has no type information."), c, conf))
+    return out
+
+
+def _check_jwt_none(model: GoModel) -> list[Finding]:
+    degraded = bool(model.degraded)
+    out, seen = [], set()
+    for fn in model.facts.functions.values():
+        for i, line in enumerate(fn.body.splitlines()):
+            if _NONE_ALG.search(_COMMENT.sub("", line)):
+                key = (fn.file, fn.start_line + i)
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append(Finding(
+                    check_id="GO-JWT-001", severity="high", title="JWT `none` algorithm allowed (UnsafeAllowNoneSignatureType)",
+                    description="`jwt.UnsafeAllowNoneSignatureType` lets an unsigned token pass as valid. It exists "
+                                "for tests only. Remove it, and reject the `none` algorithm."
+                                + (" It is REVIEW because this run has no type information." if degraded else ""),
+                    file=fn.file, line=fn.start_line + i, route=None, confidence=REVIEW if degraded else None))
+    for c in watch.calls_for(model, "GO-JWT-001"):
+        if c.name != "WithInsecureNoSignature" or (c.file, c.line) in seen:
+            continue
+        seen.add((c.file, c.line))
+        conf = None if (c.resolution == "type" and not degraded) else REVIEW
+        out.append(watch.finding(
+            "GO-JWT-001", "high", "JWT signing without a signature (WithInsecureNoSignature)",
+            "`jws.WithInsecureNoSignature` produces or accepts a token with no signature, so anyone can forge it. "
+            "Remove it." + ("" if conf is None else " It is REVIEW because the call was matched by import path and "
+                            "name only."), c, conf))
+    return out
+
+
+# -- GO-JWT-002 ---------------------------------------------------------------------------------------------------
+_MAX_LIFETIME_NS = 30 * 24 * 3600 * 1_000_000_000
+_EXP_IN_CLAIMS = re.compile(r'"exp"|\bExpiresAt\b')
+
+
+def _module_of(model: GoModel, file: str) -> str | None:
+    return _owner(file, [m.dir for m in model.facts.modules])
+
+
+def _claims_state(v: Value | None) -> str:
+    """``"exp"``, ``"noexp"`` (a claims literal that holds no expiry) or ``"unknown"`` (a variable or a call)."""
+    if v is None or v.kind != "composite" or len(v.text) >= 119:
+        return "unknown"
+    return "exp" if _EXP_IN_CLAIMS.search(v.text) else "noexp"
+
+
+def _check_jwt_expiry(model: GoModel) -> list[Finding]:
+    degraded = bool(model.degraded)
+    calls = watch.calls_for(model, "GO-JWT-002")
+    out = []
+    for c in calls:
+        if c.name == "VerifyExpiresAt":
+            v = _arg(c, 1)
+            if v is None:
+                continue
+            b = _bool(v)
+            if b is True:
+                continue
+            conf = watch.confidence(c, v, degraded=degraded) if b is False else REVIEW
+            out.append(watch.finding(
+                "GO-JWT-002", "medium", "JWT expiry not required (VerifyExpiresAt)",
+                f"`VerifyExpiresAt` is called with `required` "
+                + ("false" if b is False else f"set from `{v.text}`") +
+                ", so a token with no `exp` claim passes the check and never expires. Pass true."
+                + ("" if conf is None else " It is REVIEW because the value is not a literal written at that spot, or "
+                   "this run has no type information."), c, conf))
+    mints = [c for c in calls if c.name == "NewWithClaims"]
+    for c in calls:
+        if c.name != "NewParser" or "v5" not in (c.pkg or "").split("/"):
+            continue
+        if any("WithExpirationRequired" in a.text for a in c.args):
+            continue
+        mod = _module_of(model, c.file)
+        states = [(m, _claims_state(_arg(m, 1))) for m in mints if _module_of(model, m.file) == mod]
+        noexp = [m for m, s in states if s == "noexp"]
+        unknown = [m for m, s in states if s == "unknown"]
+        if not noexp and not unknown:
+            continue
+        sure = [m for m in noexp if m.resolution == "type"]
+        conf = None if (sure and c.resolution == "type" and not degraded) else REVIEW
+        ref = (sure or noexp or unknown)[0]
+        out.append(watch.finding(
+            "GO-JWT-002", "medium", "JWT parser does not require an expiry (NewParser)",
+            f"`jwt.NewParser` is built without `WithExpirationRequired`, and this module mints tokens "
+            + (f"whose claims hold no `exp` (for example at {ref.file}:{ref.line})" if noexp else
+               f"whose claims the scanner could not read (for example at {ref.file}:{ref.line})")
+            + ". A token without `exp` is then accepted and never expires. Add `jwt.WithExpirationRequired()`."
+            + ("" if conf is None else " It is REVIEW because the claims are not a literal that is read at that spot, "
+               "or this run has no type information."), c, conf))
+    for c in calls:
+        if c.name != "Add" or c.recv != "Time":
+            continue
+        n = _num(_arg(c, 0)) if c.args else None
+        if n is None or n <= _MAX_LIFETIME_NS:
+            continue
+        if not any(m.file == c.file and m.function == c.function for m in mints):
+            continue
+        out.append(watch.finding(
+            "GO-JWT-002", "medium", "JWT lifetime over 30 days",
+            f"A token is minted in this function with a lifetime of about {n // (24 * 3600 * 10**9)} days. A stolen "
+            f"token stays useful that long. It is REVIEW because the scanner cannot tell whether this value is the "
+            f"token lifetime.", c, REVIEW))
     return out
