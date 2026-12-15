@@ -137,6 +137,14 @@ def test_package_string_variable_is_a_value(tmp_path):
     assert [_const(c["args"][0]) for c in _calls(d)] == ["p", "lit"]
 
 
+@pytest.mark.parametrize("recv", ["case k = <-ch:", "case k, ok = <-ch:"])
+def test_package_variable_written_by_select_receive_is_not_a_const(tmp_path, recv):
+    d = _doc(tmp_path, HEAD + 'import "crypto/aes"\n\nvar k = "a"\nvar ok bool\n\n'
+             'func f(ch chan string) {\n\tselect { ' + recv + ' }\n\taes.NewCipher([]byte(k))\n}\n')
+    (c,) = _calls(d, "NewCipher")
+    assert _const(c["args"][0]) is None
+
+
 def test_package_variable_across_files_of_one_package(tmp_path):
     files = {"main.go": HEAD + 'import "crypto/aes"\n\nfunc main() { aes.NewCipher(key); aes.NewCipher(other) }\n',
              "a.go": HEAD + 'var key = []byte("shared")\nvar other = []byte("o")\n',

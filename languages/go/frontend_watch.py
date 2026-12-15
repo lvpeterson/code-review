@@ -236,7 +236,7 @@ class _Pkg:
                 self._mark(n.named_children[0], self.mutated)
             elif t == "unary_expression" and _t(n.child_by_field_name("operator")) == "&":
                 self._mark(n.child_by_field_name("operand"), self.mutated)
-            elif t == "range_clause" and any(c.type == "=" for c in n.children):
+            elif t in ("range_clause", "receive_statement") and any(c.type == "=" for c in n.children):
                 for c in n.child_by_field_name("left").named_children:
                     self._mark(c, self.mutated)
             elif t == "call_expression":
