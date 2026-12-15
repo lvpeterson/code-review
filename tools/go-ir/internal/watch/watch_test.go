@@ -817,3 +817,37 @@ func main() {}`)
 		t.Fatalf("lines = %v, want %v", lines, want)
 	}
 }
+
+func TestMethodRowAliasedAndPromotedReceivers(t *testing.T) {
+	extraCalls = []map[string]any{
+		{"pkg": "github.com/x/sessions", "recv": "Session", "name": "Save", "rules": []string{"go-test"}},
+	}
+	t.Cleanup(func() { extraCalls = nil })
+	o := one(t, `package main
+import "github.com/x/sessions"
+type Sess = sessions.Session
+type Local struct{}
+type S struct{ *sessions.Session }
+type Store struct{}
+func (Store) Save() error { return nil }
+type Plain struct{ n int }
+func alias(s *Sess) { s.Save() }
+func local(s *Local) { s.Save() }
+func promoted(s S) { s.Save() }
+func promotedPtr(s *S) { s.Save() }
+func store(s Store) { s.Save() }
+func plain(s Plain) { s.Save() }
+func main() {}`)
+	var lines []int
+	for _, c := range callsNamed(o, "Save") {
+		if c.Resolution != "name" || c.Recv == nil || *c.Recv != "Session" {
+			t.Fatalf("call = %+v", c)
+		}
+		lines = append(lines, c.Line)
+	}
+	// alias, promoted, promotedPtr emit; local and plain (no such method), store (resolved method) do not
+	want := []int{9, 11, 12}
+	if fmt.Sprint(lines) != fmt.Sprint(want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+}

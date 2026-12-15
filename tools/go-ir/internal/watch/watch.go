@@ -499,18 +499,52 @@ func (fc *fileCtx) callees(fun ast.Expr) []callee {
 			return nil
 		}
 	}
-	if t := fc.typeOf(sel.X); t != nil && !invalidBehindPointers(t) {
-		return nil // the receiver resolved: a method it does not have is not a watched one
+	if t := fc.typeOf(sel.X); t != nil && !invalidBehindPointers(t) && !hasInvalidEmbedded(t, 0) {
+		return nil // the receiver resolved and has no unresolved embedded type: a method it does not have is not a watched one
 	}
-	recvName := fc.declaredTypeName(sel.X)
+	recvName, qualified := fc.declaredTypeName(sel.X)
+	// The declared name narrows the rows only when it is the receiver of some row with this method name;
+	// a bare local alias or type name (`type Sess = pkg.Session`) tells nothing, so every row stays. A
+	// package-qualified name (`*pkg.Other`) is a real type name and always narrows.
+	narrow := qualified && recvName != ""
+	for _, row := range fc.r.w.Calls {
+		if row.Name == sel.Sel.Name && row.Recv != nil && recvName != "" && *row.Recv == recvName {
+			narrow = true
+		}
+	}
 	var out []callee
 	for _, row := range fc.r.w.Calls {
-		if row.Name != sel.Sel.Name || row.Recv == nil || *row.Recv == "" || (recvName != "" && *row.Recv != recvName) {
+		if row.Name != sel.Sel.Name || row.Recv == nil || *row.Recv == "" || (narrow && *row.Recv != recvName) {
 			continue
 		}
 		out = append(out, callee{row.Pkg, *row.Recv, row.Name, "name"})
 	}
 	return out
+}
+
+// hasInvalidEmbedded is true for a struct type (or pointer to one) with an embedded field whose type did
+// not resolve, directly or through nested embedded structs: a promoted method through it is unknown.
+func hasInvalidEmbedded(t types.Type, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	for {
+		p, ok := types.Unalias(t).(*types.Pointer)
+		if !ok {
+			break
+		}
+		t = p.Elem()
+	}
+	st, ok := t.Underlying().(*types.Struct)
+	if !ok {
+		return false
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		if f := st.Field(i); f.Embedded() && (invalidBehindPointers(f.Type()) || hasInvalidEmbedded(f.Type(), depth+1)) {
+			return true
+		}
+	}
+	return false
 }
 
 // invalidBehindPointers is true for a type that is, or points to, the checker's invalid type (the type of
@@ -530,7 +564,7 @@ func invalidBehindPointers(t types.Type) bool {
 
 // declaredTypeName is the type name the source gives a receiver expression whose type did not resolve:
 // the declared type of a variable or parameter, or the type of a composite literal. "" when unknown.
-func (fc *fileCtx) declaredTypeName(e ast.Expr) string {
+func (fc *fileCtx) declaredTypeName(e ast.Expr) (string, bool) {
 	e = unparen(e)
 	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
 		e = unparen(u.X)
@@ -556,14 +590,14 @@ func (fc *fileCtx) declaredTypeName(e ast.Expr) string {
 		case *ast.StarExpr:
 			te = t.X
 		case *ast.SelectorExpr:
-			return t.Sel.Name
+			return t.Sel.Name, true
 		case *ast.Ident:
-			return t.Name
+			return t.Name, false
 		default:
-			return ""
+			return "", false
 		}
 	}
-	return ""
+	return "", false
 }
 
 // buildDeclTypes maps the variables and parameters of the file to the type expression of their
