@@ -275,6 +275,56 @@ func main() { aes.NewCipher([]byte("lit")) }`)
 	}
 }
 
+func TestLocalVariableConstant(t *testing.T) {
+	const pre = "package main\nimport (\"crypto/aes\"; \"crypto/rand\"; \"io\"; \"hash\"; \"crypto/hmac\"; \"crypto/sha256\")\n" +
+		"var _ = rand.Reader\nvar _ io.Reader\nvar _ hash.Hash\nvar _ = hmac.New\nvar _ = sha256.New\n"
+	cases := []struct{ name, body, want string }{
+		{"short var bytes", `key := []byte("k1"); aes.NewCipher(key)`, "k1"},
+		{"short var string converted", `key := "k2"; aes.NewCipher([]byte(key))`, "k2"},
+		{"var decl", `var key = []byte("k3"); aes.NewCipher(key)`, "k3"},
+		{"var decl typed", `var key []byte = []byte("k4"); aes.NewCipher(key)`, "k4"},
+		{"from a constant", `const c = "k5"; key := []byte(c); aes.NewCipher(key)`, "k5"},
+		{"from another local", `a := "k6"; key := []byte(a); aes.NewCipher(key)`, "k6"},
+		{"reassigned", `key := []byte("k7"); key = []byte("other"); aes.NewCipher(key)`, ""},
+		{"address taken", `key := []byte("k8"); p := &key; _ = p; aes.NewCipher(key)`, ""},
+		{"index assigned", `key := []byte("k9"); key[0] = 1; aes.NewCipher(key)`, ""},
+		{"index incremented", `key := []byte("k10"); key[0]++; aes.NewCipher(key)`, ""},
+		{"filled by rand.Read", `key := []byte("k11"); rand.Read(key); aes.NewCipher(key)`, ""},
+		{"filled by io.ReadFull", `key := []byte("k12"); io.ReadFull(rand.Reader, key); aes.NewCipher(key)`, ""},
+		{"copy destination", `key := []byte("k13"); copy(key, []byte("zz")); aes.NewCipher(key)`, ""},
+		{"closure writes it", `key := []byte("k14"); f := func() { key = nil }; f(); aes.NewCipher(key)`, ""},
+		{"closure fills it", `key := []byte("k15"); f := func() { rand.Read(key) }; f(); aes.NewCipher(key)`, ""},
+		{"parameter", `aes.NewCipher(p)`, ""},
+		{"from a call", `key := mk(); aes.NewCipher(key)`, ""},
+		{"range variable", `for _, key := range [][]byte{[]byte("k16")} { aes.NewCipher(key) }`, ""},
+		{"shadowed copy is its own variable", `key := []byte("k17"); { key := mk(); _ = key }; aes.NewCipher(key)`, "k17"},
+		{"hmac key", `key := []byte("k18"); hmac.New(sha256.New, key)`, "k18"},
+	}
+	for _, c := range cases {
+		src := pre + "func mk() []byte { return nil }\nfunc main() { var p []byte; _ = p; " + c.body + " }\n"
+		o := one(t, src)
+		var arg *facts.Value
+		for i := range o.calls {
+			n := o.calls[i].Name
+			if n == "NewCipher" || n == "New" && o.calls[i].Pkg != nil && *o.calls[i].Pkg == "crypto/hmac" {
+				if a := o.calls[i].Args; len(a) > 0 {
+					arg = &a[len(a)-1]
+				}
+			}
+		}
+		if arg == nil {
+			t.Fatalf("%s: no call: %+v", c.name, o.calls)
+		}
+		got := ""
+		if arg.Const != nil {
+			got = constOf(*arg)
+		}
+		if got != c.want || (c.want != "" && arg.Kind != "const") {
+			t.Errorf("%s: const = %q kind %s, want %q", c.name, got, arg.Kind, c.want)
+		}
+	}
+}
+
 func TestPackageVariableFromAnotherPackage(t *testing.T) {
 	o := runFiles(t, map[string]string{
 		"main.go": `package main
@@ -395,12 +445,12 @@ func main() {
 
 func TestSecretNameTokens(t *testing.T) {
 	tb := loadTables(t)
-	for _, n := range []string{"dbPassword", "API_KEY", "signingSecret", "apiKey", "private_key", "AuthToken", "HMACKey", "userDSN"} {
+	for _, n := range []string{"dbPassword", "API_KEY", "signingSecret", "apiKey", "private_key", "AuthToken", "HMACKey", "userDSN", "dbPass", "DB_PASS", "passphrase"} {
 		if !tb.Watch.IsSecretName(n) {
 			t.Errorf("%s should be a secret name", n)
 		}
 	}
-	for _, n := range []string{"passwordless", "tokenizer", "keyboard", "", "count", "Passwords"} {
+	for _, n := range []string{"passwordless", "tokenizer", "keyboard", "", "count", "Passwords", "passport", "bypass", "compass"} {
 		if tb.Watch.IsSecretName(n) {
 			t.Errorf("%s should not be a secret name", n)
 		}

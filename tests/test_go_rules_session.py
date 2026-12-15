@@ -287,6 +287,47 @@ def test_credential_descriptions_never_print_the_value(findings):
         assert secret not in text
 
 
+def test_a_pem_private_key_literal_is_reported_definite(findings):
+    f = one(findings, 90, "GO-SEC-001", None)
+    assert "BEGIN" not in f.description and "MIIfx" not in f.description
+
+
+@pytest.mark.parametrize("line", [91, 92, 93])
+def test_pass_and_passphrase_names_are_credential_names(findings, line):
+    one(findings, line, "GO-SEC-001", None)
+
+
+@pytest.mark.parametrize("line", [94, 95, 96])
+def test_passport_bypass_and_compass_are_not_credential_names(findings, line):
+    none_at(findings, line)
+
+
+def test_is_secret_name_matches_pass_as_a_token_only():
+    t = load_tables()
+    for n in ("dbPass", "DB_PASS", "passphrase", "pass", "userPassphrase"):
+        assert t.is_secret_name(n), n
+    for n in ("passport", "bypass", "compass", "passed", "passthrough"):
+        assert not t.is_secret_name(n), n
+
+
+@pytest.mark.parametrize("line", [97, 98, 99, 100, 101])
+def test_a_real_looking_value_with_a_leading_symbol_or_a_common_word_is_reported(findings, line):
+    one(findings, line, "GO-SEC-001", None)
+
+
+@pytest.mark.parametrize("line", [102, 103, 104])
+def test_go_references_and_masks_are_placeholders(findings, line):
+    none_at(findings, line)
+
+
+def test_a_multi_line_value_is_never_a_sentence(findings):
+    one(findings, 105, "GO-SEC-001", None)
+
+
+def test_an_interpolation_marker_inside_a_value_is_a_placeholder(findings):
+    none_at(findings, 106)
+
+
 # -- degraded run -----------------------------------------------------------------------------------------------
 def test_a_degraded_run_gives_the_same_findings_all_review(findings, degraded_findings):
     key = lambda fs: sorted((f.check_id, f.line) for f in fs)

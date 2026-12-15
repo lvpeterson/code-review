@@ -34,6 +34,8 @@ _ESC = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "
         '"': '"'}
 _DECL_PARENTS = frozenset({"function_declaration", "method_declaration", "parameter_declaration", "var_spec",
                            "const_spec", "type_spec", "type_alias", "label_name"})
+# Watched functions that store into an argument: the others only read theirs.
+_WRITERS = frozenset({("crypto/rand", "", "Read"), ("io", "", "ReadFull")})
 _CONV_TYPES = frozenset({"slice_type", "array_type", "map_type", "channel_type", "function_type", "struct_type",
                          "pointer_type", "interface_type"})
 
@@ -170,6 +172,7 @@ class _Pkg:
         self.passed: set[str] = set()
         self.imports: dict[int, tuple[dict, list]] = {}               # file root id -> (imports, dot imports)
         self._locals: dict[int, dict] = {}
+        self._writes: dict[int, tuple[set, set]] = {}
 
     @classmethod
     def build(cls, files: list[tuple[Node, dict]], tables: Tables) -> "_Pkg":
@@ -226,30 +229,41 @@ class _Pkg:
                     into.add(_t(e))
                 return
 
-    def _sweep(self, root: Node) -> None:
+    def _sweep(self, root: Node, mutated: set | None = None, passed: set | None = None) -> None:
+        """Mark the names written under ``root``: into the package sets, or into the two sets given (one function)."""
+        mutated = self.mutated if mutated is None else mutated
+        passed = self.passed if passed is None else passed
         for n in _walk(root):
             t = n.type
             if t == "assignment_statement":
                 for c in n.child_by_field_name("left").named_children:
-                    self._mark(c, self.mutated)
+                    self._mark(c, mutated)
             elif t in ("inc_statement", "dec_statement"):
-                self._mark(n.named_children[0], self.mutated)
+                self._mark(n.named_children[0], mutated)
             elif t == "unary_expression" and _t(n.child_by_field_name("operator")) == "&":
-                self._mark(n.child_by_field_name("operand"), self.mutated)
+                self._mark(n.child_by_field_name("operand"), mutated)
             elif t in ("range_clause", "receive_statement") and any(c.type == "=" for c in n.children):
                 for c in n.child_by_field_name("left").named_children:
-                    self._mark(c, self.mutated)
+                    self._mark(c, mutated)
             elif t == "call_expression":
-                self._call_writes(n)
+                self._call_writes(n, passed)
 
-    def _call_writes(self, call: Node) -> None:
+    def fn_writes(self, fn: Node) -> tuple[set, set]:
+        """(names written, names handed to a call that may write through them) anywhere in one function."""
+        r = self._writes.get(fn.id)
+        if r is None:
+            r = self._writes[fn.id] = (set(), set())
+            self._sweep(fn, r[0], r[1])
+        return r
+
+    def _call_writes(self, call: Node, passed: set) -> None:
         fun = _unparen(call.child_by_field_name("function"))
         args = _args(call)
         if fun.type == "identifier":
             nm = _t(fun)
             if nm in ("copy", "append", "delete", "clear"):
                 if args:
-                    self._mark(args[0], self.passed)
+                    self._mark(args[0], passed)
                 return
             if nm in _READ_ONLY:
                 return
@@ -257,12 +271,12 @@ class _Pkg:
             return
         if _callee_name(fun) in self.call_names:
             ks = self.callees(fun)
-            if ks and not any((k[0], k[1], k[2]) == ("crypto/rand", "", "Read") for k in ks):
+            if ks and not any((k[0], k[1], k[2]) in _WRITERS for k in ks):
                 return
         for a in args:
-            self._mark(a, self.passed)
+            self._mark(a, passed)
         if fun.type == "selector_expression":
-            self._mark(fun.child_by_field_name("operand"), self.passed)
+            self._mark(fun.child_by_field_name("operand"), passed)
 
     # -- names -------------------------------------------------------------
     def locs(self, fn: Node | None) -> dict:
@@ -288,7 +302,8 @@ class _Pkg:
                 left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
                 rs = right.named_children if right is not None else []
                 for i, nm in enumerate(left.named_children):
-                    put(nm, "var", _lit_type(rs[i]) if len(rs) == len(left.named_children) else None)
+                    same = len(rs) == len(left.named_children)
+                    put(nm, "var", _lit_type(rs[i]) if same else None, rs[i] if same else None)
             elif t in ("var_spec", "const_spec"):
                 v = n.child_by_field_name("value")
                 vals = v.named_children if v is not None else []
@@ -298,7 +313,7 @@ class _Pkg:
                     if t == "const_spec":
                         put(nm, "const", None, val)
                     else:
-                        put(nm, "var", n.child_by_field_name("type") or _lit_type(val))
+                        put(nm, "var", n.child_by_field_name("type") or _lit_type(val), val)
             elif t == "range_clause":
                 for nm in n.child_by_field_name("left").named_children:
                     put(nm, "var")
@@ -379,9 +394,7 @@ class _Pkg:
         name = _t(n)
         loc = self.locs(_fn_root(n)).get(name)
         if loc:
-            if len(loc) == 1 and loc[0][0] == "const" and loc[0][2] is not None:
-                return self.lit(loc[0][2], depth + 1)
-            return None
+            return self._local(n, name, loc, depth)
         if name in self.consts:
             return self.lit(self.consts[name], depth + 1)
         if name in self.vars and self.vars[name][0] is not None and name not in self.mutated:
@@ -390,6 +403,23 @@ class _Pkg:
                 return None     # a slice, map or pointer that a call may write through
             return self.lit(val, depth + 1)
         return None
+
+    def _local(self, n: Node, name: str, loc: list, depth: int):
+        """A local constant, or a local variable that is declared from a constant expression and never written: not
+        assigned, not address-taken, not index-assigned, and (a slice, map or pointer) not handed to a call that may
+        write through it. Every declaration of the name in the function must give the same constant."""
+        found = None
+        mutated, passed = self.fn_writes(_fn_root(n))
+        for kind, ty, val in loc:
+            if kind not in ("const", "var") or val is None:
+                return None
+            if kind == "var" and (name in mutated or (name in passed and self._is_ref(val, ty))):
+                return None
+            r = self.lit(val, depth + 1)
+            if r is None or (found is not None and r != found):
+                return None
+            found = r
+        return found
 
     @staticmethod
     def _is_ref(val: Node, ty: Node | None) -> bool:

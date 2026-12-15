@@ -82,5 +82,23 @@
   "file": "main.go",
   "line": 70,
   "confidence": null
+ },
+ {
+  "rule": "GO-CRY-004",
+  "file": "main.go",
+  "line": 76,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CRY-004",
+  "file": "main.go",
+  "line": 78,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CRY-004",
+  "file": "main.go",
+  "line": 80,
+  "confidence": null
  }
 ]

@@ -70,3 +70,15 @@ func dsns() {
 	password := "fx-local-pass"
 	_ = password
 }
+
+func localKeys() {
+	key := []byte("fx-local-key-001")
+	_, _ = aes.NewCipher(key)
+	raw := "fx-local-key-002"
+	_ = hmac.New(sha256.New, []byte(raw))
+	t := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{})
+	_, _ = t.SignedString(key)
+	moved := []byte("fx-local-key-003")
+	moved = []byte(os.Getenv("K"))
+	_, _ = aes.NewCipher(moved)
+}

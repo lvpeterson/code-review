@@ -44,8 +44,9 @@ func constText(v constant.Value) string {
 
 // lit returns the constant an expression stands for. isStr is true for a string constant or a []byte
 // conversion of one. The type checker's constants cover named constants and constant conversions; a
-// []byte("lit") conversion and a package-level variable that is assigned only in its initialiser are
-// resolved here.
+// []byte("lit") conversion and a package-level or function-local variable that is assigned only in its
+// initialiser are resolved here (a local that nothing writes, takes the address of or hands to a call that may
+// write through it).
 func (r *runner) lit(info *types.Info, e ast.Expr, depth int) (val string, isStr, ok bool) {
 	e = unparen(e)
 	if tv, found := info.Types[e]; found && tv.Value != nil {
@@ -67,7 +68,7 @@ func (r *runner) lit(info *types.Info, e ast.Expr, depth int) (val string, isStr
 			return "", false, false
 		}
 		v, _ := info.Uses[id].(*types.Var)
-		if v == nil || v.IsField() || v.Pkg() == nil || v.Parent() != v.Pkg().Scope() || r.mutated[v.Pos()] {
+		if v == nil || v.IsField() || v.Pkg() == nil || r.mutated[v.Pos()] {
 			return "", false, false
 		}
 		if r.passed[v.Pos()] && isRefType(v.Type()) {

@@ -33,8 +33,8 @@ type varInit struct {
 type runner struct {
 	prog    *load.Program
 	w       *tables.Watch
-	inits   map[token.Pos]varInit // package-level variable -> its initialiser
-	mutated map[token.Pos]bool    // package-level variables assigned, incremented or address-taken anywhere
+	inits   map[token.Pos]varInit // package-level or local variable -> its initialiser
+	mutated map[token.Pos]bool    // variables (package-level and local) assigned, incremented or address-taken anywhere
 	passed  map[token.Pos]bool    // package-level variables that are an argument of an unwatched call or a first argument of copy/append/delete/clear
 	secret  map[string]bool       // name -> is_secret_name, cached
 	decls   map[*ast.FuncDecl]string
@@ -181,8 +181,25 @@ func (r *runner) sweep(ref fileRef) {
 	ast.Inspect(ref.f, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.AssignStmt:
+			if x.Tok == token.DEFINE && len(x.Lhs) == len(x.Rhs) {
+				for i, l := range x.Lhs {
+					if id, ok := l.(*ast.Ident); ok {
+						if v, ok := info.Defs[id].(*types.Var); ok {
+							r.inits[v.Pos()] = varInit{expr: x.Rhs[i], info: info}
+						}
+					}
+				}
+			}
 			for _, l := range x.Lhs {
 				r.markRoot(info, l, r.mutated)
+			}
+		case *ast.ValueSpec: // a local "var" declaration (the package-level ones are read above)
+			if len(x.Values) == len(x.Names) {
+				for i, n := range x.Names {
+					if v, ok := info.Defs[n].(*types.Var); ok {
+						r.inits[v.Pos()] = varInit{expr: x.Values[i], info: info}
+					}
+				}
 			}
 		case *ast.IncDecStmt:
 			r.markRoot(info, x.X, r.mutated)
@@ -235,7 +252,7 @@ func (r *runner) markRoot(info *types.Info, e ast.Expr, set map[token.Pos]bool) 
 }
 
 func (r *runner) markObj(o types.Object, set map[token.Pos]bool) {
-	if v, ok := o.(*types.Var); ok && !v.IsField() && v.Pkg() != nil && v.Parent() == v.Pkg().Scope() {
+	if v, ok := o.(*types.Var); ok && !v.IsField() && v.Pkg() != nil {
 		set[v.Pos()] = true
 	}
 }
@@ -286,7 +303,9 @@ func (fc *fileCtx) markPassed(x *ast.CallExpr) {
 }
 
 // writesArgs is true for a watched function that stores into its argument (the others only read it).
-func writesArgs(k callee) bool { return k.pkg == "crypto/rand" && k.recv == "" && k.name == "Read" }
+func writesArgs(k callee) bool {
+	return k.recv == "" && (k.pkg == "crypto/rand" && k.name == "Read" || k.pkg == "io" && k.name == "ReadFull")
+}
 
 // walk emits the facts of one file.
 func (r *runner) walk(ref fileRef) {

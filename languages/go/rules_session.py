@@ -31,6 +31,8 @@ _DESCRIBES = frozenset({"ttl", "length", "len", "min", "max", "policy", "name", 
 # Stand-ins that the shared placeholder test does not cover and that nobody ships as a password.
 _EXTRA_PLACEHOLDERS = frozenset({"changeme", "change_me", "change-me", "changeit", "change_it", "your_password",
                                  "your-password", "yourpassword", "password_here", "todo", "tbd", "fixme"})
+_GO_STANDIN = re.compile(r"<[^>]*>|[xX]{3,}|\*{3,}")
+_PLAIN_WORDS = re.compile(r"[A-Za-z]+(?: +[A-Za-z]+)*")        # words only: no key material, no PEM, no line breaks
 _ENV_LIKE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")          # DB_PASSWORD: an environment variable name
 _URL_CRED = re.compile(r"://[^:/@\s]+:([^@\s]+)@")
 _MYSQL_CRED = re.compile(r"^[^:/@\s]+:([^@\s]+)@[A-Za-z]+\(")
@@ -55,7 +57,16 @@ def _describes_a_secret(name: str) -> bool:
 
 
 def _placeholder(value: str) -> bool:
+    """A value in a connection string that is a stand-in (the shared test: a ``$VAR`` there is expanded by the caller)."""
     return is_placeholder(value) or value.strip().lower() in _EXTRA_PLACEHOLDERS
+
+
+def _go_placeholder(value: str) -> bool:
+    """A Go string is not interpolated, so ``$ecretP4ss``, ``%Sup3r!``, ``test1234`` or ``no`` are real values. Only an
+    empty string, a ``${...}`` or ``{{...}}`` reference, an ``<angle>`` stand-in, a mask (``xxxx``, ``****``) and the
+    stand-ins in ``_EXTRA_PLACEHOLDERS`` are not credentials."""
+    v = value.strip()
+    return (not v or "${" in v or "{{" in v or bool(_GO_STANDIN.fullmatch(v)) or v.lower() in _EXTRA_PLACEHOLDERS)
 
 
 def _dsn_password(dsn: str) -> str | None:
@@ -78,11 +89,11 @@ def _judge(name: str, v: Value) -> tuple[str, str] | None:
         return None
     if entries == {"dsn"}:                                   # a DSN is a secret only when it holds a password
         return ("report", "a connection string with a password in it") if _dsn_password(value) else None
-    if _describes_a_secret(name) or _placeholder(value):
+    if _describes_a_secret(name) or _go_placeholder(value):
         return None
     if _ENV_LIKE.match(value):
         return "review", "the value looks like the name of an environment variable, not a secret"
-    if len(value.split()) > 3:
+    if len(value.split()) > 3 and _PLAIN_WORDS.fullmatch(value.strip()):
         return "review", "the value reads like a sentence, not a secret"
     return "report", ""
 

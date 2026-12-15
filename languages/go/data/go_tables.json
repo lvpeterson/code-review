@@ -3879,7 +3879,7 @@
       {"pkg": "net/http", "name": "Transport", "rules": ["GO-CRY-006"]}
     ],
     "secret_names": [
-      "password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "credential",
+      "password", "passwd", "pwd", "pass", "passphrase", "secret", "token", "apikey", "api_key", "credential",
       "privatekey", "signingkey", "hmackey", "dsn", "sessionkey", "authorization",
       "cookie", "card", "ssn"
     ],
