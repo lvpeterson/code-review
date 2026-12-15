@@ -126,6 +126,10 @@ func runFactsTo(out io.Writer, args []string, fault func(fn *ssa.Function, n int
 		Structs:           tout.Structs,
 		Responses:         tout.Responses,
 		LimitedFunctions:  tout.Limited,
+		Calls:             []facts.Call{},
+		Composites:        []facts.Composite{},
+		Compares:          []facts.Compare{},
+		Assigns:           []facts.Assign{},
 	}
 	if err := writeDocument(out, doc); err != nil {
 		fmt.Fprintf(os.Stderr, "go-ir: %v\n", err)

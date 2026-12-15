@@ -1,10 +1,10 @@
-// Package facts declares the fact schema (v2) shared with the Python side.
+// Package facts declares the fact schema (v3) shared with the Python side.
 // The json tags are the schema; unknown is always an explicit null, never an
 // absent field.
 package facts
 
 // SchemaVersion is the fact schema version this helper emits.
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 // Probe is the one-line document printed by `go-ir probe`.
 type Probe struct {
@@ -31,6 +31,10 @@ type Document struct {
 	Structs           []Struct          `json:"structs"`
 	Responses         []Response        `json:"responses"`
 	LimitedFunctions  []LimitedFunction `json:"limited_functions"`
+	Calls             []Call            `json:"calls"`
+	Composites        []Composite       `json:"composites"`
+	Compares          []Compare         `json:"compares"`
+	Assigns           []Assign          `json:"assigns"`
 }
 
 // Normalize replaces every nil slice in the document, nested ones included,
@@ -69,6 +73,41 @@ func (d *Document) Normalize() {
 	}
 	d.Responses = orEmpty(d.Responses)
 	d.LimitedFunctions = orEmpty(d.LimitedFunctions)
+	d.Calls = orEmpty(d.Calls)
+	for i := range d.Calls {
+		d.Calls[i].Args = orEmpty(d.Calls[i].Args)
+		d.Calls[i].AssignedTo = orEmpty(d.Calls[i].AssignedTo)
+		for j := range d.Calls[i].Args {
+			d.Calls[i].Args[j].normalize()
+		}
+	}
+	d.Composites = orEmpty(d.Composites)
+	for i := range d.Composites {
+		if d.Composites[i].Fields == nil {
+			d.Composites[i].Fields = map[string]Value{}
+		}
+		for k, v := range d.Composites[i].Fields {
+			v.normalize()
+			d.Composites[i].Fields[k] = v
+		}
+	}
+	d.Compares = orEmpty(d.Compares)
+	for i := range d.Compares {
+		d.Compares[i].Left.normalize()
+		d.Compares[i].Right.normalize()
+	}
+	d.Assigns = orEmpty(d.Assigns)
+	for i := range d.Assigns {
+		d.Assigns[i].Value.normalize()
+	}
+}
+
+func (v *Value) normalize() {
+	v.Items = orEmpty(v.Items)
+	v.Names = orEmpty(v.Names)
+	for i := range v.Items {
+		v.Items[i].normalize()
+	}
 }
 
 func orEmpty[T any](s []T) []T {
@@ -259,4 +298,74 @@ type LimitedFunction struct {
 	StartLine int    `json:"start_line"`
 	EndLine   int    `json:"end_line"`
 	Reason    string `json:"reason"`
+}
+
+// Value is an expression: a constant, a composite literal, a function literal,
+// nil or anything else. Const is a JSON string, number, bool or null.
+type Value struct {
+	Kind      string    `json:"kind"` // const | composite | func | nil | other
+	Text      string    `json:"text"`
+	Const     any       `json:"const"`
+	Items     []Value   `json:"items"`
+	Names     []string  `json:"names"`
+	Type      *string   `json:"type"`
+	ErrorText bool      `json:"error_text"`
+	Returns   *[]string `json:"returns"` // null when any return is not constant
+	Span      *[2]int   `json:"span"`
+}
+
+// Call is a call that matches a watch.calls row.
+type Call struct {
+	Pkg          *string  `json:"pkg"`
+	Recv         *string  `json:"recv"`
+	Name         string   `json:"name"`
+	Args         []Value  `json:"args"`
+	AssignedTo   []string `json:"assigned_to"`
+	ErrorIgnored bool     `json:"error_ignored"`
+	InGo         bool     `json:"in_go"`
+	Deferred     bool     `json:"deferred"`
+	File         string   `json:"file"`
+	Line         int      `json:"line"`
+	Function     *string  `json:"function"`
+	ClosureLine  *int     `json:"closure_line"`
+	Resolution   string   `json:"resolution"`
+}
+
+// Composite is a composite literal of a watched type, or one field assignment
+// (Origin "assign") to a value of a watched type.
+type Composite struct {
+	Pkg         *string          `json:"pkg"`
+	TypeName    string           `json:"type_name"`
+	Origin      string           `json:"origin"` // literal | assign
+	Var         *string          `json:"var"`
+	Fields      map[string]Value `json:"fields"`
+	File        string           `json:"file"`
+	Line        int              `json:"line"`
+	Function    *string          `json:"function"`
+	ClosureLine *int             `json:"closure_line"`
+	Resolution  string           `json:"resolution"`
+}
+
+// Compare is an == or != with a secret-like name on one side.
+type Compare struct {
+	Op          string  `json:"op"`
+	Left        Value   `json:"left"`
+	Right       Value   `json:"right"`
+	File        string  `json:"file"`
+	Line        int     `json:"line"`
+	Function    *string `json:"function"`
+	ClosureLine *int    `json:"closure_line"`
+	Resolution  string  `json:"resolution"`
+}
+
+// Assign is a constant string stored under a secret-like name.
+type Assign struct {
+	Target      string  `json:"target"`
+	Scope       string  `json:"scope"` // package | local | field
+	Value       Value   `json:"value"`
+	File        string  `json:"file"`
+	Line        int     `json:"line"`
+	Function    *string `json:"function"`
+	ClosureLine *int    `json:"closure_line"`
+	Resolution  string  `json:"resolution"`
 }

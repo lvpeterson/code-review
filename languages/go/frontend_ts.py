@@ -750,12 +750,13 @@ class _Scan(FrameworkOps, ServerOps):
         self._finish_grpc()
         flows, structs, responses, limited = self._taint(files)
         return {
-            "schema_version": 2, "producer": PRODUCER, "go_version": None,
+            "schema_version": 3, "producer": PRODUCER, "go_version": None,
             "modules": self.modules, "unresolved_modules": [], "diagnostics": self.diagnostics,
             "functions": list(self.tbl.functions.values()), "routers": self.routers,
             "routes": self.routes, "middleware_uses": self.uses,
             "root_wrappers": self.wrappers, "notes": self.notes,
             "flows": flows, "structs": structs, "responses": responses, "limited_functions": limited,
+            "calls": [], "composites": [], "compares": [], "assigns": [],
         }
 
     def _taint(self, files: list) -> tuple[list, list, list, list]:

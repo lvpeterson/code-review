@@ -362,7 +362,8 @@ def _fe_facts(flows=(), structs=(), responses=()) -> Facts:
     doc = {"schema_version": SCHEMA_VERSION, "producer": frontend_ts.PRODUCER, "go_version": None,
            "modules": [], "unresolved_modules": [], "diagnostics": [], "functions": [], "routers": [],
            "routes": [], "middleware_uses": [], "root_wrappers": [], "notes": [], "flows": list(flows),
-           "structs": list(structs), "responses": list(responses), "limited_functions": []}
+           "structs": list(structs), "responses": list(responses), "limited_functions": [],
+           "calls": [], "composites": [], "compares": [], "assigns": []}
     return load_facts(doc)
 
 

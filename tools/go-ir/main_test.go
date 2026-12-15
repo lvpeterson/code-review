@@ -13,7 +13,7 @@ import (
 var arrayKeys = []string{
 	"modules", "unresolved_modules", "diagnostics", "functions", "routers", "routes",
 	"middleware_uses", "root_wrappers", "notes", "flows", "structs", "responses",
-	"limited_functions",
+	"limited_functions", "calls", "composites", "compares", "assigns",
 }
 
 func TestZeroDocumentEncodesEveryArrayAsEmpty(t *testing.T) {
@@ -62,8 +62,8 @@ func TestNestedSlicesEncodeAsEmptyArrays(t *testing.T) {
 	}
 }
 
-func TestProbeDocumentCarriesSchemaVersion2(t *testing.T) {
-	if facts.SchemaVersion != 2 {
-		t.Fatalf("SchemaVersion = %d, want 2", facts.SchemaVersion)
+func TestProbeDocumentCarriesSchemaVersion3(t *testing.T) {
+	if facts.SchemaVersion != 3 {
+		t.Fatalf("SchemaVersion = %d, want 3", facts.SchemaVersion)
 	}
 }

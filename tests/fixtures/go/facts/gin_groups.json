@@ -1,5 +1,9 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
+  "calls": [],
+  "composites": [],
+  "compares": [],
+  "assigns": [],
   "producer": "go-ir",
   "go_version": "go1.26",
   "modules": [

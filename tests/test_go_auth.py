@@ -33,12 +33,13 @@ def use(rtr="r1", mw=None, seq=1, kind="use", prefix="", conditional=False):
 
 def facts(routers, routes, uses=(), wrappers=()):
     return load_facts({
-        "schema_version": 2, "producer": "go-ir", "go_version": "go1.26", "modules": [],
+        "schema_version": 3, "producer": "go-ir", "go_version": "go1.26", "modules": [],
         "unresolved_modules": [], "diagnostics": [],
         "functions": [{"id": "h", "name": "h", "receiver": None, "file": "main.go",
                        "start_line": 5, "end_line": 9, "body": ""}],
         "routers": list(routers), "routes": list(routes), "middleware_uses": list(uses),
         "root_wrappers": list(wrappers), "notes": [], "flows": [], "structs": [], "responses": [], "limited_functions": [],
+        "calls": [], "composites": [], "compares": [], "assigns": [],
     })
 
 

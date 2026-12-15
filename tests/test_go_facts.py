@@ -34,7 +34,7 @@ def test_load_facts_round_trips_gin_groups():
     f = load_facts(_doc("gin_groups.json"))
     assert f.routers["r2"].parent == "r1" and f.routers["r2"].prefix == "/api"
     assert f.routes[0].middleware[0].resolution in ("type", "name")
-    assert SCHEMA_VERSION == 2
+    assert SCHEMA_VERSION == 3
     assert "h1" in f.functions
 
 
@@ -53,8 +53,8 @@ def test_unknown_is_explicit_not_absent():
 
 
 def test_wrong_schema_version_is_rejected():
-    with pytest.raises(FactsError, match="schema_version"):
-        load_facts({"schema_version": 3})
+    with pytest.raises(FactsError, match="expected 3"):
+        load_facts({"schema_version": 2})
 
 
 def test_missing_top_level_key_is_named():
@@ -227,3 +227,54 @@ def test_response_type_may_be_null():
     doc["responses"][0]["type"] = 5
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(doc, json.loads(SCHEMA_PATH.read_text()))
+
+
+def test_watch_basic_loads_every_field():
+    f = load_facts(_doc("watch_basic.json"))
+    c = f.calls[0]
+    assert (c.pkg, c.recv, c.name, c.assigned_to, c.resolution) == (
+        "github.com/golang-jwt/jwt/v5", None, "Parse", ["tok", "err"], "type")
+    assert (c.error_ignored, c.in_go, c.deferred, c.line, c.function, c.closure_line) == (
+        False, False, False, 9, "min.main", None)
+    fn = c.args[1]
+    assert fn.kind == "func" and fn.span == [10, 12] and fn.returns is None and fn.names == ["key"]
+    assert c.args[0].type == "string" and c.args[0].error_text is False
+    s = f.composites[0]
+    assert (s.pkg, s.type_name, s.origin, s.var) == ("net/http", "Server", "literal", "srv")
+    assert s.fields["Addr"].const == ":8080"
+    nested = s.fields["TLSConfig"]
+    assert nested.kind == "composite" and nested.items[0].kind == "composite"
+    assert nested.items[0].type == "crypto/tls.Config"
+    k = f.compares[0]
+    assert (k.op, k.left.names, k.right.names, k.resolution) == ("==", ["token"], ["expected"], "name")
+    a = f.assigns[0]
+    assert (a.target, a.scope, a.value.const, a.file, a.line) == ("apiKey", "package", "abc", "main.go", 3)
+
+
+def test_watch_basic_validates_against_the_schema():
+    jsonschema.validate(_doc("watch_basic.json"), json.loads(SCHEMA_PATH.read_text()))
+
+
+def test_value_without_const_is_rejected_by_schema_and_loader():
+    doc = _doc("watch_basic.json")
+    del doc["compares"][0]["left"]["const"]
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(doc, json.loads(SCHEMA_PATH.read_text()))
+    with pytest.raises(FactsError, match="const"):
+        load_facts(doc)
+
+
+@pytest.mark.parametrize("key", ["calls", "composites", "compares", "assigns"])
+def test_missing_watch_array_raises(key):
+    doc = _doc("watch_basic.json")
+    del doc[key]
+    with pytest.raises(FactsError, match=key):
+        load_facts(doc)
+
+
+def test_merge_concatenates_watch_facts():
+    a = load_facts(_doc("watch_basic.json"))
+    b = load_facts(_doc("watch_basic.json"))
+    b.functions, b.routers, b.structs = {}, {}, {}
+    m = merge_facts(a, b)
+    assert len(m.calls) == len(m.composites) == len(m.compares) == len(m.assigns) == 2

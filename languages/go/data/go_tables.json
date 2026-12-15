@@ -3779,5 +3779,15 @@
       {"pkg": "github.com/labstack/echo", "recv": "Context", "name": "XML", "args": [1]},
       {"pkg": "github.com/labstack/echo", "recv": "Context", "name": "XMLPretty", "args": [1]}
     ]
+  },
+  "watch": {
+    "$comment": "calls and types: rows the producers emit as call and composite facts; each rule task adds its own rows. secret_names: name tokens (or two adjacent tokens joined) that mark a credential-like identifier",
+    "calls": [],
+    "types": [],
+    "secret_names": [
+      "password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "credential",
+      "privatekey", "signingkey", "hmackey", "dsn", "sessionkey", "authorization",
+      "cookie", "card", "ssn"
+    ]
   }
 }
