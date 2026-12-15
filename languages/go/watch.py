@@ -79,14 +79,31 @@ def composites_for(model: GoModel, rule_id: str) -> list[CompositeFact]:
     return out
 
 
-def objects_by_var(composites: list[CompositeFact]) -> dict[tuple[str | None, str | None, str], dict[str, Value]]:
-    """The fields of one value, merged by ``(file, function, var)``.
+VarKey = tuple[str | None, str | None, int | None, str]
 
-    The literal comes first, then ``origin == "assign"`` facts in line order, so a later assignment wins
-    (``cfg := &tls.Config{}; cfg.InsecureSkipVerify = true``). A fact with no variable is not merged.
+
+def _var_key(c: CompositeFact) -> VarKey:
+    return (c.file, c.function, c.closure_line, c.var)
+
+
+def facts_by_var(composites: list[CompositeFact]) -> dict[VarKey, dict[str, list[tuple[Value, CompositeFact]]]]:
+    """Every setting of every field of one value, in the order it is made, keyed by ``(file, function,
+    closure_line, var)``.
+
+    The literal comes first, then ``origin == "assign"`` facts in line order. Two closures of one function never
+    share a key, so a safe assignment in one cannot hide an unsafe literal in the other. A fact with no variable
+    is not grouped. A rule judges each setting itself and uses the last one to know which is in force.
     """
-    out: dict[tuple[str | None, str | None, str], dict[str, Value]] = {}
+    out: dict[VarKey, dict[str, list[tuple[Value, CompositeFact]]]] = {}
     ordered = sorted((c for c in composites if c.var), key=lambda c: (c.origin != "literal", c.line))
     for c in ordered:
-        out.setdefault((c.file, c.function, c.var), {}).update(c.fields)
+        fields = out.setdefault(_var_key(c), {})
+        for name, value in c.fields.items():
+            fields.setdefault(name, []).append((value, c))
     return out
+
+
+def objects_by_var(composites: list[CompositeFact]) -> dict[VarKey, dict[str, Value]]:
+    """The fields of one value, merged by ``(file, function, closure_line, var)``: the last setting of a field wins
+    (``cfg := &tls.Config{}; cfg.InsecureSkipVerify = true``). A fact with no variable is not merged."""
+    return {k: {f: sets[-1][0] for f, sets in fields.items()} for k, fields in facts_by_var(composites).items()}

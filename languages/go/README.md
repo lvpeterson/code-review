@@ -101,6 +101,37 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
 All three map to Web 2025/2021 A01 and API1 (003) or A06/A04 and API3 (005, 006). Ownership is as for the taint
 rules: the analyzer of a route reports its findings; the first analyzer also reports those without a route.
 
+## Configuration rules: crypto (`rules_crypto.py`)
+
+Project-wide rules from the watch facts (`calls`, `composites`), run by the `config` analyzer on every Go project.
+A finding is definite only when the type checker resolved the fact, or the deciding value is a literal written at
+that spot in a run that is not degraded; anything else is `REVIEW` with the reason in the description. Rules:
+
+- **GO-CRY-006** (high) -- `InsecureSkipVerify` true (a literal, a named constant, or a later field assignment), or a
+  `VerifyPeerCertificate` function whose every return is nil. An unknown value, or a callback that returns something
+  the scanner cannot read, is `REVIEW`. A `tls.Config` is judged once, at the `tls.Config`, wherever it is used
+  (grpc `credentials.NewTLS` included).
+- **GO-CRY-005** (medium) -- `MinVersion` below TLS 1.2, or a `CipherSuites` list with a suite from
+  `tls.InsecureCipherSuites()` (the table is `watch.cipher_suites`). A missing or zero `MinVersion` is not reported.
+- **GO-CRY-003** (medium) -- `des.NewCipher`, `des.NewTripleDESCipher`, `rc4.NewCipher`; a constant or unfilled
+  `make([]byte, n)` IV in `cipher.NewCBCEncrypter` or `NewCFBEncrypter`; a constant nonce in `AEAD.Seal`. An IV
+  that is a plain variable is fine when `rand.Read` or `io.ReadFull(rand.Reader, ...)` fills it earlier in the same
+  function, and `REVIEW` otherwise.
+- **GO-CRY-007** (medium) -- `rsa.GenerateKey` below 2048 bits, `elliptic.P224()`.
+- **GO-CRY-008** (medium) -- bcrypt cost below 10, scrypt N below 32768, argon2 memory below 19456 KiB, and
+  `sha256`/`sha512` `Sum*` of a value named like a password.
+
+Every setting of a field is judged on its own. An unsafe setting that a later assignment to the same variable seems
+to undo is reported at `REVIEW` (the assignment may be on another path). Two closures of one function never share a
+variable. Web 2025 / 2021 / API: GO-CRY-003, 005, 007, 008 map to A04 / A02 / none; GO-CRY-006 to A08 / A08 / API10.
+
+Known gaps: `MaxVersion` below TLS 1.2, `PreferServerCipherSuites`, `x509` verification options other than the two
+above, `sha256.New()` fed a password through `Write`, other plain hashes (md5, sha1) used for passwords, pbkdf2
+iteration counts, and an IV or nonce built by a counter or another function (reported `REVIEW`, never silent).
+`io.ReadFull` is a watched call and the producers treat a watched call as read-only, so a package-level `[]byte`
+that holds a constant initialiser and is later filled only by `io.ReadFull` is still read as that constant (a
+possible false positive, never a miss).
+
 ## Stubs and limited functions
 
 The helper type-checks third-party packages against bundled stubs when the real source is not available; a

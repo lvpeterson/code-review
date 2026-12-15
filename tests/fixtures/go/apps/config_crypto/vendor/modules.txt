@@ -1,0 +1,5 @@
+# golang.org/x/crypto v0.31.0
+## explicit; go 1.26
+golang.org/x/crypto/argon2
+golang.org/x/crypto/bcrypt
+golang.org/x/crypto/scrypt

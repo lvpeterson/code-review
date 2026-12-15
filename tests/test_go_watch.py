@@ -51,7 +51,25 @@ def test_objects_by_var_merges_literal_then_later_assignment_wins():
     a, b, c = V("const", "false", False), V("const", "true", True), V("const", "1", 1)
     comps = [comp("assign", "cfg", {"Skip": b}, 9), comp("literal", "cfg", {"Skip": a, "Min": c}, 5),
              comp("assign", "cfg", {"Skip": a}, 7), comp("literal", None, {"Skip": b}, 3)]
-    assert watch.objects_by_var(comps) == {("a.go", "main", "cfg"): {"Skip": b, "Min": c}}
+    assert watch.objects_by_var(comps) == {("a.go", "main", None, "cfg"): {"Skip": b, "Min": c}}
+
+
+def test_objects_by_var_keeps_two_closures_that_reuse_a_name_apart():
+    """An unsafe literal in closure A and a safe assignment in closure B (same function, same variable name)."""
+    unsafe, safe = V("const", "true", "true"), V("const", "false", "false")
+    a = CompositeFact(**{**comp("literal", "cfg", {"Skip": unsafe}, 5).__dict__, "closure_line": 4})
+    b = CompositeFact(**{**comp("assign", "cfg", {"Skip": safe}, 9).__dict__, "closure_line": 8})
+    merged = watch.objects_by_var([b, a])
+    assert merged == {("a.go", "main", 4, "cfg"): {"Skip": unsafe}, ("a.go", "main", 8, "cfg"): {"Skip": safe}}
+    by_var = watch.facts_by_var([b, a])
+    assert [(v.const, f.line) for v, f in by_var[("a.go", "main", 4, "cfg")]["Skip"]] == [("true", 5)]
+
+
+def test_facts_by_var_lists_every_setting_in_force_order():
+    a, b, c = V("const", "false", "false"), V("const", "true", "true"), V("const", "1", "1")
+    comps = [comp("assign", "cfg", {"Skip": b}, 9), comp("literal", "cfg", {"Skip": a, "Min": c}, 5)]
+    fields = watch.facts_by_var(comps)[("a.go", "main", None, "cfg")]
+    assert [(v.const, f.line) for v, f in fields["Skip"]] == [("false", 5), ("true", 9)]
 
 
 def test_calls_and_composites_for_follow_the_watch_rows():

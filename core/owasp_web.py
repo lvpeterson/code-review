@@ -166,6 +166,11 @@ _add(["GO-SSRF-001"], "A01", "A10", "API7", "always")
 _add(["GO-DESER-001"], "A08", "A08", None)
 _add(["GO-CONSUME-001"], "A08", "A08", "API10", "always")
 _add(["GO-LOG-001"], "A09", "A09", None)
+# Go configuration rules (languages/go/rules_crypto.py): weak ciphers, TLS settings, small keys and password
+# hashing are cryptographic failures, as DNL-CRY-009. GO-CRY-006 (certificate verification off) is an
+# integrity failure of the peer, and a call to another service is unsafe consumption (API10), as GO-CONSUME-001.
+_add(["GO-CRY-003", "GO-CRY-005", "GO-CRY-007", "GO-CRY-008"], "A04", "A02", None)
+_add(["GO-CRY-006"], "A08", "A08", "API10", "always")
 # Mass assignment: API3 (object property level). The web categories follow
 # DNL-AUTHZ-006/007 (over-posting) -> Insecure Design; CWE-915 is also
 # listed under A08, but the DNL precedent is kept so one risk reads the same.

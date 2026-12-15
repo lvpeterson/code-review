@@ -3785,7 +3785,25 @@
     "calls": [
       {"pkg": "crypto/aes", "recv": null, "name": "NewCipher", "rules": ["GO-CRY-004"]},
       {"pkg": "golang.org/x/crypto/bcrypt", "recv": null, "name": "GenerateFromPassword", "rules": ["GO-CRY-008"]},
-      {"pkg": "crypto/rand", "recv": null, "name": "Read", "rules": ["GO-ERR-001"]},
+      {"pkg": "crypto/des", "recv": null, "name": "NewCipher", "rules": ["GO-CRY-003"]},
+      {"pkg": "crypto/des", "recv": null, "name": "NewTripleDESCipher", "rules": ["GO-CRY-003"]},
+      {"pkg": "crypto/rc4", "recv": null, "name": "NewCipher", "rules": ["GO-CRY-003"]},
+      {"pkg": "crypto/cipher", "recv": null, "name": "NewCBCEncrypter", "rules": ["GO-CRY-003"]},
+      {"pkg": "crypto/cipher", "recv": null, "name": "NewCFBEncrypter", "rules": ["GO-CRY-003"]},
+      {"pkg": "crypto/cipher", "recv": "AEAD", "name": "Seal", "rules": ["GO-CRY-003"]},
+      {"pkg": "io", "recv": null, "name": "ReadFull", "rules": ["GO-CRY-003"]},
+      {"pkg": "crypto/rsa", "recv": null, "name": "GenerateKey", "rules": ["GO-CRY-007"]},
+      {"pkg": "crypto/elliptic", "recv": null, "name": "P224", "rules": ["GO-CRY-007"]},
+      {"pkg": "golang.org/x/crypto/scrypt", "recv": null, "name": "Key", "rules": ["GO-CRY-008"]},
+      {"pkg": "golang.org/x/crypto/argon2", "recv": null, "name": "IDKey", "rules": ["GO-CRY-008"]},
+      {"pkg": "golang.org/x/crypto/argon2", "recv": null, "name": "Key", "rules": ["GO-CRY-008"]},
+      {"pkg": "crypto/sha256", "recv": null, "name": "Sum256", "rules": ["GO-CRY-008"]},
+      {"pkg": "crypto/sha256", "recv": null, "name": "Sum224", "rules": ["GO-CRY-008"]},
+      {"pkg": "crypto/sha512", "recv": null, "name": "Sum512", "rules": ["GO-CRY-008"]},
+      {"pkg": "crypto/sha512", "recv": null, "name": "Sum384", "rules": ["GO-CRY-008"]},
+      {"pkg": "crypto/sha512", "recv": null, "name": "Sum512_224", "rules": ["GO-CRY-008"]},
+      {"pkg": "crypto/sha512", "recv": null, "name": "Sum512_256", "rules": ["GO-CRY-008"]},
+      {"pkg": "crypto/rand", "recv": null, "name": "Read", "rules": ["GO-ERR-001", "GO-CRY-003"]},
       {"pkg": "net/http", "recv": null, "name": "Error", "rules": ["GO-ERR-002"]},
       {"pkg": "github.com/golang-jwt/jwt", "recv": null, "name": "Parse", "rules": ["GO-JWT-001"]},
       {"pkg": "github.com/dgrijalva/jwt-go", "recv": null, "name": "Parse", "rules": ["GO-JWT-001"]}
@@ -3798,6 +3816,38 @@
       "password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "credential",
       "privatekey", "signingkey", "hmackey", "dsn", "sessionkey", "authorization",
       "cookie", "card", "ssn"
-    ]
+    ],
+    "cipher_suites": {
+      "$comment": "crypto/tls suite names and ids: insecure is tls.InsecureCipherSuites() and secure is tls.CipherSuites() (Go 1.26). GO-CRY-005 uses the id of a constant, or the name when the id is unknown",
+      "insecure": {
+        "TLS_RSA_WITH_RC4_128_SHA": 5,
+        "TLS_RSA_WITH_3DES_EDE_CBC_SHA": 10,
+        "TLS_RSA_WITH_AES_128_CBC_SHA": 47,
+        "TLS_RSA_WITH_AES_256_CBC_SHA": 53,
+        "TLS_RSA_WITH_AES_128_CBC_SHA256": 60,
+        "TLS_RSA_WITH_AES_128_GCM_SHA256": 156,
+        "TLS_RSA_WITH_AES_256_GCM_SHA384": 157,
+        "TLS_ECDHE_ECDSA_WITH_RC4_128_SHA": 49159,
+        "TLS_ECDHE_RSA_WITH_RC4_128_SHA": 49169,
+        "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA": 49170,
+        "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256": 49187,
+        "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256": 49191
+      },
+      "secure": {
+        "TLS_AES_128_GCM_SHA256": 4865,
+        "TLS_AES_256_GCM_SHA384": 4866,
+        "TLS_CHACHA20_POLY1305_SHA256": 4867,
+        "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA": 49161,
+        "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA": 49162,
+        "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA": 49171,
+        "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA": 49172,
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256": 49195,
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384": 49196,
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256": 49199,
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384": 49200,
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256": 52392,
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256": 52393
+      }
+    }
   }
 }

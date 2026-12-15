@@ -1,0 +1,2753 @@
+{
+ "schema_version": 3,
+ "calls": [
+  {
+   "pkg": "crypto/des",
+   "recv": null,
+   "name": "NewCipher",
+   "args": [
+    {
+     "kind": "other",
+     "text": "key",
+     "const": null,
+     "items": [],
+     "names": [
+      "key"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 60,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/des",
+   "recv": null,
+   "name": "NewTripleDESCipher",
+   "args": [
+    {
+     "kind": "other",
+     "text": "key",
+     "const": null,
+     "items": [],
+     "names": [
+      "key"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 61,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/rc4",
+   "recv": null,
+   "name": "NewCipher",
+   "args": [
+    {
+     "kind": "other",
+     "text": "key",
+     "const": null,
+     "items": [],
+     "names": [
+      "key"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 62,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/cipher",
+   "recv": null,
+   "name": "NewCBCEncrypter",
+   "args": [
+    {
+     "kind": "other",
+     "text": "block",
+     "const": null,
+     "items": [],
+     "names": [
+      "block"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "[]byte(\"0123456789abcdef\")",
+     "const": "0123456789abcdef",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 63,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/cipher",
+   "recv": null,
+   "name": "NewCFBEncrypter",
+   "args": [
+    {
+     "kind": "other",
+     "text": "block",
+     "const": null,
+     "items": [],
+     "names": [
+      "block"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "make([]byte, 16)",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 64,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/rand",
+   "recv": null,
+   "name": "Read",
+   "args": [
+    {
+     "kind": "other",
+     "text": "iv",
+     "const": null,
+     "items": [],
+     "names": [
+      "iv"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 70,
+   "function": "x.g",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/cipher",
+   "recv": null,
+   "name": "NewCBCEncrypter",
+   "args": [
+    {
+     "kind": "other",
+     "text": "block",
+     "const": null,
+     "items": [],
+     "names": [
+      "block"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "iv",
+     "const": null,
+     "items": [],
+     "names": [
+      "iv"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 71,
+   "function": "x.g",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "io",
+   "recv": null,
+   "name": "ReadFull",
+   "args": [
+    {
+     "kind": "other",
+     "text": "rand.Reader",
+     "const": null,
+     "items": [],
+     "names": [
+      "rand",
+      "Reader"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "nonce",
+     "const": null,
+     "items": [],
+     "names": [
+      "nonce"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 72,
+   "function": "x.h",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/cipher",
+   "recv": "AEAD",
+   "name": "Seal",
+   "args": [
+    {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "nonce",
+     "const": null,
+     "items": [],
+     "names": [
+      "nonce"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "msg",
+     "const": null,
+     "items": [],
+     "names": [
+      "msg"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 74,
+   "function": "x.h",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/cipher",
+   "recv": null,
+   "name": "NewCBCEncrypter",
+   "args": [
+    {
+     "kind": "other",
+     "text": "block",
+     "const": null,
+     "items": [],
+     "names": [
+      "block"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "iv",
+     "const": null,
+     "items": [],
+     "names": [
+      "iv"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 76,
+   "function": "x.i",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/cipher",
+   "recv": "AEAD",
+   "name": "Seal",
+   "args": [
+    {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "[]byte(\"000000000000\")",
+     "const": "000000000000",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "msg",
+     "const": null,
+     "items": [],
+     "names": [
+      "msg"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 77,
+   "function": "x.k",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/cipher",
+   "recv": "AEAD",
+   "name": "Seal",
+   "args": [
+    {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "make([]byte, 12)",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "msg",
+     "const": null,
+     "items": [],
+     "names": [
+      "msg"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 78,
+   "function": "x.k",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/cipher",
+   "recv": null,
+   "name": "NewCBCEncrypter",
+   "args": [
+    {
+     "kind": "other",
+     "text": "block",
+     "const": null,
+     "items": [],
+     "names": [
+      "block"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "iv",
+     "const": null,
+     "items": [],
+     "names": [
+      "iv"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 80,
+   "function": "x.j",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/cipher",
+   "recv": "AEAD",
+   "name": "Seal",
+   "args": [
+    {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "[]byte(\"000000000000\")",
+     "const": "000000000000",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "msg",
+     "const": null,
+     "items": [],
+     "names": [
+      "msg"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 81,
+   "function": "x.k",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "io",
+   "recv": null,
+   "name": "ReadFull",
+   "args": [
+    {
+     "kind": "other",
+     "text": "rand.Reader",
+     "const": null,
+     "items": [],
+     "names": [
+      "rand",
+      "Reader"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "iv",
+     "const": null,
+     "items": [],
+     "names": [
+      "iv"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 82,
+   "function": "x.m",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/cipher",
+   "recv": null,
+   "name": "NewCFBEncrypter",
+   "args": [
+    {
+     "kind": "other",
+     "text": "block",
+     "const": null,
+     "items": [],
+     "names": [
+      "block"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "iv[:16]",
+     "const": null,
+     "items": [],
+     "names": [
+      "iv"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 83,
+   "function": "x.m",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/rsa",
+   "recv": null,
+   "name": "GenerateKey",
+   "args": [
+    {
+     "kind": "other",
+     "text": "rand.Reader",
+     "const": null,
+     "items": [],
+     "names": [
+      "rand",
+      "Reader"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1024",
+     "const": "1024",
+     "items": [],
+     "names": [
+      "1024"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 90,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/rsa",
+   "recv": null,
+   "name": "GenerateKey",
+   "args": [
+    {
+     "kind": "other",
+     "text": "rand.Reader",
+     "const": null,
+     "items": [],
+     "names": [
+      "rand",
+      "Reader"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "2048",
+     "const": "2048",
+     "items": [],
+     "names": [
+      "2048"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 91,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/rsa",
+   "recv": null,
+   "name": "GenerateKey",
+   "args": [
+    {
+     "kind": "other",
+     "text": "rand.Reader",
+     "const": null,
+     "items": [],
+     "names": [
+      "rand",
+      "Reader"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "bits",
+     "const": null,
+     "items": [],
+     "names": [
+      "bits"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 92,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/elliptic",
+   "recv": null,
+   "name": "P224",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 93,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/rsa",
+   "recv": null,
+   "name": "GenerateKey",
+   "args": [
+    {
+     "kind": "other",
+     "text": "rand.Reader",
+     "const": null,
+     "items": [],
+     "names": [
+      "rand",
+      "Reader"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "4096",
+     "const": "4096",
+     "items": [],
+     "names": [
+      "4096"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 94,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/rsa",
+   "recv": null,
+   "name": "GenerateKey",
+   "args": [
+    {
+     "kind": "other",
+     "text": "rand.Reader",
+     "const": null,
+     "items": [],
+     "names": [
+      "rand",
+      "Reader"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "keyBits",
+     "const": "1024",
+     "items": [],
+     "names": [
+      "keyBits"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 95,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/elliptic",
+   "recv": null,
+   "name": "P224",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 96,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "golang.org/x/crypto/bcrypt",
+   "recv": null,
+   "name": "GenerateFromPassword",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "4",
+     "const": "4",
+     "items": [],
+     "names": [
+      "4"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 100,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "golang.org/x/crypto/bcrypt",
+   "recv": null,
+   "name": "GenerateFromPassword",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "bcrypt.DefaultCost",
+     "const": "10",
+     "items": [],
+     "names": [
+      "bcrypt",
+      "DefaultCost"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 101,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "golang.org/x/crypto/bcrypt",
+   "recv": null,
+   "name": "GenerateFromPassword",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "cost",
+     "const": null,
+     "items": [],
+     "names": [
+      "cost"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 102,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "golang.org/x/crypto/bcrypt",
+   "recv": null,
+   "name": "GenerateFromPassword",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "14",
+     "const": "14",
+     "items": [],
+     "names": [
+      "14"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 103,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "golang.org/x/crypto/bcrypt",
+   "recv": null,
+   "name": "GenerateFromPassword",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "bcrypt.DefaultCost",
+     "const": null,
+     "items": [],
+     "names": [
+      "bcrypt",
+      "DefaultCost"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 104,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "golang.org/x/crypto/bcrypt",
+   "recv": null,
+   "name": "GenerateFromPassword",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "bcrypt.MinCost",
+     "const": null,
+     "items": [],
+     "names": [
+      "bcrypt",
+      "MinCost"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 105,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "golang.org/x/crypto/scrypt",
+   "recv": null,
+   "name": "Key",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "salt",
+     "const": null,
+     "items": [],
+     "names": [
+      "salt"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "16384",
+     "const": "16384",
+     "items": [],
+     "names": [
+      "16384"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "8",
+     "const": "8",
+     "items": [],
+     "names": [
+      "8"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1",
+     "const": "1",
+     "items": [],
+     "names": [
+      "1"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "32",
+     "const": "32",
+     "items": [],
+     "names": [
+      "32"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 110,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "golang.org/x/crypto/scrypt",
+   "recv": null,
+   "name": "Key",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "salt",
+     "const": null,
+     "items": [],
+     "names": [
+      "salt"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "32768",
+     "const": "32768",
+     "items": [],
+     "names": [
+      "32768"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "8",
+     "const": "8",
+     "items": [],
+     "names": [
+      "8"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1",
+     "const": "1",
+     "items": [],
+     "names": [
+      "1"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "32",
+     "const": "32",
+     "items": [],
+     "names": [
+      "32"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 111,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "golang.org/x/crypto/scrypt",
+   "recv": null,
+   "name": "Key",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "salt",
+     "const": null,
+     "items": [],
+     "names": [
+      "salt"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "n",
+     "const": null,
+     "items": [],
+     "names": [
+      "n"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "8",
+     "const": "8",
+     "items": [],
+     "names": [
+      "8"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1",
+     "const": "1",
+     "items": [],
+     "names": [
+      "1"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "32",
+     "const": "32",
+     "items": [],
+     "names": [
+      "32"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 112,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "golang.org/x/crypto/argon2",
+   "recv": null,
+   "name": "IDKey",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "salt",
+     "const": null,
+     "items": [],
+     "names": [
+      "salt"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1",
+     "const": "1",
+     "items": [],
+     "names": [
+      "1"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "4096",
+     "const": "4096",
+     "items": [],
+     "names": [
+      "4096"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1",
+     "const": "1",
+     "items": [],
+     "names": [
+      "1"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "32",
+     "const": "32",
+     "items": [],
+     "names": [
+      "32"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 115,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "golang.org/x/crypto/argon2",
+   "recv": null,
+   "name": "IDKey",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "salt",
+     "const": null,
+     "items": [],
+     "names": [
+      "salt"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1",
+     "const": "1",
+     "items": [],
+     "names": [
+      "1"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "65536",
+     "const": "65536",
+     "items": [],
+     "names": [
+      "65536"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1",
+     "const": "1",
+     "items": [],
+     "names": [
+      "1"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "32",
+     "const": "32",
+     "items": [],
+     "names": [
+      "32"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 116,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "golang.org/x/crypto/argon2",
+   "recv": null,
+   "name": "Key",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "salt",
+     "const": null,
+     "items": [],
+     "names": [
+      "salt"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1",
+     "const": "1",
+     "items": [],
+     "names": [
+      "1"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "8192",
+     "const": "8192",
+     "items": [],
+     "names": [
+      "8192"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1",
+     "const": "1",
+     "items": [],
+     "names": [
+      "1"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "32",
+     "const": "32",
+     "items": [],
+     "names": [
+      "32"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 117,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "golang.org/x/crypto/argon2",
+   "recv": null,
+   "name": "IDKey",
+   "args": [
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "salt",
+     "const": null,
+     "items": [],
+     "names": [
+      "salt"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1",
+     "const": "1",
+     "items": [],
+     "names": [
+      "1"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "mem",
+     "const": null,
+     "items": [],
+     "names": [
+      "mem"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "1",
+     "const": "1",
+     "items": [],
+     "names": [
+      "1"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "32",
+     "const": "32",
+     "items": [],
+     "names": [
+      "32"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 118,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/sha256",
+   "recv": null,
+   "name": "Sum256",
+   "args": [
+    {
+     "kind": "other",
+     "text": "[]byte(password)",
+     "const": null,
+     "items": [],
+     "names": [
+      "password"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 120,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/sha256",
+   "recv": null,
+   "name": "Sum256",
+   "args": [
+    {
+     "kind": "other",
+     "text": "[]byte(data)",
+     "const": null,
+     "items": [],
+     "names": [
+      "data"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 121,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/sha512",
+   "recv": null,
+   "name": "Sum512",
+   "args": [
+    {
+     "kind": "other",
+     "text": "[]byte(req.Password)",
+     "const": null,
+     "items": [],
+     "names": [
+      "req",
+      "Password"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 122,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/sha256",
+   "recv": null,
+   "name": "Sum256",
+   "args": [
+    {
+     "kind": "other",
+     "text": "[]byte(passwordless)",
+     "const": null,
+     "items": [],
+     "names": [
+      "passwordless"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 123,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/sha256",
+   "recv": null,
+   "name": "Sum256",
+   "args": [
+    {
+     "kind": "other",
+     "text": "[]byte(userPwd)",
+     "const": null,
+     "items": [],
+     "names": [
+      "userPwd"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "crypto.go",
+   "line": 124,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  }
+ ],
+ "composites": [
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "InsecureSkipVerify": {
+     "kind": "const",
+     "text": "true",
+     "const": "true",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 10,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "InsecureSkipVerify": {
+     "kind": "const",
+     "text": "skip",
+     "const": "true",
+     "items": [],
+     "names": [
+      "skip"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 12,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "InsecureSkipVerify": {
+     "kind": "const",
+     "text": "skip",
+     "const": "true",
+     "items": [],
+     "names": [
+      "skip"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 13,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "InsecureSkipVerify": {
+     "kind": "const",
+     "text": "false",
+     "const": "false",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 14,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "InsecureSkipVerify": {
+     "kind": "other",
+     "text": "insecure",
+     "const": null,
+     "items": [],
+     "names": [
+      "insecure"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 16,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": "c2",
+   "fields": {},
+   "file": "crypto.go",
+   "line": 18,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "assign",
+   "var": "c2",
+   "fields": {
+    "InsecureSkipVerify": {
+     "kind": "const",
+     "text": "true",
+     "const": "true",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 19,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "VerifyPeerCertificate": {
+     "kind": "func",
+     "text": "func(...) error { return nil }",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": [
+      "nil"
+     ],
+     "span": [
+      21,
+      21
+     ]
+    }
+   },
+   "file": "crypto.go",
+   "line": 21,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "VerifyPeerCertificate": {
+     "kind": "func",
+     "text": "func(...) error { return check() }",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": [
+      22,
+      22
+     ]
+    }
+   },
+   "file": "crypto.go",
+   "line": 22,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "VerifyPeerCertificate": {
+     "kind": "nil",
+     "text": "nil",
+     "const": null,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 23,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "MinVersion": {
+     "kind": "const",
+     "text": "tls.VersionTLS10",
+     "const": "769",
+     "items": [],
+     "names": [
+      "tls",
+      "VersionTLS10"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 24,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "MinVersion": {
+     "kind": "const",
+     "text": "tls.VersionTLS12",
+     "const": "771",
+     "items": [],
+     "names": [
+      "tls",
+      "VersionTLS12"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 25,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "MinVersion": {
+     "kind": "const",
+     "text": "0",
+     "const": "0",
+     "items": [],
+     "names": [
+      "0"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 26,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {},
+   "file": "crypto.go",
+   "line": 27,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "MinVersion": {
+     "kind": "other",
+     "text": "minVer",
+     "const": null,
+     "items": [],
+     "names": [
+      "minVer"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 28,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": "c3",
+   "fields": {},
+   "file": "crypto.go",
+   "line": 29,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "assign",
+   "var": "c3",
+   "fields": {
+    "MinVersion": {
+     "kind": "const",
+     "text": "tls.VersionSSL30",
+     "const": "768",
+     "items": [],
+     "names": [
+      "tls",
+      "VersionSSL30"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 30,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "CipherSuites": {
+     "kind": "composite",
+     "text": "[]uint16{...}",
+     "const": null,
+     "items": [
+      {
+       "kind": "const",
+       "text": "tls.TLS_RSA_WITH_RC4_128_SHA",
+       "const": "5",
+       "items": [],
+       "names": [
+        "tls",
+        "TLS_RSA_WITH_RC4_128_SHA"
+       ],
+       "type": null,
+       "error_text": false,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 31,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "CipherSuites": {
+     "kind": "composite",
+     "text": "[]uint16{...}",
+     "const": null,
+     "items": [
+      {
+       "kind": "const",
+       "text": "tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+       "const": "49199",
+       "items": [],
+       "names": [
+        "tls",
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+       ],
+       "type": null,
+       "error_text": false,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 32,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "CipherSuites": {
+     "kind": "composite",
+     "text": "[]uint16{...}",
+     "const": null,
+     "items": [
+      {
+       "kind": "other",
+       "text": "tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA",
+       "const": null,
+       "items": [],
+       "names": [
+        "tls",
+        "TLS_RSA_WITH_3DES_EDE_CBC_SHA"
+       ],
+       "type": null,
+       "error_text": false,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 33,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "CipherSuites": {
+     "kind": "other",
+     "text": "suites",
+     "const": null,
+     "items": [],
+     "names": [
+      "suites"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 34,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "CipherSuites": {
+     "kind": "composite",
+     "text": "[]uint16{...}",
+     "const": null,
+     "items": [
+      {
+       "kind": "other",
+       "text": "tls.TLS_MYSTERY",
+       "const": null,
+       "items": [],
+       "names": [
+        "tls",
+        "TLS_MYSTERY"
+       ],
+       "type": null,
+       "error_text": false,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 35,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": null,
+   "fields": {
+    "CipherSuites": {
+     "kind": "composite",
+     "text": "[]uint16{...}",
+     "const": null,
+     "items": [
+      {
+       "kind": "const",
+       "text": "0x0005",
+       "const": "5",
+       "items": [],
+       "names": [],
+       "type": null,
+       "error_text": false,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 36,
+   "function": "x.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": "cfg",
+   "fields": {
+    "InsecureSkipVerify": {
+     "kind": "const",
+     "text": "true",
+     "const": "true",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 40,
+   "function": "x.closures",
+   "closure_line": 38,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": "cfg",
+   "fields": {},
+   "file": "crypto.go",
+   "line": 41,
+   "function": "x.closures",
+   "closure_line": 43,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "assign",
+   "var": "cfg",
+   "fields": {
+    "InsecureSkipVerify": {
+     "kind": "const",
+     "text": "false",
+     "const": "false",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 42,
+   "function": "x.closures",
+   "closure_line": 43,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "literal",
+   "var": "o",
+   "fields": {
+    "InsecureSkipVerify": {
+     "kind": "const",
+     "text": "true",
+     "const": "true",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 50,
+   "function": "x.override",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "type_name": "Config",
+   "origin": "assign",
+   "var": "o",
+   "fields": {
+    "InsecureSkipVerify": {
+     "kind": "const",
+     "text": "false",
+     "const": "false",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   },
+   "file": "crypto.go",
+   "line": 51,
+   "function": "x.override",
+   "closure_line": null,
+   "resolution": "type"
+  }
+ ],
+ "compares": [],
+ "assigns": [],
+ "producer": "frontend_ts",
+ "go_version": null,
+ "modules": [],
+ "unresolved_modules": [],
+ "diagnostics": [],
+ "functions": [],
+ "routers": [],
+ "routes": [],
+ "middleware_uses": [],
+ "root_wrappers": [],
+ "notes": [],
+ "flows": [],
+ "structs": [],
+ "responses": [],
+ "limited_functions": []
+}

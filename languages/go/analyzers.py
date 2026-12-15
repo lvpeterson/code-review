@@ -7,7 +7,7 @@ from typing import Callable
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.registry import register
-from languages.go import rules_auth, rules_object, rules_taint
+from languages.go import rules_auth, rules_crypto, rules_object, rules_taint
 from languages.go.auth import AuthVerdict, resolve
 from languages.go.facts import RouteFact
 from languages.go.model import GoModel, get_model
@@ -15,7 +15,7 @@ from languages.go.routes import to_route
 from languages.go.tables import load_tables
 
 # Each later rule module appends its ``check_project(model) -> list[Finding]``.
-PROJECT_CHECKS: list[Callable[[GoModel], list[Finding]]] = []
+PROJECT_CHECKS: list[Callable[[GoModel], list[Finding]]] = [rules_crypto.check_project]
 WATCH_FAILED = "watch facts failed"
 FRAMEWORKS = ("net_http", "gin", "echo", "chi", "gorilla_mux", "fiber", "grpc")
 
