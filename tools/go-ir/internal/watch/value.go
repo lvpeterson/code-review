@@ -18,7 +18,9 @@ const maxText = 120
 // maxVarDepth bounds the chain of package variables that are initialised from one another.
 const maxVarDepth = 8
 
-var verbRE = regexp.MustCompile(`%[-+# 0-9.*]*[vsw]`)
+// verbRE matches a verb that can print an error's text: %v %s %q %x %X and %w, with flags, width, precision
+// and an argument index (%[1]v). "%%" is removed first.
+var verbRE = regexp.MustCompile(`%[-+# 0-9.*\[\]]*[vsqxXw]`)
 
 var errorIface = types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
 
@@ -68,11 +70,23 @@ func (r *runner) lit(info *types.Info, e ast.Expr, depth int) (val string, isStr
 		if v == nil || v.IsField() || v.Pkg() == nil || v.Parent() != v.Pkg().Scope() || r.mutated[v.Pos()] {
 			return "", false, false
 		}
+		if r.passed[v.Pos()] && isRefType(v.Type()) {
+			return "", false, false // a slice, map, array or pointer that a call may write through
+		}
 		if vi, found := r.inits[v.Pos()]; found {
 			return r.lit(vi.info, vi.expr, depth+1)
 		}
 	}
 	return "", false, false
+}
+
+// isRefType is true for a type whose value shares its contents with its copies.
+func isRefType(t types.Type) bool {
+	switch types.Unalias(t).Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Pointer, *types.Array:
+		return true
+	}
+	return false
 }
 
 // identOf is the identifier an expression names: the name itself, or the selected name of pkg.Name.
@@ -302,49 +316,67 @@ func implementsError(t types.Type) bool {
 	return false
 }
 
-// errorText is true when the expression calls Error() on an error value or formats one with a %v, %s or %w
-// verb (fmt.Sprintf and its relatives). A concatenation holds it when either side does.
+// errorText is true when the expression holds the text of an error: it calls Error() on an error value,
+// formats one with fmt (a verb that can print it, or a format string that is not constant), or wraps such
+// a value in a conversion, a slice or any other call (strings.TrimSpace(err.Error()),
+// string([]byte(err.Error()))). A concatenation holds it when either side does. The text reaching a call
+// that only measures it (strconv.Itoa(len(err.Error()))) also counts: noise is accepted over a miss.
 func (fc *fileCtx) errorText(e ast.Expr) bool {
 	switch x := unparen(e).(type) {
 	case *ast.BinaryExpr:
 		return x.Op == token.ADD && (fc.errorText(x.X) || fc.errorText(x.Y))
+	case *ast.SliceExpr:
+		return fc.errorText(x.X)
+	case *ast.IndexExpr:
+		return fc.errorText(x.X)
 	case *ast.CallExpr:
 		if sel, ok := unparen(x.Fun).(*ast.SelectorExpr); ok && sel.Sel.Name == "Error" && len(x.Args) == 0 {
 			t := fc.typeOf(sel.X)
 			return t == nil || implementsError(t) // an unknown type: assume the usual meaning
 		}
-		pkg, _, name, _, ok := fc.callee(x)
-		if !ok || pkg != "fmt" {
-			return false
-		}
-		first := -1 // index of the format string, -1 when the function has none
-		switch name {
-		case "Sprintf", "Errorf", "Printf":
-			first = 0
-		case "Fprintf":
-			first = 1
-		case "Sprint", "Sprintln", "Fprint", "Fprintln", "Print", "Println":
-		default:
-			return false
-		}
-		from := 0
-		if first >= 0 {
-			if first >= len(x.Args) {
+		if pkg, _, name, _, ok := fc.callee(x); ok && pkg == "fmt" {
+			if from, isFmt := fc.fmtArgs(x, name); isFmt {
+				for _, a := range x.Args[min(max(from-1, 0), len(x.Args)):] { // from-1: the format string itself too
+					if implementsError(fc.typeOf(a)) || fc.errorText(a) {
+						return true
+					}
+				}
 				return false
 			}
-			format, isStr, ok := fc.r.lit(fc.info, x.Args[first], 0)
-			if !ok || !isStr || !verbRE.MatchString(format) {
-				return false
-			}
-			from = first + 1
-		} else if strings.HasPrefix(name, "F") {
-			from = 1
 		}
-		for _, a := range x.Args[min(from, len(x.Args)):] {
-			if implementsError(fc.typeOf(a)) || fc.errorText(a) {
+		for _, a := range x.Args { // a conversion or any other call: the text may pass through
+			if fc.errorText(a) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// fmtArgs gives the index of the first printed argument of a fmt print function, and false for any other
+// function or for a constant format string with no verb that can print an error.
+func (fc *fileCtx) fmtArgs(x *ast.CallExpr, name string) (from int, isFmt bool) {
+	first := -1 // index of the format string, -1 when the function has none
+	switch name {
+	case "Sprintf", "Errorf", "Printf":
+		first = 0
+	case "Fprintf", "Appendf":
+		first = 1
+	case "Sprint", "Sprintln", "Print", "Println":
+	case "Fprint", "Fprintln", "Append", "Appendln":
+		from = 1
+	default:
+		return 0, false
+	}
+	if first >= 0 {
+		if first >= len(x.Args) {
+			return 0, false
+		}
+		if format, isStr, ok := fc.r.lit(fc.info, x.Args[first], 0); ok && isStr &&
+			!verbRE.MatchString(strings.ReplaceAll(format, "%%", "")) {
+			return 0, false
+		}
+		from = first + 1
+	}
+	return from, true
 }

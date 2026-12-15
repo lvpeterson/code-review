@@ -22,9 +22,35 @@ func hermetic(t *testing.T) {
 	t.Setenv("GOMODCACHE", t.TempDir())
 }
 
+// extraCalls are watch.calls rows a test adds to the catalog (method rows, which the shipped catalog
+// does not have yet); loadTables reads them and the test clears them.
+var extraCalls []map[string]any
+
 func loadTables(t *testing.T) *tables.Tables {
 	t.Helper()
-	tb, err := tables.Read(filepath.Join("..", "..", "..", "..", "languages", "go", "data", "go_tables.json"))
+	path := filepath.Join("..", "..", "..", "..", "languages", "go", "data", "go_tables.json")
+	if len(extraCalls) > 0 {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		w := doc["watch"].(map[string]any)
+		rows := w["calls"].([]any)
+		for _, r := range extraCalls {
+			rows = append(rows, r)
+		}
+		w["calls"] = rows
+		raw, _ = json.Marshal(doc)
+		path = filepath.Join(t.TempDir(), "tables.json")
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tb, err := tables.Read(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -606,5 +632,188 @@ var g = func() { aes.NewCipher(nil) }`)
 	}
 	if c := o.calls[1]; c.ClosureLine == nil || *c.ClosureLine != 9 || c.Function != nil {
 		t.Fatalf("package closure call = %+v", c)
+	}
+}
+
+func callsNamed(o out, name string) []facts.Call {
+	var r []facts.Call
+	for _, c := range o.calls {
+		if c.Name == name {
+			r = append(r, c)
+		}
+	}
+	return r
+}
+
+func TestPackageSliceWrittenAtRunTimeIsNotConst(t *testing.T) {
+	cases := []struct {
+		name, body string
+		want       string
+	}{
+		{"rand.Read", `func init() { rand.Read(key) }`, "<nil>"},
+		{"copy", `func init() { copy(key, []byte("zz")) }`, "<nil>"},
+		{"index assign", `func init() { key[0] = 1 }`, "<nil>"},
+		{"append first arg", `func init() { _ = append(key[:0], 1) }`, "<nil>"},
+		{"other call", `func fill(b []byte) {}
+func init() { fill(key) }`, "<nil>"},
+		{"slice passed", `func fill(b []byte) {}
+func init() { fill(key[:2]) }`, "<nil>"},
+		{"only the watched call", ``, "k1"},
+		{"len and conversion are reads", `func init() { _ = len(key); _ = string(key) }`, "k1"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			o := one(t, `package main
+import ("crypto/aes"; "crypto/rand")
+var key = []byte("k1")
+var _ = rand.Reader
+`+c.body+`
+func main() { aes.NewCipher(key) }`)
+			cs := callsNamed(o, "NewCipher")
+			if len(cs) != 1 || constOf(cs[0].Args[0]) != c.want {
+				t.Fatalf("const = %v, want %s (%+v)", constOf(cs[0].Args[0]), c.want, cs)
+			}
+		})
+	}
+	// a string is a value: passing it to a call cannot change it
+	o := one(t, `package main
+import "crypto/aes"
+var pw = "p"
+func use(string) {}
+func main() { use(pw); aes.NewCipher([]byte(pw)) }`)
+	if cs := callsNamed(o, "NewCipher"); len(cs) != 1 || constOf(cs[0].Args[0]) != "p" {
+		t.Fatalf("string var: %+v", cs)
+	}
+}
+
+func TestWatchedFunctionAsValue(t *testing.T) {
+	o := one(t, `package main
+import ("crypto/rand"; "github.com/golang-jwt/jwt/v5")
+func main() {
+	parse := jwt.Parse
+	parse("t", nil)
+	var f = rand.Read
+	f(nil)
+	g := (rand.Read)
+	_ = g
+	rand.Read(nil)
+}`, "github.com/golang-jwt/jwt/v5")
+	if len(o.calls) != 4 {
+		t.Fatalf("calls: %+v", o.calls)
+	}
+	byLine := map[int]facts.Call{}
+	for _, c := range o.calls {
+		byLine[c.Line] = c
+	}
+	for line, as := range map[int]string{4: "parse", 6: "f", 8: "g"} {
+		c, ok := byLine[line]
+		if !ok || c.Resolution != "name" || len(c.Args) != 0 || c.ErrorIgnored || len(c.AssignedTo) != 1 || c.AssignedTo[0] != as {
+			t.Errorf("line %d: %+v", line, c)
+		}
+	}
+	if c := byLine[10]; c.Resolution != "type" || len(c.Args) != 1 {
+		t.Errorf("direct call: %+v", c)
+	}
+	if c := byLine[4]; c.Pkg == nil || *c.Pkg != "github.com/golang-jwt/jwt/v5" || c.Name != "Parse" {
+		t.Errorf("jwt value: %+v", c)
+	}
+}
+
+func TestErrorTextWrappedAndFormatted(t *testing.T) {
+	cases := []struct {
+		expr string
+		want bool
+	}{
+		{`strings.TrimSpace(err.Error())`, true},
+		{`string([]byte(err.Error()))`, true},
+		{`strings.ToLower(err.Error())`, true},
+		{`fmt.Sprintf("%[1]v", err)`, true},
+		{`fmt.Sprintf("%[2]s %[1]d", 1, err)`, true},
+		{`fmt.Sprintf("%q", err)`, true},
+		{`fmt.Sprintf(format, err)`, true},
+		{`fmt.Sprintf(err.Error())`, true},
+		{`strconv.Itoa(len(err.Error()))`, true},
+		{`err.Error()[:3]`, true},
+		{`fmt.Sprintf("%d", err)`, false},
+		{`fmt.Sprintf("100%%v", err)`, false},
+		{`fmt.Sprintf("n=%d", 3)`, false},
+		{`strings.TrimSpace("plain")`, false},
+		{`strings.ToLower(name)`, false},
+	}
+	var b strings.Builder
+	b.WriteString(`package main
+import ("errors"; "fmt"; "net/http"; "strconv"; "strings")
+var format = os()
+func os() string { return "" }
+var name = "n"
+var _ = strconv.Itoa
+var _ = fmt.Sprint
+var _ = strings.ToLower
+func h(w http.ResponseWriter, err error) {
+	_ = errors.New
+`)
+	for _, c := range cases {
+		b.WriteString("	http.Error(w, " + c.expr + ", 500)\n")
+	}
+	b.WriteString("}\nfunc main() {}")
+	o := one(t, b.String())
+	hs := callsNamed(o, "Error")
+	if len(hs) != len(cases) {
+		t.Fatalf("calls: %d", len(hs))
+	}
+	for i, c := range hs {
+		if got := c.Args[1].ErrorText; got != cases[i].want {
+			t.Errorf("%s: error_text = %v, want %v", cases[i].expr, got, cases[i].want)
+		}
+	}
+}
+
+func TestFieldAssignmentOnUnresolvedWatchedLiteral(t *testing.T) {
+	o := one(t, `package main
+import tls "crypto/tls/v2"
+func main() {
+	cfg := &tls.Config{}
+	cfg.InsecureSkipVerify = true
+	other := 1
+	_ = other
+}`)
+	cs := compNamed(o, "Config")
+	if len(cs) != 2 {
+		t.Fatalf("composites: %+v", o.comps)
+	}
+	as := cs[1]
+	if as.Origin != "assign" || as.Resolution != "name" || as.Var == nil || *as.Var != "cfg" || as.Pkg == nil || *as.Pkg != "crypto/tls/v2" ||
+		constOf(as.Fields["InsecureSkipVerify"]) != "true" || as.Line != 5 {
+		t.Fatalf("assign = %+v", as)
+	}
+}
+
+func TestMethodRowOnUnresolvedReceiver(t *testing.T) {
+	extraCalls = []map[string]any{
+		{"pkg": "github.com/x/sessions", "recv": "Session", "name": "Save", "rules": []string{"go-test"}},
+		{"pkg": "github.com/x/sessions", "recv": "Store", "name": "Save", "rules": []string{"go-test"}},
+	}
+	t.Cleanup(func() { extraCalls = nil })
+	o := one(t, `package main
+import "github.com/x/sessions"
+func param(s *sessions.Session) { s.Save() }
+func lit() { s := &sessions.Session{}; s.Save() }
+func other(s *sessions.Other) { s.Save() }
+func unknown() { x := mystery(); x.Save() }
+func main() {}`)
+	var lines []int
+	for _, c := range callsNamed(o, "Save") {
+		if c.Resolution != "name" || c.Pkg == nil || *c.Pkg != "github.com/x/sessions" || c.Recv == nil {
+			t.Fatalf("call = %+v", c)
+		}
+		lines = append(lines, c.Line)
+		if (c.Line == 3 || c.Line == 4) && *c.Recv != "Session" {
+			t.Errorf("line %d recv = %s", c.Line, *c.Recv)
+		}
+	}
+	// param and lit: the Session row only; other: none; unknown: both rows
+	want := []int{3, 4, 6, 6}
+	if fmt.Sprint(lines) != fmt.Sprint(want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
 	}
 }
