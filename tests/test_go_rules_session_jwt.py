@@ -324,6 +324,87 @@ def test_a_lifetime_over_30_days_next_to_a_mint_is_review(findings):
     none_at(findings, 136, file="mint.go")
 
 
+# -- fix round 1 ------------------------------------------------------------------------------------------------
+def _all(model):
+    return rules_session.check_project(model)
+
+
+def test_f1_a_cookie_built_field_by_field_with_no_literal_is_review_for_the_flags_it_never_sets(findings):
+    f = one(findings, 150, "GO-SESS-001", "REVIEW")
+    assert "`Secure`" in f.description and "`HttpOnly`" in f.description
+    none_at(findings, 151, "GO-SESS-001")
+    none_at(findings, 152, "GO-SESS-001")                  # Secure and HttpOnly are set to true
+    none_at(findings, 153, "GO-SESS-001")
+    f = one(findings, 154, "GO-SESS-001", "REVIEW")
+    assert "`HttpOnly`" in f.description and "`Secure`" not in f.description
+
+
+def test_f2_a_variable_reused_for_two_cookie_literals_is_judged_per_literal(findings):
+    none_at(findings, 160, "GO-SESS-001")
+    f = one(findings, 161, "GO-SESS-001", None)             # the assignment at 162 belongs to this literal
+    assert "`HttpOnly`" in f.description and "`Secure`" not in f.description
+    none_at(findings, 163, "GO-SESS-001")                   # made safe by the assignment at 164
+    one(findings, 165, "GO-SESS-001", None)
+
+
+@pytest.mark.parametrize("line", [170, 171, 172])
+def test_f3_a_mac_signature_or_digest_compared_with_bytes_equal_is_reported(findings, line):
+    one(findings, line, "GO-SESS-003", None)
+
+
+@pytest.mark.parametrize("line", [173, 174, 175, 176, 177])
+def test_f3_words_that_only_contain_a_mac_token_are_not_secrets(findings, line):
+    none_at(findings, line, "GO-SESS-003")
+
+
+def test_f3_equals_on_a_byte_array_mac_is_reported_and_look_alikes_are_not(findings):
+    one(findings, 178, "GO-SESS-003", None)
+    for line in (179, 180, 181):
+        none_at(findings, line, "GO-SESS-003")
+
+
+def test_f3_mac_and_sig_names_are_not_credentials_for_go_sec_001(apps):
+    fs = _all(GoModel(root=SRC, facts=_facts(), degraded=None))
+    none_at(fs, 182, "GO-SEC-001")
+    none_at(fs, 183, "GO-SEC-001")
+    one(fs, 184, "GO-SEC-001", None)                        # hmacKey is still a credential
+
+
+def test_f4_a_parser_is_matched_to_the_variable_it_was_built_into(findings):
+    one(findings, 11, "GO-JWT-001", None, "parser_mix.go")      # p2 has no valid methods
+    none_at(findings, 12, "GO-JWT-001", "parser_mix.go")        # p1 has
+
+
+def test_f4_an_unmatched_receiver_with_mixed_parsers_in_the_file_is_review(findings):
+    one(findings, 11, "GO-JWT-001", "REVIEW", "parser_unmatched.go")
+
+
+def _run_with(resolution, degraded, lines):
+    facts = _facts()
+    facts.calls = [replace(c, resolution=resolution) if c.line in lines and c.file == "session.go" else c
+                   for c in facts.calls]
+    return _run(GoModel(root=SRC, facts=facts, degraded=degraded))
+
+
+def test_f5_an_empty_or_nil_key_follows_the_shared_confidence_rule(findings):
+    one(findings, 190, "GO-SESS-002", None)                    # a literal nil written at that spot, run not degraded
+    one(findings, 191, "GO-SESS-002", None)
+    one(findings, 192, "GO-SESS-002", None)
+
+
+def test_f5_an_empty_or_nil_key_matched_by_name_in_a_degraded_run_is_review():
+    fs = _run_with("name", "no helper", {190, 191, 192})
+    for line in (190, 191, 192):
+        one(fs, line, "GO-SESS-002", "REVIEW")
+
+
+def test_f5_a_degraded_run_never_reports_a_name_matched_keyfunc_as_definite():
+    facts = _facts()
+    facts.calls = [replace(c, resolution="name") if c.file == "session.go" and c.line == 70 else c for c in facts.calls]
+    fs = _run(GoModel(root=SRC, facts=facts, degraded="no helper"))
+    one(fs, 70, "GO-JWT-001", "REVIEW")
+
+
 # -- degraded run -----------------------------------------------------------------------------------------------
 def test_a_degraded_run_gives_the_same_findings_all_review(findings, degraded_findings):
     key = lambda fs: sorted((f.check_id, f.file, f.line) for f in fs)

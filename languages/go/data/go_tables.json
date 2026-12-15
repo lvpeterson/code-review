@@ -3918,7 +3918,8 @@
     "secret_names": [
       "password", "passwd", "pwd", "pass", "passphrase", "secret", "token", "apikey", "api_key", "credential",
       "privatekey", "signingkey", "hmackey", "dsn", "sessionkey", "authorization",
-      "cookie", "card", "ssn"
+      "cookie", "card", "ssn",
+      "mac", "hmac", "sig", "signature", "digest"
     ],
     "cipher_suites": {
       "$comment": "crypto/tls suite names and ids: insecure is tls.InsecureCipherSuites() and secure is tls.CipherSuites() (Go 1.26). GO-CRY-005 uses the id of a constant, or the name when the id is unknown",

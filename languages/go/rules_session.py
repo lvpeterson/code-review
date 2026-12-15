@@ -23,12 +23,17 @@ REVIEW = watch.REVIEW
 # secret_names entries that exist for the logging rule (R3): a card number, an SSN, a cookie or an Authorization
 # header is data, not a credential written in the source.
 _LOGGING_ONLY = frozenset({"card", "ssn", "cookie", "authorization"})
+# secret_names entries that mark a value to compare in constant time (a MAC, a signature, a digest). Such a value is
+# computed, not written in the source, so GO-SEC-001 does not treat a constant under one of these names as a credential.
+_MAC_NAMES = frozenset({"mac", "hmac", "sig", "signature", "digest"})
+_NOT_A_CREDENTIAL = _LOGGING_ONLY | _MAC_NAMES
 # A name that ends in one of these describes a secret (a header, a file, a lifetime), it does not hold one.
 _DESCRIBES = frozenset({"ttl", "length", "len", "min", "max", "policy", "name", "path", "file", "type", "prefix",
                         "version", "header", "param", "field", "url", "uri", "endpoint", "expiry", "expiration",
                         "expires", "count", "enabled", "required", "regex", "label", "env", "var", "msg", "message",
                         "error", "err", "text", "description", "desc", "hint", "prompt", "title", "format",
-                        "template", "pattern", "placeholder", "context", "ctx", "kind", "scheme", "claim"})
+                        "template", "pattern", "placeholder", "context", "ctx", "kind", "scheme", "claim", "addr",
+                        "address", "alg", "algo", "algorithm", "size", "bits"})
 # Stand-ins that the shared placeholder test does not cover and that nobody ships as a password.
 _EXTRA_PLACEHOLDERS = frozenset({"changeme", "change_me", "change-me", "changeit", "change_it", "your_password",
                                  "your-password", "yourpassword", "password_here", "todo", "tbd", "fixme"})
@@ -49,7 +54,7 @@ def _secret_entries(name: str) -> set[str]:
 
 
 def _is_credential_name(name: str) -> bool:
-    return bool(_secret_entries(name) - _LOGGING_ONLY)
+    return bool(_secret_entries(name) - _NOT_A_CREDENTIAL)
 
 
 def _describes_a_secret(name: str) -> bool:
@@ -85,7 +90,7 @@ def _judge(name: str, v: Value) -> tuple[str, str] | None:
     if not isinstance(v.const, str):
         return None
     value = v.const
-    entries = _secret_entries(name) - _LOGGING_ONLY
+    entries = _secret_entries(name) - _NOT_A_CREDENTIAL
     if not entries:
         return None
     if entries == {"dsn"}:                                   # a DSN is a secret only when it holds a password
@@ -125,7 +130,7 @@ def _check_assigns(model: GoModel, seen: set[str]) -> list[Finding]:
         if j is None:
             continue
         state, why = j
-        if _secret_entries(a.target) - _LOGGING_ONLY == {"dsn"}:
+        if _secret_entries(a.target) - _NOT_A_CREDENTIAL == {"dsn"}:
             seen.add(str(a.value.const))
         out.append(_finding(a, a.target, a.value, _where(a.scope), why if state == "review" else "", degraded))
     return out
@@ -211,8 +216,9 @@ def _flag_problem(flag: str, group: list[CompositeFact], degraded: bool):
     settings = [(f.fields[n], f) for f in group for n in _SPELLINGS[flag] if n in f.fields]
     literal = next((f for f in group if f.origin == "literal"), None)
     if not settings:
-        if literal is None:
-            return None
+        if literal is None:                 # built field by field: the scanner never sees where the value starts
+            return ("absent", group[0], REVIEW, f"`{flag}` is never set (the default is false); the value is built "
+                    "field by field, so the scanner cannot see all of it")
         conf = None if (literal.resolution == "type" and not degraded) else REVIEW
         return "absent", literal, conf, f"`{flag}` is not set (the default is false)"
     bad = [(i, v, f) for i, (v, f) in enumerate(settings) if _bool(v) is False]
@@ -233,12 +239,22 @@ def _flag_problem(flag: str, group: list[CompositeFact], degraded: bool):
 
 def _check_cookie_values(model: GoModel) -> list[Finding]:
     degraded = bool(model.degraded)
-    groups: dict = {}
-    for c in sorted(watch.composites_for(model, "GO-SESS-001"), key=lambda c: (c.origin != "literal", c.line)):
-        key = watch._var_key(c) if c.var else ("solo", c.file, c.line, c.closure_line, id(c))
-        groups.setdefault(key, []).append(c)
+    # Every literal starts its own value. An assignment belongs to the nearest earlier literal of the same variable in
+    # the same function and closure; one with no literal before it is a value built field by field, judged on its own.
+    chains: dict = {}
+    groups: list = []
+    for c in sorted(watch.composites_for(model, "GO-SESS-001"), key=lambda c: (c.file, c.line, c.origin != "literal")):
+        if not c.var:
+            groups.append([c])
+            continue
+        mine = chains.setdefault(watch._var_key(c), [])
+        if c.origin == "literal" or not mine:
+            mine.append([c])
+            groups.append(mine[-1])
+        else:
+            mine[-1].append(c)
     out = []
-    for group in groups.values():
+    for group in groups:
         first = group[0]
         problems = {fl: _flag_problem(fl, group, degraded) for fl in _SPELLINGS}
         problems = {fl: p for fl, p in problems.items() if p}
@@ -258,8 +274,8 @@ def _check_cookie_values(model: GoModel) -> list[Finding]:
         if conf == REVIEW:
             note = (" It is REVIEW because " + ("a flag is set from a value that is not a constant"
                     if any(p[0] == "unknown" for p in problems.values()) else
-                    "this run is degraded or the type was matched by import path and name only, or a later setting may "
-                    "undo it") + ".")
+                    "this run is degraded or the type was matched by import path and name only, a later setting may "
+                    "undo it, or the value is built field by field") + ".")
         out.append(watch.finding(
             "GO-SESS-001", "medium", f"Cookie without {' and '.join(problems)} ({what})",
             f"A `{what}` value is missing the flags {names}: {details}. A cookie without Secure travels over plain HTTP, "
@@ -306,6 +322,14 @@ def _check_gin_cookies(model: GoModel) -> list[Finding]:
 
 
 # -- GO-SESS-002 --------------------------------------------------------------------------------------------------
+def _literal_conf(fact, v: Value, degraded: bool) -> str | None:
+    """``watch.confidence`` for a value that may be a literal ``nil`` or ``""``: definite when the type checker resolved
+    the call, or when the run is not degraded and the value is written at that spot."""
+    if fact.resolution == "type":
+        return None
+    return None if (not degraded and (v.kind == "nil" or _written_here(v))) else REVIEW
+
+
 def _check_session_keys(model: GoModel) -> list[Finding]:
     degraded = bool(model.degraded)
     out, seen = [], set()
@@ -324,8 +348,7 @@ def _check_session_keys(model: GoModel) -> list[Finding]:
                 if c.name == "New" and i == 1:
                     continue                           # no block key: judged below
                 bad = f"key {i} is empty"
-                spot = v.kind == "nil" or _written_here(v)
-                conf = None if (c.resolution == "type" or (not degraded and spot)) else REVIEW
+                conf = _literal_conf(c, v, degraded)
                 break
             hard, shown_value = _hardcoded(v)
             if hard:
@@ -464,22 +487,53 @@ def _span_source(model: GoModel, file: str, span: list[int] | None) -> str | Non
     return _COMMENT.sub("", "\n".join(lines[span[0] - 1:span[1]]))
 
 
-def _parser_valid_in_file(model: GoModel, c: CallFact) -> bool | None:
-    """For a ``Parser`` method call: True when a parser built in the same file lists valid methods, False when one is
-    built there without, None when no parser is built in the file (it comes from somewhere else)."""
-    seen = False
+_JWT_PKGS = ("github.com/golang-jwt/jwt", "github.com/dgrijalva/jwt-go")
+_PARSE_RECV = re.compile(r"\b([A-Za-z_]\w*)\s*\.\s*(?:Parse|ParseWithClaims)\s*\(")
+
+
+def _receiver_var(model: GoModel, c: CallFact) -> str | None:
+    """The variable a ``Parser`` method is called on (``p`` in ``p.Parse(...)``), read from the call's line, or None
+    when the line cannot be read or holds no single such call."""
+    cache = model.cache.setdefault("session_src", {})
+    if c.file not in cache:
+        try:
+            cache[c.file] = (model.root / c.file).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            cache[c.file] = None
+    lines = cache[c.file]
+    if lines is None or not 1 <= c.line <= len(lines):
+        return None
+    found = {m.group(1) for m in _PARSE_RECV.finditer(_COMMENT.sub("", lines[c.line - 1]))}
+    return found.pop() if len(found) == 1 else None
+
+
+def _parser_valid_in_file(model: GoModel, c: CallFact) -> bool | str | None:
+    """For a ``Parser`` method call: True when the parser it is called on lists valid methods, False when it does not,
+    ``"mixed"`` when the parser could not be matched and the file builds both kinds, None when no parser is built in
+    the file (it comes from somewhere else).
+
+    The receiver is matched to the nearest earlier ``NewParser`` call or ``Parser`` literal assigned to the same
+    variable in the same function. When it cannot be matched, True needs every parser in the file to be safe.
+    """
+    built: list[tuple[int, bool, list[str], bool]] = []        # (line, lists valid methods, variables, same function)
     for x in model.facts.calls:
-        if x.file == c.file and x.name == "NewParser" and x.pkg and any(
-                p in pkg_candidates(x.pkg) for p in ("github.com/golang-jwt/jwt", "github.com/dgrijalva/jwt-go")):
-            seen = True
-            if any("WithValidMethods" in a.text for a in x.args):
-                return True
+        if x.file == c.file and x.name == "NewParser" and x.pkg and any(p in pkg_candidates(x.pkg) for p in _JWT_PKGS):
+            built.append((x.line, any("WithValidMethods" in a.text for a in x.args), list(x.assigned_to),
+                          x.function == c.function))
     for x in model.facts.composites:
         if x.file == c.file and x.type_name == "Parser":
-            seen = True
-            if "ValidMethods" in x.fields:
-                return True
-    return False if seen else None
+            built.append((x.line, "ValidMethods" in x.fields, [x.var] if x.var else [], x.function == c.function))
+    if not built:
+        return None
+    var = _receiver_var(model, c)
+    if var is not None:
+        near = [b for b in built if var in b[2] and b[3] and b[0] <= c.line]
+        if near:
+            return max(near, key=lambda b: b[0])[1]
+    safe = [b[1] for b in built]
+    if all(safe):
+        return True
+    return False if not any(safe) else "mixed"
 
 
 def _check_jwt_parse(model: GoModel) -> list[Finding]:
@@ -510,6 +564,9 @@ def _check_jwt_parse(model: GoModel) -> list[Finding]:
             conf = None if not degraded else REVIEW
             if origin is None and c.recv:
                 conf, why = REVIEW, " It is REVIEW because the parser is built in another file and may list valid methods."
+            elif origin == "mixed":
+                conf, why = REVIEW, (" It is REVIEW because the file builds parsers with and without valid methods and "
+                                     "the scanner could not tell which one this call uses.")
         elif kf.kind == "func":
             why = " It is REVIEW because the source of the keyfunc could not be read."
         else:
