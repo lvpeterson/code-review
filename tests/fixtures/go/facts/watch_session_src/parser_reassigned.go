@@ -1,5 +1,5 @@
 package x
-
+import "github.com/golang-jwt/jwt/v5"
 
 
 	p := jwt.NewParser(jwt.WithValidMethods([]string{"HS256"}))

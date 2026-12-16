@@ -33,7 +33,8 @@ _DESCRIBES = frozenset({"ttl", "length", "len", "min", "max", "policy", "name", 
                         "expires", "count", "enabled", "required", "regex", "label", "env", "var", "msg", "message",
                         "error", "err", "text", "description", "desc", "hint", "prompt", "title", "format",
                         "template", "pattern", "placeholder", "context", "ctx", "kind", "scheme", "claim", "addr",
-                        "address", "alg", "algo", "algorithm", "size", "bits"})
+                        "address", "alg", "algo", "algorithm", "size", "bits", "id", "chars", "characters",
+                        "alphabet", "charset", "help", "usage"})
 # Stand-ins that the shared placeholder test does not cover and that nobody ships as a password.
 _EXTRA_PLACEHOLDERS = frozenset({"changeme", "change_me", "change-me", "changeit", "change_it", "your_password",
                                  "your-password", "yourpassword", "password_here", "todo", "tbd", "fixme"})
@@ -98,6 +99,8 @@ def _judge(name: str, v: Value) -> tuple[str, str] | None:
     if _describes_a_secret(name) or _go_placeholder(value):
         return None
     if _ENV_LIKE.match(value):
+        if _tokens(name)[:1] in (["env"], ["flag"]):         # EnvDBPass = "APP_DB_PASS": the name of a variable
+            return None
         return "review", "the value looks like the name of an environment variable, not a secret"
     if len(value.split()) > 3 and _PLAIN_WORDS.fullmatch(value.strip()):
         return "review", "the value reads like a sentence, not a secret"
@@ -237,6 +240,28 @@ def _flag_problem(flag: str, group: list[CompositeFact], degraded: bool):
     return None
 
 
+_ADD_COOKIE_SAME_LINE = re.compile(r"\.AddCookie\(\s*&?\s*(?:\w+\.)?Cookie\s*\{")
+_ADD_COOKIE_OPEN = re.compile(r"\.AddCookie\(\s*$")
+_COOKIE_START = re.compile(r"^\s*&?\s*(?:\w+\.)?Cookie\s*\{")
+
+
+def _add_cookie_argument(model: GoModel, c: CompositeFact) -> bool:
+    """True when the ``http.Cookie`` literal is the direct argument of ``.AddCookie(`` (on its own line or on the line
+    after the open parenthesis), read from the source. ``AddCookie`` exists only on ``*http.Request``; the call is not a
+    watched fact, so the method name is what the scanner sees. False when the source cannot be read."""
+    if c.type_name != "Cookie":
+        return False
+    lines = _source_lines(model, c.file)
+    if lines is None or not 1 <= c.line <= len(lines):
+        return False
+    here = _COMMENT.sub("", lines[c.line - 1])
+    if len(re.findall(r"Cookie\s*\{", here)) > 1:
+        return False
+    if _ADD_COOKIE_SAME_LINE.search(here):
+        return True
+    return bool(_COOKIE_START.match(here) and c.line >= 2 and _ADD_COOKIE_OPEN.search(_COMMENT.sub("", lines[c.line - 2])))
+
+
 def _check_cookie_values(model: GoModel) -> list[Finding]:
     degraded = bool(model.degraded)
     # Every literal starts its own value. An assignment belongs to the nearest earlier literal of the same variable in
@@ -244,6 +269,8 @@ def _check_cookie_values(model: GoModel) -> list[Finding]:
     chains: dict = {}
     groups: list = []
     for c in sorted(watch.composites_for(model, "GO-SESS-001"), key=lambda c: (c.file, c.line, c.origin != "literal")):
+        if not c.var and _add_cookie_argument(model, c):
+            continue                         # a cookie a client sends (`req.AddCookie(&http.Cookie{...})`), not one it sets
         if not c.var:
             groups.append([c])
             continue
@@ -383,13 +410,79 @@ _NON_STRING = frozenset({"int", "int8", "int16", "int32", "int64", "uint", "uint
 _STRING_LIKE = frozenset({"string", "[]byte", "[]uint8", "untyped string"})
 
 
+_CHAIN = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
+_CONFIRM = frozenset({"confirm", "confirmation", "repeat", "retype"})
+_STATE_WORDS = frozenset({"state", "kind", "type"})
+
+
+def _judged_names(v: Value) -> list[str]:
+    """The names that decide whether an expression is a secret: for a plain selector chain (``idToken.Subject``) only
+    the last one, because the qualifier says where the value lives and not what it is; for anything else (a call, an
+    index) every name."""
+    if _CHAIN.fullmatch(v.text.strip()) and v.names and v.names[-1] == v.text.strip().rsplit(".", 1)[1]:
+        return v.names[-1:]
+    return list(v.names)
+
+
+def _kind_word_name(n: str) -> bool:
+    """A parser state or token kind (``descriptorStateAfterToken``): ``state`` earlier in the name with other words
+    between it and the end. ``stateToken`` is not this shape."""
+    toks = _tokens(n)
+    return any(t in _STATE_WORDS for t in toks[:-2])
+
+
+def _file_imports(model: GoModel, file: str) -> set[str] | None:
+    """The names the imports of one source file bind (an explicit alias, else the last path element), or None when the
+    file cannot be read."""
+    cache = model.cache.setdefault("session_imports", {})
+    if file not in cache:
+        lines = _source_lines(model, file)
+        if lines is None:
+            cache[file] = None
+        else:
+            names = set()
+            for m in _IMPORT_LINE.finditer("\n".join(_COMMENT.sub("", ln) for ln in lines)):
+                alias, path = m.group(1), m.group(2)
+                last = path.rsplit("/", 1)[-1]
+                if re.fullmatch(r"v\d+", last) and "/" in path:
+                    last = path.rsplit("/", 2)[-2]
+                names.add(alias or re.sub(r"\.v\d+$", "", last))
+            cache[file] = names
+    return cache[file]
+
+
+_IMPORT_LINE = re.compile(r'(?m)^[ \t]*(?:import[ \t]+)?(?:([A-Za-z_]\w*|\.)[ \t]+)?"([^"\n]+)"[ \t]*$')
+
+
+def _import_qualified(model: GoModel, file: str, v: Value) -> bool:
+    """``html.ErrorToken``: an exported name taken from an imported package, so a constant or a function and not a
+    value held by the code under test. False when the file cannot be read."""
+    t = v.text.strip()
+    if not _CHAIN.fullmatch(t) or t.count(".") != 1:
+        return False
+    pkg, name = t.split(".")
+    imports = _file_imports(model, file)
+    return bool(imports) and pkg in imports and name[:1].isupper()
+
+
 def _secret_ident(v: Value) -> str | None:
     """The secret-like name in an expression (``cfg.Password`` gives ``Password``), or None."""
     t = load_tables()
-    for n in reversed(v.names):
-        if t.is_secret_name(n) and not _describes_a_secret(n):
+    for n in reversed(_judged_names(v)):
+        if t.is_secret_name(n) and not _describes_a_secret(n) and not _kind_word_name(n):
             return n
     return None
+
+
+def _pair_secret(model: GoModel, file: str, sv: Value, ov: Value) -> str | None:
+    """The secret name of ``sv`` when comparing it with ``ov`` is a secret comparison: not a constant of an imported
+    package, and not a value against its confirmation (two user inputs; either side may carry the word)."""
+    name = _secret_ident(sv)
+    if name is None or _import_qualified(model, file, sv):
+        return None
+    if any(w in _CONFIRM for v in (sv, ov) for n in _judged_names(v) for w in _tokens(n)):
+        return None
+    return name
 
 
 def _type_state(v: Value) -> str:
@@ -441,7 +534,7 @@ def _check_comparisons(model: GoModel) -> list[Finding]:
     out = []
     for c in model.facts.compares:
         for sv, ov in ((c.left, c.right), (c.right, c.left)):
-            name = _secret_ident(sv)
+            name = _pair_secret(model, c.file, sv, ov)
             if name is None:
                 continue
             f = _compare_finding(c, f"The `{c.op}` comparison", sv, ov, name, degraded)
@@ -455,7 +548,7 @@ def _check_comparisons(model: GoModel) -> list[Finding]:
         seen.add((c.file, c.line, c.name, c.closure_line))
         a, b = c.args[0], c.args[1]
         for sv, ov in ((a, b), (b, a)):
-            name = _secret_ident(sv)
+            name = _pair_secret(model, c.file, sv, ov)
             if name is None:
                 continue
             f = _compare_finding(c, f"`{_short(c.pkg)}.{c.name}`", sv, ov, name, degraded)
@@ -568,6 +661,72 @@ def _parser_valid_in_file(model: GoModel, c: CallFact) -> bool | str | None:
     return False if not any(safe) else "mixed"
 
 
+def _dir_of(file: str) -> str:
+    return file.rpartition("/")[0]
+
+
+def _package_may_use_jwt(model: GoModel, file: str) -> bool:
+    """False only when every ``.go`` file in the directory of ``file`` (the package) can be read and none imports a jwt
+    module, and no type-checked jwt call or type is recorded there (a name-matched fact carries the row's package, not evidence). Anything unreadable counts as a use."""
+    d = _dir_of(file)
+    cache = model.cache.setdefault("session_pkg_jwt", {})
+    if d not in cache:
+        cache[d] = _scan_package_for_jwt(model, d, file)
+    return cache[d]
+
+
+def _scan_package_for_jwt(model: GoModel, d: str, file: str) -> bool:
+    f = model.facts
+    for x in (*f.calls, *f.composites):
+        if x.resolution == "type" and _dir_of(x.file) == d and x.pkg and any(p in pkg_candidates(x.pkg) for p in _JWT_PKGS):
+            return True
+    try:
+        names = sorted(p.name for p in (model.root / d if d else model.root).glob("*.go"))
+    except OSError:
+        return True
+    files = {f"{d}/{n}" if d else n for n in names} | {file}
+    for fl in files:
+        lines = _source_lines(model, fl)
+        if lines is None:
+            return True
+        text = "\n".join(_COMMENT.sub("", ln) for ln in lines)
+        for m in _IMPORT_LINE.finditer(text):
+            if any(m.group(2) == p or m.group(2).startswith(p + "/") for p in _JWT_PKGS):
+                return True
+    return False
+
+
+_CALL_TEXT = re.compile(r"([A-Za-z_]\w*)\s*\(")
+
+
+def _helper_checks_method(model: GoModel, c: CallFact, kf: Value) -> bool:
+    """True when the keyfunc is a call to a function of the same package (``verifyKey(secret)``) whose declaration is
+    found exactly once in the facts and whose body reads ``.Method``. Anything else (a method, a function in another
+    package, two declarations, a longer expression, a cut-off text) is not read through."""
+    t = kf.text.strip()
+    m = _CALL_TEXT.match(t)
+    if m is None or len(t) >= 119 or _paren_close(t, m.end() - 1) != len(t) - 1:
+        return False
+    d = _dir_of(c.file)
+    found = [fn for fn in model.facts.functions.values()
+             if fn.name == m.group(1) and fn.receiver is None and _dir_of(fn.file) == d]
+    return len(found) == 1 and bool(_METHOD_READ.search(_COMMENT.sub("", found[0].body)))
+
+
+def _paren_close(t: str, i: int) -> int:
+    """Index of the parenthesis that closes the one at ``i``, or -1 (strings are not parsed: a quote gives -1)."""
+    depth = 0
+    for j in range(i, len(t)):
+        ch = t[j]
+        if ch in "\"'`":
+            return -1
+        depth += ch == "("
+        depth -= ch == ")"
+        if depth == 0:
+            return j
+    return -1
+
+
 def _check_jwt_parse(model: GoModel) -> list[Finding]:
     degraded = bool(model.degraded)
     out, seen = [], set()
@@ -584,6 +743,8 @@ def _check_jwt_parse(model: GoModel) -> list[Finding]:
             continue
         if any("WithValidMethods" in a.text for a in c.args[idx + 1:]):
             continue
+        if c.recv and c.resolution == "name" and not _package_may_use_jwt(model, c.file):
+            continue                  # a name-matched `Parse` on a receiver in a package that imports no jwt module
         origin = _parser_valid_in_file(model, c) if c.recv else False
         if origin is True:
             continue
@@ -601,6 +762,8 @@ def _check_jwt_parse(model: GoModel) -> list[Finding]:
                                      "the scanner could not tell which one this call uses.")
         elif kf.kind == "func":
             why = " It is REVIEW because the source of the keyfunc could not be read."
+        elif _helper_checks_method(model, c, kf):
+            continue
         else:
             why = (f" It is REVIEW because the keyfunc is `{kf.text}`, a function the scanner did not read; check that "
                    f"it rejects tokens whose signing method is not the expected one.")
