@@ -115,3 +115,35 @@ func TestWatchRowsOfTheErrorAndLoggingRules(t *testing.T) {
 		}
 	}
 }
+
+func TestWatchRowsOfTheInventoryAndRequestSizeRules(t *testing.T) {
+	tb, err := Read("../../../../languages/go/data/go_tables.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func(pkg, recv, name, rule string) bool {
+		r, ok := tb.Watch.Call(pkg, recv, name)
+		for _, x := range r.Rules {
+			if ok && x == rule {
+				return true
+			}
+		}
+		return false
+	}
+	for _, c := range [][4]string{
+		{"github.com/swaggo/gin-swagger", "", "WrapHandler", "GO-INV-002"},
+		{"github.com/swaggo/http-swagger/v2", "", "Handler", "GO-INV-002"},
+		{"github.com/gin-gonic/gin", "RouterGroup", "StaticFile", "GO-INV-002"},
+		{"net/http", "", "FileServer", "GO-INV-002"},
+		{"google.golang.org/grpc/reflection", "", "Register", "GO-INV-004"},
+		{"io", "", "ReadAll", "GO-RES-002"},
+		{"io/ioutil", "", "ReadAll", "GO-RES-002"},
+		{"encoding/json", "", "NewDecoder", "GO-RES-002"},
+		{"net/http", "", "MaxBytesReader", "GO-RES-002"},
+		{"net/http", "Request", "ParseMultipartForm", "GO-RES-002"},
+	} {
+		if !has(c[0], c[1], c[2], c[3]) {
+			t.Errorf("%v: no row", c)
+		}
+	}
+}

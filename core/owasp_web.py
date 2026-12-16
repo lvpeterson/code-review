@@ -188,7 +188,12 @@ _add(["GO-SEC-001", "GO-SESS-001", "GO-SESS-002", "GO-SESS-003", "GO-JWT-001", "
 # listeners, security headers and gRPC transport are security misconfiguration, as CONFIG-001/002. Server and client
 # timeouts (GO-RES-001, 003) are unrestricted resource consumption (API4), a resource and design weakness.
 _add([f"GO-CFG-00{n}" for n in range(1, 7)], "A02", "A05", "API8")
-_add(["GO-RES-001", "GO-RES-003"], "A06", "A04", "API4")
+_add(["GO-RES-001", "GO-RES-002", "GO-RES-003", "GO-RES-005"], "A06", "A04", "API4")
+# Inventory and request size (languages/go/rules_inventory.py), as the spec's mapping: debug endpoints, API
+# documentation, old API versions and gRPC reflection are improper inventory management (API9) and a misconfiguration
+# of the deployed surface, on any API; an unbounded request body and a missing rate limit are unrestricted resource
+# consumption (API4), as GO-RES-001 and GO-RES-003.
+_add(["GO-INV-001", "GO-INV-002", "GO-INV-003", "GO-INV-004"], "A02", "A05", "API9", "always")
 # Mass assignment: API3 (object property level). The web categories follow
 # DNL-AUTHZ-006/007 (over-posting) -> Insecure Design; CWE-915 is also
 # listed under A08, but the DNL precedent is kept so one risk reads the same.

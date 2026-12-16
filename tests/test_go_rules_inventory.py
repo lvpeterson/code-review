@@ -1,0 +1,566 @@
+"""GO-INV-001..004, GO-RES-002 and GO-RES-005 over the facts of the helper (watch_inventory.json) and the fixture app
+config_inventory.
+
+The facts file is the helper's output for the app, and the rules read the app's source for the handler bodies. Each test
+reads the findings at one place of that app, or edits the facts first (a name-matched call, an incomplete router, a route
+with no auth) and checks the findings that follow.
+"""
+import json
+import shutil
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from languages.go import frontend_ts, model as go_model, rules_inventory
+from languages.go.analyzers import PROJECT_CHECKS
+from languages.go.facts import load_facts
+from languages.go.model import GoModel
+from languages.go.tables import load_tables
+
+FIXTURES = Path(__file__).parent / "fixtures" / "go"
+FACTS = FIXTURES / "facts" / "watch_inventory.json"
+SRC = FIXTURES / "apps" / "config_inventory"
+APP = "config_inventory"
+RULES = {"GO-INV-001", "GO-INV-002", "GO-INV-003", "GO-INV-004", "GO-RES-002", "GO-RES-005"}
+
+
+def _facts():
+    return load_facts(json.loads(FACTS.read_text(encoding="utf-8")))
+
+
+def _run(model):
+    return [f for f in rules_inventory.check_project(model) if f.check_id in RULES]
+
+
+def _with(edit=None, degraded=None, root=SRC):
+    facts = _facts()
+    if edit:
+        edit(facts)
+    return _run(GoModel(root=root, facts=facts, degraded=degraded))
+
+
+def _name_matched(facts):
+    facts.calls = [replace(c, resolution="name") for c in facts.calls]
+    facts.composites = [replace(c, resolution="name") for c in facts.composites]
+    facts.routers = {k: replace(r, resolution="name") for k, r in facts.routers.items()}
+    facts.routes = [replace(r, resolution="name") for r in facts.routes]
+
+
+@pytest.fixture(scope="module")
+def findings():
+    return _with()
+
+
+@pytest.fixture(scope="module")
+def degraded_findings():
+    return _with(_name_matched, degraded="no helper")
+
+
+def at(fs, file, line, rule=None):
+    return [f for f in fs if f.line == line and f.file == file and (rule is None or f.check_id == rule)]
+
+
+def one(fs, file, line, rule, conf, severity=None):
+    got = at(fs, file, line, rule)
+    assert len(got) == 1, [(f.check_id, f.file, f.line, f.confidence) for f in fs if f.file == file and f.line == line]
+    assert got[0].confidence == conf, got[0].description
+    if severity:
+        assert got[0].severity == severity, got[0].description
+    return got[0]
+
+
+def none_at(fs, file, line, rule=None):
+    assert not at(fs, file, line, rule), [(f.check_id, f.severity, f.confidence, f.description)
+                                          for f in at(fs, file, line, rule)]
+
+
+def _copy(tmp_path):
+    dst = tmp_path / "app"
+    shutil.copytree(SRC, dst)
+    return dst
+
+
+# -- registration and table rows ---------------------------------------------------------------------------------
+def test_rules_inventory_is_registered_with_the_config_analyzer():
+    assert rules_inventory.check_project in PROJECT_CHECKS
+
+
+def test_the_watch_table_has_the_rows_these_rules_read():
+    t = load_tables()
+    for pkg, recv, name in (("github.com/swaggo/gin-swagger", None, "WrapHandler"),
+                            ("github.com/swaggo/echo-swagger", None, "WrapHandler"),
+                            ("github.com/swaggo/fiber-swagger", None, "HandlerDefault"),
+                            ("github.com/swaggo/http-swagger/v2", None, "Handler"),
+                            ("github.com/gin-gonic/gin", "RouterGroup", "StaticFile"),
+                            ("github.com/gin-gonic/gin", "Engine", "Static"),
+                            ("github.com/labstack/echo/v4", "Echo", "File"), ("github.com/gofiber/fiber/v2", "App", "Static"),
+                            ("net/http", None, "ServeFile"), ("net/http", None, "FileServer")):
+        assert "GO-INV-002" in t.watch_call(pkg, recv, name)["rules"], (pkg, recv, name)
+    assert "GO-INV-004" in t.watch_call("google.golang.org/grpc/reflection", None, "Register")["rules"]
+    for pkg, recv, name in (("io", None, "ReadAll"), ("io/ioutil", None, "ReadAll"), ("encoding/json", None, "NewDecoder"),
+                            ("net/http", None, "MaxBytesReader"), ("net/http", None, "MaxBytesHandler"),
+                            ("net/http", "Request", "ParseMultipartForm")):
+        assert "GO-RES-002" in t.watch_call(pkg, recv, name)["rules"], (pkg, recv, name)
+    assert "GO-RES-002" in t.watch_type("github.com/gin-gonic/gin", "Engine")["rules"]
+    assert t.watch_type("github.com/gofiber/fiber/v2", "Config")["rules"] == ["GO-RES-001", "GO-RES-002"]
+
+
+def test_the_limiter_libraries_are_in_the_watch_table():
+    lim = load_tables().watch["flows"]["limiters"]
+    for lib in ("golang.org/x/time/rate", "github.com/ulule/limiter", "github.com/didip/tollbooth",
+                "github.com/go-chi/httprate", "github.com/gofiber/fiber/middleware/limiter",
+                "github.com/labstack/echo/middleware#RateLimiter", "github.com/throttled/throttled",
+                "github.com/sethvargo/go-limiter"):
+        assert lib in lim, lib
+    assert rules_inventory._limiter_path("github.com/ulule/limiter/v3")
+    assert rules_inventory._limiter_path("github.com/ulule/limiter/v3/drivers/store/memory")
+    assert rules_inventory._limiter_path("github.com/gofiber/fiber/v2/middleware/limiter")
+    assert rules_inventory._limiter_path("github.com/labstack/echo/v4/middleware", "RateLimiter")
+    assert not rules_inventory._limiter_path("github.com/labstack/echo/v4/middleware", "Recover")
+    assert not rules_inventory._limiter_path("github.com/ulule/limiterx")
+
+
+# -- GO-INV-001 debug endpoints ----------------------------------------------------------------------------------
+@pytest.mark.parametrize("line", [5, 8])
+def test_inv001_a_pprof_or_expvar_mount_is_low(findings, line):
+    one(findings, "main.go", line, "GO-INV-001", None, "low")
+
+
+def test_inv001_a_route_path_under_debug_is_low(findings):
+    one(findings, "main.go", 55, "GO-INV-001", None, "low")
+
+
+@pytest.mark.parametrize("line", [56, 57, 60])
+def test_inv001_an_ordinary_route_is_not_reported(findings, line):
+    none_at(findings, "main.go", line, "GO-INV-001")
+
+
+def test_inv001_a_path_that_only_starts_with_the_word_is_not_a_debug_endpoint():
+    def edit(facts):
+        facts.routes = [replace(r, path="/debugger") if r.line == 57 else r for r in facts.routes]
+    none_at(_with(edit), "main.go", 57, "GO-INV-001")
+
+
+def test_inv001_gin_pprof_is_reported_once_per_mount():
+    def edit(facts):
+        base = next(c for c in facts.calls if c.name == "NewServer")
+        facts.calls.append(replace(base, pkg="github.com/gin-contrib/pprof", name="Register", file="gin.go", line=28))
+    fs = _with(edit)
+    one(fs, "gin.go", 28, "GO-INV-001", None, "low")
+
+
+def test_inv001_a_mount_on_a_debug_route_line_is_one_finding():
+    def edit(facts):
+        base = next(c for c in facts.calls if c.name == "NewServer")
+        facts.calls.append(replace(base, pkg="net/http/pprof", name="Index", file="main.go", line=55))
+    one(_with(edit), "main.go", 55, "GO-INV-001", None, "low")
+
+
+def test_inv001_every_finding_of_a_degraded_run_is_review(degraded_findings):
+    for line in (5, 8, 55):
+        one(degraded_findings, "main.go", line, "GO-INV-001", "REVIEW", "low")
+
+
+# -- GO-INV-002 API documentation --------------------------------------------------------------------------------
+@pytest.mark.parametrize("file,line", [("gin.go", 30), ("main.go", 56)])
+def test_inv002_a_docs_route_with_no_auth_is_medium(findings, file, line):
+    one(findings, file, line, "GO-INV-002", None, "medium")
+
+
+def test_inv002_a_docs_route_behind_auth_is_not_reported(findings):
+    none_at(findings, "gin.go", 34, "GO-INV-002")
+
+
+def test_inv002_a_docs_route_with_unknown_auth_is_low_review():
+    def edit(facts):
+        facts.routers["r3"] = replace(facts.routers["r3"], complete=False)
+    one(_with(edit), "gin.go", 30, "GO-INV-002", "REVIEW", "low")
+
+
+def test_inv002_a_docs_route_with_an_unread_middleware_is_low_review():
+    def edit(facts):
+        ref = replace(facts.middleware_uses[0].middleware, name="audit", function=None, import_path=None, symbol=None)
+        facts.middleware_uses.append(replace(facts.middleware_uses[0], router="r3", seq=0, middleware=ref))
+    one(_with(edit), "gin.go", 30, "GO-INV-002", "REVIEW", "low")
+
+
+def test_inv002_a_static_file_named_like_a_spec_is_low_review(findings):
+    one(findings, "gin.go", 31, "GO-INV-002", "REVIEW", "low")
+
+
+def test_inv002_a_static_mount_of_a_directory_with_a_spec_is_reported(findings):
+    one(findings, "main.go", 69, "GO-INV-002", None, "medium")
+
+
+def test_inv002_a_static_mount_of_a_directory_with_no_spec_is_not_reported(tmp_path):
+    app = _copy(tmp_path)
+    (app / "assets").mkdir()
+    (app / "assets" / "logo.svg").write_text("<svg/>", encoding="utf-8")
+    src = (app / "main.go").read_text(encoding="utf-8").replace('http.Dir("docs")', 'http.Dir("assets")')
+    (app / "main.go").write_text(src, encoding="utf-8")
+
+    def edit(facts):
+        facts.calls = [replace(c, args=[replace(c.args[0], text='http.Dir("assets")')]) if c.name == "FileServer" else c
+                       for c in facts.calls]
+    none_at(_with(edit, root=app), "main.go", 69, "GO-INV-002")
+
+
+def test_inv002_a_static_mount_of_a_missing_documentation_directory_is_low_review(tmp_path):
+    def edit(facts):
+        facts.calls = [replace(c, args=[replace(c.args[0], text='http.Dir("/srv/api-docs")')]) if c.name == "FileServer" else c
+                       for c in facts.calls]
+    one(_with(edit), "main.go", 69, "GO-INV-002", "REVIEW", "low")
+
+
+def test_inv002_a_static_mount_of_another_missing_directory_is_not_reported():
+    def edit(facts):
+        facts.calls = [replace(c, args=[replace(c.args[0], text='http.Dir("/srv/images")')]) if c.name == "FileServer" else c
+                       for c in facts.calls]
+    none_at(_with(edit), "main.go", 69, "GO-INV-002")
+
+
+@pytest.mark.parametrize("pkg,name", [("github.com/swaggo/echo-swagger", "WrapHandler"),
+                                      ("github.com/swaggo/fiber-swagger/v2", "HandlerDefault"),
+                                      ("github.com/swaggo/http-swagger/v2", "Handler")])
+def test_inv002_the_other_swagger_handlers_are_reported(pkg, name):
+    def edit(facts):
+        facts.calls = [replace(c, pkg=pkg, name=name) if c.name == "WrapHandler" and c.line == 30 else c for c in facts.calls]
+    one(_with(edit), "gin.go", 30, "GO-INV-002", None, "medium")
+
+
+def test_inv002_a_name_matched_docs_call_is_review(degraded_findings):
+    one(degraded_findings, "gin.go", 30, "GO-INV-002", "REVIEW")
+    one(degraded_findings, "main.go", 56, "GO-INV-002", "REVIEW")
+
+
+def test_inv002_a_docs_call_that_no_route_covers_is_low_review():
+    def edit(facts):
+        facts.routes = [r for r in facts.routes if r.line != 56]
+    one(_with(edit), "main.go", 56, "GO-INV-002", "REVIEW", "low")
+
+
+# -- GO-INV-003 API versions -------------------------------------------------------------------------------------
+def test_inv003_the_older_version_with_a_shared_path_is_low_review_and_named(findings):
+    f = one(findings, "main.go", 57, "GO-INV-003", "REVIEW", "low")
+    assert "v1" in f.title and "v2" in f.description
+
+
+def test_inv003_a_path_only_one_version_serves_is_not_reported(findings):
+    none_at(findings, "main.go", 59, "GO-INV-003")
+
+
+def test_inv003_the_newest_version_is_not_reported(findings):
+    none_at(findings, "main.go", 58, "GO-INV-003")
+
+
+def test_inv003_one_version_alone_is_not_reported():
+    def edit(facts):
+        facts.routes = [r for r in facts.routes if not r.path.startswith("/v2")]
+    assert not [f for f in _with(edit) if f.check_id == "GO-INV-003"]
+
+
+def test_inv003_parameter_names_do_not_make_two_paths_differ():
+    def edit(facts):
+        facts.routes = [replace(r, path="/v1/items/{id}") if r.line == 57 else replace(r, path="/v2/items/:item")
+                        if r.line == 58 else r for r in facts.routes]
+    one(_with(edit), "main.go", 57, "GO-INV-003", "REVIEW", "low")
+
+
+def test_inv003_three_versions_name_every_older_one():
+    def edit(facts):
+        base = next(r for r in facts.routes if r.line == 58)
+        facts.routes.append(replace(base, path="/v3/users", line=70))
+    fs = _with(edit)
+    one(fs, "main.go", 57, "GO-INV-003", "REVIEW")
+    one(fs, "main.go", 58, "GO-INV-003", "REVIEW")
+    none_at(fs, "main.go", 70, "GO-INV-003")
+
+
+def test_inv003_versions_under_different_prefixes_are_not_compared():
+    def edit(facts):
+        facts.routes = [replace(r, path="/api/v2/users") if r.line == 58 else r for r in facts.routes]
+    assert not [f for f in _with(edit) if f.check_id == "GO-INV-003"]
+
+
+# -- GO-INV-004 gRPC reflection ----------------------------------------------------------------------------------
+def test_inv004_a_reflection_register_call_is_low(findings):
+    one(findings, "echo.go", 33, "GO-INV-004", None, "low")
+
+
+def test_inv004_a_name_matched_register_call_is_review(degraded_findings):
+    one(degraded_findings, "echo.go", 33, "GO-INV-004", "REVIEW", "low")
+
+
+def test_inv004_no_call_gives_no_finding():
+    def edit(facts):
+        facts.calls = [c for c in facts.calls if c.name != "Register"]
+    assert not [f for f in _with(edit) if f.check_id == "GO-INV-004"]
+
+
+# -- GO-RES-002 request body size --------------------------------------------------------------------------------
+@pytest.mark.parametrize("line", [60, 62, 63, 65])
+def test_res002_a_body_read_with_no_limit_is_medium(findings, line):
+    one(findings, "main.go", line, "GO-RES-002", None, "medium")
+
+
+def test_res002_a_read_in_a_function_the_handler_calls_counts(findings):
+    f = one(findings, "main.go", 65, "GO-RES-002", None, "medium")
+    assert "main.go:46" in f.description
+
+
+@pytest.mark.parametrize("line", [61, 64, 66, 67])
+def test_res002_a_limited_small_or_bodyless_handler_is_not_reported(findings, line):
+    none_at(findings, "main.go", line, "GO-RES-002")
+
+
+def test_res002_one_handler_on_a_limited_and_an_unlimited_route_is_reported_for_the_unlimited_one(findings):
+    one(findings, "main.go", 60, "GO-RES-002", None)
+    none_at(findings, "main.go", 67, "GO-RES-002")
+
+
+def test_res002_an_unresolved_handler_cannot_be_judged_and_is_review(findings):
+    one(findings, "main.go", 68, "GO-RES-002", "REVIEW", "medium")
+
+
+def test_res002_an_unresolved_handler_on_a_get_only_route_is_not_reported():
+    def edit(facts):
+        facts.routes = [replace(r, methods=["GET"]) if r.line == 68 else r for r in facts.routes]
+    none_at(_with(edit), "main.go", 68, "GO-RES-002")
+
+
+def test_res002_an_unresolved_handler_with_a_limit_in_the_route_is_not_reported():
+    def edit(facts):
+        base = next(c for c in facts.calls if c.name == "MaxBytesHandler")
+        facts.calls.append(replace(base, line=68))
+    none_at(_with(edit), "main.go", 68, "GO-RES-002")
+
+
+def test_res002_a_limit_on_the_root_wrapper_covers_every_route():
+    def edit(facts):
+        ref = next(r for r in facts.routes if r.line == 67).middleware[0]
+        facts.root_wrappers = [replace(w, router="r5", middleware=[ref]) for w in facts.root_wrappers]
+    fs = _with(edit)
+    for line in (60, 62, 63, 65):
+        none_at(fs, "main.go", line, "GO-RES-002")
+
+
+def test_res002_a_body_read_with_ioutil_is_reported():
+    def edit(facts):
+        facts.calls = [replace(c, pkg="io/ioutil") if c.name == "ReadAll" and c.line == 22 else c for c in facts.calls]
+    one(_with(edit), "main.go", 60, "GO-RES-002", None, "medium")
+
+
+def test_res002_a_read_of_something_other_than_the_body_is_not_reported():
+    def edit(facts):
+        facts.calls = [replace(c, args=[replace(c.args[0], text="io.LimitReader(r.Body, 1<<20)")])
+                       if c.name == "ReadAll" and c.line == 22 else c for c in facts.calls]
+    none_at(_with(edit), "main.go", 60, "GO-RES-002")
+
+
+def test_res002_a_multipart_size_that_is_not_a_constant_is_review():
+    def edit(facts):
+        facts.calls = [replace(c, args=[replace(c.args[0], const=None, kind="other", text="limit")])
+                       if c.name == "ParseMultipartForm" and c.line == 38 else c for c in facts.calls]
+    one(_with(edit), "main.go", 63, "GO-RES-002", "REVIEW", "medium")
+
+
+def test_res002_exactly_32_mib_is_not_reported():
+    def edit(facts):
+        facts.calls = [replace(c, args=[replace(c.args[0], const=str(32 << 20), text="32 << 20")])
+                       if c.name == "ParseMultipartForm" and c.line == 38 else c for c in facts.calls]
+    none_at(_with(edit), "main.go", 63, "GO-RES-002")
+
+
+def test_res002_an_echo_route_with_no_body_limit_is_low(findings):
+    one(findings, "echo.go", 20, "GO-RES-002", None, "low")
+
+
+def test_res002_an_echo_route_in_a_group_with_a_body_limit_is_not_reported(findings):
+    none_at(findings, "echo.go", 23, "GO-RES-002")
+
+
+def _on_route(facts, line, **kw):
+    ref = replace(facts.middleware_uses[0].middleware, **kw)
+    facts.routes = [replace(r, middleware=[ref]) if r.line == line else r for r in facts.routes]
+
+
+def test_res002_a_middleware_that_may_limit_the_body_makes_the_finding_review():
+    one(_with(lambda f: _on_route(f, 60, name="guard", function=None, import_path=None, symbol=None)),
+        "main.go", 60, "GO-RES-002", "REVIEW", "medium")
+
+
+def test_res002_a_project_middleware_that_calls_max_bytes_reader_limits_the_body():
+    def edit(facts):
+        fn = next(f for f in facts.functions.values() if f.name == "uploadLimited")
+        _on_route(facts, 60, name="cap", function=fn.id, import_path=None, symbol=None)
+    none_at(_with(edit), "main.go", 60, "GO-RES-002")
+
+
+def test_res002_a_project_middleware_that_does_not_limit_is_still_reported():
+    def edit(facts):
+        fn = next(f for f in facts.functions.values() if f.name == "lookup")
+        _on_route(facts, 60, name="trace", function=fn.id, import_path=None, symbol=None)
+    one(_with(edit), "main.go", 60, "GO-RES-002", None, "medium")
+
+
+def test_res002_a_body_limit_library_middleware_limits_the_body():
+    none_at(_with(lambda f: _on_route(f, 60, name="BodyLimit", function=None, symbol="BodyLimit",
+                                     import_path="github.com/labstack/echo/v4/middleware")), "main.go", 60, "GO-RES-002")
+
+
+def test_res002_gin_max_multipart_memory_over_32_mib_is_medium(findings):
+    one(findings, "gin.go", 28, "GO-RES-002", None, "medium")
+
+
+def test_res002_gin_max_multipart_memory_at_32_mib_or_less_is_not_reported():
+    def edit(facts):
+        facts.composites = [replace(c, fields={"MaxMultipartMemory": replace(c.fields["MaxMultipartMemory"], const="33554432",
+                                                                           text="32 << 20")})
+                            if c.type_name == "Engine" else c for c in facts.composites]
+    none_at(_with(edit), "gin.go", 28, "GO-RES-002")
+
+
+def test_res002_gin_max_multipart_memory_from_a_variable_is_review():
+    def edit(facts):
+        facts.composites = [replace(c, fields={"MaxMultipartMemory": replace(c.fields["MaxMultipartMemory"], const=None,
+                                                                           kind="other", text="cfg.Max")})
+                            if c.type_name == "Engine" else c for c in facts.composites]
+    one(_with(edit), "gin.go", 28, "GO-RES-002", "REVIEW", "medium")
+
+
+def test_res002_fiber_body_limit_over_32_mib_is_medium(findings):
+    one(findings, "echo.go", 28, "GO-RES-002", None, "medium")
+
+
+def test_res002_fiber_body_limit_at_4_mib_is_not_reported():
+    def edit(facts):
+        facts.composites = [replace(c, fields={"BodyLimit": replace(c.fields["BodyLimit"], const="4194304", text="4 * 1024 * 1024")})
+                            if c.type_name == "Config" else c for c in facts.composites]
+    none_at(_with(edit), "echo.go", 28, "GO-RES-002")
+
+
+def test_res002_every_finding_of_a_degraded_run_is_review(degraded_findings):
+    for line in (60, 62, 63, 65):
+        one(degraded_findings, "main.go", line, "GO-RES-002", "REVIEW")
+    one(degraded_findings, "main.go", 68, "GO-RES-002", "REVIEW")
+
+
+def test_res002_the_gin_assignment_is_read_from_source_when_the_front_end_has_no_fact(tmp_path):
+    app = _copy(tmp_path)
+    got = _with(lambda f: setattr(f, "composites", []), degraded="front end", root=app)
+    one(got, "gin.go", 28, "GO-RES-002", "REVIEW", "medium")
+    src = (app / "gin.go").read_text(encoding="utf-8").replace("64 << 20", "16 << 20")
+    (app / "gin.go").write_text(src, encoding="utf-8")
+    none_at(_with(lambda f: setattr(f, "composites", []), degraded="front end", root=app), "gin.go", 28, "GO-RES-002")
+
+
+# -- GO-RES-005 rate limiting ------------------------------------------------------------------------------------
+def test_res005_a_protected_route_and_no_limiter_gives_one_low_finding(findings):
+    got = [f for f in findings if f.check_id == "GO-RES-005"]
+    assert len(got) == 1 and got[0].severity == "low" and got[0].confidence is None
+    assert (got[0].file, got[0].line) == ("gin.go", 34)
+
+
+def test_res005_no_protected_route_gives_nothing():
+    def edit(facts):
+        facts.middleware_uses = [u for u in facts.middleware_uses if u.middleware.name != "requireAuth"]
+    assert not [f for f in _with(edit) if f.check_id == "GO-RES-005"]
+
+
+def test_res005_no_route_gives_nothing():
+    def edit(facts):
+        facts.routes = []
+    assert not [f for f in _with(edit) if f.check_id == "GO-RES-005"]
+
+
+def test_res005_a_limiter_middleware_in_a_chain_gives_nothing():
+    def edit(facts):
+        ref = replace(facts.middleware_uses[0].middleware, name="RateLimiter", import_path="github.com/go-chi/httprate",
+                      symbol="LimitByIP", function=None)
+        facts.middleware_uses.append(replace(facts.middleware_uses[0], router="r5", middleware=ref))
+    assert not [f for f in _with(edit) if f.check_id == "GO-RES-005"]
+
+
+def test_res005_a_limiter_import_gives_nothing(tmp_path):
+    app = _copy(tmp_path)
+    src = (app / "main.go").read_text(encoding="utf-8").replace(
+        'httpSwagger "github.com/swaggo/http-swagger"', 'httpSwagger "github.com/swaggo/http-swagger"\n\t"golang.org/x/time/rate"')
+    (app / "main.go").write_text(src, encoding="utf-8")
+    assert not [f for f in _with(root=app) if f.check_id == "GO-RES-005"]
+
+
+def test_res005_a_versioned_limiter_import_gives_nothing(tmp_path):
+    app = _copy(tmp_path)
+    src = (app / "main.go").read_text(encoding="utf-8").replace(
+        'httpSwagger "github.com/swaggo/http-swagger"', 'httpSwagger "github.com/swaggo/http-swagger"\n\t"github.com/ulule/limiter/v3"')
+    (app / "main.go").write_text(src, encoding="utf-8")
+    assert not [f for f in _with(root=app) if f.check_id == "GO-RES-005"]
+
+
+def test_res005_the_echo_rate_limiter_symbol_gives_nothing(tmp_path):
+    app = _copy(tmp_path)
+    src = (app / "echo.go").read_text(encoding="utf-8").replace(
+        'g.Use(middleware.BodyLimit("2M"))', 'g.Use(middleware.BodyLimit("2M"))\n\tg.Use(middleware.RateLimiter(nil))')
+    (app / "echo.go").write_text(src, encoding="utf-8")
+    assert not [f for f in _with(root=app) if f.check_id == "GO-RES-005"]
+
+
+def test_res005_a_project_function_named_like_a_limiter_gives_nothing():
+    def edit(facts):
+        fn = next(iter(facts.functions.values()))
+        facts.functions["x.rateLimit"] = replace(fn, id="x.rateLimit", name="rateLimit")
+    assert not [f for f in _with(edit) if f.check_id == "GO-RES-005"]
+
+
+def test_res005_a_middleware_that_cannot_be_read_makes_the_finding_review():
+    def edit(facts):
+        ref = replace(facts.middleware_uses[0].middleware, name="guard", function=None, import_path=None, symbol=None)
+        facts.middleware_uses.append(replace(facts.middleware_uses[0], router="r5", middleware=ref))
+    got = [f for f in _with(edit) if f.check_id == "GO-RES-005"]
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+
+
+def test_res005_a_degraded_run_is_review(degraded_findings):
+    got = [f for f in degraded_findings if f.check_id == "GO-RES-005"]
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+
+
+# -- fixture app -------------------------------------------------------------------------------------------------
+def _expected(name):
+    path = SRC / name
+    return sorted((e["rule"], e["file"], e["line"], e["confidence"]) for e in json.loads(path.read_text("utf-8")))
+
+
+def _got(fs):
+    return sorted((f.check_id, f.file, f.line, f.confidence) for f in fs)
+
+
+def test_front_end_gives_the_degraded_expected_findings_on_the_app(apps):
+    target = apps / APP
+    go_model.clear_cache()
+    facts = load_facts(frontend_ts.extract_facts(target))
+    m = GoModel(root=target, facts=facts, degraded="front end")
+    assert _got(_run(m)) == _expected("expected_findings_degraded.json")
+
+
+@pytest.mark.needs_go
+def test_helper_gives_the_expected_findings_on_the_app(apps, go_helper):
+    target = apps / APP
+    go_model.clear_cache()
+    m = go_model.prepare(target, True)
+    go_model.clear_cache()
+    assert m.facts.producer == "go-ir" and m.degraded is None
+    assert _got(_run(m)) == _expected("expected_findings.json")
+
+
+def test_res002_a_wrapped_handler_with_no_limit_is_resolved_and_reported(tmp_path):
+    root = _copy(tmp_path)
+    src = (root / "main.go").read_text(encoding="utf-8")
+    (root / "main.go").write_text(src.replace("http.MaxBytesHandler(http.HandlerFunc(upload), 1<<20)",
+                                              "http.HandlerFunc(upload)"), encoding="utf-8")
+
+    def edit(facts):
+        facts.calls = [c for c in facts.calls if not (c.name == "MaxBytesHandler" and c.line == 67)]
+        facts.routes = [replace(r, middleware=[]) if r.line == 67 else r for r in facts.routes]
+    one(_with(edit, root=root), "main.go", 67, "GO-RES-002", None, "medium")

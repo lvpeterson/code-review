@@ -439,3 +439,41 @@ vocabulary later rules reuse.
   or unreadable middleware is. The log call may be made by a function the handler calls. A login
   handler written `http.HandlerFunc(x)` is judged as `x`; a login route (by path) whose handler cannot be resolved is
   `REVIEW`.
+
+## Inventory and request size rules (`rules_inventory.py`)
+
+Same confidence rules as above (definite only for a type-resolved fact in a run that is not degraded). Web 2025 / 2021 /
+API: GO-INV-001..004 A02 / A05 / API9 (always); GO-RES-002, 005 A06 / A04 / API4. `watch.flows.limiters` lists the rate-limit
+libraries (`golang.org/x/time/rate`, `ulule/limiter`, `tollbooth`, `httprate`, the fiber limiter middleware, echo
+`middleware.RateLimiter`, `throttled`, `go-limiter`); an entry is an import path that matches every major version and its
+subpackages, or an import path, `#` and one symbol. GO-RES-005 reads it, and the design rule that follows it (GO-DES-001) reuses it.
+
+- **GO-INV-001** (low) -- a route whose full path starts with `/debug/`, and every pprof and expvar mount of GO-CFG-003
+  (the import of `net/http/pprof` or `expvar` on a served default mux, gin, echo and fiber pprof helpers). One finding per
+  mount, at the mount's line; it has the confidence of the GO-CFG-003 finding it comes from.
+- **GO-INV-002** -- the swaggo `ginSwagger`, `echoSwagger`, `fiberSwagger` and `httpSwagger` handlers, and static mounts
+  (`StaticFile`, `Static`, echo `File`, `http.ServeFile`, `http.FileServer`) of a file named `swagger*` or `openapi*`
+  (`.json`, `.yaml`, `.yml`) or of a directory in the repository that holds one. Medium when the route's auth is
+  `unprotected`; low `REVIEW` when it is `unknown`, when no route covers the call (a gin `StaticFile` registers none), or when
+  the directory is not in the repository and is named like documentation (`docs`, `swagger`, `spec`); nothing when
+  `protected`. The documentation handler itself is left out of the chain the auth verdict is made from.
+- **GO-INV-003** (low, always `REVIEW`) -- two or more `/vN` path segments (full path, so a group prefix counts) under one
+  prefix that share a path with the same shape (parameter names ignored). One finding per older version, at its first shared
+  route, that names the newer versions.
+- **GO-INV-004** (low) -- a `reflection.Register` or `RegisterV1` call.
+- **GO-RES-002** (medium; low on echo) -- per route: the handler (a function, an inline literal, or `x` of
+  `http.HandlerFunc(x)`) or a project function it calls (three levels, by name) reads the body with `io.ReadAll`,
+  `ioutil.ReadAll` or `json.NewDecoder` on an argument that ends in `.Body`, or calls `ParseMultipartForm` with a constant
+  over 32 MiB (a size that is not a constant is `REVIEW`), and nothing on the way limits it: no `http.MaxBytesReader` call in
+  the handler or in a callee named once, no `http.MaxBytesHandler`, echo `middleware.BodyLimit`, gin-contrib `size` or
+  project middleware that calls `MaxBytesReader` in the route's chain, root wrapper or registration. A middleware that cannot
+  be read, an incomplete chain, or a callee name that matches several functions makes the finding `REVIEW`. A handler that
+  cannot be resolved (a variable, a call result) on a route that takes a body is `REVIEW`, never skipped; documentation
+  mounts are not judged. A gin engine `MaxMultipartMemory` over 32 MiB and a fiber `Config.BodyLimit` over 32 MiB are
+  reported (a value that is not a constant is `REVIEW`); the front end emits no gin assignment fact, so the assignment is read
+  from the source of every file that imports gin and is `REVIEW`. Not read: gin `Bind*`/`ShouldBind*`, echo `Bind`, fiber
+  `BodyParser` and other helpers that read the body inside a library.
+- **GO-RES-005** (low, one per scan) -- the project has routes, at least one `protected`, and no limiter in any middleware
+  chain, import, call fact, or project function named like one (`rate limit`, `throttle`, `limiter`). Reported at the first
+  protected route. `REVIEW` in a degraded run or when a middleware could not be read.
+
