@@ -42,14 +42,14 @@ IMPORT_HTML = 'package a\n\nimport (\n\t"golang.org/x/net/html"\n)\n\nfunc f() {
 
 # -- 1. lexer and enum constants ---------------------------------------------------------------------------------
 def test_c1_import_qualified_constant_is_not_a_secret(tmp_path):
-    ev = V("html.ErrorToken", ["html", "ErrorToken"], type="golang.org/x/net/html.TokenType")
+    ev = V("html.ErrorToken", ["html", "ErrorToken"], const=1, type="golang.org/x/net/html.TokenType")
     assert not sess3(tmp_path, V("tt", ["tt"]), ev, {"a.go": IMPORT_HTML})
     assert not sess3(tmp_path, V("tt", ["tt"]), V("html.ErrorToken", ["html", "ErrorToken"], const=1), {"a.go": IMPORT_HTML})
 
 
 def test_c1_import_qualified_constant_with_alias_is_not_a_secret(tmp_path):
     src = 'package a\n\nimport h "golang.org/x/net/html"\n'
-    ev = V("h.ErrorToken", ["h", "ErrorToken"], type="golang.org/x/net/html.TokenType")
+    ev = V("h.ErrorToken", ["h", "ErrorToken"], const=1, type="golang.org/x/net/html.TokenType")
     assert not sess3(tmp_path, V("tt", ["tt"]), ev, {"a.go": src})
 
 
@@ -320,3 +320,55 @@ def test_n5_cross_package_parser_and_gopkg_import_are_reported(tmp_path):
 def test_n5_markdown_shape_without_key_argument_is_dropped(tmp_path):
     assert not md(tmp_path, {"a.go": NO_JWT}, kf="ctx", kind="other")
     assert not md(tmp_path, {"a.go": NO_JWT}, kf="reader.Context()", kind="other")
+
+
+# -- round 3: named secret types, unknown keyfuncs, returned literals, stored hashes -------------------------------
+CFG_IMPORT = 'package a\n\nimport (\n\t"example.com/app/config"\n)\n'
+
+
+def test_m1_named_string_type_from_another_package_is_kept(tmp_path):
+    secret = V("config.AdminSecret", ["config", "AdminSecret"], type="example.com/app/config.Secret")
+    assert sess3(tmp_path, secret, V("got"), {"a.go": CFG_IMPORT})
+    assert sess3(tmp_path, V("got"), secret, {"a.go": CFG_IMPORT})
+
+
+def test_m1_unresolved_named_type_is_review_and_non_string_const_stays_dropped(tmp_path):
+    ev = V("html.ErrorToken", ["html", "ErrorToken"], type="golang.org/x/net/html.TokenType")
+    got = sess3(tmp_path, V("tt", ["tt"]), ev, {"a.go": IMPORT_HTML})
+    assert got and got[0].confidence == "REVIEW"
+    typed = V("html.ErrorToken", ["html", "ErrorToken"], const=1, type="golang.org/x/net/html.TokenType")
+    assert not sess3(tmp_path, V("tt", ["tt"]), typed, {"a.go": IMPORT_HTML})
+
+
+def test_m2_name_matched_parse_with_plain_name_keyfunc_is_kept(tmp_path):
+    for kf in ("kf", "lookup", "verifier", "s.lookupSecret", "provider.Verify"):
+        assert md(tmp_path, {"a.go": NO_JWT}, kf=kf, kind="other"), kf
+
+
+def test_m2_name_matched_parse_with_context_literal_or_call_is_dropped(tmp_path):
+    for kf in ("ctx", "opts", "options", "reader.Context()", "next()"):
+        assert not md(tmp_path, {"a.go": NO_JWT}, kf=kf, kind="other"), kf
+    assert not md(tmp_path, {"a.go": NO_JWT}, kf="nil", kind="nil")
+    assert not md(tmp_path, {"a.go": NO_JWT}, kf='"x"', kind="const")
+
+
+TWO_LITERALS = ("func keyFn(k []byte) jwt.Keyfunc {\n\tlog := func(t *jwt.Token) {\n\t\tif t.Method == nil { return }\n\t}\n"
+                "\t_ = log\n\treturn func(t *jwt.Token) (any, error) { return k, nil }\n}\n")
+
+
+def test_m3_check_in_a_literal_that_is_not_returned_does_not_count(tmp_path):
+    got = jwt1(tmp_path, "keyFn(k)", [fn("keyFn", TWO_LITERALS)])
+    assert got and got[0].confidence == "REVIEW"
+
+
+def test_m3_returned_literal_that_checks_still_counts(tmp_path):
+    assert not jwt1(tmp_path, "keyFn(k)", [fn("keyFn", CHECKED)])
+    wrapped = CHECKED.replace("return func", "return jwt.Keyfunc(func").replace("k, nil\n\t}", "k, nil\n\t})")
+    assert not jwt1(tmp_path, "keyFn(k)", [fn("keyFn", wrapped)])
+
+
+def test_m4_confirmation_against_stored_hash_is_kept(tmp_path):
+    assert sess3(tmp_path, V("confirmPassword"), V("storedPasswordHash"))
+    assert sess3(tmp_path, V("passwordConfirm"), V("user.PasswordHash", ["user", "PasswordHash"]))
+    assert sess3(tmp_path, V("confirmPassword"), V("currentPassword"))
+    assert not sess3(tmp_path, V("form.Password", ["form", "Password"]), V("form.PasswordConfirm", ["form", "PasswordConfirm"]))

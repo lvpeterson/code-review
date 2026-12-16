@@ -415,6 +415,7 @@ _CONFIRM = frozenset({"confirm", "confirmation", "repeat", "retype"})
 _STATE_WORDS = frozenset({"state", "kind", "type"})
 _GENERIC_LAST = frozenset({"value", "raw", "string", "bytes", "data", "val", "text"})
 _PASSWORD_WORDS = frozenset({"pass", "password", "passwd", "pwd", "passphrase"})
+_STORED_WORDS = frozenset({"stored", "hash", "hashed", "db", "saved", "current", "existing"})
 
 
 def _judged_names(v: Value) -> list[str]:
@@ -469,14 +470,8 @@ def _import_qualified(model: GoModel, file: str, v: Value) -> bool:
     if not (bool(imports) and pkg in imports and name[:1].isupper()):
         return False
     if v.const is not None:
-        return True                                    # the front end proved a constant
-    return _type_state_known_not_string(v)
-
-
-def _type_state_known_not_string(v: Value) -> bool:
-    """A type-resolved fact whose type is neither a string nor bytes (a lexer token type, an enum)."""
-    ty = v.type
-    return ty is not None and ty not in _STRING_LIKE and not re.fullmatch(r"\[\d*\](?:byte|uint8)", ty)
+        return _type_state(v) != "string"              # the front end proved a constant
+    return _type_state(v) == "other"                   # a named type (``config.Secret``) may be a string: unknown
 
 
 def _secret_ident(v: Value) -> str | None:
@@ -495,7 +490,8 @@ def _pair_secret(model: GoModel, file: str, sv: Value, ov: Value) -> str | None:
     if name is None or _import_qualified(model, file, sv):
         return None
     toks = [[w for n in _judged_names(v) for w in _tokens(n)] for v in (sv, ov)]
-    if any(w in _CONFIRM for ts in toks for w in ts) and all(any(w in _PASSWORD_WORDS for w in ts) for ts in toks):
+    if any(w in _CONFIRM for ts in toks for w in ts) and all(any(w in _PASSWORD_WORDS for w in ts) for ts in toks) \
+            and not any(w in _STORED_WORDS for ts in toks for w in ts):
         return None                                    # a password against its confirmation: two user inputs
     return name
 
@@ -754,6 +750,8 @@ def _literal_checks_method(body: str) -> bool:
             if depth == 0:
                 end = j
                 break
+        if not re.search(r"\breturn\b[^{};\n]*$", blank[:m.start()]):
+            continue                                   # only a literal that the helper returns is the keyfunc
         lit = body[start:end + 1]
         subject = (rf"\b{param}\.Method(?:\.Alg\(\))?|\b{param}\.Header\[\s*\"alg\"\s*\]")
         if re.search(rf"(?:{subject})\s*(?:==|!=)|(?:==|!=)\s*(?:{subject})|\b{param}\.Method\.\(", lit):
@@ -775,10 +773,22 @@ def _paren_close(t: str, i: int) -> int:
     return -1
 
 
+_CONTEXT_NAMES = frozenset({"ctx", "context", "opt", "opts", "option", "options"})
+_CALL_RESULT = re.compile(r"[A-Za-z_][\w.]*\(.*\)", re.S)
+
+
 def _key_like_argument(kf: Value) -> bool:
-    """A function literal, or a name or selector with ``key`` in it: the shape of a JWT keyfunc argument, so a
-    name-matched ``Parse`` is not dropped as another library's parser."""
-    return kf.kind == "func" or any("key" in n.lower() for n in (*kf.names, kf.text))
+    """False only for the shapes of another library's ``Parse`` (a context or option name, a call result, a literal,
+    none of them naming a key): a name-matched ``Parse`` is dropped only then. Any other argument (a name such as
+    ``kf`` or ``lookup``, a method value, a function literal) may be a keyfunc and is kept."""
+    if kf.kind == "func" or any("key" in n.lower() for n in (*kf.names, kf.text)):
+        return True
+    t = kf.text.strip()
+    if kf.kind in ("const", "composite", "nil") or t in ("nil",):
+        return False
+    if t.lower() in _CONTEXT_NAMES:
+        return False
+    return not (kf.kind == "other" and _CALL_RESULT.fullmatch(t))
 
 
 def _check_jwt_parse(model: GoModel) -> list[Finding]:
