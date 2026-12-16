@@ -608,14 +608,13 @@ func (s *scan) unwrap(node ast.Expr, c *fnCtx) (ast.Expr, []*ast.CallExpr, strin
 		}
 		if s.isConversion(call, c) && len(call.Args) > 0 {
 			arg := unparen(call.Args[len(call.Args)-1])
-			switch arg.(type) {
-			case *ast.Ident, *ast.SelectorExpr, *ast.CallExpr, *ast.FuncLit:
-				node = arg
-				continue
+			if _, lit := arg.(*ast.BasicLit); lit {
+				// A conversion of a literal (http.Dir("docs")) is not a handler
+				// expression: the conversion call itself is the terminal.
+				break
 			}
-			// A conversion of a literal (http.Dir("docs")) is not a handler
-			// expression: the conversion call itself is the terminal.
-			break
+			node = arg
+			continue
 		}
 		if len(call.Args) == 0 {
 			break

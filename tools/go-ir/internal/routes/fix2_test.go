@@ -174,3 +174,14 @@ func TestUnresolvedHandlerShapesKeepTheirTextAndAreEmitted(t *testing.T) {
 		t.Fatalf("handler names = %v", got)
 	}
 }
+
+func TestInterfaceConversionOfCompositeStillSeenThrough(t *testing.T) {
+	r := one(t, "nethttp", httpHead+
+		"type srv struct{}\n\nfunc (*srv) ServeHTTP(w http.ResponseWriter, r *http.Request) {}\n\n"+
+		"func main() {\n\tmux := http.NewServeMux()\n"+
+		"\tmux.Handle(\"/s\", http.Handler(&srv{}))\n}\n"+httpH)
+	if len(r.Routes) != 1 || r.Routes[0].HandlerName != "&srv{}" {
+		dump(t, r)
+		t.Fatalf("routes = %+v", r.Routes)
+	}
+}
