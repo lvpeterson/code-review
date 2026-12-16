@@ -1,0 +1,3557 @@
+{
+ "schema_version": 3,
+ "producer": "frontend_ts",
+ "go_version": null,
+ "modules": [
+  {
+   "dir": ".",
+   "path": "example.test/.",
+   "go": "1.26",
+   "toolchain": null,
+   "requires": [],
+   "producer": "frontend_ts"
+  }
+ ],
+ "unresolved_modules": [],
+ "diagnostics": [],
+ "functions": [
+  {
+   "id": "main.dump1",
+   "name": "dump1",
+   "receiver": null,
+   "file": "dump.go",
+   "start_line": 3,
+   "end_line": 6,
+   "body": "func dump1(r *http.Request) {\n\tdump, _ := httputil.DumpRequest(r, true)\n\tlogger2.Write(dump)\n}"
+  },
+  {
+   "id": "main.dump2",
+   "name": "dump2",
+   "receiver": null,
+   "file": "dump.go",
+   "start_line": 8,
+   "end_line": 11,
+   "body": "func dump2(r *http.Request) {\n\tdump, _ := httputil.DumpRequest(r, true)\n\tsink.Write(dump)\n}"
+  },
+  {
+   "id": "main.h1",
+   "name": "h1",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 3,
+   "end_line": 7,
+   "body": "func h1(c *gin.Context) {\n\tgo func() {\n\t\twork()\n\t}()\n}"
+  },
+  {
+   "id": "main.h2",
+   "name": "h2",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 9,
+   "end_line": 14,
+   "body": "func h2(c *gin.Context) {\n\tgo func() {\n\t\tdefer func() { _ = recover() }()\n\t\twork()\n\t}()\n}"
+  },
+  {
+   "id": "main.h3",
+   "name": "h3",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 16,
+   "end_line": 18,
+   "body": "func h3(c *gin.Context) {\n\tgo worker()\n}"
+  },
+  {
+   "id": "main.worker",
+   "name": "worker",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 20,
+   "end_line": 23,
+   "body": "func worker() {\n\tdefer func() { recover() }()\n\twork()\n}"
+  },
+  {
+   "id": "main.h4",
+   "name": "h4",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 25,
+   "end_line": 27,
+   "body": "func h4(c *gin.Context) {\n\tgo plain()\n}"
+  },
+  {
+   "id": "main.plain",
+   "name": "plain",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 29,
+   "end_line": 31,
+   "body": "func plain() {\n\twork()\n}"
+  },
+  {
+   "id": "main.h5",
+   "name": "h5",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 33,
+   "end_line": 35,
+   "body": "func h5(c *gin.Context) {\n\tgo lib.Do()\n}"
+  },
+  {
+   "id": "main.h6",
+   "name": "h6",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 37,
+   "end_line": 41,
+   "body": "func h6(c *gin.Context) {\n\t// go func() { work() }()\n\ts := \"go func() { work() }()\"\n\t_ = s\n}"
+  },
+  {
+   "id": "main.h7",
+   "name": "h7",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 43,
+   "end_line": 48,
+   "body": "func h7(c *gin.Context) {\n\tgo func() {\n\t\tdefer guard()\n\t\twork()\n\t}()\n}"
+  },
+  {
+   "id": "main.guard",
+   "name": "guard",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 50,
+   "end_line": 53,
+   "body": "func guard() {\n\tif r := recover(); r != nil {\n\t}\n}"
+  },
+  {
+   "id": "main.h8",
+   "name": "h8",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 55,
+   "end_line": 60,
+   "body": "func h8(c *gin.Context) {\n\tgo func() {\n\t\tdefer lib.Guard()\n\t\twork()\n\t}()\n}"
+  },
+  {
+   "id": "main.background",
+   "name": "background",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 62,
+   "end_line": 66,
+   "body": "func background() {\n\tgo func() {\n\t\twork()\n\t}()\n}"
+  },
+  {
+   "id": "main.h9",
+   "name": "h9",
+   "receiver": null,
+   "file": "go.go",
+   "start_line": 68,
+   "end_line": 70,
+   "body": "func h9(c *gin.Context) {\n\tgo http.Get(\"x\")\n}"
+  },
+  {
+   "id": "main.Login",
+   "name": "Login",
+   "receiver": null,
+   "file": "login.go",
+   "start_line": 3,
+   "end_line": 8,
+   "body": "func Login(c *gin.Context) {\n\tif bad(c) {\n\t\tc.AbortWithStatus(401)\n\t\treturn\n\t}\n}"
+  },
+  {
+   "id": "main.LoginLogged",
+   "name": "LoginLogged",
+   "receiver": null,
+   "file": "login.go",
+   "start_line": 10,
+   "end_line": 15,
+   "body": "func LoginLogged(c *gin.Context) {\n\tif bad(c) {\n\t\tlog.Println(\"login failed\")\n\t\tc.AbortWithStatus(http.StatusUnauthorized)\n\t}\n}"
+  },
+  {
+   "id": "main.ListUsers",
+   "name": "ListUsers",
+   "receiver": null,
+   "file": "login.go",
+   "start_line": 17,
+   "end_line": 19,
+   "body": "func ListUsers(c *gin.Context) {\n\tc.AbortWithStatus(403)\n}"
+  },
+  {
+   "id": "main.SignInHandler",
+   "name": "SignInHandler",
+   "receiver": null,
+   "file": "login.go",
+   "start_line": 21,
+   "end_line": 23,
+   "body": "func SignInHandler(c *gin.Context) {\n\tc.JSON(http.StatusForbidden, nil)\n}"
+  },
+  {
+   "id": "main.Refresh",
+   "name": "Refresh",
+   "receiver": null,
+   "file": "login.go",
+   "start_line": 25,
+   "end_line": 27,
+   "body": "func Refresh(c *gin.Context) {\n\tc.JSON(200, nil)\n}"
+  },
+  {
+   "id": "main.Check",
+   "name": "Check",
+   "receiver": null,
+   "file": "login.go",
+   "start_line": 29,
+   "end_line": 31,
+   "body": "func Check(c *gin.Context) {\n\tdeny(c)\n}"
+  },
+  {
+   "id": "main.AuthRequired",
+   "name": "AuthRequired",
+   "receiver": null,
+   "file": "mw.go",
+   "start_line": 3,
+   "end_line": 10,
+   "body": "func AuthRequired() gin.HandlerFunc {\n\treturn func(c *gin.Context) {\n\t\tif !ok(c) {\n\t\t\tlog.Println(\"denied\")\n\t\t\tc.AbortWithStatus(401)\n\t\t}\n\t}\n}"
+  },
+  {
+   "id": "main.NoLog",
+   "name": "NoLog",
+   "receiver": null,
+   "file": "mw.go",
+   "start_line": 12,
+   "end_line": 18,
+   "body": "func NoLog() gin.HandlerFunc {\n\treturn func(c *gin.Context) {\n\t\tif !ok(c) {\n\t\t\tc.AbortWithStatus(401)\n\t\t}\n\t}\n}"
+  },
+  {
+   "id": "main.Passive",
+   "name": "Passive",
+   "receiver": null,
+   "file": "mw.go",
+   "start_line": 20,
+   "end_line": 22,
+   "body": "func Passive() gin.HandlerFunc {\n\treturn func(c *gin.Context) { c.Next() }\n}"
+  },
+  {
+   "id": "main.SafeMW",
+   "name": "SafeMW",
+   "receiver": null,
+   "file": "mw.go",
+   "start_line": 24,
+   "end_line": 29,
+   "body": "func SafeMW() gin.HandlerFunc {\n\treturn func(c *gin.Context) {\n\t\tdefer func() { recover() }()\n\t\tc.Next()\n\t}\n}"
+  },
+  {
+   "id": "main.routes",
+   "name": "routes",
+   "receiver": null,
+   "file": "routes.go",
+   "start_line": 3,
+   "end_line": 16,
+   "body": "func routes(r *gin.Engine) {\n\tr.GET(\"/inline\", func(c *gin.Context) {\n\t\tgo func() {\n\t\t\twork()\n\t\t}()\n\t})\n\tr.POST(\"/token\", func(c *gin.Context) {\n\t\tc.AbortWithStatus(401)\n\t})\n\tr.POST(\"/auth/ok\", func(c *gin.Context) {\n\t\tlog.Println(\"x\")\n\t\tc.AbortWithStatus(401)\n\t})\n}"
+  }
+ ],
+ "routers": [
+  {
+   "id": "e5",
+   "framework": "gin",
+   "kind": "engine",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 5,
+   "resolution": "type"
+  },
+  {
+   "id": "e10",
+   "framework": "gin",
+   "kind": "engine",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 10,
+   "resolution": "type"
+  },
+  {
+   "id": "e15",
+   "framework": "gin",
+   "kind": "engine",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 15,
+   "resolution": "type"
+  },
+  {
+   "id": "e20",
+   "framework": "gin",
+   "kind": "engine",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 20,
+   "resolution": "type"
+  },
+  {
+   "id": "e25",
+   "framework": "gin",
+   "kind": "engine",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 25,
+   "resolution": "type"
+  },
+  {
+   "id": "e30",
+   "framework": "gin",
+   "kind": "engine",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 30,
+   "resolution": "type"
+  },
+  {
+   "id": "e35",
+   "framework": "gin",
+   "kind": "engine",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 35,
+   "resolution": "type"
+  },
+  {
+   "id": "e40",
+   "framework": "gin",
+   "kind": "engine",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 40,
+   "resolution": "type"
+  },
+  {
+   "id": "g41",
+   "framework": "gin",
+   "kind": "group",
+   "parent": "e40",
+   "prefix": "",
+   "middleware": [
+    {
+     "name": "gin.Recovery",
+     "function": null,
+     "import_path": "github.com/gin-gonic/gin",
+     "symbol": "Recovery",
+     "resolution": "type",
+     "behaviour": "never_denies",
+     "reads_credentials": false,
+     "reason": null,
+     "file": "eng.go",
+     "line": 41
+    }
+   ],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 41,
+   "resolution": "type"
+  },
+  {
+   "id": "e45",
+   "framework": "echo",
+   "kind": "app",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 45,
+   "resolution": "type"
+  },
+  {
+   "id": "e50",
+   "framework": "echo",
+   "kind": "app",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 50,
+   "resolution": "type"
+  },
+  {
+   "id": "e55",
+   "framework": "fiber",
+   "kind": "app",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 55,
+   "resolution": "type"
+  },
+  {
+   "id": "e60",
+   "framework": "fiber",
+   "kind": "app",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 60,
+   "resolution": "type"
+  },
+  {
+   "id": "e70",
+   "framework": "gin",
+   "kind": "engine",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 70,
+   "resolution": "type"
+  },
+  {
+   "id": "e75",
+   "framework": "gin",
+   "kind": "engine",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": false,
+   "seq": null,
+   "file": "eng.go",
+   "line": 75,
+   "resolution": "type"
+  },
+  {
+   "id": "e80",
+   "framework": "gin",
+   "kind": "engine",
+   "parent": null,
+   "prefix": "",
+   "middleware": [],
+   "complete": true,
+   "seq": null,
+   "file": "eng.go",
+   "line": 80,
+   "resolution": "name"
+  },
+  {
+   "id": "rg",
+   "framework": "gin",
+   "kind": "group",
+   "parent": "e10",
+   "prefix": "",
+   "middleware": [
+    {
+     "name": "AuthRequired",
+     "function": "main.AuthRequired",
+     "import_path": null,
+     "symbol": null,
+     "resolution": "type",
+     "behaviour": "denies",
+     "reads_credentials": false,
+     "reason": null,
+     "file": "mw.go",
+     "line": 3
+    },
+    {
+     "name": "NoLog",
+     "function": "main.NoLog",
+     "import_path": null,
+     "symbol": null,
+     "resolution": "type",
+     "behaviour": "denies",
+     "reads_credentials": false,
+     "reason": null,
+     "file": "mw.go",
+     "line": 12
+    },
+    {
+     "name": "Passive",
+     "function": "main.Passive",
+     "import_path": null,
+     "symbol": null,
+     "resolution": "type",
+     "behaviour": "never_denies",
+     "reads_credentials": false,
+     "reason": null,
+     "file": "mw.go",
+     "line": 21
+    },
+    {
+     "name": "jwtauth.Auth",
+     "function": null,
+     "import_path": "github.com/x/jwtauth",
+     "symbol": "Auth",
+     "resolution": "type",
+     "behaviour": "denies",
+     "reads_credentials": false,
+     "reason": null,
+     "file": "reg.go",
+     "line": 51
+    }
+   ],
+   "complete": true,
+   "seq": null,
+   "file": "reg.go",
+   "line": 50,
+   "resolution": "type"
+  }
+ ],
+ "routes": [
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/h1",
+   "handler": "main.h1",
+   "handler_name": "h1",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 30,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/h2",
+   "handler": "main.h2",
+   "handler_name": "h2",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 31,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/h3",
+   "handler": "main.h3",
+   "handler_name": "h3",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 32,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/h4",
+   "handler": "main.h4",
+   "handler_name": "h4",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 33,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/h5",
+   "handler": "main.h5",
+   "handler_name": "h5",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 34,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/h6",
+   "handler": "main.h6",
+   "handler_name": "h6",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 35,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/h7",
+   "handler": "main.h7",
+   "handler_name": "h7",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 36,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/h8",
+   "handler": "main.h8",
+   "handler_name": "h8",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 37,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/h9",
+   "handler": "main.h9",
+   "handler_name": "h9",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 38,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/inline",
+   "handler": null,
+   "handler_name": "<inline handler>",
+   "middleware": [],
+   "seq": 1,
+   "file": "routes.go",
+   "line": 4,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/login",
+   "handler": "main.Login",
+   "handler_name": "Login",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 40,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/login2",
+   "handler": "main.LoginLogged",
+   "handler_name": "LoginLogged",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 41,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/users",
+   "handler": "main.ListUsers",
+   "handler_name": "ListUsers",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 42,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/x",
+   "handler": "main.SignInHandler",
+   "handler_name": "SignInHandler",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 43,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/auth/refresh",
+   "handler": "main.Refresh",
+   "handler_name": "Refresh",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 44,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/session",
+   "handler": "main.Check",
+   "handler_name": "Check",
+   "middleware": [],
+   "seq": 1,
+   "file": "reg.go",
+   "line": 45,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "denies",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/token",
+   "handler": null,
+   "handler_name": "<inline handler>",
+   "middleware": [],
+   "seq": 1,
+   "file": "routes.go",
+   "line": 9,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  },
+  {
+   "router": "e10",
+   "framework": "gin",
+   "methods": [
+    "GET"
+   ],
+   "path": "/auth/ok",
+   "handler": null,
+   "handler_name": "<inline handler>",
+   "middleware": [],
+   "seq": 1,
+   "file": "routes.go",
+   "line": 12,
+   "resolution": "type",
+   "snippet": "x",
+   "handler_auth": "none",
+   "response_kind": null,
+   "extra_params": []
+  }
+ ],
+ "middleware_uses": [
+  {
+   "router": "e10",
+   "kind": "use",
+   "prefix": "",
+   "middleware": {
+    "name": "gin.Recovery",
+    "function": null,
+    "import_path": "github.com/gin-gonic/gin",
+    "symbol": "Recovery",
+    "resolution": "type",
+    "behaviour": "never_denies",
+    "reads_credentials": false,
+    "reason": null,
+    "file": "eng.go",
+    "line": 11
+   },
+   "seq": 1,
+   "conditional": false,
+   "file": "eng.go",
+   "line": 11
+  },
+  {
+   "router": "e20",
+   "kind": "use",
+   "prefix": "",
+   "middleware": {
+    "name": "gin.CustomRecovery",
+    "function": null,
+    "import_path": "github.com/gin-gonic/gin",
+    "symbol": "CustomRecovery",
+    "resolution": "type",
+    "behaviour": "never_denies",
+    "reads_credentials": false,
+    "reason": null,
+    "file": "eng.go",
+    "line": 21
+   },
+   "seq": 1,
+   "conditional": false,
+   "file": "eng.go",
+   "line": 21
+  },
+  {
+   "router": "e25",
+   "kind": "use",
+   "prefix": "",
+   "middleware": {
+    "name": "SafeMW",
+    "function": "main.SafeMW",
+    "import_path": null,
+    "symbol": null,
+    "resolution": "type",
+    "behaviour": "never_denies",
+    "reads_credentials": false,
+    "reason": null,
+    "file": "eng.go",
+    "line": 26
+   },
+   "seq": 1,
+   "conditional": false,
+   "file": "eng.go",
+   "line": 26
+  },
+  {
+   "router": "e30",
+   "kind": "use",
+   "prefix": "",
+   "middleware": {
+    "name": "mystery",
+    "function": null,
+    "import_path": null,
+    "symbol": null,
+    "resolution": "name",
+    "behaviour": null,
+    "reads_credentials": false,
+    "reason": null,
+    "file": "eng.go",
+    "line": 31
+   },
+   "seq": 1,
+   "conditional": false,
+   "file": "eng.go",
+   "line": 31
+  },
+  {
+   "router": "e35",
+   "kind": "use",
+   "prefix": "",
+   "middleware": {
+    "name": "gin.Recovery",
+    "function": null,
+    "import_path": "github.com/gin-gonic/gin",
+    "symbol": "Recovery",
+    "resolution": "type",
+    "behaviour": "never_denies",
+    "reads_credentials": false,
+    "reason": null,
+    "file": "eng.go",
+    "line": 36
+   },
+   "seq": 1,
+   "conditional": true,
+   "file": "eng.go",
+   "line": 36
+  },
+  {
+   "router": "e50",
+   "kind": "use",
+   "prefix": "",
+   "middleware": {
+    "name": "middleware.Recover",
+    "function": null,
+    "import_path": "github.com/labstack/echo/v4/middleware",
+    "symbol": "Recover",
+    "resolution": "type",
+    "behaviour": "never_denies",
+    "reads_credentials": false,
+    "reason": null,
+    "file": "eng.go",
+    "line": 51
+   },
+   "seq": 1,
+   "conditional": false,
+   "file": "eng.go",
+   "line": 51
+  },
+  {
+   "router": "e60",
+   "kind": "use",
+   "prefix": "",
+   "middleware": {
+    "name": "recover.New",
+    "function": null,
+    "import_path": "github.com/gofiber/fiber/v2/middleware/recover",
+    "symbol": "New",
+    "resolution": "type",
+    "behaviour": "never_denies",
+    "reads_credentials": false,
+    "reason": null,
+    "file": "eng.go",
+    "line": 61
+   },
+   "seq": 1,
+   "conditional": false,
+   "file": "eng.go",
+   "line": 61
+  },
+  {
+   "router": "e70",
+   "kind": "use",
+   "prefix": "",
+   "middleware": {
+    "name": "cors.New",
+    "function": null,
+    "import_path": "github.com/gin-contrib/cors",
+    "symbol": "New",
+    "resolution": "type",
+    "behaviour": "never_denies",
+    "reads_credentials": false,
+    "reason": null,
+    "file": "eng.go",
+    "line": 71
+   },
+   "seq": 1,
+   "conditional": false,
+   "file": "eng.go",
+   "line": 71
+  },
+  {
+   "router": "e10",
+   "kind": "use",
+   "prefix": "",
+   "middleware": {
+    "name": "mystery",
+    "function": null,
+    "import_path": null,
+    "symbol": null,
+    "resolution": "name",
+    "behaviour": "denies",
+    "reads_credentials": false,
+    "reason": null,
+    "file": "reg.go",
+    "line": 52
+   },
+   "seq": 1,
+   "conditional": false,
+   "file": "reg.go",
+   "line": 52
+  }
+ ],
+ "root_wrappers": [],
+ "notes": [],
+ "flows": [],
+ "structs": [],
+ "responses": [],
+ "limited_functions": [],
+ "calls": [
+  {
+   "pkg": "crypto/rand",
+   "recv": null,
+   "name": "Read",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 5,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "golang.org/x/crypto/bcrypt",
+   "recv": null,
+   "name": "CompareHashAndPassword",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 6,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "Parse",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 7,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": "Parser",
+   "name": "Parse",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 8,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "database/sql",
+   "recv": "Tx",
+   "name": "Commit",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": true,
+   "file": "errs.go",
+   "line": 9,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "os",
+   "recv": null,
+   "name": "Chmod",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 10,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "os",
+   "recv": null,
+   "name": "Chown",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 11,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/tls",
+   "recv": "Conn",
+   "name": "Handshake",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 12,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "recv": "Session",
+   "name": "Save",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 13,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gorilla/sessions",
+   "recv": "Session",
+   "name": "Save",
+   "args": [],
+   "assigned_to": [
+    "_"
+   ],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 17,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "crypto/rand",
+   "recv": null,
+   "name": "Read",
+   "args": [],
+   "assigned_to": [
+    "n",
+    "err"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 14,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "golang.org/x/crypto/bcrypt",
+   "recv": null,
+   "name": "CompareHashAndPassword",
+   "args": [],
+   "assigned_to": [
+    "err"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 15,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "os",
+   "recv": null,
+   "name": "Chmod",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 16,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "github.com/golang-jwt/jwt/v5",
+   "recv": null,
+   "name": "ParseWithClaims",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 18,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/dgrijalva/jwt-go",
+   "recv": null,
+   "name": "ParseUnverified",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": true,
+   "in_go": false,
+   "deferred": false,
+   "file": "errs.go",
+   "line": 19,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "recv": null,
+   "name": "Error",
+   "args": [
+    {
+     "kind": "other",
+     "text": "w",
+     "const": null,
+     "items": [],
+     "names": [
+      "w"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "err.Error()",
+     "const": null,
+     "items": [],
+     "names": [
+      "err",
+      "Error"
+     ],
+     "type": null,
+     "error_text": true,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "500",
+     "const": 500,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 5,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "recv": null,
+   "name": "Error",
+   "args": [
+    {
+     "kind": "other",
+     "text": "w",
+     "const": null,
+     "items": [],
+     "names": [
+      "w"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "err.Error()",
+     "const": null,
+     "items": [],
+     "names": [
+      "err",
+      "Error"
+     ],
+     "type": null,
+     "error_text": true,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "status",
+     "const": null,
+     "items": [],
+     "names": [
+      "status"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 6,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "JSON",
+   "args": [
+    {
+     "kind": "const",
+     "text": "400",
+     "const": 400,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "composite",
+     "text": "gin.H{\"error\": err.Error()}",
+     "const": null,
+     "items": [
+      {
+       "kind": "other",
+       "text": "err.Error()",
+       "const": null,
+       "items": [],
+       "names": [
+        "err",
+        "Error"
+       ],
+       "type": null,
+       "error_text": true,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [
+      "gin",
+      "H"
+     ],
+     "type": null,
+     "error_text": true,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 7,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "JSON",
+   "args": [
+    {
+     "kind": "const",
+     "text": "500",
+     "const": 500,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "composite",
+     "text": "gin.H{...}",
+     "const": null,
+     "items": [
+      {
+       "kind": "composite",
+       "text": "gin.H{...}",
+       "const": null,
+       "items": [
+        {
+         "kind": "other",
+         "text": "fmt.Sprintf(...)",
+         "const": null,
+         "items": [],
+         "names": [
+          "fmt",
+          "Sprintf",
+          "err"
+         ],
+         "type": null,
+         "error_text": true,
+         "returns": null,
+         "span": null
+        }
+       ],
+       "names": [
+        "gin",
+        "H"
+       ],
+       "type": null,
+       "error_text": false,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [
+      "gin",
+      "H"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 8,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "String",
+   "args": [
+    {
+     "kind": "const",
+     "text": "500",
+     "const": 500,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"%v\"",
+     "const": "%v",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "err",
+     "const": null,
+     "items": [],
+     "names": [
+      "err"
+     ],
+     "type": null,
+     "error_text": true,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 9,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "AbortWithStatusJSON",
+   "args": [
+    {
+     "kind": "const",
+     "text": "http.StatusInternalServerError",
+     "const": 500,
+     "items": [],
+     "names": [
+      "http",
+      "StatusInternalServerError"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "composite",
+     "text": "gin.H{\"error\": err.Error()}",
+     "const": null,
+     "items": [
+      {
+       "kind": "other",
+       "text": "err.Error()",
+       "const": null,
+       "items": [],
+       "names": [
+        "err",
+        "Error"
+       ],
+       "type": null,
+       "error_text": true,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [
+      "gin",
+      "H"
+     ],
+     "type": null,
+     "error_text": true,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 10,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/labstack/echo/v4",
+   "recv": "Context",
+   "name": "JSON",
+   "args": [
+    {
+     "kind": "const",
+     "text": "500",
+     "const": 500,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "composite",
+     "text": "map[string]string{...}",
+     "const": null,
+     "items": [
+      {
+       "kind": "other",
+       "text": "err.Error()",
+       "const": null,
+       "items": [],
+       "names": [
+        "err",
+        "Error"
+       ],
+       "type": null,
+       "error_text": true,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 11,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/labstack/echo/v4",
+   "recv": "Context",
+   "name": "String",
+   "args": [
+    {
+     "kind": "const",
+     "text": "500",
+     "const": 500,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "err.Error()",
+     "const": null,
+     "items": [],
+     "names": [
+      "err",
+      "Error"
+     ],
+     "type": null,
+     "error_text": true,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 12,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gofiber/fiber/v2",
+   "recv": "Ctx",
+   "name": "Status",
+   "args": [
+    {
+     "kind": "const",
+     "text": "500",
+     "const": 500,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 13,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gofiber/fiber/v2",
+   "recv": "Ctx",
+   "name": "JSON",
+   "args": [
+    {
+     "kind": "composite",
+     "text": "gin.H{\"error\": err.Error()}",
+     "const": null,
+     "items": [
+      {
+       "kind": "other",
+       "text": "err.Error()",
+       "const": null,
+       "items": [],
+       "names": [
+        "err",
+        "Error"
+       ],
+       "type": null,
+       "error_text": true,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [
+      "gin",
+      "H"
+     ],
+     "type": null,
+     "error_text": true,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 13,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gofiber/fiber/v2",
+   "recv": "Ctx",
+   "name": "Status",
+   "args": [
+    {
+     "kind": "const",
+     "text": "400",
+     "const": 400,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 14,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gofiber/fiber/v2",
+   "recv": "Ctx",
+   "name": "SendString",
+   "args": [
+    {
+     "kind": "other",
+     "text": "err.Error()",
+     "const": null,
+     "items": [],
+     "names": [
+      "err",
+      "Error"
+     ],
+     "type": null,
+     "error_text": true,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 14,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gofiber/fiber/v2",
+   "recv": "Ctx",
+   "name": "JSON",
+   "args": [
+    {
+     "kind": "composite",
+     "text": "gin.H{\"error\": err.Error()}",
+     "const": null,
+     "items": [
+      {
+       "kind": "other",
+       "text": "err.Error()",
+       "const": null,
+       "items": [],
+       "names": [
+        "err",
+        "Error"
+       ],
+       "type": null,
+       "error_text": true,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [
+      "gin",
+      "H"
+     ],
+     "type": null,
+     "error_text": true,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 15,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "recv": null,
+   "name": "Error",
+   "args": [
+    {
+     "kind": "other",
+     "text": "w",
+     "const": null,
+     "items": [],
+     "names": [
+      "w"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"internal error\"",
+     "const": "internal error",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "500",
+     "const": 500,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 16,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "JSON",
+   "args": [
+    {
+     "kind": "const",
+     "text": "500",
+     "const": 500,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "composite",
+     "text": "gin.H{\"error\": \"x\"}",
+     "const": null,
+     "items": [
+      {
+       "kind": "const",
+       "text": "\"x\"",
+       "const": "x",
+       "items": [],
+       "names": [],
+       "type": null,
+       "error_text": false,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [
+      "gin",
+      "H"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 17,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "recv": null,
+   "name": "Error",
+   "args": [
+    {
+     "kind": "other",
+     "text": "w",
+     "const": null,
+     "items": [],
+     "names": [
+      "w"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "err.Error()",
+     "const": null,
+     "items": [],
+     "names": [
+      "err",
+      "Error"
+     ],
+     "type": null,
+     "error_text": true,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "500",
+     "const": 500,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 18,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "JSON",
+   "args": [
+    {
+     "kind": "const",
+     "text": "http.StatusBadRequest",
+     "const": 400,
+     "items": [],
+     "names": [
+      "http",
+      "StatusBadRequest"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "composite",
+     "text": "gin.H{\"error\": err.Error()}",
+     "const": null,
+     "items": [
+      {
+       "kind": "other",
+       "text": "err.Error()",
+       "const": null,
+       "items": [],
+       "names": [
+        "err",
+        "Error"
+       ],
+       "type": null,
+       "error_text": true,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [
+      "gin",
+      "H"
+     ],
+     "type": null,
+     "error_text": true,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 19,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "JSON",
+   "args": [
+    {
+     "kind": "const",
+     "text": "200",
+     "const": 200,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "composite",
+     "text": "gin.H{\"error\": err.Error()}",
+     "const": null,
+     "items": [
+      {
+       "kind": "other",
+       "text": "err.Error()",
+       "const": null,
+       "items": [],
+       "names": [
+        "err",
+        "Error"
+       ],
+       "type": null,
+       "error_text": true,
+       "returns": null,
+       "span": null
+      }
+     ],
+     "names": [
+      "gin",
+      "H"
+     ],
+     "type": null,
+     "error_text": true,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 20,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "JSON",
+   "args": [
+    {
+     "kind": "const",
+     "text": "500",
+     "const": 500,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "composite",
+     "text": "gin.H{\"error\": err.Error()}",
+     "const": null,
+     "items": [],
+     "names": [
+      "gin",
+      "H",
+      "err",
+      "Error"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 21,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": "Context",
+   "name": "JSON",
+   "args": [
+    {
+     "kind": "const",
+     "text": "500",
+     "const": 500,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "composite",
+     "text": "gin.H{\"error\": err.Error()}",
+     "const": null,
+     "items": [],
+     "names": [
+      "gin",
+      "H",
+      "err",
+      "Error"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "leak.go",
+   "line": 22,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 5,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 10,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "Default",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 15,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 20,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 25,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 30,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 35,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 40,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/labstack/echo/v4",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 45,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/labstack/echo/v4",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 50,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gofiber/fiber/v2",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 55,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gofiber/fiber/v2",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 60,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 65,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 70,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 75,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/gin-gonic/gin",
+   "recv": null,
+   "name": "New",
+   "args": [],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "eng.go",
+   "line": 80,
+   "function": "main.setup",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "net/http",
+   "recv": null,
+   "name": "Get",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"x\"",
+     "const": "x",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": true,
+   "deferred": false,
+   "file": "go.go",
+   "line": 69,
+   "function": "main.h9",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http",
+   "recv": null,
+   "name": "Get",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"x\"",
+     "const": "x",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": true,
+   "deferred": false,
+   "file": "go.go",
+   "line": 64,
+   "function": "main.background",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Printf",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"pw=%s\"",
+     "const": "pw=%s",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "password",
+     "const": null,
+     "items": [],
+     "names": [
+      "password"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 5,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log/slog",
+   "recv": null,
+   "name": "Info",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"cfg\"",
+     "const": "cfg",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "cfg.Token",
+     "const": null,
+     "items": [],
+     "names": [
+      "cfg",
+      "Token"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 6,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "other",
+     "text": "passwordLength",
+     "const": null,
+     "items": [],
+     "names": [
+      "passwordLength"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 7,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "other",
+     "text": "passwordLen",
+     "const": null,
+     "items": [],
+     "names": [
+      "passwordLen"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 8,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "other",
+     "text": "tokenCount",
+     "const": null,
+     "items": [],
+     "names": [
+      "tokenCount"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 9,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "other",
+     "text": "passwordHash",
+     "const": null,
+     "items": [],
+     "names": [
+      "passwordHash"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 10,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "other",
+     "text": "secretValid",
+     "const": null,
+     "items": [],
+     "names": [
+      "secretValid"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 11,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "other",
+     "text": "apiKeyOk",
+     "const": null,
+     "items": [],
+     "names": [
+      "apiKeyOk"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 12,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "other",
+     "text": "tokenSet",
+     "const": null,
+     "items": [],
+     "names": [
+      "tokenSet"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 13,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "github.com/sirupsen/logrus",
+   "recv": "Entry",
+   "name": "Infof",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"t=%s\"",
+     "const": "t=%s",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "authToken",
+     "const": null,
+     "items": [],
+     "names": [
+      "authToken"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 15,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "log/slog",
+   "recv": null,
+   "name": "Info",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"login\"",
+     "const": "login",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"password\"",
+     "const": "password",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "pw",
+     "const": null,
+     "items": [],
+     "names": [
+      "pw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 16,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "other",
+     "text": "userID",
+     "const": null,
+     "items": [],
+     "names": [
+      "userID"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "\"x\"",
+     "const": "x",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 17,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log/slog",
+   "recv": "Logger",
+   "name": "Warn",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"c\"",
+     "const": "c",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "cookie",
+     "const": null,
+     "items": [],
+     "names": [
+      "req",
+      "Cookie"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 18,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "other",
+     "text": "passwordLen",
+     "const": null,
+     "items": [],
+     "names": [
+      "x",
+      "passwordLen"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 19,
+   "function": "main.f",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http/httputil",
+   "recv": null,
+   "name": "DumpRequest",
+   "args": [
+    {
+     "kind": "other",
+     "text": "r",
+     "const": null,
+     "items": [],
+     "names": [
+      "r"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "dump",
+    "_"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 22,
+   "function": "main.dump_a",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Printf",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"%s\"",
+     "const": "%s",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "string(dump)",
+     "const": null,
+     "items": [],
+     "names": [
+      "dump"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 23,
+   "function": "main.dump_a",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http/httputil",
+   "recv": null,
+   "name": "DumpRequestOut",
+   "args": [
+    {
+     "kind": "other",
+     "text": "r",
+     "const": null,
+     "items": [],
+     "names": [
+      "r"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "raw",
+    "err"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 25,
+   "function": "main.dump_b",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Printf",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"%s\"",
+     "const": "%s",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "raw",
+     "const": null,
+     "items": [],
+     "names": [
+      "raw"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 26,
+   "function": "main.dump_c",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http/httputil",
+   "recv": null,
+   "name": "DumpRequest",
+   "args": [
+    {
+     "kind": "other",
+     "text": "r",
+     "const": null,
+     "items": [],
+     "names": [
+      "r"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "d",
+    "_"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 28,
+   "function": "main.dump_d",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"x\"",
+     "const": "x",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 29,
+   "function": "main.dump_d",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http/httputil",
+   "recv": null,
+   "name": "DumpRequest",
+   "args": [
+    {
+     "kind": "other",
+     "text": "r",
+     "const": null,
+     "items": [],
+     "names": [
+      "r"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "dump",
+    "_"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "dump.go",
+   "line": 4,
+   "function": "main.dump1",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http/httputil",
+   "recv": null,
+   "name": "DumpRequest",
+   "args": [
+    {
+     "kind": "other",
+     "text": "r",
+     "const": null,
+     "items": [],
+     "names": [
+      "r"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "dump",
+    "_"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "dump.go",
+   "line": 9,
+   "function": "main.dump2",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "net/http/httputil",
+   "recv": null,
+   "name": "DumpRequest",
+   "args": [
+    {
+     "kind": "other",
+     "text": "r",
+     "const": null,
+     "items": [],
+     "names": [
+      "r"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "const",
+     "text": "true",
+     "const": true,
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [
+    "dump",
+    "_"
+   ],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 32,
+   "function": "main.dump_e",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Printf",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"%s\"",
+     "const": "%s",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    },
+    {
+     "kind": "other",
+     "text": "string(dump)",
+     "const": null,
+     "items": [],
+     "names": [
+      "dump"
+     ],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "logs.go",
+   "line": 33,
+   "function": "main.dump_e",
+   "closure_line": null,
+   "resolution": "name"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"denied\"",
+     "const": "denied",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "mw.go",
+   "line": 6,
+   "function": "main.AuthRequired",
+   "closure_line": 4,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"login failed\"",
+     "const": "login failed",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "login.go",
+   "line": 12,
+   "function": "main.LoginLogged",
+   "closure_line": null,
+   "resolution": "type"
+  },
+  {
+   "pkg": "log",
+   "recv": null,
+   "name": "Println",
+   "args": [
+    {
+     "kind": "const",
+     "text": "\"x\"",
+     "const": "x",
+     "items": [],
+     "names": [],
+     "type": null,
+     "error_text": false,
+     "returns": null,
+     "span": null
+    }
+   ],
+   "assigned_to": [],
+   "error_ignored": false,
+   "in_go": false,
+   "deferred": false,
+   "file": "routes.go",
+   "line": 13,
+   "function": "main.routes",
+   "closure_line": 12,
+   "resolution": "type"
+  }
+ ],
+ "composites": [],
+ "compares": [],
+ "assigns": []
+}

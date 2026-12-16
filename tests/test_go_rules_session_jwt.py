@@ -75,7 +75,7 @@ def test_the_watch_table_has_the_rows_these_rules_read():
     assert t.watch_call("bytes", None, "Equal")["rules"] == ["GO-SESS-003"]
     assert t.watch_call("strings", None, "Compare")
     for pkg in ("github.com/golang-jwt/jwt/v4", "github.com/golang-jwt/jwt/v5", "github.com/dgrijalva/jwt-go"):
-        assert t.watch_call(pkg, None, "ParseWithClaims")["rules"] == ["GO-JWT-001"]
+        assert t.watch_call(pkg, None, "ParseWithClaims")["rules"] == ["GO-JWT-001", "GO-ERR-001"]
         assert t.watch_call(pkg, "Parser", "ParseUnverified")
     assert t.watch_call("github.com/golang-jwt/jwt/v4", "MapClaims", "VerifyExpiresAt")
     assert t.watch_call("github.com/lestrrat-go/jwx/v2/jws", None, "WithInsecureNoSignature")

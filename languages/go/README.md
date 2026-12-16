@@ -399,3 +399,39 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
   `Timeout` is `REVIEW`. GO-RES-001: a `Server.ListenAndServe`, `ListenAndServeTLS`, `Serve` or `ServeTLS` call in a file with no
   `http.Server` composite fact (a zero value, `new(http.Server)`, a literal in another file) is `REVIEW` medium. `NewRequestWithContext` with a
   deadline context is out of scope and is not reported.
+
+## Error and logging rules (`rules_errors.py`)
+
+Same confidence rules as above (definite only for a type-resolved fact in a run that is not degraded). Web 2025 / 2021 /
+API: GO-ERR-001, 003 A10 / A04; GO-ERR-002 A10 / A05 / API8; GO-LOG-002, 003 A09 / A09. The log call rows are the taint
+table's `log` sinks, copied into `watch.calls` with the rules GO-LOG-002 and GO-LOG-003 (a test keeps the two lists in
+step). `watch.flows.login_words` (login, signin, logon, auth, session, token) is read by GO-LOG-003 and is the login
+vocabulary later rules reuse.
+
+- **GO-ERR-001** (medium) -- the error of `crypto/rand.Read`, `bcrypt.CompareHashAndPassword`, a JWT `Parse*`,
+  `(*sql.Tx).Commit`, `os.Chmod`, `os.Chown`, `(*tls.Conn).Handshake` and `(*sessions.Session).Save` assigned to `_` or
+  dropped (also in `defer` and `go`). The same calls with the error checked give nothing. A name-matched call is `REVIEW`.
+- **GO-ERR-002** (medium; low with a constant 4xx status) -- `http.Error`, gin `c.JSON`, `c.String`,
+  `c.AbortWithStatusJSON`, echo `c.JSON`, `c.String` and fiber `c.Status(n).JSON` / `SendString` with an argument that
+  carries error text (`err.Error()`, or `%v`/`%s` of an error), at any depth of a composite. A status from a variable
+  is medium. The front end does not read inside a named map literal such as `gin.H{...}`, so an argument whose source text
+  calls `.Error()` is reported as `REVIEW` when the producer did not flag it.
+- **GO-ERR-003** (medium) -- a `gin.New()` engine with no `gin.Recovery`, `CustomRecovery` or `RecoveryWithWriter` `Use`
+  on it, an echo engine with no `middleware.Recover` and a fiber app with no `recover.New` (`gin.Default()` is not
+  reported). Each engine is judged on its own, so a safe engine never hides another in the same module. A project
+  middleware counts as recovery when its body calls `recover()`. `REVIEW` when a middleware on the engine is not
+  readable, the recovery is conditional or only on a route group, the middleware list is incomplete, the engine has no
+  router fact, or recovery sits on an engine the scanner could not link to its constructor. A `go` statement in a route
+  handler (a function or an inline literal) whose function literal, or the project function it calls, has no
+  `recover()` (directly or through a deferred project function) is reported; a goroutine target whose body is not in
+  the project (`go lib.Do()`) is `REVIEW`. A watched call run directly by `go` is reported from its `in_go` fact. A
+  `go` statement in a function that is not a route handler is out of scope.
+- **GO-LOG-002** (medium) -- a log call with an argument whose names include a secret token (`password`, `token`,
+  `secret`, `cookie`, `authorization`, ...), unless the last token of that name is `length`, `len`, `count`, `hash`,
+  `valid`, `ok` or `set`. A key/value logger pair whose key is a secret word (`slog.Info("x", "password", pw)`) is
+  `REVIEW`. `httputil.DumpRequest` and `DumpRequestOut` whose result is passed to a log call in the same function are
+  reported at the dump; a result used on a line that looks like a logger the scanner does not model is `REVIEW`.
+- **GO-LOG-003** (low, always `REVIEW`) -- a project middleware classified `denies` whose function has no log call
+  fact, and a login handler (route path or handler name in `login_words`) that denies with 401 or 403 (a `denies`
+  handler, or the status in its source) and has no log call fact in it. A library middleware is not reported; an inline
+  or unreadable middleware is. The log call may be made by a function the handler calls.

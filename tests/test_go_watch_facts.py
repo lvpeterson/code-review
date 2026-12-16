@@ -26,7 +26,7 @@ def _doc(tmp_path, src=None, files=None, rows=()):
         _write(tmp_path, name, text)
     if rows:
         t = load_tables()
-        extra = dataclasses.replace(t, watch={**t.watch, "calls": t.watch["calls"] + list(rows)})
+        extra = dataclasses.replace(t, watch={**t.watch, "calls": list(rows)})     # only the test's rows: the shipped table grows
         frontend_ts.load_tables = lambda: extra
     try:
         doc = extract_facts(tmp_path)
@@ -197,7 +197,7 @@ def test_error_text(tmp_path, expr, want):
     d = _doc(tmp_path, HEAD + 'import (\n\t"fmt"\n\t"net/http"\n\t"strconv"\n\t"strings"\n)\n\nvar format = os()\nvar name = "n"\n'
              'var _, _, _ = strconv.Itoa, fmt.Sprint, strings.ToLower\nfunc os() string { return "" }\n'
              'func h(w http.ResponseWriter, err error) {\n\thttp.Error(w, ' + expr + ', 500)\n}\n')
-    (c,) = _calls(d, "Error")
+    (c,) = [c for c in _calls(d, "Error") if c["pkg"] == "net/http"]    # a name match also finds the logger rows
     assert c["args"][1]["error_text"] is want
     assert not c["args"][0]["error_text"] and not c["args"][2]["error_text"]
 

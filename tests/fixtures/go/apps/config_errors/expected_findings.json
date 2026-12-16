@@ -1,0 +1,68 @@
+[
+ {
+  "rule": "GO-ERR-001",
+  "file": "main.go",
+  "line": 20,
+  "confidence": null
+ },
+ {
+  "rule": "GO-ERR-001",
+  "file": "main.go",
+  "line": 21,
+  "confidence": null
+ },
+ {
+  "rule": "GO-ERR-001",
+  "file": "main.go",
+  "line": 28,
+  "confidence": null
+ },
+ {
+  "rule": "GO-ERR-002",
+  "file": "main.go",
+  "line": 35,
+  "confidence": null
+ },
+ {
+  "rule": "GO-ERR-003",
+  "file": "main.go",
+  "line": 42,
+  "confidence": null
+ },
+ {
+  "rule": "GO-ERR-003",
+  "file": "main.go",
+  "line": 83,
+  "confidence": null
+ },
+ {
+  "rule": "GO-ERR-003",
+  "file": "main.go",
+  "line": 98,
+  "confidence": null
+ },
+ {
+  "rule": "GO-LOG-002",
+  "file": "main.go",
+  "line": 53,
+  "confidence": null
+ },
+ {
+  "rule": "GO-LOG-002",
+  "file": "main.go",
+  "line": 76,
+  "confidence": null
+ },
+ {
+  "rule": "GO-LOG-003",
+  "file": "main.go",
+  "line": 61,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-LOG-003",
+  "file": "main.go",
+  "line": 65,
+  "confidence": "REVIEW"
+ }
+]
