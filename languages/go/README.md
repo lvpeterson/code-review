@@ -455,25 +455,30 @@ subpackages, or an import path, `#` and one symbol. GO-RES-005 reads it, and the
   (`StaticFile`, `Static`, echo `File`, `http.ServeFile`, `http.FileServer`) of a file named `swagger*` or `openapi*`
   (`.json`, `.yaml`, `.yml`) or of a directory in the repository that holds one. Medium when the route's auth is
   `unprotected`; low `REVIEW` when it is `unknown`, when no route covers the call (a gin `StaticFile` registers none), or when
-  the directory is not in the repository and is named like documentation (`docs`, `swagger`, `spec`); nothing when
-  `protected`. The documentation handler itself is left out of the chain the auth verdict is made from.
+  the directory is not in the repository (named like documentation or not: "check it does not serve API docs or
+  specs"); nothing when `protected`, and nothing for a directory in the repository that holds no spec file. The documentation handler itself is left out of the chain the auth verdict is made from.
 - **GO-INV-003** (low, always `REVIEW`) -- two or more `/vN` path segments (full path, so a group prefix counts) under one
   prefix that share a path with the same shape (parameter names ignored). One finding per older version, at its first shared
   route, that names the newer versions.
 - **GO-INV-004** (low) -- a `reflection.Register` or `RegisterV1` call.
 - **GO-RES-002** (medium; low on echo) -- per route: the handler (a function, an inline literal, or `x` of
   `http.HandlerFunc(x)`) or a project function it calls (three levels, by name) reads the body with `io.ReadAll`,
-  `ioutil.ReadAll` or `json.NewDecoder` on an argument that ends in `.Body`, or calls `ParseMultipartForm` with a constant
+  `ioutil.ReadAll` or `json.NewDecoder` on a `.Body` of the handler's request (the `*http.Request` parameter, or `c.Request` / `c.Request()` of a gin or echo
+  context; a `.Body` of a response the code fetched with `http.Get`, `Do` and the like is ignored, and one whose receiver
+  cannot be tied to the request is low `REVIEW`), or calls `ParseMultipartForm` with a constant
   over 32 MiB (a size that is not a constant is `REVIEW`), and nothing on the way limits it: no `http.MaxBytesReader` call in
   the handler or in a callee named once, no `http.MaxBytesHandler`, echo `middleware.BodyLimit`, gin-contrib `size` or
   project middleware that calls `MaxBytesReader` in the route's chain, root wrapper or registration. A middleware that cannot
-  be read, an incomplete chain, or a callee name that matches several functions makes the finding `REVIEW`. A handler that
+  be read, an incomplete chain, a callee name that matches several functions, or a search that hit its cap (three levels,
+  60 functions: a name with more candidates than the budget left is not followed) makes the finding `REVIEW`; a handler whose
+  search was cut off with no read seen is `REVIEW` too. A handler that
   cannot be resolved (a variable, a call result) on a route that takes a body is `REVIEW`, never skipped; documentation
   mounts are not judged. A gin engine `MaxMultipartMemory` over 32 MiB and a fiber `Config.BodyLimit` over 32 MiB are
   reported (a value that is not a constant is `REVIEW`); the front end emits no gin assignment fact, so the assignment is read
   from the source of every file that imports gin and is `REVIEW`. Not read: gin `Bind*`/`ShouldBind*`, echo `Bind`, fiber
   `BodyParser` and other helpers that read the body inside a library.
-- **GO-RES-005** (low, one per scan) -- the project has routes, at least one `protected`, and no limiter in any middleware
-  chain, import, call fact, or project function named like one (`rate limit`, `throttle`, `limiter`). Reported at the first
-  protected route. `REVIEW` in a degraded run or when a middleware could not be read.
+- **GO-RES-005** (low, one per scan) -- the project has routes, at least one `protected`, and no limiter of the table in any
+  middleware chain, import or call fact. A middleware of a chain named like one (`rate limit`, `throttle`, `limiter`) makes
+  it `REVIEW`; a project function with such a name that no chain uses suppresses nothing. Reported at the first protected
+  route. `REVIEW` in a degraded run or when a middleware could not be read.
 

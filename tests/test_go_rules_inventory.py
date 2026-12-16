@@ -6,7 +6,9 @@ reads the findings at one place of that app, or edits the facts first (a name-ma
 with no auth) and checks the findings that follow.
 """
 import json
+import re
 import shutil
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,7 +16,7 @@ import pytest
 
 from languages.go import frontend_ts, model as go_model, rules_inventory
 from languages.go.analyzers import PROJECT_CHECKS
-from languages.go.facts import load_facts
+from languages.go.facts import Function, load_facts
 from languages.go.model import GoModel
 from languages.go.tables import load_tables
 
@@ -213,11 +215,19 @@ def test_inv002_a_static_mount_of_a_missing_documentation_directory_is_low_revie
     one(_with(edit), "main.go", 69, "GO-INV-002", "REVIEW", "low")
 
 
-def test_inv002_a_static_mount_of_another_missing_directory_is_not_reported():
+def test_inv002_a_static_mount_of_another_missing_directory_is_low_review():
     def edit(facts):
         facts.calls = [replace(c, args=[replace(c.args[0], text='http.Dir("/srv/images")')]) if c.name == "FileServer" else c
                        for c in facts.calls]
-    none_at(_with(edit), "main.go", 69, "GO-INV-002")
+    got = one(_with(edit), "main.go", 69, "GO-INV-002", "REVIEW", "low")
+    assert "not in the repo" in got.description
+
+
+def test_inv002_a_static_mount_of_a_directory_from_a_variable_is_low_review():
+    def edit(facts):
+        facts.calls = [replace(c, args=[replace(c.args[0], text="http.Dir(staticRoot)")]) if c.name == "FileServer" else c
+                       for c in facts.calls]
+    one(_with(edit), "main.go", 69, "GO-INV-002", "REVIEW", "low")
 
 
 @pytest.mark.parametrize("pkg,name", [("github.com/swaggo/echo-swagger", "WrapHandler"),
@@ -506,11 +516,20 @@ def test_res005_the_echo_rate_limiter_symbol_gives_nothing(tmp_path):
     assert not [f for f in _with(root=app) if f.check_id == "GO-RES-005"]
 
 
-def test_res005_a_project_function_named_like_a_limiter_gives_nothing():
+def test_res005_an_unused_project_function_named_like_a_limiter_suppresses_nothing():
     def edit(facts):
         fn = next(iter(facts.functions.values()))
-        facts.functions["x.rateLimit"] = replace(fn, id="x.rateLimit", name="rateLimit")
-    assert not [f for f in _with(edit) if f.check_id == "GO-RES-005"]
+        facts.functions["x.rateLimitHeader"] = replace(fn, id="x.rateLimitHeader", name="rateLimitHeader")
+    got = [f for f in _with(edit) if f.check_id == "GO-RES-005"]
+    assert len(got) == 1 and got[0].confidence is None and got[0].severity == "low"
+
+
+def test_res005_a_project_middleware_named_like_a_limiter_in_a_chain_is_review():
+    def edit(facts):
+        ref = replace(facts.middleware_uses[0].middleware, name="throttle", import_path=None, symbol=None)
+        facts.middleware_uses.append(replace(facts.middleware_uses[0], router="r5", middleware=ref))
+    got = [f for f in _with(edit) if f.check_id == "GO-RES-005"]
+    assert len(got) == 1 and got[0].confidence == "REVIEW" and got[0].severity == "low"
 
 
 def test_res005_a_middleware_that_cannot_be_read_makes_the_finding_review():
@@ -564,3 +583,101 @@ def test_res002_a_wrapped_handler_with_no_limit_is_resolved_and_reported(tmp_pat
         facts.calls = [c for c in facts.calls if not (c.name == "MaxBytesHandler" and c.line == 67)]
         facts.routes = [replace(r, middleware=[]) if r.line == 67 else r for r in facts.routes]
     one(_with(edit, root=root), "main.go", 67, "GO-RES-002", None, "medium")
+
+
+# -- fix round 1: bounded callee search, request-only body reads -----------------------------------------------
+HEAD = 'package main\n\nimport (\n\t"io"\n\t"net/http"\n)\n\n'
+
+
+def _synthetic(tmp_path, handlers, extra="", edit=None):
+    """A model whose handlers are the given (name, source) pairs of one file; every handler is a POST route."""
+    (tmp_path / "go.mod").write_text("module x\n", encoding="utf-8")
+    text = HEAD + extra
+    facts = _facts()
+    base = next(r for r in facts.routes if r.line == 60)
+    ioread = next(c for c in facts.calls if c.name == "ReadAll")
+    facts.routes, facts.functions, facts.calls = [], {}, []
+    for name, src in handlers:
+        start = text.count("\n") + 1
+        text += src + "\n"
+        end = text.count("\n")
+        fid = f"x.{name}"
+        name = name.partition("#")[0]
+        facts.functions[fid] = Function(id=fid, name=name, receiver=None, file="big.go",
+                                                start_line=start, end_line=end, body=src)
+        for i, ln in enumerate(src.split("\n")):
+            m = re.search(r"((?:io|ioutil)\.ReadAll|json\.NewDecoder)\(([^()]*(?:\([^()]*\))?[^()]*)\)", ln)
+            if m:
+                pkg = {"io": "io", "ioutil": "io/ioutil", "json": "encoding/json"}[m.group(1).split(".")[0]]
+                facts.calls.append(replace(ioread, pkg=pkg, name=m.group(1).split(".")[1], file="big.go",
+                                           line=start + i, args=[replace(ioread.args[0], text=m.group(2))]))
+        if name.startswith("h"):
+            facts.routes.append(replace(base, handler=fid, handler_name=name, file="big.go", line=start,
+                                        methods=["POST"], resolution="type"))
+    (tmp_path / "big.go").write_text(text, encoding="utf-8")
+    if edit:
+        edit(facts)
+    return GoModel(root=tmp_path, facts=facts, degraded=None)
+
+
+def _res002(model):
+    return [f for f in rules_inventory.check_project(model) if f.check_id == "GO-RES-002" and f.file == "big.go"]
+
+
+def _handler(name, body, sig="w http.ResponseWriter, r *http.Request"):
+    return (name, f"func {name}({sig}) {{\n" + "".join(f"\t{ln}\n" for ln in body) + "}")
+
+
+def test_res002_a_callee_name_with_hundreds_of_candidates_is_bounded_and_review(tmp_path, monkeypatch):
+    calls = []
+    real = rules_inventory._function_region
+    monkeypatch.setattr(rules_inventory, "_function_region", lambda m, f: calls.append(f.id) or real(m, f))
+    handlers = [(f"Get#{i}", "func Get() {}") for i in range(500)]
+    handlers += [_handler(f"h{i}", ["Get()", "io.ReadAll(r.Body)"]) for i in range(200)]
+    model = _synthetic(tmp_path, handlers)
+    t = time.perf_counter()
+    got = _res002(model)
+    took = time.perf_counter() - t
+    assert took < 2, took
+    assert len(calls) <= 500, len(calls)       # the 500 candidates are not expanded once per route
+    assert len(got) == 200 and all(f.confidence == "REVIEW" for f in got)
+
+
+def test_res002_a_body_read_below_the_depth_cap_is_review(tmp_path):
+    handlers = [("d4", "func d4(r *http.Request) { io.ReadAll(r.Body) }"), ("d3", "func d3(r *http.Request) { d4(r) }"),
+                ("d2", "func d2(r *http.Request) { d3(r) }"), ("d1", "func d1(r *http.Request) { d2(r) }"),
+                _handler("h1", ["d1(r)"])]
+    got = _res002(_synthetic(tmp_path, handlers))
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+
+
+def test_res002_a_limit_below_the_depth_cap_with_a_read_above_it_is_review_not_limited(tmp_path):
+    handlers = [("d4", "func d4(w http.ResponseWriter, r *http.Request) { r.Body = http.MaxBytesReader(w, r.Body, 1) }"),
+                ("d3", "func d3(w http.ResponseWriter, r *http.Request) { d4(w, r) }"),
+                ("d2", "func d2(w http.ResponseWriter, r *http.Request) { d3(w, r) }"),
+                ("d1", "func d1(w http.ResponseWriter, r *http.Request) { d2(w, r) }"),
+                _handler("h1", ["io.ReadAll(r.Body)", "d1(w, r)"])]
+
+    def edit(facts):
+        base = next(c for c in facts.calls if c.name == "ReadAll")
+        d4 = facts.functions["x.d4"]
+        facts.calls.append(replace(base, pkg="net/http", name="MaxBytesReader", file="big.go", line=d4.start_line))
+    got = _res002(_synthetic(tmp_path, handlers, edit=edit))
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+
+
+def test_res002_a_read_of_an_outbound_response_body_is_not_reported(tmp_path):
+    h = _handler("h1", ["resp, _ := http.Get(u)", "io.ReadAll(resp.Body)"])
+    assert not _res002(_synthetic(tmp_path, [h]))
+
+
+def test_res002_a_read_of_a_body_with_an_unknown_receiver_is_low_review(tmp_path):
+    h = _handler("h1", ["io.ReadAll(thing.Body)"])
+    got = _res002(_synthetic(tmp_path, [h]))
+    assert len(got) == 1 and got[0].confidence == "REVIEW" and got[0].severity == "low"
+
+
+def test_res002_a_read_of_the_renamed_request_parameter_is_reported(tmp_path):
+    h = _handler("h1", ["io.ReadAll(req.Body)"], sig="w http.ResponseWriter, req *http.Request")
+    got = _res002(_synthetic(tmp_path, [h]))
+    assert len(got) == 1 and got[0].confidence is None and got[0].severity == "medium"

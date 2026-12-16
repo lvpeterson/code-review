@@ -154,7 +154,8 @@ def _spec_in_dir(root: str) -> bool:
 
 def _mount_state(model: GoModel, c: CallFact) -> str:
     """``spec`` when the mount serves an API description (a file named like one, or a directory that holds one),
-    ``maybe`` when it may (a directory that is not in the repository and is named like documentation), else ``no``."""
+    ``maybe`` when it may (a directory that is not in the repository and is named like documentation), ``missing``
+    (a directory that is not in the repository and is not named like documentation), else ``no``."""
     strings = _strings(c)
     if any(_SPEC_FILE.match(posixpath.basename(s)) for s in strings):
         return "spec"
@@ -174,7 +175,7 @@ def _mount_state(model: GoModel, c: CallFact) -> str:
                 break
     if dirs_seen:
         return "no"
-    return "maybe" if _DOCS_WORD.search(" ".join(a.text for a in c.args)) else "no"
+    return "maybe" if _DOCS_WORD.search(" ".join(a.text for a in c.args)) else "missing"
 
 
 def _docs_ref(ref: MiddlewareRef) -> bool:
@@ -208,6 +209,14 @@ def _check_docs(model: GoModel) -> list[Finding]:
         seen.add((c.file, c.line))
         rf = _route_at(model, c.file, c.line)
         call_conf = _surely(c, model)
+        if state == "missing":
+            out.append(watch.finding(
+                "GO-INV-002", "low", "static directory not in the repository",
+                f"`{_api(c)}` serves a directory that is not in the repository (static directory not in the repo), "
+                "so the scanner cannot see what it holds. Check it does not serve API docs or specs, and put the "
+                "route behind authentication if it does. It is REVIEW because the directory was not found.",
+                c, REVIEW))
+            continue
         if state == "maybe":
             out.append(watch.finding(
                 "GO-INV-002", "low", "API documentation may be served",
@@ -320,15 +329,38 @@ def _calls_in(calls: list[CallFact], file: str, start: int, end: int) -> list[Ca
     return [c for c in calls if c.file == file and start <= c.line <= end]
 
 
-def _body_arg(c: CallFact) -> bool:
-    return bool(c.args) and c.args[0].text.strip().endswith(".Body")
+_REQ_PARAM = re.compile(r"\b([A-Za-z_]\w*)\s+\*\s*http\s*\.\s*Request\b")
+_CTX_PARAM = re.compile(r"\b([A-Za-z_]\w*)\s+(?:\*\s*gin\s*\.\s*Context|echo\s*\.\s*Context)\b")
+_REQ_OF_CTX = re.compile(r"^([A-Za-z_]\w*)\s*\.\s*Request(?:\s*\(\s*\))?$")
+_OUTBOUND = r"\s*(?:,\s*[A-Za-z_]\w*\s*)?:?=\s*[\w.\[\]]*?\.(?:Do|Get|Post|Head|PostForm)\s*\("
+
+
+def _body_receiver(c: CallFact) -> str | None:
+    """The text before ``.Body`` of the first argument, or None when the argument is not a ``.Body`` read."""
+    if not c.args:
+        return None
+    t = c.args[0].text.strip()
+    return t[:-5].strip() if t.endswith(".Body") and len(t) > 5 else None
+
+
+def _receiver_kind(text: str, recv: str) -> str:
+    """``request`` (the handler's own request), ``outbound`` (a response the code fetched) or ``unknown``."""
+    if recv in set(_REQ_PARAM.findall(text)):
+        return "request"
+    m = _REQ_OF_CTX.match(recv)
+    if m and m.group(1) in set(_CTX_PARAM.findall(text)):
+        return "request"
+    if re.fullmatch(r"[A-Za-z_]\w*", recv) and re.search(r"(?:^|[\s;{])" + re.escape(recv) + _OUTBOUND, text, re.M):
+        return "outbound"
+    return "unknown"
 
 
 @dataclass
 class _Reach:
     regions: list[_Region]
     unique: list[_Region]           # the regions a limit may be read from: the handler and the callees named once
-    ambiguous: bool                 # a callee name matches more than one project function
+    ambiguous: bool                 # a callee name matches more than one project function (or too many to follow)
+    truncated: bool = False         # the search stopped at its depth or size cap with callees left unread
 
 
 def _by_name(model: GoModel) -> dict[str, list[Function]]:
@@ -340,33 +372,104 @@ def _by_name(model: GoModel) -> dict[str, list[Function]]:
     return model.cache["inv_names"]
 
 
+def _fn_region(model: GoModel, f: Function) -> _Region | None:
+    cache = model.cache.setdefault("inv_fregion", {})
+    if f.id not in cache:
+        cache[f.id] = _function_region(model, f)
+    return cache[f.id]
+
+
+def _call_names(model: GoModel, reg: _Region) -> list[str]:
+    cache = model.cache.setdefault("inv_callnames", {})
+    key = (reg.file, reg.start, reg.end)
+    if key not in cache:
+        cache[key] = list(dict.fromkeys(m.group(1) for m in _FUNC_CALL.finditer(reg.text)))
+    return cache[key]
+
+
 def _reach(model: GoModel, start: _Region, own: Function | None) -> _Reach:
-    """The handler's region and the project functions it calls, up to three levels down (by name)."""
+    """The handler's region and the project functions it calls, up to three levels down (by name). The search is
+    bounded: a name with more candidates than the budget left is not followed (the handler becomes ambiguous), and a
+    callee left unread at the depth cap marks the result as truncated, so the caller can say REVIEW."""
     names = _by_name(model)
     regions, unique = [start], [start]
-    ambiguous = False
+    ambiguous = truncated = False
     seen = {own.id} if own is not None else set()
     todo = [(start, 0, True)]
-    while todo and len(regions) < _MAX_REGIONS:
+    while todo:
         reg, depth, certain = todo.pop()
-        if depth >= 3:
-            continue
-        for name in dict.fromkeys(m.group(1) for m in _FUNC_CALL.finditer(reg.text)):
+        for name in _call_names(model, reg):
             cands = [f for f in names.get(name, []) if f.id not in seen]
             if not cands:
+                continue
+            if depth >= 3:
+                truncated = True
+                break
+            if len(cands) > _MAX_REGIONS - len(regions):
+                ambiguous = truncated = True
                 continue
             sure = certain and len(names[name]) == 1
             ambiguous = ambiguous or len(names[name]) > 1
             for f in cands:
                 seen.add(f.id)
-                sub = _function_region(model, f)
+                sub = _fn_region(model, f)
                 if sub is None:
+                    truncated = True
                     continue
                 regions.append(sub)
                 if sure:
                     unique.append(sub)
                 todo.append((sub, depth + 1, sure))
-    return _Reach(regions, unique, ambiguous)
+    return _Reach(regions, unique, ambiguous, truncated)
+
+
+class _Scan:
+    """The calls of one scan indexed by file, and per region the calls found in it (computed once per region)."""
+
+    def __init__(self, model: GoModel, reads: list[CallFact], limits: list[CallFact]):
+        self.model = model
+        self.reads = self._index(reads)
+        self.limits = self._index(limits)
+        self._limit_memo: dict[tuple, bool] = {}
+        self._read_memo: dict[tuple, tuple[list[CallFact], list[CallFact]]] = {}
+
+    @staticmethod
+    def _index(calls: list[CallFact]) -> dict[str, list[CallFact]]:
+        out: dict[str, list[CallFact]] = {}
+        for c in calls:
+            out.setdefault(c.file, []).append(c)
+        return out
+
+    @staticmethod
+    def _within(idx: dict[str, list[CallFact]], r: _Region) -> list[CallFact]:
+        return [c for c in idx.get(r.file, ()) if r.start <= c.line <= r.end]
+
+    def limited(self, r: _Region) -> bool:
+        key = (r.file, r.start, r.end)
+        if key not in self._limit_memo:
+            self._limit_memo[key] = bool(self._within(self.limits, r))
+        return self._limit_memo[key]
+
+    def read_in(self, r: _Region) -> tuple[list[CallFact], list[CallFact]]:
+        """(reads of the request body, reads of a ``.Body`` that cannot be tied to the request) in the region; a
+        ``.Body`` of an outbound response is left out."""
+        key = (r.file, r.start, r.end)
+        if key not in self._read_memo:
+            req, unknown = [], []
+            for c in self._within(self.reads, r):
+                if c.name == "ParseMultipartForm":
+                    req.append(c)
+                    continue
+                recv = _body_receiver(c)
+                if recv is None:
+                    continue
+                kind = _receiver_kind(r.text, recv)
+                if kind == "request":
+                    req.append(c)
+                elif kind == "unknown":
+                    unknown.append(c)
+            self._read_memo[key] = (req, unknown)
+        return self._read_memo[key]
 
 
 def _ref_limits(model: GoModel, ref: MiddlewareRef, limits: list[CallFact]) -> str:
@@ -402,6 +505,7 @@ def _check_bodies(model: GoModel) -> list[Finding]:
              or (c.recv == "Request" and c.name == "ParseMultipartForm" and _is(c.pkg, "net/http"))]
     limits = [c for c in calls if _in_limit(c.pkg, _LIMIT_CALLS, c.name)]
     docs = calls_for(model, "GO-INV-002")
+    scan = _Scan(model, [c for c in reads if c.name == "ParseMultipartForm" or _body_receiver(c) is not None], limits)
     out: list[Finding] = []
     for rf in _routes(model):
         if _doc_call_on(model, rf, docs):
@@ -426,12 +530,18 @@ def _check_bodies(model: GoModel) -> list[Finding]:
             continue
         own = model.facts.functions.get(rf.handler) if rf.handler else None
         reach = _reach(model, region, own)
-        if any(_calls_in(limits, r.file, r.start, r.end) for r in reach.unique):
+        if any(scan.limited(r) for r in reach.unique):
             continue
-        found = [c for r in reach.regions for c in _calls_in(reads, r.file, r.start, r.end)
-                 if c.name == "ParseMultipartForm" or _body_arg(c)]
+        req: dict[tuple, CallFact] = {}
+        unk: dict[tuple, CallFact] = {}
+        for r in reach.regions:
+            got_req, got_unk = scan.read_in(r)
+            for c in got_req:
+                req.setdefault((c.file, c.line, c.name), c)
+            for c in got_unk:
+                unk.setdefault((c.file, c.line, c.name), c)
         bad, why = [], []
-        for c in {(c.file, c.line, c.name): c for c in found}.values():
+        for c in req.values():
             if c.name == "ParseMultipartForm":
                 n = _num(c.args[0]) if c.args else None
                 if n is not None and n <= MIB32:
@@ -439,9 +549,20 @@ def _check_bodies(model: GoModel) -> list[Finding]:
                 if n is None:
                     why.append(f"the size passed to `{_api(c)}` at {c.file}:{c.line} is not a constant")
             bad.append(c)
+        unknown_only = not bad and bool(unk)
+        if unknown_only:
+            bad = list(unk.values())
+            why.append("the receiver of `.Body` could not be tied to the handler's request")
         if not bad:
+            if reach.truncated and (rf.methods is None or _BODY_METHODS & {m.upper() for m in rf.methods}):
+                out.append(watch.finding(
+                    "GO-RES-002", sev, "handler call tree too deep to check: request body size not checked",
+                    f"The handler of `{full_path(rf, model.facts)}` calls functions of the project that the scanner "
+                    "did not follow to the end (the search is bounded), so it did not see whether a body is read "
+                    "or limited below. Check that the handler caps the request body with `http.MaxBytesReader`. "
+                    "It is REVIEW because the search stopped at its depth or size cap.", rf, REVIEW))
             continue
-        conf = REVIEW if (_degraded(model) or notes or reach.ambiguous or why
+        conf = REVIEW if (_degraded(model) or notes or reach.ambiguous or reach.truncated or why
                           or any(c.resolution != "type" for c in bad)) else None
         if _degraded(model):
             why.append("the run is degraded")
@@ -449,12 +570,15 @@ def _check_bodies(model: GoModel) -> list[Finding]:
             why += notes
         if reach.ambiguous:
             why.append("a function the handler calls matches more than one function of the project")
+        if reach.truncated:
+            why.append("the search of the functions the handler calls stopped at its depth or size cap, so a limit "
+                       "may sit below it")
         if any(c.resolution != "type" for c in bad):
             why.append("a read was matched by name only")
         shown = ", ".join(f"`{_api(c)}({c.args[0].text if c.args else ''})` at {c.file}:{c.line}" for c in bad[:3])
         lead = "no body limit middleware is on the route" if rf.framework != "echo" else "no `middleware.BodyLimit` is on the route"
         out.append(watch.finding(
-            "GO-RES-002", sev, "request body read with no size limit",
+            "GO-RES-002", "low" if unknown_only else sev, "request body read with no size limit",
             f"The handler of `{full_path(rf, model.facts)}` reads the request body ({shown}), {lead} and the handler "
             "calls no `http.MaxBytesReader` or `http.MaxBytesHandler`, so a client can send a body as large as it "
             "likes and use up memory. Wrap the body with `http.MaxBytesReader` before reading it."
@@ -581,24 +705,29 @@ def _all_refs(model: GoModel) -> list[MiddlewareRef]:
     return refs
 
 
-def _has_limiter(model: GoModel) -> bool:
+def _has_limiter(model: GoModel) -> str:
+    """``yes`` when a limiter of the table is used (a middleware, a call or an import), ``name`` when only a middleware
+    of a route chain is named like one, else ``no``. A project function named like a limiter that no chain uses
+    counts for nothing."""
     for ref in _all_refs(model):
-        if _limiter_path(ref.import_path, ref.symbol) or _LIMITER_NAME.search(ref.name):
-            return True
-    if any(_LIMITER_NAME.search(f.name) for f in model.facts.functions.values()):
-        return True
+        if _limiter_path(ref.import_path, ref.symbol):
+            return "yes"
     if any(_limiter_path(c.pkg) for c in model.facts.calls):
-        return True
+        return "yes"
     symbols = [(e, s) for e, s in _limiter_entries() if s]
     for file, line, alias, path in _imports(model):
         if _limiter_path(path):
-            return True
+            return "yes"
         for entry, sym in symbols:
             if entry in pkg_candidates(path):
                 name = alias or [p for p in path.split("/") if not re.fullmatch(r"v\d+", p)][-1]
                 if re.search(r"\b" + re.escape(name) + r"\s*\.\s*" + re.escape(sym) + r"\b", _go_text(model, file)):
-                    return True
-    return False
+                    return "yes"
+    for ref in _all_refs(model):
+        fn = model.facts.functions.get(ref.function) if ref.function else None
+        if _LIMITER_NAME.search(ref.name) or (fn is not None and _LIMITER_NAME.search(fn.name)):
+            return "name"
+    return "no"
 
 
 def _check_rate_limit(model: GoModel) -> list[Finding]:
@@ -607,12 +736,15 @@ def _check_rate_limit(model: GoModel) -> list[Finding]:
         return []
     tables = load_tables()
     protected = [rf for rf in routes if resolve(rf, model.facts, tables).state == "protected"]
-    if not protected or _has_limiter(model):
+    state = _has_limiter(model) if protected else "yes"
+    if state == "yes":
         return []
     unreadable = any(r.function is None and r.import_path is None for r in _all_refs(model))
-    conf = REVIEW if _degraded(model) or unreadable else None
+    conf = REVIEW if _degraded(model) or unreadable or state == "name" else None
     rf = protected[0]
-    why = "the run is degraded" if _degraded(model) else "a middleware could not be read and may be a rate limiter"
+    why = ("the run is degraded" if _degraded(model) else
+           "a middleware of a route chain is named like a rate limiter and the scanner did not confirm that it limits"
+           if state == "name" else "a middleware could not be read and may be a rate limiter")
     return [watch.finding(
         "GO-RES-005", "low", "no rate limiting found",
         f"The project has {len(routes)} route(s), {len(protected)} of them behind authentication, and no rate "
