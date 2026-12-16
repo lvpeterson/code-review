@@ -1,0 +1,796 @@
+"""Go server and framework configuration rules over the watch facts and a few repo files: GO-CFG-001..006 (debug
+mode, CORS, profiling endpoints, plaintext listeners, security headers, gRPC transport) and GO-RES-001, GO-RES-003
+(server timeouts, outbound HTTP timeouts).
+
+Same confidence rule as the other config rules (``watch.confidence``): definite only when the type checker resolved
+the fact or the deciding value is a literal written at that spot in a run that is not degraded. A value the scanner
+cannot resolve (a variable origin list, a variable listener address, a named option, an option list passed as
+``opts...``) is ``"REVIEW"``, never "safe". Module-wide facts (a header set somewhere, a cookie set somewhere) are read
+per Go module, the deepest ``go.mod`` directory that owns the file.
+"""
+from __future__ import annotations
+
+import os
+import posixpath
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from core.models import Finding
+from languages.go import watch
+from languages.go.watch import calls_for, composites_for
+from languages.go.auth import resolve
+from languages.go.facts import CallFact, CompositeFact, Value
+from languages.go.files import iter_go_files
+from languages.go.model import GoModel, _owner
+from languages.go.rules_crypto import _bool, _num
+from languages.go.tables import load_tables, pkg_candidates
+
+REVIEW = watch.REVIEW
+_MAX_BYTES = 1024 * 1024
+
+GIN, ECHO, FIBER = "github.com/gin-gonic/gin", "github.com/labstack/echo", "github.com/gofiber/fiber"
+GRPC = "google.golang.org/grpc"
+
+
+@dataclass(frozen=True)
+class _At:
+    """A place in a file for a finding that has no fact of its own (an import)."""
+    file: str
+    line: int
+
+
+def _is(pkg: str | None, base: str) -> bool:
+    return bool(pkg) and base in pkg_candidates(pkg)
+
+
+def _degraded(model: GoModel) -> bool:
+    return bool(model.degraded)
+
+
+def _module(model: GoModel, file: str) -> str:
+    return _owner(file, [m.dir for m in model.facts.modules]) or "."
+
+
+def _dir(file: str) -> str:
+    return posixpath.dirname(file) or "."
+
+
+def _read(path: Path) -> str | None:
+    try:
+        if path.stat().st_size > _MAX_BYTES:
+            return None
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _surely(fact, model: GoModel) -> str | None:
+    """None when the fact itself settles it (type-resolved, run not degraded), else REVIEW. For a decision that rests
+    on what a fact says exists (a call, a missing field) rather than on a value."""
+    return None if fact.resolution == "type" and not _degraded(model) else REVIEW
+
+
+def _both(*confs: str | None) -> str | None:
+    return REVIEW if any(c == REVIEW for c in confs) else None
+
+
+def _why(conf: str | None, reason: str) -> str:
+    return f" It is REVIEW because {reason}." if conf == REVIEW else ""
+
+
+# -- repo files and sources ---------------------------------------------------------------------------------------------
+def _repo_texts(model: GoModel) -> list[str]:
+    """Dockerfile*, *.env, Makefile, *.yaml and *.yml at the repo root and in deploy/, each at most 1 MiB."""
+    if "cfg_repo" in model.cache:
+        return model.cache["cfg_repo"]
+    out: list[str] = []
+    for d in (model.root, model.root / "deploy"):
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            if not (n.startswith("Dockerfile") or n.endswith((".env", ".yaml", ".yml")) or n == "Makefile"):
+                continue
+            p = d / n
+            if p.is_file():
+                text = _read(p)
+                if text is not None:
+                    out.append(text)
+    model.cache["cfg_repo"] = out
+    return out
+
+
+def _go_text(model: GoModel, rel: str) -> str:
+    cache = model.cache.setdefault("cfg_src", {})
+    if rel not in cache:
+        cache[rel] = _read(model.root / rel) or ""
+    return cache[rel]
+
+
+def _is_main_dir(model: GoModel, d: str) -> bool:
+    """True when a non-test file of the directory declares ``package main``."""
+    cache = model.cache.setdefault("cfg_main", {})
+    if d not in cache:
+        found = False
+        base = model.root / d
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            names = []
+        for n in names:
+            if n.endswith(".go") and not n.endswith("_test.go") and (base / n).is_file():
+                if re.search(r"(?m)^package\s+main\b", _read(base / n) or ""):
+                    found = True
+                    break
+        cache[d] = found
+    return cache[d]
+
+
+_IMPORT = re.compile(r'^(?:([A-Za-z_.][\w]*)\s+)?"([^"]+)"')
+
+
+def _file_imports(text: str) -> list[tuple[int, str, str]]:
+    """(line, alias, path) of every import of one Go file."""
+    out, in_block = [], False
+    for i, raw in enumerate(text.splitlines(), 1):
+        s = raw.split("//")[0].strip()
+        if in_block:
+            if s.startswith(")"):
+                in_block = False
+                continue
+            m = _IMPORT.match(s)
+            if m:
+                out.append((i, m.group(1) or "", m.group(2)))
+        elif s.startswith("import"):
+            rest = s[len("import"):].strip()
+            if rest.startswith("("):
+                in_block = True
+                rest = rest[1:].strip()
+            m = _IMPORT.match(rest)
+            if m:
+                out.append((i, m.group(1) or "", m.group(2)))
+        elif s.startswith(("func ", "type ", "var ", "const ")):
+            break
+    return out
+
+
+def _imports(model: GoModel) -> list[tuple[str, int, str, str]]:
+    """(file, line, alias, path) of every import of every non-test Go file under the root (not vendor)."""
+    if "cfg_imports" in model.cache:
+        return model.cache["cfg_imports"]
+    out = []
+    for p in iter_go_files(model.root):
+        if p.name.endswith("_test.go"):
+            continue
+        text = _read(p)
+        if text is None:
+            continue
+        rel = p.relative_to(model.root).as_posix()
+        out += [(rel, line, alias, path) for line, alias, path in _file_imports(text)]
+    model.cache["cfg_imports"] = out
+    return out
+
+
+# -- addresses ----------------------------------------------------------------------------------------------------------
+def _host(target: str) -> str | None:
+    """The host of a listen address or a gRPC target, or None for a unix socket."""
+    s = target.strip()
+    if s.startswith(("unix:", "unix-abstract:")):
+        return None
+    if "://" in s:
+        rest = s.split("://", 1)[1]
+        s = rest.split("/", 1)[1] if "/" in rest else rest
+    else:
+        s = re.sub(r"^(?:ipv4|ipv6|dns|passthrough):", "", s)
+    if s.startswith("["):
+        return s[1:].split("]", 1)[0]
+    if s.count(":") > 1:                     # a bare IPv6 address
+        return s
+    return s.split(":", 1)[0]
+
+
+def _addr(v: Value) -> str:
+    """``public`` (all interfaces or another host), ``loopback``, ``local`` (a unix socket) or ``unknown``."""
+    if not isinstance(v.const, str):
+        return "unknown"
+    h = _host(v.const)
+    if h is None:
+        return "local"
+    if h in ("localhost", "::1", "0:0:0:0:0:0:0:1") or h.startswith("127."):
+        return "loopback"
+    return "public"
+
+
+# -- grouping of composites ---------------------------------------------------------------------------------------------
+@dataclass
+class _Group:
+    facts: list[CompositeFact]
+    fields: dict[str, tuple[Value, CompositeFact]]      # field -> (last value, the fact that set it)
+
+    @property
+    def first(self) -> CompositeFact:
+        return self.facts[0]
+
+
+def _groups(composites: list[CompositeFact]) -> list[_Group]:
+    """One group per value: a literal with the field assignments that follow it on the same variable, or the
+    assignments on a variable that has no literal. The last setting of a field wins."""
+    out: list[_Group] = []
+    current: dict[tuple, _Group] = {}
+    for c in sorted(composites, key=lambda c: (c.file, c.function or "", c.closure_line or 0, c.line)):
+        key = (c.file, c.function, c.closure_line, c.var)
+        if c.var and c.origin == "assign" and key in current:
+            g = current[key]
+        else:
+            g = _Group([], {})
+            out.append(g)
+            if c.var:
+                current[key] = g
+        g.facts.append(c)
+        for name, value in c.fields.items():
+            g.fields[name] = (value, c)
+    return out
+
+
+# -- GO-CFG-001 debug mode ---------------------------------------------------------------------------------------------
+_GIN_RELEASE = re.compile(r"""GIN_MODE["']?\s*[=:]?\s*(?:["']?value["']?\s*:\s*)?["']?release\b""")
+_ECHO_DEBUG = re.compile(r"\b(\w+)\.Debug\s*=\s*true\b")
+
+
+def _set_mode_state(v: Value | None) -> str:
+    if v is None:
+        return "unknown"
+    if v.const == "release" or (v.names and v.names[-1] == "ReleaseMode"):
+        return "release"
+    if v.const in ("debug", "test") or (v.names and v.names[-1] in ("DebugMode", "TestMode")):
+        return "debug"
+    return "unknown"
+
+
+def _check_gin_mode(model: GoModel) -> list[Finding]:
+    calls = [c for c in calls_for(model, "GO-CFG-001") if _is(c.pkg, GIN)]
+    engines = [c for c in calls if c.name in ("New", "Default")]
+    modes = [c for c in calls if c.name == "SetMode"]
+    if not engines or any(_GIN_RELEASE.search(t) for t in _repo_texts(model)):
+        return []
+    state: dict[str, list[str]] = {}
+    for c in modes:
+        state.setdefault(_dir(c.file), []).append(_set_mode_state(c.args[0] if c.args else None))
+    module_release = {_module(model, c.file) for c in modes
+                      if _set_mode_state(c.args[0] if c.args else None) == "release"}
+    by_dir: dict[str, list[CallFact]] = {}
+    for c in sorted(engines, key=lambda c: (c.file, c.line)):
+        by_dir.setdefault(_dir(c.file), []).append(c)
+    out: list[Finding] = []
+    reported_modules: set[str] = set()
+    for main_pass in (True, False):
+        for d, es in by_dir.items():
+            main = _is_main_dir(model, d)
+            if main != main_pass:
+                continue
+            mod = _module(model, es[0].file)
+            sts = state.get(d, [])
+            if main and "release" in sts:
+                continue
+            if not main and (mod in module_release or mod in reported_modules):
+                continue
+            if main:
+                reported_modules.add(mod)
+            if "unknown" in sts:
+                why = "gin.SetMode is called with a value the scanner cannot read"
+            elif "debug" in sts:
+                why = "gin.SetMode is called with a mode other than release"
+            else:
+                why = "no gin.SetMode(gin.ReleaseMode) call was found in this package"
+            where = "the main package" if main else "a package of this module"
+            out.append(watch.finding(
+                "GO-CFG-001", "low", "gin runs in debug mode",
+                f"A gin engine is created in {where} and {why}, and no `GIN_MODE=release` is set in a Dockerfile, "
+                f".env file, Makefile or yaml file at the repo root or in deploy/. gin then logs every route and "
+                f"prints debug output. Call `gin.SetMode(gin.ReleaseMode)` or set GIN_MODE=release in the "
+                f"deployment. It is REVIEW because the mode may be set outside the source.", es[0], REVIEW))
+    return out
+
+
+def _check_echo_debug(model: GoModel) -> list[Finding]:
+    degraded = _degraded(model)
+    out: list[Finding] = []
+    seen: set[tuple[str, int]] = set()
+    for g in _groups([c for c in composites_for(model, "GO-CFG-001") if _is(c.pkg, ECHO) and c.type_name == "Echo"]):
+        got = g.fields.get("Debug")
+        if got is None:
+            continue
+        v, fact = got
+        for f in g.facts:
+            seen.add((f.file, f.line))
+        b = _bool(v)
+        if b is False:
+            continue
+        conf = watch.confidence(fact, v, degraded=degraded) if b is True else REVIEW
+        out.append(watch.finding(
+            "GO-CFG-001", "medium", "echo debug mode is on",
+            "`Debug` is set to true on the echo instance. echo then returns error details and stack traces to the "
+            "client. Remove it or set it only in a development build." +
+            _why(conf, "the value is not the literal `true` written at that spot, or the type checker did not resolve it"),
+            fact, conf))
+    # An `e.Debug = true` the producers could not tie to an echo value (a function that does not type-check).
+    for c in calls_for(model, "GO-CFG-001"):
+        if not (_is(c.pkg, ECHO) and c.name == "New"):
+            continue
+        for i, line in enumerate(_go_text(model, c.file).splitlines(), 1):
+            if _ECHO_DEBUG.search(line.split("//")[0]) and (c.file, i) not in seen:
+                seen.add((c.file, i))
+                out.append(watch.finding(
+                    "GO-CFG-001", "medium", "echo debug mode is on",
+                    "`Debug = true` is assigned in a file that creates an echo instance, and the scanner could not tie "
+                    "it to that instance. echo then returns error details and stack traces to the client. It is REVIEW "
+                    "because the assignment was found in the source text only.", _At(c.file, i), REVIEW))
+    return out
+
+
+# -- GO-CFG-002 CORS ---------------------------------------------------------------------------------------------------
+_ORIGIN_LISTS = ("AllowedOrigins", "AllowOrigins")
+_ORIGIN_FUNCS = ("AllowOriginFunc", "AllowOriginsFunc", "AllowOriginRequestFunc", "AllowOriginVaryRequestFunc")
+
+
+def _origin_decision(g: _Group, implicit_all: bool):
+    """("wild", Value, fact) | ("unknown", Value, fact) | ("implicit", None, fact) | ("none", None, None)."""
+    wild = unknown = None
+    unset = True
+    if "AllowAllOrigins" in g.fields:
+        v, f = g.fields["AllowAllOrigins"]
+        unset = False
+        if _bool(v) is True:
+            wild = wild or (v, f)
+        elif _bool(v) is None:
+            unknown = unknown or (v, f)
+    for name in _ORIGIN_LISTS:
+        if name not in g.fields:
+            continue
+        v, f = g.fields[name]
+        if v.kind == "nil" or (v.kind == "composite" and not v.items) or v.const == "":
+            continue
+        unset = False
+        if v.kind == "composite":
+            star = next((i for i in v.items if isinstance(i.const, str) and i.const.strip() == "*"), None)
+            if star is not None:
+                wild = wild or (star, f)
+            elif any(not isinstance(i.const, str) for i in v.items):
+                unknown = unknown or (v, f)
+        elif isinstance(v.const, str):
+            if any(p.strip() == "*" for p in v.const.split(",")):
+                wild = wild or (v, f)
+        else:
+            unknown = unknown or (v, f)
+    for name in _ORIGIN_FUNCS:
+        if name not in g.fields:
+            continue
+        v, f = g.fields[name]
+        if v.kind == "nil":
+            continue
+        unset = False
+        if v.kind == "func":
+            if v.returns and all(r == "true" for r in v.returns):
+                wild = wild or (v, f)
+        else:
+            unknown = unknown or (v, f)
+    if wild:
+        return "wild", wild[0], wild[1]
+    if unknown:
+        return "unknown", unknown[0], unknown[1]
+    if unset and implicit_all:
+        return "implicit", None, g.first
+    return "none", None, None
+
+
+def _check_cors(model: GoModel) -> list[Finding]:
+    degraded = _degraded(model)
+    out: list[Finding] = []
+    for g in _groups(composites_for(model, "GO-CFG-002")):
+        gin = _is(g.first.pkg, "github.com/gin-contrib/cors")
+        kind, ov, fact = _origin_decision(g, implicit_all=not gin)
+        if kind == "none":
+            continue
+        creds = g.fields.get("AllowCredentials")
+        cv = creds[0] if creds else None
+        credentialed = cv is not None and _bool(cv) is not False
+        sev = "high" if credentialed else "low"
+        if kind == "wild" and ov.kind != "func":
+            conf = watch.confidence(fact, *([ov] + ([cv] if cv is not None else [])), degraded=degraded)
+        elif kind == "wild":                                   # a function literal whose every return is true
+            fconf = None if fact.resolution == "type" or not degraded else REVIEW
+            conf = _both(fconf, watch.confidence(fact, cv, degraded=degraded) if cv is not None else None)
+        else:
+            conf = REVIEW
+        if kind == "wild":
+            what = "allows every origin"
+        elif kind == "implicit":
+            what = "sets no origin list, and this library then allows every origin"
+        else:
+            what = "takes its allowed origins from a value the scanner cannot read"
+        creds_text = ("and allows credentials" if cv is not None and _bool(cv) is True else
+                      "and may allow credentials (the value is not a constant)" if credentialed else
+                      "and does not allow credentials")
+        reason = ("the origin or the credentials setting is not a constant written at that spot, or the type checker "
+                  "did not resolve it" if kind == "wild" else
+                  "the library default or the origin value cannot be read from the source")
+        out.append(watch.finding(
+            "GO-CFG-002", sev, "CORS allows any origin" + (" with credentials" if credentialed else ""),
+            f"The CORS configuration {what} {creds_text}. A page on any site can then read responses"
+            f"{' that carry the visitor' + chr(39) + 's cookies' if credentialed else ''}. List the trusted origins."
+            + _why(conf, reason), fact, conf))
+    for c in calls_for(model, "GO-CFG-002"):
+        out.append(watch.finding(
+            "GO-CFG-002", "low", "CORS allows any origin",
+            f"`{c.name}` builds a CORS configuration that allows every origin, without credentials. List the trusted "
+            "origins." + _why(_surely(c, model), "the call was matched by name only"), c, _surely(c, model)))
+    return out
+
+
+# -- GO-CFG-003 profiling endpoints ------------------------------------------------------------------------------------
+def _handler_is_default(v: Value | None) -> str:
+    """``default`` (nil or DefaultServeMux), ``custom`` or ``unknown`` for the handler argument of a listener."""
+    if v is None:
+        return "unknown"
+    if v.kind == "nil" or "DefaultServeMux" in v.names or "DefaultServeMux" in v.text:
+        return "default"
+    return "custom"
+
+
+def _default_mux_listeners(model: GoModel) -> list[tuple[str, CallFact | CompositeFact]]:
+    """(module, fact) of every listener that serves DefaultServeMux: a nil handler, or a Server value with no handler
+    that the same file starts."""
+    default = []
+    for c in model.facts.calls:
+        if c.pkg != "net/http" or c.recv is not None or c.name not in ("ListenAndServe", "ListenAndServeTLS"):
+            continue
+        idx = 1 if c.name == "ListenAndServe" else 3
+        if _handler_is_default(c.args[idx] if len(c.args) > idx else None) == "default":
+            default.append((_module(model, c.file), c))
+    started = {c.file for c in model.facts.calls if c.pkg == "net/http" and c.recv == "Server" and c.name in _SERVE}
+    for c in model.facts.composites:
+        if c.pkg == "net/http" and c.type_name == "Server" and c.file in started and c.origin == "literal":
+            if "Handler" not in c.fields or _handler_is_default(c.fields["Handler"]) == "default":
+                default.append((_module(model, c.file), c))
+    return default
+
+
+_PPROF_IMPORT = "net/http/pprof"
+_SERVE = ("ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS")
+
+
+def _check_pprof(model: GoModel) -> list[Finding]:
+    out: list[Finding] = []
+    listeners = _default_mux_listeners(model)
+    for file, line, alias, path in _imports(model):
+        if path not in (_PPROF_IMPORT, "expvar"):
+            continue
+        mod = _module(model, file)
+        mine = [f for m, f in listeners if m == mod]
+        same = [f for f in mine if _dir(f.file) == _dir(file)]
+        if not mine and _module_has_listener(model, mod):
+            continue                                       # every listener in the module has its own handler
+        conf = _surely(same[0], model) if same else REVIEW
+        if same:
+            where = "and this package serves the default mux (a nil handler)"
+        elif mine:
+            where = "and another package of this module serves the default mux"
+        else:
+            where = "and the scanner found no listener in this module, so it cannot tell whether the default mux is served"
+        if path == _PPROF_IMPORT:
+            out.append(watch.finding(
+                "GO-CFG-003", "medium", "pprof endpoints are exposed",
+                f"`net/http/pprof` is imported {where}. Importing it registers /debug/pprof/* on the default mux, "
+                "which hands out heap and goroutine dumps and CPU profiles. Serve pprof on a loopback listener with "
+                "its own mux." + _why(conf, "the listener is in another package or was not found"), _At(file, line), conf))
+        else:
+            out.append(watch.finding(
+                "GO-CFG-003", "low", "expvar endpoint is exposed",
+                f"`expvar` is imported {where}. It registers /debug/vars on the default mux, which lists command line "
+                "arguments and memory statistics. Serve it on a loopback listener with its own mux."
+                + _why(conf, "the listener is in another package or was not found"), _At(file, line), conf))
+    for c in calls_for(model, "GO-CFG-003"):
+        if c.name in _SERVE:
+            continue
+        conf = _surely(c, model)
+        out.append(watch.finding(
+            "GO-CFG-003", "medium", "pprof endpoints are exposed",
+            f"`{c.name}` mounts the pprof handlers, which hand out heap and goroutine dumps and CPU profiles. Mount "
+            "them only on a loopback listener or behind authentication." + _why(conf, "the call was matched by name only"),
+            c, conf))
+    return out
+
+
+def _module_has_listener(model: GoModel, mod: str) -> bool:
+    return any(_module(model, c.file) == mod and c.pkg == "net/http" and c.name in _SERVE for c in model.facts.calls)
+
+
+# -- GO-CFG-004 plaintext listener --------------------------------------------------------------------------------------
+_TLS_PROXY_WORDS = ("ingress", "tls:", "certificate", "traefik", "nginx")
+
+
+def _check_plaintext(model: GoModel) -> list[Finding]:
+    if any(w in t.lower() for t in _repo_texts(model) for w in _TLS_PROXY_WORDS):
+        return []
+    tables = load_tables()
+    triggers: set[str] = set()
+    for c in model.facts.composites:                    # the cookie literals GO-SESS-001 already watches
+        row = tables.watch_type(c.pkg, c.type_name)
+        if row and c.type_name == "Cookie" and "GO-SESS-001" in row["rules"]:
+            triggers.add(_module(model, c.file))
+    for c in calls_for(model, "GO-CFG-004"):
+        if c.name == "SetCookie":
+            triggers.add(_module(model, c.file))
+    for rf in model.facts.routes:
+        if resolve(rf, model.facts, tables).state == "protected":
+            triggers.add(_module(model, rf.file))
+    out: list[Finding] = []
+
+    def report(fact, v: Value) -> None:
+        a = _addr(v)
+        if a in ("loopback", "local") or _module(model, fact.file) not in triggers:
+            return
+        what = ("on all interfaces or a public address" if a == "public" else
+                "on an address the scanner cannot read")
+        out.append(watch.finding(
+            "GO-CFG-004", "medium", "Plain HTTP listener",
+            f"The server listens for plain HTTP {what} in a module that sets cookies or has routes behind "
+            "authentication, and no TLS-terminating proxy is mentioned in a Dockerfile, Makefile or yaml file at the "
+            "repo root or in deploy/. Credentials and session cookies would travel in clear text. Use "
+            "ListenAndServeTLS or put a TLS proxy in front. It is REVIEW because TLS may end elsewhere.", fact, REVIEW))
+
+    for c in calls_for(model, "GO-CFG-004"):
+        if c.pkg == "net/http" and c.recv is None and c.name == "ListenAndServe" and c.args:
+            report(c, c.args[0])
+    served = {c.file for c in calls_for(model, "GO-CFG-004")
+              if c.pkg == "net/http" and c.recv == "Server" and c.name == "ListenAndServe"}
+    for c in model.facts.composites:
+        if c.pkg == "net/http" and c.type_name == "Server" and c.file in served and "Addr" in c.fields:
+            report(c, c.fields["Addr"])
+    return out
+
+
+# -- GO-CFG-005 security headers ---------------------------------------------------------------------------------------
+_HEADER_NAMES = ("content-security-policy", "x-frame-options")
+_EXEC = {("Template", "Execute"), ("Template", "ExecuteTemplate"), ("Context", "HTML"), ("Ctx", "Render")}
+_HEADER_SET = {("Header", "Set"), ("Header", "Add"), ("Context", "Header"), ("Ctx", "Set"), ("Ctx", "Append")}
+
+
+def _check_headers(model: GoModel) -> list[Finding]:
+    execs: dict[str, list[CallFact]] = {}
+    hidden: set[str] = set()
+    unknown: set[str] = set()
+    for c in calls_for(model, "GO-CFG-005"):
+        mod = _module(model, c.file)
+        key = (c.recv, c.name)
+        if key in _EXEC:
+            execs.setdefault(mod, []).append(c)
+        elif c.recv is None:
+            hidden.add(mod)                                          # a security-header middleware
+        elif key in _HEADER_SET:
+            first = c.args[0] if c.args else None
+            if first is not None and isinstance(first.const, str):
+                if first.const.strip().lower() in _HEADER_NAMES:
+                    hidden.add(mod)
+            else:
+                unknown.add(mod)
+    out: list[Finding] = []
+    for mod, es in execs.items():
+        if mod in hidden:
+            continue
+        fact = sorted(es, key=lambda c: (c.file, c.line))[0]
+        conf = REVIEW if mod in unknown else _surely(fact, model)
+        reason = ("a header is set with a name the scanner cannot read" if mod in unknown
+                  else "the template call was matched by name only")
+        out.append(watch.finding(
+            "GO-CFG-005", "low", "No security headers on an HTML app",
+            "The module renders HTML templates and sets no `Content-Security-Policy` or `X-Frame-Options` header, and "
+            "uses no security-header middleware (unrolled/secure, gin-contrib/secure, echo Secure, fiber helmet). "
+            "Add a CSP and frame protection." + _why(conf, reason), fact, conf))
+    return out
+
+
+# -- GO-CFG-006 gRPC transport -----------------------------------------------------------------------------------------
+_CREDS = re.compile(r"\bCreds\s*\(")
+_GRPC_OPTION = re.compile(r"^grpc\.\w+\(")
+_INSECURE = re.compile(r"WithInsecure\s*\(|insecure\.NewCredentials\s*\(")
+
+
+def _creds_state(args: list[Value]) -> str:
+    """``yes`` (a grpc.Creds option), ``unknown`` (an option the scanner cannot read) or ``no``."""
+    state = "no"
+    for a in args:
+        t = a.text.strip()
+        if _CREDS.search(t):
+            return "yes"
+        if t.endswith("...") or not _GRPC_OPTION.match(t):
+            state = "unknown"
+    return state
+
+
+def _check_grpc(model: GoModel) -> list[Finding]:
+    out: list[Finding] = []
+    calls = calls_for(model, "GO-CFG-006")
+    listens: dict[str, list[CallFact]] = {}
+    for c in calls:
+        if c.pkg == "net" and c.name == "Listen":
+            net = c.args[0].const if c.args else None
+            if net is None or (isinstance(net, str) and net.startswith("tcp")):
+                listens.setdefault(_module(model, c.file), []).append(c)
+    for c in calls:
+        if not (_is(c.pkg, GRPC) and c.recv is None):
+            continue
+        if c.name == "NewServer":
+            creds = _creds_state(c.args)
+            if creds == "yes":
+                continue
+            ls = listens.get(_module(model, c.file), [])
+            kinds = [(l, _addr(l.args[1]) if len(l.args) > 1 else "unknown") for l in ls]
+            public = [l for l, k in kinds if k == "public"]
+            if not public and kinds and all(k in ("loopback", "local") for _, k in kinds):
+                continue
+            if public and creds == "no":
+                conf = _both(watch.confidence(public[0], public[0].args[1], degraded=_degraded(model)),
+                             _surely(c, model))
+            else:
+                conf = REVIEW
+            why = ("the options include a value the scanner cannot read, which may add `grpc.Creds`"
+                   if creds == "unknown" else "no listener on a constant address was found in this module")
+            where = ("on a non-loopback address" if public else "on an address the scanner could not determine")
+            out.append(watch.finding(
+                "GO-CFG-006", "medium", "gRPC server without transport credentials",
+                f"`grpc.NewServer` is created without a `grpc.Creds` option and the module serves {where}. Traffic "
+                "and any tokens in it are sent in clear text. Pass `grpc.Creds(credentials.NewTLS(...))` or serve on "
+                "loopback behind a TLS proxy." + _why(conf, why), c, conf))
+        elif c.name in ("Dial", "DialContext", "NewClient"):
+            if not any(_INSECURE.search(a.text) for a in c.args):
+                continue
+            idx = 1 if c.name == "DialContext" else 0
+            if len(c.args) <= idx:
+                continue
+            target = c.args[idx]
+            a = _addr(target)
+            if a in ("loopback", "local"):
+                continue
+            conf = (_both(watch.confidence(c, target, degraded=_degraded(model)), _surely(c, model))
+                    if a == "public" else REVIEW)
+            where = "a non-loopback target" if a == "public" else "a target the scanner cannot read"
+            out.append(watch.finding(
+                "GO-CFG-006", "medium", "gRPC client without transport security",
+                f"The client dials {where} with insecure transport credentials. Traffic and any tokens in it are sent "
+                "in clear text. Use `credentials.NewTLS(...)`." + _why(conf, "the target or the call is not resolved"),
+                c, conf))
+    return out
+
+
+# -- GO-RES-001 server timeouts ---------------------------------------------------------------------------------------
+_NONZERO_DURATION = re.compile(r"^(?:[1-9][\d_]*\s*\*\s*)?(?:time\.\w+)(?:\s*\*\s*[1-9][\d_]*)?$|^[1-9][\d_]*\s*\*\s*time\.\w+$")
+
+
+def _timeout_state(v: Value | None) -> str:
+    """``absent``, ``zero``, ``set`` or ``unknown`` for a timeout field value."""
+    if v is None:
+        return "absent"
+    if v.kind == "nil":
+        return "zero"
+    n = _num(v)
+    if n is not None:
+        return "zero" if n == 0 else "set"
+    if v.kind != "const" and _NONZERO_DURATION.match(v.text.strip()):
+        return "set"
+    return "unknown"
+
+
+def _timeouts(g: _Group, names: tuple[str, ...]) -> list[tuple[str, str, CompositeFact | None, Value | None]]:
+    out = []
+    for n in names:
+        got = g.fields.get(n)
+        out.append((n, _timeout_state(got[0] if got else None), got[1] if got else None, got[0] if got else None))
+    return out
+
+
+def _check_server_timeouts(model: GoModel) -> list[Finding]:
+    degraded = _degraded(model)
+    out: list[Finding] = []
+    cs = composites_for(model, "GO-RES-001")
+    for g in _groups([c for c in cs if c.pkg == "net/http" and c.type_name == "Server"]):
+        ts = _timeouts(g, ("ReadHeaderTimeout", "ReadTimeout"))
+        if any(s == "set" for _, s, _, _ in ts):
+            continue
+        if any(s == "unknown" for _, s, _, _ in ts):
+            unk = next(t for t in ts if t[1] == "unknown")
+            conf, fact = REVIEW, unk[2]
+            why = "a timeout is set from a value the scanner cannot read"
+        else:
+            zeros = [t for t in ts if t[1] == "zero"]
+            if zeros:
+                fact = sorted((t[2] for t in zeros), key=lambda f: f.line)[-1]
+                conf = watch.confidence(fact, *[t[3] for t in zeros], degraded=degraded)
+                why = "the zero is not a constant written at that spot, or the type checker did not resolve it"
+            else:
+                fact = g.first
+                conf = _surely(fact, model)
+                why = "the server literal was matched by name only"
+        out.append(watch.finding(
+            "GO-RES-001", "medium", "HTTP server without read timeouts",
+            "The `http.Server` sets neither `ReadHeaderTimeout` nor `ReadTimeout` (or sets them to zero). A client that "
+            "opens a connection and sends headers slowly keeps it open forever (slowloris). Set `ReadHeaderTimeout`."
+            + _why(conf, why), fact, conf))
+    for g in _groups([c for c in cs if _is(c.pkg, FIBER) and c.type_name == "Config"]):
+        t = _timeouts(g, ("ReadTimeout",))[0]
+        if t[1] == "set":
+            continue
+        out.append(watch.finding(
+            "GO-RES-001", "low", "fiber server without a read timeout",
+            "The fiber `Config` sets no `ReadTimeout` (or sets it to zero), so a slow client keeps a connection open "
+            "forever. Set `ReadTimeout`. It is REVIEW because fiber's default depends on its version and the config "
+            "may be completed elsewhere.", t[2] or g.first, REVIEW))
+    fiber_configs = {c.file for c in cs if _is(c.pkg, FIBER) and c.type_name == "Config"}
+    for c in calls_for(model, "GO-RES-001"):
+        if _is(c.pkg, FIBER) and c.recv is None and c.name == "New":
+            if c.args and (c.args[0].kind == "composite" or c.file in fiber_configs):
+                continue
+            out.append(watch.finding(
+                "GO-RES-001", "low", "fiber server without a read timeout",
+                "`fiber.New` is called with no `Config` that sets `ReadTimeout`, so a slow client keeps a connection "
+                "open forever. Set `ReadTimeout`. It is REVIEW because the config may be built elsewhere.", c, REVIEW))
+        elif c.pkg == "net/http" and c.recv is None and c.name in ("ListenAndServe", "ListenAndServeTLS"):
+            conf = _surely(c, model)
+            out.append(watch.finding(
+                "GO-RES-001", "medium", "HTTP server without read timeouts",
+                f"`http.{c.name}` starts a server that cannot have timeouts. A slow client keeps a connection open "
+                "forever (slowloris). Build an `http.Server` with `ReadHeaderTimeout` and call its method."
+                + _why(conf, "the call was matched by name only"), c, conf))
+    return out
+
+
+# -- GO-RES-003 outbound HTTP timeouts --------------------------------------------------------------------------------
+def _check_client_timeouts(model: GoModel) -> list[Finding]:
+    degraded = _degraded(model)
+    out: list[Finding] = []
+    safe_modules: set[str] = set()
+    for g in _groups([c for c in composites_for(model, "GO-RES-003") if c.pkg == "net/http" and c.type_name == "Client"]):
+        t = _timeouts(g, ("Timeout",))[0]
+        if t[1] == "set":
+            safe_modules.add(_module(model, g.first.file))
+            continue
+        if t[1] == "unknown":
+            conf, fact = REVIEW, t[2]
+            why = "the timeout comes from a value the scanner cannot read"
+        elif t[1] == "zero":
+            fact = t[2]
+            conf = watch.confidence(fact, t[3], degraded=degraded)
+            why = "the zero is not a constant written at that spot, or the type checker did not resolve it"
+        else:
+            fact, conf, why = g.first, _surely(g.first, model), "the client literal was matched by name only"
+        out.append(watch.finding(
+            "GO-RES-003", "low", "HTTP client without a timeout",
+            "The `http.Client` has no `Timeout` (or it is zero), so a stalled server holds the request and its "
+            "goroutine forever. Set `Timeout`." + _why(conf, why), fact, conf))
+    for c in calls_for(model, "GO-RES-003"):
+        if c.pkg != "net/http":
+            continue
+        if c.recv is None:
+            conf = _surely(c, model)
+            out.append(watch.finding(
+                "GO-RES-003", "low", "HTTP request without a timeout",
+                f"`http.{c.name}` uses `http.DefaultClient`, which has no timeout, so a stalled server holds the "
+                "request forever. Use a client with `Timeout`." + _why(conf, "the call was matched by name only"), c, conf))
+        elif c.recv == "Client" and _module(model, c.file) not in safe_modules:
+            out.append(watch.finding(
+                "GO-RES-003", "low", "HTTP client call, no client with a timeout in this module",
+                f"`Client.{c.name}` is called and no `http.Client` with a `Timeout` is built in this module, so the "
+                "client may be `http.DefaultClient`, which has no timeout. It is REVIEW because the receiver is not "
+                "visible in the facts.", c, REVIEW))
+    return out
+
+
+# -- entry point -----------------------------------------------------------------------------------------------------
+def check_project(model: GoModel) -> list[Finding]:
+    out: list[Finding] = []
+    for check in (_check_gin_mode, _check_echo_debug, _check_cors, _check_pprof, _check_plaintext, _check_headers,
+                  _check_grpc, _check_server_timeouts, _check_client_timeouts):
+        out += check(model)
+    return out

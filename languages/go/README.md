@@ -353,3 +353,44 @@ statement on one table with `column = placeholder` terms joined by `AND`.
 - Routers the catalog does not know (listed in the model notes).
 - Findings marked `REVIEW`: name-matched, degraded or unproven.
 - CORS and configuration checks.
+
+## Configuration rules: server and framework settings (`rules_config.py`)
+
+Same confidence rules as above. Web 2025 / 2021 / API: GO-CFG-001..006 A02 / A05 / API8; GO-RES-001, 003 A06 / A04 / API4.
+Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Dockerfile*`, `*.env`, `Makefile`, `*.yaml`,
+`*.yml`.
+
+- **GO-CFG-001** (low, always `REVIEW`) -- gin without `gin.SetMode(gin.ReleaseMode)` and without `GIN_MODE=release` in a
+  deployment file. Reported once per `main` package that creates an engine, so a `SetMode` in one `main` never hides
+  another; an engine in a library package is reported only when no module `main` sets release mode. A `SetMode` with a
+  variable or a debug constant is still reported. echo `e.Debug = true` is medium (an assignment the producers could not
+  tie to an echo value is found in the source text and is `REVIEW`). fiber `EnablePrintRoutes` gives no finding.
+- **GO-CFG-002** (high with credentials, low without) -- rs/cors and chi cors `Options`, gin-contrib/cors `Config`, echo
+  `CORSConfig` and fiber cors `Config` with `"*"` in the origin list (fiber: a comma list), `AllowAllOrigins`, or an
+  `AllowOriginFunc` whose every return is `true`. `cors.Default()` (gin-contrib) and `cors.AllowAll()` (rs/cors) are low.
+  An origin list from a variable or a named origin function is `REVIEW`; so is credentials from a variable. The libraries
+  that default to all origins (every one but gin-contrib) are `REVIEW` when no origin is set. Settings made later on the
+  same variable are merged.
+- **GO-CFG-003** (medium; `expvar` low) -- `net/http/pprof` or `expvar` imported while the default mux is served (a `nil`
+  or `DefaultServeMux` handler, or an `http.Server` with no `Handler`). In the same package it is judged by the listener's
+  fact, in another package of the module or with no listener found it is `REVIEW`; a module whose listeners all have
+  their own handler gives no finding. gin `pprof.Register`, echo-pprof and the fiber pprof middleware are medium.
+- **GO-CFG-004** (medium, always `REVIEW`) -- `http.ListenAndServe`, or an `http.Server` with an `Addr` that the same file
+  starts, on a non-loopback or unreadable address, in a module that sets cookies or has a `protected` route. No finding when
+  a deployment file mentions `ingress`, `tls:`, `certificate`, `traefik` or `nginx`. gin `Run`, echo `Start` and fiber
+  `Listen` are not looked at.
+- **GO-CFG-005** (low) -- a module that renders HTML (`html/template` `Execute`, `ExecuteTemplate`, gin `HTML`, fiber
+  `Render`) with no security-header middleware and no `Content-Security-Policy` or `X-Frame-Options` header call. A header
+  call with a name the scanner cannot read makes it `REVIEW`.
+- **GO-CFG-006** (medium) -- `grpc.NewServer` with no `grpc.Creds` option on a non-loopback `net.Listen` constant; an option
+  list passed as `opts...`, a variable listener address or no listener found is `REVIEW`. `grpc.Dial`, `DialContext` and
+  `NewClient` with `WithInsecure()` or `insecure.NewCredentials()` to a non-loopback constant target are medium, to a
+  variable target `REVIEW`. Insecure options hidden in a spread option list are not seen.
+- **GO-RES-001** (medium) -- an `http.Server` (merged by variable, so a later `srv.ReadHeaderTimeout = 0` is judged) with
+  neither a non-zero `ReadHeaderTimeout` nor `ReadTimeout`; package-level `http.ListenAndServe` and `ListenAndServeTLS`.
+  A timeout from a variable is `REVIEW`. With two servers only the unsafe one is reported. A fiber `Config` (or `fiber.New()`
+  with no config) with `ReadTimeout` zero or absent is low and `REVIEW`.
+- **GO-RES-003** (low) -- `http.Get`, `Post`, `Head`, `PostForm`, and an `http.Client` literal with no `Timeout` (or zero). A
+  timeout from a variable is `REVIEW`. `http.DefaultClient` is not visible in the facts (a method call carries no receiver),
+  so a `Client` method call in a module that builds no client with a `Timeout` is `REVIEW`. `NewRequestWithContext` with a
+  deadline context is out of scope and is not reported.

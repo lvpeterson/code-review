@@ -177,6 +177,11 @@ _add(["GO-CRY-001", "GO-CRY-002", "GO-CRY-004"], "A04", "A02", None)
 # Cookies, session keys, secret comparison and JWT settings (languages/go/rules_session.py) are authentication and
 # session failures, as the credential rule above and DNL-SESS-001/002.
 _add(["GO-SEC-001", "GO-SESS-001", "GO-SESS-002", "GO-SESS-003", "GO-JWT-001", "GO-JWT-002"], "A07", "A07", "API2")
+# Server and framework configuration (languages/go/rules_config.py): debug mode, CORS, profiling endpoints, plaintext
+# listeners, security headers and gRPC transport are security misconfiguration, as CONFIG-001/002. Server and client
+# timeouts (GO-RES-001, 003) are unrestricted resource consumption (API4), a resource and design weakness.
+_add([f"GO-CFG-00{n}" for n in range(1, 7)], "A02", "A05", "API8")
+_add(["GO-RES-001", "GO-RES-003"], "A06", "A04", "API4")
 # Mass assignment: API3 (object property level). The web categories follow
 # DNL-AUTHZ-006/007 (over-posting) -> Insecure Design; CWE-915 is also
 # listed under A08, but the DNL precedent is kept so one risk reads the same.
