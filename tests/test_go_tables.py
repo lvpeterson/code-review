@@ -92,7 +92,7 @@ def test_watch_call_matches_every_major_version_of_the_package():
     assert t.watch_call("github.com/golang-jwt/jwt", None, "Parse") == row
     assert t.watch_call("github.com/other/jwt", None, "Parse") is None
     assert t.watch_call("github.com/golang-jwt/jwt/v5", None, "Other") is None
-    assert t.watch_call("github.com/golang-jwt/jwt/v5", "Parser", "Parse") is None
+    assert t.watch_call("github.com/golang-jwt/jwt/v5", "Token", "Parse") is None
 
 
 def test_watch_type_matches_by_package_and_name():
