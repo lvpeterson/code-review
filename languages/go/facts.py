@@ -1,4 +1,4 @@
-"""Go fact model: dataclasses, loader and merge for fact schema v2.
+"""Go fact model: dataclasses, loader and merge for fact schema v3.
 
 Both producers (the go-ir helper and the tree-sitter front end) emit the same
 JSON document. Unknown is always explicit (null or "unknown"), never an absent
@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCHEMA_PATH = Path(__file__).parent / "data" / "facts.schema.json"
 
 
@@ -200,6 +200,75 @@ class LimitedFunction:
     reason: str
 
 
+@dataclass(frozen=True)
+class Value:
+    """An expression: a constant, a composite literal, a function literal, nil or anything else."""
+    kind: str  # const | composite | func | nil | other
+    text: str
+    const: str | int | float | bool | None
+    items: list["Value"]
+    names: list[str]
+    type: str | None
+    error_text: bool
+    returns: list[str] | None
+    span: list[int] | None
+
+
+@dataclass(frozen=True)
+class CallFact:
+    pkg: str | None
+    recv: str | None
+    name: str
+    args: list[Value]
+    assigned_to: list[str]
+    error_ignored: bool
+    in_go: bool
+    deferred: bool
+    file: str
+    line: int
+    function: str | None
+    closure_line: int | None
+    resolution: str
+
+
+@dataclass(frozen=True)
+class CompositeFact:
+    pkg: str | None
+    type_name: str
+    origin: str  # literal | assign
+    var: str | None
+    fields: dict[str, Value]
+    file: str
+    line: int
+    function: str | None
+    closure_line: int | None
+    resolution: str
+
+
+@dataclass(frozen=True)
+class CompareFact:
+    op: str
+    left: Value
+    right: Value
+    file: str
+    line: int
+    function: str | None
+    closure_line: int | None
+    resolution: str
+
+
+@dataclass(frozen=True)
+class AssignFact:
+    target: str
+    scope: str  # package | local | field
+    value: Value
+    file: str
+    line: int
+    function: str | None
+    closure_line: int | None
+    resolution: str
+
+
 @dataclass
 class Facts:
     producer: str
@@ -217,6 +286,10 @@ class Facts:
     structs: dict[str, StructFact] = field(default_factory=dict)
     responses: list[ResponseFact] = field(default_factory=list)
     limited_functions: list[LimitedFunction] = field(default_factory=list)
+    calls: list[CallFact] = field(default_factory=list)
+    composites: list[CompositeFact] = field(default_factory=list)
+    compares: list[CompareFact] = field(default_factory=list)
+    assigns: list[AssignFact] = field(default_factory=list)
     schema_version: int = SCHEMA_VERSION
 
 
@@ -249,6 +322,7 @@ _TOP_KEYS = (
     "producer", "go_version", "modules", "unresolved_modules", "diagnostics",
     "functions", "routers", "routes", "middleware_uses", "root_wrappers", "notes",
     "flows", "structs", "responses", "limited_functions",
+    "calls", "composites", "compares", "assigns",
 )
 _HOP_KEYS = ("file", "line", "note")
 _SOURCE_KEYS = ("kind", "name", "api", "file", "line", "function", "closure_line")
@@ -261,6 +335,13 @@ _STRUCT_FIELD_KEYS = ("name", "json", "json_hidden", "binding_hidden", "type_ref
 _STRUCT_KEYS = ("id", "name", "file", "line", "persisted", "resolution", "fields")
 _RESPONSE_KEYS = ("api", "file", "line", "function", "closure_line", "type", "resolution")
 _LIMITED_KEYS = ("function", "file", "start_line", "end_line", "reason")
+_VALUE_KEYS = ("kind", "text", "const", "items", "names", "type", "error_text", "returns", "span")
+_POINT_KEYS = ("file", "line", "function", "closure_line")
+_CALL_KEYS = ("pkg", "recv", "name", "args", "assigned_to", "error_ignored", "in_go", "deferred",
+              *_POINT_KEYS, "resolution")
+_COMPOSITE_KEYS = ("pkg", "type_name", "origin", "var", "fields", *_POINT_KEYS, "resolution")
+_COMPARE_KEYS = ("op", "left", "right", *_POINT_KEYS, "resolution")
+_ASSIGN_KEYS = ("target", "scope", "value", *_POINT_KEYS, "resolution")
 
 
 def _entries(x: dict, what: str) -> list[FlowEntry] | None:
@@ -279,6 +360,13 @@ def _entries(x: dict, what: str) -> list[FlowEntry] | None:
             raise FactsError(f"{w}: 'function' must be a string and 'called' a boolean")
         out.append(FlowEntry(function=d["function"], called=d["called"]))
     return out
+
+
+def _value(d: Any, what: str) -> Value:
+    _need(d, _VALUE_KEYS, what)
+    items = [_value(x, f"{what}.items[{i}]") for i, x in enumerate(_list(d, "items", what))]
+    _list(d, "names", what)
+    return Value(**{**{k: d[k] for k in _VALUE_KEYS}, "items": items})
 
 
 def _ref(d: dict, what: str) -> MiddlewareRef:
@@ -401,6 +489,41 @@ def load_facts(doc: dict) -> Facts:
         _need(lf, _LIMITED_KEYS, f"limited_functions[{i}]")
         limited.append(LimitedFunction(**{k: lf[k] for k in _LIMITED_KEYS}))
 
+    calls = []
+    for i, x in enumerate(_list(doc, "calls", "facts")):
+        w = f"calls[{i}]"
+        _need(x, _CALL_KEYS, w)
+        kw = {k: x[k] for k in _CALL_KEYS}
+        kw["args"] = [_value(a, f"{w}.args[{j}]") for j, a in enumerate(_list(x, "args", w))]
+        _list(x, "assigned_to", w)
+        calls.append(CallFact(**kw))
+
+    composites = []
+    for i, x in enumerate(_list(doc, "composites", "facts")):
+        w = f"composites[{i}]"
+        _need(x, _COMPOSITE_KEYS, w)
+        if not isinstance(x["fields"], dict):
+            raise FactsError(f"{w}: 'fields' must be an object")
+        kw = {k: x[k] for k in _COMPOSITE_KEYS}
+        kw["fields"] = {n: _value(v, f"{w}.fields[{n!r}]") for n, v in x["fields"].items()}
+        composites.append(CompositeFact(**kw))
+
+    compares = []
+    for i, x in enumerate(_list(doc, "compares", "facts")):
+        w = f"compares[{i}]"
+        _need(x, _COMPARE_KEYS, w)
+        kw = {k: x[k] for k in _COMPARE_KEYS}
+        kw["left"], kw["right"] = _value(x["left"], f"{w}.left"), _value(x["right"], f"{w}.right")
+        compares.append(CompareFact(**kw))
+
+    assigns = []
+    for i, x in enumerate(_list(doc, "assigns", "facts")):
+        w = f"assigns[{i}]"
+        _need(x, _ASSIGN_KEYS, w)
+        kw = {k: x[k] for k in _ASSIGN_KEYS}
+        kw["value"] = _value(x["value"], f"{w}.value")
+        assigns.append(AssignFact(**kw))
+
     return Facts(
         producer=doc["producer"],
         go_version=doc["go_version"],
@@ -417,6 +540,10 @@ def load_facts(doc: dict) -> Facts:
         structs=structs,
         responses=responses,
         limited_functions=limited,
+        calls=calls,
+        composites=composites,
+        compares=compares,
+        assigns=assigns,
     )
 
 
@@ -450,4 +577,8 @@ def merge_facts(a: Facts, b: Facts) -> Facts:
         structs={**a.structs, **b.structs},
         responses=a.responses + b.responses,
         limited_functions=a.limited_functions + b.limited_functions,
+        calls=a.calls + b.calls,
+        composites=a.composites + b.composites,
+        compares=a.compares + b.compares,
+        assigns=a.assigns + b.assigns,
     )

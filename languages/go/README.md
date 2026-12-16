@@ -101,6 +101,113 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
 All three map to Web 2025/2021 A01 and API1 (003) or A06/A04 and API3 (005, 006). Ownership is as for the taint
 rules: the analyzer of a route reports its findings; the first analyzer also reports those without a route.
 
+## Configuration rules: crypto (`rules_crypto.py`)
+
+Project-wide rules from the watch facts (`calls`, `composites`), run by the `config` analyzer on every Go project.
+A finding is definite only when the type checker resolved the fact, or the deciding value is a literal written at
+that spot in a run that is not degraded; anything else is `REVIEW` with the reason in the description. Rules:
+
+- **GO-CRY-006** (high) -- `InsecureSkipVerify` true (a literal, a named constant, or a later field assignment), or a
+  `VerifyPeerCertificate` function whose every return is nil. An unknown value, or a callback that returns something
+  the scanner cannot read, is `REVIEW`. A `tls.Config` is judged once, at the `tls.Config`, wherever it is used
+  (grpc `credentials.NewTLS` included).
+- **GO-CRY-005** (medium) -- `MinVersion` below TLS 1.2, or a `CipherSuites` list with a suite from
+  `tls.InsecureCipherSuites()` (the table is `watch.cipher_suites`). A missing or zero `MinVersion` is not reported.
+- **GO-CRY-003** (medium) -- `des.NewCipher`, `des.NewTripleDESCipher`, `rc4.NewCipher`; a constant or unfilled
+  `make([]byte, n)` IV in `cipher.NewCBCEncrypter` or `NewCFBEncrypter`; a constant nonce in `AEAD.Seal`. An IV
+  that is a plain variable is fine when `rand.Read` or `io.ReadFull(rand.Reader, ...)` fills it earlier in the same
+  function, and `REVIEW` otherwise.
+- **GO-CRY-007** (medium) -- `rsa.GenerateKey` below 2048 bits, `elliptic.P224()`.
+- **GO-CRY-008** (medium) -- bcrypt cost below 10, scrypt N below 32768, argon2 memory below 19456 KiB, and
+  `sha256`/`sha512` `Sum*` of a value named like a password.
+
+- **GO-CRY-001** (medium) -- `md5.Sum`, `md5.New`, `sha1.Sum`, `sha1.New` whose argument or assigned name holds a
+  password, token or signature word. A call that names only an ETag, checksum, cache key or fingerprint is not
+  reported. Any other md5 or sha1 use is one `REVIEW` finding per function, at low severity; a function whose own name
+  suggests a password or token is `REVIEW` at medium.
+- **GO-CRY-002** (medium) -- `math/rand` and `math/rand/v2` calls (functions and `*rand.Rand` methods) whose assigned
+  name, or whose enclosing function name, holds token, id, key, nonce, password, secret, otp, salt, uuid, session or
+  csrf (and the argument of `Read`, `Shuffle` and `Perm`). `shuffleCards` or a dice roll is not reported.
+- **GO-CRY-004** (high) -- `aes.NewCipher`, `hmac.New` (key is argument 1), `chacha20poly1305.New` and `NewX`, and a
+  JWT `Token.SignedString` (golang-jwt and jwt-go) given a constant key: a literal, `[]byte("...")`, a named constant,
+  a package-level `[]byte` that is set once, or a list of constant bytes. A key from `os.Getenv` or a function
+  parameter is not reported. The description gives the first 2 characters and the length of the key, never the key.
+
+Every setting of a field is judged on its own. An unsafe setting that a later assignment to the same variable seems
+to undo is reported at `REVIEW` (the assignment may be on another path). Two closures of one function never share a
+variable. Web 2025 / 2021 / API: GO-CRY-003, 005, 007, 008 map to A04 / A02 / none; GO-CRY-006 to A08 / A08 / API10.
+
+Known gaps (hashes, randomness and keys): a key that is a local variable holding a literal
+(`key := []byte("...")` inside the function), a key passed in as a function parameter (the caller's constant is not
+followed), a key built by a function, a hash fed through `h.Write` after `md5.New()` (reported only as `REVIEW`),
+a `math/rand` value stored in a field (`s.Token = fmt.Sprint(rand.Int())`) in a function that is not named for it, and
+keys given to other JWT or cipher libraries. Weak hashes in packages other than md5 and sha1 (for example `crc32` for
+a signature) are not looked at.
+
+Known gaps: `MaxVersion` below TLS 1.2, `PreferServerCipherSuites`, `x509` verification options other than the two
+above, `sha256.New()` fed a password through `Write`, other plain hashes (md5, sha1) used for passwords, pbkdf2
+iteration counts, and an IV or nonce built by a counter or another function (reported `REVIEW`, never silent).
+`io.ReadFull` is a watched call and the producers treat a watched call as read-only, so a package-level `[]byte`
+that holds a constant initialiser and is later filled only by `io.ReadFull` is still read as that constant (a
+possible false positive, never a miss).
+
+## Configuration rules: credentials (`rules_session.py`)
+
+- **GO-SEC-001** (high) -- a constant string stored under a credential-like name (`watch.secret_names`: password,
+  secret, token, apikey, privatekey, signingkey, hmackey, dsn and the like): a package, local or `const` value, a struct
+  field in a literal, a key of a `map[string]...` literal, or a connection string with a password in it
+  (`://user:pass@`, `user:pass@tcp(...)`, `user=... password=...`) given to `sql.Open`, `sqlx`, `pgx` or a gorm driver.
+  The description names the variable and shows the first 2 characters and the length of the value, never the value.
+  Placeholders are not reported (`""`, `<password>`, `${VAR}`, `xxxx`, `changeme`, the shared test in
+  `checks.secrets.is_placeholder`). The names card, ssn, cookie and authorization exist for the logging rule and are
+  ignored here. A name that ends in a word that describes a secret (`passwordField`, `tokenURL`, `secretName`) is not
+  reported. A value that looks like an environment variable name (`DB_PASSWORD`) or a sentence is `REVIEW`. A `dsn`
+  value is reported only when it holds a password, and a DSN constant that is also passed to `sql.Open` is reported
+  once, where it is declared. Values in `_test.go` files never arrive. Web 2025 / 2021 / API: A07 / A07 / API2.
+
+Known gaps (credentials): `m["password"] = "x"` (an index assignment is not an assignment fact), a credential built
+by concatenation or `fmt.Sprintf` with a literal part, a credential in a struct literal of an unkeyed field, a key
+that is only named in a comment, and a hardcoded token whose name has no credential word (`Authorization` is
+ignored on purpose). A password a name-suffix rule hides (`passwordName`) is not seen.
+
+## Configuration rules: cookies, sessions, comparison, JWT (`rules_session.py`)
+
+Same confidence rules as above (definite only when type-resolved or the deciding value is a literal written at that
+spot; everything else `REVIEW`; a degraded run is all `REVIEW`). Web 2025 / 2021 / API: A07 / A07 / API2 for all five.
+
+- **GO-SESS-001** (medium) -- an `http.Cookie` (also echo), `fiber.Cookie`, gorilla/sessions or gin-contrib `Options`
+  literal without `Secure: true` or without `HttpOnly: true`, as one finding naming the missing flags, and
+  `SameSite: None` without Secure. A flag set to false by a later assignment (`ck.Secure = false`) is reported at the
+  assignment; a false that a later assignment seems to undo is `REVIEW`. gin `c.SetCookie` with argument 5 (secure) or
+  6 (httpOnly) false. A flag that comes from a variable is `REVIEW`.
+- **GO-SESS-002** (high) -- `sessions.NewCookieStore`, `NewFilesystemStore`, gin-contrib `cookie.NewStore` or
+  `securecookie.New` with an empty, nil or constant key (a literal, `[]byte("...")`, a named constant). A hash key
+  with no encryption key is `REVIEW` (the scanner cannot tell what the session holds). The key is never printed.
+- **GO-SESS-003** (medium) -- `==` or `!=` where a side is named like a secret (`watch.secret_names`; names that end in
+  a describing word such as `tokenType` or `TokenURL` are skipped), and `bytes.Equal`, `bytes.Compare`,
+  `strings.Compare` and `strings.EqualFold` over such names. Comparisons with `""`, `nil`, a number, a bool or a
+  `len(...)`, and values the type checker knows are not strings, are not reported. A value of an unknown or named
+  type, or any value in a degraded run, is `REVIEW`. `subtle.ConstantTimeCompare` and `hmac.Equal` are fine.
+- **GO-JWT-001** (high) -- `Parse` or `ParseWithClaims` (functions and `Parser` methods of golang-jwt v4 and v5 and
+  jwt-go) with a func-literal keyfunc whose source lines never read `.Method`, and no `WithValidMethods`. A named
+  keyfunc is `REVIEW`. A `Parser` method call is judged with the parsers built in its own file: one with
+  `WithValidMethods` makes it safe, none in the file makes it `REVIEW`. `ParseUnverified` in a route handler is
+  reported, elsewhere `REVIEW`. `jwt.UnsafeAllowNoneSignatureType` inside any function body and
+  `jws.WithInsecureNoSignature` anywhere are reported.
+- **GO-JWT-002** (medium) -- v4 or jwt-go `VerifyExpiresAt(_, false)`; a v5 `jwt.NewParser(...)` without
+  `WithExpirationRequired` in a module that also calls `NewWithClaims` with a claims literal that has no `exp` or
+  `ExpiresAt` (claims held in a variable make it `REVIEW`); a `time.Time.Add` of more than 30 days in a function that
+  calls `NewWithClaims` is `REVIEW` (helper only: the front end cannot evaluate `time.Hour * 24 * 365`).
+
+Known gaps (sessions and JWT): a cookie built for an outgoing request (`AddCookie`) is reported like a response
+cookie; cookie flags set by middleware configuration (fiber `session.Config`, gin-contrib `Options` set through
+`store.Options(...)`); a keyfunc that checks the method in a helper function it calls (reported); a keyfunc that
+checks `token.Header["alg"]` instead of `.Method` (reported); `UnsafeAllowNoneSignatureType` in a package-level
+variable (only function bodies are read); `lestrrat-go/jwx` and `go-jose` parsing options other than
+`WithInsecureNoSignature`; `ParseUnverified` whose result is used in a helper that is called from a handler;
+`jwt.Parse` with `WithExpirationRequired` missing (only `NewParser` is judged); a comparison hidden inside a helper
+(`isValid(token, expected)`).
+
 ## Stubs and limited functions
 
 The helper type-checks third-party packages against bundled stubs when the real source is not available; a
@@ -129,7 +236,7 @@ functions are named in the notes too, with those that gave no flows marked "not 
 - `exec.Cmd` values built field by field; `clause.Expr{SQL: ...}`; the ORMs bun, xorm and ent have no rows (an id
   route using them gets `REVIEW`); ssh; the coder/nhooyr websocket package; fiber v3 client APIs other than
   Get, Post, Put, Patch, Delete and Head; fasthttp response writers and `RequestCtx` fields have no rows.
-- A Go module with no web framework gets no Go rules at all. The reports say so (`LANG-COV-001`, `REVIEW`).
+- A Go module with no web framework gets the project-wide config rules (the `go / config` result) but no taint or route rules, so a clean scan of it says nothing about injection or access control. `LANG-COV-001` is not raised for Go: the config analyzer runs on every Go project.
 - An array element changed after its container was stored (`a[0] = in; a[0]["u"] = load(); Encode(in)`) is not
   followed.
 - In the degraded front end, an import names a scanned package only through the path of a scanned module (go.mod);

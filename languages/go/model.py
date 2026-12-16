@@ -76,6 +76,10 @@ def _drop_dirs(facts: Facts, failed: list[str], all_dirs: list[str]) -> Facts:
         structs={i: s for i, s in facts.structs.items() if not dead(s.file)},
         responses=[r for r in facts.responses if not dead(r.file)],
         limited_functions=[x for x in facts.limited_functions if not dead(x.file)],
+        calls=[x for x in facts.calls if not dead(x.file)],
+        composites=[x for x in facts.composites if not dead(x.file)],
+        compares=[x for x in facts.compares if not dead(x.file)],
+        assigns=[x for x in facts.assigns if not dead(x.file)],
         notes=[n for n in facts.notes if not n.startswith(_LOAD_FAILED)],
     )
 
@@ -362,7 +366,8 @@ def _fe_facts(flows=(), structs=(), responses=()) -> Facts:
     doc = {"schema_version": SCHEMA_VERSION, "producer": frontend_ts.PRODUCER, "go_version": None,
            "modules": [], "unresolved_modules": [], "diagnostics": [], "functions": [], "routers": [],
            "routes": [], "middleware_uses": [], "root_wrappers": [], "notes": [], "flows": list(flows),
-           "structs": list(structs), "responses": list(responses), "limited_functions": []}
+           "structs": list(structs), "responses": list(responses), "limited_functions": [],
+           "calls": [], "composites": [], "compares": [], "assigns": []}
     return load_facts(doc)
 
 
@@ -479,6 +484,8 @@ def prepare(target: Path, allow_degraded: bool) -> GoModel:
     notes.extend(n for n in facts.notes if not n.startswith(_LOAD_FAILED))
     for path in detector.unrecognised_routers(root):
         notes.append(f"unrecognised Go router {path}: its routes are not listed")
+    if any(n.startswith("watch facts failed") for n in notes):
+        degraded = _combine(degraded, "Go config rules incomplete: watch facts failed.")
     model = GoModel(root=root, facts=facts, degraded=degraded, notes=notes)
     _CACHE[root] = model
     return model

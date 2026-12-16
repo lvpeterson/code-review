@@ -110,6 +110,8 @@ def detect_frameworks(target_path: Path) -> list[str]:
         ):
             found.add("net_http")
 
+    if found or detect_language(target_path):
+        found.add("config")   # the project-wide config rules run on every Go project
     return sorted(found)
 
 

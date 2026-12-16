@@ -51,15 +51,22 @@ _GENERIC_SECRET_BARE = re.compile(
 )
 
 
-def _value_is_literal(value: str) -> bool:
+def is_placeholder(value: str) -> bool:
+    """True when ``value`` is clearly not a literal secret: empty, a reference (``${VAR}``, ``os.getenv(...)``), a
+    template (``{{ x }}``), an angle-bracket stand-in (``<your-password>``) or an obvious dummy (``xxxx``, ``example``).
+    A short plain string such as ``hunter22`` is not a placeholder."""
     value = value.strip()
     if not value or _PLACEHOLDER.match(value):
-        return False
+        return True
     # "${...}" anywhere inside -> interpolated, not literal.
-    if "${" in value or "{{" in value:
+    return "${" in value or "{{" in value
+
+
+def _value_is_literal(value: str) -> bool:
+    if is_placeholder(value):
         return False
     # A bare number / boolean-ish value for "token_ttl = 3600"-style config.
-    if re.fullmatch(r"[\d.]+[smhd]?", value):
+    if re.fullmatch(r"[\d.]+[smhd]?", value.strip()):
         return False
     return True
 

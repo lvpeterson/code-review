@@ -166,6 +166,17 @@ _add(["GO-SSRF-001"], "A01", "A10", "API7", "always")
 _add(["GO-DESER-001"], "A08", "A08", None)
 _add(["GO-CONSUME-001"], "A08", "A08", "API10", "always")
 _add(["GO-LOG-001"], "A09", "A09", None)
+# Go configuration rules (languages/go/rules_crypto.py): weak ciphers, TLS settings, small keys and password
+# hashing are cryptographic failures, as DNL-CRY-009. GO-CRY-006 (certificate verification off) is an
+# integrity failure of the peer, and a call to another service is unsafe consumption (API10), as GO-CONSUME-001.
+_add(["GO-CRY-003", "GO-CRY-005", "GO-CRY-007", "GO-CRY-008"], "A04", "A02", None)
+_add(["GO-CRY-006"], "A08", "A08", "API10", "always")
+# Weak hashes and generators, and hardcoded keys (languages/go/rules_crypto.py), are cryptographic failures as
+# above. A hardcoded credential (languages/go/rules_session.py) is an authentication failure, as DNL-SEC-001.
+_add(["GO-CRY-001", "GO-CRY-002", "GO-CRY-004"], "A04", "A02", None)
+# Cookies, session keys, secret comparison and JWT settings (languages/go/rules_session.py) are authentication and
+# session failures, as the credential rule above and DNL-SESS-001/002.
+_add(["GO-SEC-001", "GO-SESS-001", "GO-SESS-002", "GO-SESS-003", "GO-JWT-001", "GO-JWT-002"], "A07", "A07", "API2")
 # Mass assignment: API3 (object property level). The web categories follow
 # DNL-AUTHZ-006/007 (over-posting) -> Insecure Design; CWE-915 is also
 # listed under A08, but the DNL precedent is kept so one risk reads the same.

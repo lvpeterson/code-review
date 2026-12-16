@@ -58,3 +58,20 @@ func TestFlowEntriesAreOmittedUnlessKnown(t *testing.T) {
 		t.Fatalf("entries missing: %s", got)
 	}
 }
+
+func TestNormalizeEncodesTheWatchArraysAndValueSlicesAsArrays(t *testing.T) {
+	got := encode(t, Document{})
+	for _, k := range []string{`"calls":[]`, `"composites":[]`, `"compares":[]`, `"assigns":[]`} {
+		if !strings.Contains(got, k) {
+			t.Fatalf("%s missing: %s", k, got)
+		}
+	}
+	v := Value{Kind: "composite", Items: []Value{{Kind: "other"}}}
+	got = encode(t, Document{Assigns: []Assign{{Target: "k", Value: v}}})
+	if strings.Contains(got, `"items":null`) || strings.Contains(got, `"names":null`) {
+		t.Fatalf("value slices not encoded as []: %s", got)
+	}
+	if !strings.Contains(got, `"const":null`) || !strings.Contains(got, `"span":null`) {
+		t.Fatalf("const and span must be explicit null: %s", got)
+	}
+}

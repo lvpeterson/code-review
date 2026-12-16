@@ -73,7 +73,9 @@ A language that is present but uses no framework this scanner knows gets no
 framework rules. Every report then carries one `LANG-COV-001` finding for that
 language (medium, `REVIEW`), so a scan that analysed nothing does not look
 clean, and `--fail-on medium` or stricter fails on it. A few stray scripts or
-static `.js` files beside a covered application are enough to raise it.
+static `.js` files beside a covered application are enough to raise it. Go is the exception: every Go project
+gets the project-wide `go / config` analyzer, so Go raises no `LANG-COV-001` (its taint and route rules still
+need a known web framework).
 
 ### `--sarif`: for GitHub Code Scanning / VS Code's SARIF Viewer
 
@@ -322,7 +324,7 @@ javascript/hono, go (gin, echo, fiber, grpc), dotnet). dotnet_legacy has its own
 | python | 28 | A01 A02 A04 A05 A06 A07 A08 A09 A10 | A03 | API1 API2 API4 API5 API7 API8 API10 | API3 API6 API9 |
 | java | 21 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
 | javascript | 7 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
-| go | 20 | A01 A05 A06 A08 A09 | A02 A03 A04 A07 A10 | API1 API3 API5 API7 API8 API10 | API2 API4 API6 API9 |
+| go | 40 | A01 A04 A05 A06 A07 A08 A09 | A02 A03 A10 | API1 API2 API3 API5 API7 API8 API10 | API4 API6 API9 |
 | ruby | 2 | A01 | A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 |
 | dotnet | 82 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |
 | sql | 106 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API7 API8 API9 API10 | none |

@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from languages.go.tables import load_tables
 
 
@@ -81,3 +83,39 @@ def test_framework_for_import_rejects_lookalikes():
     assert t.framework_for_import("github.com/gin-gonic/ginx") is None
     assert t.framework_for_import("github.com/labstack/echo-jwt/v4") is None
     assert t.framework_for_import("github.com/labstack/echo/v4/middleware") == "echo"
+
+
+def test_watch_call_matches_every_major_version_of_the_package():
+    row = {"pkg": "github.com/golang-jwt/jwt", "recv": None, "name": "Parse", "rules": ["X"]}
+    t = replace(load_tables(), watch={"calls": [row], "types": [], "secret_names": []})
+    assert t.watch_call("github.com/golang-jwt/jwt/v5", None, "Parse") == row
+    assert t.watch_call("github.com/golang-jwt/jwt", None, "Parse") == row
+    assert t.watch_call("github.com/other/jwt", None, "Parse") is None
+    assert t.watch_call("github.com/golang-jwt/jwt/v5", None, "Other") is None
+    assert t.watch_call("github.com/golang-jwt/jwt/v5", "Token", "Parse") is None
+
+
+def test_watch_type_matches_by_package_and_name():
+    row = {"pkg": "crypto/tls", "name": "Config", "rules": ["X"]}
+    t = replace(load_tables(), watch={"calls": [], "types": [row], "secret_names": []})
+    assert t.watch_type("crypto/tls", "Config") == row
+    assert t.watch_type("crypto/tls", "Certificate") is None
+    assert t.watch_type("example.com/tls", "Config") is None
+
+
+def test_secret_names_match_on_tokens():
+    t = load_tables()
+    for name in ("dbPassword", "API_KEY", "signingSecret", "apiKey", "private_key", "AuthToken"):
+        assert t.is_secret_name(name), name
+    for name in ("passwordless", "tokenizer", "keyboard", "", "count"):
+        assert not t.is_secret_name(name), name
+
+
+def test_shipped_watch_table_has_the_three_sections():
+    w = load_tables().watch
+    assert {(r["pkg"], r["name"]) for r in w["calls"]} >= {
+        ("crypto/aes", "NewCipher"), ("golang.org/x/crypto/bcrypt", "GenerateFromPassword"),
+        ("crypto/rand", "Read"), ("net/http", "Error"), ("github.com/golang-jwt/jwt", "Parse")}
+    assert {(r["pkg"], r["name"]) for r in w["types"]} >= {("crypto/tls", "Config"), ("net/http", "Transport")}
+    assert all(r["rules"] and all(x.startswith("GO-") for x in r["rules"]) for r in w["calls"] + w["types"])
+    assert {"password", "apikey", "api_key", "dsn", "ssn", "card"} <= set(w["secret_names"])

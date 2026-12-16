@@ -1,0 +1,232 @@
+{
+  "schema_version": 3,
+  "calls": [
+    {
+      "pkg": "github.com/golang-jwt/jwt/v5",
+      "recv": null,
+      "name": "Parse",
+      "args": [
+        {
+          "kind": "other",
+          "text": "tokenString",
+          "const": null,
+          "items": [],
+          "names": [
+            "tokenString"
+          ],
+          "type": "string",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        },
+        {
+          "kind": "func",
+          "text": "func(t *jwt.Token) (any, error) { return key, nil }",
+          "const": null,
+          "items": [],
+          "names": [
+            "key"
+          ],
+          "type": "func(*jwt.Token) (any, error)",
+          "error_text": false,
+          "returns": null,
+          "span": [
+            10,
+            12
+          ]
+        }
+      ],
+      "assigned_to": [
+        "tok",
+        "err"
+      ],
+      "error_ignored": false,
+      "in_go": false,
+      "deferred": false,
+      "resolution": "type",
+      "file": "main.go",
+      "line": 9,
+      "function": "min.main",
+      "closure_line": null
+    }
+  ],
+  "composites": [
+    {
+      "pkg": "net/http",
+      "type_name": "Server",
+      "origin": "literal",
+      "var": "srv",
+      "fields": {
+        "Addr": {
+          "kind": "const",
+          "text": "\":8080\"",
+          "const": ":8080",
+          "items": [],
+          "names": [],
+          "type": "untyped string",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        },
+        "TLSConfig": {
+          "kind": "composite",
+          "text": "&tls.Config{...}",
+          "const": null,
+          "items": [
+            {
+              "kind": "composite",
+              "text": "tls.Config{MinVersion: 771}",
+              "const": null,
+              "items": [],
+              "names": [
+                "tls",
+                "Config"
+              ],
+              "type": "crypto/tls.Config",
+              "error_text": false,
+              "returns": null,
+              "span": null
+            }
+          ],
+          "names": [
+            "tls",
+            "Config"
+          ],
+          "type": "*crypto/tls.Config",
+          "error_text": false,
+          "returns": null,
+          "span": null
+        }
+      },
+      "resolution": "type",
+      "file": "main.go",
+      "line": 14,
+      "function": "min.main",
+      "closure_line": null
+    }
+  ],
+  "compares": [
+    {
+      "op": "==",
+      "left": {
+        "kind": "other",
+        "text": "token",
+        "const": null,
+        "items": [],
+        "names": [
+          "token"
+        ],
+        "type": "string",
+        "error_text": false,
+        "returns": null,
+        "span": null
+      },
+      "right": {
+        "kind": "other",
+        "text": "expected",
+        "const": null,
+        "items": [],
+        "names": [
+          "expected"
+        ],
+        "type": "string",
+        "error_text": false,
+        "returns": null,
+        "span": null
+      },
+      "resolution": "name",
+      "file": "main.go",
+      "line": 20,
+      "function": "min.main",
+      "closure_line": null
+    }
+  ],
+  "assigns": [
+    {
+      "target": "apiKey",
+      "scope": "package",
+      "value": {
+        "kind": "const",
+        "text": "\"abc\"",
+        "const": "abc",
+        "items": [],
+        "names": [],
+        "type": "untyped string",
+        "error_text": false,
+        "returns": null,
+        "span": null
+      },
+      "resolution": "type",
+      "file": "main.go",
+      "line": 3,
+      "function": "min.main",
+      "closure_line": null
+    }
+  ],
+  "producer": "frontend_ts",
+  "go_version": null,
+  "modules": [
+    {
+      "dir": ".",
+      "path": "example.test/min",
+      "go": "1.26",
+      "toolchain": null,
+      "requires": [],
+      "producer": "frontend_ts"
+    }
+  ],
+  "unresolved_modules": [],
+  "diagnostics": [],
+  "functions": [
+    {
+      "id": "min.main",
+      "name": "main",
+      "receiver": null,
+      "file": "main.go",
+      "start_line": 5,
+      "end_line": 9,
+      "body": "func main() {}"
+    }
+  ],
+  "routers": [
+    {
+      "id": "min.mux",
+      "framework": "net_http",
+      "kind": "mux",
+      "parent": null,
+      "prefix": "",
+      "middleware": [],
+      "complete": true,
+      "seq": null,
+      "file": "main.go",
+      "line": 6,
+      "resolution": "name"
+    }
+  ],
+  "routes": [
+    {
+      "router": "min.mux",
+      "framework": "net_http",
+      "methods": null,
+      "path": "/health",
+      "handler": null,
+      "handler_name": "health",
+      "middleware": [],
+      "seq": 0,
+      "file": "main.go",
+      "line": 7,
+      "resolution": "name",
+      "snippet": "mux.HandleFunc(\"/health\", health)",
+      "handler_auth": "unknown",
+      "response_kind": null,
+      "extra_params": []
+    }
+  ],
+  "middleware_uses": [],
+  "root_wrappers": [],
+  "notes": [],
+  "flows": [],
+  "structs": [],
+  "responses": [],
+  "limited_functions": []
+}

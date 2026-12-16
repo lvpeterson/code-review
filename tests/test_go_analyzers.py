@@ -272,3 +272,43 @@ def test_no_duplicates_when_both_frameworks_are_enumerated(tmp_path):
     assert not any("not detected" in n for n in gin.notes + echo.notes)
     paths = [x.route.path for r in (gin, echo) for x in r.findings if x.check_id == "GO-AUTHZ-001"]
     assert sorted(paths) == ["/e", "/g"]
+
+
+def test_gin_still_owns_the_notes_when_config_is_detected_beside_it(tmp_path):
+    f = _two_framework_facts()
+    m = _install(tmp_path, f, ["gin"])          # enumerator keeps route frameworks only
+    m.notes.append("some route note")
+    gin, cfg = _run(tmp_path, "gin"), _run(tmp_path, "config")
+    assert "Go echo routes reported under gin (framework not detected)" in gin.notes
+    assert "some route note" in gin.notes
+    assert cfg.routes == [] and cfg.findings == []
+    assert cfg.notes == [] and not any("not detected" in n for n in cfg.notes)
+
+
+def test_enumerator_keeps_config_out_of_the_enumerated_route_frameworks(tmp_path, monkeypatch):
+    _scan(tmp_path, {"go.mod": GIN_MOD, "main.go": GIN_OPEN}, monkeypatch)
+    m = model.get_model(tmp_path)
+    assert m.cache["enumerated"] == ["gin"]
+
+
+def test_config_alone_carries_the_model_notes(tmp_path):
+    m = _install(tmp_path, mkfacts([], []), [])
+    m.notes.append("a note")
+    assert _run(tmp_path, "config").notes == ["a note"]
+
+
+def test_watch_facts_failed_note_marks_the_run_degraded(tmp_path, monkeypatch):
+    from languages.go import facts as gf
+    real = gf.load_facts
+
+    def loader(d):
+        f = real(d)
+        f.notes.append("watch facts failed: boom")
+        return f
+    monkeypatch.setattr(model, "load_facts", loader)
+    _w(tmp_path, "go.mod", "module x\n\ngo 1.26\n")
+    _w(tmp_path, "main.go", "package main\n\nfunc main() {}\n")
+    monkeypatch.setattr(helper, "find_go", lambda: None)
+    m = model.prepare(tmp_path, True)
+    assert "Go config rules incomplete: watch facts failed" in m.degraded
+    assert any(n.startswith("watch facts failed") for n in m.notes)

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.registry import register
-from languages.go import rules_auth, rules_object, rules_taint
+from languages.go import rules_auth, rules_crypto, rules_object, rules_session, rules_taint
 from languages.go.auth import AuthVerdict, resolve
 from languages.go.facts import RouteFact
-from languages.go.model import get_model
+from languages.go.model import GoModel, get_model
 from languages.go.routes import to_route
 from languages.go.tables import load_tables
 
+# Each later rule module appends its ``check_project(model) -> list[Finding]``.
+PROJECT_CHECKS: list[Callable[[GoModel], list[Finding]]] = [rules_crypto.check_project, rules_session.check_project]
+WATCH_FAILED = "watch facts failed"
 FRAMEWORKS = ("net_http", "gin", "echo", "chi", "gorilla_mux", "fiber", "grpc")
 
 
@@ -70,6 +75,35 @@ class GoAnalyzer(BaseFrameworkAnalyzer):
         result.degraded = model.degraded
         return result
 
+
+class GoConfigAnalyzer(BaseFrameworkAnalyzer):
+    """Project-wide Go rules that need no web framework. It adds no routes and is never the owner that reports
+    route notes and orphan frameworks (the route analyzers do)."""
+
+    language = "go"
+    framework = "config"
+
+    def find_routes(self) -> list[Route]:
+        return []
+
+    def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
+        model = get_model(self.target_path)
+        findings: list[Finding] = []
+        for check_project in PROJECT_CHECKS:
+            findings += check_project(model)
+        return findings
+
+    def analyze(self) -> ScanResult:
+        result = super().analyze()
+        model = get_model(self.target_path)
+        # With no route analyzer to carry the model notes, this result must.
+        result.notes = list(model.notes) if not model.cache.get("enumerated") else [
+            n for n in model.notes if n.startswith(WATCH_FAILED)]
+        result.degraded = model.degraded
+        return result
+
+
+register("go", "config")(GoConfigAnalyzer)
 
 for _fw in FRAMEWORKS:
     register("go", _fw)(type(f"Go_{_fw}_Analyzer", (GoAnalyzer,), {}))

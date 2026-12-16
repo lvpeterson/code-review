@@ -120,6 +120,7 @@ class Tables:
     weak_stems: frozenset[str]
     weak_context: frozenset[str]
     taint: dict = field(default_factory=dict)
+    watch: dict = field(default_factory=lambda: {"calls": [], "types": [], "secret_names": []})
     _taint_index: dict = field(default_factory=dict, repr=False, compare=False)
 
     def catalog_entry(self, import_path: str | None, symbol: str | None) -> dict | None:
@@ -205,6 +206,38 @@ class Tables:
         return [r for r in _taint_rows(self.taint, section)
                 if r["recv"] == recv and r["name"] == name]
 
+    def watch_call(self, pkg: str | None, recv: str | None, name: str) -> dict | None:
+        """The ``watch.calls`` row for an API, or None. A row's ``pkg`` matches every major version."""
+        if not pkg:
+            return None
+        recv = recv or None
+        cands = pkg_candidates(pkg)
+        for row in self.watch["calls"]:
+            if row["name"] == name and (row["recv"] or None) == recv and row["pkg"] in cands:
+                return row
+        return None
+
+    def watch_type(self, pkg: str | None, name: str) -> dict | None:
+        """The ``watch.types`` row for a named type, or None."""
+        if not pkg:
+            return None
+        cands = pkg_candidates(pkg)
+        for row in self.watch["types"]:
+            if row["name"] == name and row["pkg"] in cands:
+                return row
+        return None
+
+    def is_secret_name(self, name: str) -> bool:
+        """True when a name token, or two adjacent tokens joined, equals a ``watch.secret_names`` entry.
+
+        ``API_KEY`` gives ``api``, ``key`` and ``apikey``; ``passwordless`` is one token and matches nothing.
+        """
+        if not name:
+            return False
+        toks = _tokens(name)
+        words = set(toks) | {a + b for a, b in zip(toks, toks[1:])}
+        return any("".join(_tokens(e)) in words for e in self.watch["secret_names"])
+
     def framework_for_import(self, import_path: str) -> str | None:
         best: tuple[int, str] | None = None
         for fw, spec in self.frameworks.items():
@@ -227,5 +260,6 @@ def load_tables() -> Tables:
         weak_stems=frozenset(vocab["weak_stems"]),
         weak_context=frozenset(vocab["weak_context"]),
         taint=data["taint"],
+        watch=data["watch"],
         _taint_index=_build_taint_index(data["taint"]),
     )
