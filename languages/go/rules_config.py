@@ -671,7 +671,7 @@ def _check_grpc(model: GoModel) -> list[Finding]:
         elif c.name in ("Dial", "DialContext", "NewClient"):
             insecure = any(_INSECURE.search(a.text) for a in c.args)
             spread = any(a.text.strip().endswith("...") for a in c.args)
-            seen = any(re.search(r"With(?:Transport)?Credentials|WithPerRPC", a.text) for a in c.args)
+            seen = any(re.search(r"\bWith(?:Transport)?Credentials\b", a.text) for a in c.args)
             if not insecure and not (spread and not seen):
                 continue
             idx = 1 if c.name == "DialContext" else 0
@@ -695,6 +695,17 @@ def _check_grpc(model: GoModel) -> list[Finding]:
                 f"The client dials {where} with {what}. Traffic and any tokens in it may be sent in clear text. Use "
                 "`credentials.NewTLS(...)`." + _why(conf, reason), c, conf))
     return out
+
+
+def _receiver(model: GoModel, c: CallFact) -> str | None:
+    """The variable a method call is made on (``srv`` in ``srv.Serve(l)``), read from the call's source line.
+    None when the line cannot be read or the receiver is not a plain name (``s.srv.Serve(l)``)."""
+    text = _read(model.root / c.file)
+    lines = text.splitlines() if text is not None else []
+    if not 0 < c.line <= len(lines):
+        return None
+    m = re.search(rf"(?<![\w.])(\w+)\.{re.escape(c.name)}\s*\(", lines[c.line - 1])
+    return m.group(1) if m else None
 
 
 # -- GO-RES-001 server timeouts ---------------------------------------------------------------------------------------
@@ -775,9 +786,13 @@ def _check_server_timeouts(model: GoModel) -> list[Finding]:
                 f"`http.{c.name}` starts a server that cannot have timeouts. A slow client keeps a connection open "
                 "forever (slowloris). Build an `http.Server` with `ReadHeaderTimeout` and call its method."
                 + _why(conf, "the call was matched by name only"), c, conf))
-    built = {c.file for c in model.facts.composites if c.pkg == "net/http" and c.type_name == "Server"}
+    built: dict[str, set[str]] = {}
+    for c in model.facts.composites:
+        if c.pkg == "net/http" and c.type_name == "Server" and c.var:
+            built.setdefault(c.file, set()).add(c.var)
     for c in sorted(model.facts.calls, key=lambda c: (c.file, c.line)):
-        if c.pkg == "net/http" and c.recv == "Server" and c.name in _SERVE and c.file not in built:
+        if c.pkg == "net/http" and c.recv == "Server" and c.name in _SERVE and \
+                _receiver(model, c) not in built.get(c.file, set()):
             out.append(watch.finding(
                 "GO-RES-001", "medium", "HTTP server started, timeouts not visible",
                 f"`Server.{c.name}` starts a server whose `http.Server` value is not built in this file (a zero value, "
@@ -788,6 +803,25 @@ def _check_server_timeouts(model: GoModel) -> list[Finding]:
 
 
 # -- GO-RES-003 outbound HTTP timeouts --------------------------------------------------------------------------------
+def _code_part(raw: str) -> str:
+    """The line up to a ``//`` comment. A ``//`` inside an interpreted string, a raw string or a rune literal is code."""
+    quote = None
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if quote is None:
+            if raw.startswith("//", i):
+                return raw[:i]
+            if ch in "\"'`":
+                quote = ch
+        elif ch == "\\" and quote != "`":
+            i += 1                                    # skip the escaped character
+        elif ch == quote:
+            quote = None
+        i += 1
+    return raw
+
+
 def _default_client_lines(model: GoModel) -> set[tuple[str, int]]:
     """(file, line) of every ``http.DefaultClient`` in a non-test file that imports net/http. The facts carry no
     receiver for it, so it is found in the source text."""
@@ -807,7 +841,7 @@ def _default_client_lines(model: GoModel) -> set[tuple[str, int]]:
         pat = re.compile(rf"\b{re.escape(alias)}\.DefaultClient\b")
         rel = p.relative_to(model.root).as_posix()
         for i, raw in enumerate(text.splitlines(), 1):
-            if pat.search(raw.split("//")[0]):
+            if pat.search(_code_part(raw)):
                 out.add((rel, i))
     model.cache["cfg_default_client"] = out
     return out

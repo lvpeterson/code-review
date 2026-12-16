@@ -595,15 +595,43 @@ def test_cfg001_a_real_gin_mode_line_after_a_comment_still_hides_it(tmp_path):
 @pytest.mark.parametrize("name", ["ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS"])
 def test_res001_a_server_started_without_a_visible_literal_is_review(tmp_path, decl, name, degraded):
     files = {"main.go": _HTTP + f"func f() {{\n\t{decl}\n\tsrv.{name}()\n}}\n"}
-    call = _call("main.go", 8, "net/http", "Server", name, resolution="name" if degraded else "type")
+    call = _call("main.go", 7, "net/http", "Server", name, resolution="name" if degraded else "type")
     fs = _run(_scene(tmp_path, files, [call], degraded="no helper" if degraded else None))
-    one(fs, "main.go", 8, "GO-RES-001", "REVIEW", "medium")
+    one(fs, "main.go", 7, "GO-RES-001", "REVIEW", "medium")
 
 
 def test_res001_a_started_server_whose_literal_has_a_read_header_timeout_is_not_reported(tmp_path):
     files = {"main.go": _HTTP + "func f() {\n\tsrv := &http.Server{ReadHeaderTimeout: 5 * time.Second}\n\tsrv.ListenAndServe()\n}\n"}
-    call = _call("main.go", 9, "net/http", "Server", "ListenAndServe")
-    comp = _comp("main.go", 8, "net/http", "Server", {"ReadHeaderTimeout": _SECURE}, var="srv")
+    call = _call("main.go", 7, "net/http", "Server", "ListenAndServe")
+    comp = _comp("main.go", 6, "net/http", "Server", {"ReadHeaderTimeout": _SECURE}, var="srv")
     fs = _run(_scene(tmp_path, files, [call], [comp]))
-    none_at(fs, "main.go", 8)
-    none_at(fs, "main.go", 9)
+    none_at(fs, "main.go", 6)
+    none_at(fs, "main.go", 7)
+
+
+# fix round 2 (R1..R3)
+# R1: a `//` inside a string literal is not a comment, so a use after a URL string is still seen.
+def test_res003_default_client_after_a_url_string_on_the_same_line_is_reported(tmp_path):
+    files = {"main.go": _HTTP + "func f() {\n\tdoGet(\"https://x\", http.DefaultClient)\n}\n"}
+    one(_run(_scene(tmp_path, files)), "main.go", 6, "GO-RES-003", "REVIEW", "low")
+
+
+# R2: grpc.WithPerRPCCredentials is a per-RPC credential, not transport security, so it does not hide an opts spread.
+def test_cfg006_a_per_rpc_credential_next_to_an_opts_spread_is_review(tmp_path):
+    per_rpc = _v("grpc.WithPerRPCCredentials(t)", names=["grpc", "WithPerRPCCredentials", "t"])
+    args = [_v('"10.0.0.5:50051"', "10.0.0.5:50051"), per_rpc, _v("opts...", names=["opts"])]
+    fs = _run(_scene(tmp_path, {"main.go": "package main\n" * 7}, [_call("main.go", 6, _GRPC, None, "Dial", args)]))
+    one(fs, "main.go", 6, "GO-CFG-006", "REVIEW", "medium")
+
+
+# R3: a started server is matched to the composite it is called on, by receiver name, not by file.
+def test_res001_a_zero_value_server_next_to_a_safe_literal_in_one_file_is_review(tmp_path):
+    src = _HTTP + ("func f() {\n\tsrv := &http.Server{ReadHeaderTimeout: 5 * time.Second}\n\tsrv.ListenAndServe()\n"
+                   "\tvar s2 http.Server\n\ts2.ListenAndServe()\n}\n")
+    calls = [_call("main.go", 7, "net/http", "Server", "ListenAndServe"),
+             _call("main.go", 9, "net/http", "Server", "ListenAndServe")]
+    comps = [_comp("main.go", 6, "net/http", "Server", {"ReadHeaderTimeout": _SECURE}, var="srv")]
+    fs = _run(_scene(tmp_path, {"main.go": src}, calls, comps))
+    one(fs, "main.go", 9, "GO-RES-001", "REVIEW", "medium")
+    none_at(fs, "main.go", 6)
+    none_at(fs, "main.go", 7)
