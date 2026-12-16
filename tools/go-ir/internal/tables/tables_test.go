@@ -50,7 +50,7 @@ func TestWatchMatchingFollowsThePythonReader(t *testing.T) {
 			t.Errorf("%s Parse: no row", p)
 		}
 	}
-	for _, c := range [][3]string{{"github.com/other/jwt", "", "Parse"}, {"github.com/golang-jwt/jwt/v5", "Parser", "Parse"},
+	for _, c := range [][3]string{{"github.com/other/jwt", "", "Parse"}, {"github.com/golang-jwt/jwt/v5", "Token", "Parse"},
 		{"github.com/golang-jwt/jwt/v5", "", "Other"}, {"", "", "Parse"}} {
 		if _, ok := w.Call(c[0], c[1], c[2]); ok {
 			t.Errorf("%v matched", c)
