@@ -453,3 +453,148 @@ def test_helper_gives_the_expected_findings_on_the_app(apps, go_helper):
     go_model.clear_cache()
     assert m.facts.producer == "go-ir" and m.degraded is None
     assert _got(_run(m)) == _expected("expected_findings.json")
+
+
+# -- fix round 1 (F1..F7): facts built in the test, source files written next to them ----------------------------------
+def _v(text, const=None, kind=None, names=None, type_=None):
+    return {"kind": kind or ("const" if const is not None else "other"), "text": text, "const": const, "items": [],
+            "names": names if names is not None else ([] if const is not None else [text]), "type": type_,
+            "error_text": False, "returns": None, "span": None}
+
+
+def _call(file, line, pkg, recv, name, args=(), resolution="type"):
+    return {"pkg": pkg, "recv": recv, "name": name, "args": list(args), "assigned_to": [], "error_ignored": False,
+            "in_go": False, "deferred": False, "file": file, "line": line, "function": "main.f", "closure_line": None,
+            "resolution": resolution}
+
+
+def _comp(file, line, pkg, tname, fields, var=None, origin="literal", resolution="type"):
+    return {"pkg": pkg, "type_name": tname, "origin": origin, "var": var, "fields": fields, "file": file,
+            "line": line, "function": "main.f", "closure_line": None, "resolution": resolution}
+
+
+def _scene(tmp_path, files, calls=(), comps=(), degraded=None):
+    doc = json.loads(FACTS.read_text(encoding="utf-8"))
+    doc.update(calls=list(calls), composites=list(comps), routes=[])
+    doc["modules"] = [m for m in doc["modules"] if m["dir"] == "."]
+    root = tmp_path / "scene"
+    for name, text in files.items():
+        p = root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return GoModel(root=root, facts=load_facts(doc), degraded=degraded)
+
+
+_HTTP = "package main\n\nimport \"net/http\"\n\n"
+_GRPC = "google.golang.org/grpc"
+_SECURE = _v("5 * time.Second", names=["time", "Second"])
+
+
+# F1
+def _f1_scene(tmp_path, degraded):
+    files = {"a.go": _HTTP + "var c = &http.Client{Timeout: 5 * time.Second}\n",
+             "b.go": _HTTP + "func f(r *http.Request) {\n\thttp.DefaultClient.Do(r)\n}\n"}
+    comps = [_comp("a.go", 5, "net/http", "Client", {"Timeout": _SECURE}, resolution="name" if degraded else "type")]
+    calls = [] if degraded else [_call("b.go", 6, "net/http", "Client", "Do", [_v("r")])]
+    return _scene(tmp_path, files, calls, comps, degraded="no helper" if degraded else None)
+
+
+@pytest.mark.parametrize("degraded", [False, True])
+def test_res003_default_client_is_reported_even_when_the_module_builds_a_client_with_a_timeout(tmp_path, degraded):
+    fs = _run(_f1_scene(tmp_path, degraded))
+    one(fs, "b.go", 6, "GO-RES-003", "REVIEW", "low")
+    none_at(fs, "a.go", 5)
+    assert len([f for f in fs if f.check_id == "GO-RES-003"]) == 1
+
+
+# F2
+def test_cfg006_a_server_with_insecure_credentials_is_reported_like_no_creds(tmp_path):
+    files = {"main.go": "package main\n\nfunc main() {\n\tl, _ := net.Listen(\"tcp\", \":50051\")\n\n"
+                        "\ts := grpc.NewServer(grpc.Creds(insecure.NewCredentials()))\n}\n"}
+    calls = [_call("main.go", 4, "net", None, "Listen", [_v('"tcp"', "tcp"), _v('":50051"', ":50051")]),
+             _call("main.go", 6, _GRPC, None, "NewServer",
+                   [_v("grpc.Creds(insecure.NewCredentials())", names=["insecure", "NewCredentials", "grpc", "Creds"])])]
+    one(_run(_scene(tmp_path, files, calls)), "main.go", 6, "GO-CFG-006", None, "medium")
+
+
+# F3
+@pytest.mark.parametrize("name,idx", [("Dial", 0), ("NewClient", 0), ("DialContext", 1)])
+@pytest.mark.parametrize("target", [_v('"10.0.0.5:50051"', "10.0.0.5:50051"), _v("addr")])
+def test_cfg006_a_client_with_an_opts_spread_and_no_credential_option_is_review(tmp_path, name, idx, target):
+    args = [_v("ctx")] if idx else []
+    args += [target, _v("opts...", names=["opts"])]
+    files = {"main.go": "package main\n" * 7}
+    fs = _run(_scene(tmp_path, files, [_call("main.go", 6, _GRPC, None, name, args)]))
+    one(fs, "main.go", 6, "GO-CFG-006", "REVIEW", "medium")
+
+
+def test_cfg006_an_opts_spread_next_to_a_credential_option_or_a_loopback_target_is_not_reported(tmp_path):
+    creds = _v("grpc.WithTransportCredentials(creds)", names=["grpc", "WithTransportCredentials", "creds"])
+    spread = _v("opts...", names=["opts"])
+    calls = [_call("main.go", 6, _GRPC, None, "Dial", [_v('"10.0.0.5:1"', "10.0.0.5:1"), creds, spread]),
+             _call("main.go", 7, _GRPC, None, "Dial", [_v('"localhost:1"', "localhost:1"), spread])]
+    fs = _run(_scene(tmp_path, {"main.go": "package main\n" * 8}, calls))
+    none_at(fs, "main.go", 6)
+    none_at(fs, "main.go", 7)
+
+
+# F4
+_COOKIE = _call("main.go", 5, "net/http", None, "SetCookie", [_v("w"), _v("c")])
+
+
+@pytest.mark.parametrize("fields", [{}, {"Addr": _v('""', "")}])
+def test_cfg004_a_server_without_an_address_listens_on_all_interfaces(tmp_path, fields):
+    files = {"main.go": _HTTP + "func f() {\n\tsrv := &http.Server{}\n\tsrv.ListenAndServe()\n}\n"}
+    calls = [_COOKIE, _call("main.go", 9, "net/http", "Server", "ListenAndServe")]
+    fs = _run(_scene(tmp_path, files, calls, [_comp("main.go", 8, "net/http", "Server", fields, var="srv")]))
+    one(fs, "main.go", 8, "GO-CFG-004", "REVIEW", "medium")
+
+
+# F5
+_PPROF = "package main\n\nimport (\n\t_ \"net/http/pprof\"\n)\n"
+
+
+def test_cfg003_a_server_literal_built_in_one_file_and_started_in_another_is_review(tmp_path):
+    files = {"main.go": _PPROF + "func main() { start() }\n", "srv.go": _HTTP + "var srv = &http.Server{Addr: \":80\"}\n",
+             "run.go": _HTTP + "func start() { srv.ListenAndServe() }\n"}
+    calls = [_call("run.go", 5, "net/http", "Server", "ListenAndServe")]
+    comps = [_comp("srv.go", 5, "net/http", "Server", {"Addr": _v('":80"', ":80")}, var="srv")]
+    one(_run(_scene(tmp_path, files, calls, comps)), "main.go", 4, "GO-CFG-003", "REVIEW", "medium")
+
+
+def test_cfg003_a_handler_that_is_an_unresolved_variable_is_review_and_a_typed_one_is_not_reported(tmp_path):
+    files = {"main.go": _PPROF + "func main() { http.ListenAndServe(\":8080\", h) }\n"}
+    args = [_v('":8080"', ":8080"), _v("h")]
+    unresolved = _run(_scene(tmp_path, files, [_call("main.go", 6, "net/http", None, "ListenAndServe", args)]))
+    one(unresolved, "main.go", 4, "GO-CFG-003", "REVIEW", "medium")
+    args = [_v('":8080"', ":8080"), _v("h", type_="*net/http.ServeMux")]
+    typed = _run(_scene(tmp_path / "t", files, [_call("main.go", 6, "net/http", None, "ListenAndServe", args)]))
+    none_at(typed, "main.go", 4)
+
+
+# F6
+@pytest.mark.parametrize("name,text", [
+    ("Dockerfile", "# ENV GIN_MODE=release\n"),
+    ("Makefile", "run:\n\t# GIN_MODE=release ./app\n"),
+    ("deploy/app.yaml", "env:\n  # - name: GIN_MODE\n  #   value: release\n"),
+    ("app.env", "  # GIN_MODE=release\n"),
+])
+def test_cfg001_a_commented_gin_mode_release_does_not_hide_the_finding(tmp_path, name, text):
+    none_hidden = _run(in_tmp(tmp_path, {name: text}))
+    one(none_hidden, "g1/cmd/b/main.go", 5, "GO-CFG-001", "REVIEW", "low")
+
+
+def test_cfg001_a_real_gin_mode_line_after_a_comment_still_hides_it(tmp_path):
+    m = in_tmp(tmp_path, {"Dockerfile": "# note\nENV GIN_MODE=release\n"})
+    none_at(_run(m), "g1/cmd/b/main.go", 5)
+
+
+# F7: parked. `var srv http.Server` and `srv := new(http.Server)` give a Server.ListenAndServe call fact but no
+# composite fact (the producers emit composites only for literals and field assignments), so the missing read timeout
+# cannot be seen. Needs a producer fact (a composite with origin "zero" or "new" for the declaration).
+@pytest.mark.xfail(strict=True, reason="F7 parked: no composite fact for a zero-value or new(http.Server) declaration")
+@pytest.mark.parametrize("decl", ["var srv http.Server", "srv := new(http.Server)"])
+def test_res001_a_zero_value_server_started_without_a_read_timeout_is_medium(tmp_path, decl):
+    files = {"main.go": _HTTP + f"func f() {{\n\t{decl}\n\tsrv.ListenAndServe()\n}}\n"}
+    fs = _run(_scene(tmp_path, files, [_call("main.go", 8, "net/http", "Server", "ListenAndServe")]))
+    assert [f for f in fs if f.check_id == "GO-RES-001"]

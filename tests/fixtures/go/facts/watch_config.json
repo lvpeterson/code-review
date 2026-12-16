@@ -838,7 +838,7 @@
      "names": [
       "mux"
      ],
-     "type": null,
+     "type": "*net/http.ServeMux",
      "error_text": false,
      "returns": null,
      "span": null
@@ -4818,7 +4818,7 @@
      "names": [
       "mux"
      ],
-     "type": null,
+     "type": "*net/http.ServeMux",
      "error_text": false,
      "returns": null,
      "span": null

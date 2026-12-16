@@ -364,7 +364,8 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
   deployment file. Reported once per `main` package that creates an engine, so a `SetMode` in one `main` never hides
   another; an engine in a library package is reported only when no module `main` sets release mode. A `SetMode` with a
   variable or a debug constant is still reported. echo `e.Debug = true` is medium (an assignment the producers could not
-  tie to an echo value is found in the source text and is `REVIEW`). fiber `EnablePrintRoutes` gives no finding.
+  tie to an echo value is found in the source text and is `REVIEW`). fiber `EnablePrintRoutes` gives no finding. A `GIN_MODE=release`
+  on a `#` comment line of a deployment file does not count.
 - **GO-CFG-002** (high with credentials, low without) -- rs/cors and chi cors `Options`, gin-contrib/cors `Config`, echo
   `CORSConfig` and fiber cors `Config` with `"*"` in the origin list (fiber: a comma list), `AllowAllOrigins`, or an
   `AllowOriginFunc` whose every return is `true`. `cors.Default()` (gin-contrib) and `cors.AllowAll()` (rs/cors) are low.
@@ -374,9 +375,10 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
 - **GO-CFG-003** (medium; `expvar` low) -- `net/http/pprof` or `expvar` imported while the default mux is served (a `nil`
   or `DefaultServeMux` handler, or an `http.Server` with no `Handler`). In the same package it is judged by the listener's
   fact, in another package of the module or with no listener found it is `REVIEW`; a module whose listeners all have
-  their own handler gives no finding. gin `pprof.Register`, echo-pprof and the fiber pprof middleware are medium.
+  their own handler gives no finding. A server whose handler cannot be resolved (a variable of unknown type, or an
+  `http.Server` built in one file and started in another) makes the import `REVIEW`. gin `pprof.Register`, echo-pprof and the fiber pprof middleware are medium.
 - **GO-CFG-004** (medium, always `REVIEW`) -- `http.ListenAndServe`, or an `http.Server` with an `Addr` that the same file
-  starts, on a non-loopback or unreadable address, in a module that sets cookies or has a `protected` route. No finding when
+  starts (no `Addr`, or an empty one, means all interfaces), on a non-loopback or unreadable address, in a module that sets cookies or has a `protected` route. No finding when
   a deployment file mentions `ingress`, `tls:`, `certificate`, `traefik` or `nginx`. gin `Run`, echo `Start` and fiber
   `Listen` are not looked at.
 - **GO-CFG-005** (low) -- a module that renders HTML (`html/template` `Execute`, `ExecuteTemplate`, gin `HTML`, fiber
@@ -385,12 +387,15 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
 - **GO-CFG-006** (medium) -- `grpc.NewServer` with no `grpc.Creds` option on a non-loopback `net.Listen` constant; an option
   list passed as `opts...`, a variable listener address or no listener found is `REVIEW`. `grpc.Dial`, `DialContext` and
   `NewClient` with `WithInsecure()` or `insecure.NewCredentials()` to a non-loopback constant target are medium, to a
-  variable target `REVIEW`. Insecure options hidden in a spread option list are not seen.
+  variable target `REVIEW`. `grpc.Creds(insecure.NewCredentials())` counts as no credentials. A client with an `opts...`
+  spread and no visible credential option is `REVIEW`.
 - **GO-RES-001** (medium) -- an `http.Server` (merged by variable, so a later `srv.ReadHeaderTimeout = 0` is judged) with
   neither a non-zero `ReadHeaderTimeout` nor `ReadTimeout`; package-level `http.ListenAndServe` and `ListenAndServeTLS`.
   A timeout from a variable is `REVIEW`. With two servers only the unsafe one is reported. A fiber `Config` (or `fiber.New()`
   with no config) with `ReadTimeout` zero or absent is low and `REVIEW`.
 - **GO-RES-003** (low) -- `http.Get`, `Post`, `Head`, `PostForm`, and an `http.Client` literal with no `Timeout` (or zero). A
-  timeout from a variable is `REVIEW`. `http.DefaultClient` is not visible in the facts (a method call carries no receiver),
-  so a `Client` method call in a module that builds no client with a `Timeout` is `REVIEW`. `NewRequestWithContext` with a
+  timeout from a variable is `REVIEW`. `http.DefaultClient` is found in the source text (the facts carry no receiver for it) and is
+  `REVIEW`, whatever other clients the module builds; a `Client` method call in a module that builds no client with a
+  `Timeout` is `REVIEW`. Known gap: a zero-value `var srv http.Server` or `new(http.Server)` that is started has no
+  composite fact, so its missing read timeout is not reported (needs a producer fact). `NewRequestWithContext` with a
   deadline context is out of scope and is not reported.

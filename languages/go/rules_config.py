@@ -249,11 +249,16 @@ def _set_mode_state(v: Value | None) -> str:
     return "unknown"
 
 
+def _no_comments(text: str) -> str:
+    """The text with every line whose first non-space character is ``#`` emptied (line numbers stay)."""
+    return "\n".join("" if ln.lstrip().startswith("#") else ln for ln in text.splitlines())
+
+
 def _check_gin_mode(model: GoModel) -> list[Finding]:
     calls = [c for c in calls_for(model, "GO-CFG-001") if _is(c.pkg, GIN)]
     engines = [c for c in calls if c.name in ("New", "Default")]
     modes = [c for c in calls if c.name == "SetMode"]
-    if not engines or any(_GIN_RELEASE.search(t) for t in _repo_texts(model)):
+    if not engines or any(_GIN_RELEASE.search(_no_comments(t)) for t in _repo_texts(model)):
         return []
     state: dict[str, list[str]] = {}
     for c in modes:
@@ -431,30 +436,43 @@ def _check_cors(model: GoModel) -> list[Finding]:
 
 # -- GO-CFG-003 profiling endpoints ------------------------------------------------------------------------------------
 def _handler_is_default(v: Value | None) -> str:
-    """``default`` (nil or DefaultServeMux), ``custom`` or ``unknown`` for the handler argument of a listener."""
+    """``default`` (nil or DefaultServeMux), ``custom``, or ``unknown`` (a variable of no known type) for the handler argument of a listener."""
     if v is None:
         return "unknown"
     if v.kind == "nil" or "DefaultServeMux" in v.names or "DefaultServeMux" in v.text:
         return "default"
+    if v.kind == "other" and v.type is None and re.fullmatch(r"[\w.]+", v.text.strip()):
+        return "unknown"                                   # a plain variable whose value the scanner cannot read
     return "custom"
 
 
-def _default_mux_listeners(model: GoModel) -> list[tuple[str, CallFact | CompositeFact]]:
-    """(module, fact) of every listener that serves DefaultServeMux: a nil handler, or a Server value with no handler
-    that the same file starts."""
+def _default_mux_listeners(model: GoModel) -> tuple[list[tuple[str, CallFact | CompositeFact]], set[str]]:
+    """((module, fact) of every listener that serves DefaultServeMux: a nil handler, or a Server value with no handler
+    that the same file starts; the modules with a listener whose handler cannot be resolved: a variable handler, or a
+    started Server value that is not built in the file that starts it)."""
     default = []
+    unresolved: set[str] = set()
     for c in model.facts.calls:
         if c.pkg != "net/http" or c.recv is not None or c.name not in ("ListenAndServe", "ListenAndServeTLS"):
             continue
         idx = 1 if c.name == "ListenAndServe" else 3
-        if _handler_is_default(c.args[idx] if len(c.args) > idx else None) == "default":
+        kind = _handler_is_default(c.args[idx] if len(c.args) > idx else None)
+        if kind == "default":
             default.append((_module(model, c.file), c))
-    started = {c.file for c in model.facts.calls if c.pkg == "net/http" and c.recv == "Server" and c.name in _SERVE}
+        elif kind == "unknown":
+            unresolved.add(_module(model, c.file))
+    starts = [c for c in model.facts.calls if c.pkg == "net/http" and c.recv == "Server" and c.name in _SERVE]
+    started = {c.file for c in starts}
+    built = {c.file for c in model.facts.composites if c.pkg == "net/http" and c.type_name == "Server"}
+    unresolved |= {_module(model, c.file) for c in starts if c.file not in built}
     for c in model.facts.composites:
         if c.pkg == "net/http" and c.type_name == "Server" and c.file in started and c.origin == "literal":
-            if "Handler" not in c.fields or _handler_is_default(c.fields["Handler"]) == "default":
+            kind = "default" if "Handler" not in c.fields else _handler_is_default(c.fields["Handler"])
+            if kind == "default":
                 default.append((_module(model, c.file), c))
-    return default
+            elif kind == "unknown":
+                unresolved.add(_module(model, c.file))
+    return default, unresolved
 
 
 _PPROF_IMPORT = "net/http/pprof"
@@ -463,20 +481,23 @@ _SERVE = ("ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS")
 
 def _check_pprof(model: GoModel) -> list[Finding]:
     out: list[Finding] = []
-    listeners = _default_mux_listeners(model)
+    listeners, unresolved = _default_mux_listeners(model)
     for file, line, alias, path in _imports(model):
         if path not in (_PPROF_IMPORT, "expvar"):
             continue
         mod = _module(model, file)
         mine = [f for m, f in listeners if m == mod]
         same = [f for f in mine if _dir(f.file) == _dir(file)]
-        if not mine and _module_has_listener(model, mod):
+        if not mine and mod not in unresolved and _module_has_listener(model, mod):
             continue                                       # every listener in the module has its own handler
         conf = _surely(same[0], model) if same else REVIEW
         if same:
             where = "and this package serves the default mux (a nil handler)"
         elif mine:
             where = "and another package of this module serves the default mux"
+        elif mod in unresolved:
+            where = ("and a server of this module is started with a handler the scanner cannot resolve (a variable, or "
+                     "a server value built in another file), so it cannot tell whether the default mux is served")
         else:
             where = "and the scanner found no listener in this module, so it cannot tell whether the default mux is served"
         if path == _PPROF_IMPORT:
@@ -528,8 +549,8 @@ def _check_plaintext(model: GoModel) -> list[Finding]:
             triggers.add(_module(model, rf.file))
     out: list[Finding] = []
 
-    def report(fact, v: Value) -> None:
-        a = _addr(v)
+    def report(fact, v: Value | None) -> None:
+        a = "public" if v is None else _addr(v)
         if a in ("loopback", "local") or _module(model, fact.file) not in triggers:
             return
         what = ("on all interfaces or a public address" if a == "public" else
@@ -546,9 +567,10 @@ def _check_plaintext(model: GoModel) -> list[Finding]:
             report(c, c.args[0])
     served = {c.file for c in calls_for(model, "GO-CFG-004")
               if c.pkg == "net/http" and c.recv == "Server" and c.name == "ListenAndServe"}
-    for c in model.facts.composites:
-        if c.pkg == "net/http" and c.type_name == "Server" and c.file in served and "Addr" in c.fields:
-            report(c, c.fields["Addr"])
+    for g in _groups([c for c in model.facts.composites
+                      if c.pkg == "net/http" and c.type_name == "Server" and c.file in served]):
+        got = g.fields.get("Addr")                      # no Addr: the server listens on all interfaces (":http")
+        report(got[1] if got else g.first, got[0] if got else None)
     return out
 
 
@@ -604,6 +626,8 @@ def _creds_state(args: list[Value]) -> str:
     for a in args:
         t = a.text.strip()
         if _CREDS.search(t):
+            if "insecure.NewCredentials" in t:
+                continue                                   # grpc.Creds(insecure.NewCredentials()) is no credential
             return "yes"
         if t.endswith("...") or not _GRPC_OPTION.match(t):
             state = "unknown"
@@ -645,7 +669,10 @@ def _check_grpc(model: GoModel) -> list[Finding]:
                 "and any tokens in it are sent in clear text. Pass `grpc.Creds(credentials.NewTLS(...))` or serve on "
                 "loopback behind a TLS proxy." + _why(conf, why), c, conf))
         elif c.name in ("Dial", "DialContext", "NewClient"):
-            if not any(_INSECURE.search(a.text) for a in c.args):
+            insecure = any(_INSECURE.search(a.text) for a in c.args)
+            spread = any(a.text.strip().endswith("...") for a in c.args)
+            seen = any(re.search(r"With(?:Transport)?Credentials|WithPerRPC", a.text) for a in c.args)
+            if not insecure and not (spread and not seen):
                 continue
             idx = 1 if c.name == "DialContext" else 0
             if len(c.args) <= idx:
@@ -656,12 +683,17 @@ def _check_grpc(model: GoModel) -> list[Finding]:
                 continue
             conf = (_both(watch.confidence(c, target, degraded=_degraded(model)), _surely(c, model))
                     if a == "public" else REVIEW)
+            if not insecure:
+                conf = REVIEW
             where = "a non-loopback target" if a == "public" else "a target the scanner cannot read"
+            what = ("insecure transport credentials" if insecure else
+                    "an option list passed as `opts...` in which no credential option is visible")
+            reason = ("the target or the call is not resolved" if insecure
+                      else "the spread options may add `grpc.WithInsecure` or may carry the credentials")
             out.append(watch.finding(
                 "GO-CFG-006", "medium", "gRPC client without transport security",
-                f"The client dials {where} with insecure transport credentials. Traffic and any tokens in it are sent "
-                "in clear text. Use `credentials.NewTLS(...)`." + _why(conf, "the target or the call is not resolved"),
-                c, conf))
+                f"The client dials {where} with {what}. Traffic and any tokens in it may be sent in clear text. Use "
+                "`credentials.NewTLS(...)`." + _why(conf, reason), c, conf))
     return out
 
 
@@ -747,6 +779,31 @@ def _check_server_timeouts(model: GoModel) -> list[Finding]:
 
 
 # -- GO-RES-003 outbound HTTP timeouts --------------------------------------------------------------------------------
+def _default_client_lines(model: GoModel) -> set[tuple[str, int]]:
+    """(file, line) of every ``http.DefaultClient`` in a non-test file that imports net/http. The facts carry no
+    receiver for it, so it is found in the source text."""
+    if "cfg_default_client" in model.cache:
+        return model.cache["cfg_default_client"]
+    out: set[tuple[str, int]] = set()
+    for p in iter_go_files(model.root):
+        if p.name.endswith("_test.go"):
+            continue
+        text = _read(p)
+        if text is None or "DefaultClient" not in text:
+            continue
+        alias = next((a or "http" for _, a, path in _file_imports(text) if path == "net/http" and a not in ("_", ".")),
+                     None)
+        if alias is None:
+            continue
+        pat = re.compile(rf"\b{re.escape(alias)}\.DefaultClient\b")
+        rel = p.relative_to(model.root).as_posix()
+        for i, raw in enumerate(text.splitlines(), 1):
+            if pat.search(raw.split("//")[0]):
+                out.add((rel, i))
+    model.cache["cfg_default_client"] = out
+    return out
+
+
 def _check_client_timeouts(model: GoModel) -> list[Finding]:
     degraded = _degraded(model)
     out: list[Finding] = []
@@ -769,9 +826,18 @@ def _check_client_timeouts(model: GoModel) -> list[Finding]:
             "GO-RES-003", "low", "HTTP client without a timeout",
             "The `http.Client` has no `Timeout` (or it is zero), so a stalled server holds the request and its "
             "goroutine forever. Set `Timeout`." + _why(conf, why), fact, conf))
+    default_lines = _default_client_lines(model)
+    for file, line in sorted(default_lines):
+        out.append(watch.finding(
+            "GO-RES-003", "low", "HTTP request with http.DefaultClient",
+            "`http.DefaultClient` is used, and it has no timeout, so a stalled server holds the request and its "
+            "goroutine forever. Use a client with `Timeout`. It is REVIEW because the use was found in the source "
+            "text only.", _At(file, line), REVIEW))
     for c in calls_for(model, "GO-RES-003"):
         if c.pkg != "net/http":
             continue
+        if (c.file, c.line) in default_lines:
+            continue                                       # already reported as a DefaultClient use
         if c.recv is None:
             conf = _surely(c, model)
             out.append(watch.finding(
