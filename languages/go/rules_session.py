@@ -413,6 +413,8 @@ _STRING_LIKE = frozenset({"string", "[]byte", "[]uint8", "untyped string"})
 _CHAIN = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 _CONFIRM = frozenset({"confirm", "confirmation", "repeat", "retype"})
 _STATE_WORDS = frozenset({"state", "kind", "type"})
+_GENERIC_LAST = frozenset({"value", "raw", "string", "bytes", "data", "val", "text"})
+_PASSWORD_WORDS = frozenset({"pass", "password", "passwd", "pwd", "passphrase"})
 
 
 def _judged_names(v: Value) -> list[str]:
@@ -420,6 +422,8 @@ def _judged_names(v: Value) -> list[str]:
     the last one, because the qualifier says where the value lives and not what it is; for anything else (a call, an
     index) every name."""
     if _CHAIN.fullmatch(v.text.strip()) and v.names and v.names[-1] == v.text.strip().rsplit(".", 1)[1]:
+        if len(v.names) > 1 and v.names[-1].lower() in _GENERIC_LAST:
+            return v.names[-2:]                        # `token.Raw`: the last name says nothing, the qualifier does
         return v.names[-1:]
     return list(v.names)
 
@@ -462,7 +466,17 @@ def _import_qualified(model: GoModel, file: str, v: Value) -> bool:
         return False
     pkg, name = t.split(".")
     imports = _file_imports(model, file)
-    return bool(imports) and pkg in imports and name[:1].isupper()
+    if not (bool(imports) and pkg in imports and name[:1].isupper()):
+        return False
+    if v.const is not None:
+        return True                                    # the front end proved a constant
+    return _type_state_known_not_string(v)
+
+
+def _type_state_known_not_string(v: Value) -> bool:
+    """A type-resolved fact whose type is neither a string nor bytes (a lexer token type, an enum)."""
+    ty = v.type
+    return ty is not None and ty not in _STRING_LIKE and not re.fullmatch(r"\[\d*\](?:byte|uint8)", ty)
 
 
 def _secret_ident(v: Value) -> str | None:
@@ -480,8 +494,9 @@ def _pair_secret(model: GoModel, file: str, sv: Value, ov: Value) -> str | None:
     name = _secret_ident(sv)
     if name is None or _import_qualified(model, file, sv):
         return None
-    if any(w in _CONFIRM for v in (sv, ov) for n in _judged_names(v) for w in _tokens(n)):
-        return None
+    toks = [[w for n in _judged_names(v) for w in _tokens(n)] for v in (sv, ov)]
+    if any(w in _CONFIRM for ts in toks for w in ts) and all(any(w in _PASSWORD_WORDS for w in ts) for ts in toks):
+        return None                                    # a password against its confirmation: two user inputs
     return name
 
 
@@ -691,7 +706,7 @@ def _scan_package_for_jwt(model: GoModel, d: str, file: str) -> bool:
             return True
         text = "\n".join(_COMMENT.sub("", ln) for ln in lines)
         for m in _IMPORT_LINE.finditer(text):
-            if any(m.group(2) == p or m.group(2).startswith(p + "/") for p in _JWT_PKGS):
+            if "jwt" in m.group(2).lower():
                 return True
     return False
 
@@ -710,7 +725,40 @@ def _helper_checks_method(model: GoModel, c: CallFact, kf: Value) -> bool:
     d = _dir_of(c.file)
     found = [fn for fn in model.facts.functions.values()
              if fn.name == m.group(1) and fn.receiver is None and _dir_of(fn.file) == d]
-    return len(found) == 1 and bool(_METHOD_READ.search(_COMMENT.sub("", found[0].body)))
+    return len(found) == 1 and _literal_checks_method(_COMMENT.sub("", found[0].body))
+
+
+_TOKEN_PARAM = re.compile(r"\bfunc\s*\(\s*(\w+)\s+\*(?:\w+\.)?Token\s*\)")
+
+
+def _blank_strings(t: str) -> str:
+    """``t`` with the inside of string and rune literals replaced by spaces (same length), for brace matching."""
+    return re.sub(r'"(?:\\.|[^"\\\n])*"|`[^`]*`|\'(?:\\.|[^\'\\\n])*\'',
+                  lambda m: m.group(0)[0] + " " * (len(m.group(0)) - 2) + m.group(0)[-1], t)
+
+
+def _literal_checks_method(body: str) -> bool:
+    """True when a function literal in ``body`` that takes a ``*jwt.Token`` compares or type-asserts that token's
+    ``Method`` (or its ``alg`` header). A ``.Method`` that is only read or logged, or belongs to another value, is not
+    a check."""
+    blank = _blank_strings(body).replace("interface{}", "interface__").replace("struct{}", "struct__")
+    for m in _TOKEN_PARAM.finditer(blank):
+        param = re.escape(m.group(1))
+        start = blank.find("{", m.end())
+        if start < 0:
+            continue
+        depth, end = 0, len(blank)
+        for j in range(start, len(blank)):
+            depth += blank[j] == "{"
+            depth -= blank[j] == "}"
+            if depth == 0:
+                end = j
+                break
+        lit = body[start:end + 1]
+        subject = (rf"\b{param}\.Method(?:\.Alg\(\))?|\b{param}\.Header\[\s*\"alg\"\s*\]")
+        if re.search(rf"(?:{subject})\s*(?:==|!=)|(?:==|!=)\s*(?:{subject})|\b{param}\.Method\.\(", lit):
+            return True
+    return False
 
 
 def _paren_close(t: str, i: int) -> int:
@@ -725,6 +773,12 @@ def _paren_close(t: str, i: int) -> int:
         if depth == 0:
             return j
     return -1
+
+
+def _key_like_argument(kf: Value) -> bool:
+    """A function literal, or a name or selector with ``key`` in it: the shape of a JWT keyfunc argument, so a
+    name-matched ``Parse`` is not dropped as another library's parser."""
+    return kf.kind == "func" or any("key" in n.lower() for n in (*kf.names, kf.text))
 
 
 def _check_jwt_parse(model: GoModel) -> list[Finding]:
@@ -743,7 +797,8 @@ def _check_jwt_parse(model: GoModel) -> list[Finding]:
             continue
         if any("WithValidMethods" in a.text for a in c.args[idx + 1:]):
             continue
-        if c.recv and c.resolution == "name" and not _package_may_use_jwt(model, c.file):
+        if c.recv and c.resolution == "name" and not _package_may_use_jwt(model, c.file) \
+                and not _key_like_argument(c.args[idx]):
             continue                  # a name-matched `Parse` on a receiver in a package that imports no jwt module
         origin = _parser_valid_in_file(model, c) if c.recv else False
         if origin is True:

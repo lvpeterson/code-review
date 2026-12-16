@@ -42,12 +42,15 @@ IMPORT_HTML = 'package a\n\nimport (\n\t"golang.org/x/net/html"\n)\n\nfunc f() {
 
 # -- 1. lexer and enum constants ---------------------------------------------------------------------------------
 def test_c1_import_qualified_constant_is_not_a_secret(tmp_path):
-    assert not sess3(tmp_path, V("tt", ["tt"]), V("html.ErrorToken", ["html", "ErrorToken"]), {"a.go": IMPORT_HTML})
+    ev = V("html.ErrorToken", ["html", "ErrorToken"], type="golang.org/x/net/html.TokenType")
+    assert not sess3(tmp_path, V("tt", ["tt"]), ev, {"a.go": IMPORT_HTML})
+    assert not sess3(tmp_path, V("tt", ["tt"]), V("html.ErrorToken", ["html", "ErrorToken"], const=1), {"a.go": IMPORT_HTML})
 
 
 def test_c1_import_qualified_constant_with_alias_is_not_a_secret(tmp_path):
     src = 'package a\n\nimport h "golang.org/x/net/html"\n'
-    assert not sess3(tmp_path, V("tt", ["tt"]), V("h.ErrorToken", ["h", "ErrorToken"]), {"a.go": src})
+    ev = V("h.ErrorToken", ["h", "ErrorToken"], type="golang.org/x/net/html.TokenType")
+    assert not sess3(tmp_path, V("tt", ["tt"]), ev, {"a.go": src})
 
 
 def test_c1_state_kind_name_is_not_a_secret(tmp_path):
@@ -96,7 +99,7 @@ def test_c3_keep_id_first_and_hash(tmp_path):
 
 # -- 4. password vs confirmation ---------------------------------------------------------------------------------
 def test_c4_confirmation_is_not_compared_as_a_secret(tmp_path):
-    for other in ("Confirmation", "form.PasswordConfirm", "repeatPassword", "retype"):
+    for other in ("form.PasswordConfirm", "repeatPassword", "passwordRetype", "passwdConfirmation"):
         names = other.split(".") if "." in other else [other]
         assert not sess3(tmp_path, V("form.Password", ["form", "Password"]), V(other, names)), other
 
@@ -228,15 +231,15 @@ def test_c6_comment_only_method_mention_is_not_a_check(tmp_path):
 NO_JWT = "package a\n\nimport \"github.com/yuin/goldmark/parser\"\n\nfunc g() { r := p.Parse(x) }\n"
 
 
-def md(tmp_path, files, kf="func(t *T) {...}", **kw):
+def md(tmp_path, files, kf="func(t *T) {...}", kind="func", **kw):
     call = parse_call(kf, resolution="name", **kw)
-    call.args[1] = V(kf, kind="func", span=[5, 5])
+    call.args[1] = V(kf, kind=kind, span=[5, 5] if kind == "func" else None)
     m = model(tmp_path, calls=[call], files=files)
     return rule(m, "GO-JWT-001")
 
 
 def test_c8_name_matched_parse_without_jwt_import_is_not_reported(tmp_path):
-    assert not md(tmp_path, {"a.go": NO_JWT})
+    assert not md(tmp_path, {"a.go": NO_JWT}, kf="ctx", kind="other")
 
 
 def test_c8_keep_when_a_sibling_file_imports_jwt(tmp_path):
@@ -253,3 +256,67 @@ def test_c8_keep_jwt_in_another_directory_is_not_this_package_but_type_matched_i
     call.args[1] = V("func(t *T) {...}", kind="func", span=[5, 5])
     m = model(tmp_path, calls=[call], files={"a.go": NO_JWT})
     assert rule(m, "GO-JWT-001")
+
+
+# -- round 2: noise filters must not hide real findings ----------------------------------------------------------
+CFG = 'package a\n\nimport (\n\t"example.com/app/config"\n\t"example.com/app/cfg"\n)\n'
+
+
+def ch(v):
+    return V(v, v.split("."))
+
+
+def test_n1_unproven_import_qualified_name_is_reported(tmp_path):
+    assert sess3(tmp_path, ch("config.AdminSecret"), ch("got"), {"a.go": CFG})
+    assert sess3(tmp_path, ch("cfg.APIToken"), ch("t"), {"a.go": CFG})
+
+
+def test_n1_string_typed_import_qualified_name_is_reported(tmp_path):
+    ev = V("config.AdminSecret", ["config", "AdminSecret"], type="string")
+    assert sess3(tmp_path, ev, ch("got"), {"a.go": CFG})
+
+
+def test_n2_confirmation_token_is_reported(tmp_path):
+    assert sess3(tmp_path, ch("confirmToken"), ch("token"))
+    assert sess3(tmp_path, ch("user.ConfirmationToken"), ch("r.Token"))
+    assert sess3(tmp_path, ch("emailConfirmToken"), ch("got"))
+
+
+def test_n3_generic_last_name_judges_qualifier(tmp_path):
+    assert sess3(tmp_path, ch("secret.Value"), ch("x"))
+    assert sess3(tmp_path, ch("token.Raw"), ch("x"))
+    assert not sess3(tmp_path, ch("idToken.Subject"), ch("x"))
+    assert not sess3(tmp_path, ch("token.DataAtom"), ch("x"))
+
+
+LOG = ("func keyFn(k []byte) jwt.Keyfunc {\n\treturn func(t *jwt.Token) (any, error) {\n"
+       "\t\tlog.Printf(\"alg %v\", t.Method.Alg())\n\t\treturn k, nil\n\t}\n}\n")
+HTTP = ("func keyFn(r *http.Request) jwt.Keyfunc {\n\tif r.Method == \"GET\" { log.Print() }\n"
+        "\treturn func(t *jwt.Token) (any, error) { return k, nil }\n}\n")
+ASSERT = ("func keyFn(k []byte) jwt.Keyfunc {\n\treturn func(t *jwt.Token) (interface{}, error) {\n"
+          "\t\tif _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok { return nil, e }\n\t\treturn k, nil\n\t}\n}\n")
+HDR = ("func keyFn(k []byte) jwt.Keyfunc {\n\treturn func(tok *jwt.Token) (any, error) {\n"
+       "\t\tif tok.Header[\"alg\"] != \"HS256\" { return nil, e }\n\t\treturn k, nil\n\t}\n}\n")
+
+
+def test_n4_method_only_logged_or_on_request_is_reported(tmp_path):
+    assert jwt1(tmp_path, "keyFn(k)", [fn("keyFn", LOG)])
+    assert jwt1(tmp_path, "keyFn(r)", [fn("keyFn", HTTP)])
+
+
+def test_n4_comparison_or_assertion_on_token_method_is_a_check(tmp_path):
+    assert not jwt1(tmp_path, "keyFn(k)", [fn("keyFn", ASSERT)])
+    assert not jwt1(tmp_path, "keyFn(k)", [fn("keyFn", HDR)])
+
+
+def test_n5_cross_package_parser_and_gopkg_import_are_reported(tmp_path):
+    xp = 'package a\n\nimport "example.com/app/auth"\n\nfunc g() { auth.P.Parse(s, auth.KeyFunc) }\n'
+    assert md(tmp_path, {"a.go": xp}, kf="auth.KeyFunc", kind="other")
+    assert md(tmp_path, {"a.go": xp}, kf="func(t *T) {...}")
+    gp = 'package a\n\nimport jwt "gopkg.in/dgrijalva/jwt-go.v3"\n\nfunc g() { r := p.Parse(x) }\n'
+    assert md(tmp_path, {"a.go": gp}, kf="ctx", kind="other")
+
+
+def test_n5_markdown_shape_without_key_argument_is_dropped(tmp_path):
+    assert not md(tmp_path, {"a.go": NO_JWT}, kf="ctx", kind="other")
+    assert not md(tmp_path, {"a.go": NO_JWT}, kf="reader.Context()", kind="other")
