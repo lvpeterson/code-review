@@ -396,6 +396,6 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
 - **GO-RES-003** (low) -- `http.Get`, `Post`, `Head`, `PostForm`, and an `http.Client` literal with no `Timeout` (or zero). A
   timeout from a variable is `REVIEW`. `http.DefaultClient` is found in the source text (the facts carry no receiver for it) and is
   `REVIEW`, whatever other clients the module builds; a `Client` method call in a module that builds no client with a
-  `Timeout` is `REVIEW`. Known gap: a zero-value `var srv http.Server` or `new(http.Server)` that is started has no
-  composite fact, so its missing read timeout is not reported (needs a producer fact). `NewRequestWithContext` with a
+  `Timeout` is `REVIEW`. GO-RES-001: a `Server.ListenAndServe`, `ListenAndServeTLS`, `Serve` or `ServeTLS` call in a file with no
+  `http.Server` composite fact (a zero value, `new(http.Server)`, a literal in another file) is `REVIEW` medium. `NewRequestWithContext` with a
   deadline context is out of scope and is not reported.

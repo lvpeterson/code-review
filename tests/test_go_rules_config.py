@@ -589,12 +589,21 @@ def test_cfg001_a_real_gin_mode_line_after_a_comment_still_hides_it(tmp_path):
     none_at(_run(m), "g1/cmd/b/main.go", 5)
 
 
-# F7: parked. `var srv http.Server` and `srv := new(http.Server)` give a Server.ListenAndServe call fact but no
-# composite fact (the producers emit composites only for literals and field assignments), so the missing read timeout
-# cannot be seen. Needs a producer fact (a composite with origin "zero" or "new" for the declaration).
-@pytest.mark.xfail(strict=True, reason="F7 parked: no composite fact for a zero-value or new(http.Server) declaration")
+# F7: a started server with no http.Server composite in its file gives no timeout facts, so it is REVIEW.
+@pytest.mark.parametrize("degraded", [False, True])
 @pytest.mark.parametrize("decl", ["var srv http.Server", "srv := new(http.Server)"])
-def test_res001_a_zero_value_server_started_without_a_read_timeout_is_medium(tmp_path, decl):
-    files = {"main.go": _HTTP + f"func f() {{\n\t{decl}\n\tsrv.ListenAndServe()\n}}\n"}
-    fs = _run(_scene(tmp_path, files, [_call("main.go", 8, "net/http", "Server", "ListenAndServe")]))
-    assert [f for f in fs if f.check_id == "GO-RES-001"]
+@pytest.mark.parametrize("name", ["ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS"])
+def test_res001_a_server_started_without_a_visible_literal_is_review(tmp_path, decl, name, degraded):
+    files = {"main.go": _HTTP + f"func f() {{\n\t{decl}\n\tsrv.{name}()\n}}\n"}
+    call = _call("main.go", 8, "net/http", "Server", name, resolution="name" if degraded else "type")
+    fs = _run(_scene(tmp_path, files, [call], degraded="no helper" if degraded else None))
+    one(fs, "main.go", 8, "GO-RES-001", "REVIEW", "medium")
+
+
+def test_res001_a_started_server_whose_literal_has_a_read_header_timeout_is_not_reported(tmp_path):
+    files = {"main.go": _HTTP + "func f() {\n\tsrv := &http.Server{ReadHeaderTimeout: 5 * time.Second}\n\tsrv.ListenAndServe()\n}\n"}
+    call = _call("main.go", 9, "net/http", "Server", "ListenAndServe")
+    comp = _comp("main.go", 8, "net/http", "Server", {"ReadHeaderTimeout": _SECURE}, var="srv")
+    fs = _run(_scene(tmp_path, files, [call], [comp]))
+    none_at(fs, "main.go", 8)
+    none_at(fs, "main.go", 9)

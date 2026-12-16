@@ -775,6 +775,15 @@ def _check_server_timeouts(model: GoModel) -> list[Finding]:
                 f"`http.{c.name}` starts a server that cannot have timeouts. A slow client keeps a connection open "
                 "forever (slowloris). Build an `http.Server` with `ReadHeaderTimeout` and call its method."
                 + _why(conf, "the call was matched by name only"), c, conf))
+    built = {c.file for c in model.facts.composites if c.pkg == "net/http" and c.type_name == "Server"}
+    for c in sorted(model.facts.calls, key=lambda c: (c.file, c.line)):
+        if c.pkg == "net/http" and c.recv == "Server" and c.name in _SERVE and c.file not in built:
+            out.append(watch.finding(
+                "GO-RES-001", "medium", "HTTP server started, timeouts not visible",
+                f"`Server.{c.name}` starts a server whose `http.Server` value is not built in this file (a zero value, "
+                "`new(http.Server)`, or a literal in another file), so the scanner cannot see whether it sets "
+                "`ReadHeaderTimeout` or `ReadTimeout`. Set `ReadHeaderTimeout`. It is REVIEW because the server's "
+                "fields are not visible.", c, REVIEW))
     return out
 
 

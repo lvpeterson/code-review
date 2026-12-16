@@ -25,3 +25,11 @@ Notes: F5 treats a typed variable handler as resolved custom (a typed alias of D
 variable handlers carry no type, so pprof with such a listener is REVIEW there. No go_tables.json change, no producer change.
 
 Go unit tests: tools/go-ir ./internal/tables TestWatchMatchingFollowsThePythonReader fails ([github.com/golang-jwt/jwt/v5 Parser Parse] matched). go_tables.json and tools/go-ir are untouched by this round, so it predates it.
+
+## F7 follow-up (rule-only)
+F7 is no longer parked. GO-RES-001 now reports REVIEW medium on a `Server.ListenAndServe/ListenAndServeTLS/Serve/ServeTLS` call
+in a file with no `net/http` `Server` composite fact. The call fact carries no receiver variable name, so the match is per file, not
+per var. Tests: test_res001_a_server_started_without_a_visible_literal_is_review (4 methods x 2 decls x helper/degraded = 16, was
+xfail) and the negative test_res001_a_started_server_whose_literal_has_a_read_header_timeout_is_not_reported. Windows go/owasp: 3338
+passed, 128 skipped. Docker python files: 237 passed (Go unit tests not rerun; the earlier internal/tables failure is unchanged).
+README updated.
