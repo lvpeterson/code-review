@@ -554,9 +554,9 @@ def _check_bodies(model: GoModel) -> list[Finding]:
             bad = list(unk.values())
             why.append("the receiver of `.Body` could not be tied to the handler's request")
         if not bad:
-            if reach.truncated and (rf.methods is None or _BODY_METHODS & {m.upper() for m in rf.methods}):
+            if reach.truncated:                    # any method: a Go handler can read r.Body on a GET
                 out.append(watch.finding(
-                    "GO-RES-002", sev, "handler call tree too deep to check: request body size not checked",
+                    "GO-RES-002", "low", "handler call tree too deep to check: request body size not checked",
                     f"The handler of `{full_path(rf, model.facts)}` calls functions of the project that the scanner "
                     "did not follow to the end (the search is bounded), so it did not see whether a body is read "
                     "or limited below. Check that the handler caps the request body with `http.MaxBytesReader`. "

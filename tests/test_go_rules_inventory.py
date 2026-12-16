@@ -681,3 +681,14 @@ def test_res002_a_read_of_the_renamed_request_parameter_is_reported(tmp_path):
     h = _handler("h1", ["io.ReadAll(req.Body)"], sig="w http.ResponseWriter, req *http.Request")
     got = _res002(_synthetic(tmp_path, [h]))
     assert len(got) == 1 and got[0].confidence is None and got[0].severity == "medium"
+
+
+def test_res002_a_truncated_search_on_a_get_route_is_low_review(tmp_path):
+    handlers = [("d4", "func d4(r *http.Request) { io.ReadAll(r.Body) }"), ("d3", "func d3(r *http.Request) { d4(r) }"),
+                ("d2", "func d2(r *http.Request) { d3(r) }"), ("d1", "func d1(r *http.Request) { d2(r) }"),
+                _handler("h1", ["d1(r)"])]
+
+    def edit(facts):
+        facts.routes = [replace(r, methods=["GET"]) for r in facts.routes]
+    got = _res002(_synthetic(tmp_path, handlers, edit=edit))
+    assert len(got) == 1 and got[0].confidence == "REVIEW" and got[0].severity == "low"
