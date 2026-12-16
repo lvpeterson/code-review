@@ -281,7 +281,8 @@ def test_gin_still_owns_the_notes_when_config_is_detected_beside_it(tmp_path):
     gin, cfg = _run(tmp_path, "gin"), _run(tmp_path, "config")
     assert "Go echo routes reported under gin (framework not detected)" in gin.notes
     assert "some route note" in gin.notes
-    assert cfg.routes == [] and cfg.findings == []
+    # the fake routes have no handler function: GO-ERR-003 (unresolved handler REVIEW) is a project rule, not a route one
+    assert cfg.routes == [] and [x for x in cfg.findings if x.check_id != "GO-ERR-003"] == []
     assert cfg.notes == [] and not any("not detected" in n for n in cfg.notes)
 
 

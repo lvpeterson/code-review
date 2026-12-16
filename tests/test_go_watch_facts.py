@@ -382,3 +382,30 @@ def test_load_failed_dir_drops_the_helpers_watch_facts_before_the_front_end_adds
     m = model.prepare(tmp_path, allow_degraded=False)
     assert [(c.line, c.resolution) for c in m.facts.calls] == [(6, "name"), (10, "name")]
     model.clear_cache()
+
+
+def _pkgs(doc, name):
+    return {c["pkg"] for c in _calls(doc, name)}
+
+
+def test_untyped_receiver_keeps_only_candidates_from_imported_packages(tmp_path):
+    d = _doc(tmp_path, HEAD + 'import "log/slog"\n\nfunc f() { x := mystery(); x.Info("a") }\nfunc main() {}\n')
+    assert _pkgs(d, "Info") == {"log/slog"}
+
+
+def test_untyped_receiver_keeps_all_candidates_when_none_is_imported(tmp_path):
+    d = _doc(tmp_path, HEAD + 'func f() { x := mystery(); x.Info("a") }\nfunc main() {}\n')
+    assert _pkgs(d, "Info") == {"log/slog", "github.com/sirupsen/logrus"}
+
+
+def test_untyped_session_receiver_gives_the_imported_sessions_row_only(tmp_path):
+    d = _doc(tmp_path, HEAD + 'import "github.com/gorilla/sessions"\n\nfunc f(r, w any) { s := get(); s.Save(r, w) }\n'
+             'func main() {}\n')
+    assert _pkgs(d, "Save") == {"github.com/gorilla/sessions"}
+
+
+def test_untyped_receiver_filter_counts_the_imports_of_the_whole_package(tmp_path):
+    d = _doc(tmp_path, files={
+        "a.go": HEAD + 'import "go.uber.org/zap"\n\nvar logger = build()\n\nfunc build() *zap.SugaredLogger { return nil }\n',
+        "b.go": HEAD + 'import "github.com/sirupsen/logrus"\n\nfunc f() { logger.Infof("x") }\nfunc main() { _ = logrus.New }\n'})
+    assert "go.uber.org/zap" in _pkgs(d, "Infof")

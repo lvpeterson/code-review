@@ -425,7 +425,9 @@ vocabulary later rules reuse.
   handler (a function or an inline literal) whose function literal, or the project function it calls, has no
   `recover()` (directly or through a deferred project function) is reported; a goroutine target whose body is not in
   the project (`go lib.Do()`) is `REVIEW`. A watched call run directly by `go` is reported from its `in_go` fact. A
-  `go` statement in a function that is not a route handler is out of scope.
+  `go` statement in a function that is not a route handler is out of scope. A handler written `http.HandlerFunc(x)`
+  (any import alias of `net/http`) is judged as the same-package function `x`; a route whose handler still cannot be
+  resolved gives one `REVIEW` (low) at the registration.
 - **GO-LOG-002** (medium) -- a log call with an argument whose names include a secret token (`password`, `token`,
   `secret`, `cookie`, `authorization`, ...), unless the last token of that name is `length`, `len`, `count`, `hash`,
   `valid`, `ok` or `set`. A key/value logger pair whose key is a secret word (`slog.Info("x", "password", pw)`) is
@@ -434,4 +436,6 @@ vocabulary later rules reuse.
 - **GO-LOG-003** (low, always `REVIEW`) -- a project middleware classified `denies` whose function has no log call
   fact, and a login handler (route path or handler name in `login_words`) that denies with 401 or 403 (a `denies`
   handler, or the status in its source) and has no log call fact in it. A library middleware is not reported; an inline
-  or unreadable middleware is. The log call may be made by a function the handler calls.
+  or unreadable middleware is. The log call may be made by a function the handler calls. A login
+  handler written `http.HandlerFunc(x)` is judged as `x`; a login route (by path) whose handler cannot be resolved is
+  `REVIEW`.

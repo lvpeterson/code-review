@@ -176,13 +176,55 @@ def _function_region(model: GoModel, fn: Function) -> _Region | None:
     return _region(model, fn.file, fn.start_line, fn.end_line)
 
 
+def _raw_lines(model: GoModel, rel: str) -> list[str]:
+    """The source lines of a file with strings kept (an import path is a string), or an empty list."""
+    cache = model.cache.setdefault("err_raw", {})
+    if rel not in cache:
+        try:
+            p = model.root / rel
+            cache[rel] = p.read_text(encoding="utf-8", errors="replace").split("\n") \
+                if p.stat().st_size <= 1024 * 1024 else []
+        except OSError:
+            cache[rel] = []
+    return cache[rel]
+
+
+_HTTP_IMPORT = re.compile(r'^\s*(?:import\s+)?(?:([A-Za-z_]\w*)\s+)?"net/http"')
+
+
+def _wrapped_handler(model: GoModel, rf: RouteFact) -> Function | None:
+    """The function ``x`` of a registration written ``http.HandlerFunc(x)`` (any import alias of net/http) when ``x`` is
+    a plain function of the same package, else None."""
+    if rf.handler is not None or rf.handler_name.startswith("<inline"):
+        return None
+    lines = _raw_lines(model, rf.file)
+    if not lines:
+        return None
+    aliases = set()
+    for ln in lines:
+        m = _HTTP_IMPORT.match(ln)
+        if m and m.group(1) not in ("_", "."):
+            aliases.add(m.group(1) or "http")
+    text = " ".join(lines[max(rf.line - 1, 0):rf.line + 4])
+    for a in aliases:
+        m = re.search(r"(?<![\w.])" + re.escape(a) + r"\.HandlerFunc\(\s*([A-Za-z_]\w*)\s*\)", text)
+        if m:
+            here = rf.file.rpartition("/")[0]
+            cands = [f for f in model.facts.functions.values()
+                     if f.name == m.group(1) and not f.receiver and f.file.rpartition("/")[0] == here]
+            return cands[0] if len(cands) == 1 else None
+    return None
+
+
 def _route_region(model: GoModel, rf: RouteFact) -> _Region | None:
-    """The source of a route's handler: its function, or the literal written in the registration."""
+    """The source of a route's handler: its function, the literal written in the registration, or the function of an
+    ``http.HandlerFunc(x)`` conversion."""
     if rf.handler and rf.handler in model.facts.functions:
         return _function_region(model, model.facts.functions[rf.handler])
     if rf.handler is None and rf.handler_name.startswith("<inline"):
         return _inline_region(model, rf.file, rf.line)
-    return None
+    fn = _wrapped_handler(model, rf)
+    return _function_region(model, fn) if fn is not None else None
 
 
 def _function_text(fn: Function) -> str:
@@ -378,11 +420,20 @@ _GO_STMT = re.compile(r"(?<![\w.])go\s+(?=\S)")
 
 def _goroutines(model: GoModel) -> list[Finding]:
     regions: dict[tuple[str, int, int], tuple[_Region, RouteFact]] = {}
+    out: list[Finding] = []
+    unresolved: set[tuple[str, int]] = set()
     for rf in model.facts.routes:
         reg = _route_region(model, rf)
         if reg is not None:
             regions.setdefault((reg.file, reg.start, reg.end), (reg, rf))
-    out: list[Finding] = []
+        elif (rf.file, rf.line) not in unresolved:
+            unresolved.add((rf.file, rf.line))
+            out.append(watch.finding(
+                "GO-ERR-003", "low", "route handler not resolved: goroutine recovery not checked",
+                f"The handler of the route `{rf.path}` (`{rf.handler_name}`) could not be resolved to a function, so "
+                f"the scanner did not look for a goroutine started in it without `recover()`. Check that any goroutine "
+                f"the handler starts recovers from a panic. It is REVIEW because the handler body was not read.",
+                rf, REVIEW))
     seen: set[tuple[str, int]] = set()
     for c in model.facts.calls:
         if not c.in_go:
@@ -579,10 +630,19 @@ def _check_denials(model: GoModel) -> list[Finding]:
                "The scanner could not read its body, so it did not look for a log call.")
     for rf in facts.routes:
         fn = facts.functions.get(rf.handler) if rf.handler else None
+        if fn is None:
+            fn = _wrapped_handler(model, rf)
         if not _is_login(model, rf, fn):
             continue
         reg = _route_region(model, rf)
         if reg is None:
+            if (rf.file, rf.line) not in seen:
+                seen.add((rf.file, rf.line))
+                out.append(watch.finding(
+                    "GO-LOG-003", "low", "login handler not resolved: denial logging not checked",
+                    f"The handler of the login route `{rf.path}` (`{rf.handler_name}`) could not be resolved to a "
+                    f"function, so the scanner did not look for a log call on a denial. Check that it logs failed "
+                    f"logins. It is REVIEW because the handler body was not read.", rf, REVIEW))
             continue
         if not (rf.handler_auth == "denies" or _DENIAL.search(reg.text)):
             continue

@@ -304,3 +304,61 @@ def test_helper_gives_the_expected_findings_on_the_app(apps, go_helper):
     go_model.clear_cache()
     assert m.facts.producer == "go-ir" and m.degraded is None
     assert _got(_run(m)) == _expected("expected_findings.json")
+
+
+# -- wrapped and unresolved handlers ---------------------------------------------------------------------------------
+def _wrapped(tmp_path, wrapper, handler_src, path, name="login", handler_name="HandlerFunc", handler=None):
+    """One route at wrap.go:6 whose handler the producer could not resolve, plus one function ``name``."""
+    src = ('package main\n\nimport (\n\t"log"\n\t%s "net/http"\n)\n\nfunc routes(mux *http.ServeMux) {\n'
+           '\tmux.Handle("%s", %s)\n}\n\n%s\n') % ("h" if "h." in wrapper else "", path, wrapper, handler_src)
+    (tmp_path / "wrap.go").write_text(src, encoding="utf-8")
+    start = src.split("\n").index(next(l for l in src.split("\n") if l.startswith("func " + name))) + 1
+    end = src.count("\n") + 1 - 1
+    facts = _facts()
+    base = facts.routes[0]
+    facts.routes = [replace(base, router=None, framework="net/http", path=path, handler=handler,
+                            handler_name=handler_name, file="wrap.go", line=9, resolution="type")]
+    facts.calls = []
+    fn = replace(facts.functions["main.dump1"], id=f"main.{name}", name=name, file="wrap.go", start_line=start,
+                 end_line=end, body="")
+    facts.functions = {fn.id: fn}
+    if "func send(" in src:
+        facts.functions["main.send"] = replace(fn, id="main.send", name="send", start_line=15, end_line=15, body="func send() {}")
+    facts.routers = {}
+    facts.middleware_uses = []
+    return _run(GoModel(root=tmp_path, facts=facts, degraded=None))
+
+
+GO_BODY = "func work(w http.ResponseWriter, r *http.Request) {\n\tgo send(r)\n}\n\nfunc send(r *http.Request) {}\n"
+LOGIN_BODY = "func login(w http.ResponseWriter, r *http.Request) {\n\tw.WriteHeader(401)\n}\n"
+
+
+def test_err003_a_handlerfunc_wrapped_handler_is_judged_as_the_function(tmp_path):
+    fs = _wrapped(tmp_path, "http.HandlerFunc(work)", GO_BODY, "/work", name="work")
+    got = at(fs, "wrap.go", 13, "GO-ERR-003")
+    assert len(got) == 1 and got[0].severity == "medium" and got[0].confidence is None, [(f.line, f.severity) for f in fs]
+
+
+def test_err003_a_wrapper_through_an_import_alias_is_judged_the_same(tmp_path):
+    fs = _wrapped(tmp_path, "h.HandlerFunc(work)", GO_BODY, "/work", name="work")
+    assert len(at(fs, "wrap.go", 13, "GO-ERR-003")) == 1
+
+
+def test_log003_a_wrapped_login_handler_that_denies_with_no_log_is_low_review(tmp_path):
+    fs = _wrapped(tmp_path, "http.HandlerFunc(login)", LOGIN_BODY, "/login")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")
+
+
+def test_err003_an_unresolved_route_handler_is_low_review(tmp_path):
+    fs = _wrapped(tmp_path, "makeHandler()", "func makeHandler() http.Handler { return nil }\n", "/x",
+                  name="makeHandler", handler_name="makeHandler")
+    one(fs, "wrap.go", 9, "GO-ERR-003", "REVIEW", "low")
+
+
+def test_log003_an_unresolved_login_route_is_low_review_and_another_is_not(tmp_path):
+    fs = _wrapped(tmp_path, "makeHandler()", "func makeHandler() http.Handler { return nil }\n", "/login",
+                  name="makeHandler", handler_name="makeHandler")
+    one(fs, "wrap.go", 9, "GO-LOG-003", "REVIEW", "low")
+    fs = _wrapped(tmp_path, "makeHandler()", "func makeHandler() http.Handler { return nil }\n", "/items",
+                  name="makeHandler", handler_name="makeHandler")
+    none_at(fs, "wrap.go", 9, "GO-LOG-003")
