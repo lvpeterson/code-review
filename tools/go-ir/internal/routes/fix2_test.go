@@ -158,3 +158,19 @@ func TestLoopWithReturnMakesLaterRegistrationsConditional(t *testing.T) {
 		}
 	}
 }
+
+func TestUnresolvedHandlerShapesKeepTheirTextAndAreEmitted(t *testing.T) {
+	r := one(t, "nethttp", httpHead+
+		"var handlers = map[string]http.Handler{}\n\n"+
+		"func main() {\n\tmux := http.NewServeMux()\n"+
+		"\tmux.Handle(\"/opaque\", handlers[\"opaque\"])\n"+
+		"\tmux.Handle(\"/spec/\", http.FileServer(http.Dir(\"docs\")))\n}\n"+httpH)
+	got := map[string]string{}
+	for _, rt := range r.Routes {
+		got[rt.Path] = rt.HandlerName
+	}
+	if got["/opaque"] != "handlers[\"opaque\"]" || got["/spec/"] != "Dir" || len(got) != 2 {
+		dump(t, r)
+		t.Fatalf("handler names = %v", got)
+	}
+}

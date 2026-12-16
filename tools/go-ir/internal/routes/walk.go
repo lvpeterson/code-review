@@ -607,8 +607,15 @@ func (s *scan) unwrap(node ast.Expr, c *fnCtx) (ast.Expr, []*ast.CallExpr, strin
 			isHTTP = frameworkFor(s.t, s.pkgPathOf(sel.X, c)) == "net_http"
 		}
 		if s.isConversion(call, c) && len(call.Args) > 0 {
-			node = unparen(call.Args[len(call.Args)-1])
-			continue
+			arg := unparen(call.Args[len(call.Args)-1])
+			switch arg.(type) {
+			case *ast.Ident, *ast.SelectorExpr, *ast.CallExpr, *ast.FuncLit:
+				node = arg
+				continue
+			}
+			// A conversion of a literal (http.Dir("docs")) is not a handler
+			// expression: the conversion call itself is the terminal.
+			break
 		}
 		if len(call.Args) == 0 {
 			break
@@ -746,6 +753,17 @@ func (s *scan) handlerInfo(terminal ast.Expr, c *fnCtx) (*funcInfo, string, ast.
 	fi := s.funcOfExpr(terminal, c)
 	if fi != nil {
 		return fi, s.bare(terminal), fi.decl
+	}
+	if ix, ok := unparen(terminal).(*ast.IndexExpr); ok {
+		// An unresolved index expression (handlers["x"]) keeps its full text;
+		// only a generic instantiation f[T] is named by its function.
+		generic := false
+		if t := c.pkg.info.TypeOf(ix.X); t != nil {
+			_, generic = t.Underlying().(*types.Signature)
+		}
+		if !generic {
+			return nil, types.ExprString(ix), nil
+		}
 	}
 	return nil, s.bare(terminal), nil
 }
