@@ -387,13 +387,88 @@ def _call_names(model: GoModel, reg: _Region) -> list[str]:
     return cache[key]
 
 
-def _reach(model: GoModel, start: _Region, own: Function | None) -> _Reach:
+_REQ_ARG = re.compile(r"^[&*]?\s*(?:r|req|request|c|ctx|body|[\w.]*\.Request(?:\s*\(\s*\))?|[\w.]*\.Body"
+                      r"|[\w.]*(?:[Rr]eader|[Bb]ody))$")
+
+
+_REQ_NAMES = {"r", "req", "request", "c", "ctx"}
+_CLOSURE = re.compile(r"(?:(?<=[=(,])|(?<=return)|(?<=\bgo)|(?<=:=))\s*func\s*\([^)]*\)[^{;]*\{")
+
+
+def _stores_request(text: str) -> bool:
+    """True when the region keeps the request, its body or the framework context somewhere that outlives the call: a
+    field, a package-level variable, a channel, or a closure that is assigned, returned, passed or started with `go`.
+    Source-text matching, so it errs towards yes."""
+    names = set(_REQ_PARAM.findall(text)) | set(_CTX_PARAM.findall(text)) | _REQ_NAMES
+    alt = "|".join(sorted(map(re.escape, names)))
+    val = rf"&?(?:{alt})\b(?:\s*\.\s*(?:Body|Request)(?:\s*\(\s*\))?)?"
+    if re.search(rf"[\w\])]\s*\.\s*\w+(?:\s*\[[^\]]*\])?\s*(?<![:=!<>])=(?!=)\s*{val}\s*(?:$|;|//|\}})", text, re.M):
+        return True
+    if re.search(rf"[\w\]]\s*<-\s*{val}", text):
+        return True
+    for m in re.finditer(rf"^[ \t]*([A-Za-z_]\w*)\s*(?<![:=!<>])=(?!=)\s*{val}\s*(?:$|;|//)", text, re.M):
+        v = m.group(1)
+        if not re.search(rf"\bvar\s+{v}\b|\b{v}\s*(?:,\s*\w+\s*)?:=", text):
+            return True
+    for m in _CLOSURE.finditer(text):
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            depth += (text[i] == "{") - (text[i] == "}")
+            i += 1
+        if re.search(rf"\b(?:{alt})\b", text[m.end():i]):
+            return True
+    return False
+
+
+def _may_read(model: GoModel, scan: "_Scan") -> set[str]:
+    """Ids of the project functions that may read a request body or cap it (a limit below a cut-off changes the verdict
+    too): one that contains a body read or a limit, one that makes a call
+    the scanner cannot resolve (no package, no project function of that name: an interface method, a function value)
+    and passes it the request, its body or a context, and, transitively over the same name-based call graph `_reach`
+    follows, one that calls such a function. Computed once per scan, with no depth cap."""
+    cache = model.cache
+    if "inv_mayread" in cache:
+        return cache["inv_mayread"]
+    names = _by_name(model)
+    unresolved: dict[str, list[CallFact]] = {}
+    for c in model.facts.calls:
+        if not c.pkg and c.name not in names and c.args:
+            unresolved.setdefault(c.file, []).append(c)
+    callers: dict[str, set[str]] = {}            # callee name -> ids of the functions that call it
+    work: list[Function] = []
+    reads: set[str] = set()
+    for f in model.facts.functions.values():
+        reg = _fn_region(model, f)
+        if reg is None:
+            continue
+        for n in _call_names(model, reg):
+            callers.setdefault(n, set()).add(f.id)
+        req_names = set(_REQ_PARAM.findall(reg.text)) | set(_CTX_PARAM.findall(reg.text))
+        passes = any(f.start_line <= c.line <= f.end_line and any(
+            _REQ_ARG.match(a.text.strip()) or a.text.strip().lstrip("&*") in req_names for a in c.args)
+            for c in unresolved.get(f.file, ()))
+        rq, unk = scan.read_in(reg)
+        if rq or unk or passes or scan.limited(reg):
+            reads.add(f.id)
+            work.append(f)
+    while work:
+        f = work.pop()
+        for cid in callers.get(f.name, ()):
+            if cid not in reads:
+                reads.add(cid)
+                work.append(model.facts.functions[cid])
+    cache["inv_mayread"] = reads
+    return reads
+
+
+def _reach(model: GoModel, start: _Region, own: Function | None, may_read: set[str]) -> _Reach:
     """The handler's region and the project functions it calls, up to three levels down (by name). The search is
     bounded: a name with more candidates than the budget left is not followed (the handler becomes ambiguous), and a
-    callee left unread at the depth cap marks the result as truncated, so the caller can say REVIEW."""
+    callee left unread at a cap marks the result as truncated, so the caller can say REVIEW -- but only when a cut-off
+    candidate may read a body (`may_read`); a cut-off that cannot reach a read is not a truncation."""
     names = _by_name(model)
     regions, unique = [start], [start]
-    ambiguous = truncated = False
+    ambiguous = truncated = cut = False
     seen = {own.id} if own is not None else set()
     todo = [(start, 0, True)]
     while todo:
@@ -403,10 +478,14 @@ def _reach(model: GoModel, start: _Region, own: Function | None) -> _Reach:
             if not cands:
                 continue
             if depth >= 3:
-                truncated = True
-                break
+                cut = True
+                if any(f.id in may_read for f in cands):
+                    truncated = True
+                    break
+                continue
             if len(cands) > _MAX_REGIONS - len(regions):
-                ambiguous = truncated = True
+                ambiguous = cut = True
+                truncated = truncated or any(f.id in may_read for f in cands)
                 continue
             sure = certain and len(names[name]) == 1
             ambiguous = ambiguous or len(names[name]) > 1
@@ -420,6 +499,8 @@ def _reach(model: GoModel, start: _Region, own: Function | None) -> _Reach:
                 if sure:
                     unique.append(sub)
                 todo.append((sub, depth + 1, sure))
+    if cut and not truncated and any(_stores_request(r.text) for r in regions):
+        truncated = True            # the request is kept past the call, so code below the cut-off could read it later
     return _Reach(regions, unique, ambiguous, truncated)
 
 
@@ -529,7 +610,7 @@ def _check_bodies(model: GoModel) -> list[Finding]:
                 "the handler caps the request body. It is REVIEW because the handler body was not read.", rf, REVIEW))
             continue
         own = model.facts.functions.get(rf.handler) if rf.handler else None
-        reach = _reach(model, region, own)
+        reach = _reach(model, region, own, _may_read(model, scan))
         if any(scan.limited(r) for r in reach.unique):
             continue
         req: dict[tuple, CallFact] = {}

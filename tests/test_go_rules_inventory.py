@@ -639,7 +639,7 @@ def test_res002_a_callee_name_with_hundreds_of_candidates_is_bounded_and_review(
     got = _res002(model)
     took = time.perf_counter() - t
     assert took < 2, took
-    assert len(calls) <= 500, len(calls)       # the 500 candidates are not expanded once per route
+    assert len(calls) <= 700, len(calls)       # each function is read once for the scan, not once per route
     assert len(got) == 200 and all(f.confidence == "REVIEW" for f in got)
 
 
@@ -692,3 +692,75 @@ def test_res002_a_truncated_search_on_a_get_route_is_low_review(tmp_path):
         facts.routes = [replace(r, methods=["GET"]) for r in facts.routes]
     got = _res002(_synthetic(tmp_path, handlers, edit=edit))
     assert len(got) == 1 and got[0].confidence == "REVIEW" and got[0].severity == "low"
+
+
+def _deep_chain(last):
+    return [("d4", last), ("d3", "func d3(r *http.Request) { d4(r) }"),
+            ("d2", "func d2(r *http.Request) { d3(r) }"), ("d1", "func d1(r *http.Request) { d2(r) }")]
+
+
+def test_res002_a_deep_chain_with_no_body_read_below_is_not_reported(tmp_path):
+    handlers = _deep_chain("func d4(r *http.Request) { _ = r.URL }") + [_handler("h1", ["d1(r)"])]
+    assert not _res002(_synthetic(tmp_path, handlers))
+
+
+def test_res002_a_deep_chain_reaching_a_read_through_a_name_shared_with_a_reader_is_review(tmp_path):
+    handlers = _deep_chain("func d4(r *http.Request) { Load(r) }") + [
+        ("Load#0", "func Load(r *http.Request) { _ = r.URL }"),
+        ("Load#1", "func Load(r *http.Request) { io.ReadAll(r.Body) }"), _handler("h1", ["d1(r)"])]
+    got = _res002(_synthetic(tmp_path, handlers))
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+
+
+def test_res002_hundreds_of_candidates_none_reading_a_body_are_not_a_cut_off(tmp_path):
+    handlers = [(f"Get#{i}", "func Get() {}") for i in range(500)]
+    handlers += [_handler(f"h{i}", ["Get()"]) for i in range(200)]
+    model = _synthetic(tmp_path, handlers)
+    t = time.perf_counter()
+    got = _res002(model)
+    took = time.perf_counter() - t
+    assert took < 2, took
+    assert not got, [f.title for f in got][:3]
+
+
+def test_res002_hundreds_of_candidates_one_reading_a_body_is_review_on_every_route(tmp_path):
+    handlers = [(f"Get#{i}", "func Get() {}") for i in range(499)]
+    handlers.append(("Get#499", "func Get(r *http.Request) { io.ReadAll(r.Body) }"))
+    handlers += [_handler(f"h{i}", ["Get()"]) for i in range(200)]
+    model = _synthetic(tmp_path, handlers)
+    t = time.perf_counter()
+    got = _res002(model)
+    took = time.perf_counter() - t
+    assert took < 2, took
+    assert len(got) == 200 and all(f.confidence == "REVIEW" for f in got)
+
+
+def _unresolved_call(facts, line_of, arg):
+    base = _facts().calls[0]
+    fn = facts.functions[line_of]
+    facts.calls.append(replace(base, pkg=None, recv="svc", name="Handle", file="big.go", line=fn.start_line,
+                               function=None, closure_line=None, args=[replace(base.args[0], text=arg)]))
+
+
+def test_res002_a_cut_off_function_passing_the_request_to_an_interface_method_stays_review(tmp_path):
+    handlers = _deep_chain("func d4(r *http.Request) { h.svc.Handle(r) }") + [_handler("h1", ["d1(r)"])]
+    got = _res002(_synthetic(tmp_path, handlers, edit=lambda f: _unresolved_call(f, "x.d4", "r")))
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+
+
+def test_res002_a_cut_off_function_calling_an_interface_method_with_a_key_is_not_reported(tmp_path):
+    handlers = _deep_chain("func d4(r *http.Request) { cache.Get(key) }") + [_handler("h1", ["d1(r)"])]
+    assert not _res002(_synthetic(tmp_path, handlers, edit=lambda f: _unresolved_call(f, "x.d4", "key")))
+
+
+def test_res002_a_cut_off_handler_that_stores_the_request_stays_review(tmp_path):
+    handlers = _deep_chain("func d4(r *http.Request) { _ = r.URL }") + [_handler("h1", ["s.pending = r", "d1(r)"])]
+    got = _res002(_synthetic(tmp_path, handlers))
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+
+
+def test_res002_a_cut_off_handler_that_keeps_the_request_in_a_closure_or_channel_stays_review(tmp_path):
+    for line in ("go func() { use(r) }()", "ch <- r", "later = r"):
+        handlers = _deep_chain("func d4(r *http.Request) { _ = r.URL }") + [_handler("h1", [line, "d1(r)"])]
+        got = _res002(_synthetic(tmp_path, handlers))
+        assert len(got) == 1 and got[0].confidence == "REVIEW", line
