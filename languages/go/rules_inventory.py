@@ -330,7 +330,7 @@ def _calls_in(calls: list[CallFact], file: str, start: int, end: int) -> list[Ca
 
 
 _REQ_PARAM = re.compile(r"\b([A-Za-z_]\w*)\s+\*\s*http\s*\.\s*Request\b")
-_CTX_PARAM = re.compile(r"\b([A-Za-z_]\w*)\s+(?:\*\s*gin\s*\.\s*Context|echo\s*\.\s*Context)\b")
+_CTX_PARAM = re.compile(r"\b([A-Za-z_]\w*)\s+(?:\*\s*gin\s*\.\s*Context|echo\s*\.\s*Context|\*\s*fiber\s*\.\s*Ctx)\b")
 _REQ_OF_CTX = re.compile(r"^([A-Za-z_]\w*)\s*\.\s*Request(?:\s*\(\s*\))?$")
 _OUTBOUND = r"\s*(?:,\s*[A-Za-z_]\w*\s*)?:?=\s*[\w.\[\]]*?\.(?:Do|Get|Post|Head|PostForm)\s*\("
 
@@ -387,28 +387,79 @@ def _call_names(model: GoModel, reg: _Region) -> list[str]:
     return cache[key]
 
 
-_REQ_ARG = re.compile(r"^[&*]?\s*(?:r|req|request|c|ctx|body|[\w.]*\.Request(?:\s*\(\s*\))?|[\w.]*\.Body"
-                      r"|[\w.]*(?:[Rr]eader|[Bb]ody))$")
+_REQ_ARG = re.compile(r"^[&*]?\s*(?:[\w.]*\.Request(?:\s*\(\s*\))?|[\w.]*\.Body|[\w.]*(?:[Rr]eader|[Bb]ody))$")
 
 
-_REQ_NAMES = {"r", "req", "request", "c", "ctx"}
+# Names used for the request when a parameter cannot be typed. `ctx` is left out, and so is any name declared as a
+# `context.Context`: a stdlib context cannot carry the request body.
+_REQ_NAMES = {"r", "req", "request", "c"}
+_STD_CTX = re.compile(r"\b([A-Za-z_]\w*)\s+context\s*\.\s*Context\b")
+_CTX_CALL = re.compile(r"\b\w+\s*\.\s*Context\s*\(\s*\)")
 _CLOSURE = re.compile(r"(?:(?<=[=(,])|(?<=return)|(?<=\bgo)|(?<=:=))\s*func\s*\([^)]*\)[^{;]*\{")
 
 
+_ASSIGN = re.compile(r"(?:^|[{;])[ \t]*(?:var\s+)?([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*(?::=|(?<![:=!<>])=(?!=))\s*", re.M)
+_FIELD_ASSIGN = re.compile(r"(?:^|[{;])[ \t]*([A-Za-z_]\w*(?:\s*\.\s*\w+|\s*\[[^\]\n]*\])+)\s*(?<![:=!<>])=(?!=)\s*", re.M)
+_SEND = re.compile(r"[\w\])]\s*<-\s*")
+
+
+def _expr_at(text: str, pos: int) -> str:
+    """The expression that starts at ``pos``: up to the end of the line, or on to where its brackets close."""
+    depth, i = 0, pos
+    while i < len(text):
+        ch = text[i]
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+            if depth < 0:
+                break
+        if depth <= 0 and (ch == "\n" or ch == ";"):
+            break
+        i += 1
+    return text[pos:i]
+
+
+def _request_names(text: str) -> set[str]:
+    """The names in a function that may hold the request, its body or the framework context: its parameters and the
+    usual names, plus every local assigned from an expression that mentions one of them (repeated, at most 5 passes)."""
+    names = set(_REQ_PARAM.findall(text)) | set(_CTX_PARAM.findall(text)) | (_REQ_NAMES - set(_STD_CTX.findall(text)))
+    assigns = [(m.group(1), _CTX_CALL.sub("", _expr_at(text, m.end()))) for m in _ASSIGN.finditer(text)]
+    for _ in range(5):
+        hit = re.compile(rf"\b(?:{'|'.join(sorted(map(re.escape, names)))})\b|\.\s*(?:Body|Request)\b")
+        grown = False
+        for lhs, rhs in assigns:
+            if hit.search(rhs):
+                for v in re.split(r"\s*,\s*", lhs):
+                    if v != "_" and v not in names:
+                        names.add(v)
+                        grown = True
+        if not grown:
+            break
+    return names
+
+
+def _mentions_request(expr: str, names: set[str]) -> bool:
+    expr = _CTX_CALL.sub("", expr)          # `r.Context()` is a stdlib context, not the request
+    return bool(re.search(rf"\b(?:{'|'.join(sorted(map(re.escape, names)))})\b|\.\s*(?:Body|Request)\b", expr))
+
+
 def _stores_request(text: str) -> bool:
-    """True when the region keeps the request, its body or the framework context somewhere that outlives the call: a
-    field, a package-level variable, a channel, or a closure that is assigned, returned, passed or started with `go`.
-    Source-text matching, so it errs towards yes."""
-    names = set(_REQ_PARAM.findall(text)) | set(_CTX_PARAM.findall(text)) | _REQ_NAMES
+    """True when the function keeps the request, its body or the framework context (or a value derived from them)
+    somewhere that outlives the call: a field, a package-level variable, a channel, or a closure that is assigned,
+    returned, passed or started with `go`. Source-text matching, so it errs towards yes."""
+    names = _request_names(text)
     alt = "|".join(sorted(map(re.escape, names)))
-    val = rf"&?(?:{alt})\b(?:\s*\.\s*(?:Body|Request)(?:\s*\(\s*\))?)?"
-    if re.search(rf"[\w\])]\s*\.\s*\w+(?:\s*\[[^\]]*\])?\s*(?<![:=!<>])=(?!=)\s*{val}\s*(?:$|;|//|\}})", text, re.M):
-        return True
-    if re.search(rf"[\w\]]\s*<-\s*{val}", text):
-        return True
-    for m in re.finditer(rf"^[ \t]*([A-Za-z_]\w*)\s*(?<![:=!<>])=(?!=)\s*{val}\s*(?:$|;|//)", text, re.M):
+    for m in _FIELD_ASSIGN.finditer(text):
+        if _mentions_request(_expr_at(text, m.end()), names):
+            return True
+    for m in _SEND.finditer(text):
+        if _mentions_request(_expr_at(text, m.end()), names):
+            return True
+    for m in re.finditer(r"(?:^|[{;])[ \t]*([A-Za-z_]\w*)\s*(?<![:=!<>])=(?!=)\s*", text, re.M):
         v = m.group(1)
-        if not re.search(rf"\bvar\s+{v}\b|\b{v}\s*(?:,\s*\w+\s*)?:=", text):
+        if v != "_" and _mentions_request(_expr_at(text, m.end()), names) \
+                and not re.search(rf"\bvar\s+{v}\b|\b{v}\s*(?:,\s*\w+\s*)?:=|[(,]\s*{v}\s+[\w*\[]", text):
             return True
     for m in _CLOSURE.finditer(text):
         depth, i = 1, m.end()
@@ -424,7 +475,8 @@ def _may_read(model: GoModel, scan: "_Scan") -> set[str]:
     """Ids of the project functions that may read a request body or cap it (a limit below a cut-off changes the verdict
     too): one that contains a body read or a limit, one that makes a call
     the scanner cannot resolve (no package, no project function of that name: an interface method, a function value)
-    and passes it the request, its body or a context, and, transitively over the same name-based call graph `_reach`
+    and passes it the request, its body or a context (or a value built from one), one that stores the request where it
+    outlives the call (`_stores_request`), and, transitively over the same name-based call graph `_reach`
     follows, one that calls such a function. Computed once per scan, with no depth cap."""
     cache = model.cache
     if "inv_mayread" in cache:
@@ -443,12 +495,12 @@ def _may_read(model: GoModel, scan: "_Scan") -> set[str]:
             continue
         for n in _call_names(model, reg):
             callers.setdefault(n, set()).add(f.id)
-        req_names = set(_REQ_PARAM.findall(reg.text)) | set(_CTX_PARAM.findall(reg.text))
+        req_names = _request_names(reg.text)
         passes = any(f.start_line <= c.line <= f.end_line and any(
-            _REQ_ARG.match(a.text.strip()) or a.text.strip().lstrip("&*") in req_names for a in c.args)
+            _REQ_ARG.match(a.text.strip()) or _mentions_request(a.text, req_names) for a in c.args)
             for c in unresolved.get(f.file, ()))
         rq, unk = scan.read_in(reg)
-        if rq or unk or passes or scan.limited(reg):
+        if rq or unk or passes or scan.limited(reg) or _stores_request(reg.text):
             reads.add(f.id)
             work.append(f)
     while work:

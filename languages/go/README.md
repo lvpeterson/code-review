@@ -471,10 +471,11 @@ subpackages, or an import path, `#` and one symbol. GO-RES-005 reads it, and the
   project middleware that calls `MaxBytesReader` in the route's chain, root wrapper or registration. A middleware that cannot
   be read, an incomplete chain, a callee name that matches several functions, or a search that hit its cap (three levels,
   60 functions: a name with more candidates than the budget left is not followed) makes the finding `REVIEW`, but a cut-off counts only when a function it left unread may read or limit a body: one
-  that holds a read or a limit, passes the request, its body or a context to a call the scanner cannot resolve, or calls
+  that holds a read or a limit, passes the request, its body or a framework context (`*http.Request`, `*gin.Context`, `echo.Context`,
+  `*fiber.Ctx`, or a local built from one; a `context.Context` or `r.Context()` does not count, in any argument of the call) to a call the scanner cannot resolve, stores the request past the call, or calls
   such a function (a whole-project fixed point over the same name-based graph). A cut-off that cannot reach a read is
-  not a truncation, unless the handler or a function it calls stores the request past the call (a field, a package
-  variable, a channel, a closure). A handler whose search was cut off where a read may lie below is `REVIEW` too. A handler that
+  not a truncation, unless the handler or a function it calls stores the request, its body or a value built from them past the call
+  (a field, a package variable, a channel, a closure, a composite literal holding it), wherever below the cut-off it sits. A handler whose search was cut off where a read may lie below is `REVIEW` too. A handler that
   cannot be resolved (a variable, a call result) on a route that takes a body is `REVIEW`, never skipped; documentation
   mounts are not judged. A gin engine `MaxMultipartMemory` over 32 MiB and a fiber `Config.BodyLimit` over 32 MiB are
   reported (a value that is not a constant is `REVIEW`); the front end emits no gin assignment fact, so the assignment is read

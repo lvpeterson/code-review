@@ -764,3 +764,57 @@ def test_res002_a_cut_off_handler_that_keeps_the_request_in_a_closure_or_channel
         handlers = _deep_chain("func d4(r *http.Request) { _ = r.URL }") + [_handler("h1", [line, "d1(r)"])]
         got = _res002(_synthetic(tmp_path, handlers))
         assert len(got) == 1 and got[0].confidence == "REVIEW", line
+
+
+def test_res002_a_store_in_a_cut_off_function_with_no_read_stays_review(tmp_path):
+    handlers = _deep_chain("func d4(r *http.Request) { s.pending = r }") + [_handler("h1", ["d1(r)"])]
+    got = _res002(_synthetic(tmp_path, handlers))
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+
+
+def test_res002_a_store_shape_in_a_cut_off_function_with_no_read_stays_review(tmp_path):
+    shapes = ("body := r.Body\n\ts.pending = body", "s.pending = &P{req: r}", "ch <- Job{Req: r}",
+              "var b = r.Body\n\tpending = b", "x := r\n\ty := x\n\ts.q = y")
+    for line in shapes:
+        handlers = _deep_chain(f"func d4(r *http.Request) {{\n\t{line}\n}}") + [_handler("h1", ["d1(r)"])]
+        got = _res002(_synthetic(tmp_path, handlers))
+        assert len(got) == 1 and got[0].confidence == "REVIEW", line
+
+
+def test_res002_a_wrapped_body_passed_to_an_unresolved_call_in_a_cut_off_function_stays_review(tmp_path):
+    handlers = _deep_chain("func d4(r *http.Request) { svc.Process(io.LimitReader(r.Body, 1)) }") + [
+        _handler("h1", ["d1(r)"])]
+    got = _res002(_synthetic(tmp_path, handlers, edit=lambda f: _unresolved_call(
+        f, "x.d4", "io.LimitReader(r.Body, 1)")))
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+
+
+def test_res002_a_cut_off_function_storing_only_a_string_is_not_reported(tmp_path):
+    handlers = _deep_chain("func d4(r *http.Request) { s.name = key }") + [_handler("h1", ["d1(r)"])]
+    assert not _res002(_synthetic(tmp_path, handlers))
+
+
+def test_res002_a_cut_off_chain_passing_only_a_context_and_a_string_is_not_reported(tmp_path):
+    handlers = [("d4", "func d4(ctx context.Context, key string) { svc.Load(ctx, key) }"),
+                ("d3", "func d3(ctx context.Context) { d4(ctx, \"k\") }"),
+                ("d2", "func d2(ctx context.Context) { d3(ctx) }"),
+                ("d1", "func d1(ctx context.Context) { d2(ctx) }"),
+                _handler("h1", ["d1(r.Context())"])]
+
+    def edit(facts):
+        _unresolved_call(facts, "x.d4", "ctx")
+        _unresolved_call(facts, "x.d4", "key")
+        _unresolved_call(facts, "x.d4", "r.Context()")
+    assert not _res002(_synthetic(tmp_path, handlers, edit=edit))
+
+
+def test_res002_a_cut_off_function_passing_a_gin_context_to_an_unresolved_call_stays_review(tmp_path):
+    handlers = _deep_chain("func d4(c *gin.Context) { svc.Handle(c) }") + [_handler("h1", ["d1(r)"])]
+    got = _res002(_synthetic(tmp_path, handlers, edit=lambda f: _unresolved_call(f, "x.d4", "c")))
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+
+
+def test_res002_a_context_derived_local_is_not_request_derived(tmp_path):
+    handlers = _deep_chain("func d4(r *http.Request) {\n\tctx := r.Context()\n\ts.ctx = ctx\n}") + [
+        _handler("h1", ["d1(r)"])]
+    assert not _res002(_synthetic(tmp_path, handlers))
