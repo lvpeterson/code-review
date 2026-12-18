@@ -565,10 +565,17 @@ def _check_plaintext(model: GoModel) -> list[Finding]:
     for c in calls_for(model, "GO-CFG-004"):
         if c.pkg == "net/http" and c.recv is None and c.name == "ListenAndServe" and c.args:
             report(c, c.args[0])
-    served = {c.file for c in calls_for(model, "GO-CFG-004")
-              if c.pkg == "net/http" and c.recv == "Server" and c.name == "ListenAndServe"}
+    plain: dict[str, set[str | None]] = {}              # file -> receivers of a plain ListenAndServe (None: unread)
+    for c in calls_for(model, "GO-CFG-004"):
+        if c.pkg == "net/http" and c.recv == "Server" and c.name == "ListenAndServe":
+            plain.setdefault(c.file, set()).add(_receiver(model, c))
     for g in _groups([c for c in model.facts.composites
-                      if c.pkg == "net/http" and c.type_name == "Server" and c.file in served]):
+                      if c.pkg == "net/http" and c.type_name == "Server" and c.file in plain]):
+        recvs = plain[g.first.file]
+        if None not in recvs and g.first.var and g.first.var not in recvs:
+            continue                                    # this server is started another way (ListenAndServeTLS ...)
+        if _is_param_group(model, g) and _module_builds_server(model, _module(model, g.first.file)):
+            continue                                    # a field set on a server built elsewhere: judged there
         got = g.fields.get("Addr")                      # no Addr: the server listens on all interfaces (":http")
         report(got[1] if got else g.first, got[0] if got else None)
     return out
@@ -708,6 +715,43 @@ def _receiver(model: GoModel, c: CallFact) -> str | None:
     return m.group(1) if m else None
 
 
+def _param_names(header: str) -> set[str]:
+    """Names of the receiver and the parameters in a ``func`` header (the text up to the body's ``{``)."""
+    names: set[str] = set()
+    for m in re.finditer(r"\(([^()]*)\)", header):
+        for piece in m.group(1).split(","):
+            words = piece.split()
+            if words and re.fullmatch(r"[A-Za-z_]\w*", words[0]):
+                names.add(words[0])
+    return names
+
+
+def _is_param_group(model: GoModel, g: "_Group") -> bool:
+    """True when a group is only field assignments (no literal) on a server that is a parameter or the receiver of
+    its function (or of the closure around it), or a field of one: the server was built by the caller."""
+    if any(f.origin != "assign" for f in g.facts) or not g.first.var:
+        return False
+    root = g.first.var.split(".")[0]
+    fn = model.facts.functions.get(g.first.function) if g.first.function else None
+    headers: list[str] = []
+    if fn is not None:
+        headers.append(fn.body.split("{")[0] if fn.body else "")
+        text = _go_text(model, fn.file).splitlines()
+        if 0 < fn.start_line <= len(text):
+            headers.append(text[fn.start_line - 1].split("{")[0])
+    if g.first.closure_line:
+        text = _go_text(model, g.first.file).splitlines()
+        if 0 < g.first.closure_line <= len(text):
+            headers.append(text[g.first.closure_line - 1])
+    return any(root in _param_names(h) for h in headers if h.lstrip().startswith("func") or "func(" in h)
+
+
+def _module_builds_server(model: GoModel, mod: str) -> bool:
+    """True when the module has a ``http.Server`` literal (a construction the rule judges by itself)."""
+    return any(c.pkg == "net/http" and c.type_name == "Server" and c.origin == "literal"
+               and _module(model, c.file) == mod for c in model.facts.composites)
+
+
 # -- GO-RES-001 server timeouts ---------------------------------------------------------------------------------------
 _NONZERO_DURATION = re.compile(r"^(?:[1-9][\d_]*\s*\*\s*)?(?:time\.\w+)(?:\s*\*\s*[1-9][\d_]*)?$|^[1-9][\d_]*\s*\*\s*time\.\w+$")
 
@@ -742,10 +786,16 @@ def _check_server_timeouts(model: GoModel) -> list[Finding]:
         ts = _timeouts(g, ("ReadHeaderTimeout", "ReadTimeout"))
         if any(s == "set" for _, s, _, _ in ts):
             continue
+        severity = "medium"
         if any(s == "unknown" for _, s, _, _ in ts):
             unk = next(t for t in ts if t[1] == "unknown")
-            conf, fact = REVIEW, unk[2]
-            why = "a timeout is set from a value the scanner cannot read"
+            conf, fact, severity = REVIEW, unk[2], "low"
+            why = "the timeout comes from configuration, so check that its default is non-zero"
+        elif _is_param_group(model, g) and not any(s == "zero" for _, s, _, _ in ts):
+            if _module_builds_server(model, _module(model, g.first.file)):
+                continue                                # built elsewhere: judged at its construction site
+            conf, fact, severity = REVIEW, g.first, "low"
+            why = "the server is a parameter and the scanner found no place that builds it"
         else:
             zeros = [t for t in ts if t[1] == "zero"]
             if zeros:
@@ -757,7 +807,7 @@ def _check_server_timeouts(model: GoModel) -> list[Finding]:
                 conf = _surely(fact, model)
                 why = "the server literal was matched by name only"
         out.append(watch.finding(
-            "GO-RES-001", "medium", "HTTP server without read timeouts",
+            "GO-RES-001", severity, "HTTP server without read timeouts",
             "The `http.Server` sets neither `ReadHeaderTimeout` nor `ReadTimeout` (or sets them to zero). A client that "
             "opens a connection and sends headers slowly keeps it open forever (slowloris). Set `ReadHeaderTimeout`."
             + _why(conf, why), fact, conf))
@@ -857,8 +907,9 @@ def _check_client_timeouts(model: GoModel) -> list[Finding]:
             safe_modules.add(_module(model, g.first.file))
             continue
         if t[1] == "unknown":
+            safe_modules.add(_module(model, g.first.file))   # the client is reported here; its calls need no second one
             conf, fact = REVIEW, t[2]
-            why = "the timeout comes from a value the scanner cannot read"
+            why = "the timeout comes from configuration, so check that its default is non-zero"
         elif t[1] == "zero":
             fact = t[2]
             conf = watch.confidence(fact, t[3], degraded=degraded)

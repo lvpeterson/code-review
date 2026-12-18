@@ -31,9 +31,14 @@ _RECOVERY = {
     "fiber": (FIBER + "/middleware/recover", {"New"}),
 }
 _LEAK_STATUS_ARG = {("net/http", None, "Error"): 2}     # every other leaking call takes the status first (or by Status())
-_EXEMPT_LAST = frozenset({"length", "len", "count", "hash", "valid", "ok", "set"})
+_EXEMPT_LAST = frozenset({"length", "len", "count", "hash", "valid", "ok", "set", "id", "ids", "type", "kind", "name",
+                          "exp", "expiry", "expires", "at", "url"})
+_BOOL_CALL = re.compile(r"^[\w.]*?\b(?:Has|Is|Can|Should)[A-Z_]\w*\s*\(.*\)$", re.S)
+_ATTR_CALL = re.compile(r"""^[\w.]+\.(?:String|Any|Str|Stringer|Reflect|Binary|ByteString)\(\s*"([^"]+)"\s*,\s*(.+)\)$""", re.S)
+_LOGOUT_WORDS = frozenset({"logout", "signout", "logoff", "signoff"})
 _DUMPS = frozenset({"DumpRequest", "DumpRequestOut"})
 _DENIAL = re.compile(r"\b(?:401|403)\b|StatusUnauthorized|StatusForbidden|ErrUnauthorized|ErrForbidden")
+_BAD_REQUEST = re.compile(r"\b400\b|StatusBadRequest|ErrBadRequest")
 _RECOVER_CALL = re.compile(r"\brecover\s*\(\s*\)")
 _RECOVERY_NAME = re.compile(r"(?i)recover|panic|guard|safe|protect|catch|handle")
 _LOGGER_LINE = re.compile(r"(?i)(?<![\w.])\w*log\w*\s*\.\s*\w+\s*\(|\bfmt\s*\.\s*F?[Pp]rint|\bprintln?\s*\(")
@@ -268,6 +273,14 @@ def _check_ignored(model: GoModel) -> list[Finding]:
         if not c.error_ignored:
             continue
         conf = _surely(c, model)
+        if c.name == "CompareHashAndPassword" and c.assigned_to and all(a == "_" for a in c.assigned_to):
+            out.append(watch.finding(
+                "GO-ERR-001", "low", f"result of {_api(c)} is discarded",
+                f"`_ = {_api(c)}(...)` drops the result on purpose. That is the usual way to spend the same time "
+                f"when the user is unknown (a timing guard), but if this is the real password check the login "
+                f"accepts any password. It is REVIEW because the scanner cannot tell the two apart: check that the "
+                f"real check is made elsewhere and its error is used.", c, REVIEW))
+            continue
         out.append(watch.finding(
             "GO-ERR-001", "medium", f"error of {_api(c)} is ignored",
             f"The error returned by `{_api(c)}` is dropped. A failure here (a random source that did not fill the "
@@ -490,6 +503,8 @@ def _secret_name(name: str) -> bool:
 
 
 def _secret_names(v: Value) -> list[str]:
+    if v.kind != "const" and (v.returns == ["bool"] or _BOOL_CALL.match(v.text.strip())):
+        return []                                       # a yes/no answer is not the secret
     found = [n for n in v.names if _secret_name(n)]
     for i in v.items:
         found += _secret_names(i)
@@ -501,6 +516,15 @@ def _secret_args(c: CallFact) -> tuple[list[str], list[str]]:
     a structured logger (``slog.Info("login", "password", pw)``), where the secret is not named by its value."""
     direct, pairs = [], []
     for i, a in enumerate(c.args):
+        m = _ATTR_CALL.match(a.text.strip()) if a.kind != "const" else None
+        if m is not None:                                # slog.String("token", v): the key says what v is
+            key, value = m.group(1), m.group(2).strip()
+            if re.fullmatch(r"[A-Za-z_]\w*", value):
+                (direct if _secret_name(value) else pairs if _secret_name(key) else []).append(
+                    value if _secret_name(value) else key)
+            elif _secret_name(key) or _secret_names(a):
+                pairs.append(key)                        # a field or an expression: the scanner cannot tell
+            continue
         direct += _secret_names(a)
         if (i > 0 and isinstance(a.const, str) and a.kind == "const" and _KEY.fullmatch(a.const)
                 and _secret_name(a.const) and i + 1 < len(c.args) and c.args[i + 1].kind != "const"):
@@ -557,7 +581,7 @@ def _check_logs(model: GoModel) -> list[Finding]:
         conf = _surely(c, model) if direct else REVIEW
         names = ", ".join(f"`{n}`" for n in (direct or pairs))
         out.append(watch.finding(
-            "GO-LOG-002", "medium", "a secret may be written to the log",
+            "GO-LOG-002", "medium" if direct else "low", "a secret may be written to the log",
             f"`{_api(c)}` logs {names}, whose name says it holds a secret (a password, a token, a key, a cookie). "
             f"A log is read by more people and kept longer than the secret should be. Log an identifier, never the "
             f"value." + (_why(conf, "the call was matched by name, or the run is degraded") if direct else
@@ -582,6 +606,8 @@ def _is_login(model: GoModel, rf: RouteFact, fn: Function | None) -> bool:
     for seg in rf.path.split("/"):
         seen |= _name_words(seg)
     seen |= _name_words(fn.name if fn is not None else rf.handler_name if not rf.handler_name.startswith("<") else "")
+    if seen & _LOGOUT_WORDS:
+        return False                                    # ending a session is not logging in
     return bool(seen & words)
 
 
@@ -644,7 +670,8 @@ def _check_denials(model: GoModel) -> list[Finding]:
                     f"function, so the scanner did not look for a log call on a denial. Check that it logs failed "
                     f"logins. It is REVIEW because the handler body was not read.", rf, REVIEW))
             continue
-        if not (rf.handler_auth == "denies" or _DENIAL.search(reg.text)):
+        if not (_DENIAL.search(reg.text) or (rf.handler_auth == "denies" and not _BAD_REQUEST.search(reg.text))):
+            # a denial is a 401 or 403 response; a handler that only answers 400 is not one, whatever its tag says
             continue
         if not _logged(model, reg.file, reg.start, reg.end):
             report(_At(reg.file, reg.start), f"The login handler `{rf.handler_name}`", "")

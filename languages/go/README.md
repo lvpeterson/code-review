@@ -391,10 +391,13 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
   spread and no visible credential option is `REVIEW`.
 - **GO-RES-001** (medium) -- an `http.Server` (merged by variable, so a later `srv.ReadHeaderTimeout = 0` is judged) with
   neither a non-zero `ReadHeaderTimeout` nor `ReadTimeout`; package-level `http.ListenAndServe` and `ListenAndServeTLS`.
-  A timeout from a variable is `REVIEW`. With two servers only the unsafe one is reported. A fiber `Config` (or `fiber.New()`
+  A timeout from a variable or a config field is `REVIEW` (low: check that its default is non-zero); a constant 0 is a
+  finding. A field assigned on a server that is a function parameter or receiver (`srv.TLSConfig = c`) is not a
+  construction: it is judged at the module's `http.Server` literal (no second finding), or `REVIEW` low when the module has
+  none. `ListenAndServeTLS` and `ServeTLS` are never GO-CFG-004. With two servers only the unsafe one is reported. A fiber `Config` (or `fiber.New()`
   with no config) with `ReadTimeout` zero or absent is low and `REVIEW`.
 - **GO-RES-003** (low) -- `http.Get`, `Post`, `Head`, `PostForm`, and an `http.Client` literal with no `Timeout` (or zero). A
-  timeout from a variable is `REVIEW`. `http.DefaultClient` is found in the source text (the facts carry no receiver for it) and is
+  timeout from a variable or a config field is `REVIEW` (its `Client` calls are not reported again). `http.DefaultClient` is found in the source text (the facts carry no receiver for it) and is
   `REVIEW`, whatever other clients the module builds; a `Client` method call in a module that builds no client with a
   `Timeout` is `REVIEW`. GO-RES-001: a `Server.ListenAndServe`, `ListenAndServeTLS`, `Serve` or `ServeTLS` call in a file with no
   `http.Server` composite fact (a zero value, `new(http.Server)`, a literal in another file) is `REVIEW` medium. `NewRequestWithContext` with a
@@ -410,7 +413,8 @@ vocabulary later rules reuse.
 
 - **GO-ERR-001** (medium) -- the error of `crypto/rand.Read`, `bcrypt.CompareHashAndPassword`, a JWT `Parse*`,
   `(*sql.Tx).Commit`, `os.Chmod`, `os.Chown`, `(*tls.Conn).Handshake` and `(*sessions.Session).Save` assigned to `_` or
-  dropped (also in `defer` and `go`). The same calls with the error checked give nothing. A name-matched call is `REVIEW`.
+  dropped (also in `defer` and `go`). An explicit `_ = bcrypt.CompareHashAndPassword(...)` is `REVIEW` low (it may be a timing
+  guard); a bare call statement stays definite. The same calls with the error checked give nothing. A name-matched call is `REVIEW`.
 - **GO-ERR-002** (medium; low with a constant 4xx status) -- `http.Error`, gin `c.JSON`, `c.String`,
   `c.AbortWithStatusJSON`, echo `c.JSON`, `c.String` and fiber `c.Status(n).JSON` / `SendString` with an argument that
   carries error text (`err.Error()`, or `%v`/`%s` of an error), at any depth of a composite. A status from a variable
@@ -430,12 +434,13 @@ vocabulary later rules reuse.
   resolved gives one `REVIEW` (low) at the registration.
 - **GO-LOG-002** (medium) -- a log call with an argument whose names include a secret token (`password`, `token`,
   `secret`, `cookie`, `authorization`, ...), unless the last token of that name is `length`, `len`, `count`, `hash`,
-  `valid`, `ok` or `set`. A key/value logger pair whose key is a secret word (`slog.Info("x", "password", pw)`) is
-  `REVIEW`. `httputil.DumpRequest` and `DumpRequestOut` whose result is passed to a log call in the same function are
+  `valid`, `ok`, `set`, `id`, `ids`, `type`, `kind`, `name`, `exp`, `expiry`, `expires`, `at` or `url`. A call named
+  `Has*`, `Is*`, `Can*` or `Should*`, or returning bool, is not a secret. A key/value logger pair whose key is a secret word
+  (`slog.Info("x", "password", pw)`, `slog.String("token", e.Token)`) is `REVIEW` low. `httputil.DumpRequest` and `DumpRequestOut` whose result is passed to a log call in the same function are
   reported at the dump; a result used on a line that looks like a logger the scanner does not model is `REVIEW`.
 - **GO-LOG-003** (low, always `REVIEW`) -- a project middleware classified `denies` whose function has no log call
-  fact, and a login handler (route path or handler name in `login_words`) that denies with 401 or 403 (a `denies`
-  handler, or the status in its source) and has no log call fact in it. A library middleware is not reported; an inline
+  fact, and a login handler (route path or handler name in `login_words`, and not a logout, signout, logoff or signoff) that denies
+  with 401 or 403 (the status in its source, or a `denies` handler that answers no 400) and has no log call fact in it. A library middleware is not reported; an inline
   or unreadable middleware is. The log call may be made by a function the handler calls. A login
   handler written `http.HandlerFunc(x)` is judged as `x`; a login route (by path) whose handler cannot be resolved is
   `REVIEW`.

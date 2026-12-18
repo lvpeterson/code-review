@@ -361,7 +361,7 @@ def test_res001_two_servers_only_the_unsafe_one_is_reported(findings):
 
 
 def test_res001_a_timeout_from_a_variable_is_review_and_name_matched_is_review(findings):
-    one(findings, "server.go", 16, "GO-RES-001", "REVIEW", "medium")
+    one(findings, "server.go", 16, "GO-RES-001", "REVIEW", "low")
     one(findings, "server.go", 19, "GO-RES-001", "REVIEW", "medium")
 
 
@@ -473,9 +473,9 @@ def _comp(file, line, pkg, tname, fields, var=None, origin="literal", resolution
             "line": line, "function": "main.f", "closure_line": None, "resolution": resolution}
 
 
-def _scene(tmp_path, files, calls=(), comps=(), degraded=None):
+def _scene(tmp_path, files, calls=(), comps=(), degraded=None, funcs=()):
     doc = json.loads(FACTS.read_text(encoding="utf-8"))
-    doc.update(calls=list(calls), composites=list(comps), routes=[])
+    doc.update(calls=list(calls), composites=list(comps), routes=[], functions=list(funcs))
     doc["modules"] = [m for m in doc["modules"] if m["dir"] == "."]
     root = tmp_path / "scene"
     for name, text in files.items():
@@ -635,3 +635,126 @@ def test_res001_a_zero_value_server_next_to_a_safe_literal_in_one_file_is_review
     one(fs, "main.go", 9, "GO-RES-001", "REVIEW", "medium")
     none_at(fs, "main.go", 6)
     none_at(fs, "main.go", 7)
+
+
+# -- noise fix B1..B3 (server and client timeouts, parameter servers) -------------------------------------------------
+def _fn(file, name, start, end, body, receiver=None):
+    return {"id": f"main.{name}", "name": name, "receiver": receiver, "file": file, "start_line": start,
+            "end_line": end, "body": body}
+
+
+def _fcomp(file, line, fields, var, origin, function):
+    c = _comp(file, line, "net/http", "Server", fields, var=var, origin=origin)
+    c["function"] = function
+    return c
+
+
+_PARAM_SRC = _HTTP + ("func harden(srv *http.Server) {\n\tsrv.TLSConfig = cfg\n}\n\n"
+                      "func newServer() *http.Server {\n\treturn &http.Server{%s}\n}\n")
+_PARAM_FUNCS = [_fn("main.go", "harden", 5, 7, "func harden(srv *http.Server) {\n\tsrv.TLSConfig = cfg\n}"),
+                _fn("main.go", "newServer", 9, 11, "func newServer() *http.Server {\n\treturn &http.Server{}\n}")]
+_TLS_FIELD = {"TLSConfig": _v("cfg")}
+
+
+def _param_scene(tmp_path, literal_fields=None, literal_src="ReadHeaderTimeout: 5 * time.Second"):
+    comps = [_fcomp("main.go", 6, _TLS_FIELD, "srv", "assign", "main.harden")]
+    if literal_fields is not None:
+        comps.append(_fcomp("main.go", 10, literal_fields, None, "literal", "main.newServer"))
+    return _scene(tmp_path, {"main.go": _PARAM_SRC % literal_src}, [], comps, funcs=_PARAM_FUNCS)
+
+
+def test_b1_a_tls_config_assigned_on_a_server_parameter_built_by_a_safe_constructor_is_not_reported(tmp_path):
+    fs = _run(_param_scene(tmp_path, {"ReadHeaderTimeout": _SECURE}))
+    none_at(fs, "main.go", 6)
+    none_at(fs, "main.go", 10)
+
+
+def test_b1_a_parameter_server_whose_construction_is_not_found_is_review_low(tmp_path):
+    fs = _run(_param_scene(tmp_path))
+    one(fs, "main.go", 6, "GO-RES-001", "REVIEW", "low")
+
+
+def test_b1_a_method_receiver_server_assignment_is_not_a_construction_either(tmp_path):
+    src = _HTTP + "type S struct{}\n\nfunc (s *S) harden(srv *http.Server) {\n\ts.srv.TLSConfig = cfg\n}\n"
+    funcs = [_fn("main.go", "harden", 7, 9, "func (s *S) harden(srv *http.Server) {\n\ts.srv.TLSConfig = cfg\n}", "S")]
+    comps = [_fcomp("main.go", 8, _TLS_FIELD, "s.srv", "assign", "main.harden")]
+    one(_run(_scene(tmp_path, {"main.go": src}, [], comps, funcs=funcs)), "main.go", 8, "GO-RES-001", "REVIEW", "low")
+
+
+def test_b1_a_local_zero_value_server_with_an_assignment_is_still_reported(tmp_path):
+    src = _HTTP + "func f() {\n\tvar srv http.Server\n\tsrv.Addr = \":80\"\n}\n"
+    funcs = [_fn("main.go", "f", 5, 8, "func f() {\n\tvar srv http.Server\n\tsrv.Addr = \":80\"\n}")]
+    comps = [_fcomp("main.go", 7, {"Addr": _v('":80"', ":80")}, "srv", "assign", "main.f")]
+    one(_run(_scene(tmp_path, {"main.go": src}, [], comps, funcs=funcs)), "main.go", 7, "GO-RES-001", None, "medium")
+
+
+def test_b1_a_tls_start_is_never_a_plain_listener(tmp_path):
+    files = {"main.go": _HTTP + "func f(){\n\tplain := &http.Server{Addr: \":80\"}\n\tplain.ListenAndServe()\n"
+                                "\tsec := &http.Server{Addr: \":443\"}\n\tsec.ListenAndServeTLS(\"\", \"\")\n}\n"}
+    calls = [_COOKIE, _call("main.go", 7, "net/http", "Server", "ListenAndServe"),
+             _call("main.go", 9, "net/http", "Server", "ListenAndServeTLS")]
+    comps = [_fcomp("main.go", 6, {"Addr": _v('":80"', ":80")}, "plain", "literal", "main.f"),
+             _fcomp("main.go", 8, {"Addr": _v('":443"', ":443")}, "sec", "literal", "main.f")]
+    fs = _run(_scene(tmp_path, files, calls, comps))
+    one(fs, "main.go", 6, "GO-CFG-004", "REVIEW", "medium")
+    none_at(fs, "main.go", 8, "GO-CFG-004")
+
+
+def test_b1_a_parameter_server_assignment_is_not_a_plain_listener_when_built_elsewhere(tmp_path):
+    src = _HTTP + ("func run(srv *http.Server) {\n\tsrv.TLSConfig = cfg\n\tsrv.ListenAndServe()\n}\n\n"
+                   "func newServer() *http.Server {\n\treturn &http.Server{Addr: \"127.0.0.1:80\"}\n}\n")
+    funcs = [_fn("main.go", "run", 5, 8, "func run(srv *http.Server) {\n}"), _fn("main.go", "newServer", 10, 12, "")]
+    comps = [_fcomp("main.go", 6, _TLS_FIELD, "srv", "assign", "main.run"),
+             _fcomp("main.go", 11, {"Addr": _v('"127.0.0.1:80"', "127.0.0.1:80")}, None, "literal", "main.newServer")]
+    calls = [_COOKIE, _call("main.go", 7, "net/http", "Server", "ListenAndServe")]
+    none_at(_run(_scene(tmp_path, {"main.go": src}, calls, comps, funcs=funcs)), "main.go", 6, "GO-CFG-004")
+
+
+def test_b2_a_literal_without_timeouts_and_a_parameter_assignment_elsewhere_give_one_finding(tmp_path):
+    fs = _run(_param_scene(tmp_path, {"Addr": _v('":80"', ":80")}, literal_src='Addr: ":80"'))
+    assert [(f.file, f.line) for f in fs if f.check_id == "GO-RES-001"] == [("main.go", 10)]
+    one(fs, "main.go", 10, "GO-RES-001", None, "medium")
+
+
+@pytest.mark.parametrize("value,expect", [
+    (_v("cfg.ReadTimeout", names=["cfg", "ReadTimeout"]), ("REVIEW", "low")),
+    (_v("0", 0), (None, "medium")),
+    (_v("30 * time.Second", names=["time", "Second"]), "none"),
+])
+def test_b3_a_server_read_timeout_from_configuration_is_review_low_zero_is_a_finding(tmp_path, value, expect):
+    src = _HTTP + "func f() {\n\t_ = &http.Server{ReadTimeout: x}\n}\n"
+    comps = [_fcomp("main.go", 6, {"ReadTimeout": value}, None, "literal", "main.f")]
+    fs = _run(_scene(tmp_path, {"main.go": src}, [], comps))
+    if expect == "none":
+        none_at(fs, "main.go", 6, "GO-RES-001")
+    else:
+        one(fs, "main.go", 6, "GO-RES-001", *expect)
+
+
+def _client(fields):
+    c = _comp("main.go", 6, "net/http", "Client", fields)
+    return c
+
+
+@pytest.mark.parametrize("value,expect", [
+    (_v("opts.Timeout", names=["opts", "Timeout"]), ("REVIEW", "low")),
+    (_v("r.clientTimeout", names=["r", "clientTimeout"]), ("REVIEW", "low")),
+    (_v("0", 0), (None, "low")),
+    (_v("5 * time.Second", names=["time", "Second"]), "none"),
+])
+def test_b3_a_client_timeout_from_configuration_is_review_low_zero_is_a_finding(tmp_path, value, expect):
+    src = _HTTP + "func f() {\n\t_ = &http.Client{Timeout: x}\n}\n"
+    fs = _run(_scene(tmp_path, {"main.go": src}, [], [_client({"Timeout": value})]))
+    if expect == "none":
+        none_at(fs, "main.go", 6, "GO-RES-003")
+    else:
+        one(fs, "main.go", 6, "GO-RES-003", *expect)
+
+
+def test_b3_a_client_call_next_to_a_client_with_a_configured_timeout_is_not_reported_again(tmp_path):
+    src = _HTTP + "func f() {\n\t_ = &http.Client{Timeout: x}\n}\nfunc g(c *http.Client) {\n\tc.Do(nil)\n}\n"
+    calls = [_call("main.go", 9, "net/http", "Client", "Do", [_v("nil")])]
+    comps = [_client({"Timeout": _v("opts.Timeout", names=["opts", "Timeout"])})]
+    fs = _run(_scene(tmp_path, {"main.go": src}, calls, comps))
+    none_at(fs, "main.go", 9, "GO-RES-003")
+    one(fs, "main.go", 6, "GO-RES-003", "REVIEW", "low")

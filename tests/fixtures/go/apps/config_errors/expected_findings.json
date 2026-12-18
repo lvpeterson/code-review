@@ -15,7 +15,7 @@
   "rule": "GO-ERR-001",
   "file": "main.go",
   "line": 28,
-  "confidence": null
+  "confidence": "REVIEW"
  },
  {
   "rule": "GO-ERR-002",

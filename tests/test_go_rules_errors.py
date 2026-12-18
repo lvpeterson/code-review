@@ -221,7 +221,7 @@ def test_log002_a_length_count_hash_flag_or_unrelated_name_is_not_reported(findi
 
 def test_log002_a_name_matched_log_call_and_a_key_value_pair_are_review(findings):
     one(findings, "logs.go", 15, "GO-LOG-002", "REVIEW", "medium")
-    one(findings, "logs.go", 16, "GO-LOG-002", "REVIEW", "medium")
+    one(findings, "logs.go", 16, "GO-LOG-002", "REVIEW", "low")
 
 
 def test_log002_a_dumped_request_that_is_logged_in_the_same_function_is_medium(findings):
@@ -307,7 +307,8 @@ def test_helper_gives_the_expected_findings_on_the_app(apps, go_helper):
 
 
 # -- wrapped and unresolved handlers ---------------------------------------------------------------------------------
-def _wrapped(tmp_path, wrapper, handler_src, path, name="login", handler_name="HandlerFunc", handler=None):
+def _wrapped(tmp_path, wrapper, handler_src, path, name="login", handler_name="HandlerFunc", handler=None,
+             handler_auth=None):
     """One route at wrap.go:6 whose handler the producer could not resolve, plus one function ``name``."""
     src = ('package main\n\nimport (\n\t"log"\n\t%s "net/http"\n)\n\nfunc routes(mux *http.ServeMux) {\n'
            '\tmux.Handle("%s", %s)\n}\n\n%s\n') % ("h" if "h." in wrapper else "", path, wrapper, handler_src)
@@ -317,7 +318,8 @@ def _wrapped(tmp_path, wrapper, handler_src, path, name="login", handler_name="H
     facts = _facts()
     base = facts.routes[0]
     facts.routes = [replace(base, router=None, framework="net/http", path=path, handler=handler,
-                            handler_name=handler_name, file="wrap.go", line=9, resolution="type")]
+                            handler_name=handler_name, file="wrap.go", line=9, resolution="type",
+                            **({"handler_auth": handler_auth} if handler_auth else {}))]
     facts.calls = []
     fn = replace(facts.functions["main.dump1"], id=f"main.{name}", name=name, file="wrap.go", start_line=start,
                  end_line=end, body="")
@@ -362,3 +364,106 @@ def test_log003_an_unresolved_login_route_is_low_review_and_another_is_not(tmp_p
     fs = _wrapped(tmp_path, "makeHandler()", "func makeHandler() http.Handler { return nil }\n", "/items",
                   name="makeHandler", handler_name="makeHandler")
     none_at(fs, "wrap.go", 9, "GO-LOG-003")
+
+
+# -- noise fix B4..B6 ------------------------------------------------------------------------------------------------------
+def _v(text, const=None, names=None, returns=None):
+    return {"kind": "const" if const is not None else "other", "text": text, "const": const, "items": [],
+            "names": names if names is not None else ([] if const is not None else [text]), "type": None,
+            "error_text": False, "returns": returns, "span": None}
+
+
+def _call(file, line, pkg, recv, name, args=(), assigned_to=(), error_ignored=False):
+    return {"pkg": pkg, "recv": recv, "name": name, "args": list(args), "assigned_to": list(assigned_to),
+            "error_ignored": error_ignored, "in_go": False, "deferred": False, "file": file, "line": line,
+            "function": "main.f", "closure_line": None, "resolution": "type"}
+
+
+def _calls_scene(calls):
+    doc = json.loads(FACTS.read_text(encoding="utf-8"))
+    doc.update(calls=list(calls), routes=[], routers=[], middleware_uses=[], root_wrappers=[])
+    return _run(GoModel(root=SRC, facts=load_facts(doc), degraded=None))
+
+
+_BCRYPT = "golang.org/x/crypto/bcrypt"
+
+
+def test_b4_an_explicit_blank_assignment_of_compare_hash_and_password_is_review_low():
+    c = _call("x.go", 5, _BCRYPT, None, "CompareHashAndPassword", [_v("h"), _v("pw")], ["_"], True)
+    one(_calls_scene([c]), "x.go", 5, "GO-ERR-001", "REVIEW", "low")
+
+
+def test_b4_a_bare_call_statement_of_compare_hash_and_password_stays_definite():
+    c = _call("x.go", 5, _BCRYPT, None, "CompareHashAndPassword", [_v("h"), _v("pw")], [], True)
+    one(_calls_scene([c]), "x.go", 5, "GO-ERR-001", None, "medium")
+
+
+def test_b4_a_blank_assignment_of_another_security_call_stays_definite():
+    c = _call("x.go", 5, "crypto/rand", None, "Read", [_v("b")], ["_"], True)
+    one(_calls_scene([c]), "x.go", 5, "GO-ERR-001", None, "medium")
+
+
+def test_b5_a_logout_route_or_handler_is_not_a_login(tmp_path):
+    body = "func logout(w http.ResponseWriter, r *http.Request) {\n\tw.WriteHeader(401)\n}\n"
+    fs = _wrapped(tmp_path, "http.HandlerFunc(logout)", body, "/session/logout", name="logout")
+    none_at(fs, "wrap.go", 12, "GO-LOG-003")
+    none_at(fs, "wrap.go", 9, "GO-LOG-003")
+    (tmp_path / "b").mkdir()
+    (tmp_path / "c").mkdir()
+    fs = _wrapped(tmp_path / "b", "http.HandlerFunc(login)", LOGIN_BODY, "/signoff", name="login")
+    none_at(fs, "wrap.go", 12, "GO-LOG-003")
+    fs = _wrapped(tmp_path / "c", "http.HandlerFunc(handleSignOut)", LOGIN_BODY.replace("login", "handleSignOut"),
+                  "/auth/x", name="handleSignOut")
+    none_at(fs, "wrap.go", 12, "GO-LOG-003")
+
+
+def test_b5_a_login_handler_with_only_400_responses_is_not_reported(tmp_path):
+    body = "func login(w http.ResponseWriter, r *http.Request) {\n\tw.WriteHeader(400)\n}\n"
+    fs = _wrapped(tmp_path, "http.HandlerFunc(login)", body, "/login", handler_auth="denies")
+    none_at(fs, "wrap.go", 12, "GO-LOG-003")
+
+
+def test_b5_a_login_handler_with_a_401_is_still_reported(tmp_path):
+    fs = _wrapped(tmp_path, "http.HandlerFunc(login)", LOGIN_BODY, "/login", handler_auth="denies")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")
+
+
+def _log(args, name="Println", pkg="log"):
+    return _calls_scene([_call("x.go", 5, pkg, None, name, args)])
+
+
+@pytest.mark.parametrize("arg", [
+    _v("c.HasAttestedCredentialData()", names=["c", "HasAttestedCredentialData"]),
+    _v("u.IsPasswordExpired()", names=["u", "IsPasswordExpired"]),
+    _v("p.CanReadSecret()", names=["p", "CanReadSecret"]),
+    _v("x.ShouldRotateToken()", names=["x", "ShouldRotateToken"]),
+    _v("cred.Valid()", names=["cred", "Valid"], returns=["bool"]),
+])
+def test_b6_a_bool_returning_call_is_not_a_secret(arg):
+    none_at(_log([arg]), "x.go", 5, "GO-LOG-002")
+
+
+@pytest.mark.parametrize("name", ["tokenID", "tokenIds", "tokenType", "secretKind", "passwordName", "tokenCount",
+                                  "tokenExp", "tokenExpiry", "tokenExpires", "tokenAt", "tokenURL", "token_length"])
+def test_b6_a_secret_word_with_an_id_like_last_token_is_not_a_secret(name):
+    none_at(_log([_v(name)]), "x.go", 5, "GO-LOG-002")
+    none_at(_log([_v('"m"', "m"), _v(f'"{name}"', name), _v("v")], "Info", "log/slog"), "x.go", 5, "GO-LOG-002")
+
+
+def test_b6_a_secret_key_literal_with_a_field_value_is_review_low():
+    arg = _v('slog.String("token", e.Token)', names=["slog", "String", "e", "Token"])
+    one(_log([_v('"m"', "m"), arg], "Info", "log/slog"), "x.go", 5, "GO-LOG-002", "REVIEW", "low")
+
+
+def test_b6_a_secret_key_literal_with_a_plain_value_is_review_low():
+    fs = _log([_v('"login"', "login"), _v('"password"', "password"), _v("pw")], "Info", "log/slog")
+    one(fs, "x.go", 5, "GO-LOG-002", "REVIEW", "low")
+    arg = _v('slog.String("password", pw)', names=["slog", "String", "pw"])
+    one(_log([_v('"m"', "m"), arg], "Info", "log/slog"), "x.go", 5, "GO-LOG-002", "REVIEW", "low")
+
+
+def test_b6_a_secret_named_variable_in_a_log_call_stays_definite():
+    fs = _log([_v('"pw=%s"', "pw=%s"), _v("password")], "Printf")
+    one(fs, "x.go", 5, "GO-LOG-002", None, "medium")
+    arg = _v('slog.String("token", token)', names=["slog", "String", "token"])
+    one(_log([_v('"m"', "m"), arg], "Info", "log/slog"), "x.go", 5, "GO-LOG-002", None, "medium")
