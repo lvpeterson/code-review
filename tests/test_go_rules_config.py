@@ -836,3 +836,52 @@ def test_c2_a_parameter_that_cannot_be_mapped_leaves_the_literal_reported(tmp_pa
     comps = [_fcomp("main.go", 10, {"Addr": _v('":80"', ":80")}, "httpServer", "literal", "main.main")]
     fs = _c2_scene(tmp_path, "\thttpServer := &http.Server{Addr: \":80\"}\n\tserve(x.srv)", comps)
     one(fs, "main.go", 10, "GO-CFG-004", "REVIEW", "medium")
+
+
+# -- revert pass: a filter may lower a finding to REVIEW low, never make a shape silent ----------------------------------
+def _c1_nested(tmp_path, body, comps):
+    funcs = [_C1_FUNCS[0], _fn("main.go", "a", 9, 30, "func a() {\n}")]
+    files = {"main.go": _C1_SRC % body}
+    return _run(_scene(tmp_path, files, [], [_fcomp("main.go", 6, _TLS_FIELD, "srv", "assign", "main.harden"), *comps],
+                       funcs=funcs))
+
+
+def test_rv_c_a_zero_value_server_in_a_nested_block_after_a_literal_with_timeouts_is_reported(tmp_path):
+    comp = _fcomp("main.go", 10, {"ReadHeaderTimeout": _SECURE}, "s", "literal", "main.a")
+    body = ("\ts := &http.Server{ReadHeaderTimeout: 5 * time.Second}\n\t_ = s\n\tif cond {\n"
+            "\t\ts := new(http.Server)\n\t\tharden(s)\n\t}")
+    one(_c1_nested(tmp_path, body, [comp]), "main.go", 6, "GO-RES-001", None, "medium")
+
+
+def test_rv_c_a_server_reassigned_to_a_zero_value_after_a_literal_is_reported(tmp_path):
+    comp = _fcomp("main.go", 10, {"ReadHeaderTimeout": _SECURE}, "s", "literal", "main.a")
+    body = "\ts := &http.Server{ReadHeaderTimeout: 5 * time.Second}\n\ts = new(http.Server)\n\tharden(s)"
+    one(_c1_nested(tmp_path, body, [comp]), "main.go", 6, "GO-RES-001", None, "medium")
+
+
+def test_rv_i_a_zero_value_server_after_a_literal_without_timeouts_is_reported_too(tmp_path):
+    comp = _fcomp("main.go", 10, {"Addr": _v('":80"', ":80")}, "s", "literal", "main.a")
+    body = ("\ts := &http.Server{Addr: \":80\"}\n\t_ = s\n\tif cond {\n"
+            "\t\ts := new(http.Server)\n\t\tharden(s)\n\t}")
+    fs = _c1_nested(tmp_path, body, [comp])
+    one(fs, "main.go", 10, "GO-RES-001", None, "medium")
+    one(fs, "main.go", 6, "GO-RES-001", None, "medium")
+
+
+def test_rv_c_b_plain_listener_started_through_a_parameter_in_a_closure_is_reported_at_the_literal(tmp_path):
+    src = _HTTP + ("func serve(s *http.Server) {\n\tgo func() { _ = s.ListenAndServe() }()\n}\n\n"
+                   "func main() {\n\thttpServer := &http.Server{Addr: \":80\"}\n\tserve(httpServer)\n}\n")
+    calls = [_COOKIE, _call("main.go", 6, "net/http", "Server", "ListenAndServe")]
+    calls[1].update(function="main.serve", closure_line=6)
+    comps = [_fcomp("main.go", 10, {"Addr": _v('":80"', ":80")}, "httpServer", "literal", "main.main")]
+    funcs = [_fn("main.go", "serve", 5, 7, "func serve(s *http.Server) {"), _fn("main.go", "main", 9, 12, "func main() {")]
+    one(_run(_scene(tmp_path, {"main.go": src}, calls, comps, funcs=funcs)), "main.go", 10, "GO-CFG-004", "REVIEW", "medium")
+
+
+def test_rv_c_c_plain_listener_started_through_an_alias_of_the_literal_is_reported(tmp_path):
+    src = _HTTP + "func main() {\n\tsrv := &http.Server{Addr: \":80\"}\n\ts2 := srv\n\ts2.ListenAndServe()\n}\n"
+    calls = [_COOKIE, _call("main.go", 8, "net/http", "Server", "ListenAndServe")]
+    calls[1]["function"] = "main.main"
+    comps = [_fcomp("main.go", 6, {"Addr": _v('":80"', ":80")}, "srv", "literal", "main.main")]
+    funcs = [_fn("main.go", "main", 5, 9, "func main() {")]
+    one(_run(_scene(tmp_path, {"main.go": src}, calls, comps, funcs=funcs)), "main.go", 6, "GO-CFG-004", "REVIEW", "medium")

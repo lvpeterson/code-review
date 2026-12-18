@@ -575,8 +575,10 @@ def _check_plaintext(model: GoModel) -> list[Finding]:
         fn = model.facts.functions.get(c.function) if c.function else None
         pos = _param_position(_func_header(model, fn), recv) if fn is not None and recv and not c.closure_line else None
         if pos is None:
-            plain.setdefault(c.file, set()).add(recv)
-            continue
+            known = {x.var for x in model.facts.composites
+                     if x.file == c.file and x.pkg == "net/http" and x.type_name == "Server" and x.var}
+            plain.setdefault(c.file, set()).add(recv if recv in known and not c.closure_line else None)
+            continue                                    # a receiver that is not a literal's variable: unread (None)
         mod = _module(model, c.file)
         plain.setdefault(c.file, set())
         sites = _call_sites(model, fn, pos)
@@ -881,6 +883,10 @@ def _judge_literals(model: GoModel, lits: list[CompositeFact]) -> str:
     return "safe" if safe else "literal"
 
 
+def _zero_bound(text: str, name: str) -> bool:
+    return bool(re.search(_ZERO_NEW % re.escape(name), text) or re.search(_ZERO_VAR % re.escape(name), text))
+
+
 def _site_kind(model: GoModel, site: _Site) -> str:
     """How the server a call passes is built: ``safe`` (a literal that sets a read timeout), ``literal`` (a literal
     that does not: it is judged on its own), ``zero`` (``new(http.Server)`` or a zero-value variable) or ``unknown``."""
@@ -896,11 +902,15 @@ def _site_kind(model: GoModel, site: _Site) -> str:
         fn_id = site.fn.id if site.fn is not None else None
         lits = [c for c in _SERVER_LITERALS(model) if c.var == arg and c.line <= site.line and
                 ((c.file == site.file and c.function == fn_id) or (c.function is None and _module(model, c.file) == mod))]
-        if lits:
-            return _judge_literals(model, [max(lits, key=lambda c: c.line)])
         lo = site.fn.start_line if site.fn is not None else 1
+        if lits:
+            last = max(lits, key=lambda c: c.line)
+            after = "\n".join(_go_text(model, site.file).splitlines()[last.line:site.line])
+            if _zero_bound(after, arg):
+                return "zero"                             # a zero value bound after the literal (nested block, reassigned)
+            return _judge_literals(model, [last])
         body = "\n".join(_go_text(model, site.file).splitlines()[max(lo - 1, 0):site.line])
-        if re.search(_ZERO_NEW % re.escape(arg), body) or re.search(_ZERO_VAR % re.escape(arg), body):
+        if _zero_bound(body, arg):
             return "zero"
         return "unknown"
     if re.match(r"(?:\w+\.)?Server\s*\{", arg):

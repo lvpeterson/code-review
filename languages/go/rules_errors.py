@@ -35,7 +35,6 @@ _EXEMPT_LAST = frozenset({"length", "len", "count", "hash", "valid", "ok", "set"
                           "exp", "expiry", "expires", "at", "url"})
 _BOOL_CALL = re.compile(r"^[\w.]*?\b(?:Has|Is|Can|Should)[A-Z_]\w*\s*\(.*\)$", re.S)
 _ATTR_CALL = re.compile(r"""^[\w.]+\.(?:String|Any|Str|Stringer|Reflect|Binary|ByteString)\(\s*"([^"]+)"\s*,\s*(.+)\)$""", re.S)
-_LOGOUT_WORDS = frozenset({"logout", "signout", "logoff", "signoff"})
 _DUMPS = frozenset({"DumpRequest", "DumpRequestOut"})
 _DENIAL = re.compile(r"\b(?:401|403)\b|StatusUnauthorized|StatusForbidden|ErrUnauthorized|ErrForbidden")
 _RECOVER_CALL = re.compile(r"\brecover\s*\(\s*\)")
@@ -624,10 +623,6 @@ def _is_login(model: GoModel, rf: RouteFact, fn: Function | None) -> bool:
         seen |= _name_words(seg)
     hname = fn.name if fn is not None else rf.handler_name if not rf.handler_name.startswith("<") else ""
     seen |= _name_words(hname)
-    for part in ([segs[-1]] if segs else []) + [hname]:
-        w = _name_words(part)
-        if w & _LOGOUT_WORDS and not w & words:
-            return False                                # ending a session is not logging in
     return bool(seen & words)
 
 

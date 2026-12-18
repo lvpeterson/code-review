@@ -403,18 +403,18 @@ def test_b4_a_blank_assignment_of_another_security_call_stays_definite():
     one(_calls_scene([c]), "x.go", 5, "GO-ERR-001", None, "medium")
 
 
-def test_b5_a_logout_route_or_handler_is_not_a_login(tmp_path):
+def test_b5_a_logout_route_and_handler_are_reported_only_when_a_login_word_is_in_the_path(tmp_path):
     body = "func logout(w http.ResponseWriter, r *http.Request) {\n\tw.WriteHeader(401)\n}\n"
     fs = _wrapped(tmp_path, "http.HandlerFunc(logout)", body, "/session/logout", name="logout")
-    none_at(fs, "wrap.go", 12, "GO-LOG-003")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")        # `session` is a login word: a downgrade, not a skip
     none_at(fs, "wrap.go", 9, "GO-LOG-003")
     (tmp_path / "b").mkdir()
     (tmp_path / "c").mkdir()
     fs = _wrapped(tmp_path / "b", "http.HandlerFunc(login)", LOGIN_BODY, "/signoff", name="login")
-    none_at(fs, "wrap.go", 12, "GO-LOG-003")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")        # a login handler on a logout path: still a downgrade
     fs = _wrapped(tmp_path / "c", "http.HandlerFunc(handleSignOut)", LOGIN_BODY.replace("login", "handleSignOut"),
                   "/auth/x", name="handleSignOut")
-    none_at(fs, "wrap.go", 12, "GO-LOG-003")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")        # an auth path with a sign-out handler: a downgrade
 
 
 def test_b5_a_login_handler_with_only_400_responses_and_no_denies_tag_is_not_reported(tmp_path):
@@ -514,3 +514,22 @@ def test_i3_a_secret_key_over_a_value_with_a_plain_name_is_review_low():
     one(_log([_v('"m"', "m"), arg], "Info", "log/slog"), "x.go", 5, "GO-LOG-002", "REVIEW", "low")
     arg = _v('slog.Any("token", r.Header.Get("X-Request-Id"))', names=["slog", "Any", "r", "Header", "Get"])
     one(_log([_v('"m"', "m"), arg], "Info", "log/slog"), "x.go", 5, "GO-LOG-002", "REVIEW", "low")
+
+
+# -- revert pass: a logout word never silences a login route or handler ---------------------------------------------------
+def test_rv_i_b_login_route_with_a_logout_named_handler_is_review_low(tmp_path):
+    body = LOGIN_BODY.replace("login", "logoutHandler")
+    fs = _wrapped(tmp_path, "http.HandlerFunc(logoutHandler)", body, "/login", name="logoutHandler")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")
+    (tmp_path / "b").mkdir()
+    body = LOGIN_BODY.replace("login", "Logout")
+    fs = _wrapped(tmp_path / "b", "http.HandlerFunc(Logout)", body, "/auth/login", name="Logout")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")
+
+
+def test_rv_i_c_logout_looking_route_serving_a_login_handler_is_review_low(tmp_path):
+    fs = _wrapped(tmp_path, "http.HandlerFunc(login)", LOGIN_BODY, "/signout")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")
+    (tmp_path / "b").mkdir()
+    fs = _wrapped(tmp_path / "b", "http.HandlerFunc(login)", LOGIN_BODY, "/auth/logout")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")

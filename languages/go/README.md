@@ -441,8 +441,7 @@ vocabulary later rules reuse.
   (`slog.Info("x", "password", pw)`, `slog.String("token", e.Token)`) is `REVIEW` low. `httputil.DumpRequest` and `DumpRequestOut` whose result is passed to a log call in the same function are
   reported at the dump; a result used on a line that looks like a logger the scanner does not model is `REVIEW`.
 - **GO-LOG-003** (low, always `REVIEW`) -- a project middleware classified `denies` whose function has no log call
-  fact, and a login handler (route path or handler name in `login_words`, and not a route whose last path segment or handler name is a logout,
-  signout, logoff or signoff word with no login word in it) that denies with 401 or 403 (the status in its source, or a
+  fact, and a login handler (route path or handler name in `login_words`, a logout word does not exempt it) that denies with 401 or 403 (the status in its source, or a
   handler tagged `denies`) and has no log call fact in it. A library middleware is not reported; an inline
   or unreadable middleware is. The log call may be made by a function the handler calls. A login
   handler written `http.HandlerFunc(x)` is judged as `x`; a login route (by path) whose handler cannot be resolved is
