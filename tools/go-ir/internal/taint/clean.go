@@ -118,7 +118,7 @@ func (a *fa) guardMask(v ssa.Value, blk *ssa.BasicBlock) ClassSet {
 	if mask&pseudoAll == pseudoAll {
 		mask |= bitRedirect
 	}
-	return mask & allClasses
+	return mask & (allClasses | paramBoundAll)
 }
 
 // condAtoms recognises the checks that clean a value.

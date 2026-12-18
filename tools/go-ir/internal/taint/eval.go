@@ -42,6 +42,9 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 			if m := a.edgeMask(e, pred, blk); m != 0 {
 				f = f.cleaned(m)
 			}
+			if growsFrom(e, in, false, map[ssa.Value]bool{}) {
+				f = f.demoted(false) // a value that grows in a loop is not covered by a bound from before it
+			}
 			a.set(in, f)
 		}
 	case *ssa.Call:
@@ -60,7 +63,7 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 			f := &Fact{}
 			f.join(a.get(in.X, blk))
 			f.join(a.get(in.Y, blk))
-			a.set(in, f)
+			a.set(in, a.allocArith(in, f))
 		}
 	case *ssa.UnOp:
 		switch in.Op {
@@ -73,6 +76,8 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 			} else {
 				a.set(in, a.elem(ch, "[]", in.Type(), true))
 			}
+		case token.SUB, token.XOR: // -n and ^n: a bound of n does not bound them
+			a.set(in, a.get(in.X, blk).demoted(true))
 		default:
 			a.set(in, a.get(in.X, blk))
 		}
@@ -85,6 +90,9 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 		a.convSink(in, in.X, x)
 		if isIntegerType(in.X.Type()) && !isNumericClean(in.Type()) {
 			x = x.restored() // an integer turned back into a byte, rune or text carries the taint again
+		}
+		if isSignedInt(in.X.Type()) && isUnsignedInt(in.Type()) {
+			x = x.demotedUnlessLow() // a negative number turns into a huge one
 		}
 		_, toSlice := types.Unalias(in.Type()).Underlying().(*types.Slice)
 		_, fromSlice := types.Unalias(in.X.Type()).Underlying().(*types.Slice)
@@ -563,6 +571,40 @@ func isKeyedMapType(t types.Type) bool {
 	switch n.Obj().Pkg().Path() + "." + n.Obj().Name() {
 	case "net/url.Values", "net/http.Header", "net/textproto.MIMEHeader":
 		return true
+	}
+	return false
+}
+
+// growsFrom reports whether v is computed from the phi target by an operation that can make it larger (a sum, a
+// product, a shift), the shape of a counter or a size that doubles in a loop.
+func growsFrom(v ssa.Value, target *ssa.Phi, grew bool, seen map[ssa.Value]bool) bool {
+	if v == target {
+		return grew
+	}
+	if seen[v] || len(seen) > 64 {
+		return false
+	}
+	seen[v] = true
+	switch x := v.(type) {
+	case *ssa.BinOp:
+		switch x.Op {
+		case token.ADD, token.MUL, token.SHL, token.SUB:
+			return growsFrom(x.X, target, true, seen) || growsFrom(x.Y, target, true, seen)
+		}
+	case *ssa.UnOp:
+		if x.Op != token.MUL && x.Op != token.ARROW {
+			return growsFrom(x.X, target, grew, seen)
+		}
+	case *ssa.Convert:
+		return growsFrom(x.X, target, grew, seen)
+	case *ssa.ChangeType:
+		return growsFrom(x.X, target, grew, seen)
+	case *ssa.Phi:
+		for _, e := range x.Edges {
+			if growsFrom(e, target, grew, seen) {
+				return true
+			}
+		}
 	}
 	return false
 }

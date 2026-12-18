@@ -83,6 +83,8 @@ def review_causes(f: Flow) -> list[str]:
         causes.append("unproven")
     if f.detail == "content_type_unknown":
         causes.append("content_type_unknown")
+    if f.cls == "alloc" and f.detail in ("alloc_bound_seen", "alloc_negative_limit"):
+        causes.append(f.detail)
     if f.cls == "object_id" and f.source.kind == "request" and not _object_source_known(f):
         causes.append("object_source")
     return causes
@@ -190,6 +192,10 @@ _CAUSE_TEXT = {
     "via_unknown": "the value passes through a call that could not be analysed",
     "unproven": "untrusted input was not proven to reach the sink",
     "content_type_unknown": "the response content type could not be determined",
+    "alloc_bound_seen": "a limit check was seen but not proven (the bound is not a small constant, or the value may "
+                        "have changed after the check)",
+    "alloc_negative_limit": "the upper bound holds, but a negative limit means no limit in GORM and SQLite and a "
+                            "lower bound is not proven",
     "object_source": "the value read from the request has no id-like name and is not a path parameter, so it "
                      "may not be an object id",
 }

@@ -43,6 +43,8 @@ type Flow struct {
 	Hops       []facts.Hop
 	Resolution string // "type" or "name"
 	ViaUnknown bool
+	// Detail is a reason the engine itself gives (see detailAllocSeen); the sink condition may add its own.
+	Detail string
 
 	// When is the sink condition of the catalog row (Task 7 applies it); Row is the row itself.
 	When string
@@ -154,6 +156,9 @@ type world struct {
 	anchored     map[string]bool
 	globalInit   map[*ssa.Global]ssa.Value
 	clampMemo    map[clampKey]ClassSet
+	storeMemo    map[storeKey]bool
+	fvMemo       map[fvKey]ClassSet
+	closureSites map[*ssa.Function][]*ssa.MakeClosure
 
 	modPkgs map[*types.Package]bool
 	nodes   []*ssa.Function
@@ -168,12 +173,12 @@ type world struct {
 	gdirty   map[*ssa.Global]bool
 	greaders map[*ssa.Global]map[*ssa.Function]bool
 
-	done      map[*ssa.Function]bool
-	forced    map[*ssa.Function]bool
+	done   map[*ssa.Function]bool
+	forced map[*ssa.Function]bool
 	// respStored caches responseRequestStored: 0 not known yet, 1 yes, -1 no.
 	respStored int8
 	// bailed holds the functions whose analysis stopped because a label set grew too big (see tooBig).
-	bailed map[*ssa.Function]bool
+	bailed    map[*ssa.Function]bool
 	stop      string
 	panicText string
 }
@@ -647,7 +652,7 @@ func (w *world) sinkPoint(fn *ssa.Function, site ssa.Instruction, row tables.Row
 	}
 	file, line, _ := w.point(site.Pos())
 	pt := &SinkPoint{API: api, File: file, Line: line, Fn: fn, Pos: site.Pos(), Class: row.Class, Bit: bit, Arg: disp,
-		When: row.When, Row: row, Stub: stub, Site: site, SSAArg: ssaArg}
+		When: row.When, Row: row, Stub: stub, Site: site, SSAArg: ssaArg, NeedLow: bit == bitAlloc && api != "make"}
 	w.sinkPts[k] = pt
 	return pt
 }
@@ -686,7 +691,7 @@ func (w *world) addFlow(l *Label, pt *SinkPoint) {
 	if old != nil {
 		better := false
 		switch {
-		case old.ViaUnknown != l.ViaUnknown:
+		case old.ViaUnknown != (l.ViaUnknown || allocReview(l, pt)):
 			better = old.ViaUnknown
 		case (old.Resolution == "name") != (l.Stub || pt.Stub):
 			better = old.Resolution == "name"
@@ -713,6 +718,14 @@ func (w *world) addFlow(l *Label, pt *SinkPoint) {
 	}
 	if l.Stub || pt.Stub {
 		f.Resolution = "name"
+	}
+	if pt.Bit == bitAlloc {
+		switch {
+		case l.Cleaned&bitAlloc != 0: // the upper bound holds; the lower bound of a query limit does not
+			f.ViaUnknown, f.Detail = true, detailAllocNegative
+		case l.Cleaned&bitAllocBound != 0:
+			f.ViaUnknown, f.Detail = true, detailAllocSeen
+		}
 	}
 	for _, h := range l.hops.forward() {
 		f.Hops = append(f.Hops, facts.Hop{File: h.file, Line: h.line, Note: h.note})

@@ -76,7 +76,7 @@ def _dup_key(sec, r):
 
 def test_taint_sections_present():
     t = taint()
-    assert set(t) - {"$comment"} == set(SECTIONS)
+    assert set(t) - {"$comment", "alloc_max_bound"} == set(SECTIONS)
     assert t["data_access"]["repository_prefixes"] == [
         "Get", "Find", "Load", "Fetch", "Read", "Delete", "Remove", "Update"]
 

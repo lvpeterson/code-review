@@ -72,11 +72,22 @@ func fmtAt(file string, line int) string {
 func al(src, sink string) ew     { return ew{class: "alloc", src: src, sink: sink} }
 func alVia(src, sink string) ew  { return ew{class: "alloc", src: src, sink: sink, via: true} }
 func alName(src, sink string) ew { return ew{class: "alloc", src: src, sink: sink, res: "name"} }
+
+// alSeen: a limit check was seen but not proven. alNeg: the upper bound holds, a lower bound of a query limit does not.
+func alSeen(src, sink string) ew {
+	return ew{class: "alloc", src: src, sink: sink, via: true, detail: "alloc_bound_seen"}
+}
+func alNeg(src, sink string) ew {
+	return ew{class: "alloc", src: src, sink: sink, via: true, detail: "alloc_negative_limit"}
+}
+func alNameNeg(src, sink string) ew {
+	return ew{class: "alloc", src: src, sink: sink, via: true, detail: "alloc_negative_limit", res: "name"}
+}
 func alNameVia(src, sink string) ew {
 	return ew{class: "alloc", src: src, sink: sink, res: "name", via: true}
 }
 
-func allocCases() []ecase {
+func allocBaseCases() []ecase {
 	return []ecase{
 		// ---- make: the sink forms and the values that keep the taint ----
 		{"mk", `package mk
@@ -357,8 +368,8 @@ func ClampHelper(w http.ResponseWriter, r *http.Request) {
 }
 
 func clampTo(n, hi int) int {
-	if n > 100 {
-		return 100
+	if n > hi {
+		return hi
 	}
 	return n
 }
@@ -666,7 +677,7 @@ func ByParam(w http.ResponseWriter, r *http.Request, hi int) {
 	}
 	_ = make([]byte, n) // @s4
 }
-`, []ew{alVia("a1", "s1"), alVia("a2", "s2"), alVia("a3", "s3"), alVia("a4", "s4")}},
+`, []ew{alSeen("a1", "s1"), alSeen("a2", "s2"), alSeen("a3", "s3"), alSeen("a4", "s4")}},
 
 		// ---- database/sql: the argument that lines up with LIMIT ----
 		{"sqllimit", `package sqllimit
@@ -752,7 +763,7 @@ func Methods(w http.ResponseWriter, r *http.Request, tx *sql.Tx, conn *sql.Conn)
 
 func Clamped(w http.ResponseWriter, r *http.Request) {
 	n, _ := strconv.Atoi(r.FormValue("n"))
-	if n > 100 {
+	if n < 1 || n > 100 {
 		n = 100
 	}
 	db.Query("SELECT id FROM t LIMIT ?", n)
@@ -795,7 +806,7 @@ func Gorm(w http.ResponseWriter, r *http.Request) {
 
 func GormClamped(w http.ResponseWriter, r *http.Request) {
 	n, _ := strconv.Atoi(r.FormValue("n"))
-	db.Limit(min(n, 100))
+	db.Limit(max(1, min(n, 100)))
 }
 
 func GormRaw(w http.ResponseWriter, r *http.Request) {
@@ -840,7 +851,7 @@ func GinBindClamped(c *gin.Context) {
 		Limit int ` + "`form:\"limit\"`" + `
 	}
 	c.ShouldBindQuery(&q)
-	if q.Limit > 100 {
+	if q.Limit < 1 || q.Limit > 100 {
 		q.Limit = 100
 	}
 	db.Limit(q.Limit)
@@ -854,7 +865,7 @@ func Echo(c echo.Context) error {
 
 func EchoClamped(c echo.Context) error {
 	n, _ := strconv.Atoi(c.QueryParam("limit"))
-	if n > 100 {
+	if n < 1 || n > 100 {
 		n = 100
 	}
 	db.Limit(n)
@@ -874,7 +885,7 @@ func FiberStr(c *fiber.Ctx) error {
 }
 
 func FiberClamped(c *fiber.Ctx) error {
-	n := min(c.QueryInt("limit", 10), 100)
+	n := max(1, min(c.QueryInt("limit", 10), 100))
 	db.Limit(n)
 	return nil
 }

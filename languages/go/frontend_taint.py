@@ -608,13 +608,29 @@ class DeclAnalyzer:
         except RecursionError:
             return 0
 
-    def _emit_alloc(self, n: Node, api: str, pos: int, arg: Node, unk: bool) -> None:
+    def alloc_low(self, arg: Node, at: Node) -> bool:
+        """True when the value of ``arg`` at ``at`` is proven not negative."""
+        if self._alloc is None:
+            self._alloc = AllocProver(self)
+        try:
+            return self._alloc.lower_ok(arg, at)
+        except RecursionError:
+            return False
+
+    def _emit_alloc(self, n: Node, api: str, pos: int, arg: Node, unk: bool, need_low: bool = False) -> None:
+        """Grade the value: CLEAR (a proven upper bound, and a proven lower bound where a negative value is
+        dangerous too), SEEN (a bound was seen, not proven: REVIEW, with its own text) or NONE."""
         bound = self.alloc_bound(arg, n)
+        detail = None
         if bound == _ALLOC_HARD:
-            return
+            if not need_low or self.alloc_low(arg, n):
+                return
+            detail, unk = "alloc_negative_limit", True
+        elif bound == _ALLOC_WEAK:
+            detail, unk = "alloc_bound_seen", True
         for (o, cl), info in self.ev(arg).items():
             if o.kind in ("request", "outbound") and "alloc" not in cl:
-                self._emit("alloc", o, info, self._point(n, api, pos), unk or bound == _ALLOC_WEAK, None)
+                self._emit("alloc", o, info, self._point(n, api, pos), unk, detail)
 
     def _check_make(self, n: Node, args: list) -> None:
         """``make([]T, n)``, ``make([]T, n, m)``, ``make(map[K]V, n)``, ``make(chan T, n)``: the sizes are sinks."""
@@ -1756,7 +1772,7 @@ class DeclAnalyzer:
             positions, unk = self._positions(row["args"], len(args), None), True
         api = self.api_name(c, row) if c.kind in ("pkgfunc", "method") else c.text
         for pos in positions:
-            self._emit_alloc(n, api, pos, args[pos], unk or c.name_only)
+            self._emit_alloc(n, api, pos, args[pos], unk or c.name_only, True)
 
     def _mark_src(self, d: dict, recv: Node) -> None:
         """A catalog request source was read from ``recv``: the unproven origin of a framework parameter in ``d``

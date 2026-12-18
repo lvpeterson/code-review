@@ -146,8 +146,11 @@ func (a *fa) builtin(call *ssa.Call, b *ssa.Builtin, common *ssa.CallCommon, blk
 		for _, x := range args {
 			f.join(x)
 		}
-		if b.Name() == "min" {
+		switch b.Name() {
+		case "min":
 			f = f.cleaned(a.minBound(common.Args, args))
+		case "max":
+			f = f.cleaned(maxLow(common.Args))
 		}
 		if call != nil {
 			a.set(call, f)
@@ -218,6 +221,8 @@ type substCtx struct {
 	comb  map[[2]*Label]*Label
 	// keys says, per argument, the constant string or the parameter of the caller it is (see keySpec).
 	keys []keySpec
+	// ops are the operands of the call, one per parameter of the callee (the receiver first).
+	ops []ssa.Value
 }
 
 type readKey struct {
@@ -244,6 +249,9 @@ func (c *substCtx) combine(m, l *Label) *Label {
 	n, ok := c.comb[k]
 	if !ok {
 		n = c.a.combine(m, l, c.rec, c.keys)
+		if lpb := l.Cleaned & paramBoundAll; lpb != 0 {
+			n = c.a.resolveParamBound(n, m, lpb, c.ops, c.exp)
+		}
 		c.comb[k] = n
 	}
 	return n
@@ -290,12 +298,18 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 		all = append(all, a.freeVarFact(valFact, j))
 	}
 	exp := make([]*LabelSet, len(all))
+	ops := callOperands(c.Common())
 	for i, f := range all {
 		exp[i] = a.expand(f)
+		if i < len(ops) && len(a.boundKeys) > 0 {
+			exp[i] = a.cleanByKeys(c.(ssa.Instruction), ops[i], exp[i])
+		}
 	}
 	rec := a.hopAt(c, t)
+	common := c.Common()
 	sc := a.newSubst(exp, rec)
 	sc.keys = a.argKeys(c, len(all))
+	sc.ops = callOperands(common)
 	for i := range sum.Results {
 		if i < len(res) && !bailed {
 			res[i].L.join(sc.subst(&sum.Results[i]))
@@ -365,11 +379,15 @@ func (a *fa) writeBack(f *Fact, t types.Type, ls *LabelSet) {
 
 // deliver records that a label reaches a sink.
 func (a *fa) deliver(l *Label, pt *SinkPoint, path string) {
-	if l.Cleaned&pt.Bit != 0 {
+	if pt.Bit == bitAlloc {
+		// CLEAR: a proven upper bound (and a proven lower bound where a negative value is dangerous too).
+		// SEEN: a bound that was seen but not proven; the flow stays at review level (see addFlow).
+		// NONE: no bound at all.
+		if l.Cleaned&bitAlloc != 0 && (!pt.NeedLow || l.Cleaned&bitAllocLow != 0) {
+			return
+		}
+	} else if l.Cleaned&pt.Bit != 0 {
 		return
-	}
-	if pt.Bit == bitAlloc && l.Cleaned&bitAllocBound != 0 {
-		l = l.withFlags(true, false) // bounded by a value that is not a constant: the bound is not proven
 	}
 	if pt.Bit == bitModelWrite && path != "" {
 		return // only the whole object counts: copying selected fields into another value is not a write of the request
@@ -581,7 +599,12 @@ func (a *fa) applySink(c ssa.CallInstruction, id calleeID, row tables.Row, args 
 			return
 		}
 		pt := a.w.sinkPoint(a.fn, c, row, bit, id.api, disp, pos, id.stub)
-		a.checkSink(pt, args[pos])
+		f := args[pos]
+		if bit == bitAlloc {
+			v, _ := operandOf(c.Common(), pos)
+			f = a.withSign(f, v)
+		}
+		a.checkSink(pt, f)
 	}
 	for _, ai := range row.Args {
 		switch {

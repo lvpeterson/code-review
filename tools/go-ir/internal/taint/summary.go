@@ -27,6 +27,9 @@ type SinkPoint struct {
 	Stub bool
 	// ByName is true for a sink chosen by the name of a function without a body (a repository call).
 	ByName bool
+	// NeedLow is true for an alloc sink where a negative value is dangerous too (a query limit: a negative limit
+	// means no limit), so a proven upper bound needs a proven lower bound beside it.
+	NeedLow bool
 	// Site is the call or conversion instruction and SSAArg the index of the argument among its operands.
 	Site   ssa.Instruction
 	SSAArg int

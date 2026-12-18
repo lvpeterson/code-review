@@ -95,9 +95,14 @@ the flow:
 - `limit_arg` (class `alloc`: database/sql, sqlx, pgx, gorm `Raw`/`Exec`): `query_arg` is the SQL text and `args` the
   variadic arguments after it. The flow applies only to the argument that lines up with a `LIMIT ?` or `LIMIT $n`
   of a constant query (a literal row count, `LIMIT ALL` and a query without LIMIT give none); a LIMIT whose position
-  cannot be told keeps every argument with `via_unknown`. Bounds: a proven constant UPPER bound cleans the `alloc`
-  class (`if n > C {return}`, `n = C`, `min(n, C)`, a struct field checked the same way); a bound that is not a
-  constant and not request controlled leaves the flow at review; `strconv.Atoi` does not clean `alloc`.
+  cannot be told keeps every argument with `via_unknown`. Bounds have three levels (see GO-RES-004 in
+  `languages/go/README.md`): a PROVEN constant UPPER bound (at most `alloc_max_bound`, 1,000,000) cleans the `alloc`
+  class (`if n > C {return}`, `n = C`, `min(n, C)`, a struct field checked the same way), and so does a lower bound
+  where a query limit needs one; any other evidence of a bound (not a constant, too large, a narrowed or converted
+  value, a field whose address escaped, a binding tag) leaves the flow at review with `detail`
+  `alloc_bound_seen` (`alloc_negative_limit` when only the lower bound is missing); `strconv.Atoi` does not clean
+  `alloc`. A field analysis that runs out of passes starts from "not bounded" and the function is reported as
+  limited.
   `make` (length, capacity, map reserve, channel size) is an `alloc` sink handled in the engine, api `make`.
 - `shell_aware` (`os/exec`): never removes a flow; `detail: "shell"` when the program is `sh`, `bash`, `cmd`,
   `powershell` or `pwsh` and a non-constant argument follows a constant `-c`, `/c` or `-Command`.

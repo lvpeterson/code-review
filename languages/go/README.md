@@ -74,18 +74,32 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
   `REVIEW`), and the length, capacity, map reserve or channel size of `make`. `strconv.Atoi` and `ParseInt` keep the
   taint (a number is exactly what is wrong here), and so do conversions (`int64(n)`) and arithmetic (`n*size`,
   `(page-1)*limit`). `len(x)` of data already in memory is not a request value, so `make([]T, len(items))` is not
-  reported. What removes the flow, on every path to the sink and for a CONSTANT C: `if n > C { return }` (or any
-  exit: panic, `os.Exit`, `log.Fatal*`, `continue`, `break`, `goto`), `if n <= C { use }`, the else branch of
-  `if n > C`, `if n > C { n = C }`, `n = C`, `n = min(n, C)`, `min(n, C)` as the argument, a clamp helper of the
-  package (`clamp(n)`, `clampTo(n, 100)`), a struct field checked or clamped the same way (`q.Limit`; the helper
-  also follows a method or function that clamps the field it is given), and the measures `len`, `cap`,
-  `strings.Count`, `utf8.RuneCountInString` and the like. A bound that is not a constant and not request controlled
-  (`if n > cfg.MaxLimit`) lowers the finding to `REVIEW` (the limit is not known to be small). Nothing is removed by
-  a lower bound (`n < 1`, `n <= 0`), an equality test, a check whose violating branch only logs and falls through, a
-  check on another variable, a check after the sink, `max(n, C)`, or a bound that the request controls. The helper
+  reported. Every sink value gets one of three outcomes. CLEAR (no finding): an upper bound is PROVEN at the sink, on
+  every path, for a constant C of at most 1,000,000 (`alloc_max_bound` in the data file), in one of these shapes:
+  `if n > C { return }` (or an exit that is resolved: panic, `os.Exit`, `log.Fatal*`, `continue`, `break`; `goto` is
+  not an exit), `if n <= C { use }`, the else branch of `if n > C`, `if n > C { n = C }`, `n = C`, `min(n, C)` as
+  assignment or argument, a clamp helper of the package whose parameters are not reassigned (`clamp(n)`,
+  `clampTo(n, 100)`; a limit parameter counts as a constant when every caller passes one), a struct field checked or
+  clamped the same way (a pointer to the field or its struct that reaches a call after the check, or a store through
+  an alias, ends the proof), a closure that only reads the value, and the measures `len`, `cap`, `strings.Count`,
+  `utf8.RuneCountInString` and the like. The proof holds only for a plain local of one scope: a name declared twice
+  in the function, a `&x`, a closure that assigns it or a `goto` lowers it to SEEN. SEEN (`REVIEW`, medium, the text
+  "a limit check was seen but not proven"): any other upper-bound evidence: a bound that is not a constant and not
+  request controlled (`cfg.MaxLimit`), a constant above 1,000,000 or `math.MaxInt32`, a check on a narrowed value
+  (`int8(n) > 100`), a value that may have been changed after the check or that grows in a loop, a conversion from a
+  signed to an unsigned type, `-n`, `^n`, `100-n` or `a-b` (a negative value turns into a huge one) unless a lower
+  bound is proven, and a numeric struct field with a `binding` or `validate` tag with `max`, `lte`, `lt`, `len`,
+  `eq` or `oneof` (the tag is never taken as proof). NONE: no evidence at all, a definite finding in the helper and
+  `REVIEW` from the front end. When in doubt between CLEAR and SEEN the answer is SEEN. A query limit (gorm `Limit`,
+  mongo `SetLimit`, squirrel `Limit`, a SQL `LIMIT` argument; not `make`) also needs a lower bound, because a
+  negative limit means no limit in GORM and SQLite: a signed value with an upper bound only is `REVIEW` with the text
+  "a negative limit means no limit in GORM and SQLite". The lower bound is `n < 1`, `n <= 0`, `max(n, C)`, an
+  unsigned type or a `ParseUint` result. No proof comes from a lower bound alone, an equality test, a check whose
+  violating branch only logs and falls through, a check on another variable, a check after the sink, or a bound that
+  the request controls. The helper
   and the front end give the same result in one function; every front end flow is `REVIEW`. Known gaps (the flow
   stays, so they cost noise, never a missed finding): a check made by a helper predicate (`validate(n)`), validator
-  struct tags (`binding:"max=100"`), `LIMIT %d` built with `Sprintf` (that is SQL injection, GO-INJ-001), a bound
+  `LIMIT %d` built with `Sprintf` (that is SQL injection, GO-INJ-001), a bound
   written with `%` or `&`, a `switch` that clamps, and (front end only) a clamp inside a method. Assumed, not proven:
   a call that is not handed the struct does not change a bounded field, and a variable captured by a closure is not
   changed between the check and the closure's call.

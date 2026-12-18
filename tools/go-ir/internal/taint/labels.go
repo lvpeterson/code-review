@@ -26,23 +26,32 @@ const (
 	// cleaned for it only by a proven upper bound: numbers, conversions and arithmetic keep the taint, so it is
 	// not part of numericClean.
 	bitAlloc ClassSet = 1 << 16
-	// bitAllocBound is not a class: a guard or a min that bounds the value by something that is not a constant
-	// and not request data sets it, and the flow is kept as via_unknown (REVIEW). A proven bound by a constant
-	// sets both bits (allocHard), so "hard" implies "bounded".
+	// bitAllocBound is not a class: it says an upper-bound check was SEEN on the value. With bitAlloc too
+	// (allocHard) the bound is proven (a small constant, checked on every path). With this bit alone (allocWeak)
+	// the check is not proven (a bound that is not a constant, a constant that is too large, a value that was
+	// changed or may have been changed after the check): the flow stays, at REVIEW, with its own text.
 	bitAllocBound ClassSet = 1 << 17
 	allocHard              = bitAlloc | bitAllocBound
 	allocWeak              = bitAllocBound
+	// bitAllocLow is not a class either: a lower bound (>= 0) is proven. A query limit that is negative means
+	// "no limit" in GORM and SQLite, and a signed value turned into an unsigned one wraps to a huge number, so a
+	// proven upper bound alone is not enough there.
+	bitAllocLow ClassSet = 1 << 18
+	// paramBound0.. say that the value is bounded by parameter k of the function being summarised (k < 8). A caller
+	// that passes a small constant for that parameter turns it into allocHard (see substCtx.combine).
+	paramBound0   ClassSet = 1 << 24
+	paramBoundAll ClassSet = 0xff << 24
 	bitObjectID   ClassSet = 1 << 14
 	bitModelWrite ClassSet = 1 << 15
-	allClasses    ClassSet = 1<<18 - 1
+	allClasses    ClassSet = 1<<19 - 1
 	// numericClean is what a constant or a number is clean for: every class except object_id, model_write and
-	// alloc.
-	numericClean = allClasses &^ (bitObjectID | bitModelWrite | allocHard)
+	// the alloc bits.
+	numericClean = allClasses &^ (bitObjectID | bitModelWrite | allocHard | bitAllocLow)
 
 	// Pseudo bits used only inside a guard accumulator: the three checks of a redirect prefix test.
-	pseudoSlash      ClassSet = 1 << 18
-	pseudoNoDouble   ClassSet = 1 << 19
-	pseudoNoBackslsh ClassSet = 1 << 20
+	pseudoSlash      ClassSet = 1 << 19
+	pseudoNoDouble   ClassSet = 1 << 20
+	pseudoNoBackslsh ClassSet = 1 << 21
 	pseudoAll                 = pseudoSlash | pseudoNoDouble | pseudoNoBackslsh
 )
 

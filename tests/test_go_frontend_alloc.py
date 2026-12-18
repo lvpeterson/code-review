@@ -10,7 +10,7 @@ import pytest
 
 from languages.go.frontend_taint import extract_flows
 
-IMPORTS = '"net/http"\n"strconv"\n"database/sql"\n"gorm.io/gorm"\n"go.mongodb.org/mongo-driver/mongo/options"\n"github.com/gin-gonic/gin"'
+IMPORTS = '"math"\n"encoding/json"\n"net/http"\n"strconv"\n"database/sql"\n"gorm.io/gorm"\n"go.mongodb.org/mongo-driver/mongo/options"\n"github.com/gin-gonic/gin"'
 PRE = """package main
 
 import (
@@ -35,6 +35,14 @@ func clamp(n int) int {
 }
 
 func clampTo(n, hi int) int {
+	if n > hi {
+		return hi
+	}
+	return n
+}
+
+func clampBad(n, hi int) int {
+	hi = hi * 1000000000
 	if n > hi {
 		return hi
 	}
@@ -149,10 +157,18 @@ SILENT = {
     "helper_clamp_two_args": "\tlim := clampTo(n, 100)\n\t_ = make([]byte, lim)",
     "len_of_data": '\titems := []string{r.FormValue("a")}\n\t_ = make([]string, len(items))',
     "cap_of_data": '\titems := []string{r.FormValue("a")}\n\t_ = make([]string, 0, cap(items))',
-    "gorm_checked": "\tif n > 100 {\n\t\treturn\n\t}\n\tgdb.Limit(n)",
-    "gorm_min": "\tgdb.Limit(min(n, 100))",
-    "mongo_checked": "\tif n > 100 {\n\t\treturn\n\t}\n\to := options.Find()\n\to.SetLimit(int64(n))",
-    "sql_checked": '\tif n > 100 {\n\t\treturn\n\t}\n\tdb.Query("SELECT id FROM t LIMIT ?", n)',
+    "gorm_checked": "\tif n < 1 || n > 100 {\n\t\treturn\n\t}\n\tgdb.Limit(n)",
+    "gorm_min": "\tgdb.Limit(max(1, min(n, 100)))",
+    "mongo_checked": "\tif n < 1 || n > 100 {\n\t\treturn\n\t}\n\to := options.Find()\n\to.SetLimit(int64(n))",
+    "sql_checked": '\tif n < 1 || n > 100 {\n\t\treturn\n\t}\n\tdb.Query("SELECT id FROM t LIMIT ?", n)',
+    "million": "\tif n > 1000000 {\n\t\treturn\n\t}\n\t_ = make([]byte, n)",
+    "uint_both_sides": "\tif n < 1 || n > 100 {\n\t\tn = 20\n\t}\n\t_ = make([]byte, uint32(n))",
+    "uint_clamp": "\t_ = make([]byte, uint64(max(1, min(n, 100))))",
+    "sub_const": "\tif n > 100 {\n\t\tn = 100\n\t}\n\t_ = make([]byte, n-1)",
+    "wide_check": "\tif int64(n) > 100 {\n\t\treturn\n\t}\n\t_ = make([]byte, n)",
+    "closure_reads_only": "\tif n < 1 || n > 100 {\n\t\tn = 20\n\t}\n\tf := func() {\n\t\tgdb.Limit(n)\n\t}\n\tf()",
+    "unsigned_parse": '\tu, _ := strconv.ParseUint(r.FormValue("u"), 10, 32)\n\tif u > 100 {\n\t\treturn\n\t}\n\tgdb.Limit(int(u))',
+    "pass_before_check": "\tvar q Query\n\tc.ShouldBindQuery(&q)\n\tif q.Limit < 1 || q.Limit > 100 {\n\t\tq.Limit = 20\n\t}\n\tgdb.Limit(q.Limit)",
     "sql_other_placeholder": '\tdb.Query("SELECT id FROM t WHERE a = ? LIMIT 10", n)',
     "sql_other_placeholder_2": '\tdb.Query("SELECT id FROM t WHERE a = ? LIMIT ?", n, 10)',
     "sql_literal_limit": '\tdb.Query("SELECT id FROM t LIMIT 10 OFFSET ?", n)',
@@ -160,8 +176,8 @@ SILENT = {
     "sql_limit_in_string": '\tdb.Query("SELECT \'LIMIT ?\' FROM t WHERE a = ?", n)',
     "sql_not_constant": '\tq := "SELECT id FROM t LIMIT ?"\n\tq += r.FormValue("order")\n\tdb.Query(q, 5)',
     "struct_field": "\tvar q Query\n\tc.ShouldBindQuery(&q)\n\tif q.Limit > 100 {\n\t\treturn\n\t}\n\t_ = make([]byte, q.Limit)",
-    "struct_field_clamp": "\tvar q Query\n\tc.ShouldBindQuery(&q)\n\tif q.Limit > maxPage {\n\t\tq.Limit = maxPage\n\t}\n\tgdb.Limit(q.Limit)",
-    "struct_field_min": "\tvar q Query\n\tc.ShouldBindQuery(&q)\n\tq.Limit = min(q.Limit, 100)\n\tgdb.Limit(q.Limit)",
+    "struct_field_clamp": "\tvar q Query\n\tc.ShouldBindQuery(&q)\n\tif q.Limit < 1 || q.Limit > maxPage {\n\t\tq.Limit = maxPage\n\t}\n\tgdb.Limit(q.Limit)",
+    "struct_field_min": "\tvar q Query\n\tc.ShouldBindQuery(&q)\n\tq.Limit = max(1, min(q.Limit, 100))\n\tgdb.Limit(q.Limit)",
     "bound_after_parse": '\tm, err := strconv.Atoi(r.FormValue("m"))\n\tif err != nil || m > 50 {\n\t\treturn\n\t}\n\t_ = make([]byte, m)',
     "switch_clamp": "\tswitch {\n\tcase n > 100:\n\t\tn = 100\n\t}\n\t_ = make([]byte, n)",
 }
@@ -235,3 +251,89 @@ def test_each_framework_unclamped_is_a_flow_and_clamped_is_silent(tmp_path, name
     assert _framework(tmp_path, name, "\tn = min(n, 100)") == []
     assert _framework(tmp_path, name, "\tif n < 1 || n > 100 {\n\t\treturn\n\t}") == []
     assert len(_framework(tmp_path, name, "\tif n < 1 {\n\t\tn = 1\n\t}")) == 1
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Fix round 1: every sink value is CLEAR (no flow), SEEN (a flow at review level with the text "a limit check was
+# seen but not proven") or NONE (the plain flow). The same shapes are in tools/go-ir/internal/taint/alloc_fix1_test.go.
+
+
+def alloc_detail(tmp_path, body):
+    """(line within the body, via_unknown, detail) of every alloc flow of the handler."""
+    src = PRE + body + "\n}\n"
+    base = src[: src.index(body)].count("\n")
+    (tmp_path / "main.go").write_text(src, encoding="utf-8")
+    return sorted((f["sink"]["line"] - base, f["via_unknown"], f["detail"]) for f in extract_flows(tmp_path)
+                  if f["class"] == "alloc")
+
+
+SEEN = "alloc_bound_seen"
+NEG = "alloc_negative_limit"
+SEEN_CASES = {
+    # C2: an upper bound is lost by an operation that turns a negative number into a large one
+    "conv_uint": "\tif n > 100 {\n\t\tn = 100\n\t}\n\t_ = make([]byte, uint32(n))",
+    "min_uint": "\t_ = make([]byte, uint64(min(n, 100)))",
+    "sub_right": "\tif n > 100 {\n\t\treturn\n\t}\n\t_ = make([]byte, 100-n)",
+    "sub_vars": '\tm, _ := strconv.Atoi(r.FormValue("m"))\n\tif n > 1000 || m > 1000 {\n\t\treturn\n\t}\n\t_ = make([]byte, m-n)',
+    "neg": "\tif n > 100 {\n\t\treturn\n\t}\n\t_ = make([]byte, -n)",
+    "xor": "\tif n > 100 {\n\t\treturn\n\t}\n\t_ = make([]byte, ^n)",
+    # I1: a constant counts only up to the table value
+    "max_int32": "\tif n > math.MaxInt32 {\n\t\treturn\n\t}\n\t_ = make([]byte, n)",
+    "min_max_int32": "\t_ = make([]byte, min(n, math.MaxInt32))",
+    "big_literal": "\tif n > 1000001 {\n\t\treturn\n\t}\n\t_ = make([]byte, n)",
+    "shift_const": "\tif n > 1<<40 {\n\t\treturn\n\t}\n\t_ = make([]byte, n)",
+    # I5: a shadowing variable
+    "shadow_if_init": '\tif n, _ := strconv.Atoi(r.FormValue("m")); n > 100 {\n\t\treturn\n\t}\n\t_ = make([]byte, n)',
+    "shadow_block": "\t{\n\t\tn := 7\n\t\t_ = n\n\t}\n\t_ = make([]byte, n)",
+    # I6: a check on a narrowed value
+    "narrow_int8": "\tif int8(n) > 100 {\n\t\treturn\n\t}\n\t_ = make([]byte, n)",
+    "narrow_int32": "\tif int32(n) > 100 {\n\t\treturn\n\t}\n\t_ = make([]byte, n)",
+    # I8: a write through a closure or an alias
+    "closure_writes": "\tset := func() {\n\t\tn = len(r.URL.Path)\n\t}\n\tif n > 100 {\n\t\treturn\n\t}\n\tset()\n\t_ = make([]byte, n)",
+    "alias_ptr": "\tp := &n\n\tif n > 100 {\n\t\treturn\n\t}\n\t*p = len(r.URL.Path)\n\t_ = make([]byte, n)",
+    "alias_struct": "\tvar q Query\n\tq.Limit = n\n\tp := &q\n\tif q.Limit > 100 {\n\t\treturn\n\t}\n\tp.Limit = len(r.URL.Path)\n\t_ = make([]byte, q.Limit)",
+    "decode_after_check": "\tvar q Query\n\tq.Limit = n\n\tif q.Limit > 100 {\n\t\treturn\n\t}\n\tjson.NewDecoder(r.Body).Decode(&q.Limit)\n\t_ = make([]byte, q.Limit)",
+    "loop_grows": "\tif n > 100 {\n\t\treturn\n\t}\n\tfor i := 0; i < 3; i++ {\n\t\t_ = make([]byte, n)\n\t\tn = n * 2\n\t}",
+    "written_after_closure": "\tif n > 100 {\n\t\treturn\n\t}\n\tf := func() {\n\t\t_ = make([]byte, n)\n\t}\n\tn = len(r.URL.Path)\n\tf()",
+    # I9: a clamp helper that changes its own limit
+    "clamp_tampers": "\t_ = make([]byte, clampBad(n, 100))",
+}
+
+
+@pytest.mark.parametrize("name", sorted(SEEN_CASES))
+def test_a_bound_that_is_seen_but_not_proven_is_review_with_its_own_text(tmp_path, name):
+    got = alloc_detail(tmp_path, SEEN_CASES[name])
+    assert got and all(via and det == SEEN for _l, via, det in got), (name, got)
+
+
+NONE_CASES = {
+    "goto_not_exit": "\tif n > 100 {\n\t\tgoto done\n\t}\n\tprintln()\ndone:\n\t_ = make([]byte, n)",
+    "exit_by_prefix": "\tif n > 100 {\n\t\tmetrics.ExitCount()\n\t}\n\t_ = make([]byte, n)",
+    "request_bound_param": '\thi, _ := strconv.Atoi(r.FormValue("hi"))\n\t_ = make([]byte, clampTo(n, hi))',
+}
+
+
+@pytest.mark.parametrize("name", sorted(NONE_CASES))
+def test_no_bound_is_the_plain_flow(tmp_path, name):
+    got = alloc_detail(tmp_path, NONE_CASES[name])
+    assert got and all(det is None for _l, _via, det in got), (name, got)
+
+
+NEG_CASES = {
+    "gorm_upper_only": "\tif n > 100 {\n\t\treturn\n\t}\n\tgdb.Limit(n)",
+    "gorm_min": "\tgdb.Limit(min(n, 100))",
+    "sql_clamp_upper": '\tif n > 100 {\n\t\tn = 100\n\t}\n\tdb.Query("SELECT id FROM t LIMIT ?", n)',
+    "mongo_min": "\to := options.Find()\n\to.SetLimit(int64(min(n, 100)))",
+    "field_upper": "\tvar q Query\n\tc.ShouldBindQuery(&q)\n\tif q.Limit > maxPage {\n\t\tq.Limit = maxPage\n\t}\n\tgdb.Limit(q.Limit)",
+    "equal_zero_fix": "\tif n > 100 {\n\t\tn = 100\n\t}\n\tif n == 0 {\n\t\tn = 10\n\t}\n\tgdb.Limit(n)",
+}
+
+
+@pytest.mark.parametrize("name", sorted(NEG_CASES))
+def test_a_query_limit_with_an_upper_bound_only_is_review(tmp_path, name):
+    got = alloc_detail(tmp_path, NEG_CASES[name])
+    assert got and all(via and det == NEG for _l, via, det in got), (name, got)
+
+
+def test_a_make_size_does_not_need_a_lower_bound(tmp_path):
+    assert alloc_detail(tmp_path, "\tif n > 100 {\n\t\tn = 100\n\t}\n\t_ = make([]byte, n)") == []
