@@ -11,23 +11,28 @@ import (
 // fa is the analysis of one function in one round. It is built from scratch every time: callee summaries are
 // the only state that carries over.
 type fa struct {
-	w       *world
-	fn      *ssa.Function
-	facts   map[ssa.Value]*Fact
-	tuples  map[ssa.Value][]*Fact
-	heap    map[*Obj]*Fact
-	objs    map[okey]*Obj
-	gfacts  map[*ssa.Global]*Fact
-	gobjs   map[*ssa.Global]*Obj
-	pobjs   []*Obj
-	uobj    *Obj
-	nextID  int
-	sum     *Summary
-	rets    []*Fact
-	guards  map[ssa.Value][]guardEntry
-	empty   *Fact
-	changed bool
-	nparams int
+	w      *world
+	fn     *ssa.Function
+	facts  map[ssa.Value]*Fact
+	tuples map[ssa.Value][]*Fact
+	heap   map[*Obj]*Fact
+	objs   map[okey]*Obj
+	gfacts map[*ssa.Global]*Fact
+	gobjs  map[*ssa.Global]*Obj
+	pobjs  []*Obj
+	uobj   *Obj
+	nextID int
+	sum    *Summary
+	rets   []*Fact
+	guards map[ssa.Value][]guardEntry
+	// ifAtoms holds the checks of the If that ends a block, for the edges of a phi (see edgeMask).
+	ifAtoms map[*ssa.BasicBlock][]atom
+	// fields holds the bound state of the struct fields that were compared with an upper bound (alloc_bound.go).
+	fields    map[bndKey]*bndState
+	boundKeys map[bndKey]bool
+	empty     *Fact
+	changed   bool
+	nparams   int
 }
 
 type okey struct {
@@ -346,6 +351,7 @@ func (a *fa) run() *Summary {
 	converged := false
 	for iter := 0; iter < 200; iter++ {
 		a.changed = false
+		a.fields = nil // the bound of a field is judged on the facts of this pass
 		for _, b := range a.fn.Blocks {
 			for _, in := range b.Instrs {
 				a.w.tick()

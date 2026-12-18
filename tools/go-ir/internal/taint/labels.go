@@ -20,18 +20,29 @@ import (
 type ClassSet uint32
 
 const (
-	bitPath       ClassSet = 1 << 9
-	bitRedirect   ClassSet = 1 << 10
+	bitPath     ClassSet = 1 << 9
+	bitRedirect ClassSet = 1 << 10
+	// bitAlloc is the class alloc (a request number used as an allocation size or a query limit). A value is
+	// cleaned for it only by a proven upper bound: numbers, conversions and arithmetic keep the taint, so it is
+	// not part of numericClean.
+	bitAlloc ClassSet = 1 << 16
+	// bitAllocBound is not a class: a guard or a min that bounds the value by something that is not a constant
+	// and not request data sets it, and the flow is kept as via_unknown (REVIEW). A proven bound by a constant
+	// sets both bits (allocHard), so "hard" implies "bounded".
+	bitAllocBound ClassSet = 1 << 17
+	allocHard              = bitAlloc | bitAllocBound
+	allocWeak              = bitAllocBound
 	bitObjectID   ClassSet = 1 << 14
 	bitModelWrite ClassSet = 1 << 15
-	allClasses    ClassSet = 1<<16 - 1
-	// numericClean is what a constant or a number is clean for: every class except object_id and model_write.
-	numericClean = allClasses &^ (bitObjectID | bitModelWrite)
+	allClasses    ClassSet = 1<<18 - 1
+	// numericClean is what a constant or a number is clean for: every class except object_id, model_write and
+	// alloc.
+	numericClean = allClasses &^ (bitObjectID | bitModelWrite | allocHard)
 
 	// Pseudo bits used only inside a guard accumulator: the three checks of a redirect prefix test.
-	pseudoSlash      ClassSet = 1 << 16
-	pseudoNoDouble   ClassSet = 1 << 17
-	pseudoNoBackslsh ClassSet = 1 << 18
+	pseudoSlash      ClassSet = 1 << 18
+	pseudoNoDouble   ClassSet = 1 << 19
+	pseudoNoBackslsh ClassSet = 1 << 20
 	pseudoAll                 = pseudoSlash | pseudoNoDouble | pseudoNoBackslsh
 )
 
@@ -65,6 +76,8 @@ func classBit(name string) ClassSet {
 		return 1 << 12
 	case "deser":
 		return 1 << 13
+	case "alloc":
+		return bitAlloc
 	case "object_id":
 		return bitObjectID
 	case "model_write":

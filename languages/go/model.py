@@ -21,7 +21,7 @@ _FUNC_DECLS = ("function_declaration", "method_declaration")
 # the two in step.
 _REPORTED_REQUEST_CLASSES = frozenset({
     "sql", "command", "nosql", "ldap", "template", "xss_html", "xss_context", "xss_text_template", "xss_write",
-    "path", "redirect", "ssrf", "log", "deser"})
+    "path", "redirect", "ssrf", "log", "deser", "alloc"})
 
 
 def _replaces_unproven(flow) -> bool:

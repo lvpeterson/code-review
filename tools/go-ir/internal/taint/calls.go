@@ -146,6 +146,9 @@ func (a *fa) builtin(call *ssa.Call, b *ssa.Builtin, common *ssa.CallCommon, blk
 		for _, x := range args {
 			f.join(x)
 		}
+		if b.Name() == "min" {
+			f = f.cleaned(a.minBound(common.Args, args))
+		}
 		if call != nil {
 			a.set(call, f)
 		}
@@ -365,6 +368,9 @@ func (a *fa) deliver(l *Label, pt *SinkPoint, path string) {
 	if l.Cleaned&pt.Bit != 0 {
 		return
 	}
+	if pt.Bit == bitAlloc && l.Cleaned&bitAllocBound != 0 {
+		l = l.withFlags(true, false) // bounded by a value that is not a constant: the bound is not proven
+	}
 	if pt.Bit == bitModelWrite && path != "" {
 		return // only the whole object counts: copying selected fields into another value is not a write of the request
 	}
@@ -394,9 +400,13 @@ func (a *fa) noBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTypes [
 	}
 	matched := a.applyNoBody(c, id, args, argTypes, tmp)
 	rt := a.resTypes(c)
+	bound := a.resultBound(c, id, args)
 	for i, f := range tmp {
 		if matched && i < len(rt) && isNumericClean(rt[i]) {
 			f = f.cleaned(numericClean)
+		}
+		if bound != 0 && i < len(rt) && isNumericClean(rt[i]) {
+			f = f.cleaned(bound)
 		}
 		res[i].join(f)
 	}
@@ -560,6 +570,10 @@ func (a *fa) applyIdentity(c ssa.CallInstruction, id calleeID, row tables.Row, a
 func (a *fa) applySink(c ssa.CallInstruction, id calleeID, row tables.Row, args []*Fact, off int) {
 	bit := classBit(row.Class)
 	if bit == 0 {
+		return
+	}
+	if row.When == whenLimitArg {
+		a.applyLimitArg(c, id, row, args, off)
 		return
 	}
 	check := func(pos, disp int) {

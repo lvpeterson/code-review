@@ -1,4 +1,4 @@
-"""Go fact model: dataclasses, loader and merge for fact schema v3.
+"""Go fact model: dataclasses, loader and merge for fact schema v4.
 
 Both producers (the go-ir helper and the tree-sitter front end) emit the same
 JSON document. Unknown is always explicit (null or "unknown"), never an absent
@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SCHEMA_PATH = Path(__file__).parent / "data" / "facts.schema.json"
 
 

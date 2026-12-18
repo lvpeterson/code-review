@@ -34,7 +34,7 @@ def test_load_facts_round_trips_gin_groups():
     f = load_facts(_doc("gin_groups.json"))
     assert f.routers["r2"].parent == "r1" and f.routers["r2"].prefix == "/api"
     assert f.routes[0].middleware[0].resolution in ("type", "name")
-    assert SCHEMA_VERSION == 3
+    assert SCHEMA_VERSION == 4
     assert "h1" in f.functions
 
 
@@ -53,7 +53,7 @@ def test_unknown_is_explicit_not_absent():
 
 
 def test_wrong_schema_version_is_rejected():
-    with pytest.raises(FactsError, match="expected 3"):
+    with pytest.raises(FactsError, match="expected 4"):
         load_facts({"schema_version": 2})
 
 

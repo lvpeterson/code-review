@@ -2,10 +2,10 @@
 
 Go front end for the Go analyzers. A Go program built on `go/packages` that
 prints facts (routers, routes, middleware, functions) as JSON; the Python
-package under `languages/go/` consumes them. Fact schema v2.
+package under `languages/go/` consumes them. Fact schema v4.
 
 CLI contract: `go-ir probe` and `go-ir facts --root R --tables T [--skip DIR]...`
-print one JSON document on stdout (fact schema v2, `languages/go/data/facts.schema.json`);
+print one JSON document on stdout (fact schema v4, `languages/go/data/facts.schema.json`);
 diagnostics go in the document, not the exit code. Exit codes: 0 success, 1 the JSON
 could not be written, 2 the tables or root could not be read or loaded, 3 Go
 could not be queried (`probe`), 64 usage error. The helper runs hermetically (no
@@ -14,7 +14,7 @@ network, no target code executed); Python builds that environment in
 
 Commands:
 
-- `go-ir probe` -- prints `{"schema_version": 2, "go_version": "...", "ok": true}`;
+- `go-ir probe` -- prints `{"schema_version": 4, "go_version": "...", "ok": true}`;
   exit 3 if `go env GOVERSION` fails.
 - `go-ir facts --root R --tables T [--skip DIR]... [--taint-seconds N] [--taint-steps N]` -- loads every Go module under
   R (`go.mod` outside `vendor/`, `testdata/` and hidden directories; one load
@@ -92,6 +92,13 @@ the flow:
 - `map_keys` (squirrel `SetMap`): only the keys are SQL; a map literal with constant keys is dropped.
 - `select_columns` (gorm `Select`): the variadic arguments are bound when the constant first argument has as many
   `?` as there are arguments, or `@name` placeholders.
+- `limit_arg` (class `alloc`: database/sql, sqlx, pgx, gorm `Raw`/`Exec`): `query_arg` is the SQL text and `args` the
+  variadic arguments after it. The flow applies only to the argument that lines up with a `LIMIT ?` or `LIMIT $n`
+  of a constant query (a literal row count, `LIMIT ALL` and a query without LIMIT give none); a LIMIT whose position
+  cannot be told keeps every argument with `via_unknown`. Bounds: a proven constant UPPER bound cleans the `alloc`
+  class (`if n > C {return}`, `n = C`, `min(n, C)`, a struct field checked the same way); a bound that is not a
+  constant and not request controlled leaves the flow at review; `strconv.Atoi` does not clean `alloc`.
+  `make` (length, capacity, map reserve, channel size) is an `alloc` sink handled in the engine, api `make`.
 - `shell_aware` (`os/exec`): never removes a flow; `detail: "shell"` when the program is `sh`, `bash`, `cmd`,
   `powershell` or `pwsh` and a non-constant argument follows a constant `-c`, `/c` or `-Command`.
 - `html_response`: dropped only when the same function sets a constant non-HTML content type (`Header().Set`,

@@ -39,7 +39,7 @@ CLASS_RULE = {
     "template": "GO-INJ-005", "xss_html": "GO-XSS-001", "xss_context": "GO-XSS-001",
     "xss_text_template": "GO-XSS-002", "xss_write": "GO-XSS-003", "path": "GO-PATH-001",
     "redirect": "GO-REDIR-001", "ssrf": "GO-SSRF-001", "log": "GO-LOG-001", "deser": "GO-DESER-001",
-    "object_id": "GO-AUTHZ-003", "model_write": "GO-AUTHZ-005",
+    "object_id": "GO-AUTHZ-003", "model_write": "GO-AUTHZ-005", "alloc": "GO-RES-004",
 }
 CONSUME = "GO-CONSUME-001"
 # every rule of Tasks 11 and 12 that the taint apps must exercise
@@ -58,8 +58,8 @@ REVIEW_ONLY = {
     "GO-AUTHZ-006": "the response struct is matched by name or its field list is not fully visible",
 }
 # Scan findings at a safe sink, per app (T13-a). Each must be REVIEW from an unproven source.
-SAFE_SINK_REVIEWS = {"taint_boundary": 0, "taint_layers": 0, "taint_nodeps": 0, "taint_objects": 0,
-                     "taint_sinks": 0}
+SAFE_SINK_REVIEWS = {"taint_alloc": 0, "taint_boundary": 0, "taint_layers": 0, "taint_nodeps": 0,
+                     "taint_objects": 0, "taint_sinks": 0}
 
 
 def _read(app, name):
@@ -73,7 +73,8 @@ def _key(e):
 # -- the expectation files themselves (no Go needed) ------------------------------------------------------
 
 def test_taint_apps_are_all_listed():
-    assert set(TAINT_APPS) == {"taint_boundary", "taint_layers", "taint_nodeps", "taint_objects", "taint_sinks"}
+    assert set(TAINT_APPS) == {"taint_alloc", "taint_boundary", "taint_layers", "taint_nodeps", "taint_objects",
+                               "taint_sinks"}
 
 
 @pytest.mark.parametrize("app", TAINT_APPS)
@@ -285,6 +286,7 @@ def test_every_go_taint_and_object_rule_has_both_web_tags_and_the_api_ones():
     for rule in RULES:
         tags = owasp_for(rule, True)
         assert tags.get("2025") and tags.get("2021"), rule
+    assert owasp_for("GO-RES-004", True)["api2023"].startswith("API4:")
     assert owasp_for("GO-AUTHZ-003", True)["api2023"].startswith("API1:")
     assert owasp_for("GO-AUTHZ-005", True)["api2023"].startswith("API3:")
     assert owasp_for("GO-AUTHZ-006", True)["api2023"].startswith("API3:")

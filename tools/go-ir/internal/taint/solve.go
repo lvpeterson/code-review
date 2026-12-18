@@ -153,6 +153,7 @@ type world struct {
 	ptrPathCache map[types.Type][]string
 	anchored     map[string]bool
 	globalInit   map[*ssa.Global]ssa.Value
+	clampMemo    map[clampKey]ClassSet
 
 	modPkgs map[*types.Package]bool
 	nodes   []*ssa.Function

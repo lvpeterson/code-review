@@ -118,7 +118,7 @@ def test_get_model_is_strict_when_not_prepared(tmp_path, monkeypatch):
 
 
 def _helper_doc(notes=(), unresolved=(), diagnostics=(), routes=True, rid="helper-r"):
-    doc = {"schema_version": 3, "producer": "go-ir", "go_version": "go1.26",
+    doc = {"schema_version": 4, "producer": "go-ir", "go_version": "go1.26",
            "modules": [{"dir": ".", "path": "example.test/app", "go": "1.26", "toolchain": None,
                         "requires": [], "producer": "go-ir"}],
            "unresolved_modules": list(unresolved), "diagnostics": list(diagnostics),

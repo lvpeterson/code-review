@@ -13,10 +13,18 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 	case *ssa.Alloc:
 		a.set(in, ptrFact(a.allocObj(in, 0)))
 	case *ssa.MakeSlice:
+		a.makeSink(in, 0, in.Len, blk)
+		if in.Cap != in.Len {
+			a.makeSink(in, 1, in.Cap, blk)
+		}
 		a.set(in, ptrFact(a.allocObj(in, 0)))
 	case *ssa.MakeMap:
+		if in.Reserve != nil {
+			a.makeSink(in, 0, in.Reserve, blk)
+		}
 		a.set(in, ptrFact(a.allocObj(in, 0)))
 	case *ssa.MakeChan:
+		a.makeSink(in, 0, in.Size, blk)
 		a.set(in, ptrFact(a.allocObj(in, 0)))
 	case *ssa.MakeClosure:
 		o := a.allocObj(in, 0)
@@ -30,7 +38,11 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 			if i < len(blk.Preds) {
 				pred = blk.Preds[i]
 			}
-			a.set(in, a.get(e, pred))
+			f := a.get(e, pred)
+			if m := a.edgeMask(e, pred, blk); m != 0 {
+				f = f.cleaned(m)
+			}
+			a.set(in, f)
 		}
 	case *ssa.Call:
 		a.evalCall(in, blk)
@@ -53,7 +65,7 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 	case *ssa.UnOp:
 		switch in.Op {
 		case token.MUL:
-			a.set(in, a.elem(a.get(in.X, blk), "", in.Type(), true))
+			a.set(in, a.fieldClean(in, blk, a.elem(a.get(in.X, blk), "", in.Type(), true)))
 		case token.ARROW:
 			ch := a.get(in.X, blk)
 			if in.CommaOk {
@@ -108,7 +120,7 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 	case *ssa.Field:
 		out := a.strip(a.get(in.X, blk), fieldStep(in.Field))
 		a.fieldSource(in, in.X, in.Field, out)
-		a.set(in, out)
+		a.set(in, a.fieldClean(in, blk, out))
 	case *ssa.FieldAddr:
 		x := a.get(in.X, blk)
 		step := fieldStep(in.Field)

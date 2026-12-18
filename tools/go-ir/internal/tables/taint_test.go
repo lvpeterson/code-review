@@ -202,7 +202,16 @@ func TestTaintAnAPIWithTwoSinkClassesReturnsEveryRow(t *testing.T) {
 	}
 	multi := map[string]bool{}
 	for _, r := range tb.Taint.Sinks {
-		if n := len(tb.Taint.MatchAll("sinks", r.Pkg, str(r.Recv), r.Name)); n > 1 {
+		if r.Class == "alloc" {
+			continue // an alloc row (a LIMIT placeholder, Limit) sits beside the sql row of the same API
+		}
+		n := 0
+		for _, q := range tb.Taint.MatchAll("sinks", r.Pkg, str(r.Recv), r.Name) {
+			if q.Class != "alloc" {
+				n++
+			}
+		}
+		if n > 1 {
 			multi[r.Name] = true
 		}
 	}
@@ -338,7 +347,7 @@ func TestTaintNoJSONFieldIsDropped(t *testing.T) {
 var schemaClasses = map[string]bool{
 	"sql": true, "command": true, "nosql": true, "ldap": true, "template": true, "xss_html": true,
 	"xss_context": true, "xss_text_template": true, "xss_write": true, "path": true, "redirect": true,
-	"ssrf": true, "log": true, "deser": true, "object_id": true, "model_write": true,
+	"ssrf": true, "log": true, "deser": true, "alloc": true, "object_id": true, "model_write": true,
 }
 
 func TestTaintClassesAndSanitizers(t *testing.T) {
@@ -393,7 +402,8 @@ func TestTaintClassesAndSanitizers(t *testing.T) {
 	}
 	for _, name := range []string{"Atoi", "ParseInt", "ParseFloat", "ParseBool"} {
 		r, ok := tb.Taint.Match("sanitizers", "strconv", "", name)
-		if !ok || len(r.Cleans) != len(schemaClasses)-2 {
+		// every class but object_id, model_write and alloc: a parsed number is what alloc is about
+		if !ok || len(r.Cleans) != len(schemaClasses)-3 {
 			t.Errorf("strconv.%s = %+v", name, r)
 		}
 	}
@@ -475,6 +485,8 @@ var argTypes = map[string][]string{
 	"nosql":             {"any", "interface{}"},
 	"ldap":              {"string"},
 	"deser":             {"[]byte", "any", "interface{}"},
+	// alloc: a number, or the variadic arguments of a query whose LIMIT placeholder is the sink
+	"alloc": {"int", "int64", "uint64", "any", "interface{}", "[]any", "[]interface{}"},
 }
 
 // argNames lists the acceptable parameter names per class: a row that points at a parameter of the right
@@ -490,6 +502,7 @@ var argNames = map[string][]string{
 	"xss_write":         {"", "b", "s", "a", "format"},
 	"xss_text_template": {"data"},
 	"deser":             {"in"},
+	"alloc":             {"args", "limit", "i", "values", "arguments"},
 }
 
 func contains(list []string, s string) bool {
@@ -587,6 +600,9 @@ func TestTaintStdlibRowsMatchRealSignatures(t *testing.T) {
 				}
 				if r.KeyArg != nil {
 					checkArg("key_arg", *r.KeyArg, []string{"string"}, []string{"key"})
+				}
+				if r.QueryArg != nil {
+					checkArg("query_arg", *r.QueryArg, []string{"string"}, []string{"query", "sql"})
 				}
 				if r.WriterArg != nil {
 					checkArg("writer_arg", *r.WriterArg, []string{"io.Writer"}, nil)
@@ -758,6 +774,14 @@ func checkExpect(t *testing.T, tb *Tables, e sigEntry, x map[string]any) {
 		keyOK()
 		if _, ok := x["key"]; !ok && sec == "sinks" && r.KeyArg != nil {
 			t.Errorf("%s: unexpected key_arg", label)
+		}
+		if q, ok := x["query"].(string); ok {
+			if r.QueryArg == nil || e.param(t, *r.QueryArg, "query_arg") != q {
+				t.Errorf("%s: query_arg %v, want parameter %s", label, r.QueryArg, q)
+			}
+			posIs("query", r.QueryArg, x["query_pos"])
+		} else if sec == "sinks" && r.QueryArg != nil {
+			t.Errorf("%s: unexpected query_arg", label)
 		}
 		if w, ok := x["writer"].(string); ok {
 			if r.WriterArg == nil || e.param(t, *r.WriterArg, "writer_arg") != w {

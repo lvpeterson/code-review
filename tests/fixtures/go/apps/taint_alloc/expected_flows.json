@@ -1,0 +1,38 @@
+[
+  {
+    "class": "alloc",
+    "source": {
+      "kind": "request",
+      "file": "main.go",
+      "line": 18
+    },
+    "sink": {
+      "file": "main.go",
+      "line": 19
+    }
+  },
+  {
+    "class": "alloc",
+    "source": {
+      "kind": "request",
+      "file": "main.go",
+      "line": 25
+    },
+    "sink": {
+      "file": "main.go",
+      "line": 29
+    }
+  },
+  {
+    "class": "alloc",
+    "source": {
+      "kind": "request",
+      "file": "main.go",
+      "line": 34
+    },
+    "sink": {
+      "file": "main.go",
+      "line": 38
+    }
+  }
+]

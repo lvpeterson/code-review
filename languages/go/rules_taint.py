@@ -9,6 +9,8 @@ GO-LOG-001        log injection
 GO-DESER-001      unsafe deserialization
 GO-CONSUME-001    a value read from an outbound call reaches a sql, command, path, redirect or
                   template sink
+GO-RES-004        a request number reaches a query limit or an allocation size with no proven upper
+                  bound (class alloc: gorm Limit, mongo SetLimit, a SQL LIMIT placeholder, make)
 
 `object_id` and `model_write` flows belong to the object rules. A flow of an unknown class (from a
 newer helper) is never dropped silently: the owner adds a note.
@@ -44,6 +46,8 @@ _RULES = {
     "ssrf": ("GO-SSRF-001", "high", "Server-side request forgery", "reaches an outbound request URL"),
     "log": ("GO-LOG-001", "low", "Log injection", "is written to a log"),
     "deser": ("GO-DESER-001", "medium", "Unsafe deserialization", "is deserialized"),
+    "alloc": ("GO-RES-004", "medium", "Unbounded allocation or query limit",
+              "is used as an allocation size or a query limit with no upper bound"),
 }
 _CONSUME = ("GO-CONSUME-001", "medium", "Unsafe consumption of an outbound response")
 _CONSUME_CLASSES = {"sql": "a SQL query", "command": "a command execution", "path": "a file path",

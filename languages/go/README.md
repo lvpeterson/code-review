@@ -1,7 +1,7 @@
 # Go: net_http, gin, echo, chi, gorilla_mux, fiber, grpc
 
 Go analysis runs on a fact model: routers, routes, middleware uses, root
-wrappers and functions (schema v2, `data/facts.schema.json`). One framework
+wrappers and functions (schema v4, `data/facts.schema.json`). One framework
 analyzer per framework is registered (`analyzers.py`); each reports its
 framework's routes and GO-AUTHZ findings from that shared model.
 
@@ -60,10 +60,35 @@ was matched by name, or the route is flagged degraded. All three map to Web
 
 One finding per selected flow (one flow per rule, sink location and API; the others are counted as
 "+n more sources"; the report shows the source, every hop as `file:line (note)`, and the sink). Rules: GO-INJ-001..005 (SQL, command, NoSQL, LDAP, template), GO-XSS-001..003,
-GO-PATH-001, GO-REDIR-001, GO-SSRF-001, GO-LOG-001, GO-DESER-001, and GO-CONSUME-001 (a value read from an
+GO-PATH-001, GO-REDIR-001, GO-SSRF-001, GO-LOG-001, GO-DESER-001, GO-RES-004 (below), and GO-CONSUME-001 (a value read from an
 outbound call reaches a SQL, command, path, redirect or template sink). A flow is `REVIEW` when it was matched
 by name, passes through a call that could not be analysed, has an unproven source, an unknown content type,
 or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 and IDOR-001 are gone from Go.
+
+- **GO-RES-004** (medium; Web 2025 / 2021 / API: A06 / A04 / API4, API tag on an API surface) -- a request number is
+  used as a query limit or an allocation size and no UPPER bound is proven for it (flow class `alloc`). Sinks: gorm
+  `Limit`, mongo `SetLimit` (`FindOptions`, `CountOptions` and their builders), squirrel `Limit`, the argument that
+  lines up with `LIMIT ?` or `LIMIT $n` (also MySQL `LIMIT off, count`) in a CONSTANT query passed to `database/sql`,
+  sqlx, pgx or gorm `Raw`/`Exec` (a value bound to another placeholder is not reported; a LIMIT whose position cannot
+  be worked out, such as a named parameter or an argument list passed on with `...`, keeps every argument at
+  `REVIEW`), and the length, capacity, map reserve or channel size of `make`. `strconv.Atoi` and `ParseInt` keep the
+  taint (a number is exactly what is wrong here), and so do conversions (`int64(n)`) and arithmetic (`n*size`,
+  `(page-1)*limit`). `len(x)` of data already in memory is not a request value, so `make([]T, len(items))` is not
+  reported. What removes the flow, on every path to the sink and for a CONSTANT C: `if n > C { return }` (or any
+  exit: panic, `os.Exit`, `log.Fatal*`, `continue`, `break`, `goto`), `if n <= C { use }`, the else branch of
+  `if n > C`, `if n > C { n = C }`, `n = C`, `n = min(n, C)`, `min(n, C)` as the argument, a clamp helper of the
+  package (`clamp(n)`, `clampTo(n, 100)`), a struct field checked or clamped the same way (`q.Limit`; the helper
+  also follows a method or function that clamps the field it is given), and the measures `len`, `cap`,
+  `strings.Count`, `utf8.RuneCountInString` and the like. A bound that is not a constant and not request controlled
+  (`if n > cfg.MaxLimit`) lowers the finding to `REVIEW` (the limit is not known to be small). Nothing is removed by
+  a lower bound (`n < 1`, `n <= 0`), an equality test, a check whose violating branch only logs and falls through, a
+  check on another variable, a check after the sink, `max(n, C)`, or a bound that the request controls. The helper
+  and the front end give the same result in one function; every front end flow is `REVIEW`. Known gaps (the flow
+  stays, so they cost noise, never a missed finding): a check made by a helper predicate (`validate(n)`), validator
+  struct tags (`binding:"max=100"`), `LIMIT %d` built with `Sprintf` (that is SQL injection, GO-INJ-001), a bound
+  written with `%` or `&`, a `switch` that clamps, and (front end only) a clamp inside a method. Assumed, not proven:
+  a call that is not handed the struct does not change a bounded field, and a variable captured by a closure is not
+  changed between the check and the closure's call.
 
 ## Object rules (`rules_object.py`)
 

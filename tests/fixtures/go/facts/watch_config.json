@@ -1,5 +1,5 @@
 {
- "schema_version": 3,
+ "schema_version": 4,
  "producer": "frontend_ts",
  "go_version": null,
  "modules": [

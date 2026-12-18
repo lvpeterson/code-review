@@ -51,6 +51,9 @@ type Row struct {
 	WriterArg   *int   `json:"writer_arg"`
 	TargetArg   *int   `json:"target_arg"`
 	RecvTainted bool   `json:"recv_tainted"`
+	// QueryArg (sinks with when limit_arg): the argument that holds the constant SQL text; args names the variadic
+	// parameter whose element at a LIMIT placeholder is the sink.
+	QueryArg *int `json:"query_arg"`
 
 	// sanitizers
 	Result *int     `json:"result"`

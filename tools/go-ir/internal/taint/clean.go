@@ -42,7 +42,14 @@ func (a *fa) buildGuards() {
 		if !ok || b.Succs[0] == b.Succs[1] {
 			continue
 		}
-		for _, at := range a.condAtoms(ifi.Cond) {
+		ats := a.condAtoms(ifi.Cond)
+		if len(ats) > 0 {
+			if a.ifAtoms == nil {
+				a.ifAtoms = map[*ssa.BasicBlock][]atom{}
+			}
+			a.ifAtoms[b] = ats
+		}
+		for _, at := range ats {
 			s := b.Succs[1]
 			if at.edge {
 				s = b.Succs[0]
@@ -86,6 +93,7 @@ func (a *fa) buildGuards() {
 			}
 		}
 	}
+	a.buildBoundKeys()
 }
 
 // guardMask returns the classes the value is known clean for where it is used in blk.
@@ -127,6 +135,9 @@ func (a *fa) condAtoms(cond ssa.Value) []atom {
 	case *ssa.BinOp:
 		if c.Op == token.EQL || c.Op == token.NEQ {
 			return a.eqAtoms(c)
+		}
+		if c.Op == token.LSS || c.Op == token.LEQ || c.Op == token.GTR || c.Op == token.GEQ {
+			return a.boundAtoms(c)
 		}
 	case *ssa.Extract:
 		switch t := c.Tuple.(type) {
