@@ -1087,18 +1087,14 @@ def _check_bodies(model: GoModel) -> list[Finding]:
         if chain == "yes":
             continue
         above = {wrapped[r.id] for r in router_chain(rf.router, model.facts)[0] if r.id in wrapped}
-        if "yes" in above:
-            continue
         end = _reg_end(model, rf)
         if _calls_in(limits, rf.file, rf.line, end):
             continue
         var = _wrapped_var(model, rf, limits)
-        if var == "yes":
-            continue
-        if "cond" in above or var == "cond":
+        if "yes" in above or "cond" in above or var in ("yes", "cond"):
             chain = "cond"
-            notes = notes + ["a body limit may apply above the route (a wrap of the router or handler that is conditional, "
-                             "in another function or leaves the router served unwrapped); check it covers the route"]
+            notes = notes + ["a body limit appears to apply above the route (a wrap of the router or of the handler); "
+                             "the scanner cannot prove it covers this route, check it"]
         sev = "low" if rf.framework == "echo" or chain == "cond" else "medium"
         region = _route_region(model, rf)
         if region is None:

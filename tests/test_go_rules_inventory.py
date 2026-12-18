@@ -839,14 +839,14 @@ def test_res002_a_store_of_the_request_wrapped_in_a_call_or_literal_in_a_cut_off
         assert len(got) == 1 and got[0].confidence == "REVIEW", line
 
 
-def test_res002_a_mux_wrapped_by_max_bytes_handler_limits_every_route_on_it(tmp_path):
+def test_res002_a_mux_wrapped_by_max_bytes_handler_is_review_low_on_its_routes(tmp_path):
     h = _handler("h1", ["io.ReadAll(r.Body)"])
 
     def edit(facts):
         base = next(c for c in _facts().calls if c.name == "MaxBytesHandler")
         facts.calls.append(replace(base, file="big.go", line=3,
                                    args=[replace(base.args[0], text="mux"), base.args[1]]))
-    assert not _res002(_synthetic(tmp_path, [h], edit=edit))
+    assert _is_review_low(_res002(_synthetic(tmp_path, [h], edit=edit)))
 
 
 def test_res002_a_max_bytes_handler_on_another_variable_limits_nothing_here(tmp_path):
@@ -865,7 +865,7 @@ def _unresolved_route(facts, name="h"):
                     for r in facts.routes]
 
 
-def test_res002_a_handler_variable_wrapped_by_max_bytes_handler_then_registered_is_limited(tmp_path):
+def test_res002_a_handler_variable_wrapped_by_max_bytes_handler_then_registered_is_review_low(tmp_path):
     extra = ("func setup() {\n\th := echo.WrapHandler(http.MaxBytesHandler(gw, 1<<20))\n\tg.Any(\"/*\", h)\n}\n")
     handlers = [_handler("h1", ["io.ReadAll(r.Body)"])]
 
@@ -873,7 +873,7 @@ def test_res002_a_handler_variable_wrapped_by_max_bytes_handler_then_registered_
         base = next(c for c in _facts().calls if c.name == "MaxBytesHandler")
         facts.calls.append(replace(base, file="big.go", line=9))
         _unresolved_route(facts)
-    assert not _res002(_synthetic(tmp_path, handlers, extra=extra, edit=edit))
+    assert _is_review_low(_res002(_synthetic(tmp_path, handlers, extra=extra, edit=edit)))
 
 
 def test_res002_a_handler_variable_not_wrapped_is_still_unresolved_review(tmp_path):
@@ -962,8 +962,8 @@ def test_res002_a_router_also_served_with_no_wrap_is_not_limited(tmp_path):
                                  edit=lambda f: _wrap(f, 3)))
         assert _is_review_low(got), serve
     extra = "func serve() {\n\thttp.ListenAndServe(\":80\", http.MaxBytesHandler(mux, 1<<20))\n}\n"
-    assert not _res002(_synthetic(tmp_path, [_handler("h1", ["io.ReadAll(r.Body)"])], extra=extra,
-                                  edit=lambda f: _wrap(f, 3)))
+    assert _is_review_low(_res002(_synthetic(tmp_path, [_handler("h1", ["io.ReadAll(r.Body)"])], extra=extra,
+                                             edit=lambda f: _wrap(f, 3))))
 
 
 def test_res002_a_wrap_inside_a_conditional_is_low_review(tmp_path):
@@ -975,7 +975,7 @@ def test_res002_a_wrap_inside_a_conditional_is_low_review(tmp_path):
         return _res002(_synthetic(tmp_path, [("setup", "func setup() {\n" + body + "\n}"),
                                              _handler("h1", ["io.ReadAll(r.Body)"])], edit=edit))
     assert _is_review_low(build("\tmux.HandleFunc(\"/u\", h1)\n\tif cfg.Max > 0 {\n\t\tsrv.Handler = http.MaxBytesHandler(mux, 1<<20)\n\t}", 3))
-    assert not build("\tmux.HandleFunc(\"/u\", h1)\n\tsrv.Handler = http.MaxBytesHandler(mux, 1<<20)", 2)
+    assert _is_review_low(build("\tmux.HandleFunc(\"/u\", h1)\n\tsrv.Handler = http.MaxBytesHandler(mux, 1<<20)", 2))
 
 
 def test_res002_a_wrap_of_a_same_named_variable_in_another_function_is_not_proven(tmp_path):
@@ -999,7 +999,7 @@ def test_res002_a_handler_variable_wrapped_in_another_function_is_not_proven(tmp
     def edit_same(facts):
         _wrap(facts, facts.functions["x.h1"].start_line + 1, "x.h1", "gw")
         _unresolved_route(facts)
-    assert not _res002(_synthetic(tmp_path, [h], edit=edit_same))
+    assert _is_review_low(_res002(_synthetic(tmp_path, [h], edit=edit_same)))
 
 
 def test_res002_a_middleware_that_calls_next_before_the_limit_is_low_review(tmp_path):
@@ -1034,7 +1034,7 @@ def test_res002_a_router_passed_to_a_helper_or_aliased_is_not_proven_limited(tmp
                 'var h = holder{R: mux}\n'):
         assert _is_review_low(_router_wrap_case(tmp_path, wrapped + use)), use
     ok = wrapped + 'func boot() {\n\tmux.Handle("/a", nil)\n\tg := mux.Group("/x")\n\tg.Use(nil)\n}\n'
-    assert not _router_wrap_case(tmp_path, ok)
+    assert _is_review_low(_router_wrap_case(tmp_path, ok))
 
 
 def test_res002_a_discarded_router_wrap_is_not_a_limit(tmp_path):
