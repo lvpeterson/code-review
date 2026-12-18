@@ -541,8 +541,15 @@ of `limiters` (an import path matching every major version, or an import path, `
   pinned by a test). A limiter middleware of `watch.flows.limiters` is not a credential check; a project middleware that limits
   is a credential source of unknown kind. An `unknown` auth chain with a form read is `REVIEW`; with a handler read in full that
   reads no form it is not reported. A call that is handed the request or the context and whose body is not read (`render.Decode(r,
-  &f)`, `httpx.Parse(r, &f)`) makes the form state `unknown`, except response writers, loggers and an argument that is only
-  `r.Context()`. A CSRF library of `watch.flows.csrf` suppresses only on the route's own chain, not conditional and not on a wrapper
+  &f)`, `httpx.Parse(r, &f)`) makes the form state `unknown`, except response writers, loggers, an argument that is only
+  `r.Context()` and a name that holds a `context.Context` (declared so, or assigned from a request's `Context()` or fiber's
+  `UserContext()`; a framework context such as `ctx *gin.Context`, and fiber's `c.Context()`, still carry the form). A call counts
+  as the project's own (read by the caller's reach) only when it is unqualified and defined in the same package, a function of an
+  imported package of the project's modules, or a method on a value; a call of an imported external package is unread whatever a
+  project function is called, and in credential mode a store or session read named like one is never taken as a project call. A
+  CSRF library of `watch.flows.csrf` suppresses only on the route's own chain, not conditional, with a config that leaves no route
+  out (a `Next`, `Skipper` or `Skip` key, or a config the scanner cannot read at the call site -- a variable, a helper, another
+  file -- keeps the finding at `REVIEW`; no config argument or a literal without those keys is covered) and not on a wrapper
   that the router is also served without; a middleware named like CSRF that is not in the table, a chain the scanner could not
   resolve, or a CSRF library used where the scanner cannot place it keeps the finding at `REVIEW`.
 - **GO-DES-001** (medium) -- a state-changing route (any method: `REVIEW`) whose path segments or handler name hold a whole word of
@@ -552,7 +559,8 @@ of `limiters` (an import path matching every major version, or an import path, `
   variable or a selector such as `loginPath`, `cfg.LoginPath`, that does not start with `/`) is `REVIEW` if a visible part has a flow
   word, never definite. The route is left out in one case only: a middleware of a limiter package of `watch.flows.limiters`
   (tollbooth, httprate, fiber `limiter`, echo `RateLimiter*`, the ulule and throttled middleware drivers, go-limiter `httplimit`) on
-  the route's own resolved chain, not conditional and not on a wrapper the router is also served without. Every other use of a
+  the route's own resolved chain, not conditional, with a config that leaves no route out (same rule as CSRF: a `Next`, `Skipper`
+  or `Skip` key, or an unreadable config, is `REVIEW`) and not on a wrapper the router is also served without. Every other use of a
   limiter or CAPTCHA -- a project middleware or handler (or a function it calls) that calls `lim.Allow()`, `Wait`, a limiter store
   or a wrapper, `recaptcha.Confirm`, a verify method, or posts to a siteverify endpoint (written there or held by a constant) -- is
   `REVIEW` with the note "a limiter or CAPTCHA check appears to be used; check that it blocks the request", whatever the code does
@@ -561,6 +569,13 @@ of `limiters` (an import path matching every major version, or an import path, `
   `captcha.New`, a verify URL in a comment or a log call) and leaves the finding definite; a same-named method of another type
   that the scanner cannot tell apart from a verify is evidence. A limiter used elsewhere in the project, a conditional or name-only
   limiter, an unread middleware or handler, and a chain the scanner could not resolve are `REVIEW`.
+  A `REVIEW` whose only reasons are that a limiter or CAPTCHA appears to be used (a conditional or config-skipped limiter, an unproven
+  one, the limiter used elsewhere that is the same one) or that only a weak word names the flow has severity `low`; every other
+  `REVIEW` keeps `medium`.
+- Known gaps (round 3): a limit so high that it blocks nothing is silent; a lookup string joined from a literal and an expression
+  (`"header:Authorization," + x`) reads only the first literal; a config wrapped in a helper that sets the credential source reads
+  as the plain config; a receiver named `c` on a controller hides its `c.dec.Decode(r, &f)` as a context method; gin paths with no
+  leading slash read as unresolved (`REVIEW`); a limiter or CSRF middleware built into a variable and registered later is `REVIEW`.
 - Known gaps: the form-read search follows the handler's callees by name (three levels), not through interfaces or function
   values; the config of a catalog middleware is read only at its own call site (or, for gin-jwt, from the one `GinJWTMiddleware`
   literal of the file); the catalog has no gin-jwt v3 row, so v3 is `unknown` whatever its table row says; HTTP Basic is `REVIEW`

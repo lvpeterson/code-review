@@ -251,31 +251,80 @@ _NO_FORM_CALL = re.compile(r"^(?:JSON\w*|XML|HTML|String|Respond|Render|Status|N
 _CONTEXT_ONLY = re.compile(r"\.\s*Context\s*\(\s*\)\s*$")
 
 
+_CTX_DECL = re.compile(rf"\b({_IDENT})\s+context\s*\.\s*Context\b")
+_CTX_ASSIGN = re.compile(
+    rf"\b({_IDENT})(?:\s*,\s*{_IDENT})?\s*:?=\s*(?:context\s*\.\s*With\w+\s*\(\s*)?"
+    rf"((?:{_IDENT}\s*\.\s*)*{_IDENT})\s*(?:\(\s*\))?\s*\.\s*(Context|UserContext)\s*\(\s*\)")
+_FIBER_NAME = re.compile(rf"\b({_IDENT})\s+\*\s*fiber\s*\.\s*Ctx\b")
+
+
+def _context_values(text: str, req: frozenset, ctx: frozenset) -> tuple[set[str], set[str]]:
+    """(names that hold a ``context.Context`` and so do not carry the form, names typed as a fiber context). A name declared as
+    ``context.Context``, or assigned from the ``Context()`` of a request (``r.Context()``, ``c.Request.Context()``,
+    ``c.Request().Context()``) or from fiber's ``UserContext()``, is a context value. A framework context keeps the form (fiber's
+    ``c.Context()`` is the fasthttp request context, which can read it)."""
+    fiber = set(_FIBER_NAME.findall(text))
+    plain = set(_CTX_DECL.findall(text))
+    for m in _CTX_ASSIGN.finditer(text):
+        recv = re.split(r"\s*\.\s*", m.group(2))
+        if m.group(3) == "UserContext" or recv[-1] == "Request" or recv[0] in req:
+            plain.add(m.group(1))
+    return plain - set(req) - set(ctx), fiber
+
+
+def _project_call(model: GoModel, file: str, quals: list[str], name: str, project: dict, modules: list[str],
+                  imports: dict[str, str]) -> bool:
+    """True when ``name(...)`` is really a function or method of the project: unqualified and defined in the file's package, a
+    function of an imported package of the project's own modules, or a method on a value (a qualifier that is no import). A
+    qualifier that is an imported package of anything else is a library call, whatever a project function is called."""
+    if name not in project:
+        return False
+    if not quals:
+        here = file.rsplit("/", 1)[0] if "/" in file else ""
+        return any((f.file.rsplit("/", 1)[0] if "/" in f.file else "") == here for f in project[name])
+    path = imports.get(quals[0])
+    if path is None:
+        return True
+    return any(path == m or path.startswith(m + "/") for m in modules)
+
+
 def _unread_request_calls(model: GoModel, r: _Region, form: bool = False) -> bool:
     """True when the body passes the request, the context or a header map to a call whose body the scanner does not read: a
     function of a library or of a value it cannot tie, never a method of the request or context itself, a project function (those
-    are read by the caller's reach) or the standard library. With ``form`` the call may read a form (``render.Decode(r, &f)``,
-    ``httpx.Parse(r, &f)``), so a response writer, a logger and an argument that is only ``r.Context()`` are left out."""
+    are read by the caller's reach) or the standard library. A call is the project's only by its qualifier (see ``_project_call``),
+    and in credential mode a store or session read named like one is never skipped. With ``form`` the call may read a form
+    (``render.Decode(r, &f)``, ``httpx.Parse(r, &f)``), so a response writer, a logger, an argument that is only ``r.Context()`` and
+    a name that holds a ``context.Context`` are left out."""
     text = r.text
     req, ctx, _sigs = _params(text)
     names = set(_REQ_ARG_NAMES) | set(req) | set(ctx)
+    fiber: set[str] = set()
+    if form:
+        plain, fiber = _context_values(text, req, ctx)
+        names -= plain
     project = _by_name(model)
+    imps = [(alias, path) for f, _l, alias, path in _imports(model) if f == r.file]
     std = {n for f, _l, alias, path in _imports(model) if f == r.file and "." not in path.split("/")[0]
            for n in _pkg_names(alias, path)}
+    by_alias = {n: path for alias, path in imps for n in _pkg_names(alias, path)}
+    modules = [m.path for m in model.facts.modules]
     for m in re.finditer(rf"((?:{_IDENT}\s*\.\s*)*)({_IDENT})\s*\(", text):
-        if m.group(2) in project or m.group(2) in _SKIP_CALLEE or m.group(2) in ("func", "if", "for", "switch", "return"):
+        if m.group(2) in _SKIP_CALLEE or m.group(2) in ("func", "if", "for", "switch", "return"):
+            continue
+        quals = [q.strip() for q in m.group(1).split(".") if q.strip()]
+        if _project_call(model, r.file, quals, m.group(2), project, modules, by_alias) and \
+                not (not form and _COOKIE_STORE.search(text[m.start():m.end()])):
             continue
         if form and _NO_FORM_CALL.match(m.group(2)):
             continue
-        quals = [q.strip() for q in m.group(1).split(".") if q.strip()]
         if quals and (quals[0] in names or quals[0] in std):
             continue
         args = _split_top(_paren(text, m.end() - 1)[0])
         for a in args:
             a = a.strip().lstrip("&")
-            if form and _CONTEXT_ONLY.search(a):
-                continue
             root = re.match(rf"({_IDENT})", a)
+            if form and _CONTEXT_ONLY.search(a) and not (root and root.group(1) in fiber):
+                continue
             if root and root.group(1) in names and re.fullmatch(rf"{_IDENT}(?:\s*\.\s*{_IDENT}(?:\s*\(\s*\))?)*", a) and \
                     not re.search(r"\.\s*(?:Get|Value|Cookie)\w*\s*\(", a):
                 return True
@@ -521,6 +570,32 @@ def _only_limiters_unknown(model: GoModel, rf: RouteFact, entries, reasons: list
     return seen
 
 
+# -- a middleware whose config can leave routes out ------------------------------------------------------------------------
+_SKIP_KEY = re.compile(r"\b(?:Next|Skipper|Skip)\s*:")
+_DEFAULT_SKIPPER = re.compile(r"\b(?:Skipper|Skip)\s*:\s*(?:\w+\s*\.\s*)?DefaultSkipper\b")
+_CONFIG_NAME = re.compile(r"(?i)conf|cfg|opt|setting|param|^(?:with|new|make|build|default|get|load)")
+
+
+def _config_state(model: GoModel, ref: MiddlewareRef) -> str:
+    """``plain`` or ``cond``, for a library middleware of a table (CSRF, limiter). ``cond``: the call that is this reference has a
+    config with a ``Next``, ``Skipper`` or ``Skip`` key (they leave routes out), or the call or its config cannot be read at the
+    call site (a variable, a helper, another file). A call with no config argument, or with a literal that has no such key, is
+    ``plain`` (``echo``'s ``DefaultSkipper`` skips nothing)."""
+    args = _call_args(model, ref)
+    if args is None:
+        return "cond"
+    args = _DEFAULT_SKIPPER.sub("", args)
+    if _SKIP_KEY.search(args):
+        return "cond"
+    for a in _split_top(args):
+        a = a.strip()
+        if "{" in a or re.match(r"[\"'`\d\[\-]", a):
+            continue
+        if _CONFIG_NAME.search(a) or _CONFIG_NAME.search(a.rsplit(".", 1)[-1]):
+            return "cond"
+    return "plain"
+
+
 # -- CSRF protection of the chain -------------------------------------------------------------------------------------------
 def _csrf_state(model: GoModel, entries, reasons: list[str]) -> tuple[str, list[str]]:
     """(``covered`` | ``maybe`` | ``none``, why). Covered only by an entry of the table on the route's own chain, not conditional
@@ -531,6 +606,9 @@ def _csrf_state(model: GoModel, entries, reasons: list[str]) -> tuple[str, list[
         if flow_tables.path_match("csrf", ref.import_path, ref.symbol):
             if cond:
                 why.append(f"{ref.name} (a CSRF library) is applied conditionally")
+            elif _config_state(model, ref) == "cond":
+                why.append(f"{ref.name} (a CSRF library) has a config with a Next or Skipper function, or one the scanner cannot read, "
+                           "so it may leave routes out")
             elif also and where in ROOT_KINDS:
                 why.append(f"{ref.name} (a CSRF library) wraps a server that the router is also served without")
             else:
@@ -809,10 +887,11 @@ def _body_limits(model: GoModel, reg: _Region, fn: Function | None) -> bool:
 
 
 def _ref_limits(model: GoModel, ref: MiddlewareRef) -> str:
-    """``yes`` (an entry of ``watch.flows.limiters`` as the reference: the only silent state), ``unproven`` (a project middleware that
+    """``yes`` (an entry of ``watch.flows.limiters`` as the reference, with a config that leaves no route out: the only silent state),
+    ``cond`` (such an entry whose config has a ``Next`` or ``Skipper`` key or cannot be read), ``unproven`` (a project middleware that
     uses a limiter), ``name`` (named like a limiter, not shown to use one), ``maybe`` (cannot be read) or ``no``."""
     if flow_tables.path_match("limiters", ref.import_path, ref.symbol):
-        return "yes"
+        return "yes" if _config_state(model, ref) == "plain" else "cond"
     fn = model.facts.functions.get(ref.function) if ref.function else None
     if fn is not None:
         reg = _fn_region(model, fn)
@@ -998,8 +1077,13 @@ def _des_route(model: GoModel, rf: RouteFact, route: Route) -> Finding | None:
     if elsewhere in ("yes", "name"):
         why.append("a rate limiter is used elsewhere in the project but not on this route's chain")
     conf = REVIEW if why else None
+    soft = {_EVIDENCE_NOTE, "a limiter on the route is conditional",
+            "its only flow words (" + ", ".join(fm.weak) + ") also name routes that are not a business flow"}
+    if "cond" in states or "unproven" in states:  # the limiter found elsewhere is the one this route appears to use
+        soft.add("a rate limiter is used elsewhere in the project but not on this route's chain")
+    severity = "low" if why and all(w in soft for w in why) else "medium"
     return Finding(
-        check_id="GO-DES-001", severity="medium", title="Sensitive business flow has no rate limit or CAPTCHA",
+        check_id="GO-DES-001", severity=severity, title="Sensitive business flow has no rate limit or CAPTCHA",
         description=(
             f"{_route_label(rf, route)} looks like a sensitive business flow (name words: {', '.join(words)}), and no rate "
             "limiter is on its middleware chain and its handler does not verify a CAPTCHA. Without one a client can guess "

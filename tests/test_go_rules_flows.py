@@ -180,6 +180,7 @@ func main() {
 CSRF_IMPORT = '\tcsrf "github.com/utrack/gin-csrf"\n'
 RATE_IMPORT = '\t"golang.org/x/time/rate"\n'
 CAPTCHA_IMPORT = '\t"github.com/dpapathanasiou/go-recaptcha"\n'
+HTTPRATE_IMPORT = '\t"github.com/go-chi/httprate"\n\t"time"\n'
 LIMITER = '''
 func realLimit() gin.HandlerFunc {
 	lim := rate.NewLimiter(1, 5)
@@ -192,16 +193,6 @@ func realLimit() gin.HandlerFunc {
 	}
 }
 '''
-
-
-def table_limiter(facts):
-    """Make every reference to ``realLimit`` the middleware of a limiter package of the table (what a library middleware looks like)."""
-    def lib(m):
-        return replace(m, function=None, behaviour="unknown", import_path="github.com/go-chi/httprate", symbol="LimitByIP") \
-            if m.name == "realLimit" else m
-    facts.routes = [replace(r, middleware=[lib(m) for m in r.middleware]) for r in facts.routes]
-    facts.routers = {k: replace(r, middleware=[lib(m) for m in r.middleware]) for k, r in facts.routers.items()}
-    facts.middleware_uses = [replace(u, middleware=lib(u.middleware)) for u in facts.middleware_uses]
 
 
 def _typed(facts):
@@ -563,14 +554,14 @@ def test_des_a_handler_named_after_a_flow_word_on_a_get_route_is_not_reported(tm
 def test_des_a_limiter_in_the_chain_suppresses(tmp_path):
     got = run(tmp_path, '''
         lim := r.Group("/lim")
-        lim.Use(realLimit())
+        lim.Use(httprate.LimitByIP(5, time.Minute))
         lim.POST("/login", login)
-    ''', imports=RATE_IMPORT, extra=LIMITER, edit=table_limiter)
+    ''', imports=HTTPRATE_IMPORT)
     absent(got, "GO-DES-001", "/lim/login")
 
 
 def test_des_a_limiter_on_the_route_itself_suppresses(tmp_path):
-    got = run(tmp_path, 'r.POST("/login", realLimit(), login)', imports=RATE_IMPORT, extra=LIMITER, edit=table_limiter)
+    got = run(tmp_path, 'r.POST("/login", httprate.LimitByIP(5, time.Minute), login)', imports=HTTPRATE_IMPORT)
     absent(got, "GO-DES-001", "/login")
 
 
@@ -583,10 +574,10 @@ def test_des_a_project_middleware_that_checks_a_limiter_is_review_not_silent(tmp
 def test_des_a_limiter_elsewhere_in_the_module_but_not_in_the_chain_is_review(tmp_path):
     got = run(tmp_path, '''
         lim := r.Group("/lim")
-        lim.Use(realLimit())
+        lim.Use(httprate.LimitByIP(5, time.Minute))
         lim.POST("/login", login)
         r.POST("/register", login)
-    ''', imports=RATE_IMPORT, extra=LIMITER, edit=table_limiter)
+    ''', imports=HTTPRATE_IMPORT)
     absent(got, "GO-DES-001", "/lim/login")
     assert conf(got, "GO-DES-001", "/register") == "REVIEW"
 
@@ -596,9 +587,9 @@ def test_des_a_limiter_applied_conditionally_is_review(tmp_path):
         facts.middleware_uses = [replace(u, conditional=True) for u in facts.middleware_uses]
     got = run(tmp_path, '''
         lim := r.Group("/lim")
-        lim.Use(realLimit())
+        lim.Use(httprate.LimitByIP(5, time.Minute))
         lim.POST("/login", login)
-    ''', imports=RATE_IMPORT, extra=LIMITER, edit=lambda f: (table_limiter(f), conditional(f)))
+    ''', imports=HTTPRATE_IMPORT, edit=conditional)
     assert conf(got, "GO-DES-001", "/lim/login") == "REVIEW"
 
 
@@ -774,9 +765,9 @@ def test_csrf_a_chain_whose_only_unknown_middleware_is_a_rate_limiter_has_no_cre
                                  for u in facts.middleware_uses]
     got = run(tmp_path, '''
         lim := r.Group("/lim")
-        lim.Use(realLimit())
+        lim.Use(httprate.LimitByIP(5, time.Minute))
         lim.POST("/login", login)
-    ''', imports=RATE_IMPORT, extra=LIMITER, edit=lambda f: (table_limiter(f), limiter_unknown(f)))
+    ''', imports=HTTPRATE_IMPORT, edit=limiter_unknown)
     absent(got, "GO-CSRF-001", "/lim/login")
 
 
@@ -1633,15 +1624,11 @@ func loginLim(c *gin.Context) {
     ("github.com/ulule/limiter/v3/drivers/middleware/gin", "NewMiddleware"),
     ("github.com/throttled/throttled/v2", "RateLimit"), ("github.com/sethvargo/go-limiter/httplimit", "NewMiddleware")])
 def test_des_a_table_limiter_middleware_on_the_chain_is_silent(tmp_path, path, symbol):
-    def edit(facts):
-        facts.middleware_uses = [replace(u, middleware=replace(u.middleware, name=symbol, function=None, behaviour="unknown",
-                                                               import_path=path, symbol=symbol))
-                                 if u.middleware.name == "realLimit" else u for u in facts.middleware_uses]
-    got = run(tmp_path, '''
+    got = run(tmp_path, f'''
         g := r.Group("/g")
-        g.Use(realLimit())
+        g.Use(lim.{symbol}(5, time.Minute))
         g.POST("/login", login)
-    ''', imports=RATE_IMPORT, extra=LIMITER, edit=edit)
+    ''', imports=f'\tlim "{path}"\n\t"time"\n')
     absent(got, "GO-DES-001", "/g/login")
 
 
@@ -1876,3 +1863,209 @@ func userAuth() gin.HandlerFunc {
 ''')
     ref = next(u.middleware for u in model.facts.middleware_uses if u.middleware.name == "userAuth")
     assert rules_flows._ref_kind(model, ref) == "header"
+
+
+# -- fix round 3 ------------------------------------------------------------------------------------------------------------
+# I1: a call is the project's only when the qualifier says so
+MIXED_AUTH = '''
+type Repo struct{}
+
+func (r Repo) Get(id string) string { return id }
+
+func mixedAuth() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		tok := c.GetHeader("Authorization")
+		sess, _ := config.Store.Get(c.Request, "sid")
+		tok = tok + sess.ID
+		if tok == "" {
+			c.AbortWithStatus(401)
+			return
+		}
+		c.Next()
+	}
+}
+'''
+
+
+@pytest.mark.parametrize("imports", ['\t"example.test/flows/config"\n', ""])
+def test_csrf_a_store_read_beside_a_project_method_of_the_same_name_is_review(tmp_path, imports):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(mixedAuth())
+        web.POST("/p", saveForm)
+    ''', imports=imports, extra=MIXED_AUTH)
+    assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
+
+
+@pytest.mark.parametrize("pkg,call,own", [
+    ("github.com/go-chi/render", "render.Decode(c.Request, &f)", "type dec struct{}\n\nfunc (d dec) Decode(x any) error { return nil }\n"),
+    ("example.test/ext/httpx", "httpx.Parse(c.Request, &f)", "func Parse(s string) int { return len(s) }\n")])
+def test_csrf_an_external_library_call_beside_a_project_function_of_the_same_name_is_review(tmp_path, pkg, call, own):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/p", saveDecoded)
+    ''', imports=f'\t"{pkg}"\n', extra=UNREAD_FORM % call + "\n" + own)
+    assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
+
+
+def test_csrf_a_project_function_called_unqualified_stays_read_by_the_caller(tmp_path):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/p", saveDecoded)
+    ''', extra=UNREAD_FORM % "decodeBody(c.Request, &f)" + '''
+func decodeBody(r *http.Request, v any) error { return nil }
+''')
+    absent(got, "GO-CSRF-001", "/web/p")
+
+
+# I2: a CSRF middleware whose config can skip routes, or cannot be read
+CSRF_COND = ['csrf.Middleware(csrf.Options{Secret: "x", Next: skipAPI})', 'csrf.Middleware(csrf.Options{Secret: "x", Skipper: skipAPI})',
+             'csrf.Middleware(csrf.Options{Secret: "x", Skip: skipAPI})', "csrf.Middleware(cfg)", "csrf.Middleware(buildConfig())",
+             "csrf.Middleware(app.Cfg.Csrf)"]
+
+
+@pytest.mark.parametrize("use", CSRF_COND)
+def test_csrf_a_csrf_middleware_that_can_skip_routes_or_has_an_unreadable_config_is_review(tmp_path, use):
+    got = run(tmp_path, f'''
+        safe := r.Group("/safe")
+        safe.Use(sessionAuth(), {use})
+        safe.POST("/profile", saveForm)
+    ''', imports=CSRF_IMPORT)
+    assert conf(got, "GO-CSRF-001", "/safe/profile") == "REVIEW"
+
+
+@pytest.mark.parametrize("use", ['csrf.Middleware(csrf.Options{Secret: "x"})', "csrf.Middleware()",
+                                 'csrf.Middleware(csrf.Options{Secret: "x", ErrorFunc: onErr})'])
+def test_csrf_a_csrf_middleware_with_no_config_or_a_literal_without_skip_keys_stays_covered(tmp_path, use):
+    got = run(tmp_path, f'''
+        safe := r.Group("/safe")
+        safe.Use(sessionAuth(), {use})
+        safe.POST("/profile", saveForm)
+    ''', imports=CSRF_IMPORT)
+    absent(got, "GO-CSRF-001", "/safe/profile")
+
+
+# I3: the same for a limiter
+LIM_IMPORT = '\t"github.com/gofiber/fiber/v2/middleware/limiter"\n'
+
+
+@pytest.mark.parametrize("use", ["limiter.New(limiter.Config{Max: 5, Next: skipAuth})", "limiter.New(limiter.Config{Max: 5, Skipper: skipAuth})",
+                                 "limiter.New(cfg)", "limiter.New(limiterConfig())"])
+def test_des_a_limiter_that_can_skip_routes_or_has_an_unreadable_config_is_review_and_low(tmp_path, use):
+    got = run(tmp_path, f'''
+        g := r.Group("/g")
+        g.Use({use})
+        g.POST("/login", login)
+    ''', imports=LIM_IMPORT)
+    assert conf(got, "GO-DES-001", "/g/login") == "REVIEW"
+    assert got[("GO-DES-001", "/g/login")].severity == "low"
+
+
+@pytest.mark.parametrize("use", ["limiter.New(limiter.Config{Max: 5})", "limiter.New()"])
+def test_des_a_limiter_with_no_config_or_a_literal_without_skip_keys_stays_silent(tmp_path, use):
+    got = run(tmp_path, f'''
+        g := r.Group("/g")
+        g.Use({use})
+        g.POST("/login", login)
+    ''', imports=LIM_IMPORT)
+    absent(got, "GO-DES-001", "/g/login")
+
+
+# I4: a context.Context does not carry the form
+CTX_HANDLERS = '''
+func saveCtx(c *gin.Context) {
+	var p profileJSON
+	_ = c.ShouldBindJSON(&p)
+	ctx := c.Request.Context()
+	_ = db.ExecContext(ctx, "q")
+	c.JSON(200, p)
+}
+
+type Svc struct{ db *sql.DB }
+
+func (s *Svc) Create(ctx context.Context, p profileJSON) error {
+	_, err := s.db.ExecContext(ctx, "q", p.Name)
+	return err
+}
+
+func saveViaSvc(c *gin.Context) {
+	var p profileJSON
+	_ = c.ShouldBindJSON(&p)
+	_ = svc.Create(c.Request.Context(), p)
+	c.JSON(200, p)
+}
+
+func saveTimeout(c *gin.Context) {
+	var p profileJSON
+	_ = c.ShouldBindJSON(&p)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5)
+	defer cancel()
+	_ = db.ExecContext(ctx, "q")
+	c.JSON(200, p)
+}
+
+func saveTyped(c *gin.Context) {
+	var p profileJSON
+	_ = c.ShouldBindJSON(&p)
+	_ = work(c.Request.Context(), p)
+	c.JSON(200, p)
+}
+
+func work(ctx context.Context, p profileJSON) error {
+	return store.Save(ctx, p)
+}
+'''
+
+
+@pytest.mark.parametrize("handler", ["saveCtx", "saveViaSvc", "saveTimeout", "saveTyped"])
+def test_csrf_a_json_handler_that_passes_a_context_on_stays_silent_behind_a_cookie_session(tmp_path, handler):
+    got = run(tmp_path, f'''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/p", {handler})
+    ''', imports='\t"context"\n\t"database/sql"\n', extra=CTX_HANDLERS)
+    absent(got, "GO-CSRF-001", "/web/p")
+
+
+@pytest.mark.parametrize("sig,call", [("ctx *gin.Context", "render.Decode(ctx, &f)"), ("ctx echo.Context", "render.Decode(ctx, &f)"),
+                                      ("c *fiber.Ctx", "render.Decode(c.Context(), &f)")])
+def test_csrf_a_framework_context_still_carries_the_form(tmp_path, sig, call):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/p", saveFw)
+    ''', imports='\t"github.com/go-chi/render"\n', extra=f'''
+func saveFw({sig}) error {{
+	var f struct{{ Name string }}
+	{call}
+	return nil
+}}
+''')
+    assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
+
+
+# S1: severity of a REVIEW that only says "something may limit this"
+def test_des_a_review_for_a_limiter_that_appears_to_be_used_is_low(tmp_path):
+    got = run(tmp_path, 'r.POST("/login", realLimit(), login)', imports=RATE_IMPORT, extra=LIMITER)
+    assert got[("GO-DES-001", "/login")].confidence == "REVIEW"
+    assert got[("GO-DES-001", "/login")].severity == "low"
+
+
+def test_des_a_review_for_only_a_weak_word_is_low(tmp_path):
+    got = run(tmp_path, 'r.POST("/session/new", viewer)')
+    assert conf(got, "GO-DES-001", "/session/new") == "REVIEW"
+    assert got[("GO-DES-001", "/session/new")].severity == "low"
+
+
+def test_des_other_review_reasons_keep_the_severity(tmp_path):
+    got = run(tmp_path, 'r.POST(loginPath, login)')
+    keys = [k for k in got if k[0] == "GO-DES-001"]
+    assert got[keys[0]].severity == "medium"
+    got = run(tmp_path, '''
+        lim := r.Group("/lim")
+        lim.Use(rateLimit())
+        lim.POST("/login", login)
+    ''')
+    assert got[("GO-DES-001", "/lim/login")].severity == "medium"
