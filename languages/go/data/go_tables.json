@@ -1304,6 +1304,14 @@
     },
     {
       "import_path": "github.com/go-chi/jwtauth",
+      "symbol": "Verify",
+      "behaviour": "never_denies",
+      "note": "Verify parses with the extractors it is given; Authenticator denies",
+      "delegates_to_arg": null,
+      "caveat": null
+    },
+    {
+      "import_path": "github.com/go-chi/jwtauth",
       "symbol": "VerifyRequest",
       "behaviour": "never_denies",
       "note": "Parses only; the caller must check the error",
@@ -4269,11 +4277,34 @@
       "mac", "hmac", "sig", "signature", "digest"
     ],
     "flows": {
-      "$comment": "name words that mark a login or session handler (GO-LOG-003, GO-DES-001); a path segment or handler name matches on its name tokens, or two adjacent tokens joined. limiters: rate-limit libraries (GO-RES-005, GO-DES-001), each an import path that matches every major version, or an import path, a hash and one symbol of that package. flow_words: whole name words of a sensitive business flow (GO-DES-001; login_words count too). csrf: CSRF protection libraries (GO-CSRF-001), same entry form as limiters. captcha: CAPTCHA verify packages (an import path) and verify endpoints (an https URL) a handler calls (GO-DES-001)",
+      "$comment": "name words that mark a login or session handler (GO-LOG-003, GO-DES-001); a path segment or handler name matches on its name tokens, or two adjacent tokens joined. limiters: rate-limit libraries (GO-RES-005, GO-DES-001), each an import path that matches every major version, or an import path, a hash and one symbol of that package. flow_words: whole name words of a sensitive business flow (GO-DES-001; login_words count too). csrf: CSRF protection libraries (GO-CSRF-001), same entry form as limiters. captcha: CAPTCHA verify packages (an import path) and verify endpoints (an https URL) a handler calls (GO-DES-001). captcha_verify: the symbols of those packages that verify an answer (a symbol that starts with a dot is a method of a value built from the package); captcha_nonverify: symbols known not to verify, any other symbol of a captcha package is REVIEW. flow_weak: flow words that alone give only a REVIEW; flow_harmless: last path segments that leave a route out when the only flow words are weak. not_limiters: packages whose Limit/Wait/Check/Take methods are not limits (the standard library always is). credentials: the credential a catalog middleware reads (default, and where the call site says otherwise: key:Name is a config key, literal:Type:Name a config struct literal in the file, fixed a header whatever the config says, none no config, chi the jwtauth verifier of the chain)",
       "login_words": ["login", "signin", "logon", "auth", "session", "token"],
-      "flow_words": ["login", "signin", "signup", "register", "password", "reset", "otp", "mfa", "verify", "checkout", "payment", "coupon", "redeem", "invite"],
+      "flow_words": ["login", "signin", "signup", "register", "password", "reset", "otp", "mfa", "verify", "checkout", "payment", "coupon", "redeem", "invite", "payments", "coupons", "invites", "invitation", "invitations", "resetpassword", "forgotpassword", "passwordreset", "signups", "registration"],
+      "flow_weak": ["auth", "session", "token"],
+      "flow_harmless": ["logout", "signout", "logoff", "signoff", "profile", "me"],
       "csrf": ["github.com/gorilla/csrf", "github.com/utrack/gin-csrf", "github.com/gofiber/fiber/middleware/csrf", "github.com/labstack/echo/middleware#CSRF", "github.com/labstack/echo/middleware#CSRFWithConfig", "github.com/justinas/nosurf", "net/http#NewCrossOriginProtection"],
       "captcha": ["github.com/dpapathanasiou/go-recaptcha", "github.com/ezzarghili/recaptcha-go", "github.com/mojocn/base64Captcha", "github.com/dchest/captcha", "https://www.google.com/recaptcha/api/siteverify", "https://www.recaptcha.net/recaptcha/api/siteverify", "https://hcaptcha.com/siteverify", "https://api.hcaptcha.com/siteverify", "https://challenges.cloudflare.com/turnstile/v0/siteverify"],
+      "captcha_verify": ["github.com/dpapathanasiou/go-recaptcha#Confirm", "github.com/ezzarghili/recaptcha-go#.Verify", "github.com/ezzarghili/recaptcha-go#.VerifyWithOptions", "github.com/mojocn/base64Captcha#VerifyCaptcha", "github.com/mojocn/base64Captcha#VerifyCaptchaAndIsClear", "github.com/mojocn/base64Captcha#.Verify", "github.com/dchest/captcha#Verify", "github.com/dchest/captcha#VerifyString"],
+      "captcha_nonverify": ["github.com/dpapathanasiou/go-recaptcha#Init", "github.com/ezzarghili/recaptcha-go#NewReCAPTCHA", "github.com/mojocn/base64Captcha#NewCaptcha", "github.com/mojocn/base64Captcha#NewDriverDigit", "github.com/mojocn/base64Captcha#NewMemoryStore", "github.com/dchest/captcha#New", "github.com/dchest/captcha#NewLen", "github.com/dchest/captcha#Server", "github.com/dchest/captcha#Reload", "github.com/dchest/captcha#WriteImage", "github.com/dchest/captcha#SetCustomStore"],
+      "not_limiters": ["gorm.io/gorm", "github.com/jinzhu/gorm", "github.com/jmoiron/sqlx", "go.mongodb.org/mongo-driver", "entgo.io/ent", "github.com/uptrace/bun"],
+      "credentials": [
+        {"import_path": "github.com/appleboy/gin-jwt", "symbol": "MiddlewareFunc", "default": "header", "lookup": "literal:GinJWTMiddleware:TokenLookup"},
+        {"import_path": "github.com/labstack/echo-jwt", "symbol": "JWT", "default": "header", "lookup": "none"},
+        {"import_path": "github.com/labstack/echo-jwt", "symbol": "WithConfig", "default": "header", "lookup": "key:TokenLookup"},
+        {"import_path": "github.com/labstack/echo/middleware", "symbol": "JWT", "default": "header", "lookup": "none"},
+        {"import_path": "github.com/labstack/echo/middleware", "symbol": "JWTWithConfig", "default": "header", "lookup": "key:TokenLookup"},
+        {"import_path": "github.com/labstack/echo/middleware", "symbol": "KeyAuth", "default": "header", "lookup": "none"},
+        {"import_path": "github.com/labstack/echo/middleware", "symbol": "KeyAuthWithConfig", "default": "header", "lookup": "key:KeyLookup"},
+        {"import_path": "github.com/labstack/echo/middleware", "symbol": "BasicAuth", "default": "header", "lookup": "fixed"},
+        {"import_path": "github.com/labstack/echo/middleware", "symbol": "BasicAuthWithConfig", "default": "header", "lookup": "fixed"},
+        {"import_path": "github.com/gofiber/contrib/jwt", "symbol": "New", "default": "header", "lookup": "key:TokenLookup"},
+        {"import_path": "github.com/gofiber/fiber/middleware/keyauth", "symbol": "New", "default": "header", "lookup": "key:KeyLookup"},
+        {"import_path": "github.com/gofiber/fiber/middleware/basicauth", "symbol": "New", "default": "header", "lookup": "fixed"},
+        {"import_path": "github.com/gin-gonic/gin", "symbol": "BasicAuth", "default": "header", "lookup": "fixed"},
+        {"import_path": "github.com/gin-gonic/gin", "symbol": "BasicAuthForRealm", "default": "header", "lookup": "fixed"},
+        {"import_path": "github.com/go-chi/chi/middleware", "symbol": "BasicAuth", "default": "header", "lookup": "fixed"},
+        {"import_path": "github.com/go-chi/jwtauth", "symbol": "Authenticator", "default": "cookie", "lookup": "chi"}
+      ],
       "limiters": ["golang.org/x/time/rate", "github.com/ulule/limiter", "github.com/didip/tollbooth", "github.com/go-chi/httprate", "github.com/gofiber/fiber/middleware/limiter", "github.com/labstack/echo/middleware#RateLimiter", "github.com/labstack/echo/middleware#RateLimiterWithConfig", "github.com/throttled/throttled", "github.com/sethvargo/go-limiter"]
     },
     "cipher_suites": {

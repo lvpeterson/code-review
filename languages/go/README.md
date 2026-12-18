@@ -517,26 +517,46 @@ of `limiters` (an import path matching every major version, or an import path, `
 
 - **GO-CSRF-001** (medium) -- a route for POST, PUT, PATCH or DELETE (or for every method: `REVIEW`) whose auth is a cookie
   credential, whose handler (or a function it calls) reads form values (`FormValue`, `PostFormValue`, `ParseForm`, `PostForm`,
-  `FormFile`, `MultipartForm`, gin `PostForm*`, `binding.Form`, or `ShouldBind`, `Bind`, `BodyParser` into a struct with `form`
-  tags), and with no CSRF protection on its own resolved chain. The credential kind is read from the denying middleware's own body
-  and the functions it calls: a cookie read (`Cookie`, `Cookies`, a session or store read) makes it a cookie, also when a header is
-  read too; only `Authorization`, API-key or similar header reads make it a header, which is not reported; a body that shows
-  neither is `unknown` (`REVIEW`). A catalog middleware (JWT, basic auth, key auth) counts as a header unless a file that imports its
-  package mentions a cookie. A rate limiter that denies is not a credential check. An `unknown` auth chain with a form read is
-  `REVIEW`; with a handler read in full that reads no form it is not reported. A CSRF library of `watch.flows.csrf` (gorilla/csrf,
-  gin-csrf, echo `CSRF`, fiber csrf, nosurf, `http.CrossOriginProtection`) suppresses only on the route's own chain, not conditional
-  and not on a wrapper that the router is also served without; a middleware named like CSRF that is not in the table, a chain the
-  scanner could not resolve, or a CSRF library used where the scanner cannot place it keeps the finding at `REVIEW`.
+  `FormFile`, `MultipartForm`, `MultipartReader`, gin `PostForm*`, `binding.Form`, or a binder: gin `ShouldBind`/`Bind` into a struct
+  with `form` tags or with none, because gin falls back to field names; echo `Bind` and fiber `BodyParser` into a struct with no
+  `form` tag is `REVIEW`; `ShouldBindJSON`, `BindJSON` and an explicit `binding.JSON`/`XML`/`YAML` binding are not a form read), and
+  with no CSRF protection on its own resolved chain. A route is left out only on proof; evidence has three grades (proven, seen but
+  not proven = `REVIEW`, absent).
+  Credential kind: read from the denying middleware's body and the functions it calls. A cookie read makes it a cookie (also when a
+  header is read too, and also when the middleware is a limiter that reads one); a header needs proof: only header reads, and no call
+  that is handed the request, the context or a header map whose body the scanner does not read (that is `unknown`, `REVIEW`). A
+  library middleware reads what its row of `watch.flows.credentials` says: `header` only when the config at the call site resolves
+  and its token source is a header (a `TokenLookup`/`KeyLookup` literal with only `header:` entries), or resolves and names no source
+  and the documented default is a header; a `cookie:` entry is a cookie; a config from a variable, a helper or another file, a
+  non-literal lookup, a query/form/param source or a row with no entry is `REVIEW`. chi `jwtauth.Verifier` reads the header and the
+  `jwt` cookie, so it is a cookie; `jwtauth.Verify(ja, jwtauth.TokenFromHeader)` is a header, with `TokenFromCookie` a cookie, a custom
+  extractor `REVIEW`. A rate limiter that denies is not a credential check, but a limiter never removes a credential. An `unknown`
+  auth chain with a form read is `REVIEW`; with a handler read in full that reads no form it is not reported. A CSRF library of
+  `watch.flows.csrf` suppresses only on the route's own chain, not conditional and not on a wrapper that the router is also served
+  without; a middleware named like CSRF that is not in the table, a chain the scanner could not resolve, or a CSRF library used where
+  the scanner cannot place it keeps the finding at `REVIEW`.
 - **GO-DES-001** (medium) -- a state-changing route (any method: `REVIEW`) whose path segments or handler name hold a whole word of
-  `flow_words` or `login_words` (split on case, `/`, `-`, `_`; `/footprint` is not `otp`, a parameter segment is not a word, a GET
-  route is not a submission) with no limiter on its chain and no CAPTCHA verify in its handler. A limiter is an entry of
-  `watch.flows.limiters` on the chain (not conditional), or a project middleware whose body calls one. A CAPTCHA verify is a call to
-  a package of `watch.flows.captcha`, or a verify endpoint written in the handler, in the handler or a function it calls directly,
-  not in a conditional block. A call named like a CAPTCHA check whose body shows neither is `REVIEW`. A limiter used elsewhere in the
-  project (a chain, call, import or a middleware named like one) but not on this chain, a conditional or name-only limiter, an
-  unread middleware or handler, and a chain the scanner could not resolve are `REVIEW`.
+  `flow_words` (and `login_words`), with no limiter on its chain and no CAPTCHA verify in its handler. `auth`, `session` and `token`
+  (`flow_weak`) count in any segment or the handler name but only as `REVIEW`; a route whose last segment is in `flow_harmless`
+  (`logout`, `profile`, `me`...) and has no other flow word is left out. A path the producer could not resolve is `REVIEW` if a
+  visible part has a flow word. Limiter evidence is proven only for an entry of `watch.flows.limiters` on the route's own chain, a
+  wrapper of a limiter package that is applied or returned, or a call whose receiver is tied to a value built from the limiter
+  package (variable, parameter, field, result of a function returning its type, or a type-resolved call fact) and whose result
+  decides a denial (`if !lim.Allow() {...}`, `if err := lim.Wait(ctx); err != nil {...}`). An ignored result, a result never decided
+  on, a denial that only logs, a limiter-like method (`Allow`, `Wait`, `Check`, `Limit`, `Take`...) on an untied receiver, or
+  evidence in a callee is `REVIEW`; a method on a receiver known to be another type (a type-resolved call fact of another package, a
+  name declared with a standard-library or `not_limiters` type) is nothing. CAPTCHA evidence is proven only for a verify symbol of
+  `watch.flows.captcha_verify` (a function, or a method of a value built from the package) whose result decides the request, or an
+  outbound HTTP call or request whose argument is a verify endpoint (written there or held by a constant of the file) whose result
+  decides; `Init`, `New` and other `captcha_nonverify` symbols are nothing, any other symbol of a CAPTCHA package, an ignored result
+  or an endpoint used where the scanner cannot follow it is `REVIEW`; a comment or a log line holding an endpoint is nothing. A
+  project function counts only when the call is tied to it (a bare call in its package, a call on its package, or a method call on a
+  value of its receiver type, by call fact when there is one); the same name on an untied receiver is `REVIEW`, on a value of another
+  known type nothing. A limiter used elsewhere in the project, a conditional or name-only limiter, an unread middleware or handler,
+  and a chain the scanner could not resolve are `REVIEW`.
 - Known gaps: the form-read search follows the handler's callees by name (three levels), not through interfaces or function
-  values; a call to a library that reads the request from a context argument is not followed; `ShouldBind` into a struct with only
-  `json` tags is taken as not a form (gin falls back to field names for a form body); the credential of a catalog middleware
-  configured to read a cookie in a file that does not import its package is read as a header; a limiter or CAPTCHA behind a
-  handler value the scanner cannot resolve is `REVIEW`, not suppression.
+  values; a call to a library that reads the request from a context argument is not followed; the config of a catalog middleware is
+  read only at its call site (or, for gin-jwt, from the one `GinJWTMiddleware` literal of the file); HTTP Basic credentials are also
+  sent by the browser across sites and are not counted as a cookie; ties of a limiter or CAPTCHA value are read from the text of the
+  file (a field name shared with another type, or a value passed through a function value, can be missed or mis-tied); a limiter or
+  CAPTCHA behind a handler value the scanner cannot resolve is `REVIEW`, not suppression.
