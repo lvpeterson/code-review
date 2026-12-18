@@ -635,16 +635,29 @@ def _call_args(text: str, name: str) -> list[list[str]]:
     return out
 
 
-def _body_arg(text: str, arg: str) -> str | None:
-    """The receiver ``x`` when ``arg`` is ``x.Body`` or a local assigned ``x.Body``, else None."""
+_BODY_IN = re.compile(rf"({_IDENT})\s*\.\s*Body\b")
+
+
+def _body_arg(text: str, arg: str, _alias: bool = True) -> str | None:
+    """The receiver ``x`` when ``arg`` is, or wraps, ``x.Body`` (``io.NopCloser(x.Body)``, ``bufio.NewReader(x.Body)``,
+    ``io.TeeReader(x.Body, b)``), or is a local assigned such a value, else None. ``http.MaxBytesReader(w, x.Body, n)``
+    and an ``io.LimitReader`` with a constant limit of 32 MiB or less are limits, not reads."""
     arg = arg.strip()
-    m = re.fullmatch(rf"({_IDENT})\s*\.\s*Body", arg)
+    if re.search(r"\bMaxBytesReader\s*\(", arg):
+        return None
+    lim = re.match(r"(?:\w+\s*\.\s*)?LimitReader\s*\(", arg)
+    if lim:
+        parts = _split_top(_paren(arg, lim.end() - 1)[0])
+        n = _eval_int(parts[1]) if len(parts) == 2 else None
+        if n is not None and n <= MIB32:
+            return None
+    m = _BODY_IN.search(arg)
     if m:
         return m.group(1)
-    if re.fullmatch(_IDENT, arg):
-        a = re.search(rf"(?:^|[\s;{{]){re.escape(arg)}\s*(?::=|=(?!=))\s*({_IDENT})\s*\.\s*Body\s*$", text, re.M)
+    if _alias and re.fullmatch(_IDENT, arg):
+        a = re.search(rf"(?:^|[\s;{{]){re.escape(arg)}\s*(?::=|=(?!=))\s*(.+?)\s*$", text, re.M)
         if a:
-            return a.group(1)
+            return _body_arg(text, a.group(1), False)
     return None
 
 
@@ -870,6 +883,19 @@ def _conditional(model: GoModel, fn: Function, c: CallFact) -> bool:
     return any(_BLOCK_HEAD.search(h) for h in stack)
 
 
+_NEXT_CALL = re.compile(r"\bnext\s*(?:\.\s*ServeHTTP\s*)?\(|\.\s*Next\s*\(\s*\)")
+
+
+def _next_before(model: GoModel, fn: Function, c: CallFact) -> bool:
+    """True when the middleware can hand the request on (``next.ServeHTTP``, ``c.Next()``, ``next(c)``) on a line
+    before the limit, so a path reaches the handler with no limit."""
+    reg = _fn_region(model, fn)
+    if reg is None or not reg.start <= c.line <= reg.end:
+        return False
+    lines = reg.text.split("\n")
+    return bool(_NEXT_CALL.search("\n".join(lines[:c.line - reg.start])))
+
+
 def _ref_limits(model: GoModel, ref: MiddlewareRef, limits: list[CallFact]) -> str:
     """``yes`` (limits the body), ``cond`` (limits it only inside a conditional block), ``no`` (known not to) or
     ``maybe`` (the scanner cannot read it)."""
@@ -880,7 +906,7 @@ def _ref_limits(model: GoModel, ref: MiddlewareRef, limits: list[CallFact]) -> s
         hits = _calls_in(limits, fn.file, fn.start_line, fn.end_line)
         if not hits:
             return "no"
-        return "yes" if any(not _conditional(model, fn, c) for c in hits) else "cond"
+        return "yes" if any(not _conditional(model, fn, c) and not _next_before(model, fn, c) for c in hits) else "cond"
     if ref.import_path:
         return "no"
     return "maybe"
@@ -899,11 +925,60 @@ def _chain_limit(model: GoModel, rf: RouteFact, limits: list[CallFact]) -> tuple
     return ("cond" if "cond" in states else "maybe" if notes else "no"), notes
 
 
-def _limited_routers(model: GoModel, limits: list[CallFact]) -> set[str]:
-    """Ids of the routers whose whole tree sits under an ``http.MaxBytesHandler(x, n)``: ``x`` is a plain variable and
-    the routes registered as ``x.Handle(..)`` in the package of the call all belong to one router. A name that stands
-    for more than one router in the package is left out (the scanner cannot tell which one is wrapped)."""
-    out: set[str] = set()
+def _fn_at(model: GoModel, file: str, line: int) -> Function | None:
+    """The innermost function of ``file`` that holds ``line``."""
+    best = None
+    for f in model.facts.functions.values():
+        if f.file == file and f.start_line <= line <= f.end_line:
+            if best is None or f.end_line - f.start_line < best.end_line - best.start_line:
+                best = f
+    return best
+
+
+def _same_scope(a: Function | None, b: Function | None) -> bool:
+    return a is not None and b is not None and a.file == b.file and (
+        (a.start_line <= b.start_line and b.end_line <= a.end_line)
+        or (b.start_line <= a.start_line and a.end_line <= b.end_line))
+
+
+def _declares(model: GoModel, fn: Function | None, v: str) -> bool:
+    """True when the function declares or receives a variable called ``v`` itself."""
+    if fn is None:
+        return False
+    reg = _fn_region(model, fn)
+    return reg is not None and bool(re.search(
+        rf"\bvar\s+{re.escape(v)}\b|\b{re.escape(v)}\s*(?:,\s*\w+\s*)*:=|[(,]\s*{re.escape(v)}\s+[\w*\[.]", reg.text))
+
+
+def _wrap_scope(model: GoModel, c: CallFact, v: str, use: Function | None) -> bool:
+    """True when ``v`` in the wrap call ``c`` is the variable the code at ``use`` also names: the wrap and the use sit
+    in the same function, or the wrap is at package level and the function of the use declares no ``v`` of its own."""
+    wrap_fn = model.facts.functions.get(c.function) if c.function else None
+    if wrap_fn is None:
+        return not _declares(model, use, v)
+    return _same_scope(wrap_fn, use)
+
+
+def _served_bare(model: GoModel, here: str, v: str) -> bool:
+    """True when ``v`` is also handed to a server with no wrap: ``http.ListenAndServe(addr, v)``, ``Serve(l, v)``,
+    ``&http.Server{Handler: v}`` or ``srv.Handler = v``, in a file of the package."""
+    pat = re.compile(rf"(?:\bHandler\s*[:=]\s*|\bServe(?:TLS)?\s*\([^()]*,\s*|\bListenAndServe(?:TLS)?\s*\([^()]*,\s*)"
+                     rf"{re.escape(v)}\s*[,)}}\n;]")
+    files = {f.file for f in model.facts.functions.values()} | {rf.file for rf in _routes(model)}
+    for fl in files:
+        if posixpath.dirname(fl) == here and pat.search("\n".join(_file_lines(model, fl) or []) + "\n"):
+            return True
+    return False
+
+
+def _limited_routers(model: GoModel, limits: list[CallFact]) -> dict[str, str]:
+    """Router id -> ``yes`` or ``cond`` for the routers whose whole tree sits under an ``http.MaxBytesHandler(x, n)``:
+    ``x`` is a plain variable and the routes registered as ``x.Handle(..)`` in the package of the call all belong to one
+    router. A name that stands for more than one router in the package is left out (the scanner cannot tell which one
+    is wrapped). ``cond`` when the wrap is not proven to cover the router: it sits in a conditional block, it is in
+    another function than the registration (a same-named variable of another function), or the same router is also
+    served with no wrap."""
+    out: dict[str, str] = {}
     for c in limits:
         if c.name != "MaxBytesHandler" or not c.args:
             continue
@@ -912,25 +987,45 @@ def _limited_routers(model: GoModel, limits: list[CallFact]) -> set[str]:
             continue
         pat = re.compile(rf"^\s*{re.escape(v)}\s*\.")
         here = posixpath.dirname(c.file)
-        ids = {rf.router for rf in _routes(model)
-               if posixpath.dirname(rf.file) == here and pat.match(rf.snippet or "")}
-        if len(ids) == 1 and None not in ids:
-            out |= ids
+        regs = [rf for rf in _routes(model) if posixpath.dirname(rf.file) == here and pat.match(rf.snippet or "")]
+        ids = {rf.router for rf in regs}
+        if len(ids) != 1 or None in ids:
+            continue
+        wrap_fn = model.facts.functions.get(c.function) if c.function else None
+        state = "yes"
+        if wrap_fn is not None and _conditional(model, wrap_fn, c):
+            state = "cond"
+        elif not all(_wrap_scope(model, c, v, _fn_at(model, rf.file, rf.line)) for rf in regs):
+            state = "cond"
+        elif _served_bare(model, here, v):
+            state = "cond"
+        rid = next(iter(ids))
+        if out.get(rid) != "yes":
+            out[rid] = state
     return out
 
 
-def _wrapped_var(model: GoModel, rf: RouteFact, limits: list[CallFact]) -> bool:
-    """True when the handler of an unresolved route is a variable assigned a value built around
-    ``http.MaxBytesHandler(..)`` in the same file (``h := echo.WrapHandler(http.MaxBytesHandler(gw, n))``)."""
+def _wrapped_var(model: GoModel, rf: RouteFact, limits: list[CallFact]) -> str | None:
+    """``yes`` when the handler of an unresolved route is a variable assigned a value built around
+    ``http.MaxBytesHandler(..)`` (``h := echo.WrapHandler(http.MaxBytesHandler(gw, n))``) in the function that
+    registers the route (or at package level); ``cond`` when the wrap is in a conditional block or in another
+    function; else None."""
     if rf.handler is not None or not re.fullmatch(_IDENT, rf.handler_name or ""):
-        return False
+        return None
     lines = _file_lines(model, rf.file) or []
-    pat = re.compile(rf"(?:^|[\n;{{])\s*(?:var\s+)?{re.escape(rf.handler_name)}\s*(?::=|=)(?!=)")
+    v = rf.handler_name
+    pat = re.compile(rf"(?:^|[\n;{{])\s*(?:var\s+)?{re.escape(v)}\s*(?::=|=)(?!=)")
+    use = _fn_at(model, rf.file, rf.line)
+    best = None
     for c in limits:
         if c.file == rf.file and c.name == "MaxBytesHandler" and 0 < c.line <= len(lines):
             if pat.search("\n".join(lines[max(0, c.line - 3):c.line])):
-                return True
-    return False
+                wrap_fn = model.facts.functions.get(c.function) if c.function else None
+                if wrap_fn is not None and _conditional(model, wrap_fn, c) or not _wrap_scope(model, c, v, use):
+                    best = best or "cond"
+                else:
+                    return "yes"
+    return best
 
 
 def _doc_call_on(model: GoModel, rf: RouteFact, docs: list[CallFact]) -> bool:
@@ -952,11 +1047,19 @@ def _check_bodies(model: GoModel) -> list[Finding]:
         chain, notes = _chain_limit(model, rf, limits)
         if chain == "yes":
             continue
-        if wrapped and wrapped & {r.id for r in router_chain(rf.router, model.facts)[0]}:
+        above = {wrapped[r.id] for r in router_chain(rf.router, model.facts)[0] if r.id in wrapped}
+        if "yes" in above:
             continue
         end = _reg_end(model, rf)
-        if _calls_in(limits, rf.file, rf.line, end) or _wrapped_var(model, rf, limits):
+        if _calls_in(limits, rf.file, rf.line, end):
             continue
+        var = _wrapped_var(model, rf, limits)
+        if var == "yes":
+            continue
+        if "cond" in above or var == "cond":
+            chain = "cond"
+            notes = notes + ["a body limit may apply above the route (a wrap of the router or handler that is conditional, "
+                             "in another function or leaves the router served unwrapped); check it covers the route"]
         sev = "low" if rf.framework == "echo" or chain == "cond" else "medium"
         region = _route_region(model, rf)
         if region is None:
