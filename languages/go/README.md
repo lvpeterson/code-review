@@ -393,8 +393,10 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
   neither a non-zero `ReadHeaderTimeout` nor `ReadTimeout`; package-level `http.ListenAndServe` and `ListenAndServeTLS`.
   A timeout from a variable or a config field is `REVIEW` (low: check that its default is non-zero); a constant 0 is a
   finding. A field assigned on a server that is a function parameter or receiver (`srv.TLSConfig = c`) is not a
-  construction: it is judged at the module's `http.Server` literal (no second finding), or `REVIEW` low when the module has
-  none. `ListenAndServeTLS` and `ServeTLS` are never GO-CFG-004. With two servers only the unsafe one is reported. A fiber `Config` (or `fiber.New()`
+  construction: it is judged at the construction in each caller of the function (read from the source): a literal there is judged on its own
+  (no second finding), `new(http.Server)` or a zero-value variable is a finding, and a call the scanner cannot find or
+  follow is `REVIEW` low, whatever else the module builds. A plain `ListenAndServe` on a parameter is mapped to the
+  variable each caller passes; a parameter that cannot be mapped keeps every literal in the module reportable. `ListenAndServeTLS` and `ServeTLS` are never GO-CFG-004. With two servers only the unsafe one is reported. A fiber `Config` (or `fiber.New()`
   with no config) with `ReadTimeout` zero or absent is low and `REVIEW`.
 - **GO-RES-003** (low) -- `http.Get`, `Post`, `Head`, `PostForm`, and an `http.Client` literal with no `Timeout` (or zero). A
   timeout from a variable or a config field is `REVIEW` (its `Client` calls are not reported again). `http.DefaultClient` is found in the source text (the facts carry no receiver for it) and is
@@ -439,8 +441,9 @@ vocabulary later rules reuse.
   (`slog.Info("x", "password", pw)`, `slog.String("token", e.Token)`) is `REVIEW` low. `httputil.DumpRequest` and `DumpRequestOut` whose result is passed to a log call in the same function are
   reported at the dump; a result used on a line that looks like a logger the scanner does not model is `REVIEW`.
 - **GO-LOG-003** (low, always `REVIEW`) -- a project middleware classified `denies` whose function has no log call
-  fact, and a login handler (route path or handler name in `login_words`, and not a logout, signout, logoff or signoff) that denies
-  with 401 or 403 (the status in its source, or a `denies` handler that answers no 400) and has no log call fact in it. A library middleware is not reported; an inline
+  fact, and a login handler (route path or handler name in `login_words`, and not a route whose last path segment or handler name is a logout,
+  signout, logoff or signoff word with no login word in it) that denies with 401 or 403 (the status in its source, or a
+  handler tagged `denies`) and has no log call fact in it. A library middleware is not reported; an inline
   or unreadable middleware is. The log call may be made by a function the handler calls. A login
   handler written `http.HandlerFunc(x)` is judged as `x`; a login route (by path) whose handler cannot be resolved is
   `REVIEW`.

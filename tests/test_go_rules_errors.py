@@ -417,9 +417,9 @@ def test_b5_a_logout_route_or_handler_is_not_a_login(tmp_path):
     none_at(fs, "wrap.go", 12, "GO-LOG-003")
 
 
-def test_b5_a_login_handler_with_only_400_responses_is_not_reported(tmp_path):
+def test_b5_a_login_handler_with_only_400_responses_and_no_denies_tag_is_not_reported(tmp_path):
     body = "func login(w http.ResponseWriter, r *http.Request) {\n\tw.WriteHeader(400)\n}\n"
-    fs = _wrapped(tmp_path, "http.HandlerFunc(login)", body, "/login", handler_auth="denies")
+    fs = _wrapped(tmp_path, "http.HandlerFunc(login)", body, "/login", handler_auth="allows")
     none_at(fs, "wrap.go", 12, "GO-LOG-003")
 
 
@@ -451,7 +451,7 @@ def test_b6_a_secret_word_with_an_id_like_last_token_is_not_a_secret(name):
 
 
 def test_b6_a_secret_key_literal_with_a_field_value_is_review_low():
-    arg = _v('slog.String("token", e.Token)', names=["slog", "String", "e", "Token"])
+    arg = _v('slog.String("token", e.Parsed)', names=["slog", "String", "e", "Parsed"])
     one(_log([_v('"m"', "m"), arg], "Info", "log/slog"), "x.go", 5, "GO-LOG-002", "REVIEW", "low")
 
 
@@ -467,3 +467,50 @@ def test_b6_a_secret_named_variable_in_a_log_call_stays_definite():
     one(fs, "x.go", 5, "GO-LOG-002", None, "medium")
     arg = _v('slog.String("token", token)', names=["slog", "String", "token"])
     one(_log([_v('"m"', "m"), arg], "Info", "log/slog"), "x.go", 5, "GO-LOG-002", None, "medium")
+
+
+# -- noise fix B round 2 (I1..I3) ----------------------------------------------------------------------------------------
+def test_i1_a_login_and_logout_route_is_still_a_login(tmp_path):
+    fs = _wrapped(tmp_path, "http.HandlerFunc(login)", LOGIN_BODY, "/auth/logout-and-login")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")
+
+
+def test_i1_a_handler_named_for_logout_and_login_is_still_a_login(tmp_path):
+    body = LOGIN_BODY.replace("login", "logoutAndLogin")
+    fs = _wrapped(tmp_path, "http.HandlerFunc(logoutAndLogin)", body, "/x", name="logoutAndLogin")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")
+
+
+def test_i1_a_logout_word_in_an_earlier_segment_does_not_exclude_the_route(tmp_path):
+    fs = _wrapped(tmp_path, "http.HandlerFunc(login)", LOGIN_BODY, "/logout/login")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")
+
+
+def test_i2_a_denies_handler_with_a_400_branch_and_a_helper_denial_is_review_low(tmp_path):
+    body = ("func login(w http.ResponseWriter, r *http.Request) {\n\tif r == nil {\n\t\tw.WriteHeader(400)\n"
+            "\t\treturn\n\t}\n\tdeny(w)\n}\n")
+    fs = _wrapped(tmp_path, "http.HandlerFunc(login)", body, "/login", handler_auth="denies")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")
+
+
+def test_i2_a_denies_handler_with_only_a_400_is_review_low(tmp_path):
+    body = "func login(w http.ResponseWriter, r *http.Request) {\n\tw.WriteHeader(400)\n}\n"
+    fs = _wrapped(tmp_path, "http.HandlerFunc(login)", body, "/login", handler_auth="denies")
+    one(fs, "wrap.go", 12, "GO-LOG-003", "REVIEW", "low")
+
+
+@pytest.mark.parametrize("text,names", [
+    ('slog.String("password", user.Password)', ["slog", "String", "user", "Password"]),
+    ('slog.Any("hdr", r.Header.Get("Authorization"))', ["slog", "Any", "r", "Header", "Get"]),
+    ('slog.String("token", e.Token)', ["slog", "String", "e", "Token"]),
+    ('slog.String("who", e.Token)', ["slog", "String", "e", "Token"]),
+])
+def test_i3_a_value_whose_own_name_is_secret_stays_definite(text, names):
+    one(_log([_v('"m"', "m"), _v(text, names=names)], "Info", "log/slog"), "x.go", 5, "GO-LOG-002", None, "medium")
+
+
+def test_i3_a_secret_key_over_a_value_with_a_plain_name_is_review_low():
+    arg = _v('slog.String("token", e.Parsed)', names=["slog", "String", "e", "Parsed"])
+    one(_log([_v('"m"', "m"), arg], "Info", "log/slog"), "x.go", 5, "GO-LOG-002", "REVIEW", "low")
+    arg = _v('slog.Any("token", r.Header.Get("X-Request-Id"))', names=["slog", "Any", "r", "Header", "Get"])
+    one(_log([_v('"m"', "m"), arg], "Info", "log/slog"), "x.go", 5, "GO-LOG-002", "REVIEW", "low")

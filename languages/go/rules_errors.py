@@ -38,7 +38,6 @@ _ATTR_CALL = re.compile(r"""^[\w.]+\.(?:String|Any|Str|Stringer|Reflect|Binary|B
 _LOGOUT_WORDS = frozenset({"logout", "signout", "logoff", "signoff"})
 _DUMPS = frozenset({"DumpRequest", "DumpRequestOut"})
 _DENIAL = re.compile(r"\b(?:401|403)\b|StatusUnauthorized|StatusForbidden|ErrUnauthorized|ErrForbidden")
-_BAD_REQUEST = re.compile(r"\b400\b|StatusBadRequest|ErrBadRequest")
 _RECOVER_CALL = re.compile(r"\brecover\s*\(\s*\)")
 _RECOVERY_NAME = re.compile(r"(?i)recover|panic|guard|safe|protect|catch|handle")
 _LOGGER_LINE = re.compile(r"(?i)(?<![\w.])\w*log\w*\s*\.\s*\w+\s*\(|\bfmt\s*\.\s*F?[Pp]rint|\bprintln?\s*\(")
@@ -511,6 +510,21 @@ def _secret_names(v: Value) -> list[str]:
     return found
 
 
+_HEADER_GET = re.compile(r"""\.Header\.Get\(\s*"([^"]+)"\s*\)$""")
+_SELECTOR = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\(\))?")
+
+
+def _value_name(value: str) -> str | None:
+    """The name a logged value carries: the last identifier of a selector (``user.Password``) or the header name
+    of ``r.Header.Get("Authorization")``; None for any other expression."""
+    m = _HEADER_GET.search(value)
+    if m is not None:
+        return m.group(1)
+    if _SELECTOR.fullmatch(value):
+        return value.removesuffix("()").split(".")[-1]
+    return None
+
+
 def _secret_args(c: CallFact) -> tuple[list[str], list[str]]:
     """(names of secret-named arguments, secret-looking keys followed by a value). The second is a key/value pair of
     a structured logger (``slog.Info("login", "password", pw)``), where the secret is not named by its value."""
@@ -522,8 +536,10 @@ def _secret_args(c: CallFact) -> tuple[list[str], list[str]]:
             if re.fullmatch(r"[A-Za-z_]\w*", value):
                 (direct if _secret_name(value) else pairs if _secret_name(key) else []).append(
                     value if _secret_name(value) else key)
+            elif (vname := _value_name(value)) is not None and _secret_name(vname):
+                direct.append(vname)                     # the value's own name says it is a secret
             elif _secret_name(key) or _secret_names(a):
-                pairs.append(key)                        # a field or an expression: the scanner cannot tell
+                pairs.append(key)                        # the key says so, the value's name does not
             continue
         direct += _secret_names(a)
         if (i > 0 and isinstance(a.const, str) and a.kind == "const" and _KEY.fullmatch(a.const)
@@ -603,11 +619,15 @@ def _name_words(name: str) -> set[str]:
 def _is_login(model: GoModel, rf: RouteFact, fn: Function | None) -> bool:
     words = _login_words(model)
     seen: set[str] = set()
-    for seg in rf.path.split("/"):
+    segs = [x for x in rf.path.split("/") if x]
+    for seg in segs:
         seen |= _name_words(seg)
-    seen |= _name_words(fn.name if fn is not None else rf.handler_name if not rf.handler_name.startswith("<") else "")
-    if seen & _LOGOUT_WORDS:
-        return False                                    # ending a session is not logging in
+    hname = fn.name if fn is not None else rf.handler_name if not rf.handler_name.startswith("<") else ""
+    seen |= _name_words(hname)
+    for part in ([segs[-1]] if segs else []) + [hname]:
+        w = _name_words(part)
+        if w & _LOGOUT_WORDS and not w & words:
+            return False                                # ending a session is not logging in
     return bool(seen & words)
 
 
@@ -670,9 +690,8 @@ def _check_denials(model: GoModel) -> list[Finding]:
                     f"function, so the scanner did not look for a log call on a denial. Check that it logs failed "
                     f"logins. It is REVIEW because the handler body was not read.", rf, REVIEW))
             continue
-        if not (_DENIAL.search(reg.text) or (rf.handler_auth == "denies" and not _BAD_REQUEST.search(reg.text))):
-            # a denial is a 401 or 403 response; a handler that only answers 400 is not one, whatever its tag says
-            continue
+        if not (_DENIAL.search(reg.text) or rf.handler_auth == "denies"):
+            continue                                    # no denial seen and none tagged: a 400 alone is not one
         if not _logged(model, reg.file, reg.start, reg.end):
             report(_At(reg.file, reg.start), f"The login handler `{rf.handler_name}`", "")
     return out

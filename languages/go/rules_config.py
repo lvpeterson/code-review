@@ -566,16 +566,43 @@ def _check_plaintext(model: GoModel) -> list[Finding]:
         if c.pkg == "net/http" and c.recv is None and c.name == "ListenAndServe" and c.args:
             report(c, c.args[0])
     plain: dict[str, set[str | None]] = {}              # file -> receivers of a plain ListenAndServe (None: unread)
+    mapped: dict[str, set[str]] = {}                    # module -> variables passed to a function that starts one
+    unmapped: set[str] = set()                          # modules where a started parameter could not be followed
     for c in calls_for(model, "GO-CFG-004"):
-        if c.pkg == "net/http" and c.recv == "Server" and c.name == "ListenAndServe":
-            plain.setdefault(c.file, set()).add(_receiver(model, c))
-    for g in _groups([c for c in model.facts.composites
-                      if c.pkg == "net/http" and c.type_name == "Server" and c.file in plain]):
-        recvs = plain[g.first.file]
+        if not (c.pkg == "net/http" and c.recv == "Server" and c.name == "ListenAndServe"):
+            continue
+        recv = _receiver(model, c)
+        fn = model.facts.functions.get(c.function) if c.function else None
+        pos = _param_position(_func_header(model, fn), recv) if fn is not None and recv and not c.closure_line else None
+        if pos is None:
+            plain.setdefault(c.file, set()).add(recv)
+            continue
+        mod = _module(model, c.file)
+        plain.setdefault(c.file, set())
+        sites = _call_sites(model, fn, pos)
+        if not sites:
+            unmapped.add(mod)
+        for site in sites:
+            arg = (site.arg or "").strip().lstrip("&").strip()
+            if not re.fullmatch(r"[A-Za-z_]\w*", arg) or (
+                    site.fn is not None and _param_position(_func_header(model, site.fn), arg) is not None):
+                if arg and re.match(r"(?:\w+\.)?Server\s*\{|new\(|\w+\s*\(", arg):
+                    continue                            # a literal or a constructor: its var is None, never skipped
+                unmapped.add(mod)                       # a field, a parameter passed on, or nothing readable
+            else:
+                mapped.setdefault(mod, set()).add(arg)
+    for g in _groups([c for c in model.facts.composites if c.pkg == "net/http" and c.type_name == "Server"
+                      and (c.file in plain or _module(model, c.file) in mapped or _module(model, c.file) in unmapped)]):
+        mod = _module(model, g.first.file)
+        recvs = set(plain.get(g.first.file, ())) | mapped.get(mod, set())
+        if mod in unmapped:
+            recvs.add(None)
         if None not in recvs and g.first.var and g.first.var not in recvs:
             continue                                    # this server is started another way (ListenAndServeTLS ...)
-        if _is_param_group(model, g) and _module_builds_server(model, _module(model, g.first.file)):
-            continue                                    # a field set on a server built elsewhere: judged there
+        if _is_param_group(model, g):
+            kinds = _param_servers(model, g)
+            if "zero" not in kinds and "unknown" not in kinds:
+                continue                                # a field set on a server built by a literal: judged there
         got = g.fields.get("Addr")                      # no Addr: the server listens on all interfaces (":http")
         report(got[1] if got else g.first, got[0] if got else None)
     return out
@@ -746,10 +773,160 @@ def _is_param_group(model: GoModel, g: "_Group") -> bool:
     return any(root in _param_names(h) for h in headers if h.lstrip().startswith("func") or "func(" in h)
 
 
-def _module_builds_server(model: GoModel, mod: str) -> bool:
-    """True when the module has a ``http.Server`` literal (a construction the rule judges by itself)."""
-    return any(c.pkg == "net/http" and c.type_name == "Server" and c.origin == "literal"
-               and _module(model, c.file) == mod for c in model.facts.composites)
+def _split_args(text: str, i: int) -> list[str] | None:
+    """The top-level, comma-separated arguments of the call whose ``(`` is just before index ``i`` in ``text``;
+    None when the call is not closed."""
+    depth, quote, start, out = 1, None, i, []
+    while i < len(text):
+        ch = text[i]
+        if quote is not None:
+            if ch == "\\" and quote != "`":
+                i += 1
+            elif ch == quote:
+                quote = None
+        elif ch in "\"'`":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                last = text[start:i].strip()
+                if last:
+                    out.append(last)
+                return out
+        elif ch == "," and depth == 1:
+            out.append(text[start:i].strip())
+            start = i + 1
+        i += 1
+    return None
+
+
+def _func_header(model: GoModel, fn) -> str:
+    head = fn.body.split("{")[0] if fn.body else ""
+    if not head.lstrip().startswith("func"):
+        lines = _go_text(model, fn.file).splitlines()
+        head = lines[fn.start_line - 1].split("{")[0] if 0 < fn.start_line <= len(lines) else ""
+    return head
+
+
+def _param_position(head: str, name: str) -> int | None:
+    """Index of the parameter ``name`` in a ``func`` header (the receiver is not a parameter); None when absent."""
+    m = re.match(r"\s*func\s*(?:\([^()]*\)\s*)?\w+\s*(?:\[[^\]]*\]\s*)?\(", head)
+    if m is None:
+        return None
+    pieces = _split_args(head, m.end())
+    for i, piece in enumerate(pieces or []):
+        words = piece.split()
+        if words and words[0] == name:
+            return i
+    return None
+
+
+@dataclass
+class _Site:
+    file: str
+    line: int
+    arg: str | None                                  # None: the call has too few arguments to reach the parameter
+    fn: object | None                                # the function the call is in
+
+
+def _enclosing_fn(model: GoModel, file: str, line: int):
+    best = None
+    for f in model.facts.functions.values():
+        if f.file == file and f.start_line <= line <= f.end_line and (best is None or f.start_line > best.start_line):
+            best = f
+    return best
+
+
+def _call_sites(model: GoModel, fn, pos: int) -> list[_Site]:
+    """Every call of ``fn`` in the Go files of its module, with the argument at position ``pos``."""
+    mod = _module(model, fn.file)
+    files = {f.file for f in model.facts.functions.values()} | {c.file for c in model.facts.composites}
+    pat = re.compile((r"\.%s\s*\(" if fn.receiver else r"(?<![\w.])%s\s*\(") % re.escape(fn.name))
+    out: list[_Site] = []
+    for file in sorted(files):
+        if _module(model, file) != mod or file.endswith("_test.go"):
+            continue
+        text = _go_text(model, file)
+        for m in pat.finditer(text):
+            before = text[text.rfind("\n", 0, m.start()) + 1:m.start()]
+            if before.lstrip().startswith("//") or re.search(r"\bfunc\s*(?:\([^()]*\)\s*)?$", before):
+                continue                                  # a comment or the declaration itself
+            args = _split_args(text, m.end())
+            line = text.count("\n", 0, m.start()) + 1
+            out.append(_Site(file, line, args[pos] if args is not None and pos < len(args) else None,
+                             _enclosing_fn(model, file, line)))
+    return out
+
+
+_ZERO_NEW = r"\b%s\s*:?=\s*new\(\s*(?:\w+\.)?Server\s*\)"
+_ZERO_VAR = r"\bvar\s+%s\s+(?:\w+\.)?Server\b(?!\s*=)"
+_SERVER_LITERALS = lambda model: [c for c in model.facts.composites                       # noqa: E731
+                                  if c.pkg == "net/http" and c.type_name == "Server" and c.origin == "literal"]
+
+
+def _server_groups(model: GoModel) -> list["_Group"]:
+    if "cfg_server_groups" not in model.cache:
+        model.cache["cfg_server_groups"] = _groups(
+            [c for c in model.facts.composites if c.pkg == "net/http" and c.type_name == "Server"])
+    return model.cache["cfg_server_groups"]
+
+
+def _judge_literals(model: GoModel, lits: list[CompositeFact]) -> str:
+    groups = [g for g in _server_groups(model) if any(f in lits for f in g.facts)]
+    if not lits or not groups:
+        return "unknown"
+    safe = all(any(s == "set" for _, s, _, _ in _timeouts(g, ("ReadHeaderTimeout", "ReadTimeout"))) for g in groups)
+    return "safe" if safe else "literal"
+
+
+def _site_kind(model: GoModel, site: _Site) -> str:
+    """How the server a call passes is built: ``safe`` (a literal that sets a read timeout), ``literal`` (a literal
+    that does not: it is judged on its own), ``zero`` (``new(http.Server)`` or a zero-value variable) or ``unknown``."""
+    arg = (site.arg or "").strip().lstrip("&").strip()
+    if not arg:
+        return "unknown"
+    mod = _module(model, site.file)
+    if re.fullmatch(r"new\(\s*(?:\w+\.)?Server\s*\)", arg):
+        return "zero"
+    if re.fullmatch(r"[A-Za-z_]\w*", arg):
+        if site.fn is not None and _param_position(_func_header(model, site.fn), arg) is not None:
+            return "unknown"                              # passed on from the caller's own parameter
+        fn_id = site.fn.id if site.fn is not None else None
+        lits = [c for c in _SERVER_LITERALS(model) if c.var == arg and c.line <= site.line and
+                ((c.file == site.file and c.function == fn_id) or (c.function is None and _module(model, c.file) == mod))]
+        if lits:
+            return _judge_literals(model, [max(lits, key=lambda c: c.line)])
+        lo = site.fn.start_line if site.fn is not None else 1
+        body = "\n".join(_go_text(model, site.file).splitlines()[max(lo - 1, 0):site.line])
+        if re.search(_ZERO_NEW % re.escape(arg), body) or re.search(_ZERO_VAR % re.escape(arg), body):
+            return "zero"
+        return "unknown"
+    if re.match(r"(?:\w+\.)?Server\s*\{", arg):
+        lits = [c for c in _SERVER_LITERALS(model) if c.file == site.file and c.var is None
+                and site.line <= c.line <= site.line + (site.arg or "").count("\n") + 1]
+        return _judge_literals(model, lits)
+    m = re.match(r"(\w+)\s*\(", arg)
+    if m:
+        ctor = [f for f in model.facts.functions.values()
+                if f.name == m.group(1) and f.receiver is None and _module(model, f.file) == mod]
+        if len(ctor) == 1:
+            return _judge_literals(model, [c for c in _SERVER_LITERALS(model) if c.function == ctor[0].id])
+    return "unknown"
+
+
+def _param_servers(model: GoModel, g: "_Group") -> list[str]:
+    """The kind of construction (see ``_site_kind``) at each call site of the function whose parameter this group's
+    field assignments are made on; ``["unknown"]`` when the function, the parameter or any call cannot be found."""
+    fn = model.facts.functions.get(g.first.function) if g.first.function else None
+    root = g.first.var.split(".")[0] if g.first.var else ""
+    if fn is None or g.first.closure_line or not root or root == fn.receiver:
+        return ["unknown"]
+    pos = _param_position(_func_header(model, fn), root)
+    if pos is None:
+        return ["unknown"]
+    return [_site_kind(model, s) for s in _call_sites(model, fn, pos)] or ["unknown"]
 
 
 # -- GO-RES-001 server timeouts ---------------------------------------------------------------------------------------
@@ -792,10 +969,15 @@ def _check_server_timeouts(model: GoModel) -> list[Finding]:
             conf, fact, severity = REVIEW, unk[2], "low"
             why = "the timeout comes from configuration, so check that its default is non-zero"
         elif _is_param_group(model, g) and not any(s == "zero" for _, s, _, _ in ts):
-            if _module_builds_server(model, _module(model, g.first.file)):
-                continue                                # built elsewhere: judged at its construction site
-            conf, fact, severity = REVIEW, g.first, "low"
-            why = "the server is a parameter and the scanner found no place that builds it"
+            kinds = _param_servers(model, g)
+            if "zero" not in kinds and "unknown" not in kinds:
+                continue                                # built by a literal in each caller: judged there
+            if "zero" in kinds:
+                conf, fact = _surely(g.first, model), g.first
+                why = "the server was built as a zero value by a caller, which the scanner read from the source"
+            else:
+                conf, fact, severity = REVIEW, g.first, "low"
+                why = "the server is a parameter and the scanner found no call that builds it"
         else:
             zeros = [t for t in ts if t[1] == "zero"]
             if zeros:

@@ -650,21 +650,21 @@ def _fcomp(file, line, fields, var, origin, function):
 
 
 _PARAM_SRC = _HTTP + ("func harden(srv *http.Server) {\n\tsrv.TLSConfig = cfg\n}\n\n"
-                      "func newServer() *http.Server {\n\treturn &http.Server{%s}\n}\n")
+                      "func newServer() *http.Server {\n\treturn &http.Server{%s}\n}\n%s")
 _PARAM_FUNCS = [_fn("main.go", "harden", 5, 7, "func harden(srv *http.Server) {\n\tsrv.TLSConfig = cfg\n}"),
                 _fn("main.go", "newServer", 9, 11, "func newServer() *http.Server {\n\treturn &http.Server{}\n}")]
 _TLS_FIELD = {"TLSConfig": _v("cfg")}
 
 
-def _param_scene(tmp_path, literal_fields=None, literal_src="ReadHeaderTimeout: 5 * time.Second"):
+def _param_scene(tmp_path, literal_fields=None, literal_src="ReadHeaderTimeout: 5 * time.Second", caller=""):
     comps = [_fcomp("main.go", 6, _TLS_FIELD, "srv", "assign", "main.harden")]
     if literal_fields is not None:
         comps.append(_fcomp("main.go", 10, literal_fields, None, "literal", "main.newServer"))
-    return _scene(tmp_path, {"main.go": _PARAM_SRC % literal_src}, [], comps, funcs=_PARAM_FUNCS)
+    return _scene(tmp_path, {"main.go": _PARAM_SRC % (literal_src, caller)}, [], comps, funcs=_PARAM_FUNCS)
 
 
 def test_b1_a_tls_config_assigned_on_a_server_parameter_built_by_a_safe_constructor_is_not_reported(tmp_path):
-    fs = _run(_param_scene(tmp_path, {"ReadHeaderTimeout": _SECURE}))
+    fs = _run(_param_scene(tmp_path, {"ReadHeaderTimeout": _SECURE}, caller="\nfunc a() {\n\tharden(newServer())\n}\n"))
     none_at(fs, "main.go", 6)
     none_at(fs, "main.go", 10)
 
@@ -702,7 +702,8 @@ def test_b1_a_tls_start_is_never_a_plain_listener(tmp_path):
 
 def test_b1_a_parameter_server_assignment_is_not_a_plain_listener_when_built_elsewhere(tmp_path):
     src = _HTTP + ("func run(srv *http.Server) {\n\tsrv.TLSConfig = cfg\n\tsrv.ListenAndServe()\n}\n\n"
-                   "func newServer() *http.Server {\n\treturn &http.Server{Addr: \"127.0.0.1:80\"}\n}\n")
+                   "func newServer() *http.Server {\n\treturn &http.Server{Addr: \"127.0.0.1:80\"}\n}\n\n"
+                   "func a() {\n\trun(newServer())\n}\n")
     funcs = [_fn("main.go", "run", 5, 8, "func run(srv *http.Server) {\n}"), _fn("main.go", "newServer", 10, 12, "")]
     comps = [_fcomp("main.go", 6, _TLS_FIELD, "srv", "assign", "main.run"),
              _fcomp("main.go", 11, {"Addr": _v('"127.0.0.1:80"', "127.0.0.1:80")}, None, "literal", "main.newServer")]
@@ -711,7 +712,8 @@ def test_b1_a_parameter_server_assignment_is_not_a_plain_listener_when_built_els
 
 
 def test_b2_a_literal_without_timeouts_and_a_parameter_assignment_elsewhere_give_one_finding(tmp_path):
-    fs = _run(_param_scene(tmp_path, {"Addr": _v('":80"', ":80")}, literal_src='Addr: ":80"'))
+    fs = _run(_param_scene(tmp_path, {"Addr": _v('":80"', ":80")}, literal_src='Addr: ":80"',
+                                 caller="\nfunc a() {\n\tharden(newServer())\n}\n"))
     assert [(f.file, f.line) for f in fs if f.check_id == "GO-RES-001"] == [("main.go", 10)]
     one(fs, "main.go", 10, "GO-RES-001", None, "medium")
 
@@ -758,3 +760,79 @@ def test_b3_a_client_call_next_to_a_client_with_a_configured_timeout_is_not_repo
     fs = _run(_scene(tmp_path, {"main.go": src}, calls, comps))
     none_at(fs, "main.go", 9, "GO-RES-003")
     one(fs, "main.go", 6, "GO-RES-003", "REVIEW", "low")
+
+
+# -- noise fix B round 2 (C1, C2): a parameter server is judged at its own construction ---------------------------------
+_C1_SRC = _HTTP + ("func harden(srv *http.Server) {\n\tsrv.TLSConfig = cfg\n}\n\n"
+                   "func a() {\n%s\n}\n")                  # the caller's body is line 10
+_C1_FUNCS = [_fn("main.go", "harden", 5, 7, "func harden(srv *http.Server) {\n\tsrv.TLSConfig = cfg\n}"),
+             _fn("main.go", "a", 9, 12, "func a() {\n}")]
+_OTHER_LITERAL = _fcomp("other.go", 5, {"ReadHeaderTimeout": _SECURE}, None, "literal", "main.b")
+
+
+def _c1_scene(tmp_path, body, comps=()):
+    files = {"main.go": _C1_SRC % body, "other.go": _HTTP + "func b() {\n\t_ = &http.Server{ReadHeaderTimeout: 5 * time.Second}\n}\n"}
+    all_comps = [_fcomp("main.go", 6, _TLS_FIELD, "srv", "assign", "main.harden"), _OTHER_LITERAL, *comps]
+    return _run(_scene(tmp_path, files, [], all_comps, funcs=_C1_FUNCS))
+
+
+@pytest.mark.parametrize("body", ["\ts := new(http.Server)\n\tharden(s)", "\tvar s http.Server\n\tharden(&s)"])
+def test_c1_a_parameter_server_built_as_a_zero_value_is_reported_whatever_else_the_module_builds(tmp_path, body):
+    one(_c1_scene(tmp_path, body), "main.go", 6, "GO-RES-001", None, "medium")
+
+
+def test_c1_a_parameter_server_built_by_a_literal_with_a_timeout_in_the_caller_is_safe(tmp_path):
+    comp = _fcomp("main.go", 10, {"ReadHeaderTimeout": _SECURE}, "s", "literal", "main.a")
+    fs = _c1_scene(tmp_path, "\ts := &http.Server{ReadHeaderTimeout: 5 * time.Second}\n\tharden(s)", [comp])
+    none_at(fs, "main.go", 6, "GO-RES-001")
+    none_at(fs, "main.go", 10, "GO-RES-001")
+
+
+def test_c1_a_parameter_server_built_by_a_literal_without_timeouts_is_reported_once_at_the_literal(tmp_path):
+    comp = _fcomp("main.go", 10, {"Addr": _v('":80"', ":80")}, "s", "literal", "main.a")
+    fs = _c1_scene(tmp_path, "\ts := &http.Server{Addr: \":80\"}\n\tharden(s)", [comp])
+    assert [(f.file, f.line) for f in fs if f.check_id == "GO-RES-001"] == [("main.go", 10)]
+
+
+@pytest.mark.parametrize("body", ["\tharden(x.srv)", "\tprintln()"])
+def test_c1_a_parameter_server_whose_construction_is_not_found_is_review_low_even_with_a_literal_elsewhere(tmp_path, body):
+    one(_c1_scene(tmp_path, body), "main.go", 6, "GO-RES-001", "REVIEW", "low")
+
+
+def test_c1_one_unsafe_caller_among_safe_ones_is_reported(tmp_path):
+    comp = _fcomp("main.go", 10, {"ReadHeaderTimeout": _SECURE}, "s", "literal", "main.a")
+    body = "\ts := &http.Server{ReadHeaderTimeout: 5 * time.Second}\n\tharden(s)\n\tz := new(http.Server)\n\tharden(z)"
+    one(_c1_scene(tmp_path, body, [comp]), "main.go", 6, "GO-RES-001", None, "medium")
+
+
+# C2: a plain listener started on a parameter is the server the caller passes in
+_C2_SRC = _HTTP + ("func serve(s *http.Server) error {\n\treturn s.ListenAndServe()\n}\n\n"
+                   "func main() {\n%s\n}\n")                   # main's body is line 11
+_C2_FUNCS = [_fn("main.go", "serve", 5, 7, "func serve(s *http.Server) error {"), _fn("main.go", "main", 9, 12, "func main() {")]
+
+
+def _c2_scene(tmp_path, body, comps):
+    calls = [_COOKIE, _call("main.go", 6, "net/http", "Server", "ListenAndServe")]
+    calls[1]["function"] = "main.serve"
+    return _run(_scene(tmp_path, {"main.go": _C2_SRC % body}, calls, comps, funcs=_C2_FUNCS))
+
+
+def test_c2_a_plain_listener_started_through_a_parameter_is_reported_at_the_passed_server(tmp_path):
+    comps = [_fcomp("main.go", 10, {"Addr": _v('":80"', ":80")}, "httpServer", "literal", "main.main")]
+    fs = _c2_scene(tmp_path, "\thttpServer := &http.Server{Addr: \":80\"}\n\tserve(httpServer)", comps)
+    one(fs, "main.go", 10, "GO-CFG-004", "REVIEW", "medium")
+
+
+def test_c2_a_literal_that_is_not_the_one_passed_in_is_not_a_plain_listener(tmp_path):
+    comps = [_fcomp("main.go", 10, {"Addr": _v('":80"', ":80")}, "plain", "literal", "main.main"),
+             _fcomp("main.go", 11, {"Addr": _v('":443"', ":443")}, "sec", "literal", "main.main")]
+    body = "\tplain := &http.Server{Addr: \":80\"}\n\tsec := &http.Server{Addr: \":443\"}\n\tserve(sec)"
+    fs = _c2_scene(tmp_path, body, comps)
+    none_at(fs, "main.go", 10, "GO-CFG-004")
+    one(fs, "main.go", 11, "GO-CFG-004", "REVIEW", "medium")
+
+
+def test_c2_a_parameter_that_cannot_be_mapped_leaves_the_literal_reported(tmp_path):
+    comps = [_fcomp("main.go", 10, {"Addr": _v('":80"', ":80")}, "httpServer", "literal", "main.main")]
+    fs = _c2_scene(tmp_path, "\thttpServer := &http.Server{Addr: \":80\"}\n\tserve(x.srv)", comps)
+    one(fs, "main.go", 10, "GO-CFG-004", "REVIEW", "medium")
