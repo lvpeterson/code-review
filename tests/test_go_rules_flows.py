@@ -206,8 +206,8 @@ def _typed(facts):
     facts.root_wrappers = [replace(w, middleware=[ref(m) for m in w.middleware]) for w in facts.root_wrappers]
 
 
-def _build(tmp_path, body, imports="", extra="", typed=True, degraded=None, edit=None, prelude=PRELUDE):
-    (tmp_path / "go.mod").write_text("module example.test/flows\n\ngo 1.26\n", encoding="utf-8")
+def _build(tmp_path, body, imports="", extra="", typed=True, degraded=None, edit=None, prelude=PRELUDE, module="example.test/flows"):
+    (tmp_path / "go.mod").write_text(f"module {module}\n\ngo 1.26\n", encoding="utf-8")
     src = prelude % (imports, textwrap.indent(textwrap.dedent(body).strip("\n"), "\t")) + extra
     (tmp_path / "main.go").write_text(src, encoding="utf-8")
     go_model.clear_cache()
@@ -1624,9 +1624,10 @@ func loginLim(c *gin.Context) {
     ("github.com/ulule/limiter/v3/drivers/middleware/gin", "NewMiddleware"),
     ("github.com/throttled/throttled/v2", "RateLimit"), ("github.com/sethvargo/go-limiter/httplimit", "NewMiddleware")])
 def test_des_a_table_limiter_middleware_on_the_chain_is_silent(tmp_path, path, symbol):
+    args = {"New": "lim.Config{Max: 5}", "RateLimiterWithConfig": "lim.RateLimiterConfig{}"}.get(symbol, "5, time.Minute")
     got = run(tmp_path, f'''
         g := r.Group("/g")
-        g.Use(lim.{symbol}(5, time.Minute))
+        g.Use(lim.{symbol}({args}))
         g.POST("/login", login)
     ''', imports=f'\tlim "{path}"\n\t"time"\n')
     absent(got, "GO-DES-001", "/g/login")
@@ -2069,3 +2070,110 @@ def test_des_other_review_reasons_keep_the_severity(tmp_path):
         lim.POST("/login", login)
     ''')
     assert got[("GO-DES-001", "/lim/login")].severity == "medium"
+
+
+# fix round 4: filters that hid an unsafe route become REVIEW
+DEC_EXTRA = """
+type dec struct{}
+
+func (d dec) Decode(x any) error { return nil }
+
+func (d dec) Get(id string) string { return id }
+"""
+
+
+@pytest.mark.parametrize("call", ["decoder.Decode(c.Request, &f)", "web.Decoder.Decode(c.Request, &f)"])
+def test_csrf_a_method_of_a_value_beside_a_project_method_that_takes_no_request_is_review(tmp_path, call):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/p", saveDecoded)
+    ''', extra=UNREAD_FORM % call + DEC_EXTRA)
+    assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
+
+
+def test_csrf_a_store_method_of_a_package_variable_in_a_header_middleware_is_review(tmp_path):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(hdrAuth())
+        web.POST("/p", saveForm)
+    ''', extra='''
+func hdrAuth() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		tok := c.GetHeader("Authorization")
+		sess, _ := auth.Manager.Load(c.Request)
+		_ = sess
+		if tok == "" {
+			c.AbortWithStatus(401)
+			return
+		}
+		c.Next()
+	}
+}
+
+type mgr struct{}
+
+func (m mgr) Load(id string) string { return id }
+''')
+    assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
+
+
+@pytest.mark.parametrize("call", ["config.Store.Get(c.Request, \"sid\")", "web.Decoder.Decode(c.Request, &f)"])
+def test_csrf_a_project_package_with_a_dotless_module_path_is_not_the_standard_library(tmp_path, call):
+    pkg = call.split(".")[0]
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/p", saveDecoded)
+    ''', imports=f'\t"myapp/{pkg}"\n', extra=UNREAD_FORM % call, module="myapp")
+    assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
+
+
+@pytest.mark.parametrize("use", ["csrf.New(security.CSRF)", "csrf.New(csrfDefaults)", "csrf.New(app.CSRF())"])
+def test_csrf_a_fiber_config_held_in_any_variable_is_review(tmp_path, use):
+    got = run(tmp_path, f'''
+        safe := r.Group("/safe")
+        safe.Use(sessionAuth(), {use})
+        safe.POST("/profile", saveForm)
+    ''', imports='\t"github.com/gofiber/fiber/v2/middleware/csrf"\n')
+    assert conf(got, "GO-CSRF-001", "/safe/profile") == "REVIEW"
+
+
+def test_csrf_an_echo_with_config_argument_in_any_variable_is_review(tmp_path):
+    got = run(tmp_path, '''
+        safe := r.Group("/safe")
+        safe.Use(sessionAuth(), middleware.CSRFWithConfig(csrfRules))
+        safe.POST("/profile", saveForm)
+    ''', imports='\t"github.com/labstack/echo/v4/middleware"\n')
+    assert conf(got, "GO-CSRF-001", "/safe/profile") == "REVIEW"
+
+
+@pytest.mark.parametrize("use,imp", [("limiter.New(authLimits)", LIM_IMPORT), ("limiter.New(limits.Login)", LIM_IMPORT),
+                                     ("limiter.New(loginLimiter())", LIM_IMPORT),
+                                     ("middleware.RateLimiterWithConfig(authLimits)", '\t"github.com/labstack/echo/v4/middleware"\n')])
+def test_des_a_limiter_config_held_in_any_variable_is_review(tmp_path, use, imp):
+    got = run(tmp_path, f'''
+        g := r.Group("/g")
+        g.Use({use})
+        g.POST("/login", login)
+    ''', imports=imp)
+    assert conf(got, "GO-DES-001", "/g/login") == "REVIEW"
+
+
+CTL_EXTRA = """
+type Ctl struct{ dec *ext.Decoder }
+
+func (c *Ctl) Save(w http.ResponseWriter, r *http.Request) {
+	var f struct{ Name string }
+	c.dec.Decode(r, &f)
+}
+"""
+
+
+def test_csrf_a_controller_receiver_named_c_does_not_hide_its_calls(tmp_path):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/p", gin.WrapF((&Ctl{}).Save))
+    ''', extra=CTL_EXTRA)
+    assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"

@@ -274,18 +274,29 @@ def _context_values(text: str, req: frozenset, ctx: frozenset) -> tuple[set[str]
 
 def _project_call(model: GoModel, file: str, quals: list[str], name: str, project: dict, modules: list[str],
                   imports: dict[str, str]) -> bool:
-    """True when ``name(...)`` is really a function or method of the project: unqualified and defined in the file's package, a
-    function of an imported package of the project's own modules, or a method on a value (a qualifier that is no import). A
-    qualifier that is an imported package of anything else is a library call, whatever a project function is called."""
+    """True when ``name(...)`` is really a function or method of the project: unqualified and defined in the file's package, or a
+    function of an imported package of the project's own modules. A method on a value (a qualifier that is no import) or a
+    ``pkg.Var.Method`` of a project package counts only when a project function of that name takes the request, a context or a
+    header. A qualifier that is an imported package of anything else is a library call, whatever a project function is called."""
     if name not in project:
         return False
     if not quals:
         here = file.rsplit("/", 1)[0] if "/" in file else ""
         return any((f.file.rsplit("/", 1)[0] if "/" in f.file else "") == here for f in project[name])
     path = imports.get(quals[0])
-    if path is None:
-        return True
+    if path is None or (len(quals) > 1 and any(path == m or path.startswith(m + "/") for m in modules)):
+        return any(_takes_request(model, f) for f in project[name])
     return any(path == m or path.startswith(m + "/") for m in modules)
+
+
+_REQ_SIG = re.compile(r"\b(?:Request|Ctx|Context|Header)\b")
+
+
+def _takes_request(model: GoModel, f) -> bool:
+    """True when the function's signature has the request, a context or a header (a value it could read a credential from)."""
+    reg = _fn_region(model, f)
+    head = reg.text.split("{", 1)[0] if reg else ""
+    return bool(_REQ_SIG.search(head))
 
 
 def _unread_request_calls(model: GoModel, r: _Region, form: bool = False) -> bool:
@@ -304,10 +315,11 @@ def _unread_request_calls(model: GoModel, r: _Region, form: bool = False) -> boo
         names -= plain
     project = _by_name(model)
     imps = [(alias, path) for f, _l, alias, path in _imports(model) if f == r.file]
-    std = {n for f, _l, alias, path in _imports(model) if f == r.file and "." not in path.split("/")[0]
-           for n in _pkg_names(alias, path)}
-    by_alias = {n: path for alias, path in imps for n in _pkg_names(alias, path)}
     modules = [m.path for m in model.facts.modules]
+    std = {n for f, _l, alias, path in _imports(model) if f == r.file and "." not in path.split("/")[0]
+           and not any(path == m or path.startswith(m + "/") for m in modules) for n in _pkg_names(alias, path)}
+    by_alias = {n: path for alias, path in imps for n in _pkg_names(alias, path)}
+    receivers = set(re.findall(rf"\bfunc\s*\(\s*({_IDENT})\s+\*?\s*[\w.]+\s*\)", text)) & {"c", "r", "ctx"}
     for m in re.finditer(rf"((?:{_IDENT}\s*\.\s*)*)({_IDENT})\s*\(", text):
         if m.group(2) in _SKIP_CALLEE or m.group(2) in ("func", "if", "for", "switch", "return"):
             continue
@@ -317,7 +329,7 @@ def _unread_request_calls(model: GoModel, r: _Region, form: bool = False) -> boo
             continue
         if form and _NO_FORM_CALL.match(m.group(2)):
             continue
-        if quals and (quals[0] in names or quals[0] in std):
+        if quals and ((quals[0] in names and not (len(quals) > 1 and quals[0] in receivers)) or quals[0] in std):
             continue
         args = _split_top(_paren(text, m.end() - 1)[0])
         for a in args:
@@ -573,7 +585,6 @@ def _only_limiters_unknown(model: GoModel, rf: RouteFact, entries, reasons: list
 # -- a middleware whose config can leave routes out ------------------------------------------------------------------------
 _SKIP_KEY = re.compile(r"\b(?:Next|Skipper|Skip)\s*:")
 _DEFAULT_SKIPPER = re.compile(r"\b(?:Skipper|Skip)\s*:\s*(?:\w+\s*\.\s*)?DefaultSkipper\b")
-_CONFIG_NAME = re.compile(r"(?i)conf|cfg|opt|setting|param|^(?:with|new|make|build|default|get|load)")
 
 
 def _config_state(model: GoModel, ref: MiddlewareRef) -> str:
@@ -587,12 +598,13 @@ def _config_state(model: GoModel, ref: MiddlewareRef) -> str:
     args = _DEFAULT_SKIPPER.sub("", args)
     if _SKIP_KEY.search(args):
         return "cond"
-    for a in _split_top(args):
-        a = a.strip()
-        if "{" in a or re.match(r"[\"'`\d\[\-]", a):
-            continue
-        if _CONFIG_NAME.search(a) or _CONFIG_NAME.search(a.rsplit(".", 1)[-1]):
-            return "cond"
+    with_config = bool(ref.symbol and ref.symbol.endswith("WithConfig")) or \
+        bool(ref.import_path and ref.import_path.rstrip("/").endswith(("/middleware/csrf", "/middleware/limiter", "/gin-csrf")))
+    if with_config:
+        for a in _split_top(args):
+            a = a.strip()
+            if a and "{" not in a and not re.match(r"[\"'`\d\[\-]", a):
+                return "cond"
     return "plain"
 
 

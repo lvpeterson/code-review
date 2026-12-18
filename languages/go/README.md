@@ -544,12 +544,14 @@ of `limiters` (an import path matching every major version, or an import path, `
   &f)`, `httpx.Parse(r, &f)`) makes the form state `unknown`, except response writers, loggers, an argument that is only
   `r.Context()` and a name that holds a `context.Context` (declared so, or assigned from a request's `Context()` or fiber's
   `UserContext()`; a framework context such as `ctx *gin.Context`, and fiber's `c.Context()`, still carry the form). A call counts
-  as the project's own (read by the caller's reach) only when it is unqualified and defined in the same package, a function of an
-  imported package of the project's modules, or a method on a value; a call of an imported external package is unread whatever a
-  project function is called, and in credential mode a store or session read named like one is never taken as a project call. A
+  as the project's own (read by the caller's reach) only when it is unqualified and defined in the same package, or a function of an
+  imported package of the project's modules; a method on a value, or `pkg.Var.Method`, counts only when a project function of that
+  name takes the request, a context or a header; a project module path is never the standard library, also with no dot; a call of
+  an imported external package is unread whatever a project function is called, and in credential mode a store or session read named like one is never taken as a project call. A
   CSRF library of `watch.flows.csrf` suppresses only on the route's own chain, not conditional, with a config that leaves no route
   out (a `Next`, `Skipper` or `Skip` key, or a config the scanner cannot read at the call site -- a variable, a helper, another
-  file -- keeps the finding at `REVIEW`; no config argument or a literal without those keys is covered) and not on a wrapper
+  file -- keeps the finding at `REVIEW` for the `WithConfig` constructors and the fiber and gin-csrf CSRF and fiber limiter
+  packages; no config argument or a literal without those keys is covered) and not on a wrapper
   that the router is also served without; a middleware named like CSRF that is not in the table, a chain the scanner could not
   resolve, or a CSRF library used where the scanner cannot place it keeps the finding at `REVIEW`.
 - **GO-DES-001** (medium) -- a state-changing route (any method: `REVIEW`) whose path segments or handler name hold a whole word of
@@ -574,8 +576,12 @@ of `limiters` (an import path matching every major version, or an import path, `
   `REVIEW` keeps `medium`.
 - Known gaps (round 3): a limit so high that it blocks nothing is silent; a lookup string joined from a literal and an expression
   (`"header:Authorization," + x`) reads only the first literal; a config wrapped in a helper that sets the credential source reads
-  as the plain config; a receiver named `c` on a controller hides its `c.dec.Decode(r, &f)` as a context method; gin paths with no
+  as the plain config; gin paths with no
   leading slash read as unresolved (`REVIEW`); a limiter or CSRF middleware built into a variable and registered later is `REVIEW`.
+- Known gaps (round 4 minors): a framework context in an untyped variable (`ctx := wrap()`) is dropped when a closure of the same
+  function declares `ctx context.Context`; `rc := c.Context()` (fiber v2) then `render.Decode(rc, &f)` is silent; `nosurf.NewPure`
+  passed as a value is `REVIEW`; a wrapped literal (`csrf.New(withDefaults(csrf.Config{...}))`) reads as the plain config; ulule
+  `mgin.WithExcludedKey(func...)` is not taken as a skip option.
 - Known gaps: the form-read search follows the handler's callees by name (three levels), not through interfaces or function
   values; the config of a catalog middleware is read only at its own call site (or, for gin-jwt, from the one `GinJWTMiddleware`
   literal of the file); the catalog has no gin-jwt v3 row, so v3 is `unknown` whatever its table row says; HTTP Basic is `REVIEW`
