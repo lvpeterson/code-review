@@ -378,7 +378,8 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
   their own handler gives no finding. A server whose handler cannot be resolved (a variable of unknown type, or an
   `http.Server` built in one file and started in another) makes the import `REVIEW`. gin `pprof.Register`, echo-pprof and the fiber pprof middleware are medium.
 - **GO-CFG-004** (medium, always `REVIEW`) -- `http.ListenAndServe`, or an `http.Server` with an `Addr` that the same file
-  starts (no `Addr`, or an empty one, means all interfaces), on a non-loopback or unreadable address, in a module that sets cookies or has a `protected` route. No finding when
+  starts (no `Addr`, or an empty one, means all interfaces), on a non-loopback or unreadable address, in a module that sets cookies or has a `protected` route. A literal that no plain start by its own variable name is matched to is `REVIEW` low
+  ("start not matched to this server"), unless TLS starts it by its own name. No finding when
   a deployment file mentions `ingress`, `tls:`, `certificate`, `traefik` or `nginx`. gin `Run`, echo `Start` and fiber
   `Listen` are not looked at.
 - **GO-CFG-005** (low) -- a module that renders HTML (`html/template` `Execute`, `ExecuteTemplate`, gin `HTML`, fiber
@@ -394,7 +395,7 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
   A timeout from a variable or a config field is `REVIEW` (low: check that its default is non-zero); a constant 0 is a
   finding. A field assigned on a server that is a function parameter or receiver (`srv.TLSConfig = c`) is not a
   construction: it is judged at the construction in each caller of the function (read from the source): a literal there is judged on its own
-  (no second finding), `new(http.Server)` or a zero-value variable is a finding, and a call the scanner cannot find or
+  (no second finding); when every caller builds a safe literal the field assignment is `REVIEW` low (the callers appear to set timeouts, but the scanner cannot prove the server passed in is that one), `new(http.Server)` or a zero-value variable is a finding, and a call the scanner cannot find or
   follow is `REVIEW` low, whatever else the module builds. A plain `ListenAndServe` on a parameter is mapped to the
   variable each caller passes; a parameter that cannot be mapped keeps every literal in the module reportable. `ListenAndServeTLS` and `ServeTLS` are never GO-CFG-004. With two servers only the unsafe one is reported. A fiber `Config` (or `fiber.New()`
   with no config) with `ReadTimeout` zero or absent is low and `REVIEW`.

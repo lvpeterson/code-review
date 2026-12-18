@@ -665,7 +665,7 @@ def _param_scene(tmp_path, literal_fields=None, literal_src="ReadHeaderTimeout: 
 
 def test_b1_a_tls_config_assigned_on_a_server_parameter_built_by_a_safe_constructor_is_not_reported(tmp_path):
     fs = _run(_param_scene(tmp_path, {"ReadHeaderTimeout": _SECURE}, caller="\nfunc a() {\n\tharden(newServer())\n}\n"))
-    none_at(fs, "main.go", 6)
+    one(fs, "main.go", 6, "GO-RES-001", "REVIEW", "low")
     none_at(fs, "main.go", 10)
 
 
@@ -781,10 +781,10 @@ def test_c1_a_parameter_server_built_as_a_zero_value_is_reported_whatever_else_t
     one(_c1_scene(tmp_path, body), "main.go", 6, "GO-RES-001", None, "medium")
 
 
-def test_c1_a_parameter_server_built_by_a_literal_with_a_timeout_in_the_caller_is_safe(tmp_path):
+def test_c1_a_parameter_server_built_by_a_literal_with_a_timeout_in_the_caller_is_review_low(tmp_path):
     comp = _fcomp("main.go", 10, {"ReadHeaderTimeout": _SECURE}, "s", "literal", "main.a")
     fs = _c1_scene(tmp_path, "\ts := &http.Server{ReadHeaderTimeout: 5 * time.Second}\n\tharden(s)", [comp])
-    none_at(fs, "main.go", 6, "GO-RES-001")
+    one(fs, "main.go", 6, "GO-RES-001", "REVIEW", "low")
     none_at(fs, "main.go", 10, "GO-RES-001")
 
 
@@ -828,7 +828,7 @@ def test_c2_a_literal_that_is_not_the_one_passed_in_is_not_a_plain_listener(tmp_
              _fcomp("main.go", 11, {"Addr": _v('":443"', ":443")}, "sec", "literal", "main.main")]
     body = "\tplain := &http.Server{Addr: \":80\"}\n\tsec := &http.Server{Addr: \":443\"}\n\tserve(sec)"
     fs = _c2_scene(tmp_path, body, comps)
-    none_at(fs, "main.go", 10, "GO-CFG-004")
+    one(fs, "main.go", 10, "GO-CFG-004", "REVIEW", "low")
     one(fs, "main.go", 11, "GO-CFG-004", "REVIEW", "medium")
 
 
@@ -885,3 +885,38 @@ def test_rv_c_c_plain_listener_started_through_an_alias_of_the_literal_is_report
     comps = [_fcomp("main.go", 6, {"Addr": _v('":80"', ":80")}, "srv", "literal", "main.main")]
     funcs = [_fn("main.go", "main", 5, 9, "func main() {")]
     one(_run(_scene(tmp_path, {"main.go": src}, calls, comps, funcs=funcs)), "main.go", 6, "GO-CFG-004", "REVIEW", "medium")
+
+
+# rv2: the two unproven shapes of noiseC-B3-check.md, lowered to REVIEW low instead of silent
+def test_rv2_a_safe_caller_whose_server_is_reassigned_to_a_zero_alias_is_review_low_at_the_field_assignment(tmp_path):
+    comp = _fcomp("main.go", 10, {"ReadHeaderTimeout": _SECURE}, "s", "literal", "main.a")
+    body = "\ts := &http.Server{ReadHeaderTimeout: 5 * time.Second}\n\tz := new(http.Server)\n\ts = z\n\tharden(s)"
+    fs = _c1_nested(tmp_path, body, [comp])
+    one(fs, "main.go", 6, "GO-RES-001", "REVIEW", "low")
+    none_at(fs, "main.go", 10, "GO-RES-001")
+
+
+def test_rv2_b_plain_start_on_another_literal_name_leaves_this_literal_review_low(tmp_path):
+    src = _HTTP + ("func main() {\n\tsrv := &http.Server{Addr: \":80\"}\n\tother := &http.Server{Addr: \":8080\"}\n"
+                   "\tother = srv\n\tother.ListenAndServe()\n}\n")
+    calls = [_COOKIE, _call("main.go", 9, "net/http", "Server", "ListenAndServe")]
+    calls[1]["function"] = "main.main"
+    comps = [_fcomp("main.go", 6, {"Addr": _v('":80"', ":80")}, "srv", "literal", "main.main"),
+             _fcomp("main.go", 7, {"Addr": _v('":8080"', ":8080")}, "other", "literal", "main.main")]
+    fs = _run(_scene(tmp_path, {"main.go": src}, calls, comps, funcs=[_fn("main.go", "main", 5, 10, "func main() {")]))
+    one(fs, "main.go", 6, "GO-CFG-004", "REVIEW", "low")
+    one(fs, "main.go", 7, "GO-CFG-004", "REVIEW", "medium")
+
+
+def test_rv2_b_a_literal_started_only_by_tls_on_another_name_is_review_low(tmp_path):
+    src = _HTTP + ("func main() {\n\tsec := &http.Server{Addr: \":443\"}\n\tplain := &http.Server{Addr: \":80\"}\n"
+                   "\tx := sec\n\tx.ListenAndServeTLS(\"\", \"\")\n\tplain.ListenAndServe()\n}\n")
+    calls = [_COOKIE, _call("main.go", 9, "net/http", "Server", "ListenAndServeTLS"),
+             _call("main.go", 10, "net/http", "Server", "ListenAndServe")]
+    for c in calls[1:]:
+        c["function"] = "main.main"
+    comps = [_fcomp("main.go", 6, {"Addr": _v('":443"', ":443")}, "sec", "literal", "main.main"),
+             _fcomp("main.go", 7, {"Addr": _v('":80"', ":80")}, "plain", "literal", "main.main")]
+    fs = _run(_scene(tmp_path, {"main.go": src}, calls, comps, funcs=[_fn("main.go", "main", 5, 11, "func main() {")]))
+    one(fs, "main.go", 6, "GO-CFG-004", "REVIEW", "low")
+    one(fs, "main.go", 7, "GO-CFG-004", "REVIEW", "medium")

@@ -532,6 +532,12 @@ def _module_has_listener(model: GoModel, mod: str) -> bool:
 _TLS_PROXY_WORDS = ("ingress", "tls:", "certificate", "traefik", "nginx")
 
 
+def _tls_on_own_name(model: GoModel, lit: CompositeFact) -> bool:
+    """True when the literal's own variable is the receiver of a ``ListenAndServeTLS`` call in its file."""
+    return any(c.pkg == "net/http" and c.recv == "Server" and c.name == "ListenAndServeTLS" and c.file == lit.file
+               and _receiver(model, c) == lit.var for c in model.facts.calls)
+
+
 def _check_plaintext(model: GoModel) -> list[Finding]:
     if any(w in t.lower() for t in _repo_texts(model) for w in _TLS_PROXY_WORDS):
         return []
@@ -549,12 +555,20 @@ def _check_plaintext(model: GoModel) -> list[Finding]:
             triggers.add(_module(model, rf.file))
     out: list[Finding] = []
 
-    def report(fact, v: Value | None) -> None:
+    def report(fact, v: Value | None, unmatched: bool = False) -> None:
         a = "public" if v is None else _addr(v)
         if a in ("loopback", "local") or _module(model, fact.file) not in triggers:
             return
         what = ("on all interfaces or a public address" if a == "public" else
                 "on an address the scanner cannot read")
+        if unmatched:                                   # no plain start is matched to this server by its own name
+            out.append(watch.finding(
+                "GO-CFG-004", "low", "Plain HTTP listener",
+                f"A server literal that listens for plain HTTP {what} sits in a module that sets cookies or has routes "
+                "behind authentication, but its start is not matched to this server: no start by its own variable name "
+                "was found (start not matched to this server). It may be started another way. Check that it is not "
+                "served in clear text. It is REVIEW because the start cannot be proven.", fact, REVIEW))
+            return
         out.append(watch.finding(
             "GO-CFG-004", "medium", "Plain HTTP listener",
             f"The server listens for plain HTTP {what} in a module that sets cookies or has routes behind "
@@ -599,14 +613,17 @@ def _check_plaintext(model: GoModel) -> list[Finding]:
         recvs = set(plain.get(g.first.file, ())) | mapped.get(mod, set())
         if mod in unmapped:
             recvs.add(None)
+        unmatched = False
         if None not in recvs and g.first.var and g.first.var not in recvs:
-            continue                                    # this server is started another way (ListenAndServeTLS ...)
+            if g.first.origin != "literal" or _tls_on_own_name(model, g.first):
+                continue                                # a field set elsewhere, or started by TLS on its own name
+            unmatched = True                            # no plain start by its own name: REVIEW low
         if _is_param_group(model, g):
             kinds = _param_servers(model, g)
             if "zero" not in kinds and "unknown" not in kinds:
                 continue                                # a field set on a server built by a literal: judged there
         got = g.fields.get("Addr")                      # no Addr: the server listens on all interfaces (":http")
-        report(got[1] if got else g.first, got[0] if got else None)
+        report(got[1] if got else g.first, got[0] if got else None, unmatched)
     return out
 
 
@@ -980,14 +997,18 @@ def _check_server_timeouts(model: GoModel) -> list[Finding]:
             why = "the timeout comes from configuration, so check that its default is non-zero"
         elif _is_param_group(model, g) and not any(s == "zero" for _, s, _, _ in ts):
             kinds = _param_servers(model, g)
-            if "zero" not in kinds and "unknown" not in kinds:
+            if "zero" not in kinds and "unknown" not in kinds and not all(k == "safe" for k in kinds):
                 continue                                # built by a literal in each caller: judged there
             if "zero" in kinds:
                 conf, fact = _surely(g.first, model), g.first
                 why = "the server was built as a zero value by a caller, which the scanner read from the source"
-            else:
+            elif "unknown" in kinds:
                 conf, fact, severity = REVIEW, g.first, "low"
                 why = "the server is a parameter and the scanner found no call that builds it"
+            else:
+                conf, fact, severity = REVIEW, g.first, "low"
+                why = ("the callers appear to set timeouts, but the scanner cannot prove the server passed in is "
+                       "that one")
         else:
             zeros = [t for t in ts if t[1] == "zero"]
             if zeros:
