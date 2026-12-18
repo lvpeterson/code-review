@@ -23,6 +23,7 @@ from languages.go.tables import load_tables
 
 APPS = Path(__file__).parent / "fixtures" / "go" / "apps"
 FLOW_RULES = {"GO-CSRF-001", "GO-DES-001"}
+NOTE = "a limiter or CAPTCHA check appears to be used; check that it blocks the request"
 
 PRELUDE = '''package main
 
@@ -191,6 +192,16 @@ func realLimit() gin.HandlerFunc {
 	}
 }
 '''
+
+
+def table_limiter(facts):
+    """Make every reference to ``realLimit`` the middleware of a limiter package of the table (what a library middleware looks like)."""
+    def lib(m):
+        return replace(m, function=None, behaviour="unknown", import_path="github.com/go-chi/httprate", symbol="LimitByIP") \
+            if m.name == "realLimit" else m
+    facts.routes = [replace(r, middleware=[lib(m) for m in r.middleware]) for r in facts.routes]
+    facts.routers = {k: replace(r, middleware=[lib(m) for m in r.middleware]) for k, r in facts.routers.items()}
+    facts.middleware_uses = [replace(u, middleware=lib(u.middleware)) for u in facts.middleware_uses]
 
 
 def _typed(facts):
@@ -498,7 +509,7 @@ def test_csrf_name_resolved_facts_are_review(tmp_path):
     assert conf(got, "GO-CSRF-001", "/web/profile") == "REVIEW"
 
 
-def test_csrf_a_catalog_header_auth_is_not_reported(tmp_path):
+def test_csrf_a_catalog_basic_auth_is_review(tmp_path):
     def catalog(facts):
         facts.middleware_uses = [
             replace(u, middleware=replace(u.middleware, name="BasicAuth", function=None, behaviour=None,
@@ -509,7 +520,8 @@ def test_csrf_a_catalog_header_auth_is_not_reported(tmp_path):
         web.Use(sessionAuth())
         web.POST("/profile", saveForm)
     ''', edit=catalog)
-    absent(got, "GO-CSRF-001", "/web/profile")
+    assert conf(got, "GO-CSRF-001", "/web/profile") == "REVIEW"
+    assert "Basic" in got[("GO-CSRF-001", "/web/profile")].description
 
 
 # -- GO-DES-001 ----------------------------------------------------------------------------------------------------------
@@ -553,13 +565,19 @@ def test_des_a_limiter_in_the_chain_suppresses(tmp_path):
         lim := r.Group("/lim")
         lim.Use(realLimit())
         lim.POST("/login", login)
-    ''', imports=RATE_IMPORT, extra=LIMITER)
+    ''', imports=RATE_IMPORT, extra=LIMITER, edit=table_limiter)
     absent(got, "GO-DES-001", "/lim/login")
 
 
 def test_des_a_limiter_on_the_route_itself_suppresses(tmp_path):
-    got = run(tmp_path, 'r.POST("/login", realLimit(), login)', imports=RATE_IMPORT, extra=LIMITER)
+    got = run(tmp_path, 'r.POST("/login", realLimit(), login)', imports=RATE_IMPORT, extra=LIMITER, edit=table_limiter)
     absent(got, "GO-DES-001", "/login")
+
+
+def test_des_a_project_middleware_that_checks_a_limiter_is_review_not_silent(tmp_path):
+    got = run(tmp_path, 'r.POST("/login", realLimit(), login)', imports=RATE_IMPORT, extra=LIMITER)
+    assert conf(got, "GO-DES-001", "/login") == "REVIEW"
+    assert NOTE in got[("GO-DES-001", "/login")].description
 
 
 def test_des_a_limiter_elsewhere_in_the_module_but_not_in_the_chain_is_review(tmp_path):
@@ -568,7 +586,7 @@ def test_des_a_limiter_elsewhere_in_the_module_but_not_in_the_chain_is_review(tm
         lim.Use(realLimit())
         lim.POST("/login", login)
         r.POST("/register", login)
-    ''', imports=RATE_IMPORT, extra=LIMITER)
+    ''', imports=RATE_IMPORT, extra=LIMITER, edit=table_limiter)
     absent(got, "GO-DES-001", "/lim/login")
     assert conf(got, "GO-DES-001", "/register") == "REVIEW"
 
@@ -580,7 +598,7 @@ def test_des_a_limiter_applied_conditionally_is_review(tmp_path):
         lim := r.Group("/lim")
         lim.Use(realLimit())
         lim.POST("/login", login)
-    ''', imports=RATE_IMPORT, extra=LIMITER, edit=conditional)
+    ''', imports=RATE_IMPORT, extra=LIMITER, edit=lambda f: (table_limiter(f), conditional(f)))
     assert conf(got, "GO-DES-001", "/lim/login") == "REVIEW"
 
 
@@ -602,7 +620,7 @@ def test_des_an_unreadable_middleware_in_the_chain_is_review(tmp_path):
     assert conf(got, "GO-DES-001", "/g/login") == "REVIEW"
 
 
-def test_des_a_captcha_package_verify_in_the_handler_suppresses(tmp_path):
+def test_des_a_captcha_package_verify_in_the_handler_is_review(tmp_path):
     got = run(tmp_path, 'r.POST("/checkout", checkout)', imports=CAPTCHA_IMPORT, extra='''
 func checkout(c *gin.Context) {
 	ok, _ := recaptcha.Confirm("ip", "token")
@@ -612,10 +630,11 @@ func checkout(c *gin.Context) {
 	}
 }
 ''')
-    absent(got, "GO-DES-001", "/checkout")
+    assert conf(got, "GO-DES-001", "/checkout") == "REVIEW"
+    assert NOTE in got[("GO-DES-001", "/checkout")].description
 
 
-def test_des_a_captcha_verify_endpoint_in_the_handler_suppresses(tmp_path):
+def test_des_a_captcha_verify_endpoint_in_the_handler_is_review(tmp_path):
     got = run(tmp_path, 'r.POST("/checkout", checkout)', extra='''
 func checkout(c *gin.Context) {
 	resp, err := http.PostForm("https://www.google.com/recaptcha/api/siteverify", nil)
@@ -625,10 +644,11 @@ func checkout(c *gin.Context) {
 	}
 }
 ''')
-    absent(got, "GO-DES-001", "/checkout")
+    assert conf(got, "GO-DES-001", "/checkout") == "REVIEW"
+    assert NOTE in got[("GO-DES-001", "/checkout")].description
 
 
-def test_des_a_captcha_verify_one_callee_down_suppresses(tmp_path):
+def test_des_a_captcha_verify_one_callee_down_is_review(tmp_path):
     got = run(tmp_path, 'r.POST("/checkout", checkout)', imports=CAPTCHA_IMPORT, extra='''
 func checkout(c *gin.Context) {
 	if !human(c) {
@@ -641,7 +661,8 @@ func human(c *gin.Context) bool {
 	return ok
 }
 ''')
-    absent(got, "GO-DES-001", "/checkout")
+    assert conf(got, "GO-DES-001", "/checkout") == "REVIEW"
+    assert NOTE in got[("GO-DES-001", "/checkout")].description
 
 
 def test_des_a_captcha_function_whose_body_does_not_verify_is_review(tmp_path):
@@ -755,7 +776,7 @@ def test_csrf_a_chain_whose_only_unknown_middleware_is_a_rate_limiter_has_no_cre
         lim := r.Group("/lim")
         lim.Use(realLimit())
         lim.POST("/login", login)
-    ''', imports=RATE_IMPORT, extra=LIMITER, edit=limiter_unknown)
+    ''', imports=RATE_IMPORT, extra=LIMITER, edit=lambda f: (table_limiter(f), limiter_unknown(f)))
     absent(got, "GO-CSRF-001", "/lim/login")
 
 
@@ -836,7 +857,7 @@ func tag() gin.HandlerFunc {
     assert conf(got, "GO-DES-001", "/g/login") == "REVIEW"
 
 
-def test_des_a_package_limiter_whose_denial_is_checked_in_the_handler_suppresses(tmp_path):
+def test_des_a_package_limiter_whose_denial_is_checked_in_the_handler_is_review(tmp_path):
     got = run(tmp_path, 'r.POST("/login", loginLim)', imports=RATE_IMPORT, extra='''
 var lim = rate.NewLimiter(1, 5)
 
@@ -847,10 +868,11 @@ func loginLim(c *gin.Context) {
 	}
 }
 ''')
-    absent(got, "GO-DES-001", "/login")
+    assert conf(got, "GO-DES-001", "/login") == "REVIEW"
+    assert NOTE in got[("GO-DES-001", "/login")].description
 
 
-def test_des_a_limiter_wait_with_a_checked_error_suppresses(tmp_path):
+def test_des_a_limiter_wait_with_a_checked_error_is_review(tmp_path):
     got = run(tmp_path, 'r.POST("/login", loginLim)', imports=RATE_IMPORT, extra='''
 var lim = rate.NewLimiter(1, 5)
 
@@ -861,10 +883,11 @@ func loginLim(c *gin.Context) {
 	}
 }
 ''')
-    absent(got, "GO-DES-001", "/login")
+    assert conf(got, "GO-DES-001", "/login") == "REVIEW"
+    assert NOTE in got[("GO-DES-001", "/login")].description
 
 
-def test_des_a_limiter_from_a_function_that_returns_one_suppresses(tmp_path):
+def test_des_a_limiter_from_a_function_that_returns_one_is_review(tmp_path):
     got = run(tmp_path, 'r.POST("/login", loginLim)', imports=RATE_IMPORT, extra='''
 func limiterFor(c *gin.Context) *rate.Limiter { return nil }
 
@@ -876,10 +899,11 @@ func loginLim(c *gin.Context) {
 	}
 }
 ''')
-    absent(got, "GO-DES-001", "/login")
+    assert conf(got, "GO-DES-001", "/login") == "REVIEW"
+    assert NOTE in got[("GO-DES-001", "/login")].description
 
 
-def test_des_a_limiter_parameter_whose_denial_is_checked_suppresses(tmp_path):
+def test_des_a_limiter_parameter_whose_denial_is_checked_is_review(tmp_path):
     got = run(tmp_path, 'r.POST("/login", loginLim)', imports=RATE_IMPORT, extra='''
 func loginLim(c *gin.Context) {
 	guard(rate.NewLimiter(1, 5), c)
@@ -892,8 +916,7 @@ func guard(l *rate.Limiter, c *gin.Context) {
 	}
 }
 ''')
-    # the limit sits in a callee: not tied to every request by the scanner, so REVIEW and never a silent skip of a proof it cannot make
-    assert (("GO-DES-001", "/login") not in got) or got[("GO-DES-001", "/login")].confidence == "REVIEW"
+    assert conf(got, "GO-DES-001", "/login") == "REVIEW"
 
 
 # -- I2: a limiter match never removes a credential --------------------------------------------------------------------------
@@ -1043,7 +1066,7 @@ func checkout(c *gin.Context) {
     assert conf(got, "GO-DES-001", "/checkout") == "REVIEW"
 
 
-def test_des_a_dchest_verify_string_with_a_checked_result_suppresses(tmp_path):
+def test_des_a_dchest_verify_string_with_a_checked_result_is_review(tmp_path):
     got = run(tmp_path, 'r.POST("/checkout", checkout)', imports=DCHEST_IMPORT, extra='''
 func checkout(c *gin.Context) {
 	if !captcha.VerifyString("id", "digits") {
@@ -1052,10 +1075,11 @@ func checkout(c *gin.Context) {
 	}
 }
 ''')
-    absent(got, "GO-DES-001", "/checkout")
+    assert conf(got, "GO-DES-001", "/checkout") == "REVIEW"
+    assert NOTE in got[("GO-DES-001", "/checkout")].description
 
 
-def test_des_a_verify_method_on_a_value_built_from_the_captcha_package_suppresses(tmp_path):
+def test_des_a_verify_method_on_a_value_built_from_the_captcha_package_is_review(tmp_path):
     got = run(tmp_path, 'r.POST("/checkout", checkout)', imports=EZZ_IMPORT, extra='''
 func checkout(c *gin.Context) {
 	cp, _ := recaptcha.NewReCAPTCHA("secret", recaptcha.V3, 10)
@@ -1066,7 +1090,8 @@ func checkout(c *gin.Context) {
 	}
 }
 ''')
-    absent(got, "GO-DES-001", "/checkout")
+    assert conf(got, "GO-DES-001", "/checkout") == "REVIEW"
+    assert NOTE in got[("GO-DES-001", "/checkout")].description
 
 
 # -- I5: a verify URL counts only as the argument of an outbound call --------------------------------------------------------
@@ -1090,7 +1115,7 @@ func checkout(c *gin.Context) {
     assert conf(got, "GO-DES-001", "/checkout") is None
 
 
-def test_des_a_verify_url_held_in_a_constant_used_as_a_request_suppresses(tmp_path):
+def test_des_a_verify_url_held_in_a_constant_used_as_a_request_is_review(tmp_path):
     got = run(tmp_path, 'r.POST("/checkout", checkout)', extra='''
 const verifyURL = "https://www.google.com/recaptcha/api/siteverify"
 
@@ -1102,7 +1127,8 @@ func checkout(c *gin.Context) {
 	}
 }
 ''')
-    absent(got, "GO-DES-001", "/checkout")
+    assert conf(got, "GO-DES-001", "/checkout") == "REVIEW"
+    assert NOTE in got[("GO-DES-001", "/checkout")].description
 
 
 def test_des_a_verify_request_whose_result_is_ignored_is_review(tmp_path):
@@ -1147,7 +1173,7 @@ func checkout(c *gin.Context) {
     assert conf(got, "GO-DES-001", "/checkout") == "REVIEW"
 
 
-def test_des_a_method_called_on_a_value_of_the_type_that_verifies_suppresses(tmp_path):
+def test_des_a_method_called_on_a_value_of_the_type_that_verifies_is_review(tmp_path):
     got = run(tmp_path, 'r.POST("/checkout", checkout)', imports=CAPTCHA_IMPORT, extra=CAP_TYPE + '''
 func checkout(c *gin.Context) {
 	var cp Cap
@@ -1156,10 +1182,11 @@ func checkout(c *gin.Context) {
 	}
 }
 ''')
-    absent(got, "GO-DES-001", "/checkout")
+    assert conf(got, "GO-DES-001", "/checkout") == "REVIEW"
+    assert NOTE in got[("GO-DES-001", "/checkout")].description
 
 
-def test_des_a_method_called_on_a_value_of_another_known_type_is_a_definite_finding(tmp_path):
+def test_des_a_method_called_on_a_value_of_another_known_type_is_review_the_name_is_all_the_scanner_ties(tmp_path):
     got = run(tmp_path, 'r.POST("/checkout", checkout)', imports=CAPTCHA_IMPORT, extra=CAP_TYPE + '''
 type Hasher struct{}
 
@@ -1170,7 +1197,7 @@ func checkout(c *gin.Context) {
 	}
 }
 ''')
-    assert conf(got, "GO-DES-001", "/checkout") is None
+    assert conf(got, "GO-DES-001", "/checkout") == "REVIEW"
 
 
 def test_des_a_verified_callee_whose_result_is_dropped_is_review(tmp_path):
@@ -1300,9 +1327,9 @@ def test_csrf_echo_jwt_with_no_token_source_uses_the_header_default(tmp_path):
     absent(got, "GO-CSRF-001", "/web/p")
 
 
-def test_csrf_echo_jwt_default_constructor_is_a_header(tmp_path):
+def test_csrf_echo_jwt_default_constructor_is_review_its_default_is_not_documented(tmp_path):
     got = _jwt_route(tmp_path, "echojwt.JWT(key)", ECHOJWT_IMPORT)
-    absent(got, "GO-CSRF-001", "/web/p")
+    assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
 
 
 @pytest.mark.parametrize("lookup", ["cookie:jwt", "header:Authorization,cookie:jwt", "cookie:jwt,header:Authorization"])
@@ -1320,14 +1347,14 @@ def test_csrf_echo_jwt_with_a_config_the_scanner_cannot_read_is_review(tmp_path,
     assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
 
 
-def test_csrf_a_catalog_middleware_in_a_file_that_mentions_a_cookie_proves_nothing_either_way(tmp_path):
+def test_csrf_gin_basic_auth_is_review(tmp_path):
     def catalog(facts):
         facts.middleware_uses = [
             replace(u, middleware=replace(u.middleware, name="BasicAuth", function=None, behaviour=None,
                                           import_path="github.com/gin-gonic/gin", symbol="BasicAuth"))
             if u.middleware.name == "sessionAuth" else u for u in facts.middleware_uses]
     got = run(tmp_path, WEB_FORM, edit=catalog)
-    absent(got, "GO-CSRF-001", "/web/profile")
+    assert conf(got, "GO-CSRF-001", "/web/profile") == "REVIEW"
 
 
 def test_csrf_a_catalog_row_with_no_known_default_is_review(tmp_path):
@@ -1482,3 +1509,370 @@ def test_des_an_unresolved_path_with_a_flow_word_is_review(tmp_path):
 def test_des_an_unresolved_path_with_no_flow_word_is_not_reported(tmp_path):
     got = run(tmp_path, 'r.POST(prefix+"/x", viewer)')
     assert not [k for k in got if k[0] == "GO-DES-001"]
+
+
+# =====================================================================================================================
+# Fix round 2: evidence that cannot be proven lowers a finding to REVIEW (D1, D2, D3, N1, N6, N7, N8)
+# =====================================================================================================================
+def _lib(import_path, symbol, name=None):
+    """An edit that makes the session auth middleware the library middleware ``import_path#symbol``."""
+    def edit(facts):
+        facts.middleware_uses = [
+            replace(u, middleware=replace(u.middleware, name=name or symbol, function=None, behaviour="denies",
+                                          import_path=import_path, symbol=symbol))
+            if u.middleware.name == "sessionAuth" else u for u in facts.middleware_uses]
+    return edit
+
+
+def _credential_rows():
+    return load_tables().watch["flows"]["credentials"]
+
+
+# -- D1: a documented default needs a recorded source and version ------------------------------------------------------------
+def test_every_credential_row_with_a_header_default_records_its_source_and_version():
+    rows = [r for r in _credential_rows() if r["default"] == "header"]
+    assert rows
+    for r in rows:
+        assert r.get("source") and r.get("verified"), r
+        assert all(v.startswith("v") for v in r["verified"]), r
+
+
+GINJWT = '\nvar mw = &jwt.GinJWTMiddleware{Realm: "x"}\n'
+
+
+@pytest.mark.parametrize("path,silent", [("github.com/appleboy/gin-jwt/v2", True), ("github.com/appleboy/gin-jwt/v3", False),
+                                         ("github.com/appleboy/gin-jwt/v4", False), ("github.com/appleboy/gin-jwt", False)])
+def test_csrf_gin_jwt_default_is_proven_for_the_checked_major_only(tmp_path, path, silent):
+    got = run(tmp_path, WEB_FORM, edit=_lib(path, "MiddlewareFunc"), extra=GINJWT)
+    if silent:
+        absent(got, "GO-CSRF-001", "/web/profile")
+    else:
+        assert conf(got, "GO-CSRF-001", "/web/profile") == "REVIEW"
+
+
+@pytest.mark.parametrize("imp,use,silent", [
+    ('echojwt "github.com/labstack/echo-jwt/v4"', "echojwt.WithConfig(echojwt.Config{SigningKey: k})", True),
+    ('echojwt "github.com/labstack/echo-jwt/v5"', "echojwt.WithConfig(echojwt.Config{SigningKey: k})", False),
+    ('echojwt "github.com/labstack/echo-jwt"', "echojwt.WithConfig(echojwt.Config{SigningKey: k})", False),
+    ('"github.com/labstack/echo/v4/middleware"', "middleware.KeyAuth(fn)", True),
+    ('"github.com/labstack/echo/v4/middleware"', "middleware.KeyAuthWithConfig(middleware.KeyAuthConfig{Validator: fn})", True),
+    ('"github.com/labstack/echo/v5/middleware"', "middleware.KeyAuth(fn)", False),
+    ('"github.com/labstack/echo/v4/middleware"', "middleware.JWT(k)", False),
+    ('"github.com/labstack/echo/v4/middleware"', "middleware.JWTWithConfig(middleware.JWTConfig{SigningKey: k})", False),
+    ('jwtware "github.com/gofiber/contrib/jwt"', "jwtware.New(jwtware.Config{SigningKey: k})", True),
+    ('jwtware "github.com/gofiber/contrib/jwt/v2"', "jwtware.New(jwtware.Config{SigningKey: k})", False),
+    ('"github.com/gofiber/fiber/v2/middleware/keyauth"', "keyauth.New(keyauth.Config{Validator: fn})", True),
+    ('"github.com/gofiber/fiber/v3/middleware/keyauth"', "keyauth.New(keyauth.Config{Validator: fn})", False),
+])
+def test_csrf_a_documented_header_default_is_proof_only_for_a_checked_major_of_a_row_with_a_source(tmp_path, imp, use, silent):
+    got = _jwt_route(tmp_path, use, "\t" + imp + "\n")
+    if silent:
+        absent(got, "GO-CSRF-001", "/web/p")
+    else:
+        assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
+
+
+def test_csrf_an_unverified_row_with_a_header_source_written_at_the_call_site_is_still_proven(tmp_path):
+    got = _jwt_route(tmp_path, 'middleware.JWTWithConfig(middleware.JWTConfig{TokenLookup: "header:Authorization"})',
+                     '\t"github.com/labstack/echo/v4/middleware"\n')
+    absent(got, "GO-CSRF-001", "/web/p")
+
+
+# -- D2: HTTP Basic is not a header-only proof ------------------------------------------------------------------------------
+@pytest.mark.parametrize("path,symbol", [
+    ("github.com/gin-gonic/gin", "BasicAuth"), ("github.com/gin-gonic/gin", "BasicAuthForRealm"),
+    ("github.com/labstack/echo/v4/middleware", "BasicAuth"), ("github.com/labstack/echo/v4/middleware", "BasicAuthWithConfig"),
+    ("github.com/go-chi/chi/v5/middleware", "BasicAuth"), ("github.com/gofiber/fiber/v2/middleware/basicauth", "New")])
+def test_csrf_basic_auth_rows_are_review_with_that_reason(tmp_path, path, symbol):
+    got = run(tmp_path, WEB_FORM, edit=_lib(path, symbol))
+    assert conf(got, "GO-CSRF-001", "/web/profile") == "REVIEW"
+    assert "Basic" in got[("GO-CSRF-001", "/web/profile")].description
+
+
+def test_csrf_a_project_middleware_that_calls_basic_auth_is_review(tmp_path):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(basicGate())
+        web.POST("/p", saveForm)
+    ''', extra='''
+func basicGate() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		u, p, ok := c.Request.BasicAuth()
+		if !ok || !check(u, p) {
+			c.AbortWithStatus(401)
+			return
+		}
+		c.Next()
+	}
+}
+''')
+    assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
+    assert "Basic" in got[("GO-CSRF-001", "/web/p")].description
+
+
+# -- D3: only a limiter middleware of the table on the chain suppresses; other evidence is REVIEW -----------------------------
+def test_des_a_checked_x_time_rate_call_is_review_low(tmp_path):
+    got = run(tmp_path, 'r.POST("/login", loginLim)', imports=RATE_IMPORT, extra='''
+var lim = rate.NewLimiter(1, 5)
+
+func loginLim(c *gin.Context) {
+	if !lim.Allow() {
+		c.AbortWithStatus(429)
+		return
+	}
+}
+''')
+    assert conf(got, "GO-DES-001", "/login") == "REVIEW"
+    assert NOTE in got[("GO-DES-001", "/login")].description
+
+
+@pytest.mark.parametrize("path,symbol", [
+    ("github.com/didip/tollbooth/v7", "LimitHandler"), ("github.com/go-chi/httprate", "LimitByIP"),
+    ("github.com/gofiber/fiber/v2/middleware/limiter", "New"), ("github.com/labstack/echo/v4/middleware", "RateLimiter"),
+    ("github.com/labstack/echo/v4/middleware", "RateLimiterWithConfig"),
+    ("github.com/ulule/limiter/v3/drivers/middleware/gin", "NewMiddleware"),
+    ("github.com/throttled/throttled/v2", "RateLimit"), ("github.com/sethvargo/go-limiter/httplimit", "NewMiddleware")])
+def test_des_a_table_limiter_middleware_on_the_chain_is_silent(tmp_path, path, symbol):
+    def edit(facts):
+        facts.middleware_uses = [replace(u, middleware=replace(u.middleware, name=symbol, function=None, behaviour="unknown",
+                                                               import_path=path, symbol=symbol))
+                                 if u.middleware.name == "realLimit" else u for u in facts.middleware_uses]
+    got = run(tmp_path, '''
+        g := r.Group("/g")
+        g.Use(realLimit())
+        g.POST("/login", login)
+    ''', imports=RATE_IMPORT, extra=LIMITER, edit=edit)
+    absent(got, "GO-DES-001", "/g/login")
+
+
+def test_des_a_store_lookup_next_to_a_limiter_import_is_review_not_a_proven_limit(tmp_path):
+    got = run(tmp_path, 'r.POST("/login", loginLookup)', imports=RATE_IMPORT, extra='''
+var store = newStore()
+
+func loginLookup(c *gin.Context) {
+	u, err := store.Get(c, c.PostForm("email"))
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	_ = u
+}
+''')
+    assert conf(got, "GO-DES-001", "/login") == "REVIEW"
+
+
+@pytest.mark.parametrize("cond", ["cfg.RateLimit && !lim.Allow()", "!lim.Allow() || skip"])
+def test_des_a_limiter_in_a_compound_condition_is_review(tmp_path, cond):
+    got = run(tmp_path, 'r.POST("/login", loginLim)', imports=RATE_IMPORT, extra=f'''
+var lim = rate.NewLimiter(1, 5)
+
+func loginLim(c *gin.Context) {{
+	if {cond} {{
+		c.AbortWithStatus(429)
+		return
+	}}
+}}
+''')
+    assert conf(got, "GO-DES-001", "/login") == "REVIEW"
+
+
+def test_des_a_gin_middleware_that_returns_without_abort_is_review(tmp_path):
+    got = run(tmp_path, '''
+        g := r.Group("/g")
+        g.Use(softLimit())
+        g.POST("/login", login)
+    ''', imports=RATE_IMPORT, extra='''
+var lim = rate.NewLimiter(1, 5)
+
+func softLimit() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !lim.Allow() {
+			c.JSON(429, nil)
+			return
+		}
+		c.Next()
+	}
+}
+''')
+    assert conf(got, "GO-DES-001", "/g/login") == "REVIEW"
+
+
+def test_des_a_captcha_whose_error_only_is_checked_is_review(tmp_path):
+    got = run(tmp_path, 'r.POST("/checkout", checkout)', imports=CAPTCHA_IMPORT, extra='''
+func checkout(c *gin.Context) {
+	_, err := recaptcha.Confirm("ip", "t")
+	if err != nil {
+		return
+	}
+}
+''')
+    assert conf(got, "GO-DES-001", "/checkout") == "REVIEW"
+
+
+def test_des_a_captcha_init_and_a_gorm_limit_stay_definite(tmp_path):
+    got = run(tmp_path, 'r.POST("/checkout", checkout)', imports=CAPTCHA_IMPORT + SYNC_IMPORT, extra='''
+func checkout(c *gin.Context) {
+	recaptcha.Init("key")
+	var wg sync.WaitGroup
+	wg.Wait()
+}
+''')
+    assert conf(got, "GO-DES-001", "/checkout") is None
+
+
+# -- N1: the config of this middleware, not of the first call of the same name --------------------------------------------------
+FIBER_JWT = '\tjwtware "github.com/gofiber/contrib/jwt"\n\t"github.com/gofiber/fiber/v2/middleware/logger"\n'
+FIBER_COOKIE = 'jwtware.New(jwtware.Config{TokenLookup: "cookie:jwt"})'
+FIBER_HEADER = 'jwtware.New(jwtware.Config{TokenLookup: "header:Authorization"})'
+
+
+@pytest.mark.parametrize("use,cookie", [
+    (f"logger.New(), {FIBER_COOKIE}", True), (f"{FIBER_COOKIE}, logger.New()", True),
+    (f"logger.New(logger.Config{{Format: \"x\"}}), {FIBER_COOKIE}", True),
+    (f"logger.New(), {FIBER_HEADER}", False), (f"{FIBER_HEADER}, logger.New()", False)])
+def test_csrf_the_config_read_is_the_one_of_this_middleware(tmp_path, use, cookie):
+    got = _jwt_route(tmp_path, use, FIBER_JWT)
+    if cookie:
+        assert conf(got, "GO-CSRF-001", "/web/p") is None
+    else:
+        absent(got, "GO-CSRF-001", "/web/p")
+
+
+@pytest.mark.parametrize("use", [f"{FIBER_HEADER}, {FIBER_COOKIE}", f"{FIBER_HEADER}, {FIBER_HEADER}"])
+def test_csrf_two_jwt_instances_on_one_line_cannot_be_told_apart_and_are_review(tmp_path, use):
+    got = _jwt_route(tmp_path, use, FIBER_JWT)
+    assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
+
+
+# -- N6: a path that is source text -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("path", ["loginPath", "cfg.LoginPath"])
+def test_des_a_path_that_is_a_variable_or_a_selector_is_review(tmp_path, path):
+    got = run(tmp_path, f"r.POST({path}, viewer)")
+    keys = [k for k in got if k[0] == "GO-DES-001"]
+    assert len(keys) == 1 and got[keys[0]].confidence == "REVIEW"
+
+
+def test_des_a_variable_path_with_a_flow_handler_is_review(tmp_path):
+    got = run(tmp_path, "r.POST(somePath, login)")
+    keys = [k for k in got if k[0] == "GO-DES-001"]
+    assert len(keys) == 1 and got[keys[0]].confidence == "REVIEW"
+
+
+# -- N7: a form read through a call the scanner has not read -----------------------------------------------------------------
+UNREAD_FORM = '''
+func saveDecoded(c *gin.Context) {
+	var f struct{ Name string }
+	%s
+	c.JSON(200, f)
+}
+'''
+
+
+@pytest.mark.parametrize("call", ["render.Decode(c.Request, &f)", "httpx.Parse(c.Request, &f)",
+                                  "render.DecodeForm(c.Request.Body, &f)"])
+def test_csrf_a_form_read_through_an_unread_library_call_is_review(tmp_path, call):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/p", saveDecoded)
+    ''', extra=UNREAD_FORM % call)
+    assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
+
+
+@pytest.mark.parametrize("call", ['render.JSON(c.Writer, c.Request, f)', 'db.Query(c.Request.Context(), "q")',
+                                  'log.Printf("%v", c.Request.URL)'])
+def test_csrf_a_call_known_not_to_read_a_form_keeps_a_json_handler_silent(tmp_path, call):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/p", saveDecoded)
+    ''', extra=UNREAD_FORM % call)
+    absent(got, "GO-CSRF-001", "/web/p")
+
+
+# -- N8: a cookie by name only ----------------------------------------------------------------------------------------------
+def test_csrf_a_store_lookup_of_a_header_token_is_not_a_cookie_read(tmp_path):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(storeToken())
+        web.POST("/p", saveForm)
+    ''', extra='''
+func storeToken() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		tok := c.GetHeader("Authorization")
+		u, err := tokenStore.Get(tok)
+		if err != nil || u == nil {
+			c.AbortWithStatus(401)
+			return
+		}
+		c.Next()
+	}
+}
+''')
+    absent(got, "GO-CSRF-001", "/web/p")
+
+
+def test_csrf_a_store_lookup_of_a_header_token_with_the_context_is_review_never_definite(tmp_path):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(storeToken())
+        web.POST("/p", saveForm)
+    ''', extra='''
+func storeToken() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		tok := c.GetHeader("Authorization")
+		u, err := a.userStore.Get(c, tok)
+		if err != nil || u == nil {
+			c.AbortWithStatus(401)
+			return
+		}
+		c.Next()
+	}
+}
+''')
+    assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
+
+
+def test_csrf_a_session_store_of_a_known_session_package_is_a_cookie(tmp_path):
+    model = _build(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(gorillaAuth())
+        web.POST("/p", saveForm)
+    ''', imports='\t"github.com/gorilla/sessions"\n', extra='''
+var store = sessions.NewCookieStore([]byte("k"))
+
+func gorillaAuth() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		s, err := store.Get(c.Request, "sid")
+		if err != nil || s == nil {
+			c.AbortWithStatus(401)
+			return
+		}
+		c.Next()
+	}
+}
+''')
+    ref = next(u.middleware for u in model.facts.middleware_uses if u.middleware.name == "gorillaAuth")
+    assert rules_flows._ref_kind(model, ref) == "cookie"
+
+
+def test_csrf_a_store_lookup_with_no_session_package_is_not_a_cookie_by_name(tmp_path):
+    model = _build(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(userAuth())
+        web.POST("/p", saveForm)
+    ''', extra='''
+func userAuth() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		tok := c.GetHeader("Authorization")
+		u, err := userStore.Get(tok)
+		if err != nil || u == nil {
+			c.AbortWithStatus(401)
+			return
+		}
+		c.Next()
+	}
+}
+''')
+    ref = next(u.middleware for u in model.facts.middleware_uses if u.middleware.name == "userAuth")
+    assert rules_flows._ref_kind(model, ref) == "header"

@@ -523,40 +523,47 @@ of `limiters` (an import path matching every major version, or an import path, `
   with no CSRF protection on its own resolved chain. A route is left out only on proof; evidence has three grades (proven, seen but
   not proven = `REVIEW`, absent).
   Credential kind: read from the denying middleware's body and the functions it calls. A cookie read makes it a cookie (also when a
-  header is read too, and also when the middleware is a limiter that reads one); a header needs proof: only header reads, and no call
-  that is handed the request, the context or a header map whose body the scanner does not read (that is `unknown`, `REVIEW`). A
-  library middleware reads what its row of `watch.flows.credentials` says: `header` only when the config at the call site resolves
-  and its token source is a header (a `TokenLookup`/`KeyLookup` literal with only `header:` entries), or resolves and names no source
-  and the documented default is a header; a `cookie:` entry is a cookie; a config from a variable, a helper or another file, a
-  non-literal lookup, a query/form/param source or a row with no entry is `REVIEW`. chi `jwtauth.Verifier` reads the header and the
-  `jwt` cookie, so it is a cookie; `jwtauth.Verify(ja, jwtauth.TokenFromHeader)` is a header, with `TokenFromCookie` a cookie, a custom
-  extractor `REVIEW`. A rate limiter that denies is not a credential check, but a limiter never removes a credential. An `unknown`
-  auth chain with a form read is `REVIEW`; with a handler read in full that reads no form it is not reported. A CSRF library of
-  `watch.flows.csrf` suppresses only on the route's own chain, not conditional and not on a wrapper that the router is also served
-  without; a middleware named like CSRF that is not in the table, a chain the scanner could not resolve, or a CSRF library used where
-  the scanner cannot place it keeps the finding at `REVIEW`.
+  header is read too); a store or session lookup named like one (`store.Get`) is a cookie only in a file that imports a session
+  package (gorilla/sessions, gin-contrib/sessions, scs...), by name alone it proves nothing. A header needs proof: only header
+  reads, and no call that is handed the request, the context or a header map whose body the scanner does not read (that is
+  `unknown`, `REVIEW`). HTTP Basic (a `BasicAuth` row, or a middleware that calls `r.BasicAuth()`) is kind `basic`, always `REVIEW`:
+  a browser attaches cached Basic credentials to cross-site requests by itself. A library middleware reads what its row of
+  `watch.flows.credentials` says: `header` only when the config of its own call (the call of that alias and symbol on the
+  reference's line; two such calls on one line cannot be told apart) resolves and its token source is a header (a `TokenLookup`/
+  `KeyLookup` literal with only `header:` entries), or resolves and names no source and the row's default is `header`. A default of
+  `header` counts only for a row with a `source` and a `verified` list (the versions checked, 2026-12-18), and only for a major
+  version in that list: gin-jwt v2, echo-jwt v4, echo `KeyAuth` v4, fiber contrib jwt v1, fiber `keyauth` v2 (v3 not checked). Every
+  other row (echo-jwt `JWT()`, echo `middleware.JWT` and `JWTWithConfig`), another major, a `cookie:` entry, a config from a variable
+  or another file, a non-literal lookup or a query/form/param source is `unknown`, a cookie or `REVIEW`. chi `jwtauth.Verifier`
+  reads the header and the `jwt` cookie, so it is a cookie; `jwtauth.Verify(ja, jwtauth.TokenFromHeader)` is a header (the sources
+  are the call's own arguments), with `TokenFromCookie` a cookie, a custom extractor `REVIEW`. The `jwtauth.Verify` catalog row
+  also moves a chain with only `Verify` from `unknown` to `unprotected` in every auth rule (it only parses a token; accepted and
+  pinned by a test). A limiter middleware of `watch.flows.limiters` is not a credential check; a project middleware that limits
+  is a credential source of unknown kind. An `unknown` auth chain with a form read is `REVIEW`; with a handler read in full that
+  reads no form it is not reported. A call that is handed the request or the context and whose body is not read (`render.Decode(r,
+  &f)`, `httpx.Parse(r, &f)`) makes the form state `unknown`, except response writers, loggers and an argument that is only
+  `r.Context()`. A CSRF library of `watch.flows.csrf` suppresses only on the route's own chain, not conditional and not on a wrapper
+  that the router is also served without; a middleware named like CSRF that is not in the table, a chain the scanner could not
+  resolve, or a CSRF library used where the scanner cannot place it keeps the finding at `REVIEW`.
 - **GO-DES-001** (medium) -- a state-changing route (any method: `REVIEW`) whose path segments or handler name hold a whole word of
   `flow_words` (and `login_words`), with no limiter on its chain and no CAPTCHA verify in its handler. `auth`, `session` and `token`
   (`flow_weak`) count in any segment or the handler name but only as `REVIEW`; a route whose last segment is in `flow_harmless`
-  (`logout`, `profile`, `me`...) and has no other flow word is left out. A path the producer could not resolve is `REVIEW` if a
-  visible part has a flow word. Limiter evidence is proven only for an entry of `watch.flows.limiters` on the route's own chain, a
-  wrapper of a limiter package that is applied or returned, or a call whose receiver is tied to a value built from the limiter
-  package (variable, parameter, field, result of a function returning its type, or a type-resolved call fact) and whose result
-  decides a denial (`if !lim.Allow() {...}`, `if err := lim.Wait(ctx); err != nil {...}`). An ignored result, a result never decided
-  on, a denial that only logs, a limiter-like method (`Allow`, `Wait`, `Check`, `Limit`, `Take`...) on an untied receiver, or
-  evidence in a callee is `REVIEW`; a method on a receiver known to be another type (a type-resolved call fact of another package, a
-  name declared with a standard-library or `not_limiters` type) is nothing. CAPTCHA evidence is proven only for a verify symbol of
-  `watch.flows.captcha_verify` (a function, or a method of a value built from the package) whose result decides the request, or an
-  outbound HTTP call or request whose argument is a verify endpoint (written there or held by a constant of the file) whose result
-  decides; `Init`, `New` and other `captcha_nonverify` symbols are nothing, any other symbol of a CAPTCHA package, an ignored result
-  or an endpoint used where the scanner cannot follow it is `REVIEW`; a comment or a log line holding an endpoint is nothing. A
-  project function counts only when the call is tied to it (a bare call in its package, a call on its package, or a method call on a
-  value of its receiver type, by call fact when there is one); the same name on an untied receiver is `REVIEW`, on a value of another
-  known type nothing. A limiter used elsewhere in the project, a conditional or name-only limiter, an unread middleware or handler,
-  and a chain the scanner could not resolve are `REVIEW`.
+  (`logout`, `profile`, `me`...) and has no other flow word is left out. A path the producer could not resolve (an expression, a
+  variable or a selector such as `loginPath`, `cfg.LoginPath`, that does not start with `/`) is `REVIEW` if a visible part has a flow
+  word, never definite. The route is left out in one case only: a middleware of a limiter package of `watch.flows.limiters`
+  (tollbooth, httprate, fiber `limiter`, echo `RateLimiter*`, the ulule and throttled middleware drivers, go-limiter `httplimit`) on
+  the route's own resolved chain, not conditional and not on a wrapper the router is also served without. Every other use of a
+  limiter or CAPTCHA -- a project middleware or handler (or a function it calls) that calls `lim.Allow()`, `Wait`, a limiter store
+  or a wrapper, `recaptcha.Confirm`, a verify method, or posts to a siteverify endpoint (written there or held by a constant) -- is
+  `REVIEW` with the note "a limiter or CAPTCHA check appears to be used; check that it blocks the request", whatever the code does
+  with the result: whether a result is checked, ignored or conditional is not analysed. A name that only resembles a limiter is not
+  evidence (`gorm` `Limit`, `WaitGroup.Wait`, a method of a `not_limiters` or standard-library type, `recaptcha.Init`,
+  `captcha.New`, a verify URL in a comment or a log call) and leaves the finding definite; a same-named method of another type
+  that the scanner cannot tell apart from a verify is evidence. A limiter used elsewhere in the project, a conditional or name-only
+  limiter, an unread middleware or handler, and a chain the scanner could not resolve are `REVIEW`.
 - Known gaps: the form-read search follows the handler's callees by name (three levels), not through interfaces or function
-  values; a call to a library that reads the request from a context argument is not followed; the config of a catalog middleware is
-  read only at its call site (or, for gin-jwt, from the one `GinJWTMiddleware` literal of the file); HTTP Basic credentials are also
-  sent by the browser across sites and are not counted as a cookie; ties of a limiter or CAPTCHA value are read from the text of the
-  file (a field name shared with another type, or a value passed through a function value, can be missed or mis-tied); a limiter or
-  CAPTCHA behind a handler value the scanner cannot resolve is `REVIEW`, not suppression.
+  values; the config of a catalog middleware is read only at its own call site (or, for gin-jwt, from the one `GinJWTMiddleware`
+  literal of the file); the catalog has no gin-jwt v3 row, so v3 is `unknown` whatever its table row says; HTTP Basic is `REVIEW`
+  for every Basic row and project middleware, never silent; a limiter or CAPTCHA behind a handler value the scanner cannot resolve
+  is `REVIEW`; the text readers for limiter and CAPTCHA evidence (receivers tied by name, URL constants) can count a look-alike as
+  evidence or miss one, which changes only the note and never removes a finding.

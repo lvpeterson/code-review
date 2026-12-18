@@ -18,7 +18,6 @@ degraded, from type-resolved facts, with every deciding fact known.
 
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass
 
@@ -28,12 +27,11 @@ from languages.go.auth import ALSO_SERVED, ROOT_KINDS, AuthVerdict, chain_detail
 from languages.go.facts import CallFact, Function, MiddlewareRef, RouteFact
 from languages.go.files import iter_go_files
 from languages.go.model import GoModel
-from languages.go.routes import full_path
+from languages.go.routes import full_path, router_chain
 from languages.go.rules_config import _go_text, _imports
 from languages.go.rules_errors import (_Region, _file_lines, _function_text, _match, _name_words, _raw_lines,
                                        _route_region)
-from languages.go.rules_inventory import (_LIMITER_NAME, _by_name, _call_names, _conditional, _fn_region, _has_limiter,
-                                          _next_before, _params, _paren, _reach, _split_top)
+from languages.go.rules_inventory import _LIMITER_NAME, _by_name, _fn_region, _has_limiter, _params, _paren, _reach, _split_top
 from languages.go.tables import load_tables, pkg_candidates
 
 REVIEW = "REVIEW"
@@ -49,10 +47,16 @@ _FORM_READ = re.compile(
 # generic binders: they read a form when the content type says so; gin falls back to the field name when a field has no tag, so
 # a struct without ``form`` tags is a form read there. echo and fiber also bind a form body by content type
 _BIND = re.compile(r"\.\s*(?:ShouldBind|Bind|MustBindWith|ShouldBindWith|BodyParser|ShouldBindBodyWith|MustBind)\s*\(")
+# a cookie read: the request's own cookie methods, or a call of a session package
 _COOKIE = re.compile(
     r"\.\s*(?:Cookie|Cookies|GetCookie)\s*\(|\.\s*Cookies\b|\bsessions\s*\.\s*Default\s*\(|\bsessions?\s*\.\s*(?:Get|Start)\w*\s*\(|"
-    r"\b\w*[Ss]tore\w*\s*\.\s*(?:Get|New|Session)\s*\(|\b\w*[Ss]ession\w*\s*\.\s*(?:Get\w*|Load\w*|Start\w*|Exists)\s*\(|"
     r"\.\s*Session\s*\(")
+# a store or session read named like one: a cookie only in a file that imports a known session package, otherwise nothing is proven
+# either way (the call that gets the request or the context is an unread call, which makes the credential unknown)
+_COOKIE_STORE = re.compile(
+    r"\b\w*[Ss]tore\w*\s*\.\s*(?:Get|New|Session)\s*\(|\b\w*[Ss]ession\w*\s*\.\s*(?:Get\w*|Load\w*|Start\w*|Exists)\s*\(")
+_SESSION_PKGS = ("gorilla/sessions", "gin-contrib/sessions", "alexedwards/scs", "echo-contrib/session", "middleware/session",
+                 "gofiber/storage", "boj/redistore", "go-session/session", "kataras/iris/sessions")
 _COOKIE_RAW = re.compile(r"""["'`]Cookie["'`]""", re.I)
 _HEADER_RAW = re.compile(
     r"""\bAuthorization\b|\bBearer\b|["'`]X-[A-Za-z-]*(?:Key|Token)|\.\s*BasicAuth\s*\(|\bGetHeader\s*\(|\.\s*Header\s*\.\s*Get\s*\(|"""
@@ -64,7 +68,6 @@ _CAPTCHA_NAME = re.compile(r"(?i)captcha|turnstile|siteverify")
 _LIMIT_DECIDE = frozenset({"Allow", "AllowN", "Wait", "WaitN", "Reserve", "ReserveN", "Take", "Peek", "Check", "Limit", "LimitFunc",
                            "LimitByRequest", "HttpError"})
 _LIMIT_TIED = _LIMIT_DECIDE | {"Handler", "HandlerFunc", "Middleware", "ServeHTTP", "Get", "RateLimit", "LimitReached", "Increment"}
-_LIMIT_WRAP = frozenset({"Handler", "HandlerFunc", "Middleware", "ServeHTTP", "LimitFunc"})
 _LIMIT_CALL = re.compile(r"^(?:NewMiddleware|Middleware\w*|Handler\w*|Limit\w*|Wrap\w*)$")
 _LIMIT_FUNC_DECIDE = frozenset({"LimitByRequest", "LimitByKeys"})   # package functions that return the verdict
 _OUTBOUND = frozenset({"Get", "Post", "PostForm", "Head", "Put", "Do", "NewRequest", "NewRequestWithContext", "Send", "SetRequestURI"})
@@ -79,18 +82,6 @@ def _raw(model: GoModel, reg: _Region) -> str:
 
 def _line_of(reg: _Region, text: str, pos: int) -> int:
     return reg.start + text.count("\n", 0, pos)
-
-
-def _fn_of(model: GoModel, reg: _Region) -> Function | None:
-    for f in model.facts.functions.values():
-        if f.file == reg.file and f.start_line == reg.start and f.end_line == reg.end:
-            return f
-    return None
-
-
-def _faux(fn: Function, line: int, name: str) -> CallFact:
-    return CallFact(pkg=None, recv=None, name=name, args=[], assigned_to=[], error_ignored=False, in_go=False,
-                    deferred=False, file=fn.file, line=line, function=fn.id, closure_line=None, resolution="name")
 
 
 def _pkg_names(alias: str | None, path: str) -> list[str]:
@@ -124,7 +115,7 @@ def _may_read(model: GoModel, kind: str) -> set[str]:
             if kind == "form":
                 hit = bool(_FORM_READ.search(text) or _BIND.search(text))
             elif kind == "cred":
-                hit = bool(_COOKIE.search(text) or _COOKIE_RAW.search(f.body) or _HEADER_RAW.search(f.body))
+                hit = bool(_COOKIE.search(text) or _COOKIE_STORE.search(text) or _COOKIE_RAW.search(f.body) or _HEADER_RAW.search(f.body))
             elif kind == "captcha":
                 hit = f.file in imports["captcha"] or bool(_CAPTCHA_NAME.search(f.body))
             else:
@@ -245,7 +236,7 @@ def _forms(model: GoModel, rf: RouteFact) -> str:
     states = [_form_state(model, r, _raw(model, r), rf.framework) for r in reach.regions]
     if "yes" in states:
         return "yes"
-    if "unknown" in states or reach.truncated:
+    if "unknown" in states or reach.truncated or any(_unread_request_calls(model, r, True) for r in reach.regions):
         return "unknown"
     return "no"
 
@@ -255,10 +246,16 @@ _SKIP_CALLEE = frozenset({"ServeHTTP", "Next", "next", "handler", "h"})
 _REQ_ARG_NAMES = frozenset({"r", "req", "request", "c", "ctx", "echoCtx"})
 
 
-def _unread_request_calls(model: GoModel, r: _Region) -> bool:
+# calls known not to read a form: response writers and loggers (``render.JSON(w, r, v)``, ``logger.Info(...)``)
+_NO_FORM_CALL = re.compile(r"^(?:JSON\w*|XML|HTML|String|Respond|Render|Status|NoContent|Error|Info\w*|Warn\w*|Debug\w*|Print\w*|Log\w*)$")
+_CONTEXT_ONLY = re.compile(r"\.\s*Context\s*\(\s*\)\s*$")
+
+
+def _unread_request_calls(model: GoModel, r: _Region, form: bool = False) -> bool:
     """True when the body passes the request, the context or a header map to a call whose body the scanner does not read: a
     function of a library or of a value it cannot tie, never a method of the request or context itself, a project function (those
-    are read by the caller's reach) or the standard library."""
+    are read by the caller's reach) or the standard library. With ``form`` the call may read a form (``render.Decode(r, &f)``,
+    ``httpx.Parse(r, &f)``), so a response writer, a logger and an argument that is only ``r.Context()`` are left out."""
     text = r.text
     req, ctx, _sigs = _params(text)
     names = set(_REQ_ARG_NAMES) | set(req) | set(ctx)
@@ -268,12 +265,16 @@ def _unread_request_calls(model: GoModel, r: _Region) -> bool:
     for m in re.finditer(rf"((?:{_IDENT}\s*\.\s*)*)({_IDENT})\s*\(", text):
         if m.group(2) in project or m.group(2) in _SKIP_CALLEE or m.group(2) in ("func", "if", "for", "switch", "return"):
             continue
+        if form and _NO_FORM_CALL.match(m.group(2)):
+            continue
         quals = [q.strip() for q in m.group(1).split(".") if q.strip()]
         if quals and (quals[0] in names or quals[0] in std):
             continue
         args = _split_top(_paren(text, m.end() - 1)[0])
         for a in args:
             a = a.strip().lstrip("&")
+            if form and _CONTEXT_ONLY.search(a):
+                continue
             root = re.match(rf"({_IDENT})", a)
             if root and root.group(1) in names and re.fullmatch(rf"{_IDENT}(?:\s*\.\s*{_IDENT}(?:\s*\(\s*\))?)*", a) and \
                     not re.search(r"\.\s*(?:Get|Value|Cookie)\w*\s*\(", a):
@@ -281,35 +282,53 @@ def _unread_request_calls(model: GoModel, r: _Region) -> bool:
     return False
 
 
+_BASIC = re.compile(r"\.\s*BasicAuth\s*\(")
+
+
+def _session_file(model: GoModel, file: str) -> bool:
+    return any(f == file and any(k in path for k in _SESSION_PKGS) for f, _l, _a, path in _imports(model))
+
+
 def _kind_of(model: GoModel, regions: list[_Region], truncated: bool) -> str:
-    """``cookie``, ``header``, ``none`` (the bodies were read in full and read no credential) or ``unknown``. A body that hands the
-    request to a call it cannot read has an unknown credential unless a cookie read is already seen."""
-    cookie = header = unread = False
+    """``cookie``, ``basic`` (HTTP Basic: a browser attaches it to cross-site requests, so it is no header-only proof), ``header``,
+    ``none`` (the bodies were read in full and read no credential) or ``unknown``. A body that hands the request to a call it
+    cannot read has an unknown credential unless a cookie read is already seen. A store or session lookup named like one is a cookie
+    only in a file that imports a session package; by name alone it proves nothing either way."""
+    cookie = header = unread = basic = False
     for r in regions:
         raw = _raw(model, r)
-        cookie = cookie or bool(_COOKIE.search(r.text) or _COOKIE_RAW.search(raw))
+        cookie = cookie or bool(_COOKIE.search(r.text) or _COOKIE_RAW.search(raw)
+                                or (_COOKIE_STORE.search(r.text) and _session_file(model, r.file)))
         header = header or bool(_HEADER_RAW.search(raw))
+        basic = basic or bool(_BASIC.search(r.text))
         unread = unread or _unread_request_calls(model, r)
     if cookie:
         return "cookie"
+    if basic:
+        return "basic"
     if truncated or unread:
         return "unknown"
     return "header" if header else "none"
 
 
 def _call_args(model: GoModel, ref: MiddlewareRef) -> str | None:
-    """The argument text of the call of ``ref.symbol`` written on or after the reference's line, or None."""
-    if not ref.file or not ref.symbol:
+    """The argument text of the call that is THIS reference: ``alias.Symbol(`` with the alias the file uses for the reference's
+    package, starting on the reference's line (or, for a call whose line starts with the opening of the list, within the next three).
+    More than one such call, or none, cannot be singled out: None."""
+    if not ref.file or not ref.symbol or not ref.import_path or ref.line < 1:
         return None
+    names = [n for f, _l, alias, path in _imports(model) if f == ref.file and path == ref.import_path for n in _pkg_names(alias, path)]
     lines = _raw_lines(model, ref.file)
-    if not lines or ref.line < 1:
+    if not names or not lines:
         return None
     src = flow_text.blank_comments("\n".join(lines[ref.line - 1:ref.line + 40]))
-    m = re.search(rf"(?<![\w]){re.escape(ref.symbol)}\s*\(", src)
-    if m is None:
+    alt = "|".join(re.escape(n) for n in dict.fromkeys(names))
+    found = list(re.finditer(rf"(?<![\w.])(?:{alt})\s*\.\s*{re.escape(ref.symbol)}\s*\(", src))
+    pool = [m for m in found if "\n" not in src[:m.start()]] or [m for m in found if src.count("\n", 0, m.start()) <= 3]
+    if len(pool) != 1:
         return None
-    end = _match(src, m.end() - 1, "(", ")")
-    return src[m.end():end] if end > 0 else None
+    end = _match(src, pool[0].end() - 1, "(", ")")
+    return src[pool[0].end():end] if end > 0 else None
 
 
 _LOOKUP_OVERRIDES = re.compile(r"\b(?:TokenLookupFuncs|Extractor|Extractors|KeyLookupFuncs)\b")
@@ -343,6 +362,23 @@ def _from_config(text: str, key: str, default: str) -> str:
     if present:
         return _lookup_kind(value) if value is not None else "unknown"
     return default
+
+
+def _major(path: str | None) -> str:
+    """The major version of an import path: its ``/vN`` element, else ``v1`` (a path without one is v0 or v1)."""
+    m = re.search(r"/(v\d+)(?:/|$)", path or "")
+    return m.group(1) if m else "v1"
+
+
+def _default_kind(row: dict, ref: MiddlewareRef) -> str:
+    """The credential a row says its middleware reads when the call site names no source. A default of ``header`` is proof only
+    for a row that records its ``source`` and the versions it was ``verified`` at, and only for one of those majors; any other
+    row, or another major, is ``unknown``."""
+    default = row["default"]
+    if default != "header":
+        return default
+    majors = {"v" + v[1:].split(".")[0] for v in row.get("verified", [])}
+    return "header" if row.get("source") and _major(ref.import_path) in majors else "unknown"
 
 
 def _credential_row(ref: MiddlewareRef) -> dict | None:
@@ -379,14 +415,16 @@ def _chi_kind(model: GoModel, entries) -> str:
 
 def _catalog_kind(model: GoModel, ref: MiddlewareRef, entries) -> str:
     """The credential of a library middleware of the catalog, from its row in ``watch.flows.credentials``: ``header`` only when
-    the config at the call site resolves and reads a header, or resolves, names no token source and the documented default is a
-    header; a ``cookie`` source is a cookie; a config the scanner cannot read, or a row with no entry, is ``unknown``."""
+    the config at the call site resolves and reads a header, or resolves, names no token source and the default is a header
+    recorded with its source for this major (see ``_default_kind``); a ``cookie`` source is a cookie; HTTP Basic is ``basic``; a
+    config the scanner cannot read, or a row with no entry, is ``unknown``."""
     row = _credential_row(ref)
     if row is None:
         return "unknown"
     how = row["lookup"]
+    default = _default_kind(row, ref)
     if how in ("fixed", "none"):
-        return row["default"]
+        return default
     if how == "chi":
         return _chi_kind(model, entries)
     if how.startswith("key:"):
@@ -394,10 +432,10 @@ def _catalog_kind(model: GoModel, ref: MiddlewareRef, entries) -> str:
         if args is None:
             return "unknown"
         if not args.strip():
-            return row["default"]
+            return default
         if "{" not in args:           # a variable or a helper: the config is built elsewhere
             return "unknown"
-        return _from_config(args, how.split(":", 1)[1], row["default"])
+        return _from_config(args, how.split(":", 1)[1], default)
     if how.startswith("literal:"):
         _tag, typ, key = how.split(":")
         src = flow_text.blank_comments("\n".join(_raw_lines(model, ref.file)))
@@ -405,7 +443,7 @@ def _catalog_kind(model: GoModel, ref: MiddlewareRef, entries) -> str:
         if len(lits) != 1:
             return "unknown"
         end = _match(src, lits[0].end() - 1, "{", "}")
-        return _from_config(src[lits[0].end():end], key, row["default"]) if end > 0 else "unknown"
+        return _from_config(src[lits[0].end():end], key, default) if end > 0 else "unknown"
     return "unknown"
 
 
@@ -435,9 +473,9 @@ def _is_limiter_row(ref: MiddlewareRef) -> bool:
 
 
 def _credential(model: GoModel, rf: RouteFact, entries, reasons: list[str]) -> tuple[str, bool]:
-    """(kind, resolved): ``cookie``, ``header``, ``none`` or ``unknown`` for the unconditional denying entries of the chain (and the
-    handler's own check), and whether every such entry was type-resolved. A denying entry that is a rate limiter is not a
-    credential check, but a limiter never removes a credential: a middleware whose body reads one stays a credential source.
+    """(kind, resolved): ``cookie``, ``basic``, ``header``, ``none`` or ``unknown`` for the unconditional denying entries of the chain (and the
+    handler's own check), and whether every such entry was type-resolved. A denying entry that is a limiter row of the table is not
+    a credential check; any other middleware stays a credential source, whatever else it does.
     ``header`` needs proof (see ``_catalog_kind`` and ``_kind_of``); a denying entry whose body reads no credential it can
     recognise is ``unknown``, never ``none``."""
     tables = load_tables()
@@ -450,14 +488,14 @@ def _credential(model: GoModel, rf: RouteFact, entries, reasons: list[str]) -> t
         if _is_limiter_row(ref):
             continue
         kind = _ref_kind(model, ref, entries)
-        if kind == "none" and _ref_limits(model, ref) in ("yes", "cond"):
-            continue
         kinds.append("unknown" if kind == "none" else kind)
         resolved = resolved and ref.resolution == "type"
     if rf.handler_auth == "denies" or not kinds:
         kinds.append(_handler_kind(model, rf))
     if "cookie" in kinds:
         return "cookie", resolved
+    if "basic" in kinds:
+        return "basic", resolved
     if "unknown" in kinds:
         return "unknown", resolved
     if all(k == "header" for k in kinds):
@@ -466,8 +504,8 @@ def _credential(model: GoModel, rf: RouteFact, entries, reasons: list[str]) -> t
 
 
 def _only_limiters_unknown(model: GoModel, rf: RouteFact, entries, reasons: list[str]) -> bool:
-    """True when the chain is fully resolved and the only reason its auth is ``unknown`` is rate limiters (a limiter is not a
-    credential check, and none of them reads a credential) and the handler's own auth is known: nothing authenticates the route."""
+    """True when the chain is fully resolved and the only reason its auth is ``unknown`` is limiter middleware of the table (a
+    limiter is not a credential check, and none of them reads a credential) and the handler's own auth is known: nothing authenticates the route."""
     if reasons or rf.handler_auth == "unknown":
         return False
     tables = load_tables()
@@ -476,8 +514,7 @@ def _only_limiters_unknown(model: GoModel, rf: RouteFact, entries, reasons: list
         beh = classify(ref, tables)
         if beh in ("never_denies", "benign"):
             continue
-        if beh == "unknown" and not cond and _ref_limits(model, ref) == "yes" and (
-                _is_limiter_row(ref) or _ref_kind(model, ref, entries) == "none"):
+        if beh == "unknown" and not cond and _is_limiter_row(ref):
             seen = True
             continue
         return False
@@ -538,6 +575,9 @@ def _csrf_route(model: GoModel, rf: RouteFact, route: Route, verdict: AuthVerdic
         why.append("the methods of the route are not known")
     if verdict.state != "protected":
         why.append("the auth of the route could not be determined (" + ("; ".join(verdict.reasons[:2]) or "unknown") + ")")
+    elif kind == "basic":
+        why.append("the credential is HTTP Basic auth, which a browser attaches to a cross-site request by itself, so the route can be "
+                   "forged like a cookie route")
     elif kind == "unknown":
         why.append("the scanner could not tell whether the credential is a cookie or a header")
     elif not resolved:
@@ -550,7 +590,8 @@ def _csrf_route(model: GoModel, rf: RouteFact, route: Route, verdict: AuthVerdic
         check_id="GO-CSRF-001", severity="medium", title="Cookie-authenticated form route has no CSRF protection",
         description=(
             f"{_route_label(rf, route)} changes state, is authenticated by "
-            + ("a cookie credential" if kind == "cookie" else "a credential that may be a cookie")
+            + ("a cookie credential" if kind == "cookie" else "HTTP Basic credentials (cached by the browser)" if kind == "basic"
+               else "a credential that may be a cookie")
             + " and reads form values, and no CSRF protection (gorilla/csrf, gin csrf, echo CSRF, fiber csrf, nosurf, "
             "http.CrossOriginProtection) is on its middleware chain. A page on another site can submit the form with the "
             "visitor's cookie. Add CSRF middleware to the route's group or server, or set `SameSite=Strict` and check the "
@@ -581,12 +622,23 @@ def _flow_vocab() -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     return strong, weak, frozenset(flows.get("flow_harmless", []))
 
 
+_HOST_PATH = re.compile(r"[\w.-]+\.[\w.-]+(?::\d+)?/")
+
+
+def _is_path_text(part: str) -> bool:
+    """True for a written path (or prefix): it starts with ``/`` after an optional method and host of a net/http pattern. A name or a
+    selector (``loginPath``, ``cfg.LoginPath``) is the source text of an expression the producer could not resolve."""
+    part = re.sub(r"^[A-Z]+\s+", "", part.strip())
+    return not part or part.startswith("/") or bool(_HOST_PATH.match(part))
+
+
 def _flow_match(model: GoModel, rf: RouteFact) -> _Flow:
     """The flow words of the route's path segments (a parameter segment is not a word of the path) and of its handler name. A path
     the producer could not resolve (an expression, not a path) is read for its visible words and is never definite."""
     strong_w, weak_w, harmless_w = _flow_vocab()
     path = full_path(rf, model.facts)
-    unresolved = bool(_UNRESOLVED_PATH.search(path))
+    parts = [r.prefix for r in router_chain(rf.router, model.facts)[0]] + [rf.path]
+    unresolved = bool(_UNRESOLVED_PATH.search(path)) or not all(_is_path_text(x) for x in parts)
     seen: set[str] = set()
     last: set[str] = set()
     segs = [s for s in path.split("/") if s]
@@ -713,89 +765,52 @@ def _typed_calls(model: GoModel, reg: _Region) -> dict[tuple[int, str], CallFact
 
 
 # -- limiter evidence --------------------------------------------------------------------------------------------------------
-def _limit_scan(model: GoModel, reg: _Region) -> list[tuple[str, int, str]]:
-    """(``proven`` | ``unproven``, line, token) for what a body does with a limiter of ``watch.flows.limiters``.
-
-    PROVEN: a call of a wrapper of the limiter package that is applied or returned; a call of a package function that returns the
-    verdict (``tollbooth.LimitByRequest``) whose result decides a denial; a method call whose receiver is tied to a value built from
-    the package (a variable, parameter, field or the result of a function returning its type) or whose call fact is type-resolved
-    to the package, whose result is read in an ``if`` or ``switch`` whose block denies.
-    UNPROVEN: the same calls with a result that is ignored, never decided on, or decided on by a block that does not deny; a call of
-    a method with a limiter-like name (``Allow``, ``Wait``, ``Check``, ``Limit``...) on a receiver that is not tied to a limiter and is
-    not known to be something else.
-    A method called on a receiver that is known to be another type (a type-resolved call fact of another package, a name declared
-    with a standard-library or ``not_limiters`` type) is not evidence."""
+# Only a middleware of a limiter package of the table (``watch.flows.limiters``) on the route's own resolved chain, not
+# conditional, makes the route silent. Anything else that looks like a limiter -- a project middleware or handler that calls a
+# limiter, a store lookup, a wrapper -- is evidence the scanner cannot prove blocks the request: REVIEW, whether or not the
+# result looks checked.
+def _limit_hits(model: GoModel, reg: _Region) -> list[tuple[int, str]]:
+    """(line, token) of every use of a limiter of ``watch.flows.limiters`` in a body: a call of a package function or wrapper, or a
+    method call with a limiter-like name on a receiver tied to a value built from the package, or whose type-resolved call fact is
+    of the package, or on a receiver not known to be another type. A method called on a receiver known to be another type (a
+    type-resolved call fact of another package, a name declared with a standard-library or ``not_limiters`` type) is nothing."""
     names = _imported(model, reg.file, "limiters")
     if not names:
         return []
     text = reg.text
     typed = _typed_calls(model, reg)
-    out: list[tuple[str, int, str]] = []
+    out: list[tuple[int, str]] = []
     for name in dict.fromkeys(names):
         for m in re.finditer(rf"(?<![\w.]){re.escape(name)}\s*\.\s*({_IDENT})\s*\(", text):
-            sym = m.group(1)
-            line = _line_of(reg, text, m.start())
-            end = flow_text.call_end(text, m.end() - 1)
-            if sym in _LIMIT_FUNC_DECIDE:
-                out.append(("proven" if flow_text.result_use(text, m.start(), end) == "decided" else "unproven", line, sym))
-            elif _LIMIT_CALL.match(sym):
-                before = text[:m.start()].rstrip()
-                applied = bool(re.match(r"\s*\(", text[end:])) or before.endswith("return")
-                out.append(("proven" if applied else "unproven", line, sym))
+            if m.group(1) in _LIMIT_FUNC_DECIDE or _LIMIT_CALL.match(m.group(1)):
+                out.append((_line_of(reg, text, m.start()), m.group(1)))
     alt = "|".join(sorted(_LIMIT_TIED))
     for m in re.finditer(rf"\.\s*({alt})\s*\(", text):
         meth = m.group(1)
-        chain, start = flow_text.recv_chain(text, m.start())
+        chain, _start = flow_text.recv_chain(text, m.start())
         if not chain:
             continue
         line = _line_of(reg, text, m.start())
         fact = typed.get((line, meth))
         if fact is not None:
-            tied = flow_tables.path_match("limiters", fact.pkg)
-            if not tied:
+            if not flow_tables.path_match("limiters", fact.pkg):
                 continue
-        else:
-            tied = _is_tied(model, reg.file, "limiters", chain)
-            if not tied and (meth not in _LIMIT_DECIDE or _declared_elsewhere(model, reg, chain[0].rstrip("()"))):
-                continue
-        end = flow_text.call_end(text, m.end() - 1)
-        if not tied:
-            out.append(("unproven", line, meth))
-        elif meth in _LIMIT_WRAP:
-            out.append(("proven" if flow_text.result_use(text, start, end, True) != "ignored" else "unproven", line, meth))
-        else:
-            out.append(("proven" if flow_text.result_use(text, start, end) == "decided" else "unproven", line, meth))
+        elif not _is_tied(model, reg.file, "limiters", chain) and (
+                meth not in _LIMIT_DECIDE or _declared_elsewhere(model, reg, chain[0].rstrip("()"))):
+            continue
+        out.append((line, meth))
     return out
 
 
-def _evidence_state(model: GoModel, fn: Function | None, evs: list[tuple[str, int, str]], guard: bool = False) -> str:
-    """``yes`` (a proven use made unconditionally), ``cond`` (every proven use is conditional, or ``fn`` is unknown), ``unproven``
-    (uses that are not shown to decide) or ``none``."""
-    proven = [(ln, tok) for st, ln, tok in evs if st == "proven"]
-    if proven:
-        return "yes" if _hit_state(model, fn, proven, guard) == "yes" else "cond"
-    return "unproven" if evs else "none"
-
-
-def _hit_state(model: GoModel, fn: Function | None, hits: list[tuple[int, str]], guard: bool = False) -> str:
-    """``yes`` when a hit is made unconditionally in ``fn``, ``cond`` when every hit is conditional (or ``fn`` is unknown)."""
-    if not hits:
-        return "none"
-    if fn is None:
-        return "cond"
-    for line, token in hits:
-        c = _faux(fn, line, token)
-        if not _conditional(model, fn, c) and not (guard and _next_before(model, fn, c)):
-            return "yes"
-    return "cond"
+def _body_limits(model: GoModel, reg: _Region, fn: Function | None) -> bool:
+    """True when the body, or a function it calls, uses something of a limiter package."""
+    reach = _reach(model, reg, fn, _may_read(model, "limiters"))
+    return any(_limit_hits(model, r) for r in reach.regions)
 
 
 def _ref_limits(model: GoModel, ref: MiddlewareRef) -> str:
-    """``yes`` (limits, proven), ``cond`` (proven only in a conditional block), ``unproven`` (a limiter-like call that is not shown
-    to decide a denial), ``name`` (named like a limiter, not shown to limit), ``maybe`` (cannot be read) or ``no``.
-
-    Proven: an entry of ``watch.flows.limiters`` as the reference, or a project middleware whose body has proven evidence (see
-    ``_limit_scan``); evidence in a function the middleware calls is ``unproven`` (the scanner cannot tie it to every request)."""
+    """``yes`` (an entry of ``watch.flows.limiters`` as the reference: the only silent state), ``unproven`` (a project middleware that
+    uses a limiter), ``name`` (named like a limiter, not shown to use one), ``maybe`` (cannot be read) or ``no``."""
     if flow_tables.path_match("limiters", ref.import_path, ref.symbol):
         return "yes"
     fn = model.facts.functions.get(ref.function) if ref.function else None
@@ -803,15 +818,11 @@ def _ref_limits(model: GoModel, ref: MiddlewareRef) -> str:
         reg = _fn_region(model, fn)
         if reg is None:
             return "maybe"
-        state = _evidence_state(model, fn, _limit_scan(model, reg), guard=True)
-        if state != "none":
-            return state
-        reach = _reach(model, reg, fn, _may_read(model, "limiters"))
-        if any(_limit_scan(model, r) for r in reach.regions[1:]):
+        if _body_limits(model, reg, fn):
             return "unproven"
         if _LIMITER_NAME.search(ref.name or "") or _LIMITER_NAME.search(fn.name):
             return "name"
-        return "maybe" if reach.truncated else "no"
+        return "maybe" if _reach(model, reg, fn, _may_read(model, "limiters")).truncated else "no"
     if ref.import_path:
         return "no" if ref.resolution == "type" else "maybe"
     return "name" if _LIMITER_NAME.search(ref.name or "") else "maybe"
@@ -866,87 +877,48 @@ def _enclosing_callee(text: str, pos: int) -> str | None:
     return None
 
 
-def _captcha_scan(model: GoModel, reg: _Region) -> list[tuple[str, int, str]]:
-    """(``proven`` | ``unproven``, line, token) for what a body does with a CAPTCHA verify.
-
-    PROVEN: a call of a verify function of a package of ``watch.flows.captcha`` (``captcha_verify``), or of a verify method on a
-    value built from it, or an outbound HTTP call or request whose argument is a verify endpoint of the table (written there, or held
-    by a constant of the file), whose result is read in an ``if`` or ``switch`` whose block denies, or returned.
-    UNPROVEN: the same calls with a result that is ignored (a bare statement, ``_ =``, ``go``, ``defer``) or never decided on; a call
-    of a symbol of a CAPTCHA package that is neither a known verify nor a known non-verify (``Init``, ``New``); a verify endpoint that
-    is used in a way the scanner cannot follow.
-    Not evidence: a comment, a log line or any other use of a verify endpoint that is not a call to it, and ``Init``/``New``."""
+def _captcha_hits(model: GoModel, reg: _Region) -> list[tuple[int, str]]:
+    """(line, token) of every use of a CAPTCHA package or verify endpoint in a body: a call of any symbol of a package of
+    ``watch.flows.captcha`` except the known non-verify ones (``Init``, ``New``), a verify method on a value built from one, and an
+    endpoint of the table written in the body (a comment or a logging call holding one is nothing) or held by a constant that is
+    the argument of an outbound call."""
     text = reg.text
-    out: list[tuple[str, int, str]] = []
+    out: list[tuple[int, str]] = []
     rows = _captcha_rows(model, reg.file)
-    _pk, idents, funcs = _tied(model, reg.file, "captcha")
-    for names, verify, methods, nonverify in rows:
+    for names, _verify, _methods, nonverify in rows:
         for name in dict.fromkeys(names):
             for m in re.finditer(rf"(?<![\w.]){re.escape(name)}\s*\.\s*({_IDENT})\s*\(", text):
-                sym = m.group(1)
-                if sym in nonverify:
-                    continue
-                line = _line_of(reg, text, m.start())
-                end = flow_text.call_end(text, m.end() - 1)
-                ok = sym in verify and flow_text.result_use(text, m.start(), end, True) == "decided"
-                out.append(("proven" if ok else "unproven", line, sym))
+                if m.group(1) not in nonverify:
+                    out.append((_line_of(reg, text, m.start()), m.group(1)))
     methods_all = sorted({x for _n, _v, ms, _nv in rows for x in ms})
     if methods_all:
         for m in re.finditer(rf"\.\s*({'|'.join(methods_all)})\s*\(", text):
-            chain, start = flow_text.recv_chain(text, m.start())
-            if not chain or not _is_tied(model, reg.file, "captcha", chain):
-                continue
-            line = _line_of(reg, text, m.start())
-            end = flow_text.call_end(text, m.end() - 1)
-            out.append(("proven" if flow_text.result_use(text, start, end, True) == "decided" else "unproven", line, m.group(1)))
-    out += _url_scan(model, reg)
-    return out
+            chain, _start = flow_text.recv_chain(text, m.start())
+            if chain and _is_tied(model, reg.file, "captcha", chain):
+                out.append((_line_of(reg, text, m.start()), m.group(1)))
+    return out + _url_hits(model, reg)
 
 
-def _url_scan(model: GoModel, reg: _Region) -> list[tuple[str, int, str]]:
+def _url_hits(model: GoModel, reg: _Region) -> list[tuple[int, str]]:
     raw = _raw(model, reg)
     text = reg.text
     urls = [u for u, _s in flow_tables.entries("captcha") if "://" in u]
     if not urls or len(raw) != len(text):
         return []
     nc = flow_text.blank_comments(raw)
-    consts = _url_consts(model, reg.file)
-    out: list[tuple[str, int, str]] = []
-    covered: list[tuple[int, int]] = []
-    alt = "|".join(sorted(_OUTBOUND))
-    for m in re.finditer(rf"(?<![\w]){'(?:' + alt + ')'}\s*\(", text):
-        end = flow_text.call_end(text, m.end() - 1)
-        args = nc[m.end():end - 1]
-        if not (any(u in args for u in urls) or any(re.search(rf"\b{re.escape(c)}\b", args) for c in consts)):
-            continue
-        covered.append((m.end(), end))
-        line = _line_of(reg, text, m.start())
-        start = m.start()
-        while start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_."):
-            start -= 1
-        sym = re.match(r"\w+", m.group(0)).group(0)
-        if sym.startswith("NewRequest"):
-            # a request constructor: the request is sent by a later ``.Do(req)`` whose result must decide
-            nm = re.search(rf"({_IDENT})\s*(?:,\s*{_IDENT}\s*)?:?=\s*(?:{_IDENT}\s*\.\s*)?$", text[:start])
-            do = re.search(rf"\.\s*Do\s*\(\s*{re.escape(nm.group(1))}\b", text[end:]) if nm else None
-            use = flow_text.result_use(text, _recv_start(text, end + do.start()), flow_text.call_end(text, end + do.end() - 1),
-                                       True) if do else "unused"
-        else:
-            use = flow_text.result_use(text, start, end, True)
-        out.append(("proven" if use == "decided" else "unproven", line, "siteverify"))
+    out: list[tuple[int, str]] = []
     for u in urls:
         for m in re.finditer(re.escape(u), nc):
-            if any(a <= m.start() < b for a, b in covered):
-                continue
             callee = _enclosing_callee(text, m.start())
-            if callee and _LOGGING.match(callee):
-                continue
-            out.append(("unproven", _line_of(reg, text, m.start()), "siteverify"))
+            if not (callee and _LOGGING.match(callee)):
+                out.append((_line_of(reg, text, m.start()), "siteverify"))
+    consts = _url_consts(model, reg.file)
+    if consts:
+        for m in re.finditer(rf"(?<![\w]){'(?:' + '|'.join(sorted(_OUTBOUND)) + ')'}\s*\(", text):
+            args = nc[m.end():flow_text.call_end(text, m.end() - 1) - 1]
+            if any(re.search(rf"\b{re.escape(c)}\b", args) for c in consts):
+                out.append((_line_of(reg, text, m.start()), "siteverify"))
     return out
-
-
-def _recv_start(text: str, dot: int) -> int:
-    return flow_text.recv_chain(text, dot)[1]
 
 
 def _mask_nonverify(model: GoModel, reg: _Region) -> str:
@@ -960,109 +932,26 @@ def _mask_nonverify(model: GoModel, reg: _Region) -> str:
     return text
 
 
-def _var_type(model: GoModel, reg: _Region, name: str) -> str | None:
-    t = _bound_type(reg.text, name) or _bound_type(_file_code(model, reg.file), name)
-    return re.sub(r"^[\[\]*]+", "", t).rsplit(".", 1)[-1] if t else None
-
-
-def _tie(model: GoModel, reg: _Region, cand: Function, quals: list[tuple[str, bool]], line: int) -> str:
-    """How a call written in ``reg`` is tied to the project function ``cand``: ``tied`` (it is that function: a bare call in the same
-    package, a call on a package alias of the candidate's package, or a method call on a value of its receiver type, by a type-resolved
-    call fact when there is one), ``other`` (it is known to be another function) or ``name`` (only the name is the same)."""
-    recv = (cand.receiver or "").lstrip("*")
-    for fact in _typed_calls(model, reg).values():
-        if fact.line == line and fact.name == cand.name:
-            same = (fact.recv or "") == recv
-            if same and not recv:
-                same = os.path.basename(cand.file.rsplit("/", 1)[0] if "/" in cand.file else "") == fact.pkg.rsplit("/", 1)[-1] \
-                    if fact.pkg else True
-            return "tied" if same else "other"
-    cand_dir = cand.file.rsplit("/", 1)[0] if "/" in cand.file else ""
-    here = reg.file.rsplit("/", 1)[0] if "/" in reg.file else ""
-    if not quals:
-        return "tied" if not recv and cand_dir == here else "other"
-    if len(quals) > 1 or quals[0][1]:
-        return "name"
-    q = quals[0][0]
-    paths = _alias_paths(model, reg.file)
-    if q in paths:
-        return "tied" if not recv and cand_dir and paths[q].rstrip("/").rsplit("/", 1)[-1] == cand_dir.rsplit("/", 1)[-1] else "other"
-    typ = _var_type(model, reg, q)
-    if typ is None:
-        return "name"
-    if typ == recv:
-        return "tied"
-    ifaces = _structs_kind(model)
-    return "name" if typ in ifaces else "other"
-
-
-def _structs_kind(model: GoModel) -> set[str]:
-    """Names of the interface types of the project."""
-    if "flows_ifaces" not in model.cache:
-        out: set[str] = set()
-        for p in iter_go_files(model.root):
-            if not p.name.endswith("_test.go"):
-                out |= set(re.findall(rf"\btype\s+({_IDENT})\s+interface\b", _go_text(model, p.relative_to(model.root).as_posix())))
-        model.cache["flows_ifaces"] = out
-    return model.cache["flows_ifaces"]
-
-
-_CALL_SITE = re.compile(rf"(?<![\w.])((?:{_IDENT}\s*(?:\([^()]*\))?\s*\.\s*)*)({_IDENT})\s*\(")
-
-
 def _captcha(model: GoModel, rf: RouteFact) -> tuple[str, str]:
-    """(``yes`` | ``name`` | ``unknown`` | ``none``, why). ``yes`` only for proven evidence (see ``_captcha_scan``), not
-    conditional, in the handler, or in a project function the handler calls that is tied to the call (a bare call, a call on its
-    package, or a method call on a value of its receiver type) whose verdict decides the request. A call that is only the same name
-    as a function that verifies, evidence that is not proven, and a call named like a CAPTCHA check whose body does not show one are
-    ``name`` (REVIEW)."""
+    """(``evidence`` | ``name`` | ``unknown`` | ``none``, why). ``evidence``: the handler, or a function it calls, uses a CAPTCHA
+    package or verify endpoint (see ``_captcha_hits``); that never suppresses the finding, because what the code does with the
+    answer is not proven. ``name``: something is named like a CAPTCHA check and shows no CAPTCHA package or endpoint."""
     reg, own = _handler(model, rf)
     if reg is None:
         return "unknown", "the handler could not be read"
-    own = own or _fn_of(model, reg)
-    own_state = _evidence_state(model, own, _captcha_scan(model, reg))
-    if own_state == "yes":
-        return "yes", ""
-    names = _by_name(model)
-    note = False
-    live: set[str] = set()      # callees the call sites may be (tied, or only the same name)
-    dead: set[str] = set()      # callees known to be another function than every call that has their name
-    text = reg.text
-    for m in _CALL_SITE.finditer(text):
-        cands = names.get(m.group(2), [])
-        quals = [(q, bool(c)) for q, c in re.findall(rf"({_IDENT})\s*(\([^()]*\))?\s*\.", m.group(1))]
-        line = _line_of(reg, text, m.start())
-        for cand in cands:
-            tie = _tie(model, reg, cand, quals, line)
-            if tie == "other":
-                dead.add(cand.id)
-                continue
-            live.add(cand.id)
-            sub = _fn_region(model, cand)
-            state = _evidence_state(model, cand, _captcha_scan(model, sub)) if sub is not None else "none"
-            if state == "none":
-                continue
-            if state == "yes" and tie == "tied" and own is not None:
-                end = flow_text.call_end(text, m.end() - 1)
-                if flow_text.result_use(text, m.start(), end) == "decided" and \
-                        not _conditional(model, own, _faux(own, line, m.group(2))):
-                    return "yes", ""
-            note = True
-    skip = dead - live
     reach = _reach(model, reg, own, _may_read(model, "captcha"))
-    if own_state in ("cond", "unproven") or note:
-        return "name", ("a CAPTCHA verify is made only in a conditional block, with a verdict that is not shown to decide the request, or "
-                        "by a function the scanner could not tie to every request")
+    if any(_captcha_hits(model, r) for r in reach.regions):
+        return "evidence", ""
     for r in reach.regions:
-        f = _fn_of(model, r)
-        if f is not None and f.id in skip:
-            continue
         if _CAPTCHA_NAME.search(_mask_nonverify(model, r)):
             return "name", ("the handler calls something named like a CAPTCHA check whose body does not call a known verify endpoint "
                             "or package")
     if reach.truncated:
         return "unknown", "the handler calls functions the scanner could not read in full"
     return "none", ""
+
+
+_EVIDENCE_NOTE = "a limiter or CAPTCHA check appears to be used; check that it blocks the request"
 
 
 def _des_route(model: GoModel, rf: RouteFact, route: Route) -> Finding | None:
@@ -1073,8 +962,6 @@ def _des_route(model: GoModel, rf: RouteFact, route: Route) -> Finding | None:
         return None
     words = fm.strong + fm.weak
     captcha, captcha_why = _captcha(model, rf)
-    if captcha == "yes":
-        return None
     entries, reasons = chain_detail(rf, model.facts)
     also = any(r.startswith(ALSO_SERVED) for r in reasons)
     states: list[str] = []
@@ -1083,13 +970,11 @@ def _des_route(model: GoModel, rf: RouteFact, route: Route) -> Finding | None:
         if st == "yes" and (cond or (also and where in ROOT_KINDS)):
             st = "cond"
         states.append(st)
-    reg, own = _handler(model, rf)
-    if reg is not None:
-        own = own or _fn_of(model, reg)
-        own_hits = _evidence_state(model, own, _limit_scan(model, reg), guard=True)
-        states.append(own_hits if own_hits != "none" else "no")
     if "yes" in states:
         return None
+    reg, own = _handler(model, rf)
+    if reg is not None and _body_limits(model, reg, own):
+        states.append("unproven")
     why = _review_base(model, rf, route)
     if _methods(rf) == "any":
         why.append("the methods of the route are not known")
@@ -1101,8 +986,8 @@ def _des_route(model: GoModel, rf: RouteFact, route: Route) -> Finding | None:
         why.append("the middleware chain is not fully resolved (" + "; ".join(reasons[:2]) + ")")
     if "cond" in states:
         why.append("a limiter on the route is conditional")
-    if "unproven" in states:
-        why.append("a call with a limiter-like name is on the route but is not shown to be a limiter whose answer decides a denial")
+    if "unproven" in states or captcha == "evidence":
+        why.append(_EVIDENCE_NOTE)
     if "name" in states:
         why.append("a middleware of the chain is named like a rate limiter and the scanner did not confirm that it limits")
     if "maybe" in states:

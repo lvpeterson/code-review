@@ -415,3 +415,12 @@ def test_a_single_bare_serve_is_unprotected_as_before():
               wrappers=[_wrapper("m", [], 4)])
     v = verdict(f)
     assert v.state == "unprotected" and v.reasons == []
+
+
+def test_jwtauth_verify_alone_is_unprotected_not_unknown():
+    """Verify only parses a token with the extractors it is given; Authenticator denies. A chain with Verify and no
+    Authenticator therefore authenticates nothing (this was ``unknown`` before the catalog row)."""
+    mw = ref("Verify", None, function=None, import_path="github.com/go-chi/jwtauth/v5", symbol="Verify")
+    f = facts([router("r1", "chi", "mux")], [route(fw="chi")], [use(mw=mw, seq=None)])
+    v = verdict(f)
+    assert v.state == "unprotected" and v.reasons == []

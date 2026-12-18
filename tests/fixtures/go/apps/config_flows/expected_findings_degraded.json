@@ -12,6 +12,18 @@
   "confidence": "REVIEW"
  },
  {
+  "rule": "GO-CSRF-001",
+  "file": "main.go",
+  "line": 126,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-DES-001",
+  "file": "main.go",
+  "line": 126,
+  "confidence": "REVIEW"
+ },
+ {
   "rule": "GO-DES-001",
   "file": "main.go",
   "line": 128,
@@ -21,6 +33,12 @@
   "rule": "GO-DES-001",
   "file": "main.go",
   "line": 129,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-DES-001",
+  "file": "main.go",
+  "line": 130,
   "confidence": "REVIEW"
  },
  {
