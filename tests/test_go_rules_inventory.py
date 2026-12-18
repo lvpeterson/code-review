@@ -1017,3 +1017,47 @@ def test_res002_a_body_wrapped_at_the_call_site_is_the_body_of_the_reader_parame
     handlers = [("parse", "func parse(rc io.ReadCloser) {\n\tio.ReadAll(rc)\n}"),
                 _handler("h1", ["parse(http.MaxBytesReader(w, r.Body, 1<<20))"])]
     assert not _res002(_synthetic(tmp_path, handlers))
+
+
+# -- noise fix A, round 3: positive proof for the router, the middleware and the body argument -----------------------
+def _router_wrap_case(tmp_path, extra):
+    def edit(facts):
+        _wrap(facts, 3)
+    return _res002(_synthetic(tmp_path, [_handler("h1", ["io.ReadAll(r.Body)"])], extra=extra, edit=edit))
+
+
+def test_res002_a_router_passed_to_a_helper_or_aliased_is_not_proven_limited(tmp_path):
+    wrapped = "var mux = http.NewServeMux()\nvar srv = &http.Server{Handler: http.MaxBytesHandler(mux, 1<<20)}\n"
+    for use in ('func serve(h http.Handler) { http.ListenAndServe(":9090", h) }\nfunc boot() { serve(mux) }\n',
+                'func boot() {\n\tsrv2 := mux\n\thttp.ListenAndServe(":9090", srv2)\n}\n',
+                'func boot() { register(mux) }\n', 'func boot() http.Handler { return mux }\n',
+                'var h = holder{R: mux}\n'):
+        assert _is_review_low(_router_wrap_case(tmp_path, wrapped + use)), use
+    ok = wrapped + 'func boot() {\n\tmux.Handle("/a", nil)\n\tg := mux.Group("/x")\n\tg.Use(nil)\n}\n'
+    assert not _router_wrap_case(tmp_path, ok)
+
+
+def test_res002_a_discarded_router_wrap_is_not_a_limit(tmp_path):
+    extra = "var mux = http.NewServeMux()\nfunc serve() {\n\t_ = http.MaxBytesHandler(mux, 1<<20)\n}\n"
+    got = _res002(_synthetic(tmp_path, [_handler("h1", ["io.ReadAll(r.Body)"])], extra=extra,
+                             edit=lambda f: _wrap(f, 10)))
+    assert len(got) == 1 and got[0].confidence is None
+
+
+def test_res002_a_middleware_that_reaches_the_handler_through_any_receiver_before_the_limit_is_low_review(tmp_path):
+    for early in ("inner.ServeHTTP(w, r)", "h.ServeHTTP(w, r)", "ctx.Next()", "cb(w, r)", "return fn(c)"):
+        body = ("func capmw(w http.ResponseWriter, r *http.Request, cb func(http.ResponseWriter, *http.Request), "
+                "fn echo.HandlerFunc) {\n\tif r.Method == http.MethodGet {\n"
+                f"\t\t{early}\n\t\treturn\n\t}}\n\tr.Body = http.MaxBytesReader(w, r.Body, 1)\n}}")
+        assert _is_review_low(_global_middleware(tmp_path, body)), early
+    body = "func capmw(w http.ResponseWriter, r *http.Request) {\n\tr.Body = http.MaxBytesReader(w, r.Body, 1)\n\tinner.ServeHTTP(w, r)\n}"
+    assert not _global_middleware(tmp_path, body)
+
+
+def test_res002_a_body_outside_the_limit_in_the_same_argument_is_a_read(tmp_path):
+    handlers = [("parse", "func parse(rc io.ReadCloser) {\n\tio.ReadAll(rc)\n}"),
+                _handler("h1", ["parse(io.MultiReader(http.MaxBytesReader(w, r.Body, 1), r.Body))"])]
+    got = _res002(_synthetic(tmp_path, handlers))
+    assert len(got) == 1 and got[0].confidence is None
+    handlers[1] = _handler("h1", ["parse(io.NopCloser(http.MaxBytesReader(w, r.Body, 1)))"])
+    assert not _res002(_synthetic(tmp_path, handlers))

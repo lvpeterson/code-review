@@ -644,7 +644,15 @@ def _body_arg(text: str, arg: str, _alias: bool = True) -> str | None:
     and an ``io.LimitReader`` with a constant limit of 32 MiB or less are limits, not reads."""
     arg = arg.strip()
     if re.search(r"\bMaxBytesReader\s*\(", arg):
-        return None
+        rest, i = "", 0
+        for mb in re.finditer(r"\bMaxBytesReader\s*\(", arg):
+            if mb.start() < i:
+                continue
+            rest += arg[i:mb.start()]
+            i = _paren(arg, mb.end() - 1)[1]
+        rest += arg[i:]
+        m = _BODY_IN.search(rest)
+        return m.group(1) if m else None
     lim = re.match(r"(?:\w+\s*\.\s*)?LimitReader\s*\(", arg)
     if lim:
         parts = _split_top(_paren(arg, lim.end() - 1)[0])
@@ -883,17 +891,25 @@ def _conditional(model: GoModel, fn: Function, c: CallFact) -> bool:
     return any(_BLOCK_HEAD.search(h) for h in stack)
 
 
-_NEXT_CALL = re.compile(r"\bnext\s*(?:\.\s*ServeHTTP\s*)?\(|\.\s*Next\s*\(\s*\)")
+_HANDLER_PARAM = re.compile(r"(\w+)\s+(?:func\s*\(|[\w.*]*Handler\w*\b|[\w.*]*HandlerFunc\b|[\w.*]*Middleware\w*\b)")
+_HAND_ON = re.compile(r"\.\s*ServeHTTP\s*\(|\.\s*Next\s*\(|\bnext\s*\(")
 
 
 def _next_before(model: GoModel, fn: Function, c: CallFact) -> bool:
-    """True when the middleware can hand the request on (``next.ServeHTTP``, ``c.Next()``, ``next(c)``) on a line
-    before the limit, so a path reaches the handler with no limit."""
+    """True when the middleware can hand the request on before the limit: a ``ServeHTTP(`` call on any receiver,
+    ``Next(``, ``next(`` or a call of a parameter of handler or func type, on a line before the limit."""
     reg = _fn_region(model, fn)
     if reg is None or not reg.start <= c.line <= reg.end:
         return False
     lines = reg.text.split("\n")
-    return bool(_NEXT_CALL.search("\n".join(lines[:c.line - reg.start])))
+    before = "\n".join(lines[:c.line - reg.start])
+    if _HAND_ON.search(before):
+        return True
+    sig = reg.text.split("{", 1)[0] if "{" in reg.text else ""
+    for pm in _HANDLER_PARAM.finditer(sig):
+        if re.search(rf"(?<![\w.]){re.escape(pm.group(1))}\s*\(", before):
+            return True
+    return False
 
 
 def _ref_limits(model: GoModel, ref: MiddlewareRef, limits: list[CallFact]) -> str:
@@ -959,16 +975,39 @@ def _wrap_scope(model: GoModel, c: CallFact, v: str, use: Function | None) -> bo
     return _same_scope(wrap_fn, use)
 
 
-def _served_bare(model: GoModel, here: str, v: str) -> bool:
-    """True when ``v`` is also handed to a server with no wrap: ``http.ListenAndServe(addr, v)``, ``Serve(l, v)``,
-    ``&http.Server{Handler: v}`` or ``srv.Handler = v``, in a file of the package."""
-    pat = re.compile(rf"(?:\bHandler\s*[:=]\s*|\bServe(?:TLS)?\s*\([^()]*,\s*|\bListenAndServe(?:TLS)?\s*\([^()]*,\s*)"
-                     rf"{re.escape(v)}\s*[,)}}\n;]")
-    files = {f.file for f in model.facts.functions.values()} | {rf.file for rf in _routes(model)}
-    for fl in files:
-        if posixpath.dirname(fl) == here and pat.search("\n".join(_file_lines(model, fl) or []) + "\n"):
-            return True
-    return False
+def _only_receiver_uses(text: str, v: str) -> bool:
+    """True when every use of ``v`` in ``text`` is a method call on it (``v.Handle(..)``, ``v.Group(..)``), the
+    wrap ``MaxBytesHandler(v, ..)`` or a declaration or assignment of ``v`` itself. Passing it as an argument,
+    assigning it to another variable, returning it or storing it in a field or literal is not proven."""
+    for m in re.finditer(rf"(?<![\w.]){re.escape(v)}\b", text):
+        after, before = text[m.end():], text[:m.start()]
+        if re.match(r"\s*\.\s*\w+\s*\(", after) or re.search(r"MaxBytesHandler\s*\(\s*$", before):
+            continue
+        if re.match(r"\s*(?::=|=(?!=)|,\s*\w+\s*:=)", after) or re.search(r"\bvar\s+$", before):
+            continue
+        return False
+    return True
+
+
+def _proven_router(model: GoModel, c: CallFact, here: str, regs: list[RouteFact], v: str) -> bool:
+    """True when the router ``v`` wrapped by ``c`` is used in its scope (the declaring function, or the package for a
+    package-level variable) only as the receiver of a method call or by the wrap itself."""
+    texts: list[str] = []
+    fns = [model.facts.functions.get(c.function) if c.function else None] + [_fn_at(model, rf.file, rf.line) for rf in regs]
+    for f in fns:
+        reg = _fn_region(model, f) if f is not None else None
+        if reg is not None:
+            texts.append(reg.text)
+    if c.function is None or not texts:
+        files = {f.file for f in model.facts.functions.values()} | {rf.file for rf in _routes(model)}
+        texts = ["\n".join(_file_lines(model, fl) or []) for fl in sorted(files) if posixpath.dirname(fl) == here]
+    return all(_only_receiver_uses(t, v) for t in texts)
+
+
+def _discarded(model: GoModel, c: CallFact) -> bool:
+    """True when the wrap call ``c`` is thrown away (``_ = http.MaxBytesHandler(..)``), so it limits nothing."""
+    lines = _file_lines(model, c.file) or []
+    return 0 < c.line <= len(lines) and bool(re.match(r"\s*_\s*=\s*(?:\w+\.)?MaxBytesHandler\b", lines[c.line - 1]))
 
 
 def _limited_routers(model: GoModel, limits: list[CallFact]) -> dict[str, str]:
@@ -980,7 +1019,7 @@ def _limited_routers(model: GoModel, limits: list[CallFact]) -> dict[str, str]:
     served with no wrap."""
     out: dict[str, str] = {}
     for c in limits:
-        if c.name != "MaxBytesHandler" or not c.args:
+        if c.name != "MaxBytesHandler" or not c.args or _discarded(model, c):
             continue
         v = c.args[0].text.strip()
         if not re.fullmatch(_IDENT, v):
@@ -997,7 +1036,7 @@ def _limited_routers(model: GoModel, limits: list[CallFact]) -> dict[str, str]:
             state = "cond"
         elif not all(_wrap_scope(model, c, v, _fn_at(model, rf.file, rf.line)) for rf in regs):
             state = "cond"
-        elif _served_bare(model, here, v):
+        elif not _proven_router(model, c, here, regs, v):
             state = "cond"
         rid = next(iter(ids))
         if out.get(rid) != "yes":
