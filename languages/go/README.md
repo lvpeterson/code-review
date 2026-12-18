@@ -475,7 +475,18 @@ subpackages, or an import path, `#` and one symbol. GO-RES-005 reads it, and the
   `*fiber.Ctx`, or a local built from one; a `context.Context` or `r.Context()` does not count, in any argument of the call) to a call the scanner cannot resolve, stores the request past the call, or calls
   such a function (a whole-project fixed point over the same name-based graph). A cut-off that cannot reach a read is
   not a truncation, unless the handler or a function it calls stores the request, its body or a value built from them past the call
-  (a field, a package variable, a channel, a closure, a composite literal holding it), wherever below the cut-off it sits. A handler whose search was cut off where a read may lie below is `REVIEW` too. A handler that
+  (a field, a package variable, a channel, a closure, a composite literal holding it), wherever below the cut-off it sits.
+  A store counts only when the stored value is the request, its body or the framework context (or a local alias of one,
+  a composite literal or a call that wraps one): a value read from it (`x.Name = r.FormValue("n")`, `r.URL.Path`,
+  `r.Header.Get(..)`, `c.Param(..)`) is not the request. Grouped parameters (`ctx, r *http.Request`) all take the group's
+  type. A parameter of type `io.Reader` or `io.ReadCloser` that a callee reads (or keeps) counts as a body read when a
+  call site in the handler's tree passes `r.Body` (or a local assigned it) to it; matched by a name shared with other
+  functions it is `REVIEW`, and a callee that only keeps the reader gives a low `REVIEW`. A limit above the routes counts: an
+  `http.MaxBytesHandler(x, n)` around a router variable `x` whose routes in that package all belong to one router limits that
+  router and every group below it, and a handler variable assigned a value built around `http.MaxBytesHandler(..)` and then
+  registered is limited. A project middleware whose `MaxBytesReader` call sits inside an `if`, `switch` or `for` block
+  limits the route only conditionally, so a route that reads the body gets low `REVIEW`. Not seen: a wrapped router that is
+  passed to a function in another package, and a wrapper whose variable name stands for several routers in one package. A handler whose search was cut off where a read may lie below is `REVIEW` too. A handler that
   cannot be resolved (a variable, a call result) on a route that takes a body is `REVIEW`, never skipped; documentation
   mounts are not judged. A gin engine `MaxMultipartMemory` over 32 MiB and a fiber `Config.BodyLimit` over 32 MiB are
   reported (a value that is not a constant is `REVIEW`); the front end emits no gin assignment fact, so the assignment is read

@@ -818,3 +818,125 @@ def test_res002_a_context_derived_local_is_not_request_derived(tmp_path):
     handlers = _deep_chain("func d4(r *http.Request) {\n\tctx := r.Context()\n\ts.ctx = ctx\n}") + [
         _handler("h1", ["d1(r)"])]
     assert not _res002(_synthetic(tmp_path, handlers))
+
+
+# -- noise fix A: stores of the request itself only, router-wide limits, grouped parameters -------------------------
+def test_res002_a_store_of_a_value_read_from_the_request_in_a_cut_off_function_is_not_reported(tmp_path):
+    shapes = ('x.Name = r.FormValue("n")', "u.Path = r.URL.Path", 's.ua = r.Header.Get("UA")',
+              'name := r.FormValue("n")\n\ts.name = name', "later = r.URL.Query()", "ch <- r.URL.Path",
+              's.ua = strings.ToLower(r.Header.Get("UA"))')
+    for line in shapes:
+        handlers = _deep_chain(f"func d4(r *http.Request) {{\n\t{line}\n}}") + [_handler("h1", ["d1(r)"])]
+        assert not _res002(_synthetic(tmp_path, handlers)), line
+
+
+def test_res002_a_store_of_the_request_wrapped_in_a_call_or_literal_in_a_cut_off_function_stays_review(tmp_path):
+    shapes = ("s.b = io.NopCloser(r.Body)", "s.pending = &P{req: r}", "s.pending = P{r}", "s.req = r.WithContext(ctx)",
+              "s.req = r.Clone(ctx)", "ch <- r", "s.pending = r.Body", "s.b = *r")
+    for line in shapes:
+        handlers = _deep_chain(f"func d4(r *http.Request) {{\n\t{line}\n}}") + [_handler("h1", ["d1(r)"])]
+        got = _res002(_synthetic(tmp_path, handlers))
+        assert len(got) == 1 and got[0].confidence == "REVIEW", line
+
+
+def test_res002_a_mux_wrapped_by_max_bytes_handler_limits_every_route_on_it(tmp_path):
+    h = _handler("h1", ["io.ReadAll(r.Body)"])
+
+    def edit(facts):
+        base = next(c for c in _facts().calls if c.name == "MaxBytesHandler")
+        facts.calls.append(replace(base, file="big.go", line=3,
+                                   args=[replace(base.args[0], text="mux"), base.args[1]]))
+    assert not _res002(_synthetic(tmp_path, [h], edit=edit))
+
+
+def test_res002_a_max_bytes_handler_on_another_variable_limits_nothing_here(tmp_path):
+    h = _handler("h1", ["io.ReadAll(r.Body)"])
+
+    def edit(facts):
+        base = next(c for c in _facts().calls if c.name == "MaxBytesHandler")
+        facts.calls.append(replace(base, file="big.go", line=3,
+                                   args=[replace(base.args[0], text="other"), base.args[1]]))
+    got = _res002(_synthetic(tmp_path, [h], edit=edit))
+    assert len(got) == 1 and got[0].confidence is None
+
+
+def _unresolved_route(facts, name="h"):
+    facts.routes = [replace(r, handler=None, handler_name=name, snippet=f'g.Any("/*", {name})', router="r5")
+                    for r in facts.routes]
+
+
+def test_res002_a_handler_variable_wrapped_by_max_bytes_handler_then_registered_is_limited(tmp_path):
+    extra = ("func setup() {\n\th := echo.WrapHandler(http.MaxBytesHandler(gw, 1<<20))\n\tg.Any(\"/*\", h)\n}\n")
+    handlers = [_handler("h1", ["io.ReadAll(r.Body)"])]
+
+    def edit(facts):
+        base = next(c for c in _facts().calls if c.name == "MaxBytesHandler")
+        facts.calls.append(replace(base, file="big.go", line=9))
+        _unresolved_route(facts)
+    assert not _res002(_synthetic(tmp_path, handlers, extra=extra, edit=edit))
+
+
+def test_res002_a_handler_variable_not_wrapped_is_still_unresolved_review(tmp_path):
+    extra = "func setup() {\n\th := echo.WrapHandler(gw)\n\tg.Any(\"/*\", h)\n}\n"
+    handlers = [_handler("h1", ["io.ReadAll(r.Body)"])]
+    got = _res002(_synthetic(tmp_path, handlers, extra=extra, edit=_unresolved_route))
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+
+
+def _global_middleware(tmp_path, mw_body):
+    handlers = [("capmw", mw_body), _handler("h1", ["io.ReadAll(r.Body)"])]
+
+    def edit(facts):
+        mw = facts.functions["x.capmw"]
+        base = next(c for c in _facts().calls if c.name == "MaxBytesHandler")
+        facts.calls.append(replace(base, name="MaxBytesReader", file="big.go", line=mw.start_line + 2))
+        ref = replace(facts.middleware_uses[0].middleware, name="capmw", function=mw.id, import_path=None, symbol=None)
+        facts.middleware_uses = [replace(facts.middleware_uses[0], router="r3", kind="use", seq=1, middleware=ref)]
+        facts.routes = [replace(r, framework="gin", router="r3", seq=5, middleware=[]) for r in facts.routes]
+    return _res002(_synthetic(tmp_path, handlers, edit=edit))
+
+
+def test_res002_a_global_middleware_that_calls_max_bytes_reader_limits_the_routes(tmp_path):
+    body = "func capmw(w http.ResponseWriter, r *http.Request) {\n\tcfg := 1\n\tr.Body = http.MaxBytesReader(w, r.Body, 1)\n}"
+    assert not _global_middleware(tmp_path, body)
+
+
+def test_res002_a_global_middleware_that_limits_only_inside_an_if_is_low_review(tmp_path):
+    body = ("func capmw(w http.ResponseWriter, r *http.Request) {\n\tif cfg.Max > 0 {\n"
+            "\t\tr.Body = http.MaxBytesReader(w, r.Body, 1)\n\t}\n}")
+    got = _global_middleware(tmp_path, body)
+    assert len(got) == 1 and got[0].confidence == "REVIEW" and got[0].severity == "low"
+
+
+def test_res002_a_grouped_parameter_list_types_every_name_of_the_group(tmp_path):
+    handlers = _deep_chain("func d4(ctx, r *http.Request) { svc.Handle(ctx) }") + [_handler("h1", ["d1(r)"])]
+    got = _res002(_synthetic(tmp_path, handlers, edit=lambda f: _unresolved_call(f, "x.d4", "ctx")))
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+    h = _handler("h1", ["s.pending = ctx", "d1(r)"], sig="w http.ResponseWriter, ctx, r *http.Request")
+    got = _res002(_synthetic(tmp_path, _deep_chain("func d4(r *http.Request) { _ = r.URL }") + [h]))
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+
+
+def test_res002_a_reader_parameter_that_receives_the_request_body_and_is_read_is_a_finding(tmp_path):
+    handlers = [("parse", "func parse(rc io.ReadCloser) {\n\tio.ReadAll(rc)\n}"), _handler("h1", ["parse(r.Body)"])]
+    got = _res002(_synthetic(tmp_path, handlers))
+    assert len(got) == 1 and got[0].confidence is None and got[0].severity == "medium"
+    handlers = [("parse", "func parse(rc io.Reader) {\n\tjson.NewDecoder(rc).Decode(&v)\n}"),
+                _handler("h1", ["body := r.Body", "parse(body)"])]
+    got = _res002(_synthetic(tmp_path, handlers))
+    assert len(got) == 1 and got[0].confidence is None
+
+
+def test_res002_a_reader_parameter_called_by_a_shared_name_is_review_and_a_limited_body_is_not_reported(tmp_path):
+    handlers = [("parse#0", "func parse(rc io.ReadCloser) {\n\tio.ReadAll(rc)\n}"),
+                ("parse#1", "func parse(s string) {}"), _handler("h1", ["parse(r.Body)"])]
+    got = _res002(_synthetic(tmp_path, handlers))
+    assert len(got) == 1 and got[0].confidence == "REVIEW"
+    handlers = [("parse", "func parse(rc io.ReadCloser) {\n\tio.ReadAll(rc)\n}"), _handler("h1", ["parse(name)"])]
+    assert not _res002(_synthetic(tmp_path, handlers))
+
+
+def test_res002_a_reader_parameter_that_is_kept_by_the_callee_is_low_review(tmp_path):
+    handlers = [("keep", "func keep(rc io.ReadCloser) {\n\ts.rc = rc\n}"), _handler("h1", ["keep(r.Body)"])]
+    got = _res002(_synthetic(tmp_path, handlers))
+    assert len(got) == 1 and got[0].confidence == "REVIEW" and got[0].severity == "low"

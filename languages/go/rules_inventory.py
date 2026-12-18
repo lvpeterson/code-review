@@ -21,7 +21,7 @@ from languages.go import watch
 from languages.go.auth import effective_chain, resolve
 from languages.go.facts import CallFact, Function, MiddlewareRef, RouteFact, Value
 from languages.go.model import GoModel
-from languages.go.routes import full_path
+from languages.go.routes import full_path, router_chain
 from languages.go.rules_config import _At, _check_pprof, _go_text, _imports, _module
 from languages.go.rules_crypto import _num
 from languages.go.rules_errors import (_Region, _file_lines, _function_region, _function_text, _is, _match,
@@ -331,8 +331,98 @@ def _calls_in(calls: list[CallFact], file: str, start: int, end: int) -> list[Ca
 
 _REQ_PARAM = re.compile(r"\b([A-Za-z_]\w*)\s+\*\s*http\s*\.\s*Request\b")
 _CTX_PARAM = re.compile(r"\b([A-Za-z_]\w*)\s+(?:\*\s*gin\s*\.\s*Context|echo\s*\.\s*Context|\*\s*fiber\s*\.\s*Ctx)\b")
+_IDENT = r"[A-Za-z_]\w*"
+_REQ_TYPE = re.compile(r"\*\s*http\s*\.\s*Request")
+_CTX_TYPE = re.compile(r"\*\s*gin\s*\.\s*Context|echo\s*\.\s*Context|\*\s*fiber\s*\.\s*Ctx")
+_READER_TYPE = re.compile(r"io\s*\.\s*(?:Reader|ReadCloser)")
 _REQ_OF_CTX = re.compile(r"^([A-Za-z_]\w*)\s*\.\s*Request(?:\s*\(\s*\))?$")
 _OUTBOUND = r"\s*(?:,\s*[A-Za-z_]\w*\s*)?:?=\s*[\w.\[\]]*?\.(?:Do|Get|Post|Head|PostForm)\s*\("
+
+
+def _split_top(s: str) -> list[str]:
+    """``s`` split at the commas that are not inside brackets, each part stripped, empty parts dropped."""
+    parts, depth, cur = [], 0, []
+    for ch in s:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _paren(text: str, i: int) -> tuple[str, int]:
+    """The text inside the parentheses that open at ``text[i]`` and the index after the closing one."""
+    depth, j = 0, i
+    while j < len(text):
+        depth += (text[j] == "(") - (text[j] == ")")
+        j += 1
+        if depth == 0:
+            return text[i + 1:j - 1], j
+    return text[i + 1:], j
+
+
+def _typed(group: str) -> list[tuple[str, str]]:
+    """(name, type) of a parameter list. In ``ctx, r *http.Request`` every name of a group takes the type that
+    follows it; a list of bare types (no names) gives ``_`` for each."""
+    out: list[tuple[str, str]] = []
+    typ = None
+    for part in reversed(_split_top(group)):
+        m = re.match(rf"^({_IDENT})\s+(\S.*)$", part, re.S)
+        if m and not part.startswith(("func", "chan", "map")):
+            typ = m.group(2)
+            out.append((m.group(1), typ))
+        elif typ is not None and re.fullmatch(_IDENT, part):
+            out.append((part, typ))
+        else:
+            out.append(("_", part))
+    out.reverse()
+    return out
+
+
+_NAME_BEFORE_PAREN = re.compile(rf"\s*{_IDENT}\s*(?:\[[^\]]*\]\s*)?(?=\()")
+
+
+def _signatures(text: str) -> list[list[tuple[str, str]]]:
+    """The typed parameter lists of every ``func`` in ``text`` (a receiver is not a parameter)."""
+    out = []
+    for m in re.finditer(r"\bfunc\b", text):
+        i = m.end()
+        n = _NAME_BEFORE_PAREN.match(text, i)
+        if n:
+            i = n.end()
+        else:
+            while i < len(text) and text[i].isspace():
+                i += 1
+        if i >= len(text) or text[i] != "(":
+            continue
+        group, end = _paren(text, i)
+        n = _NAME_BEFORE_PAREN.match(text, end)
+        if n:                                   # the first group was the receiver: the next one holds the parameters
+            group, end = _paren(text, n.end())
+        out.append(_typed(group))
+    return out
+
+
+_PARAM_MEMO: dict[str, tuple[frozenset, frozenset, list]] = {}
+
+
+def _params(text: str) -> tuple[frozenset, frozenset, list]:
+    """(names typed ``*http.Request``, names typed as a framework context, signatures) of the funcs in ``text``."""
+    got = _PARAM_MEMO.get(text)
+    if got is None:
+        sigs = _signatures(text)
+        req = {n for sig in sigs for n, t in sig if _REQ_TYPE.fullmatch(t.strip())} | set(_REQ_PARAM.findall(text))
+        ctx = {n for sig in sigs for n, t in sig if _CTX_TYPE.fullmatch(t.strip())} | set(_CTX_PARAM.findall(text))
+        if len(_PARAM_MEMO) > 20000:
+            _PARAM_MEMO.clear()
+        got = _PARAM_MEMO[text] = (frozenset(req), frozenset(ctx), sigs)
+    return got
 
 
 def _body_receiver(c: CallFact) -> str | None:
@@ -345,10 +435,11 @@ def _body_receiver(c: CallFact) -> str | None:
 
 def _receiver_kind(text: str, recv: str) -> str:
     """``request`` (the handler's own request), ``outbound`` (a response the code fetched) or ``unknown``."""
-    if recv in set(_REQ_PARAM.findall(text)):
+    req, ctx, _ = _params(text)
+    if recv in req:
         return "request"
     m = _REQ_OF_CTX.match(recv)
-    if m and m.group(1) in set(_CTX_PARAM.findall(text)):
+    if m and m.group(1) in ctx:
         return "request"
     if re.fullmatch(r"[A-Za-z_]\w*", recv) and re.search(r"(?:^|[\s;{])" + re.escape(recv) + _OUTBOUND, text, re.M):
         return "outbound"
@@ -423,7 +514,8 @@ def _expr_at(text: str, pos: int) -> str:
 def _request_names(text: str) -> set[str]:
     """The names in a function that may hold the request, its body or the framework context: its parameters and the
     usual names, plus every local assigned from an expression that mentions one of them (repeated, at most 5 passes)."""
-    names = set(_REQ_PARAM.findall(text)) | set(_CTX_PARAM.findall(text)) | (_REQ_NAMES - set(_STD_CTX.findall(text)))
+    req, ctx, _ = _params(text)
+    names = set(req) | set(ctx) | (_REQ_NAMES - set(_STD_CTX.findall(text)))
     assigns = [(m.group(1), _CTX_CALL.sub("", _expr_at(text, m.end()))) for m in _ASSIGN.finditer(text)]
     for _ in range(5):
         hit = re.compile(rf"\b(?:{'|'.join(sorted(map(re.escape, names)))})\b|\.\s*(?:Body|Request)\b")
@@ -444,21 +536,76 @@ def _mentions_request(expr: str, names: set[str]) -> bool:
     return bool(re.search(rf"\b(?:{'|'.join(sorted(map(re.escape, names)))})\b|\.\s*(?:Body|Request)\b", expr))
 
 
+_REQ_RETURNING = r"(?:Clone|WithContext|Request)"
+
+
+def _holds(expr: str, names: set[str], depth: int = 0) -> bool:
+    """True when the value of ``expr`` IS the request, its body or the framework context (one of ``names``), or wraps
+    one: a bare name, ``r.Body``, ``c.Request()``, ``r.WithContext(..)``, a composite literal with one of them as a
+    field value, or a function call that is given one. The result of any other method call or field read on them
+    (``r.FormValue(..)``, ``r.URL.Path``, ``r.Header.Get(..)``, ``c.Param(..)``, ``r.Context()``) is not."""
+    e = _CTX_CALL.sub("", expr).strip().lstrip("&*").strip()
+    while e.startswith("(") and e.endswith(")") and _paren(e, 0)[1] == len(e):
+        e = e[1:-1].strip().lstrip("&*").strip()
+    if not e or depth > 6:
+        return False
+    if re.fullmatch(_IDENT, e):
+        return e in names
+    m = re.fullmatch(rf"({_IDENT})\s*\.\s*(?:Body|Request)(?:\s*\(\s*\))?(?:\s*\.\s*Body)?", e)
+    if m:
+        return m.group(1) in names
+    m = re.fullmatch(rf"({_IDENT})\s*\.\s*{_REQ_RETURNING}\s*\(.*\)", e, re.S)
+    if m:
+        return m.group(1) in names
+    m = re.match(r"[\w.\[\]*]*\s*\{", e)
+    if m and e.endswith("}"):
+        for part in _split_top(e[m.end():-1]):
+            if _holds(re.sub(rf"^\s*{_IDENT}\s*:(?!=)\s*", "", part), names, depth + 1):
+                return True
+        return False
+    m = re.fullmatch(rf"((?:{_IDENT}\s*\.\s*)*{_IDENT})\s*\((.*)\)", e, re.S)
+    if m:
+        if re.split(r"\s*\.\s*", m.group(1))[0] in names:
+            return False                      # a method of the request or the context: its result is not the request
+        return any(_holds(a, names, depth + 1) for a in _split_top(m.group(2)))
+    return False
+
+
+def _holder_names(text: str) -> set[str]:
+    """The names in a function that hold the request, its body or the framework context: its parameters and the usual
+    names, plus every local assigned a value that `_holds` one of them (repeated, at most 5 passes)."""
+    req, ctx, _ = _params(text)
+    names = set(req) | set(ctx) | (_REQ_NAMES - set(_STD_CTX.findall(text)))
+    assigns = [(m.group(1), _expr_at(text, m.end())) for m in _ASSIGN.finditer(text)]
+    for _ in range(5):
+        grown = False
+        for lhs, rhs in assigns:
+            if _holds(rhs, names):
+                for v in re.split(r"\s*,\s*", lhs):
+                    if v != "_" and v not in names:
+                        names.add(v)
+                        grown = True
+        if not grown:
+            break
+    return names
+
+
 def _stores_request(text: str) -> bool:
-    """True when the function keeps the request, its body or the framework context (or a value derived from them)
+    """True when the function keeps the request, its body or the framework context (or a local that holds one)
     somewhere that outlives the call: a field, a package-level variable, a channel, or a closure that is assigned,
-    returned, passed or started with `go`. Source-text matching, so it errs towards yes."""
-    names = _request_names(text)
+    returned, passed or started with `go`. Only a value that IS the request counts (`_holds`): a string read from it
+    (`x.Name = r.FormValue("n")`) does not. Source-text matching, so it errs towards yes."""
+    names = _holder_names(text)
     alt = "|".join(sorted(map(re.escape, names)))
     for m in _FIELD_ASSIGN.finditer(text):
-        if _mentions_request(_expr_at(text, m.end()), names):
+        if _holds(_expr_at(text, m.end()), names):
             return True
     for m in _SEND.finditer(text):
-        if _mentions_request(_expr_at(text, m.end()), names):
+        if _holds(_expr_at(text, m.end()), names):
             return True
     for m in re.finditer(r"(?:^|[{;])[ \t]*([A-Za-z_]\w*)\s*(?<![:=!<>])=(?!=)\s*", text, re.M):
         v = m.group(1)
-        if v != "_" and _mentions_request(_expr_at(text, m.end()), names) \
+        if v != "_" and _holds(_expr_at(text, m.end()), names) \
                 and not re.search(rf"\bvar\s+{v}\b|\b{v}\s*(?:,\s*\w+\s*)?:=|[(,]\s*{v}\s+[\w*\[]", text):
             return True
     for m in _CLOSURE.finditer(text):
@@ -469,6 +616,72 @@ def _stores_request(text: str) -> bool:
         if re.search(rf"\b(?:{alt})\b", text[m.end():i]):
             return True
     return False
+
+
+def _stores_name(text: str, name: str) -> bool:
+    """True when ``name`` (or a value that wraps it) is assigned to a field, a package variable or sent on a channel."""
+    names = {name}
+    for m in list(_FIELD_ASSIGN.finditer(text)) + list(_SEND.finditer(text)):
+        if _holds(_expr_at(text, m.end()), names):
+            return True
+    return False
+
+
+def _call_args(text: str, name: str) -> list[list[str]]:
+    """The argument lists of the calls of ``name`` (plain or qualified) in ``text``."""
+    out = []
+    for m in re.finditer(rf"(?<![\w])(?:{_IDENT}\s*\.\s*)*{re.escape(name)}\s*\(", text):
+        out.append(_split_top(_paren(text, m.end() - 1)[0]))
+    return out
+
+
+def _body_arg(text: str, arg: str) -> str | None:
+    """The receiver ``x`` when ``arg`` is ``x.Body`` or a local assigned ``x.Body``, else None."""
+    arg = arg.strip()
+    m = re.fullmatch(rf"({_IDENT})\s*\.\s*Body", arg)
+    if m:
+        return m.group(1)
+    if re.fullmatch(_IDENT, arg):
+        a = re.search(rf"(?:^|[\s;{{]){re.escape(arg)}\s*(?::=|=(?!=))\s*({_IDENT})\s*\.\s*Body\s*$", text, re.M)
+        if a:
+            return a.group(1)
+    return None
+
+
+def _reader_flows(model: GoModel, scan: "_Scan", reach: "_Reach"):
+    """Reads of a reader parameter whose argument, at a call site in the handler's tree, is the request body.
+    Returns (reads tied to the request, reads that may be, whether the reader is kept, whether the callee was matched by
+    name only)."""
+    names = _by_name(model)
+    req: list[CallFact] = []
+    unk: list[CallFact] = []
+    stored = by_name = False
+    for callee in reach.regions:
+        fname, reads, kept = scan.reader_reads(callee)
+        if fname is None or not (reads or kept):
+            continue
+        sure = len(names.get(fname, ())) == 1
+        for caller in reach.regions:
+            if caller is callee:
+                continue
+            for args in _call_args(caller.text, fname):
+                for idx in {i for i, _ in reads} | ({i for i in range(len(args))} if kept else set()):
+                    if idx >= len(args):
+                        continue
+                    recv = _body_arg(caller.text, args[idx])
+                    if recv is None:
+                        continue
+                    kind = _receiver_kind(caller.text, recv)
+                    if kind == "outbound":
+                        continue
+                    for i, c in reads:
+                        if i == idx:
+                            (req if kind == "request" else unk).append(c)
+                            by_name = by_name or not sure
+                    if kept:
+                        stored = True
+                        by_name = by_name or not sure
+    return req, unk, stored, by_name
 
 
 def _may_read(model: GoModel, scan: "_Scan") -> set[str]:
@@ -500,7 +713,8 @@ def _may_read(model: GoModel, scan: "_Scan") -> set[str]:
             _REQ_ARG.match(a.text.strip()) or _mentions_request(a.text, req_names) for a in c.args)
             for c in unresolved.get(f.file, ()))
         rq, unk = scan.read_in(reg)
-        if rq or unk or passes or scan.limited(reg) or _stores_request(reg.text):
+        rr = scan.reader_reads(reg)
+        if rq or unk or passes or scan.limited(reg) or _stores_request(reg.text) or rr[1] or rr[2]:
             reads.add(f.id)
             work.append(f)
     while work:
@@ -559,9 +773,12 @@ def _reach(model: GoModel, start: _Region, own: Function | None, may_read: set[s
 class _Scan:
     """The calls of one scan indexed by file, and per region the calls found in it (computed once per region)."""
 
-    def __init__(self, model: GoModel, reads: list[CallFact], limits: list[CallFact]):
+    def __init__(self, model: GoModel, reads: list[CallFact], limits: list[CallFact],
+                 all_reads: list[CallFact] | None = None):
         self.model = model
         self.reads = self._index(reads)
+        self.all_reads = self._index(all_reads if all_reads is not None else reads)
+        self._rparam_memo: dict[tuple, tuple[str | None, list[tuple[int, CallFact]], bool]] = {}
         self.limits = self._index(limits)
         self._limit_memo: dict[tuple, bool] = {}
         self._read_memo: dict[tuple, tuple[list[CallFact], list[CallFact]]] = {}
@@ -576,6 +793,24 @@ class _Scan:
     @staticmethod
     def _within(idx: dict[str, list[CallFact]], r: _Region) -> list[CallFact]:
         return [c for c in idx.get(r.file, ()) if r.start <= c.line <= r.end]
+
+    def reader_reads(self, r: _Region) -> tuple[str | None, list[tuple[int, CallFact]], bool]:
+        """(the name of the function the region declares, the reads of an ``io.Reader`` or ``io.ReadCloser``
+        parameter of it as (parameter index, read call), whether such a parameter is stored where it outlives the call)."""
+        key = (r.file, r.start, r.end)
+        if key not in self._rparam_memo:
+            name, reads, stored = None, [], False
+            sigs = _params(r.text)[2] if _READER_TYPE.search(r.text) else []
+            m = re.search(rf"\bfunc\s*(?:\([^)]*\)\s*)?({_IDENT})\s*(?:\[[^\]]*\]\s*)?\(", r.text)
+            if sigs and m:
+                name = m.group(1)
+                params = {n: i for i, (n, t) in enumerate(sigs[0]) if n != "_" and _READER_TYPE.fullmatch(t.strip())}
+                for c in self._within(self.all_reads, r):
+                    if c.args and c.args[0].text.strip() in params and c.name != "ParseMultipartForm":
+                        reads.append((params[c.args[0].text.strip()], c))
+                stored = any(_stores_name(r.text, n) for n in params)
+            self._rparam_memo[key] = (name, reads, stored)
+        return self._rparam_memo[key]
 
     def limited(self, r: _Region) -> bool:
         key = (r.file, r.start, r.end)
@@ -605,13 +840,47 @@ class _Scan:
         return self._read_memo[key]
 
 
+_BLOCK_HEAD = re.compile(r"^\s*(?:if|else|switch|select|for|case|default)\b", re.M)
+
+
+def _conditional(model: GoModel, fn: Function, c: CallFact) -> bool:
+    """True when the call sits inside an ``if``, ``else``, ``switch``, ``select``, ``for`` or ``case`` block of the
+    function (a block the function's own body or a closure it returns does not make conditional)."""
+    reg = _fn_region(model, fn)
+    if reg is None or not reg.start <= c.line <= reg.end:
+        return False
+    lines = reg.text.split("\n")
+    k = c.line - reg.start
+    upto = "\n".join(lines[:k]) + ("\n" if k else "")
+    call_line = lines[k] if k < len(lines) else ""
+    at = call_line.find(c.name)
+    upto += call_line[:at] if at >= 0 else ""
+    stack: list[str] = []
+    head_from = 0
+    for i, ch in enumerate(upto):
+        if ch == "{":
+            stack.append(upto[head_from:i])
+            head_from = i + 1
+        elif ch == "}":
+            if stack:
+                stack.pop()
+            head_from = i + 1
+        elif ch == ";":
+            head_from = i + 1
+    return any(_BLOCK_HEAD.search(h) for h in stack)
+
+
 def _ref_limits(model: GoModel, ref: MiddlewareRef, limits: list[CallFact]) -> str:
-    """``yes`` (limits the body), ``no`` (known not to) or ``maybe`` (the scanner cannot read it)."""
+    """``yes`` (limits the body), ``cond`` (limits it only inside a conditional block), ``no`` (known not to) or
+    ``maybe`` (the scanner cannot read it)."""
     if ref.import_path and ref.symbol and _in_limit(ref.import_path, _LIMIT_MIDDLEWARE, ref.symbol):
         return "yes"
     fn = model.facts.functions.get(ref.function) if ref.function else None
     if fn is not None:
-        return "yes" if _calls_in(limits, fn.file, fn.start_line, fn.end_line) else "no"
+        hits = _calls_in(limits, fn.file, fn.start_line, fn.end_line)
+        if not hits:
+            return "no"
+        return "yes" if any(not _conditional(model, fn, c) for c in hits) else "cond"
     if ref.import_path:
         return "no"
     return "maybe"
@@ -623,9 +892,45 @@ def _chain_limit(model: GoModel, rf: RouteFact, limits: list[CallFact]) -> tuple
     if "yes" in states:
         return "yes", []
     notes = list(reasons)
+    if "cond" in states:
+        notes.append("a middleware on the route limits the body only inside a conditional block")
     if "maybe" in states:
         notes.append("a middleware on the route could not be read")
-    return ("maybe" if notes else "no"), notes
+    return ("cond" if "cond" in states else "maybe" if notes else "no"), notes
+
+
+def _limited_routers(model: GoModel, limits: list[CallFact]) -> set[str]:
+    """Ids of the routers whose whole tree sits under an ``http.MaxBytesHandler(x, n)``: ``x`` is a plain variable and
+    the routes registered as ``x.Handle(..)`` in the package of the call all belong to one router. A name that stands
+    for more than one router in the package is left out (the scanner cannot tell which one is wrapped)."""
+    out: set[str] = set()
+    for c in limits:
+        if c.name != "MaxBytesHandler" or not c.args:
+            continue
+        v = c.args[0].text.strip()
+        if not re.fullmatch(_IDENT, v):
+            continue
+        pat = re.compile(rf"^\s*{re.escape(v)}\s*\.")
+        here = posixpath.dirname(c.file)
+        ids = {rf.router for rf in _routes(model)
+               if posixpath.dirname(rf.file) == here and pat.match(rf.snippet or "")}
+        if len(ids) == 1 and None not in ids:
+            out |= ids
+    return out
+
+
+def _wrapped_var(model: GoModel, rf: RouteFact, limits: list[CallFact]) -> bool:
+    """True when the handler of an unresolved route is a variable assigned a value built around
+    ``http.MaxBytesHandler(..)`` in the same file (``h := echo.WrapHandler(http.MaxBytesHandler(gw, n))``)."""
+    if rf.handler is not None or not re.fullmatch(_IDENT, rf.handler_name or ""):
+        return False
+    lines = _file_lines(model, rf.file) or []
+    pat = re.compile(rf"(?:^|[\n;{{])\s*(?:var\s+)?{re.escape(rf.handler_name)}\s*(?::=|=)(?!=)")
+    for c in limits:
+        if c.file == rf.file and c.name == "MaxBytesHandler" and 0 < c.line <= len(lines):
+            if pat.search("\n".join(lines[max(0, c.line - 3):c.line])):
+                return True
+    return False
 
 
 def _doc_call_on(model: GoModel, rf: RouteFact, docs: list[CallFact]) -> bool:
@@ -638,18 +943,21 @@ def _check_bodies(model: GoModel) -> list[Finding]:
              or (c.recv == "Request" and c.name == "ParseMultipartForm" and _is(c.pkg, "net/http"))]
     limits = [c for c in calls if _in_limit(c.pkg, _LIMIT_CALLS, c.name)]
     docs = calls_for(model, "GO-INV-002")
-    scan = _Scan(model, [c for c in reads if c.name == "ParseMultipartForm" or _body_receiver(c) is not None], limits)
+    scan = _Scan(model, [c for c in reads if c.name == "ParseMultipartForm" or _body_receiver(c) is not None], limits, reads)
     out: list[Finding] = []
+    wrapped = _limited_routers(model, limits)
     for rf in _routes(model):
         if _doc_call_on(model, rf, docs):
             continue
         chain, notes = _chain_limit(model, rf, limits)
         if chain == "yes":
             continue
-        end = _reg_end(model, rf)
-        if _calls_in(limits, rf.file, rf.line, end):
+        if wrapped and wrapped & {r.id for r in router_chain(rf.router, model.facts)[0]}:
             continue
-        sev = "low" if rf.framework == "echo" else "medium"
+        end = _reg_end(model, rf)
+        if _calls_in(limits, rf.file, rf.line, end) or _wrapped_var(model, rf, limits):
+            continue
+        sev = "low" if rf.framework == "echo" or chain == "cond" else "medium"
         region = _route_region(model, rf)
         if region is None:
             if rf.methods is not None and not _BODY_METHODS & {m.upper() for m in rf.methods}:
@@ -673,7 +981,14 @@ def _check_bodies(model: GoModel) -> list[Finding]:
                 req.setdefault((c.file, c.line, c.name), c)
             for c in got_unk:
                 unk.setdefault((c.file, c.line, c.name), c)
+        fr, fu, kept, by_name = _reader_flows(model, scan, reach)
+        for c in fr:
+            req.setdefault((c.file, c.line, c.name), c)
+        for c in fu:
+            unk.setdefault((c.file, c.line, c.name), c)
         bad, why = [], []
+        if by_name:
+            why.append("the function that reads the body is matched to its call site by name only")
         for c in req.values():
             if c.name == "ParseMultipartForm":
                 n = _num(c.args[0]) if c.args else None
@@ -686,6 +1001,14 @@ def _check_bodies(model: GoModel) -> list[Finding]:
         if unknown_only:
             bad = list(unk.values())
             why.append("the receiver of `.Body` could not be tied to the handler's request")
+        if not bad and kept:
+            out.append(watch.finding(
+                "GO-RES-002", "low", "request body kept by a function the handler calls: request body size not checked",
+                f"The handler of `{full_path(rf, model.facts)}` passes the request body to a function of the project "
+                "that keeps it where it outlives the call (a field or a channel), so the body may be read later with no "
+                "size limit. Check that the handler caps the body with `http.MaxBytesReader`. It is REVIEW because the "
+                "later read is not visible.", rf, REVIEW))
+            continue
         if not bad:
             if reach.truncated:                    # any method: a Go handler can read r.Body on a GET
                 out.append(watch.finding(
