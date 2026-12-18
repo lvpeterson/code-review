@@ -4269,8 +4269,11 @@
       "mac", "hmac", "sig", "signature", "digest"
     ],
     "flows": {
-      "$comment": "name words that mark a login or session handler (GO-LOG-003, GO-DES-001); a path segment or handler name matches on its name tokens, or two adjacent tokens joined. limiters: rate-limit libraries (GO-RES-005, GO-DES-001), each an import path that matches every major version, or an import path, a hash and one symbol of that package",
+      "$comment": "name words that mark a login or session handler (GO-LOG-003, GO-DES-001); a path segment or handler name matches on its name tokens, or two adjacent tokens joined. limiters: rate-limit libraries (GO-RES-005, GO-DES-001), each an import path that matches every major version, or an import path, a hash and one symbol of that package. flow_words: whole name words of a sensitive business flow (GO-DES-001; login_words count too). csrf: CSRF protection libraries (GO-CSRF-001), same entry form as limiters. captcha: CAPTCHA verify packages (an import path) and verify endpoints (an https URL) a handler calls (GO-DES-001)",
       "login_words": ["login", "signin", "logon", "auth", "session", "token"],
+      "flow_words": ["login", "signin", "signup", "register", "password", "reset", "otp", "mfa", "verify", "checkout", "payment", "coupon", "redeem", "invite"],
+      "csrf": ["github.com/gorilla/csrf", "github.com/utrack/gin-csrf", "github.com/gofiber/fiber/middleware/csrf", "github.com/labstack/echo/middleware#CSRF", "github.com/labstack/echo/middleware#CSRFWithConfig", "github.com/justinas/nosurf", "net/http#NewCrossOriginProtection"],
+      "captcha": ["github.com/dpapathanasiou/go-recaptcha", "github.com/ezzarghili/recaptcha-go", "github.com/mojocn/base64Captcha", "github.com/dchest/captcha", "https://www.google.com/recaptcha/api/siteverify", "https://www.recaptcha.net/recaptcha/api/siteverify", "https://hcaptcha.com/siteverify", "https://api.hcaptcha.com/siteverify", "https://challenges.cloudflare.com/turnstile/v0/siteverify"],
       "limiters": ["golang.org/x/time/rate", "github.com/ulule/limiter", "github.com/didip/tollbooth", "github.com/go-chi/httprate", "github.com/gofiber/fiber/middleware/limiter", "github.com/labstack/echo/middleware#RateLimiter", "github.com/labstack/echo/middleware#RateLimiterWithConfig", "github.com/throttled/throttled", "github.com/sethvargo/go-limiter"]
     },
     "cipher_suites": {

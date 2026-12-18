@@ -1,0 +1,32 @@
+[
+ {
+  "rule": "GO-CSRF-001",
+  "file": "main.go",
+  "line": 109,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CSRF-001",
+  "file": "main.go",
+  "line": 110,
+  "confidence": null
+ },
+ {
+  "rule": "GO-DES-001",
+  "file": "main.go",
+  "line": 128,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-DES-001",
+  "file": "main.go",
+  "line": 129,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-DES-001",
+  "file": "main.go",
+  "line": 131,
+  "confidence": "REVIEW"
+ }
+]

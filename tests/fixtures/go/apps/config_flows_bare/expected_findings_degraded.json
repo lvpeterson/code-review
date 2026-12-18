@@ -1,0 +1,14 @@
+[
+ {
+  "rule": "GO-DES-001",
+  "file": "main.go",
+  "line": 27,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-DES-001",
+  "file": "main.go",
+  "line": 28,
+  "confidence": "REVIEW"
+ }
+]

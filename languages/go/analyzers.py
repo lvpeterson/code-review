@@ -7,8 +7,8 @@ from typing import Callable
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.registry import register
-from languages.go import (rules_auth, rules_config, rules_crypto, rules_errors, rules_inventory, rules_object,
-                          rules_session, rules_taint)
+from languages.go import (rules_auth, rules_config, rules_crypto, rules_errors, rules_flows, rules_inventory,
+                          rules_object, rules_session, rules_taint)
 from languages.go.auth import AuthVerdict, resolve
 from languages.go.facts import RouteFact
 from languages.go.model import GoModel, get_model
@@ -64,6 +64,8 @@ class GoAnalyzer(BaseFrameworkAnalyzer):
         findings += rules_taint.check(
             model, self._triples, self.framework, self._orphans, self._is_owner(model))
         findings += rules_object.check(
+            model, self._triples, self.framework, self._orphans, self._is_owner(model))
+        findings += rules_flows.check(
             model, self._triples, self.framework, self._orphans, self._is_owner(model))
         return findings
 

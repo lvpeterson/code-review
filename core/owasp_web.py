@@ -189,6 +189,11 @@ _add(["GO-SEC-001", "GO-SESS-001", "GO-SESS-002", "GO-SESS-003", "GO-JWT-001", "
 # timeouts (GO-RES-001, 003) are unrestricted resource consumption (API4), a resource and design weakness.
 _add([f"GO-CFG-00{n}" for n in range(1, 7)], "A02", "A05", "API8")
 _add(["GO-RES-001", "GO-RES-002", "GO-RES-003", "GO-RES-005"], "A06", "A04", "API4")
+# Route-level flow rules (languages/go/rules_flows.py), as the spec's mapping: a cookie-authenticated form route with no CSRF
+# protection is broken access control (A01, as AUTH-003 and DNL-CSRF-001, no API row), and a sensitive business flow with
+# no rate limit or CAPTCHA is insecure design and API6 on any API.
+_add(["GO-CSRF-001"], "A01", "A01", None)
+_add(["GO-DES-001"], "A06", "A04", "API6", "always")
 # Inventory and request size (languages/go/rules_inventory.py), as the spec's mapping: debug endpoints, API
 # documentation, old API versions and gRPC reflection are improper inventory management (API9) and a misconfiguration
 # of the deployed surface, on any API; an unbounded request body and a missing rate limit are unrestricted resource

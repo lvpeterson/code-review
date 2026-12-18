@@ -232,7 +232,7 @@ functions are named in the notes too, with those that gave no flows marked "not 
 - gRPC messages are not sources; values stored in an object by one request and read in another are not
   traced.
 - No rule for XXE (the Go standard library does not resolve external entities) or header injection (the
-  standard library rejects newlines in header values). `GO-DES-001` is in Plan 3.
+  standard library rejects newlines in header values).
 - `exec.Cmd` values built field by field; `clause.Expr{SQL: ...}`; the ORMs bun, xorm and ent have no rows (an id
   route using them gets `REVIEW`); ssh; the coder/nhooyr websocket package; fiber v3 client APIs other than
   Get, Post, Put, Patch, Delete and Head; fasthttp response writers and `RequestCtx` fields have no rows.
@@ -505,3 +505,38 @@ subpackages, or an import path, `#` and one symbol. GO-RES-005 reads it, and the
   it `REVIEW`; a project function with such a name that no chain uses suppresses nothing. Reported at the first protected
   route. `REVIEW` in a degraded run or when a middleware could not be read.
 
+## Route flow rules (`rules_flows.py`)
+
+Route-level rules, called from `GoAnalyzer.run_baseline_checks` like the taint and object rules (a finding belongs to the analyzer
+of its route and its orphans). Web 2025 / 2021 / API: GO-CSRF-001 A01 / A01 / none; GO-DES-001 A06 / A04 / API6 (always). A route
+is dropped only on positive evidence that the rule does not apply; a name that only looks like a control, an unresolved chain, an
+unread handler, an unknown method or a conditional control keeps the finding at `REVIEW`. A finding is definite only in a run that
+is not degraded, for a type-resolved route, with every deciding fact known. The tables are `watch.flows.flow_words`,
+`watch.flows.csrf` and `watch.flows.captcha`, with `limiters` and `login_words` from the rules above; library entries have the form
+of `limiters` (an import path matching every major version, or an import path, `#` and one symbol).
+
+- **GO-CSRF-001** (medium) -- a route for POST, PUT, PATCH or DELETE (or for every method: `REVIEW`) whose auth is a cookie
+  credential, whose handler (or a function it calls) reads form values (`FormValue`, `PostFormValue`, `ParseForm`, `PostForm`,
+  `FormFile`, `MultipartForm`, gin `PostForm*`, `binding.Form`, or `ShouldBind`, `Bind`, `BodyParser` into a struct with `form`
+  tags), and with no CSRF protection on its own resolved chain. The credential kind is read from the denying middleware's own body
+  and the functions it calls: a cookie read (`Cookie`, `Cookies`, a session or store read) makes it a cookie, also when a header is
+  read too; only `Authorization`, API-key or similar header reads make it a header, which is not reported; a body that shows
+  neither is `unknown` (`REVIEW`). A catalog middleware (JWT, basic auth, key auth) counts as a header unless a file that imports its
+  package mentions a cookie. A rate limiter that denies is not a credential check. An `unknown` auth chain with a form read is
+  `REVIEW`; with a handler read in full that reads no form it is not reported. A CSRF library of `watch.flows.csrf` (gorilla/csrf,
+  gin-csrf, echo `CSRF`, fiber csrf, nosurf, `http.CrossOriginProtection`) suppresses only on the route's own chain, not conditional
+  and not on a wrapper that the router is also served without; a middleware named like CSRF that is not in the table, a chain the
+  scanner could not resolve, or a CSRF library used where the scanner cannot place it keeps the finding at `REVIEW`.
+- **GO-DES-001** (medium) -- a state-changing route (any method: `REVIEW`) whose path segments or handler name hold a whole word of
+  `flow_words` or `login_words` (split on case, `/`, `-`, `_`; `/footprint` is not `otp`, a parameter segment is not a word, a GET
+  route is not a submission) with no limiter on its chain and no CAPTCHA verify in its handler. A limiter is an entry of
+  `watch.flows.limiters` on the chain (not conditional), or a project middleware whose body calls one. A CAPTCHA verify is a call to
+  a package of `watch.flows.captcha`, or a verify endpoint written in the handler, in the handler or a function it calls directly,
+  not in a conditional block. A call named like a CAPTCHA check whose body shows neither is `REVIEW`. A limiter used elsewhere in the
+  project (a chain, call, import or a middleware named like one) but not on this chain, a conditional or name-only limiter, an
+  unread middleware or handler, and a chain the scanner could not resolve are `REVIEW`.
+- Known gaps: the form-read search follows the handler's callees by name (three levels), not through interfaces or function
+  values; a call to a library that reads the request from a context argument is not followed; `ShouldBind` into a struct with only
+  `json` tags is taken as not a form (gin falls back to field names for a form body); the credential of a catalog middleware
+  configured to read a cookie in a file that does not import its package is read as a header; a limiter or CAPTCHA behind a
+  handler value the scanner cannot resolve is `REVIEW`, not suppression.

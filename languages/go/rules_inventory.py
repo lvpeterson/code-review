@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, replace
 
 from core.models import Finding
-from languages.go import watch
+from languages.go import flow_tables, watch
 from languages.go.auth import effective_chain, resolve
 from languages.go.facts import CallFact, Function, MiddlewareRef, RouteFact, Value
 from languages.go.model import GoModel
@@ -1274,49 +1274,23 @@ _LIMITER_NAME = re.compile(r"(?i)rate[-_]?limit|throttl|limiter")
 
 
 def _limiter_entries() -> list[tuple[str, str]]:
-    return [tuple(e.partition("#")[::2]) for e in load_tables().watch.get("flows", {}).get("limiters", [])]
+    return flow_tables.entries("limiters")
 
 
 def _limiter_path(path: str | None, symbol: str | None = None) -> bool:
-    if not path:
-        return False
-    for entry, sym in _limiter_entries():
-        for cand in pkg_candidates(path):
-            if sym:
-                if cand == entry and symbol == sym:
-                    return True
-            elif cand == entry or cand.startswith(entry + "/"):
-                return True
-    return False
+    return flow_tables.path_match("limiters", path, symbol)
 
 
 def _all_refs(model: GoModel) -> list[MiddlewareRef]:
-    facts = model.facts
-    refs = [m for r in facts.routers.values() for m in r.middleware]
-    refs += [u.middleware for u in facts.middleware_uses]
-    refs += [m for w in facts.root_wrappers for m in w.middleware]
-    refs += [m for rf in facts.routes for m in rf.middleware]
-    return refs
+    return flow_tables.all_refs(model)
 
 
 def _has_limiter(model: GoModel) -> str:
     """``yes`` when a limiter of the table is used (a middleware, a call or an import), ``name`` when only a middleware
     of a route chain is named like one, else ``no``. A project function named like a limiter that no chain uses
     counts for nothing."""
-    for ref in _all_refs(model):
-        if _limiter_path(ref.import_path, ref.symbol):
-            return "yes"
-    if any(_limiter_path(c.pkg) for c in model.facts.calls):
+    if flow_tables.used_in_module(model, "limiters"):
         return "yes"
-    symbols = [(e, s) for e, s in _limiter_entries() if s]
-    for file, line, alias, path in _imports(model):
-        if _limiter_path(path):
-            return "yes"
-        for entry, sym in symbols:
-            if entry in pkg_candidates(path):
-                name = alias or [p for p in path.split("/") if not re.fullmatch(r"v\d+", p)][-1]
-                if re.search(r"\b" + re.escape(name) + r"\s*\.\s*" + re.escape(sym) + r"\b", _go_text(model, file)):
-                    return "yes"
     for ref in _all_refs(model):
         fn = model.facts.functions.get(ref.function) if ref.function else None
         if _LIMITER_NAME.search(ref.name) or (fn is not None and _LIMITER_NAME.search(fn.name)):
