@@ -145,7 +145,7 @@ def test_fixture_flows_are_a_superset_of_the_helper_expectation():
     got = {(f["class"], f["sink"]["file"], f["sink"]["line"]) for f in extract_flows(root)}
     want = {(f["class"], f["sink"]["file"], f["sink"]["line"]) for f in expected}
     assert want <= got
-    assert len(want) == len(expected) == 25
+    assert len(want) == len(expected) == 26
     # and each expected flow keeps its class-specific detail where the syntax shows it
     by = {(f["class"], f["sink"]["file"], f["sink"]["line"]): f for f in extract_flows(root)}
     for e in expected:

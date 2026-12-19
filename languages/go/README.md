@@ -340,9 +340,11 @@ functions are named in the notes too, with those that gave no flows marked "not 
 - A route whose id is read by a helper function (not the handler) has no flow attributed to it, so it gets
   the "no object access seen" `REVIEW` as well as the flow's own finding.
 - `any` fields of a response struct deeper than 3 levels are not looked at.
-- Request data captured by a closure that is passed to a library function (`sync.Once.Do`, gorm `Transaction`) is not
-  followed in the main taint pass, SQL injection included. **silent** in the helper (a run gives no GO-INJ-001 where the
-  same code outside the closure does); the front end reports it (`REVIEW`). GO-RES-004 follows such closures.
+- A closure, method value or named function that is passed to a library function (`sync.Once.Do`, gorm `Transaction`)
+  counts as called there in the main taint pass: request data it captures reaches a sink inside it, and what it writes
+  to a captured variable is seen after the call. The parameters the library supplies (`tx`) carry nothing. A closure
+  kept in a struct field, a map or a slice, or sent on a channel, is not followed there: **silent** in the helper (the
+  front end reports the plain shapes at `REVIEW`).
 - A "call tree too deep" note on a large app means flows past that depth were not followed. **silent**, not proven (no deep
   app was built).
 - Two functions of the same name in one file may be listed as one in the "limited functions" note. **verify by hand**: not

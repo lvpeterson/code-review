@@ -473,5 +473,24 @@
     "via_unknown": false,
     "detail": null,
     "resolution": "type"
+  },
+  {
+    "class": "sql",
+    "source": {
+      "kind": "request",
+      "api": "(*http.Request).FormValue",
+      "file": "nethttp/once.go",
+      "line": 12
+    },
+    "sink": {
+      "api": "(*sql.DB).Query",
+      "file": "nethttp/once.go",
+      "line": 14,
+      "arg": 0,
+      "function": "example.test/taint_sinks/nethttp.VulnSQLOnce"
+    },
+    "via_unknown": false,
+    "detail": null,
+    "resolution": "type"
   }
 ]

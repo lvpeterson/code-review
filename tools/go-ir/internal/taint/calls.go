@@ -389,26 +389,38 @@ func (a *fa) checkSink(pt *SinkPoint, f *Fact) {
 	a.expand(f).each(func(p string, l *Label) { a.deliver(l, pt, p) })
 }
 
-// closureArgs: in the alloc solve a closure of the program that is given to a call without a body (gorm Transaction,
-// sync.Once.Do) counts as called there, with what it captured; what it finds is at review level. The main solve
-// leaves such a closure alone.
+// closureArgs: a closure, method value or named function of the program that is given to a call without a body
+// (gorm Transaction, sync.Once.Do) counts as called there, with what it captured. The parameters the library
+// would supply carry nothing. In the alloc solve what it finds is at review level; in the main solve a flow keeps
+// the confidence of a captured value. A closure kept in a struct, a map or a channel is not followed.
 func (a *fa) closureArgs(c ssa.CallInstruction, args []*Fact) {
-	if !a.w.alloc {
-		return
-	}
+	a.followed = nil
 	cc := c.Common()
 	off := 0
 	if cc.IsInvoke() {
 		off = 1
 	}
 	for i, x := range cc.Args {
-		mc, ok := x.(*ssa.MakeClosure)
-		if !ok || i+off >= len(args) {
+		if i+off >= len(args) {
 			continue
 		}
-		t, ok := mc.Fn.(*ssa.Function)
-		if !ok || len(t.Blocks) == 0 {
+		var t *ssa.Function
+		switch v := x.(type) {
+		case *ssa.MakeClosure:
+			t, _ = v.Fn.(*ssa.Function)
+		case *ssa.Function:
+			if !a.w.alloc { // the alloc solve keeps to closures, as before
+				t = v
+			}
+		}
+		if t == nil || len(t.Blocks) == 0 {
 			continue
+		}
+		if !a.w.alloc {
+			if a.followed == nil {
+				a.followed = map[int]bool{}
+			}
+			a.followed[i+off] = true
 		}
 		cargs := make([]*Fact, len(t.Params))
 		ctypes := make([]types.Type, len(t.Params))
@@ -420,7 +432,7 @@ func (a *fa) closureArgs(c ssa.CallInstruction, args []*Fact) {
 			res[j] = &Fact{}
 		}
 		old := a.forceVia
-		a.forceVia = true
+		a.forceVia = a.w.alloc
 		a.applyBody(c, t, cargs, ctypes, args[i+off], res)
 		a.forceVia = old
 	}
@@ -437,6 +449,7 @@ func (a *fa) noBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTypes [
 		tmp[i] = &Fact{}
 	}
 	matched := a.applyNoBody(c, id, args, argTypes, tmp)
+	a.followed = nil
 	rt := a.resTypes(c)
 	bound := a.resultBound(id)
 	for i, f := range tmp {
@@ -699,7 +712,9 @@ func (a *fa) flowInto(c ssa.CallInstruction, all *Fact, args []*Fact, argTypes [
 		return
 	}
 	for i, f := range args {
-		if i >= len(argTypes) {
+		if i >= len(argTypes) || a.followed[i] {
+			// a closure that was applied as called (closureArgs) is not written again: what the call holds
+			// for other arguments would reach the variables it captured (a shared sync.Once)
 			continue
 		}
 		if pointerish(argTypes[i]) {

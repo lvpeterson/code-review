@@ -1098,10 +1098,20 @@ func (w *world) buildGraph() {
 							w.nodeIdx[f] = -1
 							queue = append(queue, f)
 						}
-						if w.alloc {
-							// a closure given to a call without a body counts as called there (closureArgs): it is
-							// solved before the function that makes it
-							out = append(out, f)
+						// a closure given to a call without a body counts as called there (closureArgs): it is
+						// solved before the function that makes it
+						out = append(out, f)
+					}
+				}
+				if f, ok := in.(*ssa.Call); ok && !w.alloc {
+					// a named function given to a call without a body (once.Do(named)) is solved before its caller
+					for _, x := range f.Call.Args {
+						if t, ok := x.(*ssa.Function); ok && len(t.Blocks) > 0 {
+							if _, seen := w.nodeIdx[t]; !seen {
+								w.nodeIdx[t] = -1
+								queue = append(queue, t)
+							}
+							out = append(out, t)
 						}
 					}
 				}

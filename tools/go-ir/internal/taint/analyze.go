@@ -28,6 +28,8 @@ type fa struct {
 	// forceVia makes every label that is delivered to a sink a flow at review level (a closure that was given to
 	// a call without a body, see closureArgs).
 	forceVia bool
+	// followed: the arguments of the call without a body that closureArgs applied (main solve only).
+	followed map[int]bool
 	empty    *Fact
 	changed  bool
 	nparams  int
