@@ -173,6 +173,9 @@ _add(["GO-LOG-001"], "A09", "A09", None)
 _add(["GO-LOG-002", "GO-LOG-003"], "A09", "A09", None)
 _add(["GO-ERR-001", "GO-ERR-003"], "A10", "A04", None)
 _add(["GO-ERR-002"], "A10", "A05", "API8")
+# A middleware that lets a request through when its token or session check fails is a fail-open error path (A10 in
+# 2025) and broken authentication (A07 in 2021, API2).
+_add(["GO-ERR-004"], "A10", "A07", "API2")
 # Go configuration rules (languages/go/rules_crypto.py): weak ciphers, TLS settings, small keys and password
 # hashing are cryptographic failures, as DNL-CRY-009. GO-CRY-006 (certificate verification off) is an
 # integrity failure of the peer, and a call to another service is unsafe consumption (API10), as GO-CONSUME-001.

@@ -380,7 +380,7 @@
      "symbol": "WrapHandler",
      "resolution": "type",
      "behaviour": null,
-     "reads_credentials": false,
+     "reads_credentials": false, "fail_open": null,
      "reason": null,
      "file": "gin.go",
      "line": 30
@@ -412,7 +412,7 @@
      "symbol": "WrapHandler",
      "resolution": "type",
      "behaviour": null,
-     "reads_credentials": false,
+     "reads_credentials": false, "fail_open": null,
      "reason": null,
      "file": "gin.go",
      "line": 34
@@ -665,7 +665,7 @@
      "symbol": "MaxBytesHandler",
      "resolution": "type",
      "behaviour": null,
-     "reads_credentials": false,
+     "reads_credentials": false, "fail_open": null,
      "reason": null,
      "file": "main.go",
      "line": 67
@@ -712,7 +712,7 @@
      "symbol": "FileServer",
      "resolution": "type",
      "behaviour": null,
-     "reads_credentials": false,
+     "reads_credentials": false, "fail_open": null,
      "reason": null,
      "file": "main.go",
      "line": 69
@@ -740,7 +740,7 @@
     "symbol": "BodyLimit",
     "resolution": "type",
     "behaviour": null,
-    "reads_credentials": false,
+    "reads_credentials": false, "fail_open": null,
     "reason": null,
     "file": "echo.go",
     "line": 22
@@ -761,7 +761,7 @@
     "symbol": null,
     "resolution": "type",
     "behaviour": "denies",
-    "reads_credentials": true,
+    "reads_credentials": true, "fail_open": null,
     "reason": null,
     "file": "gin.go",
     "line": 33

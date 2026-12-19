@@ -7,9 +7,9 @@ TABLES = load_tables()
 
 
 def ref(name, behaviour=None, resolution="type", function="f", import_path=None,
-        symbol=None, reason=None):
+        symbol=None, reason=None, fail_open=None):
     return {"name": name, "function": function, "import_path": import_path, "symbol": symbol,
-            "resolution": resolution, "behaviour": behaviour, "reads_credentials": False,
+            "resolution": resolution, "behaviour": behaviour, "reads_credentials": False, "fail_open": fail_open,
             "reason": reason, "file": "main.go", "line": 1}
 
 

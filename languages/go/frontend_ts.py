@@ -380,7 +380,7 @@ class _Scan(FrameworkOps, ServerOps):
         target = node.child_by_field_name("function") if node.type == "call_expression" else node
         ref = {"name": _INLINE_MW if node.type == "func_literal" else _bare(target), "function": None,
                "import_path": None, "symbol": None, "resolution": "name", "behaviour": "unknown",
-               "reads_credentials": False, "reason": "middleware source not found",
+               "reads_credentials": False, "fail_open": None, "reason": "middleware source not found",
                "file": ctx.f.rel, "line": _line(node)}
         analysed, afile = None, ctx.f.rel
         if node.type == "func_literal":
@@ -396,6 +396,7 @@ class _Scan(FrameworkOps, ServerOps):
                 b = cat["behaviour"]
                 ref["behaviour"] = "never_denies" if b == "benign" else b
                 ref["reads_credentials"] = b == "denies"
+                ref["fail_open"] = False if b in ("denies", "benign", "never_denies") else None
                 ref["reason"] = cat.get("note") or cat.get("caveat")
             elif ref["function"]:
                 analysed, fdef = self.tbl.nodes[ref["function"]]
@@ -408,7 +409,7 @@ class _Scan(FrameworkOps, ServerOps):
                     self.mw_cache[key] = res
             else:
                 res = self.mw_cache[key]
-            ref["behaviour"], ref["reads_credentials"], ref["reason"] = res
+            ref["behaviour"], ref["reads_credentials"], ref["reason"], ref["fail_open"] = res
         return ref
 
     def _unwrap(self, node: Node, ctx: _Ctx):

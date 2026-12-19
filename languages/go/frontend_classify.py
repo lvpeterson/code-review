@@ -137,14 +137,17 @@ class _St(NamedTuple):
     ic: bool = False   # innermost branch condition is a credential absence/invalid test
     x: bool = False    # an enclosing branch condition is not wholly credential-derived
     k: bool = False    # the first deny was credential-tied (ic and not x at that point)
+    row: bool = False  # the error behind the last err branch is a token parse or session lookup (GO-ERR-004)
+    drow: bool = False  # ... at the first deny (follows de)
+    wrow: bool = False  # ... at the first gin response (follows we)
 
 
 def _apply(q: _St, nx: bool, dn: bool, un: bool, wr: bool = False) -> _St:
     if wr and not q.w:
-        q = q._replace(w=True, wc=q.c, we=q.e)
+        q = q._replace(w=True, wc=q.c, we=q.e, wrow=q.row)
     if dn and not q.n:
         if not q.db:
-            q = q._replace(dc=q.c, de=q.e)
+            q = q._replace(dc=q.c, de=q.e, drow=q.row)
         q = q._replace(db=True)
     if un and not q.d and not dn:
         q = q._replace(u=True)
@@ -222,6 +225,7 @@ class _Analysis:
     unmodelled: str | None = None
     next_found: bool = False
     fail_open: bool = False
+    fail_open_row: bool = False   # fail_open, and the deciding error is a token parse or session lookup
     reads_creds: bool = False
     auth_calls: bool = False
 
@@ -353,6 +357,17 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 return True
         return False
 
+    row_err: dict[str, bool] = {}   # err name -> every assignment to it is one token parse or session lookup call
+
+    def is_lookup_call(call):
+        # no types here: only a package-qualified function resolves (through the import), never a method
+        func = call.child_by_field_name("function")
+        if func is None or func.type != "selector_expression":
+            return False
+        op = func.child_by_field_name("operand")
+        return (op is not None and op.type == "identifier" and _t(op) in imports
+                and tables.auth_lookup(imports[_t(op)], None, _bare(func)))
+
     def record(table, name, pos, val):
         table.setdefault(name, []).append((pos, val))
         table[name].sort(key=lambda x: x[0])
@@ -371,9 +386,12 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             continue
         cred = reads_cred(right)
         single_call = len(right.named_children) == 1 and right.named_children[0].type == "call_expression"
+        is_row = single_call and is_lookup_call(right.named_children[0])
         for i, nm in enumerate(names):
             record(cassign, nm, n.end_byte, cred)
             record(eassign, nm, n.end_byte, cred and single_call and i == len(names) - 1)
+            row = is_row and i == len(names) - 1
+            row_err[nm] = (row_err[nm] and row) if nm in row_err else row
 
     def callee_denies(call):
         """0 no deny, 1 the helper denies on every path, 2 only on some paths."""
@@ -470,16 +488,19 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         vals = [c.child_by_field_name("value") for c in s.named_children if c.type == "expression_case"]
         return bool(vals) and all(v is not None and reads_cred(v) for v in vals)
 
-    byp = {"open": False, "through": False, "writer": False}
+    byp = {"open": False, "open_row": False, "through": False, "writer": False}
 
     def note_exit(st):
         if st.w and not st.d:   # gin: a response without Abort leaves the chain running
             if st.wc or st.we:
                 byp["open"] = True
+                byp["open_row"] = byp["open_row"] or (st.we and st.wrow)
             else:
                 byp["writer"] = True
         if st.n and st.db:
             byp["open" if (st.dc or st.de) else "through"] = True
+            if st.dc or st.de:
+                byp["open_row"] = byp["open_row"] or (st.de and st.drow)
 
     exits: list[_St] = []
     exit_at: list[tuple[int, int]] = []   # (byte offset, line) of each exit
@@ -502,15 +523,22 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             creds = cond is not None and reads_cred(cond)
             ctext = _t(cond)
             has_ne = has_eq = False
+            ne_row = eq_row = True   # every err variable compared that way is a lookup error
             for vname, op in _NIL_CMP_RE.findall(ctext):
                 tracked = _latest(eassign, vname, cond.start_byte) if cond is not None else None
                 is_err = tracked if tracked is not None else (
                     reads and "err" in vname.lower() and vname not in eassign)
                 if is_err:
                     has_ne, has_eq = has_ne or op == "!=", has_eq or op == "=="
+                    if op == "!=":
+                        ne_row = ne_row and row_err.get(vname, False)
+                    else:
+                        eq_row = eq_row and row_err.get(vname, False)
             mixed = (has_ne and "&&" in ctext) or (has_eq and "||" in ctext)
             err_cons = has_ne or (has_eq and mixed)
             err_other = has_eq or (has_ne and mixed)
+            row_cons = (not has_ne or ne_row) and (not (has_eq and mixed) or eq_row)
+            row_other = (not has_eq or eq_row) and (not (has_ne and mixed) or ne_row)
             all_cred, abs_cons, abs_else = (cond_info(cond, reads) if cond is not None
                                             else (False, False, False))
             cons_stmts = _stmts(s.child_by_field_name("consequence"))
@@ -518,10 +546,12 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             result: set[_St] = set()
             for st in states:
                 base = st._replace(g=st.g or reads, c=st.c or creds, x=st.x or not all_cred)
-                cons = run_block(cons_stmts, {base._replace(e=st.e or err_cons, ic=all_cred and abs_cons)})
-                ins_o = base._replace(e=st.e or err_other, ic=all_cred and abs_else)
+                cons = run_block(cons_stmts, {base._replace(
+                    e=st.e or err_cons, ic=all_cred and abs_cons, row=row_cons if err_cons else st.row)})
+                ins_o = base._replace(e=st.e or err_other, ic=all_cred and abs_else,
+                                      row=row_other if err_other else st.row)
                 if alt is None:
-                    other = {st._replace(e=st.e or err_other)}
+                    other = {st._replace(e=st.e or err_other, row=row_other if err_other else st.row)}
                 elif alt.type == "if_statement":
                     other = run_stmt(alt, {ins_o})
                 else:
@@ -596,8 +626,10 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         if first is not None:
             a.bypass = f"requests can pass before the credential check at {file}:{first[1]}"
     a.fall_open, a.fall_through, a.writer_through = byp["open"], byp["through"], byp["writer"]
+    a.fail_open_row = byp["open_row"]
     if (a.deny_data or a.deny_scoped) and any(st.n and not st.d and st.e for st in exits):
         a.fail_open = True
+        a.fail_open_row = a.fail_open_row or any(st.n and not st.d and st.e and st.row for st in exits)
     text = _t(fn_node)
     a.reads_creds = bool(_CRED_RE.search(text))
     for c in _walk(fn_node):
@@ -620,10 +652,21 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
 
 def _classify_middleware(fn_node: Node, src: bytes, framework: str,
                          siblings: dict[str, Node] | None = None,
-                         file: str = "") -> tuple[str, bool, str | None]:
-    """(behaviour, reads_credentials, reason) for a middleware function body; ``file`` is the
+                         file: str = "") -> tuple[str, bool, str | None, bool | None]:
+    """(behaviour, reads_credentials, reason, fail_open) for a middleware function body; ``file`` is the
     scan-relative path of the file that holds it (named in the pass-before-check reason)."""
     a = _analyze(fn_node, framework, siblings, True, file)
+    behaviour, creds, reason = _middleware_verdict(a, framework)
+    if behaviour in ("denies", "never_denies"):
+        fail_open = False
+    elif behaviour == "fail_open":
+        fail_open = True if a.fail_open_row else None
+    else:
+        fail_open = None
+    return behaviour, creds, reason, fail_open
+
+
+def _middleware_verdict(a: _Analysis, framework: str) -> tuple[str, bool, str | None]:
     if a.unmodelled:
         return "unknown", a.reads_creds, a.unmodelled
     if a.factory:

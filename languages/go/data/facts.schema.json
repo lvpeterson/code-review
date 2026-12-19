@@ -245,6 +245,7 @@
         "resolution",
         "behaviour",
         "reads_credentials",
+        "fail_open",
         "reason",
         "file",
         "line"
@@ -288,6 +289,13 @@
         },
         "reads_credentials": {
           "type": "boolean"
+        },
+        "fail_open": {
+          "description": "GO-ERR-004. true: behaviour is fail_open and the error that decides the passing branch comes from a token parse or session lookup row, resolved by type or by import. false: behaviour is denies or never_denies. null: anything else (unknown behaviour, an unproven fail_open, a library middleware).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "reason": {
           "type": [

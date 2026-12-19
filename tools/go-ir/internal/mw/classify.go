@@ -29,6 +29,9 @@ type Result struct {
 	Behaviour        string // denies | never_denies | fail_open | unknown | ""
 	ReadsCredentials bool
 	Reason           string
+	// FailOpen: true when a fail_open verdict is proven (the error that decides the passing branch comes from a
+	// token parse or session lookup row, resolved by type), false for denies and never_denies, nil otherwise.
+	FailOpen *bool
 }
 
 const scopedReason = "deny condition is conjunctive, path-scoped or inverted"
@@ -53,45 +56,59 @@ func Classify(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *
 		return Result{}
 	}
 	an := a.analyze(true)
+	mk := func(behaviour, reason string) Result {
+		r := Result{Behaviour: behaviour, ReadsCredentials: an.readsCreds, Reason: reason}
+		switch behaviour {
+		case "denies", "never_denies":
+			f := false
+			r.FailOpen = &f
+		case "fail_open":
+			if an.failOpenRow {
+				f := true
+				r.FailOpen = &f
+			}
+		}
+		return r
+	}
 	switch {
 	case an.unmodelled != "":
-		return Result{"unknown", an.readsCreds, an.unmodelled}
+		return mk("unknown", an.unmodelled)
 	case an.factory:
-		return Result{"unknown", an.readsCreds, "factory has multiple return paths"}
+		return mk("unknown", "factory has multiple return paths")
 	case an.fallOpen:
-		return Result{"fail_open", an.readsCreds, ""}
+		return mk("fail_open", "")
 	case an.fallThrough:
-		return Result{"unknown", an.readsCreds, "deny falls through to next"}
+		return mk("unknown", "deny falls through to next")
 	case an.writerThrough:
-		return Result{"unknown", an.readsCreds, "gin response without Abort continues the chain"}
+		return mk("unknown", "gin response without Abort continues the chain")
 	case an.uncertain:
-		return Result{"unknown", an.readsCreds, "helper denies on some paths only"}
+		return mk("unknown", "helper denies on some paths only")
 	case an.denyData:
 		if an.failOpen {
-			return Result{"fail_open", an.readsCreds, ""}
+			return mk("fail_open", "")
 		}
 		if an.bypass != "" {
-			return Result{"unknown", an.readsCreds, an.bypass}
+			return mk("unknown", an.bypass)
 		}
-		return Result{"denies", an.readsCreds, ""}
+		return mk("denies", "")
 	case an.denyScoped:
 		if an.failOpen {
-			return Result{"fail_open", an.readsCreds, ""}
+			return mk("fail_open", "")
 		}
-		return Result{"unknown", an.readsCreds, scopedReason}
+		return mk("unknown", scopedReason)
 	case an.denyGeneral:
-		return Result{"unknown", an.readsCreds, "deny not tied to credentials"}
+		return mk("unknown", "deny not tied to credentials")
 	case an.denyOther:
-		return Result{"unknown", an.readsCreds, "deny exit not conditioned on request data"}
+		return mk("unknown", "deny exit not conditioned on request data")
 	case an.early != "":
-		return Result{"unknown", an.readsCreds, an.early}
+		return mk("unknown", an.early)
 	// Only gin: an abort further down stops the chain. Elsewhere a middleware that always calls next never denies.
 	case framework == "gin" && a.deniesBelow(a.u, a.u.body, maxDenyDepth, map[*unit]int{}):
-		return Result{"unknown", an.readsCreds, "a helper further down may deny"}
+		return mk("unknown", "a helper further down may deny")
 	case an.nextFound || framework == "gin":
-		return Result{"never_denies", an.readsCreds, ""}
+		return mk("never_denies", "")
 	}
-	return Result{"unknown", an.readsCreds, "no next call found"}
+	return mk("unknown", "no next call found")
 }
 
 // ClassifyHandler gives a route handler's own auth: "denies", "none" or
@@ -120,6 +137,7 @@ type analysis struct {
 	early                            string
 	bypass                           string // requests can pass before the credential check (reason text)
 	nextFound, failOpen              bool
+	failOpenRow                      bool // a fail_open verdict whose deciding error comes from a token parse or session lookup row
 	readsCreds, authCalls            bool
 	factory                          bool   // more than one way a factory can return its handler
 	fallOpen, fallThrough            bool   // a deny call without return reaches next
@@ -145,15 +163,17 @@ type posVal struct {
 // condition is a credential absence/invalid test; x: an enclosing branch
 // condition is not wholly credential-derived; k: the first deny was
 // credential-tied (ic and not x at that point).
-type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k bool }
+// row, drow and wrow follow e, dc/de and wc/we: the error behind the last err-branch is a token parse or session
+// lookup row (see isLookupCall), at the point of the branch, of the first deny and of the first gin response.
+type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow bool }
 
 func (q state) apply(nx, dn, un, wr bool) state {
 	if wr && !q.w {
-		q.w, q.wc, q.we = true, q.c, q.e
+		q.w, q.wc, q.we, q.wrow = true, q.c, q.e, q.row
 	}
 	if dn && !q.n {
 		if !q.db {
-			q.dc, q.de = q.c, q.e
+			q.dc, q.de, q.drow = q.c, q.e, q.row
 		}
 		q.db = true
 	}
@@ -188,7 +208,8 @@ type analyzer struct {
 	prog     *load.Program
 	unmodelled string
 	minKind    int // 2 in a gin middleware (aborts only), else 1
-	byp      struct{ open, through, writer bool }
+	byp      struct{ open, openRow, through, writer bool }
+	rowErr   map[string]bool // err variable name -> every assignment to it is a single token parse or session lookup call
 }
 
 func newAnalyzer(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *load.Program,
@@ -851,6 +872,7 @@ func (a *analyzer) noteExit(st state) {
 	if st.w && !st.d { // gin: a response without Abort leaves the chain running
 		if st.wc || st.we {
 			a.byp.open = true
+			a.byp.openRow = a.byp.openRow || (st.we && st.wrow)
 		} else {
 			a.byp.writer = true
 		}
@@ -858,6 +880,7 @@ func (a *analyzer) noteExit(st state) {
 	if st.n && st.db {
 		if st.dc || st.de {
 			a.byp.open = true
+			a.byp.openRow = a.byp.openRow || (st.de && st.drow)
 		} else {
 			a.byp.through = true
 		}
@@ -1109,6 +1132,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	reads := a.readsRequest(cond)
 	creds := a.readsCred(cond)
 	hasNe, hasEq := false, false
+	neRow, eqRow := true, true // every err variable compared that way is a token parse or session lookup error
 	for _, m := range nilCmpRE.FindAllStringSubmatch(ctext, -1) {
 		vname, op := m[1], m[2]
 		isErr := false
@@ -1119,11 +1143,18 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		}
 		if isErr {
 			hasNe, hasEq = hasNe || op == "!=", hasEq || op == "=="
+			if op == "!=" {
+				neRow = neRow && a.rowErr[vname]
+			} else {
+				eqRow = eqRow && a.rowErr[vname]
+			}
 		}
 	}
 	mixed := (hasNe && strings.Contains(ctext, "&&")) || (hasEq && strings.Contains(ctext, "||"))
 	errCons := hasNe || (hasEq && mixed)
 	errOther := hasEq || (hasNe && mixed)
+	rowCons := (!hasNe || neRow) && (!(hasEq && mixed) || eqRow)
+	rowOther := (!hasEq || eqRow) && (!(hasNe && mixed) || neRow)
 	allCred, absCons, absElse := a.condInfo(s.Cond, reads)
 	var out []state
 	for _, st := range states {
@@ -1131,14 +1162,23 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		base.g, base.c, base.x = st.g || reads, st.c || creds, st.x || !allCred
 		ci := base
 		ci.e, ci.ic = st.e || errCons, allCred && absCons
+		if errCons {
+			ci.row = rowCons
+		}
 		cons := a.block(s.Body.List, []state{ci})
 		io := base
 		io.e, io.ic = st.e || errOther, allCred && absElse
+		if errOther {
+			io.row = rowOther
+		}
 		var other []state
 		switch alt := s.Else.(type) {
 		case nil:
 			o := st
 			o.e = st.e || errOther
+			if errOther {
+				o.row = rowOther
+			}
 			other = []state{o}
 		case *ast.IfStmt:
 			other = a.ifStmt(alt, []state{io})
@@ -1227,8 +1267,9 @@ func (a *analyzer) analyze(middleware bool) analysis {
 		}
 	})
 
+	a.trackLookupErrs(work)
 	a.exits, a.exitAt = nil, nil
-	a.byp.open, a.byp.through, a.byp.writer = false, false, false
+	a.byp.open, a.byp.openRow, a.byp.through, a.byp.writer = false, false, false, false
 	a.unmodelled = ""
 	ends := a.block(body.List, []state{{}})
 	for _, st := range ends {
@@ -1271,10 +1312,12 @@ func (a *analyzer) analyze(middleware bool) analysis {
 	}
 	an.fallOpen, an.fallThrough, an.writerThrough = a.byp.open, a.byp.through, a.byp.writer
 	an.unmodelled = a.unmodelled
+	an.failOpenRow = a.byp.openRow
 	if an.denyData || an.denyScoped {
 		for _, st := range a.exits {
 			if st.n && !st.d && st.e {
 				an.failOpen = true
+				an.failOpenRow = an.failOpenRow || st.row
 			}
 		}
 	}

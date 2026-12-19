@@ -121,6 +121,7 @@ class Tables:
     weak_context: frozenset[str]
     taint: dict = field(default_factory=dict)
     watch: dict = field(default_factory=lambda: {"calls": [], "types": [], "secret_names": []})
+    auth_lookups: list = field(default_factory=list)
     _taint_index: dict = field(default_factory=dict, repr=False, compare=False)
 
     def catalog_entry(self, import_path: str | None, symbol: str | None) -> dict | None:
@@ -206,6 +207,18 @@ class Tables:
         return [r for r in _taint_rows(self.taint, section)
                 if r["recv"] == recv and r["name"] == name]
 
+    def auth_lookup(self, pkg: str | None, recv: str | None, name: str) -> bool:
+        """True for a token parse or session lookup: an identity row with ``verified_by``, or a row of
+        ``auth_lookups`` (GO-ERR-004). ``recv`` is the declaring type without ``*``, None for a function."""
+        if not pkg:
+            return False
+        recv = recv or None
+        if any(r.get("verified_by") for r in self.taint_match_all("identity", pkg, recv, name)):
+            return True
+        cands = pkg_candidates(pkg)
+        return any(r["name"] == name and (r["recv"] or None) == recv and r["pkg"] in cands
+                   for r in self.auth_lookups)
+
     def watch_call(self, pkg: str | None, recv: str | None, name: str) -> dict | None:
         """The ``watch.calls`` row for an API, or None. A row's ``pkg`` matches every major version."""
         if not pkg:
@@ -261,5 +274,6 @@ def load_tables() -> Tables:
         weak_context=frozenset(vocab["weak_context"]),
         taint=data["taint"],
         watch=data["watch"],
+        auth_lookups=data["auth_lookups"],
         _taint_index=_build_taint_index(data["taint"]),
     )

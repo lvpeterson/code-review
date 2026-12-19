@@ -369,7 +369,7 @@
      "symbol": "Recovery",
      "resolution": "type",
      "behaviour": "never_denies",
-     "reads_credentials": false,
+     "reads_credentials": false, "fail_open": null,
      "reason": null,
      "file": "eng.go",
      "line": 41
@@ -486,7 +486,7 @@
      "symbol": null,
      "resolution": "type",
      "behaviour": "denies",
-     "reads_credentials": false,
+     "reads_credentials": false, "fail_open": null,
      "reason": null,
      "file": "mw.go",
      "line": 3
@@ -498,7 +498,7 @@
      "symbol": null,
      "resolution": "type",
      "behaviour": "denies",
-     "reads_credentials": false,
+     "reads_credentials": false, "fail_open": null,
      "reason": null,
      "file": "mw.go",
      "line": 12
@@ -510,7 +510,7 @@
      "symbol": null,
      "resolution": "type",
      "behaviour": "never_denies",
-     "reads_credentials": false,
+     "reads_credentials": false, "fail_open": null,
      "reason": null,
      "file": "mw.go",
      "line": 21
@@ -522,7 +522,7 @@
      "symbol": "Auth",
      "resolution": "type",
      "behaviour": "denies",
-     "reads_credentials": false,
+     "reads_credentials": false, "fail_open": null,
      "reason": null,
      "file": "reg.go",
      "line": 51
@@ -891,7 +891,7 @@
     "symbol": "Recovery",
     "resolution": "type",
     "behaviour": "never_denies",
-    "reads_credentials": false,
+    "reads_credentials": false, "fail_open": null,
     "reason": null,
     "file": "eng.go",
     "line": 11
@@ -912,7 +912,7 @@
     "symbol": "CustomRecovery",
     "resolution": "type",
     "behaviour": "never_denies",
-    "reads_credentials": false,
+    "reads_credentials": false, "fail_open": null,
     "reason": null,
     "file": "eng.go",
     "line": 21
@@ -933,7 +933,7 @@
     "symbol": null,
     "resolution": "type",
     "behaviour": "never_denies",
-    "reads_credentials": false,
+    "reads_credentials": false, "fail_open": null,
     "reason": null,
     "file": "eng.go",
     "line": 26
@@ -954,7 +954,7 @@
     "symbol": null,
     "resolution": "name",
     "behaviour": null,
-    "reads_credentials": false,
+    "reads_credentials": false, "fail_open": null,
     "reason": null,
     "file": "eng.go",
     "line": 31
@@ -975,7 +975,7 @@
     "symbol": "Recovery",
     "resolution": "type",
     "behaviour": "never_denies",
-    "reads_credentials": false,
+    "reads_credentials": false, "fail_open": null,
     "reason": null,
     "file": "eng.go",
     "line": 36
@@ -996,7 +996,7 @@
     "symbol": "Recover",
     "resolution": "type",
     "behaviour": "never_denies",
-    "reads_credentials": false,
+    "reads_credentials": false, "fail_open": null,
     "reason": null,
     "file": "eng.go",
     "line": 51
@@ -1017,7 +1017,7 @@
     "symbol": "New",
     "resolution": "type",
     "behaviour": "never_denies",
-    "reads_credentials": false,
+    "reads_credentials": false, "fail_open": null,
     "reason": null,
     "file": "eng.go",
     "line": 61
@@ -1038,7 +1038,7 @@
     "symbol": "New",
     "resolution": "type",
     "behaviour": "never_denies",
-    "reads_credentials": false,
+    "reads_credentials": false, "fail_open": null,
     "reason": null,
     "file": "eng.go",
     "line": 71
@@ -1059,7 +1059,7 @@
     "symbol": null,
     "resolution": "name",
     "behaviour": "denies",
-    "reads_credentials": false,
+    "reads_credentials": false, "fail_open": null,
     "reason": null,
     "file": "reg.go",
     "line": 52

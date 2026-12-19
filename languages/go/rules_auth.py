@@ -3,6 +3,7 @@
 GO-AUTHZ-001  route with no auth found (unprotected) or not decidable (unknown)
 GO-AUTHZ-004  auth-looking middleware that never denies a request
 GO-AUTHZ-007  gRPC server whose interceptor chain denies nothing
+GO-ERR-004    auth middleware that reaches next when its token parse or session lookup fails
 
 Unknown is never clean: unknown auth is reported at confidence "REVIEW", and
 so is every finding produced from degraded or name-matched facts.
@@ -127,6 +128,54 @@ def _middleware_findings(model: GoModel, frameworks: set | None,
     return out
 
 
+def _fail_open_findings(model: GoModel, frameworks: set | None, own_unknown: bool) -> list[Finding]:
+    """GO-ERR-004, one per middleware definition. ``fail_open`` true is proven (a token parse or session
+    lookup row): high, definite from the helper's types. Behaviour fail_open without that proof is medium and
+    REVIEW with what to check. Every other behaviour has no finding here: unknown auth is already reported
+    on the route (GO-AUTHZ-001), and a middleware with no deny path belongs to GO-AUTHZ-004."""
+    tables = load_tables()
+    seen: set = set()
+    out: list[Finding] = []
+    for fw, ref in _mw_refs(model):
+        if not _allowed(fw, frameworks, own_unknown):
+            continue
+        if ref.function is None and ref.import_path is not None:
+            continue  # catalog middleware: no definition of ours to point at
+        if classify(ref, tables) != "fail_open":
+            continue
+        fn = model.facts.functions.get(ref.function) if ref.function else None
+        file, line = (fn.file, fn.start_line) if fn else (ref.file, ref.line)
+        key = ("f", ref.function) if ref.function else ("n", ref.name, file, line)
+        if key in seen:
+            continue
+        seen.add(key)
+        proven = ref.fail_open is True
+        if proven:
+            severity, confidence = "high", _review(model, ref.resolution == "name")
+            detail = (
+                f"{ref.name} verifies a token or looks up a session, and when that call returns an error it "
+                "calls next instead of rejecting the request, so a request with a bad or missing credential "
+                "is let through. Reject on the error branch (deny and return)."
+            )
+        else:
+            severity, confidence = "medium", "REVIEW"
+            detail = (
+                f"{ref.name} rejects some requests but also calls next on an error branch, or after a deny "
+                "call with no return. The failing call was not proven to be a token parse or session lookup "
+                "(it may be a project helper, a cookie or Basic auth presence read, or a deny with no return "
+                "outside an error branch), so check what it verifies. A cookie or header that is only read "
+                "to set an optional login is often deliberate; if the call does verify a credential, the "
+                "request is let through when it fails."
+            )
+        out.append(Finding(
+            check_id="GO-ERR-004", severity=severity,
+            title=f"Auth middleware {ref.name} lets a request through when its credential check fails",
+            description=detail + (f" Analysis note: {ref.reason}." if ref.reason else ""),
+            file=file, line=line, confidence=confidence,
+        ))
+    return out
+
+
 def _grpc_findings(model: GoModel, frameworks: set | None) -> list[Finding]:
     if frameworks is not None and "grpc" not in frameworks:
         return []
@@ -173,4 +222,5 @@ def check(model: GoModel, routes: list[tuple[RouteFact, Route, AuthVerdict]],
     frameworks = None if framework is None else {framework, *extra_frameworks}
     return (_route_findings(model, routes)
             + _middleware_findings(model, frameworks, own_unknown)
+            + _fail_open_findings(model, frameworks, own_unknown)
             + _grpc_findings(model, frameworks))

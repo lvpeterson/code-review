@@ -147,6 +147,7 @@ type MiddlewareRef struct {
 	Resolution       string  `json:"resolution"`
 	Behaviour        *string `json:"behaviour"`
 	ReadsCredentials bool    `json:"reads_credentials"`
+	FailOpen         *bool   `json:"fail_open"` // GO-ERR-004: true proven, false denies or never_denies, null otherwise
 	Reason           *string `json:"reason"`
 	File             string  `json:"file"`
 	Line             int     `json:"line"`

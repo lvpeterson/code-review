@@ -51,9 +51,12 @@ auth reasons only.
 - **GO-AUTHZ-007** -- gRPC server with at least one method and no denying
   interceptor. `high`; `REVIEW` when the interceptor chain is unknown or
   conditional.
+- **GO-ERR-004** -- an auth middleware that reaches next when its token parse or
+  session lookup fails; `high` when proven, `medium` `REVIEW` when not (see the
+  error rules below). Web 2025 A10 / Web 2021 A07 / API2.
 
 Every finding is `REVIEW` when the model is degraded, the route or middleware
-was matched by name, or the route is flagged degraded. All three map to Web
+was matched by name, or the route is flagged degraded. The three rules above map to Web
 2025 A01 / Web 2021 A01 / API5.
 
 ## Taint rules (`rules_taint.py`)
@@ -445,7 +448,7 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
 ## Error and logging rules (`rules_errors.py`)
 
 Same confidence rules as above (definite only for a type-resolved fact in a run that is not degraded). Web 2025 / 2021 /
-API: GO-ERR-001, 003 A10 / A04; GO-ERR-002 A10 / A05 / API8; GO-LOG-002, 003 A09 / A09. The log call rows are the taint
+API: GO-ERR-001, 003 A10 / A04; GO-ERR-002 A10 / A05 / API8; GO-ERR-004 A10 / A07 / API2; GO-LOG-002, 003 A09 / A09. The log call rows are the taint
 table's `log` sinks, copied into `watch.calls` with the rules GO-LOG-002 and GO-LOG-003 (a test keeps the two lists in
 step). `watch.flows.login_words` (login, signin, logon, auth, session, token) is read by GO-LOG-003 and is the login
 vocabulary later rules reuse.
@@ -471,6 +474,21 @@ vocabulary later rules reuse.
   `go` statement in a function that is not a route handler is out of scope. A handler written `http.HandlerFunc(x)`
   (any import alias of `net/http`) is judged as the same-package function `x`; a route whose handler still cannot be
   resolved gives one `REVIEW` (low) at the registration.
+- **GO-ERR-004** (`rules_auth.py`; high proven, medium `REVIEW` unproven) -- a middleware that rejects some requests but
+  reaches next when the call that checks the credential fails, one finding per definition at its first line. The fact is
+  `middleware_ref.fail_open` (`true`, `false` or `null`, required). `true`: the behaviour is `fail_open` and the error that
+  decides the passing branch comes from a token parse or session lookup row (a `taint.identity` row with `verified_by`, or a
+  row of `auth_lookups`: the golang-jwt, dgrijalva, jwx and go-jose parses, gorilla `sessions` `Get`), and next is reached on
+  that branch (called there, or after a deny call with no return; gin: a response without `Abort`). The error variable must
+  be assigned only from that call in the function, so a shadowing or reused name does not borrow the proof. `false`: behaviour
+  `denies` or `never_denies`. `null`: behaviour `unknown`, or `fail_open` that is not a proven row (a project helper such as
+  `parseToken`, a cookie or Basic auth presence read, a deny with no return outside an error branch). The helper proves the
+  call by type (any import alias or `/vN`, methods included); the front end only matches a package-qualified call through the
+  import name, so a method call such as `store.Get` or a default name that differs from the path (`jwt-go`) stays `null`.
+  `true` from the helper is definite; `true` from the front end, on name resolution or in a degraded run is `REVIEW`. A
+  `fail_open` with `null` is a medium `REVIEW` that says what to check (a cookie read that only sets an optional login is
+  often deliberate). `unknown` gives no GO-ERR-004: the route is already reported as unknown auth (GO-AUTHZ-001). The
+  classification itself and every other rule are unchanged.
 - **GO-LOG-002** (medium) -- a log call with an argument whose names include a secret token (`password`, `token`,
   `secret`, `cookie`, `authorization`, ...), unless the last token of that name is `length`, `len`, `count`, `hash`,
   `valid`, `ok`, `set`, `id`, `ids`, `type`, `kind`, `name`, `exp`, `expiry`, `expires`, `at` or `url`. A call named

@@ -50,6 +50,7 @@ class MiddlewareRef:
     resolution: str
     behaviour: str | None
     reads_credentials: bool
+    fail_open: bool | None
     reason: str | None
     file: str
     line: int
@@ -303,7 +304,7 @@ def _need(d: Any, keys: tuple[str, ...], what: str) -> None:
 
 _REF_KEYS = (
     "name", "function", "import_path", "symbol", "resolution", "behaviour",
-    "reads_credentials", "reason", "file", "line",
+    "reads_credentials", "fail_open", "reason", "file", "line",
 )
 _MODULE_KEYS = ("dir", "path", "go", "toolchain", "requires", "producer")
 _FUNCTION_KEYS = ("id", "name", "receiver", "file", "start_line", "end_line", "body")
@@ -371,6 +372,11 @@ def _value(d: Any, what: str) -> Value:
 
 def _ref(d: dict, what: str) -> MiddlewareRef:
     _need(d, _REF_KEYS, what)
+    fo, beh = d["fail_open"], d["behaviour"]
+    if fo is not None and not isinstance(fo, bool):
+        raise FactsError(f"{what}: fail_open must be true, false or null")
+    if (fo is True and beh != "fail_open") or (fo is False and beh not in ("denies", "never_denies")):
+        raise FactsError(f"{what}: fail_open {fo} does not fit behaviour {beh!r}")
     return MiddlewareRef(**{k: d[k] for k in _REF_KEYS})
 
 

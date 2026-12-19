@@ -1,0 +1,567 @@
+package mw_test
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/appsec-review/go-ir/internal/mw"
+)
+
+// GO-ERR-004: Result.FailOpen is true only when the error that decides the passing branch comes from a
+// call that resolves, by type, to a token parse or session lookup row. A fail_open verdict without that
+// proof carries null; denies and never_denies carry false; unknown carries null.
+
+const jwtStub = `package jwt
+
+type Token struct{ Valid bool }
+type Keyfunc func(*Token) (interface{}, error)
+type Claims interface{}
+
+func Parse(s string, kf Keyfunc) (*Token, error)                  { return nil, nil }
+func ParseWithClaims(s string, c Claims, kf Keyfunc) (*Token, error) { return nil, nil }
+`
+
+const sessionsStub = `package sessions
+
+import "net/http"
+
+type Session struct{ Values map[any]any }
+type CookieStore struct{}
+
+func NewCookieStore(keyPairs ...[]byte) *CookieStore { return &CookieStore{} }
+func (s *CookieStore) Get(r *http.Request, name string) (*Session, error) { return nil, nil }
+`
+
+type modDef struct{ path, version, stub string }
+
+func jwtMod(major string) modDef {
+	return modDef{"github.com/golang-jwt/jwt/" + major, "v" + strings.TrimPrefix(major, "v") + ".0.0", jwtStub}
+}
+
+var sessMod = modDef{"github.com/gorilla/sessions", "v1.2.2", sessionsStub}
+
+// modApp loads a module made from the fixture app base, with extra stub modules added to go.mod and the vendor tree.
+func modApp(t *testing.T, base string, mods []modDef, files map[string]string) *world {
+	t.Helper()
+	root := repoPath(t, "tests", "fixtures", "go", "apps", base)
+	gomod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, _ := os.ReadFile(filepath.Join(root, "vendor", "modules.txt"))
+	gm, ml := string(gomod), string(list)
+	out := map[string]string{}
+	for _, m := range mods {
+		gm += "\nrequire " + m.path + " " + m.version + "\n"
+		ml += "# " + m.path + " " + m.version + "\n## explicit; go 1.26\n" + m.path + "\n"
+		out["vendor/"+m.path+"/stub.go"] = m.stub
+	}
+	out["go.mod"], out["vendor/modules.txt"] = gm, ml
+	for k, v := range files {
+		out[k] = v
+	}
+	return build(t, base, out)
+}
+
+func fo(r mw.Result) string {
+	switch {
+	case r.FailOpen == nil:
+		return "null"
+	case *r.FailOpen:
+		return "true"
+	}
+	return "false"
+}
+
+func wantFO(t *testing.T, w *world, name, fw, behaviour, failOpen string) {
+	t.Helper()
+	got := w.classify(t, name, fw)
+	if got.Behaviour != behaviour || fo(got) != failOpen {
+		t.Fatalf("%s: got behaviour=%q fail_open=%s, want %q %s (%+v)", name, got.Behaviour, fo(got), behaviour, failOpen, got)
+	}
+}
+
+const jwtHTTPHead = `package main
+
+import (
+	"net/http"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func audit(r *http.Request) error { return nil }
+
+func parseToken(raw string) (*jwt.Token, error) { return jwt.Parse(raw, kf) }
+
+`
+
+func TestFailOpenHTTPProven(t *testing.T) {
+	w := modApp(t, "nethttp", []modDef{jwtMod("v5")}, map[string]string{"main.go": jwtHTTPHead + `
+func parseThenNext(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		_, err := jwt.Parse(raw, kf)
+		if err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func parseNoReturn(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		_, err := jwt.Parse(raw, kf)
+		if err != nil {
+			http.Error(w, "bad", 401)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func errNilSetsUser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		_, err := jwt.Parse(raw, kf)
+		if err == nil {
+			r.Header.Set("X-User", "u")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func namedParseErr(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		token, parseErr := jwt.Parse(raw, kf)
+		if parseErr != nil || token == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func claimsParse(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		if _, err := jwt.ParseWithClaims(raw, nil, kf); err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+`})
+	for _, n := range []string{"parseThenNext", "parseNoReturn", "errNilSetsUser", "namedParseErr", "claimsParse"} {
+		wantFO(t, w, n, "net_http", "fail_open", "true")
+	}
+}
+
+func TestFailOpenImportForms(t *testing.T) {
+	src := func(imp, id string) string {
+		return `package main
+
+import (
+	"net/http"
+
+	` + imp + `
+)
+
+func main() {}
+
+func kf(*` + id + `.Token) (interface{}, error) { return nil, nil }
+
+func aliased(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		_, err := ` + id + `.Parse(raw, kf)
+		if err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+`
+	}
+	a := modApp(t, "nethttp", []modDef{jwtMod("v5")}, map[string]string{"main.go": src(`jw "github.com/golang-jwt/jwt/v5"`, "jw")})
+	wantFO(t, a, "aliased", "net_http", "fail_open", "true")
+	b := modApp(t, "nethttp", []modDef{jwtMod("v4")}, map[string]string{"main.go": src(`"github.com/golang-jwt/jwt/v4"`, "jwt")})
+	wantFO(t, b, "aliased", "net_http", "fail_open", "true")
+}
+
+func TestFailOpenNotProven(t *testing.T) {
+	w := modApp(t, "nethttp", []modDef{jwtMod("v5")}, map[string]string{"main.go": jwtHTTPHead + `
+func helperParse(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		_, err := parseToken(raw)
+		if err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func optionalCookie(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		_, err := r.Cookie("session")
+		if err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func shadowedErr(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		_, err := jwt.Parse(raw, kf)
+		if err != nil {
+			if err := audit(r); err != nil {
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func denyNoReturnOutsideErr(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			http.Error(w, "no", 401)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+`})
+	wantFO(t, w, "helperParse", "net_http", "fail_open", "null")
+	wantFO(t, w, "optionalCookie", "net_http", "fail_open", "null")
+	wantFO(t, w, "shadowedErr", "net_http", "fail_open", "null")
+	wantFO(t, w, "denyNoReturnOutsideErr", "net_http", "fail_open", "null")
+}
+
+func TestFailOpenFalseAndNull(t *testing.T) {
+	w := modApp(t, "nethttp", []modDef{jwtMod("v5")}, map[string]string{"main.go": jwtHTTPHead + `
+func logAccess(r *http.Request) error { return nil }
+
+func errDenies(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		_, err := jwt.Parse(raw, kf)
+		if err != nil {
+			http.Error(w, "bad", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func errRedirects(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		_, err := jwt.Parse(raw, kf)
+		if err != nil {
+			http.Redirect(w, r, "/login", 302)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func loggerErrThenNext(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		if err := logAccess(r); err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		_, err := jwt.Parse(raw, kf)
+		if err != nil {
+			http.Error(w, "bad", 401)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func noDenyPath(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := jwt.Parse(r.Header.Get("Authorization"), kf)
+		if err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func noNext(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	})
+}
+`})
+	wantFO(t, w, "errDenies", "net_http", "denies", "false")
+	wantFO(t, w, "errRedirects", "net_http", "denies", "false")
+	wantFO(t, w, "loggerErrThenNext", "net_http", "unknown", "null")
+	wantFO(t, w, "noDenyPath", "net_http", "never_denies", "false")
+	wantFO(t, w, "noNext", "net_http", "unknown", "null")
+}
+
+func TestFailOpenSessionLookup(t *testing.T) {
+	w := modApp(t, "nethttp", []modDef{sessMod}, map[string]string{"main.go": `package main
+
+import (
+	"net/http"
+
+	"github.com/gorilla/sessions"
+)
+
+func main() {}
+
+var store = sessions.NewCookieStore([]byte("k"))
+
+func lookupThenNext(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, cerr := r.Cookie("session_id")
+		if cerr != nil {
+			http.Error(w, "no", 401)
+			return
+		}
+		_, err := store.Get(r, c.Value)
+		if err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+`})
+	wantFO(t, w, "lookupThenNext", "net_http", "fail_open", "true")
+}
+
+func TestFailOpenGin(t *testing.T) {
+	w := modApp(t, "gin", []modDef{jwtMod("v5")}, map[string]string{"main.go": `package main
+
+import (
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func nextInErr(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.Next()
+		return
+	}
+	c.Next()
+}
+
+func fallsOff(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.String(401, "bad")
+	}
+}
+
+func aborts(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+`})
+	wantFO(t, w, "nextInErr", "gin", "fail_open", "true")
+	wantFO(t, w, "fallsOff", "gin", "fail_open", "true")
+	wantFO(t, w, "aborts", "gin", "denies", "false")
+}
+
+func TestFailOpenEchoFiberGrpc(t *testing.T) {
+	e := modApp(t, "echo", []modDef{jwtMod("v5")}, map[string]string{"main.go": `package main
+
+import (
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/labstack/echo/v4"
+)
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func echoMW(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		raw := c.Request().Header.Get("Authorization")
+		if raw == "" {
+			return echo.NewHTTPError(401)
+		}
+		_, err := jwt.Parse(raw, kf)
+		if err != nil {
+			return next(c)
+		}
+		return next(c)
+	}
+}
+`})
+	wantFO(t, e, "echoMW", "echo", "fail_open", "true")
+
+	f := modApp(t, "fiber", []modDef{jwtMod("v5")}, map[string]string{"main.go": `package main
+
+import (
+	"github.com/gofiber/fiber/v2"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func fiberMW(c *fiber.Ctx) error {
+	raw := c.Get("Authorization")
+	if raw == "" {
+		return c.SendStatus(401)
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		return c.Next()
+	}
+	return c.Next()
+}
+`})
+	wantFO(t, f, "fiberMW", "fiber", "fail_open", "true")
+
+	g := modApp(t, "grpcsvc", []modDef{jwtMod("v5")}, map[string]string{"main.go": `package main
+
+import (
+	"context"
+
+	"github.com/golang-jwt/jwt/v5"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func unary(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	vals := md.Get("authorization")
+	if len(vals) == 0 {
+		return nil, status.Error(codes.Unauthenticated, "missing credentials")
+	}
+	_, err := jwt.Parse(vals[0], kf)
+	if err != nil {
+		return handler(ctx, req)
+	}
+	return handler(ctx, req)
+}
+`, "vendor/google.golang.org/grpc/metadata/stub.go": mdStub})
+	wantFO(t, g, "unary", "grpc", "fail_open", "true")
+}
+
+func TestAuthLookupRows(t *testing.T) {
+	w := httpApp(t, "")
+	for _, c := range []struct {
+		pkg, recv, name string
+		want            bool
+	}{
+		{"github.com/golang-jwt/jwt/v5", "", "Parse", true},
+		{"github.com/golang-jwt/jwt/v4", "Parser", "ParseWithClaims", true},
+		{"github.com/golang-jwt/jwt/v5", "Parser", "ParseUnverified", true},
+		{"github.com/coreos/go-oidc/v3/oidc", "IDTokenVerifier", "Verify", true},
+		{"github.com/gorilla/sessions", "CookieStore", "Get", true},
+		{"github.com/gorilla/sessions", "Store", "Get", true},
+		{"github.com/golang-jwt/jwt/v5", "", "NewParser", false},
+		{"github.com/gin-gonic/gin", "Context", "Get", false}, // an identity row without verified_by
+		{"example.test/app", "", "Parse", false},
+		{"", "", "Parse", false},
+	} {
+		if got := w.tb.IsAuthLookup(c.pkg, c.recv, c.name); got != c.want {
+			t.Errorf("IsAuthLookup(%q, %q, %q) = %v, want %v", c.pkg, c.recv, c.name, got, c.want)
+		}
+	}
+}

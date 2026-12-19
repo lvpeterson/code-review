@@ -17,6 +17,8 @@ type Tables struct {
 	AuthNameVocabulary AuthVocabulary       `json:"auth_name_vocabulary"`
 	Taint              Taint                `json:"taint"`
 	Watch              Watch                `json:"watch"`
+	// AuthLookups are the token parses and session lookups that identity rows do not cover (GO-ERR-004).
+	AuthLookups []Row `json:"auth_lookups"`
 }
 
 // Framework describes how one framework registers routes and middleware.
