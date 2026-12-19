@@ -538,11 +538,18 @@ vocabulary later rules reuse.
   `true` from the helper is definite; `true` from the front end, on name resolution or in a degraded run is `REVIEW`. A
   `fail_open` with `null` is a medium `REVIEW` that says what to check (a cookie read that only sets an optional login is
   often deliberate). `unknown` gives no GO-ERR-004: the route is already reported as unknown auth (GO-AUTHZ-001). A
-  route behind a fail-open middleware gets both GO-ERR-004 and GO-AUTHZ-001. The
+  route behind a fail-open middleware gets both GO-ERR-004 and GO-AUTHZ-001. In a gin middleware (a `gin.Context`
+  parameter) a `return` does not stop the chain, so a path that returns with no `Abort*` call before it reaches the next
+  handler: `if err != nil { return }` is `fail_open` when the middleware aborts on another path (`true` only under the proof
+  above), and `never_denies` when no path aborts. A path stays a deny when an `Abort*` call, a same-file or same-package
+  helper that aborts on every path, a `defer` of an abort, or a `panic` comes first, or when the return sits in a
+  `c.IsAborted()` branch. A path that hands the context to a function whose body is not in the program is `unknown`. A
+  plain return that is not on an error or credential branch (a skip for `OPTIONS` or a public path) gives no definite
+  finding. net/http, chi, echo, fiber and gorilla are unchanged: there a return without next stops the request. The
   classification itself and every other rule are unchanged.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
-  by the reviewer or by the 2026-12-19 check. The first six are older classifier gaps: the route is shown as protected.
-  - silent: a gin error branch that returns without `Abort`; a parse or session error assigned to `_`; an error tested in a
+  by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
+  - silent: a parse or session error assigned to `_`; an error tested in a
     `switch` case; `nil != err`; a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
     name after a header check.
   - verify by hand (GO-AUTHZ-001 reports the route): the same lookup with no header check; `errors.Is(err, X)` then next, with a

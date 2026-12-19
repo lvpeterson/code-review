@@ -810,3 +810,332 @@ func later(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grp
 `, "vendor/google.golang.org/grpc/metadata/stub.go": mdStub})
 	wantFO(t, r, "later", "grpc", "fail_open", "null")
 }
+
+// G1: in gin a return without Abort does not stop the chain, so it reaches the next handler.
+const ginReturnHead = `package main
+
+import (
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func audit(c *gin.Context) error { return nil }
+
+type failer interface{ Fail(c *gin.Context) }
+
+var fl failer
+
+func denyHelper(c *gin.Context) { c.AbortWithStatus(401) }
+
+func gate(c *gin.Context) {
+	if c.GetHeader("Authorization") == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+}
+
+`
+
+func TestFailOpenGinReturnWithoutAbort(t *testing.T) {
+	w := modApp(t, "gin", []modDef{jwtMod("v5")}, map[string]string{"main.go": ginReturnHead + `
+func errReturn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		return
+	}
+	c.Next()
+}
+
+func errJSONReturn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.JSON(401, gin.H{"e": "bad"})
+		return
+	}
+	c.Next()
+}
+
+func errReturnOther(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	err := audit(c)
+	if err != nil {
+		return
+	}
+	c.Next()
+}
+
+func neverAborts(c *gin.Context) {
+	_, err := jwt.Parse(c.GetHeader("Authorization"), kf)
+	if err != nil {
+		return
+	}
+	c.Next()
+}
+
+func abortReturn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.AbortWithStatusJSON(401, gin.H{"e": "bad"})
+		return
+	}
+	c.Next()
+}
+
+func abortPlain(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.Abort()
+		c.JSON(401, gin.H{})
+		return
+	}
+	c.Next()
+}
+
+func abortError(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.AbortWithError(401, err)
+		return
+	}
+	c.Next()
+}
+
+func helperAbort(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		denyHelper(c)
+		return
+	}
+	c.Next()
+}
+
+func unresolvedHelper(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		fl.Fail(c)
+		return
+	}
+	c.Next()
+}
+
+func deferredAbort(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	defer c.AbortWithStatus(401)
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		return
+	}
+	c.Next()
+}
+
+func panics(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		panic(err)
+	}
+	c.Next()
+}
+
+func abortedEarlier(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.AbortWithStatus(401)
+		if true {
+			return
+		}
+		return
+	}
+	c.Next()
+}
+
+func checksAborted(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	if c.IsAborted() {
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func checksAbortedHelper(c *gin.Context) {
+	gate(c)
+	if c.IsAborted() {
+		return
+	}
+	c.Next()
+}
+
+func limitHelper(c *gin.Context) { c.AbortWithStatus(429) }
+
+func abort429(c *gin.Context) {
+	if c.GetHeader("X-Limit") != "" {
+		c.AbortWithStatus(429)
+		return
+	}
+	c.Next()
+}
+
+func abort429Helper(c *gin.Context) {
+	if c.GetHeader("X-Limit") != "" {
+		limitHelper(c)
+		return
+	}
+	c.Next()
+}
+
+func skipOptions(c *gin.Context) {
+	if c.Request.Method == "OPTIONS" {
+		return
+	}
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+`})
+	wantFO(t, w, "errReturn", "gin", "fail_open", "true")
+	wantFO(t, w, "errJSONReturn", "gin", "fail_open", "true")
+	// an error that is not a credential lookup: never a proven fail-open
+	if got := w.classify(t, "errReturnOther", "gin"); got.FailOpen != nil && *got.FailOpen {
+		t.Fatalf("errReturnOther: proven fail-open %+v", got)
+	}
+	wantFO(t, w, "neverAborts", "gin", "never_denies", "false")
+	wantFO(t, w, "abortReturn", "gin", "denies", "false")
+	wantFO(t, w, "abortPlain", "gin", "denies", "false")
+	wantFO(t, w, "abortError", "gin", "denies", "false")
+	wantFO(t, w, "helperAbort", "gin", "denies", "false")
+	wantFO(t, w, "unresolvedHelper", "gin", "unknown", "null")
+	// a deferred abort falls through to Next in the model (unknown, as before): never a fail-open
+	if got := w.classify(t, "deferredAbort", "gin"); got.Behaviour == "fail_open" {
+		t.Fatalf("deferredAbort: %+v", got)
+	}
+	wantFO(t, w, "panics", "gin", "denies", "false")
+	wantFO(t, w, "abortedEarlier", "gin", "denies", "false")
+	wantFO(t, w, "checksAborted", "gin", "denies", "false")
+	if got := w.classify(t, "checksAbortedHelper", "gin"); got.Behaviour == "fail_open" {
+		t.Fatalf("checksAbortedHelper: %+v", got)
+	}
+	// an abort with a status that is not an auth deny (429) still stops the chain: as before, not never_denies
+	wantFO(t, w, "abort429", "gin", "unknown", "null")
+	wantFO(t, w, "abort429Helper", "gin", "unknown", "null")
+	// a skip that is not an error or an auth failure is no definite finding
+	if got := w.classify(t, "skipOptions", "gin"); got.Behaviour == "fail_open" && got.FailOpen != nil && *got.FailOpen {
+		t.Fatalf("skipOptions: definite finding %+v", got)
+	}
+}
+
+// G1: outside gin a return without next stops the request, so the same shape is unchanged.
+func TestFailOpenReturnWithoutNextOutsideGin(t *testing.T) {
+	h := modApp(t, "nethttp", []modDef{jwtMod("v5")}, map[string]string{"main.go": jwtHTTPHead + `
+func errReturn(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		_, err := jwt.Parse(raw, kf)
+		if err != nil {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+`})
+	wantFO(t, h, "errReturn", "net_http", "denies", "false")
+	wantFO(t, h, "errReturn", "chi", "denies", "false")
+
+	e := modApp(t, "echo", []modDef{jwtMod("v5")}, map[string]string{"main.go": `package main
+
+import (
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/labstack/echo/v4"
+)
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func errReturn(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		raw := c.Request().Header.Get("Authorization")
+		if raw == "" {
+			return echo.NewHTTPError(401)
+		}
+		_, err := jwt.Parse(raw, kf)
+		if err != nil {
+			return nil
+		}
+		return next(c)
+	}
+}
+`})
+	wantFO(t, e, "errReturn", "echo", "denies", "false")
+}

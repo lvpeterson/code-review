@@ -43,7 +43,7 @@ def _is_deny_call(call: Node, spec: dict, imports: dict[str, str], min_kind: int
     return _deny_kind(call, spec, imports) >= min_kind
 
 
-def _deny_kind(call: Node, spec: dict, imports: dict[str, str]) -> int:
+def _deny_kind(call: Node, spec: dict, imports: dict[str, str], any_status: bool = False) -> int:
     """0 not a deny, 1 a deny that only writes a response, 2 a deny that also stops the
     chain (gin Abort family: the ``aborts`` flag of the table entry)."""
     func = call.child_by_field_name("function")
@@ -71,7 +71,7 @@ def _deny_kind(call: Node, spec: dict, imports: dict[str, str]) -> int:
             ok = op is None
         if not ok:
             continue
-        if d["kind"] == "redirect":
+        if any_status or d["kind"] == "redirect":
             hit = True
         elif d["status_arg"] is not None:
             sa = d["status_arg"]
@@ -140,6 +140,8 @@ class _St(NamedTuple):
     row: bool = False  # the error behind the last err branch is a token parse or session lookup (GO-ERR-004)
     drow: bool = False  # ... at the first deny (follows de)
     wrow: bool = False  # ... at the first gin response (follows we)
+    h: bool = False    # gin: the context was handed to a callee that does not resolve (it may have aborted)
+    ab: bool = False   # gin: the path is known aborted (the true branch of a c.IsAborted() test)
 
 
 def _apply(q: _St, nx: bool, dn: bool, un: bool, wr: bool = False) -> _St:
@@ -456,6 +458,49 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 dn = dn or _deny_value(n, spec, imports)
         return nx, dn, un, wr
 
+    def has_abort(s):
+        """gin: a call under s aborts the chain whatever its status (a 429 abort is no auth deny)."""
+        return any(n.type == "call_expression" and _deny_kind(n, spec, imports, True) == 2
+                   for n in _walk(s, skip_literals=True))
+
+    def aborts_below(target, depth, seen):
+        """A same-file function reached by at most depth calls holds an Abort call of any status."""
+        timp = _imports(_root(target))
+        for n in _walk(target):
+            if n.type != "call_expression":
+                continue
+            if _deny_kind(n, spec, timp, True) == 2:
+                return True
+            func = n.child_by_field_name("function")
+            t = siblings.get(_bare(func)) if func is not None else None
+            if t is not None and depth > 0 and t.id != fn_node.id and t.id not in seen:
+                seen.add(t.id)
+                if aborts_below(t, depth - 1, seen):
+                    return True
+        return False
+
+    def hands_ctx(s):
+        """gin: a call under s hands the context to a function whose body is not in the file; it may
+        abort, so a later return is not proven to leave the chain running."""
+        for n in _walk(s, skip_literals=True):
+            if n.type != "call_expression" or is_next(n, forms) or _deny_kind(n, spec, imports) > 0:
+                continue
+            func = n.child_by_field_name("function")
+            if func is not None and func.type in ("identifier", "selector_expression"):
+                op = func.child_by_field_name("operand") if func.type == "selector_expression" else None
+                if not (op is not None and op.type == "identifier" and _t(op) in imports):
+                    t = siblings.get(_bare(func))
+                    if t is not None:
+                        # a resolved callee that aborts in some form (not an auth deny) may stop the chain
+                        if t.id != fn_node.id and aborts_below(t, 4, set()):
+                            return True
+                        continue
+            an = n.child_by_field_name("arguments")
+            if an is not None and any(c.type == "identifier" and _t(c) in ctx_names
+                                      for c in an.named_children):
+                return True
+        return False
+
     def header(st):
         """A call with an effect (next, deny) in a loop or switch header is not modelled."""
         for part in st.named_children:
@@ -580,17 +625,21 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             result: set[_St] = set()
             for st in states:
                 base = st._replace(g=st.g or reads, c=st.c or creds, x=st.x or not all_cred)
+                # gin: the branch of a c.IsAborted() test that holds is on an aborted path
+                is_ab = min_kind == 2 and ".IsAborted()" in ctext
+                neg_ab = is_ab and "!" in ctext
                 cons = run_block(cons_stmts, {base._replace(
-                    e=st.e or err_cons, ic=all_cred and abs_cons, row=row_cons and not st.x)})
+                    e=st.e or err_cons, ic=all_cred and abs_cons, row=row_cons and not st.x,
+                    ab=st.ab or (is_ab and not neg_ab))})
                 ins_o = base._replace(e=st.e or err_other, ic=all_cred and abs_else,
-                                      row=row_other and not st.x)
+                                      row=row_other and not st.x, ab=st.ab or neg_ab)
                 if alt is None:
                     other = {st._replace(e=st.e or err_other, row=row_other and not st.x)}
                 elif alt.type == "if_statement":
                     other = run_stmt(alt, {ins_o})
                 else:
                     other = run_block(_stmts(alt), {ins_o})
-                result |= {q._replace(ic=st.ic, x=st.x) for q in cons | other}
+                result |= {q._replace(ic=st.ic, x=st.x, ab=st.ab) for q in cons | other}
             return result
         if t == "block":
             return run_block(_stmts(s), states)
@@ -616,15 +665,21 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         if t in ("break_statement", "continue_statement", "goto_statement") or (min_kind == 2 and (dn or un)):
             states = {st._replace(row=False) for st in states}
         if t == "return_statement":
+            hd = min_kind == 2 and hands_ctx(s)
             for st in states:
                 q = _apply(st, nx, dn, un, wr)
+                if min_kind == 2 and not q.n and not q.d and not q.ab:
+                    # gin: the return leaves the chain running unless the path aborted
+                    q = q._replace(u=True) if (q.h or hd) else q._replace(n=True)
                 note_exit(q)
                 exits.append(q)
                 exit_at.append((s.start_byte, s.start_point[0] + 1))
             return set()
         if t == "expression_statement" and _t(s).startswith("panic("):
             return set()
-        return {_apply(st, nx, dn, un, wr) for st in states}
+        hd = min_kind == 2 and hands_ctx(s)
+        ab = min_kind == 2 and has_abort(s)
+        return {_apply(st, nx, dn, un, wr)._replace(h=st.h or hd, ab=st.ab or ab) for st in states}
 
     body = work.child_by_field_name("body")
     ends = run_block(_stmts(body), {_St(False, False, False, False, False)})
@@ -655,7 +710,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         # (err-branch passes are the fail_open case and are left to it)
         first = None
         for st, at in zip(exits, exit_at):
-            if st.d or st.e or not (st.n or implicit_next):
+            if st.d or st.e or st.ab or not (st.n or implicit_next):
                 continue
             if any(not o.n and o.d and oa[0] > at[0] for o, oa in zip(exits, exit_at)):
                 if first is None or at[0] < first[0]:

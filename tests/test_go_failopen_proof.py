@@ -330,3 +330,128 @@ def test_front_end_frameworks(tmp_path, src, want):
     _w(tmp_path, "main.go", src)
     got = {n: m.fail_open for n, m in _front(tmp_path).items() if n in want}
     assert got == want
+
+
+# -- gin: a return does not stop the chain (front end; the helper twins are in failopen_test.go) ---------------------
+
+def _gin_mw(name, errblock, pre="", head=""):
+    return f'''
+func {name}(c *gin.Context) {{
+{head}	raw := c.GetHeader("Authorization")
+	if raw == "" {{
+		c.AbortWithStatus(401)
+		return
+	}}
+{pre}	_, err := jwt.Parse(raw, kf)
+	if err != nil {{
+		{errblock}
+	}}
+	c.Next()
+}}
+'''
+
+
+GIN_RETURN = '''package main
+
+import (
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+type failer interface{ Fail(c *gin.Context) }
+
+var fl failer
+
+func denyHelper(c *gin.Context) { c.AbortWithStatus(401) }
+
+func gate(c *gin.Context) {
+	if c.GetHeader("Authorization") == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+}
+
+func h(c *gin.Context) {}
+''' + "".join([
+    _gin_mw("errReturn", "return"),
+    _gin_mw("errJSONReturn", 'c.JSON(401, gin.H{"e": "bad"})\n\t\treturn'),
+    _gin_mw("abortReturn", 'c.AbortWithStatusJSON(401, gin.H{"e": "bad"})\n\t\treturn'),
+    _gin_mw("abortPlain", 'c.Abort()\n\t\tc.JSON(401, gin.H{})\n\t\treturn'),
+    _gin_mw("abortError", "c.AbortWithError(401, err)\n\t\treturn"),
+    _gin_mw("helperAbort", "denyHelper(c)\n\t\treturn"),
+    _gin_mw("unresolvedHelper", "fl.Fail(c)\n\t\treturn"),
+    _gin_mw("panics", "panic(err)"),
+    _gin_mw("abortedEarlier", "c.AbortWithStatus(401)\n\t\tif true {\n\t\t\treturn\n\t\t}\n\t\treturn"),
+    _gin_mw("checksAborted", "c.AbortWithStatus(401)\n\t\treturn", pre="\tif c.IsAborted() {\n\t\treturn\n\t}\n"),
+]) + '''
+func neverAborts(c *gin.Context) {
+	_, err := jwt.Parse(c.GetHeader("Authorization"), kf)
+	if err != nil {
+		return
+	}
+	c.Next()
+}
+
+func limitHelper(c *gin.Context) { c.AbortWithStatus(429) }
+
+func abort429(c *gin.Context) {
+	if c.GetHeader("X-Limit") != "" {
+		c.AbortWithStatus(429)
+		return
+	}
+	c.Next()
+}
+
+func abort429Helper(c *gin.Context) {
+	if c.GetHeader("X-Limit") != "" {
+		limitHelper(c)
+		return
+	}
+	c.Next()
+}
+
+func skipOptions(c *gin.Context) {
+	if c.Request.Method == "OPTIONS" {
+		return
+	}
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func main() {
+	r := gin.Default()
+''' + "".join(f'\tr.GET("/{n}", {n}, h)\n' for n in (
+    "errReturn", "errJSONReturn", "abortReturn", "abortPlain", "abortError", "helperAbort", "unresolvedHelper",
+    "panics", "abortedEarlier", "checksAborted", "neverAborts", "skipOptions", "abort429", "abort429Helper")) + "}\n"
+
+GIN_RETURN_WANT = {
+    "errReturn": ("fail_open", True), "errJSONReturn": ("fail_open", True),
+    "abortReturn": ("denies", False), "abortPlain": ("denies", False), "abortError": ("denies", False),
+    "helperAbort": ("denies", False), "unresolvedHelper": ("unknown", None), "panics": ("denies", False),
+    "abortedEarlier": ("denies", False), "checksAborted": ("denies", False),
+    "neverAborts": ("never_denies", False),
+    "abort429": ("unknown", None), "abort429Helper": ("unknown", None),
+}
+
+
+def test_front_end_gin_return_without_abort(tmp_path):
+    _w(tmp_path, "main.go", GIN_RETURN)
+    got = _front(tmp_path)
+    for n, want in GIN_RETURN_WANT.items():
+        assert (got[n].behaviour, got[n].fail_open) == want, n
+    # a skip that is not an error or an auth failure is no definite finding
+    assert got["skipOptions"].fail_open is not True
+
+
+def test_front_end_return_without_next_elsewhere_stays_a_deny(tmp_path):
+    # net/http: return without next stops the request
+    http_mw = _mw("httpReturn", "_, err := jwt.Parse(raw, kf)\n\t\tif err != nil {\n\t\t\treturn\n\t\t}")
+    _http_app(tmp_path, [http_mw])
+    m = _front(tmp_path)["httpReturn"]
+    assert (m.behaviour, m.fail_open) == ("denies", False)

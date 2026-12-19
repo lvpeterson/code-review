@@ -165,7 +165,10 @@ type posVal struct {
 // credential-tied (ic and not x at that point).
 // row, drow and wrow follow e, dc/de and wc/we: the error behind the last err-branch is a token parse or session
 // lookup row (see isLookupCall), at the point of the branch, of the first deny and of the first gin response.
-type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow bool }
+//
+// gin: a return does not stop the chain. h marks a path that handed the context to a callee that does not
+// resolve (the call may have aborted); ab marks a path known to be aborted by a c.IsAborted() test.
+type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, ab bool }
 
 func (q state) apply(nx, dn, un, wr bool) state {
 	if wr && !q.w {
@@ -547,6 +550,15 @@ func (a *analyzer) isAuthStatus(fd *fileData, info *types.Info, e ast.Expr) bool
 // denyKind: 0 not a deny, 1 a deny that only writes a response, 2 a deny that
 // also stops the chain (gin Abort family, from the "aborts" table flag).
 func (a *analyzer) denyKind(call *ast.CallExpr, fd *fileData, info *types.Info) int {
+	return a.denyKindOf(call, fd, info, false)
+}
+
+// abortsAny: a gin Abort family call, whatever its status (a 429 abort is no auth deny but still stops the chain).
+func (a *analyzer) abortsAny(call *ast.CallExpr, fd *fileData, info *types.Info) bool {
+	return a.denyKindOf(call, fd, info, true) == 2
+}
+
+func (a *analyzer) denyKindOf(call *ast.CallExpr, fd *fileData, info *types.Info, anyStatus bool) int {
 	var op ast.Expr
 	var name string
 	switch f := call.Fun.(type) {
@@ -581,6 +593,7 @@ func (a *analyzer) denyKind(call *ast.CallExpr, fd *fileData, info *types.Info) 
 		}
 		hit := true
 		switch {
+		case anyStatus:
 		case d.Kind == "redirect":
 		case d.StatusArg != nil:
 			hit = *d.StatusArg < len(call.Args) && a.isAuthStatus(fd, info, call.Args[*d.StatusArg])
@@ -850,7 +863,7 @@ func (a *analyzer) header(nodes ...ast.Node) {
 func (a *analyzer) bypassReason(implicitNext bool) string {
 	var first token.Pos
 	for i, st := range a.exits {
-		if st.d || st.e || !(st.n || implicitNext) {
+		if st.d || st.e || st.ab || !(st.n || implicitNext) {
 			continue
 		}
 		pos := a.exitAt[i]
@@ -1098,6 +1111,14 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		nx, dn, un, wr := a.effects(s)
 		for _, q := range states {
 			q = q.apply(nx, dn, un, wr)
+			if a.minKind == 2 && !q.n && !q.d && !q.ab {
+				// gin: the return leaves the chain running unless the path aborted
+				if q.h || a.handsCtx(s) {
+					q.u = true // a callee that does not resolve may have aborted
+				} else {
+					q.n = true
+				}
+			}
 			a.noteExit(q)
 			a.exits = append(a.exits, q)
 			a.exitAt = append(a.exitAt, x.Pos())
@@ -1112,7 +1133,80 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 	if es, ok := s.(*ast.ExprStmt); ok && strings.HasPrefix(a.fd.text(es), "panic(") {
 		return nil
 	}
-	return mapStates(states, func(q state) state { return q.apply(nx, dn, un, wr) })
+	hd := a.minKind == 2 && a.handsCtx(s)
+	ab := a.minKind == 2 && a.hasAbort(s)
+	return mapStates(states, func(q state) state {
+		q = q.apply(nx, dn, un, wr)
+		q.h = q.h || hd
+		q.ab = q.ab || ab
+		return q
+	})
+}
+
+// hasAbort: a call under s aborts the gin chain whatever its status (a deferred one included).
+func (a *analyzer) hasAbort(s ast.Node) bool {
+	found := false
+	ast.Inspect(s, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			found = found || a.abortsAny(x, a.fd, a.info)
+		}
+		return !found
+	})
+	return found
+}
+
+// abortsBelow: a function reached from u by at most depth calls holds an Abort call of any status.
+func (a *analyzer) abortsBelow(u *unit, n ast.Node, depth int, seen map[*unit]bool) bool {
+	found := false
+	ast.Inspect(n, func(x ast.Node) bool {
+		call, ok := x.(*ast.CallExpr)
+		if !ok || found {
+			return !found
+		}
+		if a.abortsAny(call, u.file, u.info()) {
+			found = true
+			return false
+		}
+		if t := a.targetFrom(u, call); t != nil && t.body != nil && t != a.u && depth > 0 && !seen[t] {
+			seen[t] = true
+			found = a.abortsBelow(t, t.body, depth-1, seen)
+		}
+		return !found
+	})
+	return found
+}
+
+// handsCtx: a call under s that hands a gin context to a function whose body is not in the program. It may
+// abort, so a later return is not proven to leave the chain running.
+func (a *analyzer) handsCtx(s ast.Node) bool {
+	found := false
+	ast.Inspect(s, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			if a.isNext(x) || a.denyKind(x, a.fd, a.info) > 0 {
+				return true
+			}
+			if t := a.calleeTarget(x); t != nil {
+				// a resolved callee that aborts in some form (not an auth deny) may stop the chain
+				if t.body != nil && t != a.u && a.abortsBelow(t, t.body, maxDenyDepth, map[*unit]bool{}) {
+					found = true
+				}
+				return !found
+			}
+			for _, arg := range x.Args {
+				if id, ok := arg.(*ast.Ident); ok && a.ctxNames[id.Name] {
+					found = true
+				}
+			}
+		}
+		return !found
+	})
+	return found
 }
 
 func caseBodies(b *ast.BlockStmt) [][]ast.Stmt {
@@ -1177,8 +1271,16 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		ci := base
 		ci.e, ci.ic = st.e || errCons, allCred && absCons
 		ci.row = rowCons && !st.x // the proof lives in, or directly after, the if that tests the error
-		cons := a.block(s.Body.List, []state{ci})
 		io := base
+		if a.minKind == 2 {
+			// gin: the branch of a c.IsAborted() test that holds is on an aborted path
+			if strings.Contains(ctext, "!") && strings.Contains(ctext, ".IsAborted()") {
+				io.ab = true
+			} else if strings.Contains(ctext, ".IsAborted()") {
+				ci.ab = true
+			}
+		}
+		cons := a.block(s.Body.List, []state{ci})
 		io.e, io.ic = st.e || errOther, allCred && absElse
 		io.row = rowOther && !st.x
 		var other []state
@@ -1186,6 +1288,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		case nil:
 			o := st
 			o.e = st.e || errOther
+			o.ab = st.ab || (a.minKind == 2 && strings.Contains(ctext, "!") && strings.Contains(ctext, ".IsAborted()"))
 			o.row = rowOther && !st.x
 			other = []state{o}
 		case *ast.IfStmt:
@@ -1195,6 +1298,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		}
 		for _, q := range union(cons, other) {
 			q.ic, q.x = st.ic, st.x
+			q.ab = st.ab
 			out = addState(out, q)
 		}
 	}
