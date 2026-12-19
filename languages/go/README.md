@@ -100,9 +100,27 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
   `fallthrough`, switch or select around the sink, no loop that writes it, no write between check and sink) with the
   check or `min` directly on it, and to a package function whose every return is that; otherwise it grades SEEN or
   NONE the same way, and every flow it gives is `REVIEW`.
-  Known gaps (the flow stays, so they cost noise, never a missed finding): a check made by a helper predicate
-  (`validate(n)`) is SEEN, and so is a comparison inside any helper that gets the value (one call deep), a `switch` or `!(n <= C)` condition is SEEN in the front end, and a value that is
-  unsigned by type is not known to be unsigned by the front end.
+  Known gaps. Every gap carries a label. **silent**: an unsafe case gets no finding. **verify by hand**: the scanner still
+  reports the case (usually `REVIEW`) or names the place, so the cost is noise. Each label was checked on 2026-12-19 by
+  running a small module through both producers (the go-ir helper and the degraded front end); "not proven" means it was
+  not run.
+  - silent (helper only): a query argument slice that is changed after its literal (`args := []any{10}; args[0] = n;
+    db.Query(q, args...)`). The front end reports it (medium `REVIEW`).
+  - silent (helper only): a number read by `fmt.Sscan` or `fmt.Sscanf` into a variable or a field is not a source. The
+    front end reports it (medium `REVIEW`).
+  - silent (both): on a 32-bit target `int` is taken as 64 bits. `strconv.ParseInt(s, 10, 64)` with only an upper bound,
+    then `int(n)`, is cleared by both producers. On a 32-bit build a very negative value wraps to a large one. The scanner
+    clearing it is proven by a run; the wrap is by reasoning only.
+  - verify by hand (both, low `REVIEW`, "a limit check was seen but not proven"): a limit kept in a struct field, a
+    captured variable, arithmetic on a checked value (`make([]byte, n*2)` after `n > 100`), an interface value, and a
+    check made by a helper predicate (`validate(n)`) or by a comparison inside a helper one call deep.
+  - verify by hand (both, low `REVIEW`): `max(n, 10)` alone. The text says a limit check was seen, but `max` only sets a
+    floor, so the size is not bounded.
+  - verify by hand (medium): an allowlist `switch` (`case 10, 20, 50:` and `default: n = 10`). The size is safe, but the
+    scanner does not prove it. Definite from the helper, `REVIEW` from the front end.
+  - verify by hand (front end only, low `REVIEW`): a clamping `switch { case n > 100: n = 100 }`, a condition written
+    `!(n > 100)` (or `!(n <= C)`), and a `strconv.ParseUint` value used as a query limit (the front end does not know it
+    is unsigned by type). The helper clears all three.
 
 ## Object rules (`rules_object.py`)
 
@@ -322,6 +340,13 @@ functions are named in the notes too, with those that gave no flows marked "not 
 - A route whose id is read by a helper function (not the handler) has no flow attributed to it, so it gets
   the "no object access seen" `REVIEW` as well as the flow's own finding.
 - `any` fields of a response struct deeper than 3 levels are not looked at.
+- Request data captured by a closure that is passed to a library function (`sync.Once.Do`, gorm `Transaction`) is not
+  followed in the main taint pass, SQL injection included. **silent** in the helper (a run gives no GO-INJ-001 where the
+  same code outside the closure does); the front end reports it (`REVIEW`). GO-RES-004 follows such closures.
+- A "call tree too deep" note on a large app means flows past that depth were not followed. **silent**, not proven (no deep
+  app was built).
+- Two functions of the same name in one file may be listed as one in the "limited functions" note. **verify by hand**: not
+  reproduced (two methods of one name on different types are listed apart and both keep their flows).
 
 ## Known gaps after Plan 1
 
@@ -381,6 +406,22 @@ By design, a gorm condition never counts as an ownership filter: callbacks,
 sessions and shared handles can change the query out of sight, so the label is
 `unknown` even when the filter is right. Raw SQL counts only as one whole
 statement on one table with `column = placeholder` terms joined by `AND`.
+
+## Known gaps (configuration, error and body-limit rules)
+
+Not labelled; each is noise or a blind spot found in review, kept here so a reader knows them.
+
+- Degraded front end: a function that declares the same-named local twice drops the `REVIEW`; `${` anywhere in a value counts
+  as a placeholder; a bcrypt cost of 1 to 3 is noise; `jwt.Parse(opts...)` with spread options is a definite false finding; a
+  parser kept in a struct field (`s.p.Parse`) is not matched; a local key passed to a log or printf call is not followed.
+- Configuration rules: zero-config CORS constructors (rs/cors `cors.Default()`, echo `middleware.CORS()`, fiber `cors.New()`)
+  allow every origin and give no finding; an `AllowOriginFunc` that does not always return `true` is treated as safe; the echo
+  `Debug` fallback reads only files that call `echo.New`; an aliased insecure import (`ins.NewCredentials()`) is not
+  recognised. (GO-CFG-004 not looking at gin `Run`, echo `Start` and fiber `Listen` is listed under that rule.)
+- Error rules: a `go` statement in a helper the handler calls is not seen; a `recover()` anywhere in a function counts, even
+  when it is not deferred; a library call named like `recover` is trusted without being read.
+- Body limits (GO-RES-002): an aliased body read is low `REVIEW`; a callee in a file over 1 MiB is not read; fiber `c.Body()`
+  is not watched; fiber's own 4 MiB default limit is not modelled.
 
 ## What still needs a human
 
@@ -492,6 +533,18 @@ vocabulary later rules reuse.
   `fail_open` with `null` is a medium `REVIEW` that says what to check (a cookie read that only sets an optional login is
   often deliberate). `unknown` gives no GO-ERR-004: the route is already reported as unknown auth (GO-AUTHZ-001). The
   classification itself and every other rule are unchanged.
+- Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
+  by the reviewer or by the 2026-12-19 check. The first six are older classifier gaps: the route is shown as protected.
+  - silent: a gin error branch that returns without `Abort`; a parse or session error assigned to `_`; an error tested in a
+    `switch` case; `nil != err`; a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
+    name after a header check.
+  - verify by hand (GO-AUTHZ-001 reports the route): the same lookup with no header check; `errors.Is(err, X)` then next, with a
+    later deny on the error; a middleware whose only other deny uses status 400; a middleware held in a package variable of
+    another package.
+  - verify by hand (medium `REVIEW`): an inline key function that assigns its own `err`; `err != nil && !dev`; an unrelated
+    `if` after `if err == nil { set user }`; go-jose v3 `ParseSigned` and jwx `ParseHeader` and `ParseCookie`, which have no
+    `auth_lookups` row (v4 and `ParseForm` not run); front end only: parser methods, a dot import and `jwt-go` under its
+    default name.
 - **GO-LOG-002** (medium) -- a log call with an argument whose names include a secret token (`password`, `token`,
   `secret`, `cookie`, `authorization`, ...), unless the last token of that name is `length`, `len`, `count`, `hash`,
   `valid`, `ok`, `set`, `id`, `ids`, `type`, `kind`, `name`, `exp`, `expiry`, `expires`, `at` or `url`. A call named
@@ -631,17 +684,32 @@ of `limiters` (an import path matching every major version, or an import path, `
   A `REVIEW` whose only reasons are that a limiter or CAPTCHA appears to be used (a conditional or config-skipped limiter, an unproven
   one, the limiter used elsewhere that is the same one) or that only a weak word names the flow has severity `low`; every other
   `REVIEW` keeps `medium`.
-- Known gaps (round 3): a limit so high that it blocks nothing is silent; a lookup string joined from a literal and an expression
-  (`"header:Authorization," + x`) reads only the first literal; a config wrapped in a helper that sets the credential source reads
-  as the plain config; gin paths with no
-  leading slash read as unresolved (`REVIEW`); a limiter or CSRF middleware built into a variable and registered later is `REVIEW`.
-- Known gaps (round 4 minors): a framework context in an untyped variable (`ctx := wrap()`) is dropped when a closure of the same
-  function declares `ctx context.Context`; `rc := c.Context()` (fiber v2) then `render.Decode(rc, &f)` is silent; `nosurf.NewPure`
-  passed as a value is `REVIEW`; a wrapped literal (`csrf.New(withDefaults(csrf.Config{...}))`) reads as the plain config; ulule
-  `mgin.WithExcludedKey(func...)` is not taken as a skip option.
-- Known gaps: the form-read search follows the handler's callees by name (three levels), not through interfaces or function
-  values; the config of a catalog middleware is read only at its own call site (or, for gin-jwt, from the one `GinJWTMiddleware`
-  literal of the file); the catalog has no gin-jwt v3 row, so v3 is `unknown` whatever its table row says; HTTP Basic is `REVIEW`
-  for every Basic row and project middleware, never silent; a limiter or CAPTCHA behind a handler value the scanner cannot resolve
-  is `REVIEW`; the text readers for limiter and CAPTCHA evidence (receivers tied by name, URL constants) can count a look-alike as
-  evidence or miss one, which changes only the note and never removes a finding.
+- Known gaps of GO-CSRF-001. Labels as under GO-RES-004 (**silent** or **verify by hand**). Checked by running the rule on
+  front end facts marked as the helper gives them, or through both producers where the libraries have stubs ("both").
+  - silent (run through both producers): a cookie-authenticated route whose handler is read in full and reads no form: a
+    route with no body (an id in the path), or JSON bound with no Content-Type check (another site can send it as
+    `text/plain`). The rule needs a form read, so these routes get no finding.
+  - silent: a lookup string joined from a literal and an expression (`"header:Authorization," + x`) reads only the first
+    literal, so a cookie source after it is missed. A config wrapped in a helper that sets the credential source
+    (`echojwt.WithConfig(withCookie(echojwt.Config{...}))`) reads as the plain config, and so gets the header default.
+  - silent: `csrf.New(withDefaults(csrf.Config{...}))` reads as the plain config, so a `Next` set inside the helper is missed
+    and the route counts as covered.
+  - silent: a framework context in an untyped variable (`ctx := wrap(c)`) is dropped when a closure of the same function
+    declares `ctx context.Context`, so `render.Decode(ctx, &f)` reads as no form. Fiber v2 `rc := c.Context()` then
+    `render.Decode(rc, &f)` is silent too (the same call written `render.Decode(c.Context(), &f)` is `REVIEW`).
+  - verify by hand (`REVIEW`): a form read behind a function value, or behind a call handed the request or context in a
+    package the scanner does not read. The form-read search follows callees by name (three levels), and an interface method
+    of the same module is found by name.
+  - verify by hand (`REVIEW`): `nosurf.NewPure` passed as a value; a CSRF middleware built into a variable and registered
+    later; HTTP Basic (every Basic row and project middleware); gin-jwt v3, which has no catalog row, so its middleware is
+    `unknown` (its login route gets the same GO-DES-001 `REVIEW` as v2); a catalog middleware whose config is not at its
+    own call site (for gin-jwt, not in the one `GinJWTMiddleware` literal of the file).
+- Known gaps of GO-DES-001. Labels as above.
+  - silent: a limit so high that it blocks nothing (`httprate.LimitByIP(1000000000, time.Minute)`); ulule
+    `mgin.WithExcludedKey(func...)`, which is not taken as a skip option.
+  - verify by hand (`REVIEW`): a limiter or CAPTCHA whose result is ignored or conditional (not analysed); a limiter built
+    into a variable and registered later; a limiter behind a handler value the scanner cannot resolve; a gin path with no
+    leading slash (read as unresolved).
+  - verify by hand: the text readers for limiter and CAPTCHA evidence (receivers tied by name, URL constants). A real
+    limiter written in a form the scanner does not know (a custom token bucket named `Take`) leaves the finding definite
+    (run). A look-alike counted as evidence changes the finding to `REVIEW` and never removes it (by design, not run).

@@ -211,6 +211,16 @@ def _methods(rf: RouteFact) -> str:
     return "yes" if ms & _CHANGING else "no"
 
 
+def _form_blocked_methods(rf: RouteFact) -> set[str]:
+    """The state-changing methods of a route with known methods and no POST: a plain HTML form cannot send them."""
+    if rf.methods is None:
+        return set()
+    ms = {m.upper() for m in rf.methods}
+    if not ms or ms & _ANY or "POST" in ms:
+        return set()
+    return ms & _CHANGING
+
+
 def _review_base(model: GoModel, rf: RouteFact, route: Route) -> list[str]:
     out: list[str] = []
     if model.degraded:
@@ -682,9 +692,13 @@ def _csrf_route(model: GoModel, rf: RouteFact, route: Route, verdict: AuthVerdic
             f"{_route_label(rf, route)} changes state, is authenticated by "
             + ("a cookie credential" if kind == "cookie" else "HTTP Basic credentials (cached by the browser)" if kind == "basic"
                else "a credential that may be a cookie")
-            + " and reads form values, and no CSRF protection (gorilla/csrf, gin csrf, echo CSRF, fiber csrf, nosurf, "
+            + (" and reads form values" if forms == "yes" else " and may read form values")
+            + ", and no CSRF protection (gorilla/csrf, gin csrf, echo CSRF, fiber csrf, nosurf, "
             "http.CrossOriginProtection) is on its middleware chain. A page on another site can submit the form with the "
-            "visitor's cookie. Add CSRF middleware to the route's group or server, or set `SameSite=Strict` and check the "
+            "visitor's cookie."
+            + (" A plain HTML form cannot send " + "/".join(sorted(ms)) + ", so a page on another site needs a permissive CORS "
+               "policy (or a method override the server honours) to forge it: check both." if (ms := _form_blocked_methods(rf)) else "")
+            + " Add CSRF middleware to the route's group or server, or set `SameSite=Strict` and check the "
             "`Origin` header."
             + (" It is REVIEW because " + "; ".join(why) + "." if why else "")),
         file=route.file, line=route.line, route=route, confidence=conf)

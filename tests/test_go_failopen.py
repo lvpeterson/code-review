@@ -35,6 +35,7 @@ def test_proven_by_type_is_high_and_definite(tmp_path):
     [x] = _err4(tmp_path, ref("checkToken", "fail_open", fail_open=True))
     assert (x.severity, x.confidence, x.file, x.line) == ("high", None, "main.go", 1)
     assert "checkToken" in x.title and "next" in x.description
+    assert "parses or verifies a token" in x.description and " verifies a token or" not in x.description
     o = owasp_for("GO-ERR-004", True)
     assert o["2025"].startswith("A10") and o["2021"].startswith("A07") and o["api2023"].startswith("API2")
 

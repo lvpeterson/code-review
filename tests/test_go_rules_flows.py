@@ -399,6 +399,53 @@ def test_csrf_a_csrf_middleware_on_the_route_itself_suppresses(tmp_path):
     absent(got, "GO-CSRF-001", "/web/profile")
 
 
+# -- GO-CSRF-001 wording ------------------------------------------------------------------------------------------------
+def test_csrf_text_says_reads_only_when_the_form_read_is_known(tmp_path):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/profile", saveForm)
+    ''')
+    f = got[("GO-CSRF-001", "/web/profile")]
+    assert " and reads form values," in f.description
+    assert "may read" not in f.description
+    assert "permissive CORS" not in f.description
+    assert (f.severity, f.confidence) == ("medium", None)
+
+
+def test_csrf_text_says_may_read_when_the_form_read_is_not_known(tmp_path):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/profile", missingHandler)
+    ''')
+    f = got[("GO-CSRF-001", "/web/profile")]
+    assert " and may read form values," in f.description
+    assert " and reads form values" not in f.description
+    assert (f.severity, f.confidence) == ("medium", "REVIEW")
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+def test_csrf_text_for_a_method_a_form_cannot_send_names_cors_or_an_override(tmp_path, method):
+    got = run(tmp_path, f'''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.{method}("/profile", saveForm)
+    ''')
+    f = got[("GO-CSRF-001", "/web/profile")]
+    assert "permissive CORS policy" in f.description and "method override" in f.description
+    assert (f.severity, f.confidence) == ("medium", None)
+
+
+def test_csrf_text_for_post_has_no_cors_sentence(tmp_path):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/profile", saveForm)
+    ''')
+    assert "CORS" not in got[("GO-CSRF-001", "/web/profile")].description
+
+
 # -- GO-CSRF-001 REVIEW ------------------------------------------------------------------------------------------------
 def test_csrf_an_unknown_auth_chain_with_a_form_read_is_review(tmp_path):
     got = run(tmp_path, '''

@@ -153,7 +153,7 @@ def _fail_open_findings(model: GoModel, frameworks: set | None, own_unknown: boo
         if proven:
             severity, confidence = "high", _review(model, ref.resolution == "name")
             detail = (
-                f"{ref.name} verifies a token or looks up a session, and when that call returns an error it "
+                f"{ref.name} parses or verifies a token, or looks up a session, and when that call returns an error it "
                 "calls next instead of rejecting the request, so a request with a bad or missing credential "
                 "is let through. Reject on the error branch (deny and return)."
             )
