@@ -416,9 +416,11 @@ Not labelled; each is noise or a blind spot found in review, kept here so a read
 - Degraded front end: a function that declares the same-named local twice drops the `REVIEW`; `${` anywhere in a value counts
   as a placeholder; a bcrypt cost of 1 to 3 is noise; `jwt.Parse(opts...)` with spread options is a definite false finding; a
   parser kept in a struct field (`s.p.Parse`) is not matched; a local key passed to a log or printf call is not followed.
-- CORS headers written by hand (`w.Header().Set("Access-Control-Allow-Origin", "*")`, `c.Header(...)`, or the request's
-  `Origin` sent back, with or without credentials) give no finding: GO-CFG-002 reads CORS library configs only. **silent**,
-  proven by a run on net/http and gin.
+- CORS headers written by hand (GO-CFG-002): an origin held in a map or a variable that is not assigned from an `Origin` read in the
+  same function (`origin := s.pick(r)`, a field of a struct) is a low `REVIEW` even if it is the request's `Origin` in disguise;
+  `Access-Control-Allow-Credentials` set in another function or a middleware that runs earlier is not seen, so a reflected origin
+  there stays low. **verify by hand**. A header name held in a variable (`w.Header().Set(hdr, "*")`) is not read. **silent**. The
+  literal `null` origin is treated as a fixed origin. **silent**.
 - Configuration rules: zero-config CORS constructors (rs/cors `cors.Default()`, echo `middleware.CORS()`, fiber `cors.New()`)
   allow every origin and give no finding; an `AllowOriginFunc` that does not always return `true` is treated as safe; the echo
   `Debug` fallback reads only files that call `echo.New`; an aliased insecure import (`ins.NewCredentials()`) is not
@@ -455,7 +457,13 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
   `CORSConfig` and fiber cors `Config` with `"*"` in the origin list (fiber: a comma list), `AllowAllOrigins`, or an
   `AllowOriginFunc` whose every return is `true`. `cors.Default()` (gin-contrib) and `cors.AllowAll()` (rs/cors) are low.
   An origin list from a variable or a named origin function is `REVIEW`; so is credentials from a variable. CORS headers
-  written by hand are not read (**silent**, see the known gaps). The libraries
+  written by hand are read too: `Access-Control-Allow-Origin` (any letter case, or through `http.CanonicalHeaderKey`) set by
+  `Header().Set/Add`, a `Header()["..."] = ...` map write (read from the source text, always `REVIEW`), gin `c.Header`, echo
+  `c.Response().Header().Set` or fiber `c.Set`. A literal `"*"` is low; the request's `Origin` sent back is high when the same
+  function (the closure, for a handler literal) sets `Access-Control-Allow-Credentials` to `true`, low without it; a reflected
+  origin is definite only when the origin is used nowhere but its assignment and the write, any other mention of it (a map
+  lookup, a comparison, a helper) is `REVIEW`; a fixed origin literal gives nothing; a value that cannot be read is low `REVIEW`.
+  A write on a line that already has a library finding is not reported again. The libraries
   that default to all origins (every one but gin-contrib) are `REVIEW` when no origin is set. Settings made later on the
   same variable are merged.
 - **GO-CFG-003** (medium; `expvar` low) -- `net/http/pprof` or `expvar` imported while the default mux is served (a `nil`

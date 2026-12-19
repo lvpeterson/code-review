@@ -920,3 +920,224 @@ def test_rv2_b_a_literal_started_only_by_tls_on_another_name_is_review_low(tmp_p
     fs = _run(_scene(tmp_path, {"main.go": src}, calls, comps, funcs=[_fn("main.go", "main", 5, 11, "func main() {")]))
     one(fs, "main.go", 6, "GO-CFG-004", "REVIEW", "low")
     one(fs, "main.go", 7, "GO-CFG-004", "REVIEW", "medium")
+
+
+# -- GO-CFG-002 CORS headers written by hand ----------------------------------------------------------------------
+HAND_PRELUDE = '''package main
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/gofiber/fiber/v2"
+	"github.com/labstack/echo/v4"
+)
+
+var _ = gin.New
+var _ = fiber.New
+var _ = echo.New
+'''
+
+
+def _hand(tmp_path, body, typed=True, degraded=None, extra_files=None):
+    """GO-CFG-002 findings of a Go file read by the front end (calls type-resolved when ``typed``, as the helper gives)."""
+    (tmp_path / "go.mod").write_text("module example.test/cors\n\ngo 1.26\n", encoding="utf-8")
+    (tmp_path / "main.go").write_text(HAND_PRELUDE + "\n" + body.strip("\n") + "\n", encoding="utf-8")
+    for name, text in (extra_files or {}).items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    go_model.clear_cache()
+    facts = load_facts(frontend_ts.extract_facts(tmp_path))
+    if typed:
+        facts.calls = [replace(c, resolution="type") for c in facts.calls]
+    got = [f for f in rules_config.check_project(GoModel(root=tmp_path, facts=facts, degraded=degraded))
+           if f.check_id == "GO-CFG-002"]
+    go_model.clear_cache()
+    return got
+
+
+def _line_of(tmp_path, needle):
+    for i, ln in enumerate((tmp_path / "main.go").read_text(encoding="utf-8").splitlines(), 1):
+        if needle in ln:
+            return i
+    raise AssertionError(needle)
+
+
+def _one(got, tmp_path, needle, conf, sev):
+    line = _line_of(tmp_path, needle)
+    mine = [f for f in got if f.line == line]
+    assert len(mine) == 1, [(f.line, f.severity, f.confidence) for f in got]
+    assert (mine[0].confidence, mine[0].severity) == (conf, sev), mine[0].description
+    return mine[0]
+
+
+@pytest.fixture(autouse=True)
+def _clean_model_cache():
+    go_model.clear_cache()
+    yield
+    go_model.clear_cache()
+
+
+@pytest.mark.parametrize("write", [
+    'w.Header().Set("Access-Control-Allow-Origin", "*")',
+    'w.Header().Add("Access-Control-Allow-Origin", "*")',
+    'w.Header().Set("access-control-allow-origin", "*")',
+    'w.Header().Set(http.CanonicalHeaderKey("access-control-allow-origin"), "*")',
+])
+def test_cfg002_hand_net_http_wildcard_is_low(tmp_path, write):
+    got = _hand(tmp_path, f"func h(w http.ResponseWriter, r *http.Request) {{\n\t{write}\n}}")
+    f = _one(got, tmp_path, "access-control-allow-origin", None, "low") if "access-control-allow-origin" in write else \
+        _one(got, tmp_path, "Access-Control-Allow-Origin", None, "low")
+    assert f.title == "CORS allows any origin"
+
+
+@pytest.mark.parametrize("fn", [
+    'func h(c *gin.Context) {\n\tc.Header("Access-Control-Allow-Origin", "*")\n}',
+    'func h(c *fiber.Ctx) error {\n\tc.Set("Access-Control-Allow-Origin", "*")\n\treturn nil\n}',
+    'func h(c echo.Context) error {\n\tc.Response().Header().Set("Access-Control-Allow-Origin", "*")\n\treturn nil\n}',
+    'func h(c *gin.Context) {\n\tc.Writer.Header().Set("Access-Control-Allow-Origin", "*")\n}',
+])
+def test_cfg002_hand_every_framework_form_with_a_star_is_low(tmp_path, fn):
+    got = _hand(tmp_path, fn)
+    _one(got, tmp_path, "Access-Control-Allow-Origin", None, "low")
+
+
+def test_cfg002_hand_a_header_map_write_is_read_from_the_source_and_is_review(tmp_path):
+    got = _hand(tmp_path, 'func h(w http.ResponseWriter, r *http.Request) {\n\tw.Header()["Access-Control-Allow-Origin"] = []string{"*"}\n}')
+    _one(got, tmp_path, "Access-Control-Allow-Origin", "REVIEW", "low")
+
+
+def test_cfg002_hand_the_front_end_run_is_review(tmp_path):
+    got = _hand(tmp_path, 'func h(w http.ResponseWriter, r *http.Request) {\n\tw.Header().Set("Access-Control-Allow-Origin", "*")\n}',
+                typed=False, degraded="front end")
+    _one(got, tmp_path, "Access-Control-Allow-Origin", "REVIEW", "low")
+
+
+REFLECT = '''func h(w http.ResponseWriter, r *http.Request) {
+	origin := r.Header.Get("Origin")
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+%s}'''
+
+
+def test_cfg002_hand_a_reflected_origin_with_credentials_is_high(tmp_path):
+    got = _hand(tmp_path, REFLECT % '\tw.Header().Set("Access-Control-Allow-Credentials", "true")\n')
+    f = _one(got, tmp_path, '"Access-Control-Allow-Origin"', None, "high")
+    assert "credentials" in f.title
+
+
+def test_cfg002_hand_a_reflected_origin_without_credentials_is_low(tmp_path):
+    got = _hand(tmp_path, REFLECT % '')
+    _one(got, tmp_path, '"Access-Control-Allow-Origin"', None, "low")
+
+
+def test_cfg002_hand_a_reflected_origin_with_credentials_in_another_function_is_low(tmp_path):
+    got = _hand(tmp_path, REFLECT % '' + '\n\nfunc other(w http.ResponseWriter) {\n\tw.Header().Set("Access-Control-Allow-Credentials", "true")\n}')
+    _one(got, tmp_path, '"Access-Control-Allow-Origin", origin', None, "low")
+
+
+def test_cfg002_hand_an_inline_origin_and_credentials_in_gin_is_high(tmp_path):
+    got = _hand(tmp_path, 'func h(c *gin.Context) {\n\tc.Header("Access-Control-Allow-Origin", c.GetHeader("Origin"))\n'
+                          '\tc.Header("Access-Control-Allow-Credentials", "true")\n}')
+    _one(got, tmp_path, '"Access-Control-Allow-Origin"', None, "high")
+
+
+def test_cfg002_hand_a_vary_header_is_not_an_origin_check(tmp_path):
+    got = _hand(tmp_path, REFLECT % '\tw.Header().Add("Vary", "Origin")\n')
+    _one(got, tmp_path, '"Access-Control-Allow-Origin"', None, "low")
+
+
+@pytest.mark.parametrize("check", [
+    '\tif !allowed[origin] {\n\t\treturn\n\t}\n',
+    '\tif origin != "https://app.example.test" {\n\t\treturn\n\t}\n',
+    '\tif !isAllowed(origin) {\n\t\treturn\n\t}\n',
+    '\tswitch origin {\n\tcase "https://app.example.test":\n\t}\n',
+])
+def test_cfg002_hand_a_reflected_origin_after_a_check_is_review(tmp_path, check):
+    body = ('func h(w http.ResponseWriter, r *http.Request) {\n\torigin := r.Header.Get("Origin")\n' + check +
+            '\tw.Header().Set("Access-Control-Allow-Origin", origin)\n\tw.Header().Set("Access-Control-Allow-Credentials", "true")\n}')
+    got = _hand(tmp_path, body)
+    _one(got, tmp_path, '"Access-Control-Allow-Origin"', "REVIEW", "high")
+
+
+def test_cfg002_hand_a_fixed_origin_gives_nothing(tmp_path):
+    got = _hand(tmp_path, 'func h(w http.ResponseWriter, r *http.Request) {\n\tw.Header().Set("Access-Control-Allow-Origin", "https://app.example.test")\n'
+                          '\tw.Header().Set("Access-Control-Allow-Credentials", "true")\n}')
+    assert got == []
+
+
+def test_cfg002_hand_a_value_that_cannot_be_read_is_low_review(tmp_path):
+    got = _hand(tmp_path, 'func h(w http.ResponseWriter, r *http.Request) {\n\tw.Header().Set("Access-Control-Allow-Origin", cfg.Origin)\n}')
+    _one(got, tmp_path, "Access-Control-Allow-Origin", "REVIEW", "low")
+
+
+def test_cfg002_hand_other_headers_give_nothing(tmp_path):
+    got = _hand(tmp_path, 'func h(w http.ResponseWriter, r *http.Request) {\n\tw.Header().Set("Access-Control-Allow-Methods", "*")\n'
+                          '\tw.Header().Set("X-Origin", "*")\n}')
+    assert got == []
+
+
+def test_cfg002_hand_a_closure_is_judged_on_its_own_text(tmp_path):
+    body = '''func routes(r *gin.Engine) {
+	r.GET("/a", func(c *gin.Context) {
+		c.Header("Access-Control-Allow-Credentials", "true")
+	})
+	r.GET("/b", func(c *gin.Context) {
+		c.Header("Access-Control-Allow-Origin", c.GetHeader("Origin"))
+	})
+}'''
+    got = _hand(tmp_path, body)
+    _one(got, tmp_path, '"Access-Control-Allow-Origin"', None, "low")
+
+
+def test_cfg002_hand_one_finding_per_line_when_two_receivers_match_the_same_call(tmp_path):
+    body = '''func h(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}'''
+    got = _hand(tmp_path, body)
+    assert len(got) == 1
+
+
+@pytest.mark.needs_go
+def test_cfg002_hand_the_helper_and_the_front_end_find_the_same_lines(go_helper, tmp_path):
+    src = '''package main
+
+import "net/http"
+
+func star(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}
+
+func reflect(w http.ResponseWriter, r *http.Request) {
+	origin := r.Header.Get("Origin")
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Access-Control-Allow-Credentials", "true")
+}
+
+func checked(w http.ResponseWriter, r *http.Request) {
+	origin := r.Header.Get("Origin")
+	if origin != "https://a.example.test" {
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+}
+
+func fixed(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "https://a.example.test")
+}
+
+func mapWrite(w http.ResponseWriter, r *http.Request) {
+	w.Header()["Access-Control-Allow-Origin"] = []string{"*"}
+}
+'''
+    (tmp_path / "go.mod").write_text("module example.test/cors\n\ngo 1.26\n", encoding="utf-8")
+    (tmp_path / "main.go").write_text(src, encoding="utf-8")
+    go_model.clear_cache()
+    m = go_model.prepare(tmp_path, True)
+    go_model.clear_cache()
+    assert m.facts.producer == "go-ir" and m.degraded is None
+    h = sorted((f.line, f.severity, f.confidence) for f in rules_config.check_project(m) if f.check_id == "GO-CFG-002")
+    assert h == [(6, "low", None), (11, "high", None), (20, "low", "REVIEW"), (28, "low", "REVIEW")]
+    go_model.clear_cache()
+    fe = load_facts(frontend_ts.extract_facts(tmp_path))
+    f = sorted((x.line, x.severity) for x in rules_config.check_project(GoModel(root=tmp_path, facts=fe, degraded="front end"))
+               if x.check_id == "GO-CFG-002")
+    assert f == [(l, s) for l, s, _ in h]

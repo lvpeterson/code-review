@@ -427,10 +427,167 @@ def _check_cors(model: GoModel) -> list[Finding]:
             f"{' that carry the visitor' + chr(39) + 's cookies' if credentialed else ''}. List the trusted origins."
             + _why(conf, reason), fact, conf))
     for c in calls_for(model, "GO-CFG-002"):
+        if _is_header_write(c):
+            continue                                   # a header written by hand: _check_hand_cors
         out.append(watch.finding(
             "GO-CFG-002", "low", "CORS allows any origin",
             f"`{c.name}` builds a CORS configuration that allows every origin, without credentials. List the trusted "
             "origins." + _why(_surely(c, model), "the call was matched by name only"), c, _surely(c, model)))
+    taken = {(f.file, f.line) for f in out}
+    out += [f for f in _check_hand_cors(model) if (f.file, f.line) not in taken]
+    return out
+
+
+# CORS headers written by hand: ``w.Header().Set/Add``, a ``Header()`` map write, gin ``c.Header``, echo
+# ``c.Response().Header().Set`` (net/http's Header) and fiber ``c.Set``. The writes come from the watch rows (facts) and
+# from the source text (a map write is not a call). What the origin is, and whether a check stands before it, is read
+# from the text of the closure or function that holds the write.
+_ACAO, _ACAC = "access-control-allow-origin", "access-control-allow-credentials"
+_HEADER_WRITES = {("Header", "Set"), ("Header", "Add"), ("Context", "Header"), ("Ctx", "Set"), ("Ctx", "Append")}
+_CANON = re.compile(r"""^\s*(?:\w+\.)?Canonical(?:MIME)?HeaderKey\s*\(\s*"([^"]*)"\s*\)\s*$""")
+_MAP_WRITE = re.compile(r"""\[\s*(?:(?:\w+\.)?Canonical(?:MIME)?HeaderKey\s*\(\s*)?"([^"]*)"\s*\)?\s*\]\s*=\s*(.+)$""")
+_CRED_WRITE = re.compile(r"""\(\s*(?:(?:\w+\.)?Canonical(?:MIME)?HeaderKey\s*\(\s*)?"access-control-allow-credentials"\s*\)?\s*,\s*([^\n]+?)\)\s*$""", re.I)
+_ORIGIN_VAR = re.compile(r"""\b(\w+)\s*:?=\s*[^\n]*"origin\b""", re.I)
+
+
+def _is_header_write(c: CallFact) -> bool:
+    return c.recv is not None and (c.recv, c.name) in _HEADER_WRITES
+
+
+def _header_name(v: Value) -> str | None:
+    if isinstance(v.const, str):
+        return v.const.strip().lower()
+    m = _CANON.match(v.text)
+    return m.group(1).strip().lower() if m else None
+
+
+def _brace_end(lines: list[str], start: int) -> int | None:
+    """The line where the block opened on or after ``start`` closes (braces outside strings and comments)."""
+    depth, seen = 0, False
+    for i in range(start, len(lines) + 1):
+        code = re.sub(r'"(?:[^"\\]|\\.)*"|`[^`]*`|\'(?:[^\'\\]|\\.)+\'', "", _code_part(lines[i - 1]))
+        for ch in code:
+            if ch == "{":
+                depth, seen = depth + 1, True
+            elif ch == "}":
+                depth -= 1
+        if seen and depth <= 0:
+            return i
+    return None
+
+
+def _hand_scope(model: GoModel, file: str, line: int, fn_id: str | None, closure_line: int | None) -> list[tuple[int, str]]:
+    """(line number, code) of the closure that holds the write, else the function, else the write's own line."""
+    lines = _go_text(model, file).splitlines()
+    fn = model.facts.functions.get(fn_id) if fn_id else None
+    lo, hi = (fn.start_line, fn.end_line) if fn else (line, line)
+    if closure_line and closure_line <= line:
+        end = _brace_end(lines, closure_line)
+        if end is not None and end >= line:
+            lo, hi = closure_line, end
+    lo, hi = max(lo, 1), min(hi, len(lines))
+    return [(i, _code_part(lines[i - 1])) for i in range(lo, hi + 1)]
+
+
+def _hand_writes(model: GoModel) -> list[tuple]:
+    """(file, line, header, value text, value const, call or None, function id, closure line) of every write of an
+    Access-Control-Allow-Origin header, one per line."""
+    out: dict[tuple[str, int], tuple] = {}
+    for c in calls_for(model, "GO-CFG-002"):
+        if not _is_header_write(c) or len(c.args) < 2 or c.file.endswith("_test.go"):
+            continue
+        if _header_name(c.args[0]) == _ACAO:
+            v = c.args[1]
+            cur = out.get((c.file, c.line))
+            if cur is None or (cur[5] is not None and c.resolution == "type" and cur[5].resolution != "type"):
+                out[(c.file, c.line)] = (c.file, c.line, _ACAO, v.text, v.const, c, c.function, c.closure_line)
+    for p in iter_go_files(model.root):
+        if p.name.endswith("_test.go"):
+            continue
+        text = _read(p)
+        if text is None or _ACAO not in text.lower():
+            continue
+        rel = p.relative_to(model.root).as_posix()
+        for i, raw in enumerate(text.splitlines(), 1):
+            m = _MAP_WRITE.search(_code_part(raw))
+            if not m or m.group(1).strip().lower() != _ACAO or (rel, i) in out:
+                continue
+            val = m.group(2).strip()
+            lit = re.fullmatch(r'\[\]string\s*\{\s*"([^"]*)"\s*\}', val)
+            fn = next((f for f in model.facts.functions.values() if f.file == rel and f.start_line <= i <= f.end_line), None)
+            out[(rel, i)] = (rel, i, _ACAO, val, lit.group(1) if lit else None, None, fn.id if fn else None, None)
+    return sorted(out.values(), key=lambda t: (t[0], t[1]))
+
+
+def _hand_credentials(scope: list[tuple[int, str]]) -> str:
+    """``yes``, ``maybe`` (a value that is not a literal) or ``no``: the Access-Control-Allow-Credentials write of the scope."""
+    state = "no"
+    for _, code in scope:
+        if _ACAC not in code.lower():
+            continue
+        m = _CRED_WRITE.search(code)
+        val = m.group(1).strip() if m else (_MAP_WRITE.search(code).group(2).strip() if _MAP_WRITE.search(code) else "")
+        lit = re.fullmatch(r'(?:\[\]string\s*\{\s*)?"([^"]*)"\s*\}?', val)
+        if lit and lit.group(1).strip().lower() == "true":
+            return "yes"
+        if not lit:
+            state = "maybe"
+    return state
+
+
+def _check_hand_cors(model: GoModel) -> list[Finding]:
+    degraded = _degraded(model)
+    out: list[Finding] = []
+    for file, line, _name, text, const, call, fn_id, closure_line in _hand_writes(model):
+        if isinstance(const, str) and const.strip() != "*":
+            continue                                           # a fixed origin
+        scope = _hand_scope(model, file, line, fn_id, closure_line)
+        if isinstance(const, str):
+            sure = None if call is None else watch.confidence(call, call.args[1], degraded=degraded)
+            conf = REVIEW if call is None else sure
+            out.append(Finding(
+                check_id="GO-CFG-002", severity="low", title="CORS allows any origin",
+                description=("`Access-Control-Allow-Origin: *` is written by hand. A page on any site can read the responses that carry no "
+                             "credentials. List the trusted origins." + _why(conf, "the write was matched by name only or read from the source text")),
+                file=file, line=line, route=None, confidence=conf))
+            continue
+        origin_vars = {m.group(1) for ln, code in scope if ln != line for m in [_ORIGIN_VAR.search(code)] if m}
+        words = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(origin_vars))) + r")\b") if origin_vars else None
+        reflected = bool(re.search(r'"origin"', text, re.I) or (words and words.search(text)))
+        if not reflected:
+            out.append(Finding(
+                check_id="GO-CFG-002", severity="low", title="CORS origin is set from a value the scanner cannot read",
+                description=("`Access-Control-Allow-Origin` is written by hand from a value the scanner cannot read (`" + text[:60] +
+                             "`). If it can be `*` or the request's `Origin`, any site can read the responses. It is REVIEW because the value "
+                             "is not a constant."),
+                file=file, line=line, route=None, confidence=REVIEW))
+            continue
+        creds = _hand_credentials(scope)
+        assigns = {ln for ln, code in scope if _ORIGIN_VAR.search(code) and not re.match(r"\s*(?:if|switch|for)\b", code)}
+        checked = False
+        for ln, code in scope:
+            if ln == line or ln in assigns or re.search(r'"vary"', code, re.I) or _ACAC in code.lower():
+                continue
+            if re.search(r'"origin"', code, re.I) or (words and words.search(code)):
+                checked = True
+                break
+        sev = "low" if creds == "no" else "high"
+        conf = _both(REVIEW if checked or creds == "maybe" or call is None else None,
+                     _surely(call, model) if call is not None else REVIEW)
+        why = ("a check on the origin stands in the same function (an allow list, a comparison or a helper), which the scanner does "
+               "not follow" if checked else
+               "the credentials value is not a constant" if creds == "maybe" else
+               "the write was matched by name only or read from the source text")
+        out.append(Finding(
+            check_id="GO-CFG-002", severity=sev,
+            title="CORS reflects the request's Origin" + (" with credentials" if creds != "no" else ""),
+            description=("`Access-Control-Allow-Origin` is set to the request's `Origin`"
+                         + (" and the same function sets `Access-Control-Allow-Credentials: true`" if creds == "yes" else
+                            " and the same function may set `Access-Control-Allow-Credentials` (the value is not a constant)" if creds == "maybe" else
+                            "") + ", so every site is allowed"
+                         + (" and can read responses that carry the visitor's cookies" if creds != "no" else "")
+                         + ". Compare the origin to a fixed list of trusted origins before sending it back." + _why(conf, why)),
+            file=file, line=line, route=None, confidence=conf))
     return out
 
 
