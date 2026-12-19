@@ -1141,3 +1141,47 @@ func mapWrite(w http.ResponseWriter, r *http.Request) {
     f = sorted((x.line, x.severity) for x in rules_config.check_project(GoModel(root=tmp_path, facts=fe, degraded="front end"))
                if x.check_id == "GO-CFG-002")
     assert f == [(l, s) for l, s, _ in h]
+
+
+CRED_TRUE = '\tw.Header().Set("Access-Control-Allow-Credentials", "true")\n'
+
+
+@pytest.mark.parametrize("body", [
+    # a lookup in an allow list is not the bare Origin
+    'func h(w http.ResponseWriter, r *http.Request) {\n\tw.Header().Set("Access-Control-Allow-Origin", allowed[r.Header.Get("Origin")])\n' + CRED_TRUE + '}',
+    'func h(w http.ResponseWriter, r *http.Request) {\n\to := r.Header.Get("Origin")\n\tw.Header().Set("Access-Control-Allow-Origin", allowed[o])\n' + CRED_TRUE + '}',
+    # a helper handed the request or the context
+    'func h(w http.ResponseWriter, r *http.Request) {\n\to := r.Header.Get("Origin")\n\tif !originOK(r) {\n\t\treturn\n\t}\n\tw.Header().Set("Access-Control-Allow-Origin", o)\n' + CRED_TRUE + '}',
+    # the check on the same line as the write
+    'func h(w http.ResponseWriter, r *http.Request) {\n\to := r.Header.Get("Origin")\n\tif allowed[o] { w.Header().Set("Access-Control-Allow-Origin", o) }\n' + CRED_TRUE + '}',
+])
+def test_cfg002_hand_a_lookup_or_a_check_that_does_not_name_the_origin_is_review(tmp_path, body):
+    got = _hand(tmp_path, body)
+    assert [(f.severity, f.confidence) for f in got] == [("high", "REVIEW")]
+
+
+def test_cfg002_hand_the_text_of_a_comment_is_not_code(tmp_path):
+    body = 'func h(w http.ResponseWriter, r *http.Request) {\n\to := r.Header.Get("Origin")\n\tw.Header().Set("Access-Control-Allow-Origin", o)\n\t/*\n' + CRED_TRUE + '\t*/\n}'
+    got = _hand(tmp_path, body)
+    assert [(f.severity, f.confidence) for f in got] == [("low", None)]
+
+
+@pytest.mark.parametrize("body", [
+    'func h(w http.ResponseWriter) {\n\t/*\n\tw.Header()["Access-Control-Allow-Origin"] = []string{"*"}\n\t*/\n}',
+    'var doc = `\nw.Header()["Access-Control-Allow-Origin"] = []string{"*"}\n`',
+])
+def test_cfg002_hand_a_map_write_in_a_comment_or_a_raw_string_is_not_read(tmp_path, body):
+    assert _hand(tmp_path, body) == []
+
+
+def test_cfg002_hand_a_line_separator_in_a_comment_does_not_move_the_lines(tmp_path):
+    body = '// note \u2028 here\nfunc h(w http.ResponseWriter, r *http.Request) {\n\to := r.Header.Get("Origin")\n\tw.Header().Set("Access-Control-Allow-Origin", o)\n' + CRED_TRUE + '}'
+    got = _hand(tmp_path, body)
+    assert [(f.severity, f.confidence) for f in got] == [("high", None)]
+
+
+@pytest.mark.parametrize("quoted", ['"`"', "'`'", '"\\"`"'])
+def test_cfg002_hand_a_backtick_in_a_quoted_string_does_not_hide_code(tmp_path, quoted):
+    body = ('func h(w http.ResponseWriter) {\n\tq := ' + quoted
+            + '\n\tw.Header()["Access-Control-Allow-Origin"] = []string{"*"}\n\tuse(q, ' + quoted + ')\n}')
+    assert [(f.severity, f.confidence) for f in _hand(tmp_path, body)] == [("low", "REVIEW")]

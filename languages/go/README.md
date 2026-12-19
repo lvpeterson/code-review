@@ -461,8 +461,10 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
   `Header().Set/Add`, a `Header()["..."] = ...` map write (read from the source text, always `REVIEW`), gin `c.Header`, echo
   `c.Response().Header().Set` or fiber `c.Set`. A literal `"*"` is low; the request's `Origin` sent back is high when the same
   function (the closure, for a handler literal) sets `Access-Control-Allow-Credentials` to `true`, low without it; a reflected
-  origin is definite only when the origin is used nowhere but its assignment and the write, any other mention of it (a map
-  lookup, a comparison, a helper) is `REVIEW`; a fixed origin literal gives nothing; a value that cannot be read is low `REVIEW`.
+  origin is definite only when the written value is the bare `Origin` read (or the variable that holds it) and the origin is used
+  nowhere but its assignment and the write; any other mention of it (a map lookup, a comparison, a helper), a value that is
+  not the bare origin, or a condition on a call handed the request or the context, is `REVIEW`; comments and raw strings are
+  not read; a fixed origin literal gives nothing; a value that cannot be read is low `REVIEW`.
   A write on a line that already has a library finding is not reported again. The libraries
   that default to all origins (every one but gin-contrib) are `REVIEW` when no origin is set. Settings made later on the
   same variable are merged.
@@ -717,7 +719,8 @@ of `limiters` (an import path matching every major version, or an import path, `
   - silent: a cookie-authenticated PUT, PATCH or DELETE whose handler is read in full and reads no form (a plain HTML form
     cannot send these methods; a permissive CORS policy or a method override would make them forgeable), and a POST of the same
     kind behind a cookie that is not proven (an `unknown` auth chain, HTTP Basic, an auth middleware the type checker did not
-    resolve). A proven cookie POST gets the low `REVIEW` described above.
+    resolve). A proven cookie POST gets the low `REVIEW` described above. The degraded front end never resolves the auth middleware by type, so it gives
+    no finding for it. A chain that also needs a header credential (cookie middleware plus bearer middleware) is silent.
   - silent: a lookup string joined from a literal and an expression (`"header:Authorization," + x`) reads only the first
     literal, so a cookie source after it is missed. A config wrapped in a helper that sets the credential source
     (`echojwt.WithConfig(withCookie(echojwt.Config{...}))`) reads as the plain config, and so gets the header default.

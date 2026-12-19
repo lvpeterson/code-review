@@ -543,7 +543,7 @@ def _is_limiter_row(ref: MiddlewareRef) -> bool:
     return flow_tables.path_match("limiters", ref.import_path, ref.symbol)
 
 
-def _credential(model: GoModel, rf: RouteFact, entries, reasons: list[str]) -> tuple[str, bool]:
+def _credential(model: GoModel, rf: RouteFact, entries, reasons: list[str], only_cookie: bool = False) -> tuple[str, bool]:
     """(kind, resolved): ``cookie``, ``basic``, ``header``, ``none`` or ``unknown`` for the unconditional denying entries of the chain (and the
     handler's own check), and whether every such entry was type-resolved. A denying entry that is a limiter row of the table is not
     a credential check; any other middleware stays a credential source, whatever else it does.
@@ -564,6 +564,8 @@ def _credential(model: GoModel, rf: RouteFact, entries, reasons: list[str]) -> t
     if rf.handler_auth == "denies" or not kinds:
         kinds.append(_handler_kind(model, rf))
     if "cookie" in kinds:
+        if only_cookie and any(k != "cookie" for k in kinds):
+            return "unknown", resolved          # a header credential is also required: another site cannot send it
         return "cookie", resolved
     if "basic" in kinds:
         return "basic", resolved
@@ -668,7 +670,8 @@ def _csrf_route(model: GoModel, rf: RouteFact, route: Route, verdict: AuthVerdic
     csrf, csrf_why = _csrf_state(model, entries, reasons)
     if forms == "no":
         if csrf == "none" and kind == "cookie" and resolved and verdict.state == "protected" and _methods(rf) == "yes" \
-                and rf.methods is not None and "POST" in {m.upper() for m in rf.methods}:
+                and rf.methods is not None and "POST" in {m.upper() for m in rf.methods} \
+                and _credential(model, rf, entries, reasons, only_cookie=True)[0] == "cookie":
             return _csrf_no_form(model, rf, route)
         return None
     if csrf == "covered":

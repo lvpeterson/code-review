@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from core.models import Finding
-from languages.go import watch
+from languages.go import flow_text, watch
 from languages.go.watch import calls_for, composites_for
 from languages.go.auth import resolve
 from languages.go.facts import CallFact, CompositeFact, Value
@@ -447,6 +447,9 @@ _HEADER_WRITES = {("Header", "Set"), ("Header", "Add"), ("Context", "Header"), (
 _CANON = re.compile(r"""^\s*(?:\w+\.)?Canonical(?:MIME)?HeaderKey\s*\(\s*"([^"]*)"\s*\)\s*$""")
 _MAP_WRITE = re.compile(r"""\[\s*(?:(?:\w+\.)?Canonical(?:MIME)?HeaderKey\s*\(\s*)?"([^"]*)"\s*\)?\s*\]\s*=\s*(.+)$""")
 _CRED_WRITE = re.compile(r"""\(\s*(?:(?:\w+\.)?Canonical(?:MIME)?HeaderKey\s*\(\s*)?"access-control-allow-credentials"\s*\)?\s*,\s*([^\n]+?)\)\s*$""", re.I)
+_ORIGIN_READ = re.compile(r"""[\w.()]*\(\s*"origin"\s*\)|[\w.]+\[\s*"origin"\s*\](?:\[0\])?""", re.I)
+_COND_START = re.compile(r"\s*(?:\}\s*)?(?:else\s+)?(?:if|switch|for|case)\b")
+_COND_CALL = re.compile(r"\w\s*\([^)]*\b(?:r|req|request|c|ctx)\b(?!\s*\.)")
 _ORIGIN_VAR = re.compile(r"""\b(\w+)\s*:?=\s*[^\n]*"origin\b""", re.I)
 
 
@@ -476,9 +479,18 @@ def _brace_end(lines: list[str], start: int) -> int | None:
     return None
 
 
+def _hand_lines(text: str) -> list[str]:
+    """The lines of a Go file with comments and raw strings blanked, split on ``\n`` only (as Go counts lines)."""
+    src = flow_text.blank_comments(text)
+    # quoted strings and runes are matched first, so a backtick inside one does not open a raw string
+    src = re.sub(r""" "(?:\\.|[^"\\\n])*" | '(?:\\.|[^'\\\n])*' | `[^`]*` """,
+                 lambda m: re.sub(r"[^\n]", " ", m.group(0)) if m.group(0)[0] == "`" else m.group(0), src, flags=re.X)
+    return src.split("\n")
+
+
 def _hand_scope(model: GoModel, file: str, line: int, fn_id: str | None, closure_line: int | None) -> list[tuple[int, str]]:
     """(line number, code) of the closure that holds the write, else the function, else the write's own line."""
-    lines = _go_text(model, file).splitlines()
+    lines = _hand_lines(_go_text(model, file))
     fn = model.facts.functions.get(fn_id) if fn_id else None
     lo, hi = (fn.start_line, fn.end_line) if fn else (line, line)
     if closure_line and closure_line <= line:
@@ -508,7 +520,7 @@ def _hand_writes(model: GoModel) -> list[tuple]:
         if text is None or _ACAO not in text.lower():
             continue
         rel = p.relative_to(model.root).as_posix()
-        for i, raw in enumerate(text.splitlines(), 1):
+        for i, raw in enumerate(_hand_lines(text), 1):
             m = _MAP_WRITE.search(_code_part(raw))
             if not m or m.group(1).strip().lower() != _ACAO or (rel, i) in out:
                 continue
@@ -563,9 +575,16 @@ def _check_hand_cors(model: GoModel) -> list[Finding]:
                 file=file, line=line, route=None, confidence=REVIEW))
             continue
         creds = _hand_credentials(scope)
+        bare = text.strip() in origin_vars or bool(_ORIGIN_READ.fullmatch(text.strip()))
         assigns = {ln for ln, code in scope if _ORIGIN_VAR.search(code) and not re.match(r"\s*(?:if|switch|for)\b", code)}
-        checked = False
+        wcode = next((code for ln, code in scope if ln == line), "")
+        checked = not bare or not scope or bool(_COND_START.match(wcode))
         for ln, code in scope:
+            if checked:
+                break
+            if ln != line and ln not in assigns and _COND_START.match(code) and _COND_CALL.search(code):
+                checked = True                                 # a condition on a call handed the request or context
+                break
             if ln == line or ln in assigns or re.search(r'"vary"', code, re.I) or _ACAC in code.lower():
                 continue
             if re.search(r'"origin"', code, re.I) or (words and words.search(code)):
@@ -574,8 +593,8 @@ def _check_hand_cors(model: GoModel) -> list[Finding]:
         sev = "low" if creds == "no" else "high"
         conf = _both(REVIEW if checked or creds == "maybe" or call is None else None,
                      _surely(call, model) if call is not None else REVIEW)
-        why = ("a check on the origin stands in the same function (an allow list, a comparison or a helper), which the scanner does "
-               "not follow" if checked else
+        why = ("a check on the origin may stand in the same function (an allow list, a comparison or a helper), or the value is not the "
+               "bare `Origin` header, which the scanner does not follow" if checked else
                "the credentials value is not a constant" if creds == "maybe" else
                "the write was matched by name only or read from the source text")
         out.append(Finding(

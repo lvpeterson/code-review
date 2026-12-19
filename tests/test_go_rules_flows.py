@@ -2276,3 +2276,12 @@ def test_csrf_a_controller_receiver_named_c_does_not_hide_its_calls(tmp_path):
         web.POST("/p", gin.WrapF((&Ctl{}).Save))
     ''', extra=CTL_EXTRA)
     assert conf(got, "GO-CSRF-001", "/web/p") == "REVIEW"
+
+
+def test_csrf_a_cookie_login_that_also_needs_a_bearer_header_stays_silent(tmp_path):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth(), tokenAuth())
+        web.POST("/both", viewer)
+    ''')
+    absent(got, "GO-CSRF-001", "/web/both")
