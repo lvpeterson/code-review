@@ -348,7 +348,8 @@ functions are named in the notes too, with those that gave no flows marked "not 
   a captured variable that the closure reads is followed). The other arguments of the call do not reach what the closure
   captured when only that call uses the closure (a range-over-func body, `Transaction`, `Once.Do`); when the closure is
   used elsewhere too (`reg(q, f); f()`) they reach the captured variables that hold plain values, not a captured pointer,
-  map or slice (a store, a config), so a flow that depends on such a variable is **silent**. A closure
+  map or slice (a store, a config), so a flow that depends on such a variable is **silent**. So is a captured pointer that the call
+  reaches only through another argument's field, map or slice (`h := &wrap{p: st}; reg(q, h, f); f()`). A closure
   kept in a struct field, a map or a slice, or sent on a channel, is not followed there: **silent** in the helper (the
   front end reports the plain shapes at `REVIEW`).
 - A "call tree too deep" note on a large app means flows past that depth were not followed. **silent**, not proven (no deep
