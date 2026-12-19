@@ -145,6 +145,58 @@ func Safe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 `),
+		// a closure that is handed to an unknown call and called later still gets what the other arguments hold
+		// (kept from before the closure was followed; via unknown)
+		one("g2afterunknown", "package g2afterunknown\n"+g2Head+`
+func reg(q string, f func())
+
+func H(w http.ResponseWriter, r *http.Request) {
+	q := r.FormValue("q") // @a1
+	var st struct{ v string }
+	f := func() {
+		sdb.Query(st.v) // @s1
+	}
+	reg(q, f)
+	f()
+}
+`, flowWant{class: "sql", src: "a1", sink: "s1", unknown: true}),
+		one("g2afterrecv", "package g2afterrecv\n"+g2Head+`
+type reg struct{ items []string }
+
+func (g *reg) Add(f func())
+
+func H(w http.ResponseWriter, r *http.Request) {
+	g := &reg{items: []string{r.FormValue("q")}} // @a1
+	var st struct{ v string }
+	f := func() {
+		sdb.Query(st.v) // @s1
+	}
+	g.Add(f)
+	f()
+}
+`, flowWant{class: "sql", src: "a1", sink: "s1", unknown: true}),
+		// a global handed to the call as a plain argument keeps the data of every handler too
+		g2flow("g2sharedpool", `
+type pool struct{ items []string }
+
+var gp = &pool{}
+
+func reg(p *pool, f func())
+
+func Vuln(w http.ResponseWriter, r *http.Request) {
+	q := r.FormValue("q") // @a1
+	reg(gp, func() {
+		sdb.Query("SELECT " + q) // @s1
+	})
+}
+
+func Safe(w http.ResponseWriter, r *http.Request) {
+	q := r.FormValue("q")
+	reg(gp, func() {
+		sdb.Query("SELECT 1 WHERE a = ?", q)
+	})
+}
+`),
 		g2quiet("g2untainted", `
 func H(w http.ResponseWriter, r *http.Request) {
 	q := "fixed"

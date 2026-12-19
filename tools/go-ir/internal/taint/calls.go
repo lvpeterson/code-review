@@ -689,18 +689,46 @@ func (a *fa) propagate(c ssa.CallInstruction, id calleeID, args []*Fact, argType
 	for _, f := range args {
 		all.join(a.collapse(f))
 	}
-	all = a.restoreFor(all, argTypes).withFlags(false, id.stub)
-	// An unescape or decode gives back what its paired escape cleaned.
-	switch id.pkg {
-	case "html":
-		all = all.uncleaned(classesOf([]string{"xss_html", "xss_text_template", "xss_write"}))
-	case "net/url":
-		all = all.uncleaned(classesOf([]string{"ssrf", "redirect"}))
+	fin := func(x *Fact) *Fact {
+		x = a.restoreFor(x, argTypes).withFlags(false, id.stub)
+		// An unescape or decode gives back what its paired escape cleaned.
+		switch id.pkg {
+		case "html":
+			x = x.uncleaned(classesOf([]string{"xss_html", "xss_text_template", "xss_write"}))
+		case "net/url":
+			x = x.uncleaned(classesOf([]string{"ssrf", "redirect"}))
+		}
+		return x
 	}
-	a.flowInto(c, all, args, argTypes, res)
+	a.flowInto(c, fin(all), args, argTypes, res, fin)
 }
 
-func (a *fa) flowInto(c ssa.CallInstruction, all *Fact, args []*Fact, argTypes []types.Type, res []*Fact) {
+// followedAll is what a call without a body hands a closure that closureArgs applied as called: the data of the
+// call's other arguments, except what a global object holds. A global shared by handlers (a sync.Once, a mux)
+// keeps the data of every handler that used it, and that must not reach the variables this closure captured.
+func (a *fa) followedAll(args []*Fact, fin func(*Fact) *Fact) *Fact {
+	all := &Fact{}
+	for _, f := range args {
+		if pointsToGlobal(f) {
+			continue
+		}
+		all.join(a.collapse(f))
+	}
+	return fin(all)
+}
+
+func pointsToGlobal(f *Fact) bool {
+	for _, s := range f.P {
+		for loc := range s {
+			if loc.O.kind == objGlobal {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *fa) flowInto(c ssa.CallInstruction, all *Fact, args []*Fact, argTypes []types.Type, res []*Fact, fin func(*Fact) *Fact) {
 	rts := a.resTypes(c)
 	for i, r := range res {
 		r.join(all)
@@ -712,22 +740,29 @@ func (a *fa) flowInto(c ssa.CallInstruction, all *Fact, args []*Fact, argTypes [
 		return
 	}
 	for i, f := range args {
-		if i >= len(argTypes) || a.followed[i] {
-			// a closure that was applied as called (closureArgs) is not written again: what the call holds
-			// for other arguments would reach the variables it captured (a shared sync.Once)
+		if i >= len(argTypes) {
 			continue
+		}
+		put := all
+		if a.followed[i] {
+			// a closure that was applied as called (closureArgs) gets what the other arguments hold, but not
+			// what a global object holds (a shared sync.Once keeps the data of every handler)
+			put = a.followedAll(args, fin)
+			if put.empty() {
+				continue
+			}
 		}
 		if pointerish(argTypes[i]) {
 			// A pointer whose target is unknown is skipped: nothing could read the store back.
 			for _, loc := range f.P[""].sorted() {
-				a.storeFact(loc, all)
+				a.storeFact(loc, put)
 			}
 			continue
 		}
 		// A struct passed by value shares what its pointer fields point at.
 		for _, q := range f.ptrPaths() {
 			for _, loc := range f.P[q].sorted() {
-				a.storeFact(loc, all)
+				a.storeFact(loc, put)
 			}
 		}
 	}
@@ -759,7 +794,7 @@ func (a *fa) unknownEffect(c ssa.CallInstruction, stub bool, args []*Fact, argTy
 	for _, f := range args {
 		all.join(a.collapse(f))
 	}
-	a.flowInto(c, a.restoreFor(all, argTypes).withFlags(true, stub), args, argTypes, res)
+	a.flowInto(c, a.restoreFor(all, argTypes).withFlags(true, stub), args, argTypes, res, func(x *Fact) *Fact { return a.restoreFor(x, argTypes).withFlags(true, stub) })
 }
 
 // restoreFor undoes the soft cleaning of integer-typed data that goes through a call that could turn it back

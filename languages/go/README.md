@@ -342,7 +342,10 @@ functions are named in the notes too, with those that gave no flows marked "not 
 - `any` fields of a response struct deeper than 3 levels are not looked at.
 - A closure, method value or named function that is passed to a library function (`sync.Once.Do`, gorm `Transaction`)
   counts as called there in the main taint pass: request data it captures reaches a sink inside it, and what it writes
-  to a captured variable is seen after the call. The parameters the library supplies (`tx`) carry nothing. A closure
+  to a captured variable is seen after the call. The parameters the library supplies (`tx`) carry nothing, so request
+  data that the library hands to the closure through them is **silent** (`regexp` `ReplaceAllStringFunc(tainted, func(s string) ...)`,
+  `slices.SortFunc`, `sync.Map.Range`, `filepath.Walk` with the tainted root, a local helper `each(items, func(s string) ...)`;
+  a captured variable that the closure reads is followed). A closure
   kept in a struct field, a map or a slice, or sent on a channel, is not followed there: **silent** in the helper (the
   front end reports the plain shapes at `REVIEW`).
 - A "call tree too deep" note on a large app means flows past that depth were not followed. **silent**, not proven (no deep
