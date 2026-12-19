@@ -565,8 +565,12 @@ vocabulary later rules reuse.
   negation). The result is `unknown`, never a definite finding, when the abort cannot be read: the context is handed to
   a function whose body is not in the program (also in an `if` condition, a `switch`, type switch, `for` or `range` header or case, or by a helper that passes
   it on), is stored in a struct or variable (`g := resp.Gin{C: c}`), or a function literal that aborts or hands it on is
-  called or passed as an argument (in place, deferred or held in a local variable), or an abort method value is
-  (`deny := c.AbortWithStatusJSON`); another path that is proven open is still `fail_open`. A function that only passes `context.Context` on does not
+  made on that path (called, deferred, passed on, or kept in a variable, field or map), or an abort method value is
+  (`deny := c.AbortWithStatusJSON`), or a call there may panic or exit (`log.Panic*`, `log.Fatal*`, `os.Exit`, a
+  same-package helper that panics); another path that is proven open is still `fail_open`. An abort counts as stopping
+  the path only on the context parameter itself and before `c.Next()`: one after `c.Next()`, on `c.Copy()`, in a new
+  goroutine, or an `IsAborted()` of another type proves nothing. A middleware whose only deny sits in a closure, a
+  stored method value or behind a `goto` is `unknown`, not `never_denies`. A function that only passes `context.Context` on does not
   count. A factory that has no literal with `c.Next()` and returns another handler (`return lib.NewAuth()`, `return f`)
   is `unknown`, not `never_denies`. A plain return that is not on an error or credential branch (a skip for `OPTIONS` or a
   public path) gives no definite finding. net/http, chi, echo, fiber and gorilla are unchanged: there a return without
@@ -589,7 +593,11 @@ vocabulary later rules reuse.
     `c.Next()` and a real bare return is `unknown`. An aborting helper in another package of the module is read by the helper
     (`denies`) but not by the front end (`unknown`).
   - silent (gin, both producers): a bare return on a boolean test of the credential whose name does not say that true is bad
-    (`if stale(tok) { return }`).
+    (`if stale(tok) { return }`); a type switch on the error (`switch err.(type) { case *x: return }`); a `select` case
+    that only returns (a timeout); a 401 or 403 abort on `c.Copy()` or in a new goroutine, which stops nothing;
+    `if lib.Check(c) { c.Next(); return }` that falls off the end when `Check` does not abort.
+  - verify by hand (gin, both producers, a definite GO-ERR-004 on correct code): an error branch with no `return` that
+    stops the chain only through a function in another module, a field (`d.fail()`), or `log.Panic`/`log.Fatal`.
 - **GO-LOG-002** (medium) -- a log call with an argument whose names include a secret token (`password`, `token`,
   `secret`, `cookie`, `authorization`, ...), unless the last token of that name is `length`, `len`, `count`, `hash`,
   `valid`, `ok`, `set`, `id`, `ids`, `type`, `kind`, `name`, `exp`, `expiry`, `expires`, `at` or `url`. A call named

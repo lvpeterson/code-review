@@ -1209,3 +1209,523 @@ def test_front_end_gin_g1_round_two(tmp_path):
     _w(tmp_path, "main.go", GIN_G1_FIX2)
     got = _front(tmp_path)
     assert {n: (got[n].behaviour, got[n].fail_open) for n in GIN_G1_FIX2_WANT} == GIN_G1_FIX2_WANT
+
+
+GIN_G1_FIX3 = '''package main
+
+import (
+	"log"
+
+	L "example.com/closed/lib"
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+var keys []string
+
+type denier struct{ fail func() }
+type job struct{}
+
+func (job) IsAborted() bool { return true }
+
+var theJob job
+var errc chan error
+
+func h(c *gin.Context)                           {}
+func kf(*jwt.Token) (interface{}, error)         { return nil, nil }
+func unauthorized(err error)                     { panic(err) }
+func same(c *gin.Context) *gin.Context           { return c }
+
+func okFieldVal(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	d := denier{fail: c.Abort}
+	if err != nil {
+		d.fail()
+		return
+	}
+	c.Next()
+}
+
+func okFieldOnly(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	d := denier{fail: c.Abort}
+	if raw == "" {
+		d.fail()
+		return
+	}
+	c.Next()
+}
+
+func okMapVal(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	m := map[string]func(){"x": c.Abort}
+	if err != nil {
+		m["x"]()
+		return
+	}
+	c.Next()
+}
+
+func okNestedValue(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	mk := func() func() { return c.Abort }
+	if err != nil {
+		mk()()
+		return
+	}
+	c.Next()
+}
+
+func okClosureInner(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	deny := func() {
+		d := c.Abort
+		d()
+	}
+	if err != nil {
+		deny()
+		return
+	}
+	c.Next()
+}
+
+func okVarCtx(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	var ctx = c
+	if err != nil {
+		L.Fail(ctx)
+		return
+	}
+	c.Next()
+}
+
+func okReturnCtx(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		L.Fail(same(c))
+		return
+	}
+	c.Next()
+}
+
+func okRangeChecks(c *gin.Context) {
+	for _, f := range []func() bool{func() bool { c.AbortWithStatus(401); return false }} {
+		if !f() {
+			return
+		}
+	}
+	c.Next()
+}
+
+func okSelectHead(c *gin.Context) {
+	select {
+	case ok := <-L.Results(c):
+		if !ok {
+			return
+		}
+	}
+	c.Next()
+}
+
+func okSelectPre(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	select {
+	case err := <-L.Errs(c):
+		if err != nil {
+			return
+		}
+	}
+	c.Next()
+}
+
+func okGoto(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if raw == "" || err != nil {
+		goto deny
+	}
+	c.Next()
+	return
+deny:
+	c.AbortWithStatus(401)
+}
+
+func okFieldNoRet(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	d := denier{fail: c.Abort}
+	if raw == "" {
+		d.fail()
+	} else {
+		c.Next()
+	}
+}
+
+func okPanicHelper(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		unauthorized(err)
+		return
+	}
+	c.Next()
+}
+
+func okLogPanic(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		log.Panicln(err)
+		return
+	}
+	c.Next()
+}
+
+func okDenyNoRet(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	deny := func() { c.AbortWithStatus(401) }
+	if raw == "" {
+		deny()
+	} else {
+		c.Next()
+	}
+}
+
+func okDenyNoRetErr(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	deny := func() { c.AbortWithStatus(401) }
+	if err != nil {
+		deny()
+	} else {
+		c.Next()
+	}
+}
+
+func okElse400(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		c.AbortWithStatus(400)
+	} else {
+		c.Next()
+	}
+}
+
+func badNextThenAbort(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if c.Param("pub") != "" {
+		c.Next()
+		c.AbortWithStatus(500)
+		return
+	}
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func badJobAborted(c *gin.Context) {
+	if theJob.IsAborted() {
+		return
+	}
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func badCopyAbort(c *gin.Context) {
+	if c.Param("pub") != "" {
+		c.Copy().AbortWithStatus(500)
+		return
+	}
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func badGoAbort500(c *gin.Context) {
+	if c.Param("pub") != "" {
+		go c.AbortWithStatus(500)
+		return
+	}
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func badNextIsAborted(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if c.Param("pub") != "" {
+		c.Next()
+		if c.IsAborted() {
+			return
+		}
+		return
+	}
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func badFieldPlusLog(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	d := denier{fail: c.Abort}
+	if raw == "x" {
+		d.fail()
+		return
+	}
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		log.Println(err)
+	}
+	c.Next()
+}
+
+func badRecoverLogEnd(c *gin.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.AbortWithStatus(500)
+		}
+	}()
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		log.Println(err)
+	}
+}
+
+func badClosureLogEnd(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	deny := func() { c.AbortWithStatus(401) }
+	if raw == "x" {
+		deny()
+		return
+	}
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		log.Println(err)
+	}
+}
+
+func badNeverRecover(c *gin.Context) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.AbortWithStatus(401)
+		}
+	}()
+	raw := c.GetHeader("Authorization")
+	c.Set("u", raw)
+	c.Next()
+}
+
+func badNever(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		log.Println("no token")
+	}
+	c.Next()
+}
+
+func badSelectErr(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	select {
+	case err := <-errc:
+		if err != nil {
+			return
+		}
+	default:
+	}
+	c.Next()
+}
+
+func main() {
+	r := gin.New()
+	r.GET("/okFieldVal", okFieldVal, h)
+	r.GET("/okFieldOnly", okFieldOnly, h)
+	r.GET("/okMapVal", okMapVal, h)
+	r.GET("/okNestedValue", okNestedValue, h)
+	r.GET("/okClosureInner", okClosureInner, h)
+	r.GET("/okVarCtx", okVarCtx, h)
+	r.GET("/okReturnCtx", okReturnCtx, h)
+	r.GET("/okRangeChecks", okRangeChecks, h)
+	r.GET("/okSelectHead", okSelectHead, h)
+	r.GET("/okSelectPre", okSelectPre, h)
+	r.GET("/okGoto", okGoto, h)
+	r.GET("/okFieldNoRet", okFieldNoRet, h)
+	r.GET("/okPanicHelper", okPanicHelper, h)
+	r.GET("/okLogPanic", okLogPanic, h)
+	r.GET("/okDenyNoRet", okDenyNoRet, h)
+	r.GET("/okDenyNoRetErr", okDenyNoRetErr, h)
+	r.GET("/okElse400", okElse400, h)
+	r.GET("/badNextThenAbort", badNextThenAbort, h)
+	r.GET("/badJobAborted", badJobAborted, h)
+	r.GET("/badCopyAbort", badCopyAbort, h)
+	r.GET("/badGoAbort500", badGoAbort500, h)
+	r.GET("/badNextIsAborted", badNextIsAborted, h)
+	r.GET("/badFieldPlusLog", badFieldPlusLog, h)
+	r.GET("/badRecoverLogEnd", badRecoverLogEnd, h)
+	r.GET("/badClosureLogEnd", badClosureLogEnd, h)
+	r.GET("/badNeverRecover", badNeverRecover, h)
+	r.GET("/badNever", badNever, h)
+	r.GET("/badSelectErr", badSelectErr, h)
+}
+'''
+
+GIN_G1_FIX3_WANT = {
+    "okFieldVal": ("unknown", None),
+    "okFieldOnly": ("unknown", None),
+    "okMapVal": ("unknown", None),
+    "okNestedValue": ("unknown", None),
+    "okClosureInner": ("unknown", None),
+    "okVarCtx": ("unknown", None),
+    "okReturnCtx": ("unknown", None),
+    "okRangeChecks": ("unknown", None),
+    "okSelectHead": ("unknown", None),
+    "okSelectPre": ("unknown", None),
+    "okGoto": ("unknown", None),
+    "okFieldNoRet": ("unknown", None),
+    "okPanicHelper": ("unknown", None),
+    "okLogPanic": ("unknown", None),
+    "okDenyNoRet": ("unknown", None),
+    "okDenyNoRetErr": ("unknown", None),
+    "okElse400": ("denies", False),
+    "badNextThenAbort": ("unknown", None),
+    "badJobAborted": ("unknown", None),
+    "badCopyAbort": ("unknown", None),
+    "badGoAbort500": ("unknown", None),
+    "badNextIsAborted": ("unknown", None),
+    "badFieldPlusLog": ("fail_open", True),
+    "badRecoverLogEnd": ("fail_open", True),
+    "badClosureLogEnd": ("fail_open", True),
+    "badNeverRecover": ("never_denies", False),
+    "badNever": ("never_denies", False),
+    "badSelectErr": ("fail_open", None),
+}
+
+
+def test_front_end_gin_g1_round_three(tmp_path):
+    _w(tmp_path, "main.go", GIN_G1_FIX3)
+    got = _front(tmp_path)
+    assert {n: (got[n].behaviour, got[n].fail_open) for n in GIN_G1_FIX3_WANT} == GIN_G1_FIX3_WANT

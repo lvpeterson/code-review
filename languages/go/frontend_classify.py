@@ -29,6 +29,7 @@ _CRED_ACCESS_RE = re.compile(
     r'\b(?:md|meta|metadata)\.(?:Get|Values))\(\s*"([^"]*)"')
 _SCOPED = "deny condition is conjunctive, path-scoped or inverted"
 _BAD_TEST_RE = re.compile(r"(?i)expired|revoked|invalid|blocked|banned|disabled|denied|blacklist|denylist")
+_QUIT_RE = re.compile(r"^(?:panic|Panic(?:f|ln)?|Fatal(?:f|ln)?|Exit|Goexit)$")
 _AUTH_CALLEE_RE = re.compile(r"(?i)auth|token|session|jwt|permission|acl|login|credential")
 
 
@@ -144,6 +145,7 @@ class _St(NamedTuple):
     h: bool = False    # gin: the context was handed to a callee that does not resolve (it may have aborted)
     hr: bool = False   # gin: ... and the path returned after that
     ab: bool = False   # gin: the path is known aborted
+    ca: bool = False   # gin: the path called a local closure or stored method value that aborts
     pe: bool = False   # the innermost branch tests an error (any error, not only a credential one)
 
 
@@ -235,6 +237,7 @@ class _Analysis:
     fail_return: bool = False   # gin: a return without Abort on a failed credential check or an error branch
     reads_creds: bool = False
     auth_calls: bool = False
+    unread_deny: bool = False   # gin: a deny the walk does not see (closure, stored method value, goto)
 
 
 def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, middleware: bool,
@@ -472,10 +475,79 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 dn = dn or _deny_value(n, spec, imports)
         return nx, dn, un, wr
 
+    def on_ctx(sel, names):
+        """A selector on a gin context parameter itself (c.Abort, not job.Abort or c.Copy().Abort)."""
+        op = unparen(sel.child_by_field_name("operand"))
+        return op is not None and op.type == "identifier" and _t(op) in names
+
     def has_abort(s):
-        """gin: a call under s aborts the chain whatever its status (a 429 abort is no auth deny)."""
-        return any(n.type == "call_expression" and _deny_kind(n, spec, imports, True) == 2
-                   for n in _walk(s, skip_literals=True))
+        """gin: a call under s on the context aborts the chain whatever its status (a 429 abort is no auth deny);
+        one in a new goroutine does not count."""
+        for n in _walk(s, skip_literals=True):
+            if n.type != "call_expression" or _deny_kind(n, spec, imports, True) != 2:
+                continue
+            func = n.child_by_field_name("function")
+            if func.type != "selector_expression" or not on_ctx(func, gin_names):
+                continue
+            p = n.parent
+            while p is not None and p.id != s.id and p.type != "go_statement":
+                p = p.parent
+            if s.type != "go_statement" and (p is None or p.type != "go_statement"):
+                return True
+        return False
+
+    def abort_values(node, names):
+        """An Abort method value under node (c.Abort that is stored, passed or returned, not called there)."""
+        for n in _walk(node):
+            if n.type == "selector_expression" and _bare(n).startswith("Abort") and on_ctx(n, names):
+                p = n.parent
+                func = p.child_by_field_name("function") if p is not None and p.type == "call_expression" else None
+                if func is None or func.id != n.id:
+                    return True
+        return False
+
+    def calls_abort(s):
+        """s calls a local variable whose only value is an abort: c.Abort, or a literal that aborts before it
+        can leave."""
+        call = s.named_children[0] if s.type == "expression_statement" and s.named_children else None
+        func = call.child_by_field_name("function") if call is not None and call.type == "call_expression" else None
+        if func is None or func.type != "identifier":
+            return False
+        vals = [v for n in _walk(fn_node) for nm, v in _assign_pairs(n) if nm == _t(func)]
+        if len(vals) != 1:
+            return False
+        v = unparen(vals[0])
+        if v.type == "selector_expression":
+            return on_ctx(v, gin_names) and _bare(v).startswith("Abort")
+        if v.type == "func_literal":
+            for st in _stmts(v.child_by_field_name("body")):
+                if st.type == "expression_statement" and has_abort(st):
+                    return True
+                if any(n.type in ("return_statement", "break_statement", "continue_statement", "goto_statement")
+                       for n in _walk(st)):
+                    return False
+        return False
+
+    def unread_deny():
+        """A deny that the walk does not see: an Abort method value, a deny in a nested literal that is not
+        deferred, or any deny when a goto can jump to it."""
+        if abort_values(fn_node, gin_names):
+            return True
+        jump = any(n.type == "goto_statement" for n in _walk(fn_node))
+        for n in _walk(fn_node):
+            if n.type != "call_expression" or _deny_kind(n, spec, imports) != 2:
+                continue
+            in_lit, p = False, n.parent
+            while p is not None and p.id != fn_node.id and p.type != "defer_statement":
+                in_lit = in_lit or (p.type == "func_literal" and not own_next(p))
+                p = p.parent
+            if (p is None or p.type != "defer_statement") and (in_lit or jump):
+                return True
+        return False
+
+    def quits(call):
+        func = call.child_by_field_name("function")
+        return func is not None and bool(_QUIT_RE.match(_bare(func)))
 
     def resolve(func, imps):
         """The same-package function a call reaches by name, or None."""
@@ -491,9 +563,17 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         return an is not None and any(c.type == "identifier" and _t(c) in names for c in an.named_children)
 
     def stores_ctx(n, names):
-        """The context itself is put in a struct or variable (resp.Gin{C: c}, g.C = c): a method of it may abort."""
+        """The context itself is put in a struct or variable (resp.Gin{C: c}, g.C = c), returned or sent: a method
+        of it may abort."""
         if n.type == "literal_element":
             vals = n.named_children
+        elif n.type == "var_spec":
+            value = n.child_by_field_name("value")
+            vals = value.named_children if value is not None else []
+        elif n.type == "return_statement":
+            vals = [v for lst in n.named_children for v in lst.named_children]
+        elif n.type == "send_statement":
+            vals = [v for v in (n.child_by_field_name("value"),) if v is not None]
         elif n.type in ("short_var_declaration", "assignment_statement"):
             right = n.child_by_field_name("right")
             vals = right.named_children if right is not None else []
@@ -525,15 +605,17 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
 
     def aborts_below(target, depth, seen):
         """A same-package function reached by at most depth calls holds an Abort call of any status, or hands the
-        gin context to a function that does not resolve."""
+        gin context to a function that does not resolve, or holds an Abort method value, or can panic."""
         timp = _imports(_root(target))
         names = gin_names if target.type == "func_literal" else gin_ctx(target)
+        if abort_values(target, names):
+            return True
         for n in _walk(target):
             if stores_ctx(n, names):
                 return True
             if n.type != "call_expression":
                 continue
-            if _deny_kind(n, spec, timp, True) == 2:
+            if _deny_kind(n, spec, timp, True) == 2 or quits(n):
                 return True
             func = n.child_by_field_name("function")
             t = resolve(func, timp)
@@ -546,10 +628,14 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         return False
 
     def hands_ctx(s):
-        """gin: a call under s hands the context to a function whose body is not in the file; it may
-        abort, so a later return is not proven to leave the chain running."""
+        """gin: s hands the context to a function whose body is not in the file, or makes an Abort method value or a
+        literal that aborts (wherever it is kept), or may end in a panic or exit. The chain may be stopped, so a
+        later return is not proven to leave it running."""
+        if abort_values(s, gin_names) or any(n.type == "func_literal" and aborts_below(n, 4, set())
+                                             for n in _walk(s)):
+            return True
         for n in _walk(s, skip_literals=True):
-            if stores_ctx(n, gin_names) or (n.type == "call_expression" and closure_aborts(n)):
+            if stores_ctx(n, gin_names) or (n.type == "call_expression" and (closure_aborts(n) or quits(n))):
                 return True
             if n.type != "call_expression" or is_next(n, forms) or _deny_kind(n, spec, imports) > 0:
                 continue
@@ -629,7 +715,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             return False, False
         if n.type == "call_expression":
             func = n.child_by_field_name("function")
-            return func is not None and func.type == "selector_expression" and _bare(func) == "IsAborted", False
+            return (func is not None and func.type == "selector_expression" and _bare(func) == "IsAborted"
+                    and on_ctx(func, gin_names)), False
         if n.type == "unary_expression" and _t(n.child_by_field_name("operator")) == "!":
             t_, f_ = aborted_cond(n.child_by_field_name("operand"))
             return f_, t_
@@ -799,13 +886,16 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             return set()
         hd = min_kind == 2 and hands_ctx(s)
         ab = min_kind == 2 and has_abort(s)
-        return {_apply(st, nx, dn, un, wr)._replace(h=st.h or hd, ab=st.ab or ab) for st in states}
+        ca = min_kind == 2 and calls_abort(s)
+        return {_apply(st, nx, dn, un, wr)._replace(h=st.h or hd, ab=st.ab or ab, ca=st.ca or ca)
+                for st in states}
 
     body = work.child_by_field_name("body")
     ends = run_block(_stmts(body), {_St(False, False, False, False, False)})
     for st in ends:
         note_exit(st)   # explicit next only: an implicit next follows an abort
-        exits.append(st._replace(n=st.n or (implicit_next and not st.d)))
+        exits.append(st._replace(n=st.n or (implicit_next and not st.d and not st.ab and not st.ca),
+                                 hr=st.hr or (st.ca and not st.n and not st.d and not st.ab)))
         exit_at.append((body.end_byte, body.end_point[0] + 1))
         if middleware and not (st.n or implicit_next) and not st.d:
             a.early = ("fiber middleware ends without Next" if framework == "fiber"
@@ -825,13 +915,14 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     if any(st.u for st in exits):
         a.uncertain = True
     a.handed = any(st.hr for st in exits)
+    a.unread_deny = implicit_next and unread_deny()
     if middleware:
         # the earliest exit that reaches next (gin: leaves the chain running) without a deny,
         # with a deny exit after it in source order: requests on it skip the later check
         # (err-branch passes are the fail_open case and are left to it)
         first = None
         for st, at in zip(exits, exit_at):
-            if st.d or st.e or st.ab or not (st.n or implicit_next):
+            if st.d or st.e or (st.ab and not st.n) or not (st.n or implicit_next):
                 continue
             if any(not o.n and o.d and oa[0] > at[0] for o, oa in zip(exits, exit_at)):
                 if first is None or at[0] < first[0]:
@@ -910,6 +1001,8 @@ def _middleware_verdict(a: _Analysis, framework: str) -> tuple[str, bool, str | 
         return "unknown", a.reads_creds, "deny exit not conditioned on request data"
     if a.early:
         return "unknown", a.reads_creds, a.early
+    if a.unread_deny:
+        return "unknown", a.reads_creds, "an abort in a closure, a stored value or behind a goto is not modelled"
     if a.next_found or framework == "gin":
         return "never_denies", a.reads_creds, None
     return "unknown", a.reads_creds, "no next call found"
