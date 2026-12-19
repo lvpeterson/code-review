@@ -1105,6 +1105,10 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		return nil
 	}
 	nx, dn, un, wr := a.effects(s)
+	_, jump := s.(*ast.BranchStmt)
+	if jump || (a.minKind == 2 && (dn || un)) {
+		states = mapStates(states, func(q state) state { q.row = false; return q })
+	}
 	if es, ok := s.(*ast.ExprStmt); ok && strings.HasPrefix(a.fd.text(es), "panic(") {
 		return nil
 	}
@@ -1158,6 +1162,9 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		}
 	}
 	mixed := (hasNe && strings.Contains(ctext, "&&")) || (hasEq && strings.Contains(ctext, "||"))
+	if strings.Contains(ctext, "!(") {
+		neRow, eqRow = false, false
+	}
 	errCons := hasNe || (hasEq && mixed)
 	errOther := hasEq || (hasNe && mixed)
 	rowCons := hasNe && neRow && !(hasEq && mixed)
@@ -1169,17 +1176,17 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		base.g, base.c, base.x = st.g || reads, st.c || creds, st.x || !allCred
 		ci := base
 		ci.e, ci.ic = st.e || errCons, allCred && absCons
-		ci.row = rowCons // the proof lives in, or directly after, the if that tests the error
+		ci.row = rowCons && !st.x // the proof lives in, or directly after, the if that tests the error
 		cons := a.block(s.Body.List, []state{ci})
 		io := base
 		io.e, io.ic = st.e || errOther, allCred && absElse
-		io.row = rowOther
+		io.row = rowOther && !st.x
 		var other []state
 		switch alt := s.Else.(type) {
 		case nil:
 			o := st
 			o.e = st.e || errOther
-			o.row = rowOther
+			o.row = rowOther && !st.x
 			other = []state{o}
 		case *ast.IfStmt:
 			other = a.ifStmt(alt, []state{io})

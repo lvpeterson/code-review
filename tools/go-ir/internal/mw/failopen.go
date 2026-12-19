@@ -72,7 +72,11 @@ func (a *analyzer) trackLookupErrs(work ast.Node) {
 	}
 	ast.Inspect(work, func(x ast.Node) bool {
 		switch y := x.(type) {
-		case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.ForStmt, *ast.RangeStmt:
+		case *ast.IfStmt:
+			a.ctlAt = append(a.ctlAt, y.Cond.Pos())
+		case *ast.SwitchStmt:
+			a.ctlAt = append(a.ctlAt, y.Body.Pos())
+		case *ast.TypeSwitchStmt, *ast.SelectStmt, *ast.ForStmt, *ast.RangeStmt:
 			a.ctlAt = append(a.ctlAt, x.Pos())
 		case *ast.UnaryExpr:
 			// a taken address lets another function write the error: the name no longer proves a lookup

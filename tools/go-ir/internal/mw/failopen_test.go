@@ -427,6 +427,32 @@ func nextInErr(c *gin.Context) {
 	c.Next()
 }
 
+func abortNoReturn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.AbortWithStatus(401)
+	}
+	c.Next()
+}
+
+func textNoReturn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.String(401, "bad")
+	}
+	c.Next()
+}
+
 func fallsOff(c *gin.Context) {
 	raw := c.GetHeader("Authorization")
 	if raw == "" {
@@ -456,6 +482,8 @@ func aborts(c *gin.Context) {
 	wantFO(t, w, "nextInErr", "gin", "fail_open", "true")
 	wantFO(t, w, "fallsOff", "gin", "fail_open", "true")
 	wantFO(t, w, "aborts", "gin", "denies", "false")
+	wantFO(t, w, "abortNoReturn", "gin", "fail_open", "null")
+	wantFO(t, w, "textNoReturn", "gin", "fail_open", "true")
 }
 
 func TestFailOpenEchoFiberGrpc(t *testing.T) {
@@ -597,6 +625,12 @@ func TestFailOpenProofIsLocalToTheErrorBranch(t *testing.T) {
 		{"loopBetween", p + "for i := 0; i < 1; i++ {\n\t\t\tlog.Println(i)\n\t\t}\n\t\tif err != nil " + next, "null"},
 		{"fieldNamedErr", "_, err := jwt.Parse(raw, kf)\n\t\t_ = err\n\t\tst := struct{ err error }{}\n\t\tif st.err != nil " + next, "null"},
 		{"addressTaken", "_, err := jwt.Parse(raw, kf)\n\t\tloadPrefs(&err)\n\t\tif err != nil " + next, "null"},
+		{"continueInLoop", "for _, k := range []string{raw, raw + \"x\"} {\n\t\t\t_, err := jwt.Parse(k, kf)\n\t\t\tif err != nil {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n\t\t}\n\t\thttp.Error(w, \"no\", 401)\n\t\treturn", "null"},
+		{"initElseIf", "if tok, err := jwt.Parse(raw, kf); tok == nil || !tok.Valid {\n\t\t\thttp.Error(w, \"no\", 401)\n\t\t\treturn\n\t\t} else if err != nil {\n\t\t\tlog.Println(err)\n\t\t}", "null"},
+		{"initSwitch", "switch tok, err := jwt.Parse(raw, kf); {\n\t\tcase tok == nil:\n\t\t\thttp.Error(w, \"no\", 401)\n\t\t\treturn\n\t\tdefault:\n\t\t\tif err != nil {\n\t\t\t\tlog.Println(err)\n\t\t\t}\n\t\t}", "null"},
+		{"publicPathParse", "if r.URL.Path == \"/public\" {\n\t\t\t_, err := jwt.Parse(raw, kf)\n\t\t\tif err != nil {\n\t\t\t\tnext.ServeHTTP(w, r)\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t\t_, err := jwt.Parse(raw, kf)\n\t\tif err != nil {\n\t\t\thttp.Error(w, \"no\", 401)\n\t\t\treturn\n\t\t}", "null"},
+		{"negatedTest", "_, err := jwt.Parse(raw, kf)\n\t\tif !(err == nil) {\n\t\t\thttp.Error(w, \"no\", 401)\n\t\t\treturn\n\t\t}", "null"},
+		{"initThenNext", "if _, err := jwt.Parse(raw, kf); err != nil {\n\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n\t\t}", "true"},
 		{"nextInErrBranch", p + "if err != nil " + next, "true"},
 		{"logOnlyThenNext", p + "if err != nil " + logb, "true"},
 		{"denyNoReturn", p + "if err != nil {\n\t\t\thttp.Error(w, \"bad\", 401)\n\t\t}", "true"},

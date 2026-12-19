@@ -523,7 +523,9 @@ vocabulary later rules reuse.
   that branch (called there, or after a deny call with no return; gin: a response without `Abort`). The proof holds only on
   the branch that tests the error, or directly after it: any later `if`, `switch` or loop ends it (a later check may still
   reject the failed token), and so does an `if`, `switch` or loop between the lookup and its error test, a field that
-  shares the error variable's name (`st.err`), or a taken address (`&err`). The error variable must
+  shares the error variable's name (`st.err`), a taken address (`&err`), a jump in the error branch (`continue`, `break`,
+  `goto`), a gin `Abort` there without `return`, a negated test (`!(err == nil)`), or a lookup inside a condition that is not
+  about the credential (a public-path branch). The error variable must
   be assigned only from that call in the function, so a shadowing or reused name does not borrow the proof. `false`: behaviour
   `denies` or `never_denies`. `null`: behaviour `unknown`, or `fail_open` that is not a proven row (a project helper such as
   `parseToken`, a cookie or Basic auth presence read, a deny with no return outside an error branch). The helper proves the

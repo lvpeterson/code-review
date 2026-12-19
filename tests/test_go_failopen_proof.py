@@ -51,6 +51,19 @@ CASES = {
     "fieldNamedErr": ('_, err := jwt.Parse(raw, kf)\n\t\t_ = err\n\t\tst := struct{ err error }{}\n\t\tif st.err != nil ' + NEXT, None),
     # a taken address: another function can write the error
     "addressTaken": ('_, err := jwt.Parse(raw, kf)\n\t\tloadPrefs(&err)\n\t\tif err != nil ' + NEXT, None),
+    # a jump, an initializer, a path exception or a negated test
+    "continueInLoop": ("for _, k := range []string{raw, raw + \"x\"} {\n\t\t\t_, err := jwt.Parse(k, kf)\n\t\t\tif err != nil {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n\t\t}\n\t\thttp.Error(w, \"no\", 401)\n\t\treturn",
+        None),
+    "initElseIf": ("if tok, err := jwt.Parse(raw, kf); tok == nil || !tok.Valid {\n\t\t\thttp.Error(w, \"no\", 401)\n\t\t\treturn\n\t\t} else if err != nil {\n\t\t\tlog.Println(err)\n\t\t}",
+        None),
+    "initSwitch": ("switch tok, err := jwt.Parse(raw, kf); {\n\t\tcase tok == nil:\n\t\t\thttp.Error(w, \"no\", 401)\n\t\t\treturn\n\t\tdefault:\n\t\t\tif err != nil {\n\t\t\t\tlog.Println(err)\n\t\t\t}\n\t\t}",
+        None),
+    "publicPathParse": ("if r.URL.Path == \"/public\" {\n\t\t\t_, err := jwt.Parse(raw, kf)\n\t\t\tif err != nil {\n\t\t\t\tnext.ServeHTTP(w, r)\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t\t_, err := jwt.Parse(raw, kf)\n\t\tif err != nil {\n\t\t\thttp.Error(w, \"no\", 401)\n\t\t\treturn\n\t\t}",
+        None),
+    "negatedTest": ("_, err := jwt.Parse(raw, kf)\n\t\tif !(err == nil) {\n\t\t\thttp.Error(w, \"no\", 401)\n\t\t\treturn\n\t\t}",
+        None),
+    "initThenNext": ("if _, err := jwt.Parse(raw, kf); err != nil {\n\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n\t\t}",
+        True),
     # controls: still a proven fail-open
     "nextInErrBranch": (P + "if err != nil " + NEXT, True),
     "logOnlyThenNext": (P + "if err != nil " + LOG, True),
@@ -123,6 +136,32 @@ func logThenDeny(c *gin.Context) {
 	c.Next()
 }
 
+func abortNoReturn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.AbortWithStatus(401)
+	}
+	c.Next()
+}
+
+func textNoReturn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.String(401, "bad")
+	}
+	c.Next()
+}
+
 func nextInErr(c *gin.Context) {
 	raw := c.GetHeader("Authorization")
 	if raw == "" {
@@ -143,6 +182,8 @@ func main() {
 	r := gin.Default()
 	r.GET("/a", logThenDeny, h)
 	r.GET("/b", nextInErr, h)
+	r.GET("/c", abortNoReturn, h)
+	r.GET("/d", textNoReturn, h)
 }
 '''
 
@@ -281,7 +322,7 @@ func main() {
 
 
 @pytest.mark.parametrize("src,want", [
-    (GIN, {"logThenDeny": None, "nextInErr": True}),
+    (GIN, {"logThenDeny": None, "nextInErr": True, "abortNoReturn": None, "textNoReturn": True}),
     (ECHO_FIBER, {"echoLater": None, "echoCtl": True, "fiberLater": None, "fiberCtl": True}),
     (GRPC, {"later": None, "control": True}),
 ], ids=["gin", "echo_fiber", "grpc"])

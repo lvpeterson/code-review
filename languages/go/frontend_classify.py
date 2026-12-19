@@ -398,7 +398,12 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     row_at = {k: sorted(v) for k, v in row_at.items()}
     ctl_at = []
     for n in _walk(work):
-        if n.type == "if_statement" or n.type in _LOOPS:
+        if n.type == "if_statement":
+            c = n.child_by_field_name("condition")
+            ctl_at.append((c or n).start_byte)
+        elif n.type == "expression_switch_statement":
+            ctl_at.append(next((c.start_byte for c in n.children if c.type == "{"), n.start_byte))
+        elif n.type in _LOOPS:
             ctl_at.append(n.start_byte)
         elif n.type == "unary_expression" and _t(n.child_by_field_name("operator")) == "&":
             # a taken address lets another function write the error: the name no longer proves a lookup
@@ -561,6 +566,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                         ne_row = ne_row and proof and row_err.get(vname, False)
                     else:
                         eq_row = eq_row and proof and row_err.get(vname, False)
+            if "!(" in ctext:
+                ne_row = eq_row = False
             mixed = (has_ne and "&&" in ctext) or (has_eq and "||" in ctext)
             err_cons = has_ne or (has_eq and mixed)
             err_other = has_eq or (has_ne and mixed)
@@ -574,11 +581,11 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             for st in states:
                 base = st._replace(g=st.g or reads, c=st.c or creds, x=st.x or not all_cred)
                 cons = run_block(cons_stmts, {base._replace(
-                    e=st.e or err_cons, ic=all_cred and abs_cons, row=row_cons)})
+                    e=st.e or err_cons, ic=all_cred and abs_cons, row=row_cons and not st.x)})
                 ins_o = base._replace(e=st.e or err_other, ic=all_cred and abs_else,
-                                      row=row_other)
+                                      row=row_other and not st.x)
                 if alt is None:
-                    other = {st._replace(e=st.e or err_other, row=row_other)}
+                    other = {st._replace(e=st.e or err_other, row=row_other and not st.x)}
                 elif alt.type == "if_statement":
                     other = run_stmt(alt, {ins_o})
                 else:
@@ -606,6 +613,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                         out |= {q._replace(x=st.x) for q in run_block(_stmts(part), {run})}
             return out
         nx, dn, un, wr = effects(s)
+        if t in ("break_statement", "continue_statement", "goto_statement") or (min_kind == 2 and (dn or un)):
+            states = {st._replace(row=False) for st in states}
         if t == "return_statement":
             for st in states:
                 q = _apply(st, nx, dn, un, wr)
