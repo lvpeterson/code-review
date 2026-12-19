@@ -414,6 +414,9 @@ Not labelled; each is noise or a blind spot found in review, kept here so a read
 - Degraded front end: a function that declares the same-named local twice drops the `REVIEW`; `${` anywhere in a value counts
   as a placeholder; a bcrypt cost of 1 to 3 is noise; `jwt.Parse(opts...)` with spread options is a definite false finding; a
   parser kept in a struct field (`s.p.Parse`) is not matched; a local key passed to a log or printf call is not followed.
+- CORS headers written by hand (`w.Header().Set("Access-Control-Allow-Origin", "*")`, `c.Header(...)`, or the request's
+  `Origin` sent back, with or without credentials) give no finding: GO-CFG-002 reads CORS library configs only. **silent**,
+  proven by a run on net/http and gin.
 - Configuration rules: zero-config CORS constructors (rs/cors `cors.Default()`, echo `middleware.CORS()`, fiber `cors.New()`)
   allow every origin and give no finding; an `AllowOriginFunc` that does not always return `true` is treated as safe; the echo
   `Debug` fallback reads only files that call `echo.New`; an aliased insecure import (`ins.NewCredentials()`) is not
@@ -449,7 +452,8 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
 - **GO-CFG-002** (high with credentials, low without) -- rs/cors and chi cors `Options`, gin-contrib/cors `Config`, echo
   `CORSConfig` and fiber cors `Config` with `"*"` in the origin list (fiber: a comma list), `AllowAllOrigins`, or an
   `AllowOriginFunc` whose every return is `true`. `cors.Default()` (gin-contrib) and `cors.AllowAll()` (rs/cors) are low.
-  An origin list from a variable or a named origin function is `REVIEW`; so is credentials from a variable. The libraries
+  An origin list from a variable or a named origin function is `REVIEW`; so is credentials from a variable. CORS headers
+  written by hand are not read (**silent**, see the known gaps). The libraries
   that default to all origins (every one but gin-contrib) are `REVIEW` when no origin is set. Settings made later on the
   same variable are merged.
 - **GO-CFG-003** (medium; `expvar` low) -- `net/http/pprof` or `expvar` imported while the default mux is served (a `nil`
@@ -533,7 +537,8 @@ vocabulary later rules reuse.
   import name, so a method call such as `store.Get` or a default name that differs from the path (`jwt-go`) stays `null`.
   `true` from the helper is definite; `true` from the front end, on name resolution or in a degraded run is `REVIEW`. A
   `fail_open` with `null` is a medium `REVIEW` that says what to check (a cookie read that only sets an optional login is
-  often deliberate). `unknown` gives no GO-ERR-004: the route is already reported as unknown auth (GO-AUTHZ-001). The
+  often deliberate). `unknown` gives no GO-ERR-004: the route is already reported as unknown auth (GO-AUTHZ-001). A
+  route behind a fail-open middleware gets both GO-ERR-004 and GO-AUTHZ-001. The
   classification itself and every other rule are unchanged.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first six are older classifier gaps: the route is shown as protected.
