@@ -197,6 +197,81 @@ func Safe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 `),
+		// the closure is given to an unknown call together with request data and used again: pointers it captured
+		// that other code owns (a handler's store) must not turn tainted
+		g2quiet("g2bigstore", `
+type store struct{ dsn string }
+
+type handler struct{ st *store }
+
+func reg(q string, f func())
+
+func (h *handler) H(w http.ResponseWriter, r *http.Request) {
+	q := r.FormValue("q")
+	f := func() {
+		sdb.Query("SELECT " + h.st.dsn)
+	}
+	reg(q, f)
+	f()
+}
+`),
+		// the same closure used only by the call: nothing else can run it
+		g2quiet("g2bigstoreonce", `
+type store struct{ dsn string }
+
+type handler struct{ st *store }
+
+func reg(q string, f func())
+
+func (h *handler) H(w http.ResponseWriter, r *http.Request) {
+	q := r.FormValue("q")
+	reg(q, func() {
+		sdb.Query("SELECT " + h.st.dsn)
+	})
+}
+`),
+		one("g2afterslice", "package g2afterslice\n"+g2Head+`
+func reg(q []string, f func())
+
+func H(w http.ResponseWriter, r *http.Request) {
+	q := r.FormValue("q") // @a1
+	var st struct{ v string }
+	f := func() {
+		sdb.Query(st.v) // @s1
+	}
+	reg([]string{q}, f)
+	f()
+}
+`, flowWant{class: "sql", src: "a1", sink: "s1", unknown: true}),
+		one("g2afterptr", "package g2afterptr\n"+g2Head+`
+func reg(q *string, f func())
+
+func H(w http.ResponseWriter, r *http.Request) {
+	q := r.FormValue("q") // @a1
+	var st struct{ v string }
+	f := func() {
+		sdb.Query(st.v) // @s1
+	}
+	reg(&q, f)
+	f()
+}
+`, flowWant{class: "sql", src: "a1", sink: "s1", unknown: true}),
+		// a captured variable the closure writes and the program reads after the call
+		one("g2afterwrite", "package g2afterwrite\n"+g2Head+`
+func reg(q string, f func())
+
+func H(w http.ResponseWriter, r *http.Request) {
+	q := r.FormValue("q") // @a1
+	var st struct{ v string }
+	var out string
+	f := func() {
+		out = st.v
+	}
+	reg(q, f)
+	f()
+	sdb.Query(out) // @s1
+}
+`, flowWant{class: "sql", src: "a1", sink: "s1", unknown: true}),
 		g2quiet("g2untainted", `
 func H(w http.ResponseWriter, r *http.Request) {
 	q := "fixed"

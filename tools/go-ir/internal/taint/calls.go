@@ -405,9 +405,11 @@ func (a *fa) closureArgs(c ssa.CallInstruction, args []*Fact) {
 			continue
 		}
 		var t *ssa.Function
+		var slots []int // captured variables the other arguments' data is written to: none for a closure only this call uses
 		switch v := x.(type) {
 		case *ssa.MakeClosure:
 			t, _ = v.Fn.(*ssa.Function)
+			slots = sharedSlots(v, c)
 		case *ssa.Function:
 			if !a.w.alloc { // the alloc solve keeps to closures, as before
 				t = v
@@ -418,9 +420,9 @@ func (a *fa) closureArgs(c ssa.CallInstruction, args []*Fact) {
 		}
 		if !a.w.alloc {
 			if a.followed == nil {
-				a.followed = map[int]bool{}
+				a.followed = map[int][]int{}
 			}
-			a.followed[i+off] = true
+			a.followed[i+off] = slots
 		}
 		cargs := make([]*Fact, len(t.Params))
 		ctypes := make([]types.Type, len(t.Params))
@@ -436,6 +438,40 @@ func (a *fa) closureArgs(c ssa.CallInstruction, args []*Fact) {
 		a.applyBody(c, t, cargs, ctypes, args[i+off], res)
 		a.forceVia = old
 	}
+}
+
+// sharedSlots: a closure that something else uses too (it is called on, stored or handed on) may be run by code that
+// holds the data of the call's other arguments, so that data is written to what it captured -- but only to what the
+// call's code could have written: a variable that holds a plain value (a string, a number, a struct of those). A
+// variable that holds a pointer, map or slice (a handler's store, a config) is left alone, or everything read
+// through it would turn tainted. A closure that only
+// this call uses is run by the callee alone, which can hand it nothing but what the library supplies as parameters.
+func sharedSlots(mc *ssa.MakeClosure, c ssa.CallInstruction) []int {
+	shared := false
+	if refs := mc.Referrers(); refs != nil {
+		for _, r := range *refs {
+			if r != ssa.Instruction(c) {
+				shared = true
+			}
+		}
+	}
+	if !shared {
+		return nil
+	}
+	var slots []int
+	for j, b := range mc.Bindings {
+		t := b.Type()
+		switch b.(type) {
+		case *ssa.Alloc, *ssa.FreeVar: // a captured variable is a cell: what matters is what the variable holds
+			if pt, ok := types.Unalias(t).Underlying().(*types.Pointer); ok {
+				t = pt.Elem()
+			}
+		}
+		if !pointerish(t) {
+			slots = append(slots, j)
+		}
+	}
+	return slots
 }
 
 // ---- calls to functions without a body: the catalog ----
@@ -744,13 +780,23 @@ func (a *fa) flowInto(c ssa.CallInstruction, all *Fact, args []*Fact, argTypes [
 			continue
 		}
 		put := all
-		if a.followed[i] {
+		if slots, ok := a.followed[i]; ok {
 			// a closure that was applied as called (closureArgs) gets what the other arguments hold, but not
-			// what a global object holds (a shared sync.Once keeps the data of every handler)
+			// what a global object holds (a shared sync.Once keeps the data of every handler), and only in the
+			// captured variables sharedSlots names
+			if len(slots) == 0 {
+				continue
+			}
 			put = a.followedAll(args, fin)
 			if put.empty() {
 				continue
 			}
+			for _, loc := range f.P[""].sorted() {
+				for _, j := range slots {
+					a.storeFact(Loc{loc.O, joinPath(loc.Path, "fv"+strconv.Itoa(j))}, put)
+				}
+			}
+			continue
 		}
 		if pointerish(argTypes[i]) {
 			// A pointer whose target is unknown is skipped: nothing could read the store back.

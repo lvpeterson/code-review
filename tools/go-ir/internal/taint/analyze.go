@@ -29,7 +29,7 @@ type fa struct {
 	// a call without a body, see closureArgs).
 	forceVia bool
 	// followed: the arguments of the call without a body that closureArgs applied (main solve only).
-	followed map[int]bool
+	followed map[int][]int
 	empty    *Fact
 	changed  bool
 	nparams  int
