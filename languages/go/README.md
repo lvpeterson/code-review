@@ -554,14 +554,16 @@ vocabulary later rules reuse.
   `*gin.Context` parameter itself, not a factory that returns a handler) a `return` does not stop the chain, so a path
   that returns with no `Abort*` call before it reaches the next handler: `if err != nil { return }` is `fail_open` when the
   middleware aborts on another path (`true` only under the proof above), and `never_denies` when no path aborts. A return
-  on a failed credential test (`!tok.Valid`, `!validTok(raw)`) or on any `err != nil` is `fail_open` with `null`, not
+  on a failed credential test (`!tok.Valid`, `!validTok(raw)`, `expired(tok)` and similar names) or on any `err != nil`,
+  in an `if` or a `switch` case, is `fail_open` with `null`, not
   a deny, whatever the status of the other paths. A path stays a deny when an `Abort*` call (in a nested `if` or `else`
   too), a same-file or same-package helper that aborts on every path, a `defer` of an abort, or a `panic` comes first, or
   when the return sits in a `c.IsAborted()` branch (read as a condition: `!`, `&&` and `||` are understood, `!=` is not a
   negation). The result is `unknown`, never a definite finding, when the abort cannot be read: the context is handed to
-  a function whose body is not in the program (also in an `if` condition, a `switch` tag or case, or by a helper that passes
+  a function whose body is not in the program (also in an `if` condition, a `switch`, type switch, `for` or `range` header or case, or by a helper that passes
   it on), is stored in a struct or variable (`g := resp.Gin{C: c}`), or a function literal that aborts or hands it on is
-  called (in place, deferred or held in a local variable); a function that only passes `context.Context` on does not
+  called or passed as an argument (in place, deferred or held in a local variable), or an abort method value is
+  (`deny := c.AbortWithStatusJSON`); another path that is proven open is still `fail_open`. A function that only passes `context.Context` on does not
   count. A factory that has no literal with `c.Next()` and returns another handler (`return lib.NewAuth()`, `return f`)
   is `unknown`, not `never_denies`. A plain return that is not on an error or credential branch (a skip for `OPTIONS` or a
   public path) gives no definite finding. net/http, chi, echo, fiber and gorilla are unchanged: there a return without
@@ -569,7 +571,7 @@ vocabulary later rules reuse.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
   - silent: a parse or session error assigned to `_`; an error tested in a
-    `switch` case; `nil != err`; a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
+    `switch` case (in gin only when the case does not return, or in a type switch on the error); `nil != err`; a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
     name after a header check.
   - verify by hand (GO-AUTHZ-001 reports the route): the same lookup with no header check; `errors.Is(err, X)` then next, with a
     later deny on the error; a middleware whose only other deny uses status 400; a middleware held in a package variable of
@@ -581,7 +583,10 @@ vocabulary later rules reuse.
   - verify by hand (gin, both producers, GO-AUTHZ-001 `REVIEW`): `if !checkAuth(c) { return }` after an abort elsewhere is
     `unknown` even when `checkAuth` aborts on every failing path: the link between the result of the helper and its abort is
     not modelled. The same holds for a closure or a wrapper that holds the context. A factory whose literal has no
-    `c.Next()` and a real bare return is `unknown`.
+    `c.Next()` and a real bare return is `unknown`. An aborting helper in another package of the module is read by the helper
+    (`denies`) but not by the front end (`unknown`).
+  - silent (gin, both producers): a bare return on a boolean test of the credential whose name does not say that true is bad
+    (`if stale(tok) { return }`).
 - **GO-LOG-002** (medium) -- a log call with an argument whose names include a secret token (`password`, `token`,
   `secret`, `cookie`, `authorization`, ...), unless the last token of that name is `length`, `len`, `count`, `hash`,
   `valid`, `ok`, `set`, `id`, `ids`, `type`, `kind`, `name`, `exp`, `expiry`, `expires`, `at` or `url`. A call named

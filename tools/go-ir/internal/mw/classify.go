@@ -43,6 +43,7 @@ var (
 	credFixedRE  = regexp.MustCompile(`Authorization|\.Cookies?\(|BasicAuth\(|[Bb]earer`)
 	credAccessRE = regexp.MustCompile(`(?:Header\.(?:Get|Values)|GetHeader|Query\(\)\.Get|Query|Form\.Get|FormValue|PostForm|Cookie|Param|` +
 		`\b(?:md|meta|metadata)\.(?:Get|Values))\(\s*"([^"]*)"`)
+	badTestRE    = regexp.MustCompile(`(?i)expired|revoked|invalid|blocked|banned|disabled|denied|blacklist|denylist`)
 	authCalleeRE = regexp.MustCompile(`(?i)auth|token|session|jwt|permission|acl|login|credential`)
 )
 
@@ -81,7 +82,7 @@ func Classify(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *
 		return mk("unknown", "deny falls through to next")
 	case an.writerThrough:
 		return mk("unknown", "gin response without Abort continues the chain")
-	case an.uncertain:
+	case an.uncertain, an.handed && !an.failOpen: // another path that is proven open is still reported
 		return mk("unknown", "helper denies on some paths only")
 	case an.denyData:
 		if an.failOpen {
@@ -147,6 +148,7 @@ type analysis struct {
 	fallOpen, fallThrough            bool   // a deny call without return reaches next
 	writerThrough                    bool   // gin: a response without Abort
 	uncertain                        bool   // a deny helper that only denies on some paths
+	handed                           bool   // gin: a return after the context went to a callee that may have aborted
 	unmodelled                       string // a construct the walk does not model
 }
 
@@ -171,9 +173,9 @@ type posVal struct {
 // lookup row (see isLookupCall), at the point of the branch, of the first deny and of the first gin response.
 //
 // gin: a return does not stop the chain. h marks a path that handed the context to a callee that does not
-// resolve (the call may have aborted); ab marks a path known to be aborted. pe: the
+// resolve (the call may have aborted), hr a path that returned that way; ab marks a path known to be aborted. pe: the
 // innermost branch tests an error (any error, not only a credential one).
-type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, ab, pe bool }
+type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, pe bool }
 
 func (q state) apply(nx, dn, un, wr bool) state {
 	if wr && !q.w {
@@ -1094,9 +1096,11 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		return a.block(x.List, states)
 	case *ast.ForStmt:
 		a.header(x.Init, x.Cond, x.Post)
+		states = a.handed(states, x.Init, x.Cond)
 		return a.branches(states, x.Body.List)
 	case *ast.RangeStmt:
 		a.header(x.X)
+		states = a.handed(states, x.X)
 		return a.branches(states, x.Body.List)
 	case *ast.SwitchStmt:
 		a.header(x.Init, x.Tag)
@@ -1109,9 +1113,27 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 			}
 		}
 		states = a.handed(states, heads...)
-		return a.branchesX(states, !a.switchClean(x), caseBodies(x.Body)...)
+		poison := !a.switchClean(x)
+		out := a.branchesX(states, poison)
+		for _, c := range x.Body.List {
+			cc, ok := c.(*ast.CaseClause)
+			if !ok {
+				continue
+			}
+			fails := a.caseFails(x, cc)
+			for _, st := range states {
+				in := st
+				in.pe = st.pe || fails
+				for _, q := range a.branchesX([]state{in}, poison, cc.Body) {
+					q.pe = st.pe
+					out = addState(out, q)
+				}
+			}
+		}
+		return out
 	case *ast.TypeSwitchStmt:
 		a.header(x.Init, x.Assign)
+		states = a.handed(states, x.Init, x.Assign)
 		return a.branchesX(states, true, caseBodies(x.Body)...)
 	case *ast.SelectStmt:
 		return a.branchesX(states, true, caseBodies(x.Body)...)
@@ -1130,7 +1152,7 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 			if a.ginBody && !q.n && !q.d && !q.ab {
 				// gin: the return leaves the chain running unless the path aborted
 				if q.h || a.handsCtx(s) {
-					q.u = true // a callee that does not resolve may have aborted
+					q.hr = true // a callee that does not resolve may have aborted
 				} else {
 					q.n = true
 					a.failReturn = a.failReturn || q.ic || q.pe
@@ -1234,30 +1256,72 @@ func storesCtx(n ast.Node, names map[string]bool) bool {
 	return false
 }
 
-// closureAborts: the call runs a function literal (written in place, or held in a local variable) that aborts
-// or hands the context on. When it does so is not modelled.
-func (a *analyzer) closureAborts(call *ast.CallExpr) bool {
-	var lits []*ast.FuncLit
-	switch f := unparenExpr(call.Fun).(type) {
-	case *ast.FuncLit:
-		lits = append(lits, f)
-	case *ast.Ident:
-		eachAssign(a.u.node, func(names []string, right []ast.Expr, _ token.Pos) {
-			for i, nm := range names {
-				if nm == f.Name && i < len(right) {
-					if lit, ok := right[i].(*ast.FuncLit); ok {
-						lits = append(lits, lit)
-					}
-				}
+// caseFails: the case is entered on an error or a failed credential test.
+func (a *analyzer) caseFails(s *ast.SwitchStmt, cc *ast.CaseClause) bool {
+	if s.Tag != nil { // switch err { case errExpired: ... }
+		if len(cc.List) == 0 || !strings.Contains(strings.ToLower(a.fd.text(s.Tag)), "err") {
+			return false
+		}
+		for _, e := range cc.List {
+			if a.fd.text(e) == "nil" {
+				return false
 			}
-		})
+		}
+		return true
 	}
-	for _, lit := range lits {
-		if a.abortsBelow(a.u, lit.Body, maxDenyDepth, map[*unit]bool{}) {
+	for _, e := range cc.List {
+		for _, m := range nilCmpRE.FindAllStringSubmatch(a.fd.text(e), -1) {
+			if m[2] == "!=" && strings.Contains(strings.ToLower(m[1]), "err") {
+				return true
+			}
+		}
+		if all, abs, _ := a.condInfo(e, a.readsRequest([]ast.Expr{e})); all && (abs || a.badTest(e)) {
 			return true
 		}
 	}
 	return false
+}
+
+// badTest: expired(tok), claims.Revoked: true on a bad credential.
+func (a *analyzer) badTest(e ast.Expr) bool {
+	t := a.fd.text(e)
+	return !strings.Contains(t, "!") && badTestRE.MatchString(t)
+}
+
+// closureAborts: the call runs, or is given, a function literal (written in place, or held in a local variable)
+// that aborts or hands the context on, or an abort method value (c.Abort, deny := c.AbortWithStatusJSON). When it
+// does so is not modelled.
+func (a *analyzer) closureAborts(call *ast.CallExpr) bool {
+	aborts := func(e ast.Expr) bool {
+		switch f := unparenExpr(e).(type) {
+		case *ast.FuncLit:
+			return a.abortsBelow(a.u, f.Body, maxDenyDepth, map[*unit]bool{})
+		case *ast.SelectorExpr:
+			id, ok := unparenExpr(f.X).(*ast.Ident)
+			return ok && a.ctxNames[id.Name] && strings.HasPrefix(f.Sel.Name, "Abort")
+		}
+		return false
+	}
+	exprs := append([]ast.Expr{}, call.Args...)
+	if _, direct := unparenExpr(call.Fun).(*ast.SelectorExpr); !direct { // c.Abort() itself is an abort, see hasAbort
+		exprs = append(exprs, call.Fun)
+	}
+	found := false
+	for _, e := range exprs {
+		id, ok := unparenExpr(e).(*ast.Ident)
+		if !ok {
+			found = found || aborts(e)
+			continue
+		}
+		eachAssign(a.u.node, func(names []string, right []ast.Expr, _ token.Pos) {
+			for i, nm := range names {
+				if nm == id.Name && i < len(right) {
+					found = found || aborts(right[i])
+				}
+			}
+		})
+	}
+	return found
 }
 
 // hasAbort: a call under s aborts the gin chain whatever its status (a deferred one included).
@@ -1407,6 +1471,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	rowCons := hasNe && neRow && !(hasEq && mixed)
 	rowOther := hasEq && eqRow && !(hasNe && mixed)
 	allCred, absCons, absElse := a.condInfo(s.Cond, reads)
+	peNe = peNe || (allCred && a.badTest(s.Cond))
 	abCons, abOther := false, false
 	if a.minKind == 2 { // gin: the branch of a c.IsAborted() test that holds is on an aborted path
 		abCons, abOther = a.abortedCond(s.Cond)
@@ -1557,9 +1622,8 @@ func (a *analyzer) analyze(middleware bool) analysis {
 		}
 	}
 	for _, st := range a.exits {
-		if st.u {
-			an.uncertain = true
-		}
+		an.uncertain = an.uncertain || st.u
+		an.handed = an.handed || st.hr
 	}
 	if middleware {
 		an.bypass = a.bypassReason(implicitNext)

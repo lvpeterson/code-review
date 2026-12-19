@@ -925,3 +925,287 @@ def test_front_end_gin_unreadable_abort_is_unknown(tmp_path):
     got = _front(tmp_path)
     for n, want in GIN_G1_FIX_WANT.items():
         assert (got[n].behaviour, got[n].fail_open) == want, n
+
+
+GIN_G1_FIX2 = r'''package main
+
+import (
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+var errBad error
+
+type lib interface {
+	Check(c *gin.Context) error
+	Checks(c *gin.Context) []bool
+	Fail(c *gin.Context)
+}
+
+var L lib
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func run(f func()) { f() }
+
+func expired(t *jwt.Token) bool { return t == nil }
+
+func h(c *gin.Context) {}
+
+func checkAuth(c *gin.Context) bool {
+	if c.GetHeader("X-Key") == "" {
+		c.AbortWithStatus(401)
+		return false
+	}
+	return true
+}
+
+func methodValue(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	deny := c.AbortWithStatusJSON
+	if err != nil {
+		deny(401, gin.H{})
+		return
+	}
+	c.Next()
+}
+
+func methodValueArg(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		run(c.Abort)
+		return
+	}
+	c.Next()
+}
+
+func callback(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		run(func() { c.AbortWithStatus(401) })
+		return
+	}
+	c.Next()
+}
+
+func typeSwitchHead(c *gin.Context) {
+	switch L.Check(c).(type) {
+	case nil:
+	default:
+		return
+	}
+	c.Next()
+}
+
+func rangeHead(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	for _, ok := range L.Checks(c) {
+		if !ok {
+			return
+		}
+	}
+	c.Next()
+}
+
+func handedThenOpen(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	if raw == "x" {
+		L.Fail(c)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		c.Next()
+		return
+	}
+	c.Next()
+}
+
+func checkThenOpen(c *gin.Context) {
+	if !checkAuth(c) {
+		return
+	}
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		c.Next()
+		return
+	}
+	c.Next()
+}
+
+func handedThenDeny(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	if raw == "x" {
+		L.Fail(c)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func switchErr(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	switch {
+	case err != nil:
+		return
+	}
+	c.Next()
+}
+
+func switchErrTag(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	switch err {
+	case nil:
+		c.Set("u", tok)
+	case errBad:
+		return
+	}
+	c.Next()
+}
+
+func switchInvalid(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	switch {
+	case !tok.Valid:
+		return
+	}
+	c.Next()
+}
+
+func switchDenies(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	switch {
+	case err != nil:
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+
+func expiredReturn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	_ = tok
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	if expired(tok) {
+		return
+	}
+	c.Next()
+}
+
+func main() {
+	r := gin.New()
+	r.GET("/methodValue", methodValue, h)
+	r.GET("/methodValueArg", methodValueArg, h)
+	r.GET("/callback", callback, h)
+	r.GET("/typeSwitchHead", typeSwitchHead, h)
+	r.GET("/rangeHead", rangeHead, h)
+	r.GET("/handedThenOpen", handedThenOpen, h)
+	r.GET("/checkThenOpen", checkThenOpen, h)
+	r.GET("/handedThenDeny", handedThenDeny, h)
+	r.GET("/switchErr", switchErr, h)
+	r.GET("/switchErrTag", switchErrTag, h)
+	r.GET("/switchInvalid", switchInvalid, h)
+	r.GET("/switchDenies", switchDenies, h)
+	r.GET("/expiredReturn", expiredReturn, h)
+}
+'''
+
+GIN_G1_FIX2_WANT = {
+    "methodValue": ("unknown", None),
+    "methodValueArg": ("unknown", None),
+    "callback": ("unknown", None),
+    "typeSwitchHead": ("unknown", None),
+    "rangeHead": ("unknown", None),
+    "handedThenOpen": ("fail_open", True),
+    "checkThenOpen": ("fail_open", True),
+    "handedThenDeny": ("unknown", None),
+    "switchErr": ("fail_open", None),
+    "switchErrTag": ("fail_open", None),
+    "switchInvalid": ("fail_open", None),
+    "switchDenies": ("denies", False),
+    "expiredReturn": ("fail_open", None),
+}
+
+
+def test_front_end_gin_g1_round_two(tmp_path):
+    _w(tmp_path, "main.go", GIN_G1_FIX2)
+    got = _front(tmp_path)
+    assert {n: (got[n].behaviour, got[n].fail_open) for n in GIN_G1_FIX2_WANT} == GIN_G1_FIX2_WANT

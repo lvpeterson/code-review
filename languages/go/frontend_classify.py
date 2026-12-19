@@ -28,6 +28,7 @@ _CRED_ACCESS_RE = re.compile(
     r'(?:Header\.(?:Get|Values)|GetHeader|Query\(\)\.Get|Query|Form\.Get|FormValue|PostForm|Cookie|Param|'
     r'\b(?:md|meta|metadata)\.(?:Get|Values))\(\s*"([^"]*)"')
 _SCOPED = "deny condition is conjunctive, path-scoped or inverted"
+_BAD_TEST_RE = re.compile(r"(?i)expired|revoked|invalid|blocked|banned|disabled|denied|blacklist|denylist")
 _AUTH_CALLEE_RE = re.compile(r"(?i)auth|token|session|jwt|permission|acl|login|credential")
 
 
@@ -141,6 +142,7 @@ class _St(NamedTuple):
     drow: bool = False  # ... at the first deny (follows de)
     wrow: bool = False  # ... at the first gin response (follows we)
     h: bool = False    # gin: the context was handed to a callee that does not resolve (it may have aborted)
+    hr: bool = False   # gin: ... and the path returned after that
     ab: bool = False   # gin: the path is known aborted
     pe: bool = False   # the innermost branch tests an error (any error, not only a credential one)
 
@@ -224,6 +226,7 @@ class _Analysis:
     fall_through: bool = False
     writer_through: bool = False
     uncertain: bool = False
+    handed: bool = False        # gin: a return after the context went to a callee that may have aborted
     bypass: str | None = None   # requests can pass before the credential check (reason text)
     unmodelled: str | None = None
     next_found: bool = False
@@ -499,15 +502,26 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         return any(v.type == "identifier" and _t(v) in names for v in vals)
 
     def closure_aborts(call):
-        """The call runs a function literal (in place, or held in a local variable) that aborts or hands the context on."""
-        func = unparen(call.child_by_field_name("function"))
-        if func is None:
-            return False
-        lits = [func] if func.type == "func_literal" else []
-        if func.type == "identifier":
-            for n in _walk(fn_node):
-                lits += [v for nm, v in _assign_pairs(n) if nm == _t(func) and v.type == "func_literal"]
-        return any(aborts_below(lit, 4, set()) for lit in lits)
+        """The call runs, or is given, a function literal (in place, or held in a local variable) that aborts or
+        hands the context on, or an abort method value (c.Abort, deny := c.AbortWithStatusJSON)."""
+        func, an = unparen(call.child_by_field_name("function")), call.child_by_field_name("arguments")
+        exprs = [unparen(c) for c in an.named_children] if an is not None else []
+        if func is not None and func.type != "selector_expression":   # c.Abort() itself is an abort, see has_abort
+            exprs.append(func)
+        vals = []
+        for e in exprs:
+            if e.type == "identifier":
+                vals += [v for n in _walk(fn_node) for nm, v in _assign_pairs(n) if nm == _t(e)]
+            else:
+                vals.append(e)
+        for v in vals:
+            if v.type == "func_literal" and aborts_below(v, 4, set()):
+                return True
+            if v.type == "selector_expression" and _bare(v).startswith("Abort"):
+                op = v.child_by_field_name("operand")
+                if op is not None and op.type == "identifier" and _t(op) in ctx_names:
+                    return True
+        return False
 
     def aborts_below(target, depth, seen):
         """A same-package function reached by at most depth calls holds an Abort call of any status, or hands the
@@ -626,6 +640,24 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             return lt and rt, lf or rf
         return False, False
 
+    def bad_test(n):
+        """expired(tok), claims.Revoked: true on a bad credential."""
+        return "!" not in _t(n) and bool(_BAD_TEST_RE.search(_t(n)))
+
+    def case_fails(s, case):
+        """The case is entered on an error or a failed credential test."""
+        tag, val = s.child_by_field_name("value"), case.child_by_field_name("value")
+        vals = val.named_children if val is not None else []
+        if tag is not None:   # switch err { case errExpired: ... }
+            return "err" in _t(tag).lower() and bool(vals) and all(_t(v) != "nil" for v in vals)
+        for v in vals:
+            if any(m.group(2) == "!=" and "err" in m.group(1).lower() for m in _NIL_CMP_RE.finditer(_t(v))):
+                return True
+            all_cred, absent, _ = cond_info(v, reads_request(v))
+            if all_cred and (absent or bad_test(v)):
+                return True
+        return False
+
     def switch_clean(s):
         tag = s.child_by_field_name("value")
         if tag is not None:
@@ -696,6 +728,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             row_other = has_eq and eq_row and not (has_ne and mixed)
             all_cred, abs_cons, abs_else = (cond_info(cond, reads) if cond is not None
                                             else (False, False, False))
+            pe_ne = pe_ne or (cond is not None and all_cred and bad_test(cond))
             cons_stmts = _stmts(s.child_by_field_name("consequence"))
             alt = s.child_by_field_name("alternative")
             # gin: the branch of a c.IsAborted() test that holds is on an aborted path
@@ -729,17 +762,20 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             if min_kind == 2 and t == "expression_switch_statement":
                 heads = [s.child_by_field_name("initializer"), s.child_by_field_name("value")]
                 heads += [c.child_by_field_name("value") for c in s.named_children if c.type == "expression_case"]
-                if any(h is not None and hands_ctx(h) for h in heads):
-                    states = {st._replace(h=True) for st in states}
+            else:   # for, range and type switch headers
+                heads = [c for c in s.named_children if not _is_case_or_block(c)]
+            if min_kind == 2 and any(h is not None and hands_ctx(h) for h in heads):
+                states = {st._replace(h=True) for st in states}
             poison = t in ("type_switch_statement", "select_statement") or (
                 t == "expression_switch_statement" and not switch_clean(s))
             states = {st._replace(row=False) for st in states}
             out = set(states)
             for part in s.named_children:
                 if part.type == "block" or part.type.endswith("_case") or part.type == "default_case":
+                    fails = part.type == "expression_case" and case_fails(s, part)
                     for st in states:
-                        run = st._replace(x=st.x or (poison and part.type != "block"))
-                        out |= {q._replace(x=st.x) for q in run_block(_stmts(part), {run})}
+                        run = st._replace(x=st.x or (poison and part.type != "block"), pe=st.pe or fails)
+                        out |= {q._replace(x=st.x, pe=st.pe) for q in run_block(_stmts(part), {run})}
             return out
         nx, dn, un, wr = effects(s)
         if t in ("break_statement", "continue_statement", "goto_statement") or (min_kind == 2 and (dn or un)):
@@ -751,7 +787,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 if gin_body and not q.n and not q.d and not q.ab:
                     # gin: the return leaves the chain running unless the path aborted
                     if q.h or hd:
-                        q = q._replace(u=True)
+                        q = q._replace(hr=True)
                     else:
                         q = q._replace(n=True)
                         a.fail_return = a.fail_return or q.ic or q.pe
@@ -788,6 +824,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                        else "early return without calling next")
     if any(st.u for st in exits):
         a.uncertain = True
+    a.handed = any(st.hr for st in exits)
     if middleware:
         # the earliest exit that reaches next (gin: leaves the chain running) without a deny,
         # with a deny exit after it in source order: requests on it skip the later check
@@ -853,7 +890,7 @@ def _middleware_verdict(a: _Analysis, framework: str) -> tuple[str, bool, str | 
         return "unknown", a.reads_creds, "deny falls through to next"
     if a.writer_through:
         return "unknown", a.reads_creds, "gin response without Abort continues the chain"
-    if a.uncertain:
+    if a.uncertain or (a.handed and not a.fail_open):   # another path that is proven open is still reported
         return "unknown", a.reads_creds, "helper denies on some paths only"
     if a.deny_data:
         if a.fail_open:
