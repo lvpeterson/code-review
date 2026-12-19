@@ -341,6 +341,61 @@ def test_csrf_a_cookie_read_one_callee_down_counts(tmp_path):
     assert conf(got, "GO-CSRF-001", "/web/profile") is None
 
 
+# a cookie check whose abort cannot be read is unknown, not never_denies: the route is not "unprotected", so the rule applies
+UNREADABLE_ABORT = '''
+type authLib interface {
+	NewAuth() gin.HandlerFunc
+	Check(c *gin.Context) bool
+}
+
+var L authLib
+
+func cookieNoNext() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if _, err := c.Cookie("sid"); err != nil {
+			c.AbortWithStatus(401)
+			return
+		}
+	}
+}
+
+func cookieDelegated() gin.HandlerFunc {
+	return L.NewAuth()
+}
+
+func cookieClosureDeny() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		deny := func() { c.AbortWithStatus(401) }
+		if _, err := c.Cookie("sid"); err != nil {
+			deny()
+			return
+		}
+		c.Next()
+	}
+}
+
+func cookieCondHelper() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		_, err := c.Cookie("sid")
+		if err != nil || !L.Check(c) {
+			return
+		}
+		c.Next()
+	}
+}
+'''
+
+
+@pytest.mark.parametrize("mw", ["cookieNoNext", "cookieDelegated", "cookieClosureDeny", "cookieCondHelper"])
+def test_csrf_a_chain_whose_abort_cannot_be_read_still_gets_the_finding(tmp_path, mw):
+    got = run(tmp_path, f'''
+        web := r.Group("/web")
+        web.Use({mw}())
+        web.POST("/profile", saveForm)
+    ''', extra=UNREADABLE_ABORT)
+    assert conf(got, "GO-CSRF-001", "/web/profile") == "REVIEW"
+
+
 # -- GO-CSRF-001 negative ----------------------------------------------------------------------------------------------
 def test_csrf_a_get_route_is_not_reported(tmp_path):
     got = run(tmp_path, '''

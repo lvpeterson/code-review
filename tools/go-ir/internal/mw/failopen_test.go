@@ -1139,3 +1139,470 @@ func errReturn(next echo.HandlerFunc) echo.HandlerFunc {
 `})
 	wantFO(t, e, "errReturn", "echo", "denies", "false")
 }
+
+const ginG1Fix = `package main
+
+import (
+	"context"
+
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func audit(c *gin.Context) error { return nil }
+
+func validTok(raw string) bool { return raw != "" }
+
+func h(c *gin.Context) {}
+
+var errBad error
+
+type lib interface {
+	NewAuth() gin.HandlerFunc
+	Check(c *gin.Context) bool
+	Fail(c *gin.Context)
+}
+
+var L lib
+
+type respFail interface{ Fail(code int) }
+
+type libGin struct {
+	respFail
+	C *gin.Context
+}
+
+func logVia(ctx context.Context) { _ = ctx }
+
+func failVia(c *gin.Context) { L.Fail(c) }
+
+func checkAuth(c *gin.Context) bool {
+	if c.GetHeader("X-Key") == "" {
+		c.AbortWithStatus(401)
+		return false
+	}
+	return true
+}
+
+func gate(c *gin.Context) {
+	if c.GetHeader("Authorization") == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+}
+
+func errReturn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		return
+	}
+	c.Next()
+}
+
+func errJSONReturn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.JSON(401, gin.H{"e": "bad"})
+		return
+	}
+	c.Next()
+}
+
+func factoryErrReturn() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		raw := c.GetHeader("Authorization")
+		if raw == "" {
+				c.AbortWithStatus(401)
+				return
+		}
+		_, err := jwt.Parse(raw, kf)
+		if err != nil {
+			return
+		}
+		c.Next()
+	}
+}
+
+func factoryNoNext() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.GetHeader("Authorization") == "" {
+			c.AbortWithStatus(401)
+			return
+		}
+	}
+}
+
+func factoryDelegates() gin.HandlerFunc {
+	return L.NewAuth()
+}
+
+func factoryHeld() gin.HandlerFunc {
+	f := func(c *gin.Context) {
+		if c.GetHeader("Authorization") == "" {
+			c.AbortWithStatus(401)
+			return
+		}
+	}
+	return f
+}
+
+func factoryNamed() gin.HandlerFunc {
+	return gate
+}
+
+func closureDeny(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	deny := func(m string) { c.AbortWithStatusJSON(401, gin.H{"e": m}) }
+	if err != nil {
+		deny("x")
+		return
+	}
+	c.Next()
+}
+
+func closureDenyOnly(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	_, err := jwt.Parse(raw, kf)
+	deny := func(m string) { c.AbortWithStatusJSON(401, gin.H{"e": m}) }
+	if err != nil {
+		deny("x")
+		return
+	}
+	c.Next()
+}
+
+func deferAbort(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	defer func() {
+		if err != nil {
+			c.AbortWithStatus(401)
+		}
+	}()
+	if err != nil {
+		return
+	}
+	c.Next()
+}
+
+func closureLogs(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	logf := func(m string) { println(m) }
+	if err != nil {
+		logf("x")
+		return
+	}
+	c.Next()
+}
+
+func condHelper(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	if !L.Check(c) {
+		return
+	}
+	c.Next()
+}
+
+func switchHelper(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	switch {
+	case !L.Check(c):
+		return
+	}
+	c.Next()
+}
+
+func condHelperHeader(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	if !L.Check(c) && c.GetHeader("X-Key") == "" {
+		return
+	}
+	c.Next()
+}
+
+func condResolved(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	if !checkAuth(c) {
+		return
+	}
+	c.Next()
+}
+
+func condHelperOnly(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	_ = raw
+	if !L.Check(c) {
+		return
+	}
+	c.Next()
+}
+
+func failViaHelper(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		failVia(c)
+		return
+	}
+	c.Next()
+}
+
+func wrapperFail(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		g := libGin{C: c}
+		g.Fail(401)
+		return
+	}
+	c.Next()
+}
+
+func ctxOnly(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		logVia(c.Request.Context())
+		return
+	}
+	c.Next()
+}
+
+func nestedAbort(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		if err == errBad {
+			c.AbortWithStatusJSON(419, gin.H{})
+		} else {
+			c.AbortWithStatusJSON(400, gin.H{})
+		}
+		return
+	}
+	c.Next()
+}
+
+func nestedAbortOnly(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	_, err := jwt.Parse(raw, kf)
+	if err != nil {
+		if err == errBad {
+			c.AbortWithStatusJSON(419, gin.H{})
+		} else {
+			c.AbortWithStatusJSON(400, gin.H{})
+		}
+		return
+	}
+	c.Next()
+}
+
+func orAborted(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	_, err := jwt.Parse(raw, kf)
+	if err != nil || c.IsAborted() {
+		return
+	}
+	c.Next()
+}
+
+func tokInvalid(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	if !tok.Valid {
+		return
+	}
+	c.Next()
+}
+
+func validFn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	if !validTok(raw) {
+		return
+	}
+	c.Next()
+}
+
+func auditErr(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	err := audit(c)
+	if err != nil {
+		return
+	}
+	c.Next()
+}
+
+func validReturn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	if err != nil {
+		c.AbortWithStatus(401)
+		return
+	}
+	if tok.Valid {
+		return
+	}
+	c.Next()
+}
+
+func optionsReturn(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	if c.Request.Method == "OPTIONS" {
+		return
+	}
+	c.Next()
+}
+
+func main() {
+	r := gin.Default()
+	r.GET("/errReturn", errReturn, h)
+	r.GET("/errJSONReturn", errJSONReturn, h)
+	r.GET("/factoryErrReturn", factoryErrReturn(), h)
+	r.GET("/factoryNoNext", factoryNoNext(), h)
+	r.GET("/factoryDelegates", factoryDelegates(), h)
+	r.GET("/factoryHeld", factoryHeld(), h)
+	r.GET("/factoryNamed", factoryNamed(), h)
+	r.GET("/closureDeny", closureDeny, h)
+	r.GET("/closureDenyOnly", closureDenyOnly, h)
+	r.GET("/deferAbort", deferAbort, h)
+	r.GET("/closureLogs", closureLogs, h)
+	r.GET("/condHelper", condHelper, h)
+	r.GET("/switchHelper", switchHelper, h)
+	r.GET("/condHelperHeader", condHelperHeader, h)
+	r.GET("/condResolved", condResolved, h)
+	r.GET("/condHelperOnly", condHelperOnly, h)
+	r.GET("/failViaHelper", failViaHelper, h)
+	r.GET("/wrapperFail", wrapperFail, h)
+	r.GET("/ctxOnly", ctxOnly, h)
+	r.GET("/nestedAbort", nestedAbort, h)
+	r.GET("/nestedAbortOnly", nestedAbortOnly, h)
+	r.GET("/orAborted", orAborted, h)
+	r.GET("/tokInvalid", tokInvalid, h)
+	r.GET("/validFn", validFn, h)
+	r.GET("/auditErr", auditErr, h)
+	r.GET("/validReturn", validReturn, h)
+	r.GET("/optionsReturn", optionsReturn, h)
+}
+`
+
+// G1 fix round 1: an abort the analysis cannot read gives unknown, never a definite fail-open or a never_denies.
+// The same shapes and results as test_front_end_gin_unreadable_abort_is_unknown in the front end tests.
+func TestFailOpenGinUnreadableAbortIsUnknown(t *testing.T) {
+	w := modApp(t, "gin", []modDef{jwtMod("v5")}, map[string]string{"main.go": ginG1Fix})
+	for _, c := range []struct{ name, behaviour, failOpen string }{
+		{"errReturn", "fail_open", "true"},
+		{"errJSONReturn", "fail_open", "true"},
+		{"factoryErrReturn", "fail_open", "true"},
+		{"factoryNoNext", "unknown", "null"},
+		{"factoryDelegates", "unknown", "null"},
+		{"factoryHeld", "unknown", "null"},
+		{"factoryNamed", "unknown", "null"},
+		{"closureDeny", "unknown", "null"},
+		{"closureDenyOnly", "unknown", "null"},
+		{"deferAbort", "unknown", "null"},
+		{"closureLogs", "fail_open", "true"},
+		{"condHelper", "unknown", "null"},
+		{"switchHelper", "unknown", "null"},
+		{"condHelperHeader", "unknown", "null"},
+		{"condResolved", "unknown", "null"},
+		{"condHelperOnly", "unknown", "null"},
+		{"failViaHelper", "unknown", "null"},
+		{"wrapperFail", "unknown", "null"},
+		{"ctxOnly", "fail_open", "true"},
+		{"nestedAbort", "denies", "false"},
+		{"nestedAbortOnly", "unknown", "null"},
+		{"orAborted", "fail_open", "true"},
+		{"tokInvalid", "fail_open", "null"},
+		{"validFn", "fail_open", "null"},
+		{"auditErr", "fail_open", "null"},
+		{"validReturn", "denies", "false"},
+		{"optionsReturn", "denies", "false"},
+	} {
+		wantFO(t, w, c.name, "gin", c.behaviour, c.failOpen)
+	}
+}

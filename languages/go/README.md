@@ -550,15 +550,22 @@ vocabulary later rules reuse.
   `true` from the helper is definite; `true` from the front end, on name resolution or in a degraded run is `REVIEW`. A
   `fail_open` with `null` is a medium `REVIEW` that says what to check (a cookie read that only sets an optional login is
   often deliberate). `unknown` gives no GO-ERR-004: the route is already reported as unknown auth (GO-AUTHZ-001). A
-  route behind a fail-open middleware gets both GO-ERR-004 and GO-AUTHZ-001. In a gin middleware (a `gin.Context`
-  parameter) a `return` does not stop the chain, so a path that returns with no `Abort*` call before it reaches the next
-  handler: `if err != nil { return }` is `fail_open` when the middleware aborts on another path (`true` only under the proof
-  above), and `never_denies` when no path aborts. A path stays a deny when an `Abort*` call, a same-file or same-package
-  helper that aborts on every path, a `defer` of an abort, or a `panic` comes first, or when the return sits in a
-  `c.IsAborted()` branch. A path that hands the context to a function whose body is not in the program is `unknown`. A
-  plain return that is not on an error or credential branch (a skip for `OPTIONS` or a public path) gives no definite
-  finding. net/http, chi, echo, fiber and gorilla are unchanged: there a return without next stops the request. The
-  classification itself and every other rule are unchanged.
+  route behind a fail-open middleware gets both GO-ERR-004 and GO-AUTHZ-001. In a gin middleware (a function that has a
+  `*gin.Context` parameter itself, not a factory that returns a handler) a `return` does not stop the chain, so a path
+  that returns with no `Abort*` call before it reaches the next handler: `if err != nil { return }` is `fail_open` when the
+  middleware aborts on another path (`true` only under the proof above), and `never_denies` when no path aborts. A return
+  on a failed credential test (`!tok.Valid`, `!validTok(raw)`) or on any `err != nil` is `fail_open` with `null`, not
+  a deny, whatever the status of the other paths. A path stays a deny when an `Abort*` call (in a nested `if` or `else`
+  too), a same-file or same-package helper that aborts on every path, a `defer` of an abort, or a `panic` comes first, or
+  when the return sits in a `c.IsAborted()` branch (read as a condition: `!`, `&&` and `||` are understood, `!=` is not a
+  negation). The result is `unknown`, never a definite finding, when the abort cannot be read: the context is handed to
+  a function whose body is not in the program (also in an `if` condition, a `switch` tag or case, or by a helper that passes
+  it on), is stored in a struct or variable (`g := resp.Gin{C: c}`), or a function literal that aborts or hands it on is
+  called (in place, deferred or held in a local variable); a function that only passes `context.Context` on does not
+  count. A factory that has no literal with `c.Next()` and returns another handler (`return lib.NewAuth()`, `return f`)
+  is `unknown`, not `never_denies`. A plain return that is not on an error or credential branch (a skip for `OPTIONS` or a
+  public path) gives no definite finding. net/http, chi, echo, fiber and gorilla are unchanged: there a return without
+  next stops the request. The classification itself and every other rule are unchanged.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
   - silent: a parse or session error assigned to `_`; an error tested in a
@@ -571,6 +578,10 @@ vocabulary later rules reuse.
     `if` after `if err == nil { set user }`; go-jose v3 `ParseSigned` and jwx `ParseHeader` and `ParseCookie`, which have no
     `auth_lookups` row (v4 and `ParseForm` not run); front end only: parser methods, a dot import and `jwt-go` under its
     default name.
+  - verify by hand (gin, both producers, GO-AUTHZ-001 `REVIEW`): `if !checkAuth(c) { return }` after an abort elsewhere is
+    `unknown` even when `checkAuth` aborts on every failing path: the link between the result of the helper and its abort is
+    not modelled. The same holds for a closure or a wrapper that holds the context. A factory whose literal has no
+    `c.Next()` and a real bare return is `unknown`.
 - **GO-LOG-002** (medium) -- a log call with an argument whose names include a secret token (`password`, `token`,
   `secret`, `cookie`, `authorization`, ...), unless the last token of that name is `length`, `len`, `count`, `hash`,
   `valid`, `ok`, `set`, `id`, `ids`, `type`, `kind`, `name`, `exp`, `expiry`, `expires`, `at` or `url`. A call named
