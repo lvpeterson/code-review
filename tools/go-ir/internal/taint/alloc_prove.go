@@ -174,7 +174,9 @@ func (p *prover) structural(v ssa.Value, u usePt, fr *pframe, depth int) bnd {
 	switch x := v.(type) {
 	case *ssa.Phi:
 		if p.open[x] {
-			return bnd{true, true} // a copy of itself: it is as proven as its other edges
+			// Coming back to an open phi is not a proof: the way back may go through another call of the same
+			// function (the phi has other arguments there) or through a conversion that needs both bits.
+			return bnd{}
 		}
 		p.open[x] = true
 		defer delete(p.open, x)
@@ -355,6 +357,35 @@ func (p *prover) constOf(v ssa.Value, fr *pframe) (int64, bool, bool) {
 			continue
 		}
 		break
+	}
+	// A conversion of a constant has the value of the constant only when that is not negative and the target type
+	// holds it: -1 converted to an unsigned type is the largest value of the type.
+	for {
+		if ct, isCT := v.(*ssa.ChangeType); isCT {
+			v = ct.X
+			continue
+		}
+		break
+	}
+	if cv, isCv := v.(*ssa.Convert); isCv {
+		c, isC := cv.X.(*ssa.Const)
+		if !isC || c.Value == nil || c.Value.Kind() != constant.Int || constant.Sign(c.Value) < 0 {
+			return 0, false, false
+		}
+		bits, signed, okT := typeBits(cv.Type())
+		if !okT {
+			return 0, false, false
+		}
+		if signed {
+			bits--
+		}
+		if m, exactM := constant.Int64Val(c.Value); !exactM || (bits < 62 && m > int64(1)<<uint(bits)-1) {
+			return 0, false, false
+		}
+		v = c
+	}
+	if c, isC := v.(*ssa.Const); !isC || c.Value == nil {
+		return 0, false, false
 	}
 	n, exact, ok := constVal(v)
 	return n, exact, ok
@@ -569,6 +600,9 @@ func (w *world) index() *allocIndex {
 					if !cc.IsInvoke() {
 						if g := cc.StaticCallee(); g != nil {
 							ix.callers[g] = append(ix.callers[g], c)
+							if g.Synthetic != "" && !ix.mod[g] { // a method expression: the wrapper calls the method
+								escape(g)
+							}
 						}
 					}
 				}
@@ -694,6 +728,16 @@ func (w *world) evidence(root *ssa.Function) *allocEvidence {
 							note(x.X, x.Y)
 						}
 					}
+				case *ssa.UnOp:
+					// a field with a binding or validate tag that names a bound, read from a request value
+					if fa, ok := x.X.(*ssa.FieldAddr); ok && x.Op == token.MUL && tagHasBound(structOf(fa.X.Type()), fa.Field) &&
+						(!listed || w.tainted(fn, x)) {
+						e.seen = true
+					}
+				case *ssa.Field:
+					if tagHasBound(structOf(x.X.Type()), x.Field) && (!listed || w.tainted(fn, x)) {
+						e.seen = true
+					}
 				case ssa.CallInstruction:
 					cc := x.Common()
 					if bi, ok := cc.Value.(*ssa.Builtin); ok {
@@ -701,6 +745,9 @@ func (w *world) evidence(root *ssa.Function) *allocEvidence {
 							note(cc.Args...)
 						}
 						continue
+					}
+					if w.helperChecks(fn, listed, x) {
+						e.seen = true
 					}
 					name := ""
 					if cc.IsInvoke() {
@@ -737,6 +784,153 @@ func (w *world) evidence(root *ssa.Function) *allocEvidence {
 	}
 	visit(root)
 	return e
+}
+
+// helperChecks reports whether the call hands an alloc value (or a struct that holds one) to a function of the module
+// that compares that parameter, or a field of it, in order or with min and max, and the result of the call is used
+// in a branch or is a number that flows on. It only makes a flow SEEN, never CLEAR: the helper may check anything.
+func (w *world) helperChecks(fn *ssa.Function, listed bool, c ssa.CallInstruction) bool {
+	cc := c.Common()
+	if cc.IsInvoke() {
+		return false
+	}
+	g := cc.StaticCallee()
+	if g == nil || len(g.Blocks) == 0 || len(cc.Args) != len(g.Params) || !w.moduleFn(g) {
+		return false
+	}
+	call, isVal := c.(ssa.Value) // go and defer have no result
+	if !isVal {
+		return false
+	}
+	for i, a := range cc.Args {
+		if !(!listed || w.tainted(fn, a)) {
+			continue
+		}
+		if paramCompared(g, g.Params[i]) && resultUsed(call) {
+			return true
+		}
+	}
+	return false
+}
+
+// paramCompared: the parameter, or a field read from it, is an operand of an ordered comparison or of min or max.
+func paramCompared(g *ssa.Function, par *ssa.Parameter) bool {
+	derived := map[ssa.Value]bool{par: true}
+	for changed, rounds := true, 0; changed && rounds < 8; rounds++ {
+		changed = false
+		for _, b := range g.Blocks {
+			for _, in := range b.Instrs {
+				if st, isSt := in.(*ssa.Store); isSt { // a parameter copied into a local
+					if derived[st.Val] && !derived[st.Addr] {
+						derived[st.Addr] = true
+						changed = true
+					}
+					continue
+				}
+				v, ok := in.(ssa.Value)
+				if !ok || derived[v] {
+					continue
+				}
+				from := ssa.Value(nil)
+				switch x := in.(type) {
+				case *ssa.Convert:
+					from = x.X
+				case *ssa.ChangeType:
+					from = x.X
+				case *ssa.Field:
+					from = x.X
+				case *ssa.FieldAddr:
+					from = x.X
+				case *ssa.UnOp:
+					if x.Op == token.MUL {
+						from = x.X
+					}
+				}
+				if from != nil && derived[from] {
+					derived[v] = true
+					changed = true
+				}
+			}
+		}
+	}
+	for _, b := range g.Blocks {
+		for _, in := range b.Instrs {
+			switch x := in.(type) {
+			case *ssa.BinOp:
+				switch x.Op {
+				case token.LSS, token.LEQ, token.GTR, token.GEQ:
+					if isIntegerType(x.X.Type()) && (derived[x.X] || derived[x.Y]) {
+						return true
+					}
+				}
+			case ssa.CallInstruction:
+				cc := x.Common()
+				name := ""
+				if bi, ok := cc.Value.(*ssa.Builtin); ok {
+					name = bi.Name()
+				} else if s := cc.StaticCallee(); s != nil && s.Pkg != nil && s.Pkg.Pkg.Path() == "math" {
+					name = strings.ToLower(s.Name())
+				}
+				if name == "min" || name == "max" {
+					for _, a := range cc.Args {
+						if derived[a] {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// resultUsed: the result of a call is used in a branch (through a negation, a comparison, a conversion or a phi), or
+// it is a number that something else reads.
+func resultUsed(call ssa.Value) bool {
+	var vals []ssa.Value
+	if _, tuple := call.Type().(*types.Tuple); tuple {
+		for _, r := range *call.Referrers() {
+			if ex, ok := r.(*ssa.Extract); ok {
+				vals = append(vals, ex)
+			}
+		}
+	} else {
+		vals = []ssa.Value{call}
+	}
+	var reach func(v ssa.Value, depth int) bool
+	reach = func(v ssa.Value, depth int) bool {
+		if depth > 4 || v.Referrers() == nil {
+			return false
+		}
+		for _, r := range *v.Referrers() {
+			switch x := r.(type) {
+			case *ssa.If:
+				return true
+			case *ssa.DebugRef:
+			case ssa.Value:
+				if isIntegerType(v.Type()) && depth == 0 {
+					return true // a number that something else reads
+				}
+				switch x.(type) {
+				case *ssa.UnOp, *ssa.BinOp, *ssa.Phi, *ssa.Convert, *ssa.ChangeType, *ssa.Extract:
+					if reach(x, depth+1) {
+						return true
+					}
+				}
+			case *ssa.Return, *ssa.Store, ssa.CallInstruction:
+				if isIntegerType(v.Type()) && depth == 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, v := range vals {
+		if reach(v, 0) {
+			return true
+		}
+	}
+	return false
 }
 
 // fieldKeyOf names the struct field a value is read from: a load of a field address or a field of a value.

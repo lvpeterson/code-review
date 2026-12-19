@@ -5,7 +5,7 @@ package taint
 // shape that used to be silent (SEEN or NONE now) beside the nearest correct shape (CLEAR, no flow).
 
 func allocCases() []ecase {
-	return append(append(allocBaseCases(), allocFix1Cases()...), allocK0Cases()...)
+	return append(append(append(allocBaseCases(), allocFix1Cases()...), allocK0Cases()...), allocFix3Cases()...)
 }
 
 func allocFix1Cases() []ecase {

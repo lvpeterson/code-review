@@ -43,6 +43,7 @@ _BOUND_TAG = re.compile(r"\b(?:max|lte|lt|min|gte|gt|len|oneof)=")
 _DEFAULT_MAX_BOUND = 1_000_000
 _max_bound_cache: list = []
 _MAX_DEPTH = 3
+_MAX_STEPS = 2000                  # proof steps for one sink, all readers together: past it, not proven
 
 def max_bound() -> int:
     """The table value ``alloc_max_bound``: the largest constant that counts as an upper bound."""
@@ -81,8 +82,10 @@ class AllocProver:
     """Bound proofs for one declaration. ``da`` is its DeclAnalyzer (constants, taint of leaves). A prover that reads
     a package function called from another one has ``subst`` (parameter name -> (calling prover, argument node))."""
 
-    def __init__(self, da, subst: dict | None = None, site: Node | None = None, depth: int = 0, stack: tuple = ()):
+    def __init__(self, da, subst: dict | None = None, site: Node | None = None, depth: int = 0, stack: tuple = (),
+                 steps: list | None = None):
         self.da = da
+        self.steps = steps if steps is not None else [0]      # shared with the readers of called functions
         self.subst = subst or {}
         self.site = site
         self.depth = depth
@@ -193,6 +196,9 @@ class AllocProver:
         return None
 
     def _local_const_value(self, name: str, depth: int) -> int | None:
+        e = self._decls().get(name) if name != "goto" else None
+        if e and e["n"]:
+            return None                          # the function also declares a variable of this name
         for x in self.da.nodes:
             if x.type == "const_spec" and any(_t(nm) == name for nm in x.children_by_field_name("name")):
                 names = [_t(nm) for nm in x.children_by_field_name("name")]
@@ -299,6 +305,7 @@ class AllocProver:
         """HARD when the value of ``expr`` read at ``at`` is proven small, WEAK when a limit check touches it, else
         NONE. ``self.big`` is the largest constant that such a check compares with when it is above the bound."""
         self.big = 0
+        self.steps[0] = 0
         if self.prove(expr, at)[0]:
             return HARD
         return WEAK if self.touched(expr) else NONE
@@ -311,6 +318,9 @@ class AllocProver:
         n = _par(expr)
         if n is None or depth > 6:
             return False, False
+        self.steps[0] += 1
+        if self.steps[0] > _MAX_STEPS:
+            return False, False                 # a chain of reads that grows too fast is not proven
         v = self.const_int(n)
         if v is not None:
             return v <= max_bound(), v >= 0
@@ -343,7 +353,7 @@ class AllocProver:
             if t in _SMALL:
                 return True, t in _UNSIGNED
             if t in ("int", "int64"):
-                return h, l
+                return h, h and l      # back to a signed type: not negative only when the value cannot wrap
             return False, t in _UNSIGNED
         fn = _par(n.child_by_field_name("function"))
         args = n.child_by_field_name("arguments")
@@ -371,9 +381,11 @@ class AllocProver:
         if sub is None or body is None or len(params) != len(alist) or "_" in params:
             return False, False
         callee = AllocProver(sub, {p: (self, a) for p, a in zip(params, alist)}, call, self.depth + 1,
-                             self.stack + (id(fn),))
+                             self.stack + (id(fn),), self.steps)
         hi = lo = False
         found = False
+        if any(x.type == "defer_statement" for x in self._descend(body)):
+            return False, False                  # a deferred closure may change the named result
         for x in self._descend(body):
             if x.type != "return_statement":
                 continue
@@ -564,6 +576,10 @@ class AllocProver:
                     add(*self._facts(cond, name, True))
                 elif alt is not None and _contains(alt, node):
                     add(*self._facts(cond, name, False))
+                init = par.child_by_field_name("initializer")
+                if init is not None and self.writes(init, name):
+                    # ``if n, err = f(); ..``: the write runs before the condition, nothing from before it holds
+                    return st["hi"], st["lo"], False
             elif t == "for_statement" and self.writes(par, name):
                 return st["hi"], st["lo"], False       # a loop that writes it: nothing from before it holds
             node = par

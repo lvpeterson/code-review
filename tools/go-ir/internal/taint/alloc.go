@@ -230,6 +230,12 @@ func (a *fa) applyLimitArg(c ssa.CallInstruction, id calleeID, row tables.Row, a
 		elems, lit = sliceElems(vv)
 	}
 	blk := c.(ssa.Instruction).Block()
+	// one clause that cannot be placed makes every clause unplaced: they could share one sink point
+	for _, ref := range refs {
+		if !ref.known {
+			lit = false
+		}
+	}
 	for _, ref := range refs {
 		if ref.known && lit && ref.idx < len(elems) {
 			pt := a.w.sinkPoint(a.fn, c, row, bitAlloc, id.api, ref.idx, vpos, id.stub)

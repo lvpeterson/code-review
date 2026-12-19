@@ -77,13 +77,16 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
   reaches it:
   CLEAR (no finding) only when the value is proven small: a constant from 0 to 1,000,000 (`alloc_max_bound` in the
   data file), `min(n, C)`, a value used where a comparison of THIS value with such a constant holds (`if n > C {
-  return }`, `if n <= C { use }`, `if n > C { n = C }`), a phi (join) where every path is proven, a conversion that
-  cannot change the value, a parameter of a function that is only called directly and whose every caller passes a
+  return }`, `if n <= C { use }`, `if n > C { n = C }`), a phi (join) where every path is proven (coming back to a phi that is
+  being judged is not a proof), a conversion that cannot change the value (a constant converted to another type counts
+  only when it is not negative and the type holds it), a parameter of a function that is only called directly and whose every caller passes a
   proven value, and the result of a package function whose every return is proven (`clamp(n)`, `clampTo(n, 100)`; at
   most 3 calls deep). Nothing else is proven: not a field, a load, arithmetic, or an interface value. SEEN (`REVIEW`,
   LOW, text "a limit check was seen but not proven"): not CLEAR, and a limit check is seen in a function on the way
   of the flow (an ordered comparison or `min`/`max` of the value, a field of the same struct type and name, a
-  `binding`/`validate` tag with a bound, a call named Validate, Check, Clamp, Normalize or Sanitize*). A check
+  `binding`/`validate` tag with a bound on a field the request filled, a call named Validate, Check, Clamp, Normalize or
+  Sanitize*, or a call of a function of the module, under any name, that compares that parameter (or a field of it) in
+  order or with `min`/`max` and whose result is used in a branch or flows on). A check
   against a constant above the maximum names it ("its bound is larger than the accepted maximum (N)"). NONE: no sign
   of a check: medium, definite in the helper, `REVIEW` from the front end. A query limit (not `make`) also needs a
   lower bound, because a negative limit means no limit in GORM and SQLite: a signed value with an upper bound only is
@@ -95,7 +98,7 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
   check or `min` directly on it, and to a package function whose every return is that; otherwise it grades SEEN or
   NONE the same way, and every flow it gives is `REVIEW`.
   Known gaps (the flow stays, so they cost noise, never a missed finding): a check made by a helper predicate
-  (`validate(n)`) is SEEN, a `switch` or `!(n <= C)` condition is SEEN in the front end, and a value that is
+  (`validate(n)`) is SEEN, and so is a comparison inside any helper that gets the value (one call deep), a `switch` or `!(n <= C)` condition is SEEN in the front end, and a value that is
   unsigned by type is not known to be unsigned by the front end.
 
 ## Object rules (`rules_object.py`)

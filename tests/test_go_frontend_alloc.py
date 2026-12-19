@@ -383,3 +383,86 @@ def test_a_limit_check_in_a_called_function_is_seen(tmp_path):
 def test_a_value_nobody_checks_is_none_even_with_other_comparisons(tmp_path):
     body = "\tm := 5\n\tif m > 100 {\n\t\treturn\n\t}\n\t_ = make([]byte, n)"
     assert [d for *_x, d in alloc_detail(tmp_path, body)] == [None]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Fix round 3: shapes that were silent or too clear. The same shapes are in tools/go-ir/internal/taint/alloc_fix3_test.go.
+
+
+def alloc_with(tmp_path, body, extra=""):
+    """Like alloc_detail, with package functions after the handler."""
+    src = PRE + body + "\n}\n" + extra + "\n"
+    base = src[: src.index(body)].count("\n")
+    (tmp_path / "main.go").write_text(src, encoding="utf-8")
+    return sorted((f["sink"]["line"] - base, f["via_unknown"], f["detail"]) for f in extract_flows(tmp_path)
+                  if f["class"] == "alloc")
+
+
+def test_a_write_in_the_if_initializer_is_not_a_default(tmp_path):
+    body = ("\tlimit := 20\n\tvar err error\n"
+            "\tif limit, err = strconv.Atoi(r.FormValue(\"limit\")); err == nil {\n\t\tgdb.Limit(limit)\n\t}")
+    got = alloc_detail(tmp_path, body)
+    assert got and all(det is None for _l, _v, det in got), got
+
+
+def test_a_write_in_the_if_initializer_with_an_else_branch(tmp_path):
+    body = ("\tlimit := 20\n\tvar err error\n"
+            "\tif limit, err = strconv.Atoi(r.FormValue(\"limit\")); err != nil {\n\t\treturn\n\t} else {\n"
+            "\t\tgdb.Limit(limit)\n\t}")
+    got = alloc_detail(tmp_path, body)
+    assert got and all(det is None for _l, _v, det in got), got
+
+
+def test_a_write_in_the_if_initializer_keeps_an_older_check_as_seen(tmp_path):
+    body = ("\tvar err error\n\tif err != nil || n > 100 {\n\t\treturn\n\t}\n"
+            "\tif n, err = strconv.Atoi(r.FormValue(\"m\")); err == nil {\n\t\t_ = make([]byte, n)\n\t}")
+    got = alloc_detail(tmp_path, body)
+    assert got and all(via and det == SEEN for _l, via, det in got), got
+
+
+def test_a_check_in_the_if_condition_after_an_initializer_write_still_proves(tmp_path):
+    body = ("\tvar err error\n"
+            "\tif n, err = strconv.Atoi(r.FormValue(\"m\")); err == nil && n <= 100 {\n\t\t_ = make([]byte, n)\n\t}")
+    assert alloc_detail(tmp_path, body) == []
+
+
+def test_a_signed_value_through_an_unsigned_type_is_not_known_to_be_non_negative(tmp_path):
+    body = "\tu := uint(n)\n\tm := int(u)\n\tif m > 100 {\n\t\tm = 100\n\t}\n\tgdb.Limit(m)"
+    got = alloc_detail(tmp_path, body)
+    assert got and all(via and det == NEG for _l, via, det in got), got
+
+
+def test_min_of_a_value_that_went_through_an_unsigned_type_is_not_non_negative(tmp_path):
+    got = alloc_detail(tmp_path, "\tgdb.Limit(min(int(uint(n)), 100))")
+    assert got and all(via and det == NEG for _l, via, det in got), got
+
+
+def test_an_unsigned_value_checked_and_converted_back_is_clear(tmp_path):
+    body = "\tu := uint(n)\n\tif u > 100 {\n\t\treturn\n\t}\n\tgdb.Limit(int(u))"
+    assert alloc_detail(tmp_path, body) == []
+
+
+def test_a_helper_with_a_deferred_closure_is_not_proven(tmp_path):
+    extra = "func namedD(n int) (out int) {\n\tdefer func() { out = n }()\n\treturn 5\n}\n"
+    got = alloc_with(tmp_path, "\t_ = make([]byte, namedD(n))", extra)
+    assert got and all(det is None for _l, _v, det in got), got
+    assert alloc_with(tmp_path, "\t_ = make([]byte, clamp(n))") == []
+
+
+def test_a_constant_of_an_inner_block_is_not_the_bound_of_a_variable_of_the_same_name(tmp_path):
+    body = ("\t{\n\t\tconst top = 100\n\t\t_ = top\n\t}\n\ttop, _ := strconv.Atoi(r.FormValue(\"m\"))\n"
+            "\tif n > top {\n\t\treturn\n\t}\n\t_ = make([]byte, n)")
+    got = alloc_detail(tmp_path, body)
+    assert got and all(via and det == SEEN for _l, via, det in got), got
+    ctl = "\tconst top = 100\n\tif n > top {\n\t\treturn\n\t}\n\t_ = make([]byte, n)"
+    assert alloc_detail(tmp_path, ctl) == []
+
+
+def test_forty_nested_min_max_steps_finish_quickly(tmp_path):
+    import time
+    lines = ["\tx0 := n"] + ["\tx%d := max(x%d, min(x%d, 100))" % (i, i - 1, i - 1) for i in range(1, 41)]
+    body = "\n".join(lines) + "\n\t_ = make([]byte, x40)"
+    t0 = time.time()
+    got = alloc_detail(tmp_path, body)
+    assert time.time() - t0 < 10, time.time() - t0
+    assert got, "the flow is kept when the proof is cut off"
