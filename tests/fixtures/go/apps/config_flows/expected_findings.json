@@ -14,6 +14,12 @@
  {
   "rule": "GO-CSRF-001",
   "file": "main.go",
+  "line": 111,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-CSRF-001",
+  "file": "main.go",
   "line": 126,
   "confidence": "REVIEW"
  },

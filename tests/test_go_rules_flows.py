@@ -249,6 +249,12 @@ def absent(got, rule, path):
     assert (rule, path) not in got, got[(rule, path)].description
 
 
+def no_form_finding(got, path):
+    """No finding about a form read: the route may carry the low REVIEW for a cookie POST that reads no form."""
+    f = got.get(("GO-CSRF-001", path))
+    assert f is None or f.title.startswith("Cookie-authenticated POST route reads no form"), f.description
+
+
 @pytest.fixture(autouse=True)
 def _clean():
     go_model.clear_cache()
@@ -359,11 +365,57 @@ def test_csrf_a_route_with_no_auth_is_not_reported(tmp_path):
     absent(got, "GO-CSRF-001", "/open/profile")
 
 
-def test_csrf_a_json_only_handler_is_not_reported(tmp_path):
+def test_csrf_a_json_only_handler_behind_a_cookie_login_is_a_low_review_not_the_form_finding(tmp_path):
     got = run(tmp_path, '''
         web := r.Group("/web")
         web.Use(sessionAuth())
         web.POST("/json", saveJSON)
+    ''')
+    f = got[("GO-CSRF-001", "/web/json")]
+    assert (f.severity, f.confidence) == ("low", "REVIEW")
+    assert "reads form values" not in f.description
+
+
+def test_csrf_a_bodyless_cookie_post_is_a_low_review(tmp_path):
+    got = run(tmp_path, '''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.POST("/logout", viewer)
+    ''')
+    f = got[("GO-CSRF-001", "/web/logout")]
+    assert (f.severity, f.confidence) == ("low", "REVIEW")
+    for word in ("text/plain", "Content-Type", "Origin", "SameSite"):
+        assert word in f.description, word
+
+
+def test_csrf_a_bearer_json_post_stays_silent(tmp_path):
+    got = run(tmp_path, '''
+        api := r.Group("/api")
+        api.Use(tokenAuth())
+        api.POST("/json", saveJSON)
+        api.POST("/none", viewer)
+    ''')
+    absent(got, "GO-CSRF-001", "/api/json")
+    absent(got, "GO-CSRF-001", "/api/none")
+
+
+def test_csrf_a_formless_cookie_post_with_csrf_middleware_stays_silent(tmp_path):
+    got = run(tmp_path, '''
+        safe := r.Group("/safe")
+        safe.Use(sessionAuth(), csrf.Middleware(csrf.Options{Secret: "x"}))
+        safe.POST("/json", saveJSON)
+        safe.POST("/none", viewer)
+    ''', imports=CSRF_IMPORT)
+    absent(got, "GO-CSRF-001", "/safe/json")
+    absent(got, "GO-CSRF-001", "/safe/none")
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+def test_csrf_a_formless_cookie_put_patch_delete_stays_silent(tmp_path, method):
+    got = run(tmp_path, f'''
+        web := r.Group("/web")
+        web.Use(sessionAuth())
+        web.{method}("/json", saveJSON)
     ''')
     absent(got, "GO-CSRF-001", "/web/json")
 
@@ -774,7 +826,7 @@ def test_des_one_finding_per_route_and_a_flow_route_behind_auth_still_counts(tmp
         web.POST("/password/reset", resetPassword)
     ''')
     assert conf(got, "GO-DES-001", "/web/password/reset") is None
-    absent(got, "GO-CSRF-001", "/web/password/reset")
+    no_form_finding(got, "/web/password/reset")
 
 
 # -- fixture apps ----------------------------------------------------------------------------------------------------------
@@ -1305,7 +1357,7 @@ def test_csrf_an_explicit_json_binding_is_not_a_form_read(tmp_path):
         web.Use(sessionAuth())
         web.POST("/p", saveExplicitJSON)
     ''', extra=PLAIN)
-    absent(got, "GO-CSRF-001", "/web/p")
+    no_form_finding(got, "/web/p")
 
 
 @pytest.mark.parametrize("framework", ["echo", "fiber"])
@@ -1822,7 +1874,7 @@ def test_csrf_a_call_known_not_to_read_a_form_keeps_a_json_handler_silent(tmp_pa
         web.Use(sessionAuth())
         web.POST("/p", saveDecoded)
     ''', extra=UNREAD_FORM % call)
-    absent(got, "GO-CSRF-001", "/web/p")
+    no_form_finding(got, "/web/p")
 
 
 # -- N8: a cookie by name only ----------------------------------------------------------------------------------------------
@@ -1965,7 +2017,7 @@ def test_csrf_a_project_function_called_unqualified_stays_read_by_the_caller(tmp
     ''', extra=UNREAD_FORM % "decodeBody(c.Request, &f)" + '''
 func decodeBody(r *http.Request, v any) error { return nil }
 ''')
-    absent(got, "GO-CSRF-001", "/web/p")
+    no_form_finding(got, "/web/p")
 
 
 # I2: a CSRF middleware whose config can skip routes, or cannot be read
@@ -2074,7 +2126,7 @@ def test_csrf_a_json_handler_that_passes_a_context_on_stays_silent_behind_a_cook
         web.Use(sessionAuth())
         web.POST("/p", {handler})
     ''', imports='\t"context"\n\t"database/sql"\n', extra=CTX_HANDLERS)
-    absent(got, "GO-CSRF-001", "/web/p")
+    no_form_finding(got, "/web/p")
 
 
 @pytest.mark.parametrize("sig,call", [("ctx *gin.Context", "render.Decode(ctx, &f)"), ("ctx echo.Context", "render.Decode(ctx, &f)"),

@@ -665,9 +665,12 @@ def _csrf_route(model: GoModel, rf: RouteFact, route: Route, verdict: AuthVerdic
     else:
         kind, resolved = "unknown", False
     forms = _forms(model, rf)
-    if forms == "no":
-        return None
     csrf, csrf_why = _csrf_state(model, entries, reasons)
+    if forms == "no":
+        if csrf == "none" and kind == "cookie" and resolved and verdict.state == "protected" and _methods(rf) == "yes" \
+                and rf.methods is not None and "POST" in {m.upper() for m in rf.methods}:
+            return _csrf_no_form(model, rf, route)
+        return None
     if csrf == "covered":
         return None
     why = _review_base(model, rf, route)
@@ -702,6 +705,21 @@ def _csrf_route(model: GoModel, rf: RouteFact, route: Route, verdict: AuthVerdic
             "`Origin` header."
             + (" It is REVIEW because " + "; ".join(why) + "." if why else "")),
         file=route.file, line=route.line, route=route, confidence=conf)
+
+
+def _csrf_no_form(model: GoModel, rf: RouteFact, route: Route) -> Finding:
+    """A POST behind a proven cookie login whose handler is read in full and reads no form: a page on another site can still send
+    it (no body, or JSON sent as ``text/plain``), unless the handler checks Content-Type, a custom header, Origin or SameSite."""
+    return Finding(
+        check_id="GO-CSRF-001", severity="low", title="Cookie-authenticated POST route reads no form and has no CSRF protection",
+        description=(
+            f"{_route_label(rf, route)} changes state, is authenticated by a cookie credential, reads no form values, and no CSRF "
+            "protection (gorilla/csrf, gin csrf, echo CSRF, fiber csrf, nosurf, http.CrossOriginProtection) is on its middleware "
+            "chain. A page on another site can still send this POST with the visitor's cookie: with no body, or with a JSON body "
+            "sent as `text/plain`, which a browser sends without a preflight. Check that the handler rejects any request whose "
+            "`Content-Type` is not `application/json`, requires a custom header, or checks the `Origin` header, or that the "
+            "session cookie is `SameSite=Strict` or `Lax`. It is REVIEW because the scanner does not read those checks."),
+        file=route.file, line=route.line, route=route, confidence=REVIEW)
 
 
 # -- GO-DES-001 ----------------------------------------------------------------------------------------------------------

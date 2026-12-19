@@ -666,7 +666,11 @@ of `limiters` (an import path matching every major version, or an import path, `
   also moves a chain with only `Verify` from `unknown` to `unprotected` in every auth rule (it only parses a token; accepted and
   pinned by a test). A limiter middleware of `watch.flows.limiters` is not a credential check; a project middleware that limits
   is a credential source of unknown kind. An `unknown` auth chain with a form read is `REVIEW`; with a handler read in full that
-  reads no form it is not reported. A call that is handed the request or the context and whose body is not read (`render.Decode(r,
+  reads no form it is not reported. A POST behind a proven cookie login (resolved by the type checker, no CSRF library on the
+  chain, nothing unresolved) whose handler is read in full and reads no form gets its own low `REVIEW` ("Cookie-authenticated
+  POST route reads no form and has no CSRF protection"): another site can send a POST with no body, or JSON as `text/plain`,
+  unless the handler checks `Content-Type`, a custom header, `Origin` or `SameSite`, which the scanner does not read. PUT, PATCH and DELETE
+  with no form read, bearer or header auth, and a route with CSRF middleware stay silent. A call that is handed the request or the context and whose body is not read (`render.Decode(r,
   &f)`, `httpx.Parse(r, &f)`) makes the form state `unknown`, except response writers, loggers, an argument that is only
   `r.Context()` and a name that holds a `context.Context` (declared so, or assigned from a request's `Context()` or fiber's
   `UserContext()`; a framework context such as `ctx *gin.Context`, and fiber's `c.Context()`, still carry the form). A call counts
@@ -702,9 +706,10 @@ of `limiters` (an import path matching every major version, or an import path, `
   `REVIEW` keeps `medium`.
 - Known gaps of GO-CSRF-001. Labels as under GO-RES-004 (**silent** or **verify by hand**). Checked by running the rule on
   front end facts marked as the helper gives them, or through both producers where the libraries have stubs ("both").
-  - silent (run through both producers): a cookie-authenticated route whose handler is read in full and reads no form: a
-    route with no body (an id in the path), or JSON bound with no Content-Type check (another site can send it as
-    `text/plain`). The rule needs a form read, so these routes get no finding.
+  - silent: a cookie-authenticated PUT, PATCH or DELETE whose handler is read in full and reads no form (a plain HTML form
+    cannot send these methods; a permissive CORS policy or a method override would make them forgeable), and a POST of the same
+    kind behind a cookie that is not proven (an `unknown` auth chain, HTTP Basic, an auth middleware the type checker did not
+    resolve). A proven cookie POST gets the low `REVIEW` described above.
   - silent: a lookup string joined from a literal and an expression (`"header:Authorization," + x`) reads only the first
     literal, so a cookie source after it is missed. A config wrapped in a helper that sets the credential source
     (`echojwt.WithConfig(withCookie(echojwt.Config{...}))`) reads as the plain config, and so gets the header default.
