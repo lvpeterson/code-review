@@ -95,14 +95,16 @@ the flow:
 - `limit_arg` (class `alloc`: database/sql, sqlx, pgx, gorm `Raw`/`Exec`): `query_arg` is the SQL text and `args` the
   variadic arguments after it. The flow applies only to the argument that lines up with a `LIMIT ?` or `LIMIT $n`
   of a constant query (a literal row count, `LIMIT ALL` and a query without LIMIT give none); a LIMIT whose position
-  cannot be told keeps every argument with `via_unknown`. Bounds have three levels (see GO-RES-004 in
-  `languages/go/README.md`): a PROVEN constant UPPER bound (at most `alloc_max_bound`, 1,000,000) cleans the `alloc`
-  class (`if n > C {return}`, `n = C`, `min(n, C)`, a struct field checked the same way), and so does a lower bound
-  where a query limit needs one; any other evidence of a bound (not a constant, too large, a narrowed or converted
-  value, a field whose address escaped, a binding tag) leaves the flow at review with `detail`
-  `alloc_bound_seen` (`alloc_negative_limit` when only the lower bound is missing); `strconv.Atoi` does not clean
-  `alloc`. A field analysis that runs out of passes starts from "not bounded" and the function is reported as
-  limited.
+  cannot be told keeps every argument with `via_unknown`. The `alloc` class
+  is solved on its own: `run` makes two solves over the same SSA. The main solve cleans `alloc` at every source and has
+  no alloc sink; the alloc solve has only alloc sinks and the `alloc` bit, with every other class cleaned at the
+  source, and its flows are merged in the stable order (`limited_functions` is the union; a stop of the alloc solve
+  keeps the flows of the main one). The grade is decided at the sink from the SSA value (see GO-RES-004 in
+  `languages/go/README.md`, `internal/taint/alloc_prove.go`): CLEAR when it is proven small (no flow), SEEN when a
+  limit check was seen on the way (`detail` `alloc_bound_seen`, `alloc_bound_large:<N>` for a constant above
+  `alloc_max_bound`, `alloc_negative_limit` when only the lower bound of a query limit is missing; low severity,
+  REVIEW), else NONE. `strconv.Atoi` does not clean `alloc`. In the alloc solve a module closure passed to a function
+  without a body counts as called there with its captured values.
   `make` (length, capacity, map reserve, channel size) is an `alloc` sink handled in the engine, api `make`.
 - `shell_aware` (`os/exec`): never removes a flow; `detail: "shell"` when the program is `sh`, `bash`, `cmd`,
   `powershell` or `pwsh` and a non-constant argument follows a constant `-c`, `/c` or `-Command`.

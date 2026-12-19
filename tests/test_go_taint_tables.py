@@ -45,6 +45,9 @@ def _key(r):
 
 
 FIBER = "github.com/gofiber/fiber"
+# v1 names the option types FindOptions and CountOptions, v2 FindOptionsBuilder and CountOptionsBuilder: the alloc rows
+# of this package carry max_major 1 or min_major 2 so that each driver version only sees rows that name a real type
+MONGO_OPTIONS = "go.mongodb.org/mongo-driver/mongo/options"
 
 
 def _rng(r):
@@ -64,6 +67,8 @@ def call_path(r):
     n = r.get("min_major")
     if not n:
         return r["pkg"]
+    if r["pkg"] == MONGO_OPTIONS:
+        return "go.mongodb.org/mongo-driver/v2/mongo/options"
     assert r["pkg"] == FIBER or r["pkg"].startswith(FIBER + "/"), r
     return "%s/v%d%s" % (FIBER, n, r["pkg"][len(FIBER):])
 
@@ -719,6 +724,9 @@ def test_version_limits_in_the_catalog_are_only_on_fiber_rows():
                 assert lim in ((True, False), (False, True)), (sec, r)
                 assert r.get("min_major") in (None, 3) and r.get("max_major") in (None, 2), (sec, r)
                 assert not any(is_version_element(p) for p in r["pkg"].split("/")), (sec, r)
+            elif r["pkg"] == MONGO_OPTIONS and sec == "sinks" and r["class"] == "alloc":
+                assert lim in ((True, False), (False, True)), (sec, r)
+                assert r.get("min_major") in (None, 2) and r.get("max_major") in (None, 1), (sec, r)
             else:
                 assert lim == (False, False), (sec, r)
 

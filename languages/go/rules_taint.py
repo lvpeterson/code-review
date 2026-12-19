@@ -9,8 +9,8 @@ GO-LOG-001        log injection
 GO-DESER-001      unsafe deserialization
 GO-CONSUME-001    a value read from an outbound call reaches a sql, command, path, redirect or
                   template sink
-GO-RES-004        a request number reaches a query limit or an allocation size with no proven upper
-                  bound (class alloc: gorm Limit, mongo SetLimit, a SQL LIMIT placeholder, make)
+GO-RES-004        a request number reaches a query limit or an allocation size that is not proven small
+                  (class alloc: gorm Limit, mongo SetLimit, a SQL LIMIT placeholder, make)
 
 `object_id` and `model_write` flows belong to the object rules. A flow of an unknown class (from a
 newer helper) is never dropped silently: the owner adds a note.
@@ -65,6 +65,12 @@ def _finding(model: GoModel, sel: fl.Selected, route: Route | None) -> Finding |
         what = f"A value read from an outbound call (database, HTTP client or similar) reaches {_CONSUME_CLASSES[f.cls]}."
     elif f.cls in _RULES:
         rid, sev, title, how = _RULES[f.cls]
+        if f.cls == "alloc" and (f.detail or "").startswith(("alloc_bound_seen", "alloc_bound_large",
+                                                              "alloc_negative_limit")):
+            sev = "low"                  # a limit check was seen: only the proof is missing
+            how = "is used as an allocation size or a query limit; a limit check was seen but not proven"
+            if f.detail == "alloc_negative_limit":
+                how = "is used as a query limit; only its lower bound is missing"
         what = f"A request value {how}."
         if f.source.kind == "unproven":
             what = f"A value {how}; where it came from could not be determined."

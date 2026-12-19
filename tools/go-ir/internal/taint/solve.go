@@ -45,6 +45,8 @@ type Flow struct {
 	ViaUnknown bool
 	// Detail is a reason the engine itself gives (see detailAllocSeen); the sink condition may add its own.
 	Detail string
+	// pt is the sink point of an alloc flow, for the grade that is given after the solve.
+	pt *SinkPoint
 
 	// When is the sink condition of the catalog row (Task 7 applies it); Row is the row itself.
 	When string
@@ -108,6 +110,8 @@ type budgetPanic struct{}
 type hooks struct {
 	// beforeAnalyze runs before each function is analysed (n counts from 1).
 	beforeAnalyze func(fn *ssa.Function, n int)
+	// beforeAnalyzeAlloc is the same for the alloc solve.
+	beforeAnalyzeAlloc func(fn *ssa.Function, n int)
 }
 
 type siteInfo struct {
@@ -155,10 +159,14 @@ type world struct {
 	ptrPathCache map[types.Type][]string
 	anchored     map[string]bool
 	globalInit   map[*ssa.Global]ssa.Value
-	clampMemo    map[clampKey]ClassSet
-	storeMemo    map[storeKey]bool
-	fvMemo       map[fvKey]ClassSet
-	closureSites map[*ssa.Function][]*ssa.MakeClosure
+	// alloc is true in the solve of the alloc class (see Run): only alloc sinks, and a label is cleaned for every
+	// other class at its source. In the main solve it is the other way round.
+	alloc bool
+	ix    *allocIndex
+	evid  map[*ssa.Function]*allocEvidence
+	// apaths holds the hops of every way an alloc flow was found (see recordPath).
+	apaths map[flowKey][]allocPath
+	spans  map[string][]fnSpan
 
 	modPkgs map[*types.Package]bool
 	nodes   []*ssa.Function
@@ -202,7 +210,57 @@ func run(r *ssair.Result, t *tables.Tables, b Budget, h hooks) *Result {
 	res.Flows = w.sortedFlows(w.flows)
 	res.ObjectFlows = w.sortedFlows(w.objFlows)
 	res.Limited = w.limited()
+	// The alloc class has a solve of its own over the same SSA, so its labels never split the labels of the other
+	// classes (see bitAlloc). What it stops on does not touch the flows of the main solve.
+	aw := newWorld(r, t, b, hooks{beforeAnalyze: h.beforeAnalyzeAlloc})
+	aw.alloc = true
+	aw.solve()
+	aw.finishAlloc()
+	res.Flows = mergeFlows(res.Flows, aw.sortedFlows(aw.flows))
+	res.Limited = mergeLimitedFns(res.Limited, aw.limited())
+	if res.Panic == "" {
+		res.Panic = aw.panicText
+	}
 	return res
+}
+
+// mergeFlows adds the flows of the alloc solve to those of the main solve in the order of cmpFlow.
+func mergeFlows(main, alloc []Flow) []Flow {
+	if len(alloc) == 0 {
+		return main
+	}
+	out := append(append(make([]Flow, 0, len(main)+len(alloc)), main...), alloc...)
+	sort.SliceStable(out, func(i, j int) bool { return cmpFlow(&out[i], &out[j]) < 0 })
+	return out
+}
+
+// mergeLimitedFns is the union of the functions either solve could not finish; the main solve's reason wins.
+func mergeLimitedFns(main, alloc []facts.LimitedFunction) []facts.LimitedFunction {
+	seen := map[string]bool{}
+	for _, l := range main {
+		seen[l.Function+"|"+l.File] = true
+	}
+	var extra []facts.LimitedFunction
+	for _, l := range alloc {
+		if !seen[l.Function+"|"+l.File] {
+			extra = append(extra, l)
+		}
+	}
+	if len(extra) == 0 {
+		return main
+	}
+	out := append(append([]facts.LimitedFunction{}, main...), extra...)
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		if a.StartLine != b.StartLine {
+			return a.StartLine < b.StartLine
+		}
+		return a.Function < b.Function
+	})
+	return out
 }
 
 func firstLine(rec any) string { return strings.SplitN(fmt.Sprint(rec), "\n", 2)[0] }
@@ -602,6 +660,16 @@ func (w *world) declPoint(fn *ssa.Function) (*string, *int) {
 	return idp, clp
 }
 
+// baseClean is what a new label is cleaned for. The main solve has no alloc class; the alloc solve has only that
+// class (a label never splits on the bits of the other solve, which keeps the label sets of each as small as the
+// classes it follows).
+func (w *world) baseClean() ClassSet {
+	if w.alloc {
+		return allClasses &^ bitAlloc
+	}
+	return bitAlloc
+}
+
 func (w *world) sourceLabel(kind, api string, in ssa.Instruction, fn *ssa.Function, name *string, stub bool, row tables.Row) *Label {
 	file, line, col := w.point(in.Pos())
 	key := fmt.Sprintf("s|%s|%s|%s:%d:%d|", kind, api, file, line, col)
@@ -609,12 +677,12 @@ func (w *world) sourceLabel(kind, api string, in ssa.Instruction, fn *ssa.Functi
 		key += *name
 	}
 	if o, ok := w.origins[key]; ok {
-		return &Label{Origin: o, Stub: stub}
+		return &Label{Origin: o, Stub: stub, Cleaned: w.baseClean()}
 	}
 	fid, cl := w.declPoint(fn)
 	o := w.intern(&Origin{Kind: OriginSource, SourceKind: kind, API: api, Name: name, File: file, Line: line, Col: col,
 		Function: fid, ClosureLine: cl, key: key, At: in, ObjectID: row.ObjectID, Bind: strings.HasPrefix(row.Yields, "arg:")})
-	return &Label{Origin: o, Stub: stub}
+	return &Label{Origin: o, Stub: stub, Cleaned: w.baseClean()}
 }
 
 // namedOrigin returns the origin of a source read by a constant key: the same source, with the key as its name.
@@ -683,6 +751,9 @@ func (w *world) addFlow(l *Label, pt *SinkPoint) {
 		return
 	}
 	k := flowKey{l.Origin, pt}
+	if pt.Bit == bitAlloc {
+		w.recordPath(k, l)
+	}
 	store := w.flows
 	if pt.Bit == bitObjectID || pt.Bit == bitModelWrite {
 		store = w.objFlows
@@ -691,7 +762,7 @@ func (w *world) addFlow(l *Label, pt *SinkPoint) {
 	if old != nil {
 		better := false
 		switch {
-		case old.ViaUnknown != (l.ViaUnknown || allocReview(l, pt)):
+		case old.ViaUnknown != l.ViaUnknown:
 			better = old.ViaUnknown
 		case (old.Resolution == "name") != (l.Stub || pt.Stub):
 			better = old.Resolution == "name"
@@ -720,12 +791,7 @@ func (w *world) addFlow(l *Label, pt *SinkPoint) {
 		f.Resolution = "name"
 	}
 	if pt.Bit == bitAlloc {
-		switch {
-		case l.Cleaned&bitAlloc != 0: // the upper bound holds; the lower bound of a query limit does not
-			f.ViaUnknown, f.Detail = true, detailAllocNegative
-		case l.Cleaned&bitAllocBound != 0:
-			f.ViaUnknown, f.Detail = true, detailAllocSeen
-		}
+		f.pt = pt
 	}
 	for _, h := range l.hops.forward() {
 		f.Hops = append(f.Hops, facts.Hop{File: h.file, Line: h.line, Note: h.note})
@@ -1019,6 +1085,11 @@ func (w *world) buildGraph() {
 						if _, seen := w.nodeIdx[f]; !seen {
 							w.nodeIdx[f] = -1
 							queue = append(queue, f)
+						}
+						if w.alloc {
+							// a closure given to a call without a body counts as called there (closureArgs): it is
+							// solved before the function that makes it
+							out = append(out, f)
 						}
 					}
 				}

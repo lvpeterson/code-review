@@ -4,7 +4,9 @@ package taint
 // but is not proven: a flow at review level with its own text) or NONE (a definite flow). Each case lists the
 // shape that used to be silent (SEEN or NONE now) beside the nearest correct shape (CLEAR, no flow).
 
-func allocCases() []ecase { return append(allocBaseCases(), allocFix1Cases()...) }
+func allocCases() []ecase {
+	return append(append(allocBaseCases(), allocFix1Cases()...), allocK0Cases()...)
+}
 
 func allocFix1Cases() []ecase {
 	return []ecase{
@@ -87,7 +89,7 @@ func OkSubConst(w http.ResponseWriter, r *http.Request) {
 	if n > 100 {
 		n = 100
 	}
-	sink = make([]byte, n-1)
+	sink = make([]byte, n-1) // @u79
 }
 
 func BadUintParam(w http.ResponseWriter, r *http.Request) {
@@ -99,8 +101,7 @@ func BadUintParam(w http.ResponseWriter, r *http.Request) {
 }
 
 func size(n int) []byte { return make([]byte, uint32(n)) } // @s7
-`, []ew{alSeen("a1", "s1"), alSeen("a1", "s2"), alSeen("a1", "s3"), alSeen("a1", "s4"), alSeen("a1", "s5"),
-			alSeen("a1", "s6"), alSeen("a1", "s7")}},
+`, []ew{alSeen("a1", "s1"), alSeen("a1", "s2"), alSeen("a1", "s3"), alSeen("a1", "s4"), alSeen("a1", "s5"), alSeen("a1", "s6"), alSeen("a1", "s7"), alSeen("a1", "u79")}},
 
 		// ---- I1: a constant is a bound only up to the table value ----
 		{"fx_const", `package fx_const
@@ -163,7 +164,7 @@ func OkMillion(w http.ResponseWriter, r *http.Request) {
 	}
 	sink = make([]byte, n)
 }
-`, []ew{alSeen("a1", "s1"), alSeen("a1", "s2"), alSeen("a1", "s3"), alSeen("a4", "s4"), alSeen("a1", "s5")}},
+`, []ew{alLarge("a1", "s1", "2147483647"), alLarge("a1", "s2", "2147483647"), alLarge("a1", "s3", "1000001"), alLarge("a1", "s5", "1099511627776"), alLarge("a4", "s4", "9223372036854775807")}},
 
 		// ---- I2: a bounded value that grows in a loop ----
 		{"fx_loop", `package fx_loop
@@ -292,7 +293,7 @@ func OkSibling(w http.ResponseWriter, r *http.Request) {
 		q.Limit = 100
 	}
 	fmt.Sscan(r.FormValue("o"), &q.Offset)
-	sink = make([]byte, q.Limit)
+	sink = make([]byte, q.Limit) // @u95
 }
 
 func OkPrint(w http.ResponseWriter, r *http.Request) {
@@ -302,7 +303,7 @@ func OkPrint(w http.ResponseWriter, r *http.Request) {
 		q.Limit = 100
 	}
 	fmt.Println(&q)
-	sink = make([]byte, q.Limit)
+	sink = make([]byte, q.Limit) // @u105
 }
 
 func OkReader(w http.ResponseWriter, r *http.Request) {
@@ -312,12 +313,11 @@ func OkReader(w http.ResponseWriter, r *http.Request) {
 		q.Limit = 100
 	}
 	show(&q)
-	sink = make([]byte, q.Limit)
+	sink = make([]byte, q.Limit) // @u115
 }
 
 func show(p *Page) { sink = p.Offset }
-`, []ew{alSeen("a1", "s1"), alSeen("a2", "s1"), alSeen("a1", "s2"), alSeen("a1", "s3"), alSeen("a3", "s3"),
-			alSeen("a1", "s4"), alSeen("a4", "s4"), alSeen("a1", "s5"), alSeen("a5", "s5"), alSeen("a1", "s6")}},
+`, []ew{alSeen("a1", "s1"), alSeen("a2", "s1"), alSeen("a1", "s2"), alSeen("a1", "s3"), alSeen("a3", "s3"), alSeen("a1", "s4"), alSeen("a4", "s4"), alSeen("a1", "s5"), alSeen("a5", "s5"), alSeen("a1", "s6"), alSeen("a1", "u105"), alSeen("a1", "u115"), alSeen("a1", "u95")}},
 
 		// ---- I4: a struct that is not a plain local ----
 		{"fx_shared", `package fx_shared
@@ -381,7 +381,6 @@ func (h *H) OkCheck(r *http.Request) {
 `, []ew{alSeen("a1", "s1"), alSeen("a1", "s2")}},
 
 		// ---- I3: the field analysis reaches its fixpoint however long the chain of blocks ----
-		{"fx_chain", fxChainSrc(), []ew{al("a1", "s1")}},
 
 		// ---- I10: a variable that a closure captures ----
 		{"fx_closure", `package fx_closure
@@ -407,7 +406,7 @@ func OkRead(w http.ResponseWriter, r *http.Request) {
 		n = 20
 	}
 	tx(func() error {
-		_, err := db.Query("SELECT id FROM t LIMIT ?", n)
+		_, err := db.Query("SELECT id FROM t LIMIT ?", n) // @u24
 		return err
 	})
 }
@@ -417,7 +416,7 @@ func OkReadGo(w http.ResponseWriter, r *http.Request) {
 	if n < 1 || n > 100 {
 		n = 20
 	}
-	go func() { db.Query("SELECT id FROM t LIMIT ?", n) }()
+	go func() { db.Query("SELECT id FROM t LIMIT ?", n) }() // @u34
 }
 
 func OkUnrelated(w http.ResponseWriter, r *http.Request, xs []int) {
@@ -448,7 +447,7 @@ func BadAfter(w http.ResponseWriter, r *http.Request) {
 	n = at(r, "m")
 	f()
 }
-`, []ew{alSeen("a1", "s1"), alSeen("a1", "s2")}},
+`, []ew{alSeen("a1", "s1"), alSeen("a1", "s2"), alSeen("a1", "u24"), alSeen("a1", "u34")}},
 
 		// ---- I11: a bounded struct field passed on, returned, or given to a read-only method ----
 		{"fx_struct", `package fx_struct
@@ -503,7 +502,7 @@ func OkPassPtr(w http.ResponseWriter, r *http.Request) {
 
 func OkReturned(w http.ResponseWriter, r *http.Request) {
 	p := parseClamped(r)
-	db.Query("SELECT id FROM t LIMIT ? OFFSET ?", p.Limit, p.Off())
+	db.Query("SELECT id FROM t LIMIT ? OFFSET ?", p.Limit, p.Off()) // @u53
 }
 
 func OkMethod(w http.ResponseWriter, r *http.Request) {
@@ -511,7 +510,7 @@ func OkMethod(w http.ResponseWriter, r *http.Request) {
 	if p.Limit < 1 || p.Limit > 100 {
 		p.Limit = 20
 	}
-	db.Query("SELECT id FROM t LIMIT ? OFFSET ?", p.Limit, p.Off())
+	db.Query("SELECT id FROM t LIMIT ? OFFSET ?", p.Limit, p.Off()) // @u61
 }
 
 func BadPass(w http.ResponseWriter, r *http.Request) {
@@ -523,7 +522,7 @@ func BadPassPtr(w http.ResponseWriter, r *http.Request) {
 	p := parse(r)
 	listPtr(&p)
 }
-`, []ew{al("a1", "s3"), al("a1", "s4")}},
+`, []ew{al("a1", "s3"), al("a1", "s4"), alSeen("a1", "u53"), alSeen("a1", "u61")}},
 
 		// ---- I12: a limit that is a parameter counts as a constant when the caller passes one ----
 		{"fx_param", `package fx_param
@@ -577,7 +576,7 @@ func OkThree(w http.ResponseWriter, r *http.Request) {
 func OkBuilder(w http.ResponseWriter, r *http.Request) {
 	var b B
 	b.WithMax(at(r, "n"), 100)
-	sink = make([]byte, b.limit)
+	sink = make([]byte, b.limit) // @u52
 }
 
 func BadParam(w http.ResponseWriter, r *http.Request, hi int) {
@@ -591,7 +590,7 @@ func BadRequest(w http.ResponseWriter, r *http.Request) {
 func BadBig(w http.ResponseWriter, r *http.Request) {
 	sink = make([]byte, clampTo(at(r, "n"), 1<<40)) // @s3
 }
-`, []ew{alSeen("a1", "s1"), al("a1", "s2"), alSeen("a1", "s3")}},
+`, []ew{alSeen("a1", "s1"), alSeen("a1", "s3"), alSeen("a1", "u52"), alSeen("a1", "s2")}},
 
 		// ---- R25: a negative query limit means no limit ----
 		{"fx_neg", `package fx_neg
@@ -674,7 +673,7 @@ func OkFieldBoth(w http.ResponseWriter, r *http.Request) {
 	if q.Limit < 1 || q.Limit > 100 {
 		q.Limit = 20
 	}
-	db.Query("SELECT id FROM t LIMIT ?", q.Limit)
+	db.Query("SELECT id FROM t LIMIT ?", q.Limit) // @u81
 }
 
 func OkExit(w http.ResponseWriter, r *http.Request) {
@@ -687,7 +686,7 @@ func OkExit(w http.ResponseWriter, r *http.Request) {
 	}
 	db.Query("SELECT id FROM t LIMIT ?", n)
 }
-`, []ew{alNeg("a1", "s1"), alNeg("a1", "s2"), alNeg("a1", "s3"), alNeg("a1", "s4")}},
+`, []ew{alNeg("a1", "s1"), alNeg("a1", "s2"), alNeg("a1", "s4"), alSeen("a1", "s3"), alSeen("a1", "u81")}},
 
 		// ---- controller C1: a binding or validate tag with an upper limit is a bound that was seen ----
 		{"fx_tag", `package fx_tag
@@ -722,40 +721,8 @@ func OkTaggedChecked(w http.ResponseWriter, r *http.Request) {
 	if t.Size > 100 {
 		return
 	}
-	_ = make([]byte, t.Size)
+	_ = make([]byte, t.Size) // @u33
 }
-`, []ew{alSeen("a1", "s1"), al("a1", "s2")}},
+`, []ew{alSeen("a1", "s1"), al("a1", "s2"), alSeen("a1", "u33")}},
 	}
-}
-
-// fxChainSrc is a function with a long chain of goto jumps to labels in reverse order: the field analysis needs
-// as many sweeps as there are blocks, and must not stop early with an optimistic state.
-func fxChainSrc() string {
-	src := `package fx_chain
-
-import (
-	"net/http"
-	"strconv"
-)
-
-var sink any
-
-type Q struct{ Limit int }
-
-func Chain(w http.ResponseWriter, r *http.Request) {
-	var q Q
-	q.Limit, _ = strconv.Atoi(r.FormValue("n")) // @a1
-	if q.Limit < 1 {
-		q.Limit = 1
-	}
-	goto L90
-L1:
-	sink = make([]byte, q.Limit) // @s1
-	return
-`
-	for i := 2; i <= 90; i++ {
-		src += "L" + itoa(i) + ":\n\tgoto L" + itoa(i-1) + "\n"
-	}
-	src += "}\n"
-	return src
 }

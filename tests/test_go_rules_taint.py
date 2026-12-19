@@ -210,6 +210,18 @@ def test_alloc_flow_is_review_when_the_sink_or_the_bound_is_not_proven(tmp_path,
     assert x.check_id == "GO-RES-004" and x.confidence == "REVIEW" and "REVIEW" in x.description
 
 
+@pytest.mark.parametrize("detail, words", [
+    ("alloc_bound_seen", "a limit check was seen for this value but it was not proven"),
+    ("alloc_bound_large:2147483647", "larger than the accepted maximum (2147483647)"),
+    ("alloc_negative_limit", "only the lower bound is missing"),
+])
+def test_alloc_flow_with_a_seen_check_is_low_review_and_does_not_say_no_upper_bound(tmp_path, detail, words):
+    install(tmp_path, [flow("alloc", sink_api="make", detail=detail, via_unknown=True)])
+    [x] = taint(run(tmp_path))
+    assert (x.check_id, x.severity, x.confidence) == ("GO-RES-004", "low", "REVIEW")
+    assert "no upper bound" not in x.description and words in x.description, x.description
+
+
 def test_every_flow_of_the_degraded_front_end_is_review_for_alloc(tmp_path):
     install(tmp_path, [flow("alloc", sink_api="make", resolution="name")], degraded="front end only")
     [x] = taint(run(tmp_path))

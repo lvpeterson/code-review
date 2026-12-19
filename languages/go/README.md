@@ -65,44 +65,38 @@ outbound call reaches a SQL, command, path, redirect or template sink). A flow i
 by name, passes through a call that could not be analysed, has an unproven source, an unknown content type,
 or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 and IDOR-001 are gone from Go.
 
-- **GO-RES-004** (medium; Web 2025 / 2021 / API: A06 / A04 / API4, API tag on an API surface) -- a request number is
-  used as a query limit or an allocation size and no UPPER bound is proven for it (flow class `alloc`). Sinks: gorm
-  `Limit`, mongo `SetLimit` (`FindOptions`, `CountOptions` and their builders), squirrel `Limit`, the argument that
-  lines up with `LIMIT ?` or `LIMIT $n` (also MySQL `LIMIT off, count`) in a CONSTANT query passed to `database/sql`,
-  sqlx, pgx or gorm `Raw`/`Exec` (a value bound to another placeholder is not reported; a LIMIT whose position cannot
-  be worked out, such as a named parameter or an argument list passed on with `...`, keeps every argument at
-  `REVIEW`), and the length, capacity, map reserve or channel size of `make`. `strconv.Atoi` and `ParseInt` keep the
-  taint (a number is exactly what is wrong here), and so do conversions (`int64(n)`) and arithmetic (`n*size`,
-  `(page-1)*limit`). `len(x)` of data already in memory is not a request value, so `make([]T, len(items))` is not
-  reported. Every sink value gets one of three outcomes. CLEAR (no finding): an upper bound is PROVEN at the sink, on
-  every path, for a constant C of at most 1,000,000 (`alloc_max_bound` in the data file), in one of these shapes:
-  `if n > C { return }` (or an exit that is resolved: panic, `os.Exit`, `log.Fatal*`, `continue`, `break`; `goto` is
-  not an exit), `if n <= C { use }`, the else branch of `if n > C`, `if n > C { n = C }`, `n = C`, `min(n, C)` as
-  assignment or argument, a clamp helper of the package whose parameters are not reassigned (`clamp(n)`,
-  `clampTo(n, 100)`; a limit parameter counts as a constant when every caller passes one), a struct field checked or
-  clamped the same way (a pointer to the field or its struct that reaches a call after the check, or a store through
-  an alias, ends the proof), a closure that only reads the value, and the measures `len`, `cap`, `strings.Count`,
-  `utf8.RuneCountInString` and the like. The proof holds only for a plain local of one scope: a name declared twice
-  in the function, a `&x`, a closure that assigns it or a `goto` lowers it to SEEN. SEEN (`REVIEW`, medium, the text
-  "a limit check was seen but not proven"): any other upper-bound evidence: a bound that is not a constant and not
-  request controlled (`cfg.MaxLimit`), a constant above 1,000,000 or `math.MaxInt32`, a check on a narrowed value
-  (`int8(n) > 100`), a value that may have been changed after the check or that grows in a loop, a conversion from a
-  signed to an unsigned type, `-n`, `^n`, `100-n` or `a-b` (a negative value turns into a huge one) unless a lower
-  bound is proven, and a numeric struct field with a `binding` or `validate` tag with `max`, `lte`, `lt`, `len`,
-  `eq` or `oneof` (the tag is never taken as proof). NONE: no evidence at all, a definite finding in the helper and
-  `REVIEW` from the front end. When in doubt between CLEAR and SEEN the answer is SEEN. A query limit (gorm `Limit`,
-  mongo `SetLimit`, squirrel `Limit`, a SQL `LIMIT` argument; not `make`) also needs a lower bound, because a
-  negative limit means no limit in GORM and SQLite: a signed value with an upper bound only is `REVIEW` with the text
-  "a negative limit means no limit in GORM and SQLite". The lower bound is `n < 1`, `n <= 0`, `max(n, C)`, an
-  unsigned type or a `ParseUint` result. No proof comes from a lower bound alone, an equality test, a check whose
-  violating branch only logs and falls through, a check on another variable, a check after the sink, or a bound that
-  the request controls. The helper
-  and the front end give the same result in one function; every front end flow is `REVIEW`. Known gaps (the flow
-  stays, so they cost noise, never a missed finding): a check made by a helper predicate (`validate(n)`), validator
-  `LIMIT %d` built with `Sprintf` (that is SQL injection, GO-INJ-001), a bound
-  written with `%` or `&`, a `switch` that clamps, and (front end only) a clamp inside a method. Assumed, not proven:
-  a call that is not handed the struct does not change a bounded field, and a variable captured by a closure is not
-  changed between the check and the closure's call.
+- **GO-RES-004** (medium, low where a limit check was seen; Web 2025 / 2021 / API: A06 / A04 / API4, API tag on an API
+  surface) -- a request number is used as a query limit or an allocation size that is not proven small (flow class
+  `alloc`). Sinks: gorm `Limit`, mongo `SetLimit` (`FindOptions`, `CountOptions` and their builders), squirrel `Limit`,
+  the argument that lines up with `LIMIT ?` or `LIMIT $n` (also MySQL `LIMIT off, count`) in a CONSTANT query passed to
+  `database/sql`, sqlx, pgx or gorm `Raw`/`Exec` (a value bound to another placeholder is not reported; a LIMIT whose
+  position cannot be worked out keeps every argument at `REVIEW`), and the length, capacity, map reserve or channel
+  size of `make`. `strconv.Atoi`, conversions and arithmetic keep the taint; `len(x)` of data in memory is not a
+  request value. The `alloc` class is solved on its own, by a second pass over the same code; it never changes the
+  result of any other class. Each sink value gets one of three grades, decided AT THE SINK from the value that
+  reaches it:
+  CLEAR (no finding) only when the value is proven small: a constant from 0 to 1,000,000 (`alloc_max_bound` in the
+  data file), `min(n, C)`, a value used where a comparison of THIS value with such a constant holds (`if n > C {
+  return }`, `if n <= C { use }`, `if n > C { n = C }`), a phi (join) where every path is proven, a conversion that
+  cannot change the value, a parameter of a function that is only called directly and whose every caller passes a
+  proven value, and the result of a package function whose every return is proven (`clamp(n)`, `clampTo(n, 100)`; at
+  most 3 calls deep). Nothing else is proven: not a field, a load, arithmetic, or an interface value. SEEN (`REVIEW`,
+  LOW, text "a limit check was seen but not proven"): not CLEAR, and a limit check is seen in a function on the way
+  of the flow (an ordered comparison or `min`/`max` of the value, a field of the same struct type and name, a
+  `binding`/`validate` tag with a bound, a call named Validate, Check, Clamp, Normalize or Sanitize*). A check
+  against a constant above the maximum names it ("its bound is larger than the accepted maximum (N)"). NONE: no sign
+  of a check: medium, definite in the helper, `REVIEW` from the front end. A query limit (not `make`) also needs a
+  lower bound, because a negative limit means no limit in GORM and SQLite: a signed value with an upper bound only is
+  LOW `REVIEW` saying that only the lower bound is missing (`n < 1`, `max(n, C)` or an unsigned type). When in doubt
+  between CLEAR and SEEN the answer is SEEN; a limit kept in a struct field is always SEEN. A closure passed to a
+  function without a body (`gorm` `Transaction`, `sync.Once.Do`) counts as called there with the values it captured.
+  The degraded front end gives CLEAR only to a plain local (declared once, no `&x`, no closure use, no `goto`,
+  `fallthrough`, switch or select around the sink, no loop that writes it, no write between check and sink) with the
+  check or `min` directly on it, and to a package function whose every return is that; otherwise it grades SEEN or
+  NONE the same way, and every flow it gives is `REVIEW`.
+  Known gaps (the flow stays, so they cost noise, never a missed finding): a check made by a helper predicate
+  (`validate(n)`) is SEEN, a `switch` or `!(n <= C)` condition is SEEN in the front end, and a value that is
+  unsigned by type is not known to be unsigned by the front end.
 
 ## Object rules (`rules_object.py`)
 

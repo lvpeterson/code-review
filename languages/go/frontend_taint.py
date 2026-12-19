@@ -599,8 +599,8 @@ class DeclAnalyzer:
         return cache[key]
 
     def alloc_bound(self, arg: Node, at: Node) -> int:
-        """HARD when a proven constant upper bound holds for the value of ``arg`` at ``at``, WEAK when the bound is
-        not a constant, else 0 (see languages.go.frontend_alloc)."""
+        """HARD when the value of ``arg`` at ``at`` is proven small, WEAK when a limit check touches it, else 0
+        (see languages.go.frontend_alloc)."""
         if self._alloc is None:
             self._alloc = AllocProver(self)
         try:
@@ -627,7 +627,8 @@ class DeclAnalyzer:
                 return
             detail, unk = "alloc_negative_limit", True
         elif bound == _ALLOC_WEAK:
-            detail, unk = "alloc_bound_seen", True
+            big = self._alloc.big if self._alloc is not None else 0
+            detail, unk = (f"alloc_bound_large:{big}" if big else "alloc_bound_seen"), True
         for (o, cl), info in self.ev(arg).items():
             if o.kind in ("request", "outbound") and "alloc" not in cl:
                 self._emit("alloc", o, info, self._point(n, api, pos), unk, detail)

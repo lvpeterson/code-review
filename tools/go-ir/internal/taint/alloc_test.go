@@ -86,6 +86,14 @@ func alNameNeg(src, sink string) ew {
 func alNameVia(src, sink string) ew {
 	return ew{class: "alloc", src: src, sink: sink, res: "name", via: true}
 }
+func alNameSeen(src, sink string) ew {
+	return ew{class: "alloc", src: src, sink: sink, via: true, detail: "alloc_bound_seen", res: "name"}
+}
+
+// alLarge: a check was seen, but its constant is larger than alloc_max_bound; the text names it.
+func alLarge(src, sink, c string) ew {
+	return ew{class: "alloc", src: src, sink: sink, via: true, detail: "alloc_bound_large:" + c}
+}
 
 func allocBaseCases() []ecase {
 	return []ecase{
@@ -210,7 +218,7 @@ import (
 const maxLimit = 100
 
 func read(r *http.Request) int {
-	n, _ := strconv.Atoi(r.FormValue("n"))
+	n, _ := strconv.Atoi(r.FormValue("n")) // @u13
 	return n
 }
 
@@ -350,7 +358,7 @@ func MinThenMax(w http.ResponseWriter, r *http.Request) {
 func MathMin(w http.ResponseWriter, r *http.Request) {
 	n := read(r)
 	lim := int(math.Min(float64(n), 100))
-	_ = make([]byte, lim)
+	_ = make([]byte, lim) // @u153
 }
 
 func Widened(w http.ResponseWriter, r *http.Request) {
@@ -358,7 +366,7 @@ func Widened(w http.ResponseWriter, r *http.Request) {
 	if int64(n) > 100 {
 		return
 	}
-	_ = make([]byte, n)
+	_ = make([]byte, n) // @u161
 }
 
 func ClampHelper(w http.ResponseWriter, r *http.Request) {
@@ -393,7 +401,7 @@ func ClampedElsewhere(w http.ResponseWriter, r *http.Request) {
 func safeSize(n int) int {
 	return min(n, 1000)
 }
-`, nil},
+`, []ew{alSeen("u13", "u153"), alSeen("u13", "u161")}},
 
 		// ---- a bound kept on a struct field or a method of the request struct ----
 		{"fieldbound", `package fieldbound
@@ -443,8 +451,8 @@ func (p *Page) NormalizeAll() {
 
 func Method(w http.ResponseWriter, r *http.Request) {
 	p := parse(r)
-	_ = make([]byte, p.Size())
-	_ = make([]byte, p.SizeByValue())
+	_ = make([]byte, p.Size()) // @u48
+	_ = make([]byte, p.SizeByValue()) // @u49
 }
 
 func InPlace(w http.ResponseWriter, r *http.Request) {
@@ -452,7 +460,7 @@ func InPlace(w http.ResponseWriter, r *http.Request) {
 	if p.Limit > 100 {
 		p.Limit = 100
 	}
-	_ = make([]byte, p.Limit)
+	_ = make([]byte, p.Limit) // @u57
 }
 
 func InPlaceExit(w http.ResponseWriter, r *http.Request) {
@@ -460,28 +468,28 @@ func InPlaceExit(w http.ResponseWriter, r *http.Request) {
 	if p.Limit > 100 {
 		return
 	}
-	_ = make([]byte, p.Limit)
+	_ = make([]byte, p.Limit) // @u65
 }
 
 func Mutator(w http.ResponseWriter, r *http.Request) {
 	p := parse(r)
 	p.Normalize()
-	_ = make([]byte, p.Limit)
+	_ = make([]byte, p.Limit) // @u71
 }
 
 func MutatorAll(w http.ResponseWriter, r *http.Request) {
 	p := parse(r)
 	p.NormalizeAll()
-	_ = make([]byte, p.Limit)
+	_ = make([]byte, p.Limit) // @u77
 }
 
 func Local(w http.ResponseWriter, r *http.Request) {
 	var p Page
-	p.Limit, _ = strconv.Atoi(r.FormValue("limit"))
+	p.Limit, _ = strconv.Atoi(r.FormValue("limit")) // @u82
 	if p.Limit > 100 {
 		p.Limit = 100
 	}
-	_ = make([]byte, p.Limit)
+	_ = make([]byte, p.Limit) // @u86
 }
 
 func Unclamped(w http.ResponseWriter, r *http.Request) {
@@ -511,7 +519,7 @@ func NotNormalized(w http.ResponseWriter, r *http.Request) {
 	p.Offset = 0
 	_ = make([]byte, p.Limit) // @s4
 }
-`, []ew{al("a1", "s1"), al("a1", "s2"), al("a1", "s3"), al("a5", "s3"), al("a1", "s4")}},
+`, []ew{al("a1", "s1"), al("a1", "s4"), alSeen("a5", "s3"), alSeen("a1", "s3"), alSeen("a1", "u48"), alSeen("a1", "u49"), alSeen("a1", "u57"), alSeen("a1", "u65"), alSeen("a1", "u71"), alSeen("a1", "u77"), alSeen("a1", "s2"), alSeen("u82", "u86")}},
 
 		// ---- checks that do not prove an upper bound ----
 		{"noclean", `package noclean
@@ -632,9 +640,7 @@ func ClampToRequest(w http.ResponseWriter, r *http.Request) {
 	hi, _ := strconv.Atoi(r.FormValue("hi")) // @a14
 	_ = make([]byte, min(n, hi)) // @s13
 }
-`, []ew{al("a1", "s1"), al("a2", "s2"), al("a3", "s3"), al("a4", "s4"), al("a5", "s5"), al("a6", "s6"),
-			al("a7", "s7"), al("a8", "s8"), al("a9", "s9"), al("a10", "s10"), al("a11", "s11"), al("a12", "s12"),
-			al("a13", "s13"), al("a14", "s13")}},
+`, []ew{al("a3", "s3"), alSeen("a12", "s12"), alSeen("a13", "s13"), alSeen("a14", "s13"), alSeen("a1", "s1"), alSeen("a2", "s2"), alSeen("a4", "s4"), alSeen("a5", "s5"), alSeen("a6", "s6"), alSeen("a7", "s7"), alSeen("a8", "s8"), alSeen("a9", "s9"), alSeen("a10", "s10"), alSeen("a11", "s11")}},
 
 		// ---- a bound that is not a constant and not request data: the finding stays, at REVIEW ----
 		{"weak", `package weak
@@ -850,11 +856,11 @@ func GinBindClamped(c *gin.Context) {
 	var q struct {
 		Limit int ` + "`form:\"limit\"`" + `
 	}
-	c.ShouldBindQuery(&q)
+	c.ShouldBindQuery(&q) // @u67
 	if q.Limit < 1 || q.Limit > 100 {
 		q.Limit = 100
 	}
-	db.Limit(q.Limit)
+	db.Limit(q.Limit) // @u71
 }
 
 func Echo(c echo.Context) error {
@@ -889,7 +895,6 @@ func FiberClamped(c *fiber.Ctx) error {
 	db.Limit(n)
 	return nil
 }
-`, []ew{alName("a1", "s1"), alName("a2", "s2"), alName("a3", "s3"), alName("a4", "s4"), alName("a5", "s5"),
-			alName("a6", "s6"), alName("a7", "s7"), alName("a8", "s8"), alName("a9", "s9")}},
+`, []ew{alName("a1", "s1"), alName("a2", "s2"), alName("a3", "s3"), alName("a4", "s4"), alName("a5", "s5"), alName("a6", "s6"), alName("a7", "s7"), alName("a8", "s8"), alName("a9", "s9"), alNameSeen("u67", "u71")}},
 	}
 }

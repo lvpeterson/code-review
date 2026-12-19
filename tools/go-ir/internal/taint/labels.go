@@ -22,36 +22,22 @@ type ClassSet uint32
 const (
 	bitPath     ClassSet = 1 << 9
 	bitRedirect ClassSet = 1 << 10
-	// bitAlloc is the class alloc (a request number used as an allocation size or a query limit). A value is
-	// cleaned for it only by a proven upper bound: numbers, conversions and arithmetic keep the taint, so it is
-	// not part of numericClean.
-	bitAlloc ClassSet = 1 << 16
-	// bitAllocBound is not a class: it says an upper-bound check was SEEN on the value. With bitAlloc too
-	// (allocHard) the bound is proven (a small constant, checked on every path). With this bit alone (allocWeak)
-	// the check is not proven (a bound that is not a constant, a constant that is too large, a value that was
-	// changed or may have been changed after the check): the flow stays, at REVIEW, with its own text.
-	bitAllocBound ClassSet = 1 << 17
-	allocHard              = bitAlloc | bitAllocBound
-	allocWeak              = bitAllocBound
-	// bitAllocLow is not a class either: a lower bound (>= 0) is proven. A query limit that is negative means
-	// "no limit" in GORM and SQLite, and a signed value turned into an unsigned one wraps to a huge number, so a
-	// proven upper bound alone is not enough there.
-	bitAllocLow ClassSet = 1 << 18
-	// paramBound0.. say that the value is bounded by parameter k of the function being summarised (k < 8). A caller
-	// that passes a small constant for that parameter turns it into allocHard (see substCtx.combine).
-	paramBound0   ClassSet = 1 << 24
-	paramBoundAll ClassSet = 0xff << 24
+	// bitAlloc is the class alloc (a request number used as an allocation size or a query limit). A number keeps
+	// it: strconv.Atoi, conversions and arithmetic do not clean it, so it is not part of numericClean. Nothing in
+	// the label cleans it by a check: the bound is judged at the sink from the SSA value that reaches it
+	// (alloc_prove.go). The main solve has it cleaned at every source, the alloc solve has every other class
+	// cleaned at every source, so the labels of one solve never differ by the bits of the other.
+	bitAlloc      ClassSet = 1 << 16
 	bitObjectID   ClassSet = 1 << 14
 	bitModelWrite ClassSet = 1 << 15
-	allClasses    ClassSet = 1<<19 - 1
-	// numericClean is what a constant or a number is clean for: every class except object_id, model_write and
-	// the alloc bits.
-	numericClean = allClasses &^ (bitObjectID | bitModelWrite | allocHard | bitAllocLow)
+	allClasses    ClassSet = 1<<17 - 1
+	// numericClean is what a constant or a number is clean for: every class except object_id, model_write and alloc.
+	numericClean = allClasses &^ (bitObjectID | bitModelWrite | bitAlloc)
 
 	// Pseudo bits used only inside a guard accumulator: the three checks of a redirect prefix test.
-	pseudoSlash      ClassSet = 1 << 19
-	pseudoNoDouble   ClassSet = 1 << 20
-	pseudoNoBackslsh ClassSet = 1 << 21
+	pseudoSlash      ClassSet = 1 << 17
+	pseudoNoDouble   ClassSet = 1 << 18
+	pseudoNoBackslsh ClassSet = 1 << 19
 	pseudoAll                 = pseudoSlash | pseudoNoDouble | pseudoNoBackslsh
 )
 
@@ -319,6 +305,9 @@ func (l *Label) withCleaned(c ClassSet) *Label {
 
 // withUncleaned removes the cleaning for the classes: the function turns escaped data back into raw data.
 func (l *Label) withUncleaned(c ClassSet) *Label {
+	if l.Cleaned&bitAlloc == 0 && l.Cleaned&(allClasses&^bitAlloc) == allClasses&^bitAlloc {
+		return l // a label of the alloc solve follows no other class: it is never made dirty for one
+	}
 	if l.Cleaned&c == 0 && (l.Origin.Kind != OriginParam || l.unclean&c == c) {
 		return l
 	}

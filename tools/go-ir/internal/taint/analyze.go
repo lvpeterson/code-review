@@ -25,14 +25,12 @@ type fa struct {
 	sum    *Summary
 	rets   []*Fact
 	guards map[ssa.Value][]guardEntry
-	// ifAtoms holds the checks of the If that ends a block, for the edges of a phi (see edgeMask).
-	ifAtoms map[*ssa.BasicBlock][]atom
-	// fields holds the bound state of the struct fields that were compared with an upper bound (alloc_bound.go).
-	fields    map[bndKey]*bndState
-	boundKeys map[bndKey]bool
-	empty     *Fact
-	changed   bool
-	nparams   int
+	// forceVia makes every label that is delivered to a sink a flow at review level (a closure that was given to
+	// a call without a body, see closureArgs).
+	forceVia bool
+	empty    *Fact
+	changed  bool
+	nparams  int
 }
 
 type okey struct {
@@ -351,7 +349,6 @@ func (a *fa) run() *Summary {
 	converged := false
 	for iter := 0; iter < 200; iter++ {
 		a.changed = false
-		a.fields = nil // the bound of a field is judged on the facts of this pass
 		for _, b := range a.fn.Blocks {
 			for _, in := range b.Instrs {
 				a.w.tick()
@@ -383,7 +380,7 @@ func (a *fa) initParams() {
 		o := &Obj{id: a.newID(), kind: objParam, param: i}
 		a.pobjs = append(a.pobjs, o)
 		f := &Fact{}
-		f.L.Add("", &Label{Origin: a.w.paramOrigin(fn, i, "")})
+		f.L.Add("", &Label{Origin: a.w.paramOrigin(fn, i, ""), Cleaned: a.w.baseClean()})
 		if pointerish(v.Type()) {
 			f.addPtr("", Loc{o, ""})
 		} else {

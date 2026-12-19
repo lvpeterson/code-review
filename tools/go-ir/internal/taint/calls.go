@@ -146,12 +146,6 @@ func (a *fa) builtin(call *ssa.Call, b *ssa.Builtin, common *ssa.CallCommon, blk
 		for _, x := range args {
 			f.join(x)
 		}
-		switch b.Name() {
-		case "min":
-			f = f.cleaned(a.minBound(common.Args, args))
-		case "max":
-			f = f.cleaned(maxLow(common.Args))
-		}
 		if call != nil {
 			a.set(call, f)
 		}
@@ -221,8 +215,6 @@ type substCtx struct {
 	comb  map[[2]*Label]*Label
 	// keys says, per argument, the constant string or the parameter of the caller it is (see keySpec).
 	keys []keySpec
-	// ops are the operands of the call, one per parameter of the callee (the receiver first).
-	ops []ssa.Value
 }
 
 type readKey struct {
@@ -249,9 +241,6 @@ func (c *substCtx) combine(m, l *Label) *Label {
 	n, ok := c.comb[k]
 	if !ok {
 		n = c.a.combine(m, l, c.rec, c.keys)
-		if lpb := l.Cleaned & paramBoundAll; lpb != 0 {
-			n = c.a.resolveParamBound(n, m, lpb, c.ops, c.exp)
-		}
 		c.comb[k] = n
 	}
 	return n
@@ -298,18 +287,12 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 		all = append(all, a.freeVarFact(valFact, j))
 	}
 	exp := make([]*LabelSet, len(all))
-	ops := callOperands(c.Common())
 	for i, f := range all {
 		exp[i] = a.expand(f)
-		if i < len(ops) && len(a.boundKeys) > 0 {
-			exp[i] = a.cleanByKeys(c.(ssa.Instruction), ops[i], exp[i])
-		}
 	}
 	rec := a.hopAt(c, t)
-	common := c.Common()
 	sc := a.newSubst(exp, rec)
 	sc.keys = a.argKeys(c, len(all))
-	sc.ops = callOperands(common)
 	for i := range sum.Results {
 		if i < len(res) && !bailed {
 			res[i].L.join(sc.subst(&sum.Results[i]))
@@ -379,15 +362,14 @@ func (a *fa) writeBack(f *Fact, t types.Type, ls *LabelSet) {
 
 // deliver records that a label reaches a sink.
 func (a *fa) deliver(l *Label, pt *SinkPoint, path string) {
-	if pt.Bit == bitAlloc {
-		// CLEAR: a proven upper bound (and a proven lower bound where a negative value is dangerous too).
-		// SEEN: a bound that was seen but not proven; the flow stays at review level (see addFlow).
-		// NONE: no bound at all.
-		if l.Cleaned&bitAlloc != 0 && (!pt.NeedLow || l.Cleaned&bitAllocLow != 0) {
-			return
-		}
-	} else if l.Cleaned&pt.Bit != 0 {
+	if a.forceVia {
+		l = l.withFlags(true, false)
+	}
+	if l.Cleaned&pt.Bit != 0 {
 		return
+	}
+	if pt.Bit == bitAlloc && a.w.allocClear(pt) {
+		return // CLEAR: the value that reaches the sink is proven small (see alloc_prove.go)
 	}
 	if pt.Bit == bitModelWrite && path != "" {
 		return // only the whole object counts: copying selected fields into another value is not a write of the request
@@ -407,18 +389,56 @@ func (a *fa) checkSink(pt *SinkPoint, f *Fact) {
 	a.expand(f).each(func(p string, l *Label) { a.deliver(l, pt, p) })
 }
 
+// closureArgs: in the alloc solve a closure of the program that is given to a call without a body (gorm Transaction,
+// sync.Once.Do) counts as called there, with what it captured; what it finds is at review level. The main solve
+// leaves such a closure alone.
+func (a *fa) closureArgs(c ssa.CallInstruction, args []*Fact) {
+	if !a.w.alloc {
+		return
+	}
+	cc := c.Common()
+	off := 0
+	if cc.IsInvoke() {
+		off = 1
+	}
+	for i, x := range cc.Args {
+		mc, ok := x.(*ssa.MakeClosure)
+		if !ok || i+off >= len(args) {
+			continue
+		}
+		t, ok := mc.Fn.(*ssa.Function)
+		if !ok || len(t.Blocks) == 0 {
+			continue
+		}
+		cargs := make([]*Fact, len(t.Params))
+		ctypes := make([]types.Type, len(t.Params))
+		for j, p := range t.Params {
+			cargs[j], ctypes[j] = &Fact{}, p.Type()
+		}
+		res := make([]*Fact, t.Signature.Results().Len())
+		for j := range res {
+			res[j] = &Fact{}
+		}
+		old := a.forceVia
+		a.forceVia = true
+		a.applyBody(c, t, cargs, ctypes, args[i+off], res)
+		a.forceVia = old
+	}
+}
+
 // ---- calls to functions without a body: the catalog ----
 
 // noBody applies a call without a body. The numeric results of a call the catalog knows are cleaned for good
 // (an integer parsed or counted from text); those of any other call are only cleaned as integer-typed values.
 func (a *fa) noBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTypes []types.Type, res []*Fact) {
+	a.closureArgs(c, args)
 	tmp := make([]*Fact, len(res))
 	for i := range tmp {
 		tmp[i] = &Fact{}
 	}
 	matched := a.applyNoBody(c, id, args, argTypes, tmp)
 	rt := a.resTypes(c)
-	bound := a.resultBound(c, id, args)
+	bound := a.resultBound(id)
 	for i, f := range tmp {
 		if matched && i < len(rt) && isNumericClean(rt[i]) {
 			f = f.cleaned(numericClean)
@@ -564,7 +584,7 @@ func (a *fa) applySource(c ssa.CallInstruction, id calleeID, row tables.Row, arg
 }
 
 func (a *fa) applyIdentity(c ssa.CallInstruction, id calleeID, row tables.Row, args []*Fact, off int, res []*Fact) {
-	l := &Label{Origin: a.w.identityOrigin(row, id.api, c, a.fn), Stub: id.stub}
+	l := &Label{Origin: a.w.identityOrigin(row, id.api, c, a.fn), Stub: id.stub, Cleaned: a.w.baseClean()}
 	switch {
 	case row.Yields == "result" || row.Yields == "":
 		for i, t := range a.resTypes(c) {
@@ -587,8 +607,8 @@ func (a *fa) applyIdentity(c ssa.CallInstruction, id calleeID, row tables.Row, a
 
 func (a *fa) applySink(c ssa.CallInstruction, id calleeID, row tables.Row, args []*Fact, off int) {
 	bit := classBit(row.Class)
-	if bit == 0 {
-		return
+	if bit == 0 || a.w.alloc != (bit == bitAlloc) {
+		return // the main solve has no alloc sinks, the alloc solve has nothing else
 	}
 	if row.When == whenLimitArg {
 		a.applyLimitArg(c, id, row, args, off)
@@ -599,12 +619,10 @@ func (a *fa) applySink(c ssa.CallInstruction, id calleeID, row tables.Row, args 
 			return
 		}
 		pt := a.w.sinkPoint(a.fn, c, row, bit, id.api, disp, pos, id.stub)
-		f := args[pos]
-		if bit == bitAlloc {
-			v, _ := operandOf(c.Common(), pos)
-			f = a.withSign(f, v)
+		if bit == bitAlloc && pt.Val == nil {
+			pt.Val, _ = operandOf(c.Common(), pos)
 		}
-		a.checkSink(pt, f)
+		a.checkSink(pt, args[pos])
 	}
 	for _, ai := range row.Args {
 		switch {
