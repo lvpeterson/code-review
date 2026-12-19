@@ -357,6 +357,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 return True
         return False
 
+    row_at: dict[str, list[int]] = {}   # name -> end byte of each assignment to it
     row_err: dict[str, bool] = {}   # err name -> every assignment to it is one token parse or session lookup call
 
     def is_lookup_call(call):
@@ -392,6 +393,28 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             record(eassign, nm, n.end_byte, cred and single_call and i == len(names) - 1)
             row = is_row and i == len(names) - 1
             row_err[nm] = (row_err[nm] and row) if nm in row_err else row
+            row_at.setdefault(nm, []).append(n.end_byte)
+
+    row_at = {k: sorted(v) for k, v in row_at.items()}
+    ctl_at = []
+    for n in _walk(work):
+        if n.type == "if_statement" or n.type in _LOOPS:
+            ctl_at.append(n.start_byte)
+        elif n.type == "unary_expression" and _t(n.child_by_field_name("operator")) == "&":
+            # a taken address lets another function write the error: the name no longer proves a lookup
+            x = n.child_by_field_name("operand")
+            if x is not None and x.type == "identifier":
+                row_err[_t(x)] = False
+
+    def row_holds(name, test):
+        # no if, switch, select or loop starts between the latest assignment to name and the if that tests it
+        asg = None
+        cond = test.child_by_field_name("condition")
+        for e in row_at.get(name, ()):
+            if cond is not None and e > cond.start_byte:
+                break
+            asg = e
+        return asg is None or not any(asg <= p < test.start_byte for p in ctl_at)
 
     def callee_denies(call):
         """0 no deny, 1 the helper denies on every path, 2 only on some paths."""
@@ -524,21 +547,25 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             ctext = _t(cond)
             has_ne = has_eq = False
             ne_row = eq_row = True   # every err variable compared that way is a lookup error
-            for vname, op in _NIL_CMP_RE.findall(ctext):
+            for m in _NIL_CMP_RE.finditer(ctext):
+                vname, op = m.group(1), m.group(2)
+                # a field (st.err) is not the lookup variable of that name; a control statement or an
+                # address-of between the lookup and this test also ends the proof
+                proof = (m.start(1) == 0 or ctext[m.start(1) - 1] != ".") and row_holds(vname, s)
                 tracked = _latest(eassign, vname, cond.start_byte) if cond is not None else None
                 is_err = tracked if tracked is not None else (
                     reads and "err" in vname.lower() and vname not in eassign)
                 if is_err:
                     has_ne, has_eq = has_ne or op == "!=", has_eq or op == "=="
                     if op == "!=":
-                        ne_row = ne_row and row_err.get(vname, False)
+                        ne_row = ne_row and proof and row_err.get(vname, False)
                     else:
-                        eq_row = eq_row and row_err.get(vname, False)
+                        eq_row = eq_row and proof and row_err.get(vname, False)
             mixed = (has_ne and "&&" in ctext) or (has_eq and "||" in ctext)
             err_cons = has_ne or (has_eq and mixed)
             err_other = has_eq or (has_ne and mixed)
-            row_cons = (not has_ne or ne_row) and (not (has_eq and mixed) or eq_row)
-            row_other = (not has_eq or eq_row) and (not (has_ne and mixed) or ne_row)
+            row_cons = has_ne and ne_row and not (has_eq and mixed)
+            row_other = has_eq and eq_row and not (has_ne and mixed)
             all_cred, abs_cons, abs_else = (cond_info(cond, reads) if cond is not None
                                             else (False, False, False))
             cons_stmts = _stmts(s.child_by_field_name("consequence"))
@@ -547,11 +574,11 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             for st in states:
                 base = st._replace(g=st.g or reads, c=st.c or creds, x=st.x or not all_cred)
                 cons = run_block(cons_stmts, {base._replace(
-                    e=st.e or err_cons, ic=all_cred and abs_cons, row=row_cons if err_cons else st.row)})
+                    e=st.e or err_cons, ic=all_cred and abs_cons, row=row_cons)})
                 ins_o = base._replace(e=st.e or err_other, ic=all_cred and abs_else,
-                                      row=row_other if err_other else st.row)
+                                      row=row_other)
                 if alt is None:
-                    other = {st._replace(e=st.e or err_other, row=row_other if err_other else st.row)}
+                    other = {st._replace(e=st.e or err_other, row=row_other)}
                 elif alt.type == "if_statement":
                     other = run_stmt(alt, {ins_o})
                 else:
@@ -570,6 +597,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             header(s)
             poison = t in ("type_switch_statement", "select_statement") or (
                 t == "expression_switch_statement" and not switch_clean(s))
+            states = {st._replace(row=False) for st in states}
             out = set(states)
             for part in s.named_children:
                 if part.type == "block" or part.type.endswith("_case") or part.type == "default_case":

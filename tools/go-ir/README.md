@@ -36,7 +36,8 @@ Commands:
 
   `internal/mw` fills the analysis fields of those facts: middleware behaviour
   (`denies`, `never_denies`, `fail_open`, `unknown`), `reads_credentials`, `fail_open` (GO-ERR-004: true when
-  the error that lets the request through comes from a token parse or session lookup row, resolved by type; false for
+  the error that lets the request through comes from a token parse or session lookup row, resolved by type, and the
+  proof holds only on the branch that tests the error or directly after it; false for
   `denies` and `never_denies`; null otherwise), the
   reason, and per route `handler_auth`, `response_kind` and `extra_params`. It
   runs the same algorithm as the degraded front end (a deny exit counts as

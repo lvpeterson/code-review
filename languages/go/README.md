@@ -479,7 +479,10 @@ vocabulary later rules reuse.
   `middleware_ref.fail_open` (`true`, `false` or `null`, required). `true`: the behaviour is `fail_open` and the error that
   decides the passing branch comes from a token parse or session lookup row (a `taint.identity` row with `verified_by`, or a
   row of `auth_lookups`: the golang-jwt, dgrijalva, jwx and go-jose parses, gorilla `sessions` `Get`), and next is reached on
-  that branch (called there, or after a deny call with no return; gin: a response without `Abort`). The error variable must
+  that branch (called there, or after a deny call with no return; gin: a response without `Abort`). The proof holds only on
+  the branch that tests the error, or directly after it: any later `if`, `switch` or loop ends it (a later check may still
+  reject the failed token), and so does an `if`, `switch` or loop between the lookup and its error test, a field that
+  shares the error variable's name (`st.err`), or a taken address (`&err`). The error variable must
   be assigned only from that call in the function, so a shadowing or reused name does not borrow the proof. `false`: behaviour
   `denies` or `never_denies`. `null`: behaviour `unknown`, or `fail_open` that is not a proven row (a project helper such as
   `parseToken`, a cookie or Basic auth presence read, a deny with no return outside an error branch). The helper proves the

@@ -552,6 +552,8 @@ func TestAuthLookupRows(t *testing.T) {
 		{"github.com/golang-jwt/jwt/v5", "", "Parse", true},
 		{"github.com/golang-jwt/jwt/v4", "Parser", "ParseWithClaims", true},
 		{"github.com/golang-jwt/jwt/v5", "Parser", "ParseUnverified", true},
+		{"github.com/golang-jwt/jwt/v5", "", "ParseUnverified", false}, // only a method of *Parser
+		{"github.com/dgrijalva/jwt-go", "", "ParseUnverified", false},
 		{"github.com/coreos/go-oidc/v3/oidc", "IDTokenVerifier", "Verify", true},
 		{"github.com/gorilla/sessions", "CookieStore", "Get", true},
 		{"github.com/gorilla/sessions", "Store", "Get", true},
@@ -564,4 +566,213 @@ func TestAuthLookupRows(t *testing.T) {
 			t.Errorf("IsAuthLookup(%q, %q, %q) = %v, want %v", c.pkg, c.recv, c.name, got, c.want)
 		}
 	}
+}
+
+// The proof holds only on the branch that tests the lookup error, or directly after it: a later check that can
+// still reject the failed token, a control statement between the lookup and its error test, a field named like
+// the error variable and a taken address all lower fail_open to null. Plain fail-open shapes stay true.
+func TestFailOpenProofIsLocalToTheErrorBranch(t *testing.T) {
+	const (
+		p    = "tok, err := jwt.Parse(raw, kf)\n\t\t"
+		deny = "{\n\t\t\thttp.Error(w, \"no\", 401)\n\t\t\treturn\n\t\t}"
+		logb = "{\n\t\t\tlog.Println(err)\n\t\t}"
+		next = "{\n\t\t\tnext.ServeHTTP(w, r)\n\t\t\treturn\n\t\t}"
+	)
+	cases := []struct {
+		name, body, want string
+	}{
+		{"logThenTokenDeny", p + "if err != nil " + logb + "\n\t\tif tok == nil || !tok.Valid " + deny, "null"},
+		{"logThenErrDeny", p + "if err != nil " + logb + "\n\t\tif err != nil " + deny, "null"},
+		{"logThenNilNext", p + "if err != nil " + logb + "\n\t\tif err == nil " + next + "\n\t\thttp.Error(w, \"no\", 401)\n\t\treturn", "null"},
+		{"errBranchKeyCheck", p + "if err != nil {\n\t\t\tif r.Header.Get(\"X-API-Key\") == \"\" {\n\t\t\t\thttp.Error(w, \"no\", 401)\n\t\t\t\treturn\n\t\t\t}\n\t\t}", "null"},
+		{"errBranchSecondParse", p + "if err != nil {\n\t\t\t_, err = jwt.Parse(r.Header.Get(\"X-Token\"), kf)\n\t\t\tif err != nil {\n\t\t\t\thttp.Error(w, \"no\", 401)\n\t\t\t\treturn\n\t\t\t}\n\t\t}", "null"},
+		{"eitherTokenEnough", p + "_, err2 := jwt.Parse(r.Header.Get(\"X-Token\"), kf)\n\t\tif err != nil && err2 != nil " + deny, "null"},
+		{"pathException", p + "if err != nil && r.URL.Path != \"/health\" " + deny, "null"},
+		{"flagThenDeny", "ok := true\n\t\t_, err := jwt.Parse(raw, kf)\n\t\tif err != nil {\n\t\t\tok = false\n\t\t}\n\t\tif !ok " + deny, "null"},
+		{"logThenSwitchDeny", p + "if err != nil " + logb + "\n\t\tswitch {\n\t\tcase tok == nil:\n\t\t\thttp.Error(w, \"no\", 401)\n\t\t\treturn\n\t\t}", "null"},
+		{"logThenHelperDeny", p + "if err != nil " + logb + "\n\t\tif denied(w, tok) {\n\t\t\treturn\n\t\t}", "null"},
+		{"validDeniesFirst", p + "if !tok.Valid " + deny + "\n\t\tif err != nil " + logb, "null"},
+		{"ifBetween", p + "if r.Method == \"OPTIONS\" {\n\t\t\tlog.Println(\"preflight\")\n\t\t}\n\t\tif err != nil " + next, "null"},
+		{"switchBetween", p + "switch r.Method {\n\t\tcase \"OPTIONS\":\n\t\t\tlog.Println(\"preflight\")\n\t\t}\n\t\tif err != nil " + next, "null"},
+		{"loopBetween", p + "for i := 0; i < 1; i++ {\n\t\t\tlog.Println(i)\n\t\t}\n\t\tif err != nil " + next, "null"},
+		{"fieldNamedErr", "_, err := jwt.Parse(raw, kf)\n\t\t_ = err\n\t\tst := struct{ err error }{}\n\t\tif st.err != nil " + next, "null"},
+		{"addressTaken", "_, err := jwt.Parse(raw, kf)\n\t\tloadPrefs(&err)\n\t\tif err != nil " + next, "null"},
+		{"nextInErrBranch", p + "if err != nil " + next, "true"},
+		{"logOnlyThenNext", p + "if err != nil " + logb, "true"},
+		{"denyNoReturn", p + "if err != nil {\n\t\t\thttp.Error(w, \"bad\", 401)\n\t\t}", "true"},
+		{"errNilAndValid", p + "if err == nil && tok.Valid {\n\t\t\tr.Header.Set(\"X-User\", \"u\")\n\t\t}", "true"},
+		{"laterRoleCheck", p + "if err != nil " + next + "\n\t\tif r.Header.Get(\"X-Role\") != \"admin\" " + deny, "true"},
+	}
+	src := `package main
+
+import (
+	"log"
+	"net/http"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func loadPrefs(e *error) {}
+
+func denied(w http.ResponseWriter, t *jwt.Token) bool {
+	if t == nil {
+		http.Error(w, "no", 401)
+		return true
+	}
+	return false
+}
+`
+	for _, c := range cases {
+		src += "\nfunc " + c.name + `(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw := r.Header.Get("Authorization")
+		if raw == "" {
+			http.Error(w, "no", 401)
+			return
+		}
+		` + c.body + `
+		next.ServeHTTP(w, r)
+	})
+}
+`
+	}
+	w := modApp(t, "nethttp", []modDef{jwtMod("v5")}, map[string]string{"main.go": src})
+	for _, c := range cases {
+		wantFO(t, w, c.name, "net_http", "fail_open", c.want)
+	}
+}
+
+func TestFailOpenLaterCheckPerFramework(t *testing.T) {
+	g := modApp(t, "gin", []modDef{jwtMod("v5")}, map[string]string{"main.go": `package main
+
+import (
+	"log"
+
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func later(c *gin.Context) {
+	raw := c.GetHeader("Authorization")
+	if raw == "" {
+		c.AbortWithStatus(401)
+		return
+	}
+	tok, err := jwt.Parse(raw, kf)
+	if err != nil {
+		log.Println(err)
+	}
+	if tok == nil || !tok.Valid {
+		c.AbortWithStatus(401)
+		return
+	}
+	c.Next()
+}
+`})
+	wantFO(t, g, "later", "gin", "fail_open", "null")
+
+	e := modApp(t, "echo", []modDef{jwtMod("v5")}, map[string]string{"main.go": `package main
+
+import (
+	"log"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/labstack/echo/v4"
+)
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func later(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		raw := c.Request().Header.Get("Authorization")
+		if raw == "" {
+			return echo.NewHTTPError(401)
+		}
+		tok, err := jwt.Parse(raw, kf)
+		if err != nil {
+			log.Println(err)
+		}
+		if tok == nil || !tok.Valid {
+			return echo.NewHTTPError(401)
+		}
+		return next(c)
+	}
+}
+`})
+	wantFO(t, e, "later", "echo", "fail_open", "null")
+
+	f := modApp(t, "fiber", []modDef{jwtMod("v5")}, map[string]string{"main.go": `package main
+
+import (
+	"log"
+
+	"github.com/gofiber/fiber/v2"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func later(c *fiber.Ctx) error {
+	raw := c.Get("Authorization")
+	if raw == "" {
+		return c.SendStatus(401)
+	}
+	tok, err := jwt.Parse(raw, kf)
+	if err != nil {
+		log.Println(err)
+	}
+	if tok == nil || !tok.Valid {
+		return c.SendStatus(401)
+	}
+	return c.Next()
+}
+`})
+	wantFO(t, f, "later", "fiber", "fail_open", "null")
+
+	r := modApp(t, "grpcsvc", []modDef{jwtMod("v5")}, map[string]string{"main.go": `package main
+
+import (
+	"context"
+	"log"
+
+	"github.com/golang-jwt/jwt/v5"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+
+func later(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	vals := md.Get("authorization")
+	if len(vals) == 0 {
+		return nil, status.Error(codes.Unauthenticated, "missing credentials")
+	}
+	tok, err := jwt.Parse(vals[0], kf)
+	if err != nil {
+		log.Println(err)
+	}
+	if tok == nil || !tok.Valid {
+		return nil, status.Error(codes.Unauthenticated, "bad token")
+	}
+	return handler(ctx, req)
+}
+`, "vendor/google.golang.org/grpc/metadata/stub.go": mdStub})
+	wantFO(t, r, "later", "grpc", "fail_open", "null")
 }

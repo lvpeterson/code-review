@@ -209,6 +209,8 @@ type analyzer struct {
 	unmodelled string
 	minKind    int // 2 in a gin middleware (aborts only), else 1
 	byp      struct{ open, openRow, through, writer bool }
+	rowAt    map[string][]token.Pos // name -> end of each assignment to it (source order)
+	ctlAt    []token.Pos            // start of every if, switch, select and loop in the analysed function
 	rowErr   map[string]bool // err variable name -> every assignment to it is a single token parse or session lookup call
 }
 
@@ -923,6 +925,7 @@ func (a *analyzer) block(stmts []ast.Stmt, states []state) []state {
 }
 
 func (a *analyzer) branches(states []state, bodies ...[]ast.Stmt) []state {
+	states = mapStates(states, func(q state) state { q.row = false; return q })
 	out := append([]state{}, states...)
 	for _, b := range bodies {
 		out = union(out, a.block(b, append([]state{}, states...)))
@@ -933,6 +936,7 @@ func (a *analyzer) branches(states []state, bodies ...[]ast.Stmt) []state {
 // branchesX is branches for case bodies: poison marks the bodies as enclosed by a
 // condition that is not credential-derived (the mark is dropped after a body).
 func (a *analyzer) branchesX(states []state, poison bool, bodies ...[]ast.Stmt) []state {
+	states = mapStates(states, func(q state) state { q.row = false; return q })
 	out := append([]state{}, states...)
 	for _, b := range bodies {
 		for _, st := range states {
@@ -1133,8 +1137,11 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	creds := a.readsCred(cond)
 	hasNe, hasEq := false, false
 	neRow, eqRow := true, true // every err variable compared that way is a token parse or session lookup error
-	for _, m := range nilCmpRE.FindAllStringSubmatch(ctext, -1) {
-		vname, op := m[1], m[2]
+	for _, loc := range nilCmpRE.FindAllStringSubmatchIndex(ctext, -1) {
+		vname, op := ctext[loc[2]:loc[3]], ctext[loc[4]:loc[5]]
+		// a field (st.err) is not the lookup variable of that name; a control statement or an
+		// address-of between the lookup and this test also ends the proof
+		proof := (loc[2] == 0 || ctext[loc[2]-1] != '.') && a.rowHolds(vname, s)
 		isErr := false
 		if tracked, ok := latest(a.eassign, vname, s.Cond.Pos()); ok {
 			isErr = tracked
@@ -1144,17 +1151,17 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		if isErr {
 			hasNe, hasEq = hasNe || op == "!=", hasEq || op == "=="
 			if op == "!=" {
-				neRow = neRow && a.rowErr[vname]
+				neRow = neRow && proof && a.rowErr[vname]
 			} else {
-				eqRow = eqRow && a.rowErr[vname]
+				eqRow = eqRow && proof && a.rowErr[vname]
 			}
 		}
 	}
 	mixed := (hasNe && strings.Contains(ctext, "&&")) || (hasEq && strings.Contains(ctext, "||"))
 	errCons := hasNe || (hasEq && mixed)
 	errOther := hasEq || (hasNe && mixed)
-	rowCons := (!hasNe || neRow) && (!(hasEq && mixed) || eqRow)
-	rowOther := (!hasEq || eqRow) && (!(hasNe && mixed) || neRow)
+	rowCons := hasNe && neRow && !(hasEq && mixed)
+	rowOther := hasEq && eqRow && !(hasNe && mixed)
 	allCred, absCons, absElse := a.condInfo(s.Cond, reads)
 	var out []state
 	for _, st := range states {
@@ -1162,23 +1169,17 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		base.g, base.c, base.x = st.g || reads, st.c || creds, st.x || !allCred
 		ci := base
 		ci.e, ci.ic = st.e || errCons, allCred && absCons
-		if errCons {
-			ci.row = rowCons
-		}
+		ci.row = rowCons // the proof lives in, or directly after, the if that tests the error
 		cons := a.block(s.Body.List, []state{ci})
 		io := base
 		io.e, io.ic = st.e || errOther, allCred && absElse
-		if errOther {
-			io.row = rowOther
-		}
+		io.row = rowOther
 		var other []state
 		switch alt := s.Else.(type) {
 		case nil:
 			o := st
 			o.e = st.e || errOther
-			if errOther {
-				o.row = rowOther
-			}
+			o.row = rowOther
 			other = []state{o}
 		case *ast.IfStmt:
 			other = a.ifStmt(alt, []state{io})

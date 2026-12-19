@@ -455,6 +455,8 @@ def test_auth_lookup_rows():
         ("github.com/golang-jwt/jwt/v5", None, "Parse", True),
         ("github.com/golang-jwt/jwt/v4", "Parser", "ParseWithClaims", True),
         ("github.com/golang-jwt/jwt/v5", "Parser", "ParseUnverified", True),
+        ("github.com/golang-jwt/jwt/v5", None, "ParseUnverified", False),   # only a method of *Parser
+        ("github.com/dgrijalva/jwt-go", None, "ParseUnverified", False),
         ("github.com/coreos/go-oidc/v3/oidc", "IDTokenVerifier", "Verify", True),
         ("github.com/gorilla/sessions", "CookieStore", "Get", True),
         ("github.com/gorilla/sessions", "Store", "Get", True),

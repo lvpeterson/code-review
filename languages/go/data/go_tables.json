@@ -1875,9 +1875,7 @@
   ],
   "auth_lookups_note": "GO-ERR-004: token parses and session lookups that taint.identity does not already list with verified_by. A middleware that reaches next on the error of one of these (or of an identity row with verified_by) is fail-open. recv is the type that declares the method; pkg matches every /vN",
   "auth_lookups": [
-    {"pkg": "github.com/golang-jwt/jwt", "recv": null, "name": "ParseUnverified"},
     {"pkg": "github.com/golang-jwt/jwt", "recv": "Parser", "name": "ParseUnverified"},
-    {"pkg": "github.com/dgrijalva/jwt-go", "recv": null, "name": "ParseUnverified"},
     {"pkg": "github.com/dgrijalva/jwt-go", "recv": "Parser", "name": "ParseUnverified"},
     {"pkg": "github.com/lestrrat-go/jwx/jwt", "recv": null, "name": "Parse"},
     {"pkg": "github.com/lestrrat-go/jwx/jwt", "recv": null, "name": "ParseString"},
