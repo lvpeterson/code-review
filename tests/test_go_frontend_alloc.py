@@ -466,3 +466,18 @@ def test_forty_nested_min_max_steps_finish_quickly(tmp_path):
     got = alloc_detail(tmp_path, body)
     assert time.time() - t0 < 10, time.time() - t0
     assert got, "the flow is kept when the proof is cut off"
+
+
+def test_a_clamp_whose_initializer_writes_the_name_proves_nothing_from_before(tmp_path):
+    head = "\tlimit := 20\n\tvar err error\n\tif limit, err = strconv.Atoi(r.FormValue(\"limit\")); "
+    for cond in ("err != nil {\n\t\tlimit = 20\n\t}", "limit < 1 {\n\t\tlimit = 1\n\t}", "limit > 100 {\n\t\tlimit = 100\n\t}"):
+        got = alloc_detail(tmp_path, head + cond + "\n\t_ = err\n\tgdb.Limit(limit)")
+        assert got, cond
+
+
+def test_a_constant_of_an_inner_block_is_not_another_constant_of_that_name(tmp_path):
+    tail = "\tif n > pkgTop {\n\t\treturn\n\t}\n\t_ = make([]byte, n)"
+    inner = "\t{\n\t\tconst pkgTop = 100\n\t\t_ = pkgTop\n\t}\n"
+    assert alloc_with(tmp_path, inner + tail, "const pkgTop = 10000000\n")
+    two = "\t{\n\t\tconst pkgTop = 10000000\n\t\tif n > pkgTop {\n\t\t\treturn\n\t\t}\n\t\t_ = make([]byte, n)\n\t}\n"
+    assert alloc_detail(tmp_path, inner + two)

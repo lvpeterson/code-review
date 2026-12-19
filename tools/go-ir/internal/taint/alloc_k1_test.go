@@ -185,3 +185,18 @@ func TestAllocSolveStopKeepsMainFlows(t *testing.T) {
 		t.Errorf("unexpected limited functions without a stop: %v", l.res.Limited)
 	}
 }
+
+// A panic while the alloc flows are graded keeps the flows of every class and lists every function as limited.
+func TestPanicWhileGradingKeepsTheFlows(t *testing.T) {
+	l := k1Module(t, nil)
+	res := run(l.r, l.tb, Budget{}, hooks{beforeGrade: func() { panic("injected") }})
+	if a, b := nonAllocFlows(l.res), nonAllocFlows(res); strings.Join(a, "\n") != strings.Join(b, "\n") {
+		t.Errorf("other classes changed:\n%s\nwanted\n%s", strings.Join(b, "\n"), strings.Join(a, "\n"))
+	}
+	if len(res.Flows) != len(l.res.Flows) {
+		t.Errorf("%d flows, wanted %d", len(res.Flows), len(l.res.Flows))
+	}
+	if len(res.Limited) == 0 || res.Panic == "" {
+		t.Errorf("the stop is not reported: limited %v, panic %q", res.Limited, res.Panic)
+	}
+}

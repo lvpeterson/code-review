@@ -549,7 +549,6 @@ func (w *world) index() *allocIndex {
 	}
 	ix := &allocIndex{callers: map[*ssa.Function][]ssa.CallInstruction{}, escapes: map[*ssa.Function]bool{},
 		iface: map[*types.Named]bool{}, mod: map[*ssa.Function]bool{}}
-	w.ix = ix
 	for _, fn := range w.r.Funcs {
 		ix.mod[fn] = true
 	}
@@ -618,6 +617,7 @@ func (w *world) index() *allocIndex {
 			}
 		}
 	}
+	w.ix = ix // only when complete: a partial caller list would prove too much
 	return ix
 }
 

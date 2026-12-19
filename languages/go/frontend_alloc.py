@@ -199,8 +199,15 @@ class AllocProver:
         e = self._decls().get(name) if name != "goto" else None
         if e and e["n"]:
             return None                          # the function also declares a variable of this name
-        for x in self.da.nodes:
-            if x.type == "const_spec" and any(_t(nm) == name for nm in x.children_by_field_name("name")):
+        specs = [x for x in self.da.nodes if x.type == "const_spec"
+                 and any(_t(nm) == name for nm in x.children_by_field_name("name"))]
+        if len(specs) != 1:
+            return None                          # which one is meant is not worked out
+        for x in specs:
+            up = x.parent
+            while up is not None and up.type in ("const_declaration", "statement_list"):
+                up = up.parent
+            if up == self.da.node.child_by_field_name("body"):      # not a constant of an inner block
                 names = [_t(nm) for nm in x.children_by_field_name("name")]
                 val = x.child_by_field_name("value")
                 vs = list(val.named_children) if val is not None else []
@@ -597,6 +604,9 @@ class AllocProver:
         """``if n > C { n = C }``: (upper, lower, C) after it."""
         if s.type != "if_statement" or s.child_by_field_name("alternative") is not None:
             return None
+        init = s.child_by_field_name("initializer")
+        if init is not None and self.writes(init, name):
+            return None                          # ``if n, err = f(); ..``: nothing from before it holds
         body = _stmts(s.child_by_field_name("consequence"))
         if len(body) != 1 or body[0].type != "assignment_statement":
             return None

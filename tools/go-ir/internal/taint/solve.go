@@ -112,6 +112,8 @@ type hooks struct {
 	beforeAnalyze func(fn *ssa.Function, n int)
 	// beforeAnalyzeAlloc is the same for the alloc solve.
 	beforeAnalyzeAlloc func(fn *ssa.Function, n int)
+	// beforeGrade runs before the alloc flows are graded.
+	beforeGrade func()
 }
 
 type siteInfo struct {
@@ -215,7 +217,17 @@ func run(r *ssair.Result, t *tables.Tables, b Budget, h hooks) *Result {
 	aw := newWorld(r, t, b, hooks{beforeAnalyze: h.beforeAnalyzeAlloc})
 	aw.alloc = true
 	aw.solve()
-	aw.finishAlloc()
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil { // grading failed: the flows stay, and every function is listed as limited
+				aw.stop, aw.panicText, aw.done = reasonFailed, firstLine(rec), map[*ssa.Function]bool{}
+			}
+		}()
+		if h.beforeGrade != nil {
+			h.beforeGrade()
+		}
+		aw.finishAlloc()
+	}()
 	res.Flows = mergeFlows(res.Flows, aw.sortedFlows(aw.flows))
 	res.Limited = mergeLimitedFns(res.Limited, aw.limited())
 	if res.Panic == "" {
