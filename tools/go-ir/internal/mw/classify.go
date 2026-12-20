@@ -215,6 +215,7 @@ type analyzer struct {
 	imports map[string]string
 
 	proofOnly bool // set by mayStop: the standard library, which cannot abort gin, may get the context
+	holders   map[string]bool // variables made from the gin context, read once (see heldNames)
 
 	forms    []nextForm
 	ctxNames map[string]bool

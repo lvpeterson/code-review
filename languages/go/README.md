@@ -595,7 +595,8 @@ vocabulary later rules reuse.
   In a gin error branch with no `return` the proof also ends (`null`, a medium `REVIEW`, never silent) at a call that may
   stop the chain: the context, or a value made from it (`g := lib.Wrap(c)`), given to a function whose body is not in the
   program (`lib.Fail(c)`, and so also `lib.Log(c, err)`), a function value whose body is not known (a field `d.fail()`, a map
-  element, a package variable, a parameter, directly or inside a project function), or `log.Fatal*`, `log.Panic*` and
+  element, a package variable, a parameter, directly or inside a project function), a function that may stop it given as
+  an argument (`once.Do(d.fail)`, `lib.Run(die)`), or `log.Fatal*`, `log.Panic*` and
   `os.Exit`. The branch is the body of the `if`, its `else`, or the rest of the block after an `if err == nil` that always
   returns. A branch with no such call stays definite, and so does one that called next first or that
   gives the context only to the standard library (`slog.ErrorContext(c, ...)`).

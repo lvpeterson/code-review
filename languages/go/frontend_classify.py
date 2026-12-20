@@ -218,6 +218,11 @@ def _helper_denies_on_all_paths(target: Node, spec: dict, min_kind: int = 1) -> 
     return d and not e
 
 
+class PkgFuncs(dict):
+    """The functions of one package by name, with what ``func_fields`` read from its files (once per package)."""
+    memo: tuple | None = None
+
+
 @dataclass
 class _Analysis:
     deny_data: bool = False
@@ -242,7 +247,10 @@ class _Analysis:
     unread_deny: bool = False   # gin: a deny the walk does not see (closure, stored method value, goto)
     func_fields: set | None = None   # names read once per analysis, see func_fields() and calls_holder()
     pkg_vars: set = field(default_factory=set)
+    func_vars: set = field(default_factory=set)      # the package variables that are known to hold a function
+    func_types: set = field(default_factory=set)
     holders: set | None = None
+    assigned: dict = field(default_factory=dict)     # scope -> name -> values, see lhs_values()
 
 
 def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, middleware: bool,
@@ -252,6 +260,14 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     siblings = siblings or {}
     imports = _imports(_root(fn_node))
     a = _Analysis()
+    imports_by_root = {_root(fn_node).id: imports}
+
+    def imports_of(node):
+        """The imports of the file that holds node; a file is read once per analysis."""
+        root = _root(node)
+        if root.id not in imports_by_root:
+            imports_by_root[root.id] = _imports(root)
+        return imports_by_root[root.id]
 
     def next_forms(node):
         forms = []
@@ -459,7 +475,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         target = siblings.get(_bare(func))
         if target is None or target.id == fn_node.id:
             return 0
-        timp = _imports(_root(target))
+        timp = imports_of(target)
         if not any(c.type == "call_expression" and _is_deny_call(c, spec, timp, min_kind)
                    for c in _walk(target)):
             return 0
@@ -619,7 +635,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     def aborts_below(target, depth, seen, proof=False):
         """A same-package function reached by at most depth calls holds an Abort call of any status, or hands the
         gin context to a function that does not resolve, or holds an Abort method value, or can panic."""
-        timp = _imports(_root(target))
+        timp = imports_of(target)
         names = gin_names if target.type == "func_literal" else gin_ctx(target)
         if abort_values(target, names):
             return True
@@ -675,32 +691,53 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
 
     def lhs_values(name, scope):
         """The values given to a variable under scope; None for one that is not a plain value of its own."""
-        vals = []
-        for n in _walk(scope):
-            if n.type in ("short_var_declaration", "assignment_statement"):
-                left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
-                names = [_t(c) for c in left.named_children] if left is not None else []
-            elif n.type == "var_spec":
-                right, names = n.child_by_field_name("value"), [_t(c) for c in n.children_by_field_name("name")]
-            elif n.type == "range_clause":   # a loop variable holds an element, not a plain value
-                left, right = n.child_by_field_name("left"), None
-                names = [_t(c) for c in left.named_children] if left is not None else []
-            else:
-                continue
-            for i, nm in enumerate(names):
-                if nm == name:
-                    vs = right.named_children if right is not None else []
-                    vals.append(vs[i] if i < len(vs) else None)
-        return vals
+        if scope.id not in a.assigned:
+            a.assigned[scope.id] = table = {}
+            empty = []
+            for n in _walk(scope):
+                if n.type in ("short_var_declaration", "assignment_statement"):
+                    left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+                    names = [_t(c) for c in left.named_children] if left is not None else []
+                elif n.type == "var_spec":
+                    right = n.child_by_field_name("value")
+                    names = [_t(c) for c in n.children_by_field_name("name")]
+                    if right is None:   # var f func(): the later assignments count, if there are any
+                        empty += names
+                        continue
+                elif n.type == "range_clause":   # a loop variable holds an element, not a plain value
+                    left, right = n.child_by_field_name("left"), None
+                    names = [_t(c) for c in left.named_children] if left is not None else []
+                else:
+                    continue
+                vs = right.named_children if right is not None else []
+                for i, nm in enumerate(names):
+                    table.setdefault(nm, []).append(vs[i] if i < len(vs) else None)
+            for nm in empty:
+                table.setdefault(nm, [None])
+        return a.assigned[scope.id].get(name, [])
+
+    def calls_literal(lit, depth, seen):
+        """calls_value of a closure, read once (a closure that calls itself is being read already)."""
+        if lit.id in seen:
+            return False
+        seen.add(lit.id)
+        return calls_value(lit, depth, seen)
+
+    def func_type(text):
+        return text.startswith("func(") or text in a.func_types or bool(re.fullmatch(r"\w+\.\w*Func", text))
 
     def func_fields():
         """Names of struct fields of the package that can hold a function (a func type, a named func type)."""
         if a.func_fields is None:
+            memo = getattr(siblings, "memo", None)
+            if memo is not None and _root(fn_node).id in memo[0]:
+                _, a.func_fields, a.pkg_vars, a.func_vars, a.func_types = memo
+                return a.func_fields
             roots = {}
             for nd in (fn_node, *siblings.values()):
                 root = _root(nd)
                 roots[root.id] = root
-            named, fields = set(), []
+            named, fields, pkg_specs = set(), [], []
             for root in roots.values():
                 for n in _walk(root):
                     if n.type == "type_spec":
@@ -712,13 +749,21 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                     elif n.type == "var_spec" and n.parent.type != "block":
                         top = n.parent if n.parent.type == "var_declaration" else n.parent.parent
                         if top is not None and top.parent is not None and top.parent.type == "source_file":
-                            a.pkg_vars |= {_t(c) for c in n.children_by_field_name("name")}
-            a.func_fields = set()
+                            names = {_t(c) for c in n.children_by_field_name("name")}
+                            a.pkg_vars |= names
+                            pkg_specs.append((n, names))
+            a.func_types, a.func_fields = named, set()
             for n in fields:
                 ty = n.child_by_field_name("type")
-                if ty is not None and (ty.type == "function_type" or _t(ty) in named
-                                       or (ty.type == "qualified_type" and _t(ty).endswith("Func"))):
+                if ty is not None and func_type(_t(ty)):
                     a.func_fields |= {_t(c) for c in n.children_by_field_name("name")}
+            for n, names in pkg_specs:
+                ty, value = n.child_by_field_name("type"), n.child_by_field_name("value")
+                if (ty is not None and func_type(_t(ty))) or (
+                        value is not None and any(v.type == "func_literal" for v in value.named_children)):
+                    a.func_vars |= names
+            if isinstance(siblings, PkgFuncs):
+                siblings.memo = (set(roots), a.func_fields, a.pkg_vars, a.func_vars, a.func_types)
         return a.func_fields
 
     def unknown_value(name, scope, depth, seen):
@@ -726,7 +771,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         vals = lhs_values(name, scope)
         if vals:
             return any(v is None or unparen(v).type != "func_literal" or depth == 0
-                       or calls_value(unparen(v), depth - 1, seen) for v in vals)
+                       or calls_literal(unparen(v), depth - 1, seen) for v in vals)
         func_fields()
         outer = scope   # a parameter, a variable of an enclosing function, or a package variable
         while outer is not None:
@@ -743,7 +788,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         while scope.parent is not None and scope.type not in ("function_declaration", "method_declaration") \
                 and scope.id != fn_node.id:
             scope = scope.parent
-        timp = _imports(_root(node))
+        timp = imports_of(node)
         for n in _walk(node):
             if n.type != "call_expression":
                 continue
@@ -769,11 +814,49 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 seen.add(t.id)
                 if calls_value(t, depth - 1, seen):
                     return True
+            an = n.child_by_field_name("arguments")
+            if an is not None and any(stop_value(c, scope, timp, depth, seen) for c in an.named_children):
+                return True
         return False
+
+    def stop_value(e, scope, imps, depth, seen):
+        """The argument e is a function that may stop the chain when the callee runs it (once.Do(d.fail),
+        lib.Run(die)). A literal in place is read by calls_value and hands_ctx."""
+        e = unparen(e)
+        if e.type not in ("identifier", "selector_expression"):
+            return False
+        fields, name = func_fields(), _bare(e)
+        if e.type == "selector_expression":
+            op = e.child_by_field_name("operand")
+            if op.type == "identifier" and _t(op) in imps:
+                return bool(_QUIT_RE.match(name))
+            if op.type == "identifier" and _t(op) in gin_names:
+                return False
+            if name in fields:
+                return True
+        else:
+            vals = [unparen(v) for v in lhs_values(name, scope) if v is not None]
+            if vals:
+                return any(calls_literal(v, depth - 1, seen) if v.type == "func_literal" and depth > 0
+                           else v.type == "selector_expression" and _bare(v) in fields
+                           or resolve(v, imps) is not None for v in vals)
+            outer = scope
+            while outer is not None:
+                own = outer.child_by_field_name("parameters") if outer.type in (
+                    "func_literal", "function_declaration", "method_declaration") else None
+                for nm, ty in _params(own) if own is not None else ():
+                    if nm == name:
+                        return func_type(ty)
+                outer = outer.parent
+            if name in a.pkg_vars:
+                return name in a.func_vars
+        t = resolve(e, imps)
+        return t is not None and t.id != fn_node.id and depth > 0 and (
+            aborts_below(t, depth, set(), True) or calls_value(t, depth - 1, seen))
 
     def keeps_ctx(node, names, depth, seen):
         """node stores the context, or gives it to a function that does not resolve or that stores it."""
-        timp = _imports(_root(node))
+        timp = imports_of(node)
         for n in _walk(node):
             if stores_ctx(n, names):
                 return True
@@ -795,9 +878,17 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                  or (n.named_children[0] if n.named_children else None))
         return n
 
+    def wraps_ctx(e):
+        """e is c, (c), &c or *c for a gin context c."""
+        while e is not None and (e.type == "parenthesized_expression"
+                                 or (e.type == "unary_expression" and _t(e)[0] in "&*")):
+            e = e.named_children[0] if e.named_children else None
+        return e is not None and e.type == "identifier" and _t(e) in ctx_names
+
     def calls_holder(node):
         """A call under node has a receiver or an argument that was made from the gin context (g := lib.Wrap(c),
-        g := resp.Gin{C: c}): it may abort the chain through it. The standard library cannot."""
+        g := resp.Gin{C: c}): it may abort the chain through it. The standard library cannot. The same holds
+        for the context in brackets or behind & or *."""
         if a.holders is None:
             a.holders = set()
             for n in _walk(fn_node):
@@ -817,13 +908,14 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                     if _t(v) in gin_names if v.type == "identifier" else keeps_ctx(v, gin_names, 4, set()):
                         a.holders.add(nm.split(".", 1)[0])
             a.holders -= {"_"} | gin_names
-        if not a.holders:
-            return False
         for n in _walk(node):
             if n.type != "call_expression":
                 continue
             func, an = unparen(n.child_by_field_name("function")), n.child_by_field_name("arguments")
             args = [unparen(c) for c in an.named_children] if an is not None else []
+            if not std_call(n, imports) and resolve(func, imports) is None and any(
+                    c.type != "identifier" and wraps_ctx(c) for c in (an.named_children if an is not None else ())):
+                return True
             if func is not None and func.type == "selector_expression":
                 if std_call(n, imports):
                     continue

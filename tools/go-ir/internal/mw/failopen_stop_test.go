@@ -1,6 +1,10 @@
 package mw_test
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 // The error branch of a gin middleware that has no return is a proven fail-open only when nothing in it may stop
 // the chain. Same shapes as GIN_STOP in tests/test_go_failopen_proof.py.
@@ -12,6 +16,7 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"sync"
 
 	"example.com/closed/lib"
 	"github.com/gin-gonic/gin"
@@ -34,12 +39,15 @@ func (d deps) record(err error) { d.logger.Println(d.note, err) }
 var d deps
 var hook func()
 var logf = log.Printf
+var once sync.Once
 
 func main() {}
 
 func kf(*jwt.Token) (interface{}, error) { return nil, nil }
 func logCtx(c *gin.Context, err error)    { slog.ErrorContext(c, "auth", "err", err) }
 func logIt(err error)                     { log.Println("auth", err) }
+func logRaw()                             { log.Println("auth") }
+func die()                                { log.Fatal("auth") }
 
 `
 
@@ -104,6 +112,24 @@ func TestFailOpenGinBranchMayStopChain(t *testing.T) {
 		{"badNextThenLib", "", "if err != nil {\n\t\tc.Next()\n\t\tlib.Log(c, err)\n\t\treturn\n\t}", "true"},
 		{"badOtherBranch", "", "if err != nil {\n\t\tlog.Println(err)\n\t} else {\n\t\tlib.Trace(c)\n\t}", "true"},
 		{"badWriteMaybeLib", "", "if err != nil {\n\t\tc.String(401, \"bad\")\n\t\tif raw == \"x\" {\n\t\t\tlib.Fail(c)\n\t\t}\n\t}", "true"},
+		{"okStdRunsField", "", "if err != nil {\n\t\tonce.Do(d.fail)\n\t}", "null"},
+		{"okStdRunsOwn", "", "if err != nil {\n\t\tonce.Do(die)\n\t}", "null"},
+		{"okLibRunsField", "", "if err != nil {\n\t\tlib.Run(d.fail)\n\t}", "null"},
+		{"okLibRunsOwn", "", "if err != nil {\n\t\tlib.Run(die)\n\t}", "null"},
+		{"okLibRunsFatal", "", "if err != nil {\n\t\tlib.Run(log.Fatal)\n\t}", "null"},
+		{"okLibRunsMethod", "", "if err != nil {\n\t\tlib.Run(d.deny)\n\t}", "null"},
+		{"okLibRunsLocal", "f := d.fail", "if err != nil {\n\t\tlib.Run(f)\n\t}", "null"},
+		{"okLibRunsPkg", "", "if err != nil {\n\t\tlib.Run(hook)\n\t}", "null"},
+		{"okLibRunsLit", "f := func() { d.fail() }", "if err != nil {\n\t\tlib.Run(f)\n\t}", "null"},
+		{"okParenCtx", "", "if err != nil {\n\t\tlib.Fail((c))\n\t}", "null"},
+		{"okAddrCtx", "", "if err != nil {\n\t\tlib.Fail(&c)\n\t}", "null"},
+		{"badLibRunsOwn", "", "if err != nil {\n\t\tlib.Run(logRaw)\n\t}", "true"},
+		{"badLibRunsMethod", "", "if err != nil {\n\t\tlib.Run(d.record)\n\t}", "true"},
+		{"badLibRunsLit", "f := func() { log.Println(raw) }", "if err != nil {\n\t\tlib.Run(f)\n\t}", "true"},
+		{"badStdParenCtx", "", "if err != nil {\n\t\tslog.ErrorContext((c), \"auth\")\n\t}", "true"},
+		{"badLibValues", "", "if err != nil {\n\t\tlib.Count(raw, d.note, err)\n\t}", "true"},
+		{"badClosureRecursive", "var f func(n int)\n\tf = func(n int) {\n\t\tif n > 0 {\n\t\t\tf(n - 1)\n\t\t}\n\t}", "if err != nil {\n\t\tf(3)\n\t}", "true"},
+		{"okClosureTwice", "f := func() { d.fail() }\n\tg := func() { f(); f() }", "if err != nil {\n\t\tg()\n\t}", "null"},
 	}
 	src := ginStopHead
 	for _, c := range cases {
@@ -142,5 +168,20 @@ func TestFailOpenGinFactoryBranchMayStopChain(t *testing.T) {
 	for name, want := range map[string]string{"okParam": "null", "okDeps": "null", "okLib": "null", "badLog": "true",
 		"okSelect": "null", "badLoop": "null"} {
 		wantFO(t, w, name, "gin", "fail_open", want)
+	}
+}
+
+// The values made from the context are looked up once per middleware, not once per statement of the error branch.
+func TestFailOpenGinManyHeldContextsIsNotCubic(t *testing.T) {
+	pre := ""
+	for i := 0; i < 400; i++ {
+		pre += "\tx := lib.Get(c)\n\t_ = x\n"
+	}
+	body := "if err != nil {\n" + strings.Repeat("\t\tlog.Println(err)\n", 400) + "\t}"
+	w := modApp(t, "gin", []modDef{jwtMod("v5")}, map[string]string{"main.go": ginStopHead + ginStopMW("badMany", pre, body)})
+	start := time.Now()
+	wantFO(t, w, "badMany", "gin", "fail_open", "true")
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("took %s", d)
 	}
 }

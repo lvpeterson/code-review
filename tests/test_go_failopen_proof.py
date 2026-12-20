@@ -1741,6 +1741,7 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"sync"
 
 	"example.com/closed/lib"
 	"github.com/gin-gonic/gin"
@@ -1763,12 +1764,15 @@ func (d deps) record(err error) { d.logger.Println(d.note, err) }
 var d deps
 var hook func()
 var logf = log.Printf
+var once sync.Once
 
 func main() {}
 
 func kf(*jwt.Token) (interface{}, error) { return nil, nil }
 func logCtx(c *gin.Context, err error)    { slog.ErrorContext(c, "auth", "err", err) }
 func logIt(err error)                     { log.Println("auth", err) }
+func logRaw()                             { log.Println("auth") }
+func die()                                { log.Fatal("auth") }
 
 '''
 
@@ -1819,6 +1823,24 @@ GIN_STOP = {
     "badNextThenLib": ("", "if err != nil {\n\t\tc.Next()\n\t\tlib.Log(c, err)\n\t\treturn\n\t}", True),
     "badOtherBranch": ("", "if err != nil {\n\t\tlog.Println(err)\n\t} else {\n\t\tlib.Trace(c)\n\t}", True),
     "badWriteMaybeLib": ("", "if err != nil {\n\t\tc.String(401, \"bad\")\n\t\tif raw == \"x\" {\n\t\t\tlib.Fail(c)\n\t\t}\n\t}", True),
+    "okStdRunsField": ("", "if err != nil {\n\t\tonce.Do(d.fail)\n\t}", None),
+    "okStdRunsOwn": ("", "if err != nil {\n\t\tonce.Do(die)\n\t}", None),
+    "okLibRunsField": ("", "if err != nil {\n\t\tlib.Run(d.fail)\n\t}", None),
+    "okLibRunsOwn": ("", "if err != nil {\n\t\tlib.Run(die)\n\t}", None),
+    "okLibRunsFatal": ("", "if err != nil {\n\t\tlib.Run(log.Fatal)\n\t}", None),
+    "okLibRunsMethod": ("", "if err != nil {\n\t\tlib.Run(d.deny)\n\t}", None),
+    "okLibRunsLocal": ("f := d.fail", "if err != nil {\n\t\tlib.Run(f)\n\t}", None),
+    "okLibRunsPkg": ("", "if err != nil {\n\t\tlib.Run(hook)\n\t}", None),
+    "okLibRunsLit": ("f := func() { d.fail() }", "if err != nil {\n\t\tlib.Run(f)\n\t}", None),
+    "okParenCtx": ("", "if err != nil {\n\t\tlib.Fail((c))\n\t}", None),
+    "okAddrCtx": ("", "if err != nil {\n\t\tlib.Fail(&c)\n\t}", None),
+    "badLibRunsOwn": ("", "if err != nil {\n\t\tlib.Run(logRaw)\n\t}", True),
+    "badLibRunsMethod": ("", "if err != nil {\n\t\tlib.Run(d.record)\n\t}", True),
+    "badLibRunsLit": ("f := func() { log.Println(raw) }", "if err != nil {\n\t\tlib.Run(f)\n\t}", True),
+    "badStdParenCtx": ("", "if err != nil {\n\t\tslog.ErrorContext((c), \"auth\")\n\t}", True),
+    "badLibValues": ("", "if err != nil {\n\t\tlib.Count(raw, d.note, err)\n\t}", True),
+    "badClosureRecursive": ("var f func(n int)\n\tf = func(n int) {\n\t\tif n > 0 {\n\t\t\tf(n - 1)\n\t\t}\n\t}", "if err != nil {\n\t\tf(3)\n\t}", True),
+    "okClosureTwice": ("f := func() { d.fail() }\n\tg := func() { f(); f() }", "if err != nil {\n\t\tg()\n\t}", None),
 }
 
 
@@ -1837,6 +1859,26 @@ def test_front_end_gin_branch_that_may_stop_the_chain(tmp_path):
     got = _front(tmp_path)
     assert {n: (got[n].behaviour, got[n].fail_open) for n in GIN_STOP} == {
         n: ("fail_open", want) for n, (_, _, want) in GIN_STOP.items()}
+
+
+def test_front_end_reads_a_closure_once(tmp_path, monkeypatch):
+    """Closures that call each other many times are not read again for every call."""
+    import languages.go.frontend_classify as fc
+    pre = "f0 := func() { log.Println(raw) }\n" + "".join(
+        f"\tf{i} := func() {{\n" + f"\t\tf{i - 1}()\n" * 12 + "\t}\n" for i in range(1, 4))
+    monkeypatch.setitem(GIN_STOP, "badChain", (pre, "if err != nil {\n\t\tf3()\n\t}", True))
+    for n in list(GIN_STOP):
+        if n != "badChain":
+            monkeypatch.delitem(GIN_STOP, n)
+    _gin_stop_app(tmp_path)
+    walks, real = [0], fc._walk
+
+    def counted(*args, **kw):
+        walks[0] += 1
+        return real(*args, **kw)
+    monkeypatch.setattr(fc, "_walk", counted)
+    assert _front(tmp_path)["badChain"].fail_open is True
+    assert walks[0] < 1500
 
 
 def test_scan_of_a_branch_that_may_stop_the_chain_is_never_silent_or_high(tmp_path, monkeypatch):

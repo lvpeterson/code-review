@@ -63,16 +63,17 @@ func hasDefault(b *ast.BlockStmt) bool {
 }
 
 // mayStop: n hands the context on, aborts in a closure, panics or exits (handsCtx), calls a function value whose body
-// is not known, or calls something through a value that was made from the context.
+// is not known, passes on a function that may do one of these, or calls something through a value that was made from
+// the context.
 func (a *analyzer) mayStop(n ast.Node) bool {
 	a.proofOnly = true
 	defer func() { a.proofOnly = false }()
-	return a.handsCtx(n) || a.callsValue(a.u, n, maxDenyDepth, map[*unit]bool{}) || a.callsHolder(n)
+	return a.handsCtx(n) || a.callsValue(a.u, n, maxDenyDepth, map[ast.Node]bool{}) || a.callsHolder(n)
 }
 
 // callsValue: a call under n, or in a project function it reaches, runs a function value (a field, a map element, a
 // package variable, a parameter). A local variable that only ever holds literals is read through.
-func (a *analyzer) callsValue(u *unit, n ast.Node, depth int, seen map[*unit]bool) bool {
+func (a *analyzer) callsValue(u *unit, n ast.Node, depth int, seen map[ast.Node]bool) bool {
 	info, found := u.info(), false
 	ast.Inspect(n, func(x ast.Node) bool {
 		call, ok := x.(*ast.CallExpr)
@@ -95,13 +96,55 @@ func (a *analyzer) callsValue(u *unit, n ast.Node, depth int, seen map[*unit]boo
 		case *ast.CallExpr, *ast.TypeAssertExpr, *ast.StarExpr:
 			found = true
 		}
-		if t := a.targetFrom(u, call); !found && t != nil && t.body != nil && t != a.u && depth > 0 && !seen[t] {
-			seen[t] = true
+		if t := a.targetFrom(u, call); !found && t != nil && t.body != nil && t != a.u && depth > 0 && !seen[t.node] {
+			seen[t.node] = true
 			found = a.callsValue(t, t.body, depth-1, seen)
+		}
+		for _, arg := range call.Args {
+			found = found || a.stopValue(u, arg, depth, seen)
 		}
 		return !found
 	})
 	return found
+}
+
+// stopValue: the argument e is a function that may stop the chain when the callee runs it (once.Do(d.fail),
+// lib.Run(die)). A literal in place is read by callsValue and handsCtx.
+func (a *analyzer) stopValue(u *unit, e ast.Expr, depth int, seen map[ast.Node]bool) bool {
+	e = unparenExpr(e)
+	info := u.info()
+	t := info.TypeOf(e)
+	if t == nil {
+		return false
+	}
+	if _, ok := t.Underlying().(*types.Signature); !ok {
+		return false
+	}
+	var obj types.Object
+	switch f := e.(type) {
+	case *ast.Ident:
+		if obj = usedObj(info, f); obj != nil {
+			if _, ok := obj.(*types.Var); ok {
+				return a.unknownValue(u, f.Name, depth, seen)
+			}
+		}
+	case *ast.SelectorExpr:
+		if obj = usedObj(info, f.Sel); obj != nil {
+			if _, ok := obj.(*types.Var); ok {
+				return true
+			}
+		}
+	}
+	fn, ok := obj.(*types.Func)
+	if !ok {
+		return false
+	}
+	if quitRE.MatchString(fn.Name()) {
+		return true
+	}
+	b := a.idx.byObj[fn.Origin()]
+	return b != nil && b.body != nil && b != a.u && depth > 0 &&
+		(a.abortsBelow(b, b.body, depth, map[*unit]bool{}) || a.callsValue(b, b.body, depth-1, seen))
 }
 
 func usedObj(info *types.Info, id *ast.Ident) types.Object {
@@ -124,7 +167,7 @@ func namesFunc(info *types.Info, e ast.Expr) bool {
 }
 
 // unknownValue: the function variable name of u may hold something other than a literal that calls no value itself.
-func (a *analyzer) unknownValue(u *unit, name string, depth int, seen map[*unit]bool) bool {
+func (a *analyzer) unknownValue(u *unit, name string, depth int, seen map[ast.Node]bool) bool {
 	vals, unknown := 0, false
 	eachAssign(u.node, func(names []string, right []ast.Expr, _ token.Pos) {
 		for i, nm := range names {
@@ -137,34 +180,47 @@ func (a *analyzer) unknownValue(u *unit, name string, depth int, seen map[*unit]
 				continue
 			}
 			lit, ok := unparenExpr(right[i]).(*ast.FuncLit)
+			if ok && seen[lit] {
+				continue // read already, or being read (a closure that calls itself)
+			}
+			if ok {
+				seen[lit] = true
+			}
 			unknown = !ok || depth == 0 || a.callsValue(u, lit.Body, depth-1, seen)
 		}
 	})
 	return unknown || vals == 0
 }
 
-// callsHolder: a call under n has a receiver or an argument that was made from the gin context (g := lib.Wrap(c),
-// g := resp.Gin{C: c}): it may abort the chain through it. The standard library cannot.
-func (a *analyzer) callsHolder(n ast.Node) bool {
-	holders := map[string]bool{}
+// heldNames lists the variables that were made from the gin context (g := lib.Wrap(c), g := resp.Gin{C: c}).
+func (a *analyzer) heldNames() map[string]bool {
+	if a.holders != nil {
+		return a.holders
+	}
+	holders, ctx := map[string]bool{}, ginCtxParams(a.u)
 	eachAssign(a.u.node, func(names []string, right []ast.Expr, _ token.Pos) {
 		for i, nm := range names {
 			r := i
 			if len(right) == 1 {
 				r = 0
 			}
-			if r < len(right) && a.holdsCtx(right[r]) {
+			if r < len(right) && a.holdsCtx(right[r], ctx) {
 				holders[strings.SplitN(nm, ".", 2)[0]] = true
 			}
 		}
 	})
 	delete(holders, "_")
-	for nm := range ginCtxParams(a.u) {
+	for nm := range ctx {
 		delete(holders, nm) // the context itself: handsCtx and hasAbort read it
 	}
-	if len(holders) == 0 {
-		return false
-	}
+	a.holders = holders
+	return holders
+}
+
+// callsHolder: a call under n has a receiver or an argument that was made from the gin context: it may abort the
+// chain through it. The standard library cannot. The same holds for the context in brackets or behind & or *.
+func (a *analyzer) callsHolder(n ast.Node) bool {
+	holders := a.heldNames()
 	is := func(e ast.Expr) bool {
 		if un, ok := unparenExpr(e).(*ast.UnaryExpr); ok && un.Op == token.AND {
 			e = un.X
@@ -185,11 +241,35 @@ func (a *analyzer) callsHolder(n ast.Node) bool {
 			found = is(rootOf(sel.X))
 		}
 		for _, arg := range call.Args {
-			found = found || is(arg)
+			found = found || is(arg) || (a.wrapsCtx(arg) && a.targetFrom(a.u, call) == nil)
 		}
 		return !found
 	})
 	return found
+}
+
+// wrapsCtx: e is (c), &c or *c for a gin context c; the plain c is read by handsCtx.
+func (a *analyzer) wrapsCtx(e ast.Expr) bool {
+	if _, plain := e.(*ast.Ident); plain {
+		return false
+	}
+	for {
+		switch x := e.(type) {
+		case *ast.ParenExpr:
+			e = x.X
+		case *ast.StarExpr:
+			e = x.X
+		case *ast.UnaryExpr:
+			if x.Op != token.AND {
+				return false
+			}
+			e = x.X
+		case *ast.Ident:
+			return a.ctxNames[x.Name]
+		default:
+			return false
+		}
+	}
 }
 
 // plainValue: the variable has a basic type or is an error: it cannot hold the context.
@@ -258,8 +338,7 @@ func rootOf(e ast.Expr) ast.Expr {
 
 // holdsCtx: the value of e may keep the gin context: it is the context, a literal that stores it, or the result of a
 // function that gets it and whose body is not in the program or stores it or hands it on.
-func (a *analyzer) holdsCtx(e ast.Expr) bool {
-	ctx := ginCtxParams(a.u)
+func (a *analyzer) holdsCtx(e ast.Expr, ctx map[string]bool) bool {
 	if id, ok := unparenExpr(e).(*ast.Ident); ok {
 		return ctx[id.Name]
 	}
