@@ -579,6 +579,13 @@ vocabulary later rules reuse.
   is `unknown`, not `never_denies`. A plain return that is not on an error or credential branch (a skip for `OPTIONS` or a
   public path) gives no definite finding. net/http, chi, echo, fiber and gorilla are unchanged: there a return without
   next stops the request. The classification itself and every other rule are unchanged.
+  In a gin error branch with no `return` the proof also ends (`null`, a medium `REVIEW`, never silent) at a call that may
+  stop the chain: the context, or a value made from it (`g := lib.Wrap(c)`), given to a function whose body is not in the
+  program (`lib.Fail(c)`, and so also `lib.Log(c, err)`), a function value whose body is not known (a field `d.fail()`, a map
+  element, a package variable, a parameter, directly or inside a project function), or `log.Fatal*`, `log.Panic*` and
+  `os.Exit`. The branch is the body of the `if`, its `else`, or the rest of the block after an `if err == nil` that always
+  returns. A branch with no such call stays definite, and so does one that called next first or that
+  gives the context only to the standard library (`slog.ErrorContext(c, ...)`).
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
   - silent: a parse or session error assigned to `_`; an error tested in a
@@ -600,8 +607,12 @@ vocabulary later rules reuse.
     (`if stale(tok) { return }`); a type switch on the error (`switch err.(type) { case *x: return }`); a `select` case
     that only returns (a timeout); a 401 or 403 abort on `c.Copy()` or in a new goroutine, which stops nothing;
     `if lib.Check(c) { c.Next(); return }` that falls off the end when `Check` does not abort.
-  - verify by hand (gin, both producers, a definite GO-ERR-004 on correct code): an error branch with no `return` that
-    stops the chain only through a function in another module, a field (`d.fail()`), or `log.Panic`/`log.Fatal`.
+  - verify by hand (gin, both producers, a definite GO-ERR-004 on correct code): a chain that is stopped only after the
+    error branch (`if err != nil { c.Set("err", err) }` and then `lib.Finish(c)`), or in the branch by a function of another
+    module or an interface method that gets neither the context nor a value made from it (`lib.Die(err)`). Front end only
+    (already `REVIEW`, high): a function variable of another package (`hooks.Fail()`).
+  - verify by hand (net/http, chi, echo, fiber, a definite GO-ERR-004 on correct code): an error branch with no `return`
+    that ends in `log.Panic*` or `log.Fatal*`.
 - **GO-LOG-002** (medium) -- a log call with an argument whose names include a secret token (`password`, `token`,
   `secret`, `cookie`, `authorization`, ...), unless the last token of that name is `length`, `len`, `count`, `hash`,
   `valid`, `ok`, `set`, `id`, `ids`, `type`, `kind`, `name`, `exp`, `expiry`, `expires`, `at` or `url`. A call named

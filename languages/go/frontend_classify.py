@@ -6,13 +6,13 @@ framework's next function, does it deny, and is the deny tied to credentials.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from tree_sitter import Node
 
-from languages.go.frontend_common import (_assign_pairs, _bare, _default_name, _imports, _params, _root,
-                                          _stmts, _t, _walk)
+from languages.go.frontend_common import (_assign_pairs, _bare, _default_name, _imports, _is_std, _params,
+                                          _root, _stmts, _t, _walk)
 from languages.go.tables import load_tables
 
 _REQ_RE = re.compile(r"Header|Cookie|Query|FormValue|PostForm|Authorization|BasicAuth|"
@@ -147,6 +147,8 @@ class _St(NamedTuple):
     ab: bool = False   # gin: the path is known aborted
     ca: bool = False   # gin: the path called a local closure or stored method value that aborts
     pe: bool = False   # the innermost branch tests an error (any error, not only a credential one)
+    eb: bool = False   # gin: inside the branch of a lookup error (or past an if whose other side left)
+    ms: bool = False   # gin: a call in such a branch may have stopped the chain: nothing further here is proven
 
 
 def _apply(q: _St, nx: bool, dn: bool, un: bool, wr: bool = False) -> _St:
@@ -238,6 +240,9 @@ class _Analysis:
     reads_creds: bool = False
     auth_calls: bool = False
     unread_deny: bool = False   # gin: a deny the walk does not see (closure, stored method value, goto)
+    func_fields: set | None = None   # names read once per analysis, see func_fields() and calls_holder()
+    pkg_vars: set = field(default_factory=set)
+    holders: set | None = None
 
 
 def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, middleware: bool,
@@ -603,7 +608,15 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                     return True
         return False
 
-    def aborts_below(target, depth, seen):
+    def std_call(call, imps):
+        """The call names a function of an imported standard library package, which cannot abort gin."""
+        func = unparen(call.child_by_field_name("function"))
+        if func is None or func.type != "selector_expression":
+            return False
+        op = func.child_by_field_name("operand")
+        return op.type == "identifier" and _is_std(imps.get(_t(op)) or ".")
+
+    def aborts_below(target, depth, seen, proof=False):
         """A same-package function reached by at most depth calls holds an Abort call of any status, or hands the
         gin context to a function that does not resolve, or holds an Abort method value, or can panic."""
         timp = _imports(_root(target))
@@ -619,19 +632,19 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 return True
             func = n.child_by_field_name("function")
             t = resolve(func, timp)
-            if t is None and passes_ctx(n, names):
+            if t is None and passes_ctx(n, names) and not (proof and std_call(n, timp)):
                 return True
             if t is not None and depth > 0 and t.id != fn_node.id and t.id not in seen:
                 seen.add(t.id)
-                if aborts_below(t, depth - 1, seen):
+                if aborts_below(t, depth - 1, seen, proof):
                     return True
         return False
 
-    def hands_ctx(s):
+    def hands_ctx(s, proof=False):
         """gin: s hands the context to a function whose body is not in the file, or makes an Abort method value or a
         literal that aborts (wherever it is kept), or may end in a panic or exit. The chain may be stopped, so a
-        later return is not proven to leave it running."""
-        if abort_values(s, gin_names) or any(n.type == "func_literal" and aborts_below(n, 4, set())
+        later return is not proven to leave it running. proof: the standard library may get the context."""
+        if abort_values(s, gin_names) or any(n.type == "func_literal" and aborts_below(n, 4, set(), proof)
                                              for n in _walk(s)):
             return True
         for n in _walk(s, skip_literals=True):
@@ -646,14 +659,192 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                     t = siblings.get(_bare(func))
                     if t is not None:
                         # a resolved callee that aborts in some form (not an auth deny) may stop the chain
-                        if t.id != fn_node.id and aborts_below(t, 4, set()):
+                        if t.id != fn_node.id and aborts_below(t, 4, set(), proof):
                             return True
                         continue
+            if proof and std_call(n, imports):
+                continue
             an = n.child_by_field_name("arguments")
             if an is not None and any(c.type == "identifier" and _t(c) in ctx_names
                                       for c in an.named_children):
                 return True
         return False
+
+    # The proof of GO-ERR-004: an error branch without a return is a proven fail-open only when nothing in it may
+    # stop the chain (or end the request with a panic or exit). Same model as stop.go of the go-ir helper, by name.
+
+    def lhs_values(name, scope):
+        """The values given to a variable under scope; None for one that is not a plain value of its own."""
+        vals = []
+        for n in _walk(scope):
+            if n.type in ("short_var_declaration", "assignment_statement"):
+                left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+                names = [_t(c) for c in left.named_children] if left is not None else []
+            elif n.type == "var_spec":
+                right, names = n.child_by_field_name("value"), [_t(c) for c in n.children_by_field_name("name")]
+            elif n.type == "range_clause":   # a loop variable holds an element, not a plain value
+                left, right = n.child_by_field_name("left"), None
+                names = [_t(c) for c in left.named_children] if left is not None else []
+            else:
+                continue
+            for i, nm in enumerate(names):
+                if nm == name:
+                    vs = right.named_children if right is not None else []
+                    vals.append(vs[i] if i < len(vs) else None)
+        return vals
+
+    def func_fields():
+        """Names of struct fields of the package that can hold a function (a func type, a named func type)."""
+        if a.func_fields is None:
+            roots = {}
+            for nd in (fn_node, *siblings.values()):
+                root = _root(nd)
+                roots[root.id] = root
+            named, fields = set(), []
+            for root in roots.values():
+                for n in _walk(root):
+                    if n.type == "type_spec":
+                        ty = n.child_by_field_name("type")
+                        if ty is not None and ty.type == "function_type":
+                            named.add(_t(n.child_by_field_name("name")))
+                    elif n.type == "field_declaration":
+                        fields.append(n)
+                    elif n.type == "var_spec" and n.parent.type != "block":
+                        top = n.parent if n.parent.type == "var_declaration" else n.parent.parent
+                        if top is not None and top.parent is not None and top.parent.type == "source_file":
+                            a.pkg_vars |= {_t(c) for c in n.children_by_field_name("name")}
+            a.func_fields = set()
+            for n in fields:
+                ty = n.child_by_field_name("type")
+                if ty is not None and (ty.type == "function_type" or _t(ty) in named
+                                       or (ty.type == "qualified_type" and _t(ty).endswith("Func"))):
+                    a.func_fields |= {_t(c) for c in n.children_by_field_name("name")}
+        return a.func_fields
+
+    def unknown_value(name, scope, depth, seen):
+        """name is a function variable that may hold something other than a literal that calls no value itself."""
+        vals = lhs_values(name, scope)
+        if vals:
+            return any(v is None or unparen(v).type != "func_literal" or depth == 0
+                       or calls_value(unparen(v), depth - 1, seen) for v in vals)
+        func_fields()
+        outer = scope   # a parameter, a variable of an enclosing function, or a package variable
+        while outer is not None:
+            if outer.type in ("func_literal", "function_declaration", "method_declaration") and (
+                    any(nm == name for nm, _ in _params(outer)) or lhs_values(name, outer)):
+                return True
+            outer = outer.parent
+        return name in a.pkg_vars
+
+    def calls_value(node, depth, seen):
+        """A call under node, or in a same-package function it reaches, runs a function value (a field, a map
+        element, a package variable, a parameter). A local that only ever holds literals is read through."""
+        scope = node
+        while scope.parent is not None and scope.type not in ("function_declaration", "method_declaration") \
+                and scope.id != fn_node.id:
+            scope = scope.parent
+        timp = _imports(_root(node))
+        for n in _walk(node):
+            if n.type != "call_expression":
+                continue
+            func = unparen(n.child_by_field_name("function"))
+            if func is None:
+                continue
+            t = resolve(func, timp)
+            if func.type == "identifier" and t is None and unknown_value(_t(func), scope, depth, seen):
+                return True
+            if func.type == "selector_expression":
+                op = func.child_by_field_name("operand")
+                if not (op.type == "identifier" and (_t(op) in timp or _t(op) in gin_names)) \
+                        and _bare(func) in func_fields():
+                    return True
+            if func.type == "index_expression":   # a generic call f[T]() names a function, m["k"]() does not
+                op = func.child_by_field_name("operand")
+                if not (resolve(op, timp) is not None or (
+                        op.type == "selector_expression" and _t(op.child_by_field_name("operand")) in timp)):
+                    return True
+            if func.type in ("call_expression", "type_assertion_expression"):
+                return True
+            if t is not None and depth > 0 and t.id != fn_node.id and t.id not in seen:
+                seen.add(t.id)
+                if calls_value(t, depth - 1, seen):
+                    return True
+        return False
+
+    def keeps_ctx(node, names, depth, seen):
+        """node stores the context, or gives it to a function that does not resolve or that stores it."""
+        timp = _imports(_root(node))
+        for n in _walk(node):
+            if stores_ctx(n, names):
+                return True
+            if n.type != "call_expression" or not passes_ctx(n, names):
+                continue
+            t = resolve(n.child_by_field_name("function"), timp)
+            if t is None:
+                return True
+            if depth > 0 and t.id not in seen:
+                seen.add(t.id)
+                if keeps_ctx(t, gin_ctx(t), depth - 1, seen):
+                    return True
+        return False
+
+    def root_of(n):
+        while n is not None and n.type in ("selector_expression", "index_expression", "call_expression",
+                                           "parenthesized_expression", "unary_expression"):
+            n = (n.child_by_field_name("operand") or n.child_by_field_name("function")
+                 or (n.named_children[0] if n.named_children else None))
+        return n
+
+    def calls_holder(node):
+        """A call under node has a receiver or an argument that was made from the gin context (g := lib.Wrap(c),
+        g := resp.Gin{C: c}): it may abort the chain through it. The standard library cannot."""
+        if a.holders is None:
+            a.holders = set()
+            for n in _walk(fn_node):
+                if n.type in ("short_var_declaration", "assignment_statement"):
+                    left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+                    names = [_t(c) for c in left.named_children] if left is not None else []
+                elif n.type == "var_spec":
+                    right, names = n.child_by_field_name("value"), [_t(c) for c in n.children_by_field_name("name")]
+                else:
+                    continue
+                vals = right.named_children if right is not None else []
+                for i, nm in enumerate(names):
+                    v = vals[0] if len(vals) == 1 else (vals[i] if i < len(vals) else None)
+                    if v is None or "err" in nm.lower():
+                        continue
+                    v = unparen(v)
+                    if _t(v) in gin_names if v.type == "identifier" else keeps_ctx(v, gin_names, 4, set()):
+                        a.holders.add(nm.split(".", 1)[0])
+            a.holders -= {"_"} | gin_names
+        if not a.holders:
+            return False
+        for n in _walk(node):
+            if n.type != "call_expression":
+                continue
+            func, an = unparen(n.child_by_field_name("function")), n.child_by_field_name("arguments")
+            args = [unparen(c) for c in an.named_children] if an is not None else []
+            if func is not None and func.type == "selector_expression":
+                if std_call(n, imports):
+                    continue
+                args.append(root_of(func.child_by_field_name("operand")))
+            for e in args:
+                if e is not None and e.type == "unary_expression" and _t(e).startswith("&"):
+                    e = unparen(e.child_by_field_name("operand"))
+                if e is not None and e.type == "identifier" and _t(e) in a.holders:
+                    return True
+        return False
+
+    def may_stop(node):
+        return hands_ctx(node, True) or calls_value(node, 4, set()) or calls_holder(node)
+
+    def stopped(states, *nodes):
+        """Mark the paths of an error branch that run nodes when one of them may stop the chain. A path that
+        reached next already keeps its proof."""
+        if min_kind != 2 or not any(st.eb and not st.n and not st.ms for st in states) \
+                or not any(n is not None and may_stop(n) for n in nodes):
+            return states
+        return {st._replace(ms=True, row=False, wrow=False) if st.eb and not st.n else st for st in states}
 
     def header(st):
         """A call with an effect (next, deny) in a loop or switch header is not modelled."""
@@ -785,6 +976,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             cond = s.child_by_field_name("condition")
             if min_kind == 2 and cond is not None and hands_ctx(cond):
                 states = {st._replace(h=True) for st in states}
+            if cond is not None:
+                states = stopped(states, cond)
             reads = cond is not None and reads_request(cond)
             creds = cond is not None and reads_cred(cond)
             ctext = _t(cond)
@@ -806,8 +999,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                         ne_row = ne_row and proof and row_err.get(vname, False)
                     else:
                         eq_row = eq_row and proof and row_err.get(vname, False)
-            if "!(" in ctext:
-                ne_row = eq_row = False
+            if "!(" in ctext or (min_kind == 2 and (has_ne or has_eq) and may_stop(cond)):
+                ne_row = eq_row = False   # a negated test, or one that may itself stop the chain
             mixed = (has_ne and "&&" in ctext) or (has_eq and "||" in ctext)
             err_cons = has_ne or (has_eq and mixed)
             err_other = has_eq or (has_ne and mixed)
@@ -823,18 +1016,24 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             result: set[_St] = set()
             for st in states:
                 base = st._replace(g=st.g or reads, c=st.c or creds, x=st.x or not all_cred)
+                c_row = row_cons and not st.x and not st.ms
+                o_row = row_other and not st.x and not st.ms
                 cons = run_block(cons_stmts, {base._replace(
-                    e=st.e or err_cons, ic=all_cred and abs_cons, row=row_cons and not st.x,
+                    e=st.e or err_cons, ic=all_cred and abs_cons, row=c_row, eb=st.eb or c_row,
                     ab=st.ab or ab_cons, pe=pe_ne)})
                 ins_o = base._replace(e=st.e or err_other, ic=all_cred and abs_else,
-                                      row=row_other and not st.x, ab=st.ab or ab_other, pe=pe_eq)
+                                      row=o_row, eb=st.eb or o_row, ab=st.ab or ab_other, pe=pe_eq)
                 if alt is None:
-                    other = {st._replace(e=st.e or err_other, row=row_other and not st.x, ab=st.ab or ab_other)}
+                    other = {st._replace(e=st.e or err_other, row=o_row, eb=st.eb or o_row,
+                                         ab=st.ab or ab_other)}
                 elif alt.type == "if_statement":
                     other = run_stmt(alt, {ins_o})
                 else:
                     other = run_block(_stmts(alt), {ins_o})
-                result |= {q._replace(ic=st.ic, x=st.x, pe=st.pe) for q in cons | other}
+                # when one side never leaves the if, the rest of the block belongs to the other side
+                for side, alt_side in ((cons, other), (other, cons)):
+                    result |= {q._replace(ic=st.ic, x=st.x, pe=st.pe, eb=st.eb or (q.eb and not alt_side))
+                               for q in side}
             return result
         if t == "block":
             return run_block(_stmts(s), states)
@@ -853,16 +1052,21 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 heads = [c for c in s.named_children if not _is_case_or_block(c)]
             if min_kind == 2 and any(h is not None and hands_ctx(h) for h in heads):
                 states = {st._replace(h=True) for st in states}
+            states = stopped(states, *heads)
+            if t == "for_statement":   # the path that never enters the loop proves nothing when its body may stop
+                states = stopped(states, s.child_by_field_name("body"))
             poison = t in ("type_switch_statement", "select_statement") or (
                 t == "expression_switch_statement" and not switch_clean(s))
             states = {st._replace(row=False) for st in states}
-            out = set(states)
+            out = set(states)   # the path that takes no case: with a default, or in a select, there is none
+            if t == "select_statement" or any(p.type == "default_case" for p in s.named_children):
+                out = {st._replace(wrow=False) if st.eb else st for st in out}
             for part in s.named_children:
                 if part.type == "block" or part.type.endswith("_case") or part.type == "default_case":
                     fails = part.type == "expression_case" and case_fails(s, part)
                     for st in states:
                         run = st._replace(x=st.x or (poison and part.type != "block"), pe=st.pe or fails)
-                        out |= {q._replace(x=st.x, pe=st.pe) for q in run_block(_stmts(part), {run})}
+                        out |= {q._replace(x=st.x, pe=st.pe, eb=st.eb) for q in run_block(_stmts(part), {run})}
             return out
         nx, dn, un, wr = effects(s)
         if t in ("break_statement", "continue_statement", "goto_statement") or (min_kind == 2 and (dn or un)):
@@ -887,6 +1091,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         hd = min_kind == 2 and hands_ctx(s)
         ab = min_kind == 2 and has_abort(s)
         ca = min_kind == 2 and calls_abort(s)
+        states = stopped(states, s)
         return {_apply(st, nx, dn, un, wr)._replace(h=st.h or hd, ab=st.ab or ab, ca=st.ca or ca)
                 for st in states}
 

@@ -178,8 +178,11 @@ type posVal struct {
 // gin: a return does not stop the chain. h marks a path that handed the context to a callee that does not
 // resolve (the call may have aborted), hr a path that returned that way; ab marks a path known to be aborted, ca
 // one that called a local closure or stored method value that aborts. pe: the innermost branch tests an error (any
-// error, not only a credential one).
-type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe bool }
+// error, not only a credential one). eb: inside the branch of a lookup error (or past an if whose other side left);
+// ms: a call in such a branch may have stopped the chain, so nothing further on this path is proven (see stop.go).
+type state struct {
+	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms bool
+}
 
 func (q state) apply(nx, dn, un, wr bool) state {
 	if wr && !q.w {
@@ -210,6 +213,8 @@ type analyzer struct {
 	fd      *fileData
 	info    *types.Info
 	imports map[string]string
+
+	proofOnly bool // set by mayStop: the standard library, which cannot abort gin, may get the context
 
 	forms    []nextForm
 	ctxNames map[string]bool
@@ -951,25 +956,25 @@ func (a *analyzer) block(stmts []ast.Stmt, states []state) []state {
 }
 
 func (a *analyzer) branches(states []state, bodies ...[]ast.Stmt) []state {
-	states = mapStates(states, func(q state) state { q.row = false; return q })
-	out := append([]state{}, states...)
-	for _, b := range bodies {
-		out = union(out, a.block(b, append([]state{}, states...)))
-	}
-	return out
+	return a.branchesX(states, false, bodies...)
 }
 
 // branchesX is branches for case bodies: poison marks the bodies as enclosed by a
 // condition that is not credential-derived (the mark is dropped after a body).
 func (a *analyzer) branchesX(states []state, poison bool, bodies ...[]ast.Stmt) []state {
-	states = mapStates(states, func(q state) state { q.row = false; return q })
-	out := append([]state{}, states...)
+	out := mapStates(states, func(q state) state { q.row = false; return q })
+	return union(out, a.caseStates(states, poison, bodies...))
+}
+
+// caseStates is branchesX without the path that takes none of the bodies.
+func (a *analyzer) caseStates(states []state, poison bool, bodies ...[]ast.Stmt) []state {
+	var out []state
 	for _, b := range bodies {
 		for _, st := range states {
 			run := st
-			run.x = st.x || poison
+			run.row, run.x = false, st.x || poison
 			for _, q := range a.block(b, []state{run}) {
-				q.x = st.x
+				q.x, q.eb = st.x, st.eb
 				out = addState(out, q)
 			}
 		}
@@ -1100,11 +1105,11 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		return a.block(x.List, states)
 	case *ast.ForStmt:
 		a.header(x.Init, x.Cond, x.Post)
-		states = a.handed(states, x.Init, x.Cond)
+		states = a.stopped(a.handed(states, x.Init, x.Cond), x.Body)
 		return a.branches(states, x.Body.List)
 	case *ast.RangeStmt:
 		a.header(x.X)
-		states = a.handed(states, x.X)
+		states = a.stopped(a.handed(states, x.X), x.Body)
 		return a.branches(states, x.Body.List)
 	case *ast.SwitchStmt:
 		a.header(x.Init, x.Tag)
@@ -1118,7 +1123,7 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		}
 		states = a.handed(states, heads...)
 		poison := !a.switchClean(x)
-		out := a.branchesX(states, poison)
+		out := noCase(a.branchesX(states, poison), hasDefault(x.Body))
 		for _, c := range x.Body.List {
 			cc, ok := c.(*ast.CaseClause)
 			if !ok {
@@ -1128,7 +1133,7 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 			for _, st := range states {
 				in := st
 				in.pe = st.pe || fails
-				for _, q := range a.branchesX([]state{in}, poison, cc.Body) {
+				for _, q := range a.caseStates([]state{in}, poison, cc.Body) {
 					q.pe = st.pe
 					out = addState(out, q)
 				}
@@ -1138,14 +1143,14 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 	case *ast.TypeSwitchStmt:
 		a.header(x.Init, x.Assign)
 		states = a.handed(states, x.Init, x.Assign)
-		return a.branchesX(states, true, caseBodies(x.Body)...)
+		return union(noCase(a.branchesX(states, true), hasDefault(x.Body)), a.caseStates(states, true, caseBodies(x.Body)...))
 	case *ast.SelectStmt:
 		for _, c := range x.Body.List {
 			if cc, ok := c.(*ast.CommClause); ok && cc.Comm != nil {
 				states = a.handed(states, cc.Comm)
 			}
 		}
-		return a.branchesX(states, true, caseBodies(x.Body)...)
+		return union(noCase(a.branchesX(states, true), true), a.caseStates(states, true, caseBodies(x.Body)...))
 	case *ast.LabeledStmt:
 		switch x.Stmt.(type) {
 		case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt,
@@ -1184,6 +1189,7 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 	hd := a.minKind == 2 && a.handsCtx(s)
 	ab := a.minKind == 2 && a.hasAbort(s)
 	ca := a.minKind == 2 && a.callsAbort(s)
+	states = a.stopped(states, s)
 	return mapStates(states, func(q state) state {
 		q = q.apply(nx, dn, un, wr)
 		q.h = q.h || hd
@@ -1198,6 +1204,7 @@ func (a *analyzer) handed(states []state, nodes ...ast.Node) []state {
 	if a.minKind != 2 {
 		return states
 	}
+	states = a.stopped(states, nodes...)
 	for _, n := range nodes {
 		// a nil ast.Expr or ast.Stmt arrives here as a nil interface
 		if n != nil && a.handsCtx(n) {
@@ -1489,7 +1496,7 @@ func (a *analyzer) abortsBelow(u *unit, n ast.Node, depth int, seen map[*unit]bo
 			seen[t] = true
 			found = a.abortsBelow(t, t.body, depth-1, seen)
 		}
-		if t == nil {
+		if t == nil && !(a.proofOnly && a.stdCall(u, call)) {
 			for _, arg := range call.Args {
 				if id, ok := arg.(*ast.Ident); ok && ctx[id.Name] {
 					found = true
@@ -1529,6 +1536,9 @@ func (a *analyzer) handsCtx(s ast.Node) bool {
 					found = true
 				}
 				return !found
+			}
+			if a.proofOnly && a.stdCall(a.u, x) {
+				return true
 			}
 			for _, arg := range x.Args {
 				if id, ok := arg.(*ast.Ident); ok && a.ctxNames[id.Name] {
@@ -1596,6 +1606,9 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	if strings.Contains(ctext, "!(") {
 		neRow, eqRow = false, false
 	}
+	if a.minKind == 2 && (hasNe || hasEq) && a.mayStop(s.Cond) {
+		neRow, eqRow = false, false // the test itself may stop the chain
+	}
 	errCons := hasNe || (hasEq && mixed)
 	errOther := hasEq || (hasNe && mixed)
 	rowCons := hasNe && neRow && !(hasEq && mixed)
@@ -1612,29 +1625,35 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		base.g, base.c, base.x = st.g || reads, st.c || creds, st.x || !allCred
 		ci := base
 		ci.e, ci.ic = st.e || errCons, allCred && absCons
-		ci.row = rowCons && !st.x // the proof lives in, or directly after, the if that tests the error
+		ci.row = rowCons && !st.x && !st.ms // the proof lives in, or directly after, the if that tests the error
+		ci.eb = st.eb || ci.row
 		io := base
 		ci.ab, io.ab = st.ab || abCons, st.ab || abOther
 		ci.pe, io.pe = peNe, peEq
 		cons := a.block(s.Body.List, []state{ci})
 		io.e, io.ic = st.e || errOther, allCred && absElse
-		io.row = rowOther && !st.x
+		io.row = rowOther && !st.x && !st.ms
+		io.eb = st.eb || io.row
 		var other []state
 		switch alt := s.Else.(type) {
 		case nil:
 			o := st
 			o.e = st.e || errOther
 			o.ab = st.ab || abOther
-			o.row = rowOther && !st.x
+			o.row, o.eb = io.row, io.eb
 			other = []state{o}
 		case *ast.IfStmt:
 			other = a.ifStmt(alt, []state{io})
 		case *ast.BlockStmt:
 			other = a.block(alt.List, []state{io})
 		}
-		for _, q := range union(cons, other) {
-			q.ic, q.x, q.pe = st.ic, st.x, st.pe
-			out = addState(out, q)
+		// when one side never leaves the if, the rest of the block belongs to the other side
+		for _, side := range []struct{ in, alt []state }{{cons, other}, {other, cons}} {
+			for _, q := range side.in {
+				q.ic, q.x, q.pe = st.ic, st.x, st.pe
+				q.eb = st.eb || (q.eb && len(side.alt) == 0)
+				out = addState(out, q)
+			}
 		}
 	}
 	return out

@@ -1729,3 +1729,150 @@ def test_front_end_gin_g1_round_three(tmp_path):
     _w(tmp_path, "main.go", GIN_G1_FIX3)
     got = _front(tmp_path)
     assert {n: (got[n].behaviour, got[n].fail_open) for n in GIN_G1_FIX3_WANT} == GIN_G1_FIX3_WANT
+
+
+# the error branch of a gin middleware that has no return is proven only when nothing in it may stop the chain
+# (same shapes as TestFailOpenGinBranchMayStopChain in failopen_stop_test.go)
+
+GIN_STOP_HEAD = '''package main
+
+import (
+	"errors"
+	"log"
+	"log/slog"
+	"net/http"
+
+	"example.com/closed/lib"
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+type failFunc func()
+
+type deps struct {
+	fail   func()
+	named  failFunc
+	onErr  map[string]func()
+	note   string
+	logger *log.Logger
+}
+
+func (d deps) deny()           { d.fail() }
+func (d deps) record(err error) { d.logger.Println(d.note, err) }
+
+var d deps
+var hook func()
+var logf = log.Printf
+
+func main() {}
+
+func kf(*jwt.Token) (interface{}, error) { return nil, nil }
+func logCtx(c *gin.Context, err error)    { slog.ErrorContext(c, "auth", "err", err) }
+func logIt(err error)                     { log.Println("auth", err) }
+
+'''
+
+# name -> (statements before the parse, statements that test err, fail_open the proof gives)
+GIN_STOP = {
+    "okLibFail": ("", "if err != nil {\n\t\tlib.Fail(c)\n\t}", None),
+    "okLibFailNext": ("", "if err != nil {\n\t\tlib.Fail(c)\n\t}\n\tc.Next()", None),
+    "okLibFailLog": ("", "if err != nil {\n\t\tlib.Fail(c)\n\t\tlog.Println(err)\n\t}", None),
+    "okLogLibFail": ("", "if err != nil {\n\t\tlog.Println(err)\n\t\tlib.Fail(c)\n\t}", None),
+    "okDeferLib": ("", "if err != nil {\n\t\tdefer lib.Fail(c)\n\t}", None),
+    "okField": ("", "if err != nil {\n\t\td.fail()\n\t}", None),
+    "okFieldNamed": ("", "if err != nil {\n\t\td.named()\n\t}", None),
+    "okFieldMap": ("", "if err != nil {\n\t\td.onErr[\"x\"]()\n\t}", None),
+    "okFieldBelow": ("", "if err != nil {\n\t\td.deny()\n\t}", None),
+    "okPkgFunc": ("", "if err != nil {\n\t\thook()\n\t}", None),
+    "okLocalFunc": ("stop := lib.Stopper(c)", "if err != nil {\n\t\tstop()\n\t}", None),
+    "okWrapped": ("g := lib.Wrap(c)", "if err != nil {\n\t\tg.Fail()\n\t}", None),
+    "okWrappedArg": ("g := lib.Wrap(c)", "if err != nil {\n\t\tlib.Stop(g)\n\t}", None),
+    "okFatal": ("", "if err != nil {\n\t\tlog.Fatal(err)\n\t}", None),
+    "okFatalf": ("", "if err != nil {\n\t\tlog.Fatalf(\"%v\", err)\n\t}\n\tc.Next()", None),
+    "okPanicln": ("", "if err != nil {\n\t\tlog.Panicln(err)\n\t}", None),
+    "okWriteThenLib": ("", "if err != nil {\n\t\tc.String(401, \"bad\")\n\t\tlib.Fail(c)\n\t}", None),
+    "okLibThenWrite": ("", "if err != nil {\n\t\tlib.Fail(c)\n\t\tc.String(401, \"bad\")\n\t}", None),
+    "okWriteThenIfs": ("", "if err != nil {\n\t\tc.String(401, \"bad\")\n\t\tif errors.Is(err, http.ErrNoCookie) {\n\t\t\tlib.Fail(c)\n\t\t} else {\n\t\t\td.fail()\n\t\t}\n\t}", None),
+    "okWriteThenSwitch": ("", "if err != nil {\n\t\tc.String(401, \"bad\")\n\t\tswitch {\n\t\tcase raw == \"x\":\n\t\t\tlib.Fail(c)\n\t\tdefault:\n\t\t\tlib.Stop(c)\n\t\t}\n\t}", None),
+    "okWriteThenIfHead": ("", "if err != nil {\n\t\tc.String(401, \"bad\")\n\t\tif lib.Check(c) {\n\t\t\tlog.Println(err)\n\t\t}\n\t}", None),
+    "okElse": ("", "if err == nil {\n\t\tc.Set(\"u\", raw)\n\t} else {\n\t\tlib.Fail(c)\n\t}", None),
+    "okAfterNext": ("", "if err == nil {\n\t\tc.Next()\n\t\treturn\n\t}\n\tlib.Fail(c)", None),
+    "okCondition": ("", "if err != nil && lib.Check(c) {\n\t\tlog.Println(err)\n\t}", None),
+    "okFieldReturn": ("", "if err != nil {\n\t\td.fail()\n\t\treturn\n\t}", None),
+    "okLibLog": ("", "if err != nil {\n\t\tlib.Log(c, err)\n\t}", None),
+    "okWriteThenLoop": ("", "if err != nil {\n\t\tc.String(401, \"bad\")\n\t\tfor {\n\t\t\tlib.Fail(c)\n\t\t\tbreak\n\t\t}\n\t}", None),
+    "okWriteThenRange": ("", "if err != nil {\n\t\tc.String(401, \"bad\")\n\t\tfor _, f := range d.onErr {\n\t\t\tf()\n\t\t}\n\t}", None),
+    "badStdCtx": ("", "if err != nil {\n\t\tslog.ErrorContext(c, \"auth\", \"err\", err)\n\t}\n\tc.Next()", True),
+    "badStdCtxBelow": ("", "if err != nil {\n\t\tlogCtx(c, err)\n\t}\n\tc.Next()", True),
+    "badWriteThenLoop": ("", "if err != nil {\n\t\tc.String(401, \"bad\")\n\t\tfor _, p := range []string{\"a\"} {\n\t\t\tlog.Println(p)\n\t\t}\n\t}", True),
+    "badLog": ("", "if err != nil {\n\t\tlog.Println(err)\n\t}", True),
+    "badLogNext": ("", "if err != nil {\n\t\tlog.Println(err)\n\t}\n\tc.Next()", True),
+    "badLibNoCtx": ("", "if err != nil {\n\t\tlib.Count(err)\n\t}", True),
+    "badMethod": ("", "if err != nil {\n\t\td.logger.Println(err)\n\t}", True),
+    "badOwnMethod": ("", "if err != nil {\n\t\td.record(err)\n\t}", True),
+    "badHelper": ("", "if err != nil {\n\t\tlogIt(err)\n\t}", True),
+    "badClosure": ("note := func() { log.Println(raw) }", "if err != nil {\n\t\tnote()\n\t}", True),
+    "badSet": ("", "if err != nil {\n\t\tc.Set(\"err\", err)\n\t\tc.Next()\n\t\treturn\n\t}", True),
+    "badWrite": ("", "if err != nil {\n\t\tc.String(401, \"bad\")\n\t}", True),
+    "badConv": ("", "if err != nil {\n\t\t_ = string(raw) + http.StatusText(len(raw))\n\t}", True),
+    "badLibBefore": ("lib.Trace(c)", "if err != nil {\n\t\tlog.Println(err)\n\t}", True),
+    "badNextThenLib": ("", "if err != nil {\n\t\tc.Next()\n\t\tlib.Log(c, err)\n\t\treturn\n\t}", True),
+    "badOtherBranch": ("", "if err != nil {\n\t\tlog.Println(err)\n\t} else {\n\t\tlib.Trace(c)\n\t}", True),
+    "badWriteMaybeLib": ("", "if err != nil {\n\t\tc.String(401, \"bad\")\n\t\tif raw == \"x\" {\n\t\t\tlib.Fail(c)\n\t\t}\n\t}", True),
+}
+
+
+def _gin_stop_app(root):
+    src = GIN_STOP_HEAD.replace("func main() {}\n\n", "")
+    for n, (pre, body, _) in GIN_STOP.items():
+        src += (f"func {n}(c *gin.Context) {{\n\traw := c.GetHeader(\"Authorization\")\n\tif raw == \"\" {{\n"
+                f"\t\tc.AbortWithStatus(401)\n\t\treturn\n\t}}\n\t{pre}\n\t_, err := jwt.Parse(raw, kf)\n\t{body}\n}}\n\n")
+    src += "func h(c *gin.Context) {}\n\nfunc main() {\n\tr := gin.New()\n"
+    src += "".join(f'\tr.GET("/{n}", {n}, h)\n' for n in GIN_STOP) + "}\n"
+    _w(root, "main.go", src)
+
+
+def test_front_end_gin_branch_that_may_stop_the_chain(tmp_path):
+    _gin_stop_app(tmp_path)
+    got = _front(tmp_path)
+    assert {n: (got[n].behaviour, got[n].fail_open) for n in GIN_STOP} == {
+        n: ("fail_open", want) for n, (_, _, want) in GIN_STOP.items()}
+
+
+def test_scan_of_a_branch_that_may_stop_the_chain_is_never_silent_or_high(tmp_path, monkeypatch):
+    from languages.go import rules_auth
+    _gin_stop_app(tmp_path)
+    monkeypatch.setattr(helper, "find_go", lambda: None)
+    model.clear_cache()
+    found = {f.title: f for f in rules_auth._fail_open_findings(model.prepare(tmp_path, True), {"gin"}, False)}
+    model.clear_cache()
+    for n, (_, _, want) in GIN_STOP.items():
+        hit = [f for title, f in found.items() if n in title.split()]
+        assert len(hit) == 1, n
+        assert (hit[0].severity, hit[0].confidence) == ("high" if want else "medium", "REVIEW"), n
+
+
+@pytest.mark.needs_go
+def test_helper_and_front_end_agree_on_a_branch_that_may_stop_the_chain(tmp_path, apps, go_helper, monkeypatch):
+    shutil.copytree(apps / "gin", tmp_path, dirs_exist_ok=True)
+    stub = tmp_path / "vendor" / "github.com" / "golang-jwt" / "jwt" / "v5"
+    from tests.conftest import REPO_ROOT
+    shutil.copytree(REPO_ROOT / "tests/fixtures/go/failopen_base/vendor/github.com/golang-jwt/jwt/v5", stub)
+    dep = "github.com/golang-jwt/jwt/v5 v5.2.1"
+    with (tmp_path / "go.mod").open("a", encoding="utf-8") as fh:
+        fh.write(f"\nrequire {dep}\n")
+    with (tmp_path / "vendor" / "modules.txt").open("a", encoding="utf-8") as fh:
+        fh.write(f"# {dep}\n## explicit; go 1.26\ngithub.com/golang-jwt/jwt/v5\n")
+    _gin_stop_app(tmp_path)
+    model.clear_cache()
+    producer, helper_refs = _refs(tmp_path)
+    assert producer == "go-ir"
+    model.clear_cache()
+    with monkeypatch.context() as mp:
+        mp.setattr(helper, "find_go", lambda: None)
+        producer, front_refs = _refs(tmp_path)
+    model.clear_cache()
+    assert producer == "frontend_ts"
+    for n, (_, _, want) in GIN_STOP.items():
+        assert helper_refs.get(n) == ("fail_open", want), ("helper", n, helper_refs.get(n))
+        assert front_refs.get(n) == ("fail_open", want), ("front end", n, front_refs.get(n))
