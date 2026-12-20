@@ -202,6 +202,14 @@ _add(["GO-DES-001"], "A06", "A04", "API6", "always")
 # of the deployed surface, on any API; an unbounded request body and a missing rate limit are unrestricted resource
 # consumption (API4), as GO-RES-001 and GO-RES-003.
 _add(["GO-INV-001", "GO-INV-002", "GO-INV-003", "GO-INV-004"], "A02", "A05", "API9", "always")
+# Go supply chain (languages/go/rules_sca.py, buildfiles.py), as the DNL-SCA rows: a vulnerable or abandoned module is a
+# vulnerable and outdated component (A03 in 2025, A06 in 2021, no API row); an end-of-support Go version is the same and
+# also an unpatched version of the deployed surface (API9, as CONFIG-003 and DNL-SCA-003). A missing or incomplete go.sum,
+# a replaced module and checksum protection switched off are failures of software supply chain integrity (A03 in 2025,
+# software and data integrity A08 in 2021), as DNL-SCA-005.
+_add(["GO-SCA-001"], "A03", "A06", None)
+_add(["GO-SCA-002"], "A03", "A06", "API9", "always")
+_add(["GO-SCA-003", "GO-SCA-004", "GO-SCA-005"], "A03", "A08", None)
 # Mass assignment: API3 (object property level). The web categories follow
 # DNL-AUTHZ-006/007 (over-posting) -> Insecure Design; CWE-915 is also
 # listed under A08, but the DNL precedent is kept so one risk reads the same.

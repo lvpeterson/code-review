@@ -776,3 +776,58 @@ of `limiters` (an import path matching every major version, or an import path, `
   - verify by hand: the text readers for limiter and CAPTCHA evidence (receivers tied by name, URL constants). A real
     limiter written in a form the scanner does not know (a custom token bucket named `Take`) leaves the finding definite
     (run). A look-alike counted as evidence changes the finding to `REVIEW` and never removes it (by design, not run).
+
+## Supply chain rules (`rules_sca.py`, `buildfiles.py`, `gomod.py`)
+
+Five rules, all text only: no Go toolchain, no network, no helper, the same result in a degraded run. They read `go.mod`,
+`go.sum`, `go.work` and `vendor/modules.txt` (a `go.mod` in `vendor`, `testdata` or `node_modules` is not read) and compare them
+with a bundled, dated table (`data/go_advisories.json`). They run on every Go project, with or without a web framework. OWASP:
+Web 2025 A03 (software supply chain failures) for all five; GO-SCA-002 also reads as API9.
+
+| Rule | What it reports | Definite | `REVIEW` |
+|---|---|---|---|
+| GO-SCA-001 | A required module whose version is in the range of an advisory in the table (severity from the table; GitHub's missing rating is read as medium and the finding says so), or a direct requirement on an abandoned module (the table names the successor if there is one) | The version is settled by the file: a vendored version of a module that is not replaced, or a `require` in a `go.mod` with `go` 1.17 or later that is not in a workspace and not replaced | The module is in a `go.work` workspace, the `go` line is before 1.17 or missing, the module is replaced by a fork or a path, the version is a `go.sum`-only version, or the version cannot be compared. The finding names the reason |
+| GO-SCA-002 | A Go release past its end-of-support date: a `FROM golang:<tag>` line (medium) and the `go` or `toolchain` directive of a `go.mod` (low) | The Dockerfile image tag | The `go.mod` directive, because it is a minimum and a newer toolchain may build the module |
+| GO-SCA-003 | No `go.sum` next to a `go.mod` that requires modules (medium), or required modules with no line in it (low) | `go.sum` missing with no vendor directory and no workspace | A vendor directory or workspace is present; lines missing from an existing `go.sum` |
+| GO-SCA-004 | `replace` to a path outside the project or an absolute path, or of a module by another module (a fork); a path inside the project and a change of version only are not reported | none | always: the scanner cannot see what the replacement contains |
+| GO-SCA-005 | Checksum protection switched off in a build or CI file: `GOSUMDB=off`, `GOFLAGS=-insecure`, `go get -insecure`, or `GOPRIVATE`, `GONOSUMDB`, `GONOSUMCHECK`, `GOINSECURE` patterns that cover public hosts such as `github.com/*` or `golang.org/x/*` | The value is written in the file | The value is a variable or an expression, or the setting is `GOINSECURE` (plain HTTP) with a pattern that is not public |
+
+Build files read for GO-SCA-005: `Dockerfile*`, `Makefile`, `*.mk`, `*.sh`, `.env*`, `Jenkinsfile`, `go.env`, `Taskfile.y*ml`,
+and `*.yml`/`*.yaml` at the scan root or in a CI directory (`.github`, `.circleci`, `.gitlab`, `.azure-pipelines`, `.buildkite`,
+`.drone`). A file over 1 MB or unreadable is named in a scan note, never skipped silently.
+
+### The table is partial
+
+The table is a hand-checked list, each row copied from an official page (`pkg.go.dev/vuln`, `vuln.go.dev`,
+`github.com/advisories`, `go.dev`) with its URL, dated by `as_of` in `data/go_advisories.json`. It holds advisories for a
+few dozen well-known modules, a short list of abandoned modules and the Go release end dates. **It is PARTIAL, and so is the
+abandoned-module list. No finding is not proof that a project is safe.** Every scan with a Go module prints a note with the
+table date, how many modules it covers and how many of the project's required modules have no row in it; run `--sca`
+(osv-scanner) or `govulncheck` for the full check. Nothing is fetched at scan time, so a table that is old misses newer
+advisories, and a Go release whose end date was not yet known when the table was made is never reported.
+
+To update it: copy a row from the official page into `data/go_advisories.json` (fields as in the existing rows, `affected` as a
+range such as `>=1.0.0 <1.4.2`, an https URL on one of the four official hosts), set `as_of` to the day of the check, and run
+`tests/test_go_sca_data.py`, which checks the ranges, the URLs and that each fixed version is outside its range. Never add a row
+from memory.
+
+### Known gaps
+
+Labels: **silent** means an unsafe case gets no finding, **verify by hand** means the scanner reports or notes it but cannot settle it.
+
+- silent: advisories in the Go standard library (`net/http`, `crypto/tls`...) are not in the table; only module advisories and
+  the end of support of a Go release are. A project on a supported Go release with an old patch version is not reported.
+- silent: a module that no row of the table covers (see the note of the scan). The same for a version range the table does not
+  list.
+- silent: a version that only `go.sum` records without a zip hash, or that is not in `go.mod`, `go.work`, the vendor file or `go.sum`
+  at all (for example one that a dependency pulls in under a `go` line before 1.17).
+- silent: the module proxy and mirror settings (`GOPROXY`, `GONOPROXY`) are not read; `GOFLAGS` is read for `-insecure` only.
+- silent: a build file whose name or place the reader does not know (`build.bash`, `*.ps1`, `*.bat`, a `.yml` in a sub
+  directory that is not a CI directory, `justfile`, `Earthfile`, a script with no extension) is not read for GO-SCA-005.
+- silent: a Go project with no known web framework gets these rules and the other project-wide rules, but no route, taint or
+  object rule: those need a framework from the catalog (unknown routers are listed in the scan notes).
+- verify by hand: an abandoned module that is only required indirectly gets no finding; it is named in the scan note.
+- verify by hand: the `go` and `toolchain` directives of a `go.mod` are minimums, so an old one is `REVIEW` (the build may use a
+  newer toolchain); a `replace` is `REVIEW` whatever it points at.
+- verify by hand: a `go.mod` read through a symbolic link that leaves the scan root, or one too large to read, is named in a note
+  and not checked.
