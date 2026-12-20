@@ -368,3 +368,17 @@ def test_has_sum_file_is_not_filled_by_go_work_sum(tmp_path):
     assert by["a/go.mod"].sums == {("github.com/x/y", "v1.0.0"): True}
     assert by["a/go.mod"].has_sum_file is False
     assert by["b/go.mod"].has_sum_file is True
+
+
+def test_unreadable_go_sum_still_counts_as_present(tmp_path, monkeypatch):
+    _w(tmp_path, "go.mod", "module a\n")
+    _w(tmp_path, "go.sum", "github.com/a/b v1.0.0 h1:abc=\n")
+    real = Path.read_bytes
+
+    def fake(self):
+        if self.name == "go.sum":
+            raise PermissionError("denied")
+        return real(self)
+    monkeypatch.setattr(Path, "read_bytes", fake)
+    mods, notes = read_modules(tmp_path)
+    assert mods[0].has_sum_file is True and mods[0].sums is None and len(notes) == 1

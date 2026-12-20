@@ -51,7 +51,7 @@ class GoModule:
     sums: dict[tuple[str, str], bool] | None
     vendored: dict[str, str] | None
     in_workspace: bool
-    has_sum_file: bool = False   # a go.sum next to go.mod was read; `sums` may also hold go.work.sum rows
+    has_sum_file: bool = False   # a go.sum exists next to go.mod (readable or not); `sums` may also hold go.work.sum rows
 
 
 class _BadLine(ValueError):
@@ -247,13 +247,12 @@ def read_modules(root: Path) -> tuple[list[GoModule], list[str]]:
         d = mod_file.parent
         base = rel[:-len("go.mod")]
         sums = None
-        has_sum = False
         sp = d / "go.sum"
-        if sp.is_file():
+        has_sum = sp.is_file()      # true also when it cannot be read: a note says so, and it is not "absent"
+        if has_sum:
             st = _read_inside(root, sp, base + "go.sum", notes)
             if st is not None:
                 sums = {}
-                has_sum = True
                 _parse_sum(st, base + "go.sum", notes, sums)
         vendored = None
         vp = d / "vendor" / "modules.txt"
