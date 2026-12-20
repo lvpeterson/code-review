@@ -535,6 +535,86 @@ def _sca002_dockerfiles(root: Path, table: dict, notes: list[str]) -> list[Findi
     return out
 
 
+# -- GO-SCA-003 / 004 --------------------------------------------------------------------------------------------------
+def _sca003(m: gomod.GoModule) -> list[Finding]:
+    live = []     # (require, key into go.sum)
+    for q in m.requires:
+        rep = _matching_replace(m, q)
+        if rep is not None and rep.is_local:
+            continue
+        key = (rep.new, rep.new_version) if rep is not None and rep.new_version else (q.path, q.version)
+        live.append((q, key))
+    if not live:
+        return []
+    out = []
+    if not m.has_sum_file:
+        why = []
+        if m.vendored is not None:
+            why.append("a vendor/modules.txt is present, so the build may not need go.sum")
+        if m.in_workspace:
+            why.append("the module is part of a go.work workspace, which may carry the sums in go.work.sum")
+        out.append(Finding(
+            check_id="GO-SCA-003", severity="medium", title="go.sum is missing",
+            description=(f"{m.rel} lists {len(live)} required module(s) but there is no go.sum next to it, so nothing pins the "
+                         "content of the dependencies and the checksum database cannot check them. Commit go.sum."
+                         + (f" It is REVIEW because {'; '.join(why)}." if why else "")),
+            file=m.rel, line=live[0][0].line, route=None, confidence=REVIEW if why else None))
+        return out
+    if m.sums is None:
+        return out        # go.sum exists but could not be read: a note says so
+    missing = [(q, key) for q, key in live if key not in m.sums]
+    if missing:
+        names = ", ".join(f"{k[0]} {k[1]}" for _, k in missing[:_MISSING_SUMS_LISTED])
+        more = f" and {len(missing) - _MISSING_SUMS_LISTED} more" if len(missing) > _MISSING_SUMS_LISTED else ""
+        out.append(Finding(
+            check_id="GO-SCA-003", severity="low", title="Required modules have no line in go.sum",
+            description=(f"{len(missing)} of {len(live)} required module(s) in {m.rel} have no line in go.sum: {names}{more}. "
+                         "Run `go mod tidy` and commit go.sum. It is REVIEW because the file may be incomplete on purpose "
+                         "(a workspace, a vendored build) and the scanner does not run Go."),
+            file=m.rel, line=missing[0][0].line, route=None, confidence=REVIEW))
+    return out
+
+
+def _sca004(m: gomod.GoModule, table: dict | None, seen: set) -> list[Finding]:
+    out = []
+    for r in m.replaces:
+        key = (r.file or m.rel, r.line, r.old, r.old_version)
+        if key in seen:
+            continue
+        seen.add(key)
+        file = r.file or m.rel
+        target = r.new + (f" {r.new_version}" if r.new_version else "")
+        old = r.old + (f" {r.old_version}" if r.old_version else "")
+        if r.is_local:
+            n = r.new.replace("\\", "/")
+            if n.startswith("/") or re.match(r"[A-Za-z]:", n):
+                why, sev = "an absolute path, which exists on one machine only", "low"
+            else:
+                joined = posixpath.normpath(posixpath.join(posixpath.dirname(file), n))
+                if joined == ".." or joined.startswith("../"):
+                    why, sev = "a path outside the scan root, so the code that is built is not in this project", "low"
+                else:
+                    continue
+            out.append(Finding(
+                check_id="GO-SCA-004", severity=sev, title=f"replace of {r.old} points to {r.new}",
+                description=(f"`replace {old} => {target}` sends the module to {why}. Whoever builds this checkout gets code "
+                             "that was not reviewed here and may not exist for them. It is REVIEW because the scanner "
+                             "cannot see the target."),
+                file=file, line=r.line, route=None, confidence=REVIEW))
+        elif r.new != r.old:
+            known = table is not None and (r.old in table["modules"] or r.old in table["unmaintained"])
+            sens = known or r.old.startswith(_SENSITIVE_PREFIXES)
+            out.append(Finding(
+                check_id="GO-SCA-004", severity="medium" if sens else "low",
+                title=f"{r.old} is replaced by another module",
+                description=(f"`replace {old} => {target}` builds {r.old} from a different module path. Check that the "
+                             "replacement is a trusted fork that tracks the fixes of the original."
+                             + (" The original is a well-known module or has advisories." if sens else "")
+                             + " It is REVIEW because the scanner cannot see what the replacement contains."),
+                file=file, line=r.line, route=None, confidence=REVIEW))
+    return out
+
+
 # -- entry points ------------------------------------------------------------------------------------------------------
 def _run(model: GoModel) -> dict:
     got = model.cache.get("go_sca")
@@ -574,7 +654,9 @@ def _run(model: GoModel) -> dict:
     for m in mods:
         for step in (
                 lambda: _sca001_module(m, table, hits, unmaintained, indirect_unm) if table else None,
-                lambda: _sca002_directive(m, table) if table else []):
+                lambda: _sca002_directive(m, table) if table else [],
+                lambda: _sca003(m),
+                lambda: _sca004(m, table, seen004)):
             try:
                 findings += step() or []
             except Exception as ex:

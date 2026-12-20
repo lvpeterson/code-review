@@ -483,3 +483,137 @@ def test_note_when_the_table_does_not_load_says_nothing_was_checked(tmp_path, mo
 def test_rules_sca_is_registered_with_the_config_analyzer():
     from languages.go.analyzers import PROJECT_CHECKS
     assert rules_sca.check_project in PROJECT_CHECKS
+
+
+# -- GO-SCA-003 --------------------------------------------------------------------------------------------------------
+SUMS = "example.org/a v1.0.0 h1:x=\nexample.org/a v1.0.0/go.mod h1:y=\n"
+
+
+def test_sca003_missing_go_sum_is_medium_definite(tmp_path):
+    _mod(tmp_path, requires=[("example.org/a", "v1.0.0")])
+    f = _run(tmp_path, "GO-SCA-003")
+    assert len(f) == 1 and f[0].severity == "medium" and f[0].confidence is None and f[0].line == 6
+
+
+def test_sca003_no_requirement_no_finding(tmp_path):
+    _mod(tmp_path, requires=[])
+    assert _run(tmp_path, "GO-SCA-003") == []
+
+
+def test_sca003_only_locally_replaced_requirements_no_finding(tmp_path):
+    _mod(tmp_path, requires=[("example.org/a", "v1.0.0")], extra="replace example.org/a => ./a\n")
+    assert _run(tmp_path, "GO-SCA-003") == []
+
+
+def test_sca003_replaced_by_a_module_still_needs_go_sum(tmp_path):
+    _mod(tmp_path, requires=[("example.org/a", "v1.0.0")], extra="replace example.org/a => example.org/b v1.1.0\n")
+    assert len(_run(tmp_path, "GO-SCA-003")) == 1
+
+
+def test_sca003_is_review_with_vendor_or_workspace(tmp_path):
+    _mod(tmp_path, requires=[("example.org/a", "v1.0.0")])
+    _w(tmp_path, "vendor/modules.txt", "# example.org/a v1.0.0\n")
+    assert _run(tmp_path, "GO-SCA-003")[0].confidence == "REVIEW"
+    ws = tmp_path / "ws"
+    _w(ws, "go.work", "go 1.25\nuse ./a\n")
+    _w(ws, "a/go.mod", "module a\ngo 1.25\nrequire example.org/a v1.0.0\n")
+    assert _run(ws, "GO-SCA-003")[0].confidence == "REVIEW"
+
+
+def test_sca003_go_work_sum_does_not_make_go_sum_exist(tmp_path):
+    _w(tmp_path, "go.work", "go 1.25\nuse ./a\n")
+    _w(tmp_path, "go.work.sum", SUMS)
+    _w(tmp_path, "a/go.mod", "module a\ngo 1.25\nrequire example.org/a v1.0.0\n")
+    f = _run(tmp_path, "GO-SCA-003")
+    assert len(f) == 1 and f[0].title == "go.sum is missing" and f[0].confidence == "REVIEW"
+
+
+def test_sca003_complete_go_sum_gives_nothing(tmp_path):
+    _mod(tmp_path, requires=[("example.org/a", "v1.0.0")], sum_=SUMS)
+    assert _run(tmp_path, "GO-SCA-003") == []
+    _mod(tmp_path, requires=[("example.org/a", "v1.0.0")], sum_="example.org/a v1.0.0/go.mod h1:y=\n")   # a /go.mod line is a line
+    assert _run(tmp_path, "GO-SCA-003") == []
+
+
+def test_sca003_requirement_missing_from_go_sum_is_one_low_review_naming_five(tmp_path):
+    reqs = [(f"example.org/m{i}", "v1.0.0") for i in range(8)]
+    _mod(tmp_path, requires=reqs + [("example.org/a", "v1.0.0")], sum_=SUMS)
+    f = _run(tmp_path, "GO-SCA-003")
+    assert len(f) == 1 and f[0].severity == "low" and f[0].confidence == "REVIEW"
+    d = f[0].description
+    assert "8 of 9" in d and "and 3 more" in d and d.count("example.org/m") == 5 and f[0].line == 6
+
+
+def test_sca003_other_version_in_go_sum_is_missing(tmp_path):
+    _mod(tmp_path, requires=[("example.org/a", "v1.1.0")], sum_=SUMS)
+    assert len(_run(tmp_path, "GO-SCA-003")) == 1
+
+
+def test_sca003_replacement_version_is_the_one_looked_up(tmp_path):
+    sums = "example.org/b v1.1.0 h1:x=\n"
+    _mod(tmp_path, requires=[("example.org/a", "v1.0.0")], extra="replace example.org/a => example.org/b v1.1.0\n", sum_=sums)
+    assert _run(tmp_path, "GO-SCA-003") == []
+    _mod(tmp_path, requires=[("example.org/a", "v1.0.0")], extra="replace example.org/a => example.org/b v1.2.0\n", sum_=sums)
+    assert "example.org/b v1.2.0" in _run(tmp_path, "GO-SCA-003")[0].description
+
+
+def test_sca003_unreadable_go_sum_is_not_reported_as_missing(tmp_path, monkeypatch):
+    _mod(tmp_path, requires=[("example.org/a", "v1.0.0")], sum_=SUMS)
+    real = Path.read_bytes
+
+    def fake(self):
+        if self.name == "go.sum":
+            raise PermissionError("no")
+        return real(self)
+    monkeypatch.setattr(Path, "read_bytes", fake)
+    m = _model(tmp_path)
+    assert rules_sca.check_project(m) == []
+    assert any("go.sum" in n for n in rules_sca.notes(m))
+
+
+# -- GO-SCA-004 --------------------------------------------------------------------------------------------------------
+def _rep(tmp_path, line, **kw):
+    _mod(tmp_path, requires=[], extra=line + "\n", **kw)
+    return _run(tmp_path, "GO-SCA-004")
+
+
+@pytest.mark.parametrize("line", ["replace example.org/a => ../shared", "replace example.org/a => ../../x/y", "replace example.org/a => ./../out",
+                                  "replace example.org/a v1.0.0 => ..\\out"])
+def test_sca004_path_outside_the_root_is_low_review(tmp_path, line):
+    f = _rep(tmp_path, line)
+    assert len(f) == 1 and f[0].severity == "low" and f[0].confidence == "REVIEW" and f[0].line == 7
+    assert "outside the scan root" in f[0].description
+
+
+@pytest.mark.parametrize("line", ["replace example.org/a => /opt/a", "replace example.org/a => C:/src/a", "replace example.org/a => C:\\src\\a"])
+def test_sca004_absolute_path_is_low_review(tmp_path, line):
+    f = _rep(tmp_path, line)
+    assert len(f) == 1 and f[0].severity == "low" and "absolute" in f[0].description and "a" in f[0].description
+
+
+@pytest.mark.parametrize("line", ["replace example.org/a => ./a", "replace example.org/a => ./sub/../a", "replace example.org/a => example.org/a v1.2.0",
+                                  "replace example.org/a v1.0.0 => example.org/a v1.0.1", "replace example.org/a => ."])
+def test_sca004_inside_the_root_or_same_module_gives_nothing(tmp_path, line):
+    assert _rep(tmp_path, line) == []
+
+
+def test_sca004_path_is_judged_from_the_folder_of_its_go_mod(tmp_path):
+    _w(tmp_path, "svc/go.mod", "module s\ngo 1.25\nreplace example.org/a => ../lib\n")
+    assert _run(tmp_path, "GO-SCA-004") == []                       # svc/../lib is inside the root
+    _w(tmp_path, "svc/go.mod", "module s\ngo 1.25\nreplace example.org/a => ../../lib\n")
+    assert len(_run(tmp_path, "GO-SCA-004")) == 1
+
+
+def test_sca004_go_work_replace_points_at_go_work_once(tmp_path):
+    _w(tmp_path, "go.work", "go 1.25\nuse ./a\nuse ./b\nreplace example.org/a => ../out\n")
+    for d in ("a", "b"):
+        _w(tmp_path, f"{d}/go.mod", f"module {d}\ngo 1.25\n")
+    f = _run(tmp_path, "GO-SCA-004")
+    assert len(f) == 1 and f[0].file == "go.work" and f[0].line == 4
+
+
+def test_sca004_other_module_severity(tmp_path):
+    f = _rep(tmp_path, "replace example.com/plain => github.com/me/plain v1.0.0")
+    assert f[0].severity == "low" and f[0].confidence == "REVIEW" and "github.com/me/plain v1.0.0" in f[0].description
+    for old in ("golang.org/x/net", "google.golang.org/grpc", "github.com/gin-gonic/gin", "example.org/lib", "example.org/dead"):
+        assert _rep(tmp_path, f"replace {old} => github.com/me/f v1.0.0")[0].severity == "medium", old
