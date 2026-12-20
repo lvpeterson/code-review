@@ -92,9 +92,11 @@ func (a *fa) evalCall(c ssa.CallInstruction, blk *ssa.BasicBlock) {
 	case 0:
 	case 1:
 		a.set(call, a.materialize(call, 0, res[0], rt.At(0).Type()))
+		a.returnedRequest(call, 0, rt.At(0).Type(), site.targets, args)
 	default:
 		for i := range res {
 			a.setTuple(call, i, a.materialize(call, i, res[i], rt.At(i).Type()))
+			a.returnedRequest(call, i, rt.At(i).Type(), site.targets, args)
 		}
 	}
 }

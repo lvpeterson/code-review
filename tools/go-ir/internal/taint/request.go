@@ -145,6 +145,124 @@ func (a *fa) requestURL(c ssa.CallInstruction, id calleeID, args []*Fact) {
 	a.built[o] = id.tpkg
 }
 
+// returnedRequest gives a request that came back from a call a URL to write to, as requestURL does for one that is
+// built here. Only a function that writes to a URL needs it. A callee that returns the request it got returns the same
+// URL.
+func (a *fa) returnedRequest(call *ssa.Call, i int, t types.Type, targets []*ssa.Function, args []*Fact) {
+	if _, ptr := t.Underlying().(*types.Pointer); !ptr || !isRequestType(t) || !a.writesURL() {
+		return
+	}
+	if sc := call.Call.StaticCallee(); sc != nil && a.w.identify(sc).pkg == "net/http" {
+		return // a builder, see requestURL
+	}
+	pkg := namedOf(t).Obj().Pkg()
+	step := requestStep(pkg, "URL")
+	if step == "" {
+		return
+	}
+	o := a.allocObj(call, i+1) // the object materialize gives the result
+	at := &Fact{}
+	at.addPtr(step, Loc{o, step})
+	for _, f := range targets {
+		same := map[int]bool{}
+		a.returnsParam(f, i, 4, same)
+		for j := range args {
+			if same[j] {
+				for _, loc := range a.elem(args[j], step, nil, true).P[""].sorted() {
+					at.addPtr(step, loc)
+				}
+			}
+		}
+	}
+	a.storeFact(Loc{o, ""}, at)
+	if a.built == nil {
+		a.built = map[*Obj]*types.Package{}
+	}
+	a.built[o] = pkg
+}
+
+// writesURL reports whether the function stores to a url.URL or to a field of one through a pointer.
+func (a *fa) writesURL() bool {
+	if a.urlSet != nil {
+		return *a.urlSet
+	}
+	found := false
+	for _, b := range a.fn.Blocks {
+		for _, in := range b.Instrs {
+			if st, ok := in.(*ssa.Store); ok {
+				fld, isField := st.Addr.(*ssa.FieldAddr)
+				found = found || isURLPointer(st.Addr.Type()) || (isField && isURLPointer(fld.X.Type()))
+			}
+		}
+	}
+	a.urlSet = &found
+	return found
+}
+
+func isURLPointer(t types.Type) bool {
+	if _, ptr := t.Underlying().(*types.Pointer); !ptr {
+		return false
+	}
+	n := namedOf(t)
+	return n != nil && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "net/url" && n.Obj().Name() == "URL"
+}
+
+// returnsParam collects the parameters of f that its result i may be, or share the URL with (WithContext).
+func (a *fa) returnsParam(f *ssa.Function, i, depth int, out map[int]bool) {
+	seen := map[ssa.Value]bool{}
+	var from func(v ssa.Value, depth int)
+	from = func(v ssa.Value, depth int) {
+		if depth <= 0 || seen[v] {
+			return
+		}
+		seen[v] = true
+		switch x := v.(type) {
+		case *ssa.Parameter:
+			for j, p := range f.Params {
+				if p == x {
+					out[j] = true
+				}
+			}
+		case *ssa.Phi:
+			for _, e := range x.Edges {
+				from(e, depth-1)
+			}
+		case *ssa.Extract:
+			if call, ok := x.Tuple.(*ssa.Call); ok {
+				a.sameAsArg(call, x.Index, depth, from)
+			}
+		case *ssa.Call:
+			a.sameAsArg(x, 0, depth, from)
+		}
+	}
+	for _, b := range f.Blocks {
+		if ret, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return); ok && i < len(ret.Results) {
+			from(ret.Results[i], depth)
+		}
+	}
+}
+
+// sameAsArg calls from for the arguments of call that its result i may be.
+func (a *fa) sameAsArg(call *ssa.Call, i, depth int, from func(ssa.Value, int)) {
+	sc := call.Call.StaticCallee()
+	if sc == nil {
+		return
+	}
+	if id := a.w.identify(sc); id.pkg == "net/http" {
+		if id.recv == "Request" && id.name == "WithContext" {
+			from(call.Call.Args[0], depth-1)
+		}
+		return
+	}
+	same := map[int]bool{}
+	a.returnsParam(sc, i, depth-1, same)
+	for j, arg := range call.Call.Args {
+		if same[j] {
+			from(arg, depth-1)
+		}
+	}
+}
+
 // storedInRequest marks what is written to the path or query of a request this function built: it does not change
 // the host, and is no ssrf at the sinks that take the request.
 func (a *fa) storedInRequest(loc Loc, val *Fact) *Fact {

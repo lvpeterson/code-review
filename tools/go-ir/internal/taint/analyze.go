@@ -30,8 +30,10 @@ type fa struct {
 	forceVia bool
 	// followed: the arguments of the call without a body that closureArgs applied (main solve only).
 	followed map[int][]int
-	// built: the requests this function made with http.NewRequest, WithContext or Clone (see request.go).
+	// built: the requests this function made with http.NewRequest, WithContext or Clone, or got from a call while it
+	// writes to a URL (see request.go).
 	built   map[*Obj]*types.Package
+	urlSet  *bool // writesURL, read once
 	empty   *Fact
 	changed bool
 	nparams int

@@ -2111,6 +2111,124 @@ func QueryEncoded(w http.ResponseWriter, r *http.Request) {
 	http.DefaultClient.Do(req) // @qe
 }
 
+// requests that come back from a function
+func build(body io.Reader) *http.Request {
+	req, _ := http.NewRequest("POST", fixed, body)
+	return req
+}
+
+func buildErr(ctx context.Context, body io.Reader) (*http.Request, error) {
+	return http.NewRequestWithContext(ctx, "POST", fixed, body)
+}
+
+func withAuth(req *http.Request) *http.Request {
+	req.Header.Set("Authorization", "x")
+	return req
+}
+
+func withCtx(req *http.Request) *http.Request { return withAuth(req).WithContext(context.Background()) }
+
+type maker interface{ make(body io.Reader) *http.Request }
+type made struct{}
+
+func (made) make(body io.Reader) *http.Request { return build(body) }
+
+func RetHost(w http.ResponseWriter, r *http.Request) {
+	req := build(strings.NewReader(r.FormValue("b")))
+	req.URL.Host = r.FormValue("h") // @rh
+	http.DefaultClient.Do(req) // @rhdo
+}
+
+func RetClean(w http.ResponseWriter, r *http.Request) {
+	req := build(nil)
+	req.URL.Host = r.FormValue("h") // @rc
+	http.DefaultClient.Do(req) // @rcdo
+}
+
+func RetScheme(w http.ResponseWriter, r *http.Request) {
+	req, err := buildErr(r.Context(), strings.NewReader(r.FormValue("b")))
+	if err != nil {
+		return
+	}
+	req.URL.Scheme = r.FormValue("h") // @rs
+	http.DefaultClient.Do(req) // @rsdo
+}
+
+func RetWhole(w http.ResponseWriter, r *http.Request) {
+	req := build(strings.NewReader(r.FormValue("b")))
+	u, _ := url.Parse(r.FormValue("h")) // @rw
+	*req.URL = *u
+	http.DefaultClient.Do(req) // @rwdo
+}
+
+func RetURLAlias(w http.ResponseWriter, r *http.Request) {
+	req := build(strings.NewReader(r.FormValue("b")))
+	u := req.URL
+	u.Host = r.FormValue("h") // @ru
+	http.DefaultClient.Do(req) // @rudo
+}
+
+func RetIface(w http.ResponseWriter, r *http.Request) {
+	var m maker = made{}
+	req := m.make(strings.NewReader(r.FormValue("b")))
+	req.URL.Host = r.FormValue("h") // @ri
+	http.DefaultClient.Do(req) // @rido
+}
+
+func RetPassed(w http.ResponseWriter, r *http.Request) {
+	req, _ := http.NewRequest("POST", fixed, strings.NewReader(r.FormValue("b")))
+	req = withAuth(req)
+	req.URL.Host = r.FormValue("h") // @rp
+	http.DefaultClient.Do(req) // @rpdo
+}
+
+func RetPassedOther(w http.ResponseWriter, r *http.Request) {
+	req, _ := http.NewRequest("POST", fixed, strings.NewReader(r.FormValue("b")))
+	other := withAuth(req)
+	other.URL.Host = r.FormValue("h") // @ro
+	http.DefaultClient.Do(req) // @rodo
+}
+
+func RetPassedCopy(w http.ResponseWriter, r *http.Request) {
+	req, _ := http.NewRequest("POST", fixed, strings.NewReader(r.FormValue("b")))
+	other := withCtx(req)
+	other.URL.Host = r.FormValue("h") // @ry
+	http.DefaultClient.Do(req) // @rydo
+}
+
+func RetPassedBack(w http.ResponseWriter, r *http.Request) {
+	req, _ := http.NewRequest("POST", fixed, strings.NewReader(r.FormValue("b")))
+	other := withAuth(req)
+	req.URL.Host = r.FormValue("h") // @rz
+	http.DefaultClient.Do(other) // @rzdo
+}
+
+func RetBody(w http.ResponseWriter, r *http.Request) {
+	req := build(strings.NewReader(r.FormValue("b")))
+	http.DefaultClient.Do(req) // @rbdo
+}
+
+func RetBodyPath(w http.ResponseWriter, r *http.Request) {
+	req := build(strings.NewReader(r.FormValue("b")))
+	req.URL.Path = "/v2"
+	http.DefaultClient.Do(req) // @rqdo
+}
+
+func RetQuery(w http.ResponseWriter, r *http.Request) {
+	req := build(strings.NewReader(r.FormValue("b")))
+	q := req.URL.Query()
+	q.Set("q", r.FormValue("q"))
+	req.URL.RawQuery = q.Encode()
+	http.DefaultClient.Do(req) // @rtdo
+}
+
+func RetBodyPassed(w http.ResponseWriter, r *http.Request) {
+	req, _ := http.NewRequest("POST", fixed, strings.NewReader(r.FormValue("b")))
+	req = withAuth(req)
+	resp, _ := http.DefaultClient.Do(req) // @rndo
+	_ = resp
+}
+
 // the body is read back and used as the URL of a second request
 func BodyBack(w http.ResponseWriter, r *http.Request) {
 	req, _ := http.NewRequest("POST", fixed, strings.NewReader(r.FormValue("b"))) // @back
@@ -2142,7 +2260,9 @@ REQUEST_SSRF = {"uwnew": None, "uwdo": None, "bothnew": "both", "bothdo": "both"
                 "hcdo": None, "backget": "back", "backnew": "back", "backdo": "back", "exec": None, "execnew": None,
                 "dumpdo": "dump", "deepdo": None, "lit": "lit",
                 "uhdo": "uh", "uado": None, "usdo": None, "rado": None, "rkdo": None, "qe": None,
-                "vado": None, "hpdo": None, "csdo": None}
+                "vado": None, "hpdo": None, "csdo": None,
+                "rhdo": "rh", "rcdo": "rc", "rsdo": "rs", "rwdo": "rw", "rudo": None, "rido": "ri", "rpdo": "rp", "rodo": None,
+                "rydo": None, "rzdo": "rz", "rbdo": None, "rqdo": None, "rtdo": None, "rndo": None}
 
 
 def test_request_data_outside_the_url_and_host_of_a_request_is_no_ssrf(tmp_path):

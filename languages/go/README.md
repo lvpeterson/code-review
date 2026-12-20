@@ -73,13 +73,22 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
   keep the parts of the request they copy, and data that is only in the body, method, context or a header field is no
   SSRF. Data in the URL or Host stays definite, also when it is written later (`req.URL.Host = x`, through an alias too) or
   is in the body as well. When the parts may be mixed again the flow is `REVIEW`: the request was given to a function
-  whose body is not in the program, or it sits so deep in a struct (more than 3 steps) that the part is lost. A body that
+  whose body is not in the program, or it sits so deep in a struct (3 steps or more) that the part is lost. A body that
   is read back and used as a URL is a normal flow. A later write to the path or query of a request that the same function
   built is not reported (as before); in a function that gets the request it is. The front end keeps the parts apart
   only for a request the same function builds with `http.NewRequest*`; one that is also kept in another variable or a
   field, written as `&http.Request{...}` or given to a function together with other request data stays `REVIEW`.
-  Known gap, verify by hand (helper, a definite finding on body-only data): `req.Body = x` set by hand on a request that
-  sits more than 3 steps deep in a struct.
+  A request that came back from a function (`req := build(body)`, `req = withAuth(req)`) is followed when the function
+  that got it writes to its URL itself (`req.URL.Host = x`, `*req.URL = *u`, `u := req.URL; u.Host = x`).
+  Known gaps:
+  - verify by hand (helper, a definite finding on body-only data): `req.Body = x` set by hand on a request that sits 3 steps
+    or more deep in a struct.
+  - silent (helper): the URL of a request that came back from a function is changed by another function that gets only the
+    URL (`setURL(req.URL, x)`), or the request came back inside a struct (`j := newJob(); j.req.URL.Host = x`).
+  - silent (both producers): the URL is changed through the result of a function that returns it
+    (`urlOf(req).Host = x`); the front end reports it when the request itself came back from a function.
+  - silent (front end): with `http.NewRequest*` in the same function and no request data in the body, a change of the URL
+    through an alias (`u := req.URL; u.Host = x`) or in another function (`setHost(req, x)`).
 
 - **GO-RES-004** (medium, low where a limit check was seen; Web 2025 / 2021 / API: A06 / A04 / API4, API tag on an API
   surface) -- a request number is used as a query limit or an allocation size that is not proven small (flow class

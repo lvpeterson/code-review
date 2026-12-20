@@ -1489,9 +1489,30 @@ class DeclAnalyzer:
             return False
         name = _t(n)
         if name not in self.shared:
-            self.shared[name] = any(x.type == "identifier" and _t(x) == name and self._keeps_value(x)
+            self.shared[name] = any(x.type == "identifier" and _t(x) == name
+                                    and (self._keeps_value(x) or self._passed_back(x))
                                     for x in _walk(self.node))
         return self.shared[name]
+
+    def _passed_back(self, x: Node) -> bool:
+        """x is an argument of a call whose result has a URL or Host of its own (``r2 := withAuth(req)``): the
+        function may have given the same request back."""
+        p = x.parent
+        if p.type != "argument_list" or p.parent.type != "call_expression":
+            return False
+        n, p = p.parent, p.parent.parent
+        while p.type in ("expression_list", "parenthesized_expression"):
+            n, p = p, p.parent
+        if p.type in ("short_var_declaration", "assignment_statement"):
+            names = {_t(c) for c in p.child_by_field_name("left").named_children}
+        elif p.type == "var_spec":
+            names = {_t(c) for c in p.children_by_field_name("name")}
+        else:
+            return False
+        names -= {_t(x), "_"}
+        return bool(names) and any(
+            s.type == "selector_expression" and _t(s.child_by_field_name("field")) in _REQ_DEST_FIELDS
+            and _t(s.child_by_field_name("operand")) in names for s in _walk(self.node))
 
     @staticmethod
     def _keeps_value(x: Node) -> bool:
