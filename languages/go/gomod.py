@@ -31,6 +31,7 @@ class Replace:
     new: str
     new_version: str | None
     line: int
+    file: str = ""   # posix path from the scan root of the go.mod or go.work that wrote it
 
     @property
     def is_local(self) -> bool:
@@ -50,6 +51,7 @@ class GoModule:
     sums: dict[tuple[str, str], bool] | None
     vendored: dict[str, str] | None
     in_workspace: bool
+    has_sum_file: bool = False   # a go.sum next to go.mod was read; `sums` may also hold go.work.sum rows
 
 
 class _BadLine(ValueError):
@@ -118,6 +120,8 @@ def _directives(text: str, rel: str, notes: list[str]):
             else:
                 yield no, block, toks, comment
             continue
+        if len(toks[0]) > 1 and toks[0].endswith("(") and toks[0][:-1].isalpha():
+            toks = [toks[0][:-1], "(", *toks[1:]]      # `require(` with no space is valid Go
         if len(toks) == 2 and toks[1] == "(":
             block = toks[0]
             continue
@@ -128,7 +132,7 @@ def _is_ver(tok: str) -> bool:
     return len(tok) > 1 and tok[0] == "v" and tok[1].isdigit()
 
 
-def _parse_replace(no: int, args: list[str]) -> Replace:
+def _parse_replace(no: int, args: list[str], file: str) -> Replace:
     if "=>" not in args:
         raise _BadLine("replace without =>")
     k = args.index("=>")
@@ -136,7 +140,7 @@ def _parse_replace(no: int, args: list[str]) -> Replace:
     if len(lhs) not in (1, 2) or len(rhs) not in (1, 2):
         raise _BadLine("replace not understood")
     return Replace(lhs[0], lhs[1] if len(lhs) == 2 else None,
-                   rhs[0], rhs[1] if len(rhs) == 2 else None, no)
+                   rhs[0], rhs[1] if len(rhs) == 2 else None, no, file)
 
 
 def _parse_mod(text: str, rel: str, notes: list[str]):
@@ -160,7 +164,7 @@ def _parse_mod(text: str, rel: str, notes: list[str]):
                 indirect = re.search(r"(?:^|\s)indirect(?:\s|$|;)", comment) is not None
                 reqs.append(Require(args[0], args[1], no, indirect))
             elif verb == "replace":
-                reps.append(_parse_replace(no, args))
+                reps.append(_parse_replace(no, args, rel))
         except _BadLine as ex:
             notes.append(f"{rel}:{no}: {ex}; line skipped")
     return path, go, tool, tuple(reqs), reps
@@ -211,39 +215,61 @@ def _within(root: Path, p: Path) -> bool:
         return False
 
 
+def _inside(root: Path, p: Path) -> bool:
+    """True when the file really lives under the scan root (a link may point elsewhere)."""
+    try:
+        return _within(root, p.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _rel(root: Path, p: Path) -> str:
+    return p.relative_to(root).as_posix()
+
+
+def _read_inside(root: Path, path: Path, rel: str, notes: list[str]) -> str | None:
+    if not _inside(root, path):
+        notes.append(f"{rel}: is a link to a place outside the scan root; not read")
+        return None
+    return _read(path, rel, notes)
+
+
 def read_modules(root: Path) -> tuple[list[GoModule], list[str]]:
     root = Path(root).resolve()
     notes: list[str] = []
     parsed: dict[str, dict] = {}
     for mod_file in iter_go_mods(root):
-        rel = mod_file.resolve().relative_to(root).as_posix()
-        text = _read(mod_file, rel, notes)
+        rel = _rel(root, mod_file)
+        text = _read_inside(root, mod_file, rel, notes)
         if text is None:
             continue
         path, go, tool, reqs, reps = _parse_mod(text, rel, notes)
         d = mod_file.parent
         base = rel[:-len("go.mod")]
         sums = None
+        has_sum = False
         sp = d / "go.sum"
         if sp.is_file():
-            st = _read(sp, base + "go.sum", notes)
+            st = _read_inside(root, sp, base + "go.sum", notes)
             if st is not None:
                 sums = {}
+                has_sum = True
                 _parse_sum(st, base + "go.sum", notes, sums)
         vendored = None
         vp = d / "vendor" / "modules.txt"
         if vp.is_file():
-            vt = _read(vp, base + "vendor/modules.txt", notes)
+            vt = _read_inside(root, vp, base + "vendor/modules.txt", notes)
             if vt is not None:
                 vendored = _parse_vendor(vt, base + "vendor/modules.txt", notes)
-        parsed[d.resolve().relative_to(root).as_posix()] = dict(
+        key = _rel(root, d) if d != root else "."
+        parsed[key] = dict(
             rel=rel, path=path, go=go, toolchain=tool, requires=reqs,
-            replaces=list(reps), sums=sums, vendored=vendored, in_workspace=False)
+            replaces=list(reps), sums=sums, vendored=vendored, in_workspace=False, has_sum_file=has_sum)
 
     for work in _walk(root, None, "go.work"):
-        wdir = work.parent.resolve()
-        wrel = work.resolve().relative_to(root).as_posix()
-        text = _read(work, wrel, notes)
+        wdir = work.parent
+        wrel = _rel(root, work)
+        text = _read_inside(root, work, wrel, notes)
         if text is None:
             continue
         uses: list[tuple[int, str]] = []
@@ -255,22 +281,27 @@ def read_modules(root: Path) -> tuple[list[GoModule], list[str]]:
                         raise _BadLine("use not understood")
                     uses.append((no, args[0]))
                 elif verb == "replace":
-                    wreps.append(_parse_replace(no, args))
+                    wreps.append(_parse_replace(no, args, wrel))
             except _BadLine as ex:
                 notes.append(f"{wrel}:{no}: {ex}; line skipped")
         wsum: dict[tuple[str, str], bool] | None = None
         wsp = wdir / "go.work.sum"
         if wsp.is_file():
-            wst = _read(wsp, (wsp.resolve().relative_to(root)).as_posix(), notes)
+            wsrel = _rel(root, wsp)
+            wst = _read_inside(root, wsp, wsrel, notes)
             if wst is not None:
                 wsum = {}
-                _parse_sum(wst, wsp.resolve().relative_to(root).as_posix(), notes, wsum)
+                _parse_sum(wst, wsrel, notes, wsum)
         for no, u in uses:
-            target = (wdir / u).resolve()
+            try:
+                target = (wdir / u).resolve()
+            except (OSError, RuntimeError, ValueError):
+                notes.append(f"{wrel}:{no}: use {u} cannot be resolved; not followed")
+                continue
             if not _within(root, target):
                 notes.append(f"{wrel}:{no}: use {u} is outside the scan root; not followed")
                 continue
-            key = target.relative_to(root).as_posix()
+            key = target.relative_to(root).as_posix() if target != root else "."
             m = parsed.get(key)
             if m is None:
                 notes.append(f"{wrel}:{no}: use {u} has no go.mod in the scan; not inventoried")
@@ -288,7 +319,7 @@ def read_modules(root: Path) -> tuple[list[GoModule], list[str]]:
 
     mods = [GoModule(rel=m["rel"], path=m["path"], go=m["go"], toolchain=m["toolchain"],
                      requires=m["requires"], replaces=tuple(m["replaces"]), sums=m["sums"],
-                     vendored=m["vendored"], in_workspace=m["in_workspace"])
+                     vendored=m["vendored"], in_workspace=m["in_workspace"], has_sum_file=m["has_sum_file"])
             for m in parsed.values()]
     mods.sort(key=lambda m: m.rel)
     return mods, notes

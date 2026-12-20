@@ -1,7 +1,10 @@
 """Module inventory: go.mod, go.sum, go.work and vendor/modules.txt (text only)."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+import pytest
 
 from languages.go.gomod import GoModule, Replace, Require, read_modules
 
@@ -37,8 +40,8 @@ def test_single_line_directives(tmp_path):
         Require("github.com/c/d", "v0.1.0", 5, True),
     )
     assert m.replaces == (
-        Replace("github.com/a/b", "v1.2.3", "github.com/fork/b", "v1.2.4", 6),
-        Replace("github.com/c/d", None, "./local", None, 7),
+        Replace("github.com/a/b", "v1.2.3", "github.com/fork/b", "v1.2.4", 6, "go.mod"),
+        Replace("github.com/c/d", None, "./local", None, 7, "go.mod"),
     )
     assert not m.replaces[0].is_local and m.replaces[1].is_local
     assert m.sums is None and m.vendored is None and not m.in_workspace
@@ -69,8 +72,8 @@ def test_blocks_quotes_and_comments(tmp_path):
         ("github.com/c/d", "v2.0.0+incompatible", 6, True),
         ("github.com/e/f", "v0.0.0-20220314234659-1baeb1ce4c0b", 7, False),
     ]
-    assert m.replaces[0] == Replace("github.com/a/b", None, "../b", None, 10)
-    assert m.replaces[1] == Replace("github.com/c/d", "v2.0.0+incompatible", "github.com/x/d", "v2.0.1", 11)
+    assert m.replaces[0] == Replace("github.com/a/b", None, "../b", None, 10, "go.mod")
+    assert m.replaces[1] == Replace("github.com/c/d", "v2.0.0+incompatible", "github.com/x/d", "v2.0.1", 11, "go.mod")
 
 
 def test_is_local_forms():
@@ -258,3 +261,110 @@ def test_never_executes_anything(tmp_path):
         read_modules(tmp_path)
     finally:
         subprocess.Popen = orig
+
+
+# -- links outside the scan root, blocks without a space, replace.file, has_sum_file -------------------------------
+def _fake_resolve(monkeypatch, mapping):
+    """Make Path.resolve send the listed paths somewhere else, as a symlink would."""
+    real = Path.resolve
+
+    def fake(self, *a, **k):
+        for src, dst in mapping.items():
+            if self == src:
+                return dst
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "resolve", fake)
+
+
+def _spy_reads(monkeypatch):
+    seen = []
+    real = Path.read_bytes
+
+    def fake(self):
+        seen.append(self.as_posix())
+        return real(self)
+    monkeypatch.setattr(Path, "read_bytes", fake)
+    return seen
+
+
+@pytest.mark.parametrize("name", ["go.mod", "go.sum", "vendor/modules.txt", "go.work.sum"])
+def test_linked_file_outside_root_gives_note_and_is_not_read(tmp_path, monkeypatch, name):
+    root = tmp_path / "root"
+    outside = tmp_path / "outside" / "secret.txt"
+    _w(root, "go.mod", "module a\n")
+    _w(tmp_path / "outside", "secret.txt", "module evil\n")
+    if name == "go.mod":
+        (root / "go.mod").unlink()
+        _w(root, "x/go.mod", "module x\n")
+        target = (root / "x" / "go.mod").resolve()
+    else:
+        _w(root, name, "github.com/a/b v1.0.0 h1:abc=\n" if name != "vendor/modules.txt" else "# github.com/a/b v1.0.0\n")
+        if name == "go.work.sum":
+            _w(root, "go.work", "use .\n")
+        target = (root / name).resolve()
+    _fake_resolve(monkeypatch, {target: outside.resolve()})
+    seen = _spy_reads(monkeypatch)
+    mods, notes = read_modules(root)
+    linked = "x/go.mod" if name == "go.mod" else name
+    assert not any(x.endswith(linked) for x in seen), seen
+    assert any(name.split("/")[-1] in n and "outside" in n for n in notes), notes
+    assert not any(m.path == "evil" for m in mods)
+
+
+def test_linked_go_work_outside_root_gives_note(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    _w(root, "go.mod", "module a\n")
+    _w(root, "go.work", "use .\n")
+    _w(tmp_path / "outside", "w", "use .\n")
+    target = (root / "go.work").resolve()
+    _fake_resolve(monkeypatch, {target: (tmp_path / "outside" / "w").resolve()})
+    seen = _spy_reads(monkeypatch)
+    mods, notes = read_modules(root)
+    assert not any(s.endswith("go.work") for s in seen)
+    assert any("go.work" in n and "outside" in n for n in notes), notes
+    assert not mods[0].in_workspace
+
+
+def test_real_symlink_outside_root(tmp_path):
+    root = tmp_path / "root"
+    _w(tmp_path / "outside", "go.mod", "module evil\n")
+    root.mkdir()
+    try:
+        os.symlink(tmp_path / "outside" / "go.mod", root / "go.mod")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not allowed here")
+    mods, notes = read_modules(root)
+    assert mods == [] and any("go.mod" in n and "outside" in n for n in notes)
+
+
+def test_blocks_without_a_space(tmp_path):
+    _w(tmp_path, "go.mod", (
+        "module a\nrequire(\n\tgithub.com/a/b v1.0.0\n)\n"
+        "replace(\n\tgithub.com/a/b => ../b\n)\n"))
+    _w(tmp_path, "go.work", "use(\n\t.\n)\n")
+    m = _one(tmp_path)
+    assert [r.path for r in m.requires] == ["github.com/a/b"]
+    assert [(r.old, r.new) for r in m.replaces] == [("github.com/a/b", "../b")]
+    assert m.in_workspace
+
+
+def test_work_replace_carries_its_own_file(tmp_path):
+    _w(tmp_path, "go.work", "use ./a\nreplace github.com/x/y => ./y\n")
+    _w(tmp_path, "a/go.mod", "module a\nreplace github.com/p/q => github.com/f/q v1.0.0\n")
+    m = _one(tmp_path)
+    by = {r.old: r for r in m.replaces}
+    assert by["github.com/x/y"].file == "go.work" and by["github.com/x/y"].line == 2
+    assert by["github.com/p/q"].file == "a/go.mod"
+
+
+def test_has_sum_file_is_not_filled_by_go_work_sum(tmp_path):
+    _w(tmp_path, "go.work", "use ./a\nuse ./b\n")
+    _w(tmp_path, "go.work.sum", "github.com/x/y v1.0.0 h1:abc=\n")
+    _w(tmp_path, "a/go.mod", "module a\n")
+    _w(tmp_path, "b/go.mod", "module b\n")
+    _w(tmp_path, "b/go.sum", "github.com/x/y v1.0.0 h1:abc=\n")
+    mods, _ = read_modules(tmp_path)
+    by = {m.rel: m for m in mods}
+    assert by["a/go.mod"].sums == {("github.com/x/y", "v1.0.0"): True}
+    assert by["a/go.mod"].has_sum_file is False
+    assert by["b/go.mod"].has_sum_file is True
