@@ -106,7 +106,7 @@ def _tokens(line: str) -> tuple[list[str], str]:
 def _directives(text: str, rel: str, notes: list[str]):
     """Yield (line_no, verb, tokens, comment); block lines carry the block verb."""
     block: str | None = None
-    for no, raw in enumerate(text.splitlines(), 1):
+    for no, raw in enumerate(text.split("\n"), 1):
         try:
             toks, comment = _tokens(raw)
         except _BadLine as ex:
@@ -171,7 +171,7 @@ def _parse_mod(text: str, rel: str, notes: list[str]):
 
 
 def _parse_sum(text: str, rel: str, notes: list[str], into: dict[tuple[str, str], bool]) -> None:
-    for no, raw in enumerate(text.splitlines(), 1):
+    for no, raw in enumerate(text.split("\n"), 1):
         parts = raw.split()
         if not parts:
             continue
@@ -187,7 +187,7 @@ def _parse_sum(text: str, rel: str, notes: list[str], into: dict[tuple[str, str]
 
 def _parse_vendor(text: str, rel: str, notes: list[str]) -> dict[str, str]:
     out: dict[str, str] = {}
-    for no, raw in enumerate(text.splitlines(), 1):
+    for no, raw in enumerate(text.split("\n"), 1):
         if not raw.startswith("# "):
             continue
         parts = raw[2:].split()

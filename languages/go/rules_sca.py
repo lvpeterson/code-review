@@ -38,7 +38,8 @@ def _today() -> date:
 
 
 # -- versions ----------------------------------------------------------------------------------------------------------
-_SEMVER = re.compile(r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.\-]+))?(?:\+[0-9A-Za-z.\-]+)?")
+_SEMVER = re.compile(r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.\-]+))?(?:\+[0-9A-Za-z.\-]+)?", re.ASCII)
+_MAX_DIGITS = 12      # a longer number is not a version: int() of a hostile 5000-digit string raises
 _OP = re.compile(r"(<=|>=|==|<|>|=)?(.+)")
 
 
@@ -51,7 +52,14 @@ def _parse(s: str, loose: bool = False):
     major, minor, patch, pre = m.groups()
     if not loose and (minor is None or patch is None):
         return None
+    if any(g is not None and len(g) > _MAX_DIGITS for g in (major, minor, patch)):
+        return None
     return (int(major), int(minor or 0), int(patch or 0), tuple(pre.split(".")) if pre else ())
+
+
+def _num_key(x: str) -> tuple[int, str]:
+    x = x.lstrip("0")
+    return len(x), x          # numeric order of an all-digit string, without int()
 
 
 def _cmp_pre(a: tuple, b: tuple) -> int:
@@ -64,8 +72,9 @@ def _cmp_pre(a: tuple, b: tuple) -> int:
     for x, y in zip(a, b):
         xn, yn = x.isdigit(), y.isdigit()
         if xn and yn:
-            if int(x) != int(y):
-                return -1 if int(x) < int(y) else 1
+            kx, ky = _num_key(x), _num_key(y)
+            if kx != ky:
+                return -1 if kx < ky else 1
         elif xn != yn:
             return -1 if xn else 1     # a numeric identifier is below an alphanumeric one
         elif x != y:
@@ -120,7 +129,7 @@ def version_in(range_: str, version: str) -> bool | None:
     return False
 
 
-_GOVER = re.compile(r"(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?((?:alpha|beta|rc)\d*)?")
+_GOVER = re.compile(r"(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?((?:alpha|beta|rc)\d{0,6})?", re.ASCII)
 _PRE_RANK = {"alpha": 0, "beta": 1, "rc": 2}
 
 
@@ -235,6 +244,54 @@ def _matching_replace(m: gomod.GoModule, q: gomod.Require) -> gomod.Replace | No
     return best
 
 
+class _Where:
+    """Line numbers inside go.sum, go.work.sum and vendor/modules.txt, read once each (linear, size capped, inside the scan
+    root only). The inventory keeps no line numbers, and a finding must point at the file the version came from."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self._done: dict[tuple[str, str], dict] = {}
+
+    def _index(self, rel: str, kind: str) -> dict:
+        got = self._done.get((rel, kind))
+        if got is not None:
+            return got
+        idx: dict = {}
+        try:
+            p = self.root / rel
+            if p.is_file() and gomod._inside(self.root.resolve(), p) and p.stat().st_size <= 16 * MAX_BYTES:
+                for no, raw in enumerate(p.read_bytes().decode("utf-8-sig", errors="replace").split("\n"), 1):
+                    parts = raw.split()
+                    if kind == "sum" and len(parts) == 3 and not parts[1].endswith("/go.mod"):
+                        idx.setdefault((parts[0], parts[1]), no)
+                    elif kind == "vendor" and len(parts) >= 3 and parts[0] == "#":
+                        idx.setdefault(parts[1], no)
+        except (OSError, ValueError):
+            pass
+        self._done[(rel, kind)] = idx
+        return idx
+
+    def sum(self, mod_rel: str, path: str, version: str) -> tuple[str, int] | None:
+        """(file, line) of the go.sum row, or of the go.work.sum of an enclosing workspace."""
+        base = posixpath.dirname(mod_rel)
+        cands = [posixpath.join(base, "go.sum")]
+        while True:
+            cands.append(posixpath.join(base, "go.work.sum"))
+            if not base:
+                break
+            base = posixpath.dirname(base)
+        for rel in cands:
+            line = self._index(rel, "sum").get((path, version))
+            if line:
+                return rel, line
+        return None
+
+    def vendor(self, mod_rel: str, path: str) -> tuple[str, int] | None:
+        rel = posixpath.join(posixpath.dirname(mod_rel), "vendor", "modules.txt")
+        line = self._index(rel, "vendor").get(path)
+        return (rel, line) if line else None
+
+
 # -- GO-SCA-001 --------------------------------------------------------------------------------------------------------
 class _Hit:
     __slots__ = ("path", "version", "source", "reasons", "rows", "file", "line", "unparsable")
@@ -262,7 +319,8 @@ def _uncertain(m: gomod.GoModule) -> list[str]:
     return why
 
 
-def _sca001_module(m: gomod.GoModule, table: dict, out: dict, unmaintained: dict, indirect: set) -> None:
+def _sca001_module(m: gomod.GoModule, table: dict, out: dict, unmaintained: dict, indirect: set,
+                   where: _Where | None = None) -> None:
     required = {q.path for q in m.requires}
 
     def unmaint(path: str, q: gomod.Require, file: str, line: int) -> None:
@@ -324,10 +382,21 @@ def _sca001_module(m: gomod.GoModule, table: dict, out: dict, unmaintained: dict
             continue
         rows, bad = _rows_for(table, path, version)
         if rows:
+            at = where.sum(m.rel, path, version) if where else None
             out.setdefault((m.rel, path), []).append(_Hit(
                 path, version, "go.sum", ["the version appears only in go.sum, with its zip hash, so it may be built through a "
                                           "dependency or be left over from an earlier upgrade"],
-                rows, m.rel, 1, bad))
+                rows, at[0] if at else m.rel, at[1] if at else 1, bad))
+    # a vendored module the go.mod does not list (go.mod before 1.17 leaves out indirect ones): vendor/modules.txt is what is built
+    for path, version in sorted((m.vendored or {}).items()):
+        if path in required or path in replaced_old:
+            continue
+        rows, bad = _rows_for(table, path, version)
+        if rows:
+            at = where.vendor(m.rel, path) if where else None
+            out.setdefault((m.rel, path), []).append(_Hit(
+                path, version, "vendor/modules.txt", [f"the version `{version}` cannot be compared"] if bad else [],
+                rows, at[0] if at else m.rel, at[1] if at else 1, bad))
 
 
 def _cap(s: str) -> str:
@@ -448,7 +517,7 @@ def _dockerfiles(root: Path):
 def _logical(text: str):
     """(first line number, text) per Dockerfile instruction; comments dropped, continuations joined."""
     buf, start = [], 0
-    for no, raw in enumerate(text.splitlines(), 1):
+    for no, raw in enumerate(text.split("\n"), 1):
         s = raw.strip()
         if s.startswith("#"):
             continue
@@ -647,13 +716,14 @@ def _run(model: GoModel) -> dict:
     elif mods:
         notes.insert(0, "Go advisory table could not be loaded: no module was checked for known vulnerabilities (GO-SCA-001) "
                         "or end of support (GO-SCA-002); run with --sca (osv-scanner) or run govulncheck")
+    where = _Where(Path(model.root))
     hits: dict = {}
     unmaintained: dict = {}
     indirect_unm: set = set()
     seen004: set = set()
     for m in mods:
         for step in (
-                lambda: _sca001_module(m, table, hits, unmaintained, indirect_unm) if table else None,
+                lambda: _sca001_module(m, table, hits, unmaintained, indirect_unm, where) if table else None,
                 lambda: _sca002_directive(m, table) if table else [],
                 lambda: _sca003(m),
                 lambda: _sca004(m, table, seen004)):

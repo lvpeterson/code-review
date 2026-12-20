@@ -8,6 +8,7 @@ settle (``$VAR``, ``${{ ... }}``, a command substitution) is a low REVIEW findin
 """
 from __future__ import annotations
 
+import bisect
 import os
 import re
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Iterator
 
 from core.models import Finding
 from languages.go.files import iter_go_mods
+from languages.go.gomod import _inside
 
 REVIEW = "REVIEW"
 RULE = "GO-SCA-005"
@@ -114,13 +116,10 @@ def _logical_lines(text: str) -> list[tuple[str, list[tuple[int, int]]]]:
 
 
 def _line_at(marks: list[tuple[int, int]], offset: int) -> int:
-    line = marks[0][1]
-    for off, no in marks:
-        if off <= offset:
-            line = no
-        else:
-            break
-    return line
+    """Physical line of an offset in a joined line; marks are sorted by offset, so a binary search keeps a file of
+    many continuation lines linear."""
+    i = bisect.bisect_right(marks, (offset, float("inf"))) - 1
+    return marks[max(i, 0)][1]
 
 
 def _settings(text: str) -> list[tuple[str, str, int, int]]:
@@ -155,6 +154,40 @@ def env_settings(text: str) -> list[tuple[str, str, int]]:
     return [(n, v, ln) for n, v, ln, _ in sorted(_settings(text), key=lambda s: (s[2], s[3]))]
 
 
+_NAMES = "|".join(sorted(_WATCHED))
+_PLAIN = re.compile(r"^\s*(?:-\s+)?(?:(?:export|override)\s+)?(" + _NAMES + r")=(.*)$")
+_PLAIN_ITEM = re.compile(r"^\s*-\s+(" + _NAMES + r")=(.*)$")
+_FLOW = re.compile(r"[{,]\s*(" + _NAMES + r")\s*:\s*(\"[^\"]*\"|'[^']*'|[^,}]*)")
+
+
+def _kind(name: str) -> str:
+    n = name.lower()
+    if n.startswith(".env") or n == "go.env":
+        return "env"
+    if n in ("makefile", "gnumakefile") or n.endswith(".mk"):
+        return "make"
+    return "yaml" if n.endswith((".yml", ".yaml")) else ""
+
+
+def _extra_values(text: str, kind: str) -> list[tuple[str, str, int]]:
+    """Values `_settings` cannot see. In a `.env`, a Makefile assignment or a YAML list item `- NAME=a b` the whole rest of the
+    line is the value (the first-word reading is right for a shell line only); a YAML flow map `{NAME: value}` is read too."""
+    out: list[tuple[str, str, int]] = []
+    for joined, marks in _logical_lines(text):
+        if kind in ("env", "make") and not joined.startswith("\t"):
+            m = _PLAIN.match(joined)
+        elif kind == "yaml":
+            m = _PLAIN_ITEM.match(joined)
+        else:
+            m = None
+        if m:
+            out.append((m.group(1), _unquote(m.group(2)), _line_at(marks, m.start(1))))
+        if kind == "yaml" and "{" in joined:
+            for f in _FLOW.finditer(joined):
+                out.append((f.group(1), _unquote(f.group(2)), _line_at(marks, f.start(1))))
+    return out
+
+
 def _go_get_insecure(text: str) -> list[int]:
     lines: list[int] = []
     for joined, marks in _logical_lines(text):
@@ -162,6 +195,8 @@ def _go_get_insecure(text: str) -> list[int]:
         armed = False
         for m in _TOKEN.finditer(joined):
             t = m.group(0).strip("\"'")
+            if not t:
+                continue                                        # `""` or `''` is a word, not a separator
             if t[0] in ";&|":
                 prev2 = prev1 = ""
                 armed = False
@@ -203,9 +238,11 @@ def _glob(pat: str, s: str) -> bool:
 
 def _covers_public(elem: str) -> bool:
     parts = elem.split("/")
-    if any(seg.strip("*") for seg in parts[1:]):
-        return False
-    return any(_glob(parts[0], h) for h in _PUBLIC_HOSTS)
+    host, rest = parts[0], parts[1:]
+    if not any(seg.strip("*") for seg in rest):
+        return any(_glob(host, h) for h in _PUBLIC_HOSTS)
+    # a host that only serves public modules: whatever follows is a public module too
+    return host == "google.golang.org" or (host == "golang.org" and rest[0] == "x")
 
 
 def _judge(name: str, value: str) -> str | None:
@@ -260,9 +297,13 @@ def check(root: Path) -> tuple[list[Finding], list[str]]:
         return [], []
     findings: list[Finding] = []
     notes: list[str] = []
+    real_root = root.resolve()
     for p in iter_build_files(root):
         rel = p.relative_to(root).as_posix()
         try:
+            if not _inside(real_root, p):                       # a junction or a link inside the tree may lead out of it
+                notes.append(f"{rel}: is a link to a place outside the scan root; not read for GO-SCA-005")
+                continue
             if p.stat().st_size > MAX_BYTES:
                 notes.append(f"{rel}: not read for GO-SCA-005, larger than 1 MB")
                 continue
@@ -272,11 +313,22 @@ def check(root: Path) -> tuple[list[Finding], list[str]]:
             continue
         text = data.decode("utf-8-sig", errors="replace")
         hits: list[tuple[int, int, Finding]] = []
+        seen: dict[tuple[str, int], tuple[int, list[str]]] = {}
         for name, value, line, order in _settings(text):
             if name in _WATCHED:
+                seen.setdefault((name, line), (order, []))[1].append(value)
+        for name, value, line in _extra_values(text, _kind(p.name)):
+            seen.setdefault((name, line), (10**8, []))[1].append(value)
+        for (name, line), (order, values) in seen.items():
+            best = None
+            for value in values:                                # the strongest reading of the line wins
                 how = _judge(name, value)
-                if how:
-                    hits.append((line, order, _finding(rel, line, how, f"{name}={value}")))
+                if how == "definite" or (how and best is None):
+                    best = (how, value)
+                    if how == "definite":
+                        break
+            if best:
+                hits.append((line, order, _finding(rel, line, best[0], f"{name}={best[1]}")))
         for line in dict.fromkeys(_go_get_insecure(text)):
             hits.append((line, 10**9, _finding(rel, line, "definite", "go get -insecure")))
         findings.extend(f for _, _, f in sorted(hits, key=lambda h: (h[0], h[1])))
