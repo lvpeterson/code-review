@@ -227,3 +227,22 @@ def test_end_of_support_by_directive_says_why_it_is_review(tmp_path):
     f, _ = _sca(tmp_path, "GO-SCA-002")
     assert [x.confidence for x in f] == ["REVIEW"]
     assert "minimums" in f[0].description and "newer toolchain may build" in f[0].description
+
+
+def test_a_replaced_module_the_go_mod_does_not_require_is_review_not_silent(tmp_path):
+    """An indirect module of an old go.mod is in no require line; a replace for it must not hide the vendored or summed version."""
+    _w(tmp_path, "a/go.mod", "module example.org/a\n\ngo 1.16\n\nreplace example.org/lib => example.org/lib v1.3.0\n")
+    _w(tmp_path, "a/vendor/modules.txt", "# example.org/lib v1.1.0 => example.org/lib v1.3.0\n")
+    _w(tmp_path, "b/go.mod", "module example.org/b\n\ngo 1.21\n\nreplace example.org/lib v1.0.0 => ../lib\n")
+    _w(tmp_path, "b/go.sum", "example.org/lib v1.3.0 h1:x=\nexample.org/lib v1.3.0/go.mod h1:y=\n")
+    got = {f.file.split("/")[0]: f for f in rules_sca.check_project(_model(tmp_path)) if f.check_id == "GO-SCA-001"}
+    assert set(got) == {"a", "b"}
+    assert all(f.confidence == "REVIEW" and "replace" in f.description for f in got.values())
+
+
+def test_a_broken_checksum_file_gives_a_few_notes_and_a_count(tmp_path):
+    _w(tmp_path, "go.mod", "module example.org/a\n\ngo 1.21\n")
+    _w(tmp_path, "go.sum", "junk\n" * 5000)
+    _mods, notes = gomod.read_modules(tmp_path)
+    mine = [n for n in notes if n.startswith("go.sum")]
+    assert len(mine) == 6 and "4995 more" in mine[-1], mine

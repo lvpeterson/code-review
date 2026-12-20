@@ -376,26 +376,30 @@ def _sca001_module(m: gomod.GoModule, table: dict, out: dict, unmaintained: dict
                     rows, rep.file or m.rel, rep.line, bad))
             unmaint(rep.new, q, rep.file or m.rel, rep.line)
     # a version known only from go.sum (zip hash) of a module the go.mod does not require
-    replaced_old = {r.old for r in m.replaces}
+    replaced = {r.old: f"{r.file or m.rel}:{r.line}" for r in m.replaces}
+
+    def swapped(path: str) -> list[str]:
+        return [f"a replace for the module is in force ({replaced[path]}), so another version may be built"] if path in replaced else []
+
     for (path, version), zip_hash in sorted((m.sums or {}).items()):
-        if not zip_hash or path in required or path in replaced_old or path in (m.vendored or {}):
+        if not zip_hash or path in required or path in (m.vendored or {}):
             continue
         rows, bad = _rows_for(table, path, version)
         if rows:
             at = where.sum(m.rel, path, version) if where else None
             out.setdefault((m.rel, path), []).append(_Hit(
                 path, version, "go.sum", ["the version appears only in go.sum, with its zip hash, so it may be built through a "
-                                          "dependency or be left over from an earlier upgrade"],
+                                          "dependency or be left over from an earlier upgrade"] + swapped(path),
                 rows, at[0] if at else m.rel, at[1] if at else 1, bad))
     # a vendored module the go.mod does not list (go.mod before 1.17 leaves out indirect ones): vendor/modules.txt is what is built
     for path, version in sorted((m.vendored or {}).items()):
-        if path in required or path in replaced_old:
+        if path in required:
             continue
         rows, bad = _rows_for(table, path, version)
         if rows:
             at = where.vendor(m.rel, path) if where else None
             out.setdefault((m.rel, path), []).append(_Hit(
-                path, version, "vendor/modules.txt", [f"the version `{version}` cannot be compared"] if bad else [],
+                path, version, "vendor/modules.txt", ([f"the version `{version}` cannot be compared"] if bad else []) + swapped(path),
                 rows, at[0] if at else m.rel, at[1] if at else 1, bad))
 
 

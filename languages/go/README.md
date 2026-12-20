@@ -829,5 +829,7 @@ Labels: **silent** means an unsafe case gets no finding, **verify by hand** mean
 - verify by hand: an abandoned module that is only required indirectly gets no finding; it is named in the scan note.
 - verify by hand: the `go` and `toolchain` directives of a `go.mod` are minimums, so an old one is `REVIEW` (the build may use a
   newer toolchain); a `replace` is `REVIEW` whatever it points at.
-- verify by hand: a `go.mod` read through a symbolic link that leaves the scan root, or one too large to read, is named in a note
-  and not checked.
+- verify by hand: a `go.mod` read through a symbolic link that leaves the scan root is named in a note and not checked.
+- silent: `--framework X` runs only that framework's analyzer, so these rules and their note do not run; leave the option out.
+- silent: a `go.mod` in a project with no Go source file is not detected as Go.
+- silent: a one-line Jenkins `environment { GOSUMDB = 'off' }` block is not read for GO-SCA-005.

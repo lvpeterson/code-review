@@ -234,6 +234,25 @@ def _read_inside(root: Path, path: Path, rel: str, notes: list[str]) -> str | No
     return _read(path, rel, notes)
 
 
+_LINE_NOTE = re.compile(r"^(.*):\d+: .*skipped$")
+_MAX_LINE_NOTES = 5
+
+
+def _capped(notes: list[str]) -> list[str]:
+    """At most five skipped-line notes per file, then one with the count: a broken file must not flood the report."""
+    out: list[str] = []
+    seen: dict[str, int] = {}
+    for n in notes:
+        m = _LINE_NOTE.match(n)
+        if m:
+            seen[m.group(1)] = seen.get(m.group(1), 0) + 1
+            if seen[m.group(1)] > _MAX_LINE_NOTES:
+                continue
+        out.append(n)
+    return out + [f"{f}: {c - _MAX_LINE_NOTES} more lines not understood; skipped"
+                  for f, c in seen.items() if c > _MAX_LINE_NOTES]
+
+
 def read_modules(root: Path) -> tuple[list[GoModule], list[str]]:
     root = Path(root).resolve()
     notes: list[str] = []
@@ -321,4 +340,4 @@ def read_modules(root: Path) -> tuple[list[GoModule], list[str]]:
                      vendored=m["vendored"], in_workspace=m["in_workspace"], has_sum_file=m["has_sum_file"])
             for m in parsed.values()]
     mods.sort(key=lambda m: m.rel)
-    return mods, notes
+    return mods, _capped(notes)
