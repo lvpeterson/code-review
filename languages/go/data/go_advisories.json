@@ -7,7 +7,7 @@
    "ghsa": "GHSA-w73w-5m7g-f7qc",
    "cve": "CVE-2020-26160",
    "url": "https://pkg.go.dev/vuln/GO-2020-0017",
-   "affected": ">=0.0.0-0",
+   "affected": ">=0.0.0-20150717181359-44718f8a89b0",
    "fixed": "",
    "severity": "high",
    "summary": "Audience check bypass when the aud claim is an array of strings (MapClaims.VerifyAudience)"
@@ -112,6 +112,17 @@
    "summary": "SSH source-address validation skipped when a callback other than public key is used"
   },
   {
+   "module": "golang.org/x/crypto",
+   "advisory": "GO-2026-5016",
+   "ghsa": "GHSA-qpw4-5x99-6vjp",
+   "cve": "CVE-2026-39827",
+   "url": "https://pkg.go.dev/vuln/GO-2026-5016",
+   "affected": "<0.52.0",
+   "fixed": "0.52.0",
+   "severity": "medium",
+   "summary": "SSH server leaks memory when rejecting channels (denial of service)"
+  },
+  {
    "module": "golang.org/x/net",
    "advisory": "GO-2023-1571",
    "ghsa": "GHSA-vvpx-j8f3-3w6h",
@@ -145,6 +156,51 @@
    "summary": "html.Render writes non-HTML-namespace text nodes unescaped (XSS)"
   },
   {
+   "module": "golang.org/x/net",
+   "advisory": "GO-2026-6611",
+   "ghsa": "",
+   "cve": "CVE-2026-78669",
+   "url": "https://pkg.go.dev/vuln/GO-2026-6611",
+   "affected": "<0.60.0",
+   "fixed": "0.60.0",
+   "severity": "medium",
+   "summary": "Excessive CPU from repeated initial window changes in HTTP/2",
+   "rated": false
+  },
+  {
+   "module": "golang.org/x/net",
+   "advisory": "GO-2026-5027",
+   "ghsa": "GHSA-wrh2-89vg-4j9g",
+   "cve": "CVE-2026-42502",
+   "url": "https://pkg.go.dev/vuln/GO-2026-5027",
+   "affected": "<0.55.0",
+   "fixed": "0.55.0",
+   "severity": "medium",
+   "summary": "html.Render builds an unexpected tree from foreign-content HTML elements"
+  },
+  {
+   "module": "golang.org/x/net",
+   "advisory": "GO-2026-6860",
+   "ghsa": "GHSA-75pg-wvh3-34jr",
+   "cve": "CVE-2026-78661",
+   "url": "https://pkg.go.dev/vuln/GO-2026-6860",
+   "affected": "<0.62.0",
+   "fixed": "0.62.0",
+   "severity": "high",
+   "summary": "Quadratic complexity when coalescing text nodes in the html parser"
+  },
+  {
+   "module": "golang.org/x/net",
+   "advisory": "GO-2026-6866",
+   "ghsa": "GHSA-vwcj-r8v9-p53f",
+   "cve": "CVE-2026-97045",
+   "url": "https://pkg.go.dev/vuln/GO-2026-6866",
+   "affected": "<0.62.0",
+   "fixed": "0.62.0",
+   "severity": "medium",
+   "summary": "Raw text rendering does not check all ancestor namespace transitions"
+  },
+  {
    "module": "golang.org/x/text",
    "advisory": "GO-2022-1059",
    "ghsa": "GHSA-69ch-w2m2-3vjp",
@@ -154,6 +210,17 @@
    "fixed": "0.3.8",
    "severity": "high",
    "summary": "Crafted Accept-Language header makes ParseAcceptLanguage slow (denial of service)"
+  },
+  {
+   "module": "golang.org/x/text",
+   "advisory": "GO-2026-5970",
+   "ghsa": "GHSA-jpjm-c3r5-q96r",
+   "cve": "CVE-2026-56852",
+   "url": "https://pkg.go.dev/vuln/GO-2026-5970",
+   "affected": "<0.39.0",
+   "fixed": "0.39.0",
+   "severity": "high",
+   "summary": "norm.Iter loops forever on input with invalid UTF-8"
   },
   {
    "module": "golang.org/x/image",
@@ -176,6 +243,29 @@
    "fixed": "0.41.0",
    "severity": "high",
    "summary": "TIFF PackBits data has no size limit (resource exhaustion)"
+  },
+  {
+   "module": "golang.org/x/image",
+   "advisory": "GO-2026-4962",
+   "ghsa": "",
+   "cve": "CVE-2026-33812",
+   "url": "https://pkg.go.dev/vuln/GO-2026-4962",
+   "affected": "<0.39.0",
+   "fixed": "0.39.0",
+   "severity": "medium",
+   "summary": "Excessive memory allocation when decoding a malicious SFNT font",
+   "rated": false
+  },
+  {
+   "module": "golang.org/x/image",
+   "advisory": "GO-2026-5062",
+   "ghsa": "GHSA-pwfv-328h-75x9",
+   "cve": "CVE-2026-46602",
+   "url": "https://pkg.go.dev/vuln/GO-2026-5062",
+   "affected": "<0.43.0",
+   "fixed": "0.43.0",
+   "severity": "high",
+   "summary": "TIFF decoder sets no limit on tile sizes"
   },
   {
    "module": "github.com/gin-gonic/gin",
@@ -244,6 +334,17 @@
    "summary": "Static route protection bypass with encoded dot-dot segments"
   },
   {
+   "module": "github.com/labstack/echo/v5",
+   "advisory": "GO-2026-6881",
+   "ghsa": "GHSA-3pmx-cf9f-34xr",
+   "cve": "CVE-2026-118654",
+   "url": "https://pkg.go.dev/vuln/GO-2026-6881",
+   "affected": "<5.4.0",
+   "fixed": "5.4.0",
+   "severity": "medium",
+   "summary": "Static route protection bypass with encoded dot-dot segments"
+  },
+  {
    "module": "github.com/labstack/echo/v4",
    "advisory": "GO-2026-6877",
    "ghsa": "GHSA-r7w9-592q-9vg4",
@@ -251,6 +352,17 @@
    "url": "https://pkg.go.dev/vuln/GO-2026-6877",
    "affected": "<4.16.0",
    "fixed": "4.16.0",
+   "severity": "medium",
+   "summary": "MethodOverride rewrites POST to a safe method and bypasses CSRF"
+  },
+  {
+   "module": "github.com/labstack/echo/v5",
+   "advisory": "GO-2026-6877",
+   "ghsa": "GHSA-r7w9-592q-9vg4",
+   "cve": "CVE-2026-118266",
+   "url": "https://pkg.go.dev/vuln/GO-2026-6877",
+   "affected": ">=5.0.0 <5.4.0",
+   "fixed": "5.4.0",
    "severity": "medium",
    "summary": "MethodOverride rewrites POST to a safe method and bypasses CSRF"
   },
@@ -266,6 +378,17 @@
    "summary": "URL-encoded path bypasses middleware guarding a statically served path"
   },
   {
+   "module": "github.com/labstack/echo/v5",
+   "advisory": "GO-2026-6873",
+   "ghsa": "GHSA-375p-5qhx-8wq4",
+   "cve": "CVE-2026-118650",
+   "url": "https://pkg.go.dev/vuln/GO-2026-6873",
+   "affected": ">=5.0.0 <5.4.0",
+   "fixed": "5.4.0",
+   "severity": "high",
+   "summary": "URL-encoded path bypasses middleware guarding a statically served path"
+  },
+  {
    "module": "github.com/gofiber/fiber/v2",
    "advisory": "GO-2026-5585",
    "ghsa": "GHSA-qjv7-627w-8qjv",
@@ -273,6 +396,17 @@
    "url": "https://pkg.go.dev/vuln/GO-2026-5585",
    "affected": "<2.52.13",
    "fixed": "2.52.13",
+   "severity": "medium",
+   "summary": "XSS in Ctx.Format content negotiation (Accept: text/html)"
+  },
+  {
+   "module": "github.com/gofiber/fiber/v3",
+   "advisory": "GO-2026-5585",
+   "ghsa": "GHSA-qjv7-627w-8qjv",
+   "cve": "CVE-2026-42554",
+   "url": "https://pkg.go.dev/vuln/GO-2026-5585",
+   "affected": "<3.2.0",
+   "fixed": "3.2.0",
    "severity": "medium",
    "summary": "XSS in Ctx.Format content negotiation (Accept: text/html)"
   },
@@ -310,6 +444,17 @@
    "summary": "BodyParser crashes or exhausts memory on a large slice index in a form key"
   },
   {
+   "module": "github.com/gofiber/fiber",
+   "advisory": "GO-2024-2959",
+   "ghsa": "GHSA-98j2-3j3p-fw2v",
+   "cve": "CVE-2024-38513",
+   "url": "https://pkg.go.dev/vuln/GO-2024-2959",
+   "affected": ">=0.0.0-0",
+   "fixed": "",
+   "severity": "high",
+   "summary": "Session middleware accepts a client-chosen session id (token injection, fixation)"
+  },
+  {
    "module": "github.com/gofiber/fiber/v2",
    "advisory": "GO-2024-2959",
    "ghsa": "GHSA-98j2-3j3p-fw2v",
@@ -319,6 +464,39 @@
    "fixed": "2.52.5",
    "severity": "high",
    "summary": "Session middleware accepts a client-chosen session id (token injection, fixation)"
+  },
+  {
+   "module": "github.com/gofiber/fiber/v2",
+   "advisory": "GO-2024-2574",
+   "ghsa": "GHSA-fmg4-x8pw-hjhg",
+   "cve": "CVE-2024-25124",
+   "url": "https://pkg.go.dev/vuln/GO-2024-2574",
+   "affected": "<2.52.1",
+   "fixed": "2.52.1",
+   "severity": "high",
+   "summary": "CORS middleware allows a wildcard origin together with credentials"
+  },
+  {
+   "module": "github.com/gofiber/fiber/v2",
+   "advisory": "GO-2023-2115",
+   "ghsa": "GHSA-94w9-97p3-p368",
+   "cve": "CVE-2023-45128",
+   "url": "https://pkg.go.dev/vuln/GO-2023-2115",
+   "affected": "<2.50.0",
+   "fixed": "2.50.0",
+   "severity": "high",
+   "summary": "CSRF token reuse: a token is accepted for another session"
+  },
+  {
+   "module": "github.com/gofiber/fiber/v2",
+   "advisory": "GO-2026-6896",
+   "ghsa": "GHSA-g5jq-qmqr-qrwf",
+   "cve": "CVE-2026-119285",
+   "url": "https://pkg.go.dev/vuln/GO-2026-6896",
+   "affected": ">=2.52.1 <2.52.3",
+   "fixed": "2.52.3",
+   "severity": "medium",
+   "summary": "CORS wildcard origins matched without a dot boundary, allowing credentialed cross-origin reads"
   },
   {
    "module": "github.com/gorilla/websocket",
@@ -409,6 +587,17 @@
    "summary": "prototext parsing panics on a minus sign followed by whitespace"
   },
   {
+   "module": "github.com/jackc/pgx",
+   "advisory": "GO-2024-2605",
+   "ghsa": "GHSA-m7wr-2xf7-cm9p",
+   "cve": "CVE-2024-27289",
+   "url": "https://pkg.go.dev/vuln/GO-2024-2605",
+   "affected": ">=0.0.0-0",
+   "fixed": "",
+   "severity": "high",
+   "summary": "SQL injection through a minus before a numeric placeholder on the simple protocol"
+  },
+  {
    "module": "github.com/jackc/pgx/v4",
    "advisory": "GO-2024-2605",
    "ghsa": "GHSA-m7wr-2xf7-cm9p",
@@ -418,6 +607,17 @@
    "fixed": "4.18.2",
    "severity": "high",
    "summary": "SQL injection through a minus before a numeric placeholder on the simple protocol"
+  },
+  {
+   "module": "github.com/jackc/pgx",
+   "advisory": "GO-2024-2606",
+   "ghsa": "GHSA-mrww-27vc-gghv",
+   "cve": "CVE-2024-27304",
+   "url": "https://pkg.go.dev/vuln/GO-2024-2606",
+   "affected": ">=0.0.0-0",
+   "fixed": "",
+   "severity": "high",
+   "summary": "Message size integer overflow can allow SQL injection above 4 GB"
   },
   {
    "module": "github.com/jackc/pgx/v4",
@@ -440,36 +640,74 @@
    "fixed": "5.5.4",
    "severity": "high",
    "summary": "Message size integer overflow can allow SQL injection above 4 GB"
+  },
+  {
+   "module": "github.com/jackc/pgx",
+   "advisory": "GO-2026-5004",
+   "ghsa": "GHSA-j88v-2chj-qfwx",
+   "cve": "CVE-2026-41889",
+   "url": "https://pkg.go.dev/vuln/GO-2026-5004",
+   "affected": ">=0.0.0-0",
+   "fixed": "",
+   "severity": "low",
+   "summary": "SQL injection through placeholder confusion with dollar-quoted string literals"
+  },
+  {
+   "module": "github.com/jackc/pgx/v4",
+   "advisory": "GO-2026-5004",
+   "ghsa": "GHSA-j88v-2chj-qfwx",
+   "cve": "CVE-2026-41889",
+   "url": "https://pkg.go.dev/vuln/GO-2026-5004",
+   "affected": ">=0.0.0-0",
+   "fixed": "",
+   "severity": "low",
+   "summary": "SQL injection through placeholder confusion with dollar-quoted string literals"
+  },
+  {
+   "module": "github.com/jackc/pgx/v5",
+   "advisory": "GO-2026-5004",
+   "ghsa": "GHSA-j88v-2chj-qfwx",
+   "cve": "CVE-2026-41889",
+   "url": "https://pkg.go.dev/vuln/GO-2026-5004",
+   "affected": "<5.9.2",
+   "fixed": "5.9.2",
+   "severity": "low",
+   "summary": "SQL injection through placeholder confusion with dollar-quoted string literals"
   }
  ],
  "unmaintained": [
   {
    "module": "github.com/dgrijalva/jwt-go",
    "url": "https://github.com/dgrijalva/jwt-go",
+   "severity": "medium",
    "summary": "Repository archived by the owner on 2022-05-21; README says it is no longer maintained",
    "use": "github.com/golang-jwt/jwt/v5"
   },
   {
    "module": "github.com/go-yaml/yaml",
    "url": "https://github.com/go-yaml/yaml",
+   "severity": "low",
    "summary": "Repository archived by the owner on 2025-04-01; README says the project is unmaintained and names no successor",
    "use": ""
   },
   {
    "module": "gopkg.in/yaml.v2",
    "url": "https://github.com/go-yaml/yaml",
+   "severity": "low",
    "summary": "Built from the go-yaml/yaml repository, archived on 2025-04-01 and marked unmaintained; no successor named",
    "use": ""
   },
   {
    "module": "gopkg.in/yaml.v3",
    "url": "https://github.com/go-yaml/yaml",
+   "severity": "low",
    "summary": "Built from the go-yaml/yaml repository, archived on 2025-04-01 and marked unmaintained; no successor named",
    "use": ""
   },
   {
    "module": "github.com/jinzhu/gorm",
    "url": "https://github.com/jinzhu/gorm",
+   "severity": "low",
    "summary": "README says GORM V1 and V2 moved to go-gorm/gorm",
    "use": "gorm.io/gorm"
   }
