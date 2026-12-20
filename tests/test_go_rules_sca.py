@@ -617,3 +617,23 @@ def test_sca004_other_module_severity(tmp_path):
     assert f[0].severity == "low" and f[0].confidence == "REVIEW" and "github.com/me/plain v1.0.0" in f[0].description
     for old in ("golang.org/x/net", "google.golang.org/grpc", "github.com/gin-gonic/gin", "example.org/lib", "example.org/dead"):
         assert _rep(tmp_path, f"replace {old} => github.com/me/f v1.0.0")[0].severity == "medium", old
+
+
+@pytest.mark.parametrize("where,files", [
+    ("vendor/modules.txt", {"vendor/modules.txt": "# example.org/dead v1.0.0\nexample.org/dead\n"}),
+    ("go.sum", {"go.sum": "example.org/dead v1.0.0 h1:abc=\n"}),
+])
+def test_sca001_abandoned_module_known_only_from_vendor_or_sum_is_named_in_the_note(tmp_path, where, files):
+    # go.mod before 1.17 does not list indirect modules: the module is built but has no require line
+    _w(tmp_path, "go.mod", "module a\ngo 1.16\nrequire example.org/other v1.0.0\n")
+    for rel, body in files.items():
+        _w(tmp_path, rel, body)
+    m = _model(tmp_path)
+    assert [f for f in rules_sca.check_project(m) if f.check_id == "GO-SCA-001"] == []
+    assert any("example.org/dead" in n and "indirectly" in n for n in rules_sca.notes(m))
+
+
+def test_sca001_abandoned_module_in_sum_only_and_replaced_by_a_path_is_not_named(tmp_path):
+    _w(tmp_path, "go.mod", "module a\ngo 1.16\nrequire example.org/other v1.0.0\nreplace example.org/dead => ./dead\n")
+    _w(tmp_path, "go.sum", "example.org/dead v1.0.0 h1:abc=\n")
+    assert not any("example.org/dead" in n and "indirectly" in n for n in rules_sca.notes(_model(tmp_path)))

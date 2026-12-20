@@ -826,10 +826,13 @@ Labels: **silent** means an unsafe case gets no finding, **verify by hand** mean
   directory that is not a CI directory, `justfile`, `Earthfile`, a script with no extension) is not read for GO-SCA-005.
 - silent: a Go project with no known web framework gets these rules and the other project-wide rules, but no route, taint or
   object rule: those need a framework from the catalog (unknown routers are listed in the scan notes).
-- verify by hand: an abandoned module that is only required indirectly gets no finding; it is named in the scan note.
+- verify by hand: an abandoned module that is only required indirectly, or that only `go.sum` (with a zip hash) or `vendor/modules.txt`
+  records, gets no finding; it is named in the scan note.
 - verify by hand: the `go` and `toolchain` directives of a `go.mod` are minimums, so an old one is `REVIEW` (the build may use a
   newer toolchain); a `replace` is `REVIEW` whatever it points at.
 - verify by hand: a `go.mod` read through a symbolic link that leaves the scan root is named in a note and not checked.
 - silent: `--framework X` runs only that framework's analyzer, so these rules and their note do not run; leave the option out.
-- silent: a `go.mod` in a project with no Go source file is not detected as Go.
+- silent: a `go.mod` below the scan root is not found when the scan root has no `go.mod` or `go.work` and no Go source file is found anywhere.
 - silent: a one-line Jenkins `environment { GOSUMDB = 'off' }` block is not read for GO-SCA-005.
+- silent: a YAML flow map written over several lines (`env: {` then `GOSUMDB: off,` on its own line), or with quoted keys
+  (`{"GOSUMDB": "off"}`), is not read for GO-SCA-005; a build file that is itself a symbolic link is skipped without a note.

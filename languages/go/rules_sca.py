@@ -384,6 +384,8 @@ def _sca001_module(m: gomod.GoModule, table: dict, out: dict, unmaintained: dict
     for (path, version), zip_hash in sorted((m.sums or {}).items()):
         if not zip_hash or path in required or path in (m.vendored or {}):
             continue
+        if path in table["unmaintained"] and path not in replaced:
+            indirect.add(path)       # built through a dependency (no require line): named in the note, not a finding
         rows, bad = _rows_for(table, path, version)
         if rows:
             at = where.sum(m.rel, path, version) if where else None
@@ -395,6 +397,8 @@ def _sca001_module(m: gomod.GoModule, table: dict, out: dict, unmaintained: dict
     for path, version in sorted((m.vendored or {}).items()):
         if path in required:
             continue
+        if path in table["unmaintained"] and path not in replaced:
+            indirect.add(path)
         rows, bad = _rows_for(table, path, version)
         if rows:
             at = where.vendor(m.rel, path) if where else None
@@ -740,7 +744,7 @@ def _run(model: GoModel) -> dict:
     except Exception as ex:
         notes.append(f"GO-SCA-001 failed ({type(ex).__name__}); it was not reported")
     if indirect_unm:
-        notes.append("Unmaintained modules required only indirectly (no finding): " + ", ".join(sorted(indirect_unm)))
+        notes.append("Unmaintained modules required only indirectly, or known only from go.sum or vendor/modules.txt (no finding): " + ", ".join(sorted(indirect_unm)))
     if mods and table is not None:
         try:
             findings += _sca002_dockerfiles(Path(model.root), table, notes)
