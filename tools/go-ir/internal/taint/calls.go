@@ -368,6 +368,11 @@ func (a *fa) deliver(l *Label, pt *SinkPoint, path string) {
 	if l.Cleaned&pt.Bit != 0 {
 		return
 	}
+	if pt.Request != nil {
+		if l = requestLabel(pt, l, path); l == nil {
+			return
+		}
+	}
 	if pt.Bit == bitAlloc && a.w.allocClear(pt) {
 		return // CLEAR: the value that reaches the sink is proven small (see alloc_prove.go)
 	}
@@ -533,7 +538,9 @@ func (a *fa) applyNoBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTy
 		}
 		// A sanitizer decides what reaches the result: a package-wide propagator must not add the data back
 		// uncleaned.
-		if props := t.MatchAll("propagators", id.pkg, id.recv, id.name); len(props) > 0 && !sanitized {
+		if props := t.MatchAll("propagators", id.pkg, id.recv, id.name); len(props) > 0 && !sanitized && a.requestBuilder(c, id, args, argTypes, res) {
+			matched = true
+		} else if len(props) > 0 && !sanitized {
 			matched = true
 			a.propagate(c, id, args, argTypes, res)
 			a.nameKeyedCall(c, id, res)
@@ -671,6 +678,9 @@ func (a *fa) applySink(c ssa.CallInstruction, id calleeID, row tables.Row, args 
 		if bit == bitAlloc && pt.Val == nil {
 			pt.Val, _ = operandOf(c.Common(), pos)
 		}
+		if row.Class == "ssrf" {
+			pt.Request = requestPkg(c, pos)
+		}
 		a.checkSink(pt, args[pos])
 	}
 	for _, ai := range row.Args {
@@ -801,6 +811,9 @@ func (a *fa) flowInto(c ssa.CallInstruction, all *Fact, args []*Fact, argTypes [
 		if pointerish(argTypes[i]) {
 			// A pointer whose target is unknown is skipped: nothing could read the store back.
 			for _, loc := range f.P[""].sorted() {
+				if a.readsBuiltURL(c, loc) {
+					continue
+				}
 				a.storeFact(loc, put)
 			}
 			continue

@@ -179,7 +179,7 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 	case *ssa.Store:
 		addr, val := a.get(in.Addr, blk), a.get(in.Val, blk)
 		for _, loc := range a.ptrsOf(addr) {
-			a.storeFact(loc, val)
+			a.storeFact(loc, a.storedInRequest(loc, val))
 		}
 	case *ssa.MapUpdate:
 		m := a.get(in.Map, blk)

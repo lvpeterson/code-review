@@ -2,6 +2,7 @@ package taint
 
 import (
 	"go/token"
+	"go/types"
 	"sort"
 
 	"golang.org/x/tools/go/ssa"
@@ -32,9 +33,12 @@ type SinkPoint struct {
 	NeedLow bool
 	// Val is the SSA value that reaches the sink (nil when it is not known: a query argument list passed on with
 	// ...). The grade is judged once from it (alloc_prove.go).
-	Val    ssa.Value
-	judged bool
-	bounds bnd
+	Val ssa.Value
+	// Request is the net/http package when the argument is a whole *http.Request (class ssrf): only the parts that
+	// decide its destination count (see request.go).
+	Request *types.Package
+	judged  bool
+	bounds  bnd
 	// Site is the call or conversion instruction and SSAArg the index of the argument among its operands.
 	Site   ssa.Instruction
 	SSAArg int

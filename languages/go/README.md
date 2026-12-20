@@ -68,6 +68,19 @@ outbound call reaches a SQL, command, path, redirect or template sink). A flow i
 by name, passes through a call that could not be analysed, has an unproven source, an unknown content type,
 or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 and IDOR-001 are gone from Go.
 
+- **GO-SSRF-001 and whole requests** -- where `Client.Do` or `Transport.RoundTrip` sends a `*http.Request` is decided by its
+  URL and Host alone. `http.NewRequest*` keeps the method, body and context apart from the URL, `WithContext` and `Clone`
+  keep the parts of the request they copy, and data that is only in the body, method, context or a header field is no
+  SSRF. Data in the URL or Host stays definite, also when it is written later (`req.URL.Host = x`, through an alias too) or
+  is in the body as well. When the parts may be mixed again the flow is `REVIEW`: the request was given to a function
+  whose body is not in the program, or it sits so deep in a struct (more than 3 steps) that the part is lost. A body that
+  is read back and used as a URL is a normal flow. A later write to the path or query of a request that the same function
+  built is not reported (as before); in a function that gets the request it is. The front end keeps the parts apart
+  only for a request the same function builds with `http.NewRequest*`; one that is also kept in another variable or a
+  field, written as `&http.Request{...}` or given to a function together with other request data stays `REVIEW`.
+  Known gap, verify by hand (helper, a definite finding on body-only data): `req.Body = x` set by hand on a request that
+  sits more than 3 steps deep in a struct.
+
 - **GO-RES-004** (medium, low where a limit check was seen; Web 2025 / 2021 / API: A06 / A04 / API4, API tag on an API
   surface) -- a request number is used as a query limit or an allocation size that is not proven small (flow class
   `alloc`). Sinks: gorm `Limit`, mongo `SetLimit` (`FindOptions`, `CountOptions` and their builders), squirrel `Limit`,

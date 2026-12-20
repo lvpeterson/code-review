@@ -521,6 +521,24 @@ def _root_ident(n: Node | None) -> str | None:
     return None
 
 
+# A pseudo class in the cleaned set: the data went into a part of an outgoing request that does not decide where it
+# is sent (method, body, header, context). Only a variable that holds a whole request keeps the mark (see
+# DeclAnalyzer._request_expr); any other use of the data drops it, so a body that is read back counts in full.
+_REQ_PART = frozenset({"request_part"})
+_REQ_DEST_FIELDS = frozenset({"URL", "Host"})
+_REQ_BUILDERS = {"NewRequest": 1, "NewRequestWithContext": 2}       # name -> position of the URL
+_REQ_SINKS = frozenset({("net/http", "Client", "Do"), ("net/http", "Transport", "RoundTrip")})
+
+
+def _unmark(ts: dict) -> dict:
+    if not any(_REQ_PART <= cl for (_o, cl) in ts):
+        return ts
+    out: dict = {}
+    for (o, cl), info in ts.items():
+        _tadd(out, (o, cl - _REQ_PART), info.hops, info.unk)
+    return out
+
+
 class CallEval:
     __slots__ = ("raw", "cleaned", "clean_idx", "origins")
 
@@ -552,6 +570,8 @@ class DeclAnalyzer:
         self.fn_id = decl.fn_id
         self.node = decl.node
         self.env: dict[str, dict] = {}
+        self.built: set = set()             # variables that hold a request this declaration built
+        self.shared: dict[str, bool] = {}   # see _shared_request
         self.declared: set[str] = set()
         self.types: dict = {}
         self.bound: dict[str, dict] = {}      # var -> {Origin: True} request binds that reach the whole value
@@ -575,6 +595,11 @@ class DeclAnalyzer:
     def _m(self, dst: dict, src: dict, *a, **kw) -> bool:
         self._tick(len(src) + 1)
         return _tmerge(dst, src, *a, **kw)
+
+    def _m_new(self, src: dict, clean: frozenset) -> dict:
+        out: dict = {}
+        self._m(out, src, clean=clean)
+        return out
 
     def _u(self, *sets: dict) -> dict:
         self._tick(sum(len(x) for x in sets) + 1)
@@ -1350,10 +1375,19 @@ class DeclAnalyzer:
         c = self.callee(n)
         args = self._arg_nodes(n)
         raw: dict = {}
-        for a in args:
-            self._m(raw, self.ev(a))
-        if c.recv_node is not None:
+        if self._builds_request(c):
+            for i, a in enumerate(args):
+                self._m(raw, _unmark(self.ev(a)), clean=None if i == _REQ_BUILDERS[c.name] else _REQ_PART)
+            return CallEval(raw)
+        if self._request_expr(n):           # a copy of such a request with another context
             self._m(raw, self.ev(c.recv_node))
+            for a in args:
+                self._m(raw, _unmark(self.ev(a)), clean=_REQ_PART)
+            return CallEval(raw)
+        for a in args:
+            self._m(raw, _unmark(self.ev(a)))
+        if c.recv_node is not None:
+            self._m(raw, _unmark(self.ev(c.recv_node)))
         ce = CallEval(raw)
         if c.kind in ("conv", "builtin"):
             return ce
@@ -1413,6 +1447,81 @@ class DeclAnalyzer:
         if not self.in_catalog(c):
             self._noncatalog(ce, c, n)
         return ce
+
+    @staticmethod
+    def _builds_request(c: Callee) -> bool:
+        return c.kind == "pkgfunc" and c.pkg == "net/http" and c.name in _REQ_BUILDERS
+
+    def _request_expr(self, n: Node | None, depth: int = 0) -> bool:
+        """n is a whole outgoing request this declaration built: http.NewRequest, a variable that was given one,
+        or ``WithContext``/``Clone`` of one."""
+        n = _strip(n)
+        if n is None or depth > 8:
+            return False
+        if n.type == "identifier":
+            return _t(n) in self.built
+        if n.type != "call_expression":
+            return False
+        c = self.callee(n)
+        return self._builds_request(c) or (c.name in ("WithContext", "Clone") and c.recv_node is not None
+                                           and self._request_expr(c.recv_node, depth + 1))
+
+    def _new_request_value(self, lhs: Node, rhs: Node) -> bool:
+        """rhs builds or copies a request whose URL no other variable shares (``r2 := req`` and
+        ``r2 := req.WithContext(ctx)`` do share it)."""
+        n = _strip(rhs)
+        if n is None or n.type != "call_expression" or not self._request_expr(n):
+            return False
+        while n.type == "call_expression" and not self._builds_request(self.callee(n)):
+            c = self.callee(n)
+            if c.name == "Clone":
+                return True
+            n = _strip(c.recv_node)
+        return n.type != "identifier" or _t(n) == _t(lhs)
+
+    def _shared_request(self, n: Node) -> bool:
+        """The variable behind a request, or its URL, is also kept somewhere else (another variable, a field, a
+        literal), so a write to the URL may not show on the variable."""
+        n = _strip(n)
+        while n is not None and n.type == "call_expression":
+            n = _strip(self.callee(n).recv_node)
+        if n is None or n.type != "identifier":
+            return False
+        name = _t(n)
+        if name not in self.shared:
+            self.shared[name] = any(x.type == "identifier" and _t(x) == name and self._keeps_value(x)
+                                    for x in _walk(self.node))
+        return self.shared[name]
+
+    @staticmethod
+    def _keeps_value(x: Node) -> bool:
+        name, p = _t(x), x.parent
+        if p.type == "selector_expression":
+            part = _t(p.child_by_field_name("field"))
+            x, p = p, p.parent
+            if part == "WithContext" and p.type == "call_expression":
+                x, p = p, p.parent                     # the copy has the same URL pointer
+            elif part == "Host":
+                while p.type == "parenthesized_expression":
+                    p = p.parent
+                return p.type == "unary_expression" and _t(p).startswith("&")
+            elif part != "URL":
+                return False
+            elif p.type == "selector_expression":       # a part of the URL, or a method of it
+                while p.type == "selector_expression":
+                    p = p.parent
+                return p.type == "unary_expression" and _t(p).startswith("&")
+        while p.type in ("parenthesized_expression", "unary_expression", "expression_list"):
+            x, p = p, p.parent
+        if p.type in ("short_var_declaration", "assignment_statement"):
+            left, right = p.child_by_field_name("left"), p.child_by_field_name("right")
+            return right is not None and right.id == x.id and _t(left) != name     # req = req.WithContext(ctx)
+        if p.type == "var_spec":
+            value = p.child_by_field_name("value")
+            return value is not None and value.id == x.id
+        if p.type == "argument_list":
+            return x.type == "selector_expression"      # f(req.URL); f(req) itself is read in _call_effects
+        return p.type not in ("selector_expression", "binary_expression", "return_statement")
 
     def _clean_value(self, n: Node | None, depth: int = 0) -> bool:
         """A time or flag result, os.Getenv, or a method or field of one (``time.Now().String()``)."""
@@ -1545,11 +1654,20 @@ class DeclAnalyzer:
                 for l in left.named_children:
                     self._assign(l, right, ts, n)
         elif t == "send_statement":
-            self._absorb(n.child_by_field_name("channel"), self.ev(n.child_by_field_name("value")), n)
+            self._absorb(n.child_by_field_name("channel"), _unmark(self.ev(n.child_by_field_name("value"))), n)
         elif t in ("call_expression", "type_conversion_expression"):
             self._call_effects(n)
 
     def _assign(self, lhs: Node, rhs: Node, ts: dict, stmt: Node) -> None:
+        if lhs.type == "identifier" and self._new_request_value(lhs, rhs):
+            if _t(lhs) not in self.built:
+                self.built.add(_t(lhs))
+                self.changed = True
+        else:
+            ts = _unmark(ts)
+            if lhs.type == "selector_expression" and self._request_expr(lhs.child_by_field_name("operand")) \
+                    and _t(lhs.child_by_field_name("field")) not in _REQ_DEST_FIELDS:
+                ts = self._m_new(ts, _REQ_PART)     # req.Body = x
         self._absorb(lhs, ts, stmt)
         if lhs.type != "identifier" or _t(lhs) == "_":
             return
@@ -1580,8 +1698,20 @@ class DeclAnalyzer:
         if c.kind in ("conv", "clean", "lit"):
             return
         args = self._arg_nodes(n)
-        argsets = [self.ev(a) for a in args]
-        recv = self.ev(c.recv_node) if c.recv_node is not None else {}
+        if self._request_expr(n):
+            return                          # http.NewRequest, WithContext and Clone write to none of their arguments
+        argsets = [_unmark(self.ev(a)) for a in args]
+        recv = _unmark(self.ev(c.recv_node)) if c.recv_node is not None else {}
+        if c.kind in ("local", "dyn") or not self.in_catalog(c):
+            # setHost(req, v) may put the other data anywhere in the request, and a function outside the project may
+            # do anything with it: nothing in the request is known to sit outside the URL any more
+            for i, a in enumerate(args):
+                r = _strip(a)
+                if r is not None and r.type == "identifier" and _t(r) in self.built \
+                        and (c.kind != "local" or recv or any(s for j, s in enumerate(argsets) if j != i)):
+                    cur = self.env.setdefault(_t(r), {})
+                    if self._m(cur, _unmark(cur)):
+                        self.changed = True
         if c.kind in ("pkgfunc", "method"):
             for r in self.rows(c, "sources"):
                 y = r["yields"]
@@ -1741,7 +1871,11 @@ class DeclAnalyzer:
             positions: list = self._positions(row["args"], len(args), writer)
             cands: list = []       # (pos, origin, cleaned, info)
             for pos in positions:
+                whole = (row["pkg"], row["recv"], row["name"]) in _REQ_SINKS and self._request_expr(args[pos]) \
+                    and not self._shared_request(args[pos])
                 for (o, cl), info in self.ev(args[pos]).items():
+                    if whole and _REQ_PART <= cl:
+                        continue            # in the body, method or a header of the request, not in its URL or Host
                     cands.append((pos, o, cl, info))
             if row.get("recv_tainted") and c.recv_node is not None:
                 for (o, cl), info in self.ev(c.recv_node).items():
