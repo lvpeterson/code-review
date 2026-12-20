@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "go-facts-v3",
-  "title": "Go facts schema v3",
+  "$id": "go-facts-v4",
+  "title": "Go facts schema v4",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -28,7 +28,7 @@
   ],
   "properties": {
     "schema_version": {
-      "const": 3
+      "const": 4
     },
     "producer": {
       "enum": [
@@ -245,6 +245,7 @@
         "resolution",
         "behaviour",
         "reads_credentials",
+        "fail_open",
         "reason",
         "file",
         "line"
@@ -288,6 +289,13 @@
         },
         "reads_credentials": {
           "type": "boolean"
+        },
+        "fail_open": {
+          "description": "GO-ERR-004. true: behaviour is fail_open and the error that decides the passing branch comes from a token parse or session lookup row, resolved by type or by import. false: behaviour is denies or never_denies. null: anything else (unknown behaviour, an unproven fail_open, a library middleware).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "reason": {
           "type": [
@@ -710,6 +718,7 @@
             "ssrf",
             "log",
             "deser",
+            "alloc",
             "object_id",
             "model_write"
           ]

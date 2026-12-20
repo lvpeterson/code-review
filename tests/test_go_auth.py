@@ -7,9 +7,9 @@ TABLES = load_tables()
 
 
 def ref(name, behaviour=None, resolution="type", function="f", import_path=None,
-        symbol=None, reason=None):
+        symbol=None, reason=None, fail_open=None):
     return {"name": name, "function": function, "import_path": import_path, "symbol": symbol,
-            "resolution": resolution, "behaviour": behaviour, "reads_credentials": False,
+            "resolution": resolution, "behaviour": behaviour, "reads_credentials": False, "fail_open": fail_open,
             "reason": reason, "file": "main.go", "line": 1}
 
 
@@ -33,7 +33,7 @@ def use(rtr="r1", mw=None, seq=1, kind="use", prefix="", conditional=False):
 
 def facts(routers, routes, uses=(), wrappers=()):
     return load_facts({
-        "schema_version": 3, "producer": "go-ir", "go_version": "go1.26", "modules": [],
+        "schema_version": 4, "producer": "go-ir", "go_version": "go1.26", "modules": [],
         "unresolved_modules": [], "diagnostics": [],
         "functions": [{"id": "h", "name": "h", "receiver": None, "file": "main.go",
                        "start_line": 5, "end_line": 9, "body": ""}],
@@ -413,5 +413,14 @@ def test_every_serve_wrapped_or_a_route_level_denier_stays_protected():
 def test_a_single_bare_serve_is_unprotected_as_before():
     f = facts([router("m", "net_http", "mux")], [route(rtr="m", fw="net_http")],
               wrappers=[_wrapper("m", [], 4)])
+    v = verdict(f)
+    assert v.state == "unprotected" and v.reasons == []
+
+
+def test_jwtauth_verify_alone_is_unprotected_not_unknown():
+    """Verify only parses a token with the extractors it is given; Authenticator denies. A chain with Verify and no
+    Authenticator therefore authenticates nothing (this was ``unknown`` before the catalog row)."""
+    mw = ref("Verify", None, function=None, import_path="github.com/go-chi/jwtauth/v5", symbol="Verify")
+    f = facts([router("r1", "chi", "mux")], [route(fw="chi")], [use(mw=mw, seq=None)])
     v = verdict(f)
     assert v.state == "unprotected" and v.reasons == []

@@ -11,23 +11,28 @@ import (
 // fa is the analysis of one function in one round. It is built from scratch every time: callee summaries are
 // the only state that carries over.
 type fa struct {
-	w       *world
-	fn      *ssa.Function
-	facts   map[ssa.Value]*Fact
-	tuples  map[ssa.Value][]*Fact
-	heap    map[*Obj]*Fact
-	objs    map[okey]*Obj
-	gfacts  map[*ssa.Global]*Fact
-	gobjs   map[*ssa.Global]*Obj
-	pobjs   []*Obj
-	uobj    *Obj
-	nextID  int
-	sum     *Summary
-	rets    []*Fact
-	guards  map[ssa.Value][]guardEntry
-	empty   *Fact
-	changed bool
-	nparams int
+	w      *world
+	fn     *ssa.Function
+	facts  map[ssa.Value]*Fact
+	tuples map[ssa.Value][]*Fact
+	heap   map[*Obj]*Fact
+	objs   map[okey]*Obj
+	gfacts map[*ssa.Global]*Fact
+	gobjs  map[*ssa.Global]*Obj
+	pobjs  []*Obj
+	uobj   *Obj
+	nextID int
+	sum    *Summary
+	rets   []*Fact
+	guards map[ssa.Value][]guardEntry
+	// forceVia makes every label that is delivered to a sink a flow at review level (a closure that was given to
+	// a call without a body, see closureArgs).
+	forceVia bool
+	// followed: the arguments of the call without a body that closureArgs applied (main solve only).
+	followed map[int][]int
+	empty    *Fact
+	changed  bool
+	nparams  int
 }
 
 type okey struct {
@@ -377,7 +382,7 @@ func (a *fa) initParams() {
 		o := &Obj{id: a.newID(), kind: objParam, param: i}
 		a.pobjs = append(a.pobjs, o)
 		f := &Fact{}
-		f.L.Add("", &Label{Origin: a.w.paramOrigin(fn, i, "")})
+		f.L.Add("", &Label{Origin: a.w.paramOrigin(fn, i, ""), Cleaned: a.w.baseClean()})
 		if pointerish(v.Type()) {
 			f.addPtr("", Loc{o, ""})
 		} else {

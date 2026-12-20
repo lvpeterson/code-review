@@ -1,5 +1,5 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "calls": [],
   "composites": [],
   "compares": [],
@@ -22,7 +22,7 @@
     {"router": "r1", "kind": "use", "prefix": "",
      "middleware": {"name": "maybeAuth", "function": null, "import_path": null,
        "symbol": null, "resolution": "name", "behaviour": "unknown",
-       "reads_credentials": false, "reason": "body not available",
+       "reads_credentials": false, "fail_open": null, "reason": "body not available",
        "file": "routes.go", "line": 3},
      "seq": null, "conditional": true, "file": "routes.go", "line": 3}
   ],

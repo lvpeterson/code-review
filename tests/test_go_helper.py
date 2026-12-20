@@ -28,7 +28,7 @@ def _fake_go(monkeypatch, version):
 def test_probe_reports_schema_and_go_version(go_helper):
     out = subprocess.run([go_helper, "probe"], capture_output=True, text=True, check=True).stdout
     doc = json.loads(out)
-    assert doc["schema_version"] == 3 and doc["ok"] is True
+    assert doc["schema_version"] == 4 and doc["ok"] is True
     assert doc["go_version"].startswith("go1.")
 
 
@@ -103,11 +103,11 @@ def test_run_facts_builds_command_and_parses_json(tmp_path, monkeypatch):
         calls.append((cmd, kw))
         if cmd[1:3] == ["env", "-json"]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"GOMODCACHE": "/m", "GOPATH": "/p"}), "")
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"schema_version": 3}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"schema_version": 4}), "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     out = helper.PreflightOutcome(Path("go-ir"), "go", ["svc"], None)
-    assert helper.run_facts(out, tmp_path) == {"schema_version": 3}
+    assert helper.run_facts(out, tmp_path) == {"schema_version": 4}
     cmd, kw = calls[-1]
     assert cmd[1] == "facts" and cmd[cmd.index("--root") + 1] == str(tmp_path)
     assert cmd[cmd.index("--tables") + 1].endswith("go_tables.json")
@@ -255,7 +255,7 @@ def test_probe_oserror_and_good(monkeypatch):
     monkeypatch.setattr(subprocess, "run", _raise_oserror)
     with pytest.raises(PreflightError, match="broken"):
         helper.probe(Path("go-ir"))
-    monkeypatch.setattr(subprocess, "run", _run_result(0, json.dumps({"ok": True, "schema_version": 3})))
+    monkeypatch.setattr(subprocess, "run", _run_result(0, json.dumps({"ok": True, "schema_version": 4})))
     helper.probe(Path("go-ir"))
 
 
@@ -359,7 +359,7 @@ def test_run_facts_env_failure_warns_and_uses_target_cwd(tmp_path, monkeypatch, 
             seen["env_kw"] = kw
             return subprocess.CompletedProcess(cmd, 1, "", "no go env")
         seen["facts_kw"] = kw
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"schema_version": 3}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"schema_version": 4}), "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     out = helper.PreflightOutcome(Path("go-ir"), "go", [], None)
@@ -406,7 +406,7 @@ def test_run_facts_relative_target_is_resolved(tmp_path, monkeypatch):
         if cmd[1:3] == ["env", "-json"]:
             return subprocess.CompletedProcess(cmd, 0, "{}", "")
         seen["cmd"], seen["kw"] = cmd, kw
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"schema_version": 3}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"schema_version": 4}), "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     helper.run_facts(helper.PreflightOutcome(Path("go-ir"), "go", [], None), Path("sub/repo"))
@@ -417,7 +417,14 @@ def test_run_facts_relative_target_is_resolved(tmp_path, monkeypatch):
 
 def test_probe_schema_1_is_outdated(monkeypatch):
     monkeypatch.setattr(subprocess, "run", _run_result(0, json.dumps({"ok": True, "schema_version": 1})))
-    with pytest.raises(PreflightError, match=r"outdated \(schema 1, expected 3\)"):
+    with pytest.raises(PreflightError, match=r"outdated \(schema 1, expected 4\)"):
+        helper.probe(Path("go-ir"))
+
+
+def test_probe_schema_3_helper_is_outdated(monkeypatch):
+    # a helper that predates the alloc class would silently miss GO-RES-004: the schema bump reports it
+    monkeypatch.setattr(subprocess, "run", _run_result(0, json.dumps({"ok": True, "schema_version": 3})))
+    with pytest.raises(PreflightError, match=r"outdated \(schema 3, expected 4\)"):
         helper.probe(Path("go-ir"))
 
 
@@ -440,7 +447,7 @@ def _taint_seconds_arg(tmp_path, monkeypatch, value):
         calls.append(cmd)
         if cmd[1:3] == ["env", "-json"]:
             return subprocess.CompletedProcess(cmd, 0, "{}", "")
-        return subprocess.CompletedProcess(cmd, 0, json.dumps({"schema_version": 3}), "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"schema_version": 4}), "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     if value is None:

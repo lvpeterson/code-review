@@ -119,7 +119,7 @@ func TestValuesLabels(t *testing.T) {
 		t.Fatal("no FormValue call")
 	}
 	ls := l.res.Facts.Labels(call)
-	if len(ls) != 1 || ls[0].Origin == nil || ls[0].Origin.Kind != OriginSource || ls[0].Path != "" || ls[0].Cleaned != 0 || ls[0].ViaUnknown {
+	if len(ls) != 1 || ls[0].Origin == nil || ls[0].Origin.Kind != OriginSource || ls[0].Path != "" || ls[0].Cleaned&^bitAlloc != 0 || ls[0].ViaUnknown {
 		t.Errorf("labels of the request value: %+v", ls)
 	}
 	if l.res.Facts.Labels(h.Params[0]) == nil {

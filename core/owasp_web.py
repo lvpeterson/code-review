@@ -166,6 +166,16 @@ _add(["GO-SSRF-001"], "A01", "A10", "API7", "always")
 _add(["GO-DESER-001"], "A08", "A08", None)
 _add(["GO-CONSUME-001"], "A08", "A08", "API10", "always")
 _add(["GO-LOG-001"], "A09", "A09", None)
+# Errors and logging (languages/go/rules_errors.py), as the spec's mapping: sensitive data logged and denials not
+# logged (GO-LOG-002, 003) are logging failures like GO-LOG-001. Ignored errors and missing panic recovery (GO-ERR-001,
+# 003) are mishandled exceptional conditions (A10 in 2025, Insecure Design in 2021). Error text in a response
+# (GO-ERR-002) is the same in 2025 and security misconfiguration in 2021, and reads as API8 on an API surface.
+_add(["GO-LOG-002", "GO-LOG-003"], "A09", "A09", None)
+_add(["GO-ERR-001", "GO-ERR-003"], "A10", "A04", None)
+_add(["GO-ERR-002"], "A10", "A05", "API8")
+# A middleware that lets a request through when its token or session check fails is a fail-open error path (A10 in
+# 2025) and broken authentication (A07 in 2021, API2).
+_add(["GO-ERR-004"], "A10", "A07", "API2")
 # Go configuration rules (languages/go/rules_crypto.py): weak ciphers, TLS settings, small keys and password
 # hashing are cryptographic failures, as DNL-CRY-009. GO-CRY-006 (certificate verification off) is an
 # integrity failure of the peer, and a call to another service is unsafe consumption (API10), as GO-CONSUME-001.
@@ -177,6 +187,21 @@ _add(["GO-CRY-001", "GO-CRY-002", "GO-CRY-004"], "A04", "A02", None)
 # Cookies, session keys, secret comparison and JWT settings (languages/go/rules_session.py) are authentication and
 # session failures, as the credential rule above and DNL-SESS-001/002.
 _add(["GO-SEC-001", "GO-SESS-001", "GO-SESS-002", "GO-SESS-003", "GO-JWT-001", "GO-JWT-002"], "A07", "A07", "API2")
+# Server and framework configuration (languages/go/rules_config.py): debug mode, CORS, profiling endpoints, plaintext
+# listeners, security headers and gRPC transport are security misconfiguration, as CONFIG-001/002. Server and client
+# timeouts (GO-RES-001, 003) are unrestricted resource consumption (API4), a resource and design weakness.
+_add([f"GO-CFG-00{n}" for n in range(1, 7)], "A02", "A05", "API8")
+_add(["GO-RES-001", "GO-RES-002", "GO-RES-003", "GO-RES-004", "GO-RES-005"], "A06", "A04", "API4")
+# Route-level flow rules (languages/go/rules_flows.py), as the spec's mapping: a cookie-authenticated form route with no CSRF
+# protection is broken access control (A01, as AUTH-003 and DNL-CSRF-001, no API row), and a sensitive business flow with
+# no rate limit or CAPTCHA is insecure design and API6 on any API.
+_add(["GO-CSRF-001"], "A01", "A01", None)
+_add(["GO-DES-001"], "A06", "A04", "API6", "always")
+# Inventory and request size (languages/go/rules_inventory.py), as the spec's mapping: debug endpoints, API
+# documentation, old API versions and gRPC reflection are improper inventory management (API9) and a misconfiguration
+# of the deployed surface, on any API; an unbounded request body and a missing rate limit are unrestricted resource
+# consumption (API4), as GO-RES-001 and GO-RES-003.
+_add(["GO-INV-001", "GO-INV-002", "GO-INV-003", "GO-INV-004"], "A02", "A05", "API9", "always")
 # Mass assignment: API3 (object property level). The web categories follow
 # DNL-AUTHZ-006/007 (over-posting) -> Insecure Design; CWE-915 is also
 # listed under A08, but the DNL precedent is kept so one risk reads the same.

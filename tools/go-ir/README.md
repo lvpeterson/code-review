@@ -2,10 +2,10 @@
 
 Go front end for the Go analyzers. A Go program built on `go/packages` that
 prints facts (routers, routes, middleware, functions) as JSON; the Python
-package under `languages/go/` consumes them. Fact schema v2.
+package under `languages/go/` consumes them. Fact schema v4.
 
 CLI contract: `go-ir probe` and `go-ir facts --root R --tables T [--skip DIR]...`
-print one JSON document on stdout (fact schema v2, `languages/go/data/facts.schema.json`);
+print one JSON document on stdout (fact schema v4, `languages/go/data/facts.schema.json`);
 diagnostics go in the document, not the exit code. Exit codes: 0 success, 1 the JSON
 could not be written, 2 the tables or root could not be read or loaded, 3 Go
 could not be queried (`probe`), 64 usage error. The helper runs hermetically (no
@@ -14,7 +14,7 @@ network, no target code executed); Python builds that environment in
 
 Commands:
 
-- `go-ir probe` -- prints `{"schema_version": 2, "go_version": "...", "ok": true}`;
+- `go-ir probe` -- prints `{"schema_version": 4, "go_version": "...", "ok": true}`;
   exit 3 if `go env GOVERSION` fails.
 - `go-ir facts --root R --tables T [--skip DIR]... [--taint-seconds N] [--taint-steps N]` -- loads every Go module under
   R (`go.mod` outside `vendor/`, `testdata/` and hidden directories; one load
@@ -35,7 +35,10 @@ Commands:
   not listed.
 
   `internal/mw` fills the analysis fields of those facts: middleware behaviour
-  (`denies`, `never_denies`, `fail_open`, `unknown`), `reads_credentials`, the
+  (`denies`, `never_denies`, `fail_open`, `unknown`), `reads_credentials`, `fail_open` (GO-ERR-004: true when
+  the error that lets the request through comes from a token parse or session lookup row, resolved by type, and the
+  proof holds only on the branch that tests the error or directly after it; false for
+  `denies` and `never_denies`; null otherwise), the
   reason, and per route `handler_auth`, `response_kind` and `extra_params`. It
   runs the same algorithm as the degraded front end (a deny exit counts as
   `denies` only when its branch condition derives from credential data), with
@@ -92,6 +95,20 @@ the flow:
 - `map_keys` (squirrel `SetMap`): only the keys are SQL; a map literal with constant keys is dropped.
 - `select_columns` (gorm `Select`): the variadic arguments are bound when the constant first argument has as many
   `?` as there are arguments, or `@name` placeholders.
+- `limit_arg` (class `alloc`: database/sql, sqlx, pgx, gorm `Raw`/`Exec`): `query_arg` is the SQL text and `args` the
+  variadic arguments after it. The flow applies only to the argument that lines up with a `LIMIT ?` or `LIMIT $n`
+  of a constant query (a literal row count, `LIMIT ALL` and a query without LIMIT give none); a LIMIT whose position
+  cannot be told keeps every argument with `via_unknown`. The `alloc` class
+  is solved on its own: `run` makes two solves over the same SSA. The main solve cleans `alloc` at every source and has
+  no alloc sink; the alloc solve has only alloc sinks and the `alloc` bit, with every other class cleaned at the
+  source, and its flows are merged in the stable order (`limited_functions` is the union; a stop of the alloc solve
+  keeps the flows of the main one). The grade is decided at the sink from the SSA value (see GO-RES-004 in
+  `languages/go/README.md`, `internal/taint/alloc_prove.go`): CLEAR when it is proven small (no flow), SEEN when a
+  limit check was seen on the way (`detail` `alloc_bound_seen`, `alloc_bound_large:<N>` for a constant above
+  `alloc_max_bound`, `alloc_negative_limit` when only the lower bound of a query limit is missing; low severity,
+  REVIEW), else NONE. `strconv.Atoi` does not clean `alloc`. In the alloc solve a module closure passed to a function
+  without a body counts as called there with its captured values.
+  `make` (length, capacity, map reserve, channel size) is an `alloc` sink handled in the engine, api `make`.
 - `shell_aware` (`os/exec`): never removes a flow; `detail: "shell"` when the program is `sh`, `bash`, `cmd`,
   `powershell` or `pwsh` and a non-constant argument follows a constant `-c`, `/c` or `-Command`.
 - `html_response`: dropped only when the same function sets a constant non-HTML content type (`Header().Set`,

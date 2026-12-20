@@ -1,0 +1,86 @@
+[
+ {
+  "rule": "GO-CFG-001",
+  "file": "cmd/admin/main.go",
+  "line": 16,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CFG-001",
+  "file": "cmd/api/main.go",
+  "line": 16,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-CFG-002",
+  "file": "cmd/api/main.go",
+  "line": 17,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CFG-003",
+  "file": "cmd/api/main.go",
+  "line": 6,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CFG-004",
+  "file": "cmd/api/main.go",
+  "line": 22,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-CFG-004",
+  "file": "cmd/api/main.go",
+  "line": 23,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-CFG-004",
+  "file": "cmd/api/main.go",
+  "line": 28,
+  "confidence": "REVIEW"
+ },
+ {
+  "rule": "GO-CFG-005",
+  "file": "cmd/api/main.go",
+  "line": 20,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CFG-006",
+  "file": "cmd/admin/main.go",
+  "line": 19,
+  "confidence": null
+ },
+ {
+  "rule": "GO-CFG-006",
+  "file": "cmd/admin/main.go",
+  "line": 20,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-001",
+  "file": "cmd/api/main.go",
+  "line": 22,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-001",
+  "file": "cmd/api/main.go",
+  "line": 28,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-003",
+  "file": "cmd/api/main.go",
+  "line": 26,
+  "confidence": null
+ },
+ {
+  "rule": "GO-RES-003",
+  "file": "cmd/api/main.go",
+  "line": 27,
+  "confidence": "REVIEW"
+ }
+]

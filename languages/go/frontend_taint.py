@@ -30,6 +30,7 @@ import tree_sitter_go as tsgo
 from tree_sitter import Language, Node, Parser
 
 from languages.go.files import is_skipped, iter_go_files, iter_go_mods
+from languages.go.frontend_alloc import HARD as _ALLOC_HARD, WEAK as _ALLOC_WEAK, AllocProver, limit_refs
 from languages.go.frontend_common import (_default_name, _imports, _is_generated, _is_std, _line, _parse_gomod,
                                          _str, _t, _walk)
 from languages.go.tables import Tables, load_tables, pkg_candidates
@@ -562,6 +563,7 @@ class DeclAnalyzer:
         self.litvals: dict[str, list] = {}     # name -> func literals assigned to it
         self._lit_active: set = set()
         self._const_depth = 0
+        self._alloc: AllocProver | None = None
         self.steps = 0
         self.step_limit: int | None = _MAX_STEPS
 
@@ -577,6 +579,93 @@ class DeclAnalyzer:
     def _u(self, *sets: dict) -> dict:
         self._tick(sum(len(x) for x in sets) + 1)
         return _union(*sets)
+
+    # ---------------------------------------------------------------- alloc (GO-RES-004)
+    def sub_analyzer(self, ent) -> "DeclAnalyzer | None":
+        """A prepared analyzer (no taint pass) for a package function: the constants and names of its body."""
+        cache = self.ix.__dict__.setdefault("_alloc_subs", {})
+        key = (ent[1].rel, ent[0].start_byte)
+        if key not in cache:
+            d = next((x for x in self.ix.decls if x.fi.rel == key[0] and x.node.start_byte == key[1]
+                      and x.node.type in ("function_declaration", "method_declaration")), None)
+            sub = None
+            if d is not None:
+                try:
+                    sub = DeclAnalyzer(self.ix, d)
+                    sub.prepare()
+                except Exception:
+                    sub = None
+            cache[key] = sub
+        return cache[key]
+
+    def alloc_bound(self, arg: Node, at: Node) -> int:
+        """HARD when the value of ``arg`` at ``at`` is proven small, WEAK when a limit check touches it, else 0
+        (see languages.go.frontend_alloc)."""
+        if self._alloc is None:
+            self._alloc = AllocProver(self)
+        try:
+            return self._alloc.bounded(arg, at)
+        except RecursionError:
+            return 0
+
+    def alloc_low(self, arg: Node, at: Node) -> bool:
+        """True when the value of ``arg`` at ``at`` is proven not negative."""
+        if self._alloc is None:
+            self._alloc = AllocProver(self)
+        try:
+            return self._alloc.lower_ok(arg, at)
+        except RecursionError:
+            return False
+
+    def _emit_alloc(self, n: Node, api: str, pos: int, arg: Node, unk: bool, need_low: bool = False) -> None:
+        """Grade the value: CLEAR (a proven upper bound, and a proven lower bound where a negative value is
+        dangerous too), SEEN (a bound was seen, not proven: REVIEW, with its own text) or NONE."""
+        bound = self.alloc_bound(arg, n)
+        detail = None
+        if bound == _ALLOC_HARD:
+            if not need_low or self.alloc_low(arg, n):
+                return
+            detail, unk = "alloc_negative_limit", True
+        elif bound == _ALLOC_WEAK:
+            big = self._alloc.big if self._alloc is not None else 0
+            detail, unk = (f"alloc_bound_large:{big}" if big else "alloc_bound_seen"), True
+        for (o, cl), info in self.ev(arg).items():
+            if o.kind in ("request", "outbound") and "alloc" not in cl:
+                self._emit("alloc", o, info, self._point(n, api, pos), unk, detail)
+
+    def _check_make(self, n: Node, args: list) -> None:
+        """``make([]T, n)``, ``make([]T, n, m)``, ``make(map[K]V, n)``, ``make(chan T, n)``: the sizes are sinks."""
+        if len(args) < 2:
+            return
+        for i in (1, 2):
+            if i < len(args) and not (i == 2 and _t(args[2]) == _t(args[1])):
+                self._emit_alloc(n, "make", i - 1, args[i], False)
+
+    def _limit_positions(self, row: dict, args: list):
+        """(positions, via_unknown) of the arguments that line up with a LIMIT placeholder of a constant query,
+        or None when the call is no sink (a query that is not constant, one without a LIMIT, no placeholders)."""
+        q = row.get("query_arg")
+        if q is None or q >= len(args):
+            return None
+        query = self.const_str(args[q], decode=True)
+        if query is None:
+            return None
+        refs = limit_refs(query)
+        if not refs:
+            return None
+        rest = list(range(q + 1, len(args)))
+        if not rest:
+            return None
+        spread = any(args[i].type == "variadic_argument" for i in rest)
+        out: list = []
+        unk = spread
+        for ref in refs:
+            if ref is not None and not spread and ref < len(rest):
+                out.append(rest[ref])
+            else:
+                out.extend(rest)
+                unk = True
+        return sorted(set(out)), unk
 
     # ---------------------------------------------------------------- setup
     def prepare(self) -> None:
@@ -1624,6 +1713,9 @@ class DeclAnalyzer:
 
     def _check_call(self, n: Node) -> None:
         c = self.callee(n)
+        if c.kind == "clean" and c.name == "make":
+            self._check_make(n, self._arg_nodes(n))
+            return
         if c.kind in ("conv", "clean", "builtin", "lit"):
             return
         args = self._arg_nodes(n)
@@ -1638,6 +1730,9 @@ class DeclAnalyzer:
 
     def _check_sinks(self, n: Node, c: Callee, args: list, srows: list) -> None:
         for row in srows:
+            if row["class"] == "alloc":
+                self._check_alloc_row(row, c, args, n)
+                continue
             dec = self._decide(row, c, args, n)
             if dec is None:
                 continue
@@ -1664,6 +1759,21 @@ class DeclAnalyzer:
                             continue            # only the request object itself: its taint is the request flow
                         self._emit(cls, o, info, self._point(n, api, pos), True, detail)
                         break
+
+    def _check_alloc_row(self, row: dict, c: Callee, args: list, n: Node) -> None:
+        """A number argument (gorm Limit, mongo SetLimit) or the argument at a LIMIT placeholder."""
+        if row["when"] == "limit_arg":
+            lp = self._limit_positions(row, args)
+            if lp is None:
+                return
+            positions, unk = lp
+        elif row["when"] == "always":
+            positions, unk = self._positions(row["args"], len(args), None), False
+        else:
+            positions, unk = self._positions(row["args"], len(args), None), True
+        api = self.api_name(c, row) if c.kind in ("pkgfunc", "method") else c.text
+        for pos in positions:
+            self._emit_alloc(n, api, pos, args[pos], unk or c.name_only, True)
 
     def _mark_src(self, d: dict, recv: Node) -> None:
         """A catalog request source was read from ``recv``: the unproven origin of a framework parameter in ``d``

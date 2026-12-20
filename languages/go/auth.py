@@ -189,6 +189,14 @@ def effective_chain(route: RouteFact, facts: Facts) -> tuple[list[MiddlewareRef]
     return [e.ref for e in entries], _dedupe(reasons)
 
 
+def chain_detail(route: RouteFact, facts: Facts) -> tuple[list[tuple[MiddlewareRef, str, bool]], list[str]]:
+    """The route's middleware chain as (reference, where it is applied, applied conditionally) plus the reasons the chain
+    is not fully known. ``where`` is group, global use, wrapper, interceptor or route; the wrapper and interceptor of a
+    router that is also served bare (``ALSO_SERVED`` in the reasons) do not cover the route."""
+    entries, reasons = _chain(route, facts)
+    return [(e.ref, e.where, e.conditional) for e in entries], _dedupe(reasons)
+
+
 def resolve(route: RouteFact, facts: Facts, tables: Tables) -> AuthVerdict:
     entries, reasons = _chain(route, facts)
     refs = [e.ref for e in entries]

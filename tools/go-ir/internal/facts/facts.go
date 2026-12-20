@@ -1,10 +1,10 @@
-// Package facts declares the fact schema (v3) shared with the Python side.
+// Package facts declares the fact schema (v4) shared with the Python side.
 // The json tags are the schema; unknown is always an explicit null, never an
 // absent field.
 package facts
 
 // SchemaVersion is the fact schema version this helper emits.
-const SchemaVersion = 3
+const SchemaVersion = 4
 
 // Probe is the one-line document printed by `go-ir probe`.
 type Probe struct {
@@ -147,6 +147,7 @@ type MiddlewareRef struct {
 	Resolution       string  `json:"resolution"`
 	Behaviour        *string `json:"behaviour"`
 	ReadsCredentials bool    `json:"reads_credentials"`
+	FailOpen         *bool   `json:"fail_open"` // GO-ERR-004: true proven, false denies or never_denies, null otherwise
 	Reason           *string `json:"reason"`
 	File             string  `json:"file"`
 	Line             int     `json:"line"`

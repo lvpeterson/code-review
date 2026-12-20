@@ -62,8 +62,8 @@ func TestNestedSlicesEncodeAsEmptyArrays(t *testing.T) {
 	}
 }
 
-func TestProbeDocumentCarriesSchemaVersion3(t *testing.T) {
-	if facts.SchemaVersion != 3 {
-		t.Fatalf("SchemaVersion = %d, want 3", facts.SchemaVersion)
+func TestProbeDocumentCarriesSchemaVersion4(t *testing.T) {
+	if facts.SchemaVersion != 4 {
+		t.Fatalf("SchemaVersion = %d, want 4", facts.SchemaVersion)
 	}
 }

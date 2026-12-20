@@ -20,9 +20,11 @@ LIST_SECTIONS = ("sources", "sinks", "conversions", "sanitizers", "propagators",
 SECTIONS = LIST_SECTIONS + ("data_access",)
 # every class except these two must have a sink or a conversion
 NO_SINK_CLASSES = {"object_id", "model_write"}
-PARSER_CLEANS = CLASSES - NO_SINK_CLASSES
+# a parsed number is no longer dangerous for any class but alloc: a number is exactly what an allocation size or a
+# query limit is (GO-RES-004), and only a proven upper bound cleans it
+PARSER_CLEANS = CLASSES - NO_SINK_CLASSES - {"alloc"}
 WHEN = ("always", "string_only", "html_response", "response_writer", "shell_aware", "interface_target",
-        "nosql_filter", "location_header", "map_keys", "select_columns")
+        "nosql_filter", "location_header", "map_keys", "select_columns", "limit_arg")
 
 
 def taint():
@@ -43,6 +45,9 @@ def _key(r):
 
 
 FIBER = "github.com/gofiber/fiber"
+# v1 names the option types FindOptions and CountOptions, v2 FindOptionsBuilder and CountOptionsBuilder: the alloc rows
+# of this package carry max_major 1 or min_major 2 so that each driver version only sees rows that name a real type
+MONGO_OPTIONS = "go.mongodb.org/mongo-driver/mongo/options"
 
 
 def _rng(r):
@@ -62,6 +67,8 @@ def call_path(r):
     n = r.get("min_major")
     if not n:
         return r["pkg"]
+    if r["pkg"] == MONGO_OPTIONS:
+        return "go.mongodb.org/mongo-driver/v2/mongo/options"
     assert r["pkg"] == FIBER or r["pkg"].startswith(FIBER + "/"), r
     return "%s/v%d%s" % (FIBER, n, r["pkg"][len(FIBER):])
 
@@ -74,7 +81,7 @@ def _dup_key(sec, r):
 
 def test_taint_sections_present():
     t = taint()
-    assert set(t) - {"$comment"} == set(SECTIONS)
+    assert set(t) - {"$comment", "alloc_max_bound"} == set(SECTIONS)
     assert t["data_access"]["repository_prefixes"] == [
         "Get", "Find", "Load", "Fetch", "Read", "Delete", "Remove", "Update"]
 
@@ -91,7 +98,7 @@ def test_every_row_is_a_matcher_with_its_section_fields():
         "persist": {"args"},
         "serializers": {"args"},
     }
-    optional = {"sinks": {"writer_arg", "target_arg", "recv_tainted", "key_arg"}, "identity": {"verified_by"}}
+    optional = {"sinks": {"writer_arg", "target_arg", "recv_tainted", "key_arg", "query_arg"}, "identity": {"verified_by"}}
     for sec in SECTIONS:
         assert rows(sec), sec
         for r in rows(sec):
@@ -116,6 +123,13 @@ def test_field_domains():
             assert isinstance(r.get("target_arg"), int), r
         if "writer_arg" in r:
             assert r["when"] == "response_writer", r
+        # alloc: the argument that lines up with LIMIT in a constant query (query_arg is the SQL text, args the
+        # variadic parameter after it, -1), or a plain number argument
+        assert (r["when"] == "limit_arg") == ("query_arg" in r), r
+        if r["when"] == "limit_arg":
+            assert r["class"] == "alloc" and r["args"] == [-1], r
+        if r["class"] == "alloc":
+            assert r["when"] in ("always", "limit_arg"), r
         assert r["args"] or r.get("recv_tainted"), r
     for sec in ("data_access", "persist", "serializers"):
         for r in rows(sec):
@@ -167,8 +181,8 @@ def test_an_api_with_two_sink_classes_returns_every_row():
             assert [r["class"] for r in both] == ["template", "path"], (pkg, recv, name, both)
             assert all(r["args"] == args for r in both)
             assert t.taint_match("sinks", pkg, recv, name) == both[0]
-    multi = {(r["pkg"], r["recv"], r["name"]) for r in rows("sinks")
-             if sum(1 for q in rows("sinks") if _key(q) == _key(r) and _rng(q) == _rng(r)) > 1}
+    multi = {(r["pkg"], r["recv"], r["name"]) for r in rows("sinks") if r["class"] != "alloc"
+             and sum(1 for q in rows("sinks") if q["class"] != "alloc" and _key(q) == _key(r) and _rng(q) == _rng(r)) > 1}
     assert {k[2] for k in multi} == {"ParseFiles", "ParseGlob", "ParseFS", "Select"}
     for sec in SECTIONS:
         if sec in ("sinks", "identity"):
@@ -442,8 +456,11 @@ def test_placeholder_arguments_are_never_sql_sinks():
     for r in rows("sinks"):
         if r["pkg"] in ("database/sql", "github.com/jmoiron/sqlx", "github.com/jackc/pgx/v5",
                         "github.com/jackc/pgx/v4"):
-            assert -1 not in r["args"], r
+            # the variadic arguments are an alloc sink only at a LIMIT placeholder of a constant query
+            assert -1 not in r["args"] or (r["class"] == "alloc" and r["when"] == "limit_arg"), r
     for r in rows("sinks"):
+        if r["class"] == "alloc":
+            continue
         if r["pkg"] in ("gorm.io/gorm", "github.com/jinzhu/gorm") and r["recv"] == "DB" and -1 in r["args"]:
             # T3-j: the variadic arguments of Select (condition select_columns), Omit's column names, and Distinct's
             # column names; Preload lists index 1 (its condition), not -1
@@ -536,6 +553,11 @@ def _check_expect(e, x):
             assert r["key_arg"] == x["key_pos"], (label, "exact key position", r["key_arg"], x["key_pos"])
         elif sec == "sinks":
             assert r.get("key_arg") is None, (label, r)
+        if sec == "sinks" and "query" in x:
+            assert r.get("query_arg") is not None and _param(e, r["query_arg"], "query_arg") == x["query"], (label, r)
+            assert r["query_arg"] == x["query_pos"], (label, "exact query position", r["query_arg"], x["query_pos"])
+        elif sec == "sinks":
+            assert r.get("query_arg") is None, (label, "unexpected query_arg", r)
     elif sec == "sources":
         assert r["kind"] == x["kind"], (label, r["kind"])
         assert r["object_id"] == x["object_id"], (label, r["object_id"])
@@ -702,6 +724,9 @@ def test_version_limits_in_the_catalog_are_only_on_fiber_rows():
                 assert lim in ((True, False), (False, True)), (sec, r)
                 assert r.get("min_major") in (None, 3) and r.get("max_major") in (None, 2), (sec, r)
                 assert not any(is_version_element(p) for p in r["pkg"].split("/")), (sec, r)
+            elif r["pkg"] == MONGO_OPTIONS and sec == "sinks" and r["class"] == "alloc":
+                assert lim in ((True, False), (False, True)), (sec, r)
+                assert r.get("min_major") in (None, 2) and r.get("max_major") in (None, 1), (sec, r)
             else:
                 assert lim == (False, False), (sec, r)
 
@@ -881,3 +906,46 @@ def test_net_http_header_set_and_add_pin_the_location_key_argument():
         r = got[0]
         assert (r["class"], r["when"], r["args"], r["key_arg"]) == ("redirect", "location_header", [1], 0), (name, r)
         assert r.get("target_arg") is None and r.get("writer_arg") is None, (name, r)
+
+
+# ------------------------------------------------------------------ alloc (GO-RES-004)
+
+def test_a_parsed_number_keeps_the_alloc_taint():
+    """Atoi and ParseInt clean every class but alloc: a number is exactly what is wrong there."""
+    for name in ("Atoi", "ParseInt", "ParseFloat", "ParseBool"):
+        r = load_tables().taint_match("sanitizers", "strconv", None, name)
+        assert "alloc" not in r["cleans"] and "sql" in r["cleans"], name
+    for r in rows("sanitizers"):
+        assert "alloc" not in r["cleans"], r
+
+
+def test_alloc_sinks_are_a_number_argument_or_the_argument_at_a_limit_placeholder():
+    alloc = [r for r in rows("sinks") if r["class"] == "alloc"]
+    assert alloc
+    plain = {(r["pkg"], r["recv"], r["name"]) for r in alloc if r["when"] == "always"}
+    assert ("gorm.io/gorm", "DB", "Limit") in plain
+    assert ("go.mongodb.org/mongo-driver/mongo/options", "FindOptions", "SetLimit") in plain
+    assert ("github.com/Masterminds/squirrel", "SelectBuilder", "Limit") in plain
+    placeholders = {(r["pkg"], r["recv"], r["name"]): r for r in alloc if r["when"] == "limit_arg"}
+    for key in (("database/sql", "DB", "Query"), ("database/sql", "DB", "QueryContext"), ("database/sql", "Tx", "Exec"),
+                ("gorm.io/gorm", "DB", "Raw"), ("github.com/jmoiron/sqlx", "DB", "Select")):
+        assert key in placeholders, key
+    assert placeholders[("database/sql", "DB", "Query")]["query_arg"] == 0
+    assert placeholders[("database/sql", "DB", "Query")]["args"] == [-1]
+    assert placeholders[("database/sql", "DB", "QueryContext")]["query_arg"] == 1
+    assert placeholders[("database/sql", "DB", "QueryContext")]["args"] == [-1]
+    assert placeholders[("github.com/jmoiron/sqlx", "DB", "Select")]["query_arg"] == 1
+
+
+def test_every_limit_placeholder_row_sits_beside_the_sql_row_of_the_same_query_argument():
+    """An alloc row that reads a LIMIT placeholder is made for an API whose query is already a sql sink."""
+    sql = {}
+    for r in rows("sinks"):
+        if r["class"] == "sql":
+            sql.setdefault((r["pkg"], r["recv"], r["name"]), []).append(r)
+    for r in rows("sinks"):
+        if r["when"] != "limit_arg":
+            continue
+        peers = sql.get((r["pkg"], r["recv"], r["name"]))
+        assert peers, ("limit_arg row without a sql row", r)
+        assert any(r["query_arg"] == p["args"][0] for p in peers), (r, peers)

@@ -15,7 +15,7 @@ import re
 from tree_sitter import Node
 
 from languages.go.frontend_common import _line, _t, _walk
-from languages.go.tables import Tables
+from languages.go.tables import Tables, pkg_candidates
 
 _FUNCS = ("function_declaration", "method_declaration")
 _PKG_VALUES = {"crypto/tls": {"VersionSSL30": "768", "VersionTLS10": "769", "VersionTLS11": "770",
@@ -468,7 +468,14 @@ class _Pkg:
             if not embeds and td.type == "type_spec":
                 return []   # a local type: its own methods, nothing promoted from a watched package
         narrow = bool(rname) and (qualified or any(r["recv"] == rname for r in rows))
-        return [(r["pkg"], r["recv"], name) for r in rows if not narrow or r["recv"] == rname]
+        rows = [r for r in rows if not narrow or r["recv"] == rname]
+        # the package imports some candidates' packages: the receiver is a value of one of them (a logger may be
+        # declared in another file of the package, so the whole package counts). None imported: keep all
+        # (the value may come from a package this one never names), fail closed.
+        seen = {p for imps, dots in self.imports.values() for p in (*imps.values(), *dots)}
+        have = {c for p in seen for c in pkg_candidates(p)}
+        near = [r for r in rows if r["pkg"] in have]
+        return [(r["pkg"], r["recv"], name) for r in (near or rows)]
 
 
 def _root_id(n: Node) -> int:

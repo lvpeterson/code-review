@@ -7,7 +7,8 @@ from typing import Callable
 from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.registry import register
-from languages.go import rules_auth, rules_crypto, rules_object, rules_session, rules_taint
+from languages.go import (rules_auth, rules_config, rules_crypto, rules_errors, rules_flows, rules_inventory,
+                          rules_object, rules_session, rules_taint)
 from languages.go.auth import AuthVerdict, resolve
 from languages.go.facts import RouteFact
 from languages.go.model import GoModel, get_model
@@ -15,7 +16,9 @@ from languages.go.routes import to_route
 from languages.go.tables import load_tables
 
 # Each later rule module appends its ``check_project(model) -> list[Finding]``.
-PROJECT_CHECKS: list[Callable[[GoModel], list[Finding]]] = [rules_crypto.check_project, rules_session.check_project]
+PROJECT_CHECKS: list[Callable[[GoModel], list[Finding]]] = [
+    rules_crypto.check_project, rules_session.check_project, rules_config.check_project,
+    rules_errors.check_project, rules_inventory.check_project]
 WATCH_FAILED = "watch facts failed"
 FRAMEWORKS = ("net_http", "gin", "echo", "chi", "gorilla_mux", "fiber", "grpc")
 
@@ -61,6 +64,8 @@ class GoAnalyzer(BaseFrameworkAnalyzer):
         findings += rules_taint.check(
             model, self._triples, self.framework, self._orphans, self._is_owner(model))
         findings += rules_object.check(
+            model, self._triples, self.framework, self._orphans, self._is_owner(model))
+        findings += rules_flows.check(
             model, self._triples, self.framework, self._orphans, self._is_owner(model))
         return findings
 

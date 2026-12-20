@@ -13,12 +13,19 @@ import (
 
 const fiber = "github.com/gofiber/fiber"
 
+// The mongo options package has different type names in v1 (FindOptions) and v2 (FindOptionsBuilder): its alloc rows
+// carry max_major 1 or min_major 2 so that each stub only sees the rows that name a real type.
+const mongoOptions = "go.mongodb.org/mongo-driver/mongo/options"
+
 func isFiber(pkg string) bool { return pkg == fiber || strings.HasPrefix(pkg, fiber+"/") }
 
 // callPath is an import path a caller would use to reach a row: a row with min_major N is reached through /vN.
 func callPath(r Row) string {
 	if r.MinMajor == nil {
 		return r.Pkg
+	}
+	if r.Pkg == mongoOptions {
+		return "go.mongodb.org/mongo-driver/v2/mongo/options"
 	}
 	if !isFiber(r.Pkg) {
 		panic("min_major outside fiber: " + r.Pkg)
@@ -105,6 +112,13 @@ func TestTaintVersionLimitsInTheCatalogAreOnlyOnFiberRows(t *testing.T) {
 			}
 			if r.MinMajor != nil && r.MaxMajor != nil && *r.MinMajor > *r.MaxMajor {
 				t.Errorf("min_major above max_major on %s %+v", sec, r)
+			}
+			if r.Pkg == mongoOptions && sec == "sinks" && r.Class == "alloc" {
+				if (r.MinMajor == nil) == (r.MaxMajor == nil) ||
+					r.MinMajor != nil && *r.MinMajor != 2 || r.MaxMajor != nil && *r.MaxMajor != 1 {
+					t.Errorf("mongo options limits are max_major 1 or min_major 2: %s %+v", sec, r)
+				}
+				continue
 			}
 			if !isFiber(r.Pkg) {
 				if r.MinMajor != nil || r.MaxMajor != nil {

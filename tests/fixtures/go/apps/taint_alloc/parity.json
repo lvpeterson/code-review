@@ -1,0 +1,31 @@
+{
+  "safe": [
+    {
+      "class": "alloc",
+      "file": "main.go",
+      "line": 48
+    },
+    {
+      "class": "alloc",
+      "file": "main.go",
+      "line": 57
+    },
+    {
+      "class": "alloc",
+      "file": "main.go",
+      "line": 63
+    },
+    {
+      "class": "alloc",
+      "file": "main.go",
+      "line": 76
+    },
+    {
+      "class": "alloc",
+      "file": "main.go",
+      "line": 82
+    }
+  ],
+  "degraded_misses": [],
+  "at_call": []
+}

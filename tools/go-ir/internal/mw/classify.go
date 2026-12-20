@@ -29,6 +29,9 @@ type Result struct {
 	Behaviour        string // denies | never_denies | fail_open | unknown | ""
 	ReadsCredentials bool
 	Reason           string
+	// FailOpen: true when a fail_open verdict is proven (the error that decides the passing branch comes from a
+	// token parse or session lookup row, resolved by type), false for denies and never_denies, nil otherwise.
+	FailOpen *bool
 }
 
 const scopedReason = "deny condition is conjunctive, path-scoped or inverted"
@@ -40,6 +43,8 @@ var (
 	credFixedRE  = regexp.MustCompile(`Authorization|\.Cookies?\(|BasicAuth\(|[Bb]earer`)
 	credAccessRE = regexp.MustCompile(`(?:Header\.(?:Get|Values)|GetHeader|Query\(\)\.Get|Query|Form\.Get|FormValue|PostForm|Cookie|Param|` +
 		`\b(?:md|meta|metadata)\.(?:Get|Values))\(\s*"([^"]*)"`)
+	quitRE       = regexp.MustCompile(`^(?:panic|Panic(?:f|ln)?|Fatal(?:f|ln)?|Exit|Goexit)$`)
+	badTestRE    = regexp.MustCompile(`(?i)expired|revoked|invalid|blocked|banned|disabled|denied|blacklist|denylist`)
 	authCalleeRE = regexp.MustCompile(`(?i)auth|token|session|jwt|permission|acl|login|credential`)
 )
 
@@ -53,45 +58,64 @@ func Classify(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *
 		return Result{}
 	}
 	an := a.analyze(true)
+	mk := func(behaviour, reason string) Result {
+		r := Result{Behaviour: behaviour, ReadsCredentials: an.readsCreds, Reason: reason}
+		switch behaviour {
+		case "denies", "never_denies":
+			f := false
+			r.FailOpen = &f
+		case "fail_open":
+			if an.failOpenRow {
+				f := true
+				r.FailOpen = &f
+			}
+		}
+		return r
+	}
 	switch {
 	case an.unmodelled != "":
-		return Result{"unknown", an.readsCreds, an.unmodelled}
+		return mk("unknown", an.unmodelled)
 	case an.factory:
-		return Result{"unknown", an.readsCreds, "factory has multiple return paths"}
+		return mk("unknown", "factory has multiple return paths")
 	case an.fallOpen:
-		return Result{"fail_open", an.readsCreds, ""}
+		return mk("fail_open", "")
 	case an.fallThrough:
-		return Result{"unknown", an.readsCreds, "deny falls through to next"}
+		return mk("unknown", "deny falls through to next")
 	case an.writerThrough:
-		return Result{"unknown", an.readsCreds, "gin response without Abort continues the chain"}
-	case an.uncertain:
-		return Result{"unknown", an.readsCreds, "helper denies on some paths only"}
+		return mk("unknown", "gin response without Abort continues the chain")
+	case an.uncertain, an.handed && !an.failOpen: // another path that is proven open is still reported
+		return mk("unknown", "helper denies on some paths only")
 	case an.denyData:
 		if an.failOpen {
-			return Result{"fail_open", an.readsCreds, ""}
+			return mk("fail_open", "")
 		}
 		if an.bypass != "" {
-			return Result{"unknown", an.readsCreds, an.bypass}
+			return mk("unknown", an.bypass)
 		}
-		return Result{"denies", an.readsCreds, ""}
+		if an.failReturn {
+			return mk("fail_open", "")
+		}
+		return mk("denies", "")
 	case an.denyScoped:
 		if an.failOpen {
-			return Result{"fail_open", an.readsCreds, ""}
+			return mk("fail_open", "")
 		}
-		return Result{"unknown", an.readsCreds, scopedReason}
+		return mk("unknown", scopedReason)
 	case an.denyGeneral:
-		return Result{"unknown", an.readsCreds, "deny not tied to credentials"}
+		return mk("unknown", "deny not tied to credentials")
 	case an.denyOther:
-		return Result{"unknown", an.readsCreds, "deny exit not conditioned on request data"}
+		return mk("unknown", "deny exit not conditioned on request data")
 	case an.early != "":
-		return Result{"unknown", an.readsCreds, an.early}
+		return mk("unknown", an.early)
 	// Only gin: an abort further down stops the chain. Elsewhere a middleware that always calls next never denies.
 	case framework == "gin" && a.deniesBelow(a.u, a.u.body, maxDenyDepth, map[*unit]int{}):
-		return Result{"unknown", an.readsCreds, "a helper further down may deny"}
+		return mk("unknown", "a helper further down may deny")
+	case framework == "gin" && a.unreadDeny():
+		return mk("unknown", "an abort in a closure, a stored value or behind a goto is not modelled")
 	case an.nextFound || framework == "gin":
-		return Result{"never_denies", an.readsCreds, ""}
+		return mk("never_denies", "")
 	}
-	return Result{"unknown", an.readsCreds, "no next call found"}
+	return mk("unknown", "no next call found")
 }
 
 // ClassifyHandler gives a route handler's own auth: "denies", "none" or
@@ -120,11 +144,14 @@ type analysis struct {
 	early                            string
 	bypass                           string // requests can pass before the credential check (reason text)
 	nextFound, failOpen              bool
+	failOpenRow                      bool // a fail_open verdict whose deciding error comes from a token parse or session lookup row
+	failReturn                       bool // gin: a return without Abort on a failed credential check or an error branch
 	readsCreds, authCalls            bool
 	factory                          bool   // more than one way a factory can return its handler
 	fallOpen, fallThrough            bool   // a deny call without return reaches next
 	writerThrough                    bool   // gin: a response without Abort
 	uncertain                        bool   // a deny helper that only denies on some paths
+	handed                           bool   // gin: a return after the context went to a callee that may have aborted
 	unmodelled                       string // a construct the walk does not model
 }
 
@@ -145,15 +172,22 @@ type posVal struct {
 // condition is a credential absence/invalid test; x: an enclosing branch
 // condition is not wholly credential-derived; k: the first deny was
 // credential-tied (ic and not x at that point).
-type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k bool }
+// row, drow and wrow follow e, dc/de and wc/we: the error behind the last err-branch is a token parse or session
+// lookup row (see isLookupCall), at the point of the branch, of the first deny and of the first gin response.
+//
+// gin: a return does not stop the chain. h marks a path that handed the context to a callee that does not
+// resolve (the call may have aborted), hr a path that returned that way; ab marks a path known to be aborted, ca
+// one that called a local closure or stored method value that aborts. pe: the innermost branch tests an error (any
+// error, not only a credential one).
+type state struct{ n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe bool }
 
 func (q state) apply(nx, dn, un, wr bool) state {
 	if wr && !q.w {
-		q.w, q.wc, q.we = true, q.c, q.e
+		q.w, q.wc, q.we, q.wrow = true, q.c, q.e, q.row
 	}
 	if dn && !q.n {
 		if !q.db {
-			q.dc, q.de = q.c, q.e
+			q.dc, q.de, q.drow = q.c, q.e, q.row
 		}
 		q.db = true
 	}
@@ -188,7 +222,12 @@ type analyzer struct {
 	prog     *load.Program
 	unmodelled string
 	minKind    int // 2 in a gin middleware (aborts only), else 1
-	byp      struct{ open, through, writer bool }
+	ginBody    bool // the analysed body takes the gin context itself (not a factory that returns a handler)
+	failReturn bool // a return without Abort on a failed credential check or an error branch
+	byp      struct{ open, openRow, through, writer bool }
+	rowAt    map[string][]token.Pos // name -> end of each assignment to it (source order)
+	ctlAt    []token.Pos            // start of every if, switch, select and loop in the analysed function
+	rowErr   map[string]bool // err variable name -> every assignment to it is a single token parse or session lookup call
 }
 
 func newAnalyzer(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *load.Program,
@@ -524,6 +563,15 @@ func (a *analyzer) isAuthStatus(fd *fileData, info *types.Info, e ast.Expr) bool
 // denyKind: 0 not a deny, 1 a deny that only writes a response, 2 a deny that
 // also stops the chain (gin Abort family, from the "aborts" table flag).
 func (a *analyzer) denyKind(call *ast.CallExpr, fd *fileData, info *types.Info) int {
+	return a.denyKindOf(call, fd, info, false)
+}
+
+// abortsAny: a gin Abort family call, whatever its status (a 429 abort is no auth deny but still stops the chain).
+func (a *analyzer) abortsAny(call *ast.CallExpr, fd *fileData, info *types.Info) bool {
+	return a.denyKindOf(call, fd, info, true) == 2
+}
+
+func (a *analyzer) denyKindOf(call *ast.CallExpr, fd *fileData, info *types.Info, anyStatus bool) int {
 	var op ast.Expr
 	var name string
 	switch f := call.Fun.(type) {
@@ -558,6 +606,7 @@ func (a *analyzer) denyKind(call *ast.CallExpr, fd *fileData, info *types.Info) 
 		}
 		hit := true
 		switch {
+		case anyStatus:
 		case d.Kind == "redirect":
 		case d.StatusArg != nil:
 			hit = *d.StatusArg < len(call.Args) && a.isAuthStatus(fd, info, call.Args[*d.StatusArg])
@@ -827,7 +876,7 @@ func (a *analyzer) header(nodes ...ast.Node) {
 func (a *analyzer) bypassReason(implicitNext bool) string {
 	var first token.Pos
 	for i, st := range a.exits {
-		if st.d || st.e || !(st.n || implicitNext) {
+		if st.d || st.e || (st.ab && !st.n) || !(st.n || implicitNext) {
 			continue
 		}
 		pos := a.exitAt[i]
@@ -851,6 +900,7 @@ func (a *analyzer) noteExit(st state) {
 	if st.w && !st.d { // gin: a response without Abort leaves the chain running
 		if st.wc || st.we {
 			a.byp.open = true
+			a.byp.openRow = a.byp.openRow || (st.we && st.wrow)
 		} else {
 			a.byp.writer = true
 		}
@@ -858,6 +908,7 @@ func (a *analyzer) noteExit(st state) {
 	if st.n && st.db {
 		if st.dc || st.de {
 			a.byp.open = true
+			a.byp.openRow = a.byp.openRow || (st.de && st.drow)
 		} else {
 			a.byp.through = true
 		}
@@ -900,6 +951,7 @@ func (a *analyzer) block(stmts []ast.Stmt, states []state) []state {
 }
 
 func (a *analyzer) branches(states []state, bodies ...[]ast.Stmt) []state {
+	states = mapStates(states, func(q state) state { q.row = false; return q })
 	out := append([]state{}, states...)
 	for _, b := range bodies {
 		out = union(out, a.block(b, append([]state{}, states...)))
@@ -910,6 +962,7 @@ func (a *analyzer) branches(states []state, bodies ...[]ast.Stmt) []state {
 // branchesX is branches for case bodies: poison marks the bodies as enclosed by a
 // condition that is not credential-derived (the mark is dropped after a body).
 func (a *analyzer) branchesX(states []state, poison bool, bodies ...[]ast.Stmt) []state {
+	states = mapStates(states, func(q state) state { q.row = false; return q })
 	out := append([]state{}, states...)
 	for _, b := range bodies {
 		for _, st := range states {
@@ -1047,17 +1100,51 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		return a.block(x.List, states)
 	case *ast.ForStmt:
 		a.header(x.Init, x.Cond, x.Post)
+		states = a.handed(states, x.Init, x.Cond)
 		return a.branches(states, x.Body.List)
 	case *ast.RangeStmt:
 		a.header(x.X)
+		states = a.handed(states, x.X)
 		return a.branches(states, x.Body.List)
 	case *ast.SwitchStmt:
 		a.header(x.Init, x.Tag)
-		return a.branchesX(states, !a.switchClean(x), caseBodies(x.Body)...)
+		heads := []ast.Node{x.Init, x.Tag}
+		for _, c := range x.Body.List {
+			if cc, ok := c.(*ast.CaseClause); ok {
+				for _, e := range cc.List {
+					heads = append(heads, e)
+				}
+			}
+		}
+		states = a.handed(states, heads...)
+		poison := !a.switchClean(x)
+		out := a.branchesX(states, poison)
+		for _, c := range x.Body.List {
+			cc, ok := c.(*ast.CaseClause)
+			if !ok {
+				continue
+			}
+			fails := a.caseFails(x, cc)
+			for _, st := range states {
+				in := st
+				in.pe = st.pe || fails
+				for _, q := range a.branchesX([]state{in}, poison, cc.Body) {
+					q.pe = st.pe
+					out = addState(out, q)
+				}
+			}
+		}
+		return out
 	case *ast.TypeSwitchStmt:
 		a.header(x.Init, x.Assign)
+		states = a.handed(states, x.Init, x.Assign)
 		return a.branchesX(states, true, caseBodies(x.Body)...)
 	case *ast.SelectStmt:
+		for _, c := range x.Body.List {
+			if cc, ok := c.(*ast.CommClause); ok && cc.Comm != nil {
+				states = a.handed(states, cc.Comm)
+			}
+		}
 		return a.branchesX(states, true, caseBodies(x.Body)...)
 	case *ast.LabeledStmt:
 		switch x.Stmt.(type) {
@@ -1071,6 +1158,15 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		nx, dn, un, wr := a.effects(s)
 		for _, q := range states {
 			q = q.apply(nx, dn, un, wr)
+			if a.ginBody && !q.n && !q.d && !q.ab {
+				// gin: the return leaves the chain running unless the path aborted
+				if q.h || a.handsCtx(s) {
+					q.hr = true // a callee that does not resolve may have aborted
+				} else {
+					q.n = true
+					a.failReturn = a.failReturn || q.ic || q.pe
+				}
+			}
 			a.noteExit(q)
 			a.exits = append(a.exits, q)
 			a.exitAt = append(a.exitAt, x.Pos())
@@ -1078,10 +1174,371 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		return nil
 	}
 	nx, dn, un, wr := a.effects(s)
+	_, jump := s.(*ast.BranchStmt)
+	if jump || (a.minKind == 2 && (dn || un)) {
+		states = mapStates(states, func(q state) state { q.row = false; return q })
+	}
 	if es, ok := s.(*ast.ExprStmt); ok && strings.HasPrefix(a.fd.text(es), "panic(") {
 		return nil
 	}
-	return mapStates(states, func(q state) state { return q.apply(nx, dn, un, wr) })
+	hd := a.minKind == 2 && a.handsCtx(s)
+	ab := a.minKind == 2 && a.hasAbort(s)
+	ca := a.minKind == 2 && a.callsAbort(s)
+	return mapStates(states, func(q state) state {
+		q = q.apply(nx, dn, un, wr)
+		q.h = q.h || hd
+		q.ab = q.ab || ab
+		q.ca = q.ca || ca
+		return q
+	})
+}
+
+// handed marks the paths that gave the gin context to a call in a condition or header.
+func (a *analyzer) handed(states []state, nodes ...ast.Node) []state {
+	if a.minKind != 2 {
+		return states
+	}
+	for _, n := range nodes {
+		// a nil ast.Expr or ast.Stmt arrives here as a nil interface
+		if n != nil && a.handsCtx(n) {
+			return mapStates(states, func(q state) state { q.h = true; return q })
+		}
+	}
+	return states
+}
+
+// abortedCond: the true (false) branch of e is on a path that is known to be aborted.
+func (a *analyzer) abortedCond(e ast.Expr) (onTrue, onFalse bool) {
+	switch x := unparenExpr(e).(type) {
+	case *ast.CallExpr:
+		sel, ok := x.Fun.(*ast.SelectorExpr)
+		return ok && sel.Sel.Name == "IsAborted" && a.onCtx(sel), false
+	case *ast.UnaryExpr:
+		if x.Op == token.NOT {
+			t, f := a.abortedCond(x.X)
+			return f, t
+		}
+	case *ast.BinaryExpr:
+		lt, lf := a.abortedCond(x.X)
+		rt, rf := a.abortedCond(x.Y)
+		switch x.Op {
+		case token.LAND:
+			return lt || rt, lf && rf
+		case token.LOR:
+			return lt && rt, lf || rf
+		}
+	}
+	return false, false
+}
+
+// ginCtxParams: the names of u's parameters of a pointer type X.Context (context.Context is an interface).
+func ginCtxParams(u *unit) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range u.params() {
+		if strings.HasPrefix(p.typ, "*") && strings.HasSuffix(p.typ, ".Context") {
+			out[p.name] = true
+		}
+	}
+	return out
+}
+
+// onCtx: sel is a selector on a gin context parameter itself (c.Abort, not job.Abort or c.Copy().Abort).
+func (a *analyzer) onCtx(sel *ast.SelectorExpr) bool {
+	id, ok := unparenExpr(sel.X).(*ast.Ident)
+	return ok && ginCtxParams(a.u)[id.Name]
+}
+
+// storesCtx: the context itself is put in a struct or variable (resp.Gin{C: c}, g.C = c), returned or sent: a
+// method of that value may abort.
+func storesCtx(n ast.Node, names map[string]bool) bool {
+	bare := func(e ast.Expr) bool {
+		if kv, ok := e.(*ast.KeyValueExpr); ok {
+			e = kv.Value
+		}
+		id, ok := unparenExpr(e).(*ast.Ident)
+		return ok && names[id.Name]
+	}
+	var list []ast.Expr
+	switch x := n.(type) {
+	case *ast.CompositeLit:
+		list = x.Elts
+	case *ast.AssignStmt:
+		list = x.Rhs
+	case *ast.ValueSpec:
+		list = x.Values
+	case *ast.ReturnStmt:
+		list = x.Results
+	case *ast.SendStmt:
+		list = []ast.Expr{x.Value}
+	}
+	for _, e := range list {
+		if bare(e) {
+			return true
+		}
+	}
+	return false
+}
+
+// caseFails: the case is entered on an error or a failed credential test.
+func (a *analyzer) caseFails(s *ast.SwitchStmt, cc *ast.CaseClause) bool {
+	if s.Tag != nil { // switch err { case errExpired: ... }
+		if len(cc.List) == 0 || !strings.Contains(strings.ToLower(a.fd.text(s.Tag)), "err") {
+			return false
+		}
+		for _, e := range cc.List {
+			if a.fd.text(e) == "nil" {
+				return false
+			}
+		}
+		return true
+	}
+	for _, e := range cc.List {
+		for _, m := range nilCmpRE.FindAllStringSubmatch(a.fd.text(e), -1) {
+			if m[2] == "!=" && strings.Contains(strings.ToLower(m[1]), "err") {
+				return true
+			}
+		}
+		if all, abs, _ := a.condInfo(e, a.readsRequest([]ast.Expr{e})); all && (abs || a.badTest(e)) {
+			return true
+		}
+	}
+	return false
+}
+
+// badTest: expired(tok), claims.Revoked: true on a bad credential.
+func (a *analyzer) badTest(e ast.Expr) bool {
+	t := a.fd.text(e)
+	return !strings.Contains(t, "!") && badTestRE.MatchString(t)
+}
+
+// closureAborts: the call runs, or is given, a function literal (written in place, or held in a local variable)
+// that aborts or hands the context on, or an abort method value (c.Abort, deny := c.AbortWithStatusJSON). When it
+// does so is not modelled.
+func (a *analyzer) closureAborts(call *ast.CallExpr) bool {
+	aborts := func(e ast.Expr) bool {
+		switch f := unparenExpr(e).(type) {
+		case *ast.FuncLit:
+			return a.abortsBelow(a.u, f.Body, maxDenyDepth, map[*unit]bool{})
+		case *ast.SelectorExpr:
+			id, ok := unparenExpr(f.X).(*ast.Ident)
+			return ok && a.ctxNames[id.Name] && strings.HasPrefix(f.Sel.Name, "Abort")
+		}
+		return false
+	}
+	exprs := append([]ast.Expr{}, call.Args...)
+	if _, direct := unparenExpr(call.Fun).(*ast.SelectorExpr); !direct { // c.Abort() itself is an abort, see hasAbort
+		exprs = append(exprs, call.Fun)
+	}
+	found := false
+	for _, e := range exprs {
+		id, ok := unparenExpr(e).(*ast.Ident)
+		if !ok {
+			found = found || aborts(e)
+			continue
+		}
+		eachAssign(a.u.node, func(names []string, right []ast.Expr, _ token.Pos) {
+			for i, nm := range names {
+				if nm == id.Name && i < len(right) {
+					found = found || aborts(right[i])
+				}
+			}
+		})
+	}
+	return found
+}
+
+// abortValues lists the Abort method values under n (c.Abort that is stored, passed or returned, not called there)
+// of the contexts named in ctx. What happens to the value afterwards is not modelled.
+func abortValues(n ast.Node, ctx map[string]bool) bool {
+	called, found := map[ast.Expr]bool{}, false
+	ast.Inspect(n, func(x ast.Node) bool {
+		switch y := x.(type) {
+		case *ast.CallExpr:
+			called[y.Fun] = true
+		case *ast.SelectorExpr:
+			id, ok := unparenExpr(y.X).(*ast.Ident)
+			found = found || (ok && ctx[id.Name] && !called[y] && strings.HasPrefix(y.Sel.Name, "Abort"))
+		}
+		return !found
+	})
+	return found
+}
+
+// callsAbort: s calls a local variable whose only value is an abort: c.Abort, or a literal that aborts before it
+// can leave.
+func (a *analyzer) callsAbort(s ast.Stmt) bool {
+	es, ok := s.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	call, ok := es.X.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	id, ok := call.Fun.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	var vals []ast.Expr
+	eachAssign(a.u.node, func(names []string, right []ast.Expr, _ token.Pos) {
+		for i, nm := range names {
+			if nm == id.Name {
+				if i < len(right) {
+					vals = append(vals, right[i])
+				} else {
+					vals = append(vals, nil)
+				}
+			}
+		}
+	})
+	if len(vals) != 1 || vals[0] == nil {
+		return false
+	}
+	switch v := unparenExpr(vals[0]).(type) {
+	case *ast.SelectorExpr:
+		return a.onCtx(v) && strings.HasPrefix(v.Sel.Name, "Abort")
+	case *ast.FuncLit:
+		for _, st := range v.Body.List {
+			if es, ok := st.(*ast.ExprStmt); ok && a.hasAbort(es) {
+				return true
+			}
+			leaves := false
+			ast.Inspect(st, func(n ast.Node) bool {
+				switch n.(type) {
+				case *ast.ReturnStmt, *ast.BranchStmt:
+					leaves = true
+				}
+				return !leaves
+			})
+			if leaves {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+// unreadDeny: the body holds a deny that the walk does not see: an Abort method value, a deny in a nested literal
+// that is not deferred, or any deny when a goto can jump to it. "Never denies" is then not proven.
+func (a *analyzer) unreadDeny() bool {
+	if abortValues(a.u.node, ginCtxParams(a.u)) {
+		return true
+	}
+	jump, deny, inLit := false, false, false
+	var walk func(n ast.Node, lit bool)
+	walk = func(n ast.Node, lit bool) {
+		ast.Inspect(n, func(x ast.Node) bool {
+			switch y := x.(type) {
+			case *ast.DeferStmt:
+				return false
+			case *ast.BranchStmt:
+				jump = jump || y.Tok == token.GOTO
+			case *ast.FuncLit:
+				if y.Body != n {
+					walk(y.Body, lit || !hasOwnNext(a, y))
+					return false
+				}
+			case *ast.CallExpr:
+				if a.denyKind(y, a.fd, a.info) == 2 {
+					deny, inLit = true, inLit || lit
+				}
+			}
+			return true
+		})
+	}
+	walk(a.u.body, false)
+	return inLit || (jump && deny)
+}
+
+// hasAbort: a call under s on the gin context aborts the chain whatever its status (a deferred one included, one in
+// a new goroutine not).
+func (a *analyzer) hasAbort(s ast.Node) bool {
+	found := false
+	ast.Inspect(s, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncLit, *ast.GoStmt:
+			return false
+		case *ast.CallExpr:
+			sel, ok := x.Fun.(*ast.SelectorExpr)
+			found = found || (ok && a.onCtx(sel) && a.abortsAny(x, a.fd, a.info))
+		}
+		return !found
+	})
+	return found
+}
+
+// abortsBelow: a function reached from u by at most depth calls holds an Abort call of any status, or hands the
+// gin context to a function whose body is not in the program, or holds an Abort method value, or can panic.
+func (a *analyzer) abortsBelow(u *unit, n ast.Node, depth int, seen map[*unit]bool) bool {
+	ctx := ginCtxParams(u)
+	found := abortValues(n, ctx)
+	ast.Inspect(n, func(x ast.Node) bool {
+		if !found && storesCtx(x, ctx) {
+			found = true
+		}
+		call, ok := x.(*ast.CallExpr)
+		if !ok || found {
+			return !found
+		}
+		if a.abortsAny(call, u.file, u.info()) || quitRE.MatchString(a.bareName(call.Fun)) {
+			found = true
+			return false
+		}
+		t := a.targetFrom(u, call)
+		if t != nil && t.body != nil && t != a.u && depth > 0 && !seen[t] {
+			seen[t] = true
+			found = a.abortsBelow(t, t.body, depth-1, seen)
+		}
+		if t == nil {
+			for _, arg := range call.Args {
+				if id, ok := arg.(*ast.Ident); ok && ctx[id.Name] {
+					found = true
+				}
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// handsCtx: s hands a gin context to a function whose body is not in the program, or makes an Abort method value or
+// a literal that aborts (wherever it is kept), or may end in a panic or exit. The chain may be stopped, so a later
+// return is not proven to leave it running.
+func (a *analyzer) handsCtx(s ast.Node) bool {
+	ctx := ginCtxParams(a.u)
+	found := abortValues(s, ctx)
+	ast.Inspect(s, func(n ast.Node) bool {
+		if !found && storesCtx(n, ctx) {
+			found = true
+		}
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			found = found || a.abortsBelow(a.u, x.Body, maxDenyDepth, map[*unit]bool{})
+			return false
+		case *ast.CallExpr:
+			if a.closureAborts(x) || quitRE.MatchString(a.bareName(x.Fun)) {
+				found = true
+				return false
+			}
+			if a.isNext(x) || a.denyKind(x, a.fd, a.info) > 0 {
+				return true
+			}
+			if t := a.calleeTarget(x); t != nil {
+				// a resolved callee that aborts in some form (not an auth deny) may stop the chain
+				if t.body != nil && t != a.u && a.abortsBelow(t, t.body, maxDenyDepth, map[*unit]bool{}) {
+					found = true
+				}
+				return !found
+			}
+			for _, arg := range x.Args {
+				if id, ok := arg.(*ast.Ident); ok && a.ctxNames[id.Name] {
+					found = true
+				}
+			}
+		}
+		return !found
+	})
+	return found
 }
 
 func caseBodies(b *ast.BlockStmt) [][]ast.Stmt {
@@ -1104,13 +1561,22 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	if s.Init != nil {
 		states = a.stmt(s.Init, states)
 	}
+	states = a.handed(states, s.Cond)
 	cond := []ast.Expr{s.Cond}
 	ctext := a.fd.text(s.Cond)
 	reads := a.readsRequest(cond)
 	creds := a.readsCred(cond)
 	hasNe, hasEq := false, false
-	for _, m := range nilCmpRE.FindAllStringSubmatch(ctext, -1) {
-		vname, op := m[1], m[2]
+	peNe, peEq := false, false
+	neRow, eqRow := true, true // every err variable compared that way is a token parse or session lookup error
+	for _, loc := range nilCmpRE.FindAllStringSubmatchIndex(ctext, -1) {
+		vname, op := ctext[loc[2]:loc[3]], ctext[loc[4]:loc[5]]
+		// a field (st.err) is not the lookup variable of that name; a control statement or an
+		// address-of between the lookup and this test also ends the proof
+		proof := (loc[2] == 0 || ctext[loc[2]-1] != '.') && a.rowHolds(vname, s)
+		if strings.Contains(strings.ToLower(vname), "err") {
+			peNe, peEq = peNe || op == "!=", peEq || op == "=="
+		}
 		isErr := false
 		if tracked, ok := latest(a.eassign, vname, s.Cond.Pos()); ok {
 			isErr = tracked
@@ -1119,26 +1585,47 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		}
 		if isErr {
 			hasNe, hasEq = hasNe || op == "!=", hasEq || op == "=="
+			if op == "!=" {
+				neRow = neRow && proof && a.rowErr[vname]
+			} else {
+				eqRow = eqRow && proof && a.rowErr[vname]
+			}
 		}
 	}
 	mixed := (hasNe && strings.Contains(ctext, "&&")) || (hasEq && strings.Contains(ctext, "||"))
+	if strings.Contains(ctext, "!(") {
+		neRow, eqRow = false, false
+	}
 	errCons := hasNe || (hasEq && mixed)
 	errOther := hasEq || (hasNe && mixed)
+	rowCons := hasNe && neRow && !(hasEq && mixed)
+	rowOther := hasEq && eqRow && !(hasNe && mixed)
 	allCred, absCons, absElse := a.condInfo(s.Cond, reads)
+	peNe = peNe || (allCred && a.badTest(s.Cond))
+	abCons, abOther := false, false
+	if a.minKind == 2 { // gin: the branch of a c.IsAborted() test that holds is on an aborted path
+		abCons, abOther = a.abortedCond(s.Cond)
+	}
 	var out []state
 	for _, st := range states {
 		base := st
 		base.g, base.c, base.x = st.g || reads, st.c || creds, st.x || !allCred
 		ci := base
 		ci.e, ci.ic = st.e || errCons, allCred && absCons
-		cons := a.block(s.Body.List, []state{ci})
+		ci.row = rowCons && !st.x // the proof lives in, or directly after, the if that tests the error
 		io := base
+		ci.ab, io.ab = st.ab || abCons, st.ab || abOther
+		ci.pe, io.pe = peNe, peEq
+		cons := a.block(s.Body.List, []state{ci})
 		io.e, io.ic = st.e || errOther, allCred && absElse
+		io.row = rowOther && !st.x
 		var other []state
 		switch alt := s.Else.(type) {
 		case nil:
 			o := st
 			o.e = st.e || errOther
+			o.ab = st.ab || abOther
+			o.row = rowOther && !st.x
 			other = []state{o}
 		case *ast.IfStmt:
 			other = a.ifStmt(alt, []state{io})
@@ -1146,7 +1633,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 			other = a.block(alt.List, []state{io})
 		}
 		for _, q := range union(cons, other) {
-			q.ic, q.x = st.ic, st.x
+			q.ic, q.x, q.pe = st.ic, st.x, st.pe
 			out = addState(out, q)
 		}
 	}
@@ -1195,6 +1682,8 @@ func (a *analyzer) analyze(middleware bool) analysis {
 	if implicitNext {
 		a.minKind = 2
 	}
+	// a factory body that only returns a handler is not itself on the chain
+	a.ginBody, a.failReturn = implicitNext && takesGinCtx(work), false
 
 	// request-data taint through locals
 	a.tainted = map[string]bool{}
@@ -1227,14 +1716,16 @@ func (a *analyzer) analyze(middleware bool) analysis {
 		}
 	})
 
+	a.trackLookupErrs(work)
 	a.exits, a.exitAt = nil, nil
-	a.byp.open, a.byp.through, a.byp.writer = false, false, false
+	a.byp.open, a.byp.openRow, a.byp.through, a.byp.writer = false, false, false, false
 	a.unmodelled = ""
 	ends := a.block(body.List, []state{{}})
 	for _, st := range ends {
 		a.noteExit(st) // explicit next only: an implicit next follows an abort
 		q := st
-		q.n = st.n || (implicitNext && !st.d)
+		q.n = st.n || (implicitNext && !st.d && !st.ab && !st.ca)
+		q.hr = st.hr || (st.ca && !st.n && !st.d && !st.ab)
 		a.exits = append(a.exits, q)
 		a.exitAt = append(a.exitAt, body.Rbrace)
 		if middleware && !(st.n || implicitNext) && !st.d {
@@ -1262,19 +1753,21 @@ func (a *analyzer) analyze(middleware bool) analysis {
 		}
 	}
 	for _, st := range a.exits {
-		if st.u {
-			an.uncertain = true
-		}
+		an.uncertain = an.uncertain || st.u
+		an.handed = an.handed || st.hr
 	}
 	if middleware {
 		an.bypass = a.bypassReason(implicitNext)
 	}
 	an.fallOpen, an.fallThrough, an.writerThrough = a.byp.open, a.byp.through, a.byp.writer
 	an.unmodelled = a.unmodelled
+	an.failOpenRow = a.byp.openRow
+	an.failReturn = a.failReturn
 	if an.denyData || an.denyScoped {
 		for _, st := range a.exits {
 			if st.n && !st.d && st.e {
 				an.failOpen = true
+				an.failOpenRow = an.failOpenRow || st.row
 			}
 		}
 	}
@@ -1303,6 +1796,26 @@ func (a *analyzer) analyze(middleware bool) analysis {
 		return true
 	})
 	return an
+}
+
+// takesGinCtx: the function's own parameter list has a *X.Context.
+func takesGinCtx(n ast.Node) bool {
+	var ft *ast.FuncType
+	switch f := n.(type) {
+	case *ast.FuncDecl:
+		ft = f.Type
+	case *ast.FuncLit:
+		ft = f.Type
+	}
+	if ft == nil || ft.Params == nil {
+		return false
+	}
+	for _, p := range ft.Params.List {
+		if ty := types.ExprString(p.Type); strings.HasPrefix(ty, "*") && strings.HasSuffix(ty, ".Context") {
+			return true
+		}
+	}
+	return false
 }
 
 // eachAssign calls f for every assignment, short declaration and var

@@ -20,18 +20,24 @@ import (
 type ClassSet uint32
 
 const (
-	bitPath       ClassSet = 1 << 9
-	bitRedirect   ClassSet = 1 << 10
+	bitPath     ClassSet = 1 << 9
+	bitRedirect ClassSet = 1 << 10
+	// bitAlloc is the class alloc (a request number used as an allocation size or a query limit). A number keeps
+	// it: strconv.Atoi, conversions and arithmetic do not clean it, so it is not part of numericClean. Nothing in
+	// the label cleans it by a check: the bound is judged at the sink from the SSA value that reaches it
+	// (alloc_prove.go). The main solve has it cleaned at every source, the alloc solve has every other class
+	// cleaned at every source, so the labels of one solve never differ by the bits of the other.
+	bitAlloc      ClassSet = 1 << 16
 	bitObjectID   ClassSet = 1 << 14
 	bitModelWrite ClassSet = 1 << 15
-	allClasses    ClassSet = 1<<16 - 1
-	// numericClean is what a constant or a number is clean for: every class except object_id and model_write.
-	numericClean = allClasses &^ (bitObjectID | bitModelWrite)
+	allClasses    ClassSet = 1<<17 - 1
+	// numericClean is what a constant or a number is clean for: every class except object_id, model_write and alloc.
+	numericClean = allClasses &^ (bitObjectID | bitModelWrite | bitAlloc)
 
 	// Pseudo bits used only inside a guard accumulator: the three checks of a redirect prefix test.
-	pseudoSlash      ClassSet = 1 << 16
-	pseudoNoDouble   ClassSet = 1 << 17
-	pseudoNoBackslsh ClassSet = 1 << 18
+	pseudoSlash      ClassSet = 1 << 17
+	pseudoNoDouble   ClassSet = 1 << 18
+	pseudoNoBackslsh ClassSet = 1 << 19
 	pseudoAll                 = pseudoSlash | pseudoNoDouble | pseudoNoBackslsh
 )
 
@@ -65,6 +71,8 @@ func classBit(name string) ClassSet {
 		return 1 << 12
 	case "deser":
 		return 1 << 13
+	case "alloc":
+		return bitAlloc
 	case "object_id":
 		return bitObjectID
 	case "model_write":
@@ -297,6 +305,9 @@ func (l *Label) withCleaned(c ClassSet) *Label {
 
 // withUncleaned removes the cleaning for the classes: the function turns escaped data back into raw data.
 func (l *Label) withUncleaned(c ClassSet) *Label {
+	if l.Cleaned&bitAlloc == 0 && l.Cleaned&(allClasses&^bitAlloc) == allClasses&^bitAlloc {
+		return l // a label of the alloc solve follows no other class: it is never made dirty for one
+	}
 	if l.Cleaned&c == 0 && (l.Origin.Kind != OriginParam || l.unclean&c == c) {
 		return l
 	}

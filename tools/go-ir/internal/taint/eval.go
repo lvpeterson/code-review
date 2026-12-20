@@ -13,10 +13,18 @@ func (a *fa) eval(in ssa.Instruction, blk *ssa.BasicBlock) {
 	case *ssa.Alloc:
 		a.set(in, ptrFact(a.allocObj(in, 0)))
 	case *ssa.MakeSlice:
+		a.makeSink(in, 0, in.Len, blk)
+		if in.Cap != in.Len {
+			a.makeSink(in, 1, in.Cap, blk)
+		}
 		a.set(in, ptrFact(a.allocObj(in, 0)))
 	case *ssa.MakeMap:
+		if in.Reserve != nil {
+			a.makeSink(in, 0, in.Reserve, blk)
+		}
 		a.set(in, ptrFact(a.allocObj(in, 0)))
 	case *ssa.MakeChan:
+		a.makeSink(in, 0, in.Size, blk)
 		a.set(in, ptrFact(a.allocObj(in, 0)))
 	case *ssa.MakeClosure:
 		o := a.allocObj(in, 0)

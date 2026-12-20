@@ -13,7 +13,11 @@ from languages.go.frontend_ts import extract_facts
 pytestmark = pytest.mark.needs_go
 
 # (kind, file, line, pkg, name) of front-end facts without a helper twin -> why.
-EXTRA_ALLOWED: dict = {}
+_ERR = "the front end has no types: `err.Error()` on an untyped receiver matches every `Error` log row (no log package is imported)"
+EXTRA_ALLOWED: dict = {
+    ("call", "main.go", 42, "github.com/sirupsen/logrus", "Error"): _ERR,
+    ("call", "main.go", 42, "log/slog", "Error"): _ERR,
+}
 
 
 def _keys(facts):
@@ -54,9 +58,13 @@ def test_front_end_watch_facts_cover_the_helpers_on_watch_shapes(go_helper, apps
     extra = {k: "unexplained" for k in set(fk) - set(hk) if k not in EXTRA_ALLOWED}
     assert not extra, f"front-end extras not in EXTRA_ALLOWED: {sorted(extra, key=str)}"
     assert set(EXTRA_ALLOWED) <= set(fk), "a stale EXTRA_ALLOWED entry"
-    for hc, fc in zip(sorted(h.facts.calls, key=lambda c: (c.file, c.line, c.name)),
-                      sorted(fe.calls, key=lambda c: (c.file, c.line, c.name))):
-        assert fc.error_ignored or not hc.error_ignored, f"front end says handled where the helper says ignored: {hc.line}"
+    twin = {}
+    for fc in fe.calls:
+        twin.setdefault((fc.file, fc.line, fc.pkg, fc.name), []).append(fc)
+    for hc in h.facts.calls:
+        fcs = twin.get((hc.file, hc.line, hc.pkg, hc.name), [])
+        assert any(fc.error_ignored or not hc.error_ignored for fc in fcs), \
+            f"front end says handled where the helper says ignored: {hc.line}"
     assert {f.resolution for f in fe.calls + fe.composites + fe.compares + fe.assigns} == {"name"}
     for k, hv in hk.items():
         assert len(fk[k]) == len(hv), (k, fk[k], hv)

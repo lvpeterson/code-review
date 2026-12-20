@@ -119,3 +119,50 @@ def test_shipped_watch_table_has_the_three_sections():
     assert {(r["pkg"], r["name"]) for r in w["types"]} >= {("crypto/tls", "Config"), ("net/http", "Transport")}
     assert all(r["rules"] and all(x.startswith("GO-") for x in r["rules"]) for r in w["calls"] + w["types"])
     assert {"password", "apikey", "api_key", "dsn", "ssn", "card"} <= set(w["secret_names"])
+
+
+def test_watch_rows_of_the_error_and_logging_rules():
+    t = load_tables()
+    rules = lambda pkg, recv, name: t.watch_call(pkg, recv, name)["rules"]
+    assert "GO-ERR-001" in rules("golang.org/x/crypto/bcrypt", None, "CompareHashAndPassword")
+    assert "GO-ERR-001" in rules("github.com/golang-jwt/jwt/v5", "Parser", "ParseWithClaims")
+    assert "GO-JWT-001" in rules("github.com/golang-jwt/jwt/v5", None, "Parse")        # the row keeps its first rule
+    assert rules("github.com/gin-gonic/gin", "Context", "AbortWithStatusJSON") == ["GO-ERR-002"]
+    assert "GO-ERR-003" in rules("github.com/labstack/echo/v4", None, "New")
+    assert rules("log", None, "Printf") == ["GO-LOG-002", "GO-LOG-003"]
+    assert rules("net/http/httputil", None, "DumpRequest") == ["GO-LOG-002"]
+
+
+def test_every_taint_log_sink_is_a_watch_row_of_the_logging_rules():
+    t = load_tables()
+    for s in t.taint["sinks"]:
+        if s["class"] == "log":
+            row = t.watch_call(s["pkg"], s["recv"], s["name"])
+            assert row and {"GO-LOG-002", "GO-LOG-003"} <= set(row["rules"]), (s["pkg"], s["recv"], s["name"])
+
+
+def test_the_login_vocabulary_lives_in_the_watch_table():
+    assert load_tables().watch["flows"]["login_words"] == ["login", "signin", "logon", "auth", "session", "token"]
+
+
+def test_watch_rows_of_the_inventory_and_request_size_rules():
+    t = load_tables()
+    rules = lambda pkg, recv, name: t.watch_call(pkg, recv, name)["rules"]
+    assert rules("github.com/swaggo/gin-swagger", None, "WrapHandler") == ["GO-INV-002"]
+    assert rules("github.com/swaggo/http-swagger/v2", None, "Handler") == ["GO-INV-002"]
+    assert rules("github.com/gin-gonic/gin", "RouterGroup", "StaticFile") == ["GO-INV-002"]
+    assert rules("google.golang.org/grpc/reflection", None, "Register") == ["GO-INV-004"]
+    assert rules("io", None, "ReadAll") == ["GO-RES-002"]
+    assert rules("net/http", "Request", "ParseMultipartForm") == ["GO-RES-002"]
+    assert rules("net/http", None, "MaxBytesHandler") == ["GO-RES-002"]
+    assert t.watch_type("github.com/gin-gonic/gin", "Engine")["rules"] == ["GO-RES-002"]
+    assert t.watch_type("github.com/gofiber/fiber/v2", "Config")["rules"] == ["GO-RES-001", "GO-RES-002"]
+
+
+def test_the_limiter_libraries_live_in_the_watch_table():
+    lim = load_tables().watch["flows"]["limiters"]
+    assert lim == ["golang.org/x/time/rate", "github.com/ulule/limiter", "github.com/didip/tollbooth",
+                   "github.com/go-chi/httprate", "github.com/gofiber/fiber/middleware/limiter",
+                   "github.com/labstack/echo/middleware#RateLimiter",
+                   "github.com/labstack/echo/middleware#RateLimiterWithConfig", "github.com/throttled/throttled",
+                   "github.com/sethvargo/go-limiter"]

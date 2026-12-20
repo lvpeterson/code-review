@@ -362,8 +362,14 @@ func (a *fa) writeBack(f *Fact, t types.Type, ls *LabelSet) {
 
 // deliver records that a label reaches a sink.
 func (a *fa) deliver(l *Label, pt *SinkPoint, path string) {
+	if a.forceVia {
+		l = l.withFlags(true, false)
+	}
 	if l.Cleaned&pt.Bit != 0 {
 		return
+	}
+	if pt.Bit == bitAlloc && a.w.allocClear(pt) {
+		return // CLEAR: the value that reaches the sink is proven small (see alloc_prove.go)
 	}
 	if pt.Bit == bitModelWrite && path != "" {
 		return // only the whole object counts: copying selected fields into another value is not a write of the request
@@ -383,20 +389,111 @@ func (a *fa) checkSink(pt *SinkPoint, f *Fact) {
 	a.expand(f).each(func(p string, l *Label) { a.deliver(l, pt, p) })
 }
 
+// closureArgs: a closure, method value or named function of the program that is given to a call without a body
+// (gorm Transaction, sync.Once.Do) counts as called there, with what it captured. The parameters the library
+// would supply carry nothing. In the alloc solve what it finds is at review level; in the main solve a flow keeps
+// the confidence of a captured value. A closure kept in a struct, a map or a channel is not followed.
+func (a *fa) closureArgs(c ssa.CallInstruction, args []*Fact) {
+	a.followed = nil
+	cc := c.Common()
+	off := 0
+	if cc.IsInvoke() {
+		off = 1
+	}
+	for i, x := range cc.Args {
+		if i+off >= len(args) {
+			continue
+		}
+		var t *ssa.Function
+		var slots []int // captured variables the other arguments' data is written to: none for a closure only this call uses
+		switch v := x.(type) {
+		case *ssa.MakeClosure:
+			t, _ = v.Fn.(*ssa.Function)
+			slots = sharedSlots(v, c)
+		case *ssa.Function:
+			if !a.w.alloc { // the alloc solve keeps to closures, as before
+				t = v
+			}
+		}
+		if t == nil || len(t.Blocks) == 0 {
+			continue
+		}
+		if !a.w.alloc {
+			if a.followed == nil {
+				a.followed = map[int][]int{}
+			}
+			a.followed[i+off] = slots
+		}
+		cargs := make([]*Fact, len(t.Params))
+		ctypes := make([]types.Type, len(t.Params))
+		for j, p := range t.Params {
+			cargs[j], ctypes[j] = &Fact{}, p.Type()
+		}
+		res := make([]*Fact, t.Signature.Results().Len())
+		for j := range res {
+			res[j] = &Fact{}
+		}
+		old := a.forceVia
+		a.forceVia = a.w.alloc
+		a.applyBody(c, t, cargs, ctypes, args[i+off], res)
+		a.forceVia = old
+	}
+}
+
+// sharedSlots: a closure that something else uses too (it is called on, stored or handed on) may be run by code that
+// holds the data of the call's other arguments, so that data is written to what it captured -- but only to what the
+// call's code could have written: a variable that holds a plain value (a string, a number, a struct of those). A
+// variable that holds a pointer, map or slice (a handler's store, a config) is left alone, or everything read
+// through it would turn tainted. A closure that only
+// this call uses is run by the callee alone, which can hand it nothing but what the library supplies as parameters.
+func sharedSlots(mc *ssa.MakeClosure, c ssa.CallInstruction) []int {
+	shared := false
+	if refs := mc.Referrers(); refs != nil {
+		for _, r := range *refs {
+			if r != ssa.Instruction(c) {
+				shared = true
+			}
+		}
+	}
+	if !shared {
+		return nil
+	}
+	var slots []int
+	for j, b := range mc.Bindings {
+		t := b.Type()
+		switch b.(type) {
+		case *ssa.Alloc, *ssa.FreeVar: // a captured variable is a cell: what matters is what the variable holds
+			if pt, ok := types.Unalias(t).Underlying().(*types.Pointer); ok {
+				t = pt.Elem()
+			}
+		}
+		if !pointerish(t) {
+			slots = append(slots, j)
+		}
+	}
+	return slots
+}
+
 // ---- calls to functions without a body: the catalog ----
 
 // noBody applies a call without a body. The numeric results of a call the catalog knows are cleaned for good
 // (an integer parsed or counted from text); those of any other call are only cleaned as integer-typed values.
 func (a *fa) noBody(c ssa.CallInstruction, id calleeID, args []*Fact, argTypes []types.Type, res []*Fact) {
+	a.closureArgs(c, args)
 	tmp := make([]*Fact, len(res))
 	for i := range tmp {
 		tmp[i] = &Fact{}
 	}
 	matched := a.applyNoBody(c, id, args, argTypes, tmp)
+	a.followed = nil
 	rt := a.resTypes(c)
+	bound := a.resultBound(id)
 	for i, f := range tmp {
 		if matched && i < len(rt) && isNumericClean(rt[i]) {
 			f = f.cleaned(numericClean)
+		}
+		if bound != 0 && i < len(rt) && isNumericClean(rt[i]) {
+			f = f.cleaned(bound)
 		}
 		res[i].join(f)
 	}
@@ -536,7 +633,7 @@ func (a *fa) applySource(c ssa.CallInstruction, id calleeID, row tables.Row, arg
 }
 
 func (a *fa) applyIdentity(c ssa.CallInstruction, id calleeID, row tables.Row, args []*Fact, off int, res []*Fact) {
-	l := &Label{Origin: a.w.identityOrigin(row, id.api, c, a.fn), Stub: id.stub}
+	l := &Label{Origin: a.w.identityOrigin(row, id.api, c, a.fn), Stub: id.stub, Cleaned: a.w.baseClean()}
 	switch {
 	case row.Yields == "result" || row.Yields == "":
 		for i, t := range a.resTypes(c) {
@@ -559,7 +656,11 @@ func (a *fa) applyIdentity(c ssa.CallInstruction, id calleeID, row tables.Row, a
 
 func (a *fa) applySink(c ssa.CallInstruction, id calleeID, row tables.Row, args []*Fact, off int) {
 	bit := classBit(row.Class)
-	if bit == 0 {
+	if bit == 0 || a.w.alloc != (bit == bitAlloc) {
+		return // the main solve has no alloc sinks, the alloc solve has nothing else
+	}
+	if row.When == whenLimitArg {
+		a.applyLimitArg(c, id, row, args, off)
 		return
 	}
 	check := func(pos, disp int) {
@@ -567,6 +668,9 @@ func (a *fa) applySink(c ssa.CallInstruction, id calleeID, row tables.Row, args 
 			return
 		}
 		pt := a.w.sinkPoint(a.fn, c, row, bit, id.api, disp, pos, id.stub)
+		if bit == bitAlloc && pt.Val == nil {
+			pt.Val, _ = operandOf(c.Common(), pos)
+		}
 		a.checkSink(pt, args[pos])
 	}
 	for _, ai := range row.Args {
@@ -621,18 +725,46 @@ func (a *fa) propagate(c ssa.CallInstruction, id calleeID, args []*Fact, argType
 	for _, f := range args {
 		all.join(a.collapse(f))
 	}
-	all = a.restoreFor(all, argTypes).withFlags(false, id.stub)
-	// An unescape or decode gives back what its paired escape cleaned.
-	switch id.pkg {
-	case "html":
-		all = all.uncleaned(classesOf([]string{"xss_html", "xss_text_template", "xss_write"}))
-	case "net/url":
-		all = all.uncleaned(classesOf([]string{"ssrf", "redirect"}))
+	fin := func(x *Fact) *Fact {
+		x = a.restoreFor(x, argTypes).withFlags(false, id.stub)
+		// An unescape or decode gives back what its paired escape cleaned.
+		switch id.pkg {
+		case "html":
+			x = x.uncleaned(classesOf([]string{"xss_html", "xss_text_template", "xss_write"}))
+		case "net/url":
+			x = x.uncleaned(classesOf([]string{"ssrf", "redirect"}))
+		}
+		return x
 	}
-	a.flowInto(c, all, args, argTypes, res)
+	a.flowInto(c, fin(all), args, argTypes, res, fin)
 }
 
-func (a *fa) flowInto(c ssa.CallInstruction, all *Fact, args []*Fact, argTypes []types.Type, res []*Fact) {
+// followedAll is what a call without a body hands a closure that closureArgs applied as called: the data of the
+// call's other arguments, except what a global object holds. A global shared by handlers (a sync.Once, a mux)
+// keeps the data of every handler that used it, and that must not reach the variables this closure captured.
+func (a *fa) followedAll(args []*Fact, fin func(*Fact) *Fact) *Fact {
+	all := &Fact{}
+	for _, f := range args {
+		if pointsToGlobal(f) {
+			continue
+		}
+		all.join(a.collapse(f))
+	}
+	return fin(all)
+}
+
+func pointsToGlobal(f *Fact) bool {
+	for _, s := range f.P {
+		for loc := range s {
+			if loc.O.kind == objGlobal {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *fa) flowInto(c ssa.CallInstruction, all *Fact, args []*Fact, argTypes []types.Type, res []*Fact, fin func(*Fact) *Fact) {
 	rts := a.resTypes(c)
 	for i, r := range res {
 		r.join(all)
@@ -647,17 +779,36 @@ func (a *fa) flowInto(c ssa.CallInstruction, all *Fact, args []*Fact, argTypes [
 		if i >= len(argTypes) {
 			continue
 		}
+		put := all
+		if slots, ok := a.followed[i]; ok {
+			// a closure that was applied as called (closureArgs) gets what the other arguments hold, but not
+			// what a global object holds (a shared sync.Once keeps the data of every handler), and only in the
+			// captured variables sharedSlots names
+			if len(slots) == 0 {
+				continue
+			}
+			put = a.followedAll(args, fin)
+			if put.empty() {
+				continue
+			}
+			for _, loc := range f.P[""].sorted() {
+				for _, j := range slots {
+					a.storeFact(Loc{loc.O, joinPath(loc.Path, "fv"+strconv.Itoa(j))}, put)
+				}
+			}
+			continue
+		}
 		if pointerish(argTypes[i]) {
 			// A pointer whose target is unknown is skipped: nothing could read the store back.
 			for _, loc := range f.P[""].sorted() {
-				a.storeFact(loc, all)
+				a.storeFact(loc, put)
 			}
 			continue
 		}
 		// A struct passed by value shares what its pointer fields point at.
 		for _, q := range f.ptrPaths() {
 			for _, loc := range f.P[q].sorted() {
-				a.storeFact(loc, all)
+				a.storeFact(loc, put)
 			}
 		}
 	}
@@ -689,7 +840,7 @@ func (a *fa) unknownEffect(c ssa.CallInstruction, stub bool, args []*Fact, argTy
 	for _, f := range args {
 		all.join(a.collapse(f))
 	}
-	a.flowInto(c, a.restoreFor(all, argTypes).withFlags(true, stub), args, argTypes, res)
+	a.flowInto(c, a.restoreFor(all, argTypes).withFlags(true, stub), args, argTypes, res, func(x *Fact) *Fact { return a.restoreFor(x, argTypes).withFlags(true, stub) })
 }
 
 // restoreFor undoes the soft cleaning of integer-typed data that goes through a call that could turn it back

@@ -1,5 +1,5 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "calls": [],
   "composites": [],
   "compares": [],
@@ -27,7 +27,7 @@
      "middleware": [
        {"name": "AuthRequired", "function": "app.AuthRequired", "import_path": null,
         "symbol": null, "resolution": "type", "behaviour": "denies",
-        "reads_credentials": true, "reason": null, "file": "main.go", "line": 11}
+        "reads_credentials": true, "fail_open": null, "reason": null, "file": "main.go", "line": 11}
      ],
      "complete": true, "seq": null, "file": "main.go", "line": 11, "resolution": "type"}
   ],
@@ -37,7 +37,7 @@
      "middleware": [
        {"name": "RateLimit", "function": null,
         "import_path": "example.test/ratelimit", "symbol": "RateLimit",
-        "resolution": "name", "behaviour": null, "reads_credentials": false,
+        "resolution": "name", "behaviour": null, "reads_credentials": false, "fail_open": null,
         "reason": null, "file": "main.go", "line": 12}
      ],
      "seq": 1, "file": "main.go", "line": 12, "resolution": "type",

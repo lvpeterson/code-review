@@ -110,6 +110,9 @@ func Emit(r *ssair.Result, res *Result, t *tables.Tables) []facts.Flow {
 			Class: f.Class, Source: f.Source, Sink: f.Sink, Hops: hops, Resolution: f.Resolution,
 			ViaUnknown: f.ViaUnknown || d.via,
 		}
+		if d.detail == "" {
+			d.detail = f.Detail
+		}
 		if d.detail != "" {
 			s := d.detail
 			ff.Detail = &s

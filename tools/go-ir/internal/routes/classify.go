@@ -46,6 +46,7 @@ func (s *scan) classifyRef(ref *mwRef, body *ast.BlockStmt, fn *types.Func, pi *
 	b := res.Behaviour
 	ref.Behaviour = &b
 	ref.ReadsCredentials = res.ReadsCredentials
+	ref.FailOpen = res.FailOpen
 	if res.Reason != "" {
 		r := res.Reason
 		ref.Reason = &r

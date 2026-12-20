@@ -23,7 +23,7 @@ func hermetic(t *testing.T) {
 }
 
 // extraCalls are watch.calls rows a test adds to the catalog (method rows, which the shipped catalog
-// does not have yet); loadTables reads them and the test clears them.
+// does not have yet); loadTables reads them instead of the shipped rows and the test clears them.
 var extraCalls []map[string]any
 
 func loadTables(t *testing.T) *tables.Tables {
@@ -39,7 +39,7 @@ func loadTables(t *testing.T) *tables.Tables {
 			t.Fatal(err)
 		}
 		w := doc["watch"].(map[string]any)
-		rows := w["calls"].([]any)
+		rows := []any{} // only the test's rows: the shipped table grows with every rule
 		for _, r := range extraCalls {
 			rows = append(rows, r)
 		}

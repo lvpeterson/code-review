@@ -14,16 +14,18 @@ import (
 // package-level name); Name is exact. Only propagators use "*" (package-wide). Argument indexes are
 // 0-based and exclude the receiver; -1 means every variadic argument.
 type Taint struct {
-	Sources     []Row                                  `json:"sources"`
-	Sinks       []Row                                  `json:"sinks"`
-	Conversions []Row                                  `json:"conversions"`
-	Sanitizers  []Row                                  `json:"sanitizers"`
-	Propagators []Row                                  `json:"propagators"`
-	Identity    []Row                                  `json:"identity"`
-	DataAccess  DataAccess                             `json:"data_access"`
-	Persist     []Row                                  `json:"persist"`
-	Serializers []Row                                  `json:"serializers"`
-	index       map[string]map[string]map[rowKey][]int // section -> import path -> matcher -> row numbers, in file order
+	Sources     []Row      `json:"sources"`
+	Sinks       []Row      `json:"sinks"`
+	Conversions []Row      `json:"conversions"`
+	Sanitizers  []Row      `json:"sanitizers"`
+	Propagators []Row      `json:"propagators"`
+	Identity    []Row      `json:"identity"`
+	DataAccess  DataAccess `json:"data_access"`
+	Persist     []Row      `json:"persist"`
+	Serializers []Row      `json:"serializers"`
+	// AllocMaxBound is the largest constant that counts as an upper bound for the alloc class (GO-RES-004).
+	AllocMaxBound int                                    `json:"alloc_max_bound"`
+	index         map[string]map[string]map[rowKey][]int // section -> import path -> matcher -> row numbers, in file order
 }
 
 // DataAccess lists the object_id sinks and the repository method name prefixes.
@@ -51,6 +53,9 @@ type Row struct {
 	WriterArg   *int   `json:"writer_arg"`
 	TargetArg   *int   `json:"target_arg"`
 	RecvTainted bool   `json:"recv_tainted"`
+	// QueryArg (sinks with when limit_arg): the argument that holds the constant SQL text; args names the variadic
+	// parameter whose element at a LIMIT placeholder is the sink.
+	QueryArg *int `json:"query_arg"`
 
 	// sanitizers
 	Result *int     `json:"result"`

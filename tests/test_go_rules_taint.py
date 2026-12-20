@@ -1,4 +1,4 @@
-"""GO taint rules (GO-INJ, GO-XSS, GO-PATH, GO-REDIR, GO-SSRF, GO-LOG, GO-DESER, GO-CONSUME)."""
+"""GO taint rules (GO-INJ, GO-XSS, GO-PATH, GO-REDIR, GO-SSRF, GO-LOG, GO-DESER, GO-CONSUME, GO-RES-004)."""
 import pytest
 
 from core.models import Route
@@ -47,7 +47,7 @@ def run(tmp_path, fw="gin"):
 
 
 def taint(res, prefix=None):
-    p = ("GO-INJ", "GO-XSS", "GO-PATH", "GO-REDIR", "GO-SSRF", "GO-LOG", "GO-DESER", "GO-CONSUME")
+    p = ("GO-INJ", "GO-XSS", "GO-PATH", "GO-REDIR", "GO-SSRF", "GO-LOG", "GO-DESER", "GO-CONSUME", "GO-RES-004")
     return [f for f in res.findings if f.check_id.startswith(prefix or p)]
 
 
@@ -58,6 +58,7 @@ TABLE = [
     ("xss_text_template", "GO-XSS-002", "high"), ("xss_write", "GO-XSS-003", "medium"),
     ("path", "GO-PATH-001", "high"), ("redirect", "GO-REDIR-001", "medium"),
     ("ssrf", "GO-SSRF-001", "high"), ("log", "GO-LOG-001", "low"), ("deser", "GO-DESER-001", "medium"),
+    ("alloc", "GO-RES-004", "medium"),
 ]
 
 
@@ -75,6 +76,7 @@ OWASP = {
     "GO-PATH": ("A01", "A01", None, None), "GO-REDIR": ("A01", "A01", None, None),
     "GO-SSRF": ("A01", "A10", "API7", "always"), "GO-DESER": ("A08", "A08", None, None),
     "GO-CONSUME": ("A08", "A08", "API10", "always"), "GO-LOG": ("A09", "A09", None, None),
+    "GO-RES": ("A06", "A04", "API4", "api_surface"),
 }
 
 
@@ -172,7 +174,7 @@ def test_outbound_mapped_classes_give_consume(tmp_path, cls):
 
 
 @pytest.mark.parametrize("cls", ["xss_html", "xss_write", "ssrf", "log", "deser", "nosql", "ldap",
-                                 "xss_text_template", "object_id", "model_write"])
+                                 "xss_text_template", "object_id", "model_write", "alloc"])
 def test_outbound_other_classes_give_nothing(tmp_path, cls):
     m = install(tmp_path, [flow(cls, kind="outbound")])
     assert taint(run(tmp_path)) == []
@@ -188,6 +190,53 @@ def test_outbound_never_hides_a_request_flow_at_the_same_sink(tmp_path):
 def test_outbound_other_class_never_hides_request_flow(tmp_path):
     install(tmp_path, [flow("log", kind="outbound", src_line=5), flow("log", src_line=10)])
     assert [x.check_id for x in taint(run(tmp_path))] == ["GO-LOG-001"]
+
+
+# -- alloc (GO-RES-004) ---------------------------------------------------------------
+
+def test_alloc_flow_text_names_the_number_and_the_missing_bound(tmp_path):
+    install(tmp_path, [flow("alloc", sink_api="make", sink_line=21)])
+    [x] = taint(run(tmp_path))
+    assert (x.check_id, x.severity, x.confidence) == ("GO-RES-004", "medium", None)
+    assert "request value" in x.description and "allocation size or a query limit" in x.description
+    assert "no upper bound" in x.description and "make at main.go:21" in x.description
+    assert (x.file, x.line) == ("main.go", 21)
+
+
+@pytest.mark.parametrize("kw", [{"resolution": "name"}, {"via_unknown": True}])
+def test_alloc_flow_is_review_when_the_sink_or_the_bound_is_not_proven(tmp_path, kw):
+    install(tmp_path, [flow("alloc", sink_api="make", **kw)])
+    [x] = taint(run(tmp_path))
+    assert x.check_id == "GO-RES-004" and x.confidence == "REVIEW" and "REVIEW" in x.description
+
+
+@pytest.mark.parametrize("detail, words", [
+    ("alloc_bound_seen", "a limit check was seen for this value but it was not proven"),
+    ("alloc_bound_large:2147483647", "larger than the accepted maximum (2147483647)"),
+    ("alloc_negative_limit", "only the lower bound is missing"),
+])
+def test_alloc_flow_with_a_seen_check_is_low_review_and_does_not_say_no_upper_bound(tmp_path, detail, words):
+    install(tmp_path, [flow("alloc", sink_api="make", detail=detail, via_unknown=True)])
+    [x] = taint(run(tmp_path))
+    assert (x.check_id, x.severity, x.confidence) == ("GO-RES-004", "low", "REVIEW")
+    assert "no upper bound" not in x.description and words in x.description, x.description
+
+
+def test_every_flow_of_the_degraded_front_end_is_review_for_alloc(tmp_path):
+    install(tmp_path, [flow("alloc", sink_api="make", resolution="name")], degraded="front end only")
+    [x] = taint(run(tmp_path))
+    assert x.confidence == "REVIEW"
+
+
+def test_a_number_read_from_an_outbound_call_is_not_an_unbounded_request_value(tmp_path):
+    install(tmp_path, [flow("alloc", kind="outbound", sink_api="make")])
+    assert taint(run(tmp_path)) == []
+
+
+def test_alloc_is_a_known_class_and_adds_no_note(tmp_path):
+    m = install(tmp_path, [flow("alloc", sink_api="make")])
+    res = run(tmp_path)
+    assert not any("unknown flow class" in n for n in res.notes + m.notes)
 
 
 # -- Task 12 classes and unknown classes -----------------------------------------

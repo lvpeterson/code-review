@@ -124,6 +124,11 @@
       "class": "redirect",
       "file": "fiberapp/handlers.go",
       "line": 37
+    },
+    {
+      "class": "sql",
+      "file": "nethttp/once.go",
+      "line": 22
     }
   ],
   "degraded_misses": [],
