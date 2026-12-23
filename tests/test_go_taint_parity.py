@@ -188,7 +188,13 @@ def test_front_end_finds_every_expected_sink_or_lists_the_miss(app, runs):
 def test_every_degraded_finding_is_review_and_name_resolved(app, runs):
     r = runs[app]
     assert r.dfindings
-    assert not [(f.check_id, f.file, f.line) for f in r.dfindings if f.confidence != "REVIEW"]
+    # GO-SCA rules read go.mod, go.sum and build files as text: nothing in them depends on the front end, so a degraded
+    # run must give exactly what a full one gives (and may be definite)
+    assert not [(f.check_id, f.file, f.line) for f in r.dfindings
+                if f.confidence != "REVIEW" and not f.check_id.startswith("GO-SCA-")]
+    sca = [sorted((f.check_id, f.file, f.line, f.severity, str(f.confidence)) for f in fs if f.check_id.startswith("GO-SCA-"))
+           for fs in (r.findings, r.dfindings)]
+    assert sca[0] == sca[1]
     assert all(f.resolution == "name" for f in r.dmodel.facts.flows), \
         "the front end has no types: a flow it emits is never type-resolved"
 

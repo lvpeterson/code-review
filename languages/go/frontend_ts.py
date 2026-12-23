@@ -21,7 +21,7 @@ from tree_sitter import Language, Node, Parser
 
 from core.bodyscan import extract_request_field_names
 from languages.go.files import is_skipped, iter_go_files, iter_go_mods
-from languages.go.frontend_classify import _classify_handler, _classify_middleware
+from languages.go.frontend_classify import PkgFuncs, _classify_handler, _classify_middleware
 from languages.go.frontend_common import (_assign_pairs, _bare, _imports, _is_generated, _line,
                                           _parse_gomod, _params, _str, _t, _walk)
 from languages.go.frontend_flow import after_early_exit
@@ -121,7 +121,7 @@ def _index_functions(files: list[_File]) -> _Table:
                     "body": _t(node),
                 }
                 tbl.nodes[fid] = (node, f)
-                tbl.siblings.setdefault(f.pkg, {}).setdefault(name, node)
+                tbl.siblings.setdefault(f.pkg, PkgFuncs()).setdefault(name, node)
                 if recv:
                     tbl.methods.setdefault(f.pkg, {}).setdefault(name, []).append(fid)
                 else:

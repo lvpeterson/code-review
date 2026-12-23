@@ -8,7 +8,7 @@ from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.registry import register
 from languages.go import (rules_auth, rules_config, rules_crypto, rules_errors, rules_flows, rules_inventory,
-                          rules_object, rules_session, rules_taint)
+                          rules_object, rules_sca, rules_session, rules_taint)
 from languages.go.auth import AuthVerdict, resolve
 from languages.go.facts import RouteFact
 from languages.go.model import GoModel, get_model
@@ -18,7 +18,7 @@ from languages.go.tables import load_tables
 # Each later rule module appends its ``check_project(model) -> list[Finding]``.
 PROJECT_CHECKS: list[Callable[[GoModel], list[Finding]]] = [
     rules_crypto.check_project, rules_session.check_project, rules_config.check_project,
-    rules_errors.check_project, rules_inventory.check_project]
+    rules_errors.check_project, rules_inventory.check_project, rules_sca.check_project]
 WATCH_FAILED = "watch facts failed"
 FRAMEWORKS = ("net_http", "gin", "echo", "chi", "gorilla_mux", "fiber", "grpc")
 
@@ -104,6 +104,8 @@ class GoConfigAnalyzer(BaseFrameworkAnalyzer):
         # With no route analyzer to carry the model notes, this result must.
         result.notes = list(model.notes) if not model.cache.get("enumerated") else [
             n for n in model.notes if n.startswith(WATCH_FAILED)]
+        # Once per scan: the table-date note and the module parser's notes belong to this project-wide analyzer.
+        result.notes += rules_sca.notes(model)
         result.degraded = model.degraded
         return result
 
