@@ -347,13 +347,13 @@ def _sca001_module(m: gomod.GoModule, table: dict, out: dict, unmaintained: dict
                     rows, m.rel, q.line, bad))
             unmaint(q.path, q, m.rel, q.line)
             continue
-        where = f"{rep.file or m.rel}:{rep.line}"
+        rep_at = f"{rep.file or m.rel}:{rep.line}"
         if rep.new == q.path and rep.new_version:
             reasons = _uncertain(m) + ([] if rep.file in ("", m.rel) else [f"the replace comes from {rep.file}"])
             rows, bad = _rows_for(table, q.path, rep.new_version)
             if rows:
                 out.setdefault((m.rel, q.path), []).append(_Hit(
-                    q.path, rep.new_version, f"the replace at {where}",
+                    q.path, rep.new_version, f"the replace at {rep_at}",
                     ([f"the version `{rep.new_version}` cannot be compared"] if bad else []) + reasons,
                     rows, rep.file or m.rel, rep.line, bad))
             unmaint(q.path, q, m.rel, q.line)
@@ -365,13 +365,13 @@ def _sca001_module(m: gomod.GoModule, table: dict, out: dict, unmaintained: dict
             kind = "a local path" if rep.is_local else "another module"
             out.setdefault((m.rel, q.path), []).append(_Hit(
                 q.path, q.version, "the require line",
-                [f"the module is replaced by {kind} (`{target}`, {where}), so the code built may or may not carry the flaw"],
+                [f"the module is replaced by {kind} (`{target}`, {rep_at}), so the code built may or may not carry the flaw"],
                 rows, rep.file or m.rel, rep.line, bad))
         if not rep.is_local and rep.new_version:
             rows, bad = _rows_for(table, rep.new, rep.new_version)
             if rows:
                 out.setdefault((m.rel, rep.new), []).append(_Hit(
-                    rep.new, rep.new_version, f"the replace at {where}",
+                    rep.new, rep.new_version, f"the replace at {rep_at}",
                     ([f"the version `{rep.new_version}` cannot be compared"] if bad else []) + _uncertain(m),
                     rows, rep.file or m.rel, rep.line, bad))
             unmaint(rep.new, q, rep.file or m.rel, rep.line)

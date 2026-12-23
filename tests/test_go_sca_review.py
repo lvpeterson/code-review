@@ -246,3 +246,16 @@ def test_a_broken_checksum_file_gives_a_few_notes_and_a_count(tmp_path):
     _mods, notes = gomod.read_modules(tmp_path)
     mine = [n for n in notes if n.startswith("go.sum")]
     assert len(mine) == 6 and "4995 more" in mine[-1], mine
+
+
+@pytest.mark.parametrize("target", ["./other", "example.org/other v1.0.1", "example.org/fork v1.0.1"])
+@pytest.mark.parametrize("vendor", [False, True])
+def test_a_replace_does_not_stop_the_go_sum_and_vendor_checks(tmp_path, target, vendor):
+    """The crash needed both in one module: a required module with a replace, and a hit that no require line names."""
+    _go(tmp_path, requires=f"\nrequire example.org/other v1.0.0\n\nreplace example.org/other => {target}\n",
+        sum_="example.org/other v1.0.0 h1:x=\n" + ("" if vendor else "example.org/lib v1.3.0 h1:abc=\n"))
+    if vendor:
+        _w(tmp_path, "vendor/modules.txt", "# example.org/other v1.0.0\nexample.org/other\n# example.org/lib v1.3.0\nexample.org/lib\n")
+    f, notes = _sca(tmp_path, "GO-SCA-001")
+    assert [(x.file, x.line) for x in f] == [("vendor/modules.txt", 3) if vendor else ("go.sum", 2)]
+    assert not [n for n in notes if "rule failed" in n]
