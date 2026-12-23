@@ -163,7 +163,9 @@ def _fail_open_findings(model: GoModel, frameworks: set | None, own_unknown: boo
                 f"{ref.name} rejects some requests but also calls next on an error branch, or after a deny "
                 "call with no return. The failing call was not proven to be a token parse or session lookup "
                 "(it may be a project helper, a cookie or Basic auth presence read, or a deny with no return "
-                "outside an error branch), so check what it verifies. A cookie or header that is only read "
+                "outside an error branch), or the error branch calls something that may stop the request itself "
+                "(a function of another module that gets the context, a function field, a panic or exit), so "
+                "check what it verifies and whether that call stops the chain. A cookie or header that is only read "
                 "to set an optional login is often deliberate; if the call does verify a credential, the "
                 "request is let through when it fails."
             )

@@ -68,6 +68,28 @@ outbound call reaches a SQL, command, path, redirect or template sink). A flow i
 by name, passes through a call that could not be analysed, has an unproven source, an unknown content type,
 or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 and IDOR-001 are gone from Go.
 
+- **GO-SSRF-001 and whole requests** -- where `Client.Do` or `Transport.RoundTrip` sends a `*http.Request` is decided by its
+  URL and Host alone. `http.NewRequest*` keeps the method, body and context apart from the URL, `WithContext` and `Clone`
+  keep the parts of the request they copy, and data that is only in the body, method, context or a header field is no
+  SSRF. Data in the URL or Host stays definite, also when it is written later (`req.URL.Host = x`, through an alias too) or
+  is in the body as well. When the parts may be mixed again the flow is `REVIEW`: the request was given to a function
+  whose body is not in the program, or it sits so deep in a struct (3 steps or more) that the part is lost. A body that
+  is read back and used as a URL is a normal flow. A later write to the path or query of a request that the same function
+  built is not reported (as before); in a function that gets the request it is. The front end keeps the parts apart
+  only for a request the same function builds with `http.NewRequest*`; one that is also kept in another variable or a
+  field, written as `&http.Request{...}` or given to a function together with other request data stays `REVIEW`.
+  A request that came back from a function (`req := build(body)`, `req = withAuth(req)`) is followed when the function
+  that got it writes to its URL itself (`req.URL.Host = x`, `*req.URL = *u`, `u := req.URL; u.Host = x`).
+  Known gaps:
+  - verify by hand (helper, a definite finding on body-only data): `req.Body = x` set by hand on a request that sits 3 steps
+    or more deep in a struct.
+  - silent (helper): the URL of a request that came back from a function is changed by another function that gets only the
+    URL (`setURL(req.URL, x)`), or the request came back inside a struct (`j := newJob(); j.req.URL.Host = x`).
+  - silent (both producers): the URL is changed through the result of a function that returns it
+    (`urlOf(req).Host = x`); the front end reports it when the request itself came back from a function.
+  - silent (front end): with `http.NewRequest*` in the same function and no request data in the body, a change of the URL
+    through an alias (`u := req.URL; u.Host = x`) or in another function (`setHost(req, x)`).
+
 - **GO-RES-004** (medium, low where a limit check was seen; Web 2025 / 2021 / API: A06 / A04 / API4, API tag on an API
   surface) -- a request number is used as a query limit or an allocation size that is not proven small (flow class
   `alloc`). Sinks: gorm `Limit`, mongo `SetLimit` (`FindOptions`, `CountOptions` and their builders), squirrel `Limit`,
@@ -579,6 +601,14 @@ vocabulary later rules reuse.
   is `unknown`, not `never_denies`. A plain return that is not on an error or credential branch (a skip for `OPTIONS` or a
   public path) gives no definite finding. net/http, chi, echo, fiber and gorilla are unchanged: there a return without
   next stops the request. The classification itself and every other rule are unchanged.
+  In a gin error branch with no `return` the proof also ends (`null`, a medium `REVIEW`, never silent) at a call that may
+  stop the chain: the context, or a value made from it (`g := lib.Wrap(c)`), given to a function whose body is not in the
+  program (`lib.Fail(c)`, and so also `lib.Log(c, err)`), a function value whose body is not known (a field `d.fail()`, a map
+  element, a package variable, a parameter, directly or inside a project function), a function that may stop it given as
+  an argument (`once.Do(d.fail)`, `lib.Run(die)`), or `log.Fatal*`, `log.Panic*` and
+  `os.Exit`. The branch is the body of the `if`, its `else`, or the rest of the block after an `if err == nil` that always
+  returns. A branch with no such call stays definite, and so does one that called next first or that
+  gives the context only to the standard library (`slog.ErrorContext(c, ...)`).
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
   - silent: a parse or session error assigned to `_`; an error tested in a
@@ -600,8 +630,12 @@ vocabulary later rules reuse.
     (`if stale(tok) { return }`); a type switch on the error (`switch err.(type) { case *x: return }`); a `select` case
     that only returns (a timeout); a 401 or 403 abort on `c.Copy()` or in a new goroutine, which stops nothing;
     `if lib.Check(c) { c.Next(); return }` that falls off the end when `Check` does not abort.
-  - verify by hand (gin, both producers, a definite GO-ERR-004 on correct code): an error branch with no `return` that
-    stops the chain only through a function in another module, a field (`d.fail()`), or `log.Panic`/`log.Fatal`.
+  - verify by hand (gin, both producers, a definite GO-ERR-004 on correct code): a chain that is stopped only after the
+    error branch (`if err != nil { c.Set("err", err) }` and then `lib.Finish(c)`), or in the branch by a function of another
+    module or an interface method that gets neither the context nor a value made from it (`lib.Die(err)`). Front end only
+    (already `REVIEW`, high): a function variable of another package (`hooks.Fail()`).
+  - verify by hand (net/http, chi, echo, fiber, a definite GO-ERR-004 on correct code): an error branch with no `return`
+    that ends in `log.Panic*` or `log.Fatal*`.
 - **GO-LOG-002** (medium) -- a log call with an argument whose names include a secret token (`password`, `token`,
   `secret`, `cookie`, `authorization`, ...), unless the last token of that name is `length`, `len`, `count`, `hash`,
   `valid`, `ok`, `set`, `id`, `ids`, `type`, `kind`, `name`, `exp`, `expiry`, `expires`, `at` or `url`. A call named
