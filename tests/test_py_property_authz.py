@@ -1058,3 +1058,17 @@ def test_common_read_only_view_under_users_is_clean(tmp_path, body):
     _users_view(tmp_path, "user_detail", body, [], extra=(
         "import logging\nfrom django.shortcuts import get_object_or_404, render\n"
         "from django.http import HttpResponse, JsonResponse\nlogger = logging.getLogger(__name__)\n"))
+
+
+@pytest.mark.parametrize("deco,ret", [
+    (", response_model=Optional[Out]", ""), ("", " -> Optional[Out]"), (", response_model=Union[Out, None]", ""),
+    (", response_model=Sequence[Out]", ""), (", response_model=Optional[List[Out]]", "")])
+def test_typing_wrapped_response_models_filter(tmp_path, deco, ret):
+    typing = "from typing import List, Optional, Sequence, Union\n"
+    _expect(tmp_path, "fastapi", _get("return s.get(User, uid)", deco=deco, ret=ret, extra=typing), EXPOSE)
+
+
+def test_typing_wrapped_leaky_response_model_still_reports(tmp_path):
+    typing = "from typing import Optional\n"
+    _expect(tmp_path, "fastapi", _get("return s.get(User, uid)", deco=", response_model=Optional[Leaky]",
+                                      extra=typing), EXPOSE, HIGH)

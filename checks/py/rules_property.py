@@ -1377,7 +1377,7 @@ _SCALARS = frozenset({"str", "int", "float", "bool", "bytes", "None", "UUID", "d
 _UNFILTERED = frozenset({"dict", "Dict", "Any", "object", "Mapping"})
 _WRAPPERS = frozenset({"Optional", "Union", "list", "List", "Sequence", "Iterable", "set", "Set", "tuple", "Tuple",
                        "Annotated"})
-_WRAPPERS = frozenset({"list", "tuple", "sorted"})
+_CALL_WRAPPERS = frozenset({"list", "tuple", "sorted"})
 
 
 def _own_view(node) -> bool:
@@ -1490,7 +1490,7 @@ class _Types:
         module = frame.fn.module
         recv = func.value if isinstance(func, ast.Attribute) else None
         args = list(call.args) + [k.value for k in call.keywords]
-        if isinstance(func, ast.Name) and func.id in _WRAPPERS and self.project.binding(module, func.id) is None:
+        if isinstance(func, ast.Name) and func.id in _CALL_WRAPPERS and self.project.binding(module, func.id) is None:
             return self._all(frame, call.args[:1])
         if leaf in ("get_object", "get_queryset") and _own_view(recv):
             found: set = set()
