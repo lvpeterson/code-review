@@ -317,6 +317,16 @@ GIN_MORE.update({
     "validFlagAny": ("", "found := false\n\t" + _if("validTok(raw)", "found = true") + "\n\t" + _if('raw == "x"', "found = true") + "\n\t" + _if("!found", DENY) + UNUSED, OPEN),
     "validRoleOnly": ("", _if("!validRole(raw)", DENY) + "\n\t" + VALID + UNUSED, OPEN),
     "validFlagAddr": ("", "found := false\n\tsetFlag(&found)\n\t" + _if("validTok(raw)", "found = true") + "\n\t" + _if("!found", DENY) + UNUSED, OPEN),
+    "validBearer": ("", _if("raw[:6] != bearer", DENY) + "\n\t" + VALID + UNUSED, OPEN),
+    "validKeyID": ("", _if("raw != signingKey.ID", DENY) + "\n\t" + VALID + UNUSED, OPEN),
+    "validType": ("", "typ := raw[:6]\n\t" + _if("typ != accessToken", DENY) + "\n\t" + VALID + UNUSED, OPEN),
+    "validDecode": ("", "sig, derr := unhex(raw)\n\t" + _if("derr != nil", DENY) + "\n\t" + _if("!hmac.Equal([]byte(sig), []byte(raw))", LOGRAW) + UNUSED, OPEN),
+    "validFetchKey": ("", "key, kerr := fetchKey(raw)\n\t" + _if("kerr != nil", DENY) + "\n\t" + _if("!validTok(raw + key)", LOGRAW) + UNUSED, OPEN),
+    # a second way to log in, and what the found user may do
+    "okKeyOrSession": ("", _if("validTok(raw)", SETU, ' else if u, ok := sessions[raw]; ok {\n\t\tc.Set("u", u)\n\t} else {\n\t\t' + DENY + "\n\t}") + UNUSED, DENIES),
+    "okKeyOrFind": ("", _if("!validTok(raw)", "usr, uerr := findUser(raw)\n\t\t" + _if("uerr != nil", DENY) + '\n\t\tc.Set("u", usr)') + UNUSED, DENIES),
+    "okKeyOrCookie": ("", _if("!validTok(raw)", 'ck, cerr := c.Cookie("s")\n\t\t' + _if("cerr != nil", DENY) + "\n\t\t" + _if("_, ok := sessions[ck]; !ok", DENY)) + UNUSED, DENIES),
+    "okFindAllowed": ("", "usr, uerr := findUser(raw)\n\t" + _if("uerr != nil", DENY) + "\n\t" + _if("allowed(usr)", SETU) + UNUSED, DENIES),
     # a flag that is set only where a check held
     "okFlagLoop": ("", 'found := false\n\tfor _, k := range []string{"a", "b"} {\n\t\t' + _if("subtle.ConstantTimeCompare([]byte(raw), []byte(k)) == 1", "found = true\n\t\tbreak") + "\n\t}\n\t" + _if("!found", DENY) + UNUSED, DENIES),
     "okFlagGuard": ("", 'found := false\n\tfor _, k := range []string{"a", "b"} {\n\t\t' + _if("!validTok(raw + k)", "continue") + "\n\t\tfound = true\n\t\tbreak\n\t}\n\t" + _if("!found", DENY) + UNUSED, DENIES),
@@ -351,6 +361,12 @@ var account = "root"
 func findUser(name string) (string, error) { return name, nil }
 func setFlag(p *bool) { *p = true }
 func validRole(s string) bool { return s != "" }
+const bearer = "Bearer"
+const accessToken = "access"
+var signingKey = struct{ ID string }{"k1"}
+func unhex(s string) (string, error) { return s, nil }
+func fetchKey(s string) (string, error) { return s, nil }
+func allowed(u string) bool { return u != "" }
 func validEmail(s string) bool { return s != "" }
 func validTok(s string) bool { return s != "" }
 func keep(b bool) bool { return b }

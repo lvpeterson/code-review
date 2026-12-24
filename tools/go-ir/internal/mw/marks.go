@@ -202,13 +202,15 @@ func sameNames(a, b map[string]bool) bool {
 	return true
 }
 
-// left gives the states after an if or switch. Where a mark was set only matters inside, so equal ones become one; when
+// left gives the states after the if or switch s (nil: a loop). Where s set a mark only matters inside, so equal ones become one; when
 // there are still very many, a marked path counts as an error path, which bounds the work.
-func (a *analyzer) left(states []state) []state {
+func (a *analyzer) left(states []state, s ast.Stmt) []state {
 	out := mapStates(states, func(q state) state {
 		ei := ""
 		for _, m := range a.marksOf(q.ei) {
-			m.s, m.body = nil, token.NoPos
+			if m.s == nil || (s != nil && m.s.Pos() >= s.Pos()) { // else it was set by an if around s
+				m.s, m.body = nil, token.NoPos
+			}
 			ei = addMark(ei, a.addErrMark(m))
 		}
 		q.ei = ei
@@ -534,9 +536,14 @@ var (
 	accountRE = regexp.MustCompile(`(?i)^(?:find|get|load|lookup|fetch|query|select|read)\w*(?:user|account|member|client|customer|principal|byname|byusername|byemail|bylogin|byid)s?$`)
 	// a test of such a name is about what the user may do or what a value looks like, not about the credential
 	roleRE = regexp.MustCompile(`(?i)role|permission|scope`)
-	manyRE = regexp.MustCompile(`\b(?:len|Count|Index)\(`)
+	softRE = regexp.MustCompile(`(?i)role|permission|scope|allowed|authoriz|\.\w*verified$`)
+	// a call of which no error says that the credential is good, and names that say otherwise
+	verifyRE     = regexp.MustCompile(`(?i)verif|valid|authentic|log_?in|sign_?in|session|introspect|compare|(?:parse|check|decrypt|open)\w*(?:token|jwt|claims|password|passwd|credentials?|signature)`)
+	unverifiedRE = regexp.MustCompile(`(?i)unverified|format|rate|limit|csrf|email|origin|syntax`)
+	typeWord     = regexp.MustCompile(`^(?:typ|type|kind|use|alg|scheme|kid)$`)
+	manyRE       = regexp.MustCompile(`\b(?:len|Count|Index)\(`)
 	// the last word of the name of a value that only the owner of the credential knows
-	secretWord = regexp.MustCompile(`^(?:secrets?|keys?|tokens?|tok|password|passwd|pass|pwd|psk|apikey|hash|digest|sig|signature|mac|hmac|credentials?|bearer)$`)
+	secretWord = regexp.MustCompile(`^(?:secrets?|keys?|tokens?|tok|password|passwd|pass|pwd|psk|apikey|hash|digest|sig|signature|mac|hmac|credentials?)$`)
 	checkRE    = regexp.MustCompile(`(?i)valid|verif|check|claims|session|user|authentic|authoriz`)
 )
 
@@ -560,6 +567,25 @@ func (a *analyzer) fromCred(x ast.Expr) bool {
 	return a.readsRequest(l) && a.readsCred(l)
 }
 
+// verifies: name, at pos, is the error of a call that checks the credential: a row of auth_lookups, or one named so.
+func (a *analyzer) verifies(name string, pos token.Pos) bool {
+	callee := a.calleeOf(name, pos)
+	if callee == "" || unverifiedRE.MatchString(callee) || accountRE.MatchString(callee) || a.onlyRead(name, pos) {
+		return false
+	}
+	v, _ := a.lastSet(name, pos)
+	call := v.rhs[0].(*ast.CallExpr)
+	if a.isLookupCall(call) || verifyRE.MatchString(callee) {
+		return true
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || (callee != "Parse" && callee != "ParseWithClaims" && callee != "ParseSigned") {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return !ok || a.imports[id.Name] == ""
+}
+
 // held: does the test e, having this value, show that the credential is good? A validity test, the credential compared
 // with a secret, or no error of a call that checks it (not one that only reads it or finds the account).
 func (a *analyzer) held(e ast.Expr, value bool) bool {
@@ -577,8 +603,7 @@ func (a *analyzer) held(e ast.Expr, value bool) bool {
 	text := a.fd.text(e)
 	for _, m := range nilCmps(text) {
 		if a.nilLeaf(m.name)(e, value) {
-			return a.isErrVar(m.name, e.Pos(), a.readsRequest([]ast.Expr{e})) && !a.onlyRead(m.name, e.Pos()) &&
-				!accountRE.MatchString(a.calleeOf(m.name, e.Pos()))
+			return a.isErrVar(m.name, e.Pos(), a.readsRequest([]ast.Expr{e})) && a.verifies(m.name, e.Pos())
 		}
 	}
 	if (x.Op != token.EQL && x.Op != token.NEQ) || (x.Op == token.EQL) != value || manyRE.MatchString(text) {
@@ -590,12 +615,18 @@ func (a *analyzer) held(e ast.Expr, value bool) bool {
 		switch b := l.(type) {
 		case *ast.IndexExpr:
 			base = b.X
+			if lit, ok := b.Index.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				continue // claims["typ"]
+			}
 		case *ast.SliceExpr:
 			base = b.X
 		}
 		switch base.(type) {
 		case *ast.Ident, *ast.CallExpr:
 		default:
+			continue
+		}
+		if w := words(a.fd.text(l)); len(w) > 0 && typeWord.MatchString(w[len(w)-1]) {
 			continue
 		}
 		if !a.fromCred(l) || mentions(a.tainted, r) || mentions(a.ctxNames, r) || mentions(a.addrTaken, r) {
@@ -607,7 +638,7 @@ func (a *analyzer) held(e ast.Expr, value bool) bool {
 			if ok {
 				if w := words(id.Name); len(w) > 0 && secretWord.MatchString(w[len(w)-1]) {
 					sel, isSel := a.parents[n].(*ast.SelectorExpr)
-					secret = secret || !isSel || sel.Sel == id || a.fd.text(sel.X) == id.Name
+					secret = secret || !isSel || (sel.Sel == id && ast.Expr(sel) == r) || (sel.Sel == id && !inSelector(a.parents[sel]))
 				}
 			}
 			return true
@@ -619,11 +650,27 @@ func (a *analyzer) held(e ast.Expr, value bool) bool {
 	return false
 }
 
-// found: held, or the second result of a lookup with the credential.
+func inSelector(n ast.Node) bool {
+	_, ok := n.(*ast.SelectorExpr)
+	return ok
+}
+
+// found: held, no error of any call with the credential but a read, or the second result of a lookup with it.
 func (a *analyzer) found(e ast.Expr, value bool) bool {
 	x, ok := e.(*ast.Ident)
 	if !ok || !value {
-		return a.held(e, value)
+		if a.held(e, value) {
+			return true
+		}
+		if _, bin := e.(*ast.BinaryExpr); bin {
+			for _, m := range nilCmps(a.fd.text(e)) {
+				if a.nilLeaf(m.name)(e, value) && a.isErrVar(m.name, e.Pos(), a.readsRequest([]ast.Expr{e})) &&
+					!a.onlyRead(m.name, e.Pos()) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	v, ok := a.lastSet(x.Name, x.Pos())
 	if !ok || v.n < 2 || v.i != v.n-1 || len(v.rhs) != 1 || a.addrTaken[x.Name] {
@@ -662,7 +709,7 @@ func (a *analyzer) found1(cond ast.Expr, truth bool) bool   { return a.checks(co
 // soft: a failed validity test about a role or the form of a value (validEmail(raw)).
 func soft(name string) bool {
 	callee, _, call := strings.Cut(name, "(")
-	return call && (weakRE.MatchString(callee) || roleRE.MatchString(callee))
+	return call && (weakRE.MatchString(callee) || softRE.MatchString(callee))
 }
 
 type clearKey struct {
@@ -807,7 +854,8 @@ func (a *analyzer) clears(m errMark, cond ast.Expr, truth, denied bool) bool {
 		return a.shows(cond, truth, valid, nil) || a.shows(cond, truth, a.nilLeaf(m.name), nil) || (denied && !truth && a.emptyTest(cond, m.fresh))
 	}
 	if kind == '!' {
-		key := clearKey{soft(m.name), cond, truth}
+		// still in the if that set it, a lookup is another way to log in
+		key := clearKey{soft(m.name) || m.s != nil, cond, truth}
 		if _, ok := a.clearMemo[key]; !ok {
 			if key.soft {
 				a.clearMemo[key] = a.found1(cond, truth)

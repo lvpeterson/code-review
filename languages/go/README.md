@@ -631,9 +631,11 @@ vocabulary later rules reuse.
   validity test (`tok.Valid`, `hmac.Equal`, `subtle.ConstantTimeCompare`, a call named valid, verify, authentic, authorize or
   allowed) on the credential. A later credential check that holds clears both. A failed
   validity test is no error on a path where the credential was checked: a validity test held, the credential equals a value named like
-  a secret (`raw == cfg.Token`), a call that checks it gave no error, or a flag is set that is set only where one of these holds. After a
-  mere lookup with it (`user, ok := sessions[raw]`) only a test about a role, email, format or CSRF is no error. Reading the credential
-  (`r.Cookie`, `extractToken`), finding the account (`findUser(name)`) or comparing a name, scheme, issuer or length is no check.
+  a secret (`raw == cfg.Token`), a call that checks it (a row of `auth_lookups`, or one named verify, validate, authenticate, compare, login,
+  session, parse token) gave no error, or a flag is set that is set only where one of these holds. After a mere lookup with it
+  (`user, ok := sessions[raw]`, `getUser(raw)`) only a test about a role, permission, email, format or CSRF is no error; in the `else` of a
+  failed test such a lookup is a second way to log in. Reading or decoding the credential (`r.Cookie`, `extractToken`, `hex.DecodeString`) or
+  comparing a name, scheme, issuer, type or length is no check.
   `nil != err` reads as `err != nil`, without proof.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
@@ -646,14 +648,16 @@ vocabulary later rules reuse.
     in a `switch` that only logs; the same for an all-lowercase name that only starts with `err` (`errtoken`) or ends in `errs` (`jwterrs`); an `else if err != nil`
     that only logs after a branch with its own `err := ...`; a failed validity test that only logs next to another right check of the credential, or
     whose branch assigns a variable, or that is joined with `&&` (`!tok.Valid && strict`), or that is the tag of a switch (`switch validTok(raw) { case false: ... }`), or
-    that tests the variable of a `range` over parts of the credential, or that is kept in a variable or has
+    that tests the variable of a `range` over parts of the credential, or a value not known as a credential (`X-Signature` of a
+    webhook), or that comes after a constant-time comparison of the user name only, or that is kept in a variable or has
     another name (`expired(tok)`, `ok := check(raw)`); a parse error thrown away in a call that is no row of `auth_lookups`, or (front end
     only) in a method (`store.Get(r, "s")`, `parser.Parse(raw, kf)`); a session lookup with a fixed
     name after a header check.
   - verify by hand (medium): an `if` or `switch` that only logs the error, followed by a check that does deny it; an
     `errors.Is` on the error of one lookup (a cache miss) that only logs, before the right check of another error; an
     `errors.Is` that only logs, before a test of the value that came with the error (`user == nil`, `!ok`; `!tok.Valid` is understood); a
-    password or token test that only logs after `user, ok := sessions[raw]` denied; a login kept as a status (`status = 200`, then `status != 200`);
+    password or token test that only logs after `user, ok := sessions[raw]` or `getUser(raw)` denied (also a plan or `isVerified` test there); a
+    second login method written as `sessions[raw] != ""`, `p != users[u].Hash` or an inline `comparePw(u, p) != nil`; a login kept as a status (`status = 200`, then `status != 200`);
     `switch tok, _ := jwt.Parse(raw, kf); tok.Valid { case true: ... }`; a function
     with more than 64 open combinations of such tests.
   - verify by hand (GO-AUTHZ-001 reports the route): the same lookup with no header check; a middleware whose only other deny uses status 400; a middleware held in a package variable of

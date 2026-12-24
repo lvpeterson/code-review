@@ -1169,12 +1169,12 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		a.header(x.Init, x.Cond, x.Post)
 		states = a.lose(states, x.Init, x.Cond, x.Post)
 		states = a.stopped(a.handed(states, x.Init, x.Cond), x.Body)
-		return a.left(loopEnd(a.branches(states, x.Body.List)))
+		return a.left(loopEnd(a.branches(states, x.Body.List)), nil)
 	case *ast.RangeStmt:
 		a.header(x.X)
 		states = a.lose(states, x.X, &ast.AssignStmt{Lhs: rangeVars(x), TokPos: x.Pos(), Tok: x.Tok})
 		states = a.stopped(a.handed(states, x.X), x.Body)
-		return a.left(loopEnd(a.branches(states, x.Body.List)))
+		return a.left(loopEnd(a.branches(states, x.Body.List)), nil)
 	case *ast.SwitchStmt:
 		a.header(x.Init, x.Tag)
 		heads := []ast.Node{x.Init, x.Tag}
@@ -1197,7 +1197,7 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 				states = a.handed(a.lose(states, cc.Comm), cc.Comm)
 			}
 		}
-		return a.left(union(noCase(a.branchesX(states, true), true), a.caseStates(states, true, caseBodies(x.Body)...)))
+		return a.left(union(noCase(a.branchesX(states, true), true), a.caseStates(states, true, caseBodies(x.Body)...)), nil)
 	case *ast.LabeledStmt:
 		switch x.Stmt.(type) {
 		case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt,
@@ -1763,7 +1763,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 			}
 		}
 	}
-	return a.left(out)
+	return a.left(out, s)
 }
 
 func (a *analyzer) analyze(middleware bool) analysis {

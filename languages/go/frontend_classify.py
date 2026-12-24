@@ -29,9 +29,13 @@ _READ_RE = re.compile(r"(?i)(?:cookie|header|bearer|bearertoken|rawtoken|tokenst
 _ACCOUNT_RE = re.compile(r"(?i)^(?:find|get|load|lookup|fetch|query|select|read)\w*(?:user|account|member|client|customer|principal|byname|byusername|byemail|bylogin|byid)s?$")
 # the last word of the name of a value that only the owner of the credential knows
 _SECRET_WORDS = frozenset({"secret", "secrets", "key", "keys", "token", "tokens", "tok", "password", "passwd", "pass", "pwd", "psk", "apikey",
-                           "hash", "digest", "sig", "signature", "mac", "hmac", "credential", "credentials", "bearer"})
+                           "hash", "digest", "sig", "signature", "mac", "hmac", "credential", "credentials"})
 # a test of such a name is about what the user may do or what a value looks like, not about the credential
 _ROLE_RE = re.compile(r"(?i)role|permission|scope")
+_SOFT_RE = re.compile(r"(?i)role|permission|scope|allowed|authoriz|\.\w*verified$")
+# a call of which no error says that the credential is good, and names that say otherwise
+_VERIFY_RE = re.compile(r"(?i)verif|valid|authentic|log_?in|sign_?in|session|introspect|compare|(?:parse|check|decrypt|open)\w*(?:token|jwt|claims|password|passwd|credentials?|signature)")
+_UNVERIFIED_RE = re.compile(r"(?i)unverified|format|rate|limit|csrf|email|origin|syntax")
 _CHECK_RE = re.compile(r"(?i)valid|verif|check|claims|session|user|authentic|authoriz")
 _NAME_TOKEN_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 _CRED_TOKENS = frozenset({"authorization", "auth", "bearer", "token", "jwt", "session",
@@ -1301,6 +1305,17 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         toks = _NAME_TOKEN_RE.findall(_bare(n) if n.type == "selector_expression" else _t(n))
         return toks[-1].lower() if toks else ""
 
+    def verifies(name, pos):
+        """Is name, at pos, the error of a call that checks the credential? A row of auth_lookups, or one named so."""
+        callee = callee_of(name, pos)
+        if not callee or _UNVERIFIED_RE.search(callee) or _ACCOUNT_RE.search(callee) or only_read(name, pos):
+            return False
+        call = _latest(set_at, name, pos)[2].named_children[0]
+        op = call.child_by_field_name("function").child_by_field_name("operand")
+        method = op is not None and not (op.type == "identifier" and _t(op) in imports)
+        return bool(is_lookup_call(call) or _VERIFY_RE.search(callee) or (
+            method and callee in ("Parse", "ParseWithClaims", "ParseSigned")))
+
     def held(n, value):
         """Does the test n, having this value, show that the credential is good? A validity test, the credential compared
         with a secret, or no error of a call that checks it (not one that only reads it or finds the account)."""
@@ -1313,24 +1328,31 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         at = n.start_byte
         for x, _, _ in _nil_cmps(_t(n)):
             if nil_leaf(x)(n, value):
-                return bool(is_err_var(x, at, reads_request(n))) and not only_read(x, at) and not _ACCOUNT_RE.search(
-                    callee_of(x, at))
+                return bool(is_err_var(x, at, reads_request(n))) and verifies(x, at)
         if _t(n.child_by_field_name("operator")) != ("==" if value else "!="):
             return False
         left, right = unparen(n.child_by_field_name("left")), unparen(n.child_by_field_name("right"))
         for x, y in ((left, right), (right, left)):
             base = x.child_by_field_name("operand") if x.type in ("index_expression", "slice_expression") else x
+            index = x.child_by_field_name("index") if x.type == "index_expression" else None
+            if index is not None and "string_literal" in index.type:
+                continue   # claims["typ"]
+            if last_word(x) in ("typ", "type", "kind", "use", "alg", "scheme", "kid"):
+                continue
             if (base is not None and base.type in ("identifier", "call_expression") and reads_request(x) and reads_cred(x)
                     and not re.search(r"\b(?:len|Count|Index)\(", _t(n))
                     and not uses(y, set(tainted) | set(ctx_names) | addr_taken) and any(
-                        m.type in ("identifier", "selector_expression") and last_word(m) in _SECRET_WORDS for m in _walk(y))):
+                        m.type in ("identifier", "selector_expression") and last_word(m) in _SECRET_WORDS
+                        and not (m.parent.type == "selector_expression" and m.id != y.id) for m in _walk(y))):
                 return True
         return False
 
     def found(n, value):
-        """held, or the second result of a lookup with the credential."""
+        """held, no error of any call with the credential but a read, or the second result of a lookup with it."""
         if n.type != "identifier" or not value:
-            return held(n, value)
+            return held(n, value) or (n.type == "binary_expression" and any(
+                nil_leaf(x)(n, value) and is_err_var(x, n.start_byte, reads_request(n)) and not only_read(x, n.start_byte)
+                for x, _, _ in _nil_cmps(_t(n))))
         got = _latest(set_at, _t(n), n.start_byte)
         if (not got or got[1] < 2 or got[0] != got[1] - 1 or len(got[2].named_children) != 1 or _t(n) in addr_taken
                 or any(count == 1 and _t(right) == "true" for _, (_, count, right) in set_at[_t(n)])):
@@ -1351,7 +1373,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     def soft(name):
         """A failed validity test about a role or the form of a value (validEmail(raw))."""
         callee = name.split("(")[0]
-        return "(" in name and bool(_WEAK_RE.search(callee) or _ROLE_RE.search(callee))
+        return "(" in name and bool(_WEAK_RE.search(callee) or _SOFT_RE.search(callee))
 
     def fresh_marks(keys, st, vv, vs):
         """Those of keys that a path sets: no failed validity test past a check, no other error past a denied one."""
@@ -1384,7 +1406,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             return shows(cond, truth, valid) or shows(cond, truth, nil_leaf(v)) or (denied and not truth and empty_test(cond, names))
         at = cond.start_byte
         if v[0] == "!":
-            key = (soft(v), cond.id, truth)
+            # still in the if that set it, a lookup is another way to log in
+            key = (soft(v) or m[1] is not None, cond.id, truth)
             if key not in clear_memo:
                 clear_memo[key] = checks(cond, truth, found if key[0] else held)
             return clear_memo[key]
@@ -1459,15 +1482,21 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 return True
         return False
 
-    def left(states):
-        """The states after an if or switch. Where a mark was set only matters inside, so equal ones become one; when
+    def left(states, s=None):
+        """The states after the if or switch s (None: a loop). Where s set a mark only matters inside, so equal ones become one; when
         there are still very many, a marked path counts as an error path, which bounds the work."""
         out = set()
         for st in states:
             if st.ei:
                 keys = set()
                 for k in st.ei:
-                    v, _, names, came_with = marks[k]
+                    v, inside, names, came_with = marks[k]
+                    if inside is not None and s is not None and inside.id != s.id and inside.start_byte < s.start_byte:
+                        keys.add(k)   # set by an if around s
+                        continue
+                    if inside is not None and s is None:
+                        keys.add(k)
+                        continue
                     key = (v, tuple(sorted(names)), tuple(sorted(came_with)))
                     marks[key] = (v, None, names, came_with)
                     keys.add(key)
@@ -1687,7 +1716,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 run = run._replace(x=st.x or poison, pe=st.pe or fails, e=st.e or err, vv=st.vv or past, vs=st.vs or past_s,
                                    ei=run.ei if err else run.ei | fresh_marks(is_err[part.id], st, st.vv or past, st.vs or past_s))
                 out |= {q._replace(x=st.x, pe=st.pe, eb=st.eb, br=False) for q in run_block(clause_body(parts, i), {run})}
-        return left(out)
+        return left(out, s)
 
     def switch_clean(s):
         tag = s.child_by_field_name("value")
@@ -1816,7 +1845,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 for side, alt_side in ((cons, other), (other, cons)):
                     result |= {q._replace(ic=st.ic, x=st.x, pe=st.pe, eb=st.eb or (q.eb and not alt_side))
                                for q in side}
-            return left(result)
+            return left(result, s)
         if t == "block":
             return run_block(_stmts(s), states)
         if t == "labeled_statement":
