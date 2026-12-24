@@ -695,3 +695,66 @@ def test_more_non_scoping_forms(tmp_path, body):
 def test_user_compared_with_a_setting_in_a_query_is_not_scoping(tmp_path):
     _bad_flask(tmp_path, "return jsonify(Order.query.filter(Order.id == order_id, "
                          "settings.OWNER_ID == current_user.id).first())", "low", "REVIEW")
+
+
+# -- fix round 1: the auth dependency's own lookup needs a key from the credential (P51) --
+
+_TENANT_HEAD = ("from fastapi import Header, Query, Request\nimport jwt\n"
+                "from fastapi.security import OAuth2PasswordBearer\nfrom models import User, Account\n"
+                "oauth2 = OAuth2PasswordBearer('t')\n")
+
+_CLIENT_KEYS = {
+    "header_account": ("def dep(x_account_id: int = Header(...), token: str = Depends(oauth2), s=Depends(get_db)):\n",
+                       "a = s.get(Account, x_account_id)"),
+    "header_user": ("def dep(x_user_id: int = Header(...), token: str = Depends(oauth2), s=Depends(get_db)):\n",
+                    "a = s.get(User, x_user_id)"),
+    "query_account": ("def dep(account_id: int = Query(...), token: str = Depends(oauth2), s=Depends(get_db)):\n",
+                      "a = s.query(Account).filter(Account.id == account_id).first()"),
+    "json_body": ("async def dep(request: Request, token: str = Depends(oauth2), s=Depends(get_db)):\n",
+                  "a = s.get(User, (await request.json())['user_id'])"),
+}
+
+
+def _dependency(head, load, method="get", use="return {'n': acct.name}"):
+    dep = (head + "    claims = jwt.decode(token, 'k', algorithms=['HS256'])\n"
+           f"    {load}\n    if a is None:\n        raise HTTPException(403)\n    return a\n")
+    files = _fastapi(use, params="page: int = 0, acct=Depends(dep)", path="/billing", method=method,
+                     extra=_TENANT_HEAD + dep)
+    files["models.py"] = _MODELS + "class Account:\n    pass\n"
+    return files
+
+
+@pytest.mark.parametrize("key", _CLIENT_KEYS)
+@pytest.mark.parametrize("method,use,severity", [
+    ("get", "return {'n': acct.name}", "medium"),
+    ("delete", "s.delete(acct)\nreturn {}", "high"),
+], ids=["get", "delete"])
+def test_dependency_load_keyed_by_the_client_after_a_verifier_is_reported(tmp_path, key, method, use, severity):
+    head, load = _CLIENT_KEYS[key]
+    _flags(tmp_path, "fastapi", _dependency(head, load, method, use), severity)
+
+
+@pytest.mark.parametrize("load", [
+    "a = s.get(User, claims['sub'])",
+    "payload = claims\n    a = s.query(User).filter_by(id=payload['user_id']).first()",
+    "uid = claims.get('sub')\n    a = s.query(User).filter(User.id == int(uid)).first()",
+    "data = TokenData(**claims)\n    a = s.get(User, data.sub)",
+    "a = lookup(s, claims['sub'])",
+    "a = User.objects.get(pk=verify_token(token).user_id)",
+], ids=["claims", "filter_by", "converted", "schema", "helper", "token_object"])
+def test_dependency_load_keyed_by_the_verified_credential_is_not_reported(tmp_path, load):
+    head = ("class TokenData:\n    pass\n"
+            "def lookup(s, uid):\n    return s.get(User, uid)\n"
+            "def dep(token: str = Depends(oauth2), s=Depends(get_db)):\n")
+    _clean(tmp_path, "fastapi", _dependency(head, load))
+
+
+@pytest.mark.parametrize("load", [
+    "claims['sub'] = x_as\n    a = s.get(User, claims['sub'])",
+    "claims.update(x_as)\n    a = s.get(User, claims['sub'])",
+    "a = s.get(User, x_as or claims['sub'])",
+    "a = s.query(User).filter(User.id == claims['sub'])\n    a = a.filter(User.org == x_as).first()",
+], ids=["overwritten", "updated", "or_override", "second_filter"])
+def test_verified_claims_overridden_by_the_client_are_reported(tmp_path, load):
+    head = "def dep(x_as: str = Header(None), token: str = Depends(oauth2), s=Depends(get_db)):\n"
+    _flags(tmp_path, "fastapi", _dependency(head, load))

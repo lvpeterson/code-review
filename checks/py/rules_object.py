@@ -1046,12 +1046,11 @@ class _Run:
 
     def authentication(self, site, route_params: frozenset) -> bool:
         """The load is the auth dependency's own lookup of the user: it loads a user, token or
-        session, under a `Depends(...)` whose dependency protects, keyed by a credential or
-        after verifying one, and no function on the way receives a parameter the route takes
-        from the client as an object id."""
+        session, under a `Depends(...)` whose dependency protects, every value in its key comes
+        from a credential or from what a verifier returned, and no function on the way receives
+        a parameter the route takes from the client as an object id."""
         if not {s.lower() for s in pyauth._NAME_SEGMENT.findall(site.model)} & _IDENTITY_MODELS:
             return False
-        credential = all(vf._raw_label(n) == "cred" for n in site.param_names)
         f = site.frame
         while f is not None and f.caller is not None:
             args = f.fn.node.args
@@ -1059,16 +1058,144 @@ class _Run:
             if names & route_params or any(isinstance(n, ast.Attribute) and n.attr in ("path_params", "query_params")
                                            for n in ast.walk(f.fn.node)):
                 return False
-            credential = credential or any(
-                isinstance(n, ast.Call) and (pyauth._VERIFY_LEAF.match(_leaf(n))
-                or self._qualify(f, n) in pyauth._VERIFY_QUALIFIED) and not pyauth._is_unverified(n)
-                for n in ast.walk(f.fn.node))
             if f.call is not None and pyentry._is_depends(f.call):
                 sym = f.fn
                 dep = sym.qualname.rpartition(".")[0] if sym.kind == "method" else sym.qualname
-                return credential and pyauth.classify_guard(self.project, sym.module, dep, set()).verdict == "protects"
+                return self._credential_key(site) \
+                    and pyauth.classify_guard(self.project, sym.module, dep, set()).verdict == "protects"
             f = f.caller
         return False
+
+    def _credential_key(self, site) -> bool:
+        """Every argument of every keyed step of this load is built from the credential."""
+        self.mark = f"load:{site.id}"
+        frame = site.frame
+        calls = [n for n in ast.walk(frame.fn.node) if isinstance(n, ast.Call)
+                 and (n is site.node or _leaf(n) in _CONDITION_STEPS and self.mark in self.marks(frame, n))]
+        values = [v for c in calls for v in
+                  [*c.args, *(k.value for k in c.keywords if k.arg not in _NOT_KEY_KW)]]
+        return bool(values) and all(self._from_credential(frame, v, set()) for v in values)
+
+    def _from_credential(self, frame, node, seen: set) -> bool:
+        """`node` holds nothing the client chose outside its credential."""
+        def all_of(values) -> bool:
+            return all(self._from_credential(frame, v, seen) for v in values)
+
+        if isinstance(node, ast.Constant):
+            return True
+        got = self.marks(frame, node)
+        if USER in got and REQ not in got:
+            return True
+        if isinstance(node, ast.Name):
+            return self._name_from_credential(frame, node, seen)
+        if isinstance(node, ast.Attribute):
+            return self.flow.engine._is_model(frame, node.value) or self._from_credential(frame, node.value, seen)
+        if isinstance(node, ast.Subscript):
+            return _credential_item(node.value, node.slice) \
+                or all_of([node.value]) and (isinstance(node.slice, ast.Constant) or all_of([node.slice]))
+        if isinstance(node, ast.Call):
+            leaf = _leaf(node)
+            if (pyauth._VERIFY_LEAF.match(leaf) or self._qualify(frame, node) in pyauth._VERIFY_QUALIFIED) \
+                    and not pyauth._is_unverified(node):
+                return True
+            func = node.func
+            if leaf == "get" and isinstance(func, ast.Attribute) and node.args \
+                    and _credential_item(func.value, node.args[0]):
+                return True
+            kids = [k for k in self.children.get((id(frame), id(node)), ())
+                    if isinstance(k.fn.node, _FUNC) and k.fn.node.name != "__init__"]
+            if kids:
+                return all(self._returns_credential(k, seen) for k in kids)
+            parts = [*node.args, *(k.value for k in node.keywords)]
+            if isinstance(func, ast.Attribute):
+                parts.append(func.value)
+            return bool(parts) and all_of(parts)
+        parts = [c for c in ast.iter_child_nodes(node) if isinstance(c, ast.expr)]
+        return bool(parts) and all_of(parts)
+
+    def _returns_credential(self, frame, seen: set) -> bool:
+        fn = frame.fn.node
+        if (id(frame), None) in seen:
+            return True
+        seen.add((id(frame), None))
+        shape = _shape(self.project, fn)
+        values = [n.value for n in ast.walk(fn)
+                  if isinstance(n, (ast.Return, ast.Yield)) and n.value is not None and shape.own(n)]
+        return bool(values) and all(self._from_credential(frame, v, seen) for v in values)
+
+    def _name_from_credential(self, frame, node: ast.Name, seen: set) -> bool:
+        key = (id(frame), node.id)
+        if key in seen:
+            return True
+        seen.add(key)
+        args = frame.fn.node.args
+        param = node.id in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}
+        binds = _bindings_of(_shape(self.project, frame.fn.node), node.id)
+        if not all(v is not None and self._from_credential(frame, v, seen) for _s, v in binds):
+            return False
+        if any(_changes(n, node.id) for n in ast.walk(frame.fn.node)):
+            return False
+        if param:
+            return self._param_from_credential(frame, node.id, seen)
+        return bool(binds) or self.project.binding(frame.fn.module, node.id) is not None \
+            or hasattr(builtins, node.id)
+
+    def _param_from_credential(self, frame, name: str, seen: set) -> bool:
+        if frame.call is None or frame.caller is None:
+            return False
+        if not pyentry._is_depends(frame.call):  # a helper: read what the caller passed
+            a = frame.fn.node.args
+            pos = [p.arg for p in a.posonlyargs + a.args]
+            if frame.fn.kind == "method":
+                pos = pos[1:]
+            passed = [k.value for k in frame.call.keywords if k.arg == name]
+            if name in pos and pos.index(name) < len(frame.call.args):
+                passed.append(frame.call.args[pos.index(name)])
+            return bool(passed) and all(self._from_credential(frame.caller, v, seen) for v in passed)
+        calls = _dependency_calls(self.project, frame.fn, name)
+        if not calls:
+            return vf._raw_label(name) == "cred"  # read from the request itself
+        for call in calls:
+            node = call.args[0] if call.args else None
+            leaf = dotted(node).rpartition(".")[2] if node is not None else ""
+            sym = self.project.resolve(frame.fn.module, dotted(node)) if node is not None and dotted(node) else None
+            value = getattr(sym.node, "value", None) if sym is not None and sym.kind == "assign" else None
+            if leaf in vf._SCHEMES or isinstance(value, ast.Call) and _leaf(value) in vf._SCHEMES:
+                continue
+            kids = self.children.get((id(frame), id(call)), ())
+            if not kids or not all(self._returns_credential(k, seen) for k in kids):
+                return False
+        return True
+
+
+def _changes(node: ast.AST, name: str) -> bool:
+    """`name[k] = v`, `name.a = v` or `name.update(v)`: it holds more than what it was bound to."""
+    if isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        return dotted(node.value) == name
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+        and node.func.attr in vf._MUTATORS and dotted(node.func.value) == name
+
+
+def _credential_item(base: ast.AST, key: ast.AST) -> bool:
+    """`request.headers['authorization']`, `request.cookies.get('session')`."""
+    return isinstance(base, ast.Attribute) and base.attr in ("headers", "cookies") \
+        and isinstance(key, ast.Constant) and isinstance(key.value, str) and vf._raw_label(key.value) == "cred"
+
+
+def _dependency_calls(project: PyProject, fn: Symbol, param: str) -> list:
+    """The `Depends(...)` calls that fill one parameter of a dependency."""
+    for name, ann, default in pyentry._params(fn):
+        if name != param:
+            continue
+        _base, meta = pyentry._ann_parts(ann)
+        calls = pyentry._depends_calls(default) + [c for m in meta for c in pyentry._depends_calls(m)]
+        if ann is not None and not calls:
+            sym = project.resolve(fn.module, dotted(ann) or "?")
+            if sym is not None and sym.kind == "assign":
+                _b, m = pyentry._ann_parts(getattr(sym.node, "value", None))
+                calls = [c for x in m for c in pyentry._depends_calls(x)]
+        return calls
+    return []
 
 
 def _best(results: list) -> Optional[str]:
