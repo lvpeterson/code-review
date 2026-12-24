@@ -818,8 +818,11 @@ class _Run:
                     return YES
                 break
         root = spine[-1]
-        # `qs.model.objects` is every row again, whatever `qs` was limited to.
-        if isinstance(root, ast.Name) and not any(
+        # `qs.model.objects` is every row again, and `order.shop.orders` is everyone's in that
+        # shop, whatever `qs` or `order` was limited to.
+        hops = [n for j, n in enumerate(spine) if isinstance(n, ast.Attribute)
+                and not (j and isinstance(spine[j - 1], ast.Call) and spine[j - 1].func is n)]
+        if isinstance(root, ast.Name) and len(hops) <= 1 and not any(
                 isinstance(n, ast.Attribute) and n.attr in _UNSCOPING_ATTRS for n in spine):
             results.append(self._name_scope(frame, shape, root, seen))
         if isinstance(root, ast.BinOp) and isinstance(root.op, ast.BitAnd):
@@ -1219,20 +1222,21 @@ class _Run:
         cur = _strip_await(top)
         if isinstance(cur, ast.Call) and _leaf(cur) in ("get_object_or_404", "get_list_or_404") and cur.args:
             cur = cur.args[0]
-        attrs: set = set()
+        attrs: list = []
         models = False
         while not isinstance(cur, ast.Name):
             if isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
                 models = models or any(self.flow.engine._is_model(frame, a) for a in cur.args)
                 cur = cur.func.value
             elif isinstance(cur, ast.Attribute):
-                attrs.add(cur.attr)
+                attrs.append(cur.attr)
                 cur = cur.value
             elif isinstance(cur, (ast.Subscript, ast.Await)):
                 cur = cur.value
             else:
                 return False
-        if not attrs or attrs & _UNSCOPING_ATTRS or models:
+        # One relation only: further hops can lead back out to other users' rows.
+        if len(attrs) != 1 or attrs[0] in _UNSCOPING_ATTRS or models:
             return False
         marks = {m for m in self.marks(frame, cur) if m.startswith("load:")} - {f"load:{site.id}"}
         parents = [s for s in self.flow.loads if f"load:{s.id}" in marks]

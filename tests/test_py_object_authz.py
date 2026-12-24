@@ -896,7 +896,10 @@ def test_load_beside_an_owned_object_is_judged_alone(tmp_path):
     _PARENTS["scoped_parent"] + "order = get_object_or_404(Order, pk=order_id)\n"
     "item = get_object_or_404(order.items, pk=item_id)\n",
     _PARENTS["scoped_parent"] + "item = get_object_or_404(order.items.model.objects, pk=item_id)\n",
-], ids=["unowned_parent", "parent_rebound", "back_to_the_model"])
+    _PARENTS["scoped_parent"] + "item = get_object_or_404(order.shop.orders, pk=item_id)\n",
+    _PARENTS["checked_parent"] + "item = get_object_or_404(order.shop.orders, pk=item_id)\n",
+], ids=["unowned_parent", "parent_rebound", "back_to_the_model", "through_a_shared_parent",
+        "through_a_shared_parent_after_a_check"])
 def test_child_of_an_object_not_shown_to_be_owned_is_reported(tmp_path, body):
     files = _child(body + "return JsonResponse(item.data)")
     line = 1 + next(i for i, text in enumerate(files["views.py"].splitlines()) if "item = " in text)
