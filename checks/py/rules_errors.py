@@ -516,6 +516,8 @@ def _suppresses(project: PyProject, module: str, st) -> list:
 _AUTH_METHODS = {"has_permission", "has_object_permission", "test_func"}
 _VERIFY_SEGMENTS = {"verify", "verified", "verification", "validate", "check"}
 _NOT_AUTH_LAST = {"count", "url", "name", "title", "path", "label", "id", "ids"}
+_NEVER_EXEMPT = {"verify", "validate", "check", "authenticate", "authorize"}  # whatever the name ends in
+_PRINCIPAL = {"user", "payload", "claims", "decoded"}
 _DENY_LAST = {"expired", "invalid", "revoked", "blocked", "banned", "locked", "denied"}  # True denies
 _DENY_NAME = re.compile(r"(?i)forbidden|unauthori[sz]ed|unauthenticated|notallowed|not_allowed|denied|no_permission"
                         r"|notfound|badrequest|anonymous|redirect_to_login")
@@ -713,25 +715,41 @@ def _before(paths: _Paths, fn, node) -> dict:
 
 def _auth_function(name: str) -> bool:
     """A permission method, or a name with an auth or verification segment (`get_author` has none).
-    A name that ends in what it returns (`get_token_count`, `get_admin_url`) is not auth."""
+    A name that ends in what it returns (`get_token_count`, `get_admin_url`) is not auth, unless it says
+    it verifies (`verify_signed_url`)."""
     if name in _AUTH_METHODS:
         return True
     segs = _segments(name)
-    if segs[-1:] and segs[-1] in _NOT_AUTH_LAST:
+    if segs[-1:] and segs[-1] in _NOT_AUTH_LAST and not _NEVER_EXEMPT & set(segs):
         return False
     return _is_strict_auth_name(name) or bool(_VERIFY_LEAF.match(name)) or bool(_VERIFY_SEGMENTS & set(segs))
 
 
+def _lets_in(ret: ast.Return, value: str) -> bool:
+    """A literal True, the user, or a decoded credential: enough to report a name that only
+    looks like auth inside a longer word (`isauthenticated`)."""
+    v = ret.value
+    if isinstance(v, ast.Tuple) and v.elts:
+        v = v.elts[0]
+    if isinstance(v, ast.Await):
+        v = v.value
+    if isinstance(v, ast.Constant):
+        return v.value is True
+    if isinstance(v, ast.Call):
+        return bool({"decode", "decoded"} & set(_segments(_last(_dotted(v.func)))))
+    return value == "open" or bool(_PRINCIPAL & set(_segments(_last(_dotted(v)))[-1:]))
+
+
 def _open_paths(project: PyProject) -> dict:
-    """(rel, line of the except) -> "high" or "review" for every auth function that allows."""
+    """(rel, line of the except) -> "high", "review" or "low" for every auth function that allows."""
     hit = project.__dict__.get("_fail_open")
     if hit is not None:
         return hit
     hit = {}
     for mod in app_modules(project):
         for fn, chain in _functions(mod.pf.tree):
-            auth = [f for f in chain + (fn,) if _auth_function(f.name)]
-            if not auth:
+            strict = any(_auth_function(f.name) for f in chain + (fn,))
+            if not strict and not any(is_auth_named(f.name) for f in chain + (fn,)):
                 continue
             wrapped = {a.arg for f in chain for a in f.args.posonlyargs + f.args.args} - {"self", "cls", "request"}
             for node in _walk_no_defs(fn.body):
@@ -742,12 +760,15 @@ def _open_paths(project: PyProject) -> dict:
                 else:
                     continue
                 for h, body in handlers:
-                    _judge(project, mod, fn, node, h, body, wrapped, hit)
+                    _judge(project, mod, fn, node, h, body, wrapped, hit, strict)
     project.__dict__["_fail_open"] = hit
     return hit
 
 
-def _judge(project, mod, fn, node, handler, body, wrapped, hit: dict) -> None:
+_KINDS = {"low": 1, "review": 2, "high": 3}
+
+
+def _judge(project, mod, fn, node, handler, body, wrapped, hit: dict, strict: bool) -> None:
     paths = _Paths(project, mod.name, wrapped)
     env, jumped = paths.run(body, _before(paths, fn, node))
     inside = len(paths.returns)
@@ -769,17 +790,20 @@ def _judge(project, mod, fn, node, handler, body, wrapped, hit: dict) -> None:
         if value == "closed" or (value == "review" and i >= inside and not (
                 {_dotted(x) for x in ast.walk(ret) if isinstance(x, ast.Name)} & set_after)):
             continue
+        if not strict and not _lets_in(ret, value):
+            continue
         line = handler.lineno
         for t in _walk_no_defs([handler]):
             if isinstance(t, ast.ExceptHandler) and t.lineno <= ret.lineno <= t.end_lineno:
                 line = max(line, t.lineno)
         key = (mod.pf.rel, line)
-        if hit.get(key) != "high":
-            hit[key] = "high" if value == "open" else "review"
+        kind = "low" if not strict else "high" if value == "open" else "review"
+        if _KINDS[kind] > _KINDS.get(hit.get(key), 0):
+            hit[key] = kind
 
 
 def fail_open(project: PyProject) -> list:
-    return [py_finding("PY-ERR-003", "high" if kind == "high" else "medium",
+    return [py_finding("PY-ERR-003", {"review": "medium"}.get(kind, kind),
                        "Authentication or permission check allows the request when it fails",
                        "An exception in this check leads to an allowed result. Return a denial (or let the "
                        "exception propagate) on every failure path.", rel, line,
@@ -824,7 +848,8 @@ def _empty(body: list) -> bool:
 
 
 def swallowed_errors(project: PyProject) -> list:
-    taken = set(_open_paths(project))
+    # a REVIEW low guess about a name does not replace the certain report here
+    taken = {key for key, kind in _open_paths(project).items() if kind != "low"}
     out: list = []
     for mod in app_modules(project):
         for node in ast.walk(mod.pf.tree):

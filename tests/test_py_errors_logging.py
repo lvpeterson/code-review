@@ -850,7 +850,7 @@ def test_sensitive_model_clean(tmp_path, model, stmt):
     "auth_header_label", "get_user_id", "permission_ids", "getAuthorTitle",
 ])
 def test_fail_open_names_without_auth_meaning(tmp_path, name):
-    assert not _ids(_flask(tmp_path, _auth("return True", name)), "PY-ERR-003")
+    assert not _ids(_flask(tmp_path, _auth("return 'anon'", name)), "PY-ERR-003")
 
 
 @pytest.mark.parametrize("name", [
@@ -925,3 +925,44 @@ def test_name_logged_after_a_member_of_it(tmp_path, pre, args):
 def test_self_referring_name_is_not_followed_forever(tmp_path):
     src = _route("x = 'a'\ny = x + x\nx = y + y\nlogger.info('%s %s', x, x)\nreturn 'x'\n")
     assert not _ids(_flask(tmp_path, src), "PY-LOG-002")
+
+
+# -- fix round 2: the suffix exemption never silences a verification name (P58) --------------------
+
+
+@pytest.mark.parametrize("name", [
+    "verify_signed_url", "check_token_id", "verify_user_id", "verify_api_key_id", "validate_token_name",
+    "authenticate_user_by_id", "check_permission_by_path", "authorize_path",
+])
+def test_fail_open_verify_word_with_exempt_suffix(tmp_path, name):
+    hits = _ids(_flask(tmp_path, _auth("return True", name)), "PY-ERR-003")
+    assert [(f.severity, f.confidence) for f in hits] == [("high", None)]
+
+
+@pytest.mark.parametrize("name,handler", [
+    ("isauthenticated", "return True"), ("isauthenticated", "return user"),
+    ("isauthenticated", "return jwt.decode(request, verify=False)"), ("get_author", "return True"),
+    ("get_admin_url", "return True"),
+])
+def test_fail_open_substring_only_name_is_review_low(tmp_path, name, handler):
+    hits = _ids(_flask(tmp_path, _auth(handler, name)), "PY-ERR-003")
+    assert [(f.severity, f.confidence) for f in hits] == [("low", "REVIEW")]
+
+
+@pytest.mark.parametrize("handler", ["return False", "return 'guest'", "return fallback(request)", "raise"])
+def test_fail_open_substring_only_name_otherwise_clean(tmp_path, handler):
+    assert not _ids(_flask(tmp_path, _auth(handler, "isauthenticated")), "PY-ERR-003")
+
+
+def test_review_low_does_not_hide_the_swallowed_exception(tmp_path):
+    src = """
+    def isauthenticated(r):
+        try:
+            verify(r)
+        except Exception:
+            pass
+        return True
+    """
+    out = _flask(tmp_path, src)
+    assert [f.severity for f in _ids(out, "PY-ERR-003")] == ["low"]
+    assert [f.severity for f in _ids(out, "PY-ERR-002")] == ["medium"]
