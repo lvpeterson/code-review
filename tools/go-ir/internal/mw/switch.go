@@ -1,0 +1,227 @@
+package mw
+
+import (
+	"go/ast"
+	"go/token"
+	"strings"
+)
+
+// Errors tested in a switch. A clause that is entered on a credential error, and what runs when an earlier clause
+// matched only the nil error, is an error branch (state.e) as the branches of an if are. It never gives the proof of
+// a definite finding (state.row).
+
+// errSides: what a clause says about the error. in: its body runs with an error; after: when it does not match there
+// is one; clear: it matches only when there is none. pe is after for any error, not only a credential one.
+type errSides struct{ in, after, clear, pe bool }
+
+// cases runs the clauses of an expression or type switch. tag is the switched value (nil without one).
+func (a *analyzer) cases(states []state, body *ast.BlockStmt, tag ast.Expr, poison bool, fails func(*ast.CaseClause) bool) []state {
+	type clause struct {
+		cc      *ast.CaseClause
+		body    []ast.Stmt
+		err, pe bool // an error is certain here
+		clear   bool
+	}
+	var list []clause
+	var left errSides // what is known when no clause so far matched
+	deflt := -1
+	for i, c := range body.List {
+		cc, ok := c.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		cl := clause{cc: cc, body: clauseBody(body.List, i)}
+		if cc.List == nil {
+			deflt = len(list)
+		} else {
+			s := a.clauseErr(tag, cc)
+			cl.err, cl.pe, cl.clear = s.in || left.after, left.pe, s.clear
+			left.after, left.pe = left.after || s.after, left.pe || s.pe
+		}
+		list = append(list, cl)
+	}
+	none := a.branchesX(states, poison)
+	if deflt >= 0 { // runs when no clause matches, wherever it is written
+		list[deflt].err, list[deflt].pe = left.after, left.pe
+	} else if left.after {
+		none = mapStates(none, func(q state) state { q.e = true; return q })
+	}
+	out := noCase(none, deflt >= 0)
+	for _, cl := range list {
+		failed := fails(cl.cc) || cl.pe
+		for _, st := range states {
+			in := st
+			in.pe = st.pe || (failed && !cl.clear)
+			in.e = st.e || (cl.err && !cl.clear)
+			for _, q := range a.caseStates([]state{in}, poison, cl.body) {
+				q.pe = st.pe
+				out = addState(out, q)
+			}
+		}
+	}
+	return out
+}
+
+// clauseBody is the body of clause i, followed by the next one when it ends in fallthrough.
+func clauseBody(list []ast.Stmt, i int) []ast.Stmt {
+	var out []ast.Stmt
+	for ; i < len(list); i++ {
+		cc, ok := list[i].(*ast.CaseClause)
+		if !ok {
+			break
+		}
+		n := len(cc.Body)
+		if n > 0 {
+			if b, ok := cc.Body[n-1].(*ast.BranchStmt); ok && b.Tok == token.FALLTHROUGH {
+				out = append(out, cc.Body[:n-1]...)
+				continue
+			}
+		}
+		return append(out, cc.Body...)
+	}
+	return out
+}
+
+func (a *analyzer) clauseErr(tag ast.Expr, cc *ast.CaseClause) (s errSides) {
+	if tag != nil && a.fd.text(tag) != "true" { // switch err { case nil: ... }, switch err.(type) { ... }
+		cred, named := a.errOperand(tag)
+		nils := 0
+		for _, e := range cc.List {
+			if a.fd.text(e) == "nil" {
+				nils++
+			}
+		}
+		return errSides{in: cred && nils < len(cc.List), after: cred && nils > 0,
+			clear: (cred || named) && nils == len(cc.List), pe: named && nils > 0}
+	}
+	for _, e := range cc.List {
+		text := a.fd.text(e)
+		reads := a.readsRequest([]ast.Expr{e})
+		ne, eq := false, false
+		ms := nilCmpRE.FindAllStringSubmatch(text, -1)
+		for _, m := range ms {
+			s.pe = s.pe || (m[2] == "==" && strings.Contains(strings.ToLower(m[1]), "err"))
+			if a.isErrVar(m[1], e.Pos(), reads) {
+				ne, eq = ne || m[2] == "!=", eq || m[2] == "=="
+			}
+		}
+		or := strings.Contains(text, "||") || len(cc.List) > 1
+		s.in = s.in || ne || (eq && or)
+		s.after = s.after || eq || (ne && strings.Contains(text, "&&"))
+		s.clear = eq && !ne && !or && len(ms) == 1
+	}
+	return s
+}
+
+// errOperand: the switched value is an error variable, or errors.Unwrap (or the like) of one. cred: the error comes
+// from a credential call; named: it is called an error.
+func (a *analyzer) errOperand(e ast.Expr) (cred, named bool) {
+	e = unparenExpr(e)
+	if call, ok := e.(*ast.CallExpr); ok && len(call.Args) == 1 {
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+			if id, ok := sel.X.(*ast.Ident); ok && defaultName(a.imports[id.Name]) == "errors" {
+				e = unparenExpr(call.Args[0])
+			}
+		}
+	}
+	id, ok := e.(*ast.Ident)
+	if !ok {
+		return false, false
+	}
+	return a.isErrVar(id.Name, id.Pos(), a.readsRequest([]ast.Expr{id})), strings.Contains(strings.ToLower(id.Name), "err")
+}
+
+// typeSwitchOperand is x of switch y := x.(type).
+func typeSwitchOperand(s *ast.TypeSwitchStmt) ast.Expr {
+	var e ast.Expr
+	switch x := s.Assign.(type) {
+	case *ast.ExprStmt:
+		e = x.X
+	case *ast.AssignStmt:
+		if len(x.Rhs) == 1 {
+			e = x.Rhs[0]
+		}
+	}
+	if t, ok := unparenExpr(e).(*ast.TypeAssertExpr); ok {
+		return t.X
+	}
+	return nil
+}
+
+// copiedCtx: e is x.Copy(), or a variable whose latest assignment before pos, in a block that holds pos, is x.Copy().
+// gin: aborting a copy of the context does not stop the chain of the request.
+func copiedCtx(e ast.Expr, fd *fileData, pos token.Pos) bool {
+	if e == nil {
+		return false
+	}
+	e = unparenExpr(e)
+	if isCopyCall(e) {
+		return true
+	}
+	id, ok := e.(*ast.Ident)
+	if !ok || fd == nil || fd.file == nil {
+		return false
+	}
+	copied := false
+	ast.Inspect(fd.file, func(n ast.Node) bool {
+		if n == nil || n.Pos() > pos || pos >= n.End() {
+			return false
+		}
+		var stmts []ast.Stmt
+		switch b := n.(type) {
+		case *ast.FuncDecl, *ast.FuncLit: // a parameter hides what an outer block assigned
+			if declares(n, id.Name) {
+				copied = false
+			}
+		case *ast.BlockStmt:
+			stmts = b.List
+		case *ast.CaseClause:
+			stmts = b.Body
+		case *ast.CommClause:
+			stmts = b.Body
+		}
+		for _, s := range stmts {
+			as, ok := s.(*ast.AssignStmt)
+			if !ok || as.End() > pos {
+				continue
+			}
+			for i, l := range as.Lhs {
+				if exprKey(l) == id.Name {
+					copied = i < len(as.Rhs) && isCopyCall(unparenExpr(as.Rhs[i]))
+				}
+			}
+		}
+		return true
+	})
+	return copied
+}
+
+func isCopyCall(e ast.Expr) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok || len(call.Args) > 0 {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "Copy"
+}
+
+func declares(fn ast.Node, name string) bool {
+	var ft *ast.FuncType
+	switch f := fn.(type) {
+	case *ast.FuncDecl:
+		ft = f.Type
+	case *ast.FuncLit:
+		ft = f.Type
+	}
+	if ft == nil || ft.Params == nil {
+		return false
+	}
+	for _, p := range ft.Params.List {
+		for _, id := range p.Names {
+			if id.Name == name {
+				return true
+			}
+		}
+	}
+	return false
+}

@@ -84,8 +84,46 @@ def _deny_kind(call: Node, spec: dict, imports: dict[str, str], any_status: bool
             hit = True
         if not hit:
             return 0
+        if d.get("aborts") and _copied_ctx(op, call):
+            return 0   # an abort of c.Copy() stops nothing
         return 2 if d.get("aborts") else 1
     return 0
+
+
+def _is_copy_call(n: Node | None) -> bool:
+    if n is None or n.type != "call_expression" or n.child_by_field_name("arguments").named_children:
+        return False
+    func = n.child_by_field_name("function")
+    return func.type == "selector_expression" and _t(func.child_by_field_name("field")) == "Copy"
+
+
+def _bare_expr(n: Node | None) -> Node | None:
+    while n is not None and n.type == "parenthesized_expression" and n.named_children:
+        n = n.named_children[0]
+    return n
+
+
+def _copied_ctx(op: Node | None, call: Node) -> bool:
+    """op is x.Copy(), or a variable whose latest assignment before the call, in a block that holds the call, is
+    x.Copy(). gin: aborting a copy of the context does not stop the chain of the request."""
+    op = _bare_expr(op)
+    if op is None or op.type != "identifier":
+        return _is_copy_call(op)
+    name, inner = _t(op), call
+    while inner.parent is not None:   # inner to outer: the first block that assigns the name decides
+        block = inner.parent
+        for st in reversed([c for c in block.named_children if c.end_byte <= inner.start_byte]):
+            if st.type in ("short_var_declaration", "assignment_statement"):
+                left, right = st.child_by_field_name("left"), st.child_by_field_name("right")
+                for i, nm in enumerate(left.named_children):
+                    if _t(nm) == name:
+                        vals = right.named_children
+                        return i < len(vals) and _is_copy_call(_bare_expr(vals[i]))
+        if block.type in ("func_literal", "function_declaration", "method_declaration") and any(
+                nm == name for nm, _ in _params(block)):
+            return False
+        inner = block
+    return False
 
 
 def _deny_value(sel: Node, spec: dict, imports: dict[str, str]) -> bool:
@@ -149,6 +187,7 @@ class _St(NamedTuple):
     pe: bool = False   # the innermost branch tests an error (any error, not only a credential one)
     eb: bool = False   # gin: inside the branch of a lookup error (or past an if whose other side left)
     ms: bool = False   # gin: a call in such a branch may have stopped the chain: nothing further here is proven
+    br: bool = False   # a break was run: the rest of this switch, select or loop body is skipped
 
 
 def _apply(q: _St, nx: bool, dn: bool, un: bool, wr: bool = False) -> _St:
@@ -486,6 +525,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         for n in _walk(s, skip_literals=True):
             if n.type == "call_expression":
                 nx = nx or is_next(n, forms)
+                if min_kind == 2 and n.parent is not None and n.parent.type == "go_statement":
+                    continue   # the chain does not wait for a new goroutine
                 kind = _deny_kind(n, spec, imports)
                 dn = dn or kind >= min_kind
                 wr = wr or (min_kind == 2 and kind == 1)
@@ -1028,6 +1069,86 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 return True
         return False
 
+    def err_operand(n):
+        """The switched value is an error variable, or errors.Unwrap (or the like) of one: (the error comes from a
+        credential call, it is called an error)."""
+        n = unparen(n)
+        if n is not None and n.type == "call_expression":
+            func, an = n.child_by_field_name("function"), n.child_by_field_name("arguments").named_children
+            if func.type == "selector_expression" and len(an) == 1 and _default_name(
+                    imports.get(_t(func.child_by_field_name("operand")), "")) == "errors":
+                n = unparen(an[0])
+        if n is None or n.type != "identifier":
+            return False, False
+        return bool(is_err_var(_t(n), n.start_byte, reads_request(n))), "err" in _t(n).lower()
+
+    def clause_err(tag, case):
+        """What a switch clause says about the error: (its body runs with one, there is one when it does not match,
+        it matches only when there is none, there is an error of any origin when it does not match)."""
+        if case.type == "type_case":
+            vals = case.children_by_field_name("type")
+        else:
+            value = case.child_by_field_name("value")
+            vals = value.named_children if value is not None else []
+        vals = [v for v in vals if v.is_named and v.type != "comment"]
+        if tag is not None and _t(tag) != "true":   # switch err { case nil: ... }, switch err.(type) { ... }
+            cred, named = err_operand(tag)
+            nils = sum(_t(v) == "nil" for v in vals)
+            return (cred and nils < len(vals), cred and nils > 0, (cred or named) and nils == len(vals),
+                    named and nils > 0)
+        inside = after = clear = pe = False
+        for v in vals:
+            text, reads, ne, eq = _t(v), reads_request(v), False, False
+            ms = list(_NIL_CMP_RE.finditer(text))
+            for m in ms:
+                pe = pe or (m.group(2) == "==" and "err" in m.group(1).lower())
+                if is_err_var(m.group(1), v.start_byte, reads):
+                    ne, eq = ne or m.group(2) == "!=", eq or m.group(2) == "=="
+            alt = "||" in text or len(vals) > 1
+            inside = inside or ne or (eq and alt)
+            after = after or eq or (ne and "&&" in text)
+            clear = eq and not ne and not alt and len(ms) == 1
+        return inside, after, clear, pe
+
+    def clause_body(parts, i):
+        """The body of clause i, followed by the next one when it ends in fallthrough."""
+        out = []
+        for part in parts[i:]:
+            stmts = _stmts(part)
+            if not stmts or stmts[-1].type != "fallthrough_statement":
+                return out + stmts
+            out += stmts[:-1]
+        return out
+
+    def run_cases(s, states, poison):
+        """The clauses of an expression or type switch. A clause that is entered on a credential error, and what runs
+        when an earlier clause matched only the nil error, is an error branch (e) as the branches of an if are. It
+        never gives the proof of a definite finding (row)."""
+        tag = s.child_by_field_name("value")
+        parts = [p for p in s.named_children if p.type.endswith("_case")]
+        after = pe_after = False
+        known = {}
+        for part in parts:
+            if part.type != "default_case":
+                inside, aft, clear, pe = clause_err(tag, part)
+                fails = part.type == "expression_case" and case_fails(s, part)
+                known[part.id] = ((inside or after) and not clear, (fails or pe_after) and not clear)
+                after, pe_after = after or aft, pe_after or pe
+        exhaustive = False
+        for part in parts:   # default runs when no clause matches, wherever it is written
+            if part.type == "default_case":
+                exhaustive, known[part.id] = True, (after, pe_after)
+        if exhaustive:
+            out = {st._replace(wrow=False) if st.eb else st for st in states}
+        else:
+            out = {st._replace(e=st.e or after) for st in states}
+        for i, part in enumerate(parts):
+            err, fails = known[part.id]
+            for st in states:
+                run = st._replace(x=st.x or poison, pe=st.pe or fails, e=st.e or err)
+                out |= {q._replace(x=st.x, pe=st.pe, eb=st.eb, br=False) for q in run_block(clause_body(parts, i), {run})}
+        return out
+
     def switch_clean(s):
         tag = s.child_by_field_name("value")
         if tag is not None:
@@ -1053,11 +1174,14 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     exit_at: list[tuple[int, int]] = []   # (byte offset, line) of each exit
 
     def run_block(stmts, states):
+        done = set()
         for s in stmts:
+            done |= {st for st in states if st.br}
+            states = {st for st in states if not st.br}
             if not states:
                 break
             states = run_stmt(s, states)
-        return states
+        return states | done
 
     def run_stmt(s, states):
         t = s.type
@@ -1150,19 +1274,22 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             poison = t in ("type_switch_statement", "select_statement") or (
                 t == "expression_switch_statement" and not switch_clean(s))
             states = {st._replace(row=False) for st in states}
+            if t != "select_statement" and t != "for_statement":
+                return run_cases(s, states, poison)
             out = set(states)   # the path that takes no case: with a default, or in a select, there is none
-            if t == "select_statement" or any(p.type == "default_case" for p in s.named_children):
+            if t == "select_statement":
                 out = {st._replace(wrow=False) if st.eb else st for st in out}
             for part in s.named_children:
                 if part.type == "block" or part.type.endswith("_case") or part.type == "default_case":
-                    fails = part.type == "expression_case" and case_fails(s, part)
                     for st in states:
-                        run = st._replace(x=st.x or (poison and part.type != "block"), pe=st.pe or fails)
-                        out |= {q._replace(x=st.x, pe=st.pe, eb=st.eb) for q in run_block(_stmts(part), {run})}
+                        run = st._replace(x=st.x or (poison and part.type != "block"))
+                        out |= {q._replace(x=st.x, pe=st.pe, eb=st.eb, br=False) for q in run_block(_stmts(part), {run})}
             return out
         nx, dn, un, wr = effects(s)
         if t in ("break_statement", "continue_statement", "goto_statement") or (min_kind == 2 and (dn or un)):
             states = {st._replace(row=False) for st in states}
+        if t == "break_statement" and not s.named_children:
+            return {st._replace(br=True) for st in states}
         if t == "return_statement":
             hd = min_kind == 2 and hands_ctx(s)
             for st in states:

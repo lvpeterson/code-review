@@ -39,7 +39,7 @@ def _type_origin(type_text: str, imports: dict[str, str]) -> tuple[str, str] | N
     return (fw, kind) if kind else None
 
 
-def _value_origin(value: Node, scope: Node, imports: dict[str, str], depth: int,
+def _value_origin(value: Node, scope: Node, imports: dict[str, str], depth: int, memo: dict | None = None,
                   ) -> tuple[str, str] | None:
     if depth > 4:
         return None
@@ -57,7 +57,7 @@ def _value_origin(value: Node, scope: Node, imports: dict[str, str], depth: int,
             while root is not None and root.type == "call_expression":
                 rf = root.child_by_field_name("function")
                 root = rf.child_by_field_name("operand") if rf is not None and rf.type == "selector_expression" else None
-            base = _router_origin(_t(root), scope, imports, depth=depth + 1) if root is not None else None
+            base = _router_origin(_t(root), scope, imports, depth=depth + 1, memo=memo) if root is not None else None
             if base:
                 spec = tables.frameworks[base[0]]
                 if spec["group_methods"].get(fld, {}).get("kind") in _GROUP_KINDS:
@@ -65,18 +65,34 @@ def _value_origin(value: Node, scope: Node, imports: dict[str, str], depth: int,
                 if base[0] == "gorilla_mux" and fld == "Subrouter":
                     return base[0], "subrouter"
     elif value.type == "identifier":
-        return _router_origin(_t(value), scope, imports, depth=depth + 1)
+        return _router_origin(_t(value), scope, imports, depth=depth + 1, memo=memo)
     return None
 
 
 def _router_origin(ident: str, fn_node: Node, imports: dict[str, str],
                    fields: dict | None = None, recv: tuple[str, str] | None = None,
-                   depth: int = 0) -> tuple[str, str] | None:
+                   depth: int = 0, memo: dict | None = None) -> tuple[str, str] | None:
     """(framework, kind) of ``ident`` by following ``:=`` / ``=`` / ``var`` in the
     same function (or file-level vars) to a catalog constructor or Group-like
     call, or a parameter / field typed with a catalog router type."""
     if depth > 4:
         return None
+    # many c := c.Copy() in one file ask the same question again and again; the memo lives for one lookup
+    memo = {} if memo is None else memo
+    key = (ident, fn_node.id, depth)
+    if key not in memo:
+        memo[key] = _router_origin_of(ident, fn_node, imports, depth, memo)
+    if memo[key]:
+        return memo[key]
+    if fields and recv and ident.startswith(recv[0] + "."):
+        ty = fields.get((recv[1], ident.split(".", 1)[1]))
+        if ty:
+            return _type_origin(ty, imports)
+    return None
+
+
+def _router_origin_of(ident: str, fn_node: Node, imports: dict[str, str], depth: int,
+                      memo: dict) -> tuple[str, str] | None:
     scopes = [fn_node, _root(fn_node)]
     for scope in scopes:
         for n in _walk(scope):
@@ -93,13 +109,9 @@ def _router_origin(ident: str, fn_node: Node, imports: dict[str, str],
                         return o
             for name, value in _assign_pairs(n):
                 if name == ident:
-                    o = _value_origin(value, scope, imports, depth)
+                    o = _value_origin(value, scope, imports, depth, memo)
                     if o:
                         return o
-    if fields and recv and ident.startswith(recv[0] + "."):
-        ty = fields.get((recv[1], ident.split(".", 1)[1]))
-        if ty:
-            return _type_origin(ty, imports)
     return None
 
 

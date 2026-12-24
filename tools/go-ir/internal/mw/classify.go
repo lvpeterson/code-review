@@ -180,8 +180,9 @@ type posVal struct {
 // one that called a local closure or stored method value that aborts. pe: the innermost branch tests an error (any
 // error, not only a credential one). eb: inside the branch of a lookup error (or past an if whose other side left);
 // ms: a call in such a branch may have stopped the chain, so nothing further on this path is proven (see stop.go).
+// br: a break was run, the rest of the body of this switch, select or loop is skipped.
 type state struct {
-	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms bool
+	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br bool
 }
 
 func (q state) apply(nx, dn, un, wr bool) state {
@@ -622,6 +623,8 @@ func (a *analyzer) denyKindOf(call *ast.CallExpr, fd *fileData, info *types.Info
 		switch {
 		case !hit:
 			return 0
+		case d.Aborts && copiedCtx(op, fd, call.Pos()):
+			return 0 // an abort of c.Copy() stops nothing
 		case d.Aborts:
 			return 2
 		}
@@ -838,12 +841,18 @@ func (a *analyzer) pathCases(b *ast.BlockStmt, fd *fileData, info *types.Info) b
 }
 
 func (a *analyzer) effects(s ast.Node) (nx, dn, un, wr bool) {
+	async := map[*ast.CallExpr]bool{}
 	ast.Inspect(s, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.FuncLit:
 			return false
+		case *ast.GoStmt:
+			async[x.Call] = a.minKind == 2
 		case *ast.CallExpr:
 			nx = nx || a.isNext(x)
+			if async[x] {
+				return true // the chain does not wait for a new goroutine
+			}
 			dn = dn || a.isDenyCall(x, a.fd, a.info)
 			wr = wr || a.isWriter(x)
 			switch a.calleeDenies(x) {
@@ -947,13 +956,23 @@ func mapStates(in []state, f func(state) state) []state {
 }
 
 func (a *analyzer) block(stmts []ast.Stmt, states []state) []state {
+	var done []state
 	for _, s := range stmts {
-		if len(states) == 0 {
+		var run []state
+		for _, q := range states {
+			if q.br {
+				done = addState(done, q)
+			} else {
+				run = append(run, q)
+			}
+		}
+		states = nil
+		if len(run) == 0 {
 			break
 		}
-		states = a.stmt(s, states)
+		states = a.stmt(s, run)
 	}
-	return states
+	return union(states, done)
 }
 
 func (a *analyzer) branches(states []state, bodies ...[]ast.Stmt) []state {
@@ -975,7 +994,7 @@ func (a *analyzer) caseStates(states []state, poison bool, bodies ...[]ast.Stmt)
 			run := st
 			run.row, run.x = false, st.x || poison
 			for _, q := range a.block(b, []state{run}) {
-				q.x, q.eb = st.x, st.eb
+				q.x, q.eb, q.br = st.x, st.eb, false
 				out = addState(out, q)
 			}
 		}
@@ -1123,28 +1142,11 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 			}
 		}
 		states = a.handed(states, heads...)
-		poison := !a.switchClean(x)
-		out := noCase(a.branchesX(states, poison), hasDefault(x.Body))
-		for _, c := range x.Body.List {
-			cc, ok := c.(*ast.CaseClause)
-			if !ok {
-				continue
-			}
-			fails := a.caseFails(x, cc)
-			for _, st := range states {
-				in := st
-				in.pe = st.pe || fails
-				for _, q := range a.caseStates([]state{in}, poison, cc.Body) {
-					q.pe = st.pe
-					out = addState(out, q)
-				}
-			}
-		}
-		return out
+		return a.cases(states, x.Body, x.Tag, !a.switchClean(x), func(cc *ast.CaseClause) bool { return a.caseFails(x, cc) })
 	case *ast.TypeSwitchStmt:
 		a.header(x.Init, x.Assign)
 		states = a.handed(states, x.Init, x.Assign)
-		return union(noCase(a.branchesX(states, true), hasDefault(x.Body)), a.caseStates(states, true, caseBodies(x.Body)...))
+		return a.cases(states, x.Body, typeSwitchOperand(x), true, func(*ast.CaseClause) bool { return false })
 	case *ast.SelectStmt:
 		for _, c := range x.Body.List {
 			if cc, ok := c.(*ast.CommClause); ok && cc.Comm != nil {
@@ -1180,9 +1182,12 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		return nil
 	}
 	nx, dn, un, wr := a.effects(s)
-	_, jump := s.(*ast.BranchStmt)
+	b, jump := s.(*ast.BranchStmt)
 	if jump || (a.minKind == 2 && (dn || un)) {
 		states = mapStates(states, func(q state) state { q.row = false; return q })
+	}
+	if jump && b.Tok == token.BREAK && b.Label == nil {
+		return mapStates(states, func(q state) state { q.br = true; return q })
 	}
 	if es, ok := s.(*ast.ExprStmt); ok && strings.HasPrefix(a.fd.text(es), "panic(") {
 		return nil

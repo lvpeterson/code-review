@@ -1844,13 +1844,14 @@ GIN_STOP = {
 }
 
 
-def _gin_stop_app(root):
+def _gin_stop_app(root, shapes=None):
+    shapes = shapes or GIN_STOP
     src = GIN_STOP_HEAD.replace("func main() {}\n\n", "")
-    for n, (pre, body, _) in GIN_STOP.items():
+    for n, (pre, body, _) in shapes.items():
         src += (f"func {n}(c *gin.Context) {{\n\traw := c.GetHeader(\"Authorization\")\n\tif raw == \"\" {{\n"
                 f"\t\tc.AbortWithStatus(401)\n\t\treturn\n\t}}\n\t{pre}\n\t_, err := jwt.Parse(raw, kf)\n\t{body}\n}}\n\n")
     src += "func h(c *gin.Context) {}\n\nfunc main() {\n\tr := gin.New()\n"
-    src += "".join(f'\tr.GET("/{n}", {n}, h)\n' for n in GIN_STOP) + "}\n"
+    src += "".join(f'\tr.GET("/{n}", {n}, h)\n' for n in shapes) + "}\n"
     _w(root, "main.go", src)
 
 
