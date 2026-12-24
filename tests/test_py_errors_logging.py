@@ -1008,3 +1008,83 @@ def test_negated_deny_word_is_allow_meaning(tmp_path, handler, hit):
 def test_helper_inside_a_substring_only_name_is_review_low(tmp_path):
     src = "\ndef isauthenticated(r):\n" + textwrap.indent(_auth("return True", "run_it"), "    ")
     assert [f.severity for f in _ids(_flask(tmp_path, src), "PY-ERR-003")] == ["low"]
+
+
+# -- fix round 3: not-found lookups, deny names need an auth meaning, mixed fallbacks (P61, P61b) ---
+
+
+def _deny_fn(name: str, body: str) -> str:
+    return f"\ndef {name}(jti):\n" + textwrap.indent(body, "    ") + "\n"
+
+
+def _err3(tmp_path, src: str) -> list:
+    return [(f.severity, f.confidence) for f in _ids(_flask(tmp_path, src), "PY-ERR-003")]
+
+
+def _lookup(clause: str, call: str = "RevokedToken.objects.get(jti=jti)") -> str:
+    return f"try:\n    {call}\n    return True\nexcept {clause}:\n    return False"
+
+
+@pytest.mark.parametrize("name,clause", [
+    ("is_token_revoked", "RevokedToken.DoesNotExist"), ("is_token_revoked", "ObjectDoesNotExist"),
+    ("is_token_revoked", "DoesNotExist"), ("is_user_blocked", "KeyError"), ("is_banned", "NoResultFound"),
+    ("is_banned", "(KeyError, LookupError)"), ("is_port_blocked", "KeyError"),
+])
+def test_not_found_lookup_is_clean(tmp_path, name, clause):
+    assert not _err3(tmp_path, _deny_fn(name, _lookup(clause)))
+
+
+@pytest.mark.parametrize("clause", ["Exception", "(KeyError, RedisError)", "MyKeyError"])
+def test_broad_handler_around_a_lookup_is_open(tmp_path, clause):
+    assert _err3(tmp_path, _deny_fn("is_token_revoked", _lookup(clause))) == [("high", None)]
+
+
+def test_not_found_without_a_literal_true_is_open(tmp_path):
+    body = "try:\n    return lookup_token(jti)\nexcept KeyError:\n    return False"
+    assert _err3(tmp_path, _deny_fn("is_token_revoked", body)) == [("high", None)]
+
+
+@pytest.mark.parametrize("name", [
+    "is_file_locked", "is_cache_expired", "is_row_locked", "is_license_expired", "is_expired", "is_locked",
+])
+def test_plain_resource_state_is_clean(tmp_path, name):
+    assert not _err3(tmp_path, _auth("return False", name))
+
+
+@pytest.mark.parametrize("name", [
+    "is_port_blocked", "is_job_blocked", "is_host_blocklisted", "is_region_restricted", "is_host_blacklisted",
+    "is_host_suspended", "is_feature_disabled", "is_path_forbidden", "is_blocked_host",
+])
+def test_access_word_without_auth_noun_is_review_low(tmp_path, name):
+    assert _err3(tmp_path, _auth("return False", name)) == [("low", "REVIEW")]
+
+
+@pytest.mark.parametrize("name", [
+    "is_token_revoked", "is_account_suspended", "is_ip_blocklisted", "is_jti_expired", "access_denied",
+    "is_revoked",
+])
+def test_deny_name_with_auth_meaning_is_high(tmp_path, name):
+    assert _err3(tmp_path, _auth("return False", name)) == [("high", None)]
+
+
+def test_access_word_before_an_allow_word_keeps_its_polarity(tmp_path):
+    assert _err3(tmp_path, _auth("return True", "is_disabled_auth_allowed")) == [("high", None)]
+
+
+@pytest.mark.parametrize("handler", [
+    "return db_revoked(jti)", "return True if jti in LOCAL else False", "return False if jti else True",
+    "return jti and True or False", "r = db_revoked(jti)\nreturn r",
+])
+@pytest.mark.parametrize("name", ["is_token_revoked", "is_banned"])
+def test_mixed_fallback_is_review(tmp_path, name, handler):
+    helper = "\ndef db_revoked(j):\n    if j in LOCAL:\n        return True\n    return False\n"
+    body = "try:\n    return redis.exists(jti)\nexcept RedisError:\n" + textwrap.indent(handler, "    ")
+    assert _err3(tmp_path, helper + _deny_fn(name, body)) == [("medium", "REVIEW")]
+
+
+@pytest.mark.parametrize("name", [
+    "verified_user_id", "get_verified_user_id", "token_verification_path", "validates_token_id",
+    "checks_permission_path",
+])
+def test_verify_word_forms_beat_the_exempt_suffix(tmp_path, name):
+    assert _err3(tmp_path, _auth("return True", name)) == [("high", None)]

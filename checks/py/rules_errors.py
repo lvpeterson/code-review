@@ -516,9 +516,16 @@ def _suppresses(project: PyProject, module: str, st) -> list:
 _AUTH_METHODS = {"has_permission", "has_object_permission", "test_func"}
 _VERIFY_SEGMENTS = {"verify", "verified", "verification", "validate", "check"}
 _NOT_AUTH_LAST = {"count", "url", "name", "title", "path", "label", "id", "ids"}
-_NEVER_EXEMPT = {"verify", "validate", "check", "authenticate", "authorize"}  # whatever the name ends in
+_NEVER_EXEMPT = {"verify", "verified", "verification", "validate", "validates", "check", "checks",
+                 "authenticate", "authorize"}  # whatever the name ends in
 _PRINCIPAL = {"user", "payload", "claims", "decoded"}
-_DENY_LAST = {"expired", "invalid", "revoked", "blocked", "banned", "locked", "denied"}  # True denies
+_ACCESS_WORDS = {"blocked", "blocklisted", "blacklisted", "suspended", "disabled", "restricted", "forbidden"}
+_DENY_LAST = {"expired", "invalid", "revoked", "banned", "locked", "denied"} | _ACCESS_WORDS  # True denies
+_ALLOW_LAST = {"allowed", "enabled", "valid", "active", "permitted", "ok", "authorized"}
+_AUTH_DENY_LAST = {"banned", "revoked", "denied"}
+_AUTH_NOUNS = {"token", "jwt", "jti", "session", "user", "account", "permission", "access", "key", "cert",
+               "certificate", "password", "credential", "ip", "signature"}
+_NOT_FOUND = {"DoesNotExist", "ObjectDoesNotExist", "NoResultFound", "KeyError", "LookupError"}
 _FALSY = {"closed", "false", "true"}  # the states a constant can be in
 _DENY_NAME = re.compile(r"(?i)forbidden|unauthori[sz]ed|unauthenticated|notallowed|not_allowed|denied|no_permission"
                         r"|notfound|badrequest|anonymous|redirect_to_login")
@@ -534,10 +541,22 @@ def _status(node) -> bool:
     return bool(d and _STATUS_NAME.match(_last(d)))
 
 
+def _literals(n: ast.BoolOp) -> set:
+    """The True / False written as operands of `n`, through nested `and` / `or`."""
+    out: set = set()
+    for v in n.values:
+        if isinstance(v, ast.BoolOp):
+            out |= _literals(v)
+        elif isinstance(v, ast.Constant) and isinstance(v.value, bool):
+            out.add(v.value)
+    return out
+
+
 class _Paths:
     """Walk what runs after an exception is caught. A value is "open" (truthy constant or the
     user), "closed" (falsy or a denial) or "review" (unreadable). In a deny-meaning function
-    (`is_token_expired`) the booleans are kept apart as "true" (refuses) and "false" (allows)."""
+    (`is_token_expired`) the booleans are kept apart as "true" (refuses) and "false" (allows), and
+    "mixed" is an expression or helper that can be either."""
 
     def __init__(self, project: PyProject, module: str, wrapped: set, depth: int = 0, deny: bool = False):
         self.project, self.module, self.wrapped, self.depth = project, module, wrapped, depth
@@ -578,9 +597,13 @@ class _Paths:
             return "review" if t is None else ("closed" if t else "open")
         if isinstance(n, ast.IfExp):
             both = {self.value(n.body, env), self.value(n.orelse, env)}
+            if "mixed" in both or {"true", "false"} <= both:
+                return "mixed"
             return next((v for v in ("open", "false", "review") if v in both), "closed")
         if isinstance(n, ast.BoolOp):
             got = {self.value(v, env) for v in n.values}
+            if self.deny and {True, False} <= _literals(n):
+                return "mixed"
             if not got <= _FALSY or (not self.deny and got != {"closed"}):
                 return "review"
             return "false" if "false" in got else "closed"
@@ -609,6 +632,8 @@ class _Paths:
                 sub = _Paths(self.project, target.module, set(), self.depth + 1, self.deny)
                 sub.run(target.node.body, {})
                 got = {v for _n, v, _s in sub.returns}
+                if got <= _FALSY | {"mixed"} and ("mixed" in got or {"true", "false"} <= got):
+                    return "mixed"
                 if got <= _FALSY:
                     return "false" if "false" in got else "closed"
         return "review"
@@ -750,9 +775,35 @@ def _lets_in(ret: ast.Return, value: str) -> bool:
 
 
 def _deny_meaning(name: str) -> bool:
-    """True from such a function refuses (`is_banned`); `verify_token_not_expired` is the opposite."""
+    """True from such a function refuses (`is_banned`, `is_blocked_host`); `verify_token_not_expired`
+    and `is_disabled_user_allowed` are the opposite."""
     segs = _segments(name)
-    return bool(segs) and segs[-1] in _DENY_LAST and "not" not in segs
+    if not segs or "not" in segs:
+        return False
+    return segs[-1] in _DENY_LAST or (
+        segs[0] == "is" and segs[-1] not in _ALLOW_LAST and bool(_ACCESS_WORDS & set(segs)))
+
+
+def _deny_tier(name: str, auth_named: bool) -> Optional[str]:
+    """How much a deny-meaning name that allows on failure says: "high" with an auth meaning, "low"
+    with only an access-control word, None for a plain resource state (`is_file_locked`)."""
+    if not _deny_meaning(name):
+        return None
+    segs = _segments(name)
+    if auth_named or segs[-1] in _AUTH_DENY_LAST or _AUTH_NOUNS & set(segs):
+        return "high"
+    return "low" if _ACCESS_WORDS & set(segs) else None
+
+
+def _not_found(node, handler) -> bool:
+    """A lookup that answers True when the row is there and only catches "it is not there"."""
+    if not isinstance(handler, ast.ExceptHandler) or handler.type is None:
+        return False
+    types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    if not types or not all(_last(_dotted(t)) in _NOT_FOUND for t in types):
+        return False
+    returns = [n.value for n in _walk_no_defs(node.body) if isinstance(n, ast.Return)]
+    return bool(returns) and all(isinstance(v, ast.Constant) and v.value is True for v in returns)
 
 
 def _open_paths(project: PyProject) -> dict:
@@ -764,8 +815,8 @@ def _open_paths(project: PyProject) -> dict:
     for mod in app_modules(project):
         for fn, chain in _functions(mod.pf.tree):
             strict = any(_auth_function(f.name) for f in chain + (fn,))
-            deny = _deny_meaning(fn.name)
             weak = any(is_auth_named(f.name) for f in chain + (fn,))  # only inside a longer word
+            deny = _deny_tier(fn.name, strict or weak)
             if not (strict or weak or deny):
                 continue
             wrapped = {a.arg for f in chain for a in f.args.posonlyargs + f.args.args} - {"self", "cls", "request"}
@@ -777,7 +828,7 @@ def _open_paths(project: PyProject) -> dict:
                 else:
                     continue
                 for h, body in handlers:
-                    _judge(project, mod, fn, node, h, body, wrapped, hit, strict, weak)
+                    _judge(project, mod, fn, node, h, body, wrapped, hit, strict, weak, deny)
     project.__dict__["_fail_open"] = hit
     return hit
 
@@ -785,9 +836,9 @@ def _open_paths(project: PyProject) -> dict:
 _KINDS = {"low": 1, "review": 2, "high": 3}
 
 
-def _judge(project, mod, fn, node, handler, body, wrapped, hit: dict, strict: bool, weak: bool) -> None:
-    deny = _deny_meaning(fn.name)
-    paths = _Paths(project, mod.name, wrapped, deny=deny)
+def _judge(project, mod, fn, node, handler, body, wrapped, hit: dict, strict: bool, weak: bool,
+           deny: Optional[str]) -> None:
+    paths = _Paths(project, mod.name, wrapped, deny=deny is not None)
     env, jumped = paths.run(body, _before(paths, fn, node))
     inside = len(paths.returns)
     if env is not None or jumped:
@@ -802,19 +853,27 @@ def _judge(project, mod, fn, node, handler, body, wrapped, hit: dict, strict: bo
                 break
     for i, (ret, value, set_after) in enumerate(paths.returns):
         allows = value == "false"  # `is_token_expired` answering False lets the token in
-        value = {"false": "open", "true": "closed"}.get(value, value)
+        if allows and _not_found(node, handler):
+            continue
+        mixed = value == "mixed"
+        value = {"false": "open", "true": "closed", "mixed": "review"}.get(value, value)
         # after the except, only what is certainly allowed, or what the except itself set, counts
         if value == "closed" or (value == "review" and i >= inside and not (
                 {_dotted(x) for x in ast.walk(ret) if isinstance(x, ast.Name)} & set_after)):
             continue
-        if not strict and not allows and not (weak and _lets_in(ret, value)):
+        if not strict and not allows and not mixed and not (weak and _lets_in(ret, value)):
             continue
         line = handler.lineno
         for t in _walk_no_defs([handler]):
             if isinstance(t, ast.ExceptHandler) and t.lineno <= ret.lineno <= t.end_lineno:
                 line = max(line, t.lineno)
         key = (mod.pf.rel, line)
-        kind = "high" if allows else "low" if not strict else "high" if value == "open" else "review"
+        if allows:
+            kind = deny
+        elif mixed:
+            kind = "review" if deny == "high" else "low"
+        else:
+            kind = "low" if not strict else "high" if value == "open" else "review"
         if _KINDS[kind] > _KINDS.get(hit.get(key), 0):
             hit[key] = kind
 
