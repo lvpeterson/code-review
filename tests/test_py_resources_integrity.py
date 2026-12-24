@@ -645,3 +645,30 @@ def test_subclass_https_override_wins(tmp_path):
     source = (f"import requests\nclass B:\n    BASE = {API}\nclass C(B):\n    BASE = 'https://api.partner.com'\n"
               f"    def f(self):\n        requests.get(self.BASE + '/x', timeout=3)\n")
     assert lib(tmp_path, source, "PY-CONSUME-002") == []
+
+
+# -- DRF's own LimitOffsetPagination has no max_limit ---------------------------------------
+
+LIMIT_OFFSET = ("REST_FRAMEWORK = {\n    'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.LimitOffsetPagination',\n"
+                "    'PAGE_SIZE': 20}\n")
+
+
+@pytest.mark.parametrize("attrs,settings,extra", [
+    ("    pagination_class = LimitOffsetPagination\n", PAGED, ""),
+    ("    pagination_class = LimitOffsetPagination\n", "", ""),
+    ("", LIMIT_OFFSET, ""),
+    ("", LIMIT_OFFSET.replace(",\n    'PAGE_SIZE': 20", ""), ""),
+])
+def test_drf_builtin_limit_offset(tmp_path, attrs, settings, extra):
+    found = drf(tmp_path, attrs, settings, extra)
+    # without PAGE_SIZE the low "returns every row" finding stays beside it
+    assert verdict([f for f in found if f.severity == "medium"]) == "yes", found
+
+
+@pytest.mark.parametrize("attrs,settings,extra", [
+    ("    pagination_class = Pg\n", LIMIT_OFFSET, "class Pg(LimitOffsetPagination):\n    max_limit = 100\n"),
+    ("    pagination_class = PageNumberPagination\n", LIMIT_OFFSET, ""),
+    ("    pagination_class = None\n", LIMIT_OFFSET, ""),
+])
+def test_drf_limit_offset_not_reported(tmp_path, attrs, settings, extra):
+    assert [f for f in drf(tmp_path, attrs, settings, extra) if f.severity == "medium"] == []

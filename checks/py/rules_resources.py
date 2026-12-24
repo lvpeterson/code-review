@@ -1232,7 +1232,7 @@ def _drf(project: PyProject, routes: list, hits: _Hits) -> None:
             continue
         unit = _Unit(project, None, route, caller_text(route), route.meta.get("api_surface"))
         own = _class_value(project, sym, "pagination_class")
-        paged, review, pager = True, False, None
+        paged, review, pager, style = True, False, None, ""
         if own is not None:
             if _is_none(own[1]):
                 paged = False
@@ -1253,6 +1253,20 @@ def _drf(project: PyProject, routes: list, hits: _Hits) -> None:
                 isinstance(n, (ast.Name, ast.Attribute)) and _leaf(n) in ("paginate_queryset", "super")
                 or isinstance(n, ast.Call) and _leaf(n.func) == "super" for n in ast.walk(listing)):
             paged, review = False, True
+        # DRF's own LimitOffsetPagination has no max_limit: `?limit=` asks for any number of rows
+        builtin = pager is None and style == "offset"
+        if builtin:
+            module, line = sym.module, sym.node.lineno
+            if own is None:  # the global default: one finding, where it is set
+                at = next((n.lineno for n in _tree(project, default_module).nodes
+                           if isinstance(n, ast.Constant) and n.value == default.value), None)
+                module, line = (default_module, at) if at else (module, line)
+            if own is not None or "drf-default" not in seen:
+                if own is None:
+                    seen.add("drf-default")
+                hits.add(unit, module, line, "PY-RES-003", "medium", "Paginator lets the client choose any page size",
+                         "rest_framework.pagination.LimitOffsetPagination has no max_limit, so the client sets the "
+                         "page size. Subclass it and set max_limit.", False)
         if not paged:
             hits.add(unit, sym.module, sym.node.lineno, "PY-RES-003", "low", "List view returns every row",
                      "The view has no pagination class, or no page size, so one request returns the whole "
