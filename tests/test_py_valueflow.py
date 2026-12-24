@@ -1,0 +1,412 @@
+"""Value flow for object rules: request, user and loaded-object marks per route."""
+import ast
+
+import pytest
+
+from pyfix import make_tree
+from checks import aws_lambda
+from checks.py.project import clear_project_cache, get_project
+from checks.py.valueflow import REQUEST, USER, USER_UNSURE, expr_marks, expr_origins, lambda_flow, route_flow
+from languages.python.django_analyzer import DjangoAnalyzer
+from languages.python.fastapi_analyzer import FastAPIAnalyzer
+from languages.python.flask_analyzer import FlaskAnalyzer
+
+_ANALYZERS = {"flask": FlaskAnalyzer, "fastapi": FastAPIAnalyzer, "django": DjangoAnalyzer}
+_FLASK = "from flask import Flask, request, session, g\napp = Flask(__name__)\n"
+_FASTAPI = "from fastapi import FastAPI, Depends, Header, HTTPException\napp = FastAPI()\n"
+
+
+def _flows(tmp_path, framework, files):
+    clear_project_cache()
+    make_tree(tmp_path, {"requirements.txt": framework + "\n", **files})
+    project = get_project(tmp_path)
+    routes = _ANALYZERS[framework](tmp_path).find_routes()
+    return project, {r.path: route_flow(project, r, framework) for r in routes}
+
+
+def _one(tmp_path, framework, files):
+    project, flows = _flows(tmp_path, framework, files)
+    assert len(flows) == 1, list(flows)
+    return project, next(iter(flows.values()))
+
+
+def _marks(project, flow, source):
+    """Marks of the argument of every `probe(...)` call whose source text is `source`."""
+    out = []
+    for frame in flow.frames:
+        for n in ast.walk(frame.fn.node):
+            if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "probe" \
+                    and ast.unparse(n.args[0]) == source:
+                out.append(expr_marks(project, flow, frame, n.args[0]))
+    assert out, source
+    return frozenset().union(*out)
+
+
+def _django(views, urls):
+    return {"urls.py": "from django.urls import path\nimport views\nurlpatterns = [" + urls + "]\n",
+            "views.py": views}
+
+
+def test_int_and_uuid_keep_request_mark(tmp_path):
+    project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + (
+        "from uuid import UUID\n"
+        "@app.route('/o/<int:oid>')\n"
+        "def h(oid):\n"
+        "    a = int(oid)\n"
+        "    b = UUID(request.args.get('u'))\n"
+        "    probe(a)\n    probe(b)\n    probe(oid)\n")})
+    for name in ("a", "b", "oid"):
+        assert REQUEST in _marks(project, flow, name)
+
+
+def test_load_in_another_module_is_seen_with_origins(tmp_path):
+    project, flow = _one(tmp_path, "flask", {
+        "repo.py": "from models import Order\ndef load(key):\n    return Order.query.get(key)\n",
+        "models.py": "class Order:\n    pass\n",
+        "app.py": _FLASK + "import repo\n@app.route('/o/<int:order_id>')\ndef h(order_id):\n"
+                           "    return repo.load(order_id)\n"})
+    assert [(s.model, s.param_names, s.implicit) for s in flow.loads] == [("Order", {"order_id"}, False)]
+    assert REQUEST in flow.loads[0].key_marks
+    assert flow.loads[0].frame.fn.qualname == "load" and flow.loads[0].frame.caller.fn.qualname == "h"
+    assert not flow.truncated
+
+
+def test_loaded_object_mark_returns_to_caller(tmp_path):
+    project, flow = _one(tmp_path, "flask", {
+        "repo.py": "from models import Order\ndef load(key):\n    obj = Order.query.get_or_404(key)\n    return obj\n",
+        "models.py": "class Order:\n    pass\n",
+        "app.py": _FLASK + "import repo\n@app.route('/o/<order_id>')\ndef h(order_id):\n"
+                           "    o = repo.load(order_id)\n    probe(o)\n    probe(o.owner_id)\n"})
+    mark = f"load:{flow.loads[0].id}"
+    assert _marks(project, flow, "o") == {mark}
+    assert _marks(project, flow, "o.owner_id") == {mark}
+
+
+@pytest.mark.parametrize("framework,files,expr", [
+    ("flask", {"app.py": _FLASK + "from flask_login import current_user\n@app.route('/x')\ndef h():\n"
+               "    probe(current_user.id)\n"}, "current_user.id"),
+    ("flask", {"app.py": _FLASK + "@app.route('/x')\ndef h():\n    probe(g.user.id)\n"}, "g.user.id"),
+    ("flask", {"app.py": _FLASK + "@app.route('/x')\ndef h():\n    probe(session['user_id'])\n"},
+     "session['user_id']"),
+    ("flask", {"app.py": _FLASK + "@app.route('/x')\ndef h():\n    probe(session.get('user_id'))\n"},
+     "session.get('user_id')"),
+    ("flask", {"app.py": _FLASK + "from flask_jwt_extended import get_jwt_identity\n@app.route('/x')\ndef h():\n"
+               "    who = get_jwt_identity()\n    probe(who)\n"}, "who"),
+    ("django", _django("def v(request):\n    probe(request.user.id)\n", "path('x/', views.v)"),
+     "request.user.id"),
+    ("django", _django("from django.views import View\nclass V(View):\n    def get(self, request):\n"
+                       "        probe(self.request.user)\n", "path('x/', views.V.as_view())"),
+     "self.request.user"),
+    ("fastapi", {"main.py": _FASTAPI + "def get_current_user(token: str = Header()):\n"
+                 "    if not token:\n        raise HTTPException(401)\n    return jwt.decode(token, 'k')\n"
+                 "@app.get('/x')\ndef h(u=Depends(get_current_user)):\n    probe(u['sub'])\n"}, "u['sub']"),
+])
+def test_user_sources_per_framework(tmp_path, framework, files, expr):
+    if framework == "fastapi":
+        files = {"main.py": "import jwt\n" + files["main.py"]}
+    project, flow = _one(tmp_path, framework, files)
+    assert _marks(project, flow, expr) == {USER}
+
+
+@pytest.mark.parametrize("dep", [
+    "def who(x_user_id: str = Header()):\n    return x_user_id\n",
+    "def who(x_user_id: str = Header()):\n    if not x_user_id:\n        raise HTTPException(401)\n"
+    "    return x_user_id\n",
+    "def who(x_user_id: str = Header(), db=None):\n    u = db.get(User, x_user_id)\n"
+    "    if not u:\n        raise HTTPException(401)\n    return u\n",
+])
+def test_header_dependency_is_not_user(tmp_path, dep):
+    project, flow = _one(tmp_path, "fastapi", {"main.py": _FASTAPI + "class User:\n    pass\n" + dep +
+                         "@app.get('/x')\ndef h(u=Depends(who)):\n    probe(u)\n"})
+    got = _marks(project, flow, "u")
+    assert USER not in got and USER_UNSURE not in got and got
+
+
+def test_unknown_dependency_is_user_unsure(tmp_path):
+    project, flow = _one(tmp_path, "fastapi", {"main.py": _FASTAPI + (
+        "from vendor_sdk import require_login\n"
+        "@app.get('/x')\ndef h(u=Depends(require_login)):\n    probe(u.id)\n")})
+    assert _marks(project, flow, "u.id") == {USER_UNSURE}
+
+
+def test_security_scheme_value_is_not_user(tmp_path):
+    project, flow = _one(tmp_path, "fastapi", {"main.py": _FASTAPI + (
+        "from fastapi.security import APIKeyHeader, OAuth2PasswordRequestForm\n"
+        "api_key_auth = APIKeyHeader(name='x')\n"
+        "@app.post('/x')\ndef h(k=Depends(api_key_auth), form: OAuth2PasswordRequestForm = Depends()):\n"
+        "    probe(k)\n    probe(form.username)\n")})
+    assert _marks(project, flow, "k") == {REQUEST}
+    assert _marks(project, flow, "form.username") == {REQUEST}
+
+
+def test_user_id_from_query_is_request_not_user(tmp_path):
+    project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + (
+        "from flask_login import current_user\n"
+        "@app.route('/x')\ndef h():\n"
+        "    uid = request.args.get('user_id') or current_user.id\n"
+        "    other = current_user.id\n"
+        "    if request.args:\n        other = lookup()\n"
+        "    mixed = f\"{current_user.id}:{request.args['k']}\"\n"
+        "    chosen = session['selected_user_id']\n"
+        "    probe(uid)\n    probe(other)\n    probe(mixed)\n    probe(chosen)\n"
+        "def lookup():\n    return DEFAULT\n")})
+    assert _marks(project, flow, "uid") == {REQUEST}
+    assert _marks(project, flow, "other") == frozenset()
+    assert _marks(project, flow, "mixed") == {REQUEST}
+    assert _marks(project, flow, "chosen") == {REQUEST}
+
+
+@pytest.mark.parametrize("views,url,names", [
+    ("from rest_framework import generics\nfrom m import Order\nclass V(generics.RetrieveAPIView):\n"
+     "    queryset = Order.objects.all()\n", "path('o/<int:pk>/', views.V.as_view())", {"pk"}),
+    ("from rest_framework import generics\nfrom m import Order\nclass V(generics.DestroyAPIView):\n"
+     "    queryset = Order.objects.all()\n    lookup_field = 'uuid'\n",
+     "path('o/<uuid>/', views.V.as_view())", {"uuid"}),
+    ("from django.views.generic import DetailView\nfrom m import Order\nclass V(DetailView):\n"
+     "    model = Order\n", "path('o/<int:pk>/', views.V.as_view())", {"pk"}),
+    ("from django.views.generic import UpdateView\nfrom m import Order\nclass V(UpdateView):\n"
+     "    model = Order\n    pk_url_kwarg = 'oid'\n", "path('o/<int:oid>/', views.V.as_view())", {"oid"}),
+    ("from django.views.generic import DeleteView\nfrom m import Order\nclass V(DeleteView):\n"
+     "    model = Order\n    def get_context_data(self, **kw):\n        return kw\n",
+     "path('o/<slug>/', views.V.as_view())", {"pk", "slug"}),
+    ("from rest_framework.views import APIView\nfrom rest_framework import generics\nfrom m import Order\n"
+     "class V(generics.GenericAPIView):\n    queryset = Order.objects.all()\n"
+     "    def get(self, request, pk):\n        return self.get_object()\n",
+     "path('o/<int:pk>/', views.V.as_view())", {"pk"}),
+])
+def test_implicit_loads(tmp_path, views, url, names):
+    _project, flow = _one(tmp_path, "django", _django(views, url))
+    assert [(s.implicit, s.model, set(s.param_names)) for s in flow.loads] == [(True, "Order", names)]
+    assert REQUEST in flow.loads[0].key_marks
+
+
+def test_viewset_detail_route_loads_and_list_does_not(tmp_path):
+    _project, flows = _flows(tmp_path, "django", {
+        "urls.py": "from rest_framework.routers import DefaultRouter\nimport views\nr = DefaultRouter()\n"
+                   "r.register('o', views.V)\nurlpatterns = r.urls\n",
+        "views.py": "from rest_framework import viewsets\nfrom m import Order\nclass V(viewsets.ModelViewSet):\n"
+                    "    queryset = Order.objects.all()\n"})
+    got = {path: len(f.loads) for path, f in flows.items()}
+    assert sorted(got.values()) == [0, 1], got
+    assert got[next(p for p in got if "<pk>" in p)] == 1
+
+
+@pytest.mark.parametrize("body", [
+    "    return Order.objects.filter(tenant=1).filter(pk=oid).select_related('x').get()\n",
+    "    qs = Order.objects.all()\n    qs = qs.filter(pk=oid)\n    qs = qs.filter(a=oid)\n    return qs.first()\n",
+    "    return get_object_or_404(Order.objects.filter(a=oid), pk=oid)\n",
+])
+def test_chained_query_is_one_load(tmp_path, body):
+    _project, flow = _one(tmp_path, "django", _django(
+        "from django.shortcuts import get_object_or_404\nfrom m import Order\ndef v(request, oid):\n" + body,
+        "path('o/<int:oid>/', views.v)"))
+    assert len(flow.loads) == (2 if body.count("get_object_or_404(") else 1)
+    assert all(s.model == "Order" for s in flow.loads)
+
+
+def test_user_filter_counts_only_on_the_same_path(tmp_path):
+    _project, flow = _one(tmp_path, "django", _django(
+        "from m import Order\ndef v(request, oid):\n"
+        "    a = Order.objects.filter(owner=request.user).get(pk=oid)\n"
+        "    b = request.user.orders.get(pk=oid)\n"
+        "    qs = Order.objects.all()\n"
+        "    if request.GET.get('mine'):\n        qs = qs.filter(owner=request.user)\n"
+        "    c = qs.get(pk=oid)\n"
+        "    q = Order.objects.filter(pk=oid)\n    mine = q.filter(owner=request.user)\n    d = q.get()\n",
+        "path('o/<int:oid>/', views.v)"))
+    users = {s.node.lineno: USER in s.key_marks for s in flow.loads}
+    assert users == {3: True, 4: True, 8: False, 9: False}, users
+
+
+@pytest.mark.parametrize("load,model", [
+    ("db.session.get(Order, oid)", "Order"),
+    ("db.session.query(Order).filter(Order.id == oid).first()", "Order"),
+    ("Order.query.filter_by(id=oid).first()", "Order"),
+    ("db.session.execute(select(Order).where(Order.id == oid))", "Order"),
+    ("mongo.db.orders.find_one({'_id': oid})", "orders"),
+    ("repository.get_order_by_id(oid)", ""),
+])
+def test_load_forms(tmp_path, load, model):
+    _project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + (
+        "from sqlalchemy import select\nfrom ext import db, mongo, repository\nfrom m import Order\n"
+        "@app.route('/o/<oid>')\ndef h(oid):\n    return " + load + "\n")})
+    assert [(s.model, set(s.param_names)) for s in flow.loads] == [(model, {"oid"})]
+
+
+def test_recursion_terminates(tmp_path):
+    _project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + (
+        "from m import Order\n"
+        "def walk(x, n):\n    Order.query.get(x)\n    return walk(x, n - 1) or ping(x)\n"
+        "def ping(x):\n    return walk(x, 0)\n"
+        "@app.route('/o/<oid>')\ndef h(oid):\n    return walk(oid, 3)\n")})
+    assert len(flow.loads) == 1 and len(flow.frames) == 3 and not flow.truncated
+
+
+@pytest.mark.parametrize("files", [
+    {"app.py": _FLASK + "".join(f"def f{i}(x):\n    return f{i + 1}(x)\n" for i in range(6))
+     + "def f6(x):\n    return x\n@app.route('/o/<oid>')\ndef h(oid):\n    return f0(oid)\n"},
+    {"app.py": _FLASK + "from services import repo\n@app.route('/o/<oid>')\ndef h(oid):\n    return repo.fetch(oid)\n"},
+    {"app.py": _FLASK + "class S:\n    pass\n@app.route('/o/<oid>')\ndef h(oid):\n    return S().fetch(oid)\n"},
+    {"app.py": _FLASK + "@app.route('/o/<oid>')\ndef h(oid):\n    return HANDLERS[oid](oid)\n"},
+    {"app.py": _FLASK + "from concurrent.futures import ThreadPoolExecutor\ndef load(x):\n    return x\n"
+                        "@app.route('/o/<oid>')\ndef h(oid):\n    return ThreadPoolExecutor().submit(load, oid)\n"},
+    {"app.py": _FLASK + "from ext import db\n@app.route('/o/<oid>')\ndef h(oid):\n"
+                        "    return db.session.execute(text('select 1 where id=:i'), {'i': oid})\n"},
+])
+def test_depth_limit_and_unresolved_call_set_truncated(tmp_path, files):
+    _project, flow = _one(tmp_path, "flask", files)
+    assert flow.truncated
+
+
+def test_library_calls_do_not_truncate(tmp_path):
+    _project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + (
+        "import json, logging\nfrom flask import jsonify\nfrom ext import db\nlogger = logging.getLogger(__name__)\n"
+        "@app.route('/o/<oid>')\ndef h(oid):\n"
+        "    items = []\n    items.append(oid.strip().lower())\n"
+        "    logger.info(str(oid))\n    db.session.commit()\n"
+        "    return jsonify(json.dumps(request.get_json().get('a')), items)\n")})
+    assert not flow.truncated and not flow.loads
+
+
+def test_constant_key_is_not_a_load(tmp_path):
+    _project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + (
+        "from flask_login import current_user\nfrom m import Order\n"
+        "@app.route('/o')\ndef h():\n"
+        "    Order.query.get(1)\n    Order.query.filter_by(owner=current_user.id).all()\n"
+        "    request.args.get('a', type=int)\n    {}.get(request.args['k'])\n")})
+    assert flow.loads == []
+
+
+def _lambda(tmp_path, source):
+    clear_project_cache()
+    make_tree(tmp_path, {"handler.py": source})
+    project = get_project(tmp_path)
+    _findings, entry_points = aws_lambda.scan_project(tmp_path)
+    assert len(entry_points) == 1
+    return project, lambda_flow(project, entry_points[0])
+
+
+def test_lambda_flow_event_is_request_and_authorizer_is_user(tmp_path):
+    project, flow = _lambda(tmp_path, (
+        "import json\n"
+        "def who(event):\n    ctx = event.get('requestContext') or {}\n"
+        "    return ctx.get('authorizer', {}).get('claims', {}).get('sub')\n"
+        "def lambda_handler(event, context):\n"
+        "    body = json.loads(event['body'])\n"
+        "    oid = event['pathParameters']['order_id']\n"
+        "    q = event.get('queryStringParameters', {}).get('q')\n"
+        "    a = event['requestContext']['authorizer']['claims']['sub']\n"
+        "    c = event['requestContext']['identity']['cognitoIdentityId']\n"
+        "    ip = event['requestContext']['identity']['sourceIp']\n"
+        "    ctx = event['requestContext']\n    b = ctx['authorizer']['sub']\n"
+        "    d = who(event)\n"
+        "    probe(body['id'])\n    probe(oid)\n    probe(q)\n    probe(a)\n    probe(b)\n"
+        "    probe(c)\n    probe(d)\n    probe(ip)\n    probe(ctx)\n"))
+    for name in ("body['id']", "oid", "q", "ip", "ctx"):
+        assert _marks(project, flow, name) == {REQUEST}, name
+    for name in ("a", "b", "c", "d"):
+        assert _marks(project, flow, name) == {USER}, name
+    frame = flow.frames[0]
+    assert expr_origins(project, flow, frame, ast.parse("oid", mode="eval").body) == {"order_id"}
+
+
+def test_lambda_header_is_not_user(tmp_path):
+    project, flow = _lambda(tmp_path, (
+        "def lambda_handler(event, context):\n"
+        "    uid = event['headers']['x-user-id']\n    probe(uid)\n"
+        "    other = event['headers'].get('authorizer')\n    probe(other)\n"))
+    assert _marks(project, flow, "uid") == {REQUEST}
+    assert _marks(project, flow, "other") == {REQUEST}
+
+
+def test_dynamodb_get_item_is_a_load(tmp_path):
+    _project, flow = _lambda(tmp_path, (
+        "import boto3\ntable = boto3.resource('dynamodb').Table('orders')\n"
+        "def lambda_handler(event, context):\n"
+        "    who = event['requestContext']['authorizer']['sub']\n"
+        "    table.get_item(Key={'pk': who, 'sk': event['pathParameters']['id']})\n"
+        "    table.get_item(Key={'pk': who})\n"))
+    assert [set(s.param_names) for s in flow.loads] == [{"id"}]
+    assert flow.loads[0].key_marks == {REQUEST, USER}
+    assert not flow.truncated
+
+
+def test_user_is_not_granted_when_another_value_can_reach_the_name(tmp_path):
+    project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + (
+        "from flask_login import current_user\n"
+        "@app.route('/x')\ndef h():\n"
+        "    def same(x):\n        return x\n"
+        "    a = same(current_user.id)\n    b = same(unknown)\n    later = b\n"
+        "    session['user_id'] = request.args['u']\n"
+        "    g.user = request.headers['u']\n"
+        "    probe(a)\n    probe(b)\n    probe(later)\n"
+        "    probe(session['user_id'])\n    probe(session.get('user_id'))\n    probe(g.user)\n")})
+    for name in ("a", "b", "later"):
+        assert USER not in _marks(project, flow, name), name
+    for name in ("session['user_id']", "session.get('user_id')", "g.user"):
+        assert _marks(project, flow, name) == {REQUEST}, name
+
+
+@pytest.mark.parametrize("body", [
+    "    return [Order.query.get(i) for i in request.json]\n",
+    "    return list(map(lambda i: Order.query.get(i), request.json))\n",
+    "    return Order.query.get(**request.json)\n",
+    "    def get(x):\n        return Order.query.get(x)\n    return get(oid)\n",
+    "    return repo.find(oid)\n",
+    "    s = select(Order)\n    s = s.where(Order.id == oid)\n    return db.session.scalars(s)\n",
+])
+def test_indirect_loads_are_seen(tmp_path, body):
+    _project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + (
+        "from sqlalchemy import select\nfrom ext import db\nfrom m import Order\n"
+        "class Repo:\n    def find(self, x):\n        return Order.query.get(x)\nrepo = Repo()\n"
+        "@app.route('/o/<oid>')\ndef h(oid):\n" + body)})
+    assert [s.model for s in flow.loads] == ["Order"]
+
+
+@pytest.mark.parametrize("body", [
+    "    g.services.get(oid)\n",
+    "    get = Order.query.get\n    get(oid)\n",
+    "    Repo().find(oid)\n",
+    "    db.session.execute(delete(Order).where(Order.id == oid))\n",
+    "    Order.objects.get_by_natural_key(oid)\n",
+    "    Order.objects.raw('select 1 where id=%s', [oid])\n",
+])
+def test_flows_that_cannot_be_followed_are_truncated(tmp_path, body):
+    _project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + (
+        "from sqlalchemy import delete\nfrom ext import db\nfrom m import Order\n"
+        "class Repo:\n    def find(self, x):\n        raise NotImplementedError\n"
+        "@app.route('/o/<oid>')\ndef h(oid):\n" + body)})
+    assert flow.truncated
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("u = db.query(models.User).filter(models.User.id == user_id).first()", False),
+    ("u = (await db.execute(select(models.User).where(models.User.id == user_id))).scalar_one_or_none()", False),
+])
+def test_user_picked_by_query_parameter_is_not_user(tmp_path, body, expected):
+    project, flow = _one(tmp_path, "fastapi", {"main.py": _FASTAPI + (
+        "from sqlalchemy import select\nfrom db import get_db\nimport models\n"
+        "async def get_current_user(user_id: int, db=Depends(get_db)):\n    " + body + "\n"
+        "    if not u:\n        raise HTTPException(401)\n    return u\n"
+        "@app.get('/x')\ndef h(u=Depends(get_current_user)):\n    probe(u.id)\n")})
+    got = _marks(project, flow, "u.id")
+    assert (USER in got) is expected and any(m.startswith("load:") for m in got)
+
+
+def test_select_executed_returns_the_loaded_object(tmp_path):
+    project, flow = _one(tmp_path, "fastapi", {"main.py": _FASTAPI + (
+        "from sqlalchemy import select\nfrom db import get_db\nimport models\n"
+        "@app.get('/o/{oid}')\nasync def h(oid: int, db=Depends(get_db)):\n"
+        "    r = (await db.execute(select(models.Order).where(models.Order.id == oid))).scalar_one_or_none()\n"
+        "    probe(r)\n")})
+    assert _marks(project, flow, "r") == {f"load:{flow.loads[0].id}"}
+
+
+def test_owner_entry_of_a_key_document_stays_visible(tmp_path):
+    _project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + (
+        "from flask_login import current_user\nfrom ext import db\nfrom m import Order\n"
+        "@app.route('/o/<oid>')\ndef h(oid):\n"
+        "    db.orders.find_one({'_id': oid, 'owner': current_user.id})\n"
+        "    db.orders.find_one({'$or': [{'_id': oid}, {'owner': current_user.id}]})\n"
+        "    Order.objects.get_by_id(oid)\n")})
+    assert [USER in s.key_marks for s in flow.loads] == [True, False, False]
