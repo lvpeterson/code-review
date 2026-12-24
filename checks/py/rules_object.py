@@ -612,6 +612,7 @@ class _Run:
         self._ctxs: dict = {}
         self.guarded: dict = {}  # load site number -> frame id -> nodes behind a check on it
         self.read_open = self.perm_unsure = False  # a permission that lets every object be read
+        self._judging: set = set()  # load sites whose verdict is being worked out (cycle guard)
 
     def marks(self, frame, node) -> frozenset:
         key = (id(frame), id(node))
@@ -812,7 +813,9 @@ class _Run:
                     return YES
                 break
         root = spine[-1]
-        if isinstance(root, ast.Name):
+        # `qs.model.objects` is every row again, whatever `qs` was limited to.
+        if isinstance(root, ast.Name) and not any(
+                isinstance(n, ast.Attribute) and n.attr in _UNSCOPING_ATTRS for n in spine):
             results.append(self._name_scope(frame, shape, root, seen))
         if isinstance(root, ast.BinOp) and isinstance(root.op, ast.BitAnd):
             results.append(_best([self.scope(frame, root.left, seen), self.scope(frame, root.right, seen)]))
@@ -1195,12 +1198,53 @@ class _Run:
             if got == YES:
                 return OWNED
             results.append(got or (MAYBE if self._added_later(frame, shape, top) else None))
+            if self._from_owned(site, top):
+                return OWNED
+            self.mark = f"load:{site.id}"
         got = self.checked(site)
         if got == OWNED:
             return OWNED
         if got == UNCLEAR or MAYBE in results or self.flow.truncated and self._leaves(site):
             return UNCLEAR
         return UNOWNED
+
+    def _from_owned(self, site, top) -> bool:
+        """The query starts from an object the user was shown to own: `order.items`."""
+        frame = site.frame
+        cur = _strip_await(top)
+        if isinstance(cur, ast.Call) and _leaf(cur) in ("get_object_or_404", "get_list_or_404") and cur.args:
+            cur = cur.args[0]
+        attrs: set = set()
+        models = False
+        while not isinstance(cur, ast.Name):
+            if isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+                models = models or any(self.flow.engine._is_model(frame, a) for a in cur.args)
+                cur = cur.func.value
+            elif isinstance(cur, ast.Attribute):
+                attrs.add(cur.attr)
+                cur = cur.value
+            elif isinstance(cur, (ast.Subscript, ast.Await)):
+                cur = cur.value
+            else:
+                return False
+        if not attrs or attrs & _UNSCOPING_ATTRS or models:
+            return False
+        marks = {m for m in self.marks(frame, cur) if m.startswith("load:")} - {f"load:{site.id}"}
+        parents = [s for s in self.flow.loads if f"load:{s.id}" in marks]
+        if not marks or len(parents) != len(marks):
+            return False
+        self._judging.add(site.id)
+        try:
+            for parent in parents:
+                if parent.id in self._judging or self.ownership(parent) != OWNED \
+                        or not self.ctx(frame).stable(cur):
+                    return False
+                # Owned by a check, not by its query: the child must come after that check.
+                if parent.id in self.guarded and not _behind(self.guarded[parent.id], frame, site.node):
+                    return False
+            return True
+        finally:
+            self._judging.discard(site.id)
 
     def user_lookups(self) -> frozenset:
         """Request parameters that reach a lookup inside the user's own rows which the value

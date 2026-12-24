@@ -862,3 +862,71 @@ def test_read_only_open_permission_checked_by_hand_is_review(tmp_path):
              "    def get(self, request, pk):\n        o = get_object_or_404(Order, pk=pk)\n"
              "        self.check_object_permissions(request, o)\n        return Response(o.data)\n"}
     _flags(tmp_path, "django", files, "low", "REVIEW")
+
+
+# -- fix round 1: rows reached through an owned object are owned (P47) ------------
+
+_PARENTS = {
+    "scoped_parent": "order = get_object_or_404(Order, pk=order_id, owner=request.user)\n",
+    "checked_parent": "order = get_object_or_404(Order, pk=order_id)\n"
+                      "if order.owner != request.user:\n    raise PermissionDenied\n",
+}
+
+
+def _child(body):
+    lines = "".join(f"    {line}\n" for line in body.splitlines())
+    return _django(_DJ + "from models import Item\n@login_required\ndef h(request, order_id, item_id):\n" + lines,
+                   "path('o/<int:order_id>/i/<int:item_id>/', views.h)")
+
+
+@pytest.mark.parametrize("parent", _PARENTS.values(), ids=_PARENTS)
+def test_child_of_an_owned_object_is_owned(tmp_path, parent):
+    _clean(tmp_path, "django", _child(
+        parent + "item = get_object_or_404(order.items, pk=item_id)\nreturn JsonResponse(item.data)"))
+
+
+def test_load_beside_an_owned_object_is_judged_alone(tmp_path):
+    f = _check(tmp_path, "django", _child(
+        _PARENTS["scoped_parent"] + "item = Item.objects.get(pk=item_id)\nreturn JsonResponse(item.data)"))
+    assert [(x.severity, x.confidence) for x in _authz(f)] == [("high", None)] and "Item" in _authz(f)[0].title
+
+
+@pytest.mark.parametrize("body", [
+    "order = get_object_or_404(Order, pk=order_id)\nitem = get_object_or_404(order.items, pk=item_id)\n",
+    _PARENTS["scoped_parent"] + "order = get_object_or_404(Order, pk=order_id)\n"
+    "item = get_object_or_404(order.items, pk=item_id)\n",
+    _PARENTS["scoped_parent"] + "item = get_object_or_404(order.items.model.objects, pk=item_id)\n",
+], ids=["unowned_parent", "parent_rebound", "back_to_the_model"])
+def test_child_of_an_object_not_shown_to_be_owned_is_reported(tmp_path, body):
+    files = _child(body + "return JsonResponse(item.data)")
+    line = 1 + next(i for i, text in enumerate(files["views.py"].splitlines()) if "item = " in text)
+    f = _check(tmp_path, "django", files)
+    assert line in [x.line for x in _authz(f)], [(x.line, x.title) for x in _authz(f)]
+
+
+# -- fix round 1: lookups keyed by a login or reset credential --------------------
+
+
+def test_login_lookup_on_an_open_route_is_not_reported(tmp_path):
+    _clean(tmp_path, "flask", _flask(
+        "form = request.form\nu = User.query.filter_by(email=form['email']).first()\nreturn jsonify(ok=bool(u))",
+        path="/login", params="", methods="'POST'", decorator="", extra="from models import User\n"))
+
+
+def test_reset_token_lookup_on_an_open_route_is_not_reported(tmp_path):
+    _clean(tmp_path, "flask", _flask(
+        "u = User.query.filter_by(reset_token=token).first()\nreturn jsonify(ok=bool(u))",
+        path="/reset/<token>", params="token", decorator="", extra="from models import User\n"))
+
+
+@pytest.mark.parametrize("body,path,params", [
+    ("return jsonify(User.query.get(uid).to_dict())", "/users/<int:uid>", "uid"),
+    ("return jsonify(User.query.filter_by(email=request.args['email'], id=request.args['id']).first())",
+     "/users", ""),
+    ("return jsonify(User.query.filter_by(email=request.args['email'], **request.args).first())", "/users", ""),
+    ("return jsonify(Order.query.filter_by(order_code=code).first())", "/orders/<code>", "code"),
+], ids=["by_id", "email_and_id", "spread", "object_code"])
+def test_other_open_lookups_are_still_reported(tmp_path, body, path, params):
+    f = _check(tmp_path, "flask", _flask(body, path=path, params=params, decorator="",
+                                         extra="from models import User\n"))
+    assert [(x.severity, x.confidence) for x in _authz(f)] == [("low", "REVIEW")]
