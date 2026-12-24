@@ -137,7 +137,10 @@ def test_token_auth_exempt_is_clean_but_unresolved_auth_is_review(tmp_path):
 def test_project_auth_class_that_may_read_cookies_is_review(tmp_path, body):
     auth = "from rest_framework.authentication import TokenAuthentication, BaseAuthentication\n" + body
     got = csrf(django(tmp_path, DRF_FN, conf=settings(auth_setting("auth.A")), extra={"auth.py": auth}))
-    assert len(got) == 1 and review(got[0])
+    views = [f for f in got if f.file == "views.py"]
+    assert len(views) == 1 and review(views[0])
+    # the class that reads the cookie is reported as well
+    assert [f.file for f in got if f not in views] == (["auth.py"] if "COOKIES" in body else [])
 
 
 def test_plain_subclass_of_token_auth_is_clean(tmp_path):
@@ -525,3 +528,99 @@ def test_exempt_under_session_subclass_without_the_check_stays_medium(tmp_path):
     got = csrf(django(tmp_path, DRF_FN, conf=settings(auth_setting("auth.Loose")),
                       extra={"auth.py": ENFORCE % "        return\n"}))
     assert sorted((f.file, f.severity) for f in got) == [("auth.py", "high"), ("views.py", "medium")]
+
+
+def review_medium(f):
+    return f.confidence == "REVIEW" and f.severity == "medium"
+
+
+DRF_POST = ("from rest_framework.views import APIView\nfrom auth import A\nclass F(APIView):\n"
+            "    authentication_classes = [A]\n" + POST_CLASS)
+AS_VIEW = urls('path("a", views.F.as_view())')
+JWT_HEAD = "from rest_framework_simplejwt.authentication import JWTAuthentication\n"
+SESSION_HEAD = "from rest_framework.authentication import SessionAuthentication\n"
+
+
+def cookie_auth(tmp_path, auth):
+    return csrf(django(tmp_path, DRF_POST, AS_VIEW, extra={"auth.py": auth}))
+
+
+@pytest.mark.parametrize("auth", [
+    JWT_HEAD + "class A(JWTAuthentication):\n    def authenticate(self, request):\n"
+    "        raw = request.COOKIES.get('access')\n        v = self.get_validated_token(raw)\n"
+    "        return self.get_user(v), v\n",
+    SESSION_HEAD + "class A(SessionAuthentication):\n    def authenticate(self, request):\n"
+    "        user = getattr(request._request, 'user', None)\n        return (user, None) if user else None\n",
+    "from rest_framework.authentication import BaseAuthentication\nclass A(BaseAuthentication):\n"
+    "    def authenticate(self, request):\n        return request._request.user, None\n",
+    # a helper reads the cookie
+    JWT_HEAD + "class A(JWTAuthentication):\n    def raw(self, request):\n        return request.COOKIES['access']\n"
+    "    def authenticate(self, request):\n        return None, self.raw(request)\n",
+    # an inherited authenticate calls the overridden hook
+    JWT_HEAD + "class A(JWTAuthentication):\n    def get_header(self, request):\n"
+    "        return request.COOKIES.get('access')\n",
+    # the check runs on one branch only
+    JWT_HEAD + "class A(JWTAuthentication):\n    def authenticate(self, request):\n"
+    "        raw = request.COOKIES['access']\n        if request.is_secure():\n            self.enforce_csrf(request)\n"
+    "        return None, raw\n",
+    # the rejection is swallowed
+    JWT_HEAD + "class A(JWTAuthentication):\n    def authenticate(self, request):\n"
+    "        raw = request.COOKIES['access']\n        try:\n            self.enforce_csrf(request)\n"
+    "        except Exception:\n            pass\n        return None, raw\n",
+    # the check it calls cannot raise
+    SESSION_HEAD + "class A(SessionAuthentication):\n    def enforce_csrf(self, request):\n        return\n"
+    "    def authenticate(self, request):\n        self.enforce_csrf(request)\n        return request._request.user, None\n",
+])
+def test_drf_cookie_authentication_without_csrf_is_review(tmp_path, auth):
+    got = [f for f in cookie_auth(tmp_path, auth) if f.confidence == "REVIEW"]
+    assert [(f.severity, f.file) for f in got] == [("medium", "auth.py")]
+
+
+@pytest.mark.parametrize("auth", [
+    JWT_HEAD + "class A(JWTAuthentication):\n    def authenticate(self, request):\n"
+    "        header = request.headers.get('Authorization')\n        if header is None:\n            return None\n"
+    "        v = self.get_validated_token(header)\n        return self.get_user(v), v\n",
+    JWT_HEAD + "class A(JWTAuthentication):\n    pass\n",
+    JWT_HEAD + "from helpers import enforce_csrf\nclass A(JWTAuthentication):\n    def authenticate(self, request):\n"
+    "        raw = request.COOKIES.get('access')\n        if raw is None:\n            return None\n"
+    "        enforce_csrf(request)\n        return None, raw\n",
+    SESSION_HEAD + "class A(SessionAuthentication):\n    def authenticate(self, request):\n"
+    "        return super().authenticate(request)\n",
+    SESSION_HEAD + "class A(SessionAuthentication):\n    def authenticate(self, request):\n"
+    "        user = request._request.user\n        self.enforce_csrf(request)\n        return user, None\n",
+])
+def test_drf_authentication_that_checks_or_reads_no_cookie_is_clean(tmp_path, auth):
+    helpers = ("from rest_framework.authentication import CSRFCheck\ndef enforce_csrf(request):\n"
+               "    if CSRFCheck(request).process_view(request, None, (), {}):\n        raise PermissionError()\n")
+    got = csrf(django(tmp_path, DRF_POST, AS_VIEW, extra={"auth.py": auth, "helpers.py": helpers}))
+    assert got == []
+
+
+COOKIE_JWT = "dj_rest_auth.jwt_auth.JWTCookieAuthentication"
+
+
+def test_dj_rest_auth_cookie_jwt_is_review(tmp_path):
+    views = "from rest_framework.views import APIView\nclass F(APIView):\n" + POST_CLASS
+    got = csrf(django(tmp_path / "a", views, AS_VIEW, conf=settings(auth_setting(COOKIE_JWT))))
+    assert len(got) == 1 and review_medium(got[0]) and got[0].file == "settings.py"
+    on_view = ("from rest_framework.views import APIView\nfrom dj_rest_auth.jwt_auth import JWTCookieAuthentication\n"
+               "class F(APIView):\n    authentication_classes = [JWTCookieAuthentication]\n" + POST_CLASS)
+    got = csrf(django(tmp_path / "b", on_view, AS_VIEW, conf=settings(auth_setting(TOKEN))))
+    assert len(got) == 1 and review_medium(got[0]) and got[0].file == "views.py"
+
+
+BP = ('from flask import Blueprint, session\nbp = Blueprint("b", __name__)\n'
+      '@bp.route("/x", methods=["POST"])\ndef x():\n    return session.get("a")\n'
+      '@bp.route("/y", methods=["POST"])\ndef y():\n    return session.get("a")\n')
+FACTORY = (HEAD + PROTECT + "from bp import bp\ncsrf = CSRFProtect()\ndef create_app():\n    app = Flask(__name__)\n"
+           "    csrf.init_app(app)\n    app.register_blueprint(bp)\n%s    return app\n")
+
+
+@pytest.mark.parametrize("body,line", [
+    ("    for b in (bp,):\n        csrf.exempt(b)\n", 10),
+    ("    csrf.exempt(app.view_functions['b.x'])\n", 9),
+    ("    csrf.exempt(lookup('b'))\n", 9),
+])
+def test_unreadable_exempt_target_is_one_review_at_the_call(tmp_path, body, line):
+    got = flask(tmp_path, FACTORY % body, {"bp.py": BP})
+    assert [(f.severity, f.confidence, f.file, f.line) for f in got] == [("medium", "REVIEW", "app.py", line)]

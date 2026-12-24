@@ -14,7 +14,7 @@ from checks.py import auth as pyauth
 from checks.py import config_model as cm
 from checks.py import env as pyenv
 from checks.py import templates
-from checks.py.callgraph import callees, class_bases, enclosing_class
+from checks.py.callgraph import callees, class_bases, enclosing_class, resolve_call
 from checks.py.entry import handler_functions, handler_symbol
 from checks.py.project import PyProject, Symbol
 from checks.py.rulebase import any_api, app_modules, call_sites, py_finding
@@ -51,10 +51,10 @@ def _anchor(route) -> tuple:
 
 
 def _finding(review: bool, title: str, desc: str, file, line: int, route=None, api=None,
-             severity: str = "medium"):
+             severity: str = "medium", review_severity: str = "low"):
     if route is not None:
         api = any_api([route])
-    return py_finding(_ID, "low" if review else severity, title, desc, file, line, route=route,
+    return py_finding(_ID, review_severity if review else severity, title, desc, file, line, route=route,
                       confidence="REVIEW" if review else None, api_surface=api)
 
 
@@ -207,18 +207,26 @@ def _mro(project: PyProject, cls: Symbol) -> list:
     return django_mro(project, cls)
 
 
+def _cookie_jwt(q: str) -> bool:
+    return q.startswith("dj_rest_auth.") and _last(q) == "JWTCookieAuthentication"
+
+
 class _Auth:
     """Classifies authentication classes as "cookie" (the browser sends the credential and nothing
-    checks CSRF), "session" (cookie login that DRF checks itself), "token" or "unknown"."""
+    checks CSRF), "session" (cookie login that DRF checks itself), "jwtcookie" (the library's cookie
+    JWT class), "token" or "unknown"."""
 
     def __init__(self, project: PyProject):
         self.project = project
         self.used: set = set()  # project classes named as a route's or the default authentication class
+        self.cookie_jwt_default: Optional[tuple] = None  # (file, line) of the setting that names it
 
     def classify_class(self, cls: Symbol) -> str:
         self.used.add((cls.module, cls.qualname))
         nodes = _mro(self.project, cls)
         external = [n[1] for n in nodes if n[0] == "e"]
+        if any(_cookie_jwt(q) for q in external):
+            return "jwtcookie"
         cookie = {_last(q) for q in external} & _COOKIE
         if cookie:
             checked = cookie == {"SessionAuthentication"} and _effective_enforce(self.project, cls)[1] != "no"
@@ -249,6 +257,8 @@ class _Auth:
         return self.external(path)
 
     def external(self, q: str) -> str:
+        if _cookie_jwt(q):
+            return "jwtcookie"
         if _last(q) in _COOKIE and q.startswith(_DRF_AUTH):
             return "session" if _last(q) == "SessionAuthentication" else "cookie"
         return "token" if _last(q) in _TOKEN and q.startswith(_TOKEN_PKGS) else "unknown"
@@ -287,7 +297,10 @@ class _Auth:
             if not isinstance(items, (list, tuple)) or not items:
                 out.append("unknown")
                 continue
-            out += [self.by_string(i) if isinstance(i, str) else "unknown" for i in items]
+            got = [self.by_string(i) if isinstance(i, str) else "unknown" for i in items]
+            if "jwtcookie" in got:
+                self.cookie_jwt_default = (v.file or view.file, v.line or 1)
+            out += got
         return out if views else ["unknown"]
 
     def _decorator_kw(self, sym: Symbol, leaf: str, kw: Optional[str]) -> Optional[ast.AST]:
@@ -424,6 +437,159 @@ def _enforce_findings(project: PyProject, auth: _Auth, api) -> Iterator:
                        definer.node.lineno, api=api, severity="high" if used else "medium")
 
 
+# -- project authentication classes that trust a cookie -----------------------------
+
+
+def _cookie_read(node) -> bool:
+    """`request.COOKIES`, the Cookie header, or the session user of the wrapped Django request."""
+    if isinstance(node, ast.Attribute):
+        return node.attr == "COOKIES" or (node.attr == "user" and isinstance(node.value, ast.Attribute)
+                                          and node.value.attr == "_request")
+    if isinstance(node, ast.Constant):
+        return node.value == "HTTP_COOKIE"
+    return (isinstance(node, ast.Call) and _dotted(node.func) == "getattr" and len(node.args) > 1
+            and isinstance(node.args[0], ast.Attribute) and node.args[0].attr == "_request"
+            and isinstance(node.args[1], ast.Constant) and node.args[1].value == "user")
+
+
+class _CookiePaths:
+    """Walks the paths of one authentication method. A state is (cookie read, CSRF checked)."""
+
+    def __init__(self, project: PyProject, cls: Symbol):
+        self.project = project
+        self.cls = cls
+
+    def _check(self, fn: Symbol, call: ast.Call, depth: int) -> bool:
+        """`call` rejects a request without a valid CSRF token."""
+        func = call.func
+        name = _last(_dotted(func)) if _dotted(func) else getattr(func, "attr", "")
+        target = resolve_call(self.project, fn, call)
+        base = getattr(func, "value", None)
+        is_super = isinstance(base, ast.Call) and _dotted(base.func) == "super"
+        if name == "enforce_csrf":
+            if isinstance(base, ast.Name) and base.id == "self":
+                return _effective_enforce(self.project, self.cls)[1] != "no"
+            if target is None:
+                return True
+            return _enforces(target.node) != "no" or any(
+                isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "enforce_csrf"
+                for n in ast.walk(target.node))
+        if target is None:  # SessionAuthentication.authenticate runs the check itself
+            return name == "authenticate" and is_super and any(
+                n[0] == "e" and _last(n[1]) == "SessionAuthentication" for n in _mro(self.project, self.cls))
+        if target.kind not in ("function", "method") or depth >= 2:
+            return False
+        _, states = self.run(target, False, depth + 1)
+        return bool(states) and all(checked for _, checked in states)
+
+    def _reads(self, fn: Symbol, call: ast.Call) -> bool:
+        target = resolve_call(self.project, fn, call)
+        return target is not None and target.kind in ("function", "method") and any(
+            _cookie_read(n) for f in _reach(self.project, target) for n in ast.walk(f.node))
+
+    def _apply(self, fn: Symbol, node, states: set, depth: int) -> set:
+        if node is None:
+            return states
+        read = checked = False
+        for n in ast.walk(node):
+            read = read or _cookie_read(n)
+            if isinstance(n, ast.Call):
+                checked = checked or self._check(fn, n, depth)
+                read = read or self._reads(fn, n)
+        return {(r or read, c or checked) for r, c in states}
+
+    def run(self, fn: Symbol, read: bool, depth: int = 0) -> tuple:
+        """(a path returns a user from an unchecked cookie, the states of all paths that leave)."""
+        bad: list = []
+        exits: set = set()
+
+        def walk(stmts: list, states: set) -> set:
+            for st in stmts:
+                if not states:
+                    break
+                if isinstance(st, ast.If):
+                    states = self._apply(fn, st.test, states, depth)
+                    states = walk(st.body, states) | walk(st.orelse, states)
+                elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                    states = self._apply(fn, getattr(st, "iter", getattr(st, "test", None)), states, depth)
+                    states = walk(st.orelse, states | walk(st.body, states))
+                elif isinstance(st, ast.Try):
+                    done = walk(st.body, states)
+                    # a handler may start with the cookie read and the check not yet passed
+                    caught = states | {(r, c) for r, _ in done for _, c in states}
+                    out = walk(st.orelse, done)
+                    for h in st.handlers:
+                        out = out | walk(h.body, caught)
+                    states = walk(st.finalbody, out)
+                elif isinstance(st, (ast.With, ast.AsyncWith)):
+                    for item in st.items:
+                        states = self._apply(fn, item.context_expr, states, depth)
+                    states = walk(st.body, states)
+                elif isinstance(st, ast.Match):
+                    states = self._apply(fn, st.subject, states, depth)
+                    states = states.union(*[walk(case.body, states) for case in st.cases])
+                elif isinstance(st, ast.Return):
+                    states = self._apply(fn, st.value, states, depth)
+                    exits.update(states)
+                    user = not (st.value is None or (isinstance(st.value, ast.Constant) and st.value.value is None))
+                    if user and any(r and not c for r, c in states):
+                        bad.append(st)
+                    states = set()
+                elif isinstance(st, ast.Raise):
+                    states = set()
+                elif not isinstance(st, (*_FUNCS, ast.ClassDef)):
+                    states = self._apply(fn, st, states, depth)
+            return states
+
+        exits.update(walk(fn.node.body, {(read, False)}))
+        return bool(bad), exits
+
+
+def _trusting_method(project: PyProject, cls: Symbol) -> Optional[Symbol]:
+    """The project method through which `cls` accepts a cookie without a CSRF check, else None."""
+    nodes = _mro(project, cls)
+    own = [n[1] for n in nodes if n[0] == "p"]
+
+    def method(name: str) -> Optional[tuple]:
+        for c in own:
+            sym = project.symbols(c.module).get(f"{c.qualname}.{name}")
+            if sym is not None and sym.kind == "method":
+                return c, sym
+        return None
+
+    paths = _CookiePaths(project, cls)
+    found = method("authenticate")
+    if found is not None and len(found[1].node.args.args) > 1:
+        session = any(n[0] == "e" and _last(n[1]) == "SessionAuthentication" for n in nodes)
+        if paths.run(found[1], session)[0]:
+            return found[1]
+    for name in sorted(_HEADER_HOOKS - {"authenticate"}):  # called by an inherited authenticate
+        hook = method(name)
+        if hook is None:
+            continue
+        reached = _reach(project, hook[1])
+        if any(_cookie_read(n) for f in reached for n in ast.walk(f.node)) and not any(
+                isinstance(n, ast.Call) and paths._check(f, n, 0) for f in reached for n in ast.walk(f.node)):
+            return hook[1]
+    return None
+
+
+def _cookie_auth_findings(project: PyProject, auth: _Auth, api) -> Iterator:
+    seen: set = set()
+    for module, qualname in sorted(auth.used):
+        method = _trusting_method(project, project.symbols(module)[qualname])
+        if method is None or (method.module, method.qualname) in seen:
+            continue
+        seen.add((method.module, method.qualname))
+        owner = enclosing_class(project, method)
+        yield _finding(True, "DRF authentication trusts a cookie without a CSRF check",
+                       f"{method.qualname} authenticates from a cookie or the session user and no CSRF check was "
+                       "seen on that path. DRF views are exempt from the CSRF middleware, so confirm that a "
+                       "cross-site request is rejected.", project.module(method.module).pf.rel,
+                       owner.node.lineno if owner is not None else method.node.lineno, api=api,
+                       review_severity="medium")
+
+
 # -- CSRF switched off on the request ----------------------------------------
 
 _OFF_FLAGS = frozenset({"_dont_enforce_csrf_checks", "csrf_processing_done"})
@@ -523,10 +689,13 @@ def django_csrf(project: PyProject, routes: list, framework: str) -> list:
     auth = _Auth(project)
     out: list = []
     seen: set = set()
+    cookie_jwt: Optional[tuple] = None
     for route in routes:
         if _test_route(route):
             continue
         verdicts = auth.for_route(route)  # also records the classes in use
+        if cookie_jwt is None and verdicts and "jwtcookie" in verdicts:
+            cookie_jwt = _anchor(route)
         if not _mutating(route):
             continue
         where = _exemption(project, route)
@@ -555,6 +724,12 @@ def django_csrf(project: PyProject, routes: list, framework: str) -> list:
         if mw is not None:
             out.append(mw)
     out.extend(_enforce_findings(project, auth, api))
+    out.extend(_cookie_auth_findings(project, auth, api))
+    cookie_jwt = auth.cookie_jwt_default or cookie_jwt
+    if cookie_jwt is not None:
+        out.append(_finding(True, "Cookie JWT authentication relies on library CSRF settings",
+                            "JWTCookieAuthentication checks CSRF only when the library's settings enable it; "
+                            "confirm that they do.", cookie_jwt[0], cookie_jwt[1], api=api, review_severity="medium"))
     out.extend(_switched_off_findings(project, api))
     return out
 
@@ -692,8 +867,9 @@ class _Exemptions:
         self.views: dict = {}  # (module, node line) -> certain
         self.owners: dict = {}  # owner key -> certain
         self.strings: dict = {}
-        self.unread: list = []  # modules with an exempt() whose target could not be read
+        self.unread: list = []  # (module, line, owner key or None) of exempt() calls with an unread target
         self.inline: dict = {}  # (file, line) of `add_url_rule(view_func=csrf.exempt(f))`
+        wrapped: dict = {}  # exempt() call inside add_url_rule -> (file, line) of the outer call
         for site in call_sites(project):
             call = site.call
             if isinstance(call.func, ast.Attribute) and call.func.attr in ("add_url_rule", "add_resource"):
@@ -703,15 +879,17 @@ class _Exemptions:
                         if got is not False:
                             rel = project.module(site.module).pf.rel.replace("\\", "/")
                             self.inline[(rel, call.lineno)] = got is True
+                            wrapped[id(n)] = (rel, call.lineno)
             if not (isinstance(call.func, ast.Attribute) and call.func.attr == "exempt" and call.args):
                 continue
             got = _csrf_object(project, site.module, call.func.value)
             if got is False:
                 continue
-            self._target(site.module, call.args[0], got is True)
+            self._target(site.module, call, got is True, wrapped.get(id(call)))
 
-    def _target(self, module: str, arg, certain: bool) -> None:
+    def _target(self, module: str, call: ast.Call, certain: bool, outer: Optional[tuple]) -> None:
         project = self.project
+        arg = call.args[0]
         if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
             self.strings[arg.value] = certain
             return
@@ -719,15 +897,28 @@ class _Exemptions:
             arg = arg.func.value
         d = _dotted(arg)
         if not d:
-            self.unread.append(module)
+            self.unread.append((module, call.lineno, None, outer))
             return
         sym = project.resolve(module, d)
         if sym is not None and sym.kind in ("function", "class"):
             self.views[(sym.module, sym.node.lineno)] = certain
             return
-        self.owners[_key(project, module, d)] = certain
-        if sym is None:
-            self.unread.append(module)
+        key = _key(project, module, d)
+        self.owners[key] = certain
+        value = getattr(sym.node, "value", None) if sym is not None and sym.kind == "assign" else None
+        if not (isinstance(value, ast.Call) and _last(_dotted(value.func)) in ("Blueprint", "Api", "Namespace")):
+            self.unread.append((module, call.lineno, key, outer))
+
+    def unread_calls(self, routes: list) -> Iterator:
+        """(file, line) of every exempt() call whose target matches no route that can be read."""
+        owners = {tuple(k) for r in routes for k in r.meta.get("flask_owners") or ()}
+        at = {(str(r.file).replace("\\", "/"), r.line) for r in routes}
+        seen: set = set()
+        for module, line, key, outer in self.unread:
+            where = (self.project.module(module).pf.rel, line)
+            if key not in owners and outer not in at and where not in seen:
+                seen.add(where)
+                yield where
 
     def of(self, route) -> Optional[bool]:
         """True: certainly exempt; False: possibly; None: not exempt."""
@@ -749,10 +940,6 @@ class _Exemptions:
             found.append(self.inline[at])
         owners = [tuple(k) for k in route.meta.get("flask_owners") or ()]
         found += [self.owners[k] for k in owners if k in self.owners]
-        if not found and self.unread:
-            mod = project.module_for_rel(str(route.file).replace("\\", "/"))
-            if any(m in (sym.module if sym else "", mod.name if mod else "") for m in self.unread):
-                found.append(False)
         return any(found) if found else None
 
 
@@ -948,6 +1135,10 @@ def flask_csrf(project: PyProject, routes: list, framework: str) -> list:
         if a.extensions and any(e.startswith(_LOGIN_PKGS) for e in a.extensions):
             cookie.add((a.module, a.name))
     exempt = _Exemptions(project)
+    for file, line in exempt.unread_calls(routes):
+        out.append(_finding(True, "Unreadable CSRF exemption",
+                            "The target of this exempt() call could not be read, so which views skip the CSRF "
+                            "check is unknown; confirm them.", file, line, api=api, review_severity="medium"))
     protect_called = any(isinstance(s.call.func, ast.Attribute) and s.call.func.attr == "protect"
                          and _csrf_object(project, s.module, s.call.func.value) is not False
                          for s in call_sites(project))
