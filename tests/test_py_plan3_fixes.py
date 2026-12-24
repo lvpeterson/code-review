@@ -82,18 +82,22 @@ def create_app():
     assert "/made" in _paths(by["flask"])
 
 
-def test_app_passed_as_a_parameter_stays_with_the_module_framework(tmp_path):
+def test_app_passed_as_a_parameter_is_kept_by_both_with_merged_findings(tmp_path):
     views = """from flask import jsonify
+from models import Order
 
 
 def register(app):
-    @app.get('/registered')
-    def registered():
-        return jsonify(ok=True)
+    @app.get('/registered/<int:order_id>')
+    def registered(order_id):
+        return Order.query.get(order_id).to_dict()
 """
     by = _scan(tmp_path, {"requirements.txt": _REQS, "models.py": _MODELS, "views.py": views, "api.py": _FASTAPI})
-    assert _paths(by["flask"]) == ["/registered"]
-    assert _paths(by["fastapi"]) == ["/fastapi/orders/{order_id}"]
+    assert "/registered/<int:order_id>" in _paths(by["flask"])
+    assert "/registered/<int:order_id>" in _paths(by["fastapi"])
+    places = [(f.check_id, f.line) for r in by.values() for f in r.findings if str(f.file).endswith("views.py")]
+    assert {"AUTH-001", "PY-AUTHZ-001"} <= {c for c, _ in places}
+    assert len(places) == len(set(places))
 
 
 def test_imported_app_is_resolved_to_its_own_constructor(tmp_path):
@@ -492,3 +496,116 @@ def test_password_hash_does_not_hide_another_weak_hash_on_the_line(tmp_path, exp
 def test_password_hash_alone_is_still_reported_once(tmp_path):
     source = "import hashlib\n\n\ndef f(password):\n    password_hash = hashlib.md5(password).hexdigest()\n"
     assert [f[0] for f in _crypto(tmp_path, source, "PY-", "util.py")] == ["PY-SESS-002"]
+
+
+# -- ownership: fix round 2 (P69: veto only on a visible foreign constructor) -------------------
+
+_HELPER = "from fastapi.encoders import jsonable_encoder"
+_FLASK_FACTORY = "from flask import Flask\n\ndef create_app():\n    return Flask(__name__)\n"
+_WEB = "from factory import create_app\n\napp = create_app()\n"
+
+
+def _view(imports, app="from web import app", path="/v/<int:order_id>"):
+    return f"""{imports}
+{app}
+from models import Order
+
+
+@app.get('{path}')
+def v(order_id):
+    return Order.query.get(order_id).to_dict()
+"""
+
+
+_NESTED = """def {head}:
+    {body}@app.get('/v/<int:order_id>')
+    def v(order_id):
+        return Order.query.get(order_id).to_dict()
+"""
+_LAYOUTS = {
+    "A_factory_helper_ext": ("flask", {"factory.py": _FLASK_FACTORY, "web.py": _WEB,
+                                       "views.py": _view(_HELPER + "\nfrom flask_login import login_required")}),
+    "A_factory_helper": ("flask", {"factory.py": _FLASK_FACTORY, "web.py": _WEB, "views.py": _view(_HELPER)}),
+    "A2_mixed_project": ("flask", {"factory.py": _FLASK_FACTORY, "web.py": _WEB, "views.py": _view(_HELPER),
+                                   "api.py": _FASTAPI}),
+    "B_web_imports_helper": ("flask", {"factory.py": _FLASK_FACTORY, "web.py": _HELPER + "\n" + _WEB,
+                                       "views.py": _view("")}),
+    "C_same_module": ("flask", {"factory.py": _FLASK_FACTORY,
+                                "web.py": _view(_HELPER, "from factory import create_app\napp = create_app()")}),
+    "D_module_attribute": ("flask", {"factory.py": _FLASK_FACTORY,
+                                     "web.py": "import factory\napp = factory.create_app()\n",
+                                     "views.py": _view(_HELPER)}),
+    "E_starlette_status": ("flask", {"factory.py": _FLASK_FACTORY, "web.py": _WEB,
+                                     "views.py": _view("from starlette.status import HTTP_200_OK")}),
+    "F_restx_namespace": ("flask", {"web.py": "from flask import Flask\napp = Flask(__name__)\n", "ns.py": """from flask_restx import Namespace, Resource
+from fastapi.encoders import jsonable_encoder
+from models import Order
+
+ns = Namespace('o')
+
+
+@ns.route('/v/<int:order_id>')
+class R(Resource):
+    def get(self, order_id):
+        return Order.query.get(order_id).to_dict()
+"""}),
+    "G_openapi3": ("flask", {"views.py": _view(
+        _HELPER, "from flask_openapi3 import OpenAPI\napp = OpenAPI(__name__)")}),
+    "H_fastapi_factory": ("fastapi", {
+        "factory.py": "from fastapi import FastAPI\ndef create_app():\n    return FastAPI()\n", "web.py": _WEB,
+        "views.py": _view("from flask_login import login_required\nfrom flask.json import dumps",
+                          path="/v/{order_id}"),
+        "f.py": "from flask import Flask\nf = Flask(__name__)\n"}),
+    "I_parameter": ("flask", {
+        "web.py": "from flask import Flask\nfrom views import register\napp = Flask(__name__)\nregister(app)\n",
+        "views.py": _HELPER + "\nfrom models import Order\n\n\n" + _NESTED.format(head="register(app)", body="")}),
+    "J_local_factory": ("flask", {
+        "factory.py": "from flask import Flask\ndef build():\n    return Flask('x')\n",
+        "views.py": _HELPER + "\nfrom factory import build\nfrom models import Order\n\n\n"
+                    + _NESTED.format(head="make()", body="app = build()\n    ")}),
+    # a name bound elsewhere in the module to the other framework says nothing about these objects
+    "parameter_shadows_a_fastapi_app": ("flask", {
+        "views.py": "from fastapi import FastAPI\nfrom models import Order\n\napp = FastAPI()\n\n\n"
+                    + _NESTED.format(head="register(app)", body="")}),
+    "local_of_an_unread_call": ("flask", {
+        "views.py": "from fastapi import FastAPI\nfrom models import Order\nfrom ext import build\n\n"
+                    "app = FastAPI()\n\n\n" + _NESTED.format(head="make()", body="app = build()\n    ")}),
+    "unpacked_from_an_unread_call": ("flask", {
+        "views.py": "from fastapi import FastAPI\nfrom models import Order\nfrom ext import build\n\n"
+                    "app = FastAPI()\n\n\n" + _NESTED.format(head="make()", body="app, db = build()\n    ")}),
+    "factory_returns_either": ("flask", {
+        "factory.py": "from flask import Flask\nfrom fastapi import FastAPI\n\ndef create_app(x=None):\n"
+                      "    if x:\n        return FastAPI()\n    return Flask(__name__)\n",
+        "web.py": _WEB, "views.py": _view("")}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_LAYOUTS))
+def test_route_is_kept_when_no_foreign_constructor_is_visible(tmp_path, name):
+    owner, files = _LAYOUTS[name]
+    by = _scan(tmp_path, {"requirements.txt": _REQS, "models.py": _MODELS, **files})
+    assert any("order_id" in p for p in _paths(by[owner])), _paths(by[owner])
+    found = {f.check_id for r in by.values() for f in r.findings}
+    assert {"AUTH-001", "PY-AUTHZ-001"} <= found
+
+
+@pytest.mark.parametrize("name", ["A_factory_helper", "C_same_module", "D_module_attribute", "G_openapi3",
+                                  "H_fastapi_factory", "J_local_factory"])
+def test_visible_constructor_gives_one_owner(tmp_path, name):
+    owner, files = _LAYOUTS[name]
+    by = _scan(tmp_path, {"requirements.txt": _REQS, "models.py": _MODELS, **files})
+    other = "fastapi" if owner == "flask" else "flask"
+    assert not any("order_id" in p for p in _paths(by[other]))
+
+
+@pytest.mark.parametrize("web", [
+    "from flask import Flask\napp = Flask(__name__)\nalias = app\n",
+    "from starlette.applications import Starlette\nalias = Starlette()\n",
+])
+def test_constructor_is_followed_through_assignments(tmp_path, web):
+    views = "from web import alias\n\n\n@alias.route('/aliased')\ndef a():\n    return 'x'\n"
+    by = _scan(tmp_path, {"requirements.txt": _REQS, "models.py": _MODELS, "web.py": web, "views.py": views})
+    mine, other = ("fastapi", "flask") if "Starlette" in web else ("flask", "fastapi")
+    assert "/aliased" not in _paths(by[other])
+    if mine == "flask":
+        assert "/aliased" in _paths(by[mine])

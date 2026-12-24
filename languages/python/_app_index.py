@@ -6,7 +6,10 @@ Flask 2.x) are syntactically identical to FastAPI's. Without this, a
 codebase running both frameworks side by side would get every FastAPI route
 double-counted by the Flask analyzer too (and vice versa). This finds the
 constructor call (`Flask(...)`, `FastAPI(...)`, etc) behind each object, so
-each analyzer can veto a match it can prove isn't its own.
+each analyzer can veto a match it can prove isn't its own. The proof is a
+constructor call in sight -- followed through imports, assignments and factory
+returns -- never what a module happens to import. With no proof both analyzers
+keep the route and the merge drops the duplicate findings.
 
 Objects are keyed by (module, name), imports resolved: `app = Flask(...)` in
 one module says nothing about an `app` of another module.
@@ -14,6 +17,7 @@ one module says nothing about an `app` of another module.
 from __future__ import annotations
 
 import ast
+from typing import Optional
 
 from languages.python._ast_utils import dotted_name
 
@@ -26,54 +30,115 @@ _CONSTRUCTORS = {
     "Blueprint": "flask",
     "FastAPI": "fastapi",
     "APIRouter": "fastapi",
+    "Starlette": "fastapi",
 }
-# The framework packages themselves: an extension (flask_sqlalchemy, flask_cors) is also used
-# outside its framework, so importing one says nothing about who builds an app.
-_PACKAGES = {"flask": "flask", "apiflask": "flask", "fastapi": "fastapi", "starlette": "fastapi"}
+# Names too generic to match on the last segment alone.
+_QUALIFIED = {"flask_openapi3.OpenAPI": "flask"}
+# What `_frameworks` answers for a value whose construction is out of sight.
+_UNSEEN = frozenset({None})
+_MAX_HOPS = 20
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
-def _imported_frameworks(tree: ast.AST) -> set:
-    out: set = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            modules = [a.name for a in node.names]
-        elif isinstance(node, ast.ImportFrom) and not node.level:
-            modules = [node.module or ""]
-        else:
-            continue
-        for name in modules:
-            top = name.split(".")[0]
-            if top in _PACKAGES:
-                out.add(_PACKAGES[top])
-    return out
+def _framework(qualified: str) -> Optional[str]:
+    return _QUALIFIED.get(qualified) or _CONSTRUCTORS.get(qualified.rsplit(".", 1)[-1])
+
+
+def _params(func) -> list:
+    args = func.args
+    return args.posonlyargs + args.args + args.kwonlyargs + [a for a in (args.vararg, args.kwarg) if a]
+
+
+def _returns(func):
+    """The return statements of `func` itself, not of anything defined inside it."""
+    stack = list(func.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Return):
+            yield node
+        elif not isinstance(node, _FUNCTIONS + (ast.ClassDef, ast.Lambda)):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _registers_on(func, name: str) -> bool:
+    """Whether `func` registers routes on `name` (a decorator or `name.add_...(...)`)."""
+    for node in ast.walk(func):
+        if isinstance(node, _FUNCTIONS + (ast.ClassDef,)) and node is not func:
+            for d in node.decorator_list:
+                if (dotted_name(d.func if isinstance(d, ast.Call) else d) or "").startswith(name + "."):
+                    return True
+        elif isinstance(node, ast.Call) and (dotted_name(node.func) or "").startswith(name + ".add_"):
+            return True
+    return False
 
 
 class AppIndex:
     def __init__(self, project):
         self.project = project
-        self.objects: dict = {}  # (module, name) -> frameworks constructed into it
-        self.imports: dict = {}  # module -> frameworks it imports
+        self.values: dict = {}  # (module, name) -> expressions bound to it
+        self.params: dict = {}  # (module, name) -> frameworks of parameters routes are registered on
         for mod in project.iter_modules(include_tests=True):
-            self.imports[mod.name] = _imported_frameworks(mod.pf.tree)
             for node in ast.walk(mod.pf.tree):
-                if not isinstance(node, (ast.Assign, ast.AnnAssign)) or not isinstance(node.value, ast.Call):
-                    continue
-                constructor = dotted_name(node.value.func)
-                if constructor is None:
-                    continue
-                framework = _CONSTRUCTORS.get(project.qualify(mod.name, constructor).rsplit(".", 1)[-1])
-                if framework is None:
-                    continue
-                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
-                    if isinstance(target, ast.Name):
-                        self.objects.setdefault((mod.name, target.id), set()).add(framework)
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    if node.value is None or (isinstance(node.value, ast.Constant) and node.value.value is None):
+                        continue
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        if isinstance(target, ast.Name):
+                            self.values.setdefault((mod.name, target.id), []).append(node.value)
+                        elif isinstance(target, (ast.Tuple, ast.List)):
+                            # unpacked: what each name gets is not read
+                            for name in (e.id for e in target.elts if isinstance(e, ast.Name)):
+                                self.values.setdefault((mod.name, name), []).append(target)
+                elif isinstance(node, _FUNCTIONS):
+                    for arg in _params(node):
+                        if not _registers_on(node, arg.arg):
+                            continue
+                        annotation = dotted_name(arg.annotation) if arg.annotation is not None else None
+                        built = _framework(project.qualify(mod.name, annotation)) if annotation else None
+                        self.params.setdefault((mod.name, arg.arg), set()).add(built)
+
+    def _object(self, module: str, dotted: str, seen: set) -> set:
+        """Frameworks whose constructors are seen to build the object `dotted` names in `module`;
+        None stands for a construction that cannot be seen."""
+        sym = self.project.resolve(module, dotted)
+        key = (sym.module, sym.qualname) if sym is not None and sym.kind == "assign" else (module, dotted)
+        if key in seen or len(seen) > _MAX_HOPS or key not in self.values:
+            return set(_UNSEEN)
+        seen = seen | {key}
+        out: set = set()
+        for value in self.values[key]:
+            out |= self._value(key[0], value, seen)
+        return out
+
+    def _value(self, module: str, value, seen: set) -> set:
+        """As `_object`, for an expression: a constructor call, another object, or a call of a
+        project factory whose every return is one of those."""
+        if isinstance(value, (ast.Name, ast.Attribute)):
+            dotted = dotted_name(value)
+            return self._object(module, dotted, seen) if dotted else set(_UNSEEN)
+        called = dotted_name(value.func) if isinstance(value, ast.Call) else None
+        if called is None:
+            return set(_UNSEEN)
+        built = _framework(self.project.qualify(module, called))
+        if built is not None:
+            return {built}
+        sym = self.project.resolve(module, called)
+        if sym is None or not isinstance(sym.node, _FUNCTIONS) or sym.node.decorator_list:
+            return set(_UNSEEN)
+        key = (sym.module, sym.qualname, "()")
+        if key in seen or len(seen) > _MAX_HOPS:
+            return set(_UNSEEN)
+        params = {a.arg for a in _params(sym.node)}
+        out: set = set()
+        for ret in _returns(sym.node):
+            if ret.value is None or (isinstance(ret.value, ast.Name) and ret.value.id in params):
+                return set(_UNSEEN)
+            out |= self._value(sym.module, ret.value, seen | {key})
+        return out or set(_UNSEEN)
 
     def foreign(self, module: str, owner: str, mine: str) -> bool:
-        """True only on positive proof that `owner`, as used in `module`, is not `mine`: the
-        object is built by the other framework, or (nothing says how it is built: a factory, a
-        parameter) the module using it, together with the module an imported object comes from,
-        imports the other framework and not this one. Otherwise the route is claimed -- vetoing an unresolved object would silently drop real routes."""
-        sym = self.project.resolve(module, owner)
-        key = (sym.module, sym.qualname) if sym is not None and sym.kind == "assign" else (module, owner)
-        built = self.objects.get(key) or (self.imports.get(module, set()) | self.imports.get(key[0], set()))
-        return bool(built) and mine not in built
+        """True only when every construction of `owner`, as used in `module`, is in sight and none
+        is `mine`'s. Anything else (an unread factory, a parameter, a subclass) is claimed -- both
+        analyzers keep it and the merge drops the duplicate findings; a veto would lose the route."""
+        built = self._object(module, owner, set()) | self.params.get((module, owner), set())
+        return None not in built and mine not in built
