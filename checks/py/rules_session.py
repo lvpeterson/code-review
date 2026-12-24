@@ -519,6 +519,135 @@ def _covered(project: PyProject, module: str, peek: ast.Call, decodes: list) -> 
     return False
 
 
+# -- a header read only for its key id -----------------------------------------------------------
+
+
+def _only_kid(tree: _Tree, peek: ast.Call) -> bool:
+    """True when nothing but `kid` is ever taken out of the header `peek` returns."""
+    def reads_kid(node) -> bool:
+        parent = tree.parents.get(id(node))
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            return _const_str(parent.slice) == "kid" and isinstance(parent.ctx, ast.Load)
+        call = tree.parents.get(id(parent))
+        return (isinstance(parent, ast.Attribute) and parent.attr == "get" and isinstance(call, ast.Call)
+                and call.func is parent and bool(call.args) and _const_str(call.args[0]) == "kid")
+
+    if reads_kid(peek):
+        return True
+    held = tree.parents.get(id(peek))
+    if not (isinstance(held, ast.Assign) and len(held.targets) == 1 and isinstance(held.targets[0], ast.Name)):
+        return False
+    name, scope = held.targets[0].id, _scope_of(tree, peek)
+    if isinstance(scope, ast.Module):
+        return False  # a module-level name can be read from anywhere
+    uses = [n for n in ast.walk(scope) if isinstance(n, ast.Name) and n.id == name and n is not held.targets[0]]
+    return all(isinstance(n.ctx, ast.Load) and reads_kid(n) for n in uses)
+
+
+class _Paths:
+    """Walks a function: does a path that read the header return without verifying the token?
+    A state is "before" (not read yet), "read" or "verified"."""
+
+    def __init__(self, peek: ast.Call, decodes: list):
+        self.peek, self.decodes = peek, {id(d) for d in decodes}
+        self.bad = False
+        self.jumps: list = []  # states at `break` and `continue`, per loop
+
+    def expr(self, node, states: set, certain: bool = True) -> set:
+        """The states after evaluating `node`; a decode that may be skipped verifies nothing."""
+        if node is None:
+            return states
+        inner = certain and not isinstance(node, (ast.BoolOp, ast.IfExp, ast.Lambda, ast.ListComp,
+                                                  ast.SetComp, ast.DictComp, ast.GeneratorExp))
+        for child in ast.iter_child_nodes(node):
+            states = self.expr(child, states, inner)
+        if node is self.peek:
+            states = {"read" if x == "before" else x for x in states}
+        elif certain and id(node) in self.decodes:
+            states = {"verified"} if states else states
+        return states
+
+    def block(self, stmts: list, states: set, seen: Optional[set] = None) -> set:
+        """The states that fall out of the end of `stmts`; `seen` collects every state on the way."""
+        for stmt in stmts:
+            if seen is not None:
+                seen |= states
+            states = self.stmt(stmt, states, seen)
+            if seen is not None:
+                seen |= states
+        return states
+
+    def stmt(self, stmt, states: set, seen) -> set:
+        if not states or isinstance(stmt, _FUNCS + (ast.ClassDef,)):
+            return states
+        if isinstance(stmt, ast.Raise):
+            self.expr(stmt, states)
+            return set()
+        if isinstance(stmt, ast.Return):
+            self.bad = self.bad or "read" in self.expr(stmt.value, states)
+            return set()
+        if isinstance(stmt, (ast.Break, ast.Continue)):
+            if self.jumps:
+                self.jumps[-1] |= states
+            return set()
+        if isinstance(stmt, ast.If):
+            states = self.expr(stmt.test, states)
+            return self.block(stmt.body, states, seen) | self.block(stmt.orelse, states, seen)
+        if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            states = self.expr(stmt.test if isinstance(stmt, ast.While) else stmt.iter, states)
+            self.jumps.append(set())
+            once = states | self.block(stmt.body, states, seen)
+            twice = once | self.block(stmt.body, once | self.jumps[-1], seen)
+            out = twice | self.jumps.pop()
+            return out | self.block(stmt.orelse, out, seen)
+        if isinstance(stmt, ast.Try):
+            raised: set = set(states)  # a handler can start from any point of the body
+            out = self.block(stmt.orelse, self.block(stmt.body, states, raised), seen)
+            for handler in stmt.handlers:
+                out |= self.block(handler.body, raised, seen)
+            return self.block(stmt.finalbody, out, seen)
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                states = self.expr(item.context_expr, states)
+            inside: set = set(states)
+            out = self.block(stmt.body, states, inside)
+            if any("suppress" in ast.dump(i.context_expr) for i in stmt.items):
+                out |= inside
+            return out
+        if isinstance(stmt, ast.Match):
+            states = self.expr(stmt.subject, states)
+            out = set(states)
+            for case in stmt.cases:
+                out |= self.block(case.body, states, seen)
+            return out
+        return self.expr(stmt, states)
+
+
+def _key_lookup(project: PyProject, module: str, peek: ast.Call, decodes: list) -> bool:
+    """True when the header only picks the key, and every path from reading it either verifies
+    the same token with fixed algorithms or raises."""
+    tree = _tree(project, module)
+    token = _arg(peek, 0, "token", "jwt")
+    scope = _scope_of(tree, peek)
+    if token is None or _root_name(token) is None or not isinstance(scope, _FUNCS) \
+            or not _only_kid(tree, peek):
+        return False
+    if any(isinstance(n, ast.Name) and n.id == _root_name(token) and isinstance(n.ctx, ast.Store)
+           and n.lineno >= peek.lineno for n in ast.walk(scope)):
+        return False
+    good = []
+    for call, effective in decodes:
+        other = _arg(effective, 0, "jwt", "token")
+        if other is None or ast.dump(other) != ast.dump(token) or _scope_of(tree, call) is not scope:
+            continue
+        signature, algorithms, _ = _verification(project, module, effective)
+        if signature == "on" and algorithms == {"ok"}:
+            good.append(call)
+    paths = _Paths(peek, good)
+    left = paths.block(scope.body, {"before"})
+    return bool(good) and not paths.bad and "read" not in left
+
+
 def _authlib(project: PyProject, site, rel: str, out: _Out) -> None:
     node = _arg(site.call, 0, "algorithms")
     if node is None:
@@ -767,7 +896,10 @@ def jwt_rules(project: PyProject) -> list:
         elif q in ("authlib.jose.JsonWebToken", "authlib.jose.rfc7519.JsonWebToken"):
             _authlib(project, site, rel, out)
     for site, rel in peeks:
-        if not _covered(project, site.module, site.call, decodes.get(site.module, [])):
+        found = decodes.get(site.module, [])
+        if not _covered(project, site.module, site.call, found) and not (
+                _jwt_name(project, site.module, site.call.func) in _HEADER
+                and _key_lookup(project, site.module, site.call, found)):
             out.add("PY-SESS-001", "medium", "Token read without verification",
                     "Claims and header of an unverified token are attacker input. Nothing in this function "
                     "verifies the same token on every path.", rel, site.call.lineno, "REVIEW")
