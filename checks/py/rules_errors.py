@@ -37,6 +37,18 @@ def _walk_no_defs(nodes):
             stack.extend(ast.iter_child_nodes(n))
 
 
+def _spine(node, known) -> list:
+    """The receiver chain under `node`, innermost first, stopping at a node `known` accepts.
+    Judging it in that order keeps recursion shallow on a very long method chain."""
+    out: list = []
+    while True:
+        node = getattr(node, "func" if isinstance(node, ast.Call) else
+                       "left" if isinstance(node, ast.BinOp) else "value", None)
+        if not isinstance(node, ast.expr) or known(node):
+            return out[::-1]
+        out.append(node)
+
+
 def _symbol(module: str, fn) -> Symbol:
     return Symbol(module, fn.name, "function", fn)
 
@@ -127,6 +139,8 @@ class _Scan:
         key = (id(n), self.live)
         got = self.memo.get(key)
         if got is None:
+            for m in _spine(n, lambda x: (id(x), self.live) in self.memo):
+                self.memo[(id(m), self.live)] = self.mark_of(m)
             got = self.memo[key] = self.mark_of(n)
         return got
 

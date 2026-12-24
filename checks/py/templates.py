@@ -48,6 +48,14 @@ _MAX_CLOSURE = 50
 _SKIP_WALK = frozenset({".git", "node_modules", "__pycache__", ".tox", ".mypy_cache", ".pytest_cache"})
 
 
+def _source(node: ast.AST) -> str:
+    """The source text of user code, or a placeholder when it nests too deeply to unparse."""
+    try:
+        return ast.unparse(node)
+    except RecursionError:
+        return "<long expression>"
+
+
 # --- roots ----------------------------------------------------------------------
 
 def _str_parts(node: ast.AST) -> Optional[str]:
@@ -61,7 +69,7 @@ def _str_parts(node: ast.AST) -> Optional[str]:
         head = _str_parts(node.left)
         return f"{head}/{tail}" if head else tail
     if isinstance(node, ast.Call):
-        name = ast.unparse(node.func) if isinstance(node.func, (ast.Name, ast.Attribute)) else ""
+        name = _source(node.func) if isinstance(node.func, (ast.Name, ast.Attribute)) else ""
         if name.endswith("join") and len(node.args) >= 2:
             parts = [_str_parts(a) for a in node.args[1:]]
             if all(p is not None for p in parts):
@@ -463,7 +471,7 @@ def env_findings(project: PyProject, is_test) -> list:
 
         for n in ast.walk(mod.pf.tree):
             if isinstance(n, ast.Call):
-                dotted = ast.unparse(n.func) if isinstance(n.func, (ast.Name, ast.Attribute)) else ""
+                dotted = _source(n.func) if isinstance(n.func, (ast.Name, ast.Attribute)) else ""
                 q = project.qualify(mod.name, dotted) if dotted else ""
                 if q in _ENV_NAMES:
                     if any(k.arg is None for k in n.keywords):
@@ -488,7 +496,7 @@ def env_findings(project: PyProject, is_test) -> list:
                 for t in n.targets:
                     if isinstance(t, ast.Attribute) and t.attr == "autoescape":
                         emit(n.lineno, "Template autoescaping is disabled",
-                             f"{ast.unparse(t)} is set to {n.value.value!r}; variables are rendered unescaped.")
+                             f"{_source(t)} is set to {n.value.value!r}; variables are rendered unescaped.")
                     elif (isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant)
                           and t.slice.value == "autoescape"):
                         emit(n.lineno, "Django template autoescaping is disabled",

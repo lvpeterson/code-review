@@ -899,7 +899,10 @@ def _csrf_object(project: PyProject, module: str, node) -> Optional[bool]:
             value = getattr(sym.node, "value", None)
             if isinstance(value, ast.Call):
                 return project.qualify(sym.module, _dotted(value.func)) in _PROTECT | _SEASURF
-    text = ast.unparse(node).lower()
+    try:
+        text = ast.unparse(node).lower()
+    except RecursionError:
+        return None  # too long to read, so unknown rather than "not CSRF protection"
     return None if "csrf" in text or "seasurf" in text else False
 
 

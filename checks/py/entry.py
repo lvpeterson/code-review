@@ -24,19 +24,19 @@ _KEEP_DUNDER = ("__init__", "__call__")
 
 def _walk_defs(tree: ast.AST) -> Iterator[tuple[str, str, ast.AST]]:
     """Yield (qualname, kind, node) for every def/class, with Python qualname rules."""
-    def visit(node: ast.AST, prefix: str, in_class: bool) -> Iterator[tuple[str, str, ast.AST]]:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.ClassDef):
-                q = prefix + child.name
-                yield q, "class", child
-                yield from visit(child, q + ".", True)
-            elif isinstance(child, _FUNC):
-                q = prefix + child.name
-                yield q, ("method" if in_class else "function"), child
-                yield from visit(child, q + ".<locals>.", False)
-            else:
-                yield from visit(child, prefix, in_class)
-    yield from visit(tree, "", False)
+    # an explicit stack: a long method chain nests deeper than the recursion limit
+    stack = [(child, "", False) for child in reversed(list(ast.iter_child_nodes(tree)))]
+    while stack:
+        node, prefix, in_class = stack.pop()
+        if isinstance(node, ast.ClassDef):
+            q = prefix + node.name
+            yield q, "class", node
+            prefix, in_class = q + ".", True
+        elif isinstance(node, _FUNC):
+            q = prefix + node.name
+            yield q, ("method" if in_class else "function"), node
+            prefix, in_class = q + ".<locals>.", False
+        stack += [(child, prefix, in_class) for child in reversed(list(ast.iter_child_nodes(node)))]
 
 
 _DEFS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()

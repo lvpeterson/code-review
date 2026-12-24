@@ -884,3 +884,24 @@ def test_fail_closed_deny_name_after_pass(tmp_path):
 
 def test_deny_name_returning_the_user_is_still_open(tmp_path):
     assert _ids(_flask(tmp_path, _auth("return user", "check_token_expired")), "PY-ERR-003")
+
+
+# -- fix round 1: a long method chain must not crash the scan ------------------------------------
+
+
+@pytest.mark.parametrize("statement", [
+    "v = e{chain}\n    return v",
+    "logger.info(password{chain})\n    return 'x'",
+    "Q.f(1){chain}.autoescape = False\n    return 'x'",
+])
+def test_500_link_chain_scans(tmp_path, statement):
+    from checks.py.project import get_project
+    from checks.py.rulebase import failed_rules
+    out = _flask(tmp_path, _guarded(statement.format(chain=".f(e)" * 500).replace("\n    ", "\n")))
+    # other rule modules' recursion limits are not this file's subject
+    assert not failed_rules(get_project(tmp_path)) & {
+        "error_detail", "auth_failure_logging", "sensitive_logging", "swallowed_errors", "fail_open"}
+    if statement.startswith("v = "):
+        assert _ids(out, "PY-ERR-001")
+    if statement.startswith("logger"):
+        assert _ids(out, "PY-LOG-002")

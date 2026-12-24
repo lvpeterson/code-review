@@ -16,7 +16,7 @@ from checks.py.lambda_util import is_handler
 from checks.py.project import PyProject, Symbol
 from checks.py.rulebase import app_modules, call_sites, py_finding
 from checks.py.rules_crypto import _segments, _tree
-from checks.py.rules_errors import _functions, _walk_no_defs
+from checks.py.rules_errors import _functions, _spine, _walk_no_defs
 
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _LEVELS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "log", "trace", "success"}
@@ -142,6 +142,7 @@ class _Args:
     def __init__(self, project: PyProject, module: str):
         self.project, self.module = project, module
         self.seen: set = set()
+        self.memo: dict = {}
 
     def key(self, node) -> bool:
         return isinstance(node, ast.Constant) and isinstance(node.value, str) and sensitive_name(node.value)
@@ -186,6 +187,13 @@ class _Args:
         return bool(fields)
 
     def bad(self, n) -> bool:
+        if id(n) not in self.memo:
+            for m in _spine(n, lambda x: id(x) in self.memo):
+                self.memo[id(m)] = self.judge(m)
+            self.memo[id(n)] = self.judge(n)
+        return self.memo[id(n)]
+
+    def judge(self, n) -> bool:
         if n is None or isinstance(n, (ast.Constant, ast.Compare, ast.Lambda)):
             return False
         if isinstance(n, ast.UnaryOp):
