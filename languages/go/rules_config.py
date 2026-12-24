@@ -390,6 +390,18 @@ def _origin_decision(g: _Group, implicit_all: bool):
     return "none", None, None
 
 
+def _constructor_origins(c: CallFact) -> str:
+    """Does this CORS constructor allow every origin: ``yes``, ``no`` or ``unknown``. Most take no argument. fiber's ``New``
+    with a config is judged by the config. echo v5's ``CORS`` takes the origins and refuses an empty list at startup."""
+    if c.name == "New":
+        return "no" if c.args else "yes"
+    if c.name == "CORS" and "/echo/v5/" in (c.pkg or ""):
+        if any(a.const == "*" for a in c.args):
+            return "yes"
+        return "no" if all(isinstance(a.const, str) for a in c.args) else "unknown"
+    return "yes"
+
+
 def _check_cors(model: GoModel) -> list[Finding]:
     degraded = _degraded(model)
     out: list[Finding] = []
@@ -429,10 +441,15 @@ def _check_cors(model: GoModel) -> list[Finding]:
     for c in calls_for(model, "GO-CFG-002"):
         if _is_header_write(c):
             continue                                   # a header written by hand: _check_hand_cors
+        every = _constructor_origins(c)
+        if every == "no":
+            continue
+        conf = _surely(c, model) if every == "yes" else REVIEW
         out.append(watch.finding(
             "GO-CFG-002", "low", "CORS allows any origin",
-            f"`{c.name}` builds a CORS configuration that allows every origin, without credentials. List the trusted "
-            "origins." + _why(_surely(c, model), "the call was matched by name only"), c, _surely(c, model)))
+            f"`{c.name}` builds a CORS configuration that {'allows' if every == 'yes' else 'may allow'} every origin, without "
+            "credentials. List the trusted origins."
+            + _why(conf, "the call was matched by name only" if every == "yes" else "the origins are not constants"), c, conf))
     taken = {(f.file, f.line) for f in out}
     out += [f for f in _check_hand_cors(model) if (f.file, f.line) not in taken]
     return out

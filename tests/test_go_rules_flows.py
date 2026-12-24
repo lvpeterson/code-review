@@ -2076,7 +2076,7 @@ func decodeBody(r *http.Request, v any) error { return nil }
 
 
 # I2: a CSRF middleware whose config can skip routes, or cannot be read
-CSRF_COND = ['csrf.Middleware(csrf.Options{Secret: "x", Next: skipAPI})', 'csrf.Middleware(csrf.Options{Secret: "x", Skipper: skipAPI})',
+CSRF_COND = ['csrf.Middleware(withDefaults(csrf.Options{Secret: "x"}))', 'csrf.Middleware(csrf.Options{Secret: "x", Next: skipAPI})', 'csrf.Middleware(csrf.Options{Secret: "x", Skipper: skipAPI})',
              'csrf.Middleware(csrf.Options{Secret: "x", Skip: skipAPI})', "csrf.Middleware(cfg)", "csrf.Middleware(buildConfig())",
              "csrf.Middleware(app.Cfg.Csrf)"]
 

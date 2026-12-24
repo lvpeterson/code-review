@@ -452,8 +452,7 @@ Not labelled; each is noise or a blind spot found in review, kept here so a read
   `Access-Control-Allow-Credentials` set in another function or a middleware that runs earlier is not seen, so a reflected origin
   there stays low. **verify by hand**. A header name held in a variable (`w.Header().Set(hdr, "*")`) is not read. **silent**. The
   literal `null` origin is treated as a fixed origin. **silent**.
-- Configuration rules: zero-config CORS constructors (rs/cors `cors.Default()`, echo `middleware.CORS()`, fiber `cors.New()`)
-  allow every origin and give no finding; an `AllowOriginFunc` that does not always return `true` is treated as safe; the echo
+- Configuration rules: a CORS constructor kept in a variable (`mk := cors.Default`) is not looked at (**silent**); an `AllowOriginFunc` that does not always return `true` is treated as safe; the echo
   `Debug` fallback reads only files that call `echo.New`; an aliased insecure import (`ins.NewCredentials()`) is not
   recognised. (GO-CFG-004 not looking at gin `Run`, echo `Start` and fiber `Listen` is listed under that rule.)
 - Error rules: a `go` statement in a helper the handler calls is not seen; a `recover()` anywhere in a function counts, even
@@ -486,7 +485,9 @@ Repo files read (plain reads, each at most 1 MiB, root and `deploy/` only): `Doc
   on a `#` comment line of a deployment file does not count.
 - **GO-CFG-002** (high with credentials, low without) -- rs/cors and chi cors `Options`, gin-contrib/cors `Config`, echo
   `CORSConfig` and fiber cors `Config` with `"*"` in the origin list (fiber: a comma list), `AllowAllOrigins`, or an
-  `AllowOriginFunc` whose every return is `true`. `cors.Default()` (gin-contrib) and `cors.AllowAll()` (rs/cors) are low.
+  `AllowOriginFunc` whose every return is `true`. The constructors that allow every origin without a config are low: `cors.Default()`
+  (gin-contrib, rs/cors), `cors.AllowAll()` (rs/cors, chi), echo v4 `middleware.CORS()`, echo v5 `middleware.CORS("*")` and
+  fiber `cors.New()`.
   An origin list from a variable or a named origin function is `REVIEW`; so is credentials from a variable. CORS headers
   written by hand are read too: `Access-Control-Allow-Origin` (any letter case, or through `http.CanonicalHeaderKey`) set by
   `Header().Set/Add`, a `Header()["..."] = ...` map write (read from the source text, always `REVIEW`), gin `c.Header`, echo
@@ -805,8 +806,7 @@ of `limiters` (an import path matching every major version, or an import path, `
   - silent: a lookup string joined from a literal and an expression (`"header:Authorization," + x`) reads only the first
     literal, so a cookie source after it is missed. A config wrapped in a helper that sets the credential source
     (`echojwt.WithConfig(withCookie(echojwt.Config{...}))`) reads as the plain config, and so gets the header default.
-  - silent: `csrf.New(withDefaults(csrf.Config{...}))` reads as the plain config, so a `Next` set inside the helper is missed
-    and the route counts as covered.
+  - verify by hand (`REVIEW`): `csrf.New(withDefaults(csrf.Config{...}))`: the helper may set a `Next`, and it is not read.
   - silent: a framework context in an untyped variable (`ctx := wrap(c)`) is dropped when a closure of the same function
     declares `ctx context.Context`, so `render.Decode(ctx, &f)` reads as no form. Fiber v2 `rc := c.Context()` then
     `render.Decode(rc, &f)` is silent too (the same call written `render.Decode(c.Context(), &f)` is `REVIEW`).
