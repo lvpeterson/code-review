@@ -15,8 +15,10 @@ from checks.py.project import PyProject
 from checks.py.rules_config_django import django_config
 from checks.py.rules_crypto import crypto_calls, secret_scan, tls_calls
 from checks.py.rules_csrf import django_csrf, flask_csrf
+from checks.py.rules_session import jwt_rules, password_hashing, session_fixation, timing_compare
 
-CODE_RULES: tuple = (secret_scan, crypto_calls, tls_calls)
+CODE_RULES: tuple = (secret_scan, crypto_calls, tls_calls, jwt_rules, password_hashing, session_fixation,
+                     timing_compare)
 FRAMEWORK_RULES: tuple = (django_config, django_csrf, flask_csrf)
 LAMBDA_RULES: tuple = ()
 
