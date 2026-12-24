@@ -665,7 +665,7 @@ class _Writes:
         passed = [*call.args, *(k.value for k in call.keywords)]
         if not any(REQ in self.marks(frame, a) for a in passed):
             return []
-        found = _Types(self.project, self.flow).of(frame, func.value)
+        found = _Types(self.project, self.flow, self.view).of(frame, func.value)
         held = {i for _k, i, _g in found if i is not None and i.kind != "pydantic"}
         if not held and dotted(func.value) in _USER_ROOTS:  # the signed-in user is a loaded model too
             held = {i for i in models(self.project).values()
@@ -1377,6 +1377,15 @@ _SCALARS = frozenset({"str", "int", "float", "bool", "bytes", "None", "UUID", "d
 _UNFILTERED = frozenset({"dict", "Dict", "Any", "object", "Mapping"})
 _WRAPPERS = frozenset({"Optional", "Union", "list", "List", "Sequence", "Iterable", "set", "Set", "tuple", "Tuple",
                        "Annotated"})
+_WRAPPERS = frozenset({"list", "tuple", "sorted"})
+
+
+def _own_view(node) -> bool:
+    """`self` or `super()`."""
+    return isinstance(node, ast.Name) and node.id == "self" \
+        or isinstance(node, ast.Call) and _leaf(node) == "super"
+
+
 _NOT_OBJECTS = frozenset({"count", "exists", "values", "values_list", "delete", "len", "str", "int", "bool",
                           "float", "scalar_one_count", "aggregate"})
 _LOADER_PREFIXES = ("get", "find", "fetch", "load", "list")
@@ -1387,8 +1396,8 @@ _UNKNOWN = ("unknown", None, frozenset())
 class _Types:
     """Which model objects an expression of a route's flow holds."""
 
-    def __init__(self, project: PyProject, flow):
-        self.project, self.flow = project, flow
+    def __init__(self, project: PyProject, flow, view: Optional[Symbol] = None):
+        self.project, self.flow, self.view = project, flow, view
         self.writes = _Writes(project, flow)
         self.seen: set = set()
 
@@ -1481,6 +1490,13 @@ class _Types:
         module = frame.fn.module
         recv = func.value if isinstance(func, ast.Attribute) else None
         args = list(call.args) + [k.value for k in call.keywords]
+        if isinstance(func, ast.Name) and func.id in _WRAPPERS and self.project.binding(module, func.id) is None:
+            return self._all(frame, call.args[:1])
+        if leaf in ("get_object", "get_queryset") and _own_view(recv):
+            found: set = set()
+            for k in self.writes.children.get((id(frame), id(call)), ()):
+                found |= self._returns(k)
+            return found or self._view_rows()
         if leaf in _NOT_OBJECTS:
             return set()
         info = self._model(frame, func)
@@ -1507,6 +1523,35 @@ class _Types:
                 out |= self._returns(k)
             return out
         return self._query(frame, call)
+
+    def _view_rows(self) -> set:
+        """The rows a generic view's `get_object` / `get_queryset` hand out."""
+        view = self.view
+        if view is None:
+            return set()
+        named: list = []
+        for c in _chain(self.project, view):
+            for st in c.node.body:
+                if isinstance(st, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("queryset", "model")
+                                                      for t in st.targets):
+                    named.append((c.module, st.value))
+                elif isinstance(st, _FUNC) and st.name == "get_queryset":
+                    named += [(c.module, r.value) for r in ast.walk(st)
+                              if isinstance(r, ast.Return) and r.value is not None]
+        infos = []
+        for module, node in named:
+            cur = node
+            while isinstance(cur, (ast.Call, ast.Attribute, ast.Subscript)):
+                if isinstance(cur, ast.Attribute) and cur.attr == "objects":
+                    cur = cur.value
+                    break
+                cur = cur.func if isinstance(cur, ast.Call) else cur.value
+            infos.append(_info(self.project, _class(self.project, module, cur)))
+        if not any(infos):
+            for cls in _view_classes(self.project, view)[0]:
+                if _form_kind(self.project, cls) in ("modelserializer", "modelform"):
+                    infos.append(_form_of(self.project, cls).model)
+        return {(i.kind, i, frozenset()) for i in infos if i is not None}
 
     def _method(self, frame, call: ast.Call) -> Optional[set]:
         """What a model's own method sends back, or None when `call` is not one."""
@@ -1555,6 +1600,9 @@ class _Types:
                 leaf = _leaf(cur)
                 if leaf in ("values", "values_list"):
                     return set()
+                if leaf == "get_queryset" and isinstance(cur.func, ast.Attribute) and _own_view(cur.func.value):
+                    found |= self.of(frame, cur)
+                    break
                 if leaf in ("query", "select", "get", "get_or_404", "get_object_or_404", "get_list_or_404",
                             "exec", "scalar", "scalars", "execute", "where", "join") and cur.args:
                     info = self._model(frame, cur.args[0])
@@ -2113,14 +2161,14 @@ def exposure(project: PyProject, routes: list, framework: str) -> list[Finding]:
 
     def one(route) -> None:
         flow = vf.route_flow(project, route, framework)
-        types = _Types(project, flow)
+        view = _view_of(project, route)
+        types = _Types(project, flow, view)
         _dump_exposure(project, found, route, types)
         if framework == "fastapi":
             _fastapi_exposure(project, found, route, types)
         if framework != "django":
             return
         classes: list = []
-        view = _view_of(project, route)
         # A create or update answers with the serialized object too.
         if view is not None and _methods(route) - {"DELETE", "OPTIONS", "HEAD"}:
             classes = _view_classes(project, view)[0]
@@ -2632,6 +2680,71 @@ def _deletes(flow) -> bool:
                for f in flow.frames for n in ast.walk(f.fn.node))
 
 
+_MODEL_WRITES = frozenset({"save", "asave", "create", "acreate", "bulk_create", "abulk_create", "update",
+                           "aupdate", "bulk_update", "abulk_update", "update_or_create", "aupdate_or_create",
+                           "get_or_create", "aget_or_create", "set_password"})
+_RELATION_WRITES = frozenset({"add", "remove", "set", "clear"})
+
+
+def _writes_model(project: PyProject, flow) -> bool:
+    """Does the code of the flow change a stored object? A flow that was cut short may."""
+    types = _Types(project, flow)
+    return flow.truncated or any(_body_writes(project, types, f, f.fn, set()) for f in flow.frames
+                                 if isinstance(f.fn.node, _FUNC))
+
+
+def _body_writes(project: PyProject, types: _Types, frame, fn: Symbol, seen: set) -> bool:
+    """`frame` is None inside a model method the value flow has no frame for."""
+    shape = _shape(project, fn.node)
+
+    def bound(name: str) -> list:
+        return [v for _s, v in _bindings_of(shape, name) if v is not None]
+
+    def local(node) -> bool:
+        """An object that is neither the request nor a response or dict built here."""
+        if dotted(node).split(".")[:2] == ["request", "user"]:
+            return True
+        while isinstance(node, (ast.Attribute, ast.Subscript, ast.Call)):
+            node = node.func if isinstance(node, ast.Call) else node.value
+        if not isinstance(node, ast.Name):
+            return True
+        values = bound(node.id)
+        return node.id != "request" and not (values and all(
+            isinstance(v, ast.Dict) or isinstance(v, ast.Call) and (
+                _leaf(v) == "dict" or _leaf(v).endswith("Response")) for v in values))
+
+    for n in ast.walk(fn.node):
+        if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and local(n.value):
+            return True
+        if not isinstance(n, ast.Call):
+            continue
+        func = n.func
+        if isinstance(func, ast.Name) and func.id in ("setattr", "delattr") and n.args and local(n.args[0]):
+            return True
+        if not isinstance(func, ast.Attribute):
+            continue
+        if func.attr in _MODEL_WRITES and local(func.value):
+            return True
+        if func.attr in ("execute", "executemany", "raw") and n.args and not (
+                isinstance(n.args[0], ast.Constant) and str(n.args[0].value).lstrip().lower().startswith("select")):
+            return True
+        if func.attr in _RELATION_WRITES and isinstance(func.value, ast.Attribute) and local(func.value):
+            return True
+        if frame is not None:
+            found = [i for _k, i, _g in types.of(frame, func.value) if i is not None]
+        else:
+            owner = project.symbols(fn.module).get(fn.qualname.rpartition(".")[0])
+            info = _info(project, owner) if dotted(func.value) == "self" else None
+            found = [info] if info is not None else []
+        for info in found:
+            method = find_method(project, info.sym, func.attr)
+            if method is not None and isinstance(method.node, _FUNC) and method.node not in seen:
+                seen.add(method.node)
+                if _body_writes(project, types, None, method, seen):
+                    return True
+    return False
+
+
 _FUNC_TEXT = ("Being logged in is enough to reach it: no role, staff, permission or scope check was found on the "
               "path. Require one, or confirm every user may do this.")
 
@@ -2651,9 +2764,13 @@ def function_level(project: PyProject, routes: list, framework: str) -> list[Fin
         if not _admin_like(words, bool(methods & _MUTATING), "DELETE" in methods):
             return
         flow = vf.route_flow(project, route, framework)
-        # A function view takes any method: DELETE is assumed only when the code deletes something.
+        severity = "medium"
+        # A function view takes any method: DELETE is assumed only when the code deletes something,
+        # and a view that writes in another way is one lower.
         if unknown and not _admin_like(words, True, _deletes(flow)):
-            return
+            if not _writes_model(project, flow):
+                return
+            severity = "low"
         if {p.lower() for p in parts} & _SELF_PATHS and _self_service(project, flow):
             return
         if _role_checked(project, route, framework, flow):
@@ -2668,7 +2785,7 @@ def function_level(project: PyProject, routes: list, framework: str) -> list[Fin
             mod = project.module(module)
             if mod.pf.rel.replace("\\", "/") != str(route.file).replace("\\", "/"):
                 line = sym.node.lineno
-        found.add(module, line, 0, f"{route.path} {sorted(methods)}", "medium",
+        found.add(module, line, 0, f"{route.path} {sorted(methods)}", severity,
                   "whether this function is meant for every user cannot be read from the code",
                   f"Admin function without a role check: {route.path}",
                   f"`{route.path}` looks like an administrative function. {_FUNC_TEXT}", route=route)

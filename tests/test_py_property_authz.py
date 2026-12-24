@@ -948,3 +948,113 @@ def test_model_method_on_current_user(tmp_path):
 def test_counted_method_result_is_not_returned(tmp_path):
     body = "return User.query.filter_by(user=self.id).all()"
     _expect(tmp_path, "flask", _returns_to_dict(body, "return jsonify(n=len(u.to_dict()))"), EXPOSE)
+
+
+# -- fix round 2 ---------------------------------------------------------------------------
+
+
+def _users_view(tmp_path, name, body, wanted, extra=""):
+    views = ("from django.contrib.auth.decorators import login_required\nfrom models import Account\n" + extra
+             + f"@login_required\ndef {name}(request, pk):\n" + "".join(f"    {x}\n" for x in body.splitlines()))
+    _expect(tmp_path, "django", _django(views, urls=f"path('users/<int:pk>/', views.{name})"), FUNC, *wanted)
+
+
+@pytest.mark.parametrize("name,body", [
+    ("user_detail", "u = Account.objects.get(pk=pk)\nif request.method == 'POST':\n"
+                    "    u.is_staff = request.POST.get('is_staff') == 'on'\n    u.save()\nreturn u.bio"),
+    ("user_edit", "u = Account.objects.get(pk=pk)\nu.bio = request.POST['bio']\nu.save()\nreturn 'ok'"),
+    ("create_user", "Account.objects.create(bio=request.POST['u'])\nreturn 'ok'"),
+    ("user_detail", "Account.objects.filter(pk=pk).update(is_staff=True)\nreturn 'ok'"),
+    ("user_detail", "Account.objects.bulk_update(rows(), ['bio'])\nreturn 'ok'"),
+    ("user_detail", "u = Account.objects.get(pk=pk)\nu.set_password(request.POST['p'])\nreturn 'ok'"),
+    ("user_detail", "u = Account.objects.get(pk=pk)\nu.is_staff = True\nreturn 'ok'"),
+    ("user_detail", "u = Account.objects.get(pk=pk)\nsetattr(u, 'is_staff', True)\nreturn 'ok'"),
+    ("user_detail", "u = Account.objects.get(pk=pk)\nu.groups.add(1)\nreturn 'ok'"),
+    ("user_detail", "u = Account.objects.get(pk=pk)\nstore(u)\nreturn 'ok'"),
+])
+def test_writing_function_view_under_users(tmp_path, name, body):
+    _users_view(tmp_path, name, body, [REVIEW_LOW], extra="def store(o):\n    o.save()\n")
+
+
+@pytest.mark.parametrize("body", [
+    "u = Account.objects.get(pk=pk)\nreturn u.bio",
+    "ctx = {}\nctx.update({'a': 1})\nrequest.session.clear()\nseen = set()\nseen.add(pk)\nreturn ctx",
+    "resp = HttpResponse('x')\nresp.status_code = 201\nreturn resp",
+])
+def test_read_only_function_view_under_users_is_clean(tmp_path, body):
+    _users_view(tmp_path, "user_detail", body, [], extra="from django.http import HttpResponse\n")
+
+
+def test_model_method_that_saves_under_users(tmp_path):
+    models = _DJ_MODELS + ("class Member(models.Model):\n    is_staff = models.BooleanField()\n"
+                           "    def elevate(self):\n        self.is_staff = True\n        self.save()\n"
+                           "    def label(self):\n        return str(self.pk)\n")
+    for sub, call, wanted in (("a", "elevate", [REVIEW_LOW]), ("b", "label", [])):
+        views = ("from django.contrib.auth.decorators import login_required\nfrom models import Member\n"
+                 f"@login_required\ndef user_detail(request, pk):\n    u = Member.objects.get(pk=pk)\n"
+                 f"    u.{call}()\n    return 'ok'\n")
+        _expect(tmp_path / sub, "django", _django(views, urls="path('users/<int:pk>/', views.user_detail)",
+                                                  extra={"models.py": models}), FUNC, *wanted)
+
+
+_MEMBER_MODELS = _DJ_MODELS + ("class Member(models.Model):\n    name = models.CharField()\n"
+                            "    is_admin = models.BooleanField()\n"
+                            "    def update_from(self, data):\n        for k, v in data.items():\n"
+                            "            setattr(self, k, v)\n")
+_MEMBER_HEAD = ("from rest_framework import generics, serializers\nfrom rest_framework.response import Response\n"
+             "from models import Member\n"
+             "class S(serializers.ModelSerializer):\n    class Meta:\n        model = Member\n"
+             "        fields = ['name']\n")
+
+
+def _drf_member(attrs, body):
+    view = ("class V(generics.RetrieveUpdateAPIView):\n" + "".join(f"    {x}\n" for x in attrs.splitlines())
+            + "    def update(self, request, *args, **kwargs):\n"
+            + "".join(f"        {x}\n" for x in body.splitlines()) + "        return Response({})\n")
+    return _django(_MEMBER_HEAD + view, urls="path('m/<int:pk>/', views.V.as_view())",
+                   extra={"models.py": _MEMBER_MODELS})
+
+
+@pytest.mark.parametrize("attrs", [
+    "queryset = Member.objects.all()\nserializer_class = S", "queryset = Member.objects.all()",
+    "serializer_class = S",
+    "def get_queryset(self):\n    return Member.objects.filter(pk=1)"])
+@pytest.mark.parametrize("body", [
+    "self.get_object().update_from(request.data)", "u = self.get_object()\nu.update_from(request.data)",
+    "u = self.get_queryset().get(pk=1)\nu.update_from(request.data)",
+    "u = super().get_object()\nu.update_from(request.data)"])
+def test_drf_get_object_is_typed(tmp_path, attrs, body):
+    _expect(tmp_path, "django", _drf_member(attrs, body), MASS, HIGH)
+
+
+@pytest.mark.parametrize("expr", [
+    "list(db.query(User))", "list(db.query(User).all())", "tuple(db.query(User).all())",
+    "sorted(db.query(User).all(), key=len)", "db.query(User).all()"])
+def test_wrapped_query_is_exposed(tmp_path, expr):
+    _expect(tmp_path, "fastapi", _get(f"db = s\nreturn {expr}"), EXPOSE, HIGH)
+
+
+@pytest.mark.parametrize("body,wanted", [
+    ("request.user.is_staff = True\nrequest.user.save()\nreturn 'ok'", [REVIEW_LOW]),
+    ("cursor.execute('UPDATE u SET is_staff = 1 WHERE id = %s', [pk])\nreturn 'ok'", [REVIEW_LOW]),
+    ("cursor.execute(build(pk))\nreturn 'ok'", [REVIEW_LOW]),
+    ("cursor.execute('SELECT bio FROM u')\nreturn 'ok'", []),
+    # request data handed to code the value flow cannot follow: not readable
+    ("lib.promote(request.POST['id'])\nreturn 'ok'", [REVIEW_LOW]),
+    ("request.session['seen'] = pk\nrequest.session.modified = True\nreturn 'ok'", []),
+])
+def test_other_write_shapes_under_users(tmp_path, body, wanted):
+    _users_view(tmp_path, "user_detail", body, wanted, extra="from django.db import connection\n"
+                                                             "cursor = connection.cursor()\n")
+
+
+@pytest.mark.parametrize("body", [
+    "u = get_object_or_404(Account, pk=pk)\nreturn render(request, 't.html', {'u': u})",
+    "u = get_object_or_404(Account, pk=pk)\nreturn JsonResponse({'bio': u.bio, 'q': request.GET.get('q')})",
+    "logger.info('seen %s', pk)\nreturn HttpResponse(str(Account.objects.filter(pk=pk).count()))",
+    "rows = list(Account.objects.filter(bio=request.GET['q']))\nreturn render(request, 't.html', {'r': rows})",
+])
+def test_common_read_only_view_under_users_is_clean(tmp_path, body):
+    _users_view(tmp_path, "user_detail", body, [], extra=(
+        "import logging\nfrom django.shortcuts import get_object_or_404, render\n"
+        "from django.http import HttpResponse, JsonResponse\nlogger = logging.getLogger(__name__)\n"))
