@@ -719,3 +719,36 @@ def test_unknown_method_needs_evidence_of_delete(tmp_path, name, body, wanted):
     views = ("from django.contrib.auth.decorators import login_required\nfrom models import Account\n"
              f"@login_required\ndef {name}(request, pk):\n    {body}\n")
     _expect(tmp_path, "django", _django(views, urls=f"path('users/<int:pk>/', views.{name})"), FUNC, *wanted)
+
+
+_RESP = ("from fastapi.encoders import jsonable_encoder\n"
+         "from fastapi.responses import JSONResponse\n"
+         "class Envelope(JSONResponse):\n    pass\n"
+         "def ok(obj):\n    return JSONResponse(content=jsonable_encoder(obj))\n")
+
+
+@pytest.mark.parametrize("body", [
+    "return JSONResponse(content=jsonable_encoder(s.query(User).get(uid)))",
+    "u = s.get(User, uid)\nresp = JSONResponse(content=jsonable_encoder(u))\nreturn resp",
+    "return Envelope(content=jsonable_encoder(s.get(User, uid)))",
+    "return ok(s.get(User, uid))",
+])
+def test_returned_response_bypasses_response_model(tmp_path, body):
+    _expect(tmp_path, "fastapi", _get(body, deco=", response_model=Out", extra=_RESP), EXPOSE, HIGH)
+
+
+@pytest.mark.parametrize("body", [
+    "return s.get(User, uid)",
+    "return JSONResponse(status_code=404, content={'detail': 'no'})",
+    "return JSONResponse(content=jsonable_encoder(Out(name='x')))",
+])
+def test_response_model_still_filters(tmp_path, body):
+    _expect(tmp_path, "fastapi", _get(body, deco=", response_model=Out", extra=_RESP), EXPOSE)
+
+
+@pytest.mark.parametrize("body", [
+    "u = s.get(User, uid)\nreturn u.__dict__",
+    "u = s.get(User, uid)\nreturn vars(u)",
+])
+def test_one_exposure_per_return_line(tmp_path, body):
+    _expect(tmp_path, "fastapi", _get(body), EXPOSE, HIGH)

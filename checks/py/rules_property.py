@@ -1307,7 +1307,7 @@ def _leaks(project: PyProject, info: ModelInfo, gone: frozenset) -> list:
 
 
 def _expose(found: _Found, route, module: str, node, types: set, how: str, unknown_counts: bool = True) -> None:
-    line, col = getattr(node, "lineno", route.line), getattr(node, "col_offset", 0)
+    line, col = getattr(node, "lineno", route.line), 0  # one finding per object and line
     for _kind, info, gone in types:
         if info is None:
             if unknown_counts:
@@ -1453,13 +1453,53 @@ def _fastapi_exposure(project: PyProject, found: _Found, route, types: _Types) -
                           "Possible excessive data exposure: unread response model",
                           f"The response model cannot be read, so what it sends is not visible. {_EXPOSE_TEXT}",
                           route=route)
-        if filters:
-            continue
         shape = _shape(project, sym.node)
         for ret in ast.walk(sym.node):
-            if isinstance(ret, ast.Return) and ret.value is not None and shape.own(ret):
+            if not (isinstance(ret, ast.Return) and ret.value is not None and shape.own(ret)):
+                continue
+            if not filters:
                 _expose(found, route, sym.module, ret, types.of(handler, ret.value),
                         "the route returns the object with no response model")
+                continue
+            # A returned Response is sent as it is: response_model is not applied to it.
+            for frame, response in _responses(project, types, handler, ret.value):
+                got: set = set()
+                for value in [*response.args, *(k.value for k in response.keywords)]:
+                    got |= types.of(frame, value)
+                _expose(found, route, sym.module, ret, got, "the route returns its own response")
+
+
+def _is_response(project: PyProject, module: str, call: ast.Call) -> bool:
+    cls = _class(project, module, call.func)
+    if cls is None:
+        return _leaf(call).endswith("Response") and project.resolve(module, dotted(call.func) or "?") is None
+    return any(_qual(project, c.module, b).rpartition(".")[2].endswith("Response")
+               for c, b in _external_bases(project, _chain(project, cls)))
+
+
+def _responses(project: PyProject, types: _Types, frame, expr, depth: int = 0):
+    """(frame, call) for every `Response(...)` that `expr` may be."""
+    if depth > 4:
+        return
+    if isinstance(expr, ast.Await):
+        expr = expr.value
+    if isinstance(expr, (ast.IfExp, ast.BoolOp)):
+        for part in (expr.values if isinstance(expr, ast.BoolOp) else [expr.body, expr.orelse]):
+            yield from _responses(project, types, frame, part, depth + 1)
+    elif isinstance(expr, ast.Name) and isinstance(frame.fn.node, _FUNC):
+        for _st, value in _bindings_of(_shape(project, frame.fn.node), expr.id):
+            if value is not None and not (isinstance(value, ast.Name) and value.id == expr.id):
+                yield from _responses(project, types, frame, value, depth + 1)
+    elif isinstance(expr, ast.Call):
+        if _is_response(project, frame.fn.module, expr):
+            yield frame, expr
+            return
+        for kid in types.writes.children.get((id(frame), id(expr)), ()):
+            if isinstance(kid.fn.node, _FUNC):
+                shape = _shape(project, kid.fn.node)
+                for r in ast.walk(kid.fn.node):
+                    if isinstance(r, ast.Return) and r.value is not None and shape.own(r):
+                        yield from _responses(project, types, kid, r.value, depth + 1)
 
 
 def _response_exprs(fn) -> set:
