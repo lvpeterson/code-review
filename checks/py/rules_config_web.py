@@ -41,6 +41,10 @@ _DEV_GUARD_SETTINGS = "settings"
 _DEV_ENV = frozenset({"dev", "development", "debug"})
 # compared with a debug variable, only these mean "this is development"
 _DEV_ON = frozenset({"true", "1", "yes", "on", "dev", "development", "debug", "local", "test", "testing"})
+# variables that name the environment, and the values of one that only mean development (P44)
+_ENV_NAMES = frozenset({"FLASK_ENV", "ENV", "APP_ENV", "ENVIRONMENT", "DJANGO_ENV", "STAGE"})
+_ENV_DEV = frozenset({"development", "dev", "local", "test", "testing", "debug"})
+_PRODUCTION = frozenset({"prod", "production"})
 _DEV_ENV_FILL = frozenset({"flask", "app", "is", "mode", "fastapi", "django", "api", "server", "local"})
 
 
@@ -127,12 +131,27 @@ def _guard_value(project: PyProject, module: str, n, apps: list) -> Optional[boo
                     return isinstance(op, ast.NotEq)
                 if isinstance(y, ast.Constant) and y.value == "development" and _config_key(x) == "ENV":
                     return isinstance(op, ast.NotEq)
+                if isinstance(y, ast.Constant) and isinstance(y.value, str):
+                    name = _env_name(project, module, x)
+                    if name is None:
+                        continue
+                    default = name[0]
+                    if y.value.lower() in _ENV_DEV \
+                            and not (isinstance(default, str) and default.lower() in _DEV_ON):
+                        return isinstance(op, ast.NotEq)
+                    # `!= "production"` where "production" is what ships
+                    if isinstance(op, ast.NotEq) and y.value in _PRODUCTION and default == y.value:
+                        return False
+        if isinstance(op, ast.NotIn) and isinstance(b, (ast.Tuple, ast.List, ast.Set)) \
+                and all(isinstance(e, ast.Constant) and e.value in _PRODUCTION for e in b.elts):
+            name = _env_name(project, module, a)
+            if name is not None and name[0] in [e.value for e in b.elts]:
+                return False
     return None
 
 
-def _dev_env(project: PyProject, module: str, n) -> Optional[tuple]:
-    """(default,) for a read of an environment variable that only a developer sets (`DEV`,
-    `FLASK_DEBUG`) and that is off when it is not set, else None."""
+def _env_read(project: PyProject, module: str, n) -> Optional[tuple]:
+    """(variable name, default) of an environment read with a literal name and default."""
     default = None
     if isinstance(n, ast.Subscript) and _dotted_q(project, module, n.value) == "os.environ":
         key = n.slice
@@ -148,8 +167,73 @@ def _dev_env(project: PyProject, module: str, n) -> Optional[tuple]:
         return None
     if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
         return None
-    words = {w.lower() for w in _WORDS.findall(key.value)}
-    return (default,) if words & _DEV_ENV and words <= _DEV_ENV | _DEV_ENV_FILL else None
+    return key.value, default
+
+
+def _dev_env(project: PyProject, module: str, n) -> Optional[tuple]:
+    """(default,) for a read of an environment variable that only a developer sets (`DEV`,
+    `FLASK_DEBUG`) and that is off when it is not set, else None."""
+    read = _env_read(project, module, n)
+    if read is None:
+        return None
+    words = {w.lower() for w in _WORDS.findall(read[0])}
+    return (read[1],) if words & _DEV_ENV and words <= _DEV_ENV | _DEV_ENV_FILL else None
+
+
+def _bindings(project: PyProject, module: str) -> tuple:
+    """(how often each name is bound in a module, the attribute names assigned anywhere)."""
+    cache = project.__dict__.setdefault("_web_bindings", {})
+    if None not in cache:
+        cache[None] = {n.attr for mod in project.iter_modules(include_tests=True) for n in ast.walk(mod.pf.tree)
+                       if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)}
+    if module not in cache:
+        names: dict = {}
+        for n in ast.walk(project.module(module).pf.tree):
+            name = n.id if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) \
+                else n.arg if isinstance(n, ast.arg) else None
+            if name:
+                names[name] = names.get(name, 0) + 1
+        cache[module] = names
+    return cache[module], cache[None]
+
+
+def _env_name(project: PyProject, module: str, n) -> Optional[tuple]:
+    """(default,) when `n` reads a variable that names the environment (`ENV`, `FLASK_ENV`):
+    the read itself, or a name bound once to it and never rebound."""
+    if isinstance(n, (ast.Name, ast.Attribute)):
+        dotted = _dotted(n)
+        sym = project.resolve(module, dotted) if dotted else None
+        if sym is None or sym.kind != "assign" or "." in sym.qualname:
+            return None
+        names, attributes = _bindings(project, sym.module)
+        if names.get(sym.qualname) != 1 or sym.qualname in attributes:
+            return None
+        if module != sym.module and _bindings(project, module)[0].get(dotted.split(".")[0]):
+            return None
+        module, n = sym.module, getattr(sym.node, "value", None)
+    read = _env_read(project, module, n)
+    if read is None or read[0] not in _ENV_NAMES or read[0] in _env_writes(project):
+        return None
+    return (read[1],)
+
+
+def _env_writes(project: PyProject) -> set:
+    """Environment variables the code itself sets: what ships is then not the read's default."""
+    cache = project.__dict__.setdefault("_web_env_writes", {})
+    if None not in cache:
+        out = cache[None] = set()
+        for mod in project.iter_modules():
+            for n in ast.walk(mod.pf.tree):
+                key = None
+                if isinstance(n, ast.Subscript) and not isinstance(n.ctx, ast.Load) \
+                        and _dotted_q(project, mod.name, n.value) == "os.environ":
+                    key = n.slice
+                elif isinstance(n, ast.Call) and n.args \
+                        and _dotted_q(project, mod.name, n.func) == "os.environ.setdefault":
+                    key = n.args[0]
+                if isinstance(key, ast.Constant):
+                    out.add(key.value)
+    return cache[None]
 
 
 def _ships_debug(project: PyProject, module: str, test, apps: list) -> bool:

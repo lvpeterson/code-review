@@ -108,3 +108,97 @@ def extra():
                           "views.py": views, "zz_api.py": _FASTAPI})
     assert "/extra" in _paths(by["flask"])
     assert "/extra" not in _paths(by["fastapi"])
+
+
+# -- environment-name dev guards --------------------------------------------------------------
+
+_GUARDED = """import os
+from flask import Flask
+from flask_cors import CORS
+from flasgger import Swagger
+from werkzeug.debug import DebuggedApplication
+import settings
+from settings import ENVIRONMENT
+
+app = Flask(__name__)
+ENV = os.getenv('ENV', 'production')
+
+if {test}:
+    Swagger(app)
+    CORS(app, supports_credentials=True)
+    app.wsgi_app = DebuggedApplication(app.wsgi_app, True)
+"""
+_SETTINGS = """import os
+
+ENVIRONMENT = os.environ.get('APP_ENV', 'production')
+"""
+_GUARD_IDS = {"PY-INV-001", "CONFIG-001", "CONFIG-002"}
+
+
+def _guarded(tmp_path, test, source=_GUARDED, settings=_SETTINGS):
+    found = pytaint.run(tmp_path, {"requirements.txt": "flask\n", "app.py": source.replace("{test}", test),
+                                   "settings.py": settings}, "flask")
+    return {f.check_id for f in found} & _GUARD_IDS
+
+
+@pytest.mark.parametrize("test", [
+    "os.getenv('FLASK_ENV') == 'development'",
+    "'dev' == os.getenv('DJANGO_ENV', 'production')",
+    "ENV == 'dev'",
+    "ENVIRONMENT == 'local'",
+    "settings.ENVIRONMENT == 'testing'",
+    "os.environ['STAGE'] == 'test'",
+    "os.environ.get('ENV', 'production') != 'production'",
+    "os.getenv('APP_ENV', 'prod') != 'prod'",
+    "os.getenv('ENVIRONMENT', 'production') not in ('prod', 'production')",
+    "ENV != 'production'",
+])
+def test_environment_name_guard_is_a_dev_guard(tmp_path, test):
+    assert _guarded(tmp_path, test) == set()
+
+
+@pytest.mark.parametrize("test", [
+    "os.getenv('ENV', 'dev') == 'dev'",
+    "os.getenv('ENV', 'development') == 'test'",
+    "os.getenv('FLASK_ENV', 'Debug') == 'local'",
+    "os.getenv('ENV', 'prod') != 'production'",
+    "os.getenv('ENV', 'dev') != 'production'",
+    "os.getenv('ENV', 'production') != 'dev'",
+    "os.getenv('ENV', 'production') not in ('prod',)",
+    "os.getenv('ENV', 'production') not in ('production', 'staging')",
+    "os.getenv('ENV', default_env()) == 'dev'",
+    "os.getenv('REGION') == 'dev'",
+])
+def test_environment_comparison_that_ships_is_reported(tmp_path, test):
+    assert {"CONFIG-001", "CONFIG-002"} <= _guarded(tmp_path, test)
+
+
+@pytest.mark.parametrize("rebinding", [
+    "ENV = 'dev'\n",
+    "def use():\n    global ENV\n    ENV = 'dev'\n",
+    "settings.ENV = 'dev'\n",
+])
+def test_rebound_environment_name_is_reported(tmp_path, rebinding):
+    source = _GUARDED.replace("if {test}:", rebinding + "if {test}:")
+    assert {"CONFIG-001", "CONFIG-002"} <= _guarded(tmp_path, "ENV == 'dev'", source)
+
+
+def test_parameter_shadowing_the_environment_name_is_reported(tmp_path):
+    source = _GUARDED.replace("if {test}:\n", "def mount(app, ENV):\n  if {test}:\n")
+    assert {"CONFIG-001", "CONFIG-002"} <= _guarded(tmp_path, "ENV == 'dev'", source)
+
+
+def test_debug_run_under_an_environment_guard_stays_a_review_item(tmp_path):
+    found = pytaint.run(tmp_path, {"requirements.txt": "flask\n", "app.py": (
+        "import os\nfrom flask import Flask\napp = Flask(__name__)\n"
+        "if os.getenv('FLASK_ENV') == 'development':\n    app.run(debug=True)\n")}, "flask")
+    assert [(f.severity, f.confidence) for f in found if f.check_id == "CONFIG-001"] == [("low", "REVIEW")]
+
+
+@pytest.mark.parametrize("write", [
+    "os.environ.setdefault('FLASK_ENV', 'development')\n",
+    "os.environ['FLASK_ENV'] = 'development'\n",
+])
+def test_environment_name_set_by_the_app_is_reported(tmp_path, write):
+    source = _GUARDED.replace("if {test}:", write + "if {test}:")
+    assert {"CONFIG-001", "CONFIG-002"} <= _guarded(tmp_path, "os.getenv('FLASK_ENV') == 'development'", source)
