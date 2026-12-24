@@ -563,3 +563,72 @@ def test_frame_cap_stops_further_rounds(tmp_path, monkeypatch):
     assert len(ran) <= 2 * valueflow.MAX_FRAMES
     # A flow cut short may not have seen the value that disqualifies a user mark.
     assert flow.loads and all(USER not in s.key_marks for s in flow.loads)
+
+
+_LIKED = "Exists(Like.objects.filter(user=self.request.user, order=OuterRef('pk')))"
+
+
+@pytest.mark.parametrize("returned", [
+    f"Order.objects.annotate(liked={_LIKED})",
+    f"Order.objects.alias(liked={_LIKED})",
+    "Order.objects.prefetch_related(Prefetch('likes', queryset=Like.objects.filter(user=self.request.user)))",
+    "Order.objects.all().annotate(n=Count('likes', filter=Q(likes__user=self.request.user)))",
+    "Order.objects.all().order_by(self.request.user.sort_pref)",
+    "Order.objects.all().values_list(self.request.user.column)",
+    "Order.active.annotate(liked=Value(self.request.user.id))",
+])
+def test_non_filtering_step_does_not_scope_the_implicit_load(tmp_path, returned):
+    marks = _implicit_marks(tmp_path, _queryset_views(f"        return {returned}\n"))
+    assert REQUEST in marks and USER not in marks and USER_UNSURE not in marks
+
+
+@pytest.mark.parametrize("body", [
+    "    return Order.objects.annotate(liked=Exists(Like.objects.filter(user=request.user))).get(pk=oid)\n",
+    "    qs = Order.objects.prefetch_related(Prefetch('l', queryset=Like.objects.filter(user=request.user)))\n"
+    "    return qs.get(pk=oid)\n",
+    "    return Order.objects.order_by(request.user.sort_pref).filter(pk=oid)\n",
+    "    return Order.active.annotate(v=Value(request.user.id)).get(pk=oid)\n",
+    "    return select(Order, literal(request.user.id)).where(Order.id == oid)\n",
+    "    return session.get(Order, oid, options=[load_for(request.user)])\n",
+    "    return Order.objects.get_or_create(pk=oid, defaults={'owner': request.user})\n",
+    "    return db.orders.find_one({'_id': oid}, {'likes': request.user.id})\n",
+])
+def test_non_filtering_argument_is_not_an_ownership_key(tmp_path, body):
+    _project, flow = _one(tmp_path, "django", _django(
+        "from django.db.models import Exists, Prefetch, Value\nfrom sqlalchemy import select, literal\n"
+        "from m import Order, Like\nfrom ext import session, db, load_for\ndef v(request, oid):\n" + body,
+        "path('o/<int:oid>/', views.v)"))
+    assert flow.loads
+    for s in flow.loads:
+        assert REQUEST in s.key_marks and USER not in s.key_marks and USER_UNSURE not in s.key_marks
+
+
+def test_filter_after_annotate_still_scopes(tmp_path):
+    marks = _implicit_marks(tmp_path, _queryset_views(
+        f"        return Order.objects.annotate(liked={_LIKED}).filter(owner=self.request.user)\n"))
+    assert USER in marks
+    _project, flow = _one(tmp_path / "explicit", "django", _django(
+        "from m import Order\ndef v(request, oid):\n"
+        "    return Order.objects.filter(owner=request.user).order_by('id').get(pk=oid)\n",
+        "path('o/<int:oid>/', views.v)"))
+    assert flow.loads and all(USER in s.key_marks for s in flow.loads)
+
+
+@pytest.mark.parametrize("body", [
+    "        if not self.request.user.is_authenticated:\n            return Order.objects.none()\n" + _OWNED,
+    "        if getattr(self, 'swagger_fake_view', False):\n            return self.queryset.none()\n" + _OWNED,
+    "        qs = super().get_queryset()\n        if not self.request.user.is_authenticated:\n"
+    "            return qs.none()\n        return qs.filter(owner=self.request.user)\n",
+    "        if self.kwargs['pk']:\n            return Order.objects.none()\n"
+    "        return Order.objects.filter(owner=self.request.user, shop=self.kwargs['pk'])\n",
+    "        return Order.objects.filter(owner=self.request.user) if self.request.user.is_authenticated "
+    "else Order.objects.none()\n",
+])
+def test_empty_queryset_branch_does_not_withhold_user(tmp_path, body):
+    marks = _implicit_marks(tmp_path, _queryset_views(body))
+    assert REQUEST in marks and USER in marks
+
+
+def test_only_an_empty_queryset_gives_no_user(tmp_path):
+    marks = _implicit_marks(tmp_path, _queryset_views("        return Order.objects.none()\n"))
+    assert USER not in marks

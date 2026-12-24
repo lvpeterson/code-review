@@ -10,6 +10,7 @@ USER is withheld when the same value may also be request data or a loaded object
 and when any other assignment of the same name (or any other return of the same
 function) is not the user. `LoadSite.key_marks` is the union over the key
 arguments, so a user marker there means "one argument of the query is the user".
+Only an argument that filters can say so: see `_NON_FILTER_STEPS`.
 """
 from __future__ import annotations
 
@@ -238,6 +239,15 @@ _QUERY_METHODS = _KEYED_STEPS | frozenset({
     "having", "earliest", "latest", "none", "reverse", "paginate",
 })
 _NOT_KEY_KW = frozenset({"default", "type", "timeout", "defaults"})
+# Query methods and keywords that shape the result without narrowing which rows match.
+# Their arguments keep REQUEST but never count as the user owning what is loaded.
+_NON_FILTER_STEPS = frozenset({
+    "annotate", "alias", "aggregate", "prefetch_related", "select_related", "order_by", "values",
+    "values_list", "only", "defer", "distinct", "extra", "options", "join", "outerjoin", "group_by",
+    "having", "select_from", "add_columns", "add_entity", "using", "limit", "offset", "with_for_update",
+    "execution_options",
+})
+_NON_FILTER_KW = frozenset({"defaults", "options", "execution_options"})
 _BY_ID = re.compile(r"^(get_.+_by_id|find_by_id|get_by_id)$")
 
 _GENERIC_OBJECT_VIEWS = frozenset({
@@ -490,9 +500,17 @@ class _Engine:
         elif isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom)) and n.value is not None:
             if not self._in_nested(frame, n):
                 self._bind(frame.returns, "return", id(n), self.eval(frame, n.value),
-                           _is_empty_literal(n.value))
+                           self._is_empty(frame, n.value))
         elif isinstance(n, ast.Call):
             self.eval(frame, n)
+
+    def _is_empty(self, frame: Frame, node) -> bool:
+        """An empty literal or `queryset.none()`: an alternative that yields no object."""
+        if _is_empty_literal(node):
+            return True
+        return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "none"
+                and not node.args and not node.keywords
+                and any(p[0] == "query" for p in self.eval(frame, node.func.value).paths))
 
     def _in_nested(self, frame: Frame, node) -> bool:
         return any(node is x for d in self.locals[id(frame)].values() for x in ast.walk(d))
@@ -573,7 +591,7 @@ class _Engine:
             # A union of querysets or an OR of conditions: the user only if both sides are.
             return _must([self.eval(frame, node.left), self.eval(frame, node.right)])
         if isinstance(node, ast.IfExp):
-            return _must(self.eval(frame, v) for v in (node.body, node.orelse) if not _is_empty_literal(v))
+            return _must(self.eval(frame, v) for v in (node.body, node.orelse) if not self._is_empty(frame, v))
         if isinstance(node, ast.NamedExpr):
             return self.eval(frame, node.value)
         if isinstance(node, ast.Lambda):
@@ -772,6 +790,15 @@ class _Engine:
         if leaf == "get_queryset" and (on_self or is_super):
             return _Val(paths=frozenset({("query", self._view_model(self.self_classes[id(frame)]), 0)}))
 
+        # A library or query call from here on: only its filtering arguments may carry the user.
+        literal = isinstance(func, ast.Attribute) and isinstance(func.value, (ast.Constant, ast.JoinedStr))
+        if isinstance(func, ast.Attribute) and leaf in _NON_FILTER_STEPS and not literal \
+                and q.partition(".")[0] not in _LIBS:
+            args = [_not_an_owner(v) for v in args]
+            kwargs = [(k, _not_an_owner(v)) for k, v in kwargs]
+        else:
+            kwargs = [(k, _not_an_owner(v) if k in _NON_FILTER_KW else v) for k, v in kwargs]
+
         got = self._load(frame, call, leaf, q, recv, args, kwargs)
         if got is not None:
             return got
@@ -969,7 +996,8 @@ class _Engine:
 
         if leaf == "select" and not (is_attr and recv.paths and ("lib",) not in recv.paths) and call.args:
             model = self._model_of(frame, call.args[0])
-            return _Val(_pass_through(everything).marks, paths=frozenset({("query", model, 0)}))
+            # The selected columns do not filter.
+            return _Val(_not_an_owner(_pass_through(everything)).marks, paths=frozenset({("query", model, 0)}))
 
         if is_attr and leaf == "query" and call.args:
             model = self._model_of(frame, call.args[0])
