@@ -85,7 +85,7 @@ def _deny_kind(call: Node, spec: dict, imports: dict[str, str], any_status: bool
         if not hit:
             return 0
         if d.get("aborts") and _copied_ctx(op, call):
-            return 0   # an abort of c.Copy() stops nothing
+            return 1   # an abort of c.Copy() stops nothing: it is no more than a response
         return 2 if d.get("aborts") else 1
     return 0
 
@@ -103,9 +103,23 @@ def _bare_expr(n: Node | None) -> Node | None:
     return n
 
 
+def _assigned(st: Node) -> list[tuple[list[str], list[Node]]]:
+    """(names, values) of an assignment, a short declaration or each spec of a var declaration."""
+    if st.type in ("short_var_declaration", "assignment_statement"):
+        return [([_t(n) for n in st.child_by_field_name("left").named_children],
+                 st.child_by_field_name("right").named_children)]
+    out = []
+    if st.type == "var_declaration":
+        for spec in (n for n in _walk(st, skip_literals=True) if n.type == "var_spec"):
+            value = spec.child_by_field_name("value")
+            if value is not None:
+                out.insert(0, ([_t(n) for n in spec.children_by_field_name("name")], value.named_children))
+    return out
+
+
 def _copied_ctx(op: Node | None, call: Node) -> bool:
     """op is x.Copy(), or a variable whose latest assignment before the call, in a block that holds the call, is
-    x.Copy(). gin: aborting a copy of the context does not stop the chain of the request."""
+    x.Copy() or such a variable. gin: aborting a copy of the context does not stop the chain of the request."""
     op = _bare_expr(op)
     if op is None or op.type != "identifier":
         return _is_copy_call(op)
@@ -113,12 +127,10 @@ def _copied_ctx(op: Node | None, call: Node) -> bool:
     while inner.parent is not None:   # inner to outer: the first block that assigns the name decides
         block = inner.parent
         for st in reversed([c for c in block.named_children if c.end_byte <= inner.start_byte]):
-            if st.type in ("short_var_declaration", "assignment_statement"):
-                left, right = st.child_by_field_name("left"), st.child_by_field_name("right")
-                for i, nm in enumerate(left.named_children):
-                    if _t(nm) == name:
-                        vals = right.named_children
-                        return i < len(vals) and _is_copy_call(_bare_expr(vals[i]))
+            for names, vals in _assigned(st):
+                if name in names:
+                    i = names.index(name)
+                    return i < len(vals) and _copied_ctx(vals[i], vals[i])
         if block.type in ("func_literal", "function_declaration", "method_declaration") and any(
                 nm == name for nm, _ in _params(block)):
             return False
@@ -217,6 +229,7 @@ def _helper_denies_on_all_paths(target: Node, spec: dict, min_kind: int = 1) -> 
 
     def has_deny(n: Node) -> bool:
         return any(c.type == "call_expression" and _is_deny_call(c, spec, timp, min_kind)
+                   and not (min_kind == 2 and c.parent.type == "go_statement")   # nothing waits for a new goroutine
                    for c in _walk(n, skip_literals=True))
 
     def block(stmts):
@@ -520,17 +533,29 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             return 0
         return 1 if _helper_denies_on_all_paths(target, spec, min_kind) else 2
 
+    def given_copy(call):
+        """The call gets a copy of the gin context (and not the context itself too)."""
+        if min_kind != 2:
+            return False
+        vals = [_bare_expr(v) for v in call.child_by_field_name("arguments").named_children]
+        copies = [v for v in vals if _copied_ctx(v, call)]
+        return bool(copies) and not any(v not in copies and v is not None and _t(v) in ctx_names for v in vals)
+
     def effects(s):
         nx = dn = un = wr = False
         for n in _walk(s, skip_literals=True):
             if n.type == "call_expression":
                 nx = nx or is_next(n, forms)
                 if min_kind == 2 and n.parent is not None and n.parent.type == "go_statement":
-                    continue   # the chain does not wait for a new goroutine
+                    # the chain does not wait for a new goroutine: its abort is no more than a response
+                    wr = wr or _deny_kind(n, spec, imports) == 2 or callee_denies(n) != 0
+                    continue
                 kind = _deny_kind(n, spec, imports)
                 dn = dn or kind >= min_kind
                 wr = wr or (min_kind == 2 and kind == 1)
                 cd = callee_denies(n)
+                if cd == 1 and given_copy(n):
+                    wr, cd = True, 0
                 dn = dn or cd == 1
                 un = un or cd == 2
             elif n.type == "selector_expression":
@@ -1069,6 +1094,11 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 return True
         return False
 
+    def err_name(name):
+        """A switch is often on the credential or on what was looked up with it (switch scheme { ... }, case user ==
+        nil), so what it tests is an error only when it is called one."""
+        return name == "e" or "err" in name.lower()
+
     def err_operand(n):
         """The switched value is an error variable, or errors.Unwrap (or the like) of one: (the error comes from a
         credential call, it is called an error)."""
@@ -1080,18 +1110,20 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 n = unparen(an[0])
         if n is None or n.type != "identifier":
             return False, False
-        return bool(is_err_var(_t(n), n.start_byte, reads_request(n))), "err" in _t(n).lower()
+        named = err_name(_t(n))
+        return named and bool(is_err_var(_t(n), n.start_byte, reads_request(n))), named
 
-    def clause_err(tag, case):
+    def clause_err(tag, case, at):
         """What a switch clause says about the error: (its body runs with one, there is one when it does not match,
-        it matches only when there is none, there is an error of any origin when it does not match)."""
+        it matches only when there is none, there is an error of any origin when it does not match).
+        The error is the one at ``at``, the start of the switch, whatever an earlier clause assigns."""
         if case.type == "type_case":
             vals = case.children_by_field_name("type")
         else:
             value = case.child_by_field_name("value")
             vals = value.named_children if value is not None else []
         vals = [v for v in vals if v.is_named and v.type != "comment"]
-        if tag is not None and _t(tag) != "true":   # switch err { case nil: ... }, switch err.(type) { ... }
+        if tag is not None and _t(unparen(tag)) != "true":   # switch err { case nil: ... }, switch err.(type) { ... }
             cred, named = err_operand(tag)
             nils = sum(_t(v) == "nil" for v in vals)
             return (cred and nils < len(vals), cred and nils > 0, (cred or named) and nils == len(vals),
@@ -1102,7 +1134,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             ms = list(_NIL_CMP_RE.finditer(text))
             for m in ms:
                 pe = pe or (m.group(2) == "==" and "err" in m.group(1).lower())
-                if is_err_var(m.group(1), v.start_byte, reads):
+                if err_name(m.group(1)) and is_err_var(m.group(1), at, reads):
                     ne, eq = ne or m.group(2) == "!=", eq or m.group(2) == "=="
             alt = "||" in text or len(vals) > 1
             inside = inside or ne or (eq and alt)
@@ -1130,7 +1162,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         known = {}
         for part in parts:
             if part.type != "default_case":
-                inside, aft, clear, pe = clause_err(tag, part)
+                inside, aft, clear, pe = clause_err(tag, part, parts[0].start_byte)
                 fails = part.type == "expression_case" and case_fails(s, part)
                 known[part.id] = ((inside or after) and not clear, (fails or pe_after) and not clear)
                 after, pe_after = after or aft, pe_after or pe

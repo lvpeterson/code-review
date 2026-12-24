@@ -34,7 +34,7 @@ func (a *analyzer) cases(states []state, body *ast.BlockStmt, tag ast.Expr, pois
 		if cc.List == nil {
 			deflt = len(list)
 		} else {
-			s := a.clauseErr(tag, cc)
+			s := a.clauseErr(tag, cc, body.Lbrace)
 			cl.err, cl.pe, cl.clear = s.in || left.after, left.pe, s.clear
 			left.after, left.pe = left.after || s.after, left.pe || s.pe
 		}
@@ -82,8 +82,9 @@ func clauseBody(list []ast.Stmt, i int) []ast.Stmt {
 	return out
 }
 
-func (a *analyzer) clauseErr(tag ast.Expr, cc *ast.CaseClause) (s errSides) {
-	if tag != nil && a.fd.text(tag) != "true" { // switch err { case nil: ... }, switch err.(type) { ... }
+// clauseErr: at is where the switch begins. The error is the one of that place, whatever a clause before cc assigns.
+func (a *analyzer) clauseErr(tag ast.Expr, cc *ast.CaseClause, at token.Pos) (s errSides) {
+	if tag != nil && a.fd.text(unparenExpr(tag)) != "true" { // switch err { case nil: ... }, switch err.(type) { ... }
 		cred, named := a.errOperand(tag)
 		nils := 0
 		for _, e := range cc.List {
@@ -101,7 +102,7 @@ func (a *analyzer) clauseErr(tag ast.Expr, cc *ast.CaseClause) (s errSides) {
 		ms := nilCmpRE.FindAllStringSubmatch(text, -1)
 		for _, m := range ms {
 			s.pe = s.pe || (m[2] == "==" && strings.Contains(strings.ToLower(m[1]), "err"))
-			if a.isErrVar(m[1], e.Pos(), reads) {
+			if errName(m[1]) && a.isErrVar(m[1], at, reads) {
 				ne, eq = ne || m[2] == "!=", eq || m[2] == "=="
 			}
 		}
@@ -112,6 +113,10 @@ func (a *analyzer) clauseErr(tag ast.Expr, cc *ast.CaseClause) (s errSides) {
 	}
 	return s
 }
+
+// errName: a switch is often on the credential or on what was looked up with it (switch scheme { ... },
+// case user == nil), so what it tests is an error only when it is called one.
+func errName(name string) bool { return name == "e" || strings.Contains(strings.ToLower(name), "err") }
 
 // errOperand: the switched value is an error variable, or errors.Unwrap (or the like) of one. cred: the error comes
 // from a credential call; named: it is called an error.
@@ -128,7 +133,8 @@ func (a *analyzer) errOperand(e ast.Expr) (cred, named bool) {
 	if !ok {
 		return false, false
 	}
-	return a.isErrVar(id.Name, id.Pos(), a.readsRequest([]ast.Expr{id})), strings.Contains(strings.ToLower(id.Name), "err")
+	named = errName(id.Name)
+	return named && a.isErrVar(id.Name, id.Pos(), a.readsRequest([]ast.Expr{id})), named
 }
 
 // typeSwitchOperand is x of switch y := x.(type).
@@ -148,7 +154,24 @@ func typeSwitchOperand(s *ast.TypeSwitchStmt) ast.Expr {
 	return nil
 }
 
-// copiedCtx: e is x.Copy(), or a variable whose latest assignment before pos, in a block that holds pos, is x.Copy().
+// givenCopy: the call gets a copy of the gin context (and not the context itself too).
+func (a *analyzer) givenCopy(call *ast.CallExpr) bool {
+	if a.minKind != 2 {
+		return false
+	}
+	copied := false
+	for _, x := range call.Args {
+		if copiedCtx(x, a.fd, call.Pos()) {
+			copied = true
+		} else if id, ok := unparenExpr(x).(*ast.Ident); ok && a.ctxNames[id.Name] {
+			return false
+		}
+	}
+	return copied
+}
+
+// copiedCtx: e is x.Copy(), or a variable whose latest assignment before pos, in a block that holds pos, is x.Copy()
+// or such a variable.
 // gin: aborting a copy of the context does not stop the chain of the request.
 func copiedCtx(e ast.Expr, fd *fileData, pos token.Pos) bool {
 	if e == nil {
@@ -162,7 +185,7 @@ func copiedCtx(e ast.Expr, fd *fileData, pos token.Pos) bool {
 	if !ok || fd == nil || fd.file == nil {
 		return false
 	}
-	copied := false
+	var last ast.Expr // what the latest assignment gives it
 	ast.Inspect(fd.file, func(n ast.Node) bool {
 		if n == nil || n.Pos() > pos || pos >= n.End() {
 			return false
@@ -171,29 +194,44 @@ func copiedCtx(e ast.Expr, fd *fileData, pos token.Pos) bool {
 		switch b := n.(type) {
 		case *ast.FuncDecl, *ast.FuncLit: // a parameter hides what an outer block assigned
 			if declares(n, id.Name) {
-				copied = false
+				last = nil
 			}
 		case *ast.BlockStmt:
 			stmts = b.List
+		case *ast.IfStmt:
+			stmts = []ast.Stmt{b.Init}
+		case *ast.SwitchStmt:
+			stmts = []ast.Stmt{b.Init}
+		case *ast.TypeSwitchStmt:
+			stmts = []ast.Stmt{b.Init}
 		case *ast.CaseClause:
 			stmts = b.Body
 		case *ast.CommClause:
 			stmts = b.Body
 		}
 		for _, s := range stmts {
-			as, ok := s.(*ast.AssignStmt)
-			if !ok || as.End() > pos {
+			if s == nil || s.End() > pos {
 				continue
 			}
-			for i, l := range as.Lhs {
-				if exprKey(l) == id.Name {
-					copied = i < len(as.Rhs) && isCopyCall(unparenExpr(as.Rhs[i]))
-				}
+			switch s.(type) {
+			case *ast.AssignStmt, *ast.DeclStmt:
+			default:
+				continue
 			}
+			eachAssign(s, func(names []string, right []ast.Expr, _ token.Pos) {
+				for i, nm := range names {
+					if nm == id.Name {
+						last = nil
+						if i < len(right) {
+							last = right[i]
+						}
+					}
+				}
+			})
 		}
 		return true
 	})
-	return copied
+	return last != nil && copiedCtx(last, fd, last.Pos())
 }
 
 func isCopyCall(e ast.Expr) bool {

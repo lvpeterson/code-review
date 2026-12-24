@@ -12,7 +12,7 @@ from tests.test_go_failopen import _front, _http_app, _mw
 from tests.test_go_failopen_parity import _refs
 from tests.test_go_failopen_proof import _gin_stop_app
 
-OPEN, DENIES, BEFORE = ("fail_open", None), ("denies", False), ("unknown", None)
+OPEN, DENIES, REVIEW = ("fail_open", None), ("denies", False), ("unknown", None)
 LOG = 'log.Println("auth", err)'
 DENY = "c.AbortWithStatus(401)\n\t\treturn"
 SET = 'c.Set("u", raw)'
@@ -23,6 +23,8 @@ def _sw(tag, *cases):
 
 
 NE, EQ, DEF = "case err != nil", "case err == nil", "default"
+
+OKERR = "if err != nil {\n\t\t" + DENY + "\n\t}\n\tc.Next()"
 
 # name -> (statements before the parse, statements that test err, (behaviour, fail_open))
 GIN = {
@@ -63,24 +65,73 @@ GIN = {
     "okBreak": ("", _sw("", (EQ, SET + "\n\t\tbreak"), (DEF, DENY)) + "\n\tc.Next()", DENIES),
     "okTagDeny": ("", _sw("err", ("case nil", SET), ("case http.ErrNoCookie", DENY), (DEF, DENY)), DENIES),
     "okTypeDeny": ("", _sw("err.(type)", ("case nil", SET), (DEF, DENY)), DENIES),
+    # the error is the one before the switch, whatever an earlier clause assigns
+    "swShadow": ("", _sw("", ('case raw == "x"', 'err := http.ErrNoCookie\n\t\tlog.Println(err)'), (NE, LOG)), OPEN),
+    "swAssign": ("", _sw("", ('case raw == "x"', 'err = nil'), (NE, LOG)), OPEN),
+    "swParenTrue": ("", _sw("(true)", (NE, LOG)), OPEN),
+    "swShortName": ("", "_, e := jwt.Parse(raw, kf)\n\t" + _sw("", ("case e != nil", "log.Println(e)")) + "\n\t_ = err", OPEN),
+    # a switch on the credential, or on what was looked up with it, is no switch on an error
+    "okRaw": ("", _sw("raw", ('case "admin"', SET)) + "\n\t" + OKERR, DENIES),
+    "okRawDefault": ("", OKERR.replace("\n\tc.Next()", "") + "\n\t" + _sw("raw", ('case "a", "b"', SET), (DEF, DENY)), DENIES),
+    "okScheme": ("scheme := lower(raw)", _sw("scheme", ('case "bearer"', SET), (DEF, DENY)) + "\n\t" + OKERR, DENIES),
+    "okUserNil": ("user := lookupUser(raw)", _sw("", ("case user == nil", DENY), (DEF, SET)) + "\n\t" + OKERR, DENIES),
+    "okUserSet": ("user := lookupUser(raw)", _sw("", ("case user != nil", SET), (DEF, DENY)) + "\n\t" + OKERR, DENIES),
 }
 
 RAW401 = 'if len(raw) == 0 {{\n\t\t{}\n\t\treturn\n\t}}'
 OKPARSE = "if err != nil {\n\t\t" + DENY + "\n\t}\n\tc.Next()"
-# an abort that stops nothing. Where the header is missing the request passes before the check: REVIEW on the route.
+# an abort that stops nothing: the request goes on, as after a response written without Abort.
 # The error branch is a plain if, so a proven lookup error is definite as for any if.
 GIN_COPY = {
-    "copyCred": (RAW401.format("c.Copy().AbortWithStatus(401)"), OKPARSE, BEFORE),
-    "copyVar": (RAW401.format("cp := c.Copy()\n\t\tcp.AbortWithStatusJSON(401, nil)"), OKPARSE, BEFORE),
-    "copyShadow": (RAW401.format("c := c.Copy()\n\t\tc.AbortWithStatus(401)"), OKPARSE, BEFORE),
-    "goCred": (RAW401.format("go c.AbortWithStatus(401)"), OKPARSE, BEFORE),
+    "copyCred": (RAW401.format("c.Copy().AbortWithStatus(401)"), OKPARSE, OPEN),
+    "copyVar": (RAW401.format("cp := c.Copy()\n\t\tcp.AbortWithStatusJSON(401, nil)"), OKPARSE, OPEN),
+    "copyShadow": (RAW401.format("c := c.Copy()\n\t\tc.AbortWithStatus(401)"), OKPARSE, OPEN),
+    "goCred": (RAW401.format("go c.AbortWithStatus(401)"), OKPARSE, OPEN),
     "copyErr": ("", "if err != nil {\n\t\tc.Copy().AbortWithStatus(401)\n\t\treturn\n\t}\n\tc.Next()", ("fail_open", True)),
     "copyErrSwitch": ("", _sw("", (NE, "c.Copy().AbortWithStatus(401)\n\t\treturn")) + "\n\tc.Next()", OPEN),
     "okCopyUnused": ("cp := c.Copy()\n\tgo func() { log.Println(cp.FullPath()) }()", OKPARSE, DENIES),
     "okShadowElsewhere": ('if raw == "z" {\n\t\tc := c.Copy()\n\t\tgo func() { log.Println(c.FullPath()) }()\n\t}', OKPARSE, DENIES),
     "okCopyAndReal": (RAW401.format("c.Copy().AbortWithStatus(401)\n\t\tc.AbortWithStatus(401)"), OKPARSE, DENIES),
 }
+ERRBR = "if err != nil {{\n\t\t{}\n\t\treturn\n\t}}\n\tc.Next()"
+ROLE = OKERR.replace("\n\tc.Next()", "") + '\n\tif c.GetString("role") != "admin" {\n\t\t%s\n\t}\n\tc.Next()'
+VALID = "tok, err := jwt.Parse(raw, kf)\n\t" + OKERR.replace("\n\tc.Next()", "") + "\n\tif !tok.Valid {\n\t\t%s\n\t}\n\tc.Next()"
+GIN_COPY.update({
+    # no return after it: the handler runs
+    "copyRole": ("", ROLE % "c.Copy().AbortWithStatus(403)", REVIEW),
+    "goRole": ("", ROLE % "go c.AbortWithStatus(403)", REVIEW),
+    "copyInvalid": ("", VALID % "c.Copy().AbortWithStatus(401)", OPEN),
+    "goInvalid": ("", VALID % "go c.AbortWithStatus(401)", OPEN),
+    "copyVarDecl": ("", ERRBR.format("var cp = c.Copy()\n\t\tcp.AbortWithStatus(401)"), ("fail_open", True)),
+    "copyOfCopy": ("", ERRBR.format("cp := c.Copy()\n\t\td := cp\n\t\td.AbortWithStatus(401)"), ("fail_open", True)),
+    "copyToHelper": ("", ERRBR.format("denyAll(c.Copy())"), OPEN),
+    "copyVarToHelper": ("", ERRBR.format("cp := c.Copy()\n\t\tdenyAll(cp)"), OPEN),
+    "goInHelper": ("", ERRBR.format("denyLater(c)"), REVIEW),
+    "copyInIf": ("", "if c := c.Copy(); err != nil {\n\t\tc.AbortWithStatus(401)\n\t\treturn\n\t}\n\tc.Next()", ("fail_open", True)),
+    "copyInSwitch": ("", "switch c := c.Copy(); {\n\tcase err != nil:\n\t\tc.AbortWithStatus(401)\n\t\treturn\n\t}\n\tc.Next()", OPEN),
+    "okHelper": ("", ERRBR.format("denyAll(c)"), DENIES),
+    "okHelperAfterCopy": ("", ERRBR.format("cp := c.Copy()\n\t\tlog.Println(cp.FullPath())\n\t\tdenyAll(c)"), DENIES),
+})
+HELPERS = """package main
+
+import "github.com/gin-gonic/gin"
+
+func denyAll(c *gin.Context) { c.AbortWithStatus(401) }
+
+func denyLater(c *gin.Context) { go c.AbortWithStatus(401) }
+
+func lower(s string) string { return s }
+
+type user struct{}
+
+func lookupUser(raw string) *user { return nil }
+"""
 GIN_ALL = {**GIN, **GIN_COPY}
+
+
+def _gin(root):
+    _gin_stop_app(root, GIN_ALL)
+    (root / "switchhelp.go").write_text(HELPERS, encoding="utf-8")
 
 HDENY = 'http.Error(w, "bad", 401)\n\t\t\treturn'
 PARSE = "_, err := jwt.Parse(raw, kf)\n\t\t"
@@ -114,7 +165,7 @@ def _both(root, monkeypatch):
 
 
 def test_front_end_gin(tmp_path):
-    _gin_stop_app(tmp_path, GIN_ALL)
+    _gin(tmp_path)
     got = _front(tmp_path)
     assert {n: (got[n].behaviour, got[n].fail_open) for n in GIN_ALL} == {n: v[2] for n, v in GIN_ALL.items()}
 
@@ -136,7 +187,7 @@ def test_both_producers_gin(tmp_path, apps, go_helper, monkeypatch):
         fh.write(f"\nrequire {dep}\n")
     with (tmp_path / "vendor" / "modules.txt").open("a", encoding="utf-8") as fh:
         fh.write(f"# {dep}\n## explicit; go 1.26\ngithub.com/golang-jwt/jwt/v5\n")
-    _gin_stop_app(tmp_path, GIN_ALL)
+    _gin(tmp_path)
     want = {n: v[2] for n, v in GIN_ALL.items()}
     helper_refs, front_refs = _both(tmp_path, monkeypatch)
     assert {n: helper_refs.get(n) for n in want} == want

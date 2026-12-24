@@ -624,7 +624,7 @@ func (a *analyzer) denyKindOf(call *ast.CallExpr, fd *fileData, info *types.Info
 		case !hit:
 			return 0
 		case d.Aborts && copiedCtx(op, fd, call.Pos()):
-			return 0 // an abort of c.Copy() stops nothing
+			return 1 // an abort of c.Copy() stops nothing: it is no more than a response
 		case d.Aborts:
 			return 2
 		}
@@ -767,6 +767,8 @@ func (a *analyzer) hasDeny(n ast.Node, fd *fileData, info *types.Info) bool {
 		switch y := x.(type) {
 		case *ast.FuncLit:
 			return false
+		case *ast.GoStmt:
+			return a.minKind != 2 // the chain does not wait for a new goroutine
 		case *ast.CallExpr:
 			if a.isDenyCall(y, fd, info) {
 				found = true
@@ -850,14 +852,19 @@ func (a *analyzer) effects(s ast.Node) (nx, dn, un, wr bool) {
 			async[x.Call] = a.minKind == 2
 		case *ast.CallExpr:
 			nx = nx || a.isNext(x)
-			if async[x] {
-				return true // the chain does not wait for a new goroutine
+			if async[x] { // the chain does not wait for a new goroutine: its abort is no more than a response
+				wr = wr || a.isDenyCall(x, a.fd, a.info) || a.calleeDenies(x) != 0
+				return true
 			}
 			dn = dn || a.isDenyCall(x, a.fd, a.info)
 			wr = wr || a.isWriter(x)
 			switch a.calleeDenies(x) {
 			case 1:
-				dn = true
+				if a.givenCopy(x) {
+					wr = true
+				} else {
+					dn = true
+				}
 			case 2:
 				un = true
 			}
