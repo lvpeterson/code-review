@@ -11,7 +11,7 @@ from typing import Optional
 
 from checks.py import env as _env
 from checks.py.callgraph import _dotted, resolve_call
-from checks.py.entry import handler_functions
+from checks.py.entry import _members, handler_functions
 from checks.py.lambda_util import is_handler
 from checks.py.project import PyProject, Symbol
 from checks.py.rulebase import app_modules, call_sites, py_finding
@@ -83,9 +83,11 @@ _PAIRS = {("api", "key"), ("api", "keys"), ("card", "number"), ("private", "key"
 _AFTER_SAFE = {"count", "id", "type", "expiry", "ttl", "name"}
 _COUNTED = {"max", "num", "total", "prompt", "completion", "input", "output", "n"}
 _CLEANERS = re.compile(r"^(mask(ed|ing|s)?|redact(ed|ion|s)?|hash(ed|ing)?|scrub(bed|s)?)$")
-_REQUEST_ATTRS = {"headers", "data", "json", "form", "POST", "body", "cookies", "COOKIES", "META"}
+_REQUEST_ATTRS = {"headers", "data", "json", "form", "POST", "body", "cookies", "COOKIES", "META", "values"}
 _REQUEST_NAMES = {"request", "req", "self.request", "flask.request"}
 _SAFE_CALLS = {"len", "bool", "type", "isinstance", "id", "hasattr", "callable"}
+_DUMPS = {"dict", "model_dump", "json", "model_dump_json", "copy", "model_copy", "__str__", "__repr__"}
+_MODEL_BASES = ("pydantic.", "pydantic_settings.", "sqlmodel.")
 
 
 def sensitive_name(name: str) -> bool:
@@ -110,6 +112,30 @@ def _is_request(project: PyProject, module: str, node) -> bool:
     return bool(d) and (d in _REQUEST_NAMES or project.qualify(module, d) == "flask.request")
 
 
+def _secret_fields(project: PyProject, module: str, node: ast.ClassDef, seen: set) -> tuple:
+    """(is a Pydantic model or dataclass, its fields with a sensitive name) for a project class."""
+    if id(node) in seen:
+        return False, set()
+    seen.add(id(node))
+    model = any(project.qualify(module, _dotted(d.func if isinstance(d, ast.Call) else d)).rpartition(".")[2]
+                == "dataclass" for d in node.decorator_list)
+    fields: set = set()
+    for base in node.bases:
+        d = _dotted(base)
+        sym = project.resolve(module, d) if d else None
+        if sym is not None and sym.kind == "class":
+            inherited, names = _secret_fields(project, sym.module, sym.node, seen)
+            model, fields = model or inherited, fields | names
+        elif d and project.qualify(module, d).startswith(_MODEL_BASES):
+            model = True
+    for st in node.body:
+        if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and sensitive_name(st.target.id):
+            types = {_dotted(x).rpartition(".")[2] for x in ast.walk(st.annotation)}
+            if not types & {"SecretStr", "SecretBytes", "ClassVar"}:  # pydantic masks the first two
+                fields.add(st.target.id)
+    return model, fields
+
+
 class _Args:
     """Whether one logged expression carries a secret or a whole request."""
 
@@ -120,13 +146,52 @@ class _Args:
     def key(self, node) -> bool:
         return isinstance(node, ast.Constant) and isinstance(node.value, str) and sensitive_name(node.value)
 
+    def model(self, n, seen: Optional[set] = None) -> set:
+        """The sensitive fields of the model `n` holds: a parameter annotated with a project model."""
+        seen = seen if seen is not None else set()
+        if not isinstance(n, ast.Name) or id(n) in seen:
+            return set()
+        seen.add(id(n))
+        tree = _tree(self.project, self.module)
+        out: set = set()
+        for value in tree.bindings(n):
+            if value is not None:
+                out |= self.model(value, seen)
+        for scope in tree.up(n):
+            if not isinstance(scope, _FUNCS):
+                continue
+            a = scope.args
+            arg = next((p for p in a.posonlyargs + a.args + a.kwonlyargs if p.arg == n.id), None)
+            if arg is None:
+                continue
+            for member in _members(arg.annotation):
+                d = _dotted(member)
+                sym = self.project.resolve(self.module, d) if d else None
+                if sym is not None and sym.kind == "class":
+                    is_model, fields = _secret_fields(self.project, sym.module, sym.node, set())
+                    if is_model:
+                        out |= fields
+            break
+        return out
+
+    def dumped(self, c: ast.Call, fields: set) -> bool:
+        """A dump of a model still holds a secret after its `include=` / `exclude=`."""
+        for k in c.keywords:
+            if k.arg in ("include", "exclude"):
+                items = k.value.keys if isinstance(k.value, ast.Dict) else getattr(k.value, "elts", None)
+                if items is None:
+                    continue
+                names = {x.value for x in items if isinstance(x, ast.Constant)}
+                fields = fields & names if k.arg == "include" else fields - names
+        return bool(fields)
+
     def bad(self, n) -> bool:
         if n is None or isinstance(n, (ast.Constant, ast.Compare, ast.Lambda)):
             return False
         if isinstance(n, ast.UnaryOp):
             return False
         if isinstance(n, ast.Name):
-            if sensitive_name(n.id):
+            if sensitive_name(n.id) or self.model(n):
                 return True
             if n.id in self.seen:
                 return False
@@ -134,6 +199,8 @@ class _Args:
             return any(v is not None and self.bad(v) for v in _tree(self.project, self.module).bindings(n))
         if isinstance(n, ast.Attribute):
             if n.attr in _REQUEST_ATTRS | {"__dict__"} and _is_request(self.project, self.module, n.value):
+                return True
+            if n.attr == "__dict__" and self.model(n.value):
                 return True
             d = _dotted(n)
             if d:
@@ -170,7 +237,13 @@ class _Args:
         if recv is not None and any(q_.func.attr == "hexdigest" for q_ in [c] if isinstance(q_.func, ast.Attribute)) \
                 and any(_dotted(x.func).startswith("hashlib.") for x in _root_call(recv)):
             return False
-        if leaf in ("get_json", "json", "body", "form") and recv is not None \
+        fields = self.model(recv) if recv is not None else set()
+        if fields:
+            if leaf in _DUMPS:
+                return self.dumped(c, fields)
+            if not sensitive_name(leaf):  # another method of the model, not the whole of it
+                return any(self.bad(a) for a in list(c.args) + [k.value for k in c.keywords])
+        if leaf in ("get_json", "json", "body", "form", "get_data") and recv is not None \
                 and _is_request(self.project, self.module, recv):
             return True
         if recv is not None and leaf in ("get", "pop", "getlist", "get_list") and c.args:

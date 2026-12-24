@@ -755,3 +755,88 @@ def test_auth_failure_status_on_injected_response(tmp_path):
 def test_auth_success_status_is_clean(tmp_path, body):
     src = "from flask import make_response\n" + _route(body, "/login")
     assert not _ids(_flask(tmp_path, src), "PY-LOG-003")
+
+
+# -- fix round 1: whole bodies and models for PY-LOG-002 ----------------------------------------
+
+
+@pytest.mark.parametrize("stmt", [
+    "logger.info(request.get_data(as_text=True))",
+    "logger.info(request.get_data())",
+    "logger.info(request.values)",
+    "raw = request.get_data()\nlogger.info(raw)",
+    "vals = request.values\nlogger.info('%s', vals)",
+    "logger.info(request.get_data().decode())",
+    "logger.info(request.values['password'])",
+])
+def test_whole_body_reads(tmp_path, stmt):
+    assert len(_ids(_flask(tmp_path, _route(f"{stmt}\nreturn 'ok'\n")), "PY-LOG-002")) == 1
+
+
+_MODELS = """
+from dataclasses import dataclass
+from typing import Optional
+from pydantic import BaseModel, SecretStr
+
+class Login(BaseModel):
+    username: str
+    password: str
+
+class Admin(Login):
+    level: int
+
+@dataclass
+class Reset:
+    email: str
+    reset_token: Optional[str] = None
+
+class Item(BaseModel):
+    name: str
+    token_count: int
+
+class Masked(BaseModel):
+    password: SecretStr
+
+class Plain:
+    password: str
+"""
+
+
+def _model(tmp_path, model: str, stmt: str) -> list:
+    src = (f"from fastapi import FastAPI\nfrom models import {model}\nimport logging\napp = FastAPI()\n"
+           f"logger = logging.getLogger(__name__)\n\n@app.post('/a')\ndef a(creds: {model}):\n"
+           + textwrap.indent(stmt, "    ") + "\n    return 'ok'\n")
+    return _ids(run(tmp_path, {"app.py": src, "models.py": _MODELS}, "fastapi"), "PY-LOG-002")
+
+
+@pytest.mark.parametrize("model", ["Login", "Admin", "Reset", "Optional[Login]"])
+@pytest.mark.parametrize("stmt", [
+    "logger.info(creds)", "logger.info('%s', creds.dict())", "logger.info(creds.model_dump())",
+    "logger.info(creds.json())", "logger.info(vars(creds))", "logger.info(f'{creds}')",
+    "data = creds.model_dump()\nlogger.info(data)", "copy = creds\nlogger.info(copy)",
+])
+def test_sensitive_model_logged_whole(tmp_path, model, stmt):
+    if model == "Optional[Login]":
+        src = ("from typing import Optional\n", model)
+        files = {"app.py": "from typing import Optional\nfrom fastapi import FastAPI\nfrom models import Login\n"
+                 "import logging\napp = FastAPI()\nlogger = logging.getLogger(__name__)\n\n@app.post('/a')\n"
+                 "def a(creds: Optional[Login] = None):\n" + textwrap.indent(stmt, "    ") + "\n",
+                 "models.py": _MODELS}
+        assert len(_ids(run(tmp_path, files, "fastapi"), "PY-LOG-002")) == 1
+    else:
+        assert [f.severity for f in _model(tmp_path, model, stmt)] == ["medium"]
+
+
+@pytest.mark.parametrize("model,stmt", [
+    ("Login", "logger.info(creds.username)"),
+    ("Login", "logger.info(creds.username.lower())"),
+    ("Login", "logger.info(creds.model_dump(exclude={'password'}))"),
+    ("Login", "logger.info(creds.dict(include={'username'}))"),
+    ("Login", "logger.info(creds.dict()['username'])"),
+    ("Login", "logger.info(mask(creds))"),
+    ("Item", "logger.info(creds)"),
+    ("Masked", "logger.info(creds)"),
+    ("Plain", "logger.info(creds)"),
+])
+def test_sensitive_model_clean(tmp_path, model, stmt):
+    assert not _model(tmp_path, model, stmt)
