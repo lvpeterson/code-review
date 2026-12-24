@@ -562,3 +562,134 @@ def test_long_call_chain_is_linear(tmp_path, chain):
     started = time.monotonic()
     _flask(tmp_path, _guarded(f"logger.info('x')\nv = {chain}\nreturn v"))
     assert time.monotonic() - started < 10
+
+
+# -- fix round 1: client errors raised anywhere (P49) ------------------------------------------
+
+FASTAPI_HEAD = """\
+from fastapi import FastAPI, Depends, Security, HTTPException
+app = FastAPI()
+"""
+
+
+def _err(findings):
+    return [(f.severity, f.confidence) for f in _ids(findings, "PY-ERR-001")]
+
+
+@pytest.mark.parametrize("marker", ["Depends", "Security"])
+def test_client_error_in_dependency(tmp_path, marker):
+    src = FASTAPI_HEAD + textwrap.dedent(f"""
+    def current_user(token: str):
+        try:
+            return decode(token)
+        except ValueError as e:
+            raise HTTPException(401, detail=f'bad token: {{e}}')
+
+    @app.get('/a')
+    def a(user={marker}(current_user)):
+        return user
+    """)
+    assert _err(run(tmp_path, {"app.py": src}, "fastapi")) == [("low", None)]
+
+
+def test_dependency_return_is_a_response(tmp_path):
+    src = FASTAPI_HEAD + textwrap.dedent("""
+    def status():
+        try:
+            return ping()
+        except ValueError as e:
+            return str(e)
+
+    @app.get('/a')
+    def a(s=Depends(status)):
+        return s
+    """)
+    assert _err(run(tmp_path, {"app.py": src}, "fastapi")) == [("low", None)]
+
+
+@pytest.mark.parametrize("raised", [
+    "raise HTTPException(500, detail=str(e))",
+    "raise HTTPException(500, str(e))",
+    "msg = str(e)\n            raise HTTPException(status_code=500, detail=msg)",
+    "abort(500, description=str(e))",
+    "raise Http404(str(e))",
+])
+def test_client_error_in_service_function(tmp_path, raised):
+    service = f"""
+    from flask import abort
+    from fastapi import HTTPException
+    from django.http import Http404
+
+    def save():
+        try:
+            work()
+        except Exception as e:
+            {raised}
+    """
+    src = _route("save()\nreturn 'ok'\n")
+    out = _flask(tmp_path, "from service import save\n" + src, {"service.py": service})
+    assert [(f.file, f.severity) for f in _ids(out, "PY-ERR-001")] == [("service.py", "low")]
+
+
+@pytest.mark.parametrize("raised", [
+    "raise HTTPException(401, detail='bad token')",
+    "logger.error('%s', e)\n            abort(500)",
+    "raise RuntimeError(str(e))",
+    "tx.abort(e)",
+])
+def test_client_error_fixed_text_is_clean(tmp_path, raised):
+    service = f"""
+    import logging
+    from flask import abort
+    from fastapi import HTTPException
+    logger = logging.getLogger(__name__)
+
+    def save(tx):
+        try:
+            work()
+        except Exception as e:
+            {raised}
+    """
+    assert not _ids(_flask(tmp_path, _route("return 'ok'\n"), {"service.py": service}), "PY-ERR-001")
+
+
+def test_client_error_in_test_module_is_clean(tmp_path):
+    test = """
+    from fastapi import HTTPException
+
+    def test_x():
+        try:
+            work()
+        except Exception as e:
+            raise HTTPException(500, str(e))
+    """
+    out = _flask(tmp_path, _route("return 'ok'\n"), {"tests/test_app.py": test})
+    assert not _ids(out, "PY-ERR-001")
+
+
+@pytest.mark.parametrize("hook", [
+    "@app.before_request", "@app.after_request", "@app.teardown_request", "@app.before_app_request",
+])
+def test_request_hook_response(tmp_path, hook):
+    src = f"""
+    {hook}
+    def check(r=None):
+        try:
+            work()
+        except Exception as e:
+            return jsonify(error=str(e)), 500
+    """
+    assert _err(_flask(tmp_path, src)) == [("low", None)]
+
+
+def test_request_hook_registered_by_call(tmp_path):
+    src = """
+    def check():
+        try:
+            work()
+        except Exception as e:
+            return jsonify(error=str(e)), 500
+
+    app.before_request(check)
+    """
+    assert _err(_flask(tmp_path, src)) == [("low", None)]

@@ -12,7 +12,7 @@ from typing import Optional
 
 from checks.py.auth import _VERIFY_LEAF, is_auth_named
 from checks.py.callgraph import _dotted, resolve_call
-from checks.py.entry import handler_functions
+from checks.py.entry import _fastapi_entry, handler_functions
 from checks.py.project import PyProject, Symbol
 from checks.py.rulebase import any_api, app_modules, py_finding
 from checks.py.rules_crypto import _lib, _segments
@@ -66,6 +66,9 @@ _LOG_LEAVES = {"debug", "info", "warning", "warn", "error", "exception", "critic
                "capture_exception", "capture_message", "print_exc"}
 _RESPONSE = re.compile(r"(Response|Redirect)$|^(jsonify|make_response|render|render_template(_string)?|abort)$")
 _HTTP_LIBS = ("fastapi.", "starlette.", "werkzeug.", "flask.", "django.http.")
+_ABORT_LIBS = _HTTP_LIBS + ("flask_restful.", "flask_restx.", "flask_smorest.")
+_HOOKS = {"before_request", "before_app_request", "before_first_request", "after_request", "after_app_request",
+          "teardown_request", "teardown_app_request"}
 
 
 def _join(*marks) -> tuple:
@@ -76,10 +79,12 @@ def _join(*marks) -> tuple:
 
 
 class _Leaks:
-    """Where exception detail leaves one function (and the project helpers it hands it to)."""
+    """Where exception detail leaves one function (and the project helpers it hands it to).
+    `raises_only` keeps the sinks that reach the client from any depth: abort and HTTP exceptions."""
 
-    def __init__(self, project: PyProject):
+    def __init__(self, project: PyProject, raises_only: bool = False):
         self.project = project
+        self.raises_only = raises_only
         self.hits: dict = {}  # (rel, line) -> [certainty, traceback, except span, routes]
         self._seen: dict = {}
 
@@ -224,16 +229,19 @@ class _Scan:
             values = list(c.args) + [k.value for k in c.keywords]
             named = [k.value for k in c.keywords if k.arg in ("detail", "description", "message", "response", None)]
             if leaf == "abort":
+                if self.leaks.raises_only and q != "abort" and not q.startswith(_ABORT_LIBS):
+                    continue  # `transaction.abort(e)` is not an HTTP response
                 self.sink(c, _join(*[self.level(v) for v in named + c.args[:1] + c.args[1:2]]))
             elif leaf in ("HTTPException", "WebSocketException"):
                 self.sink(c, _join(*[self.level(v) for v in named + c.args[1:2]]))
             elif leaf == "Http404" or q.startswith(("werkzeug.exceptions.", "rest_framework.exceptions.")):
                 self.sink(c, _join(*[self.level(v) for v in values]))
-            elif leaf == "flash" or q.startswith("django.contrib.messages."):
+            elif not self.leaks.raises_only and (leaf == "flash" or q.startswith("django.contrib.messages.")):
                 mark = _join(*[self.level(v) for v in values])
                 if mark[0]:
                     self.sink(c, (1, mark[1], False))
-            elif leaf in ("write", "send", "send_json", "send_text") and isinstance(c.func, ast.Attribute) and (
+            elif not self.leaks.raises_only and leaf in ("write", "send", "send_json", "send_text") \
+                    and isinstance(c.func, ast.Attribute) and (
                     {"response", "resp", "res", "self", "wfile", "websocket", "ws"}
                     & set(_dotted(c.func.value).lower().split("."))):
                 self.sink(c, _join(*[self.level(v) for v in values]))
@@ -394,10 +402,41 @@ def _error_handlers(project: PyProject, framework: str) -> list:
     return out
 
 
+def _request_hooks(project: PyProject) -> list:
+    """Flask functions that run around every request: what they return can reach the client."""
+    out: list = []
+    for mod in app_modules(project):
+        for n in ast.walk(mod.pf.tree):
+            if isinstance(n, _FUNCS):
+                if any(_last(_dotted(d.func if isinstance(d, ast.Call) else d)) in _HOOKS for d in n.decorator_list):
+                    out.append(_symbol(mod.name, n))
+            elif isinstance(n, ast.Call) and _last(_dotted(n.func)) in _HOOKS and n.args:
+                d = _dotted(n.args[0])
+                sym = project.resolve(mod.name, d) if d else None
+                if sym is not None:
+                    out.append(sym)
+    return out
+
+
+def _raised_anywhere(project: PyProject) -> dict:
+    """Client errors built from a caught exception, in any application function or module body."""
+    leaks = _Leaks(project, raises_only=True)
+    for mod in app_modules(project):
+        units = [Symbol(mod.name, "", "module", mod.pf.tree)]
+        units += [_symbol(mod.name, fn) for fn, _chain in _functions(mod.pf.tree)]
+        for sym in units:
+            if any(isinstance(n, ast.ExceptHandler) and n.name for n in _walk_no_defs(sym.node.body)):
+                leaks.run(sym, None, {}, quiet=True)
+    return leaks.hits
+
+
 def error_detail(project: PyProject, routes: list, framework: str) -> list:
     leaks = _Leaks(project)
     for route in routes:
         queue = [(s, 0) for s in handler_functions(project, route)]
+        if framework == "fastapi":  # Depends / Security targets answer requests too
+            queue += [(f, 0) for s, _d in list(queue) for e in _fastapi_entry(project, route, s)
+                      for f in e.functions]
         seen: set = set()
         while queue:
             sym, depth = queue.pop(0)
@@ -409,6 +448,13 @@ def error_detail(project: PyProject, routes: list, framework: str) -> list:
                 queue += [(s, depth + 1) for s in _returned_helpers(project, sym)]
     for sym, exc in _error_handlers(project, framework):
         leaks.run(sym, None, {exc: _EXC} if exc else {}, live=True)
+    if framework == "flask":
+        for sym in _request_hooks(project):
+            if isinstance(sym.node, _FUNCS):
+                for target in [sym] + _returned_helpers(project, sym):
+                    leaks.run(target, None, {})
+    for key, hit in _raised_anywhere(project).items():
+        leaks.hits.setdefault(key, hit)  # a hit already found on a route keeps its route
     out: list = []
     for (rel, line), (cert, trace, span, hit_routes) in sorted(leaks.hits.items()):
         route = pick_route(hit_routes)
