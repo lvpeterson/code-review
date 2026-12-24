@@ -1,0 +1,20 @@
+[
+  {
+    "class": "sql",
+    "source": {
+      "kind": "request",
+      "file": "handler/handler.go",
+      "line": 19
+    },
+    "sink": {
+      "file": "repository/repository.go",
+      "line": 7
+    },
+    "hops": [
+      {
+        "file": "handler/handler.go",
+        "line": 20
+      }
+    ]
+  }
+]

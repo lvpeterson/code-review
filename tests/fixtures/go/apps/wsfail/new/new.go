@@ -1,0 +1,3 @@
+package newer
+
+func Later() {}
