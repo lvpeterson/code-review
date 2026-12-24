@@ -208,7 +208,8 @@ def _mro(project: PyProject, cls: Symbol) -> list:
 
 
 class _Auth:
-    """Classifies authentication classes as "cookie", "token" or "unknown"."""
+    """Classifies authentication classes as "cookie" (the browser sends the credential and nothing
+    checks CSRF), "session" (cookie login that DRF checks itself), "token" or "unknown"."""
 
     def __init__(self, project: PyProject):
         self.project = project
@@ -218,8 +219,10 @@ class _Auth:
         self.used.add((cls.module, cls.qualname))
         nodes = _mro(self.project, cls)
         external = [n[1] for n in nodes if n[0] == "e"]
-        if any(_last(q) in _COOKIE for q in external):
-            return "cookie"
+        cookie = {_last(q) for q in external} & _COOKIE
+        if cookie:
+            checked = cookie == {"SessionAuthentication"} and _effective_enforce(self.project, cls)[1] != "no"
+            return "session" if checked else "cookie"
         if any(_last(q) in _TOKEN and q.startswith(_TOKEN_PKGS) for q in external):
             for n in nodes:
                 if n[0] == "p" and any(isinstance(s, _FUNCS) and s.name in _HEADER_HOOKS for s in n[1].node.body):
@@ -247,7 +250,7 @@ class _Auth:
 
     def external(self, q: str) -> str:
         if _last(q) in _COOKIE and q.startswith(_DRF_AUTH):
-            return "cookie"
+            return "session" if _last(q) == "SessionAuthentication" else "cookie"
         return "token" if _last(q) in _TOKEN and q.startswith(_TOKEN_PKGS) else "unknown"
 
     def listed(self, module: str, node, depth: int = 0) -> list:
@@ -272,13 +275,13 @@ class _Auth:
         for view in views:
             v = view.get("REST_FRAMEWORK")
             if v.state == "absent" and view.complete:
-                out.append("cookie")  # DRF's default is session and basic authentication
+                out += ["session", "cookie"]  # DRF's default is session and basic authentication
                 continue
             if v.state != "const" or not isinstance(v.value, dict):
                 out.append("unknown")
                 continue
             if "DEFAULT_AUTHENTICATION_CLASSES" not in v.value:
-                out.append("cookie" if view.complete else "unknown")
+                out += ["session", "cookie"] if view.complete else ["unknown"]
                 continue
             items = v.value["DEFAULT_AUTHENTICATION_CLASSES"]
             if not isinstance(items, (list, tuple)) or not items:
@@ -387,6 +390,15 @@ def _own_enforce(cls: Symbol) -> Optional[str]:
     return got
 
 
+def _effective_enforce(project: PyProject, cls: Symbol) -> tuple:
+    """(defining class, verdict) of the `enforce_csrf` this class takes, or (None, None)."""
+    for c in [cls, *class_bases(project, cls)]:
+        got = _own_enforce(c)
+        if got is not None:
+            return c, got
+    return None, None
+
+
 def _enforce_findings(project: PyProject, auth: _Auth, api) -> Iterator:
     """One finding per `enforce_csrf` definition that a SessionAuthentication subclass takes."""
     found: dict = {}  # defining class -> (module, verdict, used)
@@ -394,14 +406,14 @@ def _enforce_findings(project: PyProject, auth: _Auth, api) -> Iterator:
         for sym in project.symbols(mod.name).values():
             if sym.kind != "class":
                 continue
-            definer = next((c for c in [sym, *class_bases(project, sym)] if _own_enforce(c) is not None), None)
-            if definer is None or _own_enforce(definer) == "yes":
+            definer, verdict = _effective_enforce(project, sym)
+            if definer is None or verdict == "yes":
                 continue
             if not any(n[0] == "e" and _last(n[1]) == "SessionAuthentication" for n in _mro(project, sym)):
                 continue
             key = (definer.module, definer.qualname)
             used = (sym.module, sym.qualname) in auth.used or key in found and found[key][2]
-            found[key] = (definer, _own_enforce(definer), used)
+            found[key] = (definer, verdict, used)
     for definer, verdict, used in found.values():
         review = verdict == "maybe"
         where = " It is used as a route's or the default authentication class." if used else ""
@@ -526,11 +538,14 @@ def django_csrf(project: PyProject, routes: list, framework: str) -> list:
                 if verdicts and all(v == "token" for v in verdicts):
                     continue
                 review = True
+        session = review and "session" in verdicts
         if (where, review) in seen:
             continue
         seen.add((where, review))
-        text = ("its authentication classes could not be resolved; confirm that it does not accept cookies"
-                if review else "a cross-site request is accepted with the user's cookies")
+        text = ("a cross-site request is accepted with the user's cookies" if not review else
+                "DRF session authentication still checks CSRF for logged-in users; confirm that nothing else "
+                "here trusts a cookie" if session else
+                "its authentication classes could not be resolved; confirm that it does not accept cookies")
         out.append(_finding(review, "Django view exempt from CSRF protection",
                             f"'{route.handler_name}' ({route.path}) is marked csrf_exempt and changes state; {text}.",
                             where[0], where[1], route=route))

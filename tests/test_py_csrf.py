@@ -147,7 +147,7 @@ def test_plain_subclass_of_token_auth_is_clean(tmp_path):
 
 def test_mixed_session_and_token_auth_is_flagged(tmp_path):
     got = csrf(django(tmp_path, DRF_FN, conf=settings(auth_setting(TOKEN, SESSION))))
-    assert [(f.severity, f.confidence) for f in got] == [("medium", None)]
+    assert len(got) == 1 and review(got[0])
 
 
 def test_default_drf_authentication_is_session(tmp_path):
@@ -162,7 +162,7 @@ def test_view_authentication_classes_override_default(tmp_path):
     url = urls('path("a", views.F.as_view())')
     assert csrf(django(tmp_path / "a", views % "TokenAuthentication", url)) == []
     got = csrf(django(tmp_path / "b", views % "SessionAuthentication", url, conf=settings(auth_setting(TOKEN))))
-    assert [f.severity for f in got] == ["medium"]
+    assert len(got) == 1 and review(got[0])
 
 
 def test_authentication_classes_decorator(tmp_path):
@@ -499,3 +499,29 @@ def test_mutating_route_without_request_data_is_review(tmp_path, method):
     src = APP + ('@app.route("/x", methods=["%s"])\ndef x():\n    session.pop("u")\n    return "ok"\n' % method)
     got = flask(tmp_path, src)
     assert len(got) == 1 and review(got[0])
+
+
+BASIC = "rest_framework.authentication.BasicAuthentication"
+
+
+def test_exempt_under_session_authentication_is_review(tmp_path):
+    got = csrf(django(tmp_path, DRF_FN, conf=settings(auth_setting(SESSION))))
+    assert len(got) == 1 and review(got[0])
+
+
+def test_exempt_under_session_subclass_that_still_checks_is_review(tmp_path):
+    auth = "from rest_framework.authentication import SessionAuthentication\nclass A(SessionAuthentication):\n    pass\n"
+    got = csrf(django(tmp_path, DRF_FN, conf=settings(auth_setting("auth.A")), extra={"auth.py": auth}))
+    assert len(got) == 1 and review(got[0])
+
+
+@pytest.mark.parametrize("classes", [(BASIC,), (SESSION, BASIC)])
+def test_exempt_under_basic_authentication_stays_medium(tmp_path, classes):
+    got = csrf(django(tmp_path, DRF_FN, conf=settings(auth_setting(*classes))))
+    assert [(f.severity, f.confidence) for f in got] == [("medium", None)]
+
+
+def test_exempt_under_session_subclass_without_the_check_stays_medium(tmp_path):
+    got = csrf(django(tmp_path, DRF_FN, conf=settings(auth_setting("auth.Loose")),
+                      extra={"auth.py": ENFORCE % "        return\n"}))
+    assert sorted((f.file, f.severity) for f in got) == [("auth.py", "high"), ("views.py", "medium")]
