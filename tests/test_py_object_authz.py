@@ -1348,3 +1348,97 @@ def test_filter_by_an_id_that_owns_nothing_is_reported(tmp_path, body):
     line = 1 + next(i for i, text in enumerate(files["views.py"].splitlines()) if "item = " in text)
     f = _check(tmp_path, "django", files)
     assert line in [x.line for x in _authz(f)], [(x.line, x.title) for x in _authz(f)]
+
+
+# -- fix round 4: the foreign key named without `_id` ----------------------------
+
+
+@pytest.mark.parametrize("lookup", ["order=order_id", "order__pk=order_id", "order__id=order_id"])
+@pytest.mark.parametrize("load", ["item = Item.objects.get(pk=item_id, {})\n",
+                                  "item = Item.objects.filter(pk=item_id).filter({}).first()\n"],
+                         ids=["get", "filter"])
+def test_foreign_key_filter_by_the_id_of_an_owned_parent_is_owned(tmp_path, lookup, load):
+    _clean(tmp_path, "django", _child(_PARENTS["scoped_parent"] + load.format(lookup)
+                                      + "return JsonResponse(item.data)"))
+
+
+@pytest.mark.parametrize("lookup", ["order=order_id", "order__pk=order_id", "order__id=order_id"])
+def test_foreign_key_filter_by_the_id_of_an_unowned_parent_is_reported(tmp_path, lookup):
+    files = _child("order = get_object_or_404(Order, pk=order_id)\n"
+                   f"item = Item.objects.get(pk=item_id, {lookup})\nreturn JsonResponse(item.data)")
+    line = 1 + next(i for i, text in enumerate(files["views.py"].splitlines()) if "item = " in text)
+    f = _check(tmp_path, "django", files)
+    assert line in [x.line for x in _authz(f)], [(x.line, x.title) for x in _authz(f)]
+
+
+# -- fix round 4: a parent loaded by `.first()` and a None check -----------------
+
+_FIRST = "order = Order.query.filter_by(id=order_id, owner_id=current_user.id).first()\n"
+_NONE = "if order is None:\n    abort(404)\n"
+_ITEM = "item = Item.query.filter_by(id=iid, order_id={}).first_or_404()\n"
+
+
+def _flask_child(body):
+    return _flask(body + "return jsonify(item.name)", path="/o/<int:order_id>/<int:iid>", params="order_id, iid")
+
+
+@pytest.mark.parametrize("body", [
+    _FIRST + _NONE + _ITEM.format("order.id"),
+    _FIRST + _ITEM.format("order.id"),
+    _FIRST + _NONE + _ITEM.format("order_id"),
+    _FIRST + "if not order:\n    raise NotFound()\n" + _ITEM.format("order_id"),
+    _FIRST.replace(".first()", ".one_or_none()") + _NONE + _ITEM.format("order_id"),
+    _FIRST.replace(".first()", ".scalar()") + "if order == None:\n    return 'no', 404\n" + _ITEM.format("order_id"),
+    _FIRST + "if order is None or order.closed:\n    abort(404)\n" + _ITEM.format("order_id"),
+], ids=["object_id", "unguarded_object_id", "client_id", "not", "one_or_none", "scalar", "or"])
+def test_child_of_a_first_parent_is_owned(tmp_path, body):
+    _clean(tmp_path, "flask", _flask_child(body))
+
+
+_UNSCOPED = _FIRST.replace(", owner_id=current_user.id", "")
+
+
+@pytest.mark.parametrize("body", [
+    _UNSCOPED + _NONE + _ITEM.format("order.id"),
+    _UNSCOPED + _NONE + _ITEM.format("order_id"),
+    _FIRST + _ITEM.format("order_id"),
+    _FIRST + "if order is None:\n    log()\n" + _ITEM.format("order_id"),
+    _FIRST + "if order is not None:\n    abort(404)\n" + _ITEM.format("order_id"),
+    _FIRST + "if order is None and iid:\n    abort(404)\n" + _ITEM.format("order_id"),
+    _FIRST + "if iid:\n    if order is None:\n        abort(404)\n" + _ITEM.format("order_id"),
+    _FIRST + "order = order or Order()\n" + _NONE + _ITEM.format("order_id"),
+    _FIRST + _ITEM.format("order_id") + _NONE,
+], ids=["unowned_object", "unowned_id", "unguarded_id", "only_logs", "inverted", "and", "branch",
+        "rebound", "checked_after"])
+def test_child_of_a_first_parent_that_proves_nothing_is_reported(tmp_path, body):
+    files = _flask_child(body)
+    line = 1 + next(i for i, text in enumerate(files["app.py"].splitlines()) if "item = " in text)
+    f = _check(tmp_path, "flask", files)
+    assert line in [x.line for x in _authz(f)], [(x.line, x.title) for x in _authz(f)]
+
+
+# -- fix round 4: the user as the sort key only ----------------------------------
+
+
+@pytest.mark.parametrize("call", [
+    "item = body\nitem['sk'] = sub\ntable.put_item(Item=item)",
+    "item = dict(body)\nitem['sk'] = sub\ntable.put_item(Item=item)",
+    "table.put_item(Item={**body, 'sk': sub})",
+    "table.put_item(Item={'pk': body['id'], 'sk': sub})",
+    "table.put_item(Item={'id': body['id'], 'sk': sub})",
+    "item = {'sk': sub}\nitem['pk'] = body['id']\ntable.put_item(Item=item)",
+    "item = body\nitem['sk'] = sub\nif body['x']:\n    item['pk'] = sub\ntable.put_item(Item=item)",
+], ids=["copied", "dict_call", "spread", "literal", "id_partition", "added", "partition_sometimes"])
+def test_lambda_put_item_with_the_user_only_as_sort_key_is_review(tmp_path, call):
+    assert [(x.severity, x.confidence) for x in _write(tmp_path, call)] == [("medium", "REVIEW")]
+
+
+@pytest.mark.parametrize("call", [
+    "item = body\nitem['pk'] = sub\ntable.put_item(Item=item)",
+    "item = body\nitem['pk'] = sub\nitem['sk'] = body['id']\ntable.put_item(Item=item)",
+    "item = body\nitem['sk'] = sub\ntable.put_item(Item=item, ConditionExpression='attribute_not_exists(pk)')",
+    "table.put_item(Item={**body, 'pk': sub})",
+    "table.put_item(Item={'pk': str(uuid.uuid4()), 'sk': sub, 't': body['t']})",
+], ids=["partition_copied", "partition_and_sort", "new_only", "partition_spread", "server_partition"])
+def test_lambda_put_item_with_the_user_as_partition_is_clean(tmp_path, call):
+    assert not _write(tmp_path, call)

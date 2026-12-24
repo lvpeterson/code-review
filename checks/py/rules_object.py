@@ -94,6 +94,8 @@ _OWNER_COLUMNS = frozenset({"owner", "ownerid", "user", "userid", "tenant", "ten
 # A call that does not come back when there is no such row.
 _MUST_FIND = frozenset({"get_object_or_404", "get_list_or_404", "get_or_404", "first_or_404", "one_or_404",
                         "one", "scalar_one"})
+# A call that returns None when there is no such row.
+_MAY_FIND = frozenset({"first", "one_or_none", "scalar", "scalar_one_or_none"})
 _EVENT_TRIGGERS = ("s3 event", "sns", "sqs", "eventbridge", "dynamodb stream", "schedule")
 _HTTP_EVENT_KEYS = frozenset({"headers", "body", "queryStringParameters", "pathParameters", "requestContext",
                               "httpMethod", "rawPath"})
@@ -1269,9 +1271,20 @@ class _Run:
 
     def client_key(self, frame, call: ast.Call, args: list) -> list:
         """The key arguments the client chooses part of."""
-        if _leaf(call) == "put_item":
+        if _leaf(call) == "put_item" and not self._open_partition(frame, call, args[0]):
             args = self._written_keys(frame, call, args[0]) or args
         return [a for a in args if REQ in self.marks(frame, a)]
+
+    def _open_partition(self, frame, call: ast.Call, item) -> bool:
+        """The item is copied from elsewhere and a sort key is written over it, but not always a
+        partition key: that one is whatever the source holds."""
+        entries = self._written_entries(frame, call, item)
+        if not any(n == "sk" for n, _v, _s in entries) or any(n in ("pk", "id") and s for n, _v, s in entries):
+            return False
+        if isinstance(item, ast.Name):
+            binds = _bindings_of(_shape(self.project, frame.fn.node), item.id)
+            item = binds[0][1] if len(binds) == 1 else item
+        return not isinstance(item, ast.Dict) or None in item.keys
 
     def _written_keys(self, frame, call: ast.Call, item) -> list:
         return [v for _name, v, _sure in self._written_entries(frame, call, item)]
@@ -1404,7 +1417,10 @@ class _Run:
         for name, v, sure in self._written_entries(frame, call, item):
             if name in _PRIMARY_KEYS:
                 keys[name] = keys.get(name, True) and sure and self.user_value(frame, v) == YES
-        if any(keys.values()):
+        # The user as the partition key puts the item among their own. As the sort key alone it
+        # does not, when the partition key is someone else's to choose.
+        partition = [keys[n] for n in ("pk", "id") if n in keys]
+        if any(partition) or keys.get("sk") and not partition and not self._open_partition(frame, call, item):
             return True
         return self._condition_scoped(frame, call) or self._new_item_only(frame, call, item)
 
@@ -1648,9 +1664,9 @@ class _Run:
             and self._owned_object(site, value)
 
     def _parent_id(self, site, column: str, value) -> bool:
-        """`order_id=order_id`, where that id already loaded an `Order` of the user's and the
-        request could not go on without it."""
-        rel = re.fullmatch(r"(\w+?)_{1,2}(?:id|pk)", column)
+        """`order_id=order_id` or `order=order_id`, where that id already loaded an `Order` of the
+        user's and the request could not go on without it."""
+        rel = re.fullmatch(r"(\w+?)(?:_{1,2}(?:id|pk))?", column)
         if rel is None or not isinstance(value, ast.Name):
             return False
         frame, fn = site.frame, site.frame.fn.node
@@ -1671,7 +1687,8 @@ class _Run:
             st = shape.statement(top)
             if not isinstance(st, (ast.Assign, ast.AnnAssign, ast.Expr)) or st.value is not top \
                     or id(site.node) not in _walk_all(shape.following(st)) \
-                    or not self._must_find(top) or not self._loads_by_id(parent, top, value.id):
+                    or not (self._must_find(top) or self._none_rejected(frame, st, site.node)) \
+                    or not self._loads_by_id(parent, top, value.id):
                 continue
             self._judging.add(site.id)
             try:
@@ -1689,6 +1706,31 @@ class _Run:
             return False
         return _leaf(call) in _MUST_FIND or _leaf(call) == "get" and any(
             isinstance(n, ast.Attribute) and n.attr == "objects" for n in ast.walk(call.func))
+
+    def _none_rejected(self, frame, st, node) -> bool:
+        """`order = q.first()`, then `if order is None: abort(404)` before `node` is reached.
+        Unguarded is not enough here: the child is keyed by the client's id, not by `order.id`."""
+        top = _strip_await(getattr(st, "value", None))
+        target = getattr(st, "target", None) or (st.targets[0] if len(getattr(st, "targets", ())) == 1 else None)
+        if not (isinstance(top, ast.Call) and _leaf(top) in _MAY_FIND and isinstance(target, ast.Name)):
+            return False
+        name, fn = target.id, frame.fn.node
+        shape, terminates = _shape(self.project, fn), self.ctx(frame)._terminates
+        if sum(isinstance(n, ast.Name) and n.id == name and not isinstance(n.ctx, ast.Load)
+               for n in ast.walk(fn)) != 1:
+            return False
+
+        def absent(test) -> bool:  # true whenever `name` is None
+            if isinstance(test, ast.BoolOp):
+                return isinstance(test.op, ast.Or) and any(map(absent, test.values))
+            if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+                return isinstance(test.operand, ast.Name) and test.operand.id == name
+            return isinstance(test, ast.Compare) and len(test.ops) == 1 \
+                and isinstance(test.ops[0], (ast.Is, ast.Eq)) and dotted(test.left) == name \
+                and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value is None
+
+        return any(isinstance(g, ast.If) and absent(g.test) and terminates(g.body, False)
+                   and id(node) in _walk_all(shape.following(g)) for g in shape.following(st))
 
     def _loads_by_id(self, parent, top, name: str) -> bool:
         """The parent's query asks for the row whose own id is `name`."""
