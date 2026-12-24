@@ -612,3 +612,36 @@ def test_base_session_in_another_module(tmp_path):
              "base.py": "import requests\nclass Base:\n    session = requests.Session()\n",
              "lib.py": f"from base import Base\nclass C(Base):\n    def f(self):\n        self.session.get({URL})\n"}
     assert verdict(ids(run(tmp_path, files, "flask"), "PY-RES-001")) == "yes"
+
+
+# -- http:// held in a class attribute ------------------------------------------------------
+
+API = "'http://api.partner.com'"
+
+
+@pytest.mark.parametrize("source", [
+    f"import requests\nclass B:\n    base_url = {API}\nclass C(B):\n    def f(self):\n"
+    f"        requests.get(self.base_url + '/x', timeout=3)\n",
+    f"import requests\nclass C:\n    BASE = {API}\n    @classmethod\n    def f(cls):\n"
+    f"        requests.get(f'{{cls.BASE}}/v1', timeout=3)\n",
+    f"import requests\nclass C:\n    BASE = {API}\ndef f():\n    requests.get(C.BASE + '/v1', timeout=3)\n",
+    f"import requests\nclass B:\n    BASE = {API}\nclass C(B):\n    pass\ndef f():\n"
+    f"    requests.get(C.BASE + '/v1', timeout=3)\n",
+])
+def test_http_url_in_class_attribute(tmp_path, source):
+    assert verdict(lib(tmp_path, source, "PY-CONSUME-002")) == "yes"
+
+
+@pytest.mark.parametrize("url, want", [(API, "yes"), ("'https://api.partner.com'", "no")])
+def test_http_url_in_imported_class(tmp_path, url, want):
+    files = {"app.py": "from flask import Flask\napp = Flask(__name__)\n",
+             "config.py": f"class Config:\n    API = {url}\n",
+             "lib.py": "import requests\nfrom config import Config\nimport config\n"
+                       "def f():\n    requests.get(Config.API + '/a', timeout=3)\n"}
+    assert verdict(ids(run(tmp_path, files, "flask"), "PY-CONSUME-002")) == want
+
+
+def test_subclass_https_override_wins(tmp_path):
+    source = (f"import requests\nclass B:\n    BASE = {API}\nclass C(B):\n    BASE = 'https://api.partner.com'\n"
+              f"    def f(self):\n        requests.get(self.BASE + '/x', timeout=3)\n")
+    assert lib(tmp_path, source, "PY-CONSUME-002") == []

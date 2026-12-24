@@ -372,17 +372,28 @@ def _texts(project: PyProject, module: str, node, depth: int = 0) -> list:
     values: list = []
     if isinstance(node, ast.Name):
         values = [x for x in _tree(project, module).bindings(node) if x is not None and x is not node]
-    d = _dotted(node)
-    if d.startswith("self.") and d.count(".") == 1:
-        cls = _enclosing(project, module, node, ast.ClassDef)
-        pairs = _class_values(project, module, cls, d[5:]) if cls is not None else []
-        if pairs:
-            return [t for m, x in pairs for t in _texts(project, m, x, depth + 1)][:8]
+    pairs = _class_attr(project, module, node)
+    if pairs:
+        return [t for m, x in pairs for t in _texts(project, m, x, depth + 1)][:8]
     if isinstance(node, ast.Name) and not values:
         values = _param_default(project, module, node)
     if values:
         return [t for x in values for t in of(x)][:8]
     return [_HOLE]
+
+
+def _class_attr(project: PyProject, module: str, node) -> list:
+    """(module, value) for `self.ATTR`, `cls.ATTR` or `SomeClass.ATTR`, inherited ones included."""
+    head, _, attr = _dotted(node).rpartition(".")
+    if not head:
+        return []
+    cls = _enclosing(project, module, node, ast.ClassDef) if head in ("self", "cls") else None
+    if cls is None:
+        sym = project.resolve(module, head)
+        if sym is None or sym.kind != "class":
+            return []
+        module, cls = sym.module, sym.node
+    return _class_values(project, module, cls, attr)
 
 
 def _param_default(project: PyProject, module: str, node: ast.Name) -> list:

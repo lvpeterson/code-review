@@ -87,7 +87,7 @@ def _class_layers(project: PyProject, module: str, cls: ast.ClassDef, attr: str)
         for n in ast.walk(node):
             if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
                 for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
-                    if _dotted(t) == f"self.{attr}" or (n in node.body and isinstance(t, ast.Name) and t.id == attr):
+                    if _dotted(t) in (f"self.{attr}", f"cls.{attr}") or (n in node.body and isinstance(t, ast.Name) and t.id == attr):
                         out.append((mod, n.value))
         for m in node.body:
             if isinstance(m, _FUNCS) and m.name == attr \
