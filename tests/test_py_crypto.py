@@ -458,3 +458,33 @@ def test_password_hashing_is_left_to_the_session_rule(tmp_path, src, hits):
 def test_class_body_binding_is_read(tmp_path):
     src = "import requests\nclass C:\n    OPTS = {'verify': False}\n    r = requests.get('u', **OPTS)\n"
     assert len(of(scan(tmp_path, src), "PY-CRY-006")) == 1
+
+
+# -- fix round 1: constants through a hash or an encoder ---------------------------------------
+
+_H = ("import base64, binascii, hashlib\nfrom Crypto.Cipher import AES\n"
+      "from cryptography.fernet import Fernet\n")
+
+
+@pytest.mark.parametrize("src", [
+    _H + "KEY = hashlib.sha256(b'my secret passphrase').digest()\ndef enc(d):\n"
+    "    return AES.new(KEY, AES.MODE_GCM).encrypt(d)\n",
+    _H + "f = Fernet(base64.urlsafe_b64encode(b'0123456789abcdef0123456789abcdef'))\n",
+    _H + "f = Fernet(base64.urlsafe_b64encode(hashlib.sha256(b'pass').digest()))\n",
+    _H + "def f():\n    h = hashlib.sha256()\n    h.update(b'pass')\n    return AES.new(h.digest(), AES.MODE_GCM)\n",
+    _H + "f = AES.new(hashlib.new('sha256', b'pass').hexdigest()[:32].encode(), AES.MODE_GCM)\n",
+    _H + "f = AES.new(binascii.hexlify(b'0123456789abcdef'), AES.MODE_GCM)\n",
+    _H + "f = Fernet(base64.b64encode(b'0123456789abcdef0123456789abcdef'))\n",
+])
+def test_cry004_constant_through_hash_or_encoder(tmp_path, src):
+    assert [(f.severity, f.confidence) for f in of(scan(tmp_path, src), "PY-CRY-004")] == [("high", None)]
+
+
+@pytest.mark.parametrize("src", [
+    _H + "def f(p):\n    return AES.new(hashlib.sha256(p).digest(), AES.MODE_GCM)\n",
+    _H + "def f(p):\n    h = hashlib.sha256(b'pepper')\n    h.update(p)\n    return AES.new(h.digest(), AES.MODE_GCM)\n",
+    _H + "def f(p):\n    h = hashlib.sha256()\n    h.update(p)\n    return AES.new(h.digest(), AES.MODE_GCM)\n",
+    _H + "import os\nf = Fernet(base64.urlsafe_b64encode(os.urandom(32)))\n",
+])
+def test_cry004_hash_of_input_is_not_constant(tmp_path, src):
+    assert of(scan(tmp_path, src), "PY-CRY-004") == []

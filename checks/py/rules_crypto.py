@@ -433,23 +433,65 @@ _AEADS = ("Fernet", "AESGCM", "ChaCha20Poly1305", "AESCCM", "AESSIV", "AESGCMSIV
 _DECODERS = {"base64.b64decode", "base64.urlsafe_b64decode", "base64.standard_b64decode", "base64.decodebytes",
              "base64.b32decode", "base64.b16decode", "base64.b85decode", "binascii.unhexlify",
              "binascii.a2b_base64", "binascii.a2b_hex"}
+_ENCODERS = {"base64.b64encode", "base64.urlsafe_b64encode", "base64.standard_b64encode", "base64.encodebytes",
+             "base64.b32encode", "base64.b32hexencode", "base64.b16encode", "base64.b85encode", "base64.a85encode",
+             "binascii.hexlify", "binascii.b2a_hex", "binascii.b2a_base64"}
+_HASH_CTOR = re.compile(r"^hashlib\.(?:new|md5|sha\w+|blake2[bs]|shake_\d+)$")
+
+
+def _all_constant(states: list) -> str:
+    """The state of a value built from all of `states`."""
+    if not states or "no" in states:
+        return "no"
+    return "yes" if set(states) == {"yes"} else "maybe"
+
+
+def _any_constant(states: list) -> str:
+    """The state of a value that is one of `states`."""
+    if states and all(s == "yes" for s in states):
+        return "yes"
+    return "maybe" if any(s != "no" for s in states) else "no"
+
+
+def _digest_constant(project: PyProject, module: str, at, obj, depth: int) -> str:
+    """The state of `obj.digest()`: fixed when everything fed to the hash is fixed."""
+    tree = _tree(project, module)
+    fed: list = []  # later `obj.update(x)` in the same scope
+    if isinstance(obj, ast.Name):
+        scope = next((p for p in tree.up(at) if isinstance(p, _FUNCS + (ast.Module,))), None)
+        for n in ast.walk(scope) if scope is not None else ():
+            if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "update"
+                    and isinstance(n.func.value, ast.Name) and n.func.value.id == obj.id):
+                fed.extend(n.args)
+    states = []
+    for made in _values_of(project, module, obj):
+        q = _lib(project, module, made.func) if isinstance(made, ast.Call) else ""
+        if not _HASH_CTOR.match(q):
+            states.append("no")
+            continue
+        data = _arg(made, 1, "data") if q == "hashlib.new" else _arg(made, 0, "data", "string")
+        parts = [x for x in [data, _kw(made, "key")] if x is not None] + fed
+        states.append(_all_constant([_constant_bytes(project, module, x, depth + 1) for x in parts]))
+    return _any_constant(states)
 
 
 def _constant_bytes(project: PyProject, module: str, node, depth: int = 0) -> str:
     """"yes" when `node` is a fixed key, IV, nonce or salt; "maybe" when one of the values it can
     hold is fixed; "no" otherwise."""
-    if node is None or depth > 4:
+    if node is None or depth > 6:
         return "no"
     v = read_value(project, module, node)
     if v.state == "const" and isinstance(v.value, (str, bytes, bytearray)):
         return "yes"
     if isinstance(node, ast.Call):
         f = node.func
-        if isinstance(f, ast.Attribute) and f.attr in ("encode", "ljust", "rjust", "zfill"):
+        if isinstance(f, ast.Attribute) and f.attr in ("encode", "hex", "ljust", "rjust", "zfill"):
             return _constant_bytes(project, module, f.value, depth + 1)
+        if isinstance(f, ast.Attribute) and f.attr in ("digest", "hexdigest"):
+            return _digest_constant(project, module, node, f.value, depth)
         q = _lib(project, module, f)
         name = _dotted(f)
-        if (q in _DECODERS or name == "bytes.fromhex") and node.args:
+        if (q in _DECODERS or q in _ENCODERS or name == "bytes.fromhex") and node.args:
             return _constant_bytes(project, module, node.args[0], depth + 1)
         if name in ("bytes", "bytearray") and node.args:
             a = node.args[0]
@@ -467,10 +509,7 @@ def _constant_bytes(project: PyProject, module: str, node, depth: int = 0) -> st
         return _constant_bytes(project, module, node.value, depth + 1)
     if isinstance(node, ast.Name):
         values = _tree(project, module).bindings(node)
-        states = [_constant_bytes(project, module, x, depth + 1) for x in values]
-        if states and all(s == "yes" for s in states):
-            return "yes"
-        return "maybe" if any(s != "no" for s in states) else "no"
+        return _any_constant([_constant_bytes(project, module, x, depth + 1) for x in values])
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in ("self", "cls"):
         tree = _tree(project, module)
         cls = next((p for p in tree.up(node) if isinstance(p, ast.ClassDef)), None)
