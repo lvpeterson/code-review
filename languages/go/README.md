@@ -629,7 +629,10 @@ vocabulary later rules reuse.
   thrown away (`tok, _ := jwt.Parse(raw, kf)`): golang-jwt returns the token with the error, so only `tok.Valid` clears it, not
   `tok == nil` or the type of the claims; for the other libraries any test of the result does. And the failing side of a
   validity test (`tok.Valid`, `hmac.Equal`, `subtle.ConstantTimeCompare`, a call named valid, verify, authentic, authorize or
-  allowed) on the credential. A later credential check that holds clears both. `nil != err` reads as `err != nil`, without proof.
+  allowed) on the credential. A later credential check that holds clears both. A failed
+  validity test is no error on a path where another check held: a validity test, the credential compared with a value that is
+  not from the request (`raw != secret`), or the `ok` of a lookup with it (`user, ok := sessions[raw]`). Reading the credential
+  (`r.Cookie`, `extractToken`) is no check, nor is a test whose name speaks of a format, prefix, email or CSRF. `nil != err` reads as `err != nil`, without proof.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
   - silent: only some errors denied
@@ -640,7 +643,7 @@ vocabulary later rules reuse.
     `switch status.Code(err)`); an error of another name (`failure != nil`), a looked-up user (`user == nil`) or `ok` (`case false:`)
     in a `switch` that only logs; the same for an all-lowercase name that only starts with `err` (`errtoken`) or ends in `errs` (`jwterrs`); an `else if err != nil`
     that only logs after a branch with its own `err := ...`; a failed validity test that only logs next to another right check of the credential, or
-    whose branch assigns a variable, or that is joined with `&&` (`!tok.Valid && strict`), or that is kept in a variable or has
+    whose branch assigns a variable, or that is joined with `&&` (`!tok.Valid && strict`), or that is the tag of a switch (`switch validTok(raw) { case false: ... }`), or that is kept in a variable or has
     another name (`expired(tok)`, `ok := check(raw)`); a parse error thrown away in a call that is no row of `auth_lookups`, or (front end
     only) in a method (`store.Get(r, "s")`, `parser.Parse(raw, kf)`); a session lookup with a fixed
     name after a header check.

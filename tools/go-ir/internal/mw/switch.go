@@ -61,9 +61,33 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 		}
 		list = append(list, cl)
 	}
-	// showsNil: the mark m goes where clause i runs (len(list) or the default: where no other clause does)
+	// shown: test accepts a condition, with its value, where clause i runs (len(list) or the default: where no other
+	// clause does)
+	shown := func(i int, test func(ast.Expr, bool) bool) bool {
+		before := list
+		if i < len(list) && len(list[i].cc.List) > 0 {
+			before = list[:i]
+			all := true
+			for _, e := range list[i].cc.List {
+				all = all && test(e, true)
+			}
+			if all {
+				return true
+			}
+		}
+		for _, cl := range before {
+			for _, e := range cl.cc.List {
+				if test(e, false) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	tagged := tag != nil && a.fd.text(unparenExpr(tag)) != "true"
+	// showsNil: the mark m goes where clause i runs
 	showsNil := func(i int, m errMark) bool {
-		if tag != nil && a.fd.text(unparenExpr(tag)) != "true" {
+		if tagged {
 			if m.name == "~" {
 				return mentions(m.fresh, tag)
 			}
@@ -77,36 +101,20 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 			}
 			return true
 		}
-		before := list
-		if i < len(list) && len(list[i].cc.List) > 0 {
-			before = list[:i]
-			all := true
-			for _, e := range list[i].cc.List {
-				all = all && a.clears(m, e, true, false)
-			}
-			if all {
-				return true
-			}
-		}
-		for _, cl := range before {
-			for _, e := range cl.cc.List {
-				if a.clears(m, e, false, false) {
-					return true
-				}
-			}
-		}
-		return false
+		return shown(i, func(e ast.Expr, truth bool) bool { return a.clears(m, e, truth, false) })
 	}
 	none := a.branchesX(states, poison)
 	if deflt >= 0 { // runs when no clause matches, wherever it is written
 		d := &list[deflt]
 		d.err, d.pe, d.on = left.after, left.pe, left.on
 	} else {
+		past := !tagged && shown(len(list), a.checks)
 		none = mapStates(none, func(q state) state {
+			q.vv = q.vv || past
 			q.e = q.e || left.after
 			q.ei = a.unmark(q.ei, func(m errMark) bool { return showsNil(len(list), m) })
-			if !q.vf && !left.after {
-				q.ei = a.mark(q.ei, left.on, s, nil)
+			if !left.after {
+				q.ei = a.pathMarks(q, left.on, s, nil)
 			}
 			return q
 		})
@@ -114,14 +122,16 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 	out := noCase(none, deflt >= 0)
 	for i, cl := range list {
 		failed := fails(cl.cc) || cl.pe
+		past := !tagged && shown(i, a.checks)
 		for _, st := range states {
 			in := st
 			in.pe = st.pe || (failed && !cl.clear)
 			err := cl.err && !cl.clear
 			in.e = st.e || err
 			in.ei = a.unmark(st.ei, func(m errMark) bool { return showsNil(i, m) })
-			if !err && !st.vf {
-				in.ei = a.mark(in.ei, cl.on, s, cl.body)
+			in.vv = st.vv || past
+			if !err {
+				in.ei = a.pathMarks(in, cl.on, s, cl.body)
 			}
 			for _, q := range a.caseStates([]state{in}, poison, cl.body) {
 				q.pe = st.pe

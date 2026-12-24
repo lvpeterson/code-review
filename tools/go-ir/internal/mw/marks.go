@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -376,26 +377,176 @@ func isNilNode(n ast.Node) bool {
 	return false
 }
 
-// shows: does e being truth show what leaf(part, truth of that part) accepts?
-func shows(e ast.Expr, truth bool, leaf func(ast.Expr, bool) bool) bool {
+// shows: does e being truth show what leaf(part, truth of that part) accepts? stored: the names of variables already
+// followed; a variable shows what every value it is given (but false) shows. nil: do not follow.
+func (a *analyzer) shows(e ast.Expr, truth bool, leaf func(ast.Expr, bool) bool, stored map[string]bool) bool {
 	e = unparenExpr(e)
 	switch x := e.(type) {
 	case nil:
 		return false
 	case *ast.UnaryExpr:
 		if x.Op == token.NOT {
-			return shows(x.X, !truth, leaf)
+			return a.shows(x.X, !truth, leaf, stored)
 		}
 	case *ast.BinaryExpr:
 		if x.Op == token.LAND || x.Op == token.LOR {
-			l, r := shows(x.X, truth, leaf), shows(x.Y, truth, leaf)
+			l, r := a.shows(x.X, truth, leaf, stored), a.shows(x.Y, truth, leaf, stored)
 			if (x.Op == token.LAND) == truth {
 				return l || r
 			}
 			return l && r
 		}
+	case *ast.Ident:
+		if !truth || stored == nil || stored[x.Name] || leaf(e, truth) {
+			break
+		}
+		more := map[string]bool{x.Name: true}
+		for n := range stored {
+			more[n] = true
+		}
+		found := false
+		for _, v := range a.setAt[x.Name] {
+			if v.n != 1 || len(v.rhs) != 1 {
+				return false
+			}
+			if a.fd.text(v.rhs[0]) == "false" {
+				continue
+			}
+			if !a.shows(v.rhs[0], true, leaf, more) {
+				return false
+			}
+			found = true
+		}
+		return found
 	}
 	return leaf(e, truth)
+}
+
+// setVal is one assignment to a name: the i-th of n names on the left of rhs.
+type setVal struct {
+	end  token.Pos
+	i, n int
+	rhs  []ast.Expr
+}
+
+func (a *analyzer) addSet(name string, v setVal) {
+	l := append(a.setAt[name], v)
+	sort.SliceStable(l, func(i, j int) bool { return l[i].end < l[j].end })
+	a.setAt[name] = l
+}
+
+func (a *analyzer) lastSet(name string, pos token.Pos) (v setVal, ok bool) {
+	for _, x := range a.setAt[name] {
+		if x.end > pos {
+			break
+		}
+		v, ok = x, true
+	}
+	return
+}
+
+var (
+	// a test with such a name looks at the form of a value, or at something other than the login
+	weakRE = regexp.MustCompile(`(?i)format|syntax|length|prefix|scheme|bearer|email|origin|csrf|limit|visit|seen|split|strip|trim|^cut|extract`)
+	// a call that only reads the credential from the request: its error says that there is none, nil says nothing
+	readRE  = regexp.MustCompile(`(?i)(?:cookie|header|bearer|bearertoken|rawtoken|tokenstring|token_?from\w+)$|^extract`)
+	checkRE = regexp.MustCompile(`(?i)valid|verif|check|claims|session|user|authentic|authoriz`)
+)
+
+// onlyRead: name, at pos, is the error of a call that only reads the credential (r.Cookie, extractToken).
+func (a *analyzer) onlyRead(name string, pos token.Pos) bool {
+	v, ok := a.lastSet(name, pos)
+	if !ok || !oneCall(v.rhs) {
+		return false
+	}
+	callee := lastName(v.rhs[0].(*ast.CallExpr).Fun)
+	return readRE.MatchString(callee) && !checkRE.MatchString(callee)
+}
+
+// held: does the test e, having this value, show that the credential is good? A validity test, the credential compared
+// with a value that is not from the request, or the second result of a lookup with it.
+func (a *analyzer) held(e ast.Expr, value bool) bool {
+	fromCred := func(x ast.Expr) bool { l := []ast.Expr{x}; return a.readsRequest(l) && a.readsCred(l) }
+	if _, good, ok := a.validLeaf(e); ok {
+		call, isCall := e.(*ast.CallExpr)
+		return good == value && !(isCall && weakRE.MatchString(a.fd.text(call.Fun)))
+	}
+	switch x := e.(type) {
+	case *ast.BinaryExpr:
+		if (x.Op != token.EQL && x.Op != token.NEQ) || (x.Op == token.EQL) != value {
+			return false
+		}
+		for _, p := range [][2]ast.Expr{{x.X, x.Y}, {x.Y, x.X}} {
+			l, r := unparenExpr(p[0]), unparenExpr(p[1])
+			base := l
+			switch b := l.(type) {
+			case *ast.IndexExpr:
+				base = b.X
+			case *ast.SliceExpr:
+				base = b.X
+			}
+			switch base.(type) {
+			case *ast.Ident, *ast.CallExpr:
+			default:
+				continue
+			}
+			if strings.HasPrefix(a.fd.text(l), "len(") || !fromCred(l) || mentions(a.tainted, r) || mentions(a.ctxNames, r) {
+				continue
+			}
+			named := false
+			ast.Inspect(r, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok && id.Name != "nil" && id.Name != "true" && id.Name != "false" {
+					named = named || !weakRE.MatchString(id.Name)
+				}
+				return true
+			})
+			if named {
+				return true
+			}
+		}
+	case *ast.Ident:
+		v, ok := a.lastSet(x.Name, x.Pos())
+		if !value || !ok || v.n < 2 || v.i != v.n-1 || len(v.rhs) != 1 {
+			return false
+		}
+		switch r := v.rhs[0].(type) {
+		case *ast.IndexExpr:
+			return fromCred(r.Index) && !weakRE.MatchString(a.fd.text(r.X))
+		case *ast.CallExpr:
+			fn := a.fd.text(r.Fun)
+			if weakRE.MatchString(fn) || strings.HasPrefix(fn, "strings.") || strings.HasPrefix(fn, "bytes.") ||
+				readRE.MatchString(lastName(r.Fun)) {
+				return false
+			}
+			for _, arg := range r.Args {
+				if id, ok := arg.(*ast.Ident); ok && !a.ctxNames[id.Name] && fromCred(id) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (a *analyzer) checks(cond ast.Expr, truth bool) bool {
+	return a.shows(cond, truth, a.held, map[string]bool{})
+}
+
+// pathMarks adds the marks a path sets: none past a denied credential error, no failed validity test past a check.
+func (a *analyzer) pathMarks(q state, names map[string]bool, s ast.Stmt, body []ast.Stmt) string {
+	if q.vf {
+		return q.ei
+	}
+	if q.vv {
+		some := map[string]bool{}
+		for n := range names {
+			if n[0] != '!' {
+				some[n] = true
+			}
+		}
+		names = some
+	}
+	return a.mark(q.ei, names, s, body)
 }
 
 // nilLeaf: e being truth shows that name is nil.
@@ -520,23 +671,26 @@ func (a *analyzer) clears(m errMark, cond ast.Expr, truth, denied bool) bool {
 			sel, ok := e.(*ast.SelectorExpr)
 			return ok && value && sel.Sel.Name == "Valid" && m.with[a.fd.text(sel.X)]
 		}
-		return shows(cond, truth, valid) || shows(cond, truth, a.nilLeaf(m.name)) || (denied && !truth && a.emptyTest(cond, m.fresh))
+		return a.shows(cond, truth, valid, nil) || a.shows(cond, truth, a.nilLeaf(m.name), nil) || (denied && !truth && a.emptyTest(cond, m.fresh))
 	}
-	if shows(cond, truth, func(e ast.Expr, value bool) bool { // another credential test that holds
-		if text, good, ok := a.validLeaf(e); ok {
-			return good == value && (kind != '?' || text == m.name[1:] || mentions(m.fresh, e))
+	if a.shows(cond, truth, func(e ast.Expr, value bool) bool { // another credential test that holds
+		if kind == '!' && a.held(e, value) {
+			return true
+		}
+		if text, _, ok := a.validLeaf(e); ok {
+			return a.held(e, value) && (kind != '?' || text == m.name[1:] || mentions(m.fresh, e))
 		}
 		for _, x := range nilCmps(a.fd.text(e)) {
 			cred := a.rowErr[x.name]
 			if kind != '?' {
-				cred = a.isErrVar(x.name, cond.Pos(), a.readsRequest([]ast.Expr{e}))
+				cred = a.isErrVar(x.name, cond.Pos(), a.readsRequest([]ast.Expr{e})) && !a.onlyRead(x.name, cond.Pos())
 			}
 			if cred && a.nilLeaf(x.name)(e, value) {
 				return true
 			}
 		}
 		return false
-	}) {
+	}, map[string]bool{}) {
 		return true
 	}
 	if kind != '~' || !mentions(m.fresh, cond) {
@@ -562,6 +716,9 @@ type setOf struct {
 // (tok, _ := jwt.Parse(raw, kf)): a mark that goes where the result is found to be good. golang-jwt returns the token
 // with the error, so there only tok.Valid tells; a nil test or the type of the claims does not.
 func (a *analyzer) ignored(states []state, s ast.Stmt) []state {
+	if s == nil {
+		return states
+	}
 	ast.Inspect(s, func(n ast.Node) bool {
 		if _, lit := n.(*ast.FuncLit); lit {
 			return false

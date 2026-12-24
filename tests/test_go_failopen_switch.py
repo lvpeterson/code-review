@@ -282,6 +282,29 @@ GIN_MORE.update({
     "isShadowVar": ("", _if(IS, LOG) + "\n\t{\n\t\tvar err error\n\t\t" + DENYIF + "\n\t}" + NEXT, OPEN),
     "isNotEmpty": ("user, uerr := jwt.Parse(raw, kf)", _if("errors.Is(uerr, http.ErrNoCookie)", "user, uerr = jwt.Parse(lower(raw), kf)\n\t\tlog.Println(uerr)") + "\n\t" + _if("!(user == nil)", DENY) + UNUSED, OPEN),
 })
+CK = 'ck, cerr := c.Cookie("s")\n\t' + _if("cerr != nil", DENY)
+LOGRAW = "log.Println(raw)"
+EMAIL = _if("!validEmail(raw)", LOGRAW) + UNUSED
+GIN_MORE.update({
+    # reading the credential is not checking it
+    "blankCookie": (CK, "tok, _ := jwt.Parse(ck, kf)\n\t" + 'c.Set("u", tok)' + UNUSED, OPEN),
+    "blankExtract": ("ck, cerr := extractToken(c)\n\t" + _if("cerr != nil", DENY), "_, _ = jwt.Parse(ck, kf)" + UNUSED, OPEN),
+    "validCookie": (CK, _if("!validTok(ck)", "log.Println(ck)") + UNUSED, OPEN),
+    "isCookie": (CK, "_, perr := jwt.Parse(ck, kf)\n\t" + _if("errors.Is(perr, http.ErrNoCookie)", "log.Println(perr)") + UNUSED, OPEN),
+    "blankSwInit": ("", "switch tok, _ := jwt.Parse(raw, kf); {\n\tcase tok == nil:\n\t\t" + DENY + "\n\tdefault:\n\t\tc.Next()\n\t}\n\t_ = err", OPEN),
+    "validFormat": ("", _if("!validTok(raw)", DENY) + "\n\t" + BLANK + 'c.Set("u", tok)' + UNUSED, OPEN),
+    "validScheme": ("", _if('raw[:6] != "Bearer"', DENY) + "\n\t" + VALID + UNUSED, OPEN),
+    "validPrefix": ("", 'key, found := strings.CutPrefix(raw, "Bearer ")\n\t' + _if("!found", DENY) + "\n\t" + _if("!validTok(key)", LOGRAW) + UNUSED, OPEN),
+    "blankStored": ("", BLANK + "valid := tok.Valid\n\t" + _if('raw == "x"', "valid = true") + "\n\t" + _if("!valid", DENY) + UNUSED, OPEN),
+    # another right check of the credential
+    "okValidRole": ("", BLANK + _if("tok == nil || !tok.Valid", DENY) + "\n\t" + _if("claims, ok := tok.Claims.(jwt.MapClaims); ok && tok.Valid", 'c.Set("u", claims)') + UNUSED, DENIES),
+    "okValidEmail": ("", _if("!validTok(raw)", DENY) + "\n\t" + EMAIL, DENIES),
+    "okSecretEmail": ("", _if('raw != "Bearer "+secret', DENY) + "\n\t" + EMAIL, DENIES),
+    "okMapEmail": ("", "_, ok := sessions[raw]\n\t" + _if("!ok", DENY) + "\n\t" + EMAIL, DENIES),
+    "okValidOrSecret": ("", _if("validTok(raw)", SETU, " else if raw == secret {\n\t\t" + SETU + "\n\t} else {\n\t\t" + DENY + "\n\t}") + UNUSED, DENIES),
+    "okBlankStored": ("", BLANK + "valid := tok != nil && tok.Valid\n\t" + _if("!valid", DENY) + UNUSED, DENIES),
+    "validLoops": ("", "\n\t".join(f'for i := 0; i < 2; i++ {{\n\t\tif !validTok(raw + "{i}") {{\n\t\t\tbreak\n\t\t}}\n\t}}' for i in MANY) + UNUSED, OPEN),
+})
 HELPERS = """package main
 
 import "github.com/gin-gonic/gin"
@@ -301,6 +324,10 @@ func lower(s string) string { return s }
 
 func lookupErr(raw string) error { return nil }
 
+var secret = "s"
+var sessions = map[string]string{}
+func extractToken(c *gin.Context) (string, error) { return c.Cookie("s") }
+func validEmail(s string) bool { return s != "" }
 func validTok(s string) bool { return s != "" }
 func keep(b bool) bool { return b }
 func loadPrefs() error { return nil }

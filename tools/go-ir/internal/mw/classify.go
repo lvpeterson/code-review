@@ -182,11 +182,12 @@ type posVal struct {
 // ms: a call in such a branch may have stopped the chain, so nothing further on this path is proven (see stop.go).
 // ei: the errors.Is branches the path went through whose error may still be there (see errMark).
 // ct: a continue was run with a mark, the rest of the loop body is skipped.
+// vv: past a check of the credential that held; a failed validity test is no error after it.
 // vf: past an "if err != nil" on a credential error that always denied.
 // br: a break was run, the rest of the body of this switch, select or loop is skipped.
 type state struct {
-	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, ct, vf bool
-	ei                                                                                                        string
+	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, ct, vv, vf bool
+	ei                                                                                                            string
 }
 
 func (q state) apply(nx, dn, un, wr bool) state {
@@ -231,6 +232,7 @@ type analyzer struct {
 	cassign    map[string][]posVal
 	eassign    map[string][]posVal
 	beside     map[string][]withNames // the names each assignment to a name sets with it
+	setAt      map[string][]setVal    // each assignment to a name, in source order
 	allSet     []setOf                // every assignment
 	marks      []errMark              // see state.ei
 	denyMemo   map[*unit]int
@@ -1163,12 +1165,12 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		a.header(x.Init, x.Cond, x.Post)
 		states = a.lose(states, x.Init, x.Cond, x.Post)
 		states = a.stopped(a.handed(states, x.Init, x.Cond), x.Body)
-		return loopEnd(a.branches(states, x.Body.List))
+		return a.left(loopEnd(a.branches(states, x.Body.List)))
 	case *ast.RangeStmt:
 		a.header(x.X)
 		states = a.lose(states, x.X, &ast.AssignStmt{Lhs: rangeVars(x), TokPos: x.Pos(), Tok: x.Tok})
 		states = a.stopped(a.handed(states, x.X), x.Body)
-		return loopEnd(a.branches(states, x.Body.List))
+		return a.left(loopEnd(a.branches(states, x.Body.List)))
 	case *ast.SwitchStmt:
 		a.header(x.Init, x.Tag)
 		heads := []ast.Node{x.Init, x.Tag}
@@ -1179,11 +1181,11 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 				}
 			}
 		}
-		states = a.handed(a.lose(states, heads...), heads...)
+		states = a.handed(a.ignored(a.lose(states, heads...), x.Init), heads...)
 		return a.cases(x, states, x.Body, x.Tag, !a.switchClean(x), func(cc *ast.CaseClause) bool { return a.caseFails(x, cc) })
 	case *ast.TypeSwitchStmt:
 		a.header(x.Init, x.Assign)
-		states = a.handed(a.lose(states, x.Init, x.Assign), x.Init, x.Assign)
+		states = a.handed(a.ignored(a.lose(states, x.Init, x.Assign), x.Init), x.Init, x.Assign)
 		return a.cases(x, states, x.Body, typeSwitchOperand(x), true, func(*ast.CaseClause) bool { return false })
 	case *ast.SelectStmt:
 		for _, c := range x.Body.List {
@@ -1191,7 +1193,7 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 				states = a.handed(a.lose(states, cc.Comm), cc.Comm)
 			}
 		}
-		return union(noCase(a.branchesX(states, true), true), a.caseStates(states, true, caseBodies(x.Body)...))
+		return a.left(union(noCase(a.branchesX(states, true), true), a.caseStates(states, true, caseBodies(x.Body)...)))
 	case *ast.LabeledStmt:
 		switch x.Stmt.(type) {
 		case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt,
@@ -1630,7 +1632,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	ctext := a.fd.text(s.Cond)
 	reads := a.readsRequest(cond)
 	creds := a.readsCred(cond)
-	hasNe, hasEq := false, false
+	hasNe, hasEq, hasCheck := false, false, false
 	peNe, peEq := false, false
 	neRow, eqRow := true, true // every err variable compared that way is a token parse or session lookup error
 	for _, m := range nilCmps(ctext) {
@@ -1649,6 +1651,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		}
 		if isErr {
 			hasNe, hasEq = hasNe || op == "!=", hasEq || op == "=="
+			hasCheck = hasCheck || (op == "!=" && !a.onlyRead(vname, s.Cond.Pos()))
 			if op == "!=" {
 				neRow = neRow && proof && a.rowErr[vname]
 			} else {
@@ -1696,6 +1699,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	if a.minKind == 2 { // gin: the branch of a c.IsAborted() test that holds is on an aborted path
 		abCons, abOther = a.abortedCond(s.Cond)
 	}
+	ckCons, ckOther := a.checks(s.Cond, true), a.checks(s.Cond, false)
 	var out []state
 	for _, st := range states {
 		base := st
@@ -1703,8 +1707,9 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		ci := base
 		ci.e, ci.ic = st.e || errCons, allCred && absCons
 		ci.ei = a.unmark(st.ei, func(m errMark) bool { return a.clears(m, s.Cond, true, false) })
-		if isCons && !st.vf {
-			ci.ei = a.mark(ci.ei, on, s, s.Body.List)
+		ci.vv = st.vv || ckCons
+		if isCons {
+			ci.ei = a.pathMarks(ci, on, s, s.Body.List)
 		}
 		ci.row = rowCons && !st.x && !st.ms // the proof lives in, or directly after, the if that tests the error
 		ci.eb = st.eb || ci.row
@@ -1718,13 +1723,13 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 			denied = denied && q.d && !q.n
 		}
 		// the other side of a plain err != nil that always denied: the credential was checked
-		io.vf = st.vf || (hasNe && !mixed && denied)
+		io.vf, io.vv = st.vf || (hasCheck && !mixed && denied), st.vv || ckOther
 		io.e, io.ic = st.e || errOther, allCred && absElse
 		io.ei = a.unmark(st.ei, func(m errMark) bool {
 			return a.clears(m, s.Cond, false, denied)
 		})
 		if isOther && !st.vf {
-			io.ei = a.mark(io.ei, on, s, altStmts)
+			io.ei = a.pathMarks(io, on, s, altStmts)
 		}
 		io.row = rowOther && !st.x && !st.ms
 		io.eb = st.eb || io.row
@@ -1732,7 +1737,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		switch alt := s.Else.(type) {
 		case nil:
 			o := st
-			o.e, o.ei, o.vf = io.e, io.ei, io.vf
+			o.e, o.ei, o.vf, o.vv = io.e, io.ei, io.vf, io.vv
 			o.ab = st.ab || abOther
 			o.row, o.eb = io.row, io.eb
 			other = []state{o}
@@ -1818,6 +1823,7 @@ func (a *analyzer) analyze(middleware bool) analysis {
 	// credential tracking: the latest assignment before a use wins
 	a.cassign, a.eassign = map[string][]posVal{}, map[string][]posVal{}
 	a.beside, a.marks, a.allSet = map[string][]withNames{}, nil, nil
+	a.setAt = map[string][]setVal{}
 	eachAssign(work, func(names []string, right []ast.Expr, end token.Pos) {
 		if len(right) == 0 || len(names) == 0 {
 			return
@@ -1828,6 +1834,7 @@ func (a *analyzer) analyze(middleware bool) analysis {
 		single = single && len(right) == 1
 		for i, nm := range names {
 			record(a.cassign, nm, end, cred)
+			a.addSet(nm, setVal{end, i, len(names), right})
 			a.beside[nm] = append(a.beside[nm], withNames{end, names})
 			record(a.eassign, nm, end, cred && single && i == len(names)-1)
 		}
