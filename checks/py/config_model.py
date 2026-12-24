@@ -32,6 +32,7 @@ from checks.py.rulebase import app_modules, call_sites
 _KEY = "_config_model_ctx"
 _MUT = frozenset({"append", "insert", "remove", "extend", "update", "pop", "clear", "sort", "reverse",
                   "add", "discard", "setdefault", "popitem", "__setitem__", "__delitem__", "__iadd__"})
+_LIST_CHANGES = frozenset({"append", "extend", "insert", "remove"})  # computed when straight-line
 _NS_CALLS = ("globals", "locals", "vars")
 _UNREADABLE_SOURCES = ("from_pyfile", "from_envvar", "from_prefixed_env", "from_json", "from_file")
 # where a config source that cannot be read comes from: the deployment, not the project
@@ -276,6 +277,22 @@ def _too_big(x) -> bool:
                 stack.append((k, d + 1))
                 stack.append((e, d + 1))
     return False
+
+
+def _has_placeholder(x) -> bool:
+    if isinstance(x, (list, tuple)):
+        return any(_has_placeholder(e) for e in x)
+    if isinstance(x, dict):
+        return any(_has_placeholder(e) for e in x.values())
+    return is_placeholder(x)
+
+
+def _has_unreadable(x) -> bool:
+    if isinstance(x, (list, tuple)):
+        return any(_has_unreadable(e) for e in x)
+    if isinstance(x, dict):
+        return any(_has_unreadable(e) for e in x.values())
+    return x is UNREADABLE
 
 
 def _soften(v: Value) -> Value:
@@ -2123,6 +2140,8 @@ class _Walk(_Ev):
         self.stack: frozenset = frozenset()
         self.entry_params: dict = {}  # a parameter's value when the function was entered
         self._seen: set = set()  # names whose bindings are being read
+        self.starred: dict = {}  # name -> the value a `from x import *` gave it
+        self._computed: Optional[ast.Call] = None  # a list change whose result `s_expr` binds itself
 
     # -- state --
 
@@ -2378,7 +2397,7 @@ class _Walk(_Ev):
             base = self._callee_payload(recv) if isinstance(recv, (ast.Name, ast.Attribute)) else None
             if isinstance(base, _AppRef) and attr not in _APP_METHODS and self._follow_method(base, attr, c):
                 return
-            if attr in _MUT:
+            if attr in _MUT and c is not self._computed:
                 self.mutated(_root_name(recv), c)
         self._app_args(c)
 
@@ -3616,8 +3635,78 @@ class _Walk(_Ev):
 
     # -- statements --
 
+    def _list_change(self, c) -> Optional[tuple]:
+        """(name, value before, value after) for `NAME.append/extend/insert/remove(...)` as a
+        top-level module statement on a readable list this module owns (built here or brought in by
+        a star import, held under no other name); None where the result is not certain."""
+        if self.kind != "module" or self.inline or self.nest != 1 or self.cond or not isinstance(c, ast.Call):
+            return None
+        f = c.func
+        if not (isinstance(f, ast.Attribute) and f.attr in _LIST_CHANGES and isinstance(f.value, ast.Name)):
+            return None
+        name, args = f.value.id, c.args
+        cur = self.vals.get(name)
+        if cur is None or self._look(name) is not cur or c.keywords or len(args) != (2 if f.attr == "insert" else 1) \
+                or any(isinstance(a, ast.Starred) for a in args):
+            return None
+        # a partial list is computed only when what is missing are environment reads
+        old = cur.value if cur.state == "const" else \
+            cur.full if cur.partial and not _has_unreadable(cur.full) else None
+        if not isinstance(old, list) or (cur.module != self.modname and self.starred.get(name) is not cur) \
+                or any(k != name and v.value is cur.value for k, v in self.vals.items()):
+            return None
+        new = list(old)
+        if f.attr == "extend":
+            if not isinstance(args[0], (ast.List, ast.Tuple)):
+                return None
+            v = self.ev(args[0])
+            items = v.value if v.state == "const" else v.full if v.partial else None
+            if items is None:
+                return None
+            new.extend(items)
+        elif f.attr == "remove":
+            v = self.ev(args[0])
+            if v.state != "const" or v.value not in new:
+                return None
+            new.remove(v.value)
+        else:
+            v = self.ev(args[-1])
+            item = v.value if v.state == "const" else self._slot(v)
+            if f.attr == "append":
+                new.append(item)
+            else:
+                i = self.ev(args[0])
+                literal = isinstance(args[0], (ast.Constant, ast.UnaryOp))
+                if not literal or i.state != "const" or type(i.value) is not int:
+                    return None
+                new.insert(i.value, item)
+        ok = not _has_placeholder(new)
+        out = new if ok else [x for x in new if not _has_placeholder(x)]
+        if len(new) > _MAX_LEN or _too_big(new):
+            return None
+        after = Value("const" if ok else "unknown", out, full=None if ok else new, partial=not ok)
+        return name, cur, after
+
+    def _skipped_changes(self, stmts: list) -> None:
+        """Lists a branch changes in place when it is skipped only on the production assumption
+        (its condition could not be read): the list is not known."""
+        for s in stmts:
+            for n in ast.walk(s):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUT \
+                        and isinstance(n.func.value, ast.Name):
+                    cur = self.vals.get(n.func.value.id)
+                    if cur is not None and (cur.partial or isinstance(cur.value, list)):
+                        self.set(n.func.value.id, self.unk(n))
+
     def s_expr(self, s) -> None:
+        change = self._list_change(s.value)
+        self._computed = s.value if change else None
         self.effects([s.value], s)
+        self._computed = None
+        if change:
+            name, before, after = change
+            if self.vals.get(name) is before:  # nothing else in the statement touched it
+                self.bind(name, after, s.value, s)
 
     def target(self, t, vnode, v: Optional[Value], st) -> None:
         if isinstance(t, ast.Name):
@@ -3761,6 +3850,7 @@ class _Walk(_Ev):
                 return
             for k, v in tmi.exported().items():
                 self.set(k, v)
+                self.starred[k] = v
             if tmi.incomplete or self.cond or "*" in self.ctx.module_taint(tmi.name):
                 self.incomplete = True  # a conditional star import may add or replace names
             return
@@ -3793,6 +3883,8 @@ class _Walk(_Ev):
         t = self._cond(s.test)
         if t is None:
             t = self.prod_value(s.test)
+            if t is not None and self.kind == "module":
+                self._skipped_changes(s.orelse if t else s.body)
         if t is True:
             self.block(s.body)
         elif t is False:

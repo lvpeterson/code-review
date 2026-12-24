@@ -282,9 +282,6 @@ def test_dynamic_write_in_function_makes_names_unknown(tmp_path):
 
 @pytest.mark.parametrize("stmt", [
     "MIDDLEWARE += extra()",
-    "MIDDLEWARE.append('x')",
-    "MIDDLEWARE.insert(0, 'x')",
-    "MIDDLEWARE.remove('a')",
     "MIDDLEWARE.extend(more())",
     "MIDDLEWARE[0] = 'z'",
     "del MIDDLEWARE",
@@ -294,10 +291,78 @@ def test_dynamic_write_in_function_makes_names_unknown(tmp_path):
     "while get():\n    MIDDLEWARE = ['x']",
     "with ctx():\n    MIDDLEWARE = ['x']",
     "if get():\n    MIDDLEWARE = ['x']",
+    "MIDDLEWARE.remove('zz')",
+    "MIDDLEWARE.insert(f(), 'x')",
+    "m = MIDDLEWARE\nm.append('x')",
+    "if DEBUG:\n    MIDDLEWARE.append('x')",
+    "MIDDLEWARE.pop()",
 ])
 def test_mutating_forms_are_unknown_never_const_or_absent(tmp_path, stmt):
     v = settings(tmp_path, {"settings.py": f"MIDDLEWARE = ['a']\n{stmt}\n"})["settings"]
     assert v.get("MIDDLEWARE").state == "unknown", stmt
+
+
+@pytest.mark.parametrize("stmt,expected", [
+    ("MIDDLEWARE.append('x')", ["a", "x"]),
+    ("MIDDLEWARE.insert(0, 'x')", ["x", "a"]),
+    ("MIDDLEWARE.remove('a')", []),
+    ("MIDDLEWARE.insert(-1, 'x')", ["x", "a"]),
+    ("MIDDLEWARE.extend(['x', 'y'])", ["a", "x", "y"]),
+    ("MIDDLEWARE.extend(('x',))", ["a", "x"]),
+    ("MIDDLEWARE.append('x')\nMIDDLEWARE.insert(0, 'y')\nMIDDLEWARE.remove('a')", ["y", "x"]),
+    ("if not DEBUG_OFF:\n    pass\nMIDDLEWARE.append('x')", ["a", "x"]),
+    ("DEBUG = False\nif DEBUG:\n    MIDDLEWARE.append('x')", ["a"]),
+])
+def test_straight_line_list_changes_are_computed(tmp_path, stmt, expected):
+    v = settings(tmp_path, {"settings.py": f"MIDDLEWARE = ['a']\n{stmt}\n"})["settings"].get("MIDDLEWARE")
+    assert v.state == "const" and v.value == expected, stmt
+
+
+def test_list_change_of_a_star_imported_list_is_computed(tmp_path):
+    v = settings(tmp_path, {
+        "base.py": "ALLOWED_HOSTS = []\n",
+        "settings.py": "from base import *\nALLOWED_HOSTS.append('*')\n"})["settings"].get("ALLOWED_HOSTS")
+    assert v.state == "const" and v.value == ["*"]
+
+
+def test_two_modules_changing_the_same_star_imported_list_do_not_affect_each_other(tmp_path):
+    views = settings(tmp_path, {
+        "settings/__init__.py": "",
+        "settings/base.py": "HOSTS = []\n",
+        "settings/staging.py": "from .base import *\nHOSTS.append('a')\n",
+        "settings/production.py": "from .base import *\nHOSTS.append('b')\n"})
+    assert views["settings.staging"].get("HOSTS").value == ["a"]
+    assert views["settings.production"].get("HOSTS").value == ["b"]
+
+
+@pytest.mark.parametrize("stmt", ["MIDDLEWARE.append(os.environ['H'])",
+                                  "MIDDLEWARE.extend([os.environ['H']])"])
+def test_appending_an_environment_read_gives_a_partial_list(tmp_path, stmt):
+    v = settings(tmp_path, {"settings.py": f"import os\nMIDDLEWARE = ['a']\n{stmt}\nMIDDLEWARE.append('z')\n"})["settings"]
+    v = v.get("MIDDLEWARE")
+    assert v.state == "unknown" and v.partial and v.full == ["a", cm.ENV_READ, "z"] and v.value == ["a", "z"]
+
+
+@pytest.mark.parametrize("stmt", [
+    "MIDDLEWARE.extend([*more()])",
+    "MIDDLEWARE.append(*more())",
+    "MIDDLEWARE.insert(True, 'x')",
+    "MIDDLEWARE.clear()",
+    "MIDDLEWARE.sort()",
+    "MIDDLEWARE.reverse()",
+    "del MIDDLEWARE[0]",
+    "L = MIDDLEWARE\nMIDDLEWARE.append('x')",
+    "def f():\n    MIDDLEWARE.append('x')",
+    "for i in x():\n    MIDDLEWARE.append('x')",
+    "try:\n    MIDDLEWARE.append('x')\nexcept Exception:\n    pass",
+    "with ctx():\n    MIDDLEWARE.append('x')",
+    "while get():\n    MIDDLEWARE.append('x')",
+    "DEBUG = True\nif DEBUG:\n    MIDDLEWARE.append('x')",
+    "MIDDLEWARE = build()\nMIDDLEWARE.append('x')",
+])
+def test_other_list_changes_stay_unknown(tmp_path, stmt):
+    v = settings(tmp_path, {"settings.py": f"MIDDLEWARE = ['a']\n{stmt}\n"})["settings"].get("MIDDLEWARE")
+    assert v.state == "unknown", stmt
 
 
 def test_mutation_of_unbound_name_is_unknown_not_absent(tmp_path):

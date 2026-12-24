@@ -914,4 +914,11 @@ def test_ordinary_settings_with_base_dir_logging_and_env_host_are_clean(tmp_path
         LOGGING='{"version": 1, "disable_existing_loggers": False, "handlers": {"file": '
                 '{"class": "logging.FileHandler", "filename": os.path.join(BASE_DIR, "x.log")}}}',
         ALLOWED_HOSTS='["localhost", os.environ["H"]]')
+    source += 'MIDDLEWARE.insert(1, "whitenoise.middleware.WhiteNoiseMiddleware")\n'
     assert mine(scan(tmp_path, source)) == []
+
+
+def test_allowed_hosts_star_appended_to_an_empty_list_is_a_certain_medium(tmp_path):
+    source = src(ALLOWED_HOSTS="[]") + 'ALLOWED_HOSTS.append("*")\n'
+    f = hits(scan(tmp_path, source), "PY-CFG-001", "ALLOWED_HOSTS")
+    assert [(x.severity, x.confidence) for x in f] == [("medium", None)]
