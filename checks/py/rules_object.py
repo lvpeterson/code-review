@@ -88,6 +88,12 @@ _SECRET_STEPS = frozenset({"split", "rsplit", "partition", "replace", "removepre
                            "lstrip", "rstrip", "lower", "upper", "encode", "decode", "hexdigest", "digest",
                            "sha1", "sha256", "sha512", "blake2b", "new", "pbkdf2_hmac"})
 _PRIMARY_KEYS = frozenset({"id", "pk", "sk"})
+# Item attributes that say whose it is, compared without case or underscores.
+_OWNER_COLUMNS = frozenset({"owner", "ownerid", "user", "userid", "tenant", "tenantid", "accountid",
+                            "createdby", "pk", "sk"})
+# A call that does not come back when there is no such row.
+_MUST_FIND = frozenset({"get_object_or_404", "get_list_or_404", "get_or_404", "first_or_404", "one_or_404",
+                        "one", "scalar_one"})
 _EVENT_TRIGGERS = ("s3 event", "sns", "sqs", "eventbridge", "dynamodb stream", "schedule")
 _HTTP_EVENT_KEYS = frozenset({"headers", "body", "queryStringParameters", "pathParameters", "requestContext",
                               "httpMethod", "rawPath"})
@@ -1268,13 +1274,17 @@ class _Run:
         return [a for a in args if REQ in self.marks(frame, a)]
 
     def _written_keys(self, frame, call: ast.Call, item) -> list:
-        """The id entries of the item a `put_item` writes; empty when they cannot all be read."""
+        return [v for _name, v, _sure in self._written_entries(frame, call, item)]
+
+    def _written_entries(self, frame, call: ast.Call, item) -> list:
+        """(name, value, always written) for the id entries of the item a `put_item` writes; empty
+        when they cannot all be read."""
         doc = self._bound(frame, item)
         if isinstance(doc, ast.Dict):
             entries = list(zip(doc.keys, doc.values))
             spread = max((i + 1 for i, (k, _v) in enumerate(entries) if k is None), default=0)
-            keys = [v for k, v in entries[spread:] if _key_name(k) and (_is_id(k.value) or
-                                                                       k.value.lower() in ("pk", "sk", "key"))]
+            keys = [(k.value.lower(), v, True) for k, v in entries[spread:]
+                    if _key_name(k) and (_is_id(k.value) or k.value.lower() in ("pk", "sk", "key"))]
             # After a `**spread`, only a primary key written over it says which item this is.
             if spread and not any(_key_name(k).lower() in _PRIMARY_KEYS for k, _v in entries[spread:] if k):
                 return []
@@ -1311,7 +1321,7 @@ class _Run:
                 if name in _PRIMARY_KEYS and name not in sure:
                     written.setdefault(name, []).append(v)
                     sure.add(name)
-        return [v for values in written.values() for v in values] if sure else []
+        return [(name, v, name in sure) for name, values in written.items() for v in values] if sure else []
 
     def _insert_only(self, frame, statement) -> bool:
         sql = self._sql_text(frame, statement)
@@ -1342,12 +1352,67 @@ class _Run:
             return False
         users = {k.value for k, v in zip(values.keys, values.values)
                  if _key_name(k) and self.user_value(frame, v) == YES}
-        pairs = re.findall(r"(?<![<>!=])=\s*(:\w+)|(:\w+)\s*=", condition.value)
-        return any(a in users or b in users for a, b in pairs)
+        for m in re.finditer(r"([#\w.]+)\s*(?<![<>!=])=\s*(:\w+)|(:\w+)\s*=\s*([#\w.]+)", condition.value):
+            column, value = (m.group(1), m.group(2)) if m.group(1) else (m.group(4), m.group(3))
+            column = self._column(frame, call, column)
+            if value in users and (column is None or self._owner_column(column)):
+                return True
+        return False
+
+    def _column(self, frame, call: ast.Call, name: str) -> Optional[str]:
+        """The attribute an expression string names; "" when it cannot be read, None for a `#name`
+        the call never defines, which the service rejects, so nothing is written."""
+        if not name.startswith("#"):
+            return name
+        kw = {k.arg: k.value for k in call.keywords}
+        if None in kw:
+            return ""
+        if "ExpressionAttributeNames" not in kw:
+            return None
+        names = self._bound(frame, kw["ExpressionAttributeNames"])
+        if not isinstance(names, ast.Dict):
+            return ""
+        return next((_key_name(v) for k, v in zip(names.keys, names.values) if _key_name(k) == name), "")
+
+    def _owner_column(self, column: str) -> bool:
+        return column.replace("_", "").lower() in _OWNER_COLUMNS
+
+    def _new_item_only(self, frame, call: ast.Call, item) -> bool:
+        """`attribute_not_exists(<key>)`: the put is refused when the key is already taken."""
+        kw = {k.arg: k.value for k in call.keywords if k.arg}
+        condition = kw.get("ConditionExpression")
+        if condition is None:
+            return False
+        condition = self._bound(frame, condition)
+        columns: list = []
+        if isinstance(condition, ast.Constant) and isinstance(condition.value, str):
+            if re.search(r"(?i)\b(or|not)\b", condition.value):
+                return False
+            columns = [self._column(frame, call, n)
+                       for n in re.findall(r"\battribute_not_exists\s*\(\s*([#\w.]+)\s*\)", condition.value)]
+        elif isinstance(condition, ast.Call) and _leaf(condition) == "not_exists" \
+                and isinstance(condition.func, ast.Attribute):
+            columns = [_attr_name(condition.func.value)]
+        ids = [_key_name(k) for k in getattr(self._bound(frame, item), "keys", ()) if _is_id(_key_name(k))]
+        # A column that is not the key is absent from other items too.
+        return any(c.lower() in _PRIMARY_KEYS or ids == [c] for c in columns if c)
+
+    def _put_scoped(self, frame, call: ast.Call, item) -> bool:
+        """A put replaces whatever holds the key: the key itself must be the user's, or the
+        condition must keep it off another user's item."""
+        keys: dict = {}  # primary key name -> whether every value written to it is the user
+        for name, v, sure in self._written_entries(frame, call, item):
+            if name in _PRIMARY_KEYS:
+                keys[name] = keys.get(name, True) and sure and self.user_value(frame, v) == YES
+        if any(keys.values()):
+            return True
+        return self._condition_scoped(frame, call) or self._new_item_only(frame, call, item)
 
     def scoped_access(self, frame, call: ast.Call, args: list) -> bool:
         """The key or condition of the call pins it to the user's own items."""
         leaf = _leaf(call)
+        if leaf == "put_item":
+            return self._put_scoped(frame, call, args[0])
         if leaf in _DYNAMO_KEYS:
             return self._user_entry(frame, args[0]) or leaf != "get_item" and self._condition_scoped(frame, call)
         if leaf == "query":
@@ -1368,6 +1433,7 @@ class _Run:
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
             return self._key_condition(frame, node.left) or self._key_condition(frame, node.right)
         return isinstance(node, ast.Call) and _leaf(node) in ("eq", "begins_with") and len(node.args) == 1 \
+            and isinstance(node.func, ast.Attribute) and self._owner_column(_attr_name(node.func.value)) \
             and self.user_value(frame, node.args[0]) == YES
 
     def _sql_scoped(self, frame, statement, parameters) -> bool:
@@ -1561,7 +1627,8 @@ class _Run:
             pairs = [(k.arg, k.value) for k in call.keywords if k.arg and k.arg not in _NOT_KEY_KW]
             pairs += [p for a in call.args for p in self._equalities(frame, a)]
             for column, value in pairs:
-                if not extended and self.claim(frame, value, set()) or self._parent_key(site, column, value):
+                if not extended and self.claim(frame, value, set()) or self._parent_key(site, column, value) \
+                        or self._parent_id(site, column, value):
                     return True
         return False
 
@@ -1579,6 +1646,70 @@ class _Run:
         relation = {w.lower() for w in pyauth._NAME_SEGMENT.findall(name)}
         return bool(relation) and (relation <= words or relation == {"parent"}) \
             and self._owned_object(site, value)
+
+    def _parent_id(self, site, column: str, value) -> bool:
+        """`order_id=order_id`, where that id already loaded an `Order` of the user's and the
+        request could not go on without it."""
+        rel = re.fullmatch(r"(\w+?)_{1,2}(?:id|pk)", column)
+        if rel is None or not isinstance(value, ast.Name):
+            return False
+        frame, fn = site.frame, site.frame.fn.node
+        shape = _shape(self.project, fn)
+        args = fn.args
+        param = value.id in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}
+        stores = sum(isinstance(n, ast.Name) and n.id == value.id and not isinstance(n.ctx, ast.Load)
+                     for n in ast.walk(fn))
+        if stores + param > 1 or value.id in shape.changed:  # not one value for both queries
+            return False
+        relation = [w.lower() for w in pyauth._NAME_SEGMENT.findall(rel.group(1))]
+        for parent in self.flow.loads:
+            if parent.frame is not frame or parent.id == site.id or parent.implicit \
+                    or not isinstance(parent.node, ast.Call) or parent.id in self._judging \
+                    or [w.lower() for w in pyauth._NAME_SEGMENT.findall(parent.model)] != relation:
+                continue
+            top = self.chain_top(shape, parent.node)
+            st = shape.statement(top)
+            if not isinstance(st, (ast.Assign, ast.AnnAssign, ast.Expr)) or st.value is not top \
+                    or id(site.node) not in _walk_all(shape.following(st)) \
+                    or not self._must_find(top) or not self._loads_by_id(parent, top, value.id):
+                continue
+            self._judging.add(site.id)
+            try:
+                owned = self.ownership(parent) == OWNED
+            finally:
+                self._judging.discard(site.id)
+                self.mark = f"load:{site.id}"
+            if owned and (parent.id not in self.guarded or _behind(self.guarded[parent.id], frame, site.node)):
+                return True
+        return False
+
+    def _must_find(self, top) -> bool:
+        call = _strip_await(top)
+        if not isinstance(call, ast.Call):
+            return False
+        return _leaf(call) in _MUST_FIND or _leaf(call) == "get" and any(
+            isinstance(n, ast.Attribute) and n.attr == "objects" for n in ast.walk(call.func))
+
+    def _loads_by_id(self, parent, top, name: str) -> bool:
+        """The parent's query asks for the row whose own id is `name`."""
+        def named(v) -> bool:
+            return isinstance(v, ast.Name) and v.id == name
+
+        for call in ast.walk(top):
+            if not isinstance(call, ast.Call) or _leaf(call) not in _CONDITION_STEPS:
+                continue
+            if _leaf(call) == "get_or_404" and len(call.args) == 1 and named(call.args[0]):
+                return True
+            if any(k.arg in ("pk", "id") and named(k.value) for k in call.keywords):
+                return True
+            for n in (x for a in call.args for x in ast.walk(a) if isinstance(x, ast.Compare)):
+                for column, v in ((n.left, n.comparators[0]), (n.comparators[0], n.left)):
+                    if isinstance(column, ast.Attribute) and column.attr in ("id", "pk") and named(v) \
+                            and dotted(column.value).rpartition(".")[2] == parent.model \
+                            and len(n.ops) == 1 and isinstance(n.ops[0], ast.Eq) \
+                            and any(x is n for _c, x in self._key_values(call)):
+                        return True
+        return False
 
     def login_lookup(self, site) -> bool:
         """Every value the client puts in this key is a login or reset credential, matched against
@@ -1818,6 +1949,11 @@ def _passed(frame, name: str) -> list:
     if name in pos and pos.index(name) < len(frame.call.args):
         passed.append(frame.call.args[pos.index(name)])
     return passed
+
+
+def _attr_name(node) -> str:
+    """The column of `Attr('owner')` or `Key('pk')`."""
+    return _key_name(node.args[0]) if isinstance(node, ast.Call) and len(node.args) == 1 else ""
 
 
 def _key_name(node) -> str:

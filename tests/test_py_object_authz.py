@@ -1250,3 +1250,101 @@ def test_filter_that_is_not_an_owned_parent_is_reported(tmp_path, body):
     line = 1 + next(i for i, text in enumerate(files["views.py"].splitlines()) if "item = " in text)
     f = _check(tmp_path, "django", files)
     assert line in [x.line for x in _authz(f)], [(x.line, x.title) for x in _authz(f)]
+
+
+# -- fix round 3: put_item replaces whatever item holds the key ------------------
+
+
+def _write(tmp_path, call):
+    return _authz(run(tmp_path, _lambda(_SUB_BODY + call + "\nreturn {'statusCode': 204}"), "lambda"))
+
+
+@pytest.mark.parametrize("call", [
+    "table.put_item(Item={'id': body['id'], 'owner': sub})",
+    "table.put_item(Item={'id': body['id'], 'user_id': sub})",
+    "item = {'id': body['id'], 'owner': sub}\ntable.put_item(Item=item)",
+    "table.put_item(Item={'id': body['id'], 'owner': sub}, ConditionExpression='attribute_not_exists(owner)')",
+    "table.put_item(Item={'id': body['id'], 'owner_id': sub}, "
+    "ConditionExpression='attribute_not_exists(owner_id)')",
+    "table.put_item(Item={'id': body['id'], 'owner': sub}, "
+    "ConditionExpression='attribute_not_exists(id) OR v = :v', ExpressionAttributeValues={':v': 1})",
+], ids=["owner", "user_id", "via_name", "not_exists_other", "not_exists_owner_id", "not_exists_or"])
+def test_lambda_put_item_under_a_client_key_is_review(tmp_path, call):
+    assert [(x.severity, x.confidence) for x in _write(tmp_path, call)] == [("medium", "REVIEW")]
+
+
+@pytest.mark.parametrize("call", [
+    "table.put_item(Item={'pk': sub, 'sk': body['id'], 't': body['t']})",
+    "table.put_item(Item={'id': body['id'], 'owner': sub}, ConditionExpression='attribute_not_exists(id)')",
+    "table.put_item(Item={'note_id': body['id'], 'owner': sub}, "
+    "ConditionExpression='attribute_not_exists(#k)', ExpressionAttributeNames={'#k': 'note_id'})",
+    "table.put_item(Item={'id': body['id'], 'owner': sub}, ConditionExpression=Attr('id').not_exists())",
+    "table.put_item(Item={'id': body['id'], 't': body['t']}, ConditionExpression=Attr('owner').eq(sub))",
+    "table.put_item(Item={'id': str(uuid.uuid4()), 'owner': sub, 't': body['t']})",
+], ids=["partition_is_user", "not_exists", "not_exists_named", "attr_not_exists", "owner_condition",
+        "server_id"])
+def test_lambda_put_item_that_cannot_take_another_item_is_clean(tmp_path, call):
+    assert not _write(tmp_path, call)
+
+
+# -- fix round 3: only an owner column scopes a condition ------------------------
+
+_UPDATE = "table.update_item(Key={'id': body['id']}, UpdateExpression='SET t = :t', "
+
+
+@pytest.mark.parametrize("call", [
+    _UPDATE + "ConditionExpression='last_editor = :o', ExpressionAttributeValues={':t': 1, ':o': sub})",
+    _UPDATE + "ConditionExpression=Attr('last_editor').eq(sub))",
+    _UPDATE + "ConditionExpression='#o = :o', ExpressionAttributeNames={'#o': 'last_editor'}, "
+    "ExpressionAttributeValues={':t': 1, ':o': sub})",
+    _UPDATE + "ConditionExpression='meta.owner = :o', ExpressionAttributeValues={':t': 1, ':o': sub})",
+    "table.query(KeyConditionExpression=Key('pk').eq(body['id']) & Key('editor').eq(sub))",
+], ids=["string", "attr", "named", "nested", "key"])
+def test_lambda_condition_on_another_column_is_review(tmp_path, call):
+    assert [x.confidence for x in _write(tmp_path, call)] == ["REVIEW"]
+
+
+@pytest.mark.parametrize("call", [
+    _UPDATE + "ConditionExpression='#o = :o', ExpressionAttributeNames={'#o': 'owner'}, "
+    "ExpressionAttributeValues={':t': 1, ':o': sub})",
+    _UPDATE + "ConditionExpression=':o = userId', ExpressionAttributeValues={':t': 1, ':o': sub})",
+    _UPDATE + "ConditionExpression=Attr('tenant_id').eq(sub))",
+], ids=["named", "reversed", "attr"])
+def test_lambda_condition_on_an_owner_column_is_clean(tmp_path, call):
+    assert not _write(tmp_path, call)
+
+
+# -- fix round 3: the id that loaded an owned parent -----------------------------
+
+_BY_PARENT_ID = "item = Item.objects.get(pk=item_id, order_id=order_id)\n"
+
+
+@pytest.mark.parametrize("parent", [
+    *_PARENTS.values(),
+    "order = Order.objects.get(pk=order_id, owner=request.user)\n",
+], ids=[*_PARENTS, "manager_get"])
+def test_filter_by_the_id_of_an_owned_parent_is_owned(tmp_path, parent):
+    _clean(tmp_path, "django", _child(parent + _BY_PARENT_ID + "return JsonResponse(item.data)"))
+
+
+@pytest.mark.parametrize("body", [
+    "order = get_object_or_404(Order, pk=order_id)\n" + _BY_PARENT_ID,
+    "order = Order.objects.filter(pk=order_id, owner=request.user).first()\n" + _BY_PARENT_ID,
+    "if request.GET.get('x'):\n    order = get_object_or_404(Order, pk=order_id, owner=request.user)\n"
+    + _BY_PARENT_ID,
+    "try:\n    order = get_object_or_404(Order, pk=order_id, owner=request.user)\nexcept Exception:\n"
+    "    pass\n" + _BY_PARENT_ID,
+    _PARENTS["scoped_parent"] + "order_id = request.GET['o']\n" + _BY_PARENT_ID,
+    _PARENTS["scoped_parent"] + "for order_id in request.GET.getlist('o'):\n    " + _BY_PARENT_ID,
+    "order = get_object_or_404(Order, number=order_id, owner=request.user)\n" + _BY_PARENT_ID,
+    _PARENTS["scoped_parent"] + "item = Item.objects.get(pk=item_id, shop_id=order_id)\n",
+    "line = get_object_or_404(OrderLine, pk=order_id, owner=request.user)\n" + _BY_PARENT_ID,
+    "order = get_object_or_404(Order, pk=order_id)\n" + _BY_PARENT_ID +
+    "if order.owner != request.user:\n    raise PermissionDenied\n",
+], ids=["unowned", "may_be_none", "branch", "swallowed", "rebound", "loop", "other_key", "other_column",
+        "other_model", "checked_after"])
+def test_filter_by_an_id_that_owns_nothing_is_reported(tmp_path, body):
+    files = _child(body + "return JsonResponse(item.data)")
+    line = 1 + next(i for i, text in enumerate(files["views.py"].splitlines()) if "item = " in text)
+    f = _check(tmp_path, "django", files)
+    assert line in [x.line for x in _authz(f)], [(x.line, x.title) for x in _authz(f)]
