@@ -555,3 +555,51 @@ def test_old_debug_reach_in_a_test_file_is_review(tmp_path):
                extra={"tests/conftest.py": "from app import app\napp.run(debug=True)\napp.debug = True\n"})
     assert sorted((f.file, f.severity, f.confidence) for f in hits(fs, "CONFIG-001")) == [
         ("app.py", "medium", None), ("tests/conftest.py", "low", "REVIEW"), ("tests/conftest.py", "low", "REVIEW")]
+
+
+TALISMAN = "from flask import session\nfrom flask_talisman import Talisman\n"
+
+
+@pytest.mark.parametrize("call,secure,httponly", [
+    ("Talisman(app)", [], []),
+    ("t = Talisman()\nt.init_app(app)", [], []),
+    ("def setup(app):\n    Talisman(app)", [], []),
+    ("Talisman(app, session_cookie_secure=False)", [MED], []),
+    ("Talisman(app, session_cookie_http_only=False)", [], [MED]),
+    ("from x import f\nTalisman(app, session_cookie_secure=f, session_cookie_http_only=f)", [R_LOW], [R_LOW]),
+    ("from x import o\nTalisman(app, **o)", [R_LOW], [R_LOW]),
+    ("from x import f\nif f:\n    Talisman(app)", [R_LOW], []),
+    ("if app.debug:\n    Talisman(app)", [MED], []),
+    ("t = Talisman()", [MED], []),
+    ("app.config['SESSION_COOKIE_SECURE'] = False\nTalisman(app)", [MED], []),
+])
+def test_talisman_cookie_defaults(tmp_path, call, secure, httponly):
+    fs = flask(tmp_path, f"{TALISMAN}{call}\n")
+    assert (sig(fs, "AUTH-006", "SECURE"), sig(fs, "AUTH-006", "HTTPONLY")) == (secure, httponly)
+
+
+def test_talisman_covers_only_its_own_app(tmp_path):
+    body = TALISMAN + "other = Flask('o')\nTalisman(other)\n"
+    fs = flask(tmp_path, body)
+    assert [f.line for f in hits(fs, "AUTH-006", "SECURE")] == [4]
+
+
+FORM = ("from flask_wtf import FlaskForm\nfrom flask_wtf.file import FileField\n"
+        "from wtforms import MultipleFileField, StringField\n")
+VIEW = "@app.route('/u', methods=['POST'])\ndef u():\n    f = {}()\n    return 'x'\n"
+
+
+@pytest.mark.parametrize("cls,want", [
+    ("class F(FlaskForm):\n    doc = FileField()\n", [MED]),
+    ("class F(FlaskForm):\n    docs = MultipleFileField()\n", [MED]),
+    ("class Base(FlaskForm):\n    doc = FileField()\nclass F(Base):\n    pass\n", [MED]),
+    ("class F(FlaskForm):\n    name = StringField()\n", []),
+])
+def test_file_field_form_counts_as_upload(tmp_path, cls, want):
+    assert sig(flask(tmp_path, FORM + cls + VIEW.format("F")), "PY-RES-002") == want
+
+
+def test_file_field_form_from_another_module(tmp_path):
+    body = "import forms\n" + VIEW.format("forms.F")
+    fs = flask(tmp_path, body, extra={"forms.py": FORM + "class F(FlaskForm):\n    doc = FileField()\n"})
+    assert sig(fs, "PY-RES-002") == [MED]

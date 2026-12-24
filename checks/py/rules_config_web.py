@@ -853,6 +853,62 @@ _COOKIE_ROWS = (
 )
 
 
+# the session cookie settings flask-talisman turns on itself, and the argument that stops it
+_TALISMAN_COOKIE = {"SESSION_COOKIE_SECURE": "session_cookie_secure",
+                    "SESSION_COOKIE_HTTPONLY": "session_cookie_http_only"}
+
+
+def _every_run(project: PyProject, site, apps: list) -> bool:
+    """False when the call sits under a condition, a loop or a `try` in its module."""
+    for n in ast.walk(project.module(site.module).pf.tree):
+        if isinstance(n, ast.If) and _guard_value(project, site.module, n.test, apps) is True:
+            branches = n.orelse  # the body always runs in production
+        elif isinstance(n, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.IfExp, ast.BoolOp)):
+            branches = [n]
+        else:
+            continue
+        if any(x is site.call for b in branches for x in ast.walk(b)):
+            return False
+    return True
+
+
+def _talisman_apps(project: PyProject, site, pair, apps: list) -> list:
+    """The apps a Talisman call is positively about: the one its argument names, or the only app
+    when the argument is a parameter or an app-like name. An instance never given an app covers none."""
+    if pair is None:
+        return []
+    module, node = pair
+    d = _dotted(node)
+    q = project.qualify(module, d) if d else ""
+    found = [a for a in apps if d and (q == f"{a.module}.{a.name}" or (a.module == module and a.name == d))]
+    if found or len(apps) != 1:
+        return found
+    return apps if d and (_is_app_node(node, apps) or _is_param(project.module(module), d)) else []
+
+
+def _talisman_cookie(project: PyProject, app, apps: list, arg: str) -> Optional[tuple]:
+    """(state, site) for what the Talisman calls on `app` do to one session cookie flag: `on`,
+    `unsure` (unreadable), `maybe` (on, but only under a condition) or `off`; None without one."""
+    every = _all_apps(project)
+    found: dict = {}
+    for s, opts, splat, target in _instance_sites(project, "flask_talisman.Talisman"):
+        if _guarded(project, s, every) or app not in _talisman_apps(project, s, target or opts.get("app"), apps):
+            continue
+        pair = opts.get(arg)
+        if pair is None:
+            state = "unsure" if splat or len(s.call.args) > 1 else "on"
+        else:
+            v = _read(project, pair)
+            if v.state == "const":
+                state = "on" if v.value else "off"
+            else:
+                state = "on" if v.state == "env" and not v.optional else "unsure"
+        if state != "off" and not _every_run(project, s, every):
+            state = "maybe" if state == "on" else "unsure"
+        found.setdefault(state, s)
+    return next(((x, found[x]) for x in ("on", "unsure", "maybe", "off") if x in found), None)
+
+
 def _flask_settings(project: PyProject, routes: list, framework: str) -> list:
     rep = _WebReport(any_api(routes))
     apps = cm.flask_apps(project)
@@ -866,6 +922,19 @@ def _flask_settings(project: PyProject, routes: list, framework: str) -> list:
 
         for name, severity, title, text, bad, none_bad, missing_bad in _COOKIE_ROWS:
             hit = _scalar(view, name, bad, none_bad=none_bad, missing_bad=missing_bad and session)
+            talisman = None
+            if name in _TALISMAN_COOKIE and view.get(name).state == "absent":
+                talisman = _talisman_cookie(project, app, apps, _TALISMAN_COOKIE[name])
+            if talisman is not None:
+                state, s = talisman
+                if state == "on" or (state == "maybe" and hit is None):
+                    continue
+                how = {"off": f"Talisman({_TALISMAN_COOKIE[name]}=False) leaves {name} unset.",
+                       "unsure": f"{name} is not set and Talisman's {_TALISMAN_COOKIE[name]} could not be read.",
+                       "maybe": f"{name} is not set and Talisman, which sets it, only runs under a condition."}[state]
+                rep.at(_rel(project, s.module), s.call.lineno, "AUTH-006", severity,
+                       state != "off" or not app.complete, title, f"{how} {text}", name)
+                continue
             if hit is None:
                 continue
             kind, v, review = hit
@@ -910,29 +979,62 @@ def _has_splat(project: PyProject, file: str, line: int) -> bool:
 # -- PY-RES-002 and PY-ERR-004 ----------------------------------------------------------------------
 
 
-def _reads_files(project: PyProject, module: str, node) -> bool:
-    return any(isinstance(n, ast.Attribute) and n.attr == "files"
-               and _dotted_q(project, module, n) == "flask.request.files" for n in ast.walk(node))
+_FLASK_FORMS = frozenset({"flask_wtf.FlaskForm", "flask_wtf.form.FlaskForm", "flask_wtf.Form"})
+_FILE_FIELDS = frozenset({"FileField", "MultipleFileField"})
+
+
+def _form_traits(project: PyProject, sym, seen: set) -> tuple:
+    """(is a FlaskForm, has a file field) for a project class, its project bases included."""
+    if sym is None or sym.kind != "class" or id(sym.node) in seen:
+        return False, False
+    seen.add(id(sym.node))
+    form = files = False
+    for st in sym.node.body:
+        if isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
+            for n in ast.walk(st.value):
+                if isinstance(n, ast.Call) and _dotted(n.func).rsplit(".", 1)[-1] in _FILE_FIELDS:
+                    q = _dotted_q(project, sym.module, n.func)
+                    files = files or "." not in q or q.startswith(("flask_wtf.", "wtforms."))
+    for base in sym.node.bases:
+        if _dotted_q(project, sym.module, base) in _FLASK_FORMS:
+            form = True
+            continue
+        d = _dotted(base)
+        f, x = _form_traits(project, project.resolve(sym.module, d) if d else None, seen)
+        form, files = form or f, files or x
+    return form, files
+
+
+def _file_reads(project: PyProject, module: str, node) -> list:
+    """The nodes that read uploaded files: `request.files`, or a Flask-WTF form with a file field
+    being built, which reads them itself."""
+    out: list = []
+    for n in ast.walk(node):
+        if isinstance(n, ast.Attribute) and n.attr == "files" \
+                and _dotted_q(project, module, n) == "flask.request.files":
+            out.append(n)
+        elif isinstance(n, ast.Call):
+            d = _dotted(n.func)
+            if d and all(_form_traits(project, project.resolve(module, d), set())):
+                out.append(n)
+    return out
 
 
 def _upload_apps(project: PyProject, routes: list, apps: list) -> list:
-    """The apps with a handler that reads `request.files`; all of them when a read cannot be
+    """The apps with a handler that reads uploaded files; all of them when a read cannot be
     tied to a route."""
-    readers = [m for m in app_modules(project) if _reads_files(project, m.name, m.pf.tree)]
-    if not readers:
+    reads = [n for m in app_modules(project) for n in _file_reads(project, m.name, m.pf.tree)]
+    if not reads:
         return []
     found: list = []
     covered: set = set()
     for route in routes:
         for sym in _closure(project, route):
-            if _reads_files(project, sym.module, sym.node):
+            if _file_reads(project, sym.module, sym.node):
                 covered.update(id(n) for n in ast.walk(sym.node))
                 found += [a for a in _route_apps(route, apps) if a not in found]
-    for m in readers:
-        for n in ast.walk(m.pf.tree):
-            if isinstance(n, ast.Attribute) and n.attr == "files" and id(n) not in covered \
-                    and _dotted_q(project, m.name, n) == "flask.request.files":
-                return apps
+    if any(id(n) not in covered for n in reads):
+        return apps
     return found
 
 
@@ -949,7 +1051,7 @@ def _upload_limit(project: PyProject, routes: list, framework: str) -> list:
         kind, v, review = hit
         at = (v.file, v.line) if v.state != "absent" and v.file and v.line else (app.file, app.line)
         rep.at(at[0], at[1], "PY-RES-002", "medium", review, title,
-               "A handler reads request.files and MAX_CONTENT_LENGTH is not set to a limit"
+               "A handler reads uploaded files and MAX_CONTENT_LENGTH is not set to a limit"
                + (" (it could not be read)." if review else "."), "MAX_CONTENT_LENGTH")
     return rep.findings()
 
