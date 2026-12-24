@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import re
+import string
 from dataclasses import replace
 from typing import Optional
 
@@ -1062,6 +1063,11 @@ def session_fixation(project: PyProject) -> list:
 
 _SECRET_SEGMENTS = {"token", "secret", "signature", "hmac", "digest", "apikey", "csrf", "otp"}
 _NOT_VALUE = {"type", "name", "id", "count", "len", "status"}
+# these describe a secret only as the last segment: `valid_token` is still a token
+_NOT_VALUE_LAST = {"length", "size", "version", "valid", "expires", "expiry", "ttl", "kind", "use", "method"}
+_CURSOR = {"next", "page", "continuation", "cursor", "sync"}  # before `token`: pagination, not a secret
+_WORD = re.compile(r"^[a-z][a-z_-]{0,19}$")
+_CAPWORDS = re.compile(r"^[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*$")
 _PASS_THROUGH = {"encode", "decode", "strip", "lower", "upper", "hex"}
 
 
@@ -1100,12 +1106,33 @@ def _operand(project: PyProject, tree: _Tree, module: str, node, depth: int = 0)
 
 def _secret_name(name: str) -> bool:
     segs = _segs(name)
+    segs = [s for i, s in enumerate(segs) if not (s == "token" and i and segs[i - 1] in _CURSOR)]
     return bool(_SECRET_SEGMENTS & set(segs)) or ("api", "key") in zip(segs, segs[1:])
+
+
+def _not_value(name: str) -> bool:
+    segs = [s for s in _segs(name) if not s.isdigit()]
+    return bool(_NOT_VALUE & set(segs)) or bool(segs) and segs[-1] in _NOT_VALUE_LAST
+
+
+def _fixed_word(node) -> bool:
+    """A protocol word, a punctuation mark, or a class or Enum member: not a secret to guess."""
+    if isinstance(node, ast.Constant):
+        v = node.value
+        return isinstance(v, str) and (bool(_WORD.match(v)) or len(v) == 1 and v in string.punctuation)
+    if isinstance(node, ast.Name):
+        name = node.id if _CAPWORDS.match(node.id) else ""
+    elif isinstance(node, ast.Attribute):
+        owner = _dotted(node.value).rsplit(".", 1)[-1]
+        name = node.attr if _CAPWORDS.match(owner) else ""
+    else:
+        return False
+    return bool(name) and not _secret_name(name) and not {"key", "password", "passwd", "pwd"} & set(_segs(name))
 
 
 def _secret_operand(project: PyProject, tree: _Tree, module: str, node, depth: int = 0) -> bool:
     name = _operand(project, tree, module, node)
-    if _NOT_VALUE & set(_segs(name)):
+    if _not_value(name):
         return False
     if _secret_name(name):
         return True
@@ -1152,7 +1179,8 @@ def timing_compare(project: PyProject) -> list:
                     and isinstance(node.ops[0], (ast.Eq, ast.NotEq))):
                 continue
             sides = [node.left, node.comparators[0]]
-            if any(_presence(s) or _NOT_VALUE & set(_segs(_operand(project, tree, mod.name, s))) for s in sides):
+            if any(_presence(s) or _fixed_word(s) or _not_value(_operand(project, tree, mod.name, s))
+                   for s in sides):
                 continue
             if any(isinstance(s, ast.Call) and _dotted(s.func).endswith("compare_digest") for s in sides):
                 continue
