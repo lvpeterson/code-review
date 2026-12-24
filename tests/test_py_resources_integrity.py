@@ -706,7 +706,7 @@ FLANKED = [r"^(\s*,\s*)*$", r"(?:\s*;\s*)+x", r"^(\w+,\w+)*$", r"(?:-*=-*)*$"]
 
 @pytest.mark.parametrize("pattern", LINEAR)
 def test_redos_linear_alternation(pattern):
-    assert R.catastrophic(pattern) is False
+    assert R.catastrophic(pattern) in (False, "low")  # clean only where the plain check said so
 
 
 @pytest.mark.parametrize("pattern", AMBIGUOUS + FLANKED)
@@ -722,6 +722,40 @@ def test_redos_separated_iteration(pattern):
 
 def test_redos_flanked_separator_on_request_data(tmp_path):
     assert verdict(view(tmp_path, r"re.match(r'^(\s*,\s*)*$', request.form['q'])", "PY-RES-004", "import re\n")) == "yes"
+
+
+# variable parts beside or around the alternation: it never clears or downgrades these
+BESIDE = [r"^(?:\s*(?:and\s*|or\s*))*$", r"^(?:\s*(?:,\s*|;x))*$", r"^(?:(?:ax*|b)x*)*$",
+          r"^(?:(?:and\s*|or\s*)\s*)*$", r"^(?:(?:,\s*|;)\s*)*$", r"^(?:\s*(?:\w+\s*=|;\s*))*$",
+          r"^(?:\s*(?:,\s*|\|\s*))*$", r"^(\s*,\s*)*$", r"^(?:x*(?:ax*|b))*$", r"^(?:(?:a|bx*)x*y?)*$",
+          r"^(?:(?:a|bc)x?x?)*$", r"^(?:\s*(?:--[a-z]+\s*|-[a-z]))*$", r"^(?:\s*(?:#[^\n]*|,\s*))*$",
+          r"^(?:(?:(?:and\s*|or\s*))*\s*)*$",
+          r"^(?:(?:a,\s*|\s*;b))*$"]
+
+
+def on_request(tmp_path, pattern):
+    body = 're.match(P, request.args["q"])'
+    return view(tmp_path, body, "PY-RES-004", "import re\nP = %r\n" % pattern)
+
+
+@pytest.mark.parametrize("pattern", BESIDE)
+def test_redos_variable_part_beside_alternation(tmp_path, pattern):
+    found = on_request(tmp_path, pattern)
+    assert verdict(found) == "yes"
+    assert [f.severity for f in found] == ["medium"]
+
+
+@pytest.mark.parametrize("pattern", LINEAR)
+def test_redos_alternation_alone_is_review_low(tmp_path, pattern):
+    found = on_request(tmp_path, pattern)
+    assert verdict(found) == "REVIEW"
+    assert [f.severity for f in found] == ["low"]
+
+
+@pytest.mark.parametrize("flag", ["re.RegexFlag.IGNORECASE", "re.RegexFlag.X"])
+def test_redos_regexflag_members_are_read(tmp_path, flag):
+    body = "re.match(r'^[a-z]+$', request.form['q'], %s)" % flag
+    assert verdict(view(tmp_path, body, "PY-RES-004", "import re\n")) == "no"
 
 
 @pytest.mark.parametrize("pattern", ["(a|a)*" * 1000, "(?:" + "[a-z]|" * 3000 + "a)+", "(a+)" * 4000,

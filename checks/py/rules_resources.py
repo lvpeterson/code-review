@@ -462,6 +462,8 @@ _POSSESSIVE = getattr(_sre, "POSSESSIVE_REPEAT", None)
 _ATOMIC = getattr(_sre, "ATOMIC_GROUP", None)
 _BIG = 10
 _MAX_PAIRS = 200  # distinct variable parts compared across iterations
+_BUDGET = 2_000_000
+LOW = "low"  # `catastrophic`: bad only by the plain check, and only for a repeated alternation
 _CHARS = (_sre.LITERAL, _sre.NOT_LITERAL, _sre.ANY, _sre.IN, _sre.RANGE, _sre.CATEGORY)
 
 _CATEGORY = {
@@ -480,7 +482,8 @@ class _Regex:
         self.ignore = bool(self.tree.state.flags & re.IGNORECASE)
         self.sample = frozenset(range(128)) | frozenset(map(ord, pattern)) | {0xE9, 0x661, 0xA0}
         self.cache: dict = {}
-        self.budget = 2_000_000
+        self.budget = _BUDGET
+        self.linear = False  # set only while `picked` reads an alternation
         self.doubtful = 0  # alternations whose alternative is not picked by the first character
 
     def chars(self, op, arg) -> frozenset:
@@ -568,10 +571,9 @@ class _Regex:
             return None
         return None
 
-    def branch(self, alternatives, out: list) -> None:
-        # each alternative element by element, so that what ends a variable part can be seen
+    def parse(self, alternatives) -> list:
+        """Each alternative element by element, so that what ends a variable part can be seen."""
         parsed: list = []
-        doubtful = self.doubtful
         for b in alternatives:
             elements = list(b)
             while len(elements) == 1 and elements[0][0] is _sre.SUBPATTERN:
@@ -582,14 +584,37 @@ class _Regex:
                 self.scan([element], got)
                 items.append(got)
             parsed.append(items)
-        branches = [[x for got in items for x in got] for items in parsed]
+        return parsed
+
+    def picked(self, alternatives) -> Optional[frozenset]:
+        """The starting characters of an alternation whose first character picks the alternative
+        and whose variable parts all end inside it; None otherwise."""
+        linear, self.linear = self.linear, True
+        doubtful = self.doubtful
+        parsed = self.parse(alternatives)
         starts = [self.first(b) for b in alternatives]
+        self.linear = linear
         if doubtful == self.doubtful and None not in starts and _disjoint(starts):
             every_start = frozenset().union(*starts)
             if all(self.ends(items, every_start) for items in parsed):
-                out.append((True, every_start))  # the first character picks the alternative
+                return every_start
+        return None
+
+    def alternation_only(self, seq) -> bool:
+        """The whole body of a repeat is one such alternation, with nothing beside it."""
+        elements = list(seq)
+        while len(elements) == 1 and elements[0][0] is _sre.SUBPATTERN and not elements[0][1][1]:
+            elements = list(elements[0][1][3])
+        return len(elements) == 1 and elements[0][0] is _sre.BRANCH and self.picked(elements[0][1][1]) is not None
+
+    def branch(self, alternatives, out: list) -> None:
+        if self.linear:  # an alternation inside the one `picked` is reading
+            start = self.picked(alternatives)
+            if start is not None:
+                out.append((True, start))
                 return
-        self.doubtful += 1
+            self.doubtful += 1
+        branches = [[x for got in items for x in got] for items in self.parse(alternatives)]
         out.extend(x for b in branches for x in b if not x[0])
         every = frozenset().union(*(c for b in branches for _m, c in b))
         needed = [[c for m, c in b if m] for b in branches]
@@ -627,7 +652,32 @@ class _Regex:
                     return False
         return True
 
-    def flanked(self, items: list) -> bool:
+    def laid_out(self, seq) -> list:
+        """One iteration with each alternative of an alternation in its place, parts in order:
+        `branch` sums an alternation up and loses where its variable parts sit."""
+        def flat(part):
+            for op, arg in part:
+                if op is _sre.SUBPATTERN:
+                    yield from flat(arg[3])
+                else:
+                    yield op, arg
+
+        elements = list(flat(seq))
+        out: list = []
+        for i, (op, arg) in enumerate(elements):
+            if op is _sre.BRANCH:
+                before: list = []
+                after: list = []
+                self.scan(elements[:i], before)
+                self.scan(elements[i + 1:], after)
+                for b in arg[1]:
+                    items: list = []
+                    self.scan(b, items)
+                    self.spend(len(before) + len(after))
+                    out.append(before + items + after)
+        return out
+
+    def flanked(self, *iterations) -> bool:
         """A variable part at the end of one iteration and one at the start of the next can share
         characters, with nothing mandatory between them that stops it: `(\\s*,\\s*)*`."""
         def sides(seq) -> set:
@@ -642,7 +692,8 @@ class _Regex:
                     found.add((chars, seen))
             return found
 
-        lead, trail = sides(items), sides(reversed(items))
+        lead = set().union(*(sides(items) for items in iterations))
+        trail = set().union(*(sides(reversed(items)) for items in iterations))
         if len(lead) > _MAX_PAIRS or len(trail) > _MAX_PAIRS:
             raise RecursionError
         for end, after in trail:
@@ -654,38 +705,55 @@ class _Regex:
                         return True
         return False
 
-    def walk(self, seq) -> bool:
+    def repeated(self, sub) -> bool:
+        """One iteration of an unbounded repeat can be read in more than one way."""
+        items: list = []
+        self.scan(sub, items)
+        mandatory = {c for m, c in items if m}
+        for v in {c for m, c in items if not m}:
+            self.spend(len(mandatory))
+            if v and not any(not (m & v) for m in mandatory):
+                return True
+        if self.flanked(items):
+            return True
+        laid = self.laid_out(sub)
+        return bool(laid) and self.flanked(*laid)
+
+    def walk(self, seq, lenient: bool = False) -> bool:
+        """`lenient` passes over a repeat of nothing but an alternation that `picked` accepts."""
         for op, arg in seq:
             if op in _REPEATS:
                 low, high, sub = arg
-                if high >= _BIG:
-                    items: list = []
-                    self.scan(sub, items)
-                    mandatory = {c for m, c in items if m}
-                    for v in {c for m, c in items if not m}:
-                        self.spend(len(mandatory))
-                        if v and not any(not (m & v) for m in mandatory):
-                            return True
-                    if self.flanked(items):
-                        return True
-                if self.walk(sub):
+                if high >= _BIG and not (lenient and self.alternation_only(sub)) and self.repeated(sub):
+                    return True
+                if self.walk(sub, lenient):
                     return True
             elif op is _sre.SUBPATTERN:
-                if self.walk(arg[3]):
+                if self.walk(arg[3], lenient):
                     return True
             elif op is _sre.BRANCH:
-                if any(self.walk(b) for b in arg[1]):
+                if any(self.walk(b, lenient) for b in arg[1]):
                     return True
             elif op is _ATOMIC:
-                if self.walk(arg):
+                if self.walk(arg, lenient):
                     return True
             elif _POSSESSIVE is not None and op is _POSSESSIVE:
-                if self.walk(arg[2]):
+                if self.walk(arg[2], lenient):
                     return True
             elif op in (_sre.ASSERT, _sre.ASSERT_NOT):
-                if self.walk(arg[1]):
+                if self.walk(arg[1], lenient):
                     return True
         return False
+
+    def judge(self):
+        """True, False, or LOW. The lenient walk only ever lowers a True; it never clears."""
+        if not self.walk(self.tree):
+            return False
+        self.budget = _BUDGET
+        try:
+            return True if self.walk(self.tree, lenient=True) else LOW
+        except (RecursionError, OverflowError):
+            return True
 
 
 def _disjoint(sets: list) -> bool:
@@ -697,16 +765,16 @@ def _disjoint(sets: list) -> bool:
     return True
 
 
-def catastrophic(pattern, flags: int = 0) -> Optional[bool]:
-    """True when the pattern has a nested quantifier that can backtrack exponentially; None when
-    it cannot be judged (too large to analyse). Parsed only, never run."""
+def catastrophic(pattern, flags: int = 0):
+    """True when the pattern has a nested quantifier that can backtrack exponentially; LOW when the
+    only ambiguity is a repeated alternation whose alternatives start differently; None when it
+    cannot be judged (too large to analyse). Parsed only, never run."""
     if isinstance(pattern, bytes):
         pattern = pattern.decode("latin-1")
     if len(pattern) > _MAX_PATTERN:
         return None
     try:
-        r = _Regex(pattern, flags)
-        return r.walk(r.tree)
+        return _Regex(pattern, flags).judge()
     except re.error:
         return False
     except (RecursionError, OverflowError):
@@ -730,7 +798,7 @@ def _flag_value(project: PyProject, module: str, node, depth: int = 0) -> Option
     if isinstance(node, (ast.Name, ast.Attribute)):
         q = _lib(project, module, node)
         if q.startswith("re."):
-            flag = getattr(re, q[3:], None)
+            flag = getattr(re, q[3:].removeprefix("RegexFlag."), None)
             return int(flag) if isinstance(flag, re.RegexFlag) else None
     if isinstance(node, ast.Name) and depth < 3:
         values = [x for x in _tree(project, module).bindings(node) if x is not node]
@@ -754,7 +822,7 @@ def _with_flags(project: PyProject, module: str, call: ast.Call, leaf: str) -> l
     return [(v.value, flags)]
 
 
-def _judge(pattern, flags: Optional[int]) -> Optional[bool]:
+def _judge(pattern, flags: Optional[int]):
     """`catastrophic`, where flags that cannot be read leave anything not already bad unjudged."""
     if flags is None:
         return True if catastrophic(pattern) is True else None
@@ -808,7 +876,8 @@ def _regex(project: PyProject, units) -> list:
                 verdicts = [judged[p] for p in patterns]
                 if not any(v is not False for v in verdicts) or not unit.request(frame, subject):
                     continue
-                hits.add(unit, module, call.lineno, "PY-RES-004", "medium",
+                low = True not in verdicts and None not in verdicts
+                hits.add(unit, module, call.lineno, "PY-RES-004", "low" if low else "medium",
                          "Regular expression with nested quantifiers runs on request data",
                          "A nested quantifier can take exponential time on a crafted string and stall the "
                          "worker. Rewrite the pattern so each character can only match one way, use atomic "
