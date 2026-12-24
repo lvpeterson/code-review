@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import functools
 import re
 from types import SimpleNamespace
 from typing import Optional
@@ -134,6 +135,34 @@ class _Shape:
                 return False
         return False
 
+    @functools.cached_property
+    def bindings(self) -> dict:
+        """name -> its `_bindings_of`, for every name of the function, in one walk."""
+        out: dict = {}
+        for n in ast.walk(self.fn):
+            if isinstance(n, ast.Assign):
+                for t in n.targets:
+                    if isinstance(t, ast.Name):
+                        out.setdefault(t.id, []).append((n, n.value))
+                        continue
+                    for name in {x.id for x in ast.walk(t) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}:
+                        out.setdefault(name, []).append((n, None))
+            elif isinstance(n, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and isinstance(n.target, ast.Name):
+                out.setdefault(n.target.id, []).append((n, None if isinstance(n, ast.AugAssign) else n.value))
+        return out
+
+    @functools.cached_property
+    def changed(self) -> frozenset:
+        """Names that hold more than what they were bound to: `name[k] = v`, `name.a = v`,
+        `name.update(v)`."""
+        out: set = set()
+        for n in ast.walk(self.fn):
+            if isinstance(n, (ast.Subscript, ast.Attribute)) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                out.add(dotted(n.value))
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in vf._MUTATORS:
+                out.add(dotted(n.func.value))
+        return frozenset(out)
+
 
 def _shape(project: PyProject, fn: ast.AST) -> _Shape:
     cache = project.__dict__.setdefault("_shapes", {})
@@ -158,19 +187,7 @@ def _strip_await(node):
 
 def _bindings_of(shape: _Shape, name: str) -> list:
     """(statement, value) for every plain binding of `name`; None for any other kind of binding."""
-    out: list = []
-    for n in ast.walk(shape.fn):
-        if isinstance(n, ast.Assign):
-            for t in n.targets:
-                if isinstance(t, ast.Name) and t.id == name:
-                    out.append((n, n.value))
-                elif any(isinstance(x, ast.Name) and x.id == name and isinstance(x.ctx, ast.Store)
-                         for x in ast.walk(t)):
-                    out.append((n, None))
-        elif isinstance(n, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and isinstance(n.target, ast.Name) \
-                and n.target.id == name:
-            out.append((n, None if isinstance(n, ast.AugAssign) else n.value))
-    return out
+    return list(shape.bindings.get(name, ()))
 
 
 # -- evidence contexts -------------------------------------------------------------
@@ -641,6 +658,7 @@ class _Run:
             if f.caller is not None and f.call is not None:
                 self.children.setdefault((id(f.caller), id(f.call)), []).append(f)
         self._marks: dict = {}
+        self._claims: dict = {}
         self.mark = ""
         self._ctxs: dict = {}
         self._keys: dict = {}  # load mark -> `load_keys`
@@ -670,6 +688,15 @@ class _Run:
 
     def claim(self, frame, node, seen: set) -> bool:
         """`node` is what a verifier returned, or is read from it: nothing the client can choose."""
+        if seen:  # inside another claim: a name met again counts, so the answer is not kept
+            return self._claim(frame, node, seen)
+        key = (id(frame), id(node))
+        hit = self._claims.get(key)
+        if hit is None:
+            hit = self._claims[key] = (self._claim(frame, node, seen), node)
+        return hit[0]
+
+    def _claim(self, frame, node, seen: set) -> bool:
         node = _strip_await(node)
         if isinstance(node, ast.Name):
             key = (id(frame), node.id)
@@ -677,7 +704,7 @@ class _Run:
                 return True
             seen.add(key)
             args = getattr(frame.fn.node, "args", None)
-            if args is None or any(_changes(n, node.id) for n in ast.walk(frame.fn.node)):
+            if args is None or node.id in _shape(self.project, frame.fn.node).changed:
                 return False
             binds = [v for _s, v in _bindings_of(_shape(self.project, frame.fn.node), node.id)
                      if not isinstance(v, ast.Constant)]
@@ -765,7 +792,7 @@ class _Run:
                     continue
                 if isinstance(e, ast.Name):
                     bound = len(_bindings_of(_shape(self.project, frame.fn.node), e.id)) + (e.id in params)
-                    if bound > 1 or any(_changes(n, e.id) for n in ast.walk(frame.fn.node)):
+                    if bound > 1 or e.id in _shape(self.project, frame.fn.node).changed:
                         continue
                     if e.id in params and frame.call is not None and not pyentry._is_depends(frame.call):
                         up += _passed(frame, e.id)
@@ -1210,7 +1237,7 @@ class _Run:
         if isinstance(node, ast.Name):
             binds = _bindings_of(_shape(self.project, frame.fn.node), node.id)
             if len(binds) == 1 and binds[0][1] is not None \
-                    and not any(_changes(n, node.id) for n in ast.walk(frame.fn.node)):
+                    and node.id not in _shape(self.project, frame.fn.node).changed:
                 return binds[0][1]
         return node
 
@@ -1729,7 +1756,7 @@ class _Run:
         binds = _bindings_of(_shape(self.project, frame.fn.node), node.id)
         out = min((_NO if v is None else self._from_credential(frame, v, seen, secret) for _s, v in binds),
                   default=_CLEAN)
-        if out == _NO or any(_changes(n, node.id) for n in ast.walk(frame.fn.node)):
+        if out == _NO or node.id in _shape(self.project, frame.fn.node).changed:
             return _NO
         if param:
             return min(out, self._param_from_credential(frame, node.id, seen, secret))
@@ -1759,14 +1786,6 @@ class _Run:
                 return _NO
             out = min(out, *(self._returns_credential(k, seen, secret) for k in kids))
         return out
-
-
-def _changes(node: ast.AST, name: str) -> bool:
-    """`name[k] = v`, `name.a = v` or `name.update(v)`: it holds more than what it was bound to."""
-    if isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(node.ctx, (ast.Store, ast.Del)):
-        return dotted(node.value) == name
-    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
-        and node.func.attr in vf._MUTATORS and dotted(node.func.value) == name
 
 
 def _is_secret_column(name: str) -> bool:
