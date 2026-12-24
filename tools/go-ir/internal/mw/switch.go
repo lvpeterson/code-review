@@ -26,8 +26,7 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 		body    []ast.Stmt
 		err, pe bool // an error is certain here
 		clear   bool
-		is      bool // ... only an errors.Is says so
-		later   bool // ... and a later test decides
+		on      map[string]bool // errors that only an errors.Is speaks of
 	}
 	var list []clause
 	var left errSides // what is known when no clause so far matched
@@ -44,8 +43,15 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 		} else {
 			e := a.clauseErr(tag, cc, body.Lbrace)
 			cl.err, cl.pe, cl.clear = e.in || left.after, left.pe, e.clear
-			cl.is = e.isIn || left.isAfter
-			cl.later = a.allSettled(e.on, s, cl.body) && a.allSettled(left.on, s, cl.body)
+			cl.on = map[string]bool{}
+			for n := range left.on {
+				cl.on[n] = true
+			}
+			for n := range e.on {
+				if e.isIn {
+					cl.on[n] = true
+				}
+			}
 			left.after, left.pe, left.isAfter = left.after || e.after, left.pe || e.pe, left.isAfter || e.isAfter
 			if e.isAfter {
 				for n := range e.on {
@@ -55,25 +61,66 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 		}
 		list = append(list, cl)
 	}
+	// showsNil: name is nil where clause i runs (len(list) or the default: where no other clause does)
+	showsNil := func(i int, name string) bool {
+		if tag != nil && a.fd.text(unparenExpr(tag)) != "true" {
+			if i == len(list) || len(list[i].cc.List) == 0 || a.fd.text(unparenExpr(tag)) != name {
+				return false
+			}
+			for _, e := range list[i].cc.List {
+				if a.fd.text(e) != "nil" {
+					return false
+				}
+			}
+			return true
+		}
+		before := list
+		if i < len(list) && len(list[i].cc.List) > 0 {
+			before = list[:i]
+			all := true
+			for _, e := range list[i].cc.List {
+				all = all && a.nilWhen(e, true, name)
+			}
+			if all {
+				return true
+			}
+		}
+		for _, cl := range before {
+			for _, e := range cl.cc.List {
+				if a.nilWhen(e, false, name) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	none := a.branchesX(states, poison)
 	if deflt >= 0 { // runs when no clause matches, wherever it is written
 		d := &list[deflt]
-		d.err, d.pe, d.is, d.later = left.after, left.pe, left.isAfter, a.allSettled(left.on, s, d.cc.Body)
+		d.err, d.pe, d.on = left.after, left.pe, left.on
 	} else {
-		rest := left.isAfter && !a.allSettled(left.on, s, nil)
-		none = mapStates(none, func(q state) state { q.e = q.e || left.after || (rest && !q.vf); return q })
+		none = mapStates(none, func(q state) state {
+			q.e = q.e || left.after
+			q.ei = a.unmark(q.ei, func(m errMark) bool { return showsNil(len(list), m.name) })
+			if !q.vf && !left.after {
+				q.ei = a.mark(q.ei, left.on, s, nil)
+			}
+			return q
+		})
 	}
 	out := noCase(none, deflt >= 0)
-	for _, cl := range list {
+	for i, cl := range list {
 		failed := fails(cl.cc) || cl.pe
 		for _, st := range states {
 			in := st
 			in.pe = st.pe || (failed && !cl.clear)
-			is := cl.is && !(cl.err && !cl.clear) && !st.vf
-			in.e = st.e || (cl.err && !cl.clear) || (is && !cl.later)
-			in.ei = st.ei || (is && cl.later)
+			err := cl.err && !cl.clear
+			in.e = st.e || err
+			in.ei = a.unmark(st.ei, func(m errMark) bool { return showsNil(i, m.name) })
+			if !err && !st.vf {
+				in.ei = a.mark(in.ei, cl.on, s, cl.body)
+			}
 			for _, q := range a.caseStates([]state{in}, poison, cl.body) {
-				q = leftBranch(q, st)
 				q.pe = st.pe
 				out = addState(out, q)
 			}

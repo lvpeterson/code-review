@@ -620,19 +620,23 @@ vocabulary later rules reuse.
 - `errors.Is(err, X)` and `errors.As(err, &x)` on the error of a credential check are true only on an error, so in an `if` or a
   `switch` case the branch where one is true is an error branch; with `!` in front it is the other branch, or the code
   after the switch (every error but X was denied, X goes on). No proof either: the finding is medium `REVIEW`. The variable may have any name.
-  When the same error is compared with nil later on that path, or a value the branch put in place is tested (`tok, err = refresh()`),
-  that later test decides. After an `if err != nil` that denied, an `errors.Is` on a later lookup marks nothing (no entry in
+  The mark stays on the path until the code shows that the error is nil (`if err != nil { deny }`, `switch err { case nil: }`), or
+  a value that came with the error, replaced in the branch, is tested for being empty and denied. A path that reaches next
+  with the mark, or on which the error is set to something else outside the branch, is the finding. In the branch
+  `err = refresh(raw)` counts as a new check. After an `if err != nil` that denied, an `errors.Is` on a later lookup marks nothing (no entry in
   a revocation list is the good answer). `golang.org/x/xerrors` and `github.com/pkg/errors` are read too.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
   - silent: a parse or session error assigned to `_`; `nil != err`; only some errors denied
     (`if errors.Is(err, X) { deny }`, then next for all others); an `errors.Is` whose first argument is not a plain variable (`st.err`), or whose
-    result is kept in a variable first; a second lookup error that only logs under `errors.Is` after a check that denied; a switch on a value made from the error (`switch err != nil { case true: }`,
+    result is kept in a variable first; a second lookup error that only logs under `errors.Is` after a check that denied; an error replaced
+    under `errors.Is` by another call made with the credential (`err = logExpired(raw)`, which looks like a refresh); a switch on a value made from the error (`switch err != nil { case true: }`,
     `switch status.Code(err)`); an error of another name (`failure != nil`), a looked-up user (`user == nil`) or `ok` (`case false:`)
     in a `switch` that only logs; the same for an all-lowercase name that only starts with `err` (`errtoken`) or ends in `errs` (`jwterrs`); an `else if err != nil`
     that only logs after a branch with its own `err := ...`; a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
     name after a header check.
-  - verify by hand (medium): an `if` or `switch` that only logs the error, followed by a check that does deny it.
+  - verify by hand (medium): an `if` or `switch` that only logs the error, followed by a check that does deny it; an
+    `errors.Is` on the error of one lookup (a cache miss) that only logs, before the right check of another error.
   - verify by hand (GO-AUTHZ-001 reports the route): the same lookup with no header check; a middleware whose only other deny uses status 400; a middleware held in a package variable of
     another package.
   - verify by hand (medium `REVIEW`): an inline key function that assigns its own `err`; `err != nil && !dev`; an unrelated

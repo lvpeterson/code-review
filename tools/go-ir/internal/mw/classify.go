@@ -180,20 +180,21 @@ type posVal struct {
 // one that called a local closure or stored method value that aborts. pe: the innermost branch tests an error (any
 // error, not only a credential one). eb: inside the branch of a lookup error (or past an if whose other side left);
 // ms: a call in such a branch may have stopped the chain, so nothing further on this path is proven (see stop.go).
-// ei: in a branch of errors.Is on an error that a later test decides (see settled).
+// ei: the errors.Is branches the path went through whose error may still be there (see errMark).
 // vf: past an "if err != nil" on a credential error that always denied.
 // br: a break was run, the rest of the body of this switch, select or loop is skipped.
 type state struct {
-	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, ei, vf bool
+	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, vf bool
+	ei                                                                                                    string
 }
 
 func (q state) apply(nx, dn, un, wr bool) state {
 	if wr && !q.w {
-		q.w, q.wc, q.we, q.wrow = true, q.c, q.e || q.ei, q.row
+		q.w, q.wc, q.we, q.wrow = true, q.c, q.e || q.ei != "", q.row
 	}
 	if dn && !q.n {
 		if !q.db {
-			q.dc, q.de, q.drow = q.c, q.e || q.ei, q.row
+			q.dc, q.de, q.drow = q.c, q.e || q.ei != "", q.row
 		}
 		q.db = true
 	}
@@ -203,6 +204,7 @@ func (q state) apply(nx, dn, un, wr bool) state {
 	if dn && !q.d {
 		q.k = q.ic && !q.x
 	}
+	q.e = q.e || (nx && q.ei != "")
 	q.n, q.d = q.n || nx, q.d || dn
 	return q
 }
@@ -217,28 +219,30 @@ type analyzer struct {
 	info    *types.Info
 	imports map[string]string
 	// work is the function whose body is walked: the middleware, or the literal a factory returns.
-	work    ast.Node
+	work ast.Node
 
-	proofOnly bool // set by mayStop: the standard library, which cannot abort gin, may get the context
+	proofOnly bool            // set by mayStop: the standard library, which cannot abort gin, may get the context
 	holders   map[string]bool // variables made from the gin context, read once (see heldNames)
 
-	forms    []nextForm
-	ctxNames map[string]bool
-	tainted  map[string]bool
-	cassign  map[string][]posVal
-	eassign  map[string][]posVal
-	denyMemo map[*unit]int
-	exits    []state
-	exitAt   []token.Pos // source position of each exit (the return, or the end of the body)
-	prog     *load.Program
+	forms      []nextForm
+	ctxNames   map[string]bool
+	tainted    map[string]bool
+	cassign    map[string][]posVal
+	eassign    map[string][]posVal
+	beside     map[string][]withNames // the names each assignment to a name sets with it
+	marks      []errMark              // see state.ei
+	denyMemo   map[*unit]int
+	exits      []state
+	exitAt     []token.Pos // source position of each exit (the return, or the end of the body)
+	prog       *load.Program
 	unmodelled string
-	minKind    int // 2 in a gin middleware (aborts only), else 1
+	minKind    int  // 2 in a gin middleware (aborts only), else 1
 	ginBody    bool // the analysed body takes the gin context itself (not a factory that returns a handler)
 	failReturn bool // a return without Abort on a failed credential check or an error branch
-	byp      struct{ open, openRow, through, writer bool }
-	rowAt    map[string][]token.Pos // name -> end of each assignment to it (source order)
-	ctlAt    []token.Pos            // start of every if, switch, select and loop in the analysed function
-	rowErr   map[string]bool // err variable name -> every assignment to it is a single token parse or session lookup call
+	byp        struct{ open, openRow, through, writer bool }
+	rowAt      map[string][]token.Pos // name -> end of each assignment to it (source order)
+	ctlAt      []token.Pos            // start of every if, switch, select and loop in the analysed function
+	rowErr     map[string]bool        // err variable name -> every assignment to it is a single token parse or session lookup call
 }
 
 func newAnalyzer(body *ast.BlockStmt, fn *types.Func, pkg *packages.Package, prog *load.Program,
@@ -653,7 +657,6 @@ func (a *analyzer) fakeAbort(call *ast.CallExpr, fd *fileData, info *types.Info)
 func (a *analyzer) isWriter(call *ast.CallExpr) bool {
 	return a.minKind == 2 && a.denyKind(call, a.fd, a.info) == 1
 }
-
 
 func (a *analyzer) denyValue(sel *ast.SelectorExpr) bool {
 	id, ok := sel.X.(*ast.Ident)
@@ -1156,10 +1159,12 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		return a.block(x.List, states)
 	case *ast.ForStmt:
 		a.header(x.Init, x.Cond, x.Post)
+		states = a.lose(states, x.Init, x.Cond, x.Post)
 		states = a.stopped(a.handed(states, x.Init, x.Cond), x.Body)
 		return a.branches(states, x.Body.List)
 	case *ast.RangeStmt:
 		a.header(x.X)
+		states = a.lose(states, x.X, &ast.AssignStmt{Lhs: rangeVars(x), TokPos: x.Pos(), Tok: x.Tok})
 		states = a.stopped(a.handed(states, x.X), x.Body)
 		return a.branches(states, x.Body.List)
 	case *ast.SwitchStmt:
@@ -1172,16 +1177,16 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 				}
 			}
 		}
-		states = a.handed(states, heads...)
+		states = a.handed(a.lose(states, heads...), heads...)
 		return a.cases(x, states, x.Body, x.Tag, !a.switchClean(x), func(cc *ast.CaseClause) bool { return a.caseFails(x, cc) })
 	case *ast.TypeSwitchStmt:
 		a.header(x.Init, x.Assign)
-		states = a.handed(states, x.Init, x.Assign)
+		states = a.handed(a.lose(states, x.Init, x.Assign), x.Init, x.Assign)
 		return a.cases(x, states, x.Body, typeSwitchOperand(x), true, func(*ast.CaseClause) bool { return false })
 	case *ast.SelectStmt:
 		for _, c := range x.Body.List {
 			if cc, ok := c.(*ast.CommClause); ok && cc.Comm != nil {
-				states = a.handed(states, cc.Comm)
+				states = a.handed(a.lose(states, cc.Comm), cc.Comm)
 			}
 		}
 		return union(noCase(a.branchesX(states, true), true), a.caseStates(states, true, caseBodies(x.Body)...))
@@ -1207,7 +1212,7 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 				}
 			}
 			a.noteExit(q)
-			q.e = q.e || q.ei
+			q.e = q.e || q.ei != ""
 			a.exits = append(a.exits, q)
 			a.exitAt = append(a.exitAt, x.Pos())
 		}
@@ -1218,6 +1223,13 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 	if jump || (a.minKind == 2 && (dn || un)) {
 		states = mapStates(states, func(q state) state { q.row = false; return q })
 	}
+	if jump {
+		var done bool
+		if states, done = a.jump(b, states); done {
+			return states
+		}
+	}
+	states = a.lose(states, s)
 	if jump && b.Tok == token.BREAK && b.Label == nil {
 		return mapStates(states, func(q state) state { q.br = true; return q })
 	}
@@ -1672,8 +1684,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	} else if s.Else != nil {
 		altStmts = []ast.Stmt{s.Else}
 	}
-	laterCons := isCons && a.allSettled(on, s, s.Body.List)
-	laterOther := isOther && a.allSettled(on, s, altStmts)
+	states = a.lose(states, s.Cond)
 	rowCons := hasNe && neRow && !(hasEq && mixed)
 	rowOther := hasEq && eqRow && !(hasNe && mixed)
 	allCred, absCons, absElse := a.condInfo(s.Cond, reads)
@@ -1687,9 +1698,11 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		base := st
 		base.g, base.c, base.x = st.g || reads, st.c || creds, st.x || !allCred
 		ci := base
-		isC, isO := isCons && !st.vf, isOther && !st.vf
-		ci.e, ci.ic = st.e || errCons || (isC && !laterCons), allCred && absCons
-		ci.ei = st.ei || (isC && laterCons)
+		ci.e, ci.ic = st.e || errCons, allCred && absCons
+		ci.ei = a.unmark(st.ei, func(m errMark) bool { return a.nilWhen(s.Cond, true, m.name) })
+		if isCons && !st.vf {
+			ci.ei = a.mark(ci.ei, on, s, s.Body.List)
+		}
 		ci.row = rowCons && !st.x && !st.ms // the proof lives in, or directly after, the if that tests the error
 		ci.eb = st.eb || ci.row
 		io := base
@@ -1697,16 +1710,19 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		ci.pe, io.pe = peNe, peEq
 		exits := len(a.exits)
 		cons := a.block(s.Body.List, []state{ci})
-		if hasNe && !mixed && len(cons) == 0 && len(a.exits) > exits {
-			// the other side of a plain err != nil that always denied: the credential was checked
-			io.vf = true
-			for _, q := range a.exits[exits:] {
-				io.vf = io.vf && q.d && !q.n
-			}
-			io.vf = io.vf || st.vf
+		denied := len(cons) == 0 && len(a.exits) > exits
+		for _, q := range a.exits[exits:] {
+			denied = denied && q.d && !q.n
 		}
-		io.e, io.ic = st.e || errOther || (isO && !laterOther), allCred && absElse
-		io.ei = st.ei || (isO && laterOther)
+		// the other side of a plain err != nil that always denied: the credential was checked
+		io.vf = st.vf || (hasNe && !mixed && denied)
+		io.e, io.ic = st.e || errOther, allCred && absElse
+		io.ei = a.unmark(st.ei, func(m errMark) bool {
+			return a.nilWhen(s.Cond, false, m.name) || (denied && a.emptyTest(s.Cond, m.fresh))
+		})
+		if isOther && !st.vf {
+			io.ei = a.mark(io.ei, on, s, altStmts)
+		}
 		io.row = rowOther && !st.x && !st.ms
 		io.eb = st.eb || io.row
 		var other []state
@@ -1725,7 +1741,6 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		// when one side never leaves the if, the rest of the block belongs to the other side
 		for _, side := range []struct{ in, alt []state }{{cons, other}, {other, cons}} {
 			for _, q := range side.in {
-				q = leftBranch(q, st)
 				q.ic, q.x, q.pe = st.ic, st.x, st.pe
 				q.eb = st.eb || (q.eb && len(side.alt) == 0)
 				out = addState(out, q)
@@ -1799,6 +1814,7 @@ func (a *analyzer) analyze(middleware bool) analysis {
 
 	// credential tracking: the latest assignment before a use wins
 	a.cassign, a.eassign = map[string][]posVal{}, map[string][]posVal{}
+	a.beside, a.marks = map[string][]withNames{}, nil
 	eachAssign(work, func(names []string, right []ast.Expr, end token.Pos) {
 		if len(right) == 0 || len(names) == 0 {
 			return
@@ -1808,6 +1824,7 @@ func (a *analyzer) analyze(middleware bool) analysis {
 		single = single && len(right) == 1
 		for i, nm := range names {
 			record(a.cassign, nm, end, cred)
+			a.beside[nm] = append(a.beside[nm], withNames{end, names})
 			record(a.eassign, nm, end, cred && single && i == len(names)-1)
 		}
 	})
@@ -1820,6 +1837,7 @@ func (a *analyzer) analyze(middleware bool) analysis {
 	for _, st := range ends {
 		a.noteExit(st) // explicit next only: an implicit next follows an abort
 		q := st
+		q.e = st.e || st.ei != ""
 		q.n = st.n || (implicitNext && !st.d && !st.ab && !st.ca)
 		q.hr = st.hr || (st.ca && !st.n && !st.d && !st.ab)
 		a.exits = append(a.exits, q)
@@ -1952,4 +1970,14 @@ func exprKey(e ast.Expr) string {
 		return id.Name
 	}
 	return types.ExprString(e)
+}
+
+func rangeVars(x *ast.RangeStmt) []ast.Expr {
+	var out []ast.Expr
+	for _, e := range []ast.Expr{x.Key, x.Value} {
+		if e != nil {
+			out = append(out, e)
+		}
+	}
+	return out
 }

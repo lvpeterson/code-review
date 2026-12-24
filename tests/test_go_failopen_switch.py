@@ -197,6 +197,40 @@ GIN_IS.update({
     "swIsGroup": ("", _sw("", ('case !(raw == "x" || ' + IS + ")", DENY)) + NEXT, OPEN),
     "okIsInCall": ("", _if('lower(raw) == "x" && c.GetBool(lower(raw))', LOG) + "\n\t" + OKERR, DENIES),
 })
+DENYIF = _if("err != nil", DENY)
+SKIPS = "skip := false\n\t" + _if(IS, "skip = true") + "\n\t"
+AGAIN = '_, err = jwt.Parse("x", kf)'
+GIN_IS.update({
+    # the later test does not decide: it only logs, tests another value, or this path does not get to it
+    "isMsgLog": ('msg := ""', _if(IS, "msg = err.Error()") + "\n\t" + _if('msg != ""', "log.Println(msg)") + NEXT, OPEN),
+    "isLaterLog": ("", _if(IS, LOG) + "\n\t" + _if("err != nil", "log.Println(err)") + NEXT, OPEN),
+    "isAudit": ("", _if(IS, "aerr := loadPrefs()\n\t\t" + _if("aerr != nil", DENY)) + NEXT, OPEN),
+    "isBreak": ("", "for i := 0; i < 2; i++ {\n\t\t" + _if(IS, "break") + "\n\t\t" + DENYIF + "\n\t}" + NEXT, OPEN),
+    "isContinue": ("", "for i := 0; i < 2; i++ {\n\t\t" + _if(IS, "continue") + "\n\t\t" + DENYIF + "\n\t}" + NEXT, OPEN),
+    "isSwContinue": ("", "for i := 0; i < 2; i++ {\n\t\t" + _sw("", ("case " + IS, "continue")) + "\n\t\t" + DENYIF + "\n\t}" + NEXT, OPEN),
+    "isGoto": ("", _if(IS, "goto done") + "\n\t" + DENYIF + "\ndone:" + NEXT, OPEN),
+    "isFlagElse": ("", SKIPS + _if("skip", LOG, " else if err != nil {\n\t\t" + DENY + "\n\t}") + NEXT, OPEN),
+    "isFlagSw": ("", SKIPS + _sw("", ("case skip", LOG), ("case err != nil", DENY)) + NEXT, OPEN),
+    "isFlagNext": ("", SKIPS + _if("skip", "c.Next()\n\t\treturn") + "\n\t" + OKERR, OPEN),
+    "isNextIn": ("", _if(IS, "c.Next()") + "\n\t" + OKERR, OPEN),
+    # the error is replaced where the later test cannot tell
+    "isNestNil": ("", _if(IS, LOG) + "\n\t" + _if('raw != "x"', "err = nil") + "\n\t" + OKERR, OPEN),
+    "isNestNew": ("", _if(IS, LOG) + "\n\t" + _if('raw != "x"', AGAIN) + "\n\t" + OKERR, OPEN),
+    "isBlockNew": ("", _if(IS, LOG) + "\n\t{\n\t\t" + AGAIN + "\n\t}\n\t" + OKERR, OPEN),
+    "isNilPair": ('msg := ""', _if(IS, 'err, msg = nil, "a"') + "\n\tlog.Println(msg)\n\t" + OKERR, OPEN),
+    "isShadowNew": ("", _if(IS, "err := loadPrefs()\n\t\tlog.Println(err)") + "\n\t" + AGAIN + "\n\t" + OKERR, OPEN),
+    "isClosureNil": ("", _if(IS, "func() { err = nil }()") + "\n\t" + OKERR, OPEN),
+    "isInCall": ("", _if("keep(" + IS + ")", LOG) + NEXT, OPEN),
+    # the later test decides (a next before the last deny is unknown, with or without errors.Is)
+    "okIsWrap": ("", _if(IS, 'err = errors.New("w: " + err.Error())') + "\n\t" + OKERR, DENIES),
+    "okIsNamed": ("", _if(IS, "err = http.ErrNoCookie") + "\n\t" + OKERR, DENIES),
+    "okIsEqNil": ("", _if(IS, LOG) + "\n\t" + _if("err == nil", "c.Next()\n\t\treturn") + "\n\t" + DENY, ("unknown", None)),
+    "okIsSwNil": ("", _if(IS, LOG) + "\n\t" + _sw("err", ("case nil", "c.Next()"), (DEF, DENY)), DENIES),
+    "okIsSwNe": ("", _if(IS, LOG) + "\n\t" + _sw("", ("case err != nil", DENY)) + NEXT, DENIES),
+    "okIsRefreshIn": ("", _if(IS, "_, err = jwt.Parse(lower(raw), kf)\n\t\t" + DENYIF + "\n\t\tc.Next()\n\t\treturn") + "\n\t" + OKERR, ("unknown", None)),
+    "okIsRefreshInit": ("", _if(IS, "if _, err := jwt.Parse(lower(raw), kf); err != nil {\n\t\t\t" + DENY + "\n\t\t}", " else if err != nil {\n\t\t" + DENY + "\n\t}") + NEXT, DENIES),
+    "okIsRetryContinue": ("", "for i := 0; i < 3; i++ {\n\t\t_, err = jwt.Parse(raw, kf)\n\t\t" + _if(IS, "continue") + "\n\t\tbreak\n\t}\n\t" + OKERR, DENIES),
+})
 HELPERS = """package main
 
 import "github.com/gin-gonic/gin"
@@ -216,6 +250,7 @@ func lower(s string) string { return s }
 
 func lookupErr(raw string) error { return nil }
 
+func keep(b bool) bool { return b }
 func loadPrefs() error { return nil }
 
 type user struct{}

@@ -1,0 +1,425 @@
+package mw
+
+import (
+	"go/ast"
+	"go/token"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// errors.Is and errors.As on a credential error. The branch where such a test holds is an error branch, but a later test
+// of the error may still deny. The path keeps a mark (state.ei) from there on, with the variable, the if or switch, and
+// the values that came with the error and are replaced in the branch. The mark goes where the path shows that the error is
+// nil. A path that reaches next with a mark is an error path, and so is one on which the error is set to something else.
+// See marks, lose and nil_when of the front end.
+
+type errIsTest struct {
+	name string
+	neg  bool
+}
+
+// errIs lists each errors.Is(err, X) and errors.As(err, &x) a condition is made of: such a test is true only on an
+// error, so without a negation there is one where the condition holds.
+func (a *analyzer) errIs(e ast.Expr) []errIsTest {
+	flipped := func(in []errIsTest, flip bool) []errIsTest {
+		for i := range in {
+			in[i].neg = in[i].neg != flip
+		}
+		return in
+	}
+	switch x := unparenExpr(e).(type) {
+	case *ast.UnaryExpr:
+		if x.Op == token.NOT {
+			return flipped(a.errIs(x.X), true)
+		}
+	case *ast.BinaryExpr:
+		switch x.Op {
+		case token.LAND, token.LOR:
+			return append(a.errIs(x.X), a.errIs(x.Y)...)
+		case token.EQL, token.NEQ: // a test in another operand is taken as written, below
+			for _, p := range [][2]ast.Expr{{x.X, x.Y}, {x.Y, x.X}} {
+				if lit := a.fd.text(unparenExpr(p[1])); lit == "true" || lit == "false" {
+					return flipped(a.errIs(p[0]), (x.Op == token.EQL) != (lit == "true"))
+				}
+			}
+		}
+	case *ast.CallExpr:
+		sel, ok := x.Fun.(*ast.SelectorExpr)
+		if !ok || len(x.Args) != 2 || (sel.Sel.Name != "Is" && sel.Sel.Name != "As") {
+			break
+		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok {
+			break
+		}
+		if n := defaultName(a.imports[id.Name]); n != "errors" && n != "xerrors" {
+			break
+		}
+		if v, ok := unparenExpr(x.Args[0]).(*ast.Ident); ok {
+			return []errIsTest{{v.Name, a.fd.text(x.Args[1]) == "nil"}} // Is(err, nil) is err == nil
+		}
+		return nil
+	}
+	var out []errIsTest // in the arguments of another call, or in a function literal: taken as written
+	top := unparenExpr(e)
+	ast.Inspect(top, func(n ast.Node) bool {
+		if x, ok := n.(ast.Expr); ok && n != ast.Node(top) {
+			out = append(out, a.errIs(x)...)
+			return false
+		}
+		return true
+	})
+	return out
+}
+
+// assigned gives the names and the right side of an assignment.
+func assigned(n ast.Node) (names []string, rhs []ast.Expr) {
+	switch x := n.(type) {
+	case *ast.AssignStmt:
+		for _, l := range x.Lhs {
+			if id, ok := l.(*ast.Ident); ok {
+				names = append(names, id.Name)
+			}
+		}
+		return names, x.Rhs
+	case *ast.ValueSpec:
+		for _, id := range x.Names {
+			names = append(names, id.Name)
+		}
+		return names, x.Values
+	}
+	return nil, nil
+}
+
+type errMark struct {
+	name  string
+	s     ast.Stmt // the if or switch
+	body  token.Pos
+	fresh map[string]bool // values that came with the error and are replaced in the branch
+}
+
+type withNames struct {
+	pos   token.Pos
+	names []string
+}
+
+// cameWith gives the names that the last assignment to name before pos sets with it.
+func (a *analyzer) cameWith(name string, pos token.Pos) map[string]bool {
+	out := map[string]bool{}
+	var last []string
+	for _, w := range a.beside[name] {
+		if w.pos > pos {
+			break
+		}
+		last = w.names
+	}
+	for _, n := range last {
+		if n != name && n != "_" {
+			out[n] = true
+		}
+	}
+	return out
+}
+
+func oneCall(rhs []ast.Expr) bool {
+	if len(rhs) != 1 {
+		return false
+	}
+	_, ok := rhs[0].(*ast.CallExpr)
+	return ok
+}
+
+func mentions(names map[string]bool, es ...ast.Expr) bool {
+	found := false
+	for _, e := range es {
+		ast.Inspect(e, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && names[id.Name] {
+				found = true
+			}
+			return !found
+		})
+	}
+	return found
+}
+
+// mark adds to ei the marks of a branch (statements body) of s, where errors.Is of names holds.
+func (a *analyzer) mark(ei string, names map[string]bool, s ast.Stmt, body []ast.Stmt) string {
+	for name := range names {
+		m := errMark{name: name, s: s, fresh: map[string]bool{}}
+		if len(body) > 0 {
+			m.body = body[0].Pos()
+		}
+		with := a.cameWith(name, s.Pos())
+		for _, st := range body {
+			as, ok := st.(*ast.AssignStmt)
+			if !ok || as.Tok != token.ASSIGN {
+				continue
+			}
+			lhs, rhs := assigned(as)
+			if len(lhs) != len(as.Lhs) || !(oneCall(rhs) || (len(lhs) == 1 && a.readsRequest(rhs))) ||
+				mentions(map[string]bool{name: true}, rhs...) {
+				continue
+			}
+			dropped := false
+			for _, l := range lhs {
+				dropped = dropped || l == "_"
+			}
+			for _, l := range lhs {
+				if with[l] && !dropped {
+					m.fresh[l] = true
+				}
+			}
+		}
+		at := -1
+		for i, x := range a.marks {
+			if x.name == m.name && x.s == m.s && x.body == m.body {
+				at = i
+			}
+		}
+		if at < 0 {
+			at = len(a.marks)
+			a.marks = append(a.marks, m)
+		}
+		ei = addMark(ei, at)
+	}
+	return ei
+}
+
+// addMark keeps the numbers in order, so that two states with the same marks are equal.
+func addMark(ei string, n int) string {
+	out, done := "", false
+	for _, f := range strings.Fields(ei) {
+		x, _ := strconv.Atoi(f)
+		if !done && n <= x {
+			out, done = out+strconv.Itoa(n)+" ", true
+		}
+		if x != n {
+			out += f + " "
+		}
+	}
+	if !done {
+		out += strconv.Itoa(n) + " "
+	}
+	return out
+}
+
+func (a *analyzer) marksOf(ei string) []errMark {
+	var out []errMark
+	for _, f := range strings.Fields(ei) {
+		x, _ := strconv.Atoi(f)
+		out = append(out, a.marks[x])
+	}
+	return out
+}
+
+// unmark is ei without the marks that gone accepts.
+func (a *analyzer) unmark(ei string, gone func(errMark) bool) string {
+	out := ""
+	for _, f := range strings.Fields(ei) {
+		x, _ := strconv.Atoi(f)
+		if !gone(a.marks[x]) {
+			out += f + " "
+		}
+	}
+	return out
+}
+
+var (
+	newErrRE   = regexp.MustCompile(`^(?:errors\.New|fmt\.Errorf)\s*\(`)
+	namedErrRE = regexp.MustCompile(`(?:^|\.)[Ee]rr[A-Z]\w*$`)
+)
+
+// stillError: an error made on the spot (errors.New, fmt.Errorf) or a named one (ErrExpired), so not nil.
+func (a *analyzer) stillError(rhs []ast.Expr) bool {
+	if len(rhs) != 1 {
+		return false
+	}
+	text := a.fd.text(rhs[0])
+	switch rhs[0].(type) {
+	case *ast.CallExpr:
+		return newErrRE.MatchString(text)
+	case *ast.Ident, *ast.SelectorExpr:
+		_, local := a.cassign[text]
+		return !local && namedErrRE.MatchString(text)
+	}
+	return false
+}
+
+// lose gives the states after nodes ran: a marked error that is replaced (or whose address is taken) is lost for good,
+// unless the branch itself puts the result of one more call with the credential there.
+func (a *analyzer) lose(states []state, nodes ...ast.Node) []state {
+	marked := false
+	for _, q := range states {
+		marked = marked || q.ei != ""
+	}
+	if !marked {
+		return states
+	}
+	type set struct {
+		name  string
+		never bool // in a function literal, or an address
+		at    token.Pos
+		names []string
+		rhs   []ast.Expr
+	}
+	var sets []set
+	var walk func(n ast.Node, inner bool)
+	walk = func(root ast.Node, inner bool) {
+		ast.Inspect(root, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.FuncLit:
+				if !inner {
+					walk(x.Body, true)
+					return false
+				}
+			case *ast.AssignStmt, *ast.ValueSpec:
+				lhs, rhs := assigned(x)
+				if _, spec := x.(*ast.ValueSpec); spec && len(rhs) == 0 {
+					return true
+				}
+				for _, l := range lhs {
+					sets = append(sets, set{l, inner, x.Pos(), lhs, rhs})
+				}
+			case *ast.UnaryExpr:
+				if id, ok := unparenExpr(x.X).(*ast.Ident); ok && x.Op == token.AND {
+					sets = append(sets, set{name: id.Name, never: true})
+				}
+			}
+			return true
+		})
+	}
+	for _, n := range nodes {
+		if !isNilNode(n) {
+			walk(n, false)
+		}
+	}
+	return mapStates(states, func(q state) state {
+		for _, m := range a.marksOf(q.ei) {
+			for _, x := range sets {
+				if x.name != m.name {
+					continue
+				}
+				again := false
+				if !x.never && m.s.Pos() <= x.at && x.at < m.s.End() {
+					again = a.stillError(x.rhs)
+					if oneCall(x.rhs) && !again {
+						again = a.readsCred(x.rhs)
+						with := a.cameWith(m.name, m.s.Pos())
+						for _, l := range x.names {
+							again = again || with[l]
+						}
+					}
+				}
+				q.e = q.e || !again
+			}
+		}
+		return q
+	})
+}
+
+func isNilNode(n ast.Node) bool {
+	switch x := n.(type) {
+	case nil:
+		return true
+	case ast.Expr:
+		return x == nil
+	case ast.Stmt:
+		return x == nil
+	}
+	return false
+}
+
+// nilWhen: does e being truth show that name is nil?
+func (a *analyzer) nilWhen(e ast.Expr, truth bool, name string) bool {
+	switch x := unparenExpr(e).(type) {
+	case *ast.UnaryExpr:
+		return x.Op == token.NOT && a.nilWhen(x.X, !truth, name)
+	case *ast.BinaryExpr:
+		switch x.Op {
+		case token.LAND, token.LOR:
+			l, r := a.nilWhen(x.X, truth, name), a.nilWhen(x.Y, truth, name)
+			if (x.Op == token.LAND) == truth {
+				return l || r
+			}
+			return l && r
+		case token.EQL, token.NEQ:
+			l, r := a.fd.text(unparenExpr(x.X)), a.fd.text(unparenExpr(x.Y))
+			return (x.Op == token.EQL) == truth && ((l == name && r == "nil") || (l == "nil" && r == name))
+		}
+	case *ast.CallExpr: // errors.Is(err, nil)
+		for _, t := range a.errIs(x) {
+			if truth && t.neg && t.name == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// emptyTest: e, or a part of e joined with ||, tests that one of names is empty, or a negation about it.
+func (a *analyzer) emptyTest(e ast.Expr, names map[string]bool) bool {
+	if len(names) == 0 {
+		return false
+	}
+	switch x := unparenExpr(e).(type) {
+	case *ast.UnaryExpr:
+		return x.Op == token.NOT && mentions(names, x.X)
+	case *ast.BinaryExpr:
+		if x.Op == token.LOR {
+			return a.emptyTest(x.X, names) || a.emptyTest(x.Y, names)
+		}
+		for _, p := range [][2]ast.Expr{{x.X, x.Y}, {x.Y, x.X}} {
+			l, r := a.fd.text(unparenExpr(p[0])), a.fd.text(unparenExpr(p[1]))
+			if x.Op != token.EQL {
+				break
+			}
+			if names[l] && (r == `""` || r == "``" || r == "nil") {
+				return true
+			}
+			if r == "0" && strings.HasPrefix(l, "len(") && names[strings.TrimSuffix(l[4:], ")")] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// jump gives the states of a break, continue or goto with a marked error: the rest of the block does not run, so a test
+// there decides nothing. done: the path goes on after the loop.
+func (a *analyzer) jump(b *ast.BranchStmt, states []state) (out []state, done bool) {
+	loop := false
+	if b.Tok == token.CONTINUE && b.Label == nil {
+		var stack []ast.Node
+		ast.Inspect(a.work, func(n ast.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			if n == ast.Node(b) {
+				for _, p := range stack {
+					switch p.(type) {
+					case *ast.ForStmt, *ast.RangeStmt:
+						loop = true
+					case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+						loop = false
+					}
+				}
+			}
+			stack = append(stack, n)
+			return true
+		})
+	}
+	return mapStates(states, func(q state) state {
+		if q.ei == "" {
+			return q
+		}
+		switch {
+		case loop:
+			q.br = true
+		case b.Tok == token.GOTO || b.Tok == token.CONTINUE || b.Label != nil:
+			q.e = true
+		}
+		return q
+	}), loop
+}
