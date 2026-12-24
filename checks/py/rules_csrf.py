@@ -151,7 +151,10 @@ def _view_class(project: PyProject, route) -> Optional[Symbol]:
 
 
 def _class_exempt(project: PyProject, cls: Symbol) -> bool:
-    """csrf_exempt on the class or its `dispatch`, up to the first class that defines `dispatch`."""
+    """csrf_exempt on the class or its `dispatch`, up to the first class that defines `dispatch`;
+    a library CsrfExemptMixin (django-braces) anywhere in the bases."""
+    if any(n[0] == "e" and _last(n[1]) == "CsrfExemptMixin" for n in _mro(project, cls)):
+        return True
     for c in [cls, *class_bases(project, cls)]:
         if not isinstance(c.node, ast.ClassDef):
             continue
@@ -325,7 +328,8 @@ class _Auth:
                     targets = st.targets if isinstance(st, ast.Assign) else [st.target] if isinstance(st, ast.AnnAssign) else []
                     if any(isinstance(t, ast.Name) and t.id == "authentication_classes" for t in targets):
                         return self.listed(n[1].module, st.value) if st.value is not None else ["unknown"]
-            elif not (n[1] == "object" or n[1].startswith(("rest_framework", "django."))):
+            elif not (n[1] == "object" or n[1].startswith(("rest_framework", "django."))
+                      or _last(n[1]) == "CsrfExemptMixin"):
                 return ["unknown"]  # an outside base may set it
         return self.defaults()
 
@@ -776,7 +780,7 @@ def _gated(project: PyProject, fn: Symbol) -> bool:
     def reads(node) -> bool:
         """Request data, or a field of a form, is read in `node`."""
         return any(_request_attr(project, module, n) in _FORM_ATTRS | _JSON_ATTRS
-                   or (isinstance(n, ast.Attribute) and n.attr == "data"
+                   or (isinstance(n, ast.Attribute) and n.attr == "data" and isinstance(n.ctx, ast.Load)
                        and _dotted(n).split(".", 1)[0] in forms) for n in ast.walk(node))
 
     body = fn.node.body

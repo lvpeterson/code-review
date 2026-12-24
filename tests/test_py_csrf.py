@@ -434,3 +434,26 @@ def test_enforce_csrf_from_a_mixin(tmp_path):
     got = csrf(django(tmp_path, "def f(request):\n    return None\n", conf=settings(auth_setting("auth.A")),
                       extra={"auth.py": auth}))
     assert [(f.severity, f.line) for f in got] == [("high", 2)]
+
+
+# -- fix round 1 -----------------------------------------------------------------------------------
+
+BRACES = "from braces.views import CsrfExemptMixin\nfrom django.views import View\n"
+POST_CLASS = "    def post(self, request):\n        return None\n"
+
+
+@pytest.mark.parametrize("views", [
+    BRACES + "class F(CsrfExemptMixin, View):\n" + POST_CLASS,
+    BRACES + "class Base(CsrfExemptMixin, View):\n    pass\nclass F(Base):\n" + POST_CLASS,
+])
+def test_braces_csrf_exempt_mixin(tmp_path, views):
+    got = csrf(django(tmp_path, views, urls('path("a", views.F.as_view())')))
+    assert [(f.severity, f.confidence) for f in got] == [("medium", None)]
+
+
+def test_form_field_assignment_is_not_a_read(tmp_path):
+    body = ('@app.route("/x", methods=["GET", "POST"])\ndef x():\n    session.get("u")\n    form = F()\n'
+            "    if form.validate_on_submit():\n        save(form.t.data)\n        return 'ok'\n"
+            "    elif request.method == 'GET':\n        form.t.data = 'x'\n"
+            "    return render_template('e.html', form=form)\n")
+    assert flask(tmp_path, APP + FORM + body, {"templates/e.html": "<form></form>\n"}) == []
