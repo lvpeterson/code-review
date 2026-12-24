@@ -210,7 +210,10 @@ tests/                     pytest suite -- pure-logic unit tests + one integrati
 
 Currently implemented (route extraction + baseline checks):
 - **python**: flask, fastapi, django, aws_lambda (handlers as entry points,
-  event-taint into sinks)
+  event-taint into sinks); object, property and function level authorization, configuration,
+  session, crypto, error, logging and resource rules (see `languages/python/README.md`).
+  Supply chain (OWASP A03) is not covered for Python until the SCA work (Plan 4);
+  run `--sca` or another dependency scanner
 - **java**: spring
 - **javascript**: express, nextjs, hono
 - **go**: gin, echo, fiber, chi, gorilla_mux, net_http, grpc (facts from the `go-ir` helper when Go is installed, a degraded tree-sitter front end with `--allow-degraded`; see `languages/go/README.md`). Five supply chain rules (GO-SCA-001..005) read `go.mod`, `go.sum`, `go.work`, `vendor/modules.txt` and the build files against a dated, partial bundled table, with no Go toolchain, so no finding there is not proof of safety (run `--sca` or `govulncheck`)

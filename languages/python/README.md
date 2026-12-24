@@ -56,13 +56,13 @@ handle, not an edge case).
 (`@app.get(...)`, `@app.post(...)`) are syntactically identical to
 FastAPI's. `_app_index.py` builds a project-wide index of which framework
 each variable name (`app`, a `Blueprint`, an `APIRouter`, ...) was actually
-constructed as, and each analyzer vetoes a match only when it can prove the
-object belongs to the *other* framework. An unresolved name (most commonly:
-`app` built in one module, imported into the blueprint/router modules that
-decorate routes on it) is claimed by **both** analyzers rather than
-neither -- under-reporting is worse than an occasional duplicate for a
-triage tool, so expect ambiguous cases to sometimes show up in both
-sections.
+constructed as (by module, following imports), and each analyzer vetoes a match
+only when the object belongs to the *other* framework. An object with no
+visible constructor (a factory, a parameter) is vetoed only when its module
+imports the other framework and not this one. When ownership cannot be decided
+both analyzers keep the route -- under-reporting is worse than a duplicate --
+and `merge.py` keeps one finding per check id, file and line across the Flask
+and FastAPI results, with a note naming both.
 
 **`unittest.mock.patch` collision**: `@patch(...)`/`@mock.patch(...)`
 (constant in test files) parses to a decorator literally named `patch`,
@@ -87,7 +87,8 @@ ever treating it as a route.
   the guard soundness rules in Engine (deny on auth state, literal exemptions,
   reachable, unconditionally registered). Otherwise it is `unknown`.
 - **CONFIG-001 (debug mode)**: `<x>.run(debug=True)` or `<x>.debug = True`,
-  matched on the trailing attribute name so any object works.
+  matched on the trailing attribute name so any object works, and `DEBUG` in
+  the app's configuration (see Configuration and API rules).
 - **extra_param_names**: `request.args/form/json.get(...)` via the shared
   `core/bodyscan.py` regex scan.
 
@@ -105,8 +106,9 @@ ever treating it as a route.
 - **extra_param_names**: every function parameter that isn't a path param
   and doesn't have a `Depends(...)` default -- precise, since FastAPI binds
   query/body params directly as typed parameters.
-- **No CONFIG checks implemented** (no debug-mode or CORS-wildcard check for
-  FastAPI specifically).
+- **Configuration**: debug mode, CORS, docs exposure and the other rules under
+  Configuration and API rules, read from the `FastAPI(...)`/`Starlette(...)`
+  constructor and `add_middleware` calls.
 
 ## Django
 
@@ -129,8 +131,8 @@ ever treating it as a route.
   `LoginRequiredMiddleware`) listed in `MIDDLEWARE`; dev, test and CI settings
   modules never count. A settings or middleware value that cannot be read
   statically is `unknown`.
-- **CONFIG-001 (debug mode)**: `DEBUG = True` assigned in a file named
-  `settings.py`.
+- **CONFIG-001 (debug mode)**: `DEBUG = True` in a settings module that is not
+  dev or test only (see Configuration and API rules).
 - **extra_param_names**: `request.GET/POST/data.get(...)` via `core/bodyscan.py`.
 
 ## Taint
@@ -343,19 +345,213 @@ layers outside the repo, values round-tripped through S3/DynamoDB. The Terraform
 function (runtime, env vars, function URL auth, invoke permissions) is
 checked by `infra/terraform` (TF-LMB-xxx).
 
+## Configuration and API rules
+
+Rules are registered in `checks/py/rules.py`: code rules run once per project,
+framework rules once per web framework, Lambda rules once over the handlers.
+A rule that fails on a project is skipped and named in a note; the others still
+run. A note also lists files that could not be parsed, skipped directories and
+configuration that could not be read completely. An absent finding next to one
+of these notes is not evidence that the code is fine.
+
+### Configuration model
+
+`checks/py/config_model.py` reads Django settings modules, Flask config and
+FastAPI/Starlette constructor and middleware arguments without running them.
+Every value is in one of four states:
+
+| state | meaning | what a rule does |
+|---|---|---|
+| `absent` | nothing that can set the name does | "missing setting" findings, at the listed severity only when the view is complete, else REVIEW |
+| `const` | one readable value | an insecure value gives the listed severity |
+| `env` | read from the environment with no default | nothing; `os.getenv("X")` with no default ships `None`, so where `None` is insecure it is REVIEW |
+| `unknown` | cannot be read | the same id at REVIEW, one severity lower |
+
+An environment read with a default uses the default: that is what ships. When
+the environment cannot be determined the model assumes production. Code that
+only runs in dev or test is not flagged for misconfiguration. A view or app
+that could not be read completely is marked incomplete and listed in a note.
+
+### Rules
+
+| family | ids |
+|---|---|
+| Object level authorization | PY-AUTHZ-001 (IDOR-001 as fallback) |
+| Property and function level | MASS-001 (over-posting), PY-AUTHZ-002 (excessive exposure), PY-AUTHZ-003 (admin function behind authentication only), PY-AUTHZ-004 (guard that never denies) |
+| Debug, CORS, hosts, transport, headers | CONFIG-001, CONFIG-002, PY-CFG-001 (host header), PY-CFG-002 (TLS redirect, HSTS, proxy), PY-CFG-003 (security middleware), PY-CFG-004 (headers off) |
+| CSRF and cookies | AUTH-003, AUTH-006 |
+| Sessions and tokens | PY-SESS-001 (JWT verification), PY-SESS-002 (password storage), PY-SESS-003 (lifetime), PY-SESS-004 (fixation), PY-SESS-005 (timing-unsafe compare) |
+| Secrets, crypto, TLS | SECRET-001 to -006, PY-CRY-001 (weak hash), PY-CRY-002 (predictable random), PY-CRY-003 (weak cipher or mode), PY-CRY-004 (static key or IV), PY-CRY-005 (weak RSA), PY-CRY-006 (TLS verification off) |
+| Errors | PY-ERR-001 (detail sent to the client), PY-ERR-002 (swallowed exception), PY-ERR-003 (fail open), PY-ERR-004 (no production error handler) |
+| Logging | PY-LOG-002 (sensitive data), PY-LOG-003 (auth failure not logged), PY-LOG-004 (logging disabled) |
+| Resources | PY-RES-001 (no timeout), PY-RES-002 (request size limit off), PY-RES-003 (unbounded pagination), PY-RES-004 (ReDoS), PY-RES-005 (unbounded decompression) |
+| Integrity and API consumption | PY-INT-001 (CDN without integrity), PY-INT-002 (code or signed data loaded unchecked), PY-INT-003 (runtime install or fetch-and-exec), PY-CONSUME-002 (plain HTTP or credential-carrying redirects) |
+| Business flows and inventory | PY-DES-001 (no anti-automation), PY-INV-001 (API docs exposed), PY-INV-002 (old API versions), PY-INV-003 (debug endpoints), PY-INV-004 (default admin path) |
+
+Lambda handlers run the object, property and function level rules, ReDoS,
+pagination, decompression and business flows, besides the LMB rules below.
+
+### What clears PY-AUTHZ-001
+
+A load is owned only on evidence about that load or the object it returned: a
+query limited to the current user (or the verified authorizer claims on
+Lambda), a comparison of the object with the user that gates every use of it, a
+DRF object permission or user-limited `get_queryset`, a child loaded through a
+parent already shown to be owned, or a project helper doing one of these.
+Evidence that cannot be read gives REVIEW. A role or scope requirement, or a
+route with no authentication, lowers the finding one step; it does not clear it.
+
+### What clears PY-DES-001
+
+A rate limiter that covers that route, on that app, for every mutating method
+(Flask-Limiter, slowapi, fastapi-limiter, DRF throttle classes and default
+rates, django-ratelimit, django-axes for login), or a CAPTCHA that is verified
+and denies on failure before the action. A control that is present but cannot
+be read, or only has a suggestive name, gives REVIEW low. One finding per route
+lists every flow it matches.
+
+### Lambda id precedence
+
+When a Lambda rule and a web rule fire on the same file and line, the Lambda id
+stays and the web id is dropped: LMB-007 over PY-LOG-002, LMB-008 over
+PY-CRY-006, LMB-009 over PY-RES-001, LMB-010 over PY-CRY-001, PY-CRY-002 and
+PY-SESS-002, LMB-012 over PY-ERR-001 (same line or same `except` block). The
+kept finding takes the higher severity and the more certain confidence of the
+two.
+
+### Known limits: what can be missed
+
+Configuration model
+
+- Config written through a class-body alias, `importlib`, `__dict__` or `globals()` from another module, `type(self)` / `__init_subclass__`, or attribute mutation on a module-level container is not all followed.
+- A project wrapper not named `*Middleware`, and a registrar that is named `*Middleware`, are read by the name.
+- Instance config built by `dataclass(**args)`, `self.__dict__` or `__setattr__`, config names reached through two project functions, a key chosen by a call result, and `.debug` set on a registry or `importlib` app are not read.
+- Project config files reached through a computed path keep the earlier values (the app is marked incomplete).
+- An environment default used as a config dictionary key or a parameter default does not mark the app incomplete.
+- A dev-named `local_settings` missing from the repository keeps the values read; a deployment file can override them.
+- Deployment config sources (files, environment) keep known values; `.env` files are never read.
+- `os.environ["A"] or True` reads as an environment value.
+- An inline `config[getenv(...) or 'default']` selects one class while the factory form joins them; `partial(project_function, current_app.config)` counts as a library call.
+- A factory referenced by a string (`FLASK_APP=pkg:create_app`) is not treated as a caller; a config dictionary changed by a library function it is passed to counts as only read; a library call whose result is the config is not followed.
+- A test file named `tests.py` that uses a factory as a value still counts as a caller; an `__init__.py` holding only `exec` gets no settings view; oversized repository config files are skipped.
+- A settings value changed through an alias of its container (`W = [H]; H.append("*")`), or `remove("*")` beside an environment element, can read as safe.
+- `import base; base.M.append(x)` before `from base import *` leaves the list unchanged.
+- `cfg = app.config; cfg |= ...`, config written by a helper and `current_app.config |=` are not read.
+- HSTS values from 1 to 60 seconds, `-1` upload sizes, a `SecurityMiddleware` subclass under another name, settings missing while `DEBUG = True`, and structlog or `basicConfig` with `LOGGING_CONFIG = None` are not judged precisely.
+- CORS regexes `(.*)?example\.com` and `.*\.com$` read as limited.
+- Talisman set up in a function nobody calls still clears the cookie flags; `ssid` and `usersid` cookies are not treated as session cookies.
+- Environment names set in a Dockerfile, compose file or `.env` are not considered; `ENV == 'development'` with no default is treated as a dev guard.
+
+Object, property and function level authorization
+
+- The user read from a request header by a `before_request` hook into `g.user` counts as the user.
+- A verifier-named external call clears the request taint; a verifier counts whatever key or algorithm it is given; a header named `token` with no verifier is skipped.
+- `request.auth`, `jwt` current user helpers, `Security`, `get_list_or_404` and `find_by_id` style loads are not all sources.
+- `or_(owner == user, public == True)` and `filter(region=user.region)` count as limited to the user; `owner__in=[request.user, None]` counts as owned.
+- A plain `begins_with(sub)` condition counts as limited; `sub` in a non-key `Key` attribute or in an SQL comment reads as scoping.
+- A DynamoDB `put_item` with the user only in `sk` under a partition key named other than `pk` or `id` (`{'order_id': ..., 'sk': sub}`) is clean.
+- A self-referencing foreign key (`Order.objects.get(pk=item_id, order=order_id)`) is credited; a key overwritten through an alias after `pk=sub` is not seen.
+- An intermediate name (`shop = order.shop`) is still treated as owned; `.get()` and `.filter_by()` on a relation of a loaded object are not load sites.
+- An unguarded `.first()` parent used as `order=order` is credited.
+- A route with a reset-token or e-mail key and no authentication is not reported as PY-AUTHZ-001.
+- A role compared with any constant counts as a role gate (`role != "user"`); `is_user` swapped in with a lambda is not seen.
+- A writing view whose only write is in code that is not followed and takes no request data can be silent; methods on objects with no known model are not followed.
+- A helper's first non-`self` parameter is treated as the request.
+- `roles` is not a sensitive field name in responses; a role decorator that admits ordinary users (`roles_accepted('user')`) or a `Security` scope lowers PY-AUTHZ-001 to REVIEW.
+- `pk` alone is not an id-like name for the IDOR-001 fallback.
+
+CSRF
+
+- Partial `validate_on_submit` gating, comprehension exemptions in `urls.py`, Flask-JWT-Extended with cookie CSRF off and `MIDDLEWARE_CLASSES` projects are not all judged.
+- `get_user(request._request)` in a DRF authentication class is not seen as a cookie read.
+
+Secrets, crypto, sessions
+
+- `api.fetch(url, verify=False)` on non-HTTP-verb methods, `ssl.SSLContext()` defaults, `paramiko.RSAKey.generate(1024)` and a bare `key` name are not flagged.
+- A digest inside a class with a checksum-like name is lowered; wrappers more than one level deep, lambda callers and `hmac.new(...)` of constants used as a key are not followed; `pin` is not a security name.
+- A token built by `random.choice` over a constant table or a query result in an unnamed function is not flagged.
+- `password_hash = md5(password) + md5(token)` reports only PY-SESS-002; the token's PY-CRY-001 is hidden.
+- PY-SESS-004 looks only at login, signin and similar handler names (not store helpers, OAuth `authorize` or `LoginView.post`); a class-level or annotated JWT codec is missed.
+- An SQL or HTTP password compared through a `pw_dir`-like name matches `pw`; `Config.PASSPHRASE`-style class attributes are skipped; `except*` blocks are not walked.
+- A call-site JWT options variable does not override the constructor's.
+- A comparison with a short lowercase word is not reported by PY-SESS-005.
+
+Errors and logging
+
+- `return` in `finally`, a DRF `EXCEPTION_HANDLER` and whole `request.args` in logs are not checked.
+- A `before_request` hook with `except: return None`, a JWT middleware that logs and continues, and `require_token()` falling off the end are not fail-open findings.
+- A deny-named function without an auth word (`is_port_blocked`-like) is at most REVIEW; plain states such as `is_file_locked` are clean; returning `0` or `None` for a deny check is not covered.
+- `raise make_error()` is not counted as a failed login; logger method aliases and `for k, v in request.headers.items()` logging are missed; instance-method calls are not followed for PY-ERR-001.
+- In a Lambda helper module (not the handler file), logging the whole event and returning exception text are not reported.
+- LMB-007 absorbing PY-LOG-002 drops the secret's name from the text.
+
+Resources and integrity
+
+- A session passed to an unannotated parameter, `fetch = requests.get` or `getattr(requests, 'get')` is not an HTTP call.
+- A plain-HTTP URL overridden only in a subclass and read by a base method is not seen.
+- A JavaScript string containing `<!--` hides the rest of the template from the CDN check.
+- `islice`, `range` and `fetchmany` with a client count, `pd.read_csv(compression='gzip')` and line iteration over gzip are not checked.
+- `curl ... | python3` is not matched.
+- Conditional or augmented regex flags (`re.X if env else 0`, `F |= re.X`) are read as one constant.
+- Request-based rules see only values that flow from a route or Lambda handler; ReDoS on a literal pattern in other code is not reported.
+
+Business flows and inventory
+
+- A CAPTCHA checked after the password check still clears the flow.
+- DRF `include_docs_urls` and `flask_swagger_ui` mounts are not covered.
+- An admin protected by an OTP middleware that is not read is REVIEW, not clean; graphene-django GraphiQL is flagged only with `graphiql=True`.
+- A handler named `post_*` reads as the HTTP verb, not a posting flow.
+
+Routes and frameworks
+
+- An app from an imported factory, used in a module that imports FastAPI helpers and a Flask extension but not `flask` itself, is not claimed by the Flask analyzer.
+- PEP 695 type parameter expressions are not walked.
+- FastAPI `request.url` is not treated as a Host-header read, and CORS without credentials is not reported when route authentication is unknown.
+
+### Known limits: what may be reported more than needed
+
+- A branch on `DEBUG` or a list edit that cannot be read makes the value unknown (REVIEW), including `if "test" in sys.argv` edits; nested `DEBUG=True` fallbacks are REVIEW low.
+- One write that cannot be linked to an app can mark views or apps incomplete (REVIEW on missing settings).
+- An explicit `None` environment default, a renamed `SecurityMiddleware` subclass (certain medium) and `LOGGING_CONFIG = None` with structlog (certain low) are reported.
+- A project override of a mounted library URL leaves the mount reported.
+- A readable environment default, or a dev class that a non-test caller passes to a factory, counts as what ships.
+- `from ext import *` with `cors.init_app` is low, not high; a `csrf_token` cookie without `HttpOnly`, hand-written CORS headers in `after_request` and pydantic settings defaults are reported.
+- Environment guards written with `.lower()`, `in ('dev', 'local')` or settings-class attributes are not recognised.
+- `'debug_toolbar' in settings.INSTALLED_APPS` with a DEBUG-only append is reported.
+- `form.validate()` and nested-method CSRF gates, an exempt view with a `SessionAuthentication` subclass overriding `authenticate`, and a token authentication class reading an unrelated cookie are reported.
+- Ownership checks inside a `with` block, a parent check made after the child was loaded by the parent (reported as certain), and `uid != current_user.id` before `get(uid)` are not credited.
+- `and_()`, a variable-separator `join`, attribute calls inside filter arguments, external scoping managers and `request.user.visible(qs)` give REVIEW.
+- After one permission class that allows every read, later loads in the same route can be rated REVIEW.
+- `repo.query(**body)` and tuple-unpacked keys give REVIEW; a `put_item` with no key entry, or with the user outside the key, is REVIEW.
+- DRF `get_queryset` filtered by a request value gives two findings; `IsOwner | AllowAny` is REVIEW low; nested routes may report twice; routes past the analysis cap lose the user marks.
+- Parameterised raw `SELECT` and attribute stores on non-model locals count as writes on function views under `users/` (REVIEW low).
+- PY-ERR-001 gives REVIEW low for `detail=e.errors()`, a re-raised `HTTPException` detail or an upstream status code only.
+- PY-LOG-002 matches by name suffix (`password_changed`, `token_limit`, `has_password`); `session['user_agent']` in a login function is REVIEW; a reset token derived from the password reads as a password hash.
+- A constant key hashed in another function counts as constant; a token-named counter compared with an integer can be flagged; an option both in a `partial` and at its call is reported on both lines.
+- `169.254.169.254` is flagged as plain HTTP; an unanchored `(?:\s*;\s*[\w-]+=[^;]*)*` is reported as ReDoS.
+- A CAPTCHA gate under `if request.method == SOME_CONSTANT` or an unresolved captcha-named gate is reported.
+
+### Known limits: scan cost and analysis depth
+
+- Cost grows quadratically with the number of app objects (about 11 s for 200), with one name loaded many times in a module, with loads times branches in one handler, with repeated string building (`url = url + x`), very large functions and very large class method lists.
+- Very long call or attribute chains (about 500 links) may leave a function unanalyzed by taint, with a note.
+- A symlink loop can fail the configuration model on Python 3.12 and older, with a rule-failure note.
+
 ## What still needs a human
 
-- **No ownership-check tracing anywhere** (true for every language here) --
-  IDOR-001 only flags an id-like param exists, never whether the handler/
-  view actually checks the caller owns the referenced object.
-- **Flask/FastAPI/Django**: no CSRF check (`@csrf_protect`/`csrf_exempt`
-  presence). Injection sinks are traced (see Taint) within the limits listed
-  there: data stored and read back, dynamic dispatch and state on other
-  objects are not followed, so a REVIEW finding or an absent one still needs a
-  look at how the value is produced. Unparsed files get only the `REVIEW`
-  pattern check.
+- **Ownership and business rules.** PY-AUTHZ-001 to -004 follow the loads and
+  checks they can read (see Configuration and API rules). Whether a check
+  matches the intended policy, and every REVIEW finding, needs a person.
+  IDOR-001 stays as the fallback for an id parameter whose load is not visible.
+- **Injection**: sinks are traced (see Taint) within the limits listed there:
+  data stored and read back, dynamic dispatch and state on other objects are
+  not followed, so a REVIEW finding or an absent one still needs a look at how
+  the value is produced. Unparsed files get only the `REVIEW` pattern check.
 - Where a Django route shows `methods_unknown`, verify the view's HTTP-method
   handling yourself.
 - **No framework-version detection** (CONFIG-003 equivalent) for any of the
   three -- an outdated Flask/FastAPI/Django pinned in `requirements.txt` is
   not flagged; check manually.
+- **Supply chain (OWASP A03) is not covered for Python.** Dependency and
+  version analysis is planned as SCA work (Plan 4) and does not exist yet. Run
+  `--sca` or another dependency scanner.
