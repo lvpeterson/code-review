@@ -371,10 +371,26 @@ def _failure_note(py: list) -> None:
     target.notes.append(rulebase.failure_note_for(names))
 
 
+def _flow_note(py: list) -> None:
+    """The "no anti-automation library" note, once, on the owner's result: the flows are only known
+    after every framework analyzer has read its routes."""
+    from checks.py.rules_flows import flow_note
+    notes: set = set()
+    for root in {Path(r._taint_root).resolve() for r in py if getattr(r, "_taint_root", None) is not None}:
+        proj = _project._CACHE.get(root)
+        note = flow_note(proj) if proj is not None else None
+        if note:
+            notes.add(note)
+    if notes:
+        owner = owner_framework([r.framework for r in py])
+        target = next((r for r in py if r.framework == owner), py[0])
+        target.notes.extend(sorted(notes - set(target.notes)))
+
+
 def _rule_steps(py: list) -> None:
     """The rule steps, each guarded on its own: a failing step keeps the findings of the steps
     before it (and of the taint merge) and adds one note."""
-    for step in (_collapse_code_duplicates, _collapse_secret_duplicates, _attribute_code_findings, _apply_lmb_precedence, _one_object_finding, _failure_note):
+    for step in (_collapse_code_duplicates, _collapse_secret_duplicates, _attribute_code_findings, _apply_lmb_precedence, _one_object_finding, _flow_note, _failure_note):
         snapshot = [list(r.findings) for r in py]
         try:
             step(py)

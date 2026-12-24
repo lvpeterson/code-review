@@ -20,6 +20,8 @@ from checks.py.rules_integrity import (dynamic_code, insecure_upstream, runtime_
                                        template_integrity)
 from checks.py.rules_errors import error_detail, fail_open, swallowed_errors
 from checks.py.rules_logging import auth_failure_logging, sensitive_logging
+from checks.py.rules_flows import business_flows, lambda_flows
+from checks.py.rules_inventory import api_versions, debug_endpoints, django_admin, docs_exposed
 from checks.py.rules_object import lambda_object_authz, object_authz
 from checks.py.rules_property import (exposure, function_level, lambda_function_level, lambda_mass_assignment,
                                       mass_assignment)
@@ -34,9 +36,10 @@ CODE_RULES: tuple = (secret_scan, crypto_calls, tls_calls, jwt_rules, password_h
 FRAMEWORK_RULES: tuple = (django_config, django_csrf, flask_csrf, flask_config, asgi_config,
                           error_detail, auth_failure_logging, object_authz,
                           mass_assignment, exposure, function_level,
-                          regex_literals, pagination, decompression)
+                          regex_literals, pagination, decompression,
+                          business_flows, docs_exposed, api_versions, debug_endpoints, django_admin)
 LAMBDA_RULES: tuple = (lambda_object_authz, lambda_mass_assignment, lambda_function_level,
-                       lambda_regex, lambda_pagination, lambda_decompression)
+                       lambda_regex, lambda_pagination, lambda_decompression, lambda_flows)
 
 
 def code_findings(project: PyProject) -> list:

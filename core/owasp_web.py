@@ -268,6 +268,8 @@ _add(["PY-RES-002"], "A06", "A04", "API4")
 _add(["PY-RES-001", "PY-RES-003", "PY-RES-005"], "A06", "A04", "API4")
 _add(["PY-INT-001", "PY-INT-002", "PY-INT-003"], "A08", "A08", None)
 _add(["PY-CONSUME-002"], "A08", "A08", "API10", "always")
+_add(["PY-DES-001"], "A06", "A04", "API6", "always")
+_add(["PY-INV-001", "PY-INV-002", "PY-INV-003", "PY-INV-004"], "A02", "A05", "API9", "always")
 # Oracle PL/SQL (checks/sqlcode/plsql_rules.py). API tags only reach findings on an API
 # surface (ORDS, Plan 4) unless marked always.
 _add([f"PLSQL-INJ-00{n}" for n in range(1, 7)], "A05", "A03", "API8")
