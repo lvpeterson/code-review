@@ -461,6 +461,8 @@ _REPEATS = (_sre.MAX_REPEAT, _sre.MIN_REPEAT)
 _POSSESSIVE = getattr(_sre, "POSSESSIVE_REPEAT", None)
 _ATOMIC = getattr(_sre, "ATOMIC_GROUP", None)
 _BIG = 10
+_MAX_PAIRS = 200  # distinct variable parts compared across iterations
+_CHARS = (_sre.LITERAL, _sre.NOT_LITERAL, _sre.ANY, _sre.IN, _sre.RANGE, _sre.CATEGORY)
 
 _CATEGORY = {
     "DIGIT": str.isdigit,
@@ -473,15 +475,23 @@ _CATEGORY = {
 class _Regex:
     """Ambiguity test on the parsed pattern; the pattern is never run."""
 
-    def __init__(self, pattern: str):
-        self.tree = _sre_parser.parse(pattern)
+    def __init__(self, pattern: str, flags: int = 0):
+        self.tree = _sre_parser.parse(pattern, flags)
         self.ignore = bool(self.tree.state.flags & re.IGNORECASE)
         self.sample = frozenset(range(128)) | frozenset(map(ord, pattern)) | {0xE9, 0x661, 0xA0}
         self.cache: dict = {}
         self.budget = 2_000_000
+        self.doubtful = 0  # alternations whose alternative is not picked by the first character
 
     def chars(self, op, arg) -> frozenset:
         """The sample characters one single-character token can match."""
+        key = (op, str(arg))
+        hit = self.cache.get(key)
+        if hit is None:
+            hit = self.cache[key] = self._chars(op, arg)
+        return hit
+
+    def _chars(self, op, arg) -> frozenset:
         if op is _sre.LITERAL:
             out = {arg}
         elif op is _sre.NOT_LITERAL:
@@ -499,80 +509,165 @@ class _Regex:
             out = {c for c in self.sample if arg[0] <= c <= arg[1]}
         elif op is _sre.IN:
             negate = bool(arg) and arg[0][0] is _sre.NEGATE
-            key = tuple((o, str(a)) for o, a in arg)
-            hit = self.cache.get(key)
-            if hit is None:
-                out = set()
-                for o, a in arg[1 if negate else 0:]:
-                    out |= self.chars(o, a)
-                hit = self.cache[key] = frozenset(self.sample - out if negate else out)
-            return hit
+            out = set()
+            for o, a in arg[1 if negate else 0:]:
+                out |= self.chars(o, a)
+            return frozenset(self.sample - out if negate else out)
         else:
             return self.sample
         if self.ignore:
             out = set(out) | {ord(chr(c).swapcase()) for c in out if len(chr(c).swapcase()) == 1}
         return frozenset(out)
 
-    def scan(self, seq, mandatory: list, variable: list) -> None:
-        """Split one iteration of a repeat into the characters every iteration must consume and
-        the parts whose length can vary (by the characters they can consume)."""
+    def spend(self, amount: int = 1) -> None:
+        self.budget -= amount
+        if self.budget < 0:
+            raise RecursionError
+
+    def scan(self, seq, out: list) -> None:
+        """One iteration of a repeat, in order: (True, chars) for a character every iteration must
+        consume, (False, chars) for a part whose length can vary."""
         for op, arg in seq:
-            self.budget -= 1
-            if self.budget < 0:
-                raise RecursionError
+            self.spend()
             if op is _sre.SUBPATTERN:
-                self.scan(arg[3], mandatory, variable)
+                self.scan(arg[3], out)
             elif op in _REPEATS:
                 low, high, sub = arg
-                inner_m: list = []
-                inner_v: list = []
-                self.scan(sub, inner_m, inner_v)
-                every = frozenset().union(*inner_m, *inner_v)
+                inner: list = []
+                self.scan(sub, inner)
+                every = frozenset().union(*(c for _m, c in inner))
+                out.extend(x for x in inner if low >= 1 or not x[0])
                 if high > low and high > 1 or (low == 0 and high == 1 and every):
-                    variable.append(every)
-                if low >= 1:
-                    mandatory.extend(inner_m)
-                variable.extend(inner_v)
+                    out.append((False, every))
             elif op is _sre.BRANCH:
-                branches = []
-                for b in arg[1]:
-                    m: list = []
-                    v: list = []
-                    self.scan(b, m, v)
-                    branches.append((m, v))
-                    variable.extend(v)
-                every = frozenset().union(*(x for m, v in branches for x in m + v))
-                lengths = {(len(m), bool(v)) for m, v in branches}
-                firsts = [m[0] for m, _v in branches if m]
-                overlap = any(a & b for i, a in enumerate(firsts) for b in firsts[i + 1:])
-                if len(lengths) == 1 and not overlap and all(m for m, _v in branches):
-                    mandatory.append(frozenset().union(*(m[0] for m, _v in branches)))
-                elif len(lengths) == 1 and all(len(m) == 1 and not v for m, v in branches):
-                    variable.append(every)  # (.|\s): two ways to read one character
-                    mandatory.append(every)
-                else:
-                    variable.append(every)
+                self.branch(arg[1], out)
             elif op is _ATOMIC or (_POSSESSIVE is not None and op is _POSSESSIVE):
-                sub = arg if op is _ATOMIC else arg[2]
-                m, v = [], []
-                self.scan(sub, m, v)
-                mandatory.extend(m)  # it never gives characters back, so it adds no choice
-            elif op in (_sre.LITERAL, _sre.NOT_LITERAL, _sre.ANY, _sre.IN, _sre.RANGE, _sre.CATEGORY):
-                mandatory.append(self.chars(op, arg))
+                inner = []
+                self.scan(arg if op is _ATOMIC else arg[2], inner)
+                out.extend(x for x in inner if x[0])  # it never gives characters back, so it adds no choice
+            elif op in _CHARS:
+                out.append((True, self.chars(op, arg)))
             elif op is _sre.GROUPREF:
-                variable.append(self.sample)
+                out.append((False, self.sample))
+
+    def first(self, seq) -> Optional[frozenset]:
+        """The characters `seq` must start with; None when it can start in a way not read here."""
+        for op, arg in seq:
+            self.spend()
+            if op in (_sre.AT, _sre.ASSERT, _sre.ASSERT_NOT):
+                continue
+            if op in _CHARS:
+                return self.chars(op, arg)
+            if op is _sre.SUBPATTERN and not arg[1]:
+                return self.first(arg[3])
+            if op in _REPEATS and arg[0] >= 1:
+                return self.first(arg[2])
+            if op is _sre.BRANCH:
+                parts = [self.first(b) for b in arg[1]]
+                return None if None in parts else frozenset().union(*parts)
+            return None
+        return None
+
+    def branch(self, alternatives, out: list) -> None:
+        # each alternative element by element, so that what ends a variable part can be seen
+        parsed: list = []
+        doubtful = self.doubtful
+        for b in alternatives:
+            elements = list(b)
+            while len(elements) == 1 and elements[0][0] is _sre.SUBPATTERN:
+                elements = list(elements[0][1][3])
+            items: list = []
+            for element in elements:
+                got: list = []
+                self.scan([element], got)
+                items.append(got)
+            parsed.append(items)
+        branches = [[x for got in items for x in got] for items in parsed]
+        starts = [self.first(b) for b in alternatives]
+        if doubtful == self.doubtful and None not in starts and _disjoint(starts):
+            every_start = frozenset().union(*starts)
+            if all(self.ends(items, every_start) for items in parsed):
+                out.append((True, every_start))  # the first character picks the alternative
+                return
+        self.doubtful += 1
+        out.extend(x for b in branches for x in b if not x[0])
+        every = frozenset().union(*(c for b in branches for _m, c in b))
+        needed = [[c for m, c in b if m] for b in branches]
+        variable = [any(not m for m, _c in b) for b in branches]
+        lengths = {(len(n), v) for n, v in zip(needed, variable)}
+        firsts = [n[0] for n in needed if n]
+        if len(lengths) == 1 and all(needed) and _disjoint(firsts):
+            out.append((True, frozenset().union(*firsts)))
+        elif len(lengths) == 1 and all(len(n) == 1 for n in needed) and not any(variable):
+            out.append((False, every))  # (.|\s): two ways to read one character
+            out.append((True, every))
+        else:
+            out.append((False, every))
+
+    def ends(self, items: list, starts: frozenset) -> bool:
+        """No variable part of an alternative can run into the next iteration or into another
+        variable part of the same alternative."""
+        flat = [x for got in items for x in got]
+        open_: set = set()  # variable parts that nothing mandatory has closed yet
+        for mandatory, chars in flat:
+            self.spend(len(open_) + 1)
+            if mandatory:
+                open_ = {v for v in open_ if v & chars}
+            elif any(v & chars for v in open_):
+                return False
+            elif chars:
+                open_.add(chars)
+        after: set = set()  # the mandatory characters that follow in this alternative
+        for mandatory, chars in reversed(flat):
+            if mandatory:
+                after.add(chars)
+            elif chars & starts:
+                self.spend(len(after))
+                if not any(not (m & chars) for m in after):
+                    return False
+        return True
+
+    def flanked(self, items: list) -> bool:
+        """A variable part at the end of one iteration and one at the start of the next can share
+        characters, with nothing mandatory between them that stops it: `(\\s*,\\s*)*`."""
+        def sides(seq) -> set:
+            found: set = set()
+            seen: frozenset = frozenset()
+            for mandatory, chars in seq:
+                if mandatory:
+                    if chars not in seen:
+                        self.spend(len(seen))
+                        seen = seen | {chars}
+                elif chars:
+                    found.add((chars, seen))
+            return found
+
+        lead, trail = sides(items), sides(reversed(items))
+        if len(lead) > _MAX_PAIRS or len(trail) > _MAX_PAIRS:
+            raise RecursionError
+        for end, after in trail:
+            for start, before in lead:
+                shared = end & start
+                if shared:
+                    self.spend(len(after) + len(before))
+                    if all(m & shared for m in after) and all(m & shared for m in before):
+                        return True
+        return False
 
     def walk(self, seq) -> bool:
         for op, arg in seq:
             if op in _REPEATS:
                 low, high, sub = arg
                 if high >= _BIG:
-                    mandatory: list = []
-                    variable: list = []
-                    self.scan(sub, mandatory, variable)
-                    for v in variable:
+                    items: list = []
+                    self.scan(sub, items)
+                    mandatory = {c for m, c in items if m}
+                    for v in {c for m, c in items if not m}:
+                        self.spend(len(mandatory))
                         if v and not any(not (m & v) for m in mandatory):
                             return True
+                    if self.flanked(items):
+                        return True
                 if self.walk(sub):
                     return True
             elif op is _sre.SUBPATTERN:
@@ -593,7 +688,16 @@ class _Regex:
         return False
 
 
-def catastrophic(pattern) -> Optional[bool]:
+def _disjoint(sets: list) -> bool:
+    seen: set = set()
+    for chars in sets:
+        if not seen.isdisjoint(chars):
+            return False
+        seen |= chars
+    return True
+
+
+def catastrophic(pattern, flags: int = 0) -> Optional[bool]:
     """True when the pattern has a nested quantifier that can backtrack exponentially; None when
     it cannot be judged (too large to analyse). Parsed only, never run."""
     if isinstance(pattern, bytes):
@@ -601,7 +705,7 @@ def catastrophic(pattern) -> Optional[bool]:
     if len(pattern) > _MAX_PATTERN:
         return None
     try:
-        r = _Regex(pattern)
+        r = _Regex(pattern, flags)
         return r.walk(r.tree)
     except re.error:
         return False
@@ -613,13 +717,56 @@ def catastrophic(pattern) -> Optional[bool]:
 _RE_SUBJECT = {"match": 1, "search": 1, "fullmatch": 1, "findall": 1, "finditer": 1, "split": 1, "sub": 2, "subn": 2}
 
 
+# re function -> position of its flags
+_RE_FLAGS = {"match": 2, "search": 2, "fullmatch": 2, "findall": 2, "finditer": 2, "split": 3, "sub": 4, "subn": 4,
+             "compile": 1}
+
+
+def _flag_value(project: PyProject, module: str, node, depth: int = 0) -> Optional[int]:
+    """The value of a `flags` expression, None when it cannot be read."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitOr, ast.Add)):
+        parts = [_flag_value(project, module, x, depth + 1) for x in (node.left, node.right)]
+        return None if None in parts else parts[0] | parts[1]
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        q = _lib(project, module, node)
+        if q.startswith("re."):
+            flag = getattr(re, q[3:], None)
+            return int(flag) if isinstance(flag, re.RegexFlag) else None
+    if isinstance(node, ast.Name) and depth < 3:
+        values = [x for x in _tree(project, module).bindings(node) if x is not node]
+        if values:
+            found = {None if x is None else _flag_value(project, module, x, depth + 1) for x in values}
+            return found.pop() if len(found) == 1 else None
+    v = read_value(project, module, node)
+    return v.value if v.state == "const" and type(v.value) is int else None
+
+
+def _with_flags(project: PyProject, module: str, call: ast.Call, leaf: str) -> list:
+    """(pattern, flags or None) for the constant pattern of an `re.<leaf>(...)` call."""
+    v = read_value(project, module, _arg(call, 0, "pattern"))
+    if v.state != "const" or not isinstance(v.value, (str, bytes)):
+        return []
+    node = _arg(call, _RE_FLAGS[leaf], "flags")
+    if node is not None:
+        flags = _flag_value(project, module, node)
+    else:
+        flags = None if any(k.arg is None for k in call.keywords) else 0
+    return [(v.value, flags)]
+
+
+def _judge(pattern, flags: Optional[int]) -> Optional[bool]:
+    """`catastrophic`, where flags that cannot be read leave anything not already bad unjudged."""
+    if flags is None:
+        return True if catastrophic(pattern) is True else None
+    return catastrophic(pattern, flags)
+
+
 def _pattern_of(project: PyProject, module: str, node, depth: int = 0) -> list:
-    """The constant patterns a compiled-regex expression can hold."""
+    """(pattern, flags) for the constant patterns a compiled-regex expression can hold."""
     if depth > 3:
         return []
     if isinstance(node, ast.Call) and _lib(project, module, node.func) == "re.compile":
-        v = read_value(project, module, _arg(node, 0, "pattern"))
-        return [v.value] if v.state == "const" and isinstance(v.value, (str, bytes)) else []
+        return _with_flags(project, module, node, "compile")
     if isinstance(node, ast.Name):
         values = [x for x in _tree(project, module).bindings(node) if x is not None and x is not node]
         if values:
@@ -648,8 +795,7 @@ def _regex(project: PyProject, units) -> list:
                 q = _lib(project, module, call.func)
                 leaf = q[3:] if q.startswith("re.") else ""
                 if leaf in _RE_SUBJECT:
-                    v = read_value(project, module, _arg(call, 0, "pattern"))
-                    patterns = [v.value] if v.state == "const" and isinstance(v.value, (str, bytes)) else []
+                    patterns = _with_flags(project, module, call, leaf)
                     subject = _arg(call, _RE_SUBJECT[leaf], "string")
                 elif isinstance(call.func, ast.Attribute) and call.func.attr in _RE_SUBJECT:
                     patterns = _pattern_of(project, module, call.func.value)
@@ -658,7 +804,7 @@ def _regex(project: PyProject, units) -> list:
                     continue
                 for p in patterns:
                     if p not in judged:
-                        judged[p] = catastrophic(p)
+                        judged[p] = _judge(*p)
                 verdicts = [judged[p] for p in patterns]
                 if not any(v is not False for v in verdicts) or not unit.request(frame, subject):
                     continue

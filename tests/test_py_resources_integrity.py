@@ -672,3 +672,62 @@ def test_drf_builtin_limit_offset(tmp_path, attrs, settings, extra):
 ])
 def test_drf_limit_offset_not_reported(tmp_path, attrs, settings, extra):
     assert [f for f in drf(tmp_path, attrs, settings, extra) if f.severity == "medium"] == []
+
+
+# -- regex flags, linear alternations, variable parts around a separator --------------------
+
+VERBOSE = 'P = r"""\n  ^ (?: [a-z]+ \\s? )+ $   # words\n"""\n'
+
+
+@pytest.mark.parametrize("body,head,want", [
+    ("re.match(P, request.form['q'], re.VERBOSE)", VERBOSE, "yes"),
+    ("re.match(P, request.form['q'], flags=re.X | re.I)", VERBOSE, "yes"),
+    ("re.sub(P, '', request.form['q'], 0, re.X)", VERBOSE, "yes"),
+    ("re.compile(P, re.VERBOSE).match(request.form['q'])", VERBOSE, "yes"),
+    ("Q.match(request.form['q'])", VERBOSE + "F = re.X\nQ = re.compile(P, flags=F)\n", "yes"),
+    ("re.match(P, request.form['q'])", VERBOSE.replace('r"""', 'r"""(?x)'), "yes"),
+    ("re.match(r'(a+ )+ $', request.form['q'], re.X)", "", "yes"),
+    ("re.match(r'(a+A)+$', request.form['q'], re.I)", "", "yes"),
+    ("re.match(r'^[a-z]+$', request.form['q'], load())", "", "REVIEW"),
+    ("re.compile(r'^[a-z]+$', **opts).match(request.form['q'])", "", "REVIEW"),
+    ("re.match(r'(a+)+$', request.form['q'], load())", "", "yes"),
+    ("re.match(r'^[a-z]+$', request.form['q'], re.I)", "", "no"),
+])
+def test_redos_flags(tmp_path, body, head, want):
+    assert verdict(view(tmp_path, body, "PY-RES-004", "import re\n" + head)) == want
+
+
+LINEAR = [r'"(?:[^"\\]|\\.)*"', r"'(?:\\.|[^\\'])*'", r"(?:%[0-9a-f]{2}|[a-z0-9])*$", r"^(?:foo|ba)+$",
+          r"^(?:[a-z]|--)+$", r"^(?:\s|#[^\n]*\n)*$"]
+AMBIGUOUS = [r"(a+|b)*$", r"(?:1[a-z]*|a)*$", r"(?:#[a-z#]*|y)*$", r"(?:x|\w\w)+$", r"(?:\s*,|;)*\s*x",
+             r"(?:\s|#[^\n]*\n?)*$", r"(?:a\d*|\d)+$", r"(?:x(?:a|a?)|y)+$", r"(?:xa?a?|y)+$"]
+FLANKED = [r"^(\s*,\s*)*$", r"(?:\s*;\s*)+x", r"^(\w+,\w+)*$", r"(?:-*=-*)*$"]
+
+
+@pytest.mark.parametrize("pattern", LINEAR)
+def test_redos_linear_alternation(pattern):
+    assert R.catastrophic(pattern) is False
+
+
+@pytest.mark.parametrize("pattern", AMBIGUOUS + FLANKED)
+def test_redos_ambiguous_iteration(pattern):
+    assert R.catastrophic(pattern) is not False
+
+
+@pytest.mark.parametrize("pattern", [r"(?:\s*,)*$", r"(?:,\s*\w+)*", r"^(?:\s*\w+\s*=\s*\w+\s*;)*$",
+                                     r"^[A-Z][a-z]+(?: [A-Z][a-z]+)*$", r"^\d+(,\d{3})*(\.\d+)?$"])
+def test_redos_separated_iteration(pattern):
+    assert R.catastrophic(pattern) is False
+
+
+def test_redos_flanked_separator_on_request_data(tmp_path):
+    assert verdict(view(tmp_path, r"re.match(r'^(\s*,\s*)*$', request.form['q'])", "PY-RES-004", "import re\n")) == "yes"
+
+
+@pytest.mark.parametrize("pattern", ["(a|a)*" * 1000, "(?:" + "[a-z]|" * 3000 + "a)+", "(a+)" * 4000,
+                                     "(?:(?:a|b)*c)*" * 1300, "(?:" + r"a*," * 2000 + ")*",
+                                     "(?:" + "|".join("%s\\d*;" % chr(0x100 + i) for i in range(2500)) + ")*"])
+def test_redos_analysis_cost(pattern):
+    start = time.perf_counter()
+    R.catastrophic(pattern)
+    assert time.perf_counter() - start < 0.3
