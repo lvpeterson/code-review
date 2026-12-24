@@ -852,6 +852,13 @@ def test_non_empty_validators_with_an_unreadable_element_are_clean(tmp_path):
     (r"^(https://a\.example\.com|https://b\.example\.com)$", None),
     (r"^(https://a\.example\.com|https://b\.example\.com)", ("low", "REVIEW")),
     (r"^(?:a+)+$", ("low", "REVIEW")),
+    (r"^https://app\.example\.com.*$", ("low", "REVIEW")),
+    (r"^https://.*\.example\.com.*$", ("low", "REVIEW")),
+    (r"^https://app\.example\.com(.*)$", ("low", "REVIEW")),
+    (r"^https://app\.example\.com.+?\Z", ("low", "REVIEW")),
+    (r"^https://app\.example\.com.{2,}/?$", ("low", "REVIEW")),
+    (r"^https://app\.example\.com/.*$", None),
+    (r"^https://app\.example\.com(/.*)?$", None),
 ])
 def test_cors_regex_permissiveness(tmp_path, pattern, expect):
     for name in ("CORS_ALLOWED_ORIGIN_REGEXES", "CORS_ORIGIN_REGEX_WHITELIST"):

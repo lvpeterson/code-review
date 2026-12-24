@@ -517,13 +517,44 @@ def _has_dot(tree) -> bool:
     return False
 
 
+def _takes_any(items) -> bool:
+    """One piece that matches both a letter and a dot (`.`, `[\\s\\S]`, `[^/]`)."""
+    if len(items) != 1:
+        return False
+    op, av = items[0]
+    name = str(op)
+    if name == "IN":
+        return _in_class(av, "a") and _in_class(av, ".")
+    return name == "ANY" or (name == "NOT_LITERAL" and av != ord("."))
+
+
+def _open_tail(items) -> bool:
+    """The match ends in a repeat that takes any character (dots too), with no literal `/` before
+    it to end the host, so the end anchor holds nothing. Items that can be empty are looked past."""
+    for i in range(len(items) - 1, -1, -1):
+        op, av = items[i]
+        if str(op) == "BRANCH":
+            return any(_open_tail(items[:i] + _flat(b)) for b in av[1])
+        if str(op) not in _REPEATS:
+            return False
+        lo, hi, sub = av
+        body = _flat(sub)
+        if hi > 1 and _takes_any(body):
+            return not (i and str(items[i - 1][0]) == "LITERAL" and items[i - 1][1] == ord("/"))
+        if _open_tail(items[:i] + body):
+            return True
+        if lo:
+            return False
+    return False
+
+
 def _end_anchored(tree) -> bool:
     items = _flat(tree)
     if not items:
         return False
     op, av = items[-1]
     if str(op) == "AT":
-        return str(av) in ("AT_END", "AT_END_STRING")
+        return str(av) in ("AT_END", "AT_END_STRING") and not _open_tail(items[:-1])
     if str(op) == "BRANCH":
         return all(_end_anchored(b) for b in av[1])
     return False
