@@ -89,6 +89,13 @@ def _fixed(project: PyProject, module: str, node, depth: int = 0) -> bool:
         return True
     if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
         return all(_fixed(project, module, x, depth + 1) for x in node.elts)
+    if isinstance(node, ast.Name) and node.id in ("__name__", "__package__"):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return all(_fixed(project, module, x, depth + 1) for x in (node.left, node.right))
+    if isinstance(node, ast.JoinedStr):
+        return all(_fixed(project, module, p.value, depth + 1) for p in node.values
+                   if isinstance(p, ast.FormattedValue))
     if isinstance(node, ast.Name) and depth < 3:
         loops = [p for p in _tree(project, module).up(node)
                  if isinstance(p, (ast.For, ast.AsyncFor)) and _dotted(p.target) == node.id]

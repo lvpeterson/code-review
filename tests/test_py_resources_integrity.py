@@ -731,3 +731,19 @@ def test_redos_analysis_cost(pattern):
     start = time.perf_counter()
     R.catastrophic(pattern)
     assert time.perf_counter() - start < 0.3
+
+
+@pytest.mark.parametrize("source,want", [
+    ("import importlib\nimportlib.import_module(__name__ + '.signals')\n", "no"),
+    ("import importlib\nimportlib.import_module(f'{__package__}.x')\n", "no"),
+    ("import importlib\nimportlib.import_module(__package__)\n", "no"),
+    ("import importlib\nn = load()\nimportlib.import_module(f'{__name__}.{n}')\n", "REVIEW"),
+    ("import importlib\nn = load()\nimportlib.import_module(__name__ + n)\n", "REVIEW"),
+])
+def test_dynamic_import_of_own_name(tmp_path, source, want):
+    assert verdict(lib(tmp_path, source, "PY-INT-002")) == want
+
+
+def test_import_of_request_data_still_reported(tmp_path):
+    body = "importlib.import_module(request.args['m'])"
+    assert view(tmp_path, body, "PY-INJ-001", "import importlib\n")
