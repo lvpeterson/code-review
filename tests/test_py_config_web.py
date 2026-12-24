@@ -506,3 +506,52 @@ def test_flask_cors_star_import_is_read(tmp_path):
     fs = flask(tmp_path, "from flask import Flask\nfrom flask_cors import *\napp = Flask(__name__)\n"
                "CORS(app, supports_credentials=True)\n", head="")
     assert sig(fs, "CONFIG-002") == [HIGH]
+
+
+@pytest.mark.parametrize("body", [
+    "from x import settings\nif settings.DEBUG:\n    app.add_middleware(CORSMiddleware, allow_origins=['*'], "
+    "allow_credentials=True)\n",
+    "from x import settings\nif settings.DEBUG:\n    app.add_middleware(SessionMiddleware, secret_key='k', "
+    "max_age=99999999)\n",
+])
+def test_asgi_middleware_behind_a_dev_guard(tmp_path, body):
+    head = ("from fastapi.middleware.cors import CORSMiddleware\n"
+            "from starlette.middleware.sessions import SessionMiddleware\n")
+    assert mine(fast(tmp_path, head + body)) == []
+
+
+@pytest.mark.parametrize("body", [
+    "from flask_cors import CORS\nif app.debug:\n    CORS(app, supports_credentials=True)\n",
+    "from flask_cors import cross_origin\nif app.debug:\n    @app.route('/a')\n"
+    "    @cross_origin(supports_credentials=True)\n    def a():\n        return 'a'\n",
+    "def f(r):\n    if app.debug:\n        r.set_cookie('session', 'v')\n",
+    "from flask_cors import CORS\nif os.environ.get('DEV'):\n    CORS(app, supports_credentials=True)\n",
+])
+def test_flask_sites_behind_a_dev_guard(tmp_path, body):
+    assert mine(flask(tmp_path, body)) == []
+
+
+@pytest.mark.parametrize("body", [
+    "app.config['DEBUG'] = True\nif app.debug:\n    CORS(app, supports_credentials=True)\n",
+    "if not app.debug:\n    CORS(app, supports_credentials=True)\n",
+    "if os.environ.get('DEV', 'false'):\n    CORS(app, supports_credentials=True)\n",
+    "if os.environ.get('DEBUG_DISABLED'):\n    CORS(app, supports_credentials=True)\n",
+])
+def test_guards_that_ship_do_not_skip(tmp_path, body):
+    assert hits(flask(tmp_path, "from flask_cors import CORS\n" + body), "CONFIG-002")
+
+
+@pytest.mark.parametrize("body", [
+    "if os.environ.get('DEV'):\n    app.run(debug=True)\n",
+    "if os.getenv('FLASK_DEBUG') == '1':\n    app.debug = True\n",
+    "if app.config['ENV'] == 'development':\n    app.run(debug=True)\n",
+])
+def test_old_debug_reach_behind_a_dev_guard_is_review(tmp_path, body):
+    assert sig(flask(tmp_path, body), "CONFIG-001") == [R_LOW]
+
+
+def test_old_debug_reach_in_a_test_file_is_review(tmp_path):
+    fs = flask(tmp_path, "app.run(debug=True)\n",
+               extra={"tests/conftest.py": "from app import app\napp.run(debug=True)\napp.debug = True\n"})
+    assert sorted((f.file, f.severity, f.confidence) for f in hits(fs, "CONFIG-001")) == [
+        ("app.py", "medium", None), ("tests/conftest.py", "low", "REVIEW"), ("tests/conftest.py", "low", "REVIEW")]

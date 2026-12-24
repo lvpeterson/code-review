@@ -38,6 +38,8 @@ _SENSITIVE = frozenset({"reset", "resets", "forgot", "forgotten", "invite", "inv
                         "verify", "verification"})
 _WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 _DEV_GUARD_SETTINGS = "settings"
+_DEV_ENV = frozenset({"dev", "development", "debug"})
+_DEV_ENV_FILL = frozenset({"flask", "app", "is", "mode", "fastapi", "django", "api", "server", "local"})
 
 
 # -- shared helpers ---------------------------------------------------------------------------------
@@ -90,6 +92,9 @@ def _is_app_node(node, apps: list) -> bool:
 
 def _guard_value(project: PyProject, module: str, n, apps: list) -> Optional[bool]:
     """What a condition is in production, for the guards that only mean development or testing."""
+    env = _dev_env(project, module, n)
+    if env is not None and not env[0]:  # a truthy default is on where the variable is not set
+        return False
     if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
         r = _guard_value(project, module, n.operand, apps)
         return None if r is None else not r
@@ -114,9 +119,53 @@ def _guard_value(project: PyProject, module: str, n, apps: list) -> Optional[boo
                 return isinstance(op, ast.NotIn)
         elif isinstance(op, (ast.Eq, ast.NotEq)):
             for x, y in ((a, b), (b, a)):
+                default = _dev_env(project, module, x)
+                if default is not None and isinstance(y, ast.Constant) and y.value and default[0] != y.value:
+                    return isinstance(op, ast.NotEq)
                 if isinstance(y, ast.Constant) and y.value == "development" and _config_key(x) == "ENV":
                     return isinstance(op, ast.NotEq)
     return None
+
+
+def _dev_env(project: PyProject, module: str, n) -> Optional[tuple]:
+    """(default,) for a read of an environment variable that only a developer sets (`DEV`,
+    `FLASK_DEBUG`) and that is off when it is not set, else None."""
+    default = None
+    if isinstance(n, ast.Subscript) and _dotted_q(project, module, n.value) == "os.environ":
+        key = n.slice
+    elif isinstance(n, ast.Call) and _dotted_q(project, module, n.func) in ("os.environ.get", "os.getenv") \
+            and n.args:
+        key = n.args[0]
+        node = n.args[1] if len(n.args) > 1 else next((k.value for k in n.keywords if k.arg == "default"), None)
+        if node is not None:
+            if not isinstance(node, ast.Constant):
+                return None
+            default = node.value
+    else:
+        return None
+    if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+        return None
+    words = {w.lower() for w in _WORDS.findall(key.value)}
+    return (default,) if words & _DEV_ENV and words <= _DEV_ENV | _DEV_ENV_FILL else None
+
+
+def _ships_debug(project: PyProject, module: str, test, apps: list) -> bool:
+    """True when a debug flag the condition tests is readably on in what ships: the guarded code
+    then runs in production."""
+    def on(v) -> bool:
+        return v is not None and v.state == "const" and bool(v.value)
+
+    for n in ast.walk(test):
+        app_debug = (isinstance(n, ast.Attribute) and n.attr == "debug" and _is_app_node(n.value, apps)) \
+            or _config_key(n) == "DEBUG"
+        if app_debug:
+            if any(on(getattr(a, "values", {}).get("DEBUG")) or on(getattr(a, "kwargs", {}).get("debug"))
+                   for a in apps):
+                return True
+        elif (isinstance(n, ast.Name) and n.id == "DEBUG") or (isinstance(n, ast.Attribute) and n.attr == "DEBUG"):
+            if on(cm.read_value(project, module, n)):
+                return True
+    return False
 
 
 def _config_key(n) -> Optional[str]:
@@ -141,7 +190,7 @@ def _dev_only(project: PyProject, mod: Module, apps: list) -> set:
     for n in ast.walk(mod.pf.tree):
         if isinstance(n, ast.If):
             r = _guard_value(project, mod.name, n.test, apps)
-            if r is not None:
+            if r is not None and not _ships_debug(project, mod.name, n.test, apps):
                 mark(n.orelse if r else n.body)
         elif isinstance(n, ast.ClassDef) and pyenv.is_dev_class(n.name):
             mark(n.body)
@@ -222,15 +271,19 @@ _DEBUG_TITLE = "Debug mode appears to be enabled"
 
 def _debug_reach(project: PyProject, routes: list, framework: str) -> list:
     """`<x>.run(debug=True)` and `<x>.debug = True` on any object in any file: the reach of the
-    earlier Flask check, which nothing may fall out of."""
+    earlier Flask check, which nothing may fall out of. In a test file or behind a development
+    guard it is a REVIEW item."""
     from languages.python._ast_utils import dotted_name, literal, parse_source  # lazy: avoids a cycle
 
     out: list = []
+    apps = _all_apps(project)
     for py_file in iter_files(project.root, (".py",)):
-        tree = parse_source(read_text_safe(py_file), str(py_file))
+        rel = str(py_file.relative_to(project.root)).replace("\\", "/")
+        mod = project.module_for_rel(rel)
+        tree = mod.pf.tree if mod else parse_source(read_text_safe(py_file), str(py_file))
         if tree is None:
             continue
-        rel = str(py_file.relative_to(project.root)).replace("\\", "/")
+        dev = _dev_only(project, mod, apps) if mod else set()
         for node in ast.walk(tree):
             desc = None
             if isinstance(node, ast.Call):
@@ -246,6 +299,10 @@ def _debug_reach(project: PyProject, routes: list, framework: str) -> list:
             if desc:
                 f = config_checks.debug_mode_finding(rel, node.lineno, desc)
                 f.api_surface = any_api(routes)
+                if id(node) in dev or pyenv.is_test_file(rel):
+                    f.severity, f.confidence = "low", "REVIEW"
+                    f.description += " It is in a test file or behind a development guard."
+                    f._dev_site = True  # type: ignore[attr-defined]
                 out.append(f)
     return out
 
@@ -486,12 +543,16 @@ def _flask_cors(project: PyProject, routes: list, framework: str) -> list:
     rep = _WebReport(any_api(routes))
     apps = cm.flask_apps(project)
     sites: list = []  # (file, line, what, opts, splat, apps)
+    every = _all_apps(project)
     for s, opts, splat, app in _instance_sites(project, "flask_cors.CORS"):
+        if _guarded(project, s, every):
+            continue
         sites.append((_rel(project, s.module), s.call.lineno, "CORS()", opts, splat, _apps_for(project, app, apps)))
     for mod, _node, d in _decorators(project):
         call = d if isinstance(d, ast.Call) else None
         q = _dotted_q(project, mod.name, call.func if call else d)
-        if not (q.startswith("flask_cors.") and q.rsplit(".", 1)[-1] == "cross_origin"):
+        if not (q.startswith("flask_cors.") and q.rsplit(".", 1)[-1] == "cross_origin") \
+                or id(d) in _dev_only(project, mod, every):
             continue
         opts = {k.arg: (mod.name, k.value) for k in call.keywords if k.arg} if call else {}
         splat = bool(call) and any(k.arg is None for k in call.keywords)
@@ -527,12 +588,15 @@ def _middleware_sites(project: PyProject, leaf: str, library: tuple) -> list:
             continue
         calls[(_rel(project, s.module), s.call.lineno)] = s
     out: list = []
-    seen: set = set()
+    every = _all_apps(project)
+    seen = {site for site, s in calls.items() if _guarded(project, s, every)}  # development only
     for app in cm.asgi_apps(project):
         for m in app.middleware:
             if m.qualified.rsplit(".", 1)[-1] != leaf:
                 continue
             site = (str(m.file).replace("\\", "/"), m.line)
+            if site in seen and _guarded(project, calls[site], every):
+                continue
             seen.add(site)
             s = calls.get(site)
             splat = s is not None and _call_opts(s)[1]
@@ -958,7 +1022,12 @@ def _once(findings: list) -> list:
 def flask_config(project: PyProject, routes: list, framework: str) -> list:
     parts = (_debug_reach, _flask_debug, _flask_cors, _flask_host, _talisman, _proxy_fix, _flask_settings,
              _upload_limit, _propagate)
-    return _once(rulebase.run(project, parts, routes, framework))
+    out = rulebase.run(project, parts, routes, framework)
+    # the same site judged from the configuration model must not restore the full severity
+    dev = {(f.file, f.line) for f in out if getattr(f, "_dev_site", False)}
+    out = [f for f in out if f.check_id != "CONFIG-001" or (f.file, f.line) not in dev
+           or getattr(f, "_dev_site", False)]
+    return _once(out)
 
 
 def asgi_config(project: PyProject, routes: list, framework: str) -> list:
@@ -974,10 +1043,14 @@ def _code_finding(rid: str, severity: str, review: bool, title: str, desc: str, 
 def cookie_calls(project: PyProject) -> list:
     out: list = []
     title = "A session or token cookie is set without Secure and HttpOnly"
+    every = None
     for s in call_sites(project):
         f = s.call.func
         leaf = f.attr if isinstance(f, ast.Attribute) else ""
         if leaf not in ("set_cookie", "set_signed_cookie"):
+            continue
+        every = _all_apps(project) if every is None else every
+        if _guarded(project, s, every):
             continue
         opts, splat = _call_opts(s)
         args = s.call.args
