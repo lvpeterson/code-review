@@ -242,7 +242,16 @@ func (a *fa) storeFact(loc Loc, f *Fact) {
 }
 
 func (a *fa) storeLabels(loc Loc, ls *LabelSet) {
-	a.storeFact(loc, &Fact{L: *ls})
+	if a.built[loc.O] == nil {
+		a.storeFact(loc, &Fact{L: *ls})
+		return
+	}
+	ls.each(func(p string, l *Label) { // a called function wrote it: decided by the place, as a store here is
+		f := &Fact{}
+		f.L.Add("", l)
+		at := Loc{loc.O, joinPath(loc.Path, p)}
+		a.storeFact(at, a.storedInRequest(at, f))
+	})
 }
 
 // transparent records that a pointer loaded from memory of a parameter or a global points to the place it was

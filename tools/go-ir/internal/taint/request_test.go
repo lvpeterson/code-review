@@ -304,6 +304,64 @@ func RetPassedBack(w http.ResponseWriter, r *http.Request) {
 	http.DefaultClient.Do(other) // @rzdo
 }
 
+// the URL is changed by a function that gets only the URL
+func setURL(u *url.URL, h string) { u.Host = h }
+
+func setURLDeep(u *url.URL, h string) { setURL(u, h) }
+
+func setQuery(u *url.URL, q string) { u.RawQuery = q }
+
+func showURL(u *url.URL, q string) string { return u.Path + q }
+
+type urlSetter interface{ set(u *url.URL, h string) }
+type plainSetter struct{}
+
+func (plainSetter) set(u *url.URL, h string) { setURL(u, h) }
+
+func RetSetURL(w http.ResponseWriter, r *http.Request) {
+	req := build(strings.NewReader(r.FormValue("b")))
+	setURL(req.URL, r.FormValue("h")) // @su
+	http.DefaultClient.Do(req) // @sudo
+}
+
+func RetSetAlias(w http.ResponseWriter, r *http.Request) {
+	req := withAuth(build(nil))
+	u := req.URL
+	setURLDeep(u, r.FormValue("h")) // @sv
+	http.DefaultClient.Do(req) // @svdo
+}
+
+func RetSetIface(w http.ResponseWriter, r *http.Request) {
+	var s urlSetter = plainSetter{}
+	req, _ := buildErr(r.Context(), nil)
+	s.set(req.URL, r.FormValue("h")) // @si
+	http.DefaultClient.Do(req) // @sido
+}
+
+func RetSetFixed(w http.ResponseWriter, r *http.Request) {
+	req := build(strings.NewReader(r.FormValue("b")))
+	setURL(req.URL, "db.internal")
+	http.DefaultClient.Do(req) // @sfdo
+}
+
+func RetSetQuery(w http.ResponseWriter, r *http.Request) {
+	req := build(strings.NewReader(r.FormValue("b")))
+	setQuery(req.URL, r.FormValue("q")) // @sq
+	http.DefaultClient.Do(req) // @sqdo
+}
+
+func HereSetQuery(w http.ResponseWriter, r *http.Request) {
+	req, _ := http.NewRequest("POST", fixed, strings.NewReader(r.FormValue("b")))
+	setQuery(req.URL, r.FormValue("q")) // @hq
+	http.DefaultClient.Do(req) // @hqdo
+}
+
+func RetShowURL(w http.ResponseWriter, r *http.Request) {
+	req := build(strings.NewReader(r.FormValue("b")))
+	_ = showURL(req.URL, r.FormValue("q"))
+	http.DefaultClient.Do(req) // @swdo
+}
+
 func RetBody(w http.ResponseWriter, r *http.Request) {
 	req := build(strings.NewReader(r.FormValue("b")))
 	http.DefaultClient.Do(req) // @rbdo
@@ -377,6 +435,9 @@ func TestOutgoingRequestParts(t *testing.T) {
 		flowText("ssrf", m["ro"], m["rodo"], false, "type"),
 		flowText("ssrf", m["ry"], m["rydo"], false, "type"),
 		flowText("ssrf", m["rz"], m["rzdo"], false, "type"),
+		flowText("ssrf", m["su"], m["sudo"], false, "type"),
+		flowText("ssrf", m["sv"], m["svdo"], false, "type"),
+		flowText("ssrf", m["si"], m["sido"], false, "type"),
 		flowText("ssrf", m["ufield"], m["ufielddo"], false, "type"),
 		flowText("ssrf", m["hc"], m["hcdo"], false, "type"),
 		flowText("ssrf", m["back"], m["backget"], false, "type"), flowText("sql", m["back"], m["backsql"], false, "type"),

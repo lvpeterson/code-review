@@ -75,16 +75,17 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
   is in the body as well. When the parts may be mixed again the flow is `REVIEW`: the request was given to a function
   whose body is not in the program, or it sits so deep in a struct (3 steps or more) that the part is lost. A body that
   is read back and used as a URL is a normal flow. A later write to the path or query of a request that the same function
-  built is not reported (as before); in a function that gets the request it is. The front end keeps the parts apart
+  built is not reported, also when that function calls another one to write it; in a function that gets the request from
+  its caller it is. The front end keeps the parts apart
   only for a request the same function builds with `http.NewRequest*`; one that is also kept in another variable or a
   field, written as `&http.Request{...}` or given to a function together with other request data stays `REVIEW`.
   A request that came back from a function (`req := build(body)`, `req = withAuth(req)`) is followed when the function
-  that got it writes to its URL itself (`req.URL.Host = x`, `*req.URL = *u`, `u := req.URL; u.Host = x`).
+  that got it writes to its URL itself (`req.URL.Host = x`, `*req.URL = *u`, `u := req.URL; u.Host = x`) or gives
+  the URL to a function that does (`setURL(req.URL, x)`).
   Known gaps:
   - verify by hand (helper, a definite finding on body-only data): `req.Body = x` set by hand on a request that sits 3 steps
     or more deep in a struct.
-  - silent (helper): the URL of a request that came back from a function is changed by another function that gets only the
-    URL (`setURL(req.URL, x)`), or the request came back inside a struct (`j := newJob(); j.req.URL.Host = x`).
+  - silent (helper): the request came back inside a struct (`j := newJob(); j.req.URL.Host = x`).
   - silent (both producers): the URL is changed through the result of a function that returns it
     (`urlOf(req).Host = x`); the front end reports it when the request itself came back from a function.
   - silent (front end): with `http.NewRequest*` in the same function and no request data in the body, a change of the URL
@@ -609,10 +610,15 @@ vocabulary later rules reuse.
   `os.Exit`. The branch is the body of the `if`, its `else`, or the rest of the block after an `if err == nil` that always
   returns. A branch with no such call stays definite, and so does one that called next first or that
   gives the context only to the standard library (`slog.ErrorContext(c, ...)`).
+- An error tested in a `switch` (`case err != nil:`, `switch err { case nil: ... default: ... }`, `switch err.(type)`) is an
+  error branch as in an `if`: the case, a `default` or later case after `err == nil`, and the code after a switch that has
+  only the `err == nil` case. `break` and `fallthrough` are followed. A switch gives no proof, so the finding is always
+  medium `REVIEW`. In gin a 401 or 403 abort on a copy (`c.Copy()`, `cp := c.Copy()`) or in a new goroutine is no deny.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
-  - silent: a parse or session error assigned to `_`; an error tested in a
-    `switch` case (in gin only when the case does not return, or in a type switch on the error); `nil != err`; a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
+  - silent: a parse or session error assigned to `_`; `nil != err`; a branch of `errors.Is` or `errors.As`, in an
+    `if` or a `switch` case, that only logs (also when another branch denies); a switch on a value made from the error (`switch err != nil { case true: }`,
+    `switch status.Code(err)`); a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
     name after a header check.
   - verify by hand (GO-AUTHZ-001 reports the route): the same lookup with no header check; `errors.Is(err, X)` then next, with a
     later deny on the error; a middleware whose only other deny uses status 400; a middleware held in a package variable of
@@ -627,8 +633,7 @@ vocabulary later rules reuse.
     `c.Next()` and a real bare return is `unknown`. An aborting helper in another package of the module is read by the helper
     (`denies`) but not by the front end (`unknown`).
   - silent (gin, both producers): a bare return on a boolean test of the credential whose name does not say that true is bad
-    (`if stale(tok) { return }`); a type switch on the error (`switch err.(type) { case *x: return }`); a `select` case
-    that only returns (a timeout); a 401 or 403 abort on `c.Copy()` or in a new goroutine, which stops nothing;
+    (`if stale(tok) { return }`); a `select` case that only returns (a timeout);
     `if lib.Check(c) { c.Next(); return }` that falls off the end when `Check` does not abort.
   - verify by hand (gin, both producers, a definite GO-ERR-004 on correct code): a chain that is stopped only after the
     error branch (`if err != nil { c.Set("err", err) }` and then `lib.Finish(c)`), or in the branch by a function of another
