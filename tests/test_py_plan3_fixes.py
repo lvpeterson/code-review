@@ -294,3 +294,59 @@ def r(v=Depends(a), w=Depends(b), name: str = '', db=None):
     ids, notes = _one(tmp_path, {"requirements.txt": "fastapi\n", "app.py": app}, "fastapi")
     assert _FAILED not in notes, notes
     assert {"AUTH-001", "SQLI-001"} <= ids, ids
+
+
+# -- noise filters downgrade, they never silence ----------------------------------------------
+
+
+def _crypto(tmp_path, source, prefix, name="settings.py"):
+    found = pytaint.run(tmp_path, {"requirements.txt": "flask\n", name: source}, "generic")
+    return [(f.check_id, f.line, f.severity, f.confidence) for f in found if f.check_id.startswith(prefix)]
+
+
+@pytest.mark.parametrize("source", [
+    "SECRET_KEY = 'CHANGE_ME_IN_PROD'\n",
+    "SECRET_KEY = 'APP_SECRET'\n",
+    "ENV = {'SECRET_KEY': 'DJANGO_SECRET_KEY'}\n",
+    "app.config.setdefault('SECRET_KEY', 'SUPER_SECRET_VALUE')\n",
+    "import os\nSECRET_KEY = os.getenv('KEY', 'THE_DEFAULT_KEY')\n",
+])
+def test_capitalised_secret_key_literal_is_a_review_item(tmp_path, source):
+    line = source.count("\n")
+    assert _crypto(tmp_path, source, "SECRET-") == [("SECRET-005", line, "low", "REVIEW")]
+
+
+def test_placeholder_secret_key_keeps_its_own_finding(tmp_path):
+    assert _crypto(tmp_path, "SECRET_KEY = 'changeme'\n", "SECRET-") == [("SECRET-006", 1, "high", None)]
+
+
+@pytest.mark.parametrize("call", [
+    "random.sample(token_chars, 8)",
+    "random.sample(secret_alphabet, k=8)",
+    "random.shuffle(password_chars)",
+])
+def test_sampling_security_named_data_is_a_review_item(tmp_path, call):
+    source = f"import random\n\n\ndef f(a):\n    return {call}\n"
+    assert _crypto(tmp_path, source, "PY-CRY-002", "util.py") == [("PY-CRY-002", 5, "low", "REVIEW")]
+
+
+@pytest.mark.parametrize("call", ["random.sample(rows, 5)", "random.sample(STATUS_CODES, 2)",
+                                  "random.sample(session.query(Quote).all(), 2)"])
+def test_sampling_ordinary_data_stays_clean(tmp_path, call):
+    source = f"import random\n\n\ndef f(rows):\n    return {call}\n"
+    assert _crypto(tmp_path, source, "PY-CRY-002", "util.py") == []
+
+
+@pytest.mark.parametrize("expression", [
+    "hashlib.md5(password).hexdigest() + hashlib.md5(token).hexdigest()",
+    "hashlib.md5(token).hexdigest() + hashlib.md5(password).hexdigest()",
+])
+def test_password_hash_does_not_hide_another_weak_hash_on_the_line(tmp_path, expression):
+    source = f"import hashlib\n\n\ndef make_token(password, token):\n    return {expression}\n"
+    found = _crypto(tmp_path, source, "PY-", "util.py")
+    assert sorted(f[0] for f in found) == ["PY-CRY-001", "PY-SESS-002"], found
+
+
+def test_password_hash_alone_is_still_reported_once(tmp_path):
+    source = "import hashlib\n\n\ndef f(password):\n    password_hash = hashlib.md5(password).hexdigest()\n"
+    assert [f[0] for f in _crypto(tmp_path, source, "PY-", "util.py")] == ["PY-SESS-002"]

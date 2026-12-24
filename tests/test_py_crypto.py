@@ -405,8 +405,9 @@ def test_secret_key_literal_is_one_certain_high(tmp_path, src):
     "ENV = {'SECRET_KEY': 'DJANGO_SECRET_KEY'}\n",
     "SECRET_KEY = 'APP_SECRET'\n",
 ])
-def test_secret_key_naming_an_env_variable_is_clean(tmp_path, src):
-    assert secrets_of(scan(tmp_path, src)) == []
+def test_secret_key_naming_an_env_variable_is_a_review_item(tmp_path, src):
+    assert [(f.check_id, f.severity, f.confidence) for f in secrets_of(scan(tmp_path, src))] \
+        == [("SECRET-005", "low", "REVIEW")]
 
 
 def test_env_variable_name_does_not_hide_another_secret_on_the_line(tmp_path):
@@ -581,13 +582,18 @@ def test_cry001_security_target_stays_medium(tmp_path, src):
 
 
 @pytest.mark.parametrize("src", [
-    "import random\ndef augment(tokens):\n    random.shuffle(tokens)\n    return random.sample(tokens, 3)\n",
     "import random\ndef pick_quote(session):\n    return random.choice(session.query(Quote).all())\n",
     "import random\ndef pick_quote(self):\n    return random.choices(self.session.query(Quote).filter(x).all())\n",
     "import random\ndef fake_status():\n    return random.choice(STATUS_CODES)\n",
 ])
 def test_sampling_data_is_not_context(tmp_path, src):
     assert of(scan(tmp_path, src), "PY-CRY-002") == []
+
+
+def test_sampling_security_named_data_is_review_low(tmp_path):
+    src = "import random\ndef augment(tokens):\n    random.shuffle(tokens)\n    return random.sample(tokens, 3)\n"
+    assert [(f.line, f.severity, f.confidence) for f in of(scan(tmp_path, src), "PY-CRY-002")] \
+        == [(3, "low", "REVIEW"), (4, "low", "REVIEW")]
 
 
 @pytest.mark.parametrize("src", [

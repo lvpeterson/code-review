@@ -1032,7 +1032,8 @@ def _iterations(project: PyProject, site, rel: str, out: _Out) -> None:
             f"Confirm it is at least {_MIN_ITERATIONS}.", rel, site.call.lineno, "REVIEW")
 
 
-def password_hashing(project: PyProject) -> list:
+def password_hashing(project: PyProject, reported: Optional[set] = None) -> list:
+    """PY-SESS-002. `reported` collects the ids of the hash calls it reports."""
     out = _Out()
     for site in call_sites(project):
         module, call = site.module, site.call
@@ -1078,6 +1079,8 @@ def password_hashing(project: PyProject) -> list:
         _weak_hash(project, tree, site, q, rel, weak)
         if any(f.confidence is None for f in weak.list()):
             confidence = None
+        if reported is not None:
+            reported.add(id(call))
         out.add("PY-SESS-002", "high", "Password hashed with a fast hash",
                 "A general-purpose hash is cheap to brute force, salted or not. Use argon2, bcrypt, scrypt "
                 "or PBKDF2 with many iterations." + via, rel, call.lineno, confidence)

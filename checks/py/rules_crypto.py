@@ -237,11 +237,22 @@ def _secret_keys(project: PyProject, mod, dev: bool, found: list) -> None:
                 "SECRET_KEY is a placeholder outside development files, so anyone can forge signed cookies, "
                 "sessions and tokens. Load a random key from the environment or a secrets manager.",
                 rel, where.lineno))
-        elif _ENV_NAME.match(text):  # `{'SECRET_KEY': 'DJANGO_SECRET_KEY'}` names a variable
+        elif _ENV_NAME.match(text):
+            # `{'SECRET_KEY': 'DJANGO_SECRET_KEY'}` probably names a variable, `SECRET_KEY = 'CHANGE_ME_IN_PROD'`
+            # is a key that ships: the two cannot be told apart, so it stays, as a review item
             source = mod.pf.text.split("\n")
-            for f in same:
-                if f.check_id == "SECRET-005" and _only_env_names(source[f.line - 1]):
+            if "_" in text:
+                for f in [f for f in same
+                          if f.check_id == "SECRET-005" and _only_env_names(source[f.line - 1])]:
                     found.remove(f)
+                    same.remove(f)
+            if not same:
+                item = make_finding(
+                    "SECRET-005", "low", "SECRET_KEY literal that looks like a variable name",
+                    "The secret key is a literal in capitals. If it names an environment variable, the code must "
+                    "read that variable; as written the text itself may be the key.", rel, where.lineno)
+                item.confidence = "REVIEW"
+                found.append(item)
         elif all(f.check_id == "SECRET-005" for f in same):
             for f in same:
                 found.remove(f)
@@ -566,10 +577,17 @@ def _weak_random(project: PyProject, site, q: str, rel: str, out: _Out) -> None:
     if not q.startswith(("random.", "numpy.random.")) or last in _RANDOM_SAFE or _slept(_tree(project, site.module), site.call):
         return
     context = _context(project, site.module, site.call, last if last in _SAMPLING else "", _slept)
+    title = "Predictable random number generator used for a security value"
+    desc = ("`random` is not a cryptographic generator. Use the `secrets` module for tokens, codes, "
+            "session ids and salts.")
     if context is not None:
-        out.add("PY-CRY-002", "medium", "Predictable random number generator used for a security value",
-                "`random` is not a cryptographic generator. Use the `secrets` module for tokens, codes, "
-                "session ids and salts." + context[1], rel, site.call.lineno)
+        out.add("PY-CRY-002", "medium", title, desc + context[1], rel, site.call.lineno)
+    elif last in ("sample", "shuffle"):
+        # only the data's name speaks of security (`sample(token_chars, 8)`): a person decides
+        tree = _tree(project, site.module)
+        data = _arg_names(tree, site.call, _targets(tree, site.call), "choice")
+        if any(security_name(n) for n in data):
+            out.add("PY-CRY-002", "low", title, desc, rel, site.call.lineno, "REVIEW")
 
 
 # -- ciphers, keys and padding --------------------------------------------------------------------
@@ -788,7 +806,10 @@ def _asymmetric(project: PyProject, site, q: str, rel: str, out: _Out) -> None:
 
 def crypto_calls(project: PyProject) -> list:
     from checks.py.rules_session import password_hashing  # imports this module
-    hashed = {(f.file, f.line) for f in password_hashing(project) if f.severity == "high"}
+    # a password hashed with a fast hash is reported once, as PY-SESS-002 (high): only that call's
+    # PY-CRY-001 gives way, another weak hash on the same line keeps its own
+    hashed: set = set()
+    password_hashing(project, hashed)
     out = _Out()
     for site in call_sites(project):
         tree = _tree(project, site.module)
@@ -799,13 +820,13 @@ def crypto_calls(project: PyProject) -> list:
             refs = [_lib(project, site.module, x) for x in tree.bindings(func) if x is not None]
             q = next((r for r in refs if r in _WEAK_HASH or r.startswith("random.")), "")
         if q:
-            _weak_hash(project, tree, site, q, rel, out)
+            if id(site.call) not in hashed:
+                _weak_hash(project, tree, site, q, rel, out)
             _weak_random(project, site, q, rel, out)
             _kdf_salt(project, site, q, rel, out)
         _ciphers(project, tree, site, q, rel, out)
         _asymmetric(project, site, q, rel, out)
-    # a password hashed with a fast hash is reported once, as PY-SESS-002 (high)
-    return [f for f in out.list() if f.check_id != "PY-CRY-001" or (f.file, f.line) not in hashed]
+    return out.list()
 
 
 # -- TLS ------------------------------------------------------------------------------------------
