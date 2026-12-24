@@ -85,7 +85,8 @@ or the model is degraded. The interim CMD-001, PATH-001, SSRF-001, REDIRECT-001 
   Known gaps:
   - verify by hand (helper, a definite finding on body-only data): `req.Body = x` set by hand on a request that sits 3 steps
     or more deep in a struct.
-  - silent (helper): the request came back inside a struct (`j := newJob(); j.req.URL.Host = x`).
+  - silent (helper): the request came back inside a struct (`j := newJob(); j.req.URL.Host = x`), or its URL is changed through a
+    struct, an `any` parameter or a closure (`rw{req.URL}.set(x)`, `func() { u.Host = x }()`).
   - silent (both producers): the URL is changed through the result of a function that returns it
     (`urlOf(req).Host = x`); the front end reports it when the request itself came back from a function.
   - silent (front end): with `http.NewRequest*` in the same function and no request data in the body, a change of the URL
@@ -613,13 +614,16 @@ vocabulary later rules reuse.
 - An error tested in a `switch` (`case err != nil:`, `switch err { case nil: ... default: ... }`, `switch err.(type)`) is an
   error branch as in an `if`: the case, a `default` or later case after `err == nil`, and the code after a switch that has
   only the `err == nil` case. `break` and `fallthrough` are followed. A switch gives no proof, so the finding is always
-  medium `REVIEW`. In gin a 401 or 403 abort on a copy (`c.Copy()`, `cp := c.Copy()`) or in a new goroutine is no deny.
+  medium `REVIEW`. The name must be `e` or contain `err`. In gin a 401 or 403 abort on a copy (`c.Copy()`,
+  `cp := c.Copy()`) or in a new goroutine counts as a response written without `Abort`: the request goes on.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
   - silent: a parse or session error assigned to `_`; `nil != err`; a branch of `errors.Is` or `errors.As`, in an
     `if` or a `switch` case, that only logs (also when another branch denies); a switch on a value made from the error (`switch err != nil { case true: }`,
-    `switch status.Code(err)`); a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
+    `switch status.Code(err)`); an error of another name (`failure != nil`) in a `switch` that only logs; an `else if err != nil`
+    that only logs after a branch with its own `err := ...`; a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
     name after a header check.
+  - verify by hand (medium): an `if` or `switch` that only logs the error, followed by a check that does deny it.
   - verify by hand (GO-AUTHZ-001 reports the route): the same lookup with no header check; `errors.Is(err, X)` then next, with a
     later deny on the error; a middleware whose only other deny uses status 400; a middleware held in a package variable of
     another package.

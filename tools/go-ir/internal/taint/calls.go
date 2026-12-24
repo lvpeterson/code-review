@@ -190,6 +190,14 @@ func (a *fa) readAtSub(ls *LabelSet, sub string) []placed {
 }
 
 func (a *fa) combine(m, l *Label, rec hopRec, keys []keySpec) *Label {
+	nl := &Label{}
+	a.combineInto(nl, m, l, keys)
+	nl.hops = joinHops(m.hops, rec, l.hops)
+	return nl
+}
+
+// combineInto sets nl to the label that combine makes, without its hops.
+func (a *fa) combineInto(nl, m, l *Label, keys []keySpec) {
 	// m is what the caller passes, l is what the callee does with it. Cleaning that only came from an integer
 	// type in the caller does not count where the callee turned the value back into text, a byte or a rune.
 	hardL := l.Cleaned &^ l.soft
@@ -197,24 +205,47 @@ func (a *fa) combine(m, l *Label, rec hopRec, keys []keySpec) *Label {
 	soft := (((m.soft &^ l.drop) &^ l.unclean) | l.soft) &^ hard
 	drop := ((m.drop &^ l.soft) | l.drop) &^ hard
 	unclean := ((m.unclean &^ hardL) | l.unclean) &^ hard
-	nl := &Label{Origin: m.Origin, Cleaned: hard | soft, soft: soft, drop: drop, unclean: unclean, ViaUnknown: m.ViaUnknown || l.ViaUnknown, Stub: m.Stub || l.Stub, kp: m.kp, kc: m.kc, hops: m.hops}
+	*nl = Label{Origin: m.Origin, Cleaned: hard | soft, soft: soft, drop: drop, unclean: unclean, ViaUnknown: m.ViaUnknown || l.ViaUnknown, Stub: m.Stub || l.Stub, kp: m.kp, kc: m.kc}
 	a.w.applyKeyOf(nl, l, keys)
-	nl.hops = push(nl.hops, rec.file, rec.line, rec.note)
-	for _, h := range l.hops.forward() {
-		nl.hops = push(nl.hops, h.file, h.line, h.note)
+}
+
+// joinHops is the chain of what the caller passed, the call and what the callee did.
+func joinHops(m *hop, rec hopRec, l *hop) *hop {
+	out := push(m, rec.file, rec.line, rec.note)
+	for _, h := range l.forward() {
+		if out.length() >= maxHops {
+			break
+		}
+		out = push(out, h.file, h.line, h.note)
 	}
-	return nl
+	return out
+}
+
+// joinedLen is the length of the chain that joinHops makes. A chain never holds the same hop twice in a row, so
+// only the two places where the parts meet can lose one.
+func joinedLen(m *hop, rec hopRec, l *hop) int {
+	n := m.length() + l.length()
+	if m == nil || m.file != rec.file || m.line != rec.line || m.note != rec.note {
+		n++
+	}
+	if l != nil && l.first.file == rec.file && l.first.line == rec.line && l.first.note == rec.note {
+		n--
+	}
+	return min(n, maxHops)
 }
 
 // substCtx is the substitution of one call: the callee's labels are replaced by what the caller passed. What
-// the caller passed is read once per (argument, part of it), and a pair of labels is combined once, however many
-// of the callee's results, writes and sinks mention them. The results are the same as without the caches.
+// the caller passed is read once per (argument, part of it). Most pairs of labels give a label that its target
+// holds already with a chain at least as short: those are recognised before the label and its chain are made
+// (scratch), and only a label that is kept is made and cached. The results are the same as without either.
 type substCtx struct {
 	a     *fa
 	exp   []*LabelSet
 	rec   hopRec
 	reads map[readKey][]placed
 	comb  map[[2]*Label]*Label
+	// scratch is the label under test: it has no hops and is never stored.
+	scratch Label
 	// keys says, per argument, the constant string or the parameter of the caller it is (see keySpec).
 	keys []keySpec
 }
@@ -236,6 +267,39 @@ func (c *substCtx) read(idx int, sub string) []placed {
 		c.reads[k] = r
 	}
 	return r
+}
+
+// add adds the combined label to a set, unless the set holds as good a label already.
+func (c *substCtx) add(out *LabelSet, path string, m, l *Label) {
+	c.a.combineInto(&c.scratch, m, l, c.keys)
+	if old := out.m[trunc(path)][keyOf(&c.scratch)]; old != nil && old.hops.length() <= joinedLen(m.hops, c.rec, l.hops) {
+		return
+	}
+	out.Add(path, c.combine(m, l))
+}
+
+// deliver records that the combined label reaches a sink, unless what is recorded is as good already.
+func (c *substCtx) deliver(pm placed, l *Label, pt *SinkPoint) {
+	a := c.a
+	c.a.combineInto(&c.scratch, pm.l, l, c.keys)
+	if c.scratch.Cleaned&pt.Bit != 0 {
+		return
+	}
+	// The other cases change the label on the way or keep every chain.
+	if !a.forceVia && pt.Request == nil && pt.Bit != bitAlloc {
+		n := joinedLen(pm.l.hops, c.rec, l.hops)
+		switch c.scratch.Origin.Kind {
+		case OriginSource:
+			if !a.w.betterFlow(&c.scratch, n, pt) {
+				return
+			}
+		case OriginParam:
+			if old, ok := a.sum.Sinks[seKey{keyOf(&c.scratch), pt}]; ok && old.L.hops.length() <= n {
+				return
+			}
+		}
+	}
+	a.deliver(c.combine(pm.l, l), pt, pm.path)
 }
 
 func (c *substCtx) combine(m, l *Label) *Label {
@@ -266,7 +330,7 @@ func (c *substCtx) subst(ls *LabelSet) *LabelSet {
 		}
 		for _, pm := range c.read(l.Origin.Index, l.Origin.Sub) {
 			c.a.w.pulse()
-			out.Add(joinPath(vp, pm.path), c.combine(pm.l, l))
+			c.add(out, joinPath(vp, pm.path), pm.l, l)
 		}
 	})
 	return out
@@ -328,7 +392,7 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 		pt := a.w.relocate(e.Pt, c, a.fn, ssaArg)
 		for _, pm := range sc.read(idx, e.L.Origin.Sub) {
 			a.w.pulse()
-			a.deliver(sc.combine(pm.l, e.L), pt, pm.path)
+			sc.deliver(pm, e.L, pt)
 		}
 	}
 }

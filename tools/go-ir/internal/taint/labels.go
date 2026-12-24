@@ -185,7 +185,9 @@ type hop struct {
 	line int
 	note string
 	prev *hop
-	n    int
+	// first is the oldest hop of the chain (the hop itself when it is alone).
+	first *hop
+	n     int
 }
 
 func (h *hop) length() int {
@@ -205,7 +207,11 @@ func push(h *hop, file string, line int, note string) *hop {
 	if h.length() >= maxHops {
 		return h
 	}
-	return &hop{file: file, line: line, note: note, prev: h, n: h.length() + 1}
+	nh := &hop{file: file, line: line, note: note, prev: h, n: h.length() + 1}
+	if nh.first = nh; h != nil {
+		nh.first = h.first
+	}
+	return nh
 }
 
 // forward lists a chain oldest first.

@@ -760,6 +760,27 @@ func (w *world) relocate(pt *SinkPoint, c ssa.CallInstruction, fn *ssa.Function,
 
 // ---- flows ----
 
+func (w *world) flowStore(pt *SinkPoint) map[flowKey]*Flow {
+	if pt.Bit == bitObjectID || pt.Bit == bitModelWrite {
+		return w.objFlows
+	}
+	return w.flows
+}
+
+// betterFlow reports whether a label with a chain of n hops replaces what is recorded for its origin and sink.
+func (w *world) betterFlow(l *Label, n int, pt *SinkPoint) bool {
+	old := w.flowStore(pt)[flowKey{l.Origin, pt}]
+	switch {
+	case old == nil:
+		return true
+	case old.ViaUnknown != l.ViaUnknown:
+		return old.ViaUnknown
+	case (old.Resolution == "name") != (l.Stub || pt.Stub):
+		return old.Resolution == "name"
+	}
+	return n < len(old.Hops)
+}
+
 func (w *world) addFlow(l *Label, pt *SinkPoint) {
 	if l.Origin.Kind != OriginSource {
 		return
@@ -768,24 +789,9 @@ func (w *world) addFlow(l *Label, pt *SinkPoint) {
 	if pt.Bit == bitAlloc {
 		w.recordPath(k, l)
 	}
-	store := w.flows
-	if pt.Bit == bitObjectID || pt.Bit == bitModelWrite {
-		store = w.objFlows
-	}
-	old := store[k]
-	if old != nil {
-		better := false
-		switch {
-		case old.ViaUnknown != l.ViaUnknown:
-			better = old.ViaUnknown
-		case (old.Resolution == "name") != (l.Stub || pt.Stub):
-			better = old.Resolution == "name"
-		default:
-			better = len(l.hops.forward()) < len(old.Hops)
-		}
-		if !better {
-			return
-		}
+	store := w.flowStore(pt)
+	if !w.betterFlow(l, l.hops.length(), pt) {
+		return
 	}
 	o := l.Origin
 	fid, cl := w.declPoint(pt.Fn)
