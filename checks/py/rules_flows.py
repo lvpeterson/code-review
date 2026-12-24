@@ -1086,7 +1086,9 @@ def _form_view(project: PyProject, route, sym: Optional[Symbol], method: str) ->
     if method != "POST" or (sym is not None and sym.kind != "class"):
         return False
     calls = []
-    for mod, call in _line_calls(project, route):
+    # The route line's calls and the calls nested in them, so a path() split over lines is read too.
+    nested = {id(c): (m, c) for m, o in _line_calls(project, route) for c in ast.walk(o) if isinstance(c, ast.Call)}
+    for mod, call in nested.values():
         f = call.func
         if not (isinstance(f, ast.Attribute) and f.attr == "as_view"):
             continue

@@ -911,6 +911,18 @@ def test_loginview_captcha_form_clears(tmp_path, urls, views):
     assert run(tmp_path, _login(urls, views), "django") == []
 
 
+@pytest.mark.parametrize("urls,views,want", [
+    ("urlpatterns = [\n    path(\n        'accounts/login/',\n"
+     "        LoginView.as_view(template_name='registration/login.html', authentication_form=CF),\n    ),\n]\n", "", []),
+    ("urlpatterns = [\n    path(\n        'login/',\n        views.L.as_view(authentication_form=CF),\n    ),\n]\n",
+     "class L(LoginView):\n    pass\n", []),
+    ("urlpatterns = [\n    path(\n        'login/',\n        views.L.as_view(authentication_form=Plain),\n    ),\n]\n",
+     "class L(LoginView):\n    authentication_form = CF\n", [("medium", None)]),
+])
+def test_loginview_form_on_a_multiline_path(tmp_path, urls, views, want):
+    assert kinds(run(tmp_path, _login(urls, views), "django")) == want
+
+
 @pytest.mark.parametrize("urls,views", [
     ("urlpatterns = [path('login/', LoginView.as_view(authentication_form=Plain))]\n", ""),
     ("urlpatterns = [path('login/', views.L.as_view(authentication_form=Plain))]\n",
