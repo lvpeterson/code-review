@@ -182,8 +182,13 @@ def _exemption(project: PyProject, route) -> Optional[tuple]:
             return _anchor(route)
     if cls is not None and (_class_exempt(project, cls) or _rebound_exempt(project, cls.module, cls.node.name)):
         return _anchor(route)
-    if sym is None:  # `f = csrf_exempt(g)`: the URLconf names an assignment
+    if sym is None:  # `f = csrf_exempt(g)`, or a wrapping deeper than the URLconf walk unwraps
         mod = project.module_for_rel(str(route.file).replace("\\", "/"))
+        if mod is not None and any(
+                s.module == mod.name and s.call.lineno == route.line and len(s.call.args) > 1
+                and _last(s.qualified) in ("path", "re_path", "url") and _exempt_expr(project, mod.name, s.call.args[1])
+                for s in call_sites(project)):
+            return route.file, route.line
         target = project.resolve(mod.name, route.handler_name) if mod is not None else None
         if target is not None and target.kind == "assign" \
                 and _rebound_exempt(project, target.module, target.qualname):
@@ -366,43 +371,41 @@ def _best(a: str, b: str) -> str:
     return order[max(order.index(a), order.index(b))]
 
 
+def _own_enforce(cls: Symbol) -> Optional[str]:
+    """The verdict on `enforce_csrf` as this class body defines it, else None."""
+    got = None
+    for st in getattr(cls.node, "body", []):
+        if isinstance(st, _FUNCS) and st.name == "enforce_csrf":
+            got = _enforces(st)
+        elif isinstance(st, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "enforce_csrf"
+                                                for t in st.targets):
+            got = "no"
+    return got
+
+
 def _enforce_findings(project: PyProject, auth: _Auth, api) -> Iterator:
+    """One finding per `enforce_csrf` definition that a SessionAuthentication subclass takes."""
+    found: dict = {}  # defining class -> (module, verdict, used)
     for mod in app_modules(project):
         for sym in project.symbols(mod.name).values():
             if sym.kind != "class":
                 continue
-            own = None
-            for st in sym.node.body:
-                if isinstance(st, _FUNCS) and st.name == "enforce_csrf":
-                    own = _enforces(st)
-                elif isinstance(st, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "enforce_csrf"
-                                                        for t in st.targets):
-                    own = "no"
-            if own in (None, "yes"):
+            definer = next((c for c in [sym, *class_bases(project, sym)] if _own_enforce(c) is not None), None)
+            if definer is None or _own_enforce(definer) == "yes":
                 continue
             if not any(n[0] == "e" and _last(n[1]) == "SessionAuthentication" for n in _mro(project, sym)):
                 continue
-            used = any(key == (sym.module, sym.qualname) or _inherits(project, key, sym) for key in auth.used)
-            review = own == "maybe"
-            where = " It is used as a route's or the default authentication class." if used else ""
-            text = ("calls the real CSRF check only under a condition" if review
-                    else "cannot raise, so session-authenticated requests are never checked for CSRF")
-            yield _finding(review, "DRF session authentication with CSRF checking disabled",
-                           f"{sym.qualname}.enforce_csrf {text}.{where}", mod.pf.rel, sym.node.lineno,
-                           api=api, severity="high" if used else "medium")
-
-
-def _inherits(project: PyProject, key: tuple, base: Symbol) -> bool:
-    """The class `key` takes `enforce_csrf` from `base`."""
-    cls = project.symbols(key[0]).get(key[1])
-    if cls is None:
-        return False
-    for c in [cls, *class_bases(project, cls)]:
-        if (c.module, c.qualname) == (base.module, base.qualname):
-            return True
-        if any(isinstance(s, _FUNCS) and s.name == "enforce_csrf" for s in getattr(c.node, "body", [])):
-            return False
-    return False
+            key = (definer.module, definer.qualname)
+            used = (sym.module, sym.qualname) in auth.used or key in found and found[key][2]
+            found[key] = (definer, _own_enforce(definer), used)
+    for definer, verdict, used in found.values():
+        review = verdict == "maybe"
+        where = " It is used as a route's or the default authentication class." if used else ""
+        text = ("calls the real CSRF check only under a condition" if review
+                else "cannot raise, so session-authenticated requests are never checked for CSRF")
+        yield _finding(review, "DRF session authentication with CSRF checking disabled",
+                       f"{definer.qualname}.enforce_csrf {text}.{where}", project.module(definer.module).pf.rel,
+                       definer.node.lineno, api=api, severity="high" if used else "medium")
 
 
 # -- MIDDLEWARE -----------------------------------------------------------------------------

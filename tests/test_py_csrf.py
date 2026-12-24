@@ -420,3 +420,17 @@ def test_exempt_without_cookie_session_is_clean(tmp_path):
         "csrf = CSRFProtect(app)\n@app.route('/x', methods=['POST'])\n@csrf.exempt\ndef x():\n"
         "    return request.get_json()\n")
     assert flask(tmp_path, src) == []
+
+
+def test_deeply_wrapped_exemption_in_urls_py(tmp_path):
+    url = urls('path("a", a(b(c(d(csrf_exempt(views.f))))))', imports="import views\n" + EXEMPT)
+    assert csrf(django(tmp_path, "def f(request):\n    return None\n", url))
+
+
+def test_enforce_csrf_from_a_mixin(tmp_path):
+    auth = ("from rest_framework.authentication import SessionAuthentication\n"
+            "class NoCsrf:\n    def enforce_csrf(self, request):\n        return\n"
+            "class A(NoCsrf, SessionAuthentication):\n    pass\n")
+    got = csrf(django(tmp_path, "def f(request):\n    return None\n", conf=settings(auth_setting("auth.A")),
+                      extra={"auth.py": auth}))
+    assert [(f.severity, f.line) for f in got] == [("high", 2)]
