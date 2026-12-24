@@ -13,13 +13,14 @@ from __future__ import annotations
 from checks.py import rulebase
 from checks.py.project import PyProject
 from checks.py.rules_config_django import django_config
+from checks.py.rules_config_web import asgi_config, cookie_calls, flask_config, logging_disabled
 from checks.py.rules_crypto import crypto_calls, secret_scan, tls_calls
 from checks.py.rules_csrf import django_csrf, flask_csrf
 from checks.py.rules_session import jwt_rules, password_hashing, session_fixation, timing_compare
 
 CODE_RULES: tuple = (secret_scan, crypto_calls, tls_calls, jwt_rules, password_hashing, session_fixation,
-                     timing_compare)
-FRAMEWORK_RULES: tuple = (django_config, django_csrf, flask_csrf)
+                     timing_compare, cookie_calls, logging_disabled)
+FRAMEWORK_RULES: tuple = (django_config, django_csrf, flask_csrf, flask_config, asgi_config)
 LAMBDA_RULES: tuple = ()
 
 

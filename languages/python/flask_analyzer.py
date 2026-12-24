@@ -11,11 +11,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-from checks import config as config_checks
 from checks import idor as idor_checks
 from core.base import BaseFrameworkAnalyzer
 from core.bodyscan import extract_request_field_names
-from core.fsutil import iter_files, read_text_safe
 from core.models import Finding, Route, ScanResult
 from core.paths import join_path_segments
 from checks.py import auth as pyauth
@@ -34,7 +32,6 @@ from languages.python._ast_utils import (
     literal,
     mock_import_names,
     parse_decorators,
-    parse_source,
     source_range,
 )
 
@@ -820,38 +817,6 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
     return routes
 
 
-def _detect_debug_mode(target_path) -> list[Finding]:
-    """`app.run(debug=True)` or `app.debug = True` -- Flask's dev server
-    debug mode, which exposes the interactive Werkzeug debugger/stack
-    traces to anyone who can trigger a 500.
-    """
-    findings: list[Finding] = []
-    for py_file in iter_files(target_path, (".py",)):
-        text = read_text_safe(py_file)
-        tree = parse_source(text, str(py_file))
-        if tree is None:
-            continue
-        relative_file = str(py_file.relative_to(target_path))
-
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                func_dotted = dotted_name(node.func)
-                if func_dotted and func_dotted.rsplit(".", 1)[-1] == "run":
-                    for kw in node.keywords:
-                        if kw.arg == "debug" and literal(kw.value) is True:
-                            findings.append(
-                                config_checks.debug_mode_finding(relative_file, node.lineno, f"{func_dotted}(debug=True)")
-                            )
-            elif isinstance(node, ast.Assign):
-                for target in node.targets:
-                    target_dotted = dotted_name(target)
-                    if target_dotted and target_dotted.rsplit(".", 1)[-1] == "debug" and literal(node.value) is True:
-                        findings.append(
-                            config_checks.debug_mode_finding(relative_file, node.lineno, f"{target_dotted} = True")
-                        )
-    return findings
-
-
 @register("python", "flask")
 class FlaskAnalyzer(BaseFrameworkAnalyzer):
     def __init__(self, target_path):
@@ -892,7 +857,6 @@ class FlaskAnalyzer(BaseFrameworkAnalyzer):
         findings += pyauth.missing_auth_findings(routes)
         project = self._ctx.get("project") or get_project(self.target_path)
         findings += pyauth.never_denies_findings(seen_guards, project)
-        findings += _detect_debug_mode(self.target_path)
         findings += route_findings(project, routes, self.framework)
         findings += framework_findings(project, routes, self.framework)
         # TODO: Flask-specific checks -- e.g. flag routes using
