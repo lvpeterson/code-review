@@ -151,6 +151,12 @@ def _unsure(v: _Val) -> _Val:
     return v._replace(marks=v.marks - {USER} | {USER_UNSURE}) if USER in v.marks else v
 
 
+def _beside_queries(vals: list) -> list:
+    """What an unreadable call is given: beside a query, the user may or may not filter it."""
+    queries = [any(p[0] == "query" for p in v.paths) for v in vals]
+    return [_unsure(v) if sum(queries) > q else v for v, q in zip(vals, queries)]
+
+
 def _negates(node) -> bool:
     if isinstance(node, ast.UnaryOp):
         return isinstance(node.op, (ast.Invert, ast.Not))
@@ -248,7 +254,7 @@ _NOT_KEY_KW = frozenset({"default", "type", "timeout", "defaults"})
 # `union` and `execute`/`scalar(s)` only carry conditions built by the steps before them.
 _FILTER_STEPS = _COLUMN_METHODS | frozenset({
     "filter", "filter_by", "where", "having", "exclude", "get", "get_or_404", "get_or_create",
-    "update_or_create", "get_object_or_404", "get_list_or_404", "find_one", "get_item", "Q", "and_",
+    "update_or_create", "with_parent", "get_object_or_404", "get_list_or_404", "find_one", "get_item", "Q", "and_",
     "or_", "has", "any", "union", "execute", "scalar", "scalars",
 })
 # Known to shape the result without narrowing which rows match: their arguments never count.
@@ -794,7 +800,7 @@ class _Engine:
         # A library, query or unknown call from here on: only a filtering step can carry the user.
         literal = isinstance(func, ast.Attribute) and isinstance(func.value, (ast.Constant, ast.JoinedStr))
         if isinstance(func, ast.Attribute) and not literal and leaf not in _FILTER_STEPS \
-                and q.partition(".")[0] not in _LIBS:
+                and not self._imported_lib(frame, func, q):
             weaken = _not_an_owner if leaf in _NON_FILTER_STEPS else _unsure
             args = [weaken(v) for v in args]
             kwargs = [(k, weaken(v)) for k, v in kwargs]
@@ -820,7 +826,7 @@ class _Engine:
                 m = find_method(self.project, cls, leaf)
                 if m is None:
                     self._unfollowed(unseen)
-                    out.append(_pass_through(everything + [kept]))
+                    out.append(_pass_through(_beside_queries(everything) + [kept]))
                 else:
                     out.append(self._project_call(frame, call, m, *written, cls))
             if len(instances) < len(recv.paths):
@@ -843,6 +849,17 @@ class _Engine:
         if not self.readonly and any(REQUEST in v.marks for v in vals):
             self.truncated = True
 
+    def _imported_lib(self, frame: Frame, func, q: str) -> bool:
+        """The call is on something imported from a library, not merely named like one."""
+        module = frame.fn.module
+        root = func
+        while isinstance(root, (ast.Attribute, ast.Call, ast.Subscript)):
+            root = root.func if isinstance(root, ast.Call) else root.value
+        return (isinstance(root, ast.Name) and self.project.binding(module, root.id) is not None
+                and not q.startswith("flask.g.") and q.partition(".")[0] in _LIBS
+                and self.project.module(q.partition(".")[0]) is None
+                and not self.project.local_unresolved(module, dotted(func) or "?"))
+
     def _library(self, frame: Frame, call: ast.Call, leaf: str, q: str, recv: _Val, args: list,
                  kwargs: list, view_call: bool) -> _Val:
         func = call.func
@@ -850,16 +867,10 @@ class _Engine:
         module = frame.fn.module
         known = False
         lib = False
-        head = q.partition(".")[0]
-        root = func
-        while isinstance(root, (ast.Attribute, ast.Call, ast.Subscript)):
-            root = root.func if isinstance(root, ast.Call) else root.value
-        imported = isinstance(root, ast.Name) and self.project.binding(module, root.id) is not None
-        if isinstance(func, ast.Name) and not imported:
+        if isinstance(func, ast.Name) and self.project.binding(module, func.id) is None:
             known = func.id in _BUILTINS and func.id not in frame.binds
-        elif imported and not q.startswith("flask.g."):
-            lib = known = (head in _LIBS and self.project.module(head) is None
-                           and not self.project.local_unresolved(module, dotted(func) or "?"))
+        else:
+            lib = known = self._imported_lib(frame, func, q)
         if isinstance(func, ast.Attribute):
             owner = dotted(func.value).rpartition(".")[2]
             if any(p[0] == "lib" for p in recv.paths):
@@ -898,6 +909,7 @@ class _Engine:
                     self._unfollowed(everything)
         if not known:
             self._unfollowed(everything)
+            *everything, recv = _beside_queries(everything + [recv])
 
         vals = everything + ([recv] if recv.marks else [])
         if leaf in ("get", "pop", "setdefault", "getlist") and isinstance(func, ast.Attribute) and recv.paths:
@@ -1133,6 +1145,12 @@ class _Engine:
 
     def _managers(self, module: str, model: str) -> tuple:
         """The project classes whose methods `<model>.objects` offers."""
+        cache = self.project.__dict__.setdefault("_manager_cache", {})
+        if (module, model) not in cache:
+            cache[module, model] = self._read_managers(module, model)
+        return cache[module, model]
+
+    def _read_managers(self, module: str, model: str) -> tuple:
         cls = self.project.resolve(module, model)
         if cls is None or cls.kind != "class":
             return ()

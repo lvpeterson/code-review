@@ -701,3 +701,72 @@ def test_unresolvable_query_method_is_user_unsure(tmp_path, chain):
 def test_having_is_a_filtering_step(tmp_path):
     marks = _explicit_marks(tmp_path, "    return Order.objects.having(owner=request.user).get(pk=oid)\n")
     assert USER in marks
+
+
+_EXT = "from ext import scope, paginate, resolve, get_objects_for_user\nimport ext\n"
+
+
+def _ext_marks(tmp_path, body, helpers=""):
+    views = _EXT + "from m import Order\n" + helpers + "def v(request, oid):\n" + body
+    files = {**_django(views, "path('o/<int:oid>/', views.v)"), "m.py": _MODELS_HEAD + "class Order(models.Model):\n    pass\n"}
+    _project, flow = _one(tmp_path, "django", files)
+    assert flow.loads
+    return frozenset().union(*(s.key_marks for s in flow.loads))
+
+
+@pytest.mark.parametrize("body", [
+    "    qs = scope(Order.objects.all(), request.user)\n    return qs.get(pk=oid)\n",
+    "    return scope(Order.objects.all(), request.user).get(pk=oid)\n",
+    "    return paginate(Order.objects.all(), request.user).get(pk=oid)\n",
+    "    return scope(qs=Order.objects.all(), user=request.user).get(pk=oid)\n",
+    "    return ext.filter(Order.objects.all(), request.user).get(pk=oid)\n",
+    "    return request.user.visible(Order.objects.all()).get(pk=oid)\n",
+    "    return scope(Order.objects.all(), Order.objects.filter(owner=request.user)).get(pk=oid)\n",
+])
+def test_unresolved_call_given_a_query_is_user_unsure(tmp_path, body):
+    marks = _ext_marks(tmp_path, body)
+    assert REQUEST in marks and USER not in marks and USER_UNSURE in marks
+
+
+def test_project_function_passing_a_query_outside_is_user_unsure(tmp_path):
+    marks = _ext_marks(tmp_path, "    return mine(Order.objects.all(), request.user).get(pk=oid)\n",
+                       "def mine(qs, u):\n    return scope(qs, u)\n")
+    assert REQUEST in marks and USER not in marks and USER_UNSURE in marks
+
+
+@pytest.mark.parametrize("body", [
+    "    return Order.objects.get(pk=oid, owner=resolve(request.user))\n",
+    "    return get_objects_for_user(request.user, 'perm', klass=Order).get(pk=oid)\n",
+])
+def test_unresolved_call_without_a_query_keeps_user(tmp_path, body):
+    marks = _ext_marks(tmp_path, body)
+    assert USER in marks and USER_UNSURE not in marks
+
+
+def test_with_parent_is_a_filtering_step(tmp_path):
+    marks = _explicit_marks(tmp_path, "    return Order.objects.with_parent(request.user).get(pk=oid)\n")
+    assert USER in marks and USER_UNSURE not in marks
+
+
+def test_local_named_like_a_library_is_not_a_library(tmp_path):
+    marks = _explicit_marks(tmp_path, "    queue = Order.objects.all()\n"
+                                      "    return queue.with_likes(request.user).get(pk=oid)\n")
+    assert REQUEST in marks and USER not in marks and USER_UNSURE in marks
+
+
+def test_manager_classes_are_read_once_per_model(tmp_path, monkeypatch):
+    seen = []
+    real = valueflow._Engine._manager_classes
+
+    def counting(self, module, value, visited):
+        seen.append(module)
+        return real(self, module, value, visited)
+
+    monkeypatch.setattr(valueflow._Engine, "_manager_classes", counting)
+    models = {"m.py": _MODELS_HEAD + _MANAGERS["as_manager"]}
+    views = ("from m import Order\ndef a(request, oid):\n    Order.objects.for_user(request.user).get(pk=oid)\n"
+             "    return Order.objects.for_user(request.user).get(pk=oid)\n"
+             "def b(request, oid):\n    return Order.objects.for_user(request.user).get(pk=oid)\n")
+    _flows(tmp_path, "django",
+           {**_django(views, "path('a/<int:oid>/', views.a), path('b/<int:oid>/', views.b)"), **models})
+    assert len(seen) == 1
