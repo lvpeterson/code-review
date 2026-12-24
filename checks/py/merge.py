@@ -38,7 +38,7 @@ _LMB_WEB = T.lambda_web_rules()  # LMB-001 -> {"CMD-001"}, ...
 # Lambda id -> web ids it replaces on the same file and line. A task adds a pair when it first
 # emits the web id (the tests/owasp_inventory.py counts quoted ids as emitted). None of these is
 # a taint id: taint duplicates are handled by `_drop_lambda_duplicates`.
-LMB_CONFIG: dict = {"LMB-007": {"PY-LOG-002"}, "LMB-008": {"PY-CRY-006"}, "LMB-010": {"PY-CRY-001", "PY-CRY-002"},
+LMB_CONFIG: dict = {"LMB-007": {"PY-LOG-002"}, "LMB-008": {"PY-CRY-006"}, "LMB-010": {"PY-CRY-001", "PY-CRY-002", "PY-SESS-002"},
                     "LMB-012": {"PY-ERR-001"}}
 
 

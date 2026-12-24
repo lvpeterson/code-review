@@ -554,7 +554,6 @@ def test_password_hash_keeps_the_stronger_finding(tmp_path, src):
     assert hits == [("PY-SESS-002", "high", None)]
 
 
-@pytest.mark.xfail(strict=True, reason="PY-SESS-002 is not yet in the LMB-010 precedence set (checks/py/merge.py)")
 def test_password_hash_in_a_lambda_handler_is_one_finding(tmp_path):
     src = H + "def handler(event, context):\n    return hashlib.md5(event['password'].encode()).hexdigest()\n"
     found = run(tmp_path, {"app.py": src}, "lambda")
