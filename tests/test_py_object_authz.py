@@ -930,3 +930,40 @@ def test_other_open_lookups_are_still_reported(tmp_path, body, path, params):
     f = _check(tmp_path, "flask", _flask(body, path=path, params=params, decorator="",
                                          extra="from models import User\n"))
     assert [(x.severity, x.confidence) for x in _authz(f)] == [("low", "REVIEW")]
+
+
+def test_token_that_is_an_id_column_is_still_reported(tmp_path):
+    f = _check(tmp_path, "flask", _flask("return jsonify(Order.query.filter_by(id=token).first())",
+                                         path="/o/<token>", params="token", decorator=""))
+    assert len(_authz(f)) == 1
+
+
+def test_login_lookup_on_a_protected_route_is_still_reported(tmp_path):
+    _flags(tmp_path, "flask", _flask("return jsonify(User.query.filter_by(email=email).first().to_dict())",
+                                     path="/u/<email>", params="email", extra="from models import User\n"))
+
+
+# -- fix round 1: a failure after the flows keeps IDOR-001 ------------------------
+
+
+@pytest.mark.parametrize("target", ["_Sites.findings", "idor_checks.check_id_param_routes"],
+                         ids=["findings", "fallback"])
+def test_failure_outside_the_route_loop_keeps_idor(tmp_path, monkeypatch, target):
+    from checks.py import rules_object
+
+    owner, name = target.split(".")
+    real = getattr(getattr(rules_object, owner), name)
+
+    def boom(arg):
+        if owner == "idor_checks" and not any("boom" in r.path for r in arg):
+            return real(arg)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(getattr(rules_object, owner), name, boom)
+    files = _flask(_LOAD + _RET, path="/o/<int:order_id>")
+    files["app.py"] += ("@app.route('/boom/<int:item_id>')\n@login_required\ndef b(item_id):\n"
+                        "    return jsonify(Item.query.get(item_id))\n")
+    f = _check(tmp_path, "flask", files)
+    paths = sorted(x.route.path for x in _idor(f))
+    assert paths == (["/boom/<int:item_id>", "/o/<int:order_id>"] if owner == "_Sites" else [])
+    assert bool(_authz(f)) == (owner == "idor_checks")

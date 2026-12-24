@@ -74,6 +74,11 @@ _GUARDIAN_LOOKUPS = frozenset({"guardian.shortcuts.get_objects_for_user", "guard
 _DYNAMO_KEYS = {"get_item": "Key", "update_item": "Key", "delete_item": "Key", "put_item": "Item"}
 _EXECUTE = frozenset({"execute", "executemany"})
 _PLACEHOLDER = re.compile(r"%s|\?|%\((\w+)\)s|(?<![:\w]):([A-Za-z_]\w*)")
+# A key that is itself the proof: what a login, reset or verification form sends.
+_LOGIN_KEYS = frozenset({"email", "username", "login", "password"})
+_SECRET_KEYS = frozenset({"token", "code"})
+_SECRET_QUALIFIERS = frozenset({"reset", "verify", "verification", "activation", "confirm", "confirmation",
+                                "password", "email", "invite", "auth", "access", "refresh"})
 _EVENT_TRIGGERS = ("s3 event", "sns", "sqs", "eventbridge", "dynamodb stream", "schedule")
 _HTTP_EVENT_KEYS = frozenset({"headers", "body", "queryStringParameters", "pathParameters", "requestContext",
                               "httpMethod", "rawPath"})
@@ -1246,6 +1251,30 @@ class _Run:
         finally:
             self._judging.discard(site.id)
 
+    def login_lookup(self, site) -> bool:
+        """Every value the client puts in this key is a login or reset credential."""
+        if site.implicit or not site.param_names or not all(map(_is_login_name, site.param_names)):
+            return False
+        self.mark = f"load:{site.id}"
+        frame = site.frame
+        for n in ast.walk(frame.fn.node):
+            if not isinstance(n, ast.Call) or not (
+                    n is site.node or _leaf(n) in _CONDITION_STEPS and self.mark in self.marks(frame, n)):
+                continue
+            columns = [k.arg for k in n.keywords if k.arg not in _NOT_KEY_KW]
+            for a in n.args:
+                if isinstance(a, ast.Starred):
+                    return False
+                if isinstance(a, ast.Dict):
+                    columns += [k.value if isinstance(k, ast.Constant) else None for k in a.keys]
+                elif isinstance(a, ast.Compare):
+                    columns += [x.attr for x in [a.left, *a.comparators] if isinstance(x, ast.Attribute)
+                                and self.flow.engine._is_model(frame, x.value)]
+            # The column it is matched against says what it is: `filter_by(id=token)` is not a login.
+            if not all(isinstance(c, str) and _is_login_name(c) for c in columns):
+                return False
+        return True
+
     def user_lookups(self) -> frozenset:
         """Request parameters that reach a lookup inside the user's own rows which the value
         flow does not record as a load (`current_user.orders.filter_by(id=oid)`)."""
@@ -1427,6 +1456,15 @@ def _behind(owned: dict, frame, node, hops: int = 0) -> bool:
     return up is not None and hops <= vf.MAX_DEPTH and _behind(owned, up, frame.call, hops + 1)
 
 
+def _is_login_name(name: str) -> bool:
+    words = [w.lower() for w in pyauth._NAME_SEGMENT.findall(name)]
+    if not words:
+        return False
+    if words[-1] in _LOGIN_KEYS or words in (["user", "name"], ["email", "address"]):
+        return True
+    return words[-1] in _SECRET_KEYS and set(words[:-1]) <= _SECRET_QUALIFIERS
+
+
 def _best(results: list) -> Optional[str]:
     return YES if YES in results else (MAYBE if MAYBE in results else None)
 
@@ -1530,6 +1568,8 @@ def _route_loads(project: PyProject, route, framework: str, sites: _Sites, hit) 
         if run.authentication(site, frozenset(extract_path_param_names(route.path))
                               | frozenset(route.extra_param_names)):
             continue
+        if route.meta.get("auth_state") == pyauth.UNPROTECTED and run.login_lookup(site):
+            continue  # AUTH-001 covers the open route; there is no user to own the row yet
         reached |= site.param_names
         verdict = run.ownership(site)
         if verdict == OWNED:
@@ -1551,7 +1591,15 @@ def _route_loads(project: PyProject, route, framework: str, sites: _Sites, hit) 
 
 def object_authz(project: PyProject, routes: list, framework: str) -> list[Finding]:
     """PY-AUTHZ-001 per load site, and IDOR-001 for the routes with an id that reaches no load."""
-    fallback = idor_checks.check_id_param_routes(routes)
+    def failed() -> None:
+        project.__dict__.setdefault(rulebase._FAILED, set()).add("object_authz")
+
+    fallback: list = []
+    for route in routes:
+        try:
+            fallback += idor_checks.check_id_param_routes([route])
+        except Exception:
+            failed()
     for f in fallback:
         f.confidence = "REVIEW"
     sites = _Sites(project)
@@ -1564,8 +1612,13 @@ def object_authz(project: PyProject, routes: list, framework: str) -> list[Findi
             if _route_loads(project, route, framework, sites, stored.get(id(route))):
                 covered.add(id(route))
         except Exception:  # keep IDOR-001 for this route and say that the rule failed on it
-            project.__dict__.setdefault(rulebase._FAILED, set()).add("object_authz")
-    return sites.findings() + [f for f in fallback if id(f.route) not in covered]
+            failed()
+    try:
+        found = sites.findings()
+    except Exception:  # nothing was reported for the loads, so no route counts as covered
+        failed()
+        return fallback
+    return found + [f for f in fallback if id(f.route) not in covered]
 
 
 def _trigger(project: PyProject, entry_point) -> str:
