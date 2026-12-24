@@ -16,20 +16,27 @@ from checks.py.rules_config_django import django_config
 from checks.py.rules_config_web import asgi_config, cookie_calls, flask_config, logging_disabled
 from checks.py.rules_crypto import crypto_calls, secret_scan, tls_calls
 from checks.py.rules_csrf import django_csrf, flask_csrf
+from checks.py.rules_integrity import (dynamic_code, insecure_upstream, runtime_install, signed_data,
+                                       template_integrity)
 from checks.py.rules_errors import error_detail, fail_open, swallowed_errors
 from checks.py.rules_logging import auth_failure_logging, sensitive_logging
 from checks.py.rules_object import lambda_object_authz, object_authz
 from checks.py.rules_property import (exposure, function_level, lambda_function_level, lambda_mass_assignment,
                                       mass_assignment)
+from checks.py.rules_resources import (decompression, http_timeouts, lambda_decompression, lambda_pagination,
+                                       lambda_regex, pagination, regex_literals)
 from checks.py.rules_session import jwt_rules, password_hashing, session_fixation, timing_compare
 
 CODE_RULES: tuple = (secret_scan, crypto_calls, tls_calls, jwt_rules, password_hashing, session_fixation,
                      timing_compare, cookie_calls, logging_disabled,
-                     swallowed_errors, fail_open, sensitive_logging)
+                     swallowed_errors, fail_open, sensitive_logging,
+                     http_timeouts, template_integrity, dynamic_code, signed_data, runtime_install, insecure_upstream)
 FRAMEWORK_RULES: tuple = (django_config, django_csrf, flask_csrf, flask_config, asgi_config,
                           error_detail, auth_failure_logging, object_authz,
-                          mass_assignment, exposure, function_level)
-LAMBDA_RULES: tuple = (lambda_object_authz, lambda_mass_assignment, lambda_function_level)
+                          mass_assignment, exposure, function_level,
+                          regex_literals, pagination, decompression)
+LAMBDA_RULES: tuple = (lambda_object_authz, lambda_mass_assignment, lambda_function_level,
+                       lambda_regex, lambda_pagination, lambda_decompression)
 
 
 def code_findings(project: PyProject) -> list:

@@ -251,7 +251,8 @@ _row("subprocess.run subprocess.call subprocess.Popen subprocess.check_output su
      _S("CMD-001", "cmd", (0, "args"), "LMB-001"), _c_subprocess)
 _row("subprocess.getoutput subprocess.getstatusoutput", _S("CMD-001", "cmd", (0, "cmd"), "LMB-001"))
 
-_row("eval exec compile builtins.eval builtins.exec builtins.compile importlib.import_module __import__",
+_row("eval exec compile builtins.eval builtins.exec builtins.compile importlib.import_module __import__ "
+     "django.utils.module_loading.import_string",
      _S("PY-INJ-001", "code", (0,), "LMB-002"))
 
 _row("flask.render_template_string flask.templating.render_template_string", _S("PY-SSTI-001", "ssti", (0, "source")))

@@ -290,7 +290,7 @@ def test_lmb_never_drops_by_file_alone(tmp_path, monkeypatch):
 def test_lmb_config_is_disjoint_from_taint_ids():
     web = set().union(*merge.LMB_CONFIG.values())
     assert not web & set(T.all_rule_ids())
-    assert merge.LMB_CONFIG == {"LMB-007": {"PY-LOG-002"}, "LMB-008": {"PY-CRY-006"},
+    assert merge.LMB_CONFIG == {"LMB-007": {"PY-LOG-002"}, "LMB-008": {"PY-CRY-006"}, "LMB-009": {"PY-RES-001"},
                                 "LMB-010": {"PY-CRY-001", "PY-CRY-002", "PY-SESS-002"}, "LMB-012": {"PY-ERR-001"}}
 
 
