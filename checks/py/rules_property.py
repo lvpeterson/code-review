@@ -241,6 +241,16 @@ def _const_set(project: PyProject, module: str, node, fn=None, depth: int = 0) -
     name = dotted(node) if isinstance(node, (ast.Name, ast.Attribute)) else ""
     if not name or name.startswith("request."):
         return None
+    head, _, attr = name.partition(".")
+    if fn is not None and head in ("self", "cls") and attr:
+        for cls in project.symbols(module).values():
+            if cls.kind == "class" and fn in cls.node.body:
+                for c in _chain(project, cls):
+                    for st in c.node.body:
+                        if isinstance(st, ast.Assign) and any(isinstance(t, ast.Name) and t.id == attr
+                                                              for t in st.targets):
+                            return _const_set(project, c.module, st.value, None, depth + 1)
+        return None
     sym = project.resolve(module, name)
     if sym is None and "." in name:
         head, _, attr = name.rpartition(".")
@@ -330,6 +340,11 @@ class _Writes:
 
     def paths(self, frame, node) -> frozenset:
         return vf._query(self.flow, frame, node).paths
+
+    def sent(self, frame, node) -> bool:
+        """`node` is (part of) what the client sent."""
+        got = vf._query(self.flow, frame, node)
+        return bool(got.raw) or any(p[0] in ("req", "ev") for p in got.paths)
 
     # -- is the written value safe ------------------------------------------------
 
@@ -497,8 +512,7 @@ class _Writes:
         info = self._type_of(frame, recv)
         if info is None or info.kind != "pydantic":
             # `request.args.to_dict()` / `form.dict()`: still just what the client sent.
-            sent = vf._query(self.flow, frame, recv)
-            return FLAG if sent.raw or any(p[0] in ("req", "ev") for p in sent.paths) else UNREAD
+            return FLAG if self.sent(frame, recv) else UNREAD
         sensitive = {f for f in info.fields if write_sensitive(f)}
         policy = _extra_policy(self.project, info.sym)
         if policy == "allow":
@@ -634,7 +648,57 @@ class _Writes:
                         out.append(self._bulk(frame, n, verdict, f"{_leaf(n)} on the object"))
                     continue
                 out += self._construct(frame, n)
+                out += self._method_call(frame, n)
         return out
+
+    # -- methods of a loaded object --------------------------------------------------
+
+    def _method_call(self, frame, call: ast.Call) -> list:
+        """`obj.meth(data)` on a model the value flow did not follow into."""
+        func = call.func
+        if not isinstance(func, ast.Attribute) or self.children.get((id(frame), id(call))):
+            return []
+        passed = [*call.args, *(k.value for k in call.keywords)]
+        if not any(REQ in self.marks(frame, a) for a in passed):
+            return []
+        found = _Types(self.project, self.flow).of(frame, func.value)
+        out: list = []
+        for info in {i for _k, i, _g in found if i is not None and i.kind != "pydantic"}:
+            method = find_method(self.project, info.sym, func.attr)
+            if method is not None and isinstance(method.node, _FUNC):
+                out += _MethodWrites(self, frame, call, method).writes_in()
+            elif func.attr not in _CONSTRUCT_CALLS and self._instance(frame, func.value) \
+                    and any(self._bulk_value(frame, a) for a in passed):
+                out.append(_Write(call, frame.fn.module, UNREAD, "medium",
+                                  f"`{func.attr}` of `{info.sym.qualname}` is not in the code",
+                                  f"request data is handed to a method of `{info.sym.qualname}`"))
+        return out
+
+    def _instance(self, frame, node, depth: int = 0) -> bool:
+        """One object, not a queryset."""
+        node = _exclude_auto(node)
+        if isinstance(node, ast.Call):
+            return _leaf(node) in _ONE_OBJECT or _class(self.project, frame.fn.module, node.func) is not None
+        if isinstance(node, ast.Name) and depth < 3 and isinstance(frame.fn.node, _FUNC):
+            return any(v is not None and self._instance(frame, v, depth + 1)
+                       for _s, v in _bindings_of(_shape(self.project, frame.fn.node), node.id))
+        return False
+
+    def _bulk_value(self, frame, node, depth: int = 0) -> bool:
+        """A whole container the client filled, not one value out of it."""
+        node = _exclude_auto(node)
+        if REQ not in self.marks(frame, node):
+            return False
+        if isinstance(node, ast.Attribute):
+            return node.attr in ("json", "form", "args", "values", "data", "POST", "GET", "query_params")
+        if isinstance(node, ast.Call):
+            return _leaf(node) in ("get_json", "loads", "dict", "model_dump", "to_dict", "copy")
+        if isinstance(node, ast.Dict):
+            return any(k is None and self._bulk_value(frame, v, depth + 1) for k, v in zip(node.keys, node.values))
+        if isinstance(node, ast.Name) and depth < 3 and isinstance(frame.fn.node, _FUNC):
+            return any(v is not None and self._bulk_value(frame, v, depth + 1)
+                       for _s, v in _bindings_of(_shape(self.project, frame.fn.node), node.id))
+        return False
 
     def _bulk(self, frame, node, verdict: str, how: str) -> _Write:
         if verdict == PRIVILEGED:
@@ -746,6 +810,134 @@ class _Writes:
 
 # Calls that take column names as keywords without writing them.
 _NOT_WRITES = frozenset({"filter", "filter_by", "get", "where", "exclude", "dict"})
+_CONSTRUCT_CALLS = frozenset({"create", "update", "values", "update_or_create", "get_or_create", "save"})
+_ONE_OBJECT = frozenset({"get", "get_or_404", "get_object_or_404", "first", "first_or_404", "one", "one_or_none",
+                         "scalar_one", "scalar_one_or_none", "get_or_none", "get_object"})
+
+
+@dataclass(eq=False)
+class _MethodFrame:
+    fn: Symbol
+    caller: object
+    call: ast.Call
+
+
+class _MethodWrites(_Writes):
+    """The same write forms inside a method (or helper) that is handed the object and request data.
+
+    The value flow has no frame for it: a name is request data when it comes from a
+    parameter whose argument is, and everything else is asked of the caller."""
+
+    def __init__(self, outer: _Writes, frame, call: ast.Call, fn: Symbol, params: Optional[set] = None,
+                 depth: int = 0):
+        super().__init__(outer.project, outer.flow, outer.view)
+        self.outer, self.depth = outer, depth
+        self.frame = _MethodFrame(fn, frame, call)
+        a = fn.node.args
+        if params is None:
+            params = set()
+            for p in a.posonlyargs + a.args + a.kwonlyargs:
+                got = self._argument(self.frame, p.arg)
+                if got is not None and REQ in outer.marks(frame, got):
+                    params.add(p.arg)
+            named = {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs}
+            if a.kwarg is not None and any(k.arg not in named and REQ in outer.marks(frame, k.value)
+                                           for k in call.keywords):
+                params.add(a.kwarg.arg)
+            if a.vararg is not None and any(REQ in outer.marks(frame, x) for x in call.args):
+                params.add(a.vararg.arg)
+        self.tainted = set(params)
+        while True:
+            before = len(self.tainted)
+            for n in ast.walk(fn.node):
+                pairs = []
+                if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and n.value is not None:
+                    pairs = [(t, n.value) for t in getattr(n, "targets", None) or [n.target]]
+                elif isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension)):
+                    pairs = [(n.target, n.iter)]
+                for target, value in pairs:
+                    if self._tainted(value):
+                        self.tainted.update(x.id for x in ast.walk(target)
+                                            if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store))
+            if len(self.tainted) == before:
+                break
+
+    def _tainted(self, node) -> bool:
+        return any(isinstance(x, ast.Name) and x.id in self.tainted for x in ast.walk(node))
+
+    def marks(self, frame, node) -> frozenset:
+        if frame is self.frame:
+            return frozenset({REQ}) if self._tainted(node) else frozenset()
+        return self.outer.marks(frame, node)
+
+    def paths(self, frame, node) -> frozenset:
+        return frozenset() if frame is self.frame else self.outer.paths(frame, node)
+
+    def sent(self, frame, node) -> bool:
+        return self._tainted(node) if frame is self.frame else self.outer.sent(frame, node)
+
+    def _name(self, frame, name: str, depth: int) -> Optional[str]:
+        a = frame.fn.node.args
+        if frame is not self.frame or a.kwarg is None or a.kwarg.arg != name:
+            return super()._name(frame, name, depth)
+        named = {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs}
+        out = []
+        for k in self.frame.call.keywords:
+            if k.arg is None:
+                out.append(self.outer.judge(self.frame.caller, k.value, depth + 1))
+            elif k.arg not in named and write_sensitive(k.arg) and REQ in self.outer.marks(self.frame.caller,
+                                                                                            k.value):
+                out.append(PRIVILEGED)
+        return _worst(out)
+
+    def writes_in(self) -> list:
+        frame, out = self.frame, []
+        fn = frame.fn.node
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Assign) and any(isinstance(t, ast.Attribute) and t.attr == "__dict__"
+                                                 for t in n.targets):
+                verdict = self.judge(frame, n.value)
+                if verdict:
+                    out.append(self._bulk(frame, n, verdict, "`__dict__` assignment"))
+            if not isinstance(n, ast.Call):
+                continue
+            if isinstance(n.func, ast.Name) and n.func.id == "setattr" and len(n.args) == 3:
+                verdict = self._setattr(frame, n)
+                if verdict:
+                    out.append(self._bulk(frame, n, verdict, "setattr"))
+                continue
+            if isinstance(n.func, ast.Attribute) and n.func.attr == "update" and n.args and (
+                    dotted(n.func.value).endswith("__dict__")
+                    or isinstance(n.func.value, ast.Call) and _leaf(n.func.value) == "vars"):
+                verdict = self.judge(frame, n.args[0])
+                if verdict:
+                    out.append(self._bulk(frame, n, verdict, "update on the object"))
+                continue
+            out += self._construct(frame, n)
+            out += self._onward(n)
+        return out
+
+    def _onward(self, call: ast.Call) -> list:
+        """`self.other(data)` and `helper(self, data)`."""
+        fn = self.frame.fn
+        passed = [*call.args, *(k.value for k in call.keywords)]
+        if self.depth >= 3 or not any(self._tainted(a) for a in passed):
+            return []
+        a = fn.node.args
+        own = (a.posonlyargs + a.args)[:1]
+        me = own[0].arg if own else "self"
+        target = None
+        if isinstance(call.func, ast.Attribute) and dotted(call.func.value) == me and fn.kind == "method":
+            owner = self.project.symbols(fn.module).get(fn.qualname.rpartition(".")[0])
+            target = find_method(self.project, owner, call.func.attr) if owner is not None else None
+        elif any(isinstance(x, ast.Name) and x.id == me for x in passed):
+            target = self.project.resolve(fn.module, dotted(call.func) or "?")
+            target = target if target is not None and target.kind == "function" else None
+        if target is None or not isinstance(target.node, _FUNC) or target.node is fn.node:
+            return []
+        return _MethodWrites(self, self.frame, call, target, depth=self.depth + 1).writes_in()
+
+
 _NOT_ORM_LIBS = frozenset(vf.sys.stdlib_module_names) | {
     "flask", "fastapi", "starlette", "werkzeug", "pydantic", "boto3", "botocore", "requests", "httpx", "jwt",
     "celery", "redis"}

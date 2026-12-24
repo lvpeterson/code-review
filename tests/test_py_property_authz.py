@@ -781,3 +781,46 @@ def test_privileged_name_in_allowlist_is_review(tmp_path, body, sev):
 ])
 def test_explicit_list_without_privileged_name_is_clean(tmp_path, body):
     _expect(tmp_path, "flask", _flask(body), MASS)
+
+
+_METHODS = _SA.replace("    password_hash = db.Column(db.String)\n", "    password_hash = db.Column(db.String)\n"
+                       "    FIELDS = ('name',)\n"
+                       "    def update_from(self, data):\n"
+                       "        for k, v in data.items():\n            setattr(self, k, v)\n"
+                       "    def merge(self, **kw):\n        self.__dict__.update(kw)\n"
+                       "    def forward(self, data):\n        self.update_from(data)\n"
+                       "    def helped(self, data):\n        apply(self, data)\n"
+                       "    def safe(self, data):\n"
+                       "        for k, v in data.items():\n"
+                       "            if k in self.FIELDS:\n                setattr(self, k, v)\n"
+                       "    def rename(self, data):\n        self.name = data['name']\n") \
+    + "def apply(obj, data):\n    for k, v in data.items():\n        setattr(obj, k, v)\n"
+
+
+def _method(body):
+    return _flask(body, models=_METHODS, path="/u/<int:id>", methods="'PUT'", params="id")
+
+
+@pytest.mark.parametrize("load", [
+    "User.query.get(id)", "db.session.get(User, id)", "User.query.filter_by(id=id).first_or_404()"])
+def test_model_method_on_loaded_instance(tmp_path, load):
+    _expect(tmp_path, "flask", _method(f"u = {load}\nu.update_from(request.json)\nreturn 'ok'"), MASS, HIGH)
+
+
+@pytest.mark.parametrize("call", [
+    "u.merge(**request.json)", "u.forward(request.json)", "u.helped(request.get_json())",
+    "data = request.json\nu.update_from(data)"])
+def test_model_method_shapes(tmp_path, call):
+    _expect(tmp_path, "flask", _method(f"u = User.query.get(id)\n{call}\nreturn 'ok'"), MASS, HIGH)
+
+
+@pytest.mark.parametrize("call", [
+    "u.safe(request.json)", "u.rename(request.json)", "u.update_from(load())",
+    "u.set_password(request.json['password'])", "u.check(request.args.get('q'))", "u.can_view(id)"])
+def test_model_method_clean(tmp_path, call):
+    _expect(tmp_path, "flask", _method(f"u = User.query.get(id)\n{call}\nreturn 'ok'"), MASS)
+
+
+@pytest.mark.parametrize("call", ["u.populate(request.json)", "u.populate(**request.get_json())"])
+def test_unreadable_model_method_is_review(tmp_path, call):
+    _expect(tmp_path, "flask", _method(f"u = User.query.get(id)\n{call}\nreturn 'ok'"), MASS, REVIEW_MEDIUM)
