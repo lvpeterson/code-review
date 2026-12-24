@@ -624,3 +624,40 @@ FACTORY = (HEAD + PROTECT + "from bp import bp\ncsrf = CSRFProtect()\ndef create
 def test_unreadable_exempt_target_is_one_review_at_the_call(tmp_path, body, line):
     got = flask(tmp_path, FACTORY % body, {"bp.py": BP})
     assert [(f.severity, f.confidence, f.file, f.line) for f in got] == [("medium", "REVIEW", "app.py", line)]
+
+
+BASE_AUTH = ("from rest_framework.authentication import BaseAuthentication\nclass A(BaseAuthentication):\n"
+             "    def authenticate(self, request):\n")
+
+
+@pytest.mark.parametrize("body", [
+    "        uid = request.session.get('uid')\n        return (load(uid), None) if uid else None\n",
+    "        uid = request._request.session['uid']\n        return (load(uid), None) if uid else None\n",
+    "        uid = getattr(request, 'session', {}).get('uid')\n        return load(uid), None\n",
+    "        return load(request.get_signed_cookie('uid')), None\n",
+    "        return load(request.headers.get('Cookie')), None\n",
+    "        return load(request.headers['cookie']), None\n",
+    "        return load(request.META['HTTP_COOKIE']), None\n",
+    "        r = request._request\n        return r.user, None\n",
+    "        r = request._request\n        return load(r.session['uid']), None\n",
+    "        r = request._request\n        return load(r.COOKIES['uid']), None\n",
+    "        r = request._request\n        again = r\n        return again.user, None\n",
+])
+def test_drf_session_and_other_cookie_reads_are_review(tmp_path, body):
+    got = [f for f in cookie_auth(tmp_path, BASE_AUTH + body) if f.confidence == "REVIEW"]
+    assert [(f.severity, f.file) for f in got] == [("medium", "auth.py")]
+
+
+def test_drf_session_read_in_a_helper_is_review(tmp_path):
+    auth = BASE_AUTH + "        return self.who(request), None\n    def who(self, req):\n        return req.session['uid']\n"
+    got = [f for f in cookie_auth(tmp_path, auth) if f.confidence == "REVIEW"]
+    assert [(f.severity, f.file) for f in got] == [("medium", "auth.py")]
+
+
+@pytest.mark.parametrize("body", [
+    "        self.enforce_csrf(request)\n        uid = request.session.get('uid')\n        return (load(uid), None) if uid else None\n",
+    # a session object that is not the request's
+    "        key = request.headers.get('Authorization')\n        return self.client.session.get(key), None\n",
+])
+def test_drf_session_read_that_is_checked_or_is_not_the_request_is_clean(tmp_path, body):
+    assert csrf(django(tmp_path, DRF_POST, AS_VIEW, extra={"auth.py": BASE_AUTH + body})) == []

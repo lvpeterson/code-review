@@ -440,16 +440,59 @@ def _enforce_findings(project: PyProject, auth: _Auth, api) -> Iterator:
 # -- project authentication classes that trust a cookie -----------------------------
 
 
-def _cookie_read(node) -> bool:
-    """`request.COOKIES`, the Cookie header, or the session user of the wrapped Django request."""
+def _request_names(fn) -> tuple:
+    """(names bound to the request in `fn`, names bound to the Django request it wraps).
+
+    `fn`'s first parameter after self is taken for the request, so a helper may call it anything."""
+    params = [p.arg for p in [*fn.args.posonlyargs, *fn.args.args] if p.arg not in ("self", "cls")]
+    names = {"request", *params[:1]}
+    wrapped: set = set()
+    for n in ast.walk(fn):
+        if not isinstance(n, ast.Assign):
+            continue
+        targets = {t.id for t in n.targets if isinstance(t, ast.Name)}
+        if isinstance(n.value, ast.Attribute) and n.value.attr == "_request" \
+                or isinstance(n.value, ast.Name) and n.value.id in wrapped:
+            wrapped |= targets
+        elif isinstance(n.value, ast.Name) and n.value.id in names:
+            names |= targets
+    return names | wrapped, wrapped
+
+
+def _cookie_read(node, names: set, wrapped: set) -> bool:
+    """`request.COOKIES`, a signed cookie, the Cookie header, the session, or the session user of
+    the wrapped Django request."""
+
+    def django(base) -> bool:
+        return (isinstance(base, ast.Attribute) and base.attr == "_request"
+                or isinstance(base, ast.Name) and base.id in wrapped)
+
+    def held(base, attr: str) -> bool:
+        if attr == "user":  # `request.user` itself is DRF's, not the cookie's
+            return django(base)
+        return attr == "session" and (django(base) or isinstance(base, ast.Name) and base.id in names)
+
+    def cookie_header(base, key) -> bool:
+        return (isinstance(base, ast.Attribute) and base.attr == "headers"
+                and isinstance(key, ast.Constant) and str(key.value).lower() == "cookie")
+
     if isinstance(node, ast.Attribute):
-        return node.attr == "COOKIES" or (node.attr == "user" and isinstance(node.value, ast.Attribute)
-                                          and node.value.attr == "_request")
+        return node.attr in ("COOKIES", "get_signed_cookie") or held(node.value, node.attr)
+    if isinstance(node, ast.Subscript):
+        return cookie_header(node.value, node.slice)
     if isinstance(node, ast.Constant):
         return node.value == "HTTP_COOKIE"
-    return (isinstance(node, ast.Call) and _dotted(node.func) == "getattr" and len(node.args) > 1
-            and isinstance(node.args[0], ast.Attribute) and node.args[0].attr == "_request"
-            and isinstance(node.args[1], ast.Constant) and node.args[1].value == "user")
+    if not isinstance(node, ast.Call):
+        return False
+    if isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args:
+        return cookie_header(node.func.value, node.args[0])
+    return (_dotted(node.func) == "getattr" and len(node.args) > 1
+            and isinstance(node.args[1], ast.Constant) and held(node.args[0], str(node.args[1].value)))
+
+
+def _reads_cookie(fn: Symbol) -> bool:
+    names, wrapped = _request_names(fn.node)
+    return any(_cookie_read(n, names, wrapped) for n in ast.walk(fn.node))
 
 
 class _CookiePaths:
@@ -485,14 +528,15 @@ class _CookiePaths:
     def _reads(self, fn: Symbol, call: ast.Call) -> bool:
         target = resolve_call(self.project, fn, call)
         return target is not None and target.kind in ("function", "method") and any(
-            _cookie_read(n) for f in _reach(self.project, target) for n in ast.walk(f.node))
+            _reads_cookie(f) for f in _reach(self.project, target))
 
     def _apply(self, fn: Symbol, node, states: set, depth: int) -> set:
         if node is None:
             return states
         read = checked = False
+        names, wrapped = _request_names(fn.node)
         for n in ast.walk(node):
-            read = read or _cookie_read(n)
+            read = read or _cookie_read(n, names, wrapped)
             if isinstance(n, ast.Call):
                 checked = checked or self._check(fn, n, depth)
                 read = read or self._reads(fn, n)
@@ -568,7 +612,7 @@ def _trusting_method(project: PyProject, cls: Symbol) -> Optional[Symbol]:
         if hook is None:
             continue
         reached = _reach(project, hook[1])
-        if any(_cookie_read(n) for f in reached for n in ast.walk(f.node)) and not any(
+        if any(_reads_cookie(f) for f in reached) and not any(
                 isinstance(n, ast.Call) and paths._check(f, n, 0) for f in reached for n in ast.walk(f.node)):
             return hook[1]
     return None
