@@ -39,6 +39,8 @@ _SENSITIVE = frozenset({"reset", "resets", "forgot", "forgotten", "invite", "inv
 _WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 _DEV_GUARD_SETTINGS = "settings"
 _DEV_ENV = frozenset({"dev", "development", "debug"})
+# compared with a debug variable, only these mean "this is development"
+_DEV_ON = frozenset({"true", "1", "yes", "on", "dev", "development", "debug", "local", "test", "testing"})
 _DEV_ENV_FILL = frozenset({"flask", "app", "is", "mode", "fastapi", "django", "api", "server", "local"})
 
 
@@ -120,7 +122,8 @@ def _guard_value(project: PyProject, module: str, n, apps: list) -> Optional[boo
         elif isinstance(op, (ast.Eq, ast.NotEq)):
             for x, y in ((a, b), (b, a)):
                 default = _dev_env(project, module, x)
-                if default is not None and isinstance(y, ast.Constant) and y.value and default[0] != y.value:
+                if default is not None and isinstance(y, ast.Constant) and isinstance(y.value, str) \
+                        and y.value.lower() in _DEV_ON and default[0] != y.value:
                     return isinstance(op, ast.NotEq)
                 if isinstance(y, ast.Constant) and y.value == "development" and _config_key(x) == "ENV":
                     return isinstance(op, ast.NotEq)

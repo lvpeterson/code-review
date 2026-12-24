@@ -647,3 +647,47 @@ def test_apiflask_is_a_flask_app(tmp_path):
 def test_cookie_deletion_and_name_segments(tmp_path, call, want):
     body = f"from x import flag\ndef f(r, v):\n    {call}\n"
     assert sig(flask(tmp_path, body), "AUTH-006") == want
+
+
+CORS_STAR = "app.add_middleware(CORSMiddleware, allow_origins=['*'], allow_credentials=True)\n"
+CORS_IMPORT = "from fastapi.middleware.cors import CORSMiddleware\n"
+
+
+def guarded_cors(test, branch):
+    if branch == "body":
+        return f"{CORS_IMPORT}if {test}:\n    {CORS_STAR}"
+    return f"{CORS_IMPORT}if {test}:\n    pass\nelse:\n    {CORS_STAR}"
+
+
+@pytest.mark.parametrize("test,branch", [
+    ("os.getenv('DEBUG') == 'false'", "body"),
+    ("os.getenv('DEBUG') == 'False'", "body"),
+    ("os.getenv('DEBUG') == '0'", "body"),
+    ("os.environ['FLASK_DEBUG'] == '0'", "body"),
+    ("'off' == os.getenv('DEBUG')", "body"),
+    ("os.getenv('DEBUG') == 'no'", "body"),
+    ("os.getenv('DEBUG') == 'production'", "body"),
+    ("os.getenv('DEBUG') == 1", "body"),
+    ("os.getenv('DEBUG') != 'false'", "else"),
+    ("os.getenv('DEBUG') != 'false'", "body"),
+    ("os.getenv('DEBUG') != 'prod'", "else"),
+])
+def test_off_word_comparison_is_not_a_dev_guard(tmp_path, test, branch):
+    assert sig(fast(tmp_path, guarded_cors(test, branch)), "CONFIG-002") == [HIGH]
+
+
+@pytest.mark.parametrize("test,branch", [
+    ("os.getenv('DEBUG') == 'true'", "body"),
+    ("os.getenv('DEBUG') == 'True'", "body"),
+    ("os.getenv('DEBUG') == '1'", "body"),
+    ("os.environ['FLASK_DEBUG'] == 'on'", "body"),
+    ("os.getenv('DEBUG') != 'true'", "else"),
+])
+def test_on_word_comparison_is_a_dev_guard(tmp_path, test, branch):
+    assert mine(fast(tmp_path, guarded_cors(test, branch))) == []
+
+
+def test_werkzeug_debugger_under_an_off_word_comparison(tmp_path):
+    fs = flask(tmp_path, "from werkzeug.debug import DebuggedApplication\nif os.getenv('DEBUG') == '0':\n"
+               "    app.wsgi_app = DebuggedApplication(app.wsgi_app, True)\n")
+    assert sig(fs, "CONFIG-001") == [HIGH]
