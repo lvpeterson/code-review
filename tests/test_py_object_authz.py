@@ -1442,3 +1442,31 @@ def test_lambda_put_item_with_the_user_only_as_sort_key_is_review(tmp_path, call
 ], ids=["partition_copied", "partition_and_sort", "new_only", "partition_spread", "server_partition"])
 def test_lambda_put_item_with_the_user_as_partition_is_clean(tmp_path, call):
     assert not _write(tmp_path, call)
+
+
+# -- the user as the sort key only, under a partition key the client chooses -----
+
+_SORT_KEY = {
+    "get_item": "table.get_item(Key={'pk': oid, 'sk': sub})",
+    "get_item_id": "table.get_item(Key={'id': oid, 'sk': f'USER#{sub}'})",
+    "get_item_name": "key = {'pk': oid, 'sk': sub}\ntable.get_item(Key=key)",
+    "update_item": "table.update_item(Key={'pk': oid, 'sk': sub}, UpdateExpression='SET s = :s')",
+    "delete_item": "table.delete_item(Key={'pk': oid, 'sk': sub})",
+    "query": "table.query(KeyConditionExpression=Key('pk').eq(oid) & Key('sk').eq(sub))",
+    "query_prefix": "table.query(KeyConditionExpression=Key('sk').begins_with(sub) & Key('pk').eq(oid))",
+    "query_string": "table.query(KeyConditionExpression='pk = :p AND sk = :s', "
+                    "ExpressionAttributeValues={':p': oid, ':s': sub})",
+}
+_SUB = "sub = event['requestContext']['authorizer']['claims']['sub']\n"
+
+
+@pytest.mark.parametrize("call", _SORT_KEY.values(), ids=_SORT_KEY)
+def test_lambda_user_as_sort_key_only_is_review(tmp_path, call):
+    f = _authz(run(tmp_path, _lambda(_OID + _SUB + call + "\nreturn {'statusCode': 204}"), "lambda"))
+    assert [(x.severity, x.confidence) for x in f] == [("medium", "REVIEW")]
+
+
+@pytest.mark.parametrize("call", _SORT_KEY.values(), ids=_SORT_KEY)
+def test_lambda_user_as_partition_key_is_clean(tmp_path, call):
+    swapped = call.replace("oid", "@").replace("sub", "oid").replace("@", "sub")
+    assert not _authz(run(tmp_path, _lambda(_OID + _SUB + swapped + "\nreturn {'statusCode': 204}"), "lambda"))

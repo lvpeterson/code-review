@@ -870,7 +870,10 @@ class _Run:
         if kw.arg in _NOT_KEY_KW or kw.arg.rpartition("__")[2] in _BAD_LOOKUPS:
             return None
         if kw.arg in ("Key", "filter"):
-            return self._document(frame, kw.value, set())
+            got = self._document(frame, kw.value, set())
+            if got == YES and kw.arg == "Key" and self._sort_keyed(frame, kw.value):
+                return MAYBE
+            return got
         return self.user_value(frame, kw.value)
 
     def _document(self, frame, node, seen: set) -> Optional[str]:
@@ -1430,13 +1433,51 @@ class _Run:
         if leaf == "put_item":
             return self._put_scoped(frame, call, args[0])
         if leaf in _DYNAMO_KEYS:
-            return self._user_entry(frame, args[0]) or leaf != "get_item" and self._condition_scoped(frame, call)
+            pinned = self._user_entry(frame, args[0]) and not self._sort_keyed(frame, args[0])
+            return pinned or leaf != "get_item" and self._condition_scoped(frame, call)
         if leaf == "query":
             condition = self._bound(frame, args[0])
             if isinstance(condition, (ast.Constant, ast.JoinedStr)):
-                return len(args) > 1 and self._user_entry(frame, args[1])
-            return self._key_condition(frame, condition)
+                return len(args) > 1 and self._user_entry(frame, args[1]) \
+                    and not self._sort_only(frame, self._string_entries(frame, call, condition, args[1]))
+            return self._key_condition(frame, condition) \
+                and not self._sort_only(frame, self._condition_entries(frame, condition))
         return len(args) > 1 and self._sql_scoped(frame, args[0], args[1])
+
+    def _sort_only(self, frame, entries) -> bool:
+        """The user is the sort key only, under a partition key the client chooses: the key does not
+        pin the item to the user (as for `put_item`)."""
+        entries = [(name.lower(), v) for name, v in entries]
+        users = {name for name, v in entries if self.user_value(frame, v) == YES}
+        return users == {"sk"} and any(n in ("pk", "id") and REQ in self.marks(frame, v) for n, v in entries)
+
+    def _sort_keyed(self, frame, node) -> bool:
+        """`_sort_only` for a key document."""
+        doc = self._bound(frame, node)
+        return isinstance(doc, ast.Dict) and self._sort_only(frame, zip(map(_key_name, doc.keys), doc.values))
+
+    def sort_keyed_load(self, site) -> bool:
+        return isinstance(site.node, ast.Call) \
+            and any(k.arg == "Key" and self._sort_keyed(site.frame, k.value) for k in site.node.keywords)
+
+    def _condition_entries(self, frame, node) -> list:
+        """(column, value) for each AND-ed `Key(column).eq(value)`."""
+        node = self._bound(frame, node)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
+            return self._condition_entries(frame, node.left) + self._condition_entries(frame, node.right)
+        if isinstance(node, ast.Call) and len(node.args) == 1 and isinstance(node.func, ast.Attribute):
+            return [(_attr_name(node.func.value), node.args[0])]
+        return []
+
+    def _string_entries(self, frame, call: ast.Call, condition, values) -> list:
+        """(column, value) for each comparison of a literal key condition."""
+        values = self._bound(frame, values)
+        if not (isinstance(condition, ast.Constant) and isinstance(condition.value, str)
+                and isinstance(values, ast.Dict)):
+            return []
+        named = {_key_name(k): v for k, v in zip(values.keys, values.values)}
+        pairs = re.findall(r"([#\w.]+)\s*(?:=|,)\s*(:\w+)", condition.value)
+        return [(self._column(frame, call, c) or "", named[v]) for c, v in pairs if v in named]
 
     def _user_entry(self, frame, node) -> bool:
         doc = self._bound(frame, node)
@@ -2275,11 +2316,14 @@ def lambda_object_authz(project: PyProject, entry_points: list) -> list[Finding]
                 continue
             severity = "high" if _writes(run, site) else "medium"
             review = []
-            if verdict == UNCLEAR:
+            sort_key = verdict == UNCLEAR and run.sort_keyed_load(site)
+            if sort_key:
+                review.append("the user is only the sort key, under a partition key the client chooses")
+            elif verdict == UNCLEAR:
                 review.append("an access check is there but could not be read")
             if trigger == "unknown":
                 review.append("the handler's trigger is unknown, so whether clients can call it is too")
-            if review:
+            if review and (not sort_key or trigger == "unknown"):
                 severity = _LOWER[severity]
             sites.add(site, caller, None, severity, "; ".join(review) or None, trigger == "api")
         for frame, call in run.unrecorded_access(verdicts):
