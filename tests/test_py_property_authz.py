@@ -824,3 +824,53 @@ def test_model_method_clean(tmp_path, call):
 @pytest.mark.parametrize("call", ["u.populate(request.json)", "u.populate(**request.get_json())"])
 def test_unreadable_model_method_is_review(tmp_path, call):
     _expect(tmp_path, "flask", _method(f"u = User.query.get(id)\n{call}\nreturn 'ok'"), MASS, REVIEW_MEDIUM)
+
+
+def _to_dict(body):
+    return _SA.replace("    password_hash = db.Column(db.String)\n", "    password_hash = db.Column(db.String)\n"
+                       "    def to_dict(self):\n" + "".join(f"        {line}\n" for line in body.splitlines()))
+
+
+def _returns_to_dict(body, call="return jsonify(u.to_dict())"):
+    return _flask(f"u = User.query.get(1)\n{call}", models=_to_dict(body), methods="'GET'")
+
+
+@pytest.mark.parametrize("body", [
+    "return {c.name: getattr(self, c.name) for c in self.__table__.columns}",
+    "return {c.key: getattr(self, c.key) for c in self.__mapper__.column_attrs}",
+    "return {f.name: getattr(self, f.name) for f in self._meta.fields}",
+    "return {f.name: getattr(self, f.name) for f in self._meta.get_fields()}",
+    "return dict(self.__dict__)",
+    "d = {c.name: getattr(self, c.name) for c in self.__table__.columns}\nreturn d",
+    "return {'name': self.name, 'pw': self.password_hash}",
+])
+def test_to_dict_over_all_columns(tmp_path, body):
+    _expect(tmp_path, "flask", _returns_to_dict(body), EXPOSE, HIGH)
+
+
+@pytest.mark.parametrize("call", [
+    "return u.to_dict()", "return jsonify([x.to_dict() for x in User.query.all()])"])
+def test_to_dict_call_shapes(tmp_path, call):
+    body = "return {c.name: getattr(self, c.name) for c in self.__table__.columns}"
+    got = _got(tmp_path, "flask", _returns_to_dict(body, call), EXPOSE)
+    assert [f.severity for f in got] == ["high"]
+
+
+@pytest.mark.parametrize("body", [
+    "return {'id': self.id, 'name': self.name}",
+    "return {c: getattr(self, c) for c in ('id', 'name')}",
+    "return {c.name: getattr(self, c.name) for c in self.__table__.columns "
+    "if c.name not in ('password_hash', 'is_admin')}",
+    "d = {c.name: getattr(self, c.name) for c in self.__table__.columns}\nd.pop('password_hash')\n"
+    "del d['is_admin']\nreturn d",
+    "return f'{self.name}'",
+    "return str(self.id)",
+])
+def test_to_dict_explicit_fields_is_clean(tmp_path, body):
+    _expect(tmp_path, "flask", _returns_to_dict(body), EXPOSE)
+
+
+@pytest.mark.parametrize("body", [
+    "return serialize(self)", "out = {}\nfor c in columns():\n    out[c] = getattr(self, c)\nreturn out"])
+def test_unreadable_to_dict_is_review(tmp_path, body):
+    _expect(tmp_path, "flask", _returns_to_dict(body), EXPOSE, REVIEW_LOW)

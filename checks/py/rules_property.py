@@ -1428,6 +1428,9 @@ class _Types:
         info = self._model(frame, func)
         if info is not None:
             return {(info.kind, info, frozenset())}
+        got = self._method(frame, call)
+        if got is not None:
+            return got
         if recv is not None and leaf in ("model_validate", "from_orm", "parse_obj", "construct", "model_construct"):
             info = self._model(frame, recv)
             if info is not None:
@@ -1446,6 +1449,26 @@ class _Types:
                 out |= self._returns(k)
             return out
         return self._query(frame, call)
+
+    def _method(self, frame, call: ast.Call) -> Optional[set]:
+        """What a model's own method sends back, or None when `call` is not one."""
+        func = call.func
+        if not isinstance(func, ast.Attribute):
+            return None
+        out, hit = set(), False
+        for kind, info, gone in self.of(frame, func.value):
+            method = find_method(self.project, info.sym, func.attr) if info is not None else None
+            if method is None or not isinstance(method.node, _FUNC):
+                continue
+            hit = True
+            shown, unread = _MethodResult(self.project, info, method).result()
+            if unread and func.attr.startswith(_PREDICATES):
+                unread = False
+            if shown:
+                out.add((kind, info, gone | (info.fields - shown)))
+            if unread and any(read_sensitive(f) for f in info.fields - gone):
+                out.add(_UNKNOWN)
+        return out if hit else None
 
     def _narrow(self, frame, call: ast.Call, inner: set) -> set:
         out = set()
@@ -1521,6 +1544,166 @@ class _Types:
                 _LOADER_PREFIXES):
             return {_UNKNOWN}
         return set()
+
+
+_PREDICATES = ("is_", "has_", "can_", "check_", "verify_")
+_TEXT_CALLS = frozenset({"str", "int", "float", "bool", "len", "format", "isoformat", "strftime", "lower", "upper",
+                         "strip", "title", "join", "list", "dict", "copy", "deepcopy", "items", "sorted"})
+
+
+class _MethodResult:
+    """The fields of its own model that a method's return values carry."""
+
+    def __init__(self, project: PyProject, info: ModelInfo, method: Symbol, depth: int = 0):
+        self.project, self.info, self.method, self.depth = project, info, method, depth
+        args = method.node.args.posonlyargs + method.node.args.args
+        self.me = args[0].arg if args else "self"
+        self.unread = False
+        self.seen: set = set()
+
+    def result(self) -> tuple:
+        """(fields shown, whether some part could not be read)."""
+        fn = self.method.node
+        shape = _shape(self.project, fn)
+        shown: set = set()
+        for r in ast.walk(fn):
+            if isinstance(r, (ast.Return, ast.Yield)) and r.value is not None and shape.own(r):
+                shown |= self.shown(r.value)
+        if fn.returns is not None and dotted(fn.returns).rpartition(".")[2] in _SCALARS:
+            self.unread = False
+        return frozenset(shown) & self.info.fields, self.unread
+
+    def _unknown(self) -> set:
+        self.unread = True
+        return set()
+
+    def _all(self, call: Optional[ast.Call] = None) -> set:
+        out = set(self.info.fields)
+        for k in (call.keywords if call is not None else []):
+            chosen = _const_set(self.project, self.method.module, k.value, self.method.node) \
+                if k.arg in ("fields", "include", "exclude") else None
+            if chosen is not None:
+                out = out - chosen if k.arg == "exclude" else out & chosen
+        return out
+
+    def _union(self, nodes) -> set:
+        out: set = set()
+        for n in nodes:
+            out |= self.shown(n)
+        return out
+
+    def shown(self, node) -> set:
+        if isinstance(node, (ast.Constant, ast.Compare, ast.UnaryOp)):
+            return set()
+        if isinstance(node, ast.Await):
+            return self.shown(node.value)
+        if isinstance(node, ast.JoinedStr):
+            return self._union(v.value for v in node.values if isinstance(v, ast.FormattedValue))
+        if isinstance(node, ast.Dict):
+            return self._union(node.values)
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return self._union(node.elts)
+        if isinstance(node, ast.BinOp):
+            return self._union([node.left, node.right])
+        if isinstance(node, ast.BoolOp):
+            return self._union(node.values)
+        if isinstance(node, ast.IfExp):
+            return self._union([node.body, node.orelse])
+        if isinstance(node, (ast.DictComp, ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            return self._comprehension(node)
+        if isinstance(node, ast.Attribute):
+            if dotted(node.value) == self.me:
+                return self._all() if node.attr == "__dict__" else {node.attr}
+            return self.shown(node.value)
+        if isinstance(node, ast.Name):
+            return self._name(node.id)
+        if isinstance(node, ast.Call):
+            return self._call(node)
+        return self._unknown()
+
+    def _call(self, call: ast.Call) -> set:
+        leaf = _leaf(call)
+        recv = call.func.value if isinstance(call.func, ast.Attribute) else None
+        if leaf.startswith(_PREDICATES) or leaf == "encode":
+            return set()
+        whole = bool(call.args) and dotted(call.args[0]) == self.me
+        if leaf in ("vars", "asdict", "model_to_dict") and whole:
+            return self._all(call)
+        if recv is not None and dotted(recv) == self.me:
+            if leaf in ("model_dump", "dict"):
+                return self._all(call)
+            other = find_method(self.project, self.info.sym, leaf)
+            if other is None or self.depth >= 3 or other.node is self.method.node:
+                return self._unknown()
+            inner = _MethodResult(self.project, self.info, other, self.depth + 1)
+            shown, unread = inner.result()
+            self.unread = self.unread or unread
+            return set(shown)
+        if leaf == "getattr" and len(call.args) > 1 and dotted(call.args[0]) == self.me:
+            key = call.args[1]
+            return {str(key.value)} if isinstance(key, ast.Constant) else self._unknown()
+        if leaf in _TEXT_CALLS:
+            parts = [*call.args, *(k.value for k in call.keywords)]
+            return self._union(parts + ([recv] if recv is not None else []))
+        return self._unknown()
+
+    def _comprehension(self, node) -> set:
+        gen = node.generators[0]
+        columns = any(isinstance(x, ast.Attribute) and x.attr in ("__table__", "__mapper__", "_meta", "__dict__")
+                      or isinstance(x, ast.Call) and _leaf(x) == "vars" for x in ast.walk(gen.iter))
+        if columns:
+            out = self._all()
+        else:
+            chosen = _const_set(self.project, self.method.module, gen.iter, self.method.node)
+            if chosen is None:
+                return self._unknown()
+            out = set(chosen)
+        for cond in gen.ifs:
+            for c in (cond.values if isinstance(cond, ast.BoolOp) and isinstance(cond.op, ast.And) else [cond]):
+                if not (isinstance(c, ast.Compare) and len(c.ops) == 1):
+                    continue
+                op, other = c.ops[0], c.comparators[0]
+                if isinstance(op, ast.NotEq) and isinstance(other, ast.Constant):
+                    out.discard(other.value)
+                    continue
+                names = _const_set(self.project, self.method.module, other, self.method.node)
+                if names is not None and isinstance(op, ast.NotIn):
+                    out -= names
+                elif names is not None and isinstance(op, ast.In):
+                    out &= names
+        return out
+
+    def _name(self, name: str) -> set:
+        if name == self.me:
+            return self._all()
+        if name in self.seen:
+            return set()
+        self.seen.add(name)
+        fn = self.method.node
+        binds = _bindings_of(_shape(self.project, fn), name)
+        if not binds:
+            return self._unknown()
+        out: set = set()
+        for _st, value in binds:
+            out |= self._unknown() if value is None else self.shown(value)
+        dropped: set = set()
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Assign):
+                for t in n.targets:
+                    if isinstance(t, ast.Subscript) and dotted(t.value) == name:
+                        if not isinstance(t.slice, ast.Constant):
+                            self.unread = True
+                        out |= self.shown(n.value)
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and dotted(n.func.value) == name:
+                if n.func.attr == "pop" and n.args and isinstance(n.args[0], ast.Constant):
+                    dropped.add(n.args[0].value)
+                elif n.func.attr in ("update", "append", "extend"):
+                    out |= self._union(n.args)
+            elif isinstance(n, ast.Delete):
+                dropped.update(t.slice.value for t in n.targets if isinstance(t, ast.Subscript)
+                               and dotted(t.value) == name and isinstance(t.slice, ast.Constant))
+        self.seen.discard(name)
+        return out - dropped
 
 
 def _leaks(project: PyProject, info: ModelInfo, gone: frozenset) -> list:
@@ -1758,6 +1941,11 @@ def _dump_exposure(project: PyProject, found: _Found, route, types: _Types) -> N
         initial = {id(x) for n in ast.walk(fn) if isinstance(n, ast.Call) for k in n.keywords
                    if k.arg == "initial" for x in ast.walk(k.value)}
         for n in ast.walk(fn):
+            if isinstance(n, ast.Call) and id(n) in answered:
+                sent = types._method(frame, n)
+                if sent:
+                    _expose(found, route, frame.fn.module, n, sent, "a model method's result is returned")
+                    continue
             obj, narrowing, how = None, None, ""
             if isinstance(n, ast.Attribute) and n.attr == "__dict__" and id(n) in answered:
                 obj, how = n.value, "`__dict__` of an object is returned"
