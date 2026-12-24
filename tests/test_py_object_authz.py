@@ -1018,3 +1018,55 @@ def test_project_decoder_that_verifies_nothing_is_not_trusted_by_name(tmp_path):
 ], ids=["split", "removeprefix", "hashed", "sliced", "cast"])
 def test_cleaned_up_secret_matched_to_a_secret_column_is_the_credential(tmp_path, load):
     _clean(tmp_path, "fastapi", _cred_dependency(load))
+
+
+# -- fix round 2: inserts and conditional writes are not open keyed access (P52) --
+
+_SUB_BODY = ("sub = event['requestContext']['authorizer']['claims']['sub']\n"
+             "body = json.loads(event['body'])\n")
+
+
+@pytest.mark.parametrize("call", [
+    "cur.execute('INSERT INTO comments (post_id, text) VALUES (%s, %s)', (body['post'], body['text']))",
+    "cur.execute('INSERT INTO contact (email, msg) VALUES (%s, %s)', (body['email'], body['msg']))",
+    "cur.executemany('INSERT INTO t (a) VALUES (%s)', [(x,) for x in body['xs']])",
+    "table.delete_item(Key={'id': body['id']}, ConditionExpression=Attr('owner').eq(sub))",
+    "table.update_item(Key={'id': body['id']}, UpdateExpression='SET t = :t', "
+    "ConditionExpression=Attr('owner').eq(sub) & Attr('open').eq(True))",
+    "table.update_item(Key={'id': body['id']}, UpdateExpression='SET t = :t', ConditionExpression='owner = :o', "
+    "ExpressionAttributeValues={':t': body['t'], ':o': sub})",
+    "table.delete_item(Key={'id': body['id']}, ConditionExpression='attribute_exists(id) AND #o = :o', "
+    "ExpressionAttributeValues={':o': sub})",
+    "item = body\nitem['id'] = str(uuid.uuid4())\nitem['owner'] = sub\ntable.put_item(Item=item)",
+    "table.put_item(Item={**body, 'id': str(uuid.uuid4()), 'owner': sub})",
+], ids=["insert_comment", "insert_contact", "executemany", "attr_delete", "attr_update", "string_condition",
+        "string_and", "put_mutated", "put_spread"])
+def test_lambda_insert_or_conditional_write_is_clean(tmp_path, call):
+    assert not _authz(run(tmp_path, _lambda(_SUB_BODY + call + "\nreturn {'statusCode': 204}"), "lambda"))
+
+
+@pytest.mark.parametrize("call", [
+    "table.delete_item(Key={'id': body['id']})",
+    "table.delete_item(Key={'id': body['id']}, ConditionExpression=Attr('id').exists())",
+    "table.delete_item(Key={'id': body['id']}, ConditionExpression=Attr('owner').ne(sub))",
+    "table.delete_item(Key={'id': body['id']}, ConditionExpression=Attr('owner').eq(body['owner']))",
+    "table.delete_item(Key={'id': body['id']}, ConditionExpression=Attr('owner').eq(sub) | Attr('x').eq(1))",
+    "table.delete_item(Key={'id': body['id']}, ConditionExpression='owner <> :o', "
+    "ExpressionAttributeValues={':o': sub})",
+    "table.delete_item(Key={'id': body['id']}, ConditionExpression='owner = :o OR x = :x', "
+    "ExpressionAttributeValues={':o': sub, ':x': 1})",
+    "table.update_item(Key={'id': body['id']}, UpdateExpression='SET by = :o', "
+    "ExpressionAttributeValues={':o': sub})",
+    "cur.execute('INSERT INTO t (id) VALUES (%s) ON DUPLICATE KEY UPDATE v=%s', (body['id'], body['v']))",
+    "cur.execute('INSERT INTO t SELECT * FROM o WHERE id=%s', (body['id'],))",
+    "item = body\nitem['owner'] = sub\ntable.put_item(Item=item)",
+    "item = body\nif body.get('new'):\n    item['id'] = str(uuid.uuid4())\ntable.put_item(Item=item)",
+    "item = body\nitem['id'] = str(uuid.uuid4())\nitem.update(body)\ntable.put_item(Item=item)",
+    "item = body\nitem['id'] = body['id']\nitem['owner'] = sub\ntable.put_item(Item=item)",
+    "table.put_item(Item={'id': str(uuid.uuid4()), **body})",
+], ids=["bare", "exists", "ne", "client_value", "or", "string_ne", "string_or", "set_only", "upsert",
+        "insert_select", "put_no_id", "put_conditional_id", "put_overwritten", "put_client_id",
+        "put_spread_last"])
+def test_lambda_access_the_condition_does_not_scope_is_review(tmp_path, call):
+    f = _authz(run(tmp_path, _lambda(_SUB_BODY + call + "\nreturn {'statusCode': 204}"), "lambda"))
+    assert [x.confidence for x in f] == ["REVIEW"]

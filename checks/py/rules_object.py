@@ -86,6 +86,7 @@ _CASTS = frozenset({"int", "str", "UUID"})
 _SECRET_STEPS = frozenset({"split", "rsplit", "partition", "replace", "removeprefix", "removesuffix", "strip",
                            "lstrip", "rstrip", "lower", "upper", "encode", "decode", "hexdigest", "digest",
                            "sha1", "sha256", "sha512", "blake2b", "new", "pbkdf2_hmac"})
+_PRIMARY_KEYS = frozenset({"id", "pk", "sk"})
 _EVENT_TRIGGERS = ("s3 event", "sns", "sqs", "eventbridge", "dynamodb stream", "schedule")
 _HTTP_EVENT_KEYS = frozenset({"headers", "body", "queryStringParameters", "pathParameters", "requestContext",
                               "httpMethod", "rawPath"})
@@ -1083,25 +1084,100 @@ class _Run:
         if leaf == "query" and not call.args:
             return [k.value for k in call.keywords if k.arg is None]  # `table.query(**params)`
         if leaf in _EXECUTE:
+            if call.args and self._insert_only(frame, call.args[0]):
+                return []  # a new row: no existing one is reached by a key
             return [*call.args[:2], *(kw[k] for k in ("parameters", "params", "vars") if k in kw)]
         return []
 
     def client_key(self, frame, call: ast.Call, args: list) -> list:
         """The key arguments the client chooses part of."""
         if _leaf(call) == "put_item":
-            doc = self._bound(frame, args[0])
-            if isinstance(doc, ast.Dict) and None not in doc.keys:
-                keys = [v for k, v in zip(doc.keys, doc.values) if isinstance(k, ast.Constant)
-                        and isinstance(k.value, str) and (_is_id(k.value) or k.value.lower() in ("pk", "sk", "key"))]
-                if keys:
-                    args = keys
+            args = self._written_keys(frame, call, args[0]) or args
         return [a for a in args if REQ in self.marks(frame, a)]
+
+    def _written_keys(self, frame, call: ast.Call, item) -> list:
+        """The id entries of the item a `put_item` writes; empty when they cannot all be read."""
+        doc = self._bound(frame, item)
+        if isinstance(doc, ast.Dict):
+            entries = list(zip(doc.keys, doc.values))
+            spread = max((i + 1 for i, (k, _v) in enumerate(entries) if k is None), default=0)
+            keys = [v for k, v in entries[spread:] if _key_name(k) and (_is_id(k.value) or
+                                                                       k.value.lower() in ("pk", "sk", "key"))]
+            # After a `**spread`, only a primary key written over it says which item this is.
+            if spread and not any(_key_name(k).lower() in _PRIMARY_KEYS for k, _v in entries[spread:] if k):
+                return []
+            return keys
+        if not isinstance(doc, ast.Name):
+            return []
+        # `item = body; item['id'] = new_id(); item['owner'] = sub`
+        binds = _bindings_of(_shape(self.project, frame.fn.node), doc.id)
+        if len(binds) != 1 or binds[0][1] is None:
+            return []
+        shape = _shape(self.project, frame.fn.node)
+        written: dict = {}
+        sure: set = set()
+        for n in ast.walk(frame.fn.node):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in vf._MUTATORS \
+                    and dotted(n.func.value) == doc.id:
+                return []
+            if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                    if not (isinstance(t, ast.Subscript) and dotted(t.value) == doc.id):
+                        continue
+                    name = _key_name(t.slice).lower()
+                    if not name or isinstance(n, ast.AugAssign):
+                        return []
+                    if name not in _PRIMARY_KEYS:
+                        continue
+                    written.setdefault(name, []).append(n.value)
+                    if id(call) in _walk_all(shape.following(n)):
+                        sure.add(name)
+        literal = binds[0][1]
+        if isinstance(literal, ast.Dict) and None not in literal.keys:
+            for k, v in zip(literal.keys, literal.values):
+                name = _key_name(k).lower()
+                if name in _PRIMARY_KEYS and name not in sure:
+                    written.setdefault(name, []).append(v)
+                    sure.add(name)
+        return [v for values in written.values() for v in values] if sure else []
+
+    def _insert_only(self, frame, statement) -> bool:
+        sql = self._sql_text(frame, statement)
+        return sql is not None and sql.lstrip().startswith("insert") \
+            and not re.search(r"\b(select|update|delete|replace)\b", sql)
+
+    def _sql_text(self, frame, statement) -> Optional[str]:
+        """A literal statement, in lower case."""
+        statement = self._bound(frame, statement)
+        if isinstance(statement, ast.Call) and _leaf(statement) == "text" and len(statement.args) == 1:
+            statement = self._bound(frame, statement.args[0])
+        if isinstance(statement, ast.Constant) and isinstance(statement.value, str):
+            return statement.value.lower()
+        return None
+
+    def _condition_scoped(self, frame, call: ast.Call) -> bool:
+        """A `ConditionExpression` that lets the write through only on the user's own item."""
+        kw = {k.arg: k.value for k in call.keywords if k.arg}
+        condition = kw.get("ConditionExpression")
+        if condition is None:
+            return False
+        condition = self._bound(frame, condition)
+        if not isinstance(condition, (ast.Constant, ast.JoinedStr)):
+            return self._key_condition(frame, condition)
+        values = self._bound(frame, kw["ExpressionAttributeValues"]) if "ExpressionAttributeValues" in kw else None
+        if not (isinstance(condition, ast.Constant) and isinstance(condition.value, str)
+                and isinstance(values, ast.Dict)) or re.search(r"(?i)\b(or|not)\b", condition.value):
+            return False
+        users = {k.value for k, v in zip(values.keys, values.values)
+                 if _key_name(k) and self.user_value(frame, v) == YES}
+        pairs = re.findall(r"(?<![<>!=])=\s*(:\w+)|(:\w+)\s*=", condition.value)
+        return any(a in users or b in users for a, b in pairs)
 
     def scoped_access(self, frame, call: ast.Call, args: list) -> bool:
         """The key or condition of the call pins it to the user's own items."""
         leaf = _leaf(call)
         if leaf in _DYNAMO_KEYS:
-            return self._user_entry(frame, args[0])
+            return self._user_entry(frame, args[0]) or leaf != "get_item" and self._condition_scoped(frame, call)
         if leaf == "query":
             condition = self._bound(frame, args[0])
             if isinstance(condition, (ast.Constant, ast.JoinedStr)):
@@ -1124,12 +1200,9 @@ class _Run:
 
     def _sql_scoped(self, frame, statement, parameters) -> bool:
         """A literal statement whose `column = <user>` is in its WHERE clause, or an INSERT of the user."""
-        statement, parameters = self._bound(frame, statement), self._bound(frame, parameters)
-        if isinstance(statement, ast.Call) and _leaf(statement) == "text" and len(statement.args) == 1:
-            statement = self._bound(frame, statement.args[0])
-        if not (isinstance(statement, ast.Constant) and isinstance(statement.value, str)):
+        sql, parameters = self._sql_text(frame, statement), self._bound(frame, parameters)
+        if sql is None:
             return False
-        sql = statement.value.lower()
         if isinstance(parameters, (ast.Tuple, ast.List)):
             users = {i for i, v in enumerate(parameters.elts) if self.user_value(frame, v) == YES}
         elif isinstance(parameters, ast.Dict):
@@ -1497,6 +1570,10 @@ def _verifies(fn: ast.AST) -> bool:
                 or leaf == "loads" and "serializer" in owner:
             return True
     return False
+
+
+def _key_name(node) -> str:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
 
 
 def _credential_item(base: ast.AST, key: ast.AST) -> bool:
