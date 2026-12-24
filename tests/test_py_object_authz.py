@@ -970,3 +970,51 @@ def test_failure_outside_the_route_loop_keeps_idor(tmp_path, monkeypatch, target
     paths = sorted(x.route.path for x in _idor(f))
     assert paths == (["/boom/<int:item_id>", "/o/<int:order_id>"] if owner == "_Sites" else [])
     assert bool(_authz(f)) == (owner == "idor_checks")
+
+
+# -- fix round 2: only the key itself or a verifier's output is the credential -----
+
+_DECODE_HEAD = ("import base64\nimport json\nimport hashlib\nfrom jose import jwt as jose_jwt\n"
+                "def dep(token: str = Depends(oauth2), s=Depends(get_db)):\n")
+
+
+def _cred_dependency(load):
+    files = _fastapi("return {'n': acct.name}", params="page: int = 0, acct=Depends(dep)", path="/billing",
+                     extra=_TENANT_HEAD + _DECODE_HEAD +
+                     f"    {load}\n    if a is None:\n        raise HTTPException(403)\n    return a\n")
+    return files
+
+
+@pytest.mark.parametrize("load", [
+    "claims = jwt.decode(token, options={'verify_signature': False})\n    a = s.get(User, claims['sub'])",
+    "claims = jwt.decode(token, verify=False)\n    a = s.get(User, claims['sub'])",
+    "claims = jose_jwt.get_unverified_claims(token)\n    a = s.get(User, claims['sub'])",
+    "a = s.get(User, jwt.get_unverified_header(token)['kid'])",
+    "claims = json.loads(base64.urlsafe_b64decode(token.split('.')[1]))\n    a = s.get(User, claims['sub'])",
+    "uid = token.split(':')[0]\n    a = s.get(User, uid)",
+], ids=["options", "verify_false", "unverified_claims", "unverified_header", "manual_b64", "split_id"])
+def test_unverified_or_manual_decode_is_not_the_credential(tmp_path, load):
+    _flags(tmp_path, "fastapi", _cred_dependency(load))
+
+
+def test_unknown_decoder_is_reported(tmp_path):
+    _flags(tmp_path, "fastapi", _cred_dependency("a = s.query(User).filter_by(id=decode(token)).first()"),
+           "low", "REVIEW")
+
+
+def test_project_decoder_that_verifies_nothing_is_not_trusted_by_name(tmp_path):
+    files = _cred_dependency("a = s.get(User, decode_token(token)['sub'])")
+    files["main.py"] = files["main.py"].replace(
+        "def dep(", "def decode_token(t):\n    return json.loads(base64.urlsafe_b64decode(t))\ndef dep(", 1)
+    _flags(tmp_path, "fastapi", files)
+
+
+@pytest.mark.parametrize("load", [
+    "a = s.query(User).filter_by(api_key=token.split()[1]).first()",
+    "key = token.removeprefix('Bearer ')\n    a = s.query(User).filter(User.api_key == key).first()",
+    "a = s.query(User).filter_by(token_hash=hashlib.sha256(token.encode()).hexdigest()).first()",
+    "a = s.query(User).filter_by(api_key=token[7:]).first()",
+    "a = s.query(User).filter_by(api_key=str(token)).first()",
+], ids=["split", "removeprefix", "hashed", "sliced", "cast"])
+def test_cleaned_up_secret_matched_to_a_secret_column_is_the_credential(tmp_path, load):
+    _clean(tmp_path, "fastapi", _cred_dependency(load))

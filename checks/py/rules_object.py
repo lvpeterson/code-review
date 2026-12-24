@@ -79,6 +79,13 @@ _LOGIN_KEYS = frozenset({"email", "username", "login", "password"})
 _SECRET_KEYS = frozenset({"token", "code"})
 _SECRET_QUALIFIERS = frozenset({"reset", "verify", "verification", "activation", "confirm", "confirmation",
                                 "password", "email", "invite", "auth", "access", "refresh"})
+# How far a value in a lookup key is from the client's own choice (`_from_credential`).
+_NO, _RAW, _CLEAN = 0, 1, 2
+_CASTS = frozenset({"int", "str", "UUID"})
+# Steps that trim or re-encode a secret without making it name anyone else's.
+_SECRET_STEPS = frozenset({"split", "rsplit", "partition", "replace", "removeprefix", "removesuffix", "strip",
+                           "lstrip", "rstrip", "lower", "upper", "encode", "decode", "hexdigest", "digest",
+                           "sha1", "sha256", "sha512", "blake2b", "new", "pbkdf2_hmac"})
 _EVENT_TRIGGERS = ("s3 event", "sns", "sqs", "eventbridge", "dynamodb stream", "schedule")
 _HTTP_EVENT_KEYS = frozenset({"headers", "body", "queryStringParameters", "pathParameters", "requestContext",
                               "httpMethod", "rawPath"})
@@ -1326,77 +1333,116 @@ class _Run:
         frame = site.frame
         calls = [n for n in ast.walk(frame.fn.node) if isinstance(n, ast.Call)
                  and (n is site.node or _leaf(n) in _CONDITION_STEPS and self.mark in self.marks(frame, n))]
-        values = [v for c in calls for v in
-                  [*c.args, *(k.value for k in c.keywords if k.arg not in _NOT_KEY_KW)]]
-        return bool(values) and all(self._from_credential(frame, v, set()) for v in values)
+        values = [pair for c in calls for pair in self._key_values(c)]
+        return bool(values) and all(self._from_credential(frame, v, set(), _is_secret_column(column))
+                                    for column, v in values)
 
-    def _from_credential(self, frame, node, seen: set) -> bool:
-        """`node` holds nothing the client chose outside its credential."""
-        def all_of(values) -> bool:
-            return all(self._from_credential(frame, v, seen) for v in values)
+    def _key_values(self, call: ast.Call) -> list:
+        """(column, expression) for every argument of one keyed step; "" when no column is named."""
+        out = [(k.arg or "", k.value) for k in call.keywords if k.arg not in _NOT_KEY_KW]
+        for a in call.args:
+            sides = [a.left, *a.comparators] if isinstance(a, ast.Compare) else []
+            out.append((next((x.attr for x in sides if isinstance(x, ast.Attribute)), ""), a))
+        return out
+
+    def _from_credential(self, frame, node, seen: set, secret: bool = False) -> int:
+        """_CLEAN when `node` holds nothing the client chose (constants, the user, verified data),
+        _RAW when it is the credential the client sent, _NO otherwise. With `secret` the value is
+        matched against a secret column, so trimming or hashing the credential keeps it one."""
+        def least(values) -> int:
+            return min((self._from_credential(frame, v, seen, secret) for v in values), default=_NO)
+
+        def whole(values) -> int:
+            """A value built from several: a credential mixed into it is not the key itself."""
+            got = least(values)
+            return got if got == _CLEAN or secret else _NO
 
         if isinstance(node, ast.Constant):
-            return True
+            return _CLEAN
         got = self.marks(frame, node)
         if USER in got and REQ not in got:
-            return True
+            return _CLEAN
         if isinstance(node, ast.Name):
-            return self._name_from_credential(frame, node, seen)
+            return self._name_from_credential(frame, node, seen, secret)
         if isinstance(node, ast.Attribute):
-            return self.flow.engine._is_model(frame, node.value) or self._from_credential(frame, node.value, seen)
+            if self.flow.engine._is_model(frame, node.value):
+                return _CLEAN
+            return self._from_credential(frame, node.value, seen, secret)
         if isinstance(node, ast.Subscript):
-            return _credential_item(node.value, node.slice) \
-                or all_of([node.value]) and (isinstance(node.slice, ast.Constant) or all_of([node.slice]))
+            if _credential_item(node.value, node.slice):
+                return _RAW
+            if isinstance(node.slice, ast.Slice):
+                return whole([node.value])
+            if isinstance(node.slice, ast.Constant):
+                return least([node.value])
+            return least([node.value, node.slice])
+        if isinstance(node, (ast.Await, ast.Starred, ast.NamedExpr)):
+            return least([node.value])
+        if isinstance(node, ast.BoolOp):
+            return least(node.values)
         if isinstance(node, ast.Call):
-            leaf = _leaf(node)
-            if (pyauth._VERIFY_LEAF.match(leaf) or self._qualify(frame, node) in pyauth._VERIFY_QUALIFIED) \
-                    and not pyauth._is_unverified(node):
-                return True
-            func = node.func
-            if leaf == "get" and isinstance(func, ast.Attribute) and node.args \
-                    and _credential_item(func.value, node.args[0]):
-                return True
-            kids = [k for k in self.children.get((id(frame), id(node)), ())
-                    if isinstance(k.fn.node, _FUNC) and k.fn.node.name != "__init__"]
-            if kids:
-                return all(self._returns_credential(k, seen) for k in kids)
-            parts = [*node.args, *(k.value for k in node.keywords)]
-            if isinstance(func, ast.Attribute):
-                parts.append(func.value)
-            return bool(parts) and all_of(parts)
+            return self._call_from_credential(frame, node, seen, secret)
         parts = [c for c in ast.iter_child_nodes(node) if isinstance(c, ast.expr)]
-        return bool(parts) and all_of(parts)
+        if isinstance(node, ast.Compare):
+            return least(parts)  # a filter condition: each side as it stands
+        return whole(parts) if parts else _NO
 
-    def _returns_credential(self, frame, seen: set) -> bool:
+    def _call_from_credential(self, frame, node: ast.Call, seen: set, secret: bool) -> int:
+        leaf, func = _leaf(node), node.func
+        if pyauth._is_unverified(node) or "unverified" in leaf.lower():
+            return _NO
+        kids = [k for k in self.children.get((id(frame), id(node)), ())
+                if isinstance(k.fn.node, _FUNC) and k.fn.node.name != "__init__"]
+        if pyauth._VERIFY_LEAF.match(leaf) or self._qualify(frame, node) in pyauth._VERIFY_QUALIFIED:
+            # Project code is judged by its body when nothing in it checks anything.
+            if not kids or all(_verifies(k.fn.node) for k in kids):
+                return _CLEAN
+        if leaf == "get" and isinstance(func, ast.Attribute) and node.args \
+                and _credential_item(func.value, node.args[0]):
+            return _RAW
+        if kids:
+            return min(self._returns_credential(k, seen, secret) for k in kids)
+        parts = [*node.args, *(k.value for k in node.keywords)]
+        if isinstance(func, ast.Attribute) and not (isinstance(func.value, ast.Name)
+                                                    and self.project.binding(frame.fn.module, func.value.id)):
+            parts.append(func.value)
+        got = min((self._from_credential(frame, v, seen, secret) for v in parts), default=_NO)
+        if got != _RAW:
+            return got
+        if leaf in _CASTS or secret and (leaf in _SECRET_STEPS or "hash" in leaf.lower()):
+            return _RAW
+        return _NO
+
+    def _returns_credential(self, frame, seen: set, secret: bool) -> int:
         fn = frame.fn.node
         if (id(frame), None) in seen:
-            return True
+            return _CLEAN
         seen.add((id(frame), None))
         shape = _shape(self.project, fn)
         values = [n.value for n in ast.walk(fn)
                   if isinstance(n, (ast.Return, ast.Yield)) and n.value is not None and shape.own(n)]
-        return bool(values) and all(self._from_credential(frame, v, seen) for v in values)
+        return min((self._from_credential(frame, v, seen, secret) for v in values), default=_NO)
 
-    def _name_from_credential(self, frame, node: ast.Name, seen: set) -> bool:
+    def _name_from_credential(self, frame, node: ast.Name, seen: set, secret: bool) -> int:
         key = (id(frame), node.id)
         if key in seen:
-            return True
+            return _CLEAN
         seen.add(key)
         args = frame.fn.node.args
         param = node.id in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}
         binds = _bindings_of(_shape(self.project, frame.fn.node), node.id)
-        if not all(v is not None and self._from_credential(frame, v, seen) for _s, v in binds):
-            return False
-        if any(_changes(n, node.id) for n in ast.walk(frame.fn.node)):
-            return False
+        out = min((_NO if v is None else self._from_credential(frame, v, seen, secret) for _s, v in binds),
+                  default=_CLEAN)
+        if out == _NO or any(_changes(n, node.id) for n in ast.walk(frame.fn.node)):
+            return _NO
         if param:
-            return self._param_from_credential(frame, node.id, seen)
-        return bool(binds) or self.project.binding(frame.fn.module, node.id) is not None \
-            or hasattr(builtins, node.id)
+            return min(out, self._param_from_credential(frame, node.id, seen, secret))
+        return out if binds or self.project.binding(frame.fn.module, node.id) is not None \
+            or hasattr(builtins, node.id) else _NO
 
-    def _param_from_credential(self, frame, name: str, seen: set) -> bool:
+    def _param_from_credential(self, frame, name: str, seen: set, secret: bool) -> int:
         if frame.call is None or frame.caller is None:
-            return False
+            return _NO
         if not pyentry._is_depends(frame.call):  # a helper: read what the caller passed
             a = frame.fn.node.args
             pos = [p.arg for p in a.posonlyargs + a.args]
@@ -1405,21 +1451,24 @@ class _Run:
             passed = [k.value for k in frame.call.keywords if k.arg == name]
             if name in pos and pos.index(name) < len(frame.call.args):
                 passed.append(frame.call.args[pos.index(name)])
-            return bool(passed) and all(self._from_credential(frame.caller, v, seen) for v in passed)
+            return min((self._from_credential(frame.caller, v, seen, secret) for v in passed), default=_NO)
         calls = _dependency_calls(self.project, frame.fn, name)
         if not calls:
-            return vf._raw_label(name) == "cred"  # read from the request itself
+            return _RAW if vf._raw_label(name) == "cred" else _NO  # read from the request itself
+        out = _CLEAN
         for call in calls:
             node = call.args[0] if call.args else None
             leaf = dotted(node).rpartition(".")[2] if node is not None else ""
             sym = self.project.resolve(frame.fn.module, dotted(node)) if node is not None and dotted(node) else None
             value = getattr(sym.node, "value", None) if sym is not None and sym.kind == "assign" else None
             if leaf in vf._SCHEMES or isinstance(value, ast.Call) and _leaf(value) in vf._SCHEMES:
+                out = min(out, _RAW)
                 continue
             kids = self.children.get((id(frame), id(call)), ())
-            if not kids or not all(self._returns_credential(k, seen) for k in kids):
-                return False
-        return True
+            if not kids:
+                return _NO
+            out = min(out, *(self._returns_credential(k, seen, secret) for k in kids))
+        return out
 
 
 def _changes(node: ast.AST, name: str) -> bool:
@@ -1428,6 +1477,26 @@ def _changes(node: ast.AST, name: str) -> bool:
         return dotted(node.value) == name
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
         and node.func.attr in vf._MUTATORS and dotted(node.func.value) == name
+
+
+def _is_secret_column(name: str) -> bool:
+    return bool({w.lower() for w in pyauth._NAME_SEGMENT.findall(name)}
+                & {"token", "key", "apikey", "secret", "session", "sessionid", "hash", "digest"})
+
+
+def _verifies(fn: ast.AST) -> bool:
+    """The body of a project function named like a verifier does check something."""
+    for n in ast.walk(fn):
+        if not isinstance(n, ast.Call):
+            continue
+        leaf, owner = _leaf(n).lower(), dotted(n.func).rpartition(".")[0].lower()
+        if "unverified" in leaf or pyauth._is_unverified(n):
+            continue
+        if leaf == "compare_digest" or leaf.startswith(("verify", "check_")) \
+                or leaf == "decode" and owner.endswith(("jwt", "jws")) \
+                or leaf == "loads" and "serializer" in owner:
+            return True
+    return False
 
 
 def _credential_item(base: ast.AST, key: ast.AST) -> bool:
