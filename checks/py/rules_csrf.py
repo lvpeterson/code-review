@@ -412,6 +412,51 @@ def _enforce_findings(project: PyProject, auth: _Auth, api) -> Iterator:
                        definer.node.lineno, api=api, severity="high" if used else "medium")
 
 
+# -- CSRF switched off on the request ----------------------------------------
+
+_OFF_FLAGS = frozenset({"_dont_enforce_csrf_checks", "csrf_processing_done"})
+
+
+def _flag_stores(stmts: list, conditional: bool) -> Iterator:
+    """(node, value, conditional) for every store that may tell Django to skip the CSRF check.
+    `conditional`: under a branch, a loop or a handler, or after a statement that may leave."""
+    for st in stmts:
+        if isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
+            targets = st.targets if isinstance(st, ast.Assign) else [st.target]
+            if any(isinstance(t, ast.Attribute) and t.attr in _OFF_FLAGS for t in targets):
+                yield st, st.value, conditional
+        elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call) and _dotted(st.value.func) == "setattr":
+            args = st.value.args
+            if len(args) == 3 and isinstance(args[1], ast.Constant) and args[1].value in _OFF_FLAGS:
+                yield st, args[2], conditional
+        branch = conditional or isinstance(st, (ast.If, ast.For, ast.AsyncFor, ast.While))
+        for name in ("body", "orelse", "finalbody"):
+            inner = getattr(st, name, None)
+            if isinstance(inner, list):
+                yield from _flag_stores(inner, branch)
+        for h in getattr(st, "handlers", []):
+            yield from _flag_stores(h.body, True)
+        for case in getattr(st, "cases", []):
+            yield from _flag_stores(case.body, True)
+        if not isinstance(st, (*_FUNCS, ast.ClassDef)) and any(
+                isinstance(n, (ast.Return, ast.Raise)) for n in ast.walk(st)):
+            conditional = True
+
+
+def _switched_off_findings(project: PyProject, api) -> Iterator:
+    for mod in app_modules(project):
+        for node, value, conditional in _flag_stores(mod.pf.tree.body, False):
+            v = cm.read_value(project, mod.name, value)
+            if v.state == "const" and not v.value:
+                continue
+            review = conditional or v.state != "const"
+            yield _finding(review, "Django CSRF check switched off on the request",
+                           "This store tells CsrfViewMiddleware to skip the request"
+                           + (" under some condition or with a value that could not be read." if review else
+                              ", so a cross-site request is accepted with the user's cookies."),
+                           mod.pf.rel, node.lineno, api=api)
+
+
 # -- MIDDLEWARE -----------------------------------------------------------------------------
 
 
@@ -495,6 +540,7 @@ def django_csrf(project: PyProject, routes: list, framework: str) -> list:
         if mw is not None:
             out.append(mw)
     out.extend(_enforce_findings(project, auth, api))
+    out.extend(_switched_off_findings(project, api))
     return out
 
 
@@ -848,12 +894,10 @@ def _template_form(project: PyProject, fn: Symbol) -> Optional[bool]:
 
 
 def _inspect(project: PyProject, route) -> str:
-    """"validated", "form" (reads or renders a form) or "review" or "none" for an unprotected route."""
+    """"validated", "form" (reads or renders a form) or "review" for an unprotected mutating route."""
     fns = _handlers(project, route)
     if not fns:
         return "review"
-    post = "POST" in {m.upper() for m in route.methods}
-    result = "none"
     all_gated = True
     for fn in fns:
         if _gated(project, fn):
@@ -864,16 +908,9 @@ def _inspect(project: PyProject, route) -> str:
                 attr = _request_attr(project, f.module, n)
                 if attr in _FORM_ATTRS or (isinstance(n, ast.Call) and _form_class(project, f.module, n)):
                     return "form"
-                if attr in _JSON_ATTRS:
-                    result = "review"
-            rendered = _template_form(project, f)
-            if rendered:
+            if _template_form(project, f):
                 return "form"
-            if rendered is None:
-                result = "review"
-    if all_gated:
-        return "validated"
-    return "review" if post else result
+    return "validated" if all_gated else "review"
 
 
 def flask_csrf(project: PyProject, routes: list, framework: str) -> list:
@@ -922,8 +959,6 @@ def flask_csrf(project: PyProject, routes: list, framework: str) -> list:
             title = "Flask route exempt from CSRF protection"
             text = "is exempted from CSRF protection" if how else "may be exempted from CSRF protection"
         else:
-            if kind == "none":
-                continue
             review = kind == "review" or state == "maybe"
             title = "Flask route changes state without CSRF protection"
             text = ("relies on a cookie login and CSRF protection could not be confirmed for its app" if state == "maybe"

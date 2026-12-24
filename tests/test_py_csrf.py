@@ -457,3 +457,45 @@ def test_form_field_assignment_is_not_a_read(tmp_path):
             "    elif request.method == 'GET':\n        form.t.data = 'x'\n"
             "    return render_template('e.html', form=form)\n")
     assert flask(tmp_path, APP + FORM + body, {"templates/e.html": "<form></form>\n"}) == []
+
+
+OFF_MW = ("class DisableCSRF:\n    def __init__(self, get_response):\n        self.get_response = get_response\n"
+          "    def __call__(self, request):\n%s        return self.get_response(request)\n")
+STORE = "        request._dont_enforce_csrf_checks = True\n"
+PLAIN = "def f(request):\n    return None\n"
+
+
+def middleware_off(tmp_path, body):
+    conf = settings(mw=MW.replace("]", ', "mw.DisableCSRF"]'))
+    return csrf(django(tmp_path, PLAIN, conf=conf, extra={"mw.py": OFF_MW % body}))
+
+
+@pytest.mark.parametrize("body", [
+    STORE,
+    "        request.csrf_processing_done = True\n",
+    "        setattr(request, '_dont_enforce_csrf_checks', True)\n",
+])
+def test_middleware_that_turns_csrf_off(tmp_path, body):
+    got = middleware_off(tmp_path, body)
+    assert [(f.severity, f.confidence, f.file, f.line) for f in got] == [("medium", None, "mw.py", 5)]
+
+
+@pytest.mark.parametrize("body", [
+    "        if settings.DEBUG:\n    " + STORE,
+    "        if not request.path.startswith('/api'):\n            return self.get_response(request)\n" + STORE,
+    "        request._dont_enforce_csrf_checks = flag(request)\n",
+])
+def test_conditional_or_unreadable_csrf_off_is_review(tmp_path, body):
+    got = middleware_off(tmp_path, body)
+    assert len(got) == 1 and review(got[0])
+
+
+def test_csrf_checks_left_on_is_clean(tmp_path):
+    assert middleware_off(tmp_path, "        request._dont_enforce_csrf_checks = False\n") == []
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+def test_mutating_route_without_request_data_is_review(tmp_path, method):
+    src = APP + ('@app.route("/x", methods=["%s"])\ndef x():\n    session.pop("u")\n    return "ok"\n' % method)
+    got = flask(tmp_path, src)
+    assert len(got) == 1 and review(got[0])
