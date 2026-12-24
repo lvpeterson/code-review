@@ -59,9 +59,25 @@ def test_post_segment_not_substring(tmp_path):
     assert len(run(tmp_path, _flask("/post"), "flask")) == 1
 
 
-def test_one_finding_per_flow(tmp_path):
+def test_one_finding_per_route_names_every_flow(tmp_path):
     found = run(tmp_path, _flask("/password/reset/verify"), "flask")
-    assert sorted(f.title.rsplit(" on ", 1)[1] for f in found) == ["one-time code flow", "password reset flow"]
+    assert kinds(found) == [("medium", None)]
+    assert found[0].title.endswith(" on password reset, one-time code flow")
+
+
+def test_one_finding_is_medium_when_any_flow_is_uncovered(tmp_path):
+    files = _dj("def v(request):\n    return None\n", "v", "INSTALLED_APPS = ['axes']\n")
+    files["proj/urls.py"] = files["proj/urls.py"].replace("'login/'", "'login/verify/'")
+    found = run(tmp_path, files, "django")
+    assert kinds(found) == [("medium", None)]
+    assert found[0].title.endswith(" on one-time code flow")
+
+
+def test_lambda_one_finding_names_every_flow(tmp_path):
+    files = {"password_reset_verify.py": _HANDLER.format(name="handler", read="['body']")}
+    found = run(tmp_path, files, "lambda")
+    assert kinds(found) == [("low", "REVIEW")]
+    assert found[0].title.endswith(" on password reset, one-time code flow")
 
 
 # -- Flask-Limiter ------------------------------------------------------------------------------
@@ -726,3 +742,238 @@ def test_admin_has_permission(tmp_path, expr, hit):
     files = _admin("path('admin/', site.urls)", top="from proj.site import site\n")
     files["proj/site.py"] = site
     assert bool(run(tmp_path, files, "django", ADM)) is hit
+
+
+# -- library-mounted auth routes ----------------------------------------------------------------
+
+
+def _mount(include, settings=""):
+    return {"proj/settings.py": "INSTALLED_APPS = ['rest_framework']\n" + settings,
+            "proj/urls.py": f"from django.urls import path, include\nurlpatterns = [path('a/', include({include}))]\n"}
+
+
+@pytest.mark.parametrize("target,flows", [
+    ("django.contrib.auth.urls", "password reset, login"),
+    ("djoser.urls", "password reset, signup"),
+    ("djoser.urls.jwt", "login"),
+    ("djoser.urls.authtoken", "login"),
+    ("dj_rest_auth.urls", "password reset, login"),
+    ("dj_rest_auth.registration.urls", "signup"),
+])
+def test_library_urls_are_flagged(tmp_path, target, flows):
+    found = run(tmp_path, _mount(f"'{target}'"), "django")
+    assert kinds(found) == [("medium", None)]
+    assert found[0].title.endswith(f" on {flows} flow")
+    assert found[0].line == 2
+
+
+def test_two_mounts_on_one_line_are_one_finding(tmp_path):
+    files = _mount("'djoser.urls'")
+    files["proj/urls.py"] = ("from django.urls import path, include\nurlpatterns = [path('a/', include('djoser.urls')), "
+                             "path('a/', include('djoser.urls.jwt'))]\n")
+    found = run(tmp_path, files, "django")
+    assert [f.title.rsplit(" on ", 1)[1] for f in found] == ["password reset, signup, login flow"]
+
+
+def test_allauth_mount_is_left_out(tmp_path):
+    assert run(tmp_path, _mount("'allauth.urls'"), "django") == []
+
+
+def test_library_login_cleared_by_axes_but_not_reset(tmp_path):
+    found = run(tmp_path, _mount("'django.contrib.auth.urls'", "INSTALLED_APPS = ['axes']\n"), "django")
+    assert [f.title.rsplit(" on ", 1)[1] for f in found] == ["password reset flow"]
+    assert run(tmp_path / "b", _mount("'djoser.urls.jwt'", "INSTALLED_APPS = ['axes']\n"), "django") == []
+
+
+@pytest.mark.parametrize("target", ["djoser.urls", "djoser.urls.jwt", "dj_rest_auth.urls",
+                                    "dj_rest_auth.registration.urls"])
+def test_library_urls_cleared_by_drf_default_throttle(tmp_path, target):
+    assert run(tmp_path, _mount(f"'{target}'", _RF), "django") == []
+
+
+def test_drf_default_throttle_does_not_cover_django_auth_urls(tmp_path):
+    assert kinds(run(tmp_path, _mount("'django.contrib.auth.urls'", _RF), "django")) == [("medium", None)]
+
+
+_USERS = ("from fastapi import FastAPI, APIRouter, Depends\nfrom fastapi_users import FastAPIUsers\n"
+          "app = FastAPI()\nusers = FastAPIUsers(manager, [backend])\n")
+
+
+@pytest.mark.parametrize("call,flow", [
+    ("users.get_auth_router(backend)", "login"),
+    ("users.get_register_router(Read, Create)", "signup"),
+    ("users.get_reset_password_router()", "password reset"),
+    ("users.get_verify_router(Read)", "one-time code"),
+])
+def test_fastapi_users_routers_are_flagged(tmp_path, call, flow):
+    found = run(tmp_path, {"main.py": _USERS + f"app.include_router({call}, prefix='/auth')\n"}, "fastapi")
+    assert kinds(found) == [("medium", None)]
+    assert found[0].title.endswith(f" on {flow} flow")
+
+
+@pytest.mark.parametrize("src", [
+    "app.include_router(users.get_auth_router(backend), dependencies=[Depends(RateLimiter(times=5, seconds=60))])\n",
+    "r = users.get_auth_router(backend)\napp.include_router(r, dependencies=[Depends(RateLimiter(times=5, seconds=60))])\n",
+    "r = APIRouter(dependencies=[Depends(RateLimiter(times=5, seconds=60))])\n"
+    "r.include_router(users.get_auth_router(backend))\napp.include_router(r)\n",
+    "from slowapi import Limiter\nfrom slowapi.middleware import SlowAPIMiddleware\n"
+    "limiter = Limiter(key_func=key, default_limits=['5/m'])\napp.add_middleware(SlowAPIMiddleware)\n"
+    "app.include_router(users.get_auth_router(backend))\n",
+])
+def test_fastapi_users_router_with_limit_is_clean(tmp_path, src):
+    head = "from fastapi_limiter.depends import RateLimiter\n"
+    assert run(tmp_path, {"main.py": head + _USERS + src}, "fastapi") == []
+
+
+def test_fastapi_users_limit_on_other_router_does_not_clear(tmp_path):
+    src = ("from fastapi_limiter.depends import RateLimiter\n" + _USERS
+           + "app.include_router(users.get_register_router(R, C), dependencies=[Depends(RateLimiter(times=5, seconds=1))])\n"
+           "app.include_router(users.get_auth_router(backend))\n")
+    found = run(tmp_path, {"main.py": src}, "fastapi")
+    assert [f.title.rsplit(" on ", 1)[1] for f in found] == ["login flow"]
+
+
+# -- flag-gated docs ----------------------------------------------------------------------------
+
+
+def _gated(cond, settings="", orelse=False):
+    urls = ("import os\nfrom django.urls import path\nfrom django.conf import settings\n"
+            "from drf_spectacular.views import SpectacularAPIView\nurlpatterns = []\n"
+            f"if {cond}:\n")
+    mount = "    urlpatterns += [path('schema/', SpectacularAPIView.as_view())]\n"
+    urls += "    pass\nelse:\n" + mount if orelse else mount
+    return {"proj/settings.py": "import os\nfrom helpers import env_flag\nINSTALLED_APPS = []\n" + settings,
+            "proj/urls.py": urls}
+
+
+@pytest.mark.parametrize("cond,settings", [
+    ("settings.ENABLE_API_DOCS", "ENABLE_API_DOCS = os.getenv('ENABLE_API_DOCS', 'false') == 'true'\n"),
+    ("settings.ENABLE_API_DOCS", "ENABLE_API_DOCS = False\n"),
+    ("getattr(settings, 'DOCS', False)", ""),
+    ("settings.DOCS and settings.OTHER", "DOCS = False\nOTHER = env_flag()\n"),
+    ("os.getenv('DOCS')", ""),
+])
+def test_docs_behind_off_flag_are_clean(tmp_path, cond, settings):
+    assert run(tmp_path, _gated(cond, settings), "django", DOCS) == []
+
+
+@pytest.mark.parametrize("cond,settings,orelse,expected", [
+    ("settings.SHOW_DOCS", "SHOW_DOCS = env_flag()\n", False, ("low", "REVIEW")),
+    ("settings.SHOW_DOCS", "SHOW_DOCS = True\n", False, ("medium", None)),
+    ("settings.SHOW_DOCS", "SHOW_DOCS = os.getenv('D', 'true') == 'true'\n", False, ("medium", None)),
+    ("settings.SHOW_DOCS", "SHOW_DOCS = False\n", True, ("medium", None)),
+    ("not settings.SHOW_DOCS", "SHOW_DOCS = False\n", False, ("medium", None)),
+    ("os.environ['DOCS']", "", False, ("low", "REVIEW")),
+])
+def test_docs_flag_on_or_unreadable(tmp_path, cond, settings, orelse, expected):
+    found = run(tmp_path, _gated(cond, settings, orelse), "django", DOCS)
+    assert kinds(found) == [expected]
+
+
+@pytest.mark.parametrize("src,expected", [
+    ("app.config['ENABLE_DOCS'] = False\nif app.config['ENABLE_DOCS']:\n    Swagger(app)\n", []),
+    ("if os.getenv('ENABLE_DOCS', 'false').lower() == 'true':\n    Swagger(app)\n", []),
+    ("if flag():\n    Swagger(app)\n", [("low", "REVIEW")]),
+    ("if os.getenv('ENABLE_DOCS', '1'):\n    Swagger(app)\n", [("medium", None)]),
+])
+def test_flasgger_flag(tmp_path, src, expected):
+    head = "import os\nfrom flasgger import Swagger\nfrom helpers import flag\n"
+    assert kinds(run(tmp_path, {"app.py": _FLASK + head + src}, "flask", DOCS)) == expected
+
+
+def test_restx_behind_off_flag_is_clean(tmp_path):
+    src = "import os\nfrom flask_restx import Api\nif os.getenv('DOCS') == '1':\n    api = Api(app)\n"
+    assert run(tmp_path, {"app.py": _FLASK + src}, "flask", DOCS) == []
+
+
+# -- CAPTCHA on LoginView and serializers -------------------------------------------------------
+
+_CFORM = ("from captcha.fields import CaptchaField\nfrom django.contrib.auth.forms import AuthenticationForm\n"
+          "class CF(AuthenticationForm):\n    captcha = CaptchaField()\n"
+          "class Plain(AuthenticationForm):\n    pass\n")
+
+
+def _login(urls, views=""):
+    return {"proj/settings.py": "INSTALLED_APPS = []\n",
+            "proj/urls.py": "from django.urls import path\nfrom django.contrib.auth.views import LoginView\n"
+                            "from app.forms import CF, Plain\nfrom app import views\n" + urls,
+            "app/__init__.py": "", "app/forms.py": _CFORM,
+            "app/views.py": "from django.contrib.auth.views import LoginView\nfrom app.forms import CF, Plain\n" + views}
+
+
+@pytest.mark.parametrize("urls,views", [
+    ("urlpatterns = [path('login/', LoginView.as_view(authentication_form=CF))]\n", ""),
+    ("urlpatterns = [path('login/', views.L.as_view())]\n",
+     "class L(LoginView):\n    authentication_form = CF\n"),
+    ("urlpatterns = [path('login/', views.L.as_view(authentication_form=CF))]\n", "class L(LoginView):\n    pass\n"),
+])
+def test_loginview_captcha_form_clears(tmp_path, urls, views):
+    assert run(tmp_path, _login(urls, views), "django") == []
+
+
+@pytest.mark.parametrize("urls,views", [
+    ("urlpatterns = [path('login/', LoginView.as_view(authentication_form=Plain))]\n", ""),
+    ("urlpatterns = [path('login/', views.L.as_view(authentication_form=Plain))]\n",
+     "class L(LoginView):\n    authentication_form = CF\n"),
+    ("urlpatterns = [path('login/', views.L.as_view())]\n",
+     "class L(LoginView):\n    form_class = CF\n    authentication_form = Plain\n"),
+    ("urlpatterns = [path('login/', LoginView.as_view()), "
+     "\n               path('b/', LoginView.as_view(authentication_form=CF))]\n", ""),
+])
+def test_loginview_without_captcha_form_is_flagged(tmp_path, urls, views):
+    assert kinds(run(tmp_path, _login(urls, views), "django")) == [("medium", None)]
+
+
+_SER = ("from rest_framework.views import APIView\nfrom rest_framework import serializers\n"
+        "from drf_recaptcha.fields import ReCaptchaV2Field\n"
+        "class S(serializers.Serializer):\n    recaptcha = ReCaptchaV2Field({field})\n"
+        "class Login(APIView):\n    def post(self, request):\n{body}        do_login()\n")
+
+
+@pytest.mark.parametrize("body", [
+    "        S(data=request.data, context={'request': request}).is_valid(raise_exception=True)\n",
+    "        s = S(data=request.data)\n        s.is_valid(raise_exception=True)\n",
+    "        if not S(data=request.data).is_valid():\n            return None\n",
+])
+def test_serializer_captcha_clears(tmp_path, body):
+    assert run(tmp_path, _dj(_SER.replace("{field}", "").replace("{body}", body)), "django") == []
+
+
+@pytest.mark.parametrize("field,body", [
+    ("", "        S(data=request.data).is_valid()\n"),
+    ("", "        S(data=request.data).is_valid(raise_exception=False)\n"),
+    ("", "        S(data=request.data, partial=True).is_valid(raise_exception=True)\n"),
+    ("required=False", "        S(data=request.data).is_valid(raise_exception=True)\n"),
+])
+def test_serializer_captcha_not_enforced_is_flagged(tmp_path, field, body):
+    files = _dj(_SER.replace("{field}", field).replace("{body}", body))
+    assert kinds(run(tmp_path, files, "django")) == [("medium", None)]
+
+
+# -- CAPTCHA: method guards and what counts as a check ------------------------------------------
+
+
+@pytest.mark.parametrize("test", [
+    "request.method == 'GET'", "request.method in ('GET', 'HEAD')", "request.method == 'PUT'",
+])
+def test_captcha_under_other_method_does_not_clear(tmp_path, test):
+    body = f"    if {test}:\n        if not verify_captcha():\n            abort(400)\n"
+    assert kinds(run(tmp_path, {"app.py": _CAP.format(body=body)}, "flask")) == [("medium", None)]
+
+
+def test_captcha_under_tuple_with_this_method_clears(tmp_path):
+    body = "    if request.method in ('POST', 'PUT'):\n        if not verify_captcha():\n            abort(400)\n"
+    assert run(tmp_path, {"app.py": _CAP.format(body=body)}, "flask") == []
+
+
+@pytest.mark.parametrize("call", ["captcha_enabled()", "new_captcha()", "is_captcha_check_required()"])
+def test_captcha_named_call_that_does_not_verify(tmp_path, call):
+    body = f"    if not {call}:\n        abort(400)\n"
+    assert kinds(run(tmp_path, {"app.py": _CAP.format(body=body)}, "flask")) == [("medium", None)]
+
+
+@pytest.mark.parametrize("call", ["recaptcha.verify()", "check_captcha(x)", "turnstile.validate(x)",
+                                  "validate_hcaptcha(x)"])
+def test_captcha_verifier_names_clear(tmp_path, call):
+    body = f"    if not {call}:\n        abort(400)\n"
+    assert run(tmp_path, {"app.py": _CAP.format(body=body)}, "flask") == []

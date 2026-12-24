@@ -61,6 +61,61 @@ def _switch(project: PyProject, module: str, node) -> Optional[bool]:
     return False if v.state == "env" else None
 
 
+def _setting(project: PyProject, name: str, default) -> Optional[bool]:
+    """Truthiness of `settings.<name>` over every settings module; None when it cannot be told."""
+    flags = set()
+    for view in cm.django_settings(project):
+        v = view.get(name)
+        if v.state == "absent":
+            flags.add(bool(default.value) if isinstance(default, ast.Constant) and view.complete else None)
+        elif v.state == "env":
+            flags.add(False if v.optional else None)
+        else:
+            flags.add(cm.truthy(v))
+    return flags.pop() if len(flags) == 1 else None
+
+
+def _flag(project: PyProject, module: str, node) -> Optional[bool]:
+    """Whether a condition holds where nothing is configured: False for a flag that is off by
+    default, None when it cannot be read."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        got = _flag(project, module, node.operand)
+        return None if got is None else not got
+    if isinstance(node, ast.BoolOp):
+        got = [_flag(project, module, v) for v in node.values]
+        decides = isinstance(node.op, ast.Or)
+        if decides in got:
+            return decides
+        return None if None in got else not decides
+    if _guard_value(project, module, node, cm.flask_apps(project) + cm.asgi_apps(project)) is False:
+        return False
+    if isinstance(node, ast.Attribute) and _qual(project, module, node).startswith("django.conf.settings."):
+        return _setting(project, node.attr, None)
+    if isinstance(node, ast.Call) and _dotted(node.func) == "getattr" and len(node.args) >= 2 \
+            and _qual(project, module, node.args[0]) == "django.conf.settings" \
+            and isinstance(node.args[1], ast.Constant):
+        return _setting(project, str(node.args[1].value), node.args[2] if len(node.args) > 2 else None)
+    v = cm.read_value(project, module, node)
+    if v.state == "env":
+        return False if v.optional else None
+    return cm.truthy(v)
+
+
+def _runs(project: PyProject, module: str, mod, call: ast.Call) -> Optional[bool]:
+    """Whether the `if`s around `call` let it run by default."""
+    got = []
+    for n in ast.walk(mod.pf.tree):
+        if not isinstance(n, (ast.If, ast.IfExp)):
+            continue
+        for branch, wanted in ((n.body, True), (n.orelse, False)):
+            if any(x is call for st in (branch if isinstance(branch, list) else [branch]) for x in ast.walk(st)):
+                value = _flag(project, module, n.test)
+                got.append(None if value is None else value is wanted)
+    if False in got:
+        return False
+    return None if None in got else True
+
+
 # -- PY-INV-001 ---------------------------------------------------------------------------------
 
 _DOC_ARGS = {"openapi_url": "/openapi.json", "docs_url": "/docs", "redoc_url": "/redoc"}
@@ -167,9 +222,10 @@ def _django_docs(project: PyProject, routes: list) -> list:
             name = "drf-yasg"
         else:
             continue
-        if state is True or _wrapped_in_login(project, s.module, mod, s.call):
+        runs = _runs(project, s.module, mod, s.call)
+        if state is True or runs is False or _wrapped_in_login(project, s.module, mod, s.call):
             continue
-        out.append(_docs_finding(name, mod.pf.rel, s.call.lineno, state is None, routes))
+        out.append(_docs_finding(name, mod.pf.rel, s.call.lineno, state is None or runs is None, routes))
     return out
 
 
@@ -199,12 +255,18 @@ def _flask_docs(project: PyProject, routes: list) -> list:
     found = []
     for s, mod in _live_calls(project):
         if s.qualified in ("flasgger.Swagger", "flasgger.base.Swagger"):
-            found.append(("flasgger", mod.pf.rel, s.call.lineno, _kw(s.call, "decorators") is not None))
+            runs = _runs(project, s.module, mod, s.call)
+            if runs is not False:
+                found.append(("flasgger", mod.pf.rel, s.call.lineno,
+                              runs is None or _kw(s.call, "decorators") is not None))
     for s, opts, splat, _app in _instance_sites(project, "flask_restx.Api"):
         mod = project.module(s.module)
         if mod is None or skip_file(mod.pf.rel.replace("\\", "/")) or id(s.call) in dev_nodes(project, mod):
             continue
-        review = splat
+        runs = _runs(project, s.module, mod, s.call)
+        if runs is False:
+            continue
+        review = splat or runs is None
         if "doc" in opts:
             v = cm.read_value(project, *opts["doc"])
             if v.state == "const" and v.value in (False, None, ""):

@@ -19,7 +19,7 @@ from checks.py import entry as pyentry
 from checks.py import env as pyenv
 from checks.py.callgraph import _dotted, class_bases
 from checks.py.project import PyProject, Symbol
-from checks.py.rulebase import app_modules, call_sites, py_finding
+from checks.py.rulebase import any_api, app_modules, call_sites, py_finding
 from checks.py.rules_config_web import _dev_only
 
 RULE = "PY-DES-001"
@@ -426,11 +426,13 @@ def _explicit_limit(project: PyProject, lim: _Limiter, call: ast.Call, module: s
     return min(status, _on_all(on, certain)) if apps else min(status, REVIEW)
 
 
-def _default_limit(project: PyProject, route, framework: str, sym) -> int:
+def _default_limit(project: PyProject, route, framework: str, sym, served: Optional[tuple] = None) -> int:
     lims = [x for x in limiters(project).values() if x.kind == ("flask" if framework == "flask" else "slow")]
     if not lims:
         return NONE
-    if framework == "flask":
+    if served is not None:
+        apps, certain = served
+    elif framework == "flask":
         apps, certain = _flask_route_apps(project, route)
     else:
         apps, certain = _asgi_route_apps(project, route, sym)
@@ -606,7 +608,7 @@ def _decorator_status(project: PyProject, module: str, node, method: str, fn, ro
         return NONE, False
     sym = project.resolve(module, _dotted(target)) if _dotted(target) else None
     if sym is not None and sym.kind == "function":
-        if _gates(project, sym.module, sym.node, nested=True):
+        if _gates(project, sym.module, sym.node, method, nested=True):
             return CLEAR, False
     name = _dotted(target)
     return (REVIEW if _control_name(name) else NONE), False
@@ -683,22 +685,28 @@ def _fastapi_deps(project: PyProject, route, sym) -> int:
                 best = max(best, _dep_status(project, module, node))
     owner = _route_owner(project, route, sym)
     ctors, mounts = _routers(project)
-    includes = mounts.get(owner, []) if owner else []
     if owner in ctors:
-        best = max(best, _dep_status(project, ctors[owner].module, _kw(ctors[owner].call, "dependencies")))
-    if includes:  # every mount of the router has to carry the limit, itself or from its parent
-        flags = []
-        for s in includes:
-            parent = ctors.get(_ref(project, s.module, s.call.func.value))
-            flags.append(max(_dep_status(project, s.module, _kw(s.call, "dependencies")),
-                             _dep_status(project, parent.module, _kw(parent.call, "dependencies")) if parent else NONE))
-        best = max(best, CLEAR if all(f == CLEAR for f in flags) else (REVIEW if any(flags) else NONE))
-    apps, certain = _asgi_route_apps(project, route, sym)
-    flags = []
-    for app in apps:
-        ctor = ctors.get(f"{app.module}.{app.name}")
-        flags.append(_dep_status(project, ctor.module, _kw(ctor.call, "dependencies")) if ctor else NONE)
-    return max(best, _on_all(flags, certain))
+        best = max(best, _ctor_deps(project, owner))
+    best = max(best, _mount_deps(project, mounts.get(owner, []) if owner else []))
+    return max(best, _app_deps(project, *_asgi_route_apps(project, route, sym)))
+
+
+def _ctor_deps(project: PyProject, ref: str) -> int:
+    ctor = _routers(project)[0].get(ref)
+    return _dep_status(project, ctor.module, _kw(ctor.call, "dependencies")) if ctor else NONE
+
+
+def _mount_deps(project: PyProject, includes: list) -> int:
+    """Every mount of a router has to carry the limit, itself or from its parent."""
+    if not includes:
+        return NONE
+    flags = [max(_dep_status(project, s.module, _kw(s.call, "dependencies")),
+                 _ctor_deps(project, _ref(project, s.module, s.call.func.value))) for s in includes]
+    return CLEAR if all(f == CLEAR for f in flags) else (REVIEW if any(flags) else NONE)
+
+
+def _app_deps(project: PyProject, apps: list, certain: bool) -> int:
+    return _on_all([_ctor_deps(project, f"{a.module}.{a.name}") for a in apps], certain)
 
 
 # -- DRF throttles -----------------------------------------------------------------------------
@@ -866,7 +874,9 @@ def _axes(project: PyProject) -> int:
 # -- CAPTCHA -----------------------------------------------------------------------------------
 
 _CAPTCHA_URL = re.compile(r"(?i)recaptcha|hcaptcha|turnstile|captcha")
-_CAPTCHA_FIELDS = re.compile(r"(?i)^(re|h)?captchafield$|^turnstilefield$")
+_CAPTCHA_FIELDS = re.compile(r"(?i)^((re|h)?captcha|turnstile)(v[23])?field$")
+_VERIFY = frozenset({"verify", "validate", "check", "siteverify"})
+_NOT_A_CHECK = frozenset({"enabled", "disabled", "required", "needed"})
 _VALIDATE = frozenset({"is_valid", "validate_on_submit", "validate"})
 _STOP_CALLS = frozenset({"abort", "exit"})
 _EFFECTS = frozenset({"login", "login_user", "create_user", "save", "commit", "send_mail", "create"})
@@ -899,8 +909,9 @@ def _benign(stmts: list) -> bool:
 class _Gate:
     """Whether `fn` denies when a CAPTCHA (or captcha-form) check fails."""
 
-    def __init__(self, project: PyProject, module: str, fn, forms: bool = True, depth: int = 0):
+    def __init__(self, project: PyProject, module: str, fn, method: str, forms: bool = True, depth: int = 0):
         self.project, self.module, self.fn, self.forms, self.depth = project, module, fn, forms, depth
+        self.method = method
         self.tainted: set = set()
         self.form_vars: set = set()
         assigns = [n for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.NamedExpr))]
@@ -908,7 +919,8 @@ class _Gate:
         for n in assigns:
             names = {x.id for t in (n.targets if isinstance(n, ast.Assign) else [n.target])
                      for x in ast.walk(t) if isinstance(x, ast.Name)}
-            if forms and isinstance(n.value, ast.Call) and self._captcha_form(n.value.func):
+            if forms and isinstance(n.value, ast.Call) and self._captcha_form(n.value.func) \
+                    and _kw(n.value, "partial") is None:
                 self.form_vars |= names
             elif self.derived(n.value):
                 self.tainted |= names
@@ -923,8 +935,10 @@ class _Gate:
             base = call.func.value
             if isinstance(base, ast.Name) and base.id in self.form_vars:
                 return True
-        if any("captcha" in w or w == "turnstile" for w in words(name)) and not (
-                _dotted(call.func) and self._is_class(call.func)):
+            if self.forms and isinstance(base, ast.Call) and self._captcha_form(base.func) \
+                    and _kw(base, "partial") is None:
+                return True
+        if _verifier_name(name) and not (_dotted(call.func) and self._is_class(call.func)):
             return True
         for node in list(call.args) + [k.value for k in call.keywords]:
             if isinstance(node, (ast.Constant, ast.Name, ast.Attribute)):
@@ -943,7 +957,7 @@ class _Gate:
         key = (id(sym.node), self.depth)
         if key not in memo:
             memo[key] = False  # a recursive call is no evidence
-            inner = _Gate(self.project, sym.module, sym.node, self.forms, self.depth + 1)
+            inner = _Gate(self.project, sym.module, sym.node, self.method, self.forms, self.depth + 1)
             memo[key] = any(isinstance(n, ast.Return) and n.value is not None and inner.derived(n.value)
                             for n in ast.walk(sym.node))
         return memo[key]
@@ -1004,11 +1018,13 @@ class _Gate:
                 if not isinstance(call, ast.Call):
                     continue
                 if isinstance(call.func, ast.Attribute) and call.func.attr == "is_valid" and self.source(call) \
-                        and _kw(call, "raise_exception") is not None:
+                        and isinstance(_kw(call, "raise_exception"), ast.Constant) \
+                        and _kw(call, "raise_exception").value is True:
                     return True
                 sym = self.project.resolve(self.module, _dotted(call.func)) if _dotted(call.func) else None
                 if self.depth < 2 and sym is not None and sym.kind == "function" and \
-                        _Gate(self.project, sym.module, sym.node, self.forms, self.depth + 1).raises_on_failure():
+                        _Gate(self.project, sym.module, sym.node, self.method, self.forms,
+                              self.depth + 1).raises_on_failure():
                     return True
         return False
 
@@ -1017,11 +1033,23 @@ class _Gate:
                    and any(isinstance(x, ast.Raise) or (isinstance(x, ast.Expr) and _stops(x)) for x in st.body)
                    for st in self.fn.body)
 
-    @staticmethod
-    def _always(test) -> bool:
-        """A method check every mutating request passes."""
-        return (isinstance(test, ast.Compare) and isinstance(test.left, ast.Attribute) and test.left.attr == "method"
-                and isinstance(test.ops[0], (ast.Eq, ast.In)))
+    def _always(self, test) -> bool:
+        """A method check that every request with the method being judged passes."""
+        if not (isinstance(test, ast.Compare) and isinstance(test.left, ast.Attribute) and test.left.attr == "method"
+                and isinstance(test.ops[0], (ast.Eq, ast.In))):
+            return False
+        right = test.comparators[0]
+        named = right.elts if isinstance(right, (ast.Tuple, ast.List, ast.Set)) else [right]
+        return any(isinstance(x, ast.Constant) and str(x.value).upper() == self.method for x in named)
+
+
+def _verifier_name(name: str) -> bool:
+    """A CAPTCHA name whose last part says it verifies something (not `captcha_enabled`, `new_captcha`)."""
+    if not any("captcha" in w or w == "turnstile" for w in words(name)):
+        return False
+    leaf = name.rsplit(".", 1)[-1]
+    found = set(words(leaf))
+    return leaf == "create_assessment" or bool(found & _VERIFY and not found & _NOT_A_CHECK)
 
 
 def _mentions_captcha(project: PyProject) -> bool:
@@ -1030,35 +1058,75 @@ def _mentions_captcha(project: PyProject) -> bool:
         re.search(r"(?i)captcha|turnstile", m.pf.text) for m in app_modules(project)))
 
 
-def _gates(project: PyProject, module: str, fn, nested: bool = False) -> bool:
+def _gates(project: PyProject, module: str, fn, method: str, nested: bool = False) -> bool:
     if fn is None or not _mentions_captcha(project):
         return False
     if not nested:
-        return _Gate(project, module, fn).gated(fn.body)
+        return _Gate(project, module, fn, method).gated(fn.body)
     # a decorator: the gate is in the wrapper it builds
-    return any(_Gate(project, module, f).gated(f.body) for f in ast.walk(fn) if isinstance(f, _FUNC))
+    return any(_Gate(project, module, f, method).gated(f.body) for f in ast.walk(fn) if isinstance(f, _FUNC))
 
 
 def captcha_form(project: PyProject, cls: Symbol) -> bool:
     for c in _chain(project, cls):
         for st in c.node.body:
             value = getattr(st, "value", None) if isinstance(st, (ast.Assign, ast.AnnAssign)) else None
-            if isinstance(value, ast.Call) and _CAPTCHA_FIELDS.match(_dotted(value.func).rsplit(".", 1)[-1]):
+            if isinstance(value, ast.Call) and _CAPTCHA_FIELDS.match(_dotted(value.func).rsplit(".", 1)[-1]) \
+                    and getattr(_kw(value, "required"), "value", True) is not False:
                 return True
     return False
 
 
-def _form_view(project: PyProject, sym: Optional[Symbol], method: str) -> bool:
-    """A generic form view validates `form_class` itself."""
-    if sym is None or sym.kind != "class" or method != "POST":
+_LOGIN_VIEW = "django.contrib.auth.views.LoginView"
+
+
+def _form_view(project: PyProject, route, sym: Optional[Symbol], method: str) -> bool:
+    """A generic form view validates its form itself: `authentication_form` (LoginView) or
+    `form_class`, from `as_view(...)` or else from the class."""
+    if method != "POST" or (sym is not None and sym.kind != "class"):
         return False
-    got = _class_attr(project, sym, "form_class")
-    if got is None or _method(project, sym, "post") or _method(project, sym, "dispatch"):
-        return False
-    form = project.resolve(got[0].module, _dotted(got[1])) if _dotted(got[1]) else None
-    bases = {_qual(project, c.module, b) for c in _chain(project, sym) for b in c.node.bases}
-    return (form is not None and form.kind == "class" and captcha_form(project, form)
-            and any(b.startswith("django.") and b.endswith(("FormView", "CreateView", "LoginView")) for b in bases))
+    calls = []
+    for mod, call in _line_calls(project, route):
+        f = call.func
+        if not (isinstance(f, ast.Attribute) and f.attr == "as_view"):
+            continue
+        if sym is None:
+            same = _dotted(f.value).rsplit(".", 1)[-1] in str(route.handler_name)
+        else:
+            got = project.resolve(mod, _dotted(f.value)) if _dotted(f.value) else None
+            same = got is not None and got.node is sym.node
+        if same:
+            calls.append((mod, call))
+    if sym is None:
+        if not calls or any(_qual(project, m, c.func.value) != _LOGIN_VIEW for m, c in calls):
+            return False
+        login = True
+    else:
+        if any(_method(project, sym, n) for n in ("post", "dispatch", "get_form_class", "get_form")):
+            return False
+        bases = {_qual(project, c.module, b) for c in _chain(project, sym) for b in c.node.bases}
+        if not any(b.startswith("django.") and b.endswith(("FormView", "CreateView", "LoginView")) for b in bases):
+            return False
+        login = any(b.endswith("LoginView") for b in bases)
+    names = ("authentication_form", "form_class") if login else ("form_class",)
+
+    def chosen(mod, call) -> Optional[tuple]:
+        for name in names:
+            node = _kw(call, name) if call is not None else None
+            if node is not None:
+                got = (mod, node)
+            else:
+                attr = _class_attr(project, sym, name) if sym is not None else None
+                got = (attr[0].module, attr[1]) if attr else None
+            if got and not (isinstance(got[1], ast.Constant) and got[1].value is None):
+                return got
+        return None
+
+    def captcha(got: Optional[tuple]) -> bool:
+        form = project.resolve(got[0], _dotted(got[1])) if got and _dotted(got[1]) else None
+        return form is not None and form.kind == "class" and captcha_form(project, form)
+
+    return all(captcha(chosen(m, c)) for m, c in calls or [(None, None)])
 
 
 # -- global controls known only by name ----------------------------------------------------------
@@ -1113,10 +1181,10 @@ def _route_status(project: PyProject, route, framework: str, flow: str, methods:
                     status = max(status, _ratelimit_status(project, mod, call.func, method, fn))
             if flow == "login":
                 status = max(status, _axes(project))
-            if _form_view(project, sym, method):
+            if _form_view(project, route, sym, method):
                 status = CLEAR
         if status < CLEAR and fn is not None:
-            if _gates(project, module, fn):
+            if _gates(project, module, fn, method):
                 status = CLEAR
             elif any(isinstance(n, ast.Call) and _control_name(_dotted(n.func)) for st in fn.body for n in ast.walk(st)
                      if "captcha" not in _dotted(getattr(n, "func", n)).lower()):
@@ -1129,14 +1197,16 @@ def _route_status(project: PyProject, route, framework: str, flow: str, methods:
     return result
 
 
-def _finding(flow: str, where: str, status: int, file, line: int, route=None, api=None):
-    review = status == REVIEW
-    text = (f"{where} looks like a {flow} flow, which is worth automating against (guessing, stuffing, "
-            "spam or abuse), and ")
+def _finding(uncovered: list, where: str, file, line: int, route=None, api=None):
+    """One finding for `[(flow, status)]`: medium when any flow has no control at all."""
+    flows = ", ".join(f for f, _ in uncovered)
+    review = all(status == REVIEW for _, status in uncovered)
+    text = (f"{where} looks like a {' / '.join(f for f, _ in uncovered)} flow, which is worth automating against "
+            "(guessing, stuffing, spam or abuse), and ")
     text += ("a rate limit or anti-automation control could not be confirmed to cover it." if review
              else "no rate limit or anti-automation control covering it was found.")
     text += " Add a per-route limit, a throttle, or a CAPTCHA whose failure denies the request."
-    title = f"Anti-automation not confirmed on {flow} flow" if review else f"No anti-automation on {flow} flow"
+    title = f"Anti-automation not confirmed on {flows} flow" if review else f"No anti-automation on {flows} flow"
     return py_finding(RULE, "low" if review else "medium", title,
                       text, str(file), line, route=route, confidence="REVIEW" if review else None, api_surface=api)
 
@@ -1155,12 +1225,113 @@ def business_flows(project: PyProject, routes: list, framework: str) -> list:
         if not verbs or not flows or dev_route(project, route):
             continue
         project.__dict__.setdefault(_FLOW_KEY, set()).update(flows)
-        where = f"Route {'/'.join(verbs)} {route.path}"
+        uncovered = [(f, st) for f in flows
+                     if (st := _route_status(project, route, framework, f, verbs)) != CLEAR]
+        if uncovered:
+            out.append(_finding(uncovered, f"Route {'/'.join(verbs)} {route.path}", route.file, route.line, route,
+                                route.meta.get("api_surface")))
+    return out + _library_flows(project, routes, framework)
+
+
+# -- auth routes a library mounts ----------------------------------------------------------------
+
+# include() target -> (flows, the throttle scope its views set, or None when they are not DRF views)
+_DJANGO_MOUNTS = {
+    "django.contrib.auth.urls": (("password reset", "login"), None),
+    "djoser.urls": (("password reset", "signup"), False),
+    "djoser.urls.jwt": (("login",), False),
+    "djoser.urls.authtoken": (("login",), False),
+    "dj_rest_auth.urls": (("password reset", "login"), True),
+    "dj_rest_auth.registration.urls": (("signup",), True),
+}
+# fastapi-users router factories
+_FASTAPI_MOUNTS = {"get_auth_router": "login", "get_register_router": "signup",
+                   "get_reset_password_router": "password reset", "get_verify_router": "one-time code"}
+
+
+def _live(project: PyProject, site) -> bool:
+    mod = project.module(site.module)
+    return mod is not None and not skip_file(mod.pf.rel.replace("\\", "/")) \
+        and id(site.call) not in dev_nodes(project, mod)
+
+
+def _django_mounts(project: PyProject) -> list:
+    """(file, line, mounted name, flow, status)"""
+    out = []
+    for s in call_sites(project):
+        call = s.call
+        if s.qualified.rsplit(".", 1)[-1] != "include" or not call.args or not _live(project, s):
+            continue
+        node = call.args[0].elts[0] if isinstance(call.args[0], ast.Tuple) and call.args[0].elts else call.args[0]
+        target = node.value if isinstance(node, ast.Constant) else _qual(project, s.module, node)
+        if not isinstance(target, str) or target not in _DJANGO_MOUNTS:
+            continue
+        flows, scope = _DJANGO_MOUNTS[target]
         for flow in flows:
-            status = _route_status(project, route, framework, flow, verbs)
-            if status != CLEAR:
-                out.append(_finding(flow, where, status, route.file, route.line, route,
-                                    route.meta.get("api_surface")))
+            status = NONE if scope is None else _default_throttle(project, scope)
+            if flow == "login":
+                status = max(status, _axes(project))
+            if status == NONE and _global_hint(project, None, "django"):
+                status = REVIEW
+            out.append((project.module(s.module).pf.rel, call.lineno, target, flow, status))
+    return out
+
+
+def _uses_fastapi_users(project: PyProject) -> bool:
+    return any((isinstance(n, ast.ImportFrom) and (n.module or "").split(".")[0] == "fastapi_users")
+               or (isinstance(n, ast.Import) and any(a.name.split(".")[0] == "fastapi_users" for a in n.names))
+               for mod in app_modules(project) for n in ast.walk(mod.pf.tree))
+
+
+def _fastapi_mounts(project: PyProject) -> list:
+    """(file, line, mounted name, flow, status)"""
+    sites = [s for s in call_sites(project) if isinstance(s.call.func, ast.Attribute)
+             and s.call.func.attr in _FASTAPI_MOUNTS and _live(project, s)]
+    if not sites or not _uses_fastapi_users(project):
+        return []
+    _ctors, mounts = _routers(project)
+    names = _assigned(project)
+    apps = _asgi_apps(project)
+    out = []
+    for s in sites:
+        flow = _FASTAPI_MOUNTS[s.call.func.attr]
+        includes = [i for group in mounts.values() for i in group if i.call.args[0] is s.call]
+        if id(s.call) in names:  # `router = users.get_auth_router(..)`, included by name
+            includes += mounts.get(names[id(s.call)], [])
+        for inc in includes or [None]:
+            status, served = NONE, (apps, len(apps) <= 1)
+            if inc is not None:
+                owner = _ref(project, inc.module, inc.call.func.value)
+                status = _mount_deps(project, [inc])
+                mine = [a for a in apps if f"{a.module}.{a.name}" == owner]
+                if mine:
+                    served = (mine, True)
+                else:  # mounted on a router: its own mounts may carry the limit
+                    status = max(status, _mount_deps(project, mounts.get(owner, [])))
+            status = max(status, _app_deps(project, *served),
+                         _default_limit(project, None, "fastapi", None, served))
+            if status == NONE and _global_hint(project, None, "fastapi"):
+                status = REVIEW
+            site = inc or s
+            out.append((project.module(site.module).pf.rel, site.call.lineno, s.call.func.attr, flow, status))
+    return out
+
+
+def _library_flows(project: PyProject, routes: list, framework: str) -> list:
+    finder = {"django": _django_mounts, "fastapi": _fastapi_mounts}.get(framework)
+    lines: dict = {}
+    for file, line, name, flow, status in finder(project) if finder else []:
+        project.__dict__.setdefault(_FLOW_KEY, set()).add(flow)
+        names, flows = lines.setdefault((file, line), ([], {}))
+        if name not in names:
+            names.append(name)
+        flows[flow] = min(status, flows.get(flow, CLEAR))
+    out = []
+    for (file, line), (names, flows) in lines.items():
+        uncovered = [(f, st) for f, st in flows.items() if st != CLEAR]
+        if uncovered:
+            out.append(_finding(uncovered, f"The library routes mounted by {', '.join(names)}", file, line,
+                                api=any_api(routes)))
     return out
 
 
@@ -1261,8 +1432,7 @@ def lambda_flows(project: PyProject, entry_points: list) -> list:
         flows = flows_of(found)
         if flows:
             project.__dict__.setdefault(_FLOW_KEY, set()).update(flows)
-        for flow in flows:
-            f = _finding(flow, f"Lambda handler {ep.handler_name}", REVIEW, ep.file, ep.line,
+            f = _finding([(flow, REVIEW) for flow in flows], f"Lambda handler {ep.handler_name}", ep.file, ep.line,
                          api=_is_api_trigger(ep))
             f.description += " API Gateway throttling and WAF rules are not visible in code."
             out.append(f)
