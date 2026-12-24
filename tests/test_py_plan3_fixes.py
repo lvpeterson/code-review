@@ -609,3 +609,24 @@ def test_constructor_is_followed_through_assignments(tmp_path, web):
     assert "/aliased" not in _paths(by[other])
     if mine == "flask":
         assert "/aliased" in _paths(by[mine])
+
+
+_REBOUND_VIEW = "\n@app.get('/rebound/<int:order_id>')\ndef rebound(order_id):\n    return Order.query.get(order_id).to_dict()\n"
+
+
+@pytest.mark.parametrize("rebinding", [
+    "for app in [Flask(__name__)]:\n    pass\n",
+    "with contextlib.nullcontext(Flask(__name__)) as app:\n    pass\n",
+    "if (app := Flask(__name__)):\n    pass\n",
+    "for app in apps():\n    pass\n",
+])
+def test_name_rebound_outside_an_assignment_is_not_vetoed(tmp_path, rebinding):
+    web = ("import contextlib\nfrom flask import Flask\nfrom fastapi import FastAPI\nfrom models import Order\n"
+           "from factory import apps\n\napp = FastAPI()\n" + rebinding + _REBOUND_VIEW)
+    factory = "from flask import Flask\n\n\ndef apps():\n    return [Flask(__name__)]\n"
+    by = _scan(tmp_path, {"requirements.txt": _REQS, "models.py": _MODELS, "web.py": web, "factory.py": factory})
+    assert "/rebound/<int:order_id>" in _paths(by["flask"])
+    assert "/rebound/<int:order_id>" in _paths(by["fastapi"])
+    places = [(f.check_id, f.line) for r in by.values() for f in r.findings if str(f.file).endswith("web.py")]
+    assert {"AUTH-001", "PY-AUTHZ-001"} <= {c for c, _ in places}
+    assert len(places) == len(set(places))

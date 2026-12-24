@@ -78,17 +78,23 @@ class AppIndex:
         self.values: dict = {}  # (module, name) -> expressions bound to it
         self.params: dict = {}  # (module, name) -> frameworks of parameters routes are registered on
         for mod in project.iter_modules(include_tests=True):
+            read = set()  # ids of the Name targets the assignments below account for
             for node in ast.walk(mod.pf.tree):
                 if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    read.update(id(n) for t in targets for n in ast.walk(t) if isinstance(n, ast.Name))
                     if node.value is None or (isinstance(node.value, ast.Constant) and node.value.value is None):
                         continue
-                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    for target in targets:
                         if isinstance(target, ast.Name):
                             self.values.setdefault((mod.name, target.id), []).append(node.value)
                         elif isinstance(target, (ast.Tuple, ast.List)):
                             # unpacked: what each name gets is not read
                             for name in (e.id for e in target.elts if isinstance(e, ast.Name)):
                                 self.values.setdefault((mod.name, name), []).append(target)
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and id(node) not in read:
+                    # bound by for / with / := / += and the like: what it gets is not read
+                    self.values.setdefault((mod.name, node.id), []).append(node.ctx)
                 elif isinstance(node, _FUNCTIONS):
                     for arg in _params(node):
                         if not _registers_on(node, arg.arg):
