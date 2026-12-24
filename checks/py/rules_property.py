@@ -311,6 +311,10 @@ def _extra_policy(project: PyProject, sym: Symbol) -> str:
     return "no"
 
 
+def _leaf_name(node) -> str:
+    return node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+
+
 def _exclude_auto(expr) -> ast.AST:
     return expr.value if isinstance(expr, ast.Await) else expr
 
@@ -709,8 +713,50 @@ class _Writes:
                       "the written keys could not be read" if unread else "",
                       f"request data is written attribute by attribute ({how})")
 
+    def _validated_into(self, frame, call: ast.Call) -> Optional[tuple]:
+        """(verdict, class) for `TableModel.model_validate(data)`: the same write as `TableModel(**data)`."""
+        if _leaf(call) not in _VALIDATORS or not isinstance(call.func, ast.Attribute):
+            return None
+        cls = _class(self.project, frame.fn.module, call.func.value)
+        info = _info(self.project, cls)
+        if info is None or info.kind == "pydantic":
+            return None
+        verdicts = []
+        for data in [*call.args[:1], *(k.value for k in call.keywords if k.arg in ("obj", "update", "json_data", "b"))]:
+            if REQ not in self.marks(frame, data):
+                continue
+            sent = self._type_of(frame, data)
+            closed = sent is not None and sent.kind == "pydantic"
+            verdicts.append(self._dumped(frame, data, None) if closed else self.judge(frame, data))
+        return _worst(verdicts), cls
+
+    def _saver(self, frame, recv) -> tuple:
+        """(is a serializer or form, its model class or None) for the receiver of `.save()`."""
+        classes: list = []
+        values = [recv]
+        if isinstance(recv, ast.Name) and isinstance(frame.fn.node, _FUNC):
+            values = [v for _s, v in _bindings_of(_shape(self.project, frame.fn.node), recv.id) if v is not None]
+        for v in values:
+            if isinstance(v, ast.Call):
+                got = _class(self.project, frame.fn.module, v.func)
+                if got is not None and _form_kind(self.project, got):
+                    classes.append(got)
+        named = bool(set(_segments(_leaf_name(recv))) & {"serializer", "form"})
+        if not classes and self.view is not None and (named or any(
+                isinstance(v, ast.Call) and _leaf(v) in ("get_serializer", "get_form") for v in values)):
+            classes, named = _view_classes(self.project, self.view)[0], True
+        for cls in classes:
+            if _form_kind(self.project, cls) in ("modelserializer", "modelform"):
+                model = _form_of(self.project, cls).model
+                if model is not None:
+                    return True, model.sym
+        return bool(classes) or named, None
+
     def _construct(self, frame, call: ast.Call) -> list:
         leaf = _leaf(call)
+        validated = self._validated_into(frame, call)
+        if validated is not None:
+            return self._written(frame, call, validated[0], validated[1])
         values = [k.value for k in call.keywords if k.arg is None]
         if leaf in ("update_or_create", "get_or_create"):
             values += [k.value for k in call.keywords if k.arg in ("defaults", "create_defaults")]
@@ -724,9 +770,16 @@ class _Writes:
         verdict = _worst([self.judge(frame, v) for v in values] + ([PRIVILEGED] if named else []))
         if verdict is None:
             return []
-        writes, model = self._target(frame, call)
-        if not writes:
+        if leaf == "save" and isinstance(call.func, ast.Attribute):
+            writes, model = self._saver(frame, call.func.value)
+        else:
+            writes, model = self._target(frame, call)
+        return self._written(frame, call, verdict, model) if writes else []
+
+    def _written(self, frame, call: ast.Call, verdict: Optional[str], model: Optional[Symbol]) -> list:
+        if verdict is None:
             return []
+        leaf = _leaf(call)
         info = _info(self.project, model)
         review = []
         if info is None:
@@ -810,6 +863,7 @@ class _Writes:
 
 # Calls that take column names as keywords without writing them.
 _NOT_WRITES = frozenset({"filter", "filter_by", "get", "where", "exclude", "dict"})
+_VALIDATORS = frozenset({"model_validate", "from_orm", "parse_obj", "model_validate_json", "parse_raw"})
 _CONSTRUCT_CALLS = frozenset({"create", "update", "values", "update_or_create", "get_or_create", "save"})
 _ONE_OBJECT = frozenset({"get", "get_or_404", "get_object_or_404", "first", "first_or_404", "one", "one_or_none",
                          "scalar_one", "scalar_one_or_none", "get_or_none", "get_object"})
@@ -1914,7 +1968,7 @@ def _responses(project: PyProject, types: _Types, frame, expr, depth: int = 0):
 
 def _response_exprs(fn) -> set:
     """ids of the nodes that end up in a response: returned or given to a JSON builder."""
-    roots = []
+    roots: list = []
     for n in ast.walk(fn):
         if isinstance(n, ast.Return) and n.value is not None:
             roots.append(n.value)
@@ -1924,12 +1978,58 @@ def _response_exprs(fn) -> set:
     for r in list(roots):
         if isinstance(r, ast.Name):
             roots += [v for _s, v in _bindings_of_fn(fn, r.id)]
+    wrapped = list(roots)
+    for r in wrapped:  # grows: `list(rows)` and `{"a": list(rows)}` hand `rows` on
+        if isinstance(r, ast.Dict):
+            wrapped += r.values
+        elif isinstance(r, ast.Call) and isinstance(r.func, ast.Name) and r.func.id in ("list", "tuple", "sorted"):
+            wrapped += r.args
+            for a in r.args:
+                if isinstance(a, ast.Name):
+                    bound = [v for _s, v in _bindings_of_fn(fn, a.id)]
+                    wrapped += bound
+                    roots += bound
     return {id(x) for r in roots for x in ast.walk(r)}
 
 
 def _bindings_of_fn(fn, name: str) -> list:
     return [(n, n.value) for n in ast.walk(fn) if isinstance(n, ast.Assign)
             and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)]
+
+
+def _queryset_model(project: PyProject, frame, node, depth: int = 0) -> tuple:
+    """(is a Django queryset, model class or None) for the receiver of `.values()`."""
+    while isinstance(node, (ast.Call, ast.Attribute, ast.Subscript)):
+        if isinstance(node, ast.Attribute) and node.attr == "objects":
+            return True, _class(project, frame.fn.module, node.value)
+        node = node.func if isinstance(node, ast.Call) else node.value
+    if isinstance(node, ast.Name) and depth < 3 and isinstance(frame.fn.node, _FUNC):
+        for _st, value in _bindings_of(_shape(project, frame.fn.node), node.id):
+            if value is not None:
+                got = _queryset_model(project, frame, value, depth + 1)
+                if got[0]:
+                    return got
+    return False, None
+
+
+def _rows(project: PyProject, frame, call: ast.Call) -> set:
+    """The model and columns a returned `.values()` / `.values_list()` sends."""
+    queryset, cls = _queryset_model(project, frame, call.func.value)
+    if not queryset:
+        return set()
+    info = _info(project, cls)
+    exprs = [k.value for k in call.keywords if k.arg not in ("flat", "named")]
+    if info is None:
+        return set() if call.args or exprs else {_UNKNOWN}
+    if not call.args and not exprs:
+        return {(info.kind, info, frozenset())}
+    names: set = set()
+    for a in call.args:
+        if not (isinstance(a, ast.Constant) and isinstance(a.value, str)):
+            return {_UNKNOWN} if any(read_sensitive(f) for f in info.fields) else set()
+        names.add(a.value)
+    names |= {x.value for e in exprs for x in ast.walk(e) if isinstance(x, ast.Constant) and isinstance(x.value, str)}
+    return {(info.kind, info, info.fields - names)}
 
 
 def _dump_exposure(project: PyProject, found: _Found, route, types: _Types) -> None:
@@ -1940,12 +2040,18 @@ def _dump_exposure(project: PyProject, found: _Found, route, types: _Types) -> N
         answered = _response_exprs(fn)
         initial = {id(x) for n in ast.walk(fn) if isinstance(n, ast.Call) for k in n.keywords
                    if k.arg == "initial" for x in ast.walk(k.value)}
+        counted = {id(x) for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and n.func.attr in ("count", "exists", "aggregate") for x in ast.walk(n.func.value)}
         for n in ast.walk(fn):
             if isinstance(n, ast.Call) and id(n) in answered:
                 sent = types._method(frame, n)
                 if sent:
                     _expose(found, route, frame.fn.module, n, sent, "a model method's result is returned")
                     continue
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                    and n.func.attr in ("values", "values_list") and id(n) in answered and id(n) not in counted:
+                _expose(found, route, frame.fn.module, n, _rows(project, frame, n), "the rows are returned")
+                continue
             obj, narrowing, how = None, None, ""
             if isinstance(n, ast.Attribute) and n.attr == "__dict__" and id(n) in answered:
                 obj, how = n.value, "`__dict__` of an object is returned"

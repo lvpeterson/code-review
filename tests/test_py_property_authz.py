@@ -874,3 +874,68 @@ def test_to_dict_explicit_fields_is_clean(tmp_path, body):
     "return serialize(self)", "out = {}\nfor c in columns():\n    out[c] = getattr(self, c)\nreturn out"])
 def test_unreadable_to_dict_is_review(tmp_path, body):
     _expect(tmp_path, "flask", _returns_to_dict(body), EXPOSE, REVIEW_LOW)
+
+
+# P55
+_TABLE = ("from sqlmodel import SQLModel\n"
+          "class Member(SQLModel, table=True):\n    id: int\n    name: str\n    is_admin: bool\n"
+          "class In(BaseModel):\n    name: str\n"
+          "class Wide(BaseModel):\n    name: str\n    is_admin: bool\n")
+
+
+@pytest.mark.parametrize("body,params", [
+    ("Member.model_validate(p)", "p: dict"),
+    ("Member.from_orm(p)", "p: dict"),
+    ("Member.parse_obj(p)", "p: dict"),
+    ("Member.model_validate(p)", "p: Wide"),
+    ("Member.model_validate(p, update={'name': 'x'})", "p: dict"),
+])
+def test_validate_into_table_model(tmp_path, body, params):
+    _expect(tmp_path, "fastapi", _fastapi(body, _TABLE, params=params), MASS, HIGH)
+
+
+@pytest.mark.parametrize("body,params", [
+    ("Member.model_validate(p)", "p: In"),
+    ("In.model_validate(p)", "p: dict"),
+    ("Member.model_validate(s.get(Member, 1))", "p: In"),
+])
+def test_validate_closed_schema_is_clean(tmp_path, body, params):
+    _expect(tmp_path, "fastapi", _fastapi(body, _TABLE, params=params), MASS)
+
+
+_SAVE = ("from rest_framework import serializers, generics\nfrom rest_framework.views import APIView\n"
+         "from models import Profile, Note\n"
+         "class S(serializers.ModelSerializer):\n    class Meta:\n        model = Profile\n"
+         "        fields = ['name']\n")
+
+
+@pytest.mark.parametrize("view", [
+    "class V(APIView):\n    def post(self, request):\n        s = S(data=request.data)\n"
+    "        s.is_valid()\n        s.save(**request.data)\n",
+    "class V(APIView):\n    def post(self, request):\n        s = S(data=request.data)\n"
+    "        s.is_valid()\n        s.save(**request.POST)\n",
+    "class V(generics.CreateAPIView):\n    serializer_class = S\n"
+    "    def perform_create(self, serializer):\n        serializer.save(**self.request.data)\n",
+])
+def test_serializer_save_with_request_kwargs(tmp_path, view):
+    _expect(tmp_path, "django", _django(_SAVE + view, urls="path('p/', views.V.as_view())"), MASS, HIGH)
+
+
+def test_serializer_save_with_server_values_is_clean(tmp_path):
+    view = ("class V(generics.CreateAPIView):\n    serializer_class = S\n"
+            "    def perform_create(self, serializer):\n        serializer.save(name=self.request.user.username)\n")
+    _expect(tmp_path, "django", _django(_SAVE + view, urls="path('p/', views.V.as_view())"), MASS)
+
+
+@pytest.mark.parametrize("line,wanted", [
+    ("return JsonResponse(list(Account.objects.values()), safe=False)", [HIGH]),
+    ("return JsonResponse({'a': list(Account.objects.filter(pk=1).values())})", [HIGH]),
+    ("rows = Account.objects.all().values_list()\n    return JsonResponse(list(rows), safe=False)", [HIGH]),
+    ("return JsonResponse(list(Account.objects.values('bio', 'password')), safe=False)", [HIGH]),
+    ("return JsonResponse(list(Account.objects.values('bio')), safe=False)", []),
+    ("return JsonResponse(list(Account.objects.values_list('bio', flat=True)), safe=False)", []),
+    ("return JsonResponse({'n': Account.objects.values('bio').count()})", []),
+    ("return JsonResponse({'n': Account.objects.values().count()})", []),
+])
+def test_returned_values_rows(tmp_path, line, wanted):
+    _expect(tmp_path, "django", _dj_read(f"def h(request):\n    {line}\n"), EXPOSE, *wanted)
