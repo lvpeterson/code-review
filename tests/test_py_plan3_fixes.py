@@ -630,3 +630,119 @@ def test_name_rebound_outside_an_assignment_is_not_vetoed(tmp_path, rebinding):
     places = [(f.check_id, f.line) for r in by.values() for f in r.findings if str(f.file).endswith("web.py")]
     assert {"AUTH-001", "PY-AUTHZ-001"} <= {c for c, _ in places}
     assert len(places) == len(set(places))
+
+
+# -- which modules are Django settings (proven, unproven, not Django) ------------------------------
+
+_HARDENED = """SECRET_KEY = __import_env__
+DEBUG = False
+ALLOWED_HOSTS = ['shop.example.com']
+INSTALLED_APPS = ['django.contrib.auth']
+MIDDLEWARE = ['django.middleware.security.SecurityMiddleware']
+""".replace("__import_env__", "os.environ['SECRET_KEY']")
+
+_DJ = {"requirements.txt": "django\n",
+       "manage.py": "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'proj.settings')\n",
+       "proj/__init__.py": "", "proj/settings.py": "import os\n" + _HARDENED}
+
+
+def _django(tmp_path, files):
+    found = pytaint.run_results(tmp_path, files, ["django"])
+    return sorted((f.check_id, f.severity, f.confidence or "SURE", str(f.file).replace("\\", "/"), f.line)
+                  for r in found for f in r.findings)
+
+
+def _in(found, rel):
+    return [f for f in found if f[3].endswith(rel)]
+
+
+@pytest.mark.parametrize("rel,text", [
+    ("shop/notification_settings.py", "EMAIL_SUBJECT_PREFIX = '[shop] '\nMAX_DIGEST_ITEMS = 20\n"),
+    ("shop/settings/__init__.py", "DEFAULT_CURRENCY = 'EUR'\n"),
+    ("shop/tsql_settings.py", "QUOTED_IDENTIFIER = True\n"),
+])
+def test_a_settings_like_name_alone_adds_no_finding(tmp_path, rel, text):
+    base = dict(_DJ, **{"shop/__init__.py": ""})
+    assert _django(tmp_path / "with", dict(base, **{rel: text})) == _django(tmp_path / "without", base)
+
+
+def test_settings_like_modules_of_a_project_without_django_are_clean(tmp_path):
+    files = {"requirements.txt": "flask\n", "app.py": "from flask import Flask\napp = Flask(__name__)\n",
+             "tools/tsql_settings.py": "DEBUG = True\nALLOWED_HOSTS = ['*']\nSESSION_COOKIE_SECURE = False\n",
+             "tools/notification_settings.py": "MAX_DIGEST_ITEMS = 20\n"}
+    found = pytaint.run_results(tmp_path, files, ["flask"])
+    assert not [f for r in found for f in r.findings if str(f.file).endswith("_settings.py")]
+
+
+@pytest.mark.parametrize("name,value,rid", [
+    ("DEBUG", "True", "CONFIG-001"),
+    ("ALLOWED_HOSTS", "['*']", "PY-CFG-001"),
+    ("SESSION_COOKIE_SECURE", "False", "PY-CFG-004"),
+])
+def test_unproven_settings_report_explicit_values_as_review_only(tmp_path, name, value, rid):
+    files = {"requirements.txt": "django\n",
+             "manage.py": "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'proj.settings.local')\n",
+             "proj/__init__.py": "", "proj/settings/__init__.py": "",
+             "proj/settings/local.py": "DEBUG = True\n",
+             "proj/settings/prod.py": f"{name} = {value}\n"}
+    found = _in(_django(tmp_path, files), "prod.py")
+    assert len(found) == 1, found  # no missing-setting findings
+    assert found[0][2] == "REVIEW" and found[0][4] == 1
+
+
+def test_unproven_debug_is_one_severity_lower(tmp_path):
+    files = dict(_DJ, **{"deploy/settings_prod.py": "DEBUG = True\n"})
+    assert [f[:3] for f in _in(_django(tmp_path, files), "settings_prod.py")] == [("CONFIG-001", "low", "REVIEW")]
+
+
+@pytest.mark.parametrize("marker", ["SECRET_KEY = 'k'", "INSTALLED_APPS = []", "if True:\n    DATABASES = {}",
+                                    "MIDDLEWARE += ['x']", "DATABASES['default'] = {}"])
+def test_an_unnamed_module_with_a_django_marker_is_proven(tmp_path, marker):
+    files = {"requirements.txt": "django\n",
+             "manage.py": "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'proj.settings.local')\n",
+             "proj/__init__.py": "", "proj/settings/__init__.py": "",
+             "proj/settings/local.py": "DEBUG = True\n",
+             "proj/settings/production.py": f"DEBUG = True\n{marker}\n"}
+    found = _in(_django(tmp_path, files), "production.py")
+    assert ("CONFIG-001", "medium", "SURE") in [f[:3] for f in found], found
+
+
+@pytest.mark.parametrize("extra", [
+    {"wsgi.py": "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'deploy.live_settings')\n"},
+    {"celery_app.py": "import os\nos.environ['DJANGO_SETTINGS_MODULE'] = 'deploy.live_settings'\n"},
+    {"pytest.ini": "[pytest]\nDJANGO_SETTINGS_MODULE = deploy.live_settings\n"},
+    {"pyproject.toml": "[tool.pytest.ini_options]\nDJANGO_SETTINGS_MODULE = \"deploy.live_settings\"\n"},
+    {"setup.cfg": "[tool:pytest]\nDJANGO_SETTINGS_MODULE=deploy.live_settings\n"},
+])
+def test_a_named_module_is_proven(tmp_path, extra):
+    files = {"requirements.txt": "django\n", "deploy/__init__.py": "",
+             "deploy/live_settings.py": "DEBUG = True\n", **extra}
+    found = _in(_django(tmp_path, files), "live_settings.py")
+    assert ("CONFIG-001", "medium", "SURE") in [f[:3] for f in found], found
+
+
+@pytest.mark.parametrize("files", [
+    # a star-import chain from the named module, through a module with no settings name
+    {"proj/settings.py": "from .parts import *\n", "proj/parts.py": "from .extra_settings import *\n",
+     "proj/extra_settings.py": "DEBUG = True\n"},
+    # `import X` from the named module
+    {"proj/settings.py": "from . import extra_settings\nglobals().update(vars(extra_settings))\n",
+     "proj/extra_settings.py": "DEBUG = True\n"},
+    # an override file that star-imports a proven module
+    {"proj/settings.py": "SECRET_KEY = 'k'\n", "proj/live_settings.py": "from .settings import *\nDEBUG = True\n"},
+    # the named module loads files the engine cannot follow
+    {"proj/settings.py": "exec(open('proj/extra_settings.py').read())\n", "proj/extra_settings.py": "DEBUG = True\n"},
+])
+def test_modules_reached_from_a_proven_module_are_proven(tmp_path, files):
+    base = {"requirements.txt": "django\n",
+            "manage.py": "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'proj.settings')\n",
+            "proj/__init__.py": ""}
+    found = _django(tmp_path, {**base, **files})
+    assert "CONFIG-001" in {f[0] for f in found}, found  # REVIEW where the merge could not read it
+
+
+def test_a_lone_unnamed_settings_module_with_installed_apps_is_unchanged(tmp_path):
+    files = {"settings.py": "INSTALLED_APPS = ['django.contrib.auth']\nDEBUG = True\n"}
+    found = _django(tmp_path, files)
+    assert ("CONFIG-001", "medium", "SURE") in [f[:3] for f in found]
+    assert "PY-CFG-002" in {f[0] for f in found}  # missing settings are still reported

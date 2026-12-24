@@ -104,7 +104,8 @@ def _qual(project: PyProject, module: str, node) -> str:
 
 def shipped_debug(project: PyProject) -> bool:
     """A production settings module turns DEBUG on, so a DEBUG guard is no guard."""
-    return any(v.get("DEBUG").state == "const" and bool(v.get("DEBUG").value) for v in cm.django_settings(project))
+    return any(v.get("DEBUG").state == "const" and bool(v.get("DEBUG").value)
+               for v in cm.django_settings(project) + cm.unproven_settings(project))
 
 
 def dev_nodes(project: PyProject, mod) -> set:
@@ -562,6 +563,10 @@ def _ratelimit_status(project: PyProject, module: str, call: ast.Call, method: s
             return NONE
         if v.state == "unknown":
             status = REVIEW
+    for view in cm.unproven_settings(project):
+        v = view.get("RATELIMIT_ENABLE")
+        if v.state == "unknown" or (v.state == "const" and not v.value):
+            status = REVIEW  # nothing shows it ships, so it neither removes the limit nor is ignored
     block = read("block") if "block" in kws else None
     if block is None:
         if not new_package and not _denies_when_limited(fn):

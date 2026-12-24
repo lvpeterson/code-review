@@ -8,6 +8,15 @@ from checks.py.project import clear_project_cache, get_project
 from pyfix import make_tree
 
 
+@pytest.fixture(autouse=True)
+def every_candidate_is_settings(monkeypatch):
+    """These tests read values from bare settings files with no Django project around them. Which
+    modules count as settings is tested in test_py_plan3_fixes."""
+    from checks.py import config_model
+    monkeypatch.setattr(config_model, "_proven_settings",
+                        lambda p: {m.name for m in config_model._settings_candidates(p)})
+
+
 def proj(tmp_path, files):
     clear_project_cache()
     make_tree(tmp_path, files)

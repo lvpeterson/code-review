@@ -28,6 +28,7 @@ from checks.py import env as pyenv
 from checks.py.callgraph import _dotted, enclosing_class, find_method
 from checks.py.project import PyProject
 from checks.py.rulebase import app_modules, call_sites
+from core.fsutil import iter_files, iter_named_files, read_text_safe
 
 _KEY = "_config_model_ctx"
 _MUT = frozenset({"append", "insert", "remove", "extend", "update", "pop", "clear", "sort", "reverse",
@@ -4169,9 +4170,148 @@ def _settings_candidates(project: PyProject) -> list:
     return [m for m in project.iter_modules() if pyenv.is_settings_module(m) and not _trivial_init(m)]
 
 
-def _build_settings(project: PyProject) -> list:
+# -- which candidates Django is shown to load ------------------------------------------------------
+
+_DJANGO_MARKERS = frozenset({"INSTALLED_APPS", "MIDDLEWARE", "ROOT_URLCONF", "SECRET_KEY", "DATABASES",
+                             "AUTH_PASSWORD_VALIDATORS"})
+_SETTINGS_ENV = "DJANGO_SETTINGS_MODULE"
+_INI_FILES = ("pytest.ini", "setup.cfg", "pyproject.toml", "tox.ini")
+_INI_SETTINGS = re.compile(r"""(?m)^[ \t]*DJANGO_SETTINGS_MODULE[ \t]*[=:][ \t]*["']?([\w.]+)""")
+_DYNAMIC_LOADS = frozenset({"exec", "__import__", "import_module", "include"})
+
+
+def _runs_on_import(tree):
+    """Every node of a module outside function bodies: what importing it may run."""
+    todo = [tree]
+    while todo:
+        n = todo.pop()
+        yield n
+        todo.extend(c for c in ast.iter_child_nodes(n) if not isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef)))
+
+
+def _sets_marker(m) -> bool:
+    for n in _runs_on_import(m.pf.tree):
+        target = None
+        if isinstance(n, (ast.Name, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            target = n
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) \
+                and n.func.attr in ("append", "extend", "insert", "update"):
+            target = n.func.value
+        while isinstance(target, (ast.Subscript, ast.Attribute)):
+            target = target.value
+        if isinstance(target, ast.Name) and target.id in _DJANGO_MARKERS:
+            return True
+    return False
+
+
+def _loads_dynamically(m) -> bool:
+    """The module pulls in settings by a route no import statement shows."""
+    for n in _runs_on_import(m.pf.tree):
+        if isinstance(n, ast.Call):
+            name = (_dotted(n.func) or "").rsplit(".", 1)[-1]
+            if name in _DYNAMIC_LOADS or _dotted(n.func) == "globals().update" or (
+                    isinstance(n.func, ast.Attribute) and n.func.attr == "update"
+                    and isinstance(n.func.value, ast.Call) and _dotted(n.func.value.func) == "globals"):
+                return True
+    return False
+
+
+def _imported_modules(project: PyProject, m, plain: bool) -> list:
+    """Project modules `m` star-imports; with `plain`, also those it imports as modules."""
+    names = []
+    for n in _runs_on_import(m.pf.tree):
+        if isinstance(n, ast.ImportFrom):
+            base = pyenv.abs_import(m, n)
+            if any(a.name == "*" for a in n.names):
+                names.append(base)
+            elif plain:
+                names += [f"{base}.{a.name}" for a in n.names]
+        elif plain and isinstance(n, ast.Import):
+            names += [a.name for a in n.names]
+    found = (project.module_for_import(m.name, x) for x in names if x)
+    return [t for t in found if t is not None and t.name != m.name]
+
+
+def _env_settings_names(project: PyProject) -> list:
+    """(naming module or None, dotted name) for every literal DJANGO_SETTINGS_MODULE."""
     ctx = _ctx(project)
-    cands = [m for m in _settings_candidates(project) if not pyenv.is_dev_settings(m.pf.rel)]
+    out: list = []
+    for m in project.iter_modules(include_tests=True):
+        probe = None
+        for n in ast.walk(m.pf.tree):
+            val = None
+            if isinstance(n, ast.Call) and len(n.args) >= 2 and _str_const(n.args[0]) == _SETTINGS_ENV:
+                probe = probe or _Ev(ctx, _Mod(m, ctx), lambda n: None)
+                if probe.qual(n.func) in ("os.environ.setdefault", "os.putenv"):
+                    val = _str_const(n.args[1])
+            elif isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Subscript) \
+                    and _str_const(n.targets[0].slice) == _SETTINGS_ENV:
+                probe = probe or _Ev(ctx, _Mod(m, ctx), lambda n: None)
+                if probe.is_environ(n.targets[0].value):
+                    val = _str_const(n.value)
+            if val:
+                out.append((m, val))
+    for path in iter_named_files(project.root, _INI_FILES):
+        out += [(None, val) for val in _INI_SETTINGS.findall(read_text_safe(path))]
+    return out
+
+
+def _proven_settings(project: PyProject) -> set:
+    """Names of the modules Django is shown to load: named by DJANGO_SETTINGS_MODULE or setting a
+    Django marker, what those import, and every candidate that star-imports one of them."""
+    hit = project.__dict__.get("_config_proven")
+    if hit is not None:
+        return hit
+    cands = _settings_candidates(project)
+    seeds = [m for m in cands if _sets_marker(m)]
+    for naming, val in _env_settings_names(project):
+        target = project.module_for_import(naming.name, val) if naming is not None else project.module(val)
+        if target is not None:
+            seeds.append(target)
+        else:  # the project root is not the import root: go by the dotted tail
+            seeds += [m for m in cands if m.name == val or m.name.endswith("." + val) or val.endswith("." + m.name)]
+    proven: set = set()
+    dynamic = False
+    todo = list(seeds)
+    while todo:
+        m = todo.pop()
+        if m.name in proven:
+            continue
+        proven.add(m.name)
+        dynamic = dynamic or _loads_dynamically(m)
+        todo += _imported_modules(project, m, plain=True)
+    stars = {m.name: [t.name for t in _imported_modules(project, m, plain=False)]
+             for m in project.iter_modules()}
+    grew = True
+    while grew:
+        grew = False
+        for name, targets in stars.items():
+            if name not in proven and any(t in proven for t in targets):
+                proven.add(name)
+                grew = True
+    if dynamic:  # what else it loads is not known, so no candidate is ruled out
+        proven |= {m.name for m in cands}
+    project.__dict__["_config_proven"] = proven
+    return proven
+
+
+def _uses_django(project: PyProject) -> bool:
+    for m in project.iter_modules(include_tests=True):
+        if m.pf.path.name == "manage.py":
+            return True
+        for n in ast.walk(m.pf.tree):
+            mods = [a.name for a in n.names] if isinstance(n, ast.Import) else \
+                [n.module or ""] if isinstance(n, ast.ImportFrom) and not n.level else []
+            if any(x.split(".")[0] in ("django", "rest_framework") for x in mods):
+                return True
+    return any("django" in read_text_safe(p).lower()
+               for p in iter_files(project.root, (".txt", ".toml", ".cfg", ".lock"))
+               if p.suffix != ".txt" or "requirements" in str(p.relative_to(project.root)).lower()) \
+        or any("django" in read_text_safe(p).lower() for p in iter_named_files(project.root, ("Pipfile",)))
+
+
+def _views(project: PyProject, cands: list) -> list:
+    """A view of each candidate that no other of `cands` star-imports."""
     names = {m.name for m in cands}
     imported: set = set()
     for m in cands:
@@ -4180,12 +4320,12 @@ def _build_settings(project: PyProject) -> list:
                 t = project.module_for_import(m.name, pyenv.abs_import(m, st))
                 if t is not None and t.name in names and t.name != m.name:
                     imported.add(t.name)
-    chosen = [m for m in cands if m.name not in imported] or cands
-    for m in _named_settings(project):
-        if m not in chosen:
-            chosen.append(m)
+    return [m for m in cands if m.name not in imported] or cands
+
+
+def _view_of(ctx, modules: list) -> list:
     views = []
-    for m in chosen:
+    for m in modules:
         mi = ctx.module(m.name)
         if mi is None:
             continue
@@ -4194,13 +4334,43 @@ def _build_settings(project: PyProject) -> list:
     return views
 
 
+def _build_settings(project: PyProject) -> list:
+    proven = _proven_settings(project)
+    cands = [m for m in _settings_candidates(project)
+             if m.name in proven and not pyenv.is_dev_settings(m.pf.rel)]
+    chosen = _views(project, cands)
+    for m in _named_settings(project):
+        if m not in chosen:
+            chosen.append(m)
+    return _view_of(_ctx(project), chosen)
+
+
+def _build_unproven(project: PyProject) -> list:
+    proven = _proven_settings(project)
+    cands = [m for m in _settings_candidates(project)
+             if m.name not in proven and not pyenv.is_dev_settings(m.pf.rel)]
+    if not cands or not _uses_django(project):
+        return []
+    return _view_of(_ctx(project), _views(project, cands))
+
+
 @_api
 def django_settings(project: PyProject) -> list:
-    """Non-dev settings modules not star-imported by another, plus each non-dev module a literal
-    DJANGO_SETTINGS_MODULE names. A dev-named module is never a view."""
+    """Proven non-dev settings modules not star-imported by another, plus each non-dev module a
+    literal DJANGO_SETTINGS_MODULE names. A dev-named module is never a view."""
     hit = project.__dict__.get("_config_django")
     if hit is None:
         hit = project.__dict__["_config_django"] = _build_settings(project)
+    return list(hit)
+
+
+@_api
+def unproven_settings(project: PyProject) -> list:
+    """Views of settings-named modules that nothing shows Django loads, in a project that uses
+    Django. Only what they assign may be judged, as REVIEW: a setting they lack means nothing."""
+    hit = project.__dict__.get("_config_unproven")
+    if hit is None:
+        hit = project.__dict__["_config_unproven"] = _build_unproven(project)
     return list(hit)
 
 
@@ -4241,11 +4411,13 @@ def config_notes(project: PyProject) -> list:
                      + ", ".join(f"{r} at {f}:{ln}" for f, ln, r in sorted(seen))
                      + ". Settings from those sources are unknown.")
     cands = _settings_candidates(project)
-    if cands and all(pyenv.is_dev_settings(m.pf.rel) for m in cands):
+    dev = [m for m in cands if pyenv.is_dev_settings(m.pf.rel)]
+    if dev and not django_settings(project):
         parts.append("Every Django settings module is named as a development module ("
-                     + ", ".join(sorted(m.pf.rel.replace("\\", "/") for m in cands)[:5])
+                     + ", ".join(sorted(m.pf.rel.replace("\\", "/") for m in dev)[:5])
                      + "), so no production settings were read; settings checks are not run on them.")
-    incomplete = sorted({(v.file, 1) for v in django_settings(project) if not v.complete}
+    incomplete = sorted({(v.file, 1) for v in django_settings(project) + unproven_settings(project)
+                         if not v.complete}
                         | {(a.file, a.line) for a in flask_apps(project) + asgi_apps(project) if not a.complete})
     if incomplete:
         shown = ", ".join(f"{f}:{ln}" for f, ln in incomplete[:10])

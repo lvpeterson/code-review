@@ -35,6 +35,15 @@ IDS = {"CONFIG-001", "CONFIG-002", "PY-CFG-001", "PY-CFG-002", "PY-CFG-003", "PY
 LOWER = {"high": "medium", "medium": "low", "low": "low"}
 
 
+@pytest.fixture(autouse=True)
+def every_candidate_is_settings(monkeypatch):
+    """These tests read values from bare settings files with no Django project around them. Which
+    modules count as settings is tested in test_py_plan3_fixes."""
+    from checks.py import config_model
+    monkeypatch.setattr(config_model, "_proven_settings",
+                        lambda p: {m.name for m in config_model._settings_candidates(p)})
+
+
 def src(extra="", **over):
     d = dict(HARDENED)
     d.update(over)

@@ -569,7 +569,7 @@ def test_one_version_is_clean(tmp_path):
     ("{}", False),
 ])
 def test_drf_versioning(tmp_path, rf, hit):
-    files = {"proj/settings.py": f"REST_FRAMEWORK = {rf}\n", "proj/urls.py": "urlpatterns = []\n"}
+    files = {"proj/settings.py": f"INSTALLED_APPS = []\nREST_FRAMEWORK = {rf}\n", "proj/urls.py": "urlpatterns = []\n"}
     assert len(run(tmp_path, files, "django", VERS)) == int(hit)
 
 

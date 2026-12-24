@@ -57,6 +57,7 @@ class _Report:
     def __init__(self, api: Optional[bool]):
         self.api = api
         self.items: dict = {}
+        self.unproven = False  # views nothing shows Django loads: only what they assign, at REVIEW
 
     def add(self, view, rid: str, setting: str, severity: str, review: bool, title: str, desc: str,
             value: Optional[cm.Value] = None) -> None:
@@ -64,6 +65,12 @@ class _Report:
             file, line = value.file, value.line
         else:
             file, line = view.file, 1
+        if self.unproven:
+            if value is None or value.state == "absent":
+                return
+            review = True
+            desc = desc.rstrip(".") + (". Nothing shows that Django loads this module (no DJANGO_SETTINGS_MODULE "
+                                       "names it and it sets no core Django setting), so confirm that it ships.")
         if review:
             severity = _LOWER[severity]
         key = (rid, setting, title, severity, review, desc, file, line)
@@ -854,7 +861,9 @@ def django_config(project: PyProject, routes: list, framework: str) -> list:
         return []
     rep = _Report(any_api(routes))
     views = cm.django_settings(project)
-    for view in views:
+    unproven = cm.unproven_settings(project)
+    for view in views + unproven:
+        rep.unproven = view in unproven
         _debug(rep, view)
         _allowed_hosts(rep, view)
         _proxy_header(rep, view)
@@ -867,5 +876,6 @@ def django_config(project: PyProject, routes: list, framework: str) -> list:
         for rid, name, severity, title, text, bad, none_bad, missing_bad in _SCALARS:
             _scalar_rule(rep, view, rid, name, severity, title, text, bad,
                          none_bad=none_bad, missing_bad=missing_bad)
-    _legacy_debug(rep, project, views)
+    rep.unproven = False
+    _legacy_debug(rep, project, views + unproven)
     return rep.findings()
