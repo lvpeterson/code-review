@@ -393,12 +393,13 @@ def _origin_decision(g: _Group, implicit_all: bool):
 def _constructor_origins(c: CallFact) -> str:
     """Does this CORS constructor allow every origin: ``yes``, ``no`` or ``unknown``. Most take no argument. fiber's ``New``
     with a config is judged by the config. echo v5's ``CORS`` takes the origins and refuses an empty list at startup."""
+    args = [a for a in c.args if not a.text.startswith(("//", "/*"))]   # the fallback front end lists comments too
     if c.name == "New":
-        return "no" if c.args else "yes"
+        return "no" if args and not args[0].text.endswith(".ConfigDefault") else "yes"
     if c.name == "CORS" and "/echo/v5/" in (c.pkg or ""):
-        if any(a.const == "*" for a in c.args):
+        if any(a.const == "*" for a in args):
             return "yes"
-        return "no" if all(isinstance(a.const, str) for a in c.args) else "unknown"
+        return "no" if all(isinstance(a.const, str) for a in args) else "unknown"
     return "yes"
 
 

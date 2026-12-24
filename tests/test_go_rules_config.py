@@ -1197,6 +1197,8 @@ _STAR, _SITE, _VAR = _v('"*"', const="*"), _v('"https://a.example"', const="http
 @pytest.mark.parametrize("pkg, name, args, conf", [
     (_RS, "Default", [], None), (_RS, "AllowAll", [], None), (_CHI, "AllowAll", [], None), (_ECHO4, "CORS", [], None),
     (_FIBER, "New", [], None), ("github.com/gofiber/fiber/v3/middleware/cors", "New", [], None),
+    (_FIBER, "New", [_v("// defaults")], None), (_FIBER, "New", [_v("/* defaults */")], None),
+    (_FIBER, "New", [_v("cors.ConfigDefault")], None),
     (_ECHO5, "CORS", [_STAR], None), (_ECHO5, "CORS", [_SITE, _STAR], None), (_ECHO5, "CORS", [_VAR], "REVIEW")])
 def test_cfg002_a_constructor_that_allows_every_origin_by_default_is_low(tmp_path, pkg, name, args, conf):
     m = _scene(tmp_path, {"a.go": _HTTP}, [_call("a.go", 5, pkg, None, name, args)])
@@ -1204,7 +1206,7 @@ def test_cfg002_a_constructor_that_allows_every_origin_by_default_is_low(tmp_pat
 
 
 @pytest.mark.parametrize("pkg, name, args", [
-    (_ECHO5, "CORS", [_SITE]), (_ECHO5, "CORS", []),                     # v5 refuses an empty list at startup
+    (_ECHO5, "CORS", [_SITE]), (_ECHO5, "CORS", [_SITE, _v("// prod")]), (_ECHO5, "CORS", []),                     # v5 refuses an empty list at startup
     (_FIBER, "New", [_v("cors.Config{AllowOrigins: x}", kind="composite")]), (_FIBER, "New", [_v("cfg")])])
 def test_cfg002_a_constructor_that_gets_its_origins_is_judged_by_them(tmp_path, pkg, name, args):
     none_at(_run(_scene(tmp_path, {"a.go": _HTTP}, [_call("a.go", 5, pkg, None, name, args)])), "a.go", 5)
