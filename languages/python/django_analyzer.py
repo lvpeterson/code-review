@@ -437,6 +437,15 @@ class _Walker:
             meta["api_surface"] = surface
         if self.unreached:
             meta["unreached"] = True
+        if info.wrappers:  # decorators applied in the URLconf (read by the CSRF rules)
+            meta["url_wrappers"] = [self.project.qualify(module, dotted) for dotted, _f, module in info.wrappers]
+            meta["url_wrapper_modules"] = [module for _d, _f, module in info.wrappers]
+        if info.cls is not None:
+            meta["view_class"] = [info.cls.module, info.cls.qualname]
+        if info.as_view is not None:
+            for kw in info.as_view.keywords:
+                if kw.arg == "authentication_classes":
+                    meta["as_view_authentication"] = [info.module or mod.name, ast.unparse(kw.value)]
         if sym is not None:
             meta["view"] = f"{sym.module}.{sym.qualname}"
             ref = handler_ref(self.project, sym)

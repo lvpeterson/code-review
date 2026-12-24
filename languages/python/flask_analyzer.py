@@ -667,6 +667,15 @@ def _route_for(project, reg, mod, *, path, methods, sym, name, line, owner_key, 
 
     route = Route(path=path, methods=methods, handler_name=name, file=mod.pf.rel, line=line,
                   raw_snippet=snippet, meta=meta)
+    # The objects (blueprints, Apis) and apps the route is mounted on (read by the CSRF rules).
+    owners, apps, certain = [], [], True
+    for chain in info.chains:
+        owners += [list(k) for k in chain if list(k) not in owners]
+        hits = [list(k) for k in chain if k in reg.objs and reg.objs[k].kind == "app"]
+        certain = certain and bool(hits)
+        apps += [k for k in hits if k not in apps]
+    meta["flask_owners"] = owners
+    meta["flask_apps"] = apps if certain else []
     if info.public:
         route.explicit_access = "PermitAll"
     infos[id(route)] = info

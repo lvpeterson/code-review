@@ -13,9 +13,10 @@ from __future__ import annotations
 from checks.py import rulebase
 from checks.py.project import PyProject
 from checks.py.rules_config_django import django_config
+from checks.py.rules_csrf import django_csrf, flask_csrf
 
 CODE_RULES: tuple = ()
-FRAMEWORK_RULES: tuple = (django_config,)
+FRAMEWORK_RULES: tuple = (django_config, django_csrf, flask_csrf)
 LAMBDA_RULES: tuple = ()
 
 
