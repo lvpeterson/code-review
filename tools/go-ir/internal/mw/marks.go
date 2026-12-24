@@ -94,9 +94,10 @@ func assigned(n ast.Node) (names []string, rhs []ast.Expr) {
 
 type errMark struct {
 	name  string
-	s     ast.Stmt // the if or switch
+	s     ast.Stmt // the if or switch, nil once the path has left it
 	body  token.Pos
-	fresh map[string]bool // values that came with the error and are replaced in the branch
+	with  map[string]bool // values that came with the error
+	fresh map[string]bool // those of them that are replaced in the branch
 }
 
 type withNames struct {
@@ -159,11 +160,10 @@ func (a *analyzer) mark(ei string, names map[string]bool, s ast.Stmt, body []ast
 		if name[0] == '!' && repairs {
 			continue
 		}
-		m := errMark{name: name, s: s, fresh: map[string]bool{}}
+		m := errMark{name: name, s: s, with: a.cameWith(name, s.Pos()), fresh: map[string]bool{}}
 		if len(body) > 0 {
 			m.body = body[0].Pos()
 		}
-		with := a.cameWith(name, s.Pos())
 		for _, st := range body {
 			as, ok := st.(*ast.AssignStmt)
 			if !ok || as.Tok != token.ASSIGN {
@@ -179,7 +179,7 @@ func (a *analyzer) mark(ei string, names map[string]bool, s ast.Stmt, body []ast
 				dropped = dropped || l == "_"
 			}
 			for _, l := range lhs {
-				if with[l] && !dropped {
+				if m.with[l] && !dropped {
 					m.fresh[l] = true
 				}
 			}
@@ -189,9 +189,46 @@ func (a *analyzer) mark(ei string, names map[string]bool, s ast.Stmt, body []ast
 	return ei
 }
 
+func sameNames(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for n := range a {
+		if !b[n] {
+			return false
+		}
+	}
+	return true
+}
+
+// left gives the states after an if or switch. Where a mark was set only matters inside, so equal ones become one; when
+// there are still very many, a marked path counts as an error path, which bounds the work.
+func (a *analyzer) left(states []state) []state {
+	out := mapStates(states, func(q state) state {
+		ei := ""
+		for _, m := range a.marksOf(q.ei) {
+			m.s, m.body = nil, token.NoPos
+			ei = addMark(ei, a.addErrMark(m))
+		}
+		q.ei = ei
+		return q
+	})
+	if len(out) <= 64 {
+		return out
+	}
+	return mapStates(out, func(q state) state {
+		q.e, q.ei = q.e || q.ei != "", ""
+		return q
+	})
+}
+
+func loopEnd(states []state) []state {
+	return mapStates(states, func(q state) state { q.ct = false; return q })
+}
+
 func (a *analyzer) addErrMark(m errMark) int {
 	for i, x := range a.marks {
-		if x.name == m.name && x.s == m.s && x.body == m.body {
+		if x.name == m.name && x.s == m.s && x.body == m.body && sameNames(x.with, m.with) && sameNames(x.fresh, m.fresh) {
 			return i
 		}
 	}
@@ -287,10 +324,7 @@ func (a *analyzer) lose(states []state, nodes ...ast.Node) []state {
 					return false
 				}
 			case *ast.AssignStmt, *ast.ValueSpec:
-				lhs, rhs := assigned(x)
-				if _, spec := x.(*ast.ValueSpec); spec && len(rhs) == 0 {
-					return true
-				}
+				lhs, rhs := assigned(x) // var err error hides the marked one
 				for _, l := range lhs {
 					sets = append(sets, set{l, inner, x.Pos(), lhs, rhs})
 				}
@@ -314,13 +348,12 @@ func (a *analyzer) lose(states []state, nodes ...ast.Node) []state {
 					continue
 				}
 				again := false
-				if !x.never && m.s.Pos() <= x.at && x.at < m.s.End() {
+				if !x.never && m.s != nil && m.s.Pos() <= x.at && x.at < m.s.End() {
 					again = a.stillError(x.rhs)
 					if oneCall(x.rhs) && !again {
 						again = a.readsCred(x.rhs)
-						with := a.cameWith(m.name, m.s.Pos())
 						for _, l := range x.names {
-							again = again || with[l]
+							again = again || m.with[l]
 						}
 					}
 				}
@@ -483,7 +516,11 @@ func (a *analyzer) validTests(e ast.Expr) []validTest {
 func (a *analyzer) clears(m errMark, cond ast.Expr, truth, denied bool) bool {
 	kind := m.name[0]
 	if kind != '!' && kind != '?' && kind != '~' {
-		return shows(cond, truth, a.nilLeaf(m.name)) || (denied && !truth && a.emptyTest(cond, m.fresh))
+		valid := func(e ast.Expr, value bool) bool { // tok.Valid is true only when the error that came with tok is nil
+			sel, ok := e.(*ast.SelectorExpr)
+			return ok && value && sel.Sel.Name == "Valid" && m.with[a.fd.text(sel.X)]
+		}
+		return shows(cond, truth, valid) || shows(cond, truth, a.nilLeaf(m.name)) || (denied && !truth && a.emptyTest(cond, m.fresh))
 	}
 	if shows(cond, truth, func(e ast.Expr, value bool) bool { // another credential test that holds
 		if text, good, ok := a.validLeaf(e); ok {
@@ -613,7 +650,8 @@ func (a *analyzer) emptyTest(e ast.Expr, names map[string]bool) bool {
 	}
 	switch x := unparenExpr(e).(type) {
 	case *ast.UnaryExpr:
-		return x.Op == token.NOT && mentions(names, x.X)
+		_, cmp := unparenExpr(x.X).(*ast.BinaryExpr)
+		return x.Op == token.NOT && !cmp && mentions(names, x.X)
 	case *ast.BinaryExpr:
 		if x.Op == token.LOR {
 			return a.emptyTest(x.X, names) || a.emptyTest(x.Y, names)
@@ -635,40 +673,13 @@ func (a *analyzer) emptyTest(e ast.Expr, names map[string]bool) bool {
 }
 
 // jump gives the states of a break, continue or goto with a marked error: the rest of the block does not run, so a test
-// there decides nothing. done: the path goes on after the loop.
-func (a *analyzer) jump(b *ast.BranchStmt, states []state) (out []state, done bool) {
-	loop := false
-	if b.Tok == token.CONTINUE && b.Label == nil {
-		var stack []ast.Node
-		ast.Inspect(a.work, func(n ast.Node) bool {
-			if n == nil {
-				stack = stack[:len(stack)-1]
-				return true
-			}
-			if n == ast.Node(b) {
-				for _, p := range stack {
-					switch p.(type) {
-					case *ast.ForStmt, *ast.RangeStmt:
-						loop = true
-					case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
-						loop = false
-					}
-				}
-			}
-			stack = append(stack, n)
-			return true
-		})
-	}
+// there decides nothing.
+func jump(b *ast.BranchStmt, states []state) []state {
 	return mapStates(states, func(q state) state {
-		if q.ei == "" {
-			return q
-		}
-		switch {
-		case loop:
-			q.br = true
-		case b.Tok == token.GOTO || b.Tok == token.CONTINUE || b.Label != nil:
-			q.e = true
+		if q.ei != "" {
+			q.e = q.e || b.Tok == token.GOTO || b.Label != nil
+			q.ct = b.Tok == token.CONTINUE && b.Label == nil
 		}
 		return q
-	}), loop
+	})
 }

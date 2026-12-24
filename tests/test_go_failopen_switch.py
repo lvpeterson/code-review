@@ -270,6 +270,18 @@ GIN_MORE = {
     "okValidRepair": ("", _if("!validTok(raw)", 'raw = c.GetHeader("X")') + "\n\t" + _if('raw == ""', DENY) + UNUSED, DENIES),
     "okPrefix": ('if !strings.HasPrefix(raw, "x") {\n\t\traw = "x" + raw\n\t}', OKERR, DENIES),
 }
+MANY = range(18)
+GIN_MORE.update({
+    # many tests in one function: the number of paths must stay small
+    "okIsMany": ("", "\n\t".join(_if(IS, LOG) for _ in MANY) + "\n\t" + OKERR, DENIES),
+    "isManySw": ("", "\n\t".join(_sw("", ("case " + IS, LOG), ("case errors.Is(err, http.ErrBodyNotAllowed)", LOG)) for _ in MANY) + NEXT, OPEN),
+    "isManyVars": ("", "\n\t".join(f"err{i} := lookupErr(raw)\n\t" + _if(f"errors.Is(err{i}, http.ErrNoCookie)", LOG) for i in MANY) + "\n\t" + OKERR, OPEN),
+    "validMany": ("", "\n\t".join(_if(f'!validTok(raw + "{i}")', "log.Println(raw)") for i in MANY) + UNUSED, OPEN),
+    "okIsSwContinue": ("", "for i := 0; i < 3; i++ {\n\t\t_, err = jwt.Parse(raw, kf)\n\t\t" + _sw("", ("case " + IS, "continue"), ("case err != nil", DENY)) + "\n\t\tbreak\n\t}\n\t" + OKERR, DENIES),
+    "okIsThenValid": ("tok, terr := jwt.Parse(raw, kf)", _if("errors.Is(terr, http.ErrNoCookie)", "log.Println(terr)") + "\n\t" + _if("tok == nil || !tok.Valid", DENY) + UNUSED, DENIES),
+    "isShadowVar": ("", _if(IS, LOG) + "\n\t{\n\t\tvar err error\n\t\t" + DENYIF + "\n\t}" + NEXT, OPEN),
+    "isNotEmpty": ("user, uerr := jwt.Parse(raw, kf)", _if("errors.Is(uerr, http.ErrNoCookie)", "user, uerr = jwt.Parse(lower(raw), kf)\n\t\tlog.Println(uerr)") + "\n\t" + _if("!(user == nil)", DENY) + UNUSED, OPEN),
+})
 HELPERS = """package main
 
 import "github.com/gin-gonic/gin"

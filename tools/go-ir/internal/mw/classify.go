@@ -181,11 +181,12 @@ type posVal struct {
 // error, not only a credential one). eb: inside the branch of a lookup error (or past an if whose other side left);
 // ms: a call in such a branch may have stopped the chain, so nothing further on this path is proven (see stop.go).
 // ei: the errors.Is branches the path went through whose error may still be there (see errMark).
+// ct: a continue was run with a mark, the rest of the loop body is skipped.
 // vf: past an "if err != nil" on a credential error that always denied.
 // br: a break was run, the rest of the body of this switch, select or loop is skipped.
 type state struct {
-	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, vf bool
-	ei                                                                                                    string
+	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, ct, vf bool
+	ei                                                                                                        string
 }
 
 func (q state) apply(nx, dn, un, wr bool) state {
@@ -988,7 +989,7 @@ func (a *analyzer) block(stmts []ast.Stmt, states []state) []state {
 	for _, s := range stmts {
 		var run []state
 		for _, q := range states {
-			if q.br {
+			if q.br || q.ct {
 				done = addState(done, q)
 			} else {
 				run = append(run, q)
@@ -1162,12 +1163,12 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		a.header(x.Init, x.Cond, x.Post)
 		states = a.lose(states, x.Init, x.Cond, x.Post)
 		states = a.stopped(a.handed(states, x.Init, x.Cond), x.Body)
-		return a.branches(states, x.Body.List)
+		return loopEnd(a.branches(states, x.Body.List))
 	case *ast.RangeStmt:
 		a.header(x.X)
 		states = a.lose(states, x.X, &ast.AssignStmt{Lhs: rangeVars(x), TokPos: x.Pos(), Tok: x.Tok})
 		states = a.stopped(a.handed(states, x.X), x.Body)
-		return a.branches(states, x.Body.List)
+		return loopEnd(a.branches(states, x.Body.List))
 	case *ast.SwitchStmt:
 		a.header(x.Init, x.Tag)
 		heads := []ast.Node{x.Init, x.Tag}
@@ -1220,18 +1221,15 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 		return nil
 	}
 	nx, dn, un, wr := a.effects(s)
-	b, jump := s.(*ast.BranchStmt)
-	if jump || (a.minKind == 2 && (dn || un)) {
+	b, isJump := s.(*ast.BranchStmt)
+	if isJump || (a.minKind == 2 && (dn || un)) {
 		states = mapStates(states, func(q state) state { q.row = false; return q })
 	}
-	if jump {
-		var done bool
-		if states, done = a.jump(b, states); done {
-			return states
-		}
+	if isJump {
+		states = jump(b, states)
 	}
 	states = a.checked(a.ignored(a.lose(states, s), s), s)
-	if jump && b.Tok == token.BREAK && b.Label == nil {
+	if isJump && b.Tok == token.BREAK && b.Label == nil {
 		return mapStates(states, func(q state) state { q.br = true; return q })
 	}
 	if es, ok := s.(*ast.ExprStmt); ok && strings.HasPrefix(a.fd.text(es), "panic(") {
@@ -1752,7 +1750,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 			}
 		}
 	}
-	return out
+	return a.left(out)
 }
 
 func (a *analyzer) analyze(middleware bool) analysis {

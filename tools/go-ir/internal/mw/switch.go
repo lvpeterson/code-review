@@ -129,7 +129,7 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 			}
 		}
 	}
-	return out
+	return a.left(out)
 }
 
 // clauseBody is the body of clause i, followed by the next one when it ends in fallthrough.

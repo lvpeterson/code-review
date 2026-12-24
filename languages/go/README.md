@@ -635,7 +635,8 @@ vocabulary later rules reuse.
   - silent: only some errors denied
     (`if errors.Is(err, X) { deny }`, then next for all others); an `errors.Is` whose first argument is not a plain variable (`st.err`), or whose
     result is kept in a variable first; a second lookup error that only logs under `errors.Is` after a check that denied; an error replaced
-    under `errors.Is` by another call made with the credential (`err = logExpired(raw)`, which looks like a refresh); a switch on a value made from the error (`switch err != nil { case true: }`,
+    under `errors.Is` by another call made with the credential (`err = logExpired(raw)`, which looks like a refresh), or a
+    value replaced there by a stand-in (`user = guest()`) that is tested for nil later; an `errors.Is` that is only in a `defer` or `go` closure; a switch on a value made from the error (`switch err != nil { case true: }`,
     `switch status.Code(err)`); an error of another name (`failure != nil`), a looked-up user (`user == nil`) or `ok` (`case false:`)
     in a `switch` that only logs; the same for an all-lowercase name that only starts with `err` (`errtoken`) or ends in `errs` (`jwterrs`); an `else if err != nil`
     that only logs after a branch with its own `err := ...`; a failed validity test that only logs next to another right check of the credential, or
@@ -644,7 +645,9 @@ vocabulary later rules reuse.
     only) in a method (`store.Get(r, "s")`, `parser.Parse(raw, kf)`); a session lookup with a fixed
     name after a header check.
   - verify by hand (medium): an `if` or `switch` that only logs the error, followed by a check that does deny it; an
-    `errors.Is` on the error of one lookup (a cache miss) that only logs, before the right check of another error.
+    `errors.Is` on the error of one lookup (a cache miss) that only logs, before the right check of another error; an
+    `errors.Is` that only logs, before a test of the value that came with the error (`user == nil`, `!ok`; `!tok.Valid` is understood); a function
+    with more than 64 open combinations of such tests.
   - verify by hand (GO-AUTHZ-001 reports the route): the same lookup with no header check; a middleware whose only other deny uses status 400; a middleware held in a package variable of
     another package.
   - verify by hand (medium `REVIEW`): an inline key function that assigns its own `err`; `err != nil && !dev`; an unrelated
