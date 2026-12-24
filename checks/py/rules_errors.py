@@ -10,7 +10,7 @@ import ast
 import re
 from typing import Optional
 
-from checks.py.auth import _VERIFY_LEAF, is_auth_named
+from checks.py.auth import _VERIFY_LEAF, _is_strict_auth_name, is_auth_named
 from checks.py.callgraph import _dotted, resolve_call
 from checks.py.entry import _fastapi_entry, handler_functions
 from checks.py.project import PyProject, Symbol
@@ -500,6 +500,9 @@ def _suppresses(project: PyProject, module: str, st) -> list:
 # -- PY-ERR-003 -----------------------------------------------------------------------------
 
 _AUTH_METHODS = {"has_permission", "has_object_permission", "test_func"}
+_VERIFY_SEGMENTS = {"verify", "verified", "verification", "validate", "check"}
+_NOT_AUTH_LAST = {"count", "url", "name", "title", "path", "label", "id", "ids"}
+_DENY_LAST = {"expired", "invalid", "revoked", "blocked", "banned", "locked", "denied"}  # True denies
 _DENY_NAME = re.compile(r"(?i)forbidden|unauthori[sz]ed|unauthenticated|notallowed|not_allowed|denied|no_permission"
                         r"|notfound|badrequest|anonymous|redirect_to_login")
 _DENY_WORDS = re.compile(r"(?i)invalid|error|fail|denied|forbidden|unauthori|expired|missing|not ")
@@ -695,9 +698,14 @@ def _before(paths: _Paths, fn, node) -> dict:
 
 
 def _auth_function(name: str) -> bool:
-    """Auth-named, a permission method, or a verification function (`verify_signature`)."""
-    return name in _AUTH_METHODS or is_auth_named(name) or bool(_VERIFY_LEAF.match(name)) \
-        or bool({"verify", "verified", "verification"} & set(_segments(name)))
+    """A permission method, or a name with an auth or verification segment (`get_author` has none).
+    A name that ends in what it returns (`get_token_count`, `get_admin_url`) is not auth."""
+    if name in _AUTH_METHODS:
+        return True
+    segs = _segments(name)
+    if segs[-1:] and segs[-1] in _NOT_AUTH_LAST:
+        return False
+    return _is_strict_auth_name(name) or bool(_VERIFY_LEAF.match(name)) or bool(_VERIFY_SEGMENTS & set(segs))
 
 
 def _open_paths(project: PyProject) -> dict:
@@ -740,6 +748,9 @@ def _judge(project, mod, fn, node, handler, body, wrapped, hit: dict) -> None:
             if env is None:
                 break
     for i, (ret, value, set_after) in enumerate(paths.returns):
+        if isinstance(ret.value, ast.Constant) and ret.value.value is True and _segments(fn.name)[-1:] \
+                and _segments(fn.name)[-1] in _DENY_LAST:
+            continue  # `is_token_expired` answering True refuses
         # after the except, only what is certainly allowed, or what the except itself set, counts
         if value == "closed" or (value == "review" and i >= inside and not (
                 {_dotted(x) for x in ast.walk(ret) if isinstance(x, ast.Name)} & set_after)):

@@ -840,3 +840,47 @@ def test_sensitive_model_logged_whole(tmp_path, model, stmt):
 ])
 def test_sensitive_model_clean(tmp_path, model, stmt):
     assert not _model(tmp_path, model, stmt)
+
+
+# -- fix round 1: auth names by segment (P50) ----------------------------------------------------
+
+
+@pytest.mark.parametrize("name", [
+    "get_author", "get_token_count", "get_admin_url", "count_tokens", "tokenize", "load_role_name",
+    "auth_header_label", "get_user_id", "permission_ids", "getAuthorTitle",
+])
+def test_fail_open_names_without_auth_meaning(tmp_path, name):
+    assert not _ids(_flask(tmp_path, _auth("return True", name)), "PY-ERR-003")
+
+
+@pytest.mark.parametrize("name", [
+    "authenticate", "check_token", "verify_signature", "validate_session", "check_access", "isAdmin",
+    "current_user", "login_required",
+])
+def test_fail_open_names_with_auth_meaning(tmp_path, name):
+    hits = _ids(_flask(tmp_path, _auth("return True", name)), "PY-ERR-003")
+    assert [f.severity for f in hits] == ["high"]
+
+
+@pytest.mark.parametrize("name", [
+    "is_token_expired", "is_token_invalid", "is_token_revoked", "is_user_blocked", "is_user_banned",
+    "is_admin_locked", "check_access_denied",
+])
+def test_fail_closed_for_deny_meaning_names(tmp_path, name):
+    assert not _ids(_flask(tmp_path, _auth("return True", name)), "PY-ERR-003")
+
+
+def test_fail_closed_deny_name_after_pass(tmp_path):
+    src = """
+    def is_token_revoked(t):
+        try:
+            return lookup_token(t)
+        except Exception:
+            pass
+        return True
+    """
+    assert not _ids(_flask(tmp_path, src), "PY-ERR-003")
+
+
+def test_deny_name_returning_the_user_is_still_open(tmp_path):
+    assert _ids(_flask(tmp_path, _auth("return user", "check_token_expired")), "PY-ERR-003")
