@@ -17,7 +17,7 @@ from typing import Iterator, Optional
 
 from checks import secrets
 from checks.py import env
-from checks.py.callgraph import _dotted
+from checks.py.callgraph import _dotted, resolve_call
 from checks.py.config_model import read_value
 from checks.py.project import PyProject
 from checks.py.rulebase import app_modules, call_sites, py_finding
@@ -267,10 +267,12 @@ def security_name(name: str) -> bool:
             or any(a == "api" and b in ("key", "keys") for a, b in zip(segs, segs[1:])))
 
 
-def _idents(nodes) -> list:
+def _idents(nodes, skip=frozenset()) -> list:
     out: list = []
     for root in nodes:
         for n in ast.walk(root):
+            if id(n) in skip:
+                continue
             if isinstance(n, ast.Name):
                 out.append(n.id)
             elif isinstance(n, ast.Attribute):
@@ -326,11 +328,124 @@ def _arg_exprs(tree: _Tree, call: ast.Call, targets: list) -> list:
     return out
 
 
-def _in_context(tree: _Tree, call: ast.Call) -> bool:
+_SAMPLING = {"sample", "shuffle", "choice", "choices"}
+_NOT_SECURITY = {"checksum", "checksums", "etag", "etags", "cache", "cached", "caching", "fingerprint", "integrity",
+                 "md5sum", "sha1sum", "dedup", "dedupe", "file", "files", "download", "downloads"}
+
+
+def _receivers(nodes) -> set:
+    """The ids of the objects that only have a method called on them (`session` in `session.query()`)."""
+    out: set = set()
+    for root in nodes:
+        for n in ast.walk(root):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+                x = n.func.value
+                while isinstance(x, (ast.Name, ast.Attribute)):
+                    out.add(id(x))
+                    x = getattr(x, "value", None)
+    return out
+
+
+def _arg_names(tree: _Tree, call: ast.Call, targets: list, sampling: str) -> list:
+    """The argument identifiers that count as evidence. A sampling call's arguments are its data:
+    `sample` and `shuffle` count none; `choice` and `choices` skip method receivers and the
+    "code" of a constant table (`STATUS_CODES`)."""
+    if sampling in ("sample", "shuffle"):
+        return []
+    exprs = _arg_exprs(tree, call, targets)
+    if not sampling:
+        return _idents(exprs)
+    return [n for n in _idents(exprs, _receivers(exprs))
+            if not (n.isupper() and not security_name("_".join(x for x in _segments(n) if x not in ("code", "codes"))))]
+
+
+def _marks_non_security(name: str) -> bool:
+    return bool(_NOT_SECURITY & (set(_segments(name)) | set(name.lower().split("_"))))
+
+
+def _scope_names(tree: _Tree, call: ast.Call) -> list:
+    return [p.name for p in tree.up(call) if isinstance(p, _FUNCS + (ast.ClassDef,))]
+
+
+def _use(tree: _Tree, call: ast.Call, sampling: str, also: list) -> Optional[bool]:
+    """None outside a security context. True when the only evidence is an argument or a function
+    name and a name (`also`: those of a wrapped function) says the digest is a checksum or key."""
     targets = _targets(tree, call)
-    names = targets + _passed_on(tree, call, targets) + _idents(_arg_exprs(tree, call, targets))
-    names += [p.name for p in tree.up(call) if isinstance(p, _FUNCS + (ast.ClassDef,))]
-    return any(security_name(n) for n in names)
+    stored = targets + _passed_on(tree, call, targets)
+    if any(security_name(n) for n in stored):
+        return False
+    scopes = _scope_names(tree, call)
+    if not any(security_name(n) for n in scopes + _arg_names(tree, call, targets, sampling)):
+        return None
+    return any(_marks_non_security(n) for n in stored + scopes + also)
+
+
+def _returned(tree: _Tree, call: ast.Call, fn) -> bool:
+    """True when `fn` returns the value of `call`, directly or through a local."""
+    for p in tree.up(call):
+        if p is fn:
+            break
+        if isinstance(p, ast.Return):
+            return True
+    targets = _targets(tree, call)
+    held = set(targets)
+    if not held:
+        return False
+
+    def reads(value) -> bool:
+        return any(isinstance(n, ast.Name) and n.id in held for n in ast.walk(value))
+
+    assigns = [n for n in ast.walk(fn) if isinstance(n, ast.Assign)]
+    for _ in range(3):  # `h = md5(x); out = h.hexdigest(); return out`
+        for n in assigns:
+            if reads(n.value):
+                held.update(t.id for t in n.targets if isinstance(t, ast.Name))
+    return any(isinstance(r, ast.Return) and r.value is not None and reads(r.value) for r in ast.walk(fn))
+
+
+def _callers(project: PyProject, module: str, fn) -> list:
+    """(module, call) for every call of the function `fn` the project can resolve."""
+    index = project.__dict__.get("_crypto_callers")
+    if index is None:
+        index = project.__dict__["_crypto_callers"] = {}
+        for site in call_sites(project):
+            if site.func is not None:
+                target = resolve_call(project, site.func, site.call)
+            else:
+                dotted = _dotted(site.call.func)
+                target = project.resolve(site.module, dotted) if dotted else None
+            if target is not None and target.kind in ("function", "method"):
+                index.setdefault(id(target.node), []).append((site.module, site.call))
+    out = list(index.get(id(fn), ()))
+    outer = next((p for p in _tree(project, module).up(fn) if isinstance(p, _FUNCS)), None)
+    if outer is not None:  # a nested def has no symbol: its callers are in the function around it
+        out += [(module, n) for n in ast.walk(outer)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == fn.name]
+    return out
+
+
+def _context(project: PyProject, module: str, call: ast.Call, sampling: str, excused) -> Optional[tuple]:
+    """(non-security digest, text naming the caller) when `call` serves a security purpose, here or,
+    one level up, where the function returning its value is called. `excused(tree, call)` says a
+    use does not count."""
+    tree = _tree(project, module)
+    direct = _use(tree, call, sampling, [])
+    if direct is not None:
+        return None if excused(tree, call) else (direct, "")
+    fn = next((p for p in tree.up(call) if isinstance(p, _FUNCS)), None)
+    if fn is None or not _returned(tree, call, fn):
+        return None
+    also = _scope_names(tree, call) + _targets(tree, call)
+    best = None
+    for where, outer in _callers(project, module, fn):
+        other = _tree(project, where)
+        use = _use(other, outer, sampling, also)
+        if use is None or excused(other, outer):
+            continue
+        if best is None or (best[0] and not use):
+            name = next((p.name for p in other.up(outer) if isinstance(p, _FUNCS)), "")
+            best = (use, f" The result is used by {f'`{name}`' if name else 'module level code'}.")
+    return best
 
 
 _NOT_PASSWORD = {"reset", "token", "link", "url", "email", "id"}
@@ -400,28 +515,41 @@ def _weak_hash(project: PyProject, tree: _Tree, site, q: str, rel: str, out: _Ou
         confidence = "REVIEW" if state == "unknown" else None
     elif q not in _WEAK_HASH:
         return
-    if not _in_context(tree, call) or _hashes_password(tree, call):
+    context = _context(project, module, call, "", _hashes_password)
+    if context is None:
         return
+    non_security, via = context
+    desc += via
     parent = tree.parents.get(id(call))
     if q.startswith(_HASHES) and isinstance(parent, ast.Call) \
             and _lib(project, module, parent.func).endswith((".hmac.HMAC", ".HOTP", ".TOTP")):
         out.add("PY-CRY-001", "low", "HMAC with MD5/SHA-1", desc, rel, call.lineno)
         return
+    if non_security:  # a checksum or cache key: still shown, for a person to confirm
+        out.add("PY-CRY-001", "low", title, desc, rel, call.lineno, "REVIEW")
+        return
     out.add("PY-CRY-001", "medium", title, desc, rel, call.lineno, confidence)
 
 
-def _weak_random(project: PyProject, tree: _Tree, site, q: str, rel: str, out: _Out) -> None:
-    if not q.startswith(("random.", "numpy.random.")) or q.rsplit(".", 1)[-1] in _RANDOM_SAFE:
-        return
-    for p in tree.up(site.call):  # jitter: consumed by a sleep
+def _slept(tree: _Tree, call: ast.Call) -> bool:
+    """Jitter: the value is consumed by a sleep."""
+    for p in tree.up(call):
         if isinstance(p, ast.stmt):
-            break
+            return False
         if isinstance(p, ast.Call) and _dotted(p.func).rsplit(".", 1)[-1] == "sleep":
-            return
-    if _in_context(tree, site.call):
+            return True
+    return False
+
+
+def _weak_random(project: PyProject, site, q: str, rel: str, out: _Out) -> None:
+    last = q.rsplit(".", 1)[-1]
+    if not q.startswith(("random.", "numpy.random.")) or last in _RANDOM_SAFE or _slept(_tree(project, site.module), site.call):
+        return
+    context = _context(project, site.module, site.call, last if last in _SAMPLING else "", _slept)
+    if context is not None:
         out.add("PY-CRY-002", "medium", "Predictable random number generator used for a security value",
                 "`random` is not a cryptographic generator. Use the `secrets` module for tokens, codes, "
-                "session ids and salts.", rel, site.call.lineno)
+                "session ids and salts." + context[1], rel, site.call.lineno)
 
 
 # -- ciphers, keys and padding --------------------------------------------------------------------
@@ -649,7 +777,7 @@ def crypto_calls(project: PyProject) -> list:
             q = next((r for r in refs if r in _WEAK_HASH or r.startswith("random.")), "")
         if q:
             _weak_hash(project, tree, site, q, rel, out)
-            _weak_random(project, tree, site, q, rel, out)
+            _weak_random(project, site, q, rel, out)
             _kdf_salt(project, site, q, rel, out)
         _ciphers(project, tree, site, q, rel, out)
         _asymmetric(project, site, q, rel, out)

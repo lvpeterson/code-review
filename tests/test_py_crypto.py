@@ -488,3 +488,84 @@ def test_cry004_constant_through_hash_or_encoder(tmp_path, src):
 ])
 def test_cry004_hash_of_input_is_not_constant(tmp_path, src):
     assert of(scan(tmp_path, src), "PY-CRY-004") == []
+
+
+# -- fix round 1: wrappers, checksums, sampling ------------------------------------------------
+
+_WRAP = ("import random, string\ndef random_string(n):\n"
+         "    return ''.join(random.choice(string.ascii_letters) for _ in range(n))\n")
+
+
+@pytest.mark.parametrize("src,check_id,line,caller", [
+    (_WRAP + "def make_reset(user):\n    user.reset_token = random_string(32)\n", "PY-CRY-002", 3, "make_reset"),
+    ("import hashlib\ndef md5hex(s):\n    return hashlib.md5(s.encode()).hexdigest()\n"
+     "def make_token(u):\n    return md5hex(u.email)\n", "PY-CRY-001", 3, "make_token"),
+    ("import hashlib\ndef digest(s):\n    h = hashlib.sha1()\n    h.update(s)\n    out = h.hexdigest()\n    return out\n"
+     "token = digest(b'x')\n", "PY-CRY-001", 3, "module level"),
+    ("import random\nclass A:\n    def pick(self):\n        n = random.randint(1, 9)\n        return n\n"
+     "    def make_otp(self):\n        return self.pick()\n", "PY-CRY-002", 4, "make_otp"),
+    ("import random\ndef f(user):\n    def digits():\n        return random.randint(1, 9)\n    user.otp = digits()\n",
+     "PY-CRY-002", 4, "f"),
+])
+def test_wrapper_callers_give_the_context(tmp_path, src, check_id, line, caller):
+    hits = of(scan(tmp_path, src), check_id)
+    assert [(f.severity, f.confidence, f.line) for f in hits] == [("medium", None, line)]
+    assert caller in hits[0].description
+
+
+def test_wrapper_caller_in_another_module(tmp_path):
+    found = run(tmp_path, {"util.py": _WRAP, "views.py": "from util import random_string\n"
+                           "def f(user):\n    user.reset_token = random_string(32)\n"}, "generic")
+    assert [(f.file, f.line) for f in of(found, "PY-CRY-002")] == [("util.py", 3)]
+
+
+@pytest.mark.parametrize("src", [
+    _WRAP + "def save(f):\n    filename = random_string(8) + '.png'\n",
+    "import hashlib\ndef md5hex(s):\n    return hashlib.md5(s).hexdigest()\n"
+    "def check_login(user, password):\n    return md5hex(password) == user.h\n",
+    "import random, time\ndef jitter():\n    return random.random()\ndef refresh_token():\n    time.sleep(jitter())\n",
+    _WRAP,
+])
+def test_wrapper_without_security_use_is_clean(tmp_path, src):
+    found = scan(tmp_path, src)
+    assert of(found, "PY-CRY-001") == [] and of(found, "PY-CRY-002") == []
+
+
+@pytest.mark.parametrize("src", [
+    "import hashlib\ndef verify_checksum(path, expected):\n    return hashlib.md5(open(path,'rb').read()).hexdigest() == expected\n",
+    "import hashlib\ndef verify_download(data, md5sum):\n    return hashlib.md5(data).hexdigest() == md5sum\n",
+    "import hashlib\ndef cache_key(tokens):\n    return hashlib.md5(' '.join(tokens).encode()).hexdigest()\n",
+    "import hashlib\ndef file_md5(p):\n    return hashlib.md5(p).hexdigest()\ndef verify(a):\n    return file_md5(a)\n",
+])
+def test_cry001_non_security_digest_is_review_low(tmp_path, src):
+    assert [(f.severity, f.confidence) for f in of(scan(tmp_path, src), "PY-CRY-001")] == [("low", "REVIEW")]
+
+
+@pytest.mark.parametrize("src", [
+    "import hashlib\ndef make_token(u):\n    return hashlib.md5(u).hexdigest()\n",
+    "import hashlib\ndef f(path):\n    signature = hashlib.md5(path.cache).hexdigest()\n",
+    "import hashlib\ndef cache_entry(u):\n    token = hashlib.md5(u).hexdigest()\n",
+])
+def test_cry001_security_target_stays_medium(tmp_path, src):
+    assert [(f.severity, f.confidence) for f in of(scan(tmp_path, src), "PY-CRY-001")] == [("medium", None)]
+
+
+@pytest.mark.parametrize("src", [
+    "import random\ndef augment(tokens):\n    random.shuffle(tokens)\n    return random.sample(tokens, 3)\n",
+    "import random\ndef pick_quote(session):\n    return random.choice(session.query(Quote).all())\n",
+    "import random\ndef pick_quote(self):\n    return random.choices(self.session.query(Quote).filter(x).all())\n",
+    "import random\ndef fake_status():\n    return random.choice(STATUS_CODES)\n",
+])
+def test_sampling_data_is_not_context(tmp_path, src):
+    assert of(scan(tmp_path, src), "PY-CRY-002") == []
+
+
+@pytest.mark.parametrize("src", [
+    "import random\nfrom string import digits\notp = random.choice(digits)\n",
+    "import random\ndef generate_token(a):\n    return ''.join(random.sample(a, 32))\n",
+    "import random\ndef f(a):\n    password = ''.join(random.sample(a, 8))\n",
+    "import random\ndef f():\n    return random.choice(PASSWORD_CHARS)\n",
+    "import random\ndef f(user):\n    return random.choice(user.get_tokens())\n",
+])
+def test_sampling_in_context_is_flagged(tmp_path, src):
+    assert [f.severity for f in of(scan(tmp_path, src), "PY-CRY-002")] == ["medium"]
