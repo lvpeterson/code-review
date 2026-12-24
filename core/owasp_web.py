@@ -249,6 +249,8 @@ _add(["PY-CRY-001", "PY-CRY-002", "PY-CRY-003", "PY-CRY-004", "PY-CRY-005"], "A0
 _add(["PY-CRY-006"], "A08", "A08", "API10", "always")
 _add(["PY-AUTHZ-001"], "A01", "A01", "API1")
 _add(["PY-AUTHZ-004"], "A01", "A01", "API5")
+_add(["PY-AUTHZ-002"], "A01", "A01", "API3")
+_add(["PY-AUTHZ-003"], "A01", "A01", "API5")
 _add(["PY-INJ-002", "PY-INJ-003", "PY-INJ-004"], "A05", "A03", "API8")
 _add(["PY-XSS-002", "PY-XSS-003"], "A05", "A03", None)
 _add(["PY-LOG-001"], "A09", "A09", None)

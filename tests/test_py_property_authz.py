@@ -1,0 +1,692 @@
+"""MASS-001 (over-posting), PY-AUTHZ-002 (excessive exposure) and PY-AUTHZ-003 (function level)."""
+import pytest
+
+from pytaint import run
+from checks.py.project import clear_project_cache, get_project
+from pyfix import make_tree
+
+MASS, EXPOSE, FUNC = "MASS-001", "PY-AUTHZ-002", "PY-AUTHZ-003"
+
+
+def _check(tmp_path, framework, files):
+    return run(tmp_path, {"requirements.txt": framework + "\n", **files}, framework)
+
+
+def _got(tmp_path, framework, files, rule):
+    return [f for f in _check(tmp_path, framework, files) if f.check_id == rule]
+
+
+def _expect(tmp_path, framework, files, rule, *wanted):
+    """`wanted`: (severity, confidence) per finding."""
+    got = _got(tmp_path, framework, files, rule)
+    assert sorted((f.severity, f.confidence or "") for f in got) == sorted((s, c or "") for s, c in wanted), \
+        [(f.line, f.description) for f in got]
+    return got
+
+
+HIGH, MEDIUM = ("high", None), ("medium", None)
+REVIEW_MEDIUM, REVIEW_LOW = ("medium", "REVIEW"), ("low", "REVIEW")
+
+
+# -- fixtures --------------------------------------------------------------------------
+
+_SA = ("from flask_sqlalchemy import SQLAlchemy\n"
+       "db = SQLAlchemy()\n"
+       "class User(db.Model):\n"
+       "    id = db.Column(db.Integer, primary_key=True)\n"
+       "    name = db.Column(db.String)\n"
+       "    is_admin = db.Column(db.Boolean)\n"
+       "    password_hash = db.Column(db.String)\n"
+       "class Note(db.Model):\n"
+       "    id = db.Column(db.Integer, primary_key=True)\n"
+       "    text = db.Column(db.String)\n")
+
+
+def _flask(body, extra="", decorator="", path="/u", methods="'POST'", params="", models=_SA):
+    lines = "".join(f"    {line}\n" for line in body.splitlines())
+    head = ("from flask import Flask, request, jsonify, abort\n"
+            "from flask_login import current_user, login_required\n"
+            "from models import User, Note, db\n"
+            "app = Flask(__name__)\n")
+    return {"models.py": models,
+            "app.py": head + extra + f"@app.route('{path}', methods=[{methods}])\n{decorator}def h({params}):\n{lines}"}
+
+
+# -- models() --------------------------------------------------------------------------
+
+
+def _models(tmp_path, source):
+    from checks.py.rules_property import models
+    clear_project_cache()
+    make_tree(tmp_path, {"models.py": source})
+    return models(get_project(tmp_path))
+
+
+def test_models_kinds_fields_and_completeness(tmp_path):
+    got = _models(tmp_path, (
+        "from django.db import models\n"
+        "from django.contrib.auth.models import AbstractUser\n"
+        "from pydantic import BaseModel\n"
+        "from sqlmodel import SQLModel, Field\n"
+        "from elsewhere import Mixin\n"
+        "class A(models.Model):\n    title = models.CharField(max_length=1)\n"
+        "class U(AbstractUser):\n    bio = models.TextField()\n"
+        "class P(BaseModel):\n    name: str\n"
+        "class S(SQLModel, table=True):\n    id: int = Field(primary_key=True)\n"
+        "class T(SQLModel):\n    name: str\n"
+        "class M(Mixin, models.Model):\n    x = models.IntegerField()\n"))
+    assert {k.split(":")[1]: (v.kind, v.complete) for k, v in got.items()} == {
+        "A": ("django", True), "U": ("django", True), "P": ("pydantic", True), "S": ("sqlalchemy", True),
+        "T": ("pydantic", True), "M": ("django", False)}
+    assert {"password", "is_staff", "is_superuser", "groups", "user_permissions", "bio"} <= got["models:U"].fields
+
+
+def test_inherited_sensitive_field(tmp_path):
+    got = _models(tmp_path, ("from django.db import models\n"
+                             "class Base(models.Model):\n    owner = models.IntegerField()\n"
+                             "class Doc(Base):\n    title = models.CharField()\n"))
+    assert {"owner", "title"} <= got["models:Doc"].fields and got["models:Doc"].complete
+
+
+@pytest.mark.parametrize("name,write,read", [
+    ("is_admin", True, True), ("is_staff", True, False), ("role_id", True, True), ("owner_id", True, False),
+    ("permissions", True, False), ("balance", True, False), ("password_hash", False, True),
+    ("api_key", False, True), ("ssn", False, True), ("reset_token", False, True), ("isAdmin", True, True),
+    ("title", False, False), ("controller", False, False), ("tokenizer", False, False), ("priced", False, False)])
+def test_sensitive_names(name, write, read):
+    from checks.py.rules_property import read_sensitive, write_sensitive
+    assert (write_sensitive(name), read_sensitive(name)) == (write, read)
+
+
+# -- MASS-001: direct forms ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("body,sev", [
+    ("User(**request.json)", "high"),
+    ("data = request.get_json()\nUser(**data)", "high"),
+    ("Note(**request.form)", "medium"),
+    ("User.query.filter_by(id=1).update(request.json)", "high"),
+    ("db.session.query(Note).filter(Note.id == 1).update(request.json)", "medium"),
+    ("data = request.json\ndata.pop('is_admin', None)\nUser(**data)", "high"),
+    ("User(**{**request.json, 'name': 'x'})", "high"),
+    ("make(request.json)", "high"),
+])
+def test_direct_forms_flagged(tmp_path, body, sev):
+    extra = "def make(d):\n    return User(**d)\n"
+    _expect(tmp_path, "flask", _flask(body, extra=extra), MASS, (sev, None))
+
+
+@pytest.mark.parametrize("body", [
+    "User(name=request.json['name'])",
+    "data = load()\nUser(**data)",
+    "data = {'name': request.json['name']}\nUser(**data)",
+    "d = {}\nd.update(**request.json)",
+])
+def test_direct_forms_clean(tmp_path, body):
+    _expect(tmp_path, "flask", _flask(body), MASS)
+
+
+def test_unresolved_model_is_review(tmp_path):
+    files = _flask("Thing(**request.json)", extra="from vendor.orm import Thing\n")
+    _expect(tmp_path, "flask", files, MASS, REVIEW_MEDIUM)
+
+
+def test_dict_literal_with_constant_keys_is_safe(tmp_path):
+    _expect(tmp_path, "flask", _flask("User(**{'name': request.json['name']})"), MASS)
+
+
+def test_allowlist_comprehension_is_safe(tmp_path):
+    body = ("data = {k: v for k, v in request.json.items() if k in ALLOWED}\nUser(**data)\n"
+            "User(**{k: v for k, v in request.json.items() if k in ('name',) and v})\n"
+            "User(**{k: request.json[k] for k in ALLOWED if k in request.json})")
+    _expect(tmp_path, "flask", _flask(body, extra="ALLOWED = {'name'}\n"), MASS)
+
+
+@pytest.mark.parametrize("cond", [
+    "k in request.json['fields']", "k not in ('is_admin',)", "k in ('name',) or v", "v in ('name',)",
+    "k in allowed()"])
+def test_filtered_by_request_supplied_list_is_flagged(tmp_path, cond):
+    body = f"User(**{{k: v for k, v in request.json.items() if {cond}}})"
+    _expect(tmp_path, "flask", _flask(body), MASS, HIGH)
+
+
+@pytest.mark.parametrize("body", [
+    "u = User()\nfor k, v in request.json.items():\n    setattr(u, k, v)",
+    "u = User()\nfor k in request.json:\n    setattr(u, k, request.json[k])",
+    "u = User()\nu.__dict__.update(request.json)",
+    "u = User()\nvars(u).update(request.form)",
+    "u = User()\nsetattr(u, request.json['field'], request.json['value'])",
+    "u = User()\nfor k, v in request.json.items():\n    if k != 'id':\n        setattr(u, k, v)",
+])
+def test_setattr_and_dict_update_flagged(tmp_path, body):
+    _expect(tmp_path, "flask", _flask(body), MASS, HIGH)
+
+
+@pytest.mark.parametrize("body", [
+    "u = User()\nfor k, v in request.json.items():\n    if k in ('name',):\n        setattr(u, k, v)",
+    "u = User()\nfor k, v in request.json.items():\n    if k not in ('name',):\n        continue\n"
+    "    setattr(u, k, v)",
+    "u = User()\nfor k in ('name',):\n    if k in request.json:\n        setattr(u, k, request.json[k])",
+    "u = User()\nfor k, v in load().items():\n    setattr(u, k, v)",
+    "u = User()\nsetattr(u, 'name', request.json['name'])",
+])
+def test_setattr_clean(tmp_path, body):
+    _expect(tmp_path, "flask", _flask(body), MASS)
+
+
+# -- MASS-001: Django and Pydantic ------------------------------------------------------
+
+_DJ_MODELS = ("from django.db import models\n"
+              "class Profile(models.Model):\n"
+              "    name = models.CharField()\n"
+              "    role = models.CharField()\n"
+              "    created = models.DateTimeField(auto_now_add=True)\n"
+              "class Note(models.Model):\n"
+              "    text = models.TextField()\n")
+
+
+def _django(views, urls="path('p/', views.h)", extra=None):
+    return {"urls.py": "from django.urls import path\nimport views\nurlpatterns = [" + urls + "]\n",
+            "models.py": _DJ_MODELS, "views.py": views, **(extra or {})}
+
+
+@pytest.mark.parametrize("line,sev", [
+    ("Profile.objects.create(**request.POST)", "high"),
+    ("Note.objects.create(**request.POST)", "medium"),
+    ("Profile.objects.filter(pk=1).update(**request.POST)", "high"),
+    ("Profile.objects.update_or_create(pk=1, defaults=request.POST)", "high"),
+    ("Note.objects.update_or_create(pk=1, defaults=request.POST.dict())", "medium"),
+])
+def test_django_queryset_forms(tmp_path, line, sev):
+    views = f"from models import Profile, Note\ndef h(request):\n    {line}\n"
+    _expect(tmp_path, "django", _django(views), MASS, (sev, None))
+
+
+_DRF_HEAD = ("from rest_framework import serializers, viewsets, generics\n"
+             "from django import forms\n"
+             "from models import Profile, Note\n")
+
+
+def _drf(serializer, view="class V(viewsets.ModelViewSet):\n    serializer_class = S\n"):
+    return _django(_DRF_HEAD + serializer + view, urls="path('p/', views.V.as_view({'post': 'create'}))")
+
+
+def _serializer(meta, body="", model="Profile"):
+    lines = "".join(f"        {line}\n" for line in meta.splitlines())
+    return f"class S(serializers.ModelSerializer):\n{body}    class Meta:\n        model = {model}\n{lines}"
+
+
+@pytest.mark.parametrize("meta,model,wanted", [
+    ("fields = '__all__'", "Profile", [HIGH]),
+    ("exclude = ['id']", "Profile", [HIGH]),
+    ("fields = '__all__'", "Note", [MEDIUM]),
+    ("fields = ['name', 'role']", "Profile", [HIGH]),
+    ("fields = ['name']", "Profile", []),
+    ("exclude = ['role']", "Profile", [MEDIUM]),
+    ("fields = '__all__'", "Missing", [REVIEW_MEDIUM]),
+    ("fields = make_fields()", "Profile", [REVIEW_MEDIUM]),
+])
+def test_drf_serializer(tmp_path, meta, model, wanted):
+    _expect(tmp_path, "django", _drf(_serializer(meta, model=model)), MASS, *wanted)
+
+
+@pytest.mark.parametrize("meta,body", [
+    ("fields = ['name', 'role']\nread_only_fields = ['role']", ""),
+    ("fields = ('name', 'role')\nread_only_fields = ('role',)", ""),
+    ("fields = ['name', 'role']\nextra_kwargs = {'role': {'read_only': True}}", ""),
+    ("fields = ['name', 'role']", "    role = serializers.CharField(read_only=True)\n"),
+    ("fields = ['name', 'created']", ""),
+])
+def test_read_only_fields_forms(tmp_path, meta, body):
+    _expect(tmp_path, "django", _drf(_serializer(meta, body)), MASS)
+
+
+def test_get_serializer_class_branches_all_judged(tmp_path):
+    serializer = (_serializer("fields = ['name']")
+                  + _serializer("fields = '__all__'").replace("class S(", "class Wide("))
+    view = ("class V(viewsets.ModelViewSet):\n    def get_serializer_class(self):\n"
+            "        if self.action == 'create':\n            return Wide\n        return S\n")
+    _expect(tmp_path, "django", _drf(serializer, view), MASS, HIGH)
+
+
+def test_serializer_constructed_with_data(tmp_path):
+    views = (_DRF_HEAD + _serializer("fields = '__all__'")
+             + "from rest_framework.decorators import api_view\n@api_view(['POST'])\ndef h(request):\n"
+               "    s = S(data=request.data)\n    s.is_valid()\n    Profile.objects.create(**s.validated_data)\n")
+    _expect(tmp_path, "django", _django(views), MASS, HIGH)
+
+
+@pytest.mark.parametrize("fields,wanted", [("'__all__'", [HIGH]), ("['name']", [])])
+def test_model_form(tmp_path, fields, wanted):
+    views = (_DRF_HEAD + "class F(forms.ModelForm):\n    class Meta:\n        model = Profile\n"
+             f"        fields = {fields}\n"
+             "def h(request):\n    form = F(request.POST)\n    if form.is_valid():\n"
+             "        Profile.objects.create(**form.cleaned_data)\n")
+    _expect(tmp_path, "django", _django(views), MASS, *wanted)
+
+
+def test_update_view_fields_all(tmp_path):
+    views = ("from django.views.generic import UpdateView\nfrom models import Profile\n"
+             "class V(UpdateView):\n    model = Profile\n    fields = '__all__'\n")
+    _expect(tmp_path, "django", _django(views, urls="path('p/<int:pk>/', views.V.as_view())"), MASS, HIGH)
+
+
+def test_plain_serializer_with_writable_role(tmp_path):
+    views = (_DRF_HEAD + "class S(serializers.Serializer):\n    role = serializers.CharField()\n"
+             "from rest_framework.decorators import api_view\n@api_view(['POST'])\ndef h(request):\n"
+             "    s = S(data=request.data)\n    s.is_valid()\n    Profile.objects.create(**s.validated_data)\n")
+    _expect(tmp_path, "django", _django(views), MASS, HIGH)
+
+
+_SCHEMA = ("from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column\n"
+           "from pydantic import BaseModel, ConfigDict, Field\n"
+           "class Base(DeclarativeBase):\n    pass\n"
+           "class Item(Base):\n    __tablename__ = 'i'\n    id: Mapped[int] = mapped_column(primary_key=True)\n"
+           "    name: Mapped[str]\n    price: Mapped[int]\n")
+
+
+def _fastapi(body, schema="", params="p: In", deco="", method="post", ret="", extra=""):
+    lines = "".join(f"    {line}\n" for line in body.splitlines())
+    head = ("from fastapi import FastAPI, Depends, HTTPException, Security\n"
+            "from models import *\n"
+            "from models import Item\n"
+            "app = FastAPI()\n")
+    return {"models.py": _SCHEMA + schema,
+            "main.py": head + extra + f"@app.{method}('/x'{deco})\ndef h({params}, s=Depends(get_db)){ret}:\n{lines}"}
+
+
+_IN = "class In(BaseModel):\n    name: str\n"
+
+
+@pytest.mark.parametrize("body", [
+    "Item(**p.model_dump())", "Item(**p.dict())",
+    "o = s.get(Item, 1)\nfor k, v in p.model_dump(exclude_unset=True).items():\n    setattr(o, k, v)",
+    "d = p.model_dump()\nItem(**d)",
+])
+def test_pydantic_dump_without_privileged_fields_is_safe(tmp_path, body):
+    _expect(tmp_path, "fastapi", _fastapi(body, _IN), MASS)
+
+
+def test_pydantic_dump_with_privileged_field(tmp_path):
+    _expect(tmp_path, "fastapi", _fastapi("Item(**p.model_dump())", _IN + "    price: int\n"), MASS, HIGH)
+
+
+@pytest.mark.parametrize("config", [
+    "    model_config = ConfigDict(extra='allow')\n",
+    "    model_config = {'extra': 'allow'}\n",
+    "    class Config:\n        extra = 'allow'\n",
+])
+def test_extra_allow_never_safe(tmp_path, config):
+    _expect(tmp_path, "fastapi", _fastapi("Item(**p.model_dump())", _IN + config), MASS, HIGH)
+
+
+def test_extra_allow_without_privileged_target(tmp_path):
+    schema = ("class Tag(Base):\n    __tablename__ = 't'\n    id: Mapped[int] = mapped_column(primary_key=True)\n"
+              + _IN + "    model_config = ConfigDict(extra='allow')\n")
+    _expect(tmp_path, "fastapi", _fastapi("Tag(**p.dict())", schema), MASS, MEDIUM)
+
+
+def test_extra_allow_with_privileged_field_is_high(tmp_path):
+    schema = ("class Tag(Base):\n    __tablename__ = 't'\n    id: Mapped[int] = mapped_column(primary_key=True)\n"
+              + _IN + "    role: str\n    model_config = ConfigDict(extra='allow')\n")
+    _expect(tmp_path, "fastapi", _fastapi("Tag(**p.dict())", schema), MASS, HIGH)
+
+
+# -- PY-AUTHZ-002: FastAPI ---------------------------------------------------------------
+
+_USERS = ("class User(Base):\n    __tablename__ = 'u'\n    id: Mapped[int] = mapped_column(primary_key=True)\n"
+          "    name: Mapped[str]\n    password_hash: Mapped[str]\n"
+          "class Out(BaseModel):\n    name: str\n"
+          "class Leaky(BaseModel):\n    name: str\n    password_hash: str\n"
+          "class Hidden(BaseModel):\n    name: str\n    password_hash: str = Field(exclude=True)\n"
+          "class Wrap(BaseModel):\n    user: Leaky\n")
+
+
+def _get(body, deco="", ret="", extra=""):
+    return _fastapi(body, _USERS, params="uid: int", method="get", deco=deco, ret=ret,
+                    extra="from models import User, Out, Leaky\n" + extra)
+
+
+@pytest.mark.parametrize("body", [
+    "return s.get(User, uid)",
+    "u = s.query(User).filter(User.id == uid).first()\nreturn u",
+    "return s.query(User).all()",
+    "return {'user': s.get(User, uid)}",
+    "return [s.get(User, uid)]",
+    "return find(s, uid)",
+    "u = s.get(User, uid)\nreturn jsonable_encoder(u)",
+])
+def test_fastapi_returns_model_without_filter(tmp_path, body):
+    extra = "def find(s, uid):\n    return s.get(User, uid)\n"
+    _expect(tmp_path, "fastapi", _get(body, extra=extra), EXPOSE, HIGH)
+
+
+@pytest.mark.parametrize("body", [
+    "return {'ok': True}",
+    "u = s.get(User, uid)\nreturn u.name",
+    "u = s.get(User, uid)\nreturn {'name': u.name}",
+    "return s.get(Item, uid)",
+    "u = s.get(User, uid)\nreturn Out(name=u.name)",
+    "u = s.get(User, uid)\nreturn Out.model_validate(u)",
+    "return s.query(User).count()",
+])
+def test_fastapi_returns_clean(tmp_path, body):
+    _expect(tmp_path, "fastapi", _get(body), EXPOSE)
+
+
+def test_fastapi_unresolved_returned_object_is_review(tmp_path):
+    _expect(tmp_path, "fastapi", _get("return crud.get_user(s, uid)", extra="from vendor import crud\n"),
+            EXPOSE, REVIEW_LOW)
+
+
+def test_response_model_exposing_hash(tmp_path):
+    _expect(tmp_path, "fastapi", _get("return s.get(User, uid)", deco=", response_model=Leaky"), EXPOSE, HIGH)
+    _expect(tmp_path, "fastapi", _get("return s.query(User).all()", deco=", response_model=list[Wrap]"),
+            EXPOSE, HIGH)
+
+
+@pytest.mark.parametrize("deco", [
+    ", response_model=Out", ", response_model=list[Out]", ", response_model=Hidden",
+    ", response_model=Leaky, response_model_exclude={'password_hash'}", ", response_model=Leaky, "
+    "response_model_include={'name'}"])
+def test_response_model_filters(tmp_path, deco):
+    _expect(tmp_path, "fastapi", _get("return s.get(User, uid)", deco=deco), EXPOSE)
+
+
+def test_return_annotation_filters(tmp_path):
+    _expect(tmp_path, "fastapi", _get("return s.get(User, uid)", ret=" -> Out"), EXPOSE)
+    _expect(tmp_path, "fastapi", _get("return s.get(User, uid)", ret=" -> Leaky"), EXPOSE, HIGH)
+    _expect(tmp_path, "fastapi", _get("return s.get(User, uid)", ret=" -> dict"), EXPOSE, HIGH)
+    _expect(tmp_path, "fastapi", _get("return s.get(User, uid)", deco=", response_model=None", ret=" -> Out"),
+            EXPOSE, HIGH)
+
+
+def test_current_user_dependency_returned(tmp_path):
+    extra = ("def current(token: str, s=Depends(get_db)):\n    return s.query(User).filter(User.name == token)"
+             ".first()\n")
+    files = _fastapi("return me", _USERS, params="me=Depends(current)", method="get",
+                     extra="from models import User\n" + extra)
+    _expect(tmp_path, "fastapi", files, EXPOSE, HIGH)
+
+
+# -- PY-AUTHZ-002: Flask and Django --------------------------------------------------------
+
+
+@pytest.mark.parametrize("body", [
+    "u = User.query.get(1)\nreturn jsonify(u.__dict__)",
+    "u = User.query.get(1)\nreturn jsonify(vars(u))",
+    "u = db.session.get(User, 1)\nreturn u.__dict__",
+])
+def test_flask_dict_dumps(tmp_path, body):
+    _expect(tmp_path, "flask", _flask(body, methods="'GET'"), EXPOSE, HIGH)
+
+
+@pytest.mark.parametrize("body,wanted", [
+    ("return jsonify(vars(Note.query.get(1)))", []),
+    ("return jsonify(name=User.query.get(1).name)", []),
+    ("return jsonify(load().__dict__)", [REVIEW_LOW]),
+])
+def test_flask_dict_dump_other(tmp_path, body, wanted):
+    _expect(tmp_path, "flask", _flask(body, methods="'GET'"), EXPOSE, *wanted)
+
+
+_ACCOUNT = ("from django.db import models\nfrom django.contrib.auth.models import AbstractUser\n"
+            "class Account(AbstractUser):\n    bio = models.TextField()\n")
+
+
+def _dj_read(views, urls="path('a/', views.h)"):
+    head = ("from django.forms.models import model_to_dict\nfrom django.core import serializers as core\n"
+            "from django.http import JsonResponse\nfrom rest_framework import serializers, generics\n"
+            "from models import Account\n")
+    return {"urls.py": "from django.urls import path\nimport views\nurlpatterns = [" + urls + "]\n",
+            "models.py": _ACCOUNT, "views.py": head + views}
+
+
+@pytest.mark.parametrize("line,wanted", [
+    ("return JsonResponse(model_to_dict(Account.objects.get(pk=1)))", [HIGH]),
+    ("return JsonResponse(model_to_dict(Account.objects.get(pk=1), fields=['bio']))", []),
+    ("return JsonResponse(model_to_dict(Account.objects.get(pk=1), fields=['password']))", [HIGH]),
+    ("return JsonResponse(model_to_dict(Account.objects.get(pk=1), exclude=['password']))", []),
+    ("return core.serialize('json', Account.objects.all())", [HIGH]),
+    ("return core.serialize('json', Account.objects.all(), fields=['bio'])", []),
+])
+def test_django_model_dumps(tmp_path, line, wanted):
+    _expect(tmp_path, "django", _dj_read(f"def h(request):\n    {line}\n"), EXPOSE, *wanted)
+
+
+@pytest.mark.parametrize("meta,wanted", [
+    ("fields = '__all__'", [HIGH]),
+    ("fields = ['bio', 'password']", [HIGH]),
+    ("fields = ['bio']", []),
+    ("fields = ['bio', 'password']\nextra_kwargs = {'password': {'write_only': True}}", []),
+    ("exclude = ['password']", []),
+])
+def test_drf_readable_serializer(tmp_path, meta, wanted):
+    lines = "".join(f"        {line}\n" for line in meta.splitlines())
+    views = ("class S(serializers.ModelSerializer):\n    class Meta:\n        model = Account\n" + lines
+             + "class V(generics.RetrieveAPIView):\n    serializer_class = S\n")
+    _expect(tmp_path, "django", _dj_read(views, urls="path('a/<int:pk>/', views.V.as_view())"), EXPOSE, *wanted)
+
+
+# -- PY-AUTHZ-003 -------------------------------------------------------------------------
+
+
+def _admin(body="return 'ok'", path="/admin/x", decorator="@login_required\n", extra="", methods="'GET'",
+           params=""):
+    return _flask(body, extra=extra, decorator=decorator, path=path, methods=methods, params=params)
+
+
+@pytest.mark.parametrize("path,methods", [
+    ("/admin/x", "'GET'"), ("/manage/x", "'GET'"), ("/internal/x", "'GET'"), ("/api/staff", "'GET'"),
+    ("/users/delete", "'POST'"), ("/users/x", "'DELETE'"), ("/roles/grant", "'POST'")])
+def test_admin_route_with_only_authentication(tmp_path, path, methods):
+    _expect(tmp_path, "flask", _admin(path=path, methods=methods), FUNC, REVIEW_MEDIUM)
+
+
+@pytest.mark.parametrize("path,methods", [
+    ("/administrator/x", "'GET'"), ("/users/x", "'GET'"), ("/users/delete", "'GET'"), ("/notes/x", "'DELETE'"),
+    ("/users/x", "'POST'")])
+def test_administrator_segment_is_not_substring(tmp_path, path, methods):
+    _expect(tmp_path, "flask", _admin(path=path, methods=methods), FUNC)
+
+
+@pytest.mark.parametrize("body", [
+    "if not current_user.is_admin:\n    abort(403)\nreturn 'ok'",
+    "if current_user.role != 'admin':\n    abort(403)\nreturn 'ok'",
+    "if 'admin' not in current_user.roles:\n    return 'no', 403\nreturn 'ok'",
+    "if current_user.is_admin:\n    return 'ok'\nabort(403)",
+    "if not current_user.has_role('admin'):\n    abort(403)\nreturn 'ok'",
+    "if not (current_user.is_admin or current_user.is_staff):\n    abort(403)\nreturn 'ok'",
+    "check()\nreturn 'ok'",
+])
+def test_role_check_in_body_is_clean(tmp_path, body):
+    extra = "def check():\n    if not current_user.is_admin:\n        abort(403)\n"
+    _expect(tmp_path, "flask", _admin(body, extra=extra), FUNC)
+
+
+@pytest.mark.parametrize("body", [
+    "if not current_user.is_admin and not request.args.get('debug'):\n    abort(403)\nreturn 'ok'",
+    "if current_user.is_admin:\n    abort(403)\nreturn 'ok'",
+    "if not current_user.is_active:\n    abort(403)\nreturn 'ok'",
+    "if not (current_user.is_admin or current_user.is_active):\n    abort(403)\nreturn 'ok'",
+    "if request.args.get('role') != 'admin':\n    abort(403)\nreturn 'ok'",
+    "db.session.delete(Note.query.get(1))\nif not current_user.is_admin:\n    abort(403)\nreturn 'ok'",
+    "try:\n    if not current_user.is_admin:\n        abort(403)\nexcept Exception:\n    pass\nreturn 'ok'",
+    "if not current_user.is_admin:\n    log()\nreturn 'ok'",
+])
+def test_role_check_with_request_bypass_does_not_count(tmp_path, body):
+    _expect(tmp_path, "flask", _admin(body), FUNC, REVIEW_MEDIUM)
+
+
+def test_role_decorators_count(tmp_path):
+    own = ("def admin_required(f):\n    def inner(*a, **k):\n        if not current_user.is_admin:\n"
+           "            abort(403)\n        return f(*a, **k)\n    return inner\n")
+    _expect(tmp_path, "flask", _admin(decorator="@admin_required\n", extra=own), FUNC)
+    lib = "from flask_security import roles_required\n"
+    _expect(tmp_path, "flask", _admin(decorator="@roles_required('admin')\n", extra=lib), FUNC)
+
+
+def test_role_decorator_that_does_not_check(tmp_path):
+    own = ("def admin_required(f):\n    def inner(*a, **k):\n        if not current_user.is_authenticated:\n"
+           "            abort(401)\n        return f(*a, **k)\n    return inner\n")
+    _expect(tmp_path, "flask", _admin(decorator="@login_required\n@admin_required\n", extra=own), FUNC,
+            REVIEW_MEDIUM)
+
+
+def test_blueprint_before_request_role_check(tmp_path):
+    def files(check):
+        return {"app.py": "from flask import Flask\nfrom views import bp\napp = Flask(__name__)\n"
+                          "app.register_blueprint(bp)\n",
+                "views.py": "from flask import Blueprint, abort\nfrom flask_login import current_user, "
+                            "login_required\nbp = Blueprint('a', __name__)\n@bp.before_request\ndef guard():\n"
+                            f"    if not current_user.{check}:\n        abort(403)\n"
+                            "@bp.route('/admin/x')\n@login_required\ndef h():\n    return 'ok'\n"}
+    _expect(tmp_path, "flask", files("is_admin"), FUNC)
+    _expect(tmp_path / "b", "flask", files("is_authenticated"), FUNC, REVIEW_MEDIUM)
+
+
+_DEPS = ("from fastapi.security import OAuth2PasswordBearer\nimport jwt\n"
+         "oauth = OAuth2PasswordBearer('t')\n"
+         "def get_current_user(token: str = Depends(oauth)):\n"
+         "    try:\n        return jwt.decode(token, 'k', algorithms=['HS256'])\n"
+         "    except Exception:\n        raise HTTPException(401)\n"
+         "def require_admin(user=Depends(get_current_user)):\n"
+         "    if user.get('role') != 'admin':\n        raise HTTPException(403)\n    return user\n")
+
+
+def _fa_admin(params="user=Depends(get_current_user)", deco="", extra=""):
+    return {"main.py": "from fastapi import FastAPI, Depends, HTTPException, Security, APIRouter\n"
+                       "app = FastAPI()\n" + _DEPS + extra +
+                       f"@app.get('/admin/x'{deco})\ndef h({params}):\n    return 1\n"}
+
+
+def test_scope_dependency_counts(tmp_path):
+    _expect(tmp_path, "fastapi", _fa_admin(), FUNC, REVIEW_MEDIUM)
+    _expect(tmp_path / "a", "fastapi", _fa_admin("user=Security(get_current_user, scopes=['admin'])"), FUNC)
+    _expect(tmp_path / "b", "fastapi", _fa_admin("user=Depends(require_admin)"), FUNC)
+    _expect(tmp_path / "c", "fastapi", _fa_admin(deco=", dependencies=[Depends(require_admin)]"), FUNC)
+
+
+def test_other_router_dependency_does_not_count(tmp_path):
+    extra = "other = APIRouter(dependencies=[Depends(require_admin)])\n"
+    _expect(tmp_path, "fastapi", _fa_admin(extra=extra), FUNC, REVIEW_MEDIUM)
+
+
+@pytest.mark.parametrize("decorator,wanted", [
+    ("@login_required\n", [REVIEW_MEDIUM]),
+    ("@staff_member_required\n", []),
+    ("@permission_required('x.y')\n", []),
+    ("@login_required\n@user_passes_test(lambda u: u.is_superuser)\n", []),
+    ("@login_required\n@user_passes_test(lambda u: u.is_active)\n", [REVIEW_MEDIUM]),
+])
+def test_django_role_guards(tmp_path, decorator, wanted):
+    views = ("from django.contrib.auth.decorators import login_required, permission_required, user_passes_test\n"
+             "from django.contrib.admin.views.decorators import staff_member_required\n"
+             f"{decorator}def h(request):\n    return 1\n")
+    _expect(tmp_path, "django", _django(views, urls="path('admin-tools/', views.h)"), FUNC, *wanted)
+
+
+@pytest.mark.parametrize("perms,wanted", [
+    ("[IsAuthenticated]", [REVIEW_MEDIUM]), ("[IsAdminUser]", []), ("[IsBoss]", []),
+    ("[IsAuthenticated | IsAdminUser]", [REVIEW_MEDIUM])])
+def test_drf_permission_classes(tmp_path, perms, wanted):
+    views = ("from rest_framework.views import APIView\n"
+             "from rest_framework.permissions import IsAuthenticated, IsAdminUser, BasePermission\n"
+             "class IsBoss(BasePermission):\n    def has_permission(self, request, view):\n"
+             "        return bool(request.user and request.user.is_staff)\n"
+             f"class V(APIView):\n    permission_classes = {perms}\n    def get(self, request):\n        return 1\n")
+    _expect(tmp_path, "django", _django(views, urls="path('internal/', views.V.as_view())"), FUNC, *wanted)
+
+
+def test_self_service_path_skipped_only_when_owned(tmp_path):
+    _expect(tmp_path, "flask", _admin("db.session.delete(current_user)", path="/users/me", methods="'DELETE'"),
+            FUNC)
+    _expect(tmp_path / "b", "flask",
+            _admin("db.session.delete(User.query.get(request.args['id']))", path="/users/me", methods="'DELETE'"),
+            FUNC, REVIEW_MEDIUM)
+
+
+# -- Lambda --------------------------------------------------------------------------------
+
+_TEMPLATE = ("Resources:\n  F:\n    Type: AWS::Serverless::Function\n    Properties:\n"
+             "      Handler: app.{name}\n      Events:\n        Api:\n          Type: Api\n"
+             "          Properties:\n            Path: /x\n            Method: post\n")
+
+
+def _lambda(body, name="lambda_handler"):
+    lines = "".join(f"    {line}\n" for line in body.splitlines())
+    return {"template.yaml": _TEMPLATE.format(name=name), "models.py": _DJ_MODELS,
+            "app.py": f"import json\nfrom models import Profile\ndef {name}(event, context):\n{lines}"}
+
+
+def _lam(tmp_path, files, rule, *wanted):
+    got = [f for f in run(tmp_path, files, "lambda") if f.check_id == rule]
+    assert sorted((f.severity, f.confidence or "") for f in got) == sorted((s, c or "") for s, c in wanted), \
+        [f.description for f in got]
+
+
+def test_lambda_body_into_orm_constructor(tmp_path):
+    _lam(tmp_path, _lambda("Profile.objects.create(**json.loads(event['body']))"), MASS, HIGH)
+    _lam(tmp_path / "b", _lambda("data = json.loads(event['body'])\nProfile(name=data['name'])"), MASS)
+
+
+@pytest.mark.parametrize("name", ["admin_handler", "delete_user", "grant_role_handler"])
+def test_lambda_admin_handler_without_group_check(tmp_path, name):
+    _lam(tmp_path, _lambda("return {'statusCode': 200}", name), FUNC, REVIEW_MEDIUM)
+
+
+@pytest.mark.parametrize("name", ["administrator_handler", "get_user", "delete_note"])
+def test_lambda_other_names_are_clean(tmp_path, name):
+    _lam(tmp_path, _lambda("return {'statusCode': 200}", name), FUNC)
+
+
+def test_lambda_group_check_is_clean(tmp_path):
+    body = ("claims = event['requestContext']['authorizer']['claims']\n"
+            "if 'admin' not in claims.get('cognito:groups', ''):\n    return {'statusCode': 403}\n"
+            "return {'statusCode': 200}")
+    _lam(tmp_path, _lambda(body, "delete_user"), FUNC)
+
+
+def test_lambda_group_from_body_does_not_count(tmp_path):
+    body = ("data = json.loads(event['body'])\nif data.get('role') != 'admin':\n    return {'statusCode': 403}\n"
+            "return {'statusCode': 200}")
+    _lam(tmp_path, _lambda(body, "delete_user"), FUNC, REVIEW_MEDIUM)
+
+
+# -- bypass probes -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("body", [
+    "u = User()\nfor c in User.__table__.columns.keys():\n    if c in request.json:\n"
+    "        setattr(u, c, request.json[c])",
+    "u = User()\ndata = request.json\nfor f in vars(u):\n    if f in data:\n        setattr(u, f, data.get(f))",
+    "u = User()\nu.sqlmodel_update(request.json)",
+    "svc.create(request.get_json() or {})",
+])
+def test_probe_mass_assignment(tmp_path, body):
+    extra = ("class Service:\n    def create(self, d):\n        return User(**d)\n"
+             "svc = Service()\n")
+    _expect(tmp_path, "flask", _flask(body, extra=extra), MASS, HIGH)
+
+
+@pytest.mark.parametrize("body,wanted", [
+    ("return repo.fetch(s, uid)", [REVIEW_LOW]),
+    ("return Envelope(user=s.get(User, uid))", [HIGH]),
+])
+def test_probe_exposure(tmp_path, body, wanted):
+    extra = ("class Repo:\n    def __init__(self, model):\n        self.model = model\n"
+             "    def fetch(self, s, uid):\n        return s.query(self.model).filter_by(id=uid).first()\n"
+             "repo = Repo(User)\n"
+             "from pydantic import BaseModel\n"
+             "class Envelope(BaseModel):\n    user: Leaky\n")
+    _expect(tmp_path, "fastapi", _get(body, extra=extra), EXPOSE, *wanted)
+
+
+@pytest.mark.parametrize("body", [
+    "wanted = request.args.get('role')\nif current_user.role != wanted:\n    abort(403)\nreturn 'ok'",
+    "x = request.args.get('x') and check()\nreturn 'ok'",
+    "if request.method == 'POST':\n    check()\nreturn 'ok'",
+])
+def test_probe_role_check(tmp_path, body):
+    extra = "def check():\n    if not current_user.is_admin:\n        abort(403)\n"
+    _expect(tmp_path, "flask", _admin(body, extra=extra), FUNC, REVIEW_MEDIUM)
