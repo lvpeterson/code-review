@@ -305,6 +305,26 @@ GIN_MORE.update({
     "okBlankStored": ("", BLANK + "valid := tok != nil && tok.Valid\n\t" + _if("!valid", DENY) + UNUSED, DENIES),
     "validLoops": ("", "\n\t".join(f'for i := 0; i < 2; i++ {{\n\t\tif !validTok(raw + "{i}") {{\n\t\t\tbreak\n\t\t}}\n\t}}' for i in MANY) + UNUSED, OPEN),
 })
+BASIC = "u, p, _ := c.Request.BasicAuth()\n\t"
+BADPASS = _if("!validTok(p)", "log.Println(u)") + UNUSED
+GIN_MORE.update({
+    # finding the account, the key or the scheme is not checking the login
+    "validUserMap": ("", BASIC + "_, found := sessions[u]\n\t" + _if("!found", DENY) + "\n\t" + BADPASS, OPEN),
+    "validUserFind": ("", BASIC + "usr, uerr := findUser(u)\n\t" + _if("uerr != nil", DENY) + "\n\tlog.Println(usr)\n\t" + BADPASS, OPEN),
+    "validUserName": ("", BASIC + _if("u != account", DENY) + "\n\t" + BADPASS, OPEN),
+    "validFirst": ("", BASIC + BADPASS.replace(UNUSED, "") + "\n\t" + _if("u != account", DENY) + UNUSED, OPEN),
+    "validOkTrue": ("", "ok := true\n\t" + _if("len(raw) > 9", "_, ok = sessions[raw]") + "\n\t" + _if("!ok", DENY) + "\n\t" + EMAIL, OPEN),
+    "validFlagAny": ("", "found := false\n\t" + _if("validTok(raw)", "found = true") + "\n\t" + _if('raw == "x"', "found = true") + "\n\t" + _if("!found", DENY) + UNUSED, OPEN),
+    "validRoleOnly": ("", _if("!validRole(raw)", DENY) + "\n\t" + VALID + UNUSED, OPEN),
+    "validFlagAddr": ("", "found := false\n\tsetFlag(&found)\n\t" + _if("validTok(raw)", "found = true") + "\n\t" + _if("!found", DENY) + UNUSED, OPEN),
+    # a flag that is set only where a check held
+    "okFlagLoop": ("", 'found := false\n\tfor _, k := range []string{"a", "b"} {\n\t\t' + _if("subtle.ConstantTimeCompare([]byte(raw), []byte(k)) == 1", "found = true\n\t\tbreak") + "\n\t}\n\t" + _if("!found", DENY) + UNUSED, DENIES),
+    "okFlagGuard": ("", 'found := false\n\tfor _, k := range []string{"a", "b"} {\n\t\t' + _if("!validTok(raw + k)", "continue") + "\n\t\tfound = true\n\t\tbreak\n\t}\n\t" + _if("!found", DENY) + UNUSED, DENIES),
+    "okFlagElse": ("", "found := false\n\t" + _if("validTok(raw)", "found = true", " else if raw == secret {\n\t\tfound = true\n\t}") + "\n\t" + _if("!found", DENY) + UNUSED, DENIES),
+    "okFlagRole": ("", 'role := ""\n\t' + _if("validTok(raw)", 'role = "admin"') + "\n\t" + _if('role == ""', DENY) + UNUSED, DENIES),
+    "okErrNilValid": ("", "tok, terr := jwt.Parse(raw, kf)\n\t" + _if("terr == nil", _if("tok.Valid", 'c.Set("u", tok)'), " else {\n\t\t" + DENY + "\n\t}") + UNUSED, DENIES),
+    "validChain": ("", "a0 := validTok(raw)\n\t" + "\n\t".join(f'a{i} := validTok(raw + "{i}") && ' + " && ".join(f"a{j}" for j in range(i)) for i in range(1, 25)) + "\n\t" + _if("!a24", LOGRAW) + "\n\t" + VALID + UNUSED, OPEN),
+})
 HELPERS = """package main
 
 import "github.com/gin-gonic/gin"
@@ -327,6 +347,10 @@ func lookupErr(raw string) error { return nil }
 var secret = "s"
 var sessions = map[string]string{}
 func extractToken(c *gin.Context) (string, error) { return c.Cookie("s") }
+var account = "root"
+func findUser(name string) (string, error) { return name, nil }
+func setFlag(p *bool) { *p = true }
+func validRole(s string) bool { return s != "" }
 func validEmail(s string) bool { return s != "" }
 func validTok(s string) bool { return s != "" }
 func keep(b bool) bool { return b }

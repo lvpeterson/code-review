@@ -183,11 +183,12 @@ type posVal struct {
 // ei: the errors.Is branches the path went through whose error may still be there (see errMark).
 // ct: a continue was run with a mark, the rest of the loop body is skipped.
 // vv: past a check of the credential that held; a failed validity test is no error after it.
+// vs: past a lookup with the credential that found something; the same, for a test of a role or form.
 // vf: past an "if err != nil" on a credential error that always denied.
 // br: a break was run, the rest of the body of this switch, select or loop is skipped.
 type state struct {
-	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, ct, vv, vf bool
-	ei                                                                                                            string
+	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, ct, vv, vs, vf bool
+	ei                                                                                                                string
 }
 
 func (q state) apply(nx, dn, un, wr bool) state {
@@ -232,9 +233,12 @@ type analyzer struct {
 	cassign    map[string][]posVal
 	eassign    map[string][]posVal
 	beside     map[string][]withNames // the names each assignment to a name sets with it
-	setAt      map[string][]setVal    // each assignment to a name, in source order
-	allSet     []setOf                // every assignment
-	marks      []errMark              // see state.ei
+	clearMemo  map[clearKey]bool
+	addrTaken  map[string]bool       // names of which the address is taken
+	parents    map[ast.Node]ast.Node // of each node of the analysed function
+	setAt      map[string][]setVal   // each assignment to a name, in source order
+	allSet     []setOf               // every assignment
+	marks      []errMark             // see state.ei
 	denyMemo   map[*unit]int
 	exits      []state
 	exitAt     []token.Pos // source position of each exit (the return, or the end of the body)
@@ -1699,7 +1703,8 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	if a.minKind == 2 { // gin: the branch of a c.IsAborted() test that holds is on an aborted path
 		abCons, abOther = a.abortedCond(s.Cond)
 	}
-	ckCons, ckOther := a.checks(s.Cond, true), a.checks(s.Cond, false)
+	ckCons, ckOther := a.checks(s.Cond, true, a.held), a.checks(s.Cond, false, a.held)
+	fdCons, fdOther := a.checks(s.Cond, true, a.found), a.checks(s.Cond, false, a.found)
 	var out []state
 	for _, st := range states {
 		base := st
@@ -1707,7 +1712,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		ci := base
 		ci.e, ci.ic = st.e || errCons, allCred && absCons
 		ci.ei = a.unmark(st.ei, func(m errMark) bool { return a.clears(m, s.Cond, true, false) })
-		ci.vv = st.vv || ckCons
+		ci.vv, ci.vs = st.vv || ckCons, st.vs || fdCons
 		if isCons {
 			ci.ei = a.pathMarks(ci, on, s, s.Body.List)
 		}
@@ -1724,12 +1729,15 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		}
 		// the other side of a plain err != nil that always denied: the credential was checked
 		io.vf, io.vv = st.vf || (hasCheck && !mixed && denied), st.vv || ckOther
+		io.vs = st.vs || fdOther
 		io.e, io.ic = st.e || errOther, allCred && absElse
 		io.ei = a.unmark(st.ei, func(m errMark) bool {
 			return a.clears(m, s.Cond, false, denied)
 		})
-		if isOther && !st.vf {
-			io.ei = a.pathMarks(io, on, s, altStmts)
+		if isOther {
+			m := io
+			m.vf = st.vf
+			io.ei = a.pathMarks(m, on, s, altStmts)
 		}
 		io.row = rowOther && !st.x && !st.ms
 		io.eb = st.eb || io.row
@@ -1737,7 +1745,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		switch alt := s.Else.(type) {
 		case nil:
 			o := st
-			o.e, o.ei, o.vf, o.vv = io.e, io.ei, io.vf, io.vv
+			o.e, o.ei, o.vf, o.vv, o.vs = io.e, io.ei, io.vf, io.vv, io.vs
 			o.ab = st.ab || abOther
 			o.row, o.eb = io.row, io.eb
 			other = []state{o}
@@ -1823,7 +1831,22 @@ func (a *analyzer) analyze(middleware bool) analysis {
 	// credential tracking: the latest assignment before a use wins
 	a.cassign, a.eassign = map[string][]posVal{}, map[string][]posVal{}
 	a.beside, a.marks, a.allSet = map[string][]withNames{}, nil, nil
-	a.setAt = map[string][]setVal{}
+	a.setAt, a.clearMemo, a.addrTaken, a.parents = map[string][]setVal{}, map[clearKey]bool{}, map[string]bool{}, map[ast.Node]ast.Node{}
+	var up []ast.Node
+	ast.Inspect(work, func(n ast.Node) bool {
+		if n == nil {
+			up = up[:len(up)-1]
+			return true
+		}
+		if len(up) > 0 {
+			a.parents[n] = up[len(up)-1]
+		}
+		if x, ok := n.(*ast.UnaryExpr); ok && x.Op == token.AND {
+			a.addrTaken[a.fd.text(unparenExpr(x.X))] = true
+		}
+		up = append(up, n)
+		return true
+	})
 	eachAssign(work, func(names []string, right []ast.Expr, end token.Pos) {
 		if len(right) == 0 || len(names) == 0 {
 			return

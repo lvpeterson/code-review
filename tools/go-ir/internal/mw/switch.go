@@ -108,9 +108,9 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 		d := &list[deflt]
 		d.err, d.pe, d.on = left.after, left.pe, left.on
 	} else {
-		past := !tagged && shown(len(list), a.checks)
+		past, pastS := !tagged && shown(len(list), a.checked1), !tagged && shown(len(list), a.found1)
 		none = mapStates(none, func(q state) state {
-			q.vv = q.vv || past
+			q.vv, q.vs = q.vv || past, q.vs || pastS
 			q.e = q.e || left.after
 			q.ei = a.unmark(q.ei, func(m errMark) bool { return showsNil(len(list), m) })
 			if !left.after {
@@ -122,14 +122,14 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 	out := noCase(none, deflt >= 0)
 	for i, cl := range list {
 		failed := fails(cl.cc) || cl.pe
-		past := !tagged && shown(i, a.checks)
+		past, pastS := !tagged && shown(i, a.checked1), !tagged && shown(i, a.found1)
 		for _, st := range states {
 			in := st
 			in.pe = st.pe || (failed && !cl.clear)
 			err := cl.err && !cl.clear
 			in.e = st.e || err
 			in.ei = a.unmark(st.ei, func(m errMark) bool { return showsNil(i, m) })
-			in.vv = st.vv || past
+			in.vv, in.vs = st.vv || past, st.vs || pastS
 			if !err {
 				in.ei = a.pathMarks(in, cl.on, s, cl.body)
 			}

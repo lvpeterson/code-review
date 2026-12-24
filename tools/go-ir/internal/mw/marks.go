@@ -377,49 +377,129 @@ func isNilNode(n ast.Node) bool {
 	return false
 }
 
-// shows: does e being truth show what leaf(part, truth of that part) accepts? stored: the names of variables already
-// followed; a variable shows what every value it is given (but false) shows. nil: do not follow.
-func (a *analyzer) shows(e ast.Expr, truth bool, leaf func(ast.Expr, bool) bool, stored map[string]bool) bool {
+// follow is what is known of the variables already followed by shows; empty: tested for "" or nil, not for true.
+type follow map[followKey]bool
+type followKey struct {
+	name  string
+	empty bool
+}
+
+// shows: does e being truth show what leaf(part, truth of that part) accepts? stored nil: do not follow variables (see
+// given).
+func (a *analyzer) shows(e ast.Expr, truth bool, leaf func(ast.Expr, bool) bool, stored follow) bool {
 	e = unparenExpr(e)
-	switch x := e.(type) {
-	case nil:
+	if e == nil {
 		return false
-	case *ast.UnaryExpr:
-		if x.Op == token.NOT {
-			return a.shows(x.X, !truth, leaf, stored)
+	}
+	bin, _ := e.(*ast.BinaryExpr)
+	if x, ok := e.(*ast.UnaryExpr); ok && x.Op == token.NOT {
+		return a.shows(x.X, !truth, leaf, stored)
+	}
+	if bin != nil && (bin.Op == token.LAND || bin.Op == token.LOR) {
+		l, r := a.shows(bin.X, truth, leaf, stored), a.shows(bin.Y, truth, leaf, stored)
+		if (bin.Op == token.LAND) == truth {
+			return l || r
 		}
-	case *ast.BinaryExpr:
-		if x.Op == token.LAND || x.Op == token.LOR {
-			l, r := a.shows(x.X, truth, leaf, stored), a.shows(x.Y, truth, leaf, stored)
-			if (x.Op == token.LAND) == truth {
-				return l || r
+		return l && r
+	}
+	if leaf(e, truth) {
+		return true
+	}
+	if stored == nil {
+		return false
+	}
+	if id, ok := e.(*ast.Ident); ok {
+		return truth && a.given(id.Name, false, leaf, stored)
+	}
+	if bin != nil && ((bin.Op == token.NEQ && truth) || (bin.Op == token.EQL && !truth)) { // role != ""
+		for _, p := range [][2]ast.Expr{{bin.X, bin.Y}, {bin.Y, bin.X}} {
+			id, ok := unparenExpr(p[0]).(*ast.Ident)
+			if t := a.fd.text(unparenExpr(p[1])); ok && id.Name != "nil" && (t == "nil" || t == `""`) {
+				return a.given(id.Name, true, leaf, stored)
 			}
-			return l && r
 		}
-	case *ast.Ident:
-		if !truth || stored == nil || stored[x.Name] || leaf(e, truth) {
-			break
-		}
-		more := map[string]bool{x.Name: true}
-		for n := range stored {
-			more[n] = true
-		}
-		found := false
-		for _, v := range a.setAt[x.Name] {
-			if v.n != 1 || len(v.rhs) != 1 {
-				return false
-			}
-			if a.fd.text(v.rhs[0]) == "false" {
+	}
+	return false
+}
+
+// given: does the variable name being true (empty: being neither nil nor "") show what leaf accepts? Every assignment
+// of such a value shows it, or stands where it is shown.
+func (a *analyzer) given(name string, empty bool, leaf func(ast.Expr, bool) bool, stored follow) bool {
+	key := followKey{name, empty}
+	if v, ok := stored[key]; ok {
+		return v
+	}
+	stored[key] = false // while it is being followed
+	all, some := !a.addrTaken[name], false
+	for _, v := range a.setAt[name] {
+		single := v.n == 1 && len(v.rhs) == 1
+		if single {
+			t := a.fd.text(v.rhs[0])
+			if (empty && (t == "nil" || t == `""`)) || (!empty && t == "false") {
 				continue
 			}
-			if !a.shows(v.rhs[0], true, leaf, more) {
-				return false
-			}
-			found = true
 		}
-		return found
+		some = true
+		all = all && ((single && !empty && a.shows(v.rhs[0], true, leaf, stored)) || a.placed(v.rhs[0], leaf, stored))
 	}
-	return leaf(e, truth)
+	stored[key] = all && some
+	return stored[key]
+}
+
+// placed: does n stand where leaf is shown: in a branch of an if or a case, or after an if that leaves otherwise?
+func (a *analyzer) placed(n ast.Node, leaf func(ast.Expr, bool) bool, stored follow) bool {
+	for n != a.work {
+		if _, lit := n.(*ast.FuncLit); lit {
+			return false
+		}
+		up := a.parents[n]
+		var list []ast.Stmt
+		switch x := up.(type) {
+		case nil:
+			return false
+		case *ast.IfStmt:
+			if (n == ast.Node(x.Body) && a.shows(x.Cond, true, leaf, stored)) ||
+				(x.Else != nil && n == ast.Node(x.Else) && a.shows(x.Cond, false, leaf, stored)) {
+				return true
+			}
+		case *ast.CaseClause:
+			list = x.Body
+			body, _ := a.parents[up].(*ast.BlockStmt)
+			sw, _ := a.parents[body].(*ast.SwitchStmt)
+			if sw != nil && sw.Tag == nil && len(x.List) > 0 && n.Pos() > x.Colon {
+				all := true
+				for _, e := range x.List {
+					all = all && a.shows(e, true, leaf, stored)
+				}
+				if all {
+					return true
+				}
+			}
+		case *ast.CommClause:
+			list = x.Body
+		case *ast.BlockStmt:
+			list = x.List
+		}
+		for _, prev := range list {
+			if ast.Node(prev) == n {
+				break
+			}
+			if s, ok := prev.(*ast.IfStmt); ok && s.Else == nil && len(s.Body.List) > 0 {
+				leaves := false
+				switch last := s.Body.List[len(s.Body.List)-1].(type) {
+				case *ast.ReturnStmt:
+					leaves = true
+				case *ast.BranchStmt:
+					leaves = last.Tok == token.CONTINUE || last.Tok == token.BREAK
+				}
+				if leaves && a.shows(s.Cond, false, leaf, stored) {
+					return true
+				}
+			}
+		}
+		n = up
+	}
+	return false
 }
 
 // setVal is one assignment to a name: the i-th of n names on the left of rhs.
@@ -449,104 +529,157 @@ var (
 	// a test with such a name looks at the form of a value, or at something other than the login
 	weakRE = regexp.MustCompile(`(?i)format|syntax|length|prefix|scheme|bearer|email|origin|csrf|limit|visit|seen|split|strip|trim|^cut|extract`)
 	// a call that only reads the credential from the request: its error says that there is none, nil says nothing
-	readRE  = regexp.MustCompile(`(?i)(?:cookie|header|bearer|bearertoken|rawtoken|tokenstring|token_?from\w+)$|^extract`)
-	checkRE = regexp.MustCompile(`(?i)valid|verif|check|claims|session|user|authentic|authoriz`)
+	readRE = regexp.MustCompile(`(?i)(?:cookie|header|bearer|bearertoken|rawtoken|tokenstring|token_?from\w+)$|^extract|^(?:get|read)\w*(?:token|key|credentials?)$`)
+	// finds the account a name belongs to, which does not check the password or token
+	accountRE = regexp.MustCompile(`(?i)^(?:find|get|load|lookup|fetch|query|select|read)\w*(?:user|account|member|client|customer|principal|byname|byusername|byemail|bylogin|byid)s?$`)
+	// a test of such a name is about what the user may do or what a value looks like, not about the credential
+	roleRE = regexp.MustCompile(`(?i)role|permission|scope`)
+	manyRE = regexp.MustCompile(`\b(?:len|Count|Index)\(`)
+	// the last word of the name of a value that only the owner of the credential knows
+	secretWord = regexp.MustCompile(`^(?:secrets?|keys?|tokens?|tok|password|passwd|pass|pwd|psk|apikey|hash|digest|sig|signature|mac|hmac|credentials?|bearer)$`)
+	checkRE    = regexp.MustCompile(`(?i)valid|verif|check|claims|session|user|authentic|authoriz`)
 )
+
+// calleeOf is the name of the call whose result name is at pos.
+func (a *analyzer) calleeOf(name string, pos token.Pos) string {
+	v, ok := a.lastSet(name, pos)
+	if !ok || !oneCall(v.rhs) {
+		return ""
+	}
+	return lastName(v.rhs[0].(*ast.CallExpr).Fun)
+}
 
 // onlyRead: name, at pos, is the error of a call that only reads the credential (r.Cookie, extractToken).
 func (a *analyzer) onlyRead(name string, pos token.Pos) bool {
-	v, ok := a.lastSet(name, pos)
-	if !ok || !oneCall(v.rhs) {
-		return false
-	}
-	callee := lastName(v.rhs[0].(*ast.CallExpr).Fun)
+	callee := a.calleeOf(name, pos)
 	return readRE.MatchString(callee) && !checkRE.MatchString(callee)
 }
 
+func (a *analyzer) fromCred(x ast.Expr) bool {
+	l := []ast.Expr{x}
+	return a.readsRequest(l) && a.readsCred(l)
+}
+
 // held: does the test e, having this value, show that the credential is good? A validity test, the credential compared
-// with a value that is not from the request, or the second result of a lookup with it.
+// with a secret, or no error of a call that checks it (not one that only reads it or finds the account).
 func (a *analyzer) held(e ast.Expr, value bool) bool {
-	fromCred := func(x ast.Expr) bool { l := []ast.Expr{x}; return a.readsRequest(l) && a.readsCred(l) }
 	if _, good, ok := a.validLeaf(e); ok {
-		call, isCall := e.(*ast.CallExpr)
-		return good == value && !(isCall && weakRE.MatchString(a.fd.text(call.Fun)))
+		if call, isCall := e.(*ast.CallExpr); isCall {
+			fn := a.fd.text(call.Fun)
+			return good == value && !weakRE.MatchString(fn) && !roleRE.MatchString(fn)
+		}
+		return good == value
 	}
-	switch x := e.(type) {
-	case *ast.BinaryExpr:
-		if (x.Op != token.EQL && x.Op != token.NEQ) || (x.Op == token.EQL) != value {
-			return false
+	x, ok := e.(*ast.BinaryExpr)
+	if !ok {
+		return false
+	}
+	text := a.fd.text(e)
+	for _, m := range nilCmps(text) {
+		if a.nilLeaf(m.name)(e, value) {
+			return a.isErrVar(m.name, e.Pos(), a.readsRequest([]ast.Expr{e})) && !a.onlyRead(m.name, e.Pos()) &&
+				!accountRE.MatchString(a.calleeOf(m.name, e.Pos()))
 		}
-		for _, p := range [][2]ast.Expr{{x.X, x.Y}, {x.Y, x.X}} {
-			l, r := unparenExpr(p[0]), unparenExpr(p[1])
-			base := l
-			switch b := l.(type) {
-			case *ast.IndexExpr:
-				base = b.X
-			case *ast.SliceExpr:
-				base = b.X
-			}
-			switch base.(type) {
-			case *ast.Ident, *ast.CallExpr:
-			default:
-				continue
-			}
-			if strings.HasPrefix(a.fd.text(l), "len(") || !fromCred(l) || mentions(a.tainted, r) || mentions(a.ctxNames, r) {
-				continue
-			}
-			named := false
-			ast.Inspect(r, func(n ast.Node) bool {
-				if id, ok := n.(*ast.Ident); ok && id.Name != "nil" && id.Name != "true" && id.Name != "false" {
-					named = named || !weakRE.MatchString(id.Name)
-				}
-				return true
-			})
-			if named {
-				return true
-			}
-		}
-	case *ast.Ident:
-		v, ok := a.lastSet(x.Name, x.Pos())
-		if !value || !ok || v.n < 2 || v.i != v.n-1 || len(v.rhs) != 1 {
-			return false
-		}
-		switch r := v.rhs[0].(type) {
+	}
+	if (x.Op != token.EQL && x.Op != token.NEQ) || (x.Op == token.EQL) != value || manyRE.MatchString(text) {
+		return false
+	}
+	for _, p := range [][2]ast.Expr{{x.X, x.Y}, {x.Y, x.X}} {
+		l, r := unparenExpr(p[0]), unparenExpr(p[1])
+		base := l
+		switch b := l.(type) {
 		case *ast.IndexExpr:
-			return fromCred(r.Index) && !weakRE.MatchString(a.fd.text(r.X))
-		case *ast.CallExpr:
-			fn := a.fd.text(r.Fun)
-			if weakRE.MatchString(fn) || strings.HasPrefix(fn, "strings.") || strings.HasPrefix(fn, "bytes.") ||
-				readRE.MatchString(lastName(r.Fun)) {
-				return false
-			}
-			for _, arg := range r.Args {
-				if id, ok := arg.(*ast.Ident); ok && !a.ctxNames[id.Name] && fromCred(id) {
-					return true
+			base = b.X
+		case *ast.SliceExpr:
+			base = b.X
+		}
+		switch base.(type) {
+		case *ast.Ident, *ast.CallExpr:
+		default:
+			continue
+		}
+		if !a.fromCred(l) || mentions(a.tainted, r) || mentions(a.ctxNames, r) || mentions(a.addrTaken, r) {
+			continue
+		}
+		secret := false
+		ast.Inspect(r, func(n ast.Node) bool {
+			id, ok := n.(*ast.Ident)
+			if ok {
+				if w := words(id.Name); len(w) > 0 && secretWord.MatchString(w[len(w)-1]) {
+					sel, isSel := a.parents[n].(*ast.SelectorExpr)
+					secret = secret || !isSel || sel.Sel == id || a.fd.text(sel.X) == id.Name
 				}
+			}
+			return true
+		})
+		if secret {
+			return true
+		}
+	}
+	return false
+}
+
+// found: held, or the second result of a lookup with the credential.
+func (a *analyzer) found(e ast.Expr, value bool) bool {
+	x, ok := e.(*ast.Ident)
+	if !ok || !value {
+		return a.held(e, value)
+	}
+	v, ok := a.lastSet(x.Name, x.Pos())
+	if !ok || v.n < 2 || v.i != v.n-1 || len(v.rhs) != 1 || a.addrTaken[x.Name] {
+		return false
+	}
+	for _, o := range a.setAt[x.Name] {
+		if o.n == 1 && len(o.rhs) == 1 && a.fd.text(o.rhs[0]) == "true" {
+			return false
+		}
+	}
+	switch r := v.rhs[0].(type) {
+	case *ast.IndexExpr:
+		return a.fromCred(r.Index) && !weakRE.MatchString(a.fd.text(r.X))
+	case *ast.CallExpr:
+		fn := a.fd.text(r.Fun)
+		if weakRE.MatchString(fn) || strings.HasPrefix(fn, "strings.") || strings.HasPrefix(fn, "bytes.") ||
+			readRE.MatchString(lastName(r.Fun)) {
+			return false
+		}
+		for _, arg := range r.Args {
+			if id, ok := arg.(*ast.Ident); ok && !a.ctxNames[id.Name] && a.fromCred(id) {
+				return true
 			}
 		}
 	}
 	return false
 }
 
-func (a *analyzer) checks(cond ast.Expr, truth bool) bool {
-	return a.shows(cond, truth, a.held, map[string]bool{})
+func (a *analyzer) checks(cond ast.Expr, truth bool, leaf func(ast.Expr, bool) bool) bool {
+	return a.shows(cond, truth, leaf, follow{})
 }
 
-// pathMarks adds the marks a path sets: none past a denied credential error, no failed validity test past a check.
+func (a *analyzer) checked1(cond ast.Expr, truth bool) bool { return a.checks(cond, truth, a.held) }
+func (a *analyzer) found1(cond ast.Expr, truth bool) bool   { return a.checks(cond, truth, a.found) }
+
+// soft: a failed validity test about a role or the form of a value (validEmail(raw)).
+func soft(name string) bool {
+	callee, _, call := strings.Cut(name, "(")
+	return call && (weakRE.MatchString(callee) || roleRE.MatchString(callee))
+}
+
+type clearKey struct {
+	soft  bool
+	cond  ast.Expr
+	truth bool
+}
+
+// pathMarks adds the marks a path sets: no failed validity test past a check, no other error past a denied one.
 func (a *analyzer) pathMarks(q state, names map[string]bool, s ast.Stmt, body []ast.Stmt) string {
-	if q.vf {
-		return q.ei
-	}
-	if q.vv {
-		some := map[string]bool{}
-		for n := range names {
-			if n[0] != '!' {
-				some[n] = true
-			}
+	some := map[string]bool{}
+	for n := range names {
+		if (n[0] == '!' && !q.vv && !(q.vs && soft(n))) || (n[0] != '!' && !q.vf) {
+			some[n] = true
 		}
-		names = some
 	}
-	return a.mark(q.ei, names, s, body)
+	return a.mark(q.ei, some, s, body)
 }
 
 // nilLeaf: e being truth shows that name is nil.
@@ -673,10 +806,18 @@ func (a *analyzer) clears(m errMark, cond ast.Expr, truth, denied bool) bool {
 		}
 		return a.shows(cond, truth, valid, nil) || a.shows(cond, truth, a.nilLeaf(m.name), nil) || (denied && !truth && a.emptyTest(cond, m.fresh))
 	}
-	if a.shows(cond, truth, func(e ast.Expr, value bool) bool { // another credential test that holds
-		if kind == '!' && a.held(e, value) {
-			return true
+	if kind == '!' {
+		key := clearKey{soft(m.name), cond, truth}
+		if _, ok := a.clearMemo[key]; !ok {
+			if key.soft {
+				a.clearMemo[key] = a.found1(cond, truth)
+			} else {
+				a.clearMemo[key] = a.checked1(cond, truth)
+			}
 		}
+		return a.clearMemo[key]
+	}
+	if a.shows(cond, truth, func(e ast.Expr, value bool) bool { // another credential test that holds
 		if text, _, ok := a.validLeaf(e); ok {
 			return a.held(e, value) && (kind != '?' || text == m.name[1:] || mentions(m.fresh, e))
 		}
@@ -690,7 +831,7 @@ func (a *analyzer) clears(m errMark, cond ast.Expr, truth, denied bool) bool {
 			}
 		}
 		return false
-	}, map[string]bool{}) {
+	}, follow{}) {
 		return true
 	}
 	if kind != '~' || !mentions(m.fresh, cond) {
