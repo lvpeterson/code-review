@@ -30,7 +30,7 @@ from core.base import BaseFrameworkAnalyzer
 from core.models import Finding, Route, ScanResult
 from core.paths import extract_path_param_names, join_path_segments
 from core.registry import register
-from languages.python._app_index import build_app_object_index
+from languages.python._app_index import AppIndex
 from languages.python._ast_utils import (
     dotted_name,
     literal,
@@ -742,18 +742,18 @@ def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
     project = get_project(target_path)
     reg = _collect(project)
     ctx.update(project=project, reg=reg)
-    app_index = build_app_object_index(target_path)
+    app_index = AppIndex(project)
     pending: list[_Pending] = []
 
     for mod in project.iter_modules(include_tests=True):
         tree = mod.pf.tree
         mock_names = mock_import_names(tree)
 
-        def skip(owner_dotted: str) -> bool:
+        def skip(owner_dotted: str, module: str = mod.name) -> bool:
             # `@patch(...)` parses like a route decorator; and an object proven to be a
             # Flask app is not ours. An unresolved object stays claimed.
             base = owner_dotted.split(".", 1)[0]
-            return base in mock_names or app_index.get(base) == "flask"
+            return base in mock_names or app_index.foreign(module, owner_dotted, "fastapi")
 
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -762,7 +762,7 @@ def _find_routes(target_path, infos: dict, ctx: dict) -> list[Route]:
                                for info in [_route_deco(project, mod.name, d)] if info is not None]
                 skip_ids = {id(d.node) for d, _ in route_decos}
                 for deco, (owner_dotted, kind, owner_mod) in route_decos:
-                    if skip(owner_dotted):
+                    if skip(owner_dotted, owner_mod):
                         continue
                     owner = _key(project, owner_mod, owner_dotted)
                     pos = next(j for j, d in enumerate(decorators) if d is deco)

@@ -25,7 +25,7 @@ from checks.py.rules_taint import route_findings
 from checks.py.project import Symbol, get_project
 from checks.py.surface import HTTP_METHODS, return_kind
 from core.registry import register
-from languages.python._app_index import build_app_object_index
+from languages.python._app_index import AppIndex
 from languages.python._ast_utils import (
     dotted_name,
     literal,
@@ -694,7 +694,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
     infos = infos if infos is not None else {}
     if ctx is not None:
         ctx.update(project=project, reg=reg, route_mods={})
-    app_index = build_app_object_index(target_path)
+    app_index = AppIndex(project)
     routes: list[Route] = []
 
     for mod in project.iter_modules(include_tests=True):
@@ -707,7 +707,7 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
             # drop anything bound to unittest.mock. The FastAPI veto needs
             # positive proof the object is not Flask; unresolved stays claimed.
             base = owner_dotted.split(".", 1)[0]
-            return base in mock_names or app_index.get(base) == "fastapi"
+            return base in mock_names or app_index.foreign(mod.name, owner_dotted, "flask")
 
         def add(route: Route) -> None:
             found.append((route.line, len(found), route))
