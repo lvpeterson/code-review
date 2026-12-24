@@ -745,10 +745,37 @@ class _Regex:
                     return True
         return False
 
+    def redundant(self, seq, repeated: bool = False) -> bool:
+        """Inside an unbounded repeat: two equal alternatives, or two unbounded repeats of the same
+        class side by side. One string then has several readings, which `walk` does not see."""
+        def flat(part):
+            for op, arg in part:
+                if op is _sre.SUBPATTERN:
+                    yield from flat(arg[3])
+                else:
+                    yield op, arg
+
+        before = None  # the class of the unbounded repeat just passed
+        for op, arg in flat(seq):
+            self.spend()
+            unbounded = str(arg[2]) if op in _REPEATS and arg[1] >= _BIG else None
+            if repeated and unbounded is not None and unbounded == before:
+                return True
+            before = unbounded
+            if op in _REPEATS:
+                if self.redundant(arg[2], repeated or unbounded is not None):
+                    return True
+            elif op is _sre.BRANCH:
+                if repeated and len({str(list(b)) for b in arg[1]}) < len(arg[1]):
+                    return True
+                if any(self.redundant(b, repeated) for b in arg[1]):
+                    return True
+        return False
+
     def judge(self):
         """True, False, or LOW. The lenient walk only ever lowers a True; it never clears."""
         if not self.walk(self.tree):
-            return False
+            return LOW if self.redundant(self.tree) else False
         self.budget = _BUDGET
         try:
             return True if self.walk(self.tree, lenient=True) else LOW
@@ -767,7 +794,8 @@ def _disjoint(sets: list) -> bool:
 
 def catastrophic(pattern, flags: int = 0):
     """True when the pattern has a nested quantifier that can backtrack exponentially; LOW when the
-    only ambiguity is a repeated alternation whose alternatives start differently; None when it
+    only ambiguity is a repeated alternation whose alternatives start differently, or a repeated
+    group with duplicate alternatives or side-by-side repeats of one class; None when it
     cannot be judged (too large to analyse). Parsed only, never run."""
     if isinstance(pattern, bytes):
         pattern = pattern.decode("latin-1")

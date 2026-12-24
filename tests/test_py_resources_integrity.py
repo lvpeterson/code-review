@@ -781,3 +781,18 @@ def test_dynamic_import_of_own_name(tmp_path, source, want):
 def test_import_of_request_data_still_reported(tmp_path):
     body = "importlib.import_module(request.args['m'])"
     assert view(tmp_path, body, "PY-INJ-001", "import importlib\n")
+
+
+# -- duplicate alternatives and side-by-side repeats are never clean -------------
+
+
+@pytest.mark.parametrize("pattern", [r"^(a|a)*$", r"^(?:[a]|a)*$", r"^(?:ab|cd|ab)+$", r"^(?:,\s*\s*)*$",
+                                     r"(?:x\d*\d*)*", r"^(?:x(?:\d+\d+))*$"])
+def test_redos_duplicated_readings_are_review(pattern):
+    assert R.catastrophic(pattern) is not False
+
+
+@pytest.mark.parametrize("pattern", [r"^(a|b)*$", r"^(?:a|a)$", r"^\s*\s*x$", r"^(?:,\d*\s*)*$",
+                                     r"^(?:foo|foobar;)*$"])
+def test_redos_distinct_readings_stay_clean(pattern):
+    assert R.catastrophic(pattern) is False
