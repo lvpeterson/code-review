@@ -722,9 +722,9 @@ def _find_routes(target_path, infos: Optional[dict] = None, ctx: Optional[dict] 
                                    else d.name in _ROUTE_DECORATOR_METHODS)
                 ]
                 for deco in route_decos:
-                    if skip(deco.dotted):
-                        continue
                     owner_dotted = deco.dotted.rpartition(".")[0] or deco.dotted
+                    if skip(owner_dotted):
+                        continue
                     owner_key = _key(project, mod.name, owner_dotted)
                     owner = reg.objs.get(owner_key)
                     prefixes = _prefixes(reg, owner_key) or [""]

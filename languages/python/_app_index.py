@@ -27,7 +27,9 @@ _CONSTRUCTORS = {
     "FastAPI": "fastapi",
     "APIRouter": "fastapi",
 }
-_PACKAGES = {"flask": "flask", "apiflask": "flask", "fastapi": "fastapi"}
+# The framework packages themselves: an extension (flask_sqlalchemy, flask_cors) is also used
+# outside its framework, so importing one says nothing about who builds an app.
+_PACKAGES = {"flask": "flask", "apiflask": "flask", "fastapi": "fastapi", "starlette": "fastapi"}
 
 
 def _imported_frameworks(tree: ast.AST) -> set:
@@ -40,7 +42,7 @@ def _imported_frameworks(tree: ast.AST) -> set:
         else:
             continue
         for name in modules:
-            top = name.split(".")[0].split("_")[0]  # flask_restx -> flask
+            top = name.split(".")[0]
             if top in _PACKAGES:
                 out.add(_PACKAGES[top])
     return out
@@ -69,9 +71,9 @@ class AppIndex:
     def foreign(self, module: str, owner: str, mine: str) -> bool:
         """True only on positive proof that `owner`, as used in `module`, is not `mine`: the
         object is built by the other framework, or (nothing says how it is built: a factory, a
-        parameter) the module imports the other framework and not this one. Otherwise the route
-        is claimed -- vetoing an unresolved object would silently drop real routes."""
+        parameter) the module using it, together with the module an imported object comes from,
+        imports the other framework and not this one. Otherwise the route is claimed -- vetoing an unresolved object would silently drop real routes."""
         sym = self.project.resolve(module, owner)
         key = (sym.module, sym.qualname) if sym is not None and sym.kind == "assign" else (module, owner)
-        built = self.objects.get(key) or self.imports.get(module, set())
+        built = self.objects.get(key) or (self.imports.get(module, set()) | self.imports.get(key[0], set()))
         return bool(built) and mine not in built
