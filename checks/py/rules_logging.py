@@ -203,8 +203,10 @@ class _Args:
                 return True
             if n.id in self.seen:
                 return False
-            self.seen.add(n.id)
-            return any(v is not None and self.bad(v) for v in _tree(self.project, self.module).bindings(n))
+            self.seen.add(n.id)  # recursion guard only: the same name may be logged again
+            found = any(v is not None and self.bad(v) for v in _tree(self.project, self.module).bindings(n))
+            self.seen.discard(n.id)
+            return found
         if isinstance(n, ast.Attribute):
             if n.attr in _REQUEST_ATTRS | {"__dict__"} and _is_request(self.project, self.module, n.value):
                 return True

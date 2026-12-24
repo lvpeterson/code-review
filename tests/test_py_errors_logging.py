@@ -905,3 +905,23 @@ def test_500_link_chain_scans(tmp_path, statement):
         assert _ids(out, "PY-ERR-001")
     if statement.startswith("logger"):
         assert _ids(out, "PY-LOG-002")
+
+
+# -- fix round 2: a name followed once is still judged when it is logged again ---------------------
+
+
+@pytest.mark.parametrize("pre,args", [
+    ("data = request.get_json()", "'user %s payload %s', data.get('id'), data"),
+    ("h = request.headers", "'%s %s', h.get('Host'), h"),
+    ("x = request.json", "x.id, x"),
+    ("x = request.json", "x['id'], x"),
+    ("x = request.json", "f\"{x.get('id')} {x}\""),
+])
+def test_name_logged_after_a_member_of_it(tmp_path, pre, args):
+    hits = _ids(_flask(tmp_path, _route(f"{pre}\nlogger.info({args})\nreturn 'x'\n")), "PY-LOG-002")
+    assert [f.severity for f in hits] == ["medium"]
+
+
+def test_self_referring_name_is_not_followed_forever(tmp_path):
+    src = _route("x = 'a'\ny = x + x\nx = y + y\nlogger.info('%s %s', x, x)\nreturn 'x'\n")
+    assert not _ids(_flask(tmp_path, src), "PY-LOG-002")
