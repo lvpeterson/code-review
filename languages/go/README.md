@@ -621,7 +621,7 @@ vocabulary later rules reuse.
   - silent: a parse or session error assigned to `_`; `nil != err`; a branch of `errors.Is` or `errors.As`, in an
     `if` or a `switch` case, that only logs (also when another branch denies); a switch on a value made from the error (`switch err != nil { case true: }`,
     `switch status.Code(err)`); an error of another name (`failure != nil`), a looked-up user (`user == nil`) or `ok` (`case false:`)
-    in a `switch` that only logs; an `else if err != nil`
+    in a `switch` that only logs; the same for an all-lowercase name that only starts with `err` (`errtoken`) or ends in `errs` (`jwterrs`); an `else if err != nil`
     that only logs after a branch with its own `err := ...`; a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
     name after a header check.
   - verify by hand (medium): an `if` or `switch` that only logs the error, followed by a check that does deny it.
