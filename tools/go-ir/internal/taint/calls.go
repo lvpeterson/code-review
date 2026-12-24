@@ -453,6 +453,9 @@ func (c *substCtx) subst(ls *LabelSet) *LabelSet {
 		c.group()
 		depth := maxDepth - steps(g.path)
 		for _, l := range groups[g] {
+			if l.Origin.Index >= len(c.exp) {
+				continue
+			}
 			n := c.added(l)
 			for _, pm := range c.read(l.Origin.Index, l.Origin.Sub, depth) {
 				if c.offer(pm, n) {

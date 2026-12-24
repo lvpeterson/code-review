@@ -146,3 +146,66 @@ func TestSkippedRoundsLoseNothing(t *testing.T) {
 		}
 	}
 }
+
+const byNameHead = `package byname
+
+import (
+	"net/http"
+
+	"gopkg.in/yaml.v3"
+)
+
+type Repo interface{ FindByID(id string) }
+
+var repo Repo
+var g string
+`
+
+// A repository call is matched by name, so its flows are always via unknown. Which of two ways to it is kept must
+// not depend on which comes last: the one that does not go through a package read from a stub wins.
+func TestRepositoryFlowKeepsTheBetterWay(t *testing.T) {
+	for name, body := range map[string]string{
+		"oneCall": `
+type T struct{ A, B, C string }
+
+func use(t T) { repo.FindByID(t.A + t.B + t.C) }
+
+func H(w http.ResponseWriter, r *http.Request) {
+	s := r.FormValue("id")
+	var t T
+	t.A = s
+	b, _ := yaml.Marshal(s)
+	t.B = string(b)
+	t.C = s
+	use(t)
+}
+`,
+		"rounds": `
+func get(r *http.Request) string { return r.FormValue("id") }
+
+func use(id string) {
+	var local Repo
+	local.FindByID(id)
+}
+
+func AStub(w http.ResponseWriter, r *http.Request) {
+	println(g)
+	b, _ := yaml.Marshal(get(r))
+	use(string(b))
+}
+
+func BPlain(w http.ResponseWriter, r *http.Request) { use(get(r)) }
+
+func Zset(w http.ResponseWriter, r *http.Request) { g = r.FormValue("x") }
+`,
+	} {
+		l := buildModule(t, "byname", map[string]string{"go.mod": "module example.test/byname\n\ngo 1.26\n",
+			"byname.go": byNameHead + body}, Budget{})
+		if len(l.res.ObjectFlows) != 1 {
+			t.Fatalf("%s: %d object flows", name, len(l.res.ObjectFlows))
+		}
+		if f := l.res.ObjectFlows[0]; f.Resolution != "type" || !f.ViaUnknown {
+			t.Errorf("%s: resolution %s, via unknown %v, hops %v", name, f.Resolution, f.ViaUnknown, hopStrings(f))
+		}
+	}
+}

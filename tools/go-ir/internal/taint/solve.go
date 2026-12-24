@@ -840,7 +840,7 @@ func (w *world) betterFlow(l *Label, n int, pt *SinkPoint) bool {
 	switch {
 	case old == nil:
 		return true
-	case old.ViaUnknown != l.ViaUnknown:
+	case old.ViaUnknown != (l.ViaUnknown || pt.ByName): // as addFlow records it
 		return old.ViaUnknown
 	case (old.Resolution == "name") != (l.Stub || pt.Stub):
 		return old.Resolution == "name"
