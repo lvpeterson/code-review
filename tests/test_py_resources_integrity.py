@@ -737,8 +737,8 @@ def test_redos_analysis_cost(pattern):
     ("import importlib\nimportlib.import_module(__name__ + '.signals')\n", "no"),
     ("import importlib\nimportlib.import_module(f'{__package__}.x')\n", "no"),
     ("import importlib\nimportlib.import_module(__package__)\n", "no"),
-    ("import importlib\nn = load()\nimportlib.import_module(f'{__name__}.{n}')\n", "REVIEW"),
-    ("import importlib\nn = load()\nimportlib.import_module(__name__ + n)\n", "REVIEW"),
+    ("import importlib\nfrom django.conf import settings\nimportlib.import_module(f'{__name__}.{settings.P}')\n", "REVIEW"),
+    ("import importlib\nfrom django.conf import settings\nimportlib.import_module(__name__ + settings.P)\n", "REVIEW"),
 ])
 def test_dynamic_import_of_own_name(tmp_path, source, want):
     assert verdict(lib(tmp_path, source, "PY-INT-002")) == want
