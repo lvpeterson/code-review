@@ -666,8 +666,12 @@ class _Writes:
         if not any(REQ in self.marks(frame, a) for a in passed):
             return []
         found = _Types(self.project, self.flow).of(frame, func.value)
+        held = {i for _k, i, _g in found if i is not None and i.kind != "pydantic"}
+        if not held and dotted(func.value) in _USER_ROOTS:  # the signed-in user is a loaded model too
+            held = {i for i in models(self.project).values()
+                    if i.kind != "pydantic" and find_method(self.project, i.sym, func.attr) is not None}
         out: list = []
-        for info in {i for _k, i, _g in found if i is not None and i.kind != "pydantic"}:
+        for info in sorted(held, key=lambda i: (i.sym.module, i.sym.qualname)):
             method = find_method(self.project, info.sym, func.attr)
             if method is not None and isinstance(method.node, _FUNC):
                 out += _MethodWrites(self, frame, call, method).writes_in()
@@ -2042,8 +2046,10 @@ def _dump_exposure(project: PyProject, found: _Found, route, types: _Types) -> N
                    if k.arg == "initial" for x in ast.walk(k.value)}
         counted = {id(x) for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
                    and n.func.attr in ("count", "exists", "aggregate") for x in ast.walk(n.func.value)}
+        counted |= {id(x) for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                    and n.func.id == "len" for a in n.args for x in ast.walk(a)}
         for n in ast.walk(fn):
-            if isinstance(n, ast.Call) and id(n) in answered:
+            if isinstance(n, ast.Call) and id(n) in answered and id(n) not in counted:
                 sent = types._method(frame, n)
                 if sent:
                     _expose(found, route, frame.fn.module, n, sent, "a model method's result is returned")

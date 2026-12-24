@@ -939,3 +939,12 @@ def test_serializer_save_with_server_values_is_clean(tmp_path):
 ])
 def test_returned_values_rows(tmp_path, line, wanted):
     _expect(tmp_path, "django", _dj_read(f"def h(request):\n    {line}\n"), EXPOSE, *wanted)
+
+
+def test_model_method_on_current_user(tmp_path):
+    _expect(tmp_path, "flask", _method("current_user.update_from(request.form)\nreturn 'ok'"), MASS, HIGH)
+
+
+def test_counted_method_result_is_not_returned(tmp_path):
+    body = "return User.query.filter_by(user=self.id).all()"
+    _expect(tmp_path, "flask", _returns_to_dict(body, "return jsonify(n=len(u.to_dict()))"), EXPOSE)
