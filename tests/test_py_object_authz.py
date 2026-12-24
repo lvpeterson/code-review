@@ -1070,3 +1070,34 @@ def test_lambda_insert_or_conditional_write_is_clean(tmp_path, call):
 def test_lambda_access_the_condition_does_not_scope_is_review(tmp_path, call):
     f = _authz(run(tmp_path, _lambda(_SUB_BODY + call + "\nreturn {'statusCode': 204}"), "lambda"))
     assert [x.confidence for x in f] == ["REVIEW"]
+
+
+# -- fix round 2: the login skip needs a named column on an identity model --------
+
+
+@pytest.mark.parametrize("body,params", [
+    ("return jsonify(Order.query.get(token).to_dict())", "token"),
+    ("return jsonify(db.session.get(Order, token).to_dict())", "token"),
+    ("return jsonify(Order.query.get_or_404(access_token).to_dict())", "access_token"),
+    ("return jsonify(User.query.get(token).to_dict())", "token"),
+    ("return jsonify(db.session.get(User, token).to_dict())", "token"),
+    ("return jsonify(Order.query.filter_by(code=code).first().to_dict())", "code"),
+    ("return jsonify(Order.query.filter(Order.token == token).first().to_dict())", "token"),
+    ("return jsonify(Order.query.filter_by(email=email).first().to_dict())", "email"),
+], ids=["get", "session_get", "get_or_404", "user_get", "user_session_get", "code", "token_column",
+        "email_of_an_order"])
+def test_open_positional_or_non_identity_lookups_are_reported(tmp_path, body, params):
+    f = _check(tmp_path, "flask", _flask(body, path=f"/o/<{params}>", params=params, decorator="",
+                                         extra="from models import User\n"))
+    assert [(x.severity, x.confidence) for x in _authz(f)] == [("low", "REVIEW")]
+
+
+@pytest.mark.parametrize("load", [
+    "u = User.query.filter(User.email == email).first()",
+    "u = User.query.filter_by(reset_token=email).first()",
+    "u = db.session.query(User).filter(func.lower(User.email) == email.lower()).first()",
+], ids=["compare", "reset_column", "lowered"])
+def test_named_login_column_on_an_identity_model_stays_clean(tmp_path, load):
+    _clean(tmp_path, "flask", _flask(f"{load}\nreturn jsonify(ok=bool(u))", path="/login/<email>",
+                                     params="email", decorator="",
+                                     extra="from models import User\nfrom sqlalchemy import func\n"))

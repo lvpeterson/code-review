@@ -1336,8 +1336,10 @@ class _Run:
             self._judging.discard(site.id)
 
     def login_lookup(self, site) -> bool:
-        """Every value the client puts in this key is a login or reset credential."""
-        if site.implicit or not site.param_names or not all(map(_is_login_name, site.param_names)):
+        """Every value the client puts in this key is a login or reset credential, matched against
+        a named column of a user or account model."""
+        if site.implicit or not site.param_names or not all(map(_is_login_name, site.param_names)) \
+                or not {s.lower() for s in pyauth._NAME_SEGMENT.findall(site.model)} & _IDENTITY_MODELS:
             return False
         self.mark = f"load:{site.id}"
         frame = site.frame
@@ -1347,13 +1349,16 @@ class _Run:
                 continue
             columns = [k.arg for k in n.keywords if k.arg not in _NOT_KEY_KW]
             for a in n.args:
-                if isinstance(a, ast.Starred):
-                    return False
                 if isinstance(a, ast.Dict):
                     columns += [k.value if isinstance(k, ast.Constant) else None for k in a.keys]
                 elif isinstance(a, ast.Compare):
-                    columns += [x.attr for x in [a.left, *a.comparators] if isinstance(x, ast.Attribute)
-                                and self.flow.engine._is_model(frame, x.value)]
+                    sides = [x.args[0] if isinstance(x, ast.Call) and _leaf(x) in ("lower", "upper")
+                             and len(x.args) == 1 else x for x in [a.left, *a.comparators]]
+                    found = [x.attr for x in sides if isinstance(x, ast.Attribute)
+                             and self.flow.engine._is_model(frame, x.value)]
+                    columns += found or [None]
+                elif not self.flow.engine._is_model(frame, a):
+                    return False  # a positional key: `get(token)` is matched against the primary key
             # The column it is matched against says what it is: `filter_by(id=token)` is not a login.
             if not all(isinstance(c, str) and _is_login_name(c) for c in columns):
                 return False
