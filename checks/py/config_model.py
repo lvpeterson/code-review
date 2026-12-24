@@ -53,7 +53,7 @@ _SAFE_CALLS = frozenset({"dict", "len", "list", "tuple", "set", "frozenset", "so
 _UPPER_WORD = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9_]*(?![A-Za-z0-9_])")
 _SETTINGS_INJECTORS = ("split_settings.", "django_heroku.")
 _CURRENT_APP = frozenset({"flask.current_app", "flask.globals.current_app"})
-_FLASK_CTORS = frozenset({"flask.Flask", "flask.app.Flask"})
+_FLASK_CTORS = frozenset({"flask.Flask", "flask.app.Flask", "apiflask.APIFlask"})
 _ASGI_CTORS = {"fastapi.FastAPI": "fastapi", "fastapi.applications.FastAPI": "fastapi",
                "starlette.applications.Starlette": "starlette"}
 _STARLETTE_POS = ("debug", "routes", "middleware", "exception_handlers", "on_startup", "on_shutdown", "lifespan")
@@ -3514,6 +3514,8 @@ class _Walk(_Ev):
             return bad or (in_lambda and not (cfg and called and p.attr in _CFG_READS))
         if isinstance(p, ast.Subscript) and p.value is n:
             return not cfg or (in_lambda and not isinstance(p.ctx, ast.Load))
+        if cfg and isinstance(p, ast.AugAssign) and p.target is n and isinstance(p.op, ast.BitOr):
+            return False  # `app.config |= {...}`, read by `_attr_store`
         if in_lambda:
             return True
         if isinstance(p, ast.keyword):
@@ -3775,6 +3777,13 @@ class _Walk(_Ev):
             return
         if app.kind != "flask":
             app.kwargs["debug"] = val  # the only property an ASGI app maps onto a constructor argument
+        elif attr == "config" and isinstance(st, ast.AugAssign) and isinstance(st.op, ast.BitOr):
+            pairs = self._pairs_of(st.value, st)  # `app.config |= {...}` is an update
+            if pairs is None:
+                self._opaque(app, st.value)
+            else:
+                for k, x in pairs:
+                    self._cfg_set(app, k, x)
         elif attr == "config":
             app.complete = False
         else:

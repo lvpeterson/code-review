@@ -33,7 +33,7 @@ from core.fsutil import iter_files, read_text_safe
 _MAX_AGE = 2592000
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _REGEX_CHARS = "*\\]?$^[]()"  # what flask-cors takes as the sign that an origin string is a pattern
-_COOKIE_NAME = re.compile(r"(?i)sess|token|auth|jwt|sid|remember")
+_COOKIE_NAME = re.compile(r"(?i)sess|token|auth|jwt|remember")  # and `sid` as a whole word: not `sidebar`
 _SENSITIVE = frozenset({"reset", "resets", "forgot", "forgotten", "invite", "invites", "invitation",
                         "verify", "verification"})
 _WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
@@ -1142,6 +1142,27 @@ def _code_finding(rid: str, severity: str, review: bool, title: str, desc: str, 
                       confidence="REVIEW" if review else None)
 
 
+def _sensitive_cookie(name: str) -> bool:
+    return bool(_COOKIE_NAME.search(name)) or any(w.lower() == "sid" for w in _WORDS.findall(name))
+
+
+def _deletes(project: PyProject, site, opts: dict, splat: bool) -> bool:
+    """`set_cookie` with max_age=0, or expires=0 and no max_age, removes the cookie."""
+    args = site.call.args
+    if splat or any(isinstance(a, ast.Starred) for a in args):
+        return False
+
+    def zero(pair) -> bool:
+        v = _read(project, pair)
+        return v.state == "const" and v.value == 0 and v.value is not False
+
+    age = opts.get("max_age") or ((site.module, args[2]) if len(args) > 2 else None)
+    if age is not None and not (isinstance(age[1], ast.Constant) and age[1].value is None):
+        return zero(age)
+    expires = opts.get("expires") or ((site.module, args[3]) if len(args) > 3 else None)
+    return expires is not None and zero(expires)
+
+
 def cookie_calls(project: PyProject) -> list:
     out: list = []
     title = "A session or token cookie is set without Secure and HttpOnly"
@@ -1155,6 +1176,8 @@ def cookie_calls(project: PyProject) -> list:
         if _guarded(project, s, every):
             continue
         opts, splat = _call_opts(s)
+        if leaf == "set_cookie" and _deletes(project, s, opts, splat):
+            continue
         args = s.call.args
         starred = any(isinstance(a, ast.Starred) for a in args)
         flags: dict = {}
@@ -1177,7 +1200,7 @@ def cookie_calls(project: PyProject) -> list:
         pair = opts.get("key") or ((s.module, args[0]) if args and not starred else None)
         v = _read(project, pair) if pair else None
         name = v.value if v is not None and v.state == "const" and isinstance(v.value, str) else None
-        if name is not None and not _COOKIE_NAME.search(name):
+        if name is not None and not _sensitive_cookie(name):
             continue
         lacking = ", ".join(sorted(k for k, x in flags.items() if x != "on"))
         review = name is None or "off" not in flags.values()

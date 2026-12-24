@@ -603,3 +603,47 @@ def test_file_field_form_from_another_module(tmp_path):
     body = "import forms\n" + VIEW.format("forms.F")
     fs = flask(tmp_path, body, extra={"forms.py": FORM + "class F(FlaskForm):\n    doc = FileField()\n"})
     assert sig(fs, "PY-RES-002") == [MED]
+
+
+@pytest.mark.parametrize("write", ["app.config |= {'DEBUG': True, 'SESSION_COOKIE_HTTPONLY': False}",
+                                   "app.config.update({'DEBUG': True, 'SESSION_COOKIE_HTTPONLY': False})"])
+def test_config_merge_is_read(tmp_path, write):
+    fs = flask(tmp_path, write + "\n")
+    assert sig(fs, "CONFIG-001") == [MED]
+    assert sig(fs, "AUTH-006", "HTTPONLY") == [MED]
+
+
+def test_config_merge_leaves_the_app_readable(tmp_path):
+    fs = flask(tmp_path, "from flask import session\napp.config |= {'SESSION_COOKIE_SAMESITE': 'Lax'}\n")
+    assert sig(fs, "AUTH-006", "SECURE") == [MED]
+
+
+def test_unread_config_merge_is_review(tmp_path):
+    fs = flask(tmp_path, "from flask import session\nfrom x import extra\napp.config |= extra\n")
+    assert sig(fs, "AUTH-006", "SECURE") == [R_LOW]
+
+
+def test_apiflask_is_a_flask_app(tmp_path):
+    head = "from apiflask import APIFlask\nfrom flask import session\napp = APIFlask(__name__)\n"
+    fs = flask(tmp_path, "app.config['DEBUG'] = True\n", head=head)
+    assert sig(fs, "CONFIG-001") == [MED]
+    assert sig(fs, "AUTH-006", "SECURE") == [MED]
+
+
+@pytest.mark.parametrize("call,want", [
+    ("r.set_cookie('session', '', expires=0)", []),
+    ("r.set_cookie('session', '', max_age=0)", []),
+    ("r.set_cookie('session', '', 0)", []),
+    ("r.set_cookie('session', v, max_age=3600, expires=0)", [MED]),
+    ("r.set_cookie('session', v, max_age=flag, expires=0)", [MED]),
+    ("r.set_cookie('sidebar', v)", []),
+    ("r.set_cookie('x-inside', v)", []),
+    ("r.set_cookie('sid', v)", [MED]),
+    ("r.set_cookie('connect.sid', v)", [MED]),
+    ("r.set_cookie('userSid', v)", [MED]),
+    ("r.set_cookie('PHPSESSID', v)", [MED]),
+    ("r.set_cookie('authtoken', v)", [MED]),
+])
+def test_cookie_deletion_and_name_segments(tmp_path, call, want):
+    body = f"from x import flag\ndef f(r, v):\n    {call}\n"
+    assert sig(flask(tmp_path, body), "AUTH-006") == want
