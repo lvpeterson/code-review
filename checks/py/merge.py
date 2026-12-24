@@ -38,7 +38,7 @@ _LMB_WEB = T.lambda_web_rules()  # LMB-001 -> {"CMD-001"}, ...
 # Lambda id -> web ids it replaces on the same file and line. A task adds a pair when it first
 # emits the web id (the tests/owasp_inventory.py counts quoted ids as emitted). None of these is
 # a taint id: taint duplicates are handled by `_drop_lambda_duplicates`.
-LMB_CONFIG: dict = {"LMB-008": {"PY-CRY-006"}}
+LMB_CONFIG: dict = {"LMB-008": {"PY-CRY-006"}, "LMB-010": {"PY-CRY-001", "PY-CRY-002"}}
 
 
 def _drop_lambda_duplicates(py: list) -> None:
@@ -213,6 +213,38 @@ def _collapse_code_duplicates(py: list) -> None:
         r.findings = keep
 
 
+def _collapse_secret_duplicates(py: list) -> None:
+    """The Lambda scan runs the shared secret rules too. Where the code rule reports the same
+    line, its finding stays (it knows dev files and placeholders) and takes the Lambda copy's
+    longer description (deployment context)."""
+    code: dict = {}
+    for r in py:
+        for i, f in enumerate(r.findings):
+            if _is_code_finding(f) and f.check_id.startswith("SECRET-"):
+                code[(f.check_id, _posix(f), f.line)] = (r, i)
+    if not code:
+        return
+    gone: list = []
+    for r in py:
+        for f in r.findings:
+            if _is_rule_finding(f) or not f.check_id.startswith("SECRET-"):
+                continue
+            hit = code.get((f.check_id, _posix(f), f.line))
+            if hit is None:  # a generic hit the code rule raised to "default credential"
+                if f.check_id == "SECRET-005" and ("SECRET-006", _posix(f), f.line) in code:
+                    gone.append(f)
+                continue
+            owner, i = hit
+            mine = owner.findings[i]
+            if f.description.startswith(mine.description) and f.description != mine.description:
+                owner.findings[i] = mine = copy.copy(mine)
+                mine.description = f.description
+            gone.append(f)
+    drop = {id(f) for f in gone}
+    for r in py:
+        r.findings = [f for f in r.findings if id(f) not in drop]
+
+
 def _attribute_code_findings(py: list) -> None:
     """A route-less code finding inside a handler's source range gets that handler's route
     (`pick_route` when several routes share the handler) and its API surface; inside a Lambda
@@ -290,7 +322,7 @@ def _failure_note(py: list) -> None:
 def _rule_steps(py: list) -> None:
     """The rule steps, each guarded on its own: a failing step keeps the findings of the steps
     before it (and of the taint merge) and adds one note."""
-    for step in (_collapse_code_duplicates, _attribute_code_findings, _apply_lmb_precedence, _failure_note):
+    for step in (_collapse_code_duplicates, _collapse_secret_duplicates, _attribute_code_findings, _apply_lmb_precedence, _failure_note):
         snapshot = [list(r.findings) for r in py]
         try:
             step(py)

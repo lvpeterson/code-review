@@ -245,6 +245,7 @@ _add(["LMB-015"], "A02", "A05", "API8")                      # as DNL-CFG-007
 _add(["PY-INJ-001"], "A05", "A03", "API8")
 _add(["PY-SSTI-001"], "A05", "A03", "API8")
 _add(["PY-XSS-001"], "A05", "A03", None)
+_add(["PY-CRY-001", "PY-CRY-002", "PY-CRY-003", "PY-CRY-004", "PY-CRY-005"], "A04", "A02", None)
 _add(["PY-CRY-006"], "A08", "A08", "API10", "always")
 _add(["PY-AUTHZ-004"], "A01", "A01", "API5")
 _add(["PY-INJ-002", "PY-INJ-003", "PY-INJ-004"], "A05", "A03", "API8")
