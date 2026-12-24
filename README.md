@@ -321,7 +321,7 @@ javascript/hono, go (gin, echo, fiber, grpc), dotnet). dotnet_legacy has its own
 <!-- owasp-coverage:start -->
 | Family | Rules | Web 2025 covered | Web 2025 gaps | API 2023 covered | API 2023 gaps |
 |---|---|---|---|---|---|
-| python | 74 | A01 A02 A04 A05 A06 A07 A08 A09 A10 | A03 | API1 API2 API4 API5 API7 API8 API10 | API3 API6 API9 |
+| python | 75 | A01 A02 A04 A05 A06 A07 A08 A09 A10 | A03 | API1 API2 API4 API5 API7 API8 API10 | API3 API6 API9 |
 | java | 21 | A01 A02 A03 A05 A06 A07 A08 | A04 A09 A10 | API1 API2 API3 API5 API7 API8 API9 | API4 API6 API10 |
 | javascript | 7 | A01 A02 A05 | A03 A04 A06 A07 A08 A09 A10 | API1 API5 API7 API8 | API2 API3 API4 API6 API9 API10 |
 | go | 68 | A01 A02 A03 A04 A05 A06 A07 A08 A09 A10 | none | API1 API2 API3 API4 API5 API6 API7 API8 API9 API10 | none |

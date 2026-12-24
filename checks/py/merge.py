@@ -323,6 +323,36 @@ def _apply_lmb_precedence(py: list) -> None:
         r.findings = [f for f in out if id(f) not in gone]
 
 
+def _one_object_finding(py: list) -> None:
+    """One PY-AUTHZ-001 per load site. The web finding wins over the Lambda one (spec decision
+    5) and takes its severity and certainty where higher; web findings of several analyzers
+    are merged, with every caller listed."""
+    groups: dict = {}
+    for r in sorted(py, key=lambda r: _order(r.framework)):
+        for f in r.findings:
+            col = getattr(f, "_authz_col", None)
+            if col is not None:
+                groups.setdefault((_posix(f), f.line, col), []).append(f)
+    replace: dict = {}
+    gone: set = set()
+    for members in groups.values():
+        if len(members) == 1:
+            continue
+        web = [f for f in members if not getattr(f, "_lambda_rule", False)]
+        kept = web or members
+        sure = [f for f in members if f.confidence is None]
+        best = copy.copy(next((f for f in kept if f.confidence is None), kept[0]))
+        best.severity = max((f.severity for f in (sure or members)), key=lambda x: _SEVERITY.get(x, 0))
+        if sure and best.confidence is not None:
+            best.confidence, best.title = None, sure[0].title
+        callers = list(dict.fromkeys(c for f in members for c in f._authz_callers))
+        best.description = with_callers((sure[0] if sure else best)._authz_base, callers)
+        replace[id(kept[0])] = best
+        gone |= {id(f) for f in members if f is not kept[0]}
+    for r in py:
+        r.findings = [replace.get(id(f), f) for f in r.findings if id(f) not in gone]
+
+
 def _failure_note(py: list) -> None:
     """The failed-rule note, once, on the owner's result. Every analyzer of a scan shares the
     cached project of its root, so the failures of all rule kinds are read from there; any
@@ -344,7 +374,7 @@ def _failure_note(py: list) -> None:
 def _rule_steps(py: list) -> None:
     """The rule steps, each guarded on its own: a failing step keeps the findings of the steps
     before it (and of the taint merge) and adds one note."""
-    for step in (_collapse_code_duplicates, _collapse_secret_duplicates, _attribute_code_findings, _apply_lmb_precedence, _failure_note):
+    for step in (_collapse_code_duplicates, _collapse_secret_duplicates, _attribute_code_findings, _apply_lmb_precedence, _one_object_finding, _failure_note):
         snapshot = [list(r.findings) for r in py]
         try:
             step(py)

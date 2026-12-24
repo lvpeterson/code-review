@@ -11,7 +11,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-from checks import idor as idor_checks
 from core.base import BaseFrameworkAnalyzer
 from core.bodyscan import extract_request_field_names
 from core.models import Finding, Route, ScanResult
@@ -853,7 +852,6 @@ class FlaskAnalyzer(BaseFrameworkAnalyzer):
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
         seen_guards = self._resolve_auth(routes)
         findings: list[Finding] = []
-        findings += idor_checks.check_id_param_routes(routes)
         findings += pyauth.missing_auth_findings(routes)
         project = self._ctx.get("project") or get_project(self.target_path)
         findings += pyauth.never_denies_findings(seen_guards, project)

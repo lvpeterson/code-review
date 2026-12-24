@@ -16,7 +16,6 @@ from __future__ import annotations
 import ast
 from typing import Optional
 
-from checks import idor as idor_checks
 from checks.py import auth as pyauth
 from checks.py.callgraph import class_bases, find_method
 from checks.py.entry import handler_ref
@@ -608,6 +607,8 @@ class DjangoAnalyzer(BaseFrameworkAnalyzer):
             res = resolver.resolve(route, self._infos.get(id(route)))
             result = pyauth.decide(res.guards, resolver.globals_for(route, res))
             pyauth.apply(route, result)
+            # The object-level rule reads the permission classes and role guards of each route.
+            get_project(self.target_path).__dict__.setdefault("_route_guards", {})[id(route)] = (route, result.guards)
             if res.public or res.permit_all:
                 route.explicit_access = "PermitAll"
             out += result.guards
@@ -616,7 +617,6 @@ class DjangoAnalyzer(BaseFrameworkAnalyzer):
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
         guards = self._resolve_auth(routes)
         findings: list[Finding] = []
-        findings += idor_checks.check_id_param_routes(routes)
         findings += pyauth.missing_auth_findings(routes)
         project = get_project(self.target_path)
         findings += pyauth.never_denies_findings(guards, project)

@@ -1,0 +1,1289 @@
+"""Object-level authorization (BOLA / IDOR): PY-AUTHZ-001 and the IDOR-001 fallback.
+
+  object_authz          (project, routes, framework) -> PY-AUTHZ-001 and IDOR-001
+  lambda_object_authz   (project, entry_points)      -> PY-AUTHZ-001
+
+A load is "owned" only on positive evidence about that load or the object it returned: a
+scoped query, a comparison of the object with the current user that gates every use of it,
+a DRF object permission, or a project helper doing one of these. Evidence that cannot be
+read is "unclear" (REVIEW); everything else is "unowned". `valueflow` supplies who is the
+user and which value is which loaded object; the structure of the code is checked here.
+"""
+from __future__ import annotations
+
+import ast
+import builtins
+from typing import Optional
+
+from checks import idor as idor_checks
+from checks.py import auth as pyauth
+from checks.py import entry as pyentry
+from checks.py import rulebase
+from checks.py import valueflow as vf
+from checks.py.callgraph import class_bases, find_method
+from checks.py.guards import _suppresses
+from checks.py.lambda_util import dotted
+from checks.py.project import PyProject, Symbol
+from checks.py.rulebase import py_finding
+from checks.py.rules_taint import _is_test_module, caller_text, dedupe_routes, pick_route, with_callers
+from core.models import Finding
+from core.paths import extract_path_param_names
+
+RULE = "PY-AUTHZ-001"
+OWNED, UNCLEAR, UNOWNED = "owned", "unclear", "unowned"
+YES, MAYBE = "yes", "unclear"
+USER, UNSURE, REQ, OBJ = vf.USER, vf.USER_UNSURE, vf.REQUEST, "obj"
+
+_FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
+_MUTATING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_SAFE = frozenset({"GET", "HEAD", "OPTIONS"})
+# Steps of a query chain whose arguments can narrow the rows to the user's own.
+_CONDITION_STEPS = frozenset({
+    "get", "filter", "filter_by", "where", "having", "get_or_404", "get_or_create", "update_or_create",
+    "first_or_404", "one_or_404", "find_one", "get_item", "get_object_or_404", "get_list_or_404",
+    "find_one_and_update", "find_one_and_delete",
+})
+# Attributes that lead from a user object back to every row of a model.
+_UNSCOPING_ATTRS = frozenset({"query", "objects", "__class__", "_default_manager", "_base_manager", "model",
+                              "db", "session"})
+_BAD_LOOKUPS = frozenset({
+    "gt", "gte", "lt", "lte", "ne", "isnull", "contains", "icontains", "startswith", "istartswith",
+    "endswith", "iendswith", "range", "regex", "iregex", "year", "month", "day", "search",
+})
+_NOT_KEY_KW = frozenset({"default", "type", "timeout", "defaults", "description"})
+# Calls on (or with) a loaded object that only read it.
+_READ_CALLS = (vf._QUERY_METHODS | vf._SERIALIZERS | frozenset({
+    "execute", "scalar", "scalars", "fetchone", "fetchall", "mappings", "isinstance", "len", "str",
+    "int", "bool", "repr", "hasattr", "getattr", "type", "id", "get", "items", "keys", "values",
+    "isoformat", "strftime", "lower", "upper", "strip", "split", "format",
+})) - {"delete", "update"}
+_WRITES = frozenset({"save", "delete", "commit", "update_item", "delete_item", "put_item"})
+_ITEM_WRITES = frozenset({"update_item", "delete_item", "put_item"})
+_ROLE_SEGMENTS = frozenset({"admin", "admins", "staff", "superuser", "role", "roles", "scope", "scopes"})
+_PLAIN_PERMS = frozenset({
+    "IsAuthenticated", "IsAdminUser", "AllowAny", "IsAuthenticatedOrReadOnly", "DjangoModelPermissions",
+    "DjangoModelPermissionsOrAnonReadOnly", "TokenHasReadWriteScope", "HasAPIKey",
+})
+_IDENTITY_MODELS = frozenset({"user", "users", "account", "principal", "token", "session", "apikey", "key",
+                              "credential", "member", "identity"})
+_GUARDIAN_LOOKUPS = frozenset({"guardian.shortcuts.get_objects_for_user", "guardian.shortcuts.get_object_or_403",
+                               "guardian.utils.get_object_or_403"})
+_EVENT_TRIGGERS = ("s3 event", "sns", "sqs", "eventbridge", "dynamodb stream", "schedule")
+_HTTP_EVENT_KEYS = frozenset({"headers", "body", "queryStringParameters", "pathParameters", "requestContext",
+                              "httpMethod", "rawPath"})
+
+
+# -- AST helpers -------------------------------------------------------------------
+
+
+class _Shape:
+    """Parents and statement blocks of one function."""
+
+    def __init__(self, fn: ast.AST):
+        self.fn = fn
+        self.parent: dict = {}
+        self.block: dict = {}  # statement id -> (list of statements, index)
+        for node in ast.walk(fn):
+            for _name, value in ast.iter_fields(node):
+                if isinstance(value, list) and value and isinstance(value[0], ast.stmt):
+                    for i, st in enumerate(value):
+                        self.block[id(st)] = (value, i)
+            for child in ast.iter_child_nodes(node):
+                self.parent[id(child)] = node
+
+    def up(self, node):
+        n = self.parent.get(id(node))
+        while n is not None:
+            yield n
+            n = self.parent.get(id(n))
+
+    def statement(self, node):
+        if isinstance(node, ast.stmt):
+            return node
+        return next((n for n in self.up(node) if isinstance(n, ast.stmt)), None)
+
+    def following(self, st) -> list:
+        block, i = self.block.get(id(st), ([], 0))
+        return block[i + 1:]
+
+    def own(self, node) -> bool:
+        """`node` is not inside a nested def or lambda."""
+        for n in self.up(node):
+            if n is self.fn:
+                return True
+            if isinstance(n, _FUNC + (ast.Lambda,)):
+                return False
+        return False
+
+
+def _shape(project: PyProject, fn: ast.AST) -> _Shape:
+    cache = project.__dict__.setdefault("_shapes", {})
+    hit = cache.get(id(fn))
+    if hit is None or hit.fn is not fn:
+        hit = cache[id(fn)] = _Shape(fn)
+    return hit
+
+
+def _walk_all(nodes) -> set:
+    return {id(n) for root in nodes for n in ast.walk(root)}
+
+
+def _leaf(call: ast.Call) -> str:
+    f = call.func
+    return f.attr if isinstance(f, ast.Attribute) else (f.id if isinstance(f, ast.Name) else "")
+
+
+def _strip_await(node):
+    return node.value if isinstance(node, ast.Await) else node
+
+
+def _bindings_of(shape: _Shape, name: str) -> list:
+    """(statement, value) for every plain binding of `name`; None for any other kind of binding."""
+    out: list = []
+    for n in ast.walk(shape.fn):
+        if isinstance(n, ast.Assign):
+            for t in n.targets:
+                if isinstance(t, ast.Name) and t.id == name:
+                    out.append((n, n.value))
+                elif any(isinstance(x, ast.Name) and x.id == name and isinstance(x.ctx, ast.Store)
+                         for x in ast.walk(t)):
+                    out.append((n, None))
+        elif isinstance(n, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and isinstance(n.target, ast.Name) \
+                and n.target.id == name:
+            out.append((n, None if isinstance(n, ast.AugAssign) else n.value))
+    return out
+
+
+# -- evidence contexts -------------------------------------------------------------
+
+
+class _Ctx:
+    """One function body in which ownership evidence is read. `marks(node)` returns a set of
+    OBJ (carries the loaded object), USER, UNSURE and REQ."""
+
+    def __init__(self, project: PyProject, module: str, fn: ast.AST, unsafe_only: bool):
+        self.project, self.module, self.fn = project, module, fn
+        self.shape = _shape(project, fn)
+        self.unsafe_only = unsafe_only  # the route only has mutating methods
+        self.gate_nodes: set = set()    # nodes that are part of a check, not uses of the object
+        self._regions = None
+
+    def marks(self, node) -> frozenset:
+        raise NotImplementedError
+
+    def helper(self, call: ast.Call) -> list:
+        return []
+
+    def is_user(self, node) -> bool:
+        m = self.marks(node)
+        return USER in m and REQ not in m and OBJ not in m
+
+    # -- which object a name stands for ------------------------------------------
+
+    def _values(self, name: str) -> list:
+        """The values `name` is bound to, leaving out constants and rebindings of itself."""
+        return [v for _s, v in _bindings_of(self.shape, name)
+                if not isinstance(v, ast.Constant)
+                and not (v is not None and any(isinstance(x, ast.Name) and x.id == name for x in ast.walk(v)))]
+
+    def stable(self, node) -> bool:
+        """Every name in `node` that carries the object is that object: bound once (names are
+        read flow-insensitively) and not itself looked up from the object's fields."""
+        args = getattr(self.fn, "args", None)
+        params = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs} if args else set()
+        for n in ast.walk(node):
+            if not isinstance(n, ast.Name) or OBJ not in self.marks(n):
+                continue
+            values = self._values(n.id)
+            if len(values) + (n.id in params) > 1:
+                return False
+            for v in values:
+                if v is not None and any(
+                        OBJ in self.marks(a) for c in ast.walk(v) if isinstance(c, ast.Call) and not self.helper(c)
+                        for a in [*c.args, *(k.value for k in c.keywords)]):
+                    return False
+        return True
+
+    def _absent(self, node, polarity: bool) -> bool:
+        """`node` evaluating to `polarity` means there is no object to protect."""
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return self._absent(node.operand, not polarity)
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.comparators[0], ast.Constant) \
+                and node.comparators[0].value is None:
+            want = isinstance(node.ops[0], (ast.Is, ast.Eq))
+            return polarity is want and self._is_object(node.left)
+        return not polarity and self._is_object(node)
+
+    def _is_object(self, node) -> bool:
+        """The loaded object itself, not one of its fields."""
+        return (isinstance(node, ast.Name) and OBJ in self.marks(node) and self.stable(node)
+                and not any(isinstance(v, ast.Attribute) for v in self._values(node.id)))
+
+    # -- conditions ------------------------------------------------------------
+
+    def const(self, node) -> Optional[bool]:
+        """The value of a test that cannot vary on this route."""
+        if isinstance(node, ast.Constant):
+            return bool(node.value)
+        if (self.unsafe_only and isinstance(node, ast.Compare) and len(node.ops) == 1
+                and dotted(node.left).endswith("request.method")):
+            right = node.comparators[0]
+            if dotted(right).rpartition(".")[2] == "SAFE_METHODS":
+                safe = True
+            else:
+                elts = right.elts if isinstance(right, (ast.Tuple, ast.List, ast.Set)) else [right]
+                safe = all(isinstance(e, ast.Constant) and e.value in _SAFE for e in elts)
+            if safe:
+                if isinstance(node.ops[0], (ast.In, ast.Eq)):
+                    return False
+                if isinstance(node.ops[0], (ast.NotIn, ast.NotEq)):
+                    return True
+        return None
+
+    def _constant_name(self, node) -> bool:
+        """A name bound to a literal in the project, or a literal class attribute (an enum)."""
+        name = dotted(node)
+        if not name:
+            return False
+        sym = self.project.resolve(self.module, name)
+        if sym is not None and sym.kind == "assign":
+            return isinstance(getattr(sym.node, "value", None), ast.Constant)
+        head, _, attr = name.rpartition(".")
+        cls = self.project.resolve(self.module, head) if head else None
+        if cls is None or cls.kind != "class":
+            return False
+        return any(isinstance(st, ast.Assign) and isinstance(st.value, ast.Constant)
+                   and any(isinstance(t, ast.Name) and t.id == attr for t in st.targets)
+                   for st in cls.node.body)
+
+    def user_only(self, node) -> bool:
+        """Built from the current user and constants alone."""
+        node = _strip_await(node)
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, ast.BoolOp):
+            return all(self.user_only(v) for v in node.values)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return self.user_only(node.operand)
+        if isinstance(node, ast.Compare):
+            return all(self.user_only(v) for v in [node.left, *node.comparators])
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            return all(self.user_only(v) for v in node.elts)
+        if isinstance(node, ast.Call):
+            args = list(node.args) + [k.value for k in node.keywords]
+            if not all(self.user_only(a) for a in args):
+                return False
+            if isinstance(node.func, ast.Attribute) and self.is_user(node.func.value):
+                return True
+            return any(self.is_user(a) for a in args) and self.is_user(node)
+        if self._constant_name(node):
+            return True
+        if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+            return self.is_user(node)
+        return False
+
+    def implies(self, test, polarity: bool, depth: int = 0) -> Optional[str]:
+        """YES when `test` evaluating to `polarity` shows that the user owns the object."""
+        if depth > 4:
+            return MAYBE
+        test = _strip_await(test)
+        if isinstance(test, ast.NamedExpr):
+            test = test.value
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            return self.implies(test.operand, not polarity, depth)
+        if isinstance(test, ast.BoolOp):
+            return self._bool(test, polarity, depth)
+        if isinstance(test, ast.Compare):
+            return self._compare(test, polarity)
+        if isinstance(test, ast.Call):
+            return self._call_implies(test, polarity, depth)
+        if isinstance(test, ast.Name):
+            binds = _bindings_of(self.shape, test.id)
+            if len(binds) == 1 and isinstance(binds[0][1], (ast.Compare, ast.BoolOp, ast.UnaryOp, ast.Call)):
+                return self.implies(binds[0][1], polarity, depth + 1)
+        return None
+
+    def _bool(self, test: ast.BoolOp, polarity: bool, depth: int) -> Optional[str]:
+        # "all operands hold" (`and` true, `or` false): any one of them may show ownership.
+        if isinstance(test.op, ast.And) == polarity:
+            got = [self.implies(v, polarity, depth) for v in test.values]
+            return YES if YES in got else (MAYBE if MAYBE in got else None)
+        # "one of them holds": each must show ownership, or be a bypass only the user decides.
+        found = unsure = False
+        for v in test.values:
+            fixed = self.const(v)
+            if fixed is not None:
+                if fixed == polarity:
+                    return None
+                continue
+            if self._absent(v, polarity):
+                continue
+            got = self.implies(v, polarity, depth)
+            if got == YES:
+                found = True
+            elif got == MAYBE:
+                unsure = True
+            elif not self.user_only(v):
+                return MAYBE if UNSURE in self.marks(v) else None
+        if unsure:
+            return MAYBE
+        return YES if found else None
+
+    def _compare(self, test: ast.Compare, polarity: bool) -> Optional[str]:
+        if len(test.ops) != 1:
+            return None
+        op = test.ops[0]
+        if isinstance(op, (ast.Eq, ast.Is, ast.In)):
+            if not polarity:
+                return None
+        elif isinstance(op, (ast.NotEq, ast.IsNot, ast.NotIn)):
+            if polarity:
+                return None
+        else:
+            return None
+        left, right = test.left, test.comparators[0]
+        for obj, user in ((left, right), (right, left)):
+            om, um = self.marks(obj), self.marks(user)
+            if OBJ not in om or OBJ in um or REQ in um:
+                continue
+            if USER in um:
+                return YES if self.stable(obj) else MAYBE
+            if UNSURE in um:
+                return MAYBE
+        return None
+
+    def both(self, call: ast.Call) -> bool:
+        """The call is given the object and the user."""
+        parts = list(call.args) + [k.value for k in call.keywords]
+        if isinstance(call.func, ast.Attribute):
+            parts.append(call.func.value)
+        got: frozenset = frozenset()
+        for p in parts:
+            got |= self.marks(p)
+        return OBJ in got and bool(got & {USER, UNSURE})
+
+    def external(self, call: ast.Call) -> bool:
+        """A builtin, library or logging call: not a helper that could be checking access."""
+        f = call.func
+        if isinstance(f, ast.Name):
+            if self.project.binding(self.module, f.id) is None:
+                return hasattr(builtins, f.id)
+        elif isinstance(f, ast.Attribute):
+            if f.attr in vf._LOG_METHODS and dotted(f.value).rpartition(".")[2].lower() in vf._LOGGERS:
+                return True
+            root = f
+            while isinstance(root, (ast.Attribute, ast.Call, ast.Subscript)):
+                root = root.func if isinstance(root, ast.Call) else root.value
+            if not isinstance(root, ast.Name) or self.project.binding(self.module, root.id) is None:
+                return False
+        q = self.project.qualify(self.module, dotted(f))
+        head = q.partition(".")[0]
+        return head in vf._LIBS and self.project.module(head) is None
+
+    def _call_implies(self, call: ast.Call, polarity: bool, depth: int) -> Optional[str]:
+        if (_leaf(call) == "has_perm" and isinstance(call.func, ast.Attribute) and len(call.args) == 2
+                and self.is_user(call.func.value) and OBJ in self.marks(call.args[1])):
+            if not polarity:
+                return None
+            return YES if self.stable(call.args[1]) else MAYBE
+        kids = self.helper(call)
+        if kids:
+            if not polarity:
+                return None
+            got = [k.bool_sound(depth + 1) for k in kids]
+            if all(g == YES for g in got):
+                return YES if self.stable(call) else MAYBE
+            return MAYBE if MAYBE in got else None
+        if self.both(call) and not self.external(call):
+            return MAYBE
+        return None
+
+    # -- gates -------------------------------------------------------------------
+
+    def _terminates(self, body: list, raising: bool) -> bool:
+        """No path runs off the end of `body` (and, with `raising`, each one raises or aborts)."""
+        if not body:
+            return False
+        last = body[-1]
+        if isinstance(last, ast.Raise):
+            return True
+        if isinstance(last, ast.Expr) and isinstance(last.value, ast.Call) and _leaf(last.value) == "abort":
+            return True
+        if isinstance(last, ast.If):
+            return self._terminates(last.body, raising) and self._terminates(last.orelse, raising)
+        if isinstance(last, (ast.Return, ast.Continue, ast.Break)):
+            return not raising
+        return False
+
+    def regions(self, raising: bool = False) -> tuple:
+        """(ids of the nodes only reached after an ownership check, whether some check is unsure)."""
+        owned: set = set()
+        unsure = False
+        self.gates = 0
+        for node in ast.walk(self.fn):
+            if isinstance(node, (ast.If, ast.IfExp)):
+                for polarity in (True, False):
+                    got = self.implies(node.test, polarity)
+                    if got == MAYBE:
+                        unsure = True
+                    if got != YES:
+                        continue
+                    self.gate_nodes |= _walk_all([node.test])
+                    self.gates += 1
+                    body = node.body if isinstance(node, ast.If) else [node.body]
+                    other = node.orelse if isinstance(node, ast.If) else [node.orelse]
+                    mine, deny = (body, other) if polarity else (other, body)
+                    owned |= _walk_all(mine)
+                    if isinstance(node, ast.If) and self._terminates(deny, raising):
+                        owned |= _walk_all(self.shape.following(node))
+            elif isinstance(node, (ast.Expr, ast.Assign, ast.AnnAssign)) and node.value is not None:
+                call = _strip_await(node.value)
+                if isinstance(call, ast.Call) and self._checker_call(call):
+                    self.gate_nodes |= _walk_all([call])
+                    self.gates += 1
+                    owned |= _walk_all(self.shape.following(node))
+        return owned, unsure
+
+    def _checker_call(self, call: ast.Call) -> bool:
+        kids = self.helper(call)
+        return bool(kids) and self.stable(call) and all(k.raise_sound() for k in kids)
+
+    def _bypass(self, node, owned: set) -> bool:
+        """An exit that is owned, unreachable, or taken on the user's own standing."""
+        if id(node) in owned:
+            return True
+        child = node
+        for up in self.shape.up(node):
+            if up is self.fn:
+                return False
+            if isinstance(up, ast.If):
+                in_body = any(child is st for st in up.body)
+                if self.const(up.test) is (not in_body) or (in_body and self.user_only(up.test)):
+                    return True
+            child = up
+        return False
+
+    def _exits(self) -> list:
+        return [n for n in ast.walk(self.fn) if isinstance(n, ast.Return) and self.shape.own(n)]
+
+    def bool_sound(self, depth: int = 0) -> Optional[str]:
+        """YES when the function can only return something truthy to the object's owner."""
+        if depth > 4:
+            return MAYBE
+        owned, unsure = self.regions()
+        found = bool(owned)
+        for ret in self._exits():
+            v = ret.value
+            if v is None or self.const(v) is False:
+                continue
+            if self.const(v) is True:
+                if self._bypass(ret, owned):
+                    continue
+                return MAYBE if unsure else None
+            got = self.implies(v, True, depth)
+            if got == YES:
+                found = True
+                continue
+            if self.user_only(v) or self._bypass(ret, owned):
+                continue
+            return MAYBE if unsure or got == MAYBE else None
+        if found:
+            return YES
+        return MAYBE if unsure else None
+
+    def raise_sound(self) -> bool:
+        """Every normal exit is owned, and the denial is a raise or an abort."""
+        if not isinstance(self.fn, _FUNC) or getattr(self, "_raising", False):
+            return False
+        self._raising = True  # recursion guard
+        try:
+            owned, _unsure = self.regions(raising=True)
+            if not self.gates or not all(self._bypass(r, owned) for r in self._exits()):
+                return False
+            last = self.fn.body[-1]
+            return isinstance(last, (ast.Return, ast.Raise)) or id(last) in owned \
+                or any(isinstance(st, ast.If) and self._terminates(st.body, True)
+                       and self.implies(st.test, False) == YES
+                       or isinstance(st, ast.If) and self._terminates(st.orelse, True)
+                       and self.implies(st.test, True) == YES for st in self.fn.body)
+        finally:
+            self._raising = False
+
+
+class _FlowCtx(_Ctx):
+    """A frame of a value flow; the object is one load mark."""
+
+    def __init__(self, run: "_Run", frame):
+        super().__init__(run.project, frame.fn.module, frame.fn.node, run.unsafe_only)
+        self.run, self.frame = run, frame
+
+    def marks(self, node) -> frozenset:
+        got = self.run.marks(self.frame, node)
+        return frozenset(OBJ if m == self.run.mark else m for m in got if m in (USER, UNSURE, REQ, self.run.mark))
+
+    def helper(self, call: ast.Call) -> list:
+        return [self.run.ctx(f) for f in self.run.children.get((id(self.frame), id(call)), ())
+                if isinstance(f.fn.node, _FUNC)]
+
+
+class _PermCtx(_Ctx):
+    """A permission method, read on its own: `request.user` is the user, `obj` the object."""
+
+    def __init__(self, project, module, fn, unsafe_only, request: str, obj: str):
+        super().__init__(project, module, fn, unsafe_only)
+        self.request, self.obj = request, obj
+        self._names: dict = {}
+
+    def marks(self, node) -> frozenset:
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
+                and node.value.id == self.request and node.attr == "user":
+            return frozenset({USER})
+        if isinstance(node, ast.Name):
+            if node.id == self.obj:
+                return frozenset({OBJ})
+            if node.id == self.request:
+                return frozenset({REQ})
+            if node.id not in self._names:
+                self._names[node.id] = frozenset()
+                values = [v for _s, v in _bindings_of(self.shape, node.id) if v is not None]
+                got = [self.marks(v) for v in values]
+                if got:
+                    merged = frozenset().union(*got)
+                    if not all(USER in g for g in got):
+                        merged -= {USER}
+                    self._names[node.id] = merged
+            return self._names[node.id]
+        got = frozenset()
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.expr, ast.keyword)):
+                got |= self.marks(child)
+        return got - {USER} if got & {REQ, OBJ} else got
+
+
+# -- one route or handler ------------------------------------------------------------
+
+
+class _Run:
+    """One value flow with what the route says about it, evaluated load by load."""
+
+    def __init__(self, project: PyProject, flow, unsafe_only: bool = False, guards: tuple = (),
+                 methods: frozenset = frozenset()):
+        self.project, self.flow = project, flow
+        self.unsafe_only, self.guards, self.methods = unsafe_only, guards, methods
+        self.children: dict = {}
+        for f in flow.frames:
+            if f.caller is not None and f.call is not None:
+                self.children.setdefault((id(f.caller), id(f.call)), []).append(f)
+        self._marks: dict = {}
+        self.mark = ""
+        self._ctxs: dict = {}
+
+    def marks(self, frame, node) -> frozenset:
+        key = (id(frame), id(node))
+        got = self._marks.get(key)
+        if got is None:
+            got = self._marks[key] = (vf.expr_marks(self.project, self.flow, frame, node), node)
+        return got[0]
+
+    def ctx(self, frame) -> _FlowCtx:
+        key = (id(frame), self.mark)
+        hit = self._ctxs.get(key)
+        if hit is None:
+            hit = self._ctxs[key] = _FlowCtx(self, frame)
+        return hit
+
+    def _qualify(self, frame, call: ast.Call) -> str:
+        name = dotted(call.func)
+        return self.project.qualify(frame.fn.module, name) if name else ""
+
+    # -- form 1: scoped queries ------------------------------------------------
+
+    def chain_top(self, shape: _Shape, node):
+        cur = node
+        while True:
+            up = shape.parent.get(id(cur))
+            if isinstance(up, ast.Attribute) and up.value is cur:
+                cur = up
+            elif isinstance(up, ast.Call) and up.func is cur:
+                cur = up
+            else:
+                return cur
+
+    def user_value(self, frame, node) -> Optional[str]:
+        """YES when `node` is the user or something of the user's."""
+        if isinstance(node, ast.Attribute) and node.attr.startswith(("is_", "has_", "can_")):
+            return None  # a flag, not an identity
+        got = self.marks(frame, node)
+        if REQ in got:
+            return None
+        return YES if USER in got else (MAYBE if UNSURE in got else None)
+
+    def _condition(self, frame, node, seen: set) -> Optional[str]:
+        """Is this query condition an AND-ed equality between a field and the user?"""
+        if isinstance(node, ast.Compare):
+            if len(node.ops) != 1 or not isinstance(node.ops[0], ast.Eq):
+                return None
+            left, right = node.left, node.comparators[0]
+            for column, value in ((left, right), (right, left)):
+                if isinstance(column, ast.Attribute) and not self.marks(frame, column) & {USER, UNSURE, REQ}:
+                    got = self.user_value(frame, value)
+                    if got:
+                        model = self.flow.engine._is_model(frame, column.value) or ".c." in dotted(column)
+                        return got if model else MAYBE  # not recognisably a column
+            return None
+        if isinstance(node, ast.BinOp):
+            if not isinstance(node.op, ast.BitAnd):
+                return None
+            return _best([self._condition(frame, node.left, seen), self._condition(frame, node.right, seen)])
+        if isinstance(node, ast.UnaryOp):
+            return None
+        if isinstance(node, ast.Call):
+            leaf = _leaf(node)
+            if leaf in ("or_", "not_"):
+                return None
+            if leaf == "in_" and isinstance(node.func, ast.Attribute) and len(node.args) == 1:
+                return self.user_value(frame, node.args[0])
+            if leaf in ("Q", "and_", "has", "any"):
+                return _best([self._condition(frame, a, seen) for a in node.args]
+                             + [self._keyword(frame, k) for k in node.keywords])
+        if isinstance(node, ast.Name) and node.id not in seen:
+            binds = _bindings_of(_shape(self.project, frame.fn.node), node.id)
+            if len(binds) == 1 and binds[0][1] is not None:
+                return self._condition(frame, binds[0][1], seen | {node.id})
+        return MAYBE if self.marks(frame, node) & {USER, UNSURE} else None
+
+    def _keyword(self, frame, kw: ast.keyword) -> Optional[str]:
+        if kw.arg is None:
+            return MAYBE if self.marks(frame, kw.value) & {USER, UNSURE} else None
+        if kw.arg in _NOT_KEY_KW or kw.arg.rpartition("__")[2] in _BAD_LOOKUPS:
+            return None
+        if kw.arg in ("Key", "filter"):
+            return self._document(frame, kw.value, set())
+        return self.user_value(frame, kw.value)
+
+    def _document(self, frame, node, seen: set) -> Optional[str]:
+        """A Mongo filter or DynamoDB key: does one AND-ed entry pin a field to the user?"""
+        if isinstance(node, ast.Name) and node.id not in seen:
+            binds = _bindings_of(_shape(self.project, frame.fn.node), node.id)
+            if len(binds) == 1 and isinstance(binds[0][1], ast.Dict):
+                changed = any(isinstance(n, ast.Subscript) and isinstance(n.ctx, (ast.Store, ast.Del))
+                              and dotted(n.value) == node.id for n in ast.walk(frame.fn.node))
+                if not changed:
+                    return self._document(frame, binds[0][1], seen | {node.id})
+        if not isinstance(node, ast.Dict):
+            return MAYBE if self.marks(frame, node) & {USER, UNSURE} else None
+        out: list = []
+        for k, v in zip(node.keys, node.values):
+            if k is None:
+                out.append(MAYBE if self.marks(frame, v) & {USER, UNSURE} else None)
+                continue
+            key = k.value if isinstance(k, ast.Constant) and isinstance(k.value, str) else ""
+            if key.startswith("$"):
+                if key == "$and" and isinstance(v, (ast.List, ast.Tuple)):
+                    out += [self._document(frame, e, seen) for e in v.elts]
+                continue
+            if isinstance(v, ast.Dict):
+                out += [self.user_value(frame, x) for op, x in zip(v.keys, v.values)
+                        if isinstance(op, ast.Constant) and op.value in ("$eq", "$in")]
+                continue
+            out.append(self.user_value(frame, v))
+        return _best(out)
+
+    def _step_conditions(self, frame, call: ast.Call) -> Optional[str]:
+        leaf = _leaf(call)
+        if leaf not in _CONDITION_STEPS:
+            return None
+        out = [self._keyword(frame, k) for k in call.keywords]
+        for i, a in enumerate(call.args):
+            if leaf in ("find_one", "find_one_and_update", "find_one_and_delete"):
+                out.append(self._document(frame, a, set()) if i == 0 else None)
+            elif isinstance(a, ast.Starred):
+                out.append(MAYBE if self.marks(frame, a.value) & {USER, UNSURE} else None)
+            elif not (leaf in ("get", "get_or_404", "get_object_or_404", "get_list_or_404") and
+                      not isinstance(a, (ast.Compare, ast.BinOp, ast.UnaryOp))
+                      and not (isinstance(a, ast.Call) and _leaf(a) in ("Q", "and_", "or_", "not_"))):
+                out.append(self._condition(frame, a, set()))
+        return _best(out)
+
+    def returns_scope(self, frame, seen: set) -> Optional[str]:
+        """The scope of what a function returns: every return must be scoped."""
+        fn = frame.fn.node
+        if not isinstance(fn, _FUNC) or id(fn) in seen:
+            return None
+        shape = _shape(self.project, fn)
+        out = []
+        for n in ast.walk(fn):
+            if not isinstance(n, ast.Return) or n.value is None or not shape.own(n):
+                continue
+            v = n.value
+            if vf._is_empty_literal(v) or isinstance(v, ast.Call) and _leaf(v) == "none" and not v.args:
+                continue
+            out.append(self.scope(frame, v, seen | {id(fn)}))
+        if out and all(o == YES for o in out):
+            return YES
+        return MAYBE if out and all(o in (YES, MAYBE) for o in out) else None
+
+    def scope(self, frame, expr, seen: set) -> Optional[str]:
+        """YES when the query chain `expr` can only yield the user's own rows."""
+        shape = _shape(self.project, frame.fn.node)
+        spine: list = []
+        cur = _strip_await(expr)
+        while True:
+            spine.append(cur)
+            if isinstance(cur, ast.Call):
+                if not isinstance(cur.func, ast.Attribute):
+                    break
+                cur = cur.func.value
+            elif isinstance(cur, (ast.Attribute, ast.Subscript)):
+                cur = cur.value
+            elif isinstance(cur, ast.Await):
+                cur = cur.value
+            else:
+                break
+        calls = [c for c in spine if isinstance(c, ast.Call)]
+        if any(_leaf(c) == "union" for c in calls):
+            return None
+        results = [self._step_conditions(frame, c) for c in calls]
+        results += [self.scope(frame, c.args[0], seen) for c in calls
+                    if _leaf(c) in ("get_object_or_404", "get_list_or_404") and c.args]
+        if YES in results:
+            return YES
+        for call in calls:
+            if self._qualify(frame, call) in _GUARDIAN_LOOKUPS:
+                return YES
+            kids = self.children.get((id(frame), id(call)), ())
+            if kids:
+                got = [self.returns_scope(k, seen) for k in kids]
+                if all(g == YES for g in got):
+                    return YES
+                results += got
+        # A chain that starts from the user: `current_user.orders`, `request.user.orders`.
+        for i in range(len(spine) - 1, -1, -1):
+            node = spine[i]
+            if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)) and self.user_value(frame, node) == YES:
+                above = {n.attr for n in spine[:i] if isinstance(n, ast.Attribute)}
+                relation = any(isinstance(spine[j], ast.Attribute)
+                               and not (j and isinstance(spine[j - 1], ast.Call) and spine[j - 1].func is spine[j])
+                               for j in range(i))
+                models = any(self.flow.engine._is_model(frame, a) for c in calls for a in c.args)
+                if relation and not models and not above & _UNSCOPING_ATTRS:
+                    return YES
+                break
+        root = spine[-1]
+        if isinstance(root, ast.Name):
+            results.append(self._name_scope(frame, shape, root, seen))
+        if isinstance(root, ast.BinOp) and isinstance(root.op, ast.BitAnd):
+            results.append(_best([self.scope(frame, root.left, seen), self.scope(frame, root.right, seen)]))
+        return _best(results)
+
+    def _name_scope(self, frame, shape: _Shape, root: ast.Name, seen: set) -> Optional[str]:
+        """`q = Order.query.filter_by(user_id=me); q.filter_by(id=oid)`."""
+        key = (id(frame.fn.node), root.id)
+        if key in seen:
+            return None
+        seen = seen | {key}
+        base: list = []
+        added = unconditional = False
+        for st, value in _bindings_of(shape, root.id):
+            if value is None:
+                base.append(None)
+                continue
+            if not any(isinstance(n, ast.Name) and n.id == root.id for n in ast.walk(value)):
+                base.append(self.scope(frame, value, seen))
+                continue
+            got = self.scope(frame, value, seen)
+            if isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr) \
+                    or any(isinstance(n, ast.Call) and _leaf(n) == "union" for n in ast.walk(value)):
+                return None
+            if got:
+                added = True
+                if got == YES and shape.parent.get(id(st)) is shape.fn and st.lineno < root.lineno:
+                    unconditional = True
+        if not base:
+            return MAYBE if added else None
+        if all(b == YES for b in base) or unconditional:
+            return YES
+        return MAYBE if added or any(base) else None
+
+    def _added_later(self, frame, shape: _Shape, top) -> bool:
+        """`q = <load>; q = q.filter(owner=user)`: scoping added in another statement."""
+        st = shape.statement(top)
+        if not isinstance(st, ast.Assign) or st.value is not top:
+            return False
+        names = {t.id for t in st.targets if isinstance(t, ast.Name)}
+        for n in ast.walk(frame.fn.node):
+            if isinstance(n, ast.Call) and n.lineno > st.lineno and isinstance(n.func, ast.Attribute):
+                base = n.func.value
+                while isinstance(base, (ast.Call, ast.Attribute)):
+                    base = base.func if isinstance(base, ast.Call) else base.value
+                if isinstance(base, ast.Name) and base.id in names and self._step_conditions(frame, n):
+                    return True
+        return False
+
+    # -- form 3: framework object checks -----------------------------------------
+
+    def _view(self, frame) -> Optional[Symbol]:
+        f = frame
+        while f is not None:
+            cls = self.flow.engine.self_classes.get(id(f))
+            if cls is not None:
+                return cls
+            f = f.caller
+        return self.flow.engine.view
+
+    def _is_drf(self, cls: Optional[Symbol]) -> bool:
+        if cls is None:
+            return False
+        return any(b.endswith(("APIView", "ViewSet", "ModelMixin")) for b in vf._base_names(self.project, cls))
+
+    def object_permission(self) -> Optional[str]:
+        """What the route's permission classes do in `check_object_permissions`."""
+        unsure = False
+        for g in self.guards:
+            sym = g.symbol
+            if sym is None or sym.kind != "class":
+                if g.verdict == "unknown" or g.name in ("DjangoObjectPermissions", "permission OR"):
+                    unsure = True
+                continue
+            method = find_method(self.project, sym, "has_object_permission")
+            if method is None:
+                ext = vf._base_names(self.project, sym) - {sym.qualname}
+                local = {c.qualname.rpartition(".")[2] for c in class_bases(self.project, sym)}
+                if ext - local - _PLAIN_PERMS - {"BasePermission", "object"}:
+                    unsure = True
+                continue
+            args = method.node.args.posonlyargs + method.node.args.args
+            if len(args) < 4:
+                unsure = True
+                continue
+            ctx = _PermCtx(self.project, method.module, method.node, self.unsafe_only, args[1].arg, args[3].arg)
+            got = ctx.bool_sound()
+            if got != YES and ctx.raise_sound():
+                got = YES
+            if got == YES:
+                return YES
+            # `super().has_object_permission` or a helper given the object and the user
+            if got == MAYBE or any(isinstance(n, ast.Call) and ctx.both(n) for n in ast.walk(method.node)) \
+                    or any(isinstance(n, ast.Attribute) and n.attr == "has_object_permission"
+                           for n in ast.walk(method.node)):
+                unsure = True
+        return MAYBE if unsure else None
+
+    def _permission_gates(self, frame) -> set:
+        """Nodes after `self.check_object_permissions(request, obj)` when the check is sound."""
+        ctx = self.ctx(frame)
+        owned: set = set()
+        for n in ast.walk(frame.fn.node):
+            if (isinstance(n, ast.Call) and _leaf(n) == "check_object_permissions" and len(n.args) == 2
+                    and OBJ in ctx.marks(n.args[1])):
+                st = ctx.shape.statement(n)
+                if st is not None and self.object_permission() == YES:
+                    ctx.gate_nodes |= _walk_all([n])
+                    owned |= _walk_all(ctx.shape.following(st))
+        return owned
+
+    # -- forms 2 and 4: the object is checked before it is used -------------------
+
+    def checked(self, site) -> str:
+        frames = [f for f in self.flow.frames if isinstance(f.fn.node, _FUNC)]
+        if not site.implicit:
+            near: set = set()
+            for f in frames:
+                if f is site.frame or any(self.mark in v for v in f.marks.values()):
+                    while f is not None:
+                        near.add(id(f))
+                        f = f.caller
+            frames = [f for f in frames if id(f) in near or f.caller is not None and id(f.caller) in near]
+        owned: dict = {}
+        unsure = False
+        for f in frames:
+            ctx = self.ctx(f)
+            region, maybe = ctx.regions()
+            owned[id(f)] = region | self._permission_gates(f)
+            unsure = unsure or maybe
+
+        def covered(frame, node, hops: int = 0) -> bool:
+            if id(node) in owned.get(id(frame), ()):
+                return True
+            up = frame.caller
+            return up is not None and hops <= vf.MAX_DEPTH and covered(up, frame.call, hops + 1)
+
+        bare = False  # some use of the object is not behind a check
+        for f in frames:
+            for use, node in self._uses(f, site):
+                if use == "pass" and self.ctx(f).both(node) and not self.ctx(f).external(node) \
+                        and not self.children.get((id(f), id(node))):
+                    unsure = unsure or not covered(f, node)
+                if covered(f, node):
+                    continue
+                if use == "return" and f.caller is not None:
+                    continue
+                if use == "pass" and self.children.get((id(f), id(node))):
+                    continue
+                bare = True
+        if any(owned.values()) and not bare:
+            return OWNED
+        return UNCLEAR if unsure else UNOWNED
+
+    def _uses(self, frame, site) -> list:
+        """(kind, node) for every place where the object leaves, changes or is passed on."""
+        ctx = self.ctx(frame)
+        shape = ctx.shape
+        skip = set(ctx.gate_nodes)
+        out: list = []
+        if frame is site.frame and isinstance(site.node, ast.Call):
+            top = self.chain_top(shape, site.node)
+            skip |= _walk_all([top])
+            writes = [n for n in ast.walk(top) if isinstance(n, ast.Call) and _leaf(n) in ("delete", "update")]
+            out += [("write", n) for n in writes]
+
+        def has(node) -> bool:
+            return node is not None and OBJ in ctx.marks(node)
+
+        for n in ast.walk(frame.fn.node):
+            if id(n) in skip:
+                continue
+            if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom)):
+                if has(n.value):
+                    out.append(("return", n))
+            elif isinstance(n, ast.Call):
+                leaf = _leaf(n)
+                if leaf in _READ_CALLS or leaf == "check_object_permissions" \
+                        or leaf in vf._LOG_METHODS and ctx.external(n):
+                    continue
+                if isinstance(n.func, ast.Attribute) and has(n.func.value):
+                    out.append(("call", n))
+                elif leaf in ("delete", "update") and has(self.chain_top(shape, n)):
+                    out.append(("write", n))  # `delete(Item).where(Item.order_id == obj.id)`
+                elif any(has(a) for a in n.args) or any(has(k.value) for k in n.keywords):
+                    out.append(("pass", n))
+            elif isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                    if isinstance(t, (ast.Attribute, ast.Subscript)) and has(t.value):
+                        out.append(("write", n))
+                    elif isinstance(t, ast.Attribute) and has(n.value):
+                        out.append(("store", n))
+            elif isinstance(n, ast.Delete):
+                if any(has(t) for t in n.targets):
+                    out.append(("write", n))
+        return out
+
+    def _leaves(self, site) -> bool:
+        """In a truncated flow: the object or the id is handed to code that was not followed."""
+        for f in self.flow.frames:
+            if not isinstance(f.fn.node, _FUNC):
+                continue
+            ctx = self.ctx(f)
+            for n in ast.walk(f.fn.node):
+                if not isinstance(n, ast.Call) or n is site.node or self.children.get((id(f), id(n))) \
+                        or _leaf(n) in _READ_CALLS | _ITEM_WRITES or ctx.external(n):
+                    continue
+                for a in [*n.args, *(k.value for k in n.keywords)]:
+                    if OBJ in ctx.marks(a) or vf.expr_origins(self.project, self.flow, f, a) & site.param_names:
+                        return True
+        return False
+
+    # -- verdict -----------------------------------------------------------------
+
+    def ownership(self, site) -> str:
+        self.mark = f"load:{site.id}"
+        frame = site.frame
+        results: list = []
+        if UNSURE in site.key_marks:
+            results.append(MAYBE)
+        if site.implicit:
+            cls = self._view(frame)
+            own = self.flow.engine.querysets.get(site.id)
+            if own is None and cls is not None:
+                own = next((f for f in self.flow.frames if f.fn.node.__class__ in _FUNC
+                            and f.fn.node is getattr(find_method(self.project, cls, "get_queryset"), "node", 0)), None)
+            if own is not None:
+                got = self.returns_scope(own, set())
+                if got == YES:
+                    return OWNED
+                results.append(got)
+            elif cls is not None and find_method(self.project, cls, "get_queryset") is not None:
+                results.append(MAYBE)
+            if self._is_drf(cls):
+                got = self.object_permission()
+                if got == YES:
+                    return OWNED
+                results.append(got)
+            elif cls is not None and find_method(self.project, cls, "test_func") is not None:
+                results.append(MAYBE)  # a `UserPassesTestMixin` check is not read
+        elif isinstance(site.node, ast.Call):
+            shape = _shape(self.project, frame.fn.node)
+            top = self.chain_top(shape, site.node)
+            got = self.scope(frame, top, set())
+            if got == YES:
+                return OWNED
+            results.append(got or (MAYBE if self._added_later(frame, shape, top) else None))
+        got = self.checked(site)
+        if got == OWNED:
+            return OWNED
+        if got == UNCLEAR or MAYBE in results or self.flow.truncated and self._leaves(site):
+            return UNCLEAR
+        return UNOWNED
+
+    def user_lookups(self) -> frozenset:
+        """Request parameters that reach a lookup inside the user's own rows which the value
+        flow does not record as a load (`current_user.orders.filter_by(id=oid)`)."""
+        names: set = set()
+        for f in self.flow.frames:
+            if not isinstance(f.fn.node, _FUNC):
+                continue
+            shape = _shape(self.project, f.fn.node)
+            for n in ast.walk(f.fn.node):
+                if not isinstance(n, ast.Call):
+                    continue
+                if _leaf(n) not in _CONDITION_STEPS and self._qualify(f, n) not in _GUARDIAN_LOOKUPS:
+                    continue
+                if self.scope(f, self.chain_top(shape, n), set()) != YES:
+                    continue
+                for a in [*n.args, *(k.value for k in n.keywords)]:
+                    names |= vf.expr_origins(self.project, self.flow, f, a)
+        return frozenset(names)
+
+    def authentication(self, site, route_params: frozenset) -> bool:
+        """The load is the auth dependency's own lookup of the user: it loads a user, token or
+        session, under a `Depends(...)` whose dependency protects, keyed by a credential or
+        after verifying one, and no function on the way receives a parameter the route takes
+        from the client as an object id."""
+        if not {s.lower() for s in pyauth._NAME_SEGMENT.findall(site.model)} & _IDENTITY_MODELS:
+            return False
+        credential = all(vf._raw_label(n) == "cred" for n in site.param_names)
+        f = site.frame
+        while f is not None and f.caller is not None:
+            args = f.fn.node.args
+            names = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}
+            if names & route_params or any(isinstance(n, ast.Attribute) and n.attr in ("path_params", "query_params")
+                                           for n in ast.walk(f.fn.node)):
+                return False
+            credential = credential or any(
+                isinstance(n, ast.Call) and (pyauth._VERIFY_LEAF.match(_leaf(n))
+                or self._qualify(f, n) in pyauth._VERIFY_QUALIFIED) and not pyauth._is_unverified(n)
+                for n in ast.walk(f.fn.node))
+            if f.call is not None and pyentry._is_depends(f.call):
+                sym = f.fn
+                dep = sym.qualname.rpartition(".")[0] if sym.kind == "method" else sym.qualname
+                return credential and pyauth.classify_guard(self.project, sym.module, dep, set()).verdict == "protects"
+            f = f.caller
+        return False
+
+
+def _best(results: list) -> Optional[str]:
+    return YES if YES in results else (MAYBE if MAYBE in results else None)
+
+
+def ownership(project: PyProject, flow, site) -> str:
+    """"owned", "unclear" or "unowned" for one load site of a route or handler flow. Object
+    permissions and request methods come from `flow.route_guards` and `flow.route_methods`."""
+    methods = getattr(flow, "route_methods", frozenset())
+    return _Run(project, flow, bool(methods) and methods <= _MUTATING,
+                getattr(flow, "route_guards", ()), methods).ownership(site)
+
+
+# -- findings ------------------------------------------------------------------------
+
+
+class _Sites:
+    """One finding per load node, over every route (or handler) that reaches it."""
+
+    def __init__(self, project: PyProject):
+        self.project = project
+        self.rows: dict = {}
+
+    def add(self, site, caller: str, route, severity: str, review: Optional[str], api: Optional[bool]) -> None:
+        mod = self.project.module(site.frame.fn.module)
+        if mod is None or _is_test_module(mod.pf.rel):
+            return
+        key = (mod.pf.rel.replace("\\", "/"), getattr(site.node, "lineno", 1), getattr(site.node, "col_offset", 0))
+        row = self.rows.setdefault(key, {"model": site.model, "uses": []})
+        row["model"] = row["model"] or site.model
+        row["uses"].append((caller, route, severity, review, api))
+
+    def findings(self) -> list:
+        out: list = []
+        for (file, line, col), row in sorted(self.rows.items()):
+            uses = row["uses"]
+            sure = [u for u in uses if u[3] is None]
+            picked = sure or uses
+            severity = "high" if any(u[2] == "high" for u in picked) else max(
+                (u[2] for u in picked), key=("low", "medium", "high").index)
+            what = f"a `{row['model']}` object" if row["model"] else "an object"
+            base = (f"The request chooses which object is loaded ({what}), and nothing shows that the current "
+                    "user may access that one. Scope the query to the user, or compare the loaded object with the "
+                    "user and deny before it is returned or changed.")
+            title = f"Object loaded by a client-chosen key without an ownership check: {row['model'] or 'object'}"
+            if not sure:
+                base += " Review: " + "; ".join(sorted({u[3] for u in uses})) + "."
+                title = "Review: " + title
+            routes = dedupe_routes([u[1] for u in uses if u[1] is not None])
+            callers = list(dict.fromkeys(u[0] for u in uses))
+            route = pick_route([u[1] for u in picked if u[1] is not None])
+            api = True if any(u[4] for u in uses) else (route.meta.get("api_surface") if route else False)
+            f = py_finding(RULE, severity, title, with_callers(base, callers), file, line, route=route,
+                           confidence=None if sure else "REVIEW", api_surface=api)
+            f._authz_col = col  # type: ignore[attr-defined]
+            f._authz_base = base  # type: ignore[attr-defined]
+            f._authz_callers = callers  # type: ignore[attr-defined]
+            f._authz_routes = routes  # type: ignore[attr-defined]
+            out.append(f)
+        return out
+
+
+_LOWER = {"high": "medium", "medium": "low", "low": "low"}
+
+
+def _is_id(name: str) -> bool:
+    return idor_checks._is_id_like(name)
+
+
+def _role_guarded(project: PyProject, route, guards: tuple) -> bool:
+    """A resolved role, staff, superuser or scope check guards the route."""
+    names = [a for a in route.auth_decorators] + [g.name for g in guards if g.verdict == "protects"]
+    for name in names:
+        leaf = name.rpartition(".")[2]
+        if {s.lower() for s in pyauth._NAME_SEGMENT.findall(leaf)} & _ROLE_SEGMENTS:
+            return True
+    sym = pyentry.handler_symbol(project, route)
+    if sym is None or not isinstance(sym.node, _FUNC):
+        return False
+    decorators = [n for d in sym.node.decorator_list for n in ast.walk(d)]
+    if any(isinstance(n, ast.Attribute) and n.attr in ("is_staff", "is_superuser") for n in decorators):
+        return True
+    a = sym.node.args
+    params = [d for d in [*a.defaults, *a.kw_defaults] if d is not None]
+    params += [p.annotation for p in a.posonlyargs + a.args + a.kwonlyargs if p.annotation is not None]
+    return any(_leaf(c) == "Security" and any(k.arg == "scopes" for k in c.keywords)
+               for x in [*params, *decorators] if isinstance(x, ast.AST)
+               for c in ast.walk(x) if isinstance(c, ast.Call))
+
+
+def _route_loads(project: PyProject, route, framework: str, sites: _Sites, hit) -> bool:
+    """Record the route's loads that are not owned; True when every id it takes reaches a load."""
+    flow = vf.route_flow(project, route, framework)
+    guards = tuple(hit[1]) if hit is not None and hit[0] is route else ()
+    methods = frozenset(m.upper() for m in route.methods)
+    unknown = bool(route.meta.get("methods_unknown"))
+    mutates = unknown or bool(methods & _MUTATING)
+    run = _Run(project, flow, not unknown and bool(methods) and methods <= _MUTATING, guards, methods)
+    ids = {n for n in list(extract_path_param_names(route.path)) + list(route.extra_param_names) if _is_id(n)}
+    reached: set = set()
+    for site in flow.loads:
+        if run.authentication(site, frozenset(extract_path_param_names(route.path))
+                              | frozenset(route.extra_param_names)):
+            continue
+        reached |= site.param_names
+        verdict = run.ownership(site)
+        if verdict == OWNED:
+            continue
+        severity = "high" if mutates else "medium"
+        review = []
+        if verdict == UNCLEAR:
+            review.append("an access check is there but could not be read")
+        if _role_guarded(project, route, guards):
+            review.append("the route requires a role or scope, so its users may reach every object")
+        if route.meta.get("auth_state") == pyauth.UNPROTECTED:
+            review.append("the route has no authentication (see AUTH-001), so the object may be public")
+        if review:
+            severity = _LOWER[severity]
+        sites.add(site, caller_text(route), route, severity, "; ".join(review) or None,
+                  route.meta.get("api_surface"))
+    return bool(ids) and not flow.truncated and ids <= (reached | run.user_lookups())
+
+
+def object_authz(project: PyProject, routes: list, framework: str) -> list[Finding]:
+    """PY-AUTHZ-001 per load site, and IDOR-001 for the routes with an id that reaches no load."""
+    fallback = idor_checks.check_id_param_routes(routes)
+    for f in fallback:
+        f.confidence = "REVIEW"
+    sites = _Sites(project)
+    covered: set = set()  # ids of routes whose every id reaches a seen load
+    stored = project.__dict__.get("_route_guards", {})
+    for route in routes:
+        if route.meta.get("kind") == "static":
+            continue
+        try:
+            if _route_loads(project, route, framework, sites, stored.get(id(route))):
+                covered.add(id(route))
+        except Exception:  # keep IDOR-001 for this route and say that the rule failed on it
+            project.__dict__.setdefault(rulebase._FAILED, set()).add("object_authz")
+    return sites.findings() + [f for f in fallback if id(f.route) not in covered]
+
+
+def _trigger(project: PyProject, entry_point) -> str:
+    """"api", "event" (skipped) or "unknown"."""
+    from languages.python.lambda_analyzer import _is_api_trigger
+    if _is_api_trigger(entry_point):
+        return "api"
+    detail = (entry_point.detail or "").lower()
+    if not detail.startswith(_EVENT_TRIGGERS):
+        return "unknown"
+    # The trigger is a guess from string keys: a handler that reads HTTP-shaped keys is not skipped.
+    handler = vf._lambda_handler(project, entry_point)
+    if handler is None:
+        return "unknown"
+    args = handler.node.args.args
+    event = args[0].arg if args else ""
+    for n in ast.walk(handler.node):
+        key = None
+        if isinstance(n, ast.Subscript) and dotted(n.value) == event:
+            key = n.slice
+        elif isinstance(n, ast.Call) and _leaf(n) == "get" and isinstance(n.func, ast.Attribute) \
+                and dotted(n.func.value) == event and n.args:
+            key = n.args[0]
+        if isinstance(key, ast.Constant) and key.value in _HTTP_EVENT_KEYS:
+            return "unknown"
+    return "event"
+
+
+def _writes(run: _Run, site) -> bool:
+    for f in run.flow.frames:
+        if not isinstance(f.fn.node, _FUNC):
+            continue
+        ctx = run.ctx(f)
+        for n in ast.walk(f.fn.node):
+            if not isinstance(n, ast.Call) or _leaf(n) not in _WRITES:
+                continue
+            leaf = _leaf(n)
+            if leaf == "commit":
+                return True
+            values = [*n.args, *(k.value for k in n.keywords)]
+            if leaf in _ITEM_WRITES:
+                if any(OBJ in ctx.marks(a) or vf.expr_origins(run.project, run.flow, f, a) & site.param_names
+                       for a in values):
+                    return True
+                continue
+            if isinstance(n.func, ast.Attribute):
+                values.append(n.func.value)
+            if any(OBJ in ctx.marks(a) for a in values):
+                return True
+    return False
+
+
+def lambda_object_authz(project: PyProject, entry_points: list) -> list[Finding]:
+    """The same verdicts for handlers with an API or unknown trigger (unknown is REVIEW)."""
+    sites = _Sites(project)
+    for ep in entry_points:
+        trigger = _trigger(project, ep)
+        if trigger == "event":
+            continue
+        flow = vf.lambda_flow(project, ep)
+        run = _Run(project, flow)
+        for site in flow.loads:
+            verdict = run.ownership(site)
+            if verdict == OWNED:
+                continue
+            severity = "high" if _writes(run, site) else "medium"
+            review = []
+            if verdict == UNCLEAR:
+                review.append("an access check is there but could not be read")
+            if trigger == "unknown":
+                review.append("the handler's trigger is unknown, so whether clients can call it is too")
+            if review:
+                severity = _LOWER[severity]
+            file = str(ep.file).replace("\\", "/")
+            sites.add(site, f"Lambda handler {ep.handler_name} ({file}:{ep.line})", None, severity,
+                      "; ".join(review) or None, trigger == "api")
+    return sites.findings()

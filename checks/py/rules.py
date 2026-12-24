@@ -18,14 +18,15 @@ from checks.py.rules_crypto import crypto_calls, secret_scan, tls_calls
 from checks.py.rules_csrf import django_csrf, flask_csrf
 from checks.py.rules_errors import error_detail, fail_open, swallowed_errors
 from checks.py.rules_logging import auth_failure_logging, sensitive_logging
+from checks.py.rules_object import lambda_object_authz, object_authz
 from checks.py.rules_session import jwt_rules, password_hashing, session_fixation, timing_compare
 
 CODE_RULES: tuple = (secret_scan, crypto_calls, tls_calls, jwt_rules, password_hashing, session_fixation,
                      timing_compare, cookie_calls, logging_disabled,
                      swallowed_errors, fail_open, sensitive_logging)
 FRAMEWORK_RULES: tuple = (django_config, django_csrf, flask_csrf, flask_config, asgi_config,
-                          error_detail, auth_failure_logging)
-LAMBDA_RULES: tuple = ()
+                          error_detail, auth_failure_logging, object_authz)
+LAMBDA_RULES: tuple = (lambda_object_authz,)
 
 
 def code_findings(project: PyProject) -> list:

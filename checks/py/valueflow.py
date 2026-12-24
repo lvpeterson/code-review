@@ -201,7 +201,7 @@ _LIBS = frozenset(sys.stdlib_module_names) | {
     "flask", "flask_login", "flask_jwt_extended", "flask_restful", "flask_sqlalchemy", "django",
     "rest_framework", "fastapi", "starlette", "sqlalchemy", "sqlmodel", "werkzeug", "pydantic",
     "boto3", "botocore", "bson", "pymongo", "jwt", "jose", "requests", "httpx", "marshmallow",
-    "aws_lambda_powertools",
+    "aws_lambda_powertools", "guardian",
 }
 _BUILTINS = frozenset(dir(builtins))
 

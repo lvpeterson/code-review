@@ -17,7 +17,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-from checks import idor as idor_checks
 from checks.py import auth as pyauth
 from checks.py import guards as pyguards
 from checks.py.callgraph import find_method
@@ -927,7 +926,6 @@ class FastAPIAnalyzer(BaseFrameworkAnalyzer):
 
     def run_baseline_checks(self, routes: list[Route]) -> list[Finding]:
         findings: list[Finding] = []
-        findings += idor_checks.check_id_param_routes(routes)
         findings += pyauth.missing_auth_findings(routes)
         project = self._ctx.get("project") or get_project(self.target_path)
         findings += pyauth.never_denies_findings(self._guards, project)
