@@ -133,6 +133,18 @@ def _exposed(marks: frozenset) -> frozenset:
     return _norm(marks) - {_NOT_USER}
 
 
+def _not_an_owner(v: _Val) -> _Val:
+    """`v` as part of a negated condition."""
+    return v._replace(marks=v.marks - {USER, USER_UNSURE})
+
+
+def _negates(node) -> bool:
+    if isinstance(node, ast.UnaryOp):
+        return isinstance(node.op, (ast.Invert, ast.Not))
+    return isinstance(node, ast.Compare) and any(
+        isinstance(op, (ast.NotEq, ast.NotIn, ast.IsNot)) for op in node.ops)
+
+
 def _pass_through(vals) -> _Val:
     """The result of an operation on `vals`: their marks, with no special kind left."""
     u = _union(vals)
@@ -152,8 +164,7 @@ def _raw_label(name: str) -> str:
 
 _SESSION_KEYS = frozenset({
     "user", "user_id", "userid", "uid", "username", "user_email", "_user_id", "current_user",
-    "current_user_id", "auth_user", "auth_user_id", "_auth_user_id", "account_id", "identity",
-    "principal", "tenant_id", "org_id",
+    "current_user_id", "auth_user", "auth_user_id", "_auth_user_id", "identity", "principal",
 })
 _USER_CALLS = frozenset({"flask_jwt_extended.get_jwt_identity", "flask_jwt_extended.get_current_user"})
 _USER_NAMES = frozenset({"flask_login.current_user", "flask_jwt_extended.current_user"})
@@ -186,6 +197,8 @@ _DATA_METHODS = frozenset({
 # Methods that only re-express an object's own data.
 _SERIALIZERS = frozenset({"dict", "model_dump", "json", "model_dump_json", "to_dict", "copy", "model_copy"})
 _MUTATORS = frozenset({"append", "extend", "add", "update", "insert", "setdefault", "appendleft"})
+# A condition that says what the object is *not* never ties it to the user.
+_NEGATED_COLUMN_METHODS = frozenset({"not_in", "notin_", "is_not", "not_like", "not_ilike"})
 _COLUMN_METHODS = frozenset({"in_", "not_in", "notin_", "like", "ilike", "contains", "is_", "is_not",
                              "between", "startswith", "endswith"})
 _LOG_METHODS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "critical", "log"})
@@ -509,6 +522,8 @@ class _Engine:
         vals = [self.eval(frame, c) for c in ast.iter_child_nodes(node) if isinstance(c, ast.expr)]
         vals += [self.eval(frame, g.iter) for g in getattr(node, "generators", [])]
         vals += [self.eval(frame, k.value) for k in getattr(node, "keywords", [])]
+        if _negates(node):
+            vals = [_not_an_owner(v) for v in vals]
         return _pass_through(vals)
 
     def _name(self, frame: Frame, name: str) -> _Val:
@@ -633,6 +648,9 @@ class _Engine:
         module = frame.fn.module
         args = [self.eval(frame, a) for a in call.args]
         kwargs = [(k.arg, self.eval(frame, k.value)) for k in call.keywords]
+        if isinstance(func, ast.Attribute) and (func.attr == "exclude" or func.attr in _NEGATED_COLUMN_METHODS):
+            args = [_not_an_owner(v) for v in args]
+            kwargs = [(k, _not_an_owner(v)) for k, v in kwargs]
         everything = args + [v for _k, v in kwargs]
         passed = list(call.args) + [k.value for k in call.keywords]
         if any(isinstance(a, ast.Lambda) for a in passed) and not self.readonly:

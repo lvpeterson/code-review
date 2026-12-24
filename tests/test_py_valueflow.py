@@ -430,3 +430,34 @@ def test_unknown_method_on_a_request_instance_is_truncated(tmp_path):
         "@app.route('/o/<oid>')\ndef h(oid):\n    r = Repo(oid)\n    probe(r.fetch_it())\n")})
     assert REQUEST in _marks(project, flow, "r.fetch_it()")
     assert flow.truncated
+
+
+@pytest.mark.parametrize("key", ["org_id", "tenant_id", "account_id"])
+def test_client_selectable_session_key_is_not_user(tmp_path, key):
+    _project, flows = _flows(tmp_path, "flask", {"app.py": _FLASK + (
+        "from m import Project\n"
+        "@app.route('/switch')\ndef switch():\n"
+        f"    session['{key}'] = request.args['org']\n"
+        "    return 'ok'\n"
+        "@app.route('/p/<pid>')\ndef h(pid):\n"
+        f"    return Project.query.filter_by(id=pid, org=session['{key}']).first()\n")})
+    loads = flows["/p/<pid>"].loads
+    assert [s.key_marks for s in loads] == [{REQUEST}]
+
+
+@pytest.mark.parametrize("body", [
+    "    return Order.objects.exclude(owner=request.user).get(pk=oid)\n",
+    "    return Order.objects.filter(pk=oid).exclude(blocked=request.user)\n",
+    "    return Order.objects.filter(~Q(owner=request.user), pk=oid)\n",
+    "    return Order.objects.get(~Q(owner=request.user), pk=oid)\n",
+    "    return get_object_or_404(Order, ~Q(owner=request.user), pk=oid)\n",
+    "    return session.query(Order).filter(Order.id == oid, Order.owner != request.user.id)\n",
+    "    return session.query(Order).filter(Order.id == oid, Order.owner.not_in([request.user.id]))\n",
+])
+def test_negated_condition_is_not_an_ownership_key(tmp_path, body):
+    _project, flow = _one(tmp_path, "django", _django(
+        "from django.db.models import Q\nfrom django.shortcuts import get_object_or_404\nfrom m import Order\n"
+        "from ext import session\ndef v(request, oid):\n" + body, "path('o/<int:oid>/', views.v)"))
+    assert flow.loads
+    for s in flow.loads:
+        assert REQUEST in s.key_marks and USER not in s.key_marks and USER_UNSURE not in s.key_marks
