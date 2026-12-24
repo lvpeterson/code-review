@@ -18,7 +18,8 @@ def test_flask_fastapi_django_results_with_auth_state():
         for route in results[name].routes:
             assert route.meta.get("auth_state") in ("protected", "unprotected", "unknown"), (name, route.path)
     states = {r.path: r.meta["auth_state"] for r in results["flask"].routes}
-    assert states == {"/account": "protected", "/health": "unprotected", "/search": "unprotected"}
+    assert states == {"/account": "protected", "/health": "unprotected", "/search": "unprotected",
+                      "/items/<int:item_id>": "protected"}
     fastapi = {r.path: r.meta["auth_state"] for r in results["fastapi"].routes}
     assert fastapi == {"/api/profile": "protected"}
     assert any(r.path == "items/list/" for r in results["django"].routes)
@@ -35,6 +36,12 @@ def test_tainted_sql_reaches_sink_from_flask_route():
     assert len(found) == 1
     assert found[0].severity == "high" and found[0].confidence != "REVIEW"
     assert found[0].route is not None and found[0].route.path == "/search"
+
+
+def test_unowned_load_attached_to_its_flask_route():
+    found = [f for r in _results().values() for f in r.findings if f.check_id == "PY-AUTHZ-001"]
+    assert [(f.file, f.severity, f.confidence, f.route.path) for f in found] == [
+        ("flask_app.py", "medium", None, "/items/<int:item_id>")]
 
 
 def test_one_unparsed_note():
