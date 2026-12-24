@@ -110,6 +110,148 @@ def extra():
     assert "/extra" not in _paths(by["fastapi"])
 
 
+# -- ownership: fix round 1 --------------------------------------------------------------------
+
+_FASTAPI_REQS = "fastapi\nflask-sqlalchemy\n"
+_LOAD_IDS = {"AUTH-001", "PY-AUTHZ-001"}
+
+
+def _ids(result):
+    return sorted(f.check_id for f in result.findings if f.check_id in _LOAD_IDS)
+
+
+def test_flask_route_in_a_module_importing_a_fastapi_helper_is_kept(tmp_path):
+    views = """from fastapi.encoders import jsonable_encoder
+from web import app
+from models import Order
+
+
+@app.get('/flask/orders/<int:order_id>')
+def flask_order(order_id):
+    return jsonable_encoder(Order.query.get(order_id))
+"""
+    web = "from flask import Flask\n\napp = Flask(__name__)\n"
+    by = _scan(tmp_path, {"requirements.txt": _REQS, "models.py": _MODELS, "web.py": web, "views.py": views})
+    assert _paths(by["flask"]) == ["/flask/orders/<int:order_id>"]
+    assert _ids(by["flask"]) == ["AUTH-001", "PY-AUTHZ-001"]
+
+
+def test_flask_app_mounted_under_fastapi_does_not_take_the_fastapi_routes(tmp_path):
+    main = """from fastapi import FastAPI
+from fastapi.middleware.wsgi import WSGIMiddleware
+from flask import Flask
+from models import Order, db
+
+app = FastAPI()
+flask_app = Flask(__name__)
+app.mount('/v1', WSGIMiddleware(flask_app))
+
+
+@app.get('/fastapi/orders/{order_id}')
+def fastapi_order(order_id: int, next: str = ''):
+    return db.query(Order).get(order_id)
+"""
+    by = _scan(tmp_path, {"requirements.txt": _REQS, "models.py": _MODELS, "main.py": main})
+    assert _paths(by["flask"]) == []
+    assert _paths(by["fastapi"]) == ["/fastapi/orders/{order_id}"]
+    assert "PY-AUTHZ-001" in _ids(by["fastapi"])
+    assert not {f.check_id for f in by["flask"].findings} & {"PY-XSS-003", "SSRF-001", "AUTH-001", "PY-AUTHZ-001"}
+
+
+def test_fastapi_routes_in_a_module_importing_flask_sqlalchemy_are_not_flask_routes(tmp_path):
+    api = """from fastapi import FastAPI
+from flask_sqlalchemy import SQLAlchemy
+from models import Order, db
+
+app = FastAPI()
+
+
+@app.get('/x/{order_id}')
+def one(order_id: int):
+    return db.query(Order).get(order_id)
+"""
+    by = _scan(tmp_path, {"requirements.txt": _REQS, "models.py": _MODELS, "api.py": api})
+    assert _paths(by["flask"]) == []
+    assert _paths(by["fastapi"]) == ["/x/{order_id}"]
+
+
+@pytest.mark.parametrize("mine,cls,other", [("flask", "Flask", "fastapi"), ("fastapi", "FastAPI", "flask")])
+def test_factory_app_imported_into_a_bare_module_follows_the_factory_module(tmp_path, mine, cls, other):
+    web = f"""from {mine} import {cls}
+
+
+def create_app():
+    return {cls}(__name__)
+
+
+app = create_app()
+"""
+    views = """from web import app
+
+
+@app.get('/made')
+def made():
+    return 'x'
+"""
+    files = {"requirements.txt": _REQS, "models.py": _MODELS, "web.py": web, "views.py": views,
+             "api.py": _FASTAPI if other == "fastapi" else _FLASK}
+    by = _scan(tmp_path, files)
+    assert "/made" in _paths(by[mine])
+    assert "/made" not in _paths(by[other])
+
+
+def test_extension_packages_do_not_count_as_the_framework(tmp_path):
+    api = """from flask_sqlalchemy import SQLAlchemy
+from deps import app
+from models import Order, db
+
+
+@app.get('/x/{order_id}')
+def one(order_id: int):
+    return db.query(Order).get(order_id)
+"""
+    by = {r.framework: r for r in pytaint.run_results(tmp_path, {"requirements.txt": _FASTAPI_REQS, "models.py": _MODELS, "api.py": api,
+                          "deps.py": "from builder import build\n\napp = build()\n"}, ["fastapi"])}
+    assert _paths(by["fastapi"]) == ["/x/{order_id}"]
+    assert _ids(by["fastapi"]) == ["AUTH-001", "PY-AUTHZ-001"]
+
+
+def test_undecidable_app_reports_each_finding_once(tmp_path):
+    api = """from flask import Flask
+from fastapi import FastAPI
+from factory import build
+from models import Order, db
+
+app = build()
+
+
+@app.get('/both/{order_id}')
+def both(order_id: int):
+    return db.query(Order).get(order_id)
+"""
+    by = _scan(tmp_path, {"requirements.txt": _REQS, "models.py": _MODELS, "api.py": api})
+    assert _paths(by["flask"]) == _paths(by["fastapi"]) == ["/both/{order_id}"]
+    found = [f for r in by.values() for f in r.findings if f.check_id in _LOAD_IDS]
+    assert sorted(f.check_id for f in found) == ["AUTH-001", "PY-AUTHZ-001"]
+    for f in found:
+        assert "both the flask and fastapi" in f.description, f.description
+
+
+def test_same_place_merge_keeps_the_stronger_finding_and_leaves_one_framework_alone():
+    from checks.py.merge import postprocess
+    from core.models import Finding, ScanResult
+
+    def finding(severity, confidence, title):
+        return Finding("AUTH-001", severity, title, "d.", "a.py", 3, confidence=confidence)
+
+    flask = ScanResult("python", "flask", findings=[finding("low", "REVIEW", "weak"), finding("low", None, "second")])
+    fastapi = ScanResult("python", "fastapi", findings=[finding("high", None, "strong")])
+    postprocess([flask, fastapi])
+    kept = flask.findings + fastapi.findings
+    assert [(f.title, f.severity, f.confidence) for f in kept] == [("strong", "high", None), ("second", "low", None)]
+    assert "flask and fastapi" in kept[0].description and "flask and fastapi" not in kept[1].description
+
+
 # -- environment-name dev guards --------------------------------------------------------------
 
 _GUARDED = """import os

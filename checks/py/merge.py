@@ -323,13 +323,51 @@ def _apply_lmb_precedence(py: list) -> None:
         r.findings = [f for f in out if id(f) not in gone]
 
 
+# The two analyzers that both claim a route when an app's framework cannot be decided.
+_UNDECIDED = ("flask", "fastapi")
+_BOTH_NOTE = " Reported by both the flask and fastapi analyzers."
+
+
+def _one_per_place(py: list) -> None:
+    """One finding per (check_id, file, line) across the Flask and FastAPI results. Findings of
+    one result are never merged with each other: the i-th of one pairs with the i-th of the
+    other. The one that stays takes the higher severity and the more certain confidence. Code-rule
+    findings pair only with the same title and text: two that differ say two things.
+    Object-load findings are keyed by load site in `_one_object_finding`."""
+    pair = sorted((r for r in py if r.framework in _UNDECIDED), key=lambda r: _order(r.framework))
+    if len(pair) != 2:
+        return
+    places: list = []
+    for r in pair:
+        seen: dict = {}
+        for f in r.findings:
+            if getattr(f, "_authz_col", None) is None:
+                said = (f.title, f.description) if _is_rule_finding(f) else ()
+                seen.setdefault(_key(f) + said, []).append(f)
+        places.append(seen)
+    replace: dict = {}
+    gone: set = set()
+    for key, mine in places[0].items():
+        for a, b in zip(mine, places[1].get(key, ())):
+            sure = b if a.confidence is not None and b.confidence is None else a
+            best = copy.copy(sure)  # findings are cached and shared
+            best.severity = max(a.severity, b.severity, key=lambda x: _SEVERITY.get(x, 0))
+            best.description += _BOTH_NOTE
+            replace[id(a)] = best
+            gone.add(id(b))
+    for r in pair:
+        r.findings = [replace.get(id(f), f) for f in r.findings if id(f) not in gone]
+
+
 def _one_object_finding(py: list) -> None:
     """One PY-AUTHZ-001 per load site. The web finding wins over the Lambda one (spec decision
     5) and takes its severity and certainty where higher; web findings of several analyzers
     are merged, with every caller listed."""
     groups: dict = {}
+    frameworks: dict = {}
     for r in sorted(py, key=lambda r: _order(r.framework)):
         for f in r.findings:
+            frameworks.setdefault(id(f), set()).add(r.framework)
             col = getattr(f, "_authz_col", None)
             if col is not None:
                 groups.setdefault((_posix(f), f.line, col), []).append(f)
@@ -347,6 +385,8 @@ def _one_object_finding(py: list) -> None:
             best.confidence, best.title = None, sure[0].title
         callers = list(dict.fromkeys(c for f in members for c in f._authz_callers))
         best.description = with_callers((sure[0] if sure else best)._authz_base, callers)
+        if set(_UNDECIDED) <= set().union(*(frameworks[id(f)] for f in members)):
+            best.description += _BOTH_NOTE
         replace[id(kept[0])] = best
         gone |= {id(f) for f in members if f is not kept[0]}
     for r in py:
@@ -390,7 +430,8 @@ def _flow_note(py: list) -> None:
 def _rule_steps(py: list) -> None:
     """The rule steps, each guarded on its own: a failing step keeps the findings of the steps
     before it (and of the taint merge) and adds one note."""
-    for step in (_collapse_code_duplicates, _collapse_secret_duplicates, _attribute_code_findings, _apply_lmb_precedence, _one_object_finding, _flow_note, _failure_note):
+    for step in (_collapse_code_duplicates, _collapse_secret_duplicates, _attribute_code_findings, _apply_lmb_precedence, _one_object_finding, _one_per_place,
+                 _flow_note, _failure_note):
         snapshot = [list(r.findings) for r in py]
         try:
             step(py)
