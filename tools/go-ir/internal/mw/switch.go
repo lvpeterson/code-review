@@ -106,12 +106,34 @@ func (a *analyzer) clauseErr(tag ast.Expr, cc *ast.CaseClause, at token.Pos) (s 
 				ne, eq = ne || m[2] == "!=", eq || m[2] == "=="
 			}
 		}
+		is, isNot := false, false
+		for _, x := range a.errIs(text) {
+			if a.isErrVar(x.name, at, reads) {
+				is, isNot = is || !x.neg, isNot || x.neg
+			}
+		}
 		or := strings.Contains(text, "||") || len(cc.List) > 1
-		s.in = s.in || ne || (eq && or)
-		s.after = s.after || eq || (ne && strings.Contains(text, "&&"))
-		s.clear = eq && !ne && !or && len(ms) == 1
+		s.in = s.in || ne || is || (eq && or)
+		s.after = s.after || eq || isNot || (ne && strings.Contains(text, "&&"))
+		s.clear = eq && !ne && !is && !isNot && !or && len(ms) == 1
 	}
 	return s
+}
+
+type errIsTest struct {
+	name string
+	neg  bool
+}
+
+// errIs lists each errors.Is(err, X) and errors.As(err, &x) in the text of a test: true only on an error.
+func (a *analyzer) errIs(text string) []errIsTest {
+	var out []errIsTest
+	for _, m := range errIsRE.FindAllStringSubmatch(text, -1) {
+		if defaultName(a.imports[m[2]]) == "errors" {
+			out = append(out, errIsTest{m[3], m[1] != ""})
+		}
+	}
+	return out
 }
 
 // errName: a switch is often on the credential or on what was looked up with it (switch scheme { ... },

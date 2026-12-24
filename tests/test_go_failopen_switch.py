@@ -8,7 +8,7 @@ import shutil
 import pytest
 
 from languages.go import helper, model
-from tests.test_go_failopen import _front, _http_app, _mw
+from tests.test_go_failopen import HTTP_HEAD, _front, _http_app, _mw
 from tests.test_go_failopen_parity import _refs
 from tests.test_go_failopen_proof import _gin_stop_app
 
@@ -125,6 +125,47 @@ GIN_COPY.update({
     "okHelper": ("", ERRBR.format("denyAll(c)"), DENIES),
     "okHelperAfterCopy": ("", ERRBR.format("cp := c.Copy()\n\t\tlog.Println(cp.FullPath())\n\t\tdenyAll(c)"), DENIES),
 })
+IS, ISNOT = "errors.Is(err, http.ErrNoCookie)", "!errors.Is(err, http.ErrNoCookie)"
+NEXT = "\n\tc.Next()"
+
+
+def _if(cond, body, more=""):
+    return f"if {cond} {{\n\t\t{body}\n\t}}{more}"
+
+
+# errors.Is and errors.As are true only on an error
+GIN_IS = {
+    "isLog": ("", _if(IS, LOG) + NEXT, OPEN),
+    "isLogEnd": ("", _if(IS, LOG), OPEN),
+    "isNext": ("", _if(IS, "c.Next()\n\t\treturn") + "\n\t" + OKERR, OPEN),
+    "isWrites": ("", _if(IS, 'c.String(401, "bad")') + NEXT, OPEN),
+    "isReturn": ("", _if(IS, "return") + "\n\t" + OKERR, OPEN),
+    "isElseDenies": ("", _if(IS, LOG, " else if err != nil {\n\t\t" + DENY + "\n\t}") + NEXT, OPEN),
+    "isOr": ("", _if(IS + " || errors.Is(err, http.ErrBodyNotAllowed)", LOG) + NEXT, OPEN),
+    "isAnd": ("", _if(IS + ' && raw != "x"', LOG) + NEXT, OPEN),
+    "isNot": ("", _if(ISNOT, DENY) + NEXT, OPEN),
+    "isNotTwice": ("", _if(ISNOT + " && !errors.Is(err, http.ErrBodyNotAllowed)", DENY) + NEXT, OPEN),
+    "isNotElse": ("", _if(ISNOT, DENY, " else {\n\t\t" + LOG + "\n\t}") + NEXT, OPEN),
+    "asLog": ("", "var pe *http.ProtocolError\n\t" + _if("errors.As(err, &pe)", LOG) + NEXT, OPEN),
+    "isInit": ("", _if("_, err := jwt.Parse(raw, kf); " + IS, LOG) + "\n\t_ = err", OPEN),
+    "swIsLog": ("", _sw("", ("case " + IS, LOG)) + NEXT, OPEN),
+    "swIsLogDefaultDenies": ("", _sw("", ("case " + IS, LOG), (NE, DENY)) + NEXT, OPEN),
+    "swIsNext": ("", _sw("", ("case " + IS, "c.Next()\n\t\treturn"), (NE, DENY)) + NEXT, OPEN),
+    "swIsNot": ("", _sw("", ("case " + ISNOT, DENY)) + NEXT, OPEN),
+    "swAsLog": ("var pe *http.ProtocolError", _sw("", ("case errors.As(err, &pe)", LOG), (NE, DENY)) + NEXT, OPEN),
+    # correct code
+    "okIsDeny": ("", _if(IS, DENY) + "\n\t" + OKERR, DENIES),
+    "okIsInside": ("", _if("err != nil", _if(IS, LOG) + "\n\t\t" + DENY) + NEXT, DENIES),
+    "okIsBoth": ("", _if(IS, DENY, " else if err != nil {\n\t\t" + DENY + "\n\t}") + NEXT, DENIES),
+    "okSwIs": ("", _sw("", ("case " + IS, DENY), (NE, DENY)) + NEXT, DENIES),
+    "okSwIsDefault": ("", _sw("", (EQ, SET), ("case " + IS, LOG + "\n\t\t" + DENY), (DEF, DENY)) + NEXT, DENIES),
+    # any name: what errors.Is is given is an error
+    "isNamed": ("failure := lookupErr(raw)", _if("errors.Is(failure, http.ErrNoCookie)", "log.Println(failure)") + "\n\t" + OKERR, OPEN),
+    "swIsNamed": ("failure := lookupErr(raw)", _sw("", ("case errors.Is(failure, http.ErrNoCookie)", "log.Println(failure)")) + "\n\t" + OKERR, OPEN),
+    # an error that has nothing to do with the credential
+    "okIsOther": ("other := loadPrefs()", _if("errors.Is(other, http.ErrNoCookie)", "log.Println(other)") + "\n\t" + OKERR, DENIES),
+    "okSwIsOther": ("other := loadPrefs()", _sw("", ("case errors.Is(other, http.ErrNoCookie)", "log.Println(other)")) + "\n\t" + OKERR, DENIES),
+}
 HELPERS = """package main
 
 import "github.com/gin-gonic/gin"
@@ -142,11 +183,15 @@ func denyLater(c *gin.Context) { go c.AbortWithStatus(401) }
 
 func lower(s string) string { return s }
 
+func lookupErr(raw string) error { return nil }
+
+func loadPrefs() error { return nil }
+
 type user struct{}
 
 func lookupUser(raw string) *user { return nil }
 """
-GIN_ALL = {**GIN, **GIN_COPY}
+GIN_ALL = {**GIN, **GIN_COPY, **GIN_IS}
 
 
 def _gin(root):
@@ -159,6 +204,10 @@ HTTP = {
     "hLog": (_sw("", (NE, "logErr(err)")), OPEN),
     "hDefaultLogs": (_sw("", (EQ, "logErr(nil)"), (DEF, "logErr(err)")), OPEN),
     "hTag": (_sw("err", ("case nil", ""), (DEF, "logErr(err)")), OPEN),
+    "hIsLog": (_if(IS, "logErr(err)"), OPEN),
+    "hIsNot": (_if(ISNOT, HDENY), OPEN),
+    "hSwIsLog": (_sw("", ("case " + IS, "logErr(err)"), (NE, HDENY)), OPEN),
+    "hOkIsDeny": (_if(IS, HDENY) + "\n\t\t" + _if("err != nil", HDENY), DENIES),
     "hWrites": (_sw("", (NE, 'http.Error(w, "bad", 401)')), OPEN),
     "hOkDeny": (_sw("", (NE, HDENY)), DENIES),
     "hOkDefault": (_sw("err", ("case nil", ""), (DEF, HDENY)), DENIES),
@@ -167,7 +216,7 @@ HTTP = {
 
 
 def _http(root):
-    _http_app(root, [_mw(n, PARSE + b) for n, (b, _) in HTTP.items()])
+    _http_app(root, [_mw(n, PARSE + b) for n, (b, _) in HTTP.items()], HTTP_HEAD.replace("import (", 'import (\n\t"errors"', 1))
     (root / "log.go").write_text("package main\n\nfunc logErr(err error) {}\n", encoding="utf-8")
 
 

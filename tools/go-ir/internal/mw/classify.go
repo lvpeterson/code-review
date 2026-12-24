@@ -39,6 +39,7 @@ const scopedReason = "deny condition is conjunctive, path-scoped or inverted"
 var (
 	reqRE        = regexp.MustCompile(`Header|Cookie|Query|FormValue|PostForm|Authorization|BasicAuth|[Bb]earer|[Tt]oken|[Ss]ession|[Jj][Ww][Tt]|[Aa]pi[_-]?[Kk]ey`)
 	credRE       = regexp.MustCompile(`Authorization|\.Cookies?\(|BasicAuth\(`)
+	errIsRE      = regexp.MustCompile(`(!\s*\(*)?\b(\w+)\.(?:Is|As)\(\s*([A-Za-z_]\w*)\s*,`)
 	nilCmpRE     = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*(!=|==)\s*nil`)
 	credFixedRE  = regexp.MustCompile(`Authorization|\.Cookies?\(|BasicAuth\(|[Bb]earer`)
 	credAccessRE = regexp.MustCompile(`(?:Header\.(?:Get|Values)|GetHeader|Query\(\)\.Get|Query|Form\.Get|FormValue|PostForm|Cookie|Param|` +
@@ -1071,6 +1072,13 @@ func (a *analyzer) isErrVar(name string, pos token.Pos, reads bool) bool {
 // leafPolarity: "abs" when the leaf is true on an absent or invalid credential,
 // "pres" when it is true on a present or valid one, "" when not known.
 func (a *analyzer) leafPolarity(e ast.Expr, reads bool) string {
+	if call, ok := e.(*ast.CallExpr); ok {
+		for _, x := range a.errIs(a.fd.text(call)) {
+			if a.isErrVar(x.name, call.Pos(), reads) {
+				return "abs"
+			}
+		}
+	}
 	b, ok := e.(*ast.BinaryExpr)
 	if !ok {
 		return "pres" // a bare boolean (ok, valid, validate(tok)) is true when valid
@@ -1328,6 +1336,11 @@ func (a *analyzer) caseFails(s *ast.SwitchStmt, cc *ast.CaseClause) bool {
 	for _, e := range cc.List {
 		for _, m := range nilCmpRE.FindAllStringSubmatch(a.fd.text(e), -1) {
 			if m[2] == "!=" && strings.Contains(strings.ToLower(m[1]), "err") {
+				return true
+			}
+		}
+		for _, x := range a.errIs(a.fd.text(e)) {
+			if !x.neg && strings.Contains(strings.ToLower(x.name), "err") {
 				return true
 			}
 		}
@@ -1637,6 +1650,14 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	}
 	errCons := hasNe || (hasEq && mixed)
 	errOther := hasEq || (hasNe && mixed)
+	for _, x := range a.errIs(ctext) { // never a proof: another error may be denied elsewhere
+		if strings.Contains(strings.ToLower(x.name), "err") {
+			peNe, peEq = peNe || !x.neg, peEq || x.neg
+		}
+		if a.isErrVar(x.name, s.Cond.Pos(), reads) {
+			errCons, errOther = errCons || !x.neg, errOther || x.neg
+		}
+	}
 	rowCons := hasNe && neRow && !(hasEq && mixed)
 	rowOther := hasEq && eqRow && !(hasNe && mixed)
 	allCred, absCons, absElse := a.condInfo(s.Cond, reads)

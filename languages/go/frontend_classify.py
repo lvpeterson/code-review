@@ -18,6 +18,7 @@ from languages.go.tables import load_tables
 _REQ_RE = re.compile(r"Header|Cookie|Query|FormValue|PostForm|Authorization|BasicAuth|"
                      r"[Bb]earer|[Tt]oken|[Ss]ession|[Jj][Ww][Tt]|[Aa]pi[_-]?[Kk]ey")
 _CRED_RE = re.compile(r"Authorization|\.Cookies?\(|BasicAuth\(")
+_ERR_IS_RE = re.compile(r"(!\s*\(*)?\b(\w+)\.(?:Is|As)\(\s*([A-Za-z_]\w*)\s*,")
 _NIL_CMP_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(!=|==)\s*nil")
 _NAME_TOKEN_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 _CRED_TOKENS = frozenset({"authorization", "auth", "bearer", "token", "jwt", "session",
@@ -1031,6 +1032,11 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         return tracked if tracked is not None else (
             reads and "err" in vname.lower() and vname not in eassign)
 
+    def err_is(text):
+        """(variable, negated) of each errors.Is(err, X) and errors.As(err, &x) in a test: true only on an error."""
+        return [(m.group(3), bool(m.group(1))) for m in _ERR_IS_RE.finditer(text)
+                if _default_name(imports.get(m.group(2), "")) == "errors"]
+
     def is_len_call(n):
         func = n.child_by_field_name("function") if n is not None and n.type == "call_expression" else None
         return func is not None and func.type == "identifier" and _t(func) == "len"
@@ -1038,6 +1044,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     def leaf_polarity(n, reads):
         """"abs" when the leaf is true on an absent or invalid credential, "pres" when it is
         true on a present or valid one, None when the direction is not known."""
+        if n.type == "call_expression" and any(is_err_var(v, n.start_byte, reads) for v, _ in err_is(_t(n))):
+            return "abs"
         if n.type != "binary_expression":
             return "pres"   # a bare boolean (ok, valid, validate(tok)) is true when valid
         op = _t(n.child_by_field_name("operator"))
@@ -1100,6 +1108,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         for v in vals:
             if any(m.group(2) == "!=" and "err" in m.group(1).lower() for m in _NIL_CMP_RE.finditer(_t(v))):
                 return True
+            if any(not neg and "err" in name.lower() for name, neg in err_is(_t(v))):
+                return True
             all_cred, absent, _ = cond_info(v, reads_request(v))
             if all_cred and (absent or bad_test(v)):
                 return True
@@ -1148,10 +1158,14 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 pe = pe or (m.group(2) == "==" and err_name(m.group(1)))
                 if err_name(m.group(1)) and is_err_var(m.group(1), at, reads):
                     ne, eq = ne or m.group(2) == "!=", eq or m.group(2) == "=="
+            is_, is_not = False, False
+            for name, neg in err_is(text):
+                if is_err_var(name, at, reads):
+                    is_, is_not = is_ or not neg, is_not or neg
             alt = "||" in text or len(vals) > 1
-            inside = inside or ne or (eq and alt)
-            after = after or eq or (ne and "&&" in text)
-            clear = eq and not ne and not alt and len(ms) == 1
+            inside = inside or ne or is_ or (eq and alt)
+            after = after or eq or is_not or (ne and "&&" in text)
+            clear = eq and not ne and not is_ and not is_not and not alt and len(ms) == 1
         return inside, after, clear, pe
 
     def clause_body(parts, i):
@@ -1264,6 +1278,11 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             mixed = (has_ne and "&&" in ctext) or (has_eq and "||" in ctext)
             err_cons = has_ne or (has_eq and mixed)
             err_other = has_eq or (has_ne and mixed)
+            for name, neg in err_is(ctext):   # never a proof: another error may be denied elsewhere
+                if "err" in name.lower():
+                    pe_ne, pe_eq = pe_ne or not neg, pe_eq or neg
+                if is_err_var(name, cond.start_byte, reads):
+                    err_cons, err_other = err_cons or not neg, err_other or neg
             row_cons = has_ne and ne_row and not (has_eq and mixed)
             row_other = has_eq and eq_row and not (has_ne and mixed)
             all_cred, abs_cons, abs_else = (cond_info(cond, reads) if cond is not None
