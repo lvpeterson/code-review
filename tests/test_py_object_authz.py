@@ -758,3 +758,62 @@ def test_dependency_load_keyed_by_the_verified_credential_is_not_reported(tmp_pa
 def test_verified_claims_overridden_by_the_client_are_reported(tmp_path, load):
     head = "def dep(x_as: str = Header(None), token: str = Depends(oauth2), s=Depends(get_db)):\n"
     _flags(tmp_path, "fastapi", _dependency(head, load))
+
+
+# -- fix round 1: Lambda calls that reach an item by a client id without a load site (P52) --
+
+_OID = "oid = event['pathParameters']['id']\n"
+_SUB_ID = "oid = event['requestContext']['authorizer']['claims']['sub']\n"
+_OPAQUE = {
+    "delete_item": "table.delete_item(Key={'id': oid})",
+    "update_item": "table.update_item(Key={'id': oid}, UpdateExpression='SET s = :s')",
+    "put_item": "table.put_item(Item={'id': oid, 'v': 'x'})",
+    "query": "table.query(KeyConditionExpression=Key('pk').eq(oid))",
+    "query_string": "table.query(KeyConditionExpression='pk = :p', ExpressionAttributeValues={':p': oid})",
+    "sql_delete": 'cur.execute("DELETE FROM o WHERE id=%s", (oid,))',
+    "sql_fstring": 'cur.execute(f"DELETE FROM o WHERE id={oid}")',
+    "query_spread": "table.query(**{'KeyConditionExpression': Key('pk').eq(oid)})",
+}
+
+
+@pytest.mark.parametrize("call", _OPAQUE.values(), ids=_OPAQUE)
+def test_lambda_opaque_access_by_a_client_id_is_review(tmp_path, call):
+    f = _authz(run(tmp_path, _lambda(_OID + call + "\nreturn {'statusCode': 204}"), "lambda"))
+    assert [(x.severity, x.confidence, x.line) for x in f] == [("medium", "REVIEW", 6)]
+
+
+@pytest.mark.parametrize("call", _OPAQUE.values(), ids=_OPAQUE)
+def test_lambda_opaque_access_by_the_authorizer_is_clean(tmp_path, call):
+    assert not _authz(run(tmp_path, _lambda(_SUB_ID + call + "\nreturn {'statusCode': 204}"), "lambda"))
+
+
+@pytest.mark.parametrize("body", [
+    "table.delete_item(Key={'owner': sub, 'id': oid})",
+    "table.delete_item(Key={'pk': f'USER#{sub}', 'sk': oid})",
+    "table.query(KeyConditionExpression=Key('pk').eq(sub) & Key('sk').eq(oid))",
+    'cur.execute("DELETE FROM o WHERE id=%s AND owner=%s", (oid, sub))',
+    'cur.execute("INSERT INTO o (id, owner) VALUES (%s, %s)", (oid, sub))',
+    "table.put_item(Item={'id': str(uuid.uuid4()), 'text': oid})",
+    "item = table.get_item(Key={'id': oid})['Item']\nif item['owner'] != sub:\n    return {'statusCode': 403}\n"
+    "table.delete_item(Key={'id': oid})",
+], ids=["key", "composite", "condition", "sql_owner", "sql_insert", "generated_id", "checked_first"])
+def test_lambda_scoped_opaque_access_is_clean(tmp_path, body):
+    head = _OID + "sub = event['requestContext']['authorizer']['claims']['sub']\n"
+    assert not _authz(run(tmp_path, _lambda(head + body + "\nreturn {'statusCode': 204}"), "lambda"))
+
+
+@pytest.mark.parametrize("body", [
+    'cur.execute("UPDATE o SET owner=%s WHERE id=%s", (sub, oid))',
+    'cur.execute("DELETE FROM o WHERE id=%s OR owner=%s", (oid, sub))',
+], ids=["user_is_assigned", "or"])
+def test_lambda_sql_that_does_not_scope_by_the_user_is_review(tmp_path, body):
+    head = _OID + "sub = event['requestContext']['authorizer']['claims']['sub']\n"
+    f = _authz(run(tmp_path, _lambda(head + body + "\nreturn {'statusCode': 204}"), "lambda"))
+    assert [x.confidence for x in f] == ["REVIEW"]
+
+
+def test_lambda_access_before_the_check_is_reported(tmp_path):
+    body = (_OID + "sub = event['requestContext']['authorizer']['claims']['sub']\n"
+            "item = table.get_item(Key={'id': oid})['Item']\ntable.delete_item(Key={'id': oid})\n"
+            "if item['owner'] != sub:\n    return {'statusCode': 403}\nreturn {'statusCode': 204}")
+    assert len(_authz(run(tmp_path, _lambda(body), "lambda"))) == 1

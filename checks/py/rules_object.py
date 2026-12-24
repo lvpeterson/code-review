@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import ast
 import builtins
+import re
+from types import SimpleNamespace
 from typing import Optional
 
 from checks import idor as idor_checks
@@ -68,6 +70,10 @@ _IDENTITY_MODELS = frozenset({"user", "users", "account", "principal", "token", 
                               "credential", "member", "identity"})
 _GUARDIAN_LOOKUPS = frozenset({"guardian.shortcuts.get_objects_for_user", "guardian.shortcuts.get_object_or_403",
                                "guardian.utils.get_object_or_403"})
+# Calls that reach an item by key without the value flow recording a load.
+_DYNAMO_KEYS = {"get_item": "Key", "update_item": "Key", "delete_item": "Key", "put_item": "Item"}
+_EXECUTE = frozenset({"execute", "executemany"})
+_PLACEHOLDER = re.compile(r"%s|\?|%\((\w+)\)s|(?<![:\w]):([A-Za-z_]\w*)")
 _EVENT_TRIGGERS = ("s3 event", "sns", "sqs", "eventbridge", "dynamodb stream", "schedule")
 _HTTP_EVENT_KEYS = frozenset({"headers", "body", "queryStringParameters", "pathParameters", "requestContext",
                               "httpMethod", "rawPath"})
@@ -577,6 +583,7 @@ class _Run:
         self._marks: dict = {}
         self.mark = ""
         self._ctxs: dict = {}
+        self.guarded: dict = {}  # load site number -> frame id -> nodes behind a check on it
 
     def marks(self, frame, node) -> frozenset:
         key = (id(frame), id(node))
@@ -902,11 +909,10 @@ class _Run:
             owned[id(f)] = region | self._permission_gates(f)
             unsure = unsure or maybe
 
-        def covered(frame, node, hops: int = 0) -> bool:
-            if id(node) in owned.get(id(frame), ()):
-                return True
-            up = frame.caller
-            return up is not None and hops <= vf.MAX_DEPTH and covered(up, frame.call, hops + 1)
+        self.guarded[site.id] = owned
+
+        def covered(frame, node) -> bool:
+            return _behind(owned, frame, node)
 
         bare = False  # some use of the object is not behind a check
         for f in frames:
@@ -982,6 +988,127 @@ class _Run:
                     if OBJ in ctx.marks(a) or vf.expr_origins(self.project, self.flow, f, a) & site.param_names:
                         return True
         return False
+
+    # -- Lambda calls that reach an item by key without a load site ------------------
+
+    def _bound(self, frame, node):
+        """`node`, or what the name `node` was bound to when that is one thing, unchanged."""
+        if isinstance(node, ast.Name):
+            binds = _bindings_of(_shape(self.project, frame.fn.node), node.id)
+            if len(binds) == 1 and binds[0][1] is not None \
+                    and not any(_changes(n, node.id) for n in ast.walk(frame.fn.node)):
+                return binds[0][1]
+        return node
+
+    def key_arguments(self, frame, call: ast.Call) -> list:
+        leaf = _leaf(call)
+        kw = {k.arg: k.value for k in call.keywords if k.arg}
+        if not isinstance(call.func, ast.Attribute):
+            return []
+        if leaf in _DYNAMO_KEYS:
+            doc = kw.get(_DYNAMO_KEYS[leaf])
+            if doc is None:
+                return [k.value for k in call.keywords if k.arg is None]
+            return [doc]
+        if leaf == "query" and "KeyConditionExpression" in kw:
+            return [kw["KeyConditionExpression"]] + [v for k, v in kw.items() if k == "ExpressionAttributeValues"]
+        if leaf == "query" and not call.args:
+            return [k.value for k in call.keywords if k.arg is None]  # `table.query(**params)`
+        if leaf in _EXECUTE:
+            return [*call.args[:2], *(kw[k] for k in ("parameters", "params", "vars") if k in kw)]
+        return []
+
+    def client_key(self, frame, call: ast.Call, args: list) -> list:
+        """The key arguments the client chooses part of."""
+        if _leaf(call) == "put_item":
+            doc = self._bound(frame, args[0])
+            if isinstance(doc, ast.Dict) and None not in doc.keys:
+                keys = [v for k, v in zip(doc.keys, doc.values) if isinstance(k, ast.Constant)
+                        and isinstance(k.value, str) and (_is_id(k.value) or k.value.lower() in ("pk", "sk", "key"))]
+                if keys:
+                    args = keys
+        return [a for a in args if REQ in self.marks(frame, a)]
+
+    def scoped_access(self, frame, call: ast.Call, args: list) -> bool:
+        """The key or condition of the call pins it to the user's own items."""
+        leaf = _leaf(call)
+        if leaf in _DYNAMO_KEYS:
+            return self._user_entry(frame, args[0])
+        if leaf == "query":
+            condition = self._bound(frame, args[0])
+            if isinstance(condition, (ast.Constant, ast.JoinedStr)):
+                return len(args) > 1 and self._user_entry(frame, args[1])
+            return self._key_condition(frame, condition)
+        return len(args) > 1 and self._sql_scoped(frame, args[0], args[1])
+
+    def _user_entry(self, frame, node) -> bool:
+        doc = self._bound(frame, node)
+        if isinstance(doc, ast.Dict):
+            return any(self.user_value(frame, v) == YES for v in doc.values)
+        return self.user_value(frame, node) == YES
+
+    def _key_condition(self, frame, node) -> bool:
+        node = self._bound(frame, node)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
+            return self._key_condition(frame, node.left) or self._key_condition(frame, node.right)
+        return isinstance(node, ast.Call) and _leaf(node) in ("eq", "begins_with") and len(node.args) == 1 \
+            and self.user_value(frame, node.args[0]) == YES
+
+    def _sql_scoped(self, frame, statement, parameters) -> bool:
+        """A literal statement whose `column = <user>` is in its WHERE clause, or an INSERT of the user."""
+        statement, parameters = self._bound(frame, statement), self._bound(frame, parameters)
+        if isinstance(statement, ast.Call) and _leaf(statement) == "text" and len(statement.args) == 1:
+            statement = self._bound(frame, statement.args[0])
+        if not (isinstance(statement, ast.Constant) and isinstance(statement.value, str)):
+            return False
+        sql = statement.value.lower()
+        if isinstance(parameters, (ast.Tuple, ast.List)):
+            users = {i for i, v in enumerate(parameters.elts) if self.user_value(frame, v) == YES}
+        elif isinstance(parameters, ast.Dict):
+            users = {k.value.lower() for k, v in zip(parameters.keys, parameters.values)
+                     if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                     and self.user_value(frame, v) == YES}
+        else:
+            return False
+        if not users:
+            return False
+        if sql.lstrip().startswith("insert"):
+            return not re.search(r"\b(select|update|replace)\b", sql)
+        where = re.search(r"\bwhere\b", sql)
+        if where is None or re.search(r"\b(or|not|union)\b", sql):
+            return False
+        for i, m in enumerate(_PLACEHOLDER.finditer(sql)):
+            name = m.group(1) or m.group(2)
+            if (name or i) in users and m.start() > where.end() and re.search(r"(?<![!<>])=\s*$", sql[:m.start()]):
+                return True
+        return False
+
+    def unrecorded_access(self, verdicts: dict) -> list:
+        """(frame, call) for each keyed call by a client id that no load site answers for."""
+        loads = {id(site.node) for site in self.flow.loads}
+        out = []
+        for f in self.flow.frames:
+            if not isinstance(f.fn.node, _FUNC):
+                continue
+            for n in ast.walk(f.fn.node):
+                if not isinstance(n, ast.Call) or id(n) in loads:
+                    continue
+                args = self.key_arguments(f, n)
+                if not args or any(m.startswith("load:") for a in args
+                                   for m in vf.expr_marks(self.project, self.flow, f, a)):
+                    continue
+                client = self.client_key(f, n, args)
+                if not client or self.scoped_access(f, n, args):
+                    continue
+                origins = frozenset().union(*(vf.expr_origins(self.project, self.flow, f, a) for a in client))
+                # A load of the same ids is already reported, or its check covers this call.
+                if origins and any(origins <= site.param_names
+                                   and (verdicts.get(site.id) != OWNED
+                                        or _behind(self.guarded.get(site.id, {}), f, n))
+                                   for site in self.flow.loads):
+                    continue
+                out.append((f, n))
+        return out
 
     # -- verdict -----------------------------------------------------------------
 
@@ -1198,6 +1325,14 @@ def _dependency_calls(project: PyProject, fn: Symbol, param: str) -> list:
     return []
 
 
+def _behind(owned: dict, frame, node, hops: int = 0) -> bool:
+    """`node`, or the call that led to its frame, is only reached after a check."""
+    if id(node) in owned.get(id(frame), ()):
+        return True
+    up = frame.caller
+    return up is not None and hops <= vf.MAX_DEPTH and _behind(owned, up, frame.call, hops + 1)
+
+
 def _best(results: list) -> Optional[str]:
     return YES if YES in results else (MAYBE if MAYBE in results else None)
 
@@ -1398,8 +1533,11 @@ def lambda_object_authz(project: PyProject, entry_points: list) -> list[Finding]
             continue
         flow = vf.lambda_flow(project, ep)
         run = _Run(project, flow)
+        verdicts: dict = {}
+        file = str(ep.file).replace("\\", "/")
+        caller = f"Lambda handler {ep.handler_name} ({file}:{ep.line})"
         for site in flow.loads:
-            verdict = run.ownership(site)
+            verdict = verdicts[site.id] = run.ownership(site)
             if verdict == OWNED:
                 continue
             severity = "high" if _writes(run, site) else "medium"
@@ -1410,7 +1548,11 @@ def lambda_object_authz(project: PyProject, entry_points: list) -> list[Finding]
                 review.append("the handler's trigger is unknown, so whether clients can call it is too")
             if review:
                 severity = _LOWER[severity]
-            file = str(ep.file).replace("\\", "/")
-            sites.add(site, f"Lambda handler {ep.handler_name} ({file}:{ep.line})", None, severity,
-                      "; ".join(review) or None, trigger == "api")
+            sites.add(site, caller, None, severity, "; ".join(review) or None, trigger == "api")
+        for frame, call in run.unrecorded_access(verdicts):
+            review = ["the call reaches an item by a client-chosen key and no scoping to the user is visible"]
+            if trigger == "unknown":
+                review.append("the handler's trigger is unknown, so whether clients can call it is too")
+            sites.add(SimpleNamespace(frame=frame, node=call, model=""), caller, None, "medium",
+                      "; ".join(review), trigger == "api")
     return sites.findings()
