@@ -444,7 +444,11 @@ class _Walker:
         if info.as_view is not None:
             for kw in info.as_view.keywords:
                 if kw.arg == "authentication_classes":
-                    meta["as_view_authentication"] = [info.module or mod.name, ast.unparse(kw.value)]
+                    try:
+                        source = ast.unparse(kw.value)
+                    except RecursionError:
+                        source = "__too_deep__"  # a name no project defines: read as unknown
+                    meta["as_view_authentication"] = [info.module or mod.name, source]
         if sym is not None:
             meta["view"] = f"{sym.module}.{sym.qualname}"
             ref = handler_ref(self.project, sym)

@@ -1391,6 +1391,7 @@ _NOT_OBJECTS = frozenset({"count", "exists", "values", "values_list", "delete", 
 _LOADER_PREFIXES = ("get", "find", "fetch", "load", "list")
 _REPO_SEGMENTS = frozenset({"repo", "repos", "repository", "crud", "dao", "service", "services", "manager", "store"})
 _UNKNOWN = ("unknown", None, frozenset())
+_MAX_TYPE_NEST = 100  # expressions followed into one another
 
 
 class _Types:
@@ -1400,16 +1401,31 @@ class _Types:
         self.project, self.flow, self.view = project, flow, view
         self.writes = _Writes(project, flow)
         self.seen: set = set()
+        self.outlining = False
 
     def of(self, frame, node) -> set:
         key = (id(frame), id(node))
         if node is None or key in self.seen:
             return set()
+        if len(self.seen) >= _MAX_TYPE_NEST:
+            return self._outline(frame, node)
         self.seen.add(key)
         try:
             return self._of(frame, node)
         finally:
             self.seen.discard(key)
+
+    def _outline(self, frame, node) -> set:
+        """A chain too long to follow: unknown, plus what the name it starts from holds."""
+        while isinstance(node, (ast.Call, ast.Attribute, ast.Subscript, ast.Await)):
+            node = node.func if isinstance(node, ast.Call) else node.value
+        if not isinstance(node, ast.Name) or self.outlining:
+            return {_UNKNOWN}
+        self.outlining = True
+        try:
+            return {_UNKNOWN} | self._name(frame, node.id)
+        finally:
+            self.outlining = False
 
     def _model(self, frame, node) -> Optional[ModelInfo]:
         return _info(self.project, _class(self.project, frame.fn.module, node))

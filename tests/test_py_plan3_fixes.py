@@ -202,3 +202,95 @@ def test_debug_run_under_an_environment_guard_stays_a_review_item(tmp_path):
 def test_environment_name_set_by_the_app_is_reported(tmp_path, write):
     source = _GUARDED.replace("if {test}:", write + "if {test}:")
     assert {"CONFIG-001", "CONFIG-002"} <= _guarded(tmp_path, "os.getenv('FLASK_ENV') == 'development'", source)
+
+
+# -- recursion guards -------------------------------------------------------------------------
+
+_FAILED = "Python rule(s) failed"
+
+
+def _one(tmp_path, files, framework):
+    """(finding ids, notes) of one analyzer."""
+    result = pytaint.run_results(tmp_path, files, [framework])[0]
+    return {f.check_id for f in result.findings}, "\n".join(result.notes)
+
+
+def test_long_method_chains_degrade_the_expression_not_the_rule(tmp_path):
+    links = ".copy()" * 500
+    app = f"""from flask import Flask, request, jsonify
+from models import User
+
+app = Flask(__name__)
+
+
+@app.post('/u/<int:uid>')
+def update(uid):
+    user = User.query.get(uid)
+    data = request.args{links}
+    for k, v in data.items():
+        setattr(user, k, v)
+    return jsonify(user{links})
+
+
+@app.get('/dbg')
+def dbg():
+    return jsonify(User.query.get(1).__dict__)
+"""
+    models = _MODELS.replace("class Order(", "class User(") + "    password_hash = db.Column(db.String)\n"
+    ids, notes = _one(tmp_path, {"requirements.txt": "flask\n", "app.py": app, "models.py": models}, "flask")
+    assert _FAILED not in notes, notes
+    assert {"MASS-001", "PY-AUTHZ-001", "PY-AUTHZ-002"} <= ids, ids
+
+
+def test_deeply_dotted_authentication_classes_in_as_view(tmp_path):
+    deep = "A" + ".b" * 1500
+    files = {"requirements.txt": "django\ndjangorestframework\n",
+             "urls.py": "from django.urls import path\nfrom views import V\n"
+                        f"urlpatterns = [path('x/', V.as_view(authentication_classes=[{deep}]))]\n",
+             "views.py": "from rest_framework.views import APIView\n\n\nclass V(APIView):\n"
+                         "    def post(self, request):\n        return None\n",
+             "settings.py": "DEBUG = True\nSECRET_KEY = 'x'\n"}
+    ids, notes = _one(tmp_path, files, "django")
+    assert _FAILED not in notes, notes
+    assert {"AUTH-001", "CONFIG-001"} <= ids, ids
+
+
+def test_long_cycle_of_module_level_helpers_is_unreadable(tmp_path):
+    helpers = "".join(f"def h{i}():\n    return h{(i + 1) % 300}()\n\n\n" for i in range(300))
+    app = ("from flask import Flask\n\napp = Flask(__name__)\n\n\n" + helpers
+           + "app.debug = h0()\napp.config['SECRET_KEY'] = 'abc'\napp.config['SESSION_COOKIE_SECURE'] = False\n")
+    ids, notes = _one(tmp_path, {"requirements.txt": "flask\n", "app.py": app}, "flask")
+    assert _FAILED not in notes, notes
+    assert {"CONFIG-001", "SECRET-005", "AUTH-006"} <= ids, ids
+
+
+def test_self_referential_depends(tmp_path):
+    app = """from fastapi import FastAPI, Depends
+from sqlalchemy import text
+
+app = FastAPI()
+
+
+def a(x=None):
+    return x
+
+
+def a(x=Depends(a), q: str = ''):
+    return q
+
+
+def b(y=Depends(c)):
+    return y
+
+
+def c(z=Depends(b)):
+    return z
+
+
+@app.get('/r')
+def r(v=Depends(a), w=Depends(b), name: str = '', db=None):
+    db.execute(text("select " + name + v))
+"""
+    ids, notes = _one(tmp_path, {"requirements.txt": "fastapi\n", "app.py": app}, "fastapi")
+    assert _FAILED not in notes, notes
+    assert {"AUTH-001", "SQLI-001"} <= ids, ids

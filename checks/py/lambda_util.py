@@ -13,14 +13,18 @@ HTTP = re.compile(r"^(?:requests|httpx|session|s|client|http)\.(?:get|post|put|p
 
 
 def dotted(node: ast.AST) -> str:
+    parts: list = []  # a loop, not recursion: a chain can be hundreds of links long
+    while True:
+        if isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        elif isinstance(node, ast.Call):
+            node = node.func
+        else:
+            break
     if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        base = dotted(node.value)
-        return f"{base}.{node.attr}" if base else node.attr
-    if isinstance(node, ast.Call):
-        return dotted(node.func)
-    return ""
+        parts.append(node.id)
+    return ".".join(reversed(parts))
 
 
 def is_handler(fn: ast.AST) -> bool:

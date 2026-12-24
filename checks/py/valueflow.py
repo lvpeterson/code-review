@@ -38,6 +38,7 @@ MAX_DEPTH = 4
 MAX_FRAMES = 200
 _MAX_ROUNDS = 12
 _MAX_PATH = 8
+_MAX_EXPR_NEST = 60  # nested expressions (a long method chain) before one is read in outline
 
 _FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
 _EMPTY: frozenset = frozenset()
@@ -344,6 +345,9 @@ class _Engine:
         self.changed = False
         self.readonly = False
         self.memo: dict = {}
+        self.nesting = 0           # expressions being read inside one another
+        self.outlining = False
+        self.seeding: set = set()  # frames whose parameters are being bound
         self.querysets: dict = {}   # implicit site number -> frame of the view's own get_queryset
         self.view: Optional[Symbol] = None
 
@@ -588,8 +592,33 @@ class _Engine:
         got = self.memo.get(key)
         if got is None:
             self.memo[key] = _NOTHING  # self-reference guard
-            got = self.memo[key] = self._eval(frame, node)
+            if self.nesting >= _MAX_EXPR_NEST:
+                got = self._outline(frame, node)
+            else:
+                self.nesting += 1
+                try:
+                    got = self._eval(frame, node)
+                finally:
+                    self.nesting -= 1
+            self.memo[key] = got
         return got
+
+    def _outline(self, frame: Frame, node) -> _Val:
+        """An expression nested too deeply to follow: whatever its names hold, and the innermost
+        part of its chain (`request.args.copy()`), pass through it."""
+        self.truncated = True
+        vals = [self._name(frame, n.id) for n in ast.walk(node)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)]
+        spine = [node]
+        while isinstance(spine[-1], (ast.Call, ast.Attribute, ast.Subscript)):
+            spine.append(spine[-1].func if isinstance(spine[-1], ast.Call) else spine[-1].value)
+        if len(spine) > 1 and not self.outlining:
+            nesting, self.nesting, self.outlining = self.nesting, _MAX_EXPR_NEST // 2, True
+            try:
+                vals.append(self.eval(frame, spine[-8:][0]))
+            finally:
+                self.nesting, self.outlining = nesting, False
+        return _pass_through(vals)
 
     def _eval(self, frame: Frame, node) -> _Val:
         if isinstance(node, ast.Name):
@@ -1255,6 +1284,15 @@ class _Engine:
 
     def seed_fastapi(self, frame: Frame) -> None:
         """Bind a handler's or dependency's own parameters (run every round)."""
+        if id(frame) in self.seeding:
+            return  # a dependency that depends on itself, directly or through others
+        self.seeding.add(id(frame))
+        try:
+            self._seed_params(frame)
+        finally:
+            self.seeding.discard(id(frame))
+
+    def _seed_params(self, frame: Frame) -> None:
         fn = frame.fn
         for name, ann, default in pyentry._params(fn):
             base, meta = pyentry._ann_parts(ann)

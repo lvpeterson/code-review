@@ -104,6 +104,7 @@ _COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef) + _COMPS
 _SCOPE_TYPES = frozenset(_SCOPES)
 _MAX_DEPTH = 4
+_MAX_FUNC_NEST = 40  # functions being read for one another (helpers that call helpers)
 _MAX_LEN = 10000  # longest str/list/tuple/dict/set a value may be
 _MAX_NODES = 20000  # most elements (counting shared ones each time) a value may hold
 _MAX_TREE_DEPTH = 30
@@ -418,6 +419,7 @@ class _Ctx:
         self.mods: dict = {}
         self.apps: dict = {}
         self.funcs: dict = {}
+        self.func_nest = 0
         self.classes: dict = {}
         self.kinds: dict = {}
         self.qcache: dict = {}
@@ -589,11 +591,23 @@ class _Ctx:
         info = self.funcs.get(id(node))
         if info is not None:
             return info
+        if self.func_nest >= _MAX_FUNC_NEST:
+            # Too deep to read: it may write anything. Not cached, so a shallower reader can.
+            info = _FuncInfo()
+            info.param_events, info.param_writes = True, [("*", None)]
+            return info
         info = self.funcs[id(node)] = _FuncInfo()
         mi = self.module(fref.module)
         if mi is None:
             info.done = True
             return info
+        self.func_nest += 1
+        try:
+            return self._read_func(info, mi, node, fref)
+        finally:
+            self.func_nest -= 1
+
+    def _read_func(self, info: _FuncInfo, mi, node, fref: _FuncRef) -> _FuncInfo:
         w = _Walk(self, mi, "function", standalone=True)
         w.func_node = node
         w.outer = self._outer_for(mi, node)
