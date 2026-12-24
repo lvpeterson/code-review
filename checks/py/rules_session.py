@@ -775,18 +775,23 @@ def jwt_rules(project: PyProject) -> list:
 
 # -- password hashing ----------------------------------------------------------------------------
 
-_FAST = ("md5", "sha1", "sha224", "sha256", "sha384", "sha512", "blake2b", "blake2s")
-_PASSWORD = re.compile(
-    r"^(?:old|new|user|raw|plain|clear|confirm|current|admin)?(?:passw|passwd|passwords?|pwds?|passphrases?)$")
+_FAST = ("md5", "sha1", "sha224", "sha256", "sha384", "sha512", "blake2b", "blake2s",
+         "sha3_224", "sha3_256", "sha3_384", "sha3_512")
+_HMAC = ("hmac.new", "hmac.HMAC", "hmac.digest")
+_PASSWORD = re.compile(r"passw|pwd|passphrase")
 _ABOUT = {"token", "url", "link", "id", "len", "length", "type", "name", "count", "field", "policy", "hint",
           "file", "path", "reset"}  # a last segment that says the value is not the password itself
 _HASH_VERBS = {"hash", "check", "verify", "set", "make", "encrypt", "encode", "validate", "compare"}
 _MIN_ITERATIONS = 100000
 
 
+def _password_segment(seg: str) -> bool:
+    return seg == "pw" or bool(_PASSWORD.search(seg))
+
+
 def _password_name(name: str) -> bool:
     segs = [s for s in _segs(name) if not s.isdigit()]
-    return any(_PASSWORD.match(s) for s in segs) and segs[-1] not in _ABOUT
+    return any(map(_password_segment, segs)) and segs[-1] not in _ABOUT
 
 
 def _has_password(tree: _Tree, node, seen: set) -> bool:
@@ -818,6 +823,8 @@ def _has_password(tree: _Tree, node, seen: set) -> bool:
         leaf = f.attr if isinstance(f, ast.Attribute) else _dotted(f)
         if leaf == "len":
             return False
+        if leaf == "getattr" and len(node.args) > 1 and _const_str(node.args[1]) is not None:
+            return _password_name(_const_str(node.args[1]))
         if leaf in ("get", "pop") and node.args and _const_str(node.args[0]) is not None:
             return _password_name(_const_str(node.args[0]))
         if _password_name(leaf):
@@ -833,8 +840,9 @@ def _has_password(tree: _Tree, node, seen: set) -> bool:
 
 def _hash_data(project: PyProject, tree: _Tree, module: str, call: ast.Call, algorithm: str) -> list:
     """What is fed to the hash made by `call`: its argument and later `.update(...)` calls."""
-    pos = 1 if algorithm == "new" else 0
-    data = [x for x in [_arg(call, pos, "data", "string")] if x is not None]
+    pos = 1 if algorithm == "new" or algorithm in _HMAC else 0
+    names = ("msg",) if algorithm in _HMAC else ("data", "string")  # an HMAC key is not the data
+    data = [x for x in [_arg(call, pos, *names)] if x is not None]
     targets = set(_targets(tree, call))
     scope = _scope_of(tree, call)
     for n in ast.walk(scope) if targets and scope is not None else ():
@@ -900,10 +908,10 @@ def password_hashing(project: PyProject) -> list:
         q = _lib(project, module, call.func)
         if not q and isinstance(call.func, ast.Name):
             q = next((r for r in (_lib(project, module, x) for x in tree.bindings(call.func) if x is not None)
-                      if r.startswith("hashlib.")), "")
-        if not q.startswith("hashlib."):
+                      if r.startswith("hashlib.") or r in _HMAC), "")
+        if not q.startswith("hashlib.") and q not in _HMAC:
             continue
-        algorithm = q[len("hashlib."):]
+        algorithm = q if q in _HMAC else q[len("hashlib."):]
         if algorithm == "pbkdf2_hmac":
             _iterations(project, site, rel, out)
             continue
@@ -912,11 +920,11 @@ def password_hashing(project: PyProject) -> list:
             name = _arg(call, 0, "name")
             v = read_value(project, module, name) if name is not None else None
             if v is not None and v.state == "const" and isinstance(v.value, str):
-                if v.value.lower().replace("-", "") not in _FAST:
+                if not {v.value.lower().replace("-", ""), v.value.lower().replace("-", "_")} & set(_FAST):
                     continue
             else:
                 confidence = "REVIEW"
-        elif algorithm not in _FAST:
+        elif algorithm not in _FAST and algorithm not in _HMAC:
             continue
         data = _hash_data(project, tree, module, call, algorithm)
         fn = next((p for p in tree.up(call) if isinstance(p, _FUNCS)), None)
@@ -933,10 +941,10 @@ def password_hashing(project: PyProject) -> list:
                 confidence = "REVIEW"
             else:
                 continue
-        already = _Out()  # MD5/SHA-1 in a token or signature use is PY-CRY-001's finding
-        _weak_hash(project, tree, site, q, rel, already)
-        if any(f.confidence is None for f in already.list()):
-            continue
+        weak = _Out()  # PY-CRY-001 on this line gives way to this finding, which takes its certainty
+        _weak_hash(project, tree, site, q, rel, weak)
+        if any(f.confidence is None for f in weak.list()):
+            confidence = None
         out.add("PY-SESS-002", "high", "Password hashed with a fast hash",
                 "A general-purpose hash is cheap to brute force, salted or not. Use argon2, bcrypt, scrypt "
                 "or PBKDF2 with many iterations." + via, rel, call.lineno, confidence)
@@ -962,7 +970,7 @@ def _checks_password(tree: _Tree, fn) -> bool:
             leaf = n.func.attr if isinstance(n.func, ast.Attribute) else _dotted(n.func)
             segs = _segs(leaf)
             if leaf in ("checkpw", "authenticate") or (
-                    _CHECK_VERBS & set(segs) and any(_PASSWORD.match(s) for s in segs)):
+                    _CHECK_VERBS & set(segs) and any(map(_password_segment, segs))):
                 return True
             if leaf == "verify" and any(_has_password(tree, a, set()) for a in n.args):
                 return True

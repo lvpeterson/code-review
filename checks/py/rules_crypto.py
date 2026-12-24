@@ -787,6 +787,8 @@ def _asymmetric(project: PyProject, site, q: str, rel: str, out: _Out) -> None:
 
 
 def crypto_calls(project: PyProject) -> list:
+    from checks.py.rules_session import password_hashing  # imports this module
+    hashed = {(f.file, f.line) for f in password_hashing(project) if f.severity == "high"}
     out = _Out()
     for site in call_sites(project):
         tree = _tree(project, site.module)
@@ -802,7 +804,8 @@ def crypto_calls(project: PyProject) -> list:
             _kdf_salt(project, site, q, rel, out)
         _ciphers(project, tree, site, q, rel, out)
         _asymmetric(project, site, q, rel, out)
-    return out.list()
+    # a password hashed with a fast hash is reported once, as PY-SESS-002 (high)
+    return [f for f in out.list() if f.check_id != "PY-CRY-001" or (f.file, f.line) not in hashed]
 
 
 # -- TLS ------------------------------------------------------------------------------------------

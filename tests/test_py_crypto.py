@@ -477,7 +477,7 @@ def test_indirect_forms(tmp_path, src, check_id, confidence):
 
 
 @pytest.mark.parametrize("src,hits", [
-    ("import hashlib\ndef make_token(user, ts):\n    return hashlib.sha1(user.password + ts).hexdigest()\n", 1),
+    ("import hashlib\ndef make_token(user, ts):\n    return hashlib.sha1(user.password + ts).hexdigest()\n", 0),  # PY-SESS-002 (high) has it
     ("import hashlib\ndef check_login(user, password):\n    return hashlib.md5(password).hexdigest() == user.h\n", 0),
     ("import hashlib\ndef reset_password(user, password):\n    user.password = hashlib.md5(password).hexdigest()\n", 0),
 ])
