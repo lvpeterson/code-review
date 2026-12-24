@@ -614,13 +614,14 @@ vocabulary later rules reuse.
 - An error tested in a `switch` (`case err != nil:`, `switch err { case nil: ... default: ... }`, `switch err.(type)`) is an
   error branch as in an `if`: the case, a `default` or later case after `err == nil`, and the code after a switch that has
   only the `err == nil` case. `break` and `fallthrough` are followed. A switch gives no proof, so the finding is always
-  medium `REVIEW`. The name must be `e` or contain `err`. In gin a 401 or 403 abort on a copy (`c.Copy()`,
+  medium `REVIEW`. The name must be `e` or have a word that ends in `err` or `error`. In gin a 401 or 403 abort on a copy (`c.Copy()`,
   `cp := c.Copy()`) or in a new goroutine counts as a response written without `Abort`: the request goes on.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
   - silent: a parse or session error assigned to `_`; `nil != err`; a branch of `errors.Is` or `errors.As`, in an
     `if` or a `switch` case, that only logs (also when another branch denies); a switch on a value made from the error (`switch err != nil { case true: }`,
-    `switch status.Code(err)`); an error of another name (`failure != nil`) in a `switch` that only logs; an `else if err != nil`
+    `switch status.Code(err)`); an error of another name (`failure != nil`), a looked-up user (`user == nil`) or `ok` (`case false:`)
+    in a `switch` that only logs; an `else if err != nil`
     that only logs after a branch with its own `err := ...`; a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
     name after a header check.
   - verify by hand (medium): an `if` or `switch` that only logs the error, followed by a check that does deny it.

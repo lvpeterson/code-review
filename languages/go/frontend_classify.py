@@ -90,6 +90,13 @@ def _deny_kind(call: Node, spec: dict, imports: dict[str, str], any_status: bool
     return 0
 
 
+def _fake_abort(call: Node, spec: dict, imports: dict[str, str], min_kind: int) -> bool:
+    """In a gin middleware, a deny on a copy of the context."""
+    func = call.child_by_field_name("function")
+    return (min_kind == 2 and func is not None and func.type == "selector_expression"
+            and _copied_ctx(func.child_by_field_name("operand"), call) and _deny_kind(call, spec, imports) == 1)
+
+
 def _is_copy_call(n: Node | None) -> bool:
     if n is None or n.type != "call_expression" or n.child_by_field_name("arguments").named_children:
         return False
@@ -514,7 +521,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         return asg is None or not any(asg <= p < test.start_byte for p in ctl_at)
 
     def callee_denies(call):
-        """0 no deny, 1 the helper denies on every path, 2 only on some paths."""
+        """0 no deny, 1 the helper denies on every path, 2 only on some paths, 3 it only aborts a copy of the gin
+        context, which stops nothing."""
         func = call.child_by_field_name("function")
         if func is None:
             return 0
@@ -530,7 +538,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
         timp = imports_of(target)
         if not any(c.type == "call_expression" and _is_deny_call(c, spec, timp, min_kind)
                    for c in _walk(target)):
-            return 0
+            return 3 if any(c.type == "call_expression" and _fake_abort(c, spec, timp, min_kind)
+                            for c in _walk(target)) else 0
         return 1 if _helper_denies_on_all_paths(target, spec, min_kind) else 2
 
     def given_copy(call):
@@ -548,7 +557,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 nx = nx or is_next(n, forms)
                 if min_kind == 2 and n.parent is not None and n.parent.type == "go_statement":
                     # the chain does not wait for a new goroutine: its abort is no more than a response
-                    wr = wr or _deny_kind(n, spec, imports) == 2 or callee_denies(n) != 0
+                    wr = (wr or _deny_kind(n, spec, imports) == 2 or _fake_abort(n, spec, imports, min_kind)
+                          or callee_denies(n) != 0)
                     continue
                 kind = _deny_kind(n, spec, imports)
                 dn = dn or kind >= min_kind
@@ -556,6 +566,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
                 cd = callee_denies(n)
                 if cd == 1 and given_copy(n):
                     wr, cd = True, 0
+                wr = wr or cd == 3
                 dn = dn or cd == 1
                 un = un or cd == 2
             elif n.type == "selector_expression":
@@ -1097,7 +1108,8 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
     def err_name(name):
         """A switch is often on the credential or on what was looked up with it (switch scheme { ... }, case user ==
         nil), so what it tests is an error only when it is called one."""
-        return name == "e" or "err" in name.lower()
+        return name == "e" or any(w in ("errs", "errors") or w.endswith(("err", "error"))   # parseErr, not userRole
+                                  for w in (t.lower() for t in _NAME_TOKEN_RE.findall(name)))
 
     def err_operand(n):
         """The switched value is an error variable, or errors.Unwrap (or the like) of one: (the error comes from a
@@ -1133,7 +1145,7 @@ def _analyze(fn_node: Node, framework: str, siblings: dict[str, Node] | None, mi
             text, reads, ne, eq = _t(v), reads_request(v), False, False
             ms = list(_NIL_CMP_RE.finditer(text))
             for m in ms:
-                pe = pe or (m.group(2) == "==" and "err" in m.group(1).lower())
+                pe = pe or (m.group(2) == "==" and err_name(m.group(1)))
                 if err_name(m.group(1)) and is_err_var(m.group(1), at, reads):
                     ne, eq = ne or m.group(2) == "!=", eq or m.group(2) == "=="
             alt = "||" in text or len(vals) > 1

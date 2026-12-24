@@ -75,6 +75,13 @@ GIN = {
     "okRawDefault": ("", OKERR.replace("\n\tc.Next()", "") + "\n\t" + _sw("raw", ('case "a", "b"', SET), (DEF, DENY)), DENIES),
     "okScheme": ("scheme := lower(raw)", _sw("scheme", ('case "bearer"', SET), (DEF, DENY)) + "\n\t" + OKERR, DENIES),
     "okUserNil": ("user := lookupUser(raw)", _sw("", ("case user == nil", DENY), (DEF, SET)) + "\n\t" + OKERR, DENIES),
+    "okUserRole": ("userRole := lower(raw)", _sw("userRole", ('case "admin"', SET), (DEF, DENY)) + "\n\t" + OKERR, DENIES),
+    "okUserRecord": ("userRecord := lookupUser(raw)", _sw("", ("case userRecord == nil", DENY), (DEF, SET)) + "\n\t" + OKERR, DENIES),
+    "okHeaderRaw": ("headerRaw := lower(raw)", _sw("headerRaw", ('case "x"', SET)) + "\n\t" + OKERR, DENIES),
+    "swErrNames": ("", "_, parseErr := jwt.Parse(raw, kf)\n\t" + _sw("", ("case parseErr != nil", "log.Println(parseErr)")) + "\n\t_ = err", OPEN),
+    "swErrPrefix": ("", "_, perr := jwt.Parse(raw, kf)\n\t" + _sw("", ("case perr != nil", "log.Println(perr)")) + "\n\t_ = err", OPEN),
+    "swErrNumber": ("", "_, err2 := jwt.Parse(raw, kf)\n\t" + _sw("err2", ("case nil", SET), (DEF, LOG)) + "\n\t_ = err", OPEN),
+    "swErrJWT": ("", "_, JWTErr := jwt.Parse(raw, kf)\n\t" + _sw("JWTErr", ("case nil", SET), (DEF, LOG)) + "\n\t_ = err", OPEN),
     "okUserSet": ("user := lookupUser(raw)", _sw("", ("case user != nil", SET), (DEF, DENY)) + "\n\t" + OKERR, DENIES),
 }
 
@@ -102,6 +109,12 @@ GIN_COPY.update({
     "goRole": ("", ROLE % "go c.AbortWithStatus(403)", REVIEW),
     "copyInvalid": ("", VALID % "c.Copy().AbortWithStatus(401)", OPEN),
     "goInvalid": ("", VALID % "go c.AbortWithStatus(401)", OPEN),
+    "goCopyRole": ("", ROLE % "go c.Copy().AbortWithStatus(403)", REVIEW),
+    "goCopyInvalid": ("", VALID % "go c.Copy().AbortWithStatus(401)", OPEN),
+    "helperCopyRole": ("", ROLE % "denyCopy(c)", REVIEW),
+    "helperCopyInvalid": ("", VALID % "denyCopyVar(c)", OPEN),
+    "helperCopyErr": ("", ERRBR.format("denyCopy(c)"), ("fail_open", True)),
+    "goHelperRole": ("", ROLE % "go denyCopy(c)", REVIEW),
     "copyVarDecl": ("", ERRBR.format("var cp = c.Copy()\n\t\tcp.AbortWithStatus(401)"), ("fail_open", True)),
     "copyOfCopy": ("", ERRBR.format("cp := c.Copy()\n\t\td := cp\n\t\td.AbortWithStatus(401)"), ("fail_open", True)),
     "copyToHelper": ("", ERRBR.format("denyAll(c.Copy())"), OPEN),
@@ -117,6 +130,13 @@ HELPERS = """package main
 import "github.com/gin-gonic/gin"
 
 func denyAll(c *gin.Context) { c.AbortWithStatus(401) }
+
+func denyCopy(c *gin.Context) { c.Copy().AbortWithStatus(401) }
+
+func denyCopyVar(c *gin.Context) {
+	cp := c.Copy()
+	cp.AbortWithStatus(401)
+}
 
 func denyLater(c *gin.Context) { go c.AbortWithStatus(401) }
 

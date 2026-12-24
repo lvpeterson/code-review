@@ -639,6 +639,12 @@ func (a *analyzer) isDenyCall(call *ast.CallExpr, fd *fileData, info *types.Info
 	return a.denyKind(call, fd, info) >= a.minKind
 }
 
+// fakeAbort: in a gin middleware, a deny on a copy of the context.
+func (a *analyzer) fakeAbort(call *ast.CallExpr, fd *fileData, info *types.Info) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	return ok && a.minKind == 2 && copiedCtx(sel.X, fd, call.Pos()) && a.denyKind(call, fd, info) == 1
+}
+
 // isWriter: a gin middleware writing a response without aborting.
 func (a *analyzer) isWriter(call *ast.CallExpr) bool {
 	return a.minKind == 2 && a.denyKind(call, a.fd, a.info) == 1
@@ -732,7 +738,8 @@ func (a *analyzer) deniesBelow(u *unit, n ast.Node, depth int, seen map[*unit]in
 }
 
 // calleeDenies: 0 the callee does not deny, 1 every path of the callee denies,
-// 2 it denies only on some paths (the calling branch is then uncertain).
+// 2 it denies only on some paths (the calling branch is then uncertain), 3 it
+// only aborts a copy of the gin context, which stops nothing.
 func (a *analyzer) calleeDenies(call *ast.CallExpr) int {
 	target := a.calleeTarget(call)
 	if target == nil || target.decl == nil || target == a.u {
@@ -742,14 +749,18 @@ func (a *analyzer) calleeDenies(call *ast.CallExpr) int {
 		return v
 	}
 	info := target.info()
-	anyDeny := false
+	anyDeny, fake := false, false
 	ast.Inspect(target.decl, func(n ast.Node) bool {
-		if c, ok := n.(*ast.CallExpr); ok && a.isDenyCall(c, target.file, info) {
-			anyDeny = true
+		if c, ok := n.(*ast.CallExpr); ok {
+			anyDeny = anyDeny || a.isDenyCall(c, target.file, info)
+			fake = fake || a.fakeAbort(c, target.file, info)
 		}
 		return !anyDeny
 	})
 	v := 0
+	if fake {
+		v = 3
+	}
 	if anyDeny {
 		v = 2
 		def, esc := a.pathBlock(target.decl.Body.List, target.file, info)
@@ -853,7 +864,7 @@ func (a *analyzer) effects(s ast.Node) (nx, dn, un, wr bool) {
 		case *ast.CallExpr:
 			nx = nx || a.isNext(x)
 			if async[x] { // the chain does not wait for a new goroutine: its abort is no more than a response
-				wr = wr || a.isDenyCall(x, a.fd, a.info) || a.calleeDenies(x) != 0
+				wr = wr || a.isDenyCall(x, a.fd, a.info) || a.fakeAbort(x, a.fd, a.info) || a.calleeDenies(x) != 0
 				return true
 			}
 			dn = dn || a.isDenyCall(x, a.fd, a.info)
@@ -865,6 +876,8 @@ func (a *analyzer) effects(s ast.Node) (nx, dn, un, wr bool) {
 				} else {
 					dn = true
 				}
+			case 3:
+				wr = true
 			case 2:
 				un = true
 			}

@@ -101,7 +101,7 @@ func (a *analyzer) clauseErr(tag ast.Expr, cc *ast.CaseClause, at token.Pos) (s 
 		ne, eq := false, false
 		ms := nilCmpRE.FindAllStringSubmatch(text, -1)
 		for _, m := range ms {
-			s.pe = s.pe || (m[2] == "==" && strings.Contains(strings.ToLower(m[1]), "err"))
+			s.pe = s.pe || (m[2] == "==" && errName(m[1]))
 			if errName(m[1]) && a.isErrVar(m[1], at, reads) {
 				ne, eq = ne || m[2] == "!=", eq || m[2] == "=="
 			}
@@ -116,7 +116,48 @@ func (a *analyzer) clauseErr(tag ast.Expr, cc *ast.CaseClause, at token.Pos) (s 
 
 // errName: a switch is often on the credential or on what was looked up with it (switch scheme { ... },
 // case user == nil), so what it tests is an error only when it is called one.
-func errName(name string) bool { return name == "e" || strings.Contains(strings.ToLower(name), "err") }
+func errName(name string) bool {
+	if name == "e" {
+		return true
+	}
+	for _, w := range words(name) {
+		if w == "errs" || w == "errors" || strings.HasSuffix(w, "err") || strings.HasSuffix(w, "error") {
+			return true // parseErr, perr, JWTErr, err2, but not userRole or headerRaw
+		}
+	}
+	return false
+}
+
+// words splits a name at capitals, digits and underscores, in lower case (_NAME_TOKEN_RE of the front end).
+func words(name string) []string {
+	var out []string
+	kind := func(c byte) int {
+		switch {
+		case c >= 'A' && c <= 'Z':
+			return 1
+		case c >= 'a' && c <= 'z':
+			return 2
+		case c >= '0' && c <= '9':
+			return 3
+		}
+		return 0
+	}
+	start := 0
+	for i := 1; i <= len(name); i++ {
+		if i < len(name) {
+			was, is := kind(name[i-1]), kind(name[i])
+			acronymEnd := was == 1 && is == 1 && i+1 < len(name) && kind(name[i+1]) == 2
+			if (was == is || (was == 1 && is == 2)) && !acronymEnd {
+				continue
+			}
+		}
+		if kind(name[start]) != 0 {
+			out = append(out, strings.ToLower(name[start:i]))
+		}
+		start = i
+	}
+	return out
+}
 
 // errOperand: the switched value is an error variable, or errors.Unwrap (or the like) of one. cred: the error comes
 // from a credential call; named: it is called an error.
