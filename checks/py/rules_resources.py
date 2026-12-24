@@ -71,17 +71,37 @@ def _enclosing(project: PyProject, module: str, node, kind) -> Optional[ast.AST]
     return next((p for p in _tree(project, module).up(node) if isinstance(p, kind)), None)
 
 
+_PROPERTIES = frozenset({"property", "cached_property"})
+
+
+def _class_layers(project: PyProject, module: str, cls: ast.ClassDef, attr: str) -> Iterator[list]:
+    """(module, value) for what `self.attr` can hold: one non-empty list per class that assigns it
+    (body, `self.attr =`, or a property's returns), `cls` first and then its project bases."""
+    chain = [(module, cls)]
+    for b in cls.bases:
+        base = project.resolve(module, _dotted(b)) if _dotted(b) else None
+        if base is not None and base.kind == "class":
+            chain += [(s.module, s.node) for s in [base] + class_bases(project, base) if s.node is not cls]
+    for index, (mod, node) in enumerate(chain):
+        out: list = []
+        for n in ast.walk(node):
+            if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
+                for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                    if _dotted(t) == f"self.{attr}" or (n in node.body and isinstance(t, ast.Name) and t.id == attr):
+                        out.append((mod, n.value))
+        for m in node.body:
+            if isinstance(m, _FUNCS) and m.name == attr \
+                    and any(_dotted(d).rsplit(".", 1)[-1] in _PROPERTIES for d in m.decorator_list):
+                out += [(mod, r.value) for r in ast.walk(m) if isinstance(r, ast.Return) and r.value is not None]
+        if index == 0:
+            out += [(mod, item[1]) for item in _with_items(project, mod).get(f"self.{attr}", ())]
+        if out:
+            yield out
+
+
 def _class_values(project: PyProject, module: str, cls: ast.ClassDef, attr: str) -> list:
-    """What `self.attr` is assigned anywhere in `cls`, or in its body."""
-    out: list = []
-    for n in ast.walk(cls):
-        if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None:
-            for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
-                if _dotted(t) == f"self.{attr}" or (n in cls.body and isinstance(t, ast.Name) and t.id == attr):
-                    out.append(n.value)
-    for item_list in _with_items(project, module).get(f"self.{attr}", ()):
-        out.append(item_list[1])
-    return out
+    """(module, value) of the nearest class that assigns `self.attr`."""
+    return next(_class_layers(project, module, cls, attr), [])
 
 
 def _class_client(project: PyProject, sym: Symbol) -> Optional[_Client]:
@@ -145,7 +165,11 @@ def clients_of(project: PyProject, module: str, node, depth: int = 0) -> list:
     scopes = [p for p in _tree(project, module).up(node) if isinstance(p, _FUNCS)]
     if d.startswith("self.") and d.count(".") == 1:
         cls = _enclosing(project, module, node, ast.ClassDef)
-        values = _class_values(project, module, cls, d[5:]) if cls is not None else []
+        # the nearest class whose value is a client: `self.s = None` below does not hide the base's
+        for layer in _class_layers(project, module, cls, d[5:]) if cls is not None else ():
+            found = [c for m, v in layer for c in clients_of(project, m, v, depth + 1)]
+            if found:
+                return found
     else:
         if isinstance(node, ast.Name):
             values = [v for v in _tree(project, module).bindings(node) if v is not None]
@@ -213,8 +237,8 @@ def _may_be_none(project: PyProject, module: str, node, depth: int = 0) -> bool:
     if d.startswith("self.") and d.count(".") == 1:
         cls = _enclosing(project, module, node, ast.ClassDef)
         if cls is not None:
-            return any(_may_be_none(project, module, x, depth + 1)
-                       for x in _class_values(project, module, cls, d[5:]))
+            return any(_may_be_none(project, m, x, depth + 1)
+                       for m, x in _class_values(project, module, cls, d[5:]))
     return False
 
 
@@ -604,8 +628,8 @@ def _pattern_of(project: PyProject, module: str, node, depth: int = 0) -> list:
     if d.startswith("self.") and d.count(".") == 1:
         cls = _enclosing(project, module, node, ast.ClassDef)
         if cls is not None:
-            return [p for x in _class_values(project, module, cls, d[5:])
-                    for p in _pattern_of(project, module, x, depth + 1)]
+            return [p for m, x in _class_values(project, module, cls, d[5:])
+                    for p in _pattern_of(project, m, x, depth + 1)]
     sym = project.resolve(module, d) if d else None
     if sym is not None and sym.kind == "assign" and getattr(sym.node, "value", None) is not None:
         return _pattern_of(project, sym.module, sym.node.value, depth + 1)

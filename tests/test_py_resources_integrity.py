@@ -571,3 +571,44 @@ def test_two_analyzers_report_once(tmp_path):
     for cid in ("PY-RES-001", "PY-RES-003", "PY-CONSUME-002"):
         assert len(ids(found, cid)) == 1, cid
     assert not [n for r in results for n in r.notes if "rule(s) failed" in n]
+
+
+# -- inherited and property sessions --------------------------------------------------------
+
+URL = "'https://a.example.com'"
+INHERITED = [
+    f"import requests\nclass Base:\n    session = requests.Session()\nclass C(Base):\n"
+    f"    def f(self):\n        self.session.get({URL})\n",
+    f"import requests\nclass Base:\n    def __init__(self):\n        self.s = requests.Session()\nclass C(Base):\n"
+    f"    def f(self):\n        self.s.get({URL})\n",
+    f"import requests\nclass Base:\n    session = requests.Session()\nclass C(Base):\n"
+    f"    def reset(self):\n        self.session = None\n    def f(self):\n        self.session.get({URL})\n",
+    f"import requests\nclass C:\n    @property\n    def s(self):\n        return requests.Session()\n"
+    f"    def f(self):\n        self.s.get({URL})\n",
+    f"import requests\nfrom functools import cached_property\nclass Base:\n    @cached_property\n"
+    f"    def s(self):\n        return requests.Session()\nclass C(Base):\n    def f(self):\n        self.s.get({URL})\n",
+]
+
+
+@pytest.mark.parametrize("source", INHERITED)
+def test_inherited_and_property_session(tmp_path, source):
+    assert verdict(lib(tmp_path, source, "PY-RES-001")) == "yes"
+
+
+@pytest.mark.parametrize("source", [
+    f"import httpx\nclass Base:\n    session = httpx.Client(timeout=5)\nclass C(Base):\n"
+    f"    def f(self):\n        self.session.get({URL})\n",
+    f"import requests\nclass Base:\n    session = requests.Session()\nclass C(Base):\n"
+    f"    def f(self):\n        self.session.get({URL}, timeout=3)\n",
+    f"import requests, httpx\nclass Base:\n    session = requests.Session()\nclass C(Base):\n"
+    f"    session = httpx.Client(timeout=5)\n    def f(self):\n        self.session.get({URL})\n",
+])
+def test_inherited_session_with_timeout(tmp_path, source):
+    assert lib(tmp_path, source, "PY-RES-001") == []
+
+
+def test_base_session_in_another_module(tmp_path):
+    files = {"app.py": "from flask import Flask\napp = Flask(__name__)\n",
+             "base.py": "import requests\nclass Base:\n    session = requests.Session()\n",
+             "lib.py": f"from base import Base\nclass C(Base):\n    def f(self):\n        self.session.get({URL})\n"}
+    assert verdict(ids(run(tmp_path, files, "flask"), "PY-RES-001")) == "yes"

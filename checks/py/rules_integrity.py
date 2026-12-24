@@ -375,7 +375,9 @@ def _texts(project: PyProject, module: str, node, depth: int = 0) -> list:
     d = _dotted(node)
     if d.startswith("self.") and d.count(".") == 1:
         cls = _enclosing(project, module, node, ast.ClassDef)
-        values = _class_values(project, module, cls, d[5:]) if cls is not None else []
+        pairs = _class_values(project, module, cls, d[5:]) if cls is not None else []
+        if pairs:
+            return [t for m, x in pairs for t in _texts(project, m, x, depth + 1)][:8]
     if isinstance(node, ast.Name) and not values:
         values = _param_default(project, module, node)
     if values:
