@@ -10,7 +10,7 @@ USER is withheld when the same value may also be request data or a loaded object
 and when any other assignment of the same name (or any other return of the same
 function) is not the user. `LoadSite.key_marks` is the union over the key
 arguments, so a user marker there means "one argument of the query is the user".
-Only an argument that filters can say so: see `_NON_FILTER_STEPS`.
+Only an argument of a recognised filtering step can say so: see `_FILTER_STEPS`.
 """
 from __future__ import annotations
 
@@ -146,6 +146,11 @@ def _not_an_owner(v: _Val) -> _Val:
     return v._replace(marks=v.marks - {USER, USER_UNSURE})
 
 
+def _unsure(v: _Val) -> _Val:
+    """`v` given to a step that may or may not filter."""
+    return v._replace(marks=v.marks - {USER} | {USER_UNSURE}) if USER in v.marks else v
+
+
 def _negates(node) -> bool:
     if isinstance(node, ast.UnaryOp):
         return isinstance(node.op, (ast.Invert, ast.Not))
@@ -239,12 +244,19 @@ _QUERY_METHODS = _KEYED_STEPS | frozenset({
     "having", "earliest", "latest", "none", "reverse", "paginate",
 })
 _NOT_KEY_KW = frozenset({"default", "type", "timeout", "defaults"})
-# Query methods and keywords that shape the result without narrowing which rows match.
-# Their arguments keep REQUEST but never count as the user owning what is loaded.
+# Allowlist: the only methods whose arguments can show that the user owns what is loaded.
+# `union` and `execute`/`scalar(s)` only carry conditions built by the steps before them.
+_FILTER_STEPS = _COLUMN_METHODS | frozenset({
+    "filter", "filter_by", "where", "having", "exclude", "get", "get_or_404", "get_or_create",
+    "update_or_create", "get_object_or_404", "get_list_or_404", "find_one", "get_item", "Q", "and_",
+    "or_", "has", "any", "union", "execute", "scalar", "scalars",
+})
+# Known to shape the result without narrowing which rows match: their arguments never count.
+# Any other method not in `_FILTER_STEPS` may or may not filter, so it counts as USER_UNSURE.
 _NON_FILTER_STEPS = frozenset({
     "annotate", "alias", "aggregate", "prefetch_related", "select_related", "order_by", "values",
     "values_list", "only", "defer", "distinct", "extra", "options", "join", "outerjoin", "group_by",
-    "having", "select_from", "add_columns", "add_entity", "using", "limit", "offset", "with_for_update",
+    "select_from", "add_columns", "add_entity", "using", "limit", "offset", "with_for_update",
     "execution_options",
 })
 _NON_FILTER_KW = frozenset({"defaults", "options", "execution_options"})
@@ -318,6 +330,7 @@ class _Engine:
         self.self_attrs: dict = {}  # class key -> attr -> {node id: _Val}
         self.self_classes: dict = {}  # frame id -> class Symbol whose instance is `self`
         self.locals: dict = {}      # frame id -> {name: nested def}
+        self.query_frames: set = set()  # QuerySet / Manager method frames: `self` is the caller's query
         self.roots: set = set()
         self.truncated = False
         self.capped = False         # MAX_FRAMES was hit
@@ -556,7 +569,8 @@ class _Engine:
         return _must([got, self._read(stored)]) if stored else got
 
     def _is_self(self, frame: Frame, node) -> bool:
-        if not isinstance(node, ast.Name) or self.self_classes.get(id(frame)) is None:
+        if not isinstance(node, ast.Name) or self.self_classes.get(id(frame)) is None \
+                or id(frame) in self.query_frames:
             return False
         args = frame.fn.node.args.posonlyargs + frame.fn.node.args.args if isinstance(frame.fn.node, _FUNC) else []
         return frame.fn.kind == "method" and bool(args) and node.id == args[0].arg
@@ -636,7 +650,7 @@ class _Engine:
         if q in _USER_NAMES:
             return _data({USER})
         if attr in ("objects", "query") and self._is_model(frame, node.value):
-            return _Val(paths=frozenset({("query", dotted(node.value).rpartition(".")[2], 0)}))
+            return self._query(frame.fn.module, dotted(node.value))
         base = self.eval(frame, node.value)
         out = []
         for p in base.paths:
@@ -674,7 +688,7 @@ class _Engine:
             ids = [s.id for s in self.by_id.values() if s.implicit]
             return _data({f"load:{i}" for i in ids})
         if attr == "queryset":
-            return _Val(paths=frozenset({("query", self._view_model(cls), 0)}))
+            return self._query(cls.module, self._view_model(cls))
         return _NOTHING
 
     def _item(self, frame: Frame, base: _Val, key: Optional[str]) -> _Val:
@@ -729,6 +743,7 @@ class _Engine:
             args = [_not_an_owner(v) for v in args]
             kwargs = [(k, _not_an_owner(v)) for k, v in kwargs]
         everything = args + [v for _k, v in kwargs]
+        written = args, kwargs
         passed = list(call.args) + [k.value for k in call.keywords]
         if any(isinstance(a, ast.Lambda) for a in passed) and not self.readonly:
             given = everything + ([self.eval(frame, func.value)] if isinstance(func, ast.Attribute) else [])
@@ -753,6 +768,22 @@ class _Engine:
         on_self = isinstance(func, ast.Attribute) and self._is_self(frame, func.value)
 
         target = resolve_call(self.project, frame.fn, call)
+        # A QuerySet / Manager method: follow it with the query as `self`.
+        queried = None
+        if isinstance(func, ast.Attribute):
+            if is_super and id(frame) in self.query_frames:
+                queried = self._name(frame, frame.fn.node.args.args[0].arg)
+                is_super = False
+            elif not is_super:
+                got = self.eval(frame, func.value)
+                if any(p[0] == "query" for p in got.paths):
+                    queried = got
+                    target = self._manager_method(got, leaf) or target
+        if queried is not None:
+            if leaf == "get_queryset":
+                return queried
+            if target is not None:
+                return self._project_call(frame, call, target, args, kwargs, None, queried)
         if on_self:
             cls = self.self_classes[id(frame)]
             target = find_method(self.project, cls, func.attr) or target
@@ -760,8 +791,20 @@ class _Engine:
             return self._project_call(frame, call, target, args, kwargs,
                                       self.self_classes[id(frame)] if on_self or is_super else None)
 
+        # A library, query or unknown call from here on: only a filtering step can carry the user.
+        literal = isinstance(func, ast.Attribute) and isinstance(func.value, (ast.Constant, ast.JoinedStr))
+        if isinstance(func, ast.Attribute) and not literal and leaf not in _FILTER_STEPS \
+                and q.partition(".")[0] not in _LIBS:
+            weaken = _not_an_owner if leaf in _NON_FILTER_STEPS else _unsure
+            args = [weaken(v) for v in args]
+            kwargs = [(k, weaken(v)) for k, v in kwargs]
+        kwargs = [(k, _not_an_owner(v) if k in _NON_FILTER_KW else v) for k, v in kwargs]
+        everything = args + [v for _k, v in kwargs]
+
         recv = _NOTHING
-        if isinstance(func, ast.Attribute) and not is_super:
+        if queried is not None:
+            recv = queried
+        elif isinstance(func, ast.Attribute) and not is_super:
             recv = self.eval(frame, func.value)
         elif not isinstance(func, ast.Name) and not is_super:
             recv = self.eval(frame, func)
@@ -779,7 +822,7 @@ class _Engine:
                     self._unfollowed(unseen)
                     out.append(_pass_through(everything + [kept]))
                 else:
-                    out.append(self._project_call(frame, call, m, args, kwargs, cls))
+                    out.append(self._project_call(frame, call, m, *written, cls))
             if len(instances) < len(recv.paths):
                 self._unfollowed(unseen)
                 out.append(_pass_through(everything + [recv]))
@@ -788,16 +831,8 @@ class _Engine:
         if leaf == "get_object" and (on_self or is_super) and self.framework == "django":
             return self._implicit(frame, call, self.self_classes[id(frame)])
         if leaf == "get_queryset" and (on_self or is_super):
-            return _Val(paths=frozenset({("query", self._view_model(self.self_classes[id(frame)]), 0)}))
-
-        # A library or query call from here on: only its filtering arguments may carry the user.
-        literal = isinstance(func, ast.Attribute) and isinstance(func.value, (ast.Constant, ast.JoinedStr))
-        if isinstance(func, ast.Attribute) and leaf in _NON_FILTER_STEPS and not literal \
-                and q.partition(".")[0] not in _LIBS:
-            args = [_not_an_owner(v) for v in args]
-            kwargs = [(k, _not_an_owner(v)) for k, v in kwargs]
-        else:
-            kwargs = [(k, _not_an_owner(v) if k in _NON_FILTER_KW else v) for k, v in kwargs]
+            cls = self.self_classes[id(frame)]
+            return self._query(cls.module if cls else module, self._view_model(cls))
 
         got = self._load(frame, call, leaf, q, recv, args, kwargs)
         if got is not None:
@@ -897,7 +932,7 @@ class _Engine:
                      if isinstance(r, ast.Return) and r.value is not None and not _is_empty_literal(r.value))
 
     def _project_call(self, frame: Frame, call: ast.Call, target: Symbol, args: list, kwargs: list,
-                      self_class: Optional[Symbol]) -> _Val:
+                      self_class: Optional[Symbol], query: Optional[_Val] = None) -> _Val:
         everything = args + [v for _k, v in kwargs]
         if target.kind == "class":
             init = find_method(self.project, target, "__init__")
@@ -915,8 +950,15 @@ class _Engine:
             return _pass_through(everything)
         if not self.readonly:
             self._bind_args(child, call, args, kwargs)
+            own = child.fn.node.args.posonlyargs + child.fn.node.args.args
+            if query is not None and child.fn.kind == "method" and own:
+                self.query_frames.add(id(child))
+                self._bind(child.binds, own[0].arg, id(call), query)
         slot = child.returns.get("return")
-        return self._read(slot) if slot else _NOTHING
+        if slot:
+            return self._read(slot)
+        # Not run yet: a queryset method still returns a query, not an unknown value.
+        return _NOTHING if query is None else _Val(paths=query.paths)
 
     def _child(self, frame: Frame, call, target: Symbol, self_class: Optional[Symbol]) -> Optional[Frame]:
         up: Optional[Frame] = frame
@@ -997,13 +1039,12 @@ class _Engine:
         if leaf == "select" and not (is_attr and recv.paths and ("lib",) not in recv.paths) and call.args:
             model = self._model_of(frame, call.args[0])
             # The selected columns do not filter.
-            return _Val(_not_an_owner(_pass_through(everything)).marks, paths=frozenset({("query", model, 0)}))
+            return self._query(frame.fn.module, model, _not_an_owner(_pass_through(everything)).marks)
 
         if is_attr and leaf == "query" and call.args:
-            model = self._model_of(frame, call.args[0])
-            return _Val(paths=frozenset({("query", model, 0)}))
+            return self._query(frame.fn.module, self._model_of(frame, call.args[0]))
 
-        queries = sorted((p for p in recv.paths if p[0] == "query"), key=lambda p: (p[2], p[1]))
+        queries = sorted((p for p in recv.paths if p[0] == "query"), key=lambda p: (p[2], p[1], repr(p[3])))
         if is_attr and queries and not _BY_ID.match(leaf):
             if leaf not in _QUERY_METHODS | _MANAGER_METHODS:
                 self._unfollowed(everything)  # a custom manager method or raw SQL
@@ -1021,7 +1062,7 @@ class _Engine:
             if q_objects or any(k not in _NOT_KEY_KW for k, _v in kwargs):
                 sid = self._site(frame, call, "", keys, recv)
                 if sid:
-                    return _Val(frozenset({f"load:{sid}"}), paths=frozenset({("query", "", sid)}),
+                    return _Val(frozenset({f"load:{sid}"}), paths=frozenset({("query", "", sid, ())}),
                                 raw=self._chosen(recv, keys))
                 return _pass_through(everything)
 
@@ -1082,7 +1123,66 @@ class _Engine:
             marks = _must([recv, *everything]).marks
         if sid:
             marks = frozenset({f"load:{sid}"})
-        return _Val(marks, paths=frozenset({("query", model, sid)}), raw=self._chosen(recv, keys))
+        managers = next((p[3] for p in queries if p[3]), ())
+        return _Val(marks, paths=frozenset({("query", model, sid, managers)}), raw=self._chosen(recv, keys))
+
+    def _query(self, module: str, model: str, marks: frozenset = _EMPTY) -> _Val:
+        """A query on `model`: ("query", model name, load site number, manager classes)."""
+        managers = self._managers(module, model) if model else ()
+        return _Val(marks, paths=frozenset({("query", model.rpartition(".")[2], 0, managers)}))
+
+    def _managers(self, module: str, model: str) -> tuple:
+        """The project classes whose methods `<model>.objects` offers."""
+        cls = self.project.resolve(module, model)
+        if cls is None or cls.kind != "class":
+            return ()
+        for c in [cls, *class_bases(self.project, cls)]:
+            for st in getattr(c.node, "body", []):
+                if isinstance(st, ast.Assign) and any(dotted(t) == "objects" for t in st.targets):
+                    return tuple(self._manager_classes(c.module, st.value, set()))
+        return ()
+
+    def _manager_classes(self, module: str, value, seen: set) -> list:
+        """`X()`, `X.as_manager()`, `Y.from_queryset(X)()`, or a name assigned one of these."""
+        def classes(expr) -> list:
+            sym = self.project.resolve(module, dotted(expr) or "?")
+            if sym is None or sym in seen:
+                return []
+            seen.add(sym)
+            if sym.kind == "assign":
+                return self._manager_classes(sym.module, getattr(sym.node, "value", None), seen)
+            if sym.kind != "class":
+                return []
+            out = [sym]
+            own = find_method(self.project, sym, "get_queryset")
+            for r in ast.walk(own.node) if own is not None else ():
+                if isinstance(r, ast.Return) and r.value is not None:
+                    for n in ast.walk(r.value):
+                        if isinstance(n, ast.Call):
+                            made = self.project.resolve(own.module, dotted(n.func) or "?")
+                            if made is not None and made.kind == "class" and made not in seen:
+                                seen.add(made)
+                                out.append(made)
+            return out
+
+        if not isinstance(value, ast.Call):
+            return []
+        func = value.func
+        if isinstance(func, ast.Attribute) and func.attr == "as_manager":
+            return classes(func.value)
+        if isinstance(func, ast.Attribute) and func.attr == "from_queryset" and value.args:
+            return classes(func.value) + classes(value.args[0])
+        if isinstance(func, ast.Call):
+            return self._manager_classes(module, func, seen)
+        return classes(func)
+
+    def _manager_method(self, query: _Val, name: str) -> Optional[Symbol]:
+        for p in sorted(query.paths, key=repr):
+            for cls in p[3] if p[0] == "query" else ():
+                found = find_method(self.project, cls, name)
+                if found is not None:
+                    return found
+        return None
 
     def _view_model(self, cls: Optional[Symbol]) -> str:
         if cls is None:

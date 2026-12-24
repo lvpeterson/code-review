@@ -632,3 +632,72 @@ def test_empty_queryset_branch_does_not_withhold_user(tmp_path, body):
 def test_only_an_empty_queryset_gives_no_user(tmp_path):
     marks = _implicit_marks(tmp_path, _queryset_views("        return Order.objects.none()\n"))
     assert USER not in marks
+
+
+_QS = ("class OrderQS(models.QuerySet):\n"
+       "    def with_likes(self, user):\n"
+       "        return self.annotate(liked=Exists(Like.objects.filter(user=user, order=OuterRef('pk'))))\n"
+       "    def for_user(self, user):\n        return self.filter(owner=user)\n"
+       "    def mine(self, user):\n        return self.for_user(user)\n")
+_MANAGERS = {
+    "as_manager": _QS + "class Order(models.Model):\n    objects = OrderQS.as_manager()\n",
+    "from_queryset": _QS + "class Order(models.Model):\n    objects = models.Manager.from_queryset(OrderQS)()\n",
+    "from_queryset_alias": _QS + "OrderManager = models.Manager.from_queryset(OrderQS)\n"
+                                 "class Order(models.Model):\n    objects = OrderManager()\n",
+    "get_queryset_returns": _QS + "class OrderManager(models.Manager):\n    def get_queryset(self):\n"
+                                  "        return OrderQS(self.model, using=self._db)\n"
+                                  "class Order(models.Model):\n    objects = OrderManager()\n",
+    "manager_subclass": ("class OrderManager(models.Manager):\n"
+                         "    def with_likes(self, user):\n"
+                         "        return self.get_queryset().annotate(liked=Exists(Like.objects.filter(user=user)))\n"
+                         "    def for_user(self, user):\n        return self.get_queryset().filter(owner=user)\n"
+                         "    def mine(self, user):\n        return super().get_queryset().filter(owner=user)\n"
+                         "class Order(models.Model):\n    objects = OrderManager()\n"),
+}
+_MODELS_HEAD = ("from django.db import models\nfrom django.db.models import Exists, OuterRef\n"
+                "class Like(models.Model):\n    pass\n")
+
+
+def _explicit_marks(tmp_path, body, extra=None):
+    files = _django("from m import Order\ndef v(request, oid):\n" + body, "path('o/<int:oid>/', views.v)")
+    _project, flow = _one(tmp_path, "django", {**files, **(extra or {})})
+    assert flow.loads
+    return frozenset().union(*(s.key_marks for s in flow.loads))
+
+
+@pytest.mark.parametrize("kind", _MANAGERS)
+@pytest.mark.parametrize("method,scoped", [("with_likes", False), ("for_user", True), ("mine", True)])
+def test_project_queryset_method_is_followed(tmp_path, kind, method, scoped):
+    models = {"m.py": _MODELS_HEAD + _MANAGERS[kind]}
+    explicit = _explicit_marks(tmp_path / "e",
+                               f"    return Order.objects.{method}(request.user).get(pk=oid)\n", models)
+    views = _queryset_views(f"        return Order.objects.{method}(self.request.user)\n")
+    _project, flows = _flows(tmp_path / "i", "django",
+                             {**_django(views, "path('o/<int:pk>/', views.V.as_view())"), **models})
+    implicit = [s for f in flows.values() for s in f.loads if s.implicit]
+    assert len(implicit) == 1
+    for marks in (explicit, implicit[0].key_marks):
+        assert REQUEST in marks and (USER in marks) is scoped and USER_UNSURE not in marks
+
+
+def test_overridden_filter_calling_super_keeps_user(tmp_path):
+    models = {"m.py": _MODELS_HEAD + (
+        "class OrderQS(models.QuerySet):\n    def filter(self, *a, **kw):\n        return super().filter(*a, **kw)\n"
+        "class Order(models.Model):\n    objects = OrderQS.as_manager()\n")}
+    marks = _explicit_marks(tmp_path, "    return Order.objects.filter(owner=request.user).get(pk=oid)\n", models)
+    assert REQUEST in marks and USER in marks
+
+
+@pytest.mark.parametrize("chain", [
+    "Order.objects.for_user(request.user)",
+    "Order.active.for_user(request.user)",
+    "Order.objects.with_likes(who=request.user)",
+])
+def test_unresolvable_query_method_is_user_unsure(tmp_path, chain):
+    marks = _explicit_marks(tmp_path, f"    return {chain}.get(pk=oid)\n")
+    assert REQUEST in marks and USER not in marks and USER_UNSURE in marks
+
+
+def test_having_is_a_filtering_step(tmp_path):
+    marks = _explicit_marks(tmp_path, "    return Order.objects.having(owner=request.user).get(pk=oid)\n")
+    assert USER in marks
