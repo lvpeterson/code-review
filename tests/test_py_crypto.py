@@ -386,9 +386,39 @@ def test_secret_key_from_elsewhere_is_clean(tmp_path, src):
     assert secrets_of(scan(tmp_path, src, "settings.py")) == []
 
 
-def test_shared_secret_key_hit_is_not_repeated(tmp_path):
+def test_secret_key_literal_replaces_the_shared_review_hit(tmp_path):
     found = secrets_of(scan(tmp_path, _KEY, "settings.py"))
-    assert [(f.check_id, f.severity, f.confidence) for f in found] == [("SECRET-005", "medium", "REVIEW")]
+    assert [(f.check_id, f.severity, f.confidence) for f in found] == [("SECRET-005", "high", None)]
+
+
+@pytest.mark.parametrize("src", [
+    "SECRET_KEY = 'k3y-v@lue-9fQ2vLm8zR4tWp6yB'\n",
+    "SECRET_KEY = 'django-insecure-k9fQ2vLm8zR4tWp6yB'\n",
+    "app.config['SECRET_KEY'] = 'k9fQ2vLm8zR4tWp6yB'\n",
+])
+def test_secret_key_literal_is_one_certain_high(tmp_path, src):
+    found = secrets_of(scan(tmp_path, src, "settings.py"))
+    assert [(f.check_id, f.severity, f.confidence) for f in found] == [("SECRET-005", "high", None)]
+
+
+@pytest.mark.parametrize("src", [
+    "ENV = {'SECRET_KEY': 'DJANGO_SECRET_KEY'}\n",
+    "SECRET_KEY = 'APP_SECRET'\n",
+])
+def test_secret_key_naming_an_env_variable_is_clean(tmp_path, src):
+    assert secrets_of(scan(tmp_path, src)) == []
+
+
+def test_env_variable_name_does_not_hide_another_secret_on_the_line(tmp_path):
+    src = "ENV = {'SECRET_KEY': 'DJANGO_SECRET_KEY', 'DB_PASSWORD': 'k9fQ2vLm8zR4'}\n"
+    assert [f.check_id for f in secrets_of(scan(tmp_path, src))] == ["SECRET-005"]
+
+
+@pytest.mark.parametrize("name", ["runtests.py", "conftest.py", "docs/conf.py", "docs/example/app.py"])
+def test_test_runner_and_docs_files_are_dev_files(tmp_path, name):
+    src = "from django.conf import settings\nsettings.configure(SECRET_KEY='fake-key')\n"
+    found = secrets_of(run(tmp_path, {name: src}, "generic"))
+    assert [(f.check_id, f.severity, f.confidence) for f in found] == [("SECRET-005", "medium", None)]
 
 
 def test_unparsed_file_is_scanned_once(tmp_path):
@@ -569,3 +599,33 @@ def test_sampling_data_is_not_context(tmp_path, src):
 ])
 def test_sampling_in_context_is_flagged(tmp_path, src):
     assert [f.severity for f in of(scan(tmp_path, src), "PY-CRY-002")] == ["medium"]
+
+
+# -- fix round 1: aiohttp-style ssl=False and keyword AEAD nonce -------------------------------
+
+@pytest.mark.parametrize("src", [
+    "async def f(session, url):\n    await session.get(url, ssl=False)\n",
+    "async def f(self, url):\n    await self.client.post(url, verify_ssl=False)\n",
+])
+def test_cry006_session_without_an_aiohttp_import(tmp_path, src):
+    assert [(f.severity, f.confidence) for f in of(scan(tmp_path, src), "PY-CRY-006")] == [("high", None)]
+
+
+def test_cry006_ssl_keyword_on_another_receiver_is_clean(tmp_path):
+    assert of(scan(tmp_path, "def f(cache, k):\n    cache.get(k, ssl=False)\n"), "PY-CRY-006") == []
+
+
+def test_cry004_keyword_aead_nonce(tmp_path):
+    src = _A + ("def f(k, d):\n    return AESGCM(k).encrypt(nonce=b'000000000000', data=d, "
+                "associated_data=None)\n")
+    assert [(f.severity, f.confidence) for f in of(scan(tmp_path, src), "PY-CRY-004")] == [("high", None)]
+
+
+# -- fix round 1: the Lambda id keeps the stronger verdict -------------------------------------
+
+def test_lambda_id_takes_the_web_severity_and_confidence(tmp_path):
+    src = ("import hashlib, random\ndef lambda_handler(event, context):\n"
+           "    token = hashlib.md5(str(random.random()).encode()).hexdigest()\n    return token\n")
+    found = run(tmp_path, {"fn.py": src}, "lambda")
+    assert [(f.severity, f.confidence, f.line) for f in of(found, "LMB-010")] == [("medium", None, 3)]
+    assert of(found, "PY-CRY-001") == [] and of(found, "PY-CRY-002") == []

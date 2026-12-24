@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import replace
+from pathlib import PurePosixPath
 from typing import Iterator, Optional
 
 from checks import secrets
@@ -155,8 +156,19 @@ _DEV_PLACEHOLDER = re.compile(r"(?i)^(?:changeme|x{3,}|dev-secret|test|example|d
 _LOWER = {"high": "medium", "medium": "low", "low": "low"}
 
 
+_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]+$")
+
+
 def _is_dev_file(rel: str) -> bool:
-    return env.is_dev_module(rel) or env.is_dev_settings(rel) or env.is_test_file(rel)
+    p = PurePosixPath(rel.replace("\\", "/"))
+    return (env.is_dev_module(rel) or env.is_dev_settings(rel) or env.is_test_file(rel)
+            or p.name in ("runtests.py", "conftest.py") or "docs" in p.parts[:-1])
+
+
+def _only_env_names(line: str) -> bool:
+    """True when every credential-looking value on the line is the name of a variable."""
+    values = [m.group("value") for m in secrets._GENERIC_SECRET.finditer(line)]
+    return bool(values) and all("_" in v and _ENV_NAME.match(v) for v in values)
 
 
 def _dev_rules() -> list:
@@ -201,7 +213,8 @@ def _secret_key_literals(tree: ast.Module) -> Iterator[tuple]:
 
 
 def _secret_keys(project: PyProject, mod, dev: bool, found: list) -> None:
-    """A SECRET_KEY literal or environment default the shared rules did not report."""
+    """A SECRET_KEY literal or environment default: certain, so it replaces the shared rules'
+    REVIEW hit on the same line."""
     rel = mod.pf.rel
     if "SECRET_KEY" not in mod.pf.text and "secret_key" not in mod.pf.text:
         return
@@ -224,7 +237,14 @@ def _secret_keys(project: PyProject, mod, dev: bool, found: list) -> None:
                 "SECRET_KEY is a placeholder outside development files, so anyone can forge signed cookies, "
                 "sessions and tokens. Load a random key from the environment or a secrets manager.",
                 rel, where.lineno))
-        elif not same:
+        elif _ENV_NAME.match(text):  # `{'SECRET_KEY': 'DJANGO_SECRET_KEY'}` names a variable
+            source = mod.pf.text.split("\n")
+            for f in same:
+                if f.check_id == "SECRET-005" and _only_env_names(source[f.line - 1]):
+                    found.remove(f)
+        elif all(f.check_id == "SECRET-005" for f in same):
+            for f in same:
+                found.remove(f)
             found.append(make_finding(
                 "SECRET-005", _LOWER["high"] if dev else "high", "Hardcoded SECRET_KEY",
                 "The application's secret key is a literal in source (possibly as an environment default, "
@@ -714,10 +734,11 @@ def _ciphers(project: PyProject, tree: _Tree, site, q: str, rel: str, out: _Out)
         for iv in (_arg(call, 2, "iv", "IV"), _kw(call, "nonce"), _kw(call, "initial_value")):
             _static_material(project, module, iv, rel, line, out, "IV or nonce")
 
-    # AEAD `.encrypt(nonce, data, associated_data)`
-    if (isinstance(call.func, ast.Attribute) and call.func.attr == "encrypt" and len(call.args) == 3
+    # AEAD `.encrypt(nonce, data, associated_data)`, positional or by keyword
+    if (isinstance(call.func, ast.Attribute) and call.func.attr == "encrypt"
+            and (len(call.args) == 3 or _kw(call, "nonce") is not None)
             and any((b or "").startswith("cryptography") for b in project._bindings.get(module, {}).values())):
-        _static_material(project, module, call.args[0], rel, line, out, "IV or nonce")
+        _static_material(project, module, _arg(call, 0, "nonce"), rel, line, out, "IV or nonce")
 
 
 def _kdf_salt(project: PyProject, site, q: str, rel: str, out: _Out) -> None:
@@ -871,7 +892,8 @@ class _Tls:
         lib = q.startswith(("requests.", "httpx."))
         http = _imports(project, module, "requests", "httpx")
         verb = attr in _VERBS
-        aio = q.startswith("aiohttp.") or (verb and _imports(project, module, "aiohttp"))
+        aio = q.startswith("aiohttp.") or (verb and (_imports(project, module, "aiohttp")
+                                                     or _http_receiver(call.func.value)))
         for name, value in _keywords(project, module, call):
             if name == "verify":
                 if attr == "decode" or q.startswith(("jwt.", "jose.")):

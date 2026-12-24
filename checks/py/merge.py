@@ -285,9 +285,13 @@ def _attribute_code_findings(py: list) -> None:
         r.findings = out
 
 
+_SEVERITY = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
 def _apply_lmb_precedence(py: list) -> None:
     """A web finding is dropped when its Lambda id is reported at the same file and line.
-    Never by file alone."""
+    Never by file alone. The Lambda finding that stays takes the higher severity and the more
+    certain confidence of the two."""
     web_ids = {w for ws in LMB_CONFIG.values() for w in ws}
     gone: set = set()
     for r in py:
@@ -296,6 +300,24 @@ def _apply_lmb_precedence(py: list) -> None:
                 gone.add((web, _posix(f), f.line))
     if not gone:
         return
+    dropped: dict = {}
+    for r in py:
+        for f in r.findings:
+            k = (f.check_id, _posix(f), f.line)
+            if f.check_id in web_ids and k in gone:
+                dropped.setdefault(k, []).append(f)
+    for r in py:
+        out = list(r.findings)
+        for i, f in enumerate(out):
+            others = [o for web in LMB_CONFIG.get(f.check_id, ()) for o in dropped.get((web, _posix(f), f.line), ())]
+            if not others:
+                continue
+            severity = max([f.severity] + [o.severity for o in others], key=lambda x: _SEVERITY.get(x, 0))
+            confidence = None if any(x.confidence is None for x in [f] + others) else f.confidence
+            if (severity, confidence) != (f.severity, f.confidence):
+                out[i] = f = copy.copy(f)  # findings are cached and shared
+                f.severity, f.confidence = severity, confidence
+        r.findings = out
     for r in py:
         r.findings = [f for f in r.findings
                       if not (f.check_id in web_ids and (f.check_id, _posix(f), f.line) in gone)]
