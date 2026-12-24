@@ -238,8 +238,20 @@ def families_of(rid: str) -> set[str]:
             module = module_key(rel)
             by_func = set()
             if func and not func.startswith("_"):
-                by_func = {_lang_of(r) for r, n in names.items()
-                           if _lang_of(r) and func in n and module in imports[r]}
+                for r, n in names.items():
+                    if func not in n or module not in imports[r]:
+                        continue
+                    if _lang_of(r):
+                        by_func.add(_lang_of(r))
+                    elif r.startswith("checks/") and module_key(r) != module:
+                        # A shared helper called from another checks module (for example
+                        # checks/py/* calling config.debug_mode_finding) belongs to that
+                        # module's families, not to every importer of the helper's module.
+                        by_func |= _module_families(module_key(r), frozenset({module}))
+                    elif r == rel:
+                        # Also used inside its own module (e.g. secrets.secret_rules behind
+                        # scan helpers): every importer of the module can reach it.
+                        by_func |= _module_families(module)
             fams |= by_func or _module_families(module)
     return fams & set(FAMILIES)
 

@@ -1,0 +1,774 @@
+"""Error-handling rules (spec "Errors").
+
+  error_detail      PY-ERR-001  framework rule: exception detail sent to the client
+  swallowed_errors  PY-ERR-002  code rule: a swallowed exception around a security call
+  fail_open         PY-ERR-003  code rule: an auth function that allows when it fails
+"""
+from __future__ import annotations
+
+import ast
+import re
+from typing import Optional
+
+from checks.py.auth import _VERIFY_LEAF, is_auth_named
+from checks.py.callgraph import _dotted, resolve_call
+from checks.py.entry import handler_functions
+from checks.py.project import PyProject, Symbol
+from checks.py.rulebase import any_api, app_modules, py_finding
+from checks.py.rules_crypto import _lib, _segments
+from checks.py.rules_taint import pick_route
+
+_FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_TRIES = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
+_LOOPS = (ast.For, ast.AsyncFor, ast.While)
+
+
+def _last(dotted: str) -> str:
+    return dotted.rpartition(".")[2]
+
+
+def _walk_no_defs(nodes):
+    """Every node under `nodes`, not entering nested functions or classes."""
+    stack = list(nodes)
+    while stack:
+        n = stack.pop()
+        yield n
+        if not isinstance(n, _FUNCS + (ast.ClassDef,)):
+            stack.extend(ast.iter_child_nodes(n))
+
+
+def _symbol(module: str, fn) -> Symbol:
+    return Symbol(module, fn.name, "function", fn)
+
+
+def _resolve_in(project: PyProject, sym: Symbol, call: ast.Call) -> Optional[Symbol]:
+    target = resolve_call(project, sym, call)
+    return target if target is not None and target.kind in ("function", "method") else None
+
+
+def _param_names(fn, method: bool) -> list:
+    names = [a.arg for a in fn.args.posonlyargs + fn.args.args]
+    return names[1:] if method and names[:1] in (["self"], ["cls"]) else names
+
+
+# -- PY-ERR-001 -----------------------------------------------------------------------------
+
+# A mark is (certainty, traceback, is the exception object): certainty 2 confirmed, 1 REVIEW.
+_CLEAN = (0, False, False)
+_EXC = (2, False, True)
+_TEXT = (2, False, False)
+_TRACE = (2, True, False)
+_REVIEW = (1, False, False)
+_SAFE_ATTRS = {"code", "status_code", "status", "errno", "name", "__class__", "__name__", "retry_after"}
+_NO_DETAIL = {"isinstance", "issubclass", "len", "bool", "type", "id", "hash", "int", "float", "hasattr", "callable"}
+_KEEPS = {"str", "repr", "format", "ascii", "dict", "list", "tuple", "json.dumps"}
+_LOG_LEAVES = {"debug", "info", "warning", "warn", "error", "exception", "critical", "log", "print",
+               "capture_exception", "capture_message", "print_exc"}
+_RESPONSE = re.compile(r"(Response|Redirect)$|^(jsonify|make_response|render|render_template(_string)?|abort)$")
+_HTTP_LIBS = ("fastapi.", "starlette.", "werkzeug.", "flask.", "django.http.")
+
+
+def _join(*marks) -> tuple:
+    cert = max((m[0] for m in marks), default=0)
+    if not cert:
+        return _CLEAN
+    return (cert, any(m[1] for m in marks if m[0]), False)
+
+
+class _Leaks:
+    """Where exception detail leaves one function (and the project helpers it hands it to)."""
+
+    def __init__(self, project: PyProject):
+        self.project = project
+        self.hits: dict = {}  # (rel, line) -> [certainty, traceback, except span, routes]
+        self._seen: dict = {}
+
+    def run(self, sym: Symbol, route, seeds: dict, live: bool = False, depth: int = 0,
+            quiet: bool = False) -> tuple:
+        """Scan `sym` with `seeds` (name -> mark) and return the mark of what it returns.
+        `quiet` leaves the returns to the caller, which reports what it does with the value."""
+        key = (id(sym.node), tuple(sorted(seeds.items())), live, id(route), quiet)
+        if key in self._seen:
+            return self._seen[key]
+        self._seen[key] = _CLEAN
+        scan = _Scan(self, sym, route, depth)
+        scan.quiet = quiet
+        scan.env = {k: (v, 0) for k, v in seeds.items()}
+        scan.block(sym.node.body, live)
+        self._seen[key] = scan.returned
+        return scan.returned
+
+
+class _Scan:
+    def __init__(self, leaks: _Leaks, sym: Symbol, route, depth: int):
+        self.leaks, self.sym, self.route, self.depth = leaks, sym, route, depth
+        self.project, self.module = leaks.project, sym.module
+        self.env: dict = {}  # name -> (mark, id of the block that set it)
+        self.returned = _CLEAN
+        self.span = None
+        self.live = False
+        self.quiet = False
+        self.memo: dict = {}
+        self.local_defs = {n.name: n for n in ast.walk(sym.node) if isinstance(n, _FUNCS) and n is not sym.node}
+
+    # -- expressions --
+
+    def q(self, func) -> str:
+        d = _dotted(func)
+        return self.project.qualify(self.module, d) if d else ""
+
+    def level(self, n) -> tuple:
+        """The mark of an expression. Remembered until a name changes, so chains stay linear."""
+        key = (id(n), self.live)
+        got = self.memo.get(key)
+        if got is None:
+            got = self.memo[key] = self.mark_of(n)
+        return got
+
+    def mark_of(self, n) -> tuple:
+        if n is None or isinstance(n, (ast.Constant, ast.Compare, ast.Lambda)):
+            return _CLEAN
+        if isinstance(n, ast.Name):
+            return self.env.get(n.id, (_CLEAN, 0))[0]
+        if isinstance(n, ast.Attribute):
+            base = self.level(n.value)
+            if not base[0]:
+                return _CLEAN
+            if n.attr == "__traceback__":
+                return _TRACE
+            if not base[2]:
+                return base
+            if n.attr in _SAFE_ATTRS:
+                return _CLEAN
+            return _TEXT if n.attr == "args" else _REVIEW
+        if isinstance(n, ast.Subscript):
+            if (isinstance(n.value, ast.Call) and self.q(n.value.func) == "sys.exc_info"
+                    and isinstance(n.slice, ast.Constant) and n.slice.value in (0, 1)):
+                return _CLEAN if n.slice.value == 0 else (_EXC if self.live else _CLEAN)
+            return _join(self.level(n.value))
+        if isinstance(n, ast.Call):
+            return self.call_level(n)
+        if isinstance(n, ast.UnaryOp):
+            return _CLEAN
+        if isinstance(n, ast.IfExp):
+            return _join(self.level(n.body), self.level(n.orelse))
+        if isinstance(n, (ast.Await, ast.NamedExpr, ast.Starred, ast.FormattedValue)):
+            return self.level(n.value)
+        return _join(*[self.level(c) for c in ast.iter_child_nodes(n) if isinstance(c, (ast.expr, ast.comprehension))])
+
+    def call_level(self, c: ast.Call) -> tuple:
+        q = self.q(c.func)
+        leaf = c.func.attr if isinstance(c.func, ast.Attribute) else _last(q)
+        if q in ("traceback.format_exc", "traceback.format_exception", "traceback.format_tb", "sys.exc_info"):
+            return _TRACE if self.live else _CLEAN
+        if q == "traceback.format_exception_only":
+            return _TEXT if self.live else _CLEAN
+        if q in _NO_DETAIL or leaf in _LOG_LEAVES:
+            return _CLEAN
+        values = list(c.args) + [k.value for k in c.keywords]
+        if isinstance(c.func, ast.Name) and c.func.id in self.local_defs and self.depth < 3:
+            return self.local(self.local_defs[c.func.id])
+        if q == "getattr" and len(c.args) > 1 and isinstance(c.args[1], ast.Constant):
+            attr = ast.Attribute(c.args[0], str(c.args[1].value), ast.Load())
+            return _join(self.level(attr), *[self.level(a) for a in c.args[2:]])
+        args = [self.level(a) for a in values]
+        recv = self.level(c.func.value) if isinstance(c.func, ast.Attribute) else _CLEAN
+        if recv[2]:
+            recv = _TEXT if c.func.attr == "__str__" else self.level(c.func)  # a method of the exception
+        if q in _KEEPS or (isinstance(c.func, ast.Attribute) and c.func.attr in ("format", "join")):
+            return _join(recv, *args)
+        if not any(m[0] for m in args) and not recv[0]:
+            return _CLEAN
+        target = _resolve_in(self.project, self.sym, c)
+        if target is not None and self.depth < 3:
+            return self.follow(target, c)
+        if _RESPONSE.search(leaf) or recv[0] or any(m[0] and not m[2] for m in args):
+            return _join(recv, *args)
+        return _REVIEW  # an unreadable call handed the exception itself
+
+    def local(self, fn) -> tuple:
+        """What a nested def returns, read with the names of the function around it."""
+        scan = _Scan(self.leaks, Symbol(self.module, fn.name, "function", fn), self.route, self.depth + 1)
+        scan.env, scan.quiet, scan.span = {k: (v[0], 0) for k, v in self.env.items()}, True, self.span
+        scan.block(fn.body, self.live)
+        return scan.returned
+
+    def follow(self, target: Symbol, c: ast.Call) -> tuple:
+        fn = target.node
+        names = _param_names(fn, target.kind == "method")
+        bound = list(zip(names, c.args)) + [(k.arg, k.value) for k in c.keywords if k.arg]
+        seeds = {n: m for n, v in bound for m in [self.level(v)] if m[0]}
+        if not seeds:
+            extra = _join(*[self.level(v) for v in list(c.args) + [k.value for k in c.keywords]])
+            return _REVIEW if extra[0] else _CLEAN
+        return self.leaks.run(target, self.route, seeds, self.live, self.depth + 1, quiet=True)
+
+    # -- statements --
+
+    def sink(self, node, mark: tuple) -> None:
+        if not mark[0]:
+            return
+        mod = self.project.module(self.module)
+        hit = self.leaks.hits.setdefault((mod.pf.rel, node.lineno), [0, False, self.span, []])
+        hit[0], hit[1] = max(hit[0], mark[0]), hit[1] or mark[1]
+        if self.route is not None:
+            hit[3].append(self.route)
+
+    def calls(self, node) -> None:
+        """Sinks that are calls, anywhere in one expression."""
+        for c in _walk_no_defs([node]):
+            if not isinstance(c, ast.Call):
+                continue
+            q = self.q(c.func)
+            leaf = c.func.attr if isinstance(c.func, ast.Attribute) else _last(q)
+            values = list(c.args) + [k.value for k in c.keywords]
+            named = [k.value for k in c.keywords if k.arg in ("detail", "description", "message", "response", None)]
+            if leaf == "abort":
+                self.sink(c, _join(*[self.level(v) for v in named + c.args[:1] + c.args[1:2]]))
+            elif leaf in ("HTTPException", "WebSocketException"):
+                self.sink(c, _join(*[self.level(v) for v in named + c.args[1:2]]))
+            elif leaf == "Http404" or q.startswith(("werkzeug.exceptions.", "rest_framework.exceptions.")):
+                self.sink(c, _join(*[self.level(v) for v in values]))
+            elif leaf == "flash" or q.startswith("django.contrib.messages."):
+                mark = _join(*[self.level(v) for v in values])
+                if mark[0]:
+                    self.sink(c, (1, mark[1], False))
+            elif leaf in ("write", "send", "send_json", "send_text") and isinstance(c.func, ast.Attribute) and (
+                    {"response", "resp", "res", "self", "wfile", "websocket", "ws"}
+                    & set(_dotted(c.func.value).lower().split("."))):
+                self.sink(c, _join(*[self.level(v) for v in values]))
+            elif _RESPONSE.search(leaf):
+                continue
+            else:
+                if isinstance(c.func, ast.Attribute) and c.func.attr in (
+                        "append", "extend", "add", "update", "insert", "setdefault"):
+                    self.taint(c.func.value, _join(*[self.level(v) for v in values]), 0)
+                elif self.depth < 3 and any(self.level(v)[0] for v in values):
+                    target = _resolve_in(self.project, self.sym, c)
+                    if target is not None:
+                        self.follow(target, c)  # its own sinks
+
+    def taint(self, target, mark: tuple, block: int) -> None:
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for t in target.elts:
+                self.taint(t, mark, block)
+            return
+        direct = isinstance(target, ast.Name)
+        while isinstance(target, (ast.Subscript, ast.Attribute, ast.Starred)):
+            target = target.value
+        if not isinstance(target, ast.Name) or (not direct and target.id in ("self", "cls", "request", "g")):
+            return
+        old = self.env.get(target.id)
+        self.memo.clear()
+        if mark[0]:
+            if old is None or mark[0] >= old[0][0]:
+                self.env[target.id] = (mark if direct else _join(mark), block)
+        elif direct and old is not None and old[1] == block:
+            del self.env[target.id]
+
+    def block(self, stmts: list, live: bool) -> None:
+        block = id(stmts)
+        for st in stmts:
+            self.live = live
+            if isinstance(st, _FUNCS + (ast.ClassDef,)):
+                continue
+            for child in ast.iter_child_nodes(st):
+                if isinstance(child, (ast.expr, ast.withitem)):
+                    self.calls(child)
+            if isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and st.value is not None:
+                mark = self.level(st.value)
+                for t in (st.targets if isinstance(st, ast.Assign) else [st.target]):
+                    if mark[0] or not isinstance(st, ast.AugAssign):
+                        self.taint(t, mark, block)
+            elif isinstance(st, ast.Return):
+                self.give(st, st.value)
+            elif isinstance(st, ast.Expr) and isinstance(st.value, (ast.Yield, ast.YieldFrom)):
+                self.give(st, st.value.value)
+            elif isinstance(st, _TRIES):
+                self.block(st.body, live)
+                for h in st.handlers:
+                    outer, old = self.span, self.env.pop(h.name, None) if h.name else None
+                    self.span = (h.lineno, h.end_lineno)
+                    if h.name:
+                        self.env[h.name] = (_EXC, block)
+                    self.memo.clear()
+                    self.block(h.body, True)
+                    self.span = outer
+                    if h.name:
+                        self.env.pop(h.name, None)
+                        if old is not None:
+                            self.env[h.name] = old
+                    self.memo.clear()
+                self.block(st.orelse, live)
+                self.block(st.finalbody, live)
+            else:
+                if isinstance(st, (ast.For, ast.AsyncFor)):
+                    self.taint(st.target, _join(self.level(st.iter)), block)
+                for name in ("body", "orelse"):
+                    self.block(getattr(st, name, []), live)
+                for case in getattr(st, "cases", []):
+                    self.block(case.body, live)
+
+    def give(self, st, value) -> None:
+        mark = self.level(value)
+        if mark[0]:
+            self.returned = (max(mark[0], self.returned[0]), mark[1] or self.returned[1],
+                             mark[2] and (not self.returned[0] or self.returned[2]))
+            if not self.quiet:
+                self.sink(st, mark)
+
+
+def _returned_helpers(project: PyProject, sym: Symbol) -> list:
+    """Project functions whose result reaches what `sym` returns, directly or through a local."""
+    nodes = list(_walk_no_defs(sym.node.body))
+    reach: list = [n.value for n in nodes if isinstance(n, ast.Return) and n.value is not None]
+    seen: set = set()
+    out: list = []
+    while reach:
+        for n in ast.walk(reach.pop()):
+            if isinstance(n, ast.Call):
+                target = _resolve_in(project, sym, n)
+                if target is not None:
+                    out.append(target)
+            elif isinstance(n, ast.Name) and n.id not in seen:
+                seen.add(n.id)
+                reach += [a.value for a in nodes if isinstance(a, (ast.Assign, ast.AnnAssign)) and a.value is not None
+                          and any(isinstance(x, ast.Name) and x.id == n.id
+                                  for t in (a.targets if isinstance(a, ast.Assign) else [a.target])
+                                  for x in ast.walk(t))]
+    return out
+
+
+def _client_error(project: PyProject, module: str, key) -> bool:
+    """An error handler for 4xx errors, whose exception text is written for the client."""
+    if isinstance(key, ast.Constant):
+        return isinstance(key.value, int) and 400 <= key.value < 500
+    d = _dotted(key)
+    return bool(d) and _last(d) in ("HTTPException", "RequestValidationError") \
+        and project.qualify(module, d).startswith(_HTTP_LIBS)
+
+
+def _error_handlers(project: PyProject, framework: str) -> list:
+    """(function symbol, name of its exception parameter or "") for every registered handler."""
+    out: list = []
+
+    def add(sym: Optional[Symbol], key, module: str) -> None:
+        if sym is None or not isinstance(sym.node, _FUNCS):
+            return
+        names = _param_names(sym.node, sym.kind == "method")
+        pos = 1 if framework == "fastapi" else 0
+        exc = names[pos] if framework != "django" and len(names) > pos else ""
+        if key is not None and _client_error(project, module, key):
+            exc = ""
+        out.append((sym, exc))
+
+    def named(module: str, node) -> Optional[Symbol]:
+        d = _dotted(node)
+        return project.resolve(module, d) if d else None
+
+    decorators = {"flask": ("errorhandler", "app_errorhandler"), "fastapi": ("exception_handler",)}.get(framework, ())
+    registers = {"flask": ("register_error_handler", "register_app_error_handler"),
+                 "fastapi": ("add_exception_handler",)}.get(framework, ())
+    for mod in app_modules(project):
+        for n in ast.walk(mod.pf.tree):
+            if isinstance(n, _FUNCS):
+                for d in n.decorator_list:
+                    if isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr in decorators:
+                        add(_symbol(mod.name, n), d.args[0] if d.args else None, mod.name)
+            elif isinstance(n, ast.Call):
+                leaf = _last(_dotted(n.func))
+                if leaf in registers and len(n.args) > 1:
+                    add(named(mod.name, n.args[1]), n.args[0], mod.name)
+                elif framework == "fastapi" and leaf == "FastAPI":
+                    for k in n.keywords:
+                        if k.arg == "exception_handlers" and isinstance(k.value, ast.Dict):
+                            for key, value in zip(k.value.keys, k.value.values):
+                                add(named(mod.name, value), key, mod.name)
+            elif framework == "django" and isinstance(n, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "handler500" for t in n.targets):
+                if isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
+                    where, _, name = n.value.value.rpartition(".")
+                    add(project.symbols(where).get(name), None, mod.name)
+                else:
+                    add(named(mod.name, n.value), None, mod.name)
+    return out
+
+
+def error_detail(project: PyProject, routes: list, framework: str) -> list:
+    leaks = _Leaks(project)
+    for route in routes:
+        queue = [(s, 0) for s in handler_functions(project, route)]
+        seen: set = set()
+        while queue:
+            sym, depth = queue.pop(0)
+            if id(sym.node) in seen or not isinstance(sym.node, _FUNCS):
+                continue
+            seen.add(id(sym.node))
+            leaks.run(sym, route, {})
+            if depth < 3:
+                queue += [(s, depth + 1) for s in _returned_helpers(project, sym)]
+    for sym, exc in _error_handlers(project, framework):
+        leaks.run(sym, None, {exc: _EXC} if exc else {}, live=True)
+    out: list = []
+    for (rel, line), (cert, trace, span, hit_routes) in sorted(leaks.hits.items()):
+        route = pick_route(hit_routes)
+        f = py_finding(
+            "PY-ERR-001", "medium" if trace else "low",
+            "Stack trace returned to the client" if trace else "Exception detail returned to the client",
+            "Exception messages and traces reveal internals (paths, queries, library versions). Log the "
+            "exception and return a fixed message.", rel, line, route=route,
+            confidence=None if cert > 1 else "REVIEW",
+            api_surface=route.meta.get("api_surface") if route is not None else any_api(routes))
+        f._code_rule = True  # type: ignore[attr-defined]  # lets merge drop identical copies
+        if span is not None:
+            f._except_span = span  # type: ignore[attr-defined]  # read by the LMB-012 precedence
+        out.append(f)
+    return out
+
+
+# -- shared scope walk ------------------------------------------------------------------------
+
+
+def _functions(tree):
+    """(function, enclosing functions outermost first) for every def of a module."""
+    stack = [(tree, ())]
+    while stack:
+        node, chain = stack.pop()
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, _FUNCS):
+                yield child, chain
+                stack.append((child, chain + (child,)))
+            else:
+                stack.append((child, chain))
+
+
+def _suppresses(project: PyProject, module: str, st) -> list:
+    """The exception types of the `contextlib.suppress(...)` items of a with statement."""
+    if not isinstance(st, (ast.With, ast.AsyncWith)):
+        return []
+    return [a for i in st.items if isinstance(i.context_expr, ast.Call)
+            and _lib(project, module, i.context_expr.func) == "contextlib.suppress"
+            for a in i.context_expr.args]
+
+
+# -- PY-ERR-003 -----------------------------------------------------------------------------
+
+_AUTH_METHODS = {"has_permission", "has_object_permission", "test_func"}
+_DENY_NAME = re.compile(r"(?i)forbidden|unauthori[sz]ed|unauthenticated|notallowed|not_allowed|denied|no_permission"
+                        r"|notfound|badrequest|anonymous|redirect_to_login")
+_DENY_WORDS = re.compile(r"(?i)invalid|error|fail|denied|forbidden|unauthori|expired|missing|not ")
+_STATUS_NAME = re.compile(r"(?i)^HTTP_[45]\d\d|^(UNAUTHORIZED|FORBIDDEN)$")
+_LOGIN_TARGET = re.compile(r"(?i)login|signin|sign_in|denied|unauthori|forbidden|40[13]")
+
+
+def _status(node) -> bool:
+    if isinstance(node, ast.Constant):
+        return type(node.value) is int and 400 <= node.value < 600
+    d = _dotted(node)
+    return bool(d and _STATUS_NAME.match(_last(d)))
+
+
+class _Paths:
+    """Walk what runs after an exception is caught. A value is "open" (truthy constant or the
+    user), "closed" (falsy or a denial) or "review" (unreadable)."""
+
+    def __init__(self, project: PyProject, module: str, wrapped: set, depth: int = 0):
+        self.project, self.module, self.wrapped, self.depth = project, module, wrapped, depth
+        self.returns: list = []  # (return node, value, names assigned after the catch)
+        self.set_after: set = set()
+
+    def value(self, n, env: dict) -> str:
+        if n is None:
+            return "closed"
+        if isinstance(n, ast.Constant):
+            if not n.value:
+                return "closed"
+            return "review" if isinstance(n.value, str) and _DENY_WORDS.search(n.value) else "open"
+        if isinstance(n, (ast.Name, ast.Attribute)):
+            d = _dotted(n)
+            if d and _status(n):
+                return "closed"
+            leaf = _last(d)
+            segs = _segments(leaf)
+            known = env.get(d)
+            if segs[-1:] == ["user"] and "anonymous" not in segs:
+                return "closed" if known == "closed" else "open"
+            return known or "review"
+        if isinstance(n, ast.Await):
+            return self.value(n.value, env)
+        if isinstance(n, ast.Tuple):
+            if not n.elts or any(_status(e) for e in n.elts[1:]):
+                return "closed"
+            return self.value(n.elts[0], env)
+        if isinstance(n, (ast.Dict, ast.List, ast.Set)):
+            return "review" if ast.iter_child_nodes(n) and (getattr(n, "keys", None) or getattr(n, "elts", None)) \
+                else "closed"
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+            t = self.truth(n.operand, env)
+            return "review" if t is None else ("closed" if t else "open")
+        if isinstance(n, ast.IfExp):
+            both = {self.value(n.body, env), self.value(n.orelse, env)}
+            return "open" if "open" in both else ("review" if "review" in both else "closed")
+        if isinstance(n, ast.BoolOp):
+            return "closed" if all(self.value(v, env) == "closed" for v in n.values) else "review"
+        if isinstance(n, ast.Call):
+            return self.call(n)
+        return "review"
+
+    def call(self, c: ast.Call) -> str:
+        d = _dotted(c.func)
+        leaf = c.func.attr if isinstance(c.func, ast.Attribute) else _last(d)
+        if d in self.wrapped:
+            return "open"  # the protected function itself runs
+        if not c.args and not c.keywords and d in ("set", "dict", "list", "tuple", "frozenset", "str"):
+            return "closed"
+        if leaf in ("abort", "exit") or _DENY_NAME.search(leaf):
+            return "closed"
+        if any(k.arg in ("status", "status_code") and _status(k.value) for k in c.keywords) \
+                or (_RESPONSE.search(leaf) and any(_status(a) for a in c.args)):
+            return "closed"
+        if leaf in ("redirect", "HttpResponseRedirect"):
+            text = [x.value for x in ast.walk(c) if isinstance(x, ast.Constant) and isinstance(x.value, str)]
+            return "closed" if any(_LOGIN_TARGET.search(t) for t in text) else "review"
+        if self.depth < 2 and d:
+            target = self.project.resolve(self.module, d)
+            if target is not None and target.kind == "function":
+                sub = _Paths(self.project, target.module, set(), self.depth + 1)
+                sub.run(target.node.body, {})
+                if all(v == "closed" for _n, v, _s in sub.returns):
+                    return "closed"
+        return "review"
+
+    def truth(self, n, env: dict) -> Optional[bool]:
+        if isinstance(n, ast.Constant):
+            return bool(n.value)
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+            t = self.truth(n.operand, env)
+            return None if t is None else not t
+        if isinstance(n, ast.Compare) and len(n.ops) == 1 and isinstance(n.comparators[0], ast.Constant) \
+                and n.comparators[0].value is None and isinstance(n.ops[0], (ast.Is, ast.IsNot)):
+            t = self.truth(n.left, env)
+            return None if t is None else (t if isinstance(n.ops[0], ast.IsNot) else not t)
+        return {"open": True, "closed": False}.get(env.get(_dotted(n)))
+
+    def assign(self, st, env: dict, record: bool = True) -> None:
+        if not isinstance(st, (ast.Assign, ast.AnnAssign)) or st.value is None:
+            return
+        for t in (st.targets if isinstance(st, ast.Assign) else [st.target]):
+            for x in ([t] if _dotted(t) else ast.walk(t)):
+                d = _dotted(x)
+                if d:
+                    env[d] = self.value(st.value, env) if x is t else "review"
+                    if record:
+                        self.set_after.add(d)
+
+    @staticmethod
+    def merge(envs: list) -> Optional[dict]:
+        envs = [e for e in envs if e is not None]
+        if not envs:
+            return None
+        out: dict = {}
+        for name in {k for e in envs for k in e}:
+            got = {e.get(name, "review") for e in envs}
+            out[name] = got.pop() if len(got) == 1 else ("open" if "open" in got else "review")
+        return out
+
+    def run(self, stmts: list, env: Optional[dict]) -> tuple:
+        """(env when the block completes, else None; True when a break or continue left it)."""
+        jumped = False
+        for st in stmts:
+            if env is None:
+                break
+            if isinstance(st, ast.Return):
+                self.returns.append((st, self.value(st.value, env), set(self.set_after)))
+                env = None
+            elif isinstance(st, ast.Raise) or (isinstance(st, ast.Expr) and isinstance(st.value, ast.Call)
+                                               and _last(_dotted(st.value.func)) in ("abort", "exit")):
+                env = None
+            elif isinstance(st, (ast.Break, ast.Continue)):
+                jumped, env = True, None
+            elif isinstance(st, (ast.Assign, ast.AnnAssign)):
+                self.assign(st, env)
+            elif isinstance(st, ast.If):
+                t = self.truth(st.test, env)
+                sides = [st.body] if t is True else [st.orelse] if t is False else [st.body, st.orelse]
+                ran = [self.run(s, dict(env)) for s in sides]
+                jumped = jumped or any(j for _e, j in ran)
+                env = self.merge([e for e, _j in ran])
+            elif isinstance(st, _TRIES):
+                ran = [self.run(st.body + st.orelse, dict(env))] + [self.run(h.body, dict(env)) for h in st.handlers]
+                jumped = jumped or any(j for _e, j in ran)
+                env = self.merge([e for e, _j in ran])
+                env = self.run(st.finalbody, env)[0] if env is not None else None
+            elif isinstance(st, _LOOPS):
+                e, _j = self.run(st.body, dict(env))
+                env = self.merge([env, e])
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                env, j = self.run(st.body, env)
+                jumped = jumped or j
+            elif hasattr(ast, "Match") and isinstance(st, ast.Match):
+                env = self.merge([env] + [self.run(c.body, dict(env))[0] for c in st.cases])
+        return env, jumped
+
+
+def _continuation(fn, node) -> list:
+    """[(statements that run after `node` at one level, that level is a loop body)], inner first."""
+    def find(stmts: list, owner) -> Optional[list]:
+        for i, st in enumerate(stmts):
+            here = (stmts[i + 1:], isinstance(owner, _LOOPS))
+            if st is node:
+                return [here]
+            blocks = [getattr(st, n, None) for n in ("body", "orelse", "finalbody")]
+            blocks += [h.body for h in getattr(st, "handlers", [])] + [c.body for c in getattr(st, "cases", [])]
+            for block in blocks:
+                if not block:
+                    continue
+                got = find(block, st)
+                if got is None:
+                    continue
+                if isinstance(st, _TRIES) and block is not st.finalbody:
+                    got.append(((st.orelse if block is st.body else []) + st.finalbody, False))
+                return got + [here]
+        return None
+
+    return find(fn.body, fn) or []
+
+
+def _before(paths: _Paths, fn, node) -> dict:
+    """Names as they stand when the exception can first be raised."""
+    env: dict = {}
+    early = sorted((n for n in _walk_no_defs(fn.body) if isinstance(n, (ast.Assign, ast.AnnAssign))
+                    and n.lineno < node.lineno), key=lambda n: n.lineno)
+    for st in early:
+        paths.assign(st, env, record=False)
+    for st in node.body:
+        if any(isinstance(x, ast.Call) for x in ast.walk(st)):
+            break
+        paths.assign(st, env, record=False)
+    return env
+
+
+def _auth_function(name: str) -> bool:
+    """Auth-named, a permission method, or a verification function (`verify_signature`)."""
+    return name in _AUTH_METHODS or is_auth_named(name) or bool(_VERIFY_LEAF.match(name)) \
+        or bool({"verify", "verified", "verification"} & set(_segments(name)))
+
+
+def _open_paths(project: PyProject) -> dict:
+    """(rel, line of the except) -> "high" or "review" for every auth function that allows."""
+    hit = project.__dict__.get("_fail_open")
+    if hit is not None:
+        return hit
+    hit = {}
+    for mod in app_modules(project):
+        for fn, chain in _functions(mod.pf.tree):
+            auth = [f for f in chain + (fn,) if _auth_function(f.name)]
+            if not auth:
+                continue
+            wrapped = {a.arg for f in chain for a in f.args.posonlyargs + f.args.args} - {"self", "cls", "request"}
+            for node in _walk_no_defs(fn.body):
+                if isinstance(node, _TRIES):
+                    handlers = [(h, h.body) for h in node.handlers]
+                elif _suppresses(project, mod.name, node):
+                    handlers = [(node, [])]
+                else:
+                    continue
+                for h, body in handlers:
+                    _judge(project, mod, fn, node, h, body, wrapped, hit)
+    project.__dict__["_fail_open"] = hit
+    return hit
+
+
+def _judge(project, mod, fn, node, handler, body, wrapped, hit: dict) -> None:
+    paths = _Paths(project, mod.name, wrapped)
+    env, jumped = paths.run(body, _before(paths, fn, node))
+    inside = len(paths.returns)
+    if env is not None or jumped:
+        env = env if env is not None else _before(paths, fn, node)
+        skipping = jumped
+        for stmts, loop in _continuation(fn, node):
+            if skipping:
+                skipping = not loop
+                continue
+            env = paths.run(stmts, env)[0]
+            if env is None:
+                break
+    for i, (ret, value, set_after) in enumerate(paths.returns):
+        # after the except, only what is certainly allowed, or what the except itself set, counts
+        if value == "closed" or (value == "review" and i >= inside and not (
+                {_dotted(x) for x in ast.walk(ret) if isinstance(x, ast.Name)} & set_after)):
+            continue
+        line = handler.lineno
+        for t in _walk_no_defs([handler]):
+            if isinstance(t, ast.ExceptHandler) and t.lineno <= ret.lineno <= t.end_lineno:
+                line = max(line, t.lineno)
+        key = (mod.pf.rel, line)
+        if hit.get(key) != "high":
+            hit[key] = "high" if value == "open" else "review"
+
+
+def fail_open(project: PyProject) -> list:
+    return [py_finding("PY-ERR-003", "high" if kind == "high" else "medium",
+                       "Authentication or permission check allows the request when it fails",
+                       "An exception in this check leads to an allowed result. Return a denial (or let the "
+                       "exception propagate) on every failure path.", rel, line,
+                       confidence=None if kind == "high" else "REVIEW")
+            for (rel, line), kind in sorted(_open_paths(project).items())]
+
+
+# -- PY-ERR-002 -----------------------------------------------------------------------------
+
+_SECURITY_SEG = re.compile(
+    r"^(auth|authn|authz|authenticate[ds]?|authentication|authori[sz]e[ds]?|authori[sz]ation|permissions?|perms?"
+    r"|tokens?|signatures?|verify|verified|verifies|verification|validate[ds]?|validation|validator|decode[ds]?"
+    r"|payments?|charge[ds]?|csrf|login)$")
+
+
+def _security_call(c: ast.Call) -> bool:
+    d = _dotted(c.func) or (c.func.attr if isinstance(c.func, ast.Attribute) else "")
+    segs = [s for part in d.split(".") for s in _segments(part)]
+    matched = [s for s in segs if _SECURITY_SEG.match(s)]
+    if matched == ["decode"] and segs[-1] == "decode" and "jwt" not in segs and (
+            not c.args or (isinstance(c.args[0], ast.Constant) and isinstance(c.args[0].value, str))):
+        return False  # bytes to text
+    return bool(matched)
+
+
+def _broad(project: PyProject, module: str, types: list) -> bool:
+    for t in types:
+        for e in (t.elts if isinstance(t, ast.Tuple) else [t]):
+            d = _dotted(e)
+            if not d:
+                continue
+            q = project.qualify(module, d)
+            if _last(d) in ("Exception", "BaseException") or is_auth_named(_last(d)) \
+                    or q.split(".")[0] in ("jwt", "jose"):
+                return True
+    return False
+
+
+def _empty(body: list) -> bool:
+    return all(isinstance(s, (ast.Pass, ast.Continue))
+               or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)) for s in body)
+
+
+def swallowed_errors(project: PyProject) -> list:
+    taken = set(_open_paths(project))
+    out: list = []
+    for mod in app_modules(project):
+        for node in ast.walk(mod.pf.tree):
+            lines: list = []
+            if isinstance(node, _TRIES):
+                lines = [h.lineno for h in node.handlers
+                         if _empty(h.body) and (h.type is None or _broad(project, mod.name, [h.type]))]
+            elif isinstance(node, (ast.With, ast.AsyncWith)) \
+                    and _broad(project, mod.name, _suppresses(project, mod.name, node)):
+                lines = [node.lineno]
+            if not lines or not any(isinstance(c, ast.Call) and _security_call(c)
+                                    for c in _walk_no_defs(node.body)):
+                continue
+            out += [py_finding("PY-ERR-002", "medium", "Exception from a security check is silently discarded",
+                               "A failed verification, permission or payment step goes unnoticed and execution "
+                               "carries on. Handle the failure and log it.", mod.pf.rel, line)
+                    for line in lines if (mod.pf.rel, line) not in taken]
+    return out

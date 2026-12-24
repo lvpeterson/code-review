@@ -1,0 +1,564 @@
+"""PY-ERR-001..003 and PY-LOG-002, -003: error handling and logging rules."""
+import textwrap
+import time
+
+import pytest
+
+from pytaint import run, run_results
+
+FLASK_HEAD = """\
+import logging
+import traceback
+import sys
+from flask import Flask, jsonify, abort, request, current_app
+app = Flask(__name__)
+logger = logging.getLogger(__name__)
+"""
+
+
+def _flask(tmp_path, body: str, extra: dict = None) -> list:
+    files = {"app.py": FLASK_HEAD + textwrap.dedent(body)}
+    files.update({k: textwrap.dedent(v) for k, v in (extra or {}).items()})
+    return run(tmp_path, files, "flask")
+
+
+def _ids(findings, cid):
+    return [f for f in findings if f.check_id == cid]
+
+
+def _route(body: str, path: str = "/a") -> str:
+    return f"\n@app.route('{path}')\ndef view():\n" + textwrap.indent(textwrap.dedent(body), "    ")
+
+
+def _guarded(handler: str) -> str:
+    return _route("try:\n    work()\nexcept Exception as e:\n" + textwrap.indent(handler, "    ") + "\n")
+
+
+# -- PY-ERR-001 ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("handler,severity", [
+    ("return str(e)", "low"),
+    ("return repr(e), 500", "low"),
+    ("return jsonify(error=e.args)", "low"),
+    ("return e", "low"),
+    ("return f'failed: {e}'", "low"),
+    ("return jsonify({'error': 'x %s' % e})", "low"),
+    ("return 'failed: {}'.format(e)", "low"),
+    ("return traceback.format_exc()", "medium"),
+    ("return jsonify(info=str(sys.exc_info()))", "medium"),
+    ("abort(500, description=str(e))", "low"),
+    ("abort(500, str(e))", "low"),
+])
+def test_error_detail_positive(tmp_path, handler, severity):
+    hits = _ids(_flask(tmp_path, _guarded(handler)), "PY-ERR-001")
+    assert [(f.severity, f.confidence) for f in hits] == [(severity, None)]
+    assert hits[0].route is not None and hits[0].route.path == "/a"
+
+
+@pytest.mark.parametrize("handler", [
+    "return 'internal error', 500",
+    "logger.exception('failed %s', e)\nreturn jsonify(error='internal error'), 500",
+    "print(traceback.format_exc())\nreturn 'error', 500",
+    "return jsonify(code=e.code), 500",
+    "return type(e).__name__, 500",
+    "raise",
+    "raise RuntimeError(str(e)) from e",
+    "msg = str(e)\nlogger.error(msg)\nreturn 'error', 500",
+])
+def test_error_detail_negative(tmp_path, handler):
+    assert not _ids(_flask(tmp_path, _guarded(handler)), "PY-ERR-001")
+
+
+def test_error_via_local_and_helper(tmp_path):
+    body = """
+    def fail(exc):
+        return jsonify(error=str(exc)), 500
+
+    def fixed(exc):
+        logger.error('%s', exc)
+        return 'error', 500
+
+    def load():
+        try:
+            return work()
+        except Exception as e:
+            return {'error': str(e)}
+
+    @app.route('/local')
+    def local():
+        try:
+            work()
+        except Exception as e:
+            msg = 'bad: ' + str(e)
+            payload = {}
+            payload['error'] = msg
+            return jsonify(payload)
+
+    @app.route('/after')
+    def after():
+        error = None
+        try:
+            work()
+        except Exception as e:
+            error = str(e)
+        return jsonify(error=error)
+
+    @app.route('/helper')
+    def helper():
+        try:
+            work()
+        except Exception as e:
+            return fail(e)
+
+    @app.route('/returned')
+    def returned():
+        return jsonify(load())
+
+    @app.route('/fixed')
+    def fixed_view():
+        try:
+            work()
+        except Exception as e:
+            return fixed(e)
+    """
+    hits = _ids(_flask(tmp_path, body), "PY-ERR-001")
+    text = (tmp_path / "app.py").read_text().split("\n")
+    lines = sorted(text[f.line - 1].strip() for f in hits)
+    assert lines == sorted(["return jsonify(payload)", "return jsonify(error=error)", "return fail(e)",
+                            "return {'error': str(e)}"])
+
+
+def test_logged_exception_generic_response_is_clean(tmp_path):
+    out = _flask(tmp_path, _guarded("logger.exception(e)\nreturn jsonify(error='something went wrong'), 500"))
+    assert not _ids(out, "PY-ERR-001")
+
+
+def test_registered_error_handler_detail(tmp_path):
+    body = """
+    class AppError(Exception):
+        pass
+
+    @app.errorhandler(Exception)
+    def boom(err):
+        return jsonify(error=str(err)), 500
+
+    @app.errorhandler(AppError)
+    def app_error(err):
+        return jsonify(error='request failed'), 400
+
+    @app.errorhandler(404)
+    def missing(err):
+        return jsonify(error=str(err)), 404
+
+    def late(err):
+        return traceback.format_exc(), 500
+
+    app.register_error_handler(500, late)
+
+    @app.route('/a')
+    def view():
+        return 'ok'
+    """
+    hits = _ids(_flask(tmp_path, body), "PY-ERR-001")
+    assert sorted(f.severity for f in hits) == ["low", "medium"]
+
+
+def test_fastapi_exception_handler_and_http_exception(tmp_path):
+    files = {"main.py": textwrap.dedent("""
+    from fastapi import FastAPI, HTTPException
+    from fastapi.responses import JSONResponse
+    app = FastAPI()
+
+    @app.exception_handler(Exception)
+    async def boom(request, exc):
+        return JSONResponse({'error': str(exc)}, status_code=500)
+
+    @app.get('/a')
+    def a():
+        try:
+            work()
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @app.get('/b')
+    def b():
+        try:
+            work()
+        except Exception as e:
+            raise HTTPException(500, 'failed')
+    """)}
+    hits = _ids(run(tmp_path, files, "fastapi"), "PY-ERR-001")
+    assert len(hits) == 2
+
+
+def test_django_handler500_and_http404(tmp_path):
+    files = {
+        "urls.py": "from django.urls import path\nimport views\nhandler500 = 'views.server_error'\n"
+                   "urlpatterns = [path('a/', views.a)]\n",
+        "views.py": textwrap.dedent("""
+        import traceback
+        from django.http import Http404, HttpResponse
+
+        def server_error(request):
+            return HttpResponse(traceback.format_exc(), status=500)
+
+        def a(request):
+            try:
+                work()
+            except Exception as e:
+                raise Http404(str(e))
+        """)}
+    hits = _ids(run(tmp_path, files, "django"), "PY-ERR-001")
+    assert sorted(f.severity for f in hits) == ["low", "medium"]
+
+
+# -- PY-ERR-002 ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("call,clause,body", [
+    ("verify_signature(data)", "except:", "pass"),
+    ("jwt.decode(t, k)", "except Exception:", "pass"),
+    ("self.validateToken(t)", "except BaseException as e:", "..."),
+    ("check_permission(u)", "except (ValueError, Exception):", "pass"),
+    ("payments.charge(card)", "except Exception:", "pass"),
+    ("work()", "except PermissionDenied:", "pass"),
+])
+def test_swallowed_positive(tmp_path, call, clause, body):
+    if clause == "except PermissionDenied:":
+        call = "check_csrf(request)"
+    src = f"def run(self, data, t, k, u, card, request):\n    try:\n        {call}\n    {clause}\n        {body}\n"
+    hits = _ids(_flask(tmp_path, src), "PY-ERR-002")
+    assert [f.severity for f in hits] == ["medium"]
+
+
+def test_swallowed_continue(tmp_path):
+    src = "def run(ts):\n    for t in ts:\n        try:\n            verify(t)\n        except Exception:\n            continue\n"
+    assert len(_ids(_flask(tmp_path, src), "PY-ERR-002")) == 1
+
+
+@pytest.mark.parametrize("call,clause,body", [
+    ("cleanup()", "except Exception:", "pass"),
+    ("os.remove(path)", "except:", "pass"),
+    ("authors.load()", "except Exception:", "pass"),
+    ("raw.decode('utf-8')", "except Exception:", "pass"),
+    ("verify(t)", "except ValueError:", "pass"),
+    ("verify(t)", "except Exception:", "logger.exception('x')"),
+    ("verify(t)", "except Exception:", "raise"),
+])
+def test_swallowed_negative(tmp_path, call, clause, body):
+    src = f"def run(t, raw, path):\n    try:\n        {call}\n    {clause}\n        {body}\n"
+    assert not _ids(_flask(tmp_path, src), "PY-ERR-002")
+
+
+def test_suppress_contextmanager(tmp_path):
+    src = """
+    import contextlib
+    from contextlib import suppress
+
+    def a(t):
+        with contextlib.suppress(Exception):
+            verify_token(t)
+
+    def b(t):
+        with suppress(Exception):
+            cleanup(t)
+
+    def c(t):
+        with suppress(KeyError):
+            verify_token(t)
+    """
+    assert len(_ids(_flask(tmp_path, src), "PY-ERR-002")) == 1
+
+
+# -- PY-ERR-003 ------------------------------------------------------------------------------
+
+
+def _auth(handler: str, name: str = "check_auth", tail: str = "") -> str:
+    return (f"def {name}(request, user):\n    try:\n        verify(request)\n        return True\n"
+            f"    except Exception:\n" + textwrap.indent(handler, "        ") + "\n" + tail)
+
+
+@pytest.mark.parametrize("handler", [
+    "return True", "return 1", "return 'ok'", "return user", "return request.user", "return True, None",
+    "logger.error('x')\nreturn True", "ok = True\nreturn ok", "if request:\n    return True\nreturn False",
+])
+def test_fail_open_positive(tmp_path, handler):
+    out = _flask(tmp_path, _auth(handler))
+    hits = _ids(out, "PY-ERR-003")
+    assert [(f.severity, f.confidence) for f in hits] == [("high", None)]
+    assert not _ids(out, "PY-ERR-002")
+
+
+@pytest.mark.parametrize("name", ["has_permission", "has_object_permission", "test_func", "require_login"])
+def test_fail_open_names(tmp_path, name):
+    assert _ids(_flask(tmp_path, _auth("return True", name)), "PY-ERR-003")
+
+
+def test_fail_open_unreadable_call_is_review(tmp_path):
+    hits = _ids(_flask(tmp_path, _auth("return fallback(request)")), "PY-ERR-003")
+    assert [(f.severity, f.confidence) for f in hits] == [("medium", "REVIEW")]
+
+
+@pytest.mark.parametrize("handler", [
+    "return False", "return None", "return", "raise", "raise PermissionError()", "abort(401)",
+    "return abort(403)", "return False, 'bad token'", "return jsonify(error='no'), 401",
+    "return HttpResponseForbidden()", "return redirect(url_for('login'))", "return deny()",
+    "ok = False\nreturn ok", "return {}",
+])
+def test_fail_closed_is_clean(tmp_path, handler):
+    src = "def deny():\n    return False\n\n" + _auth(handler)
+    assert not _ids(_flask(tmp_path, src), "PY-ERR-003")
+
+
+def test_fail_open_not_auth_named(tmp_path):
+    assert not _ids(_flask(tmp_path, _auth("return True", "is_cached")), "PY-ERR-003")
+
+
+def test_fail_open_fallthrough(tmp_path):
+    src = """
+    def verify_request(r):
+        try:
+            verify(r)
+        except Exception:
+            pass
+        return True
+
+    def authorize(r):
+        allowed = True
+        try:
+            allowed = check(r)
+        except Exception:
+            logger.error('x')
+        return allowed
+
+    def check_token(tokens):
+        for t in tokens:
+            try:
+                return verify(t)
+            except Exception:
+                continue
+        return False
+
+    def check_login(r):
+        user = None
+        try:
+            user = load(r)
+        except Exception:
+            pass
+        if user is None:
+            return False
+        return True
+
+    def check_role(r):
+        with suppress(Exception):
+            verify(r)
+        return True
+    """
+    out = _flask(tmp_path, "from contextlib import suppress\n" + textwrap.dedent(src))
+    text = (tmp_path / "app.py").read_text().split("\n")
+    lines = [f.line for f in _ids(out, "PY-ERR-003")]
+    names = sorted(next(t for t in reversed(text[:n]) if t.startswith("def ")).split("(")[0][4:] for n in lines)
+    assert names == ["authorize", "check_role", "verify_request"]
+    assert not [f for f in _ids(out, "PY-ERR-002") if f.line in lines]
+
+
+def test_fail_open_nested_try(tmp_path):
+    src = """
+    def check_auth(r):
+        try:
+            return verify(r)
+        except KeyError:
+            try:
+                return verify_legacy(r)
+            except (ValueError, TypeError):
+                return True
+    """
+    hits = _ids(_flask(tmp_path, src), "PY-ERR-003")
+    assert [f.severity for f in hits if f.confidence is None] == ["high"]
+
+
+# -- PY-LOG-002 ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stmt", [
+    "logger.info(password)",
+    "logging.warning('pw %s', user.passwd)",
+    "app.logger.debug(f'key={api_key}')",
+    "current_app.logger.error(data['card_number'])",
+    "logger.info('x %s', data.get('cvv'))",
+    "logger.info(request.headers)",
+    "logger.info(request.get_json())",
+    "logger.info(dict(request.form))",
+    "logger.info(request.headers['Authorization'])",
+    "logger.debug('%s', request.cookies)",
+    "body = request.json\nlogger.info(body)",
+    "msg = 'token=' + token\nlogger.info(msg)",
+    "logger.info(token[:8])",
+    "logger.info(get_secret())",
+    "logging.getLogger('x').info(private_key)",
+])
+def test_sensitive_logging_positive(tmp_path, stmt):
+    src = _route(f"{stmt}\nreturn 'ok'\n")
+    hits = _ids(_flask(tmp_path, src), "PY-LOG-002")
+    assert [f.severity for f in hits] == ["medium"]
+
+
+@pytest.mark.parametrize("stmt", [
+    "logger.info('password reset requested')",
+    "logger.info(user.id)",
+    "logger.info(token_count)",
+    "logger.info(token_type)",
+    "logger.info('%s %s', token.id, secret_name)",
+    "logger.info(response.usage.total_tokens)",
+    "logger.info(request.headers.get('User-Agent'))",
+    "logger.info(request.path)",
+    "logger.info(data['email'])",
+    "logger.info(token is None)",
+    "logger.info('set' if token else 'unset')",
+    "math.log(token)",
+])
+def test_sensitive_logging_negative(tmp_path, stmt):
+    src = _route(f"{stmt}\nreturn 'ok'\n")
+    assert not _ids(_flask(tmp_path, src), "PY-LOG-002")
+
+
+def test_lazy_logging_args_and_extra(tmp_path):
+    src = _route("logger.info('%s %s', user.name, password)\nlogger.info('x', extra={'api_key': key})\n"
+                 "logger.info('y', extra={'request_id': rid})\nreturn 'ok'\n")
+    assert len(_ids(_flask(tmp_path, src), "PY-LOG-002")) == 2
+
+
+def test_masked_value_is_clean(tmp_path):
+    src = _route("logger.info(mask(token))\nlogger.info(redact_secrets(request.headers))\n"
+                 "logger.info(hash_value(password))\nlogger.info(len(password))\nlogger.info(bool(secret))\n"
+                 "logger.info(scrub(request.json))\nreturn 'ok'\n")
+    assert not _ids(_flask(tmp_path, src), "PY-LOG-002")
+
+
+def test_logger_alias(tmp_path):
+    src = """
+    import structlog
+    from loguru import logger as ll
+    from logging import getLogger
+    audit = getLogger('audit')
+    slog = structlog.get_logger()
+
+    def a(password):
+        audit.info(password)
+
+    def b(password):
+        ll.success(password)
+
+    def c(password):
+        slog.info('x', password=password)
+    """
+    assert len(_ids(_flask(tmp_path, src), "PY-LOG-002")) == 3
+
+
+def test_print_only_inside_handler(tmp_path):
+    src = "def cli(password):\n    print(password)\n" + _route("print(token)\nreturn 'ok'\n")
+    assert len(_ids(_flask(tmp_path, src), "PY-LOG-002")) == 1
+
+
+# -- PY-LOG-003 ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("failure", [
+    "return 'no', 401", "return jsonify(error='x'), 403", "abort(401)", "raise Unauthorized()",
+    "return jsonify(error='x'), 400",
+])
+def test_auth_failure_unlogged(tmp_path, failure):
+    src = _route(f"if not ok():\n    {failure}\nif not other():\n    {failure}\nreturn 'ok'\n", "/login")
+    hits = _ids(_flask(tmp_path, src), "PY-LOG-003")
+    assert [(f.severity, f.confidence) for f in hits] == [("low", "REVIEW")]
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/login", "if not ok():\n    logger.warning('failed')\n    return 'no', 401\nreturn 'ok'\n"),
+    ("/login", "if ok():\n    return 'ok'\nlogger.warning('failed')\nreturn 'no', 401\n"),
+    ("/items", "if not ok():\n    return 'no', 401\nreturn 'ok'\n"),
+    ("/authors", "if not ok():\n    return 'no', 401\nreturn 'ok'\n"),
+    ("/login", "if not ok():\n    return 'missing', 404\nreturn 'ok'\n"),
+])
+def test_auth_failure_clean(tmp_path, path, body):
+    assert not _ids(_flask(tmp_path, _route(body, path)), "PY-LOG-003")
+
+
+def test_auth_failure_logged_in_helper_is_clean(tmp_path):
+    src = "def fail():\n    logger.warning('failed')\n    return 'no', 401\n" + _route(
+        "if not ok():\n    return fail()\nif not other():\n    note_failure()\n    return 'no', 401\nreturn 'ok'\n",
+        "/reset") + "\ndef note_failure():\n    app.logger.warning('failed')\n"
+    assert not _ids(_flask(tmp_path, src), "PY-LOG-003")
+
+
+# -- Lambda precedence -----------------------------------------------------------------------
+
+
+def test_lambda_ids_replace_web_ids(tmp_path):
+    files = {"handler.py": textwrap.dedent("""
+    import logging
+    import traceback
+    logger = logging.getLogger()
+
+    def lambda_handler(event, context):
+        logger.info('%s %s', event, event['token'])
+        try:
+            work()
+        except Exception as e:
+            return {'statusCode': 500, 'body': str(e)}
+    """), "app.py": textwrap.dedent("""
+    from flask import Flask
+    import traceback
+    app = Flask(__name__)
+
+    @app.route('/a')
+    def a():
+        return 'ok'
+    """)}
+    results = run_results(tmp_path, files, ["flask", "lambda"])
+    got = sorted((f.check_id, f.severity) for r in results for f in r.findings
+                 if f.check_id.startswith(("LMB-", "PY-LOG", "PY-ERR")))
+    assert got == [("LMB-007", "medium"), ("LMB-012", "low")]
+
+
+def test_lmb_012_covers_the_except_block():
+    from checks.py import merge
+    from core.models import Finding, ScanResult
+
+    def finding(cid, sev, line):
+        return Finding(cid, sev, "t", "d", "h.py", line)
+
+    web_in, web_out = finding("PY-ERR-001", "medium", 5), finding("PY-ERR-001", "low", 20)
+    web_in._except_span = (4, 8)
+    web_out._except_span = (18, 22)
+    result = ScanResult.__new__(ScanResult)
+    result.findings = [finding("LMB-012", "low", 7), web_in, web_out]
+    merge._apply_lmb_precedence([result])
+    assert [(f.check_id, f.line, f.severity) for f in result.findings] == [
+        ("LMB-012", 7, "medium"), ("PY-ERR-001", 20, "low")]
+
+
+# -- bypass probes ---------------------------------------------------------------------------
+
+
+def test_error_detail_via_nested_def(tmp_path):
+    out = _flask(tmp_path, _guarded("def body():\n    return str(e)\nreturn body()"))
+    assert len(_ids(out, "PY-ERR-001")) == 1
+
+
+@pytest.mark.parametrize("value", ["set()", "dict()", "list()"])
+def test_fail_closed_empty_containers(tmp_path, value):
+    assert not _ids(_flask(tmp_path, _auth(f"return {value}")), "PY-ERR-003")
+
+
+@pytest.mark.parametrize("stmt", ["logger.info(vars(request))", "logger.info(request.__dict__)"])
+def test_whole_request_object_dumped(tmp_path, stmt):
+    assert len(_ids(_flask(tmp_path, _route(f"{stmt}\nreturn 'ok'\n")), "PY-LOG-002")) == 1
+
+
+@pytest.mark.parametrize("chain", ["e" + ".a()" * 60, "Q" + ".filter(x)" * 60, "f(" * 60 + "e" + ")" * 60])
+def test_long_call_chain_is_linear(tmp_path, chain):
+    started = time.monotonic()
+    _flask(tmp_path, _guarded(f"logger.info('x')\nv = {chain}\nreturn v"))
+    assert time.monotonic() - started < 10

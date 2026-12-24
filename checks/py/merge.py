@@ -38,7 +38,8 @@ _LMB_WEB = T.lambda_web_rules()  # LMB-001 -> {"CMD-001"}, ...
 # Lambda id -> web ids it replaces on the same file and line. A task adds a pair when it first
 # emits the web id (the tests/owasp_inventory.py counts quoted ids as emitted). None of these is
 # a taint id: taint duplicates are handled by `_drop_lambda_duplicates`.
-LMB_CONFIG: dict = {"LMB-008": {"PY-CRY-006"}, "LMB-010": {"PY-CRY-001", "PY-CRY-002"}}
+LMB_CONFIG: dict = {"LMB-007": {"PY-LOG-002"}, "LMB-008": {"PY-CRY-006"}, "LMB-010": {"PY-CRY-001", "PY-CRY-002"},
+                    "LMB-012": {"PY-ERR-001"}}
 
 
 def _drop_lambda_duplicates(py: list) -> None:
@@ -288,28 +289,30 @@ def _attribute_code_findings(py: list) -> None:
 _SEVERITY = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 
 
+def _lmb_covers(lmb, web) -> bool:
+    """`web` reports what `lmb` reports: same file and line; for LMB-012, also the except block
+    it is anchored in."""
+    if web.check_id not in LMB_CONFIG.get(lmb.check_id, ()) or _posix(web) != _posix(lmb):
+        return False
+    if web.line == lmb.line:
+        return True
+    span = getattr(web, "_except_span", None)
+    return lmb.check_id == "LMB-012" and span is not None and all(span[0] <= x <= span[1] for x in (web.line, lmb.line))
+
+
 def _apply_lmb_precedence(py: list) -> None:
-    """A web finding is dropped when its Lambda id is reported at the same file and line.
-    Never by file alone. The Lambda finding that stays takes the higher severity and the more
-    certain confidence of the two."""
-    web_ids = {w for ws in LMB_CONFIG.values() for w in ws}
-    gone: set = set()
-    for r in py:
-        for f in r.findings:
-            for web in LMB_CONFIG.get(f.check_id, ()):
-                gone.add((web, _posix(f), f.line))
-    if not gone:
+    """A web finding is dropped when its Lambda id covers it (`_lmb_covers`). Never by file
+    alone. The Lambda finding that stays takes the higher severity and the more certain
+    confidence of the two."""
+    lambdas = [f for r in py for f in r.findings if f.check_id in LMB_CONFIG]
+    dropped = [w for r in py for w in r.findings if any(_lmb_covers(f, w) for f in lambdas)]
+    if not dropped:
         return
-    dropped: dict = {}
-    for r in py:
-        for f in r.findings:
-            k = (f.check_id, _posix(f), f.line)
-            if f.check_id in web_ids and k in gone:
-                dropped.setdefault(k, []).append(f)
+    gone = {id(w) for w in dropped}
     for r in py:
         out = list(r.findings)
         for i, f in enumerate(out):
-            others = [o for web in LMB_CONFIG.get(f.check_id, ()) for o in dropped.get((web, _posix(f), f.line), ())]
+            others = [o for o in dropped if _lmb_covers(f, o)]
             if not others:
                 continue
             severity = max([f.severity] + [o.severity for o in others], key=lambda x: _SEVERITY.get(x, 0))
@@ -317,10 +320,7 @@ def _apply_lmb_precedence(py: list) -> None:
             if (severity, confidence) != (f.severity, f.confidence):
                 out[i] = f = copy.copy(f)  # findings are cached and shared
                 f.severity, f.confidence = severity, confidence
-        r.findings = out
-    for r in py:
-        r.findings = [f for f in r.findings
-                      if not (f.check_id in web_ids and (f.check_id, _posix(f), f.line) in gone)]
+        r.findings = [f for f in out if id(f) not in gone]
 
 
 def _failure_note(py: list) -> None:
