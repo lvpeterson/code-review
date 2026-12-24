@@ -55,6 +55,13 @@ class LoadSite:
 
 @dataclass(eq=False)
 class Frame:
+    """One function as called from one site.
+
+    `fn` is not always a function: the frame that carries the implicit load of a DRF or
+    Django generic view has the view *class* as `fn` (there is no view method to point
+    at). Check `isinstance(fn.node, ast.FunctionDef | ast.AsyncFunctionDef)` before
+    reading arguments or a body.
+    """
     fn: Symbol
     marks: dict
     origins: dict
@@ -306,6 +313,7 @@ class _Engine:
         self.changed = False
         self.readonly = False
         self.memo: dict = {}
+        self.querysets: dict = {}   # implicit site number -> frame of the view's own get_queryset
         self.view: Optional[Symbol] = None
 
     # -- state ---------------------------------------------------------------
@@ -385,7 +393,37 @@ class _Engine:
                 return
         self.truncated = True
 
+    def _scope(self, child: Frame, expr, marks: frozenset) -> Optional[str]:
+        """USER / USER_UNSURE when one `return` of a get_queryset is limited to the user."""
+        for mark in (USER, USER_UNSURE):
+            if mark in _exposed(marks):
+                return mark
+        # `return Order.objects.filter(owner=user, shop=kwarg)`: the value is the load, the
+        # user is in its key. Only the returned chain itself counts, never a stored name.
+        while isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr != "union":
+            site = self.sites.get((id(child), id(expr)))
+            if site is not None:
+                return next((m for m in (USER, USER_UNSURE) if m in site.key_marks), None)
+            expr = expr.func.value
+        return None
+
+    def _queryset_marks(self, child: Frame) -> frozenset:
+        """What an overridden get_queryset adds to the implicit load's key."""
+        slot = child.returns.get("return")
+        if not slot:
+            return _EMPTY
+        exprs = {id(n): n.value for n in ast.walk(child.fn.node)
+                 if isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom))}
+        scopes = [self._scope(child, exprs.get(key), v.marks) for key, (v, exempt) in slot.items() if not exempt]
+        marks = _exposed(self._read(slot).marks) - {USER, USER_UNSURE}
+        if scopes and all(scopes):
+            marks |= {USER if all(x == USER for x in scopes) else USER_UNSURE}
+        return marks
+
     def finish(self) -> RouteFlow:
+        # Added last: key marks only grow, so a user mark from an early round could not be withdrawn.
+        for sid, child in self.querysets.items():
+            self._grow(self.by_id[sid], self._queryset_marks(child), _EMPTY)
         for frame in self.frames:
             for name, slot in frame.binds.items():
                 v = self._read(slot)
@@ -414,7 +452,9 @@ class _Engine:
         elif isinstance(n, ast.AnnAssign) and n.value is not None:
             self._assign(frame, n.target, self.eval(frame, n.value), n.value)
         elif isinstance(n, ast.AugAssign):
-            self._assign(frame, n.target, self.eval(frame, n.value), n.value, augmented=True)
+            # `|=` widens: the old value is no longer the whole story.
+            self._assign(frame, n.target, self.eval(frame, n.value), n.value,
+                         augmented=not isinstance(n.op, ast.BitOr))
         elif isinstance(n, ast.NamedExpr):
             self._assign(frame, n.target, self.eval(frame, n.value), n.value)
         elif isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension)):
@@ -513,6 +553,9 @@ class _Engine:
             return self.eval(frame, node.value)
         if isinstance(node, ast.BoolOp):
             return _must(self.eval(frame, v) for v in node.values if not _is_empty_literal(v))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            # A union of querysets or an OR of conditions: the user only if both sides are.
+            return _must([self.eval(frame, node.left), self.eval(frame, node.right)])
         if isinstance(node, ast.IfExp):
             return _must(self.eval(frame, v) for v in (node.body, node.orelse) if not _is_empty_literal(v))
         if isinstance(node, ast.NamedExpr):
@@ -991,6 +1034,8 @@ class _Engine:
         elif keyed:
             sid = self._site(frame, call, model, keys, recv)
         marks = recv.marks | _union(everything).marks
+        if leaf == "union":
+            marks = _must([recv, *everything]).marks
         if sid:
             marks = frozenset({f"load:{sid}"})
         return _Val(marks, paths=frozenset({("query", model, sid)}), raw=self._chosen(recv, keys))
@@ -1034,6 +1079,11 @@ class _Engine:
             if s.implicit:
                 return _data({f"load:{s.id}"})
         sid = self._site(frame, node, self._view_model(cls), [_data({REQUEST}, names)], implicit=True)
+        own = find_method(self.project, cls, "get_queryset") if cls is not None else None
+        if sid and own is not None and own.kind == "method":
+            child = self._child(frame, node if isinstance(node, ast.Call) else None, own, cls)
+            if child is not None:
+                self.querysets[sid] = child
         return _data({f"load:{sid}"}) if sid else _NOTHING
 
     # -- entries ---------------------------------------------------------------

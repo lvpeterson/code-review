@@ -5,6 +5,7 @@ import pytest
 
 from pyfix import make_tree
 from checks import aws_lambda
+from checks.py import entry as pyentry
 from checks.py.project import clear_project_cache, get_project
 from checks.py.valueflow import REQUEST, USER, USER_UNSURE, expr_marks, expr_origins, lambda_flow, route_flow
 from languages.python.django_analyzer import DjangoAnalyzer
@@ -461,3 +462,84 @@ def test_negated_condition_is_not_an_ownership_key(tmp_path, body):
     assert flow.loads
     for s in flow.loads:
         assert REQUEST in s.key_marks and USER not in s.key_marks and USER_UNSURE not in s.key_marks
+
+
+_OWNED = "        return Order.objects.filter(owner=self.request.user)\n"
+_GQ = "    def get_queryset(self):\n"
+
+
+def _queryset_views(body, base="generics.RetrieveAPIView", mixin=False):
+    head = "from rest_framework import generics, viewsets\nfrom m import Order\n"
+    if mixin:
+        return head + "class Scoped:\n" + _GQ + body + f"class V(Scoped, {base}):\n    pass\n"
+    return head + f"class V({base}):\n    queryset = Order.objects.all()\n" + _GQ + body
+
+
+def _implicit_marks(tmp_path, views, viewset=False):
+    urls = {"urls.py": "from rest_framework.routers import DefaultRouter\nimport views\nr = DefaultRouter()\n"
+                       "r.register('o', views.V, basename='o')\nurlpatterns = r.urls\n", "views.py": views}
+    files = urls if viewset else _django(views, "path('o/<int:pk>/', views.V.as_view())")
+    _project, flows = _flows(tmp_path, "django", files)
+    loads = [s for f in flows.values() for s in f.loads if s.implicit]
+    assert len(loads) == 1
+    return loads[0].key_marks
+
+
+@pytest.mark.parametrize("views,viewset", [
+    (_queryset_views(_OWNED), False),
+    (_queryset_views(_OWNED, mixin=True), False),
+    (_queryset_views(_OWNED, "viewsets.ModelViewSet"), True),
+    (_queryset_views("        return Order.objects.filter(owner=self.request.user, shop=self.kwargs['pk'])\n"), False),
+    (_queryset_views("        return Order.objects.filter(owner=self.request.user).order_by('id')\n"), False),
+    ("from rest_framework import generics\nfrom m import Order\nclass V(generics.GenericAPIView):\n" + _GQ + _OWNED
+     + "    def get(self, request, pk):\n        return self.get_object()\n", False),
+])
+def test_overridden_get_queryset_scopes_the_implicit_load(tmp_path, views, viewset):
+    marks = _implicit_marks(tmp_path, views, viewset)
+    assert REQUEST in marks and USER in marks
+
+
+@pytest.mark.parametrize("body", [
+    "        if self.request.user.is_staff:\n            return Order.objects.all()\n" + _OWNED,
+    "        qs = Order.objects.filter(owner=self.request.user)\n        if self.request.user.is_staff:\n"
+    "            qs = Order.objects.all()\n        return qs\n",
+    "        qs = Order.objects.filter(owner=self.request.user, shop=self.kwargs['pk'])\n"
+    "        if self.request.user.is_staff:\n            qs = Order.objects.all()\n        return qs\n",
+    "        a = Order.objects.filter(owner=self.request.user, shop=self.kwargs['pk'])\n"
+    "        return a if self.kwargs['pk'] else Order.objects.all()\n",
+    "        return Order.objects.filter(owner=self.request.GET['owner'])\n",
+    "        return Order.objects.exclude(owner=self.request.user)\n",
+    "        return super().get_queryset()\n",
+])
+def test_get_queryset_that_is_not_always_scoped_gives_no_user(tmp_path, body):
+    marks = _implicit_marks(tmp_path, _queryset_views(body))
+    assert REQUEST in marks and USER not in marks and USER_UNSURE not in marks
+
+
+def test_no_get_queryset_override_leaves_request_only(tmp_path):
+    views = "from rest_framework import generics\nfrom m import Order\nclass V(generics.RetrieveAPIView):\n" \
+            "    queryset = Order.objects.all()\n"
+    assert _implicit_marks(tmp_path, views) == {REQUEST}
+
+
+def test_synthetic_implicit_frame_can_be_read(tmp_path):
+    project, flow = _one(tmp_path, "django", _django(_queryset_views(_OWNED), "path('o/<int:pk>/', views.V.as_view())"))
+    synthetic = [f for f in flow.frames if f.fn.kind == "class"]
+    assert [s.frame for s in flow.loads if s.implicit] == synthetic
+    for frame in flow.frames:
+        pyentry._params(frame.fn)
+        assert expr_marks(project, flow, frame, ast.parse("self.kwargs['pk']", mode="eval").body) is not None
+
+
+@pytest.mark.parametrize("body", [
+    "        return Order.objects.filter(owner=self.request.user) | Order.objects.filter(public=True)\n",
+    "        return Order.objects.filter(owner=self.request.user).union(Order.objects.all())\n",
+    "        return Order.objects.filter(owner=self.request.user, shop=self.kwargs['pk']).union(Order.objects.all())\n",
+    "        return Order.objects.filter(Q(owner=self.request.user) | Q(public=True))\n",
+    "        qs = Order.objects.filter(owner=self.request.user)\n        if self.request.user.is_staff:\n"
+    "            qs = qs | Order.objects.all()\n        return qs\n",
+    "        qs = Order.objects.filter(owner=self.request.user)\n        if self.request.user.is_staff:\n"
+    "            qs |= Order.objects.all()\n        return qs\n",
+])
+def test_queryset_widened_by_a_union_is_not_user_scoped(tmp_path, body):
+    assert USER not in _implicit_marks(tmp_path, _queryset_views(body))
