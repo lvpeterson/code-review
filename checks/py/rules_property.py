@@ -1733,6 +1733,11 @@ class _RoleCheck:
         func = call.func
         if _leaf(call) in ("bool", "any", "all") and len(call.args) == 1:
             return self.implies(module, fn, call.args[0], True, depth + 1)
+        if isinstance(func, ast.Name) and func.id == "getattr":
+            default = call.args[2] if len(call.args) > 2 else None
+            if set(_segments(self._role_ref(module, fn, call))) & _PRIVILEGE_FLAGS \
+                    and not (isinstance(default, ast.Constant) and default.value):
+                return True
         if isinstance(func, ast.Attribute):
             if set(_segments(func.attr)) & _ROLE_WORDS and self.is_user(module, fn, func.value):
                 return True
@@ -2055,6 +2060,11 @@ def _self_service(project: PyProject, flow) -> bool:
     return not flow.truncated and all(ownership(project, flow, site) == OWNED for site in flow.loads)
 
 
+def _deletes(flow) -> bool:
+    return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "delete"
+               for f in flow.frames for n in ast.walk(f.fn.node))
+
+
 _FUNC_TEXT = ("Being logged in is enough to reach it: no role, staff, permission or scope check was found on the "
               "path. Require one, or confirm every user may do this.")
 
@@ -2069,9 +2079,14 @@ def function_level(project: PyProject, routes: list, framework: str) -> list[Fin
         segments = {s for p in parts for s in _segments(p)}
         leaf = str(route.handler_name).rpartition(".")[2]
         methods = _methods(route)
-        if not _admin_like(segments | set(_segments(leaf)), bool(methods & _MUTATING), "DELETE" in methods):
+        words = segments | set(_segments(leaf))
+        unknown = route.meta.get("methods_unknown")
+        if not _admin_like(words, bool(methods & _MUTATING), "DELETE" in methods):
             return
         flow = vf.route_flow(project, route, framework)
+        # A function view takes any method: DELETE is assumed only when the code deletes something.
+        if unknown and not _admin_like(words, True, _deletes(flow)):
+            return
         if {p.lower() for p in parts} & _SELF_PATHS and _self_service(project, flow):
             return
         if _role_checked(project, route, framework, flow):

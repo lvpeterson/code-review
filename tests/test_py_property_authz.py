@@ -690,3 +690,32 @@ def test_probe_exposure(tmp_path, body, wanted):
 def test_probe_role_check(tmp_path, body):
     extra = "def check():\n    if not current_user.is_admin:\n        abort(403)\n"
     _expect(tmp_path, "flask", _admin(body, extra=extra), FUNC, REVIEW_MEDIUM)
+
+
+# -- fix round 1 ---------------------------------------------------------------------------
+
+
+def test_getattr_role_flag_counts(tmp_path):
+    body = "if not getattr(current_user, 'is_admin', False):\n    abort(403)\nreturn 'ok'"
+    _expect(tmp_path, "flask", _admin(body), FUNC)
+    dep = ("def require_super(me=Depends(get_current_user)):\n"
+           "    if not getattr(me, 'is_superuser', False):\n        raise HTTPException(403)\n")
+    _expect(tmp_path / "a", "fastapi", _fa_admin("me=Depends(require_super)", extra=dep), FUNC)
+
+
+@pytest.mark.parametrize("default,name", [("True", "is_admin"), ("False", "is_active")])
+def test_getattr_that_does_not_gate(tmp_path, default, name):
+    body = f"if not getattr(current_user, '{name}', {default}):\n    abort(403)\nreturn 'ok'"
+    _expect(tmp_path, "flask", _admin(body), FUNC, REVIEW_MEDIUM)
+
+
+@pytest.mark.parametrize("name,body,wanted", [
+    ("user_detail", "u = Account.objects.get(pk=pk)\n    return u.bio", []),
+    ("delete_user", "Account.objects.get(pk=pk).delete()", [REVIEW_MEDIUM]),
+    ("user_detail", "Account.objects.get(pk=pk).delete()", [REVIEW_MEDIUM]),
+    ("ban_user", "return 1", [REVIEW_MEDIUM]),
+])
+def test_unknown_method_needs_evidence_of_delete(tmp_path, name, body, wanted):
+    views = ("from django.contrib.auth.decorators import login_required\nfrom models import Account\n"
+             f"@login_required\ndef {name}(request, pk):\n    {body}\n")
+    _expect(tmp_path, "django", _django(views, urls=f"path('users/<int:pk>/', views.{name})"), FUNC, *wanted)
