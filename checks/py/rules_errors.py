@@ -802,7 +802,7 @@ def _not_found(node, handler) -> bool:
     types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
     if not types or not all(_last(_dotted(t)) in _NOT_FOUND for t in types):
         return False
-    returns = [n.value for n in _walk_no_defs(node.body) if isinstance(n, ast.Return)]
+    returns = [n.value for n in _walk_no_defs(node.body + node.orelse) if isinstance(n, ast.Return)]
     return bool(returns) and all(isinstance(v, ast.Constant) and v.value is True for v in returns)
 
 

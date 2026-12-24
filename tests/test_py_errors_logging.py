@@ -1088,3 +1088,9 @@ def test_mixed_fallback_is_review(tmp_path, name, handler):
 ])
 def test_verify_word_forms_beat_the_exempt_suffix(tmp_path, name):
     assert _err3(tmp_path, _auth("return True", name)) == [("high", None)]
+
+
+def test_not_found_lookup_answering_true_from_else_is_clean(tmp_path):
+    body = ("def is_token_revoked(j):\n    try:\n        RevokedToken.objects.get(jti=j)\n"
+            "    except RevokedToken.DoesNotExist:\n        return False\n    else:\n        return True\n")
+    assert not _ids(_flask(tmp_path, body), "PY-ERR-003")
