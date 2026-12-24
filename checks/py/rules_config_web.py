@@ -360,6 +360,24 @@ def _debug_reach(project: PyProject, routes: list, framework: str) -> list:
     """`<x>.run(debug=True)` and `<x>.debug = True` on any object in any file: the reach of the
     earlier Flask check, which nothing may fall out of. In a test file or behind a development
     guard it is a REVIEW item."""
+    out: list = []
+    for rel, line, desc, dev in _debug_sites(project):
+        f = config_checks.debug_mode_finding(rel, line, desc)
+        f.api_surface = any_api(routes)
+        if dev:
+            f.severity, f.confidence = "low", "REVIEW"
+            f.description += " It is in a test file or behind a development guard."
+            f._dev_site = True  # type: ignore[attr-defined]
+        out.append(f)
+    return out
+
+
+def _debug_sites(project: PyProject) -> list:
+    """(file, line, text, development or test only) of each site `_debug_reach` reports. It reads
+    every file, and each web analyzer of a scan asks, so it is worked out once per project."""
+    hit = project.__dict__.get("_web_debug_sites")
+    if hit is not None:
+        return hit
     from languages.python._ast_utils import dotted_name, literal, parse_source  # lazy: avoids a cycle
 
     out: list = []
@@ -384,13 +402,8 @@ def _debug_reach(project: PyProject, routes: list, framework: str) -> list:
                     if d and d.rsplit(".", 1)[-1] == "debug" and literal(node.value) is True:
                         desc = f"{d} = True"
             if desc:
-                f = config_checks.debug_mode_finding(rel, node.lineno, desc)
-                f.api_surface = any_api(routes)
-                if id(node) in dev or pyenv.is_test_file(rel):
-                    f.severity, f.confidence = "low", "REVIEW"
-                    f.description += " It is in a test file or behind a development guard."
-                    f._dev_site = True  # type: ignore[attr-defined]
-                out.append(f)
+                out.append((rel, node.lineno, desc, id(node) in dev or pyenv.is_test_file(rel)))
+    project.__dict__["_web_debug_sites"] = out
     return out
 
 

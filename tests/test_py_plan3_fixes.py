@@ -746,3 +746,20 @@ def test_a_lone_unnamed_settings_module_with_installed_apps_is_unchanged(tmp_pat
     found = _django(tmp_path, files)
     assert ("CONFIG-001", "medium", "SURE") in [f[:3] for f in found]
     assert "PY-CFG-002" in {f[0] for f in found}  # missing settings are still reported
+
+
+def test_the_debug_file_walk_runs_once_per_project_and_keeps_its_findings(tmp_path, monkeypatch):
+    from checks.py import rules_config_web as web
+    from checks.py.project import clear_project_cache, get_project
+    from pyfix import make_tree
+    clear_project_cache()
+    make_tree(tmp_path, {"app.py": "server.run(debug=True)\n", "tests/test_app.py": "server.debug = True\n"})
+    project = get_project(tmp_path)
+    walks = []
+    real = web.iter_files
+    monkeypatch.setattr(web, "iter_files", lambda *a: walks.append(a) or real(*a))
+    first, second = (web._debug_reach(project, [], fw) for fw in ("flask", "django"))
+    assert len(walks) == 1
+    assert [(f.file, f.line, f.severity) for f in first] == [(f.file, f.line, f.severity) for f in second]
+    assert sorted(f.severity for f in second) == ["low", "medium"]
+    assert first[0] is not second[0]
