@@ -175,20 +175,6 @@ type placed struct {
 	l    *Label
 }
 
-// readAtSub returns the labels of a parameter's contents at path sub, positioned relative to it.
-func (a *fa) readAtSub(ls *LabelSet, sub string) []placed {
-	var out []placed
-	ls.each(func(q string, m *Label) {
-		switch {
-		case pathUnder(q, sub):
-			out = append(out, placed{relTo(q, sub), m})
-		case pathUnder(sub, q):
-			out = append(out, placed{"", a.w.specialize(m, relTo(sub, q))})
-		}
-	})
-	return out
-}
-
 func (a *fa) combine(m, l *Label, rec hopRec, keys []keySpec) *Label {
 	nl := &Label{}
 	a.combineInto(nl, m, l, keys)
@@ -210,25 +196,16 @@ func (a *fa) combineInto(nl, m, l *Label, keys []keySpec) {
 }
 
 // joinHops is the chain of what the caller passed, the call and what the callee did.
-func joinHops(m *hop, rec hopRec, l *hop) *hop {
-	out := push(m, rec.file, rec.line, rec.note)
-	for _, h := range l.forward() {
-		if out.length() >= maxHops {
-			break
-		}
-		out = push(out, h.file, h.line, h.note)
-	}
-	return out
-}
+func joinHops(m *hop, rec hopRec, l *hop) *hop { return push(m, rec.file, rec.line, rec.note).join(l) }
 
 // joinedLen is the length of the chain that joinHops makes. A chain never holds the same hop twice in a row, so
 // only the two places where the parts meet can lose one.
 func joinedLen(m *hop, rec hopRec, l *hop) int {
 	n := m.length() + l.length()
-	if m == nil || m.file != rec.file || m.line != rec.line || m.note != rec.note {
+	if m == nil || !m.last.same(rec.file, rec.line, rec.note) {
 		n++
 	}
-	if l != nil && l.first.file == rec.file && l.first.line == rec.line && l.first.note == rec.note {
+	if l != nil && l.first.same(rec.file, rec.line, rec.note) {
 		n--
 	}
 	return min(n, maxHops)
@@ -238,12 +215,23 @@ func joinedLen(m *hop, rec hopRec, l *hop) int {
 // the caller passed is read once per (argument, part of it). Most pairs of labels give a label that its target
 // holds already with a chain at least as short: those are recognised before the label and its chain are made
 // (scratch), and only a label that is kept is made and cached. The results are the same as without either.
+//
+// The labels a caller passes are numbered (given.id): a callee that uses hundreds of fields of one argument mostly
+// asks for the same few labels again, and offer answers that without combining anything.
 type substCtx struct {
 	a     *fa
 	exp   []*LabelSet
 	rec   hopRec
-	reads map[readKey][]placed
-	comb  map[[2]*Label]*Label
+	reads map[readKey][]given
+	paths [][]pathLabels
+	spec  map[specKey]*Label
+	ids   map[givenKey]int
+	// best holds, per given label, what the group gen was offered (see offer).
+	best []seenLen
+	gen  int
+	// pushed is the chain of each label of the caller with this call added.
+	pushed map[*hop]*hop
+	comb   map[[2]*Label]*Label
 	// scratch is the label under test: it has no hops and is never stored.
 	scratch Label
 	// keys says, per argument, the constant string or the parameter of the caller it is (see keySpec).
@@ -251,22 +239,137 @@ type substCtx struct {
 }
 
 type readKey struct {
-	idx int
-	sub string
+	idx   int
+	sub   string
+	depth int
+}
+
+// given is a label the caller passes at a path. id numbers the pair of path and label key within one call, and n is
+// the length of its chain with the call added.
+type given struct {
+	placed
+	id, n int
+}
+
+type givenKey struct {
+	path string
+	k    lkey
+}
+
+// pathLabels holds the labels of one path of a set.
+type pathLabels struct {
+	path  string
+	slots []slot
+}
+
+type specKey struct {
+	l     *Label
+	extra string
 }
 
 func (a *fa) newSubst(exp []*LabelSet, rec hopRec) *substCtx {
-	return &substCtx{a: a, exp: exp, rec: rec, reads: map[readKey][]placed{}, comb: map[[2]*Label]*Label{}}
+	return &substCtx{a: a, exp: exp, rec: rec, reads: map[readKey][]given{}, pushed: map[*hop]*hop{}, comb: map[[2]*Label]*Label{},
+		ids: map[givenKey]int{}, spec: map[specKey]*Label{}, paths: make([][]pathLabels, len(exp))}
 }
 
-func (c *substCtx) read(idx int, sub string) []placed {
-	k := readKey{idx, sub}
-	r, ok := c.reads[k]
-	if !ok {
-		r = c.a.readAtSub(c.exp[idx], sub)
-		c.reads[k] = r
+// at gives the labels of argument idx at path sub, positioned relative to it. A label above sub covers it.
+func (c *substCtx) at(idx int, sub string, f func(path string, l *Label)) {
+	if c.paths[idx] == nil && c.exp[idx] != nil {
+		all := c.exp[idx].sorted()
+		for i := 0; i < len(all); {
+			j := i
+			for j < len(all) && all[j].path == all[i].path {
+				j++
+			}
+			c.paths[idx] = append(c.paths[idx], pathLabels{all[i].path, all[i:j]})
+			i = j
+		}
 	}
+	for _, p := range c.paths[idx] {
+		switch {
+		case pathUnder(p.path, sub):
+			rel := relTo(p.path, sub)
+			for _, s := range p.slots {
+				f(rel, s.l)
+			}
+		case pathUnder(sub, p.path):
+			extra := relTo(sub, p.path)
+			for _, s := range p.slots {
+				if s.l.Origin.Kind != OriginParam {
+					f("", s.l)
+					continue
+				}
+				k := specKey{s.l, extra}
+				l, ok := c.spec[k]
+				if !ok {
+					l = c.a.w.specialize(s.l, extra)
+					c.spec[k] = l
+				}
+				f("", l)
+			}
+		}
+	}
+}
+
+// everyChain is a depth for read that keeps labels which differ only in their chain.
+const everyChain = maxDepth + 1
+
+// read returns what the caller passed at sub of argument idx, at paths cut to depth steps. Where the callee puts it
+// keeps no more than that, so what lands on one path there with one key is one label here (the shortest chain).
+func (c *substCtx) read(idx int, sub string, depth int) []given {
+	k := readKey{idx, sub, depth}
+	r, ok := c.reads[k]
+	if ok {
+		return r
+	}
+	seen := map[int]int{}
+	c.at(idx, sub, func(path string, l *Label) {
+		g := given{placed: placed{cut(path, depth), l}, n: joinedLen(l.hops, c.rec, nil)}
+		gk := givenKey{g.path, keyOf(l)}
+		id, ok := c.ids[gk]
+		if !ok {
+			id = len(c.ids)
+			c.ids[gk] = id
+		}
+		g.id = id
+		if i, ok := seen[id]; !ok || depth == everyChain {
+			seen[id] = len(r)
+			r = append(r, g)
+		} else if g.n < r[i].n {
+			r[i] = g
+		}
+	})
+	c.reads[k] = r
 	return r
+}
+
+// group is one call of offer's memory: a set of callee labels that differ only in which part of the arguments they
+// stand for, so that a label of the caller gives the same label with each of them.
+func (c *substCtx) group() { c.gen++ }
+
+// offer reports whether label g of the caller, with a callee label whose chain adds n hops, can give the group
+// something it has not been given yet: a new label or a shorter chain.
+func (c *substCtx) offer(g given, n int) bool {
+	c.a.w.pulse()
+	for len(c.best) <= g.id {
+		c.best = append(c.best, seenLen{})
+	}
+	b, n := &c.best[g.id], min(g.n+n, maxHops)
+	if b.gen == c.gen && b.n <= n {
+		return false
+	}
+	b.gen, b.n = c.gen, n
+	return true
+}
+
+type seenLen struct{ gen, n int }
+
+// added is how many hops a callee's chain adds after the hop of the call.
+func (c *substCtx) added(l *Label) int {
+	if l.hops != nil && l.hops.first.same(c.rec.file, c.rec.line, c.rec.note) {
+		return l.hops.n - 1
+	}
+	return l.hops.length()
 }
 
 // add adds the combined label to a set, unless the set holds as good a label already.
@@ -279,7 +382,7 @@ func (c *substCtx) add(out *LabelSet, path string, m, l *Label) {
 }
 
 // deliver records that the combined label reaches a sink, unless what is recorded is as good already.
-func (c *substCtx) deliver(pm placed, l *Label, pt *SinkPoint) {
+func (c *substCtx) deliver(pm given, l *Label, pt *SinkPoint) {
 	a := c.a
 	c.a.combineInto(&c.scratch, pm.l, l, c.keys)
 	if c.scratch.Cleaned&pt.Bit != 0 {
@@ -306,15 +409,29 @@ func (c *substCtx) combine(m, l *Label) *Label {
 	k := [2]*Label{m, l}
 	n, ok := c.comb[k]
 	if !ok {
-		n = c.a.combine(m, l, c.rec, c.keys)
+		n = &Label{}
+		c.a.combineInto(n, m, l, c.keys)
+		h, ok := c.pushed[m.hops]
+		if !ok {
+			h = push(m.hops, c.rec.file, c.rec.line, c.rec.note)
+			c.pushed[m.hops] = h
+		}
+		n.hops = h.join(l.hops)
 		c.comb[k] = n
 	}
 	return n
 }
 
+type labelGroup struct {
+	path string
+	k    lkey // without the origin
+}
+
 // subst replaces the parameter labels of a callee's label set by what the caller passed.
 func (c *substCtx) subst(ls *LabelSet) *LabelSet {
 	out := &LabelSet{}
+	var order []labelGroup
+	groups := map[labelGroup][]*Label{}
 	ls.each(func(vp string, l *Label) {
 		if l.Origin.Kind != OriginParam {
 			n := *l
@@ -325,15 +442,73 @@ func (c *substCtx) subst(ls *LabelSet) *LabelSet {
 			out.Add(vp, &n)
 			return
 		}
-		if l.Origin.Index >= len(c.exp) {
-			return
+		g := labelGroup{vp, keyOf(l)}
+		g.k.o = nil
+		if _, ok := groups[g]; !ok {
+			order = append(order, g)
 		}
-		for _, pm := range c.read(l.Origin.Index, l.Origin.Sub) {
-			c.a.w.pulse()
-			c.add(out, joinPath(vp, pm.path), pm.l, l)
-		}
+		groups[g] = append(groups[g], l)
 	})
+	for _, g := range order {
+		c.group()
+		depth := maxDepth - steps(g.path)
+		for _, l := range groups[g] {
+			n := c.added(l)
+			for _, pm := range c.read(l.Origin.Index, l.Origin.Sub, depth) {
+				if c.offer(pm, n) {
+					c.add(out, joinPath(g.path, pm.path), pm.l, l)
+				}
+			}
+		}
+	}
 	return out
+}
+
+type sinkGroup struct {
+	pt *SinkPoint
+	k  lkey // without the origin
+}
+
+// sinks delivers what the caller passed to the sinks the callee's parameters reach.
+func (c *substCtx) sinks(sum *Summary, call ssa.CallInstruction, nargs int) {
+	a := c.a
+	var order []sinkGroup
+	groups := map[sinkGroup][]*SinkEffect{}
+	for _, e := range sum.sortedSinks() {
+		g := sinkGroup{e.Pt, keyOf(e.L)}
+		g.k.o = nil
+		if _, ok := groups[g]; !ok {
+			order = append(order, g)
+		}
+		groups[g] = append(groups[g], e)
+	}
+	for _, g := range order {
+		c.group()
+		for _, e := range groups[g] {
+			idx := e.L.Origin.Index
+			if idx >= len(c.exp) {
+				continue
+			}
+			ssaArg := e.Pt.SSAArg
+			if idx < nargs {
+				ssaArg = idx
+			}
+			pt := a.w.relocate(e.Pt, call, a.fn, ssaArg)
+			depth := 0 // where in the argument the data is counts only for these two (see fa.deliver)
+			switch {
+			case pt.Bit == bitAlloc: // its grade looks at every way to it, not only at the shortest
+				depth = everyChain
+			case pt.Request != nil || pt.Bit == bitModelWrite:
+				depth = maxDepth
+			}
+			n := c.added(e.L)
+			for _, pm := range c.read(idx, e.L.Origin.Sub, depth) {
+				if depth == everyChain || c.offer(pm, n) {
+					c.deliver(pm, e.L, pt)
+				}
+			}
+		}
+	}
 }
 
 func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, argTypes []types.Type, valFact *Fact, res []*Fact) {
@@ -345,6 +520,9 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 	bailed := a.w.bailed[t]
 	if bailed {
 		a.unknownEffect(c, false, args, argTypes, res)
+	}
+	if a.w.h.onSummary != nil {
+		a.w.h.onSummary(a.fn, t)
 	}
 	sum := a.w.summary(t)
 	all := make([]*Fact, len(args), len(args)+len(t.FreeVars))
@@ -380,21 +558,7 @@ func (a *fa) applyBody(c ssa.CallInstruction, t *ssa.Function, args []*Fact, arg
 	for _, g := range sum.sortedGlobals() {
 		a.storeLabels(Loc{a.globalObj(g), ""}, sc.subst(sum.Globals[g]))
 	}
-	for _, e := range sum.sortedSinks() {
-		idx := e.L.Origin.Index
-		if idx >= len(exp) {
-			continue
-		}
-		ssaArg := e.Pt.SSAArg
-		if idx < len(args) {
-			ssaArg = idx
-		}
-		pt := a.w.relocate(e.Pt, c, a.fn, ssaArg)
-		for _, pm := range sc.read(idx, e.L.Origin.Sub) {
-			a.w.pulse()
-			sc.deliver(pm, e.L, pt)
-		}
-	}
+	sc.sinks(sum, c, len(args))
 }
 
 // writeBack stores what a callee wrote below a parameter into what the caller passed. A pointer-like argument

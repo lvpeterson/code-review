@@ -85,6 +85,8 @@ type Summary struct {
 	Globals map[*ssa.Global]*LabelSet
 	// Sinks holds the parameter-to-sink effects.
 	Sinks map[seKey]*SinkEffect
+	// ord is the sorted view of Sinks; nil when it is stale.
+	ord []*SinkEffect
 }
 
 func newSummary(nres int) *Summary {
@@ -101,6 +103,7 @@ func (s *Summary) addSink(l *Label, pt *SinkPoint) bool {
 		return false
 	}
 	s.Sinks[k] = &SinkEffect{L: l, Pt: pt}
+	s.ord = nil
 	return true
 }
 
@@ -135,6 +138,7 @@ func (s *Summary) merge(n *Summary) bool {
 	for k, e := range n.Sinks {
 		if old, ok := s.Sinks[k]; !ok || e.L.hops.length() < old.L.hops.length() {
 			s.Sinks[k] = e
+			s.ord = nil
 			changed = true
 		}
 	}
@@ -160,6 +164,9 @@ func (s *Summary) sortedGlobals() []*ssa.Global {
 }
 
 func (s *Summary) sortedSinks() []*SinkEffect {
+	if s.ord != nil {
+		return s.ord
+	}
 	out := make([]*SinkEffect, 0, len(s.Sinks))
 	for _, e := range s.Sinks {
 		out = append(out, e)
@@ -171,5 +178,6 @@ func (s *Summary) sortedSinks() []*SinkEffect {
 		}
 		return lkeyLess(keyOf(a.L), keyOf(b.L))
 	})
+	s.ord = out
 	return out
 }
