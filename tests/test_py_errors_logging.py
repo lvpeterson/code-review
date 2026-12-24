@@ -966,3 +966,45 @@ def test_review_low_does_not_hide_the_swallowed_exception(tmp_path):
     out = _flask(tmp_path, src)
     assert [f.severity for f in _ids(out, "PY-ERR-003")] == ["low"]
     assert [f.severity for f in _ids(out, "PY-ERR-002")] == ["medium"]
+
+
+# -- fix round 2: a deny-meaning name that answers False when it fails (P59) ------------------------
+
+
+@pytest.mark.parametrize("name", [
+    "is_token_expired", "is_token_revoked", "is_user_blocked", "is_token_invalid", "is_banned",
+])
+@pytest.mark.parametrize("handler", ["return False", "return False, 'lookup failed'", "r = False\nreturn r"])
+def test_deny_name_answering_false_is_open(tmp_path, name, handler):
+    hits = _ids(_flask(tmp_path, _auth(handler, name)), "PY-ERR-003")
+    assert [(f.severity, f.confidence) for f in hits] == [("high", None)]
+
+
+@pytest.mark.parametrize("body", [
+    "r = False\ntry:\n    r = lookup_token(t)\nexcept Exception:\n    logger.error('x')\nreturn r",
+    "try:\n    return lookup_token(t)\nexcept Exception:\n    pass\nreturn False",
+])
+def test_deny_name_false_after_the_except_is_open(tmp_path, body):
+    src = "\ndef is_token_revoked(t):\n" + textwrap.indent(body, "    ") + "\n"
+    assert [f.severity for f in _ids(_flask(tmp_path, src), "PY-ERR-003")] == ["high"]
+
+
+@pytest.mark.parametrize("body", [
+    "r = True\ntry:\n    r = lookup_token(t)\nexcept Exception:\n    logger.error('x')\nreturn r",
+    "r = False\ntry:\n    r = lookup_token(t)\nexcept Exception:\n    r = True\nreturn r",
+    "try:\n    return lookup_token(t)\nexcept Exception:\n    return None",
+])
+def test_deny_name_refusing_or_none_is_clean(tmp_path, body):
+    src = "\ndef is_token_revoked(t):\n" + textwrap.indent(body, "    ") + "\n"
+    assert not _ids(_flask(tmp_path, src), "PY-ERR-003")
+
+
+@pytest.mark.parametrize("handler,hit", [("return True", True), ("return False", False)])
+def test_negated_deny_word_is_allow_meaning(tmp_path, handler, hit):
+    out = _flask(tmp_path, _auth(handler, "verify_token_not_expired"))
+    assert [f.severity for f in _ids(out, "PY-ERR-003")] == (["high"] if hit else [])
+
+
+def test_helper_inside_a_substring_only_name_is_review_low(tmp_path):
+    src = "\ndef isauthenticated(r):\n" + textwrap.indent(_auth("return True", "run_it"), "    ")
+    assert [f.severity for f in _ids(_flask(tmp_path, src), "PY-ERR-003")] == ["low"]
