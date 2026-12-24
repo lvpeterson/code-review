@@ -489,3 +489,20 @@ def test_conditional_trusted_host_does_not_clear(tmp_path):
             "if flag:\n    app.add_middleware(TrustedHostMiddleware, allowed_hosts=['example.com'])\n"
             "@app.post('/forgot')\ndef forgot(request: Request):\n    return str(request.base_url)\n")
     assert sig(fast(tmp_path, body), "PY-CFG-001") == [R_LOW]
+
+
+# -- fix round 1 ------------------------------------------------------------------------------------------
+
+
+def test_flask_star_import_is_read(tmp_path):
+    body = ("from flask import *\napp = Flask(__name__)\napp.config['SESSION_COOKIE_HTTPONLY'] = False\n"
+            "@app.route('/u', methods=['POST'])\ndef u():\n    session['a'] = 1\n    return request.files['f']\n")
+    fs = flask(tmp_path, body, head="")
+    assert sig(fs, "AUTH-006", "HTTPONLY") == [MED]
+    assert sig(fs, "PY-RES-002") == [MED]
+
+
+def test_flask_cors_star_import_is_read(tmp_path):
+    fs = flask(tmp_path, "from flask import Flask\nfrom flask_cors import *\napp = Flask(__name__)\n"
+               "CORS(app, supports_credentials=True)\n", head="")
+    assert sig(fs, "CONFIG-002") == [HIGH]

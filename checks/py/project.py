@@ -23,6 +23,60 @@ _ROOT_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg", "manage.py")
 _MAX_HOPS = 10
 
 
+def _names(modules: str, names: str) -> dict[str, tuple[str, ...]]:
+    return {m: tuple(names.split()) for m in modules.split()}
+
+
+# What `from <library> import *` binds: the public names the rules look for, per module. Each is
+# bound as `from <library> import <name>` would bind it. Project modules are never read from here.
+_LIBRARY_STARS: dict[str, tuple[str, ...]] = {
+    **_names("flask", "Flask Blueprint request session abort redirect url_for render_template make_response "
+                      "current_app g jsonify render_template_string send_file send_from_directory Response Markup "
+                      "escape"),
+    **_names("flask_cors", "CORS cross_origin"),
+    **_names("flask_talisman", "Talisman"),
+    **_names("flask_wtf", "FlaskForm Form CSRFProtect CsrfProtect"),
+    **_names("flask_wtf.csrf", "CSRFProtect CsrfProtect validate_csrf"),
+    **_names("flask_wtf.file", "FileField MultipleFileField"),
+    **_names("flask_wtf.form", "FlaskForm"),
+    **_names("fastapi", "FastAPI APIRouter Depends Security Request HTTPException"),
+    **_names("fastapi.middleware.cors starlette.middleware.cors", "CORSMiddleware"),
+    **_names("fastapi.middleware.trustedhost starlette.middleware.trustedhost", "TrustedHostMiddleware"),
+    **_names("starlette.middleware", "Middleware"),
+    **_names("starlette.middleware.sessions", "SessionMiddleware"),
+    **_names("starlette.middleware.authentication", "AuthenticationMiddleware"),
+    **_names("starlette.middleware.base", "BaseHTTPMiddleware"),
+    **_names("starlette.middleware.httpsredirect", "HTTPSRedirectMiddleware"),
+    **_names("starlette.applications", "Starlette"),
+    **_names("fastapi.responses starlette.responses", "FileResponse HTMLResponse RedirectResponse"),
+    **_names("fastapi.templating starlette.templating", "Jinja2Templates"),
+    **_names("werkzeug", "run_simple DebuggedApplication"),
+    **_names("werkzeug.serving", "run_simple"),
+    **_names("werkzeug.debug", "DebuggedApplication"),
+    **_names("werkzeug.middleware.proxy_fix", "ProxyFix"),
+    **_names("werkzeug.utils", "redirect safe_join secure_filename"),
+    **_names("jwt", "decode encode decode_complete get_unverified_header PyJWT PyJWS"),
+    **_names("django.conf", "settings"),
+    **_names("django.contrib.auth", "authenticate get_user"),
+    **_names("django.contrib.auth.decorators", "login_required permission_required user_passes_test"),
+    **_names("django.contrib.auth.hashers", "check_password"),
+    **_names("django.db", "connection"),
+    **_names("django.db.models.expressions", "RawSQL"),
+    **_names("django.http django.http.response", "HttpResponse FileResponse HttpResponseRedirect "
+                                                 "HttpResponsePermanentRedirect"),
+    **_names("django.shortcuts", "redirect render get_object_or_404 get_list_or_404"),
+    **_names("django.urls", "reverse reverse_lazy"),
+    **_names("django.template", "Template"),
+    **_names("django.template.loader", "render_to_string"),
+    **_names("django.template.response", "TemplateResponse SimpleTemplateResponse"),
+    **_names("django.template.defaultfilters", "escape"),
+    **_names("django.utils.html", "conditional_escape escape escapejs format_html mark_safe"),
+    **_names("django.utils.safestring", "mark_safe SafeString SafeText"),
+    **_names("django.utils.http", "url_has_allowed_host_and_scheme is_safe_url"),
+    **_names("django.views.decorators.csrf", "csrf_exempt"),
+}
+
+
 @dataclass
 class Module:
     name: str
@@ -60,6 +114,7 @@ class PyProject:
         self._symbols: dict[str, dict[str, Symbol]] = {}
         self._bindings: dict[str, dict[str, str]] = {}
         self._stars: dict[str, list[str]] = {}
+        self._library_stars: dict[str, dict[str, str]] = {}
         self._venv_cache: dict[tuple[str, ...], bool] = {}
         # Module names (and package prefixes) of .py files the engine could not analyze:
         # unparsed files and files under skipped directories inside the target.
@@ -147,6 +202,7 @@ class PyProject:
                 self._aliases.setdefault(a, mod)
         for mod in self.modules.values():
             self._index(mod)
+        self._yield_library_stars()
 
     def _lambda_roots(self, files: list) -> None:
         """A Lambda deployment package is rooted at the handler's directory, so its modules
@@ -273,6 +329,8 @@ class PyProject:
         self._bindings[mod.name] = binds
         self._stars[mod.name] = stars
         pkg = mod.name if mod.is_package else mod.name.rpartition(".")[0]
+        from_star: dict[str, str] = {}  # names bound from _LIBRARY_STARS
+
         def bind(node: ast.AST, top: bool) -> None:
             def put(k: str, v: str) -> None:
                 if top:
@@ -302,6 +360,11 @@ class PyProject:
                     if a.name == "*":
                         if base:
                             stars.append(base)
+                        if (not node.level and base in _LIBRARY_STARS and self._find(mod, base) is None
+                                and not self._names_unresolved(base.split("."))):
+                            for name in _LIBRARY_STARS[base]:
+                                put(name, f"{base}.{name}")
+                                from_star[name] = f"{base}.{name}"
                         continue
                     put(a.asname or a.name, f"{base}.{a.name}" if base else a.name)
 
@@ -328,6 +391,22 @@ class PyProject:
         for node in ast.walk(tree):
             if isinstance(node, (ast.Import, ast.ImportFrom)) and id(node) not in top_nodes:
                 bind(node, False)
+        if from_star:
+            self._library_stars[mod.name] = from_star
+
+    def _yield_library_stars(self) -> None:
+        """A name a library star import bound is dropped again when the module defines it itself or a
+        project module it also star-imports has it: that one may be what runs."""
+        for name, from_star in self._library_stars.items():
+            mod = self.modules[name]
+            others = [m for m in (self._find(mod, src) for src in self._stars[name]) if m is not None]
+            for local, target in from_star.items():
+                if self._bindings[name].get(local) != target:
+                    continue
+                if local in self._symbols[name] or any(
+                        local in self._symbols[m.name] or self._bindings[m.name].get(local, target) != target
+                        for m in others):
+                    del self._bindings[name][local]
 
     # -- queries ------------------------------------------------------
 

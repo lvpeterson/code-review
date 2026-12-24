@@ -92,3 +92,32 @@ def test_duplicate_module_name_kept_under_fallback(tmp_path):
     assert m is not None and m.name != "foo"
     assert "g" in p.symbols(m.name)
     assert p.module("foo").is_package is True
+
+
+def test_known_library_star_import_binds_public_names(tmp_path):
+    p = _proj(tmp_path, {
+        "a.py": "from flask import *\nfrom flask_cors import *\nfrom flask_talisman import *\n"
+                "from starlette.middleware.sessions import *\nfrom werkzeug.middleware.proxy_fix import *\n"
+                "from django.utils.safestring import *\nfrom requests import *\n",
+    })
+    for local, want in (("Flask", "flask.Flask"), ("request", "flask.request"), ("CORS", "flask_cors.CORS"),
+                        ("Talisman", "flask_talisman.Talisman"),
+                        ("SessionMiddleware", "starlette.middleware.sessions.SessionMiddleware"),
+                        ("ProxyFix", "werkzeug.middleware.proxy_fix.ProxyFix"),
+                        ("mark_safe", "django.utils.safestring.mark_safe")):
+        assert p.binding("a", local) == want
+    assert p.binding("a", "get") is None  # not a library in the table
+
+
+def test_library_star_table_yields_to_project_names(tmp_path):
+    p = _proj(tmp_path, {
+        "db.py": "session = object()\n",
+        "a.py": "from flask import *\nfrom db import *\ndef abort(x): pass\n",
+        "flask_cors.py": "def CORS(app): pass\n",
+        "b.py": "from flask_cors import *\n",
+    })
+    assert p.resolve("a", "session").module == "db"
+    assert p.qualify("a", "session") == "session"
+    assert p.qualify("a", "abort") == "abort"
+    assert p.binding("b", "CORS") is None
+    assert p.resolve("b", "CORS").module == "flask_cors"
