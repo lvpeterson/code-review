@@ -693,3 +693,65 @@ def test_request_hook_registered_by_call(tmp_path):
     app.before_request(check)
     """
     assert _err(_flask(tmp_path, src)) == [("low", None)]
+
+
+# -- fix round 1: failure shapes for PY-LOG-003 -------------------------------------------------
+
+_SHAPES = {
+    "local_exception": "err = HTTPException(status_code=401, detail='no')\nif not ok():\n{log}    raise err\nreturn 'ok'\n",
+    "module_exception": "if not ok():\n{log}    raise credentials_exception\nreturn 'ok'\n",
+    "imported_exception": "if not ok():\n{log}    raise imported_exception\nreturn 'ok'\n",
+    "make_response": "if not ok():\n{log}    return make_response('no', 401)\nreturn 'ok'\n",
+    "local_response": "if not ok():\n{log}    resp = make_response('no', 403)\n    return resp\nreturn 'ok'\n",
+    "status_attr": "resp = jsonify(x=1)\nif not ok():\n{log}    resp.status_code = 401\n    return resp\nreturn 'ok'\n",
+    "status_attr_later_return": "resp = jsonify(x=1)\nif not ok():\n{log}    resp.status_code = 400\nreturn resp\n",
+    "status_local": "if not ok():\n{log}    code = 401\n    return 'no', code\nreturn 'ok'\n",
+    "status_local_later_return": "code = 200\nif not ok():\n{log}    code = 401\nreturn 'r', code\n",
+    "status_keyword_local": "code = 403\nif not ok():\n{log}    return jsonify(x=1), code\nreturn 'ok'\n",
+}
+
+
+def _shape(tmp_path, shape: str, log: str, path: str):
+    head = ("from fastapi import HTTPException\nfrom flask import make_response\n"
+            "from errors import imported_exception\n"
+            "credentials_exception = HTTPException(status_code=401, detail='no')\n")
+    errors = "from fastapi import HTTPException\nimported_exception = HTTPException(401)\n"
+    body = _SHAPES[shape].format(log=log)
+    return _flask(tmp_path, head + _route(body, path), {"errors.py": errors})
+
+
+@pytest.mark.parametrize("path", ["/login", "/token"])
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+def test_auth_failure_shapes_unlogged(tmp_path, shape, path):
+    hits = _ids(_shape(tmp_path, shape, "", path), "PY-LOG-003")
+    assert [(f.severity, f.confidence) for f in hits] == [("low", "REVIEW")]
+
+
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+def test_auth_failure_shapes_logged(tmp_path, shape):
+    assert not _ids(_shape(tmp_path, shape, "    logger.warning('failed')\n", "/login"), "PY-LOG-003")
+
+
+def test_auth_failure_status_on_injected_response(tmp_path):
+    src = """
+    from fastapi import FastAPI, Response
+    app = FastAPI()
+
+    @app.post('/login')
+    def login(response: Response):
+        if not ok():
+            response.status_code = 401
+            return {'error': 'no'}
+        return {'ok': True}
+    """
+    assert len(_ids(run(tmp_path, {"app.py": textwrap.dedent(src)}, "fastapi"), "PY-LOG-003")) == 1
+
+
+@pytest.mark.parametrize("body", [
+    "code = 200\nreturn 'ok', code\n",
+    "resp = make_response('ok', 200)\nreturn resp\n",
+    "resp = jsonify(x=1)\nresp.status_code = 201\nreturn resp\n",
+])
+def test_auth_success_status_is_clean(tmp_path, body):
+    src = "from flask import make_response\n" + _route(body, "/login")
+    assert not _ids(_flask(tmp_path, src), "PY-LOG-003")

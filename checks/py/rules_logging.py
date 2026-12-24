@@ -251,34 +251,114 @@ def _auth_route(route) -> bool:
     return bool(_AUTH_WORDS & set(words))
 
 
-def _code(node) -> bool:
-    if isinstance(node, ast.Constant):
-        return type(node.value) is int and node.value in _FAIL_CODES
-    d = _dotted(node)
-    return bool(d and _FAIL_NAME.match(d.rpartition(".")[2]))
+class _Failures:
+    """Whether a statement of one handler returns or raises a 400, 401 or 403. Names are followed to
+    their bindings; `sites` collects the assignments that supplied the failing status."""
 
+    def __init__(self, project: PyProject, sym: Symbol):
+        self.project, self.module, self.fn = project, sym.module, sym.node
+        self.tree = _tree(project, sym.module)
+        a = sym.node.args
+        self.params = {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs}
+        self.status_sets: dict = {}  # name -> [`name.status_code = <failure>`]
+        for n in _walk_no_defs(sym.node.body):
+            if isinstance(n, ast.Assign) and self.code(n.value, set()):
+                for t in n.targets:
+                    if isinstance(t, ast.Attribute) and t.attr == "status_code" and isinstance(t.value, ast.Name):
+                        self.status_sets.setdefault(t.value.id, []).append(n)
 
-def _fails(st) -> bool:
-    """`st` returns or raises a 400, 401 or 403, or calls abort."""
-    if isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
-        return _dotted(st.value.func).rpartition(".")[2] == "abort"
-    value = st.value if isinstance(st, ast.Return) else st.exc if isinstance(st, ast.Raise) else None
-    if value is None:
+    def bound(self, node) -> list:
+        """(value, its assignment inside this module or None) for a name or imported name."""
+        if isinstance(node, ast.Name):
+            got = [(v, self.tree.parents.get(id(v))) for v in self.tree.bindings(node) if v is not None]
+            if got:
+                return got
+        d = _dotted(node)
+        sym = self.project.resolve(self.module, d) if d else None
+        value = getattr(sym.node, "value", None) if sym is not None and sym.kind == "assign" else None
+        return [(value, None)] if value is not None else []
+
+    def code(self, node, sites: set) -> bool:
+        if isinstance(node, ast.Constant):
+            return type(node.value) is int and node.value in _FAIL_CODES
+        d = _dotted(node)
+        if not d:
+            return False
+        if _FAIL_NAME.match(d.rpartition(".")[2]):
+            return True
+        hit = False
+        for value, site in self.bound(node):
+            last = _dotted(value).rpartition(".")[2]
+            if isinstance(value, ast.Constant) and type(value.value) is int and value.value in _FAIL_CODES \
+                    or last and _FAIL_NAME.match(last):
+                hit = True
+                sites.add(site)
+        return hit
+
+    def value(self, value, sites: set) -> bool:
+        """`value`, returned or raised, is a failure."""
+        if isinstance(value, ast.Tuple):
+            codes = [self.code(e, sites) for e in value.elts[1:]]
+            return any(codes) or bool(value.elts) and self.named(value.elts[0], sites)
+        return self.named(value, sites) or self.built(value, sites)
+
+    def named(self, node, sites: set) -> bool:
+        """A name or attribute that holds a failing response or exception."""
+        if not _dotted(node):
+            return False
+        hit = False
+        for value, site in self.bound(node):
+            if self.built(value, sites):
+                hit = True
+                sites.add(site)
+        if isinstance(node, ast.Name):
+            for st in self.status_sets.get(node.id, []):
+                if st.lineno <= node.lineno:
+                    hit = True
+                    sites.add(st)
+        return hit
+
+    def built(self, value, sites: set) -> bool:
+        for c in ast.walk(value):
+            if not isinstance(c, ast.Call):
+                continue
+            leaf = _dotted(c.func).rpartition(".")[2]
+            if leaf == "abort" or _FAIL_TYPES.search(leaf) or re.search(r"Response(Forbidden|BadRequest)$", leaf):
+                return True
+            if any([self.code(k.value, sites) for k in c.keywords if k.arg in ("status", "status_code", "code")]):
+                return True
+            if (leaf.endswith(("Response", "Exception")) or leaf in ("jsonify", "render", "make_response")) \
+                    and any([self.code(a, sites) for a in c.args]):
+                return True
         return False
-    if isinstance(value, ast.Tuple):
-        return any(_code(e) for e in value.elts[1:])
-    for c in ast.walk(value):
-        if not isinstance(c, ast.Call):
-            continue
-        leaf = _dotted(c.func).rpartition(".")[2]
-        if leaf == "abort" or _FAIL_TYPES.search(leaf) or re.search(r"Response(Forbidden|BadRequest)$", leaf):
-            return True
-        if any(k.arg in ("status", "status_code", "code") and _code(k.value) for k in c.keywords):
-            return True
-        if (leaf.endswith(("Response", "Exception")) or leaf in ("jsonify", "render")) \
-                and any(_code(a) for a in c.args):
-            return True
-    return isinstance(st, ast.Raise) and bool(_FAIL_TYPES.search(_dotted(value).rpartition(".")[2]))
+
+    def statement(self, st) -> Optional[set]:
+        """None when `st` is not a failure, else the assignments that made it one."""
+        sites: set = set()
+        if isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
+            return sites if _dotted(st.value.func).rpartition(".")[2] == "abort" else None
+        if isinstance(st, ast.Assign):  # the response parameter a framework handed in
+            given = any(st in found for name, found in self.status_sets.items() if name in self.params)
+            return sites if given else None
+        value = st.value if isinstance(st, ast.Return) else st.exc if isinstance(st, ast.Raise) else None
+        if value is None:
+            return None
+        if self.value(value, sites):
+            return sites
+        if isinstance(st, ast.Raise) and _FAIL_TYPES.search(_dotted(value).rpartition(".")[2]):
+            return sites
+        return None
+
+    def block_of(self, st) -> Optional[list]:
+        """The nested block of this handler that holds `st`; None at the top level or elsewhere."""
+        parent = self.tree.parents.get(id(st))
+        if parent is None or parent is self.fn or self.fn not in self.tree.up(st):
+            return None
+        for name in ("body", "orelse", "finalbody"):
+            block = getattr(parent, name, None)
+            if isinstance(block, list) and st in block:
+                return block
+        return None
 
 
 def _logs(project: PyProject, sym: Symbol, stmts: list, depth: int = 0) -> bool:
@@ -306,17 +386,23 @@ def _logs(project: PyProject, sym: Symbol, stmts: list, depth: int = 0) -> bool:
     return False
 
 
-def _unlogged(project: PyProject, sym: Symbol, stmts: list) -> Optional[int]:
-    """The line of the first failure whose own block logs nothing."""
+def _unlogged(project: PyProject, sym: Symbol, failures: _Failures, stmts: list) -> Optional[int]:
+    """The line of the first failure that no log call covers: none in its own block, nor in every
+    branch that set its status."""
     for i, st in enumerate(stmts):
         if isinstance(st, _FUNCS + (ast.ClassDef,)):
             continue
-        if _fails(st) and not _logs(project, sym, stmts[:i + 1]):
-            return st.lineno
+        sites = failures.statement(st)
+        if sites is not None:
+            block = stmts if isinstance(st, ast.Assign) else stmts[:i + 1]
+            branches = [failures.block_of(s) if s is not None else None for s in sites]
+            if not _logs(project, sym, block) \
+                    and not (branches and all(b is not None and _logs(project, sym, b) for b in branches)):
+                return st.lineno
         blocks = [getattr(st, n, []) for n in ("body", "orelse", "finalbody")]
         blocks += [h.body for h in getattr(st, "handlers", [])] + [c.body for c in getattr(st, "cases", [])]
         for block in blocks:
-            line = _unlogged(project, sym, block) if block else None
+            line = _unlogged(project, sym, failures, block) if block else None
             if line is not None:
                 return line
     return None
@@ -328,7 +414,7 @@ def auth_failure_logging(project: PyProject, routes: list, framework: str) -> li
         if not _auth_route(route):
             continue
         for sym in handler_functions(project, route):
-            line = _unlogged(project, sym, sym.node.body)
+            line = _unlogged(project, sym, _Failures(project, sym), sym.node.body)
             if line is None:
                 continue
             rel = project.module(sym.module).pf.rel
