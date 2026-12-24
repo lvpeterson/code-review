@@ -183,6 +183,8 @@ _DATA_METHODS = frozenset({
     "rpartition", "count", "index", "find", "title", "casefold", "zfill", "to_dict", "dict",
     "model_dump", "get_json", "json", "form", "body", "read",
 })
+# Methods that only re-express an object's own data.
+_SERIALIZERS = frozenset({"dict", "model_dump", "json", "model_dump_json", "to_dict", "copy", "model_copy"})
 _MUTATORS = frozenset({"append", "extend", "add", "update", "insert", "setdefault", "appendleft"})
 _COLUMN_METHODS = frozenset({"in_", "not_in", "notin_", "like", "ilike", "contains", "is_", "is_not",
                              "between", "startswith", "endswith"})
@@ -671,16 +673,20 @@ class _Engine:
 
         instances = [p[1] for p in recv.paths if p[0] == "inst"]
         if instances:
+            # A method we cannot find (inherited from a library) still works on the receiver.
+            serializer = leaf in _SERIALIZERS
+            unseen = everything if serializer else everything + [recv]
+            kept = recv if serializer else recv._replace(marks=recv.marks - {USER, USER_UNSURE})
             out = []
             for cls in instances:
                 m = find_method(self.project, cls, leaf)
                 if m is None:
-                    self._unfollowed(everything)
-                    out.append(_pass_through(everything))
+                    self._unfollowed(unseen)
+                    out.append(_pass_through(everything + [kept]))
                 else:
                     out.append(self._project_call(frame, call, m, args, kwargs, cls))
             if len(instances) < len(recv.paths):
-                self._unfollowed(everything)
+                self._unfollowed(unseen)
                 out.append(_pass_through(everything + [recv]))
             return _must(out)
 

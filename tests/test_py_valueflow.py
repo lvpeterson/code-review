@@ -410,3 +410,23 @@ def test_owner_entry_of_a_key_document_stays_visible(tmp_path):
         "    db.orders.find_one({'$or': [{'_id': oid}, {'owner': current_user.id}]})\n"
         "    Order.objects.get_by_id(oid)\n")})
     assert [USER in s.key_marks for s in flow.loads] == [True, False, False]
+
+
+@pytest.mark.parametrize("dump", ["dict", "model_dump"])
+def test_inherited_library_method_keeps_the_receiver_marks(tmp_path, dump):
+    _project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + (
+        "from pydantic import BaseModel\nfrom m import Order\n"
+        "class OrderIn(BaseModel):\n    id: int\n"
+        "@app.route('/o', methods=['POST'])\ndef h():\n"
+        f"    data = OrderIn(**request.json).{dump}()\n"
+        "    return Order.query.get(data['id'])\n")})
+    assert [REQUEST in s.key_marks for s in flow.loads] == [True]
+    assert not flow.truncated
+
+
+def test_unknown_method_on_a_request_instance_is_truncated(tmp_path):
+    project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + (
+        "from vendor import Base\nclass Repo(Base):\n    pass\n"
+        "@app.route('/o/<oid>')\ndef h(oid):\n    r = Repo(oid)\n    probe(r.fetch_it())\n")})
+    assert REQUEST in _marks(project, flow, "r.fetch_it()")
+    assert flow.truncated
