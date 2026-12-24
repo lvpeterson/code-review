@@ -356,6 +356,37 @@ func HereSetQuery(w http.ResponseWriter, r *http.Request) {
 	http.DefaultClient.Do(req) // @hqdo
 }
 
+// the callee writes back what the URL already held: no request data
+func lowerHost(u *url.URL) { u.Host = strings.ToLower(u.Host) }
+
+func recopy(u *url.URL) {
+	v := *u
+	*u = v
+}
+
+func RetLower(w http.ResponseWriter, r *http.Request) {
+	req := build(strings.NewReader(r.FormValue("b")))
+	lowerHost(req.URL)
+	http.DefaultClient.Do(req) // @rldo
+}
+
+func RetRecopy(w http.ResponseWriter, r *http.Request) {
+	req, err := buildErr(r.Context(), strings.NewReader(r.FormValue("b")))
+	if err != nil {
+		return
+	}
+	req = withCtx(req)
+	recopy(req.URL)
+	req.URL.Host = strings.ToLower(req.URL.Host)
+	http.DefaultClient.Do(req) // @rmdo
+}
+
+// the request of the client that comes back from a function is still a source
+func Forwarded(w http.ResponseWriter, r *http.Request) {
+	req := withAuth(r)
+	http.Get(req.URL.Query().Get("u")) // @fw
+}
+
 func RetShowURL(w http.ResponseWriter, r *http.Request) {
 	req := build(strings.NewReader(r.FormValue("b")))
 	_ = showURL(req.URL, r.FormValue("q"))
@@ -438,6 +469,7 @@ func TestOutgoingRequestParts(t *testing.T) {
 		flowText("ssrf", m["su"], m["sudo"], false, "type"),
 		flowText("ssrf", m["sv"], m["svdo"], false, "type"),
 		flowText("ssrf", m["si"], m["sido"], false, "type"),
+		flowText("ssrf", m["fw"], m["fw"], false, "type"),
 		flowText("ssrf", m["ufield"], m["ufielddo"], false, "type"),
 		flowText("ssrf", m["hc"], m["hcdo"], false, "type"),
 		flowText("ssrf", m["back"], m["backget"], false, "type"), flowText("sql", m["back"], m["backsql"], false, "type"),

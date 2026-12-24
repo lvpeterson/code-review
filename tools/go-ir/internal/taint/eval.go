@@ -294,21 +294,26 @@ func (a *fa) fromResponseRequest(v ssa.Value, depth int) bool {
 }
 
 // fromNewRequest reports whether a *http.Request value is, on every path, one that http.NewRequest* built in
-// this function (possibly passed through WithContext or Clone).
-func (a *fa) fromNewRequest(v ssa.Value, depth int) bool {
+// this function or in a function it calls (possibly passed through WithContext or Clone).
+func (a *fa) fromNewRequest(v ssa.Value, depth int) bool { return a.newRequest(v, depth, nil) }
+
+// newRequest is fromNewRequest for a value of any function: param decides a parameter of it.
+func (a *fa) newRequest(v ssa.Value, depth int, param func(*ssa.Parameter) bool) bool {
 	if depth > 8 {
 		return false
 	}
 	switch x := v.(type) {
 	case *ssa.Extract:
-		if call, ok := x.Tuple.(*ssa.Call); ok && x.Index == 0 {
-			return a.isNewRequest(call, depth)
+		if call, ok := x.Tuple.(*ssa.Call); ok {
+			return a.isNewRequest(call, x.Index, depth, param)
 		}
 	case *ssa.Call:
-		return a.isNewRequest(x, depth)
+		return a.isNewRequest(x, 0, depth, param)
+	case *ssa.Parameter:
+		return param != nil && param(x)
 	case *ssa.Phi:
 		for _, e := range x.Edges {
-			if !a.fromNewRequest(e, depth+1) {
+			if !a.newRequest(e, depth+1, param) {
 				return false
 			}
 		}
@@ -317,22 +322,85 @@ func (a *fa) fromNewRequest(v ssa.Value, depth int) bool {
 	return false
 }
 
-func (a *fa) isNewRequest(call *ssa.Call, depth int) bool {
+func (a *fa) isNewRequest(call *ssa.Call, i, depth int, param func(*ssa.Parameter) bool) bool {
 	sc := call.Call.StaticCallee()
 	if sc == nil {
 		return false
 	}
 	id := a.w.identify(sc)
 	if !id.ok || id.pkg != "net/http" {
-		return false
+		r := a.w.returnsNewRequest(a, sc, i)
+		if !r.ok {
+			return false
+		}
+		for _, j := range r.params {
+			if j >= len(call.Call.Args) || !a.newRequest(call.Call.Args[j], depth+1, param) {
+				return false
+			}
+		}
+		return true
 	}
 	switch {
+	case i != 0:
+		return false
 	case id.recv == "" && (id.name == "NewRequest" || id.name == "NewRequestWithContext"):
 		return true
 	case id.recv == "Request" && (id.name == "WithContext" || id.name == "Clone") && len(call.Call.Args) > 0:
-		return a.fromNewRequest(call.Call.Args[0], depth+1)
+		return a.newRequest(call.Call.Args[0], depth+1, param)
 	}
 	return false
+}
+
+// newRequestResult: a result of a function is a request built by http.NewRequest* on every path (nil beside an error
+// is fine), given that these parameters are.
+type newRequestResult struct {
+	ok     bool
+	params []int
+}
+
+type resultKey struct {
+	fn *ssa.Function
+	i  int
+}
+
+// returnsNewRequest reads result i of f once. A function that is being read (recursion) proves nothing.
+func (w *world) returnsNewRequest(a *fa, f *ssa.Function, i int) newRequestResult {
+	k := resultKey{f, i}
+	if r, ok := w.newReqs[k]; ok {
+		return r
+	}
+	if w.newReqs == nil {
+		w.newReqs = map[resultKey]newRequestResult{}
+	}
+	w.newReqs[k] = newRequestResult{}
+	if i >= f.Signature.Results().Len() || !isRequestType(f.Signature.Results().At(i).Type()) {
+		return newRequestResult{}
+	}
+	var r newRequestResult
+	seen := map[int]bool{}
+	for _, b := range f.Blocks {
+		ret, ok := b.Instrs[len(b.Instrs)-1].(*ssa.Return)
+		if !ok || i >= len(ret.Results) {
+			continue
+		}
+		if c, isConst := ret.Results[i].(*ssa.Const); isConst && c.IsNil() {
+			continue
+		}
+		r.ok = a.newRequest(ret.Results[i], 0, func(p *ssa.Parameter) bool {
+			for j, q := range f.Params {
+				if p == q && !seen[j] {
+					seen[j] = true
+					r.params = append(r.params, j)
+				}
+			}
+			return true
+		})
+		if !r.ok {
+			return newRequestResult{}
+		}
+	}
+	w.newReqs[k] = r
+	return r
 }
 
 // convSink checks a conversion to a catalog conversion type (such as template.JS) as a sink.

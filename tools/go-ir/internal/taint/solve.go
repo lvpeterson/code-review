@@ -187,6 +187,8 @@ type world struct {
 	forced map[*ssa.Function]bool
 	// respStored caches responseRequestStored: 0 not known yet, 1 yes, -1 no.
 	respStored int8
+	// newReqs caches returnsNewRequest.
+	newReqs map[resultKey]newRequestResult
 	// bailed holds the functions whose analysis stopped because a label set grew too big (see tooBig).
 	bailed    map[*ssa.Function]bool
 	stop      string
