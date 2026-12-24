@@ -310,6 +310,8 @@ class _Engine:
         self.locals: dict = {}      # frame id -> {name: nested def}
         self.roots: set = set()
         self.truncated = False
+        self.capped = False         # MAX_FRAMES was hit
+        self.partial = False        # stopped before the values settled
         self.changed = False
         self.readonly = False
         self.memo: dict = {}
@@ -335,6 +337,7 @@ class _Engine:
     def _frame(self, fn: Symbol, caller: Optional[Frame], call, depth: int,
                self_class: Optional[Symbol]) -> Optional[Frame]:
         if len(self.frames) >= MAX_FRAMES or depth > MAX_DEPTH:
+            self.capped = self.capped or len(self.frames) >= MAX_FRAMES
             self.truncated = True
             return None
         frame = Frame(fn, {}, {}, caller, call, depth)
@@ -380,7 +383,7 @@ class _Engine:
     # -- driver --------------------------------------------------------------
 
     def solve(self, extra=None) -> None:
-        for _ in range(_MAX_ROUNDS):
+        for done in range(_MAX_ROUNDS):
             self.changed = False
             self.memo = {}
             if extra is not None:
@@ -390,6 +393,10 @@ class _Engine:
                 self._run(self.frames[i])
                 i += 1
             if not self.changed:
+                return
+            if self.capped and done:
+                # Already truncated: one round to carry return values back, then stop paying.
+                self.partial = True
                 return
         self.truncated = True
 
@@ -420,15 +427,24 @@ class _Engine:
             marks |= {USER if all(x == USER for x in scopes) else USER_UNSURE}
         return marks
 
+    def visible(self, marks: frozenset) -> frozenset:
+        marks = _exposed(marks)
+        return marks - {USER, USER_UNSURE} if self.partial else marks
+
     def finish(self) -> RouteFlow:
         # Added last: key marks only grow, so a user mark from an early round could not be withdrawn.
         for sid, child in self.querysets.items():
             self._grow(self.by_id[sid], self._queryset_marks(child), _EMPTY)
+        if self.partial:
+            # A later round could have shown that a "user" value is not only the user.
+            for site in self.sites.values():
+                site.key_marks -= {USER, USER_UNSURE}
         for frame in self.frames:
             for name, slot in frame.binds.items():
                 v = self._read(slot)
-                if _exposed(v.marks):
-                    frame.marks[name] = _exposed(v.marks)
+                marks = self.visible(v.marks)
+                if marks:
+                    frame.marks[name] = marks
                 if v.origins:
                     frame.origins[name] = v.origins
         self.readonly = True
@@ -1298,7 +1314,7 @@ def _query(flow: RouteFlow, frame: Frame, node) -> _Val:
 
 
 def expr_marks(project: PyProject, flow: RouteFlow, frame: Frame, node) -> frozenset:
-    return _exposed(_query(flow, frame, node).marks)
+    return flow.engine.visible(_query(flow, frame, node).marks)
 
 
 def expr_origins(project: PyProject, flow: RouteFlow, frame: Frame, node) -> frozenset:

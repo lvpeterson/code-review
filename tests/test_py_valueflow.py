@@ -1,10 +1,12 @@
 """Value flow for object rules: request, user and loaded-object marks per route."""
 import ast
+import random
 
 import pytest
 
 from pyfix import make_tree
 from checks import aws_lambda
+from checks.py import valueflow
 from checks.py import entry as pyentry
 from checks.py.project import clear_project_cache, get_project
 from checks.py.valueflow import REQUEST, USER, USER_UNSURE, expr_marks, expr_origins, lambda_flow, route_flow
@@ -543,3 +545,21 @@ def test_synthetic_implicit_frame_can_be_read(tmp_path):
 ])
 def test_queryset_widened_by_a_union_is_not_user_scoped(tmp_path, body):
     assert USER not in _implicit_marks(tmp_path, _queryset_views(body))
+
+
+def test_frame_cap_stops_further_rounds(tmp_path, monkeypatch):
+    # Every function calls six others and passes a result on, so values keep growing for many rounds.
+    pick = random.Random(1)
+    src = "".join(f"def f{i}(x, y):\n" + "".join(f"    y = f{pick.randrange(40)}(y, x)\n" for _ in range(6))
+                  + "    return y\n" for i in range(40))
+    src += ("from flask_login import current_user\nfrom m import Order\n"
+            "@app.route('/o/<oid>')\ndef h(oid):\n    Order.query.filter_by(id=oid, owner=current_user.id)\n"
+            + "".join(f"    r{i} = f{i}(oid, oid)\n" for i in range(20)))
+    ran = []
+    run = valueflow._Engine._run
+    monkeypatch.setattr(valueflow._Engine, "_run", lambda self, frame: ran.append(1) or run(self, frame))
+    _project, flow = _one(tmp_path, "flask", {"app.py": _FLASK + src})
+    assert flow.truncated and len(flow.frames) == valueflow.MAX_FRAMES
+    assert len(ran) <= 2 * valueflow.MAX_FRAMES
+    # A flow cut short may not have seen the value that disqualifies a user mark.
+    assert flow.loads and all(USER not in s.key_marks for s in flow.loads)
