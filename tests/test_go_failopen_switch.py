@@ -166,6 +166,37 @@ GIN_IS = {
     "okIsOther": ("other := loadPrefs()", _if("errors.Is(other, http.ErrNoCookie)", "log.Println(other)") + "\n\t" + OKERR, DENIES),
     "okSwIsOther": ("other := loadPrefs()", _sw("", ("case errors.Is(other, http.ErrNoCookie)", "log.Println(other)")) + "\n\t" + OKERR, DENIES),
 }
+DENYERR = OKERR.replace("\n\tc.Next()", "")
+GIN_IS.update({
+    # a later test of the error, or of what the branch replaced, decides
+    "okIsLogged": ("", _if(IS, LOG) + "\n\t" + OKERR, DENIES),
+    "okIsMsg": ("", 'msg := "bad"\n\t' + _if(IS, 'msg = "expired"') + "\n\t" + _if("err != nil", 'c.AbortWithStatusJSON(401, msg)\n\t\treturn') + NEXT, DENIES),
+    "okIsRefresh": ("", "tok, err := jwt.Parse(raw, kf)\n\t" + _if(IS, "tok, err = jwt.Parse(lower(raw), kf)") + "\n\t" + _if("err != nil || !tok.Valid", DENY) + NEXT, DENIES),
+    "okIsHeader": ("val, cerr := c.Cookie(raw)\n\t" + _if("errors.Is(cerr, http.ErrNoCookie)", 'val = c.GetHeader("X")') + "\n\t" + _if('val == ""', DENY), OKERR, DENIES),
+    "okIsRetry": ("", "for i := 0; i < 3; i++ {\n\t\t_, err = jwt.Parse(raw, kf)\n\t\tif " + ISNOT + " {\n\t\t\tbreak\n\t\t}\n\t}\n\t" + OKERR, DENIES),
+    "okSwIsLogged": ("", _sw("", ("case " + IS, LOG)) + "\n\t" + OKERR, DENIES),
+    # a second lookup after a correct check: no entry is the good answer
+    "okIsRevoked": ("", DENYERR + "\n\trerr := lookupErr(raw)\n\t" + _if("!errors.Is(rerr, http.ErrNoCookie)", DENY) + NEXT, DENIES),
+    "okSwIsRevoked": ("", DENYERR + "\n\trerr := lookupErr(raw)\n\t" + _sw("", ("case errors.Is(rerr, http.ErrNoCookie)", "c.Next()"), (DEF, DENY)), DENIES),
+    "okIsCreate": ("", DENYERR + "\n\tuerr := lookupErr(raw)\n\t" + _if("errors.Is(uerr, http.ErrNoCookie)", "uerr = loadPrefs()\n\t\tif uerr != nil {\n\t\t\t" + DENY + "\n\t\t}", " else if uerr != nil {\n\t\t" + DENY + "\n\t}") + NEXT, DENIES),
+    "okIsNil": ("", _if("!errors.Is(err, nil)", DENY) + NEXT, DENIES),
+    # the later test does not see the error, or there is none
+    "isClears": ("", _if(IS, "err = nil") + "\n\t" + OKERR, OPEN),
+    "isReplaced": ("", _if(IS, LOG) + '\n\t_, err = jwt.Parse("x", kf)\n\t' + OKERR, OPEN),
+    "isReplacedInit": ("", _if(IS, LOG) + '\n\t' + _if('_, err := jwt.Parse("x", kf); err != nil', DENY) + NEXT, OPEN),
+    "isOtherSide": ("", 'if raw == "x" {\n\t\t' + _if(IS, LOG) + "\n\t} else {\n\t\t" + DENYERR + "\n\t}" + NEXT, OPEN),
+    "isTwoOnly": ("", _if(IS, LOG) + "\n\t" + _if("errors.Is(err, http.ErrBodyNotAllowed)", DENY) + NEXT, OPEN),
+    "isSkips": ("", "skip := false\n\t" + _if(IS, "skip = true") + "\n\t" + _if("err != nil && !skip", DENY) + NEXT, OPEN),
+    # other ways to write the test
+    "isGroup": ("", _if('!(raw == "x" || ' + IS + ")", DENY) + NEXT, OPEN),
+    "isFalse": ("", _if(IS + " == false", DENY) + NEXT, OPEN),
+    "falseIs": ("", _if("false == " + IS, DENY) + NEXT, OPEN),
+    "isNotTrue": ("", _if(IS + " != true", DENY) + NEXT, OPEN),
+    "isTrue": ("", _if(IS + " == true", LOG) + NEXT, OPEN),
+    "isParen": ("", _if("errors.Is((err), http.ErrNoCookie)", LOG) + NEXT, OPEN),
+    "swIsGroup": ("", _sw("", ('case !(raw == "x" || ' + IS + ")", DENY)) + NEXT, OPEN),
+    "okIsInCall": ("", _if('lower(raw) == "x" && c.GetBool(lower(raw))', LOG) + "\n\t" + OKERR, DENIES),
+})
 HELPERS = """package main
 
 import "github.com/gin-gonic/gin"

@@ -12,18 +12,26 @@ import (
 
 // errSides: what a clause says about the error. in: its body runs with an error; after: when it does not match there
 // is one; clear: it matches only when there is none. pe is after for any error, not only a credential one.
-type errSides struct{ in, after, clear, pe bool }
+// isIn and isAfter are the same as in and after for an error that only an errors.Is speaks of; on names it.
+type errSides struct {
+	in, after, clear, pe bool
+	isIn, isAfter        bool
+	on                   map[string]bool
+}
 
 // cases runs the clauses of an expression or type switch. tag is the switched value (nil without one).
-func (a *analyzer) cases(states []state, body *ast.BlockStmt, tag ast.Expr, poison bool, fails func(*ast.CaseClause) bool) []state {
+func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag ast.Expr, poison bool, fails func(*ast.CaseClause) bool) []state {
 	type clause struct {
 		cc      *ast.CaseClause
 		body    []ast.Stmt
 		err, pe bool // an error is certain here
 		clear   bool
+		is      bool // ... only an errors.Is says so
+		later   bool // ... and a later test decides
 	}
 	var list []clause
 	var left errSides // what is known when no clause so far matched
+	left.on = map[string]bool{}
 	deflt := -1
 	for i, c := range body.List {
 		cc, ok := c.(*ast.CaseClause)
@@ -34,17 +42,26 @@ func (a *analyzer) cases(states []state, body *ast.BlockStmt, tag ast.Expr, pois
 		if cc.List == nil {
 			deflt = len(list)
 		} else {
-			s := a.clauseErr(tag, cc, body.Lbrace)
-			cl.err, cl.pe, cl.clear = s.in || left.after, left.pe, s.clear
-			left.after, left.pe = left.after || s.after, left.pe || s.pe
+			e := a.clauseErr(tag, cc, body.Lbrace)
+			cl.err, cl.pe, cl.clear = e.in || left.after, left.pe, e.clear
+			cl.is = e.isIn || left.isAfter
+			cl.later = a.allSettled(e.on, s, cl.body) && a.allSettled(left.on, s, cl.body)
+			left.after, left.pe, left.isAfter = left.after || e.after, left.pe || e.pe, left.isAfter || e.isAfter
+			if e.isAfter {
+				for n := range e.on {
+					left.on[n] = true
+				}
+			}
 		}
 		list = append(list, cl)
 	}
 	none := a.branchesX(states, poison)
 	if deflt >= 0 { // runs when no clause matches, wherever it is written
-		list[deflt].err, list[deflt].pe = left.after, left.pe
-	} else if left.after {
-		none = mapStates(none, func(q state) state { q.e = true; return q })
+		d := &list[deflt]
+		d.err, d.pe, d.is, d.later = left.after, left.pe, left.isAfter, a.allSettled(left.on, s, d.cc.Body)
+	} else {
+		rest := left.isAfter && !a.allSettled(left.on, s, nil)
+		none = mapStates(none, func(q state) state { q.e = q.e || left.after || (rest && !q.vf); return q })
 	}
 	out := noCase(none, deflt >= 0)
 	for _, cl := range list {
@@ -52,8 +69,11 @@ func (a *analyzer) cases(states []state, body *ast.BlockStmt, tag ast.Expr, pois
 		for _, st := range states {
 			in := st
 			in.pe = st.pe || (failed && !cl.clear)
-			in.e = st.e || (cl.err && !cl.clear)
+			is := cl.is && !(cl.err && !cl.clear) && !st.vf
+			in.e = st.e || (cl.err && !cl.clear) || (is && !cl.later)
+			in.ei = st.ei || (is && cl.later)
 			for _, q := range a.caseStates([]state{in}, poison, cl.body) {
+				q = leftBranch(q, st)
 				q.pe = st.pe
 				out = addState(out, q)
 			}
@@ -107,33 +127,22 @@ func (a *analyzer) clauseErr(tag ast.Expr, cc *ast.CaseClause, at token.Pos) (s 
 			}
 		}
 		is, isNot := false, false
-		for _, x := range a.errIs(text) {
+		for _, x := range a.errIs(e) {
 			if a.isErrVar(x.name, at, reads) {
 				is, isNot = is || !x.neg, isNot || x.neg
+				if s.on == nil {
+					s.on = map[string]bool{}
+				}
+				s.on[x.name] = true
 			}
 		}
+		s.isIn, s.isAfter = s.isIn || is, s.isAfter || isNot
 		or := strings.Contains(text, "||") || len(cc.List) > 1
-		s.in = s.in || ne || is || (eq && or)
-		s.after = s.after || eq || isNot || (ne && strings.Contains(text, "&&"))
+		s.in = s.in || ne || (eq && or)
+		s.after = s.after || eq || (ne && strings.Contains(text, "&&"))
 		s.clear = eq && !ne && !is && !isNot && !or && len(ms) == 1
 	}
 	return s
-}
-
-type errIsTest struct {
-	name string
-	neg  bool
-}
-
-// errIs lists each errors.Is(err, X) and errors.As(err, &x) in the text of a test: true only on an error.
-func (a *analyzer) errIs(text string) []errIsTest {
-	var out []errIsTest
-	for _, m := range errIsRE.FindAllStringSubmatch(text, -1) {
-		if defaultName(a.imports[m[2]]) == "errors" {
-			out = append(out, errIsTest{m[3], m[1] != ""})
-		}
-	}
-	return out
 }
 
 // errName: a switch is often on the credential or on what was looked up with it (switch scheme { ... },

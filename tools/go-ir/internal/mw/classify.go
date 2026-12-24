@@ -39,7 +39,6 @@ const scopedReason = "deny condition is conjunctive, path-scoped or inverted"
 var (
 	reqRE        = regexp.MustCompile(`Header|Cookie|Query|FormValue|PostForm|Authorization|BasicAuth|[Bb]earer|[Tt]oken|[Ss]ession|[Jj][Ww][Tt]|[Aa]pi[_-]?[Kk]ey`)
 	credRE       = regexp.MustCompile(`Authorization|\.Cookies?\(|BasicAuth\(`)
-	errIsRE      = regexp.MustCompile(`(!\s*\(*)?\b(\w+)\.(?:Is|As)\(\s*([A-Za-z_]\w*)\s*,`)
 	nilCmpRE     = regexp.MustCompile(`\b([A-Za-z_]\w*)\s*(!=|==)\s*nil`)
 	credFixedRE  = regexp.MustCompile(`Authorization|\.Cookies?\(|BasicAuth\(|[Bb]earer`)
 	credAccessRE = regexp.MustCompile(`(?:Header\.(?:Get|Values)|GetHeader|Query\(\)\.Get|Query|Form\.Get|FormValue|PostForm|Cookie|Param|` +
@@ -181,18 +180,20 @@ type posVal struct {
 // one that called a local closure or stored method value that aborts. pe: the innermost branch tests an error (any
 // error, not only a credential one). eb: inside the branch of a lookup error (or past an if whose other side left);
 // ms: a call in such a branch may have stopped the chain, so nothing further on this path is proven (see stop.go).
+// ei: in a branch of errors.Is on an error that a later test decides (see settled).
+// vf: past an "if err != nil" on a credential error that always denied.
 // br: a break was run, the rest of the body of this switch, select or loop is skipped.
 type state struct {
-	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br bool
+	n, d, g, c, e, db, dc, de, u, w, wc, we, ic, x, k, row, drow, wrow, h, hr, ab, ca, pe, eb, ms, br, ei, vf bool
 }
 
 func (q state) apply(nx, dn, un, wr bool) state {
 	if wr && !q.w {
-		q.w, q.wc, q.we, q.wrow = true, q.c, q.e, q.row
+		q.w, q.wc, q.we, q.wrow = true, q.c, q.e || q.ei, q.row
 	}
 	if dn && !q.n {
 		if !q.db {
-			q.dc, q.de, q.drow = q.c, q.e, q.row
+			q.dc, q.de, q.drow = q.c, q.e || q.ei, q.row
 		}
 		q.db = true
 	}
@@ -215,6 +216,8 @@ type analyzer struct {
 	fd      *fileData
 	info    *types.Info
 	imports map[string]string
+	// work is the function whose body is walked: the middleware, or the literal a factory returns.
+	work    ast.Node
 
 	proofOnly bool // set by mayStop: the standard library, which cannot abort gin, may get the context
 	holders   map[string]bool // variables made from the gin context, read once (see heldNames)
@@ -1073,7 +1076,7 @@ func (a *analyzer) isErrVar(name string, pos token.Pos, reads bool) bool {
 // "pres" when it is true on a present or valid one, "" when not known.
 func (a *analyzer) leafPolarity(e ast.Expr, reads bool) string {
 	if call, ok := e.(*ast.CallExpr); ok {
-		for _, x := range a.errIs(a.fd.text(call)) {
+		for _, x := range a.errIs(call) {
 			if a.isErrVar(x.name, call.Pos(), reads) {
 				return "abs"
 			}
@@ -1170,11 +1173,11 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 			}
 		}
 		states = a.handed(states, heads...)
-		return a.cases(states, x.Body, x.Tag, !a.switchClean(x), func(cc *ast.CaseClause) bool { return a.caseFails(x, cc) })
+		return a.cases(x, states, x.Body, x.Tag, !a.switchClean(x), func(cc *ast.CaseClause) bool { return a.caseFails(x, cc) })
 	case *ast.TypeSwitchStmt:
 		a.header(x.Init, x.Assign)
 		states = a.handed(states, x.Init, x.Assign)
-		return a.cases(states, x.Body, typeSwitchOperand(x), true, func(*ast.CaseClause) bool { return false })
+		return a.cases(x, states, x.Body, typeSwitchOperand(x), true, func(*ast.CaseClause) bool { return false })
 	case *ast.SelectStmt:
 		for _, c := range x.Body.List {
 			if cc, ok := c.(*ast.CommClause); ok && cc.Comm != nil {
@@ -1204,6 +1207,7 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 				}
 			}
 			a.noteExit(q)
+			q.e = q.e || q.ei
 			a.exits = append(a.exits, q)
 			a.exitAt = append(a.exitAt, x.Pos())
 		}
@@ -1339,7 +1343,7 @@ func (a *analyzer) caseFails(s *ast.SwitchStmt, cc *ast.CaseClause) bool {
 				return true
 			}
 		}
-		for _, x := range a.errIs(a.fd.text(e)) {
+		for _, x := range a.errIs(e) {
 			if !x.neg && strings.Contains(strings.ToLower(x.name), "err") {
 				return true
 			}
@@ -1650,14 +1654,26 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	}
 	errCons := hasNe || (hasEq && mixed)
 	errOther := hasEq || (hasNe && mixed)
-	for _, x := range a.errIs(ctext) { // never a proof: another error may be denied elsewhere
+	isCons, isOther := false, false // an error only an errors.Is speaks of: never a proof
+	on := map[string]bool{}
+	for _, x := range a.errIs(s.Cond) {
 		if strings.Contains(strings.ToLower(x.name), "err") {
 			peNe, peEq = peNe || !x.neg, peEq || x.neg
 		}
 		if a.isErrVar(x.name, s.Cond.Pos(), reads) {
-			errCons, errOther = errCons || !x.neg, errOther || x.neg
+			isCons, isOther = isCons || !x.neg, isOther || x.neg
+			on[x.name] = true
 		}
 	}
+	isCons, isOther = isCons && !errCons, isOther && !errOther
+	var altStmts []ast.Stmt
+	if b, ok := s.Else.(*ast.BlockStmt); ok {
+		altStmts = b.List
+	} else if s.Else != nil {
+		altStmts = []ast.Stmt{s.Else}
+	}
+	laterCons := isCons && a.allSettled(on, s, s.Body.List)
+	laterOther := isOther && a.allSettled(on, s, altStmts)
 	rowCons := hasNe && neRow && !(hasEq && mixed)
 	rowOther := hasEq && eqRow && !(hasNe && mixed)
 	allCred, absCons, absElse := a.condInfo(s.Cond, reads)
@@ -1671,21 +1687,33 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		base := st
 		base.g, base.c, base.x = st.g || reads, st.c || creds, st.x || !allCred
 		ci := base
-		ci.e, ci.ic = st.e || errCons, allCred && absCons
+		isC, isO := isCons && !st.vf, isOther && !st.vf
+		ci.e, ci.ic = st.e || errCons || (isC && !laterCons), allCred && absCons
+		ci.ei = st.ei || (isC && laterCons)
 		ci.row = rowCons && !st.x && !st.ms // the proof lives in, or directly after, the if that tests the error
 		ci.eb = st.eb || ci.row
 		io := base
 		ci.ab, io.ab = st.ab || abCons, st.ab || abOther
 		ci.pe, io.pe = peNe, peEq
+		exits := len(a.exits)
 		cons := a.block(s.Body.List, []state{ci})
-		io.e, io.ic = st.e || errOther, allCred && absElse
+		if hasNe && !mixed && len(cons) == 0 && len(a.exits) > exits {
+			// the other side of a plain err != nil that always denied: the credential was checked
+			io.vf = true
+			for _, q := range a.exits[exits:] {
+				io.vf = io.vf && q.d && !q.n
+			}
+			io.vf = io.vf || st.vf
+		}
+		io.e, io.ic = st.e || errOther || (isO && !laterOther), allCred && absElse
+		io.ei = st.ei || (isO && laterOther)
 		io.row = rowOther && !st.x && !st.ms
 		io.eb = st.eb || io.row
 		var other []state
 		switch alt := s.Else.(type) {
 		case nil:
 			o := st
-			o.e = st.e || errOther
+			o.e, o.ei, o.vf = io.e, io.ei, io.vf
 			o.ab = st.ab || abOther
 			o.row, o.eb = io.row, io.eb
 			other = []state{o}
@@ -1697,6 +1725,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		// when one side never leaves the if, the rest of the block belongs to the other side
 		for _, side := range []struct{ in, alt []state }{{cons, other}, {other, cons}} {
 			for _, q := range side.in {
+				q = leftBranch(q, st)
 				q.ic, q.x, q.pe = st.ic, st.x, st.pe
 				q.eb = st.eb || (q.eb && len(side.alt) == 0)
 				out = addState(out, q)
@@ -1742,6 +1771,7 @@ func (a *analyzer) analyze(middleware bool) analysis {
 			}
 		}
 	}
+	a.work = work
 	an.nextFound = hasNext(a, work)
 	implicitNext := a.fw == "gin" && middleware // fiber stops without c.Next()
 	a.minKind = 1
