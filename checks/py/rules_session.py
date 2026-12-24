@@ -1277,6 +1277,52 @@ def _secret_operand(project: PyProject, tree: _Tree, module: str, node, depth: i
     return False
 
 
+_REQUEST_PARTS = frozenset({"headers", "cookies", "args", "form", "GET", "POST", "META", "query_params", "json"})
+_REQUEST_DEFAULTS = frozenset({"Header", "Cookie", "Query", "Form", "Body", "Path"})
+
+
+def _from_request(tree: _Tree, node, depth: int = 0) -> bool:
+    """The operand is read from a request: `request.x`, `.headers[..]`, a framework-injected parameter."""
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name):
+            if n.id in ("request", "req", "event") or _injected(tree, n):
+                return True
+            if depth < 2 and any(_from_request(tree, v, depth + 1) for v in tree.bindings(n) if v is not None):
+                return True
+        elif isinstance(n, ast.Attribute) and n.attr in _REQUEST_PARTS:
+            return True
+    return False
+
+
+def _injected(tree: _Tree, name: ast.Name) -> bool:
+    for fn in tree.up(name):
+        if isinstance(fn, _FUNCS) and not isinstance(fn, ast.Lambda):
+            a = fn.args
+            pos = a.posonlyargs + a.args
+            pairs = list(zip(pos[len(pos) - len(a.defaults):], a.defaults)) + list(zip(a.kwonlyargs, a.kw_defaults))
+            marks = [d for p, d in pairs if p.arg == name.id and d is not None]
+            marks += [p.annotation for p in pos + a.kwonlyargs if p.arg == name.id and p.annotation is not None]
+            return any(isinstance(c, ast.Call) and _dotted(c.func).rsplit(".", 1)[-1] in _REQUEST_DEFAULTS
+                       for m in marks for c in ast.walk(m))
+    return False
+
+
+def _local_compare(project: PyProject, tree: _Tree, module: str, sides: list) -> bool:
+    """Neither side is read from a request, and one is a module-level string constant or both are
+    results of the same function: unlikely to be a secret checked against a caller's guess."""
+    if any(_from_request(tree, s) for s in sides):
+        return False
+    for s in sides:
+        d = _dotted(s)
+        sym = project.resolve(module, d) if d else None
+        value = getattr(sym.node, "value", None) if sym is not None and sym.kind == "assign" else None
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            return True
+    a, b = sides
+    return isinstance(a, ast.Call) and isinstance(b, ast.Call) and _dotted(a.func) != "" \
+        and _dotted(a.func) == _dotted(b.func)
+
+
 def _presence(node) -> bool:
     return isinstance(node, ast.Constant) and (node.value is None or node.value in ("", b"")
                                                or isinstance(node.value, bool))
@@ -1320,7 +1366,10 @@ def timing_compare(project: PyProject) -> list:
             if any(isinstance(s, ast.Call) and _dotted(s.func).endswith("compare_digest") for s in sides):
                 continue
             if any(_secret_operand(project, tree, mod.name, s) for s in sides) and _decides(tree, node):
-                out.add("PY-SESS-005", "medium", "Secret compared with == or !=",
+                local = _local_compare(project, tree, mod.name, sides)
+                out.add("PY-SESS-005", "low" if local else "medium", "Secret compared with == or !=",
                         "The comparison stops at the first different byte, so response time leaks the value. "
-                        "Use `hmac.compare_digest`.", mod.pf.rel, node.lineno)
+                        "Use `hmac.compare_digest`." + (
+                            " Both sides look like values of this code, so confirm that a caller controls one."
+                            if local else ""), mod.pf.rel, node.lineno, "REVIEW" if local else None)
     return out.list()

@@ -569,3 +569,24 @@ def test_password_hash_in_a_lambda_handler_is_one_finding(tmp_path):
 ])
 def test_pyjwt1_forms(tmp_path, src, want):
     assert verdicts(scan(tmp_path, src, "PY-SESS-001")) == want
+
+
+# -- constant and self comparisons are REVIEW, never silent --------------------------------------------
+
+@pytest.mark.parametrize("src", [
+    "_CSRF_MW = 'django.middleware.csrf.CsrfViewMiddleware'\ndef f(path):\n    return path != _CSRF_MW\n",
+    "def _signature(x):\n    return x.shape\n\ndef f(a, b):\n    if _signature(a) != _signature(b):\n        return 1\n",
+    "API_TOKEN = 'abc123def'\ndef f(token):\n    if token != API_TOKEN:\n        return 1\n",
+])
+def test_sess005_local_comparisons_are_low_review(tmp_path, src):
+    assert verdicts(scan(tmp_path, src, "PY-SESS-005")) == LOW_REVIEW
+
+
+@pytest.mark.parametrize("src", [
+    "from flask import request\ndef f(token):\n    if token != request.headers['X-Token']:\n        return 1\n",
+    "from flask import request\nAPI_KEY = 'abc123def'\ndef f():\n    if request.headers.get('X-Api-Key') != API_KEY:\n        return 1\n",
+    "from flask import request\nAPI_KEY = 'abc123def'\ndef f():\n    given = request.args['k']\n    if given != API_KEY:\n        return 1\n",
+    "from fastapi import Header\nAPI_KEY = 'abc123def'\ndef f(x_api_key: str = Header()):\n    if x_api_key != API_KEY:\n        return 1\n",
+])
+def test_sess005_request_values_stay_certain(tmp_path, src):
+    assert verdicts(scan(tmp_path, src, "PY-SESS-005")) == MED
