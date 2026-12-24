@@ -1101,3 +1101,152 @@ def test_named_login_column_on_an_identity_model_stays_clean(tmp_path, load):
     _clean(tmp_path, "flask", _flask(f"{load}\nreturn jsonify(ok=bool(u))", path="/login/<email>",
                                      params="email", decorator="",
                                      extra="from models import User\nfrom sqlalchemy import func\n"))
+
+
+# -- fix round 2: a check behind every return of a callee covers its callers (P60) --
+
+
+def _checked_dependency(dep, params="account_id: int, a=Depends(valid_account)", path="/a/{account_id}",
+                        use="return {'n': a.name}", head=""):
+    files = _fastapi(use, params=params, path=path,
+                     extra="from fastapi import Header\nimport jwt\nimport logging\nfrom fastapi.security import "
+                           "OAuth2PasswordBearer\nfrom models import User, Account\n"
+                           "oauth2 = OAuth2PasswordBearer('t')\nlog = logging.getLogger()\n" + head + dep)
+    files["models.py"] = _MODELS + "class Account:\n    pass\n"
+    return files
+
+
+def _dep(body, params="account_id: int, user=Depends(get_current_user), s=Depends(get_db)"):
+    return f"def valid_account({params}):\n" + "".join(f"    {line}\n" for line in body.splitlines())
+
+
+_A = "a = s.get(Account, account_id)\n"
+_DENY = "    raise HTTPException(403)\n"
+
+
+@pytest.mark.parametrize("body", [
+    _A + "if a is None:\n    raise HTTPException(404)\nif a.owner_id != user.id:\n" + _DENY + "return a",
+    _A + "if a is None or a.owner_id != user.id:\n" + _DENY + "return a",
+    _A + "if a.owner_id == user.id:\n    return a\nraise HTTPException(403)",
+    "a = s.query(Account).filter(Account.id == account_id, Account.owner_id == user.id).first()\n"
+    "if a is None:\n" + _DENY + "return a",
+], ids=["two_checks", "one_check", "allow", "scoped"])
+def test_check_inside_a_dependency_covers_the_route(tmp_path, body):
+    _clean(tmp_path, "fastapi", _checked_dependency(_dep(body)))
+
+
+def test_check_inside_a_helper_covers_the_route(tmp_path):
+    helper = ("def owned(s, account_id, user):\n    a = s.get(Account, account_id)\n"
+              "    if a.owner_id != user.id:\n        raise HTTPException(403)\n    return a\n")
+    _clean(tmp_path, "fastapi", _checked_dependency(
+        helper, params="account_id: int", use="a = owned(s, account_id, user)\nreturn {'n': a.name}"))
+
+
+def test_check_around_a_loading_helper_covers_the_route(tmp_path):
+    _clean(tmp_path, "fastapi", _checked_dependency(_dep(
+        "a = fetch(s, account_id)\nif a.owner_id != user.id:\n" + _DENY + "return a"),
+        head="def fetch(s, i):\n    return s.get(Account, i)\n"))
+
+
+@pytest.mark.parametrize("body", [
+    _A + "if account_id > 10:\n    return a\nif a.owner_id != user.id:\n" + _DENY + "return a",
+    _A + "if a.owner_id != user.id:\n    log.warning('x')\nreturn a",
+    _A + "s.delete(a)\nif a.owner_id != user.id:\n" + _DENY + "return a",
+], ids=["unchecked_return", "only_logs", "write_before"])
+def test_dependency_with_an_unchecked_path_is_reported(tmp_path, body):
+    _flags(tmp_path, "fastapi", _checked_dependency(_dep(body)))
+
+
+def test_a_second_unchecked_caller_of_the_loading_helper_is_reported(tmp_path):
+    _flags(tmp_path, "fastapi", _checked_dependency(_dep(
+        "a = fetch(s, account_id)\nif a.owner_id != user.id:\n" + _DENY + "return a"),
+        head="def fetch(s, i):\n    return s.get(Account, i)\n",
+        params="account_id: int, other: int, a=Depends(valid_account), s2=Depends(get_db)",
+        use="b = fetch(s2, other)\nreturn {'n': b.name}"))
+
+
+# -- fix round 2: a check against a verified claim (P57) --------------------------
+
+_TOKEN = "x_account_id: int = Header(...), token: str = Depends(oauth2), s=Depends(get_db)"
+_CLAIMS = "claims = jwt.decode(token, 'k', algorithms=['HS256'])\n"
+_LOADX = "a = s.get(Account, x_account_id)\n"
+
+
+def _claim_dependency(body, head=""):
+    return _checked_dependency(_dep(body, _TOKEN), params="page: int = 0, a=Depends(valid_account)",
+                               path="/billing", head=head)
+
+
+@pytest.mark.parametrize("body", [
+    _CLAIMS + _LOADX + "if a is None or a.owner_id != claims['sub']:\n" + _DENY + "return a",
+    _CLAIMS + _LOADX + "if a.id not in claims['accounts']:\n" + _DENY + "return a",
+    _CLAIMS + _LOADX + "sub = int(claims.get('sub'))\nif a.owner_id != sub:\n" + _DENY + "return a",
+    _CLAIMS + _LOADX + "if a.owner_id != claims['sub'] and not claims['admin']:\n" + _DENY + "return a",
+    _CLAIMS + "if x_account_id != claims['account_id']:\n" + _DENY + _LOADX + "return a",
+    _CLAIMS + _LOADX + "if x_account_id not in claims['accounts']:\n" + _DENY + "return a",
+    _CLAIMS + _LOADX + "if a.owner_id != claims['sub']:\n    return None\nreturn a",
+    "a = s.query(Account).filter(Account.id == x_account_id, Account.owner_id == " +
+    "jwt.decode(token, 'k', algorithms=['HS256'])['sub']).first()\nif a is None:\n" + _DENY + "return a",
+], ids=["object", "membership", "converted", "claim_bypass", "id_before", "id_after", "reject_none",
+        "scoped"])
+def test_dependency_check_against_a_verified_claim_is_clean(tmp_path, body):
+    _clean(tmp_path, "fastapi", _claim_dependency(body))
+
+
+@pytest.mark.parametrize("body", [
+    _CLAIMS + _LOADX + "if a.owner_id != claims['sub']:\n    log.warning('mismatch')\nreturn a",
+    _CLAIMS + _LOADX + "if a.owner_id != x_owner:\n" + _DENY + "return a",
+    "claims = jwt.decode(token, verify=False)\n" + _LOADX + "if a.owner_id != claims['sub']:\n" + _DENY +
+    "return a",
+    _CLAIMS + "claims['sub'] = x_owner\n" + _LOADX + "if a.owner_id != claims['sub']:\n" + _DENY + "return a",
+    _CLAIMS + _LOADX + "if a.owner_id != (x_owner or claims['sub']):\n" + _DENY + "return a",
+    _CLAIMS + _LOADX + "if x_owner != claims['sub']:\n" + _DENY + "return a",
+    _CLAIMS + _LOADX + "if x_account_id == claims['account_id']:\n" + _DENY + "return a",
+], ids=["only_logs", "client_value", "unverified", "overwritten", "or_client", "other_header",
+        "wrong_polarity"])
+def test_dependency_check_that_proves_nothing_is_reported(tmp_path, body):
+    files = _claim_dependency(body)
+    files["main.py"] = files["main.py"].replace("def valid_account(", "def valid_account(x_owner: str = "
+                                                "Header(None), ", 1)
+    found = _authz(_check(tmp_path, "fastapi", files))
+    assert len(found) == 1 and found[0].severity in ("medium", "low"), found
+
+
+@pytest.mark.parametrize("body", [
+    _CLAIMS + _LOADX + "if a.owner_id != normalize(claims['sub']):\n" + _DENY + "return a",
+    _CLAIMS + _LOADX + "ensure(a, claims)\nreturn a",
+    _CLAIMS + _LOADX + "if not may(a, claims):\n" + _DENY + "return a",
+    _CLAIMS + _LOADX + "if a.owner_id != claims.sub_of(x_account_id):\n" + _DENY + "return a",
+], ids=["transformed", "raising_helper", "bool_helper", "method"])
+def test_unreadable_claim_check_is_review(tmp_path, body):
+    _flags(tmp_path, "fastapi", _claim_dependency(body, head="from acl import normalize, ensure, may\n"),
+           "low", "REVIEW")
+
+
+# -- fix round 2: a filter equal to an owned parent (P60) -------------------------
+
+
+@pytest.mark.parametrize("parent", _PARENTS.values(), ids=_PARENTS)
+@pytest.mark.parametrize("load", [
+    "item = Item.objects.get(pk=item_id, order=order)",
+    "item = get_object_or_404(Item, pk=item_id, order=order)",
+    "item = Item.objects.filter(pk=item_id, order_id=order.id).first()",
+    "item = Item.objects.filter(pk=item_id).filter(order=order.pk).first()",
+], ids=["object", "shortcut", "id", "pk"])
+def test_filter_by_an_owned_parent_is_owned(tmp_path, parent, load):
+    _clean(tmp_path, "django", _child(parent + load + "\nreturn JsonResponse(item.data)"))
+
+
+@pytest.mark.parametrize("body", [
+    "order = get_object_or_404(Order, pk=order_id)\nitem = Item.objects.get(pk=item_id, order=order)\n",
+    _PARENTS["scoped_parent"] + "item = Item.objects.get(pk=item_id, shop_id=order.shop_id)\n",
+    _PARENTS["scoped_parent"] + "item = Item.objects.get(pk=item_id, created_by=order.id)\n",
+    _PARENTS["scoped_parent"] + "item = Item.objects.exclude(order=order).get(pk=item_id)\n",
+    _PARENTS["scoped_parent"] + "item = Item.objects.get(Q(pk=item_id) | Q(order=order))\n",
+    "item = Item.objects.get(pk=item_id, order=order_id)\n",
+], ids=["unowned_parent", "shared_field", "unrelated_column", "excluded", "or", "client_id"])
+def test_filter_that_is_not_an_owned_parent_is_reported(tmp_path, body):
+    files = _child(body + "return JsonResponse(item.data)")
+    line = 1 + next(i for i, text in enumerate(files["views.py"].splitlines()) if "item = " in text)
+    f = _check(tmp_path, "django", files)
+    assert line in [x.line for x in _authz(f)], [(x.line, x.title) for x in _authz(f)]

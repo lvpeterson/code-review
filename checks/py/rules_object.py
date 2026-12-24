@@ -361,15 +361,26 @@ class _Ctx:
         else:
             return None
         left, right = test.left, test.comparators[0]
+        unread = False
         for obj, user in ((left, right), (right, left)):
             om, um = self.marks(obj), self.marks(user)
-            if OBJ not in om or OBJ in um or REQ in um:
+            if OBJ not in om and not self.is_key(obj, user):
                 continue
-            if USER in um:
-                return YES if self.stable(obj) else MAYBE
-            if UNSURE in um:
-                return MAYBE
-        return None
+            if OBJ not in um and REQ not in um:
+                if USER in um:
+                    return YES if self.stable(obj) else MAYBE
+                if UNSURE in um:
+                    return MAYBE
+            unread = unread or self.touches_claim(user)
+        return MAYBE if unread else None
+
+    def is_key(self, node, other) -> bool:
+        """`node` is the client's id this load is keyed by, and `other` a verified claim."""
+        return False
+
+    def touches_claim(self, node) -> bool:
+        """`node` is computed from a verified claim in a way that is not followed."""
+        return False
 
     def both(self, call: ast.Call) -> bool:
         """The call is given the object and the user."""
@@ -564,8 +575,17 @@ class _FlowCtx(_Ctx):
         self.run, self.frame = run, frame
 
     def marks(self, node) -> frozenset:
+        if self.run.claim(self.frame, node, set()):
+            return frozenset({USER})
         got = self.run.marks(self.frame, node)
         return frozenset(OBJ if m == self.run.mark else m for m in got if m in (USER, UNSURE, REQ, self.run.mark))
+
+    def is_key(self, node, other) -> bool:
+        return ast.dump(node) in self.run.load_keys().get(id(self.frame), ()) \
+            and self.run.claim(self.frame, other, set())
+
+    def touches_claim(self, node) -> bool:
+        return any(isinstance(n, ast.Name) and self.run.claim(self.frame, n, set()) for n in ast.walk(node))
 
     def helper(self, call: ast.Call) -> list:
         return [self.run.ctx(f) for f in self.run.children.get((id(self.frame), id(call)), ())
@@ -623,6 +643,7 @@ class _Run:
         self._marks: dict = {}
         self.mark = ""
         self._ctxs: dict = {}
+        self._keys: dict = {}  # load mark -> `load_keys`
         self.guarded: dict = {}  # load site number -> frame id -> nodes behind a check on it
         self.read_open = self.perm_unsure = False  # a permission that lets every object be read
         self._judging: set = set()  # load sites whose verdict is being worked out (cycle guard)
@@ -644,6 +665,113 @@ class _Run:
     def _qualify(self, frame, call: ast.Call) -> str:
         name = dotted(call.func)
         return self.project.qualify(frame.fn.module, name) if name else ""
+
+    # -- verified claims (P57) -------------------------------------------------
+
+    def claim(self, frame, node, seen: set) -> bool:
+        """`node` is what a verifier returned, or is read from it: nothing the client can choose."""
+        node = _strip_await(node)
+        if isinstance(node, ast.Name):
+            key = (id(frame), node.id)
+            if key in seen:
+                return True
+            seen.add(key)
+            args = getattr(frame.fn.node, "args", None)
+            if args is None or any(_changes(n, node.id) for n in ast.walk(frame.fn.node)):
+                return False
+            binds = [v for _s, v in _bindings_of(_shape(self.project, frame.fn.node), node.id)
+                     if not isinstance(v, ast.Constant)]
+            if node.id in {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}:
+                return not binds and self._claim_param(frame, node.id, seen)
+            return bool(binds) and all(v is not None and self.claim(frame, v, seen) for v in binds)
+        if isinstance(node, ast.Attribute):
+            return self.claim(frame, node.value, seen)
+        if isinstance(node, ast.Subscript):
+            return isinstance(node.slice, ast.Constant) and self.claim(frame, node.value, seen)
+        if not isinstance(node, ast.Call):
+            return False
+        leaf, func = _leaf(node), node.func
+        if pyauth._is_unverified(node) or "unverified" in leaf.lower():
+            return False
+        kids = [k for k in self.children.get((id(frame), id(node)), ())
+                if isinstance(k.fn.node, _FUNC) and k.fn.node.name != "__init__"]
+        if pyauth._VERIFY_LEAF.match(leaf) or self._qualify(frame, node) in pyauth._VERIFY_QUALIFIED:
+            if not kids or all(_verifies(k.fn.node) for k in kids):
+                return True
+        parts = [*node.args, *(k.value for k in node.keywords)]
+        if leaf == "get" and isinstance(func, ast.Attribute) and node.args:
+            return isinstance(node.args[0], ast.Constant) and self.claim(frame, func.value, seen) \
+                and all(isinstance(a, ast.Constant) or self.claim(frame, a, seen) for a in parts[1:])
+        if kids:
+            return all(self._claim_returns(k, seen) for k in kids)
+        model = leaf[:1].isupper() and self.flow.engine._is_model(frame, func)
+        return (leaf in _CASTS or model) and bool(parts) and all(self.claim(frame, a, seen) for a in parts)
+
+    def _claim_returns(self, frame, seen: set) -> bool:
+        key = (id(frame), None)
+        if key in seen:
+            return True
+        seen.add(key)
+        fn = frame.fn.node
+        shape = _shape(self.project, fn)
+        values = [n.value for n in ast.walk(fn) if isinstance(n, (ast.Return, ast.Yield)) and shape.own(n)
+                  and n.value is not None and not isinstance(n.value, ast.Constant)]
+        return bool(values) and all(self.claim(frame, v, seen) for v in values)
+
+    def _claim_param(self, frame, name: str, seen: set) -> bool:
+        if frame.call is None or frame.caller is None:
+            return False
+        if not pyentry._is_depends(frame.call):
+            passed = _passed(frame, name)
+            return bool(passed) and all(self.claim(frame.caller, v, seen) for v in passed)
+        calls = _dependency_calls(self.project, frame.fn, name)
+        kids = [self.children.get((id(frame), id(c)), ()) for c in calls]
+        return bool(kids) and all(group and all(self._claim_returns(k, seen) for k in group) for group in kids)
+
+    def load_keys(self) -> dict:
+        """frame id -> the client values the current load is keyed by (as AST dumps), in its own
+        frame and in the callers that passed them in."""
+        hit = self._keys.get(self.mark)
+        if hit is not None:
+            return hit
+        out = self._keys[self.mark] = {}
+        site = next((s for s in self.flow.loads if f"load:{s.id}" == self.mark), None)
+        if site is None or site.implicit or not isinstance(site.node, ast.Call):
+            return out
+        top = self.chain_top(_shape(self.project, site.frame.fn.node), site.node)
+        nodes = list(ast.walk(top))
+        if any(isinstance(n, ast.Call) and _leaf(n) in ("or_", "not_", "exclude", "union")
+               or isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr) for n in nodes):
+            return out
+        exprs: list = []
+        for call in nodes:
+            if not isinstance(call, ast.Call) or _leaf(call) not in _CONDITION_STEPS:
+                continue
+            for _column, v in self._key_values(call):
+                if isinstance(v, ast.Compare):
+                    if len(v.ops) == 1 and isinstance(v.ops[0], ast.Eq):
+                        exprs += [v.left, v.comparators[0]]
+                else:
+                    exprs.append(v)
+        frame = site.frame
+        while exprs and frame is not None:
+            up: list = []
+            args = frame.fn.node.args
+            params = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}
+            for e in exprs:
+                if isinstance(e, ast.Call) and _leaf(e) in _CASTS and len(e.args) == 1:
+                    e = e.args[0]
+                if REQ not in self.marks(frame, e):
+                    continue
+                if isinstance(e, ast.Name):
+                    bound = len(_bindings_of(_shape(self.project, frame.fn.node), e.id)) + (e.id in params)
+                    if bound > 1 or any(_changes(n, e.id) for n in ast.walk(frame.fn.node)):
+                        continue
+                    if e.id in params and frame.call is not None and not pyentry._is_depends(frame.call):
+                        up += _passed(frame, e.id)
+                out.setdefault(id(frame), set()).add(ast.dump(e))
+            exprs, frame = up, frame.caller
+        return out
 
     # -- form 1: scoped queries ------------------------------------------------
 
@@ -983,22 +1111,39 @@ class _Run:
         def covered(frame, node) -> bool:
             return _behind(owned, frame, node)
 
-        bare = False  # some use of the object is not behind a check
+        bare: list = []  # frames where some use of the object is not behind a check
+        returns: dict = {}  # frame id -> whether each return of the object is behind one
         for f in frames:
             for use, node in self._uses(f, site):
                 if use == "pass" and self.ctx(f).both(node) and not self.ctx(f).external(node) \
                         and not self.children.get((id(f), id(node))):
                     unsure = unsure or not covered(f, node)
+                if use == "return":
+                    returns[id(f)] = returns.get(id(f), True) and covered(f, node)
                 if covered(f, node):
                     continue
                 if use == "return" and f.caller is not None:
                     continue
                 if use == "pass" and self.children.get((id(f), id(node))):
                     continue
-                bare = True
+                bare.append(f)
+        seal = self._seal(site, owned, returns)
+        if seal is not None:  # outside it, the object is only what it returned: already checked
+            bare = [f for f in bare if _within(f, seal)]
         if any(owned.values()) and not bare:
             return OWNED
         return UNCLEAR if unsure else UNOWNED
+
+    def _seal(self, site, owned: dict, returns: dict):
+        """The innermost frame, from the load's up to the route's, that has a check and returns
+        the object only behind it."""
+        frame = site.frame
+        while frame is not None and frame.caller is not None:
+            if returns.get(id(frame)) and owned.get(id(frame)):
+                again = any(f.fn.node is site.frame.fn.node and not _within(f, frame) for f in self.flow.frames)
+                return None if again else frame
+            frame = frame.caller
+        return None
 
     def _uses(self, frame, site) -> list:
         """(kind, node) for every place where the object leaves, changes or is passed on."""
@@ -1286,7 +1431,7 @@ class _Run:
             if got == YES:
                 return OWNED
             results.append(got or (MAYBE if self._added_later(frame, shape, top) else None))
-            if self._from_owned(site, top):
+            if self._from_owned(site, top) or self._pinned(site, top):
                 return OWNED
             self.mark = f"load:{site.id}"
         got = self.checked(site)
@@ -1318,6 +1463,12 @@ class _Run:
         # One relation only: further hops can lead back out to other users' rows.
         if len(attrs) != 1 or attrs[0] in _UNSCOPING_ATTRS or models:
             return False
+        return self._owned_object(site, cur)
+
+    def _owned_object(self, site, cur) -> bool:
+        """`cur` is another load, shown to be the user's before `site` runs."""
+        frame = site.frame
+        self.mark = f"load:{site.id}"
         marks = {m for m in self.marks(frame, cur) if m.startswith("load:")} - {f"load:{site.id}"}
         parents = [s for s in self.flow.loads if f"load:{s.id}" in marks]
         if not marks or len(parents) != len(marks):
@@ -1334,6 +1485,73 @@ class _Run:
             return True
         finally:
             self._judging.discard(site.id)
+
+    def _equalities(self, frame, node):
+        """(column, value) for each equality AND-ed into one condition."""
+        if isinstance(node, ast.Compare):
+            if len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
+                sides = (node.left, node.comparators[0])
+                for column, value in (sides, sides[::-1]):
+                    if isinstance(column, ast.Attribute) and self.flow.engine._is_model(frame, column.value):
+                        yield column.attr, value
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
+            yield from self._equalities(frame, node.left)
+            yield from self._equalities(frame, node.right)
+        elif isinstance(node, ast.Call) and _leaf(node) in ("and_", "Q"):
+            for a in node.args:
+                yield from self._equalities(frame, a)
+            for k in node.keywords:
+                if k.arg:
+                    yield k.arg, k.value
+
+    def _pinned(self, site, top) -> bool:
+        """The load's own query also requires a verified claim, or an owned parent:
+        `filter(Order.owner == claims['sub'])`, `get(pk=pk, order=order)`."""
+        frame = site.frame
+        calls = [n for n in ast.walk(top) if isinstance(n, ast.Call)]
+        if any(_leaf(c) == "union" for c in calls):
+            return False
+        spine, cur = [], _strip_await(top)
+        while isinstance(cur, (ast.Call, ast.Attribute, ast.Subscript, ast.Await)):
+            if isinstance(cur, ast.Call):
+                spine.append(cur)
+                if _leaf(cur) in ("get_object_or_404", "scalar", "scalars", "execute") and cur.args:
+                    spine += [n for n in ast.walk(cur.args[0]) if isinstance(n, ast.Call)]
+                cur = cur.func
+            else:
+                cur = cur.value
+        # A query kept and built on in a later statement is judged by the rules for scoping alone.
+        shape = _shape(self.project, frame.fn.node)
+        st = shape.statement(top)
+        names = {t.id for t in st.targets if isinstance(t, ast.Name)} \
+            if isinstance(st, ast.Assign) and st.value is top else set()
+        extended = any(isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in names
+                       and isinstance(shape.parent.get(id(n)), ast.Call) and n.attr in _CONDITION_STEPS
+                       for n in ast.walk(frame.fn.node))
+        for call in spine:
+            if _leaf(call) not in _CONDITION_STEPS:
+                continue
+            pairs = [(k.arg, k.value) for k in call.keywords if k.arg and k.arg not in _NOT_KEY_KW]
+            pairs += [p for a in call.args for p in self._equalities(frame, a)]
+            for column, value in pairs:
+                if not extended and self.claim(frame, value, set()) or self._parent_key(site, column, value):
+                    return True
+        return False
+
+    def _parent_key(self, site, column: str, value) -> bool:
+        """`order=order` or `order_id=order.id`, where `order` is the user's."""
+        if isinstance(value, ast.Attribute) and value.attr in ("id", "pk"):
+            value = value.value
+        if not isinstance(value, ast.Name):
+            return False
+        name = re.sub(r"_{1,2}(id|pk)$", "", column)
+        self.mark = f"load:{site.id}"
+        models = {s.model for s in self.flow.loads
+                  if f"load:{s.id}" in self.marks(site.frame, value) and s.id != site.id}
+        words = {w.lower() for n in [value.id, *models] for w in pyauth._NAME_SEGMENT.findall(n)}
+        relation = {w.lower() for w in pyauth._NAME_SEGMENT.findall(name)}
+        return bool(relation) and (relation <= words or relation == {"parent"}) \
+            and self._owned_object(site, value)
 
     def login_lookup(self, site) -> bool:
         """Every value the client puts in this key is a login or reset credential, matched against
@@ -1522,13 +1740,7 @@ class _Run:
         if frame.call is None or frame.caller is None:
             return _NO
         if not pyentry._is_depends(frame.call):  # a helper: read what the caller passed
-            a = frame.fn.node.args
-            pos = [p.arg for p in a.posonlyargs + a.args]
-            if frame.fn.kind == "method":
-                pos = pos[1:]
-            passed = [k.value for k in frame.call.keywords if k.arg == name]
-            if name in pos and pos.index(name) < len(frame.call.args):
-                passed.append(frame.call.args[pos.index(name)])
+            passed = _passed(frame, name)
             return min((self._from_credential(frame.caller, v, seen, secret) for v in passed), default=_NO)
         calls = _dependency_calls(self.project, frame.fn, name)
         if not calls:
@@ -1577,6 +1789,18 @@ def _verifies(fn: ast.AST) -> bool:
     return False
 
 
+def _passed(frame, name: str) -> list:
+    """What the caller of a helper passed for one of its parameters."""
+    a = frame.fn.node.args
+    pos = [p.arg for p in a.posonlyargs + a.args]
+    if frame.fn.kind == "method":
+        pos = pos[1:]
+    passed = [k.value for k in frame.call.keywords if k.arg == name]
+    if name in pos and pos.index(name) < len(frame.call.args):
+        passed.append(frame.call.args[pos.index(name)])
+    return passed
+
+
 def _key_name(node) -> str:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
 
@@ -1609,6 +1833,16 @@ def _behind(owned: dict, frame, node, hops: int = 0) -> bool:
         return True
     up = frame.caller
     return up is not None and hops <= vf.MAX_DEPTH and _behind(owned, up, frame.call, hops + 1)
+
+
+def _within(frame, root) -> bool:
+    """`frame` is `root` or something it called."""
+    hops = 0
+    while frame is not None and hops <= vf.MAX_DEPTH:
+        if frame is root:
+            return True
+        frame, hops = frame.caller, hops + 1
+    return False
 
 
 def _is_login_name(name: str) -> bool:
