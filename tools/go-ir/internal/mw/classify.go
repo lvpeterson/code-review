@@ -230,6 +230,7 @@ type analyzer struct {
 	cassign    map[string][]posVal
 	eassign    map[string][]posVal
 	beside     map[string][]withNames // the names each assignment to a name sets with it
+	allSet     []setOf                // every assignment
 	marks      []errMark              // see state.ei
 	denyMemo   map[*unit]int
 	exits      []state
@@ -1229,7 +1230,7 @@ func (a *analyzer) stmt(s ast.Stmt, states []state) []state {
 			return states
 		}
 	}
-	states = a.lose(states, s)
+	states = a.checked(a.ignored(a.lose(states, s), s), s)
 	if jump && b.Tok == token.BREAK && b.Label == nil {
 		return mapStates(states, func(q state) state { q.br = true; return q })
 	}
@@ -1350,8 +1351,8 @@ func (a *analyzer) caseFails(s *ast.SwitchStmt, cc *ast.CaseClause) bool {
 		return true
 	}
 	for _, e := range cc.List {
-		for _, m := range nilCmpRE.FindAllStringSubmatch(a.fd.text(e), -1) {
-			if m[2] == "!=" && strings.Contains(strings.ToLower(m[1]), "err") {
+		for _, m := range nilCmps(a.fd.text(e)) {
+			if m.op == "!=" && strings.Contains(strings.ToLower(m.name), "err") {
 				return true
 			}
 		}
@@ -1634,11 +1635,11 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 	hasNe, hasEq := false, false
 	peNe, peEq := false, false
 	neRow, eqRow := true, true // every err variable compared that way is a token parse or session lookup error
-	for _, loc := range nilCmpRE.FindAllStringSubmatchIndex(ctext, -1) {
-		vname, op := ctext[loc[2]:loc[3]], ctext[loc[4]:loc[5]]
+	for _, m := range nilCmps(ctext) {
+		vname, op := m.name, m.op
 		// a field (st.err) is not the lookup variable of that name; a control statement or an
 		// address-of between the lookup and this test also ends the proof
-		proof := (loc[2] == 0 || ctext[loc[2]-1] != '.') && a.rowHolds(vname, s)
+		proof := m.at >= 0 && (m.at == 0 || ctext[m.at-1] != '.') && a.rowHolds(vname, s)
 		if strings.Contains(strings.ToLower(vname), "err") {
 			peNe, peEq = peNe || op == "!=", peEq || op == "=="
 		}
@@ -1677,6 +1678,10 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 			on[x.name] = true
 		}
 	}
+	for _, x := range a.validTests(s.Cond) {
+		isCons, isOther = isCons || x.bad, isOther || !x.bad
+		on[x.name] = true
+	}
 	isCons, isOther = isCons && !errCons, isOther && !errOther
 	var altStmts []ast.Stmt
 	if b, ok := s.Else.(*ast.BlockStmt); ok {
@@ -1699,7 +1704,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		base.g, base.c, base.x = st.g || reads, st.c || creds, st.x || !allCred
 		ci := base
 		ci.e, ci.ic = st.e || errCons, allCred && absCons
-		ci.ei = a.unmark(st.ei, func(m errMark) bool { return a.nilWhen(s.Cond, true, m.name) })
+		ci.ei = a.unmark(st.ei, func(m errMark) bool { return a.clears(m, s.Cond, true, false) })
 		if isCons && !st.vf {
 			ci.ei = a.mark(ci.ei, on, s, s.Body.List)
 		}
@@ -1718,7 +1723,7 @@ func (a *analyzer) ifStmt(s *ast.IfStmt, states []state) []state {
 		io.vf = st.vf || (hasNe && !mixed && denied)
 		io.e, io.ic = st.e || errOther, allCred && absElse
 		io.ei = a.unmark(st.ei, func(m errMark) bool {
-			return a.nilWhen(s.Cond, false, m.name) || (denied && a.emptyTest(s.Cond, m.fresh))
+			return a.clears(m, s.Cond, false, denied)
 		})
 		if isOther && !st.vf {
 			io.ei = a.mark(io.ei, on, s, altStmts)
@@ -1814,11 +1819,12 @@ func (a *analyzer) analyze(middleware bool) analysis {
 
 	// credential tracking: the latest assignment before a use wins
 	a.cassign, a.eassign = map[string][]posVal{}, map[string][]posVal{}
-	a.beside, a.marks = map[string][]withNames{}, nil
+	a.beside, a.marks, a.allSet = map[string][]withNames{}, nil, nil
 	eachAssign(work, func(names []string, right []ast.Expr, end token.Pos) {
 		if len(right) == 0 || len(names) == 0 {
 			return
 		}
+		a.allSet = append(a.allSet, setOf{names, right})
 		cred := a.readsCred(right)
 		_, single := right[0].(*ast.CallExpr)
 		single = single && len(right) == 1

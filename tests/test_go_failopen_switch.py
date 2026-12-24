@@ -231,6 +231,45 @@ GIN_IS.update({
     "okIsRefreshInit": ("", _if(IS, "if _, err := jwt.Parse(lower(raw), kf); err != nil {\n\t\t\t" + DENY + "\n\t\t}", " else if err != nil {\n\t\t" + DENY + "\n\t}") + NEXT, DENIES),
     "okIsRetryContinue": ("", "for i := 0; i < 3; i++ {\n\t\t_, err = jwt.Parse(raw, kf)\n\t\t" + _if(IS, "continue") + "\n\t\tbreak\n\t}\n\t" + OKERR, DENIES),
 })
+BLANK = "tok, _ := jwt.Parse(raw, kf)\n\t"
+SETU = 'c.Set("u", raw)'
+UNUSED = NEXT + "\n\t_ = err"
+VALID = _if("!validTok(raw)", LOG.replace("err", "raw"))
+GIN_MORE = {
+    # the operands of the comparison the other way round
+    "nilNeLog": ("", _if("nil != err", LOG) + NEXT, OPEN),
+    "nilEqSet": ("", _if("nil == err", SETU) + NEXT, OPEN),
+    "swNilNe": ("", _sw("", ("case nil != err", LOG)) + NEXT, OPEN),
+    "okNilNe": ("", _if("nil != err", DENY) + NEXT, DENIES),
+    "okSwNilEq": ("", _sw("", ("case nil == err", "c.Next()"), (DEF, DENY)), DENIES),
+    # the error of a token parse is thrown away
+    "blank": ("", BLANK + 'c.Set("u", tok)' + UNUSED, OPEN),
+    "blankAll": ("", "_, _ = jwt.Parse(raw, kf)" + UNUSED, OPEN),
+    "blankNil": ("", BLANK + _if("tok == nil", DENY) + UNUSED, OPEN),
+    "blankClaims": ("", BLANK + "_, ok := tok.Claims.(jwt.MapClaims)\n\t" + _if("!ok", DENY) + UNUSED, OPEN),
+    "blankLog": ("", BLANK + _if("!tok.Valid", 'log.Println("bad")') + UNUSED, OPEN),
+    "okBlankValid": ("", BLANK + _if("!tok.Valid", DENY) + UNUSED, DENIES),
+    "okBlankNilValid": ("", BLANK + _if("tok == nil || !tok.Valid", DENY) + UNUSED, DENIES),
+    "okBlankTwo": ("", BLANK + "_, ok := tok.Claims.(jwt.MapClaims)\n\t" + _if("!ok || !tok.Valid", DENY) + UNUSED, DENIES),
+    "okBlankSw": ("", BLANK + _sw("", ("case !tok.Valid", DENY)) + UNUSED, DENIES),
+    "okBlankFirst": ("", BLANK + "log.Println(tok)\n\t" + OKERR, DENIES),
+    "okBlankCookie": ('ck, _ := c.Cookie("s")\n\t' + _if('ck == ""', LOG.replace("err", "ck")), OKERR, DENIES),
+    # a validity test that fails and only logs
+    "validLog": ("", VALID + UNUSED, OPEN),
+    "validElse": ("", _if("validTok(raw)", SETU, " else {\n\t\tlog.Println(raw)\n\t}") + UNUSED, OPEN),
+    "validOnly": ("", _if("validTok(raw)", SETU) + UNUSED, OPEN),
+    "validFalse": ("", _if("validTok(raw) == false", "log.Println(raw)") + UNUSED, OPEN),
+    "validSw": ("", _sw("", ("case !validTok(raw)", "log.Println(raw)")) + UNUSED, OPEN),
+    "validHmac": ("", _if('!hmac.Equal([]byte(raw), []byte("x"))', "log.Println(raw)") + UNUSED, OPEN),
+    "validCmp": ("", _if('subtle.ConstantTimeCompare([]byte(raw), []byte("x")) != 1', "log.Println(raw)") + UNUSED, OPEN),
+    "okValid": ("", _if("!validTok(raw)", DENY) + UNUSED, DENIES),
+    "okValidLater": ("", VALID + "\n\t" + OKERR, DENIES),
+    "okValidTwice": ("", VALID + "\n\t" + _if("!validTok(raw)", DENY) + UNUSED, DENIES),
+    "okValidCached": ("", _if("validTok(raw)", "log.Println(raw)") + "\n\t" + OKERR, DENIES),
+    "okValidAny": ("", _if("validTok(raw)", SETU, " else if validTok(lower(raw)) {\n\t\t" + SETU + "\n\t} else {\n\t\t" + DENY + "\n\t}") + UNUSED, DENIES),
+    "okValidRepair": ("", _if("!validTok(raw)", 'raw = c.GetHeader("X")') + "\n\t" + _if('raw == ""', DENY) + UNUSED, DENIES),
+    "okPrefix": ('if !strings.HasPrefix(raw, "x") {\n\t\traw = "x" + raw\n\t}', OKERR, DENIES),
+}
 HELPERS = """package main
 
 import "github.com/gin-gonic/gin"
@@ -250,6 +289,7 @@ func lower(s string) string { return s }
 
 func lookupErr(raw string) error { return nil }
 
+func validTok(s string) bool { return s != "" }
 func keep(b bool) bool { return b }
 func loadPrefs() error { return nil }
 
@@ -257,7 +297,7 @@ type user struct{}
 
 func lookupUser(raw string) *user { return nil }
 """
-GIN_ALL = {**GIN, **GIN_COPY, **GIN_IS}
+GIN_ALL = {**GIN, **GIN_COPY, **GIN_IS, **GIN_MORE}
 
 
 def _gin(root):

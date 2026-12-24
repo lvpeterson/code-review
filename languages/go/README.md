@@ -625,15 +625,23 @@ vocabulary later rules reuse.
   with the mark, or on which the error is set to something else outside the branch, is the finding. In the branch
   `err = refresh(raw)` counts as a new check. After an `if err != nil` that denied, an `errors.Is` on a later lookup marks nothing (no entry in
   a revocation list is the good answer). `golang.org/x/xerrors` and `github.com/pkg/errors` are read too.
+- Two more branches carry the same mark, medium `REVIEW` too. A token parse or session lookup of `auth_lookups` whose error is
+  thrown away (`tok, _ := jwt.Parse(raw, kf)`): golang-jwt returns the token with the error, so only `tok.Valid` clears it, not
+  `tok == nil` or the type of the claims; for the other libraries any test of the result does. And the failing side of a
+  validity test (`tok.Valid`, `hmac.Equal`, `subtle.ConstantTimeCompare`, a call named valid, verify, authentic, authorize or
+  allowed) on the credential. A later credential check that holds clears both. `nil != err` reads as `err != nil`, without proof.
 - Known gaps of GO-ERR-004. Labels as under GO-RES-004 (**silent** or **verify by hand**); each was run through both producers
   by the reviewer or by the 2026-12-19 check. The first five are older classifier gaps: the route is shown as protected.
-  - silent: a parse or session error assigned to `_`; `nil != err`; only some errors denied
+  - silent: only some errors denied
     (`if errors.Is(err, X) { deny }`, then next for all others); an `errors.Is` whose first argument is not a plain variable (`st.err`), or whose
     result is kept in a variable first; a second lookup error that only logs under `errors.Is` after a check that denied; an error replaced
     under `errors.Is` by another call made with the credential (`err = logExpired(raw)`, which looks like a refresh); a switch on a value made from the error (`switch err != nil { case true: }`,
     `switch status.Code(err)`); an error of another name (`failure != nil`), a looked-up user (`user == nil`) or `ok` (`case false:`)
     in a `switch` that only logs; the same for an all-lowercase name that only starts with `err` (`errtoken`) or ends in `errs` (`jwterrs`); an `else if err != nil`
-    that only logs after a branch with its own `err := ...`; a boolean check (`!validTok(raw)`, `!tok.Valid`) that only logs; a session lookup with a fixed
+    that only logs after a branch with its own `err := ...`; a failed validity test that only logs next to another right check of the credential, or
+    whose branch assigns a variable, or that is joined with `&&` (`!tok.Valid && strict`), or that is kept in a variable or has
+    another name (`expired(tok)`, `ok := check(raw)`); a parse error thrown away in a call that is no row of `auth_lookups`, or (front end
+    only) in a method (`store.Get(r, "s")`, `parser.Parse(raw, kf)`); a session lookup with a fixed
     name after a header check.
   - verify by hand (medium): an `if` or `switch` that only logs the error, followed by a check that does deny it; an
     `errors.Is` on the error of one lookup (a cache miss) that only logs, before the right check of another error.

@@ -61,10 +61,13 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 		}
 		list = append(list, cl)
 	}
-	// showsNil: name is nil where clause i runs (len(list) or the default: where no other clause does)
-	showsNil := func(i int, name string) bool {
+	// showsNil: the mark m goes where clause i runs (len(list) or the default: where no other clause does)
+	showsNil := func(i int, m errMark) bool {
 		if tag != nil && a.fd.text(unparenExpr(tag)) != "true" {
-			if i == len(list) || len(list[i].cc.List) == 0 || a.fd.text(unparenExpr(tag)) != name {
+			if m.name == "~" {
+				return mentions(m.fresh, tag)
+			}
+			if i == len(list) || len(list[i].cc.List) == 0 || a.fd.text(unparenExpr(tag)) != m.name {
 				return false
 			}
 			for _, e := range list[i].cc.List {
@@ -79,7 +82,7 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 			before = list[:i]
 			all := true
 			for _, e := range list[i].cc.List {
-				all = all && a.nilWhen(e, true, name)
+				all = all && a.clears(m, e, true, false)
 			}
 			if all {
 				return true
@@ -87,7 +90,7 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 		}
 		for _, cl := range before {
 			for _, e := range cl.cc.List {
-				if a.nilWhen(e, false, name) {
+				if a.clears(m, e, false, false) {
 					return true
 				}
 			}
@@ -101,7 +104,7 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 	} else {
 		none = mapStates(none, func(q state) state {
 			q.e = q.e || left.after
-			q.ei = a.unmark(q.ei, func(m errMark) bool { return showsNil(len(list), m.name) })
+			q.ei = a.unmark(q.ei, func(m errMark) bool { return showsNil(len(list), m) })
 			if !q.vf && !left.after {
 				q.ei = a.mark(q.ei, left.on, s, nil)
 			}
@@ -116,7 +119,7 @@ func (a *analyzer) cases(s ast.Stmt, states []state, body *ast.BlockStmt, tag as
 			in.pe = st.pe || (failed && !cl.clear)
 			err := cl.err && !cl.clear
 			in.e = st.e || err
-			in.ei = a.unmark(st.ei, func(m errMark) bool { return showsNil(i, m.name) })
+			in.ei = a.unmark(st.ei, func(m errMark) bool { return showsNil(i, m) })
 			if !err && !st.vf {
 				in.ei = a.mark(in.ei, cl.on, s, cl.body)
 			}
@@ -166,11 +169,11 @@ func (a *analyzer) clauseErr(tag ast.Expr, cc *ast.CaseClause, at token.Pos) (s 
 		text := a.fd.text(e)
 		reads := a.readsRequest([]ast.Expr{e})
 		ne, eq := false, false
-		ms := nilCmpRE.FindAllStringSubmatch(text, -1)
+		ms := nilCmps(text)
 		for _, m := range ms {
-			s.pe = s.pe || (m[2] == "==" && errName(m[1]))
-			if errName(m[1]) && a.isErrVar(m[1], at, reads) {
-				ne, eq = ne || m[2] == "!=", eq || m[2] == "=="
+			s.pe = s.pe || (m.op == "==" && errName(m.name))
+			if errName(m.name) && a.isErrVar(m.name, at, reads) {
+				ne, eq = ne || m.op == "!=", eq || m.op == "=="
 			}
 		}
 		is, isNot := false, false
@@ -182,6 +185,13 @@ func (a *analyzer) clauseErr(tag ast.Expr, cc *ast.CaseClause, at token.Pos) (s 
 				}
 				s.on[x.name] = true
 			}
+		}
+		for _, x := range a.validTests(e) {
+			is, isNot = is || x.bad, isNot || !x.bad
+			if s.on == nil {
+				s.on = map[string]bool{}
+			}
+			s.on[x.name] = true
 		}
 		s.isIn, s.isAfter = s.isIn || is, s.isAfter || isNot
 		or := strings.Contains(text, "||") || len(cc.List) > 1

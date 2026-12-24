@@ -145,7 +145,20 @@ func mentions(names map[string]bool, es ...ast.Expr) bool {
 
 // mark adds to ei the marks of a branch (statements body) of s, where errors.Is of names holds.
 func (a *analyzer) mark(ei string, names map[string]bool, s ast.Stmt, body []ast.Stmt) string {
+	repairs := false // the branch sets something: a failed validity test there may be made good
+	for _, st := range body {
+		ast.Inspect(st, func(n ast.Node) bool {
+			if as, ok := n.(*ast.AssignStmt); ok && as.Tok != token.DEFINE {
+				repairs = true
+			}
+			_, lit := n.(*ast.FuncLit)
+			return !lit
+		})
+	}
 	for name := range names {
+		if name[0] == '!' && repairs {
+			continue
+		}
 		m := errMark{name: name, s: s, fresh: map[string]bool{}}
 		if len(body) > 0 {
 			m.body = body[0].Pos()
@@ -171,19 +184,19 @@ func (a *analyzer) mark(ei string, names map[string]bool, s ast.Stmt, body []ast
 				}
 			}
 		}
-		at := -1
-		for i, x := range a.marks {
-			if x.name == m.name && x.s == m.s && x.body == m.body {
-				at = i
-			}
-		}
-		if at < 0 {
-			at = len(a.marks)
-			a.marks = append(a.marks, m)
-		}
-		ei = addMark(ei, at)
+		ei = addMark(ei, a.addErrMark(m))
 	}
 	return ei
+}
+
+func (a *analyzer) addErrMark(m errMark) int {
+	for i, x := range a.marks {
+		if x.name == m.name && x.s == m.s && x.body == m.body {
+			return i
+		}
+	}
+	a.marks = append(a.marks, m)
+	return len(a.marks) - 1
 }
 
 // addMark keeps the numbers in order, so that two states with the same marks are equal.
@@ -330,31 +343,267 @@ func isNilNode(n ast.Node) bool {
 	return false
 }
 
-// nilWhen: does e being truth show that name is nil?
-func (a *analyzer) nilWhen(e ast.Expr, truth bool, name string) bool {
-	switch x := unparenExpr(e).(type) {
+// shows: does e being truth show what leaf(part, truth of that part) accepts?
+func shows(e ast.Expr, truth bool, leaf func(ast.Expr, bool) bool) bool {
+	e = unparenExpr(e)
+	switch x := e.(type) {
+	case nil:
+		return false
 	case *ast.UnaryExpr:
-		return x.Op == token.NOT && a.nilWhen(x.X, !truth, name)
+		if x.Op == token.NOT {
+			return shows(x.X, !truth, leaf)
+		}
 	case *ast.BinaryExpr:
-		switch x.Op {
-		case token.LAND, token.LOR:
-			l, r := a.nilWhen(x.X, truth, name), a.nilWhen(x.Y, truth, name)
+		if x.Op == token.LAND || x.Op == token.LOR {
+			l, r := shows(x.X, truth, leaf), shows(x.Y, truth, leaf)
 			if (x.Op == token.LAND) == truth {
 				return l || r
 			}
 			return l && r
-		case token.EQL, token.NEQ:
-			l, r := a.fd.text(unparenExpr(x.X)), a.fd.text(unparenExpr(x.Y))
-			return (x.Op == token.EQL) == truth && ((l == name && r == "nil") || (l == "nil" && r == name))
 		}
-	case *ast.CallExpr: // errors.Is(err, nil)
-		for _, t := range a.errIs(x) {
-			if truth && t.neg && t.name == name {
+	}
+	return leaf(e, truth)
+}
+
+// nilLeaf: e being truth shows that name is nil.
+func (a *analyzer) nilLeaf(name string) func(ast.Expr, bool) bool {
+	return func(e ast.Expr, truth bool) bool {
+		switch x := e.(type) {
+		case *ast.BinaryExpr:
+			l, r := a.fd.text(unparenExpr(x.X)), a.fd.text(unparenExpr(x.Y))
+			return (x.Op == token.EQL || x.Op == token.NEQ) && (x.Op == token.EQL) == truth &&
+				((l == name && r == "nil") || (l == "nil" && r == name))
+		case *ast.CallExpr: // errors.Is(err, nil)
+			for _, t := range a.errIs(x) {
+				if truth && t.neg && t.name == name {
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
+type nilCmp struct {
+	name, op string
+	at       int // where the name starts; -1 for nil != err, which never gives a proof
+}
+
+var (
+	cmpNilRE = regexp.MustCompile(`(?:^|[^\w.])nil\s*(!=|==)\s*([A-Za-z_]\w*)`)
+	afterRE  = regexp.MustCompile(`^\s*[.(\[]`)
+	validRE  = regexp.MustCompile(`(?i)valid|verif|authentic|authoriz|allowed|^hmac\.Equal$`)
+)
+
+// nilCmps lists each comparison with nil in the text of a condition.
+func nilCmps(text string) []nilCmp {
+	var out []nilCmp
+	for _, m := range nilCmpRE.FindAllStringSubmatchIndex(text, -1) {
+		out = append(out, nilCmp{text[m[2]:m[3]], text[m[4]:m[5]], m[2]})
+	}
+	for _, m := range cmpNilRE.FindAllStringSubmatchIndex(text, -1) {
+		if !afterRE.MatchString(text[m[5]:]) {
+			out = append(out, nilCmp{text[m[4]:m[5]], text[m[2]:m[3]], -1})
+		}
+	}
+	return out
+}
+
+// validLeaf gives the text of a test of whether the credential is valid, and the value it has for a good one: tok.Valid,
+// validToken(raw), hmac.Equal(..), subtle.ConstantTimeCompare(..) == 1.
+func (a *analyzer) validLeaf(e ast.Expr) (text string, good, ok bool) {
+	switch x := unparenExpr(e).(type) {
+	case *ast.BinaryExpr:
+		if x.Op != token.EQL && x.Op != token.NEQ {
+			return
+		}
+		for _, p := range [][2]ast.Expr{{x.X, x.Y}, {x.Y, x.X}} {
+			l, r := unparenExpr(p[0]), a.fd.text(unparenExpr(p[1]))
+			if r == "true" || r == "false" {
+				text, good, ok = a.validLeaf(l)
+				return text, good == ((x.Op == token.EQL) == (r == "true")), ok
+			}
+			call, isCall := l.(*ast.CallExpr)
+			if isCall && (r == "0" || r == "1") && lastName(call.Fun) == "ConstantTimeCompare" && a.readsCred([]ast.Expr{l}) {
+				return a.fd.text(l), (x.Op == token.EQL) == (r == "1"), true
+			}
+		}
+	case *ast.SelectorExpr:
+		if _, plain := x.X.(*ast.Ident); plain && x.Sel.Name == "Valid" && a.readsCred([]ast.Expr{x}) {
+			return a.fd.text(x), true, true
+		}
+	case *ast.CallExpr:
+		fn := a.fd.text(x.Fun)
+		if validRE.MatchString(fn) && !badTestRE.MatchString(fn) && a.readsCred([]ast.Expr{x}) {
+			return a.fd.text(x), true, true
+		}
+	}
+	return
+}
+
+func lastName(e ast.Expr) string {
+	switch x := unparenExpr(e).(type) {
+	case *ast.Ident:
+		return x.Name
+	case *ast.SelectorExpr:
+		return x.Sel.Name
+	}
+	return ""
+}
+
+type validTest struct {
+	name string // of the mark
+	bad  bool   // it is a failed test where the condition holds
+}
+
+func (a *analyzer) validTests(e ast.Expr) []validTest {
+	switch x := unparenExpr(e).(type) {
+	case nil:
+		return nil
+	case *ast.UnaryExpr:
+		if x.Op == token.NOT {
+			in := a.validTests(x.X)
+			for i := range in {
+				in[i].bad = !in[i].bad
+			}
+			return in
+		}
+	case *ast.BinaryExpr:
+		if x.Op == token.LAND || x.Op == token.LOR {
+			return append(a.validTests(x.X), a.validTests(x.Y)...)
+		}
+	}
+	if text, good, ok := a.validLeaf(e); ok {
+		return []validTest{{"!" + text, !good}}
+	}
+	return nil
+}
+
+// clears: does the mark m go where cond has the value truth? denied: the other side always denied.
+func (a *analyzer) clears(m errMark, cond ast.Expr, truth, denied bool) bool {
+	kind := m.name[0]
+	if kind != '!' && kind != '?' && kind != '~' {
+		return shows(cond, truth, a.nilLeaf(m.name)) || (denied && !truth && a.emptyTest(cond, m.fresh))
+	}
+	if shows(cond, truth, func(e ast.Expr, value bool) bool { // another credential test that holds
+		if text, good, ok := a.validLeaf(e); ok {
+			return good == value && (kind != '?' || text == m.name[1:] || mentions(m.fresh, e))
+		}
+		for _, x := range nilCmps(a.fd.text(e)) {
+			cred := a.rowErr[x.name]
+			if kind != '?' {
+				cred = a.isErrVar(x.name, cond.Pos(), a.readsRequest([]ast.Expr{e}))
+			}
+			if cred && a.nilLeaf(x.name)(e, value) {
 				return true
 			}
 		}
+		return false
+	}) {
+		return true
 	}
-	return false
+	if kind != '~' || !mentions(m.fresh, cond) {
+		return false
+	}
+	// a test of what the lookup returned; where it is empty nothing is known
+	if b, ok := unparenExpr(cond).(*ast.BinaryExpr); ok && (b.Op == token.EQL || b.Op == token.NEQ) {
+		for _, x := range []ast.Expr{b.X, b.Y} {
+			if t := a.fd.text(unparenExpr(x)); t == "nil" || t == `""` {
+				return (b.Op == token.EQL) != truth
+			}
+		}
+	}
+	return true
+}
+
+type setOf struct {
+	names []string
+	rhs   []ast.Expr
+}
+
+// ignored gives the states after s, when it throws away the error of a token parse or session lookup
+// (tok, _ := jwt.Parse(raw, kf)): a mark that goes where the result is found to be good. golang-jwt returns the token
+// with the error, so there only tok.Valid tells; a nil test or the type of the claims does not.
+func (a *analyzer) ignored(states []state, s ast.Stmt) []state {
+	ast.Inspect(s, func(n ast.Node) bool {
+		if _, lit := n.(*ast.FuncLit); lit {
+			return false
+		}
+		lhs, rhs := assigned(n)
+		if len(lhs) < 2 || lhs[len(lhs)-1] != "_" || !oneCall(rhs) || !a.isLookupCall(rhs[0].(*ast.CallExpr)) {
+			return true
+		}
+		names := map[string]bool{}
+		for _, l := range lhs {
+			if l != "_" {
+				names[l] = true
+			}
+		}
+		if len(names) == 0 {
+			states = mapStates(states, func(q state) state { q.e = q.e || !q.vf; return q })
+			return true
+		}
+		m := errMark{name: "~", s: s, fresh: names}
+		if p := a.lookupPkg(rhs[0].(*ast.CallExpr)); strings.Contains(p, "golang-jwt/jwt") || strings.Contains(p, "dgrijalva/jwt-go") {
+			m.name = "?" + lhs[0] + ".Valid"
+		} else {
+			for more := true; more; { // what is made from the result
+				more = false
+				for _, x := range a.allSet {
+					for _, l := range x.names {
+						if l != "_" && !names[l] && mentions(names, x.rhs...) {
+							names[l], more = true, true
+						}
+					}
+				}
+			}
+		}
+		at := a.addErrMark(m)
+		states = mapStates(states, func(q state) state {
+			if !q.vf {
+				q.ei = addMark(q.ei, at)
+			}
+			return q
+		})
+		return true
+	})
+	return states
+}
+
+// checked: a call that is handed the context and the result of a lookup may check it.
+func (a *analyzer) checked(states []state, s ast.Stmt) []state {
+	ast.Inspect(s, func(n ast.Node) bool {
+		if _, lit := n.(*ast.FuncLit); lit {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		ctx := false
+		args := map[string]bool{}
+		for _, e := range call.Args {
+			if id, ok := e.(*ast.Ident); ok {
+				args[id.Name] = true
+				ctx = ctx || a.ctxNames[id.Name]
+			}
+		}
+		if ctx {
+			states = mapStates(states, func(q state) state {
+				q.ei = a.unmark(q.ei, func(m errMark) bool {
+					for x := range args {
+						if m.name == "~" && m.fresh[x] {
+							return true
+						}
+					}
+					return false
+				})
+				return q
+			})
+		}
+		return true
+	})
+	return states
 }
 
 // emptyTest: e, or a part of e joined with ||, tests that one of names is empty, or a negation about it.
