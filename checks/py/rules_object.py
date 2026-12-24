@@ -454,6 +454,33 @@ class _Ctx:
         kids = self.helper(call)
         return bool(kids) and self.stable(call) and all(k.raise_sound() for k in kids)
 
+    def _role_test(self, test) -> bool:
+        """A test of the user's role or staff flags and nothing else."""
+        return self.user_only(test) and any(
+            isinstance(n, ast.Attribute) and {x.lower() for x in pyauth._NAME_SEGMENT.findall(n.attr)}
+            & (_ROLE_SEGMENTS | {"superuser", "groups"}) for n in ast.walk(test))
+
+    def role_gated(self, node) -> bool:
+        """`node` is only reached by a user who passes a role test."""
+        def role(test, holds: bool) -> bool:
+            if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+                return role(test.operand, not holds)
+            return holds and self._role_test(test)
+
+        child = node
+        for up in self.shape.up(node):
+            if isinstance(up, ast.If) and role(up.test, any(child is st for st in up.body)):
+                return True
+            if isinstance(child, ast.stmt):
+                block, i = self.shape.block.get(id(child), ([], 0))
+                if any(isinstance(st, ast.If) and self._terminates(st.body, False) and role(st.test, False)
+                       for st in block[:i]):
+                    return True
+            if up is self.fn:
+                break
+            child = up
+        return False
+
     def _bypass(self, node, owned: set) -> bool:
         """An exit that is owned, unreachable, or taken on the user's own standing."""
         if id(node) in owned:
@@ -584,6 +611,7 @@ class _Run:
         self.mark = ""
         self._ctxs: dict = {}
         self.guarded: dict = {}  # load site number -> frame id -> nodes behind a check on it
+        self.read_open = self.perm_unsure = False  # a permission that lets every object be read
 
     def marks(self, frame, node) -> frozenset:
         key = (id(frame), id(node))
@@ -719,13 +747,20 @@ class _Run:
             return None
         shape = _shape(self.project, fn)
         out = []
+        role_open = False
         for n in ast.walk(fn):
             if not isinstance(n, ast.Return) or n.value is None or not shape.own(n):
                 continue
             v = n.value
             if vf._is_empty_literal(v) or isinstance(v, ast.Call) and _leaf(v) == "none" and not v.args:
                 continue
-            out.append(self.scope(frame, v, seen | {id(fn)}))
+            got = self.scope(frame, v, seen | {id(fn)})
+            if got != YES and fn.name == "get_queryset" and self.ctx(frame).role_gated(n):
+                role_open = True  # staff see every object: for the reviewer to judge
+                continue
+            out.append(got)
+        if role_open:
+            return MAYBE if out and all(o in (YES, MAYBE) for o in out) else None
         if out and all(o == YES for o in out):
             return YES
         return MAYBE if out and all(o in (YES, MAYBE) for o in out) else None
@@ -869,12 +904,23 @@ class _Run:
                 got = YES
             if got == YES:
                 return YES
+            if self._open_to_reads(method, args[1].arg, args[3].arg):
+                self.read_open = unsure = True
             # `super().has_object_permission` or a helper given the object and the user
             if got == MAYBE or any(isinstance(n, ast.Call) and ctx.both(n) for n in ast.walk(method.node)) \
                     or any(isinstance(n, ast.Attribute) and n.attr == "has_object_permission"
                            for n in ast.walk(method.node)):
                 unsure = True
         return MAYBE if unsure else None
+
+    def _open_to_reads(self, method: Symbol, request: str, obj: str) -> bool:
+        """`IsOwnerOrReadOnly`: sound for writes, and SAFE_METHODS let every object be read."""
+        if not self.methods & _SAFE or not any(
+                isinstance(n, ast.Attribute) and n.attr == "SAFE_METHODS" or
+                isinstance(n, ast.Name) and n.id == "SAFE_METHODS" for n in ast.walk(method.node)):
+            return False
+        writes = _PermCtx(self.project, method.module, method.node, True, request, obj)
+        return writes.bool_sound() == YES or writes.raise_sound()
 
     def _permission_gates(self, frame) -> set:
         """Nodes after `self.check_object_permissions(request, obj)` when the check is sound."""
@@ -884,9 +930,12 @@ class _Run:
             if (isinstance(n, ast.Call) and _leaf(n) == "check_object_permissions" and len(n.args) == 2
                     and OBJ in ctx.marks(n.args[1])):
                 st = ctx.shape.statement(n)
-                if st is not None and self.object_permission() == YES:
+                got = self.object_permission() if st is not None else None
+                if got == YES:
                     ctx.gate_nodes |= _walk_all([n])
                     owned |= _walk_all(ctx.shape.following(st))
+                elif self.read_open:
+                    self.perm_unsure = True
         return owned
 
     # -- forms 2 and 4: the object is checked before it is used -------------------
@@ -903,11 +952,12 @@ class _Run:
             frames = [f for f in frames if id(f) in near or f.caller is not None and id(f.caller) in near]
         owned: dict = {}
         unsure = False
+        self.perm_unsure = False
         for f in frames:
             ctx = self.ctx(f)
             region, maybe = ctx.regions()
             owned[id(f)] = region | self._permission_gates(f)
-            unsure = unsure or maybe
+            unsure = unsure or maybe or self.perm_unsure
 
         self.guarded[site.id] = owned
 

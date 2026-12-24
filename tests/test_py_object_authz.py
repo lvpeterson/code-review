@@ -415,7 +415,7 @@ def test_has_object_permission_returning_true_is_unowned(tmp_path, method):
 def test_owner_or_read_only_protects_writes_only(tmp_path):
     perm = _perm("if request.method in permissions.SAFE_METHODS:\n    return True\nreturn obj.owner == request.user")
     files = _viewset(_VS, extra=perm)
-    _flags(tmp_path, "django", files)
+    _flags(tmp_path, "django", files, "low", "REVIEW")
     files["urls.py"] = files["urls.py"].replace("'get': 'retrieve'", "'delete': 'destroy'")
     _clean(tmp_path / "w", "django", files)
 
@@ -433,10 +433,8 @@ def test_has_object_permission_never_called_is_unowned(tmp_path):
 @pytest.mark.parametrize("body", [
     "def get_queryset(self):\n    if self.request.query_params.get('all'):\n        return Order.objects.all()\n"
     "    return Order.objects.filter(owner=self.request.user)",
-    "def get_queryset(self):\n    if self.request.user.is_staff:\n        return Order.objects.all()\n"
-    "    return Order.objects.filter(owner=self.request.user)",
     "def get_queryset(self):\n    return Order.objects.filter(Q(owner=self.request.user) | Q(public=True))",
-], ids=["client", "staff", "q_or"])
+], ids=["client", "q_or"])
 def test_one_unscoped_return_in_get_queryset_is_unowned(tmp_path, body):
     _flags(tmp_path, "django", _viewset("permission_classes = [permissions.IsAuthenticated]\n" + body,
                                         extra="from django.db.models import Q\n"))
@@ -817,3 +815,50 @@ def test_lambda_access_before_the_check_is_reported(tmp_path):
             "item = table.get_item(Key={'id': oid})['Item']\ntable.delete_item(Key={'id': oid})\n"
             "if item['owner'] != sub:\n    return {'statusCode': 403}\nreturn {'statusCode': 204}")
     assert len(_authz(run(tmp_path, _lambda(body), "lambda"))) == 1
+
+
+# -- fix round 1: role-gated querysets (P45) and read-only-open permissions (P46) --
+
+
+@pytest.mark.parametrize("body", [
+    "if self.request.user.is_staff:\n        return Order.objects.all()\n"
+    "    return Order.objects.filter(owner=self.request.user)",
+    "if not self.request.user.is_superuser:\n        return Order.objects.filter(owner=self.request.user)\n"
+    "    return Order.objects.all()",
+    "if self.request.user.role == 'manager':\n        return Order.objects.all()\n"
+    "    else:\n        return Order.objects.filter(owner=self.request.user)",
+], ids=["staff", "not_superuser", "role_else"])
+def test_queryset_open_to_a_role_is_review(tmp_path, body):
+    source = "permission_classes = [permissions.IsAuthenticated]\ndef get_queryset(self):\n    " + body
+    _flags(tmp_path, "django", _viewset(source), "low", "REVIEW")
+
+
+@pytest.mark.parametrize("body", [
+    "if self.request.user.is_staff or self.request.GET.get('all'):\n        return Order.objects.all()\n"
+    "    return Order.objects.filter(owner=self.request.user)",
+    "if self.request.user.is_staff:\n        return Order.objects.all()\n    return Order.objects.all()",
+], ids=["client_operand", "nothing_scoped"])
+def test_queryset_open_beyond_a_role_stays_sure(tmp_path, body):
+    source = "permission_classes = [permissions.IsAuthenticated]\ndef get_queryset(self):\n    " + body
+    _flags(tmp_path, "django", _viewset(source))
+
+
+_READ_OPEN = ("if request.method in permissions.SAFE_METHODS:\n    return True\n"
+              "return obj.owner == request.user")
+
+
+def test_read_only_open_permission_is_review_on_reads_and_owned_on_writes(tmp_path):
+    files = _viewset(_VS, extra=_perm(_READ_OPEN))
+    _flags(tmp_path, "django", files, "low", "REVIEW")
+    files["urls.py"] = files["urls.py"].replace("'get': 'retrieve'", "'put': 'update'")
+    _clean(tmp_path / "w", "django", files)
+
+
+def test_read_only_open_permission_checked_by_hand_is_review(tmp_path):
+    files = {"urls.py": "from django.urls import path\nimport views\n"
+                        "urlpatterns = [path('o/<int:pk>/', views.V.as_view())]\n", "models.py": _MODELS,
+             "views.py": _DRF + _perm(_READ_OPEN) +
+             "class V(APIView):\n    permission_classes = [permissions.IsAuthenticated, IsOwner]\n"
+             "    def get(self, request, pk):\n        o = get_object_or_404(Order, pk=pk)\n"
+             "        self.check_object_permissions(request, o)\n        return Response(o.data)\n"}
+    _flags(tmp_path, "django", files, "low", "REVIEW")
