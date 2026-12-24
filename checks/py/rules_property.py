@@ -258,11 +258,14 @@ def _const_set(project: PyProject, module: str, node, fn=None, depth: int = 0) -
 
 # Verdicts on a value written to a model: None is safe.
 HIGH, FLAG, UNREAD = "high", "flag", "unread"
+PRIVILEGED = "privileged"  # a privileged name the code lists, filled by the client (REVIEW, one lower)
+_PRIVILEGED_REVIEW = "a privileged field is in the list the client fills; confirm the caller may set it"
+_LOWER = {"high": "medium", "medium": "low"}
 
 
 def _worst(values) -> Optional[str]:
     values = set(values)
-    return next((v for v in (HIGH, FLAG, UNREAD) if v in values), None)
+    return next((v for v in (HIGH, FLAG, UNREAD, PRIVILEGED) if v in values), None)
 
 
 def _extra_policy(project: PyProject, sym: Symbol) -> str:
@@ -344,9 +347,12 @@ class _Writes:
                     out.append(self.judge(frame, v, depth + 1))
                 elif not isinstance(k, ast.Constant) and REQ in self.marks(frame, k):
                     out.append(FLAG)
+                elif isinstance(k, ast.Constant) and write_sensitive(str(k.value)) and REQ in self.marks(frame, v):
+                    out.append(PRIVILEGED)
             return _worst(out)
         if isinstance(expr, ast.DictComp):
-            return None if self._allowlisted(frame, expr) else FLAG
+            allowed = self._allowlisted(frame, expr)
+            return FLAG if allowed is None else self._listed(allowed)
         if isinstance(expr, (ast.BoolOp, ast.IfExp)):
             parts = expr.values if isinstance(expr, ast.BoolOp) else [expr.body, expr.orelse]
             return _worst(self.judge(frame, v, depth + 1) for v in parts)
@@ -404,6 +410,10 @@ class _Writes:
             if isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store) and dotted(n.value) == name \
                     and not isinstance(n.slice, ast.Constant) and REQ in self.marks(frame, n.slice):
                 out.append(FLAG)
+            elif isinstance(n, ast.Assign) and any(
+                    isinstance(t, ast.Subscript) and dotted(t.value) == name and isinstance(t.slice, ast.Constant)
+                    and write_sensitive(str(t.slice.value)) for t in n.targets) and REQ in self.marks(frame, n.value):
+                out.append(PRIVILEGED)
             elif isinstance(n, ast.Call) and _leaf(n) == "update" and isinstance(n.func, ast.Attribute) \
                     and dotted(n.func.value) == name:
                 out += [self.judge(frame, a, depth + 1) for a in n.args]
@@ -426,23 +436,31 @@ class _Writes:
             return call.args[pos.index(name)]
         return None
 
-    def _allowlisted(self, frame, comp: ast.DictComp) -> bool:
-        """Keys come from a constant collection, or are filtered by membership in one."""
+    @staticmethod
+    def _listed(allowed: frozenset) -> Optional[str]:
+        return PRIVILEGED if any(write_sensitive(n) for n in allowed) else None
+
+    def _allowlisted(self, frame, comp: ast.DictComp) -> Optional[frozenset]:
+        """The constant collection that keys come from or are filtered by, else None."""
         if len(comp.generators) != 1 or not isinstance(comp.key, ast.Name):
-            return False
+            return None
         gen = comp.generators[0]
         module, fn = frame.fn.module, frame.fn.node
-        if isinstance(gen.target, ast.Name) and gen.target.id == comp.key.id \
-                and _const_set(self.project, module, gen.iter, fn) is not None:
-            return True
-        return any(self._member(frame, cond, comp.key.id, ast.In) for cond in gen.ifs)
+        if isinstance(gen.target, ast.Name) and gen.target.id == comp.key.id:
+            chosen = _const_set(self.project, module, gen.iter, fn)
+            if chosen is not None:
+                return chosen
+        return next((got for got in (self._member(frame, c, comp.key.id, ast.In) for c in gen.ifs)
+                     if got is not None), None)
 
-    def _member(self, frame, cond, key: str, op) -> bool:
+    def _member(self, frame, cond, key: str, op) -> Optional[frozenset]:
         if isinstance(cond, ast.BoolOp) and isinstance(cond.op, ast.And) and op is ast.In:
-            return any(self._member(frame, v, key, op) for v in cond.values)
-        return (isinstance(cond, ast.Compare) and len(cond.ops) == 1 and isinstance(cond.ops[0], op)
-                and isinstance(cond.left, ast.Name) and cond.left.id == key
-                and _const_set(self.project, frame.fn.module, cond.comparators[0], frame.fn.node) is not None)
+            return next((got for got in (self._member(frame, v, key, op) for v in cond.values)
+                         if got is not None), None)
+        if isinstance(cond, ast.Compare) and len(cond.ops) == 1 and isinstance(cond.ops[0], op) \
+                and isinstance(cond.left, ast.Name) and cond.left.id == key:
+            return _const_set(self.project, frame.fn.module, cond.comparators[0], frame.fn.node)
+        return None
 
     def _type_of(self, frame, node) -> Optional[ModelInfo]:
         for p in self.paths(frame, node):
@@ -619,6 +637,9 @@ class _Writes:
         return out
 
     def _bulk(self, frame, node, verdict: str, how: str) -> _Write:
+        if verdict == PRIVILEGED:
+            return _Write(node, frame.fn.module, verdict, "medium", _PRIVILEGED_REVIEW,
+                          f"request data is written attribute by attribute ({how})")
         unread = verdict == UNREAD
         return _Write(node, frame.fn.module, verdict, "medium" if unread else "high",
                       "the written keys could not be read" if unread else "",
@@ -632,9 +653,11 @@ class _Writes:
         if leaf in ("update", "values") and len(call.args) == 1 and isinstance(call.func, ast.Attribute) \
                 and self._query_model(frame, call.func.value)[0]:
             values.append(call.args[0])
-        if not values:
+        named = [k for k in call.keywords if k.arg and write_sensitive(k.arg) and leaf not in _NOT_WRITES
+                 and REQ in self.marks(frame, k.value)]
+        if not values and not named:
             return []
-        verdict = _worst(self.judge(frame, v) for v in values)
+        verdict = _worst([self.judge(frame, v) for v in values] + ([PRIVILEGED] if named else []))
         if verdict is None:
             return []
         writes, model = self._target(frame, call)
@@ -648,8 +671,12 @@ class _Writes:
             review.append("the written keys could not be read")
         high = verdict == HIGH or info is not None and info.complete and any(write_sensitive(f) for f in info.fields)
         name = model.qualname if model is not None else dotted(call.func) or leaf
-        return [_Write(call, frame.fn.module, verdict, "high" if high and info is not None else "medium",
-                       "; ".join(review), f"client-chosen fields are written to `{name}`")]
+        severity = "high" if high and info is not None else "medium"
+        if verdict == PRIVILEGED:
+            severity = _LOWER[severity]
+            review.append(_PRIVILEGED_REVIEW)
+        return [_Write(call, frame.fn.module, verdict, severity, "; ".join(review),
+                       f"client-chosen fields are written to `{name}`")]
 
     def _setattr(self, frame, call: ast.Call) -> Optional[str]:
         fn = frame.fn.node
@@ -662,11 +689,13 @@ class _Writes:
         for up in shape.up(call):
             if isinstance(up, (ast.For, ast.AsyncFor)) \
                     and names & {n.id for n in ast.walk(up.target) if isinstance(n, ast.Name)}:
-                if isinstance(key, ast.Name) and self._guarded_key(frame, up, call, key.id):
-                    return None
+                allowed = self._guarded_key(frame, up, call, key.id) if isinstance(key, ast.Name) else None
+                if allowed is not None:
+                    return self._listed(allowed) if REQ in self.marks(frame, call.args[2]) else None
                 source = up.iter
-                if _const_set(self.project, frame.fn.module, source, fn) is not None:
-                    return None
+                allowed = _const_set(self.project, frame.fn.module, source, fn)
+                if allowed is not None:
+                    return self._listed(allowed) if REQ in self.marks(frame, call.args[2]) else None
                 looked_up = self._looked_up(frame, key, call.args[2])
                 while isinstance(source, ast.Call) and _leaf(source) in ("list", "items", "keys", "sorted"):
                     source = source.args[0] if isinstance(source.func, ast.Name) and source.args \
@@ -692,25 +721,31 @@ class _Writes:
                 if REQ in self.marks(frame, value.args[0]) else None
         return None
 
-    def _guarded_key(self, frame, loop, call, key: str) -> bool:
+    def _guarded_key(self, frame, loop, call, key: str) -> Optional[frozenset]:
+        """The constant names a membership test limits the loop's key to, else None."""
         shape = _shape(self.project, frame.fn.node)
         child = call
         for up in shape.up(call):
             if up is loop:
                 break
-            if isinstance(up, ast.If) and any(child is s for s in up.body) and self._member(frame, up.test, key,
-                                                                                          ast.In):
-                return True
+            if isinstance(up, ast.If) and any(child is s for s in up.body):
+                got = self._member(frame, up.test, key, ast.In)
+                if got is not None:
+                    return got
             child = up
         for st in loop.body:
             if st is child:
-                return False
-            if isinstance(st, ast.If) and self._member(frame, st.test, key, ast.NotIn) and st.body \
+                return None
+            if isinstance(st, ast.If) and st.body \
                     and isinstance(st.body[-1], (ast.Continue, ast.Raise, ast.Return, ast.Break)):
-                return True
-        return False
+                got = self._member(frame, st.test, key, ast.NotIn)
+                if got is not None:
+                    return got
+        return None
 
 
+# Calls that take column names as keywords without writing them.
+_NOT_WRITES = frozenset({"filter", "filter_by", "get", "where", "exclude", "dict"})
 _NOT_ORM_LIBS = frozenset(vf.sys.stdlib_module_names) | {
     "flask", "fastapi", "starlette", "werkzeug", "pydantic", "boto3", "botocore", "requests", "httpx", "jwt",
     "celery", "redis"}

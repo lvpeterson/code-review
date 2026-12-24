@@ -752,3 +752,32 @@ def test_response_model_still_filters(tmp_path, body):
 ])
 def test_one_exposure_per_return_line(tmp_path, body):
     _expect(tmp_path, "fastapi", _get(body), EXPOSE, HIGH)
+
+
+# P54: a privileged name in an explicit list filled from the request is REVIEW, not clean.
+@pytest.mark.parametrize("body,sev", [
+    ("u = User()\nfor k in ('name', 'is_admin'):\n    setattr(u, k, request.json[k])", "medium"),
+    ("u = User()\nfor k, v in request.json.items():\n    if k in ('name', 'is_admin'):\n        setattr(u, k, v)",
+     "medium"),
+    ("u = User()\nfor k, v in request.json.items():\n    if k not in ('name', 'is_admin'):\n        continue\n"
+     "    setattr(u, k, v)", "medium"),
+    ("data = request.json\nUser(name=data['name'], role=data['role'])", "medium"),
+    ("data = request.json\nUser(**{'name': data['name'], 'is_admin': data['a']})", "medium"),
+    ("User(**{k: v for k, v in request.json.items() if k in ('name', 'role')})", "medium"),
+    ("d = {'name': 'x'}\nd['role'] = request.json['role']\nUser(**d)", "medium"),
+    ("data = request.json\nNote(owner_id=data['owner'])", "low"),
+])
+def test_privileged_name_in_allowlist_is_review(tmp_path, body, sev):
+    _expect(tmp_path, "flask", _flask(body), MASS, (sev, "REVIEW"))
+
+
+@pytest.mark.parametrize("body", [
+    "u = User()\nfor k in ('name', 'email'):\n    setattr(u, k, request.json[k])",
+    "User(name=request.json['name'], email=request.json['email'])",
+    "User(name=request.json['name'], role='user')",
+    "User.query.filter_by(role=request.args['role'])",
+    "u = User()\nfor k in ('name', 'is_admin'):\n    setattr(u, k, load()[k])",
+    "d = dict(role=request.json['role'])",
+])
+def test_explicit_list_without_privileged_name_is_clean(tmp_path, body):
+    _expect(tmp_path, "flask", _flask(body), MASS)
