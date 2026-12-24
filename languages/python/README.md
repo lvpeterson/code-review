@@ -56,11 +56,11 @@ handle, not an edge case).
 (`@app.get(...)`, `@app.post(...)`) are syntactically identical to
 FastAPI's. `_app_index.py` builds a project-wide index of which framework
 each variable name (`app`, a `Blueprint`, an `APIRouter`, ...) was actually
-constructed as (by module, following imports), and each analyzer vetoes a match
-only when the object belongs to the *other* framework. An object with no
-visible constructor (a factory, a parameter) is vetoed only when its module
-imports the other framework and not this one. When ownership cannot be decided
-both analyzers keep the route -- under-reporting is worse than a duplicate --
+constructed as (by module, following imports, assignments and factory
+returns), and each analyzer vetoes a match only on a visible constructor of the
+*other* framework -- never on what a module happens to import. With no such
+proof both analyzers keep the route -- under-reporting is worse than a
+duplicate --
 and `merge.py` keeps one finding per check id, file and line across the Flask
 and FastAPI results, with a note naming both.
 
@@ -504,7 +504,6 @@ Business flows and inventory
 
 Routes and frameworks
 
-- An app from an imported factory, used in a module that imports FastAPI helpers and a Flask extension but not `flask` itself, is not claimed by the Flask analyzer.
 - PEP 695 type parameter expressions are not walked.
 - FastAPI `request.url` is not treated as a Host-header read, and CORS without credentials is not reported when route authentication is unknown.
 
@@ -521,6 +520,7 @@ Routes and frameworks
 - `form.validate()` and nested-method CSRF gates, an exempt view with a `SessionAuthentication` subclass overriding `authenticate`, and a token authentication class reading an unrelated cookie are reported.
 - Ownership checks inside a `with` block, a parent check made after the child was loaded by the parent (reported as certain), and `uid != current_user.id` before `get(uid)` are not credited.
 - `and_()`, a variable-separator `join`, attribute calls inside filter arguments, external scoping managers and `request.user.visible(qs)` give REVIEW.
+- A route on an app object whose constructor is out of sight is listed by both Flask and FastAPI; duplicate findings are merged, but a Flask-only rule can still fire on a FastAPI route.
 - After one permission class that allows every read, later loads in the same route can be rated REVIEW.
 - `repo.query(**body)` and tuple-unpacked keys give REVIEW; a `put_item` with no key entry, or with the user outside the key, is REVIEW.
 - DRF `get_queryset` filtered by a request value gives two findings; `IsOwner | AllowAny` is REVIEW low; nested routes may report twice; routes past the analysis cap lose the user marks.
