@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import re
+from dataclasses import replace
 from typing import Optional
 
 from checks.py import env
@@ -254,15 +255,44 @@ def _jwt_name(project: PyProject, module: str, func) -> str:
                 ref = _q(project, module, value)
                 if ref in _DECODE | _ENCODE | _PEEK:
                     return ref
-    elif isinstance(func, ast.Attribute) and func.attr in _JWT_VERBS:
-        made = [func.value] if isinstance(func.value, ast.Call) else (
-            tree.bindings(func.value) if isinstance(func.value, ast.Name) else [])
-        if isinstance(func.value, ast.Attribute):  # `self.codec = jwt.PyJWT()`
-            made = [n.value for n in tree.nodes if isinstance(n, ast.Assign)
-                    and any(isinstance(t, ast.Attribute) and t.attr == func.value.attr for t in n.targets)]
-        if any(isinstance(m, ast.Call) and _q(project, module, m.func) in _CODECS for m in made):
-            return f"jwt.{func.attr}"
+    elif isinstance(func, ast.Attribute) and func.attr in _JWT_VERBS and _codecs(project, module, func.value):
+        return f"jwt.{func.attr}"
     return ""
+
+
+def _made_by(project: PyProject, module: str, expr) -> list:
+    """The calls whose result `expr` may hold."""
+    tree = _tree(project, module)
+    if isinstance(expr, ast.Call):
+        return [expr]
+    if isinstance(expr, ast.Name):
+        made = tree.bindings(expr)
+    elif isinstance(expr, ast.Attribute):  # `self.codec = jwt.PyJWT()`
+        made = [n.value for n in tree.nodes if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Attribute) and t.attr == expr.attr for t in n.targets)]
+    else:
+        made = []
+    return [m for m in made if isinstance(m, ast.Call)]
+
+
+def _codecs(project: PyProject, module: str, expr) -> list:
+    """The `PyJWT(...)` constructor calls behind `expr`."""
+    return [m for m in _made_by(project, module, expr) if _q(project, module, m.func) in _CODECS]
+
+
+def _partials(project: PyProject, module: str, func) -> list:
+    """The `functools.partial(<decode>, ...)` calls a callee may be."""
+    if not isinstance(func, (ast.Name, ast.Attribute)):
+        return []
+    return [m for m in _made_by(project, module, func) if _q(project, module, m.func) == "functools.partial"
+            and m.args and _jwt_name(project, module, m.args[0]) in _DECODE]
+
+
+def _merged_call(partial: ast.Call, call: ast.Call) -> ast.Call:
+    """The decode that calling a partial makes: its arguments first, the call's keywords winning."""
+    own = {k.arg for k in call.keywords if k.arg is not None}
+    keywords = [k for k in partial.keywords if k.arg is None or k.arg not in own] + call.keywords
+    return ast.copy_location(ast.Call(partial.args[0], partial.args[1:] + call.args, keywords), call)
 
 
 def _from_header(project: PyProject, module: str, node, depth: int = 0) -> bool:
@@ -349,11 +379,13 @@ def _algorithms(project: PyProject, module: str, node, depth: int = 0) -> set:
 def _verification(project: PyProject, module: str, call: ast.Call, shift: int = 0) -> tuple:
     """(signature verification "on"/"off"/"unknown", algorithm states, options map) of a decode
     call. `shift` skips the leading arguments of `functools.partial`."""
-    q = _jwt_name(project, module, call.args[0] if shift else call.func)
+    func = call.args[0] if shift else call.func
+    q = _jwt_name(project, module, func)
     args = ast.Call(call.func, call.args[shift:], call.keywords)
 
     def reads_only(other: ast.Call) -> bool:
-        return _jwt_name(project, module, other.func) in _DECODE
+        return (_jwt_name(project, module, other.func) in _DECODE or _q(project, module, other.func) in _CODECS
+                or bool(_partials(project, module, other.func)))
 
     spread = _Map()
     for k in call.keywords:
@@ -367,21 +399,43 @@ def _verification(project: PyProject, module: str, call: ast.Call, shift: int = 
         return ([node] if node is not None else []) + spread.entries.get(name, [])
 
     jws = q == "jose.jws.verify"
+    positions = {"verify": 3 if jws else None, "algorithms": 2, "options": 3}
+    third = _arg(args, 2)
+    if q.startswith("jwt.") and third is not None:  # PyJWT 1.x: decode(token, key, verify, algorithms, options)
+        v = read_value(project, module, third)
+        if v.state == "const" and isinstance(v.value, bool):
+            positions = {"verify": 2, "algorithms": 3, "options": 4}
     options = _Map()
-    for node in [] if jws else given(3, "options"):
+    certain: set = set()  # keys a literal at the call site sets for sure
+    for node in [] if jws else given(positions["options"], "options"):
+        if isinstance(node, ast.Dict):
+            certain |= {_const_str(k) for k in node.keys}
         if isinstance(node, _Lit):
             options.unreadable = True
         else:
             _read_map(project, module, node, options, set(), reads_only)
-    if hidden and not jws and _arg(args, 3, "options") is None:
+    if hidden and not jws and _arg(args, positions["options"], "options") is None:
         options.unreadable = True
-    verify = given(3 if jws else None, "verify")
+    codecs = _codecs(project, module, func.value) if isinstance(func, ast.Attribute) else []
+    for codec in codecs:  # options given to the decoder apply to every decode it makes
+        ctor = _Map()
+        node = _arg(codec, 1 if _q(project, module, codec.func).endswith("PyJWS") else 0, "options")
+        if node is not None:
+            _read_map(project, module, node, ctor, set(), reads_only)
+        elif _splat(codec):
+            ctor.unreadable = True
+        for key, values in ctor.entries.items():
+            if key not in certain:
+                options.entries.setdefault(key, []).extend(values)
+        if ctor.unreadable and "verify_signature" not in certain:
+            options.unreadable = True
+    verify = given(positions["verify"], "verify")
     states = {_flag(project, module, verify), _flag(project, module, options.entries.get("verify_signature", []))}
     signature = "off" if "off" in states else "unknown" if "unknown" in states or options.unreadable or (
         hidden and not verify) else "on"
 
     algorithms: set = set()
-    for node in given(2, "algorithms"):
+    for node in given(positions["algorithms"], "algorithms"):
         algorithms |= _algorithms(project, module, node)
     if not algorithms:
         algorithms = {"unknown"} if hidden else {"absent"}
@@ -420,7 +474,9 @@ def _judge_decode(project: PyProject, site, q: str, rel: str, out: _Out, shift: 
         add("medium", "JWT decoded without an algorithm list",
             "Pass `algorithms=[...]` so the token cannot pick the verification method.")
     for claim in ("verify_exp", "verify_aud"):
-        if _flag(project, module, options.entries.get(claim, [])) == "off":
+        keyword = _kw(call, claim)  # PyJWT 1.x
+        values = options.entries.get(claim, []) + ([keyword] if keyword is not None else [])
+        if _flag(project, module, values) == "off":
             add("medium", f"JWT {claim[7:]} claim is not checked",
                 f"`{claim}` is off, so a token that is expired or meant for another service is accepted.")
 
@@ -438,11 +494,11 @@ def _covered(project: PyProject, module: str, peek: ast.Call, decodes: list) -> 
     if token is None or _root_name(token) is None:
         return False
     scope = _scope_of(tree, peek)
-    for call in decodes:
-        other = _arg(call, 0, "jwt", "token")
+    for call, effective in decodes:  # `call` is in the tree; `effective` has a partial's arguments
+        other = _arg(effective, 0, "jwt", "token")
         if other is None or ast.dump(other) != ast.dump(token) or _scope_of(tree, call) is not scope:
             continue
-        signature, algorithms, _ = _verification(project, module, call)
+        signature, algorithms, _ = _verification(project, module, effective)
         if signature != "on" or algorithms & {"none", "header"}:
             continue
         if not _conditions(tree, call, scope) <= _conditions(tree, peek, scope) \
@@ -690,9 +746,15 @@ def jwt_rules(project: PyProject) -> list:
             continue
         rel = project.module(module).pf.rel
         q = _jwt_name(project, module, call.func)
+        partials = [] if q else _partials(project, module, call.func)
         if q in _DECODE:
-            decodes.setdefault(module, []).append(call)
+            decodes.setdefault(module, []).append((call, call))
             _judge_decode(project, site, q, rel, out)
+        elif partials:
+            for partial in partials:
+                merged = _merged_call(partial, call)
+                decodes.setdefault(module, []).append((call, merged))
+                _judge_decode(project, replace(site, call=merged), _jwt_name(project, module, merged.func), rel, out)
         elif q == "functools.partial" and call.args:
             target = _jwt_name(project, module, call.args[0])
             if target in _DECODE:

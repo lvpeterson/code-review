@@ -400,3 +400,172 @@ def test_token_type_compare_is_clean(tmp_path):
 def test_test_modules_are_not_scanned(tmp_path):
     src = fn("return jwt.decode(token, key, verify=False)")
     assert scan(tmp_path, src, "PY-SESS-001", name="tests/test_x.py") == []
+
+
+# -- fix round 1 -----------------------------------------------------------------------------
+
+LOOSE = "{'verify_signature': False}"
+PARTIAL = J + "from functools import partial\n"
+
+
+@pytest.mark.parametrize("src", [
+    J + f"codec = jwt.PyJWT(options={LOOSE})\n"
+        "def f(t, k):\n    return codec.decode(t, k, algorithms=['HS256'])\n",
+    J + f"def f(t, k):\n    return jwt.PyJWT({LOOSE}).decode(t, k, algorithms=['HS256'])\n",
+    J + f"OPTS = {LOOSE}\ncodec = jwt.PyJWT(OPTS)\n"
+        "def f(t, k):\n    return codec.decode(t, k, algorithms=['HS256'])\n",
+    J + f"class S:\n    def __init__(self):\n        self.codec = jwt.PyJWT(options={LOOSE})\n"
+        "    def f(self, t, k):\n        return self.codec.decode(t, k, algorithms=['HS256'])\n",
+    J + f"codec = jwt.PyJWT({LOOSE})\n"
+        "def f(t, k):\n    return codec.decode(t, k, algorithms=['HS256'], options={'verify_exp': True})\n",
+    PARTIAL + "dec = partial(jwt.decode, algorithms=['HS256'])\n"
+        f"def f(t, k):\n    return dec(t, k, options={LOOSE})\n",
+    J + "import functools\ndec = functools.partial(jwt.decode, algorithms=['HS256'])\n"
+        f"def f(t, k):\n    return dec(t, k, options={LOOSE})\n",
+    PARTIAL + f"codec = jwt.PyJWT({LOOSE})\ndec = partial(codec.decode, algorithms=['HS256'])\n"
+        "def f(t, k):\n    return dec(t, k)\n",
+])
+def test_decoder_level_options(tmp_path, src):
+    found = scan(tmp_path, src, "PY-SESS-001")
+    assert found and set(verdicts(found)) == set(HIGH)
+    assert src.count("\n") in [f.line for f in found]
+
+
+@pytest.mark.parametrize("src", [
+    J + "codec = jwt.PyJWT()\ndef f(t, k):\n    return codec.decode(t, k, algorithms=['HS256'])\n",
+    J + f"codec = jwt.PyJWT({LOOSE})\ndef f(t, k):\n"
+        "    return codec.decode(t, k, algorithms=['HS256'], options={'verify_signature': True})\n",
+    PARTIAL + "dec = partial(jwt.decode, algorithms=['HS256'])\ndef f(t, k):\n    return dec(t, k)\n",
+])
+def test_decoder_level_options_clean(tmp_path, src):
+    assert scan(tmp_path, src, "PY-SESS-001") == []
+
+
+@pytest.mark.parametrize("src", [
+    H + "def register(username, mypassword):\n    return hashlib.md5(mypassword.encode()).hexdigest()\n",
+    H + "def check(u, enteredpassword, stored):\n    return hashlib.sha256(enteredpassword.encode()).hexdigest() == stored\n",
+    H + "def hash_pw(pw):\n    return hashlib.sha256(pw.encode()).hexdigest()\n",
+    H + "def f(userpass, passwordStr):\n    return hashlib.sha256(passwordStr.encode())\n",
+    H + "def f(form):\n    return hashlib.sha256(getattr(form, 'password').encode())\n",
+])
+def test_password_name_segments(tmp_path, src):
+    assert verdicts(scan(tmp_path, src, "PY-SESS-002")) == HIGH
+
+
+@pytest.mark.parametrize("expr", [
+    "token_length != 32", "a['token_version'] != user.token_version", "next_token == a", "page_token != a",
+    "signature_valid == a", "token_size == a", "a.token_expires == request", "token_ttl != a", "token_use == a",
+    "a.nextToken == request", "continuation_token == a", "sync_token != a",
+])
+def test_compare_of_length_version_or_cursor_is_clean(tmp_path, expr):
+    assert scan(tmp_path, cond(expr, "a, user, request"), "PY-SESS-005") == []
+
+
+@pytest.mark.parametrize("expr", ["token == provided", "a == valid_token", "a.next == user.token"])
+def test_compare_still_flagged(tmp_path, expr):
+    assert verdicts(scan(tmp_path, cond(expr, "a, token, provided, user"), "PY-SESS-005")) == MED
+
+
+@pytest.mark.parametrize("expr", [
+    "csrf == 'none'", "token == Keyword", "token == '('", "token != Token.Punctuation", "token == Kind.ACCESS",
+])
+def test_compare_with_a_word_or_member_is_clean(tmp_path, expr):
+    assert scan(tmp_path, cond(expr, "token, csrf"), "PY-SESS-005") == []
+
+
+@pytest.mark.parametrize("expr", [
+    "token == 'abc123XYZ'", "API_KEY == header", "token == Config.ADMIN_TOKEN", "token == Config.WEBHOOK_KEY",
+])
+def test_compare_with_a_secret_literal_or_constant_is_flagged(tmp_path, expr):
+    assert verdicts(scan(tmp_path, cond(expr, "token, header"), "PY-SESS-005")) == MED
+
+
+AUTH0 = """from jose import jwt
+ALGORITHMS = ['RS256']
+def requires_auth(token, jwks):
+    try:
+        header = jwt.get_unverified_header(token)
+    except jwt.JWTError:
+        raise ValueError('bad')
+    rsa_key = {}
+    for key in jwks['keys']:
+        if key['kid'] == header['kid']:
+            rsa_key = {'kty': key['kty'], 'n': key['n'], 'e': key['e']}
+    if rsa_key:
+        try:
+            payload = jwt.decode(token, rsa_key, algorithms=ALGORITHMS, audience='a')
+        except jwt.ExpiredSignatureError:
+            raise ValueError('expired')
+        return payload
+    raise ValueError('no key')
+"""
+
+
+@pytest.mark.parametrize("src", [AUTH0, AUTH0.replace("header['kid']", "header.get('kid')")])
+def test_kid_lookup_then_verified_decode_is_clean(tmp_path, src):
+    assert scan(tmp_path, src, "PY-SESS-001") == []
+
+
+def test_kid_lookup_with_header_algorithm_is_high(tmp_path):
+    src = AUTH0.replace("algorithms=ALGORITHMS", "algorithms=[header['alg']]")
+    assert ("high", "") in verdicts(scan(tmp_path, src, "PY-SESS-001"))
+
+
+@pytest.mark.parametrize("old,new", [
+    ("    raise ValueError('no key')\n", "    return header['kid']\n"),
+    ("    raise ValueError('no key')\n", ""),
+    ("            raise ValueError('expired')\n", "            pass\n"),
+    ("        return payload\n", "        return payload, header\n"),
+    ("    rsa_key = {}\n", "    rsa_key = {}\n    log(header)\n"),
+    ("    rsa_key = {}\n", "    rsa_key = {}\n    token = other()\n"),
+    ("jwt.decode(token, rsa_key, algorithms=ALGORITHMS, audience='a')", "jwt.decode(token, rsa_key)"),
+])
+def test_kid_lookup_not_covered(tmp_path, old, new):
+    assert old in AUTH0
+    found = scan(tmp_path, AUTH0.replace(old, new), "PY-SESS-001")
+    assert ("medium", "REVIEW") in verdicts(found)
+
+
+@pytest.mark.parametrize("src", [
+    *[H + f"def f(password):\n    return hashlib.{a}(password).hexdigest()\n"
+      for a in ("sha3_224", "sha3_256", "sha3_384", "sha3_512")],
+    H + "def f(password):\n    return hashlib.new('sha3-256', password).hexdigest()\n",
+    "import hmac\ndef f(key, password):\n    return hmac.new(key, password.encode(), 'sha256').hexdigest()\n",
+    "import hmac\ndef f(key, password):\n    return hmac.new(key, msg=password, digestmod='sha256')\n",
+    "import hmac\ndef f(key, password):\n    h = hmac.new(key, digestmod='sha256')\n    h.update(password)\n    return h\n",
+    "import hmac\ndef f(key, password):\n    return hmac.digest(key, password, 'sha256')\n",
+])
+def test_sha3_and_hmac_of_a_password(tmp_path, src):
+    assert verdicts(scan(tmp_path, src, "PY-SESS-002")) == HIGH
+
+
+def test_password_as_hmac_key_is_not_password_hashing(tmp_path):
+    src = "import hmac\ndef f(password, body):\n    return hmac.new(password, body, 'sha256').hexdigest()\n"
+    assert scan(tmp_path, src, "PY-SESS-002") == []
+
+
+@pytest.mark.parametrize("src", [
+    H + "def sign(password):\n    return hashlib.md5(password).hexdigest()\n",
+    H + "def make_token(user):\n    token = hashlib.sha1(user.password).hexdigest()\n    return token\n",
+])
+def test_password_hash_keeps_the_stronger_finding(tmp_path, src):
+    found = run(tmp_path, {"app.py": src}, "generic")
+    hits = [(f.check_id, f.severity, f.confidence) for f in found if f.check_id in ("PY-CRY-001", "PY-SESS-002")]
+    assert hits == [("PY-SESS-002", "high", None)]
+
+
+def test_password_hash_in_a_lambda_handler_is_one_finding(tmp_path):
+    src = H + "def handler(event, context):\n    return hashlib.md5(event['password'].encode()).hexdigest()\n"
+    found = run(tmp_path, {"app.py": src}, "lambda")
+    hits = [f for f in found if f.line == 3 and f.check_id in ("LMB-010", "PY-CRY-001", "PY-SESS-002")]
+    assert [f.severity for f in hits] == ["high"]
+
+
+@pytest.mark.parametrize("src,want", [
+    (fn("return jwt.decode(token, key, False)"), HIGH),
+    (fn("return jwt.decode(token, key, True, ['HS256'])"), []),
+    (fn("return jwt.decode(token, key, algorithms=['HS256'], verify_exp=False)"), MED),
+    (fn("return jwt.decode(token, key, algorithms=['HS256'], verify_aud=False)"), MED),
+])
+def test_pyjwt1_forms(tmp_path, src, want):
+    assert verdicts(scan(tmp_path, src, "PY-SESS-001")) == want
