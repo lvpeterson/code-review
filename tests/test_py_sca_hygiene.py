@@ -6,7 +6,7 @@ import pytest
 
 from pyfix import make_tree
 from pytaint import run, run_results
-from checks.py import rules_sca_hygiene as hygiene
+from checks.py import manifests, rules_sca_hygiene as hygiene
 from checks.py.project import clear_project_cache, get_project
 from core import html_report, report, sarif_report
 from core.models import Finding
@@ -82,7 +82,9 @@ def test_lock_or_exact_pins_are_clean(tmp_path, files):
 
 
 def test_uv_workspace_member_is_not_unpinned(tmp_path):
-    files = {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["member", "demo>=1"]\n',
+    files = {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["member", "demo>=1"]\n'
+                               '[tool.uv.workspace]\nmembers = ["member"]\n[tool.uv.sources]\n'
+                               'member = { workspace = true }\n',
              "member/pyproject.toml": '[project]\nname = "member"\ndependencies = []\n',
              "uv.lock": 'version = 1\n[[package]]\nname = "demo"\nversion = "1.2"\n'}
     assert scan(tmp_path, files) == []
@@ -630,3 +632,123 @@ def test_rules_are_linear(tmp_path):
     started = time.time()
     assert len(scan(tmp_path, files)) == 4
     assert time.time() - started < 30
+
+
+# -- index settings in pip and uv configuration files --------------------------------------------------------------
+@pytest.mark.parametrize("name, text, severity, line", [
+    ("pip.conf", "[global]\nextra-index-url = https://e.example.com/s\n", "medium", 2),
+    ("pip.ini", "[global]\ntrusted-host = e.example.com\n", "medium", 2),
+    (".pip/pip.conf", "[install]\nindex_url = http://e.example.com/s\n", "medium", 2),
+    ("pip.conf", "[global]\nfind-links =\n    https://a.example.com/s\n    http://b.example.com/s\n", "medium", 4),
+    ("uv.toml", "[[index]]\nurl = 'https://e.example.com/s'\n", "low", 2),
+    ("uv.toml", "extra-index-url = ['https://e.example.com/s']\n", "medium", 1),
+    ("uv.toml", "index-url = 'http://e.example.com/s'\n", "medium", 1),
+])
+def test_index_config_files(tmp_path, name, text, severity, line):
+    f = one(tmp_path, {name: text, "requirements.txt": PIN}, "PY-SCA-003")
+    assert (f.file, f.severity, f.line) == (name, severity, line)
+
+
+@pytest.mark.parametrize("name, text", [
+    ("pip.conf", "[global]\nindex-url = https://e.example.com/s\ntimeout = 60\n"),
+    ("uv.toml", "index-url = 'https://e.example.com/s'\n"),
+])
+def test_index_config_file_is_no_manifest(tmp_path, name, text):
+    assert scan(tmp_path, {name: text}) == []
+    assert not manifests.has_manifest(tmp_path)
+
+
+@pytest.mark.parametrize("name, text", [("pip.conf", "nonsense\n"), ("uv.toml", "[x\n")])
+def test_unreadable_config_file_is_reported(tmp_path, name, text):
+    got = run(tmp_path, {name: text, "requirements.txt": PIN}, "generic")
+    assert [f.file for f in got if f.check_id == "PY-SCA-001" and "not fully read" in f.title] == [name]
+
+
+# -- uv sources ----------------------------------------------------------------------------------------------------
+def uv(source, name="demo"):
+    return (f'[project]\nname = "a"\nversion = "1"\ndependencies = ["{name}"]\n[tool.uv.sources]\n'
+            f"{name} = {source}\n")
+
+
+REPO = "https://github.com/o/r.git"
+
+
+@pytest.mark.parametrize("source, severity, confidence", [
+    (f'{{ git = "{REPO}", branch = "main" }}', "medium", None),
+    (f'{{ git = "{REPO}", tag = "v1.0" }}', "medium", None),
+    (f'{{ git = "{REPO}" }}', "medium", None),
+    (f'{{ git = "{REPO}", tag = "{SHA}" }}', "medium", None),
+    (f'{{ git = "{REPO}", branch = "{SHA}" }}', "medium", None),
+    (f'{{ git = "{REPO}", rev = "abc1234" }}', "low", "REVIEW"),
+    ('{ url = "http://h.example.com/demo.tar.gz" }', "medium", None),
+    ('{ url = "https://h.example.com/demo.tar.gz" }', "low", "REVIEW"),
+    (f'[{{ git = "{REPO}", rev = "{SHA}", marker = "sys_platform == \'linux\'" }}, '
+     f'{{ git = "{REPO}", branch = "main", marker = "sys_platform != \'linux\'" }}]', "medium", None),
+])
+def test_uv_source_reference(tmp_path, source, severity, confidence):
+    f = one(tmp_path, {"pyproject.toml": uv(source)}, "PY-SCA-004")
+    assert (f.severity, f.confidence) == (severity, confidence)
+
+
+@pytest.mark.parametrize("source", [
+    f'{{ git = "{REPO}", rev = "{SHA}" }}', '{ path = "lib" }', '{ workspace = true }', '{ index = "internal" }',
+])
+def test_uv_source_that_needs_no_reference_finding(tmp_path, source):
+    files = {"pyproject.toml": uv(source), "lib/pyproject.toml": '[project]\nname = "demo"\n'}
+    assert scan(tmp_path, files, "PY-SCA-004") == []
+    if "index" not in source:
+        assert scan(tmp_path, files, "PY-SCA-002") == []
+
+
+def test_uv_source_locked_branch(tmp_path):
+    files = {"pyproject.toml": uv(f'{{ git = "{REPO}", branch = "main" }}'),
+             "uv.lock": f'version = 1\n[[package]]\nname = "demo"\nversion = "1.0"\n'
+                        f'source = {{ git = "{REPO}?branch=main#{SHA}" }}\n'}
+    f = one(tmp_path, files, "PY-SCA-004")
+    assert (f.severity, f.confidence) == ("low", "REVIEW")
+
+
+@pytest.mark.parametrize("source", [f'{{ git = "{REPO}" }}', '{ url = "https://h.example.com/d.tar.gz" }'])
+def test_uv_source_is_not_checked_against_advisories_as_clean(tmp_path, source):
+    got = [f for f in run(tmp_path, {"pyproject.toml": uv(source, "django")}, "generic")
+           if f.check_id == "PY-SCA-001"]
+    assert sorted(f.title for f in got) == ["Dependencies not fully read: pyproject.toml",
+                                            "Dependency cannot be checked: django"]
+
+
+@pytest.mark.parametrize("source", ['{ registry = "x" }', '{ git = 1 }', '"x"', '{ git = "u", path = "p" }'])
+def test_uv_source_of_unknown_shape_is_unread(tmp_path, source):
+    got = run(tmp_path, {"pyproject.toml": uv(source)}, "generic")
+    assert any(f.check_id == "PY-SCA-001" and "uv source" in f.description for f in got)
+
+
+# -- local members -------------------------------------------------------------------------------------------------
+def member(name):
+    return f'[project]\nname = "{name}"\nversion = "1"\n'
+
+
+@pytest.mark.parametrize("files", [
+    {"services/redis/pyproject.toml": member("redis"), "services/api/requirements.txt": "redis\n",
+     "poetry.lock": lock(("demo", "1.0"))},
+    {"examples/x/pyproject.toml": member("requests"), "requirements.txt": "requests\n"},
+    {"pyproject.toml": member("a") + '[tool.uv.workspace]\nmembers = ["packages/*"]\n',
+     "other/requests/pyproject.toml": member("requests"), "requirements.txt": "requests\n"},
+], ids=["sibling-service", "example", "not-a-member"])
+def test_a_same_named_project_hides_nothing(tmp_path, files):
+    assert "requirements.txt" in " ".join(f.file for f in scan(tmp_path, files, "PY-SCA-002"))
+
+
+@pytest.mark.parametrize("files", [
+    {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["member"]\n'
+                       '[tool.uv.workspace]\nmembers = ["packages/*"]\n',
+     "packages/m/pyproject.toml": member("member")},
+    {"pyproject.toml": '[project]\nname = "a"\ndependencies = ["member"]\n',
+     "uv.lock": 'version = 1\n[[package]]\nname = "member"\nversion = "1"\nsource = { editable = "member" }\n'},
+    {"pyproject.toml": poetry('member = { path = "member" }',
+                              '[project]\nname = "demo-app"\ndependencies = ["member"]\n'),
+     "member/pyproject.toml": member("member")},
+    {"requirements.txt": "-e ./member\nmember\n", "member/pyproject.toml": member("member")},
+], ids=["workspace-members", "lock-marks-local", "poetry-path", "requirements-path"])
+def test_real_local_members_are_not_unpinned(tmp_path, files):
+    assert scan(tmp_path, files, "PY-SCA-002") == []
+

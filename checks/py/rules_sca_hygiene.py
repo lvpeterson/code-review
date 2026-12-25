@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import configparser
+import fnmatch
 import ipaddress
 import os
 import posixpath
@@ -298,7 +299,7 @@ def unpinned(project: PyProject) -> list:
     paired, _ = _compiled(got)
     files: dict = {}
     for r in reqs:
-        if r.group not in _INSTALLED or _clauses(r.spec)[1] is not None or r.file in paired:
+        if r.group not in _INSTALLED or r.overridden or _clauses(r.spec)[1] is not None or r.file in paired:
             continue
         key = (r.file, r.name)
         if (r.settings and key in declared) or (not r.spec and key in pinned_here):
@@ -315,7 +316,7 @@ def unpinned(project: PyProject) -> list:
                 and (directory, r.name) in commits:
             continue                                   # the lock resolves it to one commit
         own = _own_name(project, r.file)
-        if r.name == own or (directory is not None and r.name in _local_names(project, got)):
+        if r.name == own or _is_local(project, got, r.file, r.name):
             continue                                   # this project, or a workspace member
         files.setdefault(r.file, {}).setdefault(r.name, r.line)
     unreadable = _unreadable_locks(got)
@@ -339,13 +340,44 @@ def unpinned(project: PyProject) -> list:
     return out
 
 
-def _local_names(project: PyProject, got) -> set:
+def _matches_member(pattern: str, path: str) -> bool:
+    """A uv workspace member pattern, segment by segment; ``**`` only as the last one."""
+    wanted, parts = pattern.strip("/").removeprefix("./").split("/"), path.split("/")
+    if wanted[-1] == "**":
+        wanted.pop()
+        parts = parts[:len(wanted)]
+    return len(wanted) == len(parts) and all(map(fnmatch.fnmatchcase, parts, wanted))
+
+
+def _local_names(project: PyProject, got) -> dict:
+    """directory -> names that are local members for the manifests at and under it: declared as a uv workspace member
+    or a path dependency, or marked local by the lock there. A project elsewhere with the same name hides nothing."""
     names = project.__dict__.get("_py_local_names")
     if names is None:
-        names = project.__dict__["_py_local_names"] = {
-            _own_name(project, f) for f in got.inv.manifests
-            if posixpath.basename(f).lower() in ("pyproject.toml", "setup.py", "setup.cfg")} - {""}
+        names = {}
+        for directory, name in got.inv.local_names:
+            names.setdefault(directory, set()).add(name)
+        installed = set(got.inv.local_dirs)
+        if got.inv.workspaces:
+            projects = {posixpath.dirname(f) for f in got.inv.manifests
+                        if posixpath.basename(f).lower() in ("pyproject.toml", "setup.py", "setup.cfg")}
+            for root, members, exclude in got.inv.workspaces:
+                prefix = (root + "/").lstrip("/")
+                for d in projects:
+                    rel = d[len(prefix):] if d.startswith(prefix) else ""
+                    if rel and any(_matches_member(p, rel) for p in members[:100]) \
+                            and not any(_matches_member(p, rel) for p in exclude[:100]):
+                        installed.add((root, d))
+        for directory, d in installed:
+            name = manifests.canonical_name(_packaging(project, d)[0])
+            names.setdefault(directory, set()).add(name)
+        project.__dict__["_py_local_names"] = names
     return names
+
+
+def _is_local(project: PyProject, got, file: str, name: str) -> bool:
+    local = _local_names(project, got)
+    return bool(name) and any(name in local.get(d, ()) for d in _above(posixpath.dirname(file)))
 
 
 # -- PY-SCA-003 -----------------------------------------------------------------------------------------------------
@@ -424,7 +456,7 @@ def _locked_commits(got) -> set:
 def _reference_problem(r, locked: bool):
     """(severity, needs a person, reason), or None when what gets installed is fixed."""
     if r.vcs:
-        if r.vcs == "git" and _COMMIT.fullmatch(r.ref):
+        if r.vcs == "git" and _COMMIT.fullmatch(r.ref) and not r.movable:
             return None
         if locked:
             return "low", True, "a branch or tag, which a lockfile resolves to a commit; an install without it moves"
@@ -504,7 +536,7 @@ def no_lock_or_hashes(project: PyProject) -> list:
         if directory in locks:
             continue
         above = next((d for d in _above(directory) if d in locks), None)
-        if above is not None and all(n in locks[above] or n in _local_names(project, got) for n in names):
+        if above is not None and all(n in locks[above] or _is_local(project, got, names[n].file, n) for n in names):
             continue
         missing = [r for n, r in names.items() if n not in fixed.get(directory, ())]
         if not missing:

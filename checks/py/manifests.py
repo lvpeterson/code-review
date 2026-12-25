@@ -57,6 +57,8 @@ class Requirement:
     group: str = field(default="main", kw_only=True)      # main, dev, optional, constraint or build
     settings: bool = field(default=False, kw_only=True)   # a Poetry table of settings, with no version of its own
     build_only: bool = field(default=False, kw_only=True)  # a constraint on build requirements only
+    movable: bool = field(default=False, kw_only=True)    # ``ref`` names a tag or branch, so it is never a commit
+    overridden: bool = field(default=False, kw_only=True)  # a uv source installs it from somewhere else
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,9 @@ class Inventory:
     manifests: list[str] = field(default_factory=list)
     lockfiles: list[str] = field(default_factory=list)
     includes: dict[str, list[str]] = field(default_factory=dict)    # by -r or -c
+    local_names: set = field(default_factory=set)     # (directory, name) declared or locked as a local member
+    local_dirs: set = field(default_factory=set)      # (directory, directory of a project it installs by path)
+    workspaces: list = field(default_factory=list)    # (directory, uv workspace member patterns, excluded ones)
     cut: set = field(default_factory=set)      # (file, line) where what followed a URL may be the rest of it
 
 
@@ -143,6 +148,10 @@ _EXTRAS = re.compile(r"\[[^\[\]]*\]$")
 _ARCHIVES = (".whl", ".zip", ".egg", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")
 _NOT_A_REQUIREMENT = "not a requirement that can be read"
 _DEV_SEGMENTS = {"dev", "test", "docs", "lint"}
+
+
+def _dir(rel: str) -> str:
+    return rel.rpartition("/")[0]
 
 
 def _is_dev(name: str) -> bool:
@@ -483,6 +492,7 @@ class _Scan:
             parts = real.relative_to(self.root).parts
             skipped = any(p in _SKIP_DIRS for p in parts) or self.project._skipped(parts + ("",))
             if not skipped and any((real / m).is_file() for m in ("setup.py", "setup.cfg", "pyproject.toml")):
+                self.inv.local_dirs.add((_dir(f.rel), "/".join(parts)))
                 return
         self.unread(f.rel, number, "a local path or archive whose dependencies are not read")
 
@@ -829,6 +839,44 @@ def _read_setup_cfg(text: str, rel: str, inv: Inventory) -> None:
                     _add_requirement(inv, rel, number, item, group, marker)
 
 
+# -- pip.conf, pip.ini and uv.toml: where packages come from, not what is depended on ------------------------------
+_PIP_KEYS = ("index-url", "extra-index-url", "trusted-host", "find-links")
+
+
+def _read_pip_conf(text: str, rel: str, inv: Inventory) -> None:
+    lines = text.splitlines()
+    if any(len(line) > MAX_CFG_LINE for line in text.split("\n")):
+        inv.unread.append(Unread(rel, 1, "has a line too long to read"))
+        return
+    parser = configparser.ConfigParser(interpolation=None, default_section="\n", strict=False)
+    try:
+        parser.read_string(text)
+    except configparser.Error as ex:
+        inv.unread.append(Unread(rel, getattr(ex, "lineno", None) or 1, f"not readable as INI ({type(ex).__name__})"))
+        return
+    where = _cfg_lines(lines)
+    for section in parser.sections():
+        for key in parser.options(section):
+            kind = key.replace("_", "-")
+            if kind not in _PIP_KEYS:
+                continue
+            value = parser.get(section, key).strip()
+            items = value.split()
+            if any("@" in item and "://" not in item for item in items):
+                items = [value]                  # a URL with a space in it: kept whole, so no part is shown as a host
+            got = where.get((section, key), [])
+            for item in items:
+                number = next((n for n, line in got if item in line), got[0][0] if got else 1)
+                inv.indexes.append(IndexSetting(kind, item, rel, number, tool="pip"))
+
+
+def _read_uv_toml(text: str, rel: str, inv: Inventory) -> None:
+    doc = _Doc(text, rel, inv)
+    data = _toml(doc)
+    if data is not None:
+        _uv_indexes(doc, data)
+
+
 # -- runtime files and Dockerfiles ---------------------------------------------------------------------------------
 _RUNTIME = re.compile(r"(?:python-)?(\d+(?:\.\d+)*(?:[A-Za-z]+\d*)?(?:-dev)?)")
 
@@ -985,6 +1033,9 @@ class _Doc:
                     for m in _STRING.finditer(line):
                         self.strings.setdefault(m[1] if m[1] is not None else m[2], number)
         return self.strings.get(value, 1)
+
+    def local_name(self, name: str) -> None:
+        self.inv.local_names.add((_dir(self.rel), canonical_name(name)))
 
     def unread(self, why: str, name: str = "") -> None:
         self.inv.unread.append(Unread(self.rel, self.at(name), why))
@@ -1172,6 +1223,8 @@ def _poetry_dependency(doc: _Doc, name: str, value, group: str) -> None:
         group = "optional"
     marker = _marker(entry, _POETRY_MARKERS)
     if "path" in entry or "file" in entry:
+        if _is_local_dir(entry.get("path", entry.get("file"))):
+            doc.local_name(name)
         doc.unread("a local path or archive whose dependencies are not read", name)
         return
     if "git" in entry or "url" in entry:
@@ -1179,7 +1232,8 @@ def _poetry_dependency(doc: _Doc, name: str, value, group: str) -> None:
         url = entry["git" if vcs else "url"]
         ref = next((entry[k] for k in ("rev", "tag", "branch") if isinstance(entry.get(k), str)), "")
         if isinstance(url, str):
-            doc.add(name, "", group, url=url, vcs=vcs, ref=ref, marker=marker)
+            movable = not isinstance(entry.get("rev"), str) and bool(ref)
+            doc.add(name, "", group, url=url, vcs=vcs, ref=ref, marker=marker, movable=movable)
         doc.unread("a git or URL dependency, whose version is not known", name)
         return
     version = entry.get("version")
@@ -1272,8 +1326,16 @@ def _uv(doc: _Doc, uv: dict) -> None:
     for key, group in (("dev-dependencies", "dev"), ("override-dependencies", "main"),
                        ("constraint-dependencies", "constraint"), ("build-constraint-dependencies", "constraint")):
         doc.requirements(uv.get(key), f"tool.uv.{key}", group, key == "build-constraint-dependencies")
-    for name in doc.table(uv.get("sources"), "tool.uv.sources"):
-        doc.unread("a uv source override changes where a dependency comes from and is not read", name)
+    _uv_indexes(doc, uv)
+    workspace = doc.table(uv.get("workspace"), "tool.uv.workspace")
+    if workspace:
+        members, exclude = ([p for p in doc.array(workspace.get(k), f"tool.uv.workspace.{k}") if isinstance(p, str)]
+                            for k in ("members", "exclude"))
+        doc.inv.workspaces.append((_dir(doc.rel), members, exclude))
+
+
+def _uv_indexes(doc: _Doc, uv: dict) -> None:
+    """The index settings of [tool.uv] or of a uv.toml."""
     for index in doc.tables(uv.get("index"), "tool.uv.index"):
         kind = "index-url" if index.get("default") is True else "source"
         doc.index(kind, index.get("url"), "a uv index", index.get("explicit") is True, tool="uv")
@@ -1283,6 +1345,58 @@ def _uv(doc: _Doc, uv: dict) -> None:
             value = table.get(key)
             for url in value if isinstance(value, list) else [] if value is None else [value]:
                 doc.index(kind, url, f"tool.uv {key}")
+
+
+_UV_KINDS = ("git", "url", "path", "workspace", "index")
+_UV_KEYS = {*_UV_KINDS, "rev", "tag", "branch", "subdirectory", "editable", "package", "marker", "extra", "group"}
+
+
+def _uv_source(value) -> str:
+    """The kind of one uv source, or "" when its shape is not known."""
+    if not isinstance(value, dict) or set(value) - _UV_KEYS:
+        return ""
+    kinds = [k for k in _UV_KINDS if k in value]
+    if len(kinds) != 1:
+        return ""
+    got = value[kinds[0]]
+    good = got is True if kinds[0] == "workspace" else isinstance(got, str) and bool(got)
+    return kinds[0] if good else ""
+
+
+def _uv_sources(doc: _Doc, sources: dict, first: int) -> None:
+    """Join [tool.uv.sources] to the dependencies it overrides. ``first``: where this file's requirements start. A git
+    or URL source gives an entry of its own with the URL and ref. The declared entry stays, for what pip installs."""
+    reqs = doc.inv.requirements
+    declared: dict = {}
+    for at in range(first, len(reqs)):
+        if reqs[at].group != "constraint" and not reqs[at].url:
+            declared.setdefault(reqs[at].name, []).append(at)
+    for name, value in sources.items():
+        items = value if isinstance(value, list) else [value]
+        kinds = [_uv_source(item) for item in items]
+        if not items or not all(kinds):
+            doc.unread("a uv source override that is not understood changes where a dependency comes from", name)
+            continue
+        own = declared.get(canonical_name(name), [])
+        group = reqs[own[0]].group if own else "main"
+        # an entry is replaced only when one source applies everywhere and it is not an index
+        if len(items) == 1 and kinds[0] != "index" and not {"marker", "extra", "group"} & set(items[0]):
+            for at in own:
+                reqs[at] = replace(reqs[at], overridden=True)
+        for item, kind in zip(items, kinds):
+            if kind in ("git", "url"):
+                ref_key = next((k for k in ("rev", "tag", "branch") if isinstance(item.get(k), str)), "")
+                marker = item.get("marker")
+                doc.add(name, "", group, url=item[kind], vcs="git" if kind == "git" else "",
+                        ref=item[ref_key] if ref_key and kind == "git" else "",
+                        movable=ref_key in ("tag", "branch"), marker=marker if isinstance(marker, str) else "")
+                doc.unread("a git or URL dependency, whose version is not known", name)
+            elif kind == "path":
+                if _is_local_dir(item[kind]):
+                    doc.local_name(name)
+                doc.locals.append((doc.at(name), item[kind]))
+            elif kind == "workspace":
+                doc.local_name(name)
 
 
 def _dependency_groups(doc: _Doc, groups: dict) -> None:
@@ -1303,6 +1417,7 @@ def _read_pyproject(text: str, rel: str, inv: Inventory):
     data = _toml(doc)
     if data is None:
         return doc.locals
+    first = len(inv.requirements)
     project = doc.table(data.get("project"), "[project]")
     doc.runtime("requires-python", project.get("requires-python"), "requires-python", "requires-python")
     doc.requirements(project.get("dependencies"), "[project] dependencies", "main")
@@ -1324,6 +1439,8 @@ def _read_pyproject(text: str, rel: str, inv: Inventory):
         doc.unread("tool.flit.metadata requirements are not read", "requires")
     if any("dependencies" in key for key in _keys(tool.get("pixi"))):
         doc.unread("tool.pixi dependencies are not read", "pixi")
+    uv = doc.table(tool.get("uv"), "tool.uv")
+    _uv_sources(doc, doc.table(uv.get("sources"), "tool.uv.sources"), first)
     return doc.locals
 
 
@@ -1356,6 +1473,8 @@ def _pipfile_dependency(doc: _Doc, name: str, value, group: str) -> None:
         doc.unread("a git or URL dependency, whose version is not known", name)
     elif "path" in entry or "file" in entry:
         if isinstance(path, str) and path:
+            if _is_local_dir(path):
+                doc.local_name(name)
             doc.locals.append((doc.at(name), path))
         else:
             doc.unread("a local path that cannot be read", name)
@@ -1460,6 +1579,7 @@ def _read_pipfile_lock(text: str, rel: str, inv: Inventory):
                 continue
             vcs = next((k for k in _VCS_KEYS if k in entry), "")
             if not vcs and ("path" in entry or "file" in entry) and _is_local_dir(entry.get("path", entry.get("file"))):
+                doc.local_name(name)
                 continue                                    # this project or another local one
             version = entry.get("version")
             if version is not None:
@@ -1504,6 +1624,7 @@ def _read_poetry_lock(text: str, rel: str, inv: Inventory):
         source = doc.table(package.get("source"), "a package source")
         kind = source.get("type")
         if kind == "directory" and _is_local_dir(source.get("url")):
+            doc.local_name(name)
             continue
         vcs = kind if kind in _VCS_KEYS else ""
         category = package.get("category")
@@ -1520,6 +1641,7 @@ def _read_uv_lock(text: str, rel: str, inv: Inventory):
     for package in packages:
         source = doc.table(package.get("source"), "a package source")
         if any(_is_local_dir(source.get(k)) for k in ("editable", "virtual", "directory")):
+            doc.local_name(package["name"])
             continue                                        # this project, a workspace member or a local one
         vcs, ref = "", ""
         if "git" in source:
@@ -1542,6 +1664,7 @@ def _read_pdm_lock(text: str, rel: str, inv: Inventory):
         name, version = package["name"], package.get("version")
         vcs = next((k for k in _VCS_KEYS if k in package), "")
         if not vcs and "path" in package and _is_local_dir(package["path"]):
+            doc.local_name(name)
             continue                                        # this project or another local one
         _locked_entry(doc, name, version, vcs=vcs, ref=package.get("revision", package.get("ref")) if vcs else "",
                       unpublished="url" in package or "path" in package,
@@ -1622,7 +1745,8 @@ def _read_conda(text: str, rel: str, inv: Inventory) -> None:
 
 
 # -- dispatch ------------------------------------------------------------------------------------------------------
-# lower-case file name -> (what the file counts as: "manifest", "lockfile", "runtime", or "" when the reader decides;
+# lower-case file name -> (what the file counts as: "manifest", "lockfile", "runtime", "config" for index settings,
+# or "" when the reader decides;
 # reader(text, rel, inventory), which may return (line, local path) pairs to check)
 READERS = {
     "setup.py": ("manifest", _read_setup_py),
@@ -1635,6 +1759,9 @@ READERS = {
     "poetry.lock": ("lockfile", _read_poetry_lock),
     "uv.lock": ("lockfile", _read_uv_lock),
     "pdm.lock": ("lockfile", _read_pdm_lock),
+    "pip.conf": ("config", _read_pip_conf),
+    "pip.ini": ("config", _read_pip_conf),
+    "uv.toml": ("config", _read_uv_toml),
 }
 
 
@@ -1695,7 +1822,7 @@ def has_manifest(root: Path) -> bool:
 def _is_dependency_name(name: str) -> bool:
     got = READERS.get(name)
     if got is not None:
-        return got[0] != "runtime"
+        return got[0] not in ("runtime", "config")
     return name in _CONDA or _PYLOCK.fullmatch(name) is not None
 
 
