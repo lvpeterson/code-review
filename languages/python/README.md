@@ -332,14 +332,21 @@ XML-001, with the severity and certainty a request would get) and to the
 
 - PY-XSS-003: event data in `body` with an HTML `Content-Type` (`headers` or
   `multiValueHeaders`, any case). A missing, non-constant or unreadable type is
-  REVIEW low. `application/json`, `+json`, `text/plain` and escaped values are clean.
-- REDIRECT-001: event data in a `Location` header, with the checks
-  `flask.redirect` accepts. A URL signed by a boto3 S3 client is clean.
+  REVIEW low. `application/json`, `+json`, `text/plain` and escaped values are
+  clean, and so is `json.dumps` with no type when every header is readable.
+- REDIRECT-001: event data in a `Location` header of a 3xx reply, with the
+  checks `flask.redirect` accepts. A missing or unreadable `statusCode` is
+  REVIEW; another constant status does not redirect. A URL signed by a boto3 S3
+  client is clean.
 
 The response is read from dict literals, `dict(...)`, stores, `update`,
-unpacking, and project helpers whose value is returned or that are handed the
-dict. Not followed: response objects of a library (Powertools `Response`), a
-handler reached by dynamic dispatch, a decorator that rewrites the return value.
+unpacking, and project helpers and methods whose value is returned or that are
+handed the dict. A reply that cannot be followed (a library response object, a
+call that does not resolve, a handler under an unknown decorator) is listed in
+one scan note, and is REVIEW when event data went into the call. A library given
+the whole event (`app.resolve(event, context)`) is listed only. Not followed and
+not noted: a reply built by a comprehension or round-tripped through
+`json.loads`.
 
 For Lambda these stay REVIEW or are not traced from `event`: outbound request
 URLs (LMB-005 is always REVIEW), log messages (PY-LOG-001 REVIEW) and calls to a
