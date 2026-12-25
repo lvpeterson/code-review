@@ -835,3 +835,10 @@ def test_followed_names_are_linear(tmp_path):
     assert scan(tmp_path, {"setup.py": SETUP.format(body)}, "PY-SCA-006") == []
     assert time.time() - started < 8
 
+
+
+def test_uv_source_of_an_undeclared_name(tmp_path):
+    source = '[tool.uv.sources]\ndemo = { git = "https://github.com/o/r.git" }\n'
+    assert scan(tmp_path / "a", {"pyproject.toml": source}, "PY-SCA-004") == []
+    files = {"pyproject.toml": '[tool.uv.workspace]\nmembers = ["m"]\n' + source}
+    assert one(tmp_path / "b", files, "PY-SCA-004").severity == "medium"

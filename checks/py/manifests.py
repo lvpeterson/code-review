@@ -1374,9 +1374,11 @@ def _uv_source(value) -> str:
     return kinds[0] if good else ""
 
 
-def _uv_sources(doc: _Doc, sources: dict, first: int) -> None:
+def _uv_sources(doc: _Doc, sources: dict, first: int, workspace: bool) -> None:
     """Join [tool.uv.sources] to the dependencies it overrides. ``first``: where this file's requirements start. A git
-    or URL source gives an entry of its own with the URL and ref. The declared entry stays, for what pip installs."""
+    or URL source gives an entry of its own with the URL and ref. The declared entry stays, for what pip installs. A
+    source for a name this file does not declare gives an entry only at a workspace root, whose sources its members
+    use."""
     reqs = doc.inv.requirements
     declared: dict = {}
     for at in range(first, len(reqs)):
@@ -1396,12 +1398,14 @@ def _uv_sources(doc: _Doc, sources: dict, first: int) -> None:
                 reqs[at] = replace(reqs[at], overridden=True)
         for item, kind in zip(items, kinds):
             if kind in ("git", "url"):
+                doc.unread("a git or URL dependency, whose version is not known", name)
+                if not (own or workspace):
+                    continue
                 ref_key = next((k for k in ("rev", "tag", "branch") if isinstance(item.get(k), str)), "")
                 marker = item.get("marker")
                 doc.add(name, "", group, url=item[kind], vcs="git" if kind == "git" else "",
                         ref=item[ref_key] if ref_key and kind == "git" else "",
                         movable=ref_key in ("tag", "branch"), marker=marker if isinstance(marker, str) else "")
-                doc.unread("a git or URL dependency, whose version is not known", name)
             elif kind == "path":
                 if _is_local_dir(item[kind]):
                     doc.local_name(name)
@@ -1451,7 +1455,7 @@ def _read_pyproject(text: str, rel: str, inv: Inventory):
     if any("dependencies" in key for key in _keys(tool.get("pixi"))):
         doc.unread("tool.pixi dependencies are not read", "pixi")
     uv = doc.table(tool.get("uv"), "tool.uv")
-    _uv_sources(doc, doc.table(uv.get("sources"), "tool.uv.sources"), first)
+    _uv_sources(doc, doc.table(uv.get("sources"), "tool.uv.sources"), first, bool(uv.get("workspace")))
     return doc.locals
 
 
