@@ -223,9 +223,9 @@ def _name_role(rel: str) -> int | None:
     if extension not in ("txt", "in"):
         return None
     words = re.split(r"[-_.]", stem)
-    if "constraints" in words:
+    if any(w.startswith("constraints") for w in words):
         return _CONSTRAINT
-    if "requirements" in words or (len(parts) > 1 and parts[-2] == "requirements"):
+    if any(w.startswith("requirements") for w in words) or (len(parts) > 1 and parts[-2] == "requirements"):
         return _own_role(name)
     return None
 

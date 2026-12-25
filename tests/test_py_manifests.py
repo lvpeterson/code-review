@@ -573,6 +573,7 @@ def test_setup_py_every_setup_call_is_read(tmp_path):
     ("test.requirements.txt", "dev"), ("base-requirements.txt", "main"), ("test-constraints.txt", "constraint"),
     ("prod_constraints.in", "constraint"), ("Requirements-Prod.TXT", "main"), ("requirements/base.in", "main"),
     ("requirements/dev.in", "dev"), ("requirements/constraints.in", "constraint"), ("api/py.requirements.in", "main"),
+    ("requirements2.txt", "main"), ("requirementsdev.txt", "main"), ("constraints2.txt", "constraint"),
 ])
 def test_discovered_file_names(tmp_path, name, group):
     i = inv(tmp_path, {name: "django==1.0\n"})
@@ -582,7 +583,7 @@ def test_discovered_file_names(tmp_path, name, group):
 
 def test_other_file_names_are_not_discovered(tmp_path):
     i = inv(tmp_path, {n: "django==1.0\n" for n in (
-        "myrequirementsdoc.txt", "requirementsdoc.txt", "myconstraints.txt", "requirements.md", "notes.in",
+        "myrequirementsdoc.txt", "myconstraints.txt", "requirements.md", "notes.in",
         "requirements/sub/notes.txt")})
     assert not i.requirements and not i.manifests and not i.unread
 
