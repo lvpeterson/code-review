@@ -117,8 +117,8 @@ class IndexSetting:
 
 @dataclass(frozen=True)
 class RuntimePin:
-    """``source`` is requires-python, runtime.txt, .python-version, dockerfile or pipfile. ``spec`` is a specifier
-    for requires-python and a bare version for the others."""
+    """``source`` is requires-python, runtime.txt, .python-version, dockerfile, pipfile or lambda-template. ``spec``
+    is a specifier for requires-python and a bare version for the others (a Pipfile may hold either)."""
     source: str
     spec: str
     file: str
@@ -978,6 +978,11 @@ def _runtime_reader(source: str):
 _VAR = re.compile(r"\$(?:\{([A-Za-z_]\w*)(?:(:?-)([^{}$]*))?\}|([A-Za-z_]\w*))")
 _TAG = re.compile(r"(\d+(?:\.\d+){0,2}(?:(?:a|b|rc)\d+)?)t?(?:-.*)?")      # "t": free-threaded
 _DOCKER_HUB = {"", "docker.io", "index.docker.io", "registry-1.docker.io"}
+_OFFICIAL = {(r, p) for r in _DOCKER_HUB for p in ("", "library")} | {("public.ecr.aws", "docker/library"),
+                                                                       ("mirror.gcr.io", "library")}
+_DATED_TAG = re.compile(r"(\d+\.\d+)\.20\d\d\.\d\d\.\d\d(?:\.\d+)?(?:-.*)?")      # AWS Lambda base images
+# what, anywhere in a Dockerfile, shows that an unknown base image runs Python
+_SHOWS_PYTHON = re.compile(r"(?i)python|\.py\b|(?<![\w-])(?:pip3?|pipenv|pipx|uvx?|poetry|gunicorn|uvicorn)(?![\w-])")
 
 
 def _instructions(text: str):
@@ -1014,6 +1019,7 @@ def _read_dockerfile(text: str, rel: str, inv: Inventory) -> None:
     args: dict[str, str] = {}
     stages: set[str] = set()
     seen_from = False
+    unknown: list[int] = []      # FROM lines whose image is wholly a build argument
     for number, instruction in _instructions(text):
         words = instruction.split()
         keyword = words[0].upper() if words else ""
@@ -1048,13 +1054,15 @@ def _read_dockerfile(text: str, rel: str, inv: Inventory) -> None:
                 registry, parts = parts[0], parts[1:]
             last, _, tag = parts[-1].partition(":")
             if "$" in image:
-                if last == "python" or "$" in last:
+                if "$" in last:
+                    unknown.append(number)
+                elif last == "python":
                     why = "the base image uses a build argument with no default, so its version is not known"
             elif last == "python" or (last == "aws-lambda-python" and parts[:-1] == ["amazon"]):
-                m = _TAG.fullmatch(tag)
                 aws = ((registry == "public.ecr.aws" and parts[:-1] == ["lambda"])
                        or (registry in _DOCKER_HUB and last == "aws-lambda-python"))
-                if not aws and (registry not in _DOCKER_HUB or parts[:-1] not in ([], ["library"])):
+                m = (aws and _DATED_TAG.fullmatch(tag)) or _TAG.fullmatch(tag)
+                if not aws and (registry, "/".join(parts[:-1])) not in _OFFICIAL:
                     why = "a python image that is not the official one; its version is not checked"
                 elif m:
                     version = m[1]
@@ -1066,6 +1074,39 @@ def _read_dockerfile(text: str, rel: str, inv: Inventory) -> None:
             inv.runtimes.append(RuntimePin("dockerfile", version, rel, number))
         if alias:
             stages.add(alias)
+    if unknown and any(_SHOWS_PYTHON.search(instruction) for _, instruction in _instructions(text)):
+        why = "the base image uses a build argument with no default, so its version is not known"
+        inv.unread += [Unread(rel, number, why) for number in unknown]
+
+
+# -- Lambda templates ----------------------------------------------------------------------------------------------
+_RUNTIME_KEY = re.compile(r"""(?:^\s*(?:-\s+)?|[{,]\s*)(["']?)[Rr]untime\1\s*:(?=\s|$)""")
+_YAML_COMMENT = re.compile(r"(?:^|(?<=\s))#.*")
+_YAML_PROPERTY = re.compile(r"(?:[&!][\w!.:-]*\s+)*")          # an anchor or a type tag before a value
+_PY_RUNTIME = re.compile(r"""(["']?)python(\d+\.\d+)\1\s*(?:[,}\]].*)?""")
+_REFERENCE = re.compile(r"""["']?(?:[!*{]|python|Ref\s*:|Fn::)|.*(?:\$\{|\{\{)""")
+
+
+def _read_template(text: str, rel: str, inv: Inventory) -> None:
+    """``Runtime: pythonX.Y`` in a SAM, CloudFormation or serverless file, read line by line."""
+    lines = [_YAML_COMMENT.sub("", line).rstrip() for line in text.split("\n")]
+    python = any("python" in line.lower() for line in lines)
+    for number, line in enumerate(lines, 1):
+        if len(line) > MAX_LINE:
+            inv.unread.append(Unread(rel, number, "line too long to read"))
+            continue
+        for key in _RUNTIME_KEY.finditer(line):
+            value = line[key.end():].strip()
+            value = value[_YAML_PROPERTY.match(value + " ").end():] if value.startswith(("&", "!!")) else value
+            if not value or value[0] in ">|":               # the value is on the next line
+                after = next((x for x in lines[number:number + 5] if x), "")
+                if len(after) - len(after.lstrip()) > len(line) - len(line.lstrip()):
+                    value = after.strip()
+            m = _PY_RUNTIME.fullmatch(value)
+            if m:
+                inv.runtimes.append(RuntimePin("lambda-template", m[2], rel, number))
+            elif python and _REFERENCE.match(value):
+                inv.unread.append(Unread(rel, number, "the Lambda runtime is a reference, so it is not determined"))
 
 
 # -- TOML files and lockfiles --------------------------------------------------------------------------------------
@@ -1854,6 +1895,8 @@ READERS = {
     "pip.conf": ("config", _read_pip_conf),
     "pip.ini": ("config", _read_pip_conf),
     "uv.toml": ("config", _read_uv_toml),
+    **{name: ("runtime", _read_template)
+       for name in ("template.yaml", "template.yml", "serverless.yml", "serverless.yaml")},
 }
 
 

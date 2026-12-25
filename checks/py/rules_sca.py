@@ -592,42 +592,51 @@ def _admits(clauses, line: tuple) -> bool:
     """Whether any version of the release line satisfies the specifier."""
     tries = [Version(0, (*line, 0), None, None, None, ()), Version(0, (*line, 999_999), None, None, None, ())]
     for c in clauses:
-        if isinstance(c.version, Version) and (c.version.release + (0,))[:2] == line:
-            tries += [c.version, _above(c.version)]
+        version = c.version if isinstance(c.version, Version) else parse_version(c.version)
+        if version is not None and (version.release + (0,))[:2] == line:
+            tries += [version, _above(version)]
     return any(matches(clauses, v) for v in tries)
 
 
 def _requires_python(rows: list, spec: str):
-    """(line or None, (why, source) or None, certain) for a ``requires-python`` specifier, or None for nothing to
-    report."""
+    """(line or None, (why, source) or None, doubt) for a specifier, or None for nothing to report. It is judged by
+    the lines it allows out of those that exist: the table's and any newer. With no supported one among them it is
+    certain; with one, it is a doubt at the lowest allowed line, and nothing when it has no lower bound."""
     clauses = parse_specifier(spec)
     if clauses is None or len(clauses) > _MAX_PYTHON_CLAUSES:
         return None, None, "it cannot be read as a version specifier"
-    pin = pinned(clauses)
-    low = pin if pin is not None else lowest_allowed(clauses)[0]
-    if low is None:
-        return None                                     # no lower bound: nothing to judge
-    start = (low.release + (0,))[:2]
-    first = None
-    for major in range(start[0], max(start[0] + 3, 5)):      # past Python 3 even from a bound like >=0
-        for minor in range(start[1] if major == start[0] else 0, _LAST_MINOR):
-            if not _admits(clauses, (major, minor)):
+    table = sorted(_line_of(r["line"]) for r in rows if "below" not in r)
+    if not table:
+        return None
+    oldest, newest = table[0], table[-1]
+    low = pinned(clauses) or lowest_allowed(clauses)[0]
+    named = [(c.version.release + (0,))[:2] for c in clauses if isinstance(c.version, Version)]
+    lines = {*table, *((newest[0], m) for m in range(newest[1] + 1, _LAST_MINOR)),
+             *((newest[0] + 1, m) for m in range(_LAST_MINOR))}
+    lines.update(x for major, minor in named for x in ((major, minor), (major, minor + 1), (major + 1, 0))
+                 if x > newest)
+    if low is not None and (low.release + (0,))[:2] < oldest:
+        lines.add((low.release + (0,))[:2])
+    older = [(major, m) for major in range(oldest[0] + 1) for m in range(_LAST_MINOR) if (major, m) < oldest]
+    for candidates in (sorted(lines), older):         # lines before the table only when nothing else is allowed
+        first = last = None
+        for line in candidates:
+            if not _admits(clauses, line):
                 continue
-            ended = _ended(rows, (major, minor))
-            if first is None:
-                if ended is None:
+            ended = _ended(rows, line)
+            if ended is None:
+                if first is None or low is None:
                     return None
-                first = (major, minor), ended
-            elif ended is None:
                 return *first, "checked at the lowest version the range allows"
-    if first is None:
-        return None, None, "no Python version satisfies it"
-    return *first, ""
+            first, last = first or (line, ended), (line, ended)
+        if first is not None:
+            return *(first if low is not None else last), ""
+    return None, None, "no known Python version satisfies it"
 
 
 def _runtime_pin(rows: list, pin):
     """As ``_requires_python``, for any runtime pin."""
-    if pin.source == "requires-python":
+    if pin.source == "requires-python" or (pin.source == "pipfile" and pin.spec.startswith(tuple("<>=!~"))):
         return _requires_python(rows, pin.spec)
     m = _BARE.fullmatch(pin.spec)
     if not m:
@@ -641,7 +650,12 @@ def _runtime_pin(rows: list, pin):
         return (None, None, _UNPINNED) if major <= newest else None
     line = (major, int(m[2]))
     ended = _ended(rows, line)
-    return (line, ended, "") if ended else None
+    if ended:
+        return line, ended, ""
+    table = [_line_of(r["line"]) for r in rows if "below" not in r]
+    if table and line < max(table) and line not in table:
+        return None, None, f"{major}.{line[1]} is not a known line"
+    return None
 
 
 class _EndOfLife:

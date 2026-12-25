@@ -560,17 +560,31 @@ only, and the HTML report shows no source lines for these findings or for
 
 ## End of life (CONFIG-003)
 
-Python lines (from Dockerfiles, `runtime.txt`, `.python-version`, Pipfile and
-`requires-python`) and Django, Flask and Werkzeug versions (the same locked,
+Python lines (from Dockerfiles, `runtime.txt`, `.python-version`, Pipfile,
+`requires-python` and the Lambda templates below) and Django, Flask and Werkzeug versions (the same locked,
 pinned or range-lowest versions as above) are compared with a bundled, dated
 table (`checks/py/data/py_eol.json`), one finding per file and release line.
-Pins and locks are medium; a `requires-python` or dependency range checked at
-its lowest version, and any runtime that cannot be judged, are REVIEW low.
+Pins, locks and runtime files are medium. A `requires-python` (also
+`python_requires`, Poetry `python`) is judged by the release lines it allows:
+with no supported one it is medium, with a supported and an unsupported one it
+is REVIEW low at the lowest line, and nothing when it has no lower bound. A
+dependency range checked at its lowest version, a runtime line that never
+existed and any runtime that cannot be judged are REVIEW low. A Docker base
+image that is only a build argument with no default is reported when the file
+otherwise shows Python.
+
+Lambda runtimes are read line by line from `Runtime:` / `runtime:` in files
+named `template.yaml|yml` and `serverless.yml|yaml`. A reference (`!Ref`,
+`${...}`) is REVIEW low when the same file mentions python. Terraform has its
+own rule.
+
 Flask and Werkzeug follow the Pallets policy: only the newest feature release
 is supported. **FastAPI and Starlette have no rows**: neither project states
-which release lines are unsupported. Not read: CI matrices, `tox.ini`, AWS
-SAM / serverless `Runtime:` settings, and images that are not named `python`
-or the AWS Lambda Python image (`pypy`, SAM build images).
+which release lines are unsupported. Not read: CI matrices, `tox.ini`,
+`Runtime` settings in templates with other names or in JSON, and images that
+are not the official `python` image (Docker Hub and its ECR Public and
+`mirror.gcr.io` copies) or the AWS Lambda Python image (`pypy`, SAM build
+images).
 
 ## What still needs a human
 

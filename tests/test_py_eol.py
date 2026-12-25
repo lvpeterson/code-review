@@ -121,7 +121,7 @@ def test_python_version_file(tmp_path, table, text, want):
     ("==3.8.5", ("3.8", SURE)), (">=3.7,<3.10", ("3.7", SURE)), ("~=3.8", ("3.8", LOOK)),
     (">=3.8,!=3.9.*", ("3.8", LOOK)), (">=2.7", ("2.7", LOOK)), (">3.8", ("3.8", LOOK)),
     (">=3.8,!=3.8.*", ("3.9", LOOK)),
-    (">=3.12", None), (">=3.11", None), ("~=3.12.0", None), ("<3.9", None), ("!=3.9.*", None), ("", None),
+    (">=3.12", None), (">=3.11", None), ("~=3.12.0", None), ("<3.9", ("3.8", SURE)), ("!=3.9.*", None), ("", None),
     (">=3.9,!=3.9.*", None), (">=4", None),
     (">=0", ("0.0", LOOK)),
     ("banana", ("?", LOOK)), (">=3.9,<3.8", ("?", LOOK)), (">=3.8," * 200 + "<4", ("?", LOOK)),
@@ -294,3 +294,110 @@ def test_data_file():
 def test_bundled_dates(product, line, day):
     data, got = rules_sca.load_eol()
     assert got == [] and {r["line"]: r["eol"] for r in data["products"][product]}[line] == day
+
+
+# -- the set of lines a specifier allows ---------------------------------------------------------------------------
+@pytest.mark.parametrize("spec,want", [
+    ("<3.9", ("3.8", SURE)), (">=2.7,<3", ("2.7", SURE)), ("~=2.7", ("2.7", SURE)), (">=2.7,<3.0", ("2.7", SURE)),
+    (">=2.7,<3.11", ("2.7", SURE)), (">=2.6,<=3.9", ("2.6", SURE)), (">=2.7,!=3.*,<4", ("2.7", SURE)),
+    ("<3", ("2.7", SURE)), ("<=3.7", ("3.7", SURE)), ("<2.6", ("2.5", SURE)), ("!=3.11.*,!=3.12.*,<3.13", ("3.9", SURE)),
+    ("<4", None), ("!=3.9.*", None), ("<=3.11", None), (">=3.99", None), (">=3.99,<3.100", None),
+    (">=3.8,<4", ("3.8", LOOK)), (">=3.8", ("3.8", LOOK)), ("==3.8.*", ("3.8", SURE)), ("~=3.8.0", ("3.8", SURE)),
+    ("==2.8.*", ("?", LOOK)),
+])
+def test_allowed_lines(tmp_path, table, spec, want):
+    test_requires_python(tmp_path, table, spec, want)
+
+
+@pytest.mark.parametrize("files,want", [
+    ({"setup.py": "from setuptools import setup\nsetup(python_requires='>=2.7,<3')\n"}, ("2.7", SURE)),
+    ({"setup.cfg": "[options]\npython_requires = >=2.7,<3\n"}, ("2.7", SURE)),
+    ({"pyproject.toml": '[tool.poetry.dependencies]\npython = "^2.7"\n'}, ("2.7", SURE)),
+    ({"Pipfile": '[requires]\npython_version = "<3.9"\n'}, ("3.8", SURE)),
+])
+def test_allowed_lines_in_other_files(tmp_path, table, files, want):
+    (f,) = eol(tmp_path, {**files, "a.py": ""})
+    assert (f.title, f.severity, f.confidence) == (f"Python {want[0]} detected", *want[1])
+
+
+@pytest.mark.parametrize("name,text", [(".python-version", "2.8\n"), ("runtime.txt", "python-2.9.1\n"),
+                                       ("Pipfile", '[requires]\npython_version = "3.10"\n')])
+def test_a_line_that_never_existed_is_reported(tmp_path, table, name, text):
+    (f,) = eol(tmp_path, {name: text, "a.py": ""})         # the test table has no 3.10
+    assert (f.severity, f.confidence) == LOOK and "not a known" in f.description
+
+
+# -- image tags ----------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("image,want", [
+    ("public.ecr.aws/lambda/python:3.8.2024.11.01.12", "3.8"),
+    ("public.ecr.aws/lambda/python:3.8.2024.11.01.12-arm64", "3.8"),
+    ("amazon/aws-lambda-python:3.8.2024.11.01.12-x86_64", "3.8"),
+    ("public.ecr.aws/lambda/python:3.12.2024.07.10.11-arm64", None),
+    ("public.ecr.aws/docker/library/python:3.8-slim-bookworm", "3.8"), ("mirror.gcr.io/library/python:3.8", "3.8"),
+    ("docker.io/library/python:3.8", "3.8"), ("index.docker.io/library/python:3.8", "3.8"),
+    ("registry-1.docker.io/library/python:3.8", "3.8"), ("public.ecr.aws/docker/library/python:3.12", None),
+    ("mirror.gcr.io/library/python:3.12", None),
+])
+def test_dated_and_mirrored_images(tmp_path, table, image, want):
+    found = eol(tmp_path, {"Dockerfile": f"FROM {image}\n", "a.py": ""})
+    assert [(f.title, f.severity, f.confidence) for f in found] == (
+        [] if want is None else [(f"Python {want} detected", *SURE)])
+
+
+@pytest.mark.parametrize("rest,found", [
+    ("", False), ("RUN apt-get update\n", False), ("COPY pipeline.sh /x\n", False),
+    ("RUN pip install x\n", True), ("RUN pip3 install x\n", True), ('CMD ["python3", "a"]\n', True),
+    ("RUN uv sync\n", True), ("RUN poetry install\n", True), ('CMD ["gunicorn", "a:app"]\n', True),
+    ("FROM python:3.12\n", True), ('ENTRYPOINT ["/app/main.py"]\n', True),
+])
+def test_unresolved_base_needs_python_in_the_file(tmp_path, table, rest, found):
+    got = eol(tmp_path, {"Dockerfile": "ARG BASE\nFROM ${BASE}\n" + rest, "a.py": ""})
+    assert [(f.title, f.confidence, f.line) for f in got] == (
+        [("Python (line not determined) detected", "REVIEW", 2)] if found else [])
+
+
+# -- Lambda templates ----------------------------------------------------------------------------------------------
+SAM = "Resources:\n  F:\n    Type: AWS::Serverless::Function\n    Properties:\n      "
+HANDLER = "def lambda_handler(event, context):\n    return event\n"
+
+
+@pytest.mark.parametrize("name,text,line", [
+    ("template.yaml", SAM + "Runtime: python3.8\n", 5), ("template.yml", SAM + "Runtime: 'python3.8' # old\n", 5),
+    ("a/template.yaml", 'Globals:\n  Function:\n    "Runtime": "python3.8"\n', 3),
+    ("serverless.yml", "provider:\n  name: aws\n  runtime: python3.8\n", 3),
+    ("serverless.yaml", "functions:\n  f:\n    handler: a.b\n    runtime: python3.8\n", 4),
+    ("template.yaml", SAM + "Runtime:\n        python3.8\n", 5),
+    ("template.yaml", "F: {Type: x, Properties: {Runtime: python3.8, Handler: a.b}}\n", 1),
+    ("template.yaml", SAM + "Runtime: &rt python3.8\n", 5),
+    ("template.yaml", SAM + "Runtime: >-\n        python3.8\n", 5),
+    ("serverless.yml", "functions:\n  - runtime: python3.8\n", 2),
+])
+def test_template_runtime(tmp_path, table, name, text, line):
+    (f,) = eol(tmp_path, {name: text, "h.py": HANDLER}, "lambda")
+    assert (f.file, f.line, f.title, f.severity, f.confidence) == (name, line, "Python 3.8 detected", *SURE)
+
+
+@pytest.mark.parametrize("text", [
+    SAM + "Runtime: python3.12\n", SAM + "Runtime: nodejs16.x\n", SAM + "# Runtime: python3.8\n      Handler: a.b\n",
+    SAM + "Runtime: !Ref Rt\n", SAM + "CompatibleRuntimes: [python3.8]\n",
+    "# python\n" + SAM + "Runtime: !Ref Rt\n",
+])
+def test_template_with_nothing_to_report(tmp_path, table, text):
+    assert eol(tmp_path, {"template.yaml": text, "h.py": HANDLER}, "lambda") == []
+
+
+@pytest.mark.parametrize("text", [
+    "Parameters:\n  Rt:\n    Default: python3.8\n" + SAM + "Runtime: !Ref Rt\n",
+    "custom:\n  rt: python3.8\nprovider:\n  runtime: ${self:custom.rt}\n",
+    "custom:\n  rt: python3.8\nprovider:\n  runtime: '{{ rt }}'\n",
+    "A: python3.8\nB:\n  Runtime:\n    Ref: A\n", "a: &rt python3.8\nb:\n  Runtime: *rt\n",
+    SAM + "Runtime: !Sub python${V}\n", SAM + "Runtime: python3\n",
+])
+def test_template_reference_is_review(tmp_path, table, text):
+    (f,) = eol(tmp_path, {"template.yaml": text, "h.py": HANDLER}, "lambda")
+    assert (f.title, f.severity, f.confidence) == ("Python (line not determined) detected", *LOOK)
+
+
+def test_templates_are_not_manifests(tmp_path, table):
+    files = {"template.yaml": SAM + "Runtime: python3.8\n", "h.py": HANDLER}
+    assert "No Python dependency manifest was found" in notes(tmp_path, files)
