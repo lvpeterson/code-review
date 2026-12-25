@@ -405,6 +405,19 @@ def test_templates_are_not_manifests(tmp_path, table):
     assert "No Python dependency manifest was found" in notes(tmp_path, files)
 
 
+PLACES = ("The end-of-support check reads the Python version only from Dockerfiles (official python and AWS Lambda "
+          "images), runtime.txt, .python-version, Pipfile and Pipfile.lock, requires-python / python_requires / Poetry "
+          "python, and template.yaml|yml and serverless.yml|yaml. A version set elsewhere (other or JSON templates, uv "
+          "images, Terraform, CDK, CI files) was not checked by it; the Terraform rule TF-LMB-001 covers only Lambda "
+          "runtimes python2.7 and python3.0 to 3.8.")
+
+
+@pytest.mark.parametrize("files", [{"requirements.txt": "flask==3.1.3\n", "h.py": HANDLER}, {"h.py": HANDLER}])
+def test_note_names_where_the_python_version_is_read_once(tmp_path, table, files):
+    results = run_results(tmp_path, files, ["flask", "fastapi", "django", "generic", "lambda"])
+    assert " ".join(n for r in results for n in r.notes).count(PLACES) == 1
+
+
 @pytest.mark.parametrize("key", [",runtime: x", ",runtime: >", ",runtime: &a x", ",runtime:   "])
 def test_many_runtime_keys_on_a_line_are_linear(key):
     text = "python: 1\n" + (key * (199_000 // len(key)) + "\n") * 10

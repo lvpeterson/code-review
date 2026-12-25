@@ -266,7 +266,8 @@ def test_empty_table_reads_honestly(tmp_path, table):
     files = {"requirements.txt": "demo-pkg==1.0\nother>=1\n"}
     assert scan(tmp_path, files) == []
     note = dated(tmp_path, files)
-    assert note.startswith(DATED) and NOTHING in note and note.endswith(" 2 of 2 dependencies have no row in the bundled set.")
+    assert note.startswith(DATED) and NOTHING in note
+    assert note.endswith(" 2 of 2 dependencies have no row in the bundled set. " + rules_sca._RUNTIME_PLACES)
 
 
 def test_only_unreadable_files_never_read_as_clean(tmp_path, table):
@@ -306,7 +307,7 @@ def test_one_note_per_scan(tmp_path, table):
                          "app.py": "x = 1\n"})
     results = enumerate_target(tmp_path)
     said = [(r.framework, n) for r in results for n in r.notes if n.startswith("Python dependency check")]
-    assert said == [("django", DATED + " 3 of 4 dependencies have no row in the bundled set.")]
+    assert said == [("django", f"{DATED} 3 of 4 dependencies have no row in the bundled set. {rules_sca._RUNTIME_PLACES}")]
 
 
 def test_no_manifest_note(tmp_path, table):

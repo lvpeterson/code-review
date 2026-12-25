@@ -730,12 +730,20 @@ def end_of_life(project: PyProject) -> list[Finding]:
     return out.findings()
 
 
+_RUNTIME_PLACES = (
+    "The end-of-support check reads the Python version only from Dockerfiles (official python and AWS Lambda images), "
+    "runtime.txt, .python-version, Pipfile and Pipfile.lock, requires-python / python_requires / Poetry python, and "
+    "template.yaml|yml and serverless.yml|yaml. A version set elsewhere (other or JSON templates, uv images, "
+    "Terraform, CDK, CI files) was not checked by it; the Terraform rule TF-LMB-001 covers only Lambda "
+    "runtimes python2.7 and python3.0 to 3.8.")
+
+
 def _eol_notes(project: PyProject) -> list[str]:
     table, notes = _eol(project)
     if table and table["as_of"] and (_today() - date.fromisoformat(table["as_of"])).days > 365:
         notes = [*notes, f"The bundled Python end-of-life table dated {table['as_of']} is out of date (more than a "
                          "year old); end-of-life dates announced since then are not known."]
-    return notes
+    return [*notes, _RUNTIME_PLACES] if table else notes
 
 
 def _count(n: int, one: str, many: str) -> str:
